@@ -40,6 +40,8 @@ type Sums {
     offset: List[u64],
     // The slots no address leaves.
     private: List[bool],
+    reads: bool,
+    stores: bool,
     // The calls that touch no memory.
     quiet: List[bool],
     // The step checks, where a task may stop and let others run.
@@ -116,10 +118,15 @@ fn set_term(b: ir.Body, mut owned: Option[ir.Body], t: u64, term: ir.Terminator)
 }
 
 pkg fn reuse_words(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    reuse_prepared(b, mut known, None)
+    reuse_prepared(b, mut known, None, false)
 }
 
-fn reuse_prepared(b: ir.Body, mut known: Known, take prepared: Option[Sums]) -> Option[ir.Body] {
+fn reuse_prepared(
+    b: ir.Body,
+    mut known: Known,
+    take prepared: Option[Sums],
+    flow_ready: bool,
+) -> Option[ir.Body] {
     if option.is_none(view prepared) && !pr_single(b, word_defs(b)) {
         note_unread(mut known, Some(WordWrittenTwice))
         return None
@@ -134,7 +141,7 @@ fn reuse_prepared(b: ir.Body, mut known: Known, take prepared: Option[Sums]) -> 
     }
     let flow_ok = match view owned {
         Some(w) => know_flow(w, mut known),
-        None => option.is_some(view prepared) || know_flow(b, mut known),
+        None => flow_ready || know_flow(b, mut known),
     }
     if !flow_ok {
         known.notes = take notes
@@ -149,7 +156,7 @@ fn reuse_prepared(b: ir.Body, mut known: Known, take prepared: Option[Sums]) -> 
         return None
     }
     let mut s = match view owned {
-        Some(w) => collect_sums(w, mut notes),
+        Some(w) => reuse_sums(w, mut notes),
         None => match take prepared {
             Some(take mut prior) => {
                 // Loop analysis only changed the arithmetic roots and offsets.
@@ -159,14 +166,16 @@ fn reuse_prepared(b: ir.Body, mut known: Known, take prepared: Option[Sums]) -> 
                 }
                 take prior
             }
-            None => collect_sums(b, mut notes),
+            None => reuse_sums(b, mut notes),
         },
     }
-    let reused = reuse_results(b, mut owned, f, mut s, mut notes)
-    let _ = drop_covered(b, mut owned, f, s, mut notes)
+    let exits_changed = reuse_results(b, mut owned, f, mut s, mut notes)
+    if s.stores {
+        let _ = drop_covered(b, mut owned, f, s, mut notes)
+    }
     let _ = drop_unused_lazy(b, mut owned, f)
     known.notes = take notes
-    if reused {
+    if exits_changed {
         let _ = match view owned {
             Some(w) => know_flow(w, mut known),
             None => know_flow(b, mut known),
@@ -193,14 +202,26 @@ fn reuse_prepared(b: ir.Body, mut known: Known, take prepared: Option[Sums]) -> 
     take owned
 }
 
+fn reuse_sums(b: ir.Body, mut notes: Option[Asker]) -> Sums {
+    let mut s = bare_sums(b)
+    if s.reads || s.stores || option.is_some(view notes) {
+        analyze_words(b, mut s, mut notes)
+    }
+    take s
+}
+
 fn collect_sums(b: ir.Body, mut notes: Option[Asker]) -> Sums {
     let mut s = bare_sums(b)
+    analyze_words(b, mut s, mut notes)
+    take s
+}
+
+fn analyze_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
     list_words(b, mut s, mut notes)
     if let Some(mut n) = notes {
         let ask = n.begun
         ask(b, mut n.notes)
     }
-    take s
 }
 
 fn plain_sums(b: ir.Body) -> Sums {
@@ -223,12 +244,25 @@ fn bare_sums(b: ir.Body) -> Sums {
     }
     let mut pause: List[bool] = ir.empty_list()
     ir.fill(mut pause, list.len(b.calls), false)
+    let mut reads = false
+    let mut stores = false
     for i in 0u64 .. list.len(b.insts) {
-        if let ir.Call(call: c) = b.insts[i] && is_tick(b, i) {
-            pause[int.widen(c.id)] = true
+        match b.insts[i] {
+            ir.Call(call: c) if is_tick(b, i) => {
+                pause[int.widen(c.id)] = true
+            }
+            ir.Read(..) => {
+                reads = true
+            }
+            ir.Store(..) => {
+                stores = true
+            }
+            _ => {}
         }
     }
     Sums(
+        reads,
+        stores,
         root: take root,
         offset: take offset,
         private: take private,
@@ -277,16 +311,21 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
     }
     // Cache the start of each address chain before list and escape analysis.
     // Forward references can occur when block order differs from definition order.
+    let mut indexed: List[bool] = list.with_capacity(n)
     list.reserve(mut s.base, n)
     for v in 0u64 .. n {
         let mut at = v
-        while let Some((left, _)) = moved_from(b, def, at) {
+        let mut moved = false
+        while let Some((left, by)) = moved_from(b, def, at) {
+            moved = moved || !is_constant(b, def, by)
             if left < v {
+                moved = moved || indexed[left]
                 at = s.base[left]
                 break
             }
             at = left
         }
+        list.push(mut indexed, moved)
         list.push(mut s.base, at)
     }
     let mut found = false
@@ -319,12 +358,10 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
         let ir.ValueBase(base) = row.base else {
             continue
         }
-        let mut moved = row.steps.len == 1 && packed_step(b.steps[int.widen(row.steps.start)])
-        let mut v = ir.value_name(base)
-        while let Some((left, by)) = moved_from(b, def, v) {
-            moved = moved || !is_constant(b, def, by)
-            v = left
-        }
+        let name = ir.value_name(base)
+        let moved = indexed[name]
+            || row.steps.len == 1 && packed_step(b.steps[int.widen(row.steps.start)])
+        let v = s.base[name]
         if !moved || def[v] == PR_NONE {
             continue
         }
@@ -379,23 +416,25 @@ fn list_words(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
 // reads of one word are joined, another may be all that asks for its length.
 fn lists_led_to(b: ir.Body, mut s: Sums) {
     let mut holding: Map[(u64, u64), bool] = map.new()
+    let mut reads: List[(u64, u64, u64)] = ir.empty_list()
     ir.fill(mut s.led, list.len(s.list), false)
-    for whole in [false, true] {
-        for inst in view b.insts {
-            if let ir.Read(result: r, address: a) = inst {
-                let Some(at) = held_at(b, s, a) else {
-                    continue
-                }
+    // Remember each location until all of its list reads are known.
+    for inst in view b.insts {
+        if let ir.Read(result: r, address: a) = inst {
+            let Some(at) = held_at(b, s, a) else {
+                continue
+            }
+            if whole_word(at) {
                 let v = ir.value_name(r)
-                if whole_word(at) && (s.list[v] || whole) {
-                    if whole {
-                        s.led[v] = ir.map_contains(holding, (at.root, at.offset))
-                    } else {
-                        ir.map_insert(mut holding, (at.root, at.offset), true)
-                    }
+                ir.push(mut reads, (v, at.root, at.offset))
+                if s.list[v] {
+                    ir.map_insert(mut holding, (at.root, at.offset), true)
                 }
             }
         }
+    }
+    for (v, root, offset) in reads {
+        s.led[v] = ir.map_contains(holding, (root, offset))
     }
 }
 
@@ -405,24 +444,35 @@ fn element_params(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
     let n = list.len(s.element)
     let mut met: List[bool] = ir.empty_list()
     ir.fill(mut met, n, false)
+    let mut param_values: List[u64] = ir.empty_list()
+    // Retain edge order: a rejected argument can invalidate later joins in the same round.
+    let mut incoming: List[(u64, u64)] = []
     for e in b.edges {
-        let params = b.blocks[int.widen(e.target.id)].params
-        for k in int.widen(params.start) .. ir.end(params) {
-            met[ir.value_name(b.pool[k])] = true
+        let block_params = b.blocks[int.widen(e.target.id)].params
+        for k in int.widen(block_params.start) .. ir.end(block_params) {
+            let p = ir.value_name(b.pool[k])
+            let j = k - int.widen(block_params.start)
+            let arg = if j < int.widen(e.args.len) {
+                ir.value_name(b.pool[int.widen(e.args.start) + j])
+            } else {
+                PR_NONE
+            }
+            list.push(mut incoming, (p, arg))
+            if !met[p] {
+                met[p] = true
+                ir.push(mut param_values, p)
+            }
         }
+    }
+    if list.is_empty(incoming) {
+        return
     }
     for t in 0u64 .. ELEMENT_ROUNDS {
         let mut stable = true
-        for e in b.edges {
-            let params = b.blocks[int.widen(e.target.id)].params
-            for k in 0u64 .. int.widen(params.len) {
-                let p = ir.value_name(b.pool[int.widen(params.start) + k])
-                let from = k < int.widen(e.args.len)
-                    && inside_elements(s, met, ir.value_name(b.pool[int.widen(e.args.start) + k]))
-                if met[p] && !from {
-                    met[p] = false
-                    stable = false
-                }
+        for (p, arg) in incoming {
+            if met[p] && (arg == PR_NONE || !inside_elements(s, met, arg)) {
+                met[p] = false
+                stable = false
             }
         }
         if stable {
@@ -450,77 +500,61 @@ fn element_params(b: ir.Body, mut s: Sums, mut notes: Option[Asker]) {
             return
         }
     }
+    if !list.contains(met, true) {
+        return
+    }
+    let mut derived: List[u64] = []
     for v in 0u64 .. n {
         s.element[v] = s.element[v] || met[s.base[v]]
+        if s.element[v] && s.base[v] != v {
+            list.push(mut derived, v)
+        }
     }
-    let mut owners: List[u64] = clone(s.elem_owner)
+    // Compute the meet from the previous round before writing any owners.
+    // Unknown or conflicting ownership is absorbing for this round.
+    let unseen = PR_NONE - 1
+    let mut candidate: List[u64] = []
+    ir.fill(mut candidate, n, unseen)
+    let mut prior: List[u64] = list.with_capacity(list.len(derived))
     for _ in 0u64 .. ELEMENT_ROUNDS {
-        let mut next: List[u64] = clone(owners)
-        let mut candidate: List[u64] = ir.empty_list()
-        let mut seen: List[bool] = ir.empty_list()
-        let mut ambiguous: List[bool] = ir.empty_list()
-        ir.fill(mut candidate, n, PR_NONE)
-        ir.fill(mut seen, n, false)
-        ir.fill(mut ambiguous, n, false)
-        for e in b.edges {
-            let params = b.blocks[int.widen(e.target.id)].params
-            for k in 0u64 .. int.widen(params.len) {
-                let p = ir.value_name(b.pool[int.widen(params.start) + k])
-                if !met[p] {
-                    continue
-                }
-                if k >= int.widen(e.args.len) {
-                    ambiguous[p] = true
-                    continue
-                }
-                let arg = ir.value_name(b.pool[int.widen(e.args.start) + k])
-                if !inside_elements(s, met, arg) {
-                    ambiguous[p] = true
-                    continue
-                }
-                let owner = element_owner_of(s, owners, arg)
-                if owner == PR_NONE {
-                    ambiguous[p] = true
-                } else if !seen[p] {
-                    candidate[p] = owner
-                    seen[p] = true
-                } else if candidate[p] != owner {
-                    ambiguous[p] = true
-                }
+        for (p, arg) in incoming {
+            if !met[p] || candidate[p] == PR_NONE {
+                continue
             }
+            // Every surviving parameter has an element argument on every edge.
+            let owner = element_owner_of(s, s.elem_owner, arg)
+            if candidate[p] == unseen {
+                candidate[p] = owner
+            } else if candidate[p] != owner {
+                candidate[p] = PR_NONE
+            }
+        }
+        ir.clear(mut prior)
+        for v in derived {
+            list.push(mut prior, s.elem_owner[s.base[v]])
         }
         let mut stable = true
-        for v in 0u64 .. n {
+        for v in param_values {
             if met[v] {
-                let owner = if !ambiguous[v] && seen[v] {
-                    candidate[v]
-                } else {
-                    PR_NONE
-                }
-                if next[v] != owner {
-                    next[v] = owner
+                if s.elem_owner[v] != candidate[v] {
+                    s.elem_owner[v] = candidate[v]
                     stable = false
                 }
-            } else if next[v] != owners[v] {
-                next[v] = owners[v]
+                candidate[v] = unseen
             }
         }
-        for v in 0u64 .. n {
-            if s.element[v] && s.base[v] != v {
-                let owner = owners[s.base[v]]
-                if next[v] == PR_NONE {
-                    next[v] = owner
-                } else if owner != PR_NONE && next[v] != owner {
-                    next[v] = PR_NONE
-                }
+        for i in 0u64 .. list.len(derived) {
+            let v = derived[i]
+            if s.elem_owner[v] == PR_NONE {
+                s.elem_owner[v] = prior[i]
+            } else if prior[i] != PR_NONE && s.elem_owner[v] != prior[i] {
+                s.elem_owner[v] = PR_NONE
             }
         }
-        owners = take next
         if stable {
             break
         }
     }
-    s.elem_owner = take owners
 }
 
 fn inside_elements(s: Sums, met: List[bool], v: u64) -> bool {
@@ -872,7 +906,6 @@ fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums) {
     let mut joins: List[(u64, u64)] = []
     let non_ptr = compute_non_ptr(b, s, mut joins)
     ir.fill(mut s.param_root, n, false)
-    ir.fill(mut s.param_base, n, PR_NONE)
     ir.fill(mut s.addr_escaped, n, false)
     ir.fill(mut s.local_base, n, PR_NONE)
     let mut bp_param: List[u64] = ir.empty_list()
@@ -974,12 +1007,14 @@ fn compute_root_maps(b: ir.Body, def: List[u64], used: Used, mut s: Sums) {
         }
     }
     if p_conv {
+        s.param_base = take bp_param
         for v in 0u64 .. n {
-            if bp_param[v] != unset && !s.element[v] {
-                s.param_base[v] = bp_param[v]
+            if s.param_base[v] == unset || s.element[v] {
+                s.param_base[v] = PR_NONE
             }
         }
     } else {
+        ir.fill(mut s.param_base, n, PR_NONE)
         for i in int.widen(b.blocks[0].params.start) .. ir.end(b.blocks[0].params) {
             let v = ir.value_name(b.pool[i])
             if !s.element[v] {
@@ -2664,12 +2699,17 @@ fn reuse_pre_inst(
     mut notes: Option[Asker],
 ) -> Option[ir.Inst] {
     learn(cur, s, to, mut facts, i, mut notes)
-    if never_fails(cur, f, k.idom, s, to, facts, cur.insts[i], i, t, mut notes) {
-        return Some(unchecked(cur.insts[i]))
-    } else if ir.fail_of(cur, cur.insts[i]) != None {
+    if let ir.Binary(fail: Some(_), ..) = cur.insts[i] {
+        if never_fails(cur, f, k.idom, s, to, facts, cur.insts[i], i, t, mut notes) {
+            return Some(unchecked(cur.insts[i]))
+        }
+    }
+    if option.is_some(view notes) && ir.fail_of(cur, cur.insts[i]) != None {
         note_word(cur, f, k, s, to, facts, i, t, mut notes)
     }
-    reuse_check_sub(cur, f, k.idom, s, to, mut facts, i, t)
+    if let ir.Binary(op: ir.Sub, fail: None, ..) = cur.insts[i] {
+        reuse_check_sub(cur, f, k.idom, s, to, mut facts, i, t)
+    }
     if let ir.Compare(result: r, ..) = cur.insts[i] {
         let mut holds = decided(cur, f, k.idom, s, to, facts, cur.insts[i], t)
         if holds == None {
@@ -3118,8 +3158,10 @@ fn reuse_results(
     for i in 0u64 .. list.len(f.order) {
         k.at[f.order[i]] = i
     }
-    for _ in 0u64 .. n {
-        ir.push(mut k.left, empty_cache())
+    if s.reads || s.stores {
+        for _ in 0u64 .. n {
+            list.push(mut k.left, empty_cache())
+        }
     }
     let mut to: List[u64] = ir.empty_list()
     pr_grow(mut to, n_values)
@@ -3143,6 +3185,7 @@ fn reuse_results(
     let mut uses: List[u64] = ir.empty_list()
     let mut pending: List[(u64, u64)] = ir.empty_list()
     let mut any = false
+    let mut exits_changed = false
     let mut narrow: Option[HeldWord] = None
     let mut previous = PR_NONE
     for t in f.order {
@@ -3162,9 +3205,13 @@ fn reuse_results(
             narrow = None
         }
         previous = t
-        let mut held = match view owned {
-            Some(w) => entering(w, f, s, mut k, t, mut notes),
-            None => entering(b, f, s, mut k, t, mut notes),
+        let mut held = if list.is_empty(k.left) {
+            empty_cache()
+        } else {
+            match view owned {
+                Some(w) => entering(w, f, s, mut k, t, mut notes),
+                None => entering(b, f, s, mut k, t, mut notes),
+            }
         }
         let (blk_start, blk_end): (u64, u64) = match view owned {
             Some(w) => (int.widen(w.blocks[t].insts.start), ir.end(w.blocks[t].insts)),
@@ -3182,6 +3229,11 @@ fn reuse_results(
                     clean = false
                 }
             }
+            // The input may be the result of remainder splitting.
+            let orig = match view owned {
+                Some(w) => w.insts[i],
+                None => b.insts[i],
+            }
             let pre_edit = match view owned {
                 Some(w) => reuse_pre_inst(w, f, k, s, to, mut facts, i, t, mut notes),
                 None => reuse_pre_inst(b, f, k, s, to, mut facts, i, t, mut notes),
@@ -3196,13 +3248,14 @@ fn reuse_results(
                         }
                     }
                     ir.Binary(..) => {
+                        exits_changed = true
                         if let Some(w) = view owned {
                             reuse_check_sub(w, f, k.idom, s, to, mut facts, i, t)
                         }
                     }
                     _ => {}
                 }
-            } else {
+            } else if let ir.Binary(op: ir.Sub, ty: ir.U64, fail: Some(_), ..) = orig {
                 let pend = match view owned {
                     Some(w) => pending_loop_sub(w, s, to, facts, i),
                     None => pending_loop_sub(b, s, to, facts, i),
@@ -3261,6 +3314,12 @@ fn reuse_results(
                     mut notes,
                 ),
             }
+            if gone[i] && !exits_changed {
+                exits_changed = match view owned {
+                    Some(w) => ir.fail_of(w, orig) != None,
+                    None => ir.fail_of(b, orig) != None,
+                }
+            }
             match main_edit {
                 NoEdit => {}
                 SetInst(inst) => set_inst(b, mut owned, i, inst),
@@ -3269,10 +3328,16 @@ fn reuse_results(
                 }
             }
         }
-        k.left[t] = take held
-        let joined = match view owned {
-            Some(w) => joined_read(w, f, k, s, gone, t),
-            None => joined_read(b, f, k, s, gone, t),
+        if !list.is_empty(k.left) {
+            k.left[t] = take held
+        }
+        let joined = if s.reads {
+            match view owned {
+                Some(w) => joined_read(w, f, k, s, gone, t),
+                None => joined_read(b, f, k, s, gone, t),
+            }
+        } else {
+            None
         }
         if let Some((i, result, x, y)) = joined {
             let mut w = match replace(mut owned, None) {
@@ -3290,6 +3355,7 @@ fn reuse_results(
         }
         if let Some(term) = term_edit {
             set_term(b, mut owned, t, term)
+            exits_changed = true
             any = true
         }
     }
@@ -3307,6 +3373,7 @@ fn reuse_results(
                 None => unchecked(b.insts[i]),
             }
             set_inst(b, mut owned, i, next)
+            exits_changed = true
             any = true
         }
     }
@@ -3318,7 +3385,7 @@ fn reuse_results(
         pr_apply(mut w, to, gone)
         owned = Some(take w)
     }
-    any
+    exits_changed
 }
 
 // Dominators of the start `2 * t` and the end `2 * t + 1` of every block, a failure

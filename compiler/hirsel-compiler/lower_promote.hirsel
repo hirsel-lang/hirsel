@@ -1315,10 +1315,18 @@ fn pr_place(b: ir.Body, a: ir.AddressId, top: List[u64], past: List[u64]) -> Opt
 
 // The slots an address leaves the plain whole-slot accesses through.
 fn exposed_slots(b: ir.Body) -> List[bool] {
-    let mut slot_of: List[u64] = ir.empty_list()
-    let mut out: List[bool] = ir.empty_list()
-    ir.fill(mut out, pr_slots(b), false)
+    let mut slot_of: List[u64] = []
+    pr_exposed(b, mut slot_of, false)
+}
+
+fn pr_exposed(b: ir.Body, mut slot_of: List[u64], candidates: bool) -> List[bool] {
+    let mut out: List[bool] = []
+    let slots = pr_slots(b)
     ir.fill(mut slot_of, list.len(b.addresses), PR_NONE)
+    if slots == 0 {
+        return out
+    }
+    ir.fill(mut out, slots, false)
     for i in 0u64 .. list.len(b.addresses) {
         match b.addresses[i].base {
             ir.SlotBase(s) => {
@@ -1328,6 +1336,7 @@ fn exposed_slots(b: ir.Body) -> List[bool] {
                     out[int.widen(s.id)] = true
                 }
             }
+            ir.StackBase if candidates => return [],
             _ => {}
         }
     }
@@ -1382,17 +1391,7 @@ fn pr_taint(mut out: List[bool], slot_of: List[u64], a: ir.AddressId) {
 // Fields of a slot lie in the slots below it, so an exposed slot exposes every lower one.
 fn pr_candidates(b: ir.Body, mut slot_of: List[u64]) -> List[bool] {
     let mut good: List[bool] = ir.empty_list()
-    ir.fill(mut slot_of, list.len(b.addresses), PR_NONE)
-    for i in 0u64 .. list.len(b.addresses) {
-        match b.addresses[i].base {
-            ir.SlotBase(s) => if b.addresses[i].steps.len == 0 {
-                slot_of[i] = int.widen(s.id)
-            },
-            ir.StackBase => return good,
-            _ => {}
-        }
-    }
-    let exposed = exposed_slots(b)
+    let exposed = pr_exposed(b, mut slot_of, true)
     ir.fill(mut good, list.len(exposed), true)
     let mut above = false
     let mut s = list.len(exposed)
@@ -1432,6 +1431,21 @@ fn pr_grow(mut to: List[u64], n: u64) {
         let next = list.len(to)
         list.push(mut to, next)
     }
+}
+
+fn pr_live_into(mut live: List[u64], kill: List[u64], words: u64, s: u64, t: u64) -> bool {
+    let from = s * words
+    let into = t * words
+    let mut changed = false
+    for j in 0u64 .. words {
+        let at = into + j
+        let added = live[from + j] & ~(kill[at] | live[at])
+        if added != 0 {
+            live[at] = live[at] | added
+            changed = true
+        }
+    }
+    changed
 }
 
 fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
@@ -1489,28 +1503,33 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
             }
         }
     }
-    let mut moved = true
-    while moved {
-        moved = false
-        let mut i = list.len(f.order)
-        while i > 0 {
-            i -= 1
-            let t = f.order[i]
-            for s in f.succs[t] {
-                let from = s * words
-                let into = t * words
-                for j in 0u64 .. words {
-                    let at = into + j
-                    let added = live[from + j] & ~(kill[at] | live[at])
-                    if added != 0 {
-                        live[at] = live[at] | added
-                        moved = true
-                    }
-                }
+    // A single reverse sweep sees all forward edges. Only a back edge
+    // can still be waiting for its target, so propagate from headers
+    // through predecessors only while their live-in set grows.
+    let mut i = list.len(f.order)
+    while i > 0 {
+        i -= 1
+        let t = f.order[i]
+        for s in f.succs[t] {
+            let _ = pr_live_into(mut live, kill, words, s, t)
+        }
+    }
+    if !list.is_empty(f.headers) {
+        let mut pending: List[u64] = []
+        let mut queued = clone(f.headers)
+        for t in f.order {
+            if queued[t] {
+                list.push(mut pending, t)
             }
         }
-        if list.is_empty(f.headers) {
-            break
+        while let Some(t) = list.pop(mut pending) {
+            queued[t] = false
+            for p in f.preds[t] {
+                if pr_live_into(mut live, kill, words, t, p) && !queued[p] {
+                    queued[p] = true
+                    list.push(mut pending, p)
+                }
+            }
         }
     }
     let mut edge_preds: List[u64] = ir.empty_list()
@@ -1739,6 +1758,10 @@ fn pr_v(to: List[u64], v: ir.ValueId) -> ir.ValueId {
 // A pass may have rebuilt blocks out of order. Only compact forward when no
 // write can reach a later block's input.
 fn pr_compact(mut w: ir.Body, gone: List[bool]) -> bool {
+    pr_compact_into(mut w, [], gone)
+}
+
+fn pr_compact_into(mut w: ir.Body, to: List[u64], gone: List[bool]) -> bool {
     let mut end = 0u64
     for blk in w.blocks {
         if int.widen(blk.insts.start) < end {
@@ -1754,8 +1777,12 @@ fn pr_compact(mut w: ir.Body, gone: List[bool]) -> bool {
             if gone[k] {
                 continue
             }
-            if kept != k {
+            if !list.is_empty(to) {
+                w.insts[kept] = pr_rename_inst(w.insts[k], to)
+            } else if kept != k {
                 w.insts[kept] = w.insts[k]
+            }
+            if kept != k {
                 w.origins[kept] = w.origins[k]
             }
             kept += 1
@@ -1767,11 +1794,20 @@ fn pr_compact(mut w: ir.Body, gone: List[bool]) -> bool {
     true
 }
 
-// Renames every value use through `to` and removes the instructions `gone` marks.
-fn pr_apply(mut w: ir.Body, to: List[u64], gone: List[bool]) {
-    if list.is_empty(to) && pr_compact(mut w, gone) {
-        return
+fn pr_rename_inst(inst: ir.Inst, to: List[u64]) -> ir.Inst {
+    match inst {
+        ir.Binary(op: op, ty: ty, result: x, left: l, right: y, fail: fl) => {
+            ir.Binary(op: op, ty: ty, result: x, left: pr_v(to, l), right: pr_v(to, y), fail: fl)
+        }
+        ir.Compare(op: op, ty: ty, result: x, left: l, right: y) => {
+            ir.Compare(op: op, ty: ty, result: x, left: pr_v(to, l), right: pr_v(to, y))
+        }
+        ir.Store(address: a, value: v) => ir.Store(address: a, value: pr_v(to, v)),
+        other => other,
     }
+}
+
+fn pr_rename_rows(mut w: ir.Body, to: List[u64]) {
     for i in 0u64 .. list.len(w.pool) {
         w.pool[i] = pr_v(to, w.pool[i])
     }
@@ -1820,6 +1856,16 @@ fn pr_apply(mut w: ir.Body, to: List[u64], gone: List[bool]) {
             other => other,
         }
     }
+}
+
+// Renames every value use through `to` and removes the instructions `gone` marks.
+fn pr_apply(mut w: ir.Body, to: List[u64], gone: List[bool]) {
+    if !list.is_empty(to) {
+        pr_rename_rows(mut w, to)
+    }
+    if pr_compact_into(mut w, to, gone) {
+        return
+    }
     let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts))
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts))
     for t in 0u64 .. list.len(w.blocks) {
@@ -1829,23 +1875,7 @@ fn pr_apply(mut w: ir.Body, to: List[u64], gone: List[bool]) {
             if gone[k] {
                 continue
             }
-            let inst = match view w.insts[k] {
-                ir.Binary(op: op, ty: ty, result: x, left: l, right: y, fail: fl) => {
-                    ir.Binary(
-                        op: op,
-                        ty: ty,
-                        result: x,
-                        left: pr_v(to, l),
-                        right: pr_v(to, y),
-                        fail: fl,
-                    )
-                }
-                ir.Compare(op: op, ty: ty, result: x, left: l, right: y) => {
-                    ir.Compare(op: op, ty: ty, result: x, left: pr_v(to, l), right: pr_v(to, y))
-                }
-                ir.Store(address: a, value: v) => ir.Store(address: a, value: pr_v(to, v)),
-                other => other,
-            }
+            let inst = pr_rename_inst(w.insts[k], to)
             ir.push(mut insts, inst)
             ir.push(mut origins, w.origins[k])
         }

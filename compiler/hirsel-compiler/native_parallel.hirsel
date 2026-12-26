@@ -1118,9 +1118,10 @@ fn restore_helpers(mut body: ir.Body, base: u64, remap: List[u32]) {
     }
 }
 
-// Once discovery has produced IR, account for block transfers and the
-// width of the live sets traversed by selection. This is only a queue
-// weight. The threshold to defer a body still uses its instruction count.
+// Only move expensive jobs to the shared final wave. Straight-line bodies
+// can finish on the discovering worker without a second IR codec round trip.
+const COLD_DEFER_COST: u64 = 3072
+
 fn deferred_cost(b: ir.Body) -> u64 {
     let blocks = list.len(b.blocks)
     let words = (ir.names(b) + 63) / 64
@@ -1162,7 +1163,15 @@ fn cold_body(
         if !list.is_empty(remap) {
             restore_helpers(mut restored, row.base, remap)
         }
-        let mut core = lower.closed_core(wp.addressing, take restored, [], row.indexed)
+        let mut functions = ir.dup(row.edges)
+        if !list.is_empty(remap) {
+            for j in 0u64 .. list.len(functions) {
+                functions[j] = remap_wave_fn(functions[j], row.base, remap)
+            }
+        }
+        let mut core = lower.bodiless(wp.addressing, take functions)
+        core.body = take restored
+        core.indexed = row.indexed
         core.queries = ir.dup(row.queries)
         core.outside = ir.dup(row.outside)
         core.outside_flags = row.outside_flags
@@ -1175,7 +1184,8 @@ fn cold_body(
         take value
     }
     lap(mut at, mut spans.lower)
-    if !list.is_empty(core.helpers) || discover && list.len(core.body.insts) >= 384 {
+    ir.truncate(mut wp.helpers, start)
+    if discover && deferred_cost(core.body) >= COLD_DEFER_COST {
         wr32(mut buf, i)
         ir.put_word_le(mut buf, deferred_cost(core.body))
         wr32(mut buf, list.len(core.helpers))
@@ -1215,7 +1225,6 @@ fn cold_body(
         } else {
             ir.put_word_le(mut buf, 0u64)
         }
-        ir.truncate(mut wp.helpers, start)
         lap(mut at, mut spans.facts)
         return
     }
@@ -1247,6 +1256,13 @@ fn cold_body(
     lap(mut at, mut spans.compile)
     wr32(mut buf, i)
     ir.put_word_le(mut buf, 0u64)
+    if discover {
+        wr32(mut buf, list.len(core.helpers))
+        for (kind, ty) in core.helpers {
+            ir.put_byte(mut buf, kind)
+            ir.put_word_le(mut buf, ty)
+        }
+    }
     ir.put_byte(
         mut buf,
         if hit {
@@ -1555,17 +1571,20 @@ fn cold_dispatch(
             if !ok {
                 return false
             }
-            if weight > 0 {
+            let mut helpers: List[(u8, u32)] = []
+            if discover {
                 let added = rd32(buf, mut pos, mut ok)
                 if !ok || added > (list.len(buf) - pos) / 5 {
                     return false
                 }
-                let mut helpers: List[(u8, u32)] = list.with_capacity(added)
+                list.reserve(mut helpers, added)
                 for _ in 0u64 .. added {
                     let kind = rd8(buf, mut pos, mut ok)
                     let ty: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
                     list.push(mut helpers, (kind, ty))
                 }
+            }
+            if weight > 0 {
                 let edges = read_edges(buf, mut pos, mut ok)
                 let indexed = rd8(buf, mut pos, mut ok) != 0
                 let queries = read_edges(buf, mut pos, mut ok)
@@ -1620,7 +1639,7 @@ fn cold_dispatch(
                 }
                 ir.dup(row.additions)
             } else {
-                []
+                take helpers
             }
             ir.map_insert(mut ready.index, id, list.len(ready.rows))
             list.push(
@@ -1682,6 +1701,30 @@ fn read_digest(buf: Bytes, mut pos: u64, mut ok: bool) -> Digest {
 // Keep large encodes off the discovery path. A wave needs only outgoing
 // edges and the helper numbers assigned by preceding bodies. Fingerprint
 // delayed bodies together once those numbers are final across waves.
+// Each discovering worker starts this body at the wave's helper base.
+// Its digest uses canonical callee slots. Resolve the worker-local IDs
+// in queue order before following edges or publishing the compiled member.
+fn place_discovery(mut row: ColdMember, mut p: lower.Program, n: u64, base: u64) {
+    let mut remap: List[u32] = list.with_capacity(list.len(row.additions))
+    for (kind, ty) in row.additions {
+        let k = intern_wave_helper(mut p, kind, ty)
+        list.push(mut remap, ir.narrow(n + k))
+    }
+    for j in 0u64 .. list.len(row.edges) {
+        row.edges[j] = remap_wave_fn(row.edges[j], base, remap)
+    }
+    for j in 0u64 .. list.len(row.callees) {
+        row.callees[j] = remap_wave_fn(row.callees[j], base, remap)
+    }
+    if let Some(mut item) = row.item {
+        for j in 0u64 .. list.len(item.refs) {
+            if let member.Function(f) = item.refs[j].target {
+                item.refs[j].target = member.Function(remap_wave_fn(f, base, remap))
+            }
+        }
+    }
+}
+
 fn cold_members(
     s: Session,
     mut batch: Batch,
@@ -1736,6 +1779,14 @@ fn cold_members(
             let id = queue[next]
             next += 1
             if let Some(slot) = ir.map_get(ready.index, id) {
+                if let Some(mut item) = ready.rows[slot] {
+                    if !list.is_empty(item.additions) {
+                        place_discovery(mut item, mut p, n, h_base)
+                        while list.len(reached) < n + list.len(p.helpers) {
+                            list.push(mut reached, false)
+                        }
+                    }
+                }
                 let Some(item) = view ready.rows[slot] else {
                     return empty_cold_rows()
                 }
