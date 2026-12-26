@@ -768,6 +768,46 @@ fn lowering_pages_replay_only_authenticated_rows() {
     }
 }
 
+@test
+fn four_insertions_and_removals_relocate_packed_reads_without_unpacking() {
+    let prefix =
+        "fn one() -> u64 { 1 }\nfn two() -> u64 { 2 }\nfn three() -> u64 { 3 }\nfn four() -> u64 { 4 }\n"
+    let mut pages: List[Bytes] = []
+    let mut prior = reuse_build(
+        page_program(0),
+        true,
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    for step in 1u64 .. 5 {
+        let text = if step <= 2 {
+            swap(page_program(step), "fn part72(", "\(prefix)fn part72(")
+        } else {
+            page_program(step)
+        }
+        let ReuseOutcome(
+            checkpoint: take cp,
+            members: take members,
+            lowering: take saved,
+            ..,
+        ) = take prior
+        prior = reuse_build(
+            text,
+            true,
+            take cp,
+            take members,
+            restart_pages(take saved, 0, mut pages),
+        )
+        let cold = reuse_clean_link(text, true)
+        inc_assert_parity(prior.link, cold)
+        assert(prior.link.members == cold.members)
+        assert(prior.decoded == 0)
+        assert_replayed_state("after insertion", prior.replayed_by_name, "part130", true)
+        assert_replayed_state("before insertion", prior.replayed_by_name, "part32", true)
+    }
+}
+
 fn lowering_edit_source(n: u64, step: u64) -> String {
     let left = if step == 0 {
         21u64
@@ -1203,6 +1243,15 @@ fn plan_edit_cases() -> List[(String, List[String])] {
     let copies =
         "fn fixed[T](x: T) -> i64 { return 7 }\nfn changed(x: i64) -> i64 { return x + @ }\nfn main() -> i64 { changed(fixed(true)) }\n"
     list.push(mut cases, (copies, ["11", "12", "13", "11"]))
+    let callback =
+        #|fn up(x: i64) -> i64 { x + 1 }
+        #|fn down(x: i64) -> i64 { x - 1 }
+        #|fn apply(x: i64, f: scoped fn(i64) -> i64) -> i64 { f(x) }
+        #|fn changed(x: i64) -> i64 { return x + @ }
+        #|fn main() -> i64 { apply(changed(9), up) }
+        #|
+    list.push(mut cases, (clone(callback), ["11", "12", "13", "11"]))
+    list.push(mut cases, (swap(swap(callback, "@", "11"), ", up)", ", @)"), ["up", "down", "up"]))
     take cases
 }
 
@@ -1263,7 +1312,9 @@ fn delta_plan_preserves_members_and_executables_across_reachability_and_embeddin
                 let lowering = native.take_lowering(mut warm)
                 assert(
                     native.used_delta_plan(lowering)
-                        == ((case == 0 || case == 4) && step != 0), "case \(case), step \(step)",
+                        == (
+                            (case == 0 || case == 4 || case == 5) && step != 0
+                        ), "case \(case), step \(step)",
                 )
                 facts = restart_pages(take lowering, 0, mut pages)
             }
@@ -1478,6 +1529,9 @@ fn carried_pages_follow_inline_and_callback_reads_across_exports() {
         assert(saved.schedule == empty.schedule)
         if step == 1 || step == 2 {
             assert(barrier_count(c, "schedule_matched") > 0)
+            assert(barrier_count(c, "bound_headers") == list.len(m.functions))
+        } else {
+            assert(barrier_count(c, "bound_headers") == 0)
         }
         let mut warm = native.encoded_incremental(
             code.describe(encode_body_key),
@@ -1515,6 +1569,29 @@ fn carried_pages_follow_inline_and_callback_reads_across_exports() {
         facts = restart_pages(native.take_lowering(mut warm), damage, mut pages)
         assert(list.len(pages) > 5)
     }
+}
+
+@test
+fn damaged_bound_headers_run_the_regular_header_pass() {
+    let source = resumed_program()
+    let mut before = read_resumed(source)
+    let mut saved = check.no_checkpoint()
+    let _ = barrier_turn(mut saved, mut before)
+    let mut at = 0u64
+    while at < list.len(saved.facts) && list.word_le::[u64](saved.facts, at) != 10 {
+        at += 48 + list.word_le::[u64](saved.facts, at + 8)
+    }
+    assert(at + 48 < list.len(saved.facts))
+    saved.facts[at + 48] ^= 1
+    let edit = swap(source, "same(1u32) + same(true)", "same(2u32) + same(false)")
+    let mut warm = read_resumed(edit)
+    let mut cold = read_resumed(edit)
+    let checked = barrier_turn(mut saved, mut warm)
+    let mut empty = check.no_checkpoint()
+    let fresh = barrier_turn(mut empty, mut cold)
+    assert(barrier_count(checked, "bound_headers") == 0)
+    barrier_parity(checked, fresh)
+    assert(saved.facts == empty.facts)
 }
 
 @test
@@ -1569,7 +1646,9 @@ fn deferred_types_keep_numbering_and_only_requested_columns_are_filled() {
     let mut stats = compile_stats.check_stats(true)
     let mut candidates = list.filled(list.len(m.functions), false)
     for k in 0u64 .. 65 {
-        candidates[wf_fn_index(m, "read\(k)")] = true
+        // Only a few have a saved native member. Unreachable bodies still
+        // keep their numbered type prefix without filling their columns.
+        candidates[wf_fn_index(m, "read\(k)")] = k < 4
     }
     let mut c = match check.check_build(
         mut saved,
@@ -1598,6 +1677,56 @@ fn deferred_types_keep_numbering_and_only_requested_columns_are_filled() {
     assert(c.stats.words[opened] == before + 1 && map.len(c.unread.rows) == 64)
     assert(check.load_columns(m, mut c, made, []))
     barrier_parity(c, cold)
+}
+
+@test
+fn deferred_literals_and_copy_requests_keep_their_original_numbers() {
+    let source =
+        #|fn same[T](x: T) -> u64 { 7 }
+        #|fn first() -> String { if same(2u32) == 7 { "first" } else { "other" } }
+        #|fn second() -> String { "second" }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(first() == "first" && second() == "second")
+        #|    Ok(())
+        #|}
+        #|
+    let mut before = read_single(source)
+    let mut saved = check.no_checkpoint()
+    let _ = barrier_turn(mut saved, mut before)
+    let edit = swap(source, "second() == ", "second() != ")
+    let mut warm = read_single(edit)
+    let mut cold = read_single(edit)
+    let mut empty = check.no_checkpoint()
+    let fresh = barrier_turn(mut empty, mut cold)
+    let entry = resumed_entry(warm, 16777216)
+    let input = check.build_input(warm, Some(clone(entry)), Some([1; 8]), saved)
+    let mut made = check.no_checkpoint()
+    let mut count = 0u64
+    let mut stats = compile_stats.check_stats(true)
+    let candidates = list.filled(list.len(before.functions), false)
+    let mut c = match check.check_build(
+        mut saved,
+        mut made,
+        take input,
+        mut warm,
+        entry,
+        take candidates,
+        mut count,
+        mut stats,
+    ) {
+        Ok(take x) => take x,
+        Error(rows) => fail(rows[0].message),
+    }
+    let first = wf_fn_index(warm, "first")
+    let second = wf_fn_index(warm, "second")
+    assert(check.left_unread(warm, c, first) && check.left_unread(warm, c, second))
+    assert(count == 1 && c.statics == fresh.statics && c.tys == fresh.tys)
+    let mut want = list.filled(list.len(warm.functions), false)
+    want[second] = true
+    assert(check.load_columns(warm, mut c, made, want))
+    assert(check.left_unread(warm, c, first) && !check.left_unread(warm, c, second))
+    assert(check.load_columns(warm, mut c, made, []))
+    barrier_parity(c, fresh)
 }
 
 @test

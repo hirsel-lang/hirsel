@@ -302,7 +302,8 @@ pub fn accept_index_slice(mut saved: Lowering, addr: (Inline[u8, 32], u64), take
 
 fn same_lowering_page(saved: Lowering, first: u64, end: u64) -> bool {
     let f = view saved.facts
-    if first / LOWERING_ROWS >= list.len(f.backing) {
+    if first / LOWERING_ROWS >= list.len(f.backing)
+        || f.backing[first / LOWERING_ROWS].length == 0 {
         return false
     }
     for i in first .. end {
@@ -452,7 +453,9 @@ fn proof_fingerprint(saved: Lowering, i: u64) -> Option[Digest] {
 }
 
 fn unpack_discoveries(mut s: Session, cache: FactCache, mut batch: Batch) {
-    if list.is_empty(s.inputs.facts.backing) || cache.preserve_fact_slots && !s.inputs.carry {
+    if list.is_empty(s.inputs.facts.backing)
+        || cache.relocate
+        || cache.preserve_fact_slots && !s.inputs.carry {
         return
     }
     for i in 0u64 .. list.len(s.inputs.fn_proofs) {
@@ -467,6 +470,70 @@ fn unpack_discoveries(mut s: Session, cache: FactCache, mut batch: Batch) {
             s.inputs.fn_proofs[i] = Some(take row)
         }
     }
+}
+
+// A moved function still owns the same symbolic edges. Only the intern
+// numbers of outside reads refer to the old fact tables. Each was checked
+// by validate_outside before this member was accepted into the walk.
+fn relocate_reads(cache: FactCache, raw: Bytes, mut dst: Bytes) {
+    let start = list.len(dst)
+    ir.extend(mut dst, raw)
+    for k in 0u64 .. count_at(raw, OUTSIDE_AT) {
+        let at = OUTSIDE_AT + 4 + k * READ_WIDTH
+        let old = count_at(raw, at + 1)
+        let slot = if raw[at] == lower.CONSTANT_VALUE {
+            cache.old_const_to_new[old]
+        } else if raw[at] == lower.TARGETS {
+            cache.old_target_to_new[old]
+        } else if raw[at] == lower.HELD_PAYLOADS {
+            cache.old_held_to_new[old]
+        } else {
+            cache.old_to_new[old]
+        }
+        if int.widen(slot) != old {
+            ir.set_word_le(mut dst, start + at + 1, slot)
+        }
+    }
+}
+
+fn relocate_discoveries(saved: SavedFacts, cache: FactCache, mut batch: Batch) {
+    let n = list.len(batch.next.facts.names)
+    let mut places: List[u32] = []
+    ir.fill(mut places, n, check.NONE)
+    for (i, old) in replace(mut batch.kept_proofs, []) {
+        places[i] = ir.narrow(old)
+    }
+    let mut kept: Bytes = []
+    ir.fill(mut kept, n, 0u8)
+    let mut first = 0u64
+    while first < n {
+        let end = order.min(first + LOWERING_ROWS, n)
+        let mut raw: Bytes = []
+        ir.fill(mut raw, 4 * (end - first + 1), 0u8)
+        for i in first .. end {
+            let at: u32 = ir.narrow(list.len(raw))
+            ir.set_word_le(mut raw, (i - first) * 4, at)
+            write_facts(mut raw, batch.next.facts, i)
+            if places[i] != check.NONE {
+                if let Some(old) = proof_bytes(saved, int.widen(places[i])) {
+                    relocate_reads(cache, old, mut raw)
+                    kept[i] = 1
+                }
+            }
+        }
+        let after: u32 = ir.narrow(list.len(raw))
+        ir.set_word_le(mut raw, (end - first) * 4, after)
+        let page = first / LOWERING_ROWS
+        // A zero length means this slice has no stored address yet.
+        let mut part = LoweringPage(hash: [0; 32], length: 0, data: take raw)
+        if page < list.len(saved.backing) && part.data == saved.backing[page].data {
+            part.hash = saved.backing[page].hash
+            part.length = saved.backing[page].length
+        }
+        ir.push(mut batch.next.facts.backing, take part)
+        first = end
+    }
+    batch.next.facts.retained = take kept
 }
 
 fn packed_slot(raw: Bytes) -> Option[u32] {
@@ -604,7 +671,7 @@ fn replay_packed(
     note_inline_reads(mut batch.next.facts, i, embedded)
     ir.map_insert(mut batch.next.slots, id, (fingerprint, replace(mut calls[1], [])))
     if member_id < n {
-        ir.push(mut batch.kept_proofs, (i, i))
+        ir.push(mut batch.kept_proofs, (i, option.unwrap_or(old_fn_slot(cache, i), i)))
     } else {
         ir.map_insert(
             mut batch.next.facts.callbacks,
@@ -637,7 +704,7 @@ type LoweringPlanSummary: codec {
     numbers: List[u32],
     sources: List[u32],
     task_offset: u64,
-    pool: Digest,
+    observed: List[u32],
     types_count: u64,
     delta: bool,
 }
@@ -649,12 +716,46 @@ pkg fn used_delta_plan(saved: Lowering) -> bool {
     false
 }
 
+fn plan_intrinsic(m: source.syntax.Module, i: u64) -> bool {
+    i < list.len(m.functions)
+        && m.functions[i].private_kernel
+        && check.signature_only(m.functions[i])
+}
+
+// Only source locations and whole-pool observations need extra validation.
+// Canonical string operands themselves are rebound by stored_member.
+fn independent_literals(raw: Bytes) -> bool {
+    let at = after_list(raw, after_list(raw, OUTSIDE_AT, READ_WIDTH), 4)
+    count_at(raw, at) == 0 && count_at(raw, at + 4) == 0
+}
+
+fn independent_member(inputs: Inputs, batch: Batch, i: u64) -> bool {
+    if let Some(row) = view batch.next.fn_proofs[i] {
+        return row.pool_digest == None && option.is_none(view row.site)
+    }
+    if let Some(raw) = proof_bytes(batch.next.facts, i) {
+        return independent_literals(raw)
+    }
+    if i >= list.len(inputs.facts.names) || inputs.facts.names[i] != batch.next.facts.names[i] {
+        return false
+    }
+    if i < list.len(inputs.fn_proofs) {
+        if let Some(row) = view inputs.fn_proofs[i] {
+            return row.pool_digest == None && option.is_none(view row.site)
+        }
+    }
+    if let Some(raw) = proof_bytes(inputs.facts, i) {
+        return independent_literals(raw)
+    }
+    false
+}
+
 fn save_plan(
     m: source.syntax.Module,
     c: check.Checked,
+    inputs: Inputs,
     mut batch: Batch,
     mut p: lower.Program,
-    mut idx: check.LoweringIndex,
     members: List[member.Member],
     first: u64,
 ) -> Option[LoweringPlanSummary] {
@@ -662,7 +763,6 @@ fn save_plan(
     let n = list.len(c.signatures)
     if c.test_entry
         || !list.is_empty(c.test_dispatch)
-        || !map.is_empty(p.callbacks)
         || list.len(batch.next.facts.names) != n
         || list.len(c.texts) > list.len(m.functions)
         || list.len(c.texts) < list.len(m.functions) && list.len(c.proofs) != list.len(m.functions)
@@ -672,6 +772,7 @@ fn save_plan(
         return None
     }
     let row_start = list.len(batch.next.rows) - (list.len(members) - first)
+    let mut observed: List[u32] = []
     let mut walk: List[PlannedMember] = list.with_capacity(list.len(members) - first)
     for k in first .. list.len(members) {
         let item = view members[k]
@@ -680,10 +781,22 @@ fn save_plan(
         }
         let (key, callees) = view map.get(batch.next.slots, id)?
         let i: u64 = int.widen(id)
-        if i < n
-            && option.is_none(view batch.next.fn_proofs[i])
-            && !batch.next.rows[row_start + (k - first)].replayed {
-            return None
+        if i < n && !plan_intrinsic(m, i) {
+            if option.is_none(view batch.next.fn_proofs[i])
+                && !batch.next.rows[row_start + (k - first)].replayed {
+                return None
+            }
+            if !independent_member(inputs, batch, i) {
+                ir.push(mut observed, id)
+            }
+        } else if i >= n && lower.is_callback_variant(p.helpers[i - n].0) {
+            let (key, raw) = view map.get(batch.next.facts.callbacks, p.helpers[i - n])?
+            if key != convention_digest(p, int.widen(p.helpers[i - n].1)) || !valid_discovery(raw) {
+                return None
+            }
+            if !independent_literals(raw) {
+                ir.push(mut observed, id)
+            }
         }
         ir.push(
             mut walk,
@@ -697,6 +810,7 @@ fn save_plan(
             ),
         )
     }
+    lower.save_plan_sources(m, c, mut batch.next.probes, batch.next.index)
     Some(LoweringPlanSummary(
         base: base,
         omit_frames: batch.omit_frames,
@@ -707,7 +821,7 @@ fn save_plan(
         numbers: ir.dup(c.numbers),
         sources: ir.dup(c.source_numbers.numbers),
         task_offset: c.task_offset,
-        pool: check.statics_pool_digest(c, mut idx),
+        observed: take observed,
         types_count: list.len(c.tys),
         delta: false,
     ))

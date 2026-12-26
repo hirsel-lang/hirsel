@@ -133,6 +133,7 @@ type FactCache {
     has_saved: bool,
     same_layout: bool,
     preserve_fact_slots: bool,
+    relocate: bool,
     fast_sigs: bool,
     type_decls_ok: bool,
     cur_n: u64,
@@ -168,6 +169,7 @@ fn empty_fact_cache() -> FactCache {
         has_saved: false,
         same_layout: false,
         preserve_fact_slots: false,
+        relocate: false,
         fast_sigs: false,
         type_decls_ok: false,
         cur_n: 0,
@@ -432,6 +434,12 @@ fn init_fact_cache(
     cache.has_saved = has_saved
     cache.same_layout = same_layout
     cache.preserve_fact_slots = preserve_fact_slots
+    cache
+        .relocate = has_saved
+        && !same_layout
+        && !s.inputs.carry
+        && !list.is_empty(saved.backing)
+        && saved.names != batch.next.facts.names
     cache.fast_sigs = fast_sigs
     cache.type_decls_ok = type_decls_ok
     cache.cur_n = n
@@ -1507,6 +1515,10 @@ fn validate_outside(
         }
         if new_id != old_id {
             if !list.is_empty(packed) {
+                // Relocated rows use these validated slot maps when the walk closes.
+                if cache.relocate {
+                    continue
+                }
                 return Error(ReadChanged("outside_remap"))
             }
             if !remapped {
@@ -1659,7 +1671,7 @@ fn replay_member_discovery(
             },
         )
     }
-    if cache.preserve_fact_slots
+    if (cache.preserve_fact_slots || cache.relocate)
         && !s.inputs.carry
         && option.is_none(view s.inputs.fn_proofs[old_i]) {
         if let Some(raw) = proof_bytes(s.inputs.facts, old_i) {
@@ -2142,7 +2154,7 @@ fn fn_proof_header_holds(
     let Some(old_i) = old_fn_slot(cache, i) else {
         return false
     }
-    if cache.preserve_fact_slots
+    if (cache.preserve_fact_slots || cache.relocate)
         && !s.inputs.carry
         && option.is_none(view s.inputs.fn_proofs[old_i]) {
         if let Some(raw) = proof_bytes(s.inputs.facts, old_i) {
@@ -2200,7 +2212,7 @@ fn fn_replay_checks_out(
     let Some(old_i) = old_fn_slot(cache, i) else {
         return false
     }
-    if cache.preserve_fact_slots
+    if (cache.preserve_fact_slots || cache.relocate)
         && !s.inputs.carry
         && option.is_none(view s.inputs.fn_proofs[old_i]) {
         if let Some(raw) = proof_bytes(s.inputs.facts, old_i) {
@@ -2769,6 +2781,7 @@ fn prepare_delta_body(
         return None
     }
     if !list.is_empty(core.helpers)
+        || lower.has_needed_bodies(p.needed_bodies)
         || !same_outside(inputs.facts, proof, core)
         || save_refs(m, c, p, mut idx, core.functions)? != proof.edges
         || option.is_some(view proof.site) != !list.is_empty(core.body.sites) {
@@ -2866,8 +2879,7 @@ fn delta_columns(
     if check.lowering_base(m, c, mut idx, flags) != plan.base
         || check.fn_ids_view(idx) != facts.names
         || check.signature_env_digest(m, c, mut idx) != facts.sig_env
-        || check.arc_payloads_key(m, c, mut idx) != facts.arc_payloads
-        || check.statics_pool_digest(c, mut idx) != plan.pool {
+        || check.arc_payloads_key(m, c, mut idx) != facts.arc_payloads {
         return None
     }
     for (ty, key) in p.table_ids {
@@ -2882,6 +2894,12 @@ fn delta_columns(
             return None
         }
     }
+    for k in 0u64 .. list.len(facts.held_ids) {
+        let held = facts.held_ids[k]
+        if check.held_payloads_key(m, c, mut idx, p.held_takes, held) != facts.held_vals[k] {
+            return None
+        }
+    }
     for k in 0u64 .. list.len(facts.target_tys) {
         let (ft, digest, literals, whole) = facts.target_tys[k]
         if check.lowering_type_digest(m, c, mut idx, ft) != digest
@@ -2889,8 +2907,67 @@ fn delta_columns(
             return None
         }
     }
-    for k in 0u64 .. list.len(p.helpers) {
-        let i = list.len(c.signatures) + k
+    if !list.is_empty(plan.observed) {
+        let mut marks = check.type_marks(c)
+        for id in plan.observed {
+            let n = list.len(c.signatures)
+            let mut i: u64 = int.widen(id)
+            let proof = if i < n {
+                delta_proof(s.inputs, i)?
+            } else {
+                if i - n >= list.len(p.helpers) {
+                    return None
+                }
+                let helper = p.helpers[i - n]
+                let (_, raw) = view map.get(facts.callbacks, helper)?
+                if !valid_discovery(raw) {
+                    return None
+                }
+                i = int.widen(helper.1)
+                unpack_discovery(facts, raw)?
+            }
+            if let Some(pool) = proof.pool_digest {
+                if check.statics_pool_digest(c, mut idx) != pool {
+                    return None
+                }
+            }
+            if let Some(expected) = view proof.site {
+                let mut embedded: List[u64] = []
+                for read in proof.outside {
+                    if read.kind == lower.EMBEDDED {
+                        ir.push(mut embedded, int.widen(read.slot))
+                    }
+                }
+                if check.body_sites_for(m, c, i, embedded, mut marks)? != expected {
+                    return None
+                }
+            }
+        }
+    }
+    for item in plan.order {
+        let i: u64 = int.widen(item.id)
+        if i < list.len(c.signatures) {
+            continue
+        }
+        let k = i - list.len(c.signatures)
+        if k >= list.len(p.helpers) {
+            return None
+        }
+        let (action, arg) = p.helpers[k]
+        if lower.is_callback_variant(action) {
+            let (stamp, raw) = view map.get(facts.callbacks, (action, arg))?
+            if !map.contains(p.callbacks, arg)
+                || stamp != convention_digest(p, int.widen(arg))
+                || !valid_discovery(raw)
+                || digest_at(raw, 0) != plan.base
+                || !slot_matches(packed_slot(raw), ir.narrow(i)) {
+                return None
+            }
+            continue
+        }
+        if lower.is_finalizer_helper(action) || lower.is_fn_helper(action) {
+            continue
+        }
         let key = member_lowering_id(m, c, p, mut idx, i)?
         let row = map.get(s.inputs.proofs, key)?
         if row.own_key != helper_body_key(m, c, p, mut idx, i)? {
@@ -2910,6 +2987,42 @@ fn delta_columns(
         if map.contains(dirty, row.id) {
             replaced += 1
             continue
+        }
+        let i: u64 = int.widen(row.id)
+        let n = list.len(c.signatures)
+        // Intrinsics and adapters have no independent discovery row. Verify
+        // their lowered identity against this exact slot before using it.
+        if plan_intrinsic(m, i)
+            || i >= n
+                && !lower.is_callback_variant(p.helpers[i - n].0)
+                && (
+                    lower.is_finalizer_helper(p.helpers[i - n].0)
+                        || lower.is_fn_helper(p.helpers[i - n].0)
+                ) {
+            let Ok(take core) = lower.core(m, c, row.id, mut p) else {
+                return None
+            }
+            if !list.is_empty(core.helpers) || lower.has_needed_bodies(p.needed_bodies) {
+                return None
+            }
+            let Some((encoder, _)) = view batch.next.prior else {
+                return None
+            }
+            let (
+                key,
+                callees,
+            ) = canonical_digest(
+                m,
+                c,
+                encoder,
+                core.body,
+                core.queries,
+                row.id,
+                target_tag(batch.target),
+            )?
+            if key != row.fingerprint || callees != row.callees {
+                return None
+            }
         }
         let item = stored_member(mut batch, row.id, row.fingerprint, row.callees)?
         if item.exec.frame != row.frame

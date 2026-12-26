@@ -19,11 +19,11 @@ pub type ProofRow: codec + key {
     // What stands for the proof of a body that does nothing a later pass looks for except call:
     // its function, its number of locals, the bytes and the number of its literals, whether it
     // uses a type that no revision can hold (bit 0), has only local columns (bit 1),
-    // or needs its type prefix in body order (bit 2), then its calls.
+    // or needs its prefix in body order (bit 2), then its calls.
     quiet: List[u32]
 }
 
-const LOCAL_TYPES: u32 = 4
+const ORDERED_PREFIX: u32 = 4
 
 type Recording {
     enabled: bool,
@@ -33,6 +33,7 @@ type Recording {
     dep_digest: List[Digest],
     copies: Bytes,
     schedule_rows: Bytes,
+    bound_rows: Bytes,
     copy_inputs: Bytes,
     verified: Bytes,
     undo_rows: List[(u32, ProofRow)],
@@ -92,6 +93,7 @@ fn no_recording() -> Recording {
         dep_digest: [],
         copies: [],
         schedule_rows: [],
+        bound_rows: [],
         copy_inputs: [],
         verified: [],
         undo_rows: [],
@@ -1111,20 +1113,21 @@ fn inspect_recorded(
         let packed = pack_proof(body)
         put_u32(mut out, ir.narrow(i))
         put_digest(mut out, key)
-        let flags = if !list.is_empty(body.visits) {
-            1u8
-        } else if list.is_empty(body.lifted)
+        let asks = !list.is_empty(body.visits)
+        let mut flags = if list.is_empty(body.lifted)
             && list.is_empty(body.called)
-            && list.is_empty(body.statics)
             && body.prelude_resource_off == None
             && !body.program_box {
-            if list.is_empty(body.type_pool) {
+            if !asks && list.is_empty(body.type_pool) && list.is_empty(body.statics) {
                 ir.narrow::[u32, u8](LOCAL_COLUMNS)
             } else {
-                ir.narrow::[u32, u8](LOCAL_COLUMNS | LOCAL_TYPES)
+                ir.narrow::[u32, u8](LOCAL_COLUMNS | ORDERED_PREFIX)
             }
         } else {
             0u8
+        }
+        if asks {
+            flags |= 1
         }
         put_u8(mut out, flags | (proof_tier(m, c, idx, r.tiers, i, body) << 3))
         put_u64(mut out, list.len(packed))
@@ -1487,7 +1490,7 @@ fn finish_proofs(
                     int.widen::[u32, u64](row.quiet[2]),
                     int.widen::[u32, u64](row.quiet[3]),
                 )
-                let columns = row.quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES)
+                let columns = row.quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX)
                 row.quiet = note_calls(m, c, i, nodes, local_base, mut h, numbers)
                 if !list.is_empty(row.quiet) {
                     row.quiet[4] |= columns
@@ -1661,9 +1664,9 @@ fn fresh_row(
     ir.truncate(mut blob, at)
     let constants = share_front(data, pos - n, pos, [], false, mut pool, mut blob)
     let mut quiet: List[u32] = []
-    if !asks {
+    if !asks || flags & ir.narrow::[u32, u8](LOCAL_COLUMNS) != 0 {
         quiet = note_calls(m, c, i, nodes, local_base, mut h, (locals, encoded, count))
-        let columns = int.widen::[u8, u32](flags) & (LOCAL_COLUMNS | LOCAL_TYPES)
+        let columns = int.widen::[u8, u32](flags) & (LOCAL_COLUMNS | ORDERED_PREFIX)
         if columns & LOCAL_COLUMNS != 0 && !list.is_empty(quiet) {
             quiet[4] |= columns
         }
@@ -1825,7 +1828,7 @@ pub fn separate_proofs(mut cp: Checkpoint, deferred: List[bool]) -> List[Bytes] 
         let n = cp.proofs[i].len
         let quiet = view cp.proofs[i].quiet
         let cold = list.len(quiet) >= UNREAD_CALLS
-            && quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES) == LOCAL_COLUMNS
+            && quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX) == LOCAL_COLUMNS
             && int.widen(quiet[0]) < list.len(deferred)
             && deferred[int.widen(quiet[0])]
         if cold {
@@ -1866,7 +1869,7 @@ pub fn proof_pages(cp: Checkpoint, lengths: List[u64], wanted: List[bool]) -> Op
             continue
         }
         if list.len(row.quiet) < UNREAD_CALLS
-            || row.quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES) != LOCAL_COLUMNS {
+            || row.quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX) != LOCAL_COLUMNS {
             return None
         }
         let i: u64 = int.widen(row.quiet[0])
@@ -1960,7 +1963,7 @@ pub fn local_page(rows: List[ProofRow]) -> Option[Bytes] {
             || !list.is_empty(row.views)
             || !list.is_empty(row.lent)
             || list.len(row.quiet) < UNREAD_CALLS
-            || row.quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES) != LOCAL_COLUMNS
+            || row.quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX) != LOCAL_COLUMNS
             || row.name == "" {
             return None
         }
@@ -2014,7 +2017,7 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
             ir.push(mut quiet, ir.word_le(data, pos))
             pos += 4
         }
-        if quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES) != LOCAL_COLUMNS {
+        if quiet[4] & (LOCAL_COLUMNS | ORDERED_PREFIX) != LOCAL_COLUMNS {
             return false
         }
         ir.push(
@@ -2049,6 +2052,8 @@ fn exchange_column[T](mut a: List[T], mut b: List[T]) {
 }
 
 fn exchange_columns(mut c: Ctx, mut checked: Checked) {
+    let literals = replace(mut checked.unread.literals, map.new())
+    checked.unread.literals = replace(mut c.unread.literals, take literals)
     exchange_column(mut c.item.types, mut checked.types)
     exchange_column(mut c.item.kind, mut checked.kind)
     exchange_column(mut c.item.target, mut checked.target)
@@ -2212,8 +2217,10 @@ fn read_body(
     let at: u64 = int.widen(found)
     let i: u64 = int.widen(c.unread.saved[at])
     let row = view r.previous.proofs[int.widen(c.unread.saved[at + 1])]
-    c.unread.encoded -= int.widen(row.quiet[2])
-    c.unread.count -= int.widen(row.quiet[3])
+    if !map.contains(c.unread.literals, i) {
+        c.unread.encoded -= int.widen(row.quiet[2])
+        c.unread.count -= int.widen(row.quiet[3])
+    }
     read_columns(
         m,
         mut c,
@@ -2227,9 +2234,9 @@ fn read_body(
     )
 }
 
-// A deferred body can still introduce types. Intern its prefix at the original
-// point in body order so a later lookup, including a late read, sees the same ids.
-fn number_unread_types(
+// Copies, types and literals must be numbered at the original point in body
+// order. Leave expressions, patterns, locals and argument columns packed.
+fn number_unread_inputs(
     m: source.syntax.Module,
     mut c: Ctx,
     idx: RevIndex,
@@ -2238,7 +2245,7 @@ fn number_unread_types(
 ) -> bool {
     let cp = view r.previous
     let row = view cp.proofs[int.widen(r.rows[i])]
-    if row.quiet[4] & LOCAL_TYPES == 0 {
+    if row.quiet[4] & ORDERED_PREFIX == 0 {
         return true
     }
     if row.start > list.len(cp.blob) || row.len > list.len(cp.blob) - row.start {
@@ -2249,6 +2256,43 @@ fn number_unread_types(
     let front = read_front(cp.strings, cp.blob, mut pos, mut ok, true, false)
     if !ok || pos >= row.start + row.len {
         return false
+    }
+    if row.asks || row.quiet[2] != 0 {
+        let asks = unpack_asks(cp.strings, front.names, cp.blob, mut pos, mut ok)
+        if !ok || pos >= row.start + row.len {
+            return false
+        }
+        let (take remapped, missing) = intern_pool(m, mut c, idx, i, asks.type_pool)
+        let first = token_of(m, m.functions[i].body)
+        if row.asks {
+            enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
+            let ready = replay_visit(m, mut c, idx, first, remapped, asks.generic_reqs, asks.visits)
+            leave_items(mut c)
+            let Ok(Some(true)) = ready else {
+                return false
+            }
+        }
+        if row.quiet[2] != 0 {
+            let statics = par_rd_bytes(cp.blob, mut pos, mut ok)
+            let count = rd_var(cp.blob, mut pos, mut ok)
+            if !ok
+                || pos >= row.start + row.len
+                || list.len(statics) != int.widen(row.quiet[2])
+                || count != int.widen(row.quiet[3])
+                || !statics_fit(list.len(c.statics) + list.len(statics), c.static_count + count) {
+                return false
+            }
+            let Ok(take cursors) = replay_literals(m, mut c, first, statics) else {
+                return false
+            }
+            if list.len(cursors) != count {
+                return false
+            }
+            ir.map_insert(mut c.unread.literals, i, take cursors)
+            c.unread.encoded -= list.len(statics)
+            c.unread.count -= count
+        }
+        return !missing
     }
     let pool = unpack_pool(cp.strings, front.names, cp.blob, mut pos, mut ok)
     if !ok || pos >= row.start + row.len {
