@@ -177,7 +177,7 @@ A `std.prop` property draws its data from `Config.seed`, which these options don
 must read its seed with `std.sim.world.test_seed` and store it there
 ([prop](../core/std/api/prop.md#sim-seeds)).
 
-In the toolchain repository, [seed campaigns](../tools/sim-campaign.md) run seeded tests on fresh
+In the toolchain repository, [simulation campaigns](../tools/sim-campaign.md) run seeded tests on fresh
 seeds and keep their coverage.
 
 ## Work with saved profiles

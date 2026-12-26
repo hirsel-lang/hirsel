@@ -28,7 +28,7 @@ All paths below are relative to `$out/private-faults`.
 | `HIRSEL_DISK_FAULT_RUNTIME` | `linux-x86_64/disk.shell` | `linux-arm64/disk.shell` | `darwin-arm64/sim.shell` |
 | `HIRSEL_DISK_FAULT_ARCHIVE` | `linux-x86_64/disk.a` | `linux-arm64/disk.a` | `darwin-arm64/libhirsel_direct_sim_v1.a` |
 
-Use the W2 shell with `tools/nightly-vopr.sh build` and the disk shell
+Use the W2 shell with `tools/ci/sim build` and the disk shell
 with the [Store fixture builder](../../tools/store-chaos/README.md#disk-fixtures).
 On Darwin, stage the matching archive with the shell in a **private** kit
 using `stage-darwin runtime "$rt_build" "$kit" SIM_DIR "$zig_tbd"` with

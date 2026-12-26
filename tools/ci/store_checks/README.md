@@ -34,7 +34,7 @@ After a disk format change, run `freeze` to replace the corpus and generated sou
 
 ## W2
 
-Use the private W2 shell built by [the nightly driver](../../nightly-vopr.sh). The driver binds the writable night and read-only last-green directories separately. Pass their absolute paths to the fixture for dump and load.
+Use the private W2 shell built by [the simulation runner](../../tools/ci/sim). The driver binds the writable night and read-only last-green directories separately. Pass their absolute paths to the fixture for dump and load.
 
 ```bash
 night="$PWD/$W/night"
