@@ -12,10 +12,11 @@
 // others, then exits 1. `ci/watchdog` (tools/ci/cli tiers) goes red when this timer stops.
 //
 // Run from the timer's share directory (`--dir .`, holding `lock`) under an Exec policy for git,
-// gh and python3 whose `checkout` dir is the timer's checkout. --dry-run logs each dispatch it
+// gh, t3 and python3 whose `checkout` dir is the timer's checkout. --dry-run logs each dispatch and page it
 // would make instead.
 
 type Host {
+    share: Dir,
     out: Stdout,
     err: Stderr,
     tasks: Tasks,
@@ -118,14 +119,15 @@ fn not_due(
     cadence.daily_reason(workflow, recent, now)
 }
 
-fn step(
+fn dispatch(
     h: Host,
     workflow: String,
     head: String,
+    recent: List[Run],
     now: i64,
     dry_run: bool,
 ) -> Result[(), String] waits {
-    let recent = runs(h, workflow)?
+
     if let Some(reason) = not_due(h, workflow, head, recent, now)? {
         log(h, "\(workflow): \(reason)")
         return Ok(())
@@ -146,6 +148,82 @@ fn step(
         log(h, "\(workflow): ci-dispatch exited \(code) at \(cadence.short(head)); next tick")
     }
     Ok(())
+}
+
+const STATE: String = "alert-state.json"
+
+fn read_state(h: Host) -> Result[List[Alert], String] waits {
+    let mut raw = string.new()
+    match std.file.read_string(h.share, mut raw, STATE) {
+        Ok(()) => decode_state(raw),
+        Error(Io(NotFound)) => Ok([]),
+        Error(_) => Error("cannot read \(STATE)"),
+    }
+}
+
+fn page_red(
+    h: Host,
+    workflow: String,
+    recent: List[Run],
+    now: i64,
+    dry_run: bool,
+) -> Result[(), String] waits {
+    let Some(run) = latest(recent) else {
+        return Ok(())
+    }
+    let jobs = if red(run.conclusion) {
+        let reply = output(
+            h,
+            "gh",
+            ["run", "view", "\(run.database_id)", "-R", REPO, "--json", "jobs"],
+        )?
+        failed_jobs(reply)?
+    } else {
+        list.new()
+    }
+    let state = read_state(h)?
+    let mut action = plan(state, workflow, recent, jobs, now)
+    let mut failed = false
+    for n in action.notices {
+        if dry_run {
+            log(h, "would send: t3 thread send \(n.thread) \(n.message)")
+        } else if let Error(
+            msg,
+        ) = output(h, "t3", ["thread", "send", clone(n.thread), clone(n.message)]) {
+            log(h, "\(workflow): could not send \(n.key): \(msg)")
+            let last = list.len(action.next) - 1
+            list.push(mut action.next[last].retry, clone(n.key))
+            failed = true
+        } else {
+            log(h, "\(workflow): sent \(n.key) for \(run.url)")
+        }
+    }
+    if !dry_run {
+        let raw = encode_state(action.next)
+        if raw != encode_state(state) {
+            std.file.replace(h.share, STATE, string.as_bytes(raw)) ?=> |_| "cannot save \(STATE)"
+        }
+    }
+    if failed {
+        return Error("notification delivery failed; retrying unsent pages next tick")
+    }
+    Ok(())
+}
+
+fn step(
+    h: Host,
+    workflow: String,
+    head: String,
+    now: i64,
+    dry_run: bool,
+) -> Result[(), String] waits {
+    let recent = runs(h, workflow)?
+    let pager = page_red(h, workflow, recent, now, dry_run)
+    if let Error(msg) = pager {
+        log(h, "\(workflow): pager failed: \(msg)")
+    }
+    dispatch(h, workflow, head, recent, now, dry_run)?
+    pager
 }
 
 // One timer cycle; true when every workflow's step ran.
@@ -182,7 +260,7 @@ pub fn main(
         let _ = stderr.write(err, "ci-cadence: NOW is not Unix seconds: \(words[1])\n")
         return Error(Exit(status: 2))
     }
-    let h = Host(out: out, err: err, tasks: tasks, programs: x)
+    let h = Host(share: share, out: out, err: err, tasks: tasks, programs: x)
     let Ok(take f) = std.file.open(share, "lock", ReadWrite) else {
         log(h, "cannot open the lock file")
         return Error(Exit(status: 1))

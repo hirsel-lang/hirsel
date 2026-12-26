@@ -10,6 +10,7 @@ fn at(rfc3339: String) -> i64 {
 
 fn run_row(sha: String, status: String, conclusion: Option[String], created: String) -> Run {
     Run(
+        database_id: 51960924262,
         status: clone(status),
         conclusion: clone(conclusion),
         head_sha: clone(sha),
@@ -192,5 +193,199 @@ fn only_a_completed_ci_main_state_makes_head_tested() -> Result[(), String] {
             return Error("a commit with no ci/main is completed: \(none)")
         }
     }
+    Ok(())
+}
+
+@test
+fn run_ids_are_exact_json_integers_and_busy_runs_do_not_mask_red() -> Result[(), String] {
+    let rows = parse_runs(
+        #|[{"databaseId":51964387846,"status":"in_progress","conclusion":"","headSha":"new","url":"busy","createdAt":"2026-12-26T14:55:59Z"},
+        #| {"databaseId":51960924264,"status":"queued","conclusion":null,"headSha":"new","url":"waiting","createdAt":"2026-12-26T14:35:59Z"},
+        #| {"databaseId":51960924263,"status":"completed","conclusion":"cancelled","headSha":"new","url":"skip","createdAt":"2026-12-26T14:30:59Z"},
+        #| {"databaseId":51960924262,"status":"completed","conclusion":"failure","headSha":"old","url":"red","createdAt":"2026-12-26T14:25:38Z"}]
+        ,
+    )?
+    assert(some(hold(rows)))
+    let Some(r) = latest(rows) else {
+        return Error("missing completed run")
+    }
+    assert(r.url == "red" && r.database_id == 51960924262)
+    let alert = plan([], TIER_M, rows, [], at("2026-12-26T15:00:00Z"))
+    assert(alert.notices[0].thread == HOST && alert.next[0].last_sig == "run:failure")
+    assert(alert.next[0].last_run_id == r.database_id)
+    if let Ok(_) = parse_runs(
+        #|[{"databaseId":"42","status":"completed","conclusion":"failure","headSha":"old","url":"red","createdAt":"bad"}]
+        ,
+    ) {
+        return Error("accepted string databaseId")
+    }
+    Ok(())
+}
+
+@test
+fn failed_jobs_and_steps_are_sorted_and_only_red_names_change_the_signature() -> Result[
+    (),
+    String,
+] {
+    let jobs = failed_jobs(
+        #|{"jobs":[{"name":"quinn","conclusion":"timed_out","steps":[]},
+        #|{"name":"ignored","conclusion":"success","steps":[{"name":"git","conclusion":"failure"}]},
+        #|{"name":"compiler","conclusion":"failure","steps":[{"name":"native","conclusion":"timed_out"},{"name":"skip","conclusion":"cancelled"},{"name":"LSP","conclusion":"failure"},{"name":"git","conclusion":"success"}]}]}
+        ,
+    )?
+    assert(list.len(jobs) == 2 && jobs[0].name == "compiler" && jobs[1].name == "quinn")
+    assert(jobs[0].steps == ["LSP", "native"] && list.is_empty(jobs[1].steps))
+    let swapped = failed_jobs(
+        #|{"jobs":[{"name":"compiler","conclusion":"timed_out","steps":[{"name":"LSP","conclusion":"failure"},{"name":"native","conclusion":"failure"}]},
+        #|{"name":"quinn","conclusion":"failure"}]}
+        ,
+    )?
+    let a = failures(jobs, "failure")
+    assert(a.sig == failures(swapped, "timed_out").sig)
+    assert(a.details == "compiler → LSP, native | quinn")
+    assert(list.len(a.owners) == 3)
+    for expected in [COMPILER, DX, NETWORK] {
+        assert(list.contains(a.owners, expected))
+    }
+    assert(failures([], "timed_out").sig == "run:timed_out")
+    Ok(())
+}
+
+@test
+fn active_routes_match_whole_words_and_frozen_areas_use_host() -> Result[(), String] {
+    for (
+        name,
+        expected,
+    ) in [
+        ("compiler / Stage this checkout", COMPILER),
+        ("Native compiler gates", COMPILER),
+        ("CoreIR ownership proof", COMPILER),
+        ("direct", COMPILER),
+        ("native", COMPILER),
+        ("LSP", DX),
+        ("stdlib", DX),
+        ("SDK", DX),
+        ("format", DX),
+        ("cli-args", DX),
+        ("toolchain", DX),
+        ("source-differential", PACKAGES),
+        ("source-laws", PACKAGES),
+        ("pkg", PACKAGES),
+        ("registry", PACKAGES),
+        ("proofs-tla / verdict", PROOFS),
+        ("TLA", PROOFS),
+        ("proofs", PROOFS),
+        ("Store", STORE),
+        ("runner", STORE),
+        ("nightly-vopr", STORE),
+        ("fleet", RUNTIME),
+        ("pack", RUNTIME),
+        ("runtime", RUNTIME),
+        ("serve", RUNTIME),
+        ("place", RUNTIME),
+        ("hirsel prof", PROF),
+        ("git", GIT),
+        ("flate", GIT),
+        ("quinn", NETWORK),
+        ("QUIC", NETWORK),
+        ("HTTP3", NETWORK),
+        ("tls", NETWORK),
+        ("media", NETWORK),
+        ("net_client", NETWORK),
+        ("Fleet game", HOST),
+        ("Pages CMS", HOST),
+        ("Cenote", HOST),
+        ("Figments", HOST),
+        ("Lash", HOST),
+        ("Kyber", HOST),
+        ("Benchmarkus", HOST),
+        ("GitHub profile packaged", HOST),
+    ] {
+        if owner(name) != expected {
+            return Error("wrong route for \(name)")
+        }
+    }
+    Ok(())
+}
+
+fn incident(id: i64, when: String) -> Run {
+    let mut r = run_row(HEAD, "completed", Some("timed_out"), when)
+    r.database_id = id
+    take r
+}
+
+@test
+fn dedup_is_per_workflow_and_signature_and_green_clears_only_its_workflow() -> Result[(), String] {
+    let now = at("2026-12-26T00:00:00Z")
+    let runs: List[Run] = [incident(1, "bad time")]
+    let jobs: List[Job] = [Job(name: "compiler", steps: ["native", "direct"])]
+    let a = plan([], TIER_M, runs, jobs, now)
+    assert(list.len(a.notices) == 1 && a.notices[0].thread == COMPILER)
+    assert(a.next[0].first_red_at == now && a.next[0].last_notified_at == now)
+    let b = plan(decode_state(encode_state(a.next))?, TIER_M, [incident(2, "")], jobs, now + 900)
+    assert(list.is_empty(b.notices) && b.next[0].last_run_id == 2)
+    let c = plan(b.next, TIER_N, runs, jobs, now + 1800)
+    assert(list.len(c.notices) == 1 && list.len(c.next) == 2)
+    let d = plan(c.next, TIER_M, runs, [Job(name: "compiler", steps: ["direct"])], now + 2700)
+    assert(list.len(d.notices) == 1 && d.next[1].first_red_at == now)
+    let e = plan(d.next, TIER_M, [done(HEAD)], [], now + 3600)
+    assert(list.is_empty(e.notices) && list.len(e.next) == 1 && e.next[0].workflow == TIER_N)
+    let f = plan(e.next, TIER_M, runs, jobs, now + 4500)
+    assert(list.len(f.notices) == 1 && f.next[1].first_red_at == now + 4500)
+    Ok(())
+}
+
+@test
+fn old_red_escalates_on_first_sight_then_every_four_hours() -> Result[(), String] {
+    let start = at("2026-12-26T01:00:00Z")
+    let runs: List[
+        Run,
+    ] = [
+        incident(5, "2026-12-26T04:55:00Z"),
+        run_row(HEAD, "completed", Some("cancelled"), ""),
+        run_row(HEAD, "in_progress", None, ""),
+        incident(4, "2026-12-26T01:00:00Z"),
+        done(BASE),
+        incident(1, "2026-12-25T01:00:00Z"),
+    ]
+    let jobs: List[Job] = [Job(name: "vopr", steps: ["runner"])]
+    let a = plan([], VOPR, runs, jobs, start + 14399)
+    assert(list.len(a.notices) == 1 && a.next[0].last_escalated_at == 0)
+    let b = plan([], VOPR, runs, jobs, start + 14400)
+    assert(list.len(b.notices) == 3 && b.notices[0].thread == STORE)
+    assert(b.notices[1].thread == STORE && b.notices[2].thread == LEAD)
+    for part in [
+        "CI escalation",
+        VOPR,
+        "main for 4h 0m",
+        clone(runs[0].url),
+        HEAD,
+        "vopr → runner",
+    ] {
+        assert(string.contains(b.notices[2].message, part))
+    }
+    let short: List[Run] = [clone(runs[0])]
+    let c = plan(decode_state(encode_state(b.next))?, VOPR, short, jobs, start + 28799)
+    assert(list.is_empty(c.notices) && c.next[0].first_red_at == start)
+    let d = plan(c.next, VOPR, short, jobs, start + 28800)
+    assert(list.len(d.notices) == 2 && d.notices[0].thread == STORE && d.notices[1].thread == LEAD)
+    assert(d.next[0].last_escalated_at == start + 28800)
+    Ok(())
+}
+
+@test
+fn retry_only_unsent_pages_and_detect_intervening_green() -> Result[(), String] {
+    let now = at("2026-12-26T05:00:00Z")
+    let runs: List[Run] = [incident(1, "2026-12-26T00:00:00Z")]
+    let mut p = plan([], TIER_N, runs, [], now)
+    let key = clone(p.notices[2].key)
+    list.push(mut p.next[0].retry, take key)
+    let q = plan(decode_state(encode_state(p.next))?, TIER_N, runs, [], now + 900)
+    assert(list.len(q.notices) == 1 && q.notices[0].thread == LEAD)
+    let mut green = done(BASE)
+    green.database_id = 2
+    let r = plan(q.next, TIER_N, [incident(3, "2026-12-26T05:30:00Z"), take green], [], now + 1800)
+    assert(list.len(r.notices) == 1 && r.notices[0].thread == HOST)
+    assert(r.next[0].first_red_at == now + 1800 && r.next[0].last_escalated_at == 0)
     Ok(())
 }
