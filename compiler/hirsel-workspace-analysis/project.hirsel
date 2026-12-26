@@ -520,10 +520,16 @@ fn build_facts_json(
     line_text: String,
     declared: Option[String],
     required: Option[String],
+    comparison: Option[String],
     secondary: List[String],
     missing: List[String],
 ) -> String {
-    let mut out = "{\"comparison\":null,\"declared\":"
+    let mut out = "{\"comparison\":"
+    match comparison {
+        Some(c) => string.push(mut out, c),
+        None => string.push(mut out, "null"),
+    }
+    string.push(mut out, ",\"declared\":")
     push_json_opt_str(mut out, declared)
     push_missing_patterns(mut out, missing)
     string.push(
@@ -553,7 +559,7 @@ fn data_module_path(mod_path: String) -> String {
     clone(mod_path)
 }
 
-fn push_cause_span(
+pub fn push_cause_span(
     src: Bytes,
     units: List[source.syntax.Unit],
     is_single_root: bool,
@@ -751,6 +757,7 @@ fn project_span_diag(
             line_text,
             clone(declared),
             clone(required),
+            None,
             secondary,
             missing,
         ))
@@ -776,6 +783,476 @@ fn project_span_diag(
     )
 }
 
+fn tok_text_p(m: source.syntax.Module, tok: u32) -> String {
+    let sp = source.lex.span_of(source.syntax.token(m, tok))
+    let s: u64 = int.widen(sp.start)
+    let e = s + int.widen(sp.len)
+    if e <= list.len(m.source) {
+        match string.from_utf8(clone(list.slice(m.source, s, e))) {
+            Ok(take t) => t,
+            Error(_) => "",
+        }
+    } else {
+        ""
+    }
+}
+
+fn type_head_span(m: source.syntax.Module, tid: source.syntax.TypeId) -> source.lex.Span {
+    match source.syntax.type_expr_of(m, tid) {
+        Named(name: n, ..) => source.lex.span_of(source.syntax.token(m, n)),
+        Qualified(module: md, name: n, ..) => {
+            let a = source.lex.span_of(source.syntax.token(m, md))
+            let b = source.lex.span_of(source.syntax.token(m, n))
+            let end_b: u64 = int.widen(b.start) + int.widen(b.len)
+            let start_a: u64 = int.widen(a.start)
+            let len = if end_b >= start_a {
+                end_b - start_a
+            } else {
+                int.widen(a.len)
+            }
+            source.lex.Span(start: a.start, len: int.narrow(len))
+        },
+        UnitType(token: t) => source.lex.span_of(source.syntax.token(m, t)),
+        Inferred(token: t) => source.lex.span_of(source.syntax.token(m, t)),
+        TupleType(token: t, ..)
+            | BoundTerms(token: t, ..) => source.lex.span_of(source.syntax.token(m, t)),
+        FnType(token: t, ..) => source.lex.span_of(source.syntax.token(m, t)),
+    }
+}
+
+fn fn_def_path(m: source.syntax.Module, fi: u64) -> String {
+    let f = view m.functions[fi]
+    let uid: u64 = int.widen(f.unit)
+    let name = tok_text_p(m, f.name)
+    if uid >= list.len(m.units) {
+        return take name
+    }
+    let u = view m.units[uid]
+    let pid: u64 = int.widen(u.package)
+    let mut out = if pid < list.len(m.packages) {
+        clone(m.packages[pid].id)
+    } else {
+        string.new()
+    }
+    for seg in u.module {
+        if !string.is_empty(out) {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, seg)
+    }
+    if !string.is_empty(out) {
+        string.push(mut out, "/")
+    }
+    string.push(mut out, name)
+    take out
+}
+
+pub fn resolve_expr_fn(
+    m: source.syntax.Module,
+    call_unit_idx: u64,
+    eid: source.syntax.ExprId,
+) -> Option[u64] {
+    if call_unit_idx >= list.len(m.units) {
+        return None
+    }
+    let call_pkg: u32 = m.units[call_unit_idx].package
+    let pid: u64 = int.widen(call_pkg)
+    match source.syntax.expr(m, eid) {
+        Name(token: tok) => {
+            let wanted = tok_text_p(m, tok)
+            for fi in 0u64 .. list.len(m.functions) {
+                let f = view m.functions[fi]
+                let fuid: u64 = int.widen(f.unit)
+                if fuid < list.len(m.units)
+                    && m.units[fuid].package == call_pkg
+                    && tok_text_p(m, f.name) == wanted {
+                    return Some(fi)
+                }
+            }
+            None
+        },
+        Field(base: b, name: fn_tok) => {
+            let wanted = tok_text_p(m, fn_tok)
+            let mut segs: List[String] = list.new()
+            let mut cur = b
+            let mut root_alias = string.new()
+            for _ in 0u64 .. 8u64 {
+                match source.syntax.expr(m, cur) {
+                    Name(token: t) => {
+                        root_alias = tok_text_p(m, t)
+                        break
+                    },
+                    Field(base: inner, name: seg_tok) => {
+                        list.push(mut segs, tok_text_p(m, seg_tok))
+                        cur = inner
+                    },
+                    _ => return None,
+                }
+            }
+            if string.is_empty(root_alias) || pid >= list.len(m.packages) {
+                return None
+            }
+            let mut target_pkg_opt: Option[u32] = None
+            for bind in m.packages[pid].aliases {
+                if bind.alias == root_alias {
+                    target_pkg_opt = Some(bind.package)
+                    break
+                }
+            }
+            let target_pkg = target_pkg_opt?
+            let mut fallback: Option[u64] = None
+            for fi in 0u64 .. list.len(m.functions) {
+                let f = view m.functions[fi]
+                let fuid: u64 = int.widen(f.unit)
+                if fuid >= list.len(m.units) {
+                    continue
+                }
+                let fu = view m.units[fuid]
+                if fu.package != target_pkg || tok_text_p(m, f.name) != wanted {
+                    continue
+                }
+                if list.is_empty(segs) {
+                    return Some(fi)
+                }
+                if list.len(fu.module) >= list.len(segs) {
+                    let mut ok = true
+                    let slen = list.len(segs)
+                    let mlen = list.len(fu.module)
+                    for k in 0u64 .. slen {
+                        if fu.module[mlen - 1 - k] != segs[k] {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok {
+                        return Some(fi)
+                    }
+                }
+                if option.is_none(fallback) {
+                    fallback = Some(fi)
+                }
+            }
+            fallback
+        },
+        _ => None,
+    }
+}
+
+fn mode_label(mode: u8) -> String {
+    if mode == source.syntax.MUT {
+        return "mut"
+    }
+    if mode == source.syntax.TAKE {
+        return "take"
+    }
+    if mode == source.syntax.BYTE_COUNT {
+        return "bytes"
+    }
+    if mode == source.syntax.STEP_COUNT {
+        return "steps"
+    }
+    "view"
+}
+
+fn project_with_causes(
+    src: Bytes,
+    units: List[source.syntax.Unit],
+    is_single_root: bool,
+    rule: String,
+    span: source.lex.Span,
+    message: String,
+    declared: Option[String],
+    required: Option[String],
+    comparison: Option[String],
+    take causes: List[Cause],
+    take secondary: List[String],
+) -> DiagnosticRow {
+    let raw_start: u64 = int.widen(span.start)
+    let raw_end: u64 = raw_start + int.widen(span.len)
+    let (
+        mod_path,
+        rel_start,
+        rel_end,
+        line,
+        col,
+        end_line,
+        end_col,
+        line_text,
+    ) = match find_unit_index(units, raw_start) {
+        Some(idx) => {
+            let u = view units[idx]
+            let unit_bytes = list.slice(src, u.start, u.start + u.len)
+            let rs = if raw_start >= u.start {
+                raw_start - u.start
+            } else {
+                0u64
+            }
+            let re = if raw_end >= u.start {
+                raw_end - u.start
+            } else {
+                rs
+            }
+            let re_clamped = if re > u.len {
+                u.len
+            } else {
+                re
+            }
+            let (l0, c0) = line_col_1based(unit_bytes, rs)
+            let (l1, c1) = line_col_1based(unit_bytes, re_clamped)
+            let lt = extract_line_text(unit_bytes, rs)
+            (snapshot_unit_path(u.name, is_single_root), rs, re_clamped, l0, c0, l1, c1, lt)
+        },
+        None => ("", raw_start, raw_end, 1u64, 1u64, 1u64, 1u64, ""),
+    }
+    let facts_json = Some(build_facts_json(
+        clone(rule),
+        data_module_path(mod_path),
+        rel_start,
+        rel_end,
+        line,
+        col,
+        end_line,
+        end_col,
+        line_text,
+        clone(declared),
+        clone(required),
+        comparison,
+        secondary,
+        [],
+    ))
+    DiagnosticRow(
+        rule: clone(rule),
+        at: Span(
+            file: clone(mod_path),
+            line: line,
+            column: col,
+            end_line: end_line,
+            end_column: end_col,
+        ),
+        primary: Some(Origin(path: take mod_path, start: rel_start, end: rel_end)),
+        message: clone(message),
+        declared: clone(declared),
+        required: clone(required),
+        causes: take causes,
+        fixes: list.new(),
+        facts_json: take facts_json,
+    )
+}
+
+fn call_type_mismatch_project(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    span: source.lex.Span,
+    message: String,
+    declared: String,
+    required: String,
+) -> Option[DiagnosticRow] {
+    let uid = find_unit_index(m.units, int.widen(span.start))?
+    let mut callee_opt: Option[source.syntax.ExprId] = None
+    let expr_count = source.syntax.expr_count(m)
+    for ei in 0u64 .. expr_count {
+        let eid = source.syntax.ExprId(index: int.narrow(ei))
+        let Call(callee: callee, ..) = source.syntax.expr(m, eid) else {
+            continue
+        }
+        let sp = source.syntax.expr_span(m, eid)
+        if sp.start == span.start && sp.len == span.len {
+            callee_opt = Some(callee)
+            break
+        }
+    }
+    let callee = callee_opt?
+    let callee_fi = resolve_expr_fn(m, uid, callee)?
+    let callee_fn = view m.functions[callee_fi]
+    let ret_tid = callee_fn.result?
+    let def_path = fn_def_path(m, callee_fi)
+    let sig_label = "\(def_path)() -> \(declared)"
+    let mut causes: List[Cause] = list.new()
+    let mut secondary: List[String] = list.new()
+    push_cause_span(
+        m.source,
+        m.units,
+        is_single_root,
+        mut causes,
+        mut secondary,
+        source.lex.span_of(source.syntax.token(m, callee_fn.name)),
+        DeclaredHere,
+        clone(sig_label),
+        "declared_here",
+    )
+    push_cause_span(
+        m.source,
+        m.units,
+        is_single_root,
+        mut causes,
+        mut secondary,
+        type_head_span(m, ret_tid),
+        ConflictsHere, "result uses \(declared)",
+        "conflicts_here",
+    )
+    let mut cmp = "{\"call\":{\"definition\":"
+    std.json.push_quoted(mut cmp, def_path)
+    string.push(mut cmp, ",\"producer\":")
+    std.json.push_quoted(mut cmp, def_path)
+    string.push(mut cmp, ",\"site\":{\"primary\":true}},\"expected\":{\"path\":[],\"value\":")
+    std.json.push_quoted(mut cmp, required)
+    string.push(
+        mut cmp,
+        "},\"kind\":\"type\",\"origin\":{\"kind\":\"expected_result\"},\"partial\":false,\"provided\":{\"path\":[],\"site\":{\"secondary\":1},\"value\":",
+    )
+    std.json.push_quoted(mut cmp, declared)
+    string.push(mut cmp, "}}")
+    Some(project_with_causes(
+        m.source,
+        m.units,
+        is_single_root,
+        "LANG-11",
+        span,
+        message,
+        Some(clone(declared)),
+        Some(clone(required)),
+        Some(take cmp),
+        take causes,
+        take secondary,
+    ))
+}
+
+fn call_fn_fit_project(
+    m: source.syntax.Module,
+    is_single_root: bool,
+    rule: String,
+    span: source.lex.Span,
+) -> Option[DiagnosticRow] {
+    let uid = find_unit_index(m.units, int.widen(span.start))?
+    let expr_count = source.syntax.expr_count(m)
+    let mut found: Option[
+        (source.syntax.ExprId, source.syntax.ExprId, u64, source.syntax.ExprId),
+    ] = None
+    for ei in 0u64 .. expr_count {
+        let eid = source.syntax.ExprId(index: int.narrow(ei))
+        let Call(callee: callee, args: args, ..) = source.syntax.expr(m, eid) else {
+            continue
+        }
+        let alo: u64 = int.widen(args.start)
+        let alen: u64 = int.widen(args.len)
+        for k in 0u64 .. alen {
+            let av = m.args[alo + k].value
+            let asp = source.syntax.expr_span(m, av)
+            if asp.start == span.start && asp.len == span.len {
+                found = Some((eid, callee, k, av))
+                break
+            }
+        }
+        if option.is_some(found) {
+            break
+        }
+    }
+    let (call_eid, callee, arg_idx, arg_eid) = found?
+    let callee_fi = resolve_expr_fn(m, uid, callee)?
+    let cb_fi = resolve_expr_fn(m, uid, arg_eid)?
+    let callee_fn = view m.functions[callee_fi]
+    let cb_fn = view m.functions[cb_fi]
+    if arg_idx >= int.widen(callee_fn.params.len) {
+        return None
+    }
+    let fp = view m.params[int.widen(callee_fn.params.start) + arg_idx]
+    let formal_name = tok_text_p(m, fp.name)
+    let FnType(params: fn_ps, ..) = source.syntax.type_expr_of(m, fp.ty) else {
+        return None
+    }
+    let mut mismatch: Option[(u64, u8, u8, source.syntax.TypeId, source.syntax.TypeId)] = None
+    let n_exp: u64 = int.widen(fn_ps.len)
+    let n_cb: u64 = int.widen(cb_fn.params.len)
+    let n_min = if n_exp < n_cb {
+        n_exp
+    } else {
+        n_cb
+    }
+    for pi in 0u64 .. n_min {
+        let ep = view m.params[int.widen(fn_ps.start) + pi]
+        let cp = view m.params[int.widen(cb_fn.params.start) + pi]
+        if ep.mode != cp.mode {
+            mismatch = Some((pi, ep.mode, cp.mode, ep.ty, cp.ty))
+            break
+        }
+    }
+    let (pi, exp_m, prov_m, exp_ty, prov_ty) = mismatch?
+    let exp_mode = mode_label(exp_m)
+    let prov_mode = mode_label(prov_m)
+    let def_path = fn_def_path(m, callee_fi)
+    let cb_name = tok_text_p(m, cb_fn.name)
+    let mut causes: List[Cause] = list.new()
+    let mut secondary: List[String] = list.new()
+    push_cause_span(
+        m.source,
+        m.units,
+        is_single_root,
+        mut causes,
+        mut secondary,
+        source.lex.span_of(source.syntax.token(m, callee_fn.name)),
+        DeclaredHere,
+        clone(def_path),
+        "declared_here",
+    )
+    push_cause_span(
+        m.source,
+        m.units,
+        is_single_root,
+        mut causes,
+        mut secondary,
+        type_head_span(m, prov_ty),
+        ConflictsHere, "\(cb_name) declares parameter \(pi + 1) as \(prov_mode)",
+        "conflicts_here",
+    )
+    push_cause_span(
+        m.source,
+        m.units,
+        is_single_root,
+        mut causes,
+        mut secondary,
+        type_head_span(m, exp_ty),
+        DeclaredHere, "requires \(exp_mode)",
+        "declared_here",
+    )
+    push_cause_span(
+        m.source,
+        m.units,
+        is_single_root,
+        mut causes,
+        mut secondary,
+        source.syntax.expr_span(m, call_eid),
+        DerivedHere, "\(def_path) requires \(exp_mode) for \(formal_name)",
+        "derived_here",
+    )
+    let mut cmp = "{\"call\":{\"definition\":"
+    std.json.push_quoted(mut cmp, def_path)
+    string.push(mut cmp, ",\"formal\":")
+    std.json.push_quoted(mut cmp, formal_name)
+    string.push(
+        mut cmp, ",\"ordinal\":\(arg_idx),\"site\":{\"secondary\":3}},\"expected\":{\"path\":[{\"index\":\(pi),\"kind\":\"parameter\"}],\"site\":{\"secondary\":2},\"value\":",
+    )
+    std.json.push_quoted(mut cmp, exp_mode)
+    string.push(
+        mut cmp, "},\"kind\":\"parameter_mode\",\"origin\":{\"kind\":\"declared_parameter\",\"site\":{\"secondary\":2}},\"partial\":false,\"provided\":{\"path\":[{\"index\":\(pi),\"kind\":\"parameter\"}],\"site\":{\"secondary\":1},\"value\":",
+    )
+    std.json.push_quoted(mut cmp, prov_mode)
+    string.push(mut cmp, "}}")
+    let msg = "\(cb_name) needs \(exp_mode) on parameter \(pi + 1)"
+    Some(project_with_causes(
+        m.source,
+        m.units,
+        is_single_root,
+        rule,
+        span,
+        msg,
+        None,
+        None,
+        Some(take cmp),
+        take causes,
+        take secondary,
+    ))
+}
+
 // The checker's message, with an unknown name spelled out.
 fn refusal_message(m: source.syntax.Module, f: hcompiler.check.Finding) -> String {
     if f.message != "unknown name" {
@@ -792,12 +1269,33 @@ fn refusal_message(m: source.syntax.Module, f: hcompiler.check.Finding) -> Strin
     }
 }
 
-fn project_refusal(
+pub fn project_refusal(
     m: source.syntax.Module,
     is_single_root: bool,
     r: hcompiler.check.Refusal,
 ) -> DiagnosticRow {
     if let Some(take f) = hcompiler.check.finding(r) {
+        if string.starts_with(f.message, "the function does not fit ") {
+            if let Some(res) = call_fn_fit_project(m, is_single_root, f.rule, f.at) {
+                return res
+            }
+        }
+        if f.rule == "LANG-11" {
+            if let (Some(prov), Some(exp)) = (view f.declared, view f.required) {
+                if let Some(
+                    res,
+                ) = call_type_mismatch_project(
+                    m,
+                    is_single_root,
+                    f.at,
+                    f.message,
+                    clone(prov),
+                    clone(exp),
+                ) {
+                    return res
+                }
+            }
+        }
         return project_span_diag(
             m.source,
             m.units,
@@ -831,7 +1329,7 @@ fn project_refusal(
     )
 }
 
-fn project_fault(
+pub fn project_fault(
     text: Bytes,
     units: List[source.syntax.Unit],
     is_single_root: bool,
@@ -881,7 +1379,7 @@ fn project_fault(
     }
 }
 
-fn append_refusal_unique(
+pub fn append_refusal_unique(
     m: source.syntax.Module,
     is_single_root: bool,
     mut rows: List[DiagnosticRow],
@@ -900,7 +1398,7 @@ fn append_refusal_unique(
     list.push(mut rows, take d)
 }
 
-fn split_manifest_error(directory: String, message: String) -> (String, String) {
+pub fn split_manifest_error(directory: String, message: String) -> (String, String) {
     let b = string.as_bytes(message)
     let mut colon: Option[u64] = None
     for i in 0u64 .. list.len(b) {
@@ -954,7 +1452,7 @@ fn split_manifest_error(directory: String, message: String) -> (String, String) 
     ("\(directory)/hirsel.hdata", clone(message))
 }
 
-fn project_manifest_finding(
+pub fn project_manifest_finding(
     cap: Bytes,
     member_dir: String,
     mut rows: List[DiagnosticRow],
@@ -1031,5 +1529,57 @@ pub fn manifest_row(
         causes: take causes,
         fixes: [],
         facts_json: None,
+    )
+}
+
+pub fn manifest_error_diagnostics(directory: String, message: String) -> MemberDiagnostics {
+    let (path, detail) = split_manifest_error(directory, message)
+    let coverage = if string.starts_with(detail, "hirsel.lock is stale")
+        || string.starts_with(detail, "hirsel.test.lock is stale") {
+        CoverageStaleLock(clone(detail))
+    } else if detail == "missing captured file hirsel.lock"
+        || detail == "missing captured file hirsel.test.lock" {
+        CoverageMissingLock(clone(detail))
+    } else {
+        CoverageUnavailable(clone(message))
+    }
+    let row = DiagnosticRow(
+        rule: "",
+        at: Span(file: clone(path), line: 1, column: 1, end_line: 1, end_column: 1),
+        primary: Some(Origin(path: take path, start: 0, end: 0)),
+        message: take detail,
+        declared: None,
+        required: None,
+        causes: list.new(),
+        fixes: list.new(),
+        facts_json: None,
+    )
+    MemberDiagnostics(
+        directory: clone(directory),
+        package_id: "",
+        coverage: take coverage,
+        rows: [take row],
+    )
+}
+
+pub fn stale_lock_diagnostics(directory: String) -> MemberDiagnostics {
+    let message =
+        "hirsel.lock is stale under --frozen. Run hirsel lock . to refresh package analysis."
+    let row = DiagnosticRow(
+        rule: "",
+        at: Span(file: "hirsel.lock", line: 1, column: 1, end_line: 1, end_column: 1),
+        primary: Some(Origin(path: "hirsel.lock", start: 0, end: 0)),
+        message: clone(message),
+        declared: None,
+        required: None,
+        causes: list.new(),
+        fixes: list.new(),
+        facts_json: None,
+    )
+    MemberDiagnostics(
+        directory: clone(directory),
+        package_id: "",
+        coverage: CoverageStaleLock(take message),
+        rows: [take row],
     )
 }
