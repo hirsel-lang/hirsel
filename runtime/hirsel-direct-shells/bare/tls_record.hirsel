@@ -223,8 +223,26 @@ fn tls_transfer(io: u64, p: u64, n: u64) -> bool noalloc {
     }
 }
 
-// Each slot owns a zeroed 16648-byte allocation or zero. A borrower may write
-// only its public record extent. The untouched tail stays zero across loans.
+// A slot owns at most one zeroed block of its fixed size. Only the borrower
+// writes it, and every byte it could have written is wiped before publication.
+@private_kernel
+fn tls_take_block(slot: u64, size: u64) -> u64 noalloc {
+    let p = rt.atomic_exchange64(slot, 0, AcqRel)
+    if p != 0 {
+        p
+    } else {
+        c.calloc(1, size)
+    }
+}
+
+@private_kernel
+fn tls_return_block(slot: u64, p: u64, extent: u64) noalloc {
+    rt.wipe(p, extent)
+    if slot == 0 || rt.atomic_cas64(slot, 0, p, AcqRel) != 0 {
+        c_void.free(p)
+    }
+}
+
 const tls_scratch: Inline[u64, 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
 @private_kernel
@@ -234,23 +252,21 @@ fn tls_scratch_slot(stream: u64) -> u64 noalloc {
 
 @private_kernel
 fn tls_take_scratch(stream: u64, cap: u64) -> u64 noalloc {
-    let slot = tls_scratch_slot(stream)
-    let p = rt.atomic_load64(slot, Acquire)
     if cap > 16648 {
         c.calloc(1, cap)
-    } else if p != 0 && rt.atomic_cas64(slot, p, 0, AcqRel) == p {
-        p
     } else {
-        c.calloc(1, 16648)
+        tls_take_block(tls_scratch_slot(stream), 16648)
     }
 }
 
 @private_kernel
 fn tls_return_scratch(stream: u64, p: u64, cap: u64) noalloc {
-    rt.wipe(p, cap)
-    if cap > 16648 || rt.atomic_cas64(tls_scratch_slot(stream), 0, p, AcqRel) != 0 {
-        c_void.free(p)
+    let slot = if cap > 16648 {
+        0
+    } else {
+        tls_scratch_slot(stream)
     }
+    tls_return_block(slot, p, cap)
 }
 
 @private_kernel
@@ -270,9 +286,13 @@ fn tls_consume(stream: u64, n: u64) noalloc {
     s.left = s.left - n
     if s.left != 0 {
         s.start = s.start + n
-    } else if s.plain != 0 {
-        tls_return_scratch(stream, s.plain, s.plain_cap)
-        s.plain = 0
+    } else if s.plain_cap != 0 {
+        if s.plain != 0 {
+            tls_return_scratch(stream, s.plain, s.plain_cap)
+            s.plain = 0
+        } else {
+            rt.wipe(s.incoming + s.in_pos - s.plain_cap, s.plain_cap)
+        }
         s.plain_cap = 0
         s.start = 0
     }
@@ -478,6 +498,8 @@ fn tls_output(stream: u64, need: u64) -> u64 noalloc {
         if s.outgoing != 0 {
             s.outgoing_cap = need
         }
+    } else if need > s.outgoing_cap && need <= 16648 {
+        s.outgoing_cap = need
     }
     if s.outgoing_cap < need {
         0
@@ -528,7 +550,12 @@ fn tls_overhead(stream: u64) -> u64 noalloc {
 fn tls_pack(io: u64, tag: u64, encrypted: bool, p: u64, n: u64) -> u64 noalloc {
     let a = rt.borrow_mut(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
-    let slot = tls_output(a.stream, 16648)
+    let overhead = if encrypted {
+        tls_overhead(a.stream)
+    } else {
+        5
+    }
+    let slot = tls_output(a.stream, s.pending + n + overhead)
     let mut size = 0
     if slot == 0 {
         a.error = 13
@@ -571,7 +598,9 @@ fn tls13_frame(stream: u64, out: u64, tag: u64, encrypted: bool, n: u64) -> u64 
         n
     }
     big_endian(out + 3, 2, size)
-    rt.store8(out + 5 + n, tag)
+    if encrypted {
+        rt.store8(out + 5 + n, tag)
+    }
     if !encrypted || tls_protect(stream, true, out, out + 5, n + 1, out + 5) {
         size + 5
     } else {
@@ -710,28 +739,24 @@ fn tls_read_record(io: u64, encrypted: bool) -> u64 noalloc {
             let kind = rt.load8(h)
             if n <= 16640 && rt.load8(h + 1) == 3 && tls_fill(io, n + 5) {
                 let rec = s.incoming + s.in_pos
-                // Open a lone encrypted record in place. Read-ahead stays in its own slot.
+                // Borrow the record until consumed. Detach the allocation only
+                // for the last record so read-ahead stays in the input slot.
                 let head = tls_head(a.stream, encrypted)
-                let inplace = encrypted && s.received == n + 5 && n + 5 >= head + 16
-                if inplace {
+                s.in_pos = s.in_pos + n + 5
+                if s.in_pos == s.received {
                     s.plain = s.incoming
                     s.plain_cap = s.received
-                    s.start = rec + head
                     s.incoming = 0
+                    s.in_pos = 0
                     s.received = 0
                 } else {
-                    s.in_pos = s.in_pos + n + 5
-                    s.plain_cap = n
-                    s.plain = tls_take_scratch(a.stream, s.plain_cap)
-                    s.start = s.plain
+                    s.plain_cap = n + 5
                 }
-                let plain = s.start
+                let plain = rec + head
+                s.start = plain
                 s.left = 0
-                if plain == 0 {
-                    s.plain_cap = 0
-                    a.error = 13
-                } else if s.protocol == 0x303 {
-                    tag = tls12_open(a.stream, encrypted, rec, n, plain)
+                if s.protocol == 0x303 {
+                    tag = tls12_open(a.stream, encrypted, rec, n)
                 } else if kind == 20
                     && s.transcript != 0
                     && s.used != 0
@@ -752,7 +777,6 @@ fn tls_read_record(io: u64, encrypted: bool) -> u64 noalloc {
                         s.left = len - 1
                     }
                 } else if !encrypted && (kind == 21 || kind == 22) && n <= 16384 {
-                    rt.copy(plain, rec + 5, n)
                     s.left = n
                     tag = kind
                 }
@@ -765,9 +789,9 @@ fn tls_read_record(io: u64, encrypted: bool) -> u64 noalloc {
                         let fail = tls_error(io, 4 | (code << 8))
                     }
                 }
-                if s.left == 0 {
-                    tls_consume(a.stream, 0)
-                } else if inplace {
+                if s.left == 0 || tag == 0 {
+                    tls_consume(a.stream, s.left)
+                } else if encrypted {
                     rt.wipe(rec, head)
                     rt.wipe(rec + n - 11, 16)
                 }

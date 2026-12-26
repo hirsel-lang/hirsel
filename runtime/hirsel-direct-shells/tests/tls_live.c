@@ -242,6 +242,7 @@ static void idle(const Stream *s) {
 
 static Stream *server_stream;
 static Word client_read;
+static Word held_transcript, held_client, held_server, held_session;
 
 static void zero_tail(Word base, Word used, Word cap) {
     assert(base && used <= cap);
@@ -252,6 +253,11 @@ static void record_cycles(Word ctx, Word reader) {
     Stream *tx = client_stream(ctx, client_read + 1), *rx = server_stream;
     idle(tx);
     idle(rx);
+    zero_tail(held_transcript, 0, 8192);
+    held_client = (Word)tx;
+    held_server = (Word)rx;
+    held_session = tx->session;
+    assert(held_session && !tx->transcript[0] && !rx->transcript[0]);
     // Keep the negotiated streams, replacing the wire with a deterministic short sender.
     int pair[2], small = 2048;
     assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
@@ -270,8 +276,12 @@ static void record_cycles(Word ctx, Word reader) {
     assert(rx->incoming && rx->received == 3 && !rx->plain);
     assert(send(tx->fd, frame + 3, n - 3, 0) == n - 3);
     send_text(ctx, client_read + 1, "second");
-    receive(ctx, reader, "first");
+    assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &prefix, 1, 0,0,0,0)) == 1);
+    assert(prefix.len == 1 && data[0] == 'f' && rx->left == 4);
+    assert(rx->start == rx->incoming + 6 && rx->received > rx->in_pos);
+    receive(ctx, reader, "irst");
     assert(rx->incoming && rx->received > rx->in_pos && !rx->plain);
+    zero_tail(rx->incoming, 0, rx->in_pos);
     receive(ctx, reader, "second");
     idle(rx);
     Buffer empty = {0}, src = {payload, sizeof payload, 0};
@@ -323,6 +333,10 @@ static void record_cycles(Word ctx, Word reader) {
     hirsel_core_socket_drop(ctx, reader + 1);
     hirsel_core_socket_drop(ctx, reader);
     hirsel_core_socket_drop(ctx, client_read);
+    zero_tail(held_client, 0, sizeof(Stream));
+    zero_tail(held_server, 0, sizeof(Stream));
+    zero_tail(held_session, 0, 144);
+    held_transcript = held_client = held_server = held_session = 0;
 }
 
 enum { PLAIN, PUBLIC, HYBRID, KEM, ED25519, NAME, BAD_SIGNATURE, DECLINE, UNREQUESTED, PRESENT, SIGNED, BAD_PEER, UNTRUSTED, WRONG_SCOPE };
@@ -399,7 +413,11 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
     Word view[] = {h, (Word)&b};
     assert(ok(hirsel_core_host_io(ctx, 224, 0, view, 1, 0)) == (Word)&b);
     assert(b.len == 10 && !memcmp(b.data, scenario == NAME ? "wrong.test" : "alpha.test", 10));
-    if (scenario == PLAIN) server_stream = stream_at(b.data);
+    if (scenario == PLAIN) {
+        server_stream = stream_at(b.data);
+        held_transcript = server_stream->transcript[0];
+        assert(held_transcript && server_stream->transcript[1] == 8192);
+    }
     assert(ok(hirsel_core_host_io(ctx, 224, 0, view, 2, 0)) == (Word)&b);
     Buffer **offers = b.data;
     assert(b.len == 2 && offers[0]->len == 2 && !memcmp(offers[0]->data, "h2", 2));
@@ -901,6 +919,32 @@ static void check_verified(Word ctx, Word listener, uint16_t port) {
     }
 }
 
+extern void *__real_calloc(size_t, size_t) __attribute__((weak));
+static size_t refuse_size;
+void *__wrap_calloc(size_t n, size_t size) {
+    if (refuse_size && n == 1 && size == refuse_size) {
+        refuse_size = 0;
+        return NULL;
+    }
+    return __real_calloc(n, size);
+}
+
+static void refuse_handshake_blocks(Word ctx, Address listener) {
+    const size_t sizes[] = {144, sizeof(Stream), 8192, 16648};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        Word sock = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, listener.port, 0,0,0,0));
+        Address peer = hirsel_core_host_accept(ctx, listener.value, 0,0,0,0);
+        assert(!peer.status && !peer.error);
+        hirsel_core_socket_drop(ctx, peer.value);
+        Buffer name = text("alpha.test"), offers = {0};
+        Word req[] = {sock, (Word)&name, 1, (Word)&roots, (Word)&offers, 0,0,0, 0,0,0,0,0,0,0,0};
+        refuse_size = sizes[i];
+        Outcome r = hirsel_core_host_io(ctx, 220, 2, req, 0, 0);
+        assert(!refuse_size && !r.status && r.error == 13 && !r.value && !r.written);
+        assert(hirsel_core_net_split(ctx, sock, 0).error == 1);
+    }
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
     check_bindings(ctx, cfg);
@@ -911,6 +955,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     private_key = file("server/alpha.p8", doc);
     Address a = hirsel_core_host_listen(ctx, 2, 0,0,0x7f000001, 0, 4, 0);
     assert(!a.status && !a.error && a.port);
+    if (__real_calloc) refuse_handshake_blocks(ctx, a);
     Value v = {8,8,8,0};
     for (scenario = PLAIN; scenario <= UNREQUESTED; ++scenario) {
         if (scenario == ED25519) {
@@ -1162,6 +1207,8 @@ char *__wrap_getenv(const char *name) {
 #define SCRATCH "# scratch"
 extern void __real_free(void *);
 void __wrap_free(void *p) {
+    assert(!p || ((Word)p != held_transcript && (Word)p != held_client &&
+                  (Word)p != held_server && (Word)p != held_session));
     assert(!p || !memmem(p, malloc_usable_size(p), SCRATCH, sizeof SCRATCH - 1));
     __real_free(p);
 }
