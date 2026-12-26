@@ -796,6 +796,10 @@ right), and the empty tree is SHA-256(empty). Use RFC 6962 tree shape and proof 
 | Advisory | `["advise",root,previous_event,osv_id,osv_digest,time,auth]` |
 | Legal removal | `["takedown",root,previous_event,reason,message,time,auth]` |
 
+Before `publish-v5`, release entries had 13 fields, with `source_commit` immediately after
+`description`. Readers replay those entries with an unknown license and hash the original
+entry bytes. New release entries always include the license field, even when it is null.
+
 The first three types belong only to the release log, the last four only to status. `time`
 is registry admission time in UTC Unix seconds. `source_commit` is a full lowercase hex Git
 object name (40 or 64 digits) or null for a non-Git source. Description, message and reason
