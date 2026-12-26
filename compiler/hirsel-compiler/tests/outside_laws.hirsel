@@ -2587,55 +2587,136 @@ fn member_source_offsets_cross_short_encoding_boundaries_without_reading_past_th
     }
 }
 
-// A one-body private edit must reopen only the affected kernel closure. Unchanged
-// private roots remain carried proofs, while a caller edge still makes the root
-// part of the closure through the saved reverse graph.
+fn kernel_turn(
+    text: String,
+    mut prior: check.Checkpoint,
+    all: bool,
+    mut count: u64,
+    mut decoded: u64,
+) -> String {
+    let mut m = match core_read([("ct", clone(text))]) {
+        Ok(take m) => take m,
+        Error(take why) => fail(take why),
+    }
+    let mut out = check.no_checkpoint()
+    let mut stats = compile_stats.check_stats(true)
+    match check.check_checkpoint_observed(
+        mut prior,
+        mut out,
+        check.checkpoint_input(m, None),
+        mut m,
+        None,
+        all,
+        mut count,
+        mut stats,
+    ) {
+        Ok(c) => {
+            decoded = c.stats.words[3 * compile_stats.BODY_DECODE + 1]
+            prior = take out
+            ""
+        },
+        Error(why) => clone(why[0].message),
+    }
+}
+
 @test
 fn private_kernel_edit_reopens_only_affected_roots() {
     let old =
         "@private_kernel\nfn k0(x: u64) -> u64 noalloc { 1 }\n\n@private_kernel\nfn k1(x: u64) -> u64 noalloc { 2 }\n\n@private_kernel\nfn k2(x: u64) -> u64 noalloc { 3 }\n"
-    let next =
-        "@private_kernel\nfn k0(x: u64) -> u64 noalloc { 9 }\n\n@private_kernel\nfn k1(x: u64) -> u64 noalloc { 2 }\n\n@private_kernel\nfn k2(x: u64) -> u64 noalloc { 3 }\n"
-    let mut first = match core_read([("ct", old)]) {
-        Ok(take m) => take m,
-        Error(_) => fail("private seed did not parse"),
-    }
+    let next = swap(old, "{ 1 }", "{ 9 }")
     let mut prior = check.no_checkpoint()
+    let mut count = 0u64
+    let mut decoded = 0u64
+    assert(kernel_turn(old, mut prior, true, mut count, mut decoded) == "")
+    count = 0
+    assert(kernel_turn(next, mut prior, true, mut count, mut decoded) == "")
+    assert(count == 1 && decoded == 0)
+}
+
+@test
+fn private_kernel_rechecks_edited_callees_through_unchanged_helpers() {
+    let base =
+        "fn leaf(x: u64) -> u64 noalloc { x }\n\nfn mid(x: u64) -> u64 noalloc { leaf(x) }\n\n@private_kernel\nfn root(x: u64) -> u64 noalloc { mid(x) }\n\n@private_kernel\nfn other(x: u64) -> u64 noalloc { 1 }\n"
+    for all in [false, true] {
+        for body in ["x ^ 1", "if x == 0 { 1 } else { 2 }", "x + 1"] {
+            let mut prior = check.no_checkpoint()
+            let mut count = 0u64
+            let mut decoded = 0u64
+            assert(kernel_turn(base, mut prior, all, mut count, mut decoded) == "")
+            let next = swap(base, "{ x }", "{ \(body) }")
+            let cold = kernel_refusal(next)
+            assert((cold == PRIVATE_USE) == (body != "x ^ 1"))
+            count = 0
+            let warm = kernel_turn(next, mut prior, all, mut count, mut decoded)
+            assert(warm == cold)
+        }
+    }
+}
+
+fn review_build_module(text: String) -> Result[source.syntax.Module, String] {
+    let main = "pub fn main() -> Result[(), Exit] { Ok(()) }\n"
+    let mut raw = clone(string.as_bytes(text))
+    let start = list.len(raw)
+    list.append(mut raw, string.as_bytes(main))
+    let ends: List[u64] = [start, list.len(raw)]
+    let mut packages = check.toolchain()
+    list.push(mut packages, scope_package("x/app", "", []))
+    let m = check.read_kernel_graph(
+        take raw,
+        ["core.ct", "main"],
+        [
+            source.syntax.Owner(package: check.CORE_PACKAGE, module: ["ct"]),
+            source.syntax.Owner(package: 2, module: ["main"]),
+        ],
+        ends,
+        take packages,
+        1048576,
+        [true, false],
+    )
+        ?=> |_| "kernel graph did not parse"
+    Ok(take m)
+}
+
+@test
+fn deferred_build_keeps_the_complete_kernel_review() -> Result[(), String] {
+    let source_text =
+        "const MASK: u64 = 7\n\nfn leaf(x: u64) -> u64 noalloc { x & MASK }\n\n@private_kernel\nfn root(x: u64) -> u64 noalloc { leaf(x) }\n\nfn other(x: u64) -> u64 noalloc { 1 }\n"
+    let mut before = review_build_module(source_text)?
+    let mut saved = check.no_checkpoint()
+    let _ = barrier_turn(mut saved, mut before)
+    let next = swap(source_text, "{ 1 }", "{ 2 }")
+    let mut m = review_build_module(next)?
+    let entry = resumed_entry(m, 16777216)
+    let input = check.build_input(m, Some(clone(entry)), Some([1; 8]), saved)
     let mut made = check.no_checkpoint()
     let mut count = 0u64
-    let mut stats = compile_stats.no_check_stats()
-    match check.check_checkpoint_observed(
-        mut prior,
+    let mut stats = compile_stats.check_stats(true)
+    let candidates = list.filled(list.len(m.functions), true)
+    let warm = match check.check_build(
+        mut saved,
         mut made,
-        check.checkpoint_input(first, None),
-        mut first,
-        None,
-        false,
+        take input,
+        mut m,
+        entry,
+        take candidates,
         mut count,
         mut stats,
     ) {
-        Ok(_) => {}
-        Error(take why) => fail("private seed did not check: \(why[0].message)"),
+        Ok(take checked) => take checked,
+        Error(rows) => return Error(clone(rows[0].message)),
     }
-    let mut edited = match core_read([("ct", next)]) {
-        Ok(take m) => take m,
-        Error(_) => fail("private edit did not parse"),
+    let mut fresh = review_build_module(next)?
+    let mut none = check.no_checkpoint()
+    let cold = barrier_turn(mut none, mut fresh)
+    let root: u32 = int.narrow(function_named(m, "root"))
+    let got = check.kernel_reach(m, warm, root)?
+    let want = check.kernel_reach(fresh, cold, int.narrow(function_named(fresh, "root")))?
+    assert(count == 1 && list.len(got.functions) == 2)
+    assert(list.len(got.parts) == list.len(want.parts) && got.functions == want.functions)
+    for i in 0u64 .. list.len(want.parts) {
+        assert(got.parts[i].name == want.parts[i].name)
+        assert(got.parts[i].kind == want.parts[i].kind)
+        assert(got.parts[i].digest == want.parts[i].digest)
     }
-    let mut out = check.no_checkpoint()
-    let mut rechecked = 0u64
-    let mut edit_stats = compile_stats.no_check_stats()
-    match check.check_checkpoint_observed(
-        mut made,
-        mut out,
-        check.checkpoint_input(edited, None),
-        mut edited,
-        None,
-        false,
-        mut rechecked,
-        mut edit_stats,
-    ) {
-        Ok(_) => {}
-        Error(take why) => fail("private edit did not check: \(why[0].message)"),
-    }
-    assert(rechecked == 1)
+    Ok(())
 }
