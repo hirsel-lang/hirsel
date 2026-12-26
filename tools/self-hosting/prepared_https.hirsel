@@ -2530,6 +2530,90 @@ fn hbin_revisions(
     (shard, take rows)
 }
 
+fn skip_history_blobs(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
+    let width = std.codec.least(std.codec.of::[Blob]())
+    let count = std.codec.take_count(raw, mut at, width)?
+    at += count * width
+    Ok(())
+}
+
+fn skip_revision_tail(raw: Bytes, mut at: u64) -> Result[(), std.codec.DecodeError] {
+    let _ = std.codec.take_string(raw, mut at)?
+    let _ = std.codec.take_option(raw, mut at, std.codec.of::[OutputRef]())?
+    let pages = std.codec.take_tag(raw, mut at, 3)?
+    if pages == 1 {
+        let _ = std.codec.take_with(raw, mut at, std.codec.of::[Inline[u32, 8]]())?
+        let _ = std.codec.take_bool(raw, mut at)?
+        if int.widen(std.codec.take_u32(raw, mut at)?) != TABLE_COUNT {
+            return Error(std.codec.Invalid(at - 4))
+        }
+        for _ in 0u64 .. TABLE_COUNT {
+            skip_history_blobs(raw, mut at)?
+        }
+    } else if pages == 2 {
+        let _ = std.codec.take_list(raw, mut at, std.codec.of::[TestProgram]())?
+    }
+    skip_history_blobs(raw, mut at)?
+    skip_history_blobs(raw, mut at)
+}
+
+fn matching_revisions(
+    raw: Bytes,
+    capacity: u64,
+    identity: Bytes,
+    others: u64,
+    mut timed: compile_stats.Sections,
+) -> Result[List[Revision], std.codec.DecodeError] {
+    let codec: std.codec.Codec[Revision] = std.codec.of()
+    let mut at = 0u64
+    let total = std.codec.take_u64(raw, mut at)?
+    let _ = std.codec.take_u64(raw, mut at)?
+    let count = std.codec.take_count(raw, mut at, std.codec.least(codec))?
+    let checker = list.slice(identity, 0, CHECKER_BYTES)
+    let writer = writer_identity()
+    let mut own: List[Revision] = []
+    let mut lent: List[Revision] = []
+    let mut same_writer = false
+    let mut changed_writer = false
+    for _ in 0u64 .. count {
+        let start = at
+        let _ = std.codec.take_option(raw, mut at, std.codec.of::[CheckArtifact]())?
+        let saved_writer = std.codec.take_bytes_view(raw, mut at)?
+        let saved_identity = std.codec.take_bytes_view(raw, mut at)?
+        let same = saved_writer == writer
+        same_writer = same_writer || same
+        changed_writer = changed_writer || !same
+        let exact = saved_identity == identity
+        let borrow = list.is_empty(own)
+            && list.len(lent) < others
+            && std.list.starts_with(saved_identity, checker)
+        if !same || total > capacity || (!exact && !borrow) {
+            skip_revision_tail(raw, mut at)?
+            continue
+        }
+        at = start
+        let row = std.codec.take_with(raw, mut at, codec)?
+        if let RegionPages(index) = view row.pages && list.len(index.tables) != TABLE_COUNT {
+            return Error(std.codec.Invalid(start))
+        }
+        if exact {
+            list.push(mut own, take row)
+        } else {
+            list.push(mut lent, take row)
+        }
+    }
+    if at != list.len(raw) {
+        return Error(std.codec.Trailing(at))
+    }
+    compile_stats.handled(mut timed, count, list.len(raw))
+    timed.compiler_changed = total <= capacity && changed_writer && !same_writer
+    if list.is_empty(own) {
+        Ok(take lent)
+    } else {
+        Ok(take own)
+    }
+}
+
 pub fn exact_check(
     store: self_host.BuildCache,
     root: String,
@@ -2574,33 +2658,15 @@ fn history_revisions(
     let Some(snapshot) = view reader else {
         return []
     }
-    let mut own: List[Revision] = []
-    let mut lent: List[Revision] = []
-    let checker = list.slice(identity, 0, CHECKER_BYTES)
     compile_stats.enter(mut timed)
-    let (_, take all) = hbin_revisions(store, snapshot.index, true, mut timed)
-    compile_stats.leave(mut timed, "history_read")
-    let writer = writer_identity()
-    let mut same_writer = false
-    let mut changed_writer = false
-    for take row in all {
-        if row.writer != writer {
-            changed_writer = true
-            continue
-        }
-        same_writer = true
-        if row.identity == identity {
-            list.push(mut own, take row)
-        } else if list.len(lent) < others && std.list.starts_with(row.identity, checker) {
-            list.push(mut lent, take row)
-        }
-    }
-    timed.compiler_changed = changed_writer && !same_writer
-    if list.is_empty(own) {
-        take lent
+    timed.compiler_changed = false
+    let rows = if let Some(take raw) = hbin_unseal(store, snapshot.index) {
+        result.unwrap_or(matching_revisions(raw, store.capacity, identity, others, mut timed), [])
     } else {
-        take own
+        []
     }
+    compile_stats.leave(mut timed, "history_read")
+    take rows
 }
 
 pub fn previous_image(
