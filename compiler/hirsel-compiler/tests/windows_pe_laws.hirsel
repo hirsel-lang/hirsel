@@ -475,35 +475,55 @@ fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe
     let reloc_rva = u32(image, table + 160 + 12)
 
     assert(text_rva == 0x1000 && text_file == 0x400 && text_vsize > 512)
-    // Data directories: Import(1), BaseReloc(5), IAT(12)
-    assert(u32(image, 0x98 + 120) == idata_rva && u32(image, 0x98 + 124) == 40)
+    // Data directories: Import(1) (2 DLL descriptors + null = 60 bytes), BaseReloc(5), IAT(12)
+    assert(u32(image, 0x98 + 120) == idata_rva && u32(image, 0x98 + 124) == 60)
     assert(u32(image, 0x98 + 152) == reloc_rva && u32(image, 0x98 + 156) == 12)
     let iat_rva = u32(image, 0x98 + 208)
     let iat_size = u32(image, 0x98 + 212)
-    let imports = standalone.win32_kernel32_imports()
-    let import_count = list.len(imports)
-    assert(import_count == 21)
-    assert(iat_size == (import_count + 1) * 8)
+    let k_imports = standalone.win32_kernel32_imports()
+    let b_imports = standalone.win32_bcrypt_imports()
+    let k_count = list.len(k_imports)
+    let b_count = list.len(b_imports)
+    assert(k_count == 29)
+    assert(b_count == 1)
+    assert(iat_size == (k_count + 1 + b_count + 1) * 8)
     assert(iat_rva > idata_rva)
 
     // `.rdata` holds the compiled program's static string literals.
     let rdata = list.slice(image, rdata_file, rdata_file + rdata_vsize)
     assert(option.is_some(win_pe_find_bytes(rdata, b"win32-direct-sum=")))
 
-    // `.idata` holds kernel32.dll and all 21 required Win32 API imports.
+    // `.idata` holds multi-DLL descriptors for `kernel32.dll` and `bcrypt.dll` plus all APIs.
     let idata = list.slice(image, idata_file, idata_file + idata_raw)
+    // Descriptor 0 (kernel32.dll), Descriptor 1 (bcrypt.dll), Descriptor 2 (null terminator)
+    assert(u32(idata, 0) >= idata_rva && u32(idata, 12) >= idata_rva && u32(idata, 16) == iat_rva)
+    let b_iat_rva = iat_rva + (k_count + 1) * 8
+    assert(
+        u32(idata, 20) >= idata_rva && u32(idata, 32) >= idata_rva && u32(idata, 36) == b_iat_rva,
+    )
+    assert(u32(idata, 40) == 0 && u32(idata, 52) == 0 && u32(idata, 56) == 0)
+    // Null terminators at the end of each DLL's IAT block.
+    let iat_rel = iat_rva - idata_rva
+    assert(list.word_le::[u64](idata, iat_rel + k_count * 8) == 0)
+    assert(list.word_le::[u64](idata, iat_rel + (k_count + 1 + b_count) * 8) == 0)
+
     assert(option.is_some(win_pe_find_bytes(idata, b"kernel32.dll\0")))
-    for imp in imports {
+    assert(option.is_some(win_pe_find_bytes(idata, b"bcrypt.dll\0")))
+    for imp in k_imports {
+        assert(option.is_some(win_pe_find_bytes(idata, string.as_bytes(imp))))
+    }
+    for imp in b_imports {
         assert(option.is_some(win_pe_find_bytes(idata, string.as_bytes(imp))))
     }
 
     // Every RIP-relative `call [rip+disp32]` (ff 15) in `.text` lands on a valid
-    // 8-byte aligned IAT slot, and all 21 kernel32.dll imports are targeted.
+    // 8-byte aligned non-null IAT slot across both DLLs, and every API is targeted.
+    let total_slots = k_count + 1 + b_count
     let text = list.slice(image, text_file, text_file + text_vsize)
     let mut hit_slots: List[bool] = ir.empty_list()
-    ir.fill(mut hit_slots, import_count, false)
+    ir.fill(mut hit_slots, total_slots, false)
     let iat_start: i64 = int.truncate::[u64, i64](iat_rva)
-    let iat_end: i64 = iat_start + int.truncate::[u64, i64](import_count * 8)
+    let iat_end: i64 = iat_start + int.truncate::[u64, i64](total_slots * 8)
     for i in 0u64 .. text_vsize - 6 {
         if text[i] == 0xff && text[i + 1] == 0x15 {
             let target = 0x1000i64 + int.truncate::[u64, i64](i + 6) + win_pe_i32_at(text, i + 2)
@@ -513,8 +533,12 @@ fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe
             }
         }
     }
-    for slot in 0u64 .. import_count {
+    for slot in 0u64 .. k_count {
         assert(hit_slots[slot])
+    }
+    assert(!hit_slots[k_count])
+    for slot in 0u64 .. b_count {
+        assert(hit_slots[k_count + 1 + slot])
     }
     Ok(())
 }
@@ -717,6 +741,192 @@ fn windows_direct_read_only_dir_grant_and_invalid_grant_refusals() -> Result[(),
         },
         _ => fail("expected Windows missing Env grant refusal"),
     }
+
+    // Random without a matching grant is refused honestly.
+    let rand_src =
+        #|pub fn main(r: Random) -> Result[(), Exit] {
+        #|    let mut b: Bytes = list.with_capacity(16)
+        #|    host.random(r, mut b)
+        #|    Ok(())
+        #|}
+        #|
+    let (m_rand, c_rand) = check_windows_program_module(rand_src)?
+    let pin_rand = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut s_rand = native.one_shot()
+    match standalone.compile_standalone(mut s_rand, m_rand, c_rand, [], shell, pin_rand) {
+        Error(standalone.CompileFailed(reason: why)) => {
+            assert(string.contains(why, "Random") && string.contains(why, "grant"))
+        },
+        _ => fail("expected Windows missing Random grant refusal"),
+    }
+    Ok(())
+}
+
+@test
+fn windows_direct_random_stdio_wall_clock_and_dir_listing_rename_pe() -> Result[(), String] {
+    let src =
+        #|pub fn main(
+        #|    in_s: Stdin,
+        #|    out: Stdout,
+        #|    err: Stderr,
+        #|    clk: Clock,
+        #|    rnd: Random,
+        #|    d: Dir,
+        #|) -> Result[(), Exit] {
+        #|    let now_ms = host.wall_ms(clk)
+        #|    let t0 = host.mono_ns(clk)
+        #|    let mut entropy: Bytes = list.with_capacity(16)
+        #|    host.random(rnd, mut entropy)
+        #|    let mut in_buf: Bytes = list.with_capacity(64)
+        #|    let _ = stdin.try_read(in_s, mut in_buf)
+        #|    let _ = stdin.read(in_s, mut in_buf, Never)
+        #|    let _ = stderr.write_line(err, "win32-stderr-probe")
+        #|    let _ = host.mkdir(d, "slice5_tree")
+        #|    let _ = host.mkdir(d, "slice5_tree/sub")
+        #|    if let Ok(sub_d) = host.open_dir(d, "slice5_tree/sub") {
+        #|        if let Ok(mut f) = host.open(sub_d, "a.txt", Write) {
+        #|            let _ = host.write(mut f, b"alpha")
+        #|            let _ = host.close(take f)
+        #|        }
+        #|        let _ = host.rename(sub_d, "a.txt", "b.txt")
+        #|        if let Ok(mut it) = host.entries(sub_d, None) {
+        #|            let mut rec: Bytes = list.with_capacity(4096)
+        #|            let _ = host.next_entries(mut it, mut rec)
+        #|        }
+        #|        let _ = host.remove(sub_d, "b.txt")
+        #|    }
+        #|    let _ = host.rename_dir(d, "slice5_tree/sub", "slice5_tree/sub2")
+        #|    let _ = host.remove(d, "slice5_tree/sub2")
+        #|    let _ = host.remove(d, "slice5_tree")
+        #|    let t1 = host.mono_ns(clk)
+        #|    let mut msg = clone("win32-slice5-ok:")
+        #|    string.push(mut msg, "ms=\(now_ms),rnd=\(list.len(entropy)),in=\(list.len(in_buf)),ok=\(t1 >= t0)\r\n")
+        #|    let _ = stdout.write(out, msg)
+        #|    Ok(())
+        #|}
+        #|
+    let (m, c) = check_windows_program_module(src)?
+    let g_clk = option.unwrap(native.grant("Clock"))
+    let g_rnd = option.unwrap(native.grant("Random"))
+    let g_dir = option.unwrap(native.grant("Dir=."))
+    let grants: List[native.Grant] = [take g_clk, take g_rnd, take g_dir]
+
+    let shell = standalone.windows_direct_shell()
+    let desc = standalone.windows_direct_shell_descriptor()
+    let pin = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut s1 = native.one_shot()
+    let image = standalone.compile_standalone(mut s1, m, c, clone(grants), shell, pin)
+        ?=> |f| "windows slice5 compile_standalone failed: \(standalone.fault_text(f))"
+
+    let (m2, c2) = check_windows_program_module(src)?
+    let mut s2 = native.one_shot()
+    let pin2 = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let second = standalone.compile_standalone(mut s2, m2, c2, grants, shell, pin2)
+        ?=> |f| "second windows slice5 compile_standalone failed: \(standalone.fault_text(f))"
+    assert(image == second)
+    assert(standalone.pe32_plus_header_valid(image))
+    assert(u16(image, 0x86) == 5)
+
+    // Verify multi-DLL `.idata` contains both kernel32.dll and bcrypt.dll and all Slice 5 APIs.
+    let table = 0x188u64
+    let rdata_vsize = u32(image, table + 40 + 8)
+    let rdata_file = u32(image, table + 40 + 20)
+    let rdata = list.slice(image, rdata_file, rdata_file + rdata_vsize)
+    assert(option.is_some(win_pe_find_bytes(rdata, b"win32-slice5-ok:")))
+    assert(option.is_some(win_pe_find_bytes(rdata, b"win32-stderr-probe")))
+
+    let idata_rva = u32(image, table + 120 + 12)
+    let idata_file = u32(image, table + 120 + 20)
+    let idata_raw = u32(image, table + 120 + 16)
+    assert(u32(image, 0x98 + 120) == idata_rva && u32(image, 0x98 + 124) == 60)
+
+    let idata = list.slice(image, idata_file, idata_file + idata_raw)
+    assert(option.is_some(win_pe_find_bytes(idata, b"kernel32.dll\0")))
+    assert(option.is_some(win_pe_find_bytes(idata, b"bcrypt.dll\0")))
+    for api in [
+        "BCryptGenRandom",
+        "GetSystemTimeAsFileTime",
+        "FindFirstFileA",
+        "FindNextFileA",
+        "FindClose",
+        "MoveFileExA",
+        "GetFileType",
+        "PeekNamedPipe",
+        "Sleep",
+        "GetStdHandle",
+        "ReadFile",
+        "WriteFile",
+    ] {
+        assert(option.is_some(win_pe_find_bytes(idata, string.as_bytes(api))))
+    }
+
+    // Verify rt_init initializes STD_INPUT_HANDLE (-10 = 0xfffffff6) when Stdin is granted,
+    // and omits it when Stdin is NOT in main's signature.
+    let text_vsize = u32(image, table + 8)
+    let text_file = u32(image, table + 20)
+    let text = list.slice(image, text_file, text_file + text_vsize)
+    // mov ecx, 0xfffffff6 -> b9 f6 ff ff ff
+    assert(option.is_some(win_pe_find_bytes(text, b"\xb9\xf6\xff\xff\xff")))
+    // mov ecx, 0xfffffff4 (STD_ERROR_HANDLE = -12) -> b9 f4 ff ff ff
+    assert(option.is_some(win_pe_find_bytes(text, b"\xb9\xf4\xff\xff\xff")))
+
+    let no_stdin_src =
+        #|pub fn main(out: Stdout) -> Result[(), Exit] {
+        #|    let _ = stdout.write(out, "ok")
+        #|    Ok(())
+        #|}
+        #|
+    let (m_ns, c_ns) = check_windows_program_module(no_stdin_src)?
+    let mut s_ns = native.one_shot()
+    let pin_ns = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let ns_img = standalone.compile_standalone(mut s_ns, m_ns, c_ns, [], shell, pin_ns)
+        ?=> |f| "no-stdin compile failed: \(standalone.fault_text(f))"
+    let ns_text_vsize = u32(ns_img, table + 8)
+    let ns_text_file = u32(ns_img, table + 20)
+    let ns_text = list.slice(ns_img, ns_text_file, ns_text_file + ns_text_vsize)
+    assert(option.is_none(win_pe_find_bytes(ns_text, b"\xb9\xf6\xff\xff\xff")))
+    assert(option.is_none(win_pe_find_bytes(ns_text, b"\xb9\xf4\xff\xff\xff")))
+
+    // Regression: `.data` reserves virtual memory for STATIC_ROOM + runtime state pages
+    // (>= 0x301000) while keeping `SizeOfRawData` minimal (512 bytes) on disk.
+    let data_vsize = u32(image, table + 80 + 8)
+    let data_raw = u32(image, table + 80 + 16)
+    assert(data_vsize >= 0x301000 && data_raw == 512)
+
+    // Regression (run 52003090041): `ir.Compare` must never emit `xor eax, eax`
+    // (`31 c0`) between `cmp rax, rcx` (`48 39 c8`) and `cmovcc`, which clobbered
+    // RFLAGS before the conditional move.
+    assert(option.is_none(win_pe_find_bytes(text, b"\x48\x39\xc8\x31\xc0\xba\x01\x00\x00\x00")))
+    // Instead, `ir.Compare` zeroes r10 (`45 31 d2`) and loads 1 into edx BEFORE `cmp rax, rcx` (`48 39 c8`).
+    assert(option.is_some(win_pe_find_bytes(text, b"\x45\x31\xd2\xba\x01\x00\x00\x00\x48\x39\xc8")))
     Ok(())
 }
 
@@ -764,16 +974,16 @@ fn windows_direct_standalone_honest_refusals() -> Result[(), String] {
         _ => fail("expected Windows recording refusal"),
     }
 
-    // Unsupported entry capabilities (Random) are refused honestly.
-    let rand_src =
-        #|pub fn main(r: Random) -> Result[(), Exit] {
-        #|    let _ = r
+    // Unsupported entry capabilities (Process) are refused honestly.
+    let proc_src =
+        #|pub fn main(p: Process) -> Result[(), Exit] {
+        #|    let _ = p
         #|    Ok(())
         #|}
         #|
-    let (m_rand, c_rand) = check_windows_program_module(rand_src)?
-    let mut s_rand = native.one_shot()
-    let rand_pin = standalone.Pin(
+    let (m_proc, c_proc) = check_windows_program_module(proc_src)?
+    let mut s_proc = native.one_shot()
+    let proc_pin = standalone.Pin(
         target: member.X86_64Windows,
         shell_digest: Some(clone(desc)),
         image_digest: None,
@@ -781,11 +991,13 @@ fn windows_direct_standalone_honest_refusals() -> Result[(), String] {
         entry_origin: None,
         output_limit: standalone.OUTPUT_LIMIT,
     )
-    match standalone.compile_standalone(mut s_rand, m_rand, c_rand, [], shell, rand_pin) {
+    match standalone.compile_standalone(mut s_proc, m_proc, c_proc, [], shell, proc_pin) {
         Error(standalone.CompileFailed(reason: why)) => {
-            assert(string.contains(why, "Random") && string.contains(why, "x86_64-pc-windows-msvc"))
+            assert(
+                string.contains(why, "Process") && string.contains(why, "x86_64-pc-windows-msvc"),
+            )
         },
-        _ => fail("expected Windows Random capability refusal"),
+        _ => fail("expected Windows Process capability refusal"),
     }
     Ok(())
 }
