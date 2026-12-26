@@ -695,7 +695,7 @@ selection only after reviewing its identifiers and symbols.
 A bare `--mem` selects sampled mode. `--mem=sampled` samples
 backing allocations with a geometric byte interval whose mean is the
 [memory sampling rate](../operator-settings.md#host-prof-mem-rate), 512 KiB by
-default. Set it with `--set host.prof.mem_rate=BYTES`. An allocation of `n`
+default. Set it with `--set host.prof.mem_rate=BYTES`. An allocation of `n > 0`
 bytes is included with probability `1 - (1 - 1/rate)^n`, and `run_meta`
 records the rate as `host.prof.mem_rate`. The estimate weights its count and
 bytes by the inverse of that probability, and its freed count and lifetimes
@@ -703,6 +703,7 @@ likewise. `--mem=exact` records every backing lifetime at rate one.
 
 On Linux the launcher gives the target a shared heap file and the requested
 rate. The first two 64-bit words hold the seed and the published byte offset.
+An offset of zero tells the reader to use the descriptor's file position.
 Each 40-byte record holds a timestamp, address, size, class and value. For
 rates above one, the first record is class 272 with address 1, size equal to
 the rate and value 0. The target draws a geometric byte interval before
@@ -711,7 +712,16 @@ matching frees and release frames. The importer weights each selected
 allocation once. Without class 272 the importer samples a complete stream.
 Rate one keeps every allocation in either mode.
 
-The target publishes a complete allocation and its callers together after
+On Linux x86-64, ordinary empty-shell executables use the same byte sampling
+rule when launched with `prof exec`. The launcher puts `HIRSEL_PROF_ALLOC_FD=198`
+and `HIRSEL_PROF_ALLOC_RATE=BYTES` first in the target environment, in that order.
+The native heap reads the seed from the file and writes one record per selected
+allocation with a text-relative caller, then one per matching free. Zero-byte
+allocations are always included and leave the byte interval unchanged. This
+metric version 1 stream uses the file position and has no process totals or
+residency observations.
+
+The Direct runtime publishes a complete allocation and its callers together after
 writing them to shared memory. A live cut records the published offset and
 reads only that prefix, even as the file grows. A signal can interrupt an
 unpublished record. Earlier publications survive termination without a
@@ -719,7 +729,7 @@ final flush. Where the target cannot map the stream it writes to the
 descriptor directly. Measure CPU and elapsed time separately when allocation
 instrumentation would affect the workload.
 
-Memory uses metric version 2. `charged_bytes` counts MEM-19 reservations
+The diagnostic runtime uses metric version 2. `charged_bytes` counts MEM-19 reservations
 from the root, including bounds, tasks, grants and startup. `retained_bytes`
 counts live backing requests. `slack_bytes` counts unassigned region chunk
 tails. The metrics have separate snapshots because their peaks can occur

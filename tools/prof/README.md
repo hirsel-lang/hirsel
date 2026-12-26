@@ -104,8 +104,10 @@ to the allocation stream. For an allocation-only capture use
 The observer records aligned payload allocations, releases, allocation sites and timestamps
 on descriptor 198. The heap traffic class covers payloads over 256 KiB.
 ARM64 records offsets relative to the program entry so PIE relocation does
-not require guest perf data. Sampling affects traffic estimates. Live and peak bytes
-come from replaying every address lifetime. These are payload bytes, excluding
+not require guest perf data. Ordinary Linux x86-64 builds sample in the native heap.
+With `mem_target_sampled=1`, traffic, live and peak bytes are estimates. Check
+`live_bytes_estimated` and `peak_live_bytes_estimated` in the capture quality
+fields. Use `--mem=exact` for every lifetime. These are payload bytes, excluding
 RSS, allocator slack and budget charges. Task recordings
 (`HIRSOBS8`) have their own reader.
 

@@ -57,62 +57,315 @@
 # Bytes of heap mappings, without the unused ends of the ones before the current.
 .equ MAPPED, 2112
 
-# The native observer writes (time, address, payload, class, caller) atomically.
-# OBSERVE holds the native text start. The caller is relative to it, tagged in bit 63.
-# Class 256 retires the address before it can be reused.
+# The empty shell has no kernel imports. Enter once with the text base in
+# rdi and the decimal rate (or null) in rsi. Only a profiling launch maps a
+# stream. Use the same Q62 byte intervals and address set as memory_trace.
 .equ OBSERVE, STATE+2304
+.equ TRACE_TEXT, 8
+.equ TRACE_LOCK, 16
+.equ TRACE_RANDOM, 24
+.equ TRACE_LEFT, 32
+.equ TRACE_FREE, 40
+.equ TRACE_SURVIVAL, 48
+.equ TRACE_BUCKETS, TRACE_SURVIVAL+64*8
+
+.macro trace_pages size
+    xor edi, edi
+    mov esi, \size
+    mov edx, 3
+    mov r10d, 34
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    mov rcx, -4096
+    cmp rax, rcx
+    ja .Ltrace_fault
+.endm
+
+# (rdx:rax) >> 62
+.macro trace_product rhs
+    mul \rhs
+    shr rax, 62
+    shl rdx, 2
+    or rax, rdx
+.endm
+
+.section .text.observer,"ax"
+    push rbx
+    push rdi
+    mov ebx, 1
+    test rsi, rsi
+    je .Ltrace_setup
+    xor ebx, ebx
+    movabs rdi, 1099511627776
+.Ltrace_digit:
+    movzx ecx, byte ptr [rsi]
+    test ecx, ecx
+    je .Ltrace_parsed
+    sub ecx, 48
+    cmp ecx, 9
+    ja .Ltrace_fault
+    imul rbx, rbx, 10
+    add rbx, rcx
+    cmp rbx, rdi
+    ja .Ltrace_fault
+    add rsi, 1
+    jmp .Ltrace_digit
+.Ltrace_parsed:
+    test rbx, rbx
+    je .Ltrace_fault
+.Ltrace_setup:
+    trace_pages TRACE_BUCKETS+65536
+    mov rsi, rax
+    lea rax, [rip + .Ltrace_event]
+    mov [rsi], rax
+    pop rdi
+    mov [rsi + TRACE_TEXT], rdi
+    mov ecx, OBSERVE
+    mov [rcx], rsi
+    cmp rbx, 1
+    je .Ltrace_ready
+
+    # Read the launch seed without moving the publication offset on fd 198.
+    mov r8, rsi
+.Ltrace_seed:
+    mov edi, 198
+    lea rsi, [r8 + TRACE_RANDOM]
+    mov edx, 8
+    xor r10d, r10d
+    mov eax, 17
+    syscall
+    cmp rax, -4
+    je .Ltrace_seed
+    cmp rax, 8
+    je .Ltrace_table
+    mov rdi, rsi
+    mov esi, 8
+    xor edx, edx
+    mov eax, 318
+    syscall
+    cmp rax, 8
+    jne .Ltrace_fault
+.Ltrace_table:
+    movabs rdi, 1 << 62
+    mov rax, rdi
+    xor edx, edx
+    div rbx
+    sub rdi, rax
+    xor ecx, ecx
+.Ltrace_power:
+    mov [r8 + TRACE_SURVIVAL + rcx*8], rdi
+    mov rax, rdi
+    trace_product rdi
+    mov rdi, rax
+    add ecx, 1
+    cmp ecx, 64
+    jb .Ltrace_power
+    sub rsp, 48
+    mov qword ptr [rsp + 16], 1
+    mov [rsp + 24], rbx
+    mov qword ptr [rsp + 32], 272
+    mov qword ptr [rsp + 40], 0
+    mov rcx, r8
+    mov rax, [rcx]
+    call rax
+    add rsp, 48
+    jmp .Ltrace_ready
+
+# rcx points to the stream. The caller supplies space for a timespec followed
+# by (address, payload, class, return slot). Only kept events read the caller and clock.
+.Ltrace_event:
+    push rbx
+    push r12
+    push rdi
+    push rsi
+    push r8
+    push r9
+    sub rsp, 24
+    mov [rsp], rdx
+    mov [rsp + 8], r10
+    mov [rsp + 16], r11
+    lea r12, [rsp + 80]
+    mov rbx, rcx
+    mov edi, 1
+.Ltrace_acquire:
+    xor eax, eax
+    lock cmpxchg [rbx + TRACE_LOCK], rdi
+    jne .Ltrace_acquire
+    mov rcx, [r12 + 32]
+    cmp rcx, 272
+    je .Ltrace_draw
+    mov rsi, [rbx + TRACE_LEFT]
+    test rsi, rsi
+    je .Ltrace_publish
+    cmp rcx, 256
+    je .Ltrace_member
+    mov rax, [r12 + 24]
+    test rax, rax
+    je .Ltrace_keep
+    sub rsi, rax
+    jbe .Ltrace_draw
+    mov [rbx + TRACE_LEFT], rsi
+    jmp .Ltrace_unlock
+
+.Ltrace_draw:
+    movabs rax, 0x9e3779b97f4a7c15
+    add rax, [rbx + TRACE_RANDOM]
+    mov [rbx + TRACE_RANDOM], rax
+    mov rdi, rax
+    shr rax, 30
+    xor rax, rdi
+    movabs rdi, 0xbf58476d1ce4e5b9
+    imul rax, rdi
+    mov rdi, rax
+    shr rax, 27
+    xor rax, rdi
+    movabs rdi, 0x94d049bb133111eb
+    imul rax, rdi
+    mov r9, rax
+    shr rax, 31
+    xor r9, rax
+    shr r9, 2
+    movabs rdi, 1 << 62
+    xor esi, esi
+    mov ecx, 63
+.Ltrace_bit:
+    sub ecx, 1
+    shl rsi, 1
+    mov rax, [rbx + TRACE_SURVIVAL + rcx*8]
+    trace_product rdi
+    cmp rax, r9
+    jbe .Ltrace_next
+    mov rdi, rax
+    add rsi, 1
+.Ltrace_next:
+    test ecx, ecx
+    jne .Ltrace_bit
+    add rsi, 1
+    mov [rbx + TRACE_LEFT], rsi
+    mov rcx, [r12 + 32]
+    cmp rcx, 272
+    je .Ltrace_clock
+
+.Ltrace_keep:
+    mov rax, [rbx + TRACE_FREE]
+    test rax, rax
+    jne .Ltrace_member
+    trace_pages 16384
+    lea rdi, [rax + 16384]
+    xor ecx, ecx
+.Ltrace_refill:
+    mov [rax], rcx
+    mov rcx, rax
+    add rax, 16
+    cmp rax, rdi
+    jb .Ltrace_refill
+    mov [rbx + TRACE_FREE], rcx
+.Ltrace_member:
+    mov rdi, [r12 + 16]
+    mov rsi, rdi
+    shr rsi, 3
+    movabs rax, 0x9e3779b97f4a7c15
+    imul rsi, rax
+    shr rsi, 51
+    lea rsi, [rbx + TRACE_BUCKETS + rsi*8]
+    mov rcx, [r12 + 32]
+    cmp rcx, 256
+    je .Ltrace_find
+    mov rax, [rbx + TRACE_FREE]
+    mov rcx, [rax]
+    mov [rbx + TRACE_FREE], rcx
+    mov rcx, [rsi]
+    mov [rax], rcx
+    mov [rax + 8], rdi
+    mov [rsi], rax
+    jmp .Ltrace_publish
+.Ltrace_find:
+    mov rax, [rsi]
+    test rax, rax
+    je .Ltrace_unlock
+    cmp [rax + 8], rdi
+    je .Ltrace_remove
+    mov rsi, rax
+    jmp .Ltrace_find
+.Ltrace_remove:
+    mov rcx, [rax]
+    mov [rsi], rcx
+    mov rcx, [rbx + TRACE_FREE]
+    mov [rax], rcx
+    mov [rbx + TRACE_FREE], rax
+
+.Ltrace_publish:
+    mov rax, [r12 + 40]
+    mov rax, [rax]
+    sub rax, [rbx + TRACE_TEXT]
+    movabs rdx, 1 << 63
+    or rax, rdx
+    mov [r12 + 40], rax
+.Ltrace_clock:
+    mov edi, 1
+    mov rsi, r12
+    mov eax, 228
+    syscall
+    test rax, rax
+    jne .Ltrace_fault
+    mov rax, [r12]
+    imul rax, rax, 1000000000
+    add rax, [r12 + 8]
+    mov [r12 + 8], rax
+.Ltrace_write:
+    mov edi, 198
+    lea rsi, [r12 + 8]
+    mov edx, 40
+    mov eax, 1
+    syscall
+    cmp rax, -4
+    je .Ltrace_write
+    cmp rax, 40
+    jne .Ltrace_fault
+.Ltrace_unlock:
+    mov qword ptr [rbx + TRACE_LOCK], 0
+    mov rdx, [rsp]
+    mov r10, [rsp + 8]
+    mov r11, [rsp + 16]
+    add rsp, 24
+    pop r9
+    pop r8
+    pop rsi
+    pop rdi
+    pop r12
+    pop rbx
+    ret
+.Ltrace_fault:
+    mov edi, 74
+    mov eax, 231
+    syscall
+.Ltrace_ready:
+    pop rbx
+
 .macro observe ptr, size, class, caller
     mov ecx, OBSERVE
     mov rcx, [rcx]
     test rcx, rcx
     je .Lskip_trace\@
-    sub rsp, 88
+    sub rsp, 56
     mov [rsp + 48], rax
-    mov [rsp + 56], rdi
-    mov [rsp + 64], rsi
-    mov [rsp + 72], rdx
-    mov [rsp + 80], r11
     mov [rsp + 16], \ptr
     mov [rsp + 24], \size
+    .ifc \class,r9
+    # The upper bits of an allocation's header are payer and worker tags.
+    movzx eax, r9b
+    mov [rsp + 32], rax
+    .else
     mov [rsp + 32], \class
-    mov rdx, [rsp + 88 + \caller]
-    sub rdx, rcx
-    movabs rax, 0x8000000000000000
-    or rdx, rax
-    mov [rsp + 40], rdx
-    mov edi, 1
-    mov rsi, rsp
-    mov eax, 228
-    syscall
-    test rax, rax
-    jne .Lbad_trace\@
-    mov rax, [rsp]
-    mov ecx, 1000000000
-    mul rcx
-    mov rcx, [rsp + 8]
-    add rax, rcx
-    mov [rsp + 8], rax
-.Ltrace_write\@:
-    mov edi, 198
-    lea rsi, [rsp + 8]
-    mov edx, 40
-    mov eax, 1
-    syscall
-    cmp rax, -4
-    je .Ltrace_write\@
-    cmp rax, 40
-    jne .Lbad_trace\@
+    .endif
+    lea rax, [rsp + 56 + \caller]
+    mov [rsp + 40], rax
+    mov rax, [rcx]
+    call rax
     mov rax, [rsp + 48]
-    mov rdi, [rsp + 56]
-    mov rsi, [rsp + 64]
-    mov rdx, [rsp + 72]
-    mov r11, [rsp + 80]
-    add rsp, 88
-    jmp .Lskip_trace\@
-.Lbad_trace\@:
-    mov edi, 74
-    mov eax, 231
-    syscall
+    add rsp, 56
 .Lskip_trace\@:
 .endm
 

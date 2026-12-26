@@ -30,7 +30,9 @@
  * Then the mappings the boot thread keeps and the pages it returns, how a worker's page is found,
  * 4 and 8 workers at once on a boot heap they cannot write, and each misuse that must trap. Assembled with HIRSEL_DEBUG_HEAP the heap also traps
  * on a double free and on a write to a free block. */
-__asm__(".section .text.free_list,\"ax\"\n"
+__asm__(".section .text.observer,\"ax\"\n"
+        "observer:\n"
+        ".section .text.free_list,\"ax\"\n"
         "free_list:\n"
         ".section .text.list_new,\"ax\"\n"
         "list_new:\n"
@@ -41,6 +43,8 @@ __asm__(".section .text.free_list,\"ax\"\n"
         ".section .text.free,\"ax\"\n"
         "heap_free:\n"
         ".include \"compiler/hirsel-compiler/native_heap.s\"\n"
+        ".section .text.observer,\"ax\"\n"
+        "ret\n"
         ".att_syntax\n.text\n");
 
 typedef uint64_t Word;
@@ -142,6 +146,71 @@ extern struct Out list_reserve(Word *header, Word stride, Word more, Word width,
 extern struct Out map_alloc(Word size, Word charge);
 extern struct Out heap_free(void *payload);
 extern struct Out free_list(void *header);
+extern void observer(Word text, const char *rate);
+
+static long double trace_draw(Word *seed) {
+    Word z = (*seed += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return ((z ^ (z >> 31)) >> 2) / (long double)(1ULL << 62);
+}
+
+/* Compare the actual stream to the probability of missing every byte since the last
+ * selection. Hold enough blocks to collide and refill, then reuse their addresses. */
+static void sampled_lifetimes(Word rate) {
+    enum { N = 2048 };
+    Word ptr[N], kept[N], seed = 0x12345678, cursor = 16, previous = 0;
+    int fd = memfd_create("lifetimes", MFD_CLOEXEC);
+    assert(fd >= 0 && dup2(fd, 198) == 198);
+    assert(write(fd, &seed, 8) == 8 && lseek(fd, 16, SEEK_SET) == 16);
+    reset_state(state);
+    state[EPOCH_W] = 0x100;
+    char setting[32];
+    snprintf(setting, sizeof setting, "%llu", (unsigned long long)rate);
+    observer(0x10000000, setting);
+    struct TraceRecord rec;
+    if (rate > 1) {
+        assert(pread(fd, &rec, sizeof rec, cursor) == sizeof rec);
+        assert(rec.cls == 272 && rec.ptr == 1 && rec.size == rate && rec.caller == 0);
+        previous = rec.ns;
+        cursor += sizeof rec;
+    }
+    long double chance = 1, draw = trace_draw(&seed);
+    for (int round = 0; round < 2; round++) {
+        for (int i = 0; i < N; i++) {
+            Word size = i == 0 ? 0 : i == 1 ? 262160 : 16U << (i % 9);
+            struct Out block = map_alloc(size, 0);
+            assert(block.status == 0 && block.value);
+            ptr[i] = block.value;
+            long double miss = 1 - 1.0L / rate;
+            for (Word n = size; n; n >>= 1, miss *= miss)
+                if (n & 1) chance *= miss;
+            kept[i] = !size || chance <= draw;
+            if (!kept[i]) continue;
+            if (size) {
+                chance = 1;
+                draw = trace_draw(&seed);
+            }
+            assert(pread(fd, &rec, sizeof rec, cursor) == sizeof rec);
+            assert(rec.ns >= previous && rec.ptr == ptr[i] && rec.size == size);
+            assert(rec.cls == (*(Word *)(ptr[i] - 16) & 255) && (rec.caller >> 63));
+            previous = rec.ns;
+            cursor += sizeof rec;
+        }
+        for (int j = 0; j < N; j++) {
+            int i = j * 7919 % N;
+            heap_free((void *)ptr[i]);
+            if (!kept[i]) continue;
+            assert(pread(fd, &rec, sizeof rec, cursor) == sizeof rec);
+            assert(rec.ns >= previous && rec.ptr == ptr[i] && rec.cls == 256);
+            previous = rec.ns;
+            cursor += sizeof rec;
+        }
+    }
+    assert(lseek(fd, 0, SEEK_CUR) == (off_t)cursor);
+    close(fd);
+    close(198);
+}
 
 enum {
     MOST = 8,
@@ -1294,7 +1363,8 @@ int main(void) {
     int pfd[2];
     assert(pipe2(pfd, O_NONBLOCK) == 0);
     assert(dup2(pfd[1], 198) == 198);
-    state[OBSERVE_W] = 0x10000000ULL;
+    observer(0x10000000, NULL);
+    assert(state[OBSERVE_W]);
     state[HEADER_FREE_W] = sentinel;
     buf_block[0] = 0x200ULL | 4ULL;
     buf_block[1] = 0;
@@ -1338,7 +1408,7 @@ int main(void) {
     struct Object traced = take_list(24, 12, 31);
     push(&traced, 16384);
     const Word old = traced.at[0];
-    state[OBSERVE_W] = 0x10000000ULL;
+    observer(0x10000000, NULL);
     push(&traced, 1);
     got = read_full(pfd[0], recs, 2 * sizeof *recs);
     assert(got == 2 * sizeof *recs);
@@ -1352,6 +1422,11 @@ int main(void) {
     close(198);
     close(pfd[0]);
     close(pfd[1]);
+
+    sampled_lifetimes(1);
+    sampled_lifetimes(97);
+    sampled_lifetimes(524288);
+    sampled_lifetimes(1ULL << 40);
 
     open_workers();
     kept_mappings();
