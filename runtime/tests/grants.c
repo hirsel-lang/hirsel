@@ -248,6 +248,27 @@ static void renames(HirselCoreContext *ctx, word rw) {
     assert(!unlink("scope/d/b") && !rmdir("scope/d"));
 }
 
+// Only two different directories trade places.
+static void exchanges(HirselCoreContext *ctx, word rw, word ro) {
+    HirselCoreBuffer a=BUFFER("a"), b=BUFFER("b"), lost=BUFFER("lost"), refused[] = {BUFFER("file"),BUFFER("alias"),BUFFER("hard"),BUFFER("a")};
+    assert(!mkdir("scope/a",0700) && !mkdir("scope/b",0700));
+    put("scope/file","file");
+    put("scope/a/in","a");
+    assert(io_err(hirsel_core_host_dir_entry(ctx,246,ro,&a,&b,0).error, 2, 0));
+    assert(!hirsel_core_host_dir_entry(ctx,246,rw,&a,&b,0).error.tag);
+    holds("scope/b/in","a",1);
+    assert(!hirsel_core_host_dir_entry(ctx,246,rw,&a,&b,0).error.tag);
+    for (size_t i=0;i<sizeof refused/sizeof *refused;i++) {
+        assert(io_err(hirsel_core_host_dir_entry(ctx,246,rw,&a,&refused[i],0).error, 2, 0));
+        assert(io_err(hirsel_core_host_dir_entry(ctx,246,rw,&refused[i],&a,0).error, 2, 0));
+        assert(hirsel_core_host_dir_entry(ctx,246,rw,&refused[i],&lost,0).error.tag == 1);
+        assert(hirsel_core_host_dir_entry(ctx,246,rw,&lost,&refused[i],0).error.tag == 1);
+    }
+    holds("scope/a/in","a",1);
+    holds("scope/file","file",4);
+    assert(!unlink("scope/a/in") && !unlink("scope/file") && !rmdir("scope/a") && !rmdir("scope/b"));
+}
+
 // A directory of mode 0111 can be searched but not listed.
 static void search_only(HirselCoreContext *ctx, word rw, word ro) {
     HirselCoreBuffer shut=BUFFER("shut"), file=BUFFER("file"), below=BUFFER("shut/sub/new"), sub=BUFFER("sub");
@@ -502,6 +523,7 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
     lowered_operations(ctx,g[2],g[8]);
     positioned_files(ctx,g[2]);
     renames(ctx,g[2]);
+    exchanges(ctx,g[2],g[8]);
 
     }
     HirselCoreBuffer denied[] = {BUFFER("../outside"),BUFFER("/outside"),BUFFER("alias"),BUFFER("hard"),BUFFER("data\0suffix")};
