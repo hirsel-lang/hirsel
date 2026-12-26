@@ -47,6 +47,7 @@ extern fn _exit(status: i32) noalloc
 extern fn hirsel_core_link_park(ctx: u64, word: u64, deadline: u64) noalloc
 extern fn hirsel_core_link_wake(ctx: u64, word: u64) noalloc
 extern fn hirsel_core_place_links(ctx: u64, size: u64) -> u64 noalloc
+extern fn hirsel_core_serving_issued(ctx: u64, entry: u64) -> bool noalloc
 extern fn hirsel_core_serving_admit(ctx: u64, entry: u64, rights: u64, fields: u64, length: u64, allowance: u64) -> bool noalloc
 extern fn hirsel_core_place_tail(ctx: u64, handle: u64, fd: u64, base: u64, n: u64, dst: u64, mask: u64) -> u64 noalloc
 extern fn hirsel_core_test_reactor(ctx: u64, report: u64) -> bool noalloc
