@@ -5,7 +5,7 @@
 pub type LinkOutput = Executable(String, List[String]) | Dylib(String, List[String])
 
 // Written into build identities. Raise it when equal inputs link to new bytes.
-pub const LINK_VERSION: String = "hirsel-macho-link-v1"
+pub const LINK_VERSION: String = "hirsel-macho-link-v2"
 
 const LINK_LIMIT: u64 = 536870912
 
@@ -24,6 +24,18 @@ type LinkObject {
 type ArchiveCandidate {
     member: Member,
     file: File,
+}
+
+pub opaque type ParsedRuntime {
+    size: u64,
+    candidates: List[Option[ArchiveCandidate]],
+    index: Map[Bytes, u64],
+    libraries: List[Stub],
+}
+
+pub opaque type LinkObjects {
+    size: u64,
+    inputs: List[Option[ArchiveCandidate]],
 }
 
 // One input section. `home` numbers its output section.
@@ -101,13 +113,10 @@ fn check_target(name: String, raw: Bytes, file: File) -> Result[(), String] {
     Ok(())
 }
 
-fn add_link_object_parsed(
-    mut l: Link,
-    take name: String,
-    take raw: Bytes,
-    take file: File,
-) -> Result[(), String] {
-    check_target(name, raw, file)?
+fn register_object(mut l: Link, input: ArchiveCandidate) -> Result[(u64, Option[u64]), String] {
+    let name = view input.member.name
+    let file = view input.file
+    check_target(name, input.member.object, file)?
     let id = list.len(l.objects)
     let mut eh_frame: Option[u64] = None
     for i in 0u64 .. list.len(file.sections) {
@@ -153,50 +162,272 @@ fn add_link_object_parsed(
         list.push(mut l.pieces, Piece(object: id, section: i, live: false, home: 0, addr: 0))
         list.push(mut l.piece_fixups, [])
     }
+    Ok((first, eh_frame))
+}
+
+fn add_input(mut l: Link, mut slot: Option[ArchiveCandidate]) -> Result[(), String] {
+    let Some(input) = view slot else {
+        return Error("missing link input")
+    }
+    let (first, eh_frame) = register_object(mut l, input)?
+    let ArchiveCandidate(
+        member: Member(name: take name, object: take object),
+        file: take file,
+    ) = option.unwrap(replace(mut slot, None))
     list.push(
         mut l.objects,
-        LinkObject(
-            name: take name,
-            raw: take raw,
-            file: take file,
-            first: first,
-            eh_frame: eh_frame,
-        ),
+        LinkObject(name: take name, raw: take object, file: take file, first, eh_frame),
     )
     Ok(())
 }
 
-fn add_link_object(mut l: Link, name: String, raw: Bytes) -> Result[(), String] {
-    let file = parse(raw) ?=> |why| "\(name): \(why)"
-    add_link_object_parsed(mut l, clone(name), clone(raw), take file)
+pub fn link_objects(take objects: List[Member]) -> Result[LinkObjects, String] {
+    let mut inputs: List[Option[ArchiveCandidate]] = []
+    let mut size = 0u64
+    for take m in objects {
+        size += list.len(m.object)
+        if size > LINK_LIMIT {
+            return Error("link inputs are too large")
+        }
+        let file = parse(m.object) ?=> |why| "\(m.name): \(why)"
+        list.push(mut inputs, Some(ArchiveCandidate(member: take m, file: take file)))
+    }
+    Ok(LinkObjects(size, inputs: take inputs))
 }
 
-fn load(mut l: Link, objects: List[Member], archives: List[Bytes]) -> Result[(), String] {
-    let mut size = 0u64
-    for m in objects {
-        size += list.len(m.object)
+pub fn program_file(objects: LinkObjects) -> View[File] in objects {
+    let Some(first) = view objects.inputs[0] else {
+        fail("missing program")
     }
+    view first.file
+}
+
+pub fn program_bytes(objects: LinkObjects) -> View[Bytes] in objects {
+    let Some(first) = view objects.inputs[0] else {
+        fail("missing program")
+    }
+    view first.member.object
+}
+
+pub fn parse_runtime(
+    archives: List[Bytes],
+    take libraries: List[Stub],
+) -> Result[ParsedRuntime, String] {
+    let mut runtime = ParsedRuntime(
+        size: 0,
+        candidates: [],
+        index: map.new(),
+        libraries: take libraries,
+    )
     for raw in archives {
-        size += list.len(raw)
+        extend_runtime(mut runtime, raw, [])?
     }
-    if size > LINK_LIMIT {
+    Ok(take runtime)
+}
+
+pub fn extend_runtime(
+    mut runtime: ParsedRuntime,
+    raw: Bytes,
+    take extra: List[Stub],
+) -> Result[(), String] {
+    if list.len(raw) > LINK_LIMIT - runtime.size {
         return Error("link inputs are too large")
     }
-    for m in objects {
-        add_link_object(mut l, m.name, m.object)?
-    }
-    let mut candidates: List[Option[ArchiveCandidate]] = []
-    let mut index: Map[Bytes, u64] = map.new()
-    for raw in archives {
-        for take m in members(raw)? {
-            let file = parse_unchecked(m.object) ?=> |why| "\(m.name): \(why)"
-            for s in file.symbols {
-                if defines(s) && option.is_none(map.get(index, s.name)) {
-                    map.insert(mut index, clone(s.name), list.len(candidates))
-                }
+    runtime.size += list.len(raw)
+    for take m in members(raw)? {
+        let file = parse_unchecked(m.object) ?=> |why| "\(m.name): \(why)"
+        for s in file.symbols {
+            if defines(s) && !map.contains(runtime.index, s.name) {
+                map.insert(mut runtime.index, clone(s.name), list.len(runtime.candidates))
             }
-            list.push(mut candidates, Some(ArchiveCandidate(member: take m, file: take file)))
         }
+        list.push(mut runtime.candidates, Some(ArchiveCandidate(member: take m, file: take file)))
+    }
+    for take library in extra {
+        list.push(mut runtime.libraries, take library)
+    }
+    Ok(())
+}
+
+type StoredMember: codec {
+    name: String,
+    raw: Bytes,
+    cpu: u64,
+    subtype: u64,
+    kind: u64,
+    commands: List[(u64, u64, u64)],
+    sections: List[(Bytes, Bytes, u64, u64, u64, u64, u64, u64, u64)],
+    symbols: List[(Bytes, u8, u8, u16, u64)],
+}
+
+type StoredRuntime: codec {
+    key: String,
+    size: u64,
+    members: List[StoredMember],
+    index: Map[Bytes, u64],
+    libraries: List[(String, u32, u32, Map[Bytes, bool], bool)],
+}
+
+pub fn store_runtime(runtime: ParsedRuntime, key: String) -> Option[Bytes] {
+    let mut stored = StoredRuntime(
+        key: clone(key),
+        size: runtime.size,
+        members: [],
+        index: clone(runtime.index),
+        libraries: [],
+    )
+    for slot in runtime.candidates {
+        let Some(c) = view slot else {
+            return None
+        }
+        let mut m = StoredMember(
+            name: clone(c.member.name),
+            raw: clone(c.member.object),
+            cpu: c.file.cpu,
+            subtype: c.file.subtype,
+            kind: c.file.kind,
+            commands: [],
+            sections: [],
+            symbols: [],
+        )
+        for cmd in c.file.commands {
+            list.push(mut m.commands, (cmd.kind, cmd.offset, cmd.size))
+        }
+        for s in c.file.sections {
+            list.push(
+                mut m.sections,
+                (
+                    clone(s.name),
+                    clone(s.segment),
+                    s.flags,
+                    s.addr,
+                    s.size,
+                    s.offset,
+                    s.align,
+                    s.relocations,
+                    s.count,
+                ),
+            )
+        }
+        for s in c.file.symbols {
+            list.push(mut m.symbols, (clone(s.name), s.kind, s.section, s.desc, s.value))
+        }
+        list.push(mut stored.members, take m)
+    }
+    for lib in runtime.libraries {
+        list.push(
+            mut stored.libraries,
+            (clone(lib.install), lib.current, lib.compatibility, clone(lib.names), lib.exclusive),
+        )
+    }
+    let mut raw: Bytes = []
+    let codec: std.codec.Codec[StoredRuntime] = std.codec.of()
+    if let Error(_) = std.codec.encode(codec, mut raw, stored) {
+        return None
+    }
+    let check = std.check.xxh3(raw, 0, list.len(raw))
+    list.put_word_le(mut raw, check)
+    Some(take raw)
+}
+
+fn checked_length(raw: Bytes) -> Option[u64] {
+    if list.len(raw) < 8 {
+        return None
+    }
+    let end = list.len(raw) - 8
+    if std.check.xxh3(raw, 0, end) != list.word_le(raw, end) {
+        return None
+    }
+    Some(end)
+}
+
+pub fn restore_runtime(raw: Bytes, key: String) -> Option[ParsedRuntime] {
+    let end = checked_length(raw)?
+    let codec: std.codec.Codec[StoredRuntime] = std.codec.of()
+    let Ok(take stored) = std.codec.decode(codec, list.slice(raw, 0, end)) else {
+        return None
+    }
+    if stored.key != key || stored.size > LINK_LIMIT {
+        return None
+    }
+    let StoredRuntime(
+        size,
+        members: take rows,
+        index: take index,
+        libraries: take libraries,
+        ..,
+    ) = take stored
+    let mut runtime = ParsedRuntime(size, candidates: [], index: take index, libraries: [])
+    for take row in rows {
+        let StoredMember(
+            name: take name,
+            raw: take object,
+            cpu,
+            subtype,
+            kind,
+            commands: take commands,
+            sections: take sections,
+            symbols: take symbols,
+        ) = take row
+        let mut file = File(cpu, subtype, kind, commands: [], sections: [], symbols: [])
+        for (kind, offset, size) in commands {
+            list.push(mut file.commands, Command(kind, offset, size))
+        }
+        for take fields in sections {
+            let (
+                take name,
+                take segment,
+                flags,
+                addr,
+                size,
+                offset,
+                align,
+                relocations,
+                count,
+            ) = take fields
+            list.push(
+                mut file.sections,
+                Section(
+                    name: take name,
+                    segment: take segment,
+                    flags,
+                    addr,
+                    size,
+                    offset,
+                    align,
+                    relocations,
+                    count,
+                ),
+            )
+        }
+        for take fields in symbols {
+            let (take name, kind, section, desc, value) = take fields
+            list.push(mut file.symbols, Symbol(name: take name, kind, section, desc, value))
+        }
+        let member = Member(name: take name, object: take object)
+        list.push(
+            mut runtime.candidates,
+            Some(ArchiveCandidate(member: take member, file: take file)),
+        )
+    }
+    for take fields in libraries {
+        let (take install, current, compatibility, take names, exclusive) = take fields
+        list.push(
+            mut runtime.libraries,
+            Stub(install: take install, current, compatibility, names: take names, exclusive),
+        )
+    }
+    Some(take runtime)
+}
+
+fn load(
+    mut l: Link,
+    mut objects: LinkObjects,
+    mut runtime: ParsedRuntime,
+    mut selected: List[u64],
+) -> Result[(), String] {
+    for i in 0u64 .. list.len(objects.inputs) {
+        add_input(mut l, mut objects.inputs[i])?
     }
     let mut next = 0u64
     while next < list.len(l.wanted) {
@@ -205,18 +436,17 @@ fn load(mut l: Link, objects: List[Member], archives: List[Bytes]) -> Result[(),
         if option.is_some(map.get(l.globals, name)) {
             continue
         }
-        let id = map.get_or(index, name, list.len(candidates))
-        if id < list.len(candidates) {
-            if let Some(take cand) = replace(mut candidates[id], None) {
-                let ArchiveCandidate(
-                    member: Member(name: cand_name, object: cand_object),
-                    file: cand_file,
-                ) = take cand
-                if cand_file.cpu == 0x100000c && cand_file.kind == 1 {
-                    check_relocations(cand_object, cand_file) ?=> |why| "\(cand_name): \(why)"
-                }
-                add_link_object_parsed(mut l, take cand_name, take cand_object, take cand_file)?
+        let id = map.get_or(runtime.index, name, list.len(runtime.candidates))
+        if id < list.len(runtime.candidates) {
+            let Some(cand) = view runtime.candidates[id] else {
+                continue
             }
+            if cand.file.cpu == 0x100000c && cand.file.kind == 1 {
+                check_relocations(cand.member.object, cand.file)
+                    ?=> |why| "\(cand.member.name): \(why)"
+            }
+            add_input(mut l, mut runtime.candidates[id])?
+            list.push(mut selected, id)
         }
     }
     for name in l.wanted {
@@ -510,12 +740,38 @@ pub fn link_identified(
     output: LinkOutput,
     identifier: String,
 ) -> Result[(Bytes, Bytes), String] {
+    let mut runtime = parse_runtime(archives, take libraries)?
+    let mut inputs = link_objects(clone(objects))?
+    let linked = link_saved(mut inputs, mut runtime, output, identifier, None)?
+    Ok(finish_link(take linked))
+}
+
+fn restore_input(mut l: Link) -> Option[ArchiveCandidate] {
+    let LinkObject(
+        name: take name,
+        raw: take raw,
+        file: take file,
+        ..,
+    ) = option.unwrap(list.pop(mut l.objects))
+    Some(ArchiveCandidate(member: Member(name: take name, object: take raw), file: take file))
+}
+
+pub fn link_saved(
+    mut objects: LinkObjects,
+    mut runtime: ParsedRuntime,
+    output: LinkOutput,
+    identifier: String,
+    take previous: Option[SavedMachoLink],
+) -> Result[SavedMachoLink, String] {
+    if objects.size + runtime.size > LINK_LIMIT {
+        return Error("link inputs are too large")
+    }
     // Higher library numbers have other meanings in the symbol table.
-    if list.len(libraries) > 253 {
+    if list.len(runtime.libraries) > 253 {
         return Error("too many libraries")
     }
     let mut l = Link(
-        libraries: take libraries,
+        libraries: replace(mut runtime.libraries, []),
         objects: [],
         pieces: [],
         piece_fixups: [],
@@ -529,6 +785,36 @@ pub fn link_identified(
         got: [],
         got_ids: map.new(),
     )
+    let mut selected: List[u64] = []
+    let result = link_inputs(
+        mut l,
+        mut objects,
+        mut runtime,
+        mut selected,
+        output,
+        identifier,
+        take previous,
+    )
+    while let Some(id) = list.pop(mut selected) {
+        runtime.candidates[id] = restore_input(mut l)
+    }
+    while !list.is_empty(l.objects) {
+        let id = list.len(l.objects) - 1
+        objects.inputs[id] = restore_input(mut l)
+    }
+    runtime.libraries = replace(mut l.libraries, [])
+    take result
+}
+
+fn link_inputs(
+    mut l: Link,
+    mut objects: LinkObjects,
+    mut runtime: ParsedRuntime,
+    mut selected: List[u64],
+    output: LinkOutput,
+    identifier: String,
+    take previous: Option[SavedMachoLink],
+) -> Result[SavedMachoLink, String] {
     let mut roots: List[String] = []
     let mut live: List[String] = []
     match output {
@@ -562,7 +848,7 @@ pub fn link_identified(
     for name in live {
         list.push(mut l.wanted, clone(string.as_bytes(name)))
     }
-    load(mut l, objects, archives)?
+    load(mut l, mut objects, mut runtime, mut selected)?
     reach(mut l, live)?
-    write_image(mut l, output, roots, identifier)
+    write_image(mut l, output, roots, identifier, take previous)
 }

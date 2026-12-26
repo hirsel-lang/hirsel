@@ -499,12 +499,89 @@ fn signature_head(identifier: String) -> u64 {
     round_up(24 + 88 + string.byte_len(identifier) + 1, 16)
 }
 
-fn sign(mut out: Bytes, identifier: String, text: u64, program: bool) {
-    let limit = list.len(out)
-    let pages = round_up(limit, SIGNED_PAGE) / SIGNED_PAGE
+pub opaque type SavedMachoLink {
+    image: Bytes,
+    identity: Bytes,
+    limit: u64,
+    slots: u64,
+    dirty: List[u64],
+    same_slots: bool,
+}
+
+pub fn linked_image(saved: SavedMachoLink) -> View[Bytes] in saved {
+    view saved.image
+}
+
+pub fn finish_link(take saved: SavedMachoLink) -> (Bytes, Bytes) {
+    let SavedMachoLink(image: take image, identity: take identity, ..) = take saved
+    (take image, take identity)
+}
+
+pub fn restore_link(take snapshot: Bytes) -> Option[SavedMachoLink] {
+    let end = checked_length(snapshot)?
+    if end < 48 {
+        return None
+    }
+    let size = end - 48
+    let limit: u64 = list.word_le(snapshot, size)
+    let slots: u64 = list.word_le(snapshot, size + 8)
+    if limit > size
+        || slots < limit
+        || slots > size
+        || size - slots != 32 * (round_up(limit, SIGNED_PAGE) / SIGNED_PAGE) {
+        return None
+    }
+    let identity = clone(list.slice(snapshot, size + 16, end))
+    let mut image = take snapshot
+    list.truncate(mut image, size)
+    Some(SavedMachoLink(
+        image: take image,
+        identity: take identity,
+        limit,
+        slots,
+        dirty: [],
+        same_slots: false,
+    ))
+}
+
+pub fn link_changes(saved: SavedMachoLink) -> (List[(u64, u64)], Bytes) {
+    let mut footer: Bytes = []
+    list.put_word_le(mut footer, saved.limit)
+    list.put_word_le(mut footer, saved.slots)
+    list.append(mut footer, saved.identity)
+    let mut check = std.check.start()
+    std.check.add(mut check, saved.image, 0, list.len(saved.image))
+    std.check.add(mut check, footer, 0, list.len(footer))
+    list.put_word_le(mut footer, std.check.finish(check))
+    let mut ranges: List[(u64, u64)] = []
+    for page in saved.dirty {
+        let start = page * SIGNED_PAGE
+        let end = order.min(start + SIGNED_PAGE, saved.limit)
+        let n = list.len(ranges)
+        if n > 0 && ranges[n - 1].1 == start {
+            ranges[n - 1] = (ranges[n - 1].0, end)
+        } else {
+            list.push(mut ranges, (start, end))
+        }
+    }
+    if saved.same_slots {
+        let count = list.len(ranges)
+        list.push(mut ranges, (saved.limit, saved.slots))
+        for i in 0u64 .. count {
+            let start = saved.slots + 32 * (ranges[i].0 / SIGNED_PAGE)
+            let end = saved.slots + 32 * (round_up(ranges[i].1, SIGNED_PAGE) / SIGNED_PAGE)
+            list.push(mut ranges, (start, end))
+        }
+    } else {
+        list.push(mut ranges, (saved.limit, list.len(saved.image)))
+    }
+    (take ranges, take footer)
+}
+
+fn signature_header(identifier: String, text: u64, program: bool, limit: u64, pages: u64) -> Bytes {
     let head = signature_head(identifier)
     let size = head + 32 * pages
-    let mut blob: Bytes = []
+    let mut blob: Bytes = list.with_capacity(size)
     for n in [0xfade0cc0u64, size, 1u64, 0u64, 24u64, 0u64] {
         put_big(mut blob, n)
     }
@@ -536,14 +613,101 @@ fn sign(mut out: Bytes, identifier: String, text: u64, program: bool) {
     )
     list.append(mut blob, string.as_bytes(identifier))
     list.fill(mut blob, head - list.len(blob), 0)
-    for i in 0u64 .. pages {
-        let start = SIGNED_PAGE * i
-        let digest = std.sha256.hash(list.slice(out, start, order.min(start + SIGNED_PAGE, limit)))
-        for b in digest {
-            list.push(mut blob, b)
+    take blob
+}
+
+fn hash_slot(mut blob: Bytes, head: u64, image: Bytes, limit: u64, page: u64) {
+    let start = SIGNED_PAGE * page
+    let digest = std.sha256.hash(list.slice(image, start, order.min(start + SIGNED_PAGE, limit)))
+    list.copy_from_slice(mut blob, head + 32 * page, inline.as_list(digest))
+}
+
+fn patch_pages(
+    mut old: Bytes,
+    mut blob: Bytes,
+    mut dirty: List[u64],
+    head: u64,
+    shared: u64,
+    uuid: u64,
+    offset: u64,
+    data: Bytes,
+) {
+    let end = offset + list.len(data)
+    for i in offset / SIGNED_PAGE .. round_up(end, SIGNED_PAGE) / SIGNED_PAGE {
+        let at = i * SIGNED_PAGE
+        let stop = order.min(end, at + SIGNED_PAGE)
+        let page = list.slice(data, at - offset, stop - offset)
+        if i < shared && (stop <= uuid || at >= uuid + 16) && list.slice(old, at, stop) == page {
+            continue
         }
+        list.copy_from_slice(mut old, at, page)
+        hash_slot(mut blob, head, old, end, i)
+        list.push(mut dirty, i)
+    }
+}
+
+fn sign(
+    take contents: Bytes,
+    edit: Bytes,
+    identifier: String,
+    text: u64,
+    program: bool,
+    uuid: u64,
+    take previous: Option[SavedMachoLink],
+) -> SavedMachoLink {
+    let offset = list.len(contents)
+    let limit = offset + list.len(edit)
+    let pages = round_up(limit, SIGNED_PAGE) / SIGNED_PAGE
+    let mut blob = signature_header(identifier, text, program, limit, pages)
+    let head = list.len(blob)
+    let mut dirty: List[u64] = []
+    let mut same_slots = false
+    let mut out = if let Some(
+        SavedMachoLink(image: take prior, limit: old_limit, slots: old_slots, ..),
+    ) = take previous {
+        let mut old = take prior
+        same_slots = old_limit == limit && old_slots == limit + head
+        let common = order.min(old_limit, limit)
+        let shared = if old_limit == limit {
+            pages
+        } else {
+            common / SIGNED_PAGE
+        }
+        list.append(mut blob, list.slice(old, old_slots, old_slots + 32 * shared))
+        list.fill(mut blob, 32 * (pages - shared), 0)
+        list.truncate(mut old, common)
+        if limit > common {
+            list.fill(mut old, limit - common, 0)
+        }
+        patch_pages(mut old, mut blob, mut dirty, head, shared, uuid, 0, contents)
+        patch_pages(mut old, mut blob, mut dirty, head, shared, uuid, offset, edit)
+        take old
+    } else {
+        let mut unsigned = take contents
+        list.reserve(mut unsigned, list.len(edit) + head + 32 * pages)
+        list.append(mut unsigned, edit)
+        list.fill(mut blob, 32 * pages, 0)
+        for i in 0u64 .. pages {
+            hash_slot(mut blob, head, unsigned, limit, i)
+        }
+        take unsigned
+    }
+    let digest = std.sha256.hash(list.slice(blob, 24, list.len(blob)))
+    list.copy_from_slice(mut out, uuid, list.slice(inline.as_list(digest), 0, 16))
+    out[uuid + 6] = (out[uuid + 6] & 15) | 0x80
+    out[uuid + 8] = (out[uuid + 8] & 0x3f) | 0x80
+    for i in uuid / SIGNED_PAGE .. (uuid + 15) / SIGNED_PAGE + 1 {
+        hash_slot(mut blob, head, out, limit, i)
     }
     list.append(mut out, blob)
+    SavedMachoLink(
+        image: take out,
+        identity: clone(inline.as_list(digest)),
+        limit,
+        slots: limit + head,
+        dirty: take dirty,
+        same_slots,
+    )
 }
 
 fn write_commands(
@@ -765,7 +929,8 @@ fn write_image(
     output: LinkOutput,
     roots: List[String],
     identifier: String,
-) -> Result[(Bytes, Bytes), String] {
+    take previous: Option[SavedMachoLink],
+) -> Result[SavedMachoLink, String] {
     let program = match output {
         Executable(_, _) => true,
         _ => false,
@@ -869,25 +1034,12 @@ fn write_image(
         return Error("load commands changed size")
     }
     list.copy_from_slice(mut image.out, 0, head)
-    let mut out = replace(mut image.out, [])
-    list.append(mut out, edit)
-    let digest = std.sha256.hash(out)
-    for i in 0u64 .. 16u64 {
-        out[uuid + i] = digest[i]
-    }
-    // A name-based identifier of the custom version, in the RFC 9562 layout.
-    out[uuid + 6] = (out[uuid + 6] & 15) | 0x80
-    out[uuid + 8] = (out[uuid + 8] & 0x3f) | 0x80
+    let out = replace(mut image.out, [])
     let mut text = 0u64
     for r in rows {
         if r.segment == 0 {
             text = round_up(r.file_end - r.start, PAGE)
         }
     }
-    sign(mut out, identifier, text, program)
-    let mut identity: Bytes = []
-    for i in 0u64 .. 32 {
-        list.push(mut identity, digest[i])
-    }
-    Ok((take out, take identity))
+    Ok(sign(take out, edit, identifier, text, program, uuid, take previous))
 }

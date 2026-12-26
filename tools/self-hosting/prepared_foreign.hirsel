@@ -533,16 +533,72 @@ pub fn darwin_pins(tools: Dir) -> Result[List[(String, String)], String] waits {
     Ok(take pins)
 }
 
-fn pinned_input(
+fn darwin_link_input(
     tools: Dir,
     leaf: String,
     pins: List[(String, String)],
-) -> Result[Bytes, String] waits {
+) -> Result[(Bytes, String), String] waits {
     let data = darwin_input(tools, leaf)?
-    if !list.contains(pins, (clone(leaf), std.sha256.hex(data))) {
+    let hash = std.sha256.hex(data)
+    if !list.is_empty(pins) && !list.contains(pins, (clone(leaf), clone(hash))) {
         return Error("\(leaf) changed after native resolution")
     }
-    Ok(take data)
+    Ok((take data, take hash))
+}
+
+fn darwin_runtime(
+    tools: Dir,
+    leaf: String,
+    pins: List[(String, String)],
+    cache: Option[Dir],
+) -> Result[mach.input.ParsedRuntime, String] waits {
+    let (take archive, take runtime_pin) = darwin_link_input(tools, leaf, pins)?
+    let (take stub, take system_pin) = darwin_link_input(tools, "libSystem.tbd", pins)?
+    let key = "\(mach.input.LINK_VERSION) \(runtime_pin) \(system_pin)"
+    let path = "macho/\(leaf).parsed"
+    if let Some(dir) = cache {
+        if let Ok(raw) = self_host.read_regular_bounded(dir, path, 67108864) {
+            if let Some(take runtime) = mach.input.restore_runtime(raw, key) {
+                return Ok(take runtime)
+            }
+        }
+    }
+    let runtime = mach.input.parse_runtime([take archive], [mach.input.stub(stub)?])?
+    if let Some(dir) = cache {
+        if let Some(raw) = mach.input.store_runtime(runtime, key) {
+            let _ = self_host.atomic_write_rel(dir, path, raw)
+        }
+    }
+    Ok(take runtime)
+}
+
+fn save_darwin_link(
+    dir: Dir,
+    path: String,
+    previous_size: u64,
+    image: Bytes,
+    changes: (List[(u64, u64)], Bytes),
+) -> Result[(), IoError] waits {
+    let patch = previous_size == list.len(image) + list.len(changes.1)
+    let mut file = host.open(
+        dir,
+        clone(path),
+        if patch {
+            ReadWrite
+        } else {
+            Write
+        },
+    )?
+    if patch {
+        for (start, end) in changes.0 {
+            std.file.write_at(mut file, start, list.slice(image, start, end))
+                ?=> |why| clone(why.error)
+        }
+    } else {
+        std.file.write_all(mut file, image) ?=> |why| clone(why.error)
+    }
+    std.file.write_at(mut file, list.len(image), changes.1) ?=> |why| clone(why.error)
+    host.close(take file)
 }
 
 /// Links a Darwin program. Returns it with its debug file, when its object has one.
@@ -555,26 +611,33 @@ pub fn link_darwin_build(
     if !list.contains(pins, ("linker", mach.input.LINK_VERSION)) {
         return Error("Darwin linker changed after native resolution")
     }
+    darwin_link(tools, take object, pins, want_debug)
+}
+
+fn darwin_link(
+    tools: Dir,
+    take object: Bytes,
+    pins: List[(String, String)],
+    want_debug: bool,
+) -> Result[(Bytes, Option[Bytes], Bytes), String] waits {
     let mach.input.ProgramInputs(
         objects: take objects,
         archive: take foreign,
         system: take system,
         bundle: take bundle,
     ) = mach.input.program_inputs(take object)?
-    let program = mach.input.parse(objects[0].object)?
+    let mut inputs = mach.input.link_objects(take objects)?
     let mut runtime = "libhirsel_direct_sim_v1.a"
-    for s in program.symbols {
+    for s in mach.input.program_file(inputs).symbols {
         if mach.input.imports(s) && s.name == b"__hirsel_atom_exec_binding" {
             runtime = "libhirsel_direct_exec_v1.a"
         }
     }
-    let mut archives: List[Bytes] = [pinned_input(tools, runtime, pins)?]
-    let mut libraries: List[
-        mach.input.Stub,
-    ] = [mach.input.stub(pinned_input(tools, "libSystem.tbd", pins)?)?]
+    let cache = result.ok(open_cache_root())
+    let mut parsed = darwin_runtime(tools, runtime, pins, cache)?
     if let Some(take raw) = take foreign {
-        list.push(mut archives, take raw)
-        let index = pinned_input(tools, DARWIN_LISTS, pins)?
+        let (take index, _) = darwin_link_input(tools, DARWIN_LISTS, pins)?
+        let mut libraries: List[mach.input.Stub] = []
         for name in system {
             list.push(
                 mut libraries,
@@ -584,20 +647,52 @@ pub fn link_darwin_build(
         for (path, symbols) in bundle {
             list.push(mut libraries, mach.input.bundle_stub(path, symbols))
         }
+        mach.input.extend_runtime(mut parsed, raw, take libraries)?
     }
-    let (
-        take image,
-        take digest,
-    ) = mach.input.link_identified(
-        objects,
-        archives,
-        take libraries,
+    let mode = if want_debug {
+        "build"
+    } else {
+        "launch"
+    }
+    let path = "macho/\(mach.input.LINK_VERSION).\(runtime).\(mode).pages"
+    let mut previous: Option[mach.input.SavedMachoLink] = None
+    let mut previous_size = 0u64
+    if let Some(dir) = cache {
+        if let Ok(take raw) = self_host.read_regular_bounded(dir, path, 134217728) {
+            let size = list.len(raw)
+            previous = mach.input.restore_link(take raw)
+            if option.is_some(previous) {
+                previous_size = size
+            }
+        }
+    }
+    let linked = mach.input.link_saved(
+        mut inputs,
+        mut parsed,
         mach.input.Executable("_main", []),
         "program",
+        take previous,
     )
         ?=> |why| "Darwin link failed: \(why)"
+    if let Some(dir) = cache {
+        let image = mach.input.linked_image(linked)
+        if list.len(image) + 56 <= 134217728 {
+            let _ = save_darwin_link(
+                dir,
+                path,
+                previous_size,
+                image,
+                mach.input.link_changes(linked),
+            )
+        }
+    }
+    let (take image, take digest) = mach.input.finish_link(take linked)
     let debug = if want_debug {
-        mach.input.debug_file(objects[0].object, program, image)
+        mach.input.debug_file(
+            mach.input.program_bytes(inputs),
+            mach.input.program_file(inputs),
+            image,
+        )
             ?=> |why| "Darwin debug file failed: \(why)"
     } else {
         None
