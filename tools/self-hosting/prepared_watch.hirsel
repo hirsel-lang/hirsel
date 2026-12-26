@@ -1,11 +1,4 @@
-// Native `hirsel check --watch` and `hirsel test --watch` loop.
-// Serves each check cycle as the command without `--watch` does, from the saved proofs,
-// reads a watched file only when its metadata moved or its writing tick
-// has yet to settle, reuses byte-equal source stamps without relexing, skips
-// saves that preserve `lexed_layout` token positions, cancels active
-// test runs on newer edits, and exits 130 on SIGINT/SIGTERM/SIGHUP/SIGQUIT.
-
-const POLL_MS: i64 = 40i64
+const POLL_MS: i64 = 10i64
 
 fn emit_output(out: Stdout, err: Stderr, output: render.Output) -> Result[(), Exit] waits {
     if !string.is_empty(output.out) {
@@ -27,14 +20,16 @@ type Inputs {
     seen: Map[String, Bytes],
     // A plan failed, so `seen` lacks what it read.
     unplanned: bool,
+    selected: Option[Selection],
 }
 
 fn no_inputs(root: Dir) -> Inputs {
-    Inputs(root: root, files: [], dirs: [], seen: map.new(), unplanned: false)
+    Inputs(root: root, files: [], dirs: [], seen: map.new(), unplanned: false, selected: None)
 }
 
 fn record_paths(mut inputs: Inputs, files: List[String]) {
     watch_cli.add_unique(mut inputs.files, "hirsel.hdata")
+    watch_cli.add_unique(mut inputs.files, "hirsel.lock")
     watch_cli.add_unique(mut inputs.dirs, "")
     for p in files {
         watch_cli.add_unique(mut inputs.dirs, watch_cli.parent_dir(p))
@@ -62,9 +57,12 @@ fn record_request_inputs(
     mut inputs: Inputs,
 ) waits {
     let is_test = commands[inner.command].name == "test"
+    let building = commands[inner.command].name == "build"
     let whole = parse.has_option(commands, inner, "--workspace")
     let given = driver.requested_package(commands, inner)
-    let (root, take member) = match driver.planning_root(d, given) {
+    let site = driver.planning_root(d, given)
+    let resolved = result.is_ok(view site)
+    let (root, take member) = match take site {
         Ok(take planned) => take planned,
         Error(_) => {
             let Ok(dir) = driver.open_operand(d, given) else {
@@ -77,7 +75,7 @@ fn record_request_inputs(
     }
     inputs.root = root
     record_paths(mut inputs, [])
-    if !is_test {
+    if !is_test && !building {
         // The App of the checked directory says which programs its packages are checked as.
         let app = dep_edit_core.dep_join_rel(member, "app.hirsel")
         let mut source: Bytes = []
@@ -111,6 +109,8 @@ fn record_request_inputs(
     }
     let purpose = if is_test {
         driver_call.Tests(true)
+    } else if building {
+        driver_call.Production
     } else {
         driver_call.Analysis
     }
@@ -127,8 +127,13 @@ fn record_request_inputs(
             mut files,
         )
         record_paths(mut inputs, files)
-        match view planned {
-            Ok(p) => watch_cli.captured_sources(mut inputs.seen, p.capture),
+        match take planned {
+            Ok(take p) => {
+                captured_sources(mut inputs.seen, p.capture)
+                if resolved && has_manifest && !whole && list.len(members) == 1 && m == member {
+                    inputs.selected = Some(Selection(member: clone(m), planned: take p))
+                }
+            },
             Error(_) => {
                 inputs.unplanned = true
                 record_recovery_paths(mut inputs, m)
@@ -165,43 +170,10 @@ fn same_dir(a: Dir, b: Dir) -> bool waits {
     }
 }
 
-// One check, served as the command without `--watch` serves it: the proofs saved in the cache carry
-// what the last accepted check proved into the next cycle, also past a refused one.
-fn run_check_cycle(
-    d: Dir,
-    t: Dir,
-    launcher: prepared_run.Launcher,
-    commands: List[table.Command],
-    inner: parse.Request,
-    mut inputs: Inputs,
-    programs: scoped fn(
-        parse.Request,
-    ) -> Result[List[compiler_flags_core.AppProgram], render.Output] waits,
-) -> render.Output waits {
-    let mut fixtures: List[prepared_run.HeldFixture] = list.new()
-    record_request_inputs(d, launcher, commands, inner, mut inputs)
-    let mut named = clone(inner)
-    match programs(inner) {
-        Ok(take made) => {
-            named.app_programs = take made
-        },
-        Error(take refused) => return take refused,
-    }
-    match driver.serve(d, t, launcher, commands, named, mut fixtures) {
-        driver.Shown(take o) => take o,
-        _ => render.Output(
-            status: 70,
-            out: "",
-            err: "hirsel: check --watch expected direct check output\n",
-        ),
-    }
-}
-
 // `here` is the working directory's own manifest and entries. A manifest created there can change
 // what the operand names, so it is watched beside inputs that live elsewhere.
 type Watched {
     here: watch_cli.Snapshot,
-    root: Dir,
     inputs: watch_cli.Snapshot,
 }
 
@@ -213,15 +185,558 @@ fn snapshot(d: Dir, inputs: Inputs, seen: Map[String, Bytes]) -> Watched waits {
     }
     Watched(
         here: watch_cli.build_snapshot(d, files, dirs, map.new()),
-        root: inputs.root,
         inputs: watch_cli.build_snapshot(inputs.root, inputs.files, inputs.dirs, seen),
     )
 }
 
-fn changed(d: Dir, mut held: Watched, now_ms: u64) -> bool waits {
-    let root = held.root
-    watch_cli.snapshot_changed(root, mut held.inputs, now_ms)
-        || watch_cli.snapshot_changed(d, mut held.here, now_ms)
+type Selection {
+    member: String,
+    planned: driver.Planned,
+}
+
+type SourceStamp {
+    parent: Dir,
+    leaf: String,
+    digest: Inline[u32, 8],
+    saved: Option[check.SavedSource],
+}
+
+type Cycle {
+    inputs: Inputs,
+    watched: Watched,
+    directories: List[(u64, u64)],
+    stamps: List[SourceStamp],
+    frames: List[(String, Option[u64])],
+    replan: bool,
+    dirty: bool,
+}
+
+type ResidentWorkspace {
+    state: driver_call.ResidentCompiler,
+    current: Option[Cycle],
+}
+
+fn workspace() -> ResidentWorkspace {
+    ResidentWorkspace(state: driver_call.resident_compiler(), current: None)
+}
+
+type Parent {
+    dir: Dir,
+    manifest: Snapshot,
+}
+
+fn enclosing(operand: String) -> List[Parent] waits {
+    let mut parents: List[Parent] = []
+    let mut prefix = clone(operand)
+    let mut previous: Option[(u64, u64)] = None
+    for _ in 0u64 .. 64 {
+        prefix = "\(prefix)/.."
+        let Ok((dir, dev, ino)) = driver_call.open_readonly_dir(prefix) else {
+            break
+        }
+        if previous == Some((dev, ino)) {
+            break
+        }
+        previous = Some((dev, ino))
+        let manifest = build_snapshot(dir, ["hirsel.hdata"], [], map.new())
+        list.push(mut parents, Parent(dir: dir, manifest: take manifest))
+    }
+    take parents
+}
+
+fn moved_workspace(mut parents: List[Parent], now: u64) -> bool waits {
+    let mut moved = false
+    for i in 0u64 .. list.len(parents) {
+        let d = parents[i].dir
+        if !parents[i].manifest.files[0].present {
+            if let Error(NotFound) = host.stat(d, "hirsel.hdata") {
+                continue
+            }
+        }
+        if snapshot_changed(d, mut parents[i].manifest, now) {
+            moved = true
+            parents[i].manifest = build_snapshot(d, ["hirsel.hdata"], [], map.new())
+        }
+    }
+    moved
+}
+
+fn directory_name(path: String) -> String {
+    if string.is_empty(path) {
+        "."
+    } else {
+        clone(path)
+    }
+}
+
+fn index_files(mut cycle: Cycle) -> bool waits {
+    let Some(selected) = view cycle.inputs.selected else {
+        return false
+    }
+    let root = cycle.inputs.root
+    let mut paths: Map[String, u64] = map.new()
+    let mut dirs: Map[String, Dir] = map.new()
+    for dir in view cycle.watched.inputs.dirs {
+        let handle = if string.is_empty(dir.path) {
+            root
+        } else {
+            let Ok(handle) = host.open_dir(root, clone(dir.path)) else {
+                return false
+            }
+            handle
+        }
+        let Ok(id) = driver_call.stat_dir(handle, ".") else {
+            return false
+        }
+        map.insert(mut dirs, clone(dir.path), handle)
+        list.push(mut cycle.directories, id)
+    }
+    for f in view cycle.watched.inputs.files {
+        let Some(parent) = map.get(dirs, parent_dir(f.path)) else {
+            return false
+        }
+        let leaf = match string.rsplit_once(f.path, "/") {
+            Some((_, name)) => clone(name),
+            None => clone(f.path),
+        }
+        let digest = match map.get(selected.planned.hashes, f.path) {
+            Some((raw, hash)) if raw == f.stamp.raw => hash,
+            _ => check.digest_bytes(f.stamp.raw),
+        }
+        map.insert(mut paths, clone(f.path), list.len(cycle.stamps))
+        list.push(
+            mut cycle.stamps,
+            SourceStamp(parent: parent, leaf: take leaf, digest: digest, saved: None),
+        )
+    }
+    let raw = view selected.planned.capture
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let Some((take path, _, next)) = driver.captured_header(raw, at) else {
+            return false
+        }
+        let slot = option.copied(map.get(paths, path))
+        if option.is_none(slot) && !string.starts_with(path, "@store/") {
+            return false
+        }
+        list.push(mut cycle.frames, (take path, slot))
+        at = next
+    }
+    true
+}
+
+fn refresh_file(root: Dir, mut held: FileStamp, mut stamp: SourceStamp, now: u64) -> bool waits {
+    let current = prepared_run.source_stamp(stamp.parent, stamp.leaf)
+    let at = now * 1_000_000
+    if let (
+        Some(saved),
+        Some(meta),
+    ) = (view stamp.saved, current) && check.source_matches(saved, meta, at) {
+        return true
+    }
+    if !held.present {
+        return current == None && option.is_none(file_meta(root, held.path))
+    }
+    let mut raw: Bytes = []
+    if result.is_err(std.file.read(root, mut raw, clone(held.path)))
+        || current != prepared_run.source_stamp(stamp.parent, stamp.leaf) {
+        return false
+    }
+    if held.stamp.raw != raw {
+        if !held.is_source || string.ends_with(held.path, "app.hirsel") {
+            return false
+        }
+        stamp.digest = check.digest_bytes(raw)
+        held.stamp = watch_cli.stamp(take raw, true)
+    }
+    stamp.saved = if let Some(meta) = current {
+        Some(check.SavedSource(
+            stamp: meta,
+            recorded_ns: at,
+            hash: stamp.digest,
+            data: clone(held.stamp.raw),
+        ))
+    } else {
+        None
+    }
+    true
+}
+
+fn refresh(d: Dir, mut cycle: Cycle, now: u64) -> bool waits {
+    let root = cycle.inputs.root
+    if snapshot_changed(d, mut cycle.watched.here, now) {
+        return false
+    }
+    for i in 0u64 .. list.len(cycle.directories) {
+        let dir = view cycle.watched.inputs.dirs[i]
+        if result.ok(driver_call.stat_dir(root, directory_name(dir.path)))
+            != Some(cycle.directories[i])
+            || !std.digest.digest_eq(dir.digest, stamp_dir(root, dir.path).digest) {
+            return false
+        }
+    }
+    for i in 0u64 .. list.len(cycle.stamps) {
+        let before = cycle.stamps[i].digest
+        if !refresh_file(root, mut cycle.watched.inputs.files[i], mut cycle.stamps[i], now) {
+            return false
+        }
+        if before != cycle.stamps[i].digest {
+            cycle.dirty = true
+        }
+    }
+    cycle.watched.inputs.last_scan = now
+    true
+}
+
+fn changed(d: Dir, mut cycle: Cycle, now: u64) -> bool waits {
+    if cycle.replan {
+        return snapshot_changed(cycle.inputs.root, mut cycle.watched.inputs, now)
+            || snapshot_changed(d, mut cycle.watched.here, now)
+    }
+    if !refresh(d, mut cycle, now) {
+        cycle.replan = true
+        return true
+    }
+    cycle.dirty
+}
+
+fn replay(d: Dir, operand: String, mut cycle: Cycle, now: u64) -> bool waits {
+    if cycle.replan || !refresh(d, mut cycle, now) {
+        return false
+    }
+    let root = cycle.inputs.root
+    if let Some(mut item) = cycle.inputs.selected {
+        let Ok(at) = driver_call.stat_dir(d, operand) else {
+            return false
+        }
+        if result.ok(driver_call.stat_dir(root, item.member)) != Some(at) {
+            return false
+        }
+        if cycle.dirty {
+            let mut raw: Bytes = list.with_capacity(list.len(item.planned.capture))
+            let mut at = 0u64
+            for (path, slot) in cycle.frames {
+                let Some((_, start, next)) = driver.captured_header(item.planned.capture, at) else {
+                    return false
+                }
+                if let Some(i) = slot {
+                    let f = view cycle.watched.inputs.files[i]
+                    if !f.present {
+                        return false
+                    }
+                    if f.is_source {
+                        map.insert(
+                            mut item.planned.hashes,
+                            clone(path),
+                            (clone(f.stamp.raw), cycle.stamps[i].digest),
+                        )
+                    }
+                    driver.record(mut raw, path, f.stamp.raw)
+                } else {
+                    driver.record(mut raw, path, list.slice(item.planned.capture, start, next))
+                }
+                at = next
+            }
+            if result.is_err(driver.admit(raw, 0, generation_platform.release())) {
+                return false
+            }
+            let n = list.len(item.planned.rounds)
+            if n == 0 {
+                return false
+            }
+            item
+                .planned
+                .standard = item.planned.rounds[n - 1].1.standard || check.needs_std_source(raw)
+            item.planned.capture = take raw
+            cycle.dirty = false
+        }
+        return true
+    }
+    false
+}
+
+fn next_cycle(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    inner: parse.Request,
+    mut session: ResidentWorkspace,
+    enabled: bool,
+    now: u64,
+    commit: bool,
+) -> (Cycle, Result[String, render.Output]) waits {
+    if let Some(take previous) = replace(mut session.current, None) {
+        let mut kept = take previous
+        if enabled && replay(d, driver.requested_package(commands, inner), mut kept, now) {
+            return (take kept, Ok(""))
+        }
+        driver_call.invalidate(mut session.state)
+    }
+    let committed = if commit {
+        driver.commit_lock(d, launcher, commands, inner)
+    } else {
+        Ok("")
+    }
+    let mut inputs = no_inputs(d)
+    record_request_inputs(d, launcher, commands, inner, mut inputs)
+    let watched = snapshot(d, inputs, inputs.seen)
+    inputs.seen = map.new()
+    let mut cycle = Cycle(
+        inputs: take inputs,
+        watched: take watched,
+        directories: [],
+        stamps: [],
+        frames: [],
+        replan: true,
+        dirty: false,
+    )
+    if enabled && result.is_ok(view committed) && index_files(mut cycle) {
+        cycle.replan = false
+    }
+    (take cycle, take committed)
+}
+
+fn simple(commands: List[table.Command], request: parse.Request) -> bool {
+    if !list.contains(["check", "test", "build"], commands[request.command].name)
+        || !list.is_empty(request.app_programs) {
+        return false
+    }
+    let command = view commands[request.command]
+    for opt in request.options {
+        let flag = table.option_name(command, opt.option)
+        if command.name == "test"
+            && list.contains(["--exact", "--filter", "--all", "--release", "--jobs"], flag) {
+            continue
+        }
+        if command.name == "build" && list.contains(["--release", "-o"], flag) {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+fn named_launcher(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    root: Dir,
+    path: String,
+    member: String,
+) -> Option[prepared_run.Launcher] waits {
+    if same_dir(d, root) {
+        return Some(clone(launcher))
+    }
+    if member != "." {
+        return None
+    }
+    Some(prepared_run.within(launcher, path, member, path))
+}
+
+fn compile_local(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    mut state: driver_call.ResidentCompiler,
+    cycle: Cycle,
+) -> Option[driver.Served] waits {
+    if cycle.replan || !simple(commands, request) {
+        return None
+    }
+    let Some(item) = view cycle.inputs.selected else {
+        return None
+    }
+    let path = driver.member(request)?
+    let name = view item.member
+    let root = cycle.inputs.root
+    let named = named_launcher(d, launcher, root, path, name)?
+    let planned = view item.planned
+    let goal = driver.goal(
+        d,
+        commands,
+        request,
+        check.ENTRY_CHARGE,
+        prepared_run.host_triple(),
+        scoped fn(spec: String) -> bool {
+            check.test_credential_flag(spec)
+        },
+    )?
+    let target = match view goal {
+        Check(false, _, _) => driver_call.CheckMember(None, None, None, []),
+        Build(_, false, opts) => {
+            let mut plan = clone(opts.native)
+            plan.workers = result.ok(check.captured_workers(planned.capture, name, plan.workers))?
+            if plan.reviewed != None
+                || plan.workers != None
+                || opts.inputs != None
+                || opts.code_store != None
+                || opts.entry != None
+                || opts.visits != None
+                || opts.charge_report != None
+                || opts.root_limit != None
+                || opts.n_place != None
+                || !list.is_empty(opts.grants) {
+                return None
+            }
+            result.ok(driver_call.resident_target(mut state, d, root, t, take plan))?
+        },
+        Tested(asked) => return local_tests(launcher, root, path, name, planned.capture, asked),
+        _ => return None,
+    }
+    if result.is_err(prepared_run.start_recorded(named, name, planned.capture, None)) {
+        return None
+    }
+    let answer = driver_call.resident_request(
+        mut state,
+        t,
+        name,
+        planned.capture,
+        planned.hashes,
+        planned.standard,
+        take target,
+    )
+    prepared_run.end_compile("write")
+    if let Build(_, _, opts) = view goal {
+        let driver_call.Accepted(take counts, take image) = take answer else {
+            return None
+        }
+        if list.is_empty(image) || !string.is_empty(counts.notes) {
+            return None
+        }
+        let (
+            take exe,
+            None,
+        ) = result.ok(driver_call.finish_build(t, opts.native, take image))? else {
+            return None
+        }
+        return Some(driver
+            .Emitted(driver.Emission(
+            path: clone(opts.output),
+            image: take exe,
+            notes: "",
+            json: false,
+            report: opts.report,
+            counts: None,
+            release: opts.native.release,
+        )))
+    }
+    Some(driver.Shown(driver.check_output(named, take answer, false)))
+}
+
+fn local_tests(
+    launcher: prepared_run.Launcher,
+    root: Dir,
+    path: String,
+    name: String,
+    capture: Bytes,
+    asked: driver.TestPlan,
+) -> Option[driver.Served] waits {
+    if asked.workspace
+        || asked.failed
+        || asked.compare != None
+        || !list.is_empty(asked.fixtures)
+        || asked.scope != evaluator.remote_test_client_plan.All
+        || compiler_flags_core.reads_tests(asked.mode) {
+        return None
+    }
+    let opts = driver.test_options(asked, clone(asked.cache))
+    let mut observed = prepared_run.observe_tests(opts.report, false, false)
+    let named = if name == "." && path != "." {
+        prepared_run.within(launcher, path, ".", path)
+    } else {
+        clone(launcher)
+    }
+    let revision = std.sha256.hex(capture)
+    let (
+        (take row, cases, take groups, take covering, take ungranted, take grouped, _),
+        take parsed,
+    ) = result
+        .ok(prepared_run.discover_tests(named, capture, revision, name, [], opts, mut observed))?
+    if cases || !list.is_empty(ungranted) || !list.is_empty(grouped) {
+        return None
+    }
+    let selected = result
+        .ok(test_selection.filter_definitions(row.names, asked.filters, asked.exact))?
+    if list.is_empty(selected) {
+        return None
+    }
+    let source = evaluator
+        .remote_test_client_plan
+        .digest([("package", ""), (clone(name), take revision)])
+    let launch = prepared_run.launch_identity(launcher, opts, asked.timeout_secs)
+    let head = evaluator.remote_test_client_plan.checked_graph(source, launch, true, [take row])
+    let delta = result
+        .ok(evaluator.remote_test_client_plan.compare(asked.scope, None, head, selected))?
+    let (dev, ino) = result.ok(driver_call.stat_dir(root, name))?
+    if result.is_err(prepared_run.save_baseline(launcher, opts, head)) {
+        return None
+    }
+    let run = driver.FrozenTests(
+        member: clone(name),
+        capture: clone(capture),
+        names: clone(delta.members[0].selected),
+        location: "\(dev):\(ino)",
+        directory: clone(path),
+        cases: false,
+        groups: take groups,
+        covering: take covering,
+        ungranted: take ungranted,
+        grouped: take grouped,
+        unlinkable: None,
+        fixtures: [],
+        rebound: None,
+        recorded: [],
+        sites: prepared_run.sites(named),
+        parsed: take parsed,
+    )
+    Some(driver
+        .Handed(driver
+        .Selected(driver.TestSpec(
+        options: take opts,
+        observed: take observed,
+        runs: [take run],
+        delta: take delta,
+        left_out: [],
+        fixtures: [],
+        repro: clone(asked.repro),
+        json: false,
+        jobs: asked.jobs,
+        timeout_secs: asked.timeout_secs,
+        note: "",
+    ))))
+}
+
+pub fn enabled(launcher: prepared_run.Launcher) -> bool waits {
+    prepared_run.environment(launcher, "HIRSEL_NO_RESIDENT") != Some("1")
+}
+
+fn cycle_request(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    inner: parse.Request,
+    mut state: driver_call.ResidentCompiler,
+    cycle: Cycle,
+    mut fixtures: List[prepared_run.HeldFixture],
+    programs: scoped fn(
+        parse.Request,
+    ) -> Result[List[compiler_flags_core.AppProgram], render.Output] waits,
+) -> driver.Served waits {
+    let mut named = clone(inner)
+    if commands[inner.command].name == "check" {
+        match programs(inner) {
+            Ok(take made) => {
+                named.app_programs = take made
+            },
+            Error(take refused) => return driver.Shown(take refused),
+        }
+    }
+    if let Some(take served) = compile_local(d, t, launcher, commands, named, mut state, cycle) {
+        return take served
+    }
+    driver.serve(d, t, launcher, commands, named, mut fixtures)
 }
 
 pub fn serve(
@@ -259,103 +774,96 @@ pub fn serve(
         None => ".",
     }
     let mut replanned = false
+    let resident = enabled(launcher) && simple(commands, inner)
+    let mut session = workspace()
+    let owner = if resident {
+        rendezvous(d, launcher, inner, true)
+    } else {
+        None
+    }
+    let mut peer = workspace()
+    let mut plans: List[Option[Cycle]] = [None, None, None]
+    let mut parents = if resident {
+        enclosing(operand)
+    } else {
+        []
+    }
     loop {
         if prepared_run.watch_stopped() {
             return Error(Exit(status: 130))
         }
-        let mut inputs = no_inputs(d)
-        let mut cancelled = false
-        let mut snap: Watched = if cmd_name == "check" {
-            let committed = driver.commit_lock(d, launcher, commands, inner)
-            let mut output = run_check_cycle(
-                d,
-                t,
-                launcher,
-                commands,
-                clone(inner),
-                mut inputs,
-                programs,
-            )
-            match take committed {
-                Ok(note) => {
-                    output.err = "\(note)\(output.err)"
-                },
-                Error(take refused) => {
-                    output = take refused
-                },
-            }
-            let mut s = snapshot(d, inputs, inputs.seen)
-            if prepared_run.watch_stopped() {
-                return Error(Exit(status: 130))
-            }
-            // An input edited after the request captured it makes this output
-            // obsolete: drop it and check the latest inputs instead.
-            if changed(d, mut s, 0) {
-                continue
-            }
-            if !replanned && plans_now(d, launcher, commands, inner, inputs) {
-                replanned = true
-                continue
-            }
-            emit_output(out, err, output)?
-            take s
-        } else {
-            record_request_inputs(d, launcher, commands, inner, mut inputs)
-            // The snapshot holds the bytes the plan read, so an edit made since then moves it. A
-            // failed plan keeps no bytes, so it is planned once more.
-            let mut s = snapshot(d, inputs, inputs.seen)
-            if !replanned && plans_now(d, launcher, commands, inner, inputs) {
-                replanned = true
-                continue
-            }
-            let mut fixtures: List[prepared_run.HeldFixture] = list.new()
-            match driver.serve(d, t, launcher, commands, clone(inner), mut fixtures) {
-                driver.Shown(take output) => {
-                    if prepared_run.watch_stopped() {
-                        return Error(Exit(status: 130))
-                    }
-                    if changed(d, mut s, 0) {
-                        continue
-                    }
-                    emit_output(out, err, output)?
-                },
-                driver.Handed(take handoff) => {
-                    let cancel = scoped fn() -> bool waits {
-                        prepared_run.watch_stopped() || changed(d, mut s, host.wall_ms(clock))
-                    }
-                    match run_handoff(take handoff, take fixtures, clone(operand), cancel) {
-                        Some(take output) => {
-                            if prepared_run.watch_stopped() {
-                                return Error(Exit(status: 130))
-                            }
-                            emit_output(out, err, output)?
-                        },
-                        None => {
-                            if prepared_run.watch_stopped() {
-                                return Error(Exit(status: 130))
-                            }
-                            cancelled = true
-                        },
-                    }
-                },
-                driver.Emitted(_) => {
-                    emit_output(
-                        out,
-                        err,
-                        render.Output(
-                            status: 70,
-                            out: "",
-                            err: "hirsel: unexpected build emission during --watch\n",
-                        ),
-                    )?
-                },
-            }
-            take s
-        }
-        if cancelled {
+        let (
+            take mut cycle,
+            take committed,
+        ) = next_cycle(
+            d,
+            launcher,
+            commands,
+            inner,
+            mut session,
+            resident,
+            host.wall_ms(clock),
+            true,
+        )
+        if !replanned && plans_now(d, launcher, commands, inner, cycle.inputs) {
+            replanned = true
             continue
         }
-        if list.is_empty(inputs.files) && list.is_empty(inputs.dirs) {
+        let mut fixtures: List[prepared_run.HeldFixture] = []
+        let mut note = ""
+        let action = match take committed {
+            Error(take refused) => driver.Shown(take refused),
+            Ok(take text) => {
+                note = take text
+                cycle_request(
+                    d,
+                    t,
+                    launcher,
+                    commands,
+                    inner,
+                    mut session.state,
+                    cycle,
+                    mut fixtures,
+                    programs,
+                )
+            },
+        }
+        if prepared_run.watch_stopped() {
+            return Error(Exit(status: 130))
+        }
+        if changed(d, mut cycle, host.wall_ms(clock)) {
+            session.current = Some(take cycle)
+            continue
+        }
+        match take action {
+            driver.Shown(take mut output) => {
+                output.err = "\(note)\(output.err)"
+                emit_output(out, err, output)?
+            },
+            driver.Handed(take mut handoff) => {
+                if let driver.Selected(mut spec) = handoff {
+                    spec.note = "\(note)\(spec.note)"
+                }
+                let cancel = scoped fn() -> bool waits {
+                    prepared_run.watch_stopped() || changed(d, mut cycle, host.wall_ms(clock))
+                }
+                let result = run_handoff(take handoff, take fixtures, clone(operand), cancel)
+                if prepared_run.watch_stopped() {
+                    return Error(Exit(status: 130))
+                }
+                let Some(take output) = take result else {
+                    session.current = Some(take cycle)
+                    continue
+                }
+                if changed(d, mut cycle, host.wall_ms(clock)) {
+                    session.current = Some(take cycle)
+                    continue
+                }
+                emit_output(out, err, output)?
+            },
+            driver.Emitted(_) => return Error(Exit(status: 70)),
+        }
+        if list.is_empty(cycle.inputs.files) && list.is_empty(cycle.inputs.dirs) {
             let msg = "the request did not discover any input files to watch"
             let failed = if json {
                 watch_cli.json_watch_invalid(cmd_name, contract, msg)
@@ -369,9 +877,335 @@ pub fn serve(
             if prepared_run.watch_wait(POLL_MS) {
                 return Error(Exit(status: 130))
             }
-            if changed(d, mut snap, host.wall_ms(clock)) {
+            let now = host.wall_ms(clock)
+            if moved_workspace(mut parents, now) {
+                cycle.replan = true
+                plans = [None, None, None]
+                driver_call.invalidate(mut peer.state)
                 break
             }
+            if changed(d, mut cycle, now) {
+                break
+            }
+            if let Some((dir, _)) = view owner {
+                answer_peer(dir, d, t, clock, launcher, commands, inner, mut peer, mut plans)
+            }
+        }
+        session.current = Some(take cycle)
+    }
+}
+
+fn rendezvous(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    request: parse.Request,
+    own: bool,
+) -> Option[(Dir, HostFile)] waits {
+    if !prepared_run.names_program()
+        || option.is_some(prepared_run.environment(launcher, "HIRSEL_FORCE_BUILD_ID")) {
+        return None
+    }
+    let path = driver.member(request)?
+    let (dev, ino) = result.ok(driver_call.stat_dir(d, "."))?
+    let root = result.ok(prepared_run.caches(launcher))?
+    let pin = std.hex.encode(prepared_run.writer_identity())
+    let sites = site_paths.key(prepared_run.sites(launcher))
+    let release = option.unwrap_or(generation_platform.release(), "")
+    let key = std
+        .sha256
+        .hex(string.as_bytes("workspace-v1/\(pin)/\(release)/\(dev)/\(ino)/\(path)\0\(sites)"))
+    let name = "resident-\(key)"
+    if own {
+        let _ = prepared_run.private_dir(root, name)
+    }
+    let Ok(take file) = prepared_run.open_private_dir(root, name) else {
+        return None
+    }
+    let mut lock = take file
+    if result.ok(host.try_lock(mut lock)) != Some(own) {
+        return None
+    }
+    let dir = result.ok(host.open_dir(root, name))?
+    if own {
+        let _ = host.remove(dir, "request")
+        let _ = host.remove(dir, "reply")
+        return Some((dir, take lock))
+    }
+    let Ok(take opened) = host.open(dir, "client", ReadWrite) else {
+        return None
+    }
+    let mut client = take opened
+    if result.ok(host.try_lock(mut client)) != Some(true) {
+        return None
+    }
+    Some((dir, take client))
+}
+
+fn peer_plan(
+    d: Dir,
+    t: Dir,
+    commands: List[table.Command],
+    inner: parse.Request,
+    kind: u8,
+) -> Option[parse.Request] waits {
+    let path = driver.member(inner)?
+    let words: List[String] = match kind {
+        1 => ["check", clone(path)],
+        2 => ["test", clone(path), "--all"],
+        3 => ["build", clone(path)],
+        4 => ["build", clone(path), "--release"],
+        _ => return None,
+    }
+    let parse.Invoke(take parsed) = parse.parse(commands, words) else {
+        return None
+    }
+    let mut request = take parsed
+    if kind >= 3 {
+        request
+            .native = Some(
+            result
+                .ok(driver_call.resolve_build(
+                d,
+                t,
+                commands,
+                request,
+                prepared_run.host_triple(),
+            ))?,
+        )
+    }
+    Some(take request)
+}
+
+fn peer_answer(
+    d: Dir,
+    t: Dir,
+    clock: Clock,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    inner: parse.Request,
+    mut session: ResidentWorkspace,
+    kind: u8,
+) -> Option[Bytes] waits {
+    let request = peer_plan(d, t, commands, inner, kind)?
+    let (
+        take mut cycle,
+        _,
+    ) = next_cycle(d, launcher, commands, request, mut session, true, host.wall_ms(clock), false)
+    let answer = reply_bytes(d, t, launcher, commands, request, mut session.state, cycle, kind)
+    let moved = changed(d, mut cycle, host.wall_ms(clock))
+    session.current = Some(take cycle)
+    if moved {
+        None
+    } else {
+        take answer
+    }
+}
+
+fn reply_bytes(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    mut state: driver_call.ResidentCompiler,
+    cycle: Cycle,
+    kind: u8,
+) -> Option[Bytes] waits {
+    if cycle.replan {
+        return None
+    }
+    let answer: Bytes = if kind == 2 {
+        let Some(item) = view cycle.inputs.selected else {
+            return None
+        }
+        clone(item.planned.capture)
+    } else {
+        match compile_local(d, t, launcher, commands, request, mut state, cycle)? {
+            driver.Emitted(driver.Emission(image: take image, ..)) => take image,
+            driver.Shown(output) => {
+                let codec: std.codec.Codec[(u8, String, String)] = std.codec.of()
+                let mut raw: Bytes = []
+                let _ = result
+                    .ok(std.codec.encode(
+                    codec,
+                    mut raw,
+                    (output.status, clone(output.out), clone(output.err)),
+                ))?
+                take raw
+            },
+            _ => return None,
         }
     }
+    Some(take answer)
+}
+
+fn answer_peer(
+    dir: Dir,
+    d: Dir,
+    t: Dir,
+    clock: Clock,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    inner: parse.Request,
+    mut session: ResidentWorkspace,
+    mut plans: List[Option[Cycle]],
+) waits {
+    let mut packet: Bytes = []
+    if result.is_err(std.file.read_bounded(dir, mut packet, "request", 17))
+        || list.len(packet) != 17
+        || result.is_err(host.remove(dir, "request")) {
+        return
+    }
+    let kind = packet[16]
+    let slot = match kind {
+        1 => 0u64,
+        2 => 1,
+        3 | 4 => 2,
+        _ => return,
+    }
+    session.current = replace(mut plans[slot], None)
+    if let Some(
+        take data,
+    ) = peer_answer(d, t, clock, launcher, commands, inner, mut session, kind) {
+        if list.len(data) <= 134217728 {
+            list.append(mut packet, data)
+        }
+    }
+    plans[slot] = replace(mut session.current, None)
+    let _ = prepared_run.publish_unsynced(dir, "reply", packet)
+}
+
+fn query_peer(dir: Dir, clock: Clock, random: Random, kind: u8) -> Option[Bytes] waits {
+    let mut nonce: Bytes = list.with_capacity(16)
+    host.random(random, mut nonce)
+    let mut packet = clone(list.slice(nonce, 0, 16))
+    list.push(mut packet, kind)
+    let _ = host.remove(dir, "reply")
+    let _ = result.ok(prepared_run.publish_unsynced(dir, "request", packet))?
+    let start = host.mono_ns(clock)
+    loop {
+        let mut reply: Bytes = []
+        if result.is_ok(std.file.read_bounded(dir, mut reply, "reply", 134217745)) {
+            let _ = host.remove(dir, "reply")
+            if std.list.starts_with(reply, packet) {
+                if list.len(reply) == 17 {
+                    return None
+                }
+                return Some(clone(list.slice(reply, 17, list.len(reply))))
+            }
+        }
+        let elapsed = host.mono_ns(clock) - start
+        if elapsed > 30000000000
+            || elapsed > 50000000 && result.is_ok(host.remove(dir, "request")) {
+            return None
+        }
+        prepared_run.pause_ms(2i64)
+    }
+}
+
+pub fn connected(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    clock: Clock,
+    random: Random,
+) -> Option[driver.Served] waits {
+    if !simple(commands, request) || !enabled(launcher) {
+        return None
+    }
+    let (dir, take lock) = rendezvous(d, launcher, request, false)?
+    let goal = driver.goal(
+        d,
+        commands,
+        request,
+        check.ENTRY_CHARGE,
+        prepared_run.host_triple(),
+        scoped fn(spec: String) -> bool {
+            check.test_credential_flag(spec)
+        },
+    )?
+    let kind: u8 = match view goal {
+        Check(false, _, _) => 1,
+        Tested(_) => 2,
+        Build(_, false, opts) => if opts.native.release {
+            4
+        } else {
+            3
+        },
+        _ => return None,
+    }
+    let note = match driver.commit_lock(d, launcher, commands, request) {
+        Ok(take text) => take text,
+        Error(take refusal) => return Some(driver.Shown(take refusal)),
+    }
+    let data = query_peer(dir, clock, random, kind)
+    self_host.release_lock(take lock)
+    if let Some(take served) = accept_reply(d, launcher, request, goal, take data) {
+        return Some(with_note(take served, note))
+    }
+    if string.is_empty(note) {
+        return None
+    }
+    let mut fixtures: List[prepared_run.HeldFixture] = []
+    let fallback = driver.serve(d, t, launcher, commands, request, mut fixtures)
+    Some(with_note(take fallback, note))
+}
+
+fn accept_reply(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    request: parse.Request,
+    goal: driver.Goal,
+    take data: Option[Bytes],
+) -> Option[driver.Served] waits {
+    let Some(take body) = take data else {
+        return None
+    }
+    let served = match view goal {
+        Check(..) => {
+            let codec: std.codec.Codec[(u8, String, String)] = std.codec.of()
+            let (status, take out, take err) = result.ok(std.codec.decode(codec, body))?
+            driver.Shown(render.Output(status, out: take out, err: take err))
+        },
+        Build(
+            _,
+            _,
+            opts,
+        ) => driver
+            .Emitted(driver.Emission(
+            path: clone(opts.output),
+            image: take body,
+            notes: "",
+            json: false,
+            report: opts.report,
+            counts: None,
+            release: opts.native.release,
+        )),
+        Tested(asked) => {
+            let path = driver.member(request)?
+            let (root, take member) = result.ok(driver.planning_root(d, path))?
+            local_tests(launcher, root, path, member, body, asked)?
+        },
+        _ => return None,
+    }
+    Some(take served)
+}
+
+fn with_note(take served: driver.Served, note: String) -> driver.Served {
+    let mut next = take served
+    match next {
+        driver.Shown(mut o) => {
+            o.err = "\(note)\(o.err)"
+        },
+        driver.Handed(driver.Selected(mut spec)) => {
+            spec.note = "\(note)\(spec.note)"
+        },
+        driver.Emitted(mut e) => {
+            e.notes = "\(note)\(e.notes)"
+        },
+        _ => {},
+    }
+    take next
 }
