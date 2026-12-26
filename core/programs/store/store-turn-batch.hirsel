@@ -595,29 +595,51 @@ pub type TurnOrderedResult =
 
 fn materialize_ordered_completion(
     mut db: Db,
-    stream: Bytes,
     p: u64,
     digest: RequestDigest,
     entry: Bytes,
     bound: u64,
     take grant: txn.WindowGrant,
 ) -> Result[Completion, Error] {
-    let shared_grant = arc.new(take grant)
-    let Admitted(take token) = reserve_stream(mut db, clone(stream), p, digest, None)? else {
-        return Error(Missing("ordered completion reservation"))
+    let Some(reservation) = int.checked_add(db.call_streams.next_reservation, 1u64) else {
+        return Error(Limit(Transaction))
     }
-    let mut complete = take token
-    complete.entry = clone(entry)
-    complete.reply_max = bound
-    complete.window = Some(arc.share(shared_grant))
-    let _ = map.update(
-        mut db.call_streams.admits,
-        stream,
-        scoped fn(mut active: txn.OpenAdmit) {
-            active.window = Some(arc.share(shared_grant))
-        },
-    )
-    Ok(take complete)
+    let opened = open_token(db)
+    types.capacity(list.try_reserve(mut db.call_streams.queue_admits, 1))?
+    if let Some(mut live) = db.call_streams.slots[grant.slot] {
+        if live.generation != grant.generation
+            || live.epoch != grant.epoch
+            || live.claim != grant.claim
+            || live.header.binding != grant.binding
+            || option.is_some(live.admit) {
+            return Error(Foreign)
+        }
+        let lease: Arc[()] = arc.new(())
+        let window = arc.new(take grant)
+        let complete = Completion(
+            store: db.store,
+            open: opened,
+            stream: clone(list.slice(live.stream, 0, list.len(live.stream))),
+            p,
+            request: digest,
+            reservation,
+            lease: Some(arc.share(lease)),
+            insert: None,
+            entry: clone(entry),
+            reply_max: bound,
+            window: Some(arc.share(window)),
+            keyed: None,
+        )
+        live.admit = Some(list.len(db.call_streams.queue_admits))
+        db.call_streams.next_reservation = reservation
+        list.push(
+            mut db.call_streams.queue_admits,
+            txn.QueueAdmit(reservation, p, lease: take lease, window: take window),
+        )
+        Ok(take complete)
+    } else {
+        return Error(Foreign)
+    }
 }
 
 fn stage_turn_frame(mut db: Db, frame: Option[format.DraftFrame]) -> Result[(), Error] waits {
@@ -707,12 +729,24 @@ fn finish_ordered_in_turn(
             if !db.turn_batch.active {
                 serve_before(seal_commit_prefix(mut db, accepted.frame))?
             }
+            let slot = match view accepted.window_commit {
+                Some(wc) => Some(wc.slot),
+                None => None,
+            }
             let (
                 ticket,
                 _,
                 _,
                 take frame,
             ) = commit_prepared_draft(mut db, 0u64, mut accepted, take publication, mut reserves)
+            if let Some(index) = slot {
+                let Journal(sequence, 0, version) = ticket.mark else {
+                    fail("store: ordered commit missing journal mark")
+                }
+                if let Some(mut live) = db.call_streams.slots[index] {
+                    txn.stamp_last_reply(mut live.entry_charges, sequence, version)
+                }
+            }
             remember_inline_turn(mut db, accepted)
             if db.turn_batch.dir_journal {
                 serve_after(stage_turn_frame(mut db, frame))?
@@ -761,12 +795,12 @@ pub fn serve_ordered_in_turn(
         collect_released_streams(mut db)
         host.wall_ms(db.clock)
     }
-    let mut trims = replace(mut db.turn_batch.trims, list.new())
     let Some(live) = current_live_queue(db, owner) else {
         return Ok(TurnLost)
     }
     let header = live.header
-    let stream = view owner.stream
+    let held = queue_stream(live)
+    let stream = list.slice(held, 0, list.len(held))
     let birth_t: u64 = list.word_be(stream, list.len(stream) - 16u64)
     let time = order.max(wall, pages.holder_heads(db.holders)[0u64].at)
     let control = stream_control(db) ?=> |take problem| Before(take problem, None)
@@ -792,9 +826,6 @@ pub fn serve_ordered_in_turn(
         depart_queue(mut db, owner)
         return Ok(TurnLost)
     }
-    if header.epoch != owner.epoch || header.binding != owner.binding {
-        return Ok(TurnLost)
-    }
     if let Some(c) = header.cursor {
         if p <= c {
             return Ok(TurnSettled(c))
@@ -802,15 +833,8 @@ pub fn serve_ordered_in_turn(
     }
     let q = txn.latest_position(header)
     if !txn.prefix_below(q, Some(p)) {
-        // Flush deferred streams so window_reply sees entries committed earlier in this turn.
-        serve_before(flush_turn_batch(mut db))?
         return Ok(
-            match serve_before(txn.window_reply(
-                pages.holder_heads(db.holders)[0u64].roots.streams,
-                stream,
-                p,
-                digest.b,
-            ))? {
+            match serve_before(window_reply(mut db, owner, p, digest.b))? {
                 Some((kind, take reply)) => TurnDuplicate(kind, take reply),
                 None => TurnMismatch,
             },
@@ -819,23 +843,19 @@ pub fn serve_ordered_in_turn(
     if txn.next_position(q) != Some(p) {
         return Ok(TurnGap(q))
     }
-    if map.len(db.call_streams.admits) != 0u64 {
-        if let Some(active) = map.get(db.call_streams.admits, stream) {
-            if let Some(grant) = view active.window {
-                if grant.digest != digest.b {
-                    return Ok(TurnMismatch)
-                }
-                return Ok(TurnJoined)
-            }
-            return Ok(TurnBusy)
+    if let Some(index) = live.admit {
+        if db.call_streams.queue_admits[index].window.digest != digest.b {
+            return Ok(TurnMismatch)
         }
-        if queue_pinned(db, stream) {
-            return Ok(TurnBusy)
-        }
+        return Ok(TurnJoined)
+    }
+    if queue_pinned(db, owner.slot) {
+        return Ok(TurnBusy)
     }
     if reply_max > types.FORMAT_VALUE_MAX {
         return Ok(TurnBusy)
     }
+    let mut trims = replace(mut db.turn_batch.trims, list.new())
     let key_size = order.min(list.len(entry), txn.WINDOW_CALL_KEY_MAX)
     let maximum = txn.window_entry_charge(stream, key_size, reply_max)
     let limits = db.call_streams.window_limits
@@ -863,15 +883,17 @@ pub fn serve_ordered_in_turn(
     ) = queue_room(db, stream) ?=> |take problem| Before(take problem, None)
     if int.saturating_sub(maximum, caller_trim) > caller_room
         || int.saturating_sub(maximum, place_trim) > place_room {
-        for (other, donor) in db.call_streams.queues {
+        for (other, index) in db.call_streams.queues {
             if int.saturating_sub(maximum, caller_trim) <= caller_room
                 && int.saturating_sub(maximum, place_trim) <= place_room {
                 break
             }
             let same = same_queue_caller(other, stream)
-            if other == stream || (!same && int.saturating_sub(maximum, place_trim) <= place_room) {
+            if index == owner.slot
+                || (!same && int.saturating_sub(maximum, place_trim) <= place_room) {
                 continue
             }
+            let donor = live_queue(db.call_streams, index)
             let slot = list.len(trims)
             if let Some(
                 (_, charge),
@@ -893,6 +915,9 @@ pub fn serve_ordered_in_turn(
         return Error(Before(Limit(Transaction), None))
     }
     let grant = txn.WindowGrant(
+        slot: live.slot,
+        generation: live.generation,
+        claim: live.claim,
         binding: header.binding,
         epoch: owner.epoch,
         digest: digest.b,
@@ -907,7 +932,6 @@ pub fn serve_ordered_in_turn(
         serve_before(flush_turn_batch(mut db))?
         let complete = serve_before(materialize_ordered_completion(
             mut db,
-            stream,
             p,
             digest,
             entry,
@@ -1022,7 +1046,6 @@ pub fn serve_ordered_in_turn(
             serve_before(flush_turn_batch(mut db))?
             let complete = serve_before(materialize_ordered_completion(
                 mut db,
-                stream,
                 p,
                 digest,
                 entry,

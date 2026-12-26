@@ -5,7 +5,8 @@ pub fn queue_binding(generation: Inline[u8, 16], token: Inline[u8, 16]) -> Queue
 pub opaque type QueueOwner: key + shareable + send + cross {
     store: StoreId,
     opened: OpenToken,
-    stream: Bytes,
+    slot: u64,
+    generation: Option[Unique],
     epoch: u64,
     claim: u64,
     binding: QueueBinding
@@ -15,7 +16,8 @@ pub fn queue_owner_placeholder() -> QueueOwner {
     QueueOwner(
         store: StoreId(hi: 0u64, lo: 0u64),
         opened: MemoryOpen,
-        stream: list.new(),
+        slot: 0u64,
+        generation: None,
         epoch: 0u64,
         claim: 0u64,
         binding: QueueBinding(generation: [0u8; 16], token: [0u8; 16]),
@@ -41,14 +43,34 @@ pub type QueueAdmission =
     | QueueBusy
     | QueueLost
 
+// Names locate live slots when a stream opens. Every installation, including
+// reuse by a different stream with the same epoch and claim, has a fresh identity.
+fn live_queue(state: txn.CallStreamState, slot: u64) -> View[txn.LiveQueue] in state {
+    let Some(live) = view state.slots[slot] else {
+        fail("store: vacant queue slot")
+    }
+    live
+}
+
+fn queue_stream(live: txn.LiveQueue) -> Arc[Bytes] noalloc {
+    arc.share(live.stream)
+}
+
 fn current_live_queue(db: Db, owner: QueueOwner) -> Option[View[txn.LiveQueue]] in db {
     if db.store != owner.store || open_token(db) != owner.opened {
         return None
     }
-    let Some(live) = map.get(db.call_streams.queues, owner.stream) else {
+    if owner.slot >= list.len(db.call_streams.slots) {
         return None
     }
-    if live.epoch == owner.epoch && live.claim == owner.claim {
+    let Some(live) = view db.call_streams.slots[owner.slot] else {
+        return None
+    }
+    if owner.generation == Some(live.generation)
+        && live.epoch == owner.epoch
+        && live.claim == owner.claim
+        && live.header.binding == owner.binding
+        && live.header.epoch == owner.epoch {
         Some(live)
     } else {
         None
@@ -72,26 +94,15 @@ pub fn queue_completion_active(
     digest: RequestDigest,
     key: Bytes,
 ) -> Result[bool, Error] {
-    if !queue_owner_active(db, owner)?
-        || db.store != complete.store
-        || open_token(db) != complete.open
-        || owner.stream != complete.stream
-        || complete.p != p
-        || complete.request != digest
-        || complete.entry != key {
-        return Ok(false)
-    }
-    let Some(grant) = view complete.window else {
-        return Ok(false)
-    }
-    if owner.epoch != grant.epoch || owner.binding != grant.binding {
+    healthy(db)?
+    let Some(live) = current_live_queue(db, owner) else {
         return Ok(false)
     }
     Ok(
-        match map.get(db.call_streams.admits, complete.stream) {
-            Some(active) => active.reservation == complete.reservation && active.p == p,
-            None => false,
-        },
+        complete.p == p
+            && complete.request == digest
+            && complete.entry == key
+            && active_queue_completion(db, live, complete),
     )
 }
 
@@ -107,7 +118,11 @@ pub fn queue_parked_active(
 }
 
 pub fn queue_matches(db: Db, owner: QueueOwner, stream: Bytes, claim: u64) -> Result[bool, Error] {
-    Ok(queue_owner_active(db, owner)? && owner.stream == stream && owner.claim == claim)
+    healthy(db)?
+    let Some(live) = current_live_queue(db, owner) else {
+        return Ok(false)
+    }
+    Ok(owner.claim == claim && list.compare_bytes(live.stream, stream) == Equal)
 }
 
 pub fn queue_session_matches(
@@ -116,14 +131,18 @@ pub fn queue_session_matches(
     caller: Caller,
     session: u64,
 ) -> Result[bool, Error] {
-    if !queue_owner_active(db, owner)? || session != owner.claim {
+    healthy(db)?
+    let Some(live) = current_live_queue(db, owner) else {
+        return Ok(false)
+    }
+    if session != owner.claim {
         return Ok(false)
     }
     let size = list.len(caller.subject)
     if size > SUBJECT_MAX {
         return Error(Full(Resident(Capacity(requested: size, available: SUBJECT_MAX))))
     }
-    let stream = view owner.stream
+    let stream = view live.stream
     Ok(
         list.len(stream) == size + 18u64
             && stream[0u64] == caller.issuer
@@ -140,23 +159,7 @@ fn mix_owner_u64(x: u64) -> u64 noalloc {
 }
 
 pub fn queue_owner_hash(owner: QueueOwner) -> u64 noalloc {
-    let stream = view owner.stream
-    let n = list.len(stream)
-    let mut h = mix_owner_u64(owner.epoch ^ (owner.claim << 17u64) ^ n)
-    if n >= 16u64 {
-        let t: u64 = list.word_be(stream, n - 16u64)
-        let nonce: u64 = list.word_be(stream, n - 8u64)
-        h = mix_owner_u64(h ^ t)
-        h = mix_owner_u64(h ^ nonce)
-    } else if n != 0u64 {
-        let mut tail = 0u64
-        let limit = order.min(n, 8u64)
-        for i in 0u64 .. limit {
-            tail = (tail << 8u64) | int.widen(stream[i])
-        }
-        h = mix_owner_u64(h ^ tail)
-    }
-    h
+    mix_owner_u64(owner.slot ^ (owner.claim << 17u64) ^ owner.epoch)
 }
 
 pub fn queue_issue_position(issue: QueueIssue) -> (QueueOwner, u64) {
@@ -171,44 +174,80 @@ pub fn queue_owner_claim(owner: QueueOwner) -> u64 {
     owner.claim
 }
 
-fn queue_owner(db: Db, stream: Bytes, epoch: u64, claim: u64, binding: QueueBinding) -> QueueOwner {
+fn queue_owner(db: Db, live: txn.LiveQueue) -> QueueOwner {
     QueueOwner(
         store: db.store,
         opened: open_token(db),
-        stream: clone(stream),
-        epoch,
-        claim,
-        binding,
+        slot: live.slot,
+        generation: Some(live.generation),
+        epoch: live.epoch,
+        claim: live.claim,
+        binding: live.header.binding,
     )
 }
 
-fn drop_queue_reservations(mut db: Db, stream: Bytes) {
-    let mut keys: List[Bytes] = list.new()
-    for (key, active) in db.call_streams.admits {
-        let Some(grant) = view active.window else {
-            continue
-        }
-        if key == stream {
-            list.push(mut keys, clone(key))
-        } else {
-            for donor in grant.trims {
-                if donor.stream == stream {
-                    list.push(mut keys, clone(key))
-                    break
-                }
-            }
-        }
+// Keep only outstanding completions in the reservation scan. Repair the
+// moved queue's back-pointer before another admission can inspect it.
+fn remove_queue_admit(mut state: txn.CallStreamState, index: u64) {
+    let removed = list.swap_remove(mut state.queue_admits, index)
+    if let Some(mut old) = state.slots[removed.window.slot] {
+        old.admit = None
+    } else {
+        fail("store: vacant admitted queue")
     }
-    for key in keys {
-        let _ = map.remove(mut db.call_streams.admits, key)
+    if index < list.len(state.queue_admits) {
+        let slot = state.queue_admits[index].window.slot
+        if let Some(mut moved) = state.slots[slot] {
+            moved.admit = Some(index)
+        } else {
+            fail("store: vacant moved queue")
+        }
     }
 }
 
-pub fn depart_queue(mut db: Db, owner: QueueOwner) {
-    if queue_is_current(db, owner) {
-        drop_queue_reservations(mut db, owner.stream)
-        let _ = map.remove(mut db.call_streams.queues, owner.stream)
+fn collect_queue_admits(mut state: txn.CallStreamState) {
+    let count = list.len(state.queue_admits)
+    for i in 0u64 .. count {
+        let at = count - i - 1
+        if option.is_some(arc.with_unique(mut state.queue_admits[at].lease, fn(mut _: ()) {})) {
+            remove_queue_admit(mut state, at)
+        }
     }
+}
+
+fn drop_queue_reservations(mut state: txn.CallStreamState, slot: u64) {
+    let count = list.len(state.queue_admits)
+    for i in 0u64 .. count {
+        let at = count - i - 1
+        let grant = view state.queue_admits[at].window
+        let mut drop = grant.slot == slot
+        for donor in grant.trims {
+            if donor.slot == slot {
+                drop = true
+                break
+            }
+        }
+        if drop {
+            remove_queue_admit(mut state, at)
+        }
+    }
+}
+
+fn remove_live_queue(mut state: txn.CallStreamState, stream: Bytes) {
+    let Some(slot) = map.remove(mut state.queues, stream) else {
+        return
+    }
+    drop_queue_reservations(mut state, slot)
+    state.slots[slot] = None
+    list.push(mut state.free_slots, slot)
+}
+
+pub fn depart_queue(mut db: Db, owner: QueueOwner) {
+    let Some(live) = current_live_queue(db, owner) else {
+        return
+    }
+    let stream = queue_stream(live)
+    remove_live_queue(mut db.call_streams, stream)
 }
 
 fn current_journal(db: Db) -> Ticket {
@@ -356,9 +395,18 @@ pub fn resume_placed_queue(
                 || txn.prefix_below(allocated, settled) {
                 return Ok(QueueBadCursor)
             }
-            if epoch == held.epoch
-                && !queue_is_current(db, queue_owner(db, stream, epoch, claim, binding)) {
-                return Ok(QueueFenced)
+
+            let current = if epoch == held.epoch {
+                let Some(slot) = map.get(db.call_streams.queues, stream) else {
+                    return Ok(QueueFenced)
+                }
+                let live = live_queue(db.call_streams, slot)
+                if live.epoch != epoch || live.claim != claim || live.header.binding != binding {
+                    return Ok(QueueFenced)
+                }
+                Some(queue_owner(db, live))
+            } else {
+                None
             }
             if let Some(plan) = view placement {
                 if let Some(
@@ -367,8 +415,7 @@ pub fn resume_placed_queue(
                     return Ok(take refusal)
                 }
             }
-            if epoch == held.epoch {
-                let owner = queue_owner(db, stream, epoch, claim, binding)
+            if let Some(take owner) = take current {
                 let prefix = current_journal(db)
                 durable(mut db, prefix)?
                 return Ok(QueueReady(take owner, held.cursor, q))
@@ -464,7 +511,17 @@ pub fn resume_placed_queue(
     }
     header.epoch = epoch
     types.capacity(map.try_reserve(mut db.call_streams.queues, 1))?
-    let live_key = clone(stream)
+
+    // Departure and invalidation can then return any live slot without allocating.
+    if list.is_empty(db.call_streams.free_slots) {
+        types.capacity(list.try_reserve(mut db.call_streams.slots, 1))?
+        types
+            .capacity(list.try_reserve(
+            mut db.call_streams.free_slots,
+            list.len(db.call_streams.slots) + 1,
+        ))?
+    }
+    let live_key = arc.new(clone(stream))
     let entry_charges = load_entry_charges(
         pages.holder_heads(db.holders)[0].roots.streams,
         stream,
@@ -505,24 +562,32 @@ pub fn resume_placed_queue(
     if let Some(token) = view insert {
         free_stream_reservation(mut db, stream, 0, Some(token.reservation))
     }
-    drop_queue_reservations(mut db, stream)
-    map.insert(
-        mut db.call_streams.queues,
-        take live_key,
-        txn.LiveQueue(
-            claim,
-            epoch,
-            issued: settled,
-            acknowledged: settled,
-            header: committed_header,
-            entry_charges: take entry_charges,
-        ),
+
+    remove_live_queue(mut db.call_streams, stream)
+    let slot = match list.pop(mut db.call_streams.free_slots) {
+        Some(index) => index,
+        None => {
+            let at = list.len(db.call_streams.slots)
+            list.push(mut db.call_streams.slots, None)
+            at
+        },
+    }
+    let live = txn.LiveQueue(
+        slot,
+        stream: take live_key,
+        generation: unique.new(),
+        claim,
+        epoch,
+        admit: None,
+        issued: settled,
+        acknowledged: settled,
+        header: committed_header,
+        entry_charges: take entry_charges,
     )
-    Ok(QueueReady(
-        queue_owner(db, stream, epoch, claim, binding),
-        settled,
-        txn.latest_position(committed_header),
-    ))
+    let owner = queue_owner(db, live)
+    db.call_streams.slots[slot] = Some(take live)
+    map.insert(mut db.call_streams.queues, take stream, slot)
+    Ok(QueueReady(take owner, settled, txn.latest_position(committed_header)))
 }
 
 pub fn queue_cursor(mut db: Db, owner: QueueOwner, settled: Option[u64]) -> Result[bool, Error] {
@@ -530,31 +595,37 @@ pub fn queue_cursor(mut db: Db, owner: QueueOwner, settled: Option[u64]) -> Resu
     if !queue_is_current(db, owner) {
         return Ok(false)
     }
-    Ok(option
-        .unwrap(map.update(
-        mut db.call_streams.queues,
-        owner.stream,
-        scoped fn(mut live: txn.LiveQueue) -> bool {
-            if txn.prefix_below(settled, live.acknowledged)
-                || txn.prefix_below(live.issued, settled) {
-                return false
-            }
-            live.acknowledged = settled
-            true
-        },
-    )))
+
+    if let Some(mut live) = db.call_streams.slots[owner.slot] {
+        if txn.prefix_below(settled, live.acknowledged) || txn.prefix_below(live.issued, settled) {
+            return Ok(false)
+        }
+        live.acknowledged = settled
+        Ok(true)
+    } else {
+        return Ok(false)
+    }
 }
 
 pub opaque type QueueIssue: shareable + send + cross {
     owner: QueueOwner,
     position: u64,
-    ticket: Ticket
+    ticket: Ticket,
+    visibility: u64
 }
 
 // Stage an output dependency while the selected reply is part of this head.
 // H3 may wait on the newest ticket for a whole group.
 pub fn queue_issue_committed(take owner: QueueOwner, p: u64, ticket: Ticket) -> QueueIssue noalloc {
-    QueueIssue(owner: take owner, position: p, ticket)
+    QueueIssue(owner: take owner, position: p, ticket, visibility: 0)
+}
+
+// A duplicate observes the current journal prefix as well as the original
+// outcome. After recovery the published window is covered by current_journal.
+fn retained_issue(db: Db, live: txn.LiveQueue, owner: QueueOwner, p: u64) -> Option[QueueIssue] {
+    let (seq, version) = txn.reply_mark(live, p)?
+    let ticket = Ticket(store: owner.store, open: owner.opened, mark: Journal(seq, 0, version))
+    Some(QueueIssue(owner: clone(owner), position: p, ticket, visibility: db.frame_seq))
 }
 
 pub fn queue_issue(db: Db, owner: QueueOwner, p: u64) -> Result[QueueIssue, Error] {
@@ -562,40 +633,56 @@ pub fn queue_issue(db: Db, owner: QueueOwner, p: u64) -> Result[QueueIssue, Erro
     let Some(live) = current_live_queue(db, owner) else {
         return Error(Foreign)
     }
-    let header = live.header
-    if header.epoch != owner.epoch
-        || header.binding != owner.binding
-        || txn.prefix_below(txn.latest_position(header), Some(p)) {
+    if txn.prefix_below(txn.latest_position(live.header), Some(p)) {
         return Error(Foreign)
     }
-    Ok(QueueIssue(owner: clone(owner), position: p, ticket: current_journal(db)))
+    if let Some(take issue) = retained_issue(db, live, owner, p) {
+        return Ok(take issue)
+    }
+    Ok(queue_issue_committed(clone(owner), p, current_journal(db)))
 }
 
 pub type QueueIssueStatus: key + shareable + send = Issued | NotYetIssued | OwnerLost
+
+fn issue_covered(db: Db, issue: QueueIssue) -> Result[bool, Error] {
+    Ok(
+        ticket_acknowledged(db, issue.ticket)?
+            && (issue.visibility == 0 || covered(db, Journal(issue.visibility, 0, 0))),
+    )
+}
 
 pub fn queue_issue_status(mut db: Db, issue: QueueIssue) -> Result[QueueIssueStatus, Error] {
     if !queue_owner_active(db, issue.owner)? {
         return Ok(OwnerLost)
     }
-    if !ticket_acknowledged(db, issue.ticket)? {
+    if !issue_covered(db, issue)? {
         return Ok(NotYetIssued)
     }
     let p = issue.position
-    Ok(option
-        .unwrap(map.update(
-        mut db.call_streams.queues,
-        issue.owner.stream,
-        scoped fn(mut live: txn.LiveQueue) -> QueueIssueStatus {
-            if !txn.prefix_below(live.issued, Some(p)) {
-                return Issued
+
+    if let Some(mut live) = db.call_streams.slots[issue.owner.slot] {
+        if txn.prefix_below(txn.latest_position(live.header), Some(p)) {
+            return Ok(NotYetIssued)
+        }
+        if let Some((seq, version)) = txn.reply_mark(live, p) {
+            let Journal(n, 0, v) = issue.ticket.mark else {
+                return Ok(NotYetIssued)
             }
-            if txn.next_position(live.issued) != Some(p) {
-                return NotYetIssued
+            if n != seq || v != version {
+                return Ok(NotYetIssued)
             }
-            live.issued = Some(p)
-            Issued
-        },
-    )))
+        }
+        if !txn.prefix_below(live.issued, Some(p)) {
+            return Ok(Issued)
+        }
+        if txn.next_position(live.issued) != Some(p) {
+            return Ok(NotYetIssued)
+        }
+        live.issued = Some(p)
+        Ok(Issued)
+    } else {
+        return Ok(OwnerLost)
+    }
 }
 
 pub fn queue_issued(mut db: Db, issue: QueueIssue) -> Result[bool, Error] {
@@ -715,12 +802,11 @@ fn sync_stream_cache_after_replace(mut db: Db) {
     if map.len(db.call_streams.queues) == 0u64 {
         return ()
     }
-    let mut stale: List[Bytes] = list.new()
-    let mut keys: List[Bytes] = list.with_capacity(map.len(db.call_streams.queues))
-    for (stream, _) in db.call_streams.queues {
-        list.push(mut keys, clone(stream))
-    }
-    for stream in keys {
+    for slot in 0u64 .. list.len(db.call_streams.slots) {
+        let Some(live) = view db.call_streams.slots[slot] else {
+            continue
+        }
+        let stream = queue_stream(live)
         let mut parsed: Option[(format.QueueWindow, txn.ChargeRing)] = {
             let tree = pages.holder_heads(db.holders)[0u64].roots.streams
             match pages.get_page_row(tree, stream) {
@@ -742,48 +828,26 @@ fn sync_stream_cache_after_replace(mut db: Db) {
                 _ => None,
             }
         }
-        let valid = match take parsed {
-            Some((header, take charges)) => {
-                let mut ring = take charges
-                let mut drop_it = false
-                let _ = map.update(
-                    mut db.call_streams.queues,
-                    stream,
-                    scoped fn(mut live: txn.LiveQueue) {
-                        if header.epoch != live.epoch {
-                            drop_it = true
-                        } else {
-                            live.header = header
-                            live.entry_charges = replace(mut ring, txn.empty_charge_ring())
-                        }
-                    },
-                )
-                !drop_it
-            },
-            None => false,
+        if let Some((header, take charges)) = take parsed {
+            if header.epoch == live.epoch && header.binding == live.header.binding {
+                if let Some(mut current) = db.call_streams.slots[slot] {
+                    current.header = header
+                    current.entry_charges = take charges
+                }
+                continue
+            }
         }
-        if !valid {
-            list.push(mut stale, clone(stream))
-        }
-    }
-    for stream in stale {
-        drop_queue_reservations(mut db, stream)
-        let _ = map.remove(mut db.call_streams.queues, stream)
+        remove_live_queue(mut db.call_streams, stream)
     }
 }
 
 fn prepare_stream_cache_commit(mut db: Db, mut draft: RanDraft) -> Result[(), Error] {
     if let Some(wc) = view draft.window_commit {
         if wc.self_trimmed_count == 0u64 {
-            let reserved = map.update(
-                mut db.call_streams.queues,
-                wc.stream,
-                scoped fn(mut live: txn.LiveQueue) -> Result[(), Capacity] {
-                    txn.charge_ring_try_reserve(mut live.entry_charges, 1u64)
-                },
-            )
-            if let Some(Error(problem)) = reserved {
-                return Error(Full(Allocation(problem)))
+            if let Some(mut live) = db.call_streams.slots[wc.slot] {
+                types.capacity(txn.charge_ring_try_reserve(mut live.entry_charges, 1u64))?
+            } else {
+                return Error(Foreign)
             }
         }
         return Ok(())
@@ -893,42 +957,40 @@ fn apply_stream_cache_commit(
     if let Some(wc) = take window_commit {
         let mut place_sub = wc.self_trimmed_charge
         let place_add = wc.added_charge
-        let self_caller = option.unwrap(txn.stream_caller_prefix(wc.stream))
-        adjust_caller_bytes_existing(
-            mut db.call_streams.caller_bytes,
-            self_caller,
-            wc.self_trimmed_charge,
-            wc.added_charge,
-        )
-        let _ = map.update(
-            mut db.call_streams.queues,
-            wc.stream,
-            scoped fn(mut live: txn.LiveQueue) {
-                live.header = wc.header
-                txn.charge_ring_pop_n(mut live.entry_charges, wc.self_trimmed_count)
-                txn.charge_ring_push_within(
-                    mut live.entry_charges,
-                    txn.pack_entry_slot(wc.added_charge, wc.added_parts),
+        if let Some(mut live) = db.call_streams.slots[wc.slot] {
+            if wc.self_trimmed_charge != wc.added_charge {
+                let self_caller = option.unwrap(txn.stream_caller_prefix(live.stream))
+                adjust_caller_bytes_existing(
+                    mut db.call_streams.caller_bytes,
+                    self_caller,
+                    wc.self_trimmed_charge,
+                    wc.added_charge,
                 )
-            },
-        )
+            }
+            live.header = wc.header
+            txn.charge_ring_pop_n(mut live.entry_charges, wc.self_trimmed_count)
+            txn.charge_ring_push_within(
+                mut live.entry_charges,
+                txn.pack_entry_slot(wc.added_charge, wc.added_parts),
+            )
+        } else {
+            fail("store: vacant committed queue")
+        }
         for donor in wc.donors {
             place_sub += donor.trimmed_charge
-            let donor_caller = option.unwrap(txn.stream_caller_prefix(donor.stream))
-            adjust_caller_bytes_existing(
-                mut db.call_streams.caller_bytes,
-                donor_caller,
-                donor.trimmed_charge,
-                0u64,
-            )
-            let _ = map.update(
-                mut db.call_streams.queues,
-                donor.stream,
-                scoped fn(mut live: txn.LiveQueue) {
-                    live.header = donor.header
-                    txn.charge_ring_pop_n(mut live.entry_charges, donor.trimmed_count)
-                },
-            )
+            if let Some(mut other) = db.call_streams.slots[donor.slot] {
+                let donor_caller = option.unwrap(txn.stream_caller_prefix(other.stream))
+                adjust_caller_bytes_existing(
+                    mut db.call_streams.caller_bytes,
+                    donor_caller,
+                    donor.trimmed_charge,
+                    0u64,
+                )
+                other.header = donor.header
+                txn.charge_ring_pop_n(mut other.entry_charges, donor.trimmed_count)
+            } else {
+                fail("store: vacant committed donor")
+            }
         }
         db.call_streams.place_bytes = db.call_streams.place_bytes - place_sub + place_add
         return ()
@@ -1005,7 +1067,7 @@ fn replace_main_head(mut db: Db, take roots: pages.Roots, head: u64, at: u64) {
 fn refresh_live_queues_after_stream_ops(mut db: Db, replies: pages.DataRows) {
     for slot in 0u64 .. pages.data_row_count(replies) {
         let op = pages.data_row(replies, slot)
-        if !map.contains(db.call_streams.queues, op.key) {
+        let Some(index) = option.copied(map.get(db.call_streams.queues, op.key)) else {
             continue
         }
         let keep = match view op.value {
@@ -1014,29 +1076,28 @@ fn refresh_live_queues_after_stream_ops(mut db: Db, replies: pages.DataRows) {
                 if list.len(encoded) != 0u64 && encoded[0u64] == format.QUEUE_HEADER_TAG {
                     match format.read_queue_window(encoded) {
                         Ok(header) => {
-                            let mut same_epoch = false
-                            let _ = map.update(
-                                mut db.call_streams.queues,
-                                op.key,
-                                scoped fn(mut live: txn.LiveQueue) {
-                                    if header.epoch == live.epoch
-                                        && txn.latest_position(header)
-                                            == txn.latest_position(live.header)
-                                        && !txn.prefix_below(header.cursor, live.header.cursor) {
-                                        if txn.prefix_below(live.header.cursor, header.cursor) {
-                                            let first = option
-                                                .unwrap(txn.next_position(live.header.cursor))
-                                            let trimmed = option.unwrap(header.cursor) -
-                                                first
-                                                + 1u64
-                                            txn.charge_ring_pop_n(mut live.entry_charges, trimmed)
-                                        }
-                                        live.header = header
-                                        same_epoch = true
+                            if let Some(mut live) = db.call_streams.slots[index] {
+                                if header.epoch != live.epoch
+                                    || header.binding != live.header.binding
+                                    || txn.latest_position(header)
+                                        != txn.latest_position(live.header)
+                                    || txn.prefix_below(header.cursor, live.header.cursor) {
+                                    false
+                                } else {
+                                    if txn.prefix_below(live.header.cursor, header.cursor) {
+                                        let first = option
+                                            .unwrap(txn.next_position(live.header.cursor))
+                                        txn.charge_ring_pop_n(
+                                            mut live.entry_charges,
+                                            option.unwrap(header.cursor) - first + 1,
+                                        )
                                     }
-                                },
-                            )
-                            same_epoch
+                                    live.header = header
+                                    true
+                                }
+                            } else {
+                                fail("store: vacant refreshed queue")
+                            }
                         },
                         Error(_) => false,
                     }
@@ -1047,8 +1108,7 @@ fn refresh_live_queues_after_stream_ops(mut db: Db, replies: pages.DataRows) {
             None => false,
         }
         if !keep {
-            drop_queue_reservations(mut db, op.key)
-            let _ = map.remove(mut db.call_streams.queues, op.key)
+            remove_live_queue(mut db.call_streams, op.key)
         }
     }
 }
@@ -1060,12 +1120,11 @@ fn queue_room(db: Db, stream: Bytes) -> Result[(u64, u64), Error] {
         None => 0u64,
     }
     let mut place_used = db.call_streams.place_bytes
-    for (key, active) in db.call_streams.admits {
-        if let Some(grant) = view active.window {
-            place_used = int.saturating_add(place_used, grant.place_debit)
-            if same_queue_caller(stream, key) {
-                caller_used = int.saturating_add(caller_used, grant.caller_debit)
-            }
+    for active in db.call_streams.queue_admits {
+        let grant = view active.window
+        place_used = int.saturating_add(place_used, grant.place_debit)
+        if same_queue_caller(stream, live_queue(db.call_streams, grant.slot).stream) {
+            caller_used = int.saturating_add(caller_used, grant.caller_debit)
         }
     }
     let limits = db.call_streams.window_limits
@@ -1075,13 +1134,11 @@ fn queue_room(db: Db, stream: Bytes) -> Result[(u64, u64), Error] {
     ))
 }
 
-fn queue_pinned(db: Db, stream: Bytes) -> bool {
-    for (_, active) in db.call_streams.admits {
-        if let Some(grant) = view active.window {
-            for trim in grant.trims {
-                if trim.stream == stream {
-                    return true
-                }
+fn queue_pinned(db: Db, slot: u64) -> bool {
+    for active in db.call_streams.queue_admits {
+        for trim in active.window.trims {
+            if trim.slot == slot {
+                return true
             }
         }
     }
@@ -1102,7 +1159,7 @@ fn prepare_queue_trim(
     if header.epoch != live.epoch || !txn.prefix_below(header.cursor, Some(through)) {
         return Ok(None)
     }
-    if stream_admit_held(db, stream) || queue_pinned(db, stream) {
+    if option.is_some(live.admit) || queue_pinned(db, live.slot) {
         return Ok(None)
     }
     let first = option.unwrap(txn.next_position(header.cursor))
@@ -1112,6 +1169,7 @@ fn prepare_queue_trim(
         list.push(
             mut trims,
             txn.StreamTrim(
+                slot: live.slot,
                 stream: clone(stream),
                 epoch: live.epoch,
                 base: header.cursor,
@@ -1127,6 +1185,7 @@ fn prepare_queue_trim(
             list.clear(mut trims[slot].stream)
             list.append(mut trims[slot].stream, stream)
         }
+        trims[slot].slot = live.slot
         trims[slot].epoch = live.epoch
         trims[slot].base = header.cursor
         trims[slot].through = through
@@ -1148,6 +1207,102 @@ fn prepare_queue_trim(
     Ok(Some((through, charge)))
 }
 
+// All chunks come from one source. A missing pending chunk must never fall
+// through to an older published row.
+fn window_part(db: Db, key: Bytes, pending: Option[u64]) -> Option[View[Bytes]] in db {
+    if let Some(at) = pending {
+        let Some(value) = view db.turn_batch.stream_edits[at].value else {
+            return None
+        }
+        return Some(format.staged_bytes(value))
+    }
+    pages.get_page_row(pages.holder_heads(db.holders)[0].roots.streams, key)
+}
+
+fn pending_reply_visible(db: Db, owner: QueueOwner, p: u64) -> Result[bool, Error] {
+    let Some(live) = current_live_queue(db, owner) else {
+        return Ok(false)
+    }
+    if txn.prefix_below(live.issued, Some(p)) {
+        return Ok(false)
+    }
+    // The mark exists only inside the retained window. Never advance the
+    // issued prefix to make a pending read eligible.
+    let Some(issue) = retained_issue(db, live, owner, p) else {
+        return Ok(false)
+    }
+    issue_covered(db, issue)
+}
+
+fn window_reply(
+    mut db: Db,
+    owner: QueueOwner,
+    p: u64,
+    digest: Inline[u8, 32],
+) -> Result[Option[(u8, Bytes)], Error] waits {
+    healthy(db)?
+    let Some(live) = current_live_queue(db, owner) else {
+        return Error(Foreign)
+    }
+    let stream = queue_stream(live)
+    let head_key = format.stream_entry_key(stream, p, 0)
+    let mut pending = if db.turn_batch.active {
+        turn_stream_slot(db.turn_batch, head_key, list.len(db.turn_batch.stream_entries))
+    } else {
+        None
+    }
+    if option.is_some(pending) && !pending_reply_visible(db, owner, p)? {
+        // An unissued outcome must follow the published replay path. The
+        // caller stages it behind queue_issue and the current group.
+        flush_turn_batch(mut db)?
+        if !queue_owner_active(db, owner)? {
+            return Error(Foreign)
+        }
+        pending = None
+    }
+    let Some(head) = window_part(db, head_key, pending) else {
+        return Error(pages.malformed(0))
+    }
+    if !format.valid_window_entry(head) {
+        return Error(pages.malformed(0))
+    }
+    if list.slice(head, 1, 33) != bytebuf.view_inline(digest, 0, 32) {
+        return Ok(None)
+    }
+    let size = format.read_le(head, 45, 4)
+    if size > types.FORMAT_VALUE_MAX {
+        return Error(pages.malformed(0))
+    }
+    let kind = head[0u64]
+    let mut out: Bytes = list.new()
+    types.capacity(list.try_reserve(mut out, size))?
+    list.append(
+        mut out,
+        list.slice(head, format.WINDOW_ENTRY_HEADER + format.read_le(head, 41, 4), list.len(head)),
+    )
+    for part in 1 .. txn.entry_parts(size) {
+        let key = format.stream_entry_key(stream, p, int.truncate(part))
+        let slot = if option.is_some(pending) {
+            let Some(
+                at,
+            ) = turn_stream_slot(db.turn_batch, key, list.len(db.turn_batch.stream_entries)) else {
+                return Error(pages.malformed(0))
+            }
+            Some(at)
+        } else {
+            None
+        }
+        let Some(raw) = window_part(db, key, slot) else {
+            return Error(pages.malformed(0))
+        }
+        if list.len(raw) != order.min(size - list.len(out), format.STREAM_CHUNK_BYTES) {
+            return Error(pages.malformed(0))
+        }
+        list.append(mut out, raw)
+    }
+    Ok(Some((kind, take out)))
+}
+
 pub fn admit_queue(
     mut db: Db,
     owner: QueueOwner,
@@ -1159,11 +1314,11 @@ pub fn admit_queue(
     journal_poll(mut db)?
     healthy(db)?
     collect_released_streams(mut db)
-    let header = match current_live_queue(db, owner) {
-        Some(live) => live.header,
-        None => return Ok(QueueLost),
+    let Some(live) = current_live_queue(db, owner) else {
+        return Ok(QueueLost)
     }
-    let stream = view owner.stream
+    let header = live.header
+    let stream = view live.stream
     let name = option.unwrap(format.parse_stream_key(stream))
     let time = keyed_time(db)
     if txn.stream_at_or_below(name.id.t, stream_control(db)?.expiry_floor)
@@ -1171,10 +1326,11 @@ pub fn admit_queue(
             name.id.t,
             txn.age_floor(time, db.call_streams.stream_retention_ms),
         ) {
+        let key = clone(list.slice(stream, 0, list.len(stream)))
         let _ = admit_stream(
             mut db,
             name,
-            clone(stream),
+            take key,
             p,
             digest,
             time,
@@ -1185,9 +1341,6 @@ pub fn admit_queue(
         depart_queue(mut db, owner)
         return Ok(QueueLost)
     }
-    if header.epoch != owner.epoch || header.binding != owner.binding {
-        return Ok(QueueLost)
-    }
     if let Some(c) = header.cursor {
         if p <= c {
             return Ok(QueueSettled(c))
@@ -1196,12 +1349,7 @@ pub fn admit_queue(
     let q = txn.latest_position(header)
     if !txn.prefix_below(q, Some(p)) {
         return Ok(
-            match txn.window_reply(
-                pages.holder_heads(db.holders)[0].roots.streams,
-                stream,
-                p,
-                digest.b,
-            )? {
+            match window_reply(mut db, owner, p, digest.b)? {
                 Some((kind, take reply)) => QueueDuplicate(kind, take reply),
                 None => QueueMismatch,
             },
@@ -1210,16 +1358,13 @@ pub fn admit_queue(
     if txn.next_position(q) != Some(p) {
         return Ok(QueueGap(q))
     }
-    if let Some(active) = map.get(db.call_streams.admits, stream) {
-        if let Some(grant) = view active.window {
-            if grant.digest != digest.b {
-                return Ok(QueueMismatch)
-            }
-            return Ok(QueueJoined)
+    if let Some(index) = live.admit {
+        if db.call_streams.queue_admits[index].window.digest != digest.b {
+            return Ok(QueueMismatch)
         }
-        return Ok(QueueBusy)
+        return Ok(QueueJoined)
     }
-    if bound > types.FORMAT_VALUE_MAX || queue_pinned(db, stream) {
+    if bound > types.FORMAT_VALUE_MAX || queue_pinned(db, owner.slot) {
         return Ok(QueueBusy)
     }
     let maximum = txn.window_entry_charge(
@@ -1233,7 +1378,6 @@ pub fn admit_queue(
     let mut caller_trim = 0u64
     let mut place_trim = 0u64
     {
-        let live = option.unwrap(map.get(db.call_streams.queues, stream))
         if let Some((through, charge)) = prepare_queue_trim(db, stream, live, mut trims, 0)? {
             cursor = Some(through)
             caller_trim = charge
@@ -1246,15 +1390,16 @@ pub fn admit_queue(
         return Ok(QueueBusy)
     }
     let (caller_room, place_room) = queue_room(db, stream)?
-    for (other, donor) in db.call_streams.queues {
+    for (other, index) in db.call_streams.queues {
         if int.saturating_sub(maximum, caller_trim) <= caller_room
             && int.saturating_sub(maximum, place_trim) <= place_room {
             break
         }
         let same = same_queue_caller(other, stream)
-        if other == stream || (!same && int.saturating_sub(maximum, place_trim) <= place_room) {
+        if index == owner.slot || (!same && int.saturating_sub(maximum, place_trim) <= place_room) {
             continue
         }
+        let donor = live_queue(db.call_streams, index)
         let slot = list.len(trims)
         if let Some((_, charge)) = prepare_queue_trim(db, other, donor, mut trims, slot)? {
             if same {
@@ -1268,8 +1413,10 @@ pub fn admit_queue(
     if caller_debit > caller_room || place_debit > place_room {
         return Ok(QueueBusy)
     }
-    let grant = arc
-        .new(txn.WindowGrant(
+    let grant = txn.WindowGrant(
+        slot: live.slot,
+        generation: live.generation,
+        claim: live.claim,
         binding: header.binding,
         epoch: owner.epoch,
         digest: digest.b,
@@ -1278,22 +1425,8 @@ pub fn admit_queue(
         place_debit,
         header,
         trims: take trims,
-    ))
-    let Admitted(take token) = reserve_stream(mut db, clone(stream), p, digest, None)? else {
-        return Ok(QueueBusy)
-    }
-    let mut complete = take token
-    complete.entry = clone(entry)
-    complete.reply_max = bound
-    complete.window = Some(arc.share(grant))
-    let _ = map.update(
-        mut db.call_streams.admits,
-        stream,
-        scoped fn(mut active: txn.OpenAdmit) {
-            active.window = Some(arc.share(grant))
-        },
     )
-    Ok(QueueRun(take complete))
+    Ok(QueueRun(materialize_ordered_completion(mut db, p, digest, entry, bound, take grant)?))
 }
 
 // B barriers hold the same exclusive main-head borrow from the epoch check

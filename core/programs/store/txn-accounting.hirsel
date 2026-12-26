@@ -76,8 +76,16 @@ pkg fn unpack_entry_parts(slot: ChargeSlot) -> u64 noalloc {
     slot.raw >> 48u64
 }
 
+// Only positions committed by this open carry a journal mark. The queue
+// window is still the sole source of replay bytes after a restart.
+type RetainedCharge: shareable + send {
+    charge: ChargeSlot,
+    sequence: u64,
+    version: u64
+}
+
 pkg type ChargeRing: shareable + send {
-    slots: List[ChargeSlot],
+    slots: List[RetainedCharge],
     head: u64,
     count: u64
 }
@@ -109,7 +117,7 @@ pkg fn charge_ring_try_reserve(mut r: ChargeRing, extra: u64) -> Result[(), Capa
     if next < 4u64 {
         next = 4u64
     }
-    let mut fresh: List[ChargeSlot] = list.new()
+    let mut fresh: List[RetainedCharge] = list.new()
     list.try_reserve(mut fresh, next)?
     let count = r.count
     for i in 0u64 .. count {
@@ -122,7 +130,7 @@ pkg fn charge_ring_try_reserve(mut r: ChargeRing, extra: u64) -> Result[(), Capa
         list.push(mut fresh, r.slots[at])
     }
     for _ in count .. next {
-        list.push(mut fresh, ChargeSlot(raw: 0u64))
+        list.push(mut fresh, RetainedCharge(charge: ChargeSlot(raw: 0u64), sequence: 0, version: 0))
     }
     r.slots = take fresh
     r.head = 0u64
@@ -138,7 +146,7 @@ pkg fn charge_ring_push_within(mut r: ChargeRing, slot: ChargeSlot) noalloc {
     } else {
         r.count - room
     }
-    r.slots[at] = slot
+    r.slots[at] = RetainedCharge(charge: slot, sequence: 0, version: 0)
     r.count += 1u64
 }
 
@@ -157,16 +165,38 @@ pkg fn charge_ring_pop_n(mut r: ChargeRing, n: u64) noalloc {
     r.count -= n
 }
 
-pkg fn charge_ring_slot_at(r: ChargeRing, i: u64) -> ChargeSlot noalloc {
+fn charge_ring_index(r: ChargeRing, i: u64) -> u64 noalloc {
     assert(i < r.count)
     let cap = list.len(r.slots)
     let room = cap - r.head
-    let at = if i < room {
+    if i < room {
         r.head + i
     } else {
         i - room
     }
-    r.slots[at]
+}
+
+pkg fn charge_ring_slot_at(r: ChargeRing, i: u64) -> ChargeSlot noalloc {
+    r.slots[charge_ring_index(r, i)].charge
+}
+
+pkg fn stamp_last_reply(mut r: ChargeRing, sequence: u64, version: u64) noalloc {
+    let at = charge_ring_index(r, r.count - 1)
+    r.slots[at].sequence = sequence
+    r.slots[at].version = version
+}
+
+pkg fn reply_mark(live: LiveQueue, p: u64) -> Option[(u64, u64)] {
+    let first = next_position(live.header.cursor)?
+    if p < first || p - first >= live.entry_charges.count {
+        return None
+    }
+    let at = charge_ring_index(live.entry_charges, p - first)
+    let held = live.entry_charges.slots[at]
+    if held.sequence == 0u64 {
+        return None
+    }
+    Some((held.sequence, held.version))
 }
 
 pkg fn charge_ring_prefix_sum(r: ChargeRing, n: u64) -> u64 noalloc {
@@ -180,14 +210,18 @@ pkg fn charge_ring_prefix_sum(r: ChargeRing, n: u64) -> u64 noalloc {
         } else {
             i - room
         }
-        total += unpack_entry_charge(r.slots[at])
+        total += unpack_entry_charge(r.slots[at].charge)
     }
     total
 }
 
 pkg type LiveQueue: shareable + send {
+    slot: u64,
+    stream: Arc[Bytes],
+    generation: Unique,
     claim: u64,
     epoch: u64,
+    admit: Option[u64],
     issued: Option[u64],
     acknowledged: Option[u64],
     header: format.QueueWindow,
@@ -195,6 +229,7 @@ pkg type LiveQueue: shareable + send {
 }
 
 pkg type StreamTrim: shareable + send {
+    slot: u64,
     stream: Bytes,
     epoch: u64,
     base: Option[u64],
@@ -206,6 +241,9 @@ pkg type StreamTrim: shareable + send {
 }
 
 pkg type WindowGrant: shareable + send {
+    slot: u64,
+    generation: Unique,
+    claim: u64,
     binding: store.QueueBinding,
     digest: Inline[u8, 32],
     epoch: u64,
@@ -217,14 +255,14 @@ pkg type WindowGrant: shareable + send {
 }
 
 pkg type WindowTrimCommit: shareable + send {
-    stream: Bytes,
+    slot: u64,
     header: format.QueueWindow,
     trimmed_count: u64,
     trimmed_charge: u64
 }
 
 pkg type WindowCommit: shareable + send {
-    stream: Bytes,
+    slot: u64,
     header: format.QueueWindow,
     added_charge: u64,
     added_parts: u64,
@@ -258,7 +296,10 @@ pkg fn stream_caller_prefix(key: Bytes) -> Option[View[Bytes]] in key noalloc {
 pkg type CallStreamState {
     keyed_credit: format.KeyedCredit,
     admits: Map[Bytes, OpenAdmit],
-    queues: Map[Bytes, LiveQueue],
+    queues: Map[Bytes, u64],
+    slots: List[Option[LiveQueue]],
+    free_slots: List[u64],
+    queue_admits: List[QueueAdmit],
     caller_bytes: Map[Bytes, u64],
     place_bytes: u64,
     control: StreamControl,
@@ -278,8 +319,14 @@ pkg type OpenAdmit: shareable + send {
     reservation: u64,
     p: u64,
     lease: Arc[()],
-    window: Option[Arc[WindowGrant]],
     insert: Option[Arc[StreamInsert]],
+}
+
+pkg type QueueAdmit: shareable + send {
+    reservation: u64,
+    p: u64,
+    lease: Arc[()],
+    window: Arc[WindowGrant]
 }
 
 pkg type StreamInsert: shareable + send {
@@ -304,6 +351,9 @@ pkg fn new_call_streams(
         keyed_credit: format.no_keyed_credit(),
         admits: map.new(),
         queues: map.new(),
+        slots: list.new(),
+        free_slots: list.new(),
+        queue_admits: list.new(),
         caller_bytes: map.new(),
         place_bytes: 0u64,
         control: StreamControl(max: streams_max, count: 0u64, expiry_floor: None),

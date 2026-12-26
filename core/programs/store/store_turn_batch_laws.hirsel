@@ -75,7 +75,9 @@ fn ordered_turn_batch_duplicate_and_rotation(
     if result.unwrap(queue_issued(mut db, clone(iss1))) {
         return Error(7)
     }
-    // Mid-turn duplicate of p=0 (must flush deferred streams and return exact reply "r0").
+    // Unissued bytes cannot come out of the pending edits. The published
+    // duplicate still needs the original ticket and the observed prefix.
+    assert(!result.unwrap(pending_reply_visible(db, a_ep1, 0)))
     match result
         .unwrap(serve_ordered_in_turn(
         mut db,
@@ -95,6 +97,9 @@ fn ordered_turn_batch_duplicate_and_rotation(
     if turn_batch_active(db) {
         return Error(9)
     }
+    let retry = result.unwrap(queue_issue(db, a_ep1, 0))
+    assert(same_reply_ticket(retry.ticket, rec0.ticket))
+    assert(!result.unwrap(queue_issued(mut db, retry)))
     if let TurnMismatch = result
         .unwrap(serve_ordered_in_turn(
         mut db,
@@ -195,7 +200,352 @@ fn ordered_turn_batch_duplicate_and_rotation(
     result.unwrap(flush_turn_batch(mut db))
     let _ = result.unwrap(submit_journal_group(mut db, true))
     result.unwrap(durable(mut db, rec2.ticket))
+    let prior = result.unwrap(queue_issue(db, a_ep2, 1))
+    assert(result.unwrap(queue_issued(mut db, prior)))
+    assert(result.unwrap(queue_issued(mut db, queue_issue_committed(clone(a_ep2), 2, rec2.ticket))))
+    // An already issued duplicate still observes all earlier decisions in
+    // this turn, even when its own original ticket is durable.
+    let _ = result.unwrap(begin_turn_batch(mut db))
+    let TurnCommitted(
+        rec3,
+        _,
+    ) = result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        a_ep2,
+        3,
+        request_digest(key, b"p3"),
+        key,
+        64,
+        plan,
+        scoped fn(mut _: BodyDraft, _: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(clone(b"r3"))
+        },
+    )) else {
+        return Error(17)
+    }
+    let TurnDuplicate(0, repeated) = retry_turn_position(mut db, a_ep2, 2, d2, key, plan) else {
+        return Error(18)
+    }
+    assert(repeated == b"r2" && turn_batch_active(db))
+    let observed = result.unwrap(queue_issue(db, a_ep2, 2))
+    assert(same_reply_ticket(observed.ticket, rec2.ticket))
+    assert(!result.unwrap(queue_issued(mut db, observed)))
+    result.unwrap(flush_turn_batch(mut db))
+    let _ = result.unwrap(submit_journal_group(mut db, true))
+    result.unwrap(durable(mut db, rec3.ticket))
+    assert(result.unwrap(queue_issued(mut db, observed)))
     result.unwrap(close(take db))
+    Ok(())
+}
+
+@test
+fn dense_queue_slot_reuse_rejects_stale_owner(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 16777216)
+    let birth = keyed_time(db)
+    let first_name = law_stream_name(b"dense-slot-first", birth)
+    let second_name = law_stream_name(b"dense-slot-second", birth)
+    let binding = queue_binding([7u8; 16], [8u8; 16])
+    let QueueReady(
+        first,
+        None,
+        None,
+    ) = resume_queue(mut db, first_name, binding, 1, 1, None, None, true)? else {
+        return Error(Missing("first dense queue"))
+    }
+    assert(first.slot == 0u64 && option.is_some(first.generation))
+    let entry = b"slot-entry"
+    let digest = request_digest(entry, b"one")
+    let QueueRun(take old) = admit_queue(mut db, first, 0, digest, entry, 64)? else {
+        return Error(Missing("first reservation"))
+    }
+    let peer_name = law_stream_name(b"dense-slot-peer", birth)
+    let QueueReady(
+        peer,
+        None,
+        None,
+    ) = resume_queue(mut db, peer_name, binding, 1, 1, None, None, true)? else {
+        return Error(Missing("peer queue"))
+    }
+    let QueueRun(take other) = admit_queue(mut db, peer, 0, digest, entry, 64)? else {
+        return Error(Missing("peer reservation"))
+    }
+    assert(queue_completion_active(db, old, first, 0, digest, entry)?)
+    depart_queue(mut db, first)
+    assert(queue_completion_active(db, other, peer, 0, digest, entry)?)
+    assert(!queue_owner_active(db, first)?)
+    let QueueReady(
+        second,
+        None,
+        None,
+    ) = resume_queue(mut db, second_name, binding, 1, 1, None, None, true)? else {
+        return Error(Missing("second dense queue"))
+    }
+    assert(second.slot == first.slot && second.generation != first.generation)
+    assert(queue_owner_active(db, second)?)
+    assert(!queue_owner_active(db, first)?)
+    let second_stream = result.unwrap(stream_key_bytes(second_name))
+    assert(!queue_matches(db, first, second_stream, 1u64)?)
+    let QueueRun(take fresh) = admit_queue(mut db, second, 0, digest, entry, 64)? else {
+        return Error(Missing("replacement reservation"))
+    }
+    assert(!queue_completion_active(db, old, first, 0, digest, entry)?)
+    assert(!queue_completion_active(db, old, second, 0, digest, entry)?)
+    assert(!queue_completion_active(db, fresh, first, 0, digest, entry)?)
+    assert(!queue_cursor(mut db, first, None)?)
+    depart_queue(mut db, first)
+    if let Error(
+        Before(Missing("reply"), _),
+    ) = conclude(mut db, untried(take old), b"stale", Resident) {} else {
+        return Error(Missing("stale reservation committed"))
+    }
+    assert(queue_completion_active(db, fresh, second, 0, digest, entry)?)
+    drop(take other)
+    let QueueRun(take retry) = admit_queue(mut db, peer, 0, digest, entry, 64)? else {
+        return Error(Missing("released peer reservation was pinned"))
+    }
+    let ticket = law_settle_reply(mut db, take fresh, b"fresh")
+    let _ = law_settle_reply(mut db, take retry, b"peer")
+    let QueueDuplicate(2, reply) = admit_queue(mut db, second, 0, digest, entry, 64)? else {
+        return Error(Missing("replacement reply"))
+    }
+    assert(reply == b"fresh" && list.is_empty(db.call_streams.queue_admits))
+    let stale = queue_issue_committed(clone(first), 0, ticket)
+    assert(queue_issue_status(mut db, stale)? == OwnerLost)
+    assert(!queue_cursor(mut db, second, Some(0))?)
+    assert(queue_issued(mut db, queue_issue_committed(clone(second), 0, ticket))?)
+    Ok(())
+}
+
+fn retry_turn_position(
+    mut db: Db,
+    owner: QueueOwner,
+    p: u64,
+    digest: RequestDigest,
+    entry: Bytes,
+    plan: Plan,
+) -> TurnOrderedResult waits {
+    result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        owner,
+        p,
+        digest,
+        entry,
+        plan.reply_max,
+        plan,
+        scoped fn(mut _: BodyDraft, _: WriteIndexes) -> Result[Bytes, Bytes] {
+            fail("a repeated, missing or fenced position executed")
+        },
+    ))
+}
+
+fn same_reply_ticket(left: Ticket, right: Ticket) -> bool {
+    left.store == right.store
+        && left.open == right.open
+        && match (left.mark, right.mark) {
+            (Journal(a, b, c), Journal(x, y, z)) => a == x && b == y && c == z,
+            _ => false,
+        }
+}
+
+@test
+fn turn_batch_duplicate_ticket_gap_trim_and_takeover(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 16777216)
+    let name = law_stream_name(b"turn-visibility", keyed_time(db))
+    let stream = result.unwrap(stream_key_bytes(name))
+    let binding = queue_binding([2u8; 16], [3u8; 16])
+    let QueueReady(
+        owner,
+        None,
+        None,
+    ) = resume_queue(mut db, name, binding, 1, 11, None, None, true)? else {
+        return Error(Missing("turn visibility queue"))
+    }
+    let entry = b"turn-visibility"
+    let size = format.STREAM_CHUNK_BYTES + 7
+    let plan = Plan(n_e: 1048576, s_e: 1u64 << 24, reply_max: size, trace: None)
+    let mut tickets: List[Ticket] = list.new()
+    let _ = begin_turn_batch(mut db)?
+    for p in 0u64 .. 10 {
+        if p == 8 {
+            let TurnGap(
+                Some(7),
+            ) = retry_turn_position(
+                mut db,
+                owner,
+                9,
+                request_digest(entry, types.key_word(9)),
+                entry,
+                plan,
+            ) else {
+                return Error(Missing("accepted 9 without 8"))
+            }
+        }
+        let digest = request_digest(entry, types.key_word(p))
+        let TurnCommitted(
+            receipt,
+            _,
+        ) = result
+            .unwrap(serve_ordered_in_turn(
+            mut db,
+            owner,
+            p,
+            digest,
+            entry,
+            size,
+            plan,
+            scoped fn(mut _: BodyDraft, _: WriteIndexes) -> Result[Bytes, Bytes] {
+                if p == 0 {
+                    Ok(prior_fixture_value(size))
+                } else {
+                    Ok(types.key_word(p))
+                }
+            },
+        )) else {
+            return Error(Missing("turn visibility commit"))
+        }
+        list.push(mut tickets, receipt.ticket)
+        if p < 8 {
+            assert(queue_issued(mut db, queue_issue_committed(clone(owner), p, receipt.ticket))?)
+        }
+    }
+    let delayed = queue_issue_committed(clone(owner), 9, tickets[9])
+    assert(ticket_acknowledged(db, tickets[9])?)
+    assert(queue_issue_status(mut db, delayed)? == NotYetIssued)
+    assert(!pending_reply_visible(db, owner, 8)? && !pending_reply_visible(db, owner, 9)?)
+    assert(!queue_cursor(mut db, owner, Some(9))?)
+    let before = main_commit_version(db)
+    // Keep the correct slot, generation, request and ticket. An old claim
+    // or an old epoch by itself must refuse the still-pending reply.
+    for stale_claim in [true, false] {
+        let mut stale = clone(owner)
+        if stale_claim {
+            stale.claim -= 1
+        } else {
+            stale.epoch -= 1
+        }
+        let issue = queue_issue_committed(clone(stale), 7, tickets[7])
+        assert(queue_issue_status(mut db, issue)? == OwnerLost)
+        assert(!pending_reply_visible(db, stale, 7)?)
+        let TurnLost = retry_turn_position(
+            mut db,
+            stale,
+            7,
+            request_digest(entry, types.key_word(7)),
+            entry,
+            plan,
+        ) else {
+            return Error(Missing("fenced pending reply"))
+        }
+        assert(turn_batch_active(db))
+    }
+    for p in [7u64, 0u64, 3u64, 0u64] {
+        let issue = queue_issue(db, owner, p)?
+        assert(same_reply_ticket(issue.ticket, tickets[p]))
+        assert(pending_reply_visible(db, owner, p)?)
+        assert(option
+            .is_none(pages.get_page_row(
+            pages.holder_heads(db.holders)[0].roots.streams,
+            format.stream_entry_key(stream, p, 0),
+        )))
+        let digest = request_digest(entry, types.key_word(p))
+        let TurnDuplicate(
+            0,
+            reply,
+        ) = retry_turn_position(mut db, owner, p, digest, entry, plan) else {
+            return Error(Missing("lost pending duplicate"))
+        }
+        if p == 0 {
+            assert(reply == prior_fixture_value(size))
+        } else {
+            assert(reply == types.key_word(p))
+        }
+        let TurnMismatch = retry_turn_position(
+            mut db,
+            owner,
+            p,
+            request_digest(entry, b"wrong"),
+            entry,
+            plan,
+        ) else {
+            return Error(Missing("pending digest mismatch"))
+        }
+        assert(turn_batch_active(db) && main_commit_version(db) == before)
+    }
+    assert(!queue_issued(mut db, queue_issue_committed(clone(owner), 8, tickets[7]))?)
+    assert(queue_issue_status(mut db, delayed)? == NotYetIssued)
+    assert(queue_issued(mut db, queue_issue_committed(clone(owner), 8, tickets[8]))?)
+    assert(queue_cursor(mut db, owner, Some(7))?)
+    let digest = request_digest(entry, types.key_word(10))
+    let TurnCommitted(
+        _,
+        _,
+    ) = result
+        .unwrap(serve_ordered_in_turn(
+        mut db,
+        owner,
+        10,
+        digest,
+        entry,
+        size,
+        plan,
+        scoped fn(mut _: BodyDraft, _: WriteIndexes) -> Result[Bytes, Bytes] {
+            Ok(types.key_word(10))
+        },
+    )) else {
+        return Error(Missing("turn trim commit"))
+    }
+    for from_turn in [true, false] {
+        if !from_turn {
+            flush_turn_batch(mut db)?
+        }
+        let TurnSettled(
+            7,
+        ) = retry_turn_position(
+            mut db,
+            owner,
+            0,
+            request_digest(entry, types.key_word(0)),
+            entry,
+            plan,
+        ) else {
+            return Error(Missing("trimmed position reappeared"))
+        }
+        let TurnDuplicate(
+            0,
+            reply,
+        ) = retry_turn_position(
+            mut db,
+            owner,
+            8,
+            request_digest(entry, types.key_word(8)),
+            entry,
+            plan,
+        ) else {
+            return Error(Missing("lost retained duplicate"))
+        }
+        assert(reply == types.key_word(8) && turn_batch_active(db) == from_turn)
+        assert(same_reply_ticket(queue_issue(db, owner, 8)?.ticket, tickets[8]))
+    }
+    let QueueReady(
+        next,
+        Some(8),
+        Some(10),
+    ) = resume_queue(mut db, name, binding, 2, 22, Some(8), Some(10), false)? else {
+        return Error(Missing("turn takeover"))
+    }
+    assert(queue_issue_status(mut db, delayed)? == OwnerLost)
+    let d9 = request_digest(entry, types.key_word(9))
+    let TurnLost = retry_turn_position(mut db, owner, 9, d9, entry, plan) else {
+        return Error(Missing("old owner replayed 9"))
+    }
+    let TurnDuplicate(0, answer) = retry_turn_position(mut db, next, 9, d9, entry, plan) else {
+        return Error(Missing("new owner lost 9"))
+    }
+    assert(answer == types.key_word(9))
+    let retry = queue_issue(db, next, 9)?
+    assert(queue_issue_status(mut db, retry)? == Issued)
     Ok(())
 }
 
@@ -216,7 +566,10 @@ fn csim_check_replies(
     for p in 0u64 .. next_p {
         let tree = pages.holder_heads(db.holders)[0u64].roots.streams
         let kept = option
-            .is_some(pages.get_page_row(tree, format.stream_entry_key(owner.stream, p, 0u32)))
+            .is_some(pages.get_page_row(
+            tree,
+            format.stream_entry_key(option.unwrap(current_live_queue(db, owner)).stream, p, 0u32),
+        ))
         if kept != (p >= first) {
             return Error(Missing("retained rows do not match the cursor"))
         }
@@ -417,6 +770,28 @@ fn csim_turn_batch_seed(tasks: Tasks, seed: u64) -> Result[(), String] waits {
                 _ => return Error("tb crash sim: expected TurnCommitted"),
             }
         }
+        let last = next_p - 1
+        let retry = queue_issue(db, q_owner, last) ?=> |_| "tb crash sim: duplicate ticket"
+        if !same_reply_ticket(retry.ticket, option.unwrap(last_tk)) {
+            return Error("tb crash sim: changed duplicate ticket")
+        }
+        let version = main_commit_version(db)
+        let TurnDuplicate(
+            0,
+            answer,
+        ) = retry_turn_position(
+            mut db,
+            q_owner,
+            last,
+            request_digest(entry, types.key_word(last)),
+            entry,
+            plan,
+        ) else {
+            return Error("tb crash sim: missing duplicate")
+        }
+        if answer != types.key_word(next_p) || main_commit_version(db) != version {
+            return Error("tb crash sim: duplicate changed history")
+        }
         flush_turn_batch(mut db) ?=> |_| "tb crash sim: flush_turn_batch"
         // Held pre-turn snapshot must stay isolated.
         let held_after = match get(reader(db) ?=> |_| "tb crash sim: rd2", held, rows, 1u64)
@@ -451,7 +826,7 @@ fn csim_turn_batch_seed(tasks: Tasks, seed: u64) -> Result[(), String] waits {
         final_server,
     ) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(seed + 999u64), CSIM_ROOM)
     let fdir = host.open_dir(final_root, "s") ?=> |_| "tb crash sim: final dir"
-    let fdb = open_funded(tasks, fdir, c, r, open_opts) ?=> |_| "tb crash sim: final open"
+    let mut fdb = open_funded(tasks, fdir, c, r, open_opts) ?=> |_| "tb crash sim: final open"
     let got = match get(reader(fdb) ?=> |_| "tb crash sim: frd", snapshot(fdb), rows, 1u64)
         ?=> |_| "tb crash sim: fget" {
         Some(v) => v,
@@ -466,6 +841,32 @@ fn csim_turn_batch_seed(tasks: Tasks, seed: u64) -> Result[(), String] waits {
     if !ok_final {
         return Error("tb crash sim: final recovered state violates L3 durable floor")
     }
+    let QueueReady(
+        final_owner,
+        _,
+        _,
+    ) = resume_queue(
+        mut fdb,
+        law_stream_name(b"tb-crash-caller", birth),
+        q_binding,
+        next_epoch,
+        next_epoch,
+        if got >= 2 {
+            Some(got - 2)
+        } else {
+            None
+        },
+        if got != 0 {
+            Some(got - 1)
+        } else {
+            None
+        },
+        false,
+    )
+        ?=> |_| "tb crash sim: final resume" else {
+        return Error("tb crash sim: final queue absent")
+    }
+    csim_check_replies(mut fdb, final_owner, entry, got, plan) ?=> |_| "tb crash sim: final replies"
     close(take fdb) ?=> |_| "tb crash sim: final close"
     let _ = sim_disk_unmount(take final_root, take final_server)
     Ok(())
@@ -587,7 +988,7 @@ fn ordered_turn_append_across_leaves(c: Clock) -> Result[(), Error] waits {
         assert(pages.page_result(page_layout.canonical(live.root))?)
     }
     for p in 0u64 .. 40 {
-        let key = format.stream_entry_key(owner.stream, p, 0)
+        let key = format.stream_entry_key(result.unwrap(stream_key_bytes(name)), p, 0)
         assert(option.is_none(pages.get_page_row(before, key)))
         let digest = request_digest(entry, types.key_word(p))
         let QueueDuplicate(0u8, raw) = admit_queue(mut db, owner, p, digest, entry, 64)? else {
@@ -1354,7 +1755,11 @@ fn turn_batch_settles_its_own_replies(c: Clock) -> Result[(), Error] waits {
                 for q in 0u64 .. 6u64 {
                     let mut headers = 0u64
                     for edit in db_b.turn_batch.stream_edits {
-                        if edit.key == queues_b[q].stream {
+                        if list.compare_bytes(
+                            edit.key,
+                            option.unwrap(current_live_queue(db_b, queues_b[q])).stream,
+                        )
+                            == Equal {
                             headers += 1u64
                         }
                     }
