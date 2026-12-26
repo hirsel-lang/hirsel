@@ -41,7 +41,7 @@ pub opaque type Response: send {
     invalid: bool,
     committed: bool,
     secret_free: bool,
-    media: Option[ContentType],
+    media: Option[MediaLine],
     holds: Option[Box[ReplyHolds]]
 }
 
@@ -303,6 +303,11 @@ pub fn check_response_fields(fields: List[(Bytes, Bytes)]) -> Result[(), Handler
 
 /// Appends a handler-owned field. Framing fields belong to the connection.
 pub fn header(mut r: Response, name: Bytes, value: Bytes) -> Result[(), ResponseError] {
+    if list.len(name) == 12 && option.is_none(r.media) && list.is_empty(r.fields.lines) {
+        if let Some(media) = known_media(name, value) {
+            return append_media(mut r, media)
+        }
+    }
     if let Error(e) = check_response_field(name, value) {
         r.invalid = true
         return Error(e)
@@ -395,8 +400,8 @@ pub fn header_ready(mut r: Response, fields: ReadyFields) -> Result[(), Response
 
 /// Matches the response Content-Type case-insensitively, excluding its parameters.
 pub fn has_media_type(r: Response, media: Bytes) -> bool noalloc {
-    if let Some(kind) = r.media {
-        return http1.equal_ascii(string.as_bytes(content_type_value(kind)), media)
+    if let Some(line) = r.media {
+        return http1.equal_ascii(string.as_bytes(content_type_value(line.kind)), media)
     }
     if r.fields.media.end != 0 {
         return matches_media_type(part(r.fields.lines, r.fields.media), media)
@@ -416,10 +421,23 @@ fn matches_media_type(raw: Bytes, media: Bytes) -> bool noalloc {
 /// Media types whose wire spelling is fixed by the library.
 pub type ContentType: key = TextPlain | ApplicationJson
 
-fn content_type_line(media: ContentType) -> String noalloc {
-    match media {
-        TextPlain => "Content-Type: text/plain\r\n",
-        ApplicationJson => "Content-Type: application/json\r\n",
+type MediaLine: key + send {
+    kind: ContentType,
+    lower: bool
+}
+
+fn content_type_line(media: MediaLine) -> String noalloc {
+    match media.kind {
+        TextPlain => if media.lower {
+            "content-type: text/plain\r\n"
+        } else {
+            "Content-Type: text/plain\r\n"
+        },
+        ApplicationJson => if media.lower {
+            "content-type: application/json\r\n"
+        } else {
+            "Content-Type: application/json\r\n"
+        },
     }
 }
 
@@ -439,27 +457,7 @@ fn content_type_line_len(media: ContentType) -> u64 noalloc {
 
 /// Appends a Content-Type whose name and value are valid by construction.
 pub fn content_type(mut r: Response, media: ContentType) -> Result[(), ResponseError] {
-    if let Some(ready) = r.ready {
-        if ready.block.singles & http_connection_fields.CONTENT_TYPE != 0 {
-            r.invalid = true
-            return Error(HeaderInvalid)
-        }
-    }
-    if option.is_none(r.media) && list.is_empty(r.fields.lines) {
-        r.media = Some(media)
-        r.fields.singles |= http_connection_fields.CONTENT_TYPE
-        return Ok(())
-    }
-    let line = content_type_line(media)
-    room_for(mut r, http_connection_fields.CONTENT_TYPE)?
-    let start = list.len(r.fields.lines) + 14
-    list.append(mut r.fields.lines, string.as_bytes(line))
-    if r.fields.media.end == 0 && option.is_none(r.media) {
-        r.fields.media = http1.Span(start, end: list.len(r.fields.lines) - 2)
-    }
-    r.fields.count += 1
-    r.fields.singles |= http_connection_fields.CONTENT_TYPE
-    Ok(())
+    append_media(mut r, MediaLine(kind: media, lower: false))
 }
 
 const RESPONSE_LINES: u64 = 128
@@ -507,7 +505,7 @@ fn head_bytes(r: Response, out_cap: u64) -> u64 noalloc {
     }
     let mut size = HEAD_LINES + list.len(r.fields.lines)
     if let Some(media) = r.media {
-        size += content_type_line_len(media)
+        size += content_type_line_len(media.kind)
     }
     if let Some(ready) = r.ready {
         size += list.len(ready.block.lines)
@@ -537,8 +535,10 @@ fn response_head(
         http_writer.head_text(mut out, content_type_line(media))?
         fields += 1
     }
-    http_writer.append_head(mut out, r.fields.lines)?
-    fields += r.fields.count
+    if r.fields.count != 0 {
+        http_writer.append_head(mut out, r.fields.lines)?
+        fields += r.fields.count
+    }
     if let Some(ready) = r.ready {
         http_writer.append_head(mut out, ready.block.lines)?
         fields += ready.block.count
@@ -1237,4 +1237,42 @@ pub fn copy_bytes(b: Bytes) -> Bytes {
     let mut copied: Bytes = list.with_capacity(list.len(b))
     let _ = list.append(mut copied, b)
     take copied
+}
+
+fn known_media(name: Bytes, value: Bytes) -> Option[MediaLine] noalloc {
+    let lower = name == string.as_bytes("content-type")
+    if !lower && name != string.as_bytes("Content-Type") {
+        return None
+    }
+    if value == string.as_bytes("text/plain") {
+        return Some(MediaLine(kind: TextPlain, lower))
+    }
+    if value == string.as_bytes("application/json") {
+        return Some(MediaLine(kind: ApplicationJson, lower))
+    }
+    None
+}
+
+fn append_media(mut r: Response, media: MediaLine) -> Result[(), ResponseError] {
+    if let Some(ready) = r.ready {
+        if ready.block.singles & http_connection_fields.CONTENT_TYPE != 0 {
+            r.invalid = true
+            return Error(HeaderInvalid)
+        }
+    }
+    if option.is_none(r.media) && list.is_empty(r.fields.lines) {
+        r.media = Some(media)
+        r.fields.singles |= http_connection_fields.CONTENT_TYPE
+        return Ok(())
+    }
+    let line = content_type_line(media)
+    room_for(mut r, http_connection_fields.CONTENT_TYPE)?
+    let start = list.len(r.fields.lines) + 14
+    list.append(mut r.fields.lines, string.as_bytes(line))
+    if r.fields.media.end == 0 && option.is_none(r.media) {
+        r.fields.media = http1.Span(start, end: list.len(r.fields.lines) - 2)
+    }
+    r.fields.count += 1
+    r.fields.singles |= http_connection_fields.CONTENT_TYPE
+    Ok(())
 }
