@@ -197,9 +197,9 @@ The build passes `--no-remote-cache`: it reuses the disk caches but never waits
 for a [remote cache](cli.md#remote-cache) before the program starts.
 The native profiler accepts capture options (`--out`, `--tasks`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
-`host.prof.stack_bytes` and `host.prof.mem_rate`). It refuses `--grant`
-and `--record` as unknown options, and refuses other `--set` keys
-such as `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns`
+`host.prof.stack_bytes`, `host.prof.mem_rate`, `host.prof.recorder_bytes` and
+`host.prof.snapshot_after_ns`). The last two belong to a [rolling capture](#rolling-capture).
+It refuses `--grant` and `--record` as unknown options, and any other `--set` key
 (exit 2 with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.
 
@@ -274,8 +274,8 @@ and event mappings, including their metadata pages, available memory and
 the estimated perf locked-memory allowance. Attach reserves room for new
 threads up to the descriptor limit. If a larger mapping cannot be funded,
 the profiler tries smaller rings down to 64 pages before sampling, keeping
-the same stacks, frequency and event selection. Rolling captures use their
-own recorder budget.
+the same stacks, frequency and event selection. Rolling captures size their
+rings the same way.
 
 A burst can fill a small ring during the first millisecond on a CPU. Linux
 wakes the profiler when any ring reaches its quarter-full watermark. The
@@ -502,37 +502,45 @@ samples than its CPU time suggests, or none.
 
 ### Rolling capture
 
-Rolling capture requires a program linked with the task-profiling runtime.
-`hirsel prof run` cannot start a rolling capture and refuses
-`--set host.prof.recorder_bytes=...`, with or without `--tasks`. The recorder
-keeps recent task and join history so an operator can save it while the
-program keeps running.
+A rolling capture keeps recent CPU stacks in a bounded window and saves that window once a
+second while the program runs. Start one on x86-64 Linux with `prof run` or `prof exec`:
 
-`host.prof.recorder_bytes` selects rolling capture and caps
-all of its memory at that many bytes, at least 1048576. The cap covers
-producer buffers, retained history, bookkeeping and snapshot working space.
-Rolling capture refuses `--mem`, `--pmu`, `--kernel` and `prof attach`. The recorder settings come from `--set` only.
+```sh
+hirsel prof run PACKAGE --tasks --set host.prof.recorder_bytes=67108864 \
+    --set host.prof.cpu_hz=199 --out FILE.hprof
+hirsel prof exec ./APP --tasks --debug APP.debug --set host.prof.recorder_bytes=67108864 \
+    --set host.prof.cpu_hz=199 --out FILE.hprof
+```
 
-Add `--set host.prof.cpu_hz=HZ` to retain CPU stacks. Without this explicit
-option rolling capture does no sampling. Only a sampled Linux run accepts
-`host.prof.stack_bytes`. Sampling reserves half the recorder budget for CPU
-evidence. The other half must still cover the minimum task recorder.
-Linux also needs space for 70 pages per online CPU inside the CPU share.
-An insufficient budget fails before launch. For example, on a 32-CPU Linux
-host with 4 KiB pages, use `--set host.prof.recorder_bytes=67108864`
-with `--set host.prof.cpu_hz=199`.
+`host.prof.recorder_bytes` selects rolling capture and must be at least 1048576. It needs
+`--tasks`, so `prof exec` needs a program built with `--runtime @prof-tasks`. Rolling capture
+refuses `--mem`, `--pmu`, `--kernel`, `--count`, `--delay`, `--duration` and `prof attach`.
+`--debug` names functions as in any other capture, so a stripped program keeps its names.
 
-`host.prof.snapshot_after_ns` saves one snapshot for each request observed
-open for that many nanoseconds, before the request finishes.
-`hirsel prof snapshot FILE.hprof` saves one manually. `FILE.hprof` is the
-running capture's `--out` path. Each snapshot is a separate, finished
-profile named `FILE.hprof.<n>.hprof`, numbered from 1, and the command prints its
-path on stdout. A snapshot that overlaps another is refused or coalesced, and
-a failed snapshot reports an error. The final retained window goes to
-`FILE.hprof` when the program exits.
+Without `--set host.prof.cpu_hz=HZ` a rolling capture takes no CPU samples, and it refuses
+`host.prof.stack_bytes`. With it, half of the recorder's bytes hold the CPU window, so the
+setting must be at least 2097151. The window holds the `cpu-clock` samples and
+the thread and mapping records that they need. When it is full, new samples replace the
+oldest. A program with too many threads and mappings for it ends the capture with
+`host.prof.recorder_bytes cannot hold the program's thread and map records`.
 
-Read snapshots with the usual queries. After each rolling profile, a
-second stderr line gives `snapshot_trigger`, `snapshot_ns`,
+The setting does not bound the kernel's sampling rings or the task recording. The recording is
+the [same 100 MiB file](#rolling-evidence) as in any other `--tasks` capture.
+
+The first save is `FILE.hprof.1`, the next `FILE.hprof.2` and so on. `--snapshot-ms` changes the
+interval, and SIGUSR1 to the profiler saves one at once. These hold the CPU window and
+the [producer events](#producer-events-and-slow-event-alarms), with
+`runtime_trace_complete=0` because the task recording is read only after the program ends.
+`FILE.hprof` is written then, with the last CPU window and the whole task recording.
+`hirsel prof snapshot FILE.hprof.1` prints one save as JSON, and the usual queries read each file.
+`prof top` withholds its ranking once samples were replaced, because the window cannot rank
+functions for the whole run. `prof export --format folded` gives the window's stacks.
+
+`host.prof.snapshot_after_ns` is accepted with `host.prof.recorder_bytes` and kept in the
+profile, but it saves nothing: the task runtime does not watch open requests. The profiler
+says so on stderr when the program ends.
+
+After each rolling profile, a line on stderr gives `snapshot_trigger`, `snapshot_ns`,
 `trigger_request`, `retained_first_ns`, `retained_last_ns`, the attempted
 runtime events and their disjoint fates (`runtime_events_retained`,
 `runtime_events_evicted`, `runtime_events_dropped`,
@@ -1888,67 +1896,39 @@ no tape event.
 
 ### Rolling evidence
 
-Rolling capture stores task and join payloads in fixed per-writer rings.
-The byte budget pays for those slots, worker identities, request watches,
-gap summaries, a writer census, the recorder thread stack and a separate
-serialized cut. A writer that cannot take its slot immediately records a
-drop. The reader copies only complete events under exclusive access to one
-slot at a time. It releases all slots before writing the cut. The offline
-profiler converts the finished stream into a `.hprof` archive outside the target process.
-Memory collection stays disabled.
+A rolling capture records tasks as any other `--tasks` capture does, in the file described
+below. The profiler reads that file after the program ends, so only the final profile has tasks.
 
-With sampling, each cut includes only CPU samples through `snapshot_ns`.
-The observer resolves stacks into the same thread, mapping, callsite and
-`cpu_sample` tables as a full run. Use `prof top`, `prof callers` and
-`prof annotate` on the saved file after the target exits.
+With sampling, each save includes only CPU samples through `snapshot_ns`.
+The profiler resolves stacks into the same thread, mapping, callsite and
+`cpu_sample` tables as a full run.
 
-Linux arms per-CPU user `cpu-clock` events at exec. The allocation includes
-the perf mappings, copy buffer, live and pinned histories, mapping and
-thread records and sort index. Samples wrap independently of lifetime records. Import
-replays the retained records by timestamp. One perf ring per CPU carries
+Linux arms per-CPU user `cpu-clock` events at exec. Samples wrap independently of the thread and
+mapping records, which are never replaced. One perf ring per CPU carries
 samples, mappings and thread records, so a loss the kernel reports counts in
-`samples_lost`, as in `prof run`. Exhausting lifetime storage stops CPU recording
-and leaves partial evidence. A failed perf open leaves runtime capture
-active with the host diagnostic in `fallback_reason`.
-
-On macOS the recorder samples running threads of its own process with
-Mach. Its fixed slots hold up to 256 PCs each, with separate space for the
-serialized cut. The main executable remains mapped for the process
-lifetime. Frames outside that image stay unresolved. Thread intervals begin
-at the first retained observation and end at the cut. Unrepresentable
-thread IDs are omitted. No attach grant is required.
+`samples_lost`, as in `prof run`.
 
 `cpu_status` is `disabled`, `unavailable`, `empty`, `sampled` or `partial`.
 For a requested sampler, `cpu_requested_hz` and `cpu_recorder_bytes` record
 the requested frequency and reserved bytes. `cpu_pin_ns` records when the
-observer froze the CPU evidence. `cpu_first_ns` and `cpu_last_ns` bound
+profiler froze the CPU evidence. `cpu_first_ns` and `cpu_last_ns` bound
 retained samples when present. `cpu_samples_evicted` counts overwritten
 samples through the pin and `cpu_evicted_through_ns` bounds their latest
-timestamp. `cpu_samples_dropped` counts reported perf losses or failed
-Mach probes. `stacks_truncated` counts truncated retained stacks.
+timestamp. `cpu_samples_dropped` counts reported perf losses.
+`stacks_truncated` counts truncated retained stacks.
 Neither an empty interval nor a gap establishes a wait.
 
-A manual, threshold or exit cut records its trigger time. A threshold cut
-keeps the ID and begin time of the request that was open at the trigger,
-even when the ring no longer holds the begin. A request can end before
-its worker is observed. The recorder tracks one breach per observed begin.
-`trigger_tracking_gaps` counts begins it could not watch.
+`snapshot_trigger` is `periodic`, `manual` or `incident` for a save and `exit` for the final
+profile. A program that a signal killed leaves the final profile with `runtime_trace_complete=0`.
 
-`worker_coverage` reports active and retired writers as of the census.
-`observed_ns` timestamps the sample of each writer. Event bounds are
-null for empty rings. Different workers can be observed at different
-times. Neither the bounds nor a complete file imply continuous coverage.
-Retiring a writer preserves its ring until another registration needs the
-slot. Sequence −1 pools older writers and excess registrations with lost
-detail. `runtime_workers_pooled` counts them. Gap bounds are conservative
-extrema over each cause and category and survive reuse of the ring.
+Sequence −1 pools the writers that got no row of their own, and `runtime_workers_pooled` counts
+them. Gap bounds are conservative extrema over each cause and category.
 With all writers observed, `runtime_events_attempted` equals retained plus
-evicted plus dropped plus omitted. A missing footer leaves attempts unknown. `runtime_events_lost` sums dropped and omitted. Unit totals remain
-cumulative since capture start. No window delta is inferred without a baseline.
+evicted plus dropped plus omitted. A missing footer leaves attempts unknown. `runtime_events_lost`
+sums dropped and omitted. Unit totals remain cumulative since capture start.
 
 The task recording is one file of fixed places, all values little-endian. A launched
-program finds it through `HIRSEL_PROFILE`. A rolling snapshot already has its complete
-segments, so it omits the writer tails.
+program, including one in a rolling capture, finds it through `HIRSEL_PROFILE`.
 
 | Part | Place | Content |
 | --- | --- | --- |
@@ -1957,8 +1937,8 @@ segments, so it omits the writer tails.
 | Workers | 6,736 | 1,024 of 224 bytes: queue rows tried, thread ID, worker totals. One more counts the queue rows of all further workers and, 16 bytes in, those workers |
 | Tasks | 236,336 | Rows of 352 bytes, then one more with the totals of the replaced tasks |
 | Queues | after the tasks | Blocks of 8,192 bytes: open, rows, queue, number of the first row, then rows of 32 bytes |
-| Writer tails | after the queues, launched recordings only | 256 slots of 4,096 bytes. Each holds the latest attempt time, a publication word and up to 4,080 bytes of events |
-| Events | after the tails or directly after the queues for rolling snapshots | Segments of 65,536 bytes holding the segment number, bytes used and records |
+| Writer tails | after the queues | 256 slots of 4,096 bytes. Each holds the latest attempt time, a publication word and up to 4,080 bytes of events |
+| Events | after the tails | Segments of 65,536 bytes holding the segment number, bytes used and records |
 
 An event record has a 28-byte header of timestamp (u64), thread ID (u32), kind and
 word count (u16 each), byte count (u32) and thread sequence (u64). The all-ones

@@ -79,7 +79,9 @@ pub type CaptureTarget =
     | Exec
     | Attach(pid: u64)
     | Replay
-    | Rolling(recorder: u64, cpu_budget: u64)
+    // `build` is the package that `prof run` builds first. `after` is the request age the
+    // operator asked to see, or 0.
+    | Rolling(recorder: u64, cpu_budget: u64, after: u64, build: Option[Build])
 
 pub type CpuSettings {
     hz: u64,
@@ -107,7 +109,6 @@ pub type CaptureCommand {
     source_root: Bytes,
     run_debug: Bytes,
     output: Bytes,
-    outcome: Bytes,
     args: List[String],
     duration: u64,
     delay: u64,
@@ -117,7 +118,6 @@ pub type CaptureCommand {
     json: bool,
     runner: String,
     env: List[Bytes],
-    observation: Bytes,
     tasks: bool,
     meta: List[hprof_format.MetaEntry],
     counts: List[String],
@@ -136,7 +136,6 @@ fn capture(take target: CaptureTarget) -> CaptureCommand {
         source_root: [],
         run_debug: [],
         output: [],
-        outcome: [],
         args: [],
         duration: 0,
         delay: 0,
@@ -146,7 +145,6 @@ fn capture(take target: CaptureTarget) -> CaptureCommand {
         json: false,
         runner: "",
         env: [],
-        observation: [],
         tasks: false,
         meta: [],
         counts: [],
@@ -167,7 +165,19 @@ fn mode(t: CaptureTarget) -> u64 {
         Attach(..) => 2,
         Run(_) => 3,
         Replay => 5,
-        Rolling(..) => 6
+        Rolling(..) => if option.is_some(built(t)) {
+            3
+        } else {
+            1
+        },
+    }
+}
+
+fn built(t: CaptureTarget) -> Option[View[Build]] in t {
+    match t {
+        Run(b) => Some(b),
+        Rolling(build: Some(b), ..) => Some(b),
+        _ => None
     }
 }
 
@@ -195,9 +205,9 @@ pub fn admitted(command: Command, ceiling: String) -> Result[u64, String] {
     let CpuEnabled(cpu) = r.cpu else {
         return Ok(0)
     }
-    let op = match r.target {
-        Run(_) => "run",
-        Attach(..) => "attach",
+    let op = match mode(r.target) {
+        2 => "attach",
+        3 => "run",
         _ => "exec"
     }
     admit_rate(Request(op: op, replay: false, hz: cpu.hz, hz_set: cpu.hz_set), ceiling)
@@ -205,40 +215,6 @@ pub fn admitted(command: Command, ceiling: String) -> Result[u64, String] {
 
 fn number(s: String) -> Result[u64, String] {
     Ok(int.parse_uint(s, 10) ?=> |_| "invalid unsigned integer: \(s)")
-}
-
-fn field(x: std.json.Json, key: String) -> Result[View[std.json.Json], String] in x {
-    let Some(v) = std.json.field(x, key) else {
-        return Error("missing profiler job field \(key)")
-    }
-    Ok(v)
-}
-
-fn integer(x: std.json.Json, key: String) -> Result[u64, String] {
-    let Some(n) = std.json.as_u64(field(x, key)?) else {
-        return Error("invalid \(key)")
-    }
-    Ok(n)
-}
-
-fn path(x: std.json.Json) -> Result[Bytes, String] {
-    let Arr(xs) = field(x, "Unix")? else {
-        return Error("expected Unix path bytes")
-    }
-    let mut result: Bytes = []
-    for item in xs {
-        let Some(n) = std.json.as_u64(item) else {
-            return Error("invalid path byte")
-        }
-        if n == 0 || n > 255 {
-            return Error("invalid path byte")
-        }
-        list.push(mut result, int.truncate(n))
-    }
-    if list.is_empty(result) {
-        return Error("empty profiler path")
-    }
-    Ok(take result)
 }
 
 fn duration(secs: u64, nanos: u64) -> Result[u64, String] {
@@ -250,153 +226,6 @@ fn duration(secs: u64, nanos: u64) -> Result[u64, String] {
         return Error("capture duration must be positive")
     }
     Ok(ns)
-}
-
-fn job(root: std.json.Json) -> Result[Command, String] {
-    let Obj(ms) = root else {
-        return Error("expected profiler job")
-    }
-    if seq.len(ms) != 1 {
-        return Error("expected one profiler job")
-    }
-    let attach = option.is_some(std.json.field(root, "Attach"))
-    let body = field(
-        root,
-        if attach {
-            "Attach"
-        } else {
-            "Capture"
-        },
-    )?
-    let mut r = capture(Exec)
-    let mut cpu = default_cpu()
-    let sampling = field(body, "sampling")?
-    r.output = path(field(sampling, "out")?)?
-    cpu.hz = integer(sampling, "freq")?
-    cpu.hz_set = true
-    let Some(kernel) = std.json.as_bool(field(sampling, "kernel")?) else {
-        return Error("invalid kernel option")
-    }
-    cpu.kernel = kernel
-    match field(sampling, "stack_bytes")? {
-        Null => {},
-        _ => {
-            cpu.stack = integer(sampling, "stack_bytes")?
-        },
-    }
-    match field(sampling, "pmu")? {
-        Null => {},
-        Str(s) => {
-            cpu.event = clone(text.as_string(s))
-        },
-        _ => return Error("invalid PMU request"),
-    }
-    let helper = field(body, "prof_image")?
-    let _ = path(field(helper, "path")?)?
-    if attach {
-        r.target = Attach(pid: integer(body, "pid")?)
-        match field(body, "duration")? {
-            Null => {},
-            value => {
-                r.duration = duration(integer(value, "secs")?, integer(value, "nanos")?)?
-            },
-        }
-        match field(body, "debug")? {
-            Null => {},
-            debug => {
-                r.run_debug = path(debug)?
-            },
-        }
-    } else {
-        r.outcome = path(field(body, "outcome")?)?
-        let launch = field(body, "launch")?
-        let job_mode = field(body, "mode")?
-        if let Some(dest) = std.json.field(job_mode, "Replay") {
-            r.output = path(dest)?
-            r.target = Replay
-            cpu.hz = 0
-            cpu.event = "runtime"
-        } else if let Some(rolling) = std.json.field(job_mode, "Rolling") {
-            let recorder = integer(rolling, "recorder_bytes")?
-            let runtime = if cpu.hz == 0 {
-                recorder
-            } else {
-                recorder - recorder / 2
-            }
-            if runtime < 1048576
-                || recorder > 0x7fffffffffffffff
-                || kernel
-                || option.is_some(std.json.as_text(field(sampling, "pmu")?)) {
-                return Error("invalid rolling capture settings")
-            }
-            r.target = Rolling(recorder: recorder, cpu_budget: recorder - runtime)
-            cpu.event = "cpu-clock"
-            list.push(mut r.env, string.into_bytes("HIRSEL_OBSERVER_RECORDER_BYTES=\(runtime)"))
-            if let Some(delay) = std.json.as_u64(field(rolling, "snapshot_after_ns")?) {
-                if delay == 0 {
-                    return Error("invalid rolling threshold")
-                }
-                list.push(
-                    mut r.env,
-                    string.into_bytes("HIRSEL_OBSERVER_SNAPSHOT_AFTER_NS=\(delay)"),
-                )
-            }
-        } else if std.json.as_text(job_mode) != Some("Run") {
-            return Error("unknown capture mode")
-        }
-        match field(launch, "record")? {
-            Null => {},
-            record_path => {
-                if let Replay = r.target {
-                    return Error("cannot record a replay")
-                }
-                let mut setting = clone(b"HIRSEL_RECORD=")
-                list.append(mut setting, path(record_path)?)
-                list.push(mut r.env, take setting)
-            },
-        }
-        match field(launch, "observation")? {
-            Null => {},
-            o => {
-                r.observation = path(field(o, "path")?)?
-                let Some(tasks) = std.json.as_bool(field(o, "tasks")?) else {
-                    return Error("invalid tasks option")
-                }
-                r.tasks = tasks
-                // A rolling program writes its own exit cut. Any other writes into the
-                // memory the launcher makes for it.
-                if let Rolling(..) = r.target {
-                    let mut setting = clone(b"HIRSEL_PROFILE=")
-                    list.append(mut setting, r.observation)
-                    list.push(mut r.env, take setting)
-                    list.push(mut r.env, b"HIRSEL_PROFILE_TASKS=1")
-                } else if !tasks {
-                    return Error("an observation file needs runtime tasks")
-                }
-            },
-        }
-        if let Rolling(..) = r.target {
-            if !r.tasks {
-                return Error("rolling capture requires runtime tasks")
-            }
-        }
-        r.input = path(field(launch, "executable")?)?
-        let Arr(args) = field(launch, "arguments")? else {
-            return Error("invalid arguments")
-        }
-        for arg in args {
-            let Some(s) = std.json.as_text(arg) else {
-                return Error("invalid argument")
-            }
-            list.push(mut r.args, clone(s))
-        }
-    }
-    r.cpu = match r.target {
-        Replay => CpuDisabled,
-        Rolling(..) if cpu.hz == 0 => CpuDisabled,
-        _ => CpuEnabled(take cpu),
-    }
-    Ok(Capture(take r))
 }
 
 fn seconds(s: String) -> Result[u64, String] {
@@ -468,14 +297,8 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
         r.tasks = true
         return Ok(Capture(take r))
     }
-    if list.len(words) == 1 {
-        region heap {
-            let doc = std.json.parse(heap, words[0]) ?=> |_| "invalid profiler job JSON"
-            return job(doc)
-        }
-    }
     if list.len(words) < 2 {
-        return Error("the profiler takes one job from `hirsel prof`")
+        return Error("the profiler takes its request from `hirsel prof`")
     }
     let op = view words[0]
     if op == "rings" {
@@ -493,7 +316,10 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
     let mut drivers: List[String] = []
     let mut cpu = default_cpu()
     let mut no_cpu = false
+    let mut pmu_set = false
     let mut mem_rate = 0u64
+    let mut recorder: Option[u64] = None
+    let mut after = 0u64
     if op != "exec" {
         r.output = b"profile.hprof"
     }
@@ -627,6 +453,7 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
                 r.source_root = clone(string.as_bytes(value))
             } else if w == "--pmu" {
                 cpu.event = clone(value)
+                pmu_set = true
             } else if w == "--set" {
                 if string.starts_with(value, "prof.") {
                     benchmark_setting(mut r, value)?
@@ -639,6 +466,13 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
                     mem_rate = number(v)?
                     if mem_rate == 0 || mem_rate > 1099511627776 {
                         return Error("invalid host.prof.mem_rate")
+                    }
+                } else if let Some(v) = string.strip_prefix(value, "host.prof.recorder_bytes=") {
+                    recorder = Some(number(v)?)
+                } else if let Some(v) = string.strip_prefix(value, "host.prof.snapshot_after_ns=") {
+                    after = number(v)?
+                    if after == 0 {
+                        return Error("host.prof.snapshot_after_ns must be positive")
                     }
                 } else {
                     return Error("unsupported profiling setting \(value)")
@@ -668,6 +502,44 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
             list.push(mut r.env, string.into_bytes(take setting))
         }
     }
+    let mut cpu_budget = 0u64
+    if let Some(size) = recorder {
+        if op == "attach" {
+            return Error("prof attach cannot start a rolling capture")
+        }
+        if !r.tasks {
+            return Error("rolling capture requires --tasks")
+        }
+        if cpu.kernel
+            || pmu_set
+            || r.memory != MemDisabled
+            || !list.is_empty(r.counts)
+            || r.delay != 0
+            || r.duration != 0 {
+            return Error(
+                "rolling capture refuses --kernel, --pmu, --mem, --count, --delay and --duration",
+            )
+        }
+        // Only an explicit rate samples a rolling capture.
+        if !cpu.hz_set {
+            if cpu.stack != 8192 {
+                return Error("host.prof.stack_bytes requires host.prof.cpu_hz in a rolling capture")
+            }
+            no_cpu = true
+        } else {
+            cpu_budget = size / 2
+        }
+        if size - cpu_budget < 1048576 || size > 0x7fffffffffffffff {
+            return Error(
+                "host.prof.recorder_bytes must be at least 1048576, or 2097151 with host.prof.cpu_hz",
+            )
+        }
+        if r.snapshot == 0 {
+            r.snapshot = 1000000000
+        }
+    } else if after != 0 {
+        return Error("host.prof.snapshot_after_ns requires host.prof.recorder_bytes")
+    }
     if !string.is_empty(r.runner) && !no_cpu {
         return Error("--runner requires --no-cpu")
     }
@@ -679,13 +551,29 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
             return Error("CPU settings conflict with --no-cpu")
         }
     } else {
+        if option.is_some(recorder) {
+            cpu.event = "cpu-clock"
+        }
         r.cpu = CpuEnabled(take cpu)
     }
     if op == "run" {
         if r.tasks && r.memory != MemDisabled {
             return Error("--tasks and --mem need different runtimes; use one of them")
         }
-        r.target = Run(take build)
+        r.target = Run(clone(build))
+    }
+    if let Some(size) = recorder {
+        r
+            .target = Rolling(
+            recorder: size,
+            cpu_budget: cpu_budget,
+            after: after,
+            build: if op == "run" {
+                Some(take build)
+            } else {
+                None
+            },
+        )
     }
     if mem_rate != 0 {
         match r.memory {
@@ -1129,7 +1017,7 @@ fn offline(words: List[String]) -> Result[Command, String] {
 
 pub fn reports_quality(r: CaptureCommand) -> bool {
     match r.target {
-        Exec | Attach(..) => true,
+        Exec | Attach(..) | Rolling(..) => true,
         _ => false
     }
 }
@@ -1248,7 +1136,7 @@ pub fn plan_at(command: Command, ceiling: Option[String]) -> Result[Bytes, Strin
         slot(mut b, first)?
         slot(mut b, second)?
         slot(mut b, output)?
-        list.append(mut b, b"\0\0\0\0")
+        list.append(mut b, b"\0\0")
         return Ok(take b)
     }
     let mode = mode(r.target)
@@ -1314,6 +1202,13 @@ pub fn plan_at(command: Command, ceiling: Option[String]) -> Result[Bytes, Strin
                 0u64
             }
         )
+        | (
+            if let Rolling(..) = r.target {
+                64u64
+            } else {
+                0u64
+            }
+        )
     for n in [
         mode,
         pid,
@@ -1342,7 +1237,6 @@ pub fn plan_at(command: Command, ceiling: Option[String]) -> Result[Bytes, Strin
     }
     slot(mut b, r.source_root)?
     slot(mut b, r.output)?
-    slot(mut b, r.outcome)?
     for arg in r.args {
         slot(mut b, string.as_bytes(arg))?
     }
@@ -1350,8 +1244,7 @@ pub fn plan_at(command: Command, ceiling: Option[String]) -> Result[Bytes, Strin
         slot(mut b, string.as_bytes(r.runner))?
     }
     slot(mut b, r.run_debug)?
-    slot(mut b, r.observation)?
-    if let Run(build) = r.target {
+    if let Some(build) = built(r.target) {
         slot(mut b, build.store)?
         if r.tasks {
             list.append(mut b, b"--runtime\0@prof-tasks\0")

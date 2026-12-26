@@ -249,13 +249,161 @@ fn prof_watch(
     )
 }
 
+fn prof_field(data: Bytes, at: u64, size: u64) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. size {
+        n = n * 256 + int.widen(data[at + size - 1 - i])
+    }
+    n
+}
+
+// Removes the symbols and debug sections of an ELF64 program without moving the others. `strip`
+// and `objcopy` move what a Hirsel program maps, and it then dies as it starts.
+fn prof_strip(h: Host, path: String) -> Result[(), String] waits {
+    let mut data = get(h, path)?
+    let table = prof_field(data, 40, 8)
+    let names = prof_field(data, table + prof_field(data, 62, 2) * 64 + 24, 8)
+    for i in 0u64 .. prof_field(data, 60, 2) {
+        let row = table + i * 64
+        let name = list.slice(data, names + prof_field(data, row, 4), list.len(data))
+        if list.starts_with(name, b".symtab\0")
+            || list.starts_with(name, b".strtab\0")
+            || list.starts_with(name, b".debug_") {
+            let at = prof_field(data, row + 24, 8)
+            for j in at .. at + prof_field(data, row + 32, 8) {
+                data[j] = 0
+            }
+            for j in row .. row + 64 {
+                data[j] = 0
+            }
+        }
+    }
+    put(h, path, data)
+}
+
 fn prof_live(
     h: Host,
     tool: String,
     work: String,
-    prof: String,
+    cli: String,
     image: String,
 ) -> Result[(), String] waits {
+    let prof = "\(option.unwrap(std.path.parent(cli)))/toolchain/libexec/hirsel/prof"
+    prof_stops(h, tool, work, prof, image)?
+    run(h, ".", ["cp", "-R", "tools/prof/tests/rolling", "\(work)/rolling"])?
+    run(
+        h,
+        work,
+        [
+            clone(cli),
+            "build",
+            "rolling",
+            "--frozen",
+            "--release",
+            "--prof-markers",
+            "--runtime",
+            "@prof-tasks",
+            "--grant",
+            "Tasks",
+            "--grant",
+            "Clock",
+            "--grant",
+            "Stdout",
+            "-o",
+            "rolled",
+        ],
+    )?
+    // Away from the build's own debug bundle, only `--debug` can name a function.
+    run(h, work, ["sh", "-c", "mv .build-id/*/*.debug rolled.debug && rm -r .build-id"])?
+    prof_strip(h, "\(work)/rolled")?
+    let names = ["local/profile_rolling@1/main/churn", "local/profile_rolling@1/main/settle"]
+    // The program itself no longer names them.
+    run(
+        h,
+        work,
+        [clone(cli), "prof", "exec", "./rolled", "--tasks", "--pmu", "cpu-clock", "--out", "bare"],
+    )?
+    run(
+        h,
+        work,
+        [clone(cli), "prof", "export", "bare", "--format", "folded", "--out", "bare.folded"],
+    )?
+    let bare = get(h, "\(work)/bare.folded")?
+    verify(!list.is_empty(bare), "the stripped program was not sampled")?
+    for name in names {
+        require_match(h, bare, name, false)?
+    }
+    let command = prof_start(
+        h,
+        work,
+        [
+            clone(cli),
+            "prof",
+            "exec",
+            "./rolled",
+            "--tasks",
+            "--debug",
+            "rolled.debug",
+            "--set",
+            "host.prof.recorder_bytes=2097152",
+            "--set",
+            "host.prof.cpu_hz=997",
+            "--out",
+            "out",
+        ],
+    )?
+    let pulse = exchange(h, b"", 1, b"")?
+    verify(pulse.code == 0, "the rolling program did not start")?
+    // `hirsel` waits for the profiler, which starts the program.
+    let child = text(h, work, ["ps", "-o", "pid=,comm=", "--ppid", "\(command)"])?
+    let Some((pid, "prof")) = string.split_once(child, " ") else {
+        return Error("unexpected supervisor \(child)")
+    }
+    let supervisor = int.parse_uint(pid, 10) ?=> |_| "invalid supervisor \(pid)"
+    prof_watch(h, work, [clone(prof)], supervisor, "out", true, false)?
+    let summary = capture(h, work, [clone(image), "query", "summary", "out"], b"")?
+    for pattern in [
+        "\"capture_mode\":\"rolling\"",
+        "\"symbol_tier\":\"full_dwarf\"",
+        "\"cpu_samples_evicted\":[1-9]",
+        "\"samples_total\":[1-9]",
+    ] {
+        require_match(h, summary, pattern, true)?
+    }
+    for kind in ["folded", "pprof"] {
+        let reference = capture(h, work, [clone(image), "export-\(kind)", "out"], b"")?
+        let cmd: List[
+            String,
+        ] = [clone(prof), "export", "out", "--format", clone(kind), "--out", clone(kind)]
+        run(h, work, cmd)?
+        verify(
+            !list.is_empty(reference)
+                && get(h, "\(work)/\(kind)")? == reference, "\(kind) export mismatch",
+        )?
+        verify(
+            invoke(h, work, cmd, b"")?.code != 0
+                && get(h, "\(work)/\(kind)")? == reference, "replaced existing \(kind) export",
+        )?
+    }
+    let folded = get(h, "\(work)/folded")?
+    for name in names {
+        require_match(h, folded, "\(name) [1-9][0-9]*$", true)?
+    }
+    let mut damaged = get(h, "\(work)/out")?
+    list.push(mut damaged, 120)
+    put(h, "\(work)/damaged", damaged)?
+    verify(
+        invoke(
+            h,
+            work,
+            [clone(prof), "export", "damaged", "--format", "pprof", "--out", "bad"],
+            b"",
+        )?
+            .code
+            != 0,
+        "accepted damaged profile",
+    )?
+    run(h, work, ["test", "!", "-e", "bad"])?
     let dump = text(h, ".", ["readelf", "--debug-dump=info", clone(image)])?
     let mut found = false
     let mut entry = string.new()
@@ -287,59 +435,7 @@ fn prof_live(
             "",
         ],
     )?
-    verify(root == "Root", "empty stack supplied a caller")?
-    prof_stops(h, tool, work, prof, image)?
-    prof_app(h, tool, work, "observer")?
-    let job =
-        #|{"Capture":{"launch":{"executable":{"Unix":[97,112,112]},"arguments":[],"record":null,
-        #|"observation":{"path":{"Unix":[111,98,115]},"tasks":true,"mem":null,
-        #|"memory":{"rss_ms":10,"near_misses":20,"threshold":80,"mem_entries":65536,"mem_rate":524288}},
-        #|"sources":{"explicit":null,"workspace":{},"foreign":null}},
-        #|"mode":{"Rolling":{"recorder_bytes":2097152,"snapshot_after_ns":null}},
-        #|"sampling":{"out":{"Unix":[111,117,116]},"freq":997,"pmu":null,"stack_bytes":null,"kernel":false},
-        #|"prof_image":{"path":{"Unix":[105,109,97,103,101]},"fd":null},"outcome":{"Unix":[114,101,115,117,108,116]}}}
-    let supervisor = prof_start(h, work, [clone(prof), job])?
-    prof_watch(h, work, [clone(prof)], supervisor, "out", true, false)?
-    let outcome = text(h, work, ["cat", "result"])?
-    verify(outcome == "{\"Exited\":0}", "rolling capture failed: \(outcome)")?
-    let summary = capture(h, work, [clone(image), "query", "summary", "out"], b"")?
-    for pattern in [
-        "\"capture_mode\":\"rolling\"",
-        "\"cpu_samples_evicted\":[1-9]",
-        "\"samples_total\":[1-9]",
-    ] {
-        require_match(h, summary, pattern, true)?
-    }
-    for kind in ["folded", "pprof"] {
-        let reference = capture(h, work, [clone(image), "export-\(kind)", "out"], b"")?
-        let cmd: List[
-            String,
-        ] = [clone(prof), "export", "out", "--format", clone(kind), "--out", clone(kind)]
-        run(h, work, cmd)?
-        verify(
-            !list.is_empty(reference)
-                && get(h, "\(work)/\(kind)")? == reference, "\(kind) export mismatch",
-        )?
-        verify(
-            invoke(h, work, cmd, b"")?.code != 0
-                && get(h, "\(work)/\(kind)")? == reference, "replaced existing \(kind) export",
-        )?
-    }
-    let mut damaged = get(h, "\(work)/out")?
-    list.push(mut damaged, 120)
-    put(h, "\(work)/damaged", damaged)?
-    verify(
-        invoke(
-            h,
-            work,
-            [clone(prof), "export", "damaged", "--format", "pprof", "--out", "bad"],
-            b"",
-        )?
-            .code
-            != 0,
-        "accepted damaged profile",
-    )?
-    run(h, work, ["test", "!", "-e", "bad"])
+    verify(root == "Root", "empty stack supplied a caller")
 }
 
 fn prof_sequence(

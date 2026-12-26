@@ -27,7 +27,7 @@ mkdir -p target/prof-image-src
 cp core/hosts/prof_image/*.{hirsel,lock,hdata} target/prof-image-src/
 "$HIRSEL" build target/prof-image-src --frozen -o target/prof-image
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" live \
-    target/release-prof/toolchain/libexec/hirsel/prof target/prof-image
+    target/release-prof/hirsel target/prof-image
 ```
 
 Run the [native toolchain gate](../tests/prof-gate/README.md) with the staged CLI to verify attach, capture, readers and exports.
@@ -146,10 +146,10 @@ publishes `OUT.1`, `OUT.2`, etc. during collection. On exit it writes
 `prof snapshot OUT.1 --out snapshot.json`. Perf drains continue while each cut is encoded. The
 period is a minimum scheduling interval. Keep space for each numbered file.
 
-Rolling jobs publish their retained CPU window and producer events every
-second. In-flight windows have `rolling_window=1` and
-`runtime_trace_complete=0`. The final rolling file includes the checked
-HIRSOBS8 exit cut and requires complete runtime coverage.
+A [rolling capture](../../docs/spec/profiling.md#rolling-capture) publishes its CPU window and
+producer events every second. Those files have `rolling_window=1` and
+`runtime_trace_complete=0`. The final file adds the task recording, which the launcher makes
+as for any other `--tasks` capture.
 
 Linux `self-check` measures live process clocks and max RSS without perf.
 Darwin `exec APP --mem --out FILE` records native allocations only, with the
@@ -278,14 +278,10 @@ the whole interval. `stage_usage` sums the split by stage. `task_waits` gives th
 same causes for all tasks with their percentiles. An unavailable total is null,
 never zero.
 
-The Capture job's `launch.observation` supplies `HIRSEL_PROFILE` and
-`HIRSEL_PROFILE_TASKS=1`. The launcher stages the completed file as
-`observations`. Only the opt-in producer should emit records. The reader
-does not synthesize counters for an ordinary run or an absent producer.
-Use a fresh path. The program records into the launcher's memory, and the launcher
-copies the used parts to that path, created exclusively with mode 0600. The file has the
-full 100 MiB size, with holes where nothing was recorded. The complete
-`Capture` job is in [the source test](../../runtime/tests/driver/prof_reports.hirsel).
+With `--tasks` the launcher sets `HIRSEL_PROFILE` and `HIRSEL_PROFILE_TASKS=1` for the program,
+which records into 100 MiB of the launcher's memory. The launcher stages the used parts as
+`observations`. The reader does not synthesize counters for an ordinary run or an absent
+producer. See [the source test](../../runtime/tests/driver/prof_reports.hirsel).
 
 `prof units --json` exposes `task_costs` by runtime task ID. Kinds 1–5
 record task creation, state, dispatch and wake edges. Kind 27 carries

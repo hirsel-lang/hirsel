@@ -924,13 +924,13 @@ The native host binds this `u64` at startup. Default: 524288. Sampled memory tak
 
 ## `host.prof.recorder_bytes`
 
-The native host binds this `u64` at startup. Default: 0. A rolling capture holds producer buffers, retained history, bookkeeping and snapshot working space within this many bytes. Setting it selects rolling capture.
+The native host binds this `u64` at startup. Default: 0. Setting it on `prof run` or `prof exec` with `--tasks` selects a [rolling capture](spec/profiling.md#rolling-capture). At least 1048576, or 2097151 with [`host.prof.cpu_hz`](#host-prof-cpu-hz), whose window of recent CPU samples takes half. The kernel's sampling rings and the task recording are outside this bound.
 
 <a id="host-prof-snapshot-after-ns"></a>
 
 ## `host.prof.snapshot_after_ns`
 
-The native host binds this `u64` at startup. Default: 0. A rolling capture saves one snapshot for each request observed open this many nanoseconds.
+The native host binds this `u64` at startup. Default: 0. A rolling capture accepts it and keeps it in the profile, but saves no snapshot for it, because the task runtime does not watch open requests. It requires [`host.prof.recorder_bytes`](#host-prof-recorder-bytes).
 
 <a id="host-embed-client-bytes"></a>
 

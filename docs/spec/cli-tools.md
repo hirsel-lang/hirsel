@@ -1803,16 +1803,16 @@ hirsel prof export <FILE.hprof> --format pprof|folded [--mem] --out <PATH>
 `prof run` builds the package (accepting `--release`, `--entry DEFINITION`,
 `--approve DIGEST` and `--package-store DIR`), applies capture options (`--out`, `--tasks`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
-`host.prof.stack_bytes` and `host.prof.mem_rate`), and forwards arguments after
+`host.prof.stack_bytes`, `host.prof.mem_rate`, `host.prof.recorder_bytes` and
+`host.prof.snapshot_after_ns`), and forwards arguments after
 `--` to the program. Grants come from the package manifest. The native profiler
-refuses `--grant` and `--record` as unknown options,
-and refuses other `--set` keys such as
-`host.prof.recorder_bytes` and `host.prof.snapshot_after_ns` (exit 2 with
+refuses `--grant` and `--record` as unknown options, and any other `--set` key (exit 2 with
 `unsupported profiling setting KEY=VALUE`). `prof replay` profiles one
 [sealed replay](profiling.md#tape-replay) of a recorded run and captures its tasks.
 `prof run --tasks` captures the tasks of a live run on x86-64 Linux; see
-[task observations](profiling.md#task-host-stack-and-io-observations). `prof run`
-cannot start a [rolling capture](profiling.md#rolling-capture).
+[task observations](profiling.md#task-host-stack-and-io-observations). With
+`--set host.prof.recorder_bytes=N` as well, `prof run` and `prof exec` make a
+[rolling capture](profiling.md#rolling-capture).
 For [the offline timeline](profiling.md#offline-timeline), `prof timeline`
 emits the plain version-3 timeline JSON object, `--json` wraps that object in an
 `{"exit_class":"ok","result":...}` envelope, and `prof view` embeds the plain
