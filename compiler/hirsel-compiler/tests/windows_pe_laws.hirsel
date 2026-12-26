@@ -379,6 +379,35 @@ fn check_windows_program_module(
     Ok((take m, take c))
 }
 
+// Check the names each slot actually resolves through both PE thunk tables.
+fn win_pe_check_imports(idata: Bytes, base: u64, desc: u64, dll: String, names: List[String]) {
+    let name = u32(idata, desc + 12) - base
+    let dll_name = string.as_bytes(dll)
+    assert(list.slice(idata, name, name + list.len(dll_name)) == dll_name)
+    assert(idata[name + list.len(dll_name)] == 0)
+    let lookup = u32(idata, desc) - base
+    let address = u32(idata, desc + 16) - base
+    for i in 0u64 .. list.len(names) {
+        let thunk = list.word_le::[u64](idata, lookup + i * 8)
+        assert(thunk == list.word_le::[u64](idata, address + i * 8))
+        let start = thunk - base + 2
+        let expected = string.as_bytes(names[i])
+        let end = start + list.len(expected)
+        assert(list.slice(idata, start, end) == expected)
+        assert(idata[end] == 0)
+        if i > 0 {
+            let previous = string.as_bytes(names[i - 1])
+            let mut j = 0u64
+            while j < list.len(previous) && j < list.len(expected) && previous[j] == expected[j] {
+                j = j + 1
+            }
+            assert(j < list.len(expected) && (j == list.len(previous) || previous[j] < expected[j]))
+        }
+    }
+    assert(list.word_le::[u64](idata, lookup + list.len(names) * 8) == 0)
+    assert(list.word_le::[u64](idata, address + list.len(names) * 8) == 0)
+}
+
 @test
 fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe() -> Result[
     (),
@@ -486,7 +515,7 @@ fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe
     let k_count = list.len(k_imports)
     let b_count = list.len(b_imports)
     let w_count = list.len(w_imports)
-    assert(k_count == 29)
+    assert(k_count == 33)
     assert(b_count == 1)
     assert(w_count == 20)
     assert(iat_size == (k_count + 1 + b_count + 1 + w_count + 1) * 8)
@@ -515,18 +544,13 @@ fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe
     assert(list.word_le::[u64](idata, iat_rel + (k_count + 1 + b_count) * 8) == 0)
     assert(list.word_le::[u64](idata, iat_rel + (k_count + 1 + b_count + 1 + w_count) * 8) == 0)
 
-    assert(option.is_some(win_pe_find_bytes(idata, b"kernel32.dll\0")))
-    assert(option.is_some(win_pe_find_bytes(idata, b"bcrypt.dll\0")))
-    assert(option.is_some(win_pe_find_bytes(idata, b"ws2_32.dll\0")))
-    for imp in k_imports {
-        assert(option.is_some(win_pe_find_bytes(idata, string.as_bytes(imp))))
+    win_pe_check_imports(idata, idata_rva, 0, "kernel32.dll", k_imports)
+    win_pe_check_imports(idata, idata_rva, 20, "bcrypt.dll", b_imports)
+    win_pe_check_imports(idata, idata_rva, 40, "ws2_32.dll", w_imports)
+    for api in ["Sleep", "FlushFileBuffers", "LockFileEx", "UnlockFileEx", "SetFileAttributesA"] {
+        assert(list.contains(k_imports, api))
     }
-    for imp in b_imports {
-        assert(option.is_some(win_pe_find_bytes(idata, string.as_bytes(imp))))
-    }
-    for imp in w_imports {
-        assert(option.is_some(win_pe_find_bytes(idata, string.as_bytes(imp))))
-    }
+    assert(b_imports == ["BCryptGenRandom"])
 
     // Every RIP-relative `call [rip+disp32]` (ff 15) in `.text` lands on a valid
     // 8-byte aligned non-null IAT slot across all three DLLs, and every API is targeted.
@@ -556,6 +580,88 @@ fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe
     for slot in 0u64 .. w_count {
         assert(hit_slots[k_count + 1 + b_count + 1 + slot])
     }
+    Ok(())
+}
+
+@test
+fn windows_direct_deadline_and_confined_directory_operations() -> Result[(), String] {
+    let src =
+        #|pub fn main(clk: Clock, d: Dir) -> Result[(), Exit] waits {
+        #|    let at = host.mono_ns(clk) + 1000000
+        #|    let Ok(()) = host.wait_until(clk, at) else { return Error(Exit(status: 1)) }
+        #|    let Ok(_) = host.component(b"child") else { return Error(Exit(status: 2)) }
+        #|    let Error(Nul(1)) = host.component(b"a\0") else { return Error(Exit(status: 3)) }
+        #|    let mut name = string.with_capacity(64)
+        #|    let Ok(child) = host.mkdtemp(d, mut name) else { return Error(Exit(status: 4)) }
+        #|    let Ok(ro) = host.open_dir(host.read_only(d), name) else { return Error(Exit(status: 5)) }
+        #|    let Error(Denied) = host.mkdir(ro, "no") else { return Error(Exit(status: 6)) }
+        #|    let Ok(true) = host.dir_windows_backed(ro) else { return Error(Exit(status: 7)) }
+        #|    let mut file = string.with_capacity(64)
+        #|    let Ok(mut f) = host.mkstemp(child, mut file) else { return Error(Exit(status: 8)) }
+        #|    let Ok(true) = host.try_lock(mut f) else { return Error(Exit(status: 9)) }
+        #|    let Ok(()) = host.zero_at(mut f, 1, 2049) else { return Error(Exit(status: 10)) }
+        #|    let Ok(()) = host.sync(mut f) else { return Error(Exit(status: 11)) }
+        #|    let Ok(()) = host.unlock(mut f) else { return Error(Exit(status: 12)) }
+        #|    let Ok(()) = host.close(take f) else { return Error(Exit(status: 13)) }
+        #|    let Ok(take a) = host.create_private(child, "a") else { return Error(Exit(status: 14)) }
+        #|    let Ok(()) = host.close(take a) else { return Error(Exit(status: 15)) }
+        #|    let Ok(take b) = host.create_readonly(child, "b") else { return Error(Exit(status: 16)) }
+        #|    let Ok(()) = host.close(take b) else { return Error(Exit(status: 17)) }
+        #|    let Ok(()) = host.sync_dir(child) else { return Error(Exit(status: 18)) }
+        #|    let Ok(()) = host.sync_dir_at(d, name) else { return Error(Exit(status: 19)) }
+        #|    let Ok(()) = host.remove_tree(d, name) else { return Error(Exit(status: 20)) }
+        #|    Ok(())
+        #|}
+        #|
+    let clock = option.unwrap(native.grant("Clock"))
+    let dir = option.unwrap(native.grant("Dir=."))
+    win_pe_clock_dir_program(src, [take clock, take dir])
+}
+
+@test
+fn windows_scoped_clock_and_durable_descriptors() -> Result[(), String] {
+    let src =
+        #|pub fn main(clk: Clock, d: Dir, n: Net) -> Result[(), Exit] waits {
+        #|    let wake = host.mono_ns(clk) + 1000000
+        #|    host.sleep_until(clk, wake)
+        #|    if host.mono_ns(clk) < wake { return Error(Exit(status: 153)) }
+        #|    let Ok(()) = host.wait_until(clk, wake + 1000000) else { return Error(Exit(status: 154)) }
+        #|    if host.mono_ns(clk) < wake + 1000000 { return Error(Exit(status: 155)) }
+        #|    let Ok(mut f) = host.open(d, "scope", Durable) else { return Error(Exit(status: 1)) }
+        #|    let Ok(()) = host.write(mut f, b"abc") else { return Error(Exit(status: 2)) }
+        #|    let Ok(()) = host.write_at(mut f, 1, b"x") else { return Error(Exit(status: 3)) }
+        #|    let Ok(()) = host.zero_at(mut f, 0, 1) else { return Error(Exit(status: 4)) }
+        #|    let Ok(()) = host.sync(mut f) else { return Error(Exit(status: 5)) }
+        #|    let Ok(()) = host.close(take f) else { return Error(Exit(status: 6)) }
+        #|    let Ok(()) = host.mkdir(d, "sdir") else { return Error(Exit(status: 7)) }
+        #|    let Ok(()) = host.sync_dir_at(d, "sdir") else { return Error(Exit(status: 8)) }
+        #|    let Ok(()) = host.sync_dir(d) else { return Error(Exit(status: 9)) }
+        #|    let Ok(()) = host.remove_tree(d, "sdir") else { return Error(Exit(status: 10)) }
+        #|    Error(Exit(status: 55))
+        #|}
+        #|
+    let clock = option.unwrap(native.grant("Clock"))
+    let dir = option.unwrap(native.grant("Dir=."))
+    let net = option.unwrap(native.grant("Net=Listen 127.0.0.1/32 1-65535"))
+    win_pe_clock_dir_program(src, [take clock, take dir, take net])
+}
+
+fn win_pe_clock_dir_program(src: String, grants: List[native.Grant]) -> Result[(), String] {
+    let (m, c) = check_windows_program_module(src)?
+    let shell = standalone.windows_direct_shell()
+    let pin = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(standalone.windows_direct_shell_descriptor()),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut session = native.one_shot()
+    let image = standalone.compile_standalone(mut session, m, c, grants, shell, pin)
+        ?=> |f| "windows directory compile failed: \(standalone.fault_text(f))"
+    assert(standalone.pe32_plus_header_valid(image))
+    assert(u16(image, 0x86) == 5)
     Ok(())
 }
 
@@ -1130,6 +1236,11 @@ fn windows_net_grant_refused_without_matching_grant() -> Result[(), String] {
 fn windows_net_tcp_and_udp_compile_to_valid_pe_with_ws2_32_imports() -> Result[(), String] {
     let src =
         #|pub fn main(out: Stdout, clk: Clock, n: Net) -> Result[(), Exit] waits {
+        #|    let wake = host.mono_ns(clk) + 1000000
+        #|    host.sleep_until(clk, wake)
+        #|    if host.mono_ns(clk) < wake { return Error(Exit(status: 153)) }
+        #|    let Ok(()) = host.wait_until(clk, wake + 1000000) else { return Error(Exit(status: 154)) }
+        #|    if host.mono_ns(clk) < wake + 1000000 { return Error(Exit(status: 155)) }
         #|    let loop_ephem = Addr(ip: V4(127, 0, 0, 1), port: 0)
         #|    let opts = UdpOptions(
         #|        slots: 4,
