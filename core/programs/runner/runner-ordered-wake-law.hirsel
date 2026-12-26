@@ -70,7 +70,7 @@ fn wake_law_call(
     ))
     let mut posted = take item
     if let Requested(mut q) = posted {
-        if let Ordered(mut route) = q.origin {
+        if let Ordered(QueueRecipient(route: LocalQueueRoute(mut route), ..)) = q.origin {
             route.wake = Some(wire_port(channel.sender(s.to)))
         }
     }
@@ -379,9 +379,11 @@ fn inbox_law_shape(rig: W3cRig) -> (u64, u64, u64) {
     let Some(wire) = view rig.work.state.retained.ordered else {
         return (0u64, 0u64, 0u64)
     }
-    match view wire.answers {
-        Some(inbox) => (inbox.room, inbox.owed, list.len(inbox.retired)),
-        None => (0u64, 0u64, 0u64),
+    match view wire.transport {
+        LocalOrdered(
+            LocalOrderedState(answers: Some(inbox), ..),
+        ) => (inbox.room, inbox.owed, list.len(inbox.retired)),
+        _ => (0u64, 0u64, 0u64),
     }
 }
 
@@ -389,7 +391,7 @@ fn inbox_law_queued(rig: W3cRig) -> u64 {
     let Some(wire) = view rig.work.state.retained.ordered else {
         return 0u64
     }
-    let Some(inbox) = view wire.answers else {
+    let LocalOrdered(LocalOrderedState(answers: Some(inbox), ..)) = view wire.transport else {
         return 0u64
     }
     let mut queued = channel.depth(inbox.from)
@@ -715,11 +717,37 @@ fn ordered_revoked_claim_fences_issued_answers(
     Ok(())
 }
 
+fn ordered_fixture_owner(clock: Clock, random: Random) -> store.QueueOwner waits {
+    let mut db = window_law_db(clock, random)
+    let name = store.StreamKey(
+        caller: law_caller(1),
+        id: store.StreamId(t: store.keyed_time(db), n: 1),
+    )
+    let QueueReady(
+        take owner,
+        _,
+        _,
+    ) = result
+        .unwrap(store.resume_queue(
+        mut db,
+        name,
+        store.queue_binding([1u8; 16], [2u8; 16]),
+        1,
+        1,
+        None,
+        None,
+        true,
+    )) else {
+        fail("missing queue claim")
+    }
+    result.unwrap(store.close(take db))
+    take owner
+}
+
 // Hold the target ring at slot zero and time only the O(1) indexed release.
 // Preparing the rings and releasing the tail tag are outside the measurement.
-fn owner_release_steps(count: u64) -> (u64, bool) {
+fn owner_release_steps(owner: store.QueueOwner, count: u64) -> (u64, bool) {
     let mut port = queue_send_port(1u64)
-    let owner = store.queue_owner_placeholder()
     let mut first_tag = 0u64
     let mut last_tag = 0u64
     for p in 0u64 .. count {
@@ -766,9 +794,10 @@ fn owner_release_steps(count: u64) -> (u64, bool) {
 }
 
 @test
-fn owner_ring_swap_remove_constant_steps() -> Result[(), String] {
-    let (few, small_idle) = owner_release_steps(4u64)
-    let (many, large_idle) = owner_release_steps(256u64)
+fn owner_ring_swap_remove_constant_steps(clock: Clock, random: Random) -> Result[(), String] waits {
+    let owner = ordered_fixture_owner(clock, random)
+    let (few, small_idle) = owner_release_steps(owner, 4u64)
+    let (many, large_idle) = owner_release_steps(owner, 256u64)
     if !small_idle || !large_idle || few != many {
         return Error(
             "owner release at 4 and 256 rings: steps \(few), \(many), idle kept \(small_idle), \(large_idle)",
@@ -778,8 +807,11 @@ fn owner_ring_swap_remove_constant_steps() -> Result[(), String] {
 }
 
 @test
-fn ordered_local_positions_wrap_and_rehash() -> Result[(), String] {
-    let owner = store.queue_owner_placeholder()
+fn ordered_local_positions_wrap_and_rehash(
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    let owner = ordered_fixture_owner(clock, random)
     let mut port = queue_send_port(1u64)
     let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(40u64)
     for id in 0u64 .. 10u64 {
@@ -846,8 +878,11 @@ fn ordered_local_positions_wrap_and_rehash() -> Result[(), String] {
 }
 
 @test
-fn ordered_handles_survive_wrapped_out_of_order_releases() -> Result[(), String] {
-    let owner = store.queue_owner_placeholder()
+fn ordered_handles_survive_wrapped_out_of_order_releases(
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    let owner = ordered_fixture_owner(clock, random)
     let digest = store.request_digest(b"owner", b"position")
     let other = store.request_digest(b"owner", b"other")
     let mut port = queue_send_port(1u64)
@@ -884,7 +919,10 @@ fn ordered_handles_survive_wrapped_out_of_order_releases() -> Result[(), String]
     for k in 0u64 .. 64u64 {
         let i = (k * 17u64) % 64u64
         let id = 127u64 + 128u64 * i
-        assert(queue_port_get(port, id) == Some((100u64 + i, 0u64, i / 2u64)))
+        assert(
+            queue_port_get(port, id)
+                == Some((100u64 + i, store.queue_owner_epoch(owner), i / 2u64)),
+        )
         let CreditParts(
             owner: take credit,
             ..,
@@ -892,7 +930,7 @@ fn ordered_handles_survive_wrapped_out_of_order_releases() -> Result[(), String]
         let _ = queue_writer_sent(mut port, QueueRevoked(id, take credit))
         assert(!queue_port_contains(port, id))
     }
-    assert(queue_port_get(port, 0u64) == Some((99u64, 0u64, 0u64)))
+    assert(queue_port_get(port, 0u64) == Some((99u64, store.queue_owner_epoch(owner), 0u64)))
     let Error(
         1008u16,
     ) = queue_port_register_verified(mut port, 1u64, 1u64, owner, false, 0u64, Some(other)) else {
@@ -986,6 +1024,9 @@ fn ordered_release_ticket_membership(
     sink: Telemetry,
 ) -> Result[(), String] waits {
     let mut rig = w3c_rig(tasks, clock, random, sink)
+    let session = wake_law_session(mut rig, 1, 1)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32)
+    let (to, _answers): (Sender[QueueAnswer], Receiver[QueueAnswer]) = channel.new(8)
     for (
         group,
         frame,
@@ -999,19 +1040,20 @@ fn ordered_release_ticket_membership(
         let mut replies: List[GroupReply] = list.new()
         let mut rows: List[QueueDelivery] = list.new()
         for i in 0u64 .. count {
-            let row = QueueDelivery(
-                request: prof.word(first + i),
-                wake: None,
-                waker: NO_WAKER,
-                to: None,
-                position: CrossNumbered(group, i),
-                payload: queue_body(None, list.new()),
-                credit: None,
-                head: None,
-                cross: None,
-                watch: None,
-                fence: None,
-            )
+            let Ordered(
+                take recipient,
+            ) = queue_origin(
+                clone(session.owner),
+                true,
+                i,
+                credit_parts(release, 1, i, 40, 128, None),
+                channel.sender(to),
+            ) else {
+                return Error("missing local route")
+            }
+            let mut target = take recipient
+            target.request = prof.word(first + i)
+            let row = ordered_delivery(take target, list.new(), None)
             if group == 893043u64 || i == 4u64 {
                 if list.len(rows) != 0u64 {
                     list.push(mut replies, QueuedBatch(replace(mut rows, list.new())))
@@ -1037,10 +1079,12 @@ fn ordered_release_ticket_membership(
         assert(released.version == Some(group) && list.len(released.owed.queued) == count)
         for i in 0u64 .. count {
             let row = view released.owed.queued[i]
-            let CrossNumbered(g, n) = row.position else {
+            let LocalQueueDelivery(
+                LocalQueueReply(answer: QueueAnswer(position: Unnumbered(bound, n), ..), ..),
+            ) = view row.payload else {
                 return Error("wrong answer")
             }
-            assert(g == group && n == i)
+            assert(bound == session.owner && n == i)
             if prof.enabled() {
                 assert(prof.value(row.request) == first + i)
             }
@@ -1320,4 +1364,8 @@ fn owner_ring_randomized_churn_matches_reference_model(
     assert(index.live == index.idle_count)
     w3c_close(take rig)
     Ok(())
+}
+
+pub fn law_queue_publisher_budget() -> (u64, u64, u64, u64) {
+    (bytes[QueueDelivery], publisher_outcome_reserve(), publisher_read_room(), place_charge_free())
 }

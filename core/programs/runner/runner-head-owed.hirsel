@@ -394,54 +394,71 @@ fn queue_writer_handoff(
 
 type QueueDecision: send = AwaitQueueDecision | SettledThrough(u64) | RetireSend
 
-type QueueRecipient: send {
-    request: prof.Word,
+type LocalQueueTarget: send {
+    owner: store.QueueOwner,
     wake: Option[WirePort],
     waker: u64,
+    head: CreditPart,
+    writer: CreditPart,
+    to: Sender[QueueAnswer],
+    watch: Option[Latest[bool]],
+}
+
+type QueueRoute: send =
+    LocalQueueRoute(LocalQueueTarget)
+    | CrossQueueRoute(CrossQueueDeliveryMeta, Option[store.QueueOwner])
+
+type QueueRecipient: send {
+    request: prof.Word,
     refusal: Option[Refusal],
-    owner: store.QueueOwner,
+    route: QueueRoute,
     local: bool,
     decision: QueueDecision,
     session: Option[SessionWork],
     digest: Option[store.RequestDigest],
     position: u64,
     reply_max: u32,
-    head: Option[CreditPart],
-    writer: Option[CreditPart],
-    to: Option[Sender[QueueAnswer]],
-    cross: Option[CrossQueueDeliveryMeta],
+}
+
+fn recipient_owner(
+    recipient: QueueRecipient,
+) -> Option[View[store.QueueOwner]] in recipient noalloc {
+    match view recipient.route {
+        LocalQueueRoute(target) => Some(view target.owner),
+        CrossQueueRoute(_, Some(owner)) => Some(owner),
+        CrossQueueRoute(_, None) => None,
+    }
+}
+
+type LocalQueueReply: send {
+    wake: Option[WirePort],
+    waker: u64,
+    to: Sender[QueueAnswer],
+    size: u64,
+    answer: QueueAnswer,
     watch: Option[Latest[bool]],
 }
 
-type QueueBody: send = WorkerBytes(Bytes) | LocalBytes(u64, Receiver[Bytes])
-
-fn queue_body(cross: Option[CrossQueueDeliveryMeta], take raw: Bytes) -> QueueBody {
-    if option.is_some(cross) {
-        return WorkerBytes(take raw)
-    }
-    let size = list.len(raw)
-    LocalBytes(size, ready_reply(take raw))
+type CrossQueueReply: send {
+    position: QueueOutputPosition,
+    payload: Bytes,
+    meta: CrossQueueDeliveryMeta,
 }
 
-fn queue_body_bytes(body: QueueBody) -> u64 noalloc {
-    match body {
-        WorkerBytes(data) => list.len(data),
-        LocalBytes(size, _) => size,
-    }
-}
+type QueueDeliveryPayload: send =
+    LocalQueueDelivery(LocalQueueReply)
+    | CrossQueueDelivery(CrossQueueReply)
 
 type QueueDelivery: send {
     request: prof.Word,
-    wake: Option[WirePort],
-    waker: u64,
-    to: Option[Sender[QueueAnswer]],
-    position: QueueOutputPosition,
-    payload: QueueBody,
-    credit: Option[CreditPart],
-    head: Option[CreditPart],
-    cross: Option[CrossQueueDeliveryMeta],
-    watch: Option[Latest[bool]],
-    fence: Option[Latest[bool]],
+    payload: QueueDeliveryPayload,
+}
+
+fn queue_body_bytes(body: QueueDeliveryPayload) -> u64 noalloc {
+    match view body {
+        LocalQueueDelivery(row) => row.size,
+        CrossQueueDelivery(row) => list.len(row.payload),
+    }
 }
 
 fn queue_origin(
@@ -455,21 +472,22 @@ fn queue_origin(
     let reply_max = writer.reply_max
     Ordered(QueueRecipient(
         request: prof.word(NO_REQUEST),
-        wake: None,
-        waker: NO_WAKER,
         refusal: None,
-        owner: take owner,
+        route: LocalQueueRoute(LocalQueueTarget(
+            owner: take owner,
+            wake: None,
+            waker: NO_WAKER,
+            head: take head,
+            writer: take writer,
+            to: take to,
+            watch: None,
+        )),
         local,
         decision: AwaitQueueDecision,
         session: None,
         digest,
         position,
         reply_max,
-        head: Some(take head),
-        writer: Some(take writer),
-        to: Some(take to),
-        cross: None,
-        watch: None,
     ))
 }
 
@@ -499,40 +517,66 @@ fn ordered_delivery(
 ) -> QueueDelivery {
     let QueueRecipient(
         request,
-        wake: take wake,
-        waker,
-        owner: take owner,
+        route: take route,
         local,
         decision: take decision,
         position,
-        head: take head,
-        writer: take writer,
-        to: take to,
-        cross: take cross,
         ..,
     ) = take recipient
     let selected = match take issue {
         Some(take issued) => Numbered(take issued),
-        None => match take decision {
-            RetireSend => InvalidQueueSend,
-            SettledThrough(c) => AlreadySettled(take owner, position, c),
-            AwaitQueueDecision if local => Unnumbered(take owner, position),
-            AwaitQueueDecision => QueueStatus(take owner, position),
+        None => {
+            let owner = match view route {
+                LocalQueueRoute(target) => Some(clone(target.owner)),
+                CrossQueueRoute(_, held) => clone(held),
+            }
+            match take owner {
+                None => InvalidQueueSend,
+                Some(take claim) => match take decision {
+                    RetireSend => InvalidQueueSend,
+                    SettledThrough(c) => AlreadySettled(take claim, position, c),
+                    AwaitQueueDecision if local => Unnumbered(take claim, position),
+                    AwaitQueueDecision => QueueStatus(take claim, position),
+                },
+            }
         },
     }
-    QueueDelivery(
-        request,
-        wake: take wake,
-        waker,
-        to: take to,
-        position: take selected,
-        payload: queue_body(cross, take raw),
-        credit: take writer,
-        head: take head,
-        cross: take cross,
-        watch: None,
-        fence: None,
-    )
+    let payload: QueueDeliveryPayload = match take route {
+        CrossQueueRoute(
+            take meta,
+            _,
+        ) => CrossQueueDelivery(CrossQueueReply(
+            position: take selected,
+            payload: take raw,
+            meta: take meta,
+        )),
+        LocalQueueRoute(
+            LocalQueueTarget(
+                wake: take wake,
+                waker,
+                to: take to,
+                head: take head,
+                writer: take writer,
+                watch: take watch,
+                ..,
+            ),
+        ) => LocalQueueDelivery(LocalQueueReply(
+            wake: take wake,
+            waker,
+            to: take to,
+            size: list.len(raw),
+            answer: QueueAnswer(
+                position: take selected,
+                version: 0,
+                body: ready_reply(take raw),
+                credit: take writer,
+                head: Some(take head),
+                fence: None,
+            ),
+            watch: take watch,
+        )),
+    }
+    QueueDelivery(request, payload: take payload)
 }
 
 type ReplyCheck: send {
@@ -678,17 +722,10 @@ fn send_private_ordered(ports: HeadPorts, mut batch: DestinationReplies) {
 fn stage_queue_row(
     mut ports: HeadPorts,
     mut batches: List[DestinationReplies],
-    take row: QueueDelivery,
+    request: prof.Word,
+    take row: CrossQueueReply,
 ) {
-    let QueueDelivery(
-        request,
-        cross: Some(take meta),
-        position: take position,
-        payload: WorkerBytes(take data),
-        ..,
-    ) = take row else {
-        fail("runner: missing ordered destination")
-    }
+    let CrossQueueReply(position: take position, payload: take data, meta: take meta) = take row
     let i = reply_destination(mut ports, mut batches, meta.row_id)
     let size = list.len(data)
     if (list.len(batches[i].ordered) + 1u64) * bytes[CrossReplySpan]
@@ -760,6 +797,21 @@ fn finish_private_batch(ports: HeadPorts, take dest: DestinationReplies) -> Box[
     box.new(take plan)
 }
 
+fn partition_queue_row(
+    mut ports: HeadPorts,
+    mut batches: List[DestinationReplies],
+    mut local: List[QueueDelivery],
+    take row: QueueDelivery,
+) {
+    match take row {
+        QueueDelivery(
+            request,
+            payload: CrossQueueDelivery(take value),
+        ) => stage_queue_row(mut ports, mut batches, request, take value),
+        take other => list.push(mut local, take other),
+    }
+}
+
 fn prepare_head_group(mut ports: HeadPorts, mut group: List[GroupReply]) {
     if list.is_empty(group) {
         return
@@ -770,18 +822,16 @@ fn prepare_head_group(mut ports: HeadPorts, mut group: List[GroupReply]) {
             QueuedBatch(take rows) => {
                 let mut local: List[QueueDelivery] = list.new()
                 for take row in rows {
-                    if option.is_some(row.cross) {
-                        stage_queue_row(mut ports, mut batches, take row)
-                    } else {
-                        list.push(mut local, take row)
-                    }
+                    partition_queue_row(mut ports, mut batches, mut local, take row)
                 }
                 if !list.is_empty(local) {
                     list.push(mut group, QueuedBatch(take local))
                 }
             },
-            LocalReply(OrderedAnswer(take row)) if option.is_some(row.cross) => {
-                stage_queue_row(mut ports, mut batches, take row)
+            LocalReply(
+                OrderedAnswer(QueueDelivery(request, payload: CrossQueueDelivery(take row))),
+            ) => {
+                stage_queue_row(mut ports, mut batches, request, take row)
             },
             LocalReply(CallAnswer(owner, request, row: take value)) => {
                 let id = match map.get(ports.known, owner) {
@@ -811,11 +861,7 @@ fn prepare_head_group(mut ports: HeadPorts, mut group: List[GroupReply]) {
 fn prepare_owed(mut ports: HeadPorts, mut owed: Owed) {
     let mut batches: List[DestinationReplies] = list.new()
     for take row in replace(mut owed.queued, list.new()) {
-        if option.is_some(row.cross) {
-            stage_queue_row(mut ports, mut batches, take row)
-        } else {
-            list.push(mut owed.queued, take row)
-        }
+        partition_queue_row(mut ports, mut batches, mut owed.queued, take row)
     }
     if !list.is_empty(owed.spans) {
         let mut rows = replace(mut owed.outcomes, list.new())
@@ -894,8 +940,7 @@ fn confirm_route(
                 }
                 status
             },
-            InvalidQueueSend => OwnerLost,
-            CrossNumbered(..) => NotYetIssued,
+            InvalidQueueSend | CrossNumbered(..) => OwnerLost,
             _ => {
                 let mut active: Option[bool] = None
                 for cached in active_cache {
@@ -988,20 +1033,22 @@ fn confirm_head_replies(mut db: store.Db, mut ports: HeadPorts, mut owed: Owed) 
         }
     }
     for i in 0 .. list.len(owed.queued) {
-        let Numbered(issue) = view owed.queued[i].position else {
-            continue
-        }
-        match store.queue_issue_status(mut db, issue) {
-            Ok(Issued) => {
-                let (owner, position) = store.queue_issue_position(issue)
-                list.push(mut owed.progress, Seed(take owner, Some(position), None))
-                let watch = replace(mut owed.queued[i].watch, None)
-                owed.queued[i].fence = take watch
-            },
-            Ok(_) => {
-                owed.queued[i].watch = None
-            },
-            Error(_) => return false,
+        if let LocalQueueDelivery(mut row) = owed.queued[i].payload {
+            let Numbered(issue) = view row.answer.position else {
+                continue
+            }
+            match store.queue_issue_status(mut db, issue) {
+                Ok(Issued) => {
+                    let (owner, position) = store.queue_issue_position(issue)
+                    list.push(mut owed.progress, Seed(take owner, Some(position), None))
+                    let watch = replace(mut row.watch, None)
+                    row.answer.fence = take watch
+                },
+                Ok(_) => {
+                    row.watch = None
+                },
+                Error(_) => return false,
+            }
         }
     }
     true
@@ -1010,38 +1057,23 @@ fn confirm_head_replies(mut db: store.Db, mut ports: HeadPorts, mut owed: Owed) 
 fn queue_publish(mut queued: List[QueueDelivery], version: u64) {
     let mut wakes = SessionWakes(last: NO_WAKER, seen: None, ports: list.new())
     for take delivery in replace(mut queued, list.new()) {
-        let mut answer = take delivery
-        if prof.enabled() {
-            if let Some(mut part) = answer.credit {
-                part.request = answer.request
-            }
-        }
-        let QueueDelivery(
-            wake: take wake,
-            waker,
-            to: take to,
-            position: take position,
-            payload: take payload,
-            credit: take credit,
-            head: take head,
-            fence: take fence,
-            ..,
-        ) = take answer
-        if let (Some(take dest), Some(take c)) = (take to, take credit) {
-            let LocalBytes(_, take body) = take payload else {
-                fail("runner: unrouted queue reply")
-            }
-            let answer = QueueAnswer(
-                position: take position,
-                version,
-                body: take body,
-                credit: take c,
-                fence: take fence,
-                head: take head,
-            )
-            // try_send-drop-ok: a funded slot closes with its session
-            let _ = channel.try_send(dest, take answer)
-            note_session_wake(mut wakes, waker, take wake)
+        match take delivery {
+            QueueDelivery(
+                request,
+                payload: LocalQueueDelivery(
+                    LocalQueueReply(wake: take wake, waker, to: take dest, answer: take ready, ..),
+                ),
+            ) => {
+                let mut answer = take ready
+                answer.version = version
+                if prof.enabled() {
+                    answer.credit.request = request
+                }
+                // try_send-drop-ok: a funded slot closes with its session
+                let _ = channel.try_send(dest, take answer)
+                note_session_wake(mut wakes, waker, take wake)
+            },
+            take pending => list.push(mut queued, take pending),
         }
     }
     for port in wakes.ports {
@@ -1061,7 +1093,9 @@ type SessionWakes: send {
 
 fn stamp_waker(mut origin: Origin, owner: u64) noalloc {
     if let Ordered(mut route) = origin {
-        route.waker = owner
+        if let LocalQueueRoute(mut target) = route.route {
+            target.waker = owner
+        }
     }
 }
 

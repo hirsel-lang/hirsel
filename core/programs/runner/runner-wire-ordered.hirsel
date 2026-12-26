@@ -5,39 +5,88 @@ type WireQueueHandle: send {
     reported: Option[u64],
 }
 
-type WireOrdered: send {
-    port: QueueSendPort,
+type LocalOrderedState: send {
     answers: Option[AnswerInbox],
-    staged: Deque[QueueStaged],
     checking: Option[Receiver[List[QueueHandoff]]],
-    writing: List[QueueWriting],
-    // Bytes in writing that still need to be spliced into the selected Batch.
-    splice_bytes: u64,
-    revoked: Deque[QueueWriting],
-    retry_at: Option[u64],
-    cross_credits: Map[u64, CreditParts],
-    cross_pre: Map[u64, (u64, CrossPreStatus, u64, u64)],
+}
+
+type CrossOrderedState: send {
+    credits: Map[u64, CreditParts],
+    pre: Map[u64, (u64, CrossPreStatus, u64, u64)],
     pending_check: Option[(u64, List[QueueStaged])],
     queued_check: Option[(u64, List[CrossQueueCheckItem])],
     next_check_id: u64,
 }
 
-fn wire_ordered(epoch: u64) -> WireOrdered {
+type OrderedTransport: send = LocalOrdered(LocalOrderedState) | CrossOrdered(CrossOrderedState)
+
+type WireOrdered: send {
+    port: QueueSendPort,
+    transport: OrderedTransport,
+    staged: Deque[QueueStaged],
+    writing: List[QueueWriting],
+    // Bytes in writing that still need to be spliced into the selected Batch.
+    splice_bytes: u64,
+    revoked: Deque[QueueWriting],
+    retry_at: Option[u64],
+}
+
+fn local_ordered() -> OrderedTransport {
+    LocalOrdered(LocalOrderedState(answers: None, checking: None))
+}
+
+fn cross_ordered() -> OrderedTransport {
+    CrossOrdered(CrossOrderedState(
+        credits: map.new(),
+        pre: map.new(),
+        pending_check: None,
+        queued_check: None,
+        next_check_id: 1,
+    ))
+}
+
+fn wire_ordered(epoch: u64, take transport: OrderedTransport) -> WireOrdered {
     WireOrdered(
         port: queue_send_port(epoch),
-        answers: None,
+        transport: take transport,
         staged: deque.new(),
-        checking: None,
         writing: list.new(),
         splice_bytes: 0u64,
         revoked: deque.new(),
         retry_at: None,
-        cross_credits: map.new(),
-        cross_pre: map.new(),
-        pending_check: None,
-        queued_check: None,
-        next_check_id: 1u64,
     )
+}
+
+fn ordered_check_pending(wire: WireOrdered) -> bool noalloc {
+    match view wire.transport {
+        LocalOrdered(_) => false,
+        CrossOrdered(cross) => option.is_some(cross.pending_check),
+    }
+}
+
+fn ordered_check_count(wire: WireOrdered) -> u64 noalloc {
+    match view wire.transport {
+        CrossOrdered(CrossOrderedState(queued_check: Some((_, items)), ..)) => list.len(items),
+        _ => 0u64,
+    }
+}
+
+fn take_ordered_check(mut wire: WireOrdered) -> Option[(u64, List[CrossQueueCheckItem])] {
+    match wire.transport {
+        CrossOrdered(mut cross) => replace(mut cross.queued_check, None),
+        LocalOrdered(_) => None,
+    }
+}
+
+fn ordered_transport_busy(transport: OrderedTransport) -> bool noalloc {
+    match view transport {
+        LocalOrdered(local) => option.is_some(local.checking) || answers_owed(local.answers),
+        CrossOrdered(
+            cross,
+        ) => option.is_some(cross.pending_check)
+            || option.is_some(cross.queued_check)
+            || map.len(cross.credits) != 0,
+    }
 }
 
 // The session's one channel for its ordered answers. Each posted send holds a sender and owns
@@ -124,7 +173,18 @@ fn wire_end_argument_core(
         ),
         PartialQueue(handle, take identity, _) => {
             if option.is_none(work.state.retained.ordered) {
-                work.state.retained.ordered = Some(box.new(wire_ordered(credit.epoch)))
+                work
+                    .state
+                    .retained
+                    .ordered = Some(box
+                    .new(wire_ordered(
+                    credit.epoch,
+                    if work.state.retained.cross_unit {
+                        cross_ordered()
+                    } else {
+                        local_ordered()
+                    },
+                )))
             }
             if let Some(mut wire) = work.state.retained.ordered {
                 queue_port_register_unverified(mut wire.port, handle, credit.epoch, id, identity)?
@@ -331,77 +391,93 @@ fn wire_post_ordered_core(
             return Error(1013u16)
         }
         if option.is_none(state.retained.ordered) {
-            state.retained.ordered = Some(box.new(wire_ordered(parts.owner.epoch)))
+            state.retained.ordered = Some(box.new(wire_ordered(parts.owner.epoch, cross_ordered())))
         }
         if let Some(mut wire) = state.retained.ordered {
-            if parts.owner.epoch != wire.port.epoch {
-                return Error(1008u16)
-            }
-            queue_port_register_verified(
-                mut wire.port,
-                number,
-                id,
-                queue.owner,
-                local,
-                position,
-                digest,
-            )?
-            let reply_max = parts.owner.reply_max
-            if prof.enabled() {
-                if let QueueCall(Send(stream: store.StreamKey(id: stream, ..), ..)) = op {
-                    parts.owner.request = prof.word(stream_request_id(stream.n, position))
+            if let CrossOrdered(mut cross) = wire.transport {
+                if parts.owner.epoch != wire.port.epoch {
+                    return Error(1008u16)
                 }
-            }
-            let generation = wire_cross_watermark(state.retained.cross_watermark).generation
-            map.insert(mut wire.cross_pre, id, (queue_id, CrossPreAwaitPrefix, 0u64, generation))
-            map.insert(mut wire.cross_credits, id, take parts)
-            let at = match now {
-                Some(t) => t,
-                None => host.mono_ns(clock),
-            }
-            wire.retry_at = Some(std.clock.deadline_after_ms(at, 10u64))
-            let meta = CrossOrderedMeta(queue_id, send_id: id, reply_max, refusal: take refusal)
-            let (take caller, take key, ordinal, take arg, deadline, recovered) = match take op {
-                QueueCall(
-                    Send(
-                        stream: store.StreamKey(caller: take caller, id: stream),
-                        key: take key,
-                        ordinal,
-                        arg: take arg,
-                        deadline,
-                        digest: verified,
-                        ..,
-                    ),
-                ) => (take caller, take key, ordinal, take arg, deadline, Some((stream, verified))),
-                QueueLocal(
-                    _,
-                    LocalSend(
-                        caller: take caller,
-                        key: take key,
-                        ordinal,
-                        arg: take arg,
-                        deadline,
-                        ..,
-                    ),
-                ) => (take caller, take key, ordinal, take arg, deadline, None),
-            }
-            let cross_item = CrossHeadItem(
-                call: CrossCall(
-                    send_id: id,
-                    dispatch_ns: at,
+                queue_port_register_verified(
+                    mut wire.port,
+                    number,
+                    id,
+                    queue.owner,
+                    local,
                     position,
-                    recovered,
-                    deadline,
+                    digest,
+                )?
+                let reply_max = parts.owner.reply_max
+                if prof.enabled() {
+                    if let QueueCall(Send(stream: store.StreamKey(id: stream, ..), ..)) = op {
+                        parts.owner.request = prof.word(stream_request_id(stream.n, position))
+                    }
+                }
+                let generation = wire_cross_watermark(state.retained.cross_watermark).generation
+                map.insert(mut cross.pre, id, (queue_id, CrossPreAwaitPrefix, 0u64, generation))
+                map.insert(mut cross.credits, id, take parts)
+                let at = match now {
+                    Some(t) => t,
+                    None => host.mono_ns(clock),
+                }
+                wire.retry_at = Some(std.clock.deadline_after_ms(at, 10u64))
+                let meta = CrossOrderedMeta(queue_id, send_id: id, reply_max, refusal: take refusal)
+                let (
+                    take caller,
+                    take key,
                     ordinal,
-                    ordered: Some(take meta),
-                    activation: None,
-                ),
-                caller: take caller,
-                key: take key,
-                arg: take arg,
-            )
-            list.push(mut state.requests.cross_posts, take cross_item)
-            return Ok(())
+                    take arg,
+                    deadline,
+                    recovered,
+                ) = match take op {
+                    QueueCall(
+                        Send(
+                            stream: store.StreamKey(caller: take caller, id: stream),
+                            key: take key,
+                            ordinal,
+                            arg: take arg,
+                            deadline,
+                            digest: verified,
+                            ..,
+                        ),
+                    ) => (
+                        take caller,
+                        take key,
+                        ordinal,
+                        take arg,
+                        deadline,
+                        Some((stream, verified)),
+                    ),
+                    QueueLocal(
+                        _,
+                        LocalSend(
+                            caller: take caller,
+                            key: take key,
+                            ordinal,
+                            arg: take arg,
+                            deadline,
+                            ..,
+                        ),
+                    ) => (take caller, take key, ordinal, take arg, deadline, None),
+                }
+                let cross_item = CrossHeadItem(
+                    call: CrossCall(
+                        send_id: id,
+                        dispatch_ns: at,
+                        position,
+                        recovered,
+                        deadline,
+                        ordinal,
+                        ordered: Some(take meta),
+                        activation: None,
+                    ),
+                    caller: take caller,
+                    key: take key,
+                    arg: take arg,
+                )
+                list.push(mut state.requests.cross_posts, take cross_item)
+                return Ok(())
+            }
         }
         return Error(1011u16)
     }
@@ -409,62 +485,67 @@ fn wire_post_ordered_core(
         return Error(1008u16)
     }
     if option.is_none(state.retained.ordered) {
-        state.retained.ordered = Some(box.new(wire_ordered(parts.owner.epoch)))
+        state.retained.ordered = Some(box.new(wire_ordered(parts.owner.epoch, local_ordered())))
     }
     if let Some(mut wire) = state.retained.ordered {
-        let demand = 1u64 + deque.len(state.requests.call_credits)
-        let answer = answer_sender(mut wire.answers, demand)
-        let at = match now {
-            Some(t) => t,
-            None => host.mono_ns(clock),
-        }
-        let mut request = match queue_send_at(
-            mut wire.port,
-            number,
-            lease,
-            queue.owner,
-            clock,
-            at,
-            take op,
-            take parts,
-            take answer,
-        ) {
-            Ok(take prepared) => take prepared,
-            Error(code) => {
-                answer_unsent(mut wire.answers)
-                return Error(code)
-            },
-        }
-        let claim = Some(latest.handle(queue.watch))
-        let mut why = take refusal
-        match request {
-            Requested(mut q) => if let Ordered(mut route) = q.origin {
-                route.wake = Some(wire_me_port(me))
-                route.refusal = replace(mut why, None)
-                route.watch = take claim
-            },
-            LocalRequested(mut q) => if let Ordered(mut route) = q.origin {
-                route.wake = Some(wire_me_port(me))
-                route.refusal = replace(mut why, None)
-                route.watch = take claim
-            },
-            _ => return Error(1011u16),
-        }
-        wire.retry_at = Some(std.clock.deadline_after_ms(at, 10u64))
-        if prof.enabled() {
-            let session = prof.value(state.retained.front_session)
-            if session != 0u64 {
-                if let LocalRequested(mut q) = request {
-                    q.request = prof.word(front_request_id(session, id))
-                }
-                wire_served(request_prof_id(request))
+        if let LocalOrdered(mut local) = wire.transport {
+            let demand = 1u64 + deque.len(state.requests.call_credits)
+            let answer = answer_sender(mut local.answers, demand)
+            let at = match now {
+                Some(t) => t,
+                None => host.mono_ns(clock),
             }
+            let mut request = match queue_send_at(
+                mut wire.port,
+                number,
+                lease,
+                queue.owner,
+                clock,
+                at,
+                take op,
+                take parts,
+                take answer,
+            ) {
+                Ok(take prepared) => take prepared,
+                Error(code) => {
+                    answer_unsent(mut local.answers)
+                    return Error(code)
+                },
+            }
+            let claim = Some(latest.handle(queue.watch))
+            let mut why = take refusal
+            match request {
+                Requested(mut q) => if let Ordered(mut route) = q.origin {
+                    route.refusal = replace(mut why, None)
+                    if let LocalQueueRoute(mut target) = route.route {
+                        target.wake = Some(wire_me_port(me))
+                        target.watch = take claim
+                    }
+                },
+                LocalRequested(mut q) => if let Ordered(mut route) = q.origin {
+                    route.refusal = replace(mut why, None)
+                    if let LocalQueueRoute(mut target) = route.route {
+                        target.wake = Some(wire_me_port(me))
+                        target.watch = take claim
+                    }
+                },
+                _ => return Error(1011u16),
+            }
+            wire.retry_at = Some(std.clock.deadline_after_ms(at, 10u64))
+            if prof.enabled() {
+                let session = prof.value(state.retained.front_session)
+                if session != 0u64 {
+                    if let LocalRequested(mut q) = request {
+                        q.request = prof.word(front_request_id(session, id))
+                    }
+                    wire_served(request_prof_id(request))
+                }
+            }
+            list.push(mut state.requests.posts, take request)
+            return Ok(())
         }
-        list.push(mut state.requests.posts, take request)
-        Ok(())
-    } else {
-        Error(1011u16)
     }
+    Error(1011u16)
 }
 
 fn wire_post_ordered[G: send](
@@ -697,7 +778,7 @@ fn wire_ordered_answers(mut work: WireWork) {
 
 // Retired inboxes drain first; each closes once every send it served has answered or dropped.
 fn ordered_take_answers(mut wire: WireOrdered, mut freed: List[CreditPart]) {
-    if let Some(mut inbox) = wire.answers {
+    if let LocalOrdered(LocalOrderedState(answers: Some(mut inbox), ..)) = wire.transport {
         if list.len(inbox.retired) != 0u64 {
             let mut open: List[Receiver[QueueAnswer]] = list.new()
             for take draining in replace(mut inbox.retired, list.new()) {
@@ -768,7 +849,7 @@ fn wire_next_publication[G: send](
         return Ok(None)
     }
     if let Some(wire) = view work.state.retained.ordered {
-        if option.is_some(wire.pending_check) || !list.is_empty(wire.writing) {
+        if ordered_check_pending(wire) || !list.is_empty(wire.writing) {
             return Ok(None)
         }
         if !seat_settled(s.seat) && deque.len(wire.staged) != 0u64 {
@@ -928,62 +1009,63 @@ fn wire_cross_queue_reply_into(
         pre_fence_epoch,
         ..,
     ) = take reply
-    let Some((_, _, expected)) = queue_port_get(wire.port, send_id) else {
-        return
-    }
-    if expected != position {
-        return
-    }
-    let generation = match map.get(wire.cross_pre, send_id) {
-        Some((original, _, _, g)) if original == queue_id => g,
-        Some(_) => return,
-        None => return,
-    }
-    let Some(
-        CreditParts(owner: take owner_credit, ..),
-    ) = map.remove(mut wire.cross_credits, send_id) else {
-        return
-    }
-    let mut returned = take owner_credit
-    if prof.enabled() {
-        if let CrossPosUnnumbered(arrival_id) = pos {
-            returned.request = prof.word(arrival_id)
+    if let CrossOrdered(mut cross) = wire.transport {
+        let Some((handle, _, expected)) = queue_port_get(wire.port, send_id) else {
+            return
         }
-    }
-    let qpos: QueueOutputPosition = match pos {
-        CrossPosNumbered => CrossNumbered(queue_id, position),
-        CrossPosInvalid => InvalidQueueSend,
-        other => {
-            let owner: store.QueueOwner = match queue_port_get(wire.port, send_id) {
-                Some((h, _, _)) => match map.get(queue_handles, h) {
-                    Some(qh) => clone(qh.owner),
-                    None => store.queue_owner_placeholder(),
+        if expected != position {
+            return
+        }
+        let generation = match map.get(cross.pre, send_id) {
+            Some((original, _, _, g)) if original == queue_id => g,
+            Some(_) => return,
+            None => return,
+        }
+        let Some(
+            CreditParts(owner: take owner_credit, ..),
+        ) = map.remove(mut cross.credits, send_id) else {
+            return
+        }
+        let mut returned = take owner_credit
+        if prof.enabled() {
+            if let CrossPosUnnumbered(arrival_id) = pos {
+                returned.request = prof.word(arrival_id)
+            }
+        }
+        let qpos: QueueOutputPosition = match pos {
+            CrossPosNumbered => CrossNumbered(queue_id, position),
+            CrossPosInvalid => InvalidQueueSend,
+            other => match map.get(queue_handles, handle) {
+                Some(qh) => match other {
+                    CrossPosUnnumbered(_) => Unnumbered(clone(qh.owner), position),
+                    CrossPosStatus => QueueStatus(clone(qh.owner), position),
+                    CrossPosSettled(cursor) => AlreadySettled(clone(qh.owner), position, cursor),
+                    _ => InvalidQueueSend,
                 },
-                None => store.queue_owner_placeholder(),
-            }
-            match other {
-                CrossPosUnnumbered(_) => Unnumbered(take owner, position),
-                CrossPosStatus => QueueStatus(take owner, position),
-                CrossPosSettled(cursor) => AlreadySettled(take owner, position, cursor),
-                _ => InvalidQueueSend,
-            }
-        },
+                None => InvalidQueueSend,
+            },
+        }
+        map.insert(
+            mut cross.pre,
+            send_id,
+            (
+                queue_id,
+                option.unwrap_or(pre_status, CrossPreAwaitPrefix),
+                pre_fence_epoch,
+                generation,
+            ),
+        )
+        deque.push_back(
+            mut wire.staged,
+            QueueStaged(
+                position: take qpos,
+                version,
+                payload: take payload,
+                credit: take returned,
+                fence: None,
+            ),
+        )
     }
-    map.insert(
-        mut wire.cross_pre,
-        send_id,
-        (queue_id, option.unwrap_or(pre_status, CrossPreAwaitPrefix), pre_fence_epoch, generation),
-    )
-    deque.push_back(
-        mut wire.staged,
-        QueueStaged(
-            position: take qpos,
-            version,
-            payload: take payload,
-            credit: take returned,
-            fence: None,
-        ),
-    )
 }
 
 fn wire_cross_queue_replies(mut state: WireProgress, take replies: List[CrossQueueReplyPayload]) {
@@ -1009,63 +1091,67 @@ fn wire_cross_queue_checked(
     raw: Bytes,
 ) -> Result[Option[Frame], u16] {
     if let Some(mut wire) = state.retained.ordered {
-        let Some((pending_id, take rows0)) = replace(mut wire.pending_check, None) else {
-            return Ok(None)
-        }
-        let mut rows = take rows0
-        if pending_id != check_id {
-            wire.pending_check = Some((pending_id, take rows))
-            return Ok(None)
-        }
-        let codec: std.codec.Codec[List[CrossQueueHandoffVerdict]] = std.codec.of()
-        let Ok(verdicts) = std.codec.decode(codec, raw) else {
-            return Error(1013u16)
-        }
-        let mut checked: List[QueueHandoff] = list.with_capacity(list.len(rows))
-        let mut idx = 0u64
-        list.reverse(mut rows)
-        while let Some(take row) = list.pop(mut rows) {
-            let send_id = row.credit.sequence
-            if idx >= list.len(verdicts) || verdicts[idx].send_id != send_id {
-                return Error(1011u16)
+        if let CrossOrdered(mut cross) = wire.transport {
+            let Some((pending_id, take rows0)) = replace(mut cross.pending_check, None) else {
+                return Ok(None)
             }
-            let verdict = verdicts[idx]
-            idx += 1u64
-            if let Some((queue, _, _, generation)) = map.get(wire.cross_pre, send_id) {
-                if queue != verdict.queue_id || generation != verdict.generation {
-                    return Error(1013u16)
+            let mut rows = take rows0
+            if pending_id != check_id {
+                cross.pending_check = Some((pending_id, take rows))
+                return Ok(None)
+            }
+            let codec: std.codec.Codec[List[CrossQueueHandoffVerdict]] = std.codec.of()
+            let Ok(verdicts) = std.codec.decode(codec, raw) else {
+                return Error(1013u16)
+            }
+            let mut checked: List[QueueHandoff] = list.with_capacity(list.len(rows))
+            let mut idx = 0u64
+            list.reverse(mut rows)
+            while let Some(take row) = list.pop(mut rows) {
+                let send_id = row.credit.sequence
+                if idx >= list.len(verdicts) || verdicts[idx].send_id != send_id {
+                    return Error(1011u16)
+                }
+                let verdict = verdicts[idx]
+                idx += 1u64
+                if let Some((queue, _, _, generation)) = map.get(cross.pre, send_id) {
+                    if queue != verdict.queue_id || generation != verdict.generation {
+                        return Error(1013u16)
+                    }
+                }
+                map.insert(
+                    mut cross.pre,
+                    send_id,
+                    (verdict.queue_id, verdict.status, verdict.fence_epoch, verdict.generation),
+                )
+                match verdict.status {
+                    CrossPreIssued => {
+                        list.push(mut checked, WriteQueueUnit(QueueValue(take row)))
+                    },
+                    CrossPreRevoked => {
+                        let QueueStaged(credit: take credit, ..) = take row
+                        list.push(mut checked, WriteQueueUnit(QueueRevoked(send_id, take credit)))
+                    },
+                    CrossPreAwaitPrefix => list.push(mut checked, AwaitQueuePrefix(take row)),
                 }
             }
-            map.insert(
-                mut wire.cross_pre,
-                send_id,
-                (verdict.queue_id, verdict.status, verdict.fence_epoch, verdict.generation),
-            )
-            match verdict.status {
-                CrossPreIssued => {
-                    list.push(mut checked, WriteQueueUnit(QueueValue(take row)))
-                },
-                CrossPreRevoked => {
-                    let QueueStaged(credit: take credit, ..) = take row
-                    list.push(mut checked, WriteQueueUnit(QueueRevoked(send_id, take credit)))
-                },
-                CrossPreAwaitPrefix => list.push(mut checked, AwaitQueuePrefix(take row)),
+            if idx != list.len(verdicts) {
+                return Error(1011u16)
             }
-        }
-        if idx != list.len(verdicts) {
-            return Error(1011u16)
-        }
-        // Rows came off the front of `staged` sorted by position, and newer rows may have
-        // queued behind them during the check. Put them back at the front, lowest position
-        // first, so a batch-size cut can never ship a queue's later row ahead of them.
-        while let Some(take unit) = list.pop(mut checked) {
-            match take unit {
-                WriteQueueUnit(QueueValue(take row)) => {
-                    deque.push_front(mut wire.staged, take row)
-                },
-                WriteQueueUnit(take revoked) => deque.push_front(mut wire.revoked, take revoked),
-                AwaitQueuePrefix(take row) => deque.push_front(mut wire.staged, take row),
-                BeginQueueReset => return Error(1011u16),
+            // Rows came off the front of `staged` sorted by position, and newer rows may have
+            // queued behind them during the check. Put them back at the front, lowest position
+            // first, so a batch-size cut can never ship a queue's later row ahead of them.
+            while let Some(take unit) = list.pop(mut checked) {
+                match take unit {
+                    WriteQueueUnit(QueueValue(take row)) => {
+                        deque.push_front(mut wire.staged, take row)
+                    },
+                    WriteQueueUnit(
+                        take revoked,
+                    ) => deque.push_front(mut wire.revoked, take revoked),
+                    AwaitQueuePrefix(take row) => deque.push_front(mut wire.staged, take row),
+                    BeginQueueReset => return Error(1011u16),
+                }
             }
         }
     }
@@ -1113,7 +1199,10 @@ fn ordered_write_valid(retained: WireRetainedProgress) -> bool {
                 return false
             }
         }
-        if let Some((queue, status, fence, generation)) = map.get(wire.cross_pre, id) {
+        if let CrossOrdered(cross) = view wire.transport {
+            let Some((queue, status, fence, generation)) = map.get(cross.pre, id) else {
+                return false
+            }
             if status != CrossPreIssued
                 || generation != wm.generation
                 || fence != wm.owner_fence_epoch
@@ -1157,8 +1246,11 @@ fn wire_ordered_handoff_core(
     }
     let now = host.mono_ns(origin.clock)
     wire.retry_at = Some(std.clock.deadline_after_ms(now, 10u64))
-    if let CrossHead(_) = view head {
-        if option.is_some(wire.pending_check) {
+    if let CrossOrdered(_) = view wire.transport {
+        let CrossHead(_) = view head else {
+            return Error(1011u16)
+        }
+        if ordered_check_pending(wire) {
             return Ok(None)
         }
         if let Some(take revoked) = deque.pop_front(mut wire.revoked) {
@@ -1176,6 +1268,9 @@ fn wire_ordered_handoff_core(
         if list.len(rows) == 0u64 {
             return Ok(None)
         }
+        let CrossOrdered(cross) = view wire.transport else {
+            return Error(1011u16)
+        }
         let wm = wire_cross_watermark(work.state.retained.cross_watermark)
         if wm.halted {
             return Error(1013u16)
@@ -1185,7 +1280,7 @@ fn wire_ordered_handoff_core(
         let mut held: List[u64] = list.new()
         for take row in rows {
             let send_id = row.credit.sequence
-            let pre = option.copied(map.get(wire.cross_pre, send_id))
+            let pre = option.copied(map.get(cross.pre, send_id))
             let Some((handle, _, _)) = queue_port_get(wire.port, send_id) else {
                 return Error(1011u16)
             }
@@ -1235,35 +1330,46 @@ fn wire_ordered_handoff_core(
         if list.len(fallback) == 0u64 {
             return Ok(None)
         }
-        let check_id = wire.next_check_id
-        wire.next_check_id += 1u64
-        let mut items: List[CrossQueueCheckItem] = list.with_capacity(list.len(fallback))
-        for row in fallback {
-            let send_id = row.credit.sequence
-            let Some((qid, _, _, generation)) = map.get(wire.cross_pre, send_id) else {
-                return Error(1011u16)
+        if let CrossOrdered(mut cross) = wire.transport {
+            let check_id = cross.next_check_id
+            cross.next_check_id += 1u64
+            let mut items: List[CrossQueueCheckItem] = list.with_capacity(list.len(fallback))
+            for row in fallback {
+                let send_id = row.credit.sequence
+                let Some((qid, _, _, generation)) = map.get(cross.pre, send_id) else {
+                    return Error(1011u16)
+                }
+                if generation != wm.generation {
+                    return Error(1013u16)
+                }
+                let (kind, pos) = match view row.position {
+                    CrossNumbered(_, p) => (CROSS_QPOS_NUMBERED, p),
+                    Numbered(_) => (CROSS_QPOS_NUMBERED, 0u64),
+                    Unnumbered(_, p) => (CROSS_QPOS_UNNUMBERED, p),
+                    QueueStatus(_, p) => (CROSS_QPOS_STATUS, p),
+                    AlreadySettled(_, p, _) => (CROSS_QPOS_SETTLED, p),
+                    InvalidQueueSend => (CROSS_QPOS_INVALID, 0u64),
+                }
+                list.push(
+                    mut items,
+                    CrossQueueCheckItem(send_id, queue_id: qid, kind, position: pos),
+                )
             }
-            if generation != wm.generation {
-                return Error(1013u16)
-            }
-            let (kind, pos) = match view row.position {
-                CrossNumbered(_, p) => (CROSS_QPOS_NUMBERED, p),
-                Numbered(_) => (CROSS_QPOS_NUMBERED, 0u64),
-                Unnumbered(_, p) => (CROSS_QPOS_UNNUMBERED, p),
-                QueueStatus(_, p) => (CROSS_QPOS_STATUS, p),
-                AlreadySettled(_, p, _) => (CROSS_QPOS_SETTLED, p),
-                InvalidQueueSend => (CROSS_QPOS_INVALID, 0u64),
-            }
-            list.push(mut items, CrossQueueCheckItem(send_id, queue_id: qid, kind, position: pos))
+            cross.pending_check = Some((check_id, take fallback))
+            cross.queued_check = Some((check_id, take items))
         }
-        wire.pending_check = Some((check_id, take fallback))
-        wire.queued_check = Some((check_id, take items))
         return Ok(None)
     }
-    if let Some(take channel_in) = replace(mut wire.checking, None) {
+    let checking = match wire.transport {
+        LocalOrdered(mut local) => replace(mut local.checking, None),
+        CrossOrdered(_) => return Error(1011u16),
+    }
+    if let Some(take channel_in) = take checking {
         match channel.try_receive(channel_in) {
             Error(Empty) => {
-                wire.checking = Some(take channel_in);
+                if let LocalOrdered(mut local) = wire.transport {
+                    local.checking = Some(take channel_in)
+                }
                 return Ok(None)
             },
             Error(_) => return Error(1013u16),
@@ -1332,7 +1438,9 @@ fn wire_ordered_handoff_core(
     )))
     match channel.try_send(head_ch, take cmd) {
         Ok(()) => {
-            wire.checking = Some(take answer)
+            if let LocalOrdered(mut local) = wire.transport {
+                local.checking = Some(take answer)
+            }
         },
         Error(Full(CheckQueueWrite(take request))) => {
             let QueueWriteRequest(rows: take bounced, ..) = box.unbox(take request)
