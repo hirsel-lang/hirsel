@@ -15,6 +15,12 @@ keywords include `HTTP`, and each ID gets exactly one status:
 Passed plus failed are the supported cases. The summary reports `passed/supported` as the
 supported coverage, and the status counts, which add up to the total inventory.
 
+Nightly runs the full snapshot on Linux x86-64. The driver requires 1,074 cases,
+including 149 supported, 55 blocked, 465 unsupported and 405 inapplicable. Update
+these counts in the [driver](../../runtime/tests/driver/curl.hirsel) when changing
+the snapshot. The `curl-http-interop` artifact retains both reports and failed
+request captures for 30 days, including when a negative control fails.
+
 The suite is a conformance report. It is not a benchmark, it is separate from
 `hirsel-perf` (`tools/perf`), and it does not count toward any speed score.
 
@@ -107,9 +113,11 @@ curl's stderr and trace files are presentation and are not compared.
 
 ## Negative controls
 
-After a full run, every passed case whose compared reply is a single response with a head,
-Content-Length framing and a body is run three more times. Each time the fixture alters the
-response: one body byte, the status code, or the value of a field that does not frame the
-message. Passed single-response chunked cases with captured trailers are also run four more
-times: one chunk payload byte, the status code, a non-framing header value, or a captured
-trailer value. Every altered run must fail. If one passes, the run exits 1.
+Full and focused runs repeat eligible passed cases after altering the reply. The
+driver selects single-request, single-response 200 cases with a body and a
+non-framing header. For unencoded Content-Length replies marked for controls,
+it changes one body byte, the status code and a non-framing header value in
+three separate runs. For chunked replies with captured trailers it changes
+one chunk payload byte, the status code, a non-framing header value and a
+trailer value in four separate runs. Every altered comparison must fail.
+The driver exits 1 if any change goes undetected or a full run has no controls.
