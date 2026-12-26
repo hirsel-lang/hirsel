@@ -2046,8 +2046,162 @@ static void launch_without_openat2(void) {
 }
 #endif
 
-int main(void) {
+static Word open_listing(Word ctx, Word dir, char *path) {
+    Buffer name = {path, path ? strlen(path) : 0, 0};
+    return ok(hirsel_core_host_op(ctx, 44, dir, path ? &name : NULL, 0, 0));
+}
+
+static void long_name(char *name, unsigned len) {
+    memset(name, 0xff, len);
+    name[len - 1] = 1;
+    name[len] = 0;
+}
+
+static void check_listing(Word ctx, Word listing, unsigned kind, unsigned first,
+                          unsigned count, unsigned width, Word room) {
+    bool seen[256] = {false};
+    char bytes[4096], name[256];
+    assert(count <= sizeof seen / sizeof *seen && room <= sizeof bytes);
+    unsigned total = 0;
+    for (;;) {
+        Buffer buf = {bytes, 0, room};
+        Word n = ok(hirsel_core_host_op(ctx, 45, listing, &buf, 0, 0));
+        assert(buf.len <= room);
+        Word pos = 0;
+        for (Word i = 0; i < n; ++i) {
+            assert(pos + 3 <= buf.len && (unsigned char)bytes[pos] == kind);
+            uint16_t len;
+            memcpy(&len, bytes + pos + 1, 2);
+            pos += 3;
+            assert(len && len < sizeof name && pos + len <= buf.len);
+            unsigned long id;
+            if (width) {
+                memcpy(name, bytes + pos, len);
+                name[len] = 0;
+                char *end;
+                id = strtoul(name, &end, 16);
+                assert(end == name + len && len == width);
+                assert(snprintf(name, sizeof name, "%0*lx", (int)width, id) == len);
+            } else {
+                id = len;
+                long_name(name, len);
+            }
+            assert(id >= first && id - first < count && !seen[id - first]);
+            assert(!memcmp(name, bytes + pos, len));
+            seen[id - first] = true;
+            ++total;
+            pos += len;
+        }
+        assert(pos == buf.len);
+        if (!n) break;
+    }
+    assert(total == count);
+}
+
+static void make_empty_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && !close(fd));
+}
+
+static uint8_t listing_body(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word dir = hirsel_core_entry_grant(cfg, 0, 0);
+    Word empty = open_listing(ctx, dir, NULL);
+    char bytes[2048];
+    Buffer buf = {bytes, 0, sizeof bytes};
+    assert(!ok(hirsel_core_host_op(ctx, 45, empty, &buf, 0, 0)) && !buf.len);
+    make_empty_file("old");
+    Word small = open_listing(ctx, dir, NULL);
+    assert(ok(hirsel_core_host_op(ctx, 45, small, &buf, 0, 0)) == 1);
+    assert(buf.len == 6 && !memcmp(bytes, "\0\3\0old", 6));
+    assert(!unlink("old"));
+    char name[256];
+    for (unsigned i = 1; i <= 255; ++i) {
+        long_name(name, i);
+        make_empty_file(name);
+    }
+    Word many = open_listing(ctx, dir, NULL);
+    check_listing(ctx, many, 0, 1, 255, 0, 1026);
+    Word fresh = open_listing(ctx, dir, NULL);
+#ifdef __x86_64__
+    refuse(SYS_getdents64, EIO);
+#endif
+    Word exhausted[] = {empty, small, many};
+    for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned j = 0; j < 3; ++j) {
+            assert(!ok(hirsel_core_host_op(ctx, 45, exhausted[i], &buf, 0, 0)));
+            assert(buf.len == 6 && !memcmp(bytes, "\0\3\0old", 6));
+        }
+        hirsel_core_hostfile_drop(ctx, exhausted[i]);
+    }
+#ifdef __x86_64__
+    for (unsigned i = 0; i < 2; ++i) {
+        Outcome failed = hirsel_core_host_op(ctx, 45, fresh, &buf, 0, 0);
+        assert(!failed.status && failed.error == (((Word)EIO << 32) | 5) && buf.len == 6);
+    }
+#endif
+    hirsel_core_hostfile_drop(ctx, fresh);
+    for (unsigned i = 1; i <= 255; ++i) {
+        long_name(name, i);
+        assert(!unlink(name));
+    }
+    return 0;
+}
+
+static uint8_t fanout_body(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word dir = hirsel_core_entry_grant(cfg, 0, 0);
+    char bucket[3], path[42];
+    for (unsigned i = 0; i < 256; ++i) {
+        snprintf(bucket, sizeof bucket, "%02x", i);
+        assert(!mkdir(bucket, 0700));
+        for (unsigned j = 0; j < 16; ++j) {
+            snprintf(path, sizeof path, "%s/%038x", bucket, 16 * i + j);
+            make_empty_file(path);
+        }
+    }
+    Word root = open_listing(ctx, dir, NULL);
+    check_listing(ctx, root, 1, 0, 256, 2, 4096);
+    hirsel_core_hostfile_drop(ctx, root);
+    for (unsigned i = 0; i < 256; ++i) {
+        snprintf(bucket, sizeof bucket, "%02x", i);
+        Word entries = open_listing(ctx, dir, bucket);
+        check_listing(ctx, entries, 0, 16 * i, 16, 38, 4096);
+        hirsel_core_hostfile_drop(ctx, entries);
+        for (unsigned j = 0; j < 16; ++j) {
+            snprintf(path, sizeof path, "%s/%038x", bucket, 16 * i + j);
+            assert(!unlink(path));
+        }
+        assert(!rmdir(bucket));
+    }
+    return 0;
+}
+
+static void launch_listing(Entry body) {
+    char tmp[] = "listing-XXXXXX";
+    assert(mkdtemp(tmp) && !chdir(tmp));
+    Word params[] = {0, 0}, dirs[] = {(Word)".", 1};
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 1, [7] = (Word)params, [8] = 1};
+#ifdef __x86_64__
+    if (body == listing_body) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) _exit(hirsel_core_os_run(input, 0, body));
+        int status;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    } else
+#endif
+    {
+        assert(!hirsel_core_os_run(input, 0, body));
+    }
+    assert(!chdir("..") && !rmdir(tmp));
+}
+
+int main(int argc, char **argv) {
     umask(0002);
+    launch_listing(fanout_body);
+    if (argc == 2 && !strcmp(argv[1], "--fanout")) return 0;
+    launch_listing(listing_body);
     assert(!missing_openat2() && "set QEMU_AARCH64_STATIC to the pinned QEMU");
     launch_views();
     launch_missing();
