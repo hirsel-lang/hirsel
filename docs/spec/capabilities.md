@@ -154,6 +154,11 @@ choice fails checking. A read-only view rejects `SetMode` and either create righ
 command-line grant carries a create right. The refusals of `ReadOnlyDirView` apply
 to every view.
 
+`InstalledDirView(up: 0, read_only: true, rights: [ReadRoot])` anchors the view at the
+directory containing the running executable. Each step of `up` selects its parent.
+The launcher resolves this directory at startup. The same access and rights rules as
+for `DirView` apply. A build cannot rebind the anchor to a path.
+
 Each view binds one directory parameter by position. It may share its path with
 another view or with one plain directory grant, and each parameter keeps its own
 access and rights. Two plain grants of one path fail checking.

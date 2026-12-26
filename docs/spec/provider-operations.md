@@ -184,3 +184,16 @@ pub fn trigger(mut t: StopTrigger)
   ([unit recordings](../recording.md#unit-recordings)).
   A seeded simulation is a test-run configuration over today's task order, not an order
   promise.
+
+## Executable-relative directory operations
+
+`host.executable_relative` sends `DirExecutableRelative` (245) with the directory handle,
+a pointer to the pair `[end, room]` and mode zero. The pair names the first unused byte
+and the remaining capacity of the caller's buffer. On success the caller increases the
+buffer length by the returned byte count if it fits. A longer result leaves the buffer
+unchanged.
+
+The three `host.exchange_dir` forms send `ExchangeDir` (246) with the directory handle
+and two byte sequences in source order, using the directory entry arguments of
+`RenameDir` (214). The provider checks write access to the directory before exchanging
+the two sibling names atomically.

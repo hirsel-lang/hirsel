@@ -847,6 +847,15 @@ Outcome: success.
   the old and new parent directories when `from` and `to` have different parents) returned
   `Ok(())`. In the simulated host (`std.sim.fs`), a directory rename is recorded as one atomic
   pending name change until its parent directory syncs.
+  `host.exchange_dir(d, from, to)` atomically swaps the names of two existing sibling
+  directories beneath `d`. Both subtrees stay intact. Neither name disappears during
+  the exchange. The operation requires the same write access and confinement as
+  `host.rename_dir`. The `exchange_dir_component` and `exchange_dir_bytes` forms take
+  two `Component` and two `Bytes` arguments respectively. Each form issues one operation.
+  After a successful exchange, sync the parent directory for durability.
+  `host.executable_relative(d, mut out)` returns the byte length of the running executable's
+  path below `d`. It appends the path only when the entire path fits in the spare capacity of
+  `out`. The call waits and allocates no storage.
   `host.open_dir(d, p)` returns a `Dir` rooted at the existing directory `p`, with the same
   confinement ([CAP-7](capabilities.md#cap-7-attenuation)). It gives `Denied` when `p` names
   anything other than a directory, without following a final symbolic link.
