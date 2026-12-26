@@ -100,12 +100,19 @@ static uint8_t server(Word ctx, Word *result, Word *input) {
 }
 
 typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
+typedef struct { Word count, probes; } Cost;
+typedef struct { Word ptr, requested, available; } Allocation;
 extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
 extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
 extern Address hirsel_core_host_accept(Word, Word, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
+extern Outcome hirsel_core_tls_accept_verified_v2(Word, Word, void *, Word);
+extern Cost hirsel_core_test_index_probes(Word, Word);
+extern Allocation hirsel_core_limit_enter(Word, Word);
+extern void hirsel_core_limit_exit(Word);
 
 enum { SERVE, TICKETS, PROFILED, DECLINE, WRONG_USE, EXPIRED_HELLO, BAD_SNI, BAD_OFFER,
        BAD_SELECTION, REJECT, SCENARIOS };
@@ -291,6 +298,10 @@ static void check_verified(Word ctx, Word net, Word listener, Word clock, unsign
             // An admitted name reaches the send, whose deadline has passed.
             Outcome sent = hirsel_core_host_io(ctx, 238, 0, proof, 0, 0);
             assert(!sent.status && sent.error == (j ? 1u : 5u) && sent.written == (j ? 0u : 6u));
+            if (j == 0) {
+                Outcome blocked = hirsel_core_host_send_pair(ctx, halves.written, &none, &none, 0, 0, 0, 0);
+                assert(!blocked.status && blocked.error == 5 && !blocked.value && !blocked.written);
+            }
             hirsel_core_secret_drop(ctx, secret);
         }
         hirsel_core_socket_drop(ctx, halves.value);
@@ -360,6 +371,179 @@ static Word narrow(Word ctx, Word net, char *pattern, Word port, unsigned char *
     return ok(hirsel_core_host_io(ctx, 24, net, &rules, 0, 0));
 }
 
+static uint8_t tunnel_server(Word ctx, Word *result, Word *input) {
+    Word port = *input;
+    Word call = next(ctx, port, 0);
+    assert(word(ctx, call, 4) == 443);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 9, 88, 0, 0, 0, 8443, 0, 0)));
+    static const char *const names[2] = {"outer.test", "inner.test"};
+    for (int i = 0; i < 2; ++i) {
+        call = next(ctx, port, 6);
+        assert(word(ctx, call, 1) == 88 && word(ctx, call, 2) == strlen(names[i]));
+        field(ctx, call, 1, (char *)names[i], strlen(names[i]));
+        assert(!ok(hirsel_core_port_reply(ctx, port, call, 11, 0, 0, peer[0], peer[1], peer[2], peer[3], 0)));
+    }
+    released(ctx, port, 88, 1);
+    released(ctx, port, 88, 2);
+    *result = 2;
+    return 0;
+}
+
+static void check_tunnel_reregister(Word ctx, Word net, Word port, Word clock) {
+    Value v = {8, 8, 8, 0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &port, tunnel_server, (Layout){v, v}, 0);
+    assert(s.task && !s.status);
+    Word scope = narrow(ctx, net, "*.test", 443, NULL);
+    Word base = hirsel_core_test_index_probes(ctx, 3).count;
+    Word socket = ok(hirsel_core_host_connect(ctx, net, 0, 0, 0x7f000001, 443, 0, 0, 0, 0));
+    Buffer outer_name = text("outer.test"), inner_name = text("inner.test"), offers = {0};
+    Word outer_req[16] = {socket, (Word)&outer_name, 0, 0, (Word)&offers, 0, clock, 1000, 0};
+    Outcome r = hirsel_core_host_io(ctx, 220, scope, outer_req, 0, 0);
+    assert(ok(r) == socket && !r.written);
+    assert(hirsel_core_test_index_probes(ctx, 3).count == base + 1);
+    Outcome halves = hirsel_core_net_split(ctx, socket, 0);
+    Word read_half = ok(halves), write_half = halves.written;
+    named(ctx, write_half, "outer.test");
+    Word inner_req[16] = {read_half, (Word)&inner_name, 0, 0, (Word)&offers, 0, clock, 1000, 0,
+                          0, 0, 0, 0, 0, write_half, 0};
+    r = hirsel_core_host_io(ctx, 220, scope, inner_req, 2, 0);
+    assert(ok(r) == socket && !r.written);
+    assert(hirsel_core_test_index_probes(ctx, 3).count == base + 1);
+    halves = hirsel_core_net_split(ctx, socket, 0);
+    read_half = ok(halves);
+    write_half = halves.written;
+    named(ctx, write_half, "inner.test");
+    // A third nested tunnel must be denied and drop both halves, releasing the inner writer.
+    Word third_req[16] = {read_half, (Word)&inner_name, 0, 0, (Word)&offers, 0, clock, 1000, 0,
+                          0, 0, 0, 0, 0, write_half, 0};
+    Outcome denied_third = hirsel_core_host_io(ctx, 220, scope, third_req, 2, 0);
+    assert(!denied_third.status && denied_third.error == 1 && !denied_third.value && !denied_third.written);
+    assert(hirsel_core_test_index_probes(ctx, 3).count == base);
+    Buffer absent = {0};
+    assert(hirsel_core_host_io(ctx, 224, 0, (Word[]){write_half, (Word)&absent}, 6, 0).error == 1);
+    Word done = 0;
+    Join j = hirsel_core_join(ctx, s.task, &done, 0);
+    assert(!j.status && !j.kind && !j.causes && done == 2);
+}
+
+static uint8_t duplicate_accept_server(Word ctx, Word *result, Word *input) {
+    Word port = *input;
+    Word call = next(ctx, port, 2);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 10, 9, 0, 0, 0x7f000001, 443, 0, 0)));
+    call = next(ctx, port, 3);
+    assert(word(ctx, call, 1) == 9);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 9, 99, 0, 0, 0x7f000001, 5000, 0, 0)));
+    call = next(ctx, port, 26);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 3, 0, 0, 0, 0, 0, 0, 0)));
+    call = next(ctx, port, 28);
+    Buffer name = text("beta.test");
+    assert(ok(hirsel_core_port_fill(ctx, port, call, &name, 0)) == name.len);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 11, 1, 0, peer[0], peer[1], peer[2], peer[3], 0)));
+    // Duplicate accept_verified_v2 must be rejected before dispatch_until, so the next ops are releases.
+    released(ctx, port, 99, 1);
+    released(ctx, port, 99, 2);
+    released(ctx, port, 9, 0);
+    *result = 1;
+    return 0;
+}
+
+static void check_duplicate_accept_verified(Word ctx, Word net, Word port, Word clock) {
+    Value v = {8, 8, 8, 0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &port, duplicate_accept_server, (Layout){v, v}, 0);
+    assert(s.task && !s.status);
+    Address listener = hirsel_core_host_listen(ctx, net, 0, 0, 0x7f000001, 443, 4, 0);
+    assert(!listener.error && !listener.status);
+    Address a = hirsel_core_host_accept(ctx, listener.value, 0, 0, 0, 0);
+    assert(!a.status && !a.error);
+    Word base = hirsel_core_test_index_probes(ctx, 3).count;
+    Word input[] = {a.value, 0, 0, 0};
+    Word h = ok(hirsel_core_host_io(ctx, 224, 0, input, 0, 0));
+    Buffer cert = {"\x30\x08\x30\0\x30\0\x03\x02\0\1", 10, 0}, *parts[] = {&cert};
+    Buffer chain = {parts, 1, 0}, material = text("key"), policy = text("tls_serve");
+    Buffer h2 = text("h2"), *list[] = {&h2}, alpn = {list, 1, 0}, empty = text("");
+    Word key = ok(hirsel_core_secret_seal(ctx, &material, &policy, 0));
+    Word args[] = {h, (Word)&chain, key, (Word)&alpn, 1, clock, 1000, 0, 99, net,
+                   (Word)&client_roots, 0, (Word)&empty, 99, 99, 99, 99};
+    Outcome first = hirsel_core_host_io(ctx, 224, 0, args, 5, 0);
+    assert(ok(first) == a.value && first.written == 1);
+    Word dup_args[] = {a.value, (Word)&chain, key, (Word)&alpn, 1, clock, 1000, 0, 99, net,
+                       (Word)&client_roots, 0, (Word)&empty, 99, 99, 99, 99};
+    Outcome dup = hirsel_core_tls_accept_verified_v2(ctx, a.value, dup_args, 0);
+    assert(!dup.status && dup.error == 1 && !dup.value && !dup.written);
+    hirsel_core_secret_drop(ctx, key);
+    assert(hirsel_core_test_index_probes(ctx, 3).count == base + 1);
+    Outcome halves = hirsel_core_net_split(ctx, a.value, 0);
+    named(ctx, halves.written, "beta.test");
+    hirsel_core_socket_drop(ctx, ok(halves));
+    hirsel_core_socket_drop(ctx, halves.written);
+    assert(hirsel_core_test_index_probes(ctx, 3).count == base);
+    hirsel_core_socket_drop(ctx, listener.value);
+    Word done = 0;
+    Join j = hirsel_core_join(ctx, s.task, &done, 0);
+    assert(!j.status && !j.kind && !j.causes && done == 1);
+}
+
+static uint8_t withdrawn_verified_server(Word ctx, Word *result, Word *input) {
+    Word port = *input;
+    Word call = next(ctx, port, 2);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 10, 11, 0, 0, 0x7f000001, 443, 0, 0)));
+    call = next(ctx, port, 3);
+    assert(word(ctx, call, 1) == 11);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 9, 111, 0, 0, 0x7f000001, 5000, 0, 0)));
+    call = next(ctx, port, 26);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 3, 0, 0, 0, 0, 0, 0, 0)));
+    call = next(ctx, port, 28);
+    Buffer name = text("withdrawn.test");
+    assert(ok(hirsel_core_port_fill(ctx, port, call, &name, 0)) == name.len);
+    assert(!ok(hirsel_core_port_reply(ctx, port, call, 11, 1, 0, peer[0], peer[1], peer[2], peer[3], 0)));
+    *result = 1;
+    return 0;
+}
+
+static void check_post_withdrawal_verified_name(Word ctx, Word clock) {
+    Word base = hirsel_core_test_index_probes(ctx, 3).count;
+    assert(hirsel_core_limit_enter(ctx, 262144).ptr);
+    Outcome port = hirsel_core_provide_net(ctx, 128, 0);
+    Word net = ok(port);
+    Value v = {8, 8, 8, 0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &port.written, withdrawn_verified_server, (Layout){v, v}, 0);
+    assert(s.task && !s.status);
+    Address listener = hirsel_core_host_listen(ctx, net, 0, 0, 0x7f000001, 443, 4, 0);
+    assert(!listener.error && !listener.status);
+    Address a = hirsel_core_host_accept(ctx, listener.value, 0, 0, 0, 0);
+    assert(!a.status && !a.error);
+    Word input[] = {a.value, 0, 0, 0};
+    Word h = ok(hirsel_core_host_io(ctx, 224, 0, input, 0, 0));
+    Buffer cert = {"\x30\x08\x30\0\x30\0\x03\x02\0\1", 10, 0}, *parts[] = {&cert};
+    Buffer chain = {parts, 1, 0}, material = text("key"), policy = text("tls_serve");
+    Buffer h2 = text("h2"), *list[] = {&h2}, alpn = {list, 1, 0}, empty = text("");
+    Word key = ok(hirsel_core_secret_seal(ctx, &material, &policy, 0));
+    Word args[] = {h, (Word)&chain, key, (Word)&alpn, 1, clock, 1000, 0, 99, net,
+                   (Word)&client_roots, 0, (Word)&empty, 99, 99, 99, 99};
+    Outcome r = hirsel_core_host_io(ctx, 224, 0, args, 5, 0);
+    hirsel_core_secret_drop(ctx, key);
+    assert(ok(r) == a.value && r.written == 1);
+    Outcome halves = hirsel_core_net_split(ctx, a.value, 0);
+    Word read_half = ok(halves), write_half = halves.written;
+    Word done = 0;
+    Join j = hirsel_core_join(ctx, s.task, &done, 0);
+    assert(!j.status && !j.kind && !j.causes && done == 1);
+    assert(hirsel_core_test_index_probes(ctx, 3).count == base + 1);
+    // Exiting the limit withdraws the port and removes its socket row; the kind-17 writer must outlive it.
+    hirsel_core_limit_exit(ctx);
+    Buffer none = {0};
+    gone(ctx, hirsel_core_host_send_pair(ctx, write_half, &none, &none, 0, 0, 0, 0));
+    named(ctx, write_half, "withdrawn.test");
+    hirsel_core_socket_drop(ctx, read_half);
+    named(ctx, write_half, "withdrawn.test");
+    assert(hirsel_core_test_index_probes(ctx, 3).count == base + 1);
+    hirsel_core_socket_drop(ctx, write_half);
+    assert(hirsel_core_test_index_probes(ctx, 3).count == base);
+    Buffer absent = {0};
+    assert(hirsel_core_host_io(ctx, 224, 0, (Word[]){write_half, (Word)&absent}, 6, 0).error == 1);
+    hirsel_core_socket_drop(ctx, listener.value);
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     char pem[4096];
@@ -425,6 +609,9 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     digest[0] ^= 1;
     client_roots = roots;
     served_listener(ctx, net, port.written, clock, digest);
+    check_tunnel_reregister(ctx, net, port.written, clock);
+    check_duplicate_accept_verified(ctx, net, port.written, clock);
+    check_post_withdrawal_verified_name(ctx, clock);
     return 0;
 }
 
