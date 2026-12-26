@@ -6,8 +6,9 @@ This chapter specifies the sampler, the profile file and the queries it supports
 The profiler is a program of its own, `toolchain/libexec/hirsel/prof` beside `hirsel`, and a
 toolchain may come without it. `hirsel prof` then says "this toolchain does not include prof"
 and how to add it. It starts only the program whose SHA-256 it was given when the profiler
-was added, and calls any other one, or a missing one, "unavailable or invalid". `prof exec`
-and `prof self-check` are commands of that program, and `hirsel prof` does not take them.
+was added, and calls any other one, or a missing one, "unavailable or invalid".
+Use `hirsel prof exec` to profile an existing executable. Run `prof self-check`
+directly on the profiler program.
 
 The compiler always applies its optimizations.
 
@@ -159,6 +160,30 @@ counters have no second record of how many there were. A file that lost such a r
 before its checksum was made is not detected.
 
 ## Linux sampling
+
+### Existing executable
+
+`hirsel prof exec BINARY --out FILE.hprof` starts the binary in the current
+directory. Put the program's arguments after `--`. For example, to profile a
+program with libraries and a Vulkan driver unpacked beside it, run
+
+```sh
+hirsel prof exec ./app --out app.hprof \
+  --library-path "$PWD/local libs" \
+  --vulkan-icd "$PWD/drivers/lvp_icd.json" \
+  --library-path "$PWD/drivers/lib" -- --headless
+```
+
+Each `--library-path DIR` adds one directory to `LD_LIBRARY_PATH`. Each
+`--vulkan-icd FILE` adds one driver manifest to `VK_DRIVER_FILES`. The profiler
+joins each list with colons in command-line order, even when the options are
+interleaved. It sets these variables only for the executable and ignores the
+caller's values. An omitted list leaves that variable unset.
+
+Quote paths with spaces. Supply one nonempty path per option, without `:`
+or `;`. Prefix a name beginning with `-` with `./`. These options require
+native Linux execution and cannot be used with `--runner`, `prof run` or
+`prof attach`.
 
 ### Run
 
