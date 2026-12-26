@@ -25,7 +25,7 @@ pub fn case(route: String, path: String, gated: bool, ops: u64, words: u64) -> C
     let id = "synth/\(path)"
     let passes = if string.ends_with(id, "/standalone") {
         2u64
-    } else if shard == "caller" || shard == "framing" {
+    } else if shard == "caller" || shard == "framing" || shard == "dispatch" {
         1u64
     } else {
         0u64
@@ -38,6 +38,12 @@ pub fn case(route: String, path: String, gated: bool, ops: u64, words: u64) -> C
     if passes > 0 {
         list.push(mut metrics, decl.wall_ns("direct_p99_ns"))
         list.push(mut metrics, decl.wall_ns("rust_p99_ns"))
+    }
+    if id != CLOCK {
+        for arm in ["direct", "rust"] {
+            list.push(mut metrics, decl.optional(decl.ratio("\(arm)_instructions_per_op")))
+            list.push(mut metrics, decl.optional(decl.ratio("\(arm)_cycles_per_op")))
+        }
     }
     let mut row = decl.row(family, id, take metrics)
     if !gated {
@@ -115,10 +121,17 @@ fn p99(spec: Case, a: String, b: String) -> Result[u64, String] {
 
 pub type Counters: key {
     instructions: u64,
-    misses: u64
+    cycles: u64
 }
 
-pub const EVENTS: String = "instructions:u,branch-misses:u"
+pub fn best(a: Counters, b: Counters) -> Counters {
+    Counters(
+        instructions: order.min(a.instructions, b.instructions),
+        cycles: order.min(a.cycles, b.cycles),
+    )
+}
+
+pub const EVENTS: String = "instructions:u,cycles:u"
 
 /// Four perf stat -x ';' reports over the sample batches, in launch order.
 /// Check and tail launches do not contribute to these counters.
@@ -131,13 +144,13 @@ pub fn compose_counted(
         return Error("expected four synthetic batch counters")
     }
     let mut line = compose(spec, outs)?
-    string.push(mut line, " pmu")
+    string.push(mut line, " pmu-ic")
     let order = launches(spec)
     for i in 0u64 .. 4 {
         let counts = host.counters.parse_either(reports[i], split(EVENTS, ","))
             ?=> |e| "batch \(i): \(host.counters.count_error_text(e))"
-        if counts[0].value == 0 {
-            return Error("zero batch instructions")
+        if counts[0].value == 0 || counts[1].value == 0 {
+            return Error("zero batch counter")
         }
         string.push(mut line, " \(order[2 + i].0) \(counts[0].value) \(counts[1].value)")
     }
@@ -150,7 +163,7 @@ pub type Window {
     cpu: u64,
     fold: u64,
     metrics: List[model.wire.Metric],
-    /// Optional H/R/R/H diagnostic, kept out of the scheduled timing metrics.
+    /// Raw H/R/R/H reports. A single uncounted box window has none.
     counters: List[Counters]
 }
 
@@ -176,7 +189,7 @@ pub fn decode(spec: Case, images: String, window: u64, line: String) -> Result[W
         21u64
     }
     let counted = list.len(xs) == fields + 13
-        && xs[fields] == "pmu"
+        && xs[fields] == "pmu-ic"
         && xs[0] == "sample"
         && spec.row.id != CLOCK
     if (list.len(xs) != fields && !counted)
@@ -207,13 +220,15 @@ pub fn decode(spec: Case, images: String, window: u64, line: String) -> Result[W
         if counted {
             let at = fields + 1 + 3 * i
             let instructions = count(xs[at + 1])?
-            if xs[at] != arms[i] || instructions == 0 {
+            let cycles = count(xs[at + 2])?
+            if xs[at] != arms[i]
+                || instructions == 0
+                || cycles == 0
+                || instructions > int.U64_MAX / 100
+                || cycles > int.U64_MAX / 100 {
                 return Error("invalid synthetic batch counters")
             }
-            list.push(
-                mut counters,
-                Counters(instructions: instructions, misses: count(xs[at + 2])?),
-            )
+            list.push(mut counters, Counters(instructions: instructions, cycles: cycles))
         }
         if xs[0] == "dry" {
             if raw != "-" {
@@ -247,6 +262,19 @@ pub fn decode(spec: Case, images: String, window: u64, line: String) -> Result[W
         }
         list.push(mut metrics, decl.whole("direct_p99_ns", p99(spec, xs[22], xs[28])?))
         list.push(mut metrics, decl.whole("rust_p99_ns", p99(spec, xs[24], xs[26])?))
+    }
+    if counted {
+        for (arm, i) in [("direct", 0u64), ("rust", 1u64)] {
+            let c = best(counters[i], counters[3 - i])
+            list.push(
+                mut metrics,
+                decl.dec("\(arm)_instructions_per_op", decl.fraction(c.instructions, spec.ops, 6)),
+            )
+            list.push(
+                mut metrics,
+                decl.dec("\(arm)_cycles_per_op", decl.fraction(c.cycles, spec.ops, 6)),
+            )
+        }
     }
     Ok(Window(
         mode: clone(xs[0]),
