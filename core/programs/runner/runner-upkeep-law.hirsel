@@ -786,7 +786,10 @@ fn projector_under_load(
     store.close(take kept)
 }
 
-type UpkeepProxyCmd: send = SetMask(String, Bytes, bool) | LoseSyncAck(Sender[String])
+type UpkeepProxyCmd: send =
+    SetMask(String, Bytes, bool)
+    | LoseSyncAck(Sender[String])
+    | HoldManifest(Sender[()], Receiver[bool])
 
 type UpkeepProxyFile {
     file: HostFile,
@@ -844,6 +847,7 @@ fn upkeep_proxy_serve(
     let mut masked_pack = string.new()
     let mut page_cache: Bytes = list.new()
     let mut lose_sync: Option[Sender[String]] = None
+    let mut hold: Option[(Sender[()], Receiver[bool])] = None
     let mut allow_direct = true
     let mut device_opens = 0u64
     let mut files: Map[u64, UpkeepProxyFile] = map.new()
@@ -859,6 +863,9 @@ fn upkeep_proxy_serve(
                 },
                 LoseSyncAck(take observed) => {
                     lose_sync = Some(take observed)
+                },
+                HoldManifest(take started, take resume) => {
+                    hold = Some((take started, take resume))
                 },
             }
         }
@@ -1055,9 +1062,20 @@ fn upkeep_proxy_serve(
             },
             Sync(file: id) => {
                 let mut entry = option.unwrap(map.remove(mut files, id))
-                let out: DirReply = match host.sync(mut entry.file) {
-                    Ok(()) => Done,
-                    Error(e) => Failed(e),
+                let mut proceed = true
+                if entry.name == "MANIFEST.tmp" {
+                    if let Some((take started, take resume)) = replace(mut hold, None) {
+                        result.unwrap(channel.send(started, ()))
+                        proceed = result.unwrap(channel.receive(resume))
+                    }
+                }
+                let out: DirReply = if proceed {
+                    match host.sync(mut entry.file) {
+                        Ok(()) => Done,
+                        Error(e) => Failed(e),
+                    }
+                } else {
+                    Failed(Closed)
                 }
                 map.insert(mut files, id, take entry)
                 out
@@ -2376,4 +2394,113 @@ fn test_head_recovers_journal_after_transient_cut_refusals(
     )?
     upkeep_journal_liveness_case(tasks, trace_sink, "floor", frame, frame * 2u64, 1u64, 4302u64)?
     upkeep_journal_pin_gate_case(tasks, trace_sink, 4303u64)
+}
+
+@test
+fn head_shutdown_joins_checkpoint_before_reclaim(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    trace_sink: Telemetry,
+) -> Result[(), store.Error] waits {
+    for succeed in [true, false] {
+        let (
+            base,
+            server,
+        ) = fate_crash_mount(tasks, clock, std.sim.fs.new(), std.sim.world.plan(947))
+        let (control, commands): (Sender[UpkeepProxyCmd], Receiver[UpkeepProxyCmd]) = channel.new(1)
+        let (dir, port) = provide.dir(bytes 1048576u64)
+        let proxy = task.spawn(
+            tasks,
+            bytes 2097152u64,
+            base,
+            take port,
+            take commands,
+            upkeep_proxy_serve,
+        )
+        let mut settings = store.default_settings()
+        settings.pack_bytes = Some(65536)
+        settings.checkpoint_bytes = Some(65536)
+        settings.group_commits = Some(1u32)
+        let options = store.writer_opening(Directory, 2147483648u64, settings)
+        let mut db = store.open(tasks, dir, clock, random, options)?
+        let mut decl = store.declare(db, Migrate)?
+        let def = store.declare_table_with(
+            mut decl,
+            "rows",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+        )?
+        let rows = store.finish(mut decl, take def)?
+        let _ = store.seal(mut db, take decl)?
+        let (out, _published): (PublisherPost, PublisherInbox) = publisher_channel(8, RowsOnly)
+        let entries: Registry[(), ()] = registry()
+        let mut hd = law_head(
+            take db,
+            take entries,
+            arc.new(()),
+            take out,
+            head_telemetry(trace_sink, random, 1000000),
+        )
+        store.begin_head_maintenance(mut hd.db)
+        let mut oracle: Map[u64, Bytes] = map.new()
+        let mut seq = 0u64
+        while store.relief_needs_gate(hd.db) limit 128 {
+            let Some(
+                t,
+            ) = upkeep_journal_commit(mut hd.db, rows, mut seq, 2, 1500, mut oracle)? else {
+                fail("head journal filled before the checkpoint pin")
+            }
+            store.durable(mut hd.db, t)?
+        }
+        let (started, waiting): (Sender[()], Receiver[()]) = channel.new(1)
+        let (release, resume): (Sender[bool], Receiver[bool]) = channel.new(1)
+        result.unwrap(channel.send(control, HoldManifest(take started, take resume)))
+        let limits = tend_limits(hd)
+        for _ in 0u64 .. 128 {
+            match store.tend(mut hd.db, limits) {
+                Ok(store.Debt(did: Cut(Publish), ..)) => break,
+                Ok(_) => (),
+                Error(Store(e)) => return Error(e),
+                Error(_) => fail("unexpected projector failure while preparing checkpoint"),
+            }
+        }
+        result.unwrap(channel.receive(waiting))
+        let before = store.accounts(hd.db).journal
+        hd.upkeep.policy.project_commits = 1
+        if !store.head_cut_waiting(hd.db) || interleave_projector(mut hd)? || before == 0 {
+            fail("a stalled manifest held the Head or advanced the reclaim floor")
+        }
+        let (to_head, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1)
+        let orders = place_order()
+        order_head(orders, to_head, false, false, true)
+        result.unwrap(channel.send(release, succeed))
+        let mut no_triggers: Option[triggers.Tables] = None
+        let mut cleanup: Option[(SessionId, CloseCause)] = None
+        let stopped = serve_head(mut hd, take inbox, orders, None, mut no_triggers, mut cleanup)
+        if succeed {
+            let _ = stopped?
+            if store.accounts(hd.db).journal >= before || !store.relief_needs_gate(hd.db) {
+                fail("head shutdown left a successful publication uninstalled")
+            }
+            upkeep_verify_oracle(hd.db, rows, oracle, 947, "head drain")?
+        } else {
+            let Error(Poisoned(Closed)) = stopped else {
+                fail("head shutdown lost the manifest sync error")
+            }
+            if store.accounts(hd.db).journal != before {
+                fail("failed publication reclaimed a journal prefix")
+            }
+        }
+        let Head(db: take kept, ..) = take hd
+        let closed = store.close(take kept)
+        if succeed {
+            closed?
+        }
+        drop(take control)
+        drop(take dir)
+        let _ = result.unwrap(task.join(take proxy))
+        let _ = fate_crash_unmount(take base, take server)
+    }
+    Ok(())
 }

@@ -395,6 +395,7 @@ fn tend2_pin(mut db: Db) -> Result[(), Error] waits {
     assert(option.is_none(db.tend.flight))
     let mut flight = pin_cut(mut db, NoHolderChange, None, cap, limit)?
     flight.commit_pin = true
+    flight.background = db.tend.head
     db.tend.flight = Some(take flight)
     Ok(())
 }
@@ -1599,4 +1600,226 @@ fn test_lockstep_projectors_keep_their_pin_refusals(c: Clock) -> Result[(), Erro
         }
     }
     Ok(())
+}
+
+@test
+fn disk_test_head_cut_workers_keep_the_pinned_prefix(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    for stop in 1u64 .. 5u64 {
+        let path = disk_test_directory(d)
+        let options = win2_open_options()
+        let mut db = open_funded(tasks, path, c, r, clone(options))?
+        let rows = win2_bind_table(mut db)?
+        begin_head_maintenance(mut db)
+        let generation = db.accounting.checkpointed
+        let mut oracle: Map[u64, Bytes] = map.new()
+        let mut step = 0u64
+        while !has_tend_flight(db) limit 512 {
+            let ticket = win2_apply_step(mut db, rows, mut oracle, step, 128)?
+            durable(mut db, ticket)?
+            step += 1
+        }
+        let prefix = accounts(db).journal
+        let floor = journal.first_live(disk_state(db).retention)
+        let mut handoffs = 0u64
+        while handoffs < stop limit 256 {
+            let _ = tend_cut(mut db, 64)?
+            let Some(flight) = view db.tend.flight else {
+                fail("head cut installed before worker handoff")
+            }
+            if option.is_none(cut_signal(flight.work)) {
+                continue
+            }
+            handoffs += 1
+            let stage = work_stage(flight.work)
+            let expected = match stage {
+                Account => 1u64,
+                Layout => 2u64,
+                Emit => 3u64,
+                Install => 4u64,
+                Pin
+                    | Hydrate
+                    | Load
+                    | IndexTables
+                    | IndexDirectory
+                    | Participants
+                    | Staging
+                    | Lineage
+                    | Closure
+                    | Frames
+                    | Lists
+                    | Retire
+                    | Publish
+                    | Remove => 0u64,
+            }
+            if handoffs != expected {
+                fail("head cut skipped a worker stage")
+            }
+            if db.accounting.checkpointed != generation
+                || journal.first_live(disk_state(db).retention) != floor
+                || accounts(db).journal < prefix {
+                fail("head advanced the journal floor before durable install")
+            }
+            if handoffs == 1 {
+                let ticket = win2_apply_step(mut db, rows, mut oracle, step, 128)?
+                durable(mut db, ticket)?
+                step += 1
+            }
+        }
+        let suffix = accounts(db).journal - prefix
+        drain_head_maintenance(mut db)?
+        if has_tend_flight(db)
+            || db.accounting.checkpointed != generation + 1
+            || suffix == 0
+            || accounts(db).journal != suffix {
+            fail("drain did not install exactly the pinned journal prefix")
+        }
+        close_without_cut(take db)?
+        let mut reopened = open_funded(tasks, path, c, r, take options with { create: false })?
+        let bound_rows = table(
+            mut reopened,
+            "win2_rows",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+        )?
+        win2_verify_oracle(reopened, bound_rows, oracle, 128, "drained head cut plus suffix")?
+        close(take reopened)?
+    }
+    Ok(())
+}
+
+@test
+fn disk_test_head_pin_refusal_survives_worker_drain(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let limits = Limits(rows: 64, byte_limit: 2097152, postings: 4096)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let source = lockstep_projectors(mut db, 1)?
+    fill_bytes_rows(mut db, source, 0, 4, 1u8)?
+    begin_head_maintenance(mut db)
+    let asked = step_until_pin_request(mut db, limits)?
+    let generation = db.accounting.checkpointed
+    let floor = journal.first_live(disk_state(db).retention)
+    let mut emitted = false
+    for _ in 0u64 .. 128 {
+        let _ = tend_cut(mut db, limits.rows)?
+        if let Some(CutFlight(work: WorkBgEmit(..), ..)) = view db.tend.flight {
+            emitted = true
+            break
+        }
+    }
+    if !emitted || !pin_in_flight(db, asked) {
+        fail("requested projector pin did not reach the checkpoint worker")
+    }
+    let mut none: Option[Map[u64, page_layout.LocatedFrame]] = None
+    let Error(Full(Allocation(_))) = finish_cut_flight(mut db, refusing_seal, mut none) else {
+        fail("the pin cut did not propagate its seal refusal")
+    }
+    if has_tend_flight(db)
+        || db.accounting.checkpointed != generation
+        || journal.first_live(disk_state(db).retention) != floor
+        || projector_pin_count(db) != 0
+        || option.is_none(map.get(db.tend.pin_refusals, asked)) {
+        fail("refused pin cut published or lost the requesting projector")
+    }
+    let Error(Store(Full(Allocation(_)))) = tend(mut db, limits) else {
+        fail("the projector did not receive its worker cut refusal")
+    }
+    let debt = tend(mut db, limits) ?=> projector_refusal
+    if !idle(debt) || !map.is_empty(db.tend.pin_refusals) || option.is_some(db.tend.pin_request) {
+        fail("the refused pin was reported or requested twice")
+    }
+    let _ = rebuild(mut db, "lane0")?
+    let _ = tend_until_idle(mut db)?
+    drain_head_maintenance(mut db)?
+    if projector_pin_count(db) != 1 {
+        fail("rebuilt projector failed to install its image pin")
+    }
+    close_without_cut(take db)?
+    let reopened = open_funded(tasks, dir, c, r, take options with { create: false })?
+    if projector_pin_count(reopened) != 1 {
+        fail("reopen lost the rebuilt image pin")
+    }
+    close(take reopened)
+}
+
+@test
+fn disk_test_head_recovers_lazy_cut_with_live_edits(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let path = disk_test_directory(d)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, path, c, r, clone(options))?
+    let rows = residency_rows(mut db, 80)?
+    close(take db)?
+    let mut recovered = open_funded(tasks, path, c, r, clone(options))?
+    let held = snapshot(recovered)
+    begin_head_maintenance(mut recovered)
+    tend2_pin(mut recovered)?
+    let mut edited = false
+    let mut loaded = false
+    for _ in 0u64 .. 128 {
+        let _ = tend_cut(mut recovered, 64)?
+        if let Some(CutFlight(work: WorkBgLoad(..), ..)) = view recovered.tend.flight {
+            loaded = true
+            break
+        }
+        if !edited {
+            if let Some(CutFlight(work: WorkBgHydrate(..), ..)) = view recovered.tend.flight {
+                let Committed(
+                    _,
+                ) = run(
+                    mut recovered,
+                    None,
+                    copy_env(rows),
+                    fn(mut tx: Tx, table: Table[u64, Bytes]) -> Result[(), Error] {
+                        put(mut tx, table, 80, residency_value(80))
+                    },
+                )? else {
+                    fail("unable to edit while reading checkpoint pages")
+                }
+                edited = true
+            }
+        }
+    }
+    if !edited || !loaded {
+        fail("recovered cut missed a checkpoint page or index worker")
+    }
+    let logical = accounts(recovered).logical
+    drain_head_maintenance(mut recovered)?
+    if has_lazy_checkpoint(recovered) || accounts(recovered).logical != logical {
+        fail("recovered cut lost the live edit's charge")
+    }
+    // AP15 reports resident images at the published cut, before row 80.
+    let pinned = hydrate_snapshot_roots(mut recovered, held)?
+    let packs = view disk_state(recovered).packs
+    let images = manifest.resident_images([pinned], Some(manifest.pack_lists(packs)))?
+    let storage = manifest.scan_location_storage_charge(manifest.pack_locations(packs))
+    if accounts(recovered).resident != images + storage {
+        fail("recovered cut did not charge exactly its published resident images")
+    }
+    if get(reader(recovered)?, held, rows, 80)? != None {
+        fail("hydration moved the old snapshot to the live head")
+    }
+    residency_check_rows(recovered, held, rows, 80)?
+    residency_check_rows(recovered, snapshot(recovered), rows, 81)?
+    close_without_cut(take recovered)?
+    let reopened = open_funded(tasks, path, c, r, take options with { create: false })?
+    residency_check_rows(reopened, snapshot(reopened), rows, 81)?
+    if accounts(reopened).logical != logical {
+        fail("replayed suffix changed the live edit's charge")
+    }
+    close(take reopened)
 }

@@ -193,15 +193,16 @@ fn upkeep_retain[G: send, H: shareable + inert + send](
 fn interleave_projector[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
 ) -> Result[bool, store.Error] waits {
-    if relieve_turn(mut hd)? {
+    let version = store.main_commit_version(hd.db)
+    if relieve_turn(mut hd, version)? {
         return Ok(true)
     }
     if recover_journal(mut hd)? {
         return Ok(true)
     }
-    if store.export_leased(hd.db)
-        || int.saturating_sub(store.main_commit_version(hd.db), hd.upkeep.project_checked)
-            < hd.upkeep.policy.project_commits {
+    if int.saturating_sub(version, hd.upkeep.project_checked) < hd.upkeep.policy.project_commits
+        || store.export_leased(hd.db)
+        || store.head_cut_waiting(hd.db) {
         return Ok(false)
     }
     // Only a quantum that drains the journal (starting a cut at Pin) or reads
@@ -225,14 +226,14 @@ fn interleave_projector[G: send, H: shareable + inert + send](
 // group.
 fn relieve_turn[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
+    version: u64,
 ) -> Result[bool, store.Error] waits {
-    let version = store.main_commit_version(hd.db)
     if version == hd.upkeep.relieved_at {
         return Ok(false)
     }
     hd.upkeep.relieved_at = version
     let owed = store.relief_quanta(mut hd.db)
-    if owed == 0 {
+    if owed == 0 || store.head_relief_waiting(mut hd.db, owed) {
         return Ok(false)
     }
     hd.upkeep.settled_at = None
@@ -240,7 +241,8 @@ fn relieve_turn[G: send, H: shareable + inert + send](
     let limits = tend_limits(hd)
     let mut ran = 0u64
     for _ in 0 .. owed {
-        if !store.relief_owed(hd.db) {
+        if ran != 0
+            && (!store.relief_owed(hd.db) || store.head_relief_waiting(mut hd.db, owed - ran)) {
             break
         }
         if unreleased(hd) && store.relief_needs_gate(hd.db) {
@@ -252,18 +254,19 @@ fn relieve_turn[G: send, H: shareable + inert + send](
         }
         hd.upkeep.relieved += 1u64
         ran += 1u64
-        let tended = store.tend(mut hd.db, limits)
-        match take tended {
-            Ok(take debt) => {
-                if let Cut(Install) = debt.did {
-                    if option.is_none(hd.last) {
-                        upkeep_release(mut hd)?
-                    }
-                    break
+        match store.tend_one(mut hd.db, limits) {
+            Ok(Cut(Install)) => {
+                if option.is_none(hd.last) {
+                    upkeep_release(mut hd)?
                 }
+                break
             },
+            Ok(Cut(_) | Removed(_) | Projected(..) | Idle) => (),
             Error(Store(Poisoned(e))) => return Error(Poisoned(e)),
-            Error(_) => break,
+            Error(_) => {
+                sync_journal_recovery(mut hd)
+                break
+            },
         }
     }
     hd.upkeep.relief_max_quanta = order.max(hd.upkeep.relief_max_quanta, ran)
@@ -313,7 +316,9 @@ fn recover_journal[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
 ) -> Result[bool, store.Error] waits {
     if !store.journal_recovery_owed(hd.db) {
-        clear_journal_recovery(mut hd)
+        if option.is_some(hd.upkeep.recovery_next_ns) {
+            clear_journal_recovery(mut hd)
+        }
         return Ok(false)
     }
     let now = host.mono_ns(store.claim_clock(hd.db))
@@ -407,7 +412,7 @@ fn tend_quantum[G: send, H: shareable + inert + send](
             false
         },
         Cut(Install) => true,
-        _ => false,
+        Cut(_) | Removed(_) => false,
     }
     if (installed || after != before) && option.is_none(hd.last) {
         upkeep_release(mut hd)?

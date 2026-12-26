@@ -61,6 +61,8 @@ type PendingPinReleases = NoReleases | QueuedReleases(List[String]) | RefusedRel
 // the published names not yet unlinked, and TEND-9's rotation.
 type TendState {
     flight: Option[CutFlight],
+    head: bool,
+    lazy_pack_frames: Option[u64],
     releasing: Option[manifest.LocationRelease],
     purge: Option[PurgePass],
     last_tend_bytes: u64,
@@ -108,6 +110,8 @@ type TendState {
 fn tend_state() -> TendState {
     TendState(
         flight: None,
+        head: false,
+        lazy_pack_frames: None,
         releasing: None,
         purge: None,
         last_tend_bytes: 0,
@@ -215,7 +219,7 @@ type CutSettlement {
 }
 
 // The stage inputs a plan quantum hands to the next one.
-type CutBasis {
+type CutBasis: send {
     staged: pager.TieredCutStage,
     holders: List[manifest.HeldPage],
     heads: u64,
@@ -258,13 +262,38 @@ type LayoutWork =
         data_pages: manifest.PackRun,
     )
 
+type CutWorker[R: send] {
+    worker: Task[Result[R, Error]],
+    done: Receiver[()]
+}
+
+type LayoutJob: send {
+    plan: CutBasis,
+    marks: Map[u64, ()],
+    walk: manifest.FrameWalk,
+    pack_bytes: u64,
+    separate: bool,
+}
+
+type LayoutResult: send {
+    plan: CutBasis,
+    marks: Map[u64, ()],
+    layout: Result[(manifest.PageLocations, manifest.PackRun, manifest.PackRun), Error]
+}
+
+type PublishedCut: send {
+    pack_start: u64,
+    manifest_start: u64,
+    finished: u64,
+    manifest_bytes: u64
+}
+
 type BgEmitJob: send {
     d: Dir,
     id: StoreId,
     cut_plan: manifest.PagedCutLayout,
     buffers: manifest.PackBuffers,
     cleaning: manifest.IndexCleaning,
-    notify: Sender[()],
     clock: Option[Clock],
 }
 
@@ -278,6 +307,8 @@ type BgEmitOut: send {
 
 type CutWork =
     WorkHydrate(cursor: manifest.CutHydration)
+    | WorkBgHydrate(pending: CutWorker[manifest.CutHydration])
+    | WorkBgLoad(pending: CutWorker[manifest.PageLocations])
     | WorkRelease(held: manifest.HydratedCut)
     | WorkLoad(load: Option[CutLoad])
     | WorkParticipants
@@ -296,6 +327,7 @@ type CutWork =
     )
     | WorkAccount(
         cursor: Option[manifest.CutAccount],
+        pending: Option[CutWorker[manifest.CutAccount]],
         staged: pager.TieredCutStage,
         holders: List[manifest.HeldPage],
         branches: List[u32],
@@ -310,6 +342,7 @@ type CutWork =
     )
     | WorkClosure(plan: CutBasis, selection: Option[(manifest.MoveWalk, manifest.Moves)])
     | WorkFrames(plan: CutBasis, attempt: CutAttempt, walk: manifest.FrameWalk)
+    | WorkBgLayout(attempt: CutAttempt, pending: CutWorker[LayoutResult])
     | WorkLayout(plan: CutBasis, attempt: CutAttempt, layout: LayoutWork)
     | WorkLists(
         plan: CutBasis,
@@ -352,6 +385,7 @@ type CutWork =
         plan: CutBasis,
         prepared: PreparedDiskCut,
         settlement: CutSettlement,
+        publishing: Option[CutWorker[PublishedCut]],
         releasing: Option[manifest.LocationRelease],
     )
 
@@ -377,7 +411,8 @@ type CutFlight {
     remaining: u64,
     steps: u64,
     bg_steps: u64,
-    commit_pin: bool
+    commit_pin: bool,
+    background: bool
 }
 
 fn bg_cut_ready(done: Receiver[()]) -> bool {
@@ -387,23 +422,173 @@ fn bg_cut_ready(done: Receiver[()]) -> bool {
     }
 }
 
-// Background worker builds only immutable, unreferenced pack and index files
-// from the pinned cut. The writer alone orders publication, validates
-// generation, syncs durable data/manifest, and advances the reclaim floor.
-fn bg_cut_emit_worker(take job: BgEmitJob) -> Result[BgEmitOut, Error] waits {
-    let BgEmitJob(
-        d,
-        id,
-        cut_plan: take cut_plan,
-        buffers: take buffers,
-        cleaning,
-        notify: take notify,
-        clock,
+fn run_cut_worker[X: send, R: send](
+    take input: X,
+    take notify: Sender[()],
+    run: fn(take X) -> Result[R, Error] waits,
+) -> Result[R, Error] waits {
+    let output = run(take input)
+    drop(take notify)
+    take output
+}
+
+fn start_cut_worker[X: send, R: send](
+    tasks: Tasks,
+    wanted: u64,
+    take job: X,
+    run: fn(take X) -> Result[R, Error] waits,
+) -> Result[CutWorker[R], X] {
+    let chan = manifest.disk_allocation(
+        fn() -> Result[(Sender[()], Receiver[()]), Error] {
+            Ok(channel.new(1))
+        },
+    )
+    let Ok((take notify, take done)) = take chan else {
+        return Error(take job)
+    }
+    let spawned = match task.try_spawn(
+        tasks,
+        bytes wanted,
+        take job,
+        take notify,
+        run,
+        run_cut_worker,
+    ) {
+        Ok(take worker) => Ok(take worker),
+        Error((cap, (take returned, take signal, _))) => {
+            let smaller = int.saturating_sub(cap.available, 1048576u64)
+            if smaller >= 4194304u64 && smaller < wanted {
+                task.try_spawn(
+                    tasks,
+                    bytes smaller,
+                    take returned,
+                    take signal,
+                    run,
+                    run_cut_worker,
+                )
+            } else {
+                return Error(take returned)
+            }
+        },
+    }
+    match take spawned {
+        Ok(take worker) => Ok(CutWorker(worker: take worker, done: take done)),
+        Error((_, (take returned, _, _))) => Error(take returned),
+    }
+}
+
+fn cut_worker_bytes(frames: u64) -> u64 {
+    order.min(
+        67108864u64,
+        order.max(4194304u64, int.saturating_add(int.saturating_mul(frames, 512u64), 2097152u64)),
+    )
+}
+
+fn join_cut_worker[R: send](take worker: Task[Result[R, Error]]) -> Result[R, Error] waits {
+    match task.join(take worker) {
+        Ok(take res) => take res,
+        Error(Failed(causes)) => match manifest.raised_capacity(causes) {
+            Some(problem) => Error(Full(Allocation(problem))),
+            None => fail("store: background cut task failed"),
+        },
+        Error(Cancelled(_)) => Error(Full(Allocation(Capacity(requested: 0, available: 0)))),
+    }
+}
+
+fn hydrate_worker(
+    take cursor: manifest.CutHydration,
+) -> Result[manifest.CutHydration, Error] waits {
+    let mut walk = take cursor
+    while !list.is_empty(walk.stack) forever {
+        task.check_cancel()
+        let _ = manifest.hydration_units(mut walk, 320)?
+    }
+    if walk.catching_up {
+        while !manifest.release_hydration_cache(mut walk, 2048) forever {
+            task.check_cancel()
+        }
+        walk.ready = true
+    }
+    Ok(take walk)
+}
+
+fn load_worker(take cursor: CutLoad) -> Result[manifest.PageLocations, Error] waits {
+    let mut load = take cursor
+    while !read_cut_locations(mut load, 1536)? forever {
+        task.check_cancel()
+    }
+    let CutLoad(index: take complete, ..) = take load
+    manifest.finish_checkpoint_load(take complete)
+}
+
+fn account_worker(take cursor: manifest.CutAccount) -> Result[manifest.CutAccount, Error] waits {
+    let mut at = take cursor
+    while !manifest.account_done(at) forever {
+        task.check_cancel()
+        at = manifest.account_units(take at, 160u64)?
+    }
+    Ok(take at)
+}
+
+fn layout_worker(take job: LayoutJob) -> Result[LayoutResult, Error] waits {
+    let LayoutJob(
+        plan: take plan,
+        marks: take marks,
+        walk: take start,
+        pack_bytes,
+        separate,
     ) = take job
-    let bg_start_ns = match clock {
+    let mut walk = take start
+    let layout = loop forever {
+        task.check_cancel()
+        match manifest.frame_units(
+            plan.base.locations,
+            marks,
+            plan.holders,
+            separate,
+            mut walk,
+            224u64,
+        ) {
+            Ok(false) => (),
+            Ok(
+                true,
+            ) => break plan_cut_layout(
+                plan.base,
+                manifest.planned_frames(take walk),
+                plan.staged.next_pack,
+                pack_bytes,
+                separate,
+            ),
+            Error(take problem) => break Error(take problem),
+        }
+    }
+    Ok(LayoutResult(plan: take plan, marks: take marks, layout: take layout))
+}
+
+fn cut_time(clock: Option[Clock]) -> u64 {
+    match clock {
         Some(c) => host.mono_ns(c),
         None => 0u64,
     }
+}
+
+fn publish_worker(take job: (Dir, Bytes, Option[Clock])) -> Result[PublishedCut, Error] waits {
+    let (d, take raw, clock) = take job
+    let pack_start = cut_time(clock)
+    manifest.sync_pack_directory(d, raw)?
+    let manifest_start = cut_time(clock)
+    manifest.publish_manifest_slots(d, raw)?
+    Ok(PublishedCut(
+        pack_start,
+        manifest_start,
+        finished: cut_time(clock),
+        manifest_bytes: list.len(raw),
+    ))
+}
+
+fn bg_cut_emit_worker(take job: BgEmitJob) -> Result[BgEmitOut, Error] waits {
+    let BgEmitJob(d, id, cut_plan: take cut_plan, buffers: take buffers, cleaning, clock) = take job
+    let bg_start_ns = cut_time(clock)
     let mut bg_steps = 0u64
     let mut layout = take cut_plan
     let mut output = take buffers
@@ -428,11 +613,7 @@ fn bg_cut_emit_worker(take job: BgEmitJob) -> Result[BgEmitOut, Error] waits {
         }
     }
     manifest.finish_index(take writer, mut layout)?
-    let bg_end_ns = match clock {
-        Some(c) => host.mono_ns(c),
-        None => 0u64,
-    }
-    drop(take notify)
+    let bg_end_ns = cut_time(clock)
     Ok(BgEmitOut(
         layout: take layout,
         record: take record,
@@ -442,19 +623,135 @@ fn bg_cut_emit_worker(take job: BgEmitJob) -> Result[BgEmitOut, Error] waits {
     ))
 }
 
-// Cancel and join any in-flight background emit worker before dropping flight
-// state or releasing LOCK. `WorkBgEmit` writes only unreferenced pack/index
-// files and never touches MANIFEST or advances the reclaim floor.
+fn cut_signal(work: CutWork) -> Option[View[Receiver[()]]] in work {
+    match view work {
+        WorkBgHydrate(pending) => Some(view pending.done),
+        WorkBgLoad(pending) => Some(view pending.done),
+        WorkAccount(pending: Some(running), ..) => Some(view running.done),
+        WorkBgLayout(pending, ..) => Some(view pending.done),
+        WorkBgEmit(done, ..) => Some(view done),
+        WorkInstall(publishing: Some(running), ..) => Some(view running.done),
+        WorkHydrate(..)
+            | WorkRelease(..)
+            | WorkLoad(..)
+            | WorkParticipants
+            | WorkStaging(..)
+            | WorkPlanning(..)
+            | WorkAccount(pending: None, ..)
+            | WorkLineage(..)
+            | WorkClosure(..)
+            | WorkFrames(..)
+            | WorkLayout(..)
+            | WorkLists(..)
+            | WorkEmit(..)
+            | WorkIndex(..)
+            | WorkRetire(..)
+            | WorkPublish(..)
+            | WorkInstall(publishing: None, ..) => None,
+    }
+}
+
+fn cut_pending(work: CutWork) -> bool {
+    match cut_signal(work) {
+        Some(done) => !bg_cut_ready(done),
+        None => false,
+    }
+}
+
+/// While a Head owns the writer, paced and tended Directory cuts share one
+/// in-flight worker. Explicit cuts and atomic backends keep their own seals.
+pub fn begin_head_maintenance(mut db: Db) {
+    db.tend.head = true
+    remember_lazy_inventory(mut db)
+}
+
+/// A busy worker leaves ready calls runnable until the finish line is
+/// within one observed gap or dirty images require an immediate cut.
+pub fn head_cut_waiting(db: Db) -> bool {
+    let Some(flight) = view db.tend.flight else {
+        return false
+    }
+    if !cut_pending(flight.work) {
+        return false
+    }
+    let DiskDb(state) = view db.mode else {
+        return false
+    }
+    let room = int.saturating_sub(
+        cut_finish_of(state, db.limits.frame),
+        queue_accounting(state).uncovered,
+    )
+    room > db.tend.largest_gap && !dirty_images_full_of(state)
+}
+
+pub fn drain_head_maintenance(mut db: Db) -> Result[(), Error] waits {
+    db.tend.head = false
+    db.tend.lazy_pack_frames = None
+    let Some(held) = view db.tend.flight else {
+        return Ok(())
+    }
+    if option.is_none(cut_signal(held.work)) {
+        return Ok(())
+    }
+    if let Error(take problem) = healthy(db) {
+        abort_cut_flight(mut db)
+        return Error(take problem)
+    }
+    match finish_closing_cut(mut db) {
+        Ok(()) => Ok(()),
+        Error(take problem) => {
+            owe_cut(mut db, problem)
+            match take problem {
+                Full(_) | Limit(Ids) => Ok(()),
+                take other => Error(take other),
+            }
+        },
+    }
+}
+
+// Never release LOCK while a worker can touch the directory. Once a slot
+// replacement is authorized it must run through both barriers, even on park.
 fn abort_cut_flight(mut db: Db) waits {
     let Some(take flight) = replace(mut db.tend.flight, None) else {
         return ()
     }
     let CutFlight(work: take work, ..) = take flight
     match take work {
+        WorkBgHydrate(pending: CutWorker(worker: take worker, ..)) => {
+            let _ = std.task.cancel_join(take worker)
+        },
+        WorkBgLoad(pending: CutWorker(worker: take worker, ..)) => {
+            let _ = std.task.cancel_join(take worker)
+        },
+        WorkAccount(pending: Some(CutWorker(worker: take worker, ..)), ..) => {
+            let _ = std.task.cancel_join(take worker)
+        },
+        WorkBgLayout(pending: CutWorker(worker: take worker, ..), ..) => {
+            let _ = std.task.cancel_join(take worker)
+        },
         WorkBgEmit(worker: take worker, ..) => {
             let _ = std.task.cancel_join(take worker)
         },
-        _ => (),
+        WorkInstall(publishing: Some(CutWorker(worker: take worker, ..)), ..) => {
+            let _ = task.join(take worker)
+        },
+        WorkHydrate(..)
+            | WorkRelease(..)
+            | WorkLoad(..)
+            | WorkParticipants
+            | WorkStaging(..)
+            | WorkPlanning(..)
+            | WorkAccount(pending: None, ..)
+            | WorkLineage(..)
+            | WorkClosure(..)
+            | WorkFrames(..)
+            | WorkLayout(..)
+            | WorkLists(..)
+            | WorkEmit(..)
+            | WorkIndex(..)
+            | WorkRetire(..)
+            | WorkPublish(..)
+            | WorkInstall(publishing: None, ..) => (),
     }
 }
 
@@ -468,15 +765,15 @@ fn cut_emitted(work: CutWork) -> bool {
 
 fn work_stage(work: CutWork) -> CutStage {
     match work {
-        WorkHydrate(..) | WorkRelease(..) => Hydrate,
-        WorkLoad(..) => Load,
+        WorkHydrate(..) | WorkBgHydrate(..) | WorkRelease(..) => Hydrate,
+        WorkLoad(..) | WorkBgLoad(..) => Load,
         WorkParticipants => Participants,
         WorkStaging(..) | WorkPlanning(..) => Staging,
         WorkAccount(..) => Account,
         WorkLineage(..) => Lineage,
         WorkClosure(..) => Closure,
         WorkFrames(..) => Frames,
-        WorkLayout(..) => Layout,
+        WorkLayout(..) | WorkBgLayout(..) => Layout,
         WorkLists(..) => Lists,
         WorkEmit(..) | WorkBgEmit(..) => Emit,
         WorkIndex(ready: true, ..) => IndexDirectory,
@@ -581,6 +878,7 @@ fn pin_cut(
         steps: 0,
         bg_steps: 0,
         commit_pin: false,
+        background: false,
     ))
 }
 
@@ -604,10 +902,30 @@ fn plan_quantum(
     units: u64,
 ) -> Result[CutWork, Error] waits {
     match take work {
-        WorkHydrate(..) | WorkRelease(..) => fail("store: hydration updates both holder tables"),
+        WorkHydrate(..)
+            | WorkBgHydrate(..)
+            | WorkRelease(..) => fail("store: hydration updates both holder tables"),
+        WorkBgLoad(pending: CutWorker(worker: take worker, ..)) => {
+            let known = join_cut_worker(take worker)?
+            install_cut_locations(mut db, take known)
+            Ok(WorkParticipants)
+        },
         WorkLoad(load: take load) => {
             let Some(take state) = take load else {
-                return Ok(WorkLoad(load: Some(start_cut_load(db)?)))
+                let initial = start_cut_load(db)?
+                if flight.background {
+                    let wanted = cut_worker_bytes(checkpoint_frame_count(db, true))
+                    return match start_cut_worker(
+                        disk_state(db).tasks,
+                        wanted,
+                        take initial,
+                        load_worker,
+                    ) {
+                        Ok(take pending) => Ok(WorkBgLoad(pending: take pending)),
+                        Error(take returned) => Ok(WorkLoad(load: Some(take returned))),
+                    }
+                }
+                return Ok(WorkLoad(load: Some(take initial)))
             }
             match cut_load_units(mut db, take state, order.min(units, 1536))? {
                 Some(take next) => Ok(WorkLoad(load: Some(take next))),
@@ -679,6 +997,7 @@ fn plan_quantum(
             let holders = pager.sealed_cut_holders(take held, staged)?
             Ok(WorkAccount(
                 cursor: None,
+                pending: None,
                 staged: take staged,
                 holders: take holders,
                 branches: take branches,
@@ -687,23 +1006,46 @@ fn plan_quantum(
         },
         WorkAccount(
             cursor: take cursor,
+            pending: take pending,
             staged: take staged,
             holders: take holders,
             branches: take branches,
             heads,
         ) => {
             let installed = disk_state(db).packs
-            let progress = match take cursor {
-                None => manifest.start_account(
-                    installed,
-                    holders,
-                    pager.emitted_blob_packs(staged)?,
-                )?,
-                Some(take state) => manifest.account_units(take state, order.min(units, 160))?,
+            let progress = match take pending {
+                Some(CutWorker(worker: take worker, ..)) => join_cut_worker(take worker)?,
+                None => match take cursor {
+                    None => manifest.start_account(
+                        installed,
+                        holders,
+                        pager.emitted_blob_packs(staged)?,
+                    )?,
+                    Some(take state) => manifest.account_units(take state, order.min(units, 160))?,
+                },
             }
             if !manifest.account_done(progress) {
+                let waiting: (
+                    Option[manifest.CutAccount],
+                    Option[CutWorker[manifest.CutAccount]],
+                ) = if flight.background {
+                    let wanted = cut_worker_bytes(std.omap.len(progress.known.frames.values))
+                    match start_cut_worker(
+                        disk_state(db).tasks,
+                        wanted,
+                        take progress,
+                        account_worker,
+                    ) {
+                        Ok(take running) => (None, Some(take running)),
+                        Error(take returned) => (Some(take returned), None),
+                    }
+                } else {
+                    (Some(take progress), None)
+                }
+                let (take cursor, take pending) = take waiting
                 return Ok(WorkAccount(
-                    cursor: Some(take progress),
+                    cursor: take cursor,
+                    pending: take pending,
                     staged: take staged,
                     holders: take holders,
                     branches: take branches,
@@ -868,6 +1210,28 @@ fn plan_quantum(
         },
         WorkFrames(plan: take plan, attempt: take attempt, walk: take walk) => {
             let separate_levels = purge_active(db) || attempt.moves.spent
+            let (take plan, take attempt, take walk) = if flight.background {
+                let mut held = take attempt
+                let wanted = cut_worker_bytes(std.omap.len(plan.base.locations.frames.values))
+                let job = LayoutJob(
+                    plan: take plan,
+                    marks: replace(mut held.moves.marks, map.new()),
+                    walk: take walk,
+                    pack_bytes: flight.pack_bytes,
+                    separate: separate_levels,
+                )
+                match start_cut_worker(disk_state(db).tasks, wanted, take job, layout_worker) {
+                    Ok(
+                        take pending,
+                    ) => return Ok(WorkBgLayout(attempt: take held, pending: take pending)),
+                    Error(LayoutJob(plan: take restored, marks: take marks, walk: take at, ..)) => {
+                        held.moves.marks = take marks
+                        (take restored, take held, take at)
+                    },
+                }
+            } else {
+                (take plan, take attempt, take walk)
+            }
             let mut cursor = take walk
             match manifest.frame_units(
                 plan.base.locations,
@@ -893,6 +1257,27 @@ fn plan_quantum(
                 Error(
                     take problem,
                 ) => attempt_refused(mut db, take plan, take attempt, take problem),
+            }
+        },
+        WorkBgLayout(attempt: take attempt, pending: CutWorker(worker: take worker, ..)) => {
+            let LayoutResult(
+                plan: take plan,
+                marks: take marks,
+                layout: take layout,
+            ) = join_cut_worker(take worker)?
+            let mut tried = take attempt
+            tried.moves.marks = take marks
+            match take layout {
+                Ok(
+                    (take candidate, take blobs, take data_pages),
+                ) => Ok(WorkLists(
+                    plan: take plan,
+                    attempt: take tried,
+                    candidate: take candidate,
+                    blobs: take blobs,
+                    data_pages: take data_pages,
+                )),
+                Error(take problem) => attempt_refused(mut db, take plan, take tried, take problem),
             }
         },
         WorkLayout(plan: take plan, attempt: take attempt, layout: take layout) => {
@@ -1063,14 +1448,7 @@ fn plan_quantum(
             } else {
                 0u64
             }
-            let emit_outcome: Result[BgEmitOut, Error] = match task.join(take worker) {
-                Ok(take res) => take res,
-                Error(Failed(causes)) => match manifest.raised_capacity(causes) {
-                    Some(problem) => Error(Full(Allocation(problem))),
-                    None => fail("store: background cut emit task failed"),
-                },
-                Error(_) => Error(Full(Allocation(Capacity(requested: 0, available: 0)))),
-            }
+            let emit_outcome = join_cut_worker(take worker)
             if cut_trace_active(db) {
                 record_cut_phase(
                     db,
@@ -1255,7 +1633,9 @@ fn plan_quantum(
                     list.len(prepared.manifest),
                 )
             }
-            // The writer alone syncs the durable pack directory before MANIFEST publish.
+            if flight.background {
+                return Ok(WorkPublish(plan: take plan, prepared: take prepared))
+            }
             let sync_t0 = if cut_trace_active(db) {
                 host.mono_ns(db.clock)
             } else {
@@ -1352,40 +1732,54 @@ fn plan_quantum(
                     0u64,
                 )
             }
-            // The writer alone orders and syncs durable MANIFEST publication.
-            let msync_t0 = if cut_trace_active(db) {
-                host.mono_ns(db.clock)
+            // Publication is authorized only after all fallible install preparation.
+            // No other cut can start until this flight joins both slot barriers.
+            let mut ready = take prepared
+            let manifest_bytes = list.len(ready.manifest)
+            let publishing = if flight.background {
+                let clock = if cut_trace_active(db) {
+                    Some(db.clock)
+                } else {
+                    None
+                }
+                let job = (d, replace(mut ready.manifest, list.new()), clock)
+                let wanted = int.saturating_add(manifest_bytes, 1048576u64)
+                match start_cut_worker(disk_state(db).tasks, wanted, take job, publish_worker) {
+                    Ok(take running) => Some(take running),
+                    Error((_, take raw, _)) => {
+                        ready.manifest = take raw
+                        if let Error(
+                            take problem,
+                        ) = manifest.sync_pack_directory(d, ready.manifest) {
+                            return Error(cut_io_error(mut db, take problem))
+                        }
+                        None
+                    },
+                }
             } else {
-                0u64
+                None
             }
-            let published = manifest.publish_manifest_slots(d, prepared.manifest)
-            if cut_trace_active(db) {
-                record_cut_phase(
-                    db,
-                    flight.generation,
-                    CutManifestSync,
-                    msync_t0,
-                    host.mono_ns(db.clock),
-                    1u64,
-                    list.len(prepared.manifest),
-                )
-            }
-            if let Error(take problem) = take published {
-                return Error(cut_io_error(mut db, take problem))
-            }
-            if prof.enabled() {
-                prof.count(
-                    types.PROF_COUNTER_IO_MAINT_PACK_BYTES,
-                    types.PROF_ENTITY_CHECKPOINT,
-                    flight.generation,
-                    resident_pages,
-                )
-                prof.count(
-                    types.PROF_COUNTER_IO_MAINT_MANIFEST_BYTES,
-                    types.PROF_ENTITY_CHECKPOINT,
-                    flight.generation,
-                    list.len(prepared.manifest),
-                )
+            if option.is_none(publishing) {
+                let msync_t0 = if cut_trace_active(db) {
+                    host.mono_ns(db.clock)
+                } else {
+                    0u64
+                }
+                let published = manifest.publish_manifest_slots(d, ready.manifest)
+                if cut_trace_active(db) {
+                    record_cut_phase(
+                        db,
+                        flight.generation,
+                        CutManifestSync,
+                        msync_t0,
+                        host.mono_ns(db.clock),
+                        1u64,
+                        manifest_bytes,
+                    )
+                }
+                if let Error(take problem) = take published {
+                    return Error(cut_io_error(mut db, take problem))
+                }
             }
             let account = txn.PinnedCutAccount(
                 pin_changes: flight.changes,
@@ -1395,7 +1789,8 @@ fn plan_quantum(
             Ok(WorkInstall(
                 releasing: take releasing,
                 plan: take basis,
-                prepared: take prepared,
+                prepared: take ready,
+                publishing: take publishing,
                 settlement: CutSettlement(
                     account,
                     banks: take banks,
@@ -1408,21 +1803,21 @@ fn plan_quantum(
     }
 }
 
-// Attempt to offload WorkEmit + WorkIndex (immutable pack & index builds from
-// the pinned cut) onto a background worker task. The writer alone still runs
-// WorkRetire (`sync_pack_directory`), WorkPublish (generation validation +
-// `publish_manifest_slots`), and WorkInstall (reclaim floor advance).
+// Move the already reserved buffers and pack frontier to a single emitter.
 fn try_start_bg_emit_in_flight(mut db: Db) -> Result[bool, Error] waits {
-    if !directory_journal(db) || atomic_cut(db) {
+    let Some(held) = view db.tend.flight else {
         return Ok(false)
     }
-    let eligible = match view db.tend.flight {
-        Some(
-            CutFlight(work: WorkEmit(tiered: 0, emission, plan, ..), delta: NoHolderChange, ..),
-        ) => !emission.emitted && pager.tiered_cut_pack_count(plan.staged) == 0,
-        _ => false,
+    let WorkEmit(tiered: 0, emission, plan, ..) = view held.work else {
+        return Ok(false)
     }
-    if !eligible {
+    if !held.background {
+        let NoHolderChange = view held.delta else {
+            return Ok(false)
+        }
+    }
+    let eligible = !emission.emitted && pager.tiered_cut_pack_count(plan.staged) == 0
+    if !eligible || !directory_journal(db) || atomic_cut(db) {
         return Ok(false)
     }
     let d = match log_directory(db) {
@@ -1431,14 +1826,6 @@ fn try_start_bg_emit_in_flight(mut db: Db) -> Result[bool, Error] waits {
             owe_cut(mut db, problem)
             return Error(take problem)
         },
-    }
-    let chan = manifest.disk_allocation(
-        scoped fn() -> Result[(Sender[()], Receiver[()]), Error] {
-            Ok(channel.new(1))
-        },
-    )
-    let Ok((take notify, take done)) = take chan else {
-        return Ok(false)
     }
     let Some(mut flight) = replace(mut db.tend.flight, None) else {
         return Ok(false)
@@ -1458,13 +1845,7 @@ fn try_start_bg_emit_in_flight(mut db: Db) -> Result[bool, Error] waits {
         + list.len(cut_plan.data_pages.frames)
         + list.len(cut_plan.lists.run_packs.frames)
     let est_bg_steps = order.max(10u64, total_frames / 64 + total_frames / 256 + 4)
-    let wanted = order.min(
-        67108864u64,
-        order.max(
-            4194304u64,
-            int.saturating_add(int.saturating_mul(total_frames, 512u64), 2097152u64),
-        ),
-    )
+    let wanted = cut_worker_bytes(total_frames)
     let cleaning = if purge_active(db) {
         manifest.EraseTables
     } else {
@@ -1476,7 +1857,6 @@ fn try_start_bg_emit_in_flight(mut db: Db) -> Result[bool, Error] waits {
         cut_plan: take cut_plan,
         buffers: take buffers,
         cleaning,
-        notify: take notify,
         clock: if cut_trace_active(db) {
             Some(db.clock)
         } else {
@@ -1484,19 +1864,8 @@ fn try_start_bg_emit_in_flight(mut db: Db) -> Result[bool, Error] waits {
         },
     )
     let tasks = disk_state(db).tasks
-    let spawned = match task.try_spawn(tasks, bytes wanted, take job, bg_cut_emit_worker) {
-        Ok(take worker) => Ok(take worker),
-        Error((cap, take returned)) => {
-            let smaller = int.saturating_sub(cap.available, 1048576u64)
-            if smaller >= 4194304u64 {
-                task.try_spawn(tasks, bytes smaller, take returned, bg_cut_emit_worker)
-            } else {
-                Error((cap, take returned))
-            }
-        },
-    }
-    match take spawned {
-        Ok(take worker) => {
+    match start_cut_worker(tasks, wanted, take job, bg_cut_emit_worker) {
+        Ok(CutWorker(worker: take worker, done: take done)) => {
             flight.steps += 1
             flight.bg_steps = est_bg_steps
             flight
@@ -1514,7 +1883,7 @@ fn try_start_bg_emit_in_flight(mut db: Db) -> Result[bool, Error] waits {
             db.tend.flight = Some(take flight)
             Ok(true)
         },
-        Error((_, BgEmitJob(cut_plan: take cut_plan, buffers: take buffers, ..))) => {
+        Error(BgEmitJob(cut_plan: take cut_plan, buffers: take buffers, ..)) => {
             flight
                 .work = WorkEmit(
                 plan: take plan,
@@ -1778,7 +2147,7 @@ fn install_cut(
     mut db: Db,
     take flight: CutFlight,
     mut emitted_out: Option[Map[u64, page_layout.LocatedFrame]],
-) -> Result[Ticket, Error] {
+) -> Result[Ticket, Error] waits {
     let CutFlight(
         work: take work,
         delta: take delta,
@@ -1793,8 +2162,54 @@ fn install_cut(
         plan: take plan,
         prepared: take prepared,
         settlement: take settlement,
+        publishing: take publishing,
     ) = take work else {
         fail("store: a cut installs only after its publish")
+    }
+    let manifest_bytes = if let Some(CutWorker(worker: take worker, ..)) = take publishing {
+        let published = match task.join(take worker) {
+            Ok(Ok(times)) => times,
+            Ok(Error(take problem)) => return Error(cut_io_error(mut db, take problem)),
+            Error(Failed(_))
+                | Error(Cancelled(_)) => return Error(cut_io_error(mut db, Io(Closed))),
+        }
+        if cut_trace_active(db) && published.pack_start != 0 {
+            record_cut_phase(
+                db,
+                generation,
+                CutPackSync,
+                published.pack_start,
+                published.manifest_start,
+                1,
+                0,
+            )
+            record_cut_phase(
+                db,
+                generation,
+                CutManifestSync,
+                published.manifest_start,
+                published.finished,
+                1,
+                published.manifest_bytes,
+            )
+        }
+        published.manifest_bytes
+    } else {
+        list.len(prepared.manifest)
+    }
+    if prof.enabled() {
+        prof.count(
+            types.PROF_COUNTER_IO_MAINT_PACK_BYTES,
+            types.PROF_ENTITY_CHECKPOINT,
+            generation,
+            settlement.resident_pages,
+        )
+        prof.count(
+            types.PROF_COUNTER_IO_MAINT_MANIFEST_BYTES,
+            types.PROF_ENTITY_CHECKPOINT,
+            generation,
+            manifest_bytes,
+        )
     }
     let CutBasis(staged: take staged, ..) = take plan
     let PreparedDiskCut(
@@ -1823,6 +2238,7 @@ fn install_cut(
             install_tiered_compaction(mut state, take candidate)
         },
     )
+    remember_lazy_inventory(mut db)
     db.tend.releasing = take releasing
     let mut staged_now = take staged
     if option.is_some(emitted_out) {
@@ -2060,7 +2476,11 @@ fn cut_quantum(
         _ => false,
     }
     let loading = match work {
-        WorkHydrate(..) | WorkRelease(..) | WorkLoad(..) => true,
+        WorkHydrate(..)
+            | WorkBgHydrate(..)
+            | WorkRelease(..)
+            | WorkLoad(..)
+            | WorkBgLoad(..) => true,
         _ => false
     }
     let is_plan_phase = match work {
@@ -2073,6 +2493,9 @@ fn cut_quantum(
         0u64
     }
     let next_work = match take work {
+        WorkBgHydrate(pending: CutWorker(worker: take worker, ..)) => {
+            WorkHydrate(cursor: join_cut_worker(take worker)?)
+        },
         WorkHydrate(cursor: take cursor) => {
             let mut walk = take cursor
             if walk.ready {
@@ -2081,8 +2504,24 @@ fn cut_quantum(
                 hydrate_live_holders(mut db, mut held.loaded, Some(held.added))?
                 WorkRelease(held: take held)
             } else if !list.is_empty(walk.stack) {
-                let _ = manifest.hydration_units(mut walk, order.min(units, 320))?
-                WorkHydrate(cursor: take walk)
+                if flying.background {
+                    let wanted = cut_worker_bytes(checkpoint_frame_count(db, true))
+                    match start_cut_worker(
+                        disk_state(db).tasks,
+                        wanted,
+                        take walk,
+                        hydrate_worker,
+                    ) {
+                        Ok(take pending) => WorkBgHydrate(pending: take pending),
+                        Error(mut returned) => {
+                            let _ = manifest.hydration_units(mut returned, order.min(units, 320))?
+                            WorkHydrate(cursor: take returned)
+                        },
+                    }
+                } else {
+                    let _ = manifest.hydration_units(mut walk, order.min(units, 320))?
+                    WorkHydrate(cursor: take walk)
+                }
             } else if !walk.catching_up && has_lazy_checkpoint(db) {
                 let roots = types.capacity(pages.state_roots(types.capacity(current_state(db))?))?
                 let Some(lazy) = view disk_state(db).lazy else {
@@ -2155,12 +2594,13 @@ fn finish_cut_flight(
             return Ok(None)
         }
         let releasing = released_pin_names(db, flight.delta)
+        let asked = projector_pin_of(flight.delta)
         match cut_quantum(mut db, take flight, write_seal, mut emitted_out, db.limits.frame) {
             Ok(Some(t)) => return Ok(Some(t)),
             Ok(None) => (),
             Error(take problem) => {
                 keep_refused_releases(mut db, releasing)
-                return Error(take problem)
+                return Error(refuse_requested_pin(mut db, take asked, take problem))
             },
         }
     }
@@ -2309,6 +2749,9 @@ fn tend_cut(mut db: Db, units: u64) -> Result[CutStage, Error] waits {
 // re-bases a head that changed after the pin (§13.10a).
 fn tend_cut_quantum(mut db: Db, units: u64) -> Result[CutStage, Error] waits {
     let mut none: Option[Map[u64, page_layout.LocatedFrame]] = None
+    if db.tend.head && try_start_bg_emit_in_flight(mut db)? {
+        return Ok(Emit)
+    }
     match replace(mut db.tend.flight, None) {
         Some(take flight) => {
             let ran = work_stage(flight.work)
@@ -2350,7 +2793,8 @@ fn tend_cut_quantum(mut db: Db, units: u64) -> Result[CutStage, Error] waits {
             }
             let limit = cut_output_bytes(pack_bytes, db.limits)
             match pin_cut(mut db, take requested, target, pack_bytes, limit) {
-                Ok(take flight) => {
+                Ok(mut flight) => {
+                    flight.background = db.tend.head
                     db.tend.flight = Some(take flight)
                 },
                 Error(take problem) => {
@@ -2678,17 +3122,22 @@ pub fn journal_recovery_owed(db: Db) -> bool {
     let DiskDb(state) = view db.mode else {
         return false
     }
-    let Ok(()) = healthy(db) else {
-        return false
-    }
     let queue = queue_accounting(state)
-    !cut_owed_of(db, state, queue)
-        && queue.uncovered >= journal_high_water_of(state, db.limits.frame)
+    queue.uncovered >= journal_high_water_of(state, db.limits.frame)
+        && !cut_owed_of(db, state, queue)
+        && result.is_ok(healthy(db))
 }
 
 /// Runs at most one quantum of maintenance (STORE-SPEC TEND-1) and returns
 /// what it did and the debt that remains.
 pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]] waits {
+    let did = tend_one(mut db, limits)?
+    Ok(tend_debt(db, take did))
+}
+
+/// Run one quantum without walking every registered projector for a debt
+/// report. A Head paying byte-paced relief already knows the owed class.
+pub fn tend_one(mut db: Db, limits: Limits) -> Result[Tended, ProjectError[Error]] waits {
     if limits.rows == 0 {
         return Error(Store(Missing("rows")))
     }
@@ -2703,10 +3152,9 @@ pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]] wai
         // this Db, so a tend with no debt still lets one of them look.
         if follower_watched(db) {
             hydrate_checkpoint_holders(mut db) ?=> Store
-            let did = tend_projector(mut db, limits)?
-            return Ok(tend_debt(db, take did))
+            return tend_projector(mut db, limits)
         }
-        return Ok(tend_debt(db, Idle))
+        return Ok(Idle)
     }
     db.tend.served = class
     let did = match class {
@@ -2782,7 +3230,7 @@ pub fn tend(mut db: Db, limits: Limits) -> Result[Debt, ProjectError[Error]] wai
             tend_projector(mut db, limits)?
         },
     }
-    Ok(tend_debt(db, take did))
+    Ok(take did)
 }
 
 // A sealed declaration's projectors replace the registered ones, and each
@@ -2821,6 +3269,8 @@ fn install_projectors(mut db: Db, take registered: List[DeclaredProjector]) {
         None => false,
     }
     if drop_flight {
+        // CONC-8 joins a discarded pin's worker before its reserved pack
+        // names can be used again. Authorized publications stay in flight.
         db.tend.flight = None
     }
     queue_unowned_pin_releases(mut db, previous)

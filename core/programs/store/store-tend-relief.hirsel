@@ -174,7 +174,7 @@ fn tend_cut_ready_of(db: Db, state: DiskState, queue: journal.QueueAccounting) -
         return false
     }
     if queue.since_cut == queue.uncovered
-        && queue.since_cut > spread_start_of(state)
+        && queue.since_cut > spread_start_of(db, state)
         && spread_cut_of(db, state) {
         return true
     }
@@ -262,13 +262,13 @@ fn cut_finish(db: Db) -> u64 {
     cut_finish_of(state, db.limits.frame)
 }
 
-fn spread_start_of(state: DiskState) -> u64 {
+fn spread_start_of(db: Db, state: DiskState) -> u64 {
     let mark = state.options.checkpoint_bytes
     let lazy = match view state.lazy {
         Some(_) => true,
         None => false,
     }
-    if lazy && checkpoint_frame_count_of(state, true) >= 131072 {
+    if lazy && checkpoint_frame_count_of(db, state, true) >= 131072 {
         return mark / 4
     }
     mark
@@ -278,7 +278,7 @@ fn spread_start(db: Db) -> u64 {
     let DiskDb(state) = view db.mode else {
         fail("store: a disk store is required")
     }
-    spread_start_of(state)
+    spread_start_of(db, state)
 }
 
 fn spread_due_of(db: Db, state: DiskState, queue: journal.QueueAccounting) -> bool {
@@ -295,7 +295,7 @@ fn spread_due_of(db: Db, state: DiskState, queue: journal.QueueAccounting) -> bo
     }
     (
         queue.since_cut > mark
-            || (queue.since_cut == queue.uncovered && queue.since_cut > spread_start_of(state))
+            || (queue.since_cut == queue.uncovered && queue.since_cut > spread_start_of(db, state))
     )
         && !atomic_cut_of(db, state)
 }
@@ -333,23 +333,45 @@ fn note_relief_progress(mut db: Db) {
     }
 }
 
-fn checkpoint_frame_count_of(state: DiskState, loading: bool) -> u64 {
+fn inventory_frames(state: DiskState) -> u64 {
     let known = manifest.pack_locations(state.packs)
-    let mut frames = std.omap.len(known.frames.values)
-    if loading {
-        let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
-        while let Some((_, pack)) = std.omap.next(mut inventory) forever {
-            frames += int.widen(pack.frames)
-        }
+    let mut frames = 0u64
+    let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
+    while let Some((_, pack)) = std.omap.next(mut inventory) forever {
+        frames += int.widen(pack.frames)
     }
     frames
+}
+
+// The lazy spread threshold is checked on every commit. Its pack inventory
+// changes at installation, while the loaded frame count can grow independently.
+fn remember_lazy_inventory(mut db: Db) {
+    db.tend.lazy_pack_frames = match view db.mode {
+        DiskDb(
+            state,
+        ) if db.tend.head && option.is_some(state.lazy) => Some(inventory_frames(state)),
+        DiskDb(_) | MemoryDb | CheckedMemoryDb(_) | OverlayDb(_) => None,
+    }
+}
+
+fn checkpoint_frame_count_of(db: Db, state: DiskState, loading: bool) -> u64 {
+    let known = manifest.pack_locations(state.packs)
+    let frames = std.omap.len(known.frames.values)
+    if !loading {
+        return frames
+    }
+    frames
+        + match db.tend.lazy_pack_frames {
+            Some(held) => held,
+            None => inventory_frames(state),
+        }
 }
 
 fn checkpoint_frame_count(db: Db, loading: bool) -> u64 {
     let DiskDb(state) = view db.mode else {
         fail("store: a disk store is required")
     }
-    checkpoint_frame_count_of(state, loading)
+    checkpoint_frame_count_of(db, state, loading)
 }
 
 fn initial_cut_steps_of(
@@ -391,7 +413,7 @@ fn initial_cut_steps(db: Db, loading: bool, frames: u64) -> u64 {
 
 fn minimum_cut_steps(work: CutWork) -> u64 {
     match work {
-        WorkHydrate(..) | WorkRelease(..) | WorkLoad(..) => 19,
+        WorkHydrate(..) | WorkBgHydrate(..) | WorkRelease(..) | WorkLoad(..) | WorkBgLoad(..) => 19,
         WorkParticipants => 18,
         WorkStaging(..) => 17,
         WorkPlanning(..) => 16,
@@ -399,7 +421,7 @@ fn minimum_cut_steps(work: CutWork) -> u64 {
         WorkLineage(..) => 14,
         WorkClosure(..) => 13,
         WorkFrames(..) => 12,
-        WorkLayout(..) => 9,
+        WorkLayout(..) | WorkBgLayout(..) => 9,
         WorkLists(..) => 8,
         WorkEmit(..) => 7,
         WorkBgEmit(..) => 5,
@@ -483,7 +505,7 @@ pub fn relief_quanta(mut db: Db) -> u64 {
                 state,
                 uncovered,
                 loading,
-                checkpoint_frame_count_of(state, loading),
+                checkpoint_frame_count_of(db, state, loading),
             )
         } else {
             1
@@ -574,7 +596,7 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
         }
     }
     let spread = if drop_pin {
-        db.tend.flight = None
+        abort_cut_flight(mut db)
         spread_due(db)
     } else {
         spread
@@ -591,7 +613,7 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
     if !forced && !finish && finish_mark - uncovered_now > 262144 {
         let hydrate_or_load = match view db.tend.flight {
             Some(held) => match view held.work {
-                WorkHydrate(..) | WorkLoad(..) => true,
+                WorkHydrate(..) | WorkBgHydrate(..) | WorkLoad(..) | WorkBgLoad(..) => true,
                 _ => false,
             },
             None => false,
@@ -689,9 +711,8 @@ fn mark_cut_wait(waiting: u64, batch: u64, edge: u64) noalloc {
 }
 
 // Reap an already-finished background emit into WorkRetire without blocking,
-// performing any sync, or charging paced quanta. The writer alone then drives
-// WorkRetire (`sync_pack_directory`), WorkPublish (validation + manifest
-// slots), and WorkInstall (reclaim floor advance) across paced quanta.
+// performing any sync, or charging paced quanta. Publication and the
+// reclaim floor still require separate paced quanta.
 fn poll_bg_emit_done(mut db: Db) -> Result[(), Error] waits {
     let ready = match view db.tend.flight {
         Some(CutFlight(work: WorkBgEmit(done, ..), ..)) => bg_cut_ready(done),
@@ -705,6 +726,30 @@ fn poll_bg_emit_done(mut db: Db) -> Result[(), Error] waits {
         Error(Full(_)) | Error(Limit(Ids)) => Ok(()),
         Error(take problem) => Error(take problem),
     }
+}
+
+fn credit_cut_worker(mut db: Db, credit: u64) {
+    if let Some(mut flight) = db.tend.flight {
+        flight
+            .remaining = order.max(
+            int.saturating_sub(flight.remaining, credit),
+            minimum_cut_steps(flight.work),
+        )
+    }
+}
+
+pub fn head_relief_waiting(mut db: Db, credit: u64) -> bool {
+    if !head_cut_waiting(db) {
+        return false
+    }
+    // Early relief has no separate finish line below high-water. A burst
+    // earning multiple quanta must run them before the next admission.
+    if credit > 1 && !spread_due(db) {
+        return false
+    }
+    credit_cut_worker(mut db, credit)
+    note_relief_progress(mut db)
+    true
 }
 
 fn relieve_cut(mut db: Db, mut quanta: u64, owed: u64, finish: bool) -> Result[(), Error] waits {
@@ -722,25 +767,15 @@ fn relieve_cut(mut db: Db, mut quanta: u64, owed: u64, finish: bool) -> Result[(
         let blocking = cut_forced(db, 0) || finish
         if !blocking {
             let bg_action: u8 = match view db.tend.flight {
-                Some(CutFlight(work: WorkBgEmit(done, ..), ..)) => if bg_cut_ready(done) {
-                    0u8
-                } else {
-                    1u8
-                },
-                Some(CutFlight(work: WorkEmit(..), ..)) => 2u8,
+                Some(held) if cut_pending(held.work) => 1u8,
+                Some(CutFlight(work: WorkEmit(..), ..)) if !db.tend.head => 2u8,
                 _ => 0u8,
             }
             if bg_action == 1u8 {
                 let credit = int.saturating_sub(owed, quanta)
                 if credit != 0 {
                     quanta += credit
-                    if let Some(mut flight) = db.tend.flight {
-                        flight
-                            .remaining = order.max(
-                            int.saturating_sub(flight.remaining, credit),
-                            minimum_cut_steps(flight.work),
-                        )
-                    }
+                    credit_cut_worker(mut db, credit)
                 }
                 break
             }
