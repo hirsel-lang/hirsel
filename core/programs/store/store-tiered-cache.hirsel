@@ -502,9 +502,12 @@ pkg fn tiered_cache_evict(mut pager_cache: TieredCache) -> Result[bool, store.Er
 
 // The shared room left once enough frames are evicted for `extra` more bytes
 // (and, for `slot`, one more frame under the count cap). A frame whose last
-// holder let go since the last walk of `overlap` still counts. For a page that
-// costs at most its place in the cache, so its walk may wait. A Reader's grant
-// would be refused, so it always walks.
+// holder let go since the last walk of `overlap` still counts. When the room
+// already fits `extra`, an offered page waits until its amortized visits cover
+// `overlap`; before evicting cached frames or refusing for lack of room, an
+// unrefreshed non-empty `overlap` is walked first so released frames never
+// drain live S3-FIFO entries or cause spurious refusals. A Reader's grant
+// always walks `overlap`.
 fn tiered_cache_room(
     mut pager_cache: TieredCache,
     extra: u64,
@@ -512,26 +515,26 @@ fn tiered_cache_room(
 ) -> Result[u64, store.Error] waits {
     tiered_cache_refresh_grants(mut pager_cache)
     pager_cache.offered += 1
-    let overlap_before = pager_cache.overlap_bytes
-    let overlap_pressure = pager_cache.overlap_bytes >
-        (pager_cache.shared_bytes - pager_cache.reader_reserved) / 2
-    if !slot
-        || list.len(pager_cache.overlap) <= pager_cache.offered * TIERED_OVERLAP_VISITS
-        || overlap_pressure {
+    let mut refreshed_overlap = false
+    if !slot || list.len(pager_cache.overlap) <= pager_cache.offered * TIERED_OVERLAP_VISITS {
         tiered_cache_refresh_overlap(mut pager_cache)
+        refreshed_overlap = true
     }
-    let overlap_held = list.len(pager_cache.overlap) != 0
-        && pager_cache.overlap_bytes == overlap_before
     loop forever {
         let available = pager_cache.shared_bytes -
             pager_cache.reader_reserved -
             pager_cache.overlap_bytes -
             pager_cache.policy.used
         let counted = !slot || s3fifo_len(pager_cache.policy) < TIERED_CACHE_FRAMES_MAX
-        if overlap_held && available < extra {
+        if available >= extra && counted {
             return Ok(available)
         }
-        if (available >= extra && counted) || !tiered_cache_evict(mut pager_cache)? {
+        if available < extra && !refreshed_overlap && pager_cache.overlap_bytes != 0 {
+            tiered_cache_refresh_overlap(mut pager_cache)
+            refreshed_overlap = true
+            continue
+        }
+        if !tiered_cache_evict(mut pager_cache)? {
             return Ok(available)
         }
     }
