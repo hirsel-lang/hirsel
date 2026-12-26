@@ -367,13 +367,13 @@ fn native_owned_body(
     c: check.Checked,
     ids: Indices,
     index: u64,
+    from: NativeSource,
     view_ptr: bool,
     can_finalize: bool,
     take trace: Option[NativeTrace],
 ) -> Result[Writer, Issue] {
-    let sig = view c.signatures[index]
-    let base = c.local_base[index]
-    let mut w = writer(base, next_row(ids))
+    let sig = view from.sig
+    let mut w = writer(from.base, next_row(ids))
     w.native_trace = take trace
     if can_finalize {
         for (t, layout) in ids.fixed {
@@ -407,7 +407,7 @@ fn native_owned_body(
         let home = if let Some(layout) = declared(c, ids, t) {
             let at = declared_place(mut w, 1, reg, layout.row)
             if mode == source.syntax.TAKE && types.owns(m, c.tys, c.field_ty, t, 0) {
-                track_place_owner(mut w, base + ir.narrow(k), reg, at, layout.row)?
+                track_place_owner(mut w, native_parameter(from, k), reg, at, layout.row)?
             }
             at
         } else if mode == source.syntax.MUT {
@@ -420,10 +420,15 @@ fn native_owned_body(
         w.locals[k] = home
     }
     for k in 0u64 .. list.len(sig.params) {
-        ir.map_insert(mut w.reads, base + ir.narrow(k), None)
+        ir.map_insert(mut w.reads, native_parameter(from, k), None)
     }
+    let own = list.len(sig.params) - list.len(from.captures)
+    for k in 0u64 .. list.len(from.captures) {
+        bind_row(mut w.outer, from.captures[k], w.locals[own + k])
+    }
+    ir.truncate(mut w.locals, own)
     if w.output != check.NONE {
-        w.returned_local = native_destination(m, c, m.functions[index].body)
+        w.returned_local = native_destination(m, c, from.body)
     }
     // Scalar error exits share their return buffer only after the
     // individual paths have discharged their local owners.
@@ -436,7 +441,7 @@ fn native_owned_body(
             Yield(site: check.NONE, first: check.NONE, join: scalar_join(None, result)),
         )
     }
-    let body = m.functions[index].body
+    let body = from.body
     let result = native_as(m, c, ids, mut w, body, sig.result, None)?
     if !lends_result(m, c, ids, ir.narrow(index))
         && types.owns(m, c.tys, c.field_ty, sig.result, 0)
@@ -1297,6 +1302,25 @@ fn native_emit(
     Ok(native_read(out))
 }
 
+// Whether `callee` writes through its later `mut` argument nothing that its earlier one lends.
+fn native_arguments_apart(
+    m: source.syntax.Module,
+    c: check.Checked,
+    callee: Option[u64],
+    args: source.syntax.Range,
+    j: u64,
+    later: u64,
+) -> bool {
+    let Some(f) = callee else {
+        return false
+    }
+    let root = native_root(m, c, m.args[j].value)
+    let low = check.low(args)
+    root != check.NONE
+        && root == native_root(m, c, m.args[later].value)
+        && lower.native_parameters_apart(m, c, f, args, j - low, later - low, int.widen(root))
+}
+
 // A later argument can modify an earlier loan. Snapshot only the
 // overlapping lanes and keep the original owner through the call.
 fn native_input(
@@ -1307,6 +1331,7 @@ fn native_input(
     args: source.syntax.Range,
     j: u64,
     id: u32,
+    callee: Option[u64],
 ) -> u32 {
     let a = m.args[j]
     if j + 1 < check.high(args)
@@ -1317,7 +1342,8 @@ fn native_input(
                 let b = m.args[later]
                 if native_may_write(m, c, ids, a.value) && native_changes(m, c, a.value, b.value)
                     || (b.mode == source.syntax.MUT || b.mode == source.syntax.TAKE)
-                        && native_alias(m, c, a.value, b.value) {
+                        && native_alias(m, c, a.value, b.value)
+                        && !native_arguments_apart(m, c, callee, args, j, later) {
                     return snapshot(mut w, layout, id)
                 }
             }
@@ -1452,7 +1478,7 @@ fn native_apply(
             if w.terminated {
                 return Ok(native_read(check.NONE))
             }
-            let id = native_input(m, c, ids, mut w, args, check.low(args) + k, v.id)
+            let id = native_input(m, c, ids, mut w, args, check.low(args) + k, v.id, None)
             let operand = native_arg(c, ids, mut w, actual, id)
             if actual != ty {
                 let at = native_payload(c, ids, mut w, operand.id, actual)?
@@ -1642,7 +1668,6 @@ fn native_invoke(
             )
         }
     }
-    let direct = kind == check.FUNCTION
     let table = kind == check.MAP_CALL || kind == check.MAP_GET || kind == check.MAP_INSERT
     if table
         && target != check.MAP_OP_STRONG
@@ -1657,6 +1682,7 @@ fn native_invoke(
         return Error(Expression(x.index))
     }
     let gives_operands = lower.typed_operands(m, c, x)
+    let direct = kind == check.FUNCTION && !gives_operands
     let spawning = kind == check.HANDLE_TAKE && lower.spawn_member(m, x)
     let spawn_start: u64 = if spawning
         && (
@@ -1681,6 +1707,9 @@ fn native_invoke(
         let a = m.args[j]
         let u: u64 = int.widen(a.value.index)
         let ty = c.types[u]
+        if kind == check.FUNCTION && !direct && c.kind[u] == check.FUNCTION_VALUE {
+            continue
+        }
         if spawning && j + 1 == check.high(args) {
             // The selector can unwind. Evaluate it after the payload and
             // before transferring the input owners to the scheduler.
@@ -1846,7 +1875,13 @@ fn native_invoke(
                 || kind == check.SIMD_CALL
                 || kind == check.LANES_CALL
         ) {
-            id = native_input(m, c, ids, mut w, args, j, id)
+            let function: u64 = int.widen(target)
+            let callee = if direct {
+                Some(function)
+            } else {
+                None
+            }
+            id = native_input(m, c, ids, mut w, args, j, id, callee)
         }
         let arg = native_arg(c, ids, mut w, ty, id)
         if direct
@@ -1872,7 +1907,8 @@ fn native_invoke(
         let take_it = a.mode == source.syntax.TAKE
             || spawning && k >= spawn_start
             || choosing && v.guard == NATIVE_TEMP
-            || direct && c.signatures[int.widen(target)].modes[k] == source.syntax.TAKE
+            || kind == check.FUNCTION
+                && c.signatures[int.widen(target)].modes[k] == source.syntax.TAKE
             || (kind == check.LIST_PUSH || kind == check.REPLACE) && k == 1
             || (kind == check.LIST_INSERT || kind == check.LIST_SET) && k == 2
             || table
@@ -2107,6 +2143,7 @@ fn native_invoke(
     }
     if !(
         native_heap_member(kind)
+            || kind == check.FUNCTION
             || kind == check.LIST_LEN
             || kind == check.LIST_IS_EMPTY
             || kind == check.LIST_CAPACITY
@@ -2125,6 +2162,7 @@ fn native_invoke(
     }
     // string.new starts from a static header, but mutation can give it a heap allocation.
     let lent = kind == check.LIST_SLICE
+        || kind == check.FUNCTION && lends_result(m, c, ids, target)
         || kind == check.TEXT_AS_STRING
         || kind == check.LOCAL_TEXT
         || kind == check.HOST_NAME_VIEW
@@ -2771,9 +2809,15 @@ fn native_eval_at(
                     native_yield(m, c, ids, mut w, depth, frame, value, mark)?
                 }
                 ir.truncate(mut w.owned_text, mark)
-                let _ = ir.pop(mut w.loops)
-                let Some(target) = ir.pop(mut w.yields) else {
+                let Some(ended) = ir.pop(mut w.loops) else {
                     return Error(Expression(x.index))
+                }
+                let Some(mut target) = ir.pop(mut w.yields) else {
+                    return Error(Expression(x.index))
+                }
+                if let Some(left) = ended.frame && left.exit != check.NONE {
+                    start(mut w, left.exit, 0)
+                    leg(mut w, mut target.join, check.NONE)?
                 }
                 return native_resume_value(
                     m,
@@ -2794,7 +2838,12 @@ fn native_eval_at(
             native_block(m, c, ids, mut w, x, stmts, tail, t, lend)
         },
         Tuple(..) => native_construct(m, c, ids, mut w, x),
-        Match(subject: v, arms: arms, ..) => native_match(m, c, ids, mut w, x, v, arms, lend),
+        Match(subject: v, arms: arms, ..) => {
+            if let Some(kept) = compute_scalar.kept_arm(m, c, v, arms) {
+                return native_as(m, c, ids, mut w, kept, t, lend)
+            }
+            native_match(m, c, ids, mut w, x, v, arms, lend)
+        },
         Unary(op: op, operand: a, ..) => {
             let input = if op == source.syntax.NOT {
                 native_truth(m, c, ids, mut w, a)?

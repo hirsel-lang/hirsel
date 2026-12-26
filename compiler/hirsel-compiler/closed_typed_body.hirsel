@@ -546,13 +546,98 @@ fn native_type(m: source.syntax.Module, c: check.Checked, mut ids: Indices, t: u
     true
 }
 
+// A body to compile and the locals its parameters bind. A function literal takes its captures
+// after its own parameters: a mutable one by place, any other by value. The bodies after the
+// signatures are finalizers, one per record, and each binds its resource by place.
+pkg type NativeSource {
+    body: source.syntax.ExprId,
+    base: u32,
+    unit: u32,
+    sig: check.Signature,
+    captures: List[u32]
+}
+
+pkg fn native_source(
+    m: source.syntax.Module,
+    c: check.Checked,
+    index: u64,
+) -> Option[NativeSource] {
+    let ns = list.len(c.signatures)
+    if index >= ns {
+        let r = index - ns
+        let dropper = m.records[r].finalizer?
+        let base = c.finalizer_self[r]
+        if base == check.NONE {
+            return None
+        }
+        return Some(NativeSource(
+            body: dropper.body,
+            base: base,
+            unit: m.records[r].unit,
+            sig: check.Signature(
+                params: [c.local_ty[int.widen(base)]],
+                modes: [source.syntax.MUT],
+                result: types.UNIT,
+            ),
+            captures: ir.empty_list(),
+        ))
+    }
+    let sig = view c.signatures[index]
+    let nf = list.len(m.functions)
+    if index < nf {
+        return Some(NativeSource(
+            body: m.functions[index].body,
+            base: c.local_base[index],
+            unit: m.functions[index].unit,
+            sig: clone(sig),
+            captures: ir.empty_list(),
+        ))
+    }
+    let literal = view c.lifted[index - nf]
+    let unit = check.token_unit(m, literal.token)?
+    let mut params: List[u32] = ir.empty_list()
+    let mut modes: List[u8] = ir.empty_list()
+    for k in 1u64 .. list.len(sig.params) {
+        ir.push(mut params, sig.params[k])
+        ir.push(mut modes, sig.modes[k])
+    }
+    for key in literal.captures {
+        let k: u64 = int.widen(key)
+        ir.push(mut params, c.local_ty[k])
+        ir.push(
+            mut modes,
+            if c.local_binding[k] == check.Immutable {
+                source.syntax.PLAIN
+            } else {
+                source.syntax.MUT
+            },
+        )
+    }
+    Some(NativeSource(
+        body: literal.body,
+        base: literal.first,
+        unit: unit,
+        sig: check.Signature(params: take params, modes: take modes, result: sig.result),
+        captures: clone(literal.captures),
+    ))
+}
+
+// The local that parameter `k` of `from` binds.
+pkg fn native_parameter(from: NativeSource, k: u64) -> u32 {
+    let own = list.len(from.sig.params) - list.len(from.captures)
+    if k < own {
+        from.base + ir.narrow(k)
+    } else {
+        from.captures[k - own]
+    }
+}
+
 fn native_signature(
     m: source.syntax.Module,
     c: check.Checked,
     mut ids: Indices,
-    index: u64,
+    sig: check.Signature,
 ) -> bool {
-    let sig = view c.signatures[index]
     if !native_type(m, c, mut ids, sig.result) {
         return false
     }
@@ -574,7 +659,7 @@ fn native_signature(
 fn native_callee(m: source.syntax.Module, c: check.Checked, mut ids: Indices, target: u32) -> bool {
     let at: u64 = int.widen(target)
     if !ir.map_contains(ids.functions, target) {
-        if at >= list.len(m.functions) || !native_signature(m, c, mut ids, at) {
+        if at >= list.len(m.functions) || !native_signature(m, c, mut ids, c.signatures[at]) {
             return false
         }
         let row: u32 = ir.narrow(list.len(ids.member_functions))
@@ -727,6 +812,7 @@ fn native_bindings(
     m: source.syntax.Module,
     c: check.Checked,
     index: u64,
+    from: NativeSource,
     mut ids: Indices,
     mut operations: List[u32],
     mut literals: List[u64],
@@ -737,10 +823,10 @@ fn native_bindings(
     view_ptrs: List[bool],
     tasks: bool,
 ) -> bool {
-    if !native_signature(m, c, mut ids, index) {
+    let sig = view from.sig
+    if !native_signature(m, c, mut ids, sig) {
         return false
     }
-    let sig = view c.signatures[index]
     for k in 0u64 .. list.len(sig.params) {
         if (
             sig.modes[k] == source.syntax.TAKE
@@ -759,7 +845,7 @@ fn native_bindings(
             && c.settled_words[int.widen(sig.result)] >= 64
     let mut reassigned: Map[u32, u32] = map.new()
     let mut transfers: List[(u32, u32)] = []
-    let mut pending: List[source.syntax.ExprId] = [m.functions[index].body]
+    let mut pending: List[source.syntax.ExprId] = [from.body]
     while let Some(x) = ir.pop(mut pending) {
         let i: u64 = int.widen(x.index)
         let t = c.types[i]
@@ -946,7 +1032,7 @@ fn native_bindings(
                     owners = true
                 }
                 if let Some(v) = tail {
-                    if x == m.functions[index].body {
+                    if x == from.body {
                         moved_local(c, mut ids, source.syntax.TAKE, v)
                     } else {
                         native_moved(m, c, mut ids, mut transfers, v)
@@ -1163,7 +1249,7 @@ fn native_bindings(
             },
             Return(value: v, ..) | Break(value: v, ..) => {
                 if let Some(arg) = v {
-                    if ir.map_contains(ids.given_views, m.functions[index].body.index) {
+                    if ir.map_contains(ids.given_views, from.body.index) {
                         if let Return(..) = source.syntax.expr(m, x) {
                             if !native_view_path(m, c, mut ids, arg) {
                                 return false
@@ -1193,6 +1279,11 @@ fn native_bindings(
                 ir.push(mut pending, b)
             },
             Match(subject: v, arms: arms, ..) => {
+                if let Some(kept) = compute_scalar.kept_arm(m, c, v, arms) {
+                    owners = true
+                    ir.push(mut pending, kept)
+                    continue
+                }
                 if types.owns(m, c.tys, c.field_ty, t, 0) {
                     owners = true
                 }
@@ -1241,8 +1332,9 @@ fn native_bindings(
                 }
             },
             Tuple(items: args, ..) | Elements(items: args, ..) | Call(args: args, ..) => {
+                let hook = lower.hook_call(m, c, x)
                 if let Call(callee: f, ..) = source.syntax.expr(m, x) {
-                    if kind != check.FUNCTION {
+                    if kind != check.FUNCTION || hook {
                         ir.push(mut operations, x.index)
                     }
                     if kind == check.FUNCTION && lower.typed_wide_loan(m, c, x, view_ptrs) {
@@ -1267,12 +1359,12 @@ fn native_bindings(
                             ir.map_insert(mut ids.descriptor_ids, (target, ft), target)
                         }
                         owners = true
-                    } else if native_heap_member(kind) {
+                    } else if hook || native_heap_member(kind) {
                         owners = true
                     } else if !native_operation(kind) {
                         return false
                     }
-                    if kind == check.FUNCTION {
+                    if kind == check.FUNCTION && !hook {
                         if !owners && native_overlap(m, c, args) {
                             owners = true
                         }
@@ -1365,6 +1457,9 @@ fn native_bindings(
                 }
                 for k in check.low(args) .. check.high(args) {
                     let arg = m.args[k]
+                    if hook && c.kind[int.widen(arg.value.index)] == check.FUNCTION_VALUE {
+                        continue
+                    }
                     if arg.mode == source.syntax.MUT && native_packed(m, c, arg.value) {
                         owners = true
                     }
@@ -1572,11 +1667,12 @@ pkg fn native_typed_body(
 ) -> Option[NativeBody] {
     let mut graph = pack_export.empty_graph()
     let id: u32 = ir.narrow(index)
+    let from = native_source(m, c, index)?
     ir.push(mut graph.members, id)
     let mut ids = body_indices(m, graph, EvalRun)
     ids.static_string = 0
     ids.release = 0
-    ir.push(mut ids.units, m.functions[index].unit)
+    ir.push(mut ids.units, from.unit)
     ir.push(mut ids.steps, take steps)
     let mut operations: List[u32] = ir.empty_list()
     let mut literals: List[u64] = ir.empty_list()
@@ -1584,8 +1680,9 @@ pkg fn native_typed_body(
     let mut callbacks: Map[u32, source.syntax.Range] = map.new()
     let mut owners = option.is_some(view trace)
         || view_ptr
-        || types.result_parts(c.tys, c.signatures[index].result) != None && cursor_tail(m, c, index)
-    if view_ptr && !native_view_path(m, c, mut ids, m.functions[index].body) {
+        || index >= list.len(m.functions)
+        || types.result_parts(c.tys, from.sig.result) != None && cursor_tail(m, c, index)
+    if view_ptr && !native_view_path(m, c, mut ids, from.body) {
         return None
     }
     let mut fixed_headers = true
@@ -1593,6 +1690,7 @@ pkg fn native_typed_body(
         m,
         c,
         index,
+        from,
         mut ids,
         mut operations,
         mut literals,
@@ -1606,15 +1704,15 @@ pkg fn native_typed_body(
         return None
     }
     let built = if owners {
-        native_owned_body(m, c, ids, index, view_ptr, can_finalize, replace(mut trace, None))
+        native_owned_body(m, c, ids, index, from, view_ptr, can_finalize, replace(mut trace, None))
     } else {
         lower_body(
             m,
             c,
             ids,
-            m.functions[index].body,
-            c.local_base[index],
-            c.signatures[index],
+            from.body,
+            from.base,
+            from.sig,
             0,
             None,
             false,
