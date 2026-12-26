@@ -1521,3 +1521,82 @@ fn disk_test_tend_live_fork_after_pin(
     assert(get(reader(opened)?, snapshot(opened), rows, 1)? == None)
     close(take opened)
 }
+
+// `lanes` Local projectors, each folding "source" into an image of its own.
+fn lockstep_projectors(mut db: Db, lanes: u64) -> Result[Table[u64, Bytes], Error] waits {
+    let mut d = declare(db, Migrate)?
+    let source_decl = declare_table_with(
+        mut d,
+        "source",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
+    let source = finish(mut d, take source_decl)?
+    let generation_key: std.codec.Key[(u32, u64)] = std.codec.key_of()
+    let slots: std.codec.Codec[Slot] = std.codec.of()
+    for lane in 0 .. lanes {
+        let cursor = projection(mut d, "lane\(lane)")?
+        let image_decl = declare_table_with(mut d, "image\(lane)", generation_key, slots)?
+        let image = finish(mut d, take image_decl)?
+        let folds: Fold[
+            Table[(u32, u64), Slot],
+            u64,
+            Bytes,
+            Error,
+        ] = Fold(
+            env: take image,
+            apply: code.describe(bytes_projector_apply_law),
+            merge: code.describe(projector_merge_law),
+            drop: code.describe(projector_drop_law),
+        )
+        projector(mut d, cursor, source, Local, folds, cadence(), PROJECTOR_LAW_STEPS)?
+    }
+    let _ = seal(mut db, take d)?
+    Ok(take source)
+}
+
+// C-5 / TEND-9 for projectors in lockstep on a memory store, whose cut is one
+// quantum: every pin cut is over the resident limit, and each projector's cut
+// is refused before the projector refused ahead of it is served again. Each
+// pin costs one refused cut and one refused step, then `tend` is Idle, and
+// every projector publishes once the space is back and it is rebuilt.
+@test
+fn test_lockstep_projectors_keep_their_pin_refusals(c: Clock) -> Result[(), Error] waits {
+    // A pass takes several pages, so each has its target before the overwrite.
+    let limits = Limits(rows: 64, byte_limit: 2097152, postings: 4096)
+    for lanes in 2u64 .. 4 {
+        let mut db = test_db(c, 1048576)
+        let source = lockstep_projectors(mut db, lanes)?
+        // The rows fill ~65% of the resident limit, so the head fits and the
+        // head with a pinned older image does not.
+        fill_bytes_rows(mut db, source, 0, 220, 1u8)?
+        let _ = step_until_pin_request(mut db, limits)?
+        fill_bytes_rows(mut db, source, 0, 220, 2u8)?
+        let mut refusals = 0u64
+        let mut settled = false
+        for _ in 0u64 .. 64 {
+            match tend(mut db, limits) {
+                Ok(debt) => if idle(debt) {
+                    settled = true
+                    break
+                },
+                Error(Store(Full(Resident(_)))) => {
+                    refusals += 1
+                },
+                Error(take problem) => return Error(projector_refusal(take problem)),
+            }
+        }
+        if !settled || refusals != 2 * lanes {
+            fail("C-5 lockstep: \(lanes) refused pins, \(refusals) refusals, settled \(settled)")
+        }
+        delete_bytes_rows(mut db, source, 20, 220)?
+        for lane in 0 .. lanes {
+            let _ = rebuild(mut db, "lane\(lane)")?
+        }
+        let _ = tend_until_idle(mut db)?
+        if projector_pin_count(db) != lanes {
+            fail("C-5 lockstep: a projector did not publish after its rebuild")
+        }
+    }
+    Ok(())
+}
