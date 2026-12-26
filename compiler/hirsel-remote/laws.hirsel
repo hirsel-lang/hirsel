@@ -230,7 +230,13 @@ fn remote_https(
     Ok(())
 }
 
-fn check_https(n: Net, clock: Clock, tasks: Tasks, d: Dir, r: Random) -> Result[(), String] waits {
+fn open_site(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+) -> Result[(Site, Secret[Bytes]), String] {
     let mut ca = result
         .unwrap(std.https.run_ca(
         provide.random(9049),
@@ -245,7 +251,7 @@ fn check_https(n: Net, clock: Clock, tasks: Tasks, d: Dir, r: Random) -> Result[
     let access = wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?
     let mut public: Bytes = list.with_capacity(32)
     let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
-    let mut site = Site(
+    let site = Site(
         n,
         clock,
         tasks,
@@ -255,6 +261,11 @@ fn check_https(n: Net, clock: Clock, tasks: Tasks, d: Dir, r: Random) -> Result[
         access: take access,
         public: take public,
     )
+    Ok((take site, take key))
+}
+
+fn check_https(n: Net, clock: Clock, tasks: Tasks, d: Dir, r: Random) -> Result[(), String] waits {
+    let (site, key) = open_site(n, clock, tasks, d, r)?
     let hash = std.sha256.hash(b"unit")
     let mut data = packs.sign(
         packs.Row(
@@ -372,6 +383,188 @@ fn workflow(site: Site, r: Random, key: Secret[Bytes], pack: Bytes) -> Result[()
     std.file.remove(site.d, "p-\(std.sha256.hex(pack))") ?=> |_| "pack cleanup"
     std.file.remove(site.d, "c-\(packs.builder_id(site.public))-\(std.sha256.hex(b"scope"))")
         ?=> |_| "catalog cleanup"
+    Ok(())
+}
+
+type Contender: send {
+    s: client.Session,
+    r: Random,
+    key: Secret[Bytes],
+    signer: Bytes,
+    scope: String,
+    name: Bytes,
+    replaces: Option[String],
+}
+
+const LAST_REQUEST: String = "/m/p/0000000000000000000000000000000000000000000000000000000000000000"
+
+fn contend(take c: Contender) -> Result[(), String] waits {
+    let outcome = if option.is_none(c.replaces) {
+        fleet.upload(c.s, c.r, c.key, c.scope, clone(c.name), b"artifact")
+    } else {
+        replace_catalog(c)
+    }
+    let _ = client.request(c.s, "GET", LAST_REQUEST, [], [])?
+    take outcome
+}
+
+fn replace_catalog(c: Contender) -> Result[(), String] waits {
+    let (pack, catalog) = signed_record(c.key, c.r, c.signer, c.scope, c.name, b"artifact")
+    let _ = client.publish(c.s, c.signer, c.scope, pack, catalog, clone(c.replaces))?
+    Ok(())
+}
+
+// A pack that also holds an entry named for the scope, so its bytes and its catalog's
+// differ from what `fleet.upload` writes for the same payload.
+fn signed_record(
+    key: Secret[Bytes],
+    r: Random,
+    signer: Bytes,
+    scope: String,
+    name: Bytes,
+    payload: Bytes,
+) -> (Bytes, Bytes) {
+    let sign = scoped fn(message: Bytes) -> Bytes {
+        let mut signature: Bytes = list.with_capacity(64)
+        let _ = result.unwrap(secret.sign(key, Ed25519, r, message, mut signature))
+        take signature
+    }
+    let entries: List[
+        cli.depot_pack.Entry,
+    ] = [
+        cli.depot_pack.Entry(name: clone(name), payload: clone(payload)),
+        cli.depot_pack.Entry(
+            name: cli.depot_pack.digest(string.as_bytes(scope)),
+            payload: b"second entry",
+        ),
+    ]
+    let pack = cli.depot_pack.seal_pack(take entries, signer, sign)
+    let listed = cli.depot_pack.Listed(
+        digest: cli.depot_pack.digest(pack),
+        size: list.len(pack),
+        index: option.unwrap(cli.depot_pack.index_start(pack)),
+    )
+    let catalog = cli.depot_pack.seal_catalog([take listed], signer, sign)
+    (take pack, take catalog)
+}
+
+// Uploads `artifact` as `name` while a rival publishes `payload` as `rival` in the same
+// scope, just before the upload's request number `landing` is handled.
+fn upload_against(
+    site: Site,
+    r: Random,
+    key: Secret[Bytes],
+    scope: String,
+    rival: Bytes,
+    payload: Bytes,
+    landing: u64,
+    replaces: Option[String],
+) -> Result[Result[(), String], String] waits {
+    let (take owned, address) = host.listen(site.n, std.net.localhost(0), 4) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    let peer = client.Endpoint(
+        source_audience: None,
+        address,
+        authority: "edge.test:\(address.port)",
+        name: "edge.test",
+        trust: Roots(clone(site.roots)),
+        token: result.unwrap(secret.seal(b"test-bearer", "tls_send(edge.test)")),
+    )
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(site.clock), 15000)
+    let hash = std.sha256.hash(b"unit")
+    let work = Contender(
+        s: client.Session(net: site.n, clock: site.clock, peer: take peer, limit: 4096, deadline),
+        r,
+        key: secret.share(key),
+        signer: clone(site.public),
+        scope: clone(scope),
+        name: clone(bytebuf.view_inline(hash, 0, 32)),
+        replaces: clone(replaces),
+    )
+    let path = client.catalog_path(site.public, scope)?
+    let (pack, catalog) = signed_record(key, r, site.public, scope, rival, payload)
+    let create: List[(String, String)] = [("if-none-match", "*")]
+    let store_pack = request("PUT", "/m/p/\(std.sha256.hex(pack))", clone(pack), create)
+    let store_catalog = request("PUT", path, clone(catalog), create)
+    let job = task.spawn(site.tasks, bytes 33554432, take work, contend)
+    let until = At(site.clock, deadline)
+    let mut served = 0u64
+    let mut last = false
+    while !last {
+        let (take socket, _) = host.accept(mut listener, until) ?=> |_| "stalled at \(served)"
+        wire.serve_one(
+            take socket,
+            site.tls,
+            site.access,
+            4096,
+            site.clock,
+            store.admit,
+            scoped fn(req: wire.Request) -> Result[wire.Reply, u16] waits {
+                if served == landing {
+                    assert(store.handle(site.d, site.public, 4096, store_pack)?.status == 201)
+                    assert(store.handle(site.d, site.public, 4096, store_catalog)?.status == 201)
+                }
+                served += 1
+                last = req.path == LAST_REQUEST
+                store.handle(site.d, site.public, 4096, req)
+            },
+        )?
+    }
+    let outcome = task.join(take job) ?=> |_| "contender stopped"
+    let kept = store.handle(site.d, site.public, 4096, request("GET", path, [], []))
+        ?=> |code| "rival catalog HTTP \(code)"
+    assert(kept.body == catalog)
+    Ok(take outcome)
+}
+
+@test
+fn a_publisher_that_loses_the_catalog_race_accepts_only_its_own_payload(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    parent: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let outcome = check_catalog_race(n, clock, tasks, d, r)
+    result.unwrap(std.dir.remove_all(parent, name))
+    take outcome
+}
+
+fn check_catalog_race(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let (site, key) = open_site(n, clock, tasks, d, r)?
+    let unit = std.sha256.hash(b"unit")
+    let name = bytebuf.view_inline(unit, 0, 32)
+    let other = std.sha256.hash(b"other unit")
+    let foreign = bytebuf.view_inline(other, 0, 32)
+    // The upload reads the catalog, puts its pack and then puts its catalog.
+    for landing in 0u64 .. 3 {
+        let same = std.sha256.hex(string.as_bytes("same \(landing)"))
+        assert(upload_against(site, r, key, same, name, b"artifact", landing, None)? == Ok(()))
+        let differs = std.sha256.hex(string.as_bytes("differs \(landing)"))
+        assert(
+            upload_against(site, r, key, differs, name, b"conflicting", landing, None)?
+                == Error("different record already published for this request"),
+        )
+        let absent = std.sha256.hex(string.as_bytes("absent \(landing)"))
+        assert(
+            upload_against(site, r, key, absent, foreign, b"artifact", landing, None)?
+                == Error("catalog PUT HTTP 412"),
+        )
+    }
+    let stale = Some("\"\(std.sha256.hex(b"superseded"))\"")
+    let scope = std.sha256.hex(b"stale")
+    assert(
+        upload_against(site, r, key, scope, name, b"artifact", 0, stale)?
+            == Error("catalog PUT HTTP 412"),
+    )
     Ok(())
 }
 
