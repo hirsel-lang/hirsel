@@ -21,8 +21,8 @@ type LoanTables {
     points: List[LoanPoint],
     after: Map[u32, u64],
     sibling_reads: Map[u32, List[u32]],
-    // Where the body of an arm that lends a place `mut` starts, by its pattern.
-    lending: Map[u32, u64],
+    // Arm entry and the point by which earlier pattern snapshots have been read.
+    lending: Map[u32, (u64, u64)],
     sources: Map[u32, List[u32]]
 }
 
@@ -966,6 +966,46 @@ fn define_pattern(
     next
 }
 
+fn snapshots_before_lend(
+    m: source.syntax.Module,
+    c: Ctx,
+    p: source.syntax.PatId,
+    body: source.syntax.ExprId,
+) -> bool {
+    let at: u64 = int.widen(body.index)
+    if c.item.kind[at] != FUNCTION {
+        return false
+    }
+    let Call(args: r, ..) = source.syntax.expr(m, body) else {
+        return false
+    }
+    let mut lent = false
+    for i in low(r) .. high(r) {
+        let a = m.args[i]
+        let k: u64 = int.widen(a.value.index)
+        if c.item.kind[k] != FIELD
+            || !local_path(m, c, a.value)
+            || !types.plain(m, c.tys, c.field_ty, c.item.types[k]) {
+            return false
+        }
+        if a.mode == source.syntax.MUT {
+            let Some(root) = root_local(m, c, a.value) else {
+                return false
+            }
+            if i == low(r) || !binds(m, c, p, root) {
+                return false
+            }
+            lent = true
+        } else if lent
+            || a.mode != source.syntax.PLAIN
+            || call_param_anchored(m, c, FUNCTION, c.item.target[at], i - low(r))
+            || param_view_ok(m, FUNCTION, c.item.target[at], i - low(r)) {
+            return false
+        }
+    }
+    lent
+}
+
 fn loan_args(
     m: source.syntax.Module,
     c: Ctx,
@@ -989,10 +1029,12 @@ fn loan_args(
         i -= 1
         let a = m.args[i]
         let t = c.item.types[int.widen(a.value.index)]
+        let owned = lends && consumed_record(m, c, at, i - low(r), a)
         if a.mode == source.syntax.VIEW
             || a.mode == source.syntax.TAKE
                 && (scoped_reader(m, c, t) || keeps_view(c, t) || types.scoped_callable(c.tys, t))
             || a.mode == source.syntax.PLAIN
+                && !owned
                 && (
                     !is_scalar_arg_type(c, t)
                         || call_param_anchored(m, c, c.item.kind[at], c.item.target[at], i - low(r))
@@ -1003,6 +1045,7 @@ fn loan_args(
         next = loan_expr(m, c, mut d, a.value, next, done)
         if lends
             && a.mode != source.syntax.MUT
+            && !owned
             && (
                 a.mode != source.syntax.PLAIN
                     || !is_scalar_arg_type(c, t)
@@ -1183,7 +1226,12 @@ fn loan_expr(
                 let a = m.arms[i]
                 let mut arm = loan_expr(m, c, mut d, a.body, out, done)
                 if lends_mut(m, a.pattern) {
-                    ir.map_insert(mut d.tables.lending, a.pattern.index, arm)
+                    let snapshots = if snapshots_before_lend(m, c, a.pattern, a.body) {
+                        out
+                    } else {
+                        arm
+                    }
+                    ir.map_insert(mut d.tables.lending, a.pattern.index, (arm, snapshots))
                 }
                 if let Some(g) = a.guard {
                     if let Some(other) = rest {
@@ -1391,12 +1439,23 @@ fn held_until(
     let SolvedDemand(tables: t, ..) = c.session.demand else {
         return Some(source.syntax.NO_TOKEN)
     }
-    let from = match lent {
-        Some(p) => map.get(t.lending, p.index),
-        None => map.get(t.after, site.index),
-    }
-    let Some(point) = from else {
-        return Some(source.syntax.NO_TOKEN)
+    let point = match lent {
+        Some(p) => {
+            let Some((entry, snapshots)) = map.get(t.lending, p.index) else {
+                return Some(source.syntax.NO_TOKEN)
+            }
+            if f.pattern {
+                snapshots
+            } else {
+                entry
+            }
+        }
+        None => {
+            let Some(after) = map.get(t.after, site.index) else {
+                return Some(source.syntax.NO_TOKEN)
+            }
+            after
+        }
     }
     let mut ids: List[u32] = ir.empty_list()
     if f.pattern {
