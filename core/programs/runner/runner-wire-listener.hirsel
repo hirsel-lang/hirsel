@@ -209,6 +209,7 @@ type ServeRowOp =
     | SeatLink(u64, Option[Bytes], bool)
     | AttachRowCross(u64, Latest[ReleaseWatermark], Latest[Fence])
     | ApplyCrossRoomGrants(u64, u64, List[Option[CrossRoomGrantEntry]])
+    | DeliverQueueSpans(List[CrossReplySpan], Bytes, u64, u64, u64, List[(u64, CrossPreStatus)])
     | DeliverCrossBatch(List[CrossQueueReplyPayload], List[CrossOwnerDeliveryPayload], List[Bytes])
     | WakeHeldPostRows
     | QueueCrossPubCleanup(u64, Option[u32])
@@ -758,12 +759,12 @@ fn serve_rows_head_message(
     match box.unbox(take boxed) {
         PrepareReplies(id, body) => {
             if !cx.cached_watermark.halted {
-                keep_private(mut cx.pending, id, body) ?=> |code| Protocol(code)
+                keep_private_owned(mut cx.pending, id, take body) ?=> |code| Protocol(code)
             }
         },
         ApproveReplies(approval) => {
             if !cx.cached_watermark.halted {
-                approve_private(mut cx.pending, approval, cx.cached_watermark)
+                approve_private_owned(mut cx.pending, take approval, cx.cached_watermark)
                     ?=> |code| Protocol(code)
             }
         },
@@ -793,14 +794,74 @@ fn serve_rows_head_message(
                     )
                 }
             }
-            let CrossReleasedPayload(
+            let payload = match take payload {
+                ReleasedPublication(take ids) => {
+                    let Some(at) = round else {
+                        return Error(Protocol(1011u16))
+                    }
+                    if option.is_some(cx.pending.visible) {
+                        return Error(Protocol(1011u16))
+                    }
+                    cx.pending.visible = Some((at, take ids))
+                    ReleaseOnly
+                },
+                ReleasedPublicationGroup(take ids, take raw) => {
+                    let Some(at) = round else {
+                        return Error(Protocol(1011u16))
+                    }
+                    if option.is_some(cx.pending.visible) {
+                        return Error(Protocol(1011u16))
+                    }
+                    cx.pending.visible = Some((at, take ids))
+                    ReleasedGroup(take raw)
+                },
+                take other => take other,
+            }
+            let CompletedPublication(
                 room_grants: take rgs,
+                queues: take queue_parts,
                 ordered: take ordered,
                 deliveries: take deliveries,
                 blobs: take blobs,
-                ..,
-            ) = complete_publication(mut cx.pending, round, cx.cached_watermark, payload)
+            ) = complete_publication_spans(mut cx.pending, round, cx.cached_watermark, take payload)
                 ?=> |code| Protocol(code)
+            let mut ordered = take ordered
+            let mut queue_parts = take queue_parts
+            if !list.is_empty(queue_parts) && list.is_empty(ordered) && list.is_empty(deliveries) {
+                for take queue in replace(mut queue_parts, list.new()) {
+                    let CompletedQueue(
+                        spans: take spans,
+                        data: take data,
+                        offset,
+                        version,
+                        epoch,
+                        exceptions: take exceptions,
+                    ) = take queue
+                    let _ = step_ops(
+                        front_fence,
+                        DeliverQueueSpans(
+                            take spans,
+                            take data,
+                            offset,
+                            version,
+                            epoch,
+                            take exceptions,
+                        ),
+                        mut queues,
+                    )?
+                }
+            } else {
+                for take queue in replace(mut queue_parts, list.new()) {
+                    expand_completed_queue(mut ordered, take queue)
+                }
+                if !list.is_empty(ordered) || !list.is_empty(deliveries) {
+                    let _ = step_ops(
+                        front_fence,
+                        DeliverCrossBatch(take ordered, take deliveries, take blobs),
+                        mut queues,
+                    )?
+                }
+            }
             for take rg in rgs {
                 let CrossRoomGrantUpdatePayload(
                     row_id: rid,
@@ -818,13 +879,6 @@ fn serve_rows_head_message(
                 if !cx.cached_watermark.halted {
                     latest.publish(cx.local_rounds, arc.new(std.http.ReleaseRound(at: at_round)))
                 }
-            }
-            if !list.is_empty(ordered) || !list.is_empty(deliveries) {
-                let _ = step_ops(
-                    front_fence,
-                    DeliverCrossBatch(take ordered, take deliveries, take blobs),
-                    mut queues,
-                )?
             }
             let _ = step_ops(front_fence, WakeHeldPostRows, mut queues)?
         },

@@ -424,10 +424,40 @@ fn queue_cross_departure(mut outbox: ServeCrossOutbox, take departure: CrossDepa
     }
 }
 
+type PrivateQueueChunk: send {
+    spans: List[CrossReplySpan],
+    data: Bytes,
+    offset: u64,
+}
+
+type PrivateApproval: send {
+    generation: u64,
+    epoch: u64,
+    exceptions: List[(u64, CrossPreStatus)],
+}
+
 type PrivateBatch {
-    ordered: List[CrossQueueReplyPayload],
+    queues: List[PrivateQueueChunk],
+    count: u64,
     ordinary: List[CrossOwnerDeliveryPayload],
-    approved: Option[u64],
+    approved: Option[PrivateApproval],
+}
+
+type CompletedQueue: send {
+    spans: List[CrossReplySpan],
+    data: Bytes,
+    offset: u64,
+    version: u64,
+    epoch: u64,
+    exceptions: List[(u64, CrossPreStatus)],
+}
+
+type CompletedPublication: send {
+    room_grants: List[CrossRoomGrantUpdatePayload],
+    queues: List[CompletedQueue],
+    ordered: List[CrossQueueReplyPayload],
+    deliveries: List[CrossOwnerDeliveryPayload],
+    blobs: List[Bytes],
 }
 
 type PrivateReplies {
@@ -440,29 +470,121 @@ fn private_replies() -> PrivateReplies {
     PrivateReplies(batches: map.new(), visible: None, views: list.new())
 }
 
-fn keep_private(mut pending: PrivateReplies, id: u64, body: CrossReleaseBody) -> Result[(), u16] {
-    let Some(
-        CrossReleasedPayload(ordered: take ordered, deliveries: take deliveries, ..),
-    ) = decode_cross_released_payload(body) else {
-        return Error(1011u16)
-    }
+fn keep_private_owned(
+    mut pending: PrivateReplies,
+    id: u64,
+    take body: CrossReleaseBody,
+) -> Result[(), u16] {
     let mut batch = match map.remove(mut pending.batches, id) {
         Some(take previous) => take previous,
-        None => PrivateBatch(ordered: list.new(), ordinary: list.new(), approved: None),
+        None => PrivateBatch(queues: list.new(), count: 0u64, ordinary: list.new(), approved: None),
     }
     if option.is_some(batch.approved) {
         return Error(1011u16)
     }
-    if list.is_empty(batch.ordered) {
-        batch.ordered = take ordered
-    } else {
-        for take row in ordered {
-            list.push(mut batch.ordered, take row)
+    match take body {
+        ReleasedQueue(take spans, take data) => {
+            let offset = batch.count
+            batch.count += list.len(spans)
+            list.push(
+                mut batch.queues,
+                PrivateQueueChunk(spans: take spans, data: take data, offset),
+            )
+        },
+        ReleasedOrdered(take reply) => {
+            let CrossQueueReplyPayload(
+                row_id,
+                send_id,
+                queue_id,
+                pos: take pos,
+                position,
+                payload: take payload,
+                ..,
+            ) = take reply
+            let offset = batch.count
+            let end = list.len(payload)
+            let mut spans: List[CrossReplySpan] = list.with_capacity(1u64)
+            list.push(
+                mut spans,
+                CrossReplySpan(row_id, send_id, queue_id, pos: take pos, position, end),
+            )
+            batch.count += 1u64
+            list.push(
+                mut batch.queues,
+                PrivateQueueChunk(spans: take spans, data: take payload, offset),
+            )
+        },
+        take other => {
+            let Some(
+                CrossReleasedPayload(ordered: take ordered, deliveries: take deliveries, ..),
+            ) = decode_cross_released_payload(other) else {
+                return Error(1011u16)
+            }
+            for take reply in ordered {
+                let CrossQueueReplyPayload(
+                    row_id,
+                    send_id,
+                    queue_id,
+                    pos: take pos,
+                    position,
+                    payload: take payload,
+                    ..,
+                ) = take reply
+                let offset = batch.count
+                let end = list.len(payload)
+                let mut spans: List[CrossReplySpan] = list.with_capacity(1u64)
+                list.push(
+                    mut spans,
+                    CrossReplySpan(row_id, send_id, queue_id, pos: take pos, position, end),
+                )
+                batch.count += 1u64
+                list.push(
+                    mut batch.queues,
+                    PrivateQueueChunk(spans: take spans, data: take payload, offset),
+                )
+            }
+            for take row in deliveries {
+                list.push(mut batch.ordinary, take row)
+            }
         }
     }
-    for take row in deliveries {
-        list.push(mut batch.ordinary, take row)
+    map.insert(mut pending.batches, id, take batch)
+    Ok(())
+}
+
+fn keep_private(mut pending: PrivateReplies, id: u64, body: CrossReleaseBody) -> Result[(), u16] {
+    keep_private_owned(mut pending, id, clone(body))
+}
+
+fn approve_private_owned(
+    mut pending: PrivateReplies,
+    take approval: ReplyApproval,
+    watermark: ReleaseWatermark,
+) -> Result[(), u16] {
+    let ReplyApproval(id, generation, epoch, count, exceptions: take exceptions) = take approval
+    let Some(take held) = map.remove(mut pending.batches, id) else {
+        return Error(1011u16)
     }
+    let mut batch = take held
+    if watermark.halted
+        || watermark.generation != generation
+        || option.is_some(batch.approved)
+        || batch.count != count {
+        return Error(1013u16)
+    }
+    let mut prior: Option[u64] = None
+    for (index, _) in exceptions {
+        if index >= count {
+            return Error(1011u16)
+        }
+        if let Some(previous) = prior {
+            if index <= previous {
+                return Error(1011u16)
+            }
+        }
+        prior = Some(index)
+    }
+    batch.approved = Some(PrivateApproval(generation, epoch, exceptions: take exceptions))
     map.insert(mut pending.batches, id, take batch)
     Ok(())
 }
@@ -472,40 +594,15 @@ fn approve_private(
     approval: ReplyApproval,
     watermark: ReleaseWatermark,
 ) -> Result[(), u16] {
-    let Some(take held) = map.remove(mut pending.batches, approval.id) else {
-        return Error(1011u16)
-    }
-    let mut batch = take held
-    if watermark.halted
-        || watermark.generation != approval.generation
-        || option.is_some(batch.approved)
-        || list.len(batch.ordered) != approval.count {
-        return Error(1013u16)
-    }
-    let mut k = 0u64
-    for i in 0 .. approval.count {
-        let status = if k < list.len(approval.exceptions) && approval.exceptions[k].0 == i {
-            let item = approval.exceptions[k].1
-            k += 1u64
-            item
-        } else {
-            CrossPreIssued
-        }
-        batch.ordered[i].pre_status = Some(status)
-        batch.ordered[i].pre_fence_epoch = approval.epoch
-        if status == CrossPreRevoked {
-            batch.ordered[i].payload = list.new()
-        }
-    }
-    if k != list.len(approval.exceptions) {
-        return Error(1011u16)
-    }
-    batch.approved = Some(approval.generation)
-    map.insert(mut pending.batches, approval.id, take batch)
-    Ok(())
+    let ReplyApproval(id, generation, epoch, count, exceptions) = approval
+    approve_private_owned(
+        mut pending,
+        ReplyApproval(id, generation, epoch, count, exceptions: clone(exceptions)),
+        watermark,
+    )
 }
 
-fn append_view_part(mut into: CrossReleasedPayload, take part: CrossReleasedPayload) {
+fn append_view_part(mut into: CompletedPublication, take part: CrossReleasedPayload) {
     let CrossReleasedPayload(deliveries: take rows, blobs: take blobs, ..) = take part
     let base: u32 = int.narrow(list.len(into.blobs))
     for take blob in blobs {
@@ -524,18 +621,31 @@ fn append_view_part(mut into: CrossReleasedPayload, take part: CrossReleasedPayl
     }
 }
 
-fn complete_publication(
+fn complete_publication_spans(
     mut pending: PrivateReplies,
     round: Option[u64],
     watermark: ReleaseWatermark,
-    body: CrossReleaseBody,
-) -> Result[CrossReleasedPayload, u16] {
+    take body: CrossReleaseBody,
+) -> Result[CompletedPublication, u16] {
+    let empty = matches_empty_release(body)
     let mut result = match decode_cross_released_payload(body) {
-        Some(take packet) => take packet,
-        None if matches_empty_release(
-            body,
-        ) => CrossReleasedPayload(
+        Some(
+            CrossReleasedPayload(
+                room_grants: take grants,
+                ordered: take ordered,
+                deliveries: take deliveries,
+                blobs: take blobs,
+            ),
+        ) => CompletedPublication(
+            room_grants: take grants,
+            queues: list.new(),
+            ordered: take ordered,
+            deliveries: take deliveries,
+            blobs: take blobs,
+        ),
+        None if empty => CompletedPublication(
             room_grants: list.new(),
+            queues: list.new(),
             ordered: list.new(),
             deliveries: list.new(),
             blobs: list.new(),
@@ -558,11 +668,16 @@ fn complete_publication(
     }
     for id in ids {
         let Some(
-            PrivateBatch(ordered: take ordered, ordinary: take ordinary, approved),
+            PrivateBatch(
+                queues: take queues,
+                ordinary: take ordinary,
+                approved: Some(take approval),
+                ..,
+            ),
         ) = map.remove(mut pending.batches, id) else {
             return Error(1011u16)
         }
-        if approved != Some(watermark.generation) {
+        if approval.generation != watermark.generation {
             return Error(1013u16)
         }
         for take item in ordinary {
@@ -577,25 +692,89 @@ fn complete_publication(
                 list.push(mut result.deliveries, take row)
             }
         }
-        let mut released = take ordered
-        for i in 0 .. list.len(released) {
-            released[i].version = at
-        }
-        if list.is_empty(result.ordered) {
-            result.ordered = take released
-        } else {
-            for take row in released {
-                list.push(mut result.ordered, take row)
-            }
+        for take chunk in queues {
+            let PrivateQueueChunk(spans: take spans, data: take data, offset) = take chunk
+            list.push(
+                mut result.queues,
+                CompletedQueue(
+                    spans: take spans,
+                    data: take data,
+                    offset,
+                    version: at,
+                    epoch: approval.epoch,
+                    exceptions: clone(approval.exceptions),
+                ),
+            )
         }
     }
     Ok(take result)
+}
+
+fn complete_publication(
+    mut pending: PrivateReplies,
+    round: Option[u64],
+    watermark: ReleaseWatermark,
+    take body: CrossReleaseBody,
+) -> Result[CrossReleasedPayload, u16] {
+    let CompletedPublication(
+        room_grants: take room_grants,
+        queues: take queues,
+        ordered: mut ordered,
+        deliveries: take deliveries,
+        blobs: take blobs,
+    ) = complete_publication_spans(mut pending, round, watermark, take body)?
+    for take queue in queues {
+        expand_completed_queue(mut ordered, take queue)
+    }
+    Ok(CrossReleasedPayload(
+        room_grants: take room_grants,
+        ordered: take ordered,
+        deliveries: take deliveries,
+        blobs: take blobs,
+    ))
 }
 
 fn matches_empty_release(body: CrossReleaseBody) -> bool noalloc {
     match body {
         ReleaseOnly => true,
         _ => false,
+    }
+}
+
+fn expand_completed_queue(mut into: List[CrossQueueReplyPayload], take queue: CompletedQueue) {
+    let CompletedQueue(
+        spans: take spans,
+        data: take data,
+        offset,
+        version,
+        epoch,
+        exceptions,
+    ) = take queue
+    let mut first = 0u64
+    let mut index = offset
+    for span in spans {
+        let status = cross_span_status(exceptions, index)
+        let payload = if status == CrossPreRevoked {
+            list.new()
+        } else {
+            clone(list.slice(data, first, span.end))
+        }
+        list.push(
+            mut into,
+            CrossQueueReplyPayload(
+                row_id: span.row_id,
+                send_id: span.send_id,
+                queue_id: span.queue_id,
+                pos: span.pos,
+                position: span.position,
+                version,
+                payload: take payload,
+                pre_status: Some(status),
+                pre_fence_epoch: epoch,
+            ),
+        )
+        first = span.end
+        index += 1u64
     }
 }
 
@@ -624,6 +803,146 @@ fn push_cross_replies_to_mail(
         None => take replies,
     }
     deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take combined)))
+}
+
+fn cross_span_status(
+    exceptions: List[(u64, CrossPreStatus)],
+    index: u64,
+) -> CrossPreStatus noalloc {
+    for (at, status) in exceptions {
+        if at == index {
+            return status
+        }
+        if at > index {
+            break
+        }
+    }
+    CrossPreIssued
+}
+
+fn append_cross_spans(
+    mut mail: Deque[WireEvent],
+    spans: List[CrossReplySpan],
+    data: Bytes,
+    start: u64,
+    offset: u64,
+    version: u64,
+    epoch: u64,
+    exceptions: List[(u64, CrossPreStatus)],
+) {
+    let mut replies: List[CrossQueueReplyPayload] = match take_cross_tail(mut mail) {
+        Some(take tail) => {
+            let mut items = take tail
+            list.reserve(mut items, list.len(spans))
+            take items
+        },
+        None => list.with_capacity(list.len(spans)),
+    }
+    let mut first = start
+    let mut index = offset
+    for span in spans {
+        if span.end < first || span.end > list.len(data) {
+            return
+        }
+        let status = cross_span_status(exceptions, index)
+        let payload = if status == CrossPreRevoked {
+            list.new()
+        } else {
+            clone(list.slice(data, first, span.end))
+        }
+        list.push(
+            mut replies,
+            CrossQueueReplyPayload(
+                row_id: span.row_id,
+                send_id: span.send_id,
+                queue_id: span.queue_id,
+                pos: span.pos,
+                position: span.position,
+                version,
+                payload: take payload,
+                pre_status: Some(status),
+                pre_fence_epoch: epoch,
+            ),
+        )
+        first = span.end
+        index += 1u64
+    }
+    if first != list.len(data) {
+        return
+    }
+    deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take replies)))
+}
+
+fn deliver_cross_spans[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut ready: Deque[u64],
+    spans: List[CrossReplySpan],
+    data: Bytes,
+    offset: u64,
+    version: u64,
+    epoch: u64,
+    exceptions: List[(u64, CrossPreStatus)],
+) {
+    let mut end = 0u64
+    for span in spans {
+        if span.end < end || span.end > list.len(data) {
+            return
+        }
+        end = span.end
+    }
+    if end != list.len(data) {
+        return
+    }
+    let mut first = 0u64
+    let mut data_start = 0u64
+    while first < list.len(spans) {
+        let id = spans[first].row_id
+        let mut stop = first + 1u64
+        while stop < list.len(spans) && spans[stop].row_id == id {
+            stop += 1u64
+        }
+        let run = list.slice(spans, first, stop)
+        let run_offset = first
+        let start = data_start
+        data_start = spans[stop - 1u64].end
+        first = stop
+        let Some(i) = seat_position(owners, id) else {
+            continue
+        }
+        match owners.rows[i].1.row {
+            Some(Parked(mut row, _)) => {
+                wire_open_parked(mut row.turn)
+                if let Some(mut turn) = row.turn {
+                    append_cross_spans(
+                        mut turn.intake.mail,
+                        run,
+                        data,
+                        start,
+                        offset + run_offset,
+                        version,
+                        epoch,
+                        exceptions,
+                    )
+                }
+            },
+            Some(
+                Resident(mut row),
+            ) => append_cross_spans(
+                mut row.turn.intake.mail,
+                run,
+                data,
+                start,
+                offset + run_offset,
+                version,
+                epoch,
+                exceptions,
+            ),
+            None => continue,
+        }
+        if !replace(mut owners.rows[i].1.scheduled, true) {
+            deque.push_back(mut ready, id)
+        }
+    }
 }
 
 fn deliver_cross_queue_replies[C: send, S: send](

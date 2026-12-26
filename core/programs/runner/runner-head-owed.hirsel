@@ -550,9 +550,16 @@ type PendingReplies: send {
     retained: u64,
 }
 
+type ConfirmActiveCache {
+    queue_id: u64,
+    row: u64,
+    active: bool,
+}
+
 type DestinationReplies {
     plan: PendingReplies,
-    ordered: List[CrossQueueReplyPayload],
+    ordered: List[CrossReplySpan],
+    ordered_data: Bytes,
     ordinary: List[CrossOwnerDeliveryPayload],
     bytes_used: u64,
 }
@@ -604,6 +611,7 @@ fn reply_destination(mut ports: HeadPorts, mut batches: List[DestinationReplies]
                 retained: 0u64,
             ),
             ordered: list.new(),
+            ordered_data: list.new(),
             ordinary: list.new(),
             bytes_used: 0u64,
         ),
@@ -659,13 +667,9 @@ fn send_private_ordered(ports: HeadPorts, mut batch: DestinationReplies) {
     if list.is_empty(batch.ordered) {
         return
     }
-    let mut rows = replace(mut batch.ordered, list.new())
-    let body = if list.len(rows) == 1u64 {
-        ReleasedOrdered(option.unwrap(list.pop(mut rows)))
-    } else {
-        option.unwrap(release_queue_spans(rows))
-    }
-    prepare_body(ports, mut batch.plan, take body)
+    let spans = replace(mut batch.ordered, list.new())
+    let data = replace(mut batch.ordered_data, list.new())
+    prepare_body(ports, mut batch.plan, ReleasedQueue(take spans, take data))
     batch.bytes_used = 0u64
 }
 
@@ -691,8 +695,19 @@ fn stage_queue_row(
         send_private_ordered(ports, mut batches[i])
     }
     let pos = reply_position(position, request)
-    let item = private_queue_row(meta, pos, take data, 0u64)
-    list.push(mut batches[i].ordered, take item)
+    list.append(mut batches[i].ordered_data, data)
+    let end = list.len(batches[i].ordered_data)
+    list.push(
+        mut batches[i].ordered,
+        CrossReplySpan(
+            row_id: meta.row_id,
+            send_id: meta.send_id,
+            queue_id: meta.queue_id,
+            pos: pos,
+            position: meta.position,
+            end,
+        ),
+    )
     batches[i].bytes_used += size
     batches[i].plan.retained += size
     list.push(
@@ -842,7 +857,8 @@ fn confirm_route(
     }
     let count = list.len(checks)
     let mut exceptions: List[(u64, CrossPreStatus)] = list.new()
-    let mut prefixes: Map[u64, (u64, u64)] = map.new()
+    let mut prefixes: List[(u64, u64, u64)] = list.new()
+    let mut active_cache: List[ConfirmActiveCache] = list.new()
     let mut i = 0u64
     for take check in checks {
         let ReplyCheck(route: take meta, position: take pos, ..) = take check
@@ -862,19 +878,53 @@ fn confirm_route(
                 if status == NotYetIssued {
                     map.insert(mut ports.cross_issues, (meta.row_id, meta.send_id), take issue)
                 } else if status == Issued {
-                    let through = match map.get(prefixes, meta.queue_id) {
-                        Some((_, high)) => order.max(high, meta.position),
-                        None => meta.position,
+                    let mut found = false
+                    for j in 0 .. list.len(prefixes) {
+                        if prefixes[j].0 == meta.queue_id {
+                            prefixes[j].2 = order.max(prefixes[j].2, meta.position)
+                            found = true
+                            break
+                        }
                     }
-                    map.insert(mut prefixes, meta.queue_id, (meta.row_id, through))
+                    if !found {
+                        list.push(mut prefixes, (meta.queue_id, meta.row_id, meta.position))
+                    }
                 }
                 status
             },
             InvalidQueueSend => OwnerLost,
             CrossNumbered(..) => NotYetIssued,
-            _ => match cross_queue(ports, meta) {
-                Some(owner) if store.queue_owner_active(db, owner)? => Issued,
-                _ => OwnerLost,
+            _ => {
+                let mut active: Option[bool] = None
+                for cached in active_cache {
+                    if cached.queue_id == meta.queue_id && cached.row == meta.row_id {
+                        active = Some(cached.active)
+                        break
+                    }
+                }
+                let live = match active {
+                    Some(value) => value,
+                    None => {
+                        let value = match cross_queue(ports, meta) {
+                            Some(owner) => store.queue_owner_active(db, owner)?,
+                            None => false,
+                        }
+                        list.push(
+                            mut active_cache,
+                            ConfirmActiveCache(
+                                queue_id: meta.queue_id,
+                                row: meta.row_id,
+                                active: value,
+                            ),
+                        )
+                        value
+                    },
+                }
+                if live {
+                    Issued
+                } else {
+                    OwnerLost
+                }
             },
         }
         match status {
@@ -884,7 +934,7 @@ fn confirm_route(
         }
         i += 1u64
     }
-    for (queue, (row, high)) in prefixes {
+    for (queue, row, high) in prefixes {
         if let Some((current, owner)) = map.get(ports.cross_queues, queue) {
             if current == row {
                 list.push(
