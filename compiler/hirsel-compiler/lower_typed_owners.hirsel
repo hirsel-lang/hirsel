@@ -1485,6 +1485,45 @@ fn native_apply(
     Ok(result)
 }
 
+// The error that the callable `f` makes from the failed payload of `x`, which it takes.
+fn native_map_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    f: source.syntax.ExprId,
+    err: u32,
+    payload: u32,
+    given: bool,
+) -> Result[NativeValue, Issue] {
+    let ft = c.target[int.widen(x.index)]
+    let Some((_, result)) = types.callable_parts(c.tys, ft) else {
+        return Error(Layout(ft))
+    }
+    let owns = types.owns(m, c.tys, c.field_ty, err, 0)
+    if owns && !given {
+        return Error(Expression(x.index))
+    }
+    let held = native_result(m, c, ids, mut w, err, payload)?
+    let callee = native_eval(m, c, ids, mut w, f)?
+    if w.terminated {
+        return Ok(native_read(check.NONE))
+    }
+    let mut operands: List[
+        source.closed_ops.CallArg,
+    ] = [native_arg(c, ids, mut w, c.types[int.widen(f.index)], callee.id)]
+    if !empty_type(err) {
+        let arg = native_arg(c, ids, mut w, err, held.id)
+        ir.push(mut operands, arg)
+    }
+    if owns {
+        native_move(mut w, held)?
+    }
+    let own = types.owns(m, c.tys, c.field_ty, result, 0)
+    native_op(c, ids, mut w, NATIVE_APPLY, x.index, result, take operands, own)
+}
+
 // ResultOf erases a direct View on Ok. Only Error owns anything in this
 // case, unlike a view of the entire result or a tuple with owned slots.
 fn native_split_result(mut w: Writer, ptr: u32, at: u32, row: u32) -> Result[NativeValue, Issue] {
@@ -2357,6 +2396,32 @@ fn native_truth(
     native_op(c, ids, mut w, NATIVE_TRUTH, x.index, types.BOOL, [arg], false)
 }
 
+// The initializer that a use of constant `id` evaluates in place: one that is neither a
+// literal nor known as words or static storage.
+fn native_constant_initializer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    id: u32,
+) -> Option[source.syntax.ExprId] {
+    let at: u64 = int.widen(id)
+    let init = m.constants[at].value
+    if init.index == source.syntax.NO_BODY
+        || !list.is_empty(c.const_words[at])
+        || ir.map_contains(c.const_static, id) {
+        return None
+    }
+    let t = c.types[int.widen(init.index)]
+    if int.widen(t) < list.len(c.settled_words) && c.settled_words[int.widen(t)] == 0 {
+        return None
+    }
+    if let Literal(..) = source.syntax.expr(m, init) {
+        if types.static_buffer(c.tys, t) || octets(c, t) || c.constant[int.widen(init.index)] {
+            return None
+        }
+    }
+    Some(init)
+}
+
 fn native_literal_text(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
     match source.syntax.expr(m, x) {
         Literal(..) => true,
@@ -2521,6 +2586,9 @@ fn native_eval_at(
         return Ok(native_read(literal(mut w, t, c.bits[i])?))
     }
     if kind == check.CONSTANT {
+        if let Some(init) = native_constant_initializer(m, c, c.target[i]) {
+            return native_value(m, c, ids, mut w, init, borrow)
+        }
         let own = types.owns(m, c.tys, c.field_ty, t, 0)
         if ir.map_contains(c.const_static, c.target[i]) {
             let Some(layout) = declared(c, ids, t) else {
@@ -2565,7 +2633,14 @@ fn native_eval_at(
         return native_op(c, ids, mut w, NATIVE_LITERAL, x.index, t, [], false)
     }
     if kind == check.FUNCTION_VALUE {
-        return Ok(native_read(expression(m, c, ids, mut w, x)?))
+        let v = expression(m, c, ids, mut w, x)?
+        if !borrow && types.owns(m, c.tys, c.field_ty, t, 0) {
+            let Some(layout) = declared(c, ids, t) else {
+                return Error(Layout(t))
+            }
+            return native_held(mut w, v, native_home(mut w, v, layout.row), layout.row)
+        }
+        return Ok(native_read(v))
     }
     match source.syntax.expr(m, x) {
         Unit(..) => Ok(native_read(check.NONE)),
@@ -2617,6 +2692,9 @@ fn native_eval_at(
             let v = native_eval(m, c, ids, mut w, a)?
             let operand = native_arg(c, ids, mut w, el, v.id)
             native_op(c, ids, mut w, NATIVE_REPEAT, x.index, t, [operand], false)
+        },
+        Update(source: base, fields: fields, ..) => {
+            native_update(m, c, ids, mut w, x, base, fields)
         },
         Bound(size: s, body: body, ..) => native_bound(m, c, ids, mut w, x, s, body, None),
         StepBound(
@@ -3207,18 +3285,26 @@ fn native_eval_at(
                 let value = mapped_error(m, c, ids, mut w, x, f, err, payload)?
                 native_propagate(m, c, ids, mut w, want, 1, dest, value, dst)?
             } else if let Some(f) = mapped {
-                let key = c.target[i]
+                let key = if c.kind[i] == check.CALL_VALUE {
+                    check.NONE
+                } else {
+                    c.target[i]
+                }
                 if key != check.NONE {
                     bind(mut w, key, payload)
                 }
-                if (!borrowed_err || copy_err) && types.owns(m, c.tys, c.field_ty, err, 0) {
+                if c.kind[i] != check.CALL_VALUE && (!borrowed_err || copy_err) && types.owns(m, c.tys, c.field_ty, err, 0) {
                     let Some(layout) = declared(c, ids, err) else {
                         return Error(Layout(err))
                     }
                     let at = native_home(mut w, payload, layout.row)
                     track_place_owner(mut w, key, payload, at, layout.row)?
                 }
-                let mapped_error = native_eval(m, c, ids, mut w, f)?
+                let mapped_error = if c.kind[i] == check.CALL_VALUE {
+                    native_map_value(m, c, ids, mut w, x, f, err, payload, !borrowed_err || copy_err)?
+                } else {
+                    native_eval(m, c, ids, mut w, f)?
+                }
                 if !w.terminated {
                     let types.ResultOf(err: dest, ..) = c.tys[int.widen(want)] else {
                         return Error(Layout(want))
