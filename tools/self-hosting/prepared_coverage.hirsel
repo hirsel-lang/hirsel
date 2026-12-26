@@ -363,11 +363,14 @@ pub fn cover(
             return Error("coverage interrupted")
         }
         for i in 0u64 .. list.len(results) {
-            if results[i].cause == Some("not_run") {
+            if evaluator.test_report.skipped(results[i]) {
                 continue
             }
-            let hits: Option[List[u64]] = match replace(mut results[i].coverage, Some(None)) {
-                Some(Some(take reach)) => Some(clone(reach.sites)),
+            let hits: Option[List[u64]] = match view results[i].kind {
+                Executed(run) => match view run.coverage {
+                    Reached(reach) => Some(clone(reach.sites)),
+                    _ => None,
+                },
                 _ => None,
             }
             coverage.record(
@@ -378,15 +381,19 @@ pub fn cover(
                 evaluator.test_report.succeeded(results[i]),
                 clone(hits),
             )?
-            if let Some(sites) = view hits {
-                let (functions, arms) = coverage.reached(keys, sites)
-                results[i]
-                    .coverage = Some(Some(evaluator.test_report.Reach(
-                    sites: [],
-                    functions,
-                    arms,
-                    only: 0,
-                )))
+            if let Executed(mut run) = results[i].kind {
+                if let Some(sites) = view hits {
+                    let (functions, arms) = coverage.reached(keys, sites)
+                    run
+                        .coverage = Reached(evaluator.test_report.Reach(
+                        sites: [],
+                        functions,
+                        arms,
+                        only: 0,
+                    ))
+                } else if run.coverage == NoCoverage {
+                    run.coverage = CoverageLost(None)
+                }
             }
         }
         for take row in results {
@@ -396,10 +403,10 @@ pub fn cover(
     let alone = coverage.only(profile)
     for i in 0u64 .. list.len(rows) {
         let only = map.get_or(alone, rows[i].name, 0u64)
-        if let Some(Some(take reach)) = clone(rows[i].coverage) {
-            let mut filled = take reach
-            filled.only = only
-            rows[i].coverage = Some(Some(take filled))
+        if let Executed(mut run) = rows[i].kind {
+            if let Reached(mut reach) = run.coverage {
+                reach.only = only
+            }
         }
     }
     Ok(Rows(take rows))
@@ -637,7 +644,7 @@ fn collected(
     names: List[String],
     idx: u64,
     seed: Option[u64],
-    mut row: evaluator.test_report.TestResult,
+    mut row: evaluator.test_report.ExecutedRun,
     replaying: bool,
     cancel: scoped fn() -> bool waits,
     timeout_secs: Option[u64],
@@ -659,14 +666,14 @@ fn collected(
         test_controls.verify_replay(mut row, again)
     }
     located(p, mut row)
-    if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) && !retired(opts, row) {
+    if opts.inputs.fail_fast && row.verdict != ExecPassed && !retired(opts, row) {
         progress.stopped = true
     }
     Ok(())
 }
 
 // Reading the records in an output shortens it, so a search is told here that it was clipped.
-fn unsearched(opts: driver.TestOptions, clipped: bool, mut row: evaluator.test_report.TestResult) {
+fn unsearched(opts: driver.TestOptions, clipped: bool, mut row: evaluator.test_report.ExecutedRun) {
     if let Some(plan) = view opts.controls.sim && clipped && plan.explore != None {
         test_controls.publish_script(mut row, Error(clone(test_controls.UNSEEN)), false)
     }
@@ -678,7 +685,7 @@ fn unsearched(opts: driver.TestOptions, clipped: bool, mut row: evaluator.test_r
 fn finish_test_dir(
     room: Room,
     opts: driver.TestOptions,
-    mut row: evaluator.test_report.TestResult,
+    mut row: evaluator.test_report.ExecutedRun,
 ) -> Result[(), ExecError] waits {
     let Some(kind) = view opts.controls.reactor else {
         if option.is_some(opts.controls.sim) {
@@ -702,19 +709,17 @@ fn finish_test_dir(
         Error(_) => None,
     }
     std.dir.remove_all(room.dir, room.path) ?=> |_| Other(5)
-    match test_controls.reactor_verdict(kind, evaluator.test_report.succeeded(row), report) {
+    match test_controls.reactor_verdict(kind, row.verdict == ExecPassed, report) {
         Ok(None) => {},
         Ok(Some(take evidence)) => {
-            let mut all = option.unwrap_or(replace(mut row.witnessed, None), [])
+            let mut all = option.unwrap_or(replace(mut row.output.witnessed, None), [])
             for (label, count) in evidence {
                 list.push(mut all, (clone(label), count))
             }
-            row.witnessed = Some(take all)
+            row.output.witnessed = Some(take all)
         },
         Error(take why) => {
-            row.status = Exited(1u8)
-            row.cause = Some("reactor_reuse")
-            row.detail = Some(clone(why))
+            evaluator.test_report.fail_run(mut row, ReactorReuse, take why)
         },
     }
     Ok(())
@@ -725,11 +730,11 @@ fn finish_test_dir(
 const REDUCTION_BUDGET_NS: u64 = 5000000000
 
 // A repeat of a finished run gets the test's own timeout, else ample room over its time.
-fn verify_limit(row: evaluator.test_report.TestResult, timeout_secs: Option[u64]) -> u64 {
+fn verify_limit(row: evaluator.test_report.ExecutedRun, timeout_secs: Option[u64]) -> u64 {
     if let Some(secs) = timeout_secs && secs < 86400000 {
         return secs * 1000000000
     }
-    REDUCTION_BUDGET_NS + row.elapsed_ns * 10
+    REDUCTION_BUDGET_NS + row.output.elapsed * 10
 }
 
 // Launch one test in a fresh directory and stop it after `limit_ns`.
@@ -742,7 +747,7 @@ fn sim_again(
     idx: u64,
     seed: Option[u64],
     limit_ns: u64,
-) -> Result[evaluator.test_report.TestResult, ExecError] waits {
+) -> Result[evaluator.test_report.ExecutedRun, ExecError] waits {
     private_dir(room.dir, room.path) ?=> |_| Other(5)
     private_dir(room.dir, "\(room.path)/.hirsel-test-control") ?=> |_| Other(5)
     let controls = test_controls.sim_launch(plan, seed, TEST_REPORT) ?=> |_| Denied
@@ -773,7 +778,7 @@ fn timed_test(
     seeded: bool,
     limit_ns: u64,
     record: bool,
-) -> Result[evaluator.test_report.TestResult, ExecError] waits {
+) -> Result[evaluator.test_report.ExecutedRun, ExecError] waits {
     let mut quiet = new_progress(0)
     let (take proc, take slot) = spawn_test(p, room, idx, name, argv, seeded, mut quiet, 0)?
     let mut procs: List[Proc] = list.new()
@@ -797,7 +802,9 @@ fn timed_test(
     } else {
         // Dropping the child kills its process group.
         let _ = take child
-        let why = Some(("timed_out", "the repeated run timed out"))
+        let why: Option[
+            evaluator.test_report.ExecVerdict,
+        ] = Some(ExecTimedOut(BodyTimeout, "the repeated run timed out"))
         finish_active(take slot, Signalled(9u8), sample_time(), take why, mut quiet, 0, record)?
     }
     Ok(take row)
@@ -814,7 +821,7 @@ fn sim_tried(
     idx: u64,
     seed: Option[u64],
     limit_ns: u64,
-) -> Result[Result[evaluator.test_report.TestResult, String], ExecError] waits {
+) -> Result[Result[evaluator.test_report.ExecutedRun, String], ExecError] waits {
     let why = match sim_again(p, room, opts, plan, names, idx, seed, limit_ns) {
         Ok(take again) => return Ok(Ok(take again)),
         Error(Aborted) => return Error(Aborted),
@@ -836,7 +843,7 @@ fn scripted(
     names: List[String],
     idx: u64,
     seed: Option[u64],
-    row: evaluator.test_report.TestResult,
+    row: evaluator.test_report.ExecutedRun,
     timeout_secs: Option[u64],
     cancel: scoped fn() -> bool waits,
 ) -> Result[Result[(String, evaluator.test_report.SimRun), String], ExecError] waits {
@@ -937,20 +944,12 @@ fn reduce_failures(
         return Ok(())
     }
     for i in 0u64 .. list.len(rows) {
-        if test_controls.reducible(rows[i]) {
-            let script = scripted(
-                p,
-                root,
-                opts,
-                plan,
-                names,
-                i,
-                seed,
-                rows[i],
-                timeout_secs,
-                cancel,
-            )?
-            test_controls.publish_script(mut rows[i], script, plan.minimize)
+        if let Executed(mut run) = rows[i].kind {
+            if !test_controls.reducible(run) {
+                continue
+            }
+            let script = scripted(p, root, opts, plan, names, i, seed, run, timeout_secs, cancel)?
+            test_controls.publish_script(mut run, script, plan.minimize)
         }
     }
     Ok(())
@@ -1001,7 +1000,7 @@ fn raise_site(sites: Sites, word: u64) -> Option[String] {
 }
 
 // The runtime prints a bare site word for a launch it gives no source table.
-fn located(p: Prepared, mut row: evaluator.test_report.TestResult) {
+fn located(p: Prepared, mut row: evaluator.test_report.ExecutedRun) {
     let Some(sites) = view p.sites else {
         return
     }
@@ -1011,12 +1010,12 @@ fn located(p: Prepared, mut row: evaluator.test_report.TestResult) {
     }
     if let Some(
         take at,
-    ) = named_site(sites, option.unwrap_or(clone(row.site), ""), mut row.stderr, exact) {
+    ) = named_site(sites, option.unwrap_or(clone(row.site), ""), mut row.output.stderr, exact) {
         row.site = Some(take at)
     }
     for i in 0u64 .. list.len(row.causes) {
         let word = clone(row.causes[i].site)
-        if let Some(take at) = named_site(sites, word, mut row.stderr, exact) {
+        if let Some(take at) = named_site(sites, word, mut row.output.stderr, exact) {
             row.causes[i].site = take at
         }
     }
@@ -1181,7 +1180,7 @@ fn failure_site(p: Prepared, word: Option[u64]) -> Result[Option[String], String
 
 // A saved case that no longer applies ends its child with a failure which says nothing
 // about the test.
-fn retired(opts: driver.TestOptions, row: evaluator.test_report.TestResult) -> bool {
+fn retired(opts: driver.TestOptions, row: evaluator.test_report.ExecutedRun) -> bool {
     if option.is_none(opts.controls.corpus) {
         return false
     }
@@ -1200,12 +1199,11 @@ fn corpus_lines(seed: Option[u64], input: String) -> List[String] {
     take lines
 }
 
-fn refuse_case(mut row: evaluator.test_report.TestResult, why: String) {
-    if evaluator.test_report.succeeded(row) {
+fn refuse_case(mut row: evaluator.test_report.ExecutedRun, why: String) {
+    if row.verdict == ExecPassed {
         row.status = Exited(1u8)
     }
-    row.cause = Some("refused")
-    row.detail = Some(clone(why))
+    row.verdict = ExecFailed(Refused, Some(clone(why)))
 }
 
 fn found_failure(
@@ -1213,16 +1211,17 @@ fn found_failure(
     dir: Dir,
     seed: Option[u64],
     stale: bool,
-    mut row: evaluator.test_report.TestResult,
+    name: String,
+    mut row: evaluator.test_report.ExecutedRun,
 ) waits {
     let Some(Falsified(input, word)) = test_controls.corpus_report(row) else {
-        if stale && row.cause != Some("not_run") {
+        if stale {
             row.corpus = Some("stale")
         }
         return
     }
     let saved = match failure_site(p, word) {
-        Ok(site) => save_case(p, dir, row.name, seed, input, site),
+        Ok(site) => save_case(p, dir, name, seed, input, site),
         Error(take why) => Error(take why),
     }
     match saved {
@@ -1244,7 +1243,8 @@ fn replayed_failure(
     p: Prepared,
     dir: Dir,
     entry: test_controls.SavedFailure,
-    mut row: evaluator.test_report.TestResult,
+    name: String,
+    mut row: evaluator.test_report.ExecutedRun,
 ) -> bool waits {
     match test_controls.corpus_report(row) {
         Some(Stale) => return true,
@@ -1260,17 +1260,18 @@ fn replayed_failure(
                 row.corpus = Some("confirmed")
                 return false
             }
-            match save_case(p, dir, row.name, entry.launch_seed, input, site) {
+            match save_case(p, dir, name, entry.launch_seed, input, site) {
                 Ok(()) => {
                     row.corpus = Some("changed-failure")
                 },
                 Error(why) => refuse_case(mut row, why),
             }
         },
-        None if row.cause == Some("not_run") => {},
-        None if evaluator.test_report.succeeded(
-            row,
-        ) => refuse_case(mut row, "test did not verify its saved property corpus entry"),
+        None if row.verdict
+            == ExecPassed => refuse_case(
+            mut row,
+            "test did not verify its saved property corpus entry",
+        ),
         None => {
             row.corpus = Some("unverified")
         },
@@ -1300,7 +1301,7 @@ fn corpus_suite(
         Ok(take held) => take held,
         Error(why) => {
             for name in names {
-                list.push(mut rows, refused_row(name, why))
+                list.push(mut rows, evaluator.test_report.refused_row(name, why))
             }
             return Ok(Some(take rows))
         },
@@ -1370,28 +1371,31 @@ fn corpus_suite(
     let mut at = 0u64
     for i in 0u64 .. list.len(names) {
         if let Some(why) = view refused[i] {
-            list.push(mut rows, refused_row(names[i], why))
+            list.push(mut rows, evaluator.test_report.refused_row(names[i], why))
             continue
         }
         let mut row = clone(ran[at])
         at += 1
-        let mut stale = outdated[i] && row.cause != Some("not_run")
-        if let Some(entry) = view saved[i] {
-            stale = replayed_failure(p, cases.dir, entry, mut row)
-        }
-        if stale {
-            if let Error(_) = std.file.remove(cases.dir, saved_name(names[i])) {
-                refuse_case(mut row, "property corpus: cannot retire an entry")
-                outdated[i] = false
-                list.push(mut rows, take row)
-                continue
+        let mut stale = false
+        if let Executed(mut run) = row.kind {
+            stale = outdated[i]
+            if let Some(entry) = view saved[i] {
+                stale = replayed_failure(p, cases.dir, entry, names[i], mut run)
             }
-        }
-        if option.is_none(saved[i]) {
-            found_failure(p, cases.dir, seed, stale, mut row)
-        } else if stale {
-            list.push(mut again, clone(names[i]))
-            list.push(mut env, corpus_lines(seed, "search"))
+            let mut refused_removal = false
+            if stale {
+                if let Error(_) = std.file.remove(cases.dir, saved_name(names[i])) {
+                    refuse_case(mut run, "property corpus: cannot retire an entry")
+                    stale = false
+                    refused_removal = true
+                }
+            }
+            if !refused_removal && option.is_none(saved[i]) {
+                found_failure(p, cases.dir, seed, stale, names[i], mut run)
+            } else if stale {
+                list.push(mut again, clone(names[i]))
+                list.push(mut env, corpus_lines(seed, "search"))
+            }
         }
         outdated[i] = stale && option.is_some(saved[i])
         list.push(mut rows, take row)
@@ -1405,10 +1409,11 @@ fn corpus_suite(
             if outdated[i] {
                 let mut row = clone(searched[next])
                 next += 1
-                row.elapsed_ns += rows[i].elapsed_ns
-                found_failure(p, cases.dir, seed, true, mut row)
-                if row.cause == Some("not_run") {
-                    row.corpus = Some("stale")
+                if let Executed(mut run) = row.kind {
+                    if let Executed(previous) = view rows[i].kind {
+                        run.output.elapsed += previous.output.elapsed
+                    }
+                    found_failure(p, cases.dir, seed, true, names[i], mut run)
                 }
                 rows[i] = take row
             }
@@ -1653,7 +1658,7 @@ fn sweep_run(
     mut progress: Progress,
     id: u64,
 ) -> Result[
-    (evaluator.test_report.TestResult, Result[test_controls.Report, String]),
+    (evaluator.test_report.ExecutedRun, Result[test_controls.Report, String]),
     ExecError,
 ] waits {
     let root = test_root(p.tests.shared)?
@@ -1684,16 +1689,14 @@ fn sweep_run(
 
 // A refused run that failed keeps its own failure beside the ordinal.
 fn swept(
-    take row: evaluator.test_report.TestResult,
+    take row: evaluator.test_report.ExecutedRun,
     kind: test_controls.Sweep,
     ordinal: u64,
     why: String,
-) -> evaluator.test_report.TestResult {
+) -> evaluator.test_report.ExecutedRun {
     let mut out = take row
-    if evaluator.test_report.succeeded(out) || out.cause == None {
-        out.status = Exited(1u8)
-        out.cause = Some("fail_each")
-        out.detail = Some(clone(why))
+    if out.verdict == ExecPassed {
+        evaluator.test_report.fail_run(mut out, FailEach, clone(why))
     }
     if ordinal != 0 {
         out.sweep = Some((test_controls.sweep_name(kind), ordinal))
@@ -1711,9 +1714,9 @@ fn sweep_test(
     seed: Option[u64],
     mut progress: Progress,
     id: u64,
-) -> Result[evaluator.test_report.TestResult, ExecError] waits {
+) -> Result[evaluator.test_report.ExecutedRun, ExecError] waits {
     let (take row, take recorded) = sweep_run(p, kind, names, index, seed, 0, mut progress, id)?
-    if !evaluator.test_report.succeeded(row) {
+    if row.verdict != ExecPassed {
         return Ok(take row)
     }
     let baseline = match take recorded {
@@ -1730,7 +1733,7 @@ fn sweep_test(
             take run,
             take report,
         ) = sweep_run(p, kind, names, index, seed, ordinal, mut quiet, id)?
-        let passed = evaluator.test_report.succeeded(run)
+        let passed = run.verdict == ExecPassed
         let verdict = match take report {
             Ok(
                 take refused,
@@ -2158,7 +2161,7 @@ fn explore_test(
     names: List[String],
     idx: u64,
     seed: Option[u64],
-    mut row: evaluator.test_report.TestResult,
+    mut row: evaluator.test_report.ExecutedRun,
     timeout_secs: Option[u64],
     cancel: scoped fn() -> bool waits,
 ) -> Result[(), ExecError] waits {
@@ -2170,7 +2173,7 @@ fn explore_test(
     let mut outcome: evaluator.test_report.SearchOutcome = Cutoff
     let mut why = ""
     let room = beside(room, "explore")
-    let mut elapsed = row.elapsed_ns
+    let mut elapsed = row.output.elapsed
     loop {
         if let Some(take lost) = test_controls.unsearchable(mut row, opts.inputs.laws) {
             why = take lost
@@ -2189,7 +2192,7 @@ fn explore_test(
             outcome = Drift
             break
         }
-        if !evaluator.test_report.succeeded(row) {
+        if row.verdict != ExecPassed {
             let exact = test_controls.Script(
                 overrides: clone(run.overrides),
                 skews: clone(run.skews),
@@ -2209,8 +2212,8 @@ fn explore_test(
                     break
                 },
             }
-            elapsed += again.elapsed_ns
-            if again.timed_out || again.cause == Some("horizon_exceeded") {
+            elapsed += again.output.elapsed
+            if evaluator.test_report.timed_out(again) || evaluator.test_report.horizon_cut(again) {
                 search.replayed(mut s, false)
                 why = "witness replay did not finish"
                 break
@@ -2228,7 +2231,7 @@ fn explore_test(
         }
         let launch = scoped fn(
             next: List[search.Turn[u64]],
-        ) -> Result[evaluator.test_report.TestResult, Result[String, ExecError]] waits {
+        ) -> Result[evaluator.test_report.ExecutedRun, Result[String, ExecError]] waits {
             if cancel() {
                 return Error(Ok("schedule search cancelled"))
             }
@@ -2267,15 +2270,15 @@ fn explore_test(
                 break
             },
         }
-        elapsed += row.elapsed_ns
+        elapsed += row.output.elapsed
     }
-    row.elapsed_ns = elapsed
+    row.output.elapsed = elapsed
     if outcome == Drift {
-        row.status = Exited(1u8)
-        row.cause = Some("replay_diverged")
-        if row.detail == None {
-            row.detail = Some("eligible identities, script or observations changed")
-        }
+        let why = option.unwrap_or(
+            evaluator.test_report.run_detail(row),
+            "eligible identities, script or observations changed",
+        )
+        evaluator.test_report.fail_run(mut row, ReplayDiverged, take why)
     } else if outcome == Cutoff {
         test_controls.cut_search(mut row, why)
     }

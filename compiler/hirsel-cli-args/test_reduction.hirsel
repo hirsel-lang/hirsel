@@ -165,8 +165,8 @@ pub fn reduce(
 // Whether a scripted run shows the same failure as the seeded run it came from. The
 // reported strategy is not compared: a script replaces it.
 pub fn reproduces(
-    row: evaluator.test_report.TestResult,
-    again: evaluator.test_report.TestResult,
+    row: evaluator.test_report.ExecutedRun,
+    again: evaluator.test_report.ExecutedRun,
 ) -> Result[(), String] {
     let (Some(first), Some(second)) = (view row.sim, view again.sim) else {
         return Error("the scripted run published no capture")
@@ -176,10 +176,10 @@ pub fn reproduces(
         || second.skew_mode != first.skew_mode {
         return Error("the scripted run did not follow its script")
     }
-    if evaluator.test_report.succeeded(again) {
+    if again.verdict == ExecPassed {
         return Error("the scripted run passed")
     }
-    if again.timed_out || !same_end(row, again) {
+    if evaluator.test_report.timed_out(again) || !same_end(row, again) {
         return Error("the scripted run failed differently")
     }
     if first.ran_units != second.ran_units
@@ -188,32 +188,32 @@ pub fn reproduces(
         || first.unrun_tasks != second.unrun_tasks {
         return Error("the scripted run changed which Units and tasks ran")
     }
-    if row.stdout != again.stdout {
+    if row.output.stdout != again.output.stdout {
         return Error("the scripted run changed the test's output")
     }
     Ok(())
 }
 
 // Whether a failure can be given as a script: the seeded run ended with a whole record.
-pub fn reducible(row: evaluator.test_report.TestResult) -> bool {
+pub fn reducible(row: evaluator.test_report.ExecutedRun) -> bool {
     let Some(run) = view row.sim else {
         return false
     }
-    !evaluator.test_report.succeeded(row)
-        && !row.timed_out
-        && run.horizon == None
+    row.verdict != ExecPassed
+        && !evaluator.test_report.timed_out(row)
+        && !horizon(run)
         && run.reduction == None
-        && row.cause != Some("sim_capture")
+        && !evaluator.test_report.failed_with(row, SimCapture)
 }
 
 // A run that stopped for a wake from outside the simulation decides nothing.
-fn outside_wait(row: evaluator.test_report.TestResult) -> bool {
+fn outside_wait(row: evaluator.test_report.ExecutedRun) -> bool {
     let Some(run) = view row.sim else {
         return false
     }
-    run.exited == Some(102u8)
+    run.outcome == SimExited(102u8)
         && string.ends_with(
-            string.lossy_utf8_range(row.stderr, 0, list.len(row.stderr)),
+            string.lossy_utf8_range(row.output.stderr, 0, list.len(row.output.stderr)),
             "run stop: SimOutsideWait\n",
         )
 }
@@ -223,74 +223,80 @@ pub const UNSEEN: String = "missing or incomplete simulation observations"
 
 // Why no schedule can be read from a finished run, or None when one can. A pass whose
 // output was clipped cannot be checked, so it fails.
-pub fn unsearchable(mut row: evaluator.test_report.TestResult, laws: bool) -> Option[String] {
-    if row.timed_out || row.cause == Some("horizon_exceeded") {
+pub fn unsearchable(mut row: evaluator.test_report.ExecutedRun, laws: bool) -> Option[String] {
+    if evaluator.test_report.timed_out(row) || evaluator.test_report.horizon_cut(row) {
         return Some("the run did not finish")
     }
     if outside_wait(row) {
         return Some("the run waits on an outside event (SimOutsideWait)")
     }
     let stopped = match view row.sim {
-        Some(run) => run.exited == Some(102u8),
+        Some(run) => run.outcome == SimExited(102u8),
         None => true,
     }
     let withheld = match view row.sim {
         Some(run) => run.reduction != None,
         None => false,
     }
-    let clipped = withheld || output_clipped(row.stdout, laws) || output_clipped(row.stderr, false)
-    if !stopped && !clipped && row.cause != Some("sim_capture") && row.cause != Some("unobserved") {
+    let clipped = withheld
+        || output_clipped(row.output.stdout, laws)
+        || output_clipped(row.output.stderr, false)
+    if !stopped
+        && !clipped
+        && !evaluator.test_report.failed_with(row, SimCapture)
+        && !evaluator.test_report.failed_with(row, Unobserved) {
         return None
     }
-    if clipped && evaluator.test_report.succeeded(row) {
-        row.status = Exited(1u8)
-        row.cause = Some("sim_capture")
-        row.detail = Some("the test's output was clipped, so its observations are partial")
+    if clipped && row.verdict == ExecPassed {
+        evaluator.test_report.fail_run(
+            mut row,
+            SimCapture,
+            "the test's output was clipped, so its observations are partial",
+        )
     }
     Some(clone(UNSEEN))
 }
 
 // Settle the last run of a search that stopped early. A failure keeps its cause and says why
 // it has no script. Only a run that decided nothing is a cutoff.
-pub fn cut_search(mut row: evaluator.test_report.TestResult, why: String) {
-    if row.timed_out || row.cause == Some("horizon_exceeded") {
+pub fn cut_search(mut row: evaluator.test_report.ExecutedRun, why: String) {
+    if evaluator.test_report.timed_out(row) || evaluator.test_report.horizon_cut(row) {
         return
     }
-    if !evaluator.test_report.succeeded(row) && !outside_wait(row) {
+    if row.verdict != ExecPassed && !outside_wait(row) {
         publish_script(mut row, Error(clone(why)), false)
         return
     }
     row.status = Exited(1u8)
-    row.cause = Some("schedule_cutoff")
-    let detail = option.unwrap_or(clone(row.detail), "")
-    row.detail = Some("\(why) \(detail)")
+    let detail = option.unwrap_or(evaluator.test_report.run_detail(row), "")
+    row.verdict = ExecIncomplete(ScheduleCutoff, "\(why) \(detail)")
 }
 
 // Give a failing row its verified script, or the reason it has none.
 pub fn publish_script(
-    mut row: evaluator.test_report.TestResult,
+    mut row: evaluator.test_report.ExecutedRun,
     script: Result[(String, evaluator.test_report.SimRun), String],
     minimized: bool,
 ) {
     let Some(take first) = replace(mut row.sim, None) else {
         return
     }
-    let (token, withheld): (Option[String], Option[String]) = match view script {
-        Ok((token, _)) => (Some(clone(token)), None),
-        Error(why) => (None, Some(clone(why))),
+    let original_trace_digest = clone(first.trace_digest)
+    let original_preemptions = first.preemptions
+    let (
+        take record,
+        take run,
+    ): (evaluator.test_report.SimScript, evaluator.test_report.SimRun) = match script {
+        Ok((token, run)) => (RecordedScript(clone(token), minimized), clone(run)),
+        Error(why) => (ScriptWithheld(clone(why)), take first),
     }
-    let mut shown = match script {
-        Ok((_, run)) => clone(run),
-        Error(_) => clone(first),
-    }
+    let mut shown = take run
     shown
         .reduction = Some(evaluator.test_report.SimReduction(
-        original_trace_digest: clone(first.trace_digest),
-        original_preemptions: first.preemptions,
-        minimized: minimized && token != None,
+        original_trace_digest: take original_trace_digest,
+        original_preemptions,
         preemptions: shown.preemptions,
-        token: take token,
-        withheld: take withheld,
+        script: take record,
     ))
     row.sim = Some(take shown)
 }

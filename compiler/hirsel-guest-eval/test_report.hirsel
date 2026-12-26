@@ -417,34 +417,101 @@ fn instance(name: String, seed: Option[u64]) -> String {
 }
 
 pub type TestResult {
-    replay: Option[String],
-    models: List[ModelRow],
-    witnessed: Option[List[(String, u64)]],
-    refusal: Option[List[String]],
-    cached: bool,
-    seed: Option[u64],
-    // Ran under `--sim`, or repeated a recorded failure that had. `sim` is lost with the capture.
-    simulated: bool,
-    // Reports on a run suite: a case or the verdict over them, which `--exact` cannot name.
-    suite: bool,
     name: String,
+    seed: Option[u64],
+    simulated: bool,
+    suite: bool,
+    kind: TestKind,
+}
+
+pub type TestKind =
+    NotRun(Option[String])
+    | PrepareRefused(String)
+    | CheckedRefusal(List[String])
+    | CachedPass(Pass)
+    | Executed(ExecutedRun)
+
+pub type ExecutedRun {
     status: Termination,
-    stdout: Bytes,
-    stderr: Bytes,
-    elapsed_ns: u64,
-    timed_out: bool,
-    cause: Option[String],
+    verdict: ExecVerdict,
+    output: Pass,
     site: Option[String],
-    detail: Option[String],
-    // The causes after the primary one, then the refusal sweep and its failed ordinal.
     causes: List[Cause],
     sweep: Option[(String, u64)],
-    // A simulated run's capture, once the runner has read and checked it.
+    replay: Option[String],
     sim: Option[SimRun],
-    // What `--property-corpus` did with this test's saved input.
     corpus: Option[String],
-    // A covered run's sites, or None within when its record was lost.
-    coverage: Option[Option[Reach]],
+    coverage: CoverageState,
+}
+
+pub type ExecVerdict: key =
+    ExecPassed
+    | ExecFailed(ExecReason, Option[String])
+    | ExecTimedOut(TimeoutKind, String)
+    | ExecIncomplete(Interruption, String)
+
+pub type TimeoutKind: key = BodyTimeout | RecordingTimeout
+
+pub type Interruption: key = HorizonExceeded | ScheduleCutoff | SpaceFull
+
+pub type ExecReason: key =
+    ExitStatus
+    | ExitSignal
+    | ReturnedError
+    | Reported(String)
+    | Unobserved
+    | OutputLimit
+    | RunCase
+    | Refused
+    | ReplayRefused
+    | ReplayMismatch
+    | ReplayDiverged
+    | SimCapture
+    | Starvation
+    | ReactorReuse
+    | FailEach
+
+pub type CoverageState: key = NoCoverage | CoverageLost(Option[String]) | Reached(Reach)
+
+pub fn test_result(name: String, seed: Option[u64], take kind: TestKind) -> TestResult {
+    TestResult(name: clone(name), seed, simulated: false, suite: false, kind: take kind)
+}
+
+pub fn execution(status: Termination) -> ExecutedRun {
+    ExecutedRun(
+        status,
+        verdict: match status {
+            Exited(0) => ExecPassed,
+            Exited(n) => ExecFailed(ExitStatus, Some("status \(n)")),
+            Signalled(_) => ExecFailed(ExitSignal, None),
+        },
+        output: Pass(elapsed: 0, stdout: [], stderr: [], models: [], witnessed: None),
+        site: None,
+        causes: [],
+        sweep: None,
+        replay: None,
+        sim: None,
+        corpus: None,
+        coverage: NoCoverage,
+    )
+}
+
+pub fn fail_run(mut run: ExecutedRun, take reason: ExecReason, take detail: String) {
+    run.status = Exited(1u8)
+    run.verdict = ExecFailed(take reason, Some(take detail))
+}
+
+pub fn refused_row(name: String, why: String) -> TestResult {
+    let mut run = execution(Exited(1))
+    run.verdict = ExecFailed(Refused, Some(clone(why)))
+    test_result(name, None, Executed(take run))
+}
+
+pub fn replay_rejected(name: String, why: String) -> TestResult {
+    let mut run = execution(Exited(1))
+    run.verdict = ExecFailed(ReplayRefused, Some(clone(why)))
+    run.output.stderr = string.into_bytes("replay: refused: \(why)\n")
+    test_result(name, None, Executed(take run))
 }
 
 pub type Reach: key {
@@ -496,15 +563,15 @@ fn search_outcome(outcome: SearchOutcome) -> String {
 // What a simulated child publishes through HIRSEL_TEST_SIM_CAPTURE. The provider
 // evidence binds the observed provider replies and stays apart from the
 // schedule's trace digest and the hsim1 replay token.
+pub type SimOutcome: key = SimExited(u8) | SimHorizonExceeded(SimHorizon)
+
 pub type SimRun: key {
     eligible: Option[List[List[u64]]],
     exploration: Option[Exploration],
     trace_digest: String,
     provider_evidence_digest: String,
     now_world_ns: u64,
-    // The child's exit status, or None when the virtual-time horizon stopped it.
-    exited: Option[u8],
-    horizon: Option[SimHorizon],
+    outcome: SimOutcome,
     ran_units: List[u64],
     ran_tasks: List[u64],
     unrun_units: List[u64],
@@ -527,12 +594,11 @@ pub type SimRun: key {
 pub type SimReduction: key {
     original_trace_digest: String,
     original_preemptions: u64,
-    minimized: bool,
     preemptions: u64,
-    token: Option[String],
-    // Why the failure has no script.
-    withheld: Option[String],
+    script: SimScript,
 }
+
+pub type SimScript: key = RecordedScript(String, bool) | ScriptWithheld(String)
 
 fn ids_json(mut out: String, key: String, ids: List[u64]) {
     string.push(mut out, ",\"\(key)\":[")
@@ -554,17 +620,18 @@ fn sim_json(mut out: String, s: SimRun) {
             mut out, ",\"exploration\":{\"outcome\":\(quoted(search_outcome(e.outcome))),\"seed\":\(s.root_seed),\"skew\":\(quoted(s.skew_mode)),\"max_delays\":\(e.delays),\"max_schedules\":\(e.trials),\"selected\":\(e.selected),\"schedules\":\(e.schedules),\"completed\":\(e.completed),\"replays\":\(e.replays),\"replays_verified\":\(e.verified),\"deviations\":\(e.deviations),\"pending\":\(e.pending)}",
         )
     }
-    if let Some(h) = view s.horizon {
-        let next = match h.next_timer_ns {
-            Some(at) => "\(at)",
-            None => "null",
-        }
-        let p = view h.last_progress
-        string.push(
-            mut out, ",\"outcome\":\"horizon_exceeded\",\"horizon_ns\":\(h.horizon_ns),\"next_timer_ns\":\(next),\"last_progress\":{\"step\":\(p.step),\"elapsed_ns\":\(p.elapsed_ns),\"summary\":\(quoted(p.summary))}",
-        )
-    } else if let Some(code) = s.exited {
-        string.push(mut out, ",\"outcome\":\"exited:\(code)\"")
+    match view s.outcome {
+        SimHorizonExceeded(h) => {
+            let next = match h.next_timer_ns {
+                Some(at) => "\(at)",
+                None => "null",
+            }
+            let p = view h.last_progress
+            string.push(
+                mut out, ",\"outcome\":\"horizon_exceeded\",\"horizon_ns\":\(h.horizon_ns),\"next_timer_ns\":\(next),\"last_progress\":{\"step\":\(p.step),\"elapsed_ns\":\(p.elapsed_ns),\"summary\":\(quoted(p.summary))}",
+            )
+        },
+        SimExited(code) => string.push(mut out, ",\"outcome\":\"exited:\(code)\""),
     }
     ids_json(mut out, "ran_units", s.ran_units)
     ids_json(mut out, "ran_tasks", s.ran_tasks)
@@ -577,12 +644,20 @@ fn sim_json(mut out: String, s: SimRun) {
     }
     string.push(mut out, ",\"replay\":\(replay)")
     if let Some(r) = view s.reduction {
+        let minimized = match view r.script {
+            RecordedScript(_, reduced) => reduced,
+            ScriptWithheld(_) => false,
+        }
         string.push(
-            mut out, ",\"original_trace_digest\":\(quoted(r.original_trace_digest)),\"original_preemptions\":\(r.original_preemptions),\"minimized\":\(if r.minimized { "true" } else { "false" }),\"minimized_preemptions\":\(r.preemptions),\"token\":",
+            mut out, ",\"original_trace_digest\":\(quoted(r.original_trace_digest)),\"original_preemptions\":\(r.original_preemptions),\"minimized\":\(if minimized { "true" } else { "false" }),\"minimized_preemptions\":\(r.preemptions),\"token\":",
         )
-        push_opt_json(mut out, clone(r.token))
-        string.push(mut out, ",\"withheld_reason\":")
-        push_opt_json(mut out, clone(r.withheld))
+        match view r.script {
+            RecordedScript(
+                token,
+                _,
+            ) => string.push(mut out, "\(quoted(token)),\"withheld_reason\":null"),
+            ScriptWithheld(why) => string.push(mut out, "null,\"withheld_reason\":\(quoted(why))"),
+        }
     }
     string.push(mut out, "}")
 }
@@ -595,13 +670,16 @@ fn script_repro(
     asked: List[String],
     alone: bool,
 ) -> Option[String] {
-    let Some(run) = view row.sim else {
+    let Executed(executed) = view row.kind else {
+        return None
+    }
+    let Some(run) = view executed.sim else {
         return None
     }
     let Some(reduction) = view run.reduction else {
         return None
     }
-    let Some(token) = view reduction.token else {
+    let RecordedScript(token, _) = view reduction.script else {
         return None
     }
     let settings = row_settings(row, asked)
@@ -673,13 +751,6 @@ fn termination(status: Termination) -> String {
             "ended with exit status \(code)"
         },
         Signalled(n) => "was terminated by signal: \(n)\(signal_name(n))",
-    }
-}
-
-fn passed(status: Termination) -> bool {
-    match status {
-        Exited(code) => code == 0u8,
-        Signalled(_) => false,
     }
 }
 
@@ -768,7 +839,7 @@ fn push_opt_json(mut out: String, value: Option[String]) {
     }
 }
 
-type Pass: codec {
+pub type Pass: codec {
     elapsed: u64,
     witnessed: Option[List[(String, u64)]],
     models: List[ModelRow],
@@ -777,23 +848,14 @@ type Pass: codec {
 }
 
 pub fn encode_pass(row: TestResult) -> Result[Bytes, ()] {
-    if !succeeded(row) {
-        return Ok(b"failed")
+    let output = match view row.kind {
+        CachedPass(pass) => pass,
+        Executed(run) if run.verdict == ExecPassed => view run.output,
+        _ => return Ok(b"failed"),
     }
     let codec: std.codec.Codec[Pass] = std.codec.of()
     let mut body: Bytes = []
-    std.codec.encode(
-        codec,
-        mut body,
-        Pass(
-            elapsed: row.elapsed_ns,
-            witnessed: clone(row.witnessed),
-            models: clone(row.models),
-            stdout: clone(row.stdout),
-            stderr: clone(row.stderr),
-        ),
-    )
-        ?=> |_| ()
+    std.codec.encode(codec, mut body, output) ?=> |_| ()
     Ok(take body)
 }
 
@@ -802,103 +864,141 @@ pub fn restore_pass(name: String, data: Bytes, laws: bool) -> Result[Option[Test
         return Ok(None)
     }
     let codec: std.codec.Codec[Pass] = std.codec.of()
-    let Pass(
-        elapsed,
-        witnessed: take witnessed,
-        models: take models,
-        stdout: take out,
-        stderr: take err,
-    ) = std.codec.decode(codec, data) ?=> |_| ()
-    if laws != option.is_some(witnessed) {
+    let pass = std.codec.decode(codec, data) ?=> |_| ()
+    if laws != option.is_some(pass.witnessed) {
         return Error(())
     }
-    for row in models {
+    for row in pass.models {
         if !laws || !valid_model(row) {
             return Error(())
         }
     }
-    let mut row = not_run(name, None)
-    row.stdout = take out
-    row.stderr = take err
-    row.models = take models
-    row.witnessed = take witnessed
-    row.cached = true
-    row.elapsed_ns = elapsed
-    row.cause = None
-    Ok(Some(take row))
+    Ok(Some(test_result(name, None, CachedPass(take pass))))
 }
 
 pub fn not_run(name: String, seed: Option[u64]) -> TestResult {
-    TestResult(
-        replay: None,
-        models: [],
-        witnessed: None,
-        name: clone(name),
-        cached: false,
-        refusal: None,
-        seed: seed,
-        simulated: false,
-        suite: false,
-        status: Exited(0),
-        elapsed_ns: 0,
-        stdout: [],
-        stderr: [],
-        timed_out: false,
-        cause: Some("not_run"),
-        detail: None,
-        site: None,
-        causes: [],
-        sweep: None,
-        sim: None,
-        corpus: None,
-        coverage: None,
-    )
+    test_result(name, seed, NotRun(None))
 }
 
-/// A selected test that this system cannot run, which fails the command.
 pub fn cannot_run(name: String, why: String) -> TestResult {
-    let mut row = not_run(name, None)
-    row.detail = Some(clone(why))
-    take row
+    test_result(name, None, NotRun(Some(clone(why))))
 }
 
-/// Why the first test of `evidence` that this system cannot run is so.
 pub fn why_not_run(evidence: List[TestResult]) -> Option[String] {
     for row in evidence {
-        if row.cause == Some("not_run") && option.is_some(row.detail) {
-            return clone(row.detail)
+        if let NotRun(Some(why)) = view row.kind {
+            return Some(clone(why))
         }
     }
     None
 }
 
-// Stopped by a limit around the test, which says nothing about the test itself.
-fn cut_short(row: TestResult) -> bool {
-    row.cause == Some("horizon_exceeded")
-        || row.cause == Some("schedule_cutoff")
-        || row.cause == Some("space_full")
+pub fn skipped(row: TestResult) -> bool {
+    if let NotRun(_) = view row.kind {
+        return true
+    }
+    false
+}
+
+pub fn cached(row: TestResult) -> bool {
+    if let CachedPass(_) = view row.kind {
+        return true
+    }
+    false
+}
+
+pub fn checked_refusal(row: TestResult) -> bool {
+    if let CheckedRefusal(_) = view row.kind {
+        return true
+    }
+    false
+}
+
+pub fn failed_with(run: ExecutedRun, reason: ExecReason) -> bool {
+    if let ExecFailed(kind, _) = view run.verdict {
+        return kind == reason
+    }
+    false
+}
+
+pub fn horizon_cut(run: ExecutedRun) -> bool {
+    if let ExecIncomplete(HorizonExceeded, _) = view run.verdict {
+        return true
+    }
+    false
+}
+
+pub fn timed_out(run: ExecutedRun) -> bool {
+    if let ExecTimedOut(_, _) = view run.verdict {
+        return true
+    }
+    false
 }
 
 pub fn succeeded(row: TestResult) -> bool {
-    !row.timed_out
-        && passed(row.status)
-        && row.cause != Some("unobserved")
-        && row.cause != Some("not_run")
+    match view row.kind {
+        NotRun(_) => false,
+        PrepareRefused(_) => false,
+        CheckedRefusal(issues) => list.is_empty(issues),
+        CachedPass(_) => true,
+        Executed(run) => run.verdict == ExecPassed,
+    }
 }
 
-fn failure_cause(row: TestResult) -> Cause {
-    let detail = match row.detail {
-        Some(s) => Some(clone(s)),
-        None => match row.status {
-            Signalled(_) => Some(termination(row.status)),
-            Exited(_) => None,
-        },
+pub fn reason_name(reason: ExecReason) -> String {
+    match reason {
+        ExitStatus => "exit",
+        ExitSignal => "signal",
+        ReturnedError => "error",
+        Reported(kind) => clone(kind),
+        Unobserved => "unobserved",
+        OutputLimit => "output_limit",
+        RunCase => "run_case",
+        Refused => "refused",
+        ReplayRefused => "replay_refused",
+        ReplayMismatch => "replay",
+        ReplayDiverged => "replay_diverged",
+        SimCapture => "sim_capture",
+        Starvation => "starvation",
+        ReactorReuse => "reactor_reuse",
+        FailEach => "fail_each",
     }
-    Cause(
-        kind: option.unwrap_or(clone(row.cause), "failure"),
-        site: option.unwrap_or(clone(row.site), ""),
-        detail: take detail,
-    )
+}
+
+pub fn run_detail(run: ExecutedRun) -> Option[String] {
+    match view run.verdict {
+        ExecPassed => None,
+        ExecFailed(_, detail) => clone(detail),
+        ExecTimedOut(_, why) => Some(clone(why)),
+        ExecIncomplete(_, why) => Some(clone(why)),
+    }
+}
+
+pub fn run_cause(run: ExecutedRun) -> Cause {
+    let kind = match view run.verdict {
+        ExecPassed => "failure",
+        ExecFailed(reason, _) => reason_name(reason),
+        ExecTimedOut(BodyTimeout, _) => "timed_out",
+        ExecTimedOut(RecordingTimeout, _) => "refused",
+        ExecIncomplete(HorizonExceeded, _) => "horizon_exceeded",
+        ExecIncomplete(ScheduleCutoff, _) => "schedule_cutoff",
+        ExecIncomplete(SpaceFull, _) => "space_full",
+    }
+    Cause(kind: take kind, site: option.unwrap_or(clone(run.site), ""), detail: run_detail(run))
+}
+
+pub fn failure_cause(row: TestResult) -> Cause {
+    match view row.kind {
+        PrepareRefused(why) => Cause(kind: "prepare_refused", site: "", detail: Some(clone(why))),
+        Executed(run) => {
+            let mut cause = run_cause(run)
+            if let Signalled(_) = run.status && cause.detail == None {
+                cause.detail = Some(termination(run.status))
+            }
+            take cause
+        },
+        _ => Cause(kind: "failure", site: "", detail: None),
+    }
 }
 
 pub const OUTPUT_HEAD: u64 = 49152
@@ -917,12 +1017,17 @@ fn display(data: Bytes) -> String {
 }
 
 pub fn output_stem(row: TestResult) -> Option[String] {
-    if row.timed_out
-        || row.cause == Some("output_limit")
-        || row.cause == Some("not_run")
-        || row.cause == Some("prepare_refused")
-        || option.is_some(row.refusal) {
-        return None
+    match view row.kind {
+        CachedPass(_) => {},
+        Executed(run) => {
+            if timed_out(run) {
+                return None
+            }
+            if let ExecFailed(OutputLimit, _) = view run.verdict {
+                return None
+            }
+        },
+        _ => return None,
     }
     if let Some(seed) = row.seed {
         return Some("\(row.name).\(seed)")
@@ -930,31 +1035,31 @@ pub fn output_stem(row: TestResult) -> Option[String] {
     Some(clone(row.name))
 }
 
-fn script_text(mut out: String, row: TestResult, script: Option[String]) {
+fn script_text(mut out: String, run: ExecutedRun, script: Option[String]) {
     if let Some(command) = script {
         string.push(mut out, "  sim replay: \(command)\n")
-        return
-    }
-    let Some(run) = view row.sim else {
-        return
-    }
-    let Some(reduction) = view run.reduction else {
-        return
-    }
-    if let Some(why) = view reduction.withheld {
-        string.push(mut out, "  no sim replay: \(why)\n")
+    } else if let Some(sim) = view run.sim {
+        let Some(reduction) = view sim.reduction else {
+            return
+        }
+        if let ScriptWithheld(why) = view reduction.script {
+            string.push(mut out, "  no sim replay: \(why)\n")
+        }
     }
 }
 
-fn covered(row: TestResult) -> String {
-    match (view row.coverage, view row.sweep) {
-        (_, Some((kind, ordinal))) => "  --fail-each \(kind) #\(ordinal)",
-        (Some(Some(r)), _) => "  coverage \(r.functions) fn, \(r.arms) arms",
-        (Some(None), _) => match view row.detail {
+fn covered(run: ExecutedRun) -> String {
+    if let Some((kind, ordinal)) = view run.sweep {
+        return "  --fail-each \(kind) #\(ordinal)"
+    }
+    match view run.coverage {
+        Reached(r) => "  coverage \(r.functions) fn, \(r.arms) arms",
+        CoverageLost(Some(why)) => "  coverage unobserved: \(why)",
+        CoverageLost(None) => match run_detail(run) {
             Some(why) => "  coverage unobserved: \(why)",
             None => "  coverage unobserved",
         },
-        _ => "",
+        NoCoverage => "",
     }
 }
 
@@ -967,87 +1072,100 @@ fn native_text(
     script: Option[String],
 ) {
     let mut label = instance(row.name, row.seed)
-    if let Some(s) = view row.sim {
+    let run = match view row.kind {
+        NotRun(detail) => {
+            let why = option.unwrap_or(clone(detail), "--fail-fast after an earlier failure")
+            string.push(mut out, "not run \(label): \(why)\n")
+            return
+        },
+        PrepareRefused(why) => {
+            string.push(mut out, "fail refused \(label): \(why)\n  repro: \(command)\n")
+            return
+        },
+        CheckedRefusal(issues) => {
+            let verdict = if ok {
+                "pass"
+            } else {
+                "fail"
+            }
+            string.push(mut out, "\(verdict) checked refusal \(label)\n")
+            for why in issues {
+                string.push(mut out, "  \(why)\n")
+            }
+            return
+        },
+        CachedPass(pass) => {
+            if !list.is_empty(pass.models) {
+                string.push(mut label, " \(weakest(pass.models))")
+            }
+            string.push(mut out, "pass cached \(label)\n")
+            witnesses_text(mut out, pass)
+            return
+        },
+        Executed(run) => run,
+    }
+    if let Some(s) = view run.sim {
         if let Some(e) = view s.exploration {
             string.push(
                 mut label, " [explore \(search_outcome(e.outcome)) skew=\(s.skew_mode) selected=\(e.selected) schedules=\(e.schedules)/\(e.trials) completed=\(e.completed) replays=\(e.verified)/\(e.replays) deviations=\(e.deviations)/\(e.delays) pending=\(e.pending)]",
             )
         }
     }
-    if !list.is_empty(row.models) {
-        string.push(mut label, " \(weakest(row.models))")
+    if !list.is_empty(run.output.models) {
+        string.push(mut label, " \(weakest(run.output.models))")
     }
-    if row.cause == Some("not_run") {
-        let why = option.unwrap_or(clone(row.detail), "--fail-fast after an earlier failure")
-        string.push(mut out, "not run \(label): \(why)\n")
-        return
-    }
-    if row.cause == Some("prepare_refused") {
-        let why = option.unwrap_or(clone(row.detail), "")
-        string.push(mut out, "fail refused \(label): \(why)\n  repro: \(command)\n")
-        return
-    }
-    let verdict = if ok {
-        "pass"
-    } else {
-        "fail"
-    }
-    if let Some(issues) = view row.refusal {
-        string.push(mut out, "\(verdict) checked refusal \(label)\n")
-        for why in issues {
-            string.push(mut out, "  \(why)\n")
-        }
-    } else if row.cached {
-        string.push(mut out, "pass cached \(label)\n")
-    } else if cut_short(row) {
-        let why = option.unwrap_or(clone(row.detail), "")
+    if let ExecIncomplete(limit, why) = view run.verdict {
         string.push(
-            mut out, "incomplete executed \(label): \(why) (\(millis(row.elapsed_ns)) ms)\n",
+            mut out, "incomplete executed \(label): \(why) (\(millis(run.output.elapsed)) ms)\n",
         )
-        stream_lines(mut out, "stdout", display(row.stdout))
-        if row.cause == Some("space_full") {
-            stream_lines(mut out, "stderr", display(row.stderr))
+        stream_lines(mut out, "stdout", display(run.output.stdout))
+        if limit == SpaceFull {
+            stream_lines(mut out, "stderr", display(run.output.stderr))
         }
         string.push(mut out, "  repro: \(command)\n")
     } else if ok {
         string.push(
-            mut out, "pass executed \(label) (\(millis(row.elapsed_ns)) ms)\(covered(row))\n",
+            mut out, "pass executed \(label) (\(millis(run.output.elapsed)) ms)\(covered(run))\n",
         )
     } else {
-        let mut reason = if row.timed_out {
+        let mut reason = if timed_out(run) {
             "execution timed out"
         } else {
-            termination(row.status)
+            termination(run.status)
         }
         let name = "executed \(label)"
-        if row.cause == Some("unobserved") {
-            reason = option.unwrap_or(clone(row.detail), "unobserved laws")
+        if let ExecFailed(Unobserved, detail) = view run.verdict {
+            reason = option.unwrap_or(clone(detail), "unobserved laws")
         }
-        append_stderr(mut reason, display(row.stderr))
+        append_stderr(mut reason, display(run.output.stderr))
         string.push(
-            mut out, "fail \(name): \(reason) (\(millis(row.elapsed_ns)) ms)\(covered(row))\n",
+            mut out, "fail \(name): \(reason) (\(millis(run.output.elapsed)) ms)\(covered(run))\n",
         )
         if let Some(path) = view saved {
             string.push(mut out, "  stderr: \(path)\n")
         }
-        stream_lines(mut out, "stdout", display(row.stdout))
+        stream_lines(mut out, "stdout", display(run.output.stdout))
         string.push(mut out, "  repro: \(command)\n")
-        script_text(mut out, row, script)
+        script_text(mut out, run, script)
     }
-    if let Some(verdict) = view row.replay {
+    if let Some(verdict) = view run.replay {
         string.push(mut out, "  replay: \(verdict)\n")
     }
-    if let Some(what) = view row.corpus {
+    if let Some(what) = view run.corpus {
         string.push(mut out, "  property corpus: \(what)\n")
     }
-    if let Some(labels) = view row.witnessed {
-        for model in row.models {
+    witnesses_text(mut out, run.output)
+}
+
+fn witnesses_text(mut out: String, output: Pass) {
+    if let Some(labels) = view output.witnessed {
+        for model in output.models {
             model_text(mut out, model)
         }
         for (label, count) in labels {
             string.push(mut out, "  witnessed \(quoted(label)) \(count)\n")
         }
-        if list.is_empty(labels) && list.is_empty(row.models) {
+        if list.is_empty(labels) && list.is_empty(output.models) {
             string.push(mut out, "  no witness observed\n")
         }
     }
@@ -1076,95 +1194,77 @@ fn native_json(
     if let Some(n) = row.seed {
         string.push(mut out, ",\"seed\":\(n)")
     }
-    if row.cause == Some("not_run") {
-        string.push(mut out, ",\"engine\":\"direct\",\"not_run\":true")
-        if let Some(why) = view row.detail {
-            string.push(mut out, ",\"reason\":\(quoted(why))")
-        }
-        string.push(mut out, "}")
-        return
-    }
-    if let Some(issues) = view row.refusal {
-        string.push(
-            mut out, ",\"refusal\":true,\"source\":\"checked\",\"failures\":\(strings(issues))}",
-        )
-        return
-    }
-    if let Some(labels) = view row.witnessed {
-        string.push(mut out, ",\"law_strength\":\(quoted(weakest(row.models))),\"laws\":[")
-        for i in 0u64 .. list.len(row.models) {
-            if i != 0 {
-                string.push(mut out, ",")
+    let run = match view row.kind {
+        NotRun(detail) => {
+            string.push(mut out, ",\"engine\":\"direct\",\"not_run\":true")
+            if let Some(why) = view detail {
+                string.push(mut out, ",\"reason\":\(quoted(why))")
             }
-            model_json(mut out, row.models[i])
-        }
-        if !list.is_empty(labels) {
-            if !list.is_empty(row.models) {
-                string.push(mut out, ",")
-            }
-            string.push(mut out, "{\"callee\":\"sometimes\",\"witnessed\":{")
-            for i in 0u64 .. list.len(labels) {
-                if i != 0 {
-                    string.push(mut out, ",")
-                }
-                std.json.push_quoted(mut out, labels[i].0)
-                string.push(mut out, ":\(labels[i].1)")
-            }
-            string.push(mut out, "}}")
-        }
-        string.push(mut out, "]")
-    } else if row.cause == Some("unobserved") {
-        string.push(mut out, ",\"law_strength\":\"unobserved\"")
+            string.push(mut out, "}")
+            return
+        },
+        CheckedRefusal(issues) => {
+            string.push(
+                mut out, ",\"refusal\":true,\"source\":\"checked\",\"failures\":\(strings(issues))}",
+            )
+            return
+        },
+        CachedPass(pass) => {
+            witnesses_json(mut out, pass)
+            string.push(
+                mut out, ",\"source\":\"cached\",\"wall_ms\":null,\"original_wall_ms\":\(millis(pass.elapsed)),\"engine\":\"direct\"}",
+            )
+            return
+        },
+        PrepareRefused(why) => {
+            string.push(
+                mut out, ",\"source\":\"refused\",\"failure\":{\"kind\":\"prepare_refused\",\"site\":null,\"detail\":\(quoted(why))},\"repro\":\(quoted(command)),\"engine\":\"direct\"}",
+            )
+            return
+        },
+        Executed(run) => run,
     }
-    if row.cached {
-        string.push(
-            mut out, ",\"source\":\"cached\",\"wall_ms\":null,\"original_wall_ms\":\(millis(row.elapsed_ns)),\"engine\":\"direct\"}",
-        )
-        return
+    witnesses_json(mut out, run.output)
+    if option.is_none(run.output.witnessed) {
+        if let ExecFailed(Unobserved, _) = view run.verdict {
+            string.push(mut out, ",\"law_strength\":\"unobserved\"")
+        }
     }
-    if row.cause == Some("prepare_refused") {
-        string.push(mut out, ",\"source\":\"refused\"")
+    let status = match run.status {
+        Exited(n) => "\(n)",
+        Signalled(_) => "null"
+    }
+    let timeout = if timed_out(run) {
+        "true"
     } else {
-        let status = match row.status {
-            Exited(n) => "\(n)",
-            Signalled(_) => "null"
-        }
-        let timeout = if row.timed_out {
-            "true"
-        } else {
-            "false"
-        }
-        string.push(
-            mut out, ",\"source\":\"executed\",\"status\":\(status),\"stdout\":\(quoted(display(row.stdout))),\"stderr\":\(quoted(display(row.stderr)))",
-        )
-        string.push(
-            mut out, ",\"timed_out\":\(timeout),\"wall_ms\":\(millis(row.elapsed_ns)),\"original_wall_ms\":null",
-        )
+        "false"
     }
-    if let Some(verdict) = view row.replay {
+    string.push(
+        mut out, ",\"source\":\"executed\",\"status\":\(status),\"stdout\":\(quoted(display(run.output.stdout))),\"stderr\":\(quoted(display(run.output.stderr)))",
+    )
+    string.push(
+        mut out, ",\"timed_out\":\(timeout),\"wall_ms\":\(millis(run.output.elapsed)),\"original_wall_ms\":null",
+    )
+    if let Some(verdict) = view run.replay {
         string.push(mut out, ",\"verdict\":\(quoted(verdict))")
     }
-    if let Some(s) = view row.sim {
-        if cut_short(row) {
-            string.push(mut out, ",\"incomplete\":true")
-        }
-        sim_json(mut out, s)
-    } else if cut_short(row) {
+    if let ExecIncomplete(_, _) = view run.verdict {
         string.push(mut out, ",\"incomplete\":true")
     }
-    if let Some(what) = view row.corpus {
+    if let Some(s) = view run.sim {
+        sim_json(mut out, s)
+    }
+    if let Some(what) = view run.corpus {
         string.push(mut out, ",\"property_corpus\":\(quoted(what))")
     }
-    if let Some(seen) = view row.coverage {
-        string.push(
-            mut out,
-            match view seen {
-                Some(
-                    r,
-                ) => ",\"coverage\":{\"functions\":\(r.functions),\"arms\":\(r.arms),\"only\":\(r.only)}",
-                None => ",\"coverage\":null",
-            },
-        )
+    match view run.coverage {
+        NoCoverage => {},
+        Reached(
+            r,
+        ) => string.push(
+            mut out, ",\"coverage\":{\"functions\":\(r.functions),\"arms\":\(r.arms),\"only\":\(r.only)}",
+        ),
+        CoverageLost(_) => string.push(mut out, ",\"coverage\":null"),
     }
     if let Some(path) = view saved {
         string.push(mut out, ",\"stderr_path\":\(quoted(path))")
@@ -1172,19 +1272,19 @@ fn native_json(
     if !ok {
         let part = failure_cause(row)
         string.push(mut out, ",\"failure\":{\"kind\":\(quoted(part.kind)),\"site\":")
-        push_opt_json(mut out, clone(row.site))
+        push_opt_json(mut out, clone(run.site))
         string.push(mut out, ",\"detail\":")
         push_opt_json(mut out, clone(part.detail))
-        if let Signalled(sig) = row.status {
+        if let Signalled(sig) = run.status {
             string.push(mut out, ",\"signal\":\(sig)")
         }
-        if let Some((sweep, ordinal)) = view row.sweep {
+        if let Some((sweep, ordinal)) = view run.sweep {
             string.push(mut out, ",\"\(sweep)\":\(ordinal)")
         }
-        if !list.is_empty(row.causes) {
+        if !list.is_empty(run.causes) {
             string.push(mut out, ",\"causes\":[")
-            for i in 0u64 .. list.len(row.causes) {
-                let more = view row.causes[i]
+            for i in 0u64 .. list.len(run.causes) {
+                let more = view run.causes[i]
                 if i != 0 {
                     string.push(mut out, ",")
                 }
@@ -1202,6 +1302,33 @@ fn native_json(
         }
     }
     string.push(mut out, ",\"engine\":\"direct\"}")
+}
+
+fn witnesses_json(mut out: String, output: Pass) {
+    if let Some(labels) = view output.witnessed {
+        string.push(mut out, ",\"law_strength\":\(quoted(weakest(output.models))),\"laws\":[")
+        for i in 0u64 .. list.len(output.models) {
+            if i != 0 {
+                string.push(mut out, ",")
+            }
+            model_json(mut out, output.models[i])
+        }
+        if !list.is_empty(labels) {
+            if !list.is_empty(output.models) {
+                string.push(mut out, ",")
+            }
+            string.push(mut out, "{\"callee\":\"sometimes\",\"witnessed\":{")
+            for i in 0u64 .. list.len(labels) {
+                if i != 0 {
+                    string.push(mut out, ",")
+                }
+                std.json.push_quoted(mut out, labels[i].0)
+                string.push(mut out, ":\(labels[i].1)")
+            }
+            string.push(mut out, "}}")
+        }
+        string.push(mut out, "]")
+    }
 }
 
 pub type NativeProblem =
@@ -1262,11 +1389,16 @@ pub fn native(
             repro(row, operand, row.seed, row_settings(row, settings))
         }
         let mut saved: Option[String] = None
-        if let Some(
-            dir,
-        ) = view outputs && (row.cause == Some("exit") || row.cause == Some("signal")) {
-            if let Some(stem) = output_stem(row) {
-                saved = Some("\(dir)/\(stem).stderr")
+        if let Some(dir) = view outputs {
+            if let Executed(run) = view row.kind {
+                if let ExecFailed(
+                    reason,
+                    _,
+                ) = view run.verdict && (reason == ExitStatus || reason == ExitSignal) {
+                    if let Some(stem) = output_stem(row) {
+                        saved = Some("\(dir)/\(stem).stderr")
+                    }
+                }
             }
         }
         if json {
@@ -1277,11 +1409,11 @@ pub fn native(
         } else {
             native_text(mut rows, row, ok, command, saved, script)
         }
-        if row.cause == Some("not_run") {
+        if let NotRun(detail) = view row.kind {
             skipped += 1
-            if let Some(why) = view row.detail {
+            if let Some(why) = view detail {
                 // The tests of one member follow each other and share their reason.
-                if i == 0 || evidence[i - 1].detail != row.detail {
+                if i == 0 || why_not_run(list.slice(evidence, i - 1, i)) != detail {
                     if json {
                         list.push(mut problems, RefusalProblem("not run: \(why)"))
                     } else {
@@ -1291,20 +1423,28 @@ pub fn native(
             }
             continue
         }
-        if row.cached {
+        if let CachedPass(_) = view row.kind {
             cached += 1
         }
         if ok {
             continue
         }
-        if row.timed_out {
-            timed += 1
-        } else if cut_short(row) {
-            incomplete += 1
+        if let Executed(run) = view row.kind {
+            match view run.verdict {
+                ExecTimedOut(_, _) => {
+                    timed += 1
+                },
+                ExecIncomplete(_, _) => {
+                    incomplete += 1
+                },
+                _ => {
+                    failed += 1
+                },
+            }
         } else {
             failed += 1
         }
-        if let Some(issues) = view row.refusal {
+        if let CheckedRefusal(issues) = view row.kind {
             if json {
                 let mut why = string.new()
                 string.join(mut why, issues, "; ")
@@ -1778,24 +1918,29 @@ fn observations(
 
 // A passing run whose evidence is missing, truncated or malformed fails as
 // `unobserved`. A failing run keeps its own failure.
-pub fn observe_laws(mut row: TestResult) {
+pub fn observe_laws(mut row: ExecutedRun) {
     let _ = observe(mut row, true)
 }
 
 // Gives the coverage of a run whose record is whole. A failing run's record can end at
 // any point of an open law, and what it reached still counts.
-pub fn observe(mut row: TestResult, laws: bool) -> Option[Reach] {
-    let data = replace(mut row.stdout, [])
+pub fn observe(mut row: ExecutedRun, laws: bool) -> Option[Reach] {
+    let data = replace(mut row.output.stdout, [])
     let mut hits: Map[u64, bool] = map.new()
-    if let Ok((take labels, take models)) = observations(data, laws, mut hits, mut row.stdout) {
+    if let Ok(
+        (take labels, take models),
+    ) = observations(data, laws, mut hits, mut row.output.stdout) {
         if laws || !list.is_empty(labels) {
-            row.witnessed = Some(take labels)
+            row.output.witnessed = Some(take labels)
         }
-        row.models = take models
-    } else if succeeded(row) {
+        row.output.models = take models
+    } else if row.verdict == ExecPassed {
         if laws {
-            row.cause = Some("unobserved")
-            row.detail = Some("missing or malformed native law observations")
+            row
+                .verdict = ExecFailed(
+                Unobserved,
+                Some("missing or malformed native law observations"),
+            )
         }
         return None
     } else if map.len(hits) == 0 {

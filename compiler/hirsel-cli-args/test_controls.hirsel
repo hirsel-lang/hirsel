@@ -686,15 +686,15 @@ pub fn parse_capture(data: Bytes) -> Result[evaluator.test_report.SimRun, String
         let matched = std.json.bool_field(doc, "script_matched")
             ?=> |_| "the simulation capture has no script_matched"
         let outcome = std.json.text_field(doc, "outcome") ?=> |_| ""
-        let mut exited: Option[u8] = None
-        let mut horizon: Option[evaluator.test_report.SimHorizon] = None
-        if let Some(digits) = string.strip_prefix(outcome, "exited:") {
+        let result: evaluator.test_report.SimOutcome = if let Some(
+            digits,
+        ) = string.strip_prefix(outcome, "exited:") {
             let status: u64 = int.parse(digits)
                 ?=> |_| "the simulation capture has a malformed exit"
             if status > 255 {
                 return Error("the simulation capture has a malformed exit")
             }
-            exited = Some(int.narrow(status))
+            SimExited(int.narrow(status))
         } else if outcome == "horizon_exceeded" {
             let bad = "the simulation capture has a malformed horizon"
             let limit = std.json.u64_field(doc, "horizon_ns") ?=> |_| bad
@@ -718,7 +718,7 @@ pub fn parse_capture(data: Bytes) -> Result[evaluator.test_report.SimRun, String
             if !crossed || elapsed > limit {
                 return Error(bad)
             }
-            horizon = Some(evaluator.test_report.SimHorizon(
+            SimHorizonExceeded(evaluator.test_report.SimHorizon(
                 horizon_ns: limit,
                 next_timer_ns: next,
                 last_progress: evaluator.test_report.SimProgress(
@@ -736,8 +736,7 @@ pub fn parse_capture(data: Bytes) -> Result[evaluator.test_report.SimRun, String
             trace_digest: take trace,
             provider_evidence_digest: take evidence,
             now_world_ns: now,
-            exited: exited,
-            horizon: take horizon,
+            outcome: take result,
             ran_units: capture_members(doc, "ran_units", false)?,
             ran_tasks: capture_members(doc, "ran_tasks", true)?,
             unrun_units: capture_members(doc, "unrun_units", false)?,
@@ -769,12 +768,12 @@ fn horizon_text(h: evaluator.test_report.SimHorizon) -> String {
 // that left a ready Unit or task unrun fails as well. Without `laws`, a pass whose own
 // output was clipped or malformed is a partial capture too.
 pub fn simulated(
-    mut row: evaluator.test_report.TestResult,
+    mut row: evaluator.test_report.ExecutedRun,
     data: Result[Bytes, String],
     laws: bool,
     starvation: bool,
 ) {
-    if row.timed_out {
+    if evaluator.test_report.timed_out(row) {
         return
     }
     let parsed = match data {
@@ -788,44 +787,48 @@ pub fn simulated(
             let Exited(_) = row.status else {
                 return
             }
-            if !evaluator.test_report.succeeded(row) {
-                let kind = option.unwrap_or(clone(row.cause), "failure")
-                let detail = option.unwrap_or(clone(row.detail), "")
+            if row.verdict != ExecPassed {
+                let cause = evaluator.test_report.run_cause(row)
+                let kind = view cause.kind
+                let detail = option.unwrap_or(clone(cause.detail), "")
                 string.push(mut why, "; the test itself failed: \(kind)")
                 if !string.is_empty(detail) {
                     string.push(mut why, ": \(detail)")
                 }
             }
-            row.status = Exited(1u8)
-            row.cause = Some("sim_capture")
-            row.detail = Some(take why)
+            evaluator.test_report.fail_run(mut row, SimCapture, take why)
             return
         },
     }
-    let expected = option.unwrap_or(capture.exited, 103u8)
-    let agrees = match row.status {
-        Exited(code) => code == expected,
-        Signalled(_) => false,
+    let agrees = match (row.status, view capture.outcome) {
+        (Exited(code), SimExited(expected)) => code == expected,
+        (Exited(103), SimHorizonExceeded(_)) => true,
+        _ => false,
     }
-    if !capture.matched && capture.horizon == None && capture.exited != Some(102u8) {
-        row.status = Exited(1u8)
-        row.cause = Some("replay_diverged")
-        row.detail = Some("the run did not take every step its --sim-replay script names")
+    let diverged = match view capture.outcome {
+        SimExited(code) => !capture.matched && code != 102u8,
+        SimHorizonExceeded(_) => false,
+    }
+    if diverged {
+        evaluator.test_report.fail_run(
+            mut row,
+            ReplayDiverged,
+            "the run did not take every step its --sim-replay script names",
+        )
     } else if !agrees {
+        evaluator.test_report.fail_run(
+            mut row,
+            SimCapture,
+            "the simulation capture disagrees with the child's exit",
+        )
+    } else if let SimHorizonExceeded(h) = view capture.outcome {
+        row.verdict = ExecIncomplete(HorizonExceeded, horizon_text(h))
+    } else if !laws && evaluator.test_report.failed_with(row, Unobserved) {
         row.status = Exited(1u8)
-        row.cause = Some("sim_capture")
-        row.detail = Some("the simulation capture disagrees with the child's exit")
-    } else if let Some(h) = view capture.horizon {
-        row.cause = Some("horizon_exceeded")
-        row.detail = Some(horizon_text(h))
-    } else if !laws && row.cause == Some("unobserved") {
-        row.status = Exited(1u8)
-        row.cause = Some("sim_capture")
-    } else if starvation && evaluator.test_report.succeeded(row) {
+        row.verdict = ExecFailed(SimCapture, evaluator.test_report.run_detail(row))
+    } else if starvation && row.verdict == ExecPassed {
         if let Some(take why) = starved(capture) {
-            row.status = Exited(1u8)
-            row.cause = Some("starvation")
-            row.detail = Some(take why)
+            evaluator.test_report.fail_run(mut row, Starvation, take why)
         }
     }
     row.sim = Some(take capture)
@@ -840,13 +843,20 @@ fn starved(run: evaluator.test_report.SimRun) -> Option[String] {
     Some("\(units) ready Unit(s) and \(tasks) ready task(s) never ran")
 }
 
-fn same_end(a: evaluator.test_report.TestResult, b: evaluator.test_report.TestResult) -> bool {
+fn horizon(run: evaluator.test_report.SimRun) -> bool {
+    if let SimHorizonExceeded(_) = view run.outcome {
+        return true
+    }
+    false
+}
+
+fn same_end(a: evaluator.test_report.ExecutedRun, b: evaluator.test_report.ExecutedRun) -> bool {
     let status = match (a.status, b.status) {
         (Exited(x), Exited(y)) => x == y,
         (Signalled(x), Signalled(y)) => x == y,
         _ => false,
     }
-    status && a.cause == b.cause && a.site == b.site && a.detail == b.detail
+    status && a.verdict == b.verdict && a.site == b.site
 }
 
 pub fn divergence(
@@ -870,17 +880,15 @@ pub fn divergence(
 // A replay counts as verified only when a second run publishes the same record and ends
 // the same way; otherwise it fails closed. A horizon cut is never verified.
 pub fn verify_replay(
-    mut row: evaluator.test_report.TestResult,
-    second: Result[evaluator.test_report.TestResult, String],
+    mut row: evaluator.test_report.ExecutedRun,
+    second: Result[evaluator.test_report.ExecutedRun, String],
 ) {
     let again = match view second {
         Ok(again) => again,
         Error(why) => {
             let detail = "the replay was not checked: \(why)"
-            if evaluator.test_report.succeeded(row) {
-                row.status = Exited(1u8)
-                row.cause = Some("replay_diverged")
-                row.detail = Some(take detail)
+            if row.verdict == ExecPassed {
+                evaluator.test_report.fail_run(mut row, ReplayDiverged, take detail)
             } else {
                 list.push(
                     mut row.causes,
@@ -897,18 +905,18 @@ pub fn verify_replay(
     let why = match view row.sim {
         Some(
             first,
-        ) => if first.horizon != None
+        ) => if horizon(first)
             || !first.matched
-            || row.cause == Some("sim_capture")
-            || row.cause == Some("replay_diverged") {
+            || evaluator.test_report.failed_with(row, SimCapture)
+            || evaluator.test_report.failed_with(row, ReplayDiverged) {
             return
         } else {
             match divergence(first, again.sim) {
                 Some(take why) => Some(take why),
-                None => if row.stdout != again.stdout
-                    || row.stderr != again.stderr
-                    || row.models != again.models
-                    || row.witnessed != again.witnessed
+                None => if row.output.stdout != again.output.stdout
+                    || row.output.stderr != again.output.stderr
+                    || row.output.models != again.output.models
+                    || row.output.witnessed != again.output.witnessed
                     || row.causes != again.causes
                     || row.coverage != again.coverage {
                     Some("its observations changed between runs")
@@ -922,13 +930,12 @@ pub fn verify_replay(
         None => return,
     }
     if let Some(take why) = why {
-        row.status = Exited(1u8)
-        row.cause = Some("replay_diverged")
-        row.detail = Some("the replay did not reproduce itself: \(why)")
-    } else if let Some(take s) = replace(mut row.sim, None) {
-        let mut verified = take s
+        evaluator.test_report.fail_run(
+            mut row,
+            ReplayDiverged, "the replay did not reproduce itself: \(why)",
+        )
+    } else if let Some(mut verified) = row.sim {
         verified.verified = true
-        row.sim = Some(take verified)
     }
 }
 
@@ -1047,11 +1054,15 @@ pub fn stop_reason(
     ran_ns: u64,
     limit_ns: Option[u64],
     label: u64,
-) -> Option[(String, String)] {
-    let (cause, why) = if let Some(max_ns) = limit_ns && ran_ns >= max_ns {
-        ("timed_out", "timed out after \(label)s")
+) -> Option[evaluator.test_report.ExecVerdict] {
+    let timeout = match limit_ns {
+        Some(limit) => ran_ns >= limit,
+        None => false,
+    }
+    let why = if timeout {
+        "timed out after \(label)s"
     } else if option.unwrap_or(o, 0) + option.unwrap_or(e, 0) > OUTPUT_FILE_LIMIT {
-        ("output_limit", "stopped for writing more than \(OUTPUT_FILE_LIMIT) bytes of output")
+        "stopped for writing more than \(OUTPUT_FILE_LIMIT) bytes of output"
     } else {
         return None
     }
@@ -1060,9 +1071,12 @@ pub fn stop_reason(
     } else {
         0
     }
-    Some((
-        cause, "\(why) in phase body after \(body_ms) ms; it had written \(counted(o)) bytes of stdout and \(counted(e)) bytes of stderr",
-    ))
+    let detail = "\(why) in phase body after \(body_ms) ms; it had written \(counted(o)) bytes of stdout and \(counted(e)) bytes of stderr"
+    if timeout {
+        Some(ExecTimedOut(BodyTimeout, take detail))
+    } else {
+        Some(ExecFailed(OutputLimit, Some(take detail)))
+    }
 }
 
 /// Whether one more test may start beside `running` others. Each may use `memory` bytes, and
