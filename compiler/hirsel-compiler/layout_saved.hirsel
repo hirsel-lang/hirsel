@@ -27,6 +27,7 @@ pub type BodyFacts: key {
     opens_point: bool,
     matches: bool,
     from_page: bool,
+    same_slot: bool,
 }
 
 pub type Prior {
@@ -37,12 +38,31 @@ pub type Prior {
     rebound: bool,
 }
 
-pkg fn prior(cell: u64, take rows: List[Slot], take text: Bytes) -> Prior {
+pkg fn prior(cell: u64, take rows: List[Slot], take text: Bytes) -> Option[Prior] {
     let mut index = member.symbol_table()
-    for i in 0u64 .. list.len(rows) {
-        member.symbol_set(mut index, rows[i].origin, i)
+    let size = list.len(text)
+    if cell == 0 {
+        return None
     }
-    Prior(cell: cell, rows: take rows, text: take text, old_by_origin: take index, rebound: false)
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        if row.code_off % cell != 0
+            || row.slot_cap % cell != 0
+            || row.code_off > size
+            || row.slot_cap > size - row.code_off
+            || row.code_len > size - row.code_off
+            || row.code_len > row.slot_cap && row.slot_cap != 0 {
+            return None
+        }
+        member.symbol_set(mut index, row.origin, i)
+    }
+    Some(Prior(
+        cell: cell,
+        rows: take rows,
+        text: take text,
+        old_by_origin: take index,
+        rebound: false,
+    ))
 }
 
 pkg fn symbols_at(item: member.Member) -> List[(member.Symbol, u64)] {
@@ -146,6 +166,15 @@ pkg fn relative_fields(item: member.Member) -> Option[List[u32]] {
     Some(take fields)
 }
 
+fn changed_range(mut ranges: List[(u64, u64)], start: u64, end: u64) {
+    let n = list.len(ranges)
+    if n > 0 && ranges[n - 1].1 == start {
+        ranges[n - 1].1 = end
+    } else {
+        ir.push(mut ranges, (start, end))
+    }
+}
+
 // Confirm the partition for every definition, including folded bodies.
 // Equal shifts preserve branches, but only whole pages preserve ADRP pairs.
 fn slide(
@@ -156,7 +185,7 @@ fn slide(
     cells: List[u64],
     size: u64,
     facts: List[BodyFacts],
-) -> Result[Option[(Bytes, u64, u64)], LinkFault] {
+) -> Result[Option[(Bytes, u64, u64, List[(u64, u64)])], LinkFault] {
     let n = list.len(members)
     if n == 0
         || list.len(old.rows) != n
@@ -194,7 +223,11 @@ fn slide(
             }
         }
         let write = cells[i] != 0
-            && (cells[i] * plan.cell != row.slot_cap || !unchanged(row, item, i, facts))
+            && (
+                cells[i] * plan.cell != row.slot_cap
+                    || !(i < list.len(facts) && facts[i].same_slot)
+                        && !unchanged(row, item, i, facts)
+            )
         ir.push(mut dirty, write)
         if write {
             rewritten += 1
@@ -229,6 +262,7 @@ fn slide(
     let mut bindings: List[Binding] = []
     let mut patched = 0u64
     let mut last = 0u64
+    let mut changes: List[(u64, u64)] = []
     for i in 0u64 .. n {
         if cells[i] == 0 {
             continue
@@ -243,9 +277,14 @@ fn slide(
         let start = starts[i]
         if start > last {
             list.fill_slice(mut image, last, start - last, plan.fill)
+            changed_range(mut changes, last, start)
         }
         last = start + cells[i] * plan.cell
         let row = view old.rows[i]
+        let moved = row.code_off != start
+        if dirty[i] || moved {
+            changed_range(mut changes, start, last)
+        }
         if dirty[i] {
             write_window(mut image, plan, members, starts, cells, i)
         } else if delta == LIMIT {
@@ -267,6 +306,9 @@ fn slide(
                 let to = int.wrapping_add(v, base + field)
                 if (to < boundary) != prefix {
                     ir.set_word_le(mut image, at, int.wrapping_add(v, add))
+                    if !moved {
+                        changed_range(mut changes, at, at + 4)
+                    }
                     patched += 1
                 }
             }
@@ -300,6 +342,9 @@ fn slide(
                 }
                 let value = patch_word(word, x, pc, target, i, r)?
                 ir.set_word_le(mut image, pc, value)
+                if !moved {
+                    changed_range(mut changes, pc, pc + 4)
+                }
                 patched += 1
                 continue
             }
@@ -315,6 +360,9 @@ fn slide(
                     let pc = start + item.sections[x.section].start + x.field + 4
                     let addr: u32 = ir.narrow(starts[t])
                     ir.set_word_le(mut image, pc - 4, int.wrapping_sub(addr, ir.narrow(pc)))
+                    if !dirty[i] && !moved {
+                        changed_range(mut changes, pc - 4, pc)
+                    }
                     patched += 1
                     continue
                 }
@@ -343,10 +391,14 @@ fn slide(
                 continue
             }
             write_value(mut image, item, start, r, value)
+            if !dirty[i] && !moved {
+                let at = start + item.sections[x.section].start + x.field
+                changed_range(mut changes, at, at + 4)
+            }
             patched += 1
         }
     }
-    Ok(Some((take image, rewritten, patched)))
+    Ok(Some((take image, rewritten, patched, take changes)))
 }
 
 fn link_members(
@@ -361,7 +413,7 @@ fn link_members(
     let (take starts, take cells, size) = place(plan, members, owners, proved)?
     if let Some(mut old) = previous && old.cell == plan.cell && proved {
         if let Some(
-            (take image, rewritten, patches),
+            (take image, rewritten, patches, take changes),
         ) = slide(plan, mut old, members, starts, cells, size, facts)? {
             return Ok(Link(
                 plan: plan,
@@ -369,6 +421,7 @@ fn link_members(
                 cells: take cells,
                 members: take members,
                 image: take image,
+                changed: Some(take changes),
                 rewritten: rewritten,
                 patches: patches,
                 reused: true,
@@ -452,6 +505,7 @@ fn link_members(
         cells: take cells,
         members: take members,
         image: take image,
+        changed: None,
         rewritten: rewritten,
         patches: patched,
         reused: reused,

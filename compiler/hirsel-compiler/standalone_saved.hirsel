@@ -241,6 +241,14 @@ fn prior_program(
     k: u64,
     item: member.Member,
 ) -> Option[(u64, u64, u64)] {
+    if k < list.len(s.features) && s.features[k].same_slot {
+        let row = view old.rows[k]
+        if row.frame == item.exec.frame && row.guarded == item.exec.guarded {
+            let (site, n) = row.fde?
+            return Some((site, n, row.code_off))
+        }
+        return None
+    }
     let index = member.symbol_get(old.old_by_origin, item.header.origin)?
     let row = view old.rows[index]
     let (site, n) = row.fde?
@@ -265,7 +273,7 @@ fn index_parts(
     link: layout.Link,
     unwind: List[UnwindFde],
     sections: List[(String, u64, u64)],
-    debug: DebugUnits,
+    take debug: DebugUnits,
     sources: Bytes,
     source_at: u64,
 ) {
@@ -302,35 +310,52 @@ fn index_parts(
     let mut line_base = 0u64
     let mut strs_base = 0u64
     let mut f = 0u64
-    for k in 0u64 .. list.len(debug.units) {
-        let u = view debug.units[k]
+    let DebugUnits(units: take units, frames: take frames, ..) = take debug
+    list.reserve(mut table.units, list.len(units))
+    for take u in units {
+        let k = list.len(table.units)
+        let DebugUnit(
+            bindings: take bindings,
+            stamp: take stamp,
+            files: take files,
+            info: take info_bytes,
+            line: take line_bytes,
+            strs: take str_bytes,
+            program: program,
+            names: take names,
+            addresses: take addresses,
+            starts: take starts,
+            ends: take ends,
+            code: take code,
+            ..,
+        ) = take u
         ir.push(
             mut table.units,
             native.SavedUnit(
-                bindings: ir.dup(u.bindings),
-                stamp: ir.dup(u.stamp),
-                files: ir.dup(u.files),
-                info: (info, list.len(u.info)),
-                line: (line + line_base, list.len(u.line)),
-                strs: (strs + strs_base, list.len(u.strs)),
+                bindings: take bindings,
+                stamp: take stamp,
+                files: take files,
+                info: (info, list.len(info_bytes)),
+                line: (line + line_base, list.len(line_bytes)),
+                strs: (strs + strs_base, list.len(str_bytes)),
                 line_base: line_base,
                 strs_base: strs_base,
-                program: u.program,
-                names: ir.dup(u.names),
-                addresses: ir.dup(u.addresses),
-                starts: ir.dup(u.starts),
-                ends: ir.dup(u.ends),
+                program: program,
+                names: take names,
+                addresses: take addresses,
+                starts: take starts,
+                ends: take ends,
             ),
         )
-        info += list.len(u.info)
-        line_base += list.len(u.line)
-        strs_base += list.len(u.strs)
-        for site in u.code {
+        info += list.len(info_bytes)
+        line_base += list.len(line_bytes)
+        strs_base += list.len(str_bytes)
+        for site in code {
             table.rows[site.slot].cu_idx = Some(k)
         }
     }
     for i in 0u64 .. list.len(link.members) {
-        if let Some(kept) = view debug.frames {
+        if let Some(kept) = view frames {
             if let Some((offset, size)) = kept.programs[i] {
                 table.rows[i].fde = Some((table.frames.0 + offset, size))
             }
@@ -523,6 +548,94 @@ fn prior_plan(s: native.Session, plan: native.SourcePlan) -> bool {
     false
 }
 
+// For an ordinary file with no inlined callees all names and line positions
+// are file-relative. Edits to another file may renumber tokens and sources.
+fn local_stamp(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    link: layout.Link,
+    row: List[CodeSite],
+    file: u64,
+    plan: native.SourcePlan,
+) -> Option[(Bytes, Bytes)] {
+    if file >= list.len(plan.files)
+        || list.is_empty(m.packages)
+        || check.is_carried(m.units, file) {
+        return None
+    }
+    let unit = view m.units[file]
+    let mut stops: Bytes = []
+    let mut buf: Bytes = list.with_capacity(128 + 56 * list.len(row))
+    ir.put_bytes(mut buf, b"local-dwarf")
+    ir.put_bytes(mut buf, plan.files[file].1)
+    put_sized_bytes(mut buf, string.as_bytes(check.unit_path(m, file)))
+    put_sized_bytes(mut buf, string.as_bytes(m.packages[int.widen(unit.package)].id))
+    ir.put_word_le(mut buf, list.len(unit.module))
+    for part in unit.module {
+        put_sized_bytes(mut buf, string.as_bytes(part))
+    }
+    for site in row {
+        let k = site.slot
+        let item = view link.members[k]
+        let member.Function(id) = item.header.origin else {
+            return None
+        }
+        let i: u64 = int.widen(id)
+        let src = view item.exec.source
+        let slot = ir.map_get(s.inputs.index, id)?
+        let native.Named(..) = native.input_definition(s.inputs.rows[slot]) else {
+            return None
+        }
+        if k == 0
+            || k >= list.len(s.features)
+            || i >= list.len(m.functions)
+            || int.widen::[u32, u64](m.functions[i].unit) != file
+            || site.definition != 0
+            || item.defs[0].symbol != item.header.origin
+            || item.defs[0].offset != 0
+            || !list.is_empty(src.inlined)
+            || src.base == 0
+            || src.base & 0xFFFFFFFF != 0
+            || based_definition(c, src.base) != Some(i) {
+            return None
+        }
+        let name: u64 = int.widen(
+            source.lex.span_of(source.syntax.token(m, m.functions[i].name)).start,
+        )
+        let body: u64 = int.widen(written_at(m, c, i)?)
+        if name < unit.start
+            || name >= unit.start + unit.len
+            || body < unit.start
+            || body >= unit.start + unit.len {
+            return None
+        }
+        list.put_word_le(mut buf, name - unit.start)
+        list.put_word_le(mut buf, body - unit.start)
+        list.put_word_le(mut buf, site.len)
+        put_line_key(mut buf, s.features[k].lines)
+        if !list.is_empty(src.stops) {
+            // A local binding has a tag, a file index and pairs of u32s.
+            // Its length is distinct from a general binding digest.
+            if list.is_empty(stops) {
+                ir.put_byte(mut stops, 1u8)
+                list.put_word_le(mut stops, file)
+            }
+            list.put_word_le(mut stops, ir.narrow::[u64, u32](k))
+            list.put_word_le(mut stops, ir.narrow::[u64, u32](body - unit.start))
+        }
+    }
+    Some((sha256_bytes(buf), take stops))
+}
+
+fn put_line_key(mut buf: Bytes, lines: Inline[u32, 8]) {
+    for j in 0u64 .. 4 {
+        let lo: u64 = int.widen(lines[j * 2])
+        let hi: u64 = int.widen(lines[j * 2 + 1])
+        list.put_word_le(mut buf, lo | hi << 32)
+    }
+}
+
 // Once the source plan fixes every source number, name and character
 // position, only the binding of those numbers to code can change. The
 // saved line digest covers instruction rows, separately from source numbers.
@@ -570,12 +683,7 @@ fn unit_bindings(
             list.put_word_le(mut buf, option.unwrap_or(origin, check.NONE))
         }
         list.put_word_le(mut buf, extent)
-        let lines = s.features[k].lines
-        for j in 0u64 .. 4 {
-            let lo: u64 = int.widen(lines[j * 2])
-            let hi: u64 = int.widen(lines[j * 2 + 1])
-            list.put_word_le(mut buf, lo | hi << 32)
-        }
+        put_line_key(mut buf, s.features[k].lines)
         let src = view item.exec.source
         list.put_word_le(mut buf, src.base)
         list.put_word_le(mut buf, list.len(src.inlined))

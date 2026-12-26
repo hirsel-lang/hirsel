@@ -675,8 +675,8 @@ fn saved_prior(link: layout.Link) -> layout.Prior {
     let mut session = native.session()
     native.incremental_image(mut session, "test", [])
     let span = native.Region(off: 0, vaddr: 0, len: list.len(link.image))
-    let mut table = native.save_image(session, link, [], [], false, span, span, 0, [], None)
-    layout.prior(link.plan.cell, replace(mut table.rows, []), clone(link.image))
+    let mut table = native.save_image(session, link, [], [], false, span, span, 0, [], None, None)
+    option.unwrap(layout.prior(link.plan.cell, replace(mut table.rows, []), clone(link.image)))
 }
 
 fn arm_padding(width: u64) -> member.Member {
@@ -836,6 +836,26 @@ fn saved_padding(target: member.Target, size: u64, change: bool) -> member.Membe
     take body
 }
 
+fn replay_text(before: Bytes, after: layout.Link) -> u64 {
+    let Some(ranges) = view after.changed else {
+        fail("missing changes for a slide")
+    }
+    let mut rebuilt = clone(before)
+    if list.len(rebuilt) > list.len(after.image) {
+        list.truncate(mut rebuilt, list.len(after.image))
+    } else {
+        list.fill(mut rebuilt, list.len(after.image) - list.len(rebuilt), 0u8)
+    }
+    let mut touched = 0u64
+    for (lo, hi) in ranges {
+        assert(lo < hi && hi <= list.len(after.image))
+        list.copy_from_slice(mut rebuilt, lo, list.slice(after.image, lo, hi))
+        touched += hi - lo
+    }
+    assert(rebuilt == after.image)
+    touched
+}
+
 fn saved_member_edits(target: member.Target) {
     let plan = layout.Plan(cell: 16, fill: 0xCC)
     let mut members: List[
@@ -856,7 +876,7 @@ fn saved_member_edits(target: member.Target) {
                 members[1] = saved_padding(target, 16 * (2 + seed % 61), false)
             },
             1 => {
-                members[1] = saved_padding(target, 16, false)
+                members[1] = saved_padding(target, 12, false)
             },
             2 => {
                 members[1] = saved_padding(target, 16, true)
@@ -873,6 +893,10 @@ fn saved_member_edits(target: member.Target) {
         assert(warm.starts == clean.starts && warm.cells == clean.cells)
         if edit < 3 {
             assert(warm.rewritten == 1)
+            let touched = replay_text(prior.image, warm)
+            if edit == 2 {
+                assert(touched == 16 && warm.starts == prior.starts)
+            }
         }
         prior = take warm
     }
@@ -975,8 +999,8 @@ fn saved_stack_edits() -> Result[(), ()] {
     s.stack = take graph
     let link = st_link(layout.Plan(cell: 16, fill: 0xCC), clone(members))
     let span = native.Region(off: 0, vaddr: 0, len: list.len(link.image))
-    let table = native.save_image(s, link, [], [], false, span, span, 0, [], None)
-    s.old_link = Some(layout.prior(16, clone(table.rows), clone(link.image)))
+    let table = native.save_image(s, link, [], [], false, span, span, 0, [], None, None)
+    s.old_link = layout.prior(16, clone(table.rows), clone(link.image))
     s.saved_image = Some(take table)
     let mut placed: List[member.Member] = [clone(members[0])]
     for k in native.call_order(index, members, 1) {
@@ -1012,8 +1036,140 @@ fn saved_stack_edits() -> Result[(), ()] {
     Ok(())
 }
 
+type LinkRevision {
+    pages: List[Bytes],
+    prior: native.Lowering,
+    checkpoint: check.Checkpoint,
+    image: Bytes,
+    table: Bytes,
+}
+
+fn empty_link_revision() -> LinkRevision {
+    LinkRevision(
+        pages: [],
+        prior: native.no_lowering(),
+        checkpoint: check.no_checkpoint(),
+        image: [],
+        table: [],
+    )
+}
+
+fn compile_revision(text: String, take revision: LinkRevision) -> LinkRevision {
+    let LinkRevision(
+        pages: take pages,
+        prior: take prior,
+        checkpoint: take mut checkpoint,
+        image: take image,
+        ..,
+    ) = take revision
+    let mut main = "pub fn main() -> i64 { let mut n = lib.run(12)\n"
+    for i in 0u64 .. 20 {
+        string.push(mut main, "n = (n * 7 + \(i)) % 983\n")
+    }
+    string.push(mut main, "return n }\n")
+    let mut m = inc_read_units([("lib", clone(text)), ("main", take main)])
+    let input = check.build_input(m, None, Some([1; 8]), checkpoint)
+    let mut count = 0u64
+    let c = match check.check_checkpoint_from(mut checkpoint, take input, mut m, None, mut count) {
+        Ok(take checked) => take checked,
+        Error(why) => fail(why[0].message),
+    }
+    let mut members = native.empty_members()
+    for page in pages {
+        assert(native.merge_member_page(mut members, clone(page), true))
+    }
+    let mut s = native.encoded_incremental(
+        code.describe(encode_body_key),
+        code.describe(decode_body_key),
+        take members,
+    )
+    s.stored = true
+    s.omit_frames = true
+    native.resume_lowering(mut s, c, take prior)
+    native.incremental_image(mut s, "release", take image)
+    let raw = sd_noted_shell(member.X86_64Linux)
+    let shell = result.unwrap(standalone.read_shell(member.X86_64Linux, raw))
+    let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 67108864)
+    let (
+        take exe,
+        take digest,
+    ) = result.unwrap(standalone.compile_for_launch(mut s, m, c, [], raw, pin, None))
+    assert(digest == standalone.sha256_bytes(exe))
+    let Some(table) = view s.saved_image else {
+        fail("missing image table")
+    }
+    assert(table.sha256 == digest && !list.is_empty(table.stack.roles))
+    assert(!list.is_empty(table.plan.layout) && list.len(table.plan.files) >= 2)
+    if !list.is_empty(pages) {
+        let link = option.unwrap(native.checked_link(s))
+        let entry = find_origin(link.members, member.Function(option.unwrap(c.entry)))
+        assert(!list.is_empty(link.members[entry].exec.source.stops))
+        assert(s.features[entry].from_page && s.features[entry].same_slot)
+        assert(list.contains(s.inputs.served, option.unwrap(c.entry)))
+        assert(!list.is_empty(native.kept_pages(s)))
+    }
+    for i in 0u64 .. 2 {
+        let u = view m.units[i]
+        assert(
+            table.plan.files[i].0
+                == standalone.sha256_bytes(list.slice(m.source, u.start, u.start + u.len)),
+        )
+    }
+    let mut wire: Bytes = []
+    let codec: std.codec.Codec[native.SavedImage] = std.codec.of()
+    assert(result.is_ok(std.codec.encode(codec, mut wire, table)))
+    let mut next = native.checkpoint_pages(s, 67107840)
+    for k in native.kept_pages(s) {
+        list.push(mut next, clone(pages[k]))
+    }
+    LinkRevision(
+        pages: take next,
+        prior: native.take_lowering(mut s),
+        checkpoint: take checkpoint,
+        image: take exe,
+        table: take wire,
+    )
+}
+
+fn saved_stop_edits() {
+    let mut last = empty_link_revision()
+    let mut original: Bytes = []
+    for (
+        add,
+        gap,
+        steps,
+    ) in [
+        (11u64, "", 8u64),
+        (12u64, "", 8u64),
+        (13u64, "\n", 8u64),
+        (14u64, "\n", 64u64),
+        (15u64, "  ", 8u64),
+        (11u64, "", 8u64),
+    ] {
+        let mut text = "pub fn run(x: i64) -> i64 { let mut n = x + \(add)\n"
+        for i in 0u64 .. steps {
+            string.push(mut text, "n = (n * 3 + \(i)) % 997\n")
+        }
+        string.push(
+            mut text, "return helper(n) }\n\(gap)fn helper(x: i64) -> i64 { let mut n = x\n",
+        )
+        for i in 0u64 .. 20 {
+            string.push(mut text, "n = (n * 5 + \(i)) % 991\n")
+        }
+        string.push(mut text, "return n }\n")
+        let cold = compile_revision(text, empty_link_revision())
+        last = compile_revision(text, take last)
+        assert(last.image == cold.image && last.table == cold.table)
+        if list.is_empty(original) {
+            original = clone(last.image)
+        }
+    }
+    assert(last.image == original)
+}
+
 @test
 fn saved_link_laws() -> Result[(), ()] {
+    saved_stop_edits()
     for target in [member.X86_64Linux, member.Aarch64Linux, member.Aarch64Darwin] {
         saved_member_edits(target)
         if member.is_arm64(target) {

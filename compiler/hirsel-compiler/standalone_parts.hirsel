@@ -16,35 +16,62 @@ type ImageParts {
     unwind: List[UnwindFde]
 }
 
-fn debug_code(link: layout.Link, prefix: u64) -> List[CodeSite] {
-    let mut code: List[CodeSite] = list.with_capacity(list.len(link.members))
-    let mut sorted = true
-    let mut last = 0u64
+// Keep code in address order within each file without sorting or copying
+// a second, whole-program list. The flat debug view uses a single bucket.
+fn code_buckets(
+    link: layout.Link,
+    prefix: u64,
+    count: u64,
+    bucket: scoped fn(member.Symbol) -> u64,
+) -> List[List[CodeSite]] {
+    let mut buckets: List[List[CodeSite]] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        ir.push(mut buckets, ir.empty_list())
+    }
     for k in 0u64 .. list.len(link.members) {
         if link.cells[k] == 0 {
             continue
         }
         let item = view link.members[k]
-        for i in 0u64 .. list.len(item.defs) {
-            let d = view item.defs[i]
+        for j in 0u64 .. list.len(item.defs) {
+            let d = item.defs[j]
             if d.role != member.Code || d.extent == 0 {
                 continue
             }
             let start = prefix + link.starts[k] + item.sections[d.section].start + d.offset
-            sorted = sorted && last <= start
-            last = start
-            ir.push(mut code, CodeSite(slot: k, definition: i, start: start, len: d.extent))
+            let file = bucket(d.symbol)
+            ir.push(
+                mut buckets[file],
+                CodeSite(slot: k, definition: j, start: start, len: d.extent),
+            )
         }
     }
-    if !sorted {
-        list.sort_stable(
-            mut code,
-            fn(a: CodeSite, b: CodeSite) -> Order {
-                order.compare(a.start, b.start)
-            },
-        )
+    for i in 0u64 .. count {
+        for j in 1u64 .. list.len(buckets[i]) {
+            if buckets[i][j - 1].start > buckets[i][j].start {
+                list.sort_stable(
+                    mut buckets[i],
+                    fn(a: CodeSite, b: CodeSite) -> Order {
+                        order.compare(a.start, b.start)
+                    },
+                )
+                break
+            }
+        }
     }
-    take code
+    take buckets
+}
+
+fn debug_code(link: layout.Link, prefix: u64) -> List[CodeSite] {
+    let mut buckets = code_buckets(
+        link,
+        prefix,
+        1,
+        scoped fn(_: member.Symbol) -> u64 {
+            0
+        },
+    )
+    replace(mut buckets[0], [])
 }
 
 fn file_code(
@@ -54,27 +81,22 @@ fn file_code(
     link: layout.Link,
     prefix: u64,
     generated: List[bool],
-) -> List[List[CodeSite]] {
+) -> List[(u64, List[CodeSite])] {
     let other = list.len(generated)
-    let mut buckets: List[List[CodeSite]] = []
-    for _ in 0u64 .. other + 1 {
-        ir.push(mut buckets, ir.empty_list())
-    }
-    for site in debug_code(link, prefix) {
-        let symbol = link.members[site.slot].defs[site.definition].symbol
-        let mut file = other
-        if let Some(at) = definition_offset(m, c, s, symbol) {
+    let file = scoped fn(sym: member.Symbol) -> u64 {
+        if let Some(at) = definition_offset(m, c, s, sym) {
             let i = check.source_file(m, at)
             if !generated[i] {
-                file = i
+                return i
             }
         }
-        ir.push(mut buckets[file], site)
+        other
     }
-    let mut rows: List[List[CodeSite]] = []
+    let mut buckets = code_buckets(link, prefix, other + 1, file)
+    let mut rows: List[(u64, List[CodeSite])] = []
     for i in 0u64 .. other + 1 {
         if !list.is_empty(buckets[i]) {
-            ir.push(mut rows, replace(mut buckets[i], []))
+            ir.push(mut rows, (i, replace(mut buckets[i], [])))
         }
     }
     take rows
@@ -224,35 +246,40 @@ fn image_parts(
         }
     }
     let unit = scoped fn(k: u64, mut lines: List[check.FileLines]) -> DebugUnit {
-        let row = view rows[k]
+        let (file, row) = view rows[k]
         let mut index = int.U64_MAX
         if prior {
-            let symbol = link.members[row[0].slot].defs[row[0].definition].symbol
-            let name = if let Some(
-                at,
-            ) = definition_offset(m, c, s, symbol) && !generated[check.source_file(m, at)] {
-                check.unit_path(m, check.source_file(m, at))
+            let name = if file < list.len(generated) {
+                check.unit_path(m, file)
             } else {
                 "<generated>"
             }
             index = option.unwrap_or(ir.map_get(by_path, name), int.U64_MAX)
         }
-        let bindings = if list.is_empty(plan.shape) {
-            []
+        let (
+            take stamp,
+            take bindings,
+        ) = if let Some(take local) = local_stamp(m, c, s, link, row, file, plan) {
+            take local
         } else {
-            unit_bindings(m, c, s, link, row)
-        }
-        let stamp = if let Some(
-            table,
-        ) = view s
-            .saved_image && prior
-            && !list.is_empty(bindings)
-            && plan.shape == table.plan.shape
-            && index < list.len(table.units)
-            && table.units[index].bindings == bindings {
-            ir.dup(table.units[index].stamp)
-        } else {
-            unit_stamp(m, c, s, link, row, hashes, generated)
+            let key = if list.is_empty(plan.shape) {
+                []
+            } else {
+                unit_bindings(m, c, s, link, row)
+            }
+            let stamp = if let Some(
+                table,
+            ) = view s
+                .saved_image && prior
+                && !list.is_empty(key)
+                && plan.shape == table.plan.shape
+                && index < list.len(table.units)
+                && table.units[index].bindings == key {
+                ir.dup(table.units[index].stamp)
+            } else {
+                unit_stamp(m, c, s, link, row, hashes, generated)
+            }
+            (take stamp, take key)
         }
         if let Some(take mut saved) = saved_unit(s, row, index, files, stamp, previous) {
             saved.bindings = take bindings
@@ -278,7 +305,7 @@ fn image_parts(
     let make_sources = tasks && list.is_empty(out.sources)
     // The last job is the task sources.
     let mut costs: List[u64] = ir.empty_list()
-    for row in rows {
+    for (_, row) in rows {
         let mut cost = 1u64
         for site in row {
             cost += site.len
@@ -334,7 +361,7 @@ fn image_parts(
         let mut at: List[u64] = ir.empty_list()
         ir.fill(mut at, workers, 0u64)
         for k in 0u64 .. n {
-            next_part(made[owner[k]], mut at[owner[k]], mut out, rows[k])
+            next_part(made[owner[k]], mut at[owner[k]], mut out, rows[k].1)
         }
         if make_sources {
             let data = view made[owner[n]]
