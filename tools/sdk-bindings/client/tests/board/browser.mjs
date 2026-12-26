@@ -107,7 +107,7 @@ let browser;
 try {
   await net.effects();
   const token = await net.credential('A');
-  server.listen({fd: Number(process.argv[3])});
+  server.listen(Number(process.argv[3] ?? 0), '127.0.0.1');
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${server.address().port}`;
   browser = await chromium.launch();

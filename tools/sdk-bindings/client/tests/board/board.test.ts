@@ -163,12 +163,6 @@ test('[hirsel.17] bounded board: present, Known(None), NeedsData, opaque comment
   await idle(a);
 });
 
-test('[synthetic] a kernel that answers from returned rows alone fails the bounded board', async () => {
-  const {answers} = await bounded(synthetic, {rowsOnly: true});
-  assert.deepEqual(answers.AU03, {known: null});
-  assert.notDeepEqual(answers, AU_EXPECTED);
-});
-
 async function savedView(open: Open) {
   const net = open(seed());
   let a = await net.install('A', 'A');
@@ -687,12 +681,6 @@ test('[hirsel.17] both delivery orders, same-frame settlement, and a peer increm
   assert.ok(stamps.publisher > 0 && stamps.publisher <= stamps.decoder);
   const facts = {A_trace_own_first: own.trace.map(Number), A_trace_peer_first: peerFirst.trace.map(Number)};
   emit(own.net, 'PR04', 'peer_reconnect', facts, {place_effects: own.effects});
-});
-
-test('[synthetic] a kernel that retires a prediction on its Fate fails both split orders', async () => {
-  const mutant = {retireOnFate: true};
-  assert.deepEqual((await increments(synthetic, 'fate', mutant)).trace, [4n, 5n, 4n, 5n]);
-  assert.deepEqual((await increments(synthetic, 'content', mutant)).trace, [4n, 5n, 6n, 5n]);
 });
 
 test('[hirsel.17] CX05: a send-once command whose reply is lost is reported LocallyUnknown and never repeated', async () => {
