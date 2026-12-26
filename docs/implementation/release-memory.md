@@ -109,7 +109,7 @@ decoded and joined (`join_modules`) before the first partition is lowered.
    committed, 1.25 GiB resident.
 6. **Share staged development objects** (landed). A many-test request stages its development
    object builds into one shared set of bodies and source files (see *Many-test requests*).
-   Before, the Darwin corpus job (`m1.py --backend llvm`, cross-linking on Linux) was refused at
+   Before, the Darwin corpus job (cross-linking on Linux) was refused at
    the 4 GiB limit for platform, runner and store within three minutes, while each was still
    staging. With the shared set, store's 781 tests all stage and reach the Mach-O check at a
    peak of 2.08 GB resident and platform's 149 at 2.21 GB. Runner's 486 stage, but they were
