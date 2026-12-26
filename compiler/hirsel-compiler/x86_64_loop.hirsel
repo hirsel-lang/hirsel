@@ -2,12 +2,15 @@
 // loop that crosses one more window than it needs runs at a rate its placement decides.
 pkg const LOOP_ALIGN: u64 = 32
 
-fn read_home(o: machine.Op) -> Option[u64] {
+fn read_home(o: machine.Op) -> Option[(u64, u64)] {
     match o {
+        machine.Move(dst: machine.Reg(d), src: machine.Slot(s)) if d >= machine.XMM0 => {
+            Some((s, ~ALL_REGS))
+        }
         machine.Move(dst: machine.Reg(_), src: machine.Slot(s))
             | machine.ArithSlot(slot: s, ..)
             | machine.CmpSlot(slot: s, ..)
-            | machine.CmpSlotImm(slot: s, ..) => Some(s),
+            | machine.CmpSlotImm(slot: s, ..) => Some((s, ALL_REGS)),
         _ => None,
     }
 }
@@ -23,8 +26,12 @@ fn from_register(o: machine.Op, r: u8) -> machine.Op {
     }
 }
 
-fn loop_predecessor(scratch: BackendScratch, head: u64, last: u64) -> Option[u64] {
-    let mut before: Option[u64] = None
+fn loop_predecessor(scratch: BackendScratch, head: u64, last: u64, falls: bool) -> Option[u64] {
+    let mut before = if falls {
+        Some(head - 1)
+    } else {
+        None
+    }
     for i in head .. last + 1 {
         let mut edge = scratch.links[i].first
         while edge != int.U64_MAX {
@@ -44,7 +51,7 @@ fn loop_predecessor(scratch: BackendScratch, head: u64, last: u64) -> Option[u64
 fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre: u64, at: u64) {
     let mut busy = ins[head]
     let mut slots: List[u64] = []
-    let mut changed: Map[u64, bool] = map.new()
+    let mut banks: Map[u64, u64] = map.new()
     for i in head .. last + 1 {
         let ops = view p.blocks[i].ops
         for j in 0u64 .. list.len(ops) {
@@ -61,36 +68,43 @@ fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre:
                 machine.Branch(to: t, ..) | machine.Jump(to: t) => {
                     busy = busy | entry_live(ins, t)
                 }
-                machine.Move(dst: machine.Slot(s), ..) => ir.map_insert(mut changed, s, true),
+                machine.Pack(op: op, ..) if machine.pack_third(op) => {
+                    busy = busy | reg_bit(machine.XMM15)
+                }
+                machine.Move(dst: machine.Slot(s), ..) => ir.map_insert(mut banks, s, 0),
                 machine.MovePack(dst: machine.Slot(s), ..) => {
-                    ir.map_insert(mut changed, s, true)
-                    ir.map_insert(mut changed, s - 8, true)
+                    ir.map_insert(mut banks, s, 0)
+                    ir.map_insert(mut banks, s - 8, 0)
                 }
                 machine.Lea(..) => return,
-                _ => if let Some(s) = read_home(o) && s != p.status && s < p.frame {
-                    ir.push(mut slots, s)
+                _ => if let Some((s, bank)) = read_home(o) && s != p.status && s < p.frame {
+                    if let Some(old) = ir.map_get(banks, s) {
+                        ir.map_insert(mut banks, s, old & bank)
+                    } else {
+                        ir.push(mut slots, s)
+                        ir.map_insert(mut banks, s, bank)
+                    }
                 },
             }
         }
+        if i == last && !departs(ops) {
+            busy = busy | entry_live(ins, i + 1)
+        }
     }
-    let regs = machine.passes(machine.ARGS)
+    let gpr_regs = machine.passes(machine.ARGS)
         | reg_bit(machine.RBX)
         | reg_bit(machine.R12)
         | reg_bit(machine.R13)
-    let mut free = regs & ~busy
-    if free == 0 || list.is_empty(slots) {
-        return
-    }
+    let xmm_regs = reg_bit(machine.XMM15 + 1) - reg_bit(machine.XMM1 + 1)
+    let mut free = (gpr_regs | xmm_regs) & ~busy
     let mut held: Map[u64, u8] = map.new()
     for s in slots {
-        if free == 0 {
-            break
-        }
-        if map.contains(changed, s) || map.contains(held, s) {
+        let choices = free & option.unwrap(ir.map_get(banks, s))
+        if choices == 0 {
             continue
         }
-        let r: u8 = ir.narrow(int.trailing_zeros(free))
-        free = free & (free - 1)
+        let r: u8 = ir.narrow(int.trailing_zeros(choices))
+        free = free & ~reg_bit(r)
         ir.map_insert(mut held, s, r)
         list.insert(
             mut p.blocks[pre].ops,
@@ -98,10 +112,13 @@ fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre:
             machine.Move(dst: machine.Reg(r), src: machine.Slot(s)),
         )
     }
+    if map.is_empty(held) {
+        return
+    }
     for i in head .. last + 1 {
         for j in 0u64 .. list.len(p.blocks[i].ops) {
             let o = p.blocks[i].ops[j]
-            if let Some(s) = read_home(o) {
+            if let Some((s, _)) = read_home(o) {
                 if let Some(r) = ir.map_get(held, s) {
                     p.blocks[i].ops[j] = from_register(o, r)
                 }
@@ -110,7 +127,7 @@ fn promote_homes(mut p: machine.Plan, ins: List[u64], head: u64, last: u64, pre:
     }
 }
 
-fn keep_loop_words(mut p: machine.Plan, ins: List[u64], scratch: BackendScratch) {
+pkg fn keep_loop_words(mut p: machine.Plan, ins: List[u64], scratch: BackendScratch) {
     let heads = tight_loops(p)
     for head in 1u64 .. list.len(p.blocks) {
         if !heads[head] {
@@ -128,10 +145,14 @@ fn keep_loop_words(mut p: machine.Plan, ins: List[u64], scratch: BackendScratch)
         if last - head > 32 {
             continue
         }
-        let Some(pre) = loop_predecessor(scratch, head, last) else {
+        let falls = !departs(p.blocks[head - 1].ops)
+        let Some(pre) = loop_predecessor(scratch, head, last, falls) else {
             continue
         }
-        if let Some(at) = preheader_insert_at(p.blocks[pre].ops, head, false) {
+        if let machine.Search(..) = p.blocks[pre].kind {
+            continue
+        }
+        if let Some(at) = preheader_insert_at(p.blocks[pre].ops, head, falls) {
             promote_homes(mut p, ins, head, last, pre, at)
         }
     }
@@ -175,6 +196,9 @@ fn flows(p: machine.Plan, head: u64, last: u64) -> bool {
     seen[0] = true
     for i in head .. last {
         if seen[i - head] {
+            if !departs(p.blocks[i].ops) {
+                seen[i + 1 - head] = true
+            }
             for o in view p.blocks[i].ops {
                 match o {
                     machine.Jump(to: to) | machine.Branch(to: to, ..) if to > i && to <= last => {
