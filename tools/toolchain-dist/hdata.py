@@ -311,13 +311,13 @@ def driver(host, package, scratch, tools, arguments, **options):
         path = Path(tool).resolve(strict=True)
         images[name] = str(path)
     plan = verify('fixture-profiles', work=str(work), images=images, **options)
-    (scratch / 'exec.hdata').write_text(plan['policy'])
+    root = shutil.copytree(DIST / package, scratch / package)
+    (root / 'exec.hdata').write_text(plan['policy'])
     grant = plan['grant']
-    shutil.copytree(DIST / package, scratch / package)
-    subprocess.run([host, 'build', package, '--frozen', '--grant', 'Stdout', '--grant', 'Stderr',
+    subprocess.run([host, 'build', '.', '--frozen', '--grant', 'Stdout', '--grant', 'Stderr',
                     '--grant', 'Tasks', '--dir', work, '--grant', 'Exec=' + grant,
-                    '-o', 'driver'], cwd=scratch, check=True)
-    return subprocess.call([scratch / 'driver', '--hirsel-exec=' + grant, *arguments], cwd=scratch)
+                    '-o', 'driver'], cwd=root, check=True)
+    return subprocess.call([root / 'driver', '--hirsel-exec=' + grant, *arguments], cwd=root)
 
 
 def program_driver(host, scratch, work, arguments):

@@ -57,20 +57,26 @@ if [[ ${1:-} == --kit ]]; then
     exit
 fi
 sdk=$repo/tools/sdk-dist
-ready_check() {
-    local mode=$1
+ready_check() (
+    local mode=$1 root=$PWD
     shift
     cp -R "$repo/tools/toolchain-dist/ready" ready
     install -m500 "$cli" sdk
     local grants=()
     if [[ $mode == install ]]; then grants=(--grant "ReadOnlyDir=$runtimes"); fi
-    "$HIRSEL" build ready --frozen --entry "local/ready_cut@1/main/${mode}_profiles" --dir . \
+    cd ready
+    "$HIRSEL" build . --frozen --entry "local/ready_cut@1/main/${mode}_profiles" --dir "$root" \
         "${grants[@]}" --grant Stderr -o profiles
-    ./profiles "$PWD" "$@"
-    grant=$(cat grant)
-    "$HIRSEL" build ready --frozen --entry "local/ready_cut@1/main/${mode}_test" --dir . --grant Tasks \
+    ./profiles "$root" "$@"
+    mv "$root/installer.hdata" "$root/grant" .
+    grant=$(<grant)
+    "$HIRSEL" build . --frozen --entry "local/ready_cut@1/main/${mode}_test" --dir "$root" --grant Tasks \
         --grant Stderr --grant Stdout --grant "Exec=$grant" -o check
-}
+)
+run_ready() (
+    cd ready
+    ./check "--hirsel-exec=$(<grant)" "$@"
+)
 install_test() (
     umask 077
     kit=$(dirname "$cli")
@@ -91,7 +97,7 @@ install_test() (
     # Ubuntu 26.04 links the plain names to one binary that cannot start from a descriptor.
     tools=/usr/bin/; [[ ! -x /usr/bin/gnuenv ]] || tools=/usr/bin/gnu
     ready_check install "$source" "$kit" "$HIRSEL" "$tools"
-    ./check "--hirsel-exec=$grant" "$PWD"
+    run_ready "$PWD"
 )
 if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
     cli=$(realpath "${2:?expected hirsel-sdk-dist}")
@@ -120,13 +126,13 @@ if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
     fi
     cd "$bootstrap"
     ready_check consumer "$tsc"
-    ./check "--hirsel-exec=$grant" "${bundles[@]}"
+    run_ready "${bundles[@]}"
     for name in place changed; do
         if [[ $name == changed ]]; then cp http/edge_next.hirsel http/edge.hirsel; fi
         "$HIRSEL" build http --set place.n_place=16777216 -o "$name"
         "./$name" --hirsel-n-place=16777216 --hirsel-describe >"$name.bin"
     done
-    ./check "--hirsel-exec=$grant" bindings "$tsc" "${TYPE_ROOTS:-$(dirname "$tsc")/../../@types}"
+    run_ready bindings "$tsc" "${TYPE_ROOTS:-$(dirname "$tsc")/../../@types}"
     if [[ -z ${3:-} ]]; then echo "not run: Apple Compute library (this compiler can't build it)"; fi
     exit
 fi
