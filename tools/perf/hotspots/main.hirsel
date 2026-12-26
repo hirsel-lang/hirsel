@@ -1,0 +1,351 @@
+type Reason: key {
+    kind: String,
+    decision: String,
+    why: String,
+}
+
+type Site {
+    reason: Reason,
+    position: String,
+    detail: String,
+    advice: String,
+    samples: u64,
+    period: u64,
+}
+
+type Origin {
+    consumer: String,
+    revision: String,
+    source: String,
+}
+
+fn unique(x: std.json.Json) -> Result[(), String] {
+    let Obj(ms) = x else {
+        return Error("expected an object")
+    }
+    if std.json.has_duplicates(std.json.index(ms)) {
+        return Error("duplicate JSON field")
+    }
+    Ok(())
+}
+
+fn field(x: std.json.Json, key: String) -> Result[View[std.json.Json], String] in x {
+    let Some(value) = std.json.field(x, key) else {
+        return Error("missing \(key)")
+    }
+    Ok(value)
+}
+
+fn object(x: std.json.Json, key: String) -> Result[View[std.json.Json], String] in x {
+    let value = field(x, key)?
+    unique(value)?
+    Ok(value)
+}
+
+fn label(x: std.json.Json, key: String) -> Result[String, String] {
+    let value = std.json.text_field(x, key) ?=> |_| "invalid \(key)"
+    if string.is_empty(string.trim(value)) {
+        return Error("empty \(key)")
+    }
+    Ok(value)
+}
+
+fn optional(x: std.json.Json, key: String) -> Result[String, String] {
+    let value = std.json.opt_text_field(x, key) ?=> |_| "invalid \(key)"
+    Ok(option.unwrap_or(take value, ""))
+}
+
+fn count(x: std.json.Json, key: String) -> Result[u64, String] {
+    if let Ok(n) = std.json.u64_field(x, key) {
+        return Ok(n)
+    }
+    let raw = label(x, key)?
+    let n: u64 = int.parse_uint(raw, 10) ?=> |_| "invalid \(key)"
+    if n <= 9007199254740992 || "\(n)" != raw {
+        return Error("invalid quoted profiler count \(key)")
+    }
+    Ok(n)
+}
+
+fn flag(x: std.json.Json, key: String) -> Result[bool, String] {
+    Ok(std.json.bool_field(x, key) ?=> |_| "invalid \(key)")
+}
+
+fn executable(run: std.json.Json) -> Result[String, String] {
+    unique(run)?
+    if label(run, "command")? != "prof run" || label(run, "exit_class")? != "ok" {
+        return Error("expected a successful prof run --json")
+    }
+    let report = object(run, "result")?
+    let native = object(object(report, "build")?, "native")?
+    if count(object(report, "guest")?, "exit")? != 0
+        || label(object(native, "plan")?, "profile")? != "release" {
+        return Error("expected a successful release workload")
+    }
+    let digest = label(native, "identity")?
+    if result.is_err(std.digest.from_hex(digest)) {
+        return Error("invalid executable digest")
+    }
+    Ok(digest)
+}
+
+fn detail(row: std.json.Json) -> Result[String, String] {
+    let mut out = label(row, "def_path")?
+    let evidence = object(row, "evidence")?
+    if label(evidence, "scope")? != "static" {
+        return Error("unexpected decision scope")
+    }
+    if let Some(cost) = std.json.field(evidence, "cost") {
+        let expression = optional(cost, "expression")?
+        if !string.is_empty(expression) {
+            string.push(mut out, " at \(expression)")
+        }
+        if let Some(at) = std.json.field(cost, "refused_at") {
+            if let Some(_) = std.json.field(at, "line") {
+                let file = label(at, "file")?
+                let line = count(at, "line")?
+                string.push(mut out, ". Compiler refusal at \(file):\(line)")
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn site(row: std.json.Json, samples: u64, period: u64) -> Result[Option[Site], String] {
+    unique(row)?
+    if label(row, "outcome")? != "missed" {
+        return Error("unexpected decision outcome")
+    }
+    let cost = field(row, "actual_measured_cost")?
+    if let Null = cost {
+        return Ok(None)
+    }
+    unique(cost)?
+    let n = count(cost, "samples")?
+    let weight = count(cost, "period")?
+    if n > samples || weight > period || n == 0 || weight == 0 {
+        return Error("invalid measured decision weight")
+    }
+    let why = optional(row, "reason")?
+    let file = label(row, "file")?
+    let line = count(row, "line")?
+    if line == 0 || string.is_empty(string.trim(why)) {
+        return Ok(None)
+    }
+    Ok(Some(Site(
+        reason: Reason(
+            kind: label(row, "kind")?,
+            decision: optional(row, "decision_id")?,
+            why: take why,
+        ),
+        position: "\(file):\(line):\(count(row, "col")?)",
+        detail: detail(row)?,
+        advice: optional(row, "next_step")?,
+        samples: n,
+        period: weight,
+    )))
+}
+
+fn stable_id(consumer: String, reason: Reason) -> String {
+    let mut key = std.json.builder()
+    std.json.begin_array(mut key)
+    for part in [clone(consumer), clone(reason.kind), clone(reason.decision), clone(reason.why)] {
+        std.json.builder_string(mut key, part)
+    }
+    std.json.end_array(mut key)
+    let digest = std.digest.sha256_hex(string.as_bytes(std.json.finish_builder(take key)))
+    "hotspots.\(string.slice(digest, 0, 24))"
+}
+
+fn lead(origin: Origin, s: Site, rank: u64, context: String) -> String {
+    let reason = view s.reason
+    let pass = if string.is_empty(reason.decision) {
+        clone(reason.kind)
+    } else {
+        "\(reason.kind) (\(reason.decision))"
+    }
+    let advice = if string.is_empty(string.trim(s.advice)) {
+        "inspect the missed decision in annotated code"
+    } else {
+        clone(s.advice)
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "id", stable_id(origin.consumer, reason))
+    std.json.builder_field_str(mut b, "kind", "profile")
+    std.json.builder_field_str(mut b, "family", "\(pass) / \(reason.why)")
+    std.json.builder_field_str(mut b, "consumer", origin.consumer)
+    std.json.builder_field_str(mut b, "owner", "Compiler codegen")
+    std.json.builder_field_str(
+        mut b,
+        "evidence", "#\(rank) \(s.position) in \(s.detail). The compiler reported \(pass) missed for \(reason.why). The hottest site for this reason has \(s.samples) samples, period \(s.period). \(context) Sample location alone establishes neither cause nor recoverable cost.",
+    )
+    std.json.builder_field_str(mut b, "source", origin.source)
+    std.json.builder_field_str(mut b, "revision", origin.revision)
+    std.json.builder_field_str(
+        mut b,
+        "next", "At \(s.position), \(advice). Check the generated code and compare verified workload runs.",
+    )
+    std.json.builder_field_str(mut b, "status", "lead")
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn coverage(q: std.json.Json, event: String, samples: u64, period: u64) -> Result[String, String] {
+    let verdict = label(q, "verdict")?
+    let warnings = std.json.array_field(q, "warnings") ?=> |_| "invalid warnings"
+    let mut out = "Profile quality \(verdict)."
+    if std.json.array_len(warnings) != Some(0) {
+        string.push(mut out, " Warnings ")
+        std.json.push_json(mut out, warnings)
+        string.push_char(mut out, '.')
+    }
+    let Arr(classes) = field(q, "cpu_classes")? else {
+        return Error("invalid cpu_classes")
+    }
+    for c in classes {
+        if label(c, "event")? == event {
+            let total = object(c, "total")?
+            if count(total, "samples")? != samples || count(total, "period")? != period {
+                return Error("inconsistent event totals")
+            }
+            string.push(
+                mut out, " The \(event) event recorded \(samples) samples, period \(period).",
+            )
+            if let Some(s) = std.json.field(c, "sampling") {
+                let sampled = count(s, "sampled_period")?
+                if let Null = field(s, "counted_period")? {
+                    string.push(mut out, " Counted period unavailable.")
+                } else {
+                    let counted = count(s, "counted_period")?
+                    string.push(mut out, " Sampled/counted period \(sampled)/\(counted).")
+                }
+            }
+            return Ok(take out)
+        }
+    }
+    Error("missing primary event coverage")
+}
+
+fn rank(query: std.json.Json, digest: String, origin: Origin) -> Result[String, String] {
+    unique(query)?
+    if label(query, "exit_class")? != "ok" {
+        return Error("failed profiler query")
+    }
+    let report = object(query, "result")?
+    let result = object(report, "result")?
+    let missed = object(result, "missed_optimizations")?
+    match label(missed, "status")? {
+        "unavailable" => return Ok(""),
+        "available" => (),
+        _ => return Error("unknown missed optimization status"),
+    }
+    if let Null = field(result, "dynamic")? {
+        return Ok("")
+    }
+    let q = object(report, "quality")?
+    if label(q, "image_digest")? != digest {
+        return Error("profile does not match the release executable")
+    }
+    match count(q, "cpu_enabled")? {
+        0 => return Ok(""),
+        1 => (),
+        _ => return Error("invalid cpu_enabled"),
+    }
+    if !flag(missed, "measured_cost_deduped")? {
+        return Error("decision samples are not exclusive")
+    }
+    let dynamic = object(result, "dynamic")?
+    let event = label(dynamic, "primary_event")?
+    if label(dynamic, "measurement_basis")? != "dynamic" || label(q, "primary_event")? != event {
+        return Error("inconsistent primary event")
+    }
+    let samples = count(dynamic, "total_samples")?
+    let period = count(dynamic, "total_period")?
+    if samples == 0 || period == 0 {
+        return Ok("")
+    }
+    let Arr(rows) = field(missed, "rows")? else {
+        return Error("invalid missed decision rows")
+    }
+    let returned = seq.len(rows)
+    let total = count(missed, "count")?
+    let limit = count(missed, "limit")?
+    let truncated = flag(missed, "truncated")?
+    if limit == 0
+        || returned != count(missed, "returned_rows")?
+        || returned != order.min(total, limit)
+        || truncated != (total > returned) {
+        return Error("inconsistent decision table coverage")
+    }
+    let groups = flag(result, "truncated")?
+    let quality = coverage(q, event, samples, period)?
+    let context = "\(quality) Decisions \(returned)/\(total), truncated=\(truncated), static groups truncated=\(groups). Matched image \(digest)."
+    let mut sites: List[Site] = []
+    for row in rows {
+        if let Some(s) = site(row, samples, period)? {
+            list.push(mut sites, take s)
+        }
+    }
+    std.list.sort_stable(
+        mut sites,
+        scoped fn(a: Site, b: Site) -> Order {
+            std.order.then(order.compare(b.period, a.period), order.compare(b.samples, a.samples))
+        },
+    )
+    let mut seen: Map[Reason, bool] = map.new()
+    let mut out = string.new()
+    for s in sites {
+        if !map.contains(seen, s.reason) {
+            map.insert(mut seen, clone(s.reason), true)
+            string.push(mut out, lead(origin, s, map.len(seen), context))
+            string.push_char(mut out, '\n')
+        }
+    }
+    Ok(take out)
+}
+
+fn produce(raw: String, origin: Origin) -> Result[String, String] {
+    let Some((run, remarks)) = string.split_once(raw, "\n") else {
+        return Error("expected prof run --json followed by prof remarks --json")
+    }
+    region r {
+        let receipt = std.json.parse(r, run) ?=> |_| "invalid prof run JSON"
+        let query = std.json.parse(r, remarks) ?=> |_| "invalid prof remarks JSON"
+        rank(query, executable(receipt)?, origin)
+    }
+}
+
+fn read(argv: Args, input: Stdin) -> Result[String, String] waits {
+    let mut words: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        if let Some(w) = args.get(argv, i) {
+            if !string.is_empty(string.trim(w)) {
+                list.push(mut words, clone(w))
+            }
+        }
+    }
+    if args.len(argv) != 3 || list.len(words) != 3 {
+        return Error("usage: hotspots CONSUMER REVISION SOURCE < paired-profile.json")
+    }
+    let mut data: Bytes = []
+    std.io.read_all(input, mut data) ?=> |_| "cannot read stdin"
+    let raw = string.from_utf8(take data) ?=> |_| "invalid UTF-8 input"
+    produce(
+        raw,
+        Origin(consumer: clone(words[0]), revision: clone(words[1]), source: clone(words[2])),
+    )
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    match read(argv, input) {
+        Ok(lines) => {
+            stdout.write(out, lines) ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "hotspots: \(why)\n")
+            Error(Exit(status: 65))
+        },
+    }
+}
