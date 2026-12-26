@@ -285,8 +285,11 @@ static void recording(Word ctx) {
 static void refusals(Word ctx) {
     Word args[10] = {0, 0, loopback, 0, 128, 1};
     unsigned before = calls;
-    refuse(ctx, 2, args, 1, 1);
-    refuse(ctx, 0, args, 0, 1);
+    for (unsigned mode = 1; mode <= UINT8_MAX; ++mode)
+        refuse(ctx, 2, args, mode, 1);
+    Word invalid[] = {0, 1, 3, UINT64_MAX};
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i)
+        refuse(ctx, invalid[i], args, 0, 1);
     args[2]++;
     refuse(ctx, 2, args, 0, 1);
     args[2] = loopback;
