@@ -113,6 +113,24 @@ fn dir_batch_staging(db: Db) -> Option[DirBatchStaging] noalloc {
     None
 }
 
+fn dir_batch_staging_active(db: Db) -> bool noalloc {
+    if let BatchActive(active) = view db.turn_batch {
+        if let DirStaging(_) = view active.journal {
+            return true
+        }
+    }
+    false
+}
+
+fn dir_batch_staged_bytes(db: Db) -> u64 noalloc {
+    if let BatchActive(active) = view db.turn_batch {
+        if let DirStaging(staging) = view active.journal {
+            return int.widen(staging.staged_bytes)
+        }
+    }
+    0u64
+}
+
 fn turn_captures_tiered(mut db: Db) -> bool {
     let prior = match db.turn_batch {
         BatchActive(mut active) => replace(mut active.resident, None),
@@ -192,17 +210,21 @@ pub fn begin_turn_batch(mut db: Db) -> Result[u64, Error] waits {
     }
     let streams = pages.holder_heads(db.holders)[0u64].roots.streams
     let stream_copy_bound = (txn.tree_height(streams) + 1u64) * 4096u64
-    let staging = if directory_journal(db) && journal.head_managed(dir_state(disk_state(db))) {
-        let group = journal.draft_group(dir_state(disk_state(db)))
-        DirStaging(DirBatchStaging(
-            group_base_size: int.narrow(journal.group_used(group)),
-            group_limit: int.narrow(journal.group_limit(group)),
-            staged_frames: 0u32,
-            staged_bytes: 0u32,
-            staged_last_seq: 0u64,
-        ))
-    } else {
-        NoDirStaging
+    let staging = match view db.mode {
+        DiskDb(state) => match view state.backend {
+            DirJournal(directory) if journal.head_managed(directory) => {
+                let group = journal.draft_group(directory)
+                DirStaging(DirBatchStaging(
+                    group_base_size: int.narrow(journal.group_used(group)),
+                    group_limit: int.narrow(journal.group_limit(group)),
+                    staged_frames: 0u32,
+                    staged_bytes: 0u32,
+                    staged_last_seq: 0u64,
+                ))
+            },
+            _ => NoDirStaging,
+        },
+        _ => NoDirStaging,
     }
     let followers = if let Some(slot) = branch_follower_slot(db.followers, 0u32) {
         if let DirStaging(_) = view staging {
@@ -287,7 +309,12 @@ fn flush_turn_batch_inner(
         let staged_last_seq = staging.staged_last_seq
         let keep_end = int.widen(staging.group_base_size) + staged_bytes + keep_draft
         {
-            let directory = dir_state(disk_state(db))
+            let DiskDb(state) = view db.mode else {
+                fail("store: a disk store is required")
+            }
+            let DirJournal(directory) = view state.backend else {
+                fail("store: a Directory journal is required")
+            }
             let group = journal.draft_group(directory)
             let buffer = journal.group_buffer(group)
             let mut active = cell.replace(buffer, list.new())
@@ -671,9 +698,16 @@ fn stage_turn_frame(mut db: Db, frame: Option[format.DraftFrame]) -> Result[(), 
     if size == 0 {
         return Ok(())
     }
-    let directory = dir_state(disk_state(db))
-    if journal.trace_active(directory) {
-        journal.trace_event(directory, Enqueued(db.frame_seq, host.mono_ns(db.clock)))
+    {
+        let DiskDb(state) = view db.mode else {
+            fail("store: a disk store is required")
+        }
+        let DirJournal(directory) = view state.backend else {
+            fail("store: a Directory journal is required")
+        }
+        if journal.trace_active(directory) {
+            journal.trace_event(directory, Enqueued(db.frame_seq, host.mono_ns(db.clock)))
+        }
     }
     let (full, staged_bytes) = match db.turn_batch {
         BatchActive(mut active) => match active.journal {
@@ -705,7 +739,7 @@ fn finish_ordered_in_turn_inner(
     mut db: Db,
     take accepted: Ran[Bytes, ServeReply],
 ) -> Result[TurnOrderedResult, ServeError] waits {
-    let (take value, take draft) = match take accepted {
+    let (take value, mut draft) = match take accepted {
         RanSkipped(take output, take seen) => {
             let Done(
                 ticket: ticket,
@@ -717,15 +751,28 @@ fn finish_ordered_in_turn_inner(
         },
         RanCommit(take v, take d) => (take v, take d),
     }
-    match admit_draft_for_commit(mut db, 0u64, take draft) {
+    let mut reserves = empty_inline_reserves()
+    let mut publication = NoSnapshot
+    match admit_draft_for_commit(mut db, 0u64, mut draft, mut reserves, mut publication) {
         CommitBeforeError(take problem) => Error(Before(take problem, None)),
         CommitOverLimit(Journal(room)) => Error(Before(Full(Journal(room)), None)),
         CommitOverLimit(problem) => Ok(TurnNoRoom(problem)),
-        CommitReady(take prepared) => {
+        CommitReady(take room) => {
+            if !turn_batch_active(db) {
+                seal_commit_prefix(mut db, draft.frame)
+                    ?=> |take problem| Before(take problem, None)
+            }
             let (
                 take committed,
                 take pending,
-            ) = serve_before(install_admitted_draft(mut db, 0u64, take prepared))?
+            ) = install_admitted_draft(
+                mut db,
+                0u64,
+                mut draft,
+                mut reserves,
+                mut publication,
+                take room,
+            )
             if let Some(index) = committed.window_slot {
                 let Journal(sequence, 0, version) = committed.ticket.mark else {
                     fail("store: ordered commit missing journal mark")
@@ -759,7 +806,7 @@ fn finish_ordered_in_turn(
     take span: Option[AttemptSpan],
 ) -> Result[TurnOrderedResult, ServeError] waits {
     let res = finish_ordered_in_turn_inner(mut db, take accepted)
-    if option.is_some(span) {
+    if let Some(_) = view span {
         let (r, ver) = match view res {
             Ok(TurnCommitted(_, v)) => (Committed, v),
             Ok(TurnKept(_, _)) => (Kept, 0u64),
@@ -782,7 +829,9 @@ pub fn serve_ordered_in_turn(
     plan: Plan,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[Bytes, Bytes],
 ) -> Result[TurnOrderedResult, ServeError] waits {
-    settle_writer_cut(mut db, 0) ?=> |take problem| Before(take problem, None)
+    if has_tend_flight(db) {
+        settle_writer_cut(mut db, 0) ?=> |take problem| Before(take problem, None)
+    }
     let wall = if let BatchActive(active) = view db.turn_batch {
         active.wall_ms
     } else {
@@ -1057,14 +1106,27 @@ fn finish_draft_in_turn[R, A](
     take value: Result[R, A],
     take accepted: RanDraft,
 ) -> Result[Outcome[R, A], Error] waits {
-    match admit_draft_for_commit(mut db, 0u64, take accepted) {
+    let mut draft = take accepted
+    let mut reserves = empty_inline_reserves()
+    let mut publication = NoSnapshot
+    match admit_draft_for_commit(mut db, 0u64, mut draft, mut reserves, mut publication) {
         CommitBeforeError(take problem) => Error(take problem),
         CommitOverLimit(problem) => Ok(Refused(problem)),
-        CommitReady(take prepared) => {
+        CommitReady(take room) => {
+            if !turn_batch_active(db) {
+                seal_commit_prefix(mut db, draft.frame)?
+            }
             let (
                 take committed,
                 take pending,
-            ) = install_admitted_draft(mut db, 0u64, take prepared)?
+            ) = install_admitted_draft(
+                mut db,
+                0u64,
+                mut draft,
+                mut reserves,
+                mut publication,
+                take room,
+            )
             remember_inline_turn(mut db, committed.inline_pages)
             deliver_commit_handoff(mut db, take pending, HandoffTurnBatch)?
             let CommittedDraft(ticket, info, reads: take reads, ..) = take committed
@@ -1199,7 +1261,9 @@ pub fn run_draft_in_turn[R, A](
     steps: Option[u64],
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[Outcome[R, A], Error] waits {
-    settle_writer_cut(mut db, 0u64)?
+    if has_tend_flight(db) {
+        settle_writer_cut(mut db, 0u64)?
+    }
     let wall = if let BatchActive(active) = view db.turn_batch {
         active.wall_ms
     } else {

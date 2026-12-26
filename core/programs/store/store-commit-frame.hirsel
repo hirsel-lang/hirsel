@@ -92,11 +92,15 @@ type InlineFrame {
 fn inline_frame_size(draft: txn.Prepared, base: pages.PageTree) -> Option[u64] {
     let n = pages.data_row_count(draft.ops)
     let m = pages.data_row_count(draft.stream_ops)
+    let has_keyed = match view draft.keyed {
+        Some(_) => true,
+        None => false,
+    }
     if n == 0
         || n > 2
         || m > 2
         || option.is_some(draft.tiered)
-        || option.is_some(draft.keyed)
+        || has_keyed
         || pages.draft_has_chunks(draft.ops)
         || pages.draft_has_chunks(draft.stream_ops)
         || draft.base_stamp != pages.tree_stamp(base) {
@@ -308,70 +312,90 @@ fn frame_draft(
                 prof.REASON_NONE,
             )
         }
-        let encoded = if let DirJournal(directory) = disk_state(db).backend {
-            let group = journal.draft_group(directory)
-            let (group_limit, start, available) = if let Some(staging) = dir_batch_staging(db) {
-                let limit: u64 = int.widen(staging.group_limit)
-                let used: u64 = int.widen(staging.group_base_size + staging.staged_bytes)
-                let offset = file_end(db)
-                (limit, used, order.min(limit - used, limit - offset % limit))
-            } else {
-                let (start, available) = journal.group_cursor(group, file_end(db))
-                (journal.group_limit(group), start, available)
-            }
-            // A step stop can interrupt any call, including returning a buffer
-            // to its cell. Keep the published prefix in place throughout encoding.
-            let size = option.unwrap_or(inline_frame_size(prepared, base), 0u64)
-            if size > 0 && size <= available && size <= db.limits.frame && size <= group_limit {
-                cell.with(
-                    journal.group_buffer(group),
-                    InlineFrame(
-                        prepared: take prepared,
-                        start,
-                        size,
-                        limit: group_limit,
-                        single: journal.group_single_hint(group),
-                        branch: ci.id.branch,
-                        version: ci.id.version,
-                        at: ci.at,
-                    ),
-                    write_inline_frame,
-                )
-            } else {
-                cell.with(
-                    journal.group_buffer(group),
-                    GroupDraft(
-                        prepared: take prepared,
-                        base: pages.share_page_tree(base),
+        let encoded = match view db.mode {
+            DiskDb(state) => match view state.backend {
+                DirJournal(directory) => {
+                    let group = journal.draft_group(directory)
+                    let offset = journal.segment_end(directory)
+                    let (group_limit, start, available) = match view db.turn_batch {
+                        BatchActive(active) => match view active.journal {
+                            DirStaging(staging) => {
+                                let limit: u64 = int.widen(staging.group_limit)
+                                let used: u64 = int.widen(
+                                    staging.group_base_size + staging.staged_bytes,
+                                )
+                                (limit, used, order.min(limit - used, limit - offset % limit))
+                            },
+                            NoDirStaging => {
+                                let (start, available) = journal.group_cursor(group, offset)
+                                (journal.group_limit(group), start, available)
+                            },
+                        },
+                        BatchIdle(_) => {
+                            let (start, available) = journal.group_cursor(group, offset)
+                            (journal.group_limit(group), start, available)
+                        },
+                    }
+                    // A step stop can interrupt any call, including returning a buffer
+                    // to its cell. Keep the published prefix in place throughout encoding.
+                    let size = option.unwrap_or(inline_frame_size(prepared, base), 0u64)
+                    if size > 0
+                        && size <= available
+                        && size <= db.limits.frame
+                        && size <= group_limit {
+                        cell.with(
+                            journal.group_buffer(group),
+                            InlineFrame(
+                                prepared: take prepared,
+                                start,
+                                size,
+                                limit: group_limit,
+                                single: journal.group_single_hint(group),
+                                branch: ci.id.branch,
+                                version: ci.id.version,
+                                at: ci.at,
+                            ),
+                            write_inline_frame,
+                        )
+                    } else {
+                        cell.with(
+                            journal.group_buffer(group),
+                            GroupDraft(
+                                prepared: take prepared,
+                                base: pages.share_page_tree(base),
+                                ci,
+                                start,
+                                available,
+                                seq: journal.segment_seq(directory),
+                                offset,
+                                frame_limit: db.limits.frame,
+                                group_limit,
+                                single_hint: journal.group_single_hint(group),
+                            ),
+                            write_group_draft,
+                        )
+                    }
+                },
+                ObjectJournal(obj) => {
+                    let mut empty: Bytes = list.new()
+                    match write_prepared_frame(
+                        mut empty,
+                        mut prepared,
+                        base,
                         ci,
-                        start,
-                        available,
-                        seq: file_seq(db),
-                        offset: file_end(db),
-                        frame_limit: db.limits.frame,
-                        group_limit,
-                        single_hint: journal.group_single_hint(group),
-                    ),
-                    write_group_draft,
-                )
-            }
-        } else {
-            let mut empty: Bytes = list.new()
-            match write_prepared_frame(
-                mut empty,
-                mut prepared,
-                base,
-                ci,
-                0,
-                file_seq(db),
-                file_end(db),
-                db.limits.frame,
-                None,
-                false,
-            ) {
-                Ok(()) => Ok(take prepared),
-                Error(problem) => Error(problem),
-            }
+                        0,
+                        (obj.ops.segment_seq)(obj.state),
+                        (obj.ops.segment_end)(obj.state),
+                        db.limits.frame,
+                        None,
+                        false,
+                    ) {
+                        Ok(()) => Ok(take prepared),
+                        Error(problem) => Error(problem),
+                    }
+                },
+            },
+            _ => fail("store: a disk store is required"),
         }
         if prof.enabled() {
             match view encoded {
@@ -446,7 +470,7 @@ fn put_journal_zstd(mut db: Db, take zstd: manifest.JournalZstdEncoder) {
 // `wire <= ZSTD1_WIRE_MAX`). Runs outside the caller's `bound bytes` and
 // `bound steps` in `settle_draft`.
 fn compress_draft_frame(mut db: Db, mut ran: RanDraft) {
-    let frame_len = match ran.frame {
+    let frame_len = match view ran.frame {
         None => return,
         Some(raw) => format.frame_length(raw),
     }
@@ -460,280 +484,295 @@ fn compress_draft_frame(mut db: Db, mut ran: RanDraft) {
     } else {
         format.COMMIT_ZSTD1_STREAM_MIN_BYTES
     }
+    let resident_limit: Option[u64] = match view db.mode {
+        DiskDb(state) => Some(state.options.resident_limit),
+        _ => None,
+    }
     let skip = logical_len < min_bytes || logical_len > page_layout.ZSTD1_LOGICAL_MAX
     if skip {
         if prof.enabled() {
-            if is_disk(db)
-                && !pages.draft_has_chunks(ran.edits)
-                && journal_zstd_funded(disk_state(db).options.resident_limit) {
-                let kind_id: u64 = int.widen(format.COMMIT_ZSTD1_KIND)
-                prof.mark(
-                    types.PROF_STAGE_CODEC,
-                    prof.EDGE_POINT,
-                    types.PROF_ENTITY_COMMIT,
-                    ran.info.id.version,
-                    kind_id,
-                    logical_len,
-                    types.PROF_REASON_SKIPPED,
-                )
-                prof.count(
-                    types.PROF_COUNTER_CODEC_INPUT_BYTES,
-                    types.PROF_ENTITY_COMMIT,
-                    kind_id,
-                    logical_len,
-                )
-                prof.count(
-                    types.PROF_COUNTER_CODEC_STORED_BYTES,
-                    types.PROF_ENTITY_COMMIT,
-                    kind_id,
-                    logical_len,
-                )
+            if let Some(limit) = resident_limit {
+                if !pages.draft_has_chunks(ran.edits) && journal_zstd_funded(limit) {
+                    let kind_id: u64 = int.widen(format.COMMIT_ZSTD1_KIND)
+                    prof.mark(
+                        types.PROF_STAGE_CODEC,
+                        prof.EDGE_POINT,
+                        types.PROF_ENTITY_COMMIT,
+                        ran.info.id.version,
+                        kind_id,
+                        logical_len,
+                        types.PROF_REASON_SKIPPED,
+                    )
+                    prof.count(
+                        types.PROF_COUNTER_CODEC_INPUT_BYTES,
+                        types.PROF_ENTITY_COMMIT,
+                        kind_id,
+                        logical_len,
+                    )
+                    prof.count(
+                        types.PROF_COUNTER_CODEC_STORED_BYTES,
+                        types.PROF_ENTITY_COMMIT,
+                        kind_id,
+                        logical_len,
+                    )
+                }
             }
         }
         return
     }
-    if !is_disk(db)
-        || pages.draft_has_chunks(ran.edits)
-        || !journal_zstd_funded(disk_state(db).options.resident_limit) {
+    let Some(limit) = resident_limit else {
+        return
+    }
+    if pages.draft_has_chunks(ran.edits) || !journal_zstd_funded(limit) {
         return
     }
     let mut zstd = take_journal_zstd(mut db)
     {
-        if let DirJournal(directory) = disk_state(db).backend {
-            let group = journal.draft_group(directory)
-            let group_limit = journal.group_limit(group)
-            let kind_id: u64 = int.widen(format.COMMIT_ZSTD1_KIND)
-            let commit_version = ran.info.id.version
-            match replace(mut ran.frame, None) {
-                None => (),
-                Some(InGroup(n)) => {
-                    let start: u64 = if let Some(staging) = dir_batch_staging(db) {
-                        int.widen(staging.group_base_size + staging.staged_bytes)
-                    } else {
-                        journal.group_used(group)
-                    }
-                    let buffer = journal.group_buffer(group)
-                    let mut active = cell.replace(buffer, list.new())
-                    let mut new_size = n
-                    let is_raw_commit = start + n <= list.len(active)
-                        && {
-                            let kind: u16 = list.word_le(active, start)
-                            kind == 0x0011u16
+        if let DiskDb(state) = view db.mode {
+            if let DirJournal(directory) = view state.backend {
+                let group = journal.draft_group(directory)
+                let group_limit = journal.group_limit(group)
+                let kind_id: u64 = int.widen(format.COMMIT_ZSTD1_KIND)
+                let commit_version = ran.info.id.version
+                match replace(mut ran.frame, None) {
+                    None => (),
+                    Some(InGroup(n)) => {
+                        let start: u64 = match view db.turn_batch {
+                            BatchActive(active) => match view active.journal {
+                                DirStaging(
+                                    staging,
+                                ) => int.widen(staging.group_base_size + staging.staged_bytes),
+                                NoDirStaging => journal.group_used(group),
+                            },
+                            BatchIdle(_) => journal.group_used(group),
                         }
-                    if is_raw_commit {
-                        if prof.enabled() {
-                            prof.mark(
-                                types.PROF_STAGE_CODEC,
-                                prof.EDGE_BEGIN,
-                                types.PROF_ENTITY_COMMIT,
-                                commit_version,
-                                kind_id,
-                                logical_len,
-                                prof.REASON_NONE,
-                            )
-                        }
-                        let outcome = manifest.try_compress_commit_zstd1_range_outcome(
-                            mut zstd,
-                            active,
-                            start + 16,
-                            start + n,
-                        )
-                        let mut stored_bytes = logical_len
-                        if let Zstd1Kept = outcome {
-                            let wire = list.len(zstd.out)
-                            stored_bytes = wire
-                            let encoded_wire: u32 = int.narrow(wire)
-                            list.set_word_le(mut active, start, format.COMMIT_ZSTD1_KIND)
-                            list.set_word_le(mut active, start + 2, 1u16)
-                            list.set_word_le(mut active, start + 4, encoded_wire)
-                            list.set_word_le(mut active, start + 8, 0u64)
-                            list.truncate(mut active, start + 16)
-                            list.append(mut active, zstd.out)
-                            new_size = 16 + wire
-                        }
-                        if prof.enabled() {
-                            let reason = match outcome {
-                                Zstd1Kept => prof.REASON_COMMIT,
-                                Zstd1Skipped => types.PROF_REASON_SKIPPED,
-                                Zstd1Rejected => prof.REASON_REFUSED,
+                        let buffer = journal.group_buffer(group)
+                        let mut active = cell.replace(buffer, list.new())
+                        let mut new_size = n
+                        let is_raw_commit = start + n <= list.len(active)
+                            && {
+                                let kind: u16 = list.word_le(active, start)
+                                kind == 0x0011u16
                             }
-                            prof.mark(
-                                types.PROF_STAGE_CODEC,
-                                prof.EDGE_END,
-                                types.PROF_ENTITY_COMMIT,
-                                commit_version,
-                                kind_id,
-                                stored_bytes,
-                                reason,
-                            )
-                            prof.count(
-                                types.PROF_COUNTER_CODEC_INPUT_BYTES,
-                                types.PROF_ENTITY_COMMIT,
-                                kind_id,
-                                logical_len,
-                            )
-                            prof.count(
-                                types.PROF_COUNTER_CODEC_STORED_BYTES,
-                                types.PROF_ENTITY_COMMIT,
-                                kind_id,
-                                stored_bytes,
-                            )
-                            match outcome {
-                                Zstd1Kept => {
-                                    prof.count(
-                                        types.PROF_COUNTER_CODEC_ATTEMPTS,
-                                        types.PROF_ENTITY_COMMIT,
-                                        kind_id,
-                                        1u64,
-                                    )
-                                    prof.count(
-                                        types.PROF_COUNTER_CODEC_KEPT,
-                                        types.PROF_ENTITY_COMMIT,
-                                        kind_id,
-                                        1u64,
-                                    )
-                                },
-                                Zstd1Rejected => {
-                                    prof.count(
-                                        types.PROF_COUNTER_CODEC_ATTEMPTS,
-                                        types.PROF_ENTITY_COMMIT,
-                                        kind_id,
-                                        1u64,
-                                    )
-                                    prof.count(
-                                        types.PROF_COUNTER_CODEC_REJECTED,
-                                        types.PROF_ENTITY_COMMIT,
-                                        kind_id,
-                                        1u64,
-                                    )
-                                },
-                                Zstd1Skipped => (),
-                            }
-                        }
-                    }
-                    cell.set(buffer, take active)
-                    ran.frame = Some(InGroup(new_size))
-                },
-                Some(Detached(take raw)) => {
-                    let n = list.len(raw)
-                    let is_raw_commit = {
-                        let kind: u16 = list.word_le(raw, 0)
-                        kind == 0x0011u16
-                    }
-                    if is_raw_commit {
-                        if prof.enabled() {
-                            prof.mark(
-                                types.PROF_STAGE_CODEC,
-                                prof.EDGE_BEGIN,
-                                types.PROF_ENTITY_COMMIT,
-                                commit_version,
-                                kind_id,
-                                logical_len,
-                                prof.REASON_NONE,
-                            )
-                        }
-                        let outcome = manifest.try_compress_commit_zstd1_range_outcome(
-                            mut zstd,
-                            raw,
-                            16,
-                            n,
-                        )
-                        let mut stored_bytes = logical_len
-                        if let Zstd1Kept = outcome {
-                            let wire = list.len(zstd.out)
-                            stored_bytes = wire
-                            let encoded_wire: u32 = int.narrow(wire)
-                            let mut out = take raw
-                            list.set_word_le(mut out, 0, format.COMMIT_ZSTD1_KIND)
-                            list.set_word_le(mut out, 2, 1u16)
-                            list.set_word_le(mut out, 4, encoded_wire)
-                            list.set_word_le(mut out, 8, 0u64)
-                            list.truncate(mut out, 16)
-                            list.append(mut out, zstd.out)
-                            if 16 + wire > group_limit {
-                                let _ = list.try_reserve(mut out, format.BINDING_BYTES)
-                                let _ = format.seal_frame_at(
-                                    mut out,
-                                    0,
-                                    format.DiskContext(store: db.store, role: 2, seq: file_seq(db)),
-                                    file_end(db),
+                        if is_raw_commit {
+                            if prof.enabled() {
+                                prof.mark(
+                                    types.PROF_STAGE_CODEC,
+                                    prof.EDGE_BEGIN,
+                                    types.PROF_ENTITY_COMMIT,
+                                    commit_version,
+                                    kind_id,
+                                    logical_len,
+                                    prof.REASON_NONE,
                                 )
-                                if prof.enabled() {
-                                    types.prof_journal_seal(
-                                        prof.ENTITY_COMMIT,
-                                        ran.info.id.version,
-                                        1,
-                                        wire + 8 + format.BINDING_BYTES,
-                                    )
+                            }
+                            let outcome = manifest.try_compress_commit_zstd1_range_outcome(
+                                mut zstd,
+                                active,
+                                start + 16,
+                                start + n,
+                            )
+                            let mut stored_bytes = logical_len
+                            if let Zstd1Kept = outcome {
+                                let wire = list.len(zstd.out)
+                                stored_bytes = wire
+                                let encoded_wire: u32 = int.narrow(wire)
+                                list.set_word_le(mut active, start, format.COMMIT_ZSTD1_KIND)
+                                list.set_word_le(mut active, start + 2, 1u16)
+                                list.set_word_le(mut active, start + 4, encoded_wire)
+                                list.set_word_le(mut active, start + 8, 0u64)
+                                list.truncate(mut active, start + 16)
+                                list.append(mut active, zstd.out)
+                                new_size = 16 + wire
+                            }
+                            if prof.enabled() {
+                                let reason = match outcome {
+                                    Zstd1Kept => prof.REASON_COMMIT,
+                                    Zstd1Skipped => types.PROF_REASON_SKIPPED,
+                                    Zstd1Rejected => prof.REASON_REFUSED,
+                                }
+                                prof.mark(
+                                    types.PROF_STAGE_CODEC,
+                                    prof.EDGE_END,
+                                    types.PROF_ENTITY_COMMIT,
+                                    commit_version,
+                                    kind_id,
+                                    stored_bytes,
+                                    reason,
+                                )
+                                prof.count(
+                                    types.PROF_COUNTER_CODEC_INPUT_BYTES,
+                                    types.PROF_ENTITY_COMMIT,
+                                    kind_id,
+                                    logical_len,
+                                )
+                                prof.count(
+                                    types.PROF_COUNTER_CODEC_STORED_BYTES,
+                                    types.PROF_ENTITY_COMMIT,
+                                    kind_id,
+                                    stored_bytes,
+                                )
+                                match outcome {
+                                    Zstd1Kept => {
+                                        prof.count(
+                                            types.PROF_COUNTER_CODEC_ATTEMPTS,
+                                            types.PROF_ENTITY_COMMIT,
+                                            kind_id,
+                                            1u64,
+                                        )
+                                        prof.count(
+                                            types.PROF_COUNTER_CODEC_KEPT,
+                                            types.PROF_ENTITY_COMMIT,
+                                            kind_id,
+                                            1u64,
+                                        )
+                                    },
+                                    Zstd1Rejected => {
+                                        prof.count(
+                                            types.PROF_COUNTER_CODEC_ATTEMPTS,
+                                            types.PROF_ENTITY_COMMIT,
+                                            kind_id,
+                                            1u64,
+                                        )
+                                        prof.count(
+                                            types.PROF_COUNTER_CODEC_REJECTED,
+                                            types.PROF_ENTITY_COMMIT,
+                                            kind_id,
+                                            1u64,
+                                        )
+                                    },
+                                    Zstd1Skipped => (),
                                 }
                             }
-                            ran.frame = Some(Detached(take out))
+                        }
+                        cell.set(buffer, take active)
+                        ran.frame = Some(InGroup(new_size))
+                    },
+                    Some(Detached(take raw)) => {
+                        let n = list.len(raw)
+                        let is_raw_commit = {
+                            let kind: u16 = list.word_le(raw, 0)
+                            kind == 0x0011u16
+                        }
+                        if is_raw_commit {
+                            if prof.enabled() {
+                                prof.mark(
+                                    types.PROF_STAGE_CODEC,
+                                    prof.EDGE_BEGIN,
+                                    types.PROF_ENTITY_COMMIT,
+                                    commit_version,
+                                    kind_id,
+                                    logical_len,
+                                    prof.REASON_NONE,
+                                )
+                            }
+                            let outcome = manifest.try_compress_commit_zstd1_range_outcome(
+                                mut zstd,
+                                raw,
+                                16,
+                                n,
+                            )
+                            let mut stored_bytes = logical_len
+                            if let Zstd1Kept = outcome {
+                                let wire = list.len(zstd.out)
+                                stored_bytes = wire
+                                let encoded_wire: u32 = int.narrow(wire)
+                                let mut out = take raw
+                                list.set_word_le(mut out, 0, format.COMMIT_ZSTD1_KIND)
+                                list.set_word_le(mut out, 2, 1u16)
+                                list.set_word_le(mut out, 4, encoded_wire)
+                                list.set_word_le(mut out, 8, 0u64)
+                                list.truncate(mut out, 16)
+                                list.append(mut out, zstd.out)
+                                if 16 + wire > group_limit {
+                                    let _ = list.try_reserve(mut out, format.BINDING_BYTES)
+                                    let _ = format.seal_frame_at(
+                                        mut out,
+                                        0,
+                                        format.DiskContext(
+                                            store: db.store,
+                                            role: 2,
+                                            seq: file_seq(db),
+                                        ),
+                                        file_end(db),
+                                    )
+                                    if prof.enabled() {
+                                        types.prof_journal_seal(
+                                            prof.ENTITY_COMMIT,
+                                            ran.info.id.version,
+                                            1,
+                                            wire + 8 + format.BINDING_BYTES,
+                                        )
+                                    }
+                                }
+                                ran.frame = Some(Detached(take out))
+                            } else {
+                                ran.frame = Some(Detached(take raw))
+                            }
+                            if prof.enabled() {
+                                let reason = match outcome {
+                                    Zstd1Kept => prof.REASON_COMMIT,
+                                    Zstd1Skipped => types.PROF_REASON_SKIPPED,
+                                    Zstd1Rejected => prof.REASON_REFUSED,
+                                }
+                                prof.mark(
+                                    types.PROF_STAGE_CODEC,
+                                    prof.EDGE_END,
+                                    types.PROF_ENTITY_COMMIT,
+                                    commit_version,
+                                    kind_id,
+                                    stored_bytes,
+                                    reason,
+                                )
+                                prof.count(
+                                    types.PROF_COUNTER_CODEC_INPUT_BYTES,
+                                    types.PROF_ENTITY_COMMIT,
+                                    kind_id,
+                                    logical_len,
+                                )
+                                prof.count(
+                                    types.PROF_COUNTER_CODEC_STORED_BYTES,
+                                    types.PROF_ENTITY_COMMIT,
+                                    kind_id,
+                                    stored_bytes,
+                                )
+                                match outcome {
+                                    Zstd1Kept => {
+                                        prof.count(
+                                            types.PROF_COUNTER_CODEC_ATTEMPTS,
+                                            types.PROF_ENTITY_COMMIT,
+                                            kind_id,
+                                            1u64,
+                                        )
+                                        prof.count(
+                                            types.PROF_COUNTER_CODEC_KEPT,
+                                            types.PROF_ENTITY_COMMIT,
+                                            kind_id,
+                                            1u64,
+                                        )
+                                    },
+                                    Zstd1Rejected => {
+                                        prof.count(
+                                            types.PROF_COUNTER_CODEC_ATTEMPTS,
+                                            types.PROF_ENTITY_COMMIT,
+                                            kind_id,
+                                            1u64,
+                                        )
+                                        prof.count(
+                                            types.PROF_COUNTER_CODEC_REJECTED,
+                                            types.PROF_ENTITY_COMMIT,
+                                            kind_id,
+                                            1u64,
+                                        )
+                                    },
+                                    Zstd1Skipped => (),
+                                }
+                            }
                         } else {
                             ran.frame = Some(Detached(take raw))
                         }
-                        if prof.enabled() {
-                            let reason = match outcome {
-                                Zstd1Kept => prof.REASON_COMMIT,
-                                Zstd1Skipped => types.PROF_REASON_SKIPPED,
-                                Zstd1Rejected => prof.REASON_REFUSED,
-                            }
-                            prof.mark(
-                                types.PROF_STAGE_CODEC,
-                                prof.EDGE_END,
-                                types.PROF_ENTITY_COMMIT,
-                                commit_version,
-                                kind_id,
-                                stored_bytes,
-                                reason,
-                            )
-                            prof.count(
-                                types.PROF_COUNTER_CODEC_INPUT_BYTES,
-                                types.PROF_ENTITY_COMMIT,
-                                kind_id,
-                                logical_len,
-                            )
-                            prof.count(
-                                types.PROF_COUNTER_CODEC_STORED_BYTES,
-                                types.PROF_ENTITY_COMMIT,
-                                kind_id,
-                                stored_bytes,
-                            )
-                            match outcome {
-                                Zstd1Kept => {
-                                    prof.count(
-                                        types.PROF_COUNTER_CODEC_ATTEMPTS,
-                                        types.PROF_ENTITY_COMMIT,
-                                        kind_id,
-                                        1u64,
-                                    )
-                                    prof.count(
-                                        types.PROF_COUNTER_CODEC_KEPT,
-                                        types.PROF_ENTITY_COMMIT,
-                                        kind_id,
-                                        1u64,
-                                    )
-                                },
-                                Zstd1Rejected => {
-                                    prof.count(
-                                        types.PROF_COUNTER_CODEC_ATTEMPTS,
-                                        types.PROF_ENTITY_COMMIT,
-                                        kind_id,
-                                        1u64,
-                                    )
-                                    prof.count(
-                                        types.PROF_COUNTER_CODEC_REJECTED,
-                                        types.PROF_ENTITY_COMMIT,
-                                        kind_id,
-                                        1u64,
-                                    )
-                                },
-                                Zstd1Skipped => (),
-                            }
-                        }
-                    } else {
-                        ran.frame = Some(Detached(take raw))
-                    }
-                },
+                    },
+                }
             }
         }
     }

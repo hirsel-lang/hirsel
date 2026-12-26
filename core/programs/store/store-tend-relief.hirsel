@@ -1,29 +1,49 @@
+fn has_tend_flight(db: Db) -> bool noalloc {
+    match view db.tend.flight {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn has_tend_pin_request(db: Db) -> bool noalloc {
+    match view db.tend.pin_request {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn has_tend_releasing(db: Db) -> bool noalloc {
+    match view db.tend.releasing {
+        Some(_) => true,
+        None => false,
+    }
+}
+
 // TEND-6 backpressure: H_w = min(2 × checkpoint_bytes, J − F).
-fn journal_high_water(db: Db) -> u64 {
-    let options = disk_state(db).options
+fn journal_high_water_of(state: DiskState, frame_limit: u64) -> u64 {
+    let options = view state.options
     order.min(
         int.saturating_mul(2, options.checkpoint_bytes),
-        int.saturating_sub(options.journal_limit, db.limits.frame),
+        int.saturating_sub(options.journal_limit, frame_limit),
     )
 }
 
+fn journal_high_water(db: Db) -> u64 {
+    let DiskDb(state) = view db.mode else {
+        fail("store: a disk store is required")
+    }
+    journal_high_water_of(state, db.limits.frame)
+}
+
 // C-5, TEND-5 and TEND-9. Due is a level.
-fn cut_due(db: Db) -> bool {
-    if let Some(_) = db.tend.flight {
+fn cut_due_of(db: Db, state: DiskState, queue: journal.QueueAccounting) -> bool {
+    if has_tend_flight(db) {
         return false
     }
-    if let Some(_) = db.tend.pin_request {
+    if has_tend_pin_request(db) || pin_releases_due(db) {
         return true
     }
-    if pin_releases_due(db) {
-        return true
-    }
-    if !is_disk(db) {
-        return false
-    }
-    let state = disk_state(db)
-    let queue = queue_accounting(state)
-    let is_dir = match state.backend {
+    let is_dir = match view state.backend {
         DirJournal(_) => true,
         ObjectJournal(_) => false,
     }
@@ -40,17 +60,40 @@ fn cut_due(db: Db) -> bool {
                 )
                     >= OPEN_SEGMENTS
         )
-        || object_cut_due(db)
-        || dirty_images_full(db)
+        || object_cut_due_of(state)
+        || dirty_images_full_of(state)
+}
+
+fn cut_due(db: Db) -> bool {
+    if has_tend_flight(db) {
+        return false
+    }
+    if has_tend_pin_request(db) || pin_releases_due(db) {
+        return true
+    }
+    let DiskDb(state) = view db.mode else {
+        return false
+    }
+    let queue = queue_accounting(state)
+    cut_due_of(db, state, queue)
 }
 
 // §13.8 "The dirty bound": the bytes counted since the last cut attempt have
 // reached `dirty_bytes`. An open with no Tiered plan has a zero setting.
-fn dirty_images_full(db: Db) -> bool {
-    let state = disk_state(db)
+fn dirty_images_full_of(state: DiskState) -> bool {
     let limit = state.options.dirty_bytes
+    if limit == 0 {
+        return false
+    }
     let dirty = pager.dirty_cut(state.tiered)
-    limit != 0 && dirty.images != 0 && pager.tiered_dirty_bytes(dirty, dirty.images) >= limit
+    dirty.images != 0 && pager.tiered_dirty_bytes(dirty, dirty.images) >= limit
+}
+
+fn dirty_images_full(db: Db) -> bool {
+    let DiskDb(state) = view db.mode else {
+        fail("store: a disk store is required")
+    }
+    dirty_images_full_of(state)
 }
 
 // The count only overstates, so a full one is checked against the holders'
@@ -79,9 +122,14 @@ fn recount_dirty_images(mut db: Db) -> Result[(), Error] {
             Ok(total)
         },
     )?
-    let state = disk_state(db)
-    let limit = state.options.dirty_bytes
-    if pager.tiered_dirty_bytes(pager.dirty_cut(state.tiered), images) < limit / 2 {
+    let restart = {
+        let DiskDb(state) = view db.mode else {
+            fail("store: a disk store is required")
+        }
+        let limit = state.options.dirty_bytes
+        pager.tiered_dirty_bytes(pager.dirty_cut(state.tiered), images) < limit / 2
+    }
+    if restart {
         edit_disk(
             mut db.mode,
             scoped fn(mut state: DiskState) {
@@ -92,34 +140,45 @@ fn recount_dirty_images(mut db: Db) -> Result[(), Error] {
     Ok(())
 }
 
+fn cut_owed_of(db: Db, state: DiskState, queue: journal.QueueAccounting) -> bool {
+    has_tend_flight(db) || cut_due_of(db, state, queue)
+}
+
 fn cut_owed(db: Db) -> bool {
-    match db.tend.flight {
-        Some(_) => true,
-        None => cut_due(db),
-    }
+    has_tend_flight(db) || cut_due(db)
 }
 
 // A commit runs the owed cut itself once the journal, with `staged` bytes not
 // yet handed over, is at H_w or the dirty Tiered bytes are at their setting.
 fn cut_forced(db: Db, staged: u64) -> bool {
-    let uncovered = int.saturating_add(queue_accounting(disk_state(db)).uncovered, staged)
-    (uncovered >= journal_high_water(db) || dirty_images_full(db)) && cut_owed(db)
+    let DiskDb(state) = view db.mode else {
+        fail("store: a disk store is required")
+    }
+    let queue = queue_accounting(state)
+    let uncovered = int.saturating_add(queue.uncovered, staged)
+    (uncovered >= journal_high_water_of(state, db.limits.frame) || dirty_images_full_of(state))
+        && cut_owed_of(db, state, queue)
 }
 
 // Only tend may start early. An uncovered prefix from a refused pin must
 // wait for a full checkpoint interval before another automatic attempt.
-fn tend_cut_ready(db: Db) -> bool {
-    if cut_owed(db) {
+fn tend_cut_ready_of(db: Db, state: DiskState, queue: journal.QueueAccounting) -> bool {
+    if cut_owed_of(db, state, queue) {
         return true
     }
-    if !directory_journal(db) || db.accounting.tiered != 0 {
+    let is_dir = match view state.backend {
+        DirJournal(_) => true,
+        ObjectJournal(_) => false,
+    }
+    if !is_dir || db.accounting.tiered != 0 {
         return false
     }
-    let queue = queue_accounting(disk_state(db))
-    if queue.since_cut == queue.uncovered && queue.since_cut > spread_start(db) && spread_cut(db) {
+    if queue.since_cut == queue.uncovered
+        && queue.since_cut > spread_start_of(state)
+        && spread_cut_of(db, state) {
         return true
     }
-    let high = journal_high_water(db)
+    let high = journal_high_water_of(state, db.limits.frame)
     // A single draft and placement with two emits takes 20 turns including Pin.
     // Leave one more gap for a turn that crosses the threshold, including any
     // unnoted growth since the last tend entry so a sudden burst widens the lead
@@ -132,8 +191,15 @@ fn tend_cut_ready(db: Db) -> bool {
     queue.since_cut == queue.uncovered && queue.since_cut > high - lead
 }
 
-fn atomic_cut(db: Db) -> bool {
-    let disk = disk_state(db)
+fn tend_cut_ready(db: Db) -> bool {
+    let DiskDb(state) = view db.mode else {
+        return cut_owed(db)
+    }
+    let queue = queue_accounting(state)
+    tend_cut_ready_of(db, state, queue)
+}
+
+fn atomic_cut_of(db: Db, disk: DiskState) -> bool {
     if db.accounting.tiered != 0
         || std.omap.len(manifest.direct_packs(disk.packs).stamps.values) != 0 {
         return true
@@ -161,57 +227,114 @@ fn atomic_cut(db: Db) -> bool {
     false
 }
 
-fn spread_cut(db: Db) -> bool {
-    directory_journal(db) && (option.is_some(db.tend.flight) || !atomic_cut(db))
+fn atomic_cut(db: Db) -> bool {
+    let DiskDb(disk) = view db.mode else {
+        fail("store: a disk store is required")
+    }
+    atomic_cut_of(db, disk)
 }
 
-fn cut_finish(db: Db) -> u64 {
-    let high = journal_high_water(db)
-    let mark = disk_state(db).options.checkpoint_bytes
+fn spread_cut_of(db: Db, state: DiskState) -> bool {
+    let is_dir = match view state.backend {
+        DirJournal(_) => true,
+        ObjectJournal(_) => false,
+    }
+    is_dir && (has_tend_flight(db) || !atomic_cut_of(db, state))
+}
+
+fn spread_cut(db: Db) -> bool {
+    let DiskDb(state) = view db.mode else {
+        return false
+    }
+    spread_cut_of(db, state)
+}
+
+fn cut_finish_of(state: DiskState, frame_limit: u64) -> u64 {
+    let high = journal_high_water_of(state, frame_limit)
+    let mark = state.options.checkpoint_bytes
     high - int.saturating_sub(high, mark) / 4
 }
 
-fn spread_start(db: Db) -> u64 {
-    let mark = disk_state(db).options.checkpoint_bytes
-    if has_lazy_checkpoint(db) && checkpoint_frame_count(db, true) >= 131072 {
+fn cut_finish(db: Db) -> u64 {
+    let DiskDb(state) = view db.mode else {
+        fail("store: a disk store is required")
+    }
+    cut_finish_of(state, db.limits.frame)
+}
+
+fn spread_start_of(state: DiskState) -> u64 {
+    let mark = state.options.checkpoint_bytes
+    let lazy = match view state.lazy {
+        Some(_) => true,
+        None => false,
+    }
+    if lazy && checkpoint_frame_count_of(state, true) >= 131072 {
         return mark / 4
     }
     mark
 }
 
-fn spread_due(db: Db) -> bool {
-    let queue = queue_accounting(disk_state(db))
-    if let Some(held) = view db.tend.flight {
-        return directory_journal(db)
-            && (held.commit_pin || queue.uncovered > disk_state(db).options.checkpoint_bytes)
+fn spread_start(db: Db) -> u64 {
+    let DiskDb(state) = view db.mode else {
+        fail("store: a disk store is required")
     }
-    let mark = disk_state(db).options.checkpoint_bytes
+    spread_start_of(state)
+}
+
+fn spread_due_of(db: Db, state: DiskState, queue: journal.QueueAccounting) -> bool {
+    let is_dir = match view state.backend {
+        DirJournal(_) => true,
+        ObjectJournal(_) => false,
+    }
+    if !is_dir {
+        return false
+    }
+    let mark = state.options.checkpoint_bytes
+    if let Some(held) = view db.tend.flight {
+        return held.commit_pin || queue.uncovered > mark
+    }
     (
         queue.since_cut > mark
-            || (queue.since_cut == queue.uncovered && queue.since_cut > spread_start(db))
+            || (queue.since_cut == queue.uncovered && queue.since_cut > spread_start_of(state))
     )
-        && spread_cut(db)
+        && !atomic_cut_of(db, state)
+}
+
+fn spread_due(db: Db) -> bool {
+    let DiskDb(state) = view db.mode else {
+        return false
+    }
+    let queue = queue_accounting(state)
+    spread_due_of(db, state, queue)
+}
+
+fn relief_due_of(db: Db, state: DiskState, queue: journal.QueueAccounting) -> bool {
+    let high = journal_high_water_of(state, db.limits.frame)
+    spread_due_of(db, state, queue)
+        || (queue.uncovered > high - high / 4 && tend_cut_ready_of(db, state, queue))
 }
 
 fn relief_due(db: Db) -> bool {
-    if !is_disk(db) {
+    let DiskDb(state) = view db.mode else {
         return false
     }
-    let high = journal_high_water(db)
-    spread_due(db)
-        || (queue_accounting(disk_state(db)).uncovered > high - high / 4 && tend_cut_ready(db))
+    let queue = queue_accounting(state)
+    relief_due_of(db, state, queue)
 }
 
 fn note_relief_progress(mut db: Db) {
-    if is_disk(db) {
-        let uncovered = queue_accounting(disk_state(db)).uncovered
-        db.tend.relief_mark = uncovered
-        db.tend.relief_seen = uncovered
+    let uncovered: Option[u64] = match view db.mode {
+        DiskDb(state) => Some(queue_accounting(state).uncovered),
+        _ => None,
+    }
+    if let Some(u) = uncovered {
+        db.tend.relief_mark = u
+        db.tend.relief_seen = u
     }
 }
 
-fn checkpoint_frame_count(db: Db, loading: bool) -> u64 {
-    let known = manifest.pack_locations(disk_state(db).packs)
+fn checkpoint_frame_count_of(state: DiskState, loading: bool) -> u64 {
+    let known = manifest.pack_locations(state.packs)
     let mut frames = std.omap.len(known.frames.values)
     if loading {
         let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
@@ -222,20 +345,34 @@ fn checkpoint_frame_count(db: Db, loading: bool) -> u64 {
     frames
 }
 
-fn initial_cut_steps(db: Db, loading: bool, frames: u64) -> u64 {
+fn checkpoint_frame_count(db: Db, loading: bool) -> u64 {
+    let DiskDb(state) = view db.mode else {
+        fail("store: a disk store is required")
+    }
+    checkpoint_frame_count_of(state, loading)
+}
+
+fn initial_cut_steps_of(
+    db: Db,
+    state: DiskState,
+    uncovered: u64,
+    loading: bool,
+    frames: u64,
+) -> u64 {
     let estimate = if db.tend.prior_steps == 0 {
-        20 + order.min(queue_accounting(disk_state(db)).uncovered / 13000, frames / 16 + 4)
+        20 + order.min(uncovered / 13000, frames / 16 + 4)
     } else {
-        order.max(
-            db.tend.prior_steps,
-            order.min(queue_accounting(disk_state(db)).uncovered / 10000, frames / 16 + 4),
-        )
+        order.max(db.tend.prior_steps, order.min(uncovered / 10000, frames / 16 + 4))
     }
     if loading {
+        let lazy = match view state.lazy {
+            Some(_) => true,
+            None => false,
+        }
         estimate
             + 2
             + frames / 550
-            + if has_lazy_checkpoint(db) {
+            + if lazy {
                 frames / 160
             } else {
                 0
@@ -243,6 +380,13 @@ fn initial_cut_steps(db: Db, loading: bool, frames: u64) -> u64 {
     } else {
         estimate
     }
+}
+
+fn initial_cut_steps(db: Db, loading: bool, frames: u64) -> u64 {
+    let DiskDb(state) = view db.mode else {
+        fail("store: a disk store is required")
+    }
+    initial_cut_steps_of(db, state, queue_accounting(state).uncovered, loading, frames)
 }
 
 fn minimum_cut_steps(work: CutWork) -> u64 {
@@ -276,7 +420,7 @@ pub fn relief_owed(db: Db) -> bool {
 /// starting a cut (`Pin`, or a one-quantum cut) drains the journal; stages of a
 /// cut already in flight read the pinned image only.
 pub fn relief_needs_gate(db: Db) -> bool {
-    option.is_none(db.tend.flight)
+    !has_tend_flight(db)
 }
 
 fn spread_share(remaining: u64, growth: u64, room: u64) -> u64 {
@@ -287,10 +431,14 @@ fn spread_share(remaining: u64, growth: u64, room: u64) -> u64 {
 }
 
 pub fn relief_quanta(mut db: Db) -> u64 {
-    if !is_disk(db) {
+    let Some(uncovered) = (
+        match view db.mode {
+            DiskDb(state) => Some(queue_accounting(state).uncovered),
+            _ => None,
+        }
+    ) else {
         return 0
     }
-    let uncovered = queue_accounting(disk_state(db)).uncovered
     if uncovered < db.tend.relief_mark {
         db.tend.relief_mark = uncovered
     }
@@ -299,14 +447,18 @@ pub fn relief_quanta(mut db: Db) -> u64 {
     }
     let turn_gap = int.saturating_sub(uncovered, db.tend.relief_seen)
     db.tend.relief_seen = uncovered
-    if !relief_due(db) {
+    let DiskDb(state) = view db.mode else {
         return 0
     }
-    if spread_due(db) {
+    let queue = queue_accounting(state)
+    if !relief_due_of(db, state, queue) {
+        return 0
+    }
+    if spread_due_of(db, state, queue) {
         let Some(flight) = view db.tend.flight else {
             return 1
         }
-        let finish = cut_finish(db)
+        let finish = cut_finish_of(state, db.limits.frame)
         if uncovered >= finish {
             return flight.remaining
         }
@@ -317,12 +469,22 @@ pub fn relief_quanta(mut db: Db) -> u64 {
     // checkpoint_bytes and cut_finish leaves no margin below H_w): pace
     // remaining cut quanta with 3x headroom below H_w and scale immediately on
     // a sudden burst at Pin so the next burst commit does not cross H_w.
-    let room = int.saturating_sub(journal_high_water(db), uncovered)
+    let room = int.saturating_sub(journal_high_water_of(state, db.limits.frame), uncovered)
+    let is_dir = match view state.backend {
+        DirJournal(_) => true,
+        ObjectJournal(_) => false,
+    }
     let remaining = match view db.tend.flight {
         Some(flight) => flight.remaining,
-        None => if directory_journal(db) && !atomic_cut(db) {
-            let loading = option.is_some(manifest.pack_locations(disk_state(db).packs).pending)
-            initial_cut_steps(db, loading, checkpoint_frame_count(db, loading))
+        None => if is_dir && !atomic_cut_of(db, state) {
+            let loading = option.is_some(manifest.pack_locations(state.packs).pending)
+            initial_cut_steps_of(
+                db,
+                state,
+                uncovered,
+                loading,
+                checkpoint_frame_count_of(state, loading),
+            )
         } else {
             1
         },
@@ -331,7 +493,7 @@ pub fn relief_quanta(mut db: Db) -> u64 {
         return remaining
     }
     let pace = int.saturating_mul(remaining, 3)
-    if option.is_none(db.tend.flight) {
+    if !has_tend_flight(db) {
         let earned = int.saturating_mul(turn_gap, pace) / room
         return order.max(1, earned)
     }
@@ -351,7 +513,10 @@ fn handoff_relieved(
     take frame: Option[format.DraftFrame],
     take room: Option[object_writer.EntryRoom],
 ) -> Result[(), Error] waits {
-    let handed = option.is_some(frame)
+    let handed = match view frame {
+        Some(_) => true,
+        None => false,
+    }
     handoff(mut db, take frame, take room)?
     if handed {
         relieve_journal(mut db)?
@@ -373,19 +538,47 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
         }
         db.tend.backpressure_removals = removals_owed(db) != 0
     }
-    release_quantum(mut db, db.limits.frame)
+    if has_tend_releasing(db) {
+        release_quantum(mut db, db.limits.frame)
+    }
     recount_dirty_images(mut db)?
-    let forced = cut_forced(db, 0)
-    if forced && queue_accounting(disk_state(db)).since_cut >= journal_high_water(db) {
-        if let Some(held) = view db.tend.flight {
-            if held.commit_pin && !cut_emitted(held.work) {
-                if let NoHolderChange = held.delta {
-                    db.tend.flight = None
-                }
+    let (forced, drop_pin, spread, uncovered_now, finish_mark) = {
+        let DiskDb(state) = view db.mode else {
+            fail("store: a disk store is required")
+        }
+        let queue = queue_accounting(state)
+        let high = journal_high_water_of(state, db.limits.frame)
+        let forced = (queue.uncovered >= high || dirty_images_full_of(state))
+            && cut_owed_of(db, state, queue)
+        let drop_pin = forced
+            && queue.since_cut >= high
+            && match view db.tend.flight {
+                Some(held) => held.commit_pin
+                    && !cut_emitted(held.work)
+                    && match view held.delta {
+                        NoHolderChange => true,
+                        _ => false,
+                    },
+                None => false,
             }
+        if drop_pin {
+            (forced, true, false, queue.uncovered, cut_finish_of(state, db.limits.frame))
+        } else {
+            (
+                forced,
+                false,
+                spread_due_of(db, state, queue),
+                queue.uncovered,
+                cut_finish_of(state, db.limits.frame),
+            )
         }
     }
-    let spread = spread_due(db)
+    let spread = if drop_pin {
+        db.tend.flight = None
+        spread_due(db)
+    } else {
+        spread
+    }
     if !forced && !spread {
         return Ok(())
     }
@@ -394,20 +587,24 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
     } else {
         0
     }
-    let uncovered_now = queue_accounting(disk_state(db)).uncovered
-    let finish = spread && uncovered_now >= cut_finish(db)
-    if !forced && !finish && cut_finish(db) - uncovered_now > 262144 {
-        if let Some(held) = view db.tend.flight {
-            if let WorkHydrate(..) | WorkLoad(..) = held.work {
-                let now = host.mono_ns(db.clock)
-                let gap = int.saturating_sub(now, db.tend.relief_return)
-                db.tend.relief_return = now
-                let credit = int.saturating_sub(uncovered_now, db.tend.relief_mark)
-                if gap < 650000 && credit < 81920 {
-                    return Ok(())
-                }
-                owed = order.min(owed, 2)
+    let finish = spread && uncovered_now >= finish_mark
+    if !forced && !finish && finish_mark - uncovered_now > 262144 {
+        let hydrate_or_load = match view db.tend.flight {
+            Some(held) => match view held.work {
+                WorkHydrate(..) | WorkLoad(..) => true,
+                _ => false,
+            },
+            None => false,
+        }
+        if hydrate_or_load {
+            let now = host.mono_ns(db.clock)
+            let gap = int.saturating_sub(now, db.tend.relief_return)
+            db.tend.relief_return = now
+            let credit = int.saturating_sub(uncovered_now, db.tend.relief_mark)
+            if gap < 650000 && credit < 81920 {
+                return Ok(())
             }
+            owed = order.min(owed, 2)
         }
     }
     if !forced && !finish && owed == 0 {
@@ -415,11 +612,15 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
         return Ok(())
     }
     if !forced && !finish {
-        if let Some(flight) = view db.tend.flight {
+        let remaining: Option[u64] = match view db.tend.flight {
+            Some(flight) => Some(flight.remaining),
+            None => None,
+        }
+        if let Some(rem) = remaining {
             let mark = db.tend.relief_mark
-            let room = cut_finish(db) - mark
+            let room = finish_mark - mark
             let used = int.saturating_mul(owed, room)
-            db.tend.relief_mark = mark + 1 + (used - 1) / flight.remaining
+            db.tend.relief_mark = mark + 1 + (used - 1) / rem
         }
     }
     // The cut runs inline on the commit path: one Cut span per relief, keyed by
@@ -429,7 +630,7 @@ fn relieve_journal(mut db: Db) -> Result[(), Error] waits {
     let mut uncovered = prof.word(0u64)
     if prof.enabled() {
         batch = db.writer_scratch.serial
-        uncovered = prof.word(queue_accounting(disk_state(db)).uncovered)
+        uncovered = prof.word(uncovered_now)
         waiting = prof.word(prof.value(db.writer_scratch.linked_serial) + 1u64)
         prof.mark(
             prof.STAGE_CUT,
@@ -592,10 +793,17 @@ fn relieve_cut(mut db: Db, mut quanta: u64, owed: u64, finish: bool) -> Result[(
 // The journal bytes since the previous tend call feed the cut's lead. A second
 // call with no commit between adds a zero gap, so it changes nothing.
 fn note_tend_gap(mut db: Db) -> u64 {
-    if !directory_journal(db) {
+    let Some(since) = (
+        match view db.mode {
+            DiskDb(state) => match view state.backend {
+                DirJournal(directory) => Some(journal.dir_accounting(directory).since_cut),
+                ObjectJournal(_) => None,
+            },
+            _ => None,
+        }
+    ) else {
         return 0
     }
-    let since = queue_accounting(disk_state(db)).since_cut
     let gap = int.saturating_sub(since, db.tend.last_tend_bytes)
     db.tend.largest_gap = order.max(db.tend.largest_gap, gap)
     db.tend.last_tend_bytes = since
@@ -617,7 +825,7 @@ pub fn tend_owed(mut db: Db) -> bool {
 pub fn tend_needs_gate(mut db: Db) -> bool {
     let _ = note_tend_gap(mut db)
     match tend_class(db) {
-        Some(TendCut) => option.is_none(db.tend.flight),
+        Some(TendCut) => !has_tend_flight(db),
         Some(TendRemoval) => false,
         Some(TendProjector) => true,
         None => follower_watched(db),

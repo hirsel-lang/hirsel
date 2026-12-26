@@ -185,13 +185,20 @@ fn prepare_draft_directory_inner(
             }
         }
     }
-    if let InlineRan(plan) = view draft.pages {
+    let is_inline = match view draft.pages {
+        InlineRan(_) => true,
+        _ => false,
+    }
+    if is_inline {
         (
             types
                 .capacity(pages.edit_inline_collection(
                 mut db.holders,
                 i,
                 scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
+                    let InlineRan(plan) = view draft.pages else {
+                        return Ok(())
+                    }
                     txn.reserve_inline_tree(mut tree, plan.data, mut reserves.data)
                 },
             ))
@@ -207,6 +214,9 @@ fn prepare_draft_directory_inner(
                     mut db.holders,
                     i,
                     scoped fn(mut tree: pages.PageTree) -> Result[(), Capacity] {
+                        let InlineRan(plan) = view draft.pages else {
+                            return Ok(())
+                        }
                         txn.reserve_stream_pages(mut tree, plan.streams, mut reserves.streams)
                     },
                 ))
@@ -222,6 +232,20 @@ fn prepare_run_commit(
     mut draft: RanDraft,
     mut reserves: InlineReserves,
 ) -> Result[CommitAdmission, Error] {
+    let mut publication = NoSnapshot
+    match prepare_run_commit_into(mut db, i, mut draft, mut reserves, mut publication)? {
+        None => Ok(Ready(take publication)),
+        Some(problem) => Ok(OverLimit(problem)),
+    }
+}
+
+fn prepare_run_commit_into(
+    mut db: Db,
+    i: u64,
+    mut draft: RanDraft,
+    mut reserves: InlineReserves,
+    mut publication: CommitPublication,
+) -> Result[Option[StoreCapacity], Error] {
     let commit_version = draft.info.id.version
     let row_count = pages.data_row_count(draft.edits) + pages.data_row_count(draft.replies)
     let live_bytes = draft.live
@@ -236,11 +260,11 @@ fn prepare_run_commit(
             prof.REASON_NONE,
         )
     }
-    let admitted = prepare_run_commit_inner(mut db, i, mut draft, mut reserves)
+    let admitted = prepare_run_commit_inner(mut db, i, mut draft, mut reserves, mut publication)
     if prof.enabled() {
         let reason = match view admitted {
-            Ok(Ready(_)) => prof.REASON_COMMIT,
-            Ok(OverLimit(_)) => prof.REASON_REFUSED,
+            Ok(None) => prof.REASON_COMMIT,
+            Ok(Some(_)) => prof.REASON_REFUSED,
             Error(_) => prof.REASON_ABANDONED,
         }
         prof.mark(
@@ -261,33 +285,34 @@ fn prepare_run_commit_inner(
     i: u64,
     mut draft: RanDraft,
     mut reserves: InlineReserves,
-) -> Result[CommitAdmission, Error] {
+    mut publication: CommitPublication,
+) -> Result[Option[StoreCapacity], Error] {
     if over_bound(db, draft) {
         let needed = draft.live
         let available = txn.available_resident(
             db.accounting,
             txn.draft_credit(db.call_streams.keyed_credit, draft.keyed),
         )
-        return Ok(OverLimit(Resident(Capacity(requested: needed, available: available))))
+        return Ok(Some(Resident(Capacity(requested: needed, available: available))))
     }
     let branch_id = pages.holder_heads(db.holders)[i].id
     let batch_follow = turn_batch_active(db) && i == 0u64
     if !batch_follow && option.is_some(branch_follower_slot(db.followers, branch_id)) {
         match candidate_for_admission(mut db, i, mut draft) {
             Ok(()) => (),
-            Error(Full(problem)) => return Ok(OverLimit(problem)),
+            Error(Full(problem)) => return Ok(Some(problem)),
             Error(take problem) => return Error(take problem),
         }
     }
     match prepare_draft_directory(mut db, i, mut draft, mut reserves) {
         Ok(()) => (),
-        Error(Full(problem)) => return Ok(OverLimit(problem)),
+        Error(Full(problem)) => return Ok(Some(problem)),
         Error(take problem) => return Error(take problem),
     }
     if i == 0u64 && pages.data_row_count(draft.replies) != 0u64 {
         match prepare_stream_cache_commit(mut db, mut draft) {
             Ok(()) => (),
-            Error(Full(problem)) => return Ok(OverLimit(problem)),
+            Error(Full(problem)) => return Ok(Some(problem)),
             Error(take problem) => return Error(take problem),
         }
         if let BatchActive(mut active) = db.turn_batch {
@@ -298,7 +323,7 @@ fn prepare_run_commit_inner(
                     mut active.streams,
                     pages.data_row_count(draft.replies),
                 ) {
-                    return Ok(OverLimit(Allocation(problem)))
+                    return Ok(Some(Allocation(problem)))
                 }
             }
         }
@@ -337,7 +362,7 @@ fn prepare_run_commit_inner(
             Ok(n) => {
                 draft.tiered = Some(n)
             },
-            Error(Full(problem)) => return Ok(OverLimit(problem)),
+            Error(Full(problem)) => return Ok(Some(problem)),
             Error(take problem) => return Error(take problem),
         }
     }
@@ -353,16 +378,16 @@ fn prepare_run_commit_inner(
         )
         match reserved {
             Ok(()) => (),
-            Error(Full(problem)) => return Ok(OverLimit(problem)),
+            Error(Full(problem)) => return Ok(Some(problem)),
             Error(take problem) => return Error(take problem),
         }
     }
     if batch_follow
         || directory_journal(db)
         || option.is_none(branch_follower_slot(db.followers, branch_id)) {
-        return Ok(Ready(NoSnapshot))
+        return Ok(None)
     }
-    draft_publication(mut db, i, draft, false)
+    draft_publication_into(mut db, i, draft, false, mut publication)
 }
 
 // §13.8's charge for the commit's replaced and dropped rows, checked and
@@ -371,10 +396,17 @@ fn reserve_tiered_freed(mut db: Db, ran: RanDraft) -> Option[StoreCapacity] {
     let Some(freed) = view ran.freed else {
         return None
     }
-    if !is_disk(db) || (list.len(freed.replaced) == 0 && list.len(freed.dropped) == 0) {
+    if list.len(freed.replaced) == 0 && list.len(freed.dropped) == 0 {
         return None
     }
-    let limit = disk_state(db).options.dirty_bytes
+    let Some(limit) = (
+        match view db.mode {
+            DiskDb(state) => Some(state.options.dirty_bytes),
+            _ => None,
+        }
+    ) else {
+        return None
+    }
     let reserved = edit_disk(
         mut db.mode,
         scoped fn(mut state: DiskState) -> Result[(), Error] {
@@ -416,12 +448,16 @@ fn commit_prepared_draft(
     mut db: Db,
     i: u64,
     mut ran: RanDraft,
-    take publication: CommitPublication,
+    mut publication: CommitPublication,
     mut reserves: InlineReserves,
 ) -> (Ticket, CallInfo, List[Read], Option[format.DraftFrame]) {
     db.call_streams.keyed_credit = txn.draft_credit(db.call_streams.keyed_credit, ran.keyed)
     let had_stream_ops = i == 0u64 && pages.data_row_count(ran.replies) != 0u64
-    let had_general_stream_ops = had_stream_ops && option.is_none(ran.window_commit)
+    let had_general_stream_ops = had_stream_ops
+        && match view ran.window_commit {
+            None => true,
+            Some(_) => false,
+        }
     if had_stream_ops {
         let wc = replace(mut ran.window_commit, None)
         apply_stream_cache_commit(mut db, take wc, ran.replies, mut ran.stream_callers)
@@ -429,26 +465,27 @@ fn commit_prepared_draft(
     let deferred = txn.streams_deferred(ran.pages)
     let is_lazy = has_lazy_checkpoint(db)
     let in_place = inline_dirty_bytes(ran, reserves)
-    let mut old_lazy_root: Option[(u64, Arc[page_layout.Page])] = match view ran.pages {
-        InlineRan(plan) => {
-            let saved = pages.edit_inline_collection(
-                mut db.holders,
-                i,
-                scoped fn(mut tree: pages.PageTree) -> Option[(u64, Arc[page_layout.Page])] {
-                    let prev = if is_lazy && option.is_some(tree.checkpoint) {
-                        let unique = option
-                            .is_some(arc.with_unique(
-                            mut tree.root,
-                            fn(mut _page: page_layout.Page) {},
-                        ))
-                        if !unique {
-                            Some((pages.tree_stamp(tree), arc.share(tree.root)))
-                        } else {
-                            None
-                        }
+    let is_inline = match view ran.pages {
+        InlineRan(_) => true,
+        _ => false,
+    }
+    let mut old_lazy_root: Option[(u64, Arc[page_layout.Page])] = if is_inline {
+        let saved = pages.edit_inline_collection(
+            mut db.holders,
+            i,
+            scoped fn(mut tree: pages.PageTree) -> Option[(u64, Arc[page_layout.Page])] {
+                let prev = if is_lazy && option.is_some(tree.checkpoint) {
+                    let unique = option
+                        .is_some(arc.with_unique(mut tree.root, fn(mut _page: page_layout.Page) {}))
+                    if !unique {
+                        Some((pages.tree_stamp(tree), arc.share(tree.root)))
                     } else {
                         None
                     }
+                } else {
+                    None
+                }
+                if let InlineRan(plan) = view ran.pages {
                     txn.install_inline_tree(
                         mut tree,
                         plan.data,
@@ -456,38 +493,36 @@ fn commit_prepared_draft(
                         ran.edits,
                         ran.order,
                     )
-                    take prev
-                },
-            )
-            if !deferred && pages.data_row_count(ran.replies) != 0 {
-                pages.edit_head_streams(
-                    mut db.holders,
-                    i,
-                    scoped fn(mut tree: pages.PageTree) {
+                }
+                take prev
+            },
+        )
+        if !deferred && pages.data_row_count(ran.replies) != 0 {
+            pages.edit_head_streams(
+                mut db.holders,
+                i,
+                scoped fn(mut tree: pages.PageTree) {
+                    if let InlineRan(plan) = view ran.pages {
                         txn.install_stream_pages(
                             mut tree,
                             plan.streams,
                             mut reserves.streams,
                             ran.replies,
                         )
-                    },
-                )
-            }
-            take saved
-        },
-        _ => if is_lazy {
-            let head = pages.holder_heads(db.holders)[i]
-            if option.is_some(head.roots.collections.checkpoint) {
-                Some((
-                    pages.tree_stamp(head.roots.collections),
-                    arc.share(head.roots.collections.root),
-                ))
-            } else {
-                None
-            }
+                    }
+                },
+            )
+        }
+        take saved
+    } else if is_lazy {
+        let head = pages.holder_heads(db.holders)[i]
+        if option.is_some(head.roots.collections.checkpoint) {
+            Some((pages.tree_stamp(head.roots.collections), arc.share(head.roots.collections.root)))
         } else {
             None
-        },
+        }
+    } else {
+        None
     }
     let branch_id = pages.holder_heads(db.holders)[i].id
     let frame = replace(mut ran.frame, None)
@@ -497,22 +532,24 @@ fn commit_prepared_draft(
                 pager.admit_dirty(mut state.tiered, branch_id, box.unbox(take written_box))
             }
             pager.admit_dirty_images(mut state.tiered, in_place)
-            let size = match frame {
+            let size = match view frame {
                 Some(raw) => format.frame_length(raw),
-                None => 0u64
+                None => 0u64,
             }
             advance_frame_offset(mut state, size)
             db.frame_seq += 1
         },
         _ => (),
     }
-    if let MaterializedRan(take candidate_box) = replace(mut ran.pages, NoRanPages) {
-        let txn.MaterializedRanPages(roots: take candidate, ..) = box.unbox(take candidate_box)
-        let bank = match replace(mut ran.directory, KeepDirectory) {
-            ReplaceDirectory(take built) => Some(take built),
-            _ => None,
+    if !is_inline {
+        if let MaterializedRan(take candidate_box) = replace(mut ran.pages, NoRanPages) {
+            let txn.MaterializedRanPages(roots: take candidate, ..) = box.unbox(take candidate_box)
+            let bank = match replace(mut ran.directory, KeepDirectory) {
+                ReplaceDirectory(take built) => Some(take built),
+                _ => None,
+            }
+            pages.commit_roots(mut db.holders, i, take candidate, take bank)
         }
-        pages.commit_roots(mut db.holders, i, take candidate, take bank)
     }
     if let Some((old_stamp, take prev_root)) = take old_lazy_root {
         let mut old_root = take prev_root
@@ -556,7 +593,13 @@ fn commit_prepared_draft(
         db.accounting.settled = db.accounting.changes
     }
     if i != 0u64 || !defer_turn_follower(mut db) {
-        record_commit_follower(mut db, take publication)
+        let has_publication = match view publication {
+            NoSnapshot => false,
+            _ => true,
+        }
+        if has_publication {
+            record_commit_follower(mut db, replace(mut publication, NoSnapshot))
+        }
     }
     let sent_sequence = if !is_disk(db) {
         db.accounting.changes
@@ -600,12 +643,13 @@ fn commit_prepared[R, A](
     take publication: CommitPublication,
     mut reserves: InlineReserves,
 ) -> (Outcome[R, A], Option[format.DraftFrame]) {
+    let mut held_pub = take publication
     let (
         commit_ticket,
         ci,
         take seen,
         take frame,
-    ) = commit_prepared_draft(mut db, i, mut draft, take publication, mut reserves)
+    ) = commit_prepared_draft(mut db, i, mut draft, mut held_pub, mut reserves)
     (committed_outcome(take value, commit_ticket, ci, take seen), take frame)
 }
 
@@ -677,38 +721,40 @@ fn settle_draft(
     i: u64,
     mut ran: RanDraft,
     mut reserves: InlineReserves,
-) -> Result[CommitAdmission, Error] waits {
-    let staged_bytes: u64 = if let Some(staging) = dir_batch_staging(db) {
-        int.widen(staging.staged_bytes)
-    } else {
-        0u64
-    }
+    mut publication: CommitPublication,
+) -> Result[Option[StoreCapacity], Error] waits {
+    let staged_bytes = dir_batch_staged_bytes(db)
     let mut compressed = false
     let mut needs_room = false
-    if is_disk(db) {
-        if let Some(raw) = view ran.frame {
-            let state = disk_state(db)
-            let queue = queue_accounting(state)
-            let uncovered = queue.uncovered + staged_bytes
-            let inflight = queue.inflight + staged_bytes
-            let limit = txn.available_journal(
-                state.options.journal_limit,
-                txn.draft_credit(db.call_streams.keyed_credit, ran.keyed),
-            )
-            let size = format.frame_length(raw)
-            needs_room = inflight > db.limits.frame - size
-            if needs_room || option.is_some(txn.journal_refusal(uncovered, size, limit)) {
-                compress_draft_frame(mut db, mut ran)
-                compressed = true
-                let Some(framed) = view ran.frame else {
-                    fail("store: compression lost a journal frame")
-                }
-                let actual = format.frame_length(framed)
-                if let Some(overflow) = txn.journal_refusal(uncovered, actual, limit) {
-                    return Ok(OverLimit(Journal(overflow)))
-                }
-                needs_room = inflight > db.limits.frame - actual
+    let check_info: Option[(u64, u64, u64, u64)] = match view ran.frame {
+        Some(raw) => match view db.mode {
+            DiskDb(state) => {
+                let queue = queue_accounting(state)
+                let uncovered = queue.uncovered + staged_bytes
+                let inflight = queue.inflight + staged_bytes
+                let limit = txn.available_journal(
+                    state.options.journal_limit,
+                    txn.draft_credit(db.call_streams.keyed_credit, ran.keyed),
+                )
+                Some((uncovered, inflight, limit, format.frame_length(raw)))
+            },
+            _ => None,
+        },
+        None => None,
+    }
+    if let Some((uncovered, inflight, limit, size)) = check_info {
+        needs_room = inflight > db.limits.frame - size
+        if needs_room || option.is_some(txn.journal_refusal(uncovered, size, limit)) {
+            compress_draft_frame(mut db, mut ran)
+            compressed = true
+            let Some(framed) = view ran.frame else {
+                fail("store: compression lost a journal frame")
             }
+            let actual = format.frame_length(framed)
+            if let Some(overflow) = txn.journal_refusal(uncovered, actual, limit) {
+                return Ok(Some(Journal(overflow)))
+            }
+            needs_room = inflight > db.limits.frame - actual
         }
     }
     if let BatchActive(active) = view db.turn_batch {
@@ -739,26 +785,24 @@ fn settle_draft(
             flush_turn_batch_inner(mut db, keep_draft, false)?
             match resolve_deferred_streams(mut db, mut ran) {
                 Ok(()) => (),
-                Error(Full(problem)) => return Ok(OverLimit(problem)),
+                Error(Full(problem)) => return Ok(Some(problem)),
                 Error(take problem) => return Error(take problem),
             }
         }
     }
     if !over_bound(db, ran) || !retaining(db) {
-        if !turn_batch_active(db) {
+        if !turn_batch_active(db) && needs_room {
             wait_for_frame_room(mut db, ran.frame)?
         }
-        let checked = prepare_run_commit(mut db, i, mut ran, mut reserves)?
-        if let Ready(_) = checked {
-            if is_disk(db) && !compressed {
-                compress_draft_frame(mut db, mut ran)
-            }
+        let checked = prepare_run_commit_into(mut db, i, mut ran, mut reserves, mut publication)?
+        if option.is_none(checked) && is_disk(db) && !compressed {
+            compress_draft_frame(mut db, mut ran)
         }
-        return Ok(take checked)
+        return Ok(checked)
     }
     match candidate_for_admission(mut db, i, mut ran) {
         Ok(()) => (),
-        Error(Full(problem)) => return Ok(OverLimit(problem)),
+        Error(Full(problem)) => return Ok(Some(problem)),
         Error(take problem) => return Error(take problem),
     }
     if has_lazy_checkpoint(db) {
@@ -781,19 +825,21 @@ fn settle_draft(
     }
     let live_bytes = match take counted {
         Ok(live_bytes) => live_bytes,
-        Error(Full(problem)) => return Ok(OverLimit(problem)),
+        Error(Full(problem)) => return Ok(Some(problem)),
         Error(take problem) => return Error(take problem),
     }
     ran.live = live_bytes
     ran.exact = true
-    let checked = prepare_run_commit(mut db, i, mut ran, mut reserves)?
-    if let Ready(_) = checked {
-        wait_for_frame_room(mut db, ran.frame)?
+    let checked = prepare_run_commit_into(mut db, i, mut ran, mut reserves, mut publication)?
+    if option.is_none(checked) {
+        if needs_room {
+            wait_for_frame_room(mut db, ran.frame)?
+        }
         if is_disk(db) && !compressed {
             compress_draft_frame(mut db, mut ran)
         }
     }
-    Ok(take checked)
+    Ok(checked)
 }
 
 // I4 by AP15's open walk over the live heads and pins: A is exact and equals it.
@@ -811,40 +857,27 @@ fn settle_and_prepare(
     i: u64,
     mut draft: RanDraft,
     mut reserves: InlineReserves,
-) -> Result[CommitAdmission, Error] waits {
-    let checked = settle_draft(mut db, i, mut draft, mut reserves)?
-    if (turn_batch_active(db) && i == 0u64) || !directory_journal(db) {
-        return Ok(take checked)
+    mut publication: CommitPublication,
+) -> Result[Option[StoreCapacity], Error] waits {
+    let checked = settle_draft(mut db, i, mut draft, mut reserves, mut publication)?
+    if option.is_some(checked) || (turn_batch_active(db) && i == 0u64) || !directory_journal(db) {
+        return Ok(checked)
     }
     // Waiting for frame room can seal a prefix and publish its follower root.
-    if let Ready(_) = checked {
-        if let Some(raw) = draft.frame {
-            let id = pages.holder_heads(db.holders)[i].id
-            if option.is_some(branch_follower_slot(db.followers, id)) {
-                let split = needs_dir_prefix_seal(db, raw)
-                return draft_publication(mut db, i, draft, split)
-            }
+    if let Some(raw) = view draft.frame {
+        let id = pages.holder_heads(db.holders)[i].id
+        if option.is_some(branch_follower_slot(db.followers, id)) {
+            let split = needs_dir_prefix_seal(db, raw)
+            return draft_publication_into(mut db, i, draft, split, mut publication)
         }
     }
-    Ok(take checked)
-}
-
-type PreparedCommit {
-    draft: RanDraft,
-    publication: CommitPublication,
-    reserves: InlineReserves,
-    room: Option[object_writer.EntryRoom]
+    Ok(None)
 }
 
 type CommitAdmit =
-    CommitReady(PreparedCommit)
+    CommitReady(Option[object_writer.EntryRoom])
     | CommitOverLimit(StoreCapacity)
     | CommitBeforeError(Error)
-
-type AdmitStep =
-    AdmitReady(CommitPublication, Option[object_writer.EntryRoom])
-    | AdmitOverLimit(StoreCapacity)
-    | AdmitError(Error)
 
 type CommittedDraft {
     ticket: Ticket,
@@ -866,45 +899,51 @@ fn admit_draft_step(
     i: u64,
     mut draft: RanDraft,
     mut reserves: InlineReserves,
-) -> AdmitStep waits {
-    let publication = match settle_and_prepare(mut db, i, mut draft, mut reserves) {
-        Ok(Ready(take publication)) => take publication,
-        Ok(OverLimit(problem)) => return AdmitOverLimit(problem),
-        Error(take problem) => return AdmitError(take problem),
+    mut publication: CommitPublication,
+) -> CommitAdmit waits {
+    match settle_and_prepare(mut db, i, mut draft, mut reserves, mut publication) {
+        Ok(None) => (),
+        Ok(Some(problem)) => return CommitOverLimit(problem),
+        Error(take problem) => return CommitBeforeError(take problem),
     }
-    let room = match draft.frame {
-        Some(_) if option.is_some(dir_batch_staging(db)) => None,
+    let room = match view draft.frame {
+        Some(_) if dir_batch_staging_active(db) => None,
         Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
             Ok(take entry) => take entry,
-            Error(problem) => return AdmitOverLimit(Allocation(problem)),
+            Error(problem) => return CommitOverLimit(Allocation(problem)),
         },
         None => None,
     }
     if let Some(problem) = reserve_tiered_freed(mut db, draft) {
-        return AdmitOverLimit(problem)
+        return CommitOverLimit(problem)
     }
-    match secure_direct_writes(mut db, draft.edits, draft.pages) {
-        Ok(()) => AdmitReady(take publication, take room),
-        Error(Full(problem)) => AdmitOverLimit(problem),
-        Error(take problem) => AdmitError(take problem),
+    if pages.draft_has_chunks(draft.edits) {
+        match secure_direct_writes(mut db, draft.edits, draft.pages) {
+            Ok(()) => (),
+            Error(Full(problem)) => return CommitOverLimit(problem),
+            Error(take problem) => return CommitBeforeError(take problem),
+        }
     }
+    CommitReady(take room)
 }
 
-fn admit_draft_for_commit(mut db: Db, i: u64, take draft: RanDraft) -> CommitAdmit waits {
-    let mut accepted = take draft
-    let mut reserves = empty_inline_reserves()
-    let failed: CommitAdmit = match admit_draft_step(mut db, i, mut accepted, mut reserves) {
-        AdmitReady(
-            take publication,
-            take room,
-        ) => return CommitReady(PreparedCommit(
-            draft: take accepted,
-            publication: take publication,
-            reserves: take reserves,
-            room: take room,
-        )),
-        AdmitOverLimit(problem) => CommitOverLimit(problem),
-        AdmitError(take problem) => CommitBeforeError(take problem),
+fn admit_draft_for_commit(
+    mut db: Db,
+    i: u64,
+    mut accepted: RanDraft,
+    mut reserves: InlineReserves,
+    mut publication: CommitPublication,
+) -> CommitAdmit waits {
+    let failed: CommitAdmit = match admit_draft_step(
+        mut db,
+        i,
+        mut accepted,
+        mut reserves,
+        mut publication,
+    ) {
+        CommitReady(take room) => return CommitReady(take room),
+        CommitOverLimit(problem) => CommitOverLimit(problem),
+        CommitBeforeError(take problem) => CommitBeforeError(take problem),
     }
     if turn_batch_active(db) {
         let _ = replace(mut accepted.pages, NoRanPages)
@@ -919,19 +958,11 @@ fn admit_draft_for_commit(mut db: Db, i: u64, take draft: RanDraft) -> CommitAdm
 fn install_admitted_draft(
     mut db: Db,
     i: u64,
-    take prepared: PreparedCommit,
-) -> Result[(CommittedDraft, PendingHandoff), Error] waits {
-    let PreparedCommit(
-        draft: take draft,
-        publication: take publication,
-        reserves: take reserves,
-        room: take room,
-    ) = take prepared
-    let mut accepted = take draft
-    let mut held_reserves = take reserves
-    if !turn_batch_active(db) {
-        seal_commit_prefix(mut db, accepted.frame)?
-    }
+    mut accepted: RanDraft,
+    mut held_reserves: InlineReserves,
+    mut publication: CommitPublication,
+    take room: Option[object_writer.EntryRoom],
+) -> (CommittedDraft, PendingHandoff) {
     let window_slot = match view accepted.window_commit {
         Some(wc) => Some(wc.slot),
         None => None,
@@ -945,11 +976,11 @@ fn install_admitted_draft(
         info,
         take reads,
         take frame,
-    ) = commit_prepared_draft(mut db, i, mut accepted, take publication, mut held_reserves)
-    Ok((
+    ) = commit_prepared_draft(mut db, i, mut accepted, mut publication, mut held_reserves)
+    (
         CommittedDraft(ticket, info, reads: take reads, window_slot, inline_pages),
         PendingHandoff(frame: take frame, room: take room),
-    ))
+    )
 }
 
 fn deliver_commit_handoff(
@@ -961,7 +992,7 @@ fn deliver_commit_handoff(
     match mode {
         HandoffPlain => handoff(mut db, take frame, take room),
         HandoffRelieved => handoff_relieved(mut db, take frame, take room),
-        HandoffTurnBatch => if option.is_some(dir_batch_staging(db)) {
+        HandoffTurnBatch => if dir_batch_staging_active(db) {
             stage_turn_frame(mut db, frame)
         } else {
             handoff_relieved(mut db, take frame, take room)
@@ -977,11 +1008,27 @@ fn settle_admit_draft(
     take draft: RanDraft,
     mode: HandoffMode,
 ) -> Result[AdmittedDraft, Error] waits {
-    match admit_draft_for_commit(mut db, i, take draft) {
+    let mut accepted = take draft
+    let mut reserves = empty_inline_reserves()
+    let mut publication = NoSnapshot
+    match admit_draft_for_commit(mut db, i, mut accepted, mut reserves, mut publication) {
         CommitBeforeError(take problem) => Error(take problem),
         CommitOverLimit(problem) => Ok(AdmittedRefused(problem)),
-        CommitReady(take prepared) => {
-            let (take committed, take pending) = install_admitted_draft(mut db, i, take prepared)?
+        CommitReady(take room) => {
+            if !turn_batch_active(db) {
+                seal_commit_prefix(mut db, accepted.frame)?
+            }
+            let (
+                take committed,
+                take pending,
+            ) = install_admitted_draft(
+                mut db,
+                i,
+                mut accepted,
+                mut reserves,
+                mut publication,
+                take room,
+            )
             deliver_commit_handoff(mut db, take pending, mode)?
             let CommittedDraft(ticket, info, reads: take reads, ..) = take committed
             Ok(AdmittedDone(ticket, info, take reads))
