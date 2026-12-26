@@ -328,6 +328,9 @@ pub type Inputs {
     kept: List[u64],
     // The bytes of those pages, unless the session is `stored`.
     held: List[Bytes],
+    // The index of `held` when every prior page remained named. Keeping it avoids rebuilding the
+    // index of unchanged rows when a resident edit adds one delta page.
+    held_index: Option[Map[Digest, MemberRef]],
     // The keys of its code, and whether one of those pages holds it.
     saved: Map[Digest, bool],
     // Rows of pages it no longer names, each with its function and key.
@@ -645,6 +648,7 @@ fn inputs(object: bool) -> Inputs {
         carry: false,
         kept: ir.empty_list(),
         held: ir.empty_list(),
+        held_index: None,
         saved: map.new(),
         carried: [],
         served: ir.empty_list(),
@@ -924,6 +928,49 @@ pub fn checkpoint(s: Session) -> Members {
         let _ = merge_member_page(mut next, take page, true)
     }
     take next
+}
+
+/// Takes the saved member pages and returns the pages newly encoded by this link separately. When
+/// all prior pages remain named, their index can move directly into the next checkpoint. A sparse
+/// or overfull history falls back to the original checked merge path so dropped page references are
+/// never retained.
+pub fn take_checkpoint(mut s: Session) -> (Members, List[Bytes]) {
+    let held_index = replace(mut s.inputs.held_index, None)
+    let fast = option.is_some(view held_index)
+    let mut next = match held_index {
+        Some(take index) => Members(pages: replace(mut s.inputs.held, []), index: take index),
+        None => empty_members(),
+    }
+    let Some(link) = checked_link(s) else {
+        return (take next, [])
+    }
+    let jobs = checkpoint_jobs(s, link.members)
+    let mut page: Bytes = []
+    for idx in placed_jobs(jobs) {
+        let job = view jobs[idx]
+        let start = list.len(page)
+        append_digest(mut page, job.fingerprint)
+        ir.put_word_le(mut page, 0u64)
+        if !put_member_row(mut page, link.members, job) {
+            ir.truncate(mut page, start)
+            continue
+        }
+        let size = list.len(page) - start - CHECKPOINT_ROW_HEADER
+        ir.set_word_le(mut page, start + CHECKPOINT_ROW_HEADER - 8, size)
+    }
+    if !fast {
+        for page in s.inputs.held {
+            let _ = merge_member_page(mut next, ir.dup(page), true)
+        }
+    }
+    let mut fresh: List[Bytes] = []
+    if !list.is_empty(page) {
+        let duplicate = ir.dup(page)
+        if merge_member_page(mut next, take page, true) {
+            ir.push(mut fresh, take duplicate)
+        }
+    }
+    (take next, take fresh)
 }
 
 /// The places of the pages this program goes on naming, among those it was given.
@@ -1830,12 +1877,71 @@ fn publish(
     }
     s.inputs = take ready
     if let Some((_, take members)) = take prior {
-        keep_pages(mut s.inputs, take members, wanted, take known, s.stored)
+        keep_pages_index(mut s.inputs, take members, wanted, take known, s.stored)
     }
     s.work = work
     s.marks = marks
     s.spans = spans
     confirm_assembly(mut s)
+}
+
+// The same page selection as `keep_pages`, retaining the existing index when no page is dropped.
+// This lets a resident checkpoint append its delta without reparsing every unchanged row.
+fn keep_pages_index(
+    mut ready: Inputs,
+    take members: Members,
+    wanted: List[(u32, Digest)],
+    take known: Map[Digest, bool],
+    stored: bool,
+) {
+    let mut saved = take known
+    let mut live: List[u64] = ir.empty_list()
+    ir.fill(mut live, list.len(members.pages), 0)
+    let mut held: List[(u32, Digest, u32)] = list.with_capacity(list.len(wanted))
+    for (id, digest) in wanted {
+        for key in saved_forms(digest) {
+            if let Some(
+                loc,
+            ) = map.get(members.index, key) && loc.checked && !map.contains(saved, key) {
+                live[int.widen(loc.page)] += CHECKPOINT_ROW_HEADER + int.widen(loc.len)
+                ir.map_insert(mut saved, key, true)
+                ir.push(mut held, (id, key, loc.page))
+            }
+        }
+    }
+    let keep = chosen_pages(page_sizes(members), live)
+    for (id, key, page) in held {
+        if !keep[int.widen(page)] {
+            ir.map_insert(mut saved, key, false)
+            if let Some(row) = member_row(members, key) {
+                ir.push(mut ready.carried, (id, key, ir.dup(row)))
+            }
+        }
+    }
+    ready.saved = take saved
+    let mut all = true
+    for selected in view keep {
+        if !selected {
+            all = false
+            break
+        }
+    }
+    let Members(pages: take pages, index: take index) = take members
+    if all && !stored {
+        ready.held_index = Some(take index)
+    } else {
+        ready.held_index = None
+    }
+    let mut at = 0u64
+    for take page in pages {
+        if keep[at] {
+            ir.push(mut ready.kept, at)
+            if !stored {
+                ir.push(mut ready.held, take page)
+            }
+        }
+        at += 1
+    }
 }
 
 // Keep what the last image under this base proved about functions that this one did not reach,

@@ -672,6 +672,12 @@ type ResidentBuild {
 
 type PendingImage = AwaitingEmission | RetainedImage | ReplayImage(Bytes)
 
+type PendingPublication {
+    depot: self_host.Depot,
+    program: depot_cache.Program,
+    pages: List[Bytes],
+}
+
 type PendingSave {
     store: self_host.BuildCache,
     identity: Bytes,
@@ -681,6 +687,7 @@ type PendingSave {
     component: Option[standalone.ComponentState],
     flight: Option[HostFile],
     image: PendingImage,
+    publication: Option[PendingPublication],
 }
 
 pub fn resident_compiler() -> ResidentCompiler {
@@ -745,6 +752,7 @@ pub fn save_build(
     image: Bytes,
     take saved: (prepared_run.MemberPages, prepared_run.RevisionFacts),
     take component: Option[standalone.ComponentState],
+    take publication: Option[PendingPublication],
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
@@ -763,6 +771,7 @@ pub fn save_build(
                 component: take component,
                 flight: replace(mut flight, None),
                 image: AwaitingEmission,
+                publication: take publication,
             ))
         }
         return Ok(())
@@ -787,25 +796,44 @@ pub fn flush_resident(mut hot: ResidentCompiler) waits {
         return
     }
     let flight = replace(mut pending.flight, None)
+    let mut publication: Option[PendingPublication] = None
     match replace(mut pending.image, AwaitingEmission) {
         RetainedImage => {
             if let Some(build) = view hot.build {
                 if let Some(image) = view build.image {
-                    flush_image(take pending, image)
+                    publication = flush_image(take pending, image)
                 }
             }
         },
-        ReplayImage(take image) => flush_image(take pending, image),
+        ReplayImage(take image) => {
+            publication = flush_image(take pending, image)
+        },
         AwaitingEmission => {
             hot.build = None
         },
+    }
+    if let Some(
+        PendingPublication(depot: take depot, program: take program, pages: take pages),
+    ) = take publication {
+        let mut notes = ""
+        let mut traffic = build_report.traffic(0, Some(0), Some(0))
+        self_host.depot_publish(
+            depot,
+            program,
+            take pages,
+            scoped fn(_: Bytes) -> bool {
+                false
+            },
+            mut notes,
+            mut traffic,
+        )
     }
     if let Some(take lock) = take flight {
         self_host.release_lock(take lock)
     }
 }
 
-fn flush_image(take pending: PendingSave, image: Bytes) waits {
+fn flush_image(take pending: PendingSave, image: Bytes) -> Option[PendingPublication] waits {
     let PendingSave(
         store: take store,
         identity: take identity,
@@ -813,11 +841,12 @@ fn flush_image(take pending: PendingSave, image: Bytes) waits {
         artifact: take artifact,
         saved: take saved,
         component: take component,
+        publication: take publication,
         ..,
     ) = take pending
     let mut notes = ""
     let mut timed = compile_stats.sections(false)
-    let _ = prepared_run.save_revision(
+    let saved = prepared_run.save_revision(
         store,
         identity,
         root,
@@ -828,6 +857,11 @@ fn flush_image(take pending: PendingSave, image: Bytes) waits {
         mut notes,
         mut timed,
     )
+    if result.is_ok(saved) {
+        take publication
+    } else {
+        None
+    }
 }
 
 pub fn resident_target(
@@ -1368,11 +1402,13 @@ fn compile_input(
         _ => None,
     }
     let mut remote: Option[(self_host.Depot, depot_cache.Program)] = None
+    let mut remote_open = false
     let revision = match take revision {
         Some((take scope, take identity)) => {
             if !tests && !required && option.is_some(view storage) {
                 if let (Some(plan), Some(image)) = (view native_plan, view shell) {
                     remote = remote_program(cache, plan, image, input, capture)
+                    remote_open = option.is_some(view remote)
                 }
             }
             // The conditions of `remote_program`, but for whether this build opened the depot.
@@ -2558,8 +2594,11 @@ fn compile_input(
                 if let Some(store) = view storage {
                     compile_stats.enter(mut stats.sections)
                     let retain = resident && record && store.capacity >= root_state.DEFAULT_CAPACITY
+                    let mut fresh_pages: List[Bytes] = []
                     let mut retained = if resident && record {
-                        native.checkpoint(code)
+                        let (take members, take pages) = native.take_checkpoint(mut code)
+                        fresh_pages = take pages
+                        take members
                     } else {
                         native.empty_members()
                     }
@@ -2572,27 +2611,35 @@ fn compile_input(
                     }
                     compile_stats.leave(mut stats.sections, "history_encode")
                     native.lap(mut at, mut facts_ns)
-                    if let Some((depot, program)) = view remote {
+                    let defer_save = retain && !required
+                    let defer_publish = defer_save
+                        && (option.is_some(view exact) || option.is_some(view component))
+                    let mut publication: Option[PendingPublication] = None
+                    if let Some((take depot, take program)) = take remote {
                         let pages = if retain {
-                            []
+                            take fresh_pages
                         } else {
                             prepared_run.whole_pages(store, members)
                         }
-                        self_host.depot_publish(
-                            depot,
-                            program,
-                            if retain {
-                                view retained.pages
-                            } else {
-                                view pages
-                            },
-                            scoped fn(fingerprint: Bytes) -> bool {
-                                map.contains(held, fingerprint)
-                            },
-                            mut counts.notes,
-                            mut traffic,
-                        )
-                        native.lap(mut at, mut uploaded)
+                        if defer_publish {
+                            publication = Some(PendingPublication(
+                                depot: take depot,
+                                program: take program,
+                                pages: take pages,
+                            ))
+                        } else {
+                            self_host.depot_publish(
+                                depot,
+                                program,
+                                take pages,
+                                scoped fn(fingerprint: Bytes) -> bool {
+                                    map.contains(held, fingerprint)
+                                },
+                                mut counts.notes,
+                                mut traffic,
+                            )
+                            native.lap(mut at, mut uploaded)
+                        }
                     }
                     compile_stats.enter(mut stats.sections)
                     if let Some(size) = stats.unsaved {
@@ -2673,6 +2720,7 @@ fn compile_input(
                         image,
                         (take members, take facts),
                         take saved,
+                        take publication,
                         mut counts.notes,
                         mut stats.sections,
                     )
@@ -2686,7 +2734,7 @@ fn compile_input(
             spans.discover += discover
             spans.facts += facts_ns
             counts.spans = native.span_rows(code.marks, spans)
-            if option.is_some(view remote) {
+            if remote_open {
                 let misses = if looked_up {
                     Some(counts.compiled)
                 } else {
