@@ -776,9 +776,10 @@ fn native_subject(
     ids: Indices,
     mut w: Writer,
     x: source.syntax.ExprId,
+    borrow: bool,
 ) -> Result[NativeValue, Issue] {
     let Some((base, parent)) = native_projected_match(m, c, x) else {
-        return native_eval(m, c, ids, mut w, x)
+        return native_value(m, c, ids, mut w, x, borrow)
     }
     let v = native_eval(m, c, ids, mut w, base)?
     if w.terminated {
@@ -854,6 +855,81 @@ fn native_option_payload(
     Some((args, layout))
 }
 
+fn native_arms_borrow(
+    m: source.syntax.Module,
+    c: check.Checked,
+    arms: source.syntax.Range,
+) -> bool {
+    let mut found = false
+    for k in check.low(arms) .. check.high(arms) {
+        let mut locals: List[u32] = ir.empty_list()
+        patterns.bound(m, c, m.arms[k].pattern, mut locals)
+        for id in locals {
+            let local: u64 = int.widen(id)
+            if types.owns(m, c.tys, c.field_ty, c.local_ty[local], 0) {
+                if c.local_binding[local] != check.Immutable
+                    || local >= list.len(c.local_view)
+                    || !c.local_view[local] {
+                    return false
+                }
+                found = true
+            }
+        }
+    }
+    found
+}
+
+fn native_borrows_temp(m: source.syntax.Module, tys: List[types.TypeRow], t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    if types.lent_slot(tys, t) || types.lends_slot(tys, t) {
+        return true
+    }
+    match tys[int.widen(t)] {
+        types.OptionViewOf(..) => true,
+        types.CallableOf(..) => types.scoped_callable(tys, t),
+        types.OptionOf(inner) => native_borrows_temp(m, tys, inner),
+        types.ResultOf(ok: o, err: e) => {
+            native_borrows_temp(m, tys, o) || native_borrows_temp(m, tys, e)
+        },
+        types.TupleOf(head: h, rest: r) => {
+            native_borrows_temp(m, tys, h) || native_borrows_temp(m, tys, r)
+        },
+        _ => types.has_view_field(m, tys, t),
+    }
+}
+
+fn native_local_owned(w: Writer, id: u32) -> bool {
+    if row_for(w.move_flags, id) != None {
+        return true
+    }
+    if let Ok(v) = local(w, id) {
+        return row_for(w.owned_rows, v) != None
+    }
+    false
+}
+
+fn native_pattern_borrows_temp(
+    m: source.syntax.Module,
+    c: check.Checked,
+    w: Writer,
+    p: source.syntax.PatId,
+) -> bool {
+    let mut locals: List[u32] = ir.empty_list()
+    patterns.bound(m, c, p, mut locals)
+    for id in locals {
+        let local: u64 = int.widen(id)
+        let t = c.local_ty[local]
+        if native_borrows_temp(m, c.tys, t)
+            || local < list.len(c.local_view) && c.local_view[local]
+            || !native_local_owned(w, id) && !types.plain(m, c.tys, c.field_ty, t) {
+            return true
+        }
+    }
+    false
+}
+
 fn native_match(
     m: source.syntax.Module,
     c: check.Checked,
@@ -883,12 +959,12 @@ fn native_match(
         payload = Some((at, layout.row))
         tag
     } else {
-        native_subject(m, c, ids, mut w, subject)?
+        native_subject(m, c, ids, mut w, subject, native_arms_borrow(m, c, arms))?
     }
     if w.terminated {
         return Ok(native_read(check.NONE))
     }
-    let mutable = native_may_write(m, c, subject) || native_borrowed_root(m, c, ids, subject)
+    let mutable = native_may_write(m, c, ids, subject) || native_borrowed_root(m, c, ids, subject)
     let mut owns = lend == None && types.owns(m, c.tys, c.field_ty, t, 0)
     let mut literals_only = t == types.STRING
     let mut joined = false
@@ -899,6 +975,23 @@ fn native_match(
         mark - 1
     } else {
         mark
+    }
+    let tok = check.token_of(m, x)
+    let destructure = check.spelled(m, tok, "let")
+    let statement = destructure
+        || arms.len == 2
+            && lend == None
+            && (check.spelled(m, tok, "if") || check.spelled(m, tok, "while"))
+            && !native_borrows_temp(m, c.tys, t)
+    let saved_temps = if statement && floor > before {
+        clone(list.slice(w.owned_text, before, floor))
+    } else {
+        []
+    }
+    let arm_floor = if statement {
+        before
+    } else {
+        floor
     }
     let fallback = native_fallback(c, m, mut w, arms)
     let subject_ty = c.types[int.widen(subject.index)]
@@ -914,8 +1007,7 @@ fn native_match(
         let p = arm.pattern
         let pattern_ty = c.pat_ty[int.widen(p.index)]
         let through = held && pattern_ty != subject_ty
-        let mapper = check.spelled(m, check.token_of(m, x), "|")
-        let destructure = check.spelled(m, check.token_of(m, x), "let")
+        let mapper = check.spelled(m, tok, "|")
         let taking = !through
             && v.guard != check.NONE
             && (
@@ -1009,8 +1101,14 @@ fn native_match(
             )
             start(mut w, yes, 0)
         }
+        let tried_local = match source.syntax.expr(m, subject) {
+            Try(value: a, ..) | TryMap(value: a, ..) => c.kind[int.widen(a.index)] == check.LOCAL,
+            _ => false,
+        }
+        let mut popped_v = false
         if taking {
             native_move(mut w, v)?
+            popped_v = true
             let whole = if ir.map_contains(ids.moves, x.index) {
                 let Some(layout) = declared(c, ids, c.types[int.widen(subject.index)]) else {
                     return Error(Expression(subject.index))
@@ -1029,22 +1127,46 @@ fn native_match(
                 arm.body,
                 if mapper {
                     MapError
-                } else if destructure {
+                } else if destructure && !tried_local {
                     DropRest
                 } else {
                     KeepRest
                 },
             )?
-        } else if fresh
-            && !pattern_has_bindings(m, c, p)
-            && !check.spelled(m, check.token_of(m, x), "match") {
+        } else if fresh && !pattern_has_bindings(m, c, p) && !check.spelled(m, tok, "match") {
             drop_owner(mut w, None)
+            popped_v = true
         } else if fresh && !through && c.pat_kind[int.widen(p.index)] == patterns.P_TAG {
             let at: u64 = int.widen(p.index)
             let fields = types.payload(m, c.tys, c.field_ty, c.pat_ty[at], c.pat_target[at])
             if !types.parts_own(m, c.tys, c.field_ty, fields, 0) {
                 let _ = ir.pop(mut w.owned_text)
+                popped_v = true
             }
+        }
+        let temps_end = if fresh && !popped_v {
+            mark
+        } else {
+            floor
+        }
+        if statement && temps_end > before && !native_pattern_borrows_temp(m, c, w, p) {
+            let mut owners: List[u32] = []
+            let mut temps: List[u32] = []
+            for idx in before .. temps_end {
+                ir.push(mut temps, w.owned_text[idx])
+            }
+            for idx in temps_end .. list.len(w.owned_text) {
+                ir.push(mut owners, w.owned_text[idx])
+            }
+            ir.truncate(mut w.owned_text, before)
+            let keep = before + list.len(owners)
+            for owner in owners {
+                ir.push(mut w.owned_text, owner)
+            }
+            for temp in temps {
+                ir.push(mut w.owned_text, temp)
+            }
+            native_finish(mut w, keep)
         }
         if forward {
             w.returned_local = arm.body.index
@@ -1074,14 +1196,19 @@ fn native_match(
             joined = true
             if result.guard != check.NONE {
                 split_owner = split_owner || split_parts(w, result.id) != None
-                native_finish_value(mut w, floor, result)?
+                native_finish_value(mut w, arm_floor, result)?
             } else {
-                native_finish(mut w, floor)
+                native_finish(mut w, arm_floor)
             }
         } else {
-            ir.truncate(mut w.owned_text, floor)
+            ir.truncate(mut w.owned_text, arm_floor)
         }
         leg(mut w, mut j, result.id)?
+        if statement {
+            for temp in saved_temps {
+                ir.push(mut w.owned_text, temp)
+            }
+        }
         if fresh {
             ir.push(mut w.owned_text, v.id)
         }
@@ -1090,9 +1217,14 @@ fn native_match(
     if fresh {
         let _ = ir.pop(mut w.owned_text)
     }
+    if statement {
+        ir.truncate(mut w.owned_text, before)
+    }
     emit_term(mut w, source.closed_ops.Unreachable)
     let out = resume(mut w, j)
-    native_finish(mut w, before)
+    if !statement {
+        native_finish(mut w, before)
+    }
     if forward && !w.terminated {
         let Some(layout) = declared(c, ids, t) else {
             return Error(Layout(t))
@@ -1536,9 +1668,18 @@ fn native_borrowed_root(
         || ir.map_contains(ids.lent_locals, ir.narrow(root))
 }
 
-fn native_may_write(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
+fn native_may_write(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+) -> bool {
     let root = native_root(m, c, x)
-    root != check.NONE && c.local_binding[int.widen(root)] != check.Immutable
+    root != check.NONE
+        && (
+            c.local_binding[int.widen(root)] != check.Immutable
+                || ir.map_contains(ids.moved_locals, root)
+        )
 }
 
 fn native_destination(
@@ -1735,9 +1876,10 @@ fn native_take_parts(
         }
         return Ok(())
     }
-    if let MapError = release_rest && kind == patterns.P_WILD {
-        let edge = failure(mut w)
-        emit_inst(mut w, source.closed_ops.Drop(at, layout.row, edge))
+    if let DropRest | MapError = release_rest && kind == patterns.P_WILD {
+        let edge = scoped_failure(mut w, layout.row)
+        let row = drop_row(w, layout.row)
+        emit_inst(mut w, source.closed_ops.Drop(at, row, edge))
         return Ok(())
     }
     if kind == patterns.P_BIND || kind == patterns.P_WILD {
@@ -1860,6 +2002,11 @@ fn native_take_parts(
         for j in check.low(fields) .. check.high(fields) {
             if int.widen(c.pat_field[j]) == k {
                 let part = m.pat_fields[j].pattern
+                if let DropRest
+                    | MapError = release_rest && c.pat_kind[int.widen(part.index)]
+                    == patterns.P_WILD {
+                    break
+                }
                 let actual = if let types.ViewParamOf(inner) = c.tys[int.widen(child)] {
                     inner
                 } else {
