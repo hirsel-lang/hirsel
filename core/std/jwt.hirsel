@@ -12,7 +12,7 @@ pub type Allow: shareable + send {
 pub type Fault: send = Size | Segments | Encoding | Utf8 | Json | NotObject | Duplicate | MissingAlg
 
 /// A claim check that failed.
-pub type Claim: send = Iss | Aud | Exp | Sub
+pub type Claim: send = Iss | Aud | Exp
 
 pub type Error: send =
     Malformed(Fault)
@@ -45,7 +45,8 @@ pub type Jws: send {
     payload: Bytes
 }
 
-/// The registered claims of a verified JWT, and its whole claims object.
+/// The registered claims of a verified JWT, and its whole claims object. An empty
+/// aud means the token carries no aud: a present but empty one is refused.
 pub type Claims: send {
     iss: Option[String],
     sub: Option[String],
@@ -75,16 +76,6 @@ pub type Rules: send {
     require_exp: bool
 }
 
-/// Additional claim filters checked against verified `Claims`: an optional
-/// set of accepted issuers (empty disables the check), an optional set of
-/// accepted audiences (empty disables the check; any intersection passes),
-/// and an optional exact subject.
-pub type ClaimFilter: send {
-    iss_any: List[String],
-    aud_any: List[String],
-    sub: Option[String]
-}
-
 type Family: key = Mac | RsaKey | EcP256Key | EcP384Key | OkpKey
 
 type PublicMaterial: shareable + send =
@@ -104,7 +95,8 @@ pub opaque type PublicKey: shareable + send {
 
 /// A JWK Set's public signature keys, in document order.
 pub opaque type PublicKeys: shareable + send {
-    keys: List[PublicKey]
+    keys: List[PublicKey],
+    by_kid: Option[Map[String, Option[u64]]]
 }
 
 /// An HMAC verification key: a Secret[Bytes] with the `mac` or `verify` use, an
@@ -117,7 +109,8 @@ pub opaque type HmacKey: send {
 
 /// HMAC verification keys, in order.
 pub opaque type HmacKeys: send {
-    keys: List[HmacKey]
+    keys: List[HmacKey],
+    by_kid: Option[Map[String, Option[u64]]]
 }
 
 /// A signing key: the algorithm its Secret[Bytes] signs with, and an optional kid.
@@ -310,6 +303,16 @@ pub fn with_kid(take k: HmacKey, take kid: String) -> HmacKey noalloc {
     let mut out = take k
     out.kid = Some(take kid)
     out
+}
+
+/// The same HMAC key pinned to `alg`. Fails with `BadKey` if `alg` is not an HMAC.
+pub fn with_alg(take k: HmacKey, alg: Alg) -> Result[HmacKey, Error] noalloc {
+    if family(alg) != Mac {
+        return Error(BadKey)
+    }
+    let mut out = take k
+    out.alg = Some(alg)
+    Ok(take out)
 }
 
 /// The same public key with kid set, for selection from PublicKeys.
@@ -575,7 +578,7 @@ type Compact {
 }
 
 // Exactly three canonical base64url segments (RFC 7515 sections 2 and 7.1).
-fn allowed_compact(token: String, accept: Allow) -> Result[Compact, Error] {
+fn read_compact(token: String) -> Result[Compact, Error] {
     let b = string.as_bytes(token)
     let n = list.len(b)
     if n > MAX_TOKEN {
@@ -594,32 +597,23 @@ fn allowed_compact(token: String, accept: Allow) -> Result[Compact, Error] {
     let header = parse_header(header_text)?
     let payload = decode_segment(token, d1 + 1, d2)?
     let signature = decode_segment(token, d2 + 1, n)?
-    if !allowed(accept, header.alg) {
-        return Error(UnsupportedAlg)
-    }
     Ok(Compact(header: take header, signed: d2, payload: take payload, signature: take signature))
 }
 
-/// Parses and validates a compact token's protected header without checking
-/// its signature. Useful for inspecting `kid` or `alg` before selecting keys;
-/// never trust the returned fields until a verifier accepts the token.
+fn allowed_compact(token: String, accept: Allow) -> Result[Compact, Error] {
+    let parts = read_compact(token)?
+    if !allowed(accept, parts.header.alg) {
+        return Error(UnsupportedAlg)
+    }
+    Ok(take parts)
+}
+
+/// Parses a compact token as a verifier does and returns its protected header
+/// without checking the signature. Useful for inspecting `kid` or `alg` before
+/// selecting keys; never trust the returned fields until a verifier accepts the token.
 pub fn peek_header(token: String) -> Result[Header, Error] {
-    let b = string.as_bytes(token)
-    let n = list.len(b)
-    if n > MAX_TOKEN {
-        return Error(Malformed(Size))
-    }
-    let Some(d1) = list.find_byte(b, 0, n, b'.') else {
-        return Error(Malformed(Segments))
-    }
-    let Some(d2) = list.find_byte(b, d1 + 1, n, b'.') else {
-        return Error(Malformed(Segments))
-    }
-    if list.find_byte(b, d2 + 1, n, b'.') != None {
-        return Error(Malformed(Segments))
-    }
-    let header_text = utf8(decode_segment(token, 0, d1)?)?
-    parse_header(header_text)
+    let Compact(header: header, signed: _, payload: _, signature: _) = read_compact(token)?
+    Ok(take header)
 }
 
 fn admit_key(alg: Alg, kind: Family, pin: Option[Alg]) -> Result[(), Error] noalloc {
@@ -690,24 +684,66 @@ pub fn verify_jws_hmac(token: String, accept: Allow, k: HmacKey) -> Result[Jws, 
     checked_jws(take parts, good)
 }
 
-// The one key whose kid equals kid. A missing kid picks the only key of a
-// one-key set. No match is NoKey; two matches, or no kid with more than one
-// key, is AmbiguousKey. Keys are never tried in turn.
-fn find_index[T](
+/// Verifies a compact JWS with a caller's verifier, such as a remote key service.
+/// verify runs only on a well-formed token whose alg is in accept, and receives the
+/// header, the signing input and the decoded signature; it must bind its key to
+/// header.alg. False is BadSignature.
+pub fn verify_jws_with(
+    token: String,
+    accept: Allow,
+    verify: scoped fn(Header, Bytes, Bytes) -> Result[bool, Error],
+) -> Result[Jws, Error] {
+    let parts = allowed_compact(token, accept)?
+    let input = list.slice(string.as_bytes(token), 0, parts.signed)
+    let good = verify(parts.header, input, parts.signature)?
+    checked_jws(take parts, good)
+}
+
+const KID_INDEX_MIN: u64 = 8
+
+fn index_kid(mut index: Map[String, Option[u64]], kid: Option[String], i: u64) {
+    let Some(name) = view kid else {
+        return
+    }
+    match option.copied(map.get(index, name)) {
+        None => map.insert(mut index, clone(name), Some(i)),
+        Some(Some(_)) => map.insert(mut index, clone(name), None),
+        Some(None) => {},
+    }
+}
+
+// None below KID_INDEX_MIN keys, where a scan is cheaper. A kid that two keys
+// share maps to None.
+fn kid_index[T](
     keys: List[T],
-    kid: Option[String],
+    put: scoped fn(T, mut Map[String, Option[u64]], u64),
+) -> Option[Map[String, Option[u64]]] {
+    let n = list.len(keys)
+    if n < KID_INDEX_MIN {
+        return None
+    }
+    let mut index: Map[String, Option[u64]] = map.new()
+    for i in 0 .. n {
+        put(keys[i], mut index, i)
+    }
+    Some(take index)
+}
+
+fn find_kid[T](
+    keys: List[T],
+    by_kid: Option[Map[String, Option[u64]]],
+    want: String,
     matches: scoped fn(T, String) -> bool,
 ) -> Result[u64, Error] {
-    let n = list.len(keys)
-    let Some(want) = view kid else {
-        return match n {
-            0 => Error(NoKey),
-            1 => Ok(0),
-            _ => Error(AmbiguousKey),
+    if let Some(index) = view by_kid {
+        return match option.copied(map.get(index, want)) {
+            None => Error(NoKey),
+            Some(None) => Error(AmbiguousKey),
+            Some(Some(i)) => Ok(i),
         }
     }
     let mut hit: Option[u64] = None
-    for i in 0 .. n {
+    for i in 0 .. list.len(keys) {
         if matches(keys[i], want) {
             if hit != None {
                 return Error(AmbiguousKey)
@@ -719,6 +755,54 @@ fn find_index[T](
         Some(i) => Ok(i),
         None => Error(NoKey),
     }
+}
+
+// The one key whose kid equals kid. A missing kid picks the only key of a
+// one-key set. No match is NoKey; two matches, or no kid with more than one
+// key, is AmbiguousKey. Keys are never tried in turn.
+fn find_index[T](
+    keys: List[T],
+    by_kid: Option[Map[String, Option[u64]]],
+    kid: Option[String],
+    matches: scoped fn(T, String) -> bool,
+) -> Result[u64, Error] {
+    match view kid {
+        Some(want) => find_kid(keys, by_kid, want, matches),
+        None => match list.len(keys) {
+            0 => Error(NoKey),
+            1 => Ok(0),
+            _ => Error(AmbiguousKey),
+        },
+    }
+}
+
+fn hmac_has_kid(k: HmacKey, want: String) -> bool {
+    is(k.kid, want)
+}
+
+fn public_has_kid(k: PublicKey, want: String) -> bool {
+    is(k.kid, want)
+}
+
+/// Verifies a compact JWS with the HMAC key that the header's kid selects (the same
+/// rule as verify_jws_public_set).
+pub fn verify_jws_hmac_set(token: String, accept: Allow, keys: HmacKeys) -> Result[Jws, Error] {
+    let parts = allowed_compact(token, accept)?
+    let i = find_index(keys.keys, keys.by_kid, parts.header.kid, hmac_has_kid)?
+    let good = verify_hmac_signature(view keys.keys[i], token, parts)?
+    checked_jws(take parts, good)
+}
+
+/// Verifies a compact JWS with the public key that the header's kid selects: a token
+/// kid picks the one key with that kid, and a token without kid picks the only key of
+/// a one-key set. No match is NoKey; two matches, or no kid with more than one
+/// key, is AmbiguousKey. Keys are never tried in turn. Reaches no Secret[Bytes].
+pub fn verify_jws_public_set(token: String, accept: Allow, keys: PublicKeys) -> Result[Jws, Error] {
+    let parts = allowed_compact(token, accept)?
+    let i = find_index(keys.keys, keys.by_kid, parts.header.kid, public_has_kid)?
+    let k = view keys.keys[i]
+    let good = verify_public_signature(k.material, k.alg, token, parts)?
+    checked_jws(take parts, good)
 }
 
 type ClaimsSeen {
@@ -756,7 +840,19 @@ fn read_strings(s: String, mut c: json.Cursor) -> Result[List[String], json.Erro
     text_list(s, mut c)
 }
 
-fn read_claims_seen(s: String, mut c: json.Cursor) -> Result[ClaimsSeen, json.Error] {
+// The string at c, decoded only when keep is set. Skipping refuses what reading does.
+fn claim_text(s: String, mut c: json.Cursor, keep: bool) -> Result[Option[String], json.Error] {
+    if keep {
+        return Ok(Some(read_text(s, mut c)?))
+    }
+    if json.peek(s, c)? != JsonString {
+        return Error(WrongKind(json.cursor_offset(c)))
+    }
+    json.skip_value(s, mut c)?
+    Ok(None)
+}
+
+fn read_claims_seen(s: String, mut c: json.Cursor, keep: bool) -> Result[ClaimsSeen, json.Error] {
     let seed = ClaimsSeen(
         iss: None,
         sub: None,
@@ -784,13 +880,13 @@ fn read_claims_seen(s: String, mut c: json.Cursor) -> Result[ClaimsSeen, json.Er
                     m.dup = true
                 }
                 m.seen |= CLM_ISS
-                m.iss = Some(read_text(input, mut v)?)
+                m.iss = claim_text(input, mut v, keep)?
             } else if key == "sub" {
                 if m.seen & CLM_SUB != 0 {
                     m.dup = true
                 }
                 m.seen |= CLM_SUB
-                m.sub = Some(read_text(input, mut v)?)
+                m.sub = claim_text(input, mut v, keep)?
             } else if key == "aud" {
                 if m.seen & CLM_AUD != 0 {
                     m.dup = true
@@ -820,7 +916,7 @@ fn read_claims_seen(s: String, mut c: json.Cursor) -> Result[ClaimsSeen, json.Er
                     m.dup = true
                 }
                 m.seen |= CLM_JTI
-                m.jti = Some(read_text(input, mut v)?)
+                m.jti = claim_text(input, mut v, keep)?
             } else {
                 if !record_unknown(mut m.unknown, key) {
                     m.dup = true
@@ -833,9 +929,15 @@ fn read_claims_seen(s: String, mut c: json.Cursor) -> Result[ClaimsSeen, json.Er
 }
 
 // RFC 7519 section 7.2 step 10: the payload is a JSON object, its names
-// unique. NumericDate is accepted as a non-negative integer only.
-fn parse_claims(text: String) -> Result[ClaimsSeen, Error] {
-    let seen = decode_object(text, read_claims_seen)?
+// unique. NumericDate is accepted as a non-negative integer only. Without keep the
+// string claims are checked but left None.
+fn parse_claims(text: String, keep: bool) -> Result[ClaimsSeen, Error] {
+    let seen = decode_object(
+        text,
+        fn(s: String, mut c: json.Cursor) -> Result[ClaimsSeen, json.Error] {
+            read_claims_seen(s, mut c, keep)
+        },
+    )?
     if seen.dup {
         return Error(Malformed(Duplicate))
     }
@@ -851,7 +953,7 @@ fn later(now: u64, leeway: u64) -> u64 noalloc {
 }
 
 // Leeway moves only the trusted clock, so no claim value can overflow.
-fn check_claims(c: ClaimsSeen, r: Rules) -> Result[(), Error] noalloc {
+fn check_claims(c: Claims, r: Rules) -> Result[(), Error] noalloc {
     match c.exp {
         Some(exp) => {
             if r.now_secs >= r.leeway_secs && exp <= r.now_secs - r.leeway_secs {
@@ -893,7 +995,7 @@ fn check_claims(c: ClaimsSeen, r: Rules) -> Result[(), Error] noalloc {
             }
         },
         None => {
-            if c.seen & CLM_AUD != 0 {
+            if !list.is_empty(c.aud) {
                 return Error(Mismatch(Aud))
             }
         },
@@ -901,48 +1003,16 @@ fn check_claims(c: ClaimsSeen, r: Rules) -> Result[(), Error] noalloc {
     Ok(())
 }
 
-/// Checks verified `Claims` against additional issuer, audience and subject
-/// filters. An empty `iss_any` or `aud_any` disables that check; non-empty
-/// `aud_any` passes if any expected audience appears in `claims.aud`.
-pub fn check_claims_filter(claims: Claims, filter: ClaimFilter) -> Result[(), Error] noalloc {
-    if !list.is_empty(filter.iss_any) {
-        let ok = match view claims.iss {
-            Some(have) => list.contains(filter.iss_any, have),
-            None => false,
-        }
-        if !ok {
-            return Error(Mismatch(Iss))
-        }
-    }
-    if !list.is_empty(filter.aud_any) {
-        let mut matched = false
-        for want in filter.aud_any {
-            if list.contains(claims.aud, want) {
-                matched = true
-                break
-            }
-        }
-        if !matched {
-            return Error(Mismatch(Aud))
-        }
-    }
-    if let Some(want) = view filter.sub {
-        let ok = match view claims.sub {
-            Some(have) => have == want,
-            None => false,
-        }
-        if !ok {
-            return Error(Mismatch(Sub))
-        }
-    }
-    Ok(())
-}
-
-fn finish_jwt(take jws: Jws, r: Rules) -> Result[Jwt, Error] {
-    let Jws(header: header, payload: payload) = take jws
+/// Reads a verified JWS's payload as a JWT claims object (RFC 7519 section 7.2) and
+/// checks no claim: the caller applies its own rules to exp, nbf, iss, aud and the
+/// rest. A present but empty aud names nobody, so it is Mismatch(Aud).
+pub fn jws_claims(take verified: Jws) -> Result[Jwt, Error] {
+    let Jws(header: header, payload: payload) = take verified
     let text = utf8(take payload)?
-    let seen = parse_claims(text)?
-    check_claims(seen, r)?
+    let seen = parse_claims(text, true)?
+    if seen.seen & CLM_AUD != 0 && list.is_empty(seen.aud) {
+        return Error(Mismatch(Aud))
+    }
     let ClaimsSeen(
         iss: iss,
         sub: sub,
@@ -968,39 +1038,22 @@ fn finish_jwt(take jws: Jws, r: Rules) -> Result[Jwt, Error] {
     Ok(Jwt(header: take header, claims: take claims))
 }
 
-/// Verifies a JWT with the HMAC key that the header's kid selects (the same rule
-/// as verify_jwt_public), then its claims against r. Claims are read only after
-/// the signature verifies.
-pub fn verify_jwt_hmac(token: String, r: Rules, keys: HmacKeys) -> Result[Jwt, Error] {
-    let parts = allowed_compact(token, r.allow)?
-    let i = find_index(
-        keys.keys,
-        parts.header.kid,
-        fn(k: HmacKey, want: String) -> bool {
-            is(k.kid, want)
-        },
-    )?
-    let good = verify_hmac_signature(view keys.keys[i], token, parts)?
-    finish_jwt(checked_jws(take parts, good)?, r)
+fn finish_jwt(take verified: Jws, r: Rules) -> Result[Jwt, Error] {
+    let jwt = jws_claims(take verified)?
+    check_claims(jwt.claims, r)?
+    Ok(take jwt)
 }
 
-/// Verifies a JWT with the public key that the header's kid selects: a token kid
-/// picks the one key with that kid, and a token without kid picks the only key of
-/// a one-key set. No match is NoKey; two matches, or no kid with more than one
-/// key, is AmbiguousKey. Keys are never tried in turn. Claims are read only after
-/// the signature verifies. Reaches no Secret[Bytes].
+/// Verifies a JWT as verify_jws_hmac_set does, then its claims against r. Claims are
+/// read only after the signature verifies.
+pub fn verify_jwt_hmac(token: String, r: Rules, keys: HmacKeys) -> Result[Jwt, Error] {
+    finish_jwt(verify_jws_hmac_set(token, r.allow, keys)?, r)
+}
+
+/// Verifies a JWT as verify_jws_public_set does, then its claims against r. Claims are
+/// read only after the signature verifies. Reaches no Secret[Bytes].
 pub fn verify_jwt_public(token: String, r: Rules, keys: PublicKeys) -> Result[Jwt, Error] {
-    let parts = allowed_compact(token, r.allow)?
-    let i = find_index(
-        keys.keys,
-        parts.header.kid,
-        fn(k: PublicKey, want: String) -> bool {
-            is(k.kid, want)
-        },
-    )?
-    let k = view keys.keys[i]
-    let good = verify_public_signature(k.material, k.alg, token, parts)?
-    finish_jwt(checked_jws(take parts, good)?, r)
+    finish_jwt(verify_jws_public_set(token, r.allow, keys)?, r)
 }
 
 fn sign_bytes(s: Signer, input: Bytes) -> Result[Bytes, Error] {
@@ -1065,27 +1118,46 @@ fn checked_token_len(
 /// An error leaves out at its entry length. Alloc: GROWTH of out by the token, reserved
 /// once for the algorithm's minimum signature length, and the signature.
 pub fn sign_jws(s: Signer, mut out: String, header: String, payload: Bytes) -> Result[(), Error] {
-    let header_len = string.byte_len(header)
-    let payload_len = list.len(payload)
-    let minimum = minimum_signature_len(s.alg)
-    let size = checked_token_len(header_len, payload_len, minimum)?
+    sign_jws_with(
+        s.alg,
+        mut out,
+        header,
+        payload,
+        fn(input: Bytes) -> Result[Bytes, Error] {
+            sign_bytes(s, input)
+        },
+    )
+}
+
+/// Signs as sign_jws does, with a caller's signer for alg, such as a remote key
+/// service. sign receives the signing input and returns the RFC 7518 signature octets
+/// (r || s for ECDSA).
+pub fn sign_jws_with(
+    alg: Alg,
+    mut out: String,
+    header: String,
+    payload: Bytes,
+    sign: scoped fn(Bytes) -> Result[Bytes, Error],
+) -> Result[(), Error] {
+    let minimum = minimum_signature_len(alg)
+    let size = checked_token_len(string.byte_len(header), list.len(payload), minimum)?
     let parsed = parse_header(header)?
-    if parsed.alg != s.alg {
+    if parsed.alg != alg {
         return Error(WrongKey)
     }
-    sign_checked(s, mut out, header, payload, size)
+    sign_checked(mut out, header, payload, size, sign)
 }
 
 fn sign_checked(
-    s: Signer,
     mut out: String,
     header: String,
     payload: Bytes,
     size: u64,
+    sign: scoped fn(Bytes) -> Result[Bytes, Error],
 ) -> Result[(), Error] {
     let from = string.byte_len(out)
     string.reserve(mut out, size)
-    if let Error(e) = push_token(s, mut out, from, header, payload) {
+    if let Error(e) = push_token(mut out, from, header, payload, sign) {
         string.truncate(mut out, from)
         return Error(e)
     }
@@ -1094,16 +1166,16 @@ fn sign_checked(
 
 // Appends the token whose signing input starts at from.
 fn push_token(
-    s: Signer,
     mut out: String,
     from: u64,
     header: String,
     payload: Bytes,
+    sign: scoped fn(Bytes) -> Result[Bytes, Error],
 ) -> Result[(), Error] {
     base64.encode_url(mut out, string.as_bytes(header), false)
     string.push(mut out, ".")
     base64.encode_url(mut out, payload, false)
-    let sig = sign_bytes(s, string.as_bytes(string.slice(out, from, string.byte_len(out))))?
+    let sig = sign(string.as_bytes(string.slice(out, from, string.byte_len(out))))?
     let _ = checked_token_len(string.byte_len(header), list.len(payload), list.len(sig))?
     string.push(mut out, ".")
     base64.encode_url(mut out, sig, false)
@@ -1114,25 +1186,45 @@ fn push_token(
 /// the signer's kid, and appends the token to out. The claims must parse as
 /// verify_jwt reads them. An error leaves out at its entry length.
 pub fn sign_jwt(s: Signer, mut out: String, claims: String) -> Result[(), Error] {
-    let alg = alg_name(s.alg)
-    let mut header_len = string.byte_len("{\"alg\":\"\",\"typ\":\"JWT\"}") + string.byte_len(alg)
-    if let Some(kid) = view s.kid {
-        let kid_len = string.byte_len(kid)
+    sign_jwt_with(
+        s.alg,
+        s.kid,
+        mut out,
+        claims,
+        fn(input: Bytes) -> Result[Bytes, Error] {
+            sign_bytes(s, input)
+        },
+    )
+}
+
+/// Signs a claims object as sign_jwt does, with the signer that sign_jws_with takes.
+pub fn sign_jwt_with(
+    alg: Alg,
+    kid: Option[String],
+    mut out: String,
+    claims: String,
+    sign: scoped fn(Bytes) -> Result[Bytes, Error],
+) -> Result[(), Error] {
+    let name = alg_name(alg)
+    let mut header_len = string.byte_len("{\"alg\":\"\",\"typ\":\"JWT\"}") + string.byte_len(name)
+    if let Some(id) = view kid {
+        let kid_len = string.byte_len(id)
         if kid_len > MAX_TOKEN {
             return Error(Malformed(Size))
         }
         header_len += string.byte_len(",\"kid\":\"\"") + kid_len
     }
-    let minimum = minimum_signature_len(s.alg)
+    let minimum = minimum_signature_len(alg)
     let mut size = checked_token_len(header_len, string.byte_len(claims), minimum)?
-    let _ = parse_claims(claims)?
-    let mut header = string.from("{\"alg\":\"")
-    string.push(mut header, alg)
+    let _ = parse_claims(claims, false)?
+    let mut header = string.with_capacity(header_len)
+    string.push(mut header, "{\"alg\":\"")
+    string.push(mut header, name)
     string.push(mut header, "\",\"typ\":\"JWT\"")
-    match view s.kid {
-        Some(kid) => {
+    match view kid {
+        Some(id) => {
             string.push(mut header, ",\"kid\":")
-            json.push_quoted(mut header, kid)
+            json.push_quoted(mut header, id)
         },
         None => {},
     }
@@ -1140,7 +1232,7 @@ pub fn sign_jwt(s: Signer, mut out: String, claims: String) -> Result[(), Error]
     if string.byte_len(header) != header_len {
         size = checked_token_len(string.byte_len(header), string.byte_len(claims), minimum)?
     }
-    sign_checked(s, mut out, header, string.as_bytes(claims), size)
+    sign_checked(mut out, header, string.as_bytes(claims), size, sign)
 }
 
 type JwkSeen {
@@ -1285,26 +1377,49 @@ fn is(m: Option[String], want: String) -> bool noalloc {
     }
 }
 
+const SIGNATURE_OPS: u8 = 3
+
+fn key_op_bit(op: String) -> u8 noalloc {
+    if op == "verify" {
+        1
+    } else if op == "sign" {
+        2
+    } else if op == "encrypt" {
+        4
+    } else if op == "decrypt" {
+        8
+    } else if op == "wrapKey" {
+        16
+    } else if op == "unwrapKey" {
+        32
+    } else if op == "deriveKey" {
+        64
+    } else if op == "deriveBits" {
+        128
+    } else {
+        0
+    }
+}
+
 fn check_key_ops(usage: Option[String], ops: List[String]) -> Result[(), Error] {
     let sig = is(usage, "sig")
     let enc = is(usage, "enc")
-    let mut names: set.Set[String] = set.new()
+    let mut seen: u8 = 0
+    let mut unknown = unknown_names()
     for op in ops {
-        if !set.insert(mut names, clone(op)) {
+        let bit = key_op_bit(op)
+        if (sig && bit & SIGNATURE_OPS == 0) || (enc && (bit == 0 || bit & SIGNATURE_OPS != 0)) {
             return Error(BadKey)
         }
-        if sig && op != "sign" && op != "verify" {
+        let fresh = if bit == 0 {
+            record_unknown(mut unknown, op)
+        } else {
+            seen & bit == 0
+        }
+        if !fresh {
             return Error(BadKey)
         }
-        if enc
-            && op != "encrypt"
-            && op != "decrypt"
-            && op != "wrapKey"
-            && op != "unwrapKey"
-            && op != "deriveKey"
-            && op != "deriveBits" {
-            return Error(BadKey)
-        }
+        seen |= bit
     }
     Ok(())
 }
@@ -1456,42 +1571,43 @@ pub fn jwk_hmac(text: String) -> Result[HmacKey, Error] {
     read_jwk(text, jwk_hmac_key)
 }
 
-type SetSeen {
-    keys: Option[List[JwkSeen]],
+type SetSeen[T] {
+    keys: Option[List[T]],
+    refused: Option[Error],
     dup: bool,
-    seen: u32,
     unknown: UnknownNames
 }
 
-fn read_set_seen(s: String, mut c: json.Cursor) -> Result[SetSeen, json.Error] {
-    let seed = SetSeen(keys: None, dup: false, seen: 0, unknown: unknown_names())
-    json.record_of(
+// Each key is decoded as it is read, so a set holds one JwkSeen at a time. The first
+// refusal is kept until the whole document has parsed: malformed JSON outranks it.
+fn read_keys[T](
+    s: String,
+    mut c: json.Cursor,
+    mut st: SetSeen[T],
+    decode: scoped fn(take JwkSeen) -> Result[Option[T], Error],
+) -> Result[(), json.Error] {
+    let mut keys: List[T] = list.new()
+    let mut refused: Option[Error] = None
+    json.visit_array(
         s,
         mut c,
-        take seed,
-        fn(
-            key: String,
-            input: String,
-            mut v: json.Cursor,
-            mut st: SetSeen,
-        ) -> Result[(), json.Error] {
-            if key == "keys" {
-                if st.seen & 1 != 0 {
-                    st.dup = true
+        fn(_i: u64, input: String, mut v: json.Cursor) -> Result[json.VisitControl, json.Error] {
+            let j = read_jwk_seen(input, mut v)?
+            if option.is_none(refused) {
+                match decode(take j) {
+                    Ok(Some(take k)) => list.push(mut keys, take k),
+                    Ok(None) => {},
+                    Error(take e) => {
+                        refused = Some(take e)
+                    },
                 }
-                st.seen |= 1
-                let mut keys: List[JwkSeen] = list.new()
-                json.list_of(mut keys, input, mut v, read_jwk_seen)?
-                st.keys = Some(take keys)
-            } else {
-                if !record_unknown(mut st.unknown, key) {
-                    st.dup = true
-                }
-                json.skip_value(input, mut v)?
             }
-            Ok(())
+            Ok(Continue)
         },
-    )
+    )?
+    st.keys = Some(take keys)
+    st.refused = take refused
+    Ok(())
 }
 
 fn read_jwks[T](
@@ -1501,47 +1617,83 @@ fn read_jwks[T](
     if string.byte_len(text) > MAX_JWKS {
         return Error(Malformed(Size))
     }
-    let seen = decode_object(text, read_set_seen)?
-    let SetSeen(keys: raw, dup: dup, seen: _, unknown: _) = take seen
+    let seen = decode_object(
+        text,
+        fn(s: String, mut c: json.Cursor) -> Result[SetSeen[T], json.Error] {
+            let seed: SetSeen[
+                T,
+            ] = SetSeen(keys: None, refused: None, dup: false, unknown: unknown_names())
+            json.record_of(
+                s,
+                mut c,
+                take seed,
+                fn(
+                    key: String,
+                    input: String,
+                    mut v: json.Cursor,
+                    mut st: SetSeen[T],
+                ) -> Result[(), json.Error] {
+                    if key == "keys" {
+                        if option.is_some(st.keys) {
+                            st.dup = true
+                        }
+                        return read_keys(input, mut v, mut st, decode)
+                    }
+                    if !record_unknown(mut st.unknown, key) {
+                        st.dup = true
+                    }
+                    json.skip_value(input, mut v)
+                },
+            )
+        },
+    )?
+    let SetSeen(keys: keys, refused: refused, dup: dup, unknown: _) = take seen
     if dup {
         return Error(Malformed(Duplicate))
     }
-    let Some(take raw_keys) = take raw else {
-        return Error(BadKey)
+    if let Some(take e) = take refused {
+        return Error(take e)
     }
-    let mut keys: List[T] = list.new()
-    for take j in take raw_keys {
-        let usable = decode(take j)?
-        match take usable {
-            Some(take k) => list.push(mut keys, take k),
-            None => {},
-        }
+    match take keys {
+        Some(take usable) => Ok(take usable),
+        None => Error(BadKey),
     }
-    Ok(take keys)
 }
 
 /// Parses a public JWK Set. Keys this module cannot use for JWS verification are
 /// left out (RFC 7517 section 5); any malformed or private key fails the set, and
 /// so does any "oct" key, even if its metadata would otherwise exclude it.
 pub fn jwks_public(text: String) -> Result[PublicKeys, Error] {
-    Ok(PublicKeys(keys: read_jwks(text, jwk_public_usable)?))
+    Ok(public_keys(read_jwks(text, jwk_public_usable)?))
 }
 
 /// Parses an HMAC JWK Set: its usable "oct" keys, each sealed as jwk_hmac seals
 /// one. Other keys are left out; any malformed or private key fails the set.
 pub fn jwks_hmac(text: String) -> Result[HmacKeys, Error] {
-    Ok(HmacKeys(keys: read_jwks(text, jwk_hmac_key)?))
+    Ok(hmac_keys(read_jwks(text, jwk_hmac_key)?))
 }
 
 /// Public keys the caller built, in the order verify_jwt_public selects among them.
-pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys noalloc {
-    PublicKeys(keys: take keys)
+pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys {
+    let by_kid = kid_index(
+        keys,
+        fn(k: PublicKey, mut index: Map[String, Option[u64]], i: u64) {
+            index_kid(mut index, k.kid, i)
+        },
+    )
+    PublicKeys(keys: take keys, by_kid: take by_kid)
 }
 
 /// HMAC keys the caller built, such as several with_kid(hmac_key(s), kid), in
 /// the order verify_jwt_hmac selects among them.
-pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys noalloc {
-    HmacKeys(keys: take keys)
+pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys {
+    let by_kid = kid_index(
+        keys,
+        fn(k: HmacKey, mut index: Map[String, Option[u64]], i: u64) {
+            index_kid(mut index, k.kid, i)
+        },
+    )
+    HmacKeys(keys: take keys, by_kid: take by_kid)
 }
 
 /// The number of usable public keys in the set.
@@ -1557,19 +1709,8 @@ pub fn hmac_len(keys: HmacKeys) -> u64 noalloc {
 /// Selects the unique public key with `kid`. Returns `NoKey` if none matches or
 /// `AmbiguousKey` if more than one key carries `kid`.
 pub fn find_public_by_kid(keys: PublicKeys, kid: String) -> Result[PublicKey, Error] {
-    let mut hit: Option[u64] = None
-    for i in 0 .. list.len(keys.keys) {
-        if is(keys.keys[i].kid, kid) {
-            if hit != None {
-                return Error(AmbiguousKey)
-            }
-            hit = Some(i)
-        }
-    }
-    match hit {
-        Some(i) => Ok(clone(view keys.keys[i])),
-        None => Error(NoKey),
-    }
+    let i = find_kid(keys.keys, keys.by_kid, kid, public_has_kid)?
+    Ok(clone(view keys.keys[i]))
 }
 
 /// Returns the subset of `keys` matching optional `kid` and optional `alg`.
@@ -1593,7 +1734,7 @@ pub fn filter_public(keys: PublicKeys, kid: Option[String], alg: Option[Alg]) ->
             list.push(mut out, clone(k))
         }
     }
-    PublicKeys(keys: take out)
+    public_keys(take out)
 }
 
 fn check_b64_member(m: Option[String]) -> Result[String, Error] {
@@ -1611,10 +1752,14 @@ fn check_b64_member(m: Option[String]) -> Result[String, Error] {
     Ok(clone(text))
 }
 
-fn b64url_string(data: Bytes) -> String {
-    let mut out = string.with_capacity(encoded_len(list.len(data)))
-    base64.encode_url(mut out, data, false)
-    out
+fn push_ec_point(mut out: String, crv: String, x: Bytes, y: Bytes) {
+    string.push(mut out, "{\"crv\":\"")
+    string.push(mut out, crv)
+    string.push(mut out, "\",\"kty\":\"EC\",\"x\":\"")
+    base64.encode_url(mut out, x, false)
+    string.push(mut out, "\",\"y\":\"")
+    base64.encode_url(mut out, y, false)
+    string.push(mut out, "\"}")
 }
 
 fn sha256_b64url(text: String) -> String {
@@ -1722,23 +1867,26 @@ pub fn jwk_thumbprint(text: String) -> Result[String, Error] {
 /// Computes the RFC 7638 / RFC 8037 SHA-256 JWK Thumbprint (unpadded base64url)
 /// of a validated `PublicKey`.
 pub fn public_thumbprint(k: PublicKey) -> String {
-    let canon = match view k.material {
-        EdPoint(x) => canonical_okp("Ed25519", b64url_string(x)),
+    let mut canon = string.with_capacity(192)
+    match view k.material {
+        EdPoint(x) => {
+            string.push(mut canon, "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"")
+            base64.encode_url(mut canon, x, false)
+            string.push(mut canon, "\"}")
+        },
         EcP256Point(
             pt,
-        ) => canonical_ec(
-            "P-256",
-            b64url_string(list.slice(pt, 1, 33)),
-            b64url_string(list.slice(pt, 33, 65)),
-        ),
+        ) => push_ec_point(mut canon, "P-256", list.slice(pt, 1, 33), list.slice(pt, 33, 65)),
         EcP384Point(
             pt,
-        ) => canonical_ec(
-            "P-384",
-            b64url_string(list.slice(pt, 1, 49)),
-            b64url_string(list.slice(pt, 49, 97)),
-        ),
-        RsaPublic(n, e) => canonical_rsa(b64url_string(e), b64url_string(n)),
+        ) => push_ec_point(mut canon, "P-384", list.slice(pt, 1, 49), list.slice(pt, 49, 97)),
+        RsaPublic(n, e) => {
+            string.push(mut canon, "{\"e\":\"")
+            base64.encode_url(mut canon, e, false)
+            string.push(mut canon, "\",\"kty\":\"RSA\",\"n\":\"")
+            base64.encode_url(mut canon, n, false)
+            string.push(mut canon, "\"}")
+        },
     }
     sha256_b64url(canon)
 }

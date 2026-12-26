@@ -15,8 +15,7 @@ JWK thumbprints ([RFC 7638](https://www.rfc-editor.org/rfc/rfc7638),
 ```
 pub type Alg: key = Hs256 | EdDsa | Es256 | Rs256 | Hs384 | Hs512 | Es384 | Ps256
 pub type Allow: shareable + send { first: Alg, rest: List[Alg] }
-pub type Claim: send = Iss | Aud | Exp | Sub
-pub type ClaimFilter: send { iss_any: List[String], aud_any: List[String], sub: Option[String] }
+pub type Claim: send = Iss | Aud | Exp
 pub opaque type PublicKey: shareable + send
 pub opaque type PublicKeys: shareable + send
 pub opaque type HmacKey: send
@@ -28,6 +27,7 @@ pub fn alg_name(a: Alg) -> String noalloc
 pub fn parse_alg(s: String) -> Option[Alg] noalloc
 pub fn allow(a: Alg) -> Allow noalloc
 pub fn allow_many(first: Alg, take rest: List[Alg]) -> Allow noalloc
+pub fn with_alg(take k: HmacKey, alg: Alg) -> Result[HmacKey, Error] noalloc
 pub fn p256_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error]
 pub fn p384_key(x: Bytes, y: Bytes) -> Result[PublicKey, Error]
 pub fn public_with_kid(take k: PublicKey, take kid: String) -> PublicKey noalloc
@@ -36,18 +36,39 @@ pub fn public_kid(k: PublicKey) -> Option[String]
 pub fn public_alg(k: PublicKey) -> Option[Alg] noalloc
 pub fn peek_header(token: String) -> Result[Header, Error]
 pub fn verify_jws_public(token: String, accept: Allow, k: PublicKey) -> Result[Jws, Error]
+pub fn verify_jws_public_set(token: String, accept: Allow, keys: PublicKeys) -> Result[Jws, Error]
+pub fn verify_jws_with(
+    token: String,
+    accept: Allow,
+    verify: scoped fn(Header, Bytes, Bytes) -> Result[bool, Error],
+) -> Result[Jws, Error]
+pub fn jws_claims(take verified: Jws) -> Result[Jwt, Error]
 pub fn verify_jwt_public(token: String, r: Rules, keys: PublicKeys) -> Result[Jwt, Error]
 pub fn verify_jws_hmac(token: String, accept: Allow, k: HmacKey) -> Result[Jws, Error]
+pub fn verify_jws_hmac_set(token: String, accept: Allow, keys: HmacKeys) -> Result[Jws, Error]
 pub fn verify_jwt_hmac(token: String, r: Rules, keys: HmacKeys) -> Result[Jwt, Error]
-pub fn check_claims_filter(claims: Claims, filter: ClaimFilter) -> Result[(), Error] noalloc
 pub fn sign_jws(s: Signer, mut out: String, header: String, payload: Bytes) -> Result[(), Error]
 pub fn sign_jwt(s: Signer, mut out: String, claims: String) -> Result[(), Error]
+pub fn sign_jws_with(
+    alg: Alg,
+    mut out: String,
+    header: String,
+    payload: Bytes,
+    sign: scoped fn(Bytes) -> Result[Bytes, Error],
+) -> Result[(), Error]
+pub fn sign_jwt_with(
+    alg: Alg,
+    kid: Option[String],
+    mut out: String,
+    claims: String,
+    sign: scoped fn(Bytes) -> Result[Bytes, Error],
+) -> Result[(), Error]
 pub fn jwk_public(text: String) -> Result[PublicKey, Error]
 pub fn jwks_public(text: String) -> Result[PublicKeys, Error]
 pub fn jwk_hmac(text: String) -> Result[HmacKey, Error]
 pub fn jwks_hmac(text: String) -> Result[HmacKeys, Error]
-pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys noalloc
-pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys noalloc
+pub fn public_keys(take keys: List[PublicKey]) -> PublicKeys
+pub fn hmac_keys(take keys: List[HmacKey]) -> HmacKeys
 pub fn public_len(keys: PublicKeys) -> u64 noalloc
 pub fn hmac_len(keys: HmacKeys) -> u64 noalloc
 pub fn find_public_by_kid(keys: PublicKeys, kid: String) -> Result[PublicKey, Error]
@@ -85,7 +106,7 @@ Each invariant is a property of the types, not a caller's discipline.
    `hmac_key`, `jwk_hmac` or `jwks_hmac`. The public and HMAC verifiers take only their own
    key type, so an RSA public key can never be used as an HMAC key, the RFC 8725 §2.1
    confusion. Each key also records its family (RSA, EC P-256, EC P-384 or OKP) and, from a
-   JWK `alg` or `public_with_alg`, an optional pinned algorithm. A header whose algorithm is
+   JWK `alg`, `public_with_alg` or `with_alg`, an optional pinned algorithm. A header whose algorithm is
    of another family, or differs from the pin, gives `WrongKey`.
 3. **Constant-time MAC.** The runtime checks HMAC tags against `Secret[Bytes]` keys.
    It requires the key minimum in the table for both signing and verification.
@@ -100,9 +121,10 @@ Each invariant is a property of the types, not a caller's discipline.
    - `aud` is a string or an array of strings. When `Rules.aud` is set it must be listed;
      when it is not and the token has `aud`, the token is refused, since RFC 7519 §4.1.3
      says a recipient that does not identify itself with a value in `aud` must reject it.
+   - An `aud` that is present but empty names nobody and always gives `Mismatch(Aud)`.
    Leeway is added to the trusted clock with saturation, so no claim value can overflow it.
    NumericDate values must be non-negative integers; fractions and negatives are `Malformed(Json)`.
-5. **One key per `kid`.** `verify_jwt_public` and `verify_jwt_hmac` select exactly one key. Two keys with
+5. **One key per `kid`.** Verification against a set selects exactly one key. Two keys with
    the token's `kid` give `AmbiguousKey`; no match gives `NoKey`. A token without `kid`
    selects the set's only key, and is `AmbiguousKey` when the set holds more than one.
    An empty set gives `NoKey`.
@@ -138,10 +160,15 @@ header has been fully admitted, and claims are read only after the signature ver
   repeated or missing `kid` when a token selects among them (invariant 5).
 - `verify_jwt_public` and `verify_jwt_hmac` apply the same allowlist, key family,
   signature and claim checks. The returned `Jwt` includes the protected header's `typ`
-  for callers that apply their own token-type policy. `check_claims_filter` adds optional
-  multi-issuer, multi-audience and subject checks on verified `Claims`. `peek_header` parses
-  the protected header without verifying the signature, for key selection before calling a
-  verifier.
+  for callers that apply their own token-type policy. A caller whose claim policy differs from
+  `Rules`, such as several issuers or a required subject, verifies with `verify_jws_public_set`
+  or `verify_jws_hmac_set`, reads the claims with `jws_claims` and applies its own checks;
+  `jws_claims` itself checks no time, issuer or subject.
+- `peek_header` parses a token as a verifier does and returns its protected header without
+  verifying the signature, for key selection before calling a verifier.
+- `verify_jws_with` hands the header, signing input and signature of an admitted token to a
+  caller's verifier, such as a remote key service. That verifier must bind its key to the
+  header's `alg`; every other entry point does so itself (invariant 2).
 - A JWK with private members (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`) is `PrivateKey`, and
   a set holding one is refused as a whole: a published key set that leaks a private key is
   a configuration error, not a key to skip.
@@ -168,7 +195,9 @@ inside `Secret[Bytes]` and expose no raw-key thumbprint accessor.
 `sign_jws` takes the protected header text as given, so the signing input is the caller's
 exact bytes (RFC 7515 A.1's CRLFs survive). The header must parse under the rules above
 and name the signer's algorithm, otherwise `WrongKey`. `sign_jwt` writes
-`{"alg":…,"typ":"JWT"}` plus the signer's `kid`. Both append the compact token to `out`;
+`{"alg":…,"typ":"JWT"}` plus the signer's `kid`. `sign_jws_with` and `sign_jwt_with` do the
+same with a caller's signer, which receives the signing input and returns the RFC 7518
+signature octets; they are how `Es384` and `Ps256` tokens are signed elsewhere. All append the compact token to `out`;
 the signing input is the appended header and payload segments, never what `out` held
 before. An error leaves `out` at its entry length. `alg_name(alg)` returns the
 algorithm's static spelling and allocates nothing.
@@ -186,4 +215,6 @@ algorithm's static spelling and allocates nothing.
 `core/std/tests/jwt.hirsel` checks RFC 7515 A.1–A.3, RFC 8037 A.3–A.4, RFC 7517 A.1–A.3,
 RFC 7638 §3.1 JWK thumbprints, and Python-generated HS384, HS512, ES384 and PS256 tokens.
 It also covers `alg: none`, MAC/RSA and P-256/P-384 key confusion, the expiry and audience
-rules, and malformed headers.
+rules, and malformed headers. `core/std/tests/jwt_conformance.hirsel` runs the Wycheproof
+`json_web_signature` and `json_web_key` vectors and the RFC 7520 §4 examples, refuses correctly
+tagged tokens for their content, and refuses every cut and changed character of a token.
