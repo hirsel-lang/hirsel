@@ -71,7 +71,7 @@ fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool
     dlist_push(head, ticket, rt.offset_of(RingTicket, prev))
     spin_unlock(channel_lock(p))
     let connection = rt.borrow(ChannelCommon, p).rows != 0
-    if connection {
+    if connection && rt.borrow(ConnChannel, p).copy_only == 0 {
         unlock(p + rt.offset_of(ConnChannel, transfer_lock))
     }
     let mut again = true
@@ -89,9 +89,8 @@ fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool
             && test_sim(ctx) == 0
             && (deadline == 0xffffffffffffffff || clock != 0 || now() < deadline)
     }
-    if connection {
-        lock(p + rt.offset_of(ConnChannel, transfer_lock))
-    }
+    // Only the ring lock protects the ticket. The next receive attempt
+    // takes the transfer lock, if needed, after checking cancellation.
     spin_lock(channel_lock(p))
     dlist_unlink(head, ticket, rt.offset_of(RingTicket, prev))
     rt.atomic_load64(ticket + rt.offset_of(RingTicket, word), Acquire) != 0
@@ -133,16 +132,20 @@ pub fn hirsel_core_conn_send(
                 && cost <= rt.borrow(ConnChannel, p).room
                 && send_order(ctx, p, ticket, cost) {
                 let item = connection_slot(p, n)
-                // Reserve the slot and room against shared waiters until publication.
                 let conn = rt.borrow_mut(ConnChannel, p)
-                let cap = conn.common.capacity
-                conn.common.capacity = cap - 1
-                conn.room = conn.room - cost
-                spin_unlock(channel_lock(p))
                 rt.store64(item, cost)
-                pack_item(ctx, rows, data, item + 8, rt.borrow(ChannelCommon, p).stride - 8)
-                spin_lock(channel_lock(p))
-                conn.common.capacity = cap
+                if conn.copy_only != 0 {
+                    rt.copy(item + 8, data, conn.common.stride - 8)
+                } else {
+                    // Reserve the slot and room against shared waiters until publication.
+                    let cap = conn.common.capacity
+                    conn.common.capacity = cap - 1
+                    conn.room = conn.room - cost
+                    spin_unlock(channel_lock(p))
+                    pack_item(ctx, rows, data, item + 8, rt.borrow(ChannelCommon, p).stride - 8)
+                    spin_lock(channel_lock(p))
+                    conn.common.capacity = cap
+                }
                 rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
                 progress(ctx)
                 owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
@@ -154,8 +157,7 @@ pub fn hirsel_core_conn_send(
                     enqueue_room(p, ticket)
                 }
             }
-            unlock_ring(p, owed)
-            unlock(p + rt.offset_of(ConnChannel, transfer_lock))
+            unlock_connection(p, owed)
             if status != 0u8 {
                 hirsel_core_raise_builtin(ctx, 1u8, site)
             }
@@ -179,116 +181,4 @@ pub fn hirsel_core_conn_send(
         },
         status: status,
     )
-}
-
-@private_kernel
-fn receive_item(
-    ctx: u64,
-    p: u64,
-    data: u64,
-    site: u64,
-    wait: bool,
-    timed: bool,
-    clock: u64,
-    deadline: u64,
-) -> ReceiveOutcome noalloc {
-    let ticket = rt.stack_alloc(24, 8)
-    let virtual = if timed {
-        pin_timer(ctx, clock)
-    } else {
-        0
-    }
-    if virtual != 0 {
-        arm(virtual, ticket, deadline, 0)
-    }
-    let mut r = ReceiveOutcome(kind: 3, available: 0)
-    let mut waiting = true
-    while waiting {
-        waiting = false
-        if wait && hirsel_core_poll_cancel(ctx, site) != 0u8 {
-            r.kind = 256
-        } else if virtual != 0 && clock_withdrawn(virtual) {
-            hirsel_core_raise_builtin(ctx, 1u8, site)
-            r.kind = 256
-        } else {
-            lock_connection(ctx, p)
-            let mut owed = 0
-            let n = hirsel_core_channel_depth(p)
-            if n != 0 {
-                let cost = rt
-                    .load64(ring_slot(p, rt.borrow(ConnChannel, p).ring.head, bytes[ConnChannel]))
-                let payer = rt.borrow(DirectContext, ctx).payer
-                spin_unlock(channel_lock(p))
-                let admission = if cost == 0 {
-                    Allocation(ptr: payer, requested: 0, available: 0)
-                } else {
-                    debit(payer, cost, false)
-                }
-                if admission.ptr == 0 {
-                    spin_lock(channel_lock(p))
-                    if rt.borrow(ConnChannel, p).ring.receivers != 0 {
-                        owed = channel_wake(
-                            p,
-                            false,
-                            false,
-                            rt.borrow(DirectContext, ctx).unit_root,
-                        )
-                    }
-                    r = ReceiveOutcome(kind: 2 | (cost << 16), available: admission.available)
-                } else {
-                    rt.copy(
-                        data,
-                        ring_step(p, channel_head(p), bytes[ConnChannel]) + 8,
-                        rt.borrow(ChannelCommon, p).stride - 8,
-                    )
-                    move_owners(ctx, rt.borrow(ChannelCommon, p).rows, data, admission.ptr, false)
-                    spin_lock(channel_lock(p))
-                    let conn = rt.borrow_mut(ConnChannel, p)
-                    conn.room = conn.room + cost
-                    rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n - 1, Release)
-                    progress(ctx)
-                    owed = wake_room(p)
-                    if n > 1 && rt.borrow(ConnChannel, p).ring.receivers != 0 {
-                        owed = owed
-                            | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
-                    }
-                    r.kind = 0
-                }
-            } else if rt.atomic_load64(p + rt.offset_of(ChannelCommon, refs), Acquire) == 1 {
-                r.kind = 1
-            }
-            waiting = wait && r.kind == 3
-            if waiting && timed {
-                let time = if clock == 0 {
-                    now()
-                } else {
-                    timer_read(ctx, virtual, clock, 11u8)
-                }
-                waiting = time < deadline
-            }
-            if waiting {
-                let at = if timed {
-                    deadline
-                } else {
-                    0xffffffffffffffff
-                }
-                let signalled = park_channel(ctx, p, false, virtual, at)
-                if signalled
-                    && (
-                        hirsel_core_cancel_visible(ctx) != 0u8
-                            || (virtual != 0 && clock_withdrawn(virtual))
-                    ) {
-                    owed = owed
-                        | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
-                }
-            }
-            unlock_ring(p, owed)
-            unlock(p + rt.offset_of(ConnChannel, transfer_lock))
-        }
-    }
-    if virtual != 0 {
-        retire(virtual, ticket)
-        hirsel_core_provider_unpin(virtual)
-    }
-    r
 }

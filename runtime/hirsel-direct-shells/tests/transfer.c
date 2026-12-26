@@ -185,8 +185,37 @@ static void crossing_bounds(Word ctx) {
     assert(!hirsel_core_conn_new(ctx, 3, 0, seq, UINT64_MAX / 3, 0).sender);
 }
 
+// A fixed envelope can carry a client. Receiving it transfers the handle,
+// while closing over an unread copy must still release that copy's hold.
+static void fixed_envelope(Word ctx) {
+    Word initial = available(ctx);
+    Word client[] = {8, 1, 0, 0};
+    Channel ask = hirsel_core_conn_new(ctx, 2, 0, (Word[]){16, (Word)client, 1}, 16, 0);
+    Channel reply = hirsel_core_conn_new(ctx, 1, 0, (Word[]){8, 0, 0}, 8, 0);
+    assert(ask.sender && reply.sender);
+    for (Word i = 1; i <= 2; ++i) {
+        Word request[] = {i, hirsel_core_conn_client(reply.sender)};
+        post(ctx, ask, request);
+    }
+    Word got[2] = {0};
+    receive(ctx, ask, got);
+    assert(got[0] == 1 && got[1] == reply.sender);
+    close_pair(ctx, ask);
+    hirsel_core_client_drop(ctx, reply.sender);
+    Transfer sent = hirsel_core_conn_send(ctx, got[1], &got[0], 0, false);
+    assert(!sent.status && !sent.kind);
+    hirsel_core_client_drop(ctx, got[1]);
+    Word answer = 0;
+    receive(ctx, reply, &answer);
+    assert(answer == 1);
+    assert(hirsel_core_conn_receive(ctx, reply.receiver, &answer, 0, false).first == 1);
+    assert(!hirsel_core_inbox_drop(ctx, reply.receiver));
+    assert(available(ctx) == initial);
+}
+
 static void compact(Word ctx) {
     crossing_bounds(ctx);
+    fixed_envelope(ctx);
     Channel narrow = hirsel_core_conn_new(ctx, 1, 15, seq, 24, 0);
     Channel fit = hirsel_core_conn_new(ctx, 1, 16, seq, 24, 0);
     Word original = allocate(ctx, N, N), buf[] = {original, 9, N};

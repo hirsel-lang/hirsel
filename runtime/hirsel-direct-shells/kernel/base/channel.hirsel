@@ -41,7 +41,8 @@ type ConnChannel {
     watch: u64,
     transfer_lock: u64,
     room: u64,
-    padding: Inline[u64, 2],
+    copy_only: u64,
+    padding: u64,
 }
 
 type RingTicket {
@@ -101,7 +102,8 @@ fn channel_layout_ok() -> bool noalloc {
         && rt.offset_of(ConnChannel, watch) == 88
         && rt.offset_of(ConnChannel, transfer_lock) == 96
         && rt.offset_of(ConnChannel, room) == 104
-        && rt.offset_of(ConnChannel, padding) == 112
+        && rt.offset_of(ConnChannel, copy_only) == 112
+        && rt.offset_of(ConnChannel, padding) == 120
         && bytes[RingTicket] == 56
         && rt.offset_of(RingTicket, next) == 0
         && rt.offset_of(RingTicket, ctx) == 8
@@ -228,9 +230,7 @@ fn unlock_ring(p: u64, owed: u64) noalloc {
     }
 }
 
-// Connections derive their tail from head and depth. The transfer lock
-// serializes transfers and close across packing or admission. Take it before
-// the ring lock and release both before parking on a ticket.
+// Connections derive their tail from head and depth.
 @private_kernel
 fn connection_slot(p: u64, offset: u64) -> u64 noalloc {
     let conn = rt.borrow(ConnChannel, p)
@@ -247,15 +247,51 @@ fn connection_slot(p: u64, offset: u64) -> u64 noalloc {
     )
 }
 
+// Flat values and handles move by copying the envelope. Keep the descriptor
+// for send validation and for dropping unread handles on close. Sequences,
+// tagged variants and padding still go through the full packer.
+@private_kernel
+fn copy_only_rows(rows: u64) -> u64 noalloc {
+    let mut row = rt.load64(rows)
+    let end = row + 32 * rt.load64(rows + 8)
+    let mut fixed = 1
+    while row < end && fixed != 0 {
+        let kind = rt.load32(row + 8)
+        if rt.load32(row + 12) != 0
+            || (kind != 1 && kind != 3 && kind != 4 && kind != 5 && kind != 6
+                && kind != 129 && kind != 130) {
+            fixed = 0
+        }
+        row = row + 32
+    }
+    fixed
+}
+
+// A copy runs entirely under the ring lock, just like a plain channel.
+// Only packing or admitting outside that lock needs a second lock across
+// the transfer. Each connection uses the same protocol for its lifetime.
 @private_kernel
 fn lock_connection(ctx: u64, p: u64) noalloc {
-    lock(p + rt.offset_of(ConnChannel, transfer_lock))
+    if rt.borrow(ConnChannel, p).copy_only == 0 {
+        lock(p + rt.offset_of(ConnChannel, transfer_lock))
+    }
     spin_lock(channel_lock(p))
     // A refund posted before the item, room or close must be visible first.
     while rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) != 0 {
         spin_unlock(channel_lock(p))
         hirsel_core_refunds_drain(ctx)
         spin_lock(channel_lock(p))
+    }
+}
+
+@private_kernel
+fn unlock_connection(p: u64, owed: u64) noalloc {
+    spin_unlock(channel_lock(p))
+    if rt.borrow(ConnChannel, p).copy_only == 0 {
+        unlock(p + rt.offset_of(ConnChannel, transfer_lock))
+    }
+    if owed != 0 {
+        notify_pool(owed)
     }
 }
 
@@ -643,6 +679,7 @@ pub fn hirsel_core_conn_new(
         if r.sender != 0 {
             let conn = rt.borrow_mut(ConnChannel, r.sender)
             conn.common.rows = rows_for(ctx, cross)
+            conn.copy_only = copy_only_rows(conn.common.rows)
             conn.room = room
             conn.limit = room
         }
@@ -675,6 +712,129 @@ pub fn hirsel_core_conn_send_rec(
 ) -> SendOutcome noalloc {
     rt.store64(word, 0)
     hirsel_core_conn_send(ctx, p, data, site, true)
+}
+
+@private_kernel
+fn receive_item(
+    ctx: u64,
+    p: u64,
+    data: u64,
+    site: u64,
+    wait: bool,
+    timed: bool,
+    clock: u64,
+    deadline: u64,
+) -> ReceiveOutcome noalloc {
+    let ticket = rt.stack_alloc(24, 8)
+    let virtual = if timed {
+        pin_timer(ctx, clock)
+    } else {
+        0
+    }
+    if virtual != 0 {
+        arm(virtual, ticket, deadline, 0)
+    }
+    let mut r = ReceiveOutcome(kind: 3, available: 0)
+    let mut waiting = true
+    while waiting {
+        waiting = false
+        if wait && hirsel_core_poll_cancel(ctx, site) != 0u8 {
+            r.kind = 256
+        } else if virtual != 0 && clock_withdrawn(virtual) {
+            hirsel_core_raise_builtin(ctx, 1u8, site)
+            r.kind = 256
+        } else {
+            lock_connection(ctx, p)
+            let mut owed = 0
+            let n = hirsel_core_channel_depth(p)
+            if n != 0 {
+                let cost = rt
+                    .load64(ring_slot(p, rt.borrow(ConnChannel, p).ring.head, bytes[ConnChannel]))
+                let fixed = rt.borrow(ConnChannel, p).copy_only != 0
+                let payer = rt.borrow(DirectContext, ctx).payer
+                let mut admission = Allocation(ptr: payer, requested: 0, available: 0)
+                if !fixed {
+                    spin_unlock(channel_lock(p))
+                    if cost != 0 {
+                        admission = debit(payer, cost, false)
+                    }
+                }
+                if admission.ptr != 0 {
+                    rt.copy(
+                        data,
+                        ring_step(p, channel_head(p), bytes[ConnChannel]) + 8,
+                        rt.borrow(ChannelCommon, p).stride - 8,
+                    )
+                    if !fixed {
+                        move_owners(ctx, rt.borrow(ChannelCommon, p).rows, data, admission.ptr, false)
+                    }
+                }
+                if !fixed {
+                    spin_lock(channel_lock(p))
+                    if hirsel_core_channel_depth(p) != n || rt.borrow(ChannelCommon, p).open == 0 {
+                        stop(102)
+                    }
+                }
+                if admission.ptr == 0 {
+                    if rt.borrow(ConnChannel, p).ring.receivers != 0 {
+                        owed = channel_wake(
+                            p,
+                            false,
+                            false,
+                            rt.borrow(DirectContext, ctx).unit_root,
+                        )
+                    }
+                    r = ReceiveOutcome(kind: 2 | (cost << 16), available: admission.available)
+                } else {
+                    let conn = rt.borrow_mut(ConnChannel, p)
+                    conn.room = conn.room + cost
+                    rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n - 1, Release)
+                    progress(ctx)
+                    owed = wake_room(p)
+                    if n > 1 && rt.borrow(ConnChannel, p).ring.receivers != 0 {
+                        owed = owed
+                            | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+                    }
+                    r.kind = 0
+                }
+            } else if rt.atomic_load64(p + rt.offset_of(ChannelCommon, refs), Acquire) == 1 {
+                r.kind = 1
+            }
+            waiting = wait && r.kind == 3
+            if waiting && timed {
+                let time = if clock == 0 {
+                    now()
+                } else {
+                    timer_read(ctx, virtual, clock, 11u8)
+                }
+                waiting = time < deadline
+            }
+            if waiting {
+                let at = if timed {
+                    deadline
+                } else {
+                    0xffffffffffffffff
+                }
+                let signalled = park_channel(ctx, p, false, virtual, at)
+                if signalled
+                    && (
+                        hirsel_core_cancel_visible(ctx) != 0u8
+                            || (virtual != 0 && clock_withdrawn(virtual))
+                    ) {
+                    owed = owed
+                        | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+                }
+                unlock_ring(p, owed)
+            } else {
+                unlock_connection(p, owed)
+            }
+        }
+    }
+    if virtual != 0 {
+        retire(virtual, ticket)
+        hirsel_core_provider_unpin(virtual)
+    }
+    r
 }
 
 @private_kernel
