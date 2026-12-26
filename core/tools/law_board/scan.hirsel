@@ -1,0 +1,735 @@
+// Token-kind and nesting-depth-aware Hirsel source scanner shared by `cases.hirsel` and
+// `seeds.hirsel`. Ignores `@test`, `fn`, and `// expect: ` inside strings (including `\(...)`
+// interpolation, byte strings, raw `r#*"..."#*` strings, and `#|` multiline raw string lines),
+// char/byte literals, line comments, nested `/* ... */` block comments, and nested scopes.
+
+const TOK_IDENT: u8 = 1
+
+const TOK_AT: u8 = 2
+
+const TOK_LPAREN: u8 = 3
+
+const TOK_RPAREN: u8 = 4
+
+const TOK_LBRACKET: u8 = 5
+
+const TOK_RBRACKET: u8 = 6
+
+const TOK_LBRACE: u8 = 7
+
+const TOK_RBRACE: u8 = 8
+
+const TOK_COMMA: u8 = 9
+
+const TOK_COLON: u8 = 10
+
+const TOK_COMMENT: u8 = 11
+
+const TOK_OTHER: u8 = 12
+
+type ScanToken {
+    kind: u8,
+    start: u64,
+    end: u64,
+    line_start: bool,
+}
+
+/// One parameter of a top-level `@test` function (`name: kind`).
+type ScannedParam {
+    name: String,
+    kind: String,
+}
+
+/// One top-level `@test` function declaration found in a source file.
+type ScannedTest {
+    name: String,
+    params: List[ScannedParam],
+}
+
+/// Top-level `@test` declarations, dangling `@test` attributes without a following `fn`, and
+/// top-level `// expect: ` directives found in one source file.
+type SourceScan {
+    tests: List[ScannedTest],
+    dangling: u64,
+    directives: List[String],
+}
+
+fn byte_at(src: Bytes, i: u64) -> u8 {
+    if i < list.len(src) {
+        src[i]
+    } else {
+        0u8
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || b == b'_'
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+fn ident_end(src: Bytes, from: u64) -> u64 {
+    let n = list.len(src)
+    let mut i = from
+    while i < n && is_ident_continue(src[i]) {
+        i += 1
+    }
+    i
+}
+
+fn skip_line_end(src: Bytes, from: u64) -> u64 {
+    let n = list.len(src)
+    let mut i = from
+    while i < n && src[i] != b'\n' && src[i] != b'\r' {
+        i += 1
+    }
+    i
+}
+
+fn skip_block_comment(src: Bytes, from: u64) -> u64 {
+    let n = list.len(src)
+    let mut i = from + 2
+    let mut depth = 1u64
+    while i < n && depth > 0 {
+        if src[i] == b'/' && byte_at(src, i + 1) == b'*' {
+            depth += 1
+            i += 2
+        } else if src[i] == b'*' && byte_at(src, i + 1) == b'/' {
+            depth -= 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+// Scans a `"..."` or `b"..."` / `x"..."` literal body starting right after the opening `"` (or
+// after the closing `)` of a `\(...)` interpolation). Returns `(next_index, opened_interp)`.
+fn scan_quoted_fragment(src: Bytes, from: u64, allow_interp: bool) -> (u64, bool) {
+    let n = list.len(src)
+    let mut i = from
+    while i < n {
+        let b = src[i]
+        if b == b'"' {
+            return (i + 1, false)
+        }
+        if b == b'\n' || b == b'\r' {
+            return (i, false)
+        }
+        if b == b'\\' {
+            if i + 1 >= n {
+                return (n, false)
+            }
+            let next = src[i + 1]
+            if allow_interp && next == b'(' {
+                return (i + 2, true)
+            }
+            if next == b'\n' || next == b'\r' {
+                return (i + 1, false)
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    (n, false)
+}
+
+fn raw_hashes(src: Bytes, from: u64) -> Option[u64] {
+    let n = list.len(src)
+    let mut i = from
+    while i < n && src[i] == b'#' {
+        i += 1
+    }
+    if i < n && src[i] == b'"' {
+        Some(i - from)
+    } else {
+        None
+    }
+}
+
+fn skip_raw_string(src: Bytes, body: u64, hashes: u64) -> u64 {
+    let n = list.len(src)
+    let mut i = body
+    while i < n {
+        let b = src[i]
+        if b == b'\n' || b == b'\r' {
+            return i
+        }
+        if b == b'"' && i + 1 + hashes <= n {
+            let mut closes = true
+            for k in 0u64 .. hashes {
+                if src[i + 1 + k] != b'#' {
+                    closes = false
+                    break
+                }
+            }
+            if closes {
+                return i + 1 + hashes
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+fn label_end(src: Bytes, start: u64) -> Option[u64] {
+    if !is_ident_start(byte_at(src, start + 1)) {
+        return None
+    }
+    let stop = ident_end(src, start + 2)
+    if byte_at(src, stop) == b'\'' {
+        None
+    } else {
+        Some(stop)
+    }
+}
+
+fn skip_char_literal(src: Bytes, from: u64) -> u64 {
+    let n = list.len(src)
+    let mut i = from
+    while i < n {
+        let b = src[i]
+        if b == b'\n' || b == b'\r' {
+            return i
+        }
+        if b == b'\'' {
+            return i + 1
+        }
+        if b == b'\\' && i + 1 < n && src[i + 1] != b'\n' && src[i + 1] != b'\r' {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    n
+}
+
+fn skip_format_spec(src: Bytes, from: u64) -> u64 {
+    let n = list.len(src)
+    let mut i = from
+    while i < n {
+        let b = src[i]
+        if b == b')'
+            || b == b'"'
+            || b == b'\n'
+            || b == b'\r'
+            || (b == b'/' && byte_at(src, i + 1) == b'/') {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+fn tokenize_source(text: String) -> List[ScanToken] {
+    let src = string.as_bytes(text)
+    let n = list.len(src)
+    let mut tokens: List[ScanToken] = []
+    // Nesting depths of active `\(...)` string interpolations on the current line.
+    let mut interp_depths: List[u64] = []
+    let mut i = 0u64
+    let mut line_start = true
+    let mut prev_label = false
+    while i < n {
+        while i < n {
+            let b = src[i]
+            if b == b' ' || b == b'\t' {
+                i += 1
+            } else if b == b'\n' {
+                list.truncate(mut interp_depths, 0)
+                line_start = true
+                prev_label = false
+                i += 1
+            } else if b == b'\r' {
+                list.truncate(mut interp_depths, 0)
+                line_start = true
+                prev_label = false
+                i += 1
+                if i < n && src[i] == b'\n' {
+                    i += 1
+                }
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        let at_line_start = line_start
+        let b = src[i]
+        let level = list.len(interp_depths)
+        let bare = level > 0 && interp_depths[level - 1] == 0
+
+        if bare && b == b')' {
+            list.truncate(mut interp_depths, level - 1)
+            let (next, more) = scan_quoted_fragment(src, i + 1, true)
+            if more {
+                list.push(mut interp_depths, 0u64)
+            }
+            i = next
+            line_start = false
+            prev_label = false
+            continue
+        }
+        if bare && b == b':' && byte_at(src, i + 1) != b':' && !prev_label {
+            i = skip_format_spec(src, i + 1)
+            line_start = false
+            prev_label = false
+            continue
+        }
+        if b == b'/' && byte_at(src, i + 1) == b'/' {
+            i = skip_line_end(src, i + 2)
+            if level == 0 {
+                list.push(
+                    mut tokens,
+                    ScanToken(kind: TOK_COMMENT, start: start, end: i, line_start: at_line_start),
+                )
+            }
+            line_start = false
+            continue
+        }
+        if b == b'/' && byte_at(src, i + 1) == b'*' {
+            i = skip_block_comment(src, i)
+            line_start = false
+            continue
+        }
+        if at_line_start && level == 0 && b == b'#' && byte_at(src, i + 1) == b'|' {
+            i = skip_line_end(src, i + 2)
+            list.push(
+                mut tokens,
+                ScanToken(kind: TOK_OTHER, start: start, end: i, line_start: at_line_start),
+            )
+            line_start = false
+            prev_label = false
+            continue
+        }
+        if b == b'"' {
+            let (next, more) = scan_quoted_fragment(src, i + 1, true)
+            if level == 0 {
+                list.push(
+                    mut tokens,
+                    ScanToken(
+                        kind: TOK_OTHER,
+                        start: start,
+                        end: start + 1,
+                        line_start: at_line_start,
+                    ),
+                )
+            }
+            if more {
+                list.push(mut interp_depths, 0u64)
+            }
+            i = next
+            line_start = false
+            prev_label = false
+            continue
+        }
+        if b == b'\'' {
+            if let Some(stop) = label_end(src, i) {
+                i = stop
+                if level == 0 {
+                    list.push(
+                        mut tokens,
+                        ScanToken(kind: TOK_OTHER, start: start, end: i, line_start: at_line_start),
+                    )
+                }
+                line_start = false
+                prev_label = true
+                continue
+            }
+            i = skip_char_literal(src, i + 1)
+            if level == 0 {
+                list.push(
+                    mut tokens,
+                    ScanToken(kind: TOK_OTHER, start: start, end: i, line_start: at_line_start),
+                )
+            }
+            line_start = false
+            prev_label = false
+            continue
+        }
+        if is_ident_start(b) {
+            if (b == b'b' || b == b'x') && byte_at(src, i + 1) == b'"' {
+                let (next, _) = scan_quoted_fragment(src, i + 2, false)
+                i = next
+                if level == 0 {
+                    list.push(
+                        mut tokens,
+                        ScanToken(kind: TOK_OTHER, start: start, end: i, line_start: at_line_start),
+                    )
+                }
+                line_start = false
+                prev_label = false
+                continue
+            }
+            if b == b'b' && byte_at(src, i + 1) == b'\'' {
+                i = skip_char_literal(src, i + 2)
+                if level == 0 {
+                    list.push(
+                        mut tokens,
+                        ScanToken(kind: TOK_OTHER, start: start, end: i, line_start: at_line_start),
+                    )
+                }
+                line_start = false
+                prev_label = false
+                continue
+            }
+            if b == b'r' {
+                if let Some(h) = raw_hashes(src, i + 1) {
+                    i = skip_raw_string(src, i + 2 + h, h)
+                    if level == 0 {
+                        list.push(
+                            mut tokens,
+                            ScanToken(
+                                kind: TOK_OTHER,
+                                start: start,
+                                end: i,
+                                line_start: at_line_start,
+                            ),
+                        )
+                    }
+                    line_start = false
+                    prev_label = false
+                    continue
+                }
+            }
+            if b == b'b' && byte_at(src, i + 1) == b'r' {
+                if let Some(h) = raw_hashes(src, i + 2) {
+                    i = skip_raw_string(src, i + 3 + h, h)
+                    if level == 0 {
+                        list.push(
+                            mut tokens,
+                            ScanToken(
+                                kind: TOK_OTHER,
+                                start: start,
+                                end: i,
+                                line_start: at_line_start,
+                            ),
+                        )
+                    }
+                    line_start = false
+                    prev_label = false
+                    continue
+                }
+            }
+            i = ident_end(src, i + 1)
+            if level == 0 {
+                list.push(
+                    mut tokens,
+                    ScanToken(kind: TOK_IDENT, start: start, end: i, line_start: at_line_start),
+                )
+            }
+            line_start = false
+            prev_label = false
+            continue
+        }
+        if is_digit(b) {
+            i = ident_end(src, i + 1)
+            if level == 0 {
+                list.push(
+                    mut tokens,
+                    ScanToken(kind: TOK_OTHER, start: start, end: i, line_start: at_line_start),
+                )
+            }
+            line_start = false
+            prev_label = false
+            continue
+        }
+        if b >= 0x80u8 {
+            while i < n && src[i] >= 0x80u8 {
+                i += 1
+            }
+            if level == 0 {
+                list.push(
+                    mut tokens,
+                    ScanToken(kind: TOK_OTHER, start: start, end: i, line_start: at_line_start),
+                )
+            }
+            line_start = false
+            prev_label = false
+            continue
+        }
+        let kind = if b == b'@' {
+            TOK_AT
+        } else if b == b'(' {
+            TOK_LPAREN
+        } else if b == b')' {
+            TOK_RPAREN
+        } else if b == b'[' {
+            TOK_LBRACKET
+        } else if b == b']' {
+            TOK_RBRACKET
+        } else if b == b'{' {
+            TOK_LBRACE
+        } else if b == b'}' {
+            TOK_RBRACE
+        } else if b == b',' {
+            TOK_COMMA
+        } else if b == b':' && byte_at(src, i + 1) != b':' {
+            TOK_COLON
+        } else {
+            TOK_OTHER
+        }
+        let step = if b == b':' && byte_at(src, i + 1) == b':' {
+            2u64
+        } else {
+            1u64
+        }
+        i += step
+        if level > 0 {
+            if opens_nesting(kind) {
+                interp_depths[level - 1] += 1
+            } else if closes_nesting(kind) && interp_depths[level - 1] > 0 {
+                interp_depths[level - 1] -= 1
+            }
+        } else {
+            list.push(
+                mut tokens,
+                ScanToken(kind: kind, start: start, end: i, line_start: at_line_start),
+            )
+        }
+        line_start = false
+        prev_label = false
+    }
+    tokens
+}
+
+fn opens_nesting(kind: u8) -> bool {
+    kind == TOK_LBRACE || kind == TOK_LPAREN || kind == TOK_LBRACKET
+}
+
+fn closes_nesting(kind: u8) -> bool {
+    kind == TOK_RBRACE || kind == TOK_RPAREN || kind == TOK_RBRACKET
+}
+
+fn token_text(text: String, tok: ScanToken) -> String {
+    string.from(string.slice(text, tok.start, tok.end))
+}
+
+fn token_is(text: String, tok: ScanToken, want: String) -> bool {
+    tok.end - tok.start == string.byte_len(want) && string.slice(text, tok.start, tok.end) == want
+}
+
+fn is_fn_modifier(text: String, tok: ScanToken) -> bool {
+    tok.kind == TOK_IDENT
+        && (
+            token_is(text, tok, "pub")
+                || token_is(text, tok, "pkg")
+                || token_is(text, tok, "secret")
+                || token_is(text, tok, "cold")
+        )
+}
+
+fn record_directive(text: String, tok: ScanToken, mut directives: List[String]) {
+    if tok.kind == TOK_COMMENT && tok.line_start {
+        let line = string.trim(string.slice(text, tok.start, tok.end))
+        if string.starts_with(line, "// expect: ") {
+            list.push(mut directives, string.from(line))
+        }
+    }
+}
+
+fn skip_comments(
+    text: String,
+    tokens: List[ScanToken],
+    start: u64,
+    mut directives: List[String],
+) -> u64 {
+    let n = list.len(tokens)
+    let mut at = start
+    while at < n && tokens[at].kind == TOK_COMMENT {
+        record_directive(text, tokens[at], mut directives)
+        at += 1
+    }
+    at
+}
+
+fn skip_balanced(tokens: List[ScanToken], start: u64) -> (u64, bool) {
+    let n = list.len(tokens)
+    let mut at = start
+    if at >= n || !opens_nesting(tokens[at].kind) {
+        return (at, false)
+    }
+    let mut depth = 0u64
+    while at < n {
+        let kind = tokens[at].kind
+        if opens_nesting(kind) {
+            depth += 1
+        } else if closes_nesting(kind) {
+            depth -= 1
+        }
+        at += 1
+        if depth == 0 {
+            return (at, true)
+        }
+    }
+    (at, false)
+}
+
+fn parse_params(
+    text: String,
+    tokens: List[ScanToken],
+    open_paren: u64,
+) -> (u64, List[ScannedParam], bool) {
+    let n = list.len(tokens)
+    let mut at = open_paren + 1
+    let mut depth = 1u64
+    let mut params: List[ScannedParam] = []
+    let mut seen_colon = false
+    let mut param_name = string.new()
+    let mut param_kind = string.new()
+    let mut prev_kind_ident = false
+    while at < n && depth > 0 {
+        let tok = tokens[at]
+        if tok.kind == TOK_COMMENT {
+            at += 1
+            continue
+        }
+        if depth == 1 && (tok.kind == TOK_COMMA || tok.kind == TOK_RPAREN) {
+            if seen_colon && param_name != "" && param_kind != "" {
+                list.push(mut params, ScannedParam(name: take param_name, kind: take param_kind))
+            }
+            seen_colon = false
+            param_name = string.new()
+            param_kind = string.new()
+            prev_kind_ident = false
+            if tok.kind == TOK_RPAREN {
+                depth = 0
+            }
+            at += 1
+            continue
+        }
+        if opens_nesting(tok.kind) {
+            depth += 1
+        } else if closes_nesting(tok.kind) {
+            depth -= 1
+        }
+        if !seen_colon {
+            if depth == 1 && tok.kind == TOK_COLON {
+                seen_colon = true
+            } else if tok.kind == TOK_IDENT {
+                param_name = token_text(text, tok)
+            }
+        } else {
+            if prev_kind_ident && tok.kind == TOK_IDENT {
+                string.push(mut param_kind, " ")
+            }
+            string.push(mut param_kind, token_text(text, tok))
+            prev_kind_ident = tok.kind == TOK_IDENT
+        }
+        at += 1
+    }
+    (at, params, depth == 0)
+}
+
+fn scan_source_cases(text: String) -> SourceScan {
+    let tokens = tokenize_source(text)
+    let n = list.len(tokens)
+    let mut tests: List[ScannedTest] = []
+    let mut directives: List[String] = []
+    let mut dangling = 0u64
+    let mut depth = 0u64
+    let mut i = 0u64
+    while i < n {
+        let tok = tokens[i]
+        if depth > 0 {
+            if opens_nesting(tok.kind) {
+                depth += 1
+            } else if closes_nesting(tok.kind) {
+                depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if tok.kind == TOK_COMMENT {
+            record_directive(text, tok, mut directives)
+            i += 1
+            continue
+        }
+        if opens_nesting(tok.kind) {
+            depth += 1
+            i += 1
+            continue
+        }
+        if closes_nesting(tok.kind) {
+            i += 1
+            continue
+        }
+        if tok.kind != TOK_AT {
+            i += 1
+            continue
+        }
+        let mut at = i
+        let mut has_test = false
+        let mut unclosed_attr = false
+        while at < n && tokens[at].kind == TOK_AT {
+            at = skip_comments(text, tokens, at + 1, mut directives)
+            if at >= n || tokens[at].kind != TOK_IDENT {
+                break
+            }
+            if token_is(text, tokens[at], "test") {
+                if has_test {
+                    dangling += 1
+                }
+                has_test = true
+            }
+            at = skip_comments(text, tokens, at + 1, mut directives)
+            if at < n && tokens[at].kind == TOK_LPAREN {
+                let (next_at, closed) = skip_balanced(tokens, at)
+                at = next_at
+                if !closed {
+                    unclosed_attr = true
+                    break
+                }
+                at = skip_comments(text, tokens, at, mut directives)
+            }
+        }
+        if !has_test {
+            i = at
+            continue
+        }
+        if unclosed_attr {
+            dangling += 1
+            i = at
+            continue
+        }
+        while at < n && is_fn_modifier(text, tokens[at]) {
+            at = skip_comments(text, tokens, at + 1, mut directives)
+        }
+        if at < n && tokens[at].kind == TOK_IDENT && token_is(text, tokens[at], "fn") {
+            let name_at = skip_comments(text, tokens, at + 1, mut directives)
+            if name_at < n && tokens[name_at].kind == TOK_IDENT {
+                let fn_name = token_text(text, tokens[name_at])
+                let mut sig_at = skip_comments(text, tokens, name_at + 1, mut directives)
+                let mut ok = true
+                if sig_at < n && tokens[sig_at].kind == TOK_LBRACKET {
+                    let (after_generics, closed) = skip_balanced(tokens, sig_at)
+                    sig_at = skip_comments(text, tokens, after_generics, mut directives)
+                    ok = closed
+                }
+                if ok && sig_at < n && tokens[sig_at].kind == TOK_LPAREN {
+                    let (after_params, params, closed) = parse_params(text, tokens, sig_at)
+                    if closed {
+                        list.push(mut tests, ScannedTest(name: fn_name, params: params))
+                    } else {
+                        dangling += 1
+                    }
+                    i = after_params
+                    continue
+                }
+            }
+        }
+        dangling += 1
+        i = at
+    }
+    SourceScan(tests: tests, dangling: dangling, directives: directives)
+}
