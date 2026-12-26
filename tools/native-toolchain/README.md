@@ -33,10 +33,19 @@ The catalog supplies declarations. It does not activate a live provider.
 
 Only entries with an explicit `id` are packet cases. These u32 IDs are stable
 within a provider. `packet.cases` gives inclusive ranges per binding.
-For Vulkan, match family, name and the mask implied by `shape`. The three
+For Vulkan, match family, name, arity and the mask implied by `shape`. The three
 `memcpy` projections name the shared direct `entry`. For Metal, match
 `target`, the selector (defaulting to the entry key) and `returns`, then
 validate operands and receiver membership. Never infer IDs from JSON order.
+
+Vulkan `memcpy` reads (104, mask 1) and ordinary writes (108, mask 2) require
+device retirement. For a mapping used exclusively by one frame slot, wait
+for that slot's fence at acquisition and send 108 with mask 2 and words
+`[address, 0, byte_count, fence_token]` before the next submission. The owner
+checks the live fence belongs to the mapping's device and has no outstanding
+submission. The first successful scoped write binds the whole mapping to that
+fence generation until unmap. The caller must keep all GPU uses of the mapping
+in that slot. Other slots may still be in flight.
 
 Each kit carries both JSON files beside the maps in `toolchain/linux` and
 `toolchain/targets/aarch64-apple-darwin/system`. Each directory's
