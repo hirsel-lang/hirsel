@@ -2358,18 +2358,105 @@ fn check_push_growth(b: ir.Body, n: u64, room: u64) {
     }
 }
 
+const PUSH_GROWTH: String =
+    #|fn fill_bytes(mut out: Bytes, n: u64) -> u64 {
+    #|    for i in 0u64 .. n {
+    #|        list.push(mut out, int.truncate::[u64, u8](i))
+    #|    }
+    #|    list.len(out)
+    #|}
+    #|
+
+fn paused_growth(
+    b: ir.Body,
+    n: u64,
+    room: u64,
+    window: u64,
+    windows: u64,
+) -> (Option[List[u64]], u64, u64, u64, u64, u64, u64, u64) {
+    let mut vm = vm_with_room(room)
+    rn_store(mut vm, RN_WINDOW, window)
+    rn_store(mut vm, RN_WINDOWS, windows)
+    rn_store(mut vm, RN_STEPS, window)
+    let data = rn_alloc(mut vm, 64)
+    let header = loop_list(mut vm, data, 0)
+    rn_store(mut vm, header + 16, 64)
+    let handle = rn_alloc_words(mut vm, [header])
+    let got = rn_exec(mut vm, [], b, [handle, n])
+    let len = rn_load(vm, header + 8)
+    let cap = rn_load(vm, header + 16)
+    assert(rn_load(vm, handle) == header && len <= n && len <= cap)
+    if vm.status == 0 {
+        assert(got == Some([n]) && len == n)
+    } else {
+        assert(got == None && (vm.status == 7 || vm.status == RN_STEPS))
+    }
+    for i in 0u64 .. len {
+        assert(rn_byte(vm, rn_load(vm, header) + i) == i)
+    }
+    (
+        take got,
+        vm.status,
+        len,
+        cap,
+        vm.reserve_calls,
+        rn_load(vm, native.LIMIT),
+        rn_load(vm, RN_STEPS),
+        rn_load(vm, RN_WINDOWS),
+    )
+}
+
 @test
-fn retained_pushes_call_reserve_only_at_capacity() {
-    let (_, _, raw) = wf_lower(
-        #|fn fill_bytes(mut out: Bytes, n: u64) -> u64 {
-        #|    for i in 0u64 .. n {
-        #|        list.push(mut out, int.truncate::[u64, u8](i))
-        #|    }
-        #|    list.len(out)
+fn retained_growth_keeps_lengths_at_task_pauses() {
+    let task =
+        #|fn work(n: u64) -> u64 { n }
+        #|fn main(tasks: Tasks) -> u64 waits {
+        #|    let h = task.spawn(tasks, bytes 65536, 1u64, work)
+        #|    match task.join(take h) { Ok(n) => n, Error(_) => 0 }
         #|}
         #|
-        ,
-    )
+    for metered in [false, true] {
+        let main = if metered {
+            clone(task)
+        } else {
+            "fn main() -> u64 { 0 }\n"
+        }
+        let bodies = cost_bodies("\(PUSH_GROWTH)\(main)")
+        let raw = view bodies[0]
+        let mut tick = false
+        for i in 0u64 .. list.len(raw.insts) {
+            tick = tick || machine.inline_task_guard(raw, i) == Some(true)
+        }
+        assert(tick == metered && calls_runtime(raw, "list_reserve"))
+        let mut known = lower.nothing_known()
+        let Some(done) = lower.reuse_led(raw, mut known) else {
+            fail(graph.print(raw))
+        }
+        assert(calls_runtime(done, "list_reserve"))
+        let mut exhausted = false
+        let mut refused = false
+        let mut grew = false
+        for room in [0u64, 128u64, 384u64] {
+            for n in [0u64, 63u64, 64u64, 65u64, 128u64, 129u64] {
+                for (window, windows) in [(1u64, 63u64), (2u64, 32u64), (3u64, 64u64)] {
+                    let before = paused_growth(raw, n, room, window, windows)
+                    let after = paused_growth(done, n, room, window, windows)
+                    exhausted = exhausted || after.1 == RN_STEPS
+                    refused = refused || after.1 == 7
+                    grew = grew || after.1 == 0 && after.2 == 129 && after.4 == 2
+                    assert(
+                        before == after, "pushes \(n), room \(room), steps \(window) x \(windows)",
+                    )
+                }
+            }
+        }
+        assert(exhausted == metered && refused && grew)
+    }
+}
+
+@test
+fn retained_pushes_call_reserve_only_at_capacity() {
+    let (_, _, raw) = wf_lower(PUSH_GROWTH)
     let done = led_loops(raw)
     let b = view done[0]
     let mut retained = false
@@ -5072,6 +5159,40 @@ const RESTORING_WORDS: String =
     #|}
     #|fn main() -> u64 { 0 }
     #|
+
+@test
+fn bounded_wide_division_preserves_both_words() {
+    let raw = cost_bodies(
+        #|fn scale(x: u64) -> (u64, u64) {
+        #|    let (h, l) = int.mul_wide(x, 257u64)
+        #|    match int.div_wide(h, l, 263u64) { Some(pair) => pair, None => (0, 263) }
+        #|}
+        #|fn main() -> u64 { 0 }
+        #|
+        ,
+    )
+    let done = led_loops(raw)
+    assert(!calls_runtime(raw[0], "u64_div_wide") && calls_runtime(done[0], "u64_div_wide"))
+    for x in [
+        0u64,
+        1u64,
+        262u64,
+        263u64,
+        264u64,
+        int.U64_MAX / 257,
+        int.U64_MAX / 257 + 1,
+        1u64 << 63,
+        int.U64_MAX,
+    ] {
+        let tail = x % 263 * 257
+        let want: Option[List[u64]] = Some([x / 263 * 257 + tail / 263, tail % 263])
+        let mut a = rn_vm()
+        let mut b = rn_vm()
+        assert(rn_body(mut a, raw, 0, [x]) == want)
+        assert(rn_body(mut b, done, 0, [x]) == want)
+        assert(a.status == 0 && b.status == 0)
+    }
+}
 
 @test
 fn restoring_division_keeps_the_rejection_and_both_words() {
