@@ -1,19 +1,24 @@
 # QNS gate
 
-`tools/qns/gate` is a native Hirsel program that qualifies two QUIC Interop Runner (qns) servers:
+`tools/qns/gate` is a native Hirsel program that exercises two QUIC Interop Runner (QNS) endpoints.
 
-- the HQ endpoint, `tools/qns/endpoint.hirsel` on pinned `h3`, `quic` and `bitpack` sources;
-- the live Edge Front HTTP/3 endpoint, `core/programs/wire/qns_h3.hirsel`.
+- `tools/qns/endpoint.hirsel` provides HQ and the HTTP/3 client on pinned `h3`, `quic` and `bitpack` sources.
+- `core/programs/wire/qns_h3.hirsel` serves HTTP/3 through the live Edge Front.
 
 The gate has six modes.
 
-- `loopback` builds both endpoints and runs the seven cases over loopback UDP: handshake,
-  transfer, multiplexing, retry, resumption, zerortt and http3.
+- `loopback` builds both endpoints and runs seven cases over loopback UDP covering handshake,
+  transfer, multiplexing, retry, resumption, zerortt and http3. With `--case http3-loss`, it
+  runs just the QNS client against the standalone HTTP/3 fixture in `endpoint.hirsel`.
+  This uses the same three files and 404 check as the Edge Front case.
 - `image` runs loopback, then builds the full server image from `Dockerfile`.
-- `h3-image` builds only the HTTP/3 image.
-- `interop` runs that image against the pinned quinn and quiche clients in the pinned QUIC Interop
-  Runner (`--qns-runner`, a checkout at the pinned revision). `--case goaway` serves one 1 MiB
-  file from a server that starts its GOAWAY drain when it accepts the request.
+- `h3-image` builds the HTTP/3 server image. Pass the same three source flags as `loopback`
+  to include the HTTP/3 client.
+- `interop` runs that image against pinned quinn and quiche peers in the QUIC Interop
+  Runner (`--qns-runner`, a checkout at the pinned revision). `--roles server` is the default.
+  `--roles client` runs normal and controlled-loss downloads. The scheduled HTTP/3 workflow
+  uses `--roles both` for all three transfers per peer. The server-only `--case goaway` serves
+  one 1 MiB file and starts its GOAWAY drain when it accepts the request.
 - `h3spec` builds the HTTP/3 endpoint and runs h3spec 0.1.15 against it.
 - `h2spec` runs h2spec 2.6.0 in strict mode against the HTTP/2 endpoint built
   and pinned by Linux CI. Its two Exec profiles bind the server and client
@@ -25,17 +30,22 @@ The gate has six modes.
 
 The upstream runner is the oracle for the transfer. It counts handshakes, checks the QUIC version
 and compares every download with its fixture byte for byte. The gate stages the pinned runner
-tree beneath the work directory and edits three exact passages of the copy: the simulator image
-digest, the implementation list, and, for `goaway`, the http3 case's files and server
-environment. Upstream drift in any of those passages refuses the run. A cell passes only when
-all of these hold:
+tree beneath the work directory, pins the simulator and implementations, and sets
+`CLIENT_PARAMS` for each Hirsel client run. For `goaway`, it replaces the http3 case's
+files and server environment. Each edit to a runner source passage requires one exact match.
+Each cell has separate logs and runner results. A passing cell requires the following evidence.
 
-- the runner reports `succeeded` for exactly one `http3` cell naming `hirsel` and the peer;
-- the client-side trace shows the server's EncryptedExtensions ALPN is exactly `h3`;
+- the runner reports `succeeded` for exactly one `http3` cell with the expected server and client
+- the client-side trace shows the server's EncryptedExtensions ALPN is exactly `h3`
+- the Hirsel client, when used, reports negotiated `h3` and the requested number of drops
 - for `goaway`, the client sent one request stream, the server's GOAWAY IDs never increase, and
   the last one is the stream after that request (RFC 9114 §5.2).
 
-Each cell's verdict and evidence go to `interop/matrix.json` in the work directory.
+The `drop-8` client discards the eighth short-header UDP datagram of at least 1,024 bytes from
+the server after issuing the requests. Only that client's receive path drops a packet, before
+QUIC can acknowledge it. The transfer must still finish with all bytes intact. The normal
+client must record zero drops. Each cell's direction, profile, drop count, verdict and evidence
+go to `interop/matrix.json` in the work directory.
 
 ## How h3spec passes
 
@@ -104,9 +114,11 @@ fills one pipe never stalls while the gate reads another.
 
 ## Container entrypoint
 
-`Dockerfile` carries the qns entrypoint inline. An unsupported role or case exits 127. The
-entrypoint also:
+`Dockerfile` carries the QNS entrypoint inline. An unsupported role or case exits 127.
+The entrypoint handles the following steps for supported roles.
 
-- converts the runner's PEM chain and key to DER;
-- mints the fleet KEK;
+- pins the runner's leaf certificate and passes the requested URLs to the client, which
+  downloads each file over one connection into `/downloads`
+- converts the runner's PEM chain and key to DER for the server
+- mints the fleet KEK for the server
 - starts the GOAWAY drain when `SERVER_PARAMS=goaway`.

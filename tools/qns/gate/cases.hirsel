@@ -156,7 +156,14 @@ type Fixture {
     data: Bytes
 }
 
-fn fixtures() -> List[Fixture] {
+fn fixtures(loss_only: bool) -> List[Fixture] {
+    let mut out: List[Fixture] = list.new()
+    for (seed, size) in [("h3-5k", 5120u64), ("h3-10k", 10240u64), ("h3-500k", 512000u64)] {
+        list.push(mut out, Fixture(name: "\(seed).bin", data: payload(seed, size)))
+    }
+    if loss_only {
+        return out
+    }
     let sized: List[
         (String, String, u64),
     ] = [
@@ -168,11 +175,7 @@ fn fixtures() -> List[Fixture] {
         ("resume-4k.bin", "resume", 4096),
         ("early-a.bin", "early-a", 8192),
         ("early-b.bin", "early-b", 32768),
-        ("h3-5k.bin", "h3-5k", 5120),
-        ("h3-10k.bin", "h3-10k", 10240),
-        ("h3-500k.bin", "h3-500k", 512000),
     ]
-    let mut out: List[Fixture] = list.new()
     for (name, seed, size) in sized {
         list.push(mut out, Fixture(name: string.from(name), data: payload(seed, size)))
     }
@@ -232,7 +235,20 @@ type Plan {
     missing: List[String]
 }
 
-fn plans() -> List[Plan] {
+fn plans(loss_only: bool) -> List[Plan] {
+    let mut h3 = Plan(
+        case: "http3",
+        server: "h3",
+        args: ["server-local", "1"],
+        expected: ["h3-5k.bin", "h3-10k.bin", "h3-500k.bin"],
+        missing: ["missing-404.bin"],
+    )
+    if loss_only {
+        h3.case = "http3-loss"
+        h3.server = "hq"
+        h3.args = ["server-local", "http3", "1"]
+        return [h3]
+    }
     let mut mux: List[String] = list.new()
     for i in 0u64 .. 140 {
         list.push(mut mux, mux_name(i))
@@ -280,14 +296,7 @@ fn plans() -> List[Plan] {
             expected: ["hs-1k.bin", "early-a.bin", "early-b.bin"],
             missing: [],
         ),
-        // The runner.serve_edge_h3 Edge Front serving path: 5 KB, 10 KB, 500 KB and a 404.
-        Plan(
-            case: "http3",
-            server: "h3",
-            args: ["server-local", "1"],
-            expected: ["h3-5k.bin", "h3-10k.bin", "h3-500k.bin"],
-            missing: ["missing-404.bin"],
-        ),
+        h3,
     ]
 }
 
@@ -333,12 +342,22 @@ fn run_case(
     clear(g, "downloads")?
     let mut s = serve(g, run_args(g, server, p.args), 600)
         ?=> |m| "QNS GATE \(p.case): FAILED (\(m))"
-    let mut client_args: List[String] = ["client-local", clone(p.case), clone(s.port), clone(pin)]
+    let loss = p.case == "http3-loss"
+    let mut client_args: List[String] = if loss {
+        ["client", "http3", clone(pin), profile(FetchLoss)]
+    } else {
+        ["client-local", clone(p.case), clone(s.port), clone(pin)]
+    }
+    let prefix = if loss {
+        "https://localhost:\(s.port)/"
+    } else {
+        ""
+    }
     for n in p.expected {
-        list.push(mut client_args, clone(n))
+        list.push(mut client_args, "\(prefix)\(n)")
     }
     for n in p.missing {
-        list.push(mut client_args, clone(n))
+        list.push(mut client_args, "\(prefix)\(n)")
     }
     let r = run_beside(
         g,
@@ -355,6 +374,10 @@ fn run_case(
         Some(0) => (),
         Some(c) => return Error("QNS GATE \(p.case): FAILED (client exit \(c))\n\(report)"),
         None => return Error("QNS GATE \(p.case): FAILED (client did not exit)\n\(report)"),
+    }
+    if loss {
+        let _ = client_evidence(r.out, FetchLoss) ?=> |m| "\(m)\n\(report)"
+        say(g, "QNS GATE \(p.case): negotiated h3, dropped response datagram 8")
     }
     let mut total = 0u64
     for n in p.expected {
@@ -404,7 +427,9 @@ fn run_case(
         }
         say(g, evidence)
     }
-    let label = if p.case == "http3" {
+    let label = if loss {
+        "standalone HTTP/3"
+    } else if p.server == "h3" {
         "runner.serve_edge_h3"
     } else {
         "quic-hq-interop"
@@ -412,10 +437,15 @@ fn run_case(
     Ok("QNS GATE \(p.case) (\(label)): PASS (\(list.len(p.expected)) files, \(total) bytes)")
 }
 
-/// The seven cases. Returns the names of the failed ones.
-fn loopback(g: Gate, rnd: Random, ws_failure: Option[String], ws: String) -> List[String] waits {
+fn loopback(
+    g: Gate,
+    rnd: Random,
+    ws_failure: Option[String],
+    ws: String,
+    loss_only: bool,
+) -> List[String] waits {
     let mut failed: List[String] = list.new()
-    let all = fixtures()
+    let all = fixtures(loss_only)
     for d in ["www", "downloads"] {
         let _ = std.dir.create_dir_all(g.work, d)
     }
@@ -439,8 +469,12 @@ fn loopback(g: Gate, rnd: Random, ws_failure: Option[String], ws: String) -> Lis
         Some(m) => Error("build (endpoint-hq-local) failed:\n\(m)"),
         None => build(g, hq, "bin/endpoint-hq-local"),
     }
-    let h3_built = build(g, h3, "bin/endpoint-h3-local")
-    for p in plans() {
+    let h3_built = if loss_only {
+        None
+    } else {
+        Some(build(g, h3, "bin/endpoint-h3-local"))
+    }
+    for p in plans(loss_only) {
         let server = if p.server == "hq" {
             clone(hq)
         } else {
@@ -450,8 +484,9 @@ fn loopback(g: Gate, rnd: Random, ws_failure: Option[String], ws: String) -> Lis
             Some(clone(m))
         } else if p.server == "h3" {
             match h3_built {
-                Error(m) => Some(clone(m)),
-                Ok(_) => None,
+                Some(Error(m)) => Some(clone(m)),
+                Some(Ok(_)) => None,
+                None => Some("missing HTTP/3 server build"),
             }
         } else {
             None

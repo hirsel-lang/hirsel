@@ -1,7 +1,7 @@
-# Hirsel QUIC + HTTP/3 server image for the QUIC Interop Runner (qns).
+# Hirsel QUIC + HTTP/3 endpoints for the QUIC Interop Runner (qns).
 # tools/qns/gate (image / h3-image modes) stages this file next to:
 #   - endpoint-h3: live runner.serve_edge_h3 serving the `http3` case
-#   - endpoint-hq: QUIC HTTP/0.9 (`hq-interop`) server for handshake/transfer/multiplexing/retry
+#   - endpoint-hq: HTTP/3 client and QUIC HTTP/0.9 (`hq-interop`) endpoint
 FROM martenseemann/quic-network-simulator-endpoint@sha256:78d81987a522d543e0781f89c46954a6427588f891b52456f744391ac2b9909b AS http3
 RUN apt-get update && apt-get install -y --no-install-recommends gnutls-bin && rm -rf /var/lib/apt/lists/*
 COPY endpoint-h3 /endpoint-h3
@@ -12,6 +12,7 @@ COPY --chmod=755 <<'EOF' /run_endpoint
 set -e
 /setup.sh
 case "${ROLE:-server}:${TESTCASE:-}" in
+  client:http3) [ -x /endpoint-hq ] || exit 127 ;;
   server:handshake|server:transfer|server:multiplexing|server:retry|server:resumption|server:zerortt|server:http3) ;;
   *) exit 127 ;;
 esac
@@ -22,6 +23,15 @@ count=$(ls /hq/c*.pem | wc -l)
 for i in $(seq 1 "$count"); do
   certtool --certificate-info --infile "/hq/c$i.pem" --outder --outfile "/hq/cert-$((i - 1)).der"
 done
+if [ "${ROLE:-server}" = client ]; then
+  /wait-for-it.sh sim:57832 -s -t 30
+  pin=$(sha256sum /hq/cert-0.der | cut -d' ' -f1)
+  read -r -a urls <<< "$REQUESTS"
+  /endpoint-hq client http3 "$pin" "${CLIENT_PARAMS:-normal}" "${urls[@]}" > /logs/client.log 2>&1 || exit 1
+  # Hirsel writes 0600. The runner compares downloads as the host user.
+  chmod a+r /downloads/*
+  exit 0
+fi
 certtool --to-p8 --no-text --password= --load-privkey /certs/priv.key --outder --outfile /hq/key.der
 # The fleet KEK the Edge wraps its leaf and ticket keys under (endpoint-h3's
 # Secret grant), outside the granted /hq directory.

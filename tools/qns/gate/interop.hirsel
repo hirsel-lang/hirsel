@@ -1,5 +1,5 @@
-// External HTTP/3 interop: the h3-image server against pinned quiche and quinn
-// clients in the upstream QUIC Interop Runner's `http3` case. The runner is the
+// External HTTP/3 interop in both directions against pinned quiche and quinn
+// peers in the upstream QUIC Interop Runner's http3 case. The runner is the
 // oracle for the transfer: it counts handshakes, checks the QUIC version and
 // compares every download to its fixture byte for byte. The gate adds what the
 // runner does not check, from the client-side trace the runner decrypts:
@@ -11,9 +11,8 @@
 // `goaway` serves one 1 MiB file from a server that starts its GOAWAY drain
 // when it accepts the request (the image entrypoint's SERVER_PARAMS=goaway).
 // The gate stages the pinned runner tree beneath the work directory and edits
-// three exact passages of the copy: the simulator image digest, the
-// implementation list, and for `goaway` the http3 case's files and server
-// environment. Any upstream drift in those passages refuses the run.
+// the simulator image digest, implementation list, loss cell's client parameters
+// and GOAWAY case's files and server environment in the copy.
 
 const RUNNER_REV: String = "6eefc1cd8ee7bf00a31ea902ffbfd420a6b83c2a"
 
@@ -30,7 +29,7 @@ const CLIENT_IP6: String = "fd00:cafe:cafe:0::100"
 
 const H3_GOAWAY: u64 = 7
 
-/// The pinned HTTP/3 client image and project URL of each supported peer.
+/// The pinned HTTP/3 image and project URL of each supported peer.
 fn peer(name: String) -> Option[(String, String)] {
     if name == "quiche" {
         return Some((
@@ -54,11 +53,29 @@ const HTTP3_FILES: String =
 const GOAWAY_FILES: String =
     "    def get_paths_raw(self):\n        self._files = [\n            self._generate_random_file(1 * MB),\n        ]\n        return self._files\n\n    @staticmethod\n    def additional_envs():\n        return [\"SERVER_PARAMS=goaway\"]\n\n    def check(self) -> TestResult:\n        super().check()\n        num_handshakes = self._count_handshakes()\n        if num_handshakes != 1:\n            logging.info(\"Expected exactly 1 handshake. Got: %d\", num_handshakes)\n            return TestResult.FAILED\n        if not self._check_version_and_files():\n            return TestResult.FAILED\n        return TestResult.SUCCEEDED\n\n\nclass TestCaseAmplificationLimit"
 
-/// One server/client cell and what the gate learned about it.
+type Role: key = Serve | Fetch | FetchLoss
+
+fn parties(role: Role, peer: String) -> (String, String) {
+    if role == Serve {
+        ("hirsel", clone(peer))
+    } else {
+        (clone(peer), "hirsel")
+    }
+}
+
+fn profile(role: Role) -> String {
+    if role == FetchLoss {
+        "drop-8"
+    } else {
+        "normal"
+    }
+}
+
 type Cell {
     peer: String,
     image: String,
-    url: String,
+    role: Role,
+    dropped: u64,
     verdict: String,
     runner: Option[String],
     reason: Option[String],
@@ -205,8 +222,9 @@ fn json_numbers(xs: List[u64]) -> String {
 fn summary(case: String, cells: List[Cell]) -> String {
     let mut rows: List[String] = list.new()
     for c in cells {
+        let (server, client) = parties(c.role, c.peer)
         list.push(
-            mut rows, "    {\"server\": \"hirsel\", \"peer\": \(std.json.quote(c.peer)), \"image\": \(std.json.quote(c.image)), \"case\": \(std.json.quote(case)), \"verdict\": \(std.json.quote(c.verdict)), \"runner_result\": \(json_opt(clone(c.runner))), \"reason\": \(json_opt(clone(c.reason))), \"alpn\": \(json_texts(c.alpn)), \"goaway\": \(json_numbers(c.goaway)), \"requests\": \(json_numbers(c.requests))}",
+            mut rows, "    {\"server\": \(std.json.quote(server)), \"client\": \(std.json.quote(client)), \"profile\": \"\(profile(c.role))\", \"dropped\": \(c.dropped), \"peer\": \(std.json.quote(c.peer)), \"image\": \(std.json.quote(c.image)), \"case\": \(std.json.quote(case)), \"verdict\": \(std.json.quote(c.verdict)), \"runner_result\": \(json_opt(clone(c.runner))), \"reason\": \(json_opt(clone(c.reason))), \"alpn\": \(json_texts(c.alpn)), \"goaway\": \(json_numbers(c.goaway)), \"requests\": \(json_numbers(c.requests))}",
         )
     }
     "{\n  \"mode\": \"interop\",\n  \"runner\": \"\(RUNNER_REV)\",\n  \"simulator\": \"\(SIMULATOR)\",\n  \"cells\": [\n\(joined(rows, ",\n"))\n  ]\n}\n"
@@ -254,7 +272,7 @@ fn stage(
     tag: String,
     case: String,
     peers: List[String],
-) -> Result[(), String] waits {
+) -> Result[String, String] waits {
     let engine = must(g, "docker", ["version", "--format", "{{.Server.Version}}"], "work", "", 60)?
     if !at_least(version(string.from(std.string.trim(engine))), 28, 1) {
         return Error(
@@ -299,14 +317,14 @@ fn stage(
     let mut rows: List[
         String,
     ] = [
-        "  \"hirsel\": {\"image\": \(std.json.quote(tag)), \"url\": \"https://github.com/hirsel-lang/hirsel\", \"role\": \"server\"}",
+        "  \"hirsel\": {\"image\": \(std.json.quote(tag)), \"url\": \"https://github.com/hirsel-lang/hirsel\", \"role\": \"both\"}",
     ]
     for p in peers {
         let Some((image, url)) = peer(clone(p)) else {
             return Error("unknown peer \(p)")
         }
         list.push(
-            mut rows, "  \(std.json.quote(p)): {\"image\": \(std.json.quote(image)), \"url\": \(std.json.quote(url)), \"role\": \"client\"}",
+            mut rows, "  \(std.json.quote(p)): {\"image\": \(std.json.quote(image)), \"url\": \(std.json.quote(url)), \"role\": \"both\"}",
         )
     }
     put(g, "\(stage)/implementations_quic.json", "{\n\(joined(rows, ",\n"))\n}\n")?
@@ -315,7 +333,7 @@ fn stage(
     }
     let _ = must(g, "docker", ["pull", SIMULATOR], "work", "", 600)?
     let _ = must(g, "docker", ["image", "inspect", clone(tag)], "work", "", 60)?
-    Ok(())
+    read_text(g, "\(stage)/docker-compose.yml")
 }
 
 /// Every value tshark printed for each matching frame, one list per field.
@@ -495,13 +513,13 @@ fn only_text(doc: std.json.Json, key: String) -> Option[String] {
 }
 
 /// The runner's own verdict on the cell from its JSON matrix.
-fn runner_result(raw: String, p: String) -> Result[String, String] {
+fn runner_result(raw: String, server: String, client: String) -> Result[String, String] {
     region r {
         let Ok(doc) = std.json.parse(r, clone(raw)) else {
             return Error("unreadable QNS result matrix")
         }
-        if only_text(doc, "servers") != Some("hirsel")
-            || only_text(doc, "clients") != Some(clone(p)) {
+        if only_text(doc, "servers") != Some(clone(server))
+            || only_text(doc, "clients") != Some(clone(client)) {
             return Error("missing or incorrect QNS server/client identity")
         }
         let Some(rows) = std.json.field(doc, "results") else {
@@ -537,10 +555,48 @@ fn runner_result(raw: String, p: String) -> Result[String, String] {
     }
 }
 
+fn client_evidence(log: String, role: Role) -> Result[u64, String] {
+    let mut dropped = 0u64
+    for line in lines(log) {
+        if line == "dropped response datagram 8" {
+            dropped += 1
+        }
+    }
+    let expected = if role == FetchLoss {
+        1u64
+    } else {
+        0u64
+    }
+    if !has_line(log, "negotiated h3") || dropped != expected {
+        return Error("missing client h3 negotiation or wrong drop count for \(profile(role))")
+    }
+    Ok(dropped)
+}
+
 /// Runs one cell in the staged runner and judges it.
-fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String) waits {
+fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String, compose: String) waits {
+    let definition = if c.role == Serve {
+        clone(compose)
+    } else {
+        let (
+            updated,
+            count,
+        ) = replaced(
+            compose,
+            "- CLIENT_PARAMS=$CLIENT_PARAMS\n", "- CLIENT_PARAMS=\(profile(c.role))\n",
+        )
+        if count != 1 {
+            c.reason = Some("pinned QNS runner changed its client parameters")
+            return
+        }
+        updated
+    }
+    if let Error(m) = put(g, "\(stage)/docker-compose.yml", definition) {
+        c.reason = Some(m)
+        return
+    }
     if let Error(_) = must(g, "docker", ["pull", clone(c.image)], "work", "", 600) {
-        c.reason = Some("could not pull the pinned \(c.peer) HTTP/3 client image \(c.image)")
+        c.reason = Some("could not pull the pinned \(c.peer) HTTP/3 image \(c.image)")
         return
     }
     // The upstream runner names its containers explicitly. Refuse an occupied
@@ -562,12 +618,14 @@ fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String) wait
         c.reason = Some("QNS container names already in use: \(joined(occupied, ", "))")
         return
     }
-    let logs = "\(stage)/logs-\(c.peer)"
-    let matrix = "\(stage)/\(c.peer).json"
+    let (server, client) = parties(c.role, c.peer)
+    let id = "\(server)-\(client)-\(profile(c.role))"
+    let logs = "\(stage)/logs-\(id)"
+    let matrix = "\(stage)/\(id).json"
     let env: List[
         (String, Bytes),
     ] = [
-        ("COMPOSE_PROJECT_NAME", string.into_bytes("qns-interop-\(c.peer)")),
+        ("COMPOSE_PROJECT_NAME", string.into_bytes("qns-interop-\(id)")),
         ("COMPOSE_ANSI", string.into_bytes("never")),
         ("COMPOSE_PROGRESS", string.into_bytes("plain")),
     ]
@@ -577,9 +635,9 @@ fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String) wait
         [
             "run.py",
             "-s",
-            "hirsel",
+            clone(server),
             "-c",
-            clone(c.peer),
+            clone(client),
             "-t",
             "http3",
             "-d",
@@ -593,8 +651,13 @@ fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String) wait
     )
     // Compose needs nonempty volumes and images even for project teardown.
     let mut down = clone(env)
-    list.push(mut down, ("CLIENT", string.into_bytes(clone(c.image))))
-    list.push(mut down, ("SERVER", string.into_bytes(clone(tag))))
+    let (server_image, client_image) = if c.role == Serve {
+        (clone(tag), clone(c.image))
+    } else {
+        (clone(c.image), clone(tag))
+    }
+    list.push(mut down, ("CLIENT", string.into_bytes(take client_image)))
+    list.push(mut down, ("SERVER", string.into_bytes(take server_image)))
     for v in ["CERTS", "CLIENT_WWW", "CLIENT_DOWNLOADS", "SERVER_WWW", "SERVER_DOWNLOADS"] {
         list.push(mut down, (string.from(v), string.into_bytes("\(g.dir)/\(stage)")))
     }
@@ -625,7 +688,7 @@ fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String) wait
         c.reason = Some("docker compose down failed\n\(tail(teardown.err, 4000))")
         return
     }
-    let result = match runner_result(raw, clone(c.peer)) {
+    let result = match runner_result(raw, server, client) {
         Ok(r) => r,
         Error(m) => {
             c.reason = Some(m)
@@ -642,15 +705,33 @@ fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String) wait
         c.reason = Some("QNS case result was \(result)")
         return
     }
-    // The runner injects the client's TLS secrets into the trace it keeps.
-    let cell_logs = "\(g.dir)/\(logs)/hirsel_\(c.peer)/http3"
+    let relative_logs = "\(logs)/\(server)_\(client)/http3"
+    let cell_logs = "\(g.dir)/\(relative_logs)"
+    if c.role != Serve {
+        let log = match read_text(g, "\(relative_logs)/client/client.log") {
+            Ok(text) => text,
+            Error(m) => {
+                c.reason = Some(m)
+                return
+            },
+        }
+        c.dropped = match client_evidence(log, c.role) {
+            Ok(n) => n,
+            Error(m) => {
+                c.reason = Some(m)
+                return
+            },
+        }
+    }
+    let side = if c.role == Serve {
+        "client"
+    } else {
+        "server"
+    }
     let pcap = "\(cell_logs)/sim/trace_node_left.pcap"
     let mut probe: Bytes = list.new()
-    let keylog = match std.file.read(
-        g.work,
-        mut probe, "\(logs)/hirsel_\(c.peer)/http3/client/keys.log",
-    ) {
-        Ok(_) => Some("\(cell_logs)/client/keys.log"),
+    let keylog = match std.file.read(g.work, mut probe, "\(relative_logs)/\(side)/keys.log") {
+        Ok(_) => Some("\(cell_logs)/\(side)/keys.log"),
         Error(_) => None,
     }
     match alpn(g, clone(pcap), clone(keylog)) {
@@ -695,6 +776,44 @@ fn run_cell(g: Gate, mut c: Cell, stage: String, tag: String, case: String) wait
     c.verdict = "succeeded"
 }
 
+fn interop_cells(case: String, roles: String, names: List[String]) -> Result[List[Cell], String] {
+    let requested: List[Role] = match roles {
+        "server" => [Serve],
+        "client" if case == "http3" => [Fetch, FetchLoss],
+        "both" if case == "http3" => [Serve, Fetch, FetchLoss],
+        _ => return Error("--roles is server, client or both (goaway requires server)"),
+    }
+    let mut cells: List[Cell] = list.new()
+    for n in names {
+        let Some((image, _)) = peer(clone(n)) else {
+            return Error("--peers names quiche, quinn or both")
+        }
+        for c in cells {
+            if c.peer == n {
+                return Error("duplicate peer \(n)")
+            }
+        }
+        for role in requested {
+            list.push(
+                mut cells,
+                Cell(
+                    peer: clone(n),
+                    image: clone(image),
+                    role: role,
+                    dropped: 0,
+                    verdict: "incomplete",
+                    runner: None,
+                    reason: None,
+                    alpn: list.new(),
+                    goaway: list.new(),
+                    requests: list.new(),
+                ),
+            )
+        }
+    }
+    Ok(cells)
+}
+
 /// The interop mode: 0 when every requested cell succeeded.
 fn interop_gate(g: Gate, all: List[String], tag: String) -> u8 waits {
     let Some(source) = option(all, "--qns-runner") else {
@@ -716,38 +835,22 @@ fn interop_gate(g: Gate, all: List[String], tag: String) -> u8 waits {
         },
         ",",
     )
-    let mut cells: List[Cell] = list.new()
-    for n in names {
-        let Some((image, url)) = peer(clone(n)) else {
-            say(g, "--peers names quiche, quinn or both")
+    let roles = match option(all, "--roles") {
+        Some(r) => r,
+        None => "server",
+    }
+    let mut cells = match interop_cells(case, roles, names) {
+        Ok(take cells) => take cells,
+        Error(m) => {
+            say(g, m)
             return 2
-        }
-        for c in cells {
-            if c.peer == n {
-                say(g, "--peers names quiche, quinn or both")
-                return 2
-            }
-        }
-        list.push(
-            mut cells,
-            Cell(
-                peer: clone(n),
-                image: image,
-                url: url,
-                verdict: "incomplete",
-                runner: None,
-                reason: None,
-                alpn: list.new(),
-                goaway: list.new(),
-                requests: list.new(),
-            ),
-        )
+        },
     }
     let runner = "interop/runner"
     match stage(g, source, runner, clone(tag), clone(case), names) {
-        Ok(_) => {
+        Ok(compose) => {
             for i in 0u64 .. list.len(cells) {
-                run_cell(g, mut cells[i], runner, clone(tag), clone(case))
+                run_cell(g, mut cells[i], runner, clone(tag), clone(case), compose)
             }
         },
         Error(m) => {
@@ -766,7 +869,8 @@ fn interop_gate(g: Gate, all: List[String], tag: String) -> u8 waits {
             Some(r) => " (\(r))",
             None => "",
         }
-        say(g, "QNS external hirsel/\(c.peer)/\(case): \(c.verdict)\(why)")
+        let (server, client) = parties(c.role, c.peer)
+        say(g, "QNS external \(server)/\(client)/\(case)/\(profile(c.role)): \(c.verdict)\(why)")
         if c.verdict != "succeeded" {
             failed = true
         }
