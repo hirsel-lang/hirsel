@@ -2448,10 +2448,8 @@ fn try_split(
     entry
 }
 
-// Moves whole vectors ahead of the copy when all a turn does, in the blocks `walked`, is store
-// the byte it read at one distance from the count to another. Reading sixteen before storing
-// them gives what a byte at a time gives only when the target starts at least that far past
-// the source, or anywhere before it. The copy takes over for what is left.
+// A forward copy may read a group before storing it if the destination begins before the
+// source or at least one group past it. Counts stay in elements, distances in bytes.
 fn wide_moves(
     b: ir.Body,
     s: Sums,
@@ -2463,7 +2461,7 @@ fn wide_moves(
     mut w: ir.Body,
     mut notes: Option[Asker],
 ) -> bool {
-    let FixedStep(1) = c.step else {
+    if let FixedStep(step) = c.step && step != 1 {
         return false
     }
     let first: u64 = int.widen(b.blocks[q.head].params.start)
@@ -2475,25 +2473,36 @@ fn wide_moves(
             }
         }
     }
+    let mut read = PR_NONE
     let mut stored: Option[(ir.AddressId, ir.ValueId, u64)] = None
     for t in q.blocks {
         if !walked[t] {
             continue
         }
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if let ir.Store(address: a, value: v) = b.insts[i] {
-                if stored != None {
-                    return false
+            match b.insts[i] {
+                ir.Read(result: r, ..) if g.moved[ir.value_name(r)] == PR_NONE => {
+                    if read != PR_NONE || t == q.head {
+                        return false
+                    }
+                    read = i
                 }
-                stored = Some((a, v, i))
+                ir.Store(address: a, value: v) => {
+                    if stored != None {
+                        return false
+                    }
+                    stored = Some((a, v, i))
+                }
+                ir.Call(..) if !is_tick(b, i) => return false,
+                ir.Binary(op: ir.Div | ir.Rem, ..) => return false,
+                _ => {}
             }
         }
     }
     let Some((target, v, store_i)) = stored else {
         return false
     }
-    let d = u.def[ir.value_name(v)]
-    if d == PR_NONE || g.moved[ir.value_name(v)] != PR_NONE {
+    if read == PR_NONE || u.def[ir.value_name(v)] != read {
         if option.is_some(view notes) {
             note_decision(
                 mut notes,
@@ -2514,33 +2523,92 @@ fn wide_moves(
         }
         return false
     }
-    let ir.Read(address: source, ..) = b.insts[d] else {
-        if option.is_some(view notes) {
-            note_decision(
-                mut notes,
-                place_of(b, store_i),
-                "direct_vectorize",
-                "missed",
-                "loops",
-                "wide_move_not_byte_copy",
-                Unsupported,
-                evidence_detail("store_value_not_byte_read"),
-                4,
-                0,
-                0,
-                "extend wide_moves to vectorize constant-store and zero-fill loops",
-                "loops.wide_move_shape",
-                "wide_moves",
-            )
-        }
+    let ir.Read(address: source, ..) = b.insts[read] else {
         return false
     }
+    let Some((from, into, width)) = move_bases(b, s, u, c, source, target, mut g, mut w) else {
+        return false
+    }
+    let count = ir.value_name(g.params[c.at])
+    let last = g.last
+    let batch = if width == 1 {
+        LOOP_WIDE
+    } else {
+        2 * LOOP_WIDE
+    }
+    let group = batch / width
+    let wide = front_constant(mut w, mut g, batch)
+    let short = front_constant(mut w, mut g, group - 1)
+    let apart = front_word(mut w, mut g, ir.Sub, into, from)
+    let mut all = PR_NONE
+    front_less(mut w, mut g, wide, apart, mut all)
+    if let InvariantStep(step) = c.step {
+        let one = front_constant(mut w, mut g, 1)
+        front_less(mut w, mut g, step, one, mut all)
+    }
+    if width > 1 {
+        let largest = front_constant(mut w, mut g, PK_ONES / width)
+        front_less(mut w, mut g, last, largest, mut all)
+    }
+    if group > LOOP_TURNS || c.wraps {
+        let room = front_word(mut w, mut g, ir.Sub, last, count)
+        front_less(mut w, mut g, short, room, mut all)
+    }
+    let stop = front_word(mut w, mut g, ir.Sub, last, short)
+    let turn = list.len(w.blocks) + 1
+    let yes = fresh_edge(mut w, turn, [value_of(count)])
+    let params = clone(g.params)
+    let no = fresh_edge(mut w, turn + 1, params)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(all), yes: yes, no: no))
+    let k = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [k])
+    let offset = if width == 1 {
+        ir.value_name(k)
+    } else {
+        let stride = front_constant(mut w, mut g, width)
+        front_word(mut w, mut g, ir.Mul, ir.value_name(k), stride)
+    }
+    let src = front_word(mut w, mut g, ir.Add, from, offset)
+    let dst = front_word(mut w, mut g, ir.Add, into, offset)
+    for i in 0u64 .. batch / LOOP_WIDE {
+        let pair = lane_pair(mut w)
+        let off: u32 = ir.narrow(i * LOOP_WIDE)
+        lane_memory(mut w, mut g, src, off, pair, false)
+        lane_memory(mut w, mut g, dst, off, pair, true)
+    }
+    let size = front_constant(mut w, mut g, group)
+    let next = front_word(mut w, mut g, ir.Add, ir.value_name(k), size)
+    let mut more = PR_NONE
+    front_less(mut w, mut g, next, stop, mut more)
+    let mut left = clone(g.params)
+    left[c.at] = value_of(next)
+    let again = fresh_edge(mut w, turn, [value_of(next)])
+    let done = fresh_edge(mut w, turn + 1, left)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: done))
+    true
+}
+
+fn move_bases(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    source: ir.AddressId,
+    target: ir.AddressId,
+    mut g: Front,
+    mut w: ir.Body,
+) -> Option[(u64, u64, u64)] {
     let Some((base, at)) = byte_place(b, source) else {
-        return false
+        let src = lane_stream(b, s, u, c, g, source)?
+        let dst = lane_stream(b, s, u, c, g, target)?
+        if src.width != dst.width || src.width == 1 || src.base == dst.base {
+            return None
+        }
+        let from = carry(b, s, u, mut g, mut w, src.base)
+        let into = carry(b, s, u, mut g, mut w, dst.base)
+        return Some((from, into, src.width))
     }
-    let Some((into_base, into_at)) = byte_place(b, target) else {
-        return false
-    }
+    let (into_base, into_at) = byte_place(b, target)?
     let slopes = [
         slope(b, s, u, c, g, base, LOOP_DEPTH),
         slope(b, s, u, c, g, at, LOOP_DEPTH),
@@ -2549,10 +2617,10 @@ fn wide_moves(
     ]
     for pair in [0u64, 2u64] {
         let (Some(x), Some(y)) = (slopes[pair], slopes[pair + 1]) else {
-            return false
+            return None
         }
         if x + y != 1 {
-            return false
+            return None
         }
     }
     let zero = front_constant(mut w, mut g, 0)
@@ -2562,65 +2630,7 @@ fn wide_moves(
     let into_base = at_count(b, s, u, c, mut g, mut w, into_base, zero)
     let into_at = at_count(b, s, u, c, mut g, mut w, into_at, zero)
     let into = front_word(mut w, mut g, ir.Add, into_base, into_at)
-    let count = ir.value_name(g.params[c.at])
-    let last = g.last
-    let wide = front_constant(mut w, mut g, LOOP_WIDE)
-    let short = front_constant(mut w, mut g, LOOP_WIDE - 1)
-    let apart = front_word(mut w, mut g, ir.Sub, into, from)
-    let room = front_word(mut w, mut g, ir.Sub, last, count)
-    let stop = front_word(mut w, mut g, ir.Sub, last, short)
-    let mut all = PR_NONE
-    front_less(mut w, mut g, wide, apart, mut all)
-    front_less(mut w, mut g, short, room, mut all)
-    let turn = list.len(w.blocks) + 1
-    let yes = fresh_edge(mut w, turn, [value_of(count)])
-    let params = clone(g.params)
-    let no = fresh_edge(mut w, turn + 1, params)
-    close_block(mut w, mut g, ir.Branch(condition: value_of(all), yes: yes, no: no))
-    let k = fresh_value(mut w)
-    g.opening = pk_pool(mut w, [k])
-    let ends = [
-        front_word(mut w, mut g, ir.Add, from, ir.value_name(k)),
-        front_word(mut w, mut g, ir.Add, into, ir.value_name(k)),
-    ]
-    let low = fresh_value(mut w)
-    let high = fresh_value(mut w)
-    for stores in [false, true] {
-        for part in 0u32 .. 2 {
-            let a = word_place(
-                mut w,
-                if stores {
-                    ends[1]
-                } else {
-                    ends[0]
-                },
-                part * 8,
-            )
-            let x = if part == 0 {
-                low
-            } else {
-                high
-            }
-            ir.push(mut g.insts, ir.Place(address: a, fail: None))
-            ir.push(
-                mut g.insts,
-                if stores {
-                    ir.Store(address: a, value: x)
-                } else {
-                    ir.Read(result: x, address: a)
-                },
-            )
-        }
-    }
-    let next = front_word(mut w, mut g, ir.Add, ir.value_name(k), wide)
-    let mut more = PR_NONE
-    front_less(mut w, mut g, next, stop, mut more)
-    let mut left = clone(g.params)
-    left[c.at] = value_of(next)
-    let again = fresh_edge(mut w, turn, [value_of(next)])
-    let done = fresh_edge(mut w, turn + 1, left)
-    close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: done))
-    true
+    Some((from, into, 1))
 }
 
 // The base and the index of an address of one byte.
