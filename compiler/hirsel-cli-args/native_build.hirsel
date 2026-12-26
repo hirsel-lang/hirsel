@@ -27,29 +27,40 @@ pub type AssemblyAsk: key =
     // rest on another of `proofs`. A build leaves the functions alone whose selections it refuses.
     | RenewAssembly(compiler: String, files: List[(String, String)], proofs: List[ProvedCode])
 
+pub type NativeTarget: key = LinuxX64 | LinuxArm64 | DarwinArm64
+
+pub type BuildProfile: key = Development | Release | Recipe
+
+pub type LinkerKind: key = Direct | DirectDarwin | Deferred
+
+pub type RuntimePolicy: key =
+    CheckedReach
+    | Recording(Option[String])
+    | RecipeShell
+    | Explicit(String)
+    | StagedHost
+    | StagedTarget
+    | TasksShell
+    | Freestanding
+    | Relocatable
+
 // The profile changes only which leaves open a frame. A target shell supplies
 // the runtime ABI. Only checked program reach can pick the final host shell.
 pub type NativePlan {
     build_request: String,
     write_cache: bool,
     requested_target: Option[String],
-    runtime_path: Option[String],
-    record_path: Option[String],
-    release: bool,
-    from_recipe: bool,
+    profile: BuildProfile,
     emit_evidence: bool,
     assembly: Option[AssemblyAsk],
     prof_markers: bool,
     workers: Option[u64],
     // The most instances the program's entry may reach.
     instance_limit: Option[u64],
-    engine: String,
-    triple: String,
-    abi: String,
-    linker: String,
-    runtime: String,
+    target: NativeTarget,
+    linker: LinkerKind,
+    runtime: RuntimePolicy,
     tools: List[(String, String)],
-    page: u64,
     // The image serves only its Describe launch, so its host grants stay unbound.
     describe: bool,
     // An App bundle's asset slots: the `Dir` parameter each one names, and its directory
@@ -144,6 +155,100 @@ pub fn native_message(take fault: NativeRefusal) -> String {
     match fault {
         BadTarget(why) | InvalidNative(why) => clone(why),
     }
+}
+
+pub fn native_triple(plan: NativePlan) -> String {
+    match plan.target {
+        LinuxX64 => "x86_64-unknown-linux-gnu",
+        LinuxArm64 => "aarch64-unknown-linux-gnu",
+        DarwinArm64 => "aarch64-apple-darwin",
+    }
+}
+
+pub fn native_abi(plan: NativePlan) -> String {
+    match plan.target {
+        LinuxX64 => "sysv-amd64",
+        LinuxArm64 => "aapcs64",
+        DarwinArm64 => "darwin-arm64",
+    }
+}
+
+pub fn native_page(plan: NativePlan) -> u64 {
+    match plan.target {
+        LinuxX64 | LinuxArm64 => 4096u64,
+        DarwinArm64 => 16384u64,
+    }
+}
+
+pub fn native_is_release(plan: NativePlan) -> bool {
+    match plan.profile {
+        Development | Recipe => false,
+        Release => true,
+    }
+}
+
+pub fn native_is_recipe(plan: NativePlan) -> bool {
+    match plan.profile {
+        Development | Release => false,
+        Recipe => true,
+    }
+}
+
+pub fn native_linker(plan: NativePlan) -> String {
+    match plan.linker {
+        Direct => "direct",
+        DirectDarwin => "direct-darwin",
+        Deferred => "deferred",
+    }
+}
+
+pub fn native_runtime(plan: NativePlan) -> String {
+    match plan.runtime {
+        CheckedReach => "checked-reach",
+        Recording(_) => "recording",
+        RecipeShell => "recipe",
+        Explicit(_) => "explicit",
+        StagedHost => "staged-host",
+        StagedTarget => "staged-target",
+        TasksShell => "tasks-shell",
+        Freestanding => "freestanding",
+        Relocatable => "relocatable",
+    }
+}
+
+pub fn native_runtime_path(plan: NativePlan) -> Option[String] {
+    match view plan.runtime {
+        Explicit(path) => Some(clone(path)),
+        CheckedReach | Recording(_) | RecipeShell | StagedHost | StagedTarget | TasksShell
+        | Freestanding | Relocatable => None,
+    }
+}
+
+pub fn native_record_path(plan: NativePlan) -> Option[String] {
+    match view plan.runtime {
+        Recording(path) => clone(path),
+        CheckedReach | RecipeShell | Explicit(_) | StagedHost | StagedTarget | TasksShell
+        | Freestanding | Relocatable => None,
+    }
+}
+
+pub fn native_recording(plan: NativePlan) -> bool {
+    match plan.runtime {
+        Recording(_) => true,
+        CheckedReach | RecipeShell | Explicit(_) | StagedHost | StagedTarget | TasksShell
+        | Freestanding | Relocatable => false,
+    }
+}
+
+fn target_kind(triple: String) -> Result[NativeTarget, NativeRefusal] {
+    Ok(
+        match triple {
+            "x86_64-unknown-linux-gnu" => LinuxX64,
+            "aarch64-unknown-linux-gnu" => LinuxArm64,
+            "aarch64-apple-darwin" => DarwinArm64,
+            _ => return Error(BadTarget("unsupported native target \(triple)")),
+        },
+    )
 }
 
 pub fn native_plan(
@@ -326,6 +431,9 @@ pub fn native_plan(
             "--runtime requires executable build, recipe assembly or test --entry",
         ))
     }
+    if runtime != None && parse.has_option(commands, request, "--remote") {
+        return Error(InvalidNative("--runtime cannot be combined with --remote"))
+    }
     if replay && (release || requested != None) {
         return Error(InvalidNative("--recipe supplies its target and takes no profile override"))
     }
@@ -360,7 +468,7 @@ pub fn native_plan(
     }
     let selections = selected_files(commands, request, release, triple)?
     let prof_markers = cmd.name == "build" && parse.has_option(commands, request, "--prof-markers")
-    let page = evaluator.remote_build_plan.admit_target(
+    evaluator.remote_build_plan.admit_target(
         triple,
         evaluator.remote_build_plan.Executable,
     )
@@ -440,50 +548,51 @@ pub fn native_plan(
             }
         }
     }
-    let abi = target_abi(triple)?
+    let target = target_kind(clone(triple))?
     let linker = if emit_recipe {
-        "deferred"
-    } else if triple == "aarch64-apple-darwin" {
-        "direct-darwin"
+        Deferred
+    } else if target == DarwinArm64 {
+        DirectDarwin
     } else {
-        "direct"
+        Direct
+    }
+    let profile = if replay {
+        Recipe
+    } else if release {
+        Release
+    } else {
+        Development
     }
     let policy = if capture {
-        "recording"
+        Recording(take record_path)
     } else if emit_recipe {
-        "recipe"
+        RecipeShell
     } else if cmd.name == "build" && parse.has_option(commands, request, "--remote") {
         // The builder chooses the shell, whatever this host is.
-        "checked-reach"
-    } else if runtime != None {
-        "explicit"
+        CheckedReach
+    } else if let Some(path) = take runtime {
+        Explicit(path)
     } else if cmd.name == "test" && entry {
-        "staged-host"
+        StagedHost
     } else if triple != host {
-        "staged-target"
+        StagedTarget
     } else {
-        "checked-reach"
+        CheckedReach
     }
     Ok(NativePlan(
         build_request: "",
         write_cache,
         requested_target: take requested,
-        runtime_path: take runtime,
-        record_path: take record_path,
-        release,
-        from_recipe: replay,
+        profile,
         emit_evidence,
         assembly: take selections,
         prof_markers,
         workers,
         instance_limit,
-        engine: "direct",
-        triple: take triple,
-        abi,
+        target,
         linker,
         runtime: policy,
         tools: [],
-        page,
         describe: false,
         installed: [],
         program: None,
@@ -585,12 +694,10 @@ pub fn require_native(
 }
 
 pub fn native_profile(plan: NativePlan) -> String {
-    if plan.from_recipe {
-        "recipe"
-    } else if plan.release {
-        "release"
-    } else {
-        "development"
+    match plan.profile {
+        Development => "development",
+        Release => "release",
+        Recipe => "recipe",
     }
 }
 
@@ -662,11 +769,11 @@ fn profile_identity(plan: NativePlan, profile: String) -> String {
     let mut framed = b"hirsel.native.build.v3"
     for field in [
         clone(profile),
-        clone(plan.engine),
-        clone(plan.triple),
-        clone(plan.abi),
-        clone(plan.linker),
-        clone(plan.runtime),
+        "direct",
+        native_triple(plan),
+        native_abi(plan),
+        native_linker(plan),
+        native_runtime(plan),
     ] {
         put_str(mut framed, field)
     }
@@ -705,24 +812,13 @@ pub fn native_json(plan: NativePlan) -> String {
     } else {
         "null"
     }
-    let profile = if plan.from_recipe {
+    let profile = if native_is_recipe(plan) {
         "null"
     } else {
         std.json.quote(native_profile(plan))
     }
-    let requested = "{\"target\":\(selected(plan.requested_target)),\"runtime\":\(selected(plan.runtime_path))}"
-    "{\"requested\":\(requested),\"profile\":\(profile),\"codegen\":\"\(plan.engine)\",\"target\":\"\(plan.triple)\",\"abi\":\"\(plan.abi)\",\"linker\":\"\(plan.linker)\",\"runtime\":\"\(plan.runtime)\",\"workers\":\(workers),\"tools\":\(pins),\"key\":\"\(native_identity(plan))\"}"
-}
-
-fn target_abi(triple: String) -> Result[String, NativeRefusal] {
-    Ok(
-        match triple {
-            "x86_64-unknown-linux-gnu" => "sysv-amd64",
-            "aarch64-unknown-linux-gnu" => "aapcs64",
-            "aarch64-apple-darwin" => "darwin-arm64",
-            _ => return Error(BadTarget("unsupported native target \(triple)")),
-        },
-    )
+    let requested = "{\"target\":\(selected(plan.requested_target)),\"runtime\":\(selected(native_runtime_path(plan)))}"
+    "{\"requested\":\(requested),\"profile\":\(profile),\"codegen\":\"direct\",\"target\":\"\(native_triple(plan))\",\"abi\":\"\(native_abi(plan))\",\"linker\":\"\(native_linker(plan))\",\"runtime\":\"\(native_runtime(plan))\",\"workers\":\(workers),\"tools\":\(pins),\"key\":\"\(native_identity(plan))\"}"
 }
 
 // A normalized recipe supplies its target at admission. Only assembly
@@ -733,34 +829,33 @@ pub fn recipe_target(
     linked: bool,
     shell: Option[String],
 ) -> Result[(), String] {
-    plan.abi = target_abi(triple) ?=> native_message
-    plan.from_recipe = true
-    plan
-        .page = evaluator.remote_build_plan.admit_target(
+    let target = target_kind(clone(triple)) ?=> native_message
+    evaluator.remote_build_plan.admit_target(
         triple,
         evaluator.remote_build_plan.Executable,
     )?
-    plan.triple = clone(triple)
+    plan.profile = Recipe
+    plan.target = target
     plan.linker = if linked {
-        "direct"
+        Direct
     } else {
-        "deferred"
+        Deferred
     }
     if let Some(hash) = shell {
         list.push(mut plan.tools, ("selected-shell", clone(hash)))
-        plan.runtime = if plan.runtime_path != None {
-            "explicit"
+        plan.runtime = if let Some(path) = native_runtime_path(plan) {
+            Explicit(path)
         } else {
-            "tasks-shell"
+            TasksShell
         }
     } else {
-        if plan.runtime_path != None {
+        if native_runtime_path(plan) != None {
             return Error("selected runtime is unused by this recipe")
         }
         plan.runtime = if linked {
-            "freestanding"
+            Freestanding
         } else {
-            "relocatable"
+            Relocatable
         }
     }
     Ok(())
@@ -787,7 +882,7 @@ pub fn native_evidence(plan: NativePlan, origin: ArtifactOrigin) -> String {
         CompiledHere => "false",
         RestoredArtifact => "true",
     }
-    "\"backend\":\(std.json.quote(plan.engine)),\"plan\":\(native_json(plan)),\"artifact_hit\":\(hit)"
+    "\"backend\":\"direct\",\"plan\":\(native_json(plan)),\"artifact_hit\":\(hit)"
 }
 
 /// The executable a build wrote, as its result describes it.
