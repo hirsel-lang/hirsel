@@ -940,6 +940,11 @@ fn do_ir_exec(mut vm: RnVm, bodies: List[ir.Body], f: u64, args: List[u64]) -> O
 }
 
 fn do_ir_run(tag: String, c: check.Checked, bodies: List[ir.Body]) -> (DoOutcome, u64) {
+    let (outcome, leaked, _) = do_ir_observe(tag, c, bodies)
+    (outcome, leaked)
+}
+
+fn do_ir_observe(tag: String, c: check.Checked, bodies: List[ir.Body]) -> (DoOutcome, u64, Bytes) {
     let Some(entry) = c.entry else {
         fail("\(tag): missing main entry")
     }
@@ -962,7 +967,7 @@ fn do_ir_run(tag: String, c: check.Checked, bodies: List[ir.Body]) -> (DoOutcome
         },
         None => DoTrap(do_cause_from_status(vm.status)),
     }
-    (outcome, leaked)
+    (outcome, leaked, replace(mut vm.out, []))
 }
 
 fn do_rewrite_bodies(tag: String, bodies: List[ir.Body]) -> List[ir.Body] {
@@ -1952,6 +1957,183 @@ fn do_gen_int_program(mut rng: DoRng, idx: u64) -> (String, bool) {
     }
     let body = "\(helper)fn compute() -> u64 {\n    let mut a = hide(\(a))\n    let mut b = hide(\(b))\n    let mut out = 0u64\n    for k in 0u64 .. 6 {\n        let d: \(ty) = match k % 4 {\n            0 => 2\(ty),\n            1 => 4\(ty),\n            2 => \(if signed { "-2\(ty)" } else { "8\(ty)" }),\n            _ => \(if signed { "-1\(ty)" } else { "3\(ty)" }),\n        }\n        let q = match int.checked_div(a, d) { Some(v) => to_u64(v), None => 999u64 }\n        let r = match int.checked_rem(a, d) { Some(v) => to_u64(v), None => 888u64 }\n        out = int.wrapping_add(int.wrapping_mul(out, 31u64), q ^ (r << 1))\n        let next_a = int.wrapping_add(a, b)\n        b = int.wrapping_sub(b, 1\(ty))\n        a = next_a\n    }\n    out\n}\n"
     (body, true)
+}
+
+fn do_route_shapes(tag: String, m: source.syntax.Module, bodies: List[ir.Body]) {
+    for (
+        caller,
+        callee,
+    ) in [
+        ("main", "compute"),
+        ("compute", "probe"),
+        ("probe", "both"),
+        ("probe", "either"),
+        ("probe", "dispatch"),
+        ("probe", "counted"),
+        ("both", "mark"),
+        ("either", "mark"),
+    ] {
+        let calls = calls_of(bodies[wf_fn_index(m, caller)], wf_fn_index(m, callee))
+        assert(list.len(calls) == 1, "\(tag): lost call from \(caller) to \(callee)")
+    }
+    for name in ["both", "either"] {
+        let gate = view bodies[wf_fn_index(m, name)]
+        assert(count_ir_branches(gate) == 1, "\(tag): lost \(name) short circuit")
+    }
+    let dispatch = view bodies[wf_fn_index(m, "dispatch")]
+    let mut switched = false
+    for block in dispatch.blocks {
+        if let ir.Switch(arms: arms, ..) = block.term {
+            switched = arms.len == 3
+        }
+    }
+    assert(switched, "\(tag): expected three keys and a default\n\(graph.print(dispatch))")
+    let counted = view bodies[wf_fn_index(m, "counted")]
+    assert(has_cycle(counted) && count_ir_branches(counted) == 1, "\(tag): counted loop")
+    let mut step = false
+    for inst in counted.insts {
+        if let ir.Binary(op: ir.Add, fail: checked_step, ..) = inst {
+            assert(checked_step == None, "\(tag): checked induction\n\(graph.print(counted))")
+            step = true
+        }
+    }
+    assert(step, "\(tag): missing induction step")
+}
+
+fn do_check_route(
+    tag: String,
+    c: check.Checked,
+    bodies: List[ir.Body],
+    expected: DoOutcome,
+    output: Bytes,
+) {
+    let (outcome, leaked, out) = do_ir_observe(tag, c, bodies)
+    if outcome != expected {
+        fail("\(tag): \(do_outcome_text(outcome)) vs \(do_outcome_text(expected))")
+    }
+    assert(out == output, "\(tag): output order")
+    assert(leaked == 0, "\(tag): leaked \(leaked)")
+}
+
+fn do_compare_routes(tag: String, body: String, expected: DoOutcome, refusal: String) {
+    let host =
+        #|pub fn main(out: Stdout) -> u64 waits {
+        #|    let _ = stdout.write(out, "[")
+        #|    let value = compute()
+        #|    let _ = stdout.write(out, "]")
+        #|    value
+        #|}
+        #|
+    let mut m = inc_read_units([("app", "\(body)\(host)")])
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(r) => fail("\(tag): native check: \(r.message)"),
+    }
+    // The byte guest encodes bare assert as Unwrap. Comptime retains its "assert" label.
+    if expected != DoTrap(DoAssert) {
+        let observed = do_eval_probe(tag, body)
+        assert(observed == expected, "\(tag): eval \(do_outcome_text(observed))")
+    }
+    let output = match expected {
+        DoOk(value) => {
+            do_comptime_check(tag, body, value)
+            b"[]"
+        },
+        DoTrap(_) => {
+            let ct = checked("\(body)const N: u64 = compute()\n")
+            let why = "constant `N` is refused: it fails with \(refusal)"
+            assert(ct == Error(why), "\(tag): comptime")
+            b"["
+        },
+    }
+    for typed in [true, false] {
+        let route = if typed {
+            "TypedBody"
+        } else {
+            "AST"
+        }
+        let label = "\(tag) \(route)"
+        let mut p = lower.program(m, c)
+        let mut raw: List[ir.Body] = []
+        for i in 0u64 .. list.len(m.functions) {
+            let name = check.token_text(m, m.functions[i].name)
+            let mut projected = !typed
+            let result = lower.lower_selected(m, c, i, false, [], mut p, mut projected, Some(typed))
+            match result {
+                Ok(take b) => list.push(mut raw, take b),
+                Error(why) => fail("\(label): \(name): \(why)"),
+            }
+            let eligible = Some(ir.narrow(i)) != c.entry
+            assert(projected == (typed && eligible), "\(label): wrong route for \(name)")
+        }
+        while list.len(raw) < list.len(c.signatures) + list.len(p.helpers) {
+            let id: u32 = int.narrow(list.len(raw))
+            let lower.Core(body: take helper, ..) = result.unwrap(lower.core(m, c, id, mut p))
+            list.push(mut raw, take helper)
+        }
+        let opt = do_rewrite_bodies(label, raw)
+        do_check_route("\(label) raw", c, raw, expected, output)
+        do_check_route("\(label) optimized", c, opt, expected, output)
+        do_route_shapes(label, m, opt)
+    }
+}
+
+@test
+fn differential_oracle_typed_and_legacy_lowering() {
+    let source =
+        #|fn mark(mut trace: u64, digit: u64, n: u64) -> bool {
+        #|    trace = trace * 10 + digit
+        #|    12 / n > 1
+        #|}
+        #|fn both(mut trace: u64, n: u64) -> bool {
+        #|    n != 0 && mark(mut trace, 2, n)
+        #|}
+        #|fn either(mut trace: u64, n: u64) -> bool {
+        #|    n == 0 || mark(mut trace, 3, n)
+        #|}
+        #|fn dispatch(n: u64) -> u64 {
+        #|    match n { 0 => 10, 1 => 21, 2 => 32, _ => n + 30 }
+        #|}
+        #|fn counted(n: u64) -> u64 {
+        #|    let mut x = 1u64
+        #|    for _ in 0u64 .. n { x = int.wrapping_mul(x, 2) }
+        #|    x
+        #|}
+        #|fn probe(n: u64) -> u64 {
+        #|    if n == 13 { return n + 18446744073709551615u64 }
+        #|    if n == 14 { return n / (n - 14) }
+        #|    if n == 15 { let a: Inline[u64, 2] = [1, 2]; return a[n] }
+        #|    if n == 16 { return option.unwrap(int.checked_sub(0u64, n)) }
+        #|    if n == 17 { fail("stop") }
+        #|    assert(n != 18)
+        #|    let mut trace = 1u64
+        #|    let a = both(mut trace, n)
+        #|    let b = either(mut trace, n)
+        #|    if a { trace = trace * 10 + 4 }
+        #|    if b { trace = trace * 10 + 5 }
+        #|    trace * 1000 + dispatch(n) + counted(n)
+        #|}
+        #|
+    for (
+        n,
+        expected,
+        refusal,
+    ) in [
+        (0u64, DoOk(15011), ""),
+        (1u64, DoOk(12345023), ""),
+        (2u64, DoOk(12345036), ""),
+        (7u64, DoOk(123165), ""),
+        (12u64, DoOk(127138), ""),
+        (13u64, DoTrap(DoOverflow), "Overflow"),
+        (14u64, DoTrap(DoDivision), "Division"),
+        (15u64, DoTrap(DoBounds), "Bounds"),
+        (16u64, DoTrap(DoUnwrap), "Unwrap"),
+        (17u64, DoTrap(DoFail), "Fail(\"stop\")"),
+        (18u64, DoTrap(DoAssert), "Fail(\"assert\")"),
+    ] {
+        let body = "\(source)fn compute() -> u64 { probe(\(n)) }\n"
+        do_compare_routes("probe(\(n))", body, expected, refusal)
+    }
 }
 
 @test
