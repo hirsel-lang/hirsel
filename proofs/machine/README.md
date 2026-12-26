@@ -134,8 +134,9 @@ The build refuses a proof whose first bytes are not the pinned export of `Hirsel
 `ADMISSION` in
 [`prepared_recheck_machine.hirsel`](../../tools/self-hosting/prepared_recheck_machine.hirsel) has its
 length and SHA-256. A change here, in `proofs/checked-ir` or in Rattle that alters what the statements
-mean also changes that export. Make the new one from `HirselMachine.Admission` with the first five
-names of `shared-roots`, and read the statements again before you pin it.
+mean also changes that export. The gate's `Machine` check exports `HirselMachine.Admission` with the
+first five names of `shared-roots`, and fails with the new values if they differ from `ADMISSION`.
+Read the statements again before you pin them.
 
 ## An example the compiler can't decide
 
