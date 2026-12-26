@@ -16,6 +16,7 @@ type EmbedExit: plain {
     block: u32,
     result: u32,
     scope: u64,
+    loops: u64,
     target: u64,
     receiver: Option[source.syntax.ExprId],
 }
@@ -476,6 +477,326 @@ fn leaf_call_cost(
     6u64 + abi_bonus
 }
 
+fn span_contains(m: source.syntax.Module, e: source.syntax.ExprId, pos: u32) -> bool {
+    let span = source.syntax.expr_span(m, e)
+    pos >= span.start && pos < span.start + span.len
+}
+
+fn expr_loop_depth(m: source.syntax.Module, e: source.syntax.ExprId, pos: u32) -> u64 {
+    if !span_contains(m, e, pos) {
+        return 0
+    }
+    match source.syntax.expr(m, e) {
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | Continue(..)
+            | SizeOf(..)
+            | Unset(..)
+            | Closure(..) => 0,
+        Unary(operand: x, ..)
+            | Try(value: x, ..)
+            | Moved(operand: x, ..)
+            | Entered(body: x, ..)
+            | Field(base: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | RegionBlock(body: x, ..) => expr_loop_depth(m, x, pos),
+        Binary(left: a, right: b, ..)
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..)
+            | TryMap(value: a, mapper: b, ..) => if span_contains(m, a, pos) {
+            expr_loop_depth(m, a, pos)
+        } else {
+            expr_loop_depth(m, b, pos)
+        },
+        Call(callee: f, args: r, ..) | Update(source: f, fields: r, ..) => {
+            if span_contains(m, f, pos) {
+                return expr_loop_depth(m, f, pos)
+            }
+            for i in check.low(r) .. check.high(r) {
+                let v = m.args[i].value
+                if span_contains(m, v, pos) {
+                    return expr_loop_depth(m, v, pos)
+                }
+            }
+            0
+        }
+        If(condition: x, yes: y, no: n, ..) => if span_contains(m, x, pos) {
+            expr_loop_depth(m, x, pos)
+        } else if span_contains(m, y, pos) {
+            expr_loop_depth(m, y, pos)
+        } else if let Some(o) = n {
+            expr_loop_depth(m, o, pos)
+        } else {
+            0
+        },
+        Block(stmts: r, tail: tl, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => {
+                        if span_contains(m, v, pos) {
+                            return expr_loop_depth(m, v, pos)
+                        }
+                    }
+                    Assign(target: tg, value: v, ..) => {
+                        if span_contains(m, tg, pos) {
+                            return expr_loop_depth(m, tg, pos)
+                        }
+                        if span_contains(m, v, pos) {
+                            return expr_loop_depth(m, v, pos)
+                        }
+                    }
+                }
+            }
+            if let Some(x) = tl {
+                expr_loop_depth(m, x, pos)
+            } else {
+                0
+            }
+        }
+        Return(value: v, ..) | Break(value: v, ..) => match v {
+            Some(x) => expr_loop_depth(m, x, pos),
+            None => 0,
+        },
+        Loop(body: b, limit: l, ..) => if span_contains(m, b, pos) {
+            1 + expr_loop_depth(m, b, pos)
+        } else if let Some(x) = l {
+            expr_loop_depth(m, x, pos)
+        } else {
+            0
+        },
+        While(condition: x, body: b, limit: l, ..) => if span_contains(m, b, pos) {
+            1 + expr_loop_depth(m, b, pos)
+        } else if span_contains(m, x, pos) {
+            expr_loop_depth(m, x, pos)
+        } else if let Some(v) = l {
+            expr_loop_depth(m, v, pos)
+        } else {
+            0
+        },
+        For(iter: it, body: b, ..) => if span_contains(m, b, pos) {
+            1 + expr_loop_depth(m, b, pos)
+        } else {
+            expr_loop_depth(m, it, pos)
+        },
+        Match(subject: s, arms: r, ..) => {
+            if span_contains(m, s, pos) {
+                return expr_loop_depth(m, s, pos)
+            }
+            for i in check.low(r) .. check.high(r) {
+                let arm = m.arms[i]
+                if let Some(g) = arm.guard && span_contains(m, g, pos) {
+                    return expr_loop_depth(m, g, pos)
+                }
+                if span_contains(m, arm.body, pos) {
+                    return expr_loop_depth(m, arm.body, pos)
+                }
+            }
+            0
+        }
+        Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                let v = m.args[i].value
+                if span_contains(m, v, pos) {
+                    return expr_loop_depth(m, v, pos)
+                }
+            }
+            0
+        }
+    }
+}
+
+fn call_loop_depth(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+    target: u64,
+    depth: u64,
+    mut best: u64,
+) {
+    if best == 0 {
+        return
+    }
+    match source.syntax.expr(m, e) {
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | Continue(..)
+            | SizeOf(..)
+            | Unset(..)
+            | Closure(..) => {}
+        Unary(operand: x, ..)
+            | Try(value: x, ..)
+            | Moved(operand: x, ..)
+            | Entered(body: x, ..)
+            | Field(base: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | RegionBlock(body: x, ..) => call_loop_depth(m, c, x, target, depth, mut best),
+        Binary(left: a, right: b, ..)
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..)
+            | TryMap(value: a, mapper: b, ..) => {
+            call_loop_depth(m, c, a, target, depth, mut best)
+            call_loop_depth(m, c, b, target, depth, mut best)
+        }
+        Call(callee: f, args: r, ..) => {
+            let k: u64 = int.widen(e.index)
+            if c.kind[k] == check.FUNCTION && int.widen::[u32, u64](c.target[k]) == target {
+                if depth < best {
+                    best = depth
+                }
+            }
+            call_loop_depth(m, c, f, target, depth, mut best)
+            for i in check.low(r) .. check.high(r) {
+                call_loop_depth(m, c, m.args[i].value, target, depth, mut best)
+            }
+        }
+        Update(source: f, fields: r, ..) => {
+            call_loop_depth(m, c, f, target, depth, mut best)
+            for i in check.low(r) .. check.high(r) {
+                call_loop_depth(m, c, m.args[i].value, target, depth, mut best)
+            }
+        }
+        If(condition: x, yes: y, no: n, ..) => {
+            call_loop_depth(m, c, x, target, depth, mut best)
+            call_loop_depth(m, c, y, target, depth, mut best)
+            if let Some(o) = n {
+                call_loop_depth(m, c, o, target, depth, mut best)
+            }
+        }
+        Block(stmts: r, tail: tl, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => {
+                        call_loop_depth(m, c, v, target, depth, mut best)
+                    }
+                    Assign(target: tg, value: v, ..) => {
+                        call_loop_depth(m, c, tg, target, depth, mut best)
+                        call_loop_depth(m, c, v, target, depth, mut best)
+                    }
+                }
+            }
+            if let Some(x) = tl {
+                call_loop_depth(m, c, x, target, depth, mut best)
+            }
+        }
+        Return(value: v, ..) | Break(value: v, ..) => {
+            if let Some(x) = v {
+                call_loop_depth(m, c, x, target, depth, mut best)
+            }
+        }
+        Loop(body: b, limit: l, ..) => {
+            if let Some(x) = l {
+                call_loop_depth(m, c, x, target, depth, mut best)
+            }
+            call_loop_depth(m, c, b, target, depth + 1, mut best)
+        }
+        While(condition: x, body: b, limit: l, ..) => {
+            if let Some(v) = l {
+                call_loop_depth(m, c, v, target, depth, mut best)
+            }
+            call_loop_depth(m, c, x, target, depth, mut best)
+            call_loop_depth(m, c, b, target, depth + 1, mut best)
+        }
+        For(iter: it, body: b, ..) => {
+            call_loop_depth(m, c, it, target, depth, mut best)
+            call_loop_depth(m, c, b, target, depth + 1, mut best)
+        }
+        Match(subject: s, arms: r, ..) => {
+            call_loop_depth(m, c, s, target, depth, mut best)
+            for i in check.low(r) .. check.high(r) {
+                let arm = m.arms[i]
+                if let Some(g) = arm.guard {
+                    call_loop_depth(m, c, g, target, depth, mut best)
+                }
+                call_loop_depth(m, c, arm.body, target, depth, mut best)
+            }
+        }
+        Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                call_loop_depth(m, c, m.args[i].value, target, depth, mut best)
+            }
+        }
+    }
+}
+
+fn caller_body(m: source.syntax.Module, c: check.Checked, f: u64) -> Option[source.syntax.ExprId] {
+    let nf = list.len(m.functions)
+    if f < nf {
+        Some(m.functions[f].body)
+    } else if f - nf < list.len(c.lifted) {
+        Some(c.lifted[f - nf].body)
+    } else {
+        None
+    }
+}
+
+fn caller_loop_depth(m: source.syntax.Module, c: check.Checked, l: Lower, target: u64) -> u64 {
+    let split = if list.is_empty(l.exits) {
+        list.len(l.loops)
+    } else {
+        l.exits[0].loops
+    }
+    let mut outer = 0u64
+    let mut inner = 0u64
+    for i in 0u64 .. list.len(l.loops) {
+        if !l.loops[i].is_block {
+            if i < split {
+                outer += 1
+            } else {
+                inner += 1
+            }
+        }
+    }
+    if outer != 0 {
+        return outer + inner
+    }
+    let Some(body) = caller_body(m, c, l.law_caller) else {
+        return inner
+    }
+    let mut site = l.at
+    let mask: u64 = (1u64 << ir.INLINE_SITE) - 1
+    for _ in 0u64 .. 16 {
+        let row: u64 = int.widen(site) >> ir.INLINE_SITE
+        if row == 0 {
+            break
+        }
+        if row > list.len(l.inlined) {
+            site = 0
+            break
+        }
+        site = l.inlined[row - 1].call
+    }
+    let off = int.widen::[u32, u64](site) & mask
+    if off != 0 {
+        let pos = source.syntax.expr_span(m, body).start + ir.narrow(off - 1)
+        return expr_loop_depth(m, body, pos) + inner
+    }
+    if list.is_empty(l.exits) && l.cur == Some(0) {
+        return 0
+    }
+    let root_target = if list.is_empty(l.exits) {
+        target
+    } else {
+        l.exits[0].target
+    }
+    let mut best = 1000u64
+    call_loop_depth(m, c, body, root_target, 0, mut best)
+    if best == 1000u64 {
+        inner
+    } else {
+        best + inner
+    }
+}
+
 fn profitable_inline(
     m: source.syntax.Module,
     c: check.Checked,
@@ -494,7 +815,7 @@ fn profitable_inline(
             let Some(n) = vector_leaf_cost(m, c, body) else {
                 return false
             }
-            if list.is_empty(l.loops) {
+            if caller_loop_depth(m, c, l, target) == 0 {
                 n * 3
             } else {
                 n
@@ -525,8 +846,8 @@ fn profitable_inline(
     if facts & LEAF_SINGLE != 0 {
         limit += 12
     }
-    for frame in l.loops {
-        if !frame.is_block && limit < 72 {
+    for _ in 0u64 .. caller_loop_depth(m, c, l, target) {
+        if limit < 72 {
             limit += 16
         }
     }
@@ -1503,6 +1824,7 @@ fn embedded_with_env(
             block: check.NONE,
             result: sig.result,
             scope: scope,
+            loops: list.len(l.loops),
             target: target,
             receiver: receiver,
         ),
