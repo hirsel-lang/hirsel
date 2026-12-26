@@ -632,7 +632,20 @@ cold fn client_ended(mut b: WireBody, head_end: u64, cfg: Config) -> bool waits 
     let ended = match host.recv_bounded(mut b.reader, mut input, room, At(c, host.mono_ns(c) + 1)) {
         Ok(n) => n == 0,
         Error(TimedOut) => false,
-        Error(_) => true,
+        Error(
+            Denied
+                | Refused
+                | Unreachable
+                | InUse
+                | Reset
+                | Aborted
+                | Other(..)
+                | Tls(..)
+                | BoundNotListening(..)
+                | Oversize(..)
+                | Exhausted
+                | NoSpace,
+        ) => true,
     }
     let _ = trade_input(mut b.input, take input)
     ended
@@ -970,7 +983,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             match framed {
                 Ok(Empty) => Ok(Empty),
                 Ok(ContentLength(0)) => Ok(Empty),
-                _ => Error(failure(400)),
+                Ok(Empty | ContentLength(..) | Chunked | CloseDelimited)
+                    | Error(..) => Error(failure(400)),
             }
         } else {
             framed
@@ -1071,11 +1085,16 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     TargetBytes(_) => 503,
                     HandlerTime(_) => 503,
                     BodyBytes(..) | ChunkFraming(_) => 413,
-                    _ => 500
+                    http_diagnostics.OutputBytes(..)
+                        | http_diagnostics.StreamBytes(..)
+                        | http_diagnostics.UpgradeBytes(..)
+                        | http_diagnostics.UpgradeSlots
+                        | http_diagnostics.StateBytes(..)
+                        | http_diagnostics.ProducerBytes(..) => 500
                 }
                 reject(mut b, status)
             },
-            other => other,
+            Keep(..) | RepliedAndClose(..) | CloseConnection(..) | MoveSocket => decision,
         }
         let ending: RequestEnd = match step {
             MoveSocket => Transferred,
@@ -1112,7 +1131,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 }
                 false
             },
-            _ => false,
+            BudgetRefused(..) | CloseConnection(..) | MoveSocket => false,
         }
         if let Some(mut active) = completion.trace {
             active
@@ -1284,7 +1303,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         ended_early
             && match peer {
                 IpPeer(_) => true,
-                _ => false,
+                UnixPeer => false,
             },
         option.is_none(exchange_target),
         if unasked {
@@ -1443,20 +1462,33 @@ fn acceptor(
                     return
                 }
             },
-            Error(Exhausted) => {
-                if !starved {
-                    starved = true
-                    // try_send-drop-ok: a busy diagnostic worker must not block acceptance
-                    let _ = channel.try_send(reports, AcceptExhausted)
-                }
-                host.sleep_until(
-                    c,
-                    clock.deadline_after_ms(host.mono_ns(c), ACCEPT_EXHAUSTED_BACKOFF_MS),
-                )
-            },
-            Error(e) => {
-                let _ = channel.send(inbox, ListenerFailed(e))
-                return
+            Error(e) => match e {
+                Exhausted => {
+                    if !starved {
+                        starved = true
+                        // try_send-drop-ok: a busy diagnostic worker must not block acceptance
+                        let _ = channel.try_send(reports, AcceptExhausted)
+                    }
+                    host.sleep_until(
+                        c,
+                        clock.deadline_after_ms(host.mono_ns(c), ACCEPT_EXHAUSTED_BACKOFF_MS),
+                    )
+                },
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | NoSpace => {
+                    let _ = channel.send(inbox, ListenerFailed(e))
+                    return
+                },
             },
         }
     }
@@ -1963,7 +1995,7 @@ fn refuse_now(take socket: Socket, mut scrap: Bytes, look: bool, c: Clock) -> bo
             )
             drain_at = host.mono_ns(c)
         },
-        _ => {},
+        Ok(..) | Error(..) => {},
     }
     let _ = host.recv_bounded(mut r, mut scrap, SCRAP_BYTES, At(c, drain_at + 1))
     if !present {
@@ -2165,7 +2197,7 @@ fn close_admission(mut group: ServerTasks) waits {
                 ActiveConnection(conn) => !conn.active,
                 RestingConnection(..) | RetiringConnection(..) => false,
             },
-            _ => false,
+            None | Some(..) => false,
         }
         if idle {
             cancel_connection(mut group.seats, i)
@@ -2191,7 +2223,7 @@ fn serves_turn(
             ActiveConnection(conn) => conn.turn == turn,
             RestingConnection(..) | RetiringConnection(..) => false,
         },
-        _ => false,
+        None | Some(..) => false,
     }
 }
 
@@ -2275,7 +2307,7 @@ fn end_giving[E: send, T: send](
             ActiveConnection(conn) => Some(RestingConnection(peer: conn.peer, turn: conn.turn)),
             RestingConnection(..) | RetiringConnection(..) => None,
         },
-        _ => None,
+        None | Some(..) => None,
     }
     let Some(take parked) = take resting else {
         return false
@@ -3350,7 +3382,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     RestingConnection(peer, ..) => Some(peer),
                     ActiveConnection(..) | RetiringConnection(..) => None,
                 },
-                _ => None,
+                None | Some(..) => None,
             }
             let Some(known) = peer else {
                 discard_socket(take socket)
@@ -3538,7 +3570,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                     looking = option.is_some(idle)
                                     continue
                                 },
-                                _ => {
+                                Ok(Ok(Ok(..) | Error(..)) | Error(..)) | Error(..) => {
                                     decline(
                                         mut group,
                                         mut rested,
@@ -3736,7 +3768,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                             ActiveConnection(conn) => !conn.reading,
                             RestingConnection(..) | RetiringConnection(..) => false,
                         },
-                        _ => false,
+                        None | Some(..) => false,
                     }
                 } else {
                     false
@@ -3814,7 +3846,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 let ip = net.unmap_v4(next_ip)
                 let (present, own) = match http_seats.connections(group.seats)[slot] {
                     Some(s) if s.phase == Serving => (true, s.ip == Some(ip)),
-                    _ => (false, false),
+                    None | Some(..) => (false, false),
                 }
                 let mut from_ip = http_seats.from_source(group.seats, Some(ip))
                 if own {

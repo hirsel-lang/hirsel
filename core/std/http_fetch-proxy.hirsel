@@ -20,9 +20,21 @@ fn proxy_send(
     if let Error(err) = net.send_all(mut writer, first, second, until) {
         return Error(
             match err.cause {
-                Network(TimedOut) => Http(Deadline),
-                Network(Aborted) => Http(Cancelled),
-                Network(e) => Http(Write(e)),
+                Network(e) => match e {
+                    TimedOut => Http(Deadline),
+                    Aborted => Http(Cancelled),
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace => Http(Write(e)),
+                },
                 ShortWrite => Http(Write(Reset)),
             },
         )
@@ -237,7 +249,20 @@ fn reusable_407(
         match host.recv_bounded(mut reader, mut wire, room, until) {
             Error(TimedOut) => return Error(Http(Deadline)),
             Error(Aborted) => return Error(Http(Cancelled)),
-            Ok(0) | Error(_) => return Ok(false),
+            Ok(0)
+                | Error(
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace,
+                ) => return Ok(false),
             Ok(_) => (),
         }
     }
@@ -288,7 +313,7 @@ fn connect_request(
         match http1.response(wire, mut head) {
             Complete => break,
             Partial => (),
-            _ => return Error(Proxy(MalformedResponse)),
+            http1.Bad | http1.TooLarge => return Error(Proxy(MalformedResponse)),
         }
         let buffered = list.len(wire)
         if buffered == PROXY_HEAD_MAX {
@@ -301,11 +326,35 @@ fn connect_request(
         match host.recv_bounded(mut reader, mut wire, room, until) {
             Ok(0) => return Error(Proxy(TunnelClosed)),
             Ok(_) => (),
-            Error(TimedOut) => return Error(Http(Deadline)),
-            Error(Aborted) => return Error(Http(Cancelled)),
-            // A TLS 1.3 proxy refuses a client certificate after our side has finished.
-            Error(Tls(Protocol(d))) => return Error(Proxy(Handshake(Tls(Protocol(d))))),
-            Error(e) => return Error(Http(Receive(e))),
+            Error(e) => match e {
+                TimedOut => return Error(Http(Deadline)),
+                Aborted => return Error(Http(Cancelled)),
+                // A TLS 1.3 proxy refuses a client certificate after our side has finished.
+                Tls(Protocol(_)) => return Error(Proxy(Handshake(e))),
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Other(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace
+                    | Tls(
+                        Certificate(..)
+                            | Name
+                            | Alpn
+                            | Roots
+                            | Closed
+                            | Truncated
+                            | Chain
+                            | Key
+                            | Settings(..)
+                            | Unrequested
+                            | UnsupportedProfile,
+                    ) => return Error(Http(Receive(e))),
+            },
         }
     }
     if head.status == 407 && challenge {
@@ -377,9 +426,21 @@ fn proxy_stream(
     }
     match take outer {
         Ok((take input, take output, _)) => Ok((take input, take output)),
-        Error(TimedOut) => Error(Http(Deadline)),
-        Error(Aborted) => Error(Http(Cancelled)),
-        Error(e) => Error(Proxy(Handshake(e))),
+        Error(e) => match e {
+            TimedOut => Error(Http(Deadline)),
+            Aborted => Error(Http(Cancelled)),
+            Denied
+                | Refused
+                | Unreachable
+                | InUse
+                | Reset
+                | Other(..)
+                | Tls(..)
+                | BoundNotListening(..)
+                | Oversize(..)
+                | Exhausted
+                | NoSpace => Error(Proxy(Handshake(e))),
+        },
     }
 }
 
@@ -558,12 +619,53 @@ fn open_via_proxy(
     for ip in peers {
         match connect_via_proxy_ip(n, c, trust, profile, presenting, site, proxy, ip, deadline) {
             Ok(take conn) => return Ok(take conn),
-            Error(Http(Deadline)) => return Error(Http(Deadline)),
-            Error(Http(Cancelled)) => return Error(Http(Cancelled)),
-            Error(Proxy(take pe)) => return Error(Proxy(take pe)),
-            Error(Http(Connect(Denied))) => (),
-            Error(take e) => {
-                failure = Some(take e)
+            Error(take e) => match e {
+                Http(Deadline | Cancelled) | Proxy(..) => return Error(take e),
+                Http(Connect(Denied)) => (),
+                Http(
+                    Connect(
+                        Refused
+                            | Unreachable
+                            | InUse
+                            | Reset
+                            | TimedOut
+                            | Aborted
+                            | Other(..)
+                            | Tls(..)
+                            | BoundNotListening(..)
+                            | Oversize(..)
+                            | Exhausted
+                            | NoSpace,
+                    )
+                        | InvalidRequest
+                        | State
+                        | NoSpace
+                        | Write(..)
+                        | Receive(..)
+                        | MalformedHead
+                        | UnsupportedSwitch
+                        | BodyFraming
+                        | TooLarge
+                        | TargetTooLarge
+                        | FieldsTooLarge
+                        | PrematureEof,
+                )
+                    | Uncertain(..)
+                    | Url(..)
+                    | Scheme
+                    | UserInfo
+                    | Resolve(..)
+                    | NoAddress
+                    | Location
+                    | TooManyRedirects
+                    | CrossOriginSecret
+                    | CrossOrigin
+                    | Coding(..)
+                    | Busy
+                    | Gone
+                    | RedirectDenied => {
+                    failure = Some(take e)
+                },
             },
         }
     }
@@ -577,10 +679,22 @@ fn socks_read(mut reader: ReadHalf, size: u64, until: Until) -> Result[Bytes, Fe
     let mut data: Bytes = list.new()
     match net.read_exact_to(mut reader, mut data, size, until) {
         Ok(Complete) => Ok(take data),
-        Ok(_) => Error(Proxy(TunnelClosed)),
-        Error(TimedOut) => Error(Http(Deadline)),
-        Error(Aborted) => Error(Http(Cancelled)),
-        Error(e) => Error(Http(Receive(e))),
+        Ok(EmptyEof | ShortEof) => Error(Proxy(TunnelClosed)),
+        Error(e) => match e {
+            TimedOut => Error(Http(Deadline)),
+            Aborted => Error(Http(Cancelled)),
+            Denied
+                | Refused
+                | Unreachable
+                | InUse
+                | Reset
+                | Other(..)
+                | Tls(..)
+                | BoundNotListening(..)
+                | Oversize(..)
+                | Exhausted
+                | NoSpace => Error(Http(Receive(e))),
+        },
     }
 }
 

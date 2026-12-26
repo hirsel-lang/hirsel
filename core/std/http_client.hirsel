@@ -331,7 +331,16 @@ fn recycle_slot(take slot: ResponseSlot) -> Bytes noalloc {
 fn slot_watch_trailers(slot: ResponseSlot) -> Result[(), http.TrailerError] noalloc {
     match slot {
         Last(_, NoTrailers) => Error(NotChunked),
-        _ => Error(TooLate),
+        Blank(..)
+            | Last(
+                _,
+                http.Unwatched
+                    | http.Pending
+                    | http.Ready(..)
+                    | http.Taken
+                    | http.Refused(..)
+                    | http.NoTrailers,
+            ) => Error(TooLate),
     }
 }
 
@@ -401,12 +410,12 @@ fn dummy_reader_scan() -> ReaderPhase noalloc {
 }
 
 fn take_reader_scan(mut r: Reader) -> Result[ReaderScan, Error] noalloc {
+    let Scanning(_) = r.phase else {
+        return Error(State)
+    }
     match replace(mut r.phase, dummy_reader_scan()) {
         Scanning(take s) => Ok(take s),
-        take other => {
-            r.phase = take other
-            Error(State)
-        },
+        Reading(..) => Error(State),
     }
 }
 
@@ -685,7 +694,7 @@ pub fn read_buffered(mut r: Reader, mut into: Bytes) -> Result[BodyRead, Error] 
             }
             r.phase = Reading(take b)
         },
-        _ => {
+        Ok(NeedInput | Data(..) | End) | Error(..) => {
             r.phase = Reading(take b)
         },
     }
@@ -756,12 +765,12 @@ fn close_connection(mut c: Connection) noalloc {
 }
 
 fn take_upload(mut c: Connection) -> Result[UploadState, Error] noalloc {
+    let Upload(_) = c.state else {
+        return Error(State)
+    }
     match replace(mut c.state, closed_empty()) {
         Upload(take u) => Ok(take u),
-        take other => {
-            c.state = take other
-            Error(State)
-        },
+        Idle(..) | Cut(..) | Download(..) | Closed(..) => Error(State),
     }
 }
 
@@ -829,16 +838,38 @@ fn connect_error(e: NetError) -> Error noalloc {
     match e {
         TimedOut => Deadline,
         Aborted => Cancelled,
-        _ => Connect(e),
+        Denied
+            | Refused
+            | Unreachable
+            | InUse
+            | Reset
+            | Other(..)
+            | Tls(..)
+            | BoundNotListening(..)
+            | Oversize(..)
+            | Exhausted
+            | NoSpace => Connect(e),
     }
 }
 
 fn write_result(result: Result[(), NetError]) -> Result[(), Error] noalloc {
     match result {
         Ok(()) => Ok(()),
-        Error(TimedOut) => Error(Deadline),
-        Error(Aborted) => Error(Cancelled),
-        Error(e) => Error(Write(e)),
+        Error(e) => match e {
+            TimedOut => Error(Deadline),
+            Aborted => Error(Cancelled),
+            Denied
+                | Refused
+                | Unreachable
+                | InUse
+                | Reset
+                | Other(..)
+                | Tls(..)
+                | BoundNotListening(..)
+                | Oversize(..)
+                | Exhausted
+                | NoSpace => Error(Write(e)),
+        },
     }
 }
 
@@ -1251,8 +1282,23 @@ pub fn await_continue(mut c: Connection, wait_ns: u64) -> Result[Continue, Error
         match receive_until(mut c, http1.HEAD_MAX, until) {
             Ok(()) => {},
             // The wait's own bound ends below; the connection's ends at the next check.
-            Error(Deadline) => {},
-            Error(e) => return Error(e),
+            Error(e) => match e {
+                Deadline => {},
+                InvalidRequest
+                    | State
+                    | NoSpace
+                    | Connect(..)
+                    | Write(..)
+                    | Receive(..)
+                    | MalformedHead
+                    | UnsupportedSwitch
+                    | BodyFraming
+                    | TooLarge
+                    | TargetTooLarge
+                    | FieldsTooLarge
+                    | Cancelled
+                    | PrematureEof => return Error(e),
+            },
         }
     }
 }
@@ -1320,7 +1366,7 @@ fn start_parts[G](
 ) -> Result[(), Error] waits {
     let accepts_trailers = match c.state {
         Idle(idle) => idle.accepts_trailers,
-        _ => return Error(State),
+        Upload(..) | Cut(..) | Download(..) | Closed(..) => return Error(State),
     }
     c.head_committed = false
     c.response_committed = has_buffered(c.wire)
@@ -1402,12 +1448,28 @@ pub fn write(mut c: Connection, data: Bytes) -> Result[(), Error] waits {
     let mut u = take_upload(mut c)?
     let sent = write_body(mut c, mut u, data)
     match sent {
-        Error(InvalidRequest) | Error(State) | Error(TooLarge) | Ok(()) => {
+        Ok(()) => {
             c.state = Upload(take u)
         },
-        Error(e) => {
-            let UploadState(head_request, scan: take scan, ..) = take u
-            c.state = Cut(CutState(head_request, cause: e, scan: take scan))
+        Error(e) => match e {
+            InvalidRequest | State | TooLarge => {
+                c.state = Upload(take u)
+            },
+            NoSpace
+                | Connect(..)
+                | Write(..)
+                | Receive(..)
+                | MalformedHead
+                | UnsupportedSwitch
+                | BodyFraming
+                | TargetTooLarge
+                | FieldsTooLarge
+                | Deadline
+                | Cancelled
+                | PrematureEof => {
+                let UploadState(head_request, scan: take scan, ..) = take u
+                c.state = Cut(CutState(head_request, cause: e, scan: take scan))
+            },
         },
     }
     sent
@@ -1489,13 +1551,39 @@ pub fn write_segments(mut c: Connection, segments: List[Segment]) -> Result[(), 
         Ok(()) => {
             c.state = Upload(take u)
         },
-        Error(Write(Denied)) => {},
         Error(e) => match e {
-            Write(_) | Deadline | Cancelled => {
+            Write(Denied) => {},
+            Write(
+                Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            )
+                | Deadline
+                | Cancelled => {
                 let UploadState(head_request, scan: take scan, ..) = take u
                 c.state = Cut(CutState(head_request, cause: e, scan: take scan))
             },
-            _ => {},
+            InvalidRequest
+                | State
+                | NoSpace
+                | Connect(..)
+                | Receive(..)
+                | MalformedHead
+                | UnsupportedSwitch
+                | BodyFraming
+                | TooLarge
+                | TargetTooLarge
+                | FieldsTooLarge
+                | PrematureEof => {},
         },
     }
     sent
@@ -1565,9 +1653,21 @@ fn receive_into(
 ) -> Result[u64, Error] waits {
     match host.recv_bounded(mut input, mut into, max, At(clock, deadline)) {
         Ok(n) => Ok(n),
-        Error(TimedOut) => Error(Deadline),
-        Error(Aborted) => Error(Cancelled),
-        Error(e) => Error(Receive(e)),
+        Error(e) => match e {
+            TimedOut => Error(Deadline),
+            Aborted => Error(Cancelled),
+            Denied
+                | Refused
+                | Unreachable
+                | InUse
+                | Reset
+                | Other(..)
+                | Tls(..)
+                | BoundNotListening(..)
+                | Oversize(..)
+                | Exhausted
+                | NoSpace => Error(Receive(e)),
+        },
     }
 }
 
@@ -1630,7 +1730,7 @@ pub fn finish_request_trailers(
             UploadChunked(mut paid) => replace(mut paid, None),
             UploadFixed(_) | SentWhole => return Error(InvalidRequest),
         },
-        _ => return Error(State),
+        Idle(..) | Cut(..) | Download(..) | Closed(..) => return Error(State),
     }
     let Some(take paid) = take terminals else {
         return Error(InvalidRequest)
@@ -1642,7 +1742,14 @@ pub fn finish_request_trailers(
             return Error(
                 match e {
                     Limits => FieldsTooLarge,
-                    _ => InvalidRequest,
+                    http.InvalidName
+                        | http.Forbidden
+                        | http.TooLate
+                        | http.NotChunked
+                        | http.NotFinished
+                        | http.AlreadyTaken
+                        | http.Failed(..)
+                        | http.Allocation(..) => InvalidRequest,
                 },
             )
         }
@@ -1850,7 +1957,7 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] waits {
         }
         let unproven_end = match d.writer {
             WriteFailed => !c.authenticated_end && http.until_eof(d.decoder),
-            _ => false,
+            KeepAlive(..) | HoldUntilEof(..) | RetireEarly => false,
         }
         match read_staged(
             c.wire.input,
@@ -1923,7 +2030,7 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] waits {
 pub fn reusable(c: Connection) -> bool noalloc {
     match c.state {
         Idle(_) => true,
-        _ => false,
+        Upload(..) | Cut(..) | Download(..) | Closed(..) => false,
     }
 }
 
@@ -1955,7 +2062,22 @@ pub fn drained(c: Connection) -> bool noalloc {
 pub fn quiet(mut c: Connection) -> bool waits {
     match host.recv_ready(mut c.input, At(c.clock, host.mono_ns(c.clock) + 1)) {
         Error(TimedOut) => true,
-        _ => false,
+        Ok(..)
+            | Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => false,
     }
 }
 
@@ -1978,6 +2100,9 @@ pub fn checkout_idle(mut c: Connection) -> bool waits {
 /// Ends a response whose body has no byte left to receive, as a read of its end
 /// would, and returns true. A body with bytes to come is left as it was.
 pub fn end_empty(mut c: Connection) -> bool noalloc {
+    let Download(_) = c.state else {
+        return false
+    }
     match replace(mut c.state, closed_empty()) {
         Download(take response) => {
             let mut d = take response
@@ -1991,10 +2116,7 @@ pub fn end_empty(mut c: Connection) -> bool noalloc {
                 false
             }
         },
-        take other => {
-            c.state = take other
-            false
-        },
+        Idle(..) | Upload(..) | Cut(..) | Closed(..) => false,
     }
 }
 
@@ -2114,7 +2236,7 @@ pub fn close_response(take c: Connection) -> ResponseHead noalloc {
 pub fn fresh_response(c: Connection) -> bool noalloc {
     match c.state {
         Download(d) => http.body_fresh(d.decoder),
-        _ => false,
+        Idle(..) | Upload(..) | Cut(..) | Closed(..) => false,
     }
 }
 
@@ -2127,7 +2249,18 @@ pub fn gateway_status(e: Error) -> u16 noalloc {
         Deadline => 504,
         TargetTooLarge => 414,
         FieldsTooLarge => 431,
-        _ => 502,
+        InvalidRequest
+            | State
+            | NoSpace
+            | Connect(..)
+            | Write(..)
+            | Receive(..)
+            | MalformedHead
+            | UnsupportedSwitch
+            | BodyFraming
+            | TooLarge
+            | Cancelled
+            | PrematureEof => 502,
     }
 }
 
