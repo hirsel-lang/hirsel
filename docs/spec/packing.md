@@ -240,8 +240,9 @@ Prepare. ABI revision 21 uses PROG-9 version `0x03` for identities embedded in n
 and descriptors. ABI revision 22 lets `hirsel_core_stack_out` return zero after lowering the
 stack limit, and the caller then continues (FAIL-17). ABI revision 23 removes the native entry
 for protected calls, which are a host operation (SECRET-2). ABI revision 24 lists the
-dispatchers of the handler table in place of binding candidates (PACK-17). Installation requires the
-matching ABI digest; older identities are not rewritten.
+dispatchers of the handler table in place of binding candidates (PACK-17). ABI revision 25 adds
+`hirsel_core_try_receive_many`, `hirsel_core_try_send_many` and `hirsel_core_try_relay` as task
+imports. Installation requires the matching ABI digest. Older identities are not rewritten.
 
 ### Fixups
 

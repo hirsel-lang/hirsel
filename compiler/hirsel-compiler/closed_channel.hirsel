@@ -27,6 +27,9 @@ fn queue_op(module: String, name: String) -> Option[u8] {
         ("channel", "sender") => Some(CHANNEL_SENDER),
         ("channel", "depth") => Some(CHANNEL_DEPTH),
         ("channel", "try_receive") => Some(CHANNEL_POLL),
+        ("channel", "try_receive_many") => Some(source.recipe_operations.TRY_RECEIVE_MANY),
+        ("channel", "try_send_many") => Some(source.recipe_operations.TRY_SEND_MANY),
+        ("channel", "try_relay") => Some(source.recipe_operations.TRY_RELAY),
         ("channel", "receive_until") => Some(CHANNEL_UNTIL),
         ("conn", "new") => Some(CONN_NEW),
         ("conn", "client") => Some(CONN_CLIENT),
@@ -49,6 +52,7 @@ fn queue_end(c: check.Checked, t: u32) -> bool {
 // The operations whose call row names the item's shape.
 fn queue_item_op(op: u8) -> bool {
     op == CHANNEL_POLL
+        || source.recipe_operations.channel_transfer_op(op)
         || op == CHANNEL_UNTIL
         || op == CONN_NEW
         || op == CONN_UNTIL
@@ -56,7 +60,7 @@ fn queue_item_op(op: u8) -> bool {
 }
 
 fn queue_kind(op: u8) -> ItemKind {
-    if op == CHANNEL_SENDER {
+    if op == CHANNEL_SENDER || op == source.recipe_operations.TRY_SEND_MANY {
         return SenderHandle
     }
     if op == CONN_CLIENT || op == CONN_SEND || op == CONN_TRY_SEND {
@@ -75,7 +79,7 @@ fn queue_signature(
     mut p: Plan,
     op: u8,
     item: Option[RowRef],
-    token: Option[RowRef],
+    extra: Option[RowRef],
 ) -> Result[bool, String] {
     if op == CONN_NEW {
         let item_row = require_task_row(item, "conn.new item")?
@@ -93,6 +97,8 @@ fn queue_signature(
     let timed = op == CHANNEL_UNTIL || op == CONN_UNTIL
     let count = if timed {
         4u8
+    } else if op == source.recipe_operations.TRY_RELAY {
+        3u8
     } else if shaped {
         2u8
     } else {
@@ -103,7 +109,7 @@ fn queue_signature(
         let item_row = require_task_row(item, "queue item")?
         token_row(queue_kind(op), item_row)?
     } else {
-        require_task_row(token, "queue token")?
+        require_task_row(extra, "queue token")?
     }
     let end = pointee_ref(c, ids, mut p, named)?
     index_v14(mut row, end)
@@ -119,7 +125,20 @@ fn queue_signature(
         return Ok(true)
     }
     let item_row = require_task_row(item, "queue item")?
+    if op == source.recipe_operations.TRY_RELAY {
+        let sender = token_row(SenderHandle, item_row)?
+        ir.put_byte(mut row, 3u8)
+        index_v14(mut row, pointee_ref(c, ids, mut p, sender)?)
+        ir.put_bytes(mut row, b"\x01\x00\x00\x09\x01\x00\x00\x09")
+        return Ok(true)
+    }
     ir.put_bytes2(mut row, 1u8, 1)
+    if source.recipe_operations.channel_batch_op(op) {
+        let batch = require_task_row(extra, "mutable channel batch")?
+        ir.put_bytes(mut row, normal_shape(c, ids, mut p, batch, false)?)
+        ir.put_bytes(mut row, b"\x00\x01\x00\x00\x09")
+        return Ok(true)
+    }
     ir.put_bytes(mut row, normal_shape(c, ids, mut p, item_row, false)?)
     ir.put_byte(
         mut row,
@@ -392,6 +411,9 @@ fn lent_end(
     }
     let base = if fresh_owner_expr(m, c, ids, w, x, true) {
         let value = expression(m, c, ids, mut w, x)?
+        if w.terminated {
+            return Ok(check.NONE)
+        }
         bind_row(mut w.owned_rows, value, layout.row)
         ir.push(mut w.owned_text, value)
         declared_place(mut w, 1, value, layout.row)
@@ -423,6 +445,37 @@ fn queue_call(
     let token = handle_token(c, ids, end_ty)?
     let mark = list.len(w.owned_text)
     let handle = lent_end(m, c, ids, mut w, first, token)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    if source.recipe_operations.channel_transfer_op(op) {
+        let row = task_argument(m, c, ids, item)?
+        let second = check.arg(m, args, 1).value
+        let mut inputs: List[source.closed_ops.CallArg] = [value_arg(handle)]
+        let mut batch: Option[RowRef] = None
+        if op == source.recipe_operations.TRY_RELAY {
+            let sender = handle_token(c, ids, c.types[int.widen(second.index)])?
+            let to = lent_end(m, c, ids, mut w, second, sender)?
+            if w.terminated {
+                return Ok(check.NONE)
+            }
+            let limit = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+            ir.push(mut inputs, value_arg(to))
+            ir.push(mut inputs, value_arg(limit))
+        } else {
+            let t = edited_type(c, second)
+            let at = edited_place(m, c, ids, mut w, second, t)?
+            batch = Some(LayoutRow(pointee(c, ids, t)?))
+            ir.push(mut inputs, place_arg(at))
+        }
+        if w.terminated {
+            return Ok(check.NONE)
+        }
+        let count = register(mut w, types.U64)?
+        emit_task_call(mut w, op, None, Some(row), batch, inputs, [count], None)
+        release_text(mut w, mark)
+        return Ok(count)
+    }
     if !queue_item_op(op) {
         metered_step(mut w)
         let result = if op == CHANNEL_DEPTH {

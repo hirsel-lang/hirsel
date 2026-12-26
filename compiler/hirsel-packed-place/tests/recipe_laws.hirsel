@@ -437,6 +437,33 @@ fn source_core_release_runtime_exec_policy_is_bound_to_the_image() waits {
 }
 
 @test
+fn recipe_channel_transfers_publish_owned_batches_through_native_imports() waits {
+    let data = runtime_recipe(
+        "x86_64-unknown-linux-gnu",
+        #|fn main(t: Tasks) waits {
+        #|    let (take tx, take rx) = channel.new::[String](2)
+        #|    let (take dst, take out) = channel.new::[String](1)
+        #|    let mut batch: List[String] = ["a", "b", "c"]
+        #|    let sent = channel.try_send_many(tx, mut batch)
+        #|    let same = channel.try_relay(rx, tx, 1)
+        #|    let moved = channel.try_relay(rx, dst, sent)
+        #|    let received = channel.try_receive_many(out, mut batch)
+        #|    if same != 0 || moved != received || list.len(batch) != 2 { task.check_cancel() }
+        #|}
+        #|
+        ,
+        [hcompiler.release.Parameter(kind: launch_grant.Tasks, values: ["Tasks"])],
+    )
+    for symbol in [
+        "hirsel_core_try_send_many",
+        "hirsel_core_try_relay",
+        "hirsel_core_try_receive_many",
+    ] {
+        assert(recipe_import(data, symbol))
+    }
+}
+
+@test
 fn source_core_release_runtime_text_and_scalar_lists() waits {
     for target in [
         "x86_64-unknown-linux-gnu",
@@ -630,6 +657,16 @@ fn crossed(mut m: Memory, value: u64, descriptor: u64) -> (List[u64], List[u64])
 
 // What reaches the runtime's `call`, for an argument at `argument`.
 fn run_to(g: hcompiler.ir.Body, call: String, argument: u64, mut m: Memory) -> List[u64] {
+    run_to_args(g, call, argument, [], mut m)
+}
+
+fn run_to_args(
+    g: hcompiler.ir.Body,
+    call: String,
+    argument: u64,
+    inputs: List[u64],
+    mut m: Memory,
+) -> List[u64] {
     for block in g.blocks {
         let mut reaches = false
         let insts = list.slice(
@@ -648,12 +685,19 @@ fn run_to(g: hcompiler.ir.Body, call: String, argument: u64, mut m: Memory) -> L
             continue
         }
         let mut state = Run(vals: map.new(), faults: 0)
+        let start = int.widen::[u32, u64](g.blocks[0].params.start)
+        for i in 0u64 .. list.len(inputs) {
+            map.insert(mut state.vals, g.pool[start + i].id, inputs[i])
+        }
         for inst in insts {
             match inst {
                 hcompiler.ir.Place(..) | hcompiler.ir.Tick(..) => {},
                 hcompiler.ir.Locate(result: v, address: a) => {
                     let base = match g.addresses[int.widen(a.id)].base {
                         hcompiler.ir.SlotBase(s) => 0x100000 * (int.widen(s.id) + 1),
+                        hcompiler.ir.ValueBase(
+                            _,
+                        ) if !list.is_empty(inputs) => lane_at(g, state, a).0,
                         _ => argument,
                     }
                     map.insert(mut state.vals, v.id, base)
@@ -694,6 +738,114 @@ fn run_to(g: hcompiler.ir.Body, call: String, argument: u64, mut m: Memory) -> L
     fail("no call to \(call)")
 }
 
+fn channel_probe(signature: String, operation: String, args: String) -> Bytes {
+    let text = "fn probe(\(signature)) -> u64 noalloc { channel.\(operation)(\(args)) }\nfn main(t: Tasks) waits { let _ = probe }\n"
+    let groups = source_normalized(text, 1)
+    let member = view groups[0][0]
+    assert(member.function == 0)
+    let _ = verified_source(member, false)
+    clone(member.body)
+}
+
+fn channel_words(raw: Bytes, name: String, params: List[u64]) -> List[u64] {
+    let g = checked_graph(raw)
+    let symbol = "hirsel_core_\(name)"
+    assert(list.len(g.calls) == 1)
+    let call = view g.calls[0]
+    assert(call.args.len == 3 && call.results.len == 1)
+    assert(
+        call.callee
+            == hcompiler.ir.Import(
+                row: option.unwrap(rows.index_of(symbol)),
+                context: false,
+                indirect: false,
+            ),
+    )
+    let mut m = Memory(bytes: map.new())
+    poke(mut m, 128, 8, 41)
+    poke(mut m, 256, 8, 73)
+    run_to_args(g, symbol, 0, params, mut m)
+}
+
+@test
+fn recipe_channel_transfers_lend_the_list_and_use_its_packed_stride() {
+    for (
+        item,
+        width,
+    ) in [
+        ("u8", 1u64),
+        ("u16", 2u64),
+        ("u32", 4u64),
+        ("u64", 8u64),
+        ("String", 24u64),
+        ("Box[Bytes]", 8u64),
+    ] {
+        for (op, end) in [("try_send_many", "Sender"), ("try_receive_many", "Receiver")] {
+            let raw = channel_probe("s: \(end)[\(item)], mut xs: List[\(item)]", op, "s, mut xs")
+            assert(channel_words(raw, op, [128, 256]) == [41, 256, width])
+        }
+    }
+    let relay = channel_probe(
+        "r: Receiver[Bytes], s: Sender[Bytes], n: u64",
+        "try_relay",
+        "r, s, n",
+    )
+    for n in [0u64, 1u64, ~0u64] {
+        assert(channel_words(relay, "try_relay", [128, 256, n]) == [41, 73, n])
+    }
+}
+
+fn refused_channel_operand(raw: Bytes, offset: u64, replacement: u8) {
+    let mut changed = clone(raw)
+    assert(changed[offset] != replacement)
+    changed[offset] = replacement
+    let mut d = admission.publication.debit(program_limits(), [0; 32])
+    let Error(
+        admission.publication.InvalidCoreIr(why),
+    ) = admission.publication.verify_body(changed, mut d) else {
+        fail("admission accepted an invalid channel operand or failed outside CoreIR")
+    }
+    assert(string.contains(why, "through another signature"))
+}
+
+@test
+fn recipe_channel_transfers_require_matching_items_and_exclusive_list_loans() {
+    for (
+        op,
+        end,
+        reverse,
+    ) in [("try_send_many", "Sender", 212u8), ("try_receive_many", "Receiver", 213u8)] {
+        let raw = channel_probe("s: \(end)[u64], mut xs: List[u64]", op, "s, mut xs")
+        let mut d = admission.publication.debit(program_limits(), [0; 32])
+        let decoded = result.unwrap(admission.publication.decode_body(raw, mut d))
+        let Some(body) = view decoded.module.functions[0].body else {
+            fail("missing probe body")
+        }
+        let call = view body.calls[0]
+        let sig = view decoded.module.tables.signatures[int.widen(call.row.refs[call.args - 1].id)]
+        let batch = view sig.params[1]
+        assert(batch.mode == 1 && batch.loan == 0)
+        refused_channel_operand(raw, call.row.start + 1, reverse)
+        let shape = view decoded.module.tables.shapes[int.widen(raw[batch.at + 1])]
+        let field = view shape.field_ranges[0]
+        assert(list.slice(raw, field.start, field.end) == b"\x03\x00\x09")
+        refused_channel_operand(raw, field.end - 1, 8)
+        for loan in [1u8, 2u8] {
+            refused_channel_operand(raw, batch.at + 2, loan)
+        }
+    }
+    let raw = channel_probe("r: Receiver[u64], s: Sender[u64], n: u64", "try_relay", "r, s, n")
+    let mut d = admission.publication.debit(program_limits(), [0; 32])
+    let decoded = result.unwrap(admission.publication.decode_body(raw, mut d))
+    let Some(body) = view decoded.module.functions[0].body else {
+        fail("missing relay body")
+    }
+    let call = view body.calls[0]
+    let sig = view decoded.module.tables.signatures[int.widen(call.row.refs[call.args - 1].id)]
+    refused_channel_operand(raw, sig.params[1].at, raw[sig.params[0].at])
+    refused_channel_operand(raw, sig.params[2].at + 1, 8)
+}
+
 fn lane_at(g: hcompiler.ir.Body, r: Run, a: hcompiler.ir.AddressId) -> (u64, u64) {
     let row = g.addresses[int.widen(a.id)]
     let base = match row.base {
@@ -703,6 +855,9 @@ fn lane_at(g: hcompiler.ir.Body, r: Run, a: hcompiler.ir.AddressId) -> (u64, u64
     }
     if row.steps.len == 0 {
         return (base, 8)
+    }
+    if let hcompiler.ir.Field(i) = g.steps[int.widen(row.steps.start)] {
+        return (base + int.widen(i) * 8, 8)
     }
     let hcompiler.ir.Lane(
         offset: o,

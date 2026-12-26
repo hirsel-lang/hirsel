@@ -100,11 +100,11 @@ int main(void) {
     assert(hirsel_core_os_replay(&os,NULL,NULL,root,"loader.htb",1,"test",tape_pin,tape_pin,NULL,NULL)==2 && runs==1);
     requirements[1].index = 2;
     assert(hirsel_core_os_run(&os,NULL,root) == 103 && runs == 1);
-    for (unsigned i=0;i<536;++i) {
+    for (unsigned i=0;i<539;++i) {
         Address a = __hirsel_pool_address(i,123);
         if (i==90) assert(a.present && a.value==123);
-        if (i==4 || i==91 || i==99 || i==111 || i==534) assert(!a.present && !a.value);
-        if (i==5 || i==34 || i==522) assert(a.present && a.value);
+        if (i==4 || i==91 || i==99 || i==111 || i==537) assert(!a.present && !a.value);
+        if (i==5 || i==34 || i==525) assert(a.present && a.value);
     }
     Frame frames[3];
 #ifdef __aarch64__
@@ -127,8 +127,8 @@ int main(void) {
     admission_bounds(&frames[1]);
     Word first = load(frames);
     Word desc = ((Word *)first)[1];
-    Word *slots = (Word *)(desc-4272);
-    assert(slots[90] == (Word)hirsel_core_data_decode && slots[522] == (Word)hirsel_core_xxh3_short);
+    Word *slots = (Word *)(desc-4296);
+    assert(slots[90] == (Word)hirsel_core_data_decode && slots[525] == (Word)hirsel_core_xxh3_short);
     assert(hirsel_core_code_activate(wrong,0,first,&version)==1 && !version);
     assert(!hirsel_core_code_activate(slot,0,first,&version) && version==1);
     hirsel_core_code_drop(first);
