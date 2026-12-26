@@ -43,14 +43,42 @@ fn loader_put(body: u64, at: u64, data: u64, n: u64) -> u64 noalloc {
 fn loader_before(a: u64, b: u64) -> bool noalloc {
     let n = rt.load32(a)
     let m = rt.load32(b)
-    let mut i = 0
-    while i < n && i < m && rt.load8(a + 4 + i) == rt.load8(b + 4 + i) {
-        i = i + 1
-    }
-    if i == n || i == m {
-        n < m
+    let end = if n < m {
+        n
     } else {
-        rt.load8(a + 4 + i) < rt.load8(b + 4 + i)
+        m
+    }
+    let mut i = 0
+    while end - i >= 8 && rt.load64(a + 4 + i) == rt.load64(b + 4 + i) {
+        i = i + 8
+    }
+    if end - i >= 8 {
+        rt.reverse64(rt.load64(a + 4 + i)) < rt.reverse64(rt.load64(b + 4 + i))
+    } else if end - i >= 4 {
+        let x = rt.load32(a + 4 + i)
+        let y = rt.load32(b + 4 + i)
+        if x != y {
+            rt.reverse64(x) < rt.reverse64(y)
+        } else if end - i == 4 {
+            n < m
+        } else {
+            let tail = rt.load32(a + end)
+            let other = rt.load32(b + end)
+            if tail == other {
+                n < m
+            } else {
+                rt.reverse64(tail) < rt.reverse64(other)
+            }
+        }
+    } else {
+        while i < end && rt.load8(a + 4 + i) == rt.load8(b + 4 + i) {
+            i = i + 1
+        }
+        if i == end {
+            n < m
+        } else {
+            rt.load8(a + 4 + i) < rt.load8(b + 4 + i)
+        }
     }
 }
 
@@ -81,16 +109,93 @@ fn loader_variable(body: u64, at: u64, key: u64, value: u64, len: u64) -> u64 no
 @private_kernel
 fn loader_environment(body: u64, start: u64, profile: u64, env: u64) -> u64 noalloc {
     let p = rt.borrow(LoaderProfile, profile)
+    let n = rt.load64(env + 8)
+    if start > loader_limit() - 8
+        || n > rt.load32(p.caller)
+        || n > (loader_limit() - start - 8) / 6 {
+        0
+    } else if rt.load32(p.caller) <= 1 && rt.load32(p.fixed) == 0 {
+        let row = rt.load64(env)
+        let key = p.caller + 4
+        let pos = if n == 0 {
+            start + 8
+        } else if loader_matches(key, row) {
+            loader_variable(body, start + 8, key, rt.load64(row + 24), rt.load64(row + 32))
+        } else {
+            loader_limit() + 1
+        }
+        if pos <= loader_limit() {
+            rt.store64(body + start, n)
+            pos
+        } else {
+            0
+        }
+    } else if n <= 8 {
+        loader_merge(body, start, profile, env, 0, 0)
+    } else {
+        loader_indexed(body, start, profile, env)
+    }
+}
+
+@private_kernel
+fn loader_indexed(body: u64, start: u64, profile: u64, env: u64) -> u64 noalloc {
+    let n = rt.load64(env + 8)
+    let mut cap = 32
+    while cap < n * 2 {
+        cap = cap * 2
+    }
+    let size = cap * 8
+    let local = rt.stack_alloc(8192, 8)
+    let mut slots = local
+    if size <= 8192 {
+        rt.zero(slots, size)
+    } else {
+        slots = c.hirsel_core_host_mmap(0, size, 3, loader_anon(), 0 - 1, 0)
+    }
+    let mut pos = 0
+    if rt.sys_errno(slots) == 0 {
+        let mut i = 0
+        let mut ok = true
+        while i < n && ok {
+            let row = rt.load64(env) + 48 * i
+            let data = rt.load64(row)
+            let len = rt.load64(row + 8)
+            ok = data != 0 && len != 0 && len <= loader_limit() - start - 13
+            if ok {
+                let slot = slots + 8 * loader_key_slot(slots, cap - 1, data, len, true)
+                ok = rt.load64(slot) == 0
+                rt.store64(slot, row)
+            }
+            i = i + 1
+        }
+        if ok {
+            pos = loader_merge(body, start, profile, env, slots, cap - 1)
+        }
+        if size > 8192 {
+            let released = c.hirsel_core_host_munmap(slots, size)
+        }
+    }
+    pos
+}
+
+@private_kernel
+fn loader_merge(
+    body: u64,
+    start: u64,
+    profile: u64,
+    env: u64,
+    slots: u64,
+    mask: u64,
+) -> u64 noalloc {
+    let p = rt.borrow(LoaderProfile, profile)
     let mut fixed = rt.load32(p.fixed)
     let mut caller = rt.load32(p.caller)
+    let rows = rt.load64(env)
+    let n = rt.load64(env + 8)
     let mut a = p.fixed + 4
     let mut b = p.caller + 4
     let mut found = 0
-    let mut pos = if start <= loader_limit() - 8 {
-        start + 8
-    } else {
-        loader_limit() + 1
-    }
+    let mut pos = start + 8
     let mut count = 0
     let mut last = 0
     while pos <= loader_limit() && (fixed != 0 || caller != 0) {
@@ -111,13 +216,31 @@ fn loader_environment(body: u64, start: u64, profile: u64, env: u64) -> u64 noal
             fixed = fixed - 1
             count = count + 1
         } else {
-            let mut j = 0
-            let n = rt.load64(env + 8)
-            while j < n && !loader_matches(b, rt.load64(env) + 48 * j) {
-                j = j + 1
+            let row = if found == n {
+                0
+            } else if slots == 0 {
+                let mut at = rows
+                let end = rows + n * 48
+                let len = rt.load32(b)
+                while at != end
+                    && !(
+                        rt.load64(at + 8) == len
+                            && rt.load64(at) != 0
+                            && loader_equal(b + 4, rt.load64(at), len)
+                    ) {
+                    at = at + 48
+                }
+                if at == end {
+                    0
+                } else {
+                    at
+                }
+            } else {
+                let slot = loader_key_slot(slots, mask, b + 4, rt.load32(b), true)
+                rt.load64(slots + 8 * slot)
             }
-            if j < n {
-                let v = rt.load64(env) + 48 * j + 24
+            if row != 0 {
+                let v = row + 24
                 pos = loader_variable(body, pos, b, rt.load64(v), rt.load64(v + 8))
                 found = found + 1
                 count = count + 1
@@ -126,7 +249,7 @@ fn loader_environment(body: u64, start: u64, profile: u64, env: u64) -> u64 noal
             caller = caller - 1
         }
     }
-    if pos <= loader_limit() && found == rt.load64(env + 8) {
+    if pos <= loader_limit() && found == n {
         rt.store64(body + start, count)
         pos
     } else {
