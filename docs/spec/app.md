@@ -651,14 +651,20 @@ child's Place and birth. The host checks both, the serving generation and the
 live session on every call. No operator credentials enter the Place.
 
 ```hirsel
-let exchange = scoped fn(take frame: Bytes) -> Option[Bytes] waits {
-    places.seed_hosted_exchange(seed, frame)
+fn call_hosted(
+    seed: places.Seed,
+    operation: Bytes,
+    args: Bytes,
+) -> Result[runner.Frame, platform.hosted.Error] waits {
+    let exchange = scoped fn(take frame: Bytes) -> Option[Bytes] waits {
+        places.seed_hosted_exchange(seed, frame)
+    }
+    let seen = platform.hosted.observe(exchange)?
+    let selected = view seen.offers[0]
+    let _schema = platform.hosted.schema(selected, exchange)?
+    let issued = platform.hosted.issue(operation, selected, args, exchange)?
+    platform.hosted.dispatch(issued, exchange)
 }
-let seen = platform.hosted.observe(exchange)?
-let selected = view seen.offers[0]
-let schema = platform.hosted.schema(selected, exchange)?
-let issued = platform.hosted.issue(operation, selected, args, exchange)?
-let answer = platform.hosted.dispatch(issued, exchange)?
 ```
 
 This example assumes one approved offer. Choose an offer from the returned list,
