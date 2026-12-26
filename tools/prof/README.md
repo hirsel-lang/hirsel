@@ -343,26 +343,6 @@ takes the ring lock only to transfer a batch. A signal can interrupt one attempt
 per writer. The reader counts that attempt as lost even when earlier records have
 been evicted.
 
-### Reproducing a stopped writer
-
-The `image_laws/recorder_handover_keeps_each_published_row_once` law stops a
-one-segment recording at each step of rotation and transfer. For live Linux
-recordings, link [tails.hirsel](tests/tails.hirsel) with the observing kernel
-like the queue fixture, with `main=hirsel_core_prof_tails`. Build
-[keep.hirsel](tests/keep.hirsel) with the Linux profiler launcher sources and
-`embedded.hirsel`, with `main=hirsel_core_prof_keep`.
-
-1. Start `keep OUTPUT` and read the eight-byte little-endian descriptor from stdout.
-2. Start `tails /proc/KEEP_PID/fd/FD`. Wait for byte 3 on stdout. All three pthreads
-   have published 70 rows apiece, including two still in each tail.
-3. For `normal`, send one byte to the writer's stdin. For `term` and `kill`, send
-   SIGTERM and SIGKILL respectively. Wait for the writer to exit before closing
-   the keeper's stdin. Wait for the keeper to save each output.
-4. Include [read_tails.hirsel](tests/read_tails.hirsel) in the standalone
-   `image_laws` test module and run `--exact local/prof_image@0/image_laws/live_writer_tails`
-   with `--fixture observations=DIR` pointing to the three files. The law checks
-   every writer's sequence, payload and kind, and requires zero gaps.
-
 ### Wire records and socket scope
 
 The hooks cover raw TCP send-pair and bounded receive, UDP batch send
