@@ -201,6 +201,10 @@ fn sessions(r: Rig, profile: String) waits {
             assert(ask(r.clock, mut s, take body) == flipped)
         }
     }
+    finish(r, profile, take s)
+}
+
+fn finish(r: Rig, profile: String, take s: std.exec.Session) waits {
     let report = std.exec.finish(take s, soon(r.clock, 30000))
     let (None, Some(Exited(0))) = (report.failure, report.termination) else {
         fail("\(profile) did not end with its input")
@@ -297,18 +301,60 @@ fn stops(r: Rig, profile: String, mark: String) waits {
     gone(r, mark)
 }
 
-// The open descriptors of this process and its children, a zombie included.
-fn held(r: Rig) -> (u64, Bytes) waits {
+type Held {
+    descriptors: u64,
+    children: u64,
+    details: String
+}
+
+fn held(r: Rig) -> Held waits {
     let mut entries: List[std.dir.Entry] = list.new()
     let Ok(()) = std.dir.list(r.fds, mut entries, None) else {
         fail("could not count descriptors")
     }
-    (list.len(entries), clone(shell(r, "ps -o pid= --ppid $PPID | wc -l", "").stdout.data))
+    // fdinfo lists the same numbers as fd, including the directory reader, and
+    // identifies pidfds even though an Exec program cannot request ReadLinkData.
+    let mut details = string.new()
+    for entry in entries {
+        string.push(mut details, "fd \(entry.name)\n")
+        if let Error(_) = std.file.read_string(r.fds, mut details, entry.name) {
+            string.push(mut details, "  closed or unreadable\n")
+        }
+    }
+
+    // The shell's parent is its supervisor. Include all supervisors and their children,
+    // even zombies, and leave the observing shell out of the snapshot.
+    let script =
+        #|ps -eo pid=,ppid=,state=,comm= | awk -v helper="$PPID" -v probe="$$" '
+        #|{ parent[$1]=$2; row[$1]=$0 }
+        #|END {
+        #|    owner=parent[helper]
+        #|    if (!owner) exit 1
+        #|    for (p in row)
+        #|        if (p != probe && (parent[p]==owner || parent[parent[p]]==owner)) print row[p]
+        #|}'
+    let seen = shell(r, script, "")
+    if !passes(seen) {
+        fail("could not count children")
+    }
+    let rows = string.lossy_utf8(seen.stdout.data)
+    let count = std.string.piece_count(std.string.split_lines(rows))
+    string.push(mut details, "PID PPID STATE COMMAND\n\(rows)")
+    Held(descriptors: list.len(entries), children: count, details: take details)
 }
 
-fn laws(r: Rig, profile: String, mark: String) waits {
-    // The first launch may open what the runtime keeps for all later ones.
+fn show(log: Stderr, when: String, sample: Held) waits {
+    let _ = stderr.write(
+        log, "\(when): descriptors=\(sample.descriptors) children=\(sample.children)\n\(sample.details)",
+    )
+}
+
+fn laws(r: Rig, profile: String, mark: String, log: Stderr) waits {
+    // setting_up runs a shell while the slow session is live. Warm both reusable
+    // supervisors before counting their control sockets and pidfds.
+    let warm = start(r, helper(r, "plain", ["frames"]))
     let _ = held(r)
+    finish(r, "plain", take warm)
     let before = held(r)
     for name in ["plain", clone(profile)] {
         exchanges(r, name)
@@ -318,9 +364,17 @@ fn laws(r: Rig, profile: String, mark: String) waits {
     stops(r, "slow", mark)
     refusals(r)
     let mut tries = 0u64
-    while held(r) != before {
+    loop {
+        let after = held(r)
+        if after.descriptors == before.descriptors && after.children == before.children {
+            break
+        }
         tries += 1
-        assert(tries < 50)
+        if tries == 50 {
+            show(log, "before", before)
+            show(log, "after", after)
+            fail("confined launches changed the descriptor or child count")
+        }
         host.sleep_until(r.clock, soon(r.clock, 100))
     }
 }
@@ -343,7 +397,7 @@ pub fn main(
         return Error(Exit(status: 2))
     }
     if mode == "laws" {
-        laws(r, profile, mark)
+        laws(r, profile, mark, log)
         return Ok(())
     }
     // Holds a helper until this process is killed from outside.
