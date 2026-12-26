@@ -414,3 +414,325 @@ fn watch_laws(parent: Dir) -> Result[(), String] waits {
     rescan_after_dropped_saves(parent)
     Ok(())
 }
+
+// Live launcher laws. Build this section as a program with std, Args, Stdout, Clock,
+// Dir("."), Dir("/proc") and HostExec. Supply the absolute kit path and working directory.
+// The CLI argument package's ordinary tests have only Dir(".").
+type Probe {
+    launcher: String,
+    home: String,
+    base: String,
+    root: Dir,
+    proc: Dir,
+    run: HostExec,
+    clock: Clock,
+}
+
+type Reply {
+    pid: String,
+    status: u8,
+    out: String,
+    err: String,
+    image: Bytes,
+}
+
+fn launch(p: Probe, argv: List[String], cold: bool) -> HostCommand {
+    let mut words: List[Bytes] = []
+    for arg in argv {
+        list.push(mut words, clone(string.as_bytes(arg)))
+    }
+    let store = if cold {
+        "cold"
+    } else {
+        "resident"
+    }
+    HostCommand(
+        args: take words,
+        inherit_env: true,
+        set: [
+            ("HIRSEL_CACHE_DIR", string.into_bytes("\(p.base)/\(p.home)/.\(store)")),
+            ("HIRSEL_RESIDENT_IDLE_MS", b"1200"),
+            (
+                "HIRSEL_NO_RESIDENT",
+                if cold {
+                    b"1"
+                } else {
+                    b"0"
+                },
+            ),
+            ("HIRSEL_RESIDENT_TRACE", b"1"),
+            ("HIRSEL_OFFLINE", b"1"),
+        ],
+        remove: [],
+        cwd: clone(p.home),
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+}
+
+fn deadline(p: Probe) -> Until {
+    At(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 15000))
+}
+
+fn receive(p: Probe, mut r: ReadHalf, watch: bool) -> String waits {
+    let mut data: Bytes = []
+    loop {
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let n = result.unwrap(host.recv_bounded(mut r, mut chunk, 65536, deadline(p)))
+        if n == 0 {
+            assert(!watch)
+            break
+        }
+        list.append(mut data, chunk)
+        if watch && data[list.len(data) - 1] == 10u8 {
+            let text = option.unwrap(string.view_utf8(data))
+            if string.contains(text, "test result:") {
+                assert(string.contains(text, "1 passed, 0 failed, 0 timed out, 0 cached"))
+                break
+            }
+        }
+    }
+    result.unwrap(string.from_utf8(take data))
+}
+
+fn contents(root: Dir, path: String) -> Bytes waits {
+    let mut data: Bytes = []
+    result.unwrap(std.file.read(root, mut data, path))
+    take data
+}
+
+fn invoke(p: Probe, argv: List[String], cold: bool) -> Reply waits {
+    run_probe(p, argv, launch(p, argv, cold), cold)
+}
+
+fn run_probe(p: Probe, argv: List[String], command: HostCommand, cold: bool) -> Reply waits {
+    let Spawned(
+        take mut child,
+        _,
+        Some(take mut output),
+        Some(take mut errors),
+    ) = result.unwrap(exec.host_path(p.run, p.launcher, command)) else {
+        fail("launcher did not provide both streams")
+    }
+    let out = receive(p, mut output, false)
+    let err = receive(p, mut errors, false)
+    let Ok(Exited(status)) = exec.wait(mut child, deadline(p)) else {
+        fail("launcher did not exit")
+    }
+    let (
+        take pid,
+        take notes,
+    ) = if let Some((before, tail)) = string.split_once(err, "hirsel: resident pid ") {
+        let (id, rest) = option.unwrap(string.split_once(tail, "\n"))
+        (clone(id), "\(before)\(rest)")
+    } else {
+        ("", clone(err))
+    }
+    if cold {
+        assert(string.is_empty(pid))
+    }
+    let image = if status == 0 && argv[0] == "build" {
+        let data = contents(p.root, "app")
+        result.unwrap(std.file.remove(p.root, "app"))
+        assert(!list.is_empty(data))
+        take data
+    } else {
+        []
+    }
+    Reply(pid: take pid, status, out: take out, err: take notes, image: take image)
+}
+
+fn paired(p: Probe, argv: List[String], reset_lock: bool) -> Reply waits {
+    let hot = invoke(p, argv, false)
+    if reset_lock {
+        result.unwrap(std.file.remove(p.root, "hirsel.lock"))
+    }
+    let cold = invoke(p, argv, true)
+    if hot.status != cold.status || hot.out != cold.out || hot.err != cold.err {
+        fail(
+            "\(argv[0]) resident (\(hot.status)): \(hot.out)\(hot.err)\ncold (\(cold.status)): \(cold.out)\(cold.err)",
+        )
+    }
+    assert(hot.image == cold.image)
+    if string.is_empty(hot.pid) {
+        fail("unexpected cold \(argv[0]) \(hot.status) \(hot.out) \(hot.err)")
+    }
+    take hot
+}
+
+fn source(p: Probe, value: String) waits {
+    let code = "pub fn value() -> i64 { \(value) }\npub fn main() -> Result[(), ()] { if value() > 0 { Ok(()) } else { Error(()) } }\npub fn unused(d: Dir) waits { let _ = host.remove(d, \"gone\") }\n"
+    result.unwrap(std.file.replace(p.root, "main.hirsel", string.as_bytes(code)))
+}
+
+fn descriptors(p: Probe, pid: String) -> u64 waits {
+    let mut entries: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(p.proc, mut entries, Some("\(pid)/fd")))
+    list.len(entries)
+}
+
+fn capacity(p: Probe, n: u64) waits {
+    for cold in [true, false] {
+        assert(invoke(p, ["cache", "gc", "--capacity", "\(n)"], cold).status == 0)
+    }
+}
+
+fn daemon_lifecycle(p: Probe, out: Stdout) waits {
+    let build: List[String] = ["build", "--release", "-o", "app"]
+    capacity(p, 1024)
+    source(p, "1")
+    let first = paired(p, build, true)
+    assert(first.status == 0 && string.contains(first.err, "not saved"))
+    let pid = view first.pid
+    let cmd = result.unwrap(string.from_utf8(contents(p.proc, "\(pid)/cmdline")))
+    assert(string.starts_with(cmd, "\(p.launcher)\0--resident-workspace\0"))
+    let key = string
+        .as_bytes(string.slice(cmd, string.byte_len(cmd) - 65, string.byte_len(cmd) - 1))
+    assert(option.is_some(list.find_bytes(contents(p.proc, "1/net/unix"), 0, key)))
+    let mut bypass = launch(p, build, false)
+    for i in 0u64 .. list.len(bypass.set) {
+        if bypass.set[i].0 == "HIRSEL_NO_RESIDENT" {
+            bypass.set[i].1 = b"1"
+        }
+    }
+    assert(run_probe(p, build, bypass, true).image == first.image)
+    let mut other = launch(p, build, false)
+    list.push(mut other.set, ("HIRSEL_FORCE_BUILD_ID", b"different-writer"))
+    assert(run_probe(p, build, other, true).image == first.image)
+    for i in 2u64 .. 6 {
+        source(p, "-\(i)")
+        let edited = paired(p, build, false)
+        assert(edited.pid == pid && edited.image != first.image)
+        let check = paired(p, ["check"], false)
+        assert(check.pid == pid && string.contains(check.err, "warning:"))
+        assert(string.contains(check.err, "not saved"))
+    }
+    capacity(p, 33554432)
+    let mut held = 0u64
+    for i in 1u64 .. 7 {
+        source(p, "\(i)")
+        for _ in 0u64 .. 2 {
+            assert(paired(p, build, false).pid == pid)
+            assert(paired(p, ["check"], false).pid == pid)
+        }
+        source(p, "true")
+        let bad = paired(p, ["check"], false)
+        assert(bad.pid == pid && bad.status == 1 && string.contains(bad.err, "main.hirsel"))
+        source(p, "\(i)")
+        let tested = invoke(p, ["test", "--all"], false)
+        assert(tested.pid == pid && tested.status == 0)
+        let count = descriptors(p, pid)
+        if i > 1 {
+            assert(count == held)
+        }
+        held = count
+    }
+    host.sleep_until(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 1800))
+    assert(result.is_err(host.stat(p.proc, pid)))
+    assert(option.is_none(list.find_bytes(contents(p.proc, "1/net/unix"), 0, key)))
+    let mut entries: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(p.root, mut entries, None))
+    for entry in entries {
+        assert(!string.starts_with(entry.name, ".hirsel-resident"))
+    }
+    let renewed = paired(p, build, false)
+    assert(renewed.pid != pid)
+    host.sleep_until(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 1800))
+    assert(result.is_err(host.stat(p.proc, renewed.pid)))
+    assert(option.is_none(list.find_bytes(contents(p.proc, "1/net/unix"), 0, key)))
+    result
+        .unwrap(stdout.write_line(
+        out, "automatic startup, edits, bypass, idle exit, restart and cache parity passed (\(held) resident descriptors)",
+    ))
+}
+
+fn watch_descriptors(p: Probe, out: Stdout) waits {
+    source(p, "107")
+    let mut cmd = launch(p, ["test", "--watch", "--all"], false)
+    cmd.stderr = Inherited
+    let Spawned(
+        take mut child,
+        _,
+        Some(take mut output),
+        _,
+    ) = result.unwrap(exec.host_path(p.run, p.launcher, cmd)) else {
+        fail("watch did not provide its output")
+    }
+    let _ = receive(p, mut output, true)
+    let Spawned(
+        take mut listing,
+        _,
+        Some(take mut lines),
+        _,
+    ) = result
+        .unwrap(exec.host_search(
+        p.run,
+        "ps",
+        launch(p, ["-ax", "-o", "pid=,comm=,args="], true),
+    )) else {
+        fail("cannot identify watch")
+    }
+    let text = receive(p, mut lines, false)
+    let Ok(Exited(0)) = exec.wait(mut listing, deadline(p)) else {
+        fail("ps failed")
+    }
+    let mut pid = ""
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if string.ends_with(line, "\(p.launcher) test --watch --all") {
+            let (id, rest) = option.unwrap(string.split_once(string.trim_ascii(line), " "))
+            assert(string.is_empty(pid) && string.starts_with(string.trim_ascii(rest), "hirsel "))
+            pid = clone(id)
+        }
+    }
+    assert(!string.is_empty(pid))
+    let count = descriptors(p, pid)
+    for i in 1u64 .. 17 {
+        let code = "@test\nfn answer() { assert(main.value() + \(i) > 0) }\n"
+        result.unwrap(std.file.replace(p.root, "tests.hirsel", string.as_bytes(code)))
+        let _ = receive(p, mut output, true)
+        assert(descriptors(p, pid) == count)
+    }
+    result.unwrap(exec.signal(mut child, SigInt))
+    let Ok(Exited(130)) = exec.wait(mut child, deadline(p)) else {
+        fail("watch shutdown failed")
+    }
+    result.unwrap(stdout.write_line(out, "16 test-watch edits passed at \(count) descriptors"))
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    clock: Clock,
+    d: Dir,
+    proc: Dir,
+    run: HostExec,
+) -> Result[(), Exit] waits {
+    let mut home = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(std.dir.create_temp(d, mut home))
+    let p = Probe(
+        launcher: clone(option.unwrap(args.get(argv, 0))),
+        home: clone(home),
+        base: clone(option.unwrap(args.get(argv, 1))),
+        root,
+        proc,
+        run,
+        clock,
+    )
+    let manifest =
+        b"pkg_v1.Package(name: \"local/resident\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(module: Some(\"main\"), grants: Some([]))), tests: Some(Tests(sources: [(\"tests.hirsel\", \"tests\")], grants: [], runs: [])))\n"
+    result.unwrap(std.file.write(root, "hirsel.hdata", manifest))
+    result
+        .unwrap(std.file.write(
+        root,
+        "tests.hirsel",
+        b"@test\nfn answer() { assert(main.value() > 0) }\n",
+    ))
+    daemon_lifecycle(p, out)
+    watch_descriptors(p, out)
+    result.unwrap(std.dir.remove_all(d, home))
+    Ok(())
+}

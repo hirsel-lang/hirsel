@@ -721,11 +721,9 @@ pub fn resident_target(
         || plan.workers != None {
         return Error("requires a different runtime")
     }
-    // Only the ordinary driver can report lost pages in the preceding on-disk profile.
     if hot.profile != Some(plan.release) {
         hot.profile = Some(plan.release)
         hot.build = None
-        return Error("first build of this profile needs the persistent cache")
     }
     if let Some(shell) = view hot.shell {
         return Ok(BuildMember(
@@ -771,6 +769,7 @@ pub fn resident_target(
 pub fn resident_request(
     mut hot: ResidentCompiler,
     tools: Dir,
+    mut store: WatchCheckCache,
     member: String,
     capture: Bytes,
     hashes: check.SourceHashes,
@@ -791,7 +790,6 @@ pub fn resident_request(
         given_library([])
     }
     library.hashes = clone(hashes)
-    let mut store: WatchCheckCache = NoStore
     let mut state = Some(replace(mut hot, resident_compiler()))
     let answer = compile_workspace(
         None,
@@ -1179,12 +1177,11 @@ fn compile_input(
     input.prof_markers = prof_markers
     let pin = cache_pin(cache)
     let resident = option.is_some(view hot)
-    let trusted = resident
-        || match (view storage, lent) {
-            (Some(store), _) => owned_store(store),
-            (None, Some(from)) => prepared_run.owned_reads(from),
-            (None, None) => false,
-        }
+    let trusted = match (view storage, lent) {
+        (Some(store), _) => owned_store(store),
+        (None, Some(from)) => prepared_run.owned_reads(from),
+        (None, None) => false,
+    }
     let revision = match (view shell, view native_plan) {
         (Some(image), Some(plan)) if trusted => revision_key(pin, plan, member, input, image),
         _ => None,
@@ -1198,13 +1195,10 @@ fn compile_input(
                 }
             }
             // The conditions of `remote_program`, but for whether this build opened the depot.
-            let mut own = if !tests && !required && list.is_empty(input.foreign) {
+            let own = if !tests && !required && list.is_empty(input.foreign) {
                 received_identity(identity, cache_trust(cache))
             } else {
                 take identity
-            }
-            if let Some(plan) = view native_plan && resident {
-                list.append(mut own, string.as_bytes(compiler_flags_core.native_identity(plan)))
             }
             Some((take scope, take own))
         },
@@ -1617,11 +1611,15 @@ fn compile_input(
             }
         }
     }
+    let resume = option.is_some(view prior) || resident && checking
     let mut held_check = prepared_run.no_held_check()
     if let (
         Some(store),
         Some(identity),
-    ) = (view storage, view proofs) && release && build != None && list.is_empty(m.faults) {
+    ) = (
+        view storage,
+        view proofs,
+    ) && !resume && release && build != None && list.is_empty(m.faults) {
         if let Some(
             take cp,
         ) = prepared_run.last_build_check(store, identity, mut held_check, mut stats) {
@@ -1637,7 +1635,7 @@ fn compile_input(
     native.lap(mut at, mut facts_ns)
     compile_stats.lap(mut stats, compile_stats.KEYS, 0)
     let mut previous = native.empty_members()
-    let (chosen_rev, take facts) = if resident {
+    let (chosen_rev, take facts) = if resume {
         let mut saved = native.no_lowering()
         if let Some(mut held) = prior {
             saved = replace(mut held.lowering, native.no_lowering())
@@ -1707,12 +1705,12 @@ fn compile_input(
         checkpoint = lend_proofs(mut shared, part)
     }
     let guard = next.guard
-    let deferred = if let Some(store) = view storage && release && !checking {
+    let deferred = if let Some(store) = view storage && !resume && release && !checking {
         prepared_run.deferred_index(store, history, chosen_rev, guard)
     } else {
         native.deferred_bodies(lowering)
     }
-    if let Some(store) = view storage && release && !checking {
+    if let Some(store) = view storage && !resume && release && !checking {
         if !prepared_run.ready_proofs(
             store,
             mut checkpoint,
@@ -1799,6 +1797,10 @@ fn compile_input(
     }
     if checking {
         if let Some(mut held) = hot {
+            if part != ParentCheck && option.is_some(view storage) {
+                let mut disk = clone(made)
+                settle_proofs(mut shared, part, mut checkpoint, mut disk, counts.rechecked)
+            }
             if part == ParentCheck {
                 held.program = take made
             } else {
@@ -1917,7 +1919,7 @@ fn compile_input(
     let saved_before = option.is_some(view prior) || !list.is_empty(history)
     if revision != None {
         at = native.clock_ns()
-        if let Some(store) = view storage {
+        if let Some(store) = view storage && !resume {
             let mut timed = replace(mut checked.stats.sections, compile_stats.sections(false))
             lowering = prepared_run.saved_lowering(store, history, chosen_rev, guard, mut timed)
             let (
@@ -2345,7 +2347,18 @@ fn compile_input(
             if let Some((_, identity)) = view revision {
                 if let Some(store) = view storage {
                     compile_stats.enter(mut stats.sections)
-                    let members = prepared_run.member_pages(code, loaded)
+                    // Resident page indices address the in-memory checkpoint, not the disk
+                    // revision. Publish its actual bytes, including every page still in use.
+                    let retained = if resident && record {
+                        Some(native.checkpoint(code))
+                    } else {
+                        None
+                    }
+                    let members = if let Some(saved) = view retained {
+                        prepared_run.MemberPages(pages: clone(saved.pages), old: [])
+                    } else {
+                        prepared_run.member_pages(code, loaded)
+                    }
                     compile_stats.leave(mut stats.sections, "history_encode")
                     native.lap(mut at, mut facts_ns)
                     if let Some((depot, program)) = view remote {
@@ -2366,7 +2379,25 @@ fn compile_input(
                         prepared_run.note_unsaved_check(mut counts.notes, size)
                     }
                     let saved_lowering = if record {
-                        native.take_lowering(mut code)
+                        let lowering = native.take_lowering(mut code)
+                        if let Some(take members) = take retained {
+                            if let Some(mut held) = hot {
+                                let linked = if option.is_some(native.previous_digest(lowering)) {
+                                    clone(image)
+                                } else {
+                                    []
+                                }
+                                held
+                                    .build = Some(ResidentBuild(
+                                    identity: clone(identity),
+                                    checkpoint: clone(checkpoint),
+                                    lowering: clone(lowering),
+                                    members: take members,
+                                    image: take linked,
+                                ))
+                            }
+                        }
+                        take lowering
                     } else {
                         native.no_lowering()
                     }
@@ -2490,25 +2521,6 @@ fn compile_input(
             counts.started = started
             let size = list.len(image)
             finish_build_telemetry(mut counts, take stats, code.marks, load_disk_ns, waited, size)
-            if let Some((_, identity)) = view revision && record {
-                if let Some(mut held) = hot {
-                    let members = native.checkpoint(code)
-                    let lowering = native.take_lowering(mut code)
-                    let linked = if option.is_some(native.previous_digest(lowering)) {
-                        clone(image)
-                    } else {
-                        []
-                    }
-                    held
-                        .build = Some(ResidentBuild(
-                        identity: clone(identity),
-                        checkpoint: take checkpoint,
-                        lowering: take lowering,
-                        members: take members,
-                        image: take linked,
-                    ))
-                }
-            }
             Accepted(take counts, take image)
         },
         Error(standalone.KernelRefused(reason: why)) => Unapproved(clone(why)),

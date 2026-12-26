@@ -204,7 +204,7 @@ type SourceStamp {
 type Cycle {
     inputs: Inputs,
     watched: Watched,
-    directories: List[(u64, u64)],
+    directories: List[((u64, u64), Dir)],
     stamps: List[SourceStamp],
     frames: List[(String, Option[u64])],
     replan: bool,
@@ -289,7 +289,7 @@ fn index_files(mut cycle: Cycle) -> bool waits {
             return false
         }
         map.insert(mut dirs, clone(dir.path), handle)
-        list.push(mut cycle.directories, id)
+        list.push(mut cycle.directories, (id, handle))
     }
     for f in view cycle.watched.inputs.files {
         let Some(parent) = map.get(dirs, parent_dir(f.path)) else {
@@ -370,7 +370,7 @@ fn refresh(d: Dir, mut cycle: Cycle, now: u64) -> bool waits {
     for i in 0u64 .. list.len(cycle.directories) {
         let dir = view cycle.watched.inputs.dirs[i]
         if result.ok(driver_call.stat_dir(root, directory_name(dir.path)))
-            != Some(cycle.directories[i])
+            != Some(cycle.directories[i].0)
             || !std.digest.digest_eq(dir.digest, stamp_dir(root, dir.path).digest) {
             return false
         }
@@ -540,6 +540,7 @@ fn compile_local(
     request: parse.Request,
     mut state: driver_call.ResidentCompiler,
     cycle: Cycle,
+    refreshed: bool,
 ) -> Option[driver.Served] waits {
     if cycle.replan || !simple(commands, request) {
         return None
@@ -584,12 +585,45 @@ fn compile_local(
         Tested(asked) => return local_tests(launcher, root, path, name, planned.capture, asked),
         _ => return None,
     }
+    let db = result.ok(prepared_run.request_store(named, None))?
+    let mut store = match take db {
+        Some(
+            take db,
+        ) => driver_call.DefaultStore(
+            take db,
+            result.ok(driver_call.remotes(named, commands, request))?,
+        ),
+        None => return None,
+    }
+    let key = if let Check(_, _, report) = view goal {
+        prepared_run.check_key(
+            named,
+            planned.capture,
+            driver_call.check_request_key(
+                store,
+                planned.standard,
+                name,
+                report.request,
+                report.entry,
+                report.root_limit,
+                [],
+            ),
+        )
+    } else {
+        None
+    }
+    if let Some(key) = view key && !refreshed {
+        if let Some((status, take out, take err)) = prepared_run.check_answer(named, key) {
+            return Some(driver.Shown(render.Output(status, out: take out, err: take err)))
+        }
+    }
     if result.is_err(prepared_run.start_recorded(named, name, planned.capture, None)) {
         return None
     }
     let answer = driver_call.resident_request(
         mut state,
         t,
+        mut store,
         name,
         planned.capture,
         planned.hashes,
@@ -601,7 +635,7 @@ fn compile_local(
         let driver_call.Accepted(take counts, take image) = take answer else {
             return None
         }
-        if list.is_empty(image) || !string.is_empty(counts.notes) {
+        if list.is_empty(image) {
             return None
         }
         let (
@@ -614,14 +648,29 @@ fn compile_local(
             .Emitted(driver.Emission(
             path: clone(opts.output),
             image: take exe,
-            notes: "",
+            notes: clone(counts.notes),
             json: false,
             report: opts.report,
             counts: None,
             release: opts.native.release,
         )))
     }
-    Some(driver.Shown(driver.check_output(named, take answer, false)))
+    let mut answer = take answer
+    let notes = if let driver_call.Accepted(mut counts, _) = answer {
+        replace(mut counts.notes, "")
+    } else {
+        ""
+    }
+    let reusable = match view answer {
+        driver_call.Accepted(..) | driver_call.Refused(..) => true,
+        _ => false,
+    }
+    let mut shown = driver.check_output(named, take answer, false)
+    if let Some(key) = view key && reusable {
+        prepared_run.check_record(named, key, shown.status, shown.out, shown.err)
+    }
+    shown.err = "\(notes)\(shown.err)"
+    Some(driver.Shown(take shown))
 }
 
 fn local_tests(
@@ -719,6 +768,7 @@ fn cycle_request(
     inner: parse.Request,
     mut state: driver_call.ResidentCompiler,
     cycle: Cycle,
+    refreshed: bool,
     mut fixtures: List[prepared_run.HeldFixture],
     programs: scoped fn(
         parse.Request,
@@ -733,7 +783,9 @@ fn cycle_request(
             Error(take refused) => return driver.Shown(take refused),
         }
     }
-    if let Some(take served) = compile_local(d, t, launcher, commands, named, mut state, cycle) {
+    if let Some(
+        take served,
+    ) = compile_local(d, t, launcher, commands, named, mut state, cycle, refreshed) {
         return take served
     }
     driver.serve(d, t, launcher, commands, named, mut fixtures)
@@ -776,19 +828,16 @@ pub fn serve(
     let mut replanned = false
     let resident = enabled(launcher) && simple(commands, inner)
     let mut session = workspace()
-    let owner = if resident {
-        rendezvous(d, launcher, inner, true)
-    } else {
-        None
-    }
-    let mut peer = workspace()
-    let mut plans: List[Option[Cycle]] = [None, None, None]
     let mut parents = if resident {
         enclosing(operand)
     } else {
         []
     }
+    let base = generation_platform.directory_scope(d)
     loop {
+        let mut keep = clone(base)
+        keep_cycle(mut keep, session.current)
+        generation_platform.release_directories(take keep, d)
         if prepared_run.watch_stopped() {
             return Error(Exit(status: 130))
         }
@@ -823,6 +872,7 @@ pub fn serve(
                     inner,
                     mut session.state,
                     cycle,
+                    !string.is_empty(note),
                     mut fixtures,
                     programs,
                 )
@@ -835,10 +885,10 @@ pub fn serve(
             session.current = Some(take cycle)
             continue
         }
-        match take action {
+        let output = match take action {
             driver.Shown(take mut output) => {
                 output.err = "\(note)\(output.err)"
-                emit_output(out, err, output)?
+                take output
             },
             driver.Handed(take mut handoff) => {
                 if let driver.Selected(mut spec) = handoff {
@@ -859,10 +909,14 @@ pub fn serve(
                     session.current = Some(take cycle)
                     continue
                 }
-                emit_output(out, err, output)?
+                take output
             },
             driver.Emitted(_) => return Error(Exit(status: 70)),
         }
+        let mut keep = clone(base)
+        retain_inputs(mut keep, cycle)
+        generation_platform.release_directories(take keep, d)
+        emit_output(out, err, output)?
         if list.is_empty(cycle.inputs.files) && list.is_empty(cycle.inputs.dirs) {
             let msg = "the request did not discover any input files to watch"
             let failed = if json {
@@ -880,75 +934,66 @@ pub fn serve(
             let now = host.wall_ms(clock)
             if moved_workspace(mut parents, now) {
                 cycle.replan = true
-                plans = [None, None, None]
-                driver_call.invalidate(mut peer.state)
                 break
             }
             if changed(d, mut cycle, now) {
                 break
-            }
-            if let Some((dir, _)) = view owner {
-                answer_peer(dir, d, t, clock, launcher, commands, inner, mut peer, mut plans)
             }
         }
         session.current = Some(take cycle)
     }
 }
 
-fn rendezvous(
-    d: Dir,
-    launcher: prepared_run.Launcher,
-    request: parse.Request,
-    own: bool,
-) -> Option[(Dir, HostFile)] waits {
-    if !prepared_run.names_program()
+fn retain_inputs(mut keep: generation_platform.DirectoryScope, cycle: Cycle) waits {
+    generation_platform.keep_directory(mut keep, cycle.inputs.root)
+    for (_, dir) in cycle.directories {
+        generation_platform.keep_directory(mut keep, dir)
+    }
+}
+
+fn keep_cycle(mut keep: generation_platform.DirectoryScope, cycle: Option[Cycle]) waits {
+    if let Some(held) = view cycle {
+        retain_inputs(mut keep, held)
+    }
+}
+
+fn workspace_key(d: Dir, launcher: prepared_run.Launcher, path: String) -> Option[String] waits {
+    if !enabled(launcher)
+        || !prepared_run.names_program()
         || option.is_some(prepared_run.environment(launcher, "HIRSEL_FORCE_BUILD_ID")) {
         return None
     }
-    let path = driver.member(request)?
-    let (dev, ino) = result.ok(driver_call.stat_dir(d, "."))?
-    let root = result.ok(prepared_run.caches(launcher))?
+    let (root, _) = result.ok(driver.planning_root(d, path))?
+    let (dev, ino) = result.ok(driver_call.stat_dir(root, "."))?
     let pin = std.hex.encode(prepared_run.writer_identity())
     let sites = site_paths.key(prepared_run.sites(launcher))
     let release = option.unwrap_or(generation_platform.release(), "")
-    let key = std
-        .sha256
-        .hex(string.as_bytes("workspace-v1/\(pin)/\(release)/\(dev)/\(ino)/\(path)\0\(sites)"))
-    let name = "resident-\(key)"
-    if own {
-        let _ = prepared_run.private_dir(root, name)
+    let cache = option.unwrap_or(result.ok(generation_platform.cache_root())?, "")
+    let mut identity = "workspace-v2/\(pin)/\(release)/\(dev)/\(ino)\0\(sites)"
+    string.push(mut identity, "\0\(cache)")
+    for variable in [
+        "HIRSEL_OFFLINE",
+        "HIRSEL_REMOTE",
+        "HIRSEL_RESIDENT_IDLE_MS",
+        "HIRSEL_MAX_JOBS",
+        "HIRSEL_JOBS",
+        "HIRSEL_MEMORY_LIMIT",
+        "XDG_CONFIG_HOME",
+        "HOME",
+    ] {
+        let value = option.unwrap_or(prepared_run.environment(launcher, variable), "")
+        string.push(mut identity, "\0\(value)")
     }
-    let Ok(take file) = prepared_run.open_private_dir(root, name) else {
-        return None
-    }
-    let mut lock = take file
-    if result.ok(host.try_lock(mut lock)) != Some(own) {
-        return None
-    }
-    let dir = result.ok(host.open_dir(root, name))?
-    if own {
-        let _ = host.remove(dir, "request")
-        let _ = host.remove(dir, "reply")
-        return Some((dir, take lock))
-    }
-    let Ok(take opened) = host.open(dir, "client", ReadWrite) else {
-        return None
-    }
-    let mut client = take opened
-    if result.ok(host.try_lock(mut client)) != Some(true) {
-        return None
-    }
-    Some((dir, take client))
+    Some(std.sha256.hex(string.as_bytes(identity)))
 }
 
 fn peer_plan(
     d: Dir,
     t: Dir,
     commands: List[table.Command],
-    inner: parse.Request,
+    path: String,
     kind: u8,
 ) -> Option[parse.Request] waits {
-    let path = driver.member(inner)?
     let words: List[String] = match kind {
         1 => ["check", clone(path)],
         2 => ["test", clone(path), "--all"],
@@ -976,223 +1021,6 @@ fn peer_plan(
     Some(take request)
 }
 
-fn peer_answer(
-    d: Dir,
-    t: Dir,
-    clock: Clock,
-    launcher: prepared_run.Launcher,
-    commands: List[table.Command],
-    inner: parse.Request,
-    mut session: ResidentWorkspace,
-    kind: u8,
-) -> Option[Bytes] waits {
-    let request = peer_plan(d, t, commands, inner, kind)?
-    let (
-        take mut cycle,
-        _,
-    ) = next_cycle(d, launcher, commands, request, mut session, true, host.wall_ms(clock), false)
-    let answer = reply_bytes(d, t, launcher, commands, request, mut session.state, cycle, kind)
-    let moved = changed(d, mut cycle, host.wall_ms(clock))
-    session.current = Some(take cycle)
-    if moved {
-        None
-    } else {
-        take answer
-    }
-}
-
-fn reply_bytes(
-    d: Dir,
-    t: Dir,
-    launcher: prepared_run.Launcher,
-    commands: List[table.Command],
-    request: parse.Request,
-    mut state: driver_call.ResidentCompiler,
-    cycle: Cycle,
-    kind: u8,
-) -> Option[Bytes] waits {
-    if cycle.replan {
-        return None
-    }
-    let answer: Bytes = if kind == 2 {
-        let Some(item) = view cycle.inputs.selected else {
-            return None
-        }
-        clone(item.planned.capture)
-    } else {
-        match compile_local(d, t, launcher, commands, request, mut state, cycle)? {
-            driver.Emitted(driver.Emission(image: take image, ..)) => take image,
-            driver.Shown(output) => {
-                let codec: std.codec.Codec[(u8, String, String)] = std.codec.of()
-                let mut raw: Bytes = []
-                let _ = result
-                    .ok(std.codec.encode(
-                    codec,
-                    mut raw,
-                    (output.status, clone(output.out), clone(output.err)),
-                ))?
-                take raw
-            },
-            _ => return None,
-        }
-    }
-    Some(take answer)
-}
-
-fn answer_peer(
-    dir: Dir,
-    d: Dir,
-    t: Dir,
-    clock: Clock,
-    launcher: prepared_run.Launcher,
-    commands: List[table.Command],
-    inner: parse.Request,
-    mut session: ResidentWorkspace,
-    mut plans: List[Option[Cycle]],
-) waits {
-    let mut packet: Bytes = []
-    if result.is_err(std.file.read_bounded(dir, mut packet, "request", 17))
-        || list.len(packet) != 17
-        || result.is_err(host.remove(dir, "request")) {
-        return
-    }
-    let kind = packet[16]
-    let slot = match kind {
-        1 => 0u64,
-        2 => 1,
-        3 | 4 => 2,
-        _ => return,
-    }
-    session.current = replace(mut plans[slot], None)
-    if let Some(
-        take data,
-    ) = peer_answer(d, t, clock, launcher, commands, inner, mut session, kind) {
-        if list.len(data) <= 134217728 {
-            list.append(mut packet, data)
-        }
-    }
-    plans[slot] = replace(mut session.current, None)
-    let _ = prepared_run.publish_unsynced(dir, "reply", packet)
-}
-
-fn query_peer(dir: Dir, clock: Clock, random: Random, kind: u8) -> Option[Bytes] waits {
-    let mut nonce: Bytes = list.with_capacity(16)
-    host.random(random, mut nonce)
-    let mut packet = clone(list.slice(nonce, 0, 16))
-    list.push(mut packet, kind)
-    let _ = host.remove(dir, "reply")
-    let _ = result.ok(prepared_run.publish_unsynced(dir, "request", packet))?
-    let start = host.mono_ns(clock)
-    loop {
-        let mut reply: Bytes = []
-        if result.is_ok(std.file.read_bounded(dir, mut reply, "reply", 134217745)) {
-            let _ = host.remove(dir, "reply")
-            if std.list.starts_with(reply, packet) {
-                if list.len(reply) == 17 {
-                    return None
-                }
-                return Some(clone(list.slice(reply, 17, list.len(reply))))
-            }
-        }
-        let elapsed = host.mono_ns(clock) - start
-        if elapsed > 30000000000
-            || elapsed > 50000000 && result.is_ok(host.remove(dir, "request")) {
-            return None
-        }
-        prepared_run.pause_ms(2i64)
-    }
-}
-
-pub fn connected(
-    d: Dir,
-    t: Dir,
-    launcher: prepared_run.Launcher,
-    commands: List[table.Command],
-    request: parse.Request,
-    clock: Clock,
-    random: Random,
-) -> Option[driver.Served] waits {
-    if !simple(commands, request) || !enabled(launcher) {
-        return None
-    }
-    let (dir, take lock) = rendezvous(d, launcher, request, false)?
-    let goal = driver.goal(
-        d,
-        commands,
-        request,
-        check.ENTRY_CHARGE,
-        prepared_run.host_triple(),
-        scoped fn(spec: String) -> bool {
-            check.test_credential_flag(spec)
-        },
-    )?
-    let kind: u8 = match view goal {
-        Check(false, _, _) => 1,
-        Tested(_) => 2,
-        Build(_, false, opts) => if opts.native.release {
-            4
-        } else {
-            3
-        },
-        _ => return None,
-    }
-    let note = match driver.commit_lock(d, launcher, commands, request) {
-        Ok(take text) => take text,
-        Error(take refusal) => return Some(driver.Shown(take refusal)),
-    }
-    let data = query_peer(dir, clock, random, kind)
-    self_host.release_lock(take lock)
-    if let Some(take served) = accept_reply(d, launcher, request, goal, take data) {
-        return Some(with_note(take served, note))
-    }
-    if string.is_empty(note) {
-        return None
-    }
-    let mut fixtures: List[prepared_run.HeldFixture] = []
-    let fallback = driver.serve(d, t, launcher, commands, request, mut fixtures)
-    Some(with_note(take fallback, note))
-}
-
-fn accept_reply(
-    d: Dir,
-    launcher: prepared_run.Launcher,
-    request: parse.Request,
-    goal: driver.Goal,
-    take data: Option[Bytes],
-) -> Option[driver.Served] waits {
-    let Some(take body) = take data else {
-        return None
-    }
-    let served = match view goal {
-        Check(..) => {
-            let codec: std.codec.Codec[(u8, String, String)] = std.codec.of()
-            let (status, take out, take err) = result.ok(std.codec.decode(codec, body))?
-            driver.Shown(render.Output(status, out: take out, err: take err))
-        },
-        Build(
-            _,
-            _,
-            opts,
-        ) => driver
-            .Emitted(driver.Emission(
-            path: clone(opts.output),
-            image: take body,
-            notes: "",
-            json: false,
-            report: opts.report,
-            counts: None,
-            release: opts.native.release,
-        )),
-        Tested(asked) => {
-            let path = driver.member(request)?
-            let (root, take member) = result.ok(driver.planning_root(d, path))?
-            local_tests(launcher, root, path, member, body, asked)?
-        },
-        _ => return None,
-    }
-    Some(take served)
-}
-
 fn with_note(take served: driver.Served, note: String) -> driver.Served {
     let mut next = take served
     match next {
@@ -1208,4 +1036,320 @@ fn with_note(take served: driver.Served, note: String) -> driver.Served {
         _ => {},
     }
     take next
+}
+
+type PeerRequest {
+    key: String,
+    path: String,
+    kind: u8,
+    refreshed: bool,
+    stage: String,
+}
+
+type PeerAnswer = Display(u8, String, String) | Tests(Bytes)
+
+type Service {
+    operand: String,
+    parents: List[Parent],
+    sessions: List[ResidentWorkspace],
+}
+
+fn service(path: String) -> Service waits {
+    Service(
+        operand: clone(path),
+        parents: enclosing(path),
+        sessions: [workspace(), workspace(), workspace()],
+    )
+}
+
+fn peer_answer(
+    d: Dir,
+    t: Dir,
+    clock: Clock,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    ask: PeerRequest,
+    mut peer: Service,
+) -> Option[PeerAnswer] waits {
+    let path = view ask.path
+    let kind = ask.kind
+    let slot = match kind {
+        1 => 0u64,
+        2 => 1,
+        3 | 4 => 2,
+        _ => return None,
+    }
+    let request = peer_plan(d, t, commands, path, kind)?
+    if driver.member(request) != Some(clone(path)) {
+        return None
+    }
+    let now = host.wall_ms(clock)
+    if peer.operand != path || moved_workspace(mut peer.parents, now) {
+        peer = service(path)
+    }
+    let (
+        take mut cycle,
+        _,
+    ) = next_cycle(d, launcher, commands, request, mut peer.sessions[slot], true, now, false)
+    if cycle.replan {
+        return None
+    }
+    let served = if kind == 2 {
+        None
+    } else {
+        Some(
+            compile_local(
+                d,
+                t,
+                launcher,
+                commands,
+                request,
+                mut peer.sessions[slot].state,
+                cycle,
+                ask.refreshed,
+            )?,
+        )
+    }
+    if changed(d, mut cycle, host.wall_ms(clock)) {
+        return None
+    }
+    let answer = match take served {
+        None => {
+            let Some(item) = view cycle.inputs.selected else {
+                return None
+            }
+            Tests(clone(item.planned.capture))
+        },
+        Some(driver.Shown(take shown)) => Display(shown.status, clone(shown.out), clone(shown.err)),
+        Some(driver.Emitted(take emission)) => {
+            let driver.Emission(
+                image: take image,
+                notes: take notes,
+                report: report,
+                ..,
+            ) = take emission
+            let (take parent, take leaf) = compiler_flags_core.split_parent_leaf(ask.stage)?
+            if !string.starts_with(leaf, ".hirsel-resident-")
+                || !watch_cli.relative_path(ask.stage) {
+                return None
+            }
+            let target = output_directory(d, parent)?
+            let name = result.ok(host.component(string.into_bytes(take leaf)))?
+            if result.is_err(dir_view.write_executable(target, name, image)) {
+                return None
+            }
+            let shown = driver.build_saved(ask.stage, image, take notes, false, report, None)
+            Display(shown.status, clone(shown.out), clone(shown.err))
+        },
+        _ => return None,
+    }
+    peer.sessions[slot].current = Some(take cycle)
+    Some(take answer)
+}
+
+fn output_directory(d: Dir, parent: String) -> Option[Dir] waits {
+    let root = result.ok(prepared_run.output_view())?
+    if parent == "." {
+        return Some(root)
+    }
+    let _ = result.ok(std.dir.create_dir_all(d, parent))?
+    result.ok(dir_view.descend(root, clone(string.as_bytes(parent))))
+}
+
+fn respond(
+    d: Dir,
+    t: Dir,
+    clock: Clock,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    key: String,
+    pid: u64,
+    mut peer: Service,
+) waits {
+    let Some(take data) = generation_platform.resident_receive(16384, 1000) else {
+        return
+    }
+    let codec: std.codec.Codec[(String, String, u8, bool, String)] = std.codec.of()
+    let Ok(
+        (take identity, take path, kind, refreshed, take stage),
+    ) = std.codec.decode(codec, data) else {
+        return
+    }
+    let ask = PeerRequest(key: take identity, path: take path, kind, refreshed, stage: take stage)
+    if ask.key != key || workspace_key(d, launcher, ask.path) != Some(clone(key)) {
+        return
+    }
+    let Some(take answer) = peer_answer(d, t, clock, launcher, commands, ask, mut peer) else {
+        return
+    }
+    let reply: std.codec.Codec[(u64, u8, String, String, Bytes)] = std.codec.of()
+    let mut raw: Bytes = []
+    let fields: (u64, u8, String, String, Bytes) = match take answer {
+        Tests(take capture) => (pid, 0, "", "", take capture),
+        Display(status, take out, take err) => (pid, status, take out, take err, []),
+    }
+    let sent = result.is_ok(std.codec.encode(reply, mut raw, fields))
+        && generation_platform.resident_send(raw)
+    if ask.kind >= 3 {
+        if sent {
+            let _ = generation_platform.resident_receive(1, 2000)
+        }
+        let _ = host.remove(d, ask.stage)
+    }
+}
+
+pub fn daemon(
+    d: Dir,
+    t: Dir,
+    clock: Clock,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    key: String,
+) waits {
+    if !enabled(launcher) || !generation_platform.resident_endpoint(key, 6) {
+        return
+    }
+    if let Ok(cwd) = generation_platform.diagnostic_paths() {
+        let named = prepared_run.naming(launcher, site_paths.base(cwd))
+        let idle = match prepared_run.environment(named, "HIRSEL_RESIDENT_IDLE_MS") {
+            Some(
+                text,
+            ) => order.min(
+                600000u64,
+                option.unwrap_or(build_describe_core.parse_u64_pos(text), 300000),
+            ),
+            None => 300000u64,
+        }
+        let base = generation_platform.directory_scope(d)
+        let mut peer = Service(operand: "", parents: [], sessions: [])
+        while let Some(pid) = generation_platform.resident_accept(idle) {
+            respond(d, t, clock, named, commands, key, pid, mut peer)
+            generation_platform.resident_disconnect()
+            let mut keep = clone(base)
+            for parent in peer.parents {
+                generation_platform.keep_directory(mut keep, parent.dir)
+            }
+            for session in view peer.sessions {
+                keep_cycle(mut keep, session.current)
+            }
+            generation_platform.release_directories(take keep, d)
+        }
+    }
+    let _ = generation_platform.resident_endpoint(key, 7)
+}
+
+fn query_peer(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    goal: driver.Goal,
+    ask: PeerRequest,
+) -> Option[driver.Served] waits {
+    let codec: std.codec.Codec[(String, String, u8, bool, String)] = std.codec.of()
+    let mut raw: Bytes = []
+    let _ = result
+        .ok(std.codec.encode(
+        codec,
+        mut raw,
+        (clone(ask.key), clone(ask.path), ask.kind, ask.refreshed, clone(ask.stage)),
+    ))?
+    if !generation_platform.resident_send(raw) {
+        return None
+    }
+    let reply: std.codec.Codec[(u64, u8, String, String, Bytes)] = std.codec.of()
+    let data = generation_platform.resident_receive(134217728, 30000)?
+    let (pid, status, take out, take err, take capture) = result.ok(std.codec.decode(reply, data))?
+    let answer = if ask.kind == 2 {
+        let Tested(asked) = view goal else {
+            return None
+        }
+        let (root, take member) = result.ok(driver.planning_root(d, ask.path))?
+        local_tests(launcher, root, ask.path, member, capture, asked)?
+    } else {
+        if let Build(_, _, opts) = view goal {
+            let output = compiler_flags_core.normalize_rel(
+                result.ok(self_host.workspace_relative(d, opts.output))?,
+            )?
+            let (parent, take leaf) = compiler_flags_core.split_parent_leaf(output)?
+            let target = output_directory(d, parent)?
+            let name = result.ok(host.component(string.into_bytes(take leaf)))?
+            let tmp = result.ok(host.component(clone(string.as_bytes(std.path.name(ask.stage)))))?
+            let _ = result.ok(dir_view.replace_executable(target, tmp, name))?
+            let _ = generation_platform.resident_send(b"1")
+        }
+        driver.Shown(render.Output(status, out: take out, err: take err))
+    }
+    if prepared_run.environment(launcher, "HIRSEL_RESIDENT_TRACE") == Some("1") {
+        return Some(with_note(take answer, "hirsel: resident pid \(pid)\n"))
+    }
+    Some(take answer)
+}
+
+pub fn connected(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    random: Random,
+    mut fixtures: List[prepared_run.HeldFixture],
+) -> Option[driver.Served] waits {
+    if !simple(commands, request) {
+        return None
+    }
+    let path = driver.member(request)?
+    let key = workspace_key(d, launcher, path)?
+    let goal = driver.goal(
+        d,
+        commands,
+        request,
+        check.ENTRY_CHARGE,
+        prepared_run.host_triple(),
+        scoped fn(spec: String) -> bool {
+            check.test_credential_flag(spec)
+        },
+    )?
+    let mut stage = ""
+    let kind: u8 = match view goal {
+        Check(false, _, _) => 1,
+        Tested(_) => 2,
+        Build(_, false, opts) => {
+            let output = compiler_flags_core.normalize_rel(
+                result.ok(self_host.workspace_relative(d, opts.output))?,
+            )?
+            let (parent, _) = compiler_flags_core.split_parent_leaf(output)?
+            let mut nonce: Bytes = list.with_capacity(16)
+            host.random(random, mut nonce)
+            let leaf = ".hirsel-resident-\(std.hex.encode(list.slice(nonce, 0, 16)))"
+            stage = dep_edit_core.dep_join_rel(parent, leaf)
+            if opts.native.release {
+                4
+            } else {
+                3
+            }
+        },
+        _ => return None,
+    }
+    let note = match driver.commit_lock(d, launcher, commands, request) {
+        Ok(take text) => take text,
+        Error(take refusal) => return Some(driver.Shown(take refusal)),
+    }
+    if generation_platform.resident_endpoint(key, 1) {
+        let ask = PeerRequest(
+            key: take key,
+            path: take path,
+            kind,
+            refreshed: !string.is_empty(note),
+            stage: take stage,
+        )
+        let answer = query_peer(d, launcher, goal, ask)
+        generation_platform.resident_disconnect()
+        if let Some(take served) = take answer {
+            return Some(with_note(take served, note))
+        }
+    }
+    if string.is_empty(note) {
+        return None
+    }
+    let fallback = driver.serve(d, t, launcher, commands, request, mut fixtures)
+    Some(with_note(take fallback, note))
 }
