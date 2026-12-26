@@ -7,9 +7,7 @@ fn same_plan_row(m: source.syntax.Module, c: Checked, rows: BodyRows, i: u64) ->
         || left_unread(m, c, i)
         || rows.texts[i] == [0; 8]
         || c.texts[i] == [0; 8]
-        || rows.flags[i]
-            & (HAS_FUNCTION_VALUE | CALLS_VALUES | LENDS | ISOLATES | DISPATCHES | OWN_EMBEDS)
-            != 0
+        || rows.flags[i] & (LENDS | ISOLATES | OWN_EMBEDS) != 0
         || runs_check(c, i) {
         return false
     }
@@ -18,14 +16,6 @@ fn same_plan_row(m: source.syntax.Module, c: Checked, rows: BodyRows, i: u64) ->
     }
     let mut row = no_body_rows()
     put_body_row(m, c, i, mut row)
-    // put_body_row includes every closure as a call beyond the written
-    // functions. Reject those here without revisiting every lifted body.
-    for id in row.calls {
-        let f: u64 = int.widen(id)
-        if f >= list.len(m.functions) || callback_receiver(m, c, f) {
-            return false
-        }
-    }
     let start: u64 = if i == 0 {
         0
     } else {
@@ -37,6 +27,170 @@ fn same_plan_row(m: source.syntax.Module, c: Checked, rows: BodyRows, i: u64) ->
         && end <= list.len(rows.calls)
         && row.calls == ir.slice_list(rows.calls, start, end)
         && row.implicit == ir.slice_list(rows.implicit, start, end)
+}
+
+// The direct edge list alone does not distinguish naming a function from
+// calling it, nor does it say which argument binds each scoped callback.
+// Save these observations only for rows that can make them. A closure has
+// its own member, so also protect its body, capture layout and writes.
+fn has_bindings(m: source.syntax.Module, c: Checked, rows: BodyRows, i: u64) -> bool {
+    if rows.flags[i] & (HAS_FUNCTION_VALUE | CALLS_VALUES | DISPATCHES) != 0 {
+        return true
+    }
+    let from: u64 = if i == 0 {
+        0
+    } else {
+        int.widen(rows.ends[i - 1])
+    }
+    for k in from .. int.widen(rows.ends[i]) {
+        let f: u64 = int.widen(rows.calls[k])
+        if f >= list.len(m.functions) || callback_receiver(m, c, f) {
+            return true
+        }
+    }
+    false
+}
+
+fn binding_key(
+    m: source.syntax.Module,
+    c: Checked,
+    mut idx: LoweringIndex,
+    i: u64,
+) -> Option[Digest] {
+    if left_unread(m, c, i) {
+        return None
+    }
+    let mut buf: Bytes = []
+    let nodes = written_nodes(m, m.functions[i].body)
+    for id in nodes.exprs {
+        let at: u64 = int.widen(id)
+        let kind = c.kind[at]
+        if kind == CLOSURE {
+            let f = list.len(m.functions) + int.widen(c.target[at])
+            put_u8(mut buf, kind)
+            put_digest(mut buf, own_literal_key(m, c, mut idx, f)?)
+        } else if kind == FUNCTION || kind == FUNCTION_VALUE {
+            let f: u64 = int.widen(c.target[at])
+            put_u8(mut buf, kind)
+            put_u32(mut buf, c.target[at])
+            if kind == FUNCTION && f < list.len(m.functions) && callback_receiver(m, c, f) {
+                let source.syntax.Call(
+                    args: args,
+                    ..,
+                ) = source.syntax.expr(m, source.syntax.ExprId(index: id)) else {
+                    return None
+                }
+                let bindings = callback_arguments(m, c, args, c.signatures[f], NONE, [])
+                put_u64(mut buf, list.len(bindings))
+                for (slot, target) in bindings {
+                    put_u32(mut buf, slot)
+                    put_u32(mut buf, target)
+                }
+            }
+        }
+        let dispatch = dispatched_types(m, c, id)
+        if !list.is_empty(dispatch) {
+            put_u8(mut buf, CALL_VALUE)
+            put_u64(mut buf, list.len(dispatch))
+            for ty in dispatch {
+                put_digest(mut buf, lowering_type_digest(m, c, mut idx, ty))
+            }
+        }
+    }
+    Some(digest_bytes(buf))
+}
+
+pkg fn plan_bindings(
+    m: source.syntax.Module,
+    c: Checked,
+    rows: BodyRows,
+    mut idx: LoweringIndex,
+) -> Map[u32, Digest] {
+    let mut keys: Map[u32, Digest] = map.new()
+    for i in 0u64 .. order.min(list.len(rows.texts), list.len(rows.flags)) {
+        if rows.flags[i] & (LENDS | ISOLATES | OWN_EMBEDS) == 0
+            && !signature_only(m.functions[i])
+            && m.functions[i].generics.len == 0
+            && has_bindings(m, c, rows, i) {
+            if let Some(key) = binding_key(m, c, mut idx, i) {
+                ir.map_insert(mut keys, ir.narrow(i), key)
+            }
+        }
+    }
+    take keys
+}
+
+pkg fn same_bindings(
+    m: source.syntax.Module,
+    c: Checked,
+    rows: BodyRows,
+    mut idx: LoweringIndex,
+    keys: Map[u32, Digest],
+    i: u64,
+) -> bool {
+    if !has_bindings(m, c, rows, i) {
+        return true
+    }
+    let Some(key) = map.get(keys, ir.narrow(i)) else {
+        return false
+    }
+    binding_key(m, c, mut idx, i) == Some(key)
+}
+
+// Within one unchanged declaration context the raw type graph is a
+// cheaper equality witness than canonicalizing it separately for each
+// helper. Include the checked inputs not represented by TypeRow. A miss
+// still allows ordinary canonical comparison (e.g. renumbered tokens).
+pkg fn plan_type_graph(m: source.syntax.Module, c: Checked, held: List[(u32, u32)]) -> Digest {
+    let mut buf: Bytes = list.with_capacity(list.len(c.tys) * 12)
+    put_u64(mut buf, list.len(c.tys))
+    for row in c.tys {
+        par_put_type_row(mut buf, row)
+        match row {
+            types.CompactRef(name: name, region: reg, ..) => {
+                hash_optional_tok(mut buf, m, name)
+                hash_optional_tok(mut buf, m, reg)
+            }
+            types.Stream(region: reg, ..) => hash_optional_tok(mut buf, m, reg),
+            _ => {}
+        }
+    }
+    put_ids(mut buf, c.field_ty)
+    put_u64(mut buf, list.len(m.records))
+    for i in 0u64 .. list.len(m.records) {
+        let id: u32 = ir.narrow(i)
+        if let Some(args) = map.get(c.record_args, id) {
+            put_ids(mut buf, args)
+        } else {
+            put_u64(mut buf, 0)
+        }
+        let grant = ir.map_get(c.resource_grants, id)
+        put_bool(mut buf, grant != None)
+        put_u64(mut buf, option.unwrap_or(grant, 0))
+        put_bool(mut buf, i < list.len(c.finalizer_self) && c.finalizer_self[i] != NONE)
+        put_parts(mut buf, m, c, m.records[i].parts)
+    }
+    put_u64(mut buf, list.len(m.sums))
+    for i in 0u64 .. list.len(m.sums) {
+        if let Some(args) = map.get(c.sum_args, ir.narrow(i)) {
+            put_ids(mut buf, args)
+        } else {
+            put_u64(mut buf, 0)
+        }
+    }
+    put_u64(mut buf, list.len(held))
+    for (id, ty) in held {
+        put_u32(mut buf, id)
+        put_u32(mut buf, ty)
+    }
+    for lit in c.lifted {
+        put_u32(mut buf, lit.ty)
+        put_u64(mut buf, list.len(lit.captures))
+        for id in lit.captures {
+            put_u32(mut buf, c.local_ty[int.widen(id)])
+        }
+    }
+    digest_bytes(buf)
 }
 
 pkg fn plan_edits(m: source.syntax.Module, c: Checked, rows: BodyRows) -> Option[List[u64]] {

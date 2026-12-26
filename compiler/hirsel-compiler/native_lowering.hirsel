@@ -2747,9 +2747,19 @@ fn same_outside(facts: SavedFacts, old: FnDiscovery, core: lower.Core) -> bool {
             if slot >= list.len(facts.const_raws) || facts.const_raws[slot] != read.slot {
                 return false
             }
-        } else if read.kind == lower.HELD_PAYLOADS
-            || read.kind == lower.TARGETS
-            || read.slot != was.slot {
+        } else if read.kind == lower.HELD_PAYLOADS {
+            if slot >= list.len(facts.held_ids) || facts.held_ids[slot] != read.slot {
+                return false
+            }
+        } else if read.kind == lower.TARGETS {
+            if slot >= list.len(facts.target_tys) {
+                return false
+            }
+            let (ty, _, literals, whole) = facts.target_tys[slot]
+            if whole || ty != read.slot / 2 || literals != (read.slot & 1 != 0) {
+                return false
+            }
+        } else if read.slot != was.slot {
             return false
         }
     }
@@ -2800,10 +2810,45 @@ fn prepare_delta_body(
     let (mode, key) = compute_own_key(m, c, p, mut idx, i)?
     proof.own_mode = mode
     proof.own_key = key
+    if proof.pool_digest != None {
+        proof.pool_digest = Some(check.statics_pool_digest(c, mut idx))
+    }
     proof.pinned_slot = pinned_slot(core.indexed, id)
     let lower.Core(body: take body, queries: take queries, ..) = take core
     proof.queries = take queries
     Some(DeltaBody(body: take body, callees: take callees, proof: take proof))
+}
+
+// Stored rows restore these fields from canonical operands. A moved member
+// already has those operands, but their final addresses belong to this link.
+fn rebind_linked(batch: Batch, row: PlannedMember, mut item: member.Member) -> bool {
+    if item.header.origin != member.Function(row.id)
+        || item.header.target != batch.target
+        || item.exec.frame != row.frame
+        || item.exec.leaf != row.leaf
+        || item.exec.guarded != row.guarded
+        || planned_page(batch, row) == None {
+        return false
+    }
+    for usage in item.exec.literals {
+        let id = usage.literal
+        let word = if id & lower.FUNCTION_NUMBER != 0 {
+            let at: u64 = int.widen(id ^ lower.FUNCTION_NUMBER)
+            if at >= list.len(batch.ranks) {
+                return false
+            }
+            batch.ranks[at]
+        } else {
+            if int.widen::[u32, u64](id) >= list.len(batch.literals) {
+                return false
+            }
+            batch.literals[int.widen(id)]
+        }
+        if !member.place_literal(mut item.bytes, batch.target, usage.field, word) {
+            return false
+        }
+    }
+    true
 }
 
 fn delta_columns(
@@ -2887,8 +2932,9 @@ fn delta_columns(
         || check.arc_payloads_key(m, c, mut idx) != facts.arc_payloads {
         return None
     }
+    let same_types = check.plan_type_graph(m, c, p.held_takes) == plan.type_graph
     for (ty, key) in p.table_ids {
-        if check.lowering_type_digest(m, c, mut idx, ty) != key {
+        if !same_types && check.lowering_type_digest(m, c, mut idx, ty) != key {
             return None
         }
     }
@@ -2912,8 +2958,19 @@ fn delta_columns(
             return None
         }
     }
+    let mut edited_ids: Bytes = []
+    ir.fill(mut edited_ids, list.len(c.signatures), 0u8)
     if !list.is_empty(plan.observed) {
         let mut marks = check.type_marks(c)
+        let mut cache = empty_fact_cache()
+        if list.len(plan.layout) == list.len(c.around.layout) {
+            for u in 0u64 .. list.len(plan.layout) {
+                ir.push(
+                    mut cache.file_same,
+                    plan.layout[u] != [0; 8] && plan.layout[u] == c.around.layout[u],
+                )
+            }
+        }
         for id in plan.observed {
             let n = list.len(c.signatures)
             let mut i: u64 = int.widen(id)
@@ -2933,7 +2990,12 @@ fn delta_columns(
             }
             if let Some(pool) = proof.pool_digest {
                 if check.statics_pool_digest(c, mut idx) != pool {
-                    return None
+                    // Re-lower this observer and verify its canonical code
+                    // and operands before keeping its slot.
+                    if int.widen::[u32, u64](id) >= n || check.left_unread(m, c, i) {
+                        return None
+                    }
+                    edited_ids[i] = 3
                 }
             }
             if let Some(expected) = view proof.site {
@@ -2943,14 +3005,12 @@ fn delta_columns(
                         ir.push(mut embedded, int.widen(read.slot))
                     }
                 }
-                if check.body_sites_for(m, c, i, embedded, mut marks)? != expected {
+                if !site_matches(cache, m, c, i, string.as_bytes(expected), embedded, mut marks) {
                     return None
                 }
             }
         }
     }
-    let mut edited_ids: Bytes = []
-    ir.fill(mut edited_ids, list.len(c.signatures), 0u8)
     for i in changed {
         if i >= list.len(edited_ids) {
             return None
@@ -2976,9 +3036,15 @@ fn delta_columns(
     lap(mut at, mut spans.lower)
     // Build the final link array directly. Leave one gap for each edit
     // and for the entry stubs, which arrive after column discovery.
-    let mut clean: List[
-        member.Member,
-    ] = list.with_capacity(plan.prefix + list.len(plan.order) + 256)
+    let mut clean: List[member.Member] = if let Some(mut link) = plan.linked {
+        replace(mut link.members, [])
+    } else {
+        list.with_capacity(plan.prefix + list.len(plan.order) + 256)
+    }
+    let linked = option.is_some(view plan.linked)
+    if linked && list.len(clean) != plan.prefix + list.len(plan.order) {
+        return None
+    }
     let mut breaks: List[u64] = []
     let n = list.len(c.signatures)
     for k in 0u64 .. list.len(plan.order) {
@@ -3016,16 +3082,26 @@ fn delta_columns(
                     return None
                 }
             } else if !lower.is_finalizer_helper(action) && !lower.is_fn_helper(action) {
-                let key = member_lowering_id(m, c, p, mut idx, i)?
-                let proof = view map.get(s.inputs.proofs, key)?
-                if proof.own_key != helper_body_key(m, c, p, mut idx, i)? {
+                let (ty, own) = if same_types && !lower.is_dispatch_helper(action) {
+                    map.get(plan.helper_keys, row.id)?
+                } else {
+                    (
+                        check.lowering_type_digest(m, c, mut idx, arg),
+                        helper_body_key(m, c, p, mut idx, i)?,
+                    )
+                }
+                let proof = view map.get(s.inputs.proofs, HelperKey(action: action, ty: ty))?
+                if proof.own_key != own
+                    || proof.fingerprint != row.fingerprint
+                    || proof.base != plan.base {
                     return None
                 }
             }
         }
         // Intrinsics and adapters have no independent discovery row. Verify
         // their lowered identity against this exact slot before using it.
-        if plan_intrinsic(m, i)
+        if row.generated
+            || i < n && edited_ids[i] == 3
             || i >= n
                 && !lower.is_callback_variant(p.helpers[i - n].0)
                 && (
@@ -3057,6 +3133,10 @@ fn delta_columns(
                 return None
             }
         }
+        if linked && rebind_linked(batch, row, mut clean[plan.prefix + k]) {
+            ir.push(mut batch.next.checked, row.id)
+            continue
+        }
         let item = if let Some(take ready) = planned_code(batch, row) {
             ir.push(mut batch.next.checked, row.id)
             take ready
@@ -3067,6 +3147,10 @@ fn delta_columns(
             || item.exec.leaf != row.leaf
             || item.exec.guarded != row.guarded {
             return None
+        }
+        if linked {
+            clean[plan.prefix + k] = take item
+            continue
         }
         while list.len(clean) < plan.prefix + k {
             list.push(mut clean, ir.dup(item))
@@ -3220,8 +3304,21 @@ fn compile_delta(
     let mut scratch = backend_scratch()
     batch.spans.probe += spans.probe
     let count = list.len(plan.order)
-    map.reserve(mut batch.next.index, count)
-    map.reserve(mut batch.next.slots, count)
+    let linked = option.is_some(view plan.linked)
+    if let Some(take prior) = replace(mut plan.linked, None) {
+        let LinkedPlan(index: mut index, slots: mut slots, ..) = take prior
+        for (id, slot) in batch.next.index {
+            ir.map_insert(mut index, id, slot)
+        }
+        for (id, slot) in batch.next.slots {
+            ir.map_insert(mut slots, id, ir.dup(slot))
+        }
+        batch.next.index = take index
+        batch.next.slots = take slots
+    } else {
+        map.reserve(mut batch.next.index, count)
+        map.reserve(mut batch.next.slots, count)
+    }
     list.reserve(mut batch.next.rows, count)
     list.reserve(mut batch.next.served, count)
     batch.spans.lower += spans.lower
@@ -3287,9 +3384,21 @@ fn compile_delta(
             }
             run += 1
         } else {
-            mark_replayed(mut batch, m, n, p, id)
+            if !linked {
+                ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+            }
+            let name = definition(m, n, p, int.widen(id))
+            let mut row = input(take name, lower.bodiless(p.addressing, []))
+            row.reused = true
+            row.replayed = true
+            ir.push(mut batch.next.rows, take row)
+            record_reused_sample(mut batch, m, n, p, id)
             ir.push(mut batch.next.served, id)
+            batch.next.replayed += 1
             batch.next.reused += 1
+            if linked {
+                continue
+            }
         }
         ir.map_insert(
             mut batch.next.slots,
@@ -3311,6 +3420,7 @@ fn compile_delta(
         batch.next.facts.unit_lens[k] = m.units[k].len
     }
     batch.next.base = Some(plan.base)
+    plan.layout = ir.dup(c.around.layout)
     plan.delta = true
     batch.next.facts.plan = Some(take plan)
     lap(mut at, mut batch.spans.discover)
