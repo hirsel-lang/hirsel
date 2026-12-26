@@ -1493,7 +1493,9 @@ const DEFERRED: u64 = 15
 
 const ROW_STREAMS: u64 = 16
 
-const TABLE_COUNT: u64 = 17
+const IMAGE_SLOTS: u64 = 17
+
+const TABLE_COUNT: u64 = 18
 
 type PageDirectory: codec {
     guard: Inline[u32, 8],
@@ -1554,7 +1556,7 @@ type Objects = Map[Inline[u8, 32], Bytes]
 
 pub type Artifact = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], Bytes)
 
-const INDEX_NAME: String = "direct-index.hpack"
+const INDEX_NAME: String = "state.hbin"
 
 const HISTORY_OBJECT_BYTES: u64 = 67108864
 
@@ -1582,8 +1584,9 @@ pub fn member_pages(code: native.Session, loaded: List[CodePage]) -> MemberPages
 /// The bytes of all of `pages` that can be read.
 pub fn whole_pages(store: self_host.BuildCache, pages: MemberPages) -> List[Bytes] waits {
     let mut out = clone(pages.pages)
+    let mut reader = history_reader(store)
     for page in pages.old {
-        if let Some(take raw) = read_object(store, page.0) {
+        if let Some(take raw) = history_object(store, mut reader, page.0) {
             list.push(mut out, take raw)
         }
     }
@@ -1639,38 +1642,51 @@ fn open_record_in(
     }
 }
 
-fn open_record(store: self_host.BuildCache, name: String, key: Bytes) -> Option[Bytes] waits {
-    open_record_in(store, history_scope(), name, key)
+fn blob_name(hash: Inline[u8, 32]) -> String {
+    "hbin-\(std.sha256.hex_of(hash))"
 }
 
-fn blob_name(hash: Inline[u8, 32]) -> String {
-    let hex = std.sha256.hex_of(hash)
-    "\(string.slice(hex, 0, 2))/page-\(hex)"
+fn history_object(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    ref: Blob,
+) -> Option[Bytes] waits {
+    if ref.1 > HISTORY_OBJECT_BYTES {
+        return None
+    }
+    if let Some(mut snapshot) = replace(mut reader, None) {
+        let data = hbin_get(mut snapshot, ref, false)
+        reader = Some(take snapshot)
+        return take data
+    }
+    let hex = std.sha256.hex_of(ref.0)
+    let path = "\(history_rel(store))/\(string.slice(hex, 0, 2))/page-\(hex)"
+    let Ok(take raw) = self_host.read_regular_bounded(store.workspace, clone(path), ref.1) else {
+        return None
+    }
+    if list.len(raw) == ref.1 && std.sha256.hash(raw) == ref.0 {
+        return Some(take raw)
+    }
+    if !store.lent {
+        let _ = std.file.remove(store.workspace, path)
+    }
+    None
 }
 
 fn load_range(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     page: Blob,
     count: u64,
     first: u64,
     mut timed: compile_stats.Sections,
 ) -> Bytes waits {
-    let path = "\(history_rel(store))/\(blob_name(page.0))"
-    let raw = self_host.read_regular_bounded(store.workspace, clone(path), HISTORY_OBJECT_BYTES)
-    if let Ok(take data) = take raw {
-        if list.len(data) == page.1 && std.sha256.hash(data) == page.0 {
-            compile_stats.handled(mut timed, 1, list.len(data))
-            return take data
-        }
-        if !store.lent {
-            let _ = std.file.remove(store.workspace, path)
-        }
-        compile_stats.handled(mut timed, count, 0)
-        compile_stats.leave(mut timed, "PageDamaged(\(std.sha256.hex_of(page.0))) first=\(first)")
-    } else {
-        compile_stats.handled(mut timed, count, 0)
-        compile_stats.leave(mut timed, "PageMissing(\(std.sha256.hex_of(page.0))) first=\(first)")
+    if let Some(take data) = history_object(store, mut reader, page) {
+        compile_stats.handled(mut timed, 1, list.len(data))
+        return take data
     }
+    compile_stats.handled(mut timed, count, 0)
+    compile_stats.leave(mut timed, "PageMissing(\(std.sha256.hex_of(page.0))) first=\(first)")
     compile_stats.enter(mut timed)
     []
 }
@@ -1681,12 +1697,13 @@ const INDEX_WIDTH: u64 = 16
 
 fn read_index_page(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     addr: Blob,
     count: u64,
     first: u64,
     mut timed: compile_stats.Sections,
 ) -> List[Bytes] waits {
-    let data = load_range(store, addr, count, first, mut timed)
+    let data = load_range(store, mut reader, addr, count, first, mut timed)
     let codec: std.codec.Codec[List[Bytes]] = std.codec.of()
     if let Ok(take parts) = std.codec.decode(codec, data) && list.len(parts) == count {
         return take parts
@@ -1708,6 +1725,7 @@ fn pack_index(mut objects: Objects, parts: List[Bytes]) -> Option[Blob] {
 
 fn load_ranges(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     refs: List[Blob],
     mut slot: u64,
     mut root: check.PageRoot,
@@ -1720,6 +1738,7 @@ fn load_ranges(
         let addr = refs[slot]
         let mut parts = read_index_page(
             store,
+            mut reader,
             addr,
             (end - first) * 2,
             root.ranges[first].first,
@@ -1773,6 +1792,7 @@ fn save_ranges(
 
 fn load_streams(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     streams: List[Blob],
     mut root: check.PageRoot,
     before: BodyHashes,
@@ -1789,7 +1809,7 @@ fn load_streams(
         root.ranges[i].detail = Some(addr)
         for j in first .. order.min(first + count, list.len(before)) {
             if before[j] != after[j] {
-                let rows = load_range(store, addr, count, first, mut timed)
+                let rows = load_range(store, mut reader, addr, count, first, mut timed)
                 if list.is_empty(rows) {
                     root.ranges[i].reads = []
                     root.ranges[i].loaded = None
@@ -1803,36 +1823,38 @@ fn load_streams(
 }
 
 fn read_object(store: self_host.BuildCache, ref: Blob) -> Option[Bytes] waits {
-    if ref.1 > HISTORY_OBJECT_BYTES {
-        return None
-    }
-    let path = "\(history_rel(store))/\(blob_name(ref.0))"
-    let Ok(take data) = self_host.read_regular_bounded(store.workspace, clone(path), ref.1) else {
-        return None
-    }
-    if list.len(data) != ref.1 || std.sha256.hash(data) != ref.0 {
-        if !store.lent {
-            let _ = std.file.remove(store.workspace, path)
-        }
-        return None
-    }
-    Some(take data)
+    let mut reader = history_reader(store)
+    history_object(store, mut reader, ref)
 }
 
 fn read_pages(store: self_host.BuildCache, pages: List[Blob]) -> Option[Bytes] waits {
+    let mut reader = history_reader(store)
+    history_pages(store, mut reader, pages)
+}
+
+fn history_pages(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    pages: List[Blob],
+) -> Option[Bytes] waits {
     if list.len(pages) == 1 {
-        return read_object(store, pages[0])
+        return history_object(store, mut reader, pages[0])
     }
     let mut data: Bytes = list.with_capacity(order.min(bytes_held(pages), HISTORY_OBJECT_BYTES))
     for page in pages {
-        let part = read_object(store, page)?
+        let part = history_object(store, mut reader, page)?
         list.append(mut data, part)
     }
     Some(take data)
 }
 
 fn object_exists(dir: Dir, name: String) -> bool waits {
-    if let Ok(Stat(kind: File, ..)) = host.stat(dir, name) {
+    let file = if string.starts_with(name, "hbin-") {
+        HBIN
+    } else {
+        clone(name)
+    }
+    if let Ok(Stat(kind: File, ..)) = host.stat(dir, file) {
         return true
     }
     false
@@ -1843,11 +1865,17 @@ fn read_index(
     reading: bool,
     mut timed: compile_stats.Sections,
 ) -> (u64, List[Revision]) waits {
-    let Some(take raw) = open_record(store, INDEX_NAME, history_scope()) else {
+    let Some(take snapshot) = history_reader(store) else {
+        return (0, [])
+    }
+    let Ok(HbinRoot(sealed: take sealed, ..)) = hbin_root(snapshot.index) else {
+        return (0, [])
+    }
+    let Some(take raw) = hbin_unseal(store, take sealed) else {
         return (0, [])
     }
     let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    let Ok((total, shard, take rows)) = std.codec.decode(codec, raw) else {
+    let Ok((total, shard, mut rows)) = std.codec.decode(codec, raw) else {
         return (0, [])
     }
     for row in view rows {
@@ -1858,6 +1886,19 @@ fn read_index(
     compile_stats.handled(mut timed, list.len(rows), list.len(raw))
     if reading && total > store.capacity {
         return (0, [])
+    }
+    if !reading {
+        for i in 0u64 .. list.len(rows) {
+            if let TestPrograms(programs) = view rows[i].pages {
+                let mut known: List[Blob] = []
+                for program in programs {
+                    for page in program.pages {
+                        list.push(mut known, page.0)
+                    }
+                }
+                rows[i].members = take known
+            }
+        }
     }
     (shard, take rows)
 }
@@ -1948,7 +1989,7 @@ pub fn exact_artifact(
             (saved, runtime, reach, read, objects, image),
         ) = clone(rows[i].output) && saved == key {
             compile_stats.enter(mut timed)
-            let found = read_object(store, image)
+            let found = hbin_image(store, image)
             if let Some(binary) = view found {
                 compile_stats.handled(mut timed, 1, list.len(binary))
             }
@@ -1992,6 +2033,7 @@ fn nearest(
             return i
         }
     }
+    let mut reader = history_reader(store)
     let wanted = wanted_bodies(next)
     let few = 2 + list.len(next.bodies) / 1024
     let all = in_common(wanted, next.bodies)
@@ -2014,7 +2056,9 @@ fn nearest(
             }
             compared += 1
             let mut score_here = 1u64
-            if let Some(take bodies) = read_hashes(store, pages, mut timed) {
+            if let Some(
+                take bodies,
+            ) = history_keys(store, mut reader, pages.tables[INPUT_KEYS], mut timed) {
                 score_here += in_common(wanted, bodies)
             }
             if score_here > best_score {
@@ -2037,7 +2081,8 @@ fn read_checkpoint(
     next: check.Checkpoint,
     mut timed: compile_stats.Sections,
 ) -> Option[check.Checkpoint] waits {
-    let take bodies = read_hashes(store, row, mut timed)?
+    let mut reader = history_reader(store)
+    let take bodies = history_keys(store, mut reader, row.tables[INPUT_KEYS], mut timed)?
     if row.guard != next.guard && in_common(wanted_bodies(next), bodies) * 16 < list.len(bodies) {
         return None
     }
@@ -2076,6 +2121,18 @@ fn read_row_pages(
     sparse: bool,
     mut timed: compile_stats.Sections,
 ) -> bool waits {
+    let mut reader = history_reader(store)
+    history_rows(store, mut reader, row, mut cp, sparse, mut timed)
+}
+
+fn history_rows(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    row: PageDirectory,
+    mut cp: check.Checkpoint,
+    sparse: bool,
+    mut timed: compile_stats.Sections,
+) -> bool waits {
     let paired = row.local_rows
     if paired
         && (
@@ -2090,7 +2147,7 @@ fn read_row_pages(
     let mut at = 0u64
     while at < list.len(row.tables[PROOF_INDEX]) {
         let page = row.tables[PROOF_INDEX][at]
-        let Some(take raw) = read_object(store, page) else {
+        let Some(take raw) = history_object(store, mut reader, page) else {
             return false
         }
         compile_stats.handled(mut timed, 1, list.len(raw))
@@ -2109,7 +2166,9 @@ fn read_row_pages(
                 }
             }
             if need_names {
-                let Some(take data) = read_object(store, row.tables[PROOF_INDEX][at + 1]) else {
+                let Some(
+                    take data,
+                ) = history_object(store, mut reader, row.tables[PROOF_INDEX][at + 1]) else {
                     return false
                 }
                 compile_stats.handled(mut timed, 1, list.len(data))
@@ -2169,12 +2228,14 @@ fn request_ranges(
         || list.len(row.tables[ROW_STREAMS]) != list.len(cp.checked_pages.ranges) {
         return false
     }
+    let mut reader = history_reader(store)
     let mut slot = 0u64
-    load_ranges(store, refs, mut slot, mut cp.region, INDEX_WIDTH, mut timed)
-    load_ranges(store, refs, mut slot, mut cp.checked_pages, INDEX_WIDTH, mut timed)
-    load_ranges(store, refs, mut slot, mut cp.header_group, INDEX_WIDTH, mut timed)
+    load_ranges(store, mut reader, refs, mut slot, mut cp.region, INDEX_WIDTH, mut timed)
+    load_ranges(store, mut reader, refs, mut slot, mut cp.checked_pages, INDEX_WIDTH, mut timed)
+    load_ranges(store, mut reader, refs, mut slot, mut cp.header_group, INDEX_WIDTH, mut timed)
     load_streams(
         store,
+        mut reader,
         row.tables[ROW_STREAMS],
         mut cp.checked_pages,
         cp.bodies,
@@ -2201,6 +2262,28 @@ fn save_streams(mut objects: Objects, mut refs: List[Blob], mut root: check.Page
     true
 }
 
+fn history_keys(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    pages: List[Blob],
+    mut timed: compile_stats.Sections,
+) -> Option[BodyHashes] waits {
+    let codec: std.codec.Codec[BodyHashes] = std.codec.of()
+    let mut hashes: BodyHashes = []
+    for page in pages {
+        let data = history_object(store, mut reader, page)?
+        compile_stats.handled(mut timed, 1, list.len(data))
+        let Ok(take group) = std.codec.decode(codec, data) else {
+            return None
+        }
+        if list.len(group) > KEY_COUNT {
+            return None
+        }
+        list.append(mut hashes, group)
+    }
+    Some(take hashes)
+}
+
 fn load_checkpoint(
     store: self_host.BuildCache,
     row: PageDirectory,
@@ -2208,7 +2291,8 @@ fn load_checkpoint(
     sparse: bool,
     mut timed: compile_stats.Sections,
 ) -> Option[check.Checkpoint] waits {
-    let data = read_pages(store, row.tables[OUTLINE])?
+    let mut reader = history_reader(store)
+    let data = history_pages(store, mut reader, row.tables[OUTLINE])?
     compile_stats.handled(mut timed, list.len(row.tables[OUTLINE]), list.len(data))
     let saved: std.codec.Codec[check.Checkpoint] = std.codec.of()
     let Ok(take original) = std.codec.decode(saved, data) else {
@@ -2216,24 +2300,36 @@ fn load_checkpoint(
     }
     let mut cp = take original
     cp.bodies = take bodies
-    cp.files = read_keys(store, row.tables[SOURCE_KEYS], mut timed)?
-    cp.facts = read_pages(store, row.tables[CONTRIBUTIONS])?
+    cp.files = history_keys(store, mut reader, row.tables[SOURCE_KEYS], mut timed)?
+    cp.facts = history_pages(store, mut reader, row.tables[CONTRIBUTIONS])?
     compile_stats.handled(mut timed, list.len(row.tables[CONTRIBUTIONS]), list.len(cp.facts))
-    if !read_row_pages(store, row, mut cp, sparse, mut timed) {
+    if !history_rows(store, mut reader, row, mut cp, sparse, mut timed) {
         return None
     }
-    let proofs = read_pages(store, row.tables[PROOF_VALUES])?
+    let proofs = history_pages(store, mut reader, row.tables[PROOF_VALUES])?
     compile_stats.handled(mut timed, list.len(row.tables[PROOF_VALUES]), list.len(proofs))
     cp.blob = take proofs
-    if check.proof_pages(cp, page_lengths(row.tables[BODY_VALUES]), []) == None {
-        return None
-    }
-    if !sparse
-        && (
-            !read_names(store, row.tables[DECLARATIONS], mut cp, mut timed)
-                || !read_cold(store, row.tables[BODY_VALUES], mut cp, [], mut timed)
-        ) {
-        return None
+    let lengths = page_lengths(row.tables[BODY_VALUES])
+    let need = check.proof_pages(cp, lengths, [])?
+    if !sparse {
+        if !read_names(store, row.tables[DECLARATIONS], mut cp, mut timed) {
+            return None
+        }
+        if !list.is_empty(lengths) {
+            let mut cold: List[Bytes] = []
+            for i in 0u64 .. list.len(lengths) {
+                if need[i] {
+                    let raw = history_object(store, mut reader, row.tables[BODY_VALUES][i])?
+                    compile_stats.handled(mut timed, 1, list.len(raw))
+                    list.push(mut cold, take raw)
+                } else {
+                    list.push(mut cold, [])
+                }
+            }
+            if !check.restore_proofs(mut cp, lengths, cold, []) {
+                return None
+            }
+        }
     }
     Some(take cp)
 }
@@ -2337,8 +2433,9 @@ fn read_code(
         return (take members, take loaded)
     }
     compile_stats.enter(mut timed)
+    let mut reader = history_reader(store)
     for page in wanted {
-        if let Some(take raw) = read_object(store, page.0) {
+        if let Some(take raw) = history_object(store, mut reader, page.0) {
             compile_stats.handled(mut timed, 1, list.len(raw))
             if native.merge_member_page(mut members, take raw, true) {
                 list.push(mut loaded, page)
@@ -2627,6 +2724,7 @@ fn add_lowering(
     mut timed: compile_stats.Sections,
 ) -> bool {
     if !native.has_lowering(saved) {
+        hbin_batch(mut objects, pages)
         return true
     }
     let bitmap: std.codec.Codec[List[bool]] = std.codec.of()
@@ -2635,47 +2733,22 @@ fn add_lowering(
         return false
     }
     pages.tables[DEFERRED] = store_chunks(mut objects, take bits)
-    let mut first = 0u64
-    while first < native.lowering_page_count(saved) {
-        let end = order.min(first + INDEX_WIDTH, native.lowering_page_count(saved))
-        let mut changes: List[Option[Bytes]] = []
-        let mut prior: Option[Blob] = None
-        for k in first .. end {
-            match native.lowering_part(saved, k) {
-                Some(native.ReuseLowering(hash, len)) => {
-                    if k == first {
-                        prior = Some((hash, len))
-                    } else if prior != Some((hash, len)) {
-                        prior = None
-                    }
-                    list.push(mut changes, None)
-                },
-                Some(native.WriteLowering(take raw, count)) => {
-                    prior = None
-                    list.push(mut changes, Some(take raw))
-                    timed.regenerated_rows += count
-                },
-                None => return false,
-            }
-        }
-        if let Some(addr) = prior {
-            list.push(mut pages.tables[DISCOVERIES], addr)
-            timed.carried_pages += 1
-        } else {
-            let mut parts: List[Bytes] = []
-            for k in first .. end {
-                let raw = match replace(mut changes[k - first], None) {
-                    Some(take data) => take data,
-                    None => native.retained_slice(saved, k),
+    for k in 0u64 .. native.lowering_page_count(saved) {
+        let addr = match native.lowering_part(saved, k) {
+            Some(native.ReuseLowering(hash, len)) => {
+                timed.carried_pages += 1
+                (hash, len)
+            },
+            Some(native.WriteLowering(take raw, count)) => {
+                if list.len(raw) > HISTORY_OBJECT_BYTES {
+                    return false
                 }
-                list.push(mut parts, take raw)
-            }
-            let Some(addr) = pack_index(mut objects, parts) else {
-                return false
-            }
-            list.push(mut pages.tables[DISCOVERIES], addr)
+                timed.regenerated_rows += count
+                add_object(mut objects, take raw)
+            },
+            None => return false,
         }
-        first = end
+        list.push(mut pages.tables[DISCOVERIES], addr)
     }
     let (take catalog, mut plan, take image) = native.split_lowering(take saved)
     let graph: std.codec.Codec[lower.PlanPage] = std.codec.of()
@@ -2704,12 +2777,17 @@ fn add_lowering(
         return false
     }
     pages.tables[PROBE_ROWS] = store_chunks(mut objects, replace(mut data, []))
-    if let Some(table) = view image {
+    if let Some(mut table) = take image {
+        if !hbin_save_rows(mut objects, mut pages.tables[IMAGE_SLOTS], table.rows) {
+            return false
+        }
+        table.rows = []
         if let Error(_) = std.codec.encode(layout, mut data, table) {
             return false
         }
         pages.tables[IMAGE_LAYOUT] = store_chunks(mut objects, take data)
     }
+    hbin_batch(mut objects, pages)
     true
 }
 
@@ -2746,22 +2824,23 @@ fn read_lowering(
     if list.is_empty(pages.tables[LOWERING_INDEX]) {
         return None
     }
+    let mut reader = history_reader(store)
     let header: std.codec.Codec[native.LoweringRoot] = std.codec.of()
     let probes: std.codec.Codec[lower.Probes] = std.codec.of()
     let layout: std.codec.Codec[native.SavedImage] = std.codec.of()
-    let data = read_pages(store, pages.tables[LOWERING_INDEX])?
+    let data = history_pages(store, mut reader, pages.tables[LOWERING_INDEX])?
     compile_stats.handled(mut timed, list.len(pages.tables[LOWERING_INDEX]), list.len(data))
     let Ok(take catalog) = std.codec.decode(header, data) else {
         return None
     }
-    let rows = read_pages(store, pages.tables[PROBE_ROWS])?
+    let rows = history_pages(store, mut reader, pages.tables[PROBE_ROWS])?
     compile_stats.handled(mut timed, list.len(pages.tables[PROBE_ROWS]), list.len(rows))
     let Ok(mut plan) = std.codec.decode(probes, rows) else {
         return None
     }
     let graph: std.codec.Codec[lower.PlanPage] = std.codec.of()
     for addr in pages.tables[PLAN_GRAPH] {
-        let data = read_object(store, addr)?
+        let data = history_object(store, mut reader, addr)?
         let Ok(take part) = std.codec.decode(graph, data) else {
             return None
         }
@@ -2770,31 +2849,33 @@ fn read_lowering(
     }
     let mut image: Option[native.SavedImage] = None
     if !list.is_empty(pages.tables[IMAGE_LAYOUT]) {
-        if let Some(take raw) = read_pages(store, pages.tables[IMAGE_LAYOUT]) {
+        if let Some(take raw) = history_pages(store, mut reader, pages.tables[IMAGE_LAYOUT]) {
             compile_stats.handled(mut timed, list.len(pages.tables[IMAGE_LAYOUT]), list.len(raw))
-            if let Ok(take table) = std.codec.decode(layout, raw) {
+            if let Ok(
+                mut table,
+            ) = std.codec.decode(
+                layout,
+                raw,
+            ) && hbin_read_rows(
+                store,
+                mut reader,
+                pages.tables[IMAGE_SLOTS],
+                mut table.rows,
+                mut timed,
+            ) {
                 image = Some(take table)
             }
         }
     }
     let mut saved = native.open_lowering(take catalog, take plan, take image)
     let count = native.lowering_page_count(saved)
-    if (count + INDEX_WIDTH - 1) / INDEX_WIDTH != list.len(pages.tables[DISCOVERIES]) {
+    if count != list.len(pages.tables[DISCOVERIES]) {
         return None
     }
-    let mut first = 0u64
-    for page in pages.tables[DISCOVERIES] {
-        let n = order.min(count - first, INDEX_WIDTH)
-        let mut parts = read_index_page(store, page, n, first, mut timed)
-        for k in 0u64 .. n {
-            let data = if list.is_empty(parts) {
-                []
-            } else {
-                replace(mut parts[k], [])
-            }
-            native.accept_index_slice(mut saved, page, take data)
-        }
-        first += n
+    for k in 0u64 .. count {
+        let page = pages.tables[DISCOVERIES][k]
+        let data = load_range(store, mut reader, page, 1, k, mut timed)
+        native.accept_index_slice(mut saved, page, take data)
     }
     Some(take saved)
 }
@@ -2802,7 +2883,7 @@ fn read_lowering(
 fn write_record(
     store: self_host.BuildCache,
     dir: Dir,
-    name: String,
+    _name: String,
     key: Bytes,
     data: Bytes,
 ) -> Result[(), String] waits {
@@ -2813,11 +2894,15 @@ fn write_record(
         data,
         cache_auth.MAX_PACK_BYTES,
     )?
-    publish_object(dir, clone(name), sealed)
+    hbin_publish(store, dir, data, take sealed)
 }
 
 // Makes the shard folder that `name` starts with, if it has one.
 fn publish_object(dir: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    if let Some(key) = string.strip_prefix(name, "hbin-") {
+        let hash = std.hex.decode_fixed32(key) ?=> |_| "invalid history address"
+        return hbin_stage(dir, hash, data)
+    }
     if let Some((shard, _)) = string.split_once(name, "/") {
         match private_dir(dir, shard) {
             Ok(()) | Error(Exists) => {},

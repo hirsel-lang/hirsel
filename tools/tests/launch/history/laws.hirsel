@@ -528,7 +528,21 @@ fn indexed_files(
     map.insert(mut live, INDEX_NAME, true)
     map.insert(mut live, PARSE_INDEX, true)
     let at = history_rel(store)
+    let Some(mut reader) = history_reader(store) else {
+        return Error("missing arena")
+    }
     for (name, _) in live {
+        if let Some(key) = string.strip_prefix(name, "hbin-") {
+            let hash = std.hex.decode_fixed32(key) ?=> |_| "invalid key"
+            let Some(pos) = hbin_probe(reader.index.table, hash) else {
+                return Error("missing page")
+            }
+            let n: u64 = list.word_le(reader.index.table, pos + 40)
+            if hbin_get(mut reader, (hash, n), true) == None {
+                return Error("\(name) is named and gone")
+            }
+            continue
+        }
         if result.is_err(host.stat(disk, "\(at)/\(name)")) {
             return Error("\(name) is named and gone")
         }
@@ -952,11 +966,13 @@ fn page_round_trip(disk: Dir) -> Result[(), String] waits {
     let mut objects: Objects = map.new()
     assert(save_ranges(mut objects, mut refs, mut root, INDEX_WIDTH))
     let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
+    hbin_batch(mut objects, empty_pages())
     for (hash, data) in objects {
         publish_object(dir, blob_name(hash), data)?
     }
+    let mut reader = history_reader(store)
     let mut slot = 0u64
-    load_ranges(store, refs, mut slot, mut root, INDEX_WIDTH, mut timed)
+    load_ranges(store, mut reader, refs, mut slot, mut root, INDEX_WIDTH, mut timed)
     assert(
         slot == 2 && root.ranges[0].reads == mixed(1, 134) && root.ranges[1].values == mixed(4, 73),
     )
@@ -965,9 +981,13 @@ fn page_round_trip(disk: Dir) -> Result[(), String] waits {
     assert(save_ranges(mut carried, mut again, mut root, INDEX_WIDTH))
     assert(again == refs)
     assert(map.is_empty(carried))
-    publish_object(dir, blob_name(refs[0].0), mixed(45, refs[0].1))?
+    let mut damaged_page = hbin_lock(dir)?
+    let off = option.unwrap(hbin_address(damaged_page.index, refs[0]))
+    hbin_write(mut damaged_page.file, off, mixed(45, refs[0].1))?
+    assert(hbin_get(mut damaged_page, refs[0], true) == None)
+    drop(take damaged_page)
     slot = 0
-    load_ranges(store, refs, mut slot, mut root, INDEX_WIDTH, mut timed)
+    load_ranges(store, mut reader, refs, mut slot, mut root, INDEX_WIDTH, mut timed)
     assert(root.ranges[0].loaded == None && list.is_empty(root.ranges[0].reads))
     assert(
         root.ranges[INDEX_WIDTH].loaded != None
@@ -985,16 +1005,25 @@ fn page_round_trip(disk: Dir) -> Result[(), String] waits {
     let mut after = clone(before)
     after[last] = [1; 8]
     publish_object(dir, blob_name(streams[last].0), mixed(last, 29))?
-    publish_object(dir, blob_name(streams[0].0), mixed(60, 29))?
-    load_streams(store, streams, mut root, before, after, mut timed)
-    assert(object_exists(dir, blob_name(streams[0].0)))
+    publish_object(dir, blob_name(streams[0].0), mixed(0, 29))?
+    let mut writer = hbin_lock(dir)?
+    let first = option.unwrap(hbin_address(writer.index, streams[0]))
+    hbin_write(mut writer.file, first, mixed(60, 29))?
+    drop(take writer)
+    reader = history_reader(store)
+    if let Some(mut snapshot) = replace(mut reader, None) {
+        snapshot.verify = true
+        reader = Some(take snapshot)
+    }
+    load_streams(store, mut reader, streams, mut root, before, after, mut timed)
+    assert(root.ranges[0].detail == Some(streams[0]))
     let mut expected = mixed(last + 1, 134)
     list.append(mut expected, mixed(last, 29))
     assert(root.ranges[last].reads == expected)
     after[0] = [1; 8]
     after[last] = [0; 8]
-    load_streams(store, streams, mut root, before, after, mut timed)
-    assert(!object_exists(dir, blob_name(streams[0].0)))
+    load_streams(store, mut reader, streams, mut root, before, after, mut timed)
+    assert(root.ranges[0].loaded == None && list.is_empty(root.ranges[0].reads))
     Ok(())
 }
 
@@ -1102,5 +1131,290 @@ fn launch_images_keep_their_own_table_when_programs_share_code(
     }
     drop(take hand)
     let _ = server
+    Ok(())
+}
+
+fn arena_save(disk: Dir, pages: List[Bytes], limit: u64) -> Result[(), String] waits {
+    let mut data: Bytes = []
+    let mut added: HbinSpans = map.new()
+    for page in pages {
+        map.insert(mut added, std.sha256.hash(page), (list.len(data), list.len(page)))
+        list.append(mut data, page)
+    }
+    let mut arena = hbin_lock(disk)?
+    hbin_commit(disk, mut arena, map.new(), added, data, [], limit)
+}
+
+fn arena_matches(mut arena: Hbin, expected: List[Bytes]) waits {
+    let mut hashes: Map[Inline[u8, 32], bool] = map.new()
+    let mut total = 0u64
+    for page in expected {
+        let hash = std.sha256.hash(page)
+        if !map.contains(hashes, hash) {
+            total += list.len(page)
+            map.insert(mut hashes, hash, true)
+        }
+        let blob = (hash, list.len(page))
+        assert(hbin_get(mut arena, blob, false) == Some(clone(page)))
+    }
+    assert(arena.index.count == map.len(hashes))
+    assert(arena.index.live_bytes == total)
+}
+
+fn arena_recovered(disk: Dir, generation: u64, expected: List[Bytes]) -> Result[(), String] waits {
+    let Some(mut reader) = hbin_open(disk, HBIN) else {
+        return Error("no surviving generation")
+    }
+    assert(reader.index.generation == generation)
+    arena_matches(mut reader, expected)
+    Ok(())
+}
+
+@test
+fn torn_history_always_opens_the_last_complete_generation(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+    let before: List[Bytes] = [mixed(11, 317), mixed(22, 251)]
+    let after: List[Bytes] = [mixed(11, 317), mixed(33, 263)]
+    arena_save(disk, before, 1048576)?
+    let first = self_host.read_regular_bounded(disk, HBIN, 1048576)?
+    arena_save(disk, after, 1048576)?
+    let second = self_host.read_regular_bounded(disk, HBIN, 1048576)?
+    let end = list.len(first)
+    let index: u64 = list.word_le(second, HBIN_SLOT + 32)
+    assert(index == end + 263)
+    assert(list.slice(first, 0, HBIN_SLOT) == list.slice(second, 0, HBIN_SLOT))
+    assert(list.slice(first, HBIN_START, end) == list.slice(second, HBIN_START, end))
+    for cut in [end, end + 1, index - 1, index, index + 47, list.len(second) - 1] {
+        std.file.write(disk, HBIN, list.slice(second, 0, cut)) ?=> |_| "cannot truncate arena"
+        arena_recovered(disk, 1, before)?
+    }
+    for cut in [1u64, 16u64, 40u64, 128u64, HBIN_SLOT - 1] {
+        let mut torn = clone(second)
+        list.copy_from_slice(
+            mut torn,
+            HBIN_SLOT + cut,
+            list.slice(first, HBIN_SLOT + cut, HBIN_START),
+        )
+        std.file.write(disk, HBIN, torn) ?=> |_| "cannot tear superblock"
+        arena_recovered(disk, 1, before)?
+    }
+    for off in [
+        0u64,
+        127u64,
+        HBIN_SLOT - 1,
+        HBIN_SLOT,
+        HBIN_SLOT + 40,
+        HBIN_START - 1,
+        index,
+        list.len(second) - 1,
+    ] {
+        let mut corrupt = clone(second)
+        corrupt[off] = corrupt[off] ^ 1
+        std.file.write(disk, HBIN, corrupt) ?=> |_| "cannot corrupt arena"
+        if off < HBIN_SLOT {
+            arena_recovered(disk, 2, after)?
+        } else {
+            arena_recovered(disk, 1, before)?
+        }
+    }
+    arena_save(disk, after, 1048576)?
+    arena_recovered(disk, 2, after)?
+    drop(take disk)
+    let _ = task.join(take server) ?=> |_| "the disk crashed"
+    drop(take hand)
+    Ok(())
+}
+
+@test
+fn history_compaction_preserves_the_live_set_after_edits_and_evictions(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 33554432)
+    let mut model: List[Bytes] = []
+    let mut prior = 0u64
+    let mut compacted = 0u64
+    let mut state = 17u64
+    for step in 0u64 .. 96 {
+        state = int.wrapping_add(int.wrapping_mul(state, 6364136223846793005), 1)
+        let at = (state >> 8) % (1 + list.len(model))
+        if list.is_empty(model) || list.len(model) < 14 && state % 4 == 0 {
+            list.insert(mut model, at, mixed(state, 512 + state % 1847))
+        } else if state % 4 == 1 {
+            let _ = list.remove(mut model, at % list.len(model))
+        } else {
+            let i = at % list.len(model)
+            model[i] = mixed(step + state % 19, 800 + state % 1777)
+        }
+        arena_save(disk, model, 65536)?
+        let Some(mut reader) = hbin_open(disk, HBIN) else {
+            return Error("cannot reopen compacted history")
+        }
+        arena_matches(mut reader, model)
+        let stat = host.stat(disk, HBIN) ?=> |_| "cannot stat compacted history"
+        let dead = stat.size - HBIN_START - reader.index.live_bytes - list.len(reader.index.table)
+        assert(stat.size == reader.index.end && dead * 100 <= stat.size * 35)
+        if step > 0 && prior != stat.inode {
+            compacted += 1
+            assert(dead == 0)
+        }
+        prior = stat.inode
+    }
+    assert(compacted > 0)
+    drop(take disk)
+    let _ = task.join(take server) ?=> |_| "the disk crashed"
+    drop(take hand)
+    Ok(())
+}
+
+@test
+fn pinned_history_survives_append_and_replacement(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+    let old: List[Bytes] = [mixed(1, 1200), mixed(2, 1024)]
+    let next: List[Bytes] = [mixed(3, 1200), mixed(2, 1024)]
+    let last: List[Bytes] = [mixed(4, 1024)]
+    arena_save(disk, old, 1048576)?
+    let Some(mut first) = hbin_open(disk, HBIN) else {
+        return Error("no original reader")
+    }
+    arena_save(disk, next, 1048576)?
+    let Some(mut second) = hbin_open(disk, HBIN) else {
+        return Error("no next reader")
+    }
+    assert(second.index.generation == first.index.generation + 1)
+    arena_matches(mut first, old)
+    arena_save(disk, last, 9000)?
+    arena_recovered(disk, 3, last)?
+    arena_matches(mut first, old)
+    arena_matches(mut second, next)
+    drop(take first)
+    drop(take second)
+    drop(take disk)
+    let _ = task.join(take server) ?=> |_| "the disk crashed"
+    drop(take hand)
+    Ok(())
+}
+
+@test
+fn one_dirty_page_of_a_hundred_only_appends_its_bytes_and_index(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 33554432)
+    let mut pages: List[Bytes] = []
+    for i in 0u64 .. 100 {
+        list.push(mut pages, mixed(i, 512))
+    }
+    arena_save(disk, pages, 1048576)?
+    let Some(take original) = hbin_open(disk, HBIN) else {
+        return Error("no original reader")
+    }
+    pages[38] = mixed(701, 515)
+    arena_save(disk, pages, 1048576)?
+    let files = some_entries(disk, None, 1000)
+    assert(list.len(files) == 1 && files[0].name == HBIN)
+    let Some(mut current) = hbin_open(disk, HBIN) else {
+        return Error("no updated reader")
+    }
+    assert(current.index.end == original.index.end + 515 + list.len(current.index.table))
+    for i in 0u64 .. 100 {
+        let blob = (std.sha256.hash(pages[i]), list.len(pages[i]))
+        let off = hbin_address(current.index, blob)
+        if i == 38 {
+            assert(off == Some(original.index.end))
+        } else {
+            assert(off == hbin_address(original.index, blob))
+        }
+    }
+    host.remove(disk, HBIN) ?=> |_| "cannot unlink snapshot"
+    arena_matches(mut current, pages)
+    drop(take original)
+    drop(take current)
+    drop(take disk)
+    let _ = task.join(take server) ?=> |_| "the disk crashed"
+    drop(take hand)
+    Ok(())
+}
+
+fn save_layout_fixture(
+    store: self_host.BuildCache,
+    rows: List[Bytes],
+) -> Result[List[Blob], String] waits {
+    let mut objects: Objects = map.new()
+    let mut pages = empty_pages()
+    assert(hbin_save_rows(mut objects, mut pages.tables[IMAGE_SLOTS], rows))
+    let refs = clone(pages.tables[IMAGE_SLOTS])
+    hbin_batch(mut objects, pages)
+    let row = Revision(
+        accepted: None,
+        writer: writer_identity(),
+        identity: identity("a1"),
+        root: "layout",
+        output: None,
+        pages: RegionPages(take pages),
+        component: [],
+        members: [],
+    )
+    let mut timed = compile_stats.sections(false)
+    let mut notes = ""
+    let lock = publish_pages(store, objects, mut timed)?
+    let result = commit_revision(store, take row, take objects, mut notes, mut timed)
+    self_host.release_lock(take lock)
+    result?
+    assert(notes == "")
+    Ok(take refs)
+}
+
+@test
+fn editing_one_layout_row_preserves_its_neighbours_in_the_published_arena(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 33554432)
+    let store = opened(disk, 7)?
+    let mut source: List[Bytes] = []
+    for i in 0u64 .. 385 {
+        list.push(mut source, mixed(i, 120))
+    }
+    let old = save_layout_fixture(store, source)?
+    source[227] = mixed(987, 195)
+    let next = save_layout_fixture(store, source)?
+    assert(old[0] == next[0] && old[1] != next[1] && old[2] == next[2] && old[3] == next[3])
+    let mut files: List[String] = []
+    saved_files(disk, history_rel(store), mut files)
+    assert(files == ["\(history_rel(store))/\(HBIN)"])
+    let mut timed = compile_stats.sections(false)
+    let rows = revisions(store, identity("a1"), 0, mut timed)
+    let RegionPages(saved) = view rows[0].pages else {
+        return Error("missing layout")
+    }
+    assert(saved.tables[IMAGE_SLOTS] == next)
+    let mut reader = history_reader(store)
+    let mut actual: List[Bytes] = []
+    assert(hbin_read_rows(store, mut reader, saved.tables[IMAGE_SLOTS], mut actual, mut timed))
+    assert(actual == source)
+    drop(take reader)
+    drop(take disk)
+    let _ = task.join(take server) ?=> |_| "the disk crashed"
+    drop(take hand)
     Ok(())
 }
