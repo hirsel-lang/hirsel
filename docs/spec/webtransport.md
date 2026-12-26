@@ -297,7 +297,8 @@ The endpoint validates its settings at creation.
 
 ## Laws
 
-- [Codepoint and QPACK laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webtransport/laws.hirsel)
+- [Codepoint laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webtransport/laws.hirsel)
+- [H3 QPACK laws and reviewed decoder cases](https://github.com/hirsel-lang/h3/blob/98e56ea8d538b0f84327846aaf3b394e8e4dff93/qpack_laws.hirsel)
 - [CONNECT negotiation and refusal laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webtransport/session_laws.hirsel)
 - [Buffering, close and stream laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webtransport/stream_laws.hirsel)
 - [Session flow-control laws](https://github.com/hirsel-lang/realtime/blob/106520de3018dbf66b2feb4b6aeb57cb4d87915a/webtransport/flow_laws.hirsel)
