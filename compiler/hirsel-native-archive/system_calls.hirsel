@@ -51,6 +51,76 @@ fn empty_slots() -> Slots {
     Slots(got: map.new(), imported: map.new(), stubs: map.new())
 }
 
+fn apple_header_matches(f: NativeFunction, id: String) -> bool {
+    if !f.waits {
+        return false
+    }
+    match (id, view f.result) {
+        ("Metal.MTLCreateSystemDefaultDevice", NewHandle(..)) => list.is_empty(f.args),
+        ("objc.release.device", NoResult) => {
+            let Some(Handle(release: true, ..)) = list.first(f.args) else {
+                return false
+            }
+            list.len(f.args) == 1
+        },
+        _ => false,
+    }
+}
+
+// The two device headers name direct entries, not session operations. A device
+// handle contains the Metal object itself. Only a session goes through system_owner.
+fn apple_device_thunk(
+    mut p: Placement,
+    binding: String,
+    catalog: String,
+    slots: Map[String, u64],
+    mut d: Ledger,
+) -> Result[u64, ArchiveError] {
+    let key = match binding {
+        "Metal.MTLCreateSystemDefaultDevice" => "MTLCreateSystemDefaultDevice",
+        "objc.release.device" => "objc_release",
+        _ => return Error(unknown_binding(binding)),
+    }
+    let Some(slot) = map.get(slots, key) else {
+        return Error(Refusal("missing system import \(key)"))
+    }
+    if std.sha256.hex(string.as_bytes(catalog)) != SYSTEM_ABI_SHA256
+        || slot % 8 != 0
+        || slot >= list.len(p.data)
+        || list.len(p.data) - slot < 8 {
+        return Error(Refusal("invalid direct System import \(key)"))
+    }
+    let release = key == "objc_release"
+    charge(
+        mut d,
+        15
+            + if release {
+                36u64
+            } else {
+                12u64
+            },
+    )?
+    let start = grow(mut p.text, mut p.text_align, 16)
+    // adrp x16, cell; ldr x16, [x16, lo12]
+    for word in [0x90000010u32, 0xf9400210u32] {
+        row(mut d, list.len(p.fixups), 40)?
+        list.push(mut p.fixups, Field(site: list.len(p.text), target: InData(slot), addend: 0))
+        list.put_word_le(mut p.text, word)
+    }
+    if release {
+        // Fetch the unwrapped pointer from row zero and return a zero word after release.
+        let code: List[
+            u32,
+        ] = [0xa9bf7bfd, 0x910003fd, 0xf9400400, 0xd63f0200, 0xaa1f03e0, 0xa8c17bfd, 0xd65f03c0]
+        for word in code {
+            list.put_word_le(mut p.text, word)
+        }
+    } else {
+        list.put_word_le(mut p.text, 0xd61f0200u32)
+    }
+    Ok(start)
+}
+
 fn reached_slots(
     mut p: Placement,
     mut placed: Slots,
@@ -68,7 +138,12 @@ fn reached_slots(
         let Some(plan) = map.get(link.plans, binding) else {
             return Error(unknown_binding(binding))
         }
-        if !string.is_empty(plan.header) && !system_signature(functions[i], plan.header) {
+        let valid = if string.is_empty(plan.header) {
+            p.machine != AppleArm || apple_header_matches(functions[i], binding)
+        } else {
+            system_signature(functions[i], plan.header)
+        }
+        if !valid {
             return Error(Refusal("FFI-3: invalid System rows for \(binding)"))
         }
         seen += 1
@@ -98,9 +173,9 @@ fn reached_slots(
     Ok(take slots)
 }
 
-// Indices are in the retained NativeFunction slice. Absent indices are
-// Native archive calls. Populate all reached GOT cells before emitting an
-// opener, even when its packet headers come later in declaration order.
+/// Indices are in the retained NativeFunction slice. Absent indices are
+/// Native archive calls. On Darwin start with apple_placement(), retain
+/// Field and Abs64 fixups and pass apple_imports and system_needed to ForeignImage.
 pub fn system_calls(
     mut p: Placement,
     functions: List[NativeFunction],
@@ -136,6 +211,25 @@ pub fn system_calls(
         list.push(mut thunks, at)
     }
     call_descriptors(mut p, functions, thunks, bindings, context, mut d)
+}
+
+/// Reached dyld address words for ForeignImage.imports, including the Mach-O
+/// underscore. Each name keeps the library selected by check_system_imports.
+pub fn apple_imports(
+    p: Placement,
+    link: SystemLink,
+) -> Result[List[(Bytes, u64, String)], ArchiveError] {
+    if p.machine != AppleArm || link.machine != AppleArm {
+        return Error(Refusal("expected a Darwin System placement"))
+    }
+    let mut imports: List[(Bytes, u64, String)] = []
+    for (name, at) in p.imports {
+        let Some(home) = map.get(link.homes, name) else {
+            return Error(Refusal("unresolved Darwin System import \(object_text(name))"))
+        }
+        list.push(mut imports, (clone(name), at, clone(home)))
+    }
+    Ok(take imports)
 }
 
 fn direct_arguments(f: NativeFunction, id: String) -> Result[List[Projection], ArchiveError] {

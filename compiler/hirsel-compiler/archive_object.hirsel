@@ -3,14 +3,27 @@
 // independently of the order required by LC_DYSYMTAB.
 pub const DARWIN_MINOS: u32 = 0x0e0400u32
 
-pub type Location: key = Text(u64) | Hidden(u64) | Constant(u64) | ZeroFill(u64) | Import
+pub type Location: key =
+    Text(u64)
+    | Hidden(u64)
+    | Constant(u64)
+    | HiddenConstant(u64)
+    | ZeroFill(u64)
+    | Import
 
 pub type Name {
     name: String,
     location: Location,
 }
 
-pub type Branch: key = Call26 | Jump26 | Page21 | PageOff12
+pub type Branch: key =
+    Call26
+    | Jump26
+    | Page21
+    | PageOff12
+    | GotPage21
+    | GotPageOff12
+    | PointerToGot
 
 pub type Fixup: key {
     at: u64,
@@ -18,11 +31,12 @@ pub type Fixup: key {
     symbol: u64,
 }
 
-/// The pool word at `at` holds the address `to` of the text, or of the pool.
+/// Local addresses are section offsets. Imported addresses index the input names.
+pub type Address: key = TextAddress(u64) | PoolAddress(u64) | ImportAddress(u64)
+
 pub type Pointer: key {
     at: u64,
-    text: bool,
-    to: u64,
+    target: Address,
 }
 
 /// Mach-O debug sections by name, and the places in them that hold an eight-byte text offset, as
@@ -81,8 +95,18 @@ fn field(word: u32, kind: Branch) -> Result[u32, Fault] {
         Page21 => if (word & 0x9F000000u32) == 0x90000000u32 && (word & 0x60FFFFE0u32) == 0 {
             return Ok(0x3d000000)
         },
-        PageOff12 => if (word & 0xFFC00000u32) == 0x91000000u32 && (word & 0x003FFC00u32) == 0 {
+        PageOff12 => if (word & 0xfffffc00u32) == 0x91000000u32
+            || (word & 0xfffffc00u32) == 0xf9400000u32 {
             return Ok(0x4c000000)
+        },
+        GotPage21 => if (word & 0xffffffe0u32) == 0x90000000u32 {
+            return Ok(0x5d000000)
+        },
+        GotPageOff12 => if (word & 0xfffffc00u32) == 0xf9400000u32 {
+            return Ok(0x6c000000)
+        },
+        PointerToGot => if word == 0 {
+            return Ok(0x7d000000)
         },
     }
     Error(Relocation)
@@ -331,7 +355,7 @@ pub fn object_linked(
             Text(at) | Hidden(at) => if at >= n || at % 4 != 0 {
                 return Error(Symbol)
             },
-            Constant(at) => if at >= list.len(pool) {
+            Constant(at) | HiddenConstant(at) => if at >= list.len(pool) {
                 return Error(Symbol)
             },
             ZeroFill(at) => if !has_bss || at >= zerofill {
@@ -375,38 +399,21 @@ pub fn object_linked(
     let mut last = list.len(pool)
     for i in 0u64 .. list.len(pointers) {
         let p = pointers[list.len(pointers) - 1 - i]
-        let limit = if p.text {
-            n
-        } else {
-            list.len(pool)
-        }
-        if p.at % 8 != 0 || last < 8 || p.at > last - 8 || p.to >= limit {
+        if p.at % 8 != 0 || last < 8 || p.at > last - 8 {
             return Error(Relocation)
         }
         last = p.at
-        ir.set_word_le(
-            mut words_in_pool,
-            p.at,
-            if p.text {
-                p.to
-            } else {
-                data + p.to
+        let (value, bits) = match p.target {
+            TextAddress(to) if to < n => (to, 0x06000001u32),
+            PoolAddress(to) if to < list.len(pool) => (data + to, 0x06000002u32),
+            // dyld binds the slot itself. The plan holds a local pointer to this word.
+            ImportAddress(i) if i < count && names[i].location == Import => {
+                (0u64, 0x0e000000u32 | indexes[i])
             },
-        )
-        words(
-            mut relocations,
-            [
-                ir.narrow(p.at),
-                0x06000000
-                    | (
-                        if p.text {
-                            1u32
-                        } else {
-                            2u32
-                        }
-                    ),
-            ],
-        )
+            _ => return Error(Relocation),
+        }
+        ir.set_word_le(mut words_in_pool, p.at, value)
+        words(mut relocations, [ir.narrow(p.at), bits])
     }
     let mut debug_relocs: List[(u64, u64)] = ir.empty_list()
     for i in 0u64 .. list.len(debug.sections) {
@@ -581,6 +588,7 @@ pub fn object_linked(
                 Text(at) => (0x10fu32, at),
                 Hidden(at) => (0x11fu32, at),
                 Constant(at) => (0x20fu32, data + at),
+                HiddenConstant(at) => (0x21fu32, data + at),
                 ZeroFill(at) => ((bss_sect << 8) | 0x0fu32, bss_addr + at),
             }
             words(mut out, [off, flags])

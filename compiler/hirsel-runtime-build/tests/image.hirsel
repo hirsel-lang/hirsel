@@ -166,6 +166,155 @@ fn table_unit() -> String {
     "pub const hirsel_embed_ops: Inline[u64,2] = [hirsel_core_test,7]\n@private_kernel\nfn inc(x:u64) -> u64 noalloc { x + 1 }\n\(wrapper("let f = inc\nc.observe(f(rt.global(hirsel_embed_ops)))"))"
 }
 
+// Match foreign.o's section-relative descriptor pointers and externally bound
+// address words, with calls and GOT loads referencing the same imports.
+fn system_object() -> Result[Bytes, String] {
+    let mut image = Image(
+        target: AppleArm(MacOS),
+        arm: true,
+        types: Types(named: map.new(), layouts: [], callbacks: [], cases: map.new()),
+        tls: false,
+        code: [],
+        data: list.filled(32, 0),
+        pointers: [(0, 0), (8, 1), (16, 2), (24, 3)],
+        symbols: [
+            Symbol(
+                name: "main",
+                kind: Defined(
+                    linkage: Public(weak: false, hidden: false),
+                    start: 0,
+                    size: 40,
+                    body: Function(
+                        entry: true,
+                        sig: Signature(params: [], result: Word),
+                        saved: [],
+                    ),
+                ),
+            ),
+            Symbol(
+                name: "plan",
+                kind: Defined(linkage: Local, start: 16, size: 16, body: GlobalData),
+            ),
+        ],
+        symbol_ids: map.new(),
+        process_word: None,
+        leaves: map.new(),
+        calls: [],
+    )
+    for symbol in ["objc_msgSend", "MTLCommonCounterSetTimestamp", "AudioDeviceStart"] {
+        list.push(
+            mut image.symbols,
+            Symbol(name: clone(symbol), kind: Imported(Signature(params: [], result: Word))),
+        )
+    }
+    arm_address(mut image, 1)
+    arm_address(mut image, 2)
+    arm_address(mut image, 3)
+    arm_link(mut image, Sym(2), ArmBranch26, 0x94000000)
+    arm_link(mut image, Sym(4), ArmBranch26, 0x14000000)
+    arm_op(mut image.code, 0xd65f03c0)
+    arm_op(mut image.code, 0)
+    let mut raw = mach_object(image, MacOS)?
+    let file = mach.input.parse(raw)?
+    let text = view file.sections[0]
+    let data = view file.sections[1]
+    let table = list.len(raw)
+    let index = word_at(raw, data.relocations + 4) & 0xffffff
+    mach_reloc(mut raw, 36, 0x7d, index)
+    let rows = clone(list.slice(raw, text.relocations, text.relocations + 8 * text.count))
+    list.append(mut raw, rows)
+    list.set_word_le(mut raw, 104 + 56, int.narrow::[u64, u32](table))
+    list.set_word_le(mut raw, 104 + 60, int.narrow::[u64, u32](text.count + 1))
+    list.set_word_le(mut raw, data.relocations + 20, 0x06000002u32)
+    list.set_word_le(mut raw, data.relocations + 28, 0x06000001u32)
+    list.set_word_le(mut raw, data.offset + 8, data.addr + 16)
+    Ok(take raw)
+}
+
+fn arm_destination(raw: Bytes, base: u64, at: u64, scale: u64) -> u64 {
+    let page = word_at(raw, at)
+    let low = word_at(raw, at + 4)
+    let pages = (page >> 29 & 3) | (page >> 5 & 0x7ffff) << 2
+    ((base + at) >> 12 << 12) + (pages << 12) + (low >> 10 & 0xfff) * scale
+}
+
+@test
+fn darwin_framework_branches_got_and_plan_pointers_reach_their_dyld_words() -> Result[(), String] {
+    let program = system_object()?
+    let mut inputs = mach
+        .input
+        .link_objects([mach.input.Member(name: "foreign.o", object: take program)])?
+    let objc = mach.input.stub(library_stub("/usr/lib/libobjc.A.dylib", "_objc_msgSend"))?
+    let metal = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal"
+    let audio = "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio"
+    let mut runtime = mach.input.parse_runtime([], [take objc])?
+    let output = mach.input.Executable("_main", [])
+    for (
+        name,
+        expected,
+    ) in [(metal, "_MTLCommonCounterSetTimestamp"), (audio, "_AudioDeviceStart")] {
+        let Error(why) = mach.input.link_saved(mut inputs, mut runtime, output, "test", None) else {
+            fail("unlisted framework import linked")
+        }
+        assert(why == "undefined symbol \(expected)")
+        let library = mach.input.stub(library_stub(name, expected))?
+        mach.input.extend_foreign(mut runtime, None, [take library])?
+    }
+    let result = mach.input.link_saved(mut inputs, mut runtime, output, "test", None)?
+    let raw = mach.input.linked_image(result)
+    let file = mach.input.parse(raw)?
+    assert(file.cpu == 0x100000c && file.kind == 2 && pages_match(raw, file)?)
+    let base = segment_bases(raw, file)[1]
+    let text = list.word_le::[u64](raw, command_at(file, 0x80000028)? + 8)
+    let mut data = 0u64
+    for s in file.sections {
+        if s.name == b"__data" {
+            data = s.offset
+        }
+    }
+    let plan = arm_destination(raw, base, text, 1)
+    assert(plan == base + data + 16)
+    let slides = dyld_writes(raw, file, false)?
+    assert(map.contains(slides, base + data) && map.contains(slides, base + data + 8))
+    assert(list.word_le::[u64](raw, data) == base + text)
+    assert(list.word_le::[u64](raw, data + 8) == plan)
+    let bound = dyld_writes(raw, file, true)?
+    let msg = arm_destination(raw, base, text + 8, 8)
+    let counter = arm_destination(raw, base, text + 16, 8)
+    assert(base + text + 36 + word_at(raw, text + 36) == counter)
+    for (
+        at,
+        home,
+        symbol,
+    ) in [
+        (msg, 1u64, b"_objc_msgSend"),
+        (plan, 1u64, b"_objc_msgSend"),
+        (counter, 2u64, b"_MTLCommonCounterSetTimestamp"),
+        (plan + 8, 2u64, b"_MTLCommonCounterSetTimestamp"),
+    ] {
+        let Some((library, name)) = map.get(bound, at) else {
+            fail("missing address word")
+        }
+        assert(library == home && name == symbol)
+    }
+    for (site, op) in [(text + 24, 0x94000000u64), (text + 28, 0x14000000u64)] {
+        let branch = word_at(raw, site)
+        assert((branch & 0xfc000000) == op)
+        let stub = site + 4 * (branch & 0x3ffffff)
+        assert(word_at(raw, stub + 8) == 0xd61f0200)
+        let cell = arm_destination(raw, base, stub, 8)
+        if site == text + 24 {
+            assert(cell == msg)
+        } else {
+            let Some((library, name)) = map.get(bound, cell) else {
+                fail("missing audio slot")
+            }
+            assert(library == 3 && name == b"_AudioDeviceStart")
+        }
+    }
+    Ok(())
+}
+
 @test
 fn linked_program_reaches_its_import_and_table_through_dyld() -> Result[(), String] {
     let object = apple(table_unit(), false)?

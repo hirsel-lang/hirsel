@@ -13,7 +13,8 @@ pub type ForeignFixup: key =
 // Placed foreign archive code and data. Text sites are relative to `text` and
 // data sites to `data`. A thread site holds an offset in the zero-filled
 // block that each thread owns. Each import is a system symbol, the data offset of
-// a word that holds its address, and the soname of the library that has it. `calls` holds
+// a word that holds its address, and the soname of the library that has it. On Darwin
+// the symbol includes its Mach-O underscore and the library is its registry name. `calls` holds
 // each foreign function's call descriptor data offset, in declaration order, with its low
 // bit set for a contained function.
 pub type ForeignImage {
@@ -334,10 +335,78 @@ fn apple_member(mut out: Bytes, name: String, data: Bytes) {
     }
 }
 
-// The Mach-O object with the thunks and descriptors of `img`, and a stub that turns a
-// call's descriptor offset into its address before the shell's foreign call. A unit that
-// `units` leaves out keeps no reference to its archive, so the linker never loads it.
-fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes, Fault] {
+fn apple_import(mut names: List[archive_object.Name], name: String) -> u64 {
+    for i in 0u64 .. list.len(names) {
+        if names[i].location == archive_object.Import && names[i].name == name {
+            return i
+        }
+    }
+    let index = list.len(names)
+    ir.push(mut names, archive_object.Name(name: ir.dup(name), location: archive_object.Import))
+    index
+}
+
+fn apple_field(
+    img: ForeignImage,
+    site: u64,
+    target: ForeignSpot,
+    addend: i64,
+    mut names: List[archive_object.Name],
+    mut labels: Map[ForeignSpot, u64],
+) -> Result[archive_object.Fixup, Fault] {
+    let bad = CompileFailed(reason: "invalid Apple foreign instruction reference")
+    let _ = check_range(list.len(img.text), site, 4, bad)?
+    let (text, base) = match target {
+        AtText(t) => (true, t),
+        AtData(t) => (false, t),
+    }
+    let adjusted = if addend < 0 {
+        int.checked_sub(base, int.unsigned_abs(addend))
+    } else {
+        int.checked_add(base, int.unsigned_abs(addend))
+    }
+    let Some(to) = adjusted else {
+        return Error(bad)
+    }
+    if (text && to >= list.len(img.text)) || (!text && to >= list.len(img.data)) {
+        return Error(bad)
+    }
+    let kind = match u32_le(img.text, site) {
+        0x94000000 if text => archive_object.Call26,
+        0x14000000 if text => archive_object.Jump26,
+        op if (op & 0xffffffe0u32) == 0x90000000u32 => archive_object.Page21,
+        _ => archive_object.PageOff12,
+    }
+    let spot = if text {
+        AtText(to)
+    } else {
+        AtData(to)
+    }
+    let symbol = if let Some(index) = ir.map_get(labels, spot) {
+        index
+    } else {
+        let index = list.len(names)
+        ir.map_insert(mut labels, spot, index)
+        let location = if text {
+            archive_object.Hidden(to)
+        } else {
+            archive_object.HiddenConstant(to)
+        }
+        ir.push(
+            mut names,
+            archive_object.Name(
+                name: ir.cat2("hirsel_foreign_ref_", ir.int_text(index)),
+                location: location,
+            ),
+        )
+        index
+    }
+    Ok(archive_object.Fixup(at: site, kind: kind, symbol: symbol))
+}
+
+/// Emit the retained units' thunks, plan addresses, dyld-bound import words and call table.
+/// A unit absent from `units` keeps no reference to its archive.
+pub fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes, Fault] {
     let mut code = ir.dup(img.text)
     let mut names: List[
         archive_object.Name,
@@ -346,23 +415,80 @@ fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes, Fa
     ]
     let mut refs: List[archive_object.Fixup] = ir.empty_list()
     for (site, function, unit) in img.branches {
+        let _ = check_range(list.len(code), site, 4, CompileFailed(reason: "invalid Apple branch"))?
         if !list.contains(units, unit) {
             // brk 1
             set_u32_le(mut code, site, 0xd4200020)
             continue
         }
-        let mut name = 1u64
-        while name < list.len(names) && names[name].name != function {
-            name += 1
+        let name = apple_import(mut names, function)
+        let kind = if u32_le(code, site) == 0x14000000 {
+            archive_object.Jump26
+        } else {
+            archive_object.Call26
         }
-        if name == list.len(names) {
-            ir.push(
-                mut names,
-                archive_object.Name(name: ir.dup(function), location: archive_object.Import),
-            )
-        }
-        ir.push(mut refs, archive_object.Fixup(at: site, kind: archive_object.Call26, symbol: name))
+        ir.push(mut refs, archive_object.Fixup(at: site, kind: kind, symbol: name))
     }
+    let mut pointers: List[archive_object.Pointer] = ir.empty_list()
+    let mut labels: Map[ForeignSpot, u64] = map.new()
+    for x in img.fixups {
+        match x {
+            ForeignAbs64(site: site, target: target) => {
+                let bad = CompileFailed(reason: "invalid Apple foreign address")
+                let _ = check_range(list.len(img.data), site, 8, bad)?
+                let address = match target {
+                    AtText(t) if t < list.len(img.text) => archive_object.TextAddress(t),
+                    AtData(t) if t < list.len(img.data) => archive_object.PoolAddress(t),
+                    _ => return Error(bad),
+                }
+                ir.push(mut pointers, archive_object.Pointer(at: site, target: address))
+            },
+            ForeignField(site: site, target: target, addend: a) => {
+                let fixup = apple_field(img, site, target, a, mut names, mut labels)?
+                ir.push(mut refs, fixup)
+            },
+            _ => return Error(CompileFailed(
+                reason: "unexpected reference in an Apple foreign image",
+            )),
+        }
+    }
+    for (symbol, at, library) in img.imports {
+        let mut reached = library == "libSystem"
+        let mut declared = reached
+        for (unit, name) in img.libraries {
+            if name == library {
+                declared = true
+                reached = reached || list.contains(units, unit)
+            }
+        }
+        if !declared {
+            return Error(CompileFailed(
+                reason: ir.cat2("undeclared Apple import library ", library),
+            ))
+        }
+        if !reached {
+            continue
+        }
+        let bad = CompileFailed(reason: "invalid Apple foreign import")
+        let _ = check_range(list.len(img.data), at, 8, bad)?
+        if list.len(symbol) < 2 || symbol[0] != b'_' {
+            return Error(bad)
+        }
+        let Some(name) = string.view_utf8(ir.slice_list(symbol, 1, list.len(symbol))) else {
+            return Error(bad)
+        }
+        let index = apple_import(mut names, name)
+        ir.push(
+            mut pointers,
+            archive_object.Pointer(at: at, target: archive_object.ImportAddress(index)),
+        )
+    }
+    list.sort_stable(
+        mut refs,
+        fn(a: archive_object.Fixup, b: archive_object.Fixup) -> Order {
+            order.compare(a.at, b.at)
+        },
+    )
     let contained_calls = has_calls(img, 1)
     let mut contained_name = 0u64
     if contained_calls {
@@ -403,20 +529,15 @@ fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes, Fa
     }
     let mut data = ir.dup(img.data)
     pad_zero(mut data, 8)
-    let mut pointers: List[archive_object.Pointer] = ir.empty_list()
-    for x in img.fixups {
-        let ForeignAbs64(site: site, target: target) = x else {
-            return Error(CompileFailed(reason: "unexpected reference in an Apple foreign image"))
-        }
-        let (text, to) = match target {
-            AtText(t) => (true, t),
-            AtData(t) => (false, t),
-        }
-        ir.push(mut pointers, archive_object.Pointer(at: site, text: text, to: to))
-    }
     let table = list.len(data)
     for call in img.calls {
-        ir.push(mut pointers, archive_object.Pointer(at: list.len(data), text: false, to: call))
+        if call >= list.len(img.data) {
+            return Error(CompileFailed(reason: "invalid Apple foreign call table entry"))
+        }
+        ir.push(
+            mut pointers,
+            archive_object.Pointer(at: list.len(data), target: archive_object.PoolAddress(call)),
+        )
         ir.fill(mut data, 8, 0u8)
     }
     list.sort_stable(
@@ -455,13 +576,18 @@ fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes, Fa
 // program, its foreign calls, the libraries its reached units declare, one to a line, and
 // then every object of its archives. A system library's line is its name. A bundle library's
 // is its path and then each symbol, separated by spaces.
-fn apple_foreign_inputs(
+pub fn apple_foreign_inputs(
     m: source.syntax.Module,
     img: ForeignImage,
     link: layout.Link,
     program: Bytes,
 ) -> Result[Bytes, Fault] {
-    let units = reached_units(m, link)
+    apple_inputs(img, reached_units(m, link), program)
+}
+
+/// Package an Apple program given the already retained unit IDs. System-only programs
+/// have library lines even though there are no trailing archive members.
+pub fn apple_inputs(img: ForeignImage, units: List[u64], program: Bytes) -> Result[Bytes, Fault] {
     let mut system = ""
     let mut listed: List[String] = ir.empty_list()
     for (unit, name) in img.libraries {
