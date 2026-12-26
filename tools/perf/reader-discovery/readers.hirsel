@@ -1,0 +1,239 @@
+type Trial: codec {
+    arm: String,
+    members: u64,
+    first: u64,
+    ready: u64,
+    promoted: bool,
+    samples: u64
+}
+
+type Observation: codec {
+    trial: Trial,
+    setup_ns: u64,
+    setup_hint_counts: List[u64],
+    probes: u64,
+    hints_returned: u64,
+    winners: u64,
+    consumed: u64,
+    ns_per_winner: u64,
+    discovery_ns: List[u64],
+    selection_ns: List[u64],
+    read_ns: List[u64],
+    winner_keys: List[u64],
+    payload: List[u64]
+}
+
+fn scheduler(members: u64, budget: u64) -> std.net.SelectScheduler {
+    let classes: List[
+        std.net.ServiceClass,
+    ] = [std.net.ServiceClass(round_budget_bytes: budget, max_take_bytes: 1)]
+    result.unwrap(std.net.new_select_scheduler(LiveRun, classes, members))
+}
+
+fn connect_reader(
+    n: Net,
+    mut listener: Listener,
+    addr: Addr,
+    until: Until,
+) -> (ReadHalf, WriteHalf) waits {
+    let client = result.unwrap(host.connect(n, addr, until))
+    let peer = result.unwrap(net.local_addr(client))
+    let (reader, _) = net.split(result.unwrap(std.net.accept_from(mut listener, peer, until)))
+    let (_, writer) = net.split(take client)
+    (take reader, take writer)
+}
+
+fn prime(mut shared: SharedReceive, mut hints: List[u64], expected: List[u64]) -> List[u64] {
+    let mut counts: List[u64] = list.new()
+    loop {
+        let before = list.len(hints)
+        list.clear(mut hints)
+        let (count, more) = result.unwrap(host.shared_hints(mut shared, mut hints))
+        assert(!more && count <= list.len(expected) && hints == list.slice(expected, 0, count))
+        list.push(mut counts, count)
+        if count == list.len(expected) {
+            return take counts
+        }
+        assert(count > before)
+    }
+}
+
+fn checked_winner(
+    decision: std.net.SelectDecision,
+    ticket: std.net.SelectiveTicket,
+    index: u64,
+) -> u64 {
+    let SelectMember(chosen, key, 0, 1) = decision else {
+        fail("expected a class-zero ticket with one byte of allowance")
+    }
+    assert(chosen == ticket && key == index + 1)
+    assert(std.net.selective_ticket_logical_id(chosen) == 10000 + index)
+    assert(std.net.selective_ticket_host_key(chosen) == key)
+    key
+}
+
+fn run_trial(n: Net, c: Clock, cfg: Trial, counters: Option[Dir]) -> Observation waits {
+    let start = host.mono_ns(c)
+    let until = At(c, start + 30000000000)
+    let (mut listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let mut shared = result.unwrap(host.shared_receive(notes, 1))
+    let mut sched = scheduler(cfg.members, cfg.samples)
+    let mut peers: List[WriteHalf] = list.with_capacity(cfg.members)
+    let mut tickets: List[std.net.SelectiveTicket] = list.with_capacity(cfg.members)
+    let mut prepared: List[u64] = list.with_capacity(cfg.ready)
+    let mut hints: List[u64] = list.with_capacity(cfg.members)
+    let credit = cfg.samples + 1
+    let end = cfg.first + cfg.ready
+    for i in 0u64 .. cfg.members {
+        let (mut r, mut w) = connect_reader(n, mut listener, addr, until)
+        let priority = cfg.promoted && i + 1 == end
+        if i >= cfg.first && i < end {
+            let size = if priority {
+                credit
+            } else {
+                2 + cfg.samples / cfg.ready
+            }
+            let mut data: Bytes = list.with_capacity(size)
+            for j in 0u64 .. size {
+                list.push(mut data, int.truncate(i * 37 + i / 256 + j * 17))
+            }
+            result.unwrap(std.net.send_all(mut w, data, b"", until))
+            result.unwrap(host.recv_ready(mut r, until))
+            list.push(mut prepared, i + 1)
+        }
+        let rank = if priority {
+            0u64
+        } else {
+            1u64
+        }
+        let ticket = result
+            .unwrap(std.net.select_admit_member(
+            mut sched,
+            10000 + i,
+            CreditNativePlain,
+            0,
+            rank,
+            credit,
+        ))
+        let key = std.net.selective_ticket_host_key(ticket)
+        assert(key == i + 1)
+        result.unwrap(std.net.shared_add_credit(mut shared, take r, key, credit))
+        list.push(mut peers, take w)
+        list.push(mut tickets, ticket)
+    }
+    assert(std.net.select_live_members(sched) == cfg.members)
+    let counts = prime(mut shared, mut hints, prepared)
+    let mut order: List[u64] = list.with_capacity(2 * cfg.ready)
+    for _ in 0u64 .. 2 {
+        for i in cfg.first .. end {
+            list.push(mut order, i + 1)
+        }
+    }
+    let discover = cfg.arm != "prepared"
+    let consume = cfg.arm == "read"
+    let mut piece: Bytes = list.with_capacity(1)
+    assert(list.capacity(piece) == 1)
+    let mut row = Observation(
+        trial: clone(cfg),
+        setup_ns: 0,
+        setup_hint_counts: take counts,
+        probes: 0,
+        hints_returned: 0,
+        winners: 0,
+        consumed: 0,
+        ns_per_winner: 0,
+        discovery_ns: list.with_capacity(cfg.samples),
+        selection_ns: list.with_capacity(cfg.samples),
+        read_ns: list.with_capacity(cfg.samples),
+        winner_keys: list.with_capacity(cfg.samples),
+        payload: list.with_capacity(cfg.samples),
+    )
+    let mut total = 0u64
+    row.setup_ns = host.mono_ns(c) - start
+    if let Some(dir) = counters {
+        perf_command(dir, b"enable\n")
+    }
+    for step in 0u64 .. cfg.samples {
+        let rotate = consume && !cfg.promoted && cfg.ready > 0
+        let head = if rotate {
+            step % cfg.ready
+        } else {
+            0u64
+        }
+        let mut count = 0u64
+        let mut overflow = false
+        let begin = host.mono_ns(c)
+        let selected_at = if discover {
+            list.clear(mut hints)
+            let (num, more) = result.unwrap(host.shared_hints(mut shared, mut hints))
+            count = num
+            overflow = more
+            host.mono_ns(c)
+        } else {
+            begin
+        }
+        let decision = if discover {
+            result.unwrap(std.net.select_next(mut sched, hints, overflow))
+        } else {
+            result.unwrap(std.net.select_next(mut sched, prepared, false))
+        }
+        let finish = host.mono_ns(c)
+        let expected = list.slice(order, head, head + cfg.ready)
+        if discover {
+            assert(!overflow && count == cfg.ready && hints == expected)
+            row.probes += 1
+            row.hints_returned += count
+            list.push(mut row.discovery_ns, selected_at - begin)
+        } else {
+            assert(prepared == expected)
+        }
+        list.push(mut row.selection_ns, finish - selected_at)
+        total += finish - begin
+        if cfg.ready == 0 {
+            assert(decision == EmptyDiscovery)
+            continue
+        }
+        let index = if cfg.promoted {
+            end - 1
+        } else {
+            cfg.first + head
+        }
+        let ticket = tickets[index]
+        let key = checked_winner(decision, ticket, index)
+        list.push(mut row.winner_keys, key)
+        row.winners += 1
+        if consume {
+            list.clear(mut piece)
+            let read_start = host.mono_ns(c)
+            let cap = result
+                .unwrap(std.net.select_decision_cap(sched, ticket, list.capacity(piece)))
+            assert(cap == 1)
+            let taken = result.unwrap(host.shared_take_selected(mut shared, key, mut piece))
+            let spent = result.unwrap(std.net.select_on_take_bytes(mut sched, ticket, taken))
+            let elapsed = host.mono_ns(c) - read_start
+            assert(spent == SelectiveBytes(ticket, 0, 1) && taken == 1 && list.len(piece) == 1)
+            let offset = if rotate {
+                step / cfg.ready
+            } else {
+                step
+            }
+            let actual: u64 = int.widen(piece[0])
+            assert(actual == (37 * index + index / 256 + 17 * offset) % 256)
+            list.push(mut row.payload, actual)
+            list.push(mut row.read_ns, elapsed)
+            row.consumed += taken
+            total += elapsed
+        }
+    }
+    if let Some(dir) = counters {
+        perf_command(dir, b"disable\n")
+    }
+    if row.winners > 0 {
+        row.ns_per_winner = total / row.winners
+    }
+    assert(result.unwrap(std.net.select_class_remaining(sched, 0)) == cfg.samples - row.consumed)
+    let _ = take peers
+    let _ = take noted
+    take row
+}
