@@ -398,59 +398,16 @@ fn wire_owner_requeue[C: send](mut st: WireRow[C], take unrun: Deque[WireQueued]
     }
 }
 
-fn wire_parked_message[C: send](
-    mut row: ParkedWireRow[C],
-    mut shared: WireShared[C],
-    payload: Bytes,
-    separate: Option[Bytes],
-) {
-    wire_open_parked(mut row.turn)
-    if let Some(mut turn) = row.turn {
-        wire_row_message(
-            mut row.transport,
-            mut turn.intake,
-            row.work,
-            None,
-            mut shared,
-            payload,
-            separate,
-        )
+fn restart_front_probe(
+    transport: WireTransport,
+    mut binding: WireBindingTurn,
+    time: Clock,
+    tasks: Tasks,
+) waits {
+    if let Some(take checking) = replace(mut binding.front_probe, None) {
+        let _ = task.cancel_join(take checking)
     }
-}
-
-fn wire_resident_message[C: send](
-    mut row: WireRow[C],
-    mut shared: WireShared[C],
-    payload: Bytes,
-    separate: Option[Bytes],
-) {
-    let relay_to: Option[Sender[ReaderLegCommand]] = match row.work.state.writes.reader_relay {
-        Some(relay) => Some(channel.sender(relay.to)),
-        None => None,
-    }
-    wire_row_message(
-        mut row.transport,
-        mut row.turn.intake,
-        row.work.state.retained,
-        take relay_to,
-        mut shared,
-        payload,
-        separate,
-    )
-}
-
-fn wire_parked_front_probe[C: send](mut row: ParkedWireRow[C], time: Clock, tasks: Tasks) {
-    let port = copy_row_port(row.transport.port)
-    let auth_end = row.transport.auth_end
-    if let Some(mut turn) = row.turn {
-        wire_front_probe(take port, auth_end, mut turn.binding, time, tasks)
-    }
-}
-
-fn wire_resident_front_probe[C: send](mut row: WireRow[C], time: Clock, tasks: Tasks) {
-    let port = copy_row_port(row.transport.port)
-    let auth_end = row.transport.auth_end
-    wire_front_probe(take port, auth_end, mut row.turn.binding, time, tasks)
+    wire_front_probe(copy_row_port(transport.port), transport.auth_end, mut binding, time, tasks)
 }
 
 fn deliver_front_message[C: send, S: send](
@@ -458,25 +415,49 @@ fn deliver_front_message[C: send, S: send](
     mut shared: WireShared[C],
     mut ready: Deque[u64],
     id: u64,
-    take whole: Bytes,
-    take digests: Option[Bytes],
+    whole: Bytes,
+    digests: Option[Bytes],
 ) {
     let Some(i) = seat_position(owners, id) else {
         return
     }
-    let delivered = match owners.rows[i].1.row {
-        Some(Parked(mut row, _)) => {
-            wire_parked_message(mut row, mut shared, whole, digests)
-            true
-        },
-        Some(Resident(mut row)) => {
-            wire_resident_message(mut row, mut shared, whole, digests)
-            true
-        },
-        None => false,
-    }
-    if delivered && !replace(mut owners.rows[i].1.scheduled, true) {
-        deque.push_back(mut ready, id)
+    if let Seated(_, mut held, mut scheduled) = owners.rows[i].1.phase {
+        match held {
+            Parked(mut row, _) => {
+                wire_open_parked(mut row.turn)
+                if let Some(mut turn) = row.turn {
+                    wire_row_message(
+                        mut row.transport,
+                        mut turn.intake,
+                        row.work,
+                        None,
+                        mut shared,
+                        whole,
+                        digests,
+                    )
+                }
+            },
+            Resident(mut row) => {
+                let relay_to: Option[
+                    Sender[ReaderLegCommand],
+                ] = match row.work.state.writes.reader_relay {
+                    Some(relay) => Some(channel.sender(relay.to)),
+                    None => None,
+                }
+                wire_row_message(
+                    mut row.transport,
+                    mut row.turn.intake,
+                    row.work.state.retained,
+                    take relay_to,
+                    mut shared,
+                    whole,
+                    digests,
+                )
+            },
+        }
+        if !replace(mut scheduled, true) {
+            deque.push_back(mut ready, id)
+        }
     }
 }
 
@@ -492,22 +473,35 @@ fn deliver_front_control[C: send, S: send](
     let Some(i) = seat_position(owners, id) else {
         return
     }
-    let delivered = match owners.rows[i].1.row {
-        Some(Parked(mut row, _)) => {
-            wire_open_parked(mut row.turn)
-            if let Some(mut turn) = row.turn {
-                wire_row_signal(mut row.transport, mut turn.intake, kind, payload, time, idle_ms)
-            }
-            true
-        },
-        Some(Resident(mut row)) => {
-            wire_row_signal(mut row.transport, mut row.turn.intake, kind, payload, time, idle_ms)
-            true
-        },
-        None => false,
-    }
-    if delivered && !replace(mut owners.rows[i].1.scheduled, true) {
-        deque.push_back(mut ready, id)
+    if let Seated(_, mut held, mut scheduled) = owners.rows[i].1.phase {
+        match held {
+            Parked(mut row, _) => {
+                wire_open_parked(mut row.turn)
+                if let Some(mut turn) = row.turn {
+                    wire_row_signal(
+                        mut row.transport,
+                        mut turn.intake,
+                        kind,
+                        payload,
+                        time,
+                        idle_ms,
+                    )
+                }
+            },
+            Resident(mut row) => {
+                wire_row_signal(
+                    mut row.transport,
+                    mut row.turn.intake,
+                    kind,
+                    payload,
+                    time,
+                    idle_ms,
+                )
+            },
+        }
+        if !replace(mut scheduled, true) {
+            deque.push_back(mut ready, id)
+        }
     }
 }
 
@@ -520,21 +514,15 @@ fn deliver_front_guard_probe[C: send, S: send](
     let Some(i) = seat_position(owners, id) else {
         return
     }
-    let previous: Option[Task[()]] = match owners.rows[i].1.row {
-        Some(Parked(mut row, _)) => match row.turn {
-            Some(mut turn) => replace(mut turn.binding.front_probe, None),
-            None => None,
-        },
-        Some(Resident(mut row)) => replace(mut row.turn.binding.front_probe, None),
-        None => None,
-    }
-    if let Some(take checking) = take previous {
-        let _ = task.cancel_join(take checking)
-    }
-    match owners.rows[i].1.row {
-        Some(Parked(mut row, _)) => wire_parked_front_probe(mut row, time, tasks),
-        Some(Resident(mut row)) => wire_resident_front_probe(mut row, time, tasks),
-        None => (),
+    if let Seated(_, mut held, _) = owners.rows[i].1.phase {
+        match held {
+            Parked(mut row, _) => if let Some(mut turn) = row.turn {
+                restart_front_probe(row.transport, mut turn.binding, time, tasks)
+            },
+            Resident(
+                mut row,
+            ) => restart_front_probe(row.transport, mut row.turn.binding, time, tasks),
+        }
     }
 }
 
@@ -782,8 +770,10 @@ fn step_ready_row_cross[C: send, S: send, M](
     let Some(i) = seat_position(owners, id) else {
         return
     }
-    owners.rows[i].1.scheduled = false
-    let Some(take held) = replace(mut owners.rows[i].1.row, None) else {
+    let Seated(front, ..) = owners.rows[i].1.phase else {
+        return
+    }
+    let Seated(_, take held, _) = replace(mut owners.rows[i].1.phase, Closing(front)) else {
         return
     }
     let mut boxed_row: Box[WireRow[C]] = match take held {
@@ -829,23 +819,22 @@ fn step_ready_row_cross[C: send, S: send, M](
                     deadline_remove(mut wall_due, id)
                 },
             }
-            if rerun
-                || (
-                    match run {
-                        OtherRowReady => true,
-                        _ => false,
-                    }
-                ) {
-                owners.rows[i].1.scheduled = true
+            let scheduled = rerun
+                || match run {
+                    OtherRowReady => true,
+                    _ => false,
+                }
+            let held: SeatRow[C, S] = if scheduled {
                 deque.push_back(mut ready, id)
-                owners.rows[i].1.row = Some(Resident(take boxed_row))
+                Resident(take boxed_row)
             } else if row_is_quiet(boxed_row) {
                 let mut row = box.unbox(take boxed_row)
                 let parked_service = park_service(mut row)
-                owners.rows[i].1.row = Some(Parked(park_wire_row(take row), take parked_service))
+                Parked(park_wire_row(take row), take parked_service)
             } else {
-                owners.rows[i].1.row = Some(Resident(take boxed_row))
+                Resident(take boxed_row)
             }
+            owners.rows[i].1.phase = Seated(front, take held, scheduled)
         },
         _ => {
             deadline_remove(mut due, id)

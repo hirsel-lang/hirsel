@@ -20,10 +20,14 @@ fn seat_wire_row[C: send, S: send](
     let Some(i) = seat_position(owners, id) else {
         return
     }
-    let Some(front) = owners.rows[i].1.front else {
+    let OpeningFront(front, ..) = owners.rows[i].1.phase else {
         return
     }
-    let FrontOpening(take held_seat) = replace(mut owners.rows[i].1.opening, NotOpening) else {
+    let OpeningFront(
+        _,
+        take held_seat,
+        _,
+    ) = replace(mut owners.rows[i].1.phase, Closing(Some(front))) else {
         return
     }
     let OpeningSeat(handshake: take handshake, service: take held) = box.unbox(take held_seat)
@@ -81,8 +85,7 @@ fn seat_wire_row[C: send, S: send](
             if let Some(take checked) = take verified {
                 opened_row.turn.opening.stage = OpeningVerified(take checked)
             }
-            owners.rows[i].1.seated = true
-            owners.rows[i].1.row = Some(Resident(box.new(take opened_row)))
+            owners.rows[i].1.phase = Seated(Some(front), Resident(box.new(take opened_row)), true)
             deque.push_back(mut ready, id)
         },
         Error(_) => {
@@ -96,7 +99,12 @@ fn remove_wire_owner[C: send, S: send](
     mut owners: SeatTable[u64, SessionTask[C, S]],
     id: u64,
 ) -> Option[(Option[u64], Option[WireRetirement])] {
-    let SessionTask(front, retirement: take retirement, ..) = seat_remove(mut owners, id)?
+    let SessionTask(phase: take phase, retirement: take retirement) = seat_remove(mut owners, id)?
+    let front = match phase {
+        OpeningFront(id, ..) => Some(id),
+        OpeningLink(_) => None,
+        Seated(id, ..) | Closing(id) => id,
+    }
     Some((front, take retirement))
 }
 
@@ -110,17 +118,16 @@ fn front_closed_wire_row[C: send, S: send](
     let Some(closed_task) = seat_value(owners, id) else {
         return
     }
-    if !closed_task.seated {
-        match closed_task.opening {
-            NotOpening => (),
-            _ => deque.push_back(mut effects, RowEnded(id, 0u64)),
-        }
-    } else {
-        let ended = match close_code {
-            Some(code) => ReadClosed(why, wire_close_control(code)),
-            None => FrontGone(why),
-        }
-        deque.push_back(mut effects, RowEvent(id, box.new(wire_event(take ended))))
+    match closed_task.phase {
+        OpeningFront(..) | OpeningLink(_) => deque.push_back(mut effects, RowEnded(id, 0u64)),
+        Seated(..) => {
+            let ended = match close_code {
+                Some(code) => ReadClosed(why, wire_close_control(code)),
+                None => FrontGone(why),
+            }
+            deque.push_back(mut effects, RowEvent(id, box.new(wire_event(take ended))))
+        },
+        Closing(_) => (),
     }
 }
 
@@ -379,4 +386,127 @@ fn take_front_traffic(take report: FrontTrafficReport, taken: Sender[()]) -> Fro
             take traffic
         },
     }
+}
+
+type SessionSweep =
+    TellDrain(bool)
+    | WakeRows(WireNudge, bool)
+    | RenewRows(u64, SessionRetire, bool)
+    | MeasureRows(bool)
+    | CheckPassing
+
+fn sweep_session_rows[C: send, S: send](
+    owners: SeatTable[u64, SessionTask[C, S]],
+    take sweep: SessionSweep,
+    mut effects: Deque[ServeInput],
+) -> ServeRowReply {
+    match take sweep {
+        CheckPassing => {
+            for (_, entry) in owners.rows {
+                if let OpeningFront(_, _, true) = entry.phase {
+                    return RowFlag(true)
+                }
+            }
+            RowFlag(false)
+        },
+        MeasureRows(settled) => {
+            let count = list.len(owners.rows)
+            for (_, owner) in owners.rows {
+                let Seated(_, Parked(row, _), _) = owner.phase else {
+                    return RowMeasured(count, false)
+                }
+                if row.transport.phase != TransportOpen
+                    || row.transport.write != WriteOpen
+                    || row.transport.activity != TransportIdle {
+                    return RowMeasured(count, false)
+                }
+            }
+            RowMeasured(count, settled)
+        },
+        TellDrain(retiring) => {
+            let mut closing_ids: List[u64] = list.new()
+            let nudge: WireNudge = if retiring {
+                Retire
+            } else {
+                Drain
+            }
+            seat_walk(
+                owners,
+                scoped fn(id: u64, owner: SessionTask[C, S]) {
+                    match owner.phase {
+                        OpeningFront(..) | OpeningLink(_) => list.push(mut closing_ids, id),
+                        Seated(..) => deque.push_back(mut effects, RowNudge(id, nudge)),
+                        // RowEnded carries the abandoned count and owns removal.
+                        Closing(_) => (),
+                    }
+                },
+            )
+            RowIds(take closing_ids)
+        },
+        WakeRows(nudge, include_unseated) => {
+            seat_walk(
+                owners,
+                scoped fn(id: u64, owner: SessionTask[C, S]) {
+                    match owner.phase {
+                        OpeningFront(..) | OpeningLink(_) => if include_unseated {
+                            deque.push_back(mut effects, RowEnded(id, 0u64))
+                        },
+                        Seated(..) => deque.push_back(mut effects, RowNudge(id, nudge)),
+                        Closing(_) => (),
+                    }
+                },
+            )
+            RowDone
+        },
+        RenewRows(generation, take retired, front_holds) => {
+            let mut holding: Map[u64, ()] = map.new()
+            if front_holds {
+                map.insert(mut holding, APP_HTTP_HOLDER, ())
+            }
+            seat_walk(
+                owners,
+                scoped fn(id: u64, owner: SessionTask[C, S]) {
+                    if let Seated(..) = owner.phase {
+                        map.insert(mut holding, id, ())
+                        deque.push_back(mut effects, RowNudge(id, Renew(generation)))
+                    }
+                },
+            )
+            RowRegenerated(Some((take retired, take holding)))
+        },
+    }
+}
+
+fn verify_session_opening[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    id: u64,
+    payload: Bytes,
+    responses: Sender[FrontOut],
+    maximum: u64,
+    lifecycle: Option[ServeDrain],
+    time: Clock,
+    mut effects: Deque[ServeInput],
+) waits {
+    let Some(i) = seat_position(owners, id) else {
+        return
+    }
+    let front = if let OpeningFront(front, mut pending, _) = owners.rows[i].1.phase {
+        let port = FrontPort(session: front, output: channel.sender(responses), generation: 0u64)
+        if let OpenFailed = opening_verified(
+            mut pending.handshake,
+            payload,
+            port,
+            maximum,
+            lifecycle,
+            time,
+        ) {
+            front
+        } else {
+            return
+        }
+    } else {
+        return
+    }
+    owners.rows[i].1.phase = Closing(Some(front))
+    deque.push_back(mut effects, RowEnded(id, 0u64))
 }

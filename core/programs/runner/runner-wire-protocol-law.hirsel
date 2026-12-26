@@ -956,15 +956,7 @@ fn isolation_law_seat(
     seat_store(
         mut seats,
         id,
-        SessionTask(
-            front: Some(id),
-            opening: NotOpening,
-            retirement: None,
-            row: Some(Resident(box.new(take row))),
-            seated: true,
-            scheduled: false,
-            passing: false,
-        ),
+        SessionTask(phase: Seated(Some(id), Resident(box.new(take row)), false), retirement: None),
     )
 }
 
@@ -1026,24 +1018,22 @@ fn isolation_law_drain_ready(
     }
 }
 
-@test
-fn wire_isolated_step_panic_drops_only_faulting_session(
+fn isolation_law_setup(
     tasks: Tasks,
     clock: Clock,
-) -> Result[(), String] waits {
+    to: Sender[ServeInput],
+) -> (WireConfig, operator.Window, WireShared[IsolationLawState], std.wsock.PendingPool) {
     let mut config = wire_defaults(8192u64, std.http_origin.native_origin())
     config.socket.max_frame = 4096u64
     config.n_pool = 2097152u64
     let window = operator.call_window(operator.defaults())
-    let (to, _inbox): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(32u64)
-    let (pub_to, _published) = publisher_channel(8u64, RowsOnly)
     let allocate = fn(
         mut _s: IsolationLawState,
         take _plan: ServiceAllocation,
     ) -> Result[ServicePlan, u16] {
         Error(1011u16)
     }
-    let mut shared = result
+    let shared = result
         .unwrap(wire_shared(
         tasks,
         clone(config),
@@ -1056,6 +1046,117 @@ fn wire_isolated_step_panic_drops_only_faulting_session(
         take allocate,
     ))
     let pool = result.unwrap(std.wsock.pending(config.socket))
+    (take config, window, take shared, take pool)
+}
+
+@test
+fn session_phase_before_row_ended(tasks: Tasks, clock: Clock) -> Result[(), String] waits {
+    let (to, _inbox): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(32u64)
+    let (pub_to, _published) = publisher_channel(8u64, RowsOnly)
+    let (out, _wire): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(32u64)
+    let (config, window, mut shared, pool) = isolation_law_setup(tasks, clock, to)
+    let mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]] = seat_table()
+    let mut ready: Deque[u64] = deque.new()
+    let mut effects: Deque[ServeInput] = deque.new()
+    let mut due = serve_deadlines(4u64)
+    let mut wall_due = serve_deadlines(4u64)
+    isolation_law_seat(
+        mut seats,
+        mut shared,
+        1,
+        config,
+        window,
+        clock,
+        tasks,
+        pub_to,
+        to,
+        out,
+        pool,
+        0,
+    )
+    if let Seated(_, Resident(mut row), _) = seats.rows[0].1.phase {
+        row.work.state.retained.abandoned = 37
+        row
+            .work
+            .state
+            .retained
+            .drain = Some(latest.new(arc.new(Some(DrainWindow(admission: 0, deadline: 0)))))
+    }
+    deliver_row_event(mut seats, mut ready, 1, wire_event(DrainWake))
+    isolation_law_drain_ready(
+        mut seats,
+        mut shared,
+        window,
+        clock,
+        tasks,
+        pub_to,
+        to,
+        config.socket,
+        4,
+        mut due,
+        mut wall_due,
+        mut effects,
+        mut ready,
+    )
+    let Closing(Some(1)) = seats.rows[0].1.phase else {
+        return Error("expired row still accepts work")
+    }
+    for retiring in [false, true] {
+        assert(list
+            .is_empty(serve_row_ids(sweep_session_rows(seats, TellDrain(retiring), mut effects))))
+        let RowRegenerated(
+            Some((_, take holding)),
+        ) = sweep_session_rows(seats, RenewRows(9, LocalRetire(0), false), mut effects) else {
+            return Error("regeneration lost the retirement")
+        }
+        assert(map.len(holding) == 0)
+        let _ = sweep_session_rows(seats, WakeRows(Gone, retiring), mut effects)
+        let RowMeasured(1, false) = sweep_session_rows(seats, MeasureRows(true), mut effects) else {
+            return Error("pending completion must keep its owner until removal")
+        }
+        assert(!deliver_row_event_checked(mut seats, mut ready, 1, wire_event(CreditWake)))
+        front_closed_wire_row(seats, 1, PeerLost, None, mut effects)
+        verify_session_opening(mut seats, 1, b"", out, 4096, None, clock, mut effects)
+    }
+    assert(deque.len(ready) == 0)
+    let Some(RowEnded(1, 37)) = deque.pop_front(mut effects) else {
+        return Error("drain lost the expired row's abandonment count")
+    }
+    assert(deque.len(effects) == 0)
+    let Some((Some(1), _)) = remove_wire_owner(mut seats, 1) else {
+        return Error("completion lost its front")
+    }
+    assert(option.is_none(remove_wire_owner(mut seats, 1)))
+    let (link, _received): (Sender[LinkOut], Receiver[LinkOut]) = channel.new(1)
+    seat_store(
+        mut seats,
+        2,
+        SessionTask(
+            phase: OpeningLink(box
+                .new(LinkSeat(
+                pending: option.unwrap(result.unwrap(std.wsock.acquire(pool))),
+                service: box.new(IsolationLawState(over_budget_bytes: 0)),
+                out: take link,
+            ))),
+            retirement: None,
+        ),
+    )
+    verify_session_opening(mut seats, 2, b"", out, 4096, None, clock, mut effects)
+    assert(serve_row_ids(sweep_session_rows(seats, TellDrain(false), mut effects)) == [2u64])
+    assert(deque.len(effects) == 0)
+    let WireShared(relay: take relay, ..) = take shared
+    let _ = task.cancel_join(take relay)
+    Ok(())
+}
+
+@test
+fn wire_isolated_step_panic_drops_only_faulting_session(
+    tasks: Tasks,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let (to, _inbox): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(32u64)
+    let (pub_to, _published) = publisher_channel(8u64, RowsOnly)
+    let (config, window, mut shared, pool) = isolation_law_setup(tasks, clock, to)
     let (out, wire): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(32u64)
     let mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]] = seat_table()
     isolation_law_seat(

@@ -177,11 +177,12 @@ fn serve_rows_cross[C: send, S: send](
             HasOwner(id) => Ok(RowFlag(option.is_some(seat_position(owners, id)))),
             HasOpening(id) => Ok(RowFlag(
                 match seat_value(owners, id) {
-                    None | Some(SessionTask(opening: NotOpening, ..)) => false,
-                    _ => true,
+                    Some(SessionTask(phase: OpeningFront(..), ..))
+                        | Some(SessionTask(phase: OpeningLink(_), ..)) => true,
+                    _ => false,
                 },
             )),
-            PassingHeld => Ok(RowFlag(passing_held(owners))),
+            PassingHeld => Ok(sweep_session_rows(owners, CheckPassing, mut queues.effects)),
             InstallLease(grant) => {
                 if install_lease(mut shared.ledger, grant) {
                     let _ = credit_publish_raises(mut shared.ledger, shared.owners, true)
@@ -229,20 +230,7 @@ fn serve_rows_cross[C: send, S: send](
             DrainTell(retiring) => {
                 // The installed workers stop at the cut, before the sessions are told.
                 let _ = front_holds(CloseFront)
-                let mut closing_ids: List[u64] = list.new()
-                seat_walk(
-                    owners,
-                    scoped fn(id: u64, owner_task: SessionTask[C, S]) {
-                        if !owner_task.seated {
-                            list.push(mut closing_ids, id)
-                        } else if retiring {
-                            deque.push_back(mut queues.effects, RowNudge(id, Retire))
-                        } else {
-                            deque.push_back(mut queues.effects, RowNudge(id, Drain))
-                        }
-                    },
-                )
-                Ok(RowIds(take closing_ids))
+                Ok(sweep_session_rows(owners, TellDrain(retiring), mut queues.effects))
             },
             QueueDeparture(take departure) => {
                 if let Some(mut outbox) = cross_outbox {
@@ -263,20 +251,11 @@ fn serve_rows_cross[C: send, S: send](
                 }
                 Ok(RowRemoved(take removed))
             },
-            MeasureStatus => {
-                let mut quiet = map.len(shared.settling) == 0u64
-                for (_, owner_slot) in owners.rows {
-                    if let Some(Parked(row, _)) = owner_slot.row {
-                        quiet = quiet
-                            && row.transport.phase == TransportOpen
-                            && row.transport.write == WriteOpen
-                            && row.transport.activity == TransportIdle
-                        continue
-                    }
-                    quiet = false
-                }
-                Ok(RowMeasured(list.len(owners.rows), quiet))
-            },
+            MeasureStatus => Ok(sweep_session_rows(
+                owners,
+                MeasureRows(map.len(shared.settling) == 0u64),
+                mut queues.effects,
+            )),
             RetryTable(activation) => {
                 if shared.front_activation == Some(activation) {
                     shared.front_activation = None
@@ -291,21 +270,13 @@ fn serve_rows_cross[C: send, S: send](
                     let lost: std.wsock.Error = Network(Reset)
                     return Error(lost)
                 }
-                let mut holding: Map[u64, ()] = map.new()
-                if front_holds(PublishFront) {
-                    map.insert(mut holding, APP_HTTP_HOLDER, ())
-                }
-                seat_walk(
+                let reply = sweep_session_rows(
                     owners,
-                    scoped fn(id: u64, owner_task: SessionTask[C, S]) {
-                        if owner_task.seated {
-                            map.insert(mut holding, id, ())
-                            deque.push_back(mut queues.effects, RowNudge(id, Renew(generation)))
-                        }
-                    },
+                    RenewRows(generation, take retired, front_holds(PublishFront)),
+                    mut queues.effects,
                 )
                 deployment = take activated_deployment
-                Ok(RowRegenerated(Some((take retired, take holding))))
+                Ok(take reply)
             } else {
                 Ok(RowRegenerated(None))
             },
@@ -323,17 +294,11 @@ fn serve_rows_cross[C: send, S: send](
                 Ok(RowDone)
             },
             WakeSeated(nudge, include_unseated) => {
-                seat_walk(
+                Ok(sweep_session_rows(
                     owners,
-                    scoped fn(id: u64, owner_task: SessionTask[C, S]) {
-                        if owner_task.seated {
-                            deque.push_back(mut queues.effects, RowNudge(id, nudge))
-                        } else if include_unseated {
-                            deque.push_back(mut queues.effects, RowEnded(id, 0u64))
-                        }
-                    },
-                )
-                Ok(RowDone)
+                    WakeRows(nudge, include_unseated),
+                    mut queues.effects,
+                ))
             },
             SeatRow(id, closing_now) => {
                 seat_wire_row(
@@ -411,7 +376,7 @@ fn serve_rows_cross[C: send, S: send](
             },
             OpeningChunk(id, front, take part) => {
                 if let Some(i) = seat_position(owners, id) {
-                    if let FrontOpening(mut pending) = owners.rows[i].1.opening {
+                    if let OpeningFront(_, mut pending, _) = owners.rows[i].1.phase {
                         let port = FrontPort(
                             session: front,
                             output: channel.sender(front_fence.responses),
@@ -438,31 +403,21 @@ fn serve_rows_cross[C: send, S: send](
                 Ok(RowDone)
             },
             OpeningVerified(id, take payload) => {
-                if let Some(i) = seat_position(owners, id) {
-                    let front = owners.rows[i].1.front
-                    if let FrontOpening(mut pending) = owners.rows[i].1.opening {
-                        let port = FrontPort(
-                            session: option.unwrap(front),
-                            output: channel.sender(front_fence.responses),
-                            generation: 0u64,
-                        )
-                        if let OpenFailed = opening_verified(
-                            mut pending.handshake,
-                            payload,
-                            port,
-                            front_fence.row_bytes,
-                            lifecycle,
-                            time,
-                        ) {
-                            deque.push_back(mut queues.effects, RowEnded(id, 0u64))
-                        }
-                    }
-                }
+                verify_session_opening(
+                    mut owners,
+                    id,
+                    payload,
+                    front_fence.responses,
+                    front_fence.row_bytes,
+                    lifecycle,
+                    time,
+                    mut queues.effects,
+                )
                 Ok(RowDone)
             },
             OpeningWritten(id, front, count) => {
                 if let Some(i) = seat_position(owners, id) {
-                    if let FrontOpening(mut pending) = owners.rows[i].1.opening {
+                    if let OpeningFront(_, mut pending, _) = owners.rows[i].1.phase {
                         let port = FrontPort(
                             session: front,
                             output: channel.sender(front_fence.responses),
@@ -489,14 +444,7 @@ fn serve_rows_cross[C: send, S: send](
                         history_arrived(mut front, id, whole)
                     }
                 }
-                deliver_front_message(
-                    mut owners,
-                    mut shared,
-                    mut queues.ready,
-                    id,
-                    take whole,
-                    take digests,
-                )
+                deliver_front_message(mut owners, mut shared, mut queues.ready, id, whole, digests)
                 Ok(RowDone)
             },
             FrontBurst(take rows, take body) => {
@@ -511,21 +459,7 @@ fn serve_rows_cross[C: send, S: send](
                             }
                         }
                     }
-                    let Some(i) = seat_position(owners, id) else {
-                        continue
-                    }
-                    match owners.rows[i].1.row {
-                        Some(
-                            Parked(mut row, _),
-                        ) => wire_parked_message(mut row, mut shared, frame, None),
-                        Some(
-                            Resident(mut row),
-                        ) => wire_resident_message(mut row, mut shared, frame, None),
-                        None => continue,
-                    }
-                    if !replace(mut owners.rows[i].1.scheduled, true) {
-                        deque.push_back(mut queues.ready, id)
-                    }
+                    deliver_front_message(mut owners, mut shared, mut queues.ready, id, frame, None)
                 }
                 if let Some(pool) = view queues.recycle {
                     offer_front_slab(pool, take rows, take body)
@@ -533,14 +467,7 @@ fn serve_rows_cross[C: send, S: send](
                 Ok(RowDone)
             },
             FrontMessage(id, take whole, take digests) => {
-                deliver_front_message(
-                    mut owners,
-                    mut shared,
-                    mut queues.ready,
-                    id,
-                    take whole,
-                    take digests,
-                )
+                deliver_front_message(mut owners, mut shared, mut queues.ready, id, whole, digests)
                 Ok(RowDone)
             },
             FrontControl(id, kind, take payload) => {
@@ -595,22 +522,14 @@ fn serve_rows_cross[C: send, S: send](
                     time,
                 )?
                 let has_opening = option.is_some(opening)
-                let handshake = match take opening {
-                    Some(take pending) => FrontOpening(take pending),
-                    None => NotOpening,
+                let phase: SessionPhase[C, S] = match take opening {
+                    Some(take pending) => OpeningFront(front, take pending, brief),
+                    None => Closing(Some(front)),
                 }
                 seat_store(
                     mut owners,
                     id,
-                    SessionTask(
-                        front: Some(front),
-                        opening: take handshake,
-                        retirement: take retirement,
-                        row: None,
-                        seated: false,
-                        scheduled: false,
-                        passing: brief,
-                    ),
+                    SessionTask(phase: take phase, retirement: take retirement),
                 )
                 Ok(RowFlag(has_opening))
             },
@@ -625,7 +544,7 @@ fn serve_rows_cross[C: send, S: send](
                     ..,
                 ) = box.unbox(take exchange)
                 deque.push_back(mut queues.effects, Seat(id))
-                let opening = FrontOpening(box
+                let opening = box
                     .new(OpeningSeat(
                     handshake: WireOpening(
                         socket: take stream,
@@ -637,18 +556,13 @@ fn serve_rows_cross[C: send, S: send](
                         state: LocalOpening,
                     ),
                     service: take boxed,
-                )))
+                ))
                 seat_store(
                     mut owners,
                     id,
                     SessionTask(
-                        front: Some(front),
-                        opening: take opening,
+                        phase: OpeningFront(front, take opening, brief),
                         retirement: take retirement,
-                        row: None,
-                        seated: false,
-                        scheduled: false,
-                        passing: brief,
                     ),
                 )
                 Ok(RowDone)
@@ -662,18 +576,13 @@ fn serve_rows_cross[C: send, S: send](
                     mut owners,
                     id,
                     SessionTask(
-                        front: None,
-                        opening: LinkOpen(box
+                        phase: OpeningLink(box
                             .new(LinkSeat(
                             pending: take wire_slot,
                             service: take boxed,
                             out: take out,
                         ))),
                         retirement: take retirement,
-                        row: None,
-                        seated: false,
-                        scheduled: false,
-                        passing: false,
                     ),
                 )
                 Ok(RowDone)
@@ -702,32 +611,32 @@ fn serve_rows_cross[C: send, S: send](
             },
             AttachRowCross(id, take wm, take row_fence) => {
                 if let Some(i) = seat_position(owners, id) {
-                    match owners.rows[i].1.row {
-                        Some(Resident(mut row)) => {
+                    match owners.rows[i].1.phase {
+                        Seated(_, Resident(mut row), _) => {
                             row.work.state.retained.cross_watermark = Some(take wm)
                             row.work.state.retained.fence = Some(take row_fence)
                         },
-                        Some(Parked(mut row, _)) => {
+                        Seated(_, Parked(mut row, _), _) => {
                             row.work.cross_watermark = Some(take wm)
                             row.work.fence = Some(take row_fence)
                         },
-                        None => (),
+                        _ => (),
                     }
                 }
                 Ok(RowDone)
             },
             ApplyCrossRoomGrants(id, round, take slots) => {
                 if let Some(i) = seat_position(owners, id) {
-                    let rooms_opt: Option[Latest[RoomGrantSet]] = match owners.rows[i].1.row {
-                        Some(Resident(row)) => match view row.work.state.retained.rooms {
+                    let rooms_opt: Option[Latest[RoomGrantSet]] = match owners.rows[i].1.phase {
+                        Seated(_, Resident(row), _) => match view row.work.state.retained.rooms {
                             Some(rm) => Some(latest.handle(rm.grants)),
                             None => None,
                         },
-                        Some(Parked(row, _)) => match view row.work.rooms {
+                        Seated(_, Parked(row, _), _) => match view row.work.rooms {
                             Some(rm) => Some(latest.handle(rm.grants)),
                             None => None,
                         },
-                        None => None,
+                        _ => None,
                     }
                     if let Some(root) = rooms_opt {
                         let prev = latest.read(root)
@@ -815,10 +724,9 @@ fn serve_rows_cross[C: send, S: send](
                 }
                 for i in 0 .. list.len(owners.rows) {
                     let id = owners.rows[i].0
-                    let held = match owners.rows[i].1.row {
-                        Some(Resident(row)) => option.is_some(row.turn.due.post_retry),
-                        Some(Parked(..)) => false,
-                        None => false,
+                    let held = match owners.rows[i].1.phase {
+                        Seated(_, Resident(row), _) => option.is_some(row.turn.due.post_retry),
+                        _ => false,
                     }
                     if held {
                         deliver_row_event(mut owners, mut queues.ready, id, wire_event(HeadRetry))
@@ -1754,15 +1662,6 @@ fn passing_target(uri: Bytes) -> bool noalloc {
     list.len(uri) > n && uri[n] != b'?' && uri[n] != b'#'
 }
 
-fn passing_held[C: send, S: send](owners: SeatTable[u64, SessionTask[C, S]]) -> bool noalloc {
-    for (_, entry) in owners.rows {
-        if entry.passing {
-            return true
-        }
-    }
-    false
-}
-
 fn deliver_row_event[C: send, S: send](
     mut owners: SeatTable[u64, SessionTask[C, S]],
     mut ready: Deque[u64],
@@ -1781,22 +1680,23 @@ fn deliver_row_event_checked[C: send, S: send](
     let Some(i) = seat_position(owners, id) else {
         return false
     }
-    let delivered = match owners.rows[i].1.row {
-        Some(Parked(mut row, _)) => {
-            wire_open_parked(mut row.turn)
-            if let Some(mut turn) = row.turn {
-                deque.push_back(mut turn.intake.mail, take arrived)
-            }
-            true
-        },
-        Some(Resident(mut row)) => {
-            deque.push_back(mut row.turn.intake.mail, take arrived)
-            true
-        },
-        None => false,
+    if let Seated(_, mut held, mut scheduled) = owners.rows[i].1.phase {
+        match held {
+            Parked(mut row, _) => {
+                wire_open_parked(mut row.turn)
+                if let Some(mut turn) = row.turn {
+                    deque.push_back(mut turn.intake.mail, take arrived)
+                }
+            },
+            Resident(mut row) => {
+                deque.push_back(mut row.turn.intake.mail, take arrived)
+            },
+        }
+        if !replace(mut scheduled, true) {
+            deque.push_back(mut ready, id)
+        }
+        true
+    } else {
+        false
     }
-    if delivered && !replace(mut owners.rows[i].1.scheduled, true) {
-        deque.push_back(mut ready, id)
-    }
-    delivered
 }
