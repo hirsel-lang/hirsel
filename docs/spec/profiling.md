@@ -121,7 +121,7 @@ the binary archive header version `7`), `capture_mode`, `target`, `cmdline`,
 `cpu_period_sampled.EVENT`, `cpu_throttled.EVENT`, and either
 `cpu_period_counted.EVENT` or, with the reason there is no count,
 `cpu_period_uncounted.EVENT`. `cpu_period_estimated.EVENT` is 1 when the count is
-an estimate. A Linux attach to a Hirsel program adds
+an estimate. A Linux `prof exec` or `prof attach` of a Hirsel program adds
 `compiler_remarks` = `missing` when the profile holds no compiler remarks.
 
 Durable workflow and benchmark captures may also carry optional run-context
@@ -484,9 +484,10 @@ in, named by a relative path without `..`. They refuse any other path and say wh
 Compiler remarks are only in the detached debug file, so a `full_dwarf` program can
 lack them. Without `--debug`, a Linux attach looks for that file beside the running
 executable, where `hirsel build` puts it, and uses it only if it matches the image
-identity. If the profile still has no remarks, the report says so and how to get them:
-build with `--report-frames`, which writes the file without changing the program, and
-pass that build's output directory to `--debug`.
+identity. If a `prof exec` or `prof attach` capture of a Hirsel program still has no
+remarks, the report says `compiler_remarks=missing` and how to get them: rerun with
+`hirsel prof run`, or build with `hirsel build --report-frames`, which writes the file
+without changing the program, and pass that build's output directory to `--debug`.
 
 The profiler enables mapping, command and task records before it
 reads the target's thread list or mappings. It snapshots the vDSO build ID

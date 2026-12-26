@@ -210,7 +210,9 @@ source remarks in HPROF section 10. A missing automatic candidate leaves
 the image's own symbols available. A mismatched candidate fails capture.
 
 Linux `prof attach` without `--debug` looks beside the running executable too. It ignores
-a candidate that doesn't match, and reports `compiler_remarks=missing` when none does.
+a candidate that doesn't match, and both `prof exec` and `prof attach` report
+`compiler_remarks=missing` for a Hirsel program without compiler remarks, advising
+`hirsel prof run` or rebuilding with `hirsel build --report-frames` and passing `--debug`.
 
 ## Opt-in Linux observations
 
