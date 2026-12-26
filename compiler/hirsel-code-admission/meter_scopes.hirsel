@@ -1,28 +1,86 @@
-// Step scopes and isolates close in either order, so a level counts each:
-// step scopes in its low half, isolates in its high half.
-const ISOLATED: u64 = 0x100000000
+// Scopes of different kinds close in any order, so each kind has its own count.
+type Scopes: plain {
+    steps: u32,
+    limits: u32,
+    isolates: u32,
+}
 
-// The error for the scopes a level holds, or two levels differ in.
-fn scope_error(levels: u64) -> AdmissionError {
+const OUTSIDE: Scopes = Scopes(steps: 0, limits: 0, isolates: 0)
+
+type ScopeKind: plain = StepScope | LimitScope | IsolateScope
+
+fn unbalanced(kind: ScopeKind) -> AdmissionError {
     InvalidCoreIr(
-        if levels >= ISOLATED {
-            "unbalanced isolate"
-        } else {
-            "unbalanced local step scope"
+        match kind {
+            StepScope => "unbalanced local step scope",
+            LimitScope => "unbalanced byte limit",
+            IsolateScope => "unbalanced isolate",
         },
     )
 }
 
+fn inside(level: Scopes) -> bool {
+    level.steps != 0 || level.limits != 0 || level.isolates != 0
+}
+
+fn same_scopes(a: Scopes, b: Scopes) -> Result[(), AdmissionError] {
+    if a.isolates != b.isolates {
+        return Error(unbalanced(IsolateScope))
+    }
+    if a.limits != b.limits {
+        return Error(unbalanced(LimitScope))
+    }
+    if a.steps != b.steps {
+        return Error(unbalanced(StepScope))
+    }
+    Ok(())
+}
+
+fn enter_scope(mut level: Scopes, kind: ScopeKind) {
+    match kind {
+        StepScope => {
+            level.steps += 1
+        },
+        LimitScope => {
+            level.limits += 1
+        },
+        IsolateScope => {
+            level.isolates += 1
+        },
+    }
+}
+
+fn leave_scope(mut level: Scopes, kind: ScopeKind) -> Result[(), AdmissionError] {
+    let open = match kind {
+        StepScope => level.steps,
+        LimitScope => level.limits,
+        IsolateScope => level.isolates,
+    }
+    if open == 0 {
+        return Error(unbalanced(kind))
+    }
+    match kind {
+        StepScope => {
+            level.steps -= 1
+        },
+        LimitScope => {
+            level.limits -= 1
+        },
+        IsolateScope => {
+            level.isolates -= 1
+        },
+    }
+    Ok(())
+}
+
 fn send_depth(
-    mut depths: List[Option[u64]],
+    mut depths: List[Option[Scopes]],
     mut pending: List[u64],
     target: u64,
-    level: u64,
+    level: Scopes,
 ) -> Result[(), AdmissionError] {
     if let Some(old) = depths[target] {
-        if old != level {
-            return Error(scope_error(old ^ level))
-        }
+        same_scopes(old, level)?
     } else {
         depths[target] = Some(level)
         list.push(mut pending, target)
@@ -222,6 +280,11 @@ fn check_scopes(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[(),
             active = true
         }
     }
+    for inst in b.instructions {
+        if inst.opcode == 29 || inst.opcode == 30 {
+            active = true
+        }
+    }
     if !active {
         return Ok(())
     }
@@ -230,15 +293,18 @@ fn check_scopes(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[(),
     let mut cache: Map[u32, bool] = map.new()
     charge(mut d, n * 16)?
     charge(mut d, n * 8)?
-    let mut depths = absent_ids(n)
+    let mut depths: List[Option[Scopes]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut depths, None)
+    }
     let mut pending: List[u64] = list.with_capacity(n)
-    send_depth(mut depths, mut pending, 0, 0)?
+    send_depth(mut depths, mut pending, 0, OUTSIDE)?
     while let Some(bi) = list.pop(mut pending) {
         let Some(initial) = depths[bi] else {
-            return Error(scope_error(0))
+            return Error(unbalanced(StepScope))
         }
         let mut level = initial
-        let mut entering: Option[(u32, u64)] = None
+        let mut entering: Option[(u32, ScopeKind)] = None
         let block = view b.blocks[bi]
         for i in block.insts.start .. block.insts.end {
             let inst = view b.instructions[i]
@@ -248,40 +314,49 @@ fn check_scopes(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[(),
                 t = runtime_tag(raw, c)
                 if t == 27 || t == 30 {
                     let scope = if t == 27 {
-                        ISOLATED
+                        IsolateScope
                     } else {
-                        1u64
+                        StepScope
                     }
                     if i + 1 != block.insts.end || c.results.start == c.results.end {
-                        return Error(scope_error(scope))
+                        return Error(unbalanced(scope))
                     }
                     entering = Some((c.row.refs[c.results.start].id, scope))
                 } else if t == 28 || t == 29 {
                     // A catch closes its isolate even when it fails.
-                    if level < ISOLATED {
-                        return Error(scope_error(ISOLATED))
-                    }
-                    level -= ISOLATED
+                    leave_scope(mut level, IsolateScope)?
                 }
+            } else if inst.opcode == 29 {
+                if i + 1 != block.insts.end {
+                    return Error(unbalanced(LimitScope))
+                }
+                entering = Some((inst.operands.refs[0].id, LimitScope))
+            } else if inst.opcode == 30 {
+                leave_scope(mut level, LimitScope)?
             }
             if let Some(target) = fail_target(b, inst) {
                 send_depth(mut depths, mut pending, target, level)?
-            } else if level != 0 && can_fail(raw, m, b, inst, mut cache, mut d)? {
-                return Error(scope_error(level))
+            } else {
+                // The writer's cleanup drops owned closures without a failure edge. The
+                // limit a failed one leaves open only narrows what its caller may take.
+                let mut held = level
+                if inst.opcode == 31 || inst.opcode == 58 {
+                    held.limits = 0
+                }
+                if inside(held) && can_fail(raw, m, b, inst, mut cache, mut d)? {
+                    same_scopes(held, OUTSIDE)?
+                }
             }
             if t == 145 {
-                level += 1
+                enter_scope(mut level, StepScope)
             } else if t == 31 || t == 32 {
-                if level % ISOLATED == 0 {
-                    return Error(scope_error(0))
-                }
-                level -= 1
+                leave_scope(mut level, StepScope)?
             }
         }
         let term = view block.term
         if let Some((v, scope)) = entering {
             if term.opcode != 1 || term.row.refs[0].id != v {
-                return Error(scope_error(scope))
+                return Error(unbalanced(scope))
             }
         }
         let mut sent = false
@@ -289,15 +364,15 @@ fn check_scopes(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[(),
             if r.kind != EdgeRef && r.kind != BlockRef {
                 continue
             }
-            let next = match entering {
-                Some((_, scope)) if !sent => level + scope,
-                None | Some(..) => level,
+            let mut next = level
+            if let Some((_, scope)) = entering && !sent {
+                enter_scope(mut next, scope)
             }
             send_depth(mut depths, mut pending, successor(b, r), next)?
             sent = true
         }
-        if !sent && term.opcode != 4 && level != 0 {
-            return Error(scope_error(level))
+        if !sent && term.opcode != 4 {
+            same_scopes(level, OUTSIDE)?
         }
     }
     d.decoded = held
