@@ -16,21 +16,71 @@ pub type Receipt: key {
     tcp: List[u64],
 }
 
+const VALID_KINDS: u16 = 0x063f
+
 // A run that ended by itself exits 0 or with an `Exit` status, never 101 to 103.
 fn program_status(status: u32) -> bool {
     status <= 100 || status >= 104 && status <= 255
 }
 
-fn next_tag(
-    frames: List[format36.Frame],
-    mut pos: u64,
-    tag: u8,
-) -> Result[format36.Frame, format36.Fault] {
+fn kind_at(kinds: u64, object: u64) -> u8 {
+    int.narrow((kinds >> ((object - 1) * 8)) & 0xff)
+}
+
+fn skip_fixed(b: Bytes, mut at: u64, n: u64) -> Result[(), format36.Fault] {
+    if n > list.len(b) - at {
+        return Error(Short)
+    }
+    at += n
+    Ok(())
+}
+
+fn skip_field(b: Bytes, mut at: u64) -> Result[u64, format36.Fault] {
+    let n = format36.varint(b, mut at)?
+    if n > list.len(b) - at {
+        return Error(Short)
+    }
+    at += n
+    Ok(n)
+}
+
+fn match_varint(b: Bytes, mut at: u64, value: u64) -> bool {
+    let len = list.len(b)
+    let mut n = value
+    while n >= 128 {
+        if at >= len || b[at] != int.narrow((n & 127) | 128) {
+            return false
+        }
+        n = n >> 7
+        at += 1
+    }
+    if at >= len || b[at] != int.narrow(n) {
+        return false
+    }
+    at += 1
+    true
+}
+
+fn single_chunk_range(b: Bytes, start: u64) -> Result[Option[(u64, u64)], format36.Fault] {
+    let mut at = start
+    let size = format36.varint(b, mut at)?
+    let n = skip_field(b, mut at)?
+    if at == list.len(b) {
+        if n != size {
+            return Error(Corrupt)
+        }
+        return Ok(Some((at - n, at)))
+    }
+    Ok(None)
+}
+
+fn next_tag(frames: List[format36.Frame], mut pos: u64, tag: u8) -> Result[u64, format36.Fault] {
     if pos >= list.len(frames) || frames[pos].tag != tag || frames[pos].gap != 0 {
         return Error(Mismatch(pos))
     }
+    let index = pos
     pos += 1
-    Ok(clone(frames[pos - 1]))
+    Ok(index)
 }
 
 fn slots(
@@ -38,9 +88,11 @@ fn slots(
     launch: Launch,
     frames: List[format36.Frame],
     mut pos: u64,
-) -> Result[Bytes, format36.Fault] {
+) -> Result[(u64, u64, u16), format36.Fault] {
     let roots = simulator.roots.decode(launch.manifest) ?=> |_| Corrupt
-    let mut kinds: Bytes = []
+    let mut kinds = 0u64
+    let mut count = 0u64
+    let mut seen = 0u16
     let mut found = false
     for root in roots {
         if string.as_bytes(root.name) != h.identity {
@@ -51,45 +103,62 @@ fn slots(
             let Grant(kind, index) = slot else {
                 continue
             }
-            if index != 0 || !(kind <= 5 || kind == 9 || kind == 10) || list.contains(kinds, kind) {
+            if index != 0 || kind > 10 {
                 return Error(Corrupt)
             }
-            let row = next_tag(frames, mut pos, 7)?
-            if row.request[0] != kind
-                || (kind == 0 && row.request != [0, 1])
-                || ((kind == 4 || kind == 5) && row.request[1] != 0) {
+            let bit: u16 = 1u16 << int.widen::[u8, u16](kind)
+            if (VALID_KINDS & bit) == 0 || (seen & bit) != 0 {
+                return Error(Corrupt)
+            }
+            let row_idx = next_tag(frames, mut pos, 7)?
+            let req = frames[row_idx].request
+            if req[0] != kind
+                || (kind == 0 && (list.len(req) != 2 || req[1] != 1))
+                || ((kind == 4 || kind == 5) && req[1] != 0) {
                 return Error(Mismatch(pos))
             }
             if kind == 0 {
-                let obs = next_tag(frames, mut pos, 8)?
-                let mut expected: Bytes = [6, 3]
-                format36.field(mut expected, launch.directory)
-                list.put_word_le(mut expected, 1u64)
-                if obs.task != 1 || obs.request != expected || list.is_empty(launch.directory) {
+                let obs_idx = next_tag(frames, mut pos, 8)?
+                let obs_req = frames[obs_idx].request
+                let dir_len = list.len(launch.directory)
+                if frames[obs_idx].task != 1
+                    || dir_len == 0
+                    || list.len(obs_req) < 10 + dir_len
+                    || obs_req[0] != 6
+                    || obs_req[1] != 3 {
+                    return Error(Mismatch(pos))
+                }
+                let mut at = 2u64
+                if !match_varint(obs_req, mut at, dir_len)
+                    || at + dir_len + 8 != list.len(obs_req)
+                    || list.slice(obs_req, at, at + dir_len) != launch.directory
+                    || list.word_le::[u64](obs_req, at + dir_len) != 1 {
                     return Error(Mismatch(pos))
                 }
             }
             if kind == 10 {
                 let mut offset = 1u64
-                let args = format36.read_field(row.request, mut offset)?
+                let args_len = skip_field(req, mut offset)?
                 let mut end = 0u64
                 let n = format36.varint(h.argument, mut end)?
                 for _ in 0u64 .. n {
-                    let _ = format36.read_field(h.argument, mut end)?
+                    let _ = skip_field(h.argument, mut end)?
                 }
-                if args != list.slice(h.argument, 0, end) {
+                if list.slice(req, offset - args_len, offset) != list.slice(h.argument, 0, end) {
                     return Error(Mismatch(pos))
                 }
             }
-            list.push(mut kinds, kind)
+            seen = seen | bit
+            kinds = kinds | (int.widen::[u8, u64](kind) << (count * 8))
+            count += 1
         }
     }
     if !found
-        || list.contains(kinds, 0) == list.is_empty(launch.directory)
-        || list.contains(kinds, 1) != (!list.is_empty(h.grants) && h.grants[0] == 1) {
+        || ((seen & 1u16) != 0) == list.is_empty(launch.directory)
+        || ((seen & 2u16) != 0) != (!list.is_empty(h.grants) && h.grants[0] == 1) {
         return Error(Mismatch(0))
     }
-    Ok(take kinds)
+    Ok((kinds, count, seen))
 }
 
 fn dispatch(
@@ -107,89 +176,92 @@ fn dispatch(
     Ok(())
 }
 
-fn helper(
-    mut world: simulator.sim.World,
-    b: Bytes,
-    groups: Map[u32, List[format36.Block]],
-    limit_bound: u64,
-    id: u64,
-    spawn: format36.Frame,
-    joined: format36.Frame,
-) -> Result[u64, format36.Fault] {
-    let mut reply: Bytes = [0]
-    format36.put(mut reply, id)
-    if id >= 0xffffffff || spawn.task == 0 || spawn.answer != reply || joined.request != [0] {
-        return Error(Mismatch(id))
+fn spawn_args_match(body: Bytes, prefix_end: u64, suffix_start: u64, spawn_req: Bytes) -> bool {
+    let body_len = list.len(body)
+    let suffix_len = body_len - suffix_start
+    let canon_len = prefix_end + suffix_len
+    if list.len(spawn_req) < 3 || spawn_req[0] != 164 || spawn_req[1] != 0 {
+        return false
     }
-    let mut refs: List[Bytes] = []
-    let child = format36.grouped_frames(b, groups, int.narrow(id), mut refs)?
-    if list.len(child) != 2
-        || child[0].tag != 0
-        || child[1].tag != 10
-        || child[1].gap != 0
-        || !list.is_empty(refs) {
-        return Error(Corrupt)
+    if canon_len <= 16 {
+        return list.len(spawn_req) == 3 + canon_len
+            && spawn_req[2] == int.narrow(canon_len)
+            && list.slice(spawn_req, 3, 3 + prefix_end) == list.slice(body, 0, prefix_end)
+            && list.slice(spawn_req, 3 + prefix_end, 3 + canon_len)
+                == list.slice(body, suffix_start, body_len)
     }
-    let entry = child[0].request
-    if list.word_le::[u32](entry, 0) != 0 || list.word_le::[u64](entry, 4) != id - 1 {
-        return Error(Mismatch(id))
+    if list.len(spawn_req) != 11 || spawn_req[2] != 17 {
+        return false
     }
-    let body = format36.join_body(entry, 12)?
-    let mut at = 0u64
-    format36.descriptor(body, mut at)?
-    let limit = list.word_le::[u64](body, at)
-    if limit < 288 || limit > limit_bound {
-        return Error(Corrupt)
-    }
-    at += 8
-    let mut canonical = clone(list.slice(body, 0, at))
-    let mut budget = 0u64
-    if format36.flag(body, mut at, 1)? == 1 {
-        budget = list.word_le(body, at)
-        if budget == 0 {
-            return Error(Corrupt)
+    let digest = if canon_len <= 256 {
+        let mut buf: Inline[u8, 256] = [0; 256]
+        for i in 0u64 .. prefix_end {
+            buf[i] = body[i]
         }
-        at += 8
+        for i in 0u64 .. suffix_len {
+            buf[prefix_end + i] = body[suffix_start + i]
+        }
+        std.check.xxh3(bytebuf.view_inline(buf, 0, canon_len), 0, canon_len)
+    } else {
+        let mut canonical: Bytes = list.with_capacity(canon_len)
+        list.append(mut canonical, list.slice(body, 0, prefix_end))
+        list.append(mut canonical, list.slice(body, suffix_start, body_len))
+        std.check.xxh3(canonical, 0, canon_len)
     }
-    list.append(mut canonical, list.slice(body, at, list.len(body)))
-    let flat = format36.read_field(body, mut at)?
-    if format36.varint(body, mut at)? != 0 || at != list.len(body) {
-        return Error(Corrupt)
+    list.word_le::[u64](spawn_req, 3) == digest
+}
+
+fn delivery_matches(raw: Bytes, id: u64, status: u8, result_body: Bytes) -> bool {
+    let len = list.len(raw)
+    if len < 4 || raw[0] != 4 {
+        return false
     }
-    let mut expected: Bytes = [164, 0]
-    list.append(mut expected, format36.args_of(canonical))
-    if expected != spawn.request {
-        return Error(Mismatch(id))
+    let mut at = 1u64
+    if !match_varint(raw, mut at, id) {
+        return false
     }
-    let end = child[1].request
-    let result_body = format36.join_body(end, 2)?
-    let mut delivery: Bytes = [4]
-    format36.put(mut delivery, id)
-    list.push(mut delivery, end[1])
-    list.append(mut delivery, result_body)
-    list.push(mut delivery, 0)
-    if format36.join_body(joined.answer, 0)? != delivery {
+    let body_len = list.len(result_body)
+    at + 2 + body_len == len
+        && raw[at] == status
+        && list.slice(raw, at + 1, at + 1 + body_len) == result_body
+        && raw[len - 1] == 0
+}
+
+fn check_helper_end(
+    result_body: Bytes,
+    id: u64,
+    status: u8,
+    budget: u64,
+    joined_answer: Bytes,
+) -> Result[u64, format36.Fault] {
+    let delivery_ok = if let Some((lo, hi)) = single_chunk_range(joined_answer, 0)? {
+        delivery_matches(list.slice(joined_answer, lo, hi), id, status, result_body)
+    } else {
+        let raw = format36.join_body(joined_answer, 0)?
+        delivery_matches(raw, id, status, result_body)
+    }
+    if !delivery_ok {
         return Error(Mismatch(id))
     }
     let mut offset = 0u64
-    if end[1] == 0 {
-        if list.len(format36.read_field(result_body, mut offset)?) != 8
+    if status == 0 {
+        if skip_field(result_body, mut offset)? != 8
             || format36.varint(result_body, mut offset)? != 0 {
             return Error(Corrupt)
         }
-    } else if end[1] == 1 {
+    } else if status == 1 {
         let causes = format36.positive(result_body, mut offset)?
         for _ in 0u64 .. causes {
             let reason = format36.flag(result_body, mut offset, 8)?
-            let _ = format36.fixed(result_body, mut offset, 8)?
+            skip_fixed(result_body, mut offset, 8)?
             if reason == 4 {
-                let message = format36.read_field(result_body, mut offset)?
+                let message_len = skip_field(result_body, mut offset)?
                 let capacity = format36.varint(result_body, mut offset)?
-                if capacity != 0 && capacity < list.len(message) {
+                if capacity != 0 && capacity < message_len {
                     return Error(Corrupt)
                 }
             } else if reason == 6 {
-                let _ = format36.fixed(result_body, mut offset, 16)?
+                skip_fixed(result_body, mut offset, 16)?
             }
         }
     } else {
@@ -201,13 +273,67 @@ fn helper(
         || offset != list.len(result_body) {
         return Error(Corrupt)
     }
+    Ok(residual)
+}
+
+fn helper_step(
+    mut world: simulator.sim.World,
+    limit_bound: u64,
+    id: u64,
+    spawn_req: Bytes,
+    joined_answer: Bytes,
+    body: Bytes,
+    end: Bytes,
+) -> Result[u64, format36.Fault] {
+    let mut at = 0u64
+    let desc_len = skip_field(body, mut at)?
+    if desc_len == 0 || body[at - desc_len] != 3 {
+        return Error(Corrupt)
+    }
+    let limit = list.word_le::[u64](body, at)
+    if limit < 288 || limit > limit_bound {
+        return Error(Corrupt)
+    }
+    at += 8
+    let prefix_end = at
+    let mut budget = 0u64
+    if format36.flag(body, mut at, 1)? == 1 {
+        budget = list.word_le(body, at)
+        if budget == 0 {
+            return Error(Corrupt)
+        }
+        at += 8
+    }
+    let suffix_start = at
+    let flat_len = skip_field(body, mut at)?
+    let flat_start = at - flat_len
+    let flat_end = at
+    if format36.varint(body, mut at)? != 0 || at != list.len(body) {
+        return Error(Corrupt)
+    }
+    if !spawn_args_match(body, prefix_end, suffix_start, spawn_req) {
+        return Error(Mismatch(id))
+    }
+    let residual = if let Some((lo, hi)) = single_chunk_range(end, 2)? {
+        check_helper_end(list.slice(end, lo, hi), id, end[1], budget, joined_answer)?
+    } else {
+        let result_body = format36.join_body(end, 2)?
+        check_helper_end(result_body, id, end[1], budget, joined_answer)?
+    }
     dispatch(mut world, 0, Spawn(id), id, Waiting)?
     if simulator.sim.register(mut world) != id {
         return Error(Mismatch(id))
     }
-    if list.len(flat) >= 7 && list.word_le::[u16](flat, 4) == 1 {
+    if flat_len >= 7 && list.word_le::[u16](body, flat_start + 4) == 1 {
+        let flat = list.slice(body, flat_start, flat_end)
         let _ = simulator.handover.decode(flat, false) ?=> |_| Corrupt
-        dispatch(mut world, id, Handover(flat[6]), int.widen(flat[6]), Ready)?
+        dispatch(
+            mut world,
+            id,
+            Handover(body[flat_start + 6]),
+            int.widen(body[flat_start + 6]),
+            Ready,
+        )?
     }
     dispatch(mut world, id, End(id), id, Done)?
     if !simulator.sim.wake(mut world, 0) {
@@ -217,14 +343,82 @@ fn helper(
     Ok(budget - residual)
 }
 
-fn provider_step(
+fn helper(
     mut world: simulator.sim.World,
-    kinds: Bytes,
+    b: Bytes,
+    index: format36.Index,
+    groups: Option[Map[u32, List[format36.Block]]],
+    limit_bound: u64,
+    id: u64,
+    spawn: format36.Frame,
+    joined: format36.Frame,
+    mut shared_refs: List[Bytes],
+) -> Result[u64, format36.Fault] {
+    let mut ans_at = 1u64
+    let answer_ok = !list.is_empty(spawn.answer)
+        && spawn.answer[0] == 0
+        && match_varint(spawn.answer, mut ans_at, id)
+        && ans_at == list.len(spawn.answer)
+    if id >= 0xffffffff
+        || spawn.task == 0
+        || !answer_ok
+        || list.len(joined.request) != 1
+        || joined.request[0] != 0 {
+        return Error(Mismatch(id))
+    }
+    let stream_id: u32 = int.narrow(id)
+    let child = if list.is_empty(shared_refs) {
+        let frames = match view groups {
+            Some(g) => format36.grouped_frames(b, g, stream_id, mut shared_refs)?,
+            None => format36.history_frames(b, index, stream_id, mut shared_refs)?,
+        }
+        if !list.is_empty(shared_refs) {
+            return Error(Corrupt)
+        }
+        take frames
+    } else {
+        let mut refs: List[Bytes] = []
+        let frames = match view groups {
+            Some(g) => format36.grouped_frames(b, g, stream_id, mut refs)?,
+            None => format36.history_frames(b, index, stream_id, mut refs)?,
+        }
+        if !list.is_empty(refs) {
+            return Error(Corrupt)
+        }
+        take frames
+    }
+    if list.len(child) != 2 || child[0].tag != 0 || child[1].tag != 10 || child[1].gap != 0 {
+        return Error(Corrupt)
+    }
+    let entry = child[0].request
+    if list.word_le::[u32](entry, 0) != 0 || list.word_le::[u64](entry, 4) != id - 1 {
+        return Error(Mismatch(id))
+    }
+    let end = child[1].request
+    if let Some((lo, hi)) = single_chunk_range(entry, 12)? {
+        helper_step(
+            mut world,
+            limit_bound,
+            id,
+            spawn.request,
+            joined.answer,
+            list.slice(entry, lo, hi),
+            end,
+        )
+    } else {
+        let body = format36.join_body(entry, 12)?
+        helper_step(mut world, limit_bound, id, spawn.request, joined.answer, body, end)
+    }
+}
+
+fn validate_provider_step(
+    kinds: u64,
+    kinds_len: u64,
     grants: Bytes,
     choice: format36.Frame,
     issue: format36.Frame,
     done: format36.Frame,
-) -> Result[u8, format36.Fault] {
+) -> Result[(u8, u64), format36.Fault] {
     let mut at = 0u64
     if format36.positive(choice.answer, mut at)? != issue.task || issue.task != done.task {
         return Error(Mismatch(issue.task))
@@ -241,7 +435,7 @@ fn provider_step(
         19 | 20 | 133 | 134 => 1u8,
         _ => return Error(UnsupportedFrame(op)),
     }
-    if object > list.len(kinds) || kinds[object - 1] != kind {
+    if object > kinds_len || kind_at(kinds, object) != kind {
         return Error(Mismatch(object))
     }
     let mut offset = 1u64
@@ -287,7 +481,7 @@ fn provider_step(
             return Error(Mismatch(object))
         }
         if op != 19 {
-            let address = format36.read_field(done.answer, mut offset)?
+            let addr_len = skip_field(done.answer, mut offset)?
             let bound = op != 133
             if ok
                 && bound
@@ -298,17 +492,30 @@ fn provider_step(
                     } else {
                         6
                     },
-                    address,
+                    list.slice(done.answer, offset - addr_len, offset),
                 )? {
                 return Error(Mismatch(object))
             }
-            if (!ok || !bound) && !list.is_empty(address) {
+            if (!ok || !bound) && addr_len != 0 {
                 return Error(Corrupt)
             }
         }
     } else if format36.varint(done.answer, mut offset)? != value {
         return Error(Corrupt)
     }
+    Ok((op, object))
+}
+
+fn provider_step(
+    mut world: simulator.sim.World,
+    kinds: u64,
+    kinds_len: u64,
+    grants: Bytes,
+    choice: format36.Frame,
+    issue: format36.Frame,
+    done: format36.Frame,
+) -> Result[u8, format36.Fault] {
+    let (op, object) = validate_provider_step(kinds, kinds_len, grants, choice, issue, done)?
     let point: simulator.sim.Crossing = match op {
         1 => FsOp(object),
         10 | 11 | 184 | 190 => ClockOp(object),
@@ -329,8 +536,7 @@ pub fn schedule(
     expected: format36.Header,
     launch: Launch,
 ) -> Result[Receipt, format36.Fault] {
-    let profile = simulator.sim.Profile(strategy: Uniform, skew: SkewOff, deferral: 0)
-    drive_schedule(b, expected, launch, simulator.sim.start(launch.seed, profile, true))
+    drive_schedule(b, expected, launch, None)
 }
 
 pub fn replay_schedule(
@@ -347,7 +553,7 @@ pub fn replay_schedule(
         return Error(Mismatch(0))
     }
     let scripted = simulator.sim.replay_traced(take source, launch.build) ?=> |_| Mismatch(0)
-    let replayed = drive_schedule(b, expected, launch, take scripted)?
+    let replayed = drive_schedule(b, expected, launch, Some(take scripted))?
     if replayed != receipt {
         return Error(Mismatch(0))
     }
@@ -358,7 +564,7 @@ fn drive_schedule(
     b: Bytes,
     expected: format36.Header,
     launch: Launch,
-    take initial: simulator.sim.World,
+    take initial: Option[simulator.sim.World],
 ) -> Result[Receipt, format36.Fault] {
     let index = format36.scan(b)?
     if format36.header(index) != expected
@@ -370,50 +576,96 @@ fn drive_schedule(
         return Error(Mismatch(0))
     }
     let mut refs: List[Bytes] = []
-    let groups = format36.block_groups(index)
-    let root = format36.grouped_frames(b, groups, 0, mut refs)?
+    let streams = format36.stream_count(index)
+    let mut groups: Option[Map[u32, List[format36.Block]]] = None
+    let root = if streams > 4 {
+        let g = format36.block_groups(index)
+        let r = format36.grouped_frames(b, g, 0, mut refs)?
+        groups = Some(take g)
+        take r
+    } else {
+        format36.history_frames(b, index, 0, mut refs)?
+    }
     let mut pos = 0u64
-    let kinds = slots(expected, launch, root, mut pos)?
-    let mut world = take initial
+    let (kinds, kinds_len, seen) = slots(expected, launch, root, mut pos)?
+    let has_helper = (seen & 512u16) != 0
+    let mut world = match take initial {
+        Some(w) => w,
+        None => {
+            let profile = simulator.sim.Profile(strategy: Uniform, skew: SkewOff, deferral: 0)
+            simulator.sim.start(launch.seed, profile, true)
+        },
+    }
     let _ = simulator.sim.register(mut world)
-    let mut disk_plan = simulator.sim.plan(launch.seed, Disk)
-    let mut tcp_plan = simulator.sim.plan(launch.seed, Tcp)
+    let mut disk_plan: Option[std.sim.world.Plan] = None
+    let mut tcp_plan: Option[std.sim.world.Plan] = None
     let mut disk: List[u64] = []
     let mut tcp: List[u64] = []
     let mut helpers = 0u64
     let mut spent = 0u64
-    while pos < list.len(root) && root[pos].tag != 10 {
-        if root[pos].tag == 3 && list.contains(kinds, 9) {
-            let spawn = next_tag(root, mut pos, 3)?
-            let joined = next_tag(root, mut pos, 78)?
+    let root_len = list.len(root)
+    while pos < root_len && root[pos].tag != 10 {
+        if root[pos].tag == 3 && has_helper {
+            let spawn_idx = next_tag(root, mut pos, 3)?
+            let joined_idx = next_tag(root, mut pos, 78)?
             helpers += 1
-            let cost = helper(mut world, b, groups, expected.limit, helpers, spawn, joined)?
+            let cost = helper(
+                mut world,
+                b,
+                index,
+                groups,
+                expected.limit,
+                helpers,
+                root[spawn_idx],
+                root[joined_idx],
+                mut refs,
+            )?
             if cost > int.U64_MAX - spent {
                 return Error(Corrupt)
             }
             spent += cost
         } else {
-            let choice = next_tag(root, mut pos, 6)?
-            let issue = next_tag(root, mut pos, 1)?
-            let done = next_tag(root, mut pos, 66)?
-            let op = provider_step(mut world, kinds, expected.grants, choice, issue, done)?
+            let choice_idx = next_tag(root, mut pos, 6)?
+            let issue_idx = next_tag(root, mut pos, 1)?
+            let done_idx = next_tag(root, mut pos, 66)?
+            let op = provider_step(
+                mut world,
+                kinds,
+                kinds_len,
+                expected.grants,
+                root[choice_idx],
+                root[issue_idx],
+                root[done_idx],
+            )?
             if op == 1 {
-                list.push(mut disk, std.sim.world.word(mut disk_plan))
-            }
-            if op == 19 || op == 20 {
-                list.push(mut tcp, std.sim.world.word(mut tcp_plan))
+                let mut plan = match take disk_plan {
+                    Some(p) => p,
+                    None => simulator.sim.plan(launch.seed, Disk),
+                }
+                list.push(mut disk, std.sim.world.word(mut plan))
+                disk_plan = Some(take plan)
+            } else if op == 19 || op == 20 {
+                let mut plan = match take tcp_plan {
+                    Some(p) => p,
+                    None => simulator.sim.plan(launch.seed, Tcp),
+                }
+                list.push(mut tcp, std.sim.world.word(mut plan))
+                tcp_plan = Some(take plan)
             }
         }
     }
-    let end = next_tag(root, mut pos, 10)?
-    if pos != list.len(root)
-        || helpers + 1 != format36.stream_count(index)
+    let end_idx = next_tag(root, mut pos, 10)?
+    let end_req = root[end_idx].request
+    if pos != root_len
+        || helpers + 1 != streams
         || !list.is_empty(refs)
         || format36.blob_count(index) != 0
-        || list.len(end.request) != 8
-        || !list.starts_with(end.request, [0, 0, 4])
-        || !program_status(list.word_le::[u32](end.request, 3))
-        || end.request[7] != 0 {
+        || list.len(end_req) != 8
+        || end_req[0] != 0
+        || end_req[1] != 0
+        || end_req[2] != 4
+        || !program_status(list.word_le::[u32](end_req, 3))
+        || end_req[7] != 0 {
         return Error(Corrupt)
     }
     let evidence = simulator.sim.provider_evidence_digest(world) ?=> |_| Corrupt
@@ -454,39 +706,44 @@ pub fn worker_schedule(
     let mut refs: List[Bytes] = []
     let root = format36.history_frames(b, index, 0, mut refs)?
     let mut pos = 0u64
-    let kinds = slots(expected, launch, root, mut pos)?
-    if !list.contains(kinds, 9) {
+    let (kinds, kinds_len, seen) = slots(expected, launch, root, mut pos)?
+    if (seen & 512u16) == 0 {
         return Error(Mismatch(0))
     }
-    let mut events: List[simulator.sim.WorkerEdge] = []
-    let mut link: Bytes = [0; 16]
+    let blocks = format36.block_view(index)
+    let block_count = list.len(blocks)
+    let mut events: List[simulator.sim.WorkerEdge] = if block_count > kinds_len + 1 {
+        list.with_capacity(block_count - kinds_len - 1)
+    } else {
+        []
+    }
+    let mut link: Inline[u8, 16] = [0; 16]
     let mut chain = 0u64
     let mut pending = 0u64
     let mut handle = 0u64
     let mut operation_id = 0u64
-    let profile = simulator.sim.Profile(strategy: Uniform, skew: SkewOff, deferral: 0)
-    let mut world = simulator.sim.start(launch.seed, profile, true)
-    let _ = simulator.sim.register(mut world)
-    for loc in format36.block_view(index) {
+    for loc in blocks {
         let seq = loc.sequence
         if seq == 0 {
             continue
         }
-        if seq > list.len(kinds) && loc.flags != 2 {
+        if seq > kinds_len && loc.flags != 2 {
             if pending == 0 {
-                let row = next_tag(root, mut pos, 8)?
-                if !list.starts_with(row.request, [0, 6]) {
+                let row_idx = next_tag(root, mut pos, 8)?
+                let req = root[row_idx].request
+                if list.len(req) < 2 || req[0] != 0 || req[1] != 6 {
                     return Error(Mismatch(seq))
                 }
                 let mut at = 2u64
-                let v = format36.read_field(row.request, mut at)?
+                let v_len = skip_field(req, mut at)?
+                let v = list.slice(req, at - v_len, at)
                 if list.word_le::[u64](v, 1) != expected.bound
                     || list.word_le::[u64](v, 9) != seq
                     || list.word_le::[u64](v, 81) != chain {
                     return Error(Mismatch(seq))
                 }
                 let edge = simulator.sim.WorkerEdge(
-                    worker: row.task,
+                    worker: root[row_idx].task,
                     sequence: seq,
                     ordinal: list.word_le(v, 17),
                     previous: list.word_le(v, 25),
@@ -499,21 +756,29 @@ pub fn worker_schedule(
                     observed: list.word_le(v, 73),
                 )
                 if edge.tag == 35 {
-                    pending = row.task
+                    pending = root[row_idx].task
                     handle = edge.object
                     operation_id = edge.argument
                 }
                 list.push(mut events, edge)
             } else {
-                let choice = next_tag(root, mut pos, 6)?
-                let issue = next_tag(root, mut pos, 1)?
-                let done = next_tag(root, mut pos, 66)?
-                let op = provider_step(mut world, kinds, expected.grants, choice, issue, done)?
-                let mut at = 1u64
-                let obj = format36.positive(issue.request, mut at)?
-                if issue.task != pending
+                let choice_idx = next_tag(root, mut pos, 6)?
+                let issue_idx = next_tag(root, mut pos, 1)?
+                let done_idx = next_tag(root, mut pos, 66)?
+                let (
+                    op,
+                    obj,
+                ) = validate_provider_step(
+                    kinds,
+                    kinds_len,
+                    expected.grants,
+                    root[choice_idx],
+                    root[issue_idx],
+                    root[done_idx],
+                )?
+                if root[issue_idx].task != pending
                     || int.widen::[u8, u64](op) != operation_id
-                    || int.widen::[u8, u64](kinds[obj - 1]) + 1 != handle {
+                    || int.widen::[u8, u64](kind_at(kinds, obj)) + 1 != handle {
                     return Error(Mismatch(seq))
                 }
                 let tag = match op {
@@ -543,32 +808,36 @@ pub fn worker_schedule(
                 pending = 0
             }
         }
-        list.set_word_le(mut link, 0, chain)
-        list.set_word_le(mut link, 8, list.word_le::[u64](b, loc.offset + 20 + loc.size))
-        chain = std.check.xxh3(link, 0, 16)
+        inline.set_word_le(mut link, 0, chain)
+        inline.set_word_le(mut link, 8, list.word_le::[u64](b, loc.offset + 20 + loc.size))
+        chain = std.check.xxh3(bytebuf.view_inline(link, 0, 16), 0, 16)
     }
-    let end = next_tag(root, mut pos, 10)?
+    let end_idx = next_tag(root, mut pos, 10)?
+    let end_req = root[end_idx].request
     if pending != 0
         || pos != list.len(root)
-        || list.len(end.request) != 8
-        || !list.starts_with(end.request, [0, 0, 4])
-        || !program_status(list.word_le::[u32](end.request, 3))
-        || end.request[7] != 0 {
+        || list.len(end_req) != 8
+        || end_req[0] != 0
+        || end_req[1] != 0
+        || end_req[2] != 4
+        || !program_status(list.word_le::[u32](end_req, 3))
+        || end_req[7] != 0 {
         return Error(Corrupt)
     }
     Ok(simulator.sim.verify_workers(expected.bound, events) ?=> |_| Corrupt)
 }
 
 fn bound_reply(rules: Bytes, role: u8, address: Bytes) -> Result[bool, format36.Fault] {
-    if list.len(address) != 19 || address[0] > 1 || !list.starts_with(rules, [1]) {
+    if list.len(address) != 19 || address[0] > 1 || list.is_empty(rules) || rules[0] != 1 {
         return Error(Corrupt)
     }
     let hi: u64 = list.word_le(address, 1)
     let lo: u64 = list.word_le(address, 9)
     let port: u16 = list.word_le(address, 17)
+    let addr_family = address[0]
     if port == 0
-        || (address[0] == 0 && (hi != 0 || lo > 0xffffffff))
-        || (address[0] == 1 && ((hi == 0 && lo >> 32 == 0xffff) || hi >> 54 == 0x3fa)) {
+        || (addr_family == 0 && (hi != 0 || lo > 0xffffffff))
+        || (addr_family == 1 && ((hi == 0 && lo >> 32 == 0xffff) || hi >> 54 == 0x3fa)) {
         return Ok(false)
     }
     let mut at = 1u64
@@ -583,26 +852,27 @@ fn bound_reply(rules: Bytes, role: u8, address: Bytes) -> Result[bool, format36.
         }
         let family = format36.octet(rules, mut at)?
         if dir == 4 {
-            let _ = format36.read_field(rules, mut at)?
-            let _ = format36.read_field(rules, mut at)?
+            let _ = skip_field(rules, mut at)?
+            let _ = skip_field(rules, mut at)?
         } else if dir == 0 || dir == 1 || dir == 6 || dir == 7 {
-            let row = format36.fixed(rules, mut at, 21)?
+            let row_start = at
+            skip_fixed(rules, mut at, 21)?
             if dir == role
-                && family == address[0]
-                && port >= list.word_le::[u16](row, 17)
-                && port <= list.word_le::[u16](row, 19) {
+                && family == addr_family
+                && port >= list.word_le::[u16](rules, row_start + 17)
+                && port <= list.word_le::[u16](rules, row_start + 19) {
                 let width = if family == 0 {
                     32u64
                 } else {
                     128u64
                 }
-                let bits: u64 = int.widen(row[16])
+                let bits: u64 = int.widen(rules[row_start + 16])
                 if bits > width {
                     return Error(Corrupt)
                 }
                 let shift = width - bits
-                let h: u64 = list.word_le(row, 0)
-                let l: u64 = list.word_le(row, 8)
+                let h: u64 = list.word_le(rules, row_start)
+                let l: u64 = list.word_le(rules, row_start + 8)
                 if bits == 0
                     || (shift >= 64 && hi >> (shift - 64) == h >> (shift - 64))
                     || (shift < 64 && hi == h && lo >> shift == l >> shift) {
