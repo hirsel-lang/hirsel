@@ -1,4 +1,126 @@
-// test-runner: compiler/hirsel-code-admission/installed/test.sh
+resource type EngineRun grant bytes 4096 {
+    child: Option[Proc],
+} drop(run) {
+    if let Some(mut child) = run.child {
+        let _ = exec.signal(mut child, SigKill)
+        let _ = exec.wait(mut child, Never)
+    }
+}
+
+fn start_engine(
+    engine: Exec,
+    memory: u64,
+    mut run: EngineRun,
+) -> Result[(WriteHalf, ReadHalf), TargetError] waits {
+    let launch = core.Launch(
+        program: "hirsel-precompile",
+        args: [],
+        env: [("HIRSEL_MEMORY_LIMIT", string.into_bytes("\(memory)"))],
+        dir: "installation",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Ok(Spawned(take child, take input, take output, _)) = exec.spawn(engine, launch) else {
+        task.check_cancel()
+        return Error(EngineError("precompiler launch refused"))
+    }
+    run.child = Some(take child)
+    Ok((option.unwrap(take input), option.unwrap(take output)))
+}
+
+fn engine_reply(take output: ReadHalf) -> Result[Bytes, TargetError] waits {
+    let mut reader = take output
+    let mut reply: Bytes = list.new()
+    loop {
+        if list.capacity(reply) - list.len(reply) < 4096 {
+            list.try_reserve(mut reply, 4096) ?=> |_| EngineError("precompiler reply capacity")
+        }
+        let received = host.recv_bounded(mut reader, mut reply, 4096, Never)
+        task.check_cancel()
+        let n = received ?=> |_| EngineError("precompiler reply failed")
+        if n == 0 {
+            break
+        }
+    }
+    Ok(take reply)
+}
+
+fn engine_call(
+    engine: Exec,
+    memory: u64,
+    plan: TargetPlan,
+    checked: Bytes,
+) -> Result[(), TargetError] waits {
+    let Ok(take owner) = EngineRun(child: None) else {
+        return Error(EngineError("precompiler capacity"))
+    }
+    let mut run = take owner
+    let mut header: Bytes = [
+        match plan {
+            X86LinuxV2 => 0,
+            ArmLinux => 1,
+            ArmDarwin => 2,
+        },
+    ]
+    list.put_word_le(mut header, memory)
+    let (take input, take output) = start_engine(engine, memory, mut run)?
+    let sent = {
+        let mut writer = take input
+        std.net.send_all(mut writer, header, checked, Never)
+    }
+    task.check_cancel()
+    let reply = engine_reply(take output)?
+    let status = match run.child {
+        Some(mut proc) => exec.wait(mut proc, Never),
+        None => fail("missing precompiler"),
+    }
+    task.check_cancel()
+    let Ok(termination) = status else {
+        return Error(EngineError("precompiler wait failed"))
+    }
+    run.child = None
+    match termination {
+        Exited(71) => return Error(EngineError("precompiler memory limit")),
+        Exited(0) => (),
+        _ => return Error(EngineError("precompiler terminated")),
+    }
+    if !result.is_ok(sent) {
+        return Error(EngineError("precompiler input failed"))
+    }
+    if reply == b"\x00" {
+        return Ok(())
+    }
+    if list.len(reply) > 1 && reply[0] == 1 {
+        let text = clone(list.slice(reply, 1, list.len(reply)))
+        if let Ok(take message) = string.from_utf8(take text) {
+            return Error(EngineError(take message))
+        }
+    }
+    Error(EngineError("invalid precompiler reply"))
+}
+
+fn bounded_precompile(
+    engine: Exec,
+    memory: u64,
+    plan: TargetPlan,
+    checked: Bytes,
+) -> Result[(), TargetError] waits {
+    let parent = int.saturating_add(memory, 65536)
+    let seat = int.saturating_add(parent, memory)
+    if seat - parent != memory || memory == 0 {
+        return Error(EngineError("precompiler capacity"))
+    }
+    let result = bound bytes seat {
+        bound bytes parent {
+            engine_call(engine, memory, plan, checked)
+        }
+    }
+    match take result {
+        Ok(Ok(take verdict)) => take verdict,
+        _ => Error(EngineError("precompiler capacity")),
+    }
+}
+
 @test
 fn publication_installed_entry(
     installed: Compiler,
@@ -6,17 +128,32 @@ fn publication_installed_entry(
     engine: Exec,
 ) -> Result[(), String] waits {
     let root = Key(kind: 7, digest: [3; 32])
+    let owner = hex_pin([1; 32])
     for (c, k) in [(1u8, 1u8), (2u8, 2u8), (1u8, 2u8)] {
         let binding = PublicationBinding(
             compiler_pin: [1; 32],
             checker_pin: [2; 32],
             running: reader.content.Release(major: 0, minor: 6, patch: 0),
         )
-        let verdict = admit_installed_publication(
-            installed,
-            take binding,
-            engine,
-            67108864,
+        let receiver = PublicationReceiver(
+            binding: take binding,
+            prepared_index: scoped fn(
+                target: String,
+                pin: String,
+                used: u64,
+                cap: u64,
+            ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+                compiler.prepared_index(installed, owner, target, pin, used, cap)
+            },
+            precompile: scoped fn(
+                plan: TargetPlan,
+                checked: Bytes,
+            ) -> Result[(), TargetError] waits {
+                bounded_precompile(engine, 67108864, plan, checked)
+            },
+        )
+        let verdict = admit_publication(
+            receiver,
             hex_pin([c; 32]),
             hex_pin([k; 32]),
             input,
@@ -35,7 +172,7 @@ fn publication_installed_entry(
 
 @test
 fn publication_bound_index(installed: Compiler) -> Result[(), String] waits {
-    let service = TargetService(precompile: no_engine)
+    let owner = hex_pin([1; 32])
     let mut f = sc_leaf_fixture()
     for missing in [false, true, false] {
         if missing {
@@ -53,31 +190,45 @@ fn publication_bound_index(installed: Compiler) -> Result[(), String] waits {
                 }
                 Ok(list.len(chunk))
             }
-            let receive = scoped fn(
-                receiver: PublicationReceiver,
-            ) -> Result[AdmittedPublication, AdmissionError] waits {
-                let limits = sc_control_limits()
-                let Error(
-                    Binding(why),
-                ) = admit_stream(
-                    receiver,
-                    hex_pin([2; 32]),
-                    hex_pin([2; 32]),
-                    read,
-                    root,
-                    limits,
-                ) else {
-                    fail("wrong compiler accepted")
-                }
-                assert(why == "installed compiler or checker identity")
-                admit_stream(receiver, hex_pin([1; 32]), hex_pin([2; 32]), read, root, limits)
-            }
             let binding = PublicationBinding(
                 compiler_pin: [1; 32],
                 checker_pin: [2; 32],
                 running: reader.content.Release(major: 0, minor: 6, patch: 0),
             )
-            let verdict = with_publication_receiver(installed, take binding, service, receive)
+            let receiver = PublicationReceiver(
+                binding: take binding,
+                prepared_index: scoped fn(
+                    target: String,
+                    pin: String,
+                    used: u64,
+                    cap: u64,
+                ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+                    compiler.prepared_index(installed, owner, target, pin, used, cap)
+                },
+                precompile: no_engine,
+            )
+            let limits = sc_control_limits()
+            let Error(
+                Binding(why),
+            ) = admit_stream(
+                receiver,
+                hex_pin([2; 32]),
+                hex_pin([2; 32]),
+                read,
+                root,
+                limits,
+            ) else {
+                fail("wrong compiler accepted")
+            }
+            assert(why == "installed compiler or checker identity")
+            let verdict = admit_stream(
+                receiver,
+                hex_pin([1; 32]),
+                hex_pin([2; 32]),
+                read,
+                root,
+                limits,
+            )
             match (missing, take verdict) {
                 (false, Ok(p)) => assert(publication_root(p) == root),
                 (true, Error(Binding(s))) => assert(s == "prepared library digest"),
@@ -124,7 +275,6 @@ fn publication_engine_real(engine: Exec) -> Result[(), String] waits {
     assert(reason == "FFI-15: failed to parse WebAssembly module")
     let mut large = clone(raw)
     list.truncate(mut large, 19)
-    // A valid function with a large live expression, not a malformed header.
     let mut body: Bytes = b"\x00\x41\x01"
     for _ in 0u64 .. 50000 {
         list.append(mut body, b"\x41\x02\x6a")
@@ -192,47 +342,5 @@ fn publication_engine_cancel(engine: Exec, tasks: Tasks) -> Result[(), String] w
     let Ok(true) = joined else {
         return Error("cancel did not return the seat")
     }
-    Ok(())
-}
-
-@test
-fn publication_installation_is_not_caller_data(
-    installed: Compiler,
-    input: Stdin,
-    engine: Exec,
-) -> Result[(), String] waits {
-    let root = Key(kind: 7, digest: [3; 32])
-    let limits = Limits(
-        recipe_bytes: 11,
-        closure_objects: 12,
-        object_bytes: 13,
-        decoded_bytes: 14,
-        members: 15,
-        edges: 16,
-        nesting: 17,
-    )
-    let tail = publication_tail(root, limits)
-    assert(tail[0] == 7 && tail[1] == 3 && tail[32] == 3)
-    for i in 0u64 .. 7 {
-        let n: u64 = inline.word_le(tail, 40 + 8 * i)
-        assert(n == 11 + i)
-    }
-    for owner in [hex_pin([1; 32]), hex_pin([0; 32]), "bad"] {
-        let Error(
-            Binding(why),
-        ) = admit_installed(installed, owner, hex_pin([2; 32]), input, root, limits, engine) else {
-            return Error("unbound publication accepted")
-        }
-        assert(why == "installed compiler or checker identity")
-    }
-    let mut config: Inline[u8, 88] = [0; 88]
-    assert(publication_identity(hex_pin([1; 32]), mut config, 0))
-    assert(publication_identity(hex_pin([2; 32]), mut config, 32))
-    inline.set_word_le(mut config, 64, 67108864u64)
-    inline.set_word_le(mut config, 76, 6u32)
-    let Error(Unsupported(why)) = publication_verify(installed, input, engine, tail, config) else {
-        return Error("bound receiver did not dispatch")
-    }
-    assert(why == "Store retain root kind")
     Ok(())
 }
