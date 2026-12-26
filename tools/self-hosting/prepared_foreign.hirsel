@@ -171,9 +171,17 @@ pub fn admit_packed_files(
             check.SystemCode(_) => {}
             check.ContainedCode(wasm) => {
                 let raw = contained_module(workspace, wasm)?
-                let (pin, take headers) = guest_headers(m, c, int.narrow(u), wasm)?
+                let (pin, take headers, take bindings) = guest_headers(m, c, int.narrow(u), wasm)?
                 let mut debit = admission.publication.debit(contained_limits(), [0; 32])
-                contained.native.admit(raw, pin, unit.name, wasm.prefix, headers, mut debit)
+                contained.native.admit(
+                    raw,
+                    pin,
+                    unit.name,
+                    wasm.prefix,
+                    headers,
+                    bindings,
+                    mut debit,
+                )
                     ?=> |why| "\(wasm.file): \(why)"
             }
         }
@@ -380,16 +388,153 @@ fn guest_tag(t: u32) -> u8 {
     }
 }
 
+pub fn resolve_guests(
+    m: source.syntax.Module,
+    input: check.MemberInput,
+    mut entry: check.MemberEntry,
+) -> Result[(), String] {
+    for k in 0u64 .. list.len(input.foreign) {
+        let (u, code) = view input.foreign[k]
+        let check.ContainedCode(wasm) = view code else {
+            continue
+        }
+        let Some(raw) = view wasm.data else {
+            return Error("FFI-11: missing captured module \(wasm.file)")
+        }
+        let Some(pin) = pin_of(wasm.sha256) else {
+            return Error("FFI-11: invalid pin")
+        }
+        let mut debit = admission.publication.debit(contained_limits(), [0; 32])
+        let p = admission.publication.pinned_guest(raw, pin, m.units[u].name, mut debit)
+            ?=> |why| admission.publication.publication_error(why)
+        let mut pairs: List[(String, String)] = []
+        for imp in p.module.imports {
+            list.push(mut pairs, (clone(imp.namespace), clone(imp.field)))
+        }
+        entry.foreign[k].callbacks = check.resolve_guest(m, int.narrow(u), wasm, pairs)?
+    }
+    Ok(())
+}
+
+fn host_lane(t: u32) -> Result[u8, String] {
+    if t == types.I32 {
+        return Ok(1)
+    }
+    if t == types.U32 {
+        return Ok(2)
+    }
+    if t == types.I64 {
+        return Ok(3)
+    }
+    if t == types.U64 {
+        return Ok(4)
+    }
+    if t == types.F32 {
+        return Ok(5)
+    }
+    if t == types.F64 {
+        return Ok(6)
+    }
+    Error("expected i32, u32, i64, u64, f32 or f64")
+}
+
+fn guest_bindings(
+    m: source.syntax.Module,
+    c: check.Checked,
+    unit: u32,
+) -> Result[(List[admission.publication.GuestBinding], bool), String] {
+    let mut bindings: List[admission.publication.GuestBinding] = []
+    let mut state = false
+    for row in c.foreign {
+        if row.unit != unit {
+            continue
+        }
+        for (ns, field, target) in row.callbacks {
+            let i: u64 = int.widen(target)
+            let site = "FFI-12: import (\(ns), \(field)) at \(check.def_path(m,i))"
+            let sig = view c.signatures[i]
+            let Some(pos) = check.guest_memory_parameter(m, c.tys, sig) else {
+                return Error("\(site): missing mutable GuestMemory")
+            }
+            state = pos == 1
+            let mut params: Bytes = []
+            for j in pos + 1 .. list.len(sig.params) {
+                if sig.modes[j] != source.syntax.PLAIN {
+                    return Error("\(site): expected scalar by value")
+                }
+                list.push(mut params, host_lane(sig.params[j]) ?=> |why| "\(site): \(why)")
+            }
+            let mut result = sig.result
+            let mut requesting = false
+            if let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(result)] {
+                let types.SumOf(s) = c.tys[int.widen(err)] else {
+                    return Error("\(site): expected foreign.Request")
+                }
+                let def = view m.sums[int.widen(s)]
+                if m.units[int.widen(def.unit)].name != "core.foreign"
+                    || !check.spelled(m, def.name, "Request") {
+                    return Error("\(site): expected foreign.Request")
+                }
+                requesting = true
+                result = ok
+            }
+            let lane = if result == types.UNIT {
+                0u8
+            } else {
+                host_lane(result) ?=> |why| "\(site): \(why)"
+            }
+            check.guest_body(m, c, target) ?=> |why| "\(site): \(why)"
+            list.push(
+                mut bindings,
+                admission.publication.GuestBinding(
+                    namespace: clone(ns),
+                    field: clone(field),
+                    params: take params,
+                    result: lane,
+                    requesting: requesting,
+                ),
+            )
+        }
+    }
+    Ok((take bindings, state))
+}
+
+pub fn check_guests(
+    m: source.syntax.Module,
+    c: check.Checked,
+    input: check.MemberInput,
+) -> Result[(), String] {
+    for (u, code) in input.foreign {
+        let check.ContainedCode(wasm) = view code else {
+            continue
+        }
+        let Some(raw) = view wasm.data else {
+            return Error("FFI-11: missing captured module \(wasm.file)")
+        }
+        let (pin, take headers, take bindings) = guest_headers(m, c, int.narrow(u), wasm)?
+        let mut debit = admission.publication.debit(contained_limits(), [0; 32])
+        contained.native.admit(raw, pin, m.units[u].name, wasm.prefix, headers, bindings, mut debit)
+            ?=> |why| "\(wasm.file): \(why)"
+    }
+    Ok(())
+}
+
 fn guest_header(
     m: source.syntax.Module,
     c: check.Checked,
     i: u64,
     prefix: String,
+    state: bool,
 ) -> Result[contained.native.GuestHeader, String] {
     let sig = view c.signatures[i]
     let name = check.token_text(m, m.functions[i].name)
     let mut args: List[contained.native.GuestArg] = []
-    for k in 1u64 .. list.len(sig.params) {
+    let first = if state {
+        2u64
+    } else {
+        1u64
+    }
+    for k in first .. list.len(sig.params) {
         let t = sig.params[k]
         list.push(
             mut args,
@@ -429,18 +574,22 @@ fn guest_headers(
     c: check.Checked,
     unit: u32,
     wasm: check.ContainedModule,
-) -> Result[(Inline[u8, 32], List[contained.native.GuestHeader]), String] {
+) -> Result[
+    (Inline[u8, 32], List[contained.native.GuestHeader], List[admission.publication.GuestBinding]),
+    String,
+] {
     let Some(pin) = pin_of(wasm.sha256) else {
         return Error("FFI-11: invalid module pin \(wasm.sha256)")
     }
+    let (take bindings, state) = guest_bindings(m, c, unit)?
     let mut headers: List[contained.native.GuestHeader] = []
     for i in 0u64 .. list.len(m.functions) {
         let f = view m.functions[i]
         if f.unit == unit && check.signature_only(f) {
-            list.push(mut headers, guest_header(m, c, i, wasm.prefix)?)
+            list.push(mut headers, guest_header(m, c, i, wasm.prefix, state)?)
         }
     }
-    Ok((pin, take headers))
+    Ok((pin, take headers, take bindings))
 }
 
 // FFI-12: compile the contained module of `unit` for `target` into the image. Returns
@@ -462,7 +611,7 @@ fn place_contained(
             "\(m.units[int.widen(unit)].name): a Wasm module is not supported on \(target) yet",
         ),
     }
-    let (pin, take headers) = guest_headers(m, c, unit, wasm)?
+    let (pin, take headers, take bindings) = guest_headers(m, c, unit, wasm)?
     let mut debit = admission.publication.debit(contained_limits(), [0; 32])
     let placed = contained.native.place(
         machine,
@@ -471,6 +620,7 @@ fn place_contained(
         m.units[int.widen(unit)].name,
         wasm.prefix,
         headers,
+        bindings,
         mut debit,
     )?
     while list.len(image.text) % 16 != 0 {
@@ -857,7 +1007,7 @@ fn foreign_inputs(
                         (u, "contained", clone(wasm.prefix)),
                         (clone(wasm.file), clone(wasm.sha256)),
                         [],
-                        [],
+                        clone(wasm.imports),
                     ),
                     take raw,
                 )

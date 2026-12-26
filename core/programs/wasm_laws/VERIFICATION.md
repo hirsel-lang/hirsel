@@ -121,8 +121,14 @@ manifests.
 
 ### Where the laws run
 
-This package binds `imports`, which the compiler does not read yet, so none of its programs or
-tests can be built. `build.sh` also builds the same sources without the two imports for the
+The 72-byte [mix guest](mix/g.wasm) forwards both arguments of `ex_run` to `env.mix`.
+Its [host](mix/host.hirsel) adds them. The program prints 42 for 19 and 23.
+The [state guest](state.wasm) calls `env.alloc(8)`, saves the returned offset, calls
+`env.put(offset, word)` and returns `env.fetch(offset)`. Its [test](tests.hirsel)
+alternates two caller-owned states on one instance and checks each allocation cursor and
+write count. The allocator is an ordinary bound function using the existing memory.
+
+`build.sh` also builds the same C sources without the two imports for the
 [`contained`](../ffi_laws/VERIFICATION.md) package, which has every function above except `clock`
 and `tgrow`.
 
@@ -131,6 +137,6 @@ and `tgrow`.
 | Tests of `ffi_laws/contained` | FW5, FW6, FW7 without the repeated runs, FW10, FW11, FW12 for `k` from 1 to 9, FW13 to FW17, FW21 to FW27, FW31, FW32. FW17 and FW27 are the package's tests under `--replay`. FW22 uses fixed bounds on each side of the trap charge, with no bisection. |
 | The [`programs`](../../../runtime/hirsel-native-tests/README.md) mode of the native runtime tests | FW28, and FW30 for `RLIMIT_AS`. The [call probe](../../../runtime/hirsel-direct-shells/tests/contained.c) checks a refused grow under `RLIMIT_DATA`. |
 | `hirsel-code-admission` tests, which read this package's `box.wasm` | The wrong pin of FW1, the `memory64` and `externref` refusals of FW2, and a header of another type for FW4. |
-| Waiting for `imports` | The `clock` result of FW3 and FW12 for `k` = 10. |
+| Tests of `wasm_laws` | The `clock` result of FW3 and FW12 for `k` = 10. |
 | The installed `tape-laws` | The refusal of FW17, and a tape made with another module. |
 | No harness | FW8, FW9, FW18 to FW20, FW29, and the refusals of FW1 to FW4 not named above. |

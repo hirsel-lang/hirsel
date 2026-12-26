@@ -1143,7 +1143,7 @@ foreign: Some([
   select the instance lifetime (FFI-13). These declarations, together with the
   import bindings, belong to canonical package content and the recipe.
 
-The current compiler reads rows with `symbols`, `file`, `sha256` and
+The current compiler reads rows with `symbols`, `file`, `sha256`, `imports` and
 `instances: Some(Task)`. Checking or packing the package, or a package that depends
 on it, refuses every other field at the row before any header is checked:
 `foreign.M: Wasm field F is not supported yet`, or
@@ -1773,8 +1773,8 @@ pinned module for its target (FFI-15).
 
 [Contained verification](../../core/programs/wasm_laws/VERIFICATION.md) lists these cases, their expected values
 and where each one runs. The [native laws](../../core/programs/ffi_laws/VERIFICATION.md) run the calls against a
-module without imports. The [Wasm fixture](../../core/programs/wasm_laws/) binds WASI imports, so its own programs
-and tests cannot run until the compiler reads `imports`.
+module without imports. The [Wasm fixture](../../core/programs/wasm_laws/) binds two WASI names to local
+Hirsel functions. The bindings provide no system clock or process authority.
 
 ## Fixed limits and accounting constants
 

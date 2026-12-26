@@ -436,7 +436,8 @@ fn admission(
             || check.bound_cell(m, i)
             || check.bound_handover(m, i)
             || check.bound_kernels(m, i)
-            || check.foreign_unit(m, ir.narrow(i)) {
+            || check.foreign_unit(m, ir.narrow(i))
+            || m.units[i].name == "core.foreign" {
             continue
         }
         let unit: u32 = ir.narrow(i)
@@ -536,7 +537,13 @@ fn build_body(
         && check.bound_kernels(m, int.widen(declared(m, mut l.program, index).unit))
     let native_op = cell_op || declaration && kernels
     let foreign_op = declaration && check.foreign_unit(m, declared(m, mut l.program, index).unit)
-    if declaration && !native_op && !foreign_op && !is_minimum_spawn(m, index, mut l.program) {
+    let memory_op = declaration
+        && m.units[int.widen(declared(m, mut l.program, index).unit)].name == "core.foreign"
+    if declaration
+        && !memory_op
+        && !native_op
+        && !foreign_op
+        && !is_minimum_spawn(m, index, mut l.program) {
         return Error("a staged module is outside the native subset")
     }
     if index < nf
@@ -606,6 +613,19 @@ fn build_body(
         let out = unit(mut l, all, regs, 0)
         l.out = out.id
         next = 1
+    }
+    if memory_op || foreign_op {
+        let source_base = task_base(task_number_of(m, c, mut l.program, index))
+        l.program.source_base = source_base
+        let span = source
+            .lex
+            .span_of(source.syntax.token(m, declared(m, mut l.program, index).name))
+        l.program.source_start = span.start
+        l.program.source_end = span.start + span.len
+        body_start(mut l)
+    }
+    if memory_op {
+        return guest_memory_body(m, c, mut l, index, all, regs, next, fixed)
     }
     if foreign_op {
         return foreign_body(m, c, mut l, index, all, regs, next, fixed)
@@ -1062,20 +1082,31 @@ fn foreign_body(
     }
     let sig = signature_of(c, mut l.program, index)
     let n = list.len(sig.params)
-    let source_base = task_base(task_number_of(m, c, mut l.program, index))
-    l.program.source_base = source_base
-    let span = source.lex.span_of(source.syntax.token(m, declared(m, mut l.program, index).name))
-    l.program.source_start = span.start
-    l.program.source_end = span.start + span.len
-    body_start(mut l)
-    let rows = scratch_words(
-        mut l,
-        if n > 1 {
-            2 * (n - 1)
-        } else {
-            2
-        },
-    )
+    let mut callbacks: List[u32] = []
+    for binding in c.foreign {
+        if binding.unit == m.functions[index].unit {
+            for (_, _, target) in binding.callbacks {
+                ir.push(mut callbacks, target)
+            }
+        }
+    }
+    let stateful = !list.is_empty(callbacks)
+        && check.guest_memory_parameter(m, c.tys, c.signatures[int.widen(callbacks[0])]) == Some(1)
+    let first_operand = if stateful {
+        2u64
+    } else {
+        1u64
+    }
+    let tail: u32 = ir.narrow(2 * (n - first_operand))
+    let rows = scratch_words(mut l, int.widen::[u32, u64](tail) + list.len(callbacks) + 1)
+    if !list.is_empty(callbacks) {
+        let zero = constant(mut l, 0)
+        store_word(mut l, rows, tail, zero)
+        for k in 0u64 .. list.len(callbacks) {
+            let ptr = callback_address(mut l, GUEST_IMPORT, callbacks[k])
+            store_word(mut l, rows, tail + 1 + ir.narrow(k), ptr)
+        }
+    }
     // (buffer, list data, length, width, signed, writable)
     let mut packed: List[(ir.ValueId, ir.ValueId, ir.ValueId, u64, bool, bool)] = ir.empty_list()
     let mut floats: List[(ir.ValueId, ir.ValueId, bool)] = ir.empty_list()
@@ -1088,6 +1119,10 @@ fn foreign_body(
         if by_address(m, c, sig, index, k) {
             let at = unit(mut l, all, regs, next)
             next += 1
+            if stateful && k == 1 {
+                store_word(mut l, rows, tail, at)
+                continue
+            }
             if sig.modes[k] == source.syntax.MUT {
                 ir.push(mut x, read_word(mut l, at, 0))
             } else {
@@ -1104,7 +1139,7 @@ fn foreign_body(
         if k == 0 {
             continue
         }
-        let row: u32 = ir.narrow(2 * (k - 1))
+        let row: u32 = ir.narrow(2 * (k - first_operand))
         if let Some(e) = types.element(c.tys, t) {
             let data = read_word(mut l, x[0], 0)
             let len = read_word(mut l, x[0], 1)
@@ -2643,4 +2678,117 @@ pub fn append_plan(mut p: Probes, addr: PlanAddress, take page: PlanPage) {
         ir.push(mut p.reads.ends, offset + end)
     }
     list.append(mut p.reads.reads, take reads)
+}
+
+const GUEST_IMPORT: u8 = 82
+
+// TaskEntry has removed the context. The kernel lends (state, token, words, out, site).
+fn guest_import_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    g: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let sig = signature_of(c, mut p, int.widen(g))
+    let Some(pos) = check.guest_memory_parameter(m, c.tys, sig) else {
+        return Error("missing guest memory")
+    }
+    let mut l = fresh(c, types.U64, replace(mut p, blank()))
+    let first = block(mut l, 5)
+    l.cur = Some(first)
+    let a = params_of(l, first)
+    let token = scratch_words(mut l, 1)
+    store_word(mut l, token, 0, a[1])
+    let mut args: List[List[ir.ValueId]] = []
+    if pos == 1 {
+        ir.push(mut args, [a[0]])
+    }
+    ir.push(mut args, [token])
+    for k in pos + 1 .. list.len(sig.params) {
+        let mut v = read_word(mut l, a[2], ir.narrow(k - pos - 1))
+        if sig.params[k] == types.I32 {
+            let sign = constant(mut l, 0x80000000)
+            let flipped = wrap(mut l, ir.BitXor, v, sign)
+            v = wrap(mut l, ir.Sub, flipped, sign)
+        }
+        ir.push(mut args, [v])
+    }
+    let reply = call_direct_fn(m, c, mut l, g, take args)?
+    let zero = constant(mut l, 0)
+    if let types.ResultOf(..) = c.tys[int.widen(sig.result)] {
+        let shift = constant(mut l, 32)
+        let code = binary_op(mut l, ir.Shl, types.U64, reply[2], shift)
+        let exit = constant(mut l, 9)
+        let trap = constant(mut l, 10)
+        let packed = wrap(mut l, ir.BitOr, code, exit)
+        let stop = select(mut l, reply[1], trap, packed)
+        let word = select(mut l, reply[0], stop, reply[1])
+        store_word(mut l, a[3], 0, word)
+        let two = constant(mut l, 2)
+        let status = select(mut l, reply[0], two, zero)
+        ret(m, c, mut l, [status])
+    } else {
+        if sig.result != types.UNIT {
+            store_word(mut l, a[3], 0, reply[0])
+        }
+        ret(m, c, mut l, [zero])
+    }
+    assemble(take l, mut p)
+}
+
+fn guest_memory_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    index: u64,
+    all: List[ir.ValueId],
+    regs: u64,
+    first: u64,
+    fixed: u64,
+) -> Result[(), String] {
+    if !l.program.tasks {
+        return Error("guest memory requires a contained call")
+    }
+    let sig = signature_of(c, mut l.program, index)
+    let name = check.token_text(m, m.functions[index].name)
+    let mut args: List[ir.ValueId] = []
+    let mut next = first
+    let mut word = fixed
+    for k in 0u64 .. list.len(sig.params) {
+        let v = if by_address(m, c, sig, index, k) {
+            let at = unit(mut l, all, regs, next)
+            next += 1
+            read_word(mut l, at, 0)
+        } else {
+            let x = unit(mut l, all, regs, word)
+            word += 1
+            x
+        }
+        ir.push(mut args, v)
+    }
+    let mut result: List[ir.ValueId] = []
+    let data = name == "guest_read"
+    let out = if data {
+        let h = one(runtime0(mut l, "list_new", 1, true))
+        ir.push(mut l.scope, Backing(ptr: h, header: true))
+        h
+    } else {
+        scratch_words(mut l, 1)
+    }
+    if sig.result != types.UNIT {
+        let zero = constant(mut l, 0)
+        store_word(mut l, out, 0, zero)
+        ir.push(mut args, out)
+    }
+    ir.push(mut args, task_site(mut l))
+    let _ = runtime(mut l, ir.cat2("task_", name), take args, 0, true)
+    if data {
+        let _ = pop_hold(m, c, mut l)
+        ir.push(mut result, out)
+    } else if sig.result != types.UNIT {
+        ir.push(mut result, read_word(mut l, out, 0))
+    }
+    ret(m, c, mut l, result)
+    close_to(m, c, mut l, 0)
+    Ok(())
 }

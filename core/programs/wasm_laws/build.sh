@@ -1,8 +1,8 @@
 #!/bin/sh
 # Rebuilds ../ffi_laws/contained/box.wasm from box.c and box_traps.s, without
 # their imports, byte for byte (FFI-10) and repins it in that hirsel.hdata. Then
-# does the same for box.wasm here, with the imports. That second build stops while
-# the compiler refuses `imports` rows. CLANG, WASM_LD and LLVM_OBJCOPY name LLVM 21
+# does the same for box.wasm here, with the imports.
+# CLANG, WASM_LD and LLVM_OBJCOPY name LLVM 21
 # tools with the WebAssembly target.
 set -eu
 cd "$(dirname "$0")"
