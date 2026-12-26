@@ -32,7 +32,7 @@ Positions use the negotiated encoding and start at 0. Supply the document versio
 to reject a request sent for an older revision.
 
 ```json
-{"textDocument":{"uri":"file:///workspace/main.hirsel","version":7},"position":{"line":3,"character":4}}
+{"textDocument":{"uri":"file:///project/main.hirsel","version":7},"position":{"line":3,"character":4}}
 ```
 
 The LSP result and the CLI JSON `result` have the same fields. Read `text` for

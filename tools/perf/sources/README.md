@@ -4,18 +4,19 @@
 Run it alongside the coarse collectors. Rendering needs neither this command
 nor a network connection.
 
-Build from the Hirsel checkout with the shared kit. The two read-only
-inputs default to `/workspace/code/hirsellang` and
-`/workspace/code/hirsel-benchmarks/bench`. For other locations pass
-`--rebind-dir tree=ABS_PATH` and `--rebind-dir bench=ABS_PATH` at build time.
+Build from the Hirsel checkout with the shared kit. Set `BENCH` to the
+absolute path of the `bench` directory in the hirsel-benchmarks checkout
+and `SNAPSHOTS` to the snapshots directory. The build binds the read-only
+`tree` and `bench` inputs so they stay fixed when you change directories.
 If the CLI asks for approval, review the printed paths and GitHub grants
 and use its exact build command. Run the executable in the snapshots directory.
 
 ```bash
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
 bin="$HOME/.cache/hirsel-scratch/perf-sources"
-"$HIRSEL_CACHE_DIR/self-host/hirsel" build tools/perf/sources --release --locked -o "$bin"
-cd /workspace/notes/hirsel-perf-snapshots
+"$HIRSEL_CACHE_DIR/self-host/hirsel" build tools/perf/sources --release --locked -o "$bin" \
+    --rebind-dir tree="$PWD" --rebind-dir bench="${BENCH:?}"
+cd "${SNAPSHOTS:?}" || exit 1
 cache=source-evidence
 mkdir -p "$cache"
 "$bin" "$cache" --update

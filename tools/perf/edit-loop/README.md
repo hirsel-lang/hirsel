@@ -4,12 +4,12 @@ Measure a release build and the resulting program through exit on Linux. Each co
 
 ## Run
 
-Stage three uncompressed Git archives in a scratch directory on the benchmark host. From the machine holding the source checkouts, with `BOX` set to the selected host and `RUN` to an existing absolute scratch directory there, run the following in Bash.
+Stage three uncompressed Git archives in a scratch directory on the benchmark host. Set `CHECKOUTS` to the local directory containing the three repositories, `BOX` to the selected host and `RUN` to an existing absolute scratch directory there. Run the following in Bash.
 
 ```bash
 set -eo pipefail
 for repo in hirsel-hjq hirsel-codebase ramshoot; do
-    src="/workspace/code/$repo"
+    src="${CHECKOUTS:?}/$repo"
     sha=$(git -C "$src" rev-parse HEAD)
     printf '%s %s\n' "$repo" "$sha"
     git -C "$src" archive --format=tar "$sha" | ssh "$BOX" "tee '$RUN/$repo.tar' >/dev/null"
