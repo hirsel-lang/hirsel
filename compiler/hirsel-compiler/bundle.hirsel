@@ -313,18 +313,14 @@ fn quoted(mut out: String, s: String) {
 }
 
 fn hex_byte(mut out: String, x: u8) {
-    let digits = "0123456789abcdef"
-    let hi: u64 = int.widen(x >> 4)
-    let lo: u64 = int.widen(x & 15)
-    ir.put_text(mut out, ir.slice_text(digits, hi, hi + 1))
-    ir.put_text(mut out, ir.slice_text(digits, lo, lo + 1))
+    let (hi, lo) = std.hex.encode_byte(x, false)
+    string.push_char(mut out, option.unwrap(char.from_u32(int.widen(hi))))
+    string.push_char(mut out, option.unwrap(char.from_u32(int.widen(lo))))
 }
 
 fn hex(mut out: String, code: List[u8], lo: u64, hi: u64) {
     ir.put_text(mut out, "\"")
-    for i in lo .. hi {
-        hex_byte(mut out, code[i])
-    }
+    std.hex.encode_to(mut out, ir.slice_list(code, lo, hi))
     ir.put_text(mut out, "\"")
 }
 
@@ -358,27 +354,25 @@ fn strings(mut out: String, xs: List[String]) {
 }
 
 fn reg_name(r: u8) -> String {
-    let names: List[
-        String,
-    ] = [
-        "rax",
-        "rcx",
-        "rdx",
-        "rbx",
-        "rsp",
-        "rbp",
-        "rsi",
-        "rdi",
-        "r8",
-        "r9",
-        "r10",
-        "r11",
-        "r12",
-        "r13",
-        "r14",
-        "r15",
-    ]
-    string.from(names[int.widen(r)])
+    match r {
+        0 => "rax",
+        1 => "rcx",
+        2 => "rdx",
+        3 => "rbx",
+        4 => "rsp",
+        5 => "rbp",
+        6 => "rsi",
+        7 => "rdi",
+        8 => "r8",
+        9 => "r9",
+        10 => "r10",
+        11 => "r11",
+        12 => "r12",
+        13 => "r13",
+        14 => "r14",
+        15 => "r15",
+        _ => fail("invalid register"),
+    }
 }
 
 fn loc_text(l: machine.Loc) -> String {
@@ -426,44 +420,29 @@ fn add_loc(mut xs: List[machine.Loc], l: machine.Loc) {
 // The names set in row `base` of `rows`, ascending.
 fn row_names(live: liveness.Live, rows: List[u64], base: u64) -> List[u64] {
     let mut out: List[u64] = ir.empty_list()
-    for n in 0u64 .. live.names {
-        if liveness.has(rows, base, n) {
-            ir.push(mut out, n)
+    for w in 0u64 .. live.words {
+        let mut bits = rows[base + w]
+        while bits != 0 {
+            ir.push(mut out, w * 64 + int.widen(int.trailing_zeros(bits)))
+            bits = bits & (bits - 1)
         }
     }
     out
 }
 
-// The names live when block `t` leaves through its terminator: what its terminator uses
-// and what its successors need beyond the parameters their edges bind.
-fn live_out(c: Compiled, t: u64) -> List[u64] {
-    let b = view c.body
-    let mut uses: List[u64] = ir.empty_list()
-    ir.terminator_uses(b, t, mut uses)
-    let mut succ: List[u64] = ir.empty_list()
-    ir.successors(b, t, mut succ)
-    let mut out: List[u64] = ir.empty_list()
-    for n in 0u64 .. c.live.names {
-        let mut live = has(uses, n)
-        for j in 0u64 .. list.len(succ) {
-            let s = succ[j]
-            if liveness.has(c.live.entry, s * c.live.words, n) {
-                let mut param = false
-                for p in 0u64 .. int.widen(b.blocks[s].params.len) {
-                    if ir.value_name(ir.param(b, s, p)) == n {
-                        param = true
-                    }
-                }
-                if !param {
-                    live = true
-                }
-            }
-        }
-        if live {
-            ir.push(mut out, n)
+fn live_out(c: Compiled, t: u64, succ: List[u64], incoming: List[u64], mut leaving: List[u64]) {
+    let words = c.live.words
+    list.fill_slice(mut leaving, 0, words, 0)
+    for s in succ {
+        for w in 0u64 .. words {
+            leaving[w] = leaving[w] | incoming[s * words + w]
         }
     }
-    out
+    let mut uses: List[u64] = []
+    ir.terminator_uses(c.body, t, mut uses)
+    for n in uses {
+        leaving[n / 64] = leaving[n / 64] | (1u64 << (n % 64))
+    }
 }
 
 // The locations machine block `mb`'s operations write.
@@ -515,31 +494,68 @@ fn locs(mut out: String, xs: List[machine.Loc]) {
     ir.put_text(mut out, "]")
 }
 
-// How many failure transfers enter block `t`: instruction failure edges and raises
-// that name it as their cleanup.
-fn failure_entries(b: ir.Body, t: u64) -> u64 {
-    let mut n = 0u64
-    for k in 0u64 .. list.len(b.insts) {
-        match ir.fail_of(b, b.insts[k]) {
-            Some(f) => {
-                if int.widen::[u32, u64](f.id) == t {
-                    n += 1
-                }
-            }
-            None => {}
+type BlockIndex {
+    failures: List[u64],
+    incoming: List[u64],
+    edges: List[Option[u64]],
+    calls: List[Option[u64]]
+}
+
+fn block_index(c: Compiled, refs: u64) -> BlockIndex {
+    let b = view c.body
+    let mut failures: List[u64] = []
+    ir.fill(mut failures, list.len(b.blocks), 0)
+    for inst in b.insts {
+        if let Some(f) = ir.fail_of(b, inst) {
+            failures[int.widen(f.id)] += 1
         }
     }
-    for s in 0u64 .. list.len(b.blocks) {
-        match b.blocks[s].term {
-            ir.Raise(cleanup: Some(f), ..) => {
-                if int.widen::[u32, u64](f.id) == t {
-                    n += 1
-                }
-            }
-            _ => {}
+    let mut incoming = clone(c.live.entry)
+    for t in 0u64 .. list.len(b.blocks) {
+        if let ir.Raise(cleanup: Some(f), ..) = b.blocks[t].term {
+            failures[int.widen(f.id)] += 1
+        }
+        for p in 0u64 .. int.widen(b.blocks[t].params.len) {
+            let n = ir.value_name(ir.param(b, t, p))
+            let w = t * c.live.words + n / 64
+            incoming[w] = incoming[w] & ~(1u64 << (n % 64))
         }
     }
-    n
+    let mut edges: List[Option[u64]] = []
+    ir.fill(mut edges, list.len(b.edges), None)
+    let mut calls: List[Option[u64]] = list.with_capacity(refs)
+    for i in 0u64 .. list.len(c.plan.blocks) {
+        let block = view c.plan.blocks[i]
+        if let machine.Edge(edge: e) = block.kind && edges[e] == None {
+            edges[e] = Some(i)
+        }
+        if list.len(calls) == refs {
+            continue
+        }
+        for op in block.ops {
+            match op {
+                machine.Call(..) | machine.TaskEntry(_) => {
+                    ir.push(
+                        mut calls,
+                        match block.kind {
+                            machine.Body(block: t) => Some(t),
+                            _ => None,
+                        },
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+    if list.len(calls) < refs {
+        ir.fill(mut calls, refs - list.len(calls), None)
+    }
+    BlockIndex(
+        failures: take failures,
+        incoming: take incoming,
+        edges: take edges,
+        calls: take calls,
+    )
 }
 
 // Whether machine block `mb` leaves the stored failure status as it found it, apart
@@ -560,11 +576,13 @@ fn keeps_status(c: Compiled, mb: u64) -> bool {
     true
 }
 
-fn block_json(mut out: String, c: Compiled, t: u64) {
+fn block_json(mut out: String, c: Compiled, t: u64, index: BlockIndex, mut leaving: List[u64]) {
     let b = view c.body
     let mb = c.plan.body[t]
     let entry = row_names(c.live, c.live.entry, t * c.live.words)
-    let leaving = live_out(c, t)
+    let mut succ: List[u64] = []
+    ir.successors(b, t, mut succ)
+    live_out(c, t, succ, index.incoming, mut leaving)
     let mut defs: List[u64] = ir.empty_list()
     let mut across: List[u64] = ir.empty_list()
     let mut uses: List[u64] = ir.empty_list()
@@ -576,7 +594,7 @@ fn block_json(mut out: String, c: Compiled, t: u64) {
         ir.clear(mut made)
         ir.operands(b, b.insts[k], mut uses, mut made)
         for d in 0u64 .. list.len(made) {
-            if has(leaving, made[d]) && !has(defs, made[d]) {
+            if liveness.has(leaving, 0, made[d]) && !has(defs, made[d]) {
                 ir.push(mut defs, made[d])
             }
         }
@@ -596,8 +614,6 @@ fn block_json(mut out: String, c: Compiled, t: u64) {
             _ => {}
         }
     }
-    let mut succ: List[u64] = ir.empty_list()
-    ir.successors(b, t, mut succ)
     let mut succ_ids: List[String] = ir.empty_list()
     for j in 0u64 .. list.len(succ) {
         let id = ir.numbered("b", succ[j], "")
@@ -605,6 +621,7 @@ fn block_json(mut out: String, c: Compiled, t: u64) {
         for i in 0u64 .. list.len(succ_ids) {
             if succ_ids[i] == id {
                 seen = true
+                break
             }
         }
         if !seen {
@@ -628,7 +645,7 @@ fn block_json(mut out: String, c: Compiled, t: u64) {
         key(mut out, "live_across_call")
         strings(mut out, names_text(b, across))
     }
-    if failure_entries(b, t) > 1 {
+    if index.failures[t] > 1 {
         ir.put_text(mut out, ",")
         key(mut out, "role")
         quoted(mut out, "joined_cleanup")
@@ -649,16 +666,6 @@ fn block_json(mut out: String, c: Compiled, t: u64) {
     ir.put_text(mut out, "}")
 }
 
-// The machine block holding edge `e`'s moves.
-fn edge_block(p: machine.Plan, e: u64) -> Option[u64] {
-    for i in 0u64 .. list.len(p.blocks) {
-        if p.blocks[i].kind == machine.Edge(edge: e) {
-            return Some(i)
-        }
-    }
-    None
-}
-
 fn move_json(mut out: String, i: u64, dst: machine.Loc, src: machine.Loc) {
     comma(mut out, i)
     ir.put_text(mut out, "{")
@@ -672,7 +679,15 @@ fn move_json(mut out: String, i: u64, dst: machine.Loc, src: machine.Loc) {
 
 // Edge `e` leaving block `t`: the values its arguments bind, the moves those bindings
 // ask for at once, and the moves the plan performs, in order.
-fn edge_json(mut out: String, count: u64, c: Compiled, t: u64, e: u64, kind: String) {
+fn edge_json(
+    mut out: String,
+    count: u64,
+    c: Compiled,
+    t: u64,
+    e: u64,
+    kind: String,
+    index: BlockIndex,
+) {
     let b = view c.body
     let edge = b.edges[e]
     let to: u64 = int.widen(edge.target.id)
@@ -716,7 +731,7 @@ fn edge_json(mut out: String, count: u64, c: Compiled, t: u64, e: u64, kind: Str
     ir.put_text(mut out, "],")
     key(mut out, "edge_ops")
     ir.put_text(mut out, "[")
-    match edge_block(c.plan, e) {
+    match index.edges[e] {
         Some(mb) => {
             let ops = view c.plan.blocks[mb].ops
             let mut n = 0u64
@@ -756,28 +771,25 @@ fn cleanup_json(mut out: String, count: u64, t: u64, to: u64) {
     ir.put_text(mut out, "[]}")
 }
 
-// The bytes of the instruction starting at `at`.
-fn insn_end(m: member.Member, at: u64) -> u64 {
+fn pin(mut out: String, count: u64, m: member.Member, at: u64, mut cursor: u64) {
     let insns = view m.exec.insns
-    for i in 0u64 .. list.len(insns) {
-        if insns[i] == at {
-            if i + 1 < list.len(insns) {
-                return insns[i + 1]
-            }
-            return list.len(m.bytes)
-        }
+    while cursor < list.len(insns) && insns[cursor] < at {
+        cursor += 1
     }
-    at
-}
-
-fn pin(mut out: String, count: u64, m: member.Member, at: u64) {
+    let end = if cursor == list.len(insns) || insns[cursor] != at {
+        at
+    } else if cursor + 1 < list.len(insns) {
+        insns[cursor + 1]
+    } else {
+        list.len(m.bytes)
+    }
     comma(mut out, count)
     ir.put_text(mut out, "{")
     key(mut out, "offset")
     ir.put_text(mut out, ir.int_text(at))
     ir.put_text(mut out, ",")
     key(mut out, "bytes_hex")
-    hex(mut out, m.bytes, at, insn_end(m, at))
+    hex(mut out, m.bytes, at, end)
     ir.put_text(mut out, "}")
 }
 
@@ -789,29 +801,6 @@ fn target_json(mut out: String, units: List[Unit], l: layout.Link, i: u64, r: u6
     ir.put_text(mut out, ",")
     key(mut out, "target_symbol")
     quoted(mut out, units[p].symbol)
-}
-
-// The body block holding the plan's `r`th call, which is the member's `r`th reference.
-fn call_block(p: machine.Plan, r: u64) -> Option[u64] {
-    let mut n = 0u64
-    for i in 0u64 .. list.len(p.blocks) {
-        let ops = view p.blocks[i].ops
-        for j in 0u64 .. list.len(ops) {
-            match ops[j] {
-                machine.Call(..) | machine.TaskEntry(_) => {
-                    if n == r {
-                        return match p.blocks[i].kind {
-                            machine.Body(block: t) => Some(t),
-                            _ => None,
-                        }
-                    }
-                    n += 1
-                }
-                _ => {}
-            }
-        }
-    }
-    None
 }
 
 fn signed(x: i64) -> String {
@@ -828,12 +817,11 @@ fn member_json(
     mut out: String,
     req: Request,
     units: List[Unit],
-    built: List[Compiled],
+    c: Compiled,
     l: layout.Link,
     i: u64,
 ) {
     let u = view units[i]
-    let c = view built[i]
     let m = view l.members[i]
     let b = view c.body
     // Layout has checked that every member has its code section.
@@ -920,6 +908,7 @@ fn member_json(
     key(mut out, "pinned_disasm")
     ir.put_text(mut out, "[")
     let mut pins = 0u64
+    let mut cursor = 0u64
     let entry_ops = view c.plan.blocks[0].ops
     let opens = list.len(entry_ops) > 0
         && match entry_ops[0] {
@@ -928,21 +917,24 @@ fn member_json(
         }
     if opens && list.len(m.exec.insns) >= 3 {
         for k in 0u64 .. 3 {
-            pin(mut out, pins, m, m.exec.insns[k])
+            pin(mut out, pins, m, m.exec.insns[k], mut cursor)
             pins += 1
         }
     }
+    cursor = 0
     for k in 0u64 .. list.len(m.exec.calls) {
-        pin(mut out, pins, m, m.exec.calls[k])
+        pin(mut out, pins, m, m.exec.calls[k], mut cursor)
         pins += 1
     }
+    cursor = 0
     for k in 0u64 .. list.len(m.exec.returns) {
-        pin(mut out, pins, m, m.exec.returns[k])
+        pin(mut out, pins, m, m.exec.returns[k], mut cursor)
         pins += 1
     }
     ir.put_text(mut out, "],")
     key(mut out, "relocations")
     ir.put_text(mut out, "[")
+    let index = block_index(c, list.len(m.refs))
     for r in 0u64 .. list.len(m.refs) {
         let x = m.refs[r]
         comma(mut out, r)
@@ -997,13 +989,10 @@ fn member_json(
             },
         )
         target_json(mut out, units, l, i, r)
-        match call_block(c.plan, r) {
-            Some(t) => {
-                ir.put_text(mut out, ",")
-                key(mut out, "call_block")
-                quoted(mut out, ir.numbered("b", t, ""))
-            }
-            None => {}
+        if let Some(t) = index.calls[r] {
+            ir.put_text(mut out, ",")
+            key(mut out, "call_block")
+            quoted(mut out, ir.numbered("b", t, ""))
         }
         // Layout patches every reference in place, so no call goes through a veneer.
         ir.put_text(mut out, ",")
@@ -1013,9 +1002,11 @@ fn member_json(
     ir.put_text(mut out, "],")
     key(mut out, "blocks")
     ir.put_text(mut out, "[")
+    let mut leaving: List[u64] = []
+    ir.fill(mut leaving, c.live.words, 0)
     for t in 0u64 .. list.len(b.blocks) {
         comma(mut out, t)
-        block_json(mut out, c, t)
+        block_json(mut out, c, t, index, mut leaving)
     }
     ir.put_text(mut out, "],")
     key(mut out, "edges")
@@ -1024,13 +1015,13 @@ fn member_json(
     for t in 0u64 .. list.len(b.blocks) {
         match b.blocks[t].term {
             ir.Jump(e) => {
-                edge_json(mut out, edges, c, t, int.widen(e.id), "jump")
+                edge_json(mut out, edges, c, t, int.widen(e.id), "jump", index)
                 edges += 1
             }
             ir.Branch(yes: y, no: n, ..) => {
-                edge_json(mut out, edges, c, t, int.widen(y.id), "branch")
+                edge_json(mut out, edges, c, t, int.widen(y.id), "branch", index)
                 edges += 1
-                edge_json(mut out, edges, c, t, int.widen(n.id), "branch")
+                edge_json(mut out, edges, c, t, int.widen(n.id), "branch", index)
                 edges += 1
             }
             ir.Raise(cleanup: Some(f), ..) => {
@@ -1160,15 +1151,13 @@ fn compile_json(
     ir.put_text(mut out, "}")
 }
 
-fn with_revision(take c: Compiled, revision: u64) -> Compiled {
-    let mut out = take c
-    if out.member.header.revision != revision {
-        out.member.header.revision = revision
-        for d in 0u64 .. list.len(out.member.defs) {
-            out.member.defs[d].revision = revision
+fn set_revision(mut m: member.Member, revision: u64) {
+    if m.header.revision != revision {
+        m.header.revision = revision
+        for d in 0u64 .. list.len(m.defs) {
+            m.defs[d].revision = revision
         }
     }
-    out
 }
 
 fn has_duplicate_ids(units: List[Unit]) -> bool {
@@ -1194,52 +1183,50 @@ fn same_unit_set(s: Session, units: List[Unit]) -> bool {
     true
 }
 
-fn commit_units(mut s: Session, units: List[Unit], built: List[Compiled], causes: List[UnitCause]) {
+fn cached(u: Unit, take c: Compiled) -> CachedUnit {
+    CachedUnit(id: ir.dup(u.id), function: u.function, text: ir.dup(u.text), compiled: take c)
+}
+
+fn commit_units(mut s: Session, units: List[Unit], mut built: List[Option[Compiled]]) {
     let n = list.len(units)
     if same_unit_set(s, units) {
         for i in 0u64 .. n {
-            let Some(slot) = ir.map_get(s.index, units[i].id) else {
-                continue
-            }
-            if causes[i] != Unchanged {
-                s.units[
-                    slot
-                ] = CachedUnit(
-                    id: ir.dup(units[i].id),
-                    function: units[i].function,
-                    text: ir.dup(units[i].text),
-                    compiled: clone(built[i]),
-                )
-            } else if s.units[slot].compiled.member.header.revision != units[i].revision {
-                s.units[slot].compiled.member.header.revision = units[i].revision
-                for d in 0u64 .. list.len(s.units[slot].compiled.member.defs) {
-                    s.units[slot].compiled.member.defs[d].revision = units[i].revision
-                }
+            let slot = option.unwrap(ir.map_get(s.index, units[i].id))
+            if let Some(take c) = replace(mut built[i], None) {
+                s.units[slot] = cached(units[i], take c)
+            } else {
+                set_revision(mut s.units[slot].compiled.member, units[i].revision)
             }
         }
         return
     }
     let mut next_index: Map[String, u64] = map.new()
-    let mut live = 0u64
     for i in 0u64 .. n {
-        if ir.map_get(next_index, units[i].id) != None {
+        if !ir.map_contains(next_index, units[i].id) {
+            ir.map_insert(mut next_index, ir.dup(units[i].id), i)
+        }
+    }
+    while let Some(take old) = ir.pop(mut s.units) {
+        if let Some(i) = ir.map_get(next_index, old.id) && option.is_none(built[i]) {
+            let CachedUnit(compiled: take c, ..) = take old
+            built[i] = Some(take c)
+        }
+    }
+    for i in 0u64 .. n {
+        if ir.map_get(next_index, units[i].id) != Some(i) {
             continue
         }
-        let entry = CachedUnit(
-            id: ir.dup(units[i].id),
-            function: units[i].function,
-            text: ir.dup(units[i].text),
-            compiled: clone(built[i]),
-        )
-        if live < list.len(s.units) {
-            s.units[live] = take entry
-        } else {
-            ir.push(mut s.units, take entry)
+        let Some(take c) = replace(mut built[i], None) else {
+            fail("missing compiled unit")
         }
-        ir.map_insert(mut next_index, ir.dup(units[i].id), live)
-        live += 1
+        let mut entry = cached(units[i], take c)
+        set_revision(mut entry.compiled.member, units[i].revision)
+        let slot = list.len(s.units)
+        if slot != i {
+            ir.map_insert(mut next_index, ir.dup(units[i].id), slot)
+        }
+        ir.push(mut s.units, take entry)
     }
-    ir.truncate(mut s.units, live)
     s.index = take next_index
 }
 
@@ -1249,14 +1236,15 @@ pub fn export_session(mut s: Session, text: String) -> Result[String, String] {
     let mut out = ir.empty_text()
     for v in 0u64 .. list.len(req.revisions) {
         let rev = view req.revisions[v]
-        let mut built: List[Compiled] = ir.empty_list()
+        let mut built: List[Option[Compiled]] = list.with_capacity(list.len(rev.units))
         let mut members: List[member.Member] = ir.empty_list()
         let mut causes: List[UnitCause] = ir.empty_list()
         let mut compiled_count = 0u64
         let mut reused_count = 0u64
         for i in 0u64 .. list.len(rev.units) {
             let u = view rev.units[i]
-            let cause = match ir.map_get(s.index, u.id) {
+            let previous = ir.map_get(s.index, u.id)
+            let cause = match previous {
                 None => NewUnit,
                 Some(slot) => {
                     let prev_u = view s.units[slot]
@@ -1269,17 +1257,20 @@ pub fn export_session(mut s: Session, text: String) -> Result[String, String] {
                     }
                 }
             }
-            let c = if cause == Unchanged {
-                let slot = option.unwrap(ir.map_get(s.index, u.id))
+            if cause == Unchanged {
+                let slot = option.unwrap(previous)
                 reused_count += 1
-                with_revision(clone(s.units[slot].compiled), u.revision)
+                let mut m = clone(s.units[slot].compiled.member)
+                set_revision(mut m, u.revision)
+                ir.push(mut members, take m)
+                ir.push(mut built, None)
             } else {
                 compiled_count += 1
-                compile(u)?
+                let c = compile(u)?
+                ir.push(mut members, clone(c.member))
+                ir.push(mut built, Some(take c))
             }
             ir.push(mut causes, cause)
-            ir.push(mut members, clone(c.member))
-            ir.push(mut built, take c)
         }
         if let Error((i, f)) = direct_check.references(members, 0) {
             let label = if i < list.len(rev.units) {
@@ -1305,8 +1296,6 @@ pub fn export_session(mut s: Session, text: String) -> Result[String, String] {
                 f,
             )),
         }
-        commit_units(mut s, rev.units, built, causes)
-        let ret = retained(s)
         ir.put_text(mut out, "{")
         key(mut out, "schema")
         quoted(mut out, req.schema)
@@ -1324,8 +1313,16 @@ pub fn export_session(mut s: Session, text: String) -> Result[String, String] {
         ir.put_text(mut out, "[")
         for i in 0u64 .. list.len(linked.members) {
             comma(mut out, i)
-            member_json(mut out, req, rev.units, built, linked, i)
+            match view built[i] {
+                Some(c) => member_json(mut out, req, rev.units, c, linked, i),
+                None => {
+                    let slot = option.unwrap(ir.map_get(s.index, rev.units[i].id))
+                    member_json(mut out, req, rev.units, s.units[slot].compiled, linked, i)
+                }
+            }
         }
+        commit_units(mut s, rev.units, mut built)
+        let ret = retained(s)
         ir.put_text(mut out, "],")
         key(mut out, "compile")
         compile_json(mut out, rev.units, compiled_count, reused_count, causes, ret)
