@@ -2,138 +2,118 @@
 // Bytes in a batch belong to consecutive (session, length) rows.
 const FRONT_CONTROL_HANDLE: u64 = 18446744073709551615u64
 
-// A Front in another Unit of this process exchanges the same length-prefixed frames
-// on one connection per direction (CONC-17). Each end holds the inbox it made.
-type FrontLink: send =
-    Connected(Socket)
-    | LocalLink(Inbox[Bytes], core.Client[Bytes])
-    | BatchedLocalLink(Inbox[Bytes], core.Client[Bytes])
+// A socket link carries each message as a length-prefixed encoding. A Front in another Unit
+// of this process exchanges the messages themselves, on one connection per direction
+// (CONC-17). Each end holds the inbox it made: a Place's end reads FrontIn and writes
+// FrontOut, and the Front's end the reverse.
+type FrontLink[
+    I: codec + cross,
+    O: codec + cross,
+]: send = Connected(Socket) | LocalLink(Inbox[I], core.Client[O])
 
-type BatchedMailBuf: send {
-    buf: Bytes,
-    pos: u64,
-}
+type FrontInput[T: codec + cross]: send = Stream(ReadHalf) | Mail(Inbox[T])
 
-type FrontInput: send =
-    Stream(ReadHalf)
-    | Mail(Inbox[Bytes])
-    | BatchedMail(Inbox[Bytes], BatchedMailBuf)
+type FrontOutput[T: codec + cross]: send = Stream(WriteHalf) | Mail(core.Client[T])
 
-type FrontOutput: send =
-    Stream(WriteHalf)
-    | Mail(core.Client[Bytes])
-    | BatchedMailOut(core.Client[Bytes])
+type PlaceFrontLink = FrontLink[FrontIn, FrontOut]
 
-// One frame with its length prefix, at the 8-byte granule a crossing list is charged at.
+type EdgeFrontLink = FrontLink[FrontOut, FrontIn]
+
+// A message's lists cross at no more than its encoding, apart from the row of an Open.
 fn front_link_room(frame: u64) -> u64 noalloc {
-    int.saturating_add(frame, 16u64)
+    int.saturating_add(frame, 16u64 + bytes[FrontOpenHead])
 }
 
 // Small reports from the Front's handoff window share one maximum frame's byte room.
-// Each accepted report needs a slot header until the receiver takes it.
+// Each accepted report needs a slot until the receiver takes it.
 fn front_link_bytes(frame: u64) -> u64 noalloc {
-    int.saturating_add(64u64 + FRONT_OPENING_WINDOW_MAX * bytes[Bytes], front_link_room(frame))
+    int.saturating_add(
+        64u64 + FRONT_OPENING_WINDOW_MAX * order.max(bytes[FrontIn], bytes[FrontOut]),
+        front_link_room(frame),
+    )
 }
 
-fn front_link_inbox(frame: u64) -> Result[(core.Client[Bytes], Inbox[Bytes]), Capacity] {
+fn front_link_inbox[T: codec + cross](frame: u64) -> Result[(core.Client[T], Inbox[T]), Capacity] {
     conn.new(FRONT_OPENING_WINDOW_MAX, bytes front_link_room(frame))
 }
 
-fn split_front_link(take link: FrontLink) -> (FrontInput, FrontOutput) {
+fn split_front_link[I: codec + cross, O: codec + cross](
+    take link: FrontLink[I, O],
+) -> (FrontInput[I], FrontOutput[O]) {
     match take link {
         Connected(take stream) => {
             let (take input, take output) = net.split(take stream)
             (Stream(take input), Stream(take output))
         },
         LocalLink(take input, take output) => (Mail(take input), Mail(take output)),
-        BatchedLocalLink(
-            take input,
-            take output,
-        ) => (
-            BatchedMail(take input, BatchedMailBuf(buf: list.new(), pos: 0u64)),
-            BatchedMailOut(take output),
-        ),
     }
 }
 
-fn next_front_frame(mut input: FrontInput, maximum: u64) -> Option[Bytes] waits {
+// The next message and the length of its encoding.
+fn next_front_message[T: codec + cross](
+    mut input: FrontInput[T],
+    maximum: u64,
+) -> Option[(T, u64)] waits {
+    let codec: std.codec.Codec[T] = std.codec.of()
     match input {
-        Stream(mut reader) => read_frame(mut reader, maximum, Never),
-        Mail(from) => {
-            let Ok(take item) = conn.receive(from) else {
-                return None
+        Stream(mut reader) => {
+            let raw = read_frame(mut reader, maximum, Never)?
+            match std.codec.decode(codec, raw) {
+                Ok(take message) => Some((take message, list.len(raw))),
+                Error(_) => None,
             }
-            let mut frame = take item
-            let mut offset = 0u64
-            let Ok(size) = std.codec.take_u32(frame, mut offset) else {
-                return None
-            }
-            let n: u64 = int.widen(size)
-            if n > maximum || n != list.len(frame) - offset {
-                return None
-            }
-            list.drop_prefix(mut frame, offset)
-            Some(take frame)
         },
-        BatchedMail(from, mut state) => {
-            if state.pos >= list.len(state.buf) {
-                let Ok(take item) = conn.receive(from) else {
-                    return None
-                }
-                state.buf = take item
-                state.pos = 0u64
-            }
-            let mut cursor = state.pos
-            let Ok(size) = std.codec.take_u32(state.buf, mut cursor) else {
+        Mail(from) => {
+            let Ok(take message) = conn.receive(from) else {
                 return None
             }
-            let n: u64 = int.widen(size)
-            if n > maximum || n > list.len(state.buf) - cursor {
-                return None
+            match std.codec.encoded_len(codec, message) {
+                Ok(size) if size <= maximum => Some((take message, size)),
+                _ => None,
             }
-            let end = cursor + n
-            let rest = list.len(state.buf) - end
-            // Copy the smaller side, so a frame and its decoding fit two frames of room.
-            if n > rest {
-                let tail = clone(list.slice(state.buf, end, list.len(state.buf)))
-                let mut body = replace(mut state.buf, take tail)
-                state.pos = 0u64
-                list.truncate(mut body, end)
-                list.drop_prefix(mut body, cursor)
-                return Some(take body)
-            }
-            let body = clone(list.slice(state.buf, cursor, end))
-            state.pos = end
-            Some(take body)
         },
     }
 }
 
-fn write_front_frame(mut output: FrontOutput, body: Bytes, maximum: u64) -> bool waits {
+fn front_message_size[T: codec + cross](message: T) -> Option[u64] {
+    let codec: std.codec.Codec[T] = std.codec.of()
+    match std.codec.encoded_len(codec, message) {
+        Ok(size) => Some(size),
+        Error(_) => None,
+    }
+}
+
+fn send_front_message[T: codec + cross](
+    mut output: FrontOutput[T],
+    take message: T,
+    maximum: u64,
+) -> bool waits {
+    let codec: std.codec.Codec[T] = std.codec.of()
+    let Ok(size) = std.codec.encoded_len(codec, message) else {
+        return false
+    }
+    if size > maximum {
+        return false
+    }
     match output {
-        Stream(mut writer) => send_frame(mut writer, body, maximum, Never),
-        Mail(to) | BatchedMailOut(to) => {
-            let n = list.len(body)
-            if n > order.min(maximum, 4294967295u64) {
+        Stream(mut writer) => {
+            let mut data: Bytes = list.with_capacity(size)
+            if let Error(_) = std.codec.encode(codec, mut data, message) {
                 return false
             }
-            let mut frame: Bytes = list.with_capacity(4u64 + n)
-            std.codec.put_u32(mut frame, int.narrow(n))
-            list.append(mut frame, body)
-            match conn.send(to, take frame) {
-                Ok(()) => true,
-                Error(_) => false
-            }
+            let _ = take message
+            send_frame(mut writer, data, maximum, Never)
         },
+        Mail(to) => result.is_ok(conn.send(to, take message)),
     }
 }
 
-type FrontPeer: codec + send = Peer4(u32, u16) | Peer6(u64, u64, u16) | Local | Ingress
+type FrontPeer: codec + cross = Peer4(u32, u16) | Peer6(u64, u64, u16) | Local | Ingress
 
 // Why the Front ended a session: the transport was lost, the peer sent a Close
 // frame with this code (1005 for none), the Front refused the peer with this code,
 // or a message stayed incomplete past its deadline.
-type FrontCause: codec + send =
+type FrontCause: codec + cross =
     Lost
     | PeerClose(u16)
     | Violation(u16)
@@ -151,7 +131,7 @@ type FrontCause: codec + send =
 // under its key (RUNNER-SPEC §16.5). GuardProbe and GuardReply carry one
 // outstanding release check per writer outside the session's Call credit. Open carries the
 // request's first bytes, up to FRONT_EARLY_BYTES, ahead of any credit.
-type FrontOpen: codec + send {
+type FrontOpen: send {
     session: u64,
     peer: FrontPeer,
     method: Bytes,
@@ -164,41 +144,142 @@ type FrontOpen: codec + send {
     early: Bytes,
 }
 
-type FrontReaderHold: codec + send {
+type FrontReaderHold: codec + cross {
     caller: PlaceCaller,
-    request: store.ReaderHoldRequest,
+    request: FrontSeal[store.ReaderHoldRequest],
 }
 
-type FrontHeap[
-    T: codec + send,
-]: codec + send via List[T] (to: front_heap_view, from: front_heap_from) {
-    items: List[T],
+type FrontOpenHead: codec + cross {
+    session: u64,
+    peer: FrontPeer,
+    route_key: Option[u64],
+    accepted_ns: u64,
+    trace: Option[std.telemetry.Context],
+    caller: Option[(RouteRole, u64)],
+    // Where the method, the target, the credential and the caller's key end in the text.
+    ends: (u32, u32, u32, u32),
 }
 
-fn front_heap_view[T: codec + send](x: FrontHeap[T]) -> View[List[T]] in x noalloc {
-    view x.items
+// An Open keeps its row beside the queues that carry it, and its text in one list.
+type FrontOpenRecord: codec + cross via(
+    List[FrontOpenHead],
+    Bytes,
+) (to: front_opening_view, from: front_opening_from) {
+    parts: (List[FrontOpenHead], Bytes),
 }
 
-fn front_heap_from[T: codec + send](take items: List[T]) -> Result[FrontHeap[T], ()] {
-    if list.len(items) != 1u64 {
+fn front_opening_view(x: FrontOpenRecord) -> View[(List[FrontOpenHead], Bytes)] in x noalloc {
+    view x.parts
+}
+
+fn front_opening_from(take parts: (List[FrontOpenHead], Bytes)) -> Result[FrontOpenRecord, ()] {
+    if list.len(parts.0) != 1u64 {
         return Error(())
     }
-    Ok(FrontHeap(items: take items))
+    let (method, uri, credential, key) = parts.0[0u64].ends
+    if method > uri || uri > credential || credential > key || int.widen(key) > list.len(parts.1) {
+        return Error(())
+    }
+    Ok(FrontOpenRecord(parts: take parts))
 }
 
-fn front_box[T: codec + send](take value: T) -> FrontHeap[T] {
-    let mut items: List[T] = list.with_capacity(1u64)
-    list.push(mut items, take value)
-    FrontHeap(items: take items)
+fn front_box(take open: FrontOpen) -> FrontOpenRecord {
+    let FrontOpen(
+        session,
+        peer,
+        method: take text,
+        uri,
+        route_key,
+        accepted_ns,
+        trace,
+        caller,
+        credential,
+        early,
+    ) = take open
+    let mut text = take text
+    let method_end: u32 = int.narrow(list.len(text))
+    list.append(mut text, uri)
+    let uri_end: u32 = int.narrow(list.len(text))
+    list.append(mut text, credential)
+    let credential_end: u32 = int.narrow(list.len(text))
+    let named = match caller {
+        Some(PlaceCaller(key, role, registration)) => {
+            list.append(mut text, key)
+            Some((role, registration))
+        },
+        None => None,
+    }
+    let key_end: u32 = int.narrow(list.len(text))
+    list.append(mut text, early)
+    let mut head: List[FrontOpenHead] = list.with_capacity(1u64)
+    list.push(
+        mut head,
+        FrontOpenHead(
+            session,
+            peer,
+            route_key,
+            accepted_ns,
+            trace,
+            caller: named,
+            ends: (method_end, uri_end, credential_end, key_end),
+        ),
+    )
+    FrontOpenRecord(parts: (take head, take text))
 }
 
-fn unbox_front[T: codec + send](take boxed: FrontHeap[T]) -> T noalloc {
-    let FrontHeap(items: mut items) = take boxed
-    option.unwrap(list.pop(mut items))
+fn unbox_front(take opening: FrontOpenRecord) -> FrontOpen {
+    let FrontOpenRecord(parts: (take rows, take text)) = take opening
+    let row = rows[0u64]
+    let (method_end, uri_end, credential_end, key_end) = row.ends
+    let method = clone(list.slice(text, 0u64, int.widen(method_end)))
+    let uri = clone(list.slice(text, int.widen(method_end), int.widen(uri_end)))
+    let credential = clone(list.slice(text, int.widen(uri_end), int.widen(credential_end)))
+    let caller = match row.caller {
+        Some(
+            (role, registration),
+        ) => Some(PlaceCaller(
+            key: clone(list.slice(text, int.widen(credential_end), int.widen(key_end))),
+            role,
+            registration,
+        )),
+        None => None,
+    }
+    FrontOpen(
+        session: row.session,
+        peer: row.peer,
+        method: take method,
+        uri: take uri,
+        route_key: row.route_key,
+        accepted_ns: row.accepted_ns,
+        trace: row.trace,
+        caller: take caller,
+        credential: take credential,
+        early: clone(list.slice(text, int.widen(key_end), list.len(text))),
+    )
 }
 
-type FrontIn: codec + send =
-    Open(FrontHeap[FrontOpen])
+// A rare message whose own type does not cross travels in its encoding.
+type FrontSeal[T: codec]: codec + cross {
+    data: Bytes,
+}
+
+fn front_seal[T: codec](value: T) -> FrontSeal[T] {
+    let codec: std.codec.Codec[T] = std.codec.of()
+    let mut data: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut data, value))
+    FrontSeal(data: take data)
+}
+
+fn unseal_front[T: codec](sealed: FrontSeal[T]) -> Option[T] {
+    let codec: std.codec.Codec[T] = std.codec.of()
+    match std.codec.decode(codec, sealed.data) {
+        Ok(take value) => Some(take value),
+        Error(_) => None,
+    }
+}
+
+type FrontIn: codec + cross =
+    Open(FrontOpenRecord)
     | Chunk(List[(u64, u64)], Bytes)
     | Messages(List[(u64, u64)], Bytes)
     | Control(u64, u8, Bytes)
@@ -212,9 +293,9 @@ type FrontIn: codec + send =
     | Gone(u64)
     | GuardProbe(u64)
     | WriteLegOpened(u64, Option[u64])
-    | ReaderHoldFrom(FrontHeap[FrontReaderHold])
+    | ReaderHoldFrom(FrontSeal[FrontReaderHold])
 
-type FrontRelease: codec + send {
+type FrontRelease: codec + cross {
     auth_end: Option[u64],
     guarded: bool,
     starts_frame: bool,
@@ -229,7 +310,7 @@ type FrontRelease: codec + send {
 // next unit only after Sent. Advanced is a holder's hint after a durable release (RUNNER-SPEC §16.5): the
 // Front passes it to the reader registered under the holder's key, as a datagram is passed,
 // and drops it when that reader's queue is full.
-type FrontOut: codec + send =
+type FrontOut: codec + cross =
     DigestExpire
     | Credit(u64, u64)
     | Bound(u64, u64, u64)
@@ -247,7 +328,7 @@ type FrontOut: codec + send =
     | ReleaseExchange(u64)
     | GuardReply(u64, Option[bool])
     | OpenWriteLeg(u64)
-    | ReaderHold(store.ReaderHoldRequest)
+    | ReaderHold(FrontSeal[store.ReaderHoldRequest])
     | WriteLegCredential(u64, Bytes)
     // A locally owned Front and its Place share this absolute monotonic cutoff.
     | DrainAccept(u64, u64)
@@ -256,7 +337,7 @@ type FrontOut: codec + send =
     | DigestTable(u64, u64, u64, Bytes)
     | DigestBind(u64, u64, List[u64])
     // The opening tag identifies a link with a digest presence bitmap.
-    | Routes(List[(String, String)])
+    | Routes(FrontSeal[List[(String, String)]])
     | DigestForward(u64)
     // The Place's handler declared the next final reply head on this session
     // secret-free (HTTP-19). Only this frame grants it; no header does.
@@ -282,50 +363,49 @@ fn front_address(p: FrontPeer) -> Option[Addr] noalloc {
     }
 }
 
-fn encode_front_output(value: FrontOut) -> Option[Bytes] {
-    let codec: std.codec.Codec[FrontOut] = std.codec.of()
-    let Ok(size) = std.codec.encoded_len(codec, value) else {
-        return None
-    }
-    let mut data: Bytes = list.with_capacity(size)
-    match std.codec.encode(codec, mut data, value) {
-        Ok(()) => Some(take data),
-        Error(_) => None,
+fn valid_front_output(value: FrontOut) -> bool noalloc {
+    match value {
+        Framed(_, _, _, ms) => ms != 0u64 && ms <= std.wsock.MAX_ASSEMBLY_MS,
+        _ => true,
     }
 }
 
-fn decode_front_output(data: Bytes) -> Option[FrontOut] {
-    let codec: std.codec.Codec[FrontOut] = std.codec.of()
-    match std.codec.decode(codec, data) {
-        Ok(Framed(_, _, _, ms)) if ms == 0u64 || ms > std.wsock.MAX_ASSEMBLY_MS => None,
-        Ok(take msg) => Some(take msg),
-        Error(_) => None,
-    }
-}
-
-// A message as its queue and its link carry it: a length prefix, then its encoding.
-fn front_output_frame(value: FrontOut) -> Option[Bytes] {
-    let codec: std.codec.Codec[FrontOut] = std.codec.of()
-    let Ok(size) = std.codec.encoded_len(codec, value) else {
-        return None
-    }
-    if size > 4294967295u64 {
-        return None
-    }
-    let mut frame: Bytes = list.with_capacity(4u64 + size)
-    std.codec.put_u32(mut frame, int.narrow(size))
-    match std.codec.encode(codec, mut frame, value) {
-        Ok(()) => Some(take frame),
-        Error(_) => None,
-    }
-}
+// std.http reports an exchange's decisions as bytes: its id and a last byte for the
+// decision, after a whole reply's head and body if it has one.
+const FRONT_NOTICE_BYTES: u64 = 9u64
 
 fn acknowledge_front_decision(
     id: u64,
-    output: Sender[Bytes],
+    notices: Sender[Bytes],
     decision: std.http.ExchangeDecision,
 ) -> bool waits {
-    queue_front_output(output, front_decision(id, decision))
+    let kind = match decision {
+        Reuse => 1u8,
+        Switched => 2u8,
+        SecretFreeReply => 3u8,
+    }
+    let mut notice: Bytes = list.with_capacity(FRONT_NOTICE_BYTES)
+    std.codec.put_u64(mut notice, id)
+    list.push(mut notice, kind)
+    result.is_ok(channel.send(notices, take notice))
+}
+
+fn front_notice(take notice: Bytes) -> Option[FrontOut] {
+    let mut data = take notice
+    let kind = list.pop(mut data)?
+    let end = int.checked_sub(list.len(data), 8u64)?
+    let mut at = end
+    let Ok(id) = std.codec.take_u64(data, mut at) else {
+        return None
+    }
+    list.truncate(mut data, end)
+    match kind {
+        0u8 => Some(Final(id, take data)),
+        1u8 => Some(front_decision(id, Reuse)),
+        2u8 => Some(front_decision(id, Switched)),
+        3u8 => Some(front_decision(id, SecretFreeReply)),
+        _ => None,
+    }
 }
 
 fn front_decision(id: u64, decision: std.http.ExchangeDecision) -> FrontOut noalloc {
@@ -336,76 +416,52 @@ fn front_decision(id: u64, decision: std.http.ExchangeDecision) -> FrontOut noal
     }
 }
 
-fn queue_front_output(output: Sender[Bytes], take value: FrontOut) -> bool waits {
-    let Some(take frame) = front_output_frame(value) else {
-        return false
-    }
-    let _ = take value
-    match channel.send(output, take frame) {
-        Ok(()) => true,
-        Error(_) => false,
-    }
+fn queue_front_output(output: Sender[FrontOut], take value: FrontOut) -> bool waits {
+    result.is_ok(channel.send(output, take value))
 }
 
 // The std.http owner of a whole reply: Final carries its head and body as one value.
-fn queue_front_final(id: u64, output: Sender[Bytes], head: Bytes, body: Bytes) -> bool waits {
-    let codec: std.codec.Codec[FrontOut] = std.codec.of()
-    let length = list.len(head) + list.len(body)
-    let empty: FrontOut = Final(id, list.new())
-    let Ok(prefix) = std.codec.encoded_len(codec, empty) else {
+fn queue_front_final(id: u64, notices: Sender[Bytes], head: Bytes, body: Bytes) -> bool waits {
+    let mut notice: Bytes = list.new()
+    let length = list.len(head) + list.len(body) + FRONT_NOTICE_BYTES
+    if let Error(_) = list.try_reserve(mut notice, length) {
         return false
     }
-    let mut frame: Bytes = list.new()
-    if let Error(_) = list.try_reserve(mut frame, 4u64 + prefix + length) {
-        return false
-    }
-    std.codec.put_u32(mut frame, int.narrow(prefix + length))
-    if let Error(_) = std.codec.encode(codec, mut frame, empty) {
-        return false
-    }
-    // The value ends with its byte count, which is still the empty one.
-    list.truncate(mut frame, list.len(frame) - 4u64)
-    std.codec.put_u32(mut frame, int.narrow(length))
-    list.append(mut frame, head)
-    list.append(mut frame, body)
-    match channel.send(output, take frame) {
-        Ok(()) => true,
-        Error(_) => false,
-    }
+    list.append(mut notice, head)
+    list.append(mut notice, body)
+    std.codec.put_u64(mut notice, id)
+    list.push(mut notice, 0u8)
+    result.is_ok(channel.send(notices, take notice))
 }
 
 // Queues a datagram: an Advanced hint, whose reader observes the head on its poll
 // deadline anyway, or a ReaderHold, which every release sends again in full.
-fn offer_front_output(output: Sender[Bytes], value: FrontOut) {
-    if let Some(take frame) = front_output_frame(value) {
-        // try_send-drop-ok: a dropped datagram is covered as above
-        let _ = channel.try_send(output, take frame)
-    }
+fn offer_front_output(output: Sender[FrontOut], take value: FrontOut) {
+    // try_send-drop-ok: a dropped datagram is covered as above
+    let _ = channel.try_send(output, take value)
 }
 
-fn front_input(mut input: ReadHalf, maximum: u64) -> Option[FrontIn] waits {
-    let Some(data) = read_frame(mut input, maximum, Never) else {
-        return None
-    }
-    decode_front_input(data)
+// What the receiver hands to the virtual socket service: an exchange to open, with its
+// peer, whether Wire reads its opening, and its first bytes, or a message for its sockets.
+type FrontServiceInput: send = OpenExchange(u64, FrontPeer, bool, Bytes) | Deliver(FrontIn)
+
+// The service waits on its port alone, so each delivery's number follows it there, on the
+// receiver's private control socket. A refused number leaves its delivery to be passed over.
+type FrontDeliverer: send {
+    deliveries: Sender[(u64, FrontServiceInput)],
+    control: WriteHalf,
+    last: u64,
 }
 
-fn decode_front_input(data: Bytes) -> Option[FrontIn] {
-    let codec: std.codec.Codec[FrontIn] = std.codec.of()
-    match std.codec.decode(codec, data) {
-        Ok(take frame) => Some(take frame),
-        Error(_) => None,
-    }
+fn front_deliverer(
+    network: Net,
+    take deliveries: Sender[(u64, FrontServiceInput)],
+) -> Result[FrontDeliverer, NetError] waits {
+    let (_, take control) = net.split(front_virtual_socket(network)?)
+    Ok(FrontDeliverer(deliveries: take deliveries, control: take control, last: 0u64))
 }
 
-// The receiver uses its private control socket to deliver Front messages to the
-// virtual socket service. The write-leg client has a separate provider endpoint.
-fn front_service_input(network: Net) -> Result[WriteHalf, NetError] waits {
-    let control = front_virtual_socket(network)?
-    let (_, take output) = net.split(take control)
-    Ok(take output)
-}
-
+// The write-leg client has a separate provider endpoint.
 // Every session opens at the same private provider endpoint. The Open record
 // supplies the transport peer independently of this internal designation.
 fn front_virtual_socket(network: Net) -> Result[Socket, NetError] waits {
@@ -422,11 +478,23 @@ pub type FrontLocalExchange: send {
     credential: Bytes,
 }
 
-// For the in-process service only: it takes one whole frame per send. A network stream may
-// accept less than it is offered.
-fn deliver_front_frame(mut input: WriteHalf, data: Bytes) -> bool waits {
-    match host.send_pair(mut input, data, b"", Never) {
-        Ok(written) => written == list.len(data),
+fn deliver_front(mut service: FrontDeliverer, take delivery: FrontServiceInput) -> bool waits {
+    service.last += 1u64
+    let number = service.last
+    if let Error(Full(take held)) = channel.try_send(service.deliveries, (number, take delivery)) {
+        // A refused number left its delivery here. The service clears it for any other.
+        let _ = number_front_delivery(mut service, 0u64)
+        // try_send-drop-ok: the service refuses a number that has no delivery
+        let _ = channel.try_send(service.deliveries, take held)
+    }
+    number_front_delivery(mut service, number)
+}
+
+fn number_front_delivery(mut service: FrontDeliverer, number: u64) -> bool waits {
+    let mut data: Bytes = list.with_capacity(8u64)
+    std.codec.put_u64(mut data, number)
+    match host.send_pair(mut service.control, data, b"", Never) {
+        Ok(written) => written == 8u64,
         Error(_) => false,
     }
 }
@@ -443,7 +511,7 @@ pub opaque type FrontFence: send {
     row_bytes: u64,
     network: Net,
     generation: u64,
-    responses: Sender[Bytes],
+    responses: Sender[FrontOut],
     frame_limit: u64,
 }
 
@@ -494,10 +562,12 @@ fn admit_front(recipient: FrontRecipient, take message: FrontAdmission) -> bool 
 
 type FrontReceiver: send {
     generation: u64,
-    input: FrontInput,
+    input: FrontInput[FrontIn],
     network: Net,
+    deliveries: Sender[(u64, FrontServiceInput)],
     incoming: FrontRecipient,
-    responses: Sender[Bytes],
+    responses: Sender[FrontOut],
+    notices: Sender[Bytes],
     maximum: u64,
     // The largest reply a session may send as Final.
     whole: u64,
@@ -508,22 +578,23 @@ fn receive_front(take job: FrontReceiver) waits {
         generation,
         input: take source,
         network,
+        deliveries: take deliveries,
         incoming: take incoming,
         responses: take responses,
+        notices: take notices,
         maximum,
         whole,
     ) = take job
     let mut input = take source
-    let Ok(take service_sink) = front_service_input(network) else {
+    let Ok(take delivering) = front_deliverer(network, take deliveries) else {
         return
     }
-    let mut service_input = take service_sink
-    let codec: std.codec.Codec[FrontIn] = std.codec.of()
+    let mut service = take delivering
     let mut queued_bytes = 0u64
-    while let Some(take raw_frame) = next_front_frame(mut input, maximum) {
+    while let Some((take message, size)) = next_front_message(mut input, maximum) {
         // A decoded Messages batch stays charged to this reader until Serve copies its spans.
         // Bound the bytes across the admission queue independently of its opening slot count.
-        if queued_bytes + list.len(raw_frame) > maximum {
+        if queued_bytes + size > maximum {
             let (ack, drained): (Sender[()], Receiver[()]) = channel.new(1u64)
             if !admit_front(incoming, TrafficDrained(take ack)) {
                 break
@@ -532,9 +603,6 @@ fn receive_front(take job: FrontReceiver) waits {
                 break
             }
             queued_bytes = 0u64
-        }
-        let Ok(take message) = std.codec.decode(codec, raw_frame) else {
-            break
         }
         match take message {
             Open(take open_box) => {
@@ -550,8 +618,30 @@ fn receive_front(take job: FrontReceiver) waits {
                     early: take early,
                     ..,
                 ) = unbox_front(take open_box)
+                if list.len(early) > FRONT_EARLY_BYTES {
+                    break
+                }
+                let whole_max = if list.is_empty(early) {
+                    0u64
+                } else {
+                    whole
+                }
+                let direct = option.is_some(front_address(remote))
+                    && (
+                        match incoming {
+                            Router(_) => false,
+                            Shared(count, _, _) => owns_front_route(count, route_key),
+                            _ => true,
+                        }
+                    )
+                // Wire takes a direct exchange's early bytes with its HttpOpen.
+                let (take opened, take held): (Bytes, Bytes) = if direct {
+                    (take early, list.new())
+                } else {
+                    (list.new(), take early)
+                }
                 // The service never saw this leg, so the Front closes it and keeps the rest.
-                if !deliver_front_frame(mut service_input, raw_frame) {
+                if !deliver_front(mut service, OpenExchange(id, remote, direct, take held)) {
                     if !queue_front_output(responses, Close(id, 0u16)) {
                         break
                     }
@@ -562,14 +652,10 @@ fn receive_front(take job: FrontReceiver) waits {
                 }
                 let notice = std.http.ExchangeNotice(
                     session: id,
-                    responses: channel.sender(responses),
+                    responses: channel.sender(notices),
                     acknowledge: acknowledge_front_decision,
                     // Only an HTTP/2 or HTTP/3 leg opens with bytes, and only one takes Final.
-                    whole_max: if list.is_empty(early) {
-                        0u64
-                    } else {
-                        whole
-                    },
+                    whole_max,
                     reply: queue_front_final,
                 )
                 match front_address(remote) {
@@ -585,14 +671,9 @@ fn receive_front(take job: FrontReceiver) waits {
                             stream: take stream,
                             accepted_ns: at,
                         )
-                        let wire = match incoming {
-                            Router(_) => false,
-                            Shared(count, _, _) => owns_front_route(count, route_key),
-                            _ => true,
-                        }
-                        if wire {
-                            queued_bytes += list.len(early)
-                            if !admit_front(incoming, HttpOpen(take exchange, take early)) {
+                        if direct {
+                            queued_bytes += list.len(opened)
+                            if !admit_front(incoming, HttpOpen(take exchange, take opened)) {
                                 return
                             }
                         } else {
@@ -650,7 +731,7 @@ fn receive_front(take job: FrontReceiver) waits {
                 }
             },
             Messages(take spans, take data) => {
-                queued_bytes += list.len(raw_frame)
+                queued_bytes += size
                 if !admit_front(incoming, Traffic(Messages(take spans, take data))) {
                     break
                 }
@@ -687,31 +768,36 @@ fn receive_front(take job: FrontReceiver) waits {
                     break
                 }
             },
-            Closed(id, take cause) => {
+            Closed(id, cause) => {
                 // The Front has already ended this leg; the service drops its row on a later frame.
-                let _ = deliver_front_frame(mut service_input, raw_frame)
+                let _ = deliver_front(mut service, Deliver(Closed(id, cause)))
                 if option.is_some(front_admissions(incoming))
-                    && !admit_front(incoming, Traffic(Closed(id, take cause))) {
+                    && !admit_front(incoming, Traffic(Closed(id, cause))) {
                     break
                 }
             },
-            Chunk(take spans, _) => if !deliver_front_frame(mut service_input, raw_frame) {
-                let mut closed: List[u64] = list.with_capacity(list.len(spans))
+            Chunk(take spans, take data) => {
+                let mut named: List[u64] = list.with_capacity(list.len(spans))
                 for (id, _) in spans {
-                    if !list.contains(closed, id) {
-                        list.push(mut closed, id)
+                    if !list.contains(named, id) {
+                        list.push(mut named, id)
                     }
                 }
-                if !close_front_legs(responses, closed) {
+                if !deliver_front(mut service, Deliver(Chunk(take spans, take data)))
+                    && !close_front_legs(responses, named) {
                     break
                 }
             },
-            Written(id, _) => if !deliver_front_frame(mut service_input, raw_frame) {
-                if !close_front_legs(responses, [id]) {
+            Written(id, count) => {
+                if !deliver_front(mut service, Deliver(Written(id, count)))
+                    && !close_front_legs(responses, [id]) {
                     break
                 }
             },
-            WriteLegOpened(_, opened) => if !deliver_front_frame(mut service_input, raw_frame) {
+            WriteLegOpened(
+                tag,
+                opened,
+            ) => if !deliver_front(mut service, Deliver(WriteLegOpened(tag, opened))) {
                 if let Some(id) = opened {
                     if !close_front_legs(responses, [id]) {
                         break
@@ -723,7 +809,7 @@ fn receive_front(take job: FrontReceiver) waits {
 }
 
 // A frame the service refused ends only the legs it names.
-fn close_front_legs(responses: Sender[Bytes], ids: List[u64]) -> bool waits {
+fn close_front_legs(responses: Sender[FrontOut], ids: List[u64]) -> bool waits {
     for id in ids {
         if !queue_front_output(responses, Close(id, 0u16)) {
             return false
@@ -733,17 +819,16 @@ fn close_front_legs(responses: Sender[Bytes], ids: List[u64]) -> bool waits {
 }
 
 type FrontWriter: send {
-    output: FrontOutput,
+    output: FrontOutput[FrontOut],
     routes: Receiver[List[(String, String)]],
-    responses: Receiver[Bytes],
+    responses: Receiver[FrontOut],
     maximum: u64,
-    // Reports that the routes went out, after which an empty frame ends the writer.
+    // Reports that the routes went out, after which FRONT_ENDED ends the writer.
     begun: Sender[()],
 }
 
-const FRONT_MAIL_BATCH_MAX: u64 = 32u64
-
-const FRONT_MAIL_COALESCE_CAP: u64 = 131008u64
+// No exchange has id zero, so its release ends the writer after all that is queued.
+const FRONT_ENDED: u64 = 0u64
 
 fn write_front(take job: FrontWriter) waits {
     let FrontWriter(
@@ -757,223 +842,44 @@ fn write_front(take job: FrontWriter) waits {
     let Ok(take published) = channel.receive(routes) else {
         return
     }
-    let Some(take route_frame) = encode_front_output(Routes(take published)) else {
-        return
-    }
-    if !write_front_frame(mut output, route_frame, maximum) {
+    if !send_front_message(mut output, Routes(front_seal(published)), maximum) {
         return
     }
     // try_send-drop-ok: this one report has the slot to itself
     let _ = channel.try_send(begun, ())
-    let packet_max = int.saturating_add(order.min(maximum, 4294967295u64), 4u64)
-    match output {
-        BatchedMailOut(to) => {
-            let coalesce_cap = order.min(packet_max, FRONT_MAIL_COALESCE_CAP)
-            let mut carry: Option[Bytes] = None
-            let mut batch: List[Bytes] = list.new()
-            let mut ended = false
-            while !ended {
-                let first = match replace(mut carry, None) {
-                    Some(take held) => take held,
-                    None => {
-                        let Ok(take frame) = channel.receive(responses) else {
-                            return
-                        }
-                        if list.is_empty(frame) || list.len(frame) > packet_max {
-                            return
-                        }
-                        take frame
-                    },
-                }
-                let mut total = list.len(first)
-                let mut held = 1u64
-                while held < FRONT_MAIL_BATCH_MAX {
-                    let Ok(take next) = channel.try_receive(responses) else {
-                        break
-                    }
-                    let n = list.len(next)
-                    if n == 0u64 {
-                        ended = true
-                        break
-                    }
-                    if n > packet_max {
-                        return
-                    }
-                    if total + n > coalesce_cap {
-                        carry = Some(take next)
-                        break
-                    }
-                    total += n
-                    held += 1u64
-                    list.push(mut batch, take next)
-                }
-                let packet = if list.is_empty(batch) {
-                    take first
-                } else {
-                    let mut joined: Bytes = list.with_capacity(total)
-                    list.append(mut joined, first)
-                    for frame in batch {
-                        list.append(mut joined, frame)
-                    }
-                    list.clear(mut batch)
-                    take joined
-                }
-                if let Error(_) = conn.send(to, take packet) {
-                    return
-                }
+    while let Ok(take message) = channel.receive(responses) {
+        if let ReleaseExchange(id) = message {
+            if id == FRONT_ENDED {
+                return
             }
-        },
-        Mail(to) => {
-            while let Ok(take frame) = channel.receive(responses) {
-                if list.is_empty(frame) || list.len(frame) > packet_max {
-                    return
-                }
-                if let Error(_) = conn.send(to, take frame) {
-                    return
-                }
-            }
-        },
-        Stream(mut writer) => {
-            while let Ok(take frame) = channel.receive(responses) {
-                if list.is_empty(frame)
-                    || list.len(frame) > packet_max
-                    || result.is_err(std.net.send_all(mut writer, frame, b"", Never)) {
-                    return
-                }
-            }
-        },
+        }
+        if !send_front_message(mut output, take message, maximum) {
+            return
+        }
     }
 }
 
 fn write_place_stream_frames(
-    mut output: FrontOutput,
+    mut output: FrontOutput[FrontIn],
     events: Sender[FrontEvent],
     messages: Receiver[FrontIn],
     room_wanted: Receiver[()],
     maximum: u64,
 ) waits {
-    let codec: std.codec.Codec[FrontIn] = std.codec.of()
-    let max_body = order.min(maximum, 4294967295u64)
-    match output {
-        BatchedMailOut(to) => {
-            let packet_cap = int.saturating_add(max_body, 4u64)
-            let coalesce_cap = order.min(packet_cap, FRONT_MAIL_COALESCE_CAP)
-            let mut carry: Option[(FrontIn, u64)] = None
-            let mut batch: List[(FrontIn, u64)] = list.new()
-            loop {
-                let (take first, first_size) = match replace(mut carry, None) {
-                    Some(take held) => take held,
-                    None => {
-                        let Ok(take message) = channel.receive(messages) else {
-                            break
-                        }
-                        if let Ok(()) = channel.try_receive(room_wanted) {
-                            // wake-only: a pending wake already wakes the receiver
-                            let _ = channel.try_send(events, LinkRoom)
-                        }
-                        let Ok(size) = std.codec.encoded_len(codec, message) else {
-                            break
-                        }
-                        if size > max_body {
-                            if let ReaderHoldFrom(..) = message {
-                                continue
-                            }
-                            break
-                        }
-                        (take message, size)
-                    },
-                }
-                let mut total = 4u64 + first_size
-                list.push(mut batch, (take first, first_size))
-                while list.len(batch) < FRONT_MAIL_BATCH_MAX {
-                    let Ok(take next) = channel.try_receive(messages) else {
-                        break
-                    }
-                    let Ok(next_size) = std.codec.encoded_len(codec, next) else {
-                        return
-                    }
-                    if next_size > max_body {
-                        if let ReaderHoldFrom(..) = next {
-                            continue
-                        }
-                        return
-                    }
-                    if total + 4u64 + next_size > coalesce_cap {
-                        carry = Some((take next, next_size))
-                        break
-                    }
-                    total += 4u64 + next_size
-                    list.push(mut batch, (take next, next_size))
-                }
-                let count = list.len(batch)
-                let mut packet: Bytes = list.with_capacity(total)
-                for (message, size) in batch {
-                    std.codec.put_u32(mut packet, int.narrow(size))
-                    if let Error(_) = std.codec.encode(codec, mut packet, message) {
-                        return
-                    }
-                }
-                list.clear(mut batch)
-                if count > 1u64 {
-                    if let Ok(()) = channel.try_receive(room_wanted) {
-                        // wake-only: a pending wake already wakes the receiver
-                        let _ = channel.try_send(events, LinkRoom)
-                    }
-                }
-                if let Error(_) = conn.send(to, take packet) {
-                    break
-                }
+    while let Ok(take message) = channel.receive(messages) {
+        if let Ok(()) = channel.try_receive(room_wanted) {
+            // wake-only: a pending wake already wakes the receiver
+            let _ = channel.try_send(events, LinkRoom)
+        }
+        if let ReaderHoldFrom(hold) = message {
+            // A hold is a datagram, so one too large for the link is dropped alone.
+            if list.len(hold.data) + 8u64 > maximum {
+                continue
             }
-        },
-        Mail(to) => {
-            while let Ok(take message) = channel.receive(messages) {
-                if let Ok(()) = channel.try_receive(room_wanted) {
-                    // wake-only: a pending wake already wakes the receiver
-                    let _ = channel.try_send(events, LinkRoom)
-                }
-                let Ok(size) = std.codec.encoded_len(codec, message) else {
-                    break
-                }
-                if size > max_body {
-                    if let ReaderHoldFrom(..) = message {
-                        continue
-                    }
-                    break
-                }
-                let mut frame: Bytes = list.with_capacity(4u64 + size)
-                std.codec.put_u32(mut frame, int.narrow(size))
-                if let Error(_) = std.codec.encode(codec, mut frame, message) {
-                    break
-                }
-                if let Error(_) = conn.send(to, take frame) {
-                    break
-                }
-            }
-        },
-        Stream(mut writer) => {
-            while let Ok(take message) = channel.receive(messages) {
-                if let Ok(()) = channel.try_receive(room_wanted) {
-                    // wake-only: a pending wake already wakes the receiver
-                    let _ = channel.try_send(events, LinkRoom)
-                }
-                let Ok(size) = std.codec.encoded_len(codec, message) else {
-                    break
-                }
-                if size > maximum {
-                    if let ReaderHoldFrom(..) = message {
-                        continue
-                    }
-                    break
-                }
-                let mut data: Bytes = list.with_capacity(size)
-                if let Error(_) = std.codec.encode(codec, mut data, message) {
-                    break
-                }
-                if !send_frame(mut writer, data, maximum, Never) {
-                    break
-                }
-            }
-        },
+        }
+        if !send_front_message(mut output, take message, maximum) {
+            return
+        }
     }
 }
 
@@ -1094,7 +1000,7 @@ fn front_disconnected(mut port: Served[NetOp], mut row: FrontExchange) {
 fn front_read(
     id: u64,
     maximum: u64,
-    output: Sender[Bytes],
+    output: Sender[FrontOut],
     mut port: Served[NetOp],
     mut row: FrontExchange,
     room: Option[u64],
@@ -1125,7 +1031,7 @@ fn front_read(
 fn front_grant_read(
     id: u64,
     maximum: u64,
-    output: Sender[Bytes],
+    output: Sender[FrontOut],
     mut row: FrontExchange,
     wanted: u64,
     held: u64,
@@ -1154,7 +1060,7 @@ fn front_write(
     maximum: u64,
     widest: u64,
     mut wide: u64,
-    output: Sender[Bytes],
+    output: Sender[FrontOut],
     mut port: Served[NetOp],
     mut row: FrontExchange,
     take request: Call[NetOp],
@@ -1211,7 +1117,7 @@ fn front_write(
     true
 }
 
-fn front_close(output: Sender[Bytes], id: u64) -> bool waits {
+fn front_close(output: Sender[FrontOut], id: u64) -> bool waits {
     queue_front_output(output, Close(id, 0u16))
 }
 
@@ -1230,12 +1136,11 @@ type FrontSessions {
 fn front_chunks(
     mut sessions: FrontSessions,
     spans: List[(u64, u64)],
-    take data: Bytes,
-    output: Sender[Bytes],
+    data: Bytes,
+    output: Sender[FrontOut],
     mut port: Served[NetOp],
 ) -> bool waits {
     let mut at = 0u64
-    let mut data = take data
     let total = list.len(data)
     for (id, count) in spans {
         if id == 0u64 || id > sessions.last || count > total - at {
@@ -1249,11 +1154,8 @@ fn front_chunks(
                 }
                 let mut span: List[(u64, u64)] = list.new()
                 list.push(mut span, (id, count))
-                let part: Bytes = if count == total && list.len(spans) == 1u64 {
-                    replace(mut data, list.new())
-                } else {
-                    clone(list.slice(data, at, at + count))
-                }
+                // The receiver's limit holds data, so bytes kept past this call are copied.
+                let part = clone(list.slice(data, at, at + count))
                 if let Error(_) = channel.send(to, Traffic(Chunk(take span, take part))) {
                     return false
                 }
@@ -1303,8 +1205,6 @@ fn front_chunks(
                             return false
                         }
                     }
-                } else if count == total && list.len(spans) == 1u64 && list.is_empty(row.queued) {
-                    row.queued = replace(mut data, list.new())
                 } else {
                     list.append(mut row.queued, list.slice(data, at, at + count))
                 }
@@ -1319,7 +1219,7 @@ fn front_chunks(
 fn front_incoming(
     mut sessions: FrontSessions,
     take frame: FrontIn,
-    output: Sender[Bytes],
+    output: Sender[FrontOut],
     mut port: Served[NetOp],
 ) -> bool waits {
     match take frame {
@@ -1334,10 +1234,7 @@ fn front_incoming(
         Gone(_) => false,
         Messages(..) => false,
         Control(..) => false,
-        Chunk(
-            take spans,
-            take data,
-        ) => front_chunks(mut sessions, spans, take data, output, mut port),
+        Chunk(spans, data) => front_chunks(mut sessions, spans, data, output, mut port),
         Written(id, count) => {
             if id == 0u64 || id > sessions.last {
                 return false
@@ -1386,7 +1283,7 @@ fn front_incoming(
 fn front_socket(
     mut sessions: FrontSessions,
     id: u64,
-    output: Sender[Bytes],
+    output: Sender[FrontOut],
     mut port: Served[NetOp],
     op: NetOp,
     take request: Call[NetOp],
@@ -1483,29 +1380,83 @@ fn front_socket(
 }
 
 // maximum bounds one virtual socket's read grant and write; frame bounds one
-// message of the link.
+// message of the link. An exchange's notice precedes the next operation on its socket.
 type FrontService: send {
     wire: Option[Sender[FrontAdmission]],
-    wire_routes: Option[u64],
     port: Served[NetOp],
-    output: Sender[Bytes],
+    deliveries: Receiver[(u64, FrontServiceInput)],
+    tasks: Tasks,
+    flush: Sender[Bytes],
+    notices: Receiver[Bytes],
+    output: Sender[FrontOut],
     maximum: u64,
     wide: u64,
     frame: u64,
     slots: u64,
 }
 
+// A dialer can wait for Switched without ever touching its socket. An empty notice
+// lets the socket service wait for earlier decisions before it sends or releases.
+fn forward_front_notices(
+    take notices: Receiver[Bytes],
+    take output: Sender[FrontOut],
+    take flushed: Sender[()],
+) waits {
+    while let Ok(take raw) = channel.receive(notices) {
+        if list.is_empty(raw) {
+            if let Error(_) = channel.send(flushed, ()) {
+                return
+            }
+            continue
+        }
+        let Some(take notice) = front_notice(take raw) else {
+            return
+        }
+        if !queue_front_output(output, take notice) {
+            return
+        }
+    }
+}
+
+fn flush_front_notices(flush: Sender[Bytes], drained: Receiver[()]) -> bool waits {
+    result.is_ok(channel.send(flush, list.new())) && result.is_ok(channel.receive(drained))
+}
+
+fn numbered_front_delivery(
+    deliveries: Receiver[(u64, FrontServiceInput)],
+    number: u64,
+) -> Option[FrontServiceInput] {
+    while let Ok((at, take delivery)) = channel.try_receive(deliveries) {
+        if at == number {
+            return Some(take delivery)
+        }
+    }
+    None
+}
+
 fn serve_front(take job: FrontService) waits {
     let FrontService(
         port: take served,
+        deliveries: take deliveries,
+        tasks,
+        flush: take flush,
+        notices: take notices,
         output: take output,
         maximum,
         wide,
         frame: link_frame,
         slots: capacity,
         wire: take wire_to,
-        wire_routes,
     ) = take job
+    let (flushed, drained): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let _forwarding = task.spawn(
+        tasks,
+        bytes 4096u64,
+        take notices,
+        channel.sender(output),
+        take flushed,
+        forward_front_notices,
+    )
     let mut port = take served
     let mut sessions = FrontSessions(
         wire: take wire_to,
@@ -1515,7 +1466,6 @@ fn serve_front(take job: FrontService) waits {
         widest: order.min(FRONT_WRITE_BYTES, link_frame - 28u64),
         wide,
     )
-    let codec: std.codec.Codec[FrontIn] = std.codec.of()
     let control_addr = std.net.localhost(1u16)
     let mut attached = false
     let mut requests: Map[u64, Call[NetOp]] = map.new()
@@ -1523,6 +1473,10 @@ fn serve_front(take job: FrontService) waits {
     let mut opening: Option[(u64, FrontPeer, bool, Bytes)] = None
     while let Some(take request) = provide.next(mut port) {
         match provide.net_op(request) {
+            Connect(addr: addr, ..) if addr == std.net.localhost(FRONT_FLUSH_PORT) => {
+                let _ = flush_front_notices(flush, drained)
+                let _ = front_net_reply(mut port, take request, Failed(Refused))
+            },
             Connect(addr: addr, ..) if addr == std.net.localhost(2u16) => {
                 if map.len(sessions.rows) + map.len(requests) >= capacity
                     || last_request == 18446744073709551615u64 {
@@ -1573,19 +1527,21 @@ fn serve_front(take job: FrontService) waits {
                 }
             },
             Send(socket: handle, prefix: count, tail: 0u64) if handle == FRONT_CONTROL_HANDLE => {
-                if count == 0u64 || count > link_frame {
+                if count != 8u64 {
                     return
                 }
-                let mut frame_bytes: Bytes = list.with_capacity(count)
-                provide.payload(request, 1u64, mut frame_bytes)
-                if list.len(frame_bytes) != count {
+                let mut raw: Bytes = list.with_capacity(count)
+                provide.payload(request, 1u64, mut raw)
+                let mut at = 0u64
+                let Ok(number) = std.codec.take_u64(raw, mut at) else {
                     return
                 }
-                let Ok(take frame_in) = std.codec.decode(codec, frame_bytes) else {
-                    return
+                let Some(take delivery) = numbered_front_delivery(deliveries, number) else {
+                    let _ = front_net_reply(mut port, take request, Failed(Refused))
+                    continue
                 }
-                match take frame_in {
-                    WriteLegOpened(tag, result) => {
+                match take delivery {
+                    Deliver(WriteLegOpened(tag, result)) => {
                         let Some(take dial) = map.remove(mut requests, tag) else {
                             return
                         }
@@ -1611,37 +1567,17 @@ fn serve_front(take job: FrontService) waits {
                             let _ = front_net_reply(mut port, take dial, Failed(Refused))
                         }
                     },
-                    Open(take open_box) => {
-                        let FrontOpen(
-                            session: id,
-                            peer: remote,
-                            route_key: key,
-                            early: take early,
-                            ..,
-                        ) = unbox_front(take open_box)
+                    OpenExchange(id, remote, direct, early) => {
                         if option.is_some(opening)
-                            || list.len(early) > FRONT_EARLY_BYTES
                             || id <= sessions.last
                             || id == FRONT_CONTROL_HANDLE {
                             return
                         }
-                        let direct = option.is_some(sessions.wire)
-                            && option.is_some(front_address(remote))
-                            && (
-                                match wire_routes {
-                                    Some(n) => owns_front_route(n, key),
-                                    None => true,
-                                }
-                            )
-                        // Wire takes a direct exchange's early bytes with its HttpOpen.
-                        let held: Bytes = if direct {
-                            list.new()
-                        } else {
-                            take early
-                        }
-                        opening = Some((id, remote, direct, take held))
+                        opening = Some((id, remote, direct, clone(early)))
                     },
-                    take msg => if !front_incoming(mut sessions, take msg, output, mut port) {
+                    Deliver(
+                        take message,
+                    ) => if !front_incoming(mut sessions, take message, output, mut port) {
                         return
                     },
                 }
@@ -1652,6 +1588,9 @@ fn serve_front(take job: FrontService) waits {
             Released(id: handle, part: Read) if handle == FRONT_CONTROL_HANDLE => {},
             Released(id: handle, ..) if handle == FRONT_CONTROL_HANDLE => return,
             op => {
+                if !flush_front_notices(flush, drained) {
+                    return
+                }
                 let id = match op {
                     Ready(socket: key) => key,
                     Recv(socket: key, ..) => key,
@@ -1684,11 +1623,12 @@ pub opaque type FrontTasks {
     writing: Task[()],
     service: Task[()],
     begun: Receiver[()],
-    responses: Sender[Bytes],
+    responses: Sender[FrontOut],
+    network: Net,
 }
 
 fn start_front_sessions(
-    take stream: FrontLink,
+    take stream: PlaceFrontLink,
     tasks: Tasks,
     generation: u64,
     limit: u64,
@@ -1705,7 +1645,7 @@ fn start_front_sessions(
 // `app` is the count of Wire routes and the app router's exchange queue. The Front
 // returned for the app router shares this Place's one stream and one route table.
 fn start_place_front(
-    take stream: FrontLink,
+    take stream: PlaceFrontLink,
     tasks: Tasks,
     generation: u64,
     limit: u64,
@@ -1753,7 +1693,7 @@ fn start_place_front(
 }
 
 fn start_reader_front(
-    take stream: FrontLink,
+    take stream: PlaceFrontLink,
     tasks: Tasks,
     generation: u64,
     limit: u64,
@@ -1787,7 +1727,7 @@ fn start_reader_front(
 }
 
 fn start_front_transport(
-    take stream: FrontLink,
+    take stream: PlaceFrontLink,
     tasks: Tasks,
     generation: u64,
     limit: u64,
@@ -1816,7 +1756,15 @@ fn start_front_transport(
     let (
         responses,
         outgoing,
+    ): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(front_opening_window(limit))
+    let (
+        notices,
+        noticed,
     ): (Sender[Bytes], Receiver[Bytes]) = channel.new(front_opening_window(limit))
+    let (
+        deliveries,
+        delivered,
+    ): (Sender[(u64, FrontServiceInput)], Receiver[(u64, FrontServiceInput)]) = channel.new(1u64)
     let (
         routes,
         published,
@@ -1825,10 +1773,6 @@ fn start_front_transport(
         Some(to) => Some(channel.sender(to)),
         None => None,
     }
-    let wire_routes = match recipient {
-        Shared(n, ..) => Some(n),
-        _ => None,
-    }
     let (begun, writing_begun): (Sender[()], Receiver[()]) = channel.new(1u64)
     let ending = channel.sender(responses)
     let service = task.spawn(
@@ -1836,8 +1780,11 @@ fn start_front_transport(
         bytes service_bytes,
         FrontService(
             wire: take wire_to,
-            wire_routes,
             port: take port,
+            deliveries: take delivered,
+            tasks,
+            flush: channel.sender(notices),
+            notices: take noticed,
             output: channel.sender(responses),
             maximum: row_bytes,
             wide: wide_bytes,
@@ -1865,8 +1812,10 @@ fn start_front_transport(
             generation,
             input: take input,
             network,
+            deliveries: take deliveries,
             incoming: take recipient,
             responses: channel.sender(responses),
+            notices: take notices,
             maximum: frame_limit,
             whole: order.min(row_bytes, FRONT_WHOLE_BYTES),
         ),
@@ -1881,12 +1830,16 @@ fn start_front_transport(
             service: take service,
             begun: take writing_begun,
             responses: take ending,
+            network,
         ),
     ))
 }
 
-// A reply handed over whole has only its place in the writer's queue, so the writer ends
-// after that queue. The Front reads this link until it closes, whatever its clients do.
+// The service refuses this port, once it has forwarded every notice std.http has left it.
+const FRONT_FLUSH_PORT: u16 = 3u16
+
+// A reply handed over whole has only its place in these queues, so the writer ends after
+// both. The Front reads this link until it closes, whatever its clients do.
 pub fn finish_front_sessions(take handles: FrontTasks) waits {
     let FrontTasks(
         reading: take reading,
@@ -1894,9 +1847,11 @@ pub fn finish_front_sessions(take handles: FrontTasks) waits {
         service: take service,
         begun: take begun,
         responses: take responses,
+        network,
     ) = take handles
     if let Ok(()) = channel.try_receive(begun) {
-        let _ = channel.send(responses, list.new())
+        let _ = host.connect(network, std.net.localhost(FRONT_FLUSH_PORT), Never)
+        let _ = queue_front_output(responses, ReleaseExchange(FRONT_ENDED))
         let _ = task.join(take writing)
     } else {
         let _ = task.cancel_join(take writing)

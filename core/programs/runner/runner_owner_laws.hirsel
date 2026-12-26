@@ -1471,17 +1471,30 @@ fn law_front_begun() -> Sender[()] {
     take begun
 }
 
-fn law_front_queued(frame: Bytes) -> FrontOut {
-    let mut at = 0u64
-    let size: u64 = int.widen(result.unwrap(std.codec.take_u32(frame, mut at)))
-    assert(size == list.len(frame) - at)
-    option.unwrap(decode_front_output(list.slice(frame, at, list.len(frame))))
+fn encode_front_output(value: FrontOut) -> Option[Bytes] {
+    let mut data: Bytes = list.new()
+    match std.codec.encode((std.codec.of() : std.codec.Codec[FrontOut]), mut data, value) {
+        Ok(()) => Some(take data),
+        Error(_) => None,
+    }
+}
+
+fn decode_front_output(data: Bytes) -> Option[FrontOut] {
+    match std.codec.decode((std.codec.of() : std.codec.Codec[FrontOut]), data) {
+        Ok(take msg) if valid_front_output(msg) => Some(take msg),
+        _ => None,
+    }
+}
+
+fn law_front_next[T: codec + cross](mut input: FrontInput[T], maximum: u64) -> Option[T] waits {
+    let (take message, _) = next_front_message(mut input, maximum)?
+    Some(take message)
 }
 
 // The next write's exchange and length, once its bytes match its exchange.
-fn law_front_write(events: Receiver[Bytes]) -> Result[(u64, u64), u64] waits {
+fn law_front_write(events: Receiver[FrontOut]) -> Result[(u64, u64), u64] waits {
     loop {
-        match law_front_queued(result.unwrap(channel.receive(events))) {
+        match result.unwrap(channel.receive(events)) {
             Frames(take rows, take payload) => {
                 if list.len(rows) != 1u64 {
                     return Error(4u64)
@@ -1504,60 +1517,77 @@ fn law_front_write(events: Receiver[Bytes]) -> Result[(u64, u64), u64] waits {
     }
 }
 
-fn send_law_front_frame(mut input: WriteHalf, take msg: FrontIn) waits {
-    let mut raw_frame: Bytes = list.new()
-    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[FrontIn]), mut raw_frame, msg))
-    if !deliver_front_frame(mut input, raw_frame) {
-        fail("Front frame refused")
-    }
+fn send_law_front_frame(mut service: FrontDeliverer, take msg: FrontIn) waits {
+    assert(deliver_front(mut service, Deliver(take msg)))
+}
+
+fn open_law_front(mut service: FrontDeliverer, id: u64, take early: Bytes) waits {
+    let peer = host_front_peer(std.net.localhost(8000u16))
+    assert(deliver_front(mut service, OpenExchange(id, take peer, false, take early)))
+}
+
+type LawFrontService {
+    network: Net,
+    service: Task[()],
+    deliverer: FrontDeliverer,
+    events: Receiver[FrontOut],
+    notices: Sender[Bytes],
+}
+
+fn law_front_service(tasks: Tasks, maximum: u64, wide: u64, slots: u64) -> LawFrontService waits {
+    let (network, take port) = provide.net(bytes 131072u64)
+    let (output, take events): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(8u64)
+    let (notices, take noticed): (Sender[Bytes], Receiver[Bytes]) = channel.new(slots)
+    let (
+        take deliveries,
+        take delivered,
+    ): (Sender[(u64, FrontServiceInput)], Receiver[(u64, FrontServiceInput)]) = channel.new(1u64)
+    let service = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        FrontService(
+            wire: None,
+            port: take port,
+            deliveries: take delivered,
+            tasks,
+            flush: channel.sender(notices),
+            notices: take noticed,
+            output: take output,
+            maximum,
+            wide,
+            frame: 1052u64,
+            slots,
+        ),
+        serve_front,
+    )
+    let deliverer = result.unwrap(front_deliverer(network, take deliveries))
+    LawFrontService(
+        network,
+        service: take service,
+        deliverer: take deliverer,
+        events: take events,
+        notices: take notices,
+    )
 }
 
 @test
 fn front_sessions_keep_credit_and_writes_with_their_exchange(
     tasks: Tasks,
 ) -> Result[(), u64] waits {
-    let (network, take port) = provide.net(bytes 131072u64)
-    let (output, events): (Sender[Bytes], Receiver[Bytes]) = channel.new(8u64)
-    let service = task.spawn(
-        tasks,
-        bytes 1048576u64,
-        FrontService(
-            wire: None,
-            wire_routes: None,
-            port: take port,
-            output: take output,
-            maximum: 8u64,
-            wide: 4u64,
-            frame: 1052u64,
-            slots: 3u64,
-        ),
-        serve_front,
-    )
-    let mut control_input = result.unwrap(front_service_input(network))
-    let peer = std.net.localhost(8000u16)
+    let LawFrontService(
+        network,
+        service: take service,
+        deliverer: take control,
+        events,
+        ..,
+    ) = law_front_service(tasks, 8u64, 4u64, 3u64)
+    let mut control_input = take control
     let mut callers: List[Task[Result[Bytes, NetError]]] = list.with_capacity(3u64)
     for id in 1 .. 4u64 {
-        send_law_front_frame(
-            mut control_input,
-            Open(front_box(FrontOpen(
-                session: id,
-                peer: host_front_peer(peer),
-                method: b"GET",
-                uri: b"/",
-                route_key: None,
-                accepted_ns: 0u64,
-                trace: None,
-                caller: None,
-                credential: list.new(),
-                early: list.new(),
-            ))),
-        )
+        open_law_front(mut control_input, id, list.new())
         let stream = result.unwrap(front_virtual_socket(network))
         list.push(mut callers, task.spawn(tasks, bytes 65536u64, take stream, echo_front_exchange))
-        let Credit(
-            charged,
-            allowance,
-        ) = law_front_queued(result.unwrap(channel.receive(events))) else {
+        let Credit(charged, allowance) = result.unwrap(channel.receive(events)) else {
             return Error(1u64)
         }
         if charged != id || allowance != 8u64 {
@@ -1565,25 +1595,11 @@ fn front_sessions_keep_credit_and_writes_with_their_exchange(
         }
     }
     // No room is left, and no handler sees the fourth request.
-    send_law_front_frame(
-        mut control_input,
-        Open(front_box(FrontOpen(
-            session: 4u64,
-            peer: host_front_peer(peer),
-            method: b"GET",
-            uri: b"/",
-            route_key: None,
-            accepted_ns: 0u64,
-            trace: None,
-            caller: None,
-            credential: list.new(),
-            early: list.new(),
-        ))),
-    )
+    open_law_front(mut control_input, 4u64, list.new())
     let Error(_) = front_virtual_socket(network) else {
         return Error(11u64)
     }
-    let Busy(4u64) = law_front_queued(result.unwrap(channel.receive(events))) else {
+    let Busy(4u64) = result.unwrap(channel.receive(events)) else {
         return Error(12u64)
     }
     let mut spans: List[(u64, u64)] = list.with_capacity(2u64)
@@ -1640,43 +1656,19 @@ fn probe_then_read_front_twice(take stream: Socket) -> Result[Bytes, NetError] w
 fn front_read_after_a_probe_grants_at_least_the_rest_of_its_room(
     tasks: Tasks,
 ) -> Result[(), u64] waits {
-    let (network, take port) = provide.net(bytes 131072u64)
-    let (output, events): (Sender[Bytes], Receiver[Bytes]) = channel.new(8u64)
-    let service = task.spawn(
-        tasks,
-        bytes 1048576u64,
-        FrontService(
-            wire: None,
-            wire_routes: None,
-            port: take port,
-            output: take output,
-            maximum: 1024u64,
-            wide: 0u64,
-            frame: 1052u64,
-            slots: 1u64,
-        ),
-        serve_front,
-    )
-    let mut control_input = result.unwrap(front_service_input(network))
-    send_law_front_frame(
-        mut control_input,
-        Open(front_box(FrontOpen(
-            session: 1u64,
-            peer: host_front_peer(std.net.localhost(8000u16)),
-            method: b"GET",
-            uri: b"/",
-            route_key: None,
-            accepted_ns: 0u64,
-            trace: None,
-            caller: None,
-            credential: list.new(),
-            early: list.new(),
-        ))),
-    )
+    let LawFrontService(
+        network,
+        service: take service,
+        deliverer: take control,
+        events,
+        ..,
+    ) = law_front_service(tasks, 1024u64, 0u64, 1u64)
+    let mut control_input = take control
+    open_law_front(mut control_input, 1u64, list.new())
     let stream = result.unwrap(front_virtual_socket(network))
     let reader = task.spawn(tasks, bytes 65536u64, take stream, probe_then_read_front_twice)
     for (least, most, data) in [(1u64, 1u64, b"a"), (7u64, 1024u64, b"b")] {
-        let msg = law_front_queued(result.unwrap(channel.receive(events)))
+        let msg = result.unwrap(channel.receive(events))
         let Credit(1u64, n) = msg else {
             return Error(1u64)
         }
@@ -1689,12 +1681,71 @@ fn front_read_after_a_probe_grants_at_least_the_rest_of_its_room(
     if data != b"ab" {
         return Error(4u64)
     }
-    let ReleaseExchange(1u64) = law_front_queued(result.unwrap(channel.receive(events))) else {
+    let ReleaseExchange(1u64) = result.unwrap(channel.receive(events)) else {
         return Error(5u64)
     }
     let _ = take control_input
     result.unwrap(task.join(take service))
     Ok(())
+}
+
+@test
+fn front_decisions_reach_idle_sockets_in_order(tasks: Tasks) waits {
+    let LawFrontService(
+        service: take service,
+        deliverer: take control,
+        events,
+        notices,
+        ..,
+    ) = law_front_service(tasks, 8u64, 0u64, 1u64)
+    assert(acknowledge_front_decision(1u64, notices, Switched))
+    let Upgraded(1u64) = result.unwrap(channel.receive(events)) else {
+        fail("the dialer never saw its upgrade")
+    }
+    assert(acknowledge_front_decision(2u64, notices, SecretFreeReply))
+    assert(queue_front_final(2u64, notices, b"head", b"body"))
+    assert(acknowledge_front_decision(3u64, notices, Reuse))
+    let DeclaredSecretFree(2u64) = result.unwrap(channel.receive(events)) else {
+        fail("the declaration did not precede the reply")
+    }
+    let Final(2u64, reply) = result.unwrap(channel.receive(events)) else {
+        fail("the reply did not precede reuse")
+    }
+    assert(reply == b"headbody")
+    let Reusable(3u64) = result.unwrap(channel.receive(events)) else {
+        fail("the last decision needed a socket operation")
+    }
+    let _ = take control
+    result.unwrap(task.join(take service))
+}
+
+@test
+fn front_forwards_a_whole_reply_before_its_exchange_is_released(tasks: Tasks) waits {
+    let LawFrontService(
+        network,
+        service: take service,
+        deliverer: take control,
+        events,
+        notices,
+    ) = law_front_service(tasks, 8u64, 0u64, 1u64)
+    let mut control_input = take control
+    open_law_front(mut control_input, 1u64, list.new())
+    let stream = result.unwrap(front_virtual_socket(network))
+    assert(acknowledge_front_decision(1u64, notices, SecretFreeReply))
+    assert(queue_front_final(1u64, notices, b"head", b"body"))
+    drop(take stream)
+    let DeclaredSecretFree(1u64) = result.unwrap(channel.receive(events)) else {
+        fail("the decision was lost or passed over")
+    }
+    let Final(1u64, reply) = result.unwrap(channel.receive(events)) else {
+        fail("the reply was lost or passed over")
+    }
+    assert(reply == b"headbody")
+    let ReleaseExchange(1u64) = result.unwrap(channel.receive(events)) else {
+        fail("the exchange was not released")
+    }
+    let _ = take control_input
+    result.unwrap(task.join(take service))
 }
 
 type PausedFrontReader: send {
@@ -1740,40 +1791,16 @@ fn front_reads_stay_whole_and_bounded_from_an_uneven_start_to_a_close(
     tasks: Tasks,
 ) -> Result[(), u64] waits {
     let window = 8u64
-    let (network, take port) = provide.net(bytes 131072u64)
-    let (output, events): (Sender[Bytes], Receiver[Bytes]) = channel.new(8u64)
-    let service = task.spawn(
-        tasks,
-        bytes 1048576u64,
-        FrontService(
-            wire: None,
-            wire_routes: None,
-            port: take port,
-            output: take output,
-            maximum: window,
-            wide: 0u64,
-            frame: 1052u64,
-            slots: 1u64,
-        ),
-        serve_front,
-    )
-    let mut control_input = result.unwrap(front_service_input(network))
+    let LawFrontService(
+        network,
+        service: take service,
+        deliverer: take control,
+        events,
+        ..,
+    ) = law_front_service(tasks, window, 0u64, 1u64)
+    let mut control_input = take control
     let mut sent = 3u64
-    send_law_front_frame(
-        mut control_input,
-        Open(front_box(FrontOpen(
-            session: 1u64,
-            peer: host_front_peer(std.net.localhost(8000u16)),
-            method: b"POST",
-            uri: b"/",
-            route_key: None,
-            accepted_ns: 0u64,
-            trace: None,
-            caller: None,
-            credential: list.new(),
-            early: law_front_sequence(0u64, sent),
-        ))),
-    )
+    open_law_front(mut control_input, 1u64, law_front_sequence(0u64, sent))
     let stream = result.unwrap(front_virtual_socket(network))
     let (paused, pauses): (Sender[()], Receiver[()]) = channel.new(1u64)
     let (resume, resumes): (Sender[()], Receiver[()]) = channel.new(1u64)
@@ -1785,7 +1812,7 @@ fn front_reads_stay_whole_and_bounded_from_an_uneven_start_to_a_close(
     )
     result.unwrap(channel.receive(pauses))
     for round in 0u64 .. 6u64 {
-        let Credit(1u64, grant) = law_front_queued(result.unwrap(channel.receive(events))) else {
+        let Credit(1u64, grant) = result.unwrap(channel.receive(events)) else {
             return Error(1u64)
         }
         assert(grant != 0u64 && grant <= window)
@@ -1823,8 +1850,18 @@ fn front_reads_stay_whole_and_bounded_from_an_uneven_start_to_a_close(
     Ok(())
 }
 
-// A control service that refuses its first delivered frame and accepts every later one.
-fn refuse_first_front_frame(take served: Served[NetOp]) waits {
+fn law_front_number(request: Call[NetOp]) -> u64 {
+    let mut raw: Bytes = list.with_capacity(8u64)
+    provide.payload(request, 1u64, mut raw)
+    let mut at = 0u64
+    result.unwrap(std.codec.take_u64(raw, mut at))
+}
+
+// A control service that refuses its first delivery and accepts every later one.
+fn refuse_first_front_frame(
+    take served: Served[NetOp],
+    take deliveries: Receiver[(u64, FrontServiceInput)],
+) waits {
     let mut port = take served
     let mut sends = 0u64
     let mut next_id = 100u64
@@ -1836,7 +1873,9 @@ fn refuse_first_front_frame(take served: Served[NetOp]) waits {
             },
             Send(prefix: count, ..) => {
                 sends += 1u64
-                let reply: NetReply = if sends == 1u64 {
+                let reply: NetReply = if sends == 1u64
+                    || option
+                        .is_none(numbered_front_delivery(deliveries, law_front_number(request))) {
                     Failed(Reset)
                 } else {
                     Count(count)
@@ -1856,8 +1895,8 @@ fn refuse_first_front_frame(take served: Served[NetOp]) waits {
     }
 }
 
-fn law_front_open(id: u64) -> Bytes {
-    let open: FrontIn = Open(front_box(FrontOpen(
+fn law_front_open(id: u64) -> FrontIn {
+    Open(front_box(FrontOpen(
         session: id,
         peer: host_front_peer(std.net.localhost(8000u16)),
         method: b"GET",
@@ -1869,20 +1908,30 @@ fn law_front_open(id: u64) -> Bytes {
         credential: list.new(),
         early: list.new(),
     )))
-    let mut raw_frame: Bytes = list.new()
-    result
-        .unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[FrontIn]), mut raw_frame, open))
-    raw_frame
 }
 
 @test
 fn front_refused_delivery_ends_only_its_leg(tasks: Tasks, _clock: Clock) -> Result[(), u64] waits {
     let (network, take port) = provide.net(bytes 131072u64)
-    let service = task.spawn(tasks, bytes 1048576u64, take port, refuse_first_front_frame)
-    let (to, take inbox) = result.unwrap(front_link_inbox(1024u64))
-    let mut link: FrontOutput = Mail(conn.client(to))
+    let (
+        deliveries,
+        delivered,
+    ): (Sender[(u64, FrontServiceInput)], Receiver[(u64, FrontServiceInput)]) = channel.new(1u64)
+    let service = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        take port,
+        take delivered,
+        refuse_first_front_frame,
+    )
+    let (
+        take to,
+        take inbox,
+    ): (core.Client[FrontIn], Inbox[FrontIn]) = result.unwrap(front_link_inbox(1024u64))
+    let mut link: FrontOutput[FrontIn] = Mail(take to)
     let (incoming, admitted): (Sender[FrontAdmission], Receiver[FrontAdmission]) = channel.new(4u64)
-    let (responses, replies): (Sender[Bytes], Receiver[Bytes]) = channel.new(4u64)
+    let (responses, replies): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(4u64)
+    let (notices, _noticed): (Sender[Bytes], Receiver[Bytes]) = channel.new(4u64)
     let receiver = task.spawn(
         tasks,
         bytes 1048576u64,
@@ -1890,19 +1939,21 @@ fn front_refused_delivery_ends_only_its_leg(tasks: Tasks, _clock: Clock) -> Resu
             generation: 1u64,
             input: Mail(take inbox),
             network,
+            deliveries: take deliveries,
             incoming: Place(take incoming),
             responses: take responses,
+            notices: take notices,
             maximum: 1024u64,
             whole: 0u64,
         ),
         receive_front,
     )
     for id in 1 .. 3u64 {
-        if !write_front_frame(mut link, law_front_open(id), 1024u64) {
+        if !send_front_message(mut link, law_front_open(id), 1024u64) {
             return Error(1u64)
         }
     }
-    let Close(1u64, 0u16) = law_front_queued(result.unwrap(channel.receive(replies))) else {
+    let Close(1u64, 0u16) = result.unwrap(channel.receive(replies)) else {
         return Error(2u64)
     }
     let Ok(HttpOpen(take exchange, _)) = channel.receive(admitted) else {
@@ -1912,10 +1963,8 @@ fn front_refused_delivery_ends_only_its_leg(tasks: Tasks, _clock: Clock) -> Resu
         return Error(4u64)
     }
     let _ = take exchange
-    // An undecodable frame ends the receiver, which releases the control socket.
-    if !write_front_frame(mut link, b"\xff\xff", 1024u64) {
-        return Error(5u64)
-    }
+    // The end of its link ends the receiver, which releases the control socket.
+    drop(take link)
     result.unwrap(task.join(take receiver))
     result.unwrap(task.join(take service))
     Ok(())
@@ -1974,7 +2023,7 @@ fn front_group_routes_pipelined_http_and_upgrade(
         serve_group_law,
     )
     let (take source, take sink) = net.split(take place)
-    let mut input = take source
+    let mut input: FrontInput[FrontIn] = Stream(take source)
     let mut output = take sink
     let declarations = [
         ("GET", "/hirsel"),
@@ -1987,7 +2036,7 @@ fn front_group_routes_pipelined_http_and_upgrade(
     for (method, pattern) in declarations {
         list.push(mut table, (string.from(method), string.from(pattern)))
     }
-    group_law_output(mut output, Routes(take table))
+    group_law_output(mut output, Routes(front_seal(table)))
     let client = result.unwrap(host.connect(n, address, Never))
     let (take client_input, take client_output) = net.split(take client)
     let mut downstream = take client_output
@@ -2014,7 +2063,7 @@ fn front_group_routes_pipelined_http_and_upgrade(
         None,
     ))
     for i in 0 .. 5u64 {
-        let opened = front_input(mut input, 4096u64)
+        let opened = law_front_next(mut input, 4096u64)
         let (id, peer, take method, take uri, key) = match take opened {
             Some(Open(take open_box)) => match unbox_front(take open_box) {
                 FrontOpen(
@@ -2050,7 +2099,7 @@ fn front_group_routes_pipelined_http_and_upgrade(
             group_law_output(mut output, Credit(id, grant))
             let stop_at = list.len(collected) + grant
             while list.len(collected) < stop_at {
-                let Some(Chunk(take spans, take part)) = front_input(mut input, 4096u64) else {
+                let Some(Chunk(take spans, take part)) = law_front_next(mut input, 4096u64) else {
                     return Error(3u64)
                 }
                 if list.len(spans) != 1u64 || spans[0u64] != (id, list.len(part)) {
@@ -2070,7 +2119,7 @@ fn front_group_routes_pipelined_http_and_upgrade(
         let mut spans: List[(u64, u64)] = list.new()
         list.push(mut spans, (id, list.len(reply)))
         group_law_output(mut output, Frames(take spans, clone(reply)))
-        let Some(Written(got, count)) = front_input(mut input, 4096u64) else {
+        let Some(Written(got, count)) = law_front_next(mut input, 4096u64) else {
             return Error(6u64)
         }
         if got != id || count != list.len(reply) {
@@ -2083,7 +2132,7 @@ fn front_group_routes_pipelined_http_and_upgrade(
         if key == 0u64 {
             group_law_output(mut output, Upgraded(id))
             group_law_output(mut output, Credit(id, 5u64))
-            let Some(Chunk(_, take tail)) = front_input(mut input, 4096u64) else {
+            let Some(Chunk(_, take tail)) = law_front_next(mut input, 4096u64) else {
                 return Error(9u64)
             }
             if tail != b"early" {
@@ -2243,15 +2292,13 @@ fn front_idle_fence_preserves_partial_head(
     let mut output = take sink
     let mut published: List[(String, String)] = list.new()
     list.push(mut published, ("GET", "/probe"))
-    let send = scoped fn(mut writer: FrontOutput, take msg: FrontOut) -> bool waits {
-        let data = option.unwrap(encode_front_output(msg))
-        write_front_frame(mut writer, data, 4096u64)
+    let send = scoped fn(mut writer: FrontOutput[FrontOut], take msg: FrontOut) -> bool waits {
+        send_front_message(mut writer, take msg, 4096u64)
     }
-    let receive = scoped fn(mut reader: FrontInput) -> Option[FrontIn] waits {
-        let data = next_front_frame(mut reader, 4096u64)?
-        decode_front_input(data)
+    let receive = scoped fn(mut reader: FrontInput[FrontIn]) -> Option[FrontIn] waits {
+        law_front_next(mut reader, 4096u64)
     }
-    if !send(mut output, Routes(take published)) {
+    if !send(mut output, Routes(front_seal(published))) {
         return Error(1u64)
     }
     let partial = result.unwrap(host.connect(n, address, Never))
@@ -2343,22 +2390,21 @@ fn front_idle_fence_preserves_partial_head(
 }
 
 type FramedLaw {
-    input: FrontInput,
-    output: FrontOutput,
+    input: FrontInput[FrontIn],
+    output: FrontOutput[FrontOut],
     address: Addr,
     group: Task[()],
     frame: u64,
 }
 
 fn framed_law_send(mut law: FramedLaw, take msg: FrontOut) waits {
-    let data = option.unwrap(encode_front_output(msg))
-    if !write_front_frame(mut law.output, data, law.frame) {
+    if !send_front_message(mut law.output, take msg, law.frame) {
         fail("the Front left")
     }
 }
 
 fn framed_law_receive(mut law: FramedLaw) -> FrontIn waits {
-    option.unwrap(decode_front_input(option.unwrap(next_front_frame(mut law.input, law.frame))))
+    option.unwrap(law_front_next(mut law.input, law.frame))
 }
 
 fn framed_law_frame(first: u8, payload: Bytes) -> Bytes {
@@ -2615,10 +2661,7 @@ fn every_front_admission_source_blocks_idle(tasks: Tasks) -> Result[(), u64] wai
         ),
     ))
     let mut output = take sink
-    let codec: std.codec.Codec[FrontIn] = std.codec.of()
-    let mut payload: Bytes = list.new()
-    result.unwrap(std.codec.encode(codec, mut payload, AcceptParked(6u64, 0u64, 0u64)))
-    if !write_front_frame(mut output, payload, 4096u64) {
+    if !send_front_message(mut output, AcceptParked(6u64, 0u64, 0u64), 4096u64) {
         return Error(10u64)
     }
     if let Ok(_) = channel.receive(front.incoming) {
@@ -2630,8 +2673,8 @@ fn every_front_admission_source_blocks_idle(tasks: Tasks) -> Result[(), u64] wai
 
 type SwapLawFront {
     control: FrontControl,
-    input: FrontInput,
-    output: FrontOutput,
+    input: FrontInput[FrontIn],
+    output: FrontOutput[FrontOut],
     group: Task[Result[(), NetError]],
 }
 
@@ -2705,15 +2748,14 @@ fn swap_law_front_config(
     SwapLawFront(control: take control, input: take input, output: take output, group: take group)
 }
 
-fn swap_law_send(mut writer: FrontOutput, take msg: FrontOut) waits {
-    if !write_front_frame(mut writer, option.unwrap(encode_front_output(msg)), 4096u64) {
+fn swap_law_send(mut writer: FrontOutput[FrontOut], take msg: FrontOut) waits {
+    if !send_front_message(mut writer, take msg, 4096u64) {
         fail("Front stream closed before withdrawal")
     }
 }
 
-fn swap_law_receive(mut reader: FrontInput) -> FrontIn waits {
-    let data = option.unwrap(next_front_frame(mut reader, 4096u64))
-    option.unwrap(decode_front_input(data))
+fn swap_law_receive(mut reader: FrontInput[FrontIn]) -> FrontIn waits {
+    option.unwrap(law_front_next(mut reader, 4096u64))
 }
 
 fn swap_law_request(n: Net, addr: Addr, target: Bytes) -> ReadHalf waits {
@@ -2730,8 +2772,8 @@ fn swap_law_request(n: Net, addr: Addr, target: Bytes) -> ReadHalf waits {
 }
 
 fn swap_law_reply(
-    mut input: FrontInput,
-    mut output: FrontOutput,
+    mut input: FrontInput[FrontIn],
+    mut output: FrontOutput[FrontOut],
     id: u64,
     response: Bytes,
     take socket: ReadHalf,
@@ -2769,7 +2811,7 @@ fn front_withdrawal_keeps_sessions_and_transfers_backlog(
     let mut old_output = take old_sink
     let mut table: List[(String, String)] = list.new()
     list.push(mut table, ("GET", "/{name}"))
-    swap_law_send(mut old_output, Routes(clone(table)))
+    swap_law_send(mut old_output, Routes(front_seal(clone(table))))
     let held = swap_law_request(n, address, b"/held")
     let Open(take held_open) = swap_law_receive(mut old_input) else {
         return Error(1u64)
@@ -2804,7 +2846,7 @@ fn front_withdrawal_keeps_sessions_and_transfers_backlog(
     ) = swap_law_front(take next, tasks, c, 3u64, None)
     let mut new_input = take new_source
     let mut new_output = take new_sink
-    swap_law_send(mut new_output, Routes(take table))
+    swap_law_send(mut new_output, Routes(front_seal(table)))
     let Open(take open_a) = swap_law_receive(mut new_input) else {
         return Error(3u64)
     }
