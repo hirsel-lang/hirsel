@@ -2572,7 +2572,19 @@ fn literal_and_pushes(ty: String, n: u64) -> String {
     }
     let literal = "fn a(x: u64) -> List[\(ty)] {\n\(made)    [\(items)]\n}\n"
     let empty = "    let mut xs: List[\(ty)] = list.with_capacity(\(n))\n"
-    "\(literal)fn b(x: u64) -> List[\(ty)] {\n\(made)\(empty)\(pushed)    xs\n}\n"
+    // Both constructors can unwind to a caller. At process exit header cleanup is unobservable.
+    let caught =
+        #|fn caught(literal: bool) -> Result[Result[u64, Causes], Capacity] {
+        #|    isolate(fn() -> u64 { if literal { list.len(a(7)) } else { list.len(b(7)) } })
+        #|}
+        #|
+    "\(literal)fn b(x: u64) -> List[\(ty)] {\n\(made)\(empty)\(pushed)    xs\n}\n\(caught)"
+}
+
+fn vm_with_room(room: u64) -> RnVm {
+    let mut vm = rn_vm()
+    rn_store(mut vm, native.LIMIT, RN_NONE - room)
+    vm
 }
 
 // What body `k` gives in `room` bytes: its result, status, charge, live blocks and memory.
@@ -2582,8 +2594,7 @@ fn left_behind(
     args: List[u64],
     room: u64,
 ) -> (Option[List[u64]], u64, u64, u64, List[u64]) {
-    let mut vm = rn_vm()
-    rn_store(mut vm, native.LIMIT, RN_NONE - room)
+    let mut vm = vm_with_room(room)
     let result = rn_body(mut vm, bodies, k, args)
     let mut memory: List[u64] = list.new()
     for w in 0u64 .. (vm.next - RN_HEAP) / 8 {
@@ -2593,32 +2604,42 @@ fn left_behind(
     (result, vm.status, rn_load(vm, native.LIMIT), map.len(vm.live), memory)
 }
 
+fn text_list_consumer(text: String, f: String) -> (check.Checked, List[ir.Body]) {
+    rn_lowered(
+        "\(text)fn main() -> u64 {\n    let xs = \(f)(7)\n    let mut n = 0u64\n    for s in xs { n = n * 3 + list.len(string.as_bytes(s)) }\n    n\n}\n",
+    )
+}
+
 @test
 fn a_list_literal_leaves_the_memory_and_refusal_its_pushes_leave() {
     let rooms: List[u64] = [RN_NONE, 0, 8, 31, 32, 39, 40, 200, 500, 1500]
     for n in [0u64, 1u64, 3u64, 4u64, 5u64, 8u64, 9u64, 16u64, 17u64, 40u64] {
-        for ty in ["u8", "u64", "(u64, u8, u64)", "()"] {
+        for (ty, size) in [("u8", 1u64), ("u64", 8u64), ("(u64, u8, u64)", 17u64), ("()", 0u64)] {
             let bodies = cost_bodies(literal_and_pushes(ty, n))
+            let charge = (n * size + 7) / 8 * 8
             for room in rooms {
-                if left_behind(bodies, 0, [7], room) != left_behind(bodies, 1, [7], room) {
+                let literal = left_behind(bodies, 0, [7], room)
+                if literal != left_behind(bodies, 1, [7], room) {
                     fail("\(n) of \(ty) in \(room)")
+                }
+                if room < charge {
+                    assert(literal.0 == None)
+                    assert(literal.1 == 7 && literal.2 == RN_NONE - room && literal.3 == 0)
+                } else {
+                    assert(
+                        literal.0 != None && literal.1 == 0 && literal.2 == RN_NONE - room + charge,
+                    )
                 }
             }
         }
         // Elements that own storage, and what a refused growth leaves of them.
         let text = literal_and_pushes("String", n)
+        let (a, literal) = text_list_consumer(text, "a")
+        let (b, pushes) = text_list_consumer(text, "b")
         for room in rooms {
-            let mut ran: List[(Option[List[u64]], u64)] = list.new()
-            for f in ["a", "b"] {
-                let mut vm = rn_vm()
-                rn_store(mut vm, native.LIMIT, RN_NONE - room)
-                let got = rn_run_in(
-                    "\(text)fn main() -> u64 {\n    let xs = \(f)(7)\n    let mut n = 0u64\n    for s in xs { n = n * 3 + list.len(string.as_bytes(s)) }\n    n\n}\n",
-                    take vm,
-                )
-                list.push(mut ran, (clone(got.result), got.leaked))
-            }
-            if ran[0] != ran[1] {
+            let x = rn_start_in(vm_with_room(room), a, literal)
+            let y = rn_start_in(vm_with_room(room), b, pushes)
+            if x.result != y.result || x.leaked != 0 || y.leaked != 0 {
                 fail("\(n) texts in \(room)")
             }
         }
