@@ -7,8 +7,48 @@ own tools (`rt-build`) and the GNU tools.
 - `darwin/<library>.symbols`, `ios/<library>.symbols` and `linux/<library>.symbols`:
   the audited FFI-3 imports for each supported library. See [Link kit](#link-kit).
 - `system-libraries.json`: the libraries a package may declare.
+- [system-abi.json](system-abi.json) describes the fixed desktop service calls.
 - `apple-targets.json`: the Apple target records.
 - `native.lock.json`: the pinned downloads.
+
+## Desktop service catalog
+
+Select `targets[triple]` for the calling convention and all `providers` with
+the matching platform. Version 1 uses LP64 little-endian layouts. `floors`
+names host versions. `frame`, `graphics` and `pcm` define the shared argument
+rows, transport results and callback lifetime rules. Each provider declares
+its service, thread, exact system libraries and `bindings` keyed by manifest
+binding ID. A binding records its local name, Hirsel header after the name,
+and either a direct entry or a closed operation. Layouts are
+`[sizeof, alignment, {field: byteOffset}]` for the fields the plan uses.
+
+The `entries` keys name fixed calls, data or native operations. `Direct` and
+`FixedData` carry the exact linker spelling, per triple for glibc. A data
+access takes the address or loads the exported object once. `Vulkan` uses
+the entry key as its literal command. `InterfaceMethod` checks the SPA
+receiver and method table before calling the slot with callback data.
+`ObjC` supplies the complete fixed prototype for the message send.
+`CallbackOrOwner` covers trampolines, owner operations and bounded copies.
+The catalog supplies declarations. It does not activate a live provider.
+
+Only entries with an explicit `id` are packet cases. These u32 IDs are stable
+within a provider. `packet.cases` gives inclusive ranges per binding.
+For Vulkan, match family, name and the mask implied by `shape`. The three
+`memcpy` projections name the shared direct `entry`. For Metal, match
+`target`, the selector (defaulting to the entry key) and `returns`, then
+validate operands and receiver membership. Never infer IDs from JSON order.
+
+Each kit carries both JSON files beside the maps in `toolchain/linux` and
+`toolchain/targets/aarch64-apple-darwin/system`. Each directory's
+`lists.sha256` binds both files into the existing foreign input identity.
+Run `python3 -B tools/native-toolchain/link_kit.py --check-system-abi` to
+check the catalog against source maps. Append a staged `toolchain` directory
+to verify the packed bytes and both indexes as well.
+
+The six added ELF functions were checked with `readelf --dyn-syms -W` on
+Debian bookworm amd64 and arm64 packages `libwayland-client0 1.21.0-1`,
+`libxkbcommon0 1.5.0-1` and `libpipewire-0.3-0 0.3.65-3+deb12u1`.
+The PipeWire and SPA offsets come from the matching development headers.
 
 ## Additional native inputs
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the Apple link stubs.
+"""Check the desktop ABI catalog or generate the Apple link stubs.
 
 The kit holds TBD v4 stubs generated from Hirsel's own symbol lists. Zig's
 pinned libSystem.tbd checks the macOS libSystem names. The iOS SDK link checks
@@ -119,6 +119,125 @@ def system_list(path, library, identity, floor=None):
     if row["install_name" if floor else "soname"] != identity or floor and row["floor"] != floor:
         raise SystemExit(f"{path}: wrong install name or floor for {library}")
     return row
+
+
+def unique_fields(pairs):
+    row = dict(pairs)
+    if len(row) != len(pairs):
+        raise SystemExit("duplicate JSON field in system catalog or symbol map")
+    return row
+
+
+def system_maps(root, registry, abi, toolchain):
+    maps = {}
+    for platform, directory, base in (("linux", "linux", "glibc"),
+                                      ("darwin", "targets/aarch64-apple-darwin/system", "libSystem")):
+        paths = sorted(p for p in (root / platform).glob("*.symbols") if p.name != "Security.symbols")
+        if {p.stem for p in paths} != set(registry[platform]) | {base}:
+            raise SystemExit(f"{platform}: symbol maps disagree with system-libraries.json")
+        if toolchain:
+            staged = toolchain / directory
+            sources = [*paths, root / "system-abi.json", root / "system-libraries.json"]
+            digests = {p.name: sha256(p) for p in sources}
+            index = "".join(f"{digest}  {name}\n" for name, digest in digests.items())
+            if (staged / "lists.sha256").read_text() != index or (staged / "Security.symbols").exists():
+                raise SystemExit(f"{directory}: wrong system list index or runtime-only list")
+            for name, digest in digests.items():
+                if sha256(staged / name) != digest:
+                    raise SystemExit(f"{directory}: staged {name} differs from source")
+        for path in paths:
+            row = maps[platform, path.stem] = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+            if platform == "darwin":
+                if row["install_name"] != darwin_libraries(registry)[path.stem] or row["floor"] != abi["floors"]["darwin"]:
+                    raise SystemExit(f"{path}: wrong Darwin identity")
+            elif row["floor"] != abi["floors"]["linux"][path.stem]:
+                raise SystemExit(f"{path}: wrong Linux floor")
+            elif path.stem != base and list(row["symbols"]) != sorted(row["symbols"]):
+                raise SystemExit(f"{path}: unsorted symbols")
+    return maps
+
+
+def check_abi_entry(plan, targets, maps, name, entry):
+    entries, platform = plan["entries"], plan["platform"]
+    kind = entry["kind"]
+    prototype = entries[entry["entry"]] if "entry" in entry else entry
+    if kind != "FixedData" and name != "objc_msgSend" and not prototype.get("signature"):
+        raise SystemExit(f"{name}: missing native signature")
+    if kind == "Vulkan":
+        resolver = {"instance": "vkGetInstanceProcAddr", "device": "vkGetDeviceProcAddr"}[entry["scope"]]
+        if entry["resolver"] != resolver or entries[resolver]["kind"] != "Direct":
+            raise SystemExit(f"{name}: wrong Vulkan resolver")
+    elif kind == "ObjC":
+        selector = entry.get("selector", name)
+        if (not entry["receivers"] or selector.count(":") + 1 != entry["signature"].count(",")
+                or entries[plan["dispatch"]["messenger"]]["prototypeFrom"] != kind):
+            raise SystemExit(f"{name}: invalid Objective-C prototype")
+    elif kind in ("Direct", "FixedData"):
+        lib, symbol = entry["library"], entry["symbol"]
+        row = maps[platform, lib]
+        wanted = "function" if kind == "Direct" else "object"
+        if kind == "FixedData" and entry["access"] not in ("address", "load"):
+            raise SystemExit(f"{name}: unknown data projection")
+        for target in targets:
+            if lib == "glibc":
+                export = row["targets"][target]["libc.so.6"].get(symbol[target])
+            else:
+                export = row["symbols"].get(symbol)
+            if not export or not (export["kind"] == wanted or platform == "darwin" and export["kind"] is None):
+                raise SystemExit(f"{target}: missing {lib} {wanted} {symbol}")
+            if lib == "wayland-client" and kind == "FixedData" and export["size"] != plan["layouts"]["wl_interface"][0]:
+                raise SystemExit(f"{name}: wrong interface size")
+    elif kind not in ("InterfaceMethod", "CallbackOrOwner"):
+        raise SystemExit(f"{name}: unknown system entry kind {kind}")
+
+
+def check_system_abi(toolchain=None):
+    """Resolve the closed catalog against its source lists and optional staged copies."""
+    root = Path(__file__).resolve().parent
+
+    def read(path):
+        return json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+
+    abi = read(root / "system-abi.json")
+    registry = read(root / "system-libraries.json")
+    if abi["version"] != 1 or set(abi["providers"]) != {
+            "gfx/vulkan@0", "gfx/metal@1", "miniaudio/coreaudio@1", "miniaudio/pipewire@1"}:
+        raise SystemExit("incomplete system ABI catalog")
+    maps = system_maps(root, registry, abi, toolchain)
+    for provider, plan in abi["providers"].items():
+        platform, entries = plan["platform"], plan["entries"]
+        targets = {t for t, spec in abi["targets"].items() if spec["platform"] == platform}
+        base = "glibc" if platform == "linux" else "libSystem"
+        used = {e["library"] for e in entries.values() if "library" in e} - {base}
+        if not targets or sorted(used) != plan["system"] or not used <= registry[platform].keys():
+            raise SystemExit(f"{provider}: wrong system library set")
+        for key, binding in (plan["bindings"] | entries).items():
+            if "entry" in binding and entries.get(binding["entry"], {}).get("kind") != "Direct":
+                raise SystemExit(f"{provider}: unresolved direct entry for {key}")
+        ids = [e["id"] for e in entries.values() if "id" in e]
+        if provider == "gfx/metal@1":
+            keys = {(e["target"], e.get("selector", name), e["returns"])
+                    for name, e in entries.items() if "id" in e}
+            if len(keys) != len(ids) or len(keys) != 233:
+                raise SystemExit(f"{provider}: incomplete or duplicate Objective-C call shape")
+        cases = plan.get("packet", {}).get("cases", {})
+        expected = {i for spans in cases.values() for lo, hi in spans for i in range(lo, hi + 1)}
+        if (len(ids) != len(set(ids)) or set(ids) != expected
+                or not cases.keys() <= plan["bindings"].keys()):
+            raise SystemExit(f"{provider}: duplicate or missing packet case")
+        for name, entry in entries.items():
+            check_abi_entry(plan, targets, maps, name, entry)
+    for lib, names in {
+        "wayland-client": ["wl_proxy_add_dispatcher"],
+        "xkbcommon": ["xkb_keymap_new_from_buffer@@V_0.5.0"],
+        "pipewire-0.3": ["pw_stream_new", "pw_stream_add_listener", "pw_stream_disconnect", "pw_properties_new_dict"],
+    }.items():
+        lines = (root / "linux" / f"{lib}.symbols").read_text().splitlines()
+        imports = {e["symbol"] for plan in abi["providers"].values() for e in plan["entries"].values()
+                   if e.get("library") == lib and e["kind"] == "Direct"}
+        for name in names:
+            if name not in imports or f'    "{name}": {{"kind":"function"}},' not in lines:
+                raise SystemExit(f"{lib}: missing or malformed function {name}")
 
 
 def refused_darwin_symbol(name):
@@ -256,6 +375,13 @@ def ios_kit(output):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Write the iOS link stubs and SDK reference lists.")
-    parser.add_argument("output", type=Path)
-    ios_kit(parser.parse_args().output)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-system-abi", action="store_true", help="check sources and optionally a staged toolchain directory")
+    parser.add_argument("output", type=Path, nargs="?")
+    args = parser.parse_args()
+    if args.check_system_abi:
+        check_system_abi(args.output)
+    elif args.output:
+        ios_kit(args.output)
+    else:
+        parser.error("provide the iOS output directory or --check-system-abi")
