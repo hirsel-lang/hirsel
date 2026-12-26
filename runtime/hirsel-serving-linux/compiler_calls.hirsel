@@ -1,11 +1,39 @@
 @private_kernel
-fn worker_free_seat(job: u64) noalloc {
+fn worker_check_orphan(s: u64, leader: u64) noalloc {
+    // Nobody is left to want a worker whose own caller has gone too.
+    if leader != 0 && worker_follower(s, leader) == 0 {
+        let l = rt.borrow(WorkerJob, leader)
+        if l.gone != 0 && l.running != 0 {
+            worker_kill(leader, 8)
+        }
+    }
+}
+
+@private_kernel
+fn worker_take_seat(job: u64) -> u64 noalloc {
     let j = rt.borrow_mut(WorkerJob, job)
+    let seat = worker_seat_of(j.binding)
     j.data = 0
-    if j.seat != 0 {
-        let seat = rt.borrow_mut(WorkerSeat, j.seat)
-        seat.taken = 0
-        j.seat = 0
+    if seat != 0 {
+        j.binding = None
+    }
+    seat
+}
+
+@private_kernel
+fn worker_unbind(s: u64, job: u64) noalloc {
+    let j = rt.borrow_mut(WorkerJob, job)
+    let binding = j.binding
+    j.data = 0
+    j.binding = None
+    match binding {
+        None => {},
+        Seat(seat) => {
+            let s_seat = rt.borrow_mut(WorkerSeat, seat)
+            s_seat.taken = 0
+        },
+        Following(leader) => worker_check_orphan(s, leader),
+        Holding(object) => worker_drop(object),
     }
 }
 
@@ -19,7 +47,7 @@ fn worker_follower(s: u64, leader: u64) -> u64 noalloc {
     while i < service.count {
         let job = service.jobs + i * bytes[WorkerJob]
         let j = rt.borrow(WorkerJob, job)
-        if following_job(j.phase) && j.leader == leader && j.order < first {
+        if following_job(j.phase) && worker_follows(j.binding, leader) && j.order < first {
             first = j.order
             found = job
         }
@@ -66,7 +94,7 @@ fn worker_check_request(s: u64, job: u64) noalloc {
 fn worker_follow(s: u64, job: u64, leader: u64) noalloc {
     let j = rt.borrow_mut(WorkerJob, job)
     j.phase = AwaitLeader
-    j.leader = leader
+    j.binding = Following(leader)
     if rt.borrow(WorkerJob, leader).agreed != 0 {
         worker_check_request(s, job)
     }
@@ -83,7 +111,7 @@ fn worker_succeed(s: u64, job: u64) noalloc {
             if leader == 0 {
                 let j = rt.borrow_mut(WorkerJob, next)
                 j.phase = Queued
-                j.leader = 0
+                j.binding = None
                 leader = next
             } else {
                 worker_follow(s, next, leader)
@@ -98,7 +126,8 @@ fn worker_kill(job: u64, tag: u64) noalloc {
     let j = rt.borrow_mut(WorkerJob, job)
     if j.verdict == 0 {
         j.verdict = tag
-        let killed = rt.syscall(424, rt.u64(rt.borrow(ServingChild, j.seat).pidfd), 9, 0, 0)
+        let seat = worker_seat_of(j.binding)
+        let killed = rt.syscall(424, rt.u64(rt.borrow(ServingChild, seat).pidfd), 9, 0, 0)
     }
     j.phase = AwaitExit
     worker_close(job + rt.offset_of(WorkerJob, input))
@@ -108,27 +137,14 @@ fn worker_kill(job: u64, tag: u64) noalloc {
 fn worker_end(s: u64, job: u64) noalloc {
     let j = rt.borrow_mut(WorkerJob, job)
     let service = rt.borrow_mut(WorkerService, s)
-    let leader = j.leader
     if j.op == 5 && (in_phase(j.phase, Queued) || serving_job(j.phase)) {
         worker_succeed(s, job)
     }
-    worker_free_seat(job)
     worker_close(job + rt.offset_of(WorkerJob, call))
     worker_close(job + rt.offset_of(WorkerJob, producer))
-    if j.held != 0 {
-        worker_drop(j.held)
-        j.held = 0
-    }
     j.phase = Vacant
-    j.leader = 0
     service.live = service.live - 1
-    // Nobody is left to want a worker whose own caller has gone too.
-    if leader != 0 && worker_follower(s, leader) == 0 {
-        let l = rt.borrow(WorkerJob, leader)
-        if l.gone != 0 && l.running != 0 {
-            worker_kill(leader, 8)
-        }
-    }
+    worker_unbind(s, job)
 }
 
 @private_kernel
@@ -148,8 +164,7 @@ fn worker_give(s: u64, job: u64, object: u64) noalloc {
     let j = rt.borrow_mut(WorkerJob, job)
     let r = rt.borrow_mut(WorkerReply, object)
     r.refs = r.refs + 1
-    j.held = object
-    j.leader = 0
+    j.binding = Holding(object)
     if verifying_job(j.phase) {
         j.phase = VerifyKept
     } else {
@@ -157,11 +172,11 @@ fn worker_give(s: u64, job: u64, object: u64) noalloc {
     }
 }
 
-// Send one call this answer, without a worker's reply, so its seat is free at once.
+// Send one call this answer, without a worker's reply, so its binding is released at once.
 @private_kernel
 fn worker_tell(s: u64, job: u64, tag: u64, text: u64, n: u64) noalloc {
     let reply = job + rt.offset_of(WorkerJob, text)
-    worker_free_seat(job)
+    worker_unbind(s, job)
     rt.store8(reply + rt.offset_of(WorkerResponse, tag), tag)
     rt.store64(reply + rt.offset_of(WorkerResponse, length), n)
     if n != 0 {
@@ -181,8 +196,6 @@ fn worker_answer(s: u64, job: u64, tag: u64, text: u64, n: u64) noalloc {
     if rt.borrow(WorkerJob, job).agreed != 0 {
         let mut next = worker_follower(s, job)
         while next != 0 {
-            let j = rt.borrow_mut(WorkerJob, next)
-            j.leader = 0
             worker_tell(s, next, tag, text, n)
             next = worker_follower(s, job)
         }
