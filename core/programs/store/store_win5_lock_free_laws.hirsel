@@ -75,6 +75,24 @@ fn win5_shared_unit_worker(take req: Win5UnitReq) -> Result[(), Error] waits {
     let s = read_only_snapshot(ro)
     let t = read_only_table(ro, "arena_rows", std.codec.key_u64(), std.codec.of_bytes())?
     let meta_t = read_only_table(ro, "arena_meta", std.codec.key_u64(), std.codec.of_bytes())?
+    with_bound_table(
+        r,
+        s,
+        t,
+        scoped fn(bound: BoundTable[u64, Bytes]) -> Result[(), Error] waits {
+            for i in 0u64 .. total_rows + 1 {
+                let expected = if i < total_rows {
+                    win5_expected_row(i)
+                } else {
+                    None
+                }
+                if get_bound(bound, i)? != expected {
+                    fail("win5 L92: bound capture read mismatch at \(i)")
+                }
+            }
+            Ok(())
+        },
+    )?
     let mut expected_count = 0u64
     for i in 0u64 .. total_rows {
         let want = win5_expected_row(i)
@@ -172,7 +190,11 @@ fn win5_shared_arena_flat_multi_unit_and_reopen_l92(
     let Committed(done) = committed else {
         fail("win5 L92: initial commit refused")
     }
-    durable(mut db, done.ticket)?
+    let main = main_branch(db)
+    let live_v1 = db_share(mut db, main)?
+    if !ticket_acknowledged(db, done.ticket)? || shared_backing_bytes(live_v1) == 0 {
+        fail("win5 L92: live capture was published before its journal fence or without charge")
+    }
     let cut1 = checkpoint(mut db)?
     durable(mut db, cut1)?
 
@@ -218,22 +240,58 @@ fn win5_shared_arena_flat_multi_unit_and_reopen_l92(
         }
         durable(mut db, d2.ticket)?
     }
+    let updated = db_share_after(mut db, main, Some(view live_v1))?
+    if capture.shared_reused_leaves(updated.inner) == 0 || shared_version(updated) <= ver1 {
+        fail("win5 L92: a changed head failed to share any untouched leaves")
+    }
     let cut2 = checkpoint(mut db)?
     durable(mut db, cut2)?
     close(take db)?
 
     // Reopen writer cleanly at post-cut state while cap_v1 is still held.
     let mut db2 = open_funded(tasks, dir, c, r, clone(options))?
+    let reopened = db_share_after(mut db2, main, Some(view updated))?
+    if capture.shared_reused_leaves(reopened.inner) != 0 {
+        fail("win5 L92: writer epoch change reused a previous slab")
+    }
+    for image in [take updated, take reopened] {
+        let ro = shared_read_only(image)?
+        let rr = read_only_reader(ro, 0)?
+        let s = read_only_snapshot(ro)
+        with_bound_table(
+            rr,
+            s,
+            rows,
+            scoped fn(bound: BoundTable[u64, Bytes]) -> Result[(), Error] waits {
+                for i in 0u64 .. total_rows {
+                    let expected = if i < 24 {
+                        Some(win5_payload(80000 + i, 300))
+                    } else {
+                        win5_expected_row(i)
+                    }
+                    if get_bound(bound, i)? != expected {
+                        fail("win5 L92: changed or reused leaf diverged at \(i)")
+                    }
+                }
+                Ok(())
+            },
+        )?
+    }
     let cut3 = checkpoint(mut db2)?
     durable(mut db2, cut3)?
 
     // Fan out cap_v1 concurrently across 4 independent units verifying flat arena reads.
     let mut handles: List[Task[Result[(), Error]]] = list.new()
-    for _ in 0u64 .. 4u64 {
+    for unit in 0u64 .. 4u64 {
+        let held = if unit % 2 == 0 {
+            share_capture(cap_v1)
+        } else {
+            share_capture(live_v1)
+        }
         let h = task.spawn_unit(
             tasks,
             bytes 16777216,
-            Win5UnitReq(cap: clone(cap_v1), expected_version: ver1, total_rows),
+            Win5UnitReq(cap: take held, expected_version: ver1, total_rows),
             win5_shared_unit_worker,
         )
         list.push(mut handles, take h)
@@ -269,6 +327,17 @@ fn win5_shared_arena_flat_multi_unit_and_reopen_l92(
     match get(r_v2, s_v2, dropped_v1, 1u64) {
         Error(Stale(_)) | Error(Foreign) => (),
         _ => fail("win5 L92: cap_v2 must refuse stale dropped handle"),
+    }
+    let refuse = scoped fn(_bound: BoundTable[u64, Bytes]) -> Result[(), Error] waits {
+        fail("win5 L92: binding exposed a stale or foreign table")
+    }
+    match with_bound_table(r_v2, s_v2, dropped_v1, refuse) {
+        Error(Stale(_)) | Error(Foreign) => (),
+        _ => fail("win5 L92: a dropped table bound successfully"),
+    }
+    match with_bound_table(r_v2, s_v1, dropped_v1, refuse) {
+        Error(Foreign) => (),
+        _ => fail("win5 L92: binding accepted a reader from another capture"),
     }
     drop(take cap_v1)
     close(take db2)?
@@ -377,6 +446,8 @@ fn win5_checkpoint_cache_and_loaded_trees_retired_soundness_s03_1_l4(
     }
     let ck1 = checkpoint(mut db)?
     durable(mut db, ck1)?
+    let main = main_branch(db)
+    let held = db_share(mut db, main)?
     close(take db)?
 
     // Reopen cold and hold an old Snapshot across mutations + hydration + cut.
@@ -413,10 +484,18 @@ fn win5_checkpoint_cache_and_loaded_trees_retired_soundness_s03_1_l4(
     // Held old_snap must still match oracle_v1 after hydration & cutover.
     win2_verify_snapshot(old_r, old_snap, rows2, oracle_v1, 48u64, string.from("win5 L4 old_snap"))?
     drop(take old_r)
-    close(take db2)?
+    // Leave a journal suffix. The capture itself must fence its last frame.
+    let tail = win2_apply_step(mut db2, rows2, mut oracle_v2, 35, 48)?
+    let before_crash = db_share(mut db2, main)?
+    if !ticket_acknowledged(db2, tail)? {
+        fail("win5 L4: shared head did not fence the last commit")
+    }
+    abort_cut_flight(mut db2)
+    drop(take db2)
 
-    // Simulate power-cut unmount and reopen verifying post-cut durability.
-    let image = sim_disk_unmount(take root, take server)
+    let mut image = sim_disk_unmount(take root, take server)
+    let mut crash = std.sim.world.plan(8503)
+    std.sim.fs.crash(mut image, mut crash)
     let (
         take root2,
         take server2,
@@ -426,6 +505,24 @@ fn win5_checkpoint_cache_and_loaded_trees_retired_soundness_s03_1_l4(
     let r3 = reader(db3)?
     let s3 = snapshot_of(db3, main_branch(db3))?
     win2_verify_snapshot(r3, s3, rows3, oracle_v2, 48u64, string.from("win5 L4 reopen"))?
+    let fresh = db_share_after(mut db3, main, Some(view before_crash))?
+    if shared_version(held) >= s3.head
+        || shared_version(fresh) != s3.head
+        || shared_version(before_crash) != s3.head {
+        fail("win5 L4: remount returned the wrong captured version")
+    }
+    let captures = [take held, take before_crash, take fresh]
+    for index in 0u64 .. 3 {
+        let source = shared_read_only(captures[index])?
+        let rr = read_only_reader(source, 0)?
+        let snap = read_only_snapshot(source)
+        let expected = if index != 0 {
+            view oracle_v2
+        } else {
+            view oracle_v1
+        }
+        win2_verify_snapshot(rr, snap, rows3, expected, 48u64, string.from("win5 L4 frozen head"))?
+    }
     drop(take r3)
     close(take db3)?
     let _ = sim_disk_unmount(take root2, take server2)
@@ -566,6 +663,11 @@ fn win5_tiered_pin_hit_fast_path_parity_and_cut_survival_l28_l4(
     let mut db = open(tasks, root, c, r, writer_opening(Directory, 268435456u64, settings))?
     let rows = win2_bind_table(mut db)?
     set_residency(mut db, rows.id, Tiered(compress: false))?
+    let main = main_branch(db)
+    match db_share(mut db, main) {
+        Error(Tiered(Shared)) => (),
+        _ => fail("win5 L28: live capture accepted external pages"),
+    }
     let key_space = 96u64
     let mut oracle_v1: Map[u64, Bytes] = map.new()
     for i in 0u64 .. key_space {

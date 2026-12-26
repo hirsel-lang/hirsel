@@ -115,6 +115,42 @@ type SharedTieredData: shareable + cross {
     trims: List[SharedTieredTrim]
 }
 
+// A live writer freezes one collection leaf and its blob bodies together.
+// The high half of a tagged offset identifies the slab, the low half a byte
+// within it. Ordinary verified captures still address a single flat arena.
+const LEAF_TAG: u64 = 0x8000000000000000
+
+type SharedLeaf: shareable + cross {
+    stamp: u64,
+    data: Bytes
+}
+
+type LeafDirectory: shareable + cross =
+    LeafGroup(Inline[Option[Shared[SharedLeaf]], 16])
+    | LeafBranch(Inline[Option[Shared[LeafDirectory]], 16])
+
+fn live_leaf_at(
+    node: Shared[LeafDirectory],
+    shift: u64,
+    index: u64,
+) -> View[Shared[SharedLeaf]] in node noalloc {
+    let slot = (index >> shift) & 15
+    match node {
+        LeafGroup(leaves) => {
+            let Some(leaf) = view leaves[slot] else {
+                fail("store: missing shared leaf")
+            }
+            view leaf
+        },
+        LeafBranch(kids) => {
+            let Some(child) = view kids[slot] else {
+                fail("store: missing shared leaf directory")
+            }
+            live_leaf_at(child, shift - 4, index)
+        },
+    }
+}
+
 type SharedBacking: shareable + cross {
     capture_id: Unique,
     store: store.StoreId,
@@ -133,6 +169,11 @@ type SharedBacking: shareable + cross {
     kids: List[u32],
     blobs: List[SharedSpan],
     arena: Bytes,
+    live_open: Option[store.OpenToken],
+    leaves: Option[Shared[LeafDirectory]],
+    leaf_shift: u64,
+    leaf_count: u64,
+    reused: u64,
     collections: List[SharedCollectionIndex],
     catalog_entries: List[SharedCatalogEntry],
     tiered: Option[SharedTieredData],
@@ -200,6 +241,10 @@ pkg fn shared_backing_bytes(state: SharedState) -> u64 noalloc {
     state.backing.backing_bytes
 }
 
+pkg fn shared_reused_leaves(state: SharedState) -> u64 noalloc {
+    state.backing.reused
+}
+
 pkg fn shared_resident_bytes(state: SharedState) -> u64 noalloc {
     state.backing.resident_bytes
 }
@@ -231,6 +276,15 @@ pkg fn shared_cursor_leading(cursor: SharedCursor) -> View[Bytes] in cursor noal
 fn span_bytes(backing: SharedBacking, span: SharedSpan) -> View[Bytes] in backing noalloc {
     if span.len == 0u32 {
         return view backing.empty_bytes
+    }
+    if span.offset >= LEAF_TAG {
+        let index = (span.offset - LEAF_TAG) >> 32
+        let start = span.offset & 0xFFFFFFFFu64
+        let Some(root) = view backing.leaves else {
+            fail("store: missing shared leaf directory")
+        }
+        let leaf = live_leaf_at(root, backing.leaf_shift, index)
+        return list.slice(leaf.data, start, start + int.widen(span.len))
     }
     list.slice(backing.arena, span.offset, span.offset + int.widen(span.len))
 }
@@ -342,6 +396,13 @@ pkg fn handle_get_row(handle: SharedReadHandle, logical: Bytes) -> Option[View[B
     match f(handle.state, logical) {
         Some(span) => Some(span_bytes(handle.state.backing, span)),
         None => None,
+    }
+}
+
+pkg fn handle_collection_rows(handle: SharedReadHandle, id: u32) -> u64 noalloc {
+    match find_collection_index(handle.state.backing, id) {
+        Some(col) => col.rows,
+        None => 0u64,
     }
 }
 

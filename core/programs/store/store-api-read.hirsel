@@ -241,6 +241,47 @@ pub fn reader_pins_active(db: Db) -> bool {
     false
 }
 
+/// Freeze a live Directory branch for other units. Fence the entire visible
+/// head, including any queued commit, before publishing its immutable backing.
+/// A lazy open may need to load its checkpoint once. Subsequent consumers of
+/// the same head can use share_capture without another walk or copy.
+pub fn db_share(mut db: Db, b: Branch) -> Result[SharedCapture, Error] waits {
+    db_share_after(mut db, b, None)
+}
+
+/// Reuse immutable collection leaves from a prior live capture. A different
+/// store, branch, or open starts a fresh set of slabs.
+pub fn db_share_after(
+    mut db: Db,
+    b: Branch,
+    previous: Option[View[SharedCapture]],
+) -> Result[SharedCapture, Error] waits {
+    let slot = branch_index(db, b)?
+    if !directory_journal(db) || db.turn_batch.active {
+        return Error(Unsupported(1))
+    }
+    let tip = Ticket(store: db.store, open: open_token(db), mark: Journal(db.frame_seq, 0, 0))
+    durable(mut db, tip)?
+    hydrate_checkpoint_holders(mut db)?
+    if store_has_tiered(db) {
+        return Error(Tiered(Shared))
+    }
+    let head = view pages.holder_heads(db.holders)[slot]
+    let packed = capture.pack_live_shared(
+        db.store,
+        head.id,
+        head.head,
+        catalog.stamp_after(pages.holder_next_node(db.holders))?,
+        head.roots,
+        open_token(db),
+        match previous {
+            Some(prior) => Some(view prior.inner),
+            None => None,
+        },
+    )?
+    Ok(SharedCapture(inner: take packed))
+}
+
 /// A Reader on this open. On a funded pager it reserves the open's
 /// `store.readers` bytes (§13.4); before that it reserves nothing.
 pub fn reader(db: Db) -> Result[Reader, Error] waits {
@@ -685,8 +726,95 @@ fn table_decoder[K, V](t: Table[K, V]) -> RowDecoder[K, V] {
     )
 }
 
+scoped type BoundSource =
+    BoundEmpty
+    | BoundResident(View[Arc[page_layout.Page]])
+    | BoundShared(View[capture.SharedState], u32)
+    | BoundPaged
+
+/// A typed projection for repeated point reads on one reader and snapshot.
+pub opaque scoped type BoundTable[K, V] {
+    reader: View[Reader],
+    snapshot: View[Snapshot],
+    table: View[Table[K, V]],
+    source: BoundSource
+}
+
+fn bound_source(s: Snapshot, id: u32) -> BoundSource in s {
+    let mut scratch: Inline[u8, 4] = [0; 4]
+    inline.set_word_be(mut scratch, 0, id)
+    if let Some(handle) = snapshot_shared(s) {
+        let state = capture.handle_state(handle)
+        return match capture.shared_resident_table_root(state, bytebuf.view_inline(scratch, 0, 4)) {
+            Some(root) => BoundShared(state, root),
+            None => BoundPaged,
+        }
+    }
+    let tree = view s.roots.collections
+    if option.is_some(view tree.checkpoint) || pages.tree_domain(tree) != CollectionMap {
+        return BoundPaged
+    }
+    match page_layout.collection_slot(tree.root, bytebuf.view_inline(scratch, 0, 4)) {
+        None => BoundEmpty,
+        Some((ColdPage(_), _)) => BoundPaged,
+        Some((HotPage(root), descriptor)) => {
+            let fields = pages.collection_descriptor(descriptor)
+            if fields.residency != ResidentMemory || fields.kind != TableCollection {
+                return BoundPaged
+            }
+            BoundResident(view root)
+        },
+    }
+}
+
+/// Check the handle once. The callback cannot detach the projection from
+/// this reader, snapshot or table, including their application restrictions.
+pub fn with_bound_table[K, V, R](
+    r: Reader,
+    s: Snapshot,
+    t: Table[K, V],
+    body: scoped[view] fn(BoundTable[K, V]) -> Result[R, Error] waits,
+) -> Result[R, Error] waits {
+    check_snapshot_table_read(r, s, t.store, t.id, t.catalog_key)?
+    body(BoundTable(reader: view r, snapshot: view s, table: view t, source: bound_source(s, t.id)))
+}
+
+pub fn get_bound[K, V](bound: BoundTable[K, V], k: K) -> Result[Option[V], Error] waits {
+    let t = bound.table
+    if !prof.enabled() {
+        match bound.source {
+            BoundPaged => (),
+            BoundEmpty => return Ok(None),
+            _ => {
+                let mut scratch: Inline[u8, 64] = [0; 64]
+                let mut used = 0u64
+                let spilled = std.codec.encode_key_inline(t.key, mut scratch, mut used, k)
+                let stored = match spilled {
+                    None => bound_table_row(bound.source, bytebuf.view_inline(scratch, 0, used)),
+                    Some(key) => bound_table_row(bound.source, key),
+                }
+                match stored {
+                    Ok(Some(raw)) => return Ok(Some(row_value(t.readers, t.id, raw)?)),
+                    Ok(None) => return Ok(None),
+                    Error(()) => (),
+                }
+            },
+        }
+    }
+    get_validated(bound.reader, bound.snapshot, t, k)
+}
+
 pub fn get[K, V](r: Reader, s: Snapshot, t: Table[K, V], k: K) -> Result[Option[V], Error] waits {
     check_snapshot_table_read(r, s, t.store, t.id, t.catalog_key)?
+    get_validated(r, s, t, k)
+}
+
+fn get_validated[K, V](
+    r: Reader,
+    s: Snapshot,
+    t: Table[K, V],
+    k: K,
+) -> Result[Option[V], Error] waits {
     let mut scratch: Inline[u8, 64] = [0; 64]
     inline.set_word_be(mut scratch, 0, t.id)
     let mut used: u64 = 4
@@ -738,6 +866,26 @@ pub fn count_at[K, V](
     hi: Bound[K],
 ) -> Result[u64, Error] waits {
     check_snapshot_table_read(r, s, t.store, t.id, t.catalog_key)?
+    if let Unbounded = lo {
+        if let Unbounded = hi {
+            if let Some(shared) = snapshot_shared(s) {
+                return Ok(capture.handle_collection_rows(shared, t.id))
+            }
+            if let None = view s.roots.collections.checkpoint {
+                let mut id: Inline[u8, 4] = [0; 4]
+                inline.set_word_be(mut id, 0, t.id)
+                return Ok(
+                    match page_layout.collection_slot(
+                        s.roots.collections.root,
+                        bytebuf.view_inline(id, 0, 4),
+                    ) {
+                        Some((_, descriptor)) => pages.collection_descriptor(descriptor).rows,
+                        None => 0u64,
+                    },
+                )
+            }
+        }
+    }
     let low = lower_bytes(t.id, typed_bound(t.key, lo)?, false)?
     let high = lower_bytes(t.id, typed_bound(t.key, hi)?, true)?
     count_span(r, s, t.id, low, high)
@@ -1831,28 +1979,6 @@ fn decode_table_row[K, V](
     read.decode_table_row(decoder, suffix, raw, read_row_value)
 }
 
-fn walk_snapshot_mixed_leaf(
-    page: Arc[page_layout.Page],
-    key: Bytes,
-) -> Result[Option[(View[Arc[page_layout.Page]], u64)], page_layout.PagePtr] in page noalloc {
-    let image = page_layout.image_of(page)
-    if let Some(slot) = page_layout.descend(image, key) {
-        let Some(edge) = page_layout.child_slot(page, slot) else {
-            return Ok(None)
-        }
-        return match edge {
-            HotPage(kid) => walk_snapshot_mixed_leaf(kid, key),
-            ColdPage(ptr) => Error(ptr),
-        }
-    }
-    let (slot, hit) = page_layout.search(image, key)
-    if hit {
-        Ok(Some((view page, slot)))
-    } else {
-        Ok(None)
-    }
-}
-
 scoped type CheckpointPointRow = PointView(View[Bytes]) | PointBytes(Bytes)
 
 fn checkpoint_point_row(
@@ -1895,7 +2021,7 @@ fn checkpoint_point_row(
         let child = match edge {
             ColdPage(child) => child,
             HotPage(root) => {
-                match walk_snapshot_mixed_leaf(root, inner) {
+                match page_layout.lookup_mixed_leaf(root, inner) {
                     Ok(None) => return Ok(None),
                     Ok(Some((leaf, slot))) => return match page_inline.read_row(leaf, slot) {
                         Some(ResidentValue(data)) => Ok(Some(PointView(data))),
@@ -1942,20 +2068,36 @@ fn checkpoint_point_row(
     }
 }
 
+fn bound_table_row(source: BoundSource, key: Bytes) -> Result[Option[View[Bytes]], ()] in source {
+    match source {
+        BoundPaged => Error(()),
+        BoundEmpty => Ok(None),
+        BoundShared(state, root) => Ok(capture.shared_lookup_table_row(state, root, key)),
+        BoundResident(root) => resident_table_row(root, key),
+    }
+}
+
+fn resident_table_row(
+    root: Arc[page_layout.Page],
+    key: Bytes,
+) -> Result[Option[View[Bytes]], ()] in root {
+    match page_layout.lookup_mixed_leaf(root, key) {
+        Ok(None) => Ok(None),
+        Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
+            Some(ResidentValue(data)) => Ok(Some(data)),
+            Some(ExternalValue(_)) => Error(()),
+            None => Ok(None),
+        },
+        Error(_) => Error(()),
+    }
+}
+
 fn resident_point_fast(
     tree: pages.PageTree,
     logical: Bytes,
 ) -> Result[Option[View[Bytes]], ()] in tree {
     if pages.tree_domain(tree) != CollectionMap {
-        return match walk_snapshot_mixed_leaf(tree.root, logical) {
-            Ok(None) => Ok(None),
-            Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
-                Some(ResidentValue(data)) => Ok(Some(data)),
-                Some(ExternalValue(_)) => Error(()),
-                None => Ok(None),
-            },
-            Error(_) => Error(()),
-        }
+        return resident_table_row(tree.root, logical)
     }
     if list.len(logical) < 4 {
         return Ok(None)
@@ -1979,17 +2121,7 @@ fn resident_point_fast(
     }
     match edge {
         ColdPage(_) => Error(()),
-        HotPage(
-            root,
-        ) => match walk_snapshot_mixed_leaf(root, list.slice(logical, 4, list.len(logical))) {
-            Ok(None) => Ok(None),
-            Ok(Some((leaf, slot))) => match page_inline.read_row(leaf, slot) {
-                Some(ResidentValue(data)) => Ok(Some(data)),
-                Some(ExternalValue(_)) => Error(()),
-                None => Ok(None),
-            },
-            Error(_) => Error(()),
-        },
+        HotPage(root) => resident_table_row(root, list.slice(logical, 4, list.len(logical))),
     }
 }
 
@@ -2007,7 +2139,11 @@ fn snapshot_point[R](
                 }
             }
         },
-        SharedSnapshot(_, _) => (),
+        SharedSnapshot(shared, _) => {
+            if !capture.handle_has_tiered(shared) {
+                return decode_row(capture.handle_get_row(shared, logical))
+            }
+        },
     }
     let resolved = resolve_reader_tree(r, s.roots.collections)
     if let Some(tree) = view resolved.checkpoint {
