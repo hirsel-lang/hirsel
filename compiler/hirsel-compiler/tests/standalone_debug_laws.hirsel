@@ -1032,7 +1032,10 @@ fn direct_line_program_maps_function_start_to_declaration() -> Result[(), ()] {
     Ok(())
 }
 
-// The CFA is `reg + off`. `words` holds, by register, where its word is from the CFA, or 0.
+// Zero keeps the register's value, including a live AArch64 link register.
+const SD_UNDEFINED: i64 = int.I64_MAX
+
+// The CFA is `reg + off`. Saved words are offsets from the CFA.
 type SdRule: key {
     reg: u64,
     off: i64,
@@ -1093,7 +1096,7 @@ fn sd_cfa_run(
             at = a
         } else if op == 0x07 {
             let (reg, a) = sd_uleb(b, at)
-            r.words[reg] = 0
+            r.words[reg] = SD_UNDEFINED
             at = a
         } else if op == 0x0A {
             list.push(mut saved, clone(r))
@@ -1155,6 +1158,16 @@ fn sd_frame(
             )
             let (code_align, a1) = sd_uleb(image, body + 8)
             let (data_align, a2) = sd_sleb(image, a1)
+            assert(
+                image[a2]
+                    == (
+                        if unit == 4 {
+                            30u8
+                        } else {
+                            16u8
+                        }
+                    ),
+            )
             let (aug, a3) = sd_uleb(image, a2 + 1)
             assert(code_align == unit && aug == 1 && image[a3] == 0x1B)
             cie = Some((a3 + 1, next, data_align))
@@ -1240,6 +1253,130 @@ fn sd_rules(
     }
 }
 
+// The supplied stack ends at the CFA. Only an undefined return address stops the walk.
+fn sd_return_pc(rule: SdRule, ra: u64, link: u64, stack: List[u64]) -> Option[u64] {
+    let offset = rule.words[ra]
+    if offset == SD_UNDEFINED {
+        return None
+    }
+    if offset == 0 {
+        assert(ra == 30)
+        return Some(link)
+    }
+    assert(offset < 0 && offset % 8 == 0)
+    let distance = int.unsigned_abs(offset) / 8
+    assert(distance <= list.len(stack))
+    Some(stack[list.len(stack) - distance])
+}
+
+@test
+fn main_unwinds_to_the_process_root_with_or_without_embedded_returns() -> Result[(), ()] {
+    let (m, c) = st_check_source("pub fn main() -> Result[(), Exit] { Ok(()) }\n")?
+    for (
+        target,
+        unit,
+        ra,
+        call,
+    ) in [(member.X86_64Linux, 1u64, 16u64, 5u64), (member.Aarch64Linux, 4u64, 30u64, 4u64)] {
+        for live in [true, false] {
+            let raw = if live {
+                st_make_empty_shell(
+                    target,
+                    Some("hirsel-direct-empty-v1 linux-lp64 empty\n"),
+                    ["libc.so.6"],
+                    None,
+                    [],
+                )
+            } else {
+                sd_noted_shell(target)
+            }
+            let shell = standalone.read_shell(target, raw) ?=> |_| ()
+            let pin = st_pin_for(shell, None, 16777216)
+            let mut s = native.session()
+            let image = standalone.compile_standalone(mut s, m, c, [], raw, pin) ?=> |_| ()
+            let link = option.unwrap(native.checked_link(s))
+            let start = find_origin(link.members, member.Runtime(native.START))
+            let entry = layout.target_owner(link, start, 0)
+            let main = member.Function(option.unwrap(c.entry))
+            let body = find_origin(link.members, main)
+            assert(!list.is_empty(link.members[start].exec.returns) == (live || ra == 30))
+            let prefix = if ra == 16 {
+                list.len(native.entry_prefix())
+            } else {
+                0u64
+            }
+            let rule_at = scoped fn(i: u64, pc: u64) -> SdRule {
+                let item = view link.members[i]
+                let sec = item.sections[option.unwrap(member.code_section(item))]
+                assert(pc < sec.len)
+                let at = prefix + link.starts[i] + sec.start
+                let Ok((_, (ci, ce, align), (fi, fe))) = sd_frame(image, at, sec.len, unit) else {
+                    fail("MissingCfi at \(at) for member \(i)")
+                }
+                let initial = sd_cfa_run(image, ci, ce, unit, align, sd_no_rule(), int.U64_MAX)
+                sd_cfa_run(image, fi, fe, unit, align, initial, pc)
+            }
+            let mut to_main: Option[u64] = None
+            for r in link.members[entry].refs {
+                if r.target == main {
+                    to_main = Some(r.insn + call)
+                }
+            }
+            let resume = option.unwrap(to_main)
+            let stack: List[u64] = if ra == 16 {
+                [resume]
+            } else {
+                []
+            }
+            let first = rule_at(body, 0)
+            assert(first.off == int.narrow::[u64, i64](8 * list.len(stack)))
+            let caller = option.unwrap(sd_return_pc(first, ra, resume, stack))
+            assert(caller == resume)
+            let wrapper = rule_at(entry, caller - call)
+            assert(wrapper.off == 16 && wrapper.words[ra] == -8)
+            let back = link.members[start].refs[0].insn + call
+            let root = option.unwrap(sd_return_pc(wrapper, ra, 0, [0, back]))
+            assert(root == back)
+            for pc in [0u64, root - call, root] {
+                assert(sd_return_pc(rule_at(start, pc), ra, root, []) == None)
+            }
+        }
+    }
+    Ok(())
+}
+
+// Identical leaf code has a caller only when the member is entered by a call.
+@test
+fn a_return_only_start_is_a_root_but_a_return_only_function_is_not() {
+    for (arm, unit, ra) in [(false, 1u64, 16u64), (true, 4u64, 30u64)] {
+        let mut item = if arm {
+            st_arm_member(0, [0xD65F03C0u32])
+        } else {
+            st_x86_member(0, b"\xc3")
+        }
+        let mut initial = sd_no_rule()
+        if !arm {
+            initial.words[ra] = -8
+        }
+        for root in [false, true] {
+            if root {
+                item.header.origin = member.Runtime(native.START)
+                item.defs[0].symbol = item.header.origin
+            }
+            let link = st_link(layout.Plan(cell: 64, fill: 0), [clone(item)])
+            let frames = standalone.frame_fdes(link, 0, arm)
+            assert(list.len(frames) == 1 && frames[0].code_len == unit)
+            let p = view frames[0].program
+            let rule = sd_cfa_run(p, 0, list.len(p), unit, -8, initial, 0)
+            if root {
+                assert(sd_return_pc(rule, ra, 123, []) == None)
+            } else {
+                assert(sd_return_pc(rule, ra, 123, [123]) == Some(123))
+            }
+        }
+    }
+}
+
 // A spawned task's callback stands inside the function that spawns it, and the first task's inside
 // the process entry. The runtime calls each on another stack, so its frame is its own: three
 // pushed registers and sixteen bytes for two more, found from rsp.
@@ -1316,7 +1453,10 @@ fn task_callbacks_have_their_own_frames() -> Result[(), ()] {
             assert(sd_cfa_run(f.program, 0, list.len(f.program), 1, -8, called, pc) == want)
         }
         if process {
-            assert(sd_cfa_run(f.program, 0, list.len(f.program), 1, -8, called, 0).words[16] == 0)
+            assert(
+                sd_cfa_run(f.program, 0, list.len(f.program), 1, -8, called, 0).words[16]
+                    == SD_UNDEFINED,
+            )
         } else {
             for pc in [first - 1, ret + 1] {
                 assert(sd_cfa_run(f.program, 0, list.len(f.program), 1, -8, called, pc) == framed)
@@ -1324,7 +1464,28 @@ fn task_callbacks_have_their_own_frames() -> Result[(), ()] {
         }
     }
     assert(seen == 2)
-    Ok(())
+
+    // On AArch64 the callback begins with a live link, saves it with x29, then restores it.
+    let mut arm = native.session()
+    let _ = native.standalone_target(mut arm, m, c, grants, member.Aarch64Linux) ?=> |_| ()
+    let linked = option.unwrap(native.checked_link(arm))
+    let i = find_origin(linked.members, member.Runtime(native.START))
+    let start = view linked.members[i]
+    let initial = SdRule(reg: 31, off: 0, words: clone(sd_no_rule().words))
+    for f in standalone.frame_fdes(linked, 0, true) {
+        if f.pc_offset != linked.starts[i] {
+            continue
+        }
+        let at = scoped fn(pc: u64) -> SdRule {
+            sd_cfa_run(f.program, 0, list.len(f.program), 4, -8, initial, pc)
+        }
+        assert(at(0).words[30] == SD_UNDEFINED)
+        let inside = at(start.refs[0].insn)
+        assert(inside.reg == 31 && inside.off == 112 && inside.words[30] == -88)
+        assert(at(start.exec.returns[0]) == initial)
+        return Ok(())
+    }
+    fail("missing AArch64 task start frame")
 }
 
 // A push keeps the caller's register only while the register still holds the caller's word, and a
@@ -1348,7 +1509,6 @@ fn only_a_push_of_the_callers_word_saves_a_register() {
                 source: member.code_source([]),
                 literals: [],
             ),
-            false,
         )
     }
     let mut entry = clone(sd_no_rule().words)

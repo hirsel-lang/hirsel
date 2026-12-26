@@ -676,20 +676,65 @@ fn x86_cfa(s: X86Frame) -> (u64, u64) {
     }
 }
 
+// The register saves of ENTER_TASK. The moves after them can be folded away.
+fn task_opening(arm: bool) -> Bytes {
+    if arm {
+        // Skip the three instructions that address and branch over the callback.
+        ir.dup(ir.slice_list(native.arm_task_callback(), 12, 36))
+    } else {
+        ir.dup(ir.slice_list(native.task_prologue(), 0, 18))
+    }
+}
+
+// Process entry has no caller. The returns in its instruction table include local helpers
+// such as the allocation observer. Only the task callback after the exit trap starts a
+// separate frame, entered by the runtime on a new stack.
+fn start_frame_program(code: Bytes, e: member.Exec, arm: bool) -> Bytes {
+    let (ra, unit, trap) = if arm {
+        (30u8, 4u64, b"\x00\x00\x20\xd4") // brk #0
+    } else {
+        (16u8, 1u64, b"\x0f\x0b") // ud2
+    }
+    let mut prog: Bytes = [0x07u8, ra] // DW_CFA_undefined
+    if list.is_empty(e.returns) {
+        return take prog
+    }
+    let opening = task_opening(arm)
+    for at in e.insns {
+        if at < list.len(trap)
+            || at >= list.len(code)
+            || code[at] != opening[0]
+            || !bytes_eq_at(code, at - list.len(trap), trap, 0, list.len(trap))
+            || !bytes_eq_at(code, at, opening, 0, list.len(opening)) {
+            continue
+        }
+        let callback = ir.slice_list(code, at, list.len(code))
+        let program = if arm {
+            arm_frame_program(callback, e)
+        } else {
+            x86_walked_program(callback, e)
+        }
+        if let Some(p) = program {
+            advance_loc(mut prog, at / unit)
+            ir.put_byte(mut prog, 0xC0 | ra) // DW_CFA_restore to the CIE's caller rule.
+            ir.put_bytes(mut prog, p)
+        }
+        break
+    }
+    take prog
+}
+
 // The call frame program of a routine without the standard frame. A task's callback stands
-// inside the code that starts the task, entered only by the runtime. `root` marks the process
-// entry, which has no caller, so only the callbacks inside it are followed.
-pkg fn x86_walked_program(code: Bytes, e: member.Exec, root: bool) -> Option[Bytes] {
-    if e.entry != 0 || list.is_empty(e.returns) {
+// inside the code that starts the task, entered only by the runtime.
+pkg fn x86_walked_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
+    if e.entry != 0 || list.is_empty(e.returns) || list.is_empty(code) {
         return None
     }
     let Ok(insns) = direct_check.decode(code) else {
         return None
     }
     let n = list.len(insns)
-    // The register saves. The moves after them can be folded away.
-    let prologue = native.task_prologue()
-    let opening = ir.slice_list(prologue, 0, 18)
+    let opening = task_opening(false)
     let enter = X86Frame(sp: 8, fp: 0, kept: 0, named: 0)
     let mut frames: List[Option[X86Frame]] = ir.empty_list()
     list.fill(mut frames, n, None)
@@ -701,14 +746,11 @@ pkg fn x86_walked_program(code: Bytes, e: member.Exec, root: bool) -> Option[Byt
     for k in 0u64 .. n {
         let at = insns[k].at
         index[at] = k
-        if k == 0 && !root
+        if k == 0
             || code[at] == opening[0] && bytes_eq_at(code, at, opening, 0, list.len(opening)) {
             frames[k] = Some(enter)
             ir.push(mut work, k)
         }
-    }
-    if list.is_empty(work) {
-        return None
     }
     while let Some(k) = list.pop(mut work) {
         let Some(from) = frames[k] else {
@@ -762,26 +804,18 @@ pkg fn x86_walked_program(code: Bytes, e: member.Exec, root: bool) -> Option[Byt
         }
     }
     let mut prog: Bytes = ir.empty_list()
-    if root {
-        ir.put_bytes(mut prog, b"\x07\x10")
-    }
-    let mut caller = !root
     let mut now = enter
     let mut loc = 0u64
     for k in 0u64 .. n {
         let Some(s) = frames[k] else {
             continue
         }
-        if caller && s.kept == now.kept && x86_cfa(s) == x86_cfa(now) {
+        if s.kept == now.kept && x86_cfa(s) == x86_cfa(now) {
             continue
         }
         if insns[k].at != loc {
             advance_loc(mut prog, insns[k].at - loc)
             loc = insns[k].at
-        }
-        if !caller {
-            ir.put_bytes(mut prog, b"\x90\x01")
-            caller = true
         }
         if x86_cfa(s) != x86_cfa(now) {
             let (reg, off) = x86_cfa(s)
