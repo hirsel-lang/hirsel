@@ -1,0 +1,171 @@
+const OUTPUT: String = "sources.jsonl"
+
+fn read(dir: Dir, path: String) -> Result[String, String] waits {
+    let mut text = string.new()
+    std.file.read_string_bounded(dir, mut text, path, 16777216) ?=> |_| "cannot read \(path)"
+    Ok(take text)
+}
+
+fn save(dir: Dir, path: String, text: String) -> Result[(), String] waits {
+    std.file.replace(dir, path, string.as_bytes(text)) ?=> |_| "cannot replace \(path)"
+    Ok(())
+}
+
+fn entries(dir: Dir, folders: bool) -> Result[List[String], String] waits {
+    let mut all: List[std.dir.Entry] = []
+    std.dir.list(dir, mut all, None) ?=> |_| "cannot list inputs"
+    let mut names: List[String] = []
+    for entry in all {
+        if folders {
+            if let Directory = entry.kind {
+                list.push(mut names, clone(entry.name))
+            }
+        } else if string.ends_with(entry.name, ".jsonl") && entry.name != OUTPUT {
+            list.push(mut names, clone(entry.name))
+        }
+    }
+    list.sort_ordered(mut names)
+    Ok(take names)
+}
+
+fn readmes(dir: Dir, path: String) -> Result[List[Readme], String] waits {
+    let mut docs: List[Readme] = []
+    for suite in entries(dir, true)? {
+        let rel = "\(suite)/README.md"
+        let mut text = string.new()
+        match std.file.read_string_bounded(dir, mut text, rel, 1048576) {
+            Error(ReadError(Io(NotFound))) => continue,
+            Error(_) => return Error("cannot read \(rel)"),
+            Ok(
+                (),
+            ) => list.push(
+                mut docs,
+                Readme(suite: clone(suite), path: "\(path)/\(rel)", text: take text),
+            ),
+        }
+    }
+    if list.is_empty(docs) {
+        return Error("no benchmark READMEs in \(path)")
+    }
+    Ok(take docs)
+}
+
+fn prior(dir: Dir) -> Result[Seen, String] waits {
+    let files = entries(dir, false)?
+    if !list.contains(files, "lateral.jsonl") {
+        return Error("missing discovery-inputs/lateral.jsonl")
+    }
+    let mut seen = empty()
+    for file in files {
+        history(mut seen, file, read(dir, file)?)?
+    }
+    Ok(take seen)
+}
+
+fn cached(dir: Dir) -> Result[Batch, String] waits {
+    let fmt: std.json.Format[Batch] = result.unwrap(std.json.typed())
+    let raw = read(dir, "upstream.json")?
+    Ok(std.json.from_string_in_scope(fmt, raw) ?=> |_| "invalid upstream.json")
+}
+
+fn candidates(
+    tree: Dir,
+    docs: List[Readme],
+    feeds: List[Watch],
+    batch: Batch,
+) -> Result[List[Lead], String] waits {
+    if list.len(batch.pages) != list.len(feeds) || batch.fetched_ms == 0 {
+        return Error("incomplete upstream snapshot, use --update")
+    }
+    let mut rows: List[Lead] = []
+    for doc in docs {
+        readme_leads(mut rows, doc)
+    }
+    for i in 0u64 .. list.len(feeds) {
+        let w = feeds[i]
+        if let Some(item) = select_commit(w, batch.pages[i])? {
+            let code = read(tree, w.file)?
+            if let Some(take row) = correlate(w, item, code) {
+                list.push(mut rows, take row)
+            }
+        }
+    }
+    Ok(take rows)
+}
+
+fn jsonl(rows: List[Lead]) -> Result[String, String] {
+    let fmt: std.json.Format[Lead] = result.unwrap(std.json.interop(RejectUnknown))
+    let mut out = string.new()
+    for row in rows {
+        std.json.push_typed(mut out, fmt, row) ?=> |_| "cannot encode lead"
+        string.push(mut out, "\n")
+    }
+    Ok(take out)
+}
+
+fn collect(
+    tree: Dir,
+    bench: Dir,
+    notes: Dir,
+    argv: Args,
+    clock: Clock,
+    net: Net,
+    tasks: Tasks,
+) -> Result[String, String] waits {
+    let update = args.len(argv) == 2 && args.get(argv, 1) == Some("--update")
+    if !update && args.len(argv) != 1 {
+        return Error("usage: sources CACHE_NAME [--update]")
+    }
+    let inputs = std.dir.narrow(notes, "discovery-inputs") ?=> |_| "cannot open discovery-inputs"
+    let cache_name = option.unwrap(args.get(argv, 0))
+    if cache_name == "discovery-inputs" || string.contains(cache_name, "/") {
+        return Error("choose a separate snapshot directory name")
+    }
+    let cache = std.dir.narrow(notes, cache_name) ?=> |_| "cannot open \(cache_name)"
+    let docs = readmes(bench, std.dir.root(bench) ?=> |_| "cannot resolve benchmark path")?
+    let feeds = watches()
+    let batch = if update {
+        download(net, clock, tasks, feeds)?
+    } else {
+        cached(cache)?
+    }
+    let found = candidates(tree, docs, feeds, batch)?
+    let mut seen = prior(inputs)?
+    let rows = fresh(mut seen, found)
+    let output = jsonl(rows)?
+    if update {
+        save(
+            cache,
+            "upstream.json",
+            std.json.text(batch) ?=> |_| "cannot encode upstream snapshot",
+        )?
+    }
+    save(cache, "bench.json", std.json.text(docs) ?=> |_| "cannot encode benchmark snapshot")?
+    save(inputs, OUTPUT, output)?
+    Ok(
+        "\(list.len(docs)) READMEs, \(list.len(feeds)) upstream pages at \(batch.fetched_ms) ms UTC, \(list.len(found)) matches, \(list.len(rows)) leads\n",
+    )
+}
+
+pub fn main(
+    tree: Dir,
+    bench: Dir,
+    notes: Dir,
+    argv: Args,
+    clock: Clock,
+    net: Net,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    match collect(tree, bench, notes, argv, clock, net, tasks) {
+        Ok(summary) => {
+            stdout.write(out, summary) ?=> |_| Exit(status: 1)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "sources: \(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

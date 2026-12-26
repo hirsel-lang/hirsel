@@ -1,0 +1,253 @@
+type Watch {
+    repo: String,
+    path: String,
+    terms: List[String],
+    signals: List[String],
+    file: String,
+    anchor: String,
+    target: Topic
+}
+
+fn watches() -> List[Watch] {
+    [
+        Watch(
+            repo: "rust-lang/rust",
+            path: "library/alloc/src/vec/mod.rs",
+            terms: ["vec", "dedup"],
+            signals: ["vectorize", "vectorized", "simd", "pre scan", "prescan"],
+            file: "core/std/list.hirsel",
+            anchor: "if !same(xs[write - 1], xs[read])",
+            target: topic(
+                "std.list.dedup.first-duplicate",
+                "adjacent duplicate detection",
+                "Loader changed_text_intervals (sorted u64 indices)",
+                "Standard library",
+                "Record first duplicate positions in loader deltas. Compare list.dedup with a u64 adjacent-pair scan up to the first duplicate, then scalar compaction. Check the exact kept list for unique, early, late and all-equal runs before comparing cycles and stores.",
+            ),
+        ),
+        Watch(
+            repo: "llvm/llvm-project",
+            path: "llvm/lib/Transforms/Scalar/LoopIdiomRecognize.cpp",
+            terms: ["loopidiom", "memset"],
+            signals: ["multi store", "multiple stores", "multistore"],
+            file: "compiler/hirsel-compiler/lower_loops.hirsel",
+            anchor: "if stored != None {",
+            target: topic(
+                "compiler.loops.multi-store-fill",
+                "uniform fills",
+                "Direct vectorization of loops with multiple stores",
+                "Compiler codegen",
+                "Count hot repeated same-byte stores missed by lane_work and wide_moves. Compare against one fill only for proven contiguous ranges with no intervening reads. Check alias cases and the first failing iteration before measuring instructions.",
+            ),
+        ),
+        Watch(
+            repo: "meta/zstd",
+            path: "lib/decompress/zstd_decompress_block.c",
+            terms: ["decompress", "literals"],
+            signals: ["shrink", "end of dst", "reuse buffer", "smaller buffer"],
+            file: "core/std/zstd-frame.hirsel",
+            anchor: "list.slice(scratch_lits, 0, list.len(scratch_lits))",
+            target: topic(
+                "codec.zstd.literal-scratch",
+                "literal buffer lifetime",
+                "Zstd compressed literals in decode_block_direct",
+                "Codec benchmarks",
+                "Measure scratch high water and bytes copied by literal size and output slack. Compare a bounded scratch buffer with destination-tail staging only where unread literals cannot be overwritten. Check exact frames, truncation errors and output rollback.",
+            ),
+        ),
+        Watch(
+            repo: "golang/go",
+            path: "src/encoding/base64/base64.go",
+            terms: ["base64", "encode"],
+            signals: ["speed up", "faster", "eliminate bounds", "reduce bounds"],
+            file: "core/std/base64.hirsel",
+            anchor: "let z: u64 = int.widen(b[src + 2])",
+            target: topic(
+                "std.base64.url-short-checks",
+                "short encoding bounds checks",
+                "Runner HTTP position (28-byte unpadded Base64url)",
+                "Standard library",
+                "Inspect the short encode_url loop for residual bounds checks. Compare fixed-trip 3-to-4 groups at 27, 28 and 29 bytes with the current path. Count instructions and verify both padding modes and tails against the current bytes.",
+            ),
+        ),
+        Watch(
+            repo: "golang/go",
+            path: "src/strings/strings.go",
+            terms: ["equalfold"],
+            signals: ["ascii fast path", "ascii prefix", "ascii loop"],
+            file: "core/std/string.hirsel",
+            anchor: "push_case_fold(mut x, a)",
+            target: topic(
+                "std.string.fold-ascii",
+                "case-fold materialization",
+                "Unicode string.eq_ignore_case on ASCII inputs",
+                "Standard library",
+                "Measure all-ASCII frequency first. Compare two full folds with an ASCII-only branch using eq_ignore_ascii_case. Check mixed inputs, unequal byte lengths and expanding folds such as Straße against full Unicode folding. Record allocations and cycles.",
+            ),
+        ),
+    ]
+}
+
+type Page: codec {
+    url: String,
+    raw: String
+}
+
+type Batch: codec {
+    fetched_ms: u64,
+    pages: List[Page]
+}
+
+type Message: codec {
+    message: String
+}
+
+type Commit: codec {
+    sha: String,
+    html_url: String,
+    commit: Message
+}
+
+fn query(w: Watch) -> String {
+    "https://api.github.com/repos/\(w.repo)/commits?path=\(w.path)&per_page=40"
+}
+
+fn matches(w: Watch, subject: String) -> bool {
+    let title = words(subject)
+    if any_phrase(
+        title,
+        [
+            "revert",
+            "reverts",
+            "rollback",
+            "rollup",
+            "merge",
+            "fix",
+            "fixes",
+            "test",
+            "tests",
+            "docs",
+            "doc",
+            "document",
+            "documentation",
+            "comment",
+            "comments",
+            "benchmark",
+            "benchmarks",
+            "nfc",
+            "no",
+            "never",
+            "not",
+            "doesn",
+            "don",
+            "disable",
+            "remove",
+            "avoid",
+            "regression",
+        ],
+    ) {
+        return false
+    }
+    for term in w.terms {
+        if !has(title, term) {
+            return false
+        }
+    }
+    any_phrase(title, w.signals)
+}
+
+fn valid_pin(w: Watch, item: Commit) -> bool {
+    if string.byte_len(item.sha) != 40
+        || item.html_url != "https://github.com/\(w.repo)/commit/\(item.sha)" {
+        return false
+    }
+    for b in string.as_bytes(item.sha) {
+        if !int.is_ascii_digit(b) && (b < b'a' || b > b'f') {
+            return false
+        }
+    }
+    true
+}
+
+fn select_commit(w: Watch, page: Page) -> Result[Option[Commit], String] {
+    let url = query(w)
+    if page.url != url {
+        return Error("cache does not match \(url), use --update")
+    }
+    let fmt: std.json.Format[List[Commit]] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let items = std.json.from_string_in_scope(fmt, page.raw) ?=> |_| "invalid commit list at \(url)"
+    if list.is_empty(items) || list.len(items) > 40 {
+        return Error("unexpected page size at \(url)")
+    }
+    let mut found: Option[Commit] = None
+    let mut reverted: Map[String, bool] = map.new()
+    for item in items {
+        let Some((title, _)) = string.next_line(item.commit.message, 0) else {
+            return Error("missing subject at \(url)")
+        }
+        if !valid_pin(w, item) || string.is_empty(string.trim(title)) {
+            return Error("invalid commit at \(url)")
+        }
+        let mut at = 0u64
+        while let Some((line, end)) = string.next_line(item.commit.message, at) {
+            at = end
+            if let Some(s) = string.strip_prefix(line, "This reverts commit ") {
+                let pin = match string.strip_suffix(s, ".") {
+                    Some(id) => string.from(id),
+                    None => string.from(s),
+                }
+                map.insert(mut reverted, take pin, true)
+            }
+        }
+        if option.is_none(found) && !map.contains(reverted, item.sha) && matches(w, title) {
+            found = Some(clone(item))
+        }
+    }
+    Ok(take found)
+}
+
+fn correlate(w: Watch, item: Commit, local: String) -> Option[Lead] {
+    let (subject, _) = option.unwrap(string.next_line(item.commit.message, 0))
+    let mut at = 0u64
+    let mut line = 0u64
+    while let Some((raw, end)) = string.next_line(local, at) {
+        at = end
+        line += 1
+        if string.contains(raw, w.anchor) && !string.starts_with(string.trim(raw), "//") {
+            let evidence = "Upstream subject: \(subject). Local candidate at \(w.file):\(line) — \(string.trim(raw))"
+            return Some(cite(w.target, "upstream", evidence, item.html_url, item.sha))
+        }
+    }
+    None
+}
+
+fn download(n: Net, c: Clock, tasks: Tasks, feeds: List[Watch]) -> Result[Batch, String] waits {
+    let mut limits = std.http_client.limits(2097152)
+    limits.redirects = Return
+    let pool = std.http_client.pool(n, c, tasks, System, PublicWeb1, limits)
+        ?=> |_| "cannot open HTTPS pool"
+    let client = std.http_client.handle(pool)
+    let mut pages: List[Page] = []
+    let until = core.host.mono_ns(c) + 20000000000
+    for w in feeds {
+        let url = query(w)
+        let request = std.http_client.Fetch(
+            method: "GET",
+            url: clone(url),
+            headers: [
+                std.http_client.Header(name: "User-Agent", value: Public(b"hirsel-perf-sources")),
+            ],
+            body: [],
+        )
+        let mut raw: Bytes = []
+        let head = std.http_client.fetch_all(client, mut raw, request, until)
+            ?=> |_| "cannot fetch \(url)"
+        let status = std.http_client.status(head)
+        if status != 200 {
+            return Error("HTTP \(status) at \(url)")
+        }
+        let text = string.from_utf8(take raw) ?=> |_| "invalid UTF-8 at \(url)"
+        list.push(mut pages, Page(url: take url, raw: take text))
+    }
+    Ok(Batch(fetched_ms: core.host.wall_ms(c), pages: take pages))
+}
