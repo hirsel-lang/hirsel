@@ -1850,6 +1850,20 @@ fn gfx_lookup(p: u64, kind: u64, native: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn gfx_child(p: u64, kind: u64, parent: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut row = 0
+    while i < rt.load64(p + 128) && row == 0 {
+        let r = p + 512 + i * 64
+        if rt.load64(r + 16) == kind && rt.load64(r + 24) == parent {
+            row = r
+        }
+        i = i + 1
+    }
+    row
+}
+
+@private_kernel
 fn gfx_reserve(p: u64, kind: u64, parent: u64) -> u64 noalloc {
     let mut index = rt.load64(p + 128)
     let mut row = rt.load64(p + 136)
@@ -3125,6 +3139,22 @@ fn vk_project(p: u64, root: u64, at: u64, kind: u64, nullable: bool) -> bool noa
     ok
 }
 
+type VkDeviceTable {
+    slots: Inline[u64, 124],
+    submit_epoch: u64,
+    retired_epoch: u64,
+    in_flight_fences: u64,
+    unfenced_in_flight: bool
+}
+
+type VkFenceRow {
+    token: u64,
+    native: u64,
+    kind: u64,
+    device: u64,
+    submit_epoch: u64
+}
+
 @private_kernel
 fn vk_slot(p: u64, root: u64, id: u64) -> u64 noalloc {
     let spec = gfx_case(p, id)
@@ -3141,16 +3171,18 @@ fn vk_slot(p: u64, root: u64, id: u64) -> u64 noalloc {
         && rt.load64(root + 32) != 0
         && rt.load8(spec + 79) == 1
         && (!wsi || rt.load64(root + 40) != 0) {
+        let table = rt.borrow_mut(VkDeviceTable, rt.load64(root + 32))
         let device = rt.load64(root + 16) == 36
-        if rt.load8(spec + 40)
-            == (
-                if device {
-                    2
-                } else {
-                    1
-                }
-            ) {
-            slot = rt.load64(root + 32) + 8 * id
+        if id < rt.len(table.slots)
+            && rt.load8(spec + 40)
+                == (
+                    if device {
+                        2
+                    } else {
+                        1
+                    }
+                ) {
+            slot = rt.ptr(table.slots) + 8 * id
             if rt.load64(slot) == 0 {
                 let resolver = if device {
                     1
@@ -3664,9 +3696,56 @@ fn vk_layout(p: u64, root: u64, id: u64, a: u64, c0: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn vk_fence_pending(fence: u64) -> bool noalloc {
+    let row = rt.borrow(VkFenceRow, fence)
+    let table = rt.borrow(VkDeviceTable, rt.load64(row.device + 32))
+    row.submit_epoch > table.retired_epoch
+}
+
+@private_kernel
+fn vk_device_pending(device: u64) -> bool noalloc {
+    let table = rt.borrow(VkDeviceTable, rt.load64(device + 32))
+    table.in_flight_fences != 0 || table.unfenced_in_flight
+}
+
+@private_kernel
+fn vk_submitted(device: u64, fence: u64) noalloc {
+    let table = rt.borrow_mut(VkDeviceTable, rt.load64(device + 32))
+    table.submit_epoch = table.submit_epoch + 1
+    if fence == 0 {
+        table.unfenced_in_flight = true
+    } else {
+        let row = rt.borrow_mut(VkFenceRow, fence)
+        row.submit_epoch = table.submit_epoch
+        table.in_flight_fences = table.in_flight_fences + 1
+    }
+}
+
+@private_kernel
+fn vk_fence_retired(fence: u64) noalloc {
+    let row = rt.borrow_mut(VkFenceRow, fence)
+    let table = rt.borrow_mut(VkDeviceTable, rt.load64(row.device + 32))
+    if row.submit_epoch > table.retired_epoch {
+        table.in_flight_fences = table.in_flight_fences - 1
+    }
+    row.submit_epoch = 0
+}
+
+@private_kernel
+fn vk_device_idle(device: u64) noalloc {
+    let table = rt.borrow_mut(VkDeviceTable, rt.load64(device + 32))
+    table.retired_epoch = table.submit_epoch
+    table.in_flight_fences = 0
+    table.unfenced_in_flight = false
+}
+
+@private_kernel
 fn vk_destroyable(p: u64, obj: u64) -> bool noalloc {
     let kind = rt.load64(obj + 16)
     let mut ok = kind != 39 || vk_ancestor(obj, 47) == 0
+    if kind == 37 {
+        ok = !vk_fence_pending(obj)
+    }
     if kind == 41 || kind == 36 {
         let mut i = 0
         while ok && i < rt.load64(p + 128) {
@@ -3719,13 +3798,13 @@ fn vk_copy(p: u64, id: u64, a: u64, b: u64, n: u64, words: u64) -> bool noalloc 
         let owner = rt.load64(mapping + 48)
         ok = fence != 0
             && vk_ancestor(fence, 36) == device
-            && rt.load64(fence + 48) == 0
+            && !vk_fence_pending(fence)
             && (owner == 0 || owner == token)
         if ok && owner == 0 {
             rt.store64(mapping + 48, token)
         }
     } else {
-        ok = ok && rt.load64(device + 48) == 0
+        ok = ok && !vk_device_pending(device)
     }
     if ok {
         let ptr = rt.load64(mapping + 8) + (address - rt.load64(mapping + 32))
@@ -3796,7 +3875,25 @@ fn vk_execute(p: u64, id: u64, root: u64, a: u64, cursor: u64, out: u64, rows: u
     if id == 53 || id == 57 {
         ok = ok && vk_destroyable(p, root)
     }
-    if id == 55 {
+    let fence = if id == 86 {
+        gfx_find(p, rt.load64(args + 24), 37)
+    } else if id == 73 || id == 54 {
+        gfx_find(p, rt.load64(args + 8), 37)
+    } else if id == 88 || id == 91 {
+        gfx_find(p, rt.load64(dest), 37)
+    } else {
+        0
+    }
+    if id == 86 {
+        let table = rt.borrow(VkDeviceTable, rt.load64(root + 32))
+        ok = ok
+            && table.submit_epoch != 0xffffffffffffffff
+            && (fence == 0 || !vk_fence_pending(fence))
+    } else if id == 88 {
+        ok = ok && !vk_fence_pending(fence)
+    } else if id == 54 {
+        ok = ok && vk_destroyable(p, fence)
+    } else if id == 55 {
         ok = ok && vk_destroyable(p, gfx_find(p, rt.load64(args + 8), 39))
     }
     if id == 69 {
@@ -3813,19 +3910,19 @@ fn vk_execute(p: u64, id: u64, root: u64, a: u64, cursor: u64, out: u64, rows: u
         ok = ok
             && rt.load64(a + 24) > 0
             && rt.load64(a + 24) <= rt.load64(parent + 40)
-            && rt.load64(parent + 48) == 0
+            && gfx_child(p, 84, parent) == 0
             && rt.load64(parent + 56) == 1
     }
-    let mem = if id == 89 || id == 70 {
-        gfx_find(p, rt.load64(args + 8), 4)
+    let mapping = if id == 89 || id == 70 {
+        gfx_child(p, 84, gfx_find(p, rt.load64(args + 8), 4))
     } else {
         0
     }
     if id == 89 {
-        ok = ok && rt.load64(mem + 48) != 0
+        ok = ok && mapping != 0
     }
     if id == 70 {
-        ok = ok && rt.load64(mem + 48) == 0
+        ok = ok && mapping == 0
     }
     let mut i = 0
     while ok && i < count {
@@ -3911,7 +4008,6 @@ fn vk_execute(p: u64, id: u64, root: u64, a: u64, cursor: u64, out: u64, rows: u
                     let mut token = rt.load64(r)
                     if id == 84 {
                         token = gfx_map(r, native, rt.load64(a + 24))
-                        rt.store64(parent + 48, r)
                     } else if id == 4 {
                         rt.store64(r + 40, rt.load64(b + 16))
                         let index = rt.load32(b + 24)
@@ -3949,40 +4045,15 @@ fn vk_execute(p: u64, id: u64, root: u64, a: u64, cursor: u64, out: u64, rows: u
                 }
                 rt.copy(dest, b, n)
             }
-            // One queue per device. Waiting on an older fence cannot
-            // retire a later submission, even when both succeeded.
             if id == 86 && rc == 0 {
-                let serial = rt.load64(root + 56) + 1
-                rt.store64(root + 56, serial)
-                rt.store64(root + 48, serial)
-                let fence = gfx_find(p, rt.load64(args + 24), 37)
-                if fence != 0 {
-                    rt.store64(fence + 48, serial)
-                }
-            }
-            if id == 66 && rc == 0 {
-                rt.store64(root + 48, 0)
-            }
-            if (id == 73 || id == 91 || id == 88) && rc == 0 {
-                let fence = gfx_find(
-                    p,
-                    rt.load64(
-                        if id == 73 {
-                            args + 8
-                        } else {
-                            dest
-                        },
-                    ),
-                    37,
-                )
-                if id != 88 && rt.load64(fence + 48) == rt.load64(root + 48) {
-                    rt.store64(root + 48, 0)
-                }
-                rt.store64(fence + 48, 0)
+                vk_submitted(root, fence)
+            } else if id == 66 && rc == 0 {
+                vk_device_idle(root)
+            } else if (id == 73 || id == 91) && rc == 0 {
+                vk_fence_retired(fence)
             }
             if id == 89 {
-                gfx_forget(p, rt.load64(mem + 48))
-                rt.store64(mem + 48, 0)
+                gfx_forget(p, mapping)
             }
             if id == 69 {
                 gfx_forget(p, gfx_find(p, rt.load64(dest), 2))
@@ -5008,7 +5079,9 @@ fn vk_retire(p: u64, obj: u64, id: u64, root: u64) noalloc {
             0,
             0,
         )
-        if id != 66 && id != 89 {
+        if id == 66 && (issued & 0xffffffff) == 0 {
+            vk_device_idle(root)
+        } else if id != 66 && id != 89 {
             vk_erase(p, obj)
         }
     }
