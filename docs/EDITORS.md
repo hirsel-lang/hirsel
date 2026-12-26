@@ -98,6 +98,26 @@ After a merge, an editor client can ask `hirsel lsp` what a textual merge cannot
 
 The open project, including unsaved buffers, is treated as the merged result.
 
+For a read-only comparison without a checkout, send `params.snapshots` in place of
+the editor arguments. Supply all four objects. `base` maps workspace-relative
+paths to UTF-8 text including manifests, lock files and sources. `left`,
+`right` and `merged` each independently overlay **base**. Omit a path to
+inherit it, supply text to add or replace it, or use `null` to remove it.
+For example, the following parameters compare a deletion with an unchanged
+parent, assuming `base` also contains the project's manifests and other files.
+
+```json
+{"snapshots":{"base":{"unused.hirsel":"fn unused() {}\n"},"left":{"unused.hirsel":null},"right":{},"merged":{"unused.hirsel":null}}}
+```
+
+Snapshot requests reject `apply` and `textDocument`. They use no open buffers
+or project files from disk. Normal manifest and published dependency checks
+still apply. Each snapshot is limited to 4,096 files and 16 MiB per file,
+with a 64 MiB limit on the complete LSP message. The checker can reuse work
+from the base for the parents and from the left parent for the merged result.
+The response describes the supplied merged tree. A proposed repair is a
+preview and never changes the supplied sources.
+
 The reply's `report` lists semantic conflicts. Each conflict names its sites, the binding each side intended, and the binding the merge produced:
 
 - a reference captured by a local the other side renamed or added;

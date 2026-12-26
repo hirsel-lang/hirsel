@@ -64,7 +64,18 @@ fn merge_open(
     scratch.cwd = Some(clone(cwd))
     scratch.release = clone(release)
     let mut p = new_project(clone(abs), false)
-    let Some(take inputs) = project_inputs(root, mut scratch, mut p) else {
+    let inputs = project_inputs(root, mut scratch, mut p)
+    checked_tree(p, label, standard, take inputs, analysis.workspace.new())
+}
+
+fn checked_tree(
+    p: Project,
+    label: String,
+    standard: Result[Bytes, String],
+    take captured: Option[ProjectInputs],
+    take state: analysis.workspace.Workspace,
+) -> Result[analysis.workspace.Workspace, String] {
+    let Some(take inputs) = take captured else {
         if let Some(why) = view p.problem {
             return Error("\(label): \(why)")
         }
@@ -74,6 +85,7 @@ fn merge_open(
         return Error("\(label) is not a Hirsel workspace")
     }
     Ok(workspace.analysis_workspace_of(
+        take state,
         inputs.files,
         standard,
         inputs.published,
@@ -324,6 +336,86 @@ fn merge_edit_json(
     Ok(take out)
 }
 
+fn merge_files(
+    snapshots: std.json.Json,
+    name: String,
+    base: Map[String, Bytes],
+) -> Result[Map[String, Bytes], String] {
+    let Some(Obj(rows)) = protocol.jfield(snapshots, name) else {
+        return Error("missing snapshot object \(name)")
+    }
+    let mut files = clone(base)
+    let mut seen: Map[String, ()] = map.new()
+    for row in rows {
+        let path = core.text.as_string(row.key)
+        if !std.path.is_valid(path) || map.contains(seen, path) {
+            return Error("invalid or duplicate \(name) path: \(path)")
+        }
+        map.insert(mut seen, clone(path), ())
+        if let Null = row.value {
+            if option.is_none(map.remove(mut files, path)) {
+                return Error("missing base path: \(path)")
+            }
+        } else {
+            let Some(contents) = std.json.as_text(row.value) else {
+                return Error("expected UTF-8 text for \(name) path: \(path)")
+            }
+            if string.byte_len(contents) > MAX_FILE_BYTES {
+                return Error("oversized \(name) path: \(path)")
+            }
+            map.insert(mut files, clone(path), clone(string.as_bytes(contents)))
+        }
+    }
+    if map.len(files) > MAX_FILES {
+        return Error("too many files in \(name)")
+    }
+    Ok(take files)
+}
+
+fn snapshot_merge(
+    root: Dir,
+    snapshots: std.json.Json,
+    st: State,
+    input: Stdin,
+    mut reader: protocol.StreamReader,
+    id: String,
+) -> Result[List[analysis.workspace.Workspace], (i64, String)] waits {
+    let mut trees: List[analysis.workspace.Workspace] = []
+    let mut base: Map[String, Bytes] = map.new()
+    for name in ["base", "left", "right", "merged"] {
+        let _ = protocol.poll(input, mut reader)
+        if protocol.cancel_pending(reader, id) {
+            return Error((-32800, "Request cancelled"))
+        }
+        let files = merge_files(snapshots, name, base) ?=> |why| (-32602, clone(why))
+        let mut scratch = initial()
+        scratch.release = clone(st.release)
+        for (path, data) in files {
+            let abs = diagnostics.join_path(MERGE_ROOT, path)
+            list.push(mut scratch.docs, text.open_document("", take abs, 0, clone(data)))
+        }
+        let mut p = new_project(MERGE_ROOT, false)
+        let captured = project_sources(root, None, scratch, mut p)
+        let mut state = analysis.workspace.new()
+        if !list.is_empty(trees) {
+            let parent = if name == "merged" {
+                1u64
+            } else {
+                0u64
+            }
+            state.sessions = clone(trees[parent].sessions)
+            state.sources = clone(trees[parent].sources)
+        }
+        let ws = checked_tree(p, name, st.standard, take captured, take state)
+            ?=> |why| (-32602, clone(why))
+        list.push(mut trees, take ws)
+        if name == "base" {
+            base = take files
+        }
+    }
+    Ok(take trees)
+}
+
 // `hirsel/merge {textDocument, base, left, right, apply?}`: the open project is the
 // merged result, live buffers included. With `apply`, a validated repair comes
 // back as `edit` for the editor to apply; otherwise `edit` is null.
@@ -336,42 +428,50 @@ fn merge_request(
     mut reader: protocol.StreamReader,
     id: String,
 ) -> Result[String, (i64, String)] waits {
-    let Some(i) = pidx else {
-        return Error((-32602, "hirsel/merge needs a textDocument in a Hirsel project"))
-    }
-    let p = view st.projects[i]
-    if p.detached || !p.opened {
-        return Error((-32602, "hirsel/merge needs an opened Hirsel project"))
-    }
-    let Some(cwd) = view st.cwd else {
-        return Error((-32602, "the workspace root is not known yet"))
-    }
-    let mut trees: List[analysis.workspace.Workspace] = list.new()
-    for name in ["base", "left", "right"] {
+    let mut trees: List[analysis.workspace.Workspace] = []
+    if let Some(snapshots) = protocol.jfield(pv, "snapshots") {
+        if option.is_some(protocol.jfield(pv, "apply"))
+            || option.is_some(protocol.jfield(pv, "textDocument")) {
+            return Error((-32602, "merge snapshots are read-only and have no editor document"))
+        }
+        trees = snapshot_merge(root, snapshots, st, input, mut reader, id)?
+    } else {
+        let Some(i) = pidx else {
+            return Error((-32602, "hirsel/merge needs a textDocument in a Hirsel project"))
+        }
+        let p = view st.projects[i]
+        if p.detached || !p.opened {
+            return Error((-32602, "hirsel/merge needs an opened Hirsel project"))
+        }
+        let Some(cwd) = view st.cwd else {
+            return Error((-32602, "the workspace root is not known yet"))
+        }
+        for name in ["base", "left", "right"] {
+            let _ = protocol.poll(input, mut reader)
+            if protocol.cancel_pending(reader, id) {
+                return Error((-32800, "Request cancelled"))
+            }
+            let abs = match merge_param_dir(pv, name, p.path) {
+                Ok(take a) => a,
+                Error(take why) => return Error((-32602, take why)),
+            }
+            match merge_open(root, cwd, abs, "\(name) \(abs)", st.standard, st.release) {
+                Ok(take ws) => list.push(mut trees, take ws),
+                Error(take why) => return Error((-32602, take why)),
+            }
+        }
         let _ = protocol.poll(input, mut reader)
         if protocol.cancel_pending(reader, id) {
             return Error((-32800, "Request cancelled"))
         }
-        let abs = match merge_param_dir(pv, name, p.path) {
-            Ok(take a) => a,
-            Error(take why) => return Error((-32602, take why)),
-        }
-        match merge_open(root, cwd, abs, "\(name) \(abs)", st.standard, st.release) {
-            Ok(take ws) => list.push(mut trees, take ws),
-            Error(take why) => return Error((-32602, take why)),
-        }
+        list.push(mut trees, workspace.to_analysis_workspace(p.prov))
     }
-    let _ = protocol.poll(input, mut reader)
-    if protocol.cancel_pending(reader, id) {
-        return Error((-32800, "Request cancelled"))
-    }
-    let merged = workspace.to_analysis_workspace(p.prov)
     let _ = protocol.poll(input, mut reader)
     let run = analysis.workspace.run_merge(
         trees[0],
         trees[1],
         trees[2],
-        merged,
+        trees[3],
         scoped fn() -> bool {
             protocol.cancel_pending(reader, id)
         },
@@ -391,6 +491,13 @@ fn merge_request(
     let (publish, edit) = if !apply {
         (analysis.workspace.PublishPreview, "null")
     } else {
+        let Some(i) = pidx else {
+            return Error((-32602, "missing editor project"))
+        }
+        let Some(cwd) = view st.cwd else {
+            return Error((-32602, "missing editor project"))
+        }
+        let p = view st.projects[i]
         match analysis.workspace.publishable(run) {
             Ok(take files) => match merge_edit_json(root, st, cwd, p.path, files) {
                 Ok(take e) => {
