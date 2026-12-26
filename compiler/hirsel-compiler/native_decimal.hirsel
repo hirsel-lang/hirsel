@@ -1,6 +1,6 @@
 // Compile the decimal library only for members that use it. It is a separate
 // checked module: no program name can shadow a definition or its private
-// helpers. Rebase all its function symbols into the runtime namespace.
+// helpers. Rebase its code and table symbols into the runtime namespace.
 fn decimal_members(
     roots: List[bool],
     target: member.Target,
@@ -15,28 +15,34 @@ pub fn decimal_library() -> Result[(source.syntax.Module, check.Checked), String
         return Error("cannot parse decimal library")
     }
     let mut m = take parsed
-    let Ok(take c) = check.check(mut m) else {
-        return Error("cannot check decimal library")
-    }
+    let c = check.check(mut m) ?=> |r| ir.cat2("decimal library: ", check.ruled_text(r))
     Ok((take m, take c))
 }
 
 fn emit_decimal(
-    roots: List[bool], target: member.Target, mut need: List[bool],
-    m: source.syntax.Module, c: check.Checked,
+    roots: List[bool],
+    target: member.Target,
+    mut need: List[bool],
+    m: source.syntax.Module,
+    c: check.Checked,
 ) -> Result[List[Option[member.Member]], String] {
     let first = direct.FIRST_RUNTIME + (ir.narrow(list.len(need)) : u32)
     let ops = ir.decimal_ops()
-    if list.len(c.statics) != 0 {
-        return Error("decimal library requires static storage")
+    let mut bs = bodies(m, c, target)?
+    let functions = list.len(bs)
+    let mut tables: List[u64] = []
+    let mut at = 0u64
+    while at < list.len(c.statics) {
+        ir.push(mut tables, at)
+        at = check.next_static(c.statics, at)
     }
-    let bs = bodies(m, c, target)?
+    let count = functions + list.len(tables)
     let mut ids: List[member.Symbol] = ir.empty_list()
     let mut items: List[Option[member.Member]] = ir.empty_list()
     let mut seen: List[bool] = ir.empty_list()
     let mut pending: List[u32] = ir.empty_list()
-    ir.fill(mut seen, list.len(bs), false)
-    for i in 0u64 .. list.len(bs) {
+    ir.fill(mut seen, count, false)
+    for i in 0u64 .. count {
         ir.push(mut items, None)
         ir.push(mut ids, member.Runtime(first + ir.narrow(list.len(ops) + i)))
     }
@@ -52,13 +58,18 @@ fn emit_decimal(
                 for j in 0u64 .. list.len(sig.params) {
                     let by_ref = j == 0 && ops[k].3 == 0
                     if by_ref && sig.modes[j] != source.syntax.MUT
-                        || !by_ref && (sig.modes[j] != source.syntax.PLAIN
-                            || types.words(m, c.tys, c.field_ty, sig.params[j]) != 1) {
+                        || !by_ref
+                            && (
+                                sig.modes[j] != source.syntax.PLAIN
+                                    || types.words(m, c.tys, c.field_ty, sig.params[j]) != 1
+                            ) {
                         return Error("decimal library argument mismatch")
                     }
                 }
                 ids[i] = member.Runtime(first + ir.narrow(k))
-                if roots[k] { enqueue(mut seen, mut pending, ir.narrow(i))? }
+                if roots[k] {
+                    enqueue(mut seen, mut pending, ir.narrow(i))?
+                }
                 found = true
             }
         }
@@ -70,9 +81,18 @@ fn emit_decimal(
     // called by live bodies and keep original indices for symbols and pools.
     while let Some(k) = ir.pop(mut pending) {
         let i: u64 = int.widen(k)
-        // ARM constant pools share the link's symbol index with the application's pools.
-        let id = if member.is_arm64(target) { 0x80000000u32 + ir.narrow(i) } else { ir.narrow(i) }
-        let mut item = compile_target(bs[i], id, target)?
+        let pool = 0x80000000u32 + k
+        if i >= functions {
+            let at = tables[i - functions]
+            if option.is_some(check.static_table(c.statics, at)) {
+                return Error("decimal table contains pointers")
+            }
+            let id = first + ir.narrow(list.len(ops) + i)
+            items[i] = Some(decimal_table(target, id, pool, check.pooled(c, at))?)
+            continue
+        }
+        decimal_addresses(mut bs[i], functions, target)?
+        let mut item = compile_target(bs[i], pool, target)?
         item.header.origin = ids[i]
         item.defs[0].symbol = ids[i]
         for j in 0u64 .. list.len(item.refs) {
@@ -92,16 +112,134 @@ fn emit_decimal(
     Ok(take items)
 }
 
+// A plain inline table is read through word zero of its static header. The
+// runtime owns no application header slots. Bind that read to the address
+// of the table's own member before the usual graph rewrites and selection.
+fn decimal_addresses(mut b: ir.Body, functions: u64, target: member.Target) -> Result[(), String] {
+    for i in 0u64 .. list.len(b.insts) {
+        let ir.Literal(result: v, literal: row, ..) = b.insts[i] else {
+            continue
+        }
+        let mut header = v
+        let mut j = i + 1
+        if target == member.Aarch64Darwin {
+            let ir.Call(call: base) = b.insts[j] else {
+                return Error("missing decimal static base")
+            }
+            let call = b.calls[int.widen(base.id)]
+            let ir.Runtime(name) = call.callee else {
+                return Error("invalid decimal static base")
+            }
+            let ir.Binary(
+                op: ir.Add,
+                result: h,
+                left: a,
+                right: d,
+                fail: None,
+                ..,
+            ) = b.insts[j + 1] else {
+                return Error("missing decimal header offset")
+            }
+            if !ir.spelled(b, name, "static_base")
+                || a != b.pool[int.widen(call.results.start)]
+                || d != v {
+                return Error("invalid decimal header offset")
+            }
+            b.insts[j] = ir.Const(result: a, bits: 0)
+            header = h
+            j += 2
+        }
+        let ir.Place(address: addr, fail: None) = b.insts[j] else {
+            return Error("missing decimal table address")
+        }
+        let ir.Read(result: data, address: src) = b.insts[j + 1] else {
+            return Error("missing decimal table read")
+        }
+        let place = b.addresses[int.widen(addr.id)]
+        if addr != src
+            || place.base != ir.ValueBase(header)
+            || place.steps.len != 1
+            || b.steps[int.widen(place.steps.start)] != ir.Field(0) {
+            return Error("invalid decimal table read")
+        }
+        let call = ir.CallId(id: ir.narrow(list.len(b.calls)))
+        let results = ir.Range(start: ir.narrow(list.len(b.pool)), len: 1)
+        ir.push(mut b.pool, data)
+        ir.push(
+            mut b.calls,
+            ir.CallRow(
+                callee: ir.Direct(ir.narrow(functions + int.widen(row))),
+                args: ir.Range(start: 0, len: 0),
+                results,
+                fail: None,
+            ),
+        )
+        b.insts[i] = ir.Const(result: v, bits: 0)
+        b.insts[j + 1] = ir.Call(call)
+    }
+    Ok(())
+}
+
+// The first 16 bytes return the address immediately following the code.
+// Both sections move together, so no image address is baked into the pool.
+fn decimal_table(
+    target: member.Target,
+    id: u32,
+    pool: u32,
+    data: Bytes,
+) -> Result[member.Member, String] {
+    let mut item = if member.is_arm64(target) {
+        let mut code: Bytes = []
+        arm_words(mut code, [0x10000080, 0xd2800001, 0xd65f03c0, 0xd503201f])
+        arm_member(id, take code, None, 0)?
+    } else {
+        routine(id, b"\x48\x8d\x05\x00\x00\x00\x00\x48\x83\xc0\x09\x31\xd2\xc3\x90\x90", None)?
+    }
+    item.header.target = target
+    item.header.sections = 2
+    item.header.limit = 16 + list.len(data)
+    ir.put_bytes(mut item.bytes, data)
+    ir.push(
+        mut item.sections,
+        member.Section(role: member.Data, align: 8, start: 16, len: list.len(data), zero: 0),
+    )
+    ir.push(
+        mut item.defs,
+        member.Def(
+            symbol: member.Pool(pool),
+            revision: 0,
+            visibility: member.Local,
+            section: 1,
+            offset: 0,
+            extent: list.len(data),
+            role: member.Data,
+        ),
+    )
+    Ok(take item)
+}
+
 // Preserve the library's original layout order, independent of discovery order.
-fn append_decimal(mut out: List[member.Member], take items: List[Option[member.Member]]) -> Result[(), String] {
-    if list.is_empty(items) { return Ok(()) }
+fn append_decimal(
+    mut out: List[member.Member],
+    take items: List[Option[member.Member]],
+) -> Result[(), String] {
+    if list.is_empty(items) {
+        return Ok(())
+    }
     let start = list.len(out)
     let mut rows = take items
     for i in 0u64 .. list.len(rows) {
-        if let Some(take item) = replace(mut rows[i], None) { ir.push(mut out, take item) }
+        if let Some(take item) = replace(mut rows[i], None) {
+            ir.push(mut out, take item)
+        }
     }
     if let Error((i, f)) = direct_check.references(out, start) {
-        return Error(direct_error.member_ref_error(ir.cat2("decimal library member ", ir.int_text(i)), out, i, f))
+        return Error(direct_error.member_ref_error(
+            ir.cat2("decimal library member ", ir.int_text(i)),
+            out,
+            i,
+            f,
+        ))
     }
     Ok(())
 }

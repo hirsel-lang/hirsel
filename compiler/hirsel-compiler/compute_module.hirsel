@@ -408,27 +408,17 @@ fn keep(c: check.Checked, mut code: Code, tables: Map[u64, bool], row: u64) {
     }
 }
 
-// Where an address the static range gives `offset` lies in a module whose headers end at
-// `end`.
-fn placed_at(c: check.Checked, code: Code, end: u64, offset: u64) -> u64 {
-    let moved = match ordinal(c, offset) {
-        Some(row) => match ir.map_get(code.statics, row) {
-            Some(next) => header(next),
-            None => offset,
-        },
-        None => offset,
-    }
-    int.wrapping_sub(end + moved, check.STATIC_ROOM)
-}
-
-// Gives every static address of a body its place in the module.
-fn settle(c: check.Checked, code: Code, end: u64, mut b: ir.Body) -> Result[(), String] {
+// The program and the decimal library number their own static headers. Each
+// maps its checked offsets to the one descending sequence in the module.
+fn settle(offsets: Map[u64, u64], end: u64, mut b: ir.Body) -> Result[(), String] {
     for k in 0u64 .. list.len(b.insts) {
         if let ir.Call(call: call) = b.insts[k] {
             let row = b.calls[int.widen(call.id)]
             if let ir.Runtime(r) = row.callee {
                 if ir.spelled(b, r, lower.STATIC_AT) {
-                    let bits = placed_at(c, code, end, static_offset(b, row)?)
+                    let offset = static_offset(b, row)?
+                    let moved = option.unwrap_or(ir.map_get(offsets, offset), offset)
+                    let bits = int.wrapping_sub(end + moved, check.STATIC_ROOM)
                     let made = b.pool[int.widen(row.results.start)]
                     b.insts[k] = ir.Const(result: made, bits)
                 }
@@ -560,6 +550,8 @@ fn reach(
 
 // The decimal library's bodies that `names` reach, with the operation each one is.
 type Decimal {
+    tables: List[Bytes],
+    offsets: Map[u64, u64],
     bodies: List[(u32, ir.Body)],
     // Each body's definition.
     paths: List[String],
@@ -570,6 +562,8 @@ type Decimal {
 
 fn decimal(mut code: Code) -> Result[Decimal, String] {
     let mut out = Decimal(
+        tables: [],
+        offsets: map.new(),
         bodies: ir.empty_list(),
         paths: ir.empty_list(),
         roots: ir.empty_list(),
@@ -585,9 +579,7 @@ fn decimal(mut code: Code) -> Result[Decimal, String] {
         return Ok(take out)
     }
     let (take m, take c) = native.decimal_library()?
-    if c.static_count != 0 {
-        return Error("decimal library requires static storage")
-    }
+    let stored = buffers(c)
     let mut marks = check.type_marks(c)
     let mut probes = lower.probes()
     let mut p = lower.planned_for(
@@ -635,6 +627,18 @@ fn decimal(mut code: Code) -> Result[Decimal, String] {
                     if !seen[int.widen(f)] {
                         seen[int.widen(f)] = true
                         ir.push(mut pending, f)
+                    }
+                }
+                ir.Runtime(r) if ir.spelled(b, r, lower.STATIC_AT) => {
+                    let offset = static_offset(b, b.calls[int.widen(call.id)])?
+                    if let Some(row_id) = ordinal(c, offset) && !map.contains(out.offsets, offset) {
+                        let (at, len, cap) = stored[row_id]
+                        if cap != 0 {
+                            return Error("expected immutable decimal table")
+                        }
+                        let next = map.len(code.statics) + list.len(out.tables)
+                        ir.map_insert(mut out.offsets, offset, header(next))
+                        ir.push(mut out.tables, ir.dup(ir.slice_list(c.statics, at, at + len)))
                     }
                 }
                 ir.Runtime(r) => need(mut code, spelled(b, r)),
@@ -779,6 +783,7 @@ fn layout(
     code: Code,
     entries: List[Entry],
     tables: Bytes,
+    decimal_tables: List[Bytes],
     limits: Limits,
 ) -> Result[Layout, String] {
     let base = compute_runtime.TABLES
@@ -841,6 +846,14 @@ fn layout(
         } else {
             ir.put_bytes(mut data, ir.slice_list(c.statics, at, at + len))
         }
+    }
+    for table in decimal_tables {
+        while list.len(data) % 16 != 0 {
+            ir.put_byte(mut data, 0)
+        }
+        ir.push(mut rows, (base + list.len(data), list.len(table), 0))
+        ir.push(mut constants, list.len(table))
+        ir.put_bytes(mut data, table)
     }
     // Header zero ends at `end`, and `end` is aligned as the blocks above it are.
     let end = aligned(base + list.len(data) + 24 * list.len(rows), 16)
@@ -994,7 +1007,7 @@ pub fn build(
         0,
         compute_runtime.TABLES,
     )?
-    let place = layout(c, code, entries, runtime.tables, limits)?
+    let place = layout(c, code, entries, runtime.tables, library.tables, limits)?
     // The dispatcher, the routines, the functions reached and the decimal library.
     let mut routines: Map[String, compute_code.Routine] = map.new()
     for name in names {
@@ -1091,9 +1104,13 @@ pub fn build(
         both,
         enter,
     )
+    let mut offsets: Map[u64, u64] = map.new()
+    for (row, next) in code.statics {
+        ir.map_insert(mut offsets, check.static_address(c, row << 32) - check.STATIC, header(next))
+    }
     let mut compiled = replace(mut code.bodies, ir.empty_list())
     for k in 0u64 .. list.len(compiled) {
-        settle(c, code, place.end, mut compiled[k].1)?
+        settle(offsets, place.end, mut compiled[k].1)?
         let (f, b) = view compiled[k]
         declare(mut types, words(int.widen(b.blocks[0].params.len)))
         let made = compute_code.function(b, links, mut sites)
@@ -1108,8 +1125,7 @@ pub fn build(
     // The library's failures take the site of the call.
     sites.named = false
     for k in 0u64 .. list.len(library.bodies) {
-        // The library has no statics, but its bodies compare addresses with their end.
-        settle(c, code, place.end, mut library.bodies[k].1)?
+        settle(library.offsets, place.end, mut library.bodies[k].1)?
         let (_, b) = view library.bodies[k]
         declare(mut types, words(int.widen(b.blocks[0].params.len)))
         let made = compute_code.function(b, links, mut sites)
