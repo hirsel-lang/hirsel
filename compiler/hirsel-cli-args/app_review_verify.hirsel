@@ -17,20 +17,6 @@ pub type RecipeSummary {
     launch_grants: List[RecipeGrant],
 }
 
-pub type PlanFactSummary: key {
-    kind: std.app.Kind,
-    key: String,
-    package: String,
-    slot: String,
-    value: String,
-    peer: String,
-    selector: String,
-    required: bool,
-    program: bool,
-    address: String,
-    amount: u64,
-}
-
 pub type CheckedPlanSummary {
     key: String,
     explicit: bool,
@@ -39,14 +25,10 @@ pub type CheckedPlanSummary {
     capture_digest: String,
     desired_state_digest: String,
     root_limits: Map[String, u64],
-    effective_grants: Map[String, List[String]],
-    requested_grants: Map[String, List[String]],
-    app_ceilings: Map[String, List[String]],
-    permitted_grants: Map[String, List[String]],
-    grant_resolution: Map[String, List[String]],
+    member_grants: Map[String, MemberGrantState],
     operation_digest: String,
     creation_ceilings: Map[String, List[String]],
-    provenance: List[PlanFactSummary],
+    provenance: List[PlanFactJson],
 }
 
 pub type PublicationRow {
@@ -829,57 +811,12 @@ pub fn split_source_identity(name: String) -> Option[(bool, String, String)] {
     Some((toolchain, take identity, clone(rel)))
 }
 
-// Re-read the declaration and compare it with each projected stage. Missing
-// evidence never upgrades a request into an executable grant.
 pub fn verified_rights(summary: CheckedPlanSummary, key: String) -> Result[List[String], String] {
-    let Some(state) = map.get(summary.grant_resolution, key) else {
+    let Some(state) = map.get(summary.member_grants, key) else {
         return Error("missing grant resolution")
     }
-    if state != ["Resolved"] {
+    let Evaluated(permitted: allowed, approval: Approved, ..) = state else {
         return Error("pending grant resolution")
-    }
-    let Some(request) = map.get(summary.requested_grants, key) else {
-        return Error("missing package request")
-    }
-    let Some(allowed) = map.get(summary.permitted_grants, key) else {
-        return Error("missing permitted grants")
-    }
-    let Some(effective) = map.get(summary.effective_grants, key) else {
-        return Error("missing effective grants")
-    }
-    let mut declared: Option[List[String]] = None
-    for row in summary.provenance {
-        if row.kind != std.app.Grants || row.key != key {
-            continue
-        }
-        let decoded = decode_ceiling(row.value, row.amount)?
-        if let Some(first) = view declared {
-            if first != decoded {
-                return Error("conflicting grant ceilings")
-            }
-        }
-        declared = Some(take decoded)
-    }
-    if let Some(ceiling) = map.get(summary.app_ceilings, key) {
-        if declared != Some(clone(ceiling)) {
-            return Error("grant ceiling differs from declaration")
-        }
-        for g in ceiling {
-            if !list.contains(request, g) {
-                return Error("grant ceiling widens package request")
-            }
-        }
-        let mut narrowed: List[String] = []
-        for g in request {
-            if list.contains(ceiling, g) {
-                list.push(mut narrowed, clone(g))
-            }
-        }
-        if narrowed != allowed {
-            return Error("permitted grants differ from ceiling")
-        }
-    } else if declared != None || allowed != request {
-        return Error("missing or inconsistent grant ceiling")
     }
     let mut created = map.contains(summary.creation_ceilings, key)
     for row in summary.provenance {
@@ -933,12 +870,12 @@ pub fn verified_rights(summary: CheckedPlanSummary, key: String) -> Result[List[
     if created {
         check_creation_rights(summary, key, allowed)?
     }
-    for g in effective {
-        if !list.contains(allowed, g) || needs_approval(g) {
+    for g in allowed {
+        if needs_approval(g) {
             return Error("effective grant is not permitted")
         }
     }
-    Ok(clone(effective))
+    Ok(clone(allowed))
 }
 
 /// Whether a declared grant names one a program manifest may request.
@@ -1486,7 +1423,7 @@ fn json_parse_string_list_map(
     }
 }
 
-fn json_parse_fact_summary(raw: Bytes, mut at: u64) -> Result[PlanFactSummary, String] {
+fn json_parse_fact_summary(raw: Bytes, mut at: u64) -> Result[PlanFactJson, String] {
     json_skip_ws(raw, mut at)
     let n = list.len(raw)
     if at >= n || raw[at] != b'{' {
@@ -1494,6 +1431,8 @@ fn json_parse_fact_summary(raw: Bytes, mut at: u64) -> Result[PlanFactSummary, S
     }
     at += 1u64
     let mut kind: Option[std.app.Kind] = None
+    let mut protocol: Option[std.app.Protocol] = None
+    let mut fields: Map[String, bool] = map.new()
     let mut key = ""
     let mut package = ""
     let mut slot = ""
@@ -1515,7 +1454,20 @@ fn json_parse_fact_summary(raw: Bytes, mut at: u64) -> Result[PlanFactSummary, S
                 return Error("expected ':' in Fact")
             }
             at += 1u64
-            if k == "kind" {
+            if map.contains(fields, k) {
+                return Error("duplicate Fact field")
+            }
+            map.insert(mut fields, clone(k), true)
+            if k == "protocol" {
+                protocol = match json_parse_string(raw, mut at)? {
+                    "Http" => Some(std.app.Http),
+                    "Stream" => Some(std.app.Stream),
+                    "Datagram" => Some(std.app.Datagram),
+                    "Runner" => Some(std.app.Runner),
+                    "Turn" => Some(std.app.Turn),
+                    _ => return Error("unknown Fact protocol"),
+                }
+            } else if k == "kind" {
                 let raw_kind = json_parse_string(raw, mut at)?
                 let Some(parsed_kind) = kind_from_json(raw_kind) else {
                     return Error("unknown Fact kind")
@@ -1558,7 +1510,11 @@ fn json_parse_fact_summary(raw: Bytes, mut at: u64) -> Result[PlanFactSummary, S
     let Some(parsed_kind) = kind else {
         return Error("missing Fact kind")
     }
-    Ok(PlanFactSummary(
+    let Some(parsed_protocol) = protocol else {
+        return Error("missing Fact protocol")
+    }
+    Ok(PlanFactJson(
+        protocol: parsed_protocol,
         kind: parsed_kind,
         key: take key,
         package: take package,
@@ -1573,14 +1529,14 @@ fn json_parse_fact_summary(raw: Bytes, mut at: u64) -> Result[PlanFactSummary, S
     ))
 }
 
-fn json_parse_provenance(raw: Bytes, mut at: u64) -> Result[List[PlanFactSummary], String] {
+fn json_parse_provenance(raw: Bytes, mut at: u64) -> Result[List[PlanFactJson], String] {
     json_skip_ws(raw, mut at)
     let n = list.len(raw)
     if at >= n || raw[at] != b'[' {
         return Error("expected provenance array")
     }
     at += 1u64
-    let mut out: List[PlanFactSummary] = list.new()
+    let mut out: List[PlanFactJson] = list.new()
     json_skip_ws(raw, mut at)
     if at < n && raw[at] == b']' {
         at += 1u64
@@ -1617,6 +1573,104 @@ fn json_parse_provenance(raw: Bytes, mut at: u64) -> Result[List[PlanFactSummary
     }
 }
 
+fn join_member_grants(
+    mut requested: Map[String, List[String]],
+    mut ceilings: Map[String, List[String]],
+    mut permitted: Map[String, List[String]],
+    resolutions: Map[String, List[String]],
+    mut effective: Map[String, List[String]],
+    provenance: List[PlanFactJson],
+) -> Result[Map[String, MemberGrantState], String] {
+    let mut declared: Map[String, bool] = map.new()
+    for row in provenance {
+        if row.kind == std.app.Grants {
+            let grants = decode_ceiling(row.value, row.amount)?
+            let Some(ceiling) = map.get(ceilings, row.key) else {
+                return Error("missing grant ceiling")
+            }
+            if grants != ceiling {
+                return Error("grant ceiling differs from declaration")
+            }
+            map.insert(mut declared, clone(row.key), true)
+        }
+    }
+    if map.len(declared) != map.len(ceilings) {
+        return Error("undeclared grant ceiling")
+    }
+    let mut members: Map[String, MemberGrantState] = map.new()
+    for (key, state) in resolutions {
+        let ceiling = map.remove(mut ceilings, key)
+        let approval = if state == ["Resolved"] {
+            let Some(rights) = map.remove(mut effective, key) else {
+                return Error("missing effective grants")
+            }
+            let Some(allowed) = map.get(permitted, key) else {
+                return Error("missing permitted grants")
+            }
+            if rights != allowed {
+                return Error("effective grants differ from permitted grants")
+            }
+            Approved
+        } else if list.len(state) == 3 && state[0] == "Pending" && !string.is_empty(state[2]) {
+            if state[1] == "MissingManifest" {
+                map.insert(
+                    mut members,
+                    clone(key),
+                    MissingManifest(ceiling: take ceiling, origin: clone(state[2])),
+                )
+                continue
+            }
+            if state[1] != "OperatorApproval" {
+                return Error("unknown pending grant reason")
+            }
+            PendingOperator(origin: clone(state[2]))
+        } else {
+            return Error("malformed grant resolution")
+        }
+        let Some(take request) = map.remove(mut requested, key) else {
+            return Error("missing package request")
+        }
+        let Some(take allowed) = map.remove(mut permitted, key) else {
+            return Error("missing permitted grants")
+        }
+        if let Some(limit) = view ceiling {
+            for g in limit {
+                if !list.contains(request, g) {
+                    return Error("grant ceiling widens package request")
+                }
+            }
+            let mut narrowed: List[String] = []
+            for g in request {
+                if list.contains(limit, g) {
+                    list.push(mut narrowed, clone(g))
+                }
+            }
+            if narrowed != allowed {
+                return Error("permitted grants differ from ceiling")
+            }
+        } else if request != allowed {
+            return Error("permitted grants differ from package request")
+        }
+        map.insert(
+            mut members,
+            clone(key),
+            Evaluated(
+                requested: take request,
+                ceiling: take ceiling,
+                permitted: take allowed,
+                approval: take approval,
+            ),
+        )
+    }
+    if map.len(requested) != 0
+        || map.len(ceilings) != 0
+        || map.len(permitted) != 0
+        || map.len(effective) != 0 {
+        return Error("grant evidence without matching resolution")
+    }
+    Ok(take members)
+}
+
 pub fn parse_checked_plan_summary(raw: Bytes) -> Result[CheckedPlanSummary, String] {
     let mut at = 0u64
     json_skip_ws(raw, mut at)
@@ -1640,7 +1694,7 @@ pub fn parse_checked_plan_summary(raw: Bytes) -> Result[CheckedPlanSummary, Stri
     let mut reviewed = ""
     let mut seen: Map[String, bool] = map.new()
     let mut creation_ceilings: Map[String, List[String]] = map.new()
-    let mut provenance: List[PlanFactSummary] = list.new()
+    let mut provenance: List[PlanFactJson] = list.new()
     let mut has_key = false
     let mut has_capture = false
 
@@ -1720,6 +1774,25 @@ pub fn parse_checked_plan_summary(raw: Bytes) -> Result[CheckedPlanSummary, Stri
     if !has_key || !has_capture || string.is_empty(reviewed) {
         return Error("incomplete CheckedPlan JSON")
     }
+    for field in [
+        "requested_grants",
+        "app_ceilings",
+        "permitted_grants",
+        "grant_resolution",
+        "effective_grants",
+    ] {
+        if !map.contains(seen, field) {
+            return Error("incomplete grant evidence")
+        }
+    }
+    let member_grants = join_member_grants(
+        mut requested_grants,
+        mut app_ceilings,
+        mut permitted_grants,
+        grant_resolution,
+        mut effective_grants,
+        provenance,
+    )?
     Ok(CheckedPlanSummary(
         key: take key,
         explicit: explicit,
@@ -1728,11 +1801,7 @@ pub fn parse_checked_plan_summary(raw: Bytes) -> Result[CheckedPlanSummary, Stri
         capture_digest: take capture_digest,
         desired_state_digest: take desired_state_digest,
         root_limits: take root_limits,
-        effective_grants: take effective_grants,
-        requested_grants: take requested_grants,
-        app_ceilings: take app_ceilings,
-        permitted_grants: take permitted_grants,
-        grant_resolution: take grant_resolution,
+        member_grants: take member_grants,
         operation_digest: take reviewed,
         creation_ceilings: take creation_ceilings,
         provenance: take provenance,
