@@ -171,7 +171,7 @@ grant="$evidence/linux.hdata worker,verifier"
 "$evidence/linux-host" "--hirsel-exec=$grant" "${HIRSEL_CHAOS_FILESYSTEMS:-*}" "${HIRSEL_CHAOS_FAULTS:-*}" "${WORKER_ARGS[@]}"
 ```
 
-The host verifies each preserved copy with Store's offline `scrub_directory` before requesting a live dump. It saves the verification output beside the image and the worker diagnostics in `guest.stderr`. The native controller runs every combination of `HIRSEL_CHAOS_FILESYSTEMS` and `HIRSEL_CHAOS_FAULTS`, each a space-separated selection. Omit both for the full matrix. It appends each result to `linux.ndjson` and exits 1 on failure, 2 for incomplete coverage and 0 only when every cell passes.
+The host verifies each preserved copy with Store's offline `scrub_directory` before requesting a live dump. It saves the verification output beside the image and the worker diagnostics in `guest.stderr`. The native controller runs every combination of `HIRSEL_CHAOS_FILESYSTEMS` and `HIRSEL_CHAOS_FAULTS`, each a space-separated selection. Omit both for the full matrix. It appends each result to `linux.ndjson` and exits 1 on failure, 2 for incomplete coverage and 0 only when every cell passes. [`hirsel-store-chaos.timer`](../../deploy/store-chaos/hirsel-store-chaos.timer) runs the full matrix each week on a dedicated chaos host.
 
 The guest generates the io_uring probe for the fixture. It launches bpftrace and saves the kernel events in `ring.log`. For space faults, the guest matches that log or the `syscalls` trace against the held operation and disk completions. A ring witness requires a positive write followed by ENOSPC on the same journal. The exhausted journal may be a successor of the held segment.
 

@@ -7,6 +7,7 @@ pub opaque type World: send {
     start: u64,
     // The clock's reading after the world's last advance.
     now: u64,
+    wall: u64,
     plan: Plan
 }
 
@@ -44,7 +45,8 @@ pub type Script: send {
 /// presents. Rot flips one bit of a durable file byte before the request at
 /// its site is served, and the request is then served as usual.
 /// WritebackError strands a buffered write in cache and reports EIO once
-/// on each file handle open at the time. It is scripted only.
+/// on each file handle open at the time. At a request that is not a write
+/// it does nothing.
 pub type Fault = Eio | SyncUnknown | Corrupt | Misdirect | LostWrite | Rot | WritebackError
 
 /// ReadOnly refuses mutations and barriers with EROFS. Unavailable refuses
@@ -156,6 +158,7 @@ pub fn new(seed: u64, start_mono_ns: u64, start_wall_ms: u64) -> (World, Clock) 
             hand: Some(take h),
             start: start_mono_ns,
             now: start_mono_ns,
+            wall: start_wall_ms,
             plan: plan(seed),
         ),
         c
@@ -466,32 +469,34 @@ pub type SwarmProfile: send = SoakProfile | FaultProfile
 
 /// One seed's fault mix (swarm testing, Groce et al. 2012): which fault kinds
 /// are on and how often. `swarm` makes it as a pure function of its seed, so
-/// the seed reproduces it. `eio` and `sync_unknown` are chances per 1,000
-/// mounts that a plan from `swarm_plan` holds that one-shot fault at a
-/// drawn site; `writes` and `rest` are the plan's rates. A zero is off.
+/// the seed reproduces it. `eio`, `sync_unknown` and `writeback_error` are
+/// chances per 1,000 mounts that a plan from `swarm_plan` holds that one-shot
+/// fault at a drawn site; `writes` and `rest` are the plan's rates. A zero is
+/// off.
 pub type Swarm: send {
     seed: u64,
     profile: SwarmProfile,
     eio: u64,
     sync_unknown: u64,
     writes: WriteFaults,
-    rest: RestFaults
+    rest: RestFaults,
+    writeback_error: u64
 }
 
-fn kind_index(f: Fault) -> Option[u64] noalloc {
+fn kind_index(f: Fault) -> u64 noalloc {
     match f {
-        Eio => Some(0),
-        SyncUnknown => Some(1),
-        Corrupt => Some(2),
-        Misdirect => Some(3),
-        LostWrite => Some(4),
-        Rot => Some(5),
-        WritebackError => None
+        Eio => 0,
+        SyncUnknown => 1,
+        Corrupt => 2,
+        Misdirect => 3,
+        LostWrite => 4,
+        Rot => 5,
+        WritebackError => 6
     }
 }
 
 /// Draws the soak-profile swarm for `seed` over the kinds a harness's oracles
-/// can excuse. Each of the six swarm kinds, in `Fault` order, is on with chance 1/2
+/// can excuse. Each of the seven kinds, in `Fault` order, is on with chance 1/2
 /// and then takes one of four rates; a kind outside `kinds` stays off but still
 /// consumes its draws, so a kind's setting depends only on the seed.
 pub fn swarm(seed: u64, kinds: List[Fault]) -> Swarm noalloc {
@@ -501,26 +506,25 @@ pub fn swarm(seed: u64, kinds: List[Fault]) -> Swarm noalloc {
 /// Draws the swarm for `seed` using `profile`. `SoakProfile` matches `swarm`;
 /// `FaultProfile` draws write fault rates from `{0, 100, 500, 1000}` per
 /// 10,000 (sum at most 3,000 <= 10,000) and `Rot` from `{0, 1000, 5000}` per
-/// 10,000, while keeping the one-shot `Eio`/`SyncUnknown` band unchanged.
+/// 10,000, while keeping the band of the one-shot `Eio`, `SyncUnknown` and
+/// `WritebackError` unchanged.
 pub fn swarm_with_profile(seed: u64, kinds: List[Fault], profile: SwarmProfile) -> Swarm noalloc {
-    let mut wanted: Inline[bool, 6] = [false, false, false, false, false, false]
+    let mut wanted: Inline[bool, 7] = [false, false, false, false, false, false, false]
     for f in kinds {
-        if let Some(i) = kind_index(f) {
-            wanted[i] = true
-        }
+        wanted[kind_index(f)] = true
     }
     let mut p = plan(seed)
-    let mut rates: Inline[u64, 6] = [0, 0, 0, 0, 0, 0]
+    let mut rates: Inline[u64, 7] = [0, 0, 0, 0, 0, 0, 0]
     let fault_writes: Inline[u64, 4] = [0, 100, 500, 1000]
     let fault_rot: Inline[u64, 3] = [0, 1000, 5000]
-    for i in 0u64 .. 6 {
+    for i in 0u64 .. 7 {
         match profile {
             SoakProfile => {
                 let on = pick(mut p, 2) == 1
                 let level = pick(mut p, 4)
                 if on && wanted[i] {
                     // Per 1,000 mounts for the one-shot kinds, per 10,000 for rates.
-                    rates[i] = if i < 2 {
+                    rates[i] = if i < 2 || i == 6 {
                         250 * (level + 1)
                     } else {
                         1u64 << level
@@ -528,7 +532,7 @@ pub fn swarm_with_profile(seed: u64, kinds: List[Fault], profile: SwarmProfile) 
                 }
             },
             FaultProfile => {
-                if i < 2 {
+                if i < 2 || i == 6 {
                     let on = pick(mut p, 2) == 1
                     let level = pick(mut p, 4)
                     if on && wanted[i] {
@@ -555,6 +559,7 @@ pub fn swarm_with_profile(seed: u64, kinds: List[Fault], profile: SwarmProfile) 
         sync_unknown: rates[1],
         writes: WriteFaults(corrupt: rates[2], misdirect: rates[3], lost_write: rates[4]),
         rest: RestFaults(rot: rates[5]),
+        writeback_error: rates[6],
     )
 }
 
@@ -567,32 +572,35 @@ pub fn swarm_on(s: Swarm, f: Fault) -> bool noalloc {
         Misdirect => s.writes.misdirect,
         LostWrite => s.writes.lost_write,
         Rot => s.rest.rot,
-        WritebackError => 0
+        WritebackError => s.writeback_error
     }
     rate != 0
 }
 
 /// Appends `swarm <seed> profile=.. eio=.. sync_unknown=.. corrupt=..
-/// misdirect=.. lost_write=.. rot=..`.
+/// misdirect=.. lost_write=.. rot=.. writeback_error=..`.
 pub fn show_swarm(s: Swarm, mut out: String) {
     let profile = match s.profile {
         SoakProfile => "soak",
         FaultProfile => "fault",
     }
     string.push(
-        mut out, "swarm \(s.seed) profile=\(profile) eio=\(s.eio) sync_unknown=\(s.sync_unknown) corrupt=\(s.writes.corrupt) misdirect=\(s.writes.misdirect) lost_write=\(s.writes.lost_write) rot=\(s.rest.rot)",
+        mut out, "swarm \(s.seed) profile=\(profile) eio=\(s.eio) sync_unknown=\(s.sync_unknown) corrupt=\(s.writes.corrupt) misdirect=\(s.writes.misdirect) lost_write=\(s.writes.lost_write) rot=\(s.rest.rot) writeback_error=\(s.writeback_error)",
     )
 }
 
 /// A plan from `seed` with the swarm's rates. With chance `eio` (then
-/// `sync_unknown`) per 1,000 it also holds that one-shot fault at a site in
+/// `sync_unknown`, then `writeback_error`) per 1,000 it also holds that one-shot fault at a site in
 /// [0, sites), drawn from a stream apart from the plan's own.
 pub fn swarm_plan(s: Swarm, seed: u64, sites: u64) -> Plan {
     let mut p = plan(seed)
     set_write_faults(mut p, s.writes)
     set_rest_faults(mut p, s.rest)
     let mut g = plan(mix(seed ^ 0x737761726d))
-    let oneshots: Inline[(u64, Fault), 2] = [(s.eio, Eio), (s.sync_unknown, SyncUnknown)]
+    let oneshots: Inline[
+        (u64, Fault),
+        3,
+    ] = [(s.eio, Eio), (s.sync_unknown, SyncUnknown), (s.writeback_error, WritebackError)]
     for (chance, f) in oneshots {
         if chance != 0 && pick(mut g, 1000) < chance {
             assert(sites != 0)
@@ -701,6 +709,7 @@ pub opaque type Clocks: send {
     seed: u64,
     hands: List[Hand],
     steps: List[Jump],
+    wall_steps: List[WallJump],
     // Nanoseconds of the world clock since `clocks` took it.
     base: u64
 }
@@ -708,6 +717,7 @@ pub opaque type Clocks: send {
 type Hand: send {
     hand: Option[ClockHand],
     start: u64,
+    wall: u64,
     rate_ppm: i64,
     pauses: List[Pause]
 }
@@ -723,6 +733,12 @@ type Jump: send {
     by_ns: u64
 }
 
+type WallJump: send {
+    index: u64,
+    at: u64,
+    delta_ms: i64
+}
+
 /// Takes the world's hand as clock 0, whose rate is exact. The world keeps
 /// its seed and plan, and `run` and `step` refuse it from now on.
 pub fn clocks(mut w: World) -> Clocks {
@@ -730,8 +746,11 @@ pub fn clocks(mut w: World) -> Clocks {
         fail("sim.world: this world's clock is already driven")
     }
     let mut hands: List[Hand] = list.with_capacity(1)
-    list.push(mut hands, Hand(hand: Some(take hand), start: w.now, rate_ppm: 0, pauses: list.new()))
-    Clocks(seed: w.seed, hands: take hands, steps: list.new(), base: 0)
+    list.push(
+        mut hands,
+        Hand(hand: Some(take hand), start: w.now, wall: w.wall, rate_ppm: 0, pauses: list.new()),
+    )
+    Clocks(seed: w.seed, hands: take hands, steps: list.new(), wall_steps: list.new(), base: 0)
 }
 
 /// Adds a clock that reads `start_mono_ns` at the start of the timeline and
@@ -748,7 +767,13 @@ pub fn drifting(
     let (clock, take hand) = provide.clock(start_mono_ns, start_wall_ms)
     list.push(
         mut c.hands,
-        Hand(hand: Some(take hand), start: start_mono_ns, rate_ppm, pauses: list.new()),
+        Hand(
+            hand: Some(take hand),
+            start: start_mono_ns,
+            wall: start_wall_ms,
+            rate_ppm,
+            pauses: list.new(),
+        ),
     )
     (list.len(c.hands) - 1, clock)
 }
@@ -758,6 +783,19 @@ pub fn drifting(
 pub fn step_at(mut c: Clocks, index: u64, at_ns: u64, by_ns: u64) {
     assert(index < list.len(c.hands))
     list.push(mut c.steps, Jump(index, at: at_ns, by_ns))
+}
+
+/// Steps clock `index`'s wall reading by `delta_ms`, negative for an NTP step
+/// back, once `at_ns` nanoseconds of the timeline have passed. The monotonic
+/// and boot readings do not move, and a pause does not delay the step. Steps
+/// due together apply in the order they were added, each stopping at 0.
+pub fn wall_step_at(mut c: Clocks, index: u64, at_ns: u64, delta_ms: i64) {
+    assert(index < list.len(c.hands))
+    let mut i = list.len(c.wall_steps)
+    while i > 0 && c.wall_steps[i - 1].at > at_ns {
+        i -= 1
+    }
+    list.insert(mut c.wall_steps, i, WallJump(index, at: at_ns, delta_ms))
 }
 
 /// Freezes clock `index` over the base timeline interval [start_ns, end_ns).
@@ -777,7 +815,8 @@ pub fn pause_at(mut c: Clocks, index: u64, start_ns: u64, end_ns: u64) {
     list.insert(mut c.hands[index].pauses, i, Pause(start: start_ns, end: end_ns))
 }
 
-/// Appends the run seed and the clock pauses in timeline order per clock.
+/// Appends the run seed, the clock pauses in timeline order per clock and the
+/// wall steps in timeline order.
 pub fn repro(c: Clocks, mut out: String) {
     string.push(mut out, "sim seed ")
     string.push(mut out, "\(c.seed)")
@@ -785,6 +824,9 @@ pub fn repro(c: Clocks, mut out: String) {
         for p in c.hands[index].pauses {
             string.push(mut out, "; pause clock \(index) [\(p.start), \(p.end))")
         }
+    }
+    for j in c.wall_steps {
+        string.push(mut out, "; step wall \(j.index) at \(j.at) by \(j.delta_ms) ms")
     }
 }
 
@@ -827,6 +869,21 @@ fn reading(c: Clocks, index: u64, t: u64, elapsed: u64) -> u64 noalloc {
     for j in c.steps {
         if j.index == index && jump_time(h, j.at) <= t {
             at = int.saturating_add(at, j.by_ns)
+        }
+    }
+    at
+}
+
+fn wall_reading(c: Clocks, index: u64, t: u64) -> u64 noalloc {
+    let mut at = c.hands[index].wall
+    for j in c.wall_steps {
+        if j.index == index && j.at <= t {
+            let size = int.unsigned_abs(j.delta_ms)
+            at = if j.delta_ms < 0 {
+                int.saturating_sub(at, size)
+            } else {
+                int.saturating_add(at, size)
+            }
         }
     }
     at
@@ -937,6 +994,11 @@ pub fn drive_observed(take c: Clocks, tasks: Tasks, turn: scoped fn() -> ()) wai
                 next = earlier(next, at)
             }
         }
+        for j in owned.wall_steps {
+            if j.at > owned.base {
+                next = earlier(next, j.at)
+            }
+        }
         let Some(t) = next else {
             if quiet {
                 break
@@ -947,12 +1009,18 @@ pub fn drive_observed(take c: Clocks, tasks: Tasks, turn: scoped fn() -> ()) wai
         quiet = false
         turn()
         clock.advance_common(t)
+        let from = owned.base
         owned.base = t
         for index in 0 .. n {
             let mono = reading(owned, index, t, awake(owned.hands[index], t))
             let boot = reading(owned, index, t, t)
+            let wall = wall_reading(owned, index, t)
+            let stepped = wall != wall_reading(owned, index, from)
             if let Some(mut hand) = owned.hands[index].hand {
                 clock.advance_to_with_boot(mut hand, mono, boot)
+                if stepped {
+                    clock.set_wall(mut hand, wall)
+                }
             }
         }
     }

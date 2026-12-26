@@ -61,32 +61,40 @@ fn message_hold_and_clock_pause(tasks: Tasks) waits {
 }
 
 // Rates per seed, in Fault order (eio, sync_unknown, corrupt, misdirect,
-// lost_write, rot), computed by a separate SplitMix64 reference of the
+// lost_write, rot, writeback_error), computed by a separate SplitMix64 reference of the
 // documented draw. Over these seeds each kind is both on and off.
 const SWARM_RATES: Inline[
-    Inline[u64, 6],
+    Inline[u64, 7],
     16,
 ] = [
-    [500, 0, 0, 0, 0, 0],
-    [750, 500, 0, 4, 0, 0],
-    [750, 1000, 0, 4, 0, 0],
-    [0, 250, 0, 0, 0, 4],
-    [0, 500, 0, 2, 0, 4],
-    [0, 0, 0, 4, 0, 0],
-    [500, 0, 8, 0, 0, 0],
-    [0, 750, 0, 0, 0, 0],
-    [750, 750, 0, 2, 0, 4],
-    [1000, 0, 0, 8, 0, 1],
-    [0, 0, 8, 8, 2, 0],
-    [0, 750, 0, 0, 0, 0],
-    [1000, 0, 2, 0, 0, 4],
-    [500, 500, 2, 2, 0, 4],
-    [0, 0, 2, 0, 4, 0],
-    [1000, 250, 0, 8, 0, 0],
+    [500, 0, 0, 0, 0, 0, 750],
+    [750, 500, 0, 4, 0, 0, 0],
+    [750, 1000, 0, 4, 0, 0, 500],
+    [0, 250, 0, 0, 0, 4, 0],
+    [0, 500, 0, 2, 0, 4, 750],
+    [0, 0, 0, 4, 0, 0, 500],
+    [500, 0, 8, 0, 0, 0, 0],
+    [0, 750, 0, 0, 0, 0, 1000],
+    [750, 750, 0, 2, 0, 4, 0],
+    [1000, 0, 0, 8, 0, 1, 250],
+    [0, 0, 8, 8, 2, 0, 0],
+    [0, 750, 0, 0, 0, 0, 1000],
+    [1000, 0, 2, 0, 0, 4, 250],
+    [500, 500, 2, 2, 0, 4, 0],
+    [0, 0, 2, 0, 4, 0, 0],
+    [1000, 250, 0, 8, 0, 0, 0],
 ]
 
-fn swarm_rates(s: std.sim.world.Swarm) -> Inline[u64, 6] {
-    [s.eio, s.sync_unknown, s.writes.corrupt, s.writes.misdirect, s.writes.lost_write, s.rest.rot]
+fn swarm_rates(s: std.sim.world.Swarm) -> Inline[u64, 7] {
+    [
+        s.eio,
+        s.sync_unknown,
+        s.writes.corrupt,
+        s.writes.misdirect,
+        s.writes.lost_write,
+        s.rest.rot,
+        s.writeback_error,
+    ]
 }
 
 fn all_faults() -> List[std.sim.world.Fault] {
@@ -97,6 +105,7 @@ fn all_faults() -> List[std.sim.world.Fault] {
     list.push(mut kinds, Misdirect)
     list.push(mut kinds, LostWrite)
     list.push(mut kinds, Rot)
+    list.push(mut kinds, WritebackError)
     take kinds
 }
 
@@ -105,8 +114,8 @@ fn all_faults() -> List[std.sim.world.Fault] {
 // still turns on.
 @test
 fn sim_swarm_from_seed() {
-    let mut on: Inline[bool, 6] = [false, false, false, false, false, false]
-    let mut off: Inline[bool, 6] = [false, false, false, false, false, false]
+    let mut on: Inline[bool, 7] = [false, false, false, false, false, false, false]
+    let mut off: Inline[bool, 7] = [false, false, false, false, false, false, false]
     let mut writes_only: List[std.sim.world.Fault] = list.new()
     list.push(mut writes_only, Corrupt)
     for seed in 0u64 .. 16 {
@@ -114,7 +123,7 @@ fn sim_swarm_from_seed() {
         let got = swarm_rates(std.sim.world.swarm(seed, all_faults()))
         let again = swarm_rates(std.sim.world.swarm(seed, all_faults()))
         let narrow = swarm_rates(std.sim.world.swarm(seed, writes_only))
-        for i in 0u64 .. 6 {
+        for i in 0u64 .. 7 {
             assert(!(got[i] != want[i] || again[i] != want[i]))
             let kept = if i == 2 {
                 want[i]
@@ -126,7 +135,7 @@ fn sim_swarm_from_seed() {
             off[i] = off[i] || want[i] == 0
         }
     }
-    for i in 0u64 .. 6 {
+    for i in 0u64 .. 7 {
         assert(!(!on[i] || !off[i]))
     }
     // High-density fault profile: deterministic, obeys {0,100,500,1000} /
@@ -170,6 +179,82 @@ fn sim_swarm_from_seed() {
         || !std.string.contains(fault_text, "profile=fault ") {
         fail("unexpected result")
     }
+}
+
+fn oneshot_sites(s: std.sim.world.Swarm, seed: u64) -> (Option[u64], Option[u64]) {
+    let mut p = std.sim.world.swarm_plan(s, seed, 64)
+    let mut eio: Option[u64] = None
+    let mut stranded: Option[u64] = None
+    for site in 0u64 .. 64 {
+        match std.sim.world.take_fault(mut p, site) {
+            Some(Eio) => {
+                eio = Some(site)
+            },
+            Some(WritebackError) => {
+                stranded = Some(site)
+            },
+            _ => {},
+        }
+    }
+    (eio, stranded)
+}
+
+// The bug: a swarm that turns WritebackError on but never scripts it into a
+// mount, or that moves an existing seed's other one-shot faults.
+@test
+fn swarm_plan_scripts_writeback_errors() {
+    let mut s = std.sim.world.swarm(0, list.new())
+    s.eio = 500
+    for seed in 0u64 .. 32 {
+        s.writeback_error = 0
+        let (eio, none) = oneshot_sites(s, seed)
+        s.writeback_error = 1000
+        let (kept, stranded) = oneshot_sites(s, seed)
+        assert(none == None)
+        assert(option.is_some(stranded))
+        assert(kept == eio || (kept == None && stranded == eio))
+    }
+}
+
+fn sleep_to_wall(c: Clock, at_ms: u64) -> u64 waits {
+    host.sleep_until_wall(c, at_ms)
+    host.mono_ns(c)
+}
+
+// An NTP step back moves one clock's wall reading and nothing else: monotonic
+// time still advances, elapsed sleeps keep their deadlines, a wall sleep whose
+// deadline was a step away waits for the reading to come back, and a later
+// step past it wakes it. A step below zero stops there.
+@test
+fn wall_steps_back_without_moving_monotonic_time(tasks: Tasks) waits {
+    let (take made, node) = std.sim.world.new(7, 1000, 60000)
+    let mut world = take made
+    let mut clocks = std.sim.world.clocks(mut world)
+    let (index, peer) = std.sim.world.drifting(mut clocks, 0, 60000, 0)
+    std.sim.world.wall_step_at(mut clocks, 0, 40, 31000)
+    std.sim.world.wall_step_at(mut clocks, 0, 10, -30000)
+    std.sim.world.pause_at(mut clocks, 0, 5, 15)
+    std.sim.world.wall_step_at(mut clocks, index, 60, -90000)
+    let mut repro = string.new()
+    std.sim.world.repro(clocks, mut repro)
+    assert(
+        repro
+            == "sim seed 7; pause clock 0 [5, 15); step wall 0 at 10 by -30000 ms; step wall 0 at 40 by 31000 ms; step wall 1 at 60 by -90000 ms",
+    )
+    let driver = task.spawn(tasks, bytes 65536, take clocks, tasks, drive)
+    host.sleep_until(peer, 9)
+    assert(host.wall_ms(node) == 60000 && host.mono_ns(node) == 1005)
+    host.sleep_until(peer, 12)
+    assert(host.wall_ms(node) == 30000 && host.mono_ns(node) == 1005)
+    assert(host.wall_ms(peer) == 60000)
+    let sleeper = task.spawn(tasks, bytes 65536, node, 60500, sleep_to_wall)
+    host.sleep_until(peer, 39)
+    assert(host.wall_ms(node) == 30000 && host.mono_ns(node) == 1029)
+    assert(result.unwrap(task.join(take sleeper)) == 1030)
+    assert(host.wall_ms(node) == 61000)
+    host.sleep_until(peer, 61)
+    assert(host.wall_ms(peer) == 0 && host.mono_ns(peer) == 61)
+    result.unwrap(task.join(take driver))
 }
 
 // A client retries one request until it succeeds. During the fault phase a

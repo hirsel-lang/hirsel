@@ -21,6 +21,7 @@ pub opaque type Clocks: send
 pub fn clocks(mut w: World) -> Clocks
 pub fn drifting(mut c: Clocks, start_mono_ns: u64, start_wall_ms: u64, rate_ppm: i64) -> (u64, Clock)
 pub fn step_at(mut c: Clocks, index: u64, at_ns: u64, by_ns: u64)
+pub fn wall_step_at(mut c: Clocks, index: u64, at_ns: u64, delta_ms: i64)
 pub fn pause_at(mut c: Clocks, index: u64, start_ns: u64, end_ns: u64)
 pub fn reach(c: Clocks, index: u64, deadline: u64) -> Option[u64] noalloc
 pub fn repro(c: Clocks, mut out: String)
@@ -40,21 +41,27 @@ whose monotonic reading at base instant `t` (nanoseconds since `clocks`) is
 returns the clock's index. The rate lies strictly between -1000000 and
 1000000, so every clock moves forward. `step_at` jumps a clock forward by
 `by_ns` when the base timeline reaches `at_ns`, so its reading from then on
-is `by_ns` higher. Wall time stays at its start reading.
+is `by_ns` higher.
+
+Wall time stays at its start reading except for `wall_step_at`, which adds
+`delta_ms` to it when the base timeline reaches `at_ns`. A negative delta is an
+NTP step back. The monotonic and boot readings do not move, so elapsed-time
+sleeps are unaffected, and a pause does not delay the step. Steps due together
+apply in the order they were added, and each stops at 0.
 
 `pause_at` freezes one clock's monotonic reading during `[start_ns, end_ns)`
 on the driver's timeline. Monotonic time and its drift resume where they left
 off. The boot reading keeps counting the elapsed time and drift during the
 pause. A step due during a pause takes effect on both readings at resume.
 Pauses on the same clock must be disjoint and nonempty. The driver's
-timeline keeps advancing even when clock 0 pauses. `repro` appends the seed
-and pauses on one line to `out` before `drive` takes the clocks.
+timeline keeps advancing even when clock 0 pauses. `repro` appends the seed,
+pauses and wall steps on one line to `out` before `drive` takes the clocks.
 
 Start `drive` in its own task. It is then the only thing that advances any
 of these clocks. Each round waits until every task waits. It finds the first
 base instant at which some clock reaches its earliest pending timer or a
-step falls due, and advances every clock in index order to its reading at
-that instant. It returns after two rounds in a row find nothing to advance.
+step of either kind falls due, and advances every clock in index order to its
+reading at that instant. It returns after two rounds in a row find nothing to advance.
 `drive_observed` calls the observer before every advance, so a law can count
 quiescent turns without advancing the clocks itself.
 After `clocks`, the world is driven: `run` and `step` fail on it, and
@@ -145,7 +152,7 @@ their interpretation.
 
 ```hirsel
 pub type SwarmProfile: send = SoakProfile | FaultProfile
-pub type Swarm: send { seed: u64, profile: SwarmProfile, eio: u64, sync_unknown: u64, writes: WriteFaults, rest: RestFaults }
+pub type Swarm: send { seed: u64, profile: SwarmProfile, eio: u64, sync_unknown: u64, writes: WriteFaults, rest: RestFaults, writeback_error: u64 }
 pub fn swarm(seed: u64, kinds: List[Fault]) -> Swarm
 pub fn swarm_with_profile(seed: u64, kinds: List[Fault], profile: SwarmProfile) -> Swarm
 pub fn swarm_on(s: Swarm, f: Fault) -> bool
@@ -160,24 +167,25 @@ pub fn progress(mut l: Liveness, point: String)
 A uniform fault rate hides bugs that need one fault kind on and another off.
 `swarm` draws a `SoakProfile` (`soak`) fault mix as a pure function of its
 seed, from `plan(seed)`: for each swarm kind in `Fault` order it picks on or off
-(`pick(2) == 1` is on), then a level `k = pick(4)`. An enabled `Eio` or
-`SyncUnknown` gets the chance `250 * (k + 1)` per 1,000 mounts; an enabled
-`Corrupt`, `Misdirect`, `LostWrite` or `Rot` gets the rate `2^k` per 10,000.
+(`pick(2) == 1` is on), then a level `k = pick(4)`. An enabled `Eio`,
+`SyncUnknown` or `WritebackError` gets the chance `250 * (k + 1)` per 1,000
+mounts; an enabled `Corrupt`, `Misdirect`, `LostWrite` or `Rot` gets the rate `2^k` per 10,000.
 `swarm_with_profile(seed, kinds, FaultProfile)` draws a high-density `fault`
-profile with the same `Eio`/`SyncUnknown` band, write fault kinds each drawn
-from `{0, 100, 500, 1000}` per 10,000 (sum at most 3,000 <= 10,000), and `Rot`
+profile with the same band for those three one-shot kinds, write fault kinds
+each drawn from `{0, 100, 500, 1000}` per 10,000 (sum at most 3,000 <= 10,000), and `Rot`
 from `{0, 1000, 5000}` per 10,000. Kinds outside `kinds` stay off, but their
 draws are still consumed, so each kind's setting depends only on the seed and
-profile. `WritebackError` is available only through `script`.
+profile.
 `swarm(seed, [])` turns every swarm fault off. `show_swarm` appends `swarm
 <seed> profile=.. eio=.. sync_unknown=.. corrupt=.. misdirect=.. lost_write=..
-rot=..` for a failure's repro line.
+rot=.. writeback_error=..` for a failure's repro line.
 
 `swarm_plan(s, seed, sites)` returns `plan(seed)` with the swarm's write and
-rest rates. With chance `eio`, then `sync_unknown`, per 1,000, it also
-scripts that one-shot fault at a site in `[0, sites)`, drawing from a
-stream apart from the plan's own. `sites` must be positive when either
-chance is.
+rest rates. With chance `eio`, then `sync_unknown`, then
+`writeback_error`, per 1,000, it also scripts that one-shot fault at a site in
+`[0, sites)`, drawing from a stream apart from the plan's own. A
+`WritebackError` whose site is not a write does nothing. `sites` must be
+positive when any of the chances is.
 
 After the fault phase, a harness runs a fault-free convergence phase with a
 step budget. `liveness(budget)` starts it, `tick` takes one step and
