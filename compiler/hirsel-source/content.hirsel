@@ -176,15 +176,15 @@ pub type ForeignCode =
         binding: WasmBinding,
     )
 
-pub type WasmBinding: key {
-    instances: u8,
-    memory: String,
-    initialize: String,
-    loans: String,
-    exports: List[(String, String)],
-    results: List[(String, u8, u32)],
-    imported: Option[(String, String, u32, u32)],
-    allocator: Option[WasmAllocator],
+pub type WasmInstances: plain + key = WasmTask | WasmPerCall | WasmOwned
+
+pub type WasmByteLayout: plain + key = WasmOffsetLow | WasmLengthLow
+
+pub type WasmImportedMemory: key {
+    namespace: String,
+    field: String,
+    initial: u32,
+    maximum: u32,
 }
 
 pub type WasmAllocator: key {
@@ -197,6 +197,97 @@ pub type WasmAllocator: key {
     grow: bool,
 }
 
+pub type InputLoanMode: key = DefaultLoanArea | NamedLoanArea(String)
+
+pub type WasmAllocation: key =
+    LoanArea(InputLoanMode)
+    | HeapAllocator(allocator: WasmAllocator, loans: InputLoanMode)
+    | PlacedAllocator(WasmAllocator)
+
+pub type WasmBinding: key {
+    instances: u8,
+    memory: String,
+    initialize: String,
+    loans: InputLoanMode,
+    exports: List[(String, String)],
+    results: List[(String, WasmByteLayout, u32)],
+    imported: Option[WasmImportedMemory],
+    allocator: Option[WasmAllocator],
+}
+
+pub fn wasm_instances_byte(mode: WasmInstances) -> u8 {
+    match mode {
+        WasmTask => 0,
+        WasmPerCall => 1,
+        WasmOwned => 2,
+    }
+}
+
+pub fn wasm_instances_from_byte(value: u64) -> Option[WasmInstances] {
+    match value {
+        0 => Some(WasmTask),
+        1 => Some(WasmPerCall),
+        2 => Some(WasmOwned),
+        _ => None,
+    }
+}
+
+pub fn wasm_instances_mode(binding: WasmBinding) -> Option[WasmInstances] {
+    wasm_instances_from_byte(int.widen(binding.instances))
+}
+
+pub fn wasm_byte_layout_byte(layout: WasmByteLayout) -> u8 {
+    match layout {
+        WasmOffsetLow => 0,
+        WasmLengthLow => 1,
+    }
+}
+
+pub fn wasm_byte_layout_from_byte(value: u64) -> Option[WasmByteLayout] {
+    match value {
+        0 => Some(WasmOffsetLow),
+        1 => Some(WasmLengthLow),
+        _ => None,
+    }
+}
+
+pub fn input_loan_mode(name: String) -> InputLoanMode {
+    if string.is_empty(name) {
+        DefaultLoanArea
+    } else {
+        NamedLoanArea(clone(name))
+    }
+}
+
+pub fn wasm_allocation(binding: WasmBinding) -> Result[WasmAllocation, String] {
+    match view binding.allocator {
+        None => Ok(LoanArea(clone(binding.loans))),
+        Some(a) => if a.place_inputs {
+            match view binding.loans {
+                DefaultLoanArea => Ok(PlacedAllocator(clone(a))),
+                NamedLoanArea(_) => Error("conflicting loan allocators"),
+            }
+        } else {
+            Ok(HeapAllocator(allocator: clone(a), loans: clone(binding.loans)))
+        },
+    }
+}
+
+pub fn wasm_places_inputs(binding: WasmBinding) -> bool {
+    if let Some(a) = view binding.allocator {
+        a.place_inputs
+    } else {
+        false
+    }
+}
+
+pub fn wasm_loan_area(binding: WasmBinding) -> String {
+    match view binding.loans {
+        DefaultLoanArea => "",
+        NamedLoanArea(name) => clone(name),
+    }
+}
+
 pub fn valid_allocator(start: u64, end: u64, alignment: u64) -> bool {
     start != 0
         && start < end
@@ -206,12 +297,65 @@ pub fn valid_allocator(start: u64, end: u64, alignment: u64) -> bool {
         && start % alignment == 0
 }
 
+pub fn validate_wasm_binding(binding: WasmBinding) -> Result[(), String] {
+    if option.is_none(wasm_instances_mode(binding)) {
+        return Error("invalid contained instance mode")
+    }
+    if let NamedLoanArea(name) = view binding.loans && string.is_empty(name) {
+        return Error("Wasm field `loans` must be nonempty")
+    }
+    let mut symbols: Map[String, bool] = map.new()
+    let mut last = string.new()
+    for i in 0u64 .. list.len(binding.exports) {
+        let (key, value) = view binding.exports[i]
+        if string.is_empty(key) || string.is_empty(value) {
+            return Error("empty Wasm export binding")
+        }
+        if i > 0 && !before(last, key) {
+            return Error("unordered Wasm export map")
+        }
+        if option.is_some(map.get(symbols, value)) {
+            return Error("duplicate Wasm export mapping at \(key)")
+        }
+        last = clone(key)
+        map.insert(mut symbols, clone(value), true)
+    }
+    last = string.new()
+    for i in 0u64 .. list.len(binding.results) {
+        let (key, _, _) = view binding.results[i]
+        if string.is_empty(key) {
+            return Error("empty Wasm byte result name")
+        }
+        if i > 0 && !before(last, key) {
+            return Error("unordered Wasm byte results")
+        }
+        last = clone(key)
+    }
+    if let Some(mem) = view binding.imported {
+        if string.is_empty(mem.namespace) || string.is_empty(mem.field) {
+            return Error("imported memory namespace and field must be nonempty")
+        }
+        if mem.initial > mem.maximum || mem.maximum > 65536 {
+            return Error("imported memory page limits are invalid")
+        }
+    }
+    match wasm_allocation(binding)? {
+        LoanArea(_) => {},
+        HeapAllocator(allocator: a, ..) | PlacedAllocator(a) => {
+            if !valid_allocator(int.widen(a.start), a.end, int.widen(a.alignment)) {
+                return Error("invalid allocator region or alignment")
+            }
+        },
+    }
+    Ok(())
+}
+
 pub fn default_wasm() -> WasmBinding {
     WasmBinding(
-        instances: 0,
+        instances: wasm_instances_byte(WasmTask),
         memory: "",
         initialize: "",
-        loans: "",
+        loans: DefaultLoanArea,
         exports: [],
         results: [],
         imported: None,
@@ -228,7 +372,7 @@ pub fn guest_symbol(binding: WasmBinding, prefix: String, name: String) -> Strin
     "\(prefix)\(name)"
 }
 
-pub fn guest_bytes(binding: WasmBinding, name: String) -> Option[(u8, u32)] {
+pub fn guest_bytes(binding: WasmBinding, name: String) -> Option[(WasmByteLayout, u32)] {
     for (header, layout, cap) in binding.results {
         if header == name {
             return Some((layout, cap))
@@ -246,7 +390,7 @@ pub fn write_wasm_binding(mut out: Bytes, binding: WasmBinding, recipe: bool) {
     list.push(mut out, binding.instances)
     binding_text(mut out, binding.memory)
     binding_text(mut out, binding.initialize)
-    binding_text(mut out, binding.loans)
+    binding_text(mut out, wasm_loan_area(binding))
     bytebuf.append_uleb(mut out, list.len(binding.exports))
     for (name, value) in binding.exports {
         binding_text(mut out, name)
@@ -255,19 +399,19 @@ pub fn write_wasm_binding(mut out: Bytes, binding: WasmBinding, recipe: bool) {
     bytebuf.append_uleb(mut out, list.len(binding.results))
     for (name, layout, cap) in binding.results {
         binding_text(mut out, name)
-        list.push(mut out, layout)
+        list.push(mut out, wasm_byte_layout_byte(layout))
         if recipe {
             list.put_word_le(mut out, cap)
         } else {
             bytebuf.append_uleb(mut out, int.widen(cap))
         }
     }
-    if let Some((ns, field, initial, maximum)) = view binding.imported {
+    if let Some(mem) = view binding.imported {
         list.push(mut out, 1)
-        binding_text(mut out, ns)
-        binding_text(mut out, field)
-        bytebuf.append_uleb(mut out, int.widen(initial))
-        bytebuf.append_uleb(mut out, int.widen(maximum))
+        binding_text(mut out, mem.namespace)
+        binding_text(mut out, mem.field)
+        bytebuf.append_uleb(mut out, int.widen(mem.initial))
+        bytebuf.append_uleb(mut out, int.widen(mem.maximum))
     } else {
         list.push(mut out, 0)
     }
@@ -1029,51 +1173,43 @@ fn system_library(
 // Revision 3 adds the Wasm host binding after its imports. A default
 // binding must use the shorter revision 1 encoding.
 fn wasm_binding(mut r: Reader) -> Result[WasmBinding, String] {
-    let instances = number(mut r, 2)?
+    let Some(instances) = wasm_instances_from_byte(number(mut r, 2)?) else {
+        return Error("invalid contained instance mode")
+    }
     let memory = text(mut r)?
     let initialize = text(mut r)?
     let loans = text(mut r)?
     let exports = count(mut r)?
-    let mut symbols: Map[String, bool] = map.new()
     let mut export_rows: List[(String, String)] = list.new()
-    let mut last = string.new()
     for _ in 0u64 .. exports {
         let key = text(mut r)?
         let value = text(mut r)?
-        if !before(last, key) || string.is_empty(value) || option.is_some(map.get(symbols, value)) {
-            return Error("invalid Wasm export map")
-        }
-        last = take key
-        map.insert(mut symbols, clone(value), true)
-        list.push(mut export_rows, (clone(last), take value))
+        list.push(mut export_rows, (take key, take value))
     }
     let results = count(mut r)?
-    let mut result_rows: List[(String, u8, u32)] = list.new()
-    last = string.new()
+    let mut result_rows: List[(String, WasmByteLayout, u32)] = list.new()
     for _ in 0u64 .. results {
         let key = text(mut r)?
-        if !before(last, key) {
-            return Error("invalid Wasm byte result map")
+        let Some(layout) = wasm_byte_layout_from_byte(number(mut r, 1)?) else {
+            return Error("invalid Wasm byte result layout")
         }
-        let layout: u8 = int.narrow(number(mut r, 1)?)
         let cap = small(mut r)?
-        last = take key
-        list.push(mut result_rows, (clone(last), layout, cap))
+        list.push(mut result_rows, (take key, layout, cap))
     }
     let imported = number(mut r, 1)?
-    let mut imported_memory: Option[(String, String, u32, u32)] = None
-    if imported == 1 {
+    let imported_memory: Option[WasmImportedMemory] = if imported == 1 {
         let namespace = text(mut r)?
         let field = text(mut r)?
         let initial = small(mut r)?
         let maximum = small(mut r)?
-        if string.is_empty(namespace)
-            || string.is_empty(field)
-            || initial > maximum
-            || maximum > 65536 {
-            return Error("invalid Wasm imported memory limits")
-        }
-        imported_memory = Some((take namespace, take field, initial, maximum))
+        Some(WasmImportedMemory(
+            namespace: take namespace,
+            field: take field,
+            initial: initial,
+            maximum: maximum,
+        ))
+    } else {
+        None
     }
     let allocator = number(mut r, 1)?
     let allocator_row: Option[WasmAllocator] = if allocator == 1 {
@@ -1084,9 +1220,6 @@ fn wasm_binding(mut r: Reader) -> Result[WasmBinding, String] {
         let alignment = small(mut r)?
         let place = number(mut r, 1)?
         let grow = number(mut r, 1)?
-        if !valid_allocator(int.widen(start), end, int.widen(alignment)) {
-            return Error("invalid Wasm allocator region or alignment")
-        }
         Some(WasmAllocator(
             slot: slot,
             heap_base: take heap_base,
@@ -1099,19 +1232,21 @@ fn wasm_binding(mut r: Reader) -> Result[WasmBinding, String] {
     } else {
         None
     }
-    if instances == 0 && exports == 0 && results == 0 && imported == 0 && allocator == 0 {
-        return Error("redundant Wasm binding")
-    }
-    Ok(WasmBinding(
-        instances: int.narrow(instances),
+    let binding = WasmBinding(
+        instances: wasm_instances_byte(instances),
         memory: take memory,
         initialize: take initialize,
-        loans: take loans,
+        loans: input_loan_mode(loans),
         exports: take export_rows,
         results: take result_rows,
         imported: take imported_memory,
         allocator: take allocator_row,
-    ))
+    )
+    validate_wasm_binding(binding)?
+    if binding == default_wasm() {
+        return Error("redundant Wasm binding")
+    }
+    Ok(take binding)
 }
 
 fn foreign_modules(

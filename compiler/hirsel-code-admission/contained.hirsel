@@ -77,7 +77,7 @@ fn recorded_imports(
         )
     }
     check_bindings(m, bindings, module, pin, mut d)?
-    allocator_contract(m, bindings, table, module)
+    allocator_contract(m, bindings, table.binding, option.is_some(table.state), module)
 }
 
 pub type GuestBinding {
@@ -207,20 +207,25 @@ fn export_type(
     Ok(())
 }
 
-fn check_initializer(m: WasmModule, table: Imports, module: String) -> Result[(), AdmissionError] {
+fn check_initializer(
+    m: WasmModule,
+    binding: source.content.WasmBinding,
+    stateful: bool,
+    module: String,
+) -> Result[(), AdmissionError] {
     if m.start {
         return Error(Refused("\(module) has a start function"))
     }
     if option.is_some(wasm_export_get(m, "_start")) {
         return Error(Refused("\(module) exports _start"))
     }
-    let name = if table.initialize == "" {
+    let name = if binding.initialize == "" {
         "_initialize"
     } else {
-        string.from(table.initialize)
+        string.from(binding.initialize)
     }
     if !option.is_some(wasm_export_get(m, name)) {
-        if table.initialize != "" {
+        if binding.initialize != "" {
             return Error(Refused("\(module) does not export \(name), declared at FFI-10"))
         }
         return Ok(())
@@ -229,7 +234,7 @@ fn check_initializer(m: WasmModule, table: Imports, module: String) -> Result[()
     if let Error(_) = export_type(m, name, ty, module, "FFI-10") {
         return Error(Refused("\(module) exports \(name) with a type other than [] -> []"))
     }
-    if table.instances == 2 && option.is_some(table.state) {
+    if source.content.wasm_instances_mode(binding) == Some(source.content.WasmOwned) && stateful {
         return Error(Refused(
             "\(module) cannot initialize an owned instance with borrowed host state",
         ))
@@ -252,6 +257,7 @@ fn checked_wasm(
     }
     let pin = hex_pin(obj.hash)
     let module = "FFI-11: module \(pin) of \(leaf.module)"
+    validate_imports_table(table) ?=> |why| Refused("\(module): \(why)")
     if list.len(raw) < 8 || list.slice(raw, 0, 8) != b"\x00asm\x01\x00\x00\x00" {
         return Error(Refused("\(module) is not a core WebAssembly module"))
     }
@@ -262,16 +268,16 @@ fn checked_wasm(
             ) => Refused("\(module) is not valid with the admitted features: \(why)"),
             _ => take error,
         }
-    let name = if table.memory == "" {
+    let name = if table.binding.memory == "" {
         "memory"
     } else {
-        string.from(table.memory)
+        string.from(table.binding.memory)
     }
-    memory_contract(m, table, name, module)?
+    memory_contract(m, table.binding, name, module)?
     recorded_imports(m, table, module, pin, mut d)?
-    check_initializer(m, table, module)?
-    let lowered = if let Some((_, _, initial, maximum)) = view table.imported {
-        Some(lower_private(raw, m, initial, maximum, name, mut d)?)
+    check_initializer(m, table.binding, option.is_some(table.state), module)?
+    let lowered = if let Some(mem) = view table.binding.imported {
+        Some(lower_private(raw, m, mem.initial, mem.maximum, name, mut d)?)
     } else {
         None
     }
@@ -322,13 +328,8 @@ pub fn pinned_guest(
 }
 
 pub type GuestPolicy {
-    instances: u8,
     stateful: bool,
-    memory: String,
-    initialize: String,
-    loans: String,
-    imported: Option[(String, String, u32, u32)],
-    allocator: Option[source.content.WasmAllocator],
+    binding: source.content.WasmBinding,
 }
 
 pub fn guest_program(
@@ -344,51 +345,26 @@ pub fn guest_program(
     let pin = hex_pin(hash)
     let module = "FFI-11: module \(pin) of \(leaf)"
     let mut p = pinned_guest(raw, hash, leaf, mut d)?
-    let table = Imports(
-        state: if policy.stateful {
-            Some("host")
-        } else {
-            None
-        },
-        rows: list.new(),
-        instances: policy.instances,
-        memory: clone(policy.memory),
-        initialize: clone(policy.initialize),
-        loans: if let Some(name) = view area {
-            clone(name)
-        } else {
-            clone(policy.loans)
-        },
-        exports: list.new(),
-        results: list.new(),
-        imported: clone(policy.imported),
-        allocator: if let Some(a) = view policy.allocator {
-            Some(Allocator(
-                slot: a.slot,
-                heap_base: clone(a.heap_base),
-                start: a.start,
-                end: a.end,
-                alignment: a.alignment,
-                place_inputs: a.place_inputs,
-                grow: a.grow,
-            ))
-        } else {
-            None
-        },
-    )
-    let memory_name = if table.memory == "" {
+    if policy.stateful && list.is_empty(bindings) {
+        return Error(Refused("\(module): an import-free contained module has host state"))
+    }
+    source.content.validate_wasm_binding(policy.binding) ?=> |why| Refused("\(module): \(why)")
+    if option.is_some(area) && source.content.wasm_places_inputs(policy.binding) {
+        return Error(Refused("\(module): invalid allocator region or placement"))
+    }
+    let memory_name = if policy.binding.memory == "" {
         "memory"
     } else {
-        string.from(table.memory)
+        string.from(policy.binding.memory)
     }
-    memory_contract(p.module, table, memory_name, module)?
+    memory_contract(p.module, policy.binding, memory_name, module)?
     check_bindings(p.module, bindings, module, pin, mut d)?
     if list.len(bindings) != list.len(p.module.imports) {
         return Error(Refused("contained import count mismatch"))
     }
     refuse_result_lanes(p.module, module, mut d)?
-    check_initializer(p.module, table, module)?
-    allocator_contract(p.module, bindings, table, module)?
+    check_initializer(p.module, policy.binding, policy.stateful, module)?
+    allocator_contract(p.module, bindings, policy.binding, policy.stateful, module)?
     for call in calls {
         let ty = WasmType(params: clone(call.params), results: clone(call.results))
         export_type(p.module, call.symbol, ty, module, call.site)?
@@ -399,8 +375,8 @@ pub fn guest_program(
     }
     // Direct materializes memory zero from this image row. Preserve all code and
     // data segment offsets in the original pinned bytes.
-    if let Some((_, _, initial, maximum)) = view policy.imported {
-        p.module.memory = Some((int.widen(initial), int.widen(maximum)))
+    if let Some(mem) = view policy.binding.imported {
+        p.module.memory = Some((int.widen(mem.initial), int.widen(mem.maximum)))
         p.module.imported = None
     }
     Ok(take p)
