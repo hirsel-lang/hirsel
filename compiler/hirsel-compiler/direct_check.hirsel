@@ -14,6 +14,8 @@ const REGS: u64 = 32
 
 const COPY_LOCS: u64 = 64
 
+const DENSE_CELLS: u64 = 65536
+
 pub type CheckFault: key =
     Shape(block: u64, op: u64)
     | Contents(block: u64, op: u64, want: u64, have: u64)
@@ -75,6 +77,7 @@ type Ctx {
     status: u64,
     status_loc: u64,
     slots: Map[u64, u64],
+    dense: List[u64],
     common: List[u64],
     present: List[u64],
     exceptions: List[List[(u64, u64)]],
@@ -116,6 +119,7 @@ pkg fn plan_scratch() -> PlanScratch {
             status: 0,
             status_loc: 0,
             slots: map.new(),
+            dense: [],
             common: [],
             present: [],
             exceptions: [],
@@ -167,6 +171,17 @@ fn get(c: Ctx, s: List[u64], at: machine.Loc, block: u64, op: u64) -> Result[u64
     }
 }
 
+fn write_live(mut s: List[u64], mut live: List[u64], i: u64, tag: u64) {
+    s[i] = tag
+    let w = i / 64
+    let mask = 1u64 << ir.narrow(i % 64)
+    if tag == UNKNOWN {
+        live[w] = live[w] & ~mask
+    } else {
+        live[w] = live[w] | mask
+    }
+}
+
 fn set_live(
     c: Ctx,
     mut s: List[u64],
@@ -178,14 +193,7 @@ fn set_live(
 ) -> Result[u64, CheckFault] {
     match index(c, at) {
         Some(i) => {
-            s[i] = tag
-            let w = i / 64
-            let mask = 1u64 << ir.narrow(i % 64)
-            if tag == UNKNOWN {
-                live[w] = live[w] & ~mask
-            } else {
-                live[w] = live[w] | mask
-            }
+            write_live(mut s, mut live, i, tag)
             Ok(i)
         }
         None => Error(Shape(block: block, op: op)),
@@ -329,8 +337,49 @@ fn invalidate_live(mut copies: Copies, mut s: List[u64], mut live: List[u64], na
     copies.first[name] = UNKNOWN
 }
 
+// A dense row stores the exact tag at each location. A second path can only
+// remove known tags, including those present on just the first path.
+fn join_dense(mut c: Ctx, to: u64, s: List[u64], s_live: List[u64]) {
+    let row = to * c.words
+    let start = to * c.locs
+    if !c.reached[to] {
+        c.reached[to] = true
+        list.copy_from_slice(mut c.dense, start, s)
+        list.copy_from_slice(mut c.present, row, s_live)
+    } else {
+        let mut lowered = false
+        for w in 0u64 .. c.words {
+            let cur = c.present[row + w]
+            let mut bits = cur
+            let mut keep = cur
+            while bits != 0 {
+                let loc = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
+                let rest = bits & (bits - 1)
+                if c.dense[start + loc] != s[loc] {
+                    c.dense[start + loc] = UNKNOWN
+                    keep = keep ^ (bits ^ rest)
+                }
+                bits = rest
+            }
+            if keep != cur {
+                c.present[row + w] = keep
+                lowered = true
+            }
+        }
+        if !lowered {
+            return
+        }
+    }
+    mark_dirty(mut c.dirty, to)
+    c.changed = true
+}
+
 // Join `s` into the entry state of machine block `to`.
 fn join(mut c: Ctx, to: u64, s: List[u64], s_live: List[u64]) {
+    if !list.is_empty(c.dense) {
+        join_dense(mut c, to, s, s_live)
+        return
+    }
     let row = to * c.words
     if !c.reached[to] {
         ir.clear(mut c.exceptions[to])
@@ -694,13 +743,7 @@ fn check_count(b: ir.Body, mut g: Group, index: u32, node: u64) -> Result[(), Ch
     Ok(())
 }
 
-fn check_release(b: ir.Body, g: Group) -> bool {
-    if g.term {
-        return g.released == None
-    }
-    let ir.Call(call: id) = b.insts[g.inst] else {
-        return g.released == None
-    }
+fn check_release(b: ir.Body, g: Group, id: ir.CallId) -> bool {
     let row = view b.calls[int.widen(id.id)]
     let ir.Runtime(r) = row.callee else {
         return g.released == None
@@ -744,7 +787,18 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
             return Error(FailEdge(inst: g.inst))
         }
     }
-    if !check_release(b, g) || !g.term && !g.counted && machine.inline_count(b, g.inst) != None {
+    let call = if g.term {
+        None
+    } else if let ir.Call(call: id) = b.insts[g.inst] {
+        Some(id)
+    } else {
+        None
+    }
+    if let Some(id) = call {
+        if !check_release(b, g, id) || !g.counted && machine.inline_count(b, g.inst) != None {
+            return Error(Operands(inst: g.inst))
+        }
+    } else if g.released != None {
         return Error(Operands(inst: g.inst))
     }
     if !same_multiset(mut g.expects, mut g.uses) || !same_multiset(mut g.defines, mut g.defs) {
@@ -765,12 +819,14 @@ fn close(b: ir.Body, t: u64, mut g: Group) -> Result[(), CheckFault] {
     Ok(())
 }
 
-// Run machine block `i` from its entry state, joining into its successors.
-fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Result[(), CheckFault] {
-    if !c.reached[i] {
-        return Ok(())
-    }
+fn load_entry(c: Ctx, mut sc: Scratch, i: u64) {
     let row = i * c.words
+    if !list.is_empty(c.dense) {
+        let start = i * c.locs
+        list.copy_from_slice(mut sc.state, 0, list.slice(c.dense, start, start + c.locs))
+        list.copy_from_slice(mut sc.live, 0, list.slice(c.present, row, row + c.words))
+        return
+    }
     for w in 0u64 .. c.words {
         let mut bits = c.present[row + w]
         let mut stale = sc.live[w] & ~bits
@@ -792,6 +848,14 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
         let w = pair.0 / 64
         sc.live[w] = sc.live[w] | (1u64 << ir.narrow(pair.0 % 64))
     }
+}
+
+// Run machine block `i` from its entry state, joining into its successors.
+fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Result[(), CheckFault] {
+    if !c.reached[i] {
+        return Ok(())
+    }
+    load_entry(c, mut sc, i)
     let blk = view p.blocks[i]
     let body = match blk.kind {
         machine.Body(block: t) => Some(t),
@@ -1364,18 +1428,24 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 define_wide(c, mut sc, at, name, i, j)?
             }
             machine.Expect(loc: at, name: name) => {
-                let have = get(c, sc.state, at, i, j)?
+                let Some(loc) = index(c, at) else {
+                    return Error(Shape(block: i, op: j))
+                }
+                let have = sc.state[loc]
                 if have != name {
                     if !remade(c, blk.ops, j, at, name) {
                         return Error(Contents(block: i, op: j, want: name, have: have))
                     }
-                    let loc = set_live(c, mut sc.state, mut sc.live, at, name, i, j)?
+                    write_live(mut sc.state, mut sc.live, loc, name)
                     remember(mut sc.copies, loc, name)
                 }
                 list.push(mut sc.group.expects, name)
             }
             machine.Define(loc: at, name: name) => {
-                let have = get(c, sc.state, at, i, j)?
+                let Some(loc) = index(c, at) else {
+                    return Error(Shape(block: i, op: j))
+                }
+                let have = sc.state[loc]
                 if have != RESULT && have != ZERO && !kept(b, sc.group, have, name) {
                     return Error(Result(block: i, op: j))
                 }
@@ -1383,7 +1453,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                     build_copies_sparse(mut sc.copies, ir.names(b), sc.state, sc.live)
                 }
                 invalidate_live(mut sc.copies, mut sc.state, mut sc.live, name)
-                let loc = set_live(c, mut sc.state, mut sc.live, at, name, i, j)?
+                write_live(mut sc.state, mut sc.live, loc, name)
                 remember(mut sc.copies, loc, name)
                 defines += 1
                 list.push(mut sc.group.defines, name)
