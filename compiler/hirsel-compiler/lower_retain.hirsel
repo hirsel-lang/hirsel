@@ -2392,6 +2392,7 @@ fn retain_fields_exit_flush_block(
     target: u64,
     exit_args: ir.Range,
     origin: ir.Origin,
+    direct_store: bool,
 ) -> (ir.BlockId, ir.Range) {
     let mut has_wide = false
     for k in int.widen(exit_args.start) .. ir.end(exit_args) {
@@ -2400,7 +2401,7 @@ fn retain_fields_exit_flush_block(
             break
         }
     }
-    if has_wide {
+    if direct_store || has_wide {
         let no_mask: List[bool] = ir.empty_list()
         let blk = retain_fields_flush_block(
             mut w,
@@ -2580,6 +2581,74 @@ fn build_guarded_preheader(
     (pre_load, int.widen(to_head.id))
 }
 
+fn rotate_float_guard(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    u: Turned,
+    guard: LoopGuard,
+    uses: List[u64],
+    out_vals: List[List[u64]],
+    mut w: ir.Body,
+    mut blk_insts: List[List[ir.Inst]],
+    mut blk_origins: List[List[ir.Origin]],
+) -> bool {
+    if !guard.can_guard || list.len(guard.guard_blks) != 1 || list.len(q.back) != 1 {
+        return false
+    }
+    let head = q.head
+    let latch = f.src[q.back[0]]
+    let ir.Jump(back) = w.blocks[latch].term else {
+        return false
+    }
+    let ir.Branch(condition: cond, yes: yes, no: no) = w.blocks[head].term else {
+        return false
+    }
+    if uses[ir.value_name(cond)] != 1 || list.len(blk_insts[head]) != 1 {
+        return false
+    }
+    let ir.Compare(result: r, ..) = blk_insts[head][0] else {
+        return false
+    }
+    let exit = guard.exit_edges[0]
+    let args = w.edges[exit].args
+    if r != cond {
+        return false
+    }
+    let next = w.edges[q.back[0]].args
+    let mut floating = false
+    for x in out_vals[latch] {
+        if x < list.len(u.def) && u.def[x] != PR_NONE && machine.inline_float(b, u.def[x]) != None {
+            floating = true
+            break
+        }
+    }
+    if !floating {
+        return false
+    }
+    let mut map: List[u64] = ir.empty_list()
+    pr_grow(mut map, int.widen(w.values))
+    for i in 0u64 .. int.widen(next.len) {
+        map[ir.value_name(ir.param(w, head, i))] = ir.value_name(w.pool[int.widen(next.start) + i])
+    }
+    let check = remap_inst(mut w, map, blk_insts[head][0])
+    let origin = blk_origins[head][0]
+    ir.clear(mut blk_insts[head])
+    ir.clear(mut blk_origins[head])
+    ir.push(mut blk_insts[latch], check)
+    ir.push(mut blk_origins[latch], origin)
+    let flush = remap_pool(mut w, map, args)
+    w.edges[exit].args = flush
+    if guard.yes_is_next[0] {
+        w.blocks[head].term = ir.Jump(yes)
+        w.blocks[latch].term = ir.Branch(condition: cond, yes: back, no: no)
+    } else {
+        w.blocks[head].term = ir.Jump(no)
+        w.blocks[latch].term = ir.Branch(condition: cond, yes: yes, no: back)
+    }
+    true
+}
+
 fn retain_fields_apply(
     b: ir.Body,
     f: PrFlow,
@@ -2587,6 +2656,7 @@ fn retain_fields_apply(
     def: List[u64],
     q: Turning,
     u: Turned,
+    uses: List[u64],
     pre: u64,
     entry_edge: u64,
     guard: LoopGuard,
@@ -2904,6 +2974,18 @@ fn retain_fields_apply(
         out_vals[t] = take cur
     }
     if m > 0 {
+        let rotated = rotate_float_guard(
+            b,
+            f,
+            q,
+            u,
+            guard,
+            uses,
+            out_vals,
+            mut w,
+            mut blk_insts,
+            mut blk_origins,
+        )
         let mut term_edges: List[u64] = ir.empty_list()
         for t in q.blocks {
             ir.clear(mut term_edges)
@@ -2944,6 +3026,7 @@ fn retain_fields_apply(
                         dst,
                         exit_args,
                         zero_orig,
+                        rotated && e == guard.exit_edges[0],
                     )
                     w.edges[e].target = flush
                     w.edges[e].args = flush_args
@@ -2955,7 +3038,7 @@ fn retain_fields_apply(
 
 fn retain_fields_pass(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut defs: List[u64] = ir.empty_list()
-    let _ = word_uses(b, mut defs)
+    let uses = word_uses(b, mut defs)
     if !pr_single(b, take defs) {
         return None
     }
@@ -3068,6 +3151,7 @@ fn retain_fields_pass(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             def,
             q,
             u,
+            uses,
             pre,
             entry_edge,
             guard,
