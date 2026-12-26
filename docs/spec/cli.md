@@ -1632,8 +1632,8 @@ paths and launch settings selected by the command line and user configuration.
 Settings determined by the package or the selected entry are resolved when the
 command runs. `--json` puts the same settings in the CLI envelope's `result`.
 
-`grants` lists the command line's grants in the order given, one object each. The
-command's own decoder reads them, so a grant that `build`, `run` or `test` would refuse
+`grants` lists one object per command-line grant, ordered by kind. All directory
+forms stay together in their original relative order. The command's own decoder reads them, so a grant that `build`, `run` or `test` would refuse
 is refused here with the same message. An object starts with `kind`, and these kinds add
 fields:
 
@@ -2196,6 +2196,12 @@ The paths that the command line names stay relative to the working directory: `-
 `dist` in the workspace, or in the working directory when the workspace is outside it. For a user
 with no cache directory, it keeps its store, `.hirsel/store`, in the workspace, and works without
 one when the workspace is outside the working directory.
+
+For `build`, `run` and `test --entry`, different kinds of `--grant` may appear in
+any order. The CLI orders grants by kind for the request and matches them to
+the entry parameters for launch. Directory grants, including `--dir` and
+`--grant ReadOnlyDir=PATH`, fill successive `Dir` parameters in command-line
+order. Reordering other kinds leaves the build key unchanged.
 
 `run` and `build` ask the operator for what a package's manifest declares, as they do for
 [an App](#approving-what-an-app-asks-for). `--grant` answers for one grant beforehand and changes
