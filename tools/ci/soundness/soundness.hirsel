@@ -1,0 +1,753 @@
+const CHECK_ROOTS: Inline[String, 4] = ["compiler/", "core/core/", "core/std/", "runtime/"]
+
+const LEAD: String = "mcp:launch:d428cc978bbfd6878356b07bc2634d9c7bd7e9d6ba18876a6a30ef0dcc3cb75b"
+
+const VERIFY: String = "mcp:launch:68e6bab4d43fa5080f5c4061f821819cbf66bf6686a3910c00a86997e1d02998"
+
+const CORE: String = "mcp:2fae23e4-29a7-46aa-89c2-7f8e2d613b02"
+
+const NON_CUTOVER: String =
+    "mcp:launch:4c0f5fbacb6f3388bd5d20e38076b0b7d84222e78181ad56121113bf64e479f0"
+
+const PACKAGING: String =
+    "mcp:launch:3f3e9785c00f0f2023bd90bbe84cea4f6b433ad776177d68ef1f23a9f1953d93"
+
+const GUEST: String = "mcp:launch:9ca937c7d9df07d7b1b9260dafe4e32bc3b14fe7f6f835d5fe0079518438b953"
+
+const RUNTIME: String = "mcp:6227ca10-d2f3-4372-8dd9-bb6ec5866c08"
+
+const PROFILE: String =
+    "mcp:launch:4a9e8e4c81589a77bf03222cd3b659d5599ac2842ec054af7043b8208864af32"
+
+const NETWORK: String =
+    "mcp:launch:f1b0fa0f4b7b2eb533cd4b0c794eb9385c19332ba317fcbdd2b8ef8e3bd8e23c"
+
+const QUIC: String = "mcp:launch:ddf8eca1b39a1c46a2776277421e396e4f479da62b271fcd2a05b60bba4c8794"
+
+fn fast_laws() -> List[String] {
+    [
+        "own9_overlap_laws",
+        "view_match_laws",
+        "ownership_model_laws",
+        "owning_inline_laws",
+        "closed_laws",
+        "closed_destructure_laws",
+        "closed_zst_laws",
+        "resource_native_laws",
+        "stack_native_laws",
+        "generic_drop_laws",
+        "typed_native_laws",
+        "typed_body_opt_laws",
+        "direct_frame_laws",
+        "compact_inline_laws",
+    ]
+}
+
+const COMPILER: String = "compiler/hirsel-compiler"
+
+const LSP: String = "compiler/hirsel-lsp"
+
+type State {
+    last_checked_sha: String,
+    failing_tests: List[String],
+    last_checked_at: i64,
+}
+
+fn load(root: Dir) -> Result[State, String] waits {
+    let mut raw = string.new()
+    match std.file.read_string(root, mut raw, "state.json") {
+        Ok(()) => decode(raw),
+        Error(
+            Io(NotFound),
+        ) => Ok(State(last_checked_sha: "", failing_tests: [], last_checked_at: 0)),
+        Error(_) => Error("cannot read state.json"),
+    }
+}
+
+fn difference(current: List[String], previous: List[String]) -> List[String] {
+    let mut delta: List[String] = []
+    for id in current {
+        if !list.contains(previous, id) && !list.contains(delta, id) {
+            list.push(mut delta, clone(id))
+        }
+    }
+    list.sort_ordered(mut delta)
+    take delta
+}
+
+fn lines(raw: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if line != "" {
+            list.push(mut out, string.from(line))
+        }
+    }
+    take out
+}
+
+fn excerpt(raw: String) -> String {
+    let mut end = if string.byte_len(raw) > 480 {
+        480u64
+    } else {
+        string.byte_len(raw)
+    }
+    while !string.is_boundary(raw, end) {
+        end -= 1
+    }
+    string.from(string.trim(string.slice(raw, 0, end)))
+}
+
+fn marker(pkg: String, raw: String) -> String {
+    let first = match string.next_line(string.trim(raw), 0) {
+        Some((line, _)) => excerpt(line),
+        None => "unknown",
+    }
+    "COMPILE_ERROR:\(pkg):\(first)"
+}
+
+type Report: send {
+    ran: u64,
+    errors: List[(String, String)],
+}
+
+fn failures(report: Report) -> List[String] {
+    let mut ids: List[String] = []
+    for (name, _) in report.errors {
+        list.push(mut ids, clone(name))
+    }
+    difference(ids, [])
+}
+
+fn parse(
+    pkg: String,
+    expected: List[String],
+    code: u64,
+    raw: String,
+    err: String,
+) -> Result[Report, String] {
+    if code == 75 {
+        return Error("remote pool unavailable \(excerpt(err)) \(excerpt(raw))")
+    }
+    let mut errors: List[(String, String)] = []
+    let mut seen: List[String] = []
+    region r {
+        let Ok(doc) = std.json.parse(r, raw) else {
+            if code != 0 && string.trim(err) != "" {
+                return Ok(Report(ran: 0, errors: [(marker(pkg, err), excerpt(err))]))
+            }
+            return Error("\(pkg) invalid test JSON")
+        }
+        let Ok(payload) = std.json.object_field(doc, "result") else {
+            let error = std.json.object_field(doc, "error") ?=> |_| "missing test error"
+            let message = std.json.text_field(error, "message") ?=> |_| "missing test diagnostic"
+            if code == 0 {
+                return Error("missing results for \(pkg)")
+            }
+            return Ok(Report(ran: 0, errors: [(marker(pkg, message), excerpt(message))]))
+        }
+        let Ok(Arr(rows)) = std.json.array_field(payload, "tests") else {
+            return Error("missing test rows")
+        }
+        for row in rows {
+            let id = std.json.text_field(row, "definition") ?=> |_| "missing definition"
+            if !list.contains(expected, id)
+                || list.contains(seen, id)
+                || std.json.text_field(row, "source") != Ok("executed") {
+                return Error("unexpected, repeated or unexecuted \(id)")
+            }
+            list.push(mut seen, clone(id))
+            if !(std.json.bool_field(row, "passed") ?=> |_| "missing verdict") {
+                let detail = result.unwrap_or(std.json.text_field(row, "stderr"), "")
+                let reason = if string.trim(detail) != "" {
+                    excerpt(detail)
+                } else if let Ok(f) = std.json.object_field(row, "failure") {
+                    result.unwrap_or(std.json.text_field(f, "kind"), "failed")
+                } else {
+                    "failed"
+                }
+                list.push(mut errors, (clone(id), reason))
+            }
+        }
+        if code != 0 && list.is_empty(errors) {
+            let e = std.json.object_field(doc, "error") ?=> |_| "unexplained nonzero test exit"
+            let msg = std.json.text_field(e, "message") ?=> |_| "missing diagnostic"
+            list.push(mut errors, (marker(pkg, msg), excerpt(msg)))
+        } else if list.is_empty(seen) || list.len(seen) != list.len(expected) {
+            return Error("\(pkg) incomplete run \(list.len(seen))/\(list.len(expected))")
+        }
+    }
+    Ok(Report(ran: list.len(seen), errors: take errors))
+}
+
+fn definitions(file: String, source: String) -> Result[List[String], String] {
+    let prefix = if file == "session_laws" {
+        "local/hirsel_lsp@0/laws"
+    } else if file == "typed_body_opt_laws" {
+        "local/hirsel_compiler@0/closed"
+    } else {
+        "local/hirsel_compiler@0/laws"
+    }
+    let mut names: List[String] = []
+    let mut pending = false
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(source, at) {
+        at = next
+        let text = string.trim(line)
+        if pending {
+            if text == "" || string.starts_with(text, "//") {
+                continue
+            }
+            let Some((left, _)) = string.split_once(text, "(") else {
+                return Error("expected function in \(file)")
+            }
+            let Some((_, name)) = string.rsplit_once(string.trim(left), " ") else {
+                return Error("missing test name in \(file)")
+            }
+            list.push(mut names, "\(prefix)/\(name)")
+            pending = false
+        } else if text == "@test" {
+            pending = true
+        }
+    }
+    if pending || list.is_empty(names) {
+        return Error("missing tests in \(file)")
+    }
+    Ok(take names)
+}
+
+fn path_is_checked(path: String) -> bool {
+    for root in CHECK_ROOTS {
+        if string.starts_with(path, root) {
+            return true
+        }
+    }
+    false
+}
+
+fn owner(path: String) -> String {
+    if !path_is_checked(path) {
+        return VERIFY
+    }
+    if string.starts_with(path, "runtime/hirsel-rt-tls/") {
+        return QUIC
+    }
+    if string.starts_with(path, "runtime/hirsel-direct-shells/profile")
+        || string.starts_with(path, "runtime/hirsel-prof-native/") {
+        return PROFILE
+    }
+    if string.starts_with(path, "runtime/")
+        || string.starts_with(path, "compiler/hirsel-packed-place/")
+        || string.starts_with(path, "compiler/hirsel-compute-") {
+        return RUNTIME
+    }
+    if string.starts_with(path, "core/core/") || string.starts_with(path, "core/std/") {
+        return NON_CUTOVER
+    }
+    let Some(rest) = string.strip_prefix(path, "compiler/hirsel-") else {
+        return VERIFY
+    }
+    if string.starts_with(rest, "git-") {
+        return NETWORK
+    }
+    if string.starts_with(rest, "pkg-") {
+        return PACKAGING
+    }
+    let Some((name, _)) = string.split_once(rest, "/") else {
+        return VERIFY
+    }
+    match name {
+        "compiler"
+            | "code-admission"
+            | "address-rows"
+            | "native-archive"
+            | "contained-code"
+            | "core-diag"
+            | "size-class" => CORE,
+        "lsp"
+            | "format"
+            | "cli-args"
+            | "toolchain"
+            | "workspace-analysis"
+            | "unicode-text" => NON_CUTOVER,
+        "source" | "source-laws" | "check-library" | "read-source" | "registry-check" => PACKAGING,
+        "guest-eval" | "evaluate-guest" => GUEST,
+        _ => VERIFY,
+    }
+}
+
+fn active(roster: String, id: String) -> bool {
+    for row in lines(roster) {
+        if string.starts_with(row, "| ") && string.contains(row, "\u{60}\(id)\u{60}") {
+            let mut lower = string.new()
+            string.push_lower(mut lower, row)
+            return !string.contains(lower, "on ice") && !string.contains(lower, "on-ice")
+        }
+    }
+    false
+}
+
+fn recipients(paths: List[String], roster: String) -> List[String] {
+    let mut targets: List[String] = []
+    for path in paths {
+        let id = owner(path)
+        if id != VERIFY && active(roster, id) && !list.contains(targets, id) {
+            list.push(mut targets, clone(id))
+        }
+    }
+    if list.is_empty(targets) {
+        list.push(mut targets, VERIFY)
+    }
+    list.push(mut targets, LEAD)
+    take targets
+}
+
+type Host: send {
+    tasks: Tasks,
+    x: Exec,
+    clock: Clock,
+    out: Stdout,
+    root: Dir,
+    dry: bool,
+    probe_until: u64,
+}
+
+type Reply {
+    code: u64,
+    out: String,
+    err: String
+}
+
+fn log(h: Host, line: String) waits {
+    let _ = stdout.write(h.out, "soundness \(line)\n")
+}
+
+fn run(h: Host, program: String, args: List[String]) -> Result[Reply, String] waits {
+    let mut argv: List[Bytes] = []
+    if program == "hirsel" {
+        list.push(mut argv, b"hirsel")
+    }
+    if program == "t3" {
+        list.push(mut argv, b"t3")
+    }
+    for arg in args {
+        list.push(mut argv, clone(string.as_bytes(arg)))
+    }
+    let launch = Launch(
+        program: clone(program),
+        args: take argv,
+        env: [],
+        dir: "checkout",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let ms = if program == "hirsel" {
+        180000u64
+    } else {
+        30000u64
+    }
+    let until = At(h.clock, std.clock.deadline_after_ms(host.mono_ns(h.clock), ms))
+    let reply = std.exec.output(h.tasks, h.x, launch, bytes 16777216, bytes 4194304, until)
+        ?=> |_| "\(program) launch or timeout failure"
+    if reply.stdout.truncated || reply.stderr.truncated {
+        return Error("\(program) truncated output")
+    }
+    let Exited(status) = reply.termination else {
+        return Error("\(program) terminated by signal")
+    }
+    Ok(Reply(
+        code: int.widen(status),
+        out: string.lossy_utf8(reply.stdout.data),
+        err: string.lossy_utf8(reply.stderr.data),
+    ))
+}
+
+fn checked(h: Host, program: String, args: List[String]) -> Result[String, String] waits {
+    let reply = run(h, program, args)?
+    if reply.code != 0 {
+        return Error("\(program) \(args[0]) exited \(reply.code) \(excerpt(reply.err))")
+    }
+    Ok(string.from(string.trim(reply.out)))
+}
+
+fn git(h: Host, args: List[String]) -> Result[String, String] waits {
+    checked(h, "git", args)
+}
+
+fn move_to(h: Host, rev: String) -> Result[(), String] waits {
+    git(h, ["checkout", "--quiet", "--detach", "--force", clone(rev)])?
+    Ok(())
+}
+
+fn selected(h: Host, pkg: String) -> Result[List[String], String] waits {
+    let files: List[String] = if pkg == COMPILER {
+        fast_laws()
+    } else {
+        ["session_laws"]
+    }
+    let mut names: List[String] = []
+    for file in files {
+        let path = "checkout/\(pkg)/tests/\(file).hirsel"
+        let mut source = string.new()
+        std.file.read_string(h.root, mut source, path) ?=> |_| "cannot read \(path)"
+        let defs = definitions(file, source)?
+        log(h, "\(file) selected \(list.len(defs))")
+        for id in defs {
+            list.push(mut names, clone(id))
+        }
+    }
+    Ok(take names)
+}
+
+fn tests(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] waits {
+    let mut args: List[
+        String,
+    ] = [
+        "test",
+        clone(pkg),
+        "--all",
+        "--remote",
+        "--rerun",
+        "--test-timeout",
+        "60",
+        "-j",
+        "4",
+        "--json",
+    ]
+    if pkg == COMPILER {
+        list.push(mut args, "--grant");
+        list.push(mut args, "Fs")
+    }
+    for id in ids {
+        list.push(mut args, "--exact")
+        list.push(mut args, clone(id))
+    }
+    let reply = run(h, "hirsel", args)?
+    let report = parse(pkg, ids, reply.code, reply.out, reply.err)?
+    log(h, "\(pkg) executed \(report.ran)/\(list.len(ids)), failures \(list.len(report.errors))")
+    Ok(report)
+}
+
+fn suite(h: Host, take pkg: String) -> Result[Report, String] waits {
+    tests(h, pkg, selected(h, pkg)?)
+}
+
+fn after_join(
+    h: Host,
+    pkg: String,
+    take done: Result[Report, String],
+) -> Result[Report, String] waits {
+    if let Error(e) = done {
+        if string.starts_with(e, "remote pool unavailable") {
+            log(h, "retrying \(pkg) after concurrent pool refusal")
+            return suite(h, clone(pkg))
+        }
+    }
+    take done
+}
+
+fn all(h: Host) -> Result[Report, String] waits {
+    let worker = task.spawn(h.tasks, bytes 268435456, clone(h), string.from(LSP), suite)
+    let compiler = suite(h, string.from(COMPILER))
+    let joined = task.join(take worker) ?=> |_| "LSP task failed"
+    let mut report = after_join(h, COMPILER, take compiler)?
+    let lsp = after_join(h, LSP, take joined)?
+    for e in lsp.errors {
+        list.push(mut report.errors, clone(e))
+    }
+    report.ran += lsp.ran
+    Ok(take report)
+}
+
+fn midpoint(lo: u64, hi: u64) -> u64 {
+    lo + (hi - lo) / 2
+}
+
+fn probe(h: Host, id: String) -> Result[bool, String] waits {
+    let pkg = if string.starts_with(id, "local/hirsel_lsp@")
+        || string.starts_with(id, "COMPILE_ERROR:compiler/hirsel-lsp:") {
+        LSP
+    } else {
+        COMPILER
+    }
+    let compile = string.starts_with(id, "COMPILE_ERROR:")
+    let ids: List[String] = if compile {
+        [clone(selected(h, pkg)?[0])]
+    } else {
+        [clone(id)]
+    }
+    let result = tests(h, pkg, ids)?
+    if list.contains(failures(result), id) {
+        return Ok(true)
+    }
+    if result.ran == 0 {
+        return Error("inconclusive probe")
+    }
+    Ok(false)
+}
+
+fn locate(
+    h: Host,
+    commits: List[String],
+    id: String,
+    mut budget: u64,
+) -> Result[Option[String], String] waits {
+    if list.is_empty(commits) {
+        return Ok(None)
+    }
+    let mut lo = 0u64
+    let mut hi = list.len(commits) - 1
+    while lo < hi && budget > 0 && host.mono_ns(h.clock) < h.probe_until {
+        let mid = midpoint(lo, hi)
+        budget -= 1
+        move_to(h, commits[mid])?
+        if probe(h, id)? {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    if lo == hi {
+        Ok(Some(clone(commits[lo])))
+    } else {
+        Ok(None)
+    }
+}
+
+fn history(
+    h: Host,
+    base: String,
+    head: String,
+    revisions: bool,
+) -> Result[List[String], String] waits {
+    let mut args: List[String] = if revisions {
+        ["rev-list", "--first-parent", "--reverse"]
+    } else {
+        ["diff", "--name-only", "--no-renames"]
+    }
+    list.push(mut args, "\(base)..\(head)")
+    list.push(mut args, "--")
+    for root in CHECK_ROOTS {
+        list.push(mut args, string.from(option.unwrap(string.strip_suffix(root, "/"))))
+    }
+    Ok(lines(git(h, args)?))
+}
+
+fn notify(h: Host, targets: List[String], message: String) -> Result[(), String] waits {
+    let mut problem = string.new()
+    for target in targets {
+        if h.dry {
+            log(h, "would page \(target)\n\(message)")
+        } else if let Error(
+            e,
+        ) = checked(h, "t3", ["thread", "send", clone(target), clone(message)]) {
+            string.push(mut problem, "\n\(target) \(e)")
+        } else {
+            log(h, "paged \(target)")
+        }
+    }
+    if problem != "" {
+        return Error("delivery failed \(problem)")
+    }
+    Ok(())
+}
+
+fn alert(
+    h: Host,
+    base: String,
+    head: String,
+    delta: List[String],
+    report: Report,
+) -> Result[(), String] waits {
+    let commits: List[String] = if base == "" {
+        []
+    } else {
+        history(h, base, head, true)?
+    }
+    let mut budget = 8u64
+    let mut groups: List[(String, List[String])] = []
+    for id in delta {
+        let before = budget
+        let found = locate(h, commits, id, mut budget)
+        if before != budget {
+            move_to(h, head)?
+        }
+        let rev = match found {
+            Ok(Some(sha)) => clone(sha),
+            Error(msg) => {
+                log(h, "probe failed \(msg)");
+                string.new()
+            },
+            _ => string.new(),
+        }
+        let mut existing = false
+        for i in 0u64 .. list.len(groups) {
+            if groups[i].0 == rev {
+                list.push(mut groups[i].1, clone(id))
+                existing = true
+                break
+            }
+        }
+        if !existing {
+            list.push(mut groups, (rev, [clone(id)]))
+        }
+    }
+    let roster = result.unwrap_or(
+        checked(h, "roster", ["/workspace/code/hirsel-briefs/orchestrators.md"]),
+        "",
+    )
+    for (rev, ids) in groups {
+        let (label, paths) = if rev != "" {
+            let subject = git(h, ["show", "-s", "--format=%s", clone(rev)])?
+            ("\(rev) \(subject)", history(h, "\(rev)^1", rev, false)?)
+        } else {
+            let subject = git(h, ["show", "-s", "--format=%s", clone(head)])?
+            let changed: List[String] = if base == "" {
+                []
+            } else {
+                history(h, base, head, false)?
+            }
+            ("inconclusive \(base)..\(head) \(subject)", changed)
+        }
+        let mut message = "Main soundness regression \(label)\nNew failures\n"
+        string.join(mut message, ids, "\n")
+        for (name, reason) in report.errors {
+            if list.contains(ids, name) {
+                string.push(mut message, "\nFirst error for \(name)\n\(reason)")
+                break
+            }
+        }
+        notify(h, recipients(paths, roster), message)?
+    }
+    Ok(())
+}
+
+fn tick_locked(h: Host, now: i64, force: bool) -> Result[(), String] waits {
+    git(h, ["fetch", "--quiet", "origin", "main"])?
+    move_to(h, "FETCH_HEAD")?
+    let head = git(h, ["rev-parse", "HEAD"])?
+    let old = load(h.root)?
+    let base = view old.last_checked_sha
+    let ancestor = base != ""
+        && run(h, "git", ["merge-base", "--is-ancestor", clone(base), clone(head)])?.code == 0
+    let mut state = State(
+        last_checked_sha: clone(head),
+        last_checked_at: now,
+        failing_tests: clone(old.failing_tests),
+    )
+    if !force && ancestor && list.is_empty(history(h, base, head, false)?) {
+        log(h, "no-op \(head) no relevant changes")
+    } else {
+        let report = all(h)?
+        state.failing_tests = failures(report)
+        let delta = difference(state.failing_tests, old.failing_tests)
+        log(
+            h, "\(head) executed \(report.ran), failures \(list.len(state.failing_tests)), new \(list.len(delta))",
+        )
+        if base == "" {
+            log(h, "cold baseline, no pages \(encode(state))")
+        } else if !list.is_empty(delta) {
+            alert(
+                h,
+                if ancestor {
+                    clone(base)
+                } else {
+                    string.new()
+                },
+                head,
+                delta,
+                report,
+            )?
+        }
+    }
+    if h.dry {
+        log(h, "dry-run state delta \(encode(old)) -> \(encode(state))")
+    } else {
+        std.file.replace(h.root, "state.json", string.as_bytes(encode(state)))
+            ?=> |_| "cannot replace state.json"
+    }
+    Ok(())
+}
+
+pub fn tick(
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+    clock: Clock,
+    now: i64,
+    dry: bool,
+    force: bool,
+) -> Result[(), Exit] waits {
+    let h = Host(
+        tasks: tasks,
+        x: x,
+        clock: clock,
+        out: out,
+        root: root,
+        dry: dry,
+        probe_until: std.clock.deadline_after_ms(host.mono_ns(clock), 300000),
+    )
+    let Ok(take f) = std.file.open(root, "lock", ReadWrite) else {
+        log(h, "cannot open lock");
+        return Error(Exit(status: 1))
+    }
+    let lock = match std.file.try_lock(take f) {
+        Ok(take l) => take l,
+        Error(Held(_)) => return Ok(()),
+        Error(_) => {
+            log(h, "cannot lock");
+            return Error(Exit(status: 1))
+        },
+    }
+    let result = tick_locked(h, now, force)
+    let _ = std.file.unlock(take lock)
+    if let Error(e) = result {
+        let _ = stderr.write(err, "soundness \(e)\n");
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
+
+fn encode(state: State) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "last_checked_sha", state.last_checked_sha)
+    std.json.builder_field_array(mut b, "failing_tests")
+    for id in state.failing_tests {
+        std.json.builder_string(mut b, id)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_i64(mut b, "last_checked_at", state.last_checked_at)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn decode(raw: String) -> Result[State, String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid state.json"
+        let sha = std.json.text_field(doc, "last_checked_sha") ?=> |_| "invalid state revision"
+        let at = std.json.i64_field(doc, "last_checked_at") ?=> |_| "invalid state timestamp"
+        let Ok(Arr(items)) = std.json.array_field(doc, "failing_tests") else {
+            return Error("missing failing_tests")
+        }
+        let mut ids: List[String] = []
+        for item in items {
+            let Some(name) = std.json.as_text(item) else {
+                return Error("invalid test name")
+            }
+            list.push(mut ids, string.from(name))
+        }
+        if string.byte_len(sha) != 40 {
+            return Error("state revision must be a full SHA")
+        }
+        for b in string.as_bytes(sha) {
+            if !(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f') {
+                return Error("invalid revision")
+            }
+        }
+        Ok(State(last_checked_sha: sha, last_checked_at: at, failing_tests: difference(ids, [])))
+    }
+}
