@@ -1,0 +1,152 @@
+type ResidentArtifact = (Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes])
+
+type ResidentImage[
+    V,
+] =
+    NoRetainedImage
+    | AwaitingImage(Option[ResidentArtifact])
+    | UnverifiedImage(Option[ResidentArtifact], Bytes)
+    | VerifiedImage(Option[ResidentArtifact], V)
+
+type ResidentBuild[L, M, V] {
+    identity: Bytes,
+    lowering: L,
+    members: M,
+    image: ResidentImage[V],
+}
+
+type PendingSave[S] {
+    revision: S,
+    flight: Option[HostFile],
+}
+
+type PendingFlush[S] = FlushRetained(PendingSave[S]) | FlushReplay(PendingSave[S], Option[Bytes])
+
+type ResidentImages[L, M, V, S] {
+    build: Option[ResidentBuild[L, M, V]],
+    pending: Option[PendingFlush[S]],
+}
+
+fn retain_build[L, M, V, S](
+    mut state: ResidentImages[L, M, V, S],
+    identity: Bytes,
+    take lowering: L,
+    take members: M,
+    artifact: Option[ResidentArtifact],
+    has_digest: scoped fn(L) -> bool,
+) {
+    let image: ResidentImage[V] = if has_digest(lowering) {
+        AwaitingImage(clone(artifact))
+    } else {
+        NoRetainedImage
+    }
+    state
+        .build = Some(ResidentBuild(
+        identity: clone(identity),
+        lowering: take lowering,
+        members: take members,
+        image: take image,
+    ))
+}
+
+fn retain_bytes[L, M, V, S](mut state: ResidentImages[L, M, V, S], take image: Bytes) {
+    if let Some(FlushReplay(_, mut replay)) = state.pending {
+        replay = Some(take image)
+    } else if let Some(mut build) = state.build {
+        let next: ResidentImage[V] = match replace(mut build.image, NoRetainedImage) {
+            AwaitingImage(take info) => UnverifiedImage(take info, take image),
+            take settled => take settled,
+        }
+        build.image = take next
+    }
+}
+
+fn emitted[L, M, V, S](
+    state: ResidentImages[L, M, V, S],
+    identity: Bytes,
+    key: Bytes,
+    copy_bytes: scoped fn(V) -> Bytes,
+) -> Option[(Bytes, String, Option[(u64, u64)], (u64, u64), Option[Bytes], Bytes)] {
+    let Some(build) = view state.build else {
+        return None
+    }
+    let VerifiedImage(Some(info), verified) = view build.image else {
+        return None
+    }
+    if build.identity != identity || info.0 != key {
+        return None
+    }
+    Some((clone(info.0), clone(info.1), info.2, info.3, clone(info.4), copy_bytes(verified)))
+}
+
+fn release_flight(take flight: Option[HostFile]) waits {
+    if let Some(mut lock) = take flight {
+        let _ = host.unlock(mut lock)
+        let _ = host.close(take lock)
+    }
+}
+
+fn queue_save[L, M, V, S](
+    mut state: ResidentImages[L, M, V, S],
+    take save: Option[PendingSave[S]],
+) waits {
+    match replace(mut state.pending, None) {
+        Some(FlushRetained(take old)) | Some(FlushReplay(take old, _)) => {
+            let PendingSave(flight: take flight, ..) = take old
+            release_flight(take flight)
+        },
+        None => {},
+    }
+    if let Some(take next) = take save {
+        let queued: PendingFlush[
+            S,
+        ] = if let Some(ResidentBuild(image: AwaitingImage(_), ..)) = view state.build {
+            FlushRetained(take next)
+        } else {
+            FlushReplay(take next, None)
+        }
+        state.pending = Some(take queued)
+    }
+}
+
+fn flush_images[L, M, V, S](
+    mut state: ResidentImages[L, M, V, S],
+    delivered: bool,
+    verify: scoped fn(L, take Bytes) -> Option[V],
+    publish: scoped fn(take S, Bytes, mut Option[HostFile]) waits,
+) waits {
+    match replace(mut state.pending, None) {
+        Some(FlushRetained(take pending)) => {
+            let PendingSave(revision: take revision, flight: mut flight) = take pending
+            if let Some(
+                ResidentBuild(image: UnverifiedImage(_, image), ..),
+            ) = view state.build && delivered {
+                publish(take revision, image, mut flight)
+            }
+            release_flight(take flight)
+        },
+        Some(FlushReplay(take pending, take replay)) => {
+            let PendingSave(revision: take revision, flight: mut flight) = take pending
+            if let Some(image) = view replay && delivered {
+                publish(take revision, image, mut flight)
+            }
+            release_flight(take flight)
+        },
+        None => {},
+    }
+    let Some(mut build) = replace(mut state.build, None) else {
+        return
+    }
+    match replace(mut build.image, NoRetainedImage) {
+        UnverifiedImage(take artifact, take image) if delivered => {
+            if let Some(take verified) = verify(build.lowering, take image) {
+                build.image = VerifiedImage(take artifact, take verified)
+            }
+        },
+        AwaitingImage(_) | UnverifiedImage(_, _) => return,
+        take settled => {
+            build.image = take settled
+        },
+    }
+    state.build = Some(take build)
+}
