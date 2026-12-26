@@ -943,10 +943,32 @@ fn ordered_replacement_rejects_prepared_handle(
     Ok(())
 }
 
-// A Head handoff may cover batches whose journal groups ended before the
-// held ticket. Exercise both queued paths and the single-answer path.
+fn handoff_law_reply(
+    session: WakeLawSession,
+    release: Sender[CreditRelease],
+    to: Sender[QueueAnswer],
+    position: u64,
+) -> QueueDelivery {
+    let Ordered(
+        take recipient,
+    ) = queue_origin(
+        clone(session.owner),
+        true,
+        position,
+        credit_parts(release, 1, position, 40, 128, None),
+        channel.sender(to),
+    ) else {
+        fail("missing local route")
+    }
+    let mut target = take recipient
+    target.request = prof.word(16488629313361419549u64 + position)
+    ordered_delivery(take target, list.new(), None)
+}
+
+// How the Head cuts its durable held replies into Releases is invisible to a queue: each
+// cut releases every reply once, in decision order, at its newest group's version.
 @test
-fn ordered_release_ticket_membership(
+fn ordered_release_partition(
     tasks: Tasks,
     clock: Clock,
     random: Random,
@@ -954,70 +976,80 @@ fn ordered_release_ticket_membership(
 ) -> Result[(), String] waits {
     let mut rig = w3c_rig(tasks, clock, random, sink)
     let session = wake_law_session(mut rig, 1, 1)
-    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(256)
     let (to, _answers): (Sender[QueueAnswer], Receiver[QueueAnswer]) = channel.new(8)
-    for (
-        group,
-        frame,
-        first,
-        count,
-    ) in [
-        (242612u64, 242614u64, 16488629313361419549u64, 1u64),
-        (893043u64, 893044u64, 7030558822976483471u64, 1u64),
-        (2378376u64, 2378403u64, 17967731937464362149u64, 5u64),
-    ] {
-        let mut replies: List[GroupReply] = list.new()
-        let mut rows: List[QueueDelivery] = list.new()
-        for i in 0u64 .. count {
-            let Ordered(
-                take recipient,
-            ) = queue_origin(
-                clone(session.owner),
-                true,
-                i,
-                credit_parts(release, 1, i, 40, 128, None),
-                channel.sender(to),
-            ) else {
-                return Error("missing local route")
+    // A zero version is a commitless reply queued behind the group before it.
+    let held: List[
+        (u64, u64),
+    ] = [(242612u64, 1u64), (0u64, 1u64), (893043u64, 1u64), (2378376u64, 5u64), (0u64, 1u64)]
+    let items = list.len(held)
+    for cuts in 0u64 .. 1u64 << (items - 1u64) {
+        let mut position = 0u64
+        for (version, count) in held {
+            let mut rows: List[QueueDelivery] = list.new()
+            for _ in 0u64 .. count {
+                list.push(mut rows, handoff_law_reply(session, release, to, position))
+                position += 1u64
             }
-            let mut target = take recipient
-            target.request = prof.word(first + i)
-            let row = ordered_delivery(take target, list.new(), None)
-            if group == 893043u64 || i == 4u64 {
-                if list.len(rows) != 0u64 {
-                    list.push(mut replies, QueuedBatch(replace(mut rows, list.new())))
+            if version == 0u64 {
+                let mut owed = no_owed()
+                owed.queued = take rows
+                deque.push_back(
+                    mut rig.head.held,
+                    Loose(Release(version: None, snapshot: None, owed: take owed)),
+                )
+                continue
+            }
+            let mut replies: List[GroupReply] = list.new()
+            let last = option.unwrap(list.pop(mut rows))
+            if list.len(rows) != 0u64 {
+                list.push(mut replies, QueuedBatch(take rows))
+            }
+            list.push(mut replies, LocalReply(OrderedAnswer(take last)))
+            let ticket = store.Ticket(
+                store: store.identity(rig.head.db),
+                open: store.DiskOpen(1u64),
+                mark: Journal(version + 1u64, 0u32, version),
+            )
+            deque.push_back(mut rig.head.held, Sealed(ticket, VersionAt(version), take replies))
+        }
+        let mut seen = 0u64
+        let mut start = 0u64
+        for i in 0u64 .. items {
+            if i + 1u64 != items && (cuts >> i) & 1u64 == 0u64 {
+                continue
+            }
+            let mut newest: Option[u64] = None
+            let mut width = 0u64
+            for k in start .. i + 1u64 {
+                width += held[k].1
+                if held[k].0 != 0u64 {
+                    newest = Some(held[k].0)
                 }
-                list.push(mut replies, LocalReply(OrderedAnswer(take row)))
-            } else {
-                list.push(mut rows, take row)
+            }
+            handoff_run(
+                mut rig.head,
+                HeldRun(count: i + 1u64 - start, version: newest, sealed: true),
+            )
+            start = i + 1u64
+            let Some(released) = group_released(rig) else {
+                return Error("cut \(cuts): missing handoff")
+            }
+            assert(released.version == newest && list.len(released.owed.queued) == width)
+            for row in released.owed.queued {
+                let LocalQueueDelivery(
+                    LocalQueueReply(answer: QueueAnswer(position: Unnumbered(bound, n), ..), ..),
+                ) = view row.payload else {
+                    return Error("cut \(cuts): wrong answer")
+                }
+                assert(bound == session.owner && n == seen)
+                if prof.enabled() {
+                    assert(prof.value(row.request) == 16488629313361419549u64 + seen)
+                }
+                seen += 1u64
             }
         }
-        if list.len(rows) != 0u64 {
-            list.push(mut replies, QueuedBatch(take rows))
-        }
-        let ticket = store.Ticket(
-            store: store.identity(rig.head.db),
-            open: store.DiskOpen(1u64),
-            mark: Journal(frame, 0u32, group),
-        )
-        deque.push_back(mut rig.head.held, Sealed(ticket, VersionAt(group), take replies))
-        handoff_first(mut rig.head)
-        let Some(released) = group_released(rig) else {
-            return Error("missing handoff")
-        }
-        assert(released.version == Some(group) && list.len(released.owed.queued) == count)
-        for i in 0u64 .. count {
-            let row = view released.owed.queued[i]
-            let LocalQueueDelivery(
-                LocalQueueReply(answer: QueueAnswer(position: Unnumbered(bound, n), ..), ..),
-            ) = view row.payload else {
-                return Error("wrong answer")
-            }
-            assert(bound == session.owner && n == i)
-            if prof.enabled() {
-                assert(prof.value(row.request) == first + i)
-            }
-        }
+        assert(seen == position && option.is_none(group_released(rig)))
     }
     w3c_close(take rig)
     Ok(())

@@ -1235,32 +1235,41 @@ fn pipeline_input(
 fn pipeline_answers(
     mut rig: W3cRig,
     mut port: QueueSendPort,
-    answers: List[(u64, Receiver[QueueAnswer])],
+    groups: List[List[(u64, Receiver[QueueAnswer])]],
+    first: u64,
+    end: u64,
     base: u64,
     version: u64,
+    poisoned: bool,
 ) {
+    let mut expected = 0u64
+    for g in first .. end {
+        expected += list.len(groups[g])
+    }
     let Some(Release(version: Some(v), owed: take owed, ..)) = group_released(rig) else {
         fail("missing durable queue release")
     }
-    assert(v == version && list.len(owed.queued) == list.len(answers))
+    assert(v == version && list.len(owed.queued) == expected)
     let mut ready = take owed
     queue_publish(mut ready.queued, v)
-    for (p, answer) in answers {
-        let row = answer_row(result.unwrap(channel.try_receive(answer)))
-        let commit_version = base + 1u64 + p
-        assert(
-            row.version == v
-                && row.payload == result.unwrap(encode_runner_reply(w3c_ok(commit_version))),
-        )
-        {
-            let Numbered(issue) = view row.position else {
-                fail("missing queue issue")
+    for g in first .. end {
+        for (p, answer) in groups[g] {
+            let row = answer_row(result.unwrap(channel.try_receive(answer)))
+            let commit_version = base + 1u64 + p
+            assert(
+                row.version == v
+                    && row.payload == result.unwrap(encode_runner_reply(w3c_ok(commit_version))),
+            )
+            {
+                let Numbered(issue) = view row.position else {
+                    fail("missing queue issue")
+                }
+                let (_, position) = store.queue_issue_position(issue)
+                assert(position == p)
+                assert(poisoned || result.unwrap(store.queue_issued(mut rig.head.db, issue)))
             }
-            let (_, position) = store.queue_issue_position(issue)
-            assert(position == p)
-            assert(result.unwrap(store.queue_issued(mut rig.head.db, issue)))
+            drop(queue_writer_sent(mut port, QueueValue(take row)))
         }
-        drop(queue_writer_sent(mut port, QueueValue(take row)))
     }
 }
 
@@ -1271,6 +1280,7 @@ fn pipeline_trial(
     sink: Telemetry,
     broken: u64,
     together: bool,
+    images: bool,
 ) waits {
     let (dir, disk) = provide.dir(bytes 65536u64)
     let (
@@ -1288,6 +1298,7 @@ fn pipeline_trial(
     let base = gt_version(rig)
     let _ = gt_releases(rig)
     rig.head.wakes = true
+    rig.head.publish_images = images
     let mut state = head_loop(0u64)
     state.clocked = true
     let mut port = queue_send_port(7u64)
@@ -1331,10 +1342,14 @@ fn pipeline_trial(
         assert(result.unwrap(channel.receive(submitted)) == 1u32)
         let ticket = option.unwrap(held_ticket(option.unwrap(deque.get(rig.head.held, 0u64))))
         assert(state.submitted == ticket_frame(ticket))
-        let Ok(Command(Staged(image))) = channel.try_receive(plain_messages(rig.releases)) else {
-            fail("missing staged group")
+        if images {
+            let Ok(
+                Command(Staged(image)),
+            ) = channel.try_receive(plain_messages(rig.releases)) else {
+                fail("missing staged group")
+            }
+            assert(store.version(image) == base + 1u64)
         }
-        assert(store.version(image) == base + 1u64)
         list.push(mut tickets, ticket)
         list.push(mut group_answers, [(0u64, take answer)])
         list.push(mut permits, take send)
@@ -1420,10 +1435,14 @@ fn pipeline_trial(
         assert(result.unwrap(channel.receive(submitted)) == int.narrow(second_count))
         let ticket = option.unwrap(held_ticket(option.unwrap(deque.get(rig.head.held, 1u64))))
         assert(state.submitted == ticket_frame(ticket))
-        let Ok(Command(Staged(image))) = channel.try_receive(plain_messages(rig.releases)) else {
-            fail("missing staged group 1")
+        if images {
+            let Ok(
+                Command(Staged(image)),
+            ) = channel.try_receive(plain_messages(rig.releases)) else {
+                fail("missing staged group 1")
+            }
+            assert(store.version(image) == base + 1u64 + second_count)
         }
-        assert(store.version(image) == base + 1u64 + second_count)
         list.push(mut tickets, ticket)
         list.push(mut group_answers, take second_ans)
         list.push(mut permits, take send)
@@ -1442,6 +1461,10 @@ fn pipeline_trial(
     }
     for i in 0u64 .. 2u64 {
         if broken == i + 1u64 {
+            if together {
+                result.unwrap(store.durable(mut rig.head.db, tickets[0u64]))
+                assert(option.is_none(group_released(rig)))
+            }
             let (fired, stopped): (Sender[bool], Receiver[bool]) = channel.new(1u64)
             result
                 .unwrap(channel.send(
@@ -1452,6 +1475,18 @@ fn pipeline_trial(
             assert(result.unwrap(channel.receive(stopped)))
             let Error(Poisoned(Closed)) = pipeline_input(mut rig, mut state, SyncWake) else {
                 fail("failed append did not poison Head")
+            }
+            if together {
+                pipeline_answers(
+                    mut rig,
+                    mut port,
+                    group_answers,
+                    0u64,
+                    1u64,
+                    base,
+                    base + 1u64,
+                    true,
+                )
             }
             if i == 0u64 {
                 result.unwrap(channel.send(permits[1u64], ()))
@@ -1483,15 +1518,30 @@ fn pipeline_trial(
             assert(deque.len(rig.head.held) == 0u64)
             assert(can_seal(rig.head.db, Some(tickets[1u64]), rig.head.held, state))
         }
-        if together {
-            pipeline_answers(mut rig, mut port, group_answers[0u64], base, base + 1u64)
+        let split = images || !together
+        if together && split {
+            pipeline_answers(mut rig, mut port, group_answers, 0u64, 1u64, base, base + 1u64, false)
+        }
+        let first = if split {
+            i
+        } else {
+            0u64
         }
         let target_version = if i == 0u64 {
             base + 1u64
         } else {
             base + 1u64 + second_count
         }
-        pipeline_answers(mut rig, mut port, group_answers[i], base, target_version)
+        pipeline_answers(
+            mut rig,
+            mut port,
+            group_answers,
+            first,
+            i + 1u64,
+            base,
+            target_version,
+            false,
+        )
         assert(option.is_none(group_released(rig)))
     }
     assert(option.is_none(group_released(rig)))
@@ -1532,8 +1582,9 @@ fn head_overlapping_journal_groups(
     random: Random,
     sink: Telemetry,
 ) -> Result[(), ()] waits {
-    pipeline_trial(tasks, time, random, sink, 0u64, false)
-    pipeline_trial(tasks, time, random, sink, 0u64, true)
+    pipeline_trial(tasks, time, random, sink, 0u64, false, true)
+    pipeline_trial(tasks, time, random, sink, 0u64, true, true)
+    pipeline_trial(tasks, time, random, sink, 0u64, true, false)
     Ok(())
 }
 
@@ -1544,8 +1595,9 @@ fn head_overlapping_journal_failure(
     random: Random,
     sink: Telemetry,
 ) -> Result[(), ()] waits {
-    pipeline_trial(tasks, time, random, sink, 1u64, false)
-    pipeline_trial(tasks, time, random, sink, 2u64, false)
+    pipeline_trial(tasks, time, random, sink, 1u64, false, true)
+    pipeline_trial(tasks, time, random, sink, 2u64, false, true)
+    pipeline_trial(tasks, time, random, sink, 2u64, true, false)
     Ok(())
 }
 

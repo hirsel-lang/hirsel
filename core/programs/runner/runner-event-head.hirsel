@@ -410,97 +410,196 @@ fn handoff_confirmed[G: send, H: shareable + inert + send](
 ) -> Result[bool, store.Error] waits {
     let mut advanced = false
     while !hd.cut {
-        let Some(front) = deque.front(hd.held) else {
-            break
-        }
-        if let Some(ticket) = held_ticket(front) {
-            if !store.ticket_acknowledged(hd.db, ticket)? {
+        if let Some(EventSealed(pending)) = deque.front(hd.held) {
+            if !store.ticket_acknowledged(hd.db, pending.ticket)? {
                 break
             }
             advanced = true
+            handoff_event(mut hd)
+            continue
         }
-        handoff_first(mut hd)
+        let run = covered_run(hd)?
+        if run.count == 0u64 {
+            break
+        }
+        advanced = advanced || run.sealed
+        handoff_run(mut hd, run)
     }
     Ok(advanced)
 }
 
-fn handoff_first[G: send, H: shareable + inert + send](mut hd: Head[G, H]) waits {
-    let mut calls: List[TriggerAnswer] = list.new()
+type HeldRun: plain {
+    count: u64,
+    version: Option[u64],
+    sealed: bool,
+}
+
+// The oldest held replies one Release can carry: every one is durable, and only the first
+// may bring an image, so each staged round still meets its own snapshot.
+fn covered_run[G: send, H: shareable + inert + send](
+    hd: Head[G, H],
+) -> Result[HeldRun, store.Error] {
+    let mut run = HeldRun(count: 0u64, version: None, sealed: false)
+    while let Some(item) = deque.get(hd.held, run.count) {
+        let (version, image) = match item {
+            Sealed(ticket, at, _) => {
+                match store.ticket_acknowledged(hd.db, ticket) {
+                    Ok(true) => (),
+                    Ok(false) => break,
+                    Error(take problem) => {
+                        if run.count == 0u64 {
+                            return Error(take problem)
+                        }
+                        break
+                    },
+                }
+                (
+                    Some(published_version(at)),
+                    match at {
+                        VersionAt(_) => false,
+                        _ => true,
+                    },
+                )
+            },
+            Loose(release) => (release.version, option.is_some(release.snapshot)),
+            EventSealed(_) => break,
+        }
+        if image && run.count != 0u64 {
+            break
+        }
+        if let Sealed(..) = item {
+            run.sealed = true
+        }
+        if option.is_some(version) {
+            run.version = version
+        }
+        run.count += 1u64
+    }
+    Ok(run)
+}
+
+fn pop_held[G: send, H: shareable + inert + send](mut hd: Head[G, H]) -> Held {
     let held = option.unwrap(deque.pop_front(mut hd.held))
     if deque.len(hd.held) == 0u64 {
         hd.held = deque.new()
     }
+    take held
+}
+
+fn mark_handoff(edge: u64, prefix: prof.Word, width: prof.Word, reason: u64) {
+    prof.mark(
+        prof.STAGE_DURABLE_RELEASE,
+        edge,
+        prof.ENTITY_DURABLE_PREFIX,
+        prof.value(prefix),
+        prof.value(width),
+        0u64,
+        reason,
+    )
+}
+
+fn handoff_run[G: send, H: shareable + inert + send](mut hd: Head[G, H], run: HeldRun) waits {
+    if let Some(at) = run.version {
+        watermark_released(mut hd, at)
+    }
+    let mut ready = Release(version: None, snapshot: None, owed: no_owed())
+    let mut calls: List[TriggerAnswer] = list.new()
+    let mut marks: List[(prof.Word, prof.Word)] = list.new()
+    let mut joined = 0u64
+    let mut refused = false
+    while joined != run.count {
+        let mut group_calls: List[TriggerAnswer] = list.new()
+        let mut next = match pop_held(mut hd) {
+            Loose(take release) => take release,
+            Sealed(ticket, take at, take group) => {
+                let mut prefix = prof.word(0u64)
+                if prof.enabled() {
+                    prefix = prof.word(ticket_frame(ticket))
+                    let width = prof.word(list.len(group))
+                    mark_handoff(prof.EDGE_BEGIN, prefix, width, prof.REASON_NONE)
+                    list.push(mut marks, (prefix, width))
+                }
+                let answers = group_answers(
+                    mut hd.busy,
+                    hd.ports,
+                    hd.db,
+                    take group,
+                    prefix,
+                    mut group_calls,
+                )
+                durable_release(take at, take answers)
+            },
+            EventSealed(_) => fail("runner: an event boundary joined a reply run"),
+        }
+        if !confirm_head_replies(mut hd.db, mut hd.ports, mut next.owed) {
+            refused = true
+            break
+        }
+        for take call in group_calls {
+            list.push(mut calls, take call)
+        }
+        if joined == 0u64 {
+            ready = take next
+        } else {
+            let Release(version: version, snapshot: _, owed: take owed) = take next
+            if option.is_some(version) {
+                ready.version = version
+            }
+            join_owed(mut ready.owed, take owed)
+        }
+        joined += 1u64
+    }
+    if joined != 0u64 {
+        send_release(mut hd, take ready)
+        if prof.enabled() {
+            for (prefix, width) in marks {
+                mark_handoff(prof.EDGE_END, prefix, width, prof.REASON_COMMIT)
+            }
+        }
+        if !hd.cut {
+            for take call in calls {
+                deliver_trigger_answer(take call)
+            }
+        }
+    }
+    if refused {
+        hd.cut = true
+    }
+}
+
+fn handoff_event[G: send, H: shareable + inert + send](mut hd: Head[G, H]) waits {
+    let EventSealed(take retained) = pop_held(mut hd) else {
+        fail("runner: a reply run reached an event boundary")
+    }
+    let PendingEvent(
+        ticket: ticket,
+        image: take image,
+        tail: take tail,
+        group: take group,
+    ) = box.unbox(take retained)
     let mut prefix = prof.word(0u64)
     let mut width = prof.word(0u64)
     if prof.enabled() {
-        if let Some(ticket) = held_ticket(held) {
-            prefix = prof.word(ticket_frame(ticket))
-            width = prof.word(
-                match held {
-                    Sealed(_, _, group) => list.len(group),
-                    EventSealed(pending) => list.len(pending.group),
-                    Loose(_) => 0u64,
-                },
-            )
-            prof.mark(
-                prof.STAGE_DURABLE_RELEASE,
-                prof.EDGE_BEGIN,
-                prof.ENTITY_DURABLE_PREFIX,
-                prof.value(prefix),
-                prof.value(width),
-                0u64,
-                prof.REASON_NONE,
-            )
-        }
+        prefix = prof.word(ticket_frame(ticket))
+        width = prof.word(list.len(group))
+        mark_handoff(prof.EDGE_BEGIN, prefix, width, prof.REASON_NONE)
     }
-    match take held {
-        Loose(take release) => {
-            publish_release(mut hd, take release)
-            return
-        },
-        Sealed(_, take at, take group) => {
-            let answers = group_answers(mut hd.busy, hd.ports, hd.db, take group, prefix, mut calls)
-            publish_release(mut hd, durable_release(take at, take answers))
-        },
-        EventSealed(take retained) => {
-            let PendingEvent(
-                image: take image,
-                tail: take tail,
-                group: take group,
-                ..,
-            ) = box.unbox(take retained)
-            let version = store.version(image)
-            watermark_released(mut hd, version)
-            let mut owed = group_answers(
-                mut hd.busy,
-                hd.ports,
-                hd.db,
-                take group,
-                prefix,
-                mut calls,
-            )
-            if !confirm_head_replies(mut hd.db, mut hd.ports, mut owed) {
-                hd.cut = true
-                return
-            }
-            let boundary = EventBoundary(image: take image, tail: take tail, owed: take owed)
-            if let Error(_) = send_boundary(hd.out, box.new(take boundary)) {
-                hd.cut = true
-            } else {
-                hint_released(hd, version)
-            }
-        },
+    let version = store.version(image)
+    watermark_released(mut hd, version)
+    let mut calls: List[TriggerAnswer] = list.new()
+    let mut owed = group_answers(mut hd.busy, hd.ports, hd.db, take group, prefix, mut calls)
+    if !confirm_head_replies(mut hd.db, mut hd.ports, mut owed) {
+        hd.cut = true
+        return
+    }
+    let boundary = EventBoundary(image: take image, tail: take tail, owed: take owed)
+    if let Error(_) = send_boundary(hd.out, box.new(take boundary)) {
+        hd.cut = true
+    } else {
+        hint_released(hd, version)
     }
     if prof.enabled() {
-        prof.mark(
-            prof.STAGE_DURABLE_RELEASE,
-            prof.EDGE_END,
-            prof.ENTITY_DURABLE_PREFIX,
-            prof.value(prefix),
-            prof.value(width),
-            0u64,
-            prof.REASON_COMMIT,
-        )
+        mark_handoff(prof.EDGE_END, prefix, width, prof.REASON_COMMIT)
     }
     if !hd.cut {
         for take call in calls {
