@@ -1485,29 +1485,62 @@ fn finish_proofs(
         ir.fill(mut empty, nf, NONE)
         take empty
     }
+    let prepared = prepare_fresh_rows(m, c, local_base, r.fresh, found)
+    let prep_workers = match view prepared {
+        Some(bufs) => list.len(bufs),
+        None => 0u64,
+    }
+    let prep_total = list.len(found)
+    let mut prep_w = 0u64
+    let mut prep_pos = 0u64
+    let mut prep_hi = if prep_workers > 0 {
+        prep_total / prep_workers
+    } else {
+        0u64
+    }
     let mut next = 0u64
     for i in 0u64 .. nf {
         if next < list.len(found) && found[next].0 == i {
             let (_, strand, at) = found[next]
-            next += 1
-            let mut pos = at
             if patch {
                 index_previous_front(mut pool, blob, rows[int.widen(slots[i])])
             }
-            let row = fresh_row(
-                m,
-                c,
-                idx,
-                local_base,
-                i,
-                r.fresh[strand],
-                mut pos,
-                0,
-                mut nodes,
-                mut h,
-                mut pool,
-                mut blob,
-            )
+            let (take row, used_prep) = if let Some(bufs) = view prepared {
+                while prep_w + 1 < prep_workers && next >= prep_hi {
+                    prep_w += 1
+                    prep_pos = 0
+                    prep_hi = prep_total * (prep_w + 1) / prep_workers
+                }
+                let built = fresh_row_prepared(
+                    idx,
+                    i,
+                    r.fresh[strand],
+                    view bufs[prep_w],
+                    mut prep_pos,
+                    0,
+                    mut pool,
+                    mut blob,
+                )
+                (take built, true)
+            } else {
+                let mut pos = at
+                let built = fresh_row(
+                    m,
+                    c,
+                    idx,
+                    local_base,
+                    i,
+                    r.fresh[strand],
+                    mut pos,
+                    0,
+                    mut nodes,
+                    mut h,
+                    mut pool,
+                    mut blob,
+                )
+                (take built, false)
+            }
+            next += 1
             if patch {
                 let slot = slots[i]
                 let old = replace(mut rows[int.widen(slot)], take row)
@@ -1516,7 +1549,11 @@ fn finish_proofs(
             } else {
                 ir.push(mut rows, take row)
             }
-            walked_facts(m, c, i, nodes, mut spare, mut w)
+            if used_prep {
+                walked_facts_ranged(m, c, i, mut spare, mut w)
+            } else {
+                walked_facts(m, c, i, nodes, mut spare, mut w)
+            }
         } else if r.kept[i] {
             let slot = if patch {
                 slots[i]
@@ -1731,20 +1768,159 @@ fn digest_proofs(made: Checkpoint, mut stats: compile_stats.CheckStats) {
     compile_stats.leave(mut stats.sections, "proof_digest")
 }
 
-// The digest of the proof that `blob` ends with, from `at` on, and of the body's marks.
-fn said_digest(mut blob: Bytes, at: u64, key: Digest, views: List[u32], lent: List[u32]) -> Digest {
-    let end = list.len(blob)
-    put_digest(mut blob, key)
+fn said_digest_slice(
+    data: Bytes,
+    start: u64,
+    end: u64,
+    key: Digest,
+    views: List[u32],
+    lent: List[u32],
+) -> Digest {
+    let mut tail: Bytes = list.with_capacity(
+        if list.is_empty(views) && list.is_empty(lent) {
+            33u64
+        } else {
+            49 + 8 * (list.len(views) + list.len(lent))
+        },
+    )
+    put_digest(mut tail, key)
     if list.is_empty(views) && list.is_empty(lent) {
-        ir.push(mut blob, 0)
+        ir.push(mut tail, 0)
     } else {
-        put_marks(mut blob, views)
-        put_marks(mut blob, lent)
-        ir.push(mut blob, 1)
+        put_marks(mut tail, views)
+        put_marks(mut tail, lent)
+        ir.push(mut tail, 1)
     }
-    let digest = digest_bytes(ir.slice_list(blob, at, list.len(blob)))
-    ir.truncate(mut blob, end)
-    digest
+    digest_slice_with_tail(data, start, end, tail)
+}
+
+fn said_digest(mut blob: Bytes, at: u64, key: Digest, views: List[u32], lent: List[u32]) -> Digest {
+    said_digest_slice(blob, at, list.len(blob), key, views, lent)
+}
+
+fn prepare_fresh_rows(
+    m: source.syntax.Module,
+    c: Ctx,
+    local_base: List[u32],
+    fresh: List[Bytes],
+    found: List[(u64, u64, u64)],
+) -> Option[List[Bytes]] {
+    let total = list.len(found)
+    let workers = check_workers(total)
+    if workers <= 1 {
+        return None
+    }
+    native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let lo = total * w / workers
+            let hi = total * (w + 1) / workers
+            let wc = move_worker_ctx(c)
+            let lb = native.par_borrow_list(local_base)
+            let mut strands: List[Bytes] = list.with_capacity(list.len(fresh))
+            for s in 0u64 .. list.len(fresh) {
+                ir.push(mut strands, native.par_borrow_list(view fresh[s]))
+            }
+            let mut nodes = bare_nodes(0)
+            let mut h = empty_harmless()
+            let mut out: Bytes = list.with_capacity(96 * (hi - lo))
+            for k in lo .. hi {
+                let (i, strand, at) = found[k]
+                let data = view strands[strand]
+                let mut pos = at
+                let mut ok = true
+                let key = rd_digest(data, mut pos, mut ok)
+                let flags = par_rd_u8(data, mut pos, mut ok)
+                let asks = flags & 1 != 0
+                let n = par_rd_u64(data, mut pos, mut ok)
+                let locals = par_rd_u32(data, mut pos, mut ok)
+                let encoded = par_rd_u64(data, mut pos, mut ok)
+                let count = par_rd_u64(data, mut pos, mut ok)
+                let before = pos
+                let sites = rd_rows(data, mut pos, mut ok)
+                let n = n - (pos - before)
+                let body_start = pos
+                let body_end = pos + n
+                card_clear(mut nodes)
+                walk_expr_nodes(m, mut nodes, m.functions[i].body)
+                let views = marked_views(m, wc, nodes)
+                let lent = lent_locals(wc, int.widen(lb[i]), locals)
+                let digest = said_digest_slice(data, body_start, body_end, key, views, lent)
+                let mut quiet: List[u32] = []
+                if !asks || flags & ir.narrow::[u32, u8](LOCAL_COLUMNS) != 0 {
+                    quiet = note_calls(
+                        m,
+                        wc,
+                        i,
+                        nodes,
+                        lb,
+                        mut h,
+                        (locals, encoded, count),
+                        list.len(sites) % 4 == 2,
+                    )
+                    let columns = int.widen::[u8, u32](flags) & (LOCAL_COLUMNS | ORDERED_PREFIX)
+                    if columns & LOCAL_COLUMNS != 0
+                        && !list.is_empty(quiet)
+                        && !m.functions[i].private_kernel {
+                        quiet[4] |= columns
+                        save_callable_sites(mut quiet, sites)
+                    }
+                }
+                if list.is_empty(quiet) {
+                    ir.push(mut quiet, ir.narrow(i))
+                }
+                put_digest(mut out, key)
+                put_u8(mut out, flags)
+                put_u64(mut out, body_start)
+                put_u64(mut out, body_end)
+                put_digest(mut out, digest)
+                put_rows(mut out, views)
+                put_rows(mut out, lent)
+                put_rows(mut out, quiet)
+            }
+            take out
+        },
+    )
+}
+
+fn fresh_row_prepared(
+    idx: RevIndex,
+    i: u64,
+    data: Bytes,
+    prep: Bytes,
+    mut prep_pos: u64,
+    held: u64,
+    mut pool: NamePool,
+    mut blob: Bytes,
+) -> ProofRow {
+    let mut ok = true
+    let key = rd_digest(prep, mut prep_pos, mut ok)
+    let flags = par_rd_u8(prep, mut prep_pos, mut ok)
+    let body_start = par_rd_u64(prep, mut prep_pos, mut ok)
+    let body_end = par_rd_u64(prep, mut prep_pos, mut ok)
+    let digest = rd_digest(prep, mut prep_pos, mut ok)
+    let views = rd_rows(prep, mut prep_pos, mut ok)
+    let lent = rd_rows(prep, mut prep_pos, mut ok)
+    let quiet = rd_rows(prep, mut prep_pos, mut ok)
+    if !ok {
+        fail("prepared proof decode")
+    }
+    let at = list.len(blob)
+    let constants = share_front(data, body_start, body_end, [], false, mut pool, mut blob)
+    ProofRow(
+        name: ir.dup(idx.fn_names[i]),
+        key: key,
+        asks: flags & 1 != 0,
+        min_durability: flags >> 3,
+        constants: take constants,
+        views: take views,
+        lent: take lent,
+        start: held + at,
+        len: list.len(blob) - at,
+        prefix: 0,
+        digest: digest,
+        quiet: take quiet,
+    )
 }
 
 // The row of body `i` as `inspect_recorded` left it in `data`, behind its number. Its proof goes to
@@ -1776,14 +1952,14 @@ fn fresh_row(
     let n = n - (pos - before)
     card_clear(mut nodes)
     walk_expr_nodes(m, mut nodes, m.functions[i].body)
-    let at = list.len(blob)
-    ir.extend(mut blob, ir.slice_list(data, pos, pos + n))
-    pos += n
+    let body_start = pos
+    let body_end = pos + n
+    pos = body_end
     let views = marked_views(m, c, nodes)
     let lent = lent_locals(c, int.widen(local_base[i]), locals)
-    let digest = said_digest(mut blob, at, key, views, lent)
-    ir.truncate(mut blob, at)
-    let constants = share_front(data, pos - n, pos, [], false, mut pool, mut blob)
+    let digest = said_digest_slice(data, body_start, body_end, key, views, lent)
+    let at = list.len(blob)
+    let constants = share_front(data, body_start, body_end, [], false, mut pool, mut blob)
     let mut quiet: List[u32] = []
     if !asks || flags & ir.narrow::[u32, u8](LOCAL_COLUMNS) != 0 {
         quiet = note_calls(
