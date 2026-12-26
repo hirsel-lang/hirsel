@@ -722,16 +722,9 @@ pub fn saved_units(r: Reads) -> Prior in r {
 scoped type Held {
     start: u32,
     base: Bases,
-    // Empty for a joined unit; `append_saved` works these out again when a parse may need them.
-    first: View[List[bool]],
     text: View[Bytes],
     tokens: View[List[lex.Token]],
-    // Expression rows, packed or as rows `from .. to` of a table.
-    exprs: View[Bytes],
-    table: Option[View[ExprTable]],
-    wire: Option[View[WireRows]],
-    from: u64,
-    to: u64,
+    exprs: HeldExprs,
     stmts: View[List[Stmt]],
     args: View[List[Arg]],
     generics: View[List[Generic]],
@@ -757,24 +750,21 @@ scoped type Held {
     aliases: View[List[Alias]],
 }
 
-fn unit_held(row: Option[ParsedUnit]) -> Option[Held] in row {
-    let Some(x) = view row else {
-        return None
-    }
-    Some(Held(
+scoped type HeldExprs =
+    HeldFlat(first: View[List[bool]], exprs: View[Bytes])
+    | HeldModule(table: View[ExprTable], from: u64, to: u64)
+    | HeldWire(View[WireRows])
+
+fn unit_held(x: ParsedUnit) -> Held in x {
+    Held(
         start: x.start,
         base: x.base,
-        first: view x.first,
         text: view x.text,
         tokens: view x.tokens,
-        exprs: view x.exprs,
-        table: None,
-        wire: match view x.wire {
-            Some(w) => Some(view w),
-            None => None,
+        exprs: match view x.exprs {
+            FlatExprs(first: first, exprs: exprs) => HeldFlat(first: view first, exprs: view exprs),
+            WireExprs(w) => HeldWire(view w),
         },
-        from: 0,
-        to: 0,
         stmts: view x.stmts,
         args: view x.args,
         generics: view x.generics,
@@ -798,7 +788,7 @@ fn unit_held(row: Option[ParsedUnit]) -> Option[Held] in row {
         records: view x.records,
         sums: view x.sums,
         aliases: view x.aliases,
-    ))
+    )
 }
 
 fn module_held(m: Module, reads: Reads, u: u64) -> Held in m {
@@ -808,14 +798,9 @@ fn module_held(m: Module, reads: Reads, u: u64) -> Held in m {
     Held(
         start: int.narrow(unit.start),
         base: a,
-        first: list.slice(m.staged, 0, 0),
         text: list.slice(m.source, unit.start, unit.start + unit.len),
         tokens: list.slice(m.tokens, int.widen(a.tokens), int.widen(b.tokens)),
-        exprs: list.slice(m.source, 0, 0),
-        table: Some(view m.exprs),
-        wire: None,
-        from: int.widen(a.exprs),
-        to: int.widen(b.exprs),
+        exprs: HeldModule(table: view m.exprs, from: int.widen(a.exprs), to: int.widen(b.exprs)),
         stmts: list.slice(m.stmts, int.widen(a.stmts), int.widen(b.stmts)),
         args: list.slice(m.args, int.widen(a.args), int.widen(b.args)),
         generics: list.slice(m.generics, int.widen(a.generics), int.widen(b.generics)),
@@ -859,7 +844,7 @@ fn unit_end(m: Module, reads: Reads, u: u64) -> Bases {
     if u + 1 < list.len(m.starts) {
         return m.starts[u + 1]
     }
-    let Some(end) = reads.end else {
+    let Joined(end: Some(end), ..) = view reads.mode else {
         fail("missing row ends")
     }
     return end
@@ -871,17 +856,17 @@ fn rows[T](table: List[T], from: u32, to: u32) -> View[List[T]] in table {
 
 fn held_units(prior: Prior) -> u64 {
     let Some(m) = prior.module else {
-        return list.len(prior.reads.units)
+        return saved_count(prior.reads)
     }
     list.len(m.starts)
 }
 
 fn held_rows(prior: Prior, u: u64) -> Option[Held] in prior {
     let Some(m) = prior.module else {
-        if u >= list.len(prior.reads.units) {
+        let Some(row) = saved_at(prior.reads, u) else {
             return None
         }
-        return unit_held(prior.reads.units[u])
+        return Some(unit_held(row))
     }
     if u >= list.len(m.starts) {
         return None
@@ -889,18 +874,22 @@ fn held_rows(prior: Prior, u: u64) -> Option[Held] in prior {
     Some(module_held(m, prior.reads, u))
 }
 
+fn same_unit(old: ParsedUnit, name: String, piece: Bytes, limit: u64, staged: bool) -> bool {
+    old.limit == limit && old.staged == staged && old.name == name && old.text == piece
+}
+
 fn unchanged(prior: Prior, u: u64, name: String, piece: Bytes, limit: u64, staged: bool) -> bool {
     let r = view prior.reads
     let Some(m) = prior.module else {
-        if u >= list.len(r.units) {
+        let Some(old) = saved_at(r, u) else {
             return false
         }
-        let Some(old) = view r.units[u] else {
-            return false
-        }
-        return old.limit == limit && old.staged == staged && old.name == name && old.text == piece
+        return same_unit(old, name, piece, limit, staged)
     }
-    if u >= list.len(m.starts) || r.limit != limit || u < list.len(r.changed) && r.changed[u] {
+    let Joined(limit: previous, changed: changed, ..) = view r.mode else {
+        return false
+    }
+    if u >= list.len(m.starts) || previous != limit || u < list.len(changed) && changed[u] {
         return false
     }
     let unit = view m.units[u]
@@ -922,8 +911,8 @@ fn append_tokens(mut toks: List[lex.Token], saved: Held, base: u32) {
 fn append_saved(mut toks: List[lex.Token], mut first: List[bool], saved: Held, base: u32) {
     append_tokens(mut toks, saved, base)
     let count = list.len(saved.tokens)
-    if list.len(saved.first) == count {
-        list.append(mut first, saved.first)
+    if let HeldFlat(first: saved_first, ..) = saved.exprs {
+        list.append(mut first, saved_first)
         return
     }
     // Only a parse reads these, and only a unit with no type argument ahead is parsed again.
@@ -978,35 +967,41 @@ fn copy_exprs(mut t: ExprTable, held: ExprTable, from: u64, to: u64) -> u64 {
 }
 
 fn replay_expr_rows(mut t: ExprTable, row: Held, d: Shift, start: u32, aligned: bool) {
-    if let Some(w) = row.wire {
-        replay_chunks(mut t, w, d, row.start, start, aligned)
-        return
-    }
-    if let Some(held) = row.table {
-        let kept = if aligned && start == row.start {
-            copy_exprs(mut t, held, row.from, row.to)
-        } else {
-            row.from
+    match row.exprs {
+        HeldWire(w) => replay_chunks(mut t, w, d, row.start, start, aligned),
+        HeldModule(table: held, from: from, to: to) => {
+            let kept = if aligned && start == row.start {
+                copy_exprs(mut t, held, from, to)
+            } else {
+                from
+            }
+            for i in kept .. to {
+                let at = expr_span_row(held, i)
+                let mut pos = expr_offset(held, i)
+                replay_expr(
+                    mut t,
+                    held.chunks[i >> EXPR_CHUNK_BITS],
+                    mut pos,
+                    d,
+                    lex.Span(start: at.start - row.start + start, len: at.len),
+                )
+            }
+        },
+        HeldFlat(exprs: exprs, ..) => {
+            let mut pos = 0u64
+            while pos < list.len(exprs) {
+                let at: u32 = list.word_le(exprs, pos)
+                let len: u32 = list.word_le(exprs, pos + 4)
+                pos += 8
+                replay_expr(
+                    mut t,
+                    exprs,
+                    mut pos,
+                    d,
+                    lex.Span(start: at - row.start + start, len: len),
+                )
+            }
         }
-        for i in kept .. row.to {
-            let at = expr_span_row(held, i)
-            let mut pos = expr_offset(held, i)
-            replay_expr(
-                mut t,
-                held.chunks[i >> EXPR_CHUNK_BITS],
-                mut pos,
-                d,
-                lex.Span(start: at.start - row.start + start, len: at.len),
-            )
-        }
-        return
-    }
-    let mut pos = 0u64
-    while pos < list.len(row.exprs) {
-        let at: u32 = list.word_le(row.exprs, pos)
-        let len: u32 = list.word_le(row.exprs, pos + 4)
-        pos += 8
-        replay_expr(mut t, row.exprs, mut pos, d, lex.Span(start: at - row.start + start, len: len))
     }
 }
 
@@ -1089,11 +1084,22 @@ pub fn sum_file(m: Module, i: u64) -> u32 {
 /// The next read parses unit `u` of the tree these reads made again: the tree no longer has its
 /// rows as written.
 pub fn note_changed(mut reads: Reads, u: u32) {
-    let at: u64 = int.widen(u)
-    while list.len(reads.changed) <= at {
-        list.push(mut reads.changed, false)
+    if let Joined(changed: mut changed, ..) = reads.mode {
+        mark_changed(mut changed, int.widen(u))
     }
-    reads.changed[at] = true
+}
+
+fn mark_changed(mut flags: List[bool], at: u64) {
+    while list.len(flags) <= at {
+        list.push(mut flags, false)
+    }
+    flags[at] = true
+}
+
+fn note_end(mut next: Reads, b: Bases) {
+    if let Joined(end: mut end, ..) = next.mode {
+        end = Some(b)
+    }
 }
 
 fn empty_paths() -> ModulePaths {
@@ -1125,12 +1131,13 @@ pub fn drop_projection(mut m: Module, mut next: Reads) {
             u < list.len(m.staged) && m.staged[u],
         )
     }
-    next.projecting = false
-    if is_resident(next) {
-        next.projected_from = None
+    note_end(mut next, b)
+    if let Projecting(Some((take source, _))) = replace(mut next.projection, Idle) {
+        if let ResidentSlot(_) = view source {
+            return
+        }
+        next.projection = Ready(take source)
     }
-    next.projected_at = None
-    next.end = Some(b)
 }
 
 pub fn note_derivation(mut next: Reads, supplied: bool, visits: u64, count: u64, size: u64) {
@@ -1191,7 +1198,7 @@ pub fn resume_units(
     ) = take prefix
     let at = list.len(toks)
     let p = Parser(
-        recover: next.recover,
+        recover: recovers(next),
         faults: take faults,
         document: false,
         details: list.new(),
@@ -1242,10 +1249,42 @@ pub fn resume_units(
         mut next,
     )?
     finish_resident(mut next, list.len(ends))
-    next.projection = None
-    next.projected_from = None
-    next.projected_at = None
+    next.projection = Idle
     Ok(take m)
+}
+
+fn is_projecting(next: Reads) -> bool {
+    if let Projecting(_) = view next.projection {
+        return true
+    }
+    false
+}
+
+fn projected_source(next: Reads, u: u64) -> Option[View[ProjectionSource]] in next {
+    match view next.projection {
+        Projecting(Some((source, at)))
+            | Reused(source: source, at: at) if at == u => Some(view source),
+        _ => None,
+    }
+}
+
+scoped type ReplayRows {
+    prior: Prior,
+    next: View[Reads],
+}
+
+fn resolve_projection(rows: ReplayRows, u: u64) -> Option[Held] in rows {
+    if let Some(source) = projected_source(rows.next, u) {
+        return match view source {
+            PriorSlot(slot) => held_rows(rows.prior, slot),
+            ResidentSlot(slot) => held_rows(saved_units(rows.next), slot),
+            OwnedProjection(row) => Some(unit_held(row)),
+        }
+    }
+    if is_resident(rows.next) {
+        return held_rows(saved_units(rows.next), u)
+    }
+    held_rows(rows.prior, u)
 }
 
 // A projection may move between the derive view and the final module. Only the exact
@@ -1259,39 +1298,40 @@ fn projection_hit(
     limit: u64,
     staged: bool,
 ) -> bool {
-    if next.projecting && is_resident(next) {
-        for slot in next.originals .. list.len(next.units) {
-            if unchanged(saved_units(next), slot, name, piece, limit, staged) {
-                next.projected_from = Some(slot)
-                next.projected_at = Some(u)
+    if is_projecting(next) {
+        let resident = is_resident(next)
+        let candidates = if resident {
+            saved_units(next)
+        } else {
+            prior
+        }
+        for slot in candidates.reads.originals .. held_units(candidates) {
+            if unchanged(candidates, slot, name, piece, limit, staged) {
+                let source = if resident {
+                    ResidentSlot(slot)
+                } else {
+                    PriorSlot(slot)
+                }
+                next.projection = Projecting(Some((take source, u)))
                 return true
             }
         }
         return false
     }
-    if next.projecting {
-        for slot in prior.reads.originals .. held_units(prior) {
-            if unchanged(prior, slot, name, piece, limit, staged) {
-                next.projected_from = Some(slot)
-                next.projected_at = Some(u)
-                return true
-            }
+    let Ready(source) = view next.projection else {
+        return false
+    }
+    let hit = match view source {
+        PriorSlot(slot) => unchanged(prior, slot, name, piece, limit, staged),
+        ResidentSlot(_) => false,
+        OwnedProjection(row) => same_unit(row, name, piece, limit, staged),
+    }
+    if hit {
+        if let Ready(take matched) = replace(mut next.projection, Idle) {
+            next.projection = Reused(source: take matched, at: u)
         }
     }
-    if let Some(slot) = next.projected_from {
-        if !unchanged(prior, slot, name, piece, limit, staged) {
-            return false
-        }
-    } else {
-        let Some(row) = view next.projection else {
-            return false
-        }
-        if row.name != name || row.limit != limit || row.staged != staged || row.text != piece {
-            return false
-        }
-    }
-    next.projected_at = Some(u)
-    true
+    hit
 }
 
 /// Room for `more` rows and no others. A reserve would double the list, and the token table
@@ -1333,53 +1373,27 @@ fn append_scanned_units(
     for u in prepared .. list.len(ends) {
         let piece = list.slice(source, begin, ends[u])
         let staged = u < list.len(signatures) && signatures[u]
-        let hit = if resident {
-            !next.projecting
-                && unchanged(saved_units(next), u, names[u], piece, max_bytes, staged)
-                && (
-                    !staged
-                        || if let Some(old) = view next.units[u] {
-                            old.core == (owners[u].package == 0)
-                        } else {
-                            false
-                        }
-                )
-        } else {
-            !next.projecting && unchanged(prior, u, names[u], piece, max_bytes, staged)
-        }
-        if !hit
-            && u >= originals
-            && projection_hit(prior, mut next, u, names[u], piece, max_bytes, staged) {
-            let Some(saved) = (
-                if let Some(slot) = next.projected_from {
-                    if resident {
-                        held_rows(saved_units(next), slot)
-                    } else {
-                        held_rows(prior, slot)
-                    }
-                } else {
-                    unit_held(next.projection)
-                }
-            ) else {
-                fail("missing projection")
+        let hit = if is_projecting(next) {
+            false
+        } else if resident {
+            if let Some(old) = saved_at(next, u) {
+                same_unit(old, names[u], piece, max_bytes, staged)
+                    && (!staged || old.core == (owners[u].package == 0))
+            } else {
+                false
             }
-            rows += list.len(saved.tokens)
-            need_first = true
-            list.push(mut hits, false)
-            begin = ends[u]
-            continue
+        } else {
+            unchanged(prior, u, names[u], piece, max_bytes, staged)
         }
+        let projected = !hit
+            && u >= originals
+            && projection_hit(prior, mut next, u, names[u], piece, max_bytes, staged)
         list.push(mut hits, hit)
-        if hit {
-            if let Some(saved) = (
-                if resident {
-                    held_rows(saved_units(next), u)
-                } else {
-                    held_rows(prior, u)
-                }
-            ) {
+        if hit || projected {
+            let rows_from = ReplayRows(prior: prior, next: view next)
+            if let Some(saved) = resolve_projection(rows_from, u) {
                 rows += list.len(saved.tokens)
-                need_first = need_first || saved.base.type_args == 0
+                need_first = need_first || projected || saved.base.type_args == 0
             }
         } else {
             need_first = true
@@ -1402,29 +1416,9 @@ fn append_scanned_units(
         let stop = ends[u]
         let base: u32 = int.narrow(begin)
         let piece = list.slice(source, begin, stop)
-        if next.projected_at == Some(u) {
-            let Some(saved) = (
-                if let Some(slot) = next.projected_from {
-                    if resident {
-                        held_rows(saved_units(next), slot)
-                    } else {
-                        held_rows(prior, slot)
-                    }
-                } else {
-                    unit_held(next.projection)
-                }
-            ) else {
-                fail("missing projection")
-            }
-            append_saved(mut toks, mut first, saved, base)
-        } else if u >= prepared && hits[u] {
-            let Some(saved) = (
-                if resident {
-                    held_rows(saved_units(next), u)
-                } else {
-                    held_rows(prior, u)
-                }
-            ) else {
+        if u >= prepared && (hits[u] || option.is_some(projected_source(next, u))) {
+            let rows_from = ReplayRows(prior: prior, next: view next)
+            let Some(saved) = resolve_projection(rows_from, u) else {
                 fail("missing parse")
             }
             if need_first {
@@ -1473,7 +1467,7 @@ fn append_scanned_units(
 }
 
 fn save_tail(
-    mut next: Reads,
+    mut rows: ResidentRows,
     u: u64,
     unit: Unit,
     staged: bool,
@@ -1491,10 +1485,10 @@ fn save_tail(
         chunks: save_chunks(p.exprs, int.widen(before.exprs)),
         facts: UnitFacts(tuple: 0, arrays: [], repeats: [], vectors: [], names: []),
     )
-    while list.len(next.units) <= u {
-        list.push(mut next.units, None)
+    while list.len(rows.units) <= u {
+        list.push(mut rows.units, None)
     }
-    next.units[
+    rows.units[
         u
     ] = Some(save_rows(
         unit,
@@ -1506,7 +1500,7 @@ fn save_tail(
         clones,
         constants,
         items,
-        Some(take wire),
+        WireExprs(take wire),
     ))
 }
 
@@ -1532,24 +1526,11 @@ fn append_parsed_units(
         let unit = index_unit(mut paths, int.narrow(u), units[u], staged)
         let before = bases(p, functions, clones, constants, items)
         list.push(mut starts, before)
-        let projected = next.projected_at == Some(u)
-        let temporary = next.projecting && u >= originals
+        let projected = option.is_some(projected_source(next, u))
+        let temporary = is_projecting(next) && u >= originals
         if projected || hits[u] {
-            let Some(saved) = (
-                if !projected && is_resident(next) {
-                    held_rows(saved_units(next), u)
-                } else if !projected {
-                    held_rows(prior, u)
-                } else if let Some(slot) = next.projected_from {
-                    if is_resident(next) {
-                        held_rows(saved_units(next), slot)
-                    } else {
-                        held_rows(prior, slot)
-                    }
-                } else {
-                    unit_held(next.projection)
-                }
-            ) else {
+            let rows_from = ReplayRows(prior: prior, next: view next)
+            let Some(saved) = resolve_projection(rows_from, u) else {
                 fail("missing parse")
             }
             // A bound uses the literal empty range (0, 0), indistinguishable from
@@ -1566,24 +1547,29 @@ fn append_parsed_units(
                     mut constants,
                     mut items,
                 )
-                if is_resident(next) && !temporary && (projected || before != saved.base) {
-                    save_tail(
-                        mut next,
-                        u,
-                        units[u],
-                        staged,
-                        max_bytes,
-                        before,
-                        unit,
-                        p,
-                        functions,
-                        clones,
-                        constants,
-                        items,
-                    )
-                }
+                let shifted = before != saved.base
                 next.work.replayed += 1
-                if next.keep && !temporary {
+                if temporary {
+                    continue
+                }
+                if let Resident(mut rows) = next.mode {
+                    if projected || shifted {
+                        save_tail(
+                            mut rows,
+                            u,
+                            units[u],
+                            staged,
+                            max_bytes,
+                            before,
+                            unit,
+                            p,
+                            functions,
+                            clones,
+                            constants,
+                            items,
+                        )
+                    }
+                } else if let Keep(mut kept) = next.mode {
                     if projected {
                         let row = save_unit(
                             units[u],
@@ -1596,13 +1582,12 @@ fn append_parsed_units(
                             constants,
                             items,
                         )
-                        list.push(mut next.units, Some(take row))
+                        list.push(mut kept, Some(take row))
                     } else {
-                        list.push(mut next.units, None)
+                        list.push(mut kept, None)
                         next.reused += 1
                     }
-                }
-                if next.joined && !temporary && !projected {
+                } else if let Joined(..) = view next.mode && !projected {
                     next.reused += 1
                 }
                 continue
@@ -1665,12 +1650,25 @@ fn append_parsed_units(
             )?
         }
         p.at += 1
-        if is_resident(next) && !temporary {
+        if temporary {
+            let row = save_unit(
+                units[u],
+                staged,
+                max_bytes,
+                before,
+                p,
+                functions,
+                clones,
+                constants,
+                items,
+            )
+            next.projection = Projecting(Some((OwnedProjection(take row), u)))
+        } else if let Resident(mut rows) = next.mode {
             if next.work.derived_units == 0 {
-                next.derivation = None
+                rows.derivation = None
             }
             save_tail(
-                mut next,
+                mut rows,
                 u,
                 units[u],
                 staged,
@@ -1683,7 +1681,7 @@ fn append_parsed_units(
                 constants,
                 items,
             )
-        } else if next.keep || temporary {
+        } else if let Keep(mut kept) = next.mode {
             let row = save_unit(
                 units[u],
                 staged,
@@ -1695,14 +1693,12 @@ fn append_parsed_units(
                 constants,
                 items,
             )
-            if temporary {
-                next.projection = Some(take row)
-            } else {
-                list.push(mut next.units, Some(take row))
-            }
+            list.push(mut kept, Some(take row))
         }
     }
-    next.end = Some(bases(p, functions, clones, constants, items))
+    if let Joined(..) = view next.mode {
+        note_end(mut next, bases(p, functions, clones, constants, items))
+    }
     Ok(())
 }
 

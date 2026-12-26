@@ -1632,8 +1632,6 @@ fn decode_unit_into(
     ok
 }
 
-// A resident read keeps these slices in its ParsedUnit instead of keeping worker pages.
-// The offsets in each slice still refer to the chunk it came from.
 type Derivation {
     complete: bool,
     packages: List[Package],
@@ -1722,8 +1720,8 @@ pub fn remember_derivation(
     tuples: u64,
     inline: String,
 ) {
-    if is_resident(r) {
-        r
+    if let Resident(mut rows) = r.mode {
+        rows
             .derivation = Some(Derivation(
             complete: false,
             packages: clone(packages),
@@ -1744,7 +1742,10 @@ pub fn same_derivation(
     outputs: List[String],
     flags: List[bool],
 ) -> bool {
-    let Some(d) = view r.derivation else {
+    let Resident(rows) = view r.mode else {
+        return false
+    }
+    let Some(d) = view rows.derivation else {
         return false
     }
     d.first == list.len(owners)
@@ -1752,7 +1753,7 @@ pub fn same_derivation(
         && d.outputs == outputs
         && d.packages == packages
         && list.slice(d.owners, 0, d.first) == owners
-        && list.len(d.owners) <= list.len(r.units)
+        && list.len(d.owners) <= list.len(rows.units)
 }
 
 pub fn replay_derivation(
@@ -1764,11 +1765,11 @@ pub fn replay_derivation(
     mut tuples: u64,
     mut inline: String,
 ) {
-    let Some(d) = view r.derivation else {
+    let Resident(ResidentRows(derivation: Some(d), units: units, ..)) = view r.mode else {
         fail("missing derivation")
     }
     for i in d.first .. list.len(d.owners) {
-        let Some(row) = view r.units[i] else {
+        let Some(row) = view units[i] else {
             fail("missing derived unit")
         }
         list.append(mut all, row.text)
@@ -1781,9 +1782,9 @@ pub fn replay_derivation(
 }
 
 pub fn finish_resident(mut r: Reads, count: u64) {
-    if is_resident(r) {
-        list.truncate(mut r.units, count)
-        if let Some(mut d) = r.derivation {
+    if let Resident(mut rows) = r.mode {
+        list.truncate(mut rows.units, count)
+        if let Some(mut d) = rows.derivation {
             d.complete = r.work.projected || r.work.supplied
         }
     }
@@ -1791,8 +1792,8 @@ pub fn finish_resident(mut r: Reads, count: u64) {
 
 pub fn source_buffer(r: Reads, text: Bytes) -> Bytes {
     let mut extra = 0u64
-    for i in r.originals .. list.len(r.units) {
-        if let Some(row) = view r.units[i] {
+    for i in r.originals .. saved_count(r) {
+        if let Some(row) = saved_at(r, i) {
             extra += list.len(row.text)
         }
     }
@@ -1804,6 +1805,7 @@ pub fn source_buffer(r: Reads, text: Bytes) -> Bytes {
     take out
 }
 
+// The offsets in each resident slice still refer to the chunk it came from.
 type WireRows {
     unit: u32,
     chunks: List[(Bytes, Bytes)],
@@ -1811,13 +1813,14 @@ type WireRows {
 }
 
 pub fn resident_reads() -> Reads {
-    let mut r = reads(false)
-    r.resident = Some([])
-    take r
+    new_reads(Resident(ResidentRows(uses: [], units: [], derive_dirty: [], derivation: None)))
 }
 
 pub fn is_resident(r: Reads) -> bool {
-    option.is_some(view r.resident)
+    if let Resident(_) = view r.mode {
+        return true
+    }
+    false
 }
 
 pub fn reuse_parallel(
@@ -1830,41 +1833,73 @@ pub fn reuse_parallel(
     body: bool,
     changed_before: bool,
 ) -> Option[(u64, u64)] {
-    let Some(uses) = view r.resident else {
-        return None
-    }
-    if u < list.len(uses) && uses[u].0 == body {
-        if unchanged(saved_units(r), u, name, piece, limit, staged) {
-            let Some(old) = view r.units[u] else {
-                fail("missing parse")
+    if let Resident(mut rows) = r.mode {
+        if u < list.len(rows.uses) && rows.uses[u].0 == body {
+            if let Some(
+                Some(old),
+            ) = list.get(
+                rows.units,
+                u,
+            ) && same_unit(old, name, piece, limit, staged)
+                && (!changed_before || old.base.type_args != 0) {
+                return Some((rows.uses[u].1, rows.uses[u].2))
             }
-            if !changed_before || old.base.type_args != 0 {
-                return Some((uses[u].1, uses[u].2))
-            }
-        }
-    } else {
-        r.derivation = None
-    }
-    if u < list.len(r.units) {
-        if option.is_some(view r.derivation) {
-            while list.len(r.changed) <= u {
-                list.push(mut r.changed, false)
-            }
-            r.changed[u] = true
         } else {
-            r.units[u] = None
+            rows.derivation = None
+        }
+        if u < list.len(rows.units) {
+            if option.is_some(view rows.derivation) {
+                mark_changed(mut rows.derive_dirty, u)
+            } else {
+                rows.units[u] = None
+            }
         }
     }
     None
 }
 
 pub fn record_parallel(mut r: Reads, u: u64, body: bool, bits: u64, named: u64) {
-    if let Some(mut rows) = r.resident {
-        while list.len(rows) <= u {
-            list.push(mut rows, (false, 0u64, 0u64))
+    if let Resident(mut rows) = r.mode {
+        while list.len(rows.uses) <= u {
+            list.push(mut rows.uses, (false, 0u64, 0u64))
         }
-        rows[u] = (body, bits, named)
+        rows.uses[u] = (body, bits, named)
     }
+}
+
+fn begin_parallel(mut next: Reads, count: u64, projecting: bool) -> List[bool] {
+    let previous = next.originals
+    start_read(mut next, count, projecting)
+    if let Resident(mut rows) = next.mode {
+        list.truncate(mut rows.uses, count)
+        if previous != count {
+            list.truncate(mut rows.units, order.min(previous, count))
+            rows.derivation = None
+        } else if let Some(mut d) = rows.derivation && d.complete {
+            d.complete = false
+        } else {
+            rows.derivation = None
+        }
+        while list.len(rows.units) < count {
+            list.push(mut rows.units, None)
+        }
+        return replace(mut rows.derive_dirty, [])
+    }
+    next.mode = Ephemeral
+    []
+}
+
+fn worker_rows(r: Reads, u: u64, dirty: List[bool]) -> Option[(Held, View[WireRows])] in r {
+    if u < list.len(dirty) && dirty[u] {
+        return None
+    }
+    let Some(row) = saved_at(r, u) else {
+        return None
+    }
+    let WireExprs(w) = view row.exprs else {
+        return None
+    }
+    Some((unit_held(row), view w))
 }
 
 fn save_chunks(t: ExprTable, from: u64) -> List[(Bytes, Bytes)] {
@@ -1984,28 +2019,7 @@ pub fn assemble_prefix(
     mut next: Reads,
 ) -> Result[Module, Fault] {
     fits(ends)?
-    let saved = replace(mut next.units, [])
-    let uses = replace(mut next.resident, None)
-    let changed = replace(mut next.changed, [])
-    let previous = next.originals
-    let derivation = replace(mut next.derivation, None)
-    next = reads(false)
-    next.originals = pre_count
-    next.resident = take uses
-    if let Some(mut rows) = next.resident {
-        list.truncate(mut rows, pre_count)
-        next.units = take saved
-        if previous != pre_count {
-            list.truncate(mut next.units, order.min(previous, pre_count))
-        } else if let Some(mut d) = take derivation && d.complete {
-            d.complete = false
-            next.derivation = Some(take d)
-        }
-        while list.len(next.units) < pre_count {
-            list.push(mut next.units, None)
-        }
-    }
-    next.projecting = projecting
+    let dirty = begin_parallel(mut next, pre_count, projecting)
     let total_units = list.len(ends)
     let mut units: List[Unit] = list.with_capacity(total_units)
     let mut begin = 0u64
@@ -2044,8 +2058,8 @@ pub fn assemble_prefix(
     let mut n_su = 0u64;
     let mut n_al = 0u64
     let mut ok = true
-    for u in 0u64 .. order.max(pre_count, list.len(next.units)) {
-        if let Some(Some(row)) = list.get(next.units, u) && !(u < list.len(changed) && changed[u]) {
+    for u in 0u64 .. order.max(pre_count, saved_count(next)) {
+        if let Some((row, _)) = worker_rows(next, u, dirty) {
             n_tok += list.len(row.tokens)
             n_st += list.len(row.stmts)
             n_ar += list.len(row.args)
@@ -2101,7 +2115,7 @@ pub fn assemble_prefix(
     } else {
         list.len(source) - ends[pre_count - 1]
     }
-    let extra = if list.len(next.units) > pre_count {
+    let extra = if saved_count(next) > pre_count {
         0u64
     } else {
         order.min(n_tok / 6, 262144u64)
@@ -2154,12 +2168,7 @@ pub fn assemble_prefix(
         let unit = index_unit(mut paths, int.narrow(u), units[u], staged)
         let now = bases(p, functions, clones, constants, items)
         list.push(mut starts, now)
-        if let Some(
-            row,
-        ) = held_rows(saved_units(next), u) && !(u < list.len(changed) && changed[u]) {
-            let Some(w) = row.wire else {
-                fail("missing worker rows")
-            }
+        if let Some((row, w)) = worker_rows(next, u, dirty) {
             let start: u32 = int.narrow(units[u].start)
             list.append(mut p.toks, row.tokens)
             if start != row.start {
@@ -2179,8 +2188,9 @@ pub fn assemble_prefix(
                 mut items,
             )
             list.push(mut facts, replay_facts(w.facts, row.base, now))
+            let aligned = now == row.base && unit == w.unit
             next.reused += 1
-            if now == row.base && unit == w.unit {
+            if aligned {
                 continue
             }
         } else {
@@ -2199,18 +2209,21 @@ pub fn assemble_prefix(
             if !ok_u {
                 fail("corrupt parallel parse buffer")
             }
-            if option.is_some(view next.derivation)
-                && !same_derive_input(next.units[u], units[u], staged, max_bytes, now, p) {
-                next.derivation = None
+            if let Resident(
+                mut rows,
+            ) = next
+                .mode && option.is_some(view rows.derivation)
+                && !same_derive_input(rows.units[u], units[u], staged, max_bytes, now, p) {
+                rows.derivation = None
             }
         }
-        if is_resident(next) {
+        if let Resident(mut rows) = next.mode {
             let wire = WireRows(
                 unit: unit,
                 chunks: save_chunks(p.exprs, int.widen(now.exprs)),
                 facts: clone(facts[u]),
             )
-            next.units[
+            rows.units[
                 u
             ] = Some(save_rows(
                 units[u],
@@ -2222,7 +2235,7 @@ pub fn assemble_prefix(
                 clones,
                 constants,
                 items,
-                Some(take wire),
+                WireExprs(take wire),
             ))
         }
     }
@@ -2342,29 +2355,19 @@ pub fn add_fault(mut s: Scan, piece: Bytes, start: u64, r: lex.Refusal) {
 /// The comment-free tokens the prior read saved for `name` when it read exactly `piece`, at
 /// offsets within the unit. Slot `hint` is tried first, then every other slot.
 pub fn saved_tokens(r: Reads, hint: u64, name: String, piece: Bytes) -> Option[List[lex.Token]] {
-    let n = list.len(r.units)
-    if hint < n && saved_as(r, hint, name, piece) {
-        return Some(local_tokens(r, hint))
+    let n = saved_count(r)
+    if let Some(row) = saved_at(r, hint) && row.name == name && row.text == piece {
+        return Some(local_tokens(row))
     }
     for u in 0u64 .. n {
-        if u != hint && saved_as(r, u, name, piece) {
-            return Some(local_tokens(r, u))
+        if let Some(row) = saved_at(r, u) && u != hint && row.name == name && row.text == piece {
+            return Some(local_tokens(row))
         }
     }
     None
 }
 
-fn saved_as(r: Reads, u: u64, name: String, piece: Bytes) -> bool {
-    let Some(saved) = view r.units[u] else {
-        return false
-    }
-    saved.name == name && saved.text == piece
-}
-
-fn local_tokens(r: Reads, u: u64) -> List[lex.Token] {
-    let Some(saved) = view r.units[u] else {
-        fail("missing parse")
-    }
+fn local_tokens(saved: ParsedUnit) -> List[lex.Token] {
     let mut toks: List[lex.Token] = list.with_capacity(list.len(saved.tokens))
     for t in saved.tokens {
         list.push(mut toks, lex.moved(t, saved.start, 0))

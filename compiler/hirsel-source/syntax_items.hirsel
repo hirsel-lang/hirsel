@@ -1043,16 +1043,14 @@ fn parse_units(
     mode: Option[DocumentMode],
     take scan: Option[Scan],
 ) -> Result[Parsed, Fault] {
-    let expression = next.expression
-    let core_bodies = next.core_bodies
-    let recover = next.recover
-    let joined = next.joined
-    next = reads(next.keep)
-    next.joined = joined
-    next.limit = max_bytes
-    next.recover = recover
-    next.core_bodies = core_bodies
-    next.expression = expression
+    let recover = recovers(next)
+    next.mode = match view next.mode {
+        Keep(_) => Keep([]),
+        Joined(..) => joined_mode(max_bytes),
+        Diagnostic => Diagnostic,
+        Ephemeral | Resident(_) => Ephemeral,
+    }
+    start_read(mut next, list.len(ends), false)
     // Units a shared scan already decided and lexed lead the token table; the rest are
     // decided here. Count their rows first and reserve them once, so the token table
     // never grows by copying itself. A unit that fails to lex is refused by the second pass.
@@ -1075,7 +1073,9 @@ fn parse_units(
         toks = take t
         first = take f
         originals = list.len(hits)
-        next.projecting = projecting
+        if projecting {
+            next.projection = Projecting(None)
+        }
         next.work.scanned = n
         next.work.scanned_bytes = b
         if !recover && !list.is_empty(unread) {
@@ -1145,7 +1145,7 @@ fn parse_units(
         n_al += list.len(s.aliases)
     }
     let mut p = Parser(
-        recover: next.recover,
+        recover: recover,
         faults: take faults,
         document: mode != None,
         details: list.new(),
@@ -1681,27 +1681,35 @@ fn type_with(mut p: Parser, module: Option[u32], last: u32, items: List[TypeId])
 
 pub opaque type Reads {
     expression: Option[u64],
-    recover: bool,
     core_bodies: bool,
-    keep: bool,
-    // The rows of this read are reused from the module it made, so no unit is saved apart.
-    joined: bool,
-    // The source limit of a joined read, the rows its last unit ends at, and the units
-    // whose rows a check has changed since.
-    limit: u64,
-    end: Option[Bases],
-    changed: List[bool],
-    units: List[Option[ParsedUnit]],
-    resident: Option[List[(bool, u64, u64)]],
-    derivation: Option[Derivation],
+    mode: ReadMode,
+    projection: ProjectionState,
     reused: u64,
     work: ReadWork,
-    originals: u64,
-    projecting: bool,
-    projection: Option[ParsedUnit],
-    projected_from: Option[u64],
-    projected_at: Option[u64]
+    originals: u64
 }
+
+type ReadMode =
+    Ephemeral
+    | Diagnostic
+    | Keep(List[Option[ParsedUnit]])
+    | Joined(limit: u64, end: Option[Bases], changed: List[bool])
+    | Resident(ResidentRows)
+
+type ResidentRows {
+    uses: List[(bool, u64, u64)],
+    units: List[Option[ParsedUnit]],
+    derive_dirty: List[bool],
+    derivation: Option[Derivation],
+}
+
+type ProjectionSource = PriorSlot(u64) | ResidentSlot(u64) | OwnedProjection(ParsedUnit)
+
+type ProjectionState =
+    Idle
+    | Projecting(Option[(ProjectionSource, u64)])
+    | Ready(ProjectionSource)
+    | Reused(source: ProjectionSource, at: u64)
 
 /// The work of one read. Original units come from the request; tail units are the
 /// libraries generated after them. A replayed unit reuses its saved rows.
@@ -1723,61 +1731,78 @@ pub type ReadWork: plain + key {
     derived_bytes: u64
 }
 
-pub fn reads(keep: bool) -> Reads {
+fn fresh_work() -> ReadWork {
+    ReadWork(
+        scanned: 0,
+        scanned_bytes: 0,
+        parsed: 0,
+        replayed: 0,
+        tail_scanned: 0,
+        tail_parsed: 0,
+        parsed_bytes: 0,
+        tail_bytes: 0,
+        projection_scanned: 0,
+        projection_parsed: 0,
+        supplied: false,
+        projected: false,
+        visits: 0,
+        derived_units: 0,
+        derived_bytes: 0,
+    )
+}
+
+fn new_reads(take mode: ReadMode) -> Reads {
     Reads(
-        recover: false,
-        core_bodies: false,
         expression: None,
-        keep: keep,
-        joined: false,
-        limit: 0,
-        end: None,
-        changed: list.new(),
-        units: list.new(),
-        resident: None,
-        derivation: None,
+        core_bodies: false,
+        mode: take mode,
+        projection: Idle,
         reused: 0,
+        work: fresh_work(),
         originals: 0,
-        projecting: false,
-        projection: None,
-        projected_from: None,
-        projected_at: None,
-        work: ReadWork(
-            scanned: 0,
-            scanned_bytes: 0,
-            parsed: 0,
-            replayed: 0,
-            tail_scanned: 0,
-            tail_parsed: 0,
-            parsed_bytes: 0,
-            tail_bytes: 0,
-            projection_scanned: 0,
-            projection_parsed: 0,
-            supplied: false,
-            projected: false,
-            visits: 0,
-            derived_units: 0,
-            derived_bytes: 0,
-        ),
+    )
+}
+
+fn start_read(mut r: Reads, originals: u64, projecting: bool) {
+    r.originals = originals
+    r.work = fresh_work()
+    r.reused = 0
+    r.projection = if projecting {
+        Projecting(None)
+    } else {
+        Idle
+    }
+}
+
+pub fn reads(keep: bool) -> Reads {
+    new_reads(
+        if keep {
+            Keep([])
+        } else {
+            Ephemeral
+        },
     )
 }
 
 /// Read through refused statements, items and units for diagnostics. Never retain these units.
 pub fn diagnostic_reads() -> Reads {
-    let mut r = reads(false)
-    r.recover = true
-    take r
+    new_reads(Diagnostic)
 }
 
 pub fn recovers(r: Reads) -> bool {
-    r.recover
+    if let Diagnostic = view r.mode {
+        return true
+    }
+    false
+}
+
+fn joined_mode(limit: u64) -> ReadMode {
+    Joined(limit: limit, end: None, changed: [])
 }
 
 /// Reads whose rows the next read reuses from the module itself.
 pub fn joined_reads() -> Reads {
-    let mut r = reads(false)
-    r.joined = true
-    take r
+    new_reads(joined_mode(0))
 }
 
 pub fn read_expression(mut r: Reads, unit: u64) {
@@ -1789,9 +1814,6 @@ pub fn has_expression(r: Reads) -> bool {
 }
 
 pub fn read_core_bodies(mut r: Reads) {
-    if !r.joined && option.is_none(view r.resident) {
-        r = reads(true)
-    }
     r.core_bodies = true
 }
 
@@ -1808,13 +1830,42 @@ pub fn read_work(r: Reads) -> ReadWork {
     r.work
 }
 
+fn saved_count(r: Reads) -> u64 {
+    match view r.mode {
+        Keep(units) => list.len(units),
+        Resident(rows) => list.len(rows.units),
+        _ => 0,
+    }
+}
+
+fn saved_at(r: Reads, u: u64) -> Option[View[ParsedUnit]] in r {
+    let units = match view r.mode {
+        Keep(saved) => view saved,
+        Resident(rows) => view rows.units,
+        _ => return None,
+    }
+    let Some(Some(row)) = list.get(units, u) else {
+        return None
+    }
+    Some(view row)
+}
+
+fn move_reused(mut old: List[Option[ParsedUnit]], mut units: List[Option[ParsedUnit]]) {
+    for i in 0u64 .. list.len(units) {
+        if let None = view units[i] {
+            units[i] = list.set(mut old, i, None)
+        }
+    }
+}
+
 // Move the surviving rows only after the whole request has succeeded.
 pub fn commit_reads(mut prior: Reads, take next: Reads) {
     let mut rows = take next
-    for i in 0u64 .. list.len(rows.units) {
-        if let None = view rows.units[i] {
-            let saved = list.set(mut prior.units, i, None)
-            rows.units[i] = take saved
+    if let Keep(mut units) = rows.mode {
+        if let Keep(mut old) = prior.mode {
+            move_reused(mut old, mut units)
+        } else if let Resident(mut old) = prior.mode {
+            move_reused(mut old.units, mut units)
         }
     }
     prior = take rows
@@ -1856,10 +1907,8 @@ type ParsedUnit {
     limit: u64,
     staged: bool,
     base: Bases,
-    first: List[bool],
     tokens: List[lex.Token],
-    exprs: Bytes,
-    wire: Option[WireRows],
+    exprs: SavedExprs,
     stmts: List[Stmt],
     args: List[Arg],
     generics: List[Generic],
@@ -1884,6 +1933,8 @@ type ParsedUnit {
     sums: List[Sum],
     aliases: List[Alias]
 }
+
+type SavedExprs = FlatExprs(first: List[bool], exprs: Bytes) | WireExprs(WireRows)
 
 fn bases(
     p: Parser,
@@ -1932,7 +1983,13 @@ fn save_unit(
     constants: List[Constant],
     items: Items,
 ) -> ParsedUnit {
-    save_rows(unit, staged, limit, base, p, functions, clones, constants, items, None)
+    let mut packed: Bytes = list.new()
+    append_expr_rows(mut packed, p.exprs, int.widen(base.exprs))
+    let exprs = FlatExprs(
+        first: clone(list.slice(p.first, int.widen(base.tokens), p.at)),
+        exprs: take packed,
+    )
+    save_rows(unit, staged, limit, base, p, functions, clones, constants, items, take exprs)
 }
 
 fn save_rows(
@@ -1945,14 +2002,8 @@ fn save_rows(
     clones: List[Function],
     constants: List[Constant],
     items: Items,
-    take wire: Option[WireRows],
+    take exprs: SavedExprs,
 ) -> ParsedUnit {
-    let mut exprs: Bytes = list.new()
-    let mut first: List[bool] = []
-    if option.is_none(view wire) {
-        append_expr_rows(mut exprs, p.exprs, int.widen(base.exprs))
-        first = clone(list.slice(p.first, int.widen(base.tokens), p.at))
-    }
     ParsedUnit(
         core: unit.package == 0,
         name: clone(unit.name),
@@ -1961,10 +2012,8 @@ fn save_rows(
         limit: limit,
         staged: staged,
         base: base,
-        first: take first,
         tokens: clone(list.slice(p.toks, int.widen(base.tokens), p.at)),
         exprs: take exprs,
-        wire: take wire,
         stmts: clone(list.slice(p.stmts, int.widen(base.stmts), list.len(p.stmts))),
         args: clone(list.slice(p.args, int.widen(base.args), list.len(p.args))),
         generics: clone(list.slice(p.generics, int.widen(base.generics), list.len(p.generics))),
@@ -2468,7 +2517,7 @@ fn replay(
         list.append(mut p.pat_fields, row.pat_fields)
         list.append(mut p.arms, row.arms)
         list.append(mut p.outlives, row.outlives)
-        if let Some(w) = row.wire && w.unit == unit {
+        if let HeldWire(w) = row.exprs && w.unit == unit {
             list.append(mut functions, row.functions)
             list.append(mut clones, row.clones)
             list.append(mut constants, row.constants)
