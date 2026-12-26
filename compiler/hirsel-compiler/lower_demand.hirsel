@@ -476,3 +476,211 @@ fn left_out(same: List[(u32, u64)], read: u64, n: u64) -> List[(u32, u64)] {
 fn few_read(read: u64, n: u64) -> bool {
     n < WIDE && int.count_ones(read) <= 2
 }
+
+// Columns indexed by the same function numbers as Probes.bodies. The probe
+// pages already own the call edges and the individual contributions to read.
+pkg type SettledPlan: codec {
+    headers: List[u64],
+    widths: List[u64],
+    views: List[bool],
+    single: List[bool],
+    recursive: List[bool],
+    read: List[u64],
+    known: List[List[(u32, u64)]],
+    loans: List[List[(u64, u64)]],
+    function_ids: Map[u32, Inline[u32, 8]],
+    table_ids: Map[u32, Inline[u32, 8]],
+    answers: Map[u32, u32],
+    shapes: Map[u32, u64],
+    helpers: List[(u8, u32)],
+}
+
+pkg fn settle_plan(m: source.syntax.Module, c: check.Checked, mut p: Program) -> SettledPlan {
+    let mut widths: List[u64] = list.with_capacity(list.len(p.header_counts))
+    for i in 0u64 .. list.len(p.header_counts) {
+        ir.push(
+            mut widths,
+            if p.view_ptrs[i] {
+                0u64
+            } else {
+                result_width(m, c, i)
+            },
+        )
+    }
+    SettledPlan(
+        headers: replace(mut p.header_counts, []),
+        widths: take widths,
+        views: replace(mut p.view_ptrs, []),
+        single: replace(mut p.single, []),
+        recursive: replace(mut p.recursive, []),
+        read: replace(mut p.read, []),
+        known: replace(mut p.known, []),
+        loans: replace(mut p.inline_loans, []),
+        function_ids: replace(mut p.function_ids, map.new()),
+        table_ids: replace(mut p.table_ids, map.new()),
+        answers: replace(mut p.bounds.answers, map.new()),
+        shapes: replace(mut p.bounds.shapes, map.new()),
+        helpers: replace(mut p.helpers, []),
+    )
+}
+
+fn same_read_row(m: source.syntax.Module, c: check.Checked, rows: BodyReads, i: u64) -> bool {
+    if i >= list.len(rows.ends) {
+        return false
+    }
+    let from: u64 = if i == 0 {
+        0
+    } else {
+        int.widen(rows.ends[i - 1])
+    }
+    let end: u64 = int.widen(rows.ends[i])
+    if from == end {
+        return true
+    }
+    if end > list.len(rows.reads) || from > end {
+        return false
+    }
+    let nf = list.len(m.functions)
+    let mut r = Reads(read: [], holders: [], inside: [], named: [], seen: [])
+    ir.fill(mut r.read, nf, EVERY)
+    ir.fill(mut r.seen, nf, false)
+    ir.fill(mut r.holders, list.len(c.local_ty), check.NONE)
+    ir.fill(mut r.inside, list.len(c.kind), false)
+    for k in from .. end {
+        let f: u64 = int.widen(rows.reads[k].0)
+        if f >= nf {
+            return false
+        }
+        r.read[f] = unread_result(m, c, f)
+    }
+    let mut current = no_body_reads()
+    read_nodes(m, c, mut r, check.written_nodes(m, m.functions[i].body))
+    close_reads(m, c, mut r, mut current)
+    current.reads == ir.slice_list(rows.reads, from, end)
+}
+
+pkg fn resume_plan(
+    m: source.syntax.Module,
+    c: check.Checked,
+    probes: Probes,
+    dirty: List[u64],
+    mut saved: SettledPlan,
+    addressing: Addressing,
+    check_all: bool,
+) -> Option[(Program, check.LoweringIndex)] {
+    let n = list.len(c.signatures)
+    if list.len(saved.headers) != n
+        || list.len(saved.views) != n
+        || list.len(saved.widths) != n
+        || list.len(saved.known) != n
+        || list.len(saved.read) != n
+        || list.len(saved.single) != n {
+        return None
+    }
+    let mut p = root_program(m, c, addressing)
+    p.check_all = check_all
+    if let Error(_) = admission(m, c, mut p.needed_bodies) {
+        return None
+    }
+    if p.tasks {
+        p.verifier_units = check.verifier_units(m)
+        p.served_dir = check.served_has(c.served, check.ServedDir)
+        p.task_clock = check.served_has(c.served, check.ServedClock)
+        p.task_random = check.served_has(c.served, check.ServedRandom)
+        p.mixed_dir = p.served_dir && descriptor_dirs(c)
+    } else {
+        p.clock_root = provided_clock_root(c)
+        if c.entry != None && list.contains(c.kind, check.CONNECTION_NEW) {
+            p.connections = LocalConnections
+        }
+    }
+    p.has_isolate = uses_isolate(c) || any_finalizer(c) || option.is_some(c.chosen.store_check)
+    p
+        .unwind = p.tasks
+        || p.clock_root != None
+        || p.connections == LocalConnections
+        || needs_unwind(m, c)
+    let mut idx = check.lowering_index(m, c, p.held_takes, true, true)
+    if check.fn_ids_view(idx) != check.plan_names(probes.bodies) {
+        return None
+    }
+    let locals = list.len(c.local_ty)
+    ir.fill(mut p.positions, locals, 0)
+    ir.fill(mut p.need, list.len(c.tys), 0u8)
+    if let Some(shared) = view c.module_uses {
+        p.mentions = ir.dup(shared.mentions)
+        p.captured = ir.dup(shared.captured)
+        p.assigned = ir.dup(shared.assigned)
+        p.all_locals = true
+    } else {
+        ir.fill(mut p.captured, locals, false)
+        for lifted in c.lifted {
+            if !types.scoped_callable(c.tys, lifted.ty) {
+                for id in lifted.captures {
+                    p.captured[int.widen(id)] = true
+                }
+            }
+        }
+    }
+    p.header_counts = replace(mut saved.headers, [])
+    p.view_ptrs = replace(mut saved.views, [])
+    p.known = replace(mut saved.known, [])
+    p.read = replace(mut saved.read, [])
+    p.inline_loans = replace(mut saved.loans, [])
+    p.single = replace(mut saved.single, [])
+    p.recursive = replace(mut saved.recursive, [])
+    p.function_ids = replace(mut saved.function_ids, map.new())
+    p.table_ids = replace(mut saved.table_ids, map.new())
+    p.bounds.answers = replace(mut saved.answers, map.new())
+    p.bounds.shapes = replace(mut saved.shapes, map.new())
+    p.helpers = ir.dup(saved.helpers)
+    if check.any_unread(c) {
+        check.demand_embedded(m, c, probes.bodies, ir.dup(dirty), mut p.needed_bodies)
+    }
+    if has_needed_bodies(p.needed_bodies) {
+        return None
+    }
+    for i in dirty {
+        let borrowed = view_result(m, c, i, mut p)
+        let result = c.signatures[i].result
+        let headers = if borrowed || borrows_temp(m, c.tys, result) {
+            list.len(headers_for(m, c, result, borrowed))
+        } else {
+            0u64
+        }
+        if p.header_counts[i] != headers
+            || p.view_ptrs[i]
+            || view_ptr_candidate_shape(m, c, mut p, i)
+            || saved.widths[i] != 0
+            || result_width(m, c, i) != 0
+            || map.contains(p.bounds.answers, ir.narrow(i))
+            || !same_read_row(m, c, probes.reads, i) {
+            return None
+        }
+    }
+    Some((take p, take idx))
+}
+
+pkg fn return_plan(mut p: Program, mut saved: SettledPlan) {
+    saved.headers = replace(mut p.header_counts, [])
+    saved.views = replace(mut p.view_ptrs, [])
+    saved.known = replace(mut p.known, [])
+    saved.read = replace(mut p.read, [])
+    saved.loans = replace(mut p.inline_loans, [])
+    saved.single = replace(mut p.single, [])
+    saved.recursive = replace(mut p.recursive, [])
+    saved.function_ids = replace(mut p.function_ids, map.new())
+    saved.table_ids = replace(mut p.table_ids, map.new())
+    saved.answers = replace(mut p.bounds.answers, map.new())
+    saved.shapes = replace(mut p.bounds.shapes, map.new())
+}
+
+pkg fn advance_plan(mut probes: Probes, c: check.Checked, i: u64) -> Inline[u32, 8] {
+    probes.lowered = 0
+    probes.reused = map.len(probes.rows)
+    let page = i / PLAN_WIDTH
+    if page < list.len(probes.pages) {
+        probes.pages[page] = None
+    }
+    check.advance_plan_row(mut probes.bodies, c, i)
+}

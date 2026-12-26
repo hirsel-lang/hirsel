@@ -325,14 +325,15 @@ pub fn lowering_part(saved: Lowering, k: u64) -> Option[LoweringPart] {
     if first >= end {
         return None
     }
-    if list.is_empty(saved.facts.fn_flags) {
+    let packed = list.is_empty(saved.facts.fn_flags)
+    if packed && !list.contains(saved.facts.replaced_pages, k) {
         if k >= list.len(saved.facts.backing) || list.is_empty(saved.facts.backing[k].data) {
             return None
         }
         let prior = view saved.facts.backing[k]
         return Some(ReuseLowering(prior.hash, prior.length))
     }
-    if same_lowering_page(saved, first, end) {
+    if !packed && same_lowering_page(saved, first, end) {
         let prior = view saved.facts.backing[k]
         return Some(ReuseLowering(prior.hash, prior.length))
     }
@@ -343,7 +344,13 @@ pub fn lowering_part(saved: Lowering, k: u64) -> Option[LoweringPart] {
         let offset: u32 = ir.narrow(list.len(raw))
         ir.set_word_le(mut raw, (i - first) * 4, offset)
         if let Some(old) = fact_bytes(saved.facts, i) {
-            if same_facts(old, saved.facts, i) {
+            if packed {
+                if option.is_none(view saved.fn_proofs[i]) {
+                    ir.extend(mut raw, old)
+                    continue
+                }
+                ir.extend(mut raw, ir.slice_list(old, 0, fact_end(old)))
+            } else if same_facts(old, saved.facts, i) {
                 if saved.facts.retained[i] != 0 {
                     ir.extend(mut raw, old)
                     continue
@@ -384,6 +391,7 @@ pub fn split_lowering(take saved: Lowering) -> (LoweringRoot, lower.Probes, Opti
     if graph_names {
         f.names = []
     }
+    f.replaced_pages = []
     f.backing = []
     f.retained = []
     f.fn_sigs = []
@@ -448,6 +456,9 @@ fn unpack_discoveries(mut s: Session, cache: FactCache, mut batch: Batch) {
         return
     }
     for i in 0u64 .. list.len(s.inputs.fn_proofs) {
+        if option.is_some(view s.inputs.fn_proofs[i]) {
+            continue
+        }
         let Some(raw) = proof_bytes(s.inputs.facts, i) else {
             continue
         }
@@ -588,4 +599,142 @@ fn replay_packed(
     ir.push(mut batch.kept_proofs, (i, i))
     mark_replayed(mut batch, m, list.len(c.signatures), p, id)
     Ok((take item, replace(mut calls[0], [])))
+}
+
+// The walk order is the one before place_by_calls. Keep the physical
+// reference numbers with it so replay needs neither name resolution nor BFS.
+type PlannedMember: codec {
+    id: u32,
+    fingerprint: Digest,
+    callees: List[u32],
+    frame: u64,
+    leaf: bool,
+    guarded: bool,
+}
+
+type LoweringPlanSummary: codec {
+    base: Digest,
+    omit_frames: bool,
+    x86_v3: bool,
+    columns: lower.SettledPlan,
+    order: List[PlannedMember],
+    called: List[(u32, u32)],
+    numbers: List[u32],
+    sources: List[u32],
+    task_offset: u64,
+    pool: Digest,
+    types_count: u64,
+    delta: bool,
+}
+
+pkg fn used_delta_plan(saved: Lowering) -> bool {
+    if let Some(plan) = view saved.facts.plan {
+        return plan.delta
+    }
+    false
+}
+
+fn save_plan(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut batch: Batch,
+    mut p: lower.Program,
+    mut idx: check.LoweringIndex,
+    members: List[member.Member],
+    first: u64,
+) -> Option[LoweringPlanSummary] {
+    let base = batch.next.base?
+    let n = list.len(c.signatures)
+    if c.test_entry
+        || !list.is_empty(c.test_dispatch)
+        || !map.is_empty(p.callbacks)
+        || list.len(batch.next.facts.names) != n
+        || list.len(c.texts) != list.len(m.functions)
+        || list.len(p.single) != n
+        || list.len(p.view_ptrs) != n
+        || first == list.len(members) {
+        return None
+    }
+    let row_start = list.len(batch.next.rows) - (list.len(members) - first)
+    let mut walk: List[PlannedMember] = list.with_capacity(list.len(members) - first)
+    for k in first .. list.len(members) {
+        let item = view members[k]
+        let member.Function(id) = item.header.origin else {
+            return None
+        }
+        let (key, callees) = view map.get(batch.next.slots, id)?
+        let i: u64 = int.widen(id)
+        if i < n
+            && option.is_none(view batch.next.fn_proofs[i])
+            && !batch.next.rows[row_start + (k - first)].replayed {
+            return None
+        }
+        ir.push(
+            mut walk,
+            PlannedMember(
+                id: id,
+                fingerprint: key,
+                callees: ir.dup(callees),
+                frame: item.exec.frame,
+                leaf: item.exec.leaf,
+                guarded: item.exec.guarded,
+            ),
+        )
+    }
+    Some(LoweringPlanSummary(
+        base: base,
+        omit_frames: batch.omit_frames,
+        x86_v3: batch.x86_v3,
+        columns: lower.settle_plan(m, c, mut p),
+        order: take walk,
+        called: ir.dup(c.called),
+        numbers: ir.dup(c.numbers),
+        sources: ir.dup(c.source_numbers.numbers),
+        task_offset: c.task_offset,
+        pool: check.statics_pool_digest(c, mut idx),
+        types_count: list.len(c.tys),
+        delta: false,
+    ))
+}
+
+fn delta_proof(inputs: Inputs, i: u64) -> Option[FnDiscovery] {
+    if let Some(row) = view inputs.fn_proofs[i] {
+        return Some(ir.dup(row))
+    }
+    unpack_discovery(inputs.facts, proof_bytes(inputs.facts, i)?)
+}
+
+fn advance_delta(
+    mut next: Inputs,
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    take proof: FnDiscovery,
+) {
+    let old = lower.advance_plan(mut next.probes, c, i)
+    let u: u64 = int.widen(m.functions[i].unit)
+    if u < list.len(next.facts.unit_bodies) {
+        let previous = next.facts.unit_bodies[u]
+        let d = c.texts[i]
+        next.facts.unit_bodies[
+            u
+        ] = [
+            previous[0] ^ old[0] ^ d[0],
+            previous[1] ^ old[1] ^ d[1],
+            previous[2] ^ old[2] ^ d[2],
+            previous[3] ^ old[3] ^ d[3],
+            previous[4] ^ old[4] ^ d[4],
+            previous[5] ^ old[5] ^ d[5],
+            previous[6] ^ old[6] ^ d[6],
+            previous[7] ^ old[7] ^ d[7],
+        ]
+    }
+    next.fn_proofs[i] = Some(take proof)
+    if i < list.len(next.facts.retained) {
+        next.facts.retained[i] = 0
+    }
+    let page = i / LOWERING_ROWS
+    if !list.contains(next.facts.replaced_pages, page) {
+        ir.push(mut next.facts.replaced_pages, page)
+    }
 }

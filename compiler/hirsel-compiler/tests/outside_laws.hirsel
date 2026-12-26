@@ -757,6 +757,7 @@ fn lowering_pages_replay_only_authenticated_rows() {
             assert_replayed_state("edit", next.replayed_by_name, "part0", false)
             assert_replayed_state("unaffected page", next.replayed_by_name, "part130", true)
             if damage == 0 {
+                assert(native.used_delta_plan(next.lowering))
                 assert(next.lowered == 1 && made == 1)
                 assert(next.rechecked == 1 && next.compiled == 1)
             } else {
@@ -1177,4 +1178,232 @@ fn launcher_accepts_only_the_projected_cell_declarations_as_native_bodies() {
         }
     }
     assert(seen >= 2)
+}
+
+fn plan_edit_cases() -> List[(String, List[String])] {
+    let mut cases: List[(String, List[String])] = []
+    let numbered = "fn changed(x: i64) -> i64 { return x + @ }\nfn main() -> i64 { changed(9) }\n"
+    list.push(mut cases, (numbered, ["11", "12", "13", "11"]))
+    let helper = "fn helper(x: i64) -> i64 { return x * 3 }\n"
+    let caller = "fn changed(x: i64) -> i64 { return @ }\n"
+    list.push(
+        mut cases,
+        ("\(helper)\(caller)fn main() -> i64 { changed(2) }\n", ["x", "helper(x)", "x"]),
+    )
+    list.push(
+        mut cases,
+        (
+            "\(helper)\(caller)fn main() -> i64 { changed(2) + helper(3) }\n",
+            ["helper(x)", "x", "helper(x)"],
+        ),
+    )
+    let embeds =
+        "fn part(x: i64) -> i64 { @ }\nfn changed(x: i64) -> i64 { return part(x) + 1 }\nfn main() -> i64 { changed(7) }\n"
+    list.push(mut cases, (embeds, ["x + 7", "return x + 8", "x + 9"]))
+    take cases
+}
+
+@test
+fn delta_plan_preserves_members_and_executables_across_reachability_and_embedding_edits() {
+    let cases = plan_edit_cases()
+    for release in [true, false] {
+        for case in 0u64 .. list.len(cases) {
+            let (template, versions) = view cases[case]
+            let mut saved = check.no_checkpoint()
+            let mut members = native.empty_members()
+            let mut facts = native.no_lowering()
+            let mut pages: List[Bytes] = []
+            for step in 0u64 .. list.len(versions) {
+                let text = swap(template, "@", versions[step])
+                let mut m = read_single(text)
+                let mut rechecked = 0u64
+                let Ok(
+                    c,
+                ) = check.check_checkpoint_counted(mut saved, mut m, None, mut rechecked) else {
+                    fail("edited program did not check")
+                }
+                let mut warm = native.encoded_incremental(
+                    code.describe(encode_body_key),
+                    code.describe(decode_body_key),
+                    replace(mut members, native.empty_members()),
+                )
+                warm.omit_frames = release
+                native.resume_lowering(mut warm, c, replace(mut facts, native.no_lowering()))
+                let image = result.unwrap(native.executable_session(mut warm, m, c))
+                let mut fresh = read_single(text)
+                let Ok(cold) = check.check(mut fresh) else {
+                    fail("cold program did not check")
+                }
+                let mut once = native.one_shot()
+                once.omit_frames = release
+                assert(image == result.unwrap(native.executable_session(mut once, fresh, cold)))
+                let want = option.unwrap(native.checked_link(once))
+                let got = option.unwrap(native.checked_link(warm))
+                inc_assert_parity(got, want)
+                assert(got.members == want.members)
+                if case == 1 || case == 2 {
+                    let helper: u32 = int.narrow(wf_fn_index(m, "helper"))
+                    assert(map.contains(warm.inputs.index, helper) == (case == 2 || step == 1))
+                }
+                if case == 0 && step != 0 {
+                    assert(warm.inputs.lowered == 1 && warm.inputs.replayed == 1)
+                }
+                if case == 3 && step != 0 {
+                    let id: u32 = int.narrow(wf_fn_index(m, "changed"))
+                    assert(
+                        !native.input_replayed(
+                            warm.inputs.rows[option.unwrap(map.get(warm.inputs.index, id))],
+                        ),
+                    )
+                }
+                members = native.checkpoint(warm)
+                let lowering = native.take_lowering(mut warm)
+                assert(
+                    native.used_delta_plan(lowering)
+                        == (case == 0 && step != 0), "case \(case), step \(step)",
+                )
+                facts = restart_pages(take lowering, 0, mut pages)
+            }
+        }
+    }
+}
+
+// Bounds discovery lowers the edited producer before ordinary call discovery.
+// Exercise the same retry protocol as a release build, keeping its other
+// recursive reader deferred across the retries.
+@test
+fn deferred_release_bounds_retry_before_emission() {
+    let source =
+        #|fn adjust(n: u64) -> u64 { n + 1 }
+        #|fn other(x: u64) -> u64 { if x == 0 { 1 } else { 1 + other(x - 1) } }
+        #|fn locate(start: u64, end: u64) -> Option[u64] {
+        #|    let at = adjust(start) + @
+        #|    if at < end { Some(at) } else { None }
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(locate(0, 20) != None && other(2) == 3)
+        #|    Ok(())
+        #|}
+    let mut saved = check.no_checkpoint()
+    let mut members = native.empty_members()
+    let mut facts = native.no_lowering()
+    let mut pages: List[Bytes] = []
+    for step in 0u64 .. 3 {
+        let text = swap(source, "@", "\(step)")
+        let mut m = read_single(text)
+        let entry = resumed_entry(m, 16777216)
+        let next = check.build_input(m, Some(clone(entry)), Some([1; 8]), saved)
+        let mut made = check.no_checkpoint()
+        let mut count = 0u64
+        let mut stats = compile_stats.check_stats(true)
+        let helper = wf_fn_index(m, "adjust")
+        let mut deferred = native.deferred_bodies(facts)
+        if step > 0 {
+            deferred[helper] = true
+        }
+        let Ok(
+            mut c,
+        ) = check.check_build(
+            mut saved,
+            mut made,
+            take next,
+            mut m,
+            entry,
+            take deferred,
+            mut count,
+            mut stats,
+        ) else {
+            fail("check bounds producer")
+        }
+        let mut warm = native.encoded_incremental(
+            code.describe(encode_body_key),
+            code.describe(decode_body_key),
+            replace(mut members, native.empty_members()),
+        )
+        warm.omit_frames = true
+        native.resume_lowering(mut warm, c, replace(mut facts, native.no_lowering()))
+        if step > 0 {
+            assert(count == 1 && check.left_unread(m, c, helper))
+        }
+        while check.any_unread(c) {
+            let needed = result
+                .unwrap(native.reachable_columns(mut warm, m, c, member.X86_64Linux, false))
+            if list.is_empty(needed) {
+                break
+            }
+            let before = map.len(c.unread.rows)
+            assert(check.load_columns(m, mut c, made, needed))
+            assert(map.len(c.unread.rows) < before)
+        }
+        if step > 0 {
+            assert(!check.left_unread(m, c, helper))
+            assert(check.left_unread(m, c, wf_fn_index(m, "other")))
+        }
+        let image = result.unwrap(native.executable_session(mut warm, m, c))
+        let mut fresh = read_single(text)
+        let Ok(cold) = check.check_entry(mut fresh, Some(entry)) else {
+            fail("cold check")
+        }
+        let mut once = native.one_shot()
+        once.omit_frames = true
+        assert(image == result.unwrap(native.executable_session(mut once, fresh, cold)))
+        assert(
+            option.unwrap(native.checked_link(warm)).members
+                == option.unwrap(native.checked_link(once)).members,
+        )
+        members = native.checkpoint(warm)
+        facts = restart_pages(native.take_lowering(mut warm), 0, mut pages)
+        saved = take made
+    }
+}
+
+@test
+fn large_callable_tables_keep_unchanged_lowering_pages() {
+    // Each indirect call has a distinct parameter type. The edited literal
+    // is embedded in main, forcing ordinary discovery with over 256 sets.
+    let mut source = "fn bias() -> u64 { 11 }\n"
+    let mut body = "pub fn main() -> Result[(), Exit] { let mut n = bias()\n"
+    for i in 0u64 .. 260 {
+        string.push(mut source, "type Row\(i) { n: u64 }\n")
+        string.push(mut source, "fn read\(i)(r: Row\(i)) -> u64 { r.n }\n")
+        string.push(
+            mut source, "fn apply\(i)(f: fn(Row\(i)) -> u64, r: Row\(i)) -> u64 { return f(r) }\n",
+        )
+        string.push(mut body, "n += apply\(i)(read\(i), Row\(i)(n: \(i)))\n")
+    }
+    let text = "\(source)\(body)assert(n > 0)\nOk(()) }\n"
+    let seed = reuse_build(
+        text,
+        true,
+        check.no_checkpoint(),
+        native.empty_members(),
+        native.no_lowering(),
+    )
+    let mut pages: List[Bytes] = []
+    let edited = swap(text, "{ 11 }", "{ 12 }")
+    let next = reuse_build(
+        edited,
+        true,
+        clone(seed.checkpoint),
+        clone(seed.members),
+        restart_pages(clone(seed.lowering), 0, mut pages),
+    )
+    let fresh = reuse_clean_link(edited, true)
+    inc_assert_parity(next.link, fresh)
+    assert(next.link.members == fresh.members)
+    assert(next.rechecked == 1 && next.decoded == 0)
+    let mut carried = 0u64
+    let mut made = 0u64
+    for k in 0u64 .. native.lowering_page_count(next.lowering) {
+        match native.lowering_part(next.lowering, k) {
+            Some(native.ReuseLowering(_, _)) => {
+                carried += 1
+            },
+            Some(native.WriteLowering(_, n)) => {
+                made += n
+            },
+            None => fail("missing callable page"),
+        }
+    }
+    assert(carried > 0 && made == 1)
 }

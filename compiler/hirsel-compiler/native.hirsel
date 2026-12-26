@@ -1306,6 +1306,15 @@ pub fn reachable_columns(
         return Ok([])
     }
     let hooks = target == member.X86_64Linux && (s.units_hooks || has_compiler_units(m))
+    if option.is_some(view s.inputs.facts.plan) {
+        let mut batch = start_batch(mut s, c, target, object)
+        try_delta(mut s, m, c, mut batch, hooks)
+        s.inputs.prior = replace(mut batch.next.prior, None)
+        if option.is_some(view s.columns) {
+            return Ok([])
+        }
+    }
+    let mut plan_at = clock_ns()
     let flags: Option[(bool, u8, bool, bool, Option[Digest])] = if s.inputs.release_replay {
         Some((object, target_tag(target), hooks, false, None))
     } else {
@@ -1316,118 +1325,266 @@ pub fn reachable_columns(
     resume_base(mut s, base)
     let mut rows = lower.probes()
     let (mut p, mut idx) = lower.plan_bodies(m, c, take plan, s.inputs.probes, mut rows)
+    if lower.has_needed_bodies(p.needed_bodies) {
+        return Ok(replace(mut p.needed_bodies, []))
+    }
     if let Error(why) = view p.admission {
         return Error(ir.dup(why))
     }
-    if !lower.has_needed_bodies(p.needed_bodies) {
-        lower.prepare_bounds(m, c, mut p)?
-        let initial_helpers = list.len(p.helpers)
-        let mut batch = start_batch(mut s, c, target, object)
-        batch.next.base = base
-        batch.next.probes = take rows
-        let mut cache = init_fact_cache(s, m, c, mut idx, mut batch)
-        unpack_discoveries(mut s, cache, mut batch)
-        let mut marks = check.type_marks(c)
-        let selected = selected_functions(s, m)
-        let embeds = list.contains(p.unread_embeds, true)
-        let mut roots: List[u64] = []
-        if embeds {
-            for (f, _) in p.callbacks {
-                ir.push(mut roots, int.widen(f))
-            }
+    // A bounds producer is lowered even if its own member would replay.
+    // Its inlined callees can still be deferred at this point.
+    let bounds = lower.prepare_bounds(m, c, mut p)
+    if lower.has_needed_bodies(p.needed_bodies) {
+        return Ok(replace(mut p.needed_bodies, []))
+    }
+    bounds?
+    let initial_helpers = list.len(p.helpers)
+    let mut batch = start_batch(mut s, c, target, object)
+    batch.next.base = base
+    batch.next.probes = take rows
+    lap(mut plan_at, mut batch.spans.probe)
+    let mut cache = init_fact_cache(s, m, c, mut idx, mut batch)
+    unpack_discoveries(mut s, cache, mut batch)
+    let mut marks = check.type_marks(c)
+    let selected = selected_functions(s, m)
+    let embeds = list.contains(p.unread_embeds, true)
+    let mut roots: List[u64] = []
+    if embeds {
+        for (f, _) in p.callbacks {
+            ir.push(mut roots, int.widen(f))
         }
-        let nf = list.len(m.functions)
-        for i in 0u64 .. list.len(c.signatures) {
-            if !check.function_reached(c, i)
-                || i < nf
-                    && (check.signature_only(m.functions[i]) || m.functions[i].generics.len != 0) {
-                continue
-            }
-            // Only a missing body or an embedding caller can demand
-            // columns. All other discovery belongs to the reachable walk.
-            if !check.left_unread(m, c, i)
-                && (!embeds || !check.may_embed(lower.planned_calls(batch.next.probes), i)) {
-                continue
-            }
-            let id: u32 = ir.narrow(i)
-            if !map.contains(selected, id) {
-                let checked = list.len(batch.next.checked)
-                if let Ok(
-                    (take item, take edges),
-                ) = replay_member_discovery(
-                    s,
-                    mut batch,
-                    mut cache,
-                    m,
-                    c,
-                    id,
-                    mut p,
-                    base,
-                    mut idx,
-                    mut marks,
-                ) {
-                    if cache.preserve_fact_slots && !s.inputs.carry {
-                        let count = list.len(c.signatures)
-                        if let Some(
-                            (_, targets),
-                        ) = map.get(
-                            batch.next.slots,
-                            id,
-                        ) && all_fn_refs(edges, count) && all_fn_refs(targets, count) {
-                            let Some(
-                                (fingerprint, take callees),
-                            ) = map.remove(mut batch.next.slots, id) else {
-                                return Error("missing prepared member")
-                            }
-                            map.insert(
-                                mut cache.prepared,
-                                id,
-                                PreparedMember(
-                                    item: take item,
-                                    edges: take edges,
-                                    fingerprint: fingerprint,
-                                    callees: take callees,
-                                    checked: list.len(batch.next.checked) > checked,
-                                ),
-                            )
-                        }
-                    }
-                    continue
-                }
-            }
-            ir.push(mut roots, i)
+    }
+    let nf = list.len(m.functions)
+    for i in 0u64 .. list.len(c.signatures) {
+        if !check.function_reached(c, i)
+            || i < nf
+                && (check.signature_only(m.functions[i]) || m.functions[i].generics.len != 0) {
+            continue
         }
-        if !list.is_empty(roots) {
-            check.demand_embedded(
+        // Only a missing body or an embedding caller can demand
+        // columns. All other discovery belongs to the reachable walk.
+        if !check.left_unread(m, c, i)
+            && (!embeds || !check.may_embed(lower.planned_calls(batch.next.probes), i)) {
+            continue
+        }
+        let id: u32 = ir.narrow(i)
+        if !map.contains(selected, id) {
+            let checked = list.len(batch.next.checked)
+            if let Ok(
+                (take item, take edges),
+            ) = replay_member_discovery(
+                s,
+                mut batch,
+                mut cache,
                 m,
                 c,
-                lower.planned_calls(batch.next.probes),
-                take roots,
-                mut p.needed_bodies,
-            )
+                id,
+                mut p,
+                base,
+                mut idx,
+                mut marks,
+            ) {
+                if cache.preserve_fact_slots && !s.inputs.carry {
+                    let count = list.len(c.signatures)
+                    if let Some(
+                        (_, targets),
+                    ) = map.get(
+                        batch.next.slots,
+                        id,
+                    ) && all_fn_refs(edges, count) && all_fn_refs(targets, count) {
+                        let Some(
+                            (fingerprint, take callees),
+                        ) = map.remove(mut batch.next.slots, id) else {
+                            return Error("missing prepared member")
+                        }
+                        map.insert(
+                            mut cache.prepared,
+                            id,
+                            PreparedMember(
+                                item: take item,
+                                edges: take edges,
+                                fingerprint: fingerprint,
+                                callees: take callees,
+                                checked: list.len(batch.next.checked) > checked,
+                            ),
+                        )
+                    }
+                }
+                continue
+            }
         }
-        forget_helpers(mut p, mut batch, initial_helpers)
+        ir.push(mut roots, i)
+    }
+    if !list.is_empty(roots) {
+        check.demand_embedded(
+            m,
+            c,
+            lower.planned_calls(batch.next.probes),
+            take roots,
+            mut p.needed_bodies,
+        )
+    }
+    forget_helpers(mut p, mut batch, initial_helpers)
+    let wanted = replace(mut p.needed_bodies, [])
+    if !list.is_empty(wanted) || s.retain_ir || !list.is_empty(s.roots) {
         s.inputs.prior = replace(mut batch.next.prior, None)
-        let wanted = replace(mut p.needed_bodies, [])
-        // A newly loaded body can change a recursive group. Keep only the
-        // plan for which every demand has already been answered.
-        if list.is_empty(wanted) && !s.retain_ir && list.is_empty(s.roots) {
-            s
-                .columns = Some(ColumnPlan(
-                target: target,
-                object: object,
-                base: base,
-                program: take p,
-                index: take idx,
-                probes: replace(mut batch.next.probes, lower.probes()),
-                cache: take cache,
-                facts: replace(mut batch.next.facts, no_saved_facts()),
-                decoded: batch.next.decoded_rows,
-            ))
-        }
         return Ok(take wanted)
     }
-    Ok(replace(mut p.needed_bodies, []))
+    // Discovery above batches known requests. A helper, lifted function or
+    // indirect call can expose more while lowering. Run the actual walk in
+    // the retry loop and hand its settled members to the linker exactly once.
+    let mut prepared = empty_fact_cache()
+    if let Some(entry) = c.entry {
+        let mut next = inputs(object)
+        next.prior = replace(mut batch.next.prior, None)
+        next.base = base
+        next.probes = replace(mut batch.next.probes, lower.probes())
+        next.facts = replace(mut batch.next.facts, no_saved_facts())
+        next.decoded_rows = batch.next.decoded_rows
+        for _ in next.facts.names {
+            ir.push(mut next.fn_proofs, None)
+        }
+        batch.next = take next
+        batch.kept_proofs = []
+        let mut members: List[member.Member] = []
+        let built = walk_program(
+            s,
+            mut batch,
+            m,
+            c,
+            entry,
+            mut members,
+            base,
+            mut p,
+            mut idx,
+            mut marks,
+            mut cache,
+            hooks,
+            s.inputs.release_replay,
+        )
+        s.inputs.prior = replace(mut batch.next.prior, None)
+        if lower.has_needed_bodies(p.needed_bodies) {
+            return Ok(replace(mut p.needed_bodies, []))
+        }
+        built?
+        prepared.walk = Some((take batch, take members))
+    } else {
+        s.inputs.prior = replace(mut batch.next.prior, None)
+        return Error("no `main` function")
+    }
+    s
+        .columns = Some(ColumnPlan(
+        target: target,
+        object: object,
+        base: base,
+        program: take p,
+        index: take idx,
+        probes: lower.probes(),
+        cache: take prepared,
+        facts: no_saved_facts(),
+        decoded: 0,
+    ))
+    Ok([])
+}
+
+// Entry adapters precede the walk. Only their rows and slot numbers depend
+// on the shell selected by the emitter.
+fn append_walk(
+    mut batch: Batch,
+    mut members: List[member.Member],
+    take walk: Batch,
+    take items: List[member.Member],
+) {
+    let mut ready = take walk
+    let offset = list.len(batch.next.rows)
+    let mut prefix = replace(mut batch.next.rows, [])
+    for take row in replace(mut ready.next.rows, []) {
+        ir.push(mut prefix, take row)
+    }
+    ready.next.rows = take prefix
+    for (id, slot) in ready.next.index {
+        ir.map_insert(mut batch.next.index, id, offset + slot)
+    }
+    ready.next.index = replace(mut batch.next.index, map.new())
+    for (id, slot) in batch.next.slots {
+        ir.map_insert(mut ready.next.slots, id, ir.dup(slot))
+    }
+    ready.next.prior = replace(mut batch.next.prior, None)
+    ready.next.reused += batch.next.reused
+    list.append(mut ready.next.checked, replace(mut batch.next.checked, []))
+    list.append(mut ready.next.served, replace(mut batch.next.served, []))
+    lower.add_passes(mut ready.spans.passes, batch.spans.passes)
+    batch = take ready
+    for take item in take items {
+        ir.push(mut members, take item)
+    }
+}
+
+fn walk_roots(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    target: member.Target,
+    entry: u32,
+) -> Result[(List[bool], List[u32]), String] {
+    let n = list.len(c.signatures)
+    let mut pending: List[u32] = [entry]
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, n, false)
+    seen[int.widen(entry)] = true
+    for (row, _) in c.test_dispatch {
+        enqueue(mut seen, mut pending, row)?
+    }
+    if p.tasks && target != member.Aarch64Darwin && check.scoped_root(c) {
+        for kernel in lower.protected_roots(m, c)? {
+            enqueue(mut seen, mut pending, kernel)?
+        }
+    }
+    Ok((take seen, take pending))
+}
+
+fn walk_program(
+    s: Session,
+    mut batch: Batch,
+    m: source.syntax.Module,
+    c: check.Checked,
+    entry: u32,
+    mut members: List[member.Member],
+    base: Option[Digest],
+    mut p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    mut marks: check.TypeMarks,
+    mut cache: FactCache,
+    allow_hooks_flag: bool,
+    release: bool,
+) -> Result[(), String] {
+    let (mut seen, mut pending) = walk_roots(m, c, p, batch.target, entry)?
+    let allow_hooks = allow_hooks_flag && !p.tasks
+    let first = list.len(members)
+    compile_waves(
+        s,
+        base,
+        mut lidx,
+        mut marks,
+        m,
+        c,
+        mut p,
+        mut seen,
+        mut pending,
+        batch.target,
+        allow_hooks,
+        false,
+        mut members,
+        mut batch,
+        mut cache,
+        true,
+    )?
+    prepare_carried_fns(s, mut batch, mut cache, m, c, mut p, base, mut lidx, mut marks)
+    if release && !s.inputs.carry && option.is_none(view s.assembly) {
+        let saved = save_plan(m, c, mut batch, mut p, mut lidx, members, first)
+        batch.next.facts.plan = take saved
+    }
+    return Ok(())
 }
 
 // The executable starts at one entry. Follow every emitted function reference,
@@ -1449,10 +1606,12 @@ fn compile_reachable(
         && trace.scope == None
         && trace.lost == None
         && list.is_empty(s.roots)
-    let mut marks = check.type_marks(c)
     let release = one_shot_walk && s.inputs.release_replay
     let allow_hooks_flag = batch.target == member.X86_64Linux
         && (s.units_hooks || has_compiler_units(m))
+    if release {
+        try_delta(mut s, m, c, mut batch, allow_hooks_flag)
+    }
     let flags_in: Option[(bool, u8, bool, bool, Option[Digest])] = if one_shot_walk {
         if release {
             Some((batch.next.object, target_tag(batch.target), allow_hooks_flag, false, None))
@@ -1468,12 +1627,7 @@ fn compile_reachable(
         || !list.is_empty(s.inputs.left)
         || !one_shot_walk && !list.is_empty(s.inputs.rows)
     let mut at = clock_ns()
-    let mut started: Option[FactCache] = None
-    let (
-        base,
-        mut p,
-        mut lidx,
-    ) = if let Some(
+    if let Some(
         take ready,
     ) = replace(
         mut s.columns,
@@ -1482,41 +1636,31 @@ fn compile_reachable(
         && ready.target == batch.target
         && ready.object == batch.next.object
         && ready.program.check_all == s.check_all {
-        let ColumnPlan(
-            base: key,
-            program: take saved,
-            index: take index,
-            probes: take probes,
-            cache: take cache,
-            facts: take facts,
-            decoded: decoded,
-            ..,
-        ) = take ready
-        started = Some(take cache)
-        batch.next.facts = take facts
-        batch.next.decoded_rows = decoded
-        for _ in batch.next.facts.names {
-            ir.push(mut batch.next.fn_proofs, None)
+        let ColumnPlan(program: take saved, cache: mut prepared, ..) = take ready
+        if let Some((take walk, take items)) = replace(mut prepared.walk, None) {
+            append_walk(mut batch, mut members, take walk, take items)
+            return Ok(())
         }
-        batch.next.probes = take probes
-        (key, take saved, take index)
-    } else {
-        let start = lower.plan_program(
-            m,
-            c,
-            flags_in,
-            addressing(batch.target),
-            build_reverse,
-            s.check_all,
-        )
-        let key = start.base
-        resume_base(mut s, key)
-        let (
-            take plan,
-            take index,
-        ) = lower.plan_bodies(m, c, take start, s.inputs.probes, mut batch.next.probes)
-        (key, take plan, take index)
+        if let Some(take delta) = replace(mut prepared.delta, None) {
+            let mut program = take saved
+            return compile_delta(mut s, mut batch, m, c, mut program, take delta, mut members)
+        }
     }
+    let mut marks = check.type_marks(c)
+    let start = lower.plan_program(
+        m,
+        c,
+        flags_in,
+        addressing(batch.target),
+        build_reverse,
+        s.check_all,
+    )
+    let base = start.base
+    resume_base(mut s, base)
+    let (
+        mut p,
+        mut lidx,
+    ) = lower.plan_bodies(m, c, take start, s.inputs.probes, mut batch.next.probes)
     batch.next.base = base
     lap(mut at, mut batch.spans.probe)
     // A hit bypasses lowering, but admission covers even unreachable bodies.
@@ -1526,54 +1670,29 @@ fn compile_reachable(
     if lower.has_needed_bodies(p.needed_bodies) {
         return Error("unsettled checked body in the native plan")
     }
-    let mut pending: List[u32] = [entry]
-    let mut seen: List[bool] = ir.empty_list()
-    ir.fill(mut seen, n, false)
-    seen[int.widen(entry)] = true
-    for (row, _) in c.test_dispatch {
-        enqueue(mut seen, mut pending, row)?
-    }
-    if p.tasks && batch.target != member.Aarch64Darwin && check.scoped_root(c) {
-        for kernel in lower.protected_roots(m, c)? {
-            enqueue(mut seen, mut pending, kernel)?
-        }
-    }
-    let allow_hooks = allow_hooks_flag && !p.tasks
     if one_shot_walk {
-        let mut cache = if let Some(take prepared) = take started {
-            take prepared
-        } else {
-            lower.prepare_bounds(m, c, mut p)?
-            let fresh = init_fact_cache(s, m, c, mut lidx, mut batch)
-            unpack_discoveries(mut s, fresh, mut batch)
-            take fresh
-        }
+        lower.prepare_bounds(m, c, mut p)?
+        let mut cache = init_fact_cache(s, m, c, mut lidx, mut batch)
+        unpack_discoveries(mut s, cache, mut batch)
         lap(mut at, mut batch.spans.discover)
-        if let Error(
-            take why,
-        ) = compile_waves(
+        return walk_program(
             s,
-            base,
-            mut lidx,
-            mut marks,
+            mut batch,
             m,
             c,
-            mut p,
-            mut seen,
-            mut pending,
-            batch.target,
-            allow_hooks,
-            false,
+            entry,
             mut members,
-            mut batch,
+            base,
+            mut p,
+            mut lidx,
+            mut marks,
             mut cache,
-            true,
-        ) {
-            return Error(take why)
-        }
-        prepare_carried_fns(s, mut batch, mut cache, m, c, mut p, base, mut lidx, mut marks)
-        return Ok(())
+            allow_hooks_flag,
+            release,
+        )
     }
+    let (mut seen, mut pending) = walk_roots(m, c, p, batch.target, entry)?
+    let allow_hooks = allow_hooks_flag && !p.tasks
     for k in 0u64 .. list.len(p.placed_literals) {
         let Some(id) = check.literal_id(c, mut lidx, ir.narrow(k)) else {
             return Error("missing static record")

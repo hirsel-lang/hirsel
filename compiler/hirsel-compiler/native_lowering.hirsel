@@ -45,6 +45,8 @@ const DEFAULT_RESULT_DIGEST: Digest = [0xa3u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u
 const EVERY_RESULT_WORD: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 type SavedFacts: codec {
+    plan: Option[LoweringPlanSummary],
+    replaced_pages: List[u64],
     backing: List[LoweringPage],
     retained: Bytes,
     nf: u64,
@@ -77,6 +79,8 @@ type SavedFacts: codec {
 
 fn no_saved_facts() -> SavedFacts {
     SavedFacts(
+        plan: None,
+        replaced_pages: [],
         backing: [],
         retained: [],
         nf: 0,
@@ -117,6 +121,8 @@ type PreparedMember {
 }
 
 type FactCache {
+    delta: Option[DeltaWork],
+    walk: Option[(Batch, List[member.Member])],
     prepared: Map[u32, PreparedMember],
     has_saved: bool,
     same_layout: bool,
@@ -150,6 +156,8 @@ type FactCache {
 
 fn empty_fact_cache() -> FactCache {
     FactCache(
+        delta: None,
+        walk: None,
         prepared: map.new(),
         has_saved: false,
         same_layout: false,
@@ -357,10 +365,13 @@ fn init_fact_cache(
             }
         }
     }
+    // A callable type can have two target sets (with and without literals).
+    // Only compact when the table has grown past the live domain plus slack.
+    // A fixed limit forced large programs to decode every proof on every edit.
     let preserve_fact_slots = same_layout
         && list.len(saved.const_ids) <= list.len(m.constants) * 2 + 64
-        && list.len(saved.target_tys) <= 256
-        && list.len(saved.held_ids) <= 64
+        && list.len(saved.target_tys) <= list.len(c.tys) * 2 + 256
+        && list.len(saved.held_ids) <= list.len(c.tys) + 64
     let mut next_facts = no_saved_facts()
     if eligible {
         next_facts.nf = nf
@@ -1606,7 +1617,9 @@ fn replay_member_discovery(
             },
         )
     }
-    if cache.preserve_fact_slots && !s.inputs.carry {
+    if cache.preserve_fact_slots
+        && !s.inputs.carry
+        && option.is_none(view s.inputs.fn_proofs[old_i]) {
         if let Some(raw) = proof_bytes(s.inputs.facts, old_i) {
             return replay_packed(
                 s,
@@ -2058,7 +2071,9 @@ fn fn_proof_header_holds(
     let Some(old_i) = old_fn_slot(cache, i) else {
         return false
     }
-    if cache.preserve_fact_slots && !s.inputs.carry {
+    if cache.preserve_fact_slots
+        && !s.inputs.carry
+        && option.is_none(view s.inputs.fn_proofs[old_i]) {
         if let Some(raw) = proof_bytes(s.inputs.facts, old_i) {
             return cache.type_decls_ok && packed_header(raw, current_base, id)
         }
@@ -2097,7 +2112,9 @@ fn fn_replay_checks_out(
     let Some(old_i) = old_fn_slot(cache, i) else {
         return false
     }
-    if cache.preserve_fact_slots && !s.inputs.carry {
+    if cache.preserve_fact_slots
+        && !s.inputs.carry
+        && option.is_none(view s.inputs.fn_proofs[old_i]) {
         if let Some(raw) = proof_bytes(s.inputs.facts, old_i) {
             let mut embedded: List[u64] = []
             return match packed_reads(
@@ -2593,4 +2610,367 @@ pub fn saved_proof_entries(inputs: Inputs) -> List[(Bytes, Bytes)] {
         ir.push(mut out, (take key, take value))
     }
     take out
+}
+
+type DeltaBody {
+    body: ir.Body,
+    callees: List[u32],
+    proof: FnDiscovery,
+}
+
+type DeltaWork {
+    plan: LoweringPlanSummary,
+    dirty: Map[u32, DeltaBody],
+    clean: List[Option[member.Member]],
+    checked: List[u32],
+    spans: Spans,
+}
+
+// Preserve the interned outside table only if the new lowering reads the
+// very same slots. A change to a constant, target set or helper takes the
+// normal validation path.
+fn same_outside(facts: SavedFacts, old: FnDiscovery, core: lower.Core) -> bool {
+    if core.outside_flags & lower.OUTSIDE_UNCACHEABLE != 0
+        || (core.outside_flags & lower.OUTSIDE_READS_POOL != 0) != (old.pool_digest != None)
+        || list.len(old.outside) != list.len(core.outside) {
+        return false
+    }
+    for k in 0u64 .. list.len(core.outside) {
+        let read = core.outside[k]
+        let was = old.outside[k]
+        let slot: u64 = int.widen(was.slot)
+        if read.kind != was.kind || fact_name(facts, read.kind, slot) != Some(was.name) {
+            return false
+        }
+        if read.kind == lower.CONSTANT_VALUE {
+            if slot >= list.len(facts.const_raws) || facts.const_raws[slot] != read.slot {
+                return false
+            }
+        } else if read.kind == lower.HELD_PAYLOADS
+            || read.kind == lower.TARGETS
+            || read.slot != was.slot {
+            return false
+        }
+    }
+    true
+}
+
+fn prepare_delta_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    inputs: Inputs,
+    batch: Batch,
+    base: Digest,
+    i: u64,
+    mut p: lower.Program,
+    mut idx: check.LoweringIndex,
+) -> Option[DeltaBody] {
+    if saved_digest(inputs.facts, i, 2) != None {
+        return None
+    }
+    let leaf = saved_byte(inputs.facts, i, 3)
+    if leaf != 0 && leaf != lower.leaf_facts_only(m, c, mut p, i) {
+        return None
+    }
+    let mut proof = delta_proof(inputs, i)?
+    let id: u32 = ir.narrow(i)
+    if proof.base != base || !slot_matches(proof.pinned_slot, id) {
+        return None
+    }
+    let Ok(take core) = lower.core(m, c, id, mut p) else {
+        return None
+    }
+    if !list.is_empty(core.helpers)
+        || !same_outside(inputs.facts, proof, core)
+        || save_refs(m, c, p, mut idx, core.functions)? != proof.edges
+        || option.is_some(view proof.site) != !list.is_empty(core.body.sites) {
+        return None
+    }
+    let Some((encoder, _)) = view batch.next.prior else {
+        return None
+    }
+    let (
+        fingerprint,
+        take callees,
+    ) = canonical_digest(m, c, encoder, core.body, core.queries, id, target_tag(batch.target))?
+    proof.callees = save_refs(m, c, p, mut idx, callees)?
+    proof.fingerprint = fingerprint
+    let (mode, key) = compute_own_key(m, c, p, mut idx, i)?
+    proof.own_mode = mode
+    proof.own_key = key
+    proof.pinned_slot = pinned_slot(core.indexed, id)
+    let lower.Core(body: take body, queries: take queries, ..) = take core
+    proof.queries = take queries
+    Some(DeltaBody(body: take body, callees: take callees, proof: take proof))
+}
+
+fn delta_columns(
+    mut s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut batch: Batch,
+    hooks: bool,
+) -> Option[ColumnPlan] {
+    if !s.inputs.release_replay
+        || s.inputs.carry
+        || c.test_entry
+        || !list.is_empty(c.test_dispatch)
+        || s.retain_ir
+        || option.is_some(view s.assembly)
+        || !list.is_empty(s.roots)
+        || option.is_none(view batch.next.prior)
+        || !list.is_empty(s.inputs.left)
+        || list.len(s.inputs.fn_proofs) != list.len(c.signatures) {
+        return None
+    }
+    let mut at = clock_ns()
+    let mut spans = no_spans()
+    let mut plan = replace(mut s.inputs.facts.plan, None)?
+    let facts = view s.inputs.facts
+    if batch.omit_frames != plan.omit_frames
+        || batch.x86_v3 != plan.x86_v3
+        || facts.nf != list.len(m.functions)
+        || facts.around_all != c.around.all
+        || facts.files != c.around.files
+        || list.len(facts.unit_names) != list.len(m.units)
+        || plan.types_count != list.len(c.tys)
+        || plan.called != c.called
+        || plan.numbers != c.numbers
+        || plan.sources != c.source_numbers.numbers
+        || plan.task_offset != c.task_offset {
+        return None
+    }
+    for k in 0u64 .. list.len(m.units) {
+        if facts.unit_names[k] != m.units[k].name {
+            return None
+        }
+    }
+    for page in facts.backing {
+        if list.is_empty(page.data) {
+            return None
+        }
+    }
+    if list.is_empty(facts.fn_flags)
+        && list.len(facts.backing) != (list.len(facts.names) + LOWERING_ROWS - 1) / LOWERING_ROWS {
+        return None
+    }
+    let changed = check.plan_edits(m, c, lower.planned_calls(s.inputs.probes))?
+    let (
+        mut p,
+        mut idx,
+    ) = lower.resume_plan(
+        m,
+        c,
+        s.inputs.probes,
+        changed,
+        mut plan.columns,
+        addressing(batch.target),
+        s.check_all,
+    )?
+    let flags = lower.program_flags(
+        p,
+        batch.next.object,
+        target_tag(batch.target),
+        hooks,
+        false,
+        None,
+    )
+    if check.lowering_base(m, c, mut idx, flags) != plan.base
+        || check.fn_ids_view(idx) != facts.names
+        || check.signature_env_digest(m, c, mut idx) != facts.sig_env
+        || check.arc_payloads_key(m, c, mut idx) != facts.arc_payloads
+        || check.statics_pool_digest(c, mut idx) != plan.pool {
+        return None
+    }
+    for (ty, key) in p.table_ids {
+        if check.lowering_type_digest(m, c, mut idx, ty) != key {
+            return None
+        }
+    }
+    for k in 0u64 .. list.len(facts.const_ids) {
+        let id: u64 = int.widen(facts.const_raws[k])
+        if check.const_canonical_id(m, mut idx, id)? != facts.const_ids[k]
+            || check.const_value_key(m, c, mut idx, id)? != facts.const_vals[k] {
+            return None
+        }
+    }
+    for k in 0u64 .. list.len(facts.target_tys) {
+        let (ft, digest, literals, whole) = facts.target_tys[k]
+        if check.lowering_type_digest(m, c, mut idx, ft) != digest
+            || check.targets_key(m, c, idx, ft, literals, whole) != facts.target_vals[k] {
+            return None
+        }
+    }
+    for k in 0u64 .. list.len(p.helpers) {
+        let i = list.len(c.signatures) + k
+        let key = member_lowering_id(m, c, p, mut idx, i)?
+        let row = map.get(s.inputs.proofs, key)?
+        if row.own_key != helper_body_key(m, c, p, mut idx, i)? {
+            return None
+        }
+    }
+    lap(mut at, mut spans.probe)
+    let mut dirty: Map[u32, DeltaBody] = map.new()
+    for i in changed {
+        let body = prepare_delta_body(m, c, s.inputs, batch, plan.base, i, mut p, mut idx)?
+        ir.map_insert(mut dirty, ir.narrow(i), take body)
+    }
+    lap(mut at, mut spans.lower)
+    let mut clean: List[Option[member.Member]] = list.with_capacity(list.len(plan.order))
+    let mut replaced = 0u64
+    for row in plan.order {
+        if map.contains(dirty, row.id) {
+            replaced += 1
+            continue
+        }
+        let item = stored_member(mut batch, row.id, row.fingerprint, row.callees)?
+        if item.exec.frame != row.frame
+            || item.exec.leaf != row.leaf
+            || item.exec.guarded != row.guarded {
+            return None
+        }
+        ir.push(mut clean, Some(take item))
+    }
+    if replaced != list.len(changed) {
+        return None
+    }
+    lower.return_plan(mut p, mut plan.columns)
+    lap(mut at, mut spans.discover)
+    let base = plan.base
+    let mut cache = empty_fact_cache()
+    cache
+        .delta = Some(DeltaWork(
+        plan: take plan,
+        dirty: take dirty,
+        clean: take clean,
+        checked: replace(mut batch.next.checked, []),
+        spans: take spans,
+    ))
+    Some(ColumnPlan(
+        cache: take cache,
+        facts: no_saved_facts(),
+        decoded: 0,
+        target: batch.target,
+        object: batch.next.object,
+        base: Some(base),
+        program: take p,
+        index: take idx,
+        probes: lower.probes(),
+    ))
+}
+
+fn try_delta(
+    mut s: Session,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut batch: Batch,
+    hooks: bool,
+) {
+    if option.is_none(view s.inputs.facts.plan) || option.is_some(view s.columns) {
+        return
+    }
+    let served = replace(mut batch.next.served, [])
+    let checked = replace(mut batch.next.checked, [])
+    let reused = batch.next.reused
+    let ready = delta_columns(mut s, m, c, mut batch, hooks)
+    s.columns = take ready
+    batch.next.served = take served
+    batch.next.checked = take checked
+    batch.next.reused = reused
+}
+
+fn compile_delta(
+    mut s: Session,
+    mut batch: Batch,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    take work: DeltaWork,
+    mut members: List[member.Member],
+) -> Result[(), String] {
+    let DeltaWork(
+        plan: mut plan,
+        dirty: mut dirty,
+        clean: mut clean,
+        checked: take checked,
+        spans: take spans,
+    ) = take work
+    let n = list.len(c.signatures)
+    let mut at = clock_ns()
+    let mut scratch = backend_scratch()
+    batch.spans.probe += spans.probe
+    batch.spans.lower += spans.lower
+    batch.spans.discover += spans.discover
+    list.append(mut batch.next.checked, take checked)
+    let mut changes: List[(u64, FnDiscovery)] = []
+    let mut kept = 0u64
+    mark_lowered(mut batch.marks)
+    for k in 0u64 .. list.len(plan.order) {
+        let id = plan.order[k].id
+        if let Some(take changed) = map.remove(mut dirty, id) {
+            let DeltaBody(body: take body, callees: take callees, proof: take proof) = take changed
+            push_bare(mut batch, m, n, p, id)
+            batch.next.lowered += 1
+            let hit = stored_member(mut batch, id, proof.fingerprint, callees)
+            plan.order[k].fingerprint = proof.fingerprint
+            plan.order[k].callees = take callees
+            let item = if let Some(take found) = take hit {
+                let slot = list.len(batch.next.rows) - 1
+                batch.next.rows[slot].reused = true
+                record_reused_sample(mut batch, m, n, p, id)
+                take found
+            } else {
+                record_recomputed(mut batch, m, n, p, id, OwnInputChanged)
+                lap(mut at, mut batch.spans.facts)
+                let made = compile_body_job(
+                    m,
+                    c,
+                    body,
+                    id,
+                    batch.target,
+                    codegen(batch),
+                    false,
+                    mut batch.spans.passes,
+                    mut scratch,
+                )?
+                lap(mut at, mut batch.spans.compile)
+                take made
+            }
+            plan.order[k].frame = item.exec.frame
+            plan.order[k].leaf = item.exec.leaf
+            plan.order[k].guarded = item.exec.guarded
+            ir.push(mut changes, (int.widen(id), take proof))
+            ir.push(mut members, take item)
+        } else {
+            let item = option.unwrap(replace(mut clean[kept], None))
+            kept += 1
+            mark_replayed(mut batch, m, n, p, id)
+            ir.push(mut batch.next.served, id)
+            batch.next.reused += 1
+            ir.push(mut members, take item)
+        }
+        ir.map_insert(
+            mut batch.next.slots,
+            id,
+            (plan.order[k].fingerprint, ir.dup(plan.order[k].callees)),
+        )
+    }
+    batch.next.facts = replace(mut s.inputs.facts, no_saved_facts())
+    batch.next.probes = replace(mut s.inputs.probes, lower.probes())
+    batch.next.proofs = replace(mut s.inputs.proofs, map.new())
+    batch.next.fn_proofs = replace(mut s.inputs.fn_proofs, [])
+    for take (i, take proof) in take changes {
+        advance_delta(mut batch.next, m, c, i, take proof)
+    }
+    for k in 0u64 .. list.len(m.units) {
+        batch.next.facts.unit_lens[k] = m.units[k].len
+    }
+    batch.next.base = Some(plan.base)
+    plan.delta = true
+    batch.next.facts.plan = Some(take plan)
+    lap(mut at, mut batch.spans.discover)
+    mark_encoded(mut batch.marks)
+    batch.marks.attributed = true
+    worklog.phase("link")
+    Ok(())
 }
