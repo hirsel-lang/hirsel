@@ -3201,6 +3201,18 @@ pub fn deferred_index(
     []
 }
 
+fn lowering_data_range(pages: List[Blob], from: u64, to: u64) -> (u64, u64) {
+    let mut start = 0u64
+    for i in 0u64 .. from {
+        start += pages[i].1
+    }
+    let mut end = start
+    for i in from .. to {
+        end += pages[i].1
+    }
+    (start, end)
+}
+
 fn read_lowering(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
@@ -3213,29 +3225,76 @@ fn read_lowering(
     let header: std.codec.Codec[native.LoweringRoot] = std.codec.of()
     let probes: std.codec.Codec[lower.Probes] = std.codec.of()
     let layout: std.codec.Codec[native.SavedImage] = std.codec.of()
-    let data = history_pages(store, mut reader, pages.tables[LOWERING_INDEX])?
-    compile_stats.handled(mut timed, list.len(pages.tables[LOWERING_INDEX]), list.len(data))
-    let Ok(take catalog) = std.codec.decode(header, data) else {
+    let mut all: List[Blob] = []
+    let mut ranges: List[(u64, u64)] = []
+    let mut from = list.len(all)
+    for page in pages.tables[LOWERING_INDEX] {
+        list.push(mut all, page)
+    }
+    list.push(mut ranges, (from, list.len(all)))
+    from = list.len(all)
+    for page in pages.tables[PROBE_ROWS] {
+        list.push(mut all, page)
+    }
+    list.push(mut ranges, (from, list.len(all)))
+    from = list.len(all)
+    for page in pages.tables[PLAN_GRAPH] {
+        list.push(mut all, page)
+    }
+    list.push(mut ranges, (from, list.len(all)))
+    from = list.len(all)
+    for page in pages.tables[IMAGE_LAYOUT] {
+        list.push(mut all, page)
+    }
+    list.push(mut ranges, (from, list.len(all)))
+    from = list.len(all)
+    for page in pages.tables[IMAGE_SLOTS] {
+        list.push(mut all, page)
+    }
+    list.push(mut ranges, (from, list.len(all)))
+    // Discovery pages are allowed to be absent. Keep their original order and
+    // leave a missing slice empty, matching the old load_range behavior.
+    let mut discovery_present: List[bool] = list.with_capacity(list.len(pages.tables[DISCOVERIES]))
+    from = list.len(all)
+    let Some(snapshot) = view reader else {
         return None
     }
-    let rows = history_pages(store, mut reader, pages.tables[PROBE_ROWS])?
-    compile_stats.handled(mut timed, list.len(pages.tables[PROBE_ROWS]), list.len(rows))
-    let Ok(mut plan) = std.codec.decode(probes, rows) else {
+    for page in pages.tables[DISCOVERIES] {
+        if hbin_address(snapshot.index, page) == None {
+            list.push(mut discovery_present, false)
+        } else {
+            list.push(mut discovery_present, true)
+            list.push(mut all, page)
+        }
+    }
+    list.push(mut ranges, (from, list.len(all)))
+    let data = history_pages(store, mut reader, all)?
+    let index_range = lowering_data_range(all, ranges[0].0, ranges[0].1)
+    let index_data = list.slice(data, index_range.0, index_range.1)
+    compile_stats.handled(mut timed, list.len(pages.tables[LOWERING_INDEX]), list.len(index_data))
+    let Ok(take catalog) = std.codec.decode(header, index_data) else {
+        return None
+    }
+    let probe_range = lowering_data_range(all, ranges[1].0, ranges[1].1)
+    let probe_data = list.slice(data, probe_range.0, probe_range.1)
+    compile_stats.handled(mut timed, list.len(pages.tables[PROBE_ROWS]), list.len(probe_data))
+    let Ok(mut plan) = std.codec.decode(probes, probe_data) else {
         return None
     }
     let graph: std.codec.Codec[lower.PlanPage] = std.codec.of()
-    let graph_data = history_pages(store, mut reader, pages.tables[PLAN_GRAPH])?
+    let graph_range = lowering_data_range(all, ranges[2].0, ranges[2].1)
+    let graph_data = list.slice(data, graph_range.0, graph_range.1)
     let mut graph_at = 0u64
     for addr in pages.tables[PLAN_GRAPH] {
         let graph_end = graph_at + addr.1
         if graph_end > list.len(graph_data) {
             return None
         }
-        let data = list.slice(graph_data, graph_at, graph_end)
-        let Ok(take part) = std.codec.decode(graph, data) else {
+        let raw = list.slice(graph_data, graph_at, graph_end)
+        let Ok(take part) = std.codec.decode(graph, raw) else {
             return None
         }
-        compile_stats.handled(mut timed, 1, list.len(data))
+        compile_stats.handled(mut timed, 1, list.len(raw))
         lower.append_plan(mut plan, addr, take part)
         graph_at = graph_end
     }
@@ -3244,13 +3303,21 @@ fn read_lowering(
     }
     let mut image: Option[native.SavedImage] = None
     if !list.is_empty(pages.tables[IMAGE_LAYOUT]) {
-        let raw_layout = history_pages(store, mut reader, pages.tables[IMAGE_LAYOUT])
-        if let Some(take raw) = take raw_layout {
-            compile_stats.handled(mut timed, list.len(pages.tables[IMAGE_LAYOUT]), list.len(raw))
-            if let Ok(mut table) = std.codec.decode(layout, raw) {
-                if hbin_read_rows(
-                    store,
-                    mut reader,
+        let layout_range = lowering_data_range(all, ranges[3].0, ranges[3].1)
+        let raw_layout = list.slice(data, layout_range.0, layout_range.1)
+        {
+            compile_stats.handled(
+                mut timed,
+                list.len(pages.tables[IMAGE_LAYOUT]),
+                list.len(raw_layout),
+            )
+            if let Ok(mut table) = std.codec.decode(layout, raw_layout) {
+                if hbin_decode_rows(
+                    list.slice(
+                        data,
+                        lowering_data_range(all, ranges[4].0, ranges[4].1).0,
+                        lowering_data_range(all, ranges[4].0, ranges[4].1).1,
+                    ),
                     pages.tables[IMAGE_SLOTS],
                     mut table.rows,
                     mut timed,
@@ -3265,9 +3332,19 @@ fn read_lowering(
     if count != list.len(pages.tables[DISCOVERIES]) {
         return None
     }
+    let mut discovery_at = ranges[5].0
     for k in 0u64 .. count {
         let page = pages.tables[DISCOVERIES][k]
-        let data = load_range(store, mut reader, page, 1, k, mut timed)
+        let data = if discovery_present[k] {
+            let range = lowering_data_range(all, discovery_at, discovery_at + 1)
+            let raw = ir.dup(list.slice(data, range.0, range.1))
+            discovery_at += 1
+            compile_stats.handled(mut timed, 1, list.len(raw))
+            raw
+        } else {
+            compile_stats.handled(mut timed, 1, 0)
+            []
+        }
         native.accept_index_slice(mut saved, page, take data)
     }
     Some(take saved)
