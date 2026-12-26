@@ -34,15 +34,450 @@ pub type EdgeRouteError: send =
     | EdgeInvalidPolicy
     | EdgeChallengeForIp(String)
 
-type EdgeHostClaim = HttpPaths(Map[String, bool]) | WholeName
+type HttpPathSet {
+    paths: Map[String, bool],
+    public_count: u64,
+    private_count: u64,
+}
+
+type EdgeHostClaim = HttpPaths(HttpPathSet) | WholeName
+
+type EdgeNameEntry {
+    challenge: EdgeChallenge,
+    claim: EdgeHostClaim,
+}
 
 /// Accumulates the names and paths of every route a caller admits.
 pub opaque type EdgeRouteClaims {
-    names: Map[String, (EdgeChallenge, EdgeHostClaim)],
+    names: Map[String, EdgeNameEntry],
 }
 
 pub fn edge_route_claims() -> EdgeRouteClaims {
     EdgeRouteClaims(names: map.new())
+}
+
+fn empty_path_set() -> HttpPathSet {
+    HttpPathSet(paths: map.new(), public_count: 0u64, private_count: 0u64)
+}
+
+fn path_set_insert(mut set: HttpPathSet, take path: String, private: bool) {
+    if private {
+        set.private_count += 1
+    } else {
+        set.public_count += 1
+    }
+    map.insert(mut set.paths, take path, private)
+}
+
+fn path_set_merge(mut dst: HttpPathSet, src: HttpPathSet) {
+    for (prefix, private) in src.paths {
+        map.insert(mut dst.paths, clone(prefix), private)
+    }
+    dst.public_count += src.public_count
+    dst.private_count += src.private_count
+}
+
+fn path_set_conflicts(set: HttpPathSet, path: String, private: bool) -> bool {
+    if map.contains(set.paths, path) {
+        return true
+    }
+    if !private {
+        if set.private_count == 0 {
+            return false
+        }
+        if map.len(set.paths) <= 4 {
+            for (prior, hidden) in set.paths {
+                if hidden && contains_path(prior, path) {
+                    return true
+                }
+            }
+            return false
+        }
+        if let Some(true) = map.get(set.paths, "/") {
+            return true
+        }
+        let raw = string.as_bytes(path)
+        let n = list.len(raw)
+        let mut k = 1u64
+        while k < n {
+            if raw[k] == b'/' {
+                if let Some(true) = map.get(set.paths, string.slice(path, 0, k)) {
+                    return true
+                }
+            }
+            k += 1
+        }
+        return false
+    }
+    if set.public_count == 0 {
+        return false
+    }
+    if path == "/" {
+        return true
+    }
+    for (prior, hidden) in set.paths {
+        if !hidden && contains_path(path, prior) {
+            return true
+        }
+    }
+    false
+}
+
+fn path_view(prefix: Option[String]) -> View[String] in prefix noalloc {
+    match prefix {
+        Some(path) => view path,
+        None => "/",
+    }
+}
+
+fn route_score(prefix: Option[String]) -> u64 noalloc {
+    match prefix {
+        Some(p) => list.len(string.as_bytes(p)) + 1,
+        None => 1u64,
+    }
+}
+
+fn validate_name(named: EdgeClaimName) -> Result[String, EdgeRouteError] {
+    let name = view named.name
+    if let Ok(_) = net.parse_ip(name) {
+        if named.challenge == Dns01 {
+            return Error(EdgeChallengeForIp(string.from(name)))
+        }
+    } else if !name_valid(name) {
+        return Error(EdgeInvalidName(string.from(name)))
+    }
+    let mut lower = string.from(name)
+    string.make_ascii_lower(mut lower)
+    Ok(take lower)
+}
+
+fn insert_or_merge_single(
+    mut claims: EdgeRouteClaims,
+    take lower: String,
+    challenge: EdgeChallenge,
+    path: String,
+    private: bool,
+) {
+    let updated = map.update(
+        mut claims.names,
+        lower,
+        scoped fn(mut entry: EdgeNameEntry) {
+            if let HttpPaths(mut set) = entry.claim {
+                path_set_insert(mut set, string.from(path), private)
+            }
+        },
+    )
+    if option.is_none(updated) {
+        let mut set = empty_path_set()
+        path_set_insert(mut set, string.from(path), private)
+        map.insert(
+            mut claims.names,
+            take lower,
+            EdgeNameEntry(challenge, claim: HttpPaths(take set)),
+        )
+    }
+}
+
+fn insert_or_merge_set(
+    mut claims: EdgeRouteClaims,
+    take lower: String,
+    challenge: EdgeChallenge,
+    set: HttpPathSet,
+) {
+    let updated = map.update(
+        mut claims.names,
+        lower,
+        scoped fn(mut entry: EdgeNameEntry) {
+            if let HttpPaths(mut earlier) = entry.claim {
+                path_set_merge(mut earlier, set)
+            }
+        },
+    )
+    if option.is_none(updated) {
+        map.insert(
+            mut claims.names,
+            take lower,
+            EdgeNameEntry(challenge, claim: HttpPaths(clone(set))),
+        )
+    }
+}
+
+fn claim_single_http_only(
+    mut claims: EdgeRouteClaims,
+    names: List[EdgeClaimName],
+    path: String,
+    private: bool,
+) -> Result[(), EdgeRouteError] {
+    let n = list.len(names)
+    if n == 0 {
+        return Error(EdgeNoNames)
+    }
+    if n == 1 {
+        let named = names[0]
+        let lower = validate_name(named)?
+        if let Some(existing) = map.get(claims.names, lower) {
+            if existing.challenge != named.challenge {
+                return Error(EdgeNameTaken(take lower))
+            }
+            let HttpPaths(old) = view existing.claim else {
+                return Error(EdgeNameTaken(take lower))
+            }
+            if path_set_conflicts(old, path, private) {
+                return Error(EdgeNameTaken(take lower))
+            }
+            let _ = map.update(
+                mut claims.names,
+                lower,
+                scoped fn(mut entry: EdgeNameEntry) {
+                    if let HttpPaths(mut set) = entry.claim {
+                        path_set_insert(mut set, string.from(path), private)
+                    }
+                },
+            )
+            return Ok(())
+        }
+        let mut set = empty_path_set()
+        path_set_insert(mut set, string.from(path), private)
+        map.insert(
+            mut claims.names,
+            take lower,
+            EdgeNameEntry(challenge: named.challenge, claim: HttpPaths(take set)),
+        )
+        return Ok(())
+    }
+    let mut seen: Map[String, ()] = map.new()
+    let mut lowered: List[(String, EdgeChallenge)] = list.with_capacity(n)
+    for named in names {
+        let lower = validate_name(named)?
+        if map.contains(seen, lower) {
+            return Error(EdgeNameTaken(take lower))
+        }
+        if let Some(existing) = map.get(claims.names, lower) {
+            if existing.challenge != named.challenge {
+                return Error(EdgeNameTaken(take lower))
+            }
+            let HttpPaths(old) = view existing.claim else {
+                return Error(EdgeNameTaken(take lower))
+            }
+            if path_set_conflicts(old, path, private) {
+                return Error(EdgeNameTaken(take lower))
+            }
+        }
+        map.insert(mut seen, clone(lower), ())
+        list.push(mut lowered, (take lower, named.challenge))
+    }
+    for (name, challenge) in lowered {
+        insert_or_merge_single(mut claims, clone(name), challenge, path, private)
+    }
+    Ok(())
+}
+
+fn claim_single_http_names(
+    mut claims: EdgeRouteClaims,
+    names: List[EdgeClaimName],
+    path: String,
+    private: bool,
+) -> Result[List[String], EdgeRouteError] {
+    let n = list.len(names)
+    if n == 0 {
+        return Error(EdgeNoNames)
+    }
+    if n == 1 {
+        let named = names[0]
+        let lower = validate_name(named)?
+        if let Some(existing) = map.get(claims.names, lower) {
+            if existing.challenge != named.challenge {
+                return Error(EdgeNameTaken(take lower))
+            }
+            let HttpPaths(old) = view existing.claim else {
+                return Error(EdgeNameTaken(take lower))
+            }
+            if path_set_conflicts(old, path, private) {
+                return Error(EdgeNameTaken(take lower))
+            }
+            let _ = map.update(
+                mut claims.names,
+                lower,
+                scoped fn(mut entry: EdgeNameEntry) {
+                    if let HttpPaths(mut set) = entry.claim {
+                        path_set_insert(mut set, string.from(path), private)
+                    }
+                },
+            )
+            return Ok([take lower])
+        }
+        let out: List[String] = [clone(lower)]
+        let mut set = empty_path_set()
+        path_set_insert(mut set, string.from(path), private)
+        map.insert(
+            mut claims.names,
+            take lower,
+            EdgeNameEntry(challenge: named.challenge, claim: HttpPaths(take set)),
+        )
+        return Ok(take out)
+    }
+    let mut seen: Map[String, ()] = map.new()
+    let mut lowered: List[(String, EdgeChallenge)] = list.with_capacity(n)
+    for named in names {
+        let lower = validate_name(named)?
+        if map.contains(seen, lower) {
+            return Error(EdgeNameTaken(take lower))
+        }
+        if let Some(existing) = map.get(claims.names, lower) {
+            if existing.challenge != named.challenge {
+                return Error(EdgeNameTaken(take lower))
+            }
+            let HttpPaths(old) = view existing.claim else {
+                return Error(EdgeNameTaken(take lower))
+            }
+            if path_set_conflicts(old, path, private) {
+                return Error(EdgeNameTaken(take lower))
+            }
+        }
+        map.insert(mut seen, clone(lower), ())
+        list.push(mut lowered, (take lower, named.challenge))
+    }
+    let mut out: List[String] = list.with_capacity(n)
+    for (name, challenge) in lowered {
+        list.push(mut out, clone(name))
+        insert_or_merge_single(mut claims, clone(name), challenge, path, private)
+    }
+    Ok(take out)
+}
+
+fn claim_set_http_names(
+    mut claims: EdgeRouteClaims,
+    names: List[EdgeClaimName],
+    take set: HttpPathSet,
+) -> Result[List[String], EdgeRouteError] {
+    let n = list.len(names)
+    if n == 0 {
+        return Error(EdgeNoNames)
+    }
+    if n == 1 {
+        let named = names[0]
+        let lower = validate_name(named)?
+        if let Some(existing) = map.get(claims.names, lower) {
+            if existing.challenge != named.challenge {
+                return Error(EdgeNameTaken(take lower))
+            }
+            let HttpPaths(old) = view existing.claim else {
+                return Error(EdgeNameTaken(take lower))
+            }
+            for (prefix, private) in set.paths {
+                if path_set_conflicts(old, prefix, private) {
+                    return Error(EdgeNameTaken(take lower))
+                }
+            }
+            let _ = map.update(
+                mut claims.names,
+                lower,
+                scoped fn(mut entry: EdgeNameEntry) {
+                    if let HttpPaths(mut earlier) = entry.claim {
+                        path_set_merge(mut earlier, set)
+                    }
+                },
+            )
+            return Ok([take lower])
+        }
+        let out: List[String] = [clone(lower)]
+        map.insert(
+            mut claims.names,
+            take lower,
+            EdgeNameEntry(challenge: named.challenge, claim: HttpPaths(take set)),
+        )
+        return Ok(take out)
+    }
+    let mut seen: Map[String, ()] = map.new()
+    let mut lowered: List[(String, EdgeChallenge)] = list.with_capacity(n)
+    for named in names {
+        let lower = validate_name(named)?
+        if map.contains(seen, lower) {
+            return Error(EdgeNameTaken(take lower))
+        }
+        if let Some(existing) = map.get(claims.names, lower) {
+            if existing.challenge != named.challenge {
+                return Error(EdgeNameTaken(take lower))
+            }
+            let HttpPaths(old) = view existing.claim else {
+                return Error(EdgeNameTaken(take lower))
+            }
+            for (prefix, private) in set.paths {
+                if path_set_conflicts(old, prefix, private) {
+                    return Error(EdgeNameTaken(take lower))
+                }
+            }
+        }
+        map.insert(mut seen, clone(lower), ())
+        list.push(mut lowered, (take lower, named.challenge))
+    }
+    let mut out: List[String] = list.with_capacity(n)
+    for (name, challenge) in lowered {
+        list.push(mut out, clone(name))
+        insert_or_merge_set(mut claims, clone(name), challenge, set)
+    }
+    Ok(take out)
+}
+
+fn claim_existing_single_path(
+    mut claims: EdgeRouteClaims,
+    lowered_names: List[String],
+    path: String,
+    private: bool,
+) -> Result[(), EdgeRouteError] {
+    for lname in lowered_names {
+        if let Some(existing) = map.get(claims.names, lname) {
+            let HttpPaths(old) = view existing.claim else {
+                return Error(EdgeNameTaken(string.from(lname)))
+            }
+            if path_set_conflicts(old, path, private) {
+                return Error(EdgeNameTaken(string.from(lname)))
+            }
+        }
+    }
+    for lname in lowered_names {
+        let _ = map.update(
+            mut claims.names,
+            lname,
+            scoped fn(mut entry: EdgeNameEntry) {
+                if let HttpPaths(mut set) = entry.claim {
+                    path_set_insert(mut set, string.from(path), private)
+                }
+            },
+        )
+    }
+    Ok(())
+}
+
+fn claim_existing_set_paths(
+    mut claims: EdgeRouteClaims,
+    lowered_names: List[String],
+    set: HttpPathSet,
+) -> Result[(), EdgeRouteError] {
+    for lname in lowered_names {
+        if let Some(existing) = map.get(claims.names, lname) {
+            let HttpPaths(old) = view existing.claim else {
+                return Error(EdgeNameTaken(string.from(lname)))
+            }
+            for (prefix, private) in set.paths {
+                if path_set_conflicts(old, prefix, private) {
+                    return Error(EdgeNameTaken(string.from(lname)))
+                }
+            }
+        }
+    }
+    for lname in lowered_names {
+        let _ = map.update(
+            mut claims.names,
+            lname,
+            scoped fn(mut entry: EdgeNameEntry) {
+                if let HttpPaths(mut earlier) = entry.claim {
+                    path_set_merge(mut earlier, set)
+                }
+            },
+        )
+    }
+    Ok(())
 }
 
 /// Claim HTTP routes on `names`. Refused: no names, no paths, an invalid prefix, and
@@ -55,21 +490,29 @@ pub fn claim_http(
     if list.len(names) == 0 {
         return Error(EdgeNoNames)
     }
-    if list.len(paths) == 0 {
+    let pn = list.len(paths)
+    if pn == 0 {
         return Error(EdgeInvalidPolicy)
     }
-    let mut keys: Map[String, bool] = map.new()
+    if pn == 1 {
+        let p = paths[0]
+        if !prefix_valid(p.prefix) {
+            return Error(EdgeInvalidPolicy)
+        }
+        return claim_single_http_only(mut claims, names, path_view(p.prefix), p.private)
+    }
+    let mut set = empty_path_set()
     for p in paths {
         if !prefix_valid(p.prefix) {
             return Error(EdgeInvalidPolicy)
         }
-        let path = claim_path(p.prefix)
-        if paths_conflict(keys, path, p.private) {
+        let path = path_view(p.prefix)
+        if path_set_conflicts(set, path, p.private) {
             return Error(EdgeInvalidPolicy)
         }
-        map.insert(mut keys, take path, p.private)
+        path_set_insert(mut set, string.from(path), p.private)
     }
-    claim_names(mut claims, names, HttpPaths(take keys))
+    claim_names(mut claims, names, HttpPaths(take set))
 }
 
 /// Claim `names` whole, for a stream or TURN relay: no other route may share them.
@@ -86,75 +529,97 @@ pub fn claim_origin(
     mut claims: EdgeRouteClaims,
     names: List[EdgeClaimName],
 ) -> Result[(), EdgeRouteError] {
-    claim_names(mut claims, names, HttpPaths(map.new()))
+    claim_names(mut claims, names, HttpPaths(empty_path_set()))
 }
 
 fn claim_names(
     mut claims: EdgeRouteClaims,
     names: List[EdgeClaimName],
-    claim: EdgeHostClaim,
+    take claim: EdgeHostClaim,
 ) -> Result[(), EdgeRouteError] {
-    if list.len(names) == 0 {
+    let n = list.len(names)
+    if n == 0 {
         return Error(EdgeNoNames)
     }
-    let mut lowered: Map[String, EdgeChallenge] = map.new()
-    for named in names {
-        let name = named.name
-        if let Ok(_) = net.parse_ip(name) {
-            if named.challenge == Dns01 {
-                return Error(EdgeChallengeForIp(string.from(name)))
+    if n == 1 {
+        let named = names[0]
+        let lower = validate_name(named)?
+        if let Some(existing) = map.get(claims.names, lower) {
+            if existing.challenge != named.challenge {
+                return Error(EdgeNameTaken(take lower))
             }
-        } else if !name_valid(name) {
-            return Error(EdgeInvalidName(string.from(name)))
+            let (HttpPaths(old), HttpPaths(new)) = (view existing.claim, view claim) else {
+                return Error(EdgeNameTaken(take lower))
+            }
+            for (prefix, private) in new.paths {
+                if path_set_conflicts(old, prefix, private) {
+                    return Error(EdgeNameTaken(take lower))
+                }
+            }
+            let _ = map.update(
+                mut claims.names,
+                lower,
+                scoped fn(mut entry: EdgeNameEntry) {
+                    if let HttpPaths(mut earlier) = entry.claim {
+                        if let HttpPaths(new) = view claim {
+                            path_set_merge(mut earlier, new)
+                        }
+                    }
+                },
+            )
+            return Ok(())
         }
-        let mut lower = string.from(name)
-        string.make_ascii_lower(mut lower)
-        if map.contains(lowered, lower) {
+        map.insert(
+            mut claims.names,
+            take lower,
+            EdgeNameEntry(challenge: named.challenge, claim: take claim),
+        )
+        return Ok(())
+    }
+    let mut seen: Map[String, ()] = map.new()
+    let mut lowered: List[(String, EdgeChallenge)] = list.with_capacity(n)
+    for named in names {
+        let lower = validate_name(named)?
+        if map.contains(seen, lower) {
             return Error(EdgeNameTaken(take lower))
         }
-        if let Some((challenge, previous)) = map.get(claims.names, lower) {
-            if challenge != named.challenge {
+        if let Some(existing) = map.get(claims.names, lower) {
+            if existing.challenge != named.challenge {
                 return Error(EdgeNameTaken(take lower))
             }
-            let (HttpPaths(old), HttpPaths(new)) = (view previous, view claim) else {
+            let (HttpPaths(old), HttpPaths(new)) = (view existing.claim, view claim) else {
                 return Error(EdgeNameTaken(take lower))
             }
-            for (prefix, private) in new {
-                if paths_conflict(old, prefix, private) {
+            for (prefix, private) in new.paths {
+                if path_set_conflicts(old, prefix, private) {
                     return Error(EdgeNameTaken(take lower))
                 }
             }
         }
-        map.insert(mut lowered, take lower, named.challenge)
+        map.insert(mut seen, clone(lower), ())
+        list.push(mut lowered, (take lower, named.challenge))
     }
     for (name, challenge) in lowered {
-        let combined = match map.remove(mut claims.names, name) {
-            Some((_, HttpPaths(take earlier))) => {
-                let mut paths = take earlier
-                if let HttpPaths(new) = view claim {
-                    for (prefix, private) in new {
-                        map.insert(mut paths, clone(prefix), private)
+        let updated = map.update(
+            mut claims.names,
+            name,
+            scoped fn(mut entry: EdgeNameEntry) {
+                if let HttpPaths(mut earlier) = entry.claim {
+                    if let HttpPaths(new) = view claim {
+                        path_set_merge(mut earlier, new)
                     }
                 }
-                HttpPaths(take paths)
             },
-            _ => clone(claim),
+        )
+        if option.is_none(updated) {
+            map.insert(
+                mut claims.names,
+                string.from(name),
+                EdgeNameEntry(challenge, claim: clone(claim)),
+            )
         }
-        map.insert(mut claims.names, string.from(name), (challenge, take combined))
     }
     Ok(())
-}
-
-fn paths_conflict(paths: Map[String, bool], path: String, private: bool) -> bool {
-    if map.contains(paths, path) {
-        return true
-    }
-    for (prior, hidden) in paths {
-        if route_shadows(prior, hidden, path, private) {
-            return true
-        }
-    }
-    false
 }
 
 /// Whether a public and a private prefix on one name collide: the public one is the
@@ -171,13 +636,20 @@ pub fn route_shadows(left: String, left_private: bool, right: String, right_priv
 
 /// Whether `child` is `parent` or lies beneath it on a segment boundary.
 pub fn contains_path(parent: String, child: String) -> bool {
-    if parent == "/" {
+    let p = string.as_bytes(parent)
+    let plen = list.len(p)
+    if plen == 1 && p[0] == b'/' {
         return true
     }
-    let Some(suffix) = string.strip_prefix(child, parent) else {
+    let c = string.as_bytes(child)
+    let clen = list.len(c)
+    if clen < plen {
         return false
     }
-    suffix == "" || string.starts_with(suffix, "/")
+    if clen > plen && c[plen] != b'/' {
+        return false
+    }
+    list.slice(c, 0, plen) == p
 }
 
 /// The path a prefix claims: the prefix itself, or `/` for the fallback.
@@ -201,17 +673,31 @@ pub fn prefix_valid(prefix: Option[String]) -> bool {
 /// space or non-ASCII byte, percent-encodes only bytes that need it, with uppercase
 /// hex digits, and has no empty, `.` or `..` segment.
 pub fn canonical_path(path: Bytes) -> bool {
-    if list.len(path) == 0 || path[0] != b'/' {
+    let n = list.len(path)
+    if n == 0 || path[0] != b'/' {
         return false
     }
-    let mut at = 0u64
-    while at < list.len(path) {
+    let mut at = 1u64
+    let mut seg_start = 1u64
+    let mut has_percent = false
+    while at < n {
         let c = path[at]
+        if c == b'/' {
+            let seg_len = at - seg_start
+            if seg_len == 0
+                || (seg_len == 1 && path[seg_start] == b'.')
+                || (seg_len == 2 && path[seg_start] == b'.' && path[seg_start + 1] == b'.') {
+                return false
+            }
+            at += 1
+            seg_start = at
+            continue
+        }
         if c == b'#' || c == b'?' || c == b'\\' || c <= 32u8 || c >= 127u8 {
             return false
         }
         if c == b'%' {
-            let Ok((byte, end)) = uri.decode_next(path, at, list.len(path)) else {
+            let Ok((byte, end)) = uri.decode_next(path, at, n) else {
                 return false
             }
             if byte == b'/'
@@ -224,10 +710,19 @@ pub fn canonical_path(path: Bytes) -> bool {
                 || path[at + 2] >= b'a' {
                 return false
             }
+            has_percent = true
             at = end
         } else {
             at += 1
         }
+    }
+    let tail_len = n - seg_start
+    if (tail_len == 1 && path[seg_start] == b'.')
+        || (tail_len == 2 && path[seg_start] == b'.' && path[seg_start + 1] == b'.') {
+        return false
+    }
+    if !has_percent {
+        return true
     }
     let mut segments: List[String] = list.new()
     match router.request_segments(mut segments, path) {
@@ -236,20 +731,11 @@ pub fn canonical_path(path: Bytes) -> bool {
     }
 }
 
-/// A DNS name of at most 253 bytes, optionally `*.` and then letters, digits and
-/// inner hyphens in labels of 1 to 63 bytes. An IP literal is not a DNS name.
-pub fn name_valid(name: String) -> bool {
-    let label = match string.strip_prefix(name, "*.") {
-        Some(suffix) => string.from(suffix),
-        None => string.from(name),
-    }
+fn name_label_valid(label: String) -> bool {
     if let Ok(_) = net.parse_ip(label) {
         return false
     }
     let raw = string.as_bytes(label)
-    if list.len(string.as_bytes(name)) > 253 {
-        return false
-    }
     let mut width = 0u64
     let mut last_hyphen = false
     for b in raw {
@@ -269,6 +755,18 @@ pub fn name_valid(name: String) -> bool {
         }
     }
     width > 0 && !last_hyphen
+}
+
+/// A DNS name of at most 253 bytes, optionally `*.` and then letters, digits and
+/// inner hyphens in labels of 1 to 63 bytes. An IP literal is not a DNS name.
+pub fn name_valid(name: String) -> bool {
+    if list.len(string.as_bytes(name)) > 253 {
+        return false
+    }
+    match string.strip_prefix(name, "*.") {
+        Some(suffix) => name_label_valid(suffix),
+        None => name_label_valid(name),
+    }
 }
 
 /// An address a relay may be reached on: any but the unspecified one.
@@ -339,17 +837,111 @@ pub type EdgeSiteError: send =
     | EdgeSiteUnknown(String)
     | EdgeSiteWidens(String, String)
 
+fn dest_hash(s: String) -> u64 noalloc {
+    let b = string.as_bytes(s)
+    check.xxh3(b, 0u64, list.len(b))
+}
+
+fn find_head_linear(
+    routes: List[EdgeSiteRoute],
+    heads: List[u64],
+    key: String,
+) -> Option[u64] noalloc {
+    let n = list.len(heads)
+    let mut d = 0u64
+    while d < n {
+        if routes[heads[d]].destination == key {
+            return Some(d)
+        }
+        d += 1
+    }
+    None
+}
+
 /// The site's destinations in order of first appearance.
 pub fn site_destinations(site: EdgeSite) -> List[String] {
-    let mut seen: Map[String, ()] = map.new()
-    let mut out: List[String] = list.new()
-    for route in site.routes {
-        if !map.contains(seen, route.destination) {
-            map.insert(mut seen, clone(route.destination), ())
-            list.push(mut out, clone(route.destination))
+    let n = list.len(site.routes)
+    if n == 0 {
+        return list.new()
+    }
+    if n == 1 {
+        return [clone(site.routes[0].destination)]
+    }
+    if n == 2 {
+        let d0 = site.routes[0].destination
+        let d1 = site.routes[1].destination
+        if d0 == d1 {
+            return [clone(d0)]
         }
+        return [clone(d0), clone(d1)]
+    }
+    let mut out: List[String] = list.with_capacity(
+        if n < 4 {
+            n
+        } else {
+            4
+        },
+    )
+    let mut i = 0u64
+    while i < n {
+        let dest = site.routes[i].destination
+        if !list.contains(out, dest) {
+            list.push(mut out, clone(dest))
+            if list.len(out) == 4 && i + 1 < n {
+                let mut seen: Map[u64, u64] = map.new()
+                for j in 0u64 .. 4 {
+                    let hj = dest_hash(out[j])
+                    if !map.contains(seen, hj) {
+                        map.insert(mut seen, hj, j)
+                    }
+                }
+                i += 1
+                while i < n {
+                    let next_dest = site.routes[i].destination
+                    let h = dest_hash(next_dest)
+                    match map.get(seen, h) {
+                        Some(idx) => {
+                            if out[idx] != next_dest && !list.contains(out, next_dest) {
+                                list.push(mut out, clone(next_dest))
+                            }
+                        },
+                        None => {
+                            let idx = list.len(out)
+                            map.insert(mut seen, h, idx)
+                            list.push(mut out, clone(next_dest))
+                        },
+                    }
+                    i += 1
+                }
+                return take out
+            }
+        }
+        i += 1
     }
     take out
+}
+
+fn build_group_path_set(
+    routes: List[EdgeSiteRoute],
+    next_route: List[u64],
+    head: u64,
+    n: u64,
+) -> Result[HttpPathSet, EdgeRouteError] {
+    let mut set = empty_path_set()
+    let mut idx = head
+    while idx < n {
+        let p = routes[idx].path
+        if !prefix_valid(p.prefix) {
+            return Error(EdgeInvalidPolicy)
+        }
+        let path = path_view(p.prefix)
+        if path_set_conflicts(set, path, p.private) {
+            return Error(EdgeInvalidPolicy)
+        }
+        path_set_insert(mut set, string.from(path), p.private)
+        idx = next_route[idx]
+    }
+    Ok(take set)
 }
 
 /// Claim every destination's routes of the site in `claims`, which the caller shares
@@ -359,22 +951,236 @@ pub fn claim_site(
     mut claims: EdgeRouteClaims,
     site: EdgeSite,
 ) -> Result[List[String], EdgeSiteError] {
-    let destinations = site_destinations(site)
-    if list.len(destinations) == 0 {
+    let n = list.len(site.routes)
+    if n == 0 {
         return Error(EdgeSiteEmpty)
     }
-    for destination in destinations {
-        let mut paths: List[EdgeClaimPath] = list.new()
-        for route in site.routes {
-            if route.destination == destination {
-                list.push(mut paths, clone(route.path))
+    if n == 1 {
+        let route = site.routes[0]
+        if list.len(site.names) == 0 {
+            return Error(EdgeSiteRefused(string.from(route.destination), EdgeNoNames))
+        }
+        if !prefix_valid(route.path.prefix) {
+            return Error(EdgeSiteRefused(string.from(route.destination), EdgeInvalidPolicy))
+        }
+        if let Error(
+            take e,
+        ) = claim_single_http_only(
+            mut claims,
+            site.names,
+            path_view(route.path.prefix),
+            route.path.private,
+        ) {
+            return Error(EdgeSiteRefused(string.from(route.destination), take e))
+        }
+        return Ok([clone(route.destination)])
+    }
+    if n == 2 {
+        let r0 = site.routes[0]
+        let r1 = site.routes[1]
+        if list.len(site.names) == 0 {
+            return Error(EdgeSiteRefused(string.from(r0.destination), EdgeNoNames))
+        }
+        if r0.destination == r1.destination {
+            if !prefix_valid(r0.path.prefix) || !prefix_valid(r1.path.prefix) {
+                return Error(EdgeSiteRefused(string.from(r0.destination), EdgeInvalidPolicy))
+            }
+            let p0 = path_view(r0.path.prefix)
+            let p1 = path_view(r1.path.prefix)
+            if p0 == p1 || route_shadows(p0, r0.path.private, p1, r1.path.private) {
+                return Error(EdgeSiteRefused(string.from(r0.destination), EdgeInvalidPolicy))
+            }
+            let mut set = empty_path_set()
+            path_set_insert(mut set, string.from(p0), r0.path.private)
+            path_set_insert(mut set, string.from(p1), r1.path.private)
+            if let Error(take e) = claim_names(mut claims, site.names, HttpPaths(take set)) {
+                return Error(EdgeSiteRefused(string.from(r0.destination), take e))
+            }
+            return Ok([clone(r0.destination)])
+        }
+        if !prefix_valid(r0.path.prefix) {
+            return Error(EdgeSiteRefused(string.from(r0.destination), EdgeInvalidPolicy))
+        }
+        let lowered = match claim_single_http_names(
+            mut claims,
+            site.names,
+            path_view(r0.path.prefix),
+            r0.path.private,
+        ) {
+            Ok(take names) => take names,
+            Error(take e) => return Error(EdgeSiteRefused(string.from(r0.destination), take e)),
+        }
+        if !prefix_valid(r1.path.prefix) {
+            return Error(EdgeSiteRefused(string.from(r1.destination), EdgeInvalidPolicy))
+        }
+        if let Error(
+            take e,
+        ) = claim_existing_single_path(
+            mut claims,
+            lowered,
+            path_view(r1.path.prefix),
+            r1.path.private,
+        ) {
+            return Error(EdgeSiteRefused(string.from(r1.destination), take e))
+        }
+        return Ok([clone(r0.destination), clone(r1.destination)])
+    }
+    let mut next_route: List[u64] = list.new()
+    list.fill(mut next_route, n, n)
+    let mut group_heads: List[u64] = list.new()
+    let mut group_tails: List[u64] = list.new()
+    if n <= 8 {
+        list.reserve(mut group_heads, n)
+        list.reserve(mut group_tails, n)
+        for i in 0 .. n {
+            let dest = site.routes[i].destination
+            let mut found = n
+            let mut d = 0u64
+            let dcount = list.len(group_heads)
+            while d < dcount {
+                if site.routes[group_heads[d]].destination == dest {
+                    found = d
+                    break
+                }
+                d += 1
+            }
+            if found < n {
+                let tail = group_tails[found]
+                next_route[tail] = i
+                group_tails[found] = i
+            } else {
+                list.push(mut group_heads, i)
+                list.push(mut group_tails, i)
             }
         }
-        if let Error(take e) = claim_http(mut claims, site.names, paths) {
-            return Error(EdgeSiteRefused(string.from(destination), take e))
+    } else {
+        let mut dest_index: Map[u64, u64] = map.new()
+        for i in 0 .. n {
+            let dest = site.routes[i].destination
+            let h = dest_hash(dest)
+            match map.get(dest_index, h) {
+                Some(d) => {
+                    let dv: u64 = d
+                    let matched: Option[u64] = if site.routes[group_heads[dv]].destination == dest {
+                        Some(dv)
+                    } else {
+                        find_head_linear(site.routes, group_heads, dest)
+                    }
+                    match matched {
+                        Some(found) => {
+                            let tail = group_tails[found]
+                            next_route[tail] = i
+                            group_tails[found] = i
+                        },
+                        None => {
+                            list.push(mut group_heads, i)
+                            list.push(mut group_tails, i)
+                        },
+                    }
+                },
+                None => {
+                    let d = list.len(group_heads)
+                    map.insert(mut dest_index, h, d)
+                    list.push(mut group_heads, i)
+                    list.push(mut group_tails, i)
+                },
+            }
         }
     }
-    Ok(take destinations)
+    let head0 = group_heads[0]
+    let dest0 = site.routes[head0].destination
+    if list.len(site.names) == 0 {
+        return Error(EdgeSiteRefused(string.from(dest0), EdgeNoNames))
+    }
+    let dcount = list.len(group_heads)
+    if dcount == 1 {
+        let set0 = match build_group_path_set(site.routes, next_route, head0, n) {
+            Ok(take set) => take set,
+            Error(take e) => return Error(EdgeSiteRefused(string.from(dest0), take e)),
+        }
+        if let Error(take e) = claim_names(mut claims, site.names, HttpPaths(take set0)) {
+            return Error(EdgeSiteRefused(string.from(dest0), take e))
+        }
+        return Ok([clone(dest0)])
+    }
+    let lowered = if next_route[head0] == n {
+        let p0 = site.routes[head0].path
+        if !prefix_valid(p0.prefix) {
+            return Error(EdgeSiteRefused(string.from(dest0), EdgeInvalidPolicy))
+        }
+        match claim_single_http_names(mut claims, site.names, path_view(p0.prefix), p0.private) {
+            Ok(take names) => take names,
+            Error(take e) => return Error(EdgeSiteRefused(string.from(dest0), take e)),
+        }
+    } else {
+        let set0 = match build_group_path_set(site.routes, next_route, head0, n) {
+            Ok(take set) => take set,
+            Error(take e) => return Error(EdgeSiteRefused(string.from(dest0), take e)),
+        }
+        match claim_set_http_names(mut claims, site.names, take set0) {
+            Ok(take names) => take names,
+            Error(take e) => return Error(EdgeSiteRefused(string.from(dest0), take e)),
+        }
+    }
+    for d in 1 .. dcount {
+        let head = group_heads[d]
+        let dest = site.routes[head].destination
+        if next_route[head] == n {
+            let p = site.routes[head].path
+            if !prefix_valid(p.prefix) {
+                return Error(EdgeSiteRefused(string.from(dest), EdgeInvalidPolicy))
+            }
+            if let Error(
+                take e,
+            ) = claim_existing_single_path(mut claims, lowered, path_view(p.prefix), p.private) {
+                return Error(EdgeSiteRefused(string.from(dest), take e))
+            }
+        } else {
+            let set = match build_group_path_set(site.routes, next_route, head, n) {
+                Ok(take s) => take s,
+                Error(take e) => return Error(EdgeSiteRefused(string.from(dest), take e)),
+            }
+            if let Error(take e) = claim_existing_set_paths(mut claims, lowered, set) {
+                return Error(EdgeSiteRefused(string.from(dest), take e))
+            }
+        }
+    }
+    let mut out: List[String] = list.with_capacity(dcount)
+    for d in 0 .. dcount {
+        list.push(mut out, clone(site.routes[group_heads[d]].destination))
+    }
+    Ok(take out)
+}
+
+fn better_match(score: u64, route_idx: u64, best_score: u64, best_route: u64) -> bool noalloc {
+    score > best_score || (score == best_score && route_idx < best_route)
+}
+
+fn linear_widening_winner(
+    routes: List[EdgeSiteRoute],
+    sel_routes: List[u64],
+    path: String,
+) -> Option[u64] {
+    let mut width = 0u64
+    let mut winner_route = 0u64
+    let mut winner_public = false
+    for ri in sel_routes {
+        let r = routes[ri]
+        if !contains_path(path_view(r.path.prefix), path) {
+            continue
+        }
+        let score = route_score(r.path.prefix)
+        if score > width {
+            width = score
+            winner_route = ri
+            winner_public = !r.path.private
+        }
+    }
+    if width > 0 && winner_public {
+        Some(winner_route)
+    } else {
+        None
+    }
 }
 
 /// The `selected` destinations of a claimed site, in order of first appearance. A
@@ -382,55 +1188,317 @@ pub fn claim_site(
 /// longest match is refused, never widened; a selected private route keeps denying
 /// the paths beneath it.
 pub fn select_site(site: EdgeSite, selected: List[String]) -> Result[List[String], EdgeSiteError] {
-    let destinations = site_destinations(site)
-    let mut chosen: Map[String, ()] = map.new()
+    let s = list.len(selected)
+    if s == 0 {
+        return Ok(list.new())
+    }
+    let n = list.len(site.routes)
+    if n == 0 {
+        return Error(EdgeSiteUnknown(string.from(selected[0])))
+    }
+    if n == 1 {
+        let d0 = site.routes[0].destination
+        for key in selected {
+            if key != d0 {
+                return Error(EdgeSiteUnknown(string.from(key)))
+            }
+        }
+        return Ok([clone(d0)])
+    }
+    if n == 2 {
+        let r0 = site.routes[0]
+        let r1 = site.routes[1]
+        if r0.destination == r1.destination {
+            for key in selected {
+                if key != r0.destination {
+                    return Error(EdgeSiteUnknown(string.from(key)))
+                }
+            }
+            return Ok([clone(r0.destination)])
+        }
+        let mut pick0 = false
+        let mut pick1 = false
+        for key in selected {
+            if key == r0.destination {
+                pick0 = true
+            } else if key == r1.destination {
+                pick1 = true
+            } else {
+                return Error(EdgeSiteUnknown(string.from(key)))
+            }
+        }
+        if pick0 && pick1 {
+            return Ok([clone(r0.destination), clone(r1.destination)])
+        }
+        if pick0 {
+            if !r0.path.private {
+                let p0 = path_view(r0.path.prefix)
+                let p1 = path_view(r1.path.prefix)
+                if contains_path(p0, p1) {
+                    return Error(EdgeSiteWidens(string.from(p1), clone(r0.destination)))
+                }
+            }
+            return Ok([clone(r0.destination)])
+        }
+        if !r1.path.private {
+            let p1 = path_view(r1.path.prefix)
+            let p0 = path_view(r0.path.prefix)
+            if contains_path(p1, p0) {
+                return Error(EdgeSiteWidens(string.from(p0), clone(r1.destination)))
+            }
+        }
+        return Ok([clone(r1.destination)])
+    }
+    if n <= 8 {
+        let mut dest_heads: List[u64] = list.with_capacity(n)
+        let mut route_dest: List[u64] = list.with_capacity(n)
+        for i in 0 .. n {
+            let dest = site.routes[i].destination
+            let mut found = n
+            let mut d = 0u64
+            let dcount = list.len(dest_heads)
+            while d < dcount {
+                if site.routes[dest_heads[d]].destination == dest {
+                    found = d
+                    break
+                }
+                d += 1
+            }
+            if found < n {
+                list.push(mut route_dest, found)
+            } else {
+                list.push(mut dest_heads, i)
+                list.push(mut route_dest, dcount)
+            }
+        }
+        let dcount = list.len(dest_heads)
+        let mut chosen: List[bool] = list.new()
+        list.fill(mut chosen, dcount, false)
+        let mut chosen_count = 0u64
+        for key in selected {
+            let mut found = dcount
+            let mut d = 0u64
+            while d < dcount {
+                if site.routes[dest_heads[d]].destination == key {
+                    found = d
+                    break
+                }
+                d += 1
+            }
+            if found == dcount {
+                return Error(EdgeSiteUnknown(string.from(key)))
+            }
+            if !chosen[found] {
+                chosen[found] = true
+                chosen_count += 1
+            }
+        }
+        if chosen_count < dcount {
+            for i in 0 .. n {
+                if chosen[route_dest[i]] {
+                    continue
+                }
+                let path = path_view(site.routes[i].path.prefix)
+                let mut width = 0u64
+                let mut winner_route = 0u64
+                let mut winner_public = false
+                for j in 0 .. n {
+                    if !chosen[route_dest[j]] {
+                        continue
+                    }
+                    let r = site.routes[j]
+                    if !contains_path(path_view(r.path.prefix), path) {
+                        continue
+                    }
+                    let score = route_score(r.path.prefix)
+                    if score > width {
+                        width = score
+                        winner_route = j
+                        winner_public = !r.path.private
+                    }
+                }
+                if width > 0 && winner_public {
+                    return Error(EdgeSiteWidens(
+                        string.from(path),
+                        clone(site.routes[winner_route].destination),
+                    ))
+                }
+            }
+        }
+        let mut out: List[String] = list.with_capacity(chosen_count)
+        for d in 0 .. dcount {
+            if chosen[d] {
+                list.push(mut out, clone(site.routes[dest_heads[d]].destination))
+            }
+        }
+        return Ok(take out)
+    }
+    let mut dest_index: Map[u64, u64] = map.new()
+    let mut dest_heads: List[u64] = list.new()
+    let mut route_dest: List[u64] = list.with_capacity(n)
+    for i in 0 .. n {
+        let dest = site.routes[i].destination
+        let h = dest_hash(dest)
+        match map.get(dest_index, h) {
+            Some(d) => {
+                if site.routes[dest_heads[d]].destination == dest {
+                    list.push(mut route_dest, d)
+                } else {
+                    match find_head_linear(site.routes, dest_heads, dest) {
+                        Some(found) => list.push(mut route_dest, found),
+                        None => {
+                            let nd = list.len(dest_heads)
+                            list.push(mut dest_heads, i)
+                            list.push(mut route_dest, nd)
+                        },
+                    }
+                }
+            },
+            None => {
+                let nd = list.len(dest_heads)
+                map.insert(mut dest_index, h, nd)
+                list.push(mut dest_heads, i)
+                list.push(mut route_dest, nd)
+            },
+        }
+    }
+    let dcount = list.len(dest_heads)
+    let mut chosen: List[bool] = list.new()
+    list.fill(mut chosen, dcount, false)
+    let mut chosen_count = 0u64
     for key in selected {
-        if !list.contains(destinations, key) {
+        let Some(d) = map.get(dest_index, dest_hash(key)) else {
             return Error(EdgeSiteUnknown(string.from(key)))
         }
-        map.insert(mut chosen, string.from(key), ())
-    }
-    for route in site.routes {
-        if map.contains(chosen, route.destination) {
-            continue
+        let dv: u64 = d
+        let found = if site.routes[dest_heads[dv]].destination == key {
+            dv
+        } else {
+            let Some(k) = find_head_linear(site.routes, dest_heads, key) else {
+                return Error(EdgeSiteUnknown(string.from(key)))
+            }
+            k
         }
-        let path = claim_path(route.path.prefix)
-        if let Some(take server) = site_server(site, chosen, path) {
-            return Error(EdgeSiteWidens(take path, take server))
+        if !chosen[found] {
+            chosen[found] = true
+            chosen_count += 1
         }
     }
-    let mut out: List[String] = list.with_capacity(map.len(chosen))
-    for destination in destinations {
-        if map.contains(chosen, destination) {
-            list.push(mut out, clone(destination))
+    if chosen_count == dcount {
+        let mut out: List[String] = list.with_capacity(dcount)
+        for d in 0 .. dcount {
+            list.push(mut out, clone(site.routes[dest_heads[d]].destination))
+        }
+        return Ok(take out)
+    }
+    let mut sel_routes: List[u64] = list.new()
+    let mut has_public = false
+    for i in 0 .. n {
+        if chosen[route_dest[i]] {
+            if !site.routes[i].path.private {
+                has_public = true
+            }
+            list.push(mut sel_routes, i)
+        }
+    }
+    if has_public {
+        let use_index = list.len(sel_routes) > 8
+        let mut omitted_seen = 0u64
+        let mut index_built = false
+        let mut chosen_by_path: Map[String, (u64, u64, bool)] = map.new()
+        let mut root_score = 0u64
+        let mut root_route = n
+        let mut root_public = false
+        let mut empty_score = 0u64
+        let mut empty_route = n
+        let mut empty_public = false
+        for i in 0 .. n {
+            if chosen[route_dest[i]] {
+                continue
+            }
+            let path = path_view(site.routes[i].path.prefix)
+            if !use_index || omitted_seen < 2 {
+                if let Some(winner_route) = linear_widening_winner(site.routes, sel_routes, path) {
+                    return Error(EdgeSiteWidens(
+                        string.from(path),
+                        clone(site.routes[winner_route].destination),
+                    ))
+                }
+                omitted_seen += 1
+                continue
+            }
+            if !index_built {
+                for ri in sel_routes {
+                    let r = site.routes[ri]
+                    let p = path_view(r.path.prefix)
+                    let score = route_score(r.path.prefix)
+                    let is_pub = !r.path.private
+                    if p == "/" {
+                        if score > root_score {
+                            root_score = score
+                            root_route = ri
+                            root_public = is_pub
+                        }
+                    } else if p == "" {
+                        if score > empty_score {
+                            empty_score = score
+                            empty_route = ri
+                            empty_public = is_pub
+                        }
+                    } else if !map.contains(chosen_by_path, p) {
+                        map.insert(mut chosen_by_path, string.from(p), (score, ri, is_pub))
+                    }
+                }
+                index_built = true
+            }
+            let raw = string.as_bytes(path)
+            let plen = list.len(raw)
+            let mut best_score = root_score
+            let mut best_route = root_route
+            let mut best_public = root_public
+            if empty_score > 0 && (plen == 0 || raw[0] == b'/') {
+                if better_match(empty_score, empty_route, best_score, best_route) {
+                    best_score = empty_score
+                    best_route = empty_route
+                    best_public = empty_public
+                }
+            }
+            if path != "/" && path != "" {
+                if let Some((sc, ri, pub_flag)) = map.get(chosen_by_path, path) {
+                    if better_match(sc, ri, best_score, best_route) {
+                        best_score = sc
+                        best_route = ri
+                        best_public = pub_flag
+                    }
+                }
+            }
+            let mut k = 1u64
+            while k < plen {
+                if raw[k] == b'/' {
+                    let prefix = string.slice(path, 0, k)
+                    if let Some((sc, ri, pub_flag)) = map.get(chosen_by_path, prefix) {
+                        if better_match(sc, ri, best_score, best_route) {
+                            best_score = sc
+                            best_route = ri
+                            best_public = pub_flag
+                        }
+                    }
+                }
+                k += 1
+            }
+            if best_score > 0 && best_public {
+                return Error(EdgeSiteWidens(
+                    string.from(path),
+                    clone(site.routes[best_route].destination),
+                ))
+            }
+        }
+    }
+    let mut out: List[String] = list.with_capacity(chosen_count)
+    for d in 0 .. dcount {
+        if chosen[d] {
+            list.push(mut out, clone(site.routes[dest_heads[d]].destination))
         }
     }
     Ok(take out)
-}
-
-// The selected destination whose public route longest-match routing picks for `path`.
-// A private winner denies the path, so it cannot widen anything.
-fn site_server(site: EdgeSite, chosen: Map[String, ()], path: String) -> Option[String] {
-    let mut width = 0u64
-    let mut found: Option[(String, bool)] = None
-    for route in site.routes {
-        if !map.contains(chosen, route.destination) {
-            continue
-        }
-        if !contains_path(claim_path(route.path.prefix), path) {
-            continue
-        }
-        let score = match route.path.prefix {
-            Some(p) => list.len(string.as_bytes(p)) + 1,
-            None => 1u64,
-        }
-        if score > width {
-            width = score
-            found = Some((clone(route.destination), !route.path.private))
-        }
-    }
-    match take found {
-        Some((take destination, true)) => Some(take destination),
-        _ => None,
-    }
 }
