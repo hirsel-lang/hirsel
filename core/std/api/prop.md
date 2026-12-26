@@ -532,6 +532,85 @@ fn sum_stays_small() -> Result[(), ()] {
 
 That property's minimal counterexample is `[10]`, with tape [1, 10, 0].
 
+## Exploring around a regression
+
+Use the ordinary test body as the driver. Keep the generator and its oracle
+together. The consumer chooses which checked outcomes are interesting and
+how many proposals to try. For example, an ownership test can retain one
+case per rejected edge, an incremental test per edit and differing result,
+and an evaluator test per differing pair of backends. Run the same full
+oracle on fresh, neighbouring and saved inputs.
+
+```hirsel
+pub type Regression: send {
+    index: u64,
+    world_seed: u64,
+    values: List[u64],
+    bounds: List[u64]
+}
+pub type Witness: send { sample: Regression, outcome: String }
+pub fn seeded[T](cfg: Config, g: Gen[T], index: u64) -> Option[(T, Regression)]
+pub fn regression[T](cfg: Config, g: Gen[T], saved: Regression) -> Option[T]
+pub fn retain(mut pool: List[Witness], capacity: u64, saved: Regression, outcome: String)
+pub fn neighbour[T](cfg: Config, g: Gen[T], pool: List[Witness], step: u64) -> Option[(T, Regression)]
+pub fn minimize[T](cfg: Config, g: Gen[T], witness: Witness,
+    observe: scoped fn(T, u64) -> Result[Option[String], String] waits,
+) -> Result[Witness, String] waits
+```
+
+1. Check in small `Regression` literals next to their tests. Require
+   `regression` to return a value. It refuses unused, repaired, missing or
+   differently bounded draws. Give the oracle the saved world seed. Review a
+   change in generator semantics even when the bounds stay the same. Keep
+   running the current correctness check after a fix. The historical failure
+   need never recur for this test to pass.
+2. Start with an empty list. Call `retain` for each checked observation worth
+   revisiting. Use a stable outcome key that identifies the decision and the
+   observed effect. The list keeps one minimum per key, ordered by tape length,
+   values, bounds, index, world seed and finally key, up to capacity. Store
+   passing seeds separately so eviction cannot retire them.
+3. Spend a fixed range such as `0 .. cfg.cases` on proposals. `seeded` makes
+   one ordinary draw at an index. `neighbour` cycles through the ordered list
+   and editable positions, trying extremes, successors and mixed values.
+   It keeps the parent's world and prefix and edits one choice. Dependent
+   draws can be repaired, discarded or extended by the generator. Count
+   `None` against the proposal budget and record actual executions separately.
+   These calls use the generator limits. The caller owns the oracle's resource
+   limits and task lifetime.
+4. To reduce a witness, return `Ok(Some(key))` from the observer, `Ok(None)`
+   for no observation and `Error` for an independent fault. `minimize` checks
+   the original, tries up to `cfg.max_shrinks` ordinary tape edits and replays
+   the result. Only the exact original key survives. The minimum is local to
+   the edits tried.
+
+### Changing one decision
+
+At each feasible decision use `decide(mut trace, name, ordinary, arity)`.
+Name a logical operation, object and phase, for example
+`charge/queued`. Avoid global event numbers. Each name occurs once per run.
+Use a stable ordering for the alternatives numbered from zero.
+
+```hirsel
+pub type DecisionError: key + send = Missing | Invalid | Duplicate | Changed
+pub opaque type Decisions: send
+pub fn recording() -> Decisions
+pub fn decide(mut trace: Decisions, name: String, ordinary: u64, arity: u64) -> Result[u64, DecisionError]
+pub fn direct(successful: Decisions, name: String, replacement: u64) -> Result[Decisions, DecisionError]
+pub fn finish_directed(trace: Decisions) -> Result[(), DecisionError]
+```
+
+Run the consumer with `recording()` first and require its success oracle.
+Call `direct` on that trace. Run again with the same inputs and the returned
+trace, then require `finish_directed`. The chosen name must exist in both
+runs with the same ordinary value and arity. Extra decisions cannot move
+the change to another name. An empty name, out-of-range or unchanged
+replacement, invalid ordinary value, or targeting an injected run is invalid.
+The caller supplies the feasible menu and checks the actual resulting effect.
+
+The [request cancellation test](../tests/prop_explore.hirsel) exercises this
+loop against a full inbox, an admitted request and a late reply. Run it with
+`hirsel test core --all --exact local/std_internals@1/prop/directed_request_cancellation --grant Tasks`.
+
 ## Runner-owned failure corpus
 
 `hirsel test --all --property-corpus DIR` enables a primary corpus for tests that

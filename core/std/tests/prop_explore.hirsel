@@ -1,0 +1,236 @@
+type Charge = std.request.Request[u64, u64]
+
+fn ask_charge(take requests: Sender[Charge], ticket: u64) -> std.request.Response[u64] waits {
+    result.unwrap(std.request.ask(requests, ticket))
+}
+
+fn drain_charges(inbox: Receiver[Charge], count: u64) waits {
+    for i in 0 .. count {
+        let std.request.Request(payload, reply: take reply) = result.unwrap(channel.receive(inbox))
+        assert(payload / 2 == i)
+        let Error(Closed(back)) = std.request.answer(take reply, i) else {
+            fail("an expired request still had a caller")
+        }
+        assert(back == i)
+    }
+}
+
+fn cancelled_charge(take child: Task[std.request.Response[u64]]) waits {
+    let Error(Cancelled(_)) = std.task.cancel_join(take child) else {
+        fail("charge escaped cancellation")
+    }
+}
+
+fn charge_run(
+    tasks: Tasks,
+    count: u64,
+    ticket: u64,
+    mut trace: Decisions,
+    retry_closed: bool,
+) -> String waits {
+    let (c, take h) = provide.clock(0, 0)
+    let mut hand = take h
+    let (to, inbox): (Sender[Charge], Receiver[Charge]) = channel.new(count)
+    for i in 0 .. count {
+        let prior = 2 * i + result.unwrap(decide(mut trace, "prior/\(i)", 0, 2))
+        let Ok(Unknown(TimedOut)) = std.request.try_ask_until(to, prior, At(c, 0)) else {
+            fail("request did not fill inbox")
+        }
+    }
+    let child = task.spawn(tasks, bytes 65536, take to, ticket, ask_charge)
+    assert(clock.idle(mut hand) == None && channel.depth(inbox) == count)
+    if result.unwrap(decide(mut trace, "charge/blocked", 0, 2)) == 1 {
+        cancelled_charge(take child)
+        drain_charges(inbox, count)
+        let Error(Closed) = channel.try_receive(inbox) else {
+            fail("blocked charge was admitted")
+        }
+        return "charge/blocked"
+    }
+    drain_charges(inbox, count)
+    assert(clock.idle(mut hand) == None && channel.depth(inbox) == 1)
+    let queued = result.unwrap(decide(mut trace, "charge/queued", 0, 2)) == 1
+    let mut waiting = Some(take child)
+    if queued {
+        cancelled_charge(option.unwrap(replace(mut waiting, None)))
+    }
+    let std.request.Request(payload, reply: take reply) = result.unwrap(channel.receive(inbox))
+    assert(payload == ticket)
+    let serving = !queued && result.unwrap(decide(mut trace, "charge/serving", 0, 2)) == 1
+    if serving {
+        cancelled_charge(option.unwrap(replace(mut waiting, None)))
+    }
+    let (ledger, receipts) = channel.new::[u64](2)
+    result.unwrap(channel.try_send(ledger, payload))
+    let answer = std.request.answer(take reply, ticket)
+    if queued || serving {
+        let Error(Closed(back)) = answer else {
+            fail("cancelled caller took a late reply")
+        }
+        assert(back == ticket)
+        if retry_closed {
+            result.unwrap(channel.try_send(ledger, payload))
+        }
+    } else {
+        result.unwrap(answer)
+        let Ok(Answered(back)) = task.join(option.unwrap(take waiting)) else {
+            fail("charge did not return")
+        }
+        assert(back == ticket)
+    }
+    let Error(Closed) = channel.try_receive(inbox) else {
+        fail("request retried")
+    }
+    assert(result.unwrap(channel.try_receive(receipts)) == ticket)
+    let site = if queued {
+        "charge/queued"
+    } else if serving {
+        "charge/serving"
+    } else {
+        "answered"
+    }
+    match channel.try_receive(receipts) {
+        Ok(extra) if extra == ticket => "\(site)/duplicate",
+        Error(Empty) => string.from(site),
+        _ => fail("unrelated charge"),
+    }
+}
+
+fn charge_gen() -> Gen[(u64, u64)] {
+    make(
+        fn(mut s: Source) -> (u64, u64) {
+            (below(mut s, 3), below(mut s, 4))
+        },
+        fn(pair: (u64, u64), mut out: String) {
+            string.push(mut out, "\(pair.0)/\(pair.1)")
+        },
+    )
+}
+
+fn charge_site(stage: u64) -> String {
+    let names: Inline[String, 3] = ["charge/blocked", "charge/queued", "charge/serving"]
+    string.from(names[stage])
+}
+
+fn charge_trial(tasks: Tasks, pair: (u64, u64), seed: u64, retry_closed: bool) -> String waits {
+    let mut success = recording()
+    let ticket = 8 + seed % 10000
+    assert(charge_run(tasks, pair.1 + 1, ticket, mut success, retry_closed) == "answered")
+    let mut directed = result.unwrap(direct(success, charge_site(pair.0), 1))
+    let outcome = charge_run(tasks, pair.1 + 1, ticket, mut directed, retry_closed)
+    result.unwrap(finish_directed(directed))
+    outcome
+}
+
+fn charge_sample(tasks: Tasks, seed: u64, evolve: bool) -> (u64, u64, u64) waits {
+    let g = charge_gen()
+    let mut cfg = config()
+    cfg.seed = seed
+    cfg.cases = 6
+    let mut pool: List[Witness] = []
+    let mut inputs: Map[(u64, u64), ()] = map.new()
+    let mut fillers = 0u64
+    for i in 0 .. cfg.cases {
+        let (pair, sample) = if i == 0 || !evolve {
+            option.unwrap(seeded(cfg, g, i))
+        } else {
+            option.unwrap(neighbour(cfg, g, pool, i - 1))
+        }
+        let outcome = charge_trial(tasks, pair, sample.world_seed, false)
+        assert(outcome == charge_site(pair.0))
+        map.insert(mut inputs, pair, ())
+        fillers += 2 * (pair.1 + 1)
+        retain(mut pool, 3, sample, outcome)
+    }
+    (list.len(pool), map.len(inputs), fillers)
+}
+
+fn charge_controls(tasks: Tasks) waits {
+    let mut good = recording()
+    assert(charge_run(tasks, 4, 41, mut good, false) == "answered")
+    let Error(Missing) = direct(good, "charge/unknown", 1) else {
+        fail("missing")
+    }
+    let Error(Invalid) = direct(good, "charge/queued", 0) else {
+        fail("unchanged")
+    }
+    let Error(Invalid) = direct(good, "charge/queued", 2) else {
+        fail("impossible")
+    }
+    let mut gone = result.unwrap(direct(good, "prior/3", 1))
+    assert(charge_run(tasks, 1, 41, mut gone, false) == "answered")
+    assert(finish_directed(gone) == Error(Missing))
+    let mut moved = result.unwrap(direct(good, "charge/queued", 1))
+    assert(decide(mut moved, "charge/queued", 0, 3) == Error(Changed))
+    assert(finish_directed(moved) == Error(Changed))
+    let mut repeated = result.unwrap(direct(good, "charge/queued", 1))
+    assert(decide(mut repeated, "charge/queued", 0, 2) == Ok(1))
+    assert(decide(mut repeated, "charge/queued", 0, 2) == Error(Duplicate))
+    assert(finish_directed(repeated) == Error(Duplicate))
+    let mut shifted = result.unwrap(direct(good, "charge/queued", 1))
+    assert(charge_run(tasks, 1, 41, mut shifted, false) == "charge/queued")
+    result.unwrap(finish_directed(shifted))
+}
+
+@test
+fn directed_request_cancellation(tasks: Tasks) waits {
+    charge_controls(tasks)
+    let expected: Inline[
+        ((u64, u64, u64), (u64, u64, u64)),
+        4,
+    ] = [
+        ((2, 4, 28), (3, 5, 30)),
+        ((3, 4, 20), (3, 5, 24)),
+        ((2, 6, 32), (3, 5, 30)),
+        ((3, 5, 36), (3, 5, 30)),
+    ]
+    for seed in 0u64 .. 4 {
+        assert(charge_sample(tasks, seed, false) == expected[seed].0)
+        assert(charge_sample(tasks, seed, true) == expected[seed].1)
+    }
+    let mut cfg = config()
+    cfg.seed = 2
+    let g = charge_gen()
+    let (initial, parent) = option.unwrap(seeded(cfg, g, 1))
+    let mut pool: List[Witness] = []
+    let first = charge_trial(tasks, initial, parent.world_seed, true)
+    assert(first == "charge/blocked")
+    retain(mut pool, 3, parent, first)
+    let (input, original) = option.unwrap(neighbour(cfg, g, pool, 0))
+    assert(original.values == [2u64, 2u64])
+    let defect = charge_trial(tasks, input, original.world_seed, true)
+    assert(defect == "charge/serving/duplicate")
+    let discovered = Witness(sample: take original, outcome: take defect)
+    let reduced = result
+        .unwrap(minimize(
+        cfg,
+        g,
+        discovered,
+        scoped fn(pair: (u64, u64), seed: u64) -> Result[Option[String], String] waits {
+            Ok(Some(charge_trial(tasks, pair, seed, true)))
+        },
+    ))
+    let mut saved = Regression(
+        index: 1,
+        world_seed: world_seed(0, 1),
+        values: [2, 0],
+        bounds: [3, 4],
+    )
+    assert(reduced.sample.values == saved.values && reduced.outcome == discovered.outcome)
+    let replayed = option.unwrap(regression(cfg, g, saved))
+    assert(charge_trial(tasks, replayed, saved.world_seed, true) == discovered.outcome)
+    assert(charge_trial(tasks, replayed, saved.world_seed, false) == "charge/serving")
+    saved.bounds[0] = 4
+    assert(option.is_none(regression(cfg, g, saved)))
+    saved.bounds[0] = 3
+    saved.values[0] = 3
+    assert(option.is_none(regression(cfg, g, saved)))
+    saved.values[0] = 2
+    list.push(mut saved.values, 0)
+    assert(option.is_none(regression(cfg, g, saved)))
+    let mut tied: List[Witness] = []
+    retain(mut tied, 1, discovered.sample, discovered.outcome)
+    retain(mut tied, 1, reduced.sample, reduced.outcome)
+    retain(mut tied, 1, reduced.sample, "charge/serving")
+    assert(tied[0].outcome == "charge/serving" && tied[0].sample.values == [2u64, 0u64])
+}
