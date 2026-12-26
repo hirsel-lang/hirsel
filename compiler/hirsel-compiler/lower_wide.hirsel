@@ -2017,6 +2017,35 @@ fn chosen_address(
     }
 }
 
+// A bare use of an owner can move it even without an explicit `take` (let ys = xs).
+// The expression walk visits a field or index immediately before its base.
+fn reads_whole(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    local: u64,
+    allow_index: bool,
+) -> bool {
+    if !expr_mentions_local(m, c, x, local) {
+        return false
+    }
+    let mut base = check.NONE
+    for id in check.body_expressions(m, x) {
+        let at: u64 = int.widen(id)
+        if id != base && c.kind[at] == check.LOCAL && int.widen(c.target[at]) == local {
+            return true
+        }
+        let e = source.syntax.ExprId(index: id)
+        base = match source.syntax.expr(m, e) {
+            Field(base: b, ..) => b.index,
+            Index(base: b, ..) if allow_index => b.index,
+            Closure(..) if expr_mentions_local(m, c, e, local) => return true,
+            _ => check.NONE,
+        }
+    }
+    false
+}
+
 // Bind statement `s`, a wide immutable copy of a place or of one of several, to that place.
 // Until the last read of the binding, nothing in the rest of its block, up to statement `high`
 // and the tail `end`, may write or move any of them.
@@ -2038,12 +2067,21 @@ fn lend_binding(
     let t = c.local_ty[local]
     let count = words(m, c, t)
     if count < SHARED_ARGUMENT
-        || count < WIDE && !inline_storage(m, c, t)
         || type_at(c, v) != t
         || l.program.captured[local]
         || compact(c, t)
         || !explicit_view(m, v) && !types.plain(m, c.tys, c.field_ty, t) {
         return Ok(false)
+    }
+    let project = count < WIDE && !inline_storage(m, c, t)
+    if project {
+        match source.syntax.expr(m, v) {
+            Field(..) | Index(..) => {}
+            _ => return Ok(false),
+        }
+        if !types.is_product(c.tys, t) {
+            return Ok(false)
+        }
     }
     let mut places: List[source.syntax.ExprId] = ir.empty_list()
     chosen_places(m, c, v, mut places)
@@ -2057,16 +2095,34 @@ fn lend_binding(
             || !can_borrow_place(m, c, mut l, p, root) {
             return Ok(false)
         }
-    }
-    let last = last_read(m, c, s, high, end, local)
-    for p in places {
-        if place_changes(m, c, p, s + 1, least(last + 1, high), mut l.program) {
-            return Ok(false)
-        }
-        if let (Some(x), Some(root)) = (end, borrow_root(m, c, p)) {
-            if last == high && expr_may_change(m, c, x, root, Some(p), mut l.program) {
+        if project {
+            if loan_expr(binding(l, root).loan) != None {
                 return Ok(false)
             }
+            for i in 1u64 .. list.len(l.locals) {
+                let other = l.locals[i].id
+                if c.local_binding[other] != check.Immutable
+                    && is_lent(l.locals[i].loan)
+                    && lent_over(m, c, mut l, other, root, p) {
+                    return Ok(false)
+                }
+            }
+        }
+    }
+    let last = last_read(m, c, s, high, end, local)
+    let tail = if last == high {
+        end
+    } else {
+        None
+    }
+    let projected = if project {
+        Some(local)
+    } else {
+        None
+    }
+    for p in places {
+        if place_changes(m, c, mut l, p, s + 1, least(last + 1, high), tail, projected) {
+            return Ok(false)
         }
     }
     let mark = list.len(l.scope)
@@ -2085,32 +2141,60 @@ fn explicit_view(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
     false
 }
 
-// Whether a statement from `low` up to `high` may write or move the place `p`.
+fn blocks_lending(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+    root: u64,
+    p: source.syntax.ExprId,
+    projected: Option[u64],
+) -> bool {
+    if expr_may_change(m, c, x, root, Some(p), mut l.program) {
+        return true
+    }
+    if binding(l, root).held != NO_MARK && reads_whole(m, c, x, root, true) {
+        return true
+    }
+    match projected {
+        Some(local) => reads_whole(m, c, x, local, false),
+        None => false,
+    }
+}
+
+// Whether a statement through the last read can invalidate a delayed copy of `p`.
 fn place_changes(
     m: source.syntax.Module,
     c: check.Checked,
+    mut l: Lower,
     p: source.syntax.ExprId,
     low: u64,
     high: u64,
-    mut program: Program,
+    end: Option[source.syntax.ExprId],
+    projected: Option[u64],
 ) -> bool {
     let Some(root) = borrow_root(m, c, p) else {
         return true
     }
     for i in low .. high {
-        let changed = match m.stmts[i] {
-            Let(value: x, ..) | Eval(x) => expr_may_change(m, c, x, root, Some(p), mut program),
-            Assign(target: x, value: y, ..) => {
-                writes_place(m, c, x, root, Some(p))
-                    || expr_may_change(m, c, x, root, Some(p), mut program)
-                    || expr_may_change(m, c, y, root, Some(p), mut program)
+        let x = match m.stmts[i] {
+            Let(value: v, ..) | Eval(v) => v,
+            Assign(target: t, value: v, ..) => {
+                if writes_place(m, c, t, root, Some(p))
+                    || blocks_lending(m, c, mut l, t, root, p, projected) {
+                    return true
+                }
+                v
             }
         }
-        if changed {
+        if blocks_lending(m, c, mut l, x, root, p, projected) {
             return true
         }
     }
-    false
+    match end {
+        Some(x) => blocks_lending(m, c, mut l, x, root, p, projected),
+        None => false,
+    }
 }
 
 // Bind the mutable `local` to the slots of the plain local that `v` names. That name is the

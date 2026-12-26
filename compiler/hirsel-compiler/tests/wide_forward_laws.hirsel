@@ -129,6 +129,145 @@ fn wf_tag_store_after_call(b: ir.Body) -> bool {
     call_at != 18446744073709551615 && tag_at != 18446744073709551615 && tag_at > call_at
 }
 
+fn wf_particles() -> String {
+    #|type Vec { x: u64, y: u64, z: u64 }
+    #|type Particle {
+    #|    pos: Vec, birth: f32, vel: Vec, life: f32, accel: Vec, size: u64,
+    #|    color: u64, kind: u64, seed: u64, end_size: u64, plane: u64, hit: u64
+    #|}
+    #|type Effects { particles: List[Particle], visited: u64 }
+    #|type Frame { tick: u64, row: Particle }
+    #|
+}
+
+@test
+fn plain_record_projections_read_only_the_fields_on_the_taken_path() {
+    let code =
+        #|fn scan(mut fx: Effects) -> u64 {
+        #|    let mut total = 0u64
+        #|    for i in 0u64 .. list.len(fx.particles) {
+        #|        let p = fx.particles[i]
+        #|        fx.visited += 1
+        #|        if float.le(p.life, 0.0f32) { continue }
+        #|        if p.kind == 2 { break }
+        #|        total += if p.kind == 0 { p.pos.x + p.hit } else { p.accel.y }
+        #|    }
+        #|    total
+        #|}
+        #|fn peek(frame: Frame) -> u64 {
+        #|    let p = frame.row
+        #|    p.accel.y + p.hit
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower("\(wf_particles())\(code)")
+    let scan = wf_fn_index(m, "scan")
+    let peek = wf_fn_index(m, "peek")
+    for i in [scan, peek] {
+        wf_verify_direct(bodies[i])
+        assert(!wf_has_runtime(bodies[i], "move_bytes") && rn_slots(bodies[i]) < 18)
+    }
+    assert(wf_stats(bodies[peek]) == (0, 2, 0))
+    let mut vm = rn_vm()
+    let rows = rn_alloc(mut vm, 5 * 144)
+    let header = loop_list(mut vm, rows, 5)
+    let fx = rn_alloc(mut vm, 16)
+    rn_store(mut vm, fx, header)
+    for i in 1u64 .. 5 {
+        let row = rows + i * 144
+        rn_store(mut vm, row + 56, 0x3f800000)
+        rn_store(mut vm, row + 104, i - 1)
+        rn_store(mut vm, row, i * 10)
+        rn_store(mut vm, row + 72, i * 11)
+        rn_store(mut vm, row + 136, i)
+    }
+    assert(do_ir_exec(mut vm, bodies, scan, [fx]) == Some([33]))
+    assert(rn_load(vm, fx + 8) == 4)
+    assert(do_ir_exec(mut vm, bodies, peek, [rows + 144 - 8]) == Some([12]))
+    // Leave only the expired row's life word readable. Any speculative load now faults.
+    rn_store(mut vm, header + 8, 1)
+    rn_free(mut vm, rows)
+    let mut life: Bytes = []
+    list.put_word_le(mut life, 0)
+    vm.payloads = (rows + 56, take life)
+    assert(do_ir_exec(mut vm, bodies, scan, [fx]) == Some([0]))
+    assert(rn_load(vm, fx + 8) == 5)
+}
+
+@test
+fn plain_record_projections_keep_snapshots_across_writes_and_list_growth() {
+    let code =
+        #|fn overwrite(mut xs: List[Particle], i: u64) {
+        #|    xs[i].pos.x = 37
+        #|}
+        #|fn saved(mut xs: List[Particle], i: u64) -> u64 {
+        #|    let a = xs[i]
+        #|    xs[i].pos.x = 23
+        #|    let before_store = a.pos.x
+        #|    let b = xs[i]
+        #|    overwrite(mut xs, i)
+        #|    let before_call = b.pos.x
+        #|    let c = xs[i]
+        #|    let extra = xs[i]
+        #|    list.push(mut xs, extra)
+        #|    before_store * 10000 + before_call * 100 + c.pos.x
+        #|}
+        #|fn moved(take xs: List[Particle]) -> u64 {
+        #|    let p = xs[0]
+        #|    let ys = xs
+        #|    let _ = take ys
+        #|    p.pos.x
+        #|}
+        #|fn main() -> u64 {
+        #|    let v = Vec(x: 11, y: 12, z: 13)
+        #|    let mut xs: List[Particle] = list.with_capacity(1)
+        #|    list.push(mut xs, Particle(pos: v, birth: 0.0f32, vel: v, life: 1.0f32, accel: v,
+        #|        size: 0, color: 0, kind: 0, seed: 0, end_size: 0, plane: 0, hit: 0))
+        #|    let n = saved(mut xs, 0)
+        #|    if list.len(xs) != 2 || xs[0].pos.x != 37 || xs[1].pos.x != 37 { return 0 }
+        #|    if moved(take xs) != 37 { return 0 }
+        #|    n
+        #|}
+        #|
+    assert(rn_gave("\(wf_particles())\(code)", 112337, ""))
+    let moved =
+        #|type Row { pad: Inline[u64, WIDTH], value: u64 }
+        #|fn read(take xs: List[Row]) -> u64 {
+        #|    let p = xs[0]
+        #|    let mut ys = xs
+        #|    ys[0].value = 99
+        #|    p.value
+        #|}
+        #|fn main() -> u64 { read([Row(pad: [2; WIDTH], value: 42)]) }
+        #|
+    for width in ["9", "64"] {
+        assert(rn_gave(swap(swap(moved, "WIDTH", width), "WIDTH", width), 42, ""))
+    }
+}
+
+@test
+fn indexed_plain_copies_check_bounds_before_unused_and_conditional_reads() {
+    for tail in ["42", "if read { p.hit } else { 42 }"] {
+        let code =
+            #|fn probe(mut seen: u64, xs: List[Particle], i: u64, read: bool) -> u64 {
+            #|    let p = xs[i]
+            #|    seen = 1
+            #|    TAIL
+            #|}
+            #|
+        let (m, _, bodies) = wf_lower("\(wf_particles())\(swap(code, "TAIL", tail))")
+        let probe = wf_fn_index(m, "probe")
+        let mut vm = rn_vm()
+        let rows = rn_alloc(mut vm, 144)
+        let xs = loop_list(mut vm, rows, 1)
+        let seen = rn_alloc(mut vm, 8)
+        assert(rn_body(mut vm, bodies, probe, [seen, xs, 0, 0]) == Some([42]))
+        assert(rn_load(vm, seen) == 1)
+        rn_store(mut vm, seen, 0)
+        assert(rn_body(mut vm, bodies, probe, [seen, xs, 1, 0]) == None)
+        assert(vm.status == 3 && rn_load(vm, seen) == 0)
+    }
+}
+
 fn wf_padded_result(width: u64) -> String {
     "pub fn fetch(x: u64) -> Result[Inline[u64, \(width)], u64] {\n    if x == 0 { return Error(17) }\n    Ok([x; \(width)])\n}\n"
 }
