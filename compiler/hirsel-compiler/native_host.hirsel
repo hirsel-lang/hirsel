@@ -1,9 +1,98 @@
-pub type Grant {
-    kind: u32,
-    value: String,
-    read_only: bool,
-    installed: bool,
-    policy: Option[ExecPolicy],
+pub type SimpleCapability: plain + key =
+    InputStream
+    | OutputStream
+    | ErrorStream
+    | Arguments
+    | RawArguments
+    | TaskPool
+    | ClockAccess
+    | RandomAccess
+    | ProcessAccess
+    | CompilerAccess
+    | TelemetryAccess
+    | TerminalAccess
+
+pub type HostRequirement: plain + key =
+    HostSecret
+    | HostPlaces
+    | HostPlaceRef
+    | HostSeed
+    | HostCompiler
+
+pub type Grant =
+    Capability(SimpleCapability)
+    | Directory(DirSpec, String)
+    | Exec(ExecPolicy)
+    | InlineExec(String)
+    | HostCommands
+    | Network(String)
+    | Environment(String)
+    | UnixSocket(String)
+    | CoreCount(String)
+    | SecretGrant(Binding)
+    | Credential(Binding)
+    | Disclosure(String)
+    | Unbound(HostRequirement, String)
+
+pub type Binding: key + codec {
+    name: String,
+    source: String,
+    policy: String,
+}
+
+fn capability_type(cap: SimpleCapability) -> u32 {
+    match cap {
+        InputStream => types.STDIN,
+        OutputStream => types.STDOUT,
+        ErrorStream => types.STDERR,
+        Arguments => types.ARGS,
+        RawArguments => types.RAW_ARGS,
+        TaskPool => types.TASKS,
+        ClockAccess => types.CLOCK,
+        RandomAccess => types.RANDOM,
+        ProcessAccess => types.PROCESS,
+        CompilerAccess => types.COMPILER,
+        TelemetryAccess => types.TELEMETRY,
+        TerminalAccess => types.CONTROLLING_TERMINAL,
+    }
+}
+
+pub fn entry_param_type(g: Grant) -> Option[u32] {
+    match g {
+        Capability(cap) => Some(capability_type(cap)),
+        Directory(..) => Some(types.DIR),
+        Exec(_) | InlineExec(_) => Some(types.EXEC),
+        HostCommands => Some(types.HOST_EXEC),
+        Network(_) => Some(types.NET),
+        Environment(_) => Some(types.ENV),
+        UnixSocket(_) => Some(types.UNIX_CLIENT),
+        CoreCount(_) => Some(types.CORES),
+        SecretGrant(_) | Unbound(HostSecret, _) => Some(types.SECRET_BYTES_GRANT),
+        Credential(_) => Some(types.CRED),
+        Unbound(HostPlaces, _) => Some(types.PLACES),
+        Unbound(HostPlaceRef, _) => Some(types.PLACE_REF_GRANT),
+        Unbound(HostSeed, _) => Some(types.SEED),
+        Unbound(HostCompiler, _) => Some(types.COMPILER),
+        Disclosure(_) => None,
+    }
+}
+
+// These grants cannot be left over after ordering a build's explicit grants.
+pub fn requires_entry_param(g: Grant) -> bool {
+    match g {
+        Directory(spec, _) => registry_directory(spec) || launch_directory(spec),
+        Exec(policy) => launch_policy(policy) || unprompted(policy),
+        SecretGrant(_) | Unbound(..) => true,
+        Capability(_)
+            | InlineExec(_)
+            | HostCommands
+            | Network(_)
+            | Environment(_)
+            | UnixSocket(_)
+            | CoreCount(_)
+            | Credential(_)
+            | Disclosure(_) => false,
+    }
 }
 
 fn decode_pin_hex(b: Bytes, start: u64) -> Option[Bytes] {
@@ -165,9 +254,9 @@ fn reserves_reload(
     let mut stops = false
     let mut listens = false
     for g in grants {
-        stops = stops || g.kind == types.PROCESS
-        if wakes && g.kind == types.NET {
-            for rule in parts(g.value, b';') {
+        stops = stops || entry_param_type(g) == Some(types.PROCESS)
+        if let Network(rules) = g && wakes {
+            for rule in parts(rules, b';') {
                 listens = listens || string.trim_ascii(rule) == "UnixListen control reload.sock"
             }
         }
@@ -325,74 +414,87 @@ fn binding_record(
     value: String,
 ) -> Option[(View[String], View[String], View[String])] in value {
     let (name, spec) = string.split_once(value, "=")?
-    if !label(name, ir.empty_list()) || ir.contains_text(value, "\0") {
+    let (source, policy) = source_policy(ty, spec)?
+    if !valid_binding(ty, name, source, policy) {
         return None
     }
-    let (source, policy) = source_policy(ty, spec)?
+    Some((name, source, policy))
+}
+
+fn valid_binding(ty: u32, name: String, source: String, policy: String) -> bool {
+    if !label(name, []) || string.contains(source, "\0") || string.contains(policy, "\0") {
+        return false
+    }
     if let Some(key) = string.strip_prefix(source, "sealed:") {
         if !check.sealed_name(key) {
-            return None
+            return false
         }
         if ty == types.CRED {
-            if !check.sealed_credential(policy) {
-                return None
-            }
-        } else if !check.secret_policy(policy, true) {
-            return None
+            return check.sealed_credential(policy)
         }
-    } else if ty == types.CRED {
-        if !check.provider_credential(source, policy) {
-            return None
-        }
-    } else {
-        if ty != types.SECRET_BYTES_GRANT || !startup_source(source) || !file_policy(policy) {
-            return None
-        }
+        return check.secret_policy(policy, true)
     }
-    Some((name, source, policy))
+    if ty == types.CRED {
+        return check.provider_credential(source, policy)
+    }
+    startup_source(source) && file_policy(policy)
 }
 
 pub fn file_policy(policy: String) -> bool {
     check.secret_policy(policy, false)
 }
 
-pub const LAUNCH_DIR: u32 = 0xfffffffe
+// Only lowered startup rows carry tags distinct from the entry parameter type.
+pkg const LAUNCH_DIR: u32 = 0xfffffffe
 
-pub const LAUNCH_EXEC: u32 = 0xfffffffd
+pkg const LAUNCH_EXEC: u32 = 0xfffffffd
 
-// Helpers built with the program. Building it approved them, so a start asks for no argument.
-pub const BUNDLED_EXEC: u32 = 0xfffffffa
+pkg const BUNDLED_EXEC: u32 = 0xfffffffa
 
-// The same helpers in the directory where a run staged them. Its image holds that directory's path.
-pub const STAGED_EXEC: u32 = 0xfffffff9
+pkg const STAGED_EXEC: u32 = 0xfffffff9
 
-// Staged helpers next to profiles that need an approval argument. Only a grant's startup row has
-// this kind; the grant itself is an `Exec`.
-const APPROVED_STAGED_EXEC: u32 = 0xfffffff8
+pkg const APPROVED_STAGED_EXEC: u32 = 0xfffffff8
 
-pub fn starts_unprompted(kind: u32) -> bool {
+pkg fn starts_unprompted(kind: u32) -> bool {
     kind == BUNDLED_EXEC || kind == STAGED_EXEC
 }
 
-pub fn starts_staged(kind: u32) -> bool {
+pkg fn starts_staged(kind: u32) -> bool {
     kind == STAGED_EXEC || kind == APPROVED_STAGED_EXEC
 }
 
-pub fn compares_approval(kind: u32) -> bool {
+pkg fn compares_approval(kind: u32) -> bool {
     kind == types.EXEC || kind == APPROVED_STAGED_EXEC
 }
 
-fn startup_kind(g: Grant) -> u32 {
-    if let Some(policy) = view g.policy && g.kind == types.EXEC {
-        if let Some(beneath) = view policy.beneath && beneath.staged {
-            return APPROVED_STAGED_EXEC
-        }
+pkg fn startup_kind(g: Grant) -> u32 {
+    match g {
+        Directory(LaunchDirectory(_), _) => LAUNCH_DIR,
+        Exec(policy) => match view policy.origin {
+            LaunchProfile => LAUNCH_EXEC,
+            BeneathImage(Bundled, _) => BUNDLED_EXEC,
+            BeneathImage(Staged, _) => STAGED_EXEC,
+            BeneathImage(ApprovedStaged, _) => APPROVED_STAGED_EXEC,
+            BeneathImage(Installed, _) | PolicyFile | InstalledRun(_) => types.EXEC,
+        },
+        Disclosure(_) => fail("a disclosure has no startup row"),
+        Capability(_)
+            | Directory(..)
+            | InlineExec(_)
+            | HostCommands
+            | Network(_)
+            | Environment(_)
+            | UnixSocket(_)
+            | CoreCount(_)
+            | SecretGrant(_)
+            | Credential(_)
+            | Unbound(..) => option.unwrap(entry_param_type(g)),
     }
-    g.kind
 }
 
-pub fn parameter_kind(kind: u32) -> u32 {
-    if kind == LAUNCH_DIR || kind == VIEW_DIR {
+// Decode a lowered row for lower_host, lower_process and lower_designation.
+pkg fn parameter_kind(kind: u32) -> u32 {
+    if kind == LAUNCH_DIR {
         types.DIR
     } else if kind == LAUNCH_EXEC || kind == APPROVED_STAGED_EXEC || starts_unprompted(kind) {
         types.EXEC
@@ -436,45 +538,29 @@ pub fn grant(given: String) -> Option[Grant] {
     let text = grant_text(given)
     for (prefix, ty) in [("Secret:", types.SECRET_BYTES_GRANT), ("Cred:", types.CRED)] {
         if let Some(binding) = string.strip_prefix(text, prefix) {
-            let _ = binding_record(ty, binding)?
-            return Some(Grant(
-                kind: ty,
-                value: ir.dup(binding),
-                read_only: false,
-                installed: false,
-                policy: None,
-            ))
+            let (name, source, policy) = binding_record(ty, binding)?
+            let record = Binding(name: ir.dup(name), source: ir.dup(source), policy: ir.dup(policy))
+            return Some(
+                if ty == types.CRED {
+                    Credential(take record)
+                } else {
+                    SecretGrant(take record)
+                },
+            )
         }
     }
-    for (
-        name,
-        ty,
-    ) in [
-        ("Telemetry", types.TELEMETRY),
-        ("Compiler", types.COMPILER),
-        ("Clock", types.CLOCK),
-        ("Process", types.PROCESS),
-        ("Random", types.RANDOM),
-        ("ControllingTerminal", types.CONTROLLING_TERMINAL),
+    for cap in [
+        TelemetryAccess,
+        CompilerAccess,
+        ClockAccess,
+        ProcessAccess,
+        RandomAccess,
+        TerminalAccess,
+        TaskPool,
     ] {
-        if text == name {
-            return Some(Grant(
-                kind: ty,
-                value: ir.dup(name),
-                read_only: false,
-                installed: false,
-                policy: None,
-            ))
+        if text == capability_name(cap) {
+            return Some(Capability(cap))
         }
-    }
-    if text == "Tasks" {
-        return Some(Grant(
-            kind: types.TASKS,
-            value: "",
-            read_only: false,
-            installed: false,
-            policy: None,
-        ))
     }
     let b = string.as_bytes(text)
     for i in 0u64 .. list.len(b) {
@@ -483,25 +569,13 @@ pub fn grant(given: String) -> Option[Grant] {
             let value = ir.dup(ir.slice_text(text, i + 1, list.len(b)))
             if name == "Cores" {
                 let _ = core_count(value)?
-                return Some(Grant(
-                    kind: types.CORES,
-                    value: take value,
-                    read_only: false,
-                    installed: false,
-                    policy: None,
-                ))
+                return Some(CoreCount(take value))
             }
             if name == "Net" {
                 let mut pool: Bytes = ir.empty_list()
                 let mut pointers: List[u64] = ir.empty_list()
                 let _ = net_rules(mut pool, value, check.STATIC_ROOM, mut pointers)?
-                return Some(Grant(
-                    kind: types.NET,
-                    value: take value,
-                    read_only: false,
-                    installed: false,
-                    policy: None,
-                ))
+                return Some(Network(take value))
             }
             if name == "Exec" {
                 return exec_grant(value)
@@ -510,24 +584,15 @@ pub fn grant(given: String) -> Option[Grant] {
                 if option.is_some(check.reserved_env_grant(value)) {
                     return None
                 }
-                return Some(Grant(
-                    kind: types.ENV,
-                    value: take value,
-                    read_only: false,
-                    installed: false,
-                    policy: None,
-                ))
+                return Some(Environment(take value))
             }
             if name == "LaunchDir" || name == "LaunchReadOnlyDir" {
                 if !label(value, []) {
                     return None
                 }
-                return Some(Grant(
-                    kind: LAUNCH_DIR,
-                    value: take value,
-                    read_only: name == "LaunchReadOnlyDir",
-                    installed: false,
-                    policy: None,
+                return Some(Directory(
+                    LaunchDirectory(access(name == "LaunchReadOnlyDir")),
+                    take value,
                 ))
             }
             if name == "Dir" || name == "ReadOnlyDir" || name == "ReadOnlyDirView" {
@@ -550,34 +615,16 @@ pub fn grant(given: String) -> Option[Grant] {
                         None => {},
                     }
                 }
-                return Some(Grant(
-                    kind: types.DIR,
-                    value: take value,
-                    read_only: name != "Dir",
-                    installed: false,
-                    policy: None,
-                ))
+                return Some(Directory(Literal(access(name != "Dir")), take value))
             }
             if name == "InstalledDir" {
                 if !check.valid_installed_dir(value) {
                     return None
                 }
-                return Some(Grant(
-                    kind: types.DIR,
-                    value: take value,
-                    read_only: true,
-                    installed: true,
-                    policy: None,
-                ))
+                return Some(Directory(InstalledDirectory, take value))
             }
             if name == "UnixClient" {
-                return Some(Grant(
-                    kind: types.UNIX_CLIENT,
-                    value: take value,
-                    read_only: true,
-                    installed: false,
-                    policy: None,
-                ))
+                return Some(UnixSocket(take value))
             }
             return None
         }
@@ -594,49 +641,71 @@ fn grant_data(
     let mut args: List[(u32, u64, bool, bool)] = ir.empty_list()
     let mut exec = false
     for g in grants {
-        if check.requires_scope(g.kind) {
+        let Some(ty) = entry_param_type(g) else {
+            return Error("unexpected disclosure in entry grants")
+        }
+        if check.requires_scope(ty) {
             return Error("scoped grant requires a network shell")
         }
-        if g.kind == VIEW_DIR {
-            return Error("a directory view or ScopedDir grant requires a directory registry")
-        }
-        if g.kind == types.TASKS {
-            ir.push(mut args, (types.TASKS, 0u64, false, false))
-            continue
-        }
-        if g.kind == LAUNCH_DIR {
-            let key = text_data(mut data, "--hirsel-dir=\(g.value)")
-            if list.len(data) > room {
-                return Error("invalid grant size")
-            }
-            ir.push(mut args, (g.kind, key, g.read_only, false))
-            continue
-        }
-        if parameter_kind(g.kind) == types.EXEC {
+        if ty == types.EXEC {
             if exec {
                 return Error("multiple Exec grants")
             }
             exec = true
-            if holds_bundled(g) {
-                return Error("on macOS a bundled helper is started by a program that takes Tasks")
-            }
-            let handle = if let Some(binding) = view g.policy {
-                policy_data(mut data, g.value, binding, true)
-            } else {
-                let Some(raw) = exec_data(mut data, g.value) else {
+        }
+        let (value, read_only, installed) = match g {
+            Capability(TaskPool) => {
+                ir.push(mut args, (types.TASKS, 0u64, false, false))
+                continue
+            },
+            Directory(LaunchDirectory(mode), name) => {
+                let key = text_data(mut data, "--hirsel-dir=\(name)")
+                if list.len(data) > room {
+                    return Error("invalid grant size")
+                }
+                ir.push(mut args, (startup_kind(g), key, mode == ReadOnly, false))
+                continue
+            },
+            Directory(Literal(mode), path) => (ir.dup(path), mode == ReadOnly, false),
+            Directory(InstalledDirectory, path) => {
+                if !check.valid_installed_dir(path) {
+                    return Error("invalid InstalledDir grant")
+                }
+                (ir.dup(path), true, true)
+            },
+            Directory(
+                ..,
+            ) => return Error("a directory view or ScopedDir grant requires a directory registry"),
+            Exec(policy) => {
+                if holds_bundled(g) {
+                    return Error(
+                        "on macOS a bundled helper is started by a program that takes Tasks",
+                    )
+                }
+                let handle = policy_data(mut data, policy, true)
+                if list.len(data) > room {
                     return Error("invalid Exec grant")
                 }
-                raw
-            }
-            if list.len(data) > room {
-                return Error("invalid Exec grant")
-            }
-            ir.push(mut args, (startup_kind(g), handle, beneath_image(g), option.is_some(g.policy)))
-            continue
-        }
-        let value = view g.value
-        if g.installed && (g.kind != types.DIR || !check.valid_installed_dir(value)) {
-            return Error("invalid InstalledDir grant")
+                ir.push(
+                    mut args,
+                    (startup_kind(g), handle, option.is_some(beneath_image(policy)), true),
+                )
+                continue
+            },
+            InlineExec(spec) => {
+                let Some(raw) = exec_data(mut data, spec) else {
+                    return Error("invalid Exec grant")
+                }
+                if list.len(data) > room {
+                    return Error("invalid Exec grant")
+                }
+                ir.push(mut args, (types.EXEC, raw, false, false))
+                continue
+            },
+            Environment(names) => (ir.dup(names), false, false),
+            UnixSocket(path) => (ir.dup(path), true, false),
+            Capability(cap) => (capability_name(cap), false, false),
+            _ => return Error("invalid entry grant"),
         }
         let start = if placed == lower.RelativeRoom {
             list.len(data)
@@ -660,7 +729,7 @@ fn grant_data(
         while list.len(data) % 8 != 0 {
             ir.push(mut data, 0)
         }
-        ir.push(mut args, (g.kind, start, g.read_only || g.installed, g.installed))
+        ir.push(mut args, (ty, start, read_only, installed))
     }
     Ok(take args)
 }
@@ -1569,7 +1638,7 @@ pub fn manifest_grants(
             let Some(take g) = replace(mut policy, None) else {
                 return Error("missing --grant 'Exec=host'")
             }
-            if g.kind != types.HOST_EXEC {
+            if entry_param_type(g) != Some(types.HOST_EXEC) {
                 return Error("a fixed Exec grant never authorizes HostExec")
             }
             ir.push(mut grants, take g)
@@ -1579,7 +1648,7 @@ pub fn manifest_grants(
             let Some(take g) = replace(mut policy, None) else {
                 return Error("missing Exec policy grant")
             }
-            if g.kind != types.EXEC && !starts_unprompted(g.kind) {
+            if entry_param_type(g) != Some(types.EXEC) || is_launch_exec(g) {
                 return Error("Exec=host never authorizes Exec")
             }
             ir.push(mut grants, take g)
@@ -1598,8 +1667,8 @@ pub fn manifest_grants(
             ir.push(mut grants, take g)
             continue
         }
-        if host_supplied(ty) {
-            ir.push(mut grants, host_grant(ty))
+        if let Some(requirement) = host_requirement(ty) {
+            ir.push(mut grants, Unbound(requirement, ir.dup(check.token_text(m, token))))
             continue
         }
         if ty == types.DIR {
@@ -1671,6 +1740,38 @@ pub fn test_network_grants(
     manifest_grants(m, c, dirs, rules, None)
 }
 
+fn startup_binding(
+    g: Grant,
+    ty: u32,
+    name: String,
+    c: check.Checked,
+    open: bool,
+) -> Result[Option[(String, String)], String] {
+    match g {
+        Unbound(HostSecret, _) if open => {
+            let Some(take policy) = declared_use(c, name) else {
+                return Error("missing Secret use")
+            }
+            Ok(Some(("", take policy)))
+        },
+        SecretGrant(b) | Credential(b) => {
+            let title = if ty == types.CRED {
+                "Cred"
+            } else {
+                "Secret"
+            }
+            if !valid_binding(ty, b.name, b.source, b.policy) {
+                return Error(ir.cat3("invalid ", title, " grant"))
+            }
+            if b.name != name {
+                return Error(ir.cat2(title, " grant does not match the entry parameter"))
+            }
+            Ok(Some((ir.dup(b.source), ir.dup(b.policy))))
+        },
+        _ => Ok(None),
+    }
+}
+
 // OsConfig, parameter names, Requirements and the backing text/rules.
 // Only an Exec backed by the loader needs a registry designation.
 fn scoped_data(
@@ -1692,23 +1793,26 @@ fn scoped_data(
     let mut host = false
     let mut secrets = 0u64
     for g in grants {
-        if g.kind == types.SECRET_BYTES_GRANT {
+        let Some(ty) = entry_param_type(g) else {
+            return Error("unexpected disclosure in entry grants")
+        }
+        if ty == types.SECRET_BYTES_GRANT {
             secrets += 1
         }
-        if registry_kind(g.kind) == types.EXEC {
+        if ty == types.EXEC {
             if target != member.X86_64Linux && option.is_none(c.exec_helper) {
                 return Error("unsupported mixed Tasks target")
             }
             if exec {
                 return Error("multiple Exec grants")
             }
-            if !option.is_some(g.policy) {
+            if let InlineExec(_) = g {
                 return Error("scoped entry requires an Exec policy")
             }
             exec = true
         }
-        host = host || g.kind == types.HOST_EXEC
-        if !lower.entry_bound(c, registry_kind(g.kind)) {
+        host = host || ty == types.HOST_EXEC
+        if !lower.entry_bound(c, ty) {
             count += 1
         }
     }
@@ -1753,16 +1857,20 @@ fn scoped_data(
     let mut index = 0u64
     let mut dir = 0u64
     // Secret rows are contiguous, in entry parameter order.
-    let open = takes_sources(m, c, grants)
+    let open = takes_sources(c, grants)
     let mut secret_rows = 0u64
     let mut secret_next = 0u64
     let mut args: List[(u32, u64, bool, bool)] = ir.empty_list()
     for (ty, token) in scoped_parameters(m, c) {
         let next = list.len(args)
-        if next >= list.len(grants) || registry_kind(grants[next].kind) != ty {
+        if next >= list.len(grants) || entry_param_type(grants[next]) != Some(ty) {
             return Error("entry capability requires a matching grant")
         }
         let g = view grants[next]
+        let name = check.token_text(m, token)
+        if let Unbound(_, param) = g && param != name {
+            return Error("unbound grant does not match the entry parameter")
+        }
         if lower.entry_bound(c, ty) {
             while list.len(pool) % 8 != 0 {
                 ir.put_byte(mut pool, 0u8)
@@ -1772,7 +1880,7 @@ fn scoped_data(
             if c.runner_launch
                 && !c.test_entry
                 && ty == types.DIR
-                && g.value == "."
+                && is_working_directory(g)
                 && runner_cwd(grants) {
                 ir.push(mut pointers, 24)
                 ir.set_word_le(mut pool, 24, local.1)
@@ -1798,14 +1906,13 @@ fn scoped_data(
             return Error("duplicate program grant")
         }
         seen = seen | bit
-        let name = check.token_text(m, token)
         ir.push(mut pointers, 320 + index * 16)
         launch_view(mut pool, 320 + index * 16, name)
         ir.set_word_le(mut pool, req + index * 16, kind)
-        if ty == types.DIR {
+        if let Directory(spec, path) = g {
             let slot = dirs_at + dir * 16
             ir.push(mut pointers, slot)
-            launch_view(mut pool, slot, directory_slot(g))
+            launch_view(mut pool, slot, directory_slot(spec, path))
             ir.set_word_le(mut pool, req + index * 16 + 8, dir)
             dir += 1
         }
@@ -1813,22 +1920,19 @@ fn scoped_data(
             ir.put_byte(mut pool, 0u8)
         }
         let off = list.len(pool)
-        if ty == types.EXEC {
+        if let Exec(policy) = g {
             let Some(helper) = view c.exec_helper else {
                 return Error("missing trusted Exec loader")
             }
-            let Some(policy) = view g.policy else {
-                return Error("missing Exec policy")
-            }
-            if starts_unprompted(g.kind) {
+            if unprompted(policy) {
                 seen = seen | EXEC_UNPROMPTED
             }
-            let binding = scoped_exec(mut pool, g.value, policy, helper)?
+            let binding = scoped_exec(mut pool, policy, helper)?
             while list.len(pool) % 8 != 0 {
                 ir.put_byte(mut pool, 0u8)
             }
-            let startup = policy_data(mut pool, g.value, policy, false)
-            let row = (startup_kind(g), startup, beneath_image(g), true)
+            let startup = policy_data(mut pool, policy, false)
+            let row = (startup_kind(g), startup, option.is_some(beneath_image(policy)), true)
             if darwin {
                 ir.extend(mut pointers, [176, binding - 16, binding, binding + 16])
                 darwin_grant_relocations(mut pool, [row], c, mut pointers)
@@ -1836,40 +1940,20 @@ fn scoped_data(
             ir.push(mut args, row)
             index += 1
             continue
-        } else if ty == types.CORES {
-            let Some(n) = core_count(g.value) else {
+        } else if let CoreCount(value) = g {
+            let Some(n) = core_count(value) else {
                 return Error("invalid Cores grant")
             }
             // OsConfig reserves zero for absence. A zero-core launch stores one.
             ir.set_word_le(mut pool, 304, int.widen::[u32, u64](n) + 1)
-        } else if ty == types.NET {
-            let Some(n) = net_rules(mut pool, g.value, room, mut pointers) else {
+        } else if let Network(rules) = g {
+            let Some(n) = net_rules(mut pool, rules, room, mut pointers) else {
                 return Error("invalid Net grant")
             }
             ir.push(mut pointers, 72)
             ir.set_word_le(mut pool, 72, check.STATIC + off)
             ir.set_word_le(mut pool, 80, n)
-        } else if (ty == types.SECRET_BYTES_GRANT || ty == types.CRED)
-            && (g.value != UNBOUND || open) {
-            let title = if ty == types.CRED {
-                "Cred"
-            } else {
-                "Secret"
-            }
-            let mut source = ""
-            let mut policy = ""
-            if g.value == UNBOUND {
-                policy = option.unwrap_or(declared_use(c, name), "")
-            } else {
-                let Some((param, given, uses)) = binding_record(ty, g.value) else {
-                    return Error(ir.cat3("invalid ", title, " grant"))
-                }
-                if param != name {
-                    return Error(ir.cat2(title, " grant does not match the entry parameter"))
-                }
-                source = ir.dup(given)
-                policy = ir.dup(uses)
-            }
+        } else if let Some((source, policy)) = startup_binding(g, ty, name, c, open)? {
             let slot = if ty == types.CRED {
                 200u64
             } else {
@@ -1916,9 +2000,7 @@ fn scoped_data(
     }
     if !c.test_entry
         && (
-            foreign
-                || reads_sources(m, c, grants)
-                || !darwin && reserves_reload(m, trailing, grants)
+            foreign || reads_sources(c, grants) || !darwin && reserves_reload(m, trailing, grants)
         ) {
         // The shell reads the arguments for the `host.foreign` settings, for the source of a
         // Secret, and to see whether this launch serves.
@@ -1969,7 +2051,7 @@ fn scoped_data(
 
 fn has_scope(grants: List[Grant]) -> bool {
     for g in grants {
-        if check.requires_scope(g.kind) {
+        if let Some(ty) = entry_param_type(g) && check.requires_scope(ty) {
             return true
         }
     }

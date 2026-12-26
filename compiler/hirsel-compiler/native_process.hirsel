@@ -36,13 +36,7 @@ fn exec_grant(value: String) -> Option[Grant] {
     let Some(_) = exec_data(mut data, value) else {
         return None
     }
-    Some(Grant(
-        kind: types.EXEC,
-        value: ir.dup(value),
-        read_only: false,
-        installed: false,
-        policy: None,
-    ))
+    Some(InlineExec(ir.dup(value)))
 }
 
 fn frozen(mut pool: Bytes, raw: Bytes, count: u64) -> u64 {
@@ -579,22 +573,106 @@ fn exec_library(
     )
 }
 
+type Placement: plain + key = Installed | Bundled | Staged | ApprovedStaged
+
+type ExecOrigin =
+    PolicyFile
+    | InstalledRun(String)
+    | LaunchProfile
+    | BeneathImage(Placement, Beneath)
+
 pub opaque type ExecPolicy {
-    launch: bool,
+    origin: ExecOrigin,
     path: String,
+    // Preserve the request's order. The checked profiles are sorted.
+    names: List[String],
     digest: Bytes,
     identity: Bytes,
     profiles: List[check.ExecProfile],
-    // Set when the image finds the policy beneath its own directory.
-    beneath: Option[Beneath],
 }
 
 type Beneath {
     target: String,
     install: Option[check.ExecInstall],
-    // The `Dir` grants of each bundled helper.
     writes: List[(String, List[String])],
-    staged: bool,
+}
+
+fn beneath_image(policy: ExecPolicy) -> Option[View[Beneath]] in policy {
+    match view policy.origin {
+        BeneathImage(_, beneath) => Some(beneath),
+        _ => None,
+    }
+}
+
+fn staged_policy(policy: ExecPolicy) -> bool {
+    match view policy.origin {
+        BeneathImage(Staged, _) | BeneathImage(ApprovedStaged, _) => true,
+        _ => false,
+    }
+}
+
+fn unprompted(policy: ExecPolicy) -> bool {
+    match view policy.origin {
+        BeneathImage(Bundled, _) | BeneathImage(Staged, _) => true,
+        _ => false,
+    }
+}
+
+pkg fn launch_policy(policy: ExecPolicy) -> bool {
+    match view policy.origin {
+        LaunchProfile => true,
+        _ => false,
+    }
+}
+
+pub fn is_launch_exec(g: Grant) -> bool {
+    match g {
+        Exec(policy) => launch_policy(policy),
+        _ => false,
+    }
+}
+
+pkg fn policy_label(policy: ExecPolicy) -> String {
+    match view policy.origin {
+        PolicyFile => "Exec",
+        LaunchProfile => "LaunchExec",
+        BeneathImage(Bundled, _) | BeneathImage(Staged, _) => "BundledExec",
+        InstalledRun(_)
+            | BeneathImage(Installed, _)
+            | BeneathImage(ApprovedStaged, _) => "InstalledExec",
+    }
+}
+
+fn requested_path(policy: ExecPolicy) -> View[String] in policy {
+    match view policy.origin {
+        InstalledRun(path) => path,
+        _ => view policy.path,
+    }
+}
+
+fn joined_profiles(policy: ExecPolicy) -> String {
+    let mut names = ""
+    string.join(mut names, policy.names, ",")
+    names
+}
+
+fn exec_request(policy: ExecPolicy, names: String) -> String {
+    if launch_policy(policy) {
+        ir.dup(names)
+    } else {
+        "\(requested_path(policy)) \(names)"
+    }
+}
+
+pub fn exec_approval(g: Grant) -> Option[String] {
+    match g {
+        Exec(
+            policy,
+        ) if !launch_policy(policy)
+            && !unprompted(policy) => Some(exec_request(policy, joined_profiles(policy))),
+        InlineExec(value) => Some(ir.dup(value)),
+        _ => None,
+    }
 }
 
 fn shell_word(text: String) -> String {
@@ -645,7 +723,7 @@ pub fn loads_exec(c: check.Checked, target: member.Target, terminal: bool) -> bo
 }
 
 pub fn allows_terminal(g: Grant) -> bool {
-    if let Some(policy) = view g.policy {
+    if let Exec(policy) = g {
         for p in policy.profiles {
             if p.terminal {
                 return true
@@ -673,7 +751,11 @@ fn request_names(request: String) -> String {
 }
 
 pub fn unapproved_text(request: String) -> String {
-    "not started: Exec[\(request_names(request))] is not approved: `--hirsel-exec=\(request)` must be the first argument\n"
+    approval_refusal(request, request_names(request))
+}
+
+fn approval_refusal(request: String, names: String) -> String {
+    "not started: Exec[\(names)] is not approved: `--hirsel-exec=\(request)` must be the first argument\n"
 }
 
 // Profile and directory rows carry paths until launch. Only the launcher's
@@ -768,14 +850,15 @@ fn approval_end(p: check.ExecProfile, digest: String) -> String {
     ir.cat3(", policy ", digest, state)
 }
 
-fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: bool) -> u64 {
+fn policy_data(mut pool: Bytes, policy: ExecPolicy, compares: bool) -> u64 {
+    let names = joined_profiles(policy)
+    let value = exec_request(policy, names)
     let approval = c_path(mut pool, ir.cat2("--hirsel-exec=", value))
     let file = c_path(mut pool, policy.path)
     let digest = frozen(mut pool, policy.digest, 32)
     let mut movable = false
     let mut located: List[u64] = []
-    if let Some(beneath) = view policy.beneath {
-        let names = request_names(value)
+    if let Some(beneath) = beneath_image(policy) {
         let mut files: Bytes = []
         let mut count = 0u64
         if let Some(install) = view beneath.install {
@@ -801,7 +884,7 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: boo
         }
         ir.push(
             mut located,
-            if beneath.staged {
+            if staged_policy(policy) {
                 path_data(mut pool, staged_room(policy.digest))
             } else {
                 text_data(mut pool, ".")
@@ -811,7 +894,7 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: boo
             mut located,
             text_data(
                 mut pool,
-                if beneath.staged {
+                if staged_policy(policy) {
                     "not started: Exec[\(names)] the directory where this run keeps the App's helper programs, or `\(policy.path)` in it, is missing, linked or changed: start the App again with `hirsel run` or `hirsel dev`\n"
                 } else {
                     "not started: Exec[\(names)] policy `\(policy.path)` is missing, linked or changed beneath the installation root\n"
@@ -827,25 +910,25 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: boo
                 0u64
             },
         )
-        ir.push(mut located, writes_data(mut pool, beneath.writes, beneath.staged))
+        ir.push(mut located, writes_data(mut pool, beneath.writes, staged_policy(policy)))
     }
     if list.is_empty(located) {
-        let refusal = if policy.launch {
+        let refusal = if launch_policy(policy) {
             0u64
         } else {
             text_data(
-                mut pool, "not started: Exec[\(request_names(value))] policy `\(policy.path)` is missing or differs from the one approved at build time\n",
+                mut pool, "not started: Exec[\(names)] policy `\(policy.path)` is missing or differs from the one approved at build time\n",
             )
         }
         ir.push(mut located, refusal)
     }
     ir.push(
         mut located,
-        if policy.launch {
+        if launch_policy(policy) {
             0u64
         } else {
             text_data(
-                mut pool, "not started: Exec[\(request_names(value))] policy `\(policy.path)`: \(check.CONFINE_RETIRED)\n",
+                mut pool, "not started: Exec[\(names)] policy `\(policy.path)`: \(check.CONFINE_RETIRED)\n",
             )
         },
     )
@@ -871,11 +954,11 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: boo
                 },
             ),
         )
-        let prefix = if policy.launch {
+        let prefix = if launch_policy(policy) {
             0u64
         } else if movable {
             text_data(mut pool, beneath_policy(policy.path, p.image))
-        } else if option.is_some(policy.beneath) {
+        } else if option.is_some(beneath_image(policy)) {
             text_data(mut pool, p.image)
         } else {
             text_data(mut pool, "exec: \(p.name): image \(p.image)")
@@ -952,7 +1035,7 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, compares: boo
         ir.put_word_le(mut pool, word)
     }
     if compares {
-        let _ = text_data(mut pool, unapproved_text(value))
+        let _ = text_data(mut pool, approval_refusal(value, names))
     }
     start
 }
@@ -964,20 +1047,14 @@ pub fn launch_exec_grant(name: String, take data: Bytes) -> Result[Grant, String
     let profiles = check.launch_profile(take data, name)?
     let identity = standalone.sha256_bytes(policy_encoding(profiles))
     let policy = ExecPolicy(
-        launch: true,
+        origin: LaunchProfile,
         path: "",
+        names: [ir.dup(name)],
         digest: ir.dup(identity),
         identity: take identity,
         profiles: take profiles,
-        beneath: None,
     )
-    Ok(Grant(
-        kind: LAUNCH_EXEC,
-        value: ir.dup(name),
-        read_only: false,
-        installed: false,
-        policy: Some(take policy),
-    ))
+    Ok(Exec(take policy))
 }
 
 pub fn policy_grant(value: String, take data: Bytes) -> Result[Grant, String] {
@@ -991,20 +1068,14 @@ pub fn policy_grant(value: String, take data: Bytes) -> Result[Grant, String] {
     let profiles = check.exec_profiles(take data, names)?
     let identity = standalone.sha256_bytes(policy_encoding(profiles))
     let policy = ExecPolicy(
-        launch: false,
+        origin: PolicyFile,
         path: ir.dup(path),
+        names: parts(names, b','),
         digest: take digest,
         identity: take identity,
         profiles: take profiles,
-        beneath: None,
     )
-    Ok(Grant(
-        kind: types.EXEC,
-        value: ir.dup(value),
-        read_only: false,
-        installed: false,
-        policy: Some(take policy),
-    ))
+    Ok(Exec(take policy))
 }
 
 fn policy_count(mut data: Bytes, count: u64) {
@@ -1236,7 +1307,7 @@ fn bundled_file(install: check.ExecInstall, name: String) -> bool {
 
 /// Whether a start needs the helper process that checks a bundled program.
 pub fn holds_bundled(g: Grant) -> bool {
-    if let Some(policy) = view g.policy {
+    if let Exec(policy) = g {
         for p in policy.profiles {
             if starts_bundled(p) {
                 return true
@@ -1248,23 +1319,21 @@ pub fn holds_bundled(g: Grant) -> bool {
 
 /// Each profile of a grant whose host launcher starts a bundled helper, as
 /// `NAME: LAUNCHER starts bundled IMAGE`.
-pub fn launched_helpers(g: Grant) -> List[String] {
+pkg fn launched_helpers(policy: ExecPolicy) -> List[String] {
     let mut found: List[String] = ir.empty_list()
-    if let Some(policy) = view g.policy {
-        for p in policy.profiles {
-            for form in p.forms {
-                for (kind, text) in form {
-                    if kind < 3 {
-                        continue
-                    }
-                    let image = match string.split_once(text, "\0") {
-                        Some((path, _)) => ir.dup(path),
-                        None => ir.dup(text),
-                    }
-                    let row = "\(p.name): \(p.image) starts bundled \(image)"
-                    if !list.contains(found, row) {
-                        ir.push(mut found, take row)
-                    }
+    for p in policy.profiles {
+        for form in p.forms {
+            for (kind, text) in form {
+                if kind < 3 {
+                    continue
+                }
+                let image = match string.split_once(text, "\0") {
+                    Some((path, _)) => ir.dup(path),
+                    None => ir.dup(text),
+                }
+                let row = "\(p.name): \(p.image) starts bundled \(image)"
+                if !list.contains(found, row) {
+                    ir.push(mut found, take row)
                 }
             }
         }
@@ -1295,7 +1364,7 @@ pub fn installed_policy(value: String) -> Result[(String, String), String] {
 // A built image reads the policy beneath the directory that holds it.
 pub fn installed_grant(value: String, take data: Bytes, target: String) -> Result[Grant, String] {
     let (path, names) = installed_policy(value)?
-    beneath_grant(types.EXEC, path, names, take data, target, [])
+    beneath_grant(Installed, path, parts(names, b','), take data, target, [])
 }
 
 /// The profiles in `slots`, which the record at `path` beneath the program's directory names. The
@@ -1308,7 +1377,7 @@ pub fn bundled_grant(
     slots: List[String],
     writes: List[(String, List[String])],
 ) -> Result[Grant, String] {
-    helpers_grant(BUNDLED_EXEC, path, take data, target, slots, writes)
+    helpers_grant(Bundled, path, take data, target, slots, writes)
 }
 
 /// The same grant for a run, whose helpers lie in a staged directory. `place_staged` gives the
@@ -1320,11 +1389,11 @@ pub fn staged_grant(
     slots: List[String],
     writes: List[(String, List[String])],
 ) -> Result[Grant, String] {
-    helpers_grant(STAGED_EXEC, path, take data, target, slots, writes)
+    helpers_grant(Staged, path, take data, target, slots, writes)
 }
 
 fn helpers_grant(
-    kind: u32,
+    placement: Placement,
     path: String,
     take data: Bytes,
     target: String,
@@ -1341,53 +1410,42 @@ fn helpers_grant(
             }
         }
     }
-    let mut names = ""
-    string.join(mut names, slots, ",")
-    let mut grant = beneath_grant(kind, path, names, take data, target, ir.dup(writes))?
-    let mut approval = false
-    if let Some(policy) = view grant.policy {
-        for p in policy.profiles {
-            approval = approval || !starts_bundled(p)
-        }
-    }
-    if approval {
-        grant.kind = types.EXEC
-    }
-    Ok(take grant)
+    beneath_grant(placement, path, ir.dup(slots), take data, target, ir.dup(writes))
 }
 
 fn beneath_grant(
-    kind: u32,
+    placement: Placement,
     path: String,
-    names: String,
+    take slots: List[String],
     take data: Bytes,
     target: String,
     take writes: List[(String, List[String])],
 ) -> Result[Grant, String] {
+    let mut names = ""
+    string.join(mut names, slots, ",")
     let digest = standalone.sha256_bytes(data)
     let (take profiles, take install) = check.run_exec_profiles(take data, names, target)?
-    let beneath = Beneath(
-        target: ir.dup(target),
-        install: take install,
-        writes: take writes,
-        staged: kind == STAGED_EXEC,
-    )
+    let mut mode = placement
+    for p in profiles {
+        if !starts_bundled(p) {
+            mode = if placement == Staged {
+                ApprovedStaged
+            } else {
+                Installed
+            }
+            break
+        }
+    }
+    let beneath = Beneath(target: ir.dup(target), install: take install, writes: take writes)
     let identity = standalone.sha256_bytes(beneath_encoding(profiles, beneath, false)?)
-    let policy = ExecPolicy(
-        launch: false,
+    Ok(Exec(ExecPolicy(
+        origin: BeneathImage(mode, take beneath),
         path: ir.dup(path),
+        names: take slots,
         digest: take digest,
         identity: take identity,
         profiles: take profiles,
-        beneath: Some(take beneath),
-    )
-    Ok(Grant(
-        kind: kind,
-        value: "\(path) \(names)",
-        read_only: false,
-        installed: false,
-        policy: Some(take policy),
-    ))
+    )))
 }
 
 fn beneath_encoding(
@@ -1402,16 +1460,8 @@ fn beneath_encoding(
     }
 }
 
-fn beneath_image(g: Grant) -> bool {
-    if let Some(policy) = view g.policy {
-        option.is_some(policy.beneath)
-    } else {
-        false
-    }
-}
-
 /// One fact of a grant as a settings report shows it.
-pub type GrantFact = Text(String) | Names(List[String]) | Count(u64) | Sha256(Bytes)
+pub type GrantFact: key = Text(String) | Names(List[String]) | Count(u64) | Sha256(Bytes)
 
 fn names_in(value: String, separator: u8) -> GrantFact {
     let mut names: List[String] = ir.empty_list()
@@ -1421,131 +1471,133 @@ fn names_in(value: String, separator: u8) -> GrantFact {
     Names(take names)
 }
 
-// Where the bytes come from stays out: a path, a role or a key name can itself be private.
-fn binding_facts(mut facts: List[(String, GrantFact)], kind: u32, value: String) {
-    let Some((name, spec)) = string.split_once(value, "=") else {
-        return
-    }
-    let Some((origin, policy)) = source_policy(kind, spec) else {
-        return
-    }
-    let scheme = match string.split_once(origin, ":") {
+pkg fn source_scheme(source: String) -> String {
+    match string.split_once(source, ":") {
         Some((head, _)) => ir.dup(head),
-        None => ir.dup(origin),
+        None => ir.dup(source),
     }
+}
+
+fn binding_facts(
+    mut facts: List[(String, GrantFact)],
+    name: String,
+    source: String,
+    policy: String,
+) {
     ir.push(mut facts, ("parameter", Text(ir.dup(name))))
-    ir.push(mut facts, ("source", Text(take scheme)))
+    ir.push(mut facts, ("source", Text(source_scheme(source))))
     ir.push(mut facts, ("policy", Text(ir.dup(policy))))
 }
 
-fn policy_facts(mut facts: List[(String, GrantFact)], value: String) {
-    let Some((path, names)) = string.rsplit_once(value, " ") else {
-        ir.push(mut facts, ("policy", Text(ir.dup(value))))
-        return
+fn directory_facts(mut facts: List[(String, GrantFact)], spec: DirSpec, path: String) {
+    let anchor = match spec {
+        LaunchDirectory(_) => "parameter",
+        InstalledView(..) => "up",
+        _ => "path",
     }
-    ir.push(mut facts, ("policy", Text(ir.dup(path))))
-    ir.push(mut facts, ("profiles", names_in(names, b',')))
-}
-
-fn directory_facts(mut facts: List[(String, GrantFact)], g: Grant) {
-    let access = if g.read_only {
+    let access = if directory_access(spec) == ReadOnly {
         "read_only"
     } else {
         "read_write"
     }
-    if g.kind == LAUNCH_DIR {
-        ir.push(mut facts, ("parameter", Text(ir.dup(g.value))))
-        ir.push(mut facts, ("access", Text(access)))
-        return
-    }
-    let mut path = ir.dup(g.value)
-    let mut rights: Option[GrantFact] = None
-    if let Some(slot) = string.strip_prefix(g.value, "view:") && g.kind == VIEW_DIR {
-        if let Some((_, rest)) = string.split_once(slot, ":") {
-            if let Some((names, tail)) = string.split_once(rest, ":") {
-                path = ir.dup(tail)
-                rights = Some(names_in(names, b','))
+    ir.push(mut facts, (take anchor, Text(ir.dup(path))))
+    ir.push(mut facts, ("access", Text(take access)))
+    match spec {
+        ViewDirectory(_, rights) | InstalledView(_, rights) => {
+            // The settings report represents an empty rights field with one empty name.
+            let names: List[String] = if rights == 0 {
+                [""]
+            } else {
+                directory_rights(rights)
             }
-        }
-    }
-    let anchor = if g.installed && g.kind == VIEW_DIR {
-        "up"
-    } else {
-        "path"
-    }
-    ir.push(mut facts, (anchor, Text(take path)))
-    ir.push(mut facts, ("access", Text(access)))
-    if let Some(take names) = take rights {
-        ir.push(mut facts, ("rights", take names))
+            ir.push(mut facts, ("rights", Names(take names)))
+        },
+        _ => {},
     }
 }
 
-/// What a grant allows, under the names the command line uses. Secret and Cred rows name
-/// their source's kind and never its location.
+fn capability_name(cap: SimpleCapability) -> String {
+    match cap {
+        InputStream => "Stdin",
+        OutputStream => "Stdout",
+        ErrorStream => "Stderr",
+        Arguments => "Args",
+        RawArguments => "RawArgs",
+        TaskPool => "Tasks",
+        ClockAccess => "Clock",
+        RandomAccess => "Random",
+        ProcessAccess => "Process",
+        CompilerAccess => "Compiler",
+        TelemetryAccess => "Telemetry",
+        TerminalAccess => "ControllingTerminal",
+    }
+}
+
+fn grant_name(g: Grant) -> String {
+    match g {
+        Capability(cap) => capability_name(cap),
+        Directory(spec, _) => match spec {
+            Literal(_) => "Dir",
+            InstalledDirectory => "InstalledDir",
+            LaunchDirectory(_) => "LaunchDir",
+            ScopedDirectory | ViewDirectory(..) => "DirView",
+            InstalledView(..) => "InstalledDirView",
+        },
+        Exec(policy) => policy_label(policy),
+        InlineExec(_) => "Exec",
+        HostCommands => "HostExec",
+        CoreCount(_) => "Cores",
+        Environment(_) => "Env",
+        UnixSocket(_) => "UnixClient",
+        Network(_) => "Net",
+        SecretGrant(_) | Unbound(HostSecret, _) => "Secret",
+        Credential(_) => "Cred",
+        Disclosure(_) => "Disclose",
+        Unbound(HostCompiler, _) => "Compiler",
+        Unbound(HostPlaces, _) => "Places",
+        Unbound(HostPlaceRef, _) => "PlaceRef",
+        Unbound(HostSeed, _) => "Seed",
+    }
+}
+
+/// What a grant allows. Secret and Cred rows never include the source location.
 pub fn grant_facts(g: Grant) -> List[(String, GrantFact)] {
-    let mut kind = "Dir"
-    for (
-        ty,
-        name,
-    ) in [
-        (types.STDIN, "Stdin"),
-        (types.STDOUT, "Stdout"),
-        (types.STDERR, "Stderr"),
-        (types.ARGS, "Args"),
-        (types.RAW_ARGS, "RawArgs"),
-        (types.TASKS, "Tasks"),
-        (types.CLOCK, "Clock"),
-        (types.RANDOM, "Random"),
-        (types.PROCESS, "Process"),
-        (types.TELEMETRY, "Telemetry"),
-        (types.COMPILER, "Compiler"),
-        (types.CORES, "Cores"),
-        (types.NET, "Net"),
-        (types.ENV, "Env"),
-        (types.EXEC, "Exec"),
-        (types.HOST_EXEC, "HostExec"),
-        (types.CONTROLLING_TERMINAL, "ControllingTerminal"),
-        (types.CRED, "Cred"),
-        (types.SECRET_BYTES_GRANT, "Secret"),
-        (types.UNIX_CLIENT, "UnixClient"),
-        (VIEW_DIR, "DirView"),
-        (LAUNCH_DIR, "LaunchDir"),
-        (LAUNCH_EXEC, "LaunchExec"),
-        (BUNDLED_EXEC, "BundledExec"),
-        (STAGED_EXEC, "BundledExec"),
-    ] {
-        if ty == g.kind {
-            kind = ir.dup(name)
-        }
-    }
-    if g.installed || g.kind == types.EXEC && beneath_image(g) {
-        kind = ir.cat2("Installed", kind)
-    }
     let mut facts: List[(String, GrantFact)] = ir.empty_list()
-    ir.push(mut facts, ("kind", Text(take kind)))
-    if parameter_kind(g.kind) == types.DIR {
-        directory_facts(mut facts, g)
-    } else if g.kind == types.SECRET_BYTES_GRANT || g.kind == types.CRED {
-        binding_facts(mut facts, g.kind, g.value)
-    } else if g.kind == types.NET {
-        ir.push(mut facts, ("rules", names_in(g.value, b';')))
-    } else if g.kind == types.ENV {
-        ir.push(mut facts, ("names", names_in(g.value, b',')))
-    } else if g.kind == types.UNIX_CLIENT {
-        ir.push(mut facts, ("path", Text(ir.dup(g.value))))
-    } else if g.kind == types.CORES {
-        if let Some(n) = core_count(g.value) {
-            ir.push(mut facts, ("count", Count(int.widen(n))))
-        }
-    } else if g.kind == types.EXEC || starts_unprompted(g.kind) {
-        policy_facts(mut facts, g.value)
-    } else if g.kind == LAUNCH_EXEC {
-        ir.push(mut facts, ("profiles", names_in(g.value, b',')))
-    }
-    if let Some(policy) = view g.policy {
-        ir.push(mut facts, ("identity", Sha256(ir.dup(policy.identity))))
+    ir.push(mut facts, ("kind", Text(grant_name(g))))
+    match g {
+        Directory(spec, path) => directory_facts(mut facts, spec, path),
+        SecretGrant(b) | Credential(b) => binding_facts(mut facts, b.name, b.source, b.policy),
+        Network(rules) => ir.push(mut facts, ("rules", names_in(rules, b';'))),
+        Environment(names) => ir.push(mut facts, ("names", names_in(names, b','))),
+        UnixSocket(path) => ir.push(mut facts, ("path", Text(ir.dup(path)))),
+        CoreCount(value) => {
+            if let Some(n) = core_count(value) {
+                ir.push(mut facts, ("count", Count(int.widen(n))))
+            }
+        },
+        Exec(policy) => {
+            if !launch_policy(policy) {
+                ir.push(mut facts, ("policy", Text(ir.dup(requested_path(policy)))))
+            }
+            ir.push(mut facts, ("profiles", Names(profile_names(policy))))
+            ir.push(mut facts, ("identity", Sha256(ir.dup(policy.identity))))
+        },
+        InlineExec(spec) => ir.push(mut facts, ("policy", Text(ir.dup(spec)))),
+        Capability(_) | HostCommands | Disclosure(_) | Unbound(..) => {},
     }
     facts
+}
+
+pkg fn profile_names(policy: ExecPolicy) -> List[String] {
+    let mut names: List[String] = []
+    for name in policy.names {
+        ir.push(mut names, ir.dup(string.trim_ascii(name)))
+    }
+    names
+}
+
+pkg fn policy_identity(policy: ExecPolicy) -> View[Bytes] in policy {
+    view policy.identity
 }
 
 /// What a `test --grant` value approves. A test declares its own resources and an approval
@@ -1557,7 +1609,11 @@ pub fn approval_facts(given: String) -> List[(String, GrantFact)] {
         if let Some(binding) = string.strip_prefix(text, prefix) {
             let kind = ir.slice_text(prefix, 0, string.byte_len(prefix) - 1)
             ir.push(mut facts, ("kind", Text(ir.dup(kind))))
-            binding_facts(mut facts, ty, binding)
+            if let Some((name, spec)) = string.split_once(binding, "=") {
+                if let Some((source, policy)) = source_policy(ty, spec) {
+                    binding_facts(mut facts, name, source, policy)
+                }
+            }
             return facts
         }
     }
@@ -1569,7 +1625,12 @@ pub fn approval_facts(given: String) -> List[(String, GrantFact)] {
     if kind == "Net" {
         ir.push(mut facts, ("rules", names_in(value, b';')))
     } else if kind == "Exec" {
-        policy_facts(mut facts, value)
+        if let Some((path, names)) = string.rsplit_once(value, " ") {
+            ir.push(mut facts, ("policy", Text(ir.dup(path))))
+            ir.push(mut facts, ("profiles", names_in(names, b',')))
+        } else {
+            ir.push(mut facts, ("policy", Text(ir.dup(value))))
+        }
     } else if kind == "Foreign" {
         ir.push(mut facts, ("interface", Text(ir.dup(value))))
     } else if kind == "Dir" || kind == "ReadOnlyDir" {
@@ -1628,20 +1689,14 @@ pub fn installed_run_grant(
         identity = standalone.sha256_bytes(policy_encoding(profiles))
     }
     let policy = ExecPolicy(
-        launch: false,
+        origin: InstalledRun(ir.dup(path)),
         path: "\(root)/\(path)",
+        names: parts(names, b','),
         digest: take digest,
         identity: take identity,
         profiles: take profiles,
-        beneath: None,
     )
-    let grant = Grant(
-        kind: types.EXEC,
-        value: ir.dup(value),
-        read_only: false,
-        installed: true,
-        policy: Some(take policy),
-    )
+    let grant = Exec(take policy)
     if holds_bundled(grant) {
         return Error("only a built program starts bundled helpers")
     }
@@ -1953,16 +2008,13 @@ fn process_members(
     Ok(())
 }
 
-fn scoped_exec(
-    mut pool: Bytes,
-    request: String,
-    policy: ExecPolicy,
-    helper: Bytes,
-) -> Result[u64, String] {
+fn scoped_exec(mut pool: Bytes, policy: ExecPolicy, helper: Bytes) -> Result[u64, String] {
+    let names = joined_profiles(policy)
+    let request = exec_request(policy, names)
     if list.is_empty(helper) || list.contains(string.as_bytes(request), 0u8) {
         return Error("invalid Exec binding")
     }
-    let refusal = unapproved_text(request)
+    let refusal = approval_refusal(request, names)
     let text = check.STATIC + list.len(pool)
     ir.put_bytes(mut pool, string.as_bytes(refusal))
     while list.len(pool) % 8 != 0 {
@@ -1974,9 +2026,9 @@ fn scoped_exec(
     ir.set_word_le(mut pool, 176, check.STATIC + binding)
     ir.set_word_le(mut pool, 184, 1u64)
     ir.fill(mut pool, 32, 0u8)
-    let (header, encoded) = if let Some(beneath) = view policy.beneath {
+    let (header, encoded) = if let Some(beneath) = beneath_image(policy) {
         (
-            if beneath.staged {
+            if staged_policy(policy) {
                 b"\0install-stage:"
             } else {
                 b"\0install-embed:"
@@ -1992,7 +2044,7 @@ fn scoped_exec(
     ir.push(mut pool, 0)
     let base = list.len(pool)
     ir.put_bytes(mut pool, header)
-    if let Some(beneath) = view policy.beneath && beneath.staged {
+    if staged_policy(policy) {
         ir.put_bytes(mut pool, string.as_bytes(staged_room(policy.digest)))
     }
     ir.put_bytes(mut pool, policy.digest)
