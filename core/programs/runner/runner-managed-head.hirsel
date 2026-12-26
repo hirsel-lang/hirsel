@@ -274,6 +274,47 @@ pub fn backing_kind(backing: Backing) -> store.Kind {
     }
 }
 
+type HeadBootBacking: cross = HeadMemory | HeadDirectory(Dir)
+
+type HeadBootPorts: cross {
+    requests: core.Client[ServeToHead],
+    publications: core.Client[CrossPubIn],
+    attach: core.Client[core.Client[HeadToServe]],
+    watermark: core.Reader[ReleaseWatermark],
+    rounds: core.Reader[PubRoundState],
+}
+
+type ManagedHeadBoot[G: send, H: shareable + inert + send]: cross {
+    place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]],
+    schema: StaticFn[fn(mut store.Declare) -> Result[H, store.Error]],
+    backing: HeadBootBacking,
+    sizes: store.Settings,
+    share: u64,
+    current: Option[u64],
+    n_place: u64,
+    n_publisher: u64,
+    idle: Option[u64],
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    telemetry: Option[Telemetry],
+    max_frame: u64,
+    n_pool: u64,
+    ports: core.Client[HeadBootPorts],
+}
+
+type HeadBootLocal[G: send, H: shareable + inert + send] {
+    requests: Inbox[ServeToHead],
+    publications: Inbox[CrossPubIn],
+    attach: Inbox[core.Client[HeadToServe]],
+    events: Receiver[LifeEvent],
+    head: Sender[HeadInput],
+    orders: Latest[PlaceOrder],
+    drain: Latest[Option[DrainWindow]],
+    released: Latest[u64],
+    staging: Sender[Box[StagedGeneration[G, H]]],
+}
+
 type ManagedHead[G: send, H: shareable + inert + send, S: send, A: send]: send {
     recorder: Option[FlightRecorder],
     backing: Backing,
@@ -318,6 +359,176 @@ type ManagedHeadPorts[G: send, H: shareable + inert + send, A: send] {
     generations: Option[Generations[G, H, A]],
     posted_watermark: Option[WatermarkPublisher],
     settle_for_fork: Option[SettleForkFn],
+}
+
+fn with_managed_head_boot[G: send, H: shareable + inert + send](
+    take boot: ManagedHeadBoot[G, H],
+    run: scoped fn(
+        take ManagedHead[G, H, (), ()],
+        take HeadBootLocal[G, H],
+    ) -> Result[(), StartError] waits,
+) -> Result[(), StartError] waits {
+    let mut activation = activate_place_within(
+        boot.place,
+        boot.n_place,
+        launch_place_room(boot.n_place),
+    )
+    let result = match activation_owners(mut activation) {
+        Error(take why) => Error(Open(Place(take why))),
+        Ok(ServingActivation(registries: take registries, ..)) => {
+            match local_managed_head(take boot, take registries) {
+                Error(take why) => Error(take why),
+                Ok((take head, take local)) => run(take head, take local),
+            }
+        },
+    }
+    release_activation(take activation)
+    take result
+}
+
+fn local_managed_head[G: send, H: shareable + inert + send](
+    take boot: ManagedHeadBoot[G, H],
+    take registries: ServingRegistries[G, H],
+) -> Result[(ManagedHead[G, H, (), ()], HeadBootLocal[G, H]), StartError] {
+    let ServingRegistries(head: take writer, publisher: take reader, handle, ..) = take registries
+    let fields = standalone_fields(launch_env())
+    let backing = match boot.backing {
+        HeadMemory => memory_backing(),
+        HeadDirectory(dir) => disk_backing(dir),
+    }
+    let options = store.writer_opening(backing_kind(backing), boot.share, boot.sizes)
+    let selection = match boot.current {
+        Some(version) => Current(version),
+        None => Reopen,
+    }
+    let (to, events): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(12u64)
+    let (head, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(SERVE_TO_HEAD_CAP)
+    let (
+        _hint_to,
+        hint,
+    ): (
+        Sender[(Sender[FrontOut], u64, bool)],
+        Receiver[(Sender[FrontOut], u64, bool)],
+    ) = channel.new(1u64)
+    let (
+        staging,
+        staged,
+    ): (
+        Sender[Box[StagedGeneration[G, H]]],
+        Receiver[Box[StagedGeneration[G, H]]],
+    ) = channel.new(1u64)
+    let (
+        publisher,
+        publishing,
+    ): (Sender[Box[PublisherGeneration[G, H]]], PublisherGenerations[G, H]) = channel.new(1u64)
+    let orders = place_order()
+    let window: Option[DrainWindow] = None
+    let drain = latest.new(arc.new(window))
+    let released = release_watermark()
+    let (
+        take posted_w,
+        take watermark,
+    ) = new_watermark_register(fields.generation) ?=> hosting_shortage
+    let (take posted_r, take rounds) = new_pub_round_register()
+    let job: ManagedHead[
+        G,
+        H,
+        (),
+        (),
+    ] = ManagedHead(
+        recorder: None,
+        backing: take backing,
+        options: take options,
+        follower_plan: None,
+        selection: take selection,
+        tasks: boot.tasks,
+        clock: boot.clock,
+        random: boot.random,
+        telemetry: boot.telemetry,
+        head_registry: take writer,
+        publisher_registry: take reader,
+        settings: operator.defaults(),
+        schema: boot.schema,
+        n_place: boot.n_place,
+        n_publisher: boot.n_publisher,
+        inbox: take inbox,
+        orders: latest.handle(orders),
+        hint: take hint,
+        to: take to,
+        mailbox_to: None,
+        drain: latest.handle(drain),
+        released: latest.handle(released),
+        posted_watermark: Some(take posted_w),
+        pub_posted: Some(take posted_r),
+        head_to: channel.sender(head),
+        cut: cut_activity()?,
+        triggering: None,
+        operation_budget: None,
+        granting: None,
+        idle: match fields.idle_ms {
+            Some(ms) => Some(ms),
+            None => boot.idle,
+        },
+        fields: take fields,
+        hosted: false,
+        generations: Some(Generations(
+            staged: take staged,
+            publisher: take publisher,
+            serving: handle,
+            http: None,
+            http_claims: None,
+        )),
+        publishing: Some(take publishing),
+        http: None,
+    )
+    let request_bytes = serve_to_head_bytes(boot.max_frame, boot.n_pool)
+    let publication_bytes = serve_to_pub_bytes(boot.max_frame)
+    let (
+        to_head,
+        requests,
+    ): (
+        core.Client[ServeToHead],
+        Inbox[ServeToHead],
+    ) = conn.new(SERVE_TO_HEAD_CAP, bytes request_bytes) ?=> hosting_shortage
+    let (
+        to_pub,
+        publications,
+    ): (
+        core.Client[CrossPubIn],
+        Inbox[CrossPubIn],
+    ) = conn.new(SERVE_TO_PUB_CAP, bytes publication_bytes) ?=> hosting_shortage
+    let (
+        to_writer,
+        attach,
+    ): (
+        core.Client[core.Client[HeadToServe]],
+        Inbox[core.Client[HeadToServe]],
+    ) = conn.new(1u64, bytes 0u64) ?=> hosting_shortage
+    conn.try_send(
+        boot.ports,
+        HeadBootPorts(
+            requests: take to_head,
+            publications: take to_pub,
+            attach: take to_writer,
+            watermark: take watermark,
+            rounds: take rounds,
+        ),
+    )
+        ?=> |_| Missing("writer ports")
+    Ok((
+        take job,
+        HeadBootLocal(
+            requests: take requests,
+            publications: take publications,
+            attach: take attach,
+            events: take events,
+            head: take head,
+            orders: take orders,
+            drain: take drain,
+            released: take released,
+            staging: take staging,
+        ),
+    ))
 }
 
 fn publish_head_start(

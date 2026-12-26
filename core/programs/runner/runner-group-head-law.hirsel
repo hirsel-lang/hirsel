@@ -2451,3 +2451,290 @@ fn ordered_mixed_local_and_recovered_turn_batch_matches_serial(
     }
     Ok(())
 }
+
+@test
+fn ordered_turn_error_preserves_open_prefix_and_retry(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let stream = w3c_stream(rig, 0u32)
+    let owner = ordered_law_claim(mut rig, stream, 1u64)
+    let mut port = queue_send_port(7u64)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let before = store.main_commit_version(rig.head.db)
+    let mut state = head_loop(0u64)
+    state.project_left = 16u64
+    let mut answers: List[Receiver[QueueAnswer]] = list.new()
+    for turn in 0u64 .. 2u64 {
+        let mut items: List[HeadIn] = list.new()
+        for i in 0u64 .. 2u64 {
+            let p = turn * 2u64 + i
+            if p == 3u64 {
+                let PostedHead(lease) = view rig.work.state.retained.head else {
+                    fail("missing lease")
+                }
+                let bad = mixed_wire_local_request(
+                    rig,
+                    lease,
+                    group_caller(rig),
+                    http_law_key(rig.head.r.t.exported[2u64]),
+                    1u32,
+                    99u64,
+                )
+                list.push(mut items, take bad)
+            }
+            let (
+                take item,
+                take answer,
+            ) = ordered_turn_prepare(rig, mut port, owner, p, 100u32 + int.narrow(p), p, release)
+            list.push(mut items, take item)
+            list.push(mut answers, take answer)
+        }
+        let ran = run_requests_turn(
+            (),
+            mut rig.head,
+            mut state,
+            HeadBatch(to: None, items: take items, next: 0u64),
+        )
+        if turn == 0u64 {
+            result.unwrap(take ran)
+        } else {
+            let Error(Missing("unrecovered transaction")) = take ran else {
+                return Error("wrong entry did not stop the turn")
+            }
+        }
+        assert(!store.turn_batch_active(rig.head.db))
+        for answer in answers {
+            assert(!result.is_ok(channel.try_receive(answer)))
+        }
+    }
+    assert(store.main_commit_version(rig.head.db) == before + 3u64)
+    assert(deque.len(state.waiting) == 1u64)
+    let remaining = option.unwrap(deque.pop_front(mut state.waiting))
+    result.unwrap(close_group(mut rig.head))
+    for answer in answers {
+        assert(!result.is_ok(channel.try_receive(answer)))
+    }
+    result.unwrap(run_requests_turn((), mut rig.head, mut state, take remaining))
+    result.unwrap(gate(mut rig.head))
+    for p in 0u64 .. 4u64 {
+        let staged = answer_row(result.unwrap(channel.receive(answers[p])))
+        assert(staged.payload == result.unwrap(encode_runner_reply(w3c_ok(before + p + 1u64))))
+        let Numbered(issue) = view staged.position else {
+            return Error("lost numbered obligation")
+        }
+        assert(result.unwrap(store.queue_issued(mut rig.head.db, issue)))
+        drop(queue_writer_sent(mut port, QueueValue(take staged)))
+    }
+    let (
+        take retry,
+        take replay,
+    ) = ordered_turn_prepare(rig, mut port, owner, 2u64, 102u32, 4u64, release)
+    ordered_law_command(mut rig, RunRequests(Requests(to: None, items: [take retry])))
+    let exact = answer_row(result.unwrap(channel.receive(replay)))
+    assert(exact.payload == result.unwrap(encode_runner_reply(w3c_ok(before + 3u64))))
+    drop(queue_writer_sent(mut port, QueueValue(take exact)))
+    assert(store.main_commit_version(rig.head.db) == before + 4u64)
+    assert(queue_port_len(port) == 0u64)
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
+@test
+fn local_turn_rechecks_owner_deadline_and_key(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    result.unwrap(transact_unrecovered(mut rig.head.r, w3c_put, 65536u64, DEFAULT_STEPS))
+    let entry = list.len(rig.head.r.t.exported) - 1u64
+    let key = http_law_key(rig.head.r.t.exported[entry])
+    let stream = w3c_stream(rig, 0u32)
+    let old = ordered_law_claim(mut rig, stream, 1u64)
+    let live = ordered_law_claim(mut rig, stream, 2u64)
+    let publishing = ordered_law_publisher(mut rig, tasks)
+    let mut port = queue_send_port(7u64)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(32u64)
+    let mut items: List[HeadIn] = list.new()
+    let mut answers: List[Receiver[QueueAnswer]] = list.new()
+    let before = store.main_commit_version(rig.head.db)
+    for i in 0u64 .. 5u64 {
+        let PostedHead(lease) = view rig.work.state.retained.head else {
+            fail("missing lease")
+        }
+        let owner = if i == 1u64 {
+            view old
+        } else {
+            view live
+        }
+        let (
+            mut item,
+            take answer,
+        ) = mixed_local_request(
+            rig,
+            lease,
+            mut port,
+            owner,
+            group_caller(rig),
+            key,
+            100u32 + int.narrow(i),
+            i,
+            release,
+            None,
+            i == 2u64,
+        )
+        if let LocalRequested(mut q) = item {
+            q.ordinal = Some(int.narrow(entry))
+            if i == 3u64 {
+                q.key = w3c_retired()
+            }
+        }
+        list.push(mut items, take item)
+        list.push(mut answers, take answer)
+    }
+    ordered_law_command(mut rig, RunRequests(Requests(to: None, items: take items)))
+    for i in 0u64 .. list.len(answers) {
+        let staged = answer_row(result.unwrap(channel.receive(answers[i])))
+        let WriteQueueUnit(take unit) = queue_law_handoff(mut rig, false, take staged) else {
+            return Error("lost queue handoff")
+        }
+        match view unit {
+            QueueRevoked(send_id, _) => assert(i == 1u64 && send_id == i),
+            QueueValue(row) => {
+                let expected: Outcome = match i {
+                    0u64 => w3c_ok(before + 1u64),
+                    2u64 => Refused(Deadline),
+                    3u64 => Failed(Gone),
+                    4u64 => w3c_ok(before + 2u64),
+                    _ => return Error("revoked owner delivered"),
+                }
+                assert(row.payload == result.unwrap(encode_runner_reply(expected)))
+            },
+        }
+        drop(queue_writer_sent(mut port, take unit))
+    }
+    assert(store.main_commit_version(rig.head.db) == before + 2u64)
+    assert(queue_port_len(port) == 0u64)
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
+fn head_boot_law_unit(take boot: ManagedHeadBoot[(), ()]) -> Result[(), String] waits {
+    with_managed_head_boot(
+        take boot,
+        scoped fn(
+            take job: ManagedHead[(), (), (), ()],
+            take local: HeadBootLocal[(), ()],
+        ) -> Result[(), StartError] waits {
+            let Ok(take replies) = conn.receive(local.attach) else {
+                return Error(Missing("boot reply port"))
+            }
+            let Ok(CrossOwnerLeft(stage)) = conn.receive(local.requests) else {
+                return Error(Missing("boot request port"))
+            }
+            conn.try_send(replies, CrossSessionClosed(stage)) ?=> |_| Missing("boot reply")
+            assert(list.len(job.head_registry.t.exported) == 1u64)
+            assert(list.len(job.publisher_registry.t.exported) == 1u64)
+            for _ in 0u64 .. stage {
+                raise_order(local.orders, true, false, false, false)
+            }
+            raise_order(local.orders, false, true, true, false)
+            head_ended(take job)
+            let mut seen = 0u64
+            while let Ok(take event) = channel.try_receive(local.events) {
+                match take event {
+                    Recovered if seen == 0u64 => {
+                        seen = 1u64
+                    },
+                    Activated(..) if seen == 1u64 => {
+                        seen = 2u64
+                    },
+                    Published(_) if seen == 2u64 => {
+                        seen = 3u64
+                    },
+                    StoreAttention(..) => continue,
+                    HeadEnded(Error(take problem)) => return Error(take problem),
+                    HeadEnded(Ok(None)) if seen == order.min(3u64, stage + 1u64) => return Ok(()),
+                    _ => return Error(Missing("boot event order")),
+                }
+            }
+            Error(Missing("boot teardown"))
+        },
+    )
+        ?=> |problem| start_text(problem)
+    Ok(())
+}
+
+@test
+fn standalone_head_boot_stays_local_through_each_startup_exit(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    for stage in 0u64 .. 4u64 {
+        let (
+            ports,
+            ready,
+        ): (
+            core.Client[HeadBootPorts],
+            Inbox[HeadBootPorts],
+        ) = result.unwrap(conn.new(1u64, bytes 0u64))
+        let boot = ManagedHeadBoot(
+            place: code.describe(placing_law_single),
+            schema: code.describe(empty_schema),
+            backing: HeadMemory,
+            sizes: store.default_settings(),
+            share: 1074790400u64,
+            current: Some(0u64),
+            n_place: 1048576u64,
+            n_publisher: 8388608u64,
+            idle: None,
+            tasks,
+            clock,
+            random,
+            telemetry: None,
+            max_frame: 65536u64,
+            n_pool: 1048576u64,
+            ports: take ports,
+        )
+        let Ok(
+            take child,
+        ) = task.try_spawn_unit(tasks, bytes 50331648u64, take boot, head_boot_law_unit) else {
+            return Error("writer Unit did not start")
+        }
+        let Ok(take links) = conn.receive(ready) else {
+            let _ = task.join(take child)
+            return Error("writer ports did not arrive")
+        }
+        assert(!posted.read(links.watermark).value.halted)
+        let (
+            replies,
+            back,
+        ): (
+            core.Client[HeadToServe],
+            Inbox[HeadToServe],
+        ) = result.unwrap(conn.new(1u64, bytes 4096u64))
+        result.unwrap(conn.try_send(links.attach, take replies))
+        result.unwrap(conn.try_send(links.requests, CrossOwnerLeft(stage)))
+        let Ok(take ended) = task.join(take child) else {
+            return Error("writer Unit did not finish")
+        }
+        ended?
+        assert(posted.read(links.watermark).value.halted == (stage < 3u64))
+        assert(!result.is_ok(conn.try_send(links.requests, CrossOwnerLeft(stage))))
+        let Ok(CrossSessionClosed(id)) = conn.try_receive(back) else {
+            return Error("missing cross-Unit reply")
+        }
+        assert(id == stage)
+        assert(!result.is_ok(conn.receive(back)))
+    }
+    Ok(())
+}

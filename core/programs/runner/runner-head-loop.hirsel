@@ -1612,6 +1612,44 @@ type TurnOwner {
     now_ns: Option[u64],
 }
 
+type TurnEntry {
+    ordinal: Option[u64],
+    recovery: Option[Recovery],
+    reply_max: u64,
+    writer: bool,
+}
+
+fn turn_entry[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    key: Bytes,
+    hint: Option[u16],
+    mut cached: Option[TurnEntry],
+) -> TurnEntry {
+    if let Some(entry) = cached {
+        if let Some(i) = entry.ordinal {
+            if key_matches(r.t.rows[i].key, key) {
+                return entry
+            }
+        }
+    }
+    let ordinal = resolved_ordinal(r, key, hint)
+    let Some(i) = ordinal else {
+        return TurnEntry(ordinal: None, recovery: None, reply_max: REFUSAL_ROW_BYTES, writer: false)
+    }
+    let writer = match r.t.rows[i].index {
+        Writer(at) => at < list.len(r.writers),
+        CheckedSlot(_) => false,
+    }
+    let entry = TurnEntry(
+        ordinal,
+        recovery: ordinal_recovery(r, ordinal),
+        reply_max: r.t.rows[i].reply_max,
+        writer,
+    )
+    cached = Some(entry)
+    entry
+}
+
 fn begin_head_run(mut db: store.Db, item: HeadIn) -> prof.Word noalloc {
     let id = head_in_id(item)
     prof.mark(
@@ -1659,17 +1697,38 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
     has_sink: bool,
     mut cached_owner: TurnOwner,
 ) -> Result[bool, store.Error] waits {
+    let mut entry: Option[TurnEntry] = None
+    run_cached_turn_item(
+        mut head,
+        mut queued_batch,
+        take item,
+        to,
+        closed,
+        hold,
+        has_sink,
+        mut cached_owner,
+        mut entry,
+    )
+}
+
+fn run_cached_turn_item[G: send, H: shareable + inert + send](
+    mut head: Head[G, H],
+    mut queued_batch: List[QueueDelivery],
+    take item: HeadIn,
+    to: Option[WirePort],
+    closed: bool,
+    hold: bool,
+    has_sink: bool,
+    mut cached_owner: TurnOwner,
+    mut cached_entry: Option[TurnEntry],
+) -> Result[bool, store.Error] waits {
     let batch_open = !closed
         && !hold
         && (head.r.event_width == 0u64 || held_events(head.held) == 0u64)
     if batch_open {
         if let LocalRequested(q) = view item {
-            let ordinal = resolved_ordinal(head.r, q.key, q.ordinal)
-            let local_fast = match ordinal_entry(head.r, ordinal) {
-                Some(WriterOwned(_)) => false,
-                _ => true,
-            }
-            if local_fast {
+            let entry = turn_entry(head.r, q.key, q.ordinal, mut cached_entry)
+            if !entry.writer {
                 let LocalRequested(take raw) = take item else {
                     fail("runner: expected local request")
                 }
@@ -1680,18 +1739,7 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
                     }
                     return Ok(true)
                 }
-                if let Ordered(mut route) = req.origin {
-                    if let Some(meta) = route.cross {
-                        match map.get(head.ports.cross_queues, meta.queue_id) {
-                            Some((rid, owner)) if rid == meta.row_id => {
-                                route.owner = clone(owner)
-                            },
-                            _ => {
-                                route.decision = RetireSend
-                            },
-                        }
-                    }
-                }
+                bind_cross_queue(head.ports, mut req.origin)
                 let owner = if option.is_none(req.seed) && cached_owner.number != 0u64 {
                     let cur = latest.read(req.identity).number
                     if cur == cached_owner.number {
@@ -1713,7 +1761,7 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
                     mut queued_batch,
                     take req,
                     owner,
-                    ordinal,
+                    entry,
                     mut cached_owner.now_ns,
                 )?
                 return Ok(true)
@@ -1738,18 +1786,7 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
         fail("runner: expected ordered request")
     }
     let mut req = take raw
-    if let Ordered(mut route) = req.origin {
-        if let Some(meta) = route.cross {
-            match map.get(head.ports.cross_queues, meta.queue_id) {
-                Some((rid, owner)) if rid == meta.row_id => {
-                    route.owner = clone(owner)
-                },
-                _ => {
-                    route.decision = RetireSend
-                },
-            }
-        }
-    }
+    bind_cross_queue(head.ports, mut req.origin)
     see_anonymous(mut head.anonymous, req.caller, req.live)
     if list.len(head.waiting) != 0u64 {
         refresh_waiting(mut head.waiting, true)
@@ -1796,6 +1833,7 @@ fn run_requests_turn_item[G: send, H: shareable + inert + send](
         has_sink,
         mut cached_owner.queue,
         mut cached_owner.now_ns,
+        mut cached_entry,
     )?
     if !store.turn_batch_active(head.db) {
         cached_owner.now_ns = None
@@ -1812,6 +1850,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
     has_sink: bool,
 ) -> Result[(), store.Error] waits {
     let mut cached_owner = TurnOwner(number: 0u64, queue: None, now_ns: None)
+    let mut cached_entry: Option[TurnEntry] = None
     let mut ran_any = false
     while list.len(batch.items) != 0u64 {
         if head.cut || admission_closed(state, QueueAdmission) {
@@ -1826,7 +1865,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
             mut cached_owner,
             batch,
             item,
-            ran_any,
+            ran_any || list.len(queued_batch) != 0u64,
             state.project_left,
             mut queued_batch,
         )?
@@ -1839,7 +1878,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
         if prof.enabled() {
             request = begin_head_run(mut head.db, item)
         }
-        let ran = run_requests_turn_item(
+        let ran = run_cached_turn_item(
             mut head,
             mut queued_batch,
             take item,
@@ -1848,6 +1887,7 @@ fn run_requests_turn_body[G: send, H: shareable + inert + send, M](
             writes_delayed(state),
             has_sink,
             mut cached_owner,
+            mut cached_entry,
         )
         if prof.enabled() {
             end_head_run(request, ran)
@@ -1959,7 +1999,7 @@ fn run_requests_turn_inner[G: send, H: shareable + inert + send, M](
         let _ = res?
         return Ok(())
     }
-    let mut queued_batch: List[QueueDelivery] = list.new()
+    let mut queued_batch = resume_queued_batch(mut head.group, count, state.project_left)
     let res = run_requests_turn_body(
         mode,
         mut head,

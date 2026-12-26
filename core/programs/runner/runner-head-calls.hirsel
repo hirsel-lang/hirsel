@@ -929,6 +929,21 @@ fn joins_worker(busy: Map[Bytes, Worker], incoming: HeadIn) -> bool {
     w.p == q.p && w.digest == q.digest
 }
 
+fn bind_cross_queue(ports: HeadPorts, mut origin: Origin) {
+    if let Ordered(mut route) = origin {
+        if let Some(meta) = route.cross {
+            match map.get(ports.cross_queues, meta.queue_id) {
+                Some((rid, owner)) if rid == meta.row_id => {
+                    route.owner = clone(owner)
+                },
+                _ => {
+                    route.decision = RetireSend
+                },
+            }
+        }
+    }
+}
+
 fn head_arrival[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     take message: HeadIn,
@@ -957,18 +972,7 @@ fn head_arrival[G: send, H: shareable + inert + send](
                 }
             } else {
                 let mut req = take q
-                if let Ordered(mut route) = req.origin {
-                    if let Some(meta) = route.cross {
-                        match map.get(hd.ports.cross_queues, meta.queue_id) {
-                            Some((rid, owner)) if rid == meta.row_id => {
-                                route.owner = clone(owner)
-                            },
-                            _ => {
-                                route.decision = RetireSend
-                            },
-                        }
-                    }
-                }
+                bind_cross_queue(hd.ports, mut req.origin)
                 let owner = owner_number(mut hd, req.identity, mut req.seed)
                 if !latest.read(req.live).active {
                     if prof.enabled() {
@@ -990,18 +994,7 @@ fn head_arrival[G: send, H: shareable + inert + send](
         },
         LocalRequested(take q) => {
             let mut req = take q
-            if let Ordered(mut route) = req.origin {
-                if let Some(meta) = route.cross {
-                    match map.get(hd.ports.cross_queues, meta.queue_id) {
-                        Some((rid, owner)) if rid == meta.row_id => {
-                            route.owner = clone(owner)
-                        },
-                        _ => {
-                            route.decision = RetireSend
-                        },
-                    }
-                }
-            }
+            bind_cross_queue(hd.ports, mut req.origin)
             execute_local(mut hd, take req, to, closed || hold)?
         },
     }
@@ -1292,6 +1285,21 @@ fn queue_park_live(db: store.Db, q: Request, parked: store.Parked) -> Result[boo
     }
 }
 
+fn resume_queued_batch(mut group: List[GroupReply], count: u64, left: u64) -> List[QueueDelivery] {
+    let n = list.len(group)
+    if n != 0u64 && left > 1u64 {
+        if let QueuedBatch(_) = view group[n - 1u64] {
+            let Some(QueuedBatch(take prior)) = list.pop(mut group) else {
+                fail("runner: missing queued group tail")
+            }
+            let mut rows = take prior
+            list.reserve(mut rows, order.min(count, left))
+            return take rows
+        }
+    }
+    list.new()
+}
+
 fn flush_queued_batch[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut queued_batch: List[QueueDelivery],
@@ -1377,15 +1385,17 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
     mut queued_batch: List[QueueDelivery],
     take q: LocalRequest,
     owner: u64,
-    ordinal: Option[u64],
+    entry: TurnEntry,
     mut turn_now: Option[u64],
 ) -> Result[(), store.Error] waits {
     let mut request = take q
-    let preflight = match view request.origin {
-        Ordered(route) => clone(route.refusal),
-        _ => None,
+    let preflight = if let Ordered(mut route) = request.origin {
+        replace(mut route.refusal, None)
+    } else {
+        None
     }
-    let recovery = ordinal_recovery(hd.r, ordinal)
+    let ordinal = entry.ordinal
+    let recovery = entry.recovery
     let ordered_ok = match view request.origin {
         Ordered(
             route,
@@ -1448,7 +1458,7 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
                 let Some(run) = adapters.local else {
                     return Error(Missing("unrecovered transaction"))
                 }
-                let handles = arc.share(hd.h)
+                let handles = view hd.h
                 store.run_draft_in_turn(
                     mut hd.db,
                     Some(s),
@@ -1504,12 +1514,8 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
     if let Some(_) = hd.last {
         match take origin {
             Ordered(take recipient) => {
-                let OrderedAnswer(
-                    take delivery,
-                ) = ordered_answer(take recipient, Immediate(take outcome)) else {
-                    fail("runner: expected ordered answer")
-                }
-                list.push(mut queued_batch, take delivery)
+                let raw = result.unwrap(encode_runner_reply(outcome))
+                list.push(mut queued_batch, ordered_delivery(take recipient, take raw, None))
             },
             FrontTicket(..) => {
                 flush_queued_batch(mut hd, mut queued_batch)
@@ -1612,6 +1618,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     has_sink: bool,
     mut checked: Option[(store.QueueOwner, Bytes)],
     mut turn_now: Option[u64],
+    mut cached_entry: Option[TurnEntry],
 ) -> Result[(), store.Error] waits {
     if !ordered_route_current_owner(hd.db, incoming, owner, checked)? {
         flush_queued_batch(mut hd, mut queued_batch)
@@ -1644,20 +1651,15 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         store.flush_turn_batch(mut hd.db)?
         return commitless(mut hd, take incoming, Refused(NotAllowed))
     }
-    let ordinal = resolved_ordinal(hd.r, incoming.key, incoming.ordinal)
-    let maximum = match ordinal {
-        Some(i) => hd.r.t.rows[i].reply_max,
-        None => REFUSAL_ROW_BYTES,
-    } -
-        DONE_POSITION_BYTES
+    let entry = turn_entry(hd.r, incoming.key, incoming.ordinal, mut cached_entry)
+    let ordinal = entry.ordinal
+    let maximum = entry.reply_max - DONE_POSITION_BYTES
     let mut q = take incoming
     let has_preflight = match view q.origin {
         Ordered(route) => option.is_some(route.refusal),
         _ => false,
     }
-    if !has_preflight
-        && option.is_some(ordinal)
-        && ordinal_recovery(hd.r, ordinal) != Some(Recovered) {
+    if !has_preflight && option.is_some(ordinal) && entry.recovery != Some(Recovered) {
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
         return retire_wrong_queue(mut hd, take q)
@@ -1717,7 +1719,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             None
         }
         let plan = store.Plan(n_e: n, s_e: s, reply_max: maximum, trace)
-        let handles = arc.share(hd.h)
+        let handles = view hd.h
         let sent_by = reply_session(hd.r, q.origin)
         match view q.origin {
             Ordered(
