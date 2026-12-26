@@ -131,89 +131,19 @@ pub const REGISTRY_CHECKOUT: String = "hirsel-registry"
 
 pub const MCP_CHECKOUT: String = "hirsel-mcp"
 
-fn needs_benchmarks(k: registry.Kit) -> bool {
-    string.starts_with(k.package, "bench/")
+fn benchmarks_pin(plan: registry.KitPlan) -> String {
+    for co in registry.checkouts_needed(plan) {
+        if let BenchmarksCheckout(pin) = co {
+            return clone(pin)
+        }
+    }
+    string.from("none")
 }
 
-/// The code store of a kit's recipes, in the kit's own workspace.
-const CODE: String = "code"
-
-/// The digest of every build argv behind a kit.
-fn recipe(k: registry.Kit) -> String {
-    let mut steps: List[List[String]] = list.new()
-    if k.family == "store" {
-        for (arm, image) in registry.store_images(k) {
-            list.push(mut steps, [clone(arm)])
-            list.push(mut steps, store_build(image))
-        }
-    } else if k.family == registry.SYSTEMS {
-        list.push(mut steps, registry.place_load_lock(PLACE_LOAD_STORE))
-        for image in [registry.PLACE_SERVE, registry.PLACE_LOAD] {
-            list.push(mut steps, registry.place_load_build(clone(k), image, PLACE_LOAD_STORE))
-        }
-    } else if k.family == registry.COMPETING_PLACE {
-        list.push(mut steps, registry.competing_place_build(k))
-    } else if k.family == registry.STORE_TIERED_SERVED {
-        list.push(mut steps, registry.store_tiered_served_build(k))
-    } else if k.family == registry.PAIR {
-        list.push(mut steps, registry.pair_build(BENCHMARKS))
-        list.push(mut steps, suites.pair.files())
-    } else if k.family == registry.PORTABLE {
-        list.push(mut steps, bundle_packages())
-        list.push(mut steps, [launcher("")])
-    } else if k.family == registry.COMPILE {
-        for (name, from) in registry.compile_archives(CHECKOUT) {
-            list.push(mut steps, [clone(name), clone(from)])
-        }
-    } else if k.family == registry.PKG_REGISTRY {
-        list.push(
-            mut steps,
-            [
-                runners.pkg_registry.BENCHMARKS_PIN,
-                runners.pkg_registry.REGISTRY_PIN,
-                runners.pkg_registry.MCP_PIN,
-                "toolchain",
-            ],
-        )
-        list.push(
-            mut steps,
-            registry.pkg_registry_bench_build(
-                PUBLIC_BENCHMARKS_CHECKOUT,
-                CHECKOUT,
-                registry.PKG_REGISTRY_BENCH,
-            ),
-        )
-        list.push(
-            mut steps,
-            registry.pkg_registry_driver_build(CHECKOUT, registry.PKG_REGISTRY_DRIVER),
-        )
-        list.push(mut steps, registry.pkg_registry_mcp_pack(MCP_CHECKOUT, "mcp"))
-        list.push(mut steps, registry.pkg_registry_reg_lock())
-        list.push(mut steps, registry.pkg_registry_reg_build("../../\(CHECKOUT)/core", None))
-    } else {
-        for image in registry.images(k) {
-            if registry.is_assembled(image) {
-                list.push(mut steps, registry.publish_recipe(image, CHECKOUT, CODE))
-                list.push(mut steps, registry.assemble_recipe("", CODE, image.image))
-                continue
-            }
-            list.push(mut steps, kit_build(image, CHECKOUT, BENCHMARKS, image.image))
-        }
-    }
-    if k.family == registry.UI {
-        list.push(mut steps, [runners.ui.PIN])
-    }
-    if k.family == registry.LONGLIVED {
-        list.push(mut steps, ["toolchain"])
-    }
-    if k.family == registry.SYNTH {
-        list.push(mut steps, registry.synth_peer(BENCHMARKS, registry.SYNTH_PEER))
-    }
-    if k.family == "awfy" {
-        list.push(mut steps, awfy_show())
-    }
+/// The digest of every build input behind a kit.
+pub fn recipe(k: registry.Kit) -> String {
     let mut text = string.new()
-    for argv in steps {
+    for argv in registry.recipe_entries(k.plan) {
         string.push(mut text, line(argv))
         string.push(mut text, "\n")
     }
@@ -284,8 +214,9 @@ fn record_compiler(env: Env, sha: String, c: Compiler) -> Result[(), Fail] waits
 /// What a staged kit was built from, kept beside it as kits/SHA/FAMILY.inputs and written
 /// after the kit itself: a kit without its exact receipt is not one to measure.
 fn kit_receipt(k: registry.Kit, sha: String, c: Compiler, manifest: String) -> String {
-    let benchmarks = pick(needs_benchmarks(k), registry.BENCHMARKS_PIN, "none")
-    "hirsel.perf.kit-inputs 2\nkit \(k.family)\nsource \(sha)\nseed \(c.seed)\ntoolchain \(c.toolchain)\nbenchmarks \(benchmarks)\nrecipe \(recipe(k))\nmanifest \(manifest)\n"
+    let fam = registry.family_name(k.family)
+    let benchmarks = benchmarks_pin(k.plan)
+    "hirsel.perf.kit-inputs 2\nkit \(fam)\nsource \(sha)\nseed \(c.seed)\ntoolchain \(c.toolchain)\nbenchmarks \(benchmarks)\nrecipe \(recipe(k))\nmanifest \(manifest)\n"
 }
 
 /// Why the tree at `at` cannot be measured, or None when it is the kit its receipt describes,
@@ -297,6 +228,7 @@ fn unusable(
     seed: String,
     at: String,
 ) -> Option[String] waits {
+    let fam = registry.family_name(k.family)
     let dir = match std.dir.narrow(env.data, at) {
         Ok(d) => d,
         Error(NotFound) => return Some(string.from("missing")),
@@ -308,7 +240,7 @@ fn unusable(
         Error(f) => return Some("corrupt: \(fail_text(f))"),
     }
     let digest = std.sha256.hex(string.as_bytes(manifest))
-    if let Error(e) = host.bundle.verify(dir, digest, k.family, sha) {
+    if let Error(e) = host.bundle.verify(dir, digest, fam, sha) {
         return Some("corrupt: \(host.bundle.bundle_error_text(e))")
     }
     match read_text(env.data, "\(at).inputs", 4096u64) {
@@ -385,7 +317,8 @@ fn preflight_digest(env: Env, sha: String, p: control.plan.Plan) -> Result[Strin
 
 /// ensure_kit for a caller that holds the kit lock.
 fn held_kit(env: Env, k: registry.Kit, sha: String) -> Result[Staged, Fail] waits {
-    let at = "kits/\(sha)/\(k.family)"
+    let fam = registry.family_name(k.family)
+    let at = "kits/\(sha)/\(fam)"
     let seed = seed_digest(env)?
     let Some(why) = unusable(env, k, sha, seed, at) else {
         return Ok(Staged(at: at, how: "verified, reused"))
@@ -398,17 +331,13 @@ fn held_kit(env: Env, k: registry.Kit, sha: String) -> Result[Staged, Fail] wait
     sweep_kits(env)?
     let builder = builder_of(env)?
     if builder == None {
-        checkout_at(env, CHECKOUT, sha)?
-        if k.family == registry.UI {
-            checkout_at(env, UI_CHECKOUT, runners.ui.PIN)?
-        }
-        if k.family == registry.PKG_REGISTRY {
-            checkout_at(env, PUBLIC_BENCHMARKS_CHECKOUT, runners.pkg_registry.BENCHMARKS_PIN)?
-            checkout_at(env, REGISTRY_CHECKOUT, runners.pkg_registry.REGISTRY_PIN)?
-            checkout_at(env, MCP_CHECKOUT, runners.pkg_registry.MCP_PIN)?
-        }
-        if needs_benchmarks(k) {
-            checkout_at(env, BENCHMARKS, registry.BENCHMARKS_PIN)?
+        for co in registry.checkouts_needed(k.plan) {
+            let repo = registry.checkout_dir(clone(co))
+            let pin = match registry.checkout_pin(co) {
+                Some(p) => p,
+                None => clone(sha),
+            }
+            checkout_at(env, repo, pin)?
         }
     }
     let mut work = string.with_capacity(64)
@@ -466,8 +395,9 @@ fn fetch_kit(
     seed: String,
     work: String,
 ) -> Result[Compiler, Fail] waits {
+    let fam = registry.family_name(k.family)
     let mut argv: List[Bytes] = list.new()
-    for a in control.transport.kit_args(remote, k.family, sha) {
+    for a in control.transport.kit_args(remote, fam, sha) {
         list.push(mut argv, string.into_bytes(clone(a)))
     }
     let spec = host.command.Spec(
@@ -502,24 +432,24 @@ fn fetch_kit(
     }
     let _ = exec(env, TAR, ["-xf", "\(work)/kit.tar.gz", "-C", clone(work)], "", 600u64)?
     let manifest = need_text(
-        dir, "\(k.family)/\(host.bundle.MANIFEST_NAME)",
+        dir, "\(fam)/\(host.bundle.MANIFEST_NAME)",
         host.bundle.MANIFEST_BYTES_MAX,
     )?
     let digest = std.sha256.hex(string.as_bytes(manifest))
-    let receipt = need_text(dir, "\(k.family).inputs", 4096u64)?
+    let receipt = need_text(dir, "\(fam).inputs", 4096u64)?
     let compiler = receipt_compiler(receipt, seed)
     if receipt != kit_receipt(k, sha, compiler, digest) {
         return Error(Producer(
-            "\(id) built the \(k.family) kit from other inputs; install this hirsel-perf there with the same compiler",
+            "\(id) built the \(fam) kit from other inputs; install this hirsel-perf there with the same compiler",
         ))
     }
-    let got = std.dir.narrow(dir, k.family) ?=> |_| Producer("\(id) sent no \(k.family) kit")
-    let _ = host.bundle.verify(got, digest, k.family, sha)
+    let got = std.dir.narrow(dir, fam) ?=> |_| Producer("\(id) sent no \(fam) kit")
+    let _ = host.bundle.verify(got, digest, fam, sha)
         ?=> |e| Producer("the kit from \(id): \(host.bundle.bundle_error_text(e))")
-    core.host.rename_dir(dir, k.family, "kit")
-        ?=> |e| Unavailable("unpack \(k.family): \(host.durable.io_text(e))")
+    core.host.rename_dir(dir, fam, "kit")
+        ?=> |e| Unavailable("unpack \(fam): \(host.durable.io_text(e))")
     let _ = std.file.remove(dir, "kit/\(host.bundle.MANIFEST_NAME)")
-        ?=> |e| Unavailable("unpack \(k.family): \(host.durable.io_text(e))")
+        ?=> |e| Unavailable("unpack \(fam): \(host.durable.io_text(e))")
     Ok(compiler)
 }
 
@@ -562,16 +492,17 @@ fn publish_kit(
             c
         },
     }
+    let fam = registry.family_name(k.family)
     let built = "\(work)/kit"
     let kit = std.dir.narrow(env.data, built) ?=> |_| Invalid("cannot open \(built)")
     let text = kit_manifest(
-        k.family,
+        fam,
         sha,
         host.bundle.scan(kit) ?=> |e| Producer(host.bundle.bundle_error_text(e)),
     )?
     let digest = std.sha256.hex(string.as_bytes(text))
     put(kit, host.bundle.MANIFEST_NAME, text)?
-    let _ = host.bundle.verify(kit, digest, k.family, sha)
+    let _ = host.bundle.verify(kit, digest, fam, sha)
         ?=> |e| Producer(host.bundle.bundle_error_text(e))
     let receipt = "\(at).inputs"
     absent(std.file.remove(env.data, receipt), "remove \(receipt)")?
@@ -580,7 +511,7 @@ fn publish_kit(
     core.host.rename_dir(env.data, built, at)
         ?=> |e| Unavailable("publish \(at): \(host.durable.io_text(e))")
     record_compiler(env, sha, compiler)?
-    put(commit, "\(k.family).inputs", kit_receipt(k, sha, compiler, digest))
+    put(commit, "\(fam).inputs", kit_receipt(k, sha, compiler, digest))
 }
 
 /// The manifest of a built kit tree: every regular file in byte order of its path. A link or
@@ -667,34 +598,15 @@ pub fn compiler_cycle() -> List[String] {
     ["-B", "-c", COMPILER_CYCLE_PROGRAM]
 }
 
-/// The hirsel argv that builds a non-Store kit's image from the checkout that holds its package,
+/// The hirsel argv that builds a binary kit image from the checkout that holds its package,
 /// against the source checkout's core.
 pub fn kit_build(
-    k: registry.Kit,
+    target: registry.BinaryImage,
     source: String,
     benchmarks: String,
     image: String,
 ) -> List[String] {
-    let root = if k.family == registry.UI {
-        UI_CHECKOUT
-    } else if needs_benchmarks(k) {
-        clone(benchmarks)
-    } else {
-        clone(source)
-    }
-    let mut args: List[String] = ["build", "\(root)/\(k.package)"]
-    // A wasm compute module has one build profile and takes no library root.
-    if k.family != registry.FLOWS {
-        for a in ["--release", "--libraries", "\(source)/core"] {
-            list.push(mut args, clone(a))
-        }
-    }
-    for f in k.flags {
-        list.push(mut args, clone(f))
-    }
-    list.push(mut args, "-o")
-    list.push(mut args, clone(image))
-    args
+    registry.binary_build_argv(target, source, benchmarks, UI_CHECKOUT, image)
 }
 
 /// `words` with the approval that `refusal` names, when the build stopped because the program's
@@ -715,13 +627,8 @@ fn archive(env: Env, out: String, name: String, from: String) -> Result[(), Fail
 }
 
 /// Publishes one image's package as a recipe and assembles the image `out` from it.
-fn assemble(
-    env: Env,
-    image: registry.Kit,
-    code: String,
-    out: String,
-) -> Result[String, Fail] waits {
-    let said = exec(env, TOOLCHAIN, registry.publish_recipe(image, CHECKOUT, code), "", 2700u64)?
+fn assemble(env: Env, package: String, code: String, out: String) -> Result[String, Fail] waits {
+    let said = exec(env, TOOLCHAIN, registry.publish_recipe(package, CHECKOUT, code), "", 2700u64)?
     let mut hash = string.new()
     let mut at = 0u64
     while let Some((line, next)) = string.next_line(said, at) {
@@ -729,7 +636,7 @@ fn assemble(
         at = next
     }
     if !model.wire.is_hex(hash, 64) {
-        return Error(Producer("the build of \(image.package) named no recipe"))
+        return Error(Producer("the build of \(package) named no recipe"))
     }
     exec(env, TOOLCHAIN, registry.assemble_recipe(hash, code, out), "", 2700u64)
 }
@@ -738,89 +645,143 @@ fn assemble(
 fn build_kit(env: Env, k: registry.Kit, sha: String, work: String) -> Result[(), Fail] waits {
     let out = "\(work)/kit"
     let dir = subdir(env.data, out)?
-    if k.family == "store" {
-        return store_kit(env, k, sha, work)
-    }
-    if k.family == registry.SYSTEMS {
-        return place_load_kit(env, k, out)
-    }
-    if k.family == registry.COMPETING_PLACE {
-        let response = exec(env, TOOLCHAIN, registry.competing_place_build(k), out, 2700u64)?
-        let _ = built(string.new(), clone(response)) ?=> |why| Producer("\(k.image): \(why)")
-        return put(dir, "\(k.image).response.json", response)
-    }
-    if k.family == registry.STORE_TIERED_SERVED {
-        let response = exec(env, TOOLCHAIN, registry.store_tiered_served_build(k), out, 2700u64)?
-        let _ = built(string.new(), clone(response)) ?=> |why| Producer("\(k.image): \(why)")
-        return put(dir, "\(k.image).response.json", response)
-    }
-    if k.family == registry.COMPILE {
-        for (name, from) in registry.compile_archives(CHECKOUT) {
-            archive(env, out, name, from)?
-        }
-        return Ok(())
-    }
-    if k.family == registry.PAIR {
-        let from = "\(BENCHMARKS)/\(registry.PAIR_OUT)"
-        absent(std.dir.remove_all(env.data, from), "remove \(from)")?
-        let _ = exec(env, MAKE, registry.pair_build(BENCHMARKS), "", 2700u64)?
-        for name in suites.pair.files() {
-            copy_file(env, "\(from)/\(name)", "\(out)/\(name)")?
-        }
-        return Ok(())
-    }
-    if k.family == registry.PORTABLE {
-        return portable_kit(env, sha, work)
-    }
-    if k.family == registry.PKG_REGISTRY {
-        return pkg_registry_kit(env, out, work)
-    }
-    if k.family == registry.LONGLIVED {
-        archive(env, out, "toolchain", "toolchain")?
-    }
-    for image in registry.images(k) {
-        let to = "\(out)/\(image.image)"
-        let made = if registry.is_assembled(image) {
-            assemble(env, image, "\(work)/\(CODE)", to)
-        } else {
-            let words = kit_build(image, CHECKOUT, BENCHMARKS, to)
-            match exec(env, TOOLCHAIN, words, "", 2700u64) {
-                Error(Producer(why)) => match approving(words, why) {
-                    Some(again) => exec(env, TOOLCHAIN, again, "", 2700u64),
-                    None => Error(Producer(why)),
-                },
-                got => got,
+    match k.plan {
+        StoreWorkspaces(lock_args: lock, images: images) => store_kit(env, lock, images, sha, work),
+        PlaceLoadWorkspace(
+            package: pkg,
+            store: store,
+            lock_args: lock,
+            common_flags: common,
+            images: images,
+        ) => place_load_kit(env, pkg, store, lock, common, images, out),
+        ResponseBinary(subcommand: sub, package: pkg, image: img, flags: fs) => {
+            let argv = registry.response_build_argv(sub, pkg, img, fs)
+            let response = exec(env, TOOLCHAIN, argv, out, 2700u64)?
+            let _ = built(string.new(), clone(response)) ?=> |why| Producer("\(img): \(why)")
+            put(dir, "\(img).response.json", response)
+        },
+        CompileArchives(archives: archives) => {
+            for (name, from) in archives {
+                archive(env, out, name, from)?
             }
-        }
-        let response = match made {
-            Error(Producer(why)) if k.family == registry.LONGLIVED => {
-                put(dir, "\(image.image).failed", why)?
-                continue
-            },
-            got => got?,
-        }
-        if k.family == registry.SYNTH {
-            let elf = read_bytes(dir, image.image, host.bundle.KIT_FILE_BYTES_MAX)?
-            runners.synth.built(response, std.sha256.hex(elf))
-                ?=> |why| Producer("\(image.image): \(why)")
-            put(dir, "build.json", response)?
-        }
+            Ok(())
+        },
+        MakePair(checkout: co, out_dir: out_dir, files: files) => {
+            let root = registry.checkout_dir(co)
+            let from = "\(root)/\(out_dir)"
+            absent(std.dir.remove_all(env.data, from), "remove \(from)")?
+            let _ = exec(env, MAKE, registry.pair_build_for(root, out_dir), "", 2700u64)?
+            for name in files {
+                copy_file(env, "\(from)/\(name)", "\(out)/\(name)")?
+            }
+            Ok(())
+        },
+        PortableBundle(
+            archive: archive_name,
+            lock_args: lock,
+        ) => portable_kit(env, sha, archive_name, lock, work),
+        PkgRegistryBundle(
+            benchmarks_pin: _,
+            registry_pin: _,
+            mcp_pin: _,
+        ) => pkg_registry_kit(env, out, work),
+        SingleBinary(target: target, assets: assets) => {
+            let to = "\(out)/\(target.image)"
+            let words = kit_build(target, CHECKOUT, BENCHMARKS, to)
+            let response = exec(env, TOOLCHAIN, words, "", 2700u64)?
+            for asset in assets {
+                match asset {
+                    SynthPeer(peer: peer) => {
+                        let elf = read_bytes(dir, target.image, host.bundle.KIT_FILE_BYTES_MAX)?
+                        runners.synth.built(response, std.sha256.hex(elf))
+                            ?=> |why| Producer("\(target.image): \(why)")
+                        put(dir, "build.json", response)?
+                        let peer_argv = registry.synth_peer(BENCHMARKS, "\(out)/\(peer)")
+                        let _ = exec(env, RUSTC, peer_argv, "", 600u64)?
+                    },
+                    AwfyRap(
+                        pin: pin,
+                        source: src,
+                        file: file,
+                    ) => put(dir, file, rap_document(env, pin, src)?)?,
+                    CoreStdCorpora(
+                        cases: cases,
+                        crypto: crypto,
+                        head_bytes: head_bytes,
+                    ) => write_corpora(env, dir, cases, crypto, head_bytes)?,
+                    ToolchainArchive => archive(env, out, "toolchain", "toolchain")?,
+                }
+            }
+            Ok(())
+        },
+        MultiBinary(images: images) => {
+            for target in images {
+                let to = "\(out)/\(target.image)"
+                let words = kit_build(target, CHECKOUT, BENCHMARKS, to)
+                let _ = exec(env, TOOLCHAIN, words, "", 2700u64)?
+            }
+            Ok(())
+        },
+        WasmFlows(
+            checkout: co,
+            package: pkg,
+            image: img,
+            flags: fs,
+            script_dir: sdir,
+            script: script,
+        ) => {
+            let to = "\(out)/\(img)"
+            let words = registry.wasm_flows_build_argv(
+                clone(co),
+                pkg,
+                fs,
+                CHECKOUT,
+                BENCHMARKS,
+                UI_CHECKOUT,
+                to,
+            )
+            let _ = exec(env, TOOLCHAIN, words, "", 2700u64)?
+            let root = registry.checkout_dir(co)
+            copy_file(env, "\(root)/\(sdir)/\(script)", "\(out)/\(script)")
+        },
+        LonglivedBuilds(images: images) => {
+            archive(env, out, "toolchain", "toolchain")?
+            for img in images {
+                let to = "\(out)/\(img.image)"
+                let made = match img.build {
+                    RecipeAssembled => assemble(
+                        env,
+                        img.package, "\(work)/\(registry.CODE_STORE)",
+                        to,
+                    ),
+                    DirectBuild(flags: fs) => {
+                        let words = registry.direct_build_argv(
+                            SourceCheckout,
+                            img.package,
+                            fs,
+                            CHECKOUT,
+                            BENCHMARKS,
+                            UI_CHECKOUT,
+                            to,
+                        )
+                        match exec(env, TOOLCHAIN, words, "", 2700u64) {
+                            Error(Producer(why)) => match approving(words, why) {
+                                Some(again) => exec(env, TOOLCHAIN, again, "", 2700u64),
+                                None => Error(Producer(why)),
+                            },
+                            got => got,
+                        }
+                    },
+                }
+                if let Error(Producer(why)) = made {
+                    put(dir, "\(img.image).failed", why)?
+                } else {
+                    let _ = made?
+                }
+            }
+            Ok(())
+        },
     }
-    if k.family == registry.SYNTH {
-        let peer = registry.synth_peer(BENCHMARKS, "\(out)/\(registry.SYNTH_PEER)")
-        let _ = exec(env, RUSTC, peer, "", 600u64)?
-    }
-    if k.family == "awfy" {
-        put(dir, runners.awfy.RAP_FILE, rap_document(env)?)?
-    }
-    if k.family == registry.FLOWS {
-        let script = registry.FLOWS_SCRIPT
-        copy_file(env, "\(BENCHMARKS)/bench/flows/\(script)", "\(out)/\(script)")?
-    }
-    if k.corpora {
-        write_corpora(env, dir)?
-    }
-    Ok(())
 }
 
 /// The checkout's compiler sources in path order, concatenated until `limit` bytes: the
@@ -874,14 +835,17 @@ fn compiler_head(d: Dir, root: String, limit: u64) -> Result[String, Fail] waits
 }
 
 /// Lays out the core-std kit's case declarations and corpora (cli/corpora.hirsel).
-fn write_corpora(env: Env, dir: Dir) -> Result[(), Fail] waits {
-    let cases = need_text(env.data, "\(BENCHMARKS)/bench/core-std/cases.json", 1048576u64)?
+fn write_corpora(
+    env: Env,
+    dir: Dir,
+    cases_path: String,
+    crypto_path: String,
+    head_bytes: u64,
+) -> Result[(), Fail] waits {
+    let cases = need_text(env.data, "\(BENCHMARKS)/\(cases_path)", 1048576u64)?
     put(dir, "cases.json", cases)?
-    let crypto = need_text(
-        env.data, "\(BENCHMARKS)/bench/core-std/fixtures/crypto.json",
-        1048576u64,
-    )?
-    let head = compiler_head(env.data, "\(CHECKOUT)/compiler", corpora.SIZE)?
+    let crypto = need_text(env.data, "\(BENCHMARKS)/\(crypto_path)", 1048576u64)?
+    let head = compiler_head(env.data, "\(CHECKOUT)/compiler", head_bytes)?
     let files = match corpora.files(crypto, head) {
         Ok(take f) => take f,
         Error(e) => return Error(Invalid(e)),
@@ -953,16 +917,24 @@ fn place_load_workspace(env: Env, work: String) -> Result[(), Fail] waits {
 }
 
 /// The Place server and load client, built in a workspace of the source checkout's packages.
-fn place_load_kit(env: Env, k: registry.Kit, out: String) -> Result[(), Fail] waits {
+fn place_load_kit(
+    env: Env,
+    package: String,
+    store: String,
+    lock_args: List[String],
+    common_flags: List[String],
+    images: List[registry.PlaceLoadImage],
+    out: String,
+) -> Result[(), Fail] waits {
     let work = PLACE_LOAD_WORK
     absent(std.dir.remove_all(env.data, work), "remove \(work)")?
     place_load_workspace(env, work)?
-    let _ = exec(env, TOOLCHAIN, registry.place_load_lock(PLACE_LOAD_STORE), work, 120u64)?
-    for image in [registry.PLACE_SERVE, registry.PLACE_LOAD] {
-        let argv = registry.place_load_build(clone(k), image, PLACE_LOAD_STORE)
+    let _ = exec(env, TOOLCHAIN, clone(lock_args), work, 120u64)?
+    for image in images {
+        let argv = registry.place_load_build_argv(package, store, common_flags, clone(image))
         let _ = exec(env, TOOLCHAIN, argv, work, 2700u64)?
-        core.host.rename(env.data, "\(work)/\(image)", "\(out)/\(image)")
-            ?=> |e| Unavailable("stage \(image): \(host.durable.io_text(e))")
+        core.host.rename(env.data, "\(work)/\(image.image)", "\(out)/\(image.image)")
+            ?=> |e| Unavailable("stage \(image.image): \(host.durable.io_text(e))")
     }
     absent(std.dir.remove_all(env.data, work), "remove \(work)")?
     Ok(())
@@ -1048,15 +1020,19 @@ pub fn awfy_show() -> List[String] {
 
 /// Json's reference document, from upstream's pinned commit. The commit id names its bytes, so
 /// one already fetched needs no network.
-fn rap_document(env: Env) -> Result[String, Fail] waits {
+fn rap_document(env: Env, pin: String, rap_source: String) -> Result[String, Fail] waits {
     if let Error(_) = std.dir.stat(env.data, "\(UPSTREAM_AWFY)/HEAD") {
         let _ = exec(env, GIT, ["init", "--quiet", "--bare", UPSTREAM_AWFY], "", 60u64)?
     }
-    let source = match exec(env, GIT, awfy_show(), UPSTREAM_AWFY, 60u64) {
+    let show: List[String] = ["show", "\(pin):\(rap_source)"]
+    let fetch: List[
+        String,
+    ] = ["fetch", "--quiet", "--depth", "1", runners.awfy.AWFY_URL, clone(pin)]
+    let source = match exec(env, GIT, clone(show), UPSTREAM_AWFY, 60u64) {
         Ok(s) => s,
         Error(_) => {
-            let _ = exec(env, GIT, awfy_fetch(), UPSTREAM_AWFY, 300u64)?
-            exec(env, GIT, awfy_show(), UPSTREAM_AWFY, 60u64)?
+            let _ = exec(env, GIT, fetch, UPSTREAM_AWFY, 300u64)?
+            exec(env, GIT, show, UPSTREAM_AWFY, 60u64)?
         },
     }
     Ok(runners.awfy.rap_document(source) ?=> |why| Producer(why))
