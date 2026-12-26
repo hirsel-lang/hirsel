@@ -1210,6 +1210,11 @@ type Incoming {
 type LiveLink: plain {
     first: u64,
     next: u64,
+    start: u64,
+    local: u64,
+    previous: u64,
+    dirty: bool,
+    tail: bool,
 }
 
 pkg type BackendScratch {
@@ -1232,17 +1237,47 @@ pkg fn live_ins(p: machine.Plan) -> List[u64] {
 }
 
 pkg fn find_live_ins(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    solve_live(p, mut ins, mut scratch, false)
+}
+
+// Dead-word removal preserves transfers and their order. Rebuild only the
+// changed local effects, then propagate from local reads again so even a
+// cycle whose last use disappeared can lose a live bit.
+fn solve_live(p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch, refresh: bool) {
     let n = list.len(p.blocks)
     scratch.tail.block = int.U64_MAX
-    ir.clear(mut scratch.links)
-    ir.fill(mut scratch.links, n, LiveLink(first: int.U64_MAX, next: int.U64_MAX))
-    ir.clear(mut scratch.edges)
-    list.reserve(mut scratch.edges, n)
-    ir.clear(mut ins)
-    list.reserve(mut ins, n)
-    let mut pending = n
+    if !refresh {
+        list.clear(mut scratch.links)
+        list.fill(
+            mut scratch.links,
+            n,
+            LiveLink(
+                first: int.U64_MAX,
+                next: int.U64_MAX,
+                start: 0,
+                local: 0,
+                previous: 0,
+                dirty: true,
+                tail: false,
+            ),
+        )
+        list.clear(mut scratch.edges)
+        list.reserve(mut scratch.edges, n)
+        list.clear(mut ins)
+        list.fill(mut ins, n, 0)
+    }
     for i in 0u64 .. n {
+        if refresh {
+            scratch.links[i].previous = ins[i]
+            if !scratch.links[i].dirty {
+                continue
+            }
+        } else {
+            scratch.links[i].start = list.len(scratch.edges)
+        }
+        let mut at = scratch.links[i].start
         let ops = view p.blocks[i].ops
+        let mut address = false
         let mut used = 0u64
         // Unlike the exit mask, this includes floating-point registers.
         let mut keep = int.U64_MAX
@@ -1259,38 +1294,65 @@ pkg fn find_live_ins(p: machine.Plan, mut ins: List[u64], mut scratch: BackendSc
                 machine.Imm(dst: d, ..) | machine.Literal(dst: d, ..) => {
                     keep = keep & ~reg_bit(d)
                 }
-                machine.TaskGuard(to: t, ..) => {
-                    let (u, d) = reg_effect(p, ops, j)
-                    used = used | (keep & u)
-                    let fail_keep = keep & ~d
-                    if t < n {
-                        let head = scratch.links[t].first
-                        scratch.links[t].first = list.len(scratch.edges)
-                        list.push(mut scratch.edges, Incoming(pred: i, keep: fail_keep, next: head))
-                    } else {
-                        used = used | (fail_keep & ALL_REGS)
-                    }
-                    keep = fail_keep
+                machine.Field(base: b, ..) => {
+                    used = used | (keep & reg_bit(b))
+                    address = true
                 }
-                machine.Jump(to: t) | machine.Branch(to: t, ..) => {
-                    if t < n {
+                machine.Lea(dst: d, ..) => {
+                    if d == machine.R10 {
+                        address = true
+                    } else {
+                        keep = keep & ~reg_bit(d)
+                    }
+                }
+                machine.Load(dst: d)
+                    | machine.LoadNarrow(dst: d, ..)
+                    | machine.LoadPack(dst: d) => {
+                    if !address {
+                        used = used | (keep & reg_bit(machine.R10))
+                    }
+                    keep = keep & ~reg_bit(d)
+                    address = false
+                }
+                machine.Store(src: s)
+                    | machine.StoreNarrow(src: s, ..)
+                    | machine.StorePack(src: s) => {
+                    if !address {
+                        used = used | (keep & reg_bit(machine.R10))
+                    }
+                    used = used | (keep & reg_bit(s))
+                    address = false
+                }
+                machine.Jump(to: t) | machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) => {
+                    if let machine.TaskGuard(..) = ops[j] {
+                        let (u, d) = reg_effect(p, ops, j)
+                        used = used | (keep & u)
+                        keep = keep & ~d
+                    }
+                    if t >= n {
+                        used = used | (keep & ALL_REGS)
+                    } else if refresh {
+                        scratch.edges[at].keep = keep
+                        at += 1
+                    } else {
                         let head = scratch.links[t].first
                         scratch.links[t].first = list.len(scratch.edges)
                         list.push(mut scratch.edges, Incoming(pred: i, keep: keep, next: head))
-                    } else {
-                        used = used | (keep & ALL_REGS)
                     }
                     if let machine.Jump(..) = ops[j] {
+                        scratch.links[i].tail = j + 1 < list.len(ops)
                         keep = 0
                         break
                     }
                 }
                 machine.Ret => {
                     used = used | (keep & RETURNED)
+                    scratch.links[i].tail = j + 1 < list.len(ops)
                     keep = 0
                     break
                 }
                 machine.Trap => {
+                    scratch.links[i].tail = j + 1 < list.len(ops)
                     keep = 0
                     break
                 }
@@ -1301,8 +1363,12 @@ pkg fn find_live_ins(p: machine.Plan, mut ins: List[u64], mut scratch: BackendSc
                 }
             }
         }
-        let live = used | (keep & ALL_REGS)
-        list.push(mut ins, live)
+        scratch.links[i].local = used | (keep & ALL_REGS)
+    }
+    let mut pending = n
+    for i in 0u64 .. n {
+        let live = scratch.links[i].local
+        ins[i] = live
         if live != 0 {
             scratch.links[i].next = pending
             pending = i
@@ -1325,6 +1391,17 @@ pkg fn find_live_ins(p: machine.Plan, mut ins: List[u64], mut scratch: BackendSc
                 }
             }
             e = edge.next
+        }
+    }
+    if refresh {
+        for t in 0u64 .. n {
+            if ins[t] != scratch.links[t].previous {
+                let mut e = scratch.links[t].first
+                while e != int.U64_MAX {
+                    scratch.links[scratch.edges[e].pred].dirty = true
+                    e = scratch.edges[e].next
+                }
+            }
         }
     }
 }

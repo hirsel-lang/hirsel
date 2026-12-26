@@ -16,36 +16,117 @@ pkg fn tighten_noted(b: ir.Body, mut p: machine.Plan, mut notes: List[lower.Deci
     }
 }
 
+const LARGE_WORD: u64 = 1
+
+const SHIFT_MASK: u64 = 2
+
+const NARROW_STORE: u64 = 4
+
+const FLOAT_USE: u64 = 8
+
+const SLOT_READ: u64 = 16
+
+const PACK_OP: u64 = 32
+
+const ZERO_WORD: u64 = 64
+
+const BIT_RESULT: u64 = 128
+
+const TEST_WORD: u64 = 256
+
+const FLOAT_COMPARE: u64 = 512
+
+// After immediate folding, later passes can rename or remove these operands.
+// Include the operations float lowering and address fusion can introduce.
+fn patterns(ops: List[machine.Op]) -> u64 {
+    let mut found = 0u64
+    for o in view ops {
+        found = found
+            | match o {
+                machine.Imm(bits: n, ..) if n > 0xffffffff => LARGE_WORD,
+                machine.Imm(bits: 0, ..) => ZERO_WORD,
+                machine.ArithImm(op: machine.And, imm: 63, ..) => SHIFT_MASK,
+                machine.StoreNarrow(..) | machine.StoreAt(..) => NARROW_STORE,
+                machine.Float(
+                    op: machine.FLt | machine.FLe,
+                    ..,
+                ) => FLOAT_COMPARE | BIT_RESULT | ZERO_WORD,
+                machine.Float(..) => FLOAT_USE,
+                machine.Move(dst: machine.Reg(d), src: machine.Reg(_)) if d >= 16 => FLOAT_USE,
+                machine.Move(src: machine.Slot(_), ..) | machine.MovePack(..) => SLOT_READ,
+                machine.Pack(..) => PACK_OP,
+                machine.SetBit(..) => BIT_RESULT,
+                machine.Test(..) | machine.CmpImm(imm: 0, ..) => TEST_WORD,
+                _ => 0u64,
+            }
+    }
+    found
+}
+
 fn tighten_with(
     mut p: machine.Plan,
     origins: List[ir.Origin],
     mut notes: Option[List[lower.DecisionNote]],
     mut scratch: BackendScratch,
 ) {
-    compact_jumps(mut p)
-    forward_words(mut p)
+    if compact_jumps(mut p) {
+        forward_words(mut p)
+    }
     fold_immediates(mut p)
     // Each block's live-in set, empty once a pass has changed the plan it described.
     let mut ins = replace(mut scratch.ins, [])
     ir.clear(mut ins)
-    lower_float_comparisons(mut p)
-    fuse_select_flags(mut p, mut ins)
+    let mut kinds: List[u64] = list.with_capacity(list.len(p.blocks))
+    let mut any = 0u64
+    for block in view p.blocks {
+        let mask = patterns(block.ops)
+        any = any | mask
+        list.push(mut kinds, mask)
+    }
+    if any & FLOAT_COMPARE != 0 {
+        lower_float_comparisons(mut p)
+    }
+    if any & BIT_RESULT != 0 {
+        fuse_select_flags(mut p, mut ins, kinds)
+    }
     drop_dead_words(mut p, mut ins, mut scratch)
+    let exhausted = list.is_empty(ins)
     land_results(mut p, mut ins, mut scratch)
+    // Address fusion can refill an invalidated live set. Remember an earlier
+    // edit (or an exhausted four-round sweep) before that happens.
+    let dirty = exhausted || list.is_empty(ins)
     fuse_addresses(mut p, mut ins, origins, mut notes, mut scratch)
-    share_large_words(mut p, mut ins, mut scratch)
-    elide_shift_mask(mut p, mut ins, mut scratch)
-    elide_narrow_store_extend(mut p, mut ins, mut scratch)
-    drop_dead_words(mut p, mut ins, mut scratch)
-    fold_updates(mut p, mut ins, mut scratch)
-    elide_tests(mut p, mut ins)
+    if any & LARGE_WORD != 0 {
+        share_large_words(mut p, mut ins, mut scratch)
+    }
+    if any & SHIFT_MASK != 0 {
+        elide_shift_mask(mut p, mut ins, mut scratch, kinds)
+    }
+    if any & NARROW_STORE != 0 {
+        elide_narrow_store_extend(mut p, mut ins, mut scratch, kinds)
+    }
+    if dirty || list.is_empty(ins) || any & (LARGE_WORD | SHIFT_MASK | NARROW_STORE) != 0 {
+        drop_dead_words(mut p, mut ins, mut scratch)
+    }
+    fold_updates(mut p, mut ins, mut scratch, kinds)
+    if any & TEST_WORD != 0 {
+        elide_tests(mut p, mut ins, kinds)
+    }
     if list.is_empty(ins) {
         drop_dead_words(mut p, mut ins, mut scratch)
     }
-    read_slots(mut p, mut ins, mut scratch)
-    forward_pack_scratch(mut p, mut ins, mut scratch)
-    lift_zeros(mut p)
-    widen_answers(mut p)
+    if any & SLOT_READ != 0 {
+        read_slots(mut p, mut ins, mut scratch, kinds)
+    }
+    if any & PACK_OP != 0 {
+        forward_pack_scratch(mut p, mut ins, mut scratch)
+    }
+    if any & ZERO_WORD != 0 {
+        lift_zeros(mut p, kinds)
+        if any & BIT_RESULT != 0 {
+            widen_answers(mut p, kinds)
+        }
+    }
     scratch.ins = take ins
 }
 
@@ -1006,13 +1087,17 @@ fn share_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backe
 // The part of `tighten` that leaves only operations any selected plan may hold and reads no
 // flags x86-64 alone sets.
 fn tighten_moves(mut p: machine.Plan, mut scratch: BackendScratch) {
-    compact_jumps(mut p)
-    forward_words(mut p)
+    if compact_jumps(mut p) {
+        forward_words(mut p)
+    }
     let mut ins = replace(mut scratch.ins, [])
     ir.clear(mut ins)
     drop_dead_words(mut p, mut ins, mut scratch)
+    let exhausted = list.is_empty(ins)
     land_results(mut p, mut ins, mut scratch)
-    drop_dead_words(mut p, mut ins, mut scratch)
+    if exhausted || list.is_empty(ins) {
+        drop_dead_words(mut p, mut ins, mut scratch)
+    }
     scratch.ins = take ins
 }
 
@@ -1193,24 +1278,40 @@ fn arrivals(p: machine.Plan) -> List[u64] {
 
 // Send each transfer past blocks that only jump, and run a block's operations where its one
 // predecessor jumped to them.
-fn compact_jumps(mut p: machine.Plan) {
+fn compact_jumps(mut p: machine.Plan) -> bool {
     let n = list.len(p.blocks)
+    let mut named: List[u64] = []
+    list.fill(mut named, n, 0)
+    let mut loads = false
     for i in 0u64 .. n {
         for j in 0u64 .. list.len(p.blocks[i].ops) {
             let op = p.blocks[i].ops[j]
             match op {
                 machine.Branch(cond: c, to: t) => {
-                    p.blocks[i].ops[j] = machine.Branch(cond: c, to: landing(p, t))
+                    let to = landing(p, t)
+                    p.blocks[i].ops[j] = machine.Branch(cond: c, to: to)
+                    if to < n {
+                        named[to] += 1
+                    }
                 }
                 machine.Jump(to: t) => {
-                    p.blocks[i].ops[j] = machine.Jump(to: landing(p, t))
+                    let to = landing(p, t)
+                    p.blocks[i].ops[j] = machine.Jump(to: to)
+                    if to < n {
+                        named[to] += 1
+                    }
+                }
+                machine.TaskGuard(to: t, ..) if t < n => {
+                    named[t] += 1
+                }
+                machine.Move(dst: machine.Reg(_), src: machine.Slot(_)) => {
+                    loads = true
                 }
                 _ => {}
             }
         }
     }
     // A block passed over on every way to it is gone before the ways into the rest are counted.
-    let named = arrivals(p)
     let mut arrive = clone(named)
     let mut fallen: List[bool] = list.with_capacity(n)
     let mut falls = true
@@ -1269,6 +1370,7 @@ fn compact_jumps(mut p: machine.Plan) {
             absorb(mut p, i, t)
         }
     }
+    loads
 }
 
 // Whether block `t` starts by adding a register to a sum of two that block `i` made. An access
@@ -1642,8 +1744,11 @@ fn push_word(mut out: List[machine.Op], mut w: Words, d: u8, bits: u64) {
 
 // Clear a register above the comparison whose flags the clearing would have to spare, where
 // neither the comparison nor anything after it touches the register.
-fn lift_zeros(mut p: machine.Plan) {
+fn lift_zeros(mut p: machine.Plan, kinds: List[u64]) {
     for i in 0u64 .. list.len(p.blocks) {
+        if kinds[i] & ZERO_WORD == 0 {
+            continue
+        }
         for z in 1u64 .. list.len(p.blocks[i].ops) {
             let machine.Imm(dst: d, bits: 0) = p.blocks[i].ops[z] else {
                 continue
@@ -1696,8 +1801,11 @@ fn compared_before(p: machine.Plan, ops: List[machine.Op], z: u64, bit: u64) -> 
 
 // A comparison that reads the register its answer goes to leaves no room to clear it first.
 // Widening the answer's byte is shorter than a move that spares the flags.
-fn widen_answers(mut p: machine.Plan) {
+fn widen_answers(mut p: machine.Plan, kinds: List[u64]) {
     for i in 0u64 .. list.len(p.blocks) {
+        if kinds[i] & BIT_RESULT == 0 {
+            continue
+        }
         let mut j = list.len(p.blocks[i].ops)
         while j > 0 {
             j -= 1
@@ -1767,7 +1875,7 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
             continue
         }
         if silent(ops[j]) {
-            ir.push(mut out, ops[j])
+            list.push(mut out, ops[j])
             continue
         }
         let tracked = w.functions != 0
@@ -1794,14 +1902,14 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                 literal: literal,
                 placed: placed,
             ) if d < 16 && literal >= lower.FUNCTION_NUMBER => {
-                ir.push(mut out, ops[j])
+                list.push(mut out, ops[j])
                 w.known = w.known & ~reg_bit(d)
                 w.functions = w.functions | reg_bit(d)
                 w.named[int.widen(d)] = (literal, placed)
                 continue
             }
             machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if d < 16 && s < 16 => {
-                ir.push(mut out, ops[j])
+                list.push(mut out, ops[j])
                 if let Some(bits) = word_in(w, s) {
                     w.known = w.known | reg_bit(d)
                     w.bits[int.widen(d)] = bits
@@ -1814,9 +1922,7 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                 if let Some((k, taken)) = settled_branch(w, ops, j) {
                     if taken {
                         // What follows never runs, so its constants mean nothing.
-                        for rest in j .. list.len(ops) {
-                            ir.push(mut out, ops[rest])
-                        }
+                        list.append(mut out, list.slice(ops, j, list.len(ops)))
                         return out
                     }
                     settled = Some(k)
@@ -1830,16 +1936,16 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                     push_compared(mut out, r, n)
                     folded = true
                 } else if let Some(compared) = compared_function(w, l, r) {
-                    ir.push(mut out, compared)
+                    list.push(mut out, compared)
                     folded = true
                 } else if let Some(compared) = compared_function(w, r, l) {
                     turned = true
-                    ir.push(mut out, compared)
+                    list.push(mut out, compared)
                     folded = true
                 }
             }
             machine.Branch(cond: c, to: t) if turned => {
-                ir.push(mut out, machine.Branch(cond: mirrored(c), to: t))
+                list.push(mut out, machine.Branch(cond: mirrored(c), to: t))
                 folded = true
             }
             machine.Select(cond: c, dst: d, src: s) => {
@@ -1848,7 +1954,7 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                 } else {
                     c
                 }
-                ir.push(
+                list.push(
                     mut out,
                     match (word_in(w, d), word_in(w, s)) {
                         (Some(0), Some(1)) => machine.SetBit(cond: cond, dst: d),
@@ -1879,7 +1985,7 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                             }
                             push_extend(mut out, d, width, false)
                         } else {
-                            ir.push(
+                            list.push(
                                 mut out,
                                 machine.Extend(dst: d, src: from, width: width, signed: false),
                             )
@@ -1892,7 +1998,7 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                 if option.is_none(made) && ao != machine.Sub {
                     made = arith_immediate(w, ops, j, ao, d, d)
                     if option.is_some(made) {
-                        ir.push(mut out, machine.Move(dst: machine.Reg(d), src: machine.Reg(s)))
+                        list.push(mut out, machine.Move(dst: machine.Reg(d), src: machine.Reg(s)))
                     }
                 }
                 match made {
@@ -1902,7 +2008,7 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                         continue
                     }
                     Some(x) => {
-                        ir.push(mut out, x)
+                        list.push(mut out, x)
                         folded = true
                     }
                     None => {}
@@ -1923,7 +2029,7 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
             _ => {}
         }
         if !folded {
-            ir.push(mut out, ops[j])
+            list.push(mut out, ops[j])
         }
         if w.known != 0 {
             if !tracked {
@@ -1966,12 +2072,17 @@ fn fold_immediates(mut p: machine.Plan) {
 // Remove constants, addresses, no-op self-ops, and moves into registers nothing reads again.
 fn drop_dead_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
     let mut round = 0u64
+    let mut fresh = list.is_empty(ins)
+    if fresh {
+        find_live_ins(p, mut ins, mut scratch)
+    }
+    let mut partial = false
     while round < 4 {
-        if list.is_empty(ins) {
-            find_live_ins(p, mut ins, mut scratch)
-        }
         let mut changed = false
         for i in 0u64 .. list.len(p.blocks) {
+            if partial && !scratch.links[i].dirty {
+                continue
+            }
             let mut ops = replace(mut p.blocks[i].ops, [])
             let mut live = ALL_REGS
             let mut j = list.len(ops)
@@ -1979,16 +2090,32 @@ fn drop_dead_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backend
             while j > 0 {
                 j -= 1
                 let dead = match ops[j] {
-                    machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if d == s => true,
+                    machine.Origin(..)
+                        | machine.Term
+                        | machine.Expect(..)
+                        | machine.Define(..) => continue,
+                    machine.Move(dst: machine.Reg(d), src: s) => {
+                        let bit = reg_bit(d)
+                        if s != machine.Reg(d) && (d >= 16 || live & bit != 0) {
+                            live = (live & ~bit) | loc_bit(s)
+                            continue
+                        }
+                        true
+                    }
+                    machine.Imm(dst: d, ..) | machine.Literal(dst: d, ..) => {
+                        let bit = reg_bit(d)
+                        if d >= 16 || live & bit != 0 {
+                            live = live & ~bit
+                            continue
+                        }
+                        true
+                    }
                     machine.Arith(
                         op: machine.Or | machine.And,
                         dst: d,
                         src: s,
                     ) if d == s && flags_dead(ops, j) => true,
-                    machine.Imm(dst: d, ..)
-                        | machine.Literal(dst: d, ..)
-                        | machine.Move(dst: machine.Reg(d), ..)
-                        | machine.Extend(dst: d, ..)
+                    machine.Extend(dst: d, ..)
                         | machine.SetBit(dst: d, ..)
                         | machine.Select(dst: d, ..)
                         | machine.Address(dst: d, ..) => d < 16 && live & reg_bit(d) == 0,
@@ -2014,13 +2141,28 @@ fn drop_dead_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backend
                 remove_terms(mut ops)
                 changed = true
             }
+            // Liveness stops at an unconditional transfer. An unreachable
+            // tail may still mention successors outside that graph.
+            scratch.links[i].dirty = dropped || scratch.links[i].tail
             p.blocks[i].ops = take ops
         }
         if !changed {
             break
         }
-        list.clear(mut ins)
         round += 1
+        if round == 4 {
+            list.clear(mut ins)
+            break
+        }
+        partial = fresh
+        if fresh {
+            solve_live(p, mut ins, mut scratch, true)
+        } else {
+            // An earlier rewrite may have preserved live-ins but changed
+            // local transfer masks. Establish those before reusing them.
+            find_live_ins(p, mut ins, mut scratch)
+            fresh = true
+        }
     }
 }
 
@@ -2030,7 +2172,9 @@ fn remove_terms(mut ops: List[machine.Op]) {
         if let machine.Term = ops[k] {
             continue
         }
-        ops[at] = ops[k]
+        if at != k {
+            ops[at] = ops[k]
+        }
         at += 1
     }
     ir.truncate(mut ops, at)
@@ -2084,12 +2228,20 @@ fn slot_read(ops: List[machine.Op], j: u64) -> Option[(u64, u8, machine.Op)] {
 }
 
 // Fold a single-use word load or forward a packed spill to its next reload.
-fn read_slots(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+fn read_slots(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    kinds: List[u64],
+) {
     if list.is_empty(ins) {
         find_live_ins(p, mut ins, mut scratch)
     }
     scratch.tail.block = int.U64_MAX
     for i in 0u64 .. list.len(p.blocks) {
+        if kinds[i] & SLOT_READ == 0 {
+            continue
+        }
         let mut j = list.len(p.blocks[i].ops)
         let mut changed = false
         while j > 0 {
