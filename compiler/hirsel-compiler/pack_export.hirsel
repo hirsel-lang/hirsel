@@ -36,7 +36,7 @@ pub fn select(
         let mut callable: Option[Callable] = None
         let (token, visibility) = match row.kind {
             _ if row.kind == source.syntax.FUNCTION_NAME => {
-                let f = m.functions[i]
+                let f = view m.functions[i]
                 if f.generics.len == 0 && !f.test {
                     callable = Some(witness(m, c, row.row)?)
                 }
@@ -84,7 +84,7 @@ pkg fn scalar(t: u32) -> Result[u8, Unbuilt] {
 
 fn witness(m: source.syntax.Module, c: check.Checked, function: u32) -> Result[Callable, Unbuilt] {
     let i: u64 = int.widen(function)
-    let f = m.functions[i]
+    let f = view m.functions[i]
     let sig = view c.signatures[i]
     let ty = closed.ExportType(
         params: ir.dup(sig.params),
@@ -108,8 +108,9 @@ pub type GuestIssue: key = Code(String) | MissingBody(u32) | MissingPath(u32)
 // expression ends there too. The table is as long as the program, so a caller that walks
 // many entries builds it once.
 pkg fn item_ends(m: source.syntax.Module) -> List[bool] {
-    let mut ends: List[bool] = ir.empty_list()
-    ir.fill(mut ends, source.syntax.expr_count(m), false)
+    let count = source.syntax.expr_count(m)
+    let mut ends: List[bool] = list.with_capacity(count)
+    ir.fill(mut ends, count, false)
     for f in m.functions {
         if f.body.index != source.syntax.NO_BODY {
             mark_item(m, mut ends, f.body)
@@ -130,9 +131,201 @@ pkg fn item_ends(m: source.syntax.Module) -> List[bool] {
 
 fn mark_item(m: source.syntax.Module, mut ends: List[bool], body: source.syntax.ExprId) {
     ends[int.widen(body.index)] = true
-    let first: u64 = int.widen(check.first_expression(m, body))
+    let first: u64 = int.widen(first_expr(m, body))
     if first > 0 {
         ends[first - 1] = true
+    }
+}
+
+fn first_expr(m: source.syntax.Module, body: source.syntax.ExprId) -> u32 {
+    let mut first = body.index
+    min_expr(m, body, mut first)
+    first
+}
+
+fn min_left_expr(m: source.syntax.Module, e: source.syntax.ExprId, open: u64, mut first: u32) {
+    if open == source.syntax.OPEN_OPERATORS {
+        for x in source.syntax.chain(m, e) {
+            if x.index < first {
+                first = x.index
+            }
+        }
+        for x in source.syntax.chained(m, e) {
+            min_expr(m, x, mut first)
+        }
+        return
+    }
+    let Binary(left: l, right: r, ..) = source.syntax.expr(m, e) else {
+        return
+    }
+    if e.index < first {
+        first = e.index
+    }
+    if source.syntax.is_binary(m, l) {
+        min_left_expr(m, l, open + 1, mut first)
+    } else {
+        min_expr(m, l, mut first)
+    }
+    min_expr(m, r, mut first)
+}
+
+fn min_expr(m: source.syntax.Module, e: source.syntax.ExprId, mut first: u32) {
+    let row = source.syntax.expr(m, e)
+    if let Ascribe(value: v, ..) = row && source.syntax.ascription(m, v) == Some(e) {
+        return min_expr(m, v, mut first)
+    }
+    let mut next = source.syntax.ascription(m, e)
+    while let Some(a) = next {
+        if a.index < first {
+            first = a.index
+        }
+        next = source.syntax.ascription(m, a)
+    }
+    if e.index < first {
+        first = e.index
+    }
+    match row {
+        Literal(..) | Name(..) | Unit(..) | Continue(..) | SizeOf(..) | Unset(..) => {}
+        Unary(operand: x, ..)
+            | Try(value: x, ..)
+            | Moved(operand: x, ..)
+            | Entered(body: x, ..)
+            | Field(base: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | Closure(body: x, ..)
+            | RegionBlock(body: x, ..) => min_expr(m, x, mut first),
+        Binary(left: l, right: r, ..) => {
+            if source.syntax.is_binary(m, l) {
+                min_left_expr(m, l, 1, mut first)
+            } else {
+                min_expr(m, l, mut first)
+            }
+            min_expr(m, r, mut first)
+        }
+        Index(base: l, index: r, ..)
+            | Interval(low: l, high: r, ..)
+            | Bound(size: l, body: r, ..)
+            | StepBound(size: l, body: r, ..)
+            | TryMap(value: l, mapper: r, ..) => {
+            min_expr(m, l, mut first)
+            min_expr(m, r, mut first)
+        }
+        Call(callee: f, args: r, ..) | Update(source: f, fields: r, ..) => {
+            min_expr(m, f, mut first)
+            for i in check.low(r) .. check.high(r) {
+                min_expr(m, m.args[i].value, mut first)
+            }
+        }
+        If(condition: x, yes: y, no: n, ..) => {
+            min_expr(m, x, mut first)
+            min_expr(m, y, mut first)
+            if let Some(o) = n {
+                min_expr(m, o, mut first)
+            }
+        }
+        Block(stmts: r, tail: tl, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => {
+                        min_expr(m, v, mut first)
+                    },
+                    Assign(target: tg, value: v, ..) => {
+                        min_expr(m, tg, mut first)
+                        min_expr(m, v, mut first)
+                    },
+                }
+            }
+            if let Some(x) = tl {
+                min_expr(m, x, mut first)
+            }
+        }
+        Return(value: v, ..) | Break(value: v, ..) => {
+            if let Some(x) = v {
+                min_expr(m, x, mut first)
+            }
+        }
+        Loop(body: b, limit: l, ..) => {
+            if let Some(x) = l {
+                min_expr(m, x, mut first)
+            }
+            min_expr(m, b, mut first)
+        }
+        While(condition: x, body: b, limit: l, ..) => {
+            if let Some(v) = l {
+                min_expr(m, v, mut first)
+            }
+            min_expr(m, x, mut first)
+            min_expr(m, b, mut first)
+        }
+        For(iter: it, body: b, ..) => {
+            min_expr(m, it, mut first)
+            min_expr(m, b, mut first)
+        }
+        Match(subject: s, arms: r, ..) => {
+            min_expr(m, s, mut first)
+            for i in check.low(r) .. check.high(r) {
+                let arm = view m.arms[i]
+                if let Some(g) = arm.guard {
+                    min_expr(m, g, mut first)
+                }
+                min_expr(m, arm.body, mut first)
+            }
+        }
+        Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                min_expr(m, m.args[i].value, mut first)
+            }
+        }
+    }
+}
+
+fn item_start_and_formats(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ends: Option[View[List[bool]]],
+    body: source.syntax.ExprId,
+    has_formats: bool,
+    fmt_min: u64,
+    fmt_max: u64,
+) -> (u64, bool) {
+    if let Some(row) = ir.map_get(c.spans.rows, body.index) {
+        let start: u64 = int.widen(row[0])
+        return (start, has_formats && row[11] > 0)
+    }
+    let end: u64 = int.widen(body.index)
+    let start = match ends {
+        Some(table) if list.len(table) > 0 => {
+            let mut s = end
+            while s > 0 && !table[s - 1] {
+                s -= 1
+            }
+            s
+        },
+        _ => int.widen(first_expr(m, body)),
+    }
+    (start, has_formats && end >= fmt_min && start <= fmt_max)
+}
+
+fn item_start(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ends: Option[View[List[bool]]],
+    body: source.syntax.ExprId,
+) -> u64 {
+    if let Some(row) = ir.map_get(c.spans.rows, body.index) {
+        return int.widen(row[0])
+    }
+    match ends {
+        Some(table) if list.len(table) > 0 => {
+            let mut s: u64 = int.widen(body.index)
+            while s > 0 && !table[s - 1] {
+                s -= 1
+            }
+            s
+        },
+        _ => int.widen(first_expr(m, body)),
     }
 }
 
@@ -152,10 +345,10 @@ type OwnedBody: plain {
     row: u64,
 }
 
-fn owner_of(owner: List[u32], body: Option[OwnedBody], j: u64) -> u32 noalloc {
-    match body {
-        Some(b) => owner[b.row + j - b.start],
-        None => check.NONE,
+fn owner_of(owner: Option[List[u32]], body: Option[OwnedBody], j: u64) -> u32 noalloc {
+    match (owner, body) {
+        (Some(buf), Some(b)) => buf[b.row + j - b.start],
+        _ => check.NONE,
     }
 }
 
@@ -205,7 +398,7 @@ fn caller_chain(
     let mut at = caller
     loop {
         let node = queue[at]
-        let f = m.functions[int.widen(node.function)]
+        let f = view m.functions[int.widen(node.function)]
         if int.widen(f.unit) >= list.len(paths) {
             return Error(f.unit)
         }
@@ -235,15 +428,71 @@ fn caller_chain(
     Ok(take message)
 }
 
-fn enqueue_body(
-    mut queue: List[GuestNode],
-    mut seen: Map[u32, bool],
-    target: u32,
-    parent: Option[u64],
-) {
-    if !ir.map_contains(seen, target) {
-        ir.map_insert(mut seen, target, true)
-        ir.push(mut queue, GuestNode(function: target, kind: Body, parent: parent))
+type SeenSet = Dense(List[bool]) | Sparse(Map[u32, bool])
+
+fn new_seen(n_fns: u64) -> SeenSet {
+    if n_fns <= 4096 {
+        let mut bits: List[bool] = list.with_capacity(n_fns)
+        ir.fill(mut bits, n_fns, false)
+        Dense(take bits)
+    } else {
+        Sparse(map.new())
+    }
+}
+
+fn opt_map_mark[K: key + plain](mut slot: Option[Map[K, bool]], key: K) -> bool {
+    if let Some(mut table) = slot {
+        if ir.map_contains(table, key) {
+            return false
+        }
+        ir.map_insert(mut table, key, true)
+        return true
+    }
+    let mut table: Map[K, bool] = map.new()
+    ir.map_insert(mut table, key, true)
+    slot = Some(take table)
+    true
+}
+
+fn opt_map_has[K: key](slot: Option[Map[K, bool]], key: K) -> bool noalloc {
+    match slot {
+        Some(table) => ir.map_contains(table, key),
+        None => false,
+    }
+}
+
+fn opt_map_set[K: key, V](mut slot: Option[Map[K, V]], take key: K, take value: V) {
+    if let Some(mut table) = slot {
+        ir.map_insert(mut table, take key, take value)
+        return
+    }
+    let mut table: Map[K, V] = map.new()
+    ir.map_insert(mut table, take key, take value)
+    slot = Some(take table)
+}
+
+fn opt_map_get[K: key, V: plain](slot: Option[Map[K, V]], key: K) -> Option[V] noalloc {
+    match slot {
+        Some(table) => ir.map_get(table, key),
+        None => None,
+    }
+}
+
+fn enqueue_body(mut queue: List[GuestNode], mut seen: SeenSet, target: u32, parent: Option[u64]) {
+    match seen {
+        Dense(mut bits) => {
+            let idx: u64 = int.widen(target)
+            if idx < list.len(bits) && !bits[idx] {
+                bits[idx] = true
+                ir.push(mut queue, GuestNode(function: target, kind: Body, parent: parent))
+            }
+        },
+        Sparse(mut table) => {
+            if !ir.map_contains(table, target) {
+                ir.map_insert(mut table, target, true)
+                ir.push(mut queue, GuestNode(function: target, kind: Body, parent: parent))
+            }
+        },
     }
 }
 
@@ -308,39 +557,49 @@ pkg fn runner_operation(m: source.syntax.Module, target: u32) -> Option[u8] {
     if f.visibility != source.syntax.MODULE {
         return None
     }
-    for (
-        name,
-        code,
-    ) in [
-        ("take_front_socket", 110u8),
-        ("current_byte_grant", 111u8),
-        ("lifecycle_session", 112u8),
-        ("startup_scratch", 113u8),
-        ("serving_fields_view", 114u8),
-        ("installed_bindings", 115u8),
-        ("installed_compute", 116u8),
-        ("installed_granted", 117u8),
-        ("installed_transact_local", 118u8),
-        ("installed_transact_serve", 119u8),
-        ("installed_transact_resume", 120u8),
-        ("installed_transact_trigger", 121u8),
-        ("installed_transact_attempt", 122u8),
-        ("installed_query", 123u8),
-        ("installed_fenced_attempt", 124u8),
-        ("adopt_bindings", 128u8),
-        ("release_bindings", 129u8),
-        ("installed_journal_frames", 139u8),
-        ("installed_journal_control", 139u8),
-        ("installed_journal_object", 139u8),
-    ] {
-        if check.spelled(m, f.name, name) {
-            if check.def_path(m, i) != ir.cat2("runner@1/runner/", name) {
-                return None
-            }
-            return Some(code)
-        }
+    let unit_index: u64 = int.widen(f.unit)
+    if unit_index >= list.len(m.units) {
+        return None
     }
-    None
+    let u = view m.units[unit_index]
+    let pkg_index: u64 = int.widen(u.package)
+    if pkg_index >= list.len(m.packages) || !ir.starts_with(m.packages[pkg_index].id, "runner@1") {
+        return None
+    }
+    let span = source.lex.span_of(source.syntax.token(m, f.name))
+    let lo: u64 = int.widen(span.start)
+    let hi: u64 = lo + int.widen(span.len)
+    if hi > list.len(m.source) {
+        return None
+    }
+    let raw = ir.slice_list(m.source, lo, hi)
+    let (name, code) = match raw {
+        b"take_front_socket" => ("take_front_socket", 110u8),
+        b"current_byte_grant" => ("current_byte_grant", 111u8),
+        b"lifecycle_session" => ("lifecycle_session", 112u8),
+        b"startup_scratch" => ("startup_scratch", 113u8),
+        b"serving_fields_view" => ("serving_fields_view", 114u8),
+        b"installed_bindings" => ("installed_bindings", 115u8),
+        b"installed_compute" => ("installed_compute", 116u8),
+        b"installed_granted" => ("installed_granted", 117u8),
+        b"installed_transact_local" => ("installed_transact_local", 118u8),
+        b"installed_transact_serve" => ("installed_transact_serve", 119u8),
+        b"installed_transact_resume" => ("installed_transact_resume", 120u8),
+        b"installed_transact_trigger" => ("installed_transact_trigger", 121u8),
+        b"installed_transact_attempt" => ("installed_transact_attempt", 122u8),
+        b"installed_query" => ("installed_query", 123u8),
+        b"installed_fenced_attempt" => ("installed_fenced_attempt", 124u8),
+        b"adopt_bindings" => ("adopt_bindings", 128u8),
+        b"release_bindings" => ("release_bindings", 129u8),
+        b"installed_journal_frames" => ("installed_journal_frames", 139u8),
+        b"installed_journal_control" => ("installed_journal_control", 139u8),
+        b"installed_journal_object" => ("installed_journal_object", 139u8),
+        _ => return None,
+    }
+    if check.def_path(m, i) != ir.cat2("runner@1/runner/", name) {
+        return None
+    }
+    Some(code)
 }
 
 // The named function that call `j` of a Runner operation describes with its last argument.
@@ -438,20 +697,7 @@ pub fn guest_graph(
     paths: List[String],
     entry: u32,
 ) -> Result[GuestGraph, GuestIssue] {
-    walk_guest(
-        m,
-        c,
-        item_ends(m),
-        paths,
-        entry,
-        false,
-        false,
-        false,
-        false,
-        false,
-        ir.empty_list(),
-        map.new(),
-    )
+    walk_guest_core(m, c, None, paths, entry, false, false, false, false, false, None, None)
 }
 
 /// The graph of an evaluated guest. A described function that nothing calls
@@ -462,20 +708,7 @@ pub fn evaluated_graph(
     paths: List[String],
     entry: u32,
 ) -> Result[GuestGraph, GuestIssue] {
-    walk_guest(
-        m,
-        c,
-        item_ends(m),
-        paths,
-        entry,
-        false,
-        false,
-        false,
-        true,
-        false,
-        ir.empty_list(),
-        map.new(),
-    )
+    walk_guest_core(m, c, None, paths, entry, false, false, false, true, false, None, None)
 }
 
 // Only the projected core declarations have native cell operations.
@@ -509,41 +742,95 @@ pkg fn walk_guest(
     drops: List[u32],
     known: Map[u32, Inline[u8, 32]],
 ) -> Result[GuestGraph, GuestIssue] {
-    if int.widen(entry) >= list.len(m.functions) {
+    walk_guest_core(
+        m,
+        c,
+        Some(view ends),
+        paths,
+        entry,
+        normal,
+        program,
+        foreign,
+        lazy,
+        partial,
+        Some(view drops),
+        Some(view known),
+    )
+}
+
+fn walk_guest_core(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ends: Option[View[List[bool]]],
+    paths: List[String],
+    entry: u32,
+    normal: bool,
+    program: bool,
+    foreign: bool,
+    lazy: bool,
+    partial: bool,
+    drops: Option[View[List[u32]]],
+    known: Option[View[Map[u32, Inline[u8, 32]]]],
+) -> Result[GuestGraph, GuestIssue] {
+    let n_fns = list.len(m.functions)
+    if int.widen(entry) >= n_fns {
         return Error(MissingBody(entry))
     }
-    let mut seen: Map[u32, bool] = map.new()
-    let mut queue: List[GuestNode] = ir.empty_list()
+    let init_cap = if n_fns < 8 {
+        n_fns
+    } else {
+        8u64
+    }
+    let mut seen = new_seen(n_fns)
+    let mut queue: List[GuestNode] = list.with_capacity(init_cap)
     enqueue_body(mut queue, mut seen, entry, None)
-    let mut members: List[u32] = ir.empty_list()
-    let mut starts: List[u64] = ir.empty_list()
+    let mut members: List[u32] = list.with_capacity(init_cap)
+    let mut starts: List[u64] = list.with_capacity(init_cap)
     let mut adapters: List[(u32, u32)] = ir.empty_list()
-    let mut named: Map[(u32, u32), bool] = map.new()
+    let mut named: Option[Map[(u32, u32), bool]] = None
     let mut literals: List[u32] = ir.empty_list()
     let mut origins: List[(u32, u32, u32)] = ir.empty_list()
     let mut descriptors: List[(u32, u32)] = ir.empty_list()
-    let mut described: Map[(u32, u32), bool] = map.new()
+    let mut described: Option[Map[(u32, u32), bool]] = None
     // The literal that owns each expression, only for the bodies that hold one.
-    let mut owner: List[u32] = ir.empty_list()
-    let mut owned: Map[u32, OwnedBody] = map.new()
-    let mut first: Map[u32, u64] = map.new()
+    let mut owner: Option[List[u32]] = None
+    let mut owned: Option[Map[u32, OwnedBody]] = None
+    let mut first: Option[Map[u32, u64]] = None
     let mut finalizers: List[(u32, u32, u64)] = ir.empty_list()
-    let mut finalized: Map[u32, bool] = map.new()
-    let mut initialized: Map[u32, bool] = map.new()
+    let mut finalized: Option[Map[u32, bool]] = None
+    let mut initialized: Option[Map[u32, bool]] = None
     let mut initializers: List[(u64, u64)] = ir.empty_list()
     let mut place: Option[PlaceExport] = None
     // Bodies known only by descriptor wait here until some code turns a
     // descriptor of their exact type into a callable value.
-    let mut called: Map[u32, bool] = map.new()
-    let mut waiting: Map[u32, List[GuestNode]] = map.new()
+    let mut called: Option[Map[u32, bool]] = None
+    let mut waiting: Option[Map[u32, List[GuestNode]]] = None
     let mut handoffs: List[(u32, u32)] = ir.empty_list()
     let mut transfer: Option[(u32, u32)] = None
+    let format_count = map.len(c.formats)
+    let has_formats = format_count > 0
+    let mut fmt_min = 0u64
+    let mut fmt_max = 4294967295u64
+    if has_formats && format_count <= 32 {
+        fmt_min = 4294967295u64
+        fmt_max = 0u64
+        for (fid, _) in c.formats {
+            let at: u64 = int.widen(fid)
+            if at < fmt_min {
+                fmt_min = at
+            }
+            if at > fmt_max {
+                fmt_max = at
+            }
+        }
+    }
     // A resource the walk reaches only as a value it drops, never one it
     // constructs, is named by layout measurement and walked from the entry.
-    for r in drops {
-        if ir.map_get(finalized, r) == None {
-            ir.map_insert(mut finalized, r, true)
-            ir.push(mut queue, GuestNode(function: entry, kind: Finalizer(r), parent: Some(0)))
+    if let Some(drop_list) = drops {
+        for r in drop_list {
+            if opt_map_mark(mut finalized, r) {
+                ir.push(mut queue, GuestNode(function: entry, kind: Finalizer(r), parent: Some(0)))
+            }
         }
     }
     let mut i = 0u64
@@ -556,6 +843,19 @@ pkg fn walk_guest(
         let mut end = 0u64
         let mut lifted = check.NONE
         let mut body: Option[OwnedBody] = None
+        let mut has_rec = false
+        let mut rec_lo = 0u64
+        let mut rec_hi = 0u64
+        let mut has_clos = false
+        let mut clos_lo = 0u64
+        let mut clos_hi = 0u64
+        let mut has_fv = false
+        let mut fv_lo = 0u64
+        let mut fv_hi = 0u64
+        let mut has_fn = false
+        let mut fn_lo = 0u64
+        let mut fn_hi = 0u64
+        let mut node_formats = false
         match node.kind {
             Adapter(_) => {
                 enqueue_body(mut queue, mut seen, caller, Some(parent))
@@ -566,79 +866,208 @@ pkg fn walk_guest(
                     return Error(MissingBody(caller))
                 }
                 end = int.widen(cleanup.body.index)
-                start = end
-                while start > 0 && !ends[start - 1] {
-                    start -= 1
-                }
+                let (
+                    s0,
+                    nf,
+                ) = item_start_and_formats(m, c, ends, cleanup.body, has_formats, fmt_min, fmt_max)
+                start = s0
+                node_formats = nf
                 ir.push(mut finalizers, (record, caller, start))
                 for j in start .. end + 1 {
-                    if c.kind[j] == check.CLOSURE {
-                        return Error(closed_cause(
-                            m,
-                            c,
-                            paths,
-                            queue,
-                            parent,
-                            "a closure in a finalizer",
-                        ))
+                    let k = c.kind[j]
+                    if k <= check.RECORD {
+                        if k == check.FUNCTION {
+                            if !has_fn {
+                                fn_lo = j
+                                has_fn = true
+                            }
+                            fn_hi = j
+                        } else if k == check.RECORD {
+                            if !has_rec {
+                                rec_lo = j
+                                has_rec = true
+                            }
+                            rec_hi = j
+                        } else if k == check.CONSTANT {
+                            if !c.constant[j] {
+                                if !has_fn {
+                                    fn_lo = j
+                                    has_fn = true
+                                }
+                                fn_hi = j
+                            }
+                        } else if k == 0 && node_formats && j >= fmt_min && j <= fmt_max {
+                            if !has_fn {
+                                fn_lo = j
+                                has_fn = true
+                            }
+                            fn_hi = j
+                        }
+                    } else if k >= check.CLOSURE {
+                        if k == check.CLOSURE {
+                            return Error(closed_cause(
+                                m,
+                                c,
+                                paths,
+                                queue,
+                                parent,
+                                "a closure in a finalizer",
+                            ))
+                        } else if k == check.FUNCTION_VALUE {
+                            if !has_fv {
+                                fv_lo = j
+                                has_fv = true
+                            }
+                            fv_hi = j
+                        } else if k == check.LIBRARY_CALL
+                            || (!program && k == check.UNIQUE_NEW)
+                            || (lazy && k == check.CODE_CALLABLE) {
+                            if !has_clos {
+                                clos_lo = j
+                                has_clos = true
+                            }
+                            clos_hi = j
+                        } else if node_formats
+                            && j >= fmt_min
+                            && j <= fmt_max
+                            && (k == check.TAIL_FORMAT || k == check.BUFFER_FORMAT) {
+                            if !has_fn {
+                                fn_lo = j
+                                has_fn = true
+                            }
+                            fn_hi = j
+                        }
                     }
                 }
             },
             Body => {
-                let f = m.functions[int.widen(caller)]
+                let f = view m.functions[int.widen(caller)]
                 if partial && (f.generics.len != 0 || f.body.index == source.syntax.NO_BODY) {
                     continue
                 }
                 ir.push(mut members, caller)
                 // A revision names foreign code, and code it already wrote, by its address.
-                let bodiless = foreign && check.foreign_code(m, caller)
-                    || option.is_some(map.get(known, caller))
+                let is_known = match known {
+                    Some(kmap) => option.is_some(map.get(kmap, caller)),
+                    None => false,
+                }
+                let bodiless = foreign && check.foreign_code(m, caller) || is_known
                 if !bodiless && (f.generics.len != 0 || f.body.index == source.syntax.NO_BODY) {
                     return Error(MissingBody(caller))
                 }
                 end = int.widen(f.body.index)
-                start = if bodiless {
-                    end + 1
-                } else {
-                    end
+                if bodiless {
+                    ir.push(mut starts, end + 1)
+                    continue
                 }
-                while !bodiless && start > 0 && !ends[start - 1] {
-                    start -= 1
-                }
+                let (
+                    s0,
+                    nf,
+                ) = item_start_and_formats(m, c, ends, f.body, has_formats, fmt_min, fmt_max)
+                start = s0
+                node_formats = nf
                 ir.push(mut starts, start)
                 // Expressions are appended after their children. Peel each literal
                 // from its enclosing item, innermost first, including generic copies.
                 for j in start .. end + 1 {
-                    if c.kind[j] != check.CLOSURE {
-                        continue
-                    }
-                    if !ir.map_contains(owned, caller) {
-                        ir.map_insert(
-                            mut owned,
-                            caller,
-                            OwnedBody(start: start, row: list.len(owner)),
-                        )
-                        for _ in start .. end + 1 {
-                            ir.push(mut owner, check.NONE)
+                    let k = c.kind[j]
+                    if k <= check.RECORD {
+                        if k == check.FUNCTION {
+                            if !has_fn {
+                                fn_lo = j
+                                has_fn = true
+                            }
+                            fn_hi = j
+                        } else if k == check.RECORD {
+                            if !has_rec {
+                                rec_lo = j
+                                has_rec = true
+                            }
+                            rec_hi = j
+                        } else if k == check.CONSTANT {
+                            if !c.constant[j] {
+                                if !has_fn {
+                                    fn_lo = j
+                                    has_fn = true
+                                }
+                                fn_hi = j
+                            }
+                        } else if k == 0 && node_formats && j >= fmt_min && j <= fmt_max {
+                            if !has_fn {
+                                fn_lo = j
+                                has_fn = true
+                            }
+                            fn_hi = j
+                        }
+                    } else if k >= check.CLOSURE {
+                        if k == check.CLOSURE {
+                            if !has_clos {
+                                clos_lo = j
+                                has_clos = true
+                            }
+                            clos_hi = j
+                            let row = match body {
+                                Some(b) => b.row,
+                                None => {
+                                    let span_len = end + 1 - start
+                                    let r = if let Some(mut buf) = owner {
+                                        let at = list.len(buf)
+                                        ir.fill(mut buf, span_len, check.NONE)
+                                        at
+                                    } else {
+                                        let mut buf: List[u32] = list.with_capacity(span_len)
+                                        ir.fill(mut buf, span_len, check.NONE)
+                                        owner = Some(take buf)
+                                        0u64
+                                    }
+                                    let b = OwnedBody(start: start, row: r)
+                                    opt_map_set(mut owned, caller, b)
+                                    body = Some(b)
+                                    r
+                                },
+                            }
+                            let id = c.target[j]
+                            let literal = view c.lifted[int.widen(id)]
+                            let mut pos: u64 = int.widen(literal.body.index) + 1
+                            if let Some(mut buf) = owner {
+                                while pos > start {
+                                    let x = source.syntax.ExprId(index: ir.narrow(pos - 1))
+                                    if check.token_of(m, x) < literal.token {
+                                        break
+                                    }
+                                    pos -= 1
+                                    if buf[row + pos - start] == check.NONE {
+                                        buf[row + pos - start] = id
+                                    }
+                                }
+                            }
+                            opt_map_set(mut first, id, pos)
+                        } else if k == check.FUNCTION_VALUE {
+                            if !has_fv {
+                                fv_lo = j
+                                has_fv = true
+                            }
+                            fv_hi = j
+                        } else if k == check.LIBRARY_CALL
+                            || (!program && k == check.UNIQUE_NEW)
+                            || (lazy && k == check.CODE_CALLABLE) {
+                            if !has_clos {
+                                clos_lo = j
+                                has_clos = true
+                            }
+                            clos_hi = j
+                        } else if node_formats
+                            && j >= fmt_min
+                            && j <= fmt_max
+                            && (k == check.TAIL_FORMAT || k == check.BUFFER_FORMAT) {
+                            if !has_fn {
+                                fn_lo = j
+                                has_fn = true
+                            }
+                            fn_hi = j
                         }
                     }
-                    let row = list.len(owner) - (end + 1 - start)
-                    let id = c.target[j]
-                    let literal = view c.lifted[int.widen(id)]
-                    let mut k: u64 = int.widen(literal.body.index) + 1
-                    while k > start {
-                        let x = source.syntax.ExprId(index: ir.narrow(k - 1))
-                        if check.token_of(m, x) < literal.token {
-                            break
-                        }
-                        k -= 1
-                        if owner[row + k - start] == check.NONE {
-                            owner[row + k - start] = id
-                        }
-                    }
-                    ir.map_insert(mut first, id, k)
                 }
-                body = ir.map_get(owned, caller)
             },
             Lifted(id: id, ordinal: ordinal) => {
                 lifted = id
@@ -651,40 +1080,112 @@ pkg fn walk_guest(
                 }
                 ir.push(mut literals, id)
                 ir.push(mut origins, (caller, enclosing, ordinal))
-                start = option.unwrap_or(ir.map_get(first, id), 0)
+                start = option.unwrap_or(opt_map_get(first, id), 0)
                 end = int.widen(c.lifted[int.widen(id)].body.index)
-                body = ir.map_get(owned, caller)
+                body = opt_map_get(owned, caller)
+                node_formats = if has_formats {
+                    match ir.map_get(c.spans.rows, m.functions[int.widen(caller)].body.index) {
+                        Some(row) => row[11] > 0 && end >= fmt_min && start <= fmt_max,
+                        None => end >= fmt_min && start <= fmt_max,
+                    }
+                } else {
+                    false
+                }
+                for j in start .. end + 1 {
+                    if owner_of(owner, body, j) != lifted {
+                        continue
+                    }
+                    let k = c.kind[j]
+                    if k <= check.RECORD {
+                        if k == check.FUNCTION {
+                            if !has_fn {
+                                fn_lo = j
+                                has_fn = true
+                            }
+                            fn_hi = j
+                        } else if k == check.RECORD {
+                            if !has_rec {
+                                rec_lo = j
+                                has_rec = true
+                            }
+                            rec_hi = j
+                        } else if k == check.CONSTANT {
+                            if !c.constant[j] {
+                                if !has_fn {
+                                    fn_lo = j
+                                    has_fn = true
+                                }
+                                fn_hi = j
+                            }
+                        } else if k == 0 && node_formats && j >= fmt_min && j <= fmt_max {
+                            if !has_fn {
+                                fn_lo = j
+                                has_fn = true
+                            }
+                            fn_hi = j
+                        }
+                    } else if k >= check.CLOSURE {
+                        if k == check.CLOSURE
+                            || k == check.LIBRARY_CALL
+                            || (!program && k == check.UNIQUE_NEW)
+                            || (lazy && k == check.CODE_CALLABLE) {
+                            if !has_clos {
+                                clos_lo = j
+                                has_clos = true
+                            }
+                            clos_hi = j
+                        } else if k == check.FUNCTION_VALUE {
+                            if !has_fv {
+                                fv_lo = j
+                                has_fv = true
+                            }
+                            fv_hi = j
+                        } else if node_formats
+                            && j >= fmt_min
+                            && j <= fmt_max
+                            && (k == check.TAIL_FORMAT || k == check.BUFFER_FORMAT) {
+                            if !has_fn {
+                                fn_lo = j
+                                has_fn = true
+                            }
+                            fn_hi = j
+                        }
+                    }
+                }
             },
         }
+        let has_owner = option.is_some(body)
         // Constructing a resource reaches its finalizer, which runs when
         // the value is dropped rather than destructured.
-        for j in start .. end + 1 {
-            if c.kind[j] != check.RECORD || owner_of(owner, body, j) != lifted {
-                continue
-            }
-            let r = c.target[j]
-            let def = view m.records[int.widen(r)]
-            if !def.is_resource || def.generics.len != 0 || def.finalizer == None {
-                continue
-            }
-            if ir.map_get(finalized, r) == None {
-                ir.map_insert(mut finalized, r, true)
-                ir.push(
-                    mut queue,
-                    GuestNode(function: caller, kind: Finalizer(r), parent: Some(parent)),
-                )
-            }
-        }
-        let mut ordinal = 0u32
-        for kind in [check.CLOSURE, check.FUNCTION_VALUE, check.FUNCTION] {
-            for j in start .. end + 1 {
-                if owner_of(owner, body, j) != lifted {
+        if has_rec {
+            for j in rec_lo .. rec_hi + 1 {
+                if c.kind[j] != check.RECORD || (has_owner && owner_of(owner, body, j) != lifted) {
                     continue
                 }
-                if !program && c.kind[j] == check.UNIQUE_NEW {
+                let r = c.target[j]
+                let def = view m.records[int.widen(r)]
+                if !def.is_resource || def.generics.len != 0 || def.finalizer == None {
+                    continue
+                }
+                if opt_map_mark(mut finalized, r) {
+                    ir.push(
+                        mut queue,
+                        GuestNode(function: caller, kind: Finalizer(r), parent: Some(parent)),
+                    )
+                }
+            }
+        }
+        if has_clos {
+            let mut ordinal = 0u32
+            for j in clos_lo .. clos_hi + 1 {
+                if has_owner && owner_of(owner, body, j) != lifted {
+                    continue
+                }
+                let k = c.kind[j]
+                if !program && k == check.UNIQUE_NEW {
                     return Error(closed_cause(m, c, paths, queue, parent, "unique.new"))
                 }
-                if kind == check.CLOSURE && c.kind[j] == check.LIBRARY_CALL {
+                if k == check.LIBRARY_CALL {
                     if let types.StaticFnOf(ft) = c.tys[int.widen(c.types[j])] {
                         let x = source.syntax.ExprId(index: ir.narrow(j))
                         let source.syntax.Call(args: args, ..) = source.syntax.expr(m, x) else {
@@ -699,14 +1200,87 @@ pkg fn walk_guest(
                         }
                         describe(mut described, mut descriptors, c.target[at], ft)
                     }
+                    continue
                 }
-                if kind == check.FUNCTION {
+                if lazy && k == check.CODE_CALLABLE {
+                    wake_called(m, c, j, mut called, mut waiting, mut queue)
+                    continue
+                }
+                if k == check.CLOSURE {
+                    ir.push(
+                        mut queue,
+                        GuestNode(
+                            function: caller,
+                            kind: Lifted(id: c.target[j], ordinal: ordinal),
+                            parent: Some(parent),
+                        ),
+                    )
+                    ordinal += 1
+                }
+            }
+        }
+        if has_fv {
+            for j in fv_lo .. fv_hi + 1 {
+                if c.kind[j] != check.FUNCTION_VALUE
+                    || (has_owner && owner_of(owner, body, j) != lifted) {
+                    continue
+                }
+                let target = c.target[j]
+                let index: u64 = int.widen(target)
+                if index >= n_fns {
+                    return Error(MissingBody(target))
+                }
+                let mut held = false
+                let ty = if let types.StaticFnOf(ft) = c.tys[int.widen(c.types[j])] {
+                    held = lazy
+                    describe(mut described, mut descriptors, target, ft)
+                    ft
+                } else {
+                    c.types[j]
+                }
+                if lazy && !held {
+                    wake(ty, mut called, mut waiting, mut queue)
+                }
+                let key = (target, ty)
+                if !opt_map_mark(mut named, key) {
+                    continue
+                }
+                ir.push(mut adapters, key)
+                let next_node = GuestNode(function: target, kind: Adapter(ty), parent: Some(parent))
+                if held && !opt_map_has(called, ty) {
+                    if let Some(mut table) = waiting {
+                        let mut nodes = option.unwrap_or(map.remove(mut table, ty), ir.empty_list())
+                        ir.push(mut nodes, next_node)
+                        ir.map_insert(mut table, ty, take nodes)
+                    } else {
+                        let mut table: Map[u32, List[GuestNode]] = map.new()
+                        let mut nodes: List[GuestNode] = list.with_capacity(1)
+                        ir.push(mut nodes, next_node)
+                        ir.map_insert(mut table, ty, take nodes)
+                        waiting = Some(take table)
+                    }
+                } else {
+                    ir.push(mut queue, next_node)
+                }
+            }
+        }
+        if has_fn {
+            for j in fn_lo .. fn_hi + 1 {
+                if has_owner && owner_of(owner, body, j) != lifted {
+                    continue
+                }
+                let k = c.kind[j]
+                if node_formats
+                    && j >= fmt_min
+                    && j <= fmt_max
+                    && (k == 0 || k == check.TAIL_FORMAT || k == check.BUFFER_FORMAT) {
                     if let Some(plan) = map.get(c.formats, ir.narrow::[u64, u32](j)) {
                         format_references(m, mut queue, mut seen, parent, plan)?
                     }
+                    continue
                 }
-                if kind == check.FUNCTION && c.kind[j] == check.CONSTANT && !c.constant[j] {
-                    let known = list.len(initializers)
+                if k == check.CONSTANT && !c.constant[j] {
+                    let prev_inits = list.len(initializers)
                     initializer_calls(
                         m,
                         c,
@@ -719,42 +1293,28 @@ pkg fn walk_guest(
                         c.target[j],
                         c.types[j],
                     )
-                    for k in known .. list.len(initializers) {
-                        let (first, last) = initializers[k]
-                        for at in first .. last + 1 {
-                            if lazy {
+                    if lazy {
+                        for idx in prev_inits .. list.len(initializers) {
+                            let (lo, hi) = initializers[idx]
+                            for at in lo .. hi + 1 {
                                 wake_called(m, c, at, mut called, mut waiting, mut queue)
                             }
                         }
                     }
+                    continue
                 }
-                if lazy && kind == check.CLOSURE {
-                    wake_called(m, c, j, mut called, mut waiting, mut queue)
-                }
-                if c.kind[j] != kind {
+                if k != check.FUNCTION {
                     continue
                 }
                 let target = c.target[j]
-                if kind == check.CLOSURE {
-                    ir.push(
-                        mut queue,
-                        GuestNode(
-                            function: caller,
-                            kind: Lifted(id: target, ordinal: ordinal),
-                            parent: Some(parent),
-                        ),
-                    )
-                    ordinal += 1
-                    continue
-                }
                 let index: u64 = int.widen(target)
-                if index >= list.len(m.functions) {
+                if index >= n_fns {
                     return Error(MissingBody(target))
                 }
-                if normal && kind == check.FUNCTION && cell_primitive(m, target) {
+                if normal && cell_primitive(m, target) {
                     continue
                 }
-                if kind == check.FUNCTION && check.storage_hook_callee(m, target) {
+                if check.storage_hook_callee(m, target) {
                     let x = source.syntax.ExprId(index: ir.narrow(j))
                     let source.syntax.Call(args: args, ..) = source.syntax.expr(m, x) else {
                         return Error(MissingBody(target))
@@ -766,46 +1326,15 @@ pkg fn walk_guest(
                     describe(mut described, mut descriptors, c.target[at], ft)
                     continue
                 }
-                if kind == check.FUNCTION_VALUE {
-                    let mut held = false
-                    let ty = if let types.StaticFnOf(ft) = c.tys[int.widen(c.types[j])] {
-                        held = lazy
-                        describe(mut described, mut descriptors, target, ft)
-                        ft
-                    } else {
-                        c.types[j]
-                    }
-                    if lazy && !held {
-                        wake(ty, mut called, mut waiting, mut queue)
-                    }
-                    let key = (target, ty)
-                    if let Some(_) = ir.map_get(named, key) {
-                        continue
-                    }
-                    ir.map_insert(mut named, key, true)
-                    ir.push(mut adapters, key)
-                    let node = GuestNode(function: target, kind: Adapter(ty), parent: Some(parent))
-                    if held && ir.map_get(called, ty) == None {
-                        let mut nodes = option.unwrap_or(
-                            map.remove(mut waiting, ty),
-                            ir.empty_list(),
-                        )
-                        ir.push(mut nodes, node)
-                        ir.map_insert(mut waiting, ty, take nodes)
-                    } else {
-                        ir.push(mut queue, node)
-                    }
-                } else {
-                    enqueue_body(mut queue, mut seen, target, Some(parent))
-                    if normal && check.runner_item(m, target, "bound_adapter") {
+                enqueue_body(mut queue, mut seen, target, Some(parent))
+                if normal {
+                    if check.runner_item(m, target, "bound_adapter") {
                         let found = handoff_export(m, c, j, target)?
                         if !list.contains(handoffs, found) {
                             ir.push(mut handoffs, found)
                         }
                     }
-                    if let Some(
-                        code,
-                    ) = runner_operation(m, target) && normal && code >= 115 && code <= 124 {
+                    if let Some(code) = runner_operation(m, target) && code >= 115 && code <= 124 {
                         let found = handoff_export(m, c, j, target)?
                         if code == 115 {
                             if transfer != None && transfer != Some(found) {
@@ -817,17 +1346,17 @@ pkg fn walk_guest(
                             ir.push(mut handoffs, found)
                         }
                     }
-                    if program
-                        && parent == 0
-                        && c.entry == Some(entry)
-                        && check.runner_item(m, target, "launch_factory") {
-                        if option.is_some(place) {
-                            return Error(Code("Serve starts one named serving factory"))
-                        }
-                        let found = place_export(m, c, entry, j, target)?
-                        enqueue_body(mut queue, mut seen, found.bound, Some(parent))
-                        place = Some(found)
+                }
+                if program
+                    && parent == 0
+                    && c.entry == Some(entry)
+                    && check.runner_item(m, target, "launch_factory") {
+                    if option.is_some(place) {
+                        return Error(Code("Serve starts one named serving factory"))
                     }
+                    let found = place_export(m, c, entry, j, target)?
+                    enqueue_body(mut queue, mut seen, found.bound, Some(parent))
+                    place = Some(found)
                 }
             }
         }
@@ -847,10 +1376,14 @@ pkg fn walk_guest(
     ))
 }
 
-fn describe(mut seen: Map[(u32, u32), bool], mut items: List[(u32, u32)], target: u32, ty: u32) {
+fn describe(
+    mut seen: Option[Map[(u32, u32), bool]],
+    mut items: List[(u32, u32)],
+    target: u32,
+    ty: u32,
+) {
     let key = (target, ty)
-    if ir.map_get(seen, key) == None {
-        ir.map_insert(mut seen, key, true)
+    if opt_map_mark(mut seen, key) {
         ir.push(mut items, key)
     }
 }
@@ -861,8 +1394,8 @@ fn wake_called(
     m: source.syntax.Module,
     c: check.Checked,
     j: u64,
-    mut called: Map[u32, bool],
-    mut waiting: Map[u32, List[GuestNode]],
+    mut called: Option[Map[u32, bool]],
+    mut waiting: Option[Map[u32, List[GuestNode]]],
     mut queue: List[GuestNode],
 ) {
     if c.kind[j] != check.CODE_CALLABLE {
@@ -881,17 +1414,18 @@ fn wake_called(
 
 fn wake(
     ty: u32,
-    mut called: Map[u32, bool],
-    mut waiting: Map[u32, List[GuestNode]],
+    mut called: Option[Map[u32, bool]],
+    mut waiting: Option[Map[u32, List[GuestNode]]],
     mut queue: List[GuestNode],
 ) {
-    if ir.map_get(called, ty) != None {
+    if !opt_map_mark(mut called, ty) {
         return
     }
-    ir.map_insert(mut called, ty, true)
-    if let Some(take nodes) = map.remove(mut waiting, ty) {
-        for node in nodes {
-            ir.push(mut queue, node)
+    if let Some(mut table) = waiting {
+        if let Some(take nodes) = map.remove(mut table, ty) {
+            for node in nodes {
+                ir.push(mut queue, node)
+            }
         }
     }
 }
@@ -901,10 +1435,10 @@ fn wake(
 fn initializer_calls(
     m: source.syntax.Module,
     c: check.Checked,
-    ends: List[bool],
+    ends: Option[View[List[bool]]],
     mut queue: List[GuestNode],
-    mut seen: Map[u32, bool],
-    mut initialized: Map[u32, bool],
+    mut seen: SeenSet,
+    mut initialized: Option[Map[u32, bool]],
     mut initializers: List[(u64, u64)],
     parent: u64,
     constant: u32,
@@ -913,13 +1447,14 @@ fn initializer_calls(
     let mut pending: List[(u32, u32)] = [(constant, ty)]
     while let Some((k, t)) = ir.pop(mut pending) {
         let bound = m.constants[int.widen(k)].value
-        if ir.map_get(initialized, k) != None
+        if opt_map_has(initialized, k)
             || bound.index == source.syntax.NO_BODY
             || check.holds_value(m, c, k, t) {
             continue
         }
-        ir.map_insert(mut initialized, k, true)
+        let _ = opt_map_mark(mut initialized, k)
         let last: u64 = int.widen(bound.index)
+        let start = item_start(m, c, ends, bound)
         let mut j = last
         loop {
             if !c.constant[j] {
@@ -929,12 +1464,12 @@ fn initializer_calls(
                     enqueue_body(mut queue, mut seen, c.target[j], Some(parent))
                 }
             }
-            if j == 0 || ends[j - 1] {
+            if j == start {
                 break
             }
             j -= 1
         }
-        ir.push(mut initializers, (j, last))
+        ir.push(mut initializers, (start, last))
     }
 }
 
@@ -943,7 +1478,7 @@ fn initializer_calls(
 fn format_references(
     m: source.syntax.Module,
     mut queue: List[GuestNode],
-    mut seen: Map[u32, bool],
+    mut seen: SeenSet,
     parent: u64,
     plan: check.FormatPlan,
 ) -> Result[(), GuestIssue] {
