@@ -13,7 +13,7 @@ Ordinary Hirsel builds, tests, and self-hosting checks have no Lean dependency.
 - `CheckedIR/Validate.lean` — table, range, edge-arity, signature, and strict-DAG acyclicity validator.
 - `CheckedIR/Eval.lean` — single reusable acyclic unsigned scalar IR evaluator and termination theorem (`evalValid_ne_outOfFuel`).
 - `CheckedIR/Spec.lean` — `minimumWords`, `exactTailMask`, `powerOfTwo64`, `boolFor`, and falsity bridge lemmas for checked counterexample witnesses.
-- `CheckedIR/TypedClaim.lean` — the claim predicates (`RequiredTyped`, `PowerOfTwoTyped`, `StoreSequenceTyped`) each contract theorem proves about the imported bundle; its export is the pinned shared base.
+- `CheckedIR/TypedClaim.lean` — the claim predicates (`RequiredTyped`, `PowerOfTwoTyped`, `StoreSequenceTyped`) each contract theorem proves about the imported bundle; its export is the pinned shared base. The gate's `CheckedIR` check fails with the new values when the pin in `contracts.json` or its copy in the gate's `proof_basis` is stale. Read the statements again before you pin them.
 - `CheckedIR/ImportEvidence.lean` — elaboration-time evidence loader checking provenance digests.
 - `CheckedIR/LivenessBitmap.lean` — all-`u64` proofs of `liveness.words_for`, `liveness.tail_mask`, and their composition.
 - `CheckedIR/LivenessBitmapContract.lean` — `fileProof`, independently pinned statement restatements, and axiom audit (`propext`, `Classical.choice`, `Quot.sound` only).
