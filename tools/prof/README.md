@@ -44,6 +44,7 @@ the parent hosts workspace, copy the package to an empty directory.
 ```sh
 mkdir -p target/prof-laws
 cp core/hosts/prof_image/*.{hirsel,lock,hdata} target/prof-laws/
+cp -R core/hosts/prof_image/testdata target/prof-laws/
 target/release-prof/hirsel check target/prof-laws --frozen
 target/release-prof/hirsel test target/prof-laws --all --grant Tasks --rerun -j 2 --test-timeout 300
 ```
