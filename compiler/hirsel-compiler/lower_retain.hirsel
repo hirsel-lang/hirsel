@@ -12,18 +12,22 @@ const MAX_SAFE_INDEX: u64 = 1099511627776
 
 type RetainRound = NoRetention | KeptLists(ir.Body) | KeptFields(ir.Body) | ClosedGuards(ir.Body)
 
-fn retain_list_headers(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+// Only unchanged bodies can carry the lifting pass's address and loop facts.
+type Retention = NoReads | InspectLoops | AnalyzedLoops(Sums, List[Turning])
+
+fn retain_list_headers(b: ir.Body, mut known: Known, take plan: Retention) -> Option[ir.Body] {
+    let mut first = take plan
     let mut done: List[(u64, u64)] = ir.empty_list()
     let mut cur: Option[ir.Body] = None
     let mut rounds = 0u64
     while rounds < RETAINED_LOOPS {
         let lists = rounds == 0 && list.len(done) < RETAINED_LISTS
         let mut next = match view cur {
-            Some(w) => retain_round(w, mut known, mut done, lists, true),
-            None => retain_round(b, mut known, mut done, lists, true),
+            Some(w) => retain_round(w, mut known, mut done, lists, true, InspectLoops),
+            None => retain_round(b, mut known, mut done, lists, true, replace(mut first, NoReads)),
         }
         if let ClosedGuards(w) = view next {
-            next = retain_round(w, mut known, mut done, false, false)
+            next = retain_round(w, mut known, mut done, false, false, InspectLoops)
         }
         match take next {
             KeptLists(take w) => {
@@ -51,31 +55,41 @@ fn retain_round(
     mut done: List[(u64, u64)],
     lists: bool,
     close: bool,
+    take plan: Retention,
 ) -> RetainRound {
-    let mut defs: List[u64] = ir.empty_list()
-    let uses = word_uses(b, mut defs)
-    if !pr_single(b, take defs) || !know_flow(b, mut known) {
+    if !know_flow(b, mut known) {
         return NoRetention
     }
     let Some(f) = view known.flow else {
         return NoRetention
     }
-    let mut s = plain_sums(b)
-    follow_sums(b, f, mut s)
+    let (take s, take loops) = match take plan {
+        NoReads => return NoRetention,
+        AnalyzedLoops(take sums, take loops) => (take sums, take loops),
+        InspectLoops => {
+            if !pr_single(b, word_defs(b)) {
+                return NoRetention
+            }
+            let mut s = plain_sums(b)
+            follow_sums(b, f, mut s)
+            let loops = turning_loops(b, f, s, false, false)
+            (take s, take loops)
+        }
+    }
     if lists && b.packed.len == 0 {
         if let Some(take w) = retain_one_each(b, f, s, mut done) {
             return KeptLists(take w)
         }
     }
-    let loops = turning_loops(b, f, s, false, false)
     if list.is_empty(loops) {
         return NoRetention
     }
-    if let Some(take w) = retain_fields_pass(b, f, s, loops, uses) {
+    let mut index = GuardUses(last: [], sites: [])
+    if let Some(take w) = retain_fields_pass(b, f, s, loops, mut index) {
         return KeptFields(take w)
     }
     if close {
-        if let Some(take w) = close_guards(b, f, loops) {
+        if let Some(take w) = close_guards(b, f, loops, mut index) {
             return ClosedGuards(take w)
         }
     }
@@ -135,6 +149,46 @@ fn retain_ensure_preheader(
     (pre, int.widen(to_head.id))
 }
 
+fn retain_begin(
+    b: ir.Body,
+    mut to: List[u64],
+    mut insts: List[List[ir.Inst]],
+    mut origins: List[List[ir.Origin]],
+) -> ir.Body {
+    pr_grow(mut to, int.widen(b.values))
+    list.reserve(mut insts, list.len(b.blocks))
+    list.reserve(mut origins, list.len(b.blocks))
+    for block in view b.blocks {
+        let start = int.widen::[u32, u64](block.insts.start)
+        let end = ir.end(block.insts)
+        list.push(mut insts, clone(list.slice(b.insts, start, end)))
+        list.push(mut origins, clone(list.slice(b.origins, start, end)))
+    }
+    ir.dup(b)
+}
+
+fn retain_finish(
+    mut w: ir.Body,
+    mut to: List[u64],
+    blk_insts: List[List[ir.Inst]],
+    blk_origins: List[List[ir.Origin]],
+) {
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts) + 32)
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts) + 32)
+    for t in 0u64 .. list.len(w.blocks) {
+        let start = list.len(insts)
+        list.append(mut insts, blk_insts[t])
+        list.append(mut origins, blk_origins[t])
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    pr_grow(mut to, int.widen(w.values))
+    let mut gone: List[bool] = []
+    list.fill(mut gone, list.len(w.insts), false)
+    pr_apply(mut w, to, gone)
+}
+
 // Retains one more list in each innermost loop, by its head and list one `done` doesn't have.
 fn retain_one_each(b: ir.Body, f: PrFlow, s: Sums, mut done: List[(u64, u64)]) -> Option[ir.Body] {
     let loops = turning_loops(b, f, s, true, false)
@@ -144,21 +198,10 @@ fn retain_one_each(b: ir.Body, f: PrFlow, s: Sums, mut done: List[(u64, u64)]) -
     let orig_blocks = list.len(b.blocks)
     let mut touched: List[bool] = ir.empty_list()
     ir.fill(mut touched, orig_blocks, false)
-    let mut w = ir.dup(b)
-    let mut to: List[u64] = ir.empty_list()
-    pr_grow(mut to, int.widen(w.values))
-    let mut blk_insts: List[List[ir.Inst]] = list.with_capacity(orig_blocks)
-    let mut blk_origins: List[List[ir.Origin]] = list.with_capacity(orig_blocks)
-    for t in 0u64 .. orig_blocks {
-        let mut is: List[ir.Inst] = ir.empty_list()
-        let mut os: List[ir.Origin] = ir.empty_list()
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            ir.push(mut is, b.insts[i])
-            ir.push(mut os, b.origins[i])
-        }
-        ir.push(mut blk_insts, take is)
-        ir.push(mut blk_origins, take os)
-    }
+    let mut w = ir.empty()
+    let mut to: List[u64] = []
+    let mut blk_insts: List[List[ir.Inst]] = []
+    let mut blk_origins: List[List[ir.Origin]] = []
     let mut any = false
     for q in loops {
         if !natural_loop(f, q) {
@@ -226,6 +269,9 @@ fn retain_one_each(b: ir.Body, f: PrFlow, s: Sums, mut done: List[(u64, u64)]) -
         if ptr == PR_NONE {
             continue
         }
+        if list.is_empty(blk_insts) {
+            w = retain_begin(b, mut to, mut blk_insts, mut blk_origins)
+        }
         let (
             p,
             entry_edge,
@@ -258,27 +304,12 @@ fn retain_one_each(b: ir.Body, f: PrFlow, s: Sums, mut done: List[(u64, u64)]) -
     if !any {
         return None
     }
-    let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts) + 32)
-    let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts) + 32)
-    for t in 0u64 .. list.len(w.blocks) {
-        let start = list.len(insts)
-        for i in 0u64 .. list.len(blk_insts[t]) {
-            ir.push(mut insts, blk_insts[t][i])
-            ir.push(mut origins, blk_origins[t][i])
-        }
-        w.blocks[t].insts = pk_range(start, list.len(insts))
-    }
-    w.insts = take insts
-    w.origins = take origins
-    pr_grow(mut to, int.widen(w.values))
-    let mut gone: List[bool] = ir.empty_list()
-    ir.fill(mut gone, list.len(w.insts), false)
-    pr_apply(mut w, to, gone)
+    retain_finish(mut w, mut to, blk_insts, blk_origins)
     let mut joined: List[u64] = ir.empty_list()
     pr_grow(mut joined, int.widen(w.values))
     join_growth(mut w, mut joined)
-    ir.clear(mut gone)
-    ir.fill(mut gone, list.len(w.insts), false)
+    let mut gone: List[bool] = []
+    list.fill(mut gone, list.len(w.insts), false)
     pr_apply(mut w, joined, gone)
     Some(w)
 }
@@ -1349,7 +1380,40 @@ fn hoist_inv_ptr(
     nr
 }
 
-fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning) -> LoopGuard {
+// Index reachable value uses once per body. Site numbers preserve block
+// and operand order, including repeated uses on different outgoing edges.
+type GuardUses {
+    last: List[u64],
+    sites: List[(u64, u64)]
+}
+
+fn index_guard_uses(b: ir.Body, f: PrFlow, mut index: GuardUses) {
+    list.fill(mut index.last, int.widen(b.values), PR_NONE)
+    list.reserve(mut index.sites, list.len(b.insts))
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    for t in 0u64 .. list.len(b.blocks) {
+        if !f.reach[t] {
+            continue
+        }
+        list.clear(mut uses)
+        list.clear(mut defs)
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+        }
+        ir.terminator_uses(b, t, mut uses)
+        for u in uses {
+            if u < list.len(index.last) {
+                let previous = index.last[u]
+                index.last[u] = list.len(index.sites)
+                list.push(mut index.sites, (t, previous))
+            }
+        }
+    }
+}
+
+fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning, mut index: GuardUses) -> LoopGuard {
     let none = LoopGuard(
         can_guard: false,
         body_blk: PR_NONE,
@@ -1363,8 +1427,7 @@ fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning) -> LoopGuard {
     let mut exit_blks: List[u64] = ir.empty_list()
     let mut exit_edges: List[u64] = ir.empty_list()
     let mut yes_is_next: List[bool] = ir.empty_list()
-    let mut guard_def: List[bool] = ir.empty_list()
-    ir.fill(mut guard_def, int.widen(b.values), false)
+    let mut guard_def: List[u64] = []
     let mut cur = q.head
     for _ in 0u64 .. 3 {
         if cur != q.head && (list.len(f.preds[cur]) != 1 || b.blocks[cur].params.len != 0) {
@@ -1411,7 +1474,7 @@ fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning) -> LoopGuard {
         if cur == q.head {
             let params = b.blocks[q.head].params
             for k in int.widen(params.start) .. ir.end(params) {
-                guard_def[ir.value_name(b.pool[k])] = true
+                list.push(mut guard_def, ir.value_name(b.pool[k]))
             }
         }
         for i in int.widen(b.blocks[cur].insts.start) .. ir.end(b.blocks[cur].insts) {
@@ -1419,7 +1482,7 @@ fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning) -> LoopGuard {
                 ir.Const(result: r, ..)
                     | ir.Binary(result: r, fail: None, ..)
                     | ir.Compare(result: r, ..) => {
-                    guard_def[ir.value_name(r)] = true
+                    list.push(mut guard_def, ir.value_name(r))
                 }
                 _ => {}
             }
@@ -1433,32 +1496,28 @@ fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning) -> LoopGuard {
     if list.is_empty(guard_blks) {
         return none
     }
-    let mut escapes: List[u64] = ir.empty_list()
-    let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
-    for t in 0u64 .. list.len(b.blocks) {
-        if q.inside[t] || !f.reach[t] {
-            continue
-        }
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            ir.clear(mut uses)
-            ir.clear(mut defs)
-            ir.operands(b, b.insts[i], mut uses, mut defs)
-            for u in uses {
-                if u < list.len(guard_def) && guard_def[u] {
-                    guard_def[u] = false
-                    ir.push(mut escapes, u)
-                }
+    if list.is_empty(index.last) && !list.is_empty(guard_def) {
+        index_guard_uses(b, f, mut index)
+    }
+    let mut first: List[(u64, u64)] = []
+    for v in guard_def {
+        let mut site = index.last[v]
+        let mut outside = PR_NONE
+        while site != PR_NONE {
+            let (block, prev) = index.sites[site]
+            if !q.inside[block] {
+                outside = site
             }
+            site = prev
         }
-        ir.clear(mut uses)
-        ir.terminator_uses(b, t, mut uses)
-        for u in uses {
-            if u < list.len(guard_def) && guard_def[u] {
-                guard_def[u] = false
-                ir.push(mut escapes, u)
-            }
+        if outside != PR_NONE {
+            list.push(mut first, (outside, v))
         }
+    }
+    list.sort_ordered(mut first)
+    let mut escapes: List[u64] = list.with_capacity(list.len(first))
+    for (_, v) in first {
+        list.push(mut escapes, v)
     }
     LoopGuard(
         can_guard: list.is_empty(escapes),
@@ -1472,25 +1531,31 @@ fn check_loop_guard(b: ir.Body, f: PrFlow, q: Turning) -> LoopGuard {
 }
 
 // `b` with what loop guards compute passed to the blocks after their loops as parameters.
-fn close_guards(b: ir.Body, f: PrFlow, loops: List[Turning]) -> Option[ir.Body] {
+fn close_guards(
+    b: ir.Body,
+    f: PrFlow,
+    loops: List[Turning],
+    mut index: GuardUses,
+) -> Option[ir.Body] {
     let mut out: Option[ir.Body] = None
     for q in loops {
         if !natural_loop(f, q) {
             continue
         }
         let next = match view out {
-            Some(w) => close_guard(w, f, q),
-            None => close_guard(b, f, q),
+            Some(w) => close_guard(w, f, q, mut index),
+            None => close_guard(b, f, q, mut index),
         }
         if next != None {
             out = take next
+            index = GuardUses(last: [], sites: [])
         }
     }
     out
 }
 
-fn close_guard(b: ir.Body, f: PrFlow, q: Turning) -> Option[ir.Body] {
-    let guard = check_loop_guard(b, f, q)
+fn close_guard(b: ir.Body, f: PrFlow, q: Turning, mut index: GuardUses) -> Option[ir.Body] {
+    let guard = check_loop_guard(b, f, q, mut index)
     let m = list.len(guard.escapes)
     if m == 0 {
         return None
@@ -1521,24 +1586,17 @@ fn close_guard(b: ir.Body, f: PrFlow, q: Turning) -> Option[ir.Body] {
         ir.fill(mut none, n, false)
         ir.push(mut live, take none)
     }
-    let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
-    for t in f.order {
-        if q.inside[t] {
-            continue
-        }
-        ir.clear(mut uses)
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            ir.operands(b, b.insts[i], mut uses, mut defs)
-        }
-        ir.terminator_uses(b, t, mut uses)
-        for u in uses {
-            if u < list.len(at) && at[u] != PR_NONE && !live[at[u]][t] {
-                live[at[u]][t] = true
-                if bits[at[u]] == None {
-                    ir.push(mut work, (at[u], t))
+    for k in 0u64 .. m {
+        let mut site = index.last[guard.escapes[k]]
+        while site != PR_NONE {
+            let (t, prev) = index.sites[site]
+            if !q.inside[t] && !live[k][t] {
+                live[k][t] = true
+                if bits[k] == None {
+                    list.push(mut work, (k, t))
                 }
             }
+            site = prev
         }
     }
     while let Some((k, t)) = ir.pop(mut work) {
@@ -3052,7 +3110,7 @@ fn retain_fields_pass(
     f: PrFlow,
     s: Sums,
     loops: List[Turning],
-    uses: List[u64],
+    mut index: GuardUses,
 ) -> Option[ir.Body] {
     let idom = split_idoms(f, list.len(b.blocks))
     let mut id_to: List[u64] = ir.empty_list()
@@ -3080,21 +3138,11 @@ fn retain_fields_pass(
     let orig_blocks = list.len(b.blocks)
     let mut touched: List[bool] = ir.empty_list()
     ir.fill(mut touched, orig_blocks, false)
-    let mut w = ir.dup(b)
-    let mut to: List[u64] = ir.empty_list()
-    pr_grow(mut to, int.widen(w.values))
-    let mut blk_insts: List[List[ir.Inst]] = list.with_capacity(orig_blocks)
-    let mut blk_origins: List[List[ir.Origin]] = list.with_capacity(orig_blocks)
-    for t in 0u64 .. orig_blocks {
-        let mut is: List[ir.Inst] = ir.empty_list()
-        let mut os: List[ir.Origin] = ir.empty_list()
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            ir.push(mut is, b.insts[i])
-            ir.push(mut os, b.origins[i])
-        }
-        ir.push(mut blk_insts, take is)
-        ir.push(mut blk_origins, take os)
-    }
+    let mut w = ir.empty()
+    let mut to: List[u64] = []
+    let mut blk_insts: List[List[ir.Inst]] = []
+    let mut blk_origins: List[List[ir.Origin]] = []
+    let mut uses: List[u64] = []
     let mut any = false
     for q in loops {
         if !natural_loop(f, q) {
@@ -3138,7 +3186,7 @@ fn retain_fields_pass(
                 ir.push(mut known_roots, v)
             }
         }
-        let guard = check_loop_guard(b, f, q)
+        let guard = check_loop_guard(b, f, q, mut index)
         let Some(
             take fields,
         ) = collect_retain_fields(
@@ -3156,6 +3204,11 @@ fn retain_fields_pass(
             guard,
         ) else {
             continue
+        }
+        if !any {
+            w = retain_begin(b, mut to, mut blk_insts, mut blk_origins)
+            let mut defs: List[u64] = []
+            uses = word_uses(b, mut defs)
         }
         let (
             pre,
@@ -3189,21 +3242,6 @@ fn retain_fields_pass(
     if !any {
         return None
     }
-    let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts) + 32)
-    let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts) + 32)
-    for t in 0u64 .. list.len(w.blocks) {
-        let start = list.len(insts)
-        for i in 0u64 .. list.len(blk_insts[t]) {
-            ir.push(mut insts, blk_insts[t][i])
-            ir.push(mut origins, blk_origins[t][i])
-        }
-        w.blocks[t].insts = pk_range(start, list.len(insts))
-    }
-    w.insts = take insts
-    w.origins = take origins
-    pr_grow(mut to, int.widen(w.values))
-    let mut gone: List[bool] = ir.empty_list()
-    ir.fill(mut gone, list.len(w.insts), false)
-    pr_apply(mut w, to, gone)
+    retain_finish(mut w, mut to, blk_insts, blk_origins)
     Some(w)
 }

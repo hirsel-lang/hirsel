@@ -201,46 +201,29 @@ fn parse_worker_count(units: u64) -> u64 {
     }
 }
 
-fn assign_parse_owners(ends: List[u64], workers: u64) -> List[u64] {
-    let n = list.len(ends)
-    let mut load: List[u64] = ir.empty_list()
-    ir.fill(mut load, workers, 0u64)
-    let mut owner: List[u64] = ir.empty_list()
-    ir.fill(mut owner, n, workers)
-    for tier in 0u64 .. 4 {
-        let min_b = if tier == 0 {
-            65536u64
-        } else if tier == 1 {
-            16384u64
-        } else if tier == 2 {
-            4096u64
-        } else {
-            0u64
-        }
-        for u in 0u64 .. n {
-            if owner[u] < workers {
-                continue
-            }
-            let start = if u == 0 {
-                0u64
-            } else {
-                ends[u - 1]
-            }
-            let cost = (ends[u] - start) + 1
-            if cost < min_b {
-                continue
-            }
-            let mut best = 0u64
-            for w in 1u64 .. workers {
-                if load[w] < load[best] {
-                    best = w
-                }
-            }
-            owner[u] = best
-            load[best] += cost
-        }
+// Workers emit their units in source order so the caller can merge pages
+// with one cursor per worker, even when only some units need parsing.
+fn parse_schedule(ends: List[u64], misses: List[(u64, Digest)], workers: u64) -> native.Schedule {
+    let count = if list.is_empty(misses) {
+        list.len(ends)
+    } else {
+        list.len(misses)
     }
-    take owner
+    let mut costs: List[u64] = list.with_capacity(count)
+    for k in 0u64 .. count {
+        let u = if list.is_empty(misses) {
+            k
+        } else {
+            misses[k].0
+        }
+        let start = if u == 0 {
+            0u64
+        } else {
+            ends[u - 1]
+        }
+        list.push(mut costs, ends[u] - start + 1)
+    }
+    native.schedule(costs, workers, None, native.BySource)
 }
 
 fn patch_u32_le(mut buf: Bytes, pos: u64, v: u64) {
@@ -251,7 +234,7 @@ fn patch_u32_le(mut buf: Bytes, pos: u64, v: u64) {
 }
 
 // Count the units workers parsed, and each attempt that fell back to the serial path.
-// Workers take the units std discovery already lexed from their own copy of the request.
+// Workers borrow the tokens already supplied by discovery.
 // Workers keep no rows. A read that keeps them for a resident prior to replay parses serially.
 // A core read sets `keep` for its core bodies, so a one-shot core read parses them in workers.
 fn parallel_parse_units(
@@ -418,9 +401,10 @@ fn parallel_parse_units(
             if mw < 2 {
                 mw = 2
             }
+            let plan = parse_schedule(ends, misses, mw)
             let Some(
                 take mbufs,
-            ) = run_miss_parse_workers(
+            ) = parse_worker_pages(
                 text,
                 names,
                 ends,
@@ -428,7 +412,7 @@ fn parallel_parse_units(
                 staged,
                 bodies,
                 misses,
-                mw,
+                plan.queues,
                 next.prepared,
             ) else {
                 next.parse_cache.pages = take bufs
@@ -450,7 +434,7 @@ fn parallel_parse_units(
             }
             for m_i in 0u64 .. nm {
                 let (u, uk) = misses[m_i]
-                let w = m_i % mw
+                let w = plan.owner[m_i]
                 let p = base_page + w
                 let pos = cursors[w]
                 let blen = list.len(bufs[p])
@@ -508,7 +492,27 @@ fn parallel_parse_units(
     ))
 }
 
-fn run_miss_parse_workers(
+fn append_parse(
+    piece: Bytes,
+    tokens: List[source.lex.Token],
+    staged: bool,
+    body: bool,
+    mut buf: Bytes,
+) -> bool {
+    let uses = unit_uses(piece, tokens)
+    let len_pos = list.len(buf)
+    ir.put_word_le(mut buf, 0u32)
+    ir.put_word_le(mut buf, pack_uses(uses))
+    ir.put_word_le(mut buf, uses.named)
+    let start = list.len(buf)
+    if !source.syntax.parse_unit_wire(piece, tokens, staged, body, mut buf) {
+        return false
+    }
+    patch_u32_le(mut buf, len_pos, list.len(buf) - start)
+    true
+}
+
+fn parse_worker_pages(
     text: Bytes,
     names: List[String],
     ends: List[u64],
@@ -516,44 +520,43 @@ fn run_miss_parse_workers(
     staged: List[bool],
     bodies: List[bool],
     misses: List[(u64, Digest)],
-    workers: u64,
+    queues: List[List[u64]],
     prepared: List[Option[Prepared]],
 ) -> Option[List[Bytes]] {
-    let nm = list.len(misses)
     native.par_map(
-        workers,
+        list.len(queues),
         scoped fn(w: u64) -> Bytes {
             let mut buf: Bytes = list.with_capacity(262144)
-            ir.push(mut buf, 0u8)
-            let mut ok = true
-            let mut m_i = w
-            while m_i < nm {
-                let u = misses[m_i].0
+            list.push(mut buf, 0u8)
+            for k in view queues[w] {
+                let u = if list.is_empty(misses) {
+                    k
+                } else {
+                    misses[k].0
+                }
                 let start = if u == 0 {
                     0u64
                 } else {
                     ends[u - 1]
                 }
                 let piece = ir.slice_list(text, start, ends[u])
-                let Ok(tokens) = prepared_tokens(prepared, u, names[u], piece, max_bytes) else {
-                    ok = false
-                    break
+                let ok = if handed(prepared, u, names[u], piece, max_bytes) {
+                    let Some(p) = view prepared[u] else {
+                        return [1u8]
+                    }
+                    let Ok(tokens) = view p.tokens else {
+                        return [1u8]
+                    }
+                    append_parse(piece, tokens, staged[u], bodies[u], mut buf)
+                } else {
+                    let Ok(tokens) = source.lex.scan_source(piece, max_bytes) else {
+                        return [1u8]
+                    }
+                    append_parse(piece, tokens, staged[u], bodies[u], mut buf)
                 }
-                let uses = unit_uses(piece, tokens)
-                let len_pos = list.len(buf)
-                ir.put_word_le(mut buf, 0u32)
-                ir.put_word_le(mut buf, pack_uses(uses))
-                ir.put_word_le(mut buf, uses.named)
-                let body_start = list.len(buf)
-                if !source.syntax.parse_unit_wire(piece, tokens, staged[u], bodies[u], mut buf) {
-                    ok = false
-                    break
+                if !ok {
+                    return [1u8]
                 }
-                patch_u32_le(mut buf, len_pos, list.len(buf) - body_start)
-                m_i += workers
-            }
-            if !ok {
-                buf = [1u8]
             }
             take buf
         },
@@ -571,47 +574,18 @@ fn run_parse_workers(
     prepared: List[Option[Prepared]],
 ) -> Option[ParallelParsed] {
     let n = list.len(ends)
-    let owner = assign_parse_owners(ends, workers)
-    let Some(take bufs) = native.par_map(
-        workers,
-        scoped fn(w: u64) -> Bytes {
-            let mut buf: Bytes = list.with_capacity(524288)
-            ir.push(mut buf, 0u8)
-            let mut ok = true
-            for u in 0u64 .. n {
-                if owner[u] != w {
-                    continue
-                }
-                let start = if u == 0 {
-                    0u64
-                } else {
-                    ends[u - 1]
-                }
-                let piece = ir.slice_list(text, start, ends[u])
-                let Ok(tokens) = prepared_tokens(prepared, u, names[u], piece, max_bytes) else {
-                    ok = false
-                    break
-                }
-                let uses = unit_uses(piece, tokens)
-                let len_pos = list.len(buf)
-                ir.put_word_le(mut buf, 0u32)
-                ir.put_word_le(mut buf, pack_uses(uses))
-                ir.put_word_le(mut buf, uses.named)
-                let body_start = list.len(buf)
-                if !source.syntax.parse_unit_wire(piece, tokens, staged[u], bodies[u], mut buf) {
-                    ok = false
-                    break
-                }
-                patch_u32_le(mut buf, len_pos, list.len(buf) - body_start)
-            }
-            if !ok {
-                buf = [1u8]
-            }
-            take buf
-        },
-    ) else {
-        return None
-    }
+    let native.Schedule(owner: take owner, queues: take queues) = parse_schedule(ends, [], workers)
+    let bufs = parse_worker_pages(
+        text,
+        names,
+        ends,
+        max_bytes,
+        staged,
+        bodies,
+        [],
+        queues,
+        prepared,
+    )?
     let mut cursors: List[u64] = list.with_capacity(workers)
     for w in 0u64 .. workers {
         if list.is_empty(bufs[w]) || bufs[w][0] != 0u8 {
