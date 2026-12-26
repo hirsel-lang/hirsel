@@ -401,6 +401,20 @@ fn cross_session_noop_disconnect(
     Ok(())
 }
 
+fn cross_turn(
+    batches: List[CrossRowPosts],
+    capacity: u64,
+    take cursors: List[CrossRowCursors],
+    take checks: List[CrossRowCheck],
+) -> CrossTurn {
+    let mut turn = empty_cross_turn()
+    for batch in batches {
+        append_cross_run(mut turn, batch.row_id, batch.session, batch.items, capacity)
+    }
+    encode_turn_control(mut turn, take cursors, take checks)
+    take turn
+}
+
 @test
 fn w3_1_cross_batch_preserves_call_session(
     tasks: Tasks,
@@ -497,44 +511,29 @@ fn w3_1_cross_batch_preserves_call_session(
         tasks,
         time,
     ))
-    let Ok(RunRequests(Requests(items: take built1, ..))) = channel.try_receive(inbox) else {
-        return Error("missing mixed turn RunRequests")
+    let Ok(RunTurn(take built1)) = channel.try_receive(inbox) else {
+        return Error("missing mixed turn")
     }
     let Ok(CrossHeadCheckQueueWrite(take check)) = channel.try_receive(inbox) else {
         return Error("missing trailing queue check")
     }
     assert(check.row_id == 41u64 && check.check_id == 2u64 && !check.reset)
     assert(list.len(check.items) == 1u64 && check.items[0u64].send_id == 9u64)
-    assert(list.len(built1) == 4u64)
+    assert(list.len(built1.payload.calls) == 4u64 && list.len(built1.destinations) == 1u64)
+    assert(turn_caller(built1.payload, 0) == caller && turn_key(built1.payload, 0) == b"k")
     for i in 0u64 .. 4u64 {
-        let origin = match view built1[i] {
-            Requested(req) => {
-                assert(i % 2u64 == 0u64 && req.p == 0u64)
-                assert(req.stream_id == stream_id && req.stream == wire_stream(caller, stream_id))
-                assert(
-                    req.caller == caller
-                        && req.digest == digest
-                        && req.key == b"k"
-                        && req.arg == b"a",
-                )
-                assert(
-                    req.ordinal == Some(3u16)
-                        && req.activation == Some(5u64)
-                        && req.deadline == 1000u64,
-                )
-                view req.origin
-            },
-            LocalRequested(req) => {
-                assert(i % 2u64 == 1u64 && req.id == 1u64)
-                assert(req.caller == caller && req.key == b"k" && req.arg == b"a")
-                assert(
-                    req.ordinal == Some(3u16)
-                        && req.activation == Some(5u64)
-                        && req.deadline == 1000u64,
-                )
-                view req.origin
-            },
+        let call = built1.payload.calls[i].call
+        assert(call.position == i % 2u64)
+        if i % 2u64 == 0u64 {
+            assert(call.recovered == Some((stream_id, digest)))
+        } else {
+            assert(option.is_none(call.recovered))
         }
+        assert(turn_argument(built1.payload, 0, i) == b"a")
+        assert(
+            call.ordinal == Some(3u16) && call.activation == Some(5u64) && call.deadline == 1000u64,
+        )
+        let origin = turn_origin(41u64, built1.destinations[0].work, call)
         if i >= 2u64 {
             let Ordered(route) = view origin else {
                 return Error("missing queue route")
@@ -617,29 +616,34 @@ fn w3_1_cross_batch_preserves_call_session(
     if let Error(_) = channel.try_send(to, SyncWake) {
         return Error("cursor took the last slot needed by the journal wake")
     }
-    let Ok(
-        CrossHeadQueueCursorsBatch(take prefix, Some(take first)),
-    ) = channel.try_receive(inbox) else {
-        return Error("missing cursor prefix on the first nonempty row")
+    let Ok(RunTurn(take combined)) = channel.try_receive(inbox) else {
+        return Error("missing mixed-owner turn")
     }
+    let prefix = view combined.cursors
     assert(list.len(prefix) == 1u64 && prefix[0u64].row_id == 41u64)
     assert(list.len(prefix[0u64].cursors) == 1u64)
     let report = view prefix[0u64].cursors[0u64]
     assert(report.queue_id == 7u64 && report.settled == Some(0u64) && report.caller == caller)
-    let Requests(items: take built2, ..) = box.unbox(take first)
-    let Requested(req2) = view built2[0u64] else {
-        return Error("row 42 item was not Requested")
+    assert(list.len(combined.destinations) == 2u64)
+    for i in 0u64 .. 2u64 {
+        let run = cross_run_at(combined.payload, i)
+        assert(run.row_id == 42u64 + i && run.end == i + 1u64)
+        let call = combined.payload.calls[i].call
+        let origin = turn_origin(run.row_id, combined.destinations[i].work, call)
+        assert(turn_caller(combined.payload, i) == caller && turn_key(combined.payload, i) == b"k")
+        assert(call.recovered == Some((stream_id, digest)))
+        if i == 0u64 {
+            assert(
+                turn_argument(combined.payload, i, i) == b""
+                    && reply_session(r_hooked, origin) == Some(sid2),
+            )
+        } else {
+            assert(
+                turn_argument(combined.payload, i, i) == b"next"
+                    && option.is_none(reply_session(r_hooked, origin)),
+            )
+        }
     }
-    assert(req2.caller == caller && req2.key == b"k" && req2.arg == b"")
-    assert(reply_session(r_hooked, req2.origin) == Some(sid2))
-    let Ok(RunRequests(Requests(items: take built3, ..))) = channel.try_receive(inbox) else {
-        return Error("missing row 43 CrossTurnBatch RunRequests")
-    }
-    let Requested(req3) = view built3[0u64] else {
-        return Error("row 43 item was not Requested")
-    }
-    assert(req3.caller == caller && req3.key == b"k" && req3.arg == b"next")
-    assert(option.is_none(reply_session(r_hooked, req3.origin)))
     let Ok(SyncWake) = channel.try_receive(inbox) else {
         return Error("journal wake overtook the second row")
     }
@@ -657,9 +661,11 @@ fn w3_1_cross_batch_preserves_call_session(
         list.new(),
     )
     assert(cross_turn_ingress((), 0u64, take standalone, mut rows, to, serve, time))
-    let Ok(CrossHeadQueueCursorsBatch(take only, None)) = channel.try_receive(inbox) else {
+    let Ok(RunTurn(take standalone_turn)) = channel.try_receive(inbox) else {
         return Error("standalone cursor waited for a later call")
     }
+    assert(list.is_empty(standalone_turn.payload.calls))
+    let only = view standalone_turn.cursors
     assert(only[0u64].row_id == 41u64 && only[0u64].cursors[0u64].settled == Some(1u64))
 
     assert(handle_serve_to_head(
@@ -1248,22 +1254,22 @@ fn cross_turn_binding_boundaries(clock: Clock) waits {
         assert(turn.data == b"aax01aay2bby345bbybby6")
         match fault {
             0 => {
-                turn.runs[1].end = 8
+                turn.rest[3].end = 8
             },
             1 => {
-                turn.runs[1].end = 4
+                turn.rest[3].end = 4
             },
             2 => {
-                turn.runs[1].end = 6
+                turn.rest[4].end = 6
             },
             3 => {
-                turn.calls[5].binding = RepeatBinding
+                turn.calls[5].call.activation = Some(3u64)
             },
             4 => {
-                turn.calls[5].binding = NewBinding(1, 0, 0)
+                turn.rest[3].subject_end = 0u64
             },
             5 => {
-                turn.calls[5].binding = NewBinding(1, 20, 19)
+                turn.rest[3].key_end = 0u64
             },
             6 => {
                 turn.calls[5].arg_end = 20
@@ -1278,22 +1284,38 @@ fn cross_turn_binding_boundaries(clock: Clock) waits {
     }
     let valid = cross_turn(batches, 25u64, list.new(), list.new())
     assert(cross_turn_ingress((), 0, take valid, mut rows, to, serve, clock))
-    for batch in batches {
-        let Ok(
-            RunRequests(Requests(to: Some(CrossPort(row, _)), items: take built)),
-        ) = channel.try_receive(inbox) else {
-            fail("missing row")
+    let Ok(RunTurn(take held)) = channel.try_receive(inbox) else {
+        fail("missing bounded turn")
+    }
+    assert(!result.is_ok(channel.try_receive(inbox)))
+    let mut n = 0u64
+    for i in 0 .. cross_run_count(held.payload) {
+        let run = cross_run_at(held.payload, i)
+        let batch = view batches[run.row_id - 7u64]
+        let Some(CrossPort(row, _)) = view held.destinations[i].to else {
+            fail("wrong destination")
         }
-        assert(row == batch.row_id && list.len(built) == list.len(batch.items))
-        for i in 0 .. list.len(built) {
-            let LocalRequested(req) = view built[i] else {
-                fail("wrong mode")
-            }
-            let want = view batch.items[i]
-            assert(req.id == want.call.position && req.caller == want.caller)
-            assert(req.key == want.key && req.arg == want.arg && req.ordinal == want.call.ordinal)
+        assert(row == batch.row_id)
+        while n < run.end {
+            let item = view batch.items[
+                if row == 7u64 {
+                    n
+                } else {
+                    n - 5u64
+                }
+            ]
+            assert(held.payload.calls[n].call.position == item.call.position)
+            assert(
+                turn_caller(held.payload, i) == item.caller
+                    && turn_key(held.payload, i) == item.key,
+            )
+            assert(
+                turn_argument(held.payload, i, n) == item.arg && run.ordinal == item.call.ordinal,
+            )
+            n += 1u64
         }
     }
+    assert(n == 7u64)
 }
 
 @test
@@ -1491,18 +1513,17 @@ fn cross_retry_keeps_history_and_departure_order() waits {
             refusal: None,
         ))
         outbox.staged_items = 1
-        outbox.staged_data = 10
         outbox.staged_bytes = 10 + cross_head_item_overhead(item)
-        list.push(
-            mut outbox.staged_batches,
-            CrossRowPosts(row_id: 7, session: None, items: [take item]),
-        )
         if history {
+            stage_cross_posts(1u64, mut outbox, 7, None, [take item], 10)
             assert(!flush_cross_turn_batch(1u64, mut outbox, 1))
         } else {
+            stage_cross_posts((), mut outbox, 7, None, [take item], 10)
             assert(!flush_cross_turn_batch((), mut outbox, 1))
         }
-        assert(outbox.staged_items == 0 && outbox.staged_bytes == 0 && outbox.staged_data == 0)
+        assert(
+            outbox.staged_items == 0 && outbox.staged_bytes == 0 && list.is_empty(outbox.turn.data),
+        )
         queue_cross_departure(mut outbox, Left(7), 2)
         let Ok(CrossOwnerLeft(6)) = conn.try_receive(inbox) else {
             fail("lost earlier work")
@@ -1516,16 +1537,163 @@ fn cross_retry_keeps_history_and_departure_order() waits {
             assert(turn.calls[0].call.send_id == 8)
             assert(option.unwrap(turn.calls[0].call.ordered).send_id == 4)
         } else {
-            let Ok(CrossSingle(7, None, take direct)) = conn.try_receive(inbox) else {
+            let Ok(CrossTurnBatch(take direct)) = conn.try_receive(inbox) else {
                 fail("lost call")
             }
-            assert(direct.call.send_id == 4 && direct.key == b"k" && direct.arg == b"value")
-            assert(direct.caller.issuer == 201 && direct.caller.subject == b"name")
+            assert(
+                valid_cross_turn(direct)
+                    && list.is_empty(direct.rest)
+                    && list.len(direct.calls) == 1u64,
+            )
+            assert(cross_run_at(direct, 0).row_id == 7 && direct.calls[0].call.send_id == 4)
+            assert(turn_key(direct, 0) == b"k" && turn_argument(direct, 0, 0) == b"value")
+            let caller = turn_caller(direct, 0)
+            assert(caller.issuer == 201 && caller.subject == b"name")
         }
         assert(try_flush_held_to_head(mut outbox, 4))
         let Ok(CrossOwnerLeft(7)) = conn.try_receive(inbox) else {
             fail("lost departure")
         }
         assert(!result.is_ok(conn.try_receive(inbox)) && option.is_none(outbox.held_retry_at))
+    }
+}
+
+@test
+fn writer_turn_keeps_each_owner_and_rechecks_after_renewal(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (
+        serve,
+        _answers,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(2u64, bytes 4096u64))
+    let mut rows: Map[u64, RootRowLease] = map.new()
+    let codec: std.codec.Codec[Result[u64, u32]] = std.codec.of()
+    let key = w3c_key(
+        code.identity(code.describe(w3c_put)),
+        std.codec.of_u32(),
+        codec,
+        Some(Recovered),
+    )
+    let caller = group_caller(rig)
+    for i in 0u64 .. 2u64 {
+        let stream = w3c_stream(rig, int.narrow(i))
+        let queue = ordered_law_claim(mut rig, stream, 1u64)
+        let (_, take identity, _) = root_row_lease(mut rows, 11u64 + i)
+        latest.publish(identity, arc.new(OwnerNumber(number: store.queue_owner_claim(queue))))
+        map.insert(mut rig.head.ports.cross_queues, 71u64 + i, (11u64 + i, arc.new(take queue)))
+    }
+    let before = store.main_commit_version(rig.head.db)
+    let mut batch = empty_cross_turn()
+    for i in 0u64 .. 4u64 {
+        let seat = if i == 0u64 || i == 3u64 {
+            0u64
+        } else {
+            1u64
+        }
+        let stream = w3c_stream(rig, int.narrow(seat))
+        let arg = w3c_arg(10u32 + int.narrow(i))
+        let digest = store.request_digest(key, arg)
+        let item = CrossHeadItem(
+            call: CrossCall(
+                send_id: i,
+                dispatch_ns: host.mono_ns(clock),
+                position: if i == 3u64 {
+                    2u64
+                } else {
+                    0u64
+                },
+                recovered: Some((stream, digest)),
+                deadline: int.U64_MAX,
+                ordinal: Some(65535u16),
+                activation: Some(
+                    if i < 2u64 {
+                        17u64
+                    } else {
+                        18u64
+                    },
+                ),
+                ordered: Some(CrossOrderedMeta(
+                    queue_id: 71u64 + seat,
+                    send_id: i,
+                    reply_max: int.narrow(DEFAULT_REPLY_MAX),
+                    refusal: None,
+                )),
+            ),
+            caller: clone(caller),
+            key: clone(key),
+            arg: take arg,
+        )
+        append_cross_run(mut batch, 11u64 + seat, None, [take item], 0u64)
+    }
+    let read = bound bytes 0u64 {
+        let arg = turn_argument(batch, 3u64, 3u64)
+        (list.word_le(arg, 0u64) : u32)
+    }
+    assert(result.unwrap(take read) == 13u32)
+    assert(cross_turn_ingress((), 0, take batch, mut rows, to, serve, clock))
+    let Ok(RunTurn(take first)) = channel.try_receive(inbox) else {
+        return Error("missing writer turn")
+    }
+    let mut state = head_loop(17u64)
+    rig.head.r.activation = Some(17u64)
+    state.project_left = 1u64
+    let mut next: Option[HeadInput] = None
+    result.unwrap(consume_writer_turn(mut rig.head, mut state, take first, None, false, mut next))
+    assert(store.main_commit_version(rig.head.db) == before + 1u64)
+    let Some(RunTurn(take rest)) = replace(mut next, None) else {
+        return Error("lost turn on upkeep boundary")
+    }
+    assert(rest.next == 1u64 && deque.len(state.waiting) == 0u64)
+    assert(state.bindings.activation == Some(17u64))
+    rig.head.r.activation = Some(18u64)
+    state.serving = 18u64
+    state.project_left = 10u64
+    result.unwrap(consume_writer_turn(mut rig.head, mut state, take rest, None, false, mut next))
+    assert(option.is_none(next) && deque.len(state.waiting) == 0u64)
+    assert(state.bindings.activation == Some(18u64))
+    assert(store.main_commit_version(rig.head.db) == before + 2u64)
+    let readback = result.unwrap(store.reader(rig.head.db))
+    assert(
+        result.unwrap(store.get(readback, store.snapshot(rig.head.db), rig.head.h.data, 0u64))
+            == Some(12u32),
+    )
+    assert(list.len(rig.head.waiting) == 1u64 && rig.head.waiting[0].parked)
+    let retained = view rig.head.waiting[0].req
+    assert(retained.caller == caller && retained.key == key && retained.arg == w3c_arg(13u32))
+    assert(retained.p == 2u64 && retained.digest == store.request_digest(key, retained.arg))
+    assert(retained.stream_id == w3c_stream(rig, 0u32) && retained.activation == Some(18u64))
+    assert(list.capacity(retained.arg) == list.len(retained.arg))
+    w3c_close(take rig)
+    Ok(())
+}
+
+@test
+fn writer_inbox_preserves_wakes_and_departures() waits {
+    for count in [1u64, 7u64, 8u64, 9u64, 33u64] {
+        let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(count + 2u64)
+        for i in 0 .. count {
+            result.unwrap(channel.try_send(to, CrossHeadOwnerLeft(5u64 + i)))
+        }
+        result.unwrap(channel.try_send(to, SyncWake))
+        result.unwrap(channel.try_send(to, InboxEnded))
+        let mut state = head_loop(0u64)
+        let mut first: Option[HeadInput] = Some(OwnerLeft(4u64))
+        for i in 0 .. count + 3u64 {
+            let (waiting, take received) = next_head_turn(inbox, mut first, mut state)
+            assert(!waiting)
+            match take received {
+                Some(OwnerLeft(4u64)) => assert(i == 0u64),
+                Some(CrossHeadOwnerLeft(row)) => assert(i <= count && row == i + 4u64),
+                Some(SyncWake) => assert(i == count + 1u64),
+                Some(InboxEnded) => assert(i == count + 2u64),
+                _ => fail("writer inbox reordered a control"),
+            }
+            assert(channel.depth(inbox) + list.len(state.buffered) == count + 2u64 - i)
+        }
     }
 }

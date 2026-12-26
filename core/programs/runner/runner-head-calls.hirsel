@@ -929,19 +929,112 @@ fn joins_worker(busy: Map[Bytes, Worker], incoming: HeadIn) -> bool {
     w.p == q.p && w.digest == q.digest
 }
 
-fn bind_cross_queue(ports: HeadPorts, mut origin: Origin) {
-    if let Ordered(mut route) = origin {
-        if let Some(meta) = route.cross {
-            match map.get(ports.cross_queues, meta.queue_id) {
-                Some((rid, owner)) if rid == meta.row_id => {
-                    route.owner = clone(owner)
-                },
-                _ => {
-                    route.decision = RetireSend
-                },
-            }
+scoped type LocalTurnCall {
+    dispatch_ns: u64,
+    id: u64,
+    request: prof.Word,
+    clock: Clock,
+    deadline: u64,
+    origin: Origin,
+    caller: View[Caller],
+    arg: View[Bytes],
+    activation: Option[u64],
+}
+
+scoped type OrderedTurn {
+    authority: Option[Arc[store.QueueOwner]],
+    flight: FlightStages,
+    caller: View[Caller],
+    stream: View[Bytes],
+    stream_id: StreamId,
+    p: u64,
+    key: View[Bytes],
+    ordinal: Option[u16],
+    arg: View[Bytes],
+    digest: store.RequestDigest,
+    deadline: u64,
+    origin: Origin,
+    live: View[Latest[HeadLife]],
+    identity: View[Latest[OwnerNumber]],
+    activation: Option[u64],
+}
+
+fn retain_turn_request(take q: OrderedTurn) -> Request {
+    let OrderedTurn(
+        authority: take authority,
+        flight,
+        caller,
+        stream,
+        stream_id,
+        p,
+        key,
+        ordinal,
+        arg,
+        digest,
+        deadline,
+        origin: take origin,
+        live,
+        identity,
+        activation,
+    ) = take q
+    Request(
+        flight,
+        caller: clone(caller),
+        stream: clone(stream),
+        stream_id,
+        p,
+        key: clone(key),
+        ordinal,
+        arg: clone(arg),
+        digest,
+        deadline,
+        claim: None,
+        origin: retained_origin(take origin, take authority),
+        live: latest.handle(live),
+        identity: latest.handle(identity),
+        seed: None,
+        activation,
+    )
+}
+
+fn cross_queue(
+    ports: HeadPorts,
+    meta: CrossQueueDeliveryMeta,
+) -> Option[View[Arc[store.QueueOwner]]] in ports {
+    let Some((id, owner)) = map.get(ports.cross_queues, meta.queue_id) else {
+        return None
+    }
+    if id == meta.row_id {
+        Some(owner)
+    } else {
+        None
+    }
+}
+
+fn turn_authority(ports: HeadPorts, origin: Origin) -> Option[Arc[store.QueueOwner]] {
+    let Ordered(route) = view origin else {
+        return None
+    }
+    let meta = route.cross?
+    Some(arc.share(cross_queue(ports, meta)?))
+}
+
+fn queue_owner_view(owner: store.QueueOwner) -> View[store.QueueOwner] in owner noalloc {
+    view owner
+}
+
+fn keep_queue_owner(owner: store.QueueOwner) -> store.QueueOwner {
+    clone(owner)
+}
+
+fn retained_origin(take original: Origin, take authority: Option[Arc[store.QueueOwner]]) -> Origin {
+    let mut origin = take original
+    if let Some(held) = view authority {
+        if let Ordered(mut route) = origin {
+            route.owner = keep_queue_owner(held)
         }
     }
+    take origin
 }
 
 fn head_arrival[G: send, H: shareable + inert + send](
@@ -972,7 +1065,6 @@ fn head_arrival[G: send, H: shareable + inert + send](
                 }
             } else {
                 let mut req = take q
-                bind_cross_queue(hd.ports, mut req.origin)
                 let owner = owner_number(mut hd, req.identity, mut req.seed)
                 if !latest.read(req.live).active {
                     if prof.enabled() {
@@ -994,7 +1086,6 @@ fn head_arrival[G: send, H: shareable + inert + send](
         },
         LocalRequested(take q) => {
             let mut req = take q
-            bind_cross_queue(hd.ports, mut req.origin)
             execute_local(mut hd, take req, to, closed || hold)?
         },
     }
@@ -1023,30 +1114,53 @@ fn refuse_parked[G: send, H: shareable + inert + send](
 }
 
 fn ordered_route_current(db: store.Db, q: Request) -> Result[bool, store.Error] {
-    ordered_route_current_owner(db, q, latest.read(q.identity).number, None)
+    if option.is_some(q.claim) {
+        return Ok(!is_queue_origin(q.origin))
+    }
+    ordered_route_current_owner(
+        db,
+        q.origin,
+        None,
+        q.stream,
+        q.caller,
+        q.stream_id,
+        q.p,
+        q.digest,
+        latest.read(q.identity).number,
+        None,
+    )
 }
 
 fn ordered_route_current_owner(
     db: store.Db,
-    q: Request,
+    origin: Origin,
+    authority: Option[Arc[store.QueueOwner]],
+    stream_key: Bytes,
+    caller: Caller,
+    stream_id: StreamId,
+    p: u64,
+    digest: store.RequestDigest,
     owner: u64,
     checked: Option[(store.QueueOwner, Bytes)],
 ) -> Result[bool, store.Error] {
-    let Ordered(route) = view q.origin else {
+    let Ordered(route) = view origin else {
         return Ok(true)
     }
+    let current: View[store.QueueOwner] = match view authority {
+        Some(held) => queue_owner_view(held),
+        None => view route.owner,
+    }
     Ok(
-        option.is_none(q.claim)
-            && !route.local
-            && route.position == q.p
-            && route.digest == Some(q.digest)
-            && store.stream_record_matches(q.stream, q.caller, q.stream_id)
+        !route.local
+            && route.position == p
+            && route.digest == Some(digest)
+            && store.stream_record_matches(stream_key, caller, stream_id)
             && match view checked {
-                Some((bound, stream)) if bound == route.owner && stream == q.stream => {
+                Some((bound, stream)) if bound == current && stream == stream_key => {
                     store.healthy(db)?
                     store.queue_owner_claim(bound) == owner
                 },
-                _ => store.queue_matches(db, route.owner, q.stream, owner)?,
+                _ => store.queue_matches(db, current, stream_key, owner)?,
             },
     )
 }
@@ -1269,10 +1383,20 @@ fn conflicting_parked_queue[G: send, H: shareable + inert + send](
     hd: Head[G, H],
     q: Request,
 ) -> bool {
+    conflicting_queue_position(hd, q.stream, q.p, q.origin, q.digest)
+}
+
+fn conflicting_queue_position[G: send, H: shareable + inert + send](
+    hd: Head[G, H],
+    stream: Bytes,
+    p: u64,
+    origin: Origin,
+    digest: store.RequestDigest,
+) -> bool {
     for parked in hd.parked {
         let held = view parked.req
-        if held.stream == q.stream && held.p == q.p && same_worker_route(held.origin, q.origin) {
-            return held.digest != q.digest
+        if held.stream == stream && held.p == p && same_worker_route(held.origin, origin) {
+            return held.digest != digest
         }
     }
     false
@@ -1347,29 +1471,37 @@ fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut queued_batch: List[QueueDelivery],
     mut checked: Option[(store.QueueOwner, Bytes)],
-    take q: Request,
+    take q: OrderedTurn,
     take raw: Bytes,
     ticket: store.Ticket,
     version: u64,
 ) -> Result[(), store.Error] {
     if queue_call_awaited(hd.waiting, q.stream, q.p, q.digest) {
         flush_queued_batch(mut hd, mut queued_batch)
-        return stage_queue_worker(mut hd, take q, EncodedOutcome(take raw), ticket, version)
+        return stage_queue_worker(
+            mut hd,
+            retain_turn_request(take q),
+            EncodedOutcome(take raw),
+            ticket,
+            version,
+        )
     }
-    let Request(
+    let OrderedTurn(
+        authority: take authority,
         flight: flight,
-        stream: take stream,
+        stream,
         p: p,
         deadline: deadline,
-        origin: Ordered(take first),
+        origin: take origin,
         ..,
-    ) = take q else {
+    ) = take q
+    let Ordered(take first) = retained_origin(take origin, take authority) else {
         fail("runner: expected queue worker")
     }
     // A turn holds the writer. Reuse only the binding, until the batch
     // ends. Store still checks the live owner and window on every call.
-    if option.is_none(checked) && store.turn_batch_active(hd.db) {
-        checked = Some((clone(first.owner), take stream))
+    if option.is_none(first.cross) && option.is_none(checked) && store.turn_batch_active(hd.db) {
+        checked = Some((clone(first.owner), clone(stream)))
     }
     store.record_wait_call(hd.db, version, ticket, flight.dispatched)
     flight_complete(mut hd.ports.recorder, flight, deadline, true, false)
@@ -1383,25 +1515,35 @@ fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
 fn execute_local_in_turn[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut queued_batch: List[QueueDelivery],
-    take q: LocalRequest,
+    take q: LocalTurnCall,
     owner: u64,
     entry: TurnEntry,
     mut turn_now: Option[u64],
 ) -> Result[(), store.Error] waits {
     let mut request = take q
     let preflight = if let Ordered(mut route) = request.origin {
-        replace(mut route.refusal, None)
+        if option.is_some(route.cross) && entry.reply_max > int.widen(route.reply_max) {
+            Some(Overloaded)
+        } else {
+            replace(mut route.refusal, None)
+        }
     } else {
         None
     }
     let ordinal = entry.ordinal
     let recovery = entry.recovery
     let ordered_ok = match view request.origin {
-        Ordered(
-            route,
-        ) => route.local
+        Ordered(route) => route.local
             && route.position == request.id
-            && store.queue_session_matches(hd.db, route.owner, request.caller, owner)?
+            && match route.cross {
+                Some(meta) => match cross_queue(hd.ports, meta) {
+                    Some(
+                        queue,
+                    ) => store.queue_session_matches(hd.db, queue, request.caller, owner)?,
+                    None => false,
+                },
+                None => store.queue_session_matches(hd.db, route.owner, request.caller, owner)?,
+            }
             && (
                 option.is_some(preflight)
                     || recovery == Some(Unrecovered)
@@ -1420,14 +1562,14 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
     if prof.enabled() {
         arrival = request.request
     }
-    let LocalRequest(
+    let LocalTurnCall(
         dispatch_ns,
         id: id,
         clock: clock,
         deadline: deadline,
         origin: take origin,
-        caller: take caller,
-        arg: take arg,
+        caller,
+        arg,
         ..,
     ) = take request
     let mut stage = flight_dispatched(Some(dispatch_ns))
@@ -1613,28 +1755,56 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
 fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut queued_batch: List[QueueDelivery],
-    take incoming: Request,
+    take incoming: OrderedTurn,
     owner: u64,
     has_sink: bool,
     mut checked: Option[(store.QueueOwner, Bytes)],
     mut turn_now: Option[u64],
-    mut cached_entry: Option[TurnEntry],
+    entry: TurnEntry,
 ) -> Result[(), store.Error] waits {
-    if !ordered_route_current_owner(hd.db, incoming, owner, checked)? {
+    if !ordered_route_current_owner(
+        hd.db,
+        incoming.origin,
+        incoming.authority,
+        incoming.stream,
+        incoming.caller,
+        incoming.stream_id,
+        incoming.p,
+        incoming.digest,
+        owner,
+        checked,
+    )? {
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
-        return retire_wrong_queue(mut hd, take incoming)
+        return retire_wrong_queue(mut hd, retain_turn_request(take incoming))
     }
+    let mut incoming = take incoming
     if list.len(hd.parked) != 0u64 {
-        if conflicting_parked_queue(hd, incoming) {
+        if let Some(held) = view incoming.authority {
+            if let Ordered(mut route) = incoming.origin {
+                route.owner = keep_queue_owner(held)
+            }
+        }
+        incoming.authority = None
+        if conflicting_queue_position(
+            hd,
+            incoming.stream,
+            incoming.p,
+            incoming.origin,
+            incoming.digest,
+        ) {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
-            return commitless(mut hd, take incoming, Refused(RequestMismatch))
+            return commitless(mut hd, retain_turn_request(take incoming), Refused(RequestMismatch))
         }
         if parked_stream(hd, incoming.stream) {
             list.push(
                 mut hd.waiting,
-                Waiting(req: take incoming, parked: false, held_by_pause: false),
+                Waiting(
+                    req: retain_turn_request(take incoming),
+                    parked: false,
+                    held_by_pause: false,
+                ),
             )
             return Ok(())
         }
@@ -1643,15 +1813,17 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         let _ = rerun_parked(mut hd, None)?
     }
     if map.len(hd.busy) != 0u64 && map.contains(hd.busy, incoming.stream) {
-        list.push(mut hd.waiting, Waiting(req: take incoming, parked: false, held_by_pause: false))
+        list.push(
+            mut hd.waiting,
+            Waiting(req: retain_turn_request(take incoming), parked: false, held_by_pause: false),
+        )
         return Ok(())
     }
     if !activation_serves(hd.r, incoming.activation) {
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
-        return commitless(mut hd, take incoming, Refused(NotAllowed))
+        return commitless(mut hd, retain_turn_request(take incoming), Refused(NotAllowed))
     }
-    let entry = turn_entry(hd.r, incoming.key, incoming.ordinal, mut cached_entry)
     let ordinal = entry.ordinal
     let maximum = entry.reply_max - DONE_POSITION_BYTES
     let mut q = take incoming
@@ -1662,7 +1834,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     if !has_preflight && option.is_some(ordinal) && entry.recovery != Some(Recovered) {
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
-        return retire_wrong_queue(mut hd, take q)
+        return retire_wrong_queue(mut hd, retain_turn_request(take q))
     }
     let bound: u64 = match view q.origin {
         Ordered(route) => int.widen(route.reply_max),
@@ -1671,12 +1843,12 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     if maximum + DONE_POSITION_BYTES > bound {
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
-        return commitless(mut hd, take q, Refused(Overloaded))
+        return commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))
     }
     if has_preflight {
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
-        return begin_ordered(mut hd, take q, ordinal, maximum)
+        return begin_ordered(mut hd, retain_turn_request(take q), ordinal, maximum)
     }
     let now = match turn_now {
         Some(t) => t,
@@ -1692,7 +1864,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         flush_queued_batch(mut hd, mut queued_batch)
         store.flush_turn_batch(mut hd.db)?
         turn_now = None
-        return commitless(mut hd, take q, Refused(Deadline))
+        return commitless(mut hd, retain_turn_request(take q), Refused(Deadline))
     }
     let mut span: Option[CallSpan] = None
     let mut facts = CallFacts(entry: 0xFFFFFFFFu32, arg_bytes: 0u64, deadline: 0u64)
@@ -1700,11 +1872,18 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         let Some(Checked(Transact(n, s, _, go))) = ordinal_entry(hd.r, ordinal) else {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
-            return begin_ordered(mut hd, take q, ordinal, maximum)
+            return begin_ordered(mut hd, retain_turn_request(take q), ordinal, maximum)
         }
         flight_worker(hd.ports.recorder, mut q.flight)
         if has_sink {
-            facts = call_facts(ordinal, q)
+            facts = CallFacts(
+                entry: match ordinal {
+                    Some(i) if i < 0xFFFFFFFF => int.narrow(i),
+                    _ => 0xFFFFFFFFu32
+                },
+                arg_bytes: list.len(q.arg),
+                deadline: q.deadline,
+            )
         }
         let trace = if has_sink {
             match hd.tel.t {
@@ -1721,26 +1900,28 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         let plan = store.Plan(n_e: n, s_e: s, reply_max: maximum, trace)
         let handles = view hd.h
         let sent_by = reply_session(hd.r, q.origin)
-        match view q.origin {
-            Ordered(
-                route,
-            ) => store.serve_ordered_in_turn(
-                mut hd.db,
-                route.owner,
-                q.p,
-                q.digest,
-                q.key,
-                maximum,
-                plan,
-                scoped fn(
-                    mut draft: store.BodyDraft,
-                    writes: store.WriteIndexes,
-                ) -> Result[Bytes, Bytes] {
-                    (go.serve)(mut draft, writes, handles, q.caller, sent_by, q.arg)
-                },
-            ),
-            _ => fail("runner: ordered admission without a queue"),
+        let Ordered(route) = view q.origin else {
+            fail("runner: ordered admission without a queue")
         }
+        let current: View[store.QueueOwner] = match view q.authority {
+            Some(held) => queue_owner_view(held),
+            None => view route.owner,
+        }
+        store.serve_ordered_in_turn(
+            mut hd.db,
+            current,
+            q.p,
+            q.digest,
+            q.key,
+            maximum,
+            plan,
+            scoped fn(
+                mut draft: store.BodyDraft,
+                writes: store.WriteIndexes,
+            ) -> Result[Bytes, Bytes] {
+                (go.serve)(mut draft, writes, handles, q.caller, sent_by, q.arg)
+            },
+        )
     }
     match take served {
         Ok(TurnCommitted(store.Receipt(ticket, reply: take raw), version)) => {
@@ -1775,7 +1956,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
             let (tag, number) = stop_tag(stop)
-            reply_only(mut hd, take q, take pending_run, failed_stop(stop)?)?
+            reply_only(mut hd, retain_turn_request(take q), take pending_run, failed_stop(stop)?)?
             if has_sink {
                 end_call(hd.tel.t, take span, facts, tag, number, 0)
             }
@@ -1783,7 +1964,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         Ok(TurnNoRoom(_)) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
-            commitless(mut hd, take q, Refused(Overloaded))?
+            commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
             if has_sink {
                 end_call(hd.tel.t, take span, facts, Refused, 2, 0)
             }
@@ -1797,7 +1978,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             list.push(
                 mut hd.parked,
                 ParkedCall(
-                    req: take q,
+                    req: retain_turn_request(take q),
                     served: take parked_call,
                     span: hold_option_span(take span),
                     facts,
@@ -1808,16 +1989,16 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
             if list.len(exact) + DONE_POSITION_BYTES > bound {
-                commitless(mut hd, take q, Refused(Overloaded))?
+                commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
             } else {
                 if prof.enabled() {
                     runner_mark_retry_reconcile(
-                        call_prof_id(q),
+                        stream_request_id(q.stream_id.n, q.p),
                         stream_request_id(q.stream_id.n, q.p),
                         list.len(exact),
                     )
                 }
-                let answer = duplicate_queue_answer(hd.db, take q, take exact)?
+                let answer = duplicate_queue_answer(hd.db, retain_turn_request(take q), take exact)?
                 publish_selected_answer(mut hd, take answer)?
             }
         },
@@ -1827,7 +2008,8 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             if let Ordered(mut target) = q.origin {
                 target.decision = SettledThrough(cursor)
             }
-            let Request(origin: Ordered(take recipient), ..) = take q else {
+            let OrderedTurn(origin: take remaining, authority: take binding, ..) = take q
+            let Ordered(take recipient) = retained_origin(take remaining, take binding) else {
                 fail("runner: missing queue recipient")
             }
             publish_selected_answer(mut hd, ordered_queue_bytes(take recipient, list.new(), None))?
@@ -1835,25 +2017,28 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         Ok(TurnLost) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
-            commitless(mut hd, take q, Refused(NotAllowed))?
+            commitless(mut hd, retain_turn_request(take q), Refused(NotAllowed))?
         },
         Ok(TurnMismatch) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
-            commitless(mut hd, take q, Refused(RequestMismatch))?
+            commitless(mut hd, retain_turn_request(take q), Refused(RequestMismatch))?
         },
         Ok(TurnBusy) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
-            commitless(mut hd, take q, Refused(Overloaded))?
+            commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
         },
         Ok(TurnGap(_)) | Ok(TurnJoined) => {
-            list.push(mut hd.waiting, Waiting(req: take q, parked: true, held_by_pause: false))
+            list.push(
+                mut hd.waiting,
+                Waiting(req: retain_turn_request(take q), parked: true, held_by_pause: false),
+            )
         },
         Error(Before(Full(_), _)) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
-            commitless(mut hd, take q, Refused(Overloaded))?
+            commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
             if has_sink {
                 end_call(hd.tel.t, take span, facts, Refused, 2, 0)
             }

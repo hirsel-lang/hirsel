@@ -35,7 +35,7 @@ pub type HeadInput: send =
     | CheckQueueWrite(Box[QueueWriteRequest])
     | ClaimOrderedQueue(Box[QueueClaim])
     | QueueCursor(List[QueueCursorRequest])
-    | CrossHeadQueueCursorsBatch(List[CrossHeadCursorBatch], Option[Box[Requests]])
+    | RunTurn(Box[WriterTurn])
     | CrossHeadClaimQueue(Box[CrossHeadClaimRequest])
     | CrossHeadCheckQueueWrite(Box[CrossHeadCheckRequest])
     | CrossHeadOwnerLeft(u64)
@@ -135,6 +135,8 @@ type HeadLoop {
     mailbox_reported: Option[u64],
     mailbox_next_ns: u64,
     waiting: Deque[HeadBatch],
+    buffered: List[HeadInput],
+    bindings: TurnBindings,
     turn: HeadTurn,
     clocked: bool,
     // Journal frame boundaries of the last two submissions. A gate or a
@@ -211,6 +213,8 @@ fn head_loop(serving: u64) -> HeadLoop {
         mailbox_reported: None,
         mailbox_next_ns: 0u64,
         waiting: deque.new(),
+        buffered: list.with_capacity(8u64),
+        bindings: TurnBindings(activation: None, slots: list.new()),
         turn: PreferInbox,
         clocked: false,
         previous: 0u64,
@@ -337,12 +341,15 @@ fn next_head_turn(
     } else {
         match replace(mut input, None) {
             Some(take next) => Some(take next),
-            None => match head_next(inbox, false) {
-                Some(take next) => Some(take next),
-                None => {
-                    turn = deque.len(state.waiting) != 0u64
-                    None
-                },
+            None => {
+                if list.is_empty(state.buffered) {
+                    let n = channel.try_receive_many(inbox, mut state.buffered)
+                    if n > 1u64 {
+                        list.reverse(mut state.buffered)
+                    }
+                }
+                turn = list.is_empty(state.buffered) && deque.len(state.waiting) != 0u64
+                list.pop(mut state.buffered)
             },
         }
     }
@@ -431,7 +438,7 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
         let (turn, take next) = next_head_turn(inbox, mut input, mut state)
         if head.r.event_width != 0u64 && held_events(head.held) != 0u64 {
             match next {
-                Some(RunRequests(_)) | Some(HistoryCommand(_)) => (),
+                Some(RunRequests(_)) | Some(RunTurn(_)) | Some(HistoryCommand(_)) => (),
                 Some(OwnerLeft(_)) => (),
                 Some(HoldReaderCapture(_)) => (),
                 Some(SyncWake) => (),
@@ -464,6 +471,17 @@ fn head_until_wait[G: send, H: shareable + inert + send, A: send](
         }
         if let Some(take event) = take next {
             let stop = match take event {
+                RunTurn(take turn) => {
+                    consume_writer_turn(
+                        mut head,
+                        mut state,
+                        take turn,
+                        mailbox_to,
+                        timeline,
+                        mut input,
+                    )?
+                    None
+                },
                 StageGeneration => {
                     if let Some(from) = generations {
                         if let Some(control) = drain {
@@ -804,13 +822,6 @@ fn head_session_event[G: send, H: shareable + inert + send](
         CrossHeadClaimQueue(take claim) => {
             let closed = admission_closed(state, QueueAdmission)
             claim_cross_ordered_queue(mut head, box.unbox(take claim), closed)?
-            Ok(None)
-        },
-        CrossHeadQueueCursorsBatch(take batches, take first) => {
-            accept_cross_queue_cursors_batch(mut head, take batches)?
-            if let Some(take requests) = take first {
-                enqueue_requests(mut state, box.unbox(take requests), mailbox_to)
-            }
             Ok(None)
         },
         CrossHeadCheckQueueWrite(take req) => {
@@ -1441,7 +1452,7 @@ fn absorb_ready(inbox: Receiver[HeadInput], input: Option[HeadInput], mut state:
     } else {
         0u64
     }
-    let unread = channel.depth(inbox) + held
+    let unread = channel.depth(inbox) + list.len(state.buffered) + held
     if unread == 0u64 && deque.len(state.waiting) == 0u64 {
         return false
     }
@@ -1619,6 +1630,42 @@ type TurnEntry {
     writer: bool,
 }
 
+// The ordinal addresses the registration's key, argument codec and installed handler
+// together. Keep only the derived fields here. No callback outlives its Registry.
+type TurnBindings {
+    activation: Option[u64],
+    slots: List[Option[TurnEntry]],
+}
+
+fn writer_binding[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    key: Bytes,
+    hint: Option[u16],
+    mut table: TurnBindings,
+) -> TurnEntry {
+    let count = order.min(list.len(r.t.rows), CROSS_OUTBOX_MAX_ITEMS)
+    if table.activation != r.activation || list.len(table.slots) != count {
+        let mut slots: List[Option[TurnEntry]] = list.with_capacity(count)
+        for _ in 0 .. count {
+            list.push(mut slots, None)
+        }
+        table = TurnBindings(activation: r.activation, slots: take slots)
+    }
+    let ordinal = resolved_ordinal(r, key, hint)
+    if let Some(i) = ordinal {
+        let bucket = i % count
+        if let Some(slot) = table.slots[bucket] {
+            if slot.ordinal == ordinal {
+                return slot
+            }
+        }
+        let entry = registered_turn_entry(r, ordinal)
+        table.slots[bucket] = Some(entry)
+        return entry
+    }
+    registered_turn_entry(r, None)
+}
+
 fn turn_entry[G: send, H: shareable + inert + send](
     r: Registry[G, H],
     key: Bytes,
@@ -1632,7 +1679,15 @@ fn turn_entry[G: send, H: shareable + inert + send](
             }
         }
     }
-    let ordinal = resolved_ordinal(r, key, hint)
+    let entry = registered_turn_entry(r, resolved_ordinal(r, key, hint))
+    cached = Some(entry)
+    entry
+}
+
+fn registered_turn_entry[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    ordinal: Option[u64],
+) -> TurnEntry {
     let Some(i) = ordinal else {
         return TurnEntry(ordinal: None, recovery: None, reply_max: REFUSAL_ROW_BYTES, writer: false)
     }
@@ -1640,18 +1695,19 @@ fn turn_entry[G: send, H: shareable + inert + send](
         Writer(at) => at < list.len(r.writers),
         CheckedSlot(_) => false,
     }
-    let entry = TurnEntry(
+    TurnEntry(
         ordinal,
         recovery: ordinal_recovery(r, ordinal),
         reply_max: r.t.rows[i].reply_max,
         writer,
     )
-    cached = Some(entry)
-    entry
 }
 
 fn begin_head_run(mut db: store.Db, item: HeadIn) -> prof.Word noalloc {
-    let id = head_in_id(item)
+    begin_head_run_id(mut db, head_in_id(item))
+}
+
+fn begin_head_run_id(mut db: store.Db, id: u64) -> prof.Word noalloc {
     prof.mark(
         prof.STAGE_HEAD_QUEUE,
         prof.EDGE_END,
@@ -1685,6 +1741,409 @@ fn end_head_run(request: prof.Word, ran: Result[bool, store.Error]) noalloc {
         prof.REASON_ABANDONED
     }
     prof.mark(prof.STAGE_HEAD_RUN, prof.EDGE_END, prof.ENTITY_REQUEST, id, 1u64, 0u64, reason)
+}
+
+fn turn_origin(row_id: u64, batch_work: Option[SessionWork], call: CrossCall) -> Origin {
+    let CrossCall(position, recovered, ordered, ..) = call
+    match ordered {
+        Some(
+            CrossOrderedMeta(queue_id, send_id, reply_max, refusal),
+        ) => Ordered(QueueRecipient(
+            request: prof.word(NO_REQUEST),
+            wake: None,
+            waker: NO_WAKER,
+            refusal,
+            owner: store.queue_owner_placeholder(),
+            local: option.is_none(recovered),
+            decision: AwaitQueueDecision,
+            session: match view batch_work {
+                Some(work) => Some(copy_session_work(work)),
+                None => None,
+            },
+            digest: match recovered {
+                Some((_, digest)) => Some(digest),
+                None => None,
+            },
+            position,
+            reply_max,
+            head: None,
+            writer: None,
+            to: None,
+            cross: Some(CrossQueueDeliveryMeta(
+                row_id,
+                send_id,
+                queue_id,
+                position,
+                pre_status: None,
+                pre_fence_epoch: 0u64,
+            )),
+            watch: None,
+        )),
+        None => match view batch_work {
+            Some(work) => Hooked(box.new((None, copy_session_work(work)))),
+            None => Wire(None),
+        },
+    }
+}
+
+fn turn_first(turn: CrossTurn, i: u64) -> u64 noalloc {
+    if i == 0u64 {
+        0u64
+    } else {
+        cross_run_at(turn, i - 1u64).end
+    }
+}
+
+fn turn_caller(turn: CrossTurn, i: u64) -> Caller {
+    let run = cross_run_at(turn, i)
+    let first = turn_first(turn, i)
+    let start = if first == 0u64 {
+        0u64
+    } else {
+        turn.calls[first - 1u64].arg_end
+    }
+    store.Caller(issuer: run.issuer, subject: clone(list.slice(turn.data, start, run.subject_end)))
+}
+
+fn turn_key(turn: CrossTurn, i: u64) -> View[Bytes] in turn {
+    let run = cross_run_at(turn, i)
+    list.slice(turn.data, run.subject_end, run.key_end)
+}
+
+fn turn_argument(turn: CrossTurn, i: u64, index: u64) -> View[Bytes] in turn {
+    let start = if index == turn_first(turn, i) {
+        cross_run_at(turn, i).key_end
+    } else {
+        turn.calls[index - 1u64].arg_end
+    }
+    list.slice(turn.data, start, turn.calls[index].arg_end)
+}
+
+fn retain_turn_item(
+    mut dest: TurnDestination,
+    caller: Caller,
+    key: Bytes,
+    arg: Bytes,
+    call: CrossCall,
+    take origin: Origin,
+    arrival: prof.Word,
+    clock: Clock,
+) -> HeadIn {
+    let live = latest.handle(dest.live)
+    let identity = latest.handle(dest.identity)
+    let seed = replace(mut dest.seed, None)
+    if let Some((stream_id, digest)) = call.recovered {
+        return Requested(Request(
+            flight: flight_dispatched(Some(call.dispatch_ns)),
+            caller: clone(caller),
+            stream: wire_stream(caller, stream_id),
+            stream_id,
+            p: call.position,
+            key: clone(key),
+            ordinal: call.ordinal,
+            arg: clone(arg),
+            digest,
+            deadline: call.deadline,
+            live: take live,
+            identity: take identity,
+            seed: take seed,
+            origin: take origin,
+            claim: None,
+            activation: call.activation,
+        ))
+    }
+    LocalRequested(LocalRequest(
+        dispatch_ns: call.dispatch_ns,
+        id: call.position,
+        request: arrival,
+        clock,
+        deadline: call.deadline,
+        origin: take origin,
+        caller: clone(caller),
+        key: clone(key),
+        ordinal: call.ordinal,
+        arg: clone(arg),
+        lease: take live,
+        identity: take identity,
+        seed: take seed,
+        activation: call.activation,
+    ))
+}
+
+fn turn_profile_start(
+    call: CrossCall,
+    mut arrived: prof.Word,
+    mut origin: Origin,
+    mut db: store.Db,
+) -> prof.Word noalloc {
+    let id = match call.recovered {
+        Some((stream, _)) => stream_request_id(stream.n, call.position),
+        None if call.send_id >= 0xC000000000000000u64 => call.send_id,
+        None => {
+            let next = prof.value(arrived) + 1u64
+            arrived = prof.word(next)
+            next | (1u64 << 63)
+        },
+    }
+    if let Ordered(mut route) = origin {
+        route.request = prof.word(id)
+    }
+    prof.mark(
+        prof.STAGE_REQUEST,
+        prof.EDGE_BEGIN,
+        prof.ENTITY_REQUEST,
+        id,
+        1u64,
+        0u64,
+        prof.REASON_NONE,
+    )
+    prof.mark(
+        prof.STAGE_HEAD_QUEUE,
+        prof.EDGE_BEGIN,
+        prof.ENTITY_REQUEST,
+        id,
+        1u64,
+        0u64,
+        prof.REASON_NONE,
+    )
+    begin_head_run_id(mut db, id)
+}
+
+fn consume_turn_call[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    mut state: HeadLoop,
+    mut queued: List[QueueDelivery],
+    mut cached: TurnOwner,
+    mut dest: TurnDestination,
+    call: CrossCall,
+    caller: Caller,
+    key: Bytes,
+    arg: Bytes,
+    entry: TurnEntry,
+    take accepted: Origin,
+    arrival: prof.Word,
+    clock: Clock,
+    timeline: bool,
+    mut last_stream: Option[(StreamId, Bytes)],
+) -> Result[bool, store.Error] waits {
+    let mut origin = take accepted
+    let hold = writes_delayed(state)
+    let delayed = state.closed || hold || (hd.r.event_width != 0u64 && held_events(hd.held) != 0u64)
+    let owned = delayed
+        || timeline
+        || match call.recovered {
+            Some(_) => option.is_none(call.ordered),
+            None => entry.writer,
+        }
+    if owned {
+        let binding = turn_authority(hd.ports, origin)
+        origin = retained_origin(take origin, take binding)
+        let item = retain_turn_item(mut dest, caller, key, arg, call, take origin, arrival, clock)
+        let start = if timeline {
+            history_start(mut hd, mut dest.to, item)
+        } else {
+            None
+        }
+        let mut current = Some(entry)
+        let sink = option.is_some(hd.tel.t)
+        let result = run_cached_turn_item(
+            mut hd,
+            mut queued,
+            take item,
+            dest.to,
+            state.closed,
+            hold,
+            sink,
+            mut cached,
+            mut current,
+        )
+        if let Some(saved) = start {
+            history_decide(mut hd, saved)
+        }
+        return take result
+    }
+    if option.is_some(call.recovered) {
+        see_anonymous(mut hd.anonymous, caller, dest.live)
+        if !list.is_empty(hd.waiting) {
+            refresh_waiting(mut hd.waiting, true)
+        }
+    }
+    if !latest.read(dest.live).active {
+        if prof.enabled() {
+            request_dropped(prof.value(arrival))
+        }
+        return Ok(true)
+    }
+    let owner = owner_number(mut hd, dest.identity, mut dest.seed)
+    if !latest.read(dest.live).active {
+        if prof.enabled() {
+            request_dropped(prof.value(arrival))
+        }
+        return Ok(true)
+    }
+    if cached.number != owner {
+        note_port(mut hd.ports, owner, dest.to, dest.live)
+        cached.number = owner
+    }
+    stamp_waker(mut origin, owner)
+    if let Some((stream_id, digest)) = call.recovered {
+        let reuse = match view last_stream {
+            Some((prior, _)) => prior == stream_id,
+            None => false,
+        }
+        if !reuse {
+            last_stream = Some((stream_id, wire_stream(caller, stream_id)))
+        }
+        let Some((_, stream)) = view last_stream else {
+            fail("runner: missing bound stream")
+        }
+        let sink = option.is_some(hd.tel.t)
+        let input = OrderedTurn(
+            authority: turn_authority(hd.ports, origin),
+            flight: flight_dispatched(Some(call.dispatch_ns)),
+            caller: view caller,
+            stream: view stream,
+            stream_id,
+            p: call.position,
+            key: view key,
+            ordinal: call.ordinal,
+            arg: view arg,
+            digest,
+            deadline: call.deadline,
+            origin: take origin,
+            live: view dest.live,
+            identity: view dest.identity,
+            activation: call.activation,
+        )
+        begin_ordered_in_turn(
+            mut hd,
+            mut queued,
+            take input,
+            owner,
+            sink,
+            mut cached.queue,
+            mut cached.now_ns,
+            entry,
+        )?
+    } else {
+        let input = LocalTurnCall(
+            dispatch_ns: call.dispatch_ns,
+            id: call.position,
+            request: arrival,
+            clock,
+            deadline: call.deadline,
+            origin: take origin,
+            caller: view caller,
+            arg: view arg,
+            activation: call.activation,
+        )
+        execute_local_in_turn(mut hd, mut queued, take input, owner, entry, mut cached.now_ns)?
+    }
+    Ok(true)
+}
+
+fn turn_batchable(call: CrossCall) -> bool noalloc {
+    option.is_none(call.recovered) || option.is_some(call.ordered)
+}
+
+fn consume_turn_runs[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    mut state: HeadLoop,
+    mut turn: WriterTurn,
+    mut queued: List[QueueDelivery],
+    timeline: bool,
+) -> Result[(), store.Error] waits {
+    let mut cached = TurnOwner(number: 0u64, queue: None, now_ns: None)
+    let until = turn.next
+        + order.min(list.len(turn.payload.calls) - turn.next, order.max(1u64, state.project_left))
+    while turn.next < until && !hd.cut {
+        let i = turn.run
+        let run = cross_run_at(turn.payload, i)
+        let caller = turn_caller(turn.payload, i)
+        let key = turn_key(turn.payload, i)
+        let entry = writer_binding(hd.r, key, run.ordinal, mut state.bindings)
+        let mut last_stream: Option[(StreamId, Bytes)] = None
+        while turn.next < run.end && turn.next < until && !hd.cut {
+            let at = turn.next
+            let call = turn.payload.calls[at].call
+            let arg = turn_argument(turn.payload, i, at)
+            if !store.turn_batch_active(hd.db) {
+                cached.queue = None
+                if at + 1u64 < until
+                    && turn_batchable(call)
+                    && turn_batchable(turn.payload.calls[at + 1u64].call)
+                    && !admission_closed(state, QueueAdmission) {
+                    let _ = store.begin_turn_batch(mut hd.db)?
+                }
+            }
+            cached.now_ns = None
+            let mut origin = turn_origin(run.row_id, turn.destinations[i].work, call)
+            let mut arrival = prof.word(NO_REQUEST)
+            if prof.enabled() {
+                arrival = turn_profile_start(call, mut state.arrived, mut origin, mut hd.db)
+            }
+            let ran = consume_turn_call(
+                mut hd,
+                mut state,
+                mut queued,
+                mut cached,
+                mut turn.destinations[i],
+                call,
+                caller,
+                key,
+                arg,
+                entry,
+                take origin,
+                arrival,
+                turn.clock,
+                timeline,
+                mut last_stream,
+            )
+            if prof.enabled() {
+                end_head_run(arrival, ran)
+            }
+            let _ = ran?
+            turn.next += 1u64
+            state.project_left = int.saturating_sub(state.project_left, 1u64)
+        }
+        if turn.next == run.end {
+            turn.run += 1u64
+        }
+    }
+    Ok(())
+}
+
+fn consume_writer_turn[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    mut state: HeadLoop,
+    take incoming: Box[WriterTurn],
+    mailbox: Option[(Clock, Sender[HostOut])],
+    timeline: bool,
+    mut input: Option[HeadInput],
+) -> Result[(), store.Error] waits {
+    let mut turn = take incoming
+    if turn.next == 0u64 {
+        accept_cross_queue_cursors_batch(mut hd, replace(mut turn.cursors, list.new()))?
+        count_turn_demand(mut state, turn.payload, mailbox)
+    }
+    let count = list.len(turn.payload.calls) - turn.next
+    if count == 0u64 {
+        return Ok(())
+    }
+    let mut queued = resume_queued_batch(mut hd.group, count, state.project_left)
+    let ran = consume_turn_runs(mut hd, mut state, mut turn, mut queued, timeline)
+    flush_queued_batch(mut hd, mut queued)
+    let flush = store.flush_turn_batch(mut hd.db)
+    ran?
+    flush?
+    if turn.next != list.len(turn.payload.calls) && !hd.cut {
+        input = Some(RunTurn(take turn))
+    }
+    state
+        .held_write = state.held_write
+        || (option.is_some(state.pause) && !list.is_empty(hd.waiting))
+    state.upkeep_due = true
+    Ok(())
 }
 
 fn run_requests_turn_item[G: send, H: shareable + inert + send](
@@ -1739,7 +2198,6 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
                     }
                     return Ok(true)
                 }
-                bind_cross_queue(head.ports, mut req.origin)
                 let owner = if option.is_none(req.seed) && cached_owner.number != 0u64 {
                     let cur = latest.read(req.identity).number
                     if cur == cached_owner.number {
@@ -1756,10 +2214,32 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
                     num
                 }
                 stamp_waker(mut req.origin, owner)
+                let LocalRequest(
+                    dispatch_ns,
+                    id,
+                    request,
+                    clock,
+                    deadline,
+                    origin: take origin,
+                    caller: take caller,
+                    arg: take arg,
+                    activation,
+                    ..,
+                ) = take req
                 execute_local_in_turn(
                     mut head,
                     mut queued_batch,
-                    take req,
+                    LocalTurnCall(
+                        dispatch_ns,
+                        id,
+                        request,
+                        clock,
+                        deadline,
+                        origin: take origin,
+                        caller: view caller,
+                        arg: view arg,
+                        activation,
+                    ),
                     owner,
                     entry,
                     mut cached_owner.now_ns,
@@ -1786,7 +2266,6 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
         fail("runner: expected ordered request")
     }
     let mut req = take raw
-    bind_cross_queue(head.ports, mut req.origin)
     see_anonymous(mut head.anonymous, req.caller, req.live)
     if list.len(head.waiting) != 0u64 {
         refresh_waiting(mut head.waiting, true)
@@ -1825,15 +2304,49 @@ fn run_cached_turn_item[G: send, H: shareable + inert + send](
         num
     }
     stamp_waker(mut req.origin, owner)
+    let Request(
+        flight,
+        caller: take caller,
+        stream: take stream,
+        stream_id,
+        p,
+        key: take key,
+        ordinal,
+        arg: take arg,
+        digest,
+        deadline,
+        origin: take origin,
+        live: take live,
+        identity: take identity,
+        activation,
+        ..,
+    ) = take req
+    let selected = turn_entry(head.r, key, ordinal, mut cached_entry)
     begin_ordered_in_turn(
         mut head,
         mut queued_batch,
-        take req,
+        OrderedTurn(
+            authority: None,
+            flight,
+            caller: view caller,
+            stream: view stream,
+            stream_id,
+            p,
+            key: view key,
+            ordinal,
+            arg: view arg,
+            digest,
+            deadline,
+            origin: take origin,
+            live: view live,
+            identity: view identity,
+            activation,
+        ),
         owner,
         has_sink,
         mut cached_owner.queue,
         mut cached_owner.now_ns,
-        mut cached_entry,
+        selected,
     )?
     if !store.turn_batch_active(head.db) {
         cached_owner.now_ns = None
@@ -2057,7 +2570,7 @@ fn report_mailbox_depth(
     let Some((clock, to)) = view mailbox_to else {
         return
     }
-    let depth = channel.depth(inbox)
+    let depth = channel.depth(inbox) + list.len(state.buffered)
     if prof.enabled() {
         prof.count(prof.COUNTER_MAILBOX_DEPTH, prof.ENTITY_ACTIVATION, state.serving, depth)
     }
