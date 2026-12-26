@@ -24,31 +24,35 @@ fn ordered_changes_coalesce_until_a_read_or_lifecycle_boundary() -> Result[(), (
     let mut r = protocol.reader()
     let frame = protocol.frame_bytes(protocol.json_notify("textDocument/didChange", last))
     assert(queue_params(mut st, first))
-    r.buf = protocol.frame_bytes(protocol.json_notify("textDocument/didChange", other))
-    list.append(mut r.buf, frame)
-    assert(server.change_next(r))
+    protocol.feed(
+        mut r,
+        protocol.frame_bytes(protocol.json_notify("textDocument/didChange", other)),
+    )
+    protocol.feed(mut r, frame)
+    assert(protocol.change_next(r))
     assert(queue_params(mut st, other))
-    r.pos = list.len(r.buf) - list.len(frame)
-    assert(server.change_next(r))
+    let _ = result.unwrap(protocol.next_frame(mut r, false))
+    assert(protocol.change_next(r))
     assert(queue_params(mut st, last))
     assert(!queue_params(mut st, first))
     assert(st.dirty == ["/a.hirsel", "/b.hirsel"])
     assert(st.docs[0].version == 3 && st.docs[0].text == b"a\ndone")
     assert(st.docs[0].lines[1].start == 2 && st.docs[0].lines[1].end == 6)
     assert(st.docs[1].version == 2 && st.docs[1].text == b"second")
-    r.pos = 0
     for boundary in [
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":{}}",
         protocol.json_notify("textDocument/didClose", "{}"),
         protocol.json_notify("textDocument/didSave", "{}"),
         protocol.json_notify("hirsel/testBarrier", "{}"),
     ] {
-        r.buf = protocol.frame_bytes(boundary)
-        list.append(mut r.buf, frame)
-        assert(!server.change_next(r))
+        r = protocol.reader()
+        protocol.feed(mut r, protocol.frame_bytes(boundary))
+        protocol.feed(mut r, frame)
+        assert(!protocol.change_next(r))
     }
-    r.buf = clone(list.slice(frame, 0, list.len(frame) - 1))
-    assert(!server.change_next(r))
+    r = protocol.reader()
+    protocol.feed(mut r, list.slice(frame, 0, list.len(frame) - 1))
+    assert(!protocol.change_next(r))
     Ok(())
 }
 
@@ -94,7 +98,7 @@ fn cancelled_check_keeps_the_previous_error_until_complete() -> Result[(), Strin
     )
     let mut r = protocol.reader()
     let frame = protocol.frame_bytes(protocol.json_notify("textDocument/didChange", "{}"))
-    r.buf = clone(frame)
+    protocol.feed(mut r, frame)
     assert(
         server.check_candidate(
             mut candidate,
@@ -111,14 +115,16 @@ fn cancelled_check_keeps_the_previous_error_until_complete() -> Result[(), Strin
         mut r,
         true,
         scoped fn(mut stream: protocol.StreamReader) waits {
-            if list.len(stream.buf) == 3 {
-                stream.buf = clone(frame)
+            let n = list.len(protocol.unread(stream))
+            let end = if n == 3 {
+                list.len(frame)
             } else {
-                list.push(mut stream.buf, 0u8)
+                n + 1
             }
+            protocol.feed(mut stream, list.slice(frame, n, end))
         },
     )
-    assert(complete == Interrupted && r.buf == frame)
+    assert(complete == Interrupted && protocol.unread(r) == frame)
     assert(workspace.last_work_stats(candidate) == (0, 0))
     let still_live = workspace.diagnostics(live)
     assert(still_live.revision == before.revision)
@@ -142,17 +148,285 @@ fn cancelled_check_keeps_the_previous_error_until_complete() -> Result[(), Strin
 fn cancellation_applies_only_to_the_outstanding_request_id() -> Result[(), ()] {
     let mut r = protocol.reader()
     let cancel = protocol.frame_bytes(protocol.json_notify("$/cancelRequest", "{\"id\":7}"))
-    r.buf = clone(cancel)
-    assert(server.cancel_pending(r, "7"))
-    assert(!server.cancel_pending(r, "\"7\""))
-    r
-        .buf = protocol.frame_bytes(
-        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{}}",
+    protocol.feed(mut r, cancel)
+    assert(protocol.cancel_pending(r, "7"))
+    assert(!protocol.cancel_pending(r, "\"7\""))
+    r = protocol.reader()
+    protocol.feed(
+        mut r,
+        protocol.frame_bytes(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{}}",
+        ),
     )
-    list.append(mut r.buf, cancel)
-    assert(!server.cancel_pending(r, "7"))
-    r.pos = list.len(r.buf) - list.len(cancel)
-    assert(server.cancel_pending(r, "7"))
+    protocol.feed(mut r, cancel)
+    assert(!protocol.cancel_pending(r, "7"))
+    let _ = result.unwrap(protocol.next_frame(mut r, false))
+    assert(protocol.cancel_pending(r, "7"))
+    Ok(())
+}
+
+type Effect = Ask(String) | Cancel(String) | Edit | Barrier | Ignore
+
+type Packet {
+    body: String,
+    effect: Effect
+}
+
+fn request_packet(id: String, method: String) -> Packet {
+    Packet(
+        body: "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"\(method)\",\"params\":{\"textDocument\":{\"uri\":\"file:///demo.hirsel\"},\"position\":{\"line\":0,\"character\":0}}}",
+        effect: Ask(clone(id)),
+    )
+}
+
+fn cancellation(id: String) -> Packet {
+    Packet(
+        body: protocol.json_notify("$/cancelRequest", "{\"id\":\(id)}"),
+        effect: Cancel(clone(id)),
+    )
+}
+
+fn reference_cancel(packets: List[Packet], id: String) -> bool {
+    for packet in packets {
+        match packet.effect {
+            Ask(key) => {
+                if key == id {
+                    return false
+                }
+            },
+            Cancel(key) => {
+                if key == id {
+                    return true
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn check_window(r: protocol.StreamReader, packets: List[Packet], active: String) {
+    let mut edit = false
+    let mut defer = false
+    for i in 0u64 .. list.len(packets) {
+        match packets[i].effect {
+            Edit => {
+                edit = i == 0
+                defer = true
+                break
+            },
+            Barrier => {
+                defer = true
+                break
+            },
+            _ => (),
+        }
+    }
+    assert(protocol.ready(r) == !list.is_empty(packets))
+    assert(protocol.change_next(r) == edit)
+    assert(protocol.defer_publication(r) == defer)
+    for id in [clone(active), "7", "\"7\"", "\"🚲\"", "null", "-3"] {
+        let expected = reference_cancel(packets, id)
+        for _ in 0u64 .. 3 {
+            assert(protocol.cancel_pending(r, id) == expected)
+        }
+    }
+}
+
+fn drain_window(mut r: protocol.StreamReader, packets: List[Packet]) {
+    for i in 0u64 .. list.len(packets) {
+        let Ok(Some(span)) = protocol.next_frame(mut r, false) else {
+            fail("missing frame")
+        }
+        assert(protocol.body(r, span) == string.as_bytes(packets[i].body))
+        let active = match packets[i].effect {
+            Ask(id) => clone(id),
+            _ => "7",
+        }
+        check_window(r, list.slice(packets, i + 1, list.len(packets)), active)
+    }
+    assert(protocol.next_frame(mut r, false) == Ok(None))
+}
+
+@test
+fn buffered_hover_bursts_match_sequential_scheduling() -> Result[(), ()] {
+    for n in [1u64, 8u64, 64u64, 256u64] {
+        let mut packets: List[Packet] = list.new()
+        let mut wire: Bytes = list.new()
+        for i in 0u64 .. n {
+            let packet = request_packet("\(i + 1)", "textDocument/hover")
+            list.append(mut wire, protocol.frame_bytes(packet.body))
+            list.push(mut packets, take packet)
+        }
+        if n == 256 {
+            assert(list.len(wire) == 43668)
+        }
+        let mut r = protocol.reader()
+        protocol.feed(mut r, wire)
+        check_window(r, packets, "0")
+        drain_window(mut r, packets)
+        assert(list.is_empty(protocol.unread(r)))
+    }
+    Ok(())
+}
+
+@test
+fn every_byte_split_preserves_merge_polls_reuse_and_publication_order() -> Result[(), ()] {
+    let packets: List[
+        Packet,
+    ] = [
+        cancellation("7"),
+        request_packet("7", "hirsel/merge"),
+        cancellation("\"7\""),
+        Packet(body: "{", effect: Ignore),
+        Packet(body: "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null}", effect: Ignore),
+        Packet(body: "{\"jsonrpc\":\"1.0\",\"id\":7,\"method\":\"x\"}", effect: Ignore),
+        Packet(body: protocol.json_notify("hirsel/testBarrier", "{}"), effect: Barrier),
+        request_packet("7", "textDocument/hover"),
+        cancellation("7"),
+        Packet(body: protocol.json_notify("textDocument/didChange", "{}"), effect: Edit),
+        request_packet("\"7\"", "hirsel/merge"),
+        cancellation("\"7\""),
+        request_packet("\"🚲\"", "hirsel/merge"),
+        Packet(
+            body: protocol.json_notify("$/cancelRequest", "{\"id\":\"\\ud83d\\udeb2\"}"),
+            effect: Cancel("\"🚲\""),
+        ),
+        Packet(body: "{\"jsonrpc\":\"2.0\",\"id\":-3,\"method\":42}", effect: Ask("-3")),
+        cancellation("-3"),
+        Packet(body: "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":1}", effect: Ignore),
+        Packet(body: "{\"jsonrpc\":\"1.0\",\"id\":null,\"method\":\"x\"}", effect: Ignore),
+        cancellation("null"),
+    ]
+    let mut wire: Bytes = list.new()
+    let mut ends: List[u64] = list.new()
+    for packet in packets {
+        list.append(mut wire, protocol.frame_bytes(packet.body))
+        list.push(mut ends, list.len(wire))
+    }
+    let mut r = protocol.reader()
+    let mut seen = 0u64
+    for i in 0u64 .. list.len(wire) {
+        protocol.feed(mut r, list.slice(wire, i, i + 1))
+        if i + 1 == ends[seen] {
+            seen += 1
+        }
+        check_window(r, list.slice(packets, 0, seen), "7")
+    }
+    drain_window(mut r, packets)
+    for cut in 0u64 .. list.len(wire) {
+        let mut split = protocol.reader()
+        protocol.feed(mut split, list.slice(wire, 0, cut))
+        let mut end = 0u64
+        while end < list.len(ends) && ends[end] <= cut {
+            end += 1
+        }
+        drain_window(mut split, list.slice(packets, 0, end))
+        protocol.feed(mut split, list.slice(wire, cut, list.len(wire)))
+        let tail = list.slice(packets, end, list.len(packets))
+        check_window(split, tail, "7")
+        drain_window(mut split, tail)
+    }
+    Ok(())
+}
+
+@test
+fn framing_failures_stop_lookahead_but_bad_json_is_consumed() -> Result[(), ()] {
+    let cancel = protocol.frame_bytes(cancellation("7").body)
+    let invalid = b"Content-Length: 1\r\n\r\n\xff"
+    let mut r = protocol.reader()
+    protocol.feed(mut r, invalid)
+    protocol.feed(mut r, cancel)
+    assert(protocol.cancel_pending(r, "7"))
+    let Ok(Some(span)) = protocol.next_frame(mut r, false) else {
+        fail("bad UTF-8 is still a frame")
+    }
+    assert(protocol.body(r, span) == b"\xff")
+    for (
+        bad,
+        why,
+    ) in [
+        (b"bad\r\n\r\n", "invalid LSP header"),
+        (b"Content-Length: 1\n\r\n", "invalid LSP header"),
+        (b"Content-Length: -1\r\n\r\n", "invalid or oversized LSP Content-Length"),
+        (b"Content-Length: 1\r\nContent-Length: 0\r\n\r\n", "duplicate LSP Content-Length"),
+        (b"X: 1\r\n\r\n", "missing LSP Content-Length"),
+    ] {
+        r = protocol.reader()
+        protocol.feed(mut r, protocol.frame_bytes("null"))
+        protocol.feed(mut r, bad)
+        protocol.feed(mut r, cancel)
+        assert(protocol.ready(r) && !protocol.cancel_pending(r, "7"))
+        let _ = result.unwrap(protocol.next_frame(mut r, false))
+        assert(!protocol.ready(r) && !protocol.cancel_pending(r, "7"))
+        assert(protocol.next_frame(mut r, true) == Error(clone(why)))
+    }
+    let mut exact: Bytes = b"X:"
+    let suffix = b"\r\nContent-Length: 0\r\n\r\n"
+    while list.len(exact) + list.len(suffix) < protocol.MAX_HEADER {
+        list.push(mut exact, b'a')
+    }
+    r = protocol.reader()
+    protocol.feed(mut r, exact)
+    protocol.feed(mut r, suffix)
+    assert(protocol.next_frame(mut r, true) == Ok(Some((protocol.MAX_HEADER, protocol.MAX_HEADER))))
+    r = protocol.reader()
+    list.push(mut exact, b'a')
+    protocol.feed(mut r, exact)
+    protocol.feed(mut r, suffix)
+    protocol.feed(mut r, cancel)
+    assert(!protocol.cancel_pending(r, "7"))
+    assert(protocol.next_frame(mut r, false) == Error("incomplete or oversized LSP header"))
+    for (
+        partial,
+        why,
+    ) in [
+        (b"Content-Length: 1\r\n\r", "incomplete or oversized LSP header"),
+        (b"Content-Length: 4\r\n\r\nabc", "truncated LSP body"),
+    ] {
+        r = protocol.reader()
+        protocol.feed(mut r, partial)
+        assert(protocol.next_frame(mut r, false) == Ok(None))
+        assert(protocol.next_frame(mut r, true) == Error(clone(why)))
+    }
+    Ok(())
+}
+
+@test
+fn compacted_windows_release_consumed_ids_and_keep_partial_frames() -> Result[(), ()] {
+    let mut padding = string.new()
+    for _ in 0u64 .. 1024 {
+        string.push(mut padding, "                                                                ")
+    }
+    let large = protocol.frame_bytes(padding)
+    let checked = bound bytes 1048576 {
+        let mut r = protocol.reader()
+        for round in 0u64 .. 64 {
+            protocol.feed(mut r, large)
+            for i in 0u64 .. 64 {
+                let id = "\(round * 64 + i)"
+                protocol.feed(mut r, protocol.frame_bytes(request_packet(id, "hirsel/merge").body))
+            }
+            let cancel = protocol.frame_bytes(cancellation("7").body)
+            let cut = if round % 2 == 0 {
+                5u64
+            } else {
+                list.len(cancel) - 1
+            }
+            protocol.feed(mut r, list.slice(cancel, 0, cut))
+            let _ = result.unwrap(protocol.next_frame(mut r, false))
+            assert(!protocol.cancel_pending(r, "7"))
+            protocol.feed(mut r, list.slice(cancel, cut, list.len(cancel)))
+            assert(protocol.cancel_pending(r, "7") == (round != 0))
+            for _ in 0u64 .. 64 {
+                let _ = result.unwrap(protocol.next_frame(mut r, false))
+            }
+            assert(protocol.unread(r) == cancel && protocol.cancel_pending(r, "7"))
+            let _ = result.unwrap(protocol.next_frame(mut r, false))
+            assert(!protocol.cancel_pending(r, "7") && list.is_empty(protocol.unread(r)))
+        }
+    }
+    assert(result.is_ok(checked))
     Ok(())
 }
 

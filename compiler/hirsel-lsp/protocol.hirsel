@@ -4,74 +4,90 @@ pub const MAX_BODY: u64 = 67108864
 
 const CHUNK: u64 = 65536
 
-pub type StreamReader {
+type Header {
+    scanned: u64,
+    length: Option[Result[u64, String]]
+}
+
+type Event: plain = Request | Cancellation
+
+type Signal = Other | Change | Barrier | ForId(String, Event)
+
+type Frame {
+    header: u64,
+    body: u64,
+    signal: Signal
+}
+
+pub opaque type StreamReader {
     buf: Bytes,
     pos: u64,
-    eof: bool
+    chunk: Bytes,
+    indexed: u64,
+    header: Header,
+    frames: Deque[Frame],
+    events: Map[String, Deque[Event]],
+    deferred: u64
 }
 
 pub fn reader() -> StreamReader {
-    StreamReader(buf: list.new(), pos: 0, eof: false)
+    StreamReader(
+        buf: list.new(),
+        pos: 0,
+        chunk: list.with_capacity(CHUNK),
+        indexed: 0,
+        header: Header(scanned: 0, length: None),
+        frames: deque.new(),
+        events: map.new(),
+        deferred: 0,
+    )
+}
+
+pub fn unread(r: StreamReader) -> View[Bytes] in r {
+    list.slice(r.buf, r.pos, list.len(r.buf))
 }
 
 fn compact(mut r: StreamReader) {
-    if r.pos == 0 {
+    let tail = list.len(r.buf) - r.pos
+    if r.pos == 0 || (tail != 0 && (r.pos < CHUNK || r.pos < tail)) {
         return
     }
-    let len = list.len(r.buf)
-    if r.pos >= len {
-        list.clear(mut r.buf)
-        r.pos = 0
-        return
-    }
-    let tail = len - r.pos
-    for i in 0u64 .. tail {
-        r.buf[i] = r.buf[r.pos + i]
-    }
+    list.copy_within(mut r.buf, r.pos, 0, tail)
     list.truncate(mut r.buf, tail)
     r.pos = 0
 }
 
-fn fill(input: Stdin, mut r: StreamReader) -> Result[bool, String] waits {
-    compact(mut r)
-    let mut chunk: Bytes = list.with_capacity(CHUNK)
-    let n = stdin.read(input, mut chunk, Never) ?=> |_| "stdin read failed"
-    if n == 0 {
-        r.eof = true
-        return Ok(false)
-    }
-    list.append(mut r.buf, list.slice(chunk, 0, n))
-    Ok(true)
+fn received(mut r: StreamReader, n: u64) {
+    list.append(mut r.buf, list.slice(r.chunk, 0, n))
+    list.clear(mut r.chunk)
 }
 
 /// Bound read-ahead while leaving room for a complete maximum-sized frame.
 pub fn poll(input: Stdin, mut r: StreamReader) -> Result[(), String] waits {
-    if r.pos >= CHUNK || r.pos == list.len(r.buf) {
-        compact(mut r)
-    }
-    loop {
-        if list.len(r.buf) - r.pos >= MAX_HEADER + MAX_BODY {
-            return Ok(())
-        }
-        let mut chunk: Bytes = list.with_capacity(CHUNK)
-        let got = stdin.try_read(input, mut chunk) ?=> |_| "stdin read failed"
+    compact(mut r)
+    index_frames(mut r)
+    while list.len(unread(r)) < MAX_HEADER + MAX_BODY {
+        let got = stdin.try_read(input, mut r.chunk) ?=> |_| "stdin read failed"
         match got {
-            None | Some(0) => return Ok(()),
-            Some(n) => list.append(mut r.buf, list.slice(chunk, 0, n)),
+            None | Some(0) => break,
+            Some(n) => {
+                received(mut r, n)
+                index_frames(mut r)
+            },
         }
     }
+    Ok(())
 }
 
 /// Whether the client sent nothing more until `until`. What it sent stays in `r`.
 pub fn quiet(input: Stdin, mut r: StreamReader, until: Until) -> Result[bool, String] waits {
-    if r.pos != list.len(r.buf) {
+    if !list.is_empty(unread(r)) {
         return Ok(false)
     }
     compact(mut r)
-    let mut chunk: Bytes = list.with_capacity(CHUNK)
-    match stdin.read(input, mut chunk, until) {
+    match stdin.read(input, mut r.chunk, until) {
         Ok(n) => {
-            list.append(mut r.buf, list.slice(chunk, 0, n))
+            received(mut r, n)
             Ok(false)
         },
         Error(TimedOut) => Ok(true),
@@ -138,11 +154,17 @@ fn parse_length(line: Bytes, start: u64, end: u64) -> Option[u64] noalloc {
     Some(value)
 }
 
-pub fn parse_headers(lines: List[Bytes]) -> Result[u64, String] {
+pub fn parse_headers(lines: Bytes) -> Result[u64, String] {
     let mut found: Option[u64] = None
-    for line in lines {
+    let mut start = 0u64
+    for end in 0u64 .. list.len(lines) {
+        if lines[end] != b'\n' {
+            continue
+        }
+        let line = list.slice(lines, start, end + 1)
+        start = end + 1
         let len = list.len(line)
-        if len < 2 || line[len - 2] != b'\r' || line[len - 1] != b'\n' {
+        if len < 2 || line[len - 2] != b'\r' {
             return Error("invalid LSP header")
         }
         let body_end = len - 2
@@ -166,85 +188,214 @@ pub fn parse_headers(lines: List[Bytes]) -> Result[u64, String] {
             found = Some(n)
         }
     }
+    if start != list.len(lines) {
+        return Error("invalid LSP header")
+    }
     match found {
         Some(n) => Ok(n),
         None => Error("missing LSP Content-Length"),
     }
 }
 
-fn read_header_line(
-    input: Stdin,
-    mut r: StreamReader,
-    mut remaining: u64,
-) -> Result[Option[Bytes], String] waits {
-    let mut out: Bytes = list.new()
-    loop {
-        let len = list.len(r.buf)
-        while r.pos < len {
-            if remaining == 0 {
-                return Error("incomplete or oversized LSP header")
-            }
-            let b = r.buf[r.pos]
-            r.pos += 1
-            remaining -= 1
-            list.push(mut out, b)
-            if b == b'\n' {
-                return Ok(Some(take out))
+// All lengths are relative to the first unindexed frame, even across compaction.
+fn complete(buf: Bytes, mut h: Header) -> Option[(u64, u64)] {
+    if option.is_none(h.length) {
+        while h.scanned < list.len(buf) && h.scanned < MAX_HEADER {
+            h.scanned += 1
+            let i = h.scanned
+            if i >= 2
+                && buf[i - 1] == b'\n'
+                && buf[i - 2] == b'\r'
+                && (i == 2 || buf[i - 3] == b'\n') {
+                h.length = Some(parse_headers(list.slice(buf, 0, i - 2)))
+                break
             }
         }
-        if !fill(input, mut r)? {
-            if list.is_empty(out) {
-                return Ok(None)
+    }
+    let Some(Ok(n)) = h.length else {
+        return None
+    }
+    if list.len(buf) - h.scanned < n {
+        return None
+    }
+    let size = (h.scanned, n)
+    h = Header(scanned: 0, length: None)
+    Some(size)
+}
+
+fn signal(body: Bytes) -> Signal {
+    let Some(raw) = string.view_utf8(body) else {
+        return Other
+    }
+    region reg {
+        let Ok(msg) = std.json.parse(reg, raw) else {
+            return Other
+        }
+        let Some(m) = jfield(msg, "method") else {
+            return Other
+        }
+        let Some(v) = jfield(msg, "jsonrpc") else {
+            return Other
+        }
+        let Some("2.0") = std.json.as_text(v) else {
+            return Other
+        }
+        if let Some(iv) = jfield(msg, "id") {
+            return match jraw_id(iv) {
+                Some(take id) => ForId(take id, Request),
+                None => Other,
             }
-            return Error("incomplete or oversized LSP header")
+        }
+        match std.json.as_text(m) {
+            Some("textDocument/didChange") => Change,
+            Some("hirsel/testBarrier") => Barrier,
+            Some("$/cancelRequest") => {
+                if let Some(p) = jfield(msg, "params") {
+                    if let Some(iv) = jfield(p, "id") {
+                        if let Some(take id) = jraw_id(iv) {
+                            return ForId(take id, Cancellation)
+                        }
+                    }
+                }
+                Other
+            },
+            _ => Other,
         }
     }
 }
 
-fn read_exact(input: Stdin, mut r: StreamReader, total: u64) -> Result[Bytes, String] waits {
-    let mut out: Bytes = list.with_capacity(total)
-    while list.len(out) < total {
-        let avail = list.len(r.buf) - r.pos
-        if avail == 0 {
-            if !fill(input, mut r)? {
-                return Error("truncated LSP body")
-            }
-            continue
+fn index_frames(mut r: StreamReader) {
+    loop {
+        let start = r.pos + r.indexed
+        let Some(
+            (head, len),
+        ) = complete(list.slice(r.buf, start, list.len(r.buf)), mut r.header) else {
+            return
         }
-        let need = total - list.len(out)
-        let take_n = if avail < need {
-            avail
-        } else {
-            need
+        let mark = signal(list.slice(r.buf, start + head, start + head + len))
+        match view mark {
+            ForId(id, event) => {
+                map.update_or_insert(
+                    mut r.events,
+                    clone(id),
+                    deque.new(),
+                    scoped fn(mut q: Deque[Event]) {
+                        deque.push_back(mut q, event)
+                    },
+                )
+            },
+            Change | Barrier => {
+                r.deferred += 1
+            },
+            Other => (),
         }
-        list.append(mut out, list.slice(r.buf, r.pos, r.pos + take_n))
-        r.pos += take_n
+        deque.push_back(mut r.frames, Frame(header: head, body: len, signal: take mark))
+        r.indexed += head + len
     }
-    Ok(take out)
 }
 
-pub fn read_frame(input: Stdin, mut r: StreamReader) -> Result[Option[Bytes], String] waits {
-    let mut remaining = MAX_HEADER
-    let mut headers: List[Bytes] = list.new()
-    loop {
-        match read_header_line(input, mut r, mut remaining)? {
-            None => {
-                if remaining == MAX_HEADER {
-                    return Ok(None)
+pub fn feed(mut r: StreamReader, data: Bytes) {
+    compact(mut r)
+    list.append(mut r.buf, data)
+    index_frames(mut r)
+}
+
+pub fn ready(r: StreamReader) -> bool {
+    !deque.is_empty(r.frames)
+}
+
+pub fn change_next(r: StreamReader) -> bool {
+    let Some(frame) = deque.front(r.frames) else {
+        return false
+    }
+    match frame.signal {
+        Change => true,
+        _ => false,
+    }
+}
+
+pub fn defer_publication(r: StreamReader) -> bool {
+    r.deferred != 0
+}
+
+// The first later event for this typed ID wins. A request fences off its own cancellations.
+pub fn cancel_pending(r: StreamReader, id: String) -> bool {
+    let Some(q) = map.get(r.events, id) else {
+        return false
+    }
+    match deque.front(q) {
+        Some(Cancellation) => true,
+        _ => false,
+    }
+}
+
+fn retire(mut r: StreamReader, take mark: Signal) {
+    match mark {
+        ForId(take id, _) => {
+            let empty = map.update(
+                mut r.events,
+                id,
+                scoped fn(mut q: Deque[Event]) -> bool {
+                    let _ = deque.pop_front(mut q)
+                    deque.is_empty(q)
+                },
+            )
+            if empty == Some(true) {
+                let _ = map.remove(mut r.events, id)
+            }
+        },
+        Change | Barrier => {
+            r.deferred -= 1
+        },
+        Other => (),
+    }
+}
+
+pub fn next_frame(mut r: StreamReader, eof: bool) -> Result[Option[(u64, u64)], String] {
+    let (head, len) = if let Some(take frame) = deque.pop_front(mut r.frames) {
+        let Frame(header: head, body: len, signal: take mark) = take frame
+        r.indexed -= head + len
+        retire(mut r, take mark)
+        (head, len)
+    } else {
+        let Some(size) = complete(list.slice(r.buf, r.pos, list.len(r.buf)), mut r.header) else {
+            if let Some(Error(why)) = r.header.length {
+                return Error(clone(why))
+            }
+            if eof && r.pos != list.len(r.buf) {
+                if option.is_some(r.header.length) {
+                    return Error("truncated LSP body")
                 }
                 return Error("incomplete or oversized LSP header")
-            },
-            Some(take line) => {
-                if list.len(line) == 2 && line[0] == b'\r' && line[1] == b'\n' {
-                    break
-                }
-                list.push(mut headers, take line)
-            },
+            }
+            if option.is_none(r.header.length) && list.len(unread(r)) > MAX_HEADER {
+                return Error("incomplete or oversized LSP header")
+            }
+            return Ok(None)
         }
+        size
     }
-    let length = parse_headers(headers)?
-    let body = read_exact(input, mut r, length)?
-    Ok(Some(take body))
+    let start = r.pos + head
+    r.pos = start + len
+    Ok(Some((start, r.pos)))
+}
+
+pub fn body(r: StreamReader, span: (u64, u64)) -> View[Bytes] in r {
+    list.slice(r.buf, span.0, span.1)
+}
+
+pub fn read_frame(input: Stdin, mut r: StreamReader) -> Result[Option[(u64, u64)], String] waits {
+    loop {
+        if let Some(span) = next_frame(mut r, false)? {
+            return Ok(Some(span))
+        }
+        compact(mut r)
+        let n = stdin.read(input, mut r.chunk, Never) ?=> |_| "stdin read failed"
+        if n == 0 {
+            return next_frame(mut r, true)
+        }
+        received(mut r, n)
+    }
 }
 
 pub fn frame_bytes(body: String) -> Bytes {
@@ -278,51 +429,20 @@ pub fn json_notify(method: String, params_raw: String) -> String {
     take out
 }
 
-/// Bodies of the complete frames already buffered, left unconsumed.
-pub fn buffered(r: StreamReader) -> List[Bytes] {
-    buffered_limit(r, list.len(r.buf))
-}
-
-pub fn peek(r: StreamReader) -> Option[Bytes] {
-    let mut frames = buffered_limit(r, 1)
-    list.pop(mut frames)
-}
-
-fn buffered_limit(r: StreamReader, limit: u64) -> List[Bytes] {
-    let mut out: List[Bytes] = list.new()
-    let len = list.len(r.buf)
-    let mut at = r.pos
-    loop {
-        if list.len(out) == limit {
-            return take out
-        }
-        let start = at
-        let mut headers: List[Bytes] = list.new()
-        let mut line: Bytes = list.new()
-        let mut done = false
-        while at < len && at - start < MAX_HEADER {
-            let b = r.buf[at]
-            at += 1
-            list.push(mut line, b)
-            if b == b'\n' {
-                if list.len(line) == 2 && line[0] == b'\r' {
-                    done = true
-                    break
-                }
-                list.push(mut headers, replace(mut line, list.new()))
+pub fn jraw_id(x: std.json.Json) -> Option[String] {
+    match x {
+        Null => Some("null"),
+        Str(_) => Some(std.json.quote(std.json.as_text(x)?)),
+        Num(_) => {
+            if let Some(u) = std.json.as_u64(x) {
+                Some("\(u)")
+            } else if let Some(i) = std.json.as_i64(x) {
+                Some("\(i)")
+            } else {
+                None
             }
-        }
-        if !done {
-            return take out
-        }
-        let Ok(length) = parse_headers(headers) else {
-            return take out
-        }
-        if len - at < length {
-            return take out
-        }
-        list.push(mut out, clone(list.slice(r.buf, at, at + length)))
-        at += length
+        },
+        _ => None,
     }
 }
 
