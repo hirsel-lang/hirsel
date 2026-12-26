@@ -112,6 +112,166 @@ fn lane_result(link: layout.Link, heap: List[u64], args: List[u64]) -> u64 {
     x[0]
 }
 
+fn threshold_value(word: u64, signed: bool) -> i64 {
+    if signed {
+        sext(word, 32)
+    } else {
+        int.narrow(word)
+    }
+}
+
+fn check_threshold(op: String, signed: bool, swapped: bool, skip: bool) {
+    let ty = if signed {
+        "i32"
+    } else {
+        "u32"
+    }
+    let test = if swapped {
+        "limit \(op) x"
+    } else {
+        "x \(op) limit"
+    }
+    let step = if skip {
+        "if \(test) { continue }\nn = int.wrapping_add(n, 1u32)"
+    } else {
+        "if \(test) { n = int.wrapping_add(1u32, n) }"
+    }
+    let source = "fn count(xs: List[\(ty)], limit: \(ty)) -> u32 {\nlet mut n = 0xfffffffdu32\nfor x in xs {\n\(step)\n}\nn\n}\n"
+    let raw = cost_bodies(source)
+    let body = auto_body(raw[0])
+    let cmp = if op == "==" || op == "!=" {
+        machine.PackEqI32
+    } else {
+        machine.PackGtI32
+    }
+    if packs(body, cmp) != 2 || packs(body, machine.PackSubI32) != 2 {
+        fail("missing packed count for \(source)\n\(graph.print(body))")
+    }
+    let image = lane_image(body)
+    let words: List[u64] = [0, 0x80000000, 1, LOW32, 0x7fffffff, 0xfffffffe, 2, 1, 0x80000001]
+    for n in [0u64, 1u64, 7u64, 8u64, 9u64, 15u64, 16u64, 17u64] {
+        let mut heap: List[u64] = [HEAP + 16, n]
+        for i in 0u64 .. n {
+            let x = words[i % list.len(words)]
+            if i % 2 == 0 {
+                list.push(mut heap, x)
+            } else {
+                heap[2 + i / 2] |= x << 32
+            }
+        }
+        for limit in [0u64, 1u64, 0x7fffffffu64, 0x80000000u64, LOW32] {
+            let bound = threshold_value(limit, signed)
+            let mut want = 0xfffffffdu64
+            for i in 0u64 .. n {
+                let x = threshold_value(words[i % list.len(words)], signed)
+                let (a, b) = if swapped {
+                    (bound, x)
+                } else {
+                    (x, bound)
+                }
+                let hit = match op {
+                    "<" => a < b,
+                    "<=" => a <= b,
+                    ">" => a > b,
+                    ">=" => a >= b,
+                    "==" => a == b,
+                    "!=" => a != b,
+                    _ => fail("unknown relation"),
+                }
+                if hit != skip {
+                    want += 1
+                }
+            }
+            let got = lane_result(image, heap, [HEAP, int.truncate(bound)])
+            if got != want & LOW32 {
+                fail("\(source) with \(n) words and \(bound) gave \(got), expected \(want & LOW32)")
+            }
+        }
+    }
+}
+
+@test
+fn threshold_counts_match_scalar_for_both_operands_and_arms() {
+    for op in ["<", "<=", ">", ">=", "==", "!="] {
+        for signed in [false, true] {
+            for swapped in [false, true] {
+                for skip in [false, true] {
+                    check_threshold(op, signed, swapped, skip)
+                }
+            }
+        }
+    }
+    let heap: List[u64] = [HEAP + 16, 9, 7u64 << 32, 0, 0, 0, 7]
+    let inc = "int.wrapping_add(n, 1u32)"
+    let controls: List[
+        (String, u64, u64),
+    ] = [
+        ("if n <= x { n = \(inc) }", 3, 0),
+        ("if x == x { continue }\nn = \(inc)", 0, 0),
+        ("if limit > x { n = \(inc) } else { n = 0 }", 0, 0),
+        ("let next = \(inc)\nn = if x < limit { next } else { next }", 9, 0),
+        ("if limit <= x { continue }\nn = int.wrapping_add(n, 2u32)", 14, 0),
+        ("if limit <= x { break }\nn = \(inc)", 1, 0),
+        ("if limit / x > x { n = \(inc) }", 0, ZERO_DIV),
+    ]
+    for (step, want, status) in controls {
+        let source = "fn count(xs: List[u32], limit: u32) -> u32 {\nlet mut n = 0u32\nfor x in xs {\n\(step)\n}\nn\n}\n"
+        let raw = cost_bodies(source)
+        let l = scalar_threshold(raw[0])
+        let out = returned(execute_with(l.image, heap, l.starts[0], [HEAP, 1], 1000))
+        if out[1] & 255 != status || status == 0 && (out[1] != 0 || out[0] != want) {
+            fail("\(step) gave (\(out[0]), \(out[1]))")
+        }
+    }
+    let text =
+        #|fn checked(xs: List[u32], limit: u32) -> u32 {
+        #|    let mut n = 0xffffffffu32
+        #|    for x in xs {
+        #|        if limit <= x { continue }
+        #|        n += 1
+        #|    }
+        #|    n
+        #|}
+        #|fn writes(xs: List[u32], limit: u32, mut seen: u32) -> u32 {
+        #|    let mut n = 0u32
+        #|    for x in xs {
+        #|        if limit <= x {
+        #|            seen = x
+        #|            continue
+        #|        }
+        #|        n = int.wrapping_add(n, 1u32)
+        #|    }
+        #|    n
+        #|}
+    let raw = cost_bodies(text)
+    let checked = scalar_threshold(raw[0])
+    assert(lane_result(checked, heap, [HEAP, 0]) == LOW32)
+    let out = returned(execute_with(checked.image, heap, checked.starts[0], [HEAP, 1], 1000))
+    assert(out[1] & 255 == OVER)
+    let writes = scalar_threshold(raw[1])
+    let seen = STACK_TOP - 8192
+    let mut state = cpu(
+        writes.image,
+        heap,
+        [],
+        writes.starts[0],
+        [HEAP, 1, seen],
+        1000,
+        STACK_WORDS,
+    )
+    let result = returned(execute_cpu(mut state))
+    assert(result[1] == 0 && result[0] == 7)
+    assert(load_at(state, seen, 4) == 7)
+}
+
+fn scalar_threshold(raw: ir.Body) -> layout.Link {
+    let b = auto_body(raw)
+    if b.packed.len != 0 {
+        fail("unexpected packed count \(graph.print(b))")
+    }
+    lane_image(b)
+}
+
 @test
 fn auto_vector_shapes() {
     let bodies = cost_bodies(AUTO_LANES)
