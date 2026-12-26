@@ -6,12 +6,12 @@ type ReadyBacking {
 
 type ReadyRow {
     next: u64,
+    link: u64,
     owner: u64,
     token: u64,
     arrival: u64,
     visible: u64,
-    stack: u64,
-    frame: u64
+    backing: u64
 }
 
 @private_kernel
@@ -20,17 +20,111 @@ fn ready_lock(state: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn ready_head(state: u64) -> u64 noalloc {
+fn ready_count(state: u64) -> u64 noalloc {
     state + rt.offset_of(KernelState, readers)
 }
 
+type ReadySlot {
+    row: ReadyRow,
+    head: u64
+}
+
+type ReadyTable {
+    slots: u64,
+    capacity: u64,
+    shift: u64,
+    sparse: u64,
+    ready: u64
+}
+
+const ready_table: Inline[u64, 5] = [0, 0, 0, 0, 0]
+
 @private_kernel
-fn ready_link(registry: u64, token: u64) -> u64 noalloc {
-    let mut link = ready_head(registry)
-    while rt.load64(link) != 0 && rt.borrow(ReadyRow, rt.load64(link)).token != token {
-        link = rt.load64(link) + rt.offset_of(ReadyRow, next)
+fn ready_visible() -> u64 noalloc {
+    rt.global(ready_table) + rt.offset_of(ReadyTable, ready)
+}
+
+@private_kernel
+fn mix_ready(token: u64) -> u64 noalloc {
+    token * 0x9e3779b97f4a7c15
+}
+
+@private_kernel
+fn ready_bucket(mixed: u64) -> u64 noalloc {
+    let table = rt.borrow(ReadyTable, rt.global(ready_table))
+    table.slots + (mixed >> table.shift) * bytes[ReadySlot] + rt.offset_of(ReadySlot, head)
+}
+
+@private_kernel
+fn chain_ready(p: u64, link: u64) noalloc {
+    let row = rt.borrow_mut(ReadyRow, p)
+    let next = rt.load64(link)
+    row.next = next
+    row.link = link
+    if next != 0 {
+        rt.store64(next + rt.offset_of(ReadyRow, link), p + rt.offset_of(ReadyRow, next))
     }
-    link
+    rt.store64(link, p)
+}
+
+@private_kernel
+fn resize_ready(count: u64, capacity: u64) noalloc {
+    let table = rt.borrow_mut(ReadyTable, rt.global(ready_table))
+    let old = table.slots
+    let size = table.capacity * bytes[ReadySlot]
+    table.slots = pages(capacity * bytes[ReadySlot])
+    table.capacity = capacity
+    table.sparse = if capacity > 1024 {
+        capacity / 4
+    } else {
+        0
+    }
+    table.shift = 64
+    let mut fit = capacity
+    while fit != 1 {
+        fit = fit / 2
+        table.shift = table.shift - 1
+    }
+    let mut at = 0
+    while at < count * bytes[ReadySlot] {
+        let p = table.slots + at
+        rt.copy(p, old + at, bytes[ReadyRow])
+        chain_ready(p, ready_bucket(mix_ready(rt.borrow(ReadyRow, p).token)))
+        at = at + bytes[ReadySlot]
+    }
+    if old != 0 {
+        unmap(old, size)
+    }
+}
+
+@private_kernel
+fn unlink_ready(p: u64) noalloc {
+    let next = rt.borrow(ReadyRow, p).next
+    let link = rt.borrow(ReadyRow, p).link
+    rt.store64(link, next)
+    if next != 0 {
+        rt.store64(next + rt.offset_of(ReadyRow, link), link)
+    }
+}
+
+@private_kernel
+fn move_ready(p: u64, last: u64) noalloc {
+    let next = rt.borrow(ReadyRow, last).next
+    let link = rt.borrow(ReadyRow, last).link
+    rt.copy(p, last, bytes[ReadyRow])
+    rt.store64(link, p)
+    if next != 0 {
+        rt.store64(next + rt.offset_of(ReadyRow, link), p + rt.offset_of(ReadyRow, next))
+    }
+}
+
+@private_kernel
+fn shrink_ready(count: u64) noalloc {
+    let mut fit = rt.borrow(ReadyTable, rt.global(ready_table)).capacity / 2
+    while fit > 1024 && count < fit / 4 {
+        fit = fit / 2
+    }
+    resize_ready(count, fit)
 }
 
 // The token carries a never-reused sequence. A provider receives it only
@@ -41,42 +135,70 @@ pub fn hirsel_core_ready_arm(ctx: u64, stack: bool, frame: bool) -> u64 noalloc 
     if token >= 0x8000000000000000 {
         stop(102)
     }
-    let p = block(ctx, 0, bytes[ReadyRow], 8, 0)
+    let registry = kernel_state()
+    lock(ready_lock(registry))
+    let count = rt.borrow(KernelState, registry).readers
+    let table = rt.borrow(ReadyTable, rt.global(ready_table))
+    if count == table.capacity {
+        resize_ready(
+            count,
+            if count == 0 {
+                64
+            } else {
+                count * 2
+            },
+        )
+    }
+    let p = table.slots + count * bytes[ReadySlot]
     let row = rt.borrow_mut(ReadyRow, p)
     row.owner = ctx
     row.token = token
     row.arrival = 0
     row.visible = 0
-    row.stack = if stack {
+    row.backing = if stack {
         1
     } else {
         0
     }
-    row.frame = if frame {
-        1
-    } else {
-        0
+    if frame {
+        row.backing = row.backing + 2
     }
-    let registry = kernel_state()
-    lock(ready_lock(registry))
-    row.next = rt.borrow(KernelState, registry).readers
-    rt.atomic_store64(ready_head(registry), p, Release)
+    chain_ready(p, ready_bucket(mix_ready(token)))
+    let owner = rt.borrow_mut(Context, ctx)
+    owner.armed = owner.armed + 1
+    rt.atomic_store64(ready_count(registry), count + 1, Release)
     unlock(ready_lock(registry))
     token
 }
 
 @private_kernel
 pub fn hirsel_core_ready(token: u64) noalloc {
-    if token != 0 && token < 0x8000000000000000 {
-        let registry = kernel_state()
+    let registry = rt.atomic_load64(rt.process_word(), Acquire)
+    if token != 0
+        && token < 0x8000000000000000
+        && registry != 0
+        && rt.atomic_load64(ready_count(registry), Acquire) != 0 {
         lock(ready_lock(registry))
-        let p = rt.load64(ready_link(registry, token))
-        if p != 0 && rt.borrow(ReadyRow, p).arrival == 0 {
+        let count = rt.borrow(KernelState, registry).readers
+        let p = if count == 1 {
+            rt.borrow(ReadyTable, rt.global(ready_table)).slots
+        } else if count > 1 {
+            let mut at = rt.load64(ready_bucket(mix_ready(token)))
+            while at != 0 && rt.borrow(ReadyRow, at).token != token {
+                at = rt.borrow(ReadyRow, at).next
+            }
+            at
+        } else {
+            0
+        }
+        if p != 0 && rt.borrow(ReadyRow, p).token == token && rt.borrow(ReadyRow, p).arrival == 0 {
             let row = rt.borrow_mut(ReadyRow, p)
             row.arrival = hirsel_core_dest_id()
             let unit = rt.borrow(Context, row.owner).unit_root
             if rt.borrow(Context, unit).hold_ready == 0 {
                 row.visible = 1
+                let table = rt.borrow(ReadyTable, rt.global(ready_table))
+                rt.atomic_store64(ready_visible(), table.ready + 1, Release)
             }
         }
         unlock(ready_lock(registry))
@@ -85,39 +207,89 @@ pub fn hirsel_core_ready(token: u64) noalloc {
 
 @private_kernel
 pub fn hirsel_core_ready_take(ctx: u64, token: u64, cancel: bool) -> bool noalloc {
-    let registry = kernel_state()
-    lock(ready_lock(registry))
-    let link = ready_link(registry, token)
-    let p = rt.load64(link)
-    let found = p != 0
-        && rt.borrow(ReadyRow, p).owner == ctx
-        && (cancel || rt.borrow(ReadyRow, p).visible != 0)
-    if found {
-        rt.atomic_store64(link, rt.borrow(ReadyRow, p).next, Release)
+    if !cancel && rt.atomic_load64(ready_visible(), Acquire) == 0 {
+        false
+    } else {
+        let registry = rt.atomic_load64(rt.process_word(), Acquire)
+        if registry == 0 || rt.atomic_load64(ready_count(registry), Acquire) == 0 {
+            false
+        } else {
+            lock(ready_lock(registry))
+            let count = rt.borrow(KernelState, registry).readers
+            let p = if count == 1 {
+                rt.borrow(ReadyTable, rt.global(ready_table)).slots
+            } else if count > 1 {
+                let mut at = rt.load64(ready_bucket(mix_ready(token)))
+                while at != 0 && rt.borrow(ReadyRow, at).token != token {
+                    at = rt.borrow(ReadyRow, at).next
+                }
+                at
+            } else {
+                0
+            }
+            let found = p != 0
+                && (cancel || rt.borrow(ReadyRow, p).visible != 0)
+                && rt.borrow(ReadyRow, p).token == token
+                && rt.borrow(ReadyRow, p).owner == ctx
+            if found {
+                let visible = rt.borrow(ReadyRow, p).visible
+                unlink_ready(p)
+                let owner = rt.borrow_mut(Context, ctx)
+                owner.armed = owner.armed - 1
+                let left = count - 1
+                rt.atomic_store64(ready_count(registry), left, Release)
+                let table = rt.borrow(ReadyTable, rt.global(ready_table))
+                if visible != 0 {
+                    rt.atomic_store64(ready_visible(), table.ready - 1, Release)
+                }
+                let last = table.slots + left * bytes[ReadySlot]
+                if p != last {
+                    move_ready(p, last)
+                }
+                if left < table.sparse {
+                    shrink_ready(left)
+                }
+            }
+            unlock(ready_lock(registry))
+            found
+        }
     }
-    unlock(ready_lock(registry))
-    if found {
-        discard(p)
-    }
-    found
 }
 
-// The registry serves the whole process, so a context that sees it empty leaves
-// its lock alone. Its own readers were armed before it could be freed.
 @private_kernel
 fn retire_readers(ctx: u64) noalloc {
-    let registry = kernel_state()
-    if rt.atomic_load64(ready_head(registry), Acquire) != 0 {
+    let owner = rt.borrow_mut(Context, ctx)
+    let mut left = owner.armed
+    if left != 0 {
+        owner.armed = 0
+        let registry = rt.atomic_load64(rt.process_word(), Acquire)
         lock(ready_lock(registry))
-        let mut link = ready_head(registry)
-        while rt.load64(link) != 0 {
-            let p = rt.load64(link)
+        let armed = rt.borrow(KernelState, registry).readers
+        let count = armed - left
+        let table = rt.borrow(ReadyTable, rt.global(ready_table))
+        let mut p = table.slots + armed * bytes[ReadySlot]
+        let mut last = p
+        let mut visible = 0
+        while left != 0 {
+            p = p - bytes[ReadySlot]
             if rt.borrow(ReadyRow, p).owner == ctx {
-                rt.atomic_store64(link, rt.borrow(ReadyRow, p).next, Release)
-                discard(p)
-            } else {
-                link = p + rt.offset_of(ReadyRow, next)
+                if rt.borrow(ReadyRow, p).visible != 0 {
+                    visible = visible + 1
+                }
+                unlink_ready(p)
+                last = last - bytes[ReadySlot]
+                if p != last {
+                    move_ready(p, last)
+                }
+                left = left - 1
             }
+        }
+        rt.atomic_store64(ready_count(registry), count, Release)
+        if visible != 0 {
+            rt.atomic_store64(ready_visible(), table.ready - visible, Release)
+        }
+        if count < table.sparse {
+            shrink_ready(count)
         }
         unlock(ready_lock(registry))
     }
@@ -137,22 +309,30 @@ pub fn hirsel_core_test_hold(step: u8) -> bool noalloc {
             0
         }
     }
-    let mut p = rt.borrow(KernelState, registry).readers
-    while p != 0 {
+    let mut p = rt.borrow(ReadyTable, rt.global(ready_table)).slots
+    let end = p + rt.borrow(KernelState, registry).readers * bytes[ReadySlot]
+    let mut added = 0
+    while p != end {
         let row = rt.borrow_mut(ReadyRow, p)
         if rt.borrow(Context, row.owner).unit_root == unit && row.arrival != 0 && row.visible == 0 {
             if step == 1u8 {
                 row.visible = 1
+                added = added + 1
             }
             if oldest == 0 || row.arrival < rt.borrow(ReadyRow, oldest).arrival {
                 oldest = p
             }
         }
-        p = row.next
+        p = p + bytes[ReadySlot]
     }
     if step == 2u8 && oldest != 0 {
         let row = rt.borrow_mut(ReadyRow, oldest)
         row.visible = 1
+        added = added + 1
+    }
+    if added != 0 {
+        let table = rt.borrow(ReadyTable, rt.global(ready_table))
+        rt.atomic_store64(ready_visible(), table.ready + added, Release)
     }
     unlock(ready_lock(registry))
     step <= 1u8 || (step == 2u8 && oldest != 0)
@@ -163,18 +343,19 @@ pub fn hirsel_core_test_ready_wait_backing() -> ReadyBacking noalloc {
     let registry = kernel_state()
     let root = rt.borrow(Context, rt.tls_get()).root
     lock(ready_lock(registry))
-    let mut p = rt.borrow(KernelState, registry).readers
+    let mut p = rt.borrow(ReadyTable, rt.global(ready_table)).slots
+    let end = p + rt.borrow(KernelState, registry).readers * bytes[ReadySlot]
     let mut readers = 0
     let mut stacks = 0
     let mut frames = 0
-    while p != 0 {
+    while p != end {
         let row = rt.borrow(ReadyRow, p)
         if rt.borrow(Context, row.owner).root == root {
             readers = readers + 1
-            stacks = stacks + row.stack
-            frames = frames + row.frame
+            stacks = stacks + (row.backing & 1)
+            frames = frames + (row.backing >> 1)
         }
-        p = row.next
+        p = p + bytes[ReadySlot]
     }
     unlock(ready_lock(registry))
     ReadyBacking(readers: readers, stacks: stacks, frames: frames)
