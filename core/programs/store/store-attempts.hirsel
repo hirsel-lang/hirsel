@@ -422,7 +422,7 @@ fn stage_resident[R, A](
                 }
             },
         )
-        txn.reset_tx_local_cache(scratch.cache)
+        txn.clear_tx_cache(scratch.cache, true)
         (take result, txn.tx_track_issued(scratch.track))
     }
     if high > pages.holder_next_node(db.holders) {
@@ -1696,14 +1696,17 @@ fn look_attempt_scoped[R](
         let scope = txn.TxViews(
             bank: None,
             base: view s.roots,
+            bases: view s.bases,
             shared: match snapshot_shared(s) {
                 Some(st) => Some(capture.handle_state(st)),
                 None => None,
             },
             reads: Some(view reads),
-            bindings,
+            cache: match bindings {
+                Some(held) => SnapshotCache(held.cache, held.spare),
+                None => OwnCache,
+            },
             track: view track,
-            local_cache: None,
             attempt: view attempt,
             pins: pins,
         )
@@ -1717,7 +1720,7 @@ fn look_attempt_scoped[R](
             overlay: false,
         )
         let tx = Tx(
-            inner: txn.begin_tx(scope, s.bases, start),
+            inner: txn.begin_tx(scope, start),
             indexes: None,
             info: CallInfo(
                 id: CallId(store: s.store, branch: s.branch, version: s.head),
@@ -1735,6 +1738,20 @@ fn look_attempt_scoped[R](
             overlay: false,
         )
         body(tx)
+    }
+    if option.is_none(steps) {
+        let caught = isolate(perform)
+        let _ = cell.into_inner(take track)
+        let seen = read.finish_reads(take reads)
+        let result: Looked[R] = match take caught {
+            Error(c) => Refused(Allocation(c), take seen),
+            Ok(Error(take cs)) => match manifest.raised_capacity(cs) {
+                Some(c) => Refused(Allocation(c), take seen),
+                None => Failed(take cs, take seen),
+            },
+            Ok(Ok(take value)) => Seen(Seen(value: take value, version: s.head, reads: take seen)),
+        }
+        return (take result, 0)
     }
     let (take caught, unused) = run_attempt_steps(steps, perform)
     let _ = cell.into_inner(take track)
@@ -1894,15 +1911,21 @@ fn execute_draft[R, A](
     }
     let finished: Finished[R, A] = {
         let scope = txn.TxViews(
-            bank: Some(view bank),
+            // The resident writer needs the exact leaf and update path on a hit.
+            // A directory probe would still require the same tree descent.
+            bank: if skip_untouched {
+                None
+            } else {
+                Some(view bank)
+            },
             base: view base,
+            bases: view bases,
             shared: None,
             reads: reads,
             track: view track,
-            bindings: None,
-            local_cache: match scratch {
-                Some(s) => Some(view s.cache),
-                None => None,
+            cache: match scratch {
+                Some(s) => WriterCache(view s.cache),
+                None => OwnCache,
             },
             attempt: view attempt,
             pins: match view checkpoint {
@@ -1914,13 +1937,27 @@ fn execute_draft[R, A](
         let mut draft = BodyDraft(
             grant: None,
             scope: scope,
-            state: Some(txn.begin_tx(scope, bases, start)),
+            state: Some(
+                if skip_untouched {
+                    txn.begin_resident_tx(scope, start)
+                } else {
+                    txn.begin_tx(scope, start)
+                },
+            ),
             info: ci,
             sink: None,
             overlay: start.overlay,
         )
         let outcome = body(mut draft, writes)
-        if let Some(mut state) = draft.state {
+        if let Some(take active) = replace(mut draft.state, None) {
+            let mut state = take active
+            if skip_untouched && result.is_ok(outcome) && txn.can_skip_body(state) {
+                let Ok(take value) = take outcome else {
+                    fail("store: skipped a failed call")
+                }
+                txn.release_empty_tx(take state)
+                return Untouched(take value)
+            }
             let decision = txn.check_body_outcome(
                 mut state,
                 take outcome,
@@ -1934,11 +1971,6 @@ fn execute_draft[R, A](
                     true,
                 ) if skip_untouched && txn.untouched_body(state) => return Untouched(take value),
                 BodyReady(take value, returned_ok) => {
-                    if skip_untouched {
-                        if let Some(s) = scratch {
-                            txn.reserve_prepared(s.prepared)
-                        }
-                    }
                     match txn.seal_prepared(
                         mut state,
                         base,
@@ -1951,7 +1983,12 @@ fn execute_draft[R, A](
                             None => None,
                         },
                     ) {
-                        Ok(take prepared) => Prepared(take value, take prepared),
+                        Ok(take prepared) => {
+                            if skip_untouched && returned_ok {
+                                txn.release_empty_tx(take state)
+                            }
+                            Prepared(take value, take prepared)
+                        },
                         Error(Full(problem)) => RolledBack(Refused(problem)),
                         Error(take problem) => DraftFault(take problem),
                     }

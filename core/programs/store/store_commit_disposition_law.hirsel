@@ -299,9 +299,166 @@ fn disposition_sequence(mut db: Db, seed: u64) -> Result[(), Error] waits {
     Ok(())
 }
 
+fn disposition_payload(k: u64, pass: u64) -> Bytes {
+    let mut raw = types.key_word(k + 1000 * pass)
+    if k % 5 == 0 {
+        list.fill(mut raw, 1400, int.truncate(k))
+    }
+    take raw
+}
+
+fn disposition_check_rows(
+    db: Db,
+    a: Table[u64, Bytes],
+    b: Table[u64, u64],
+) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    let snap = snapshot(db)
+    for k in 0u64 .. 100 {
+        let expected = if k >= 80 || k == 27 || k == 62 {
+            None
+        } else {
+            let pass = if k == 11 || k == 43 || k == 71 {
+                2u64
+            } else if k >= 20 {
+                1u64
+            } else {
+                0u64
+            }
+            Some(disposition_payload(k, pass))
+        }
+        assert(get(rd, snap, a, k)? == expected)
+        let n = if k < 60 {
+            Some(3 * k)
+        } else {
+            None
+        }
+        assert(get(rd, snap, b, k)? == n)
+    }
+    Ok(())
+}
+
+fn disposition_append(mut db: Db) -> Result[(), Error] waits {
+    let (
+        a,
+        b,
+    ) = law_pair(
+        mut db,
+        "append",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+        "counter",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let Committed(seed) = run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            for k in 0u64 .. 20 {
+                put(mut tx, a, k, disposition_payload(k, 0))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("append seed failed")
+    }
+    durable(mut db, seed.ticket)?
+    let before = snapshot(db)
+    let Committed(done) = run_scoped(
+        mut db,
+        None,
+        scoped fn(mut tx: Tx) -> Result[(), Error] {
+            for k in 20u64 .. 80 {
+                put(mut tx, a, k, disposition_payload(k, 1))?
+                assert(fetch(tx, a, k)? == Some(disposition_payload(k, 1)))
+                put(mut tx, b, k - 20, 3 * (k - 20))?
+                assert(fetch(tx, b, k - 20)? == Some(3 * (k - 20)))
+            }
+            for k in [71u64, 43u64, 11u64, 43u64] {
+                put(mut tx, a, k, disposition_payload(k, 2))?
+                assert(fetch(tx, a, k)? == Some(disposition_payload(k, 2)))
+            }
+            for k in [27u64, 62u64] {
+                assert(delete(mut tx, a, k)?)
+                assert(fetch(tx, a, k)? == None)
+                assert(!delete(mut tx, a, k)?)
+            }
+            for k in [80u64, 62u64, 82u64] {
+                put(mut tx, a, k, disposition_payload(k, 4))?
+                assert(fetch(tx, a, k)? == Some(disposition_payload(k, 4)))
+                assert(delete(mut tx, a, k)?)
+                assert(fetch(tx, a, k)? == None)
+            }
+            let undone = rollback_writes_on_error(
+                mut tx,
+                scoped fn(mut inner: Tx) -> Result[(), Error] {
+                    assert(fetch(inner, a, 43u64)? == Some(disposition_payload(43, 2)))
+                    put(mut inner, a, 43u64, b"nested")?
+                    put(mut inner, a, 81u64, b"nested")?
+                    Error(Missing("rollback"))
+                },
+            )
+            let Error(Missing("rollback")) = undone else {
+                fail("nested append rollback failed")
+            }
+            assert(fetch(tx, a, 81u64)? == None)
+            assert(fetch(tx, a, 43u64)? == Some(disposition_payload(43, 2)))
+            Ok(())
+        },
+    )? else {
+        fail("mixed append failed")
+    }
+    durable(mut db, done.ticket)?
+    assert(get(reader(db)?, before, a, 11u64)? == Some(disposition_payload(11, 0)))
+    assert(get(reader(db)?, before, a, 20u64)? == None)
+    let head = main_commit_version(db)
+    for mode in 0u64 .. 3 {
+        let high = pages.holder_next_node(db.holders)
+        let steps = if mode == 2 {
+            Some(1000000u64)
+        } else {
+            None
+        }
+        let Ok(attempt) = (
+            bound bytes 131072u64 {
+                run_scoped(
+                    mut db,
+                    steps,
+                    scoped fn(mut tx: Tx) -> Result[(), Error] {
+                        for k in 80u64 .. 100 {
+                            put(mut tx, a, k, disposition_payload(k, 3))?
+                        }
+                        if mode == 0 {
+                            fail("discard appended rows")
+                        }
+                        if mode == 1 {
+                            let over: Bytes = list.with_capacity(1048576)
+                            return put(mut tx, a, 100u64, over)
+                        }
+                        loop forever {}
+                    },
+                )
+            }
+        ) else {
+            fail("append escaped isolation")
+        }
+        match (mode, take attempt) {
+            (0, Ok(Failed(Raised(_)))) => (),
+            (1, Ok(Refused(Allocation(_)))) => (),
+            (2, Ok(Stopped(stop))) => assert(stop.steps == 1000000),
+            _ => fail("wrong append failure"),
+        }
+        assert(pages.holder_next_node(db.holders) > high)
+        assert(main_commit_version(db) == head)
+    }
+    disposition_check_rows(db, a, b)
+}
+
 @test
 fn test_commit_disposition_and_pool_differential(tasks: Tasks) -> Result[(), Error] waits {
     let (clock, _) = provide.clock(4000u64, 4000u64)
+    assert(law_call_reserve(clock))
     let mut memory = test_db(clock, 16777216)
     let refused = bound bytes LAW_ISOLATE_ENTRY_BYTES {
         run_scoped(
@@ -316,6 +473,7 @@ fn test_commit_disposition_and_pool_differential(tasks: Tasks) -> Result[(), Err
         fail("initial scratch allocation escaped isolation")
     }
     disposition_sequence(mut memory, 0x51a7u64)?
+    disposition_append(mut memory)?
     close(take memory)?
     let (
         root,
@@ -329,7 +487,25 @@ fn test_commit_disposition_and_pool_differential(tasks: Tasks) -> Result[(), Err
         journal_crash_options(),
     )?
     disposition_sequence(mut directory, 0x51a7u64)?
-    close(take directory)?
-    let _ = sim_disk_unmount(take root, take server)
+    disposition_append(mut directory)?
+    let head = main_commit_version(directory)
+    drop(take directory)
+    let mut image = sim_disk_unmount(take root, take server)
+    let mut cut = std.sim.world.plan(109)
+    std.sim.fs.crash(mut image, mut cut)
+    let (after, disk) = sim_disk_mount(tasks, clock, take image, std.sim.world.plan(111), CSIM_ROOM)
+    let mut reopened = open_funded(
+        tasks,
+        after,
+        clock,
+        provide.random(113),
+        journal_crash_options(),
+    )?
+    assert(main_commit_version(reopened) == head)
+    let a = table(mut reopened, "append", std.codec.key_u64(), std.codec.of_bytes())?
+    let b = table(mut reopened, "counter", std.codec.key_u64(), std.codec.of_u64())?
+    disposition_check_rows(reopened, a, b)?
+    close(take reopened)?
+    let _ = sim_disk_unmount(take after, take disk)
     Ok(())
 }
