@@ -1,0 +1,1029 @@
+const NONE_ID: u64 = 0xffffffffffffffffu64
+
+type ArenaNode: plain + send {
+    kind: std.json.ValueKind,
+    val_start: u64,
+    val_end: u64,
+    key_start: u64,
+    key_end: u64,
+    parent: u64,
+    first_child: u64,
+    last_child: u64,
+    next_sibling: u64,
+    child_count: u64
+}
+
+type PatchArena {
+    nodes: List[ArenaNode],
+    text: Bytes,
+    root: u64
+}
+
+type TokenList {
+    data: Bytes,
+    spans: List[(u64, u64)]
+}
+
+/// Applies an RFC 6902 `ops` array to `input`, iteratively in a flat arena.
+/// Borrows both inputs and publishes only a complete new `std.json.DeepDocument` (or None if root removed).
+pub fn apply_with(
+    mut t: std.json.Traversal,
+    input: std.json.DeepDocument,
+    ops: std.json.DeepDocument,
+) -> Result[Option[std.json.DeepDocument], PatchError] {
+    let ops_root = std.json.root(ops)
+    if std.json.node_kind(ops, ops_root) != Some(JsonArray) {
+        return Error(InvalidPatch)
+    }
+    let mut w = std.json.work_budget(t)
+    let depth: u64 = int.widen(std.json.traversal_limits(t).depth)
+    let mut arena = PatchArena(nodes: list.new(), text: list.new(), root: NONE_ID)
+    let imported = arena_import(depth, mut w, mut arena, input, std.json.root(input), 0)?
+    arena.root = imported
+    let mut ordinal = 0u64
+    let mut op_opt = std.json.first_child(ops, ops_root)
+    while let Some(op_id) = op_opt {
+        deep_patch_step(depth, mut w, mut arena, ops, op_id, ordinal)?
+        ordinal += 1
+        op_opt = std.json.next_sibling(ops, ops_root, op_id)
+    }
+    if arena.root == NONE_ID {
+        return Ok(None)
+    }
+    let doc = arena_emit_document(mut t, arena)?
+    Ok(Some(take doc))
+}
+
+fn arena_push_node(
+    mut w: std.json.WorkBudget,
+    mut arena: PatchArena,
+    node: ArenaNode,
+) -> Result[u64, PatchError] {
+    let id = list.len(arena.nodes)
+    std.json.work_push(mut w, mut arena.nodes, node) ?=> Deep
+    Ok(id)
+}
+
+fn arena_attach_last(mut arena: PatchArena, parent_id: u64, child_id: u64) noalloc {
+    arena.nodes[child_id].parent = parent_id
+    arena.nodes[child_id].next_sibling = NONE_ID
+    let last = arena.nodes[parent_id].last_child
+    if last == NONE_ID {
+        arena.nodes[parent_id].first_child = child_id
+    } else {
+        arena.nodes[last].next_sibling = child_id
+    }
+    arena.nodes[parent_id].last_child = child_id
+    arena.nodes[parent_id].child_count += 1
+}
+
+fn node_raw(doc: std.json.DeepDocument, id: std.json.NodeId) -> View[String] in doc noalloc {
+    let Some(raw) = std.json.raw(doc, id) else {
+        fail("missing JSON node")
+    }
+    raw
+}
+
+fn member_key(doc: std.json.DeepDocument, id: std.json.NodeId) -> View[String] in doc noalloc {
+    let Some(key) = std.json.key_raw(doc, id) else {
+        fail("missing JSON member key")
+    }
+    key
+}
+
+fn kind(doc: std.json.DeepDocument, id: std.json.NodeId) -> std.json.ValueKind noalloc {
+    let Some(k) = std.json.node_kind(doc, id) else {
+        fail("missing JSON node")
+    }
+    k
+}
+
+// Follow the document's checked parent links, keeping only the current node and depth.
+fn doc_next(
+    doc: std.json.DeepDocument,
+    start: std.json.NodeId,
+    mut current: std.json.NodeId,
+    mut depth: u64,
+) -> bool noalloc {
+    if let Some(first) = std.json.first_child(doc, current) {
+        current = first
+        depth += 1
+        return true
+    }
+    while current != start {
+        let Some(parent) = std.json.parent(doc, current) else {
+            fail("orphaned JSON node")
+        }
+        if let Some(next) = std.json.next_sibling(doc, parent, current) {
+            current = next
+            return true
+        }
+        current = parent
+        depth -= 1
+    }
+    false
+}
+
+fn arena_import(
+    max_depth: u64,
+    mut w: std.json.WorkBudget,
+    mut arena: PatchArena,
+    doc: std.json.DeepDocument,
+    subroot: std.json.NodeId,
+    depth_at: u64,
+) -> Result[u64, PatchError] {
+    let imported_root = list.len(arena.nodes)
+    let mut current = subroot
+    let mut depth = 0u64
+    let mut parent = NONE_ID
+    loop {
+        let k = kind(doc, current)
+        if (k == JsonArray || k == JsonObject) && depth == max_depth {
+            return Error(Deep(Depth(depth_at)))
+        }
+        let key_start = list.len(arena.text)
+        if current != subroot {
+            if let Some(key) = std.json.key_raw(doc, current) {
+                std.json.work_unquote(mut w, mut arena.text, key) ?=> Deep
+            }
+        }
+        let key_end = list.len(arena.text)
+        let mut val_start = list.len(arena.text)
+        match k {
+            JsonBool => {
+                val_start = if node_raw(doc, current) == "true" {
+                    1
+                } else {
+                    0
+                }
+            },
+            JsonNumber => std.json.work_append_bytes(
+                mut w,
+                mut arena.text,
+                string.as_bytes(node_raw(doc, current)),
+            )
+                ?=> Deep,
+            JsonString => std.json.work_unquote(mut w, mut arena.text, node_raw(doc, current))
+                ?=> Deep,
+            _ => {},
+        }
+        let node = ArenaNode(
+            kind: k,
+            val_start,
+            val_end: list.len(arena.text),
+            key_start,
+            key_end,
+            parent,
+            first_child: NONE_ID,
+            last_child: NONE_ID,
+            next_sibling: NONE_ID,
+            child_count: 0,
+        )
+        let id = arena_push_node(mut w, mut arena, node)?
+        if parent != NONE_ID {
+            arena_attach_last(mut arena, parent, id)
+        }
+        let mut level = depth + 1
+        if !doc_next(doc, subroot, mut current, mut depth) {
+            return Ok(imported_root)
+        }
+        parent = id
+        while level > depth {
+            parent = arena.nodes[parent].parent
+            level -= 1
+        }
+    }
+}
+
+fn deep_doc_height(doc: std.json.DeepDocument, subroot: std.json.NodeId) -> u64 noalloc {
+    let mut best = 0u64
+    let mut depth = 0u64
+    let mut current = subroot
+    loop {
+        let k = kind(doc, current)
+        if k == JsonArray || k == JsonObject {
+            best = order.max(best, depth + 1)
+        }
+        if !doc_next(doc, subroot, mut current, mut depth) {
+            return best
+        }
+    }
+}
+
+type Walk {
+    root: u64,
+    id: u64,
+    closing: bool
+}
+
+fn walk(start: u64) -> Walk noalloc {
+    Walk(root: start, id: start, closing: false)
+}
+
+// Each container produces an opening and a closing event, including empty containers.
+fn advance(arena: PatchArena, mut pos: Walk) noalloc {
+    let node = arena.nodes[pos.id]
+    if !pos.closing && (node.kind == JsonArray || node.kind == JsonObject) {
+        if node.first_child == NONE_ID {
+            pos.closing = true
+        } else {
+            pos.id = node.first_child
+        }
+    } else if pos.id == pos.root {
+        pos.id = NONE_ID
+    } else if node.next_sibling != NONE_ID {
+        pos.id = node.next_sibling
+        pos.closing = false
+    } else {
+        pos.id = node.parent
+        pos.closing = true
+    }
+}
+
+fn arena_height(arena: PatchArena, node_id: u64) -> u64 noalloc {
+    let mut pos = walk(node_id)
+    let mut best = 0u64
+    let mut depth = 0u64
+    while pos.id != NONE_ID {
+        let k = arena.nodes[pos.id].kind
+        if pos.closing {
+            depth -= 1
+        } else if k == JsonArray || k == JsonObject {
+            depth += 1
+            best = order.max(best, depth)
+        }
+        advance(arena, mut pos)
+    }
+    best
+}
+
+fn arena_copy(
+    mut w: std.json.WorkBudget,
+    mut arena: PatchArena,
+    src_root: u64,
+) -> Result[u64, PatchError] {
+    let first_copy = list.len(arena.nodes)
+    let mut pos = walk(src_root)
+    let mut parent = NONE_ID
+    while pos.id != NONE_ID {
+        if pos.closing {
+            parent = arena.nodes[parent].parent
+        } else {
+            let mut node = arena.nodes[pos.id]
+            node.parent = parent
+            node.first_child = NONE_ID
+            node.last_child = NONE_ID
+            node.next_sibling = NONE_ID
+            node.child_count = 0
+            let id = arena_push_node(mut w, mut arena, node)?
+            if parent != NONE_ID {
+                arena_attach_last(mut arena, parent, id)
+            }
+            if node.kind == JsonArray || node.kind == JsonObject {
+                parent = id
+            }
+        }
+        advance(arena, mut pos)
+    }
+    Ok(first_copy)
+}
+
+fn arena_text_view(arena: PatchArena, start: u64, end: u64) -> View[String] in arena noalloc {
+    match string.view_utf8(list.slice(arena.text, start, end)) {
+        Some(v) => v,
+        None => fail("patch arena text is UTF-8"),
+    }
+}
+
+fn token_at(tokens: TokenList, i: u64) -> View[String] in tokens noalloc {
+    let (lo, hi) = tokens.spans[i]
+    match string.view_utf8(list.slice(tokens.data, lo, hi)) {
+        Some(v) => v,
+        None => fail("pointer token is UTF-8"),
+    }
+}
+
+fn token_list_release(mut w: std.json.WorkBudget, take tokens: TokenList) noalloc {
+    let TokenList(data: take data, spans: take spans) = take tokens
+    std.json.work_release_seq(mut w, take data)
+    std.json.work_release_seq(mut w, take spans)
+}
+
+fn deep_doc_decode_str(
+    mut w: std.json.WorkBudget,
+    doc: std.json.DeepDocument,
+    id: std.json.NodeId,
+) -> Result[Bytes, PatchError] {
+    let mut buf: Bytes = list.new()
+    std.json.work_unquote(mut w, mut buf, node_raw(doc, id)) ?=> Deep
+    Ok(take buf)
+}
+
+fn deep_op_required(
+    mut w: std.json.WorkBudget,
+    ops: std.json.DeepDocument,
+    op_id: std.json.NodeId,
+    name: String,
+    ordinal: u64,
+) -> Result[std.json.NodeId, PatchError] {
+    let mut found: Option[std.json.NodeId] = None
+    let mut child_opt = std.json.first_child(ops, op_id)
+    let mut scratch: Bytes = list.new()
+    while let Some(child) = child_opt {
+        list.clear(mut scratch)
+        std.json.work_unquote(mut w, mut scratch, member_key(ops, child)) ?=> Deep
+        if list.compare_bytes(scratch, string.as_bytes(name)) == Equal {
+            if option.is_some(found) {
+                std.json.work_release_seq(mut w, take scratch)
+                return Error(InvalidOperation(ordinal))
+            }
+            found = Some(child)
+        }
+        child_opt = std.json.next_sibling(ops, op_id, child)
+    }
+    std.json.work_release_seq(mut w, take scratch)
+    match found {
+        Some(id) => Ok(id),
+        None => Error(InvalidOperation(ordinal)),
+    }
+}
+
+fn deep_parse_tokens(
+    mut w: std.json.WorkBudget,
+    s: String,
+    ordinal: u64,
+) -> Result[TokenList, PatchError] {
+    let mut data: Bytes = list.new()
+    let mut spans: List[(u64, u64)] = list.new()
+    let n = string.byte_len(s)
+    if n == 0 {
+        return Ok(TokenList(data: take data, spans: take spans))
+    }
+    if string.as_bytes(s)[0] != b'/' {
+        return Error(InvalidPointer(ordinal))
+    }
+    let mut start = 1u64
+    loop {
+        let end = match string.find(s, start, "/") {
+            Some(i) => i,
+            None => n,
+        }
+        let lo = list.len(data)
+        let seg = string.slice(s, start, end)
+        let mut p = 0u64
+        let seg_len = string.byte_len(seg)
+        while let Some(t_at) = string.find(seg, p, "~") {
+            std.json.work_append_bytes(mut w, mut data, list.slice(string.as_bytes(seg), p, t_at))
+                ?=> Deep
+            if t_at + 1 == seg_len {
+                return Error(InvalidPointer(ordinal))
+            }
+            match string.as_bytes(seg)[t_at + 1] {
+                b'0' => std.json.work_push(mut w, mut data, b'~') ?=> Deep,
+                b'1' => std.json.work_push(mut w, mut data, b'/') ?=> Deep,
+                _ => {
+                    std.json.work_release_seq(mut w, take data)
+                    std.json.work_release_seq(mut w, take spans)
+                    return Error(InvalidPointer(ordinal))
+                },
+            }
+            p = t_at + 2
+        }
+        std.json.work_append_bytes(mut w, mut data, list.slice(string.as_bytes(seg), p, seg_len))
+            ?=> Deep
+        let hi = list.len(data)
+        std.json.work_push(mut w, mut spans, (lo, hi)) ?=> Deep
+        if end == n {
+            return Ok(TokenList(data: take data, spans: take spans))
+        }
+        start = end + 1
+    }
+}
+
+fn deep_op_path(
+    mut w: std.json.WorkBudget,
+    ops: std.json.DeepDocument,
+    op_id: std.json.NodeId,
+    field: String,
+    ordinal: u64,
+) -> Result[TokenList, PatchError] {
+    let id = deep_op_required(mut w, ops, op_id, field, ordinal)?
+    if kind(ops, id) != JsonString {
+        return Error(InvalidOperation(ordinal))
+    }
+    let raw_bytes = deep_doc_decode_str(mut w, ops, id)?
+    let text = match string.view_utf8(raw_bytes) {
+        Some(v) => v,
+        None => fail("decoded JSON string is UTF-8"),
+    }
+    let parsed = deep_parse_tokens(mut w, text, ordinal)
+    std.json.work_release_seq(mut w, take raw_bytes)
+    take parsed
+}
+
+fn deep_tokens_prefix(from: TokenList, path: TokenList) -> bool noalloc {
+    if list.len(from.spans) > list.len(path.spans) {
+        return false
+    }
+    for i in 0 .. list.len(from.spans) {
+        if token_at(from, i) != token_at(path, i) {
+            return false
+        }
+    }
+    true
+}
+
+fn arena_find_member(
+    arena: PatchArena,
+    obj_id: u64,
+    key: String,
+    ordinal: u64,
+) -> Result[Option[(u64, u64)], PatchError] noalloc {
+    let mut found: Option[(u64, u64)] = None
+    let mut prev = NONE_ID
+    let mut cur = arena.nodes[obj_id].first_child
+    while cur != NONE_ID {
+        let node = arena.nodes[cur]
+        if arena_text_view(arena, node.key_start, node.key_end) == key {
+            if option.is_some(found) {
+                return Error(MissingTarget(ordinal))
+            }
+            found = Some((prev, cur))
+        }
+        prev = cur
+        cur = node.next_sibling
+    }
+    Ok(found)
+}
+
+fn arena_array_at(arena: PatchArena, arr_id: u64, index: u64) -> (u64, u64) noalloc {
+    let mut prev = NONE_ID
+    let mut cur = arena.nodes[arr_id].first_child
+    for _ in 0 .. index {
+        prev = cur
+        cur = arena.nodes[cur].next_sibling
+    }
+    (prev, cur)
+}
+
+fn arena_lookup(
+    arena: PatchArena,
+    tokens: TokenList,
+    count: u64,
+    ordinal: u64,
+) -> Result[u64, PatchError] noalloc {
+    let mut cur = arena.root
+    for i in 0 .. count {
+        let token = token_at(tokens, i)
+        match arena.nodes[cur].kind {
+            JsonObject => match arena_find_member(arena, cur, token, ordinal)? {
+                Some((_, child)) => {
+                    cur = child
+                },
+                None => return Error(MissingTarget(ordinal)),
+            },
+            JsonArray => {
+                let idx = patch_index(token, arena.nodes[cur].child_count, false, ordinal)?
+                let (_, child) = arena_array_at(arena, cur, idx)
+                cur = child
+            },
+            _ => return Error(MissingTarget(ordinal)),
+        }
+    }
+    Ok(cur)
+}
+
+fn arena_detach(mut arena: PatchArena, parent_id: u64, prev_id: u64, child_id: u64) noalloc {
+    let next = arena.nodes[child_id].next_sibling
+    if prev_id == NONE_ID {
+        arena.nodes[parent_id].first_child = next
+    } else {
+        arena.nodes[prev_id].next_sibling = next
+    }
+    if arena.nodes[parent_id].last_child == child_id {
+        arena.nodes[parent_id].last_child = prev_id
+    }
+    arena.nodes[parent_id].child_count -= 1
+    arena.nodes[child_id].parent = NONE_ID
+    arena.nodes[child_id].next_sibling = NONE_ID
+}
+
+fn arena_replace_child(
+    mut arena: PatchArena,
+    parent_id: u64,
+    prev_id: u64,
+    old_id: u64,
+    new_id: u64,
+) noalloc {
+    let next = arena.nodes[old_id].next_sibling
+    arena.nodes[new_id].parent = parent_id
+    arena.nodes[new_id].next_sibling = next
+    if prev_id == NONE_ID {
+        arena.nodes[parent_id].first_child = new_id
+    } else {
+        arena.nodes[prev_id].next_sibling = new_id
+    }
+    if arena.nodes[parent_id].last_child == old_id {
+        arena.nodes[parent_id].last_child = new_id
+    }
+}
+
+fn arena_insert_before(
+    mut arena: PatchArena,
+    parent_id: u64,
+    prev_id: u64,
+    next_id: u64,
+    new_id: u64,
+) noalloc {
+    arena.nodes[new_id].parent = parent_id
+    arena.nodes[new_id].next_sibling = next_id
+    if prev_id == NONE_ID {
+        arena.nodes[parent_id].first_child = new_id
+    } else {
+        arena.nodes[prev_id].next_sibling = new_id
+    }
+    if next_id == NONE_ID {
+        arena.nodes[parent_id].last_child = new_id
+    }
+    arena.nodes[parent_id].child_count += 1
+}
+
+fn arena_remove_at(
+    mut arena: PatchArena,
+    tokens: TokenList,
+    ordinal: u64,
+) -> Result[u64, PatchError] noalloc {
+    let n = list.len(tokens.spans)
+    let parent = arena_lookup(arena, tokens, n - 1, ordinal)?
+    let last = token_at(tokens, n - 1)
+    match arena.nodes[parent].kind {
+        JsonObject => match arena_find_member(arena, parent, last, ordinal)? {
+            Some((prev, child)) => {
+                arena_detach(mut arena, parent, prev, child)
+                Ok(child)
+            },
+            None => Error(MissingTarget(ordinal)),
+        },
+        JsonArray => {
+            let idx = patch_index(last, arena.nodes[parent].child_count, false, ordinal)?
+            let (prev, child) = arena_array_at(arena, parent, idx)
+            arena_detach(mut arena, parent, prev, child)
+            Ok(child)
+        },
+        _ => Error(MissingTarget(ordinal)),
+    }
+}
+
+fn arena_put_node(
+    mut w: std.json.WorkBudget,
+    mut arena: PatchArena,
+    tokens: TokenList,
+    node_id: u64,
+    height: u64,
+    max_depth: u64,
+    add: bool,
+    ordinal: u64,
+) -> Result[(), PatchError] {
+    let n = list.len(tokens.spans)
+    if n > max_depth || height > max_depth - n {
+        return Error(Deep(Depth(ordinal)))
+    }
+    if n == 0 {
+        arena.nodes[node_id].parent = NONE_ID
+        arena.nodes[node_id].key_start = 0
+        arena.nodes[node_id].key_end = 0
+        arena.nodes[node_id].next_sibling = NONE_ID
+        arena.root = node_id
+        return Ok(())
+    }
+    let parent = arena_lookup(arena, tokens, n - 1, ordinal)?
+    let last = token_at(tokens, n - 1)
+    match arena.nodes[parent].kind {
+        JsonObject => {
+            let key_start = list.len(arena.text)
+            std.json.work_append_bytes(mut w, mut arena.text, string.as_bytes(last)) ?=> Deep
+            let key_end = list.len(arena.text)
+            arena.nodes[node_id].key_start = key_start
+            arena.nodes[node_id].key_end = key_end
+            match arena_find_member(arena, parent, last, ordinal)? {
+                Some((prev, old)) => arena_replace_child(mut arena, parent, prev, old, node_id),
+                None => {
+                    if !add {
+                        return Error(MissingTarget(ordinal))
+                    }
+                    arena_attach_last(mut arena, parent, node_id)
+                },
+            }
+            Ok(())
+        },
+        JsonArray => {
+            arena.nodes[node_id].key_start = 0
+            arena.nodes[node_id].key_end = 0
+            let idx = patch_index(last, arena.nodes[parent].child_count, add, ordinal)?
+            let (prev, cur) = arena_array_at(arena, parent, idx)
+            if add {
+                arena_insert_before(mut arena, parent, prev, cur, node_id)
+            } else {
+                arena_replace_child(mut arena, parent, prev, cur, node_id)
+            }
+            Ok(())
+        },
+        _ => Error(MissingTarget(ordinal)),
+    }
+}
+
+fn deep_patch_step(
+    max_depth: u64,
+    mut w: std.json.WorkBudget,
+    mut arena: PatchArena,
+    ops: std.json.DeepDocument,
+    op_id: std.json.NodeId,
+    ordinal: u64,
+) -> Result[(), PatchError] {
+    if kind(ops, op_id) != JsonObject {
+        return Error(InvalidOperation(ordinal))
+    }
+    let name_id = deep_op_required(mut w, ops, op_id, "op", ordinal)?
+    if kind(ops, name_id) != JsonString {
+        return Error(InvalidOperation(ordinal))
+    }
+    let name_bytes = deep_doc_decode_str(mut w, ops, name_id)?
+    let path = deep_op_path(mut w, ops, op_id, "path", ordinal)
+    let action_text = match string.view_utf8(name_bytes) {
+        Some(v) => v,
+        None => fail("decoded op name is UTF-8"),
+    }
+    let res = match take path {
+        Ok(take tokens) => {
+            let step = deep_patch_apply(
+                mut w,
+                mut arena,
+                ops,
+                op_id,
+                action_text,
+                tokens,
+                max_depth,
+                ordinal,
+            )
+            token_list_release(mut w, take tokens)
+            step
+        },
+        Error(take e) => Error(take e),
+    }
+    std.json.work_release_seq(mut w, take name_bytes)
+    res
+}
+
+fn deep_patch_apply(
+    mut w: std.json.WorkBudget,
+    mut arena: PatchArena,
+    ops: std.json.DeepDocument,
+    op_id: std.json.NodeId,
+    action: String,
+    tokens: TokenList,
+    max_depth: u64,
+    ordinal: u64,
+) -> Result[(), PatchError] {
+    let path_len = list.len(tokens.spans)
+    if path_len == 0 {
+        if action == "add" {
+            let val_id = deep_op_required(mut w, ops, op_id, "value", ordinal)?
+            let h = deep_doc_height(ops, val_id)
+            if h > max_depth {
+                return Error(Deep(Depth(ordinal)))
+            }
+            let imported = arena_import(max_depth, mut w, mut arena, ops, val_id, ordinal)?
+            arena.root = imported
+            return Ok(())
+        }
+        if action == "remove" {
+            if arena.root != NONE_ID {
+                arena.root = NONE_ID
+                return Ok(())
+            }
+            return Error(MissingTarget(ordinal))
+        }
+    }
+    if arena.root == NONE_ID {
+        return Error(MissingTarget(ordinal))
+    }
+    if action == "add" || action == "replace" {
+        let val_id = deep_op_required(mut w, ops, op_id, "value", ordinal)?
+        let h = deep_doc_height(ops, val_id)
+        if path_len > max_depth || h > max_depth - path_len {
+            return Error(Deep(Depth(ordinal)))
+        }
+        let imported = arena_import(max_depth, mut w, mut arena, ops, val_id, ordinal)?
+        return arena_put_node(
+            mut w,
+            mut arena,
+            tokens,
+            imported,
+            h,
+            max_depth,
+            action == "add",
+            ordinal,
+        )
+    }
+    if action == "remove" {
+        let _ = arena_remove_at(mut arena, tokens, ordinal)?
+        return Ok(())
+    }
+    if action == "test" {
+        let expected = deep_op_required(mut w, ops, op_id, "value", ordinal)?
+        let target = arena_lookup(arena, tokens, path_len, ordinal)?
+        if !arena_equal_deep(mut w, arena, target, ops, expected)? {
+            return Error(TestFailed(ordinal))
+        }
+        return Ok(())
+    }
+    if action != "copy" && action != "move" {
+        return Error(InvalidOperation(ordinal))
+    }
+    let from = deep_op_path(mut w, ops, op_id, "from", ordinal)?
+    let res = if action == "copy" {
+        let src_result = arena_lookup(arena, from, list.len(from.spans), ordinal)
+        match src_result {
+            Ok(src_id) => {
+                let h = arena_height(arena, src_id)
+                if path_len > max_depth || h > max_depth - path_len {
+                    Error(Deep(Depth(ordinal)))
+                } else {
+                    match arena_copy(mut w, mut arena, src_id) {
+                        Ok(
+                            copied,
+                        ) => arena_put_node(
+                            mut w,
+                            mut arena,
+                            tokens,
+                            copied,
+                            h,
+                            max_depth,
+                            true,
+                            ordinal,
+                        ),
+                        Error(take e) => Error(take e),
+                    }
+                }
+            },
+            Error(take e) => Error(take e),
+        }
+    } else if deep_tokens_prefix(from, tokens) {
+        if list.len(from.spans) < path_len {
+            Error(MoveIntoChild(ordinal))
+        } else {
+            match arena_lookup(arena, from, list.len(from.spans), ordinal) {
+                Ok(_) => Ok(()),
+                Error(take e) => Error(take e),
+            }
+        }
+    } else {
+        match arena_remove_at(mut arena, from, ordinal) {
+            Ok(moved) => {
+                let h = arena_height(arena, moved)
+                arena_put_node(mut w, mut arena, tokens, moved, h, max_depth, true, ordinal)
+            },
+            Error(take e) => Error(take e),
+        }
+    }
+    token_list_release(mut w, take from)
+    res
+}
+
+type KeyMatch {
+    start: u64,
+    end: u64,
+    child: std.json.NodeId
+}
+
+fn compare_keys(arena: PatchArena, a: u64, b: u64) -> Order noalloc {
+    let x = arena.nodes[a]
+    let y = arena.nodes[b]
+    list.compare_bytes(
+        list.slice(arena.text, x.key_start, x.key_end),
+        list.slice(arena.text, y.key_start, y.key_end),
+    )
+}
+
+fn equal_members(
+    mut w: std.json.WorkBudget,
+    arena: PatchArena,
+    a: ArenaNode,
+    ops: std.json.DeepDocument,
+    b: std.json.NodeId,
+    mut stack: List[(u64, std.json.NodeId)],
+) -> Result[bool, PatchError] {
+    let mut keys: Bytes = []
+    let mut left: List[u64] = []
+    let mut right: List[KeyMatch] = []
+    let mut ac = a.first_child
+    let mut bc = std.json.first_child(ops, b)
+    while let Some(child) = bc {
+        if ac == NONE_ID {
+            return Ok(false)
+        }
+        let start = list.len(keys)
+        std.json.work_unquote(mut w, mut keys, member_key(ops, child)) ?=> Deep
+        let key = KeyMatch(start, end: list.len(keys), child)
+        std.json.work_push(mut w, mut right, key) ?=> Deep
+        std.json.work_push(mut w, mut left, ac) ?=> Deep
+        ac = arena.nodes[ac].next_sibling
+        bc = std.json.next_sibling(ops, b, child)
+    }
+    if ac != NONE_ID {
+        return Ok(false)
+    }
+    list.sort(
+        mut left,
+        fn(x: u64, y: u64) -> Order {
+            compare_keys(arena, x, y)
+        },
+    )
+    list.sort(
+        mut right,
+        fn(x: KeyMatch, y: KeyMatch) -> Order {
+            list.compare_bytes(list.slice(keys, x.start, x.end), list.slice(keys, y.start, y.end))
+        },
+    )
+    for i in 0 .. list.len(left) {
+        let x = arena.nodes[left[i]]
+        let y = right[i]
+        if (i > 0 && compare_keys(arena, left[i - 1], left[i]) == Equal)
+            || list.compare_bytes(
+                list.slice(arena.text, x.key_start, x.key_end),
+                list.slice(keys, y.start, y.end),
+            )
+                != Equal {
+            return Ok(false)
+        }
+        std.json.work_push(mut w, mut stack, (left[i], y.child)) ?=> Deep
+    }
+    std.json.work_release_seq(mut w, take left)
+    std.json.work_release_seq(mut w, take right)
+    std.json.work_release_seq(mut w, take keys)
+    Ok(true)
+}
+
+fn arena_equal_deep(
+    mut w: std.json.WorkBudget,
+    arena: PatchArena,
+    a_root: u64,
+    ops: std.json.DeepDocument,
+    b_root: std.json.NodeId,
+) -> Result[bool, PatchError] {
+    let mut stack: List[(u64, std.json.NodeId)] = []
+    let mut scratch: Bytes = []
+    std.json.work_push(mut w, mut stack, (a_root, b_root)) ?=> Deep
+    while let Some((a_id, b)) = list.pop(mut stack) {
+        let a = arena.nodes[a_id]
+        if a.kind != kind(ops, b) {
+            return Ok(false)
+        }
+        match a.kind {
+            JsonNull => {},
+            JsonBool => if (a.val_start != 0) != (node_raw(ops, b) == "true") {
+                return Ok(false)
+            },
+            JsonNumber => if !patch_number_equal(
+                arena_text_view(arena, a.val_start, a.val_end),
+                node_raw(ops, b),
+            ) {
+                return Ok(false)
+            },
+            JsonString => {
+                list.clear(mut scratch)
+                std.json.work_unquote(mut w, mut scratch, node_raw(ops, b)) ?=> Deep
+                if list.compare_bytes(list.slice(arena.text, a.val_start, a.val_end), scratch)
+                    != Equal {
+                    return Ok(false)
+                }
+            },
+            JsonArray => {
+                let mut ac = a.first_child
+                let mut bc = std.json.first_child(ops, b)
+                while let Some(child) = bc {
+                    if ac == NONE_ID {
+                        return Ok(false)
+                    }
+                    std.json.work_push(mut w, mut stack, (ac, child)) ?=> Deep
+                    ac = arena.nodes[ac].next_sibling
+                    bc = std.json.next_sibling(ops, b, child)
+                }
+                if ac != NONE_ID {
+                    return Ok(false)
+                }
+            },
+            JsonObject => if !equal_members(mut w, arena, a, ops, b, mut stack)? {
+                return Ok(false)
+            },
+        }
+    }
+    std.json.work_release_seq(mut w, take scratch)
+    std.json.work_release_seq(mut w, take stack)
+    Ok(true)
+}
+
+fn arena_measure_output(arena: PatchArena) -> Option[u64] noalloc {
+    let mut pos = walk(arena.root)
+    let mut n = 0u64
+    while pos.id != NONE_ID {
+        let node = arena.nodes[pos.id]
+        if !pos.closing && node.parent != NONE_ID {
+            let parent = arena.nodes[node.parent]
+            if parent.first_child != pos.id {
+                n = int.checked_add(n, 1)?
+            }
+            if parent.kind == JsonObject {
+                let key = arena_text_view(arena, node.key_start, node.key_end)
+                n = int.checked_add(n, std.json.quoted_length(key)?)?
+                n = int.checked_add(n, 1)?
+            }
+        }
+        let width: u64 = match node.kind {
+            JsonNull => 4,
+            JsonBool => if node.val_start != 0 {
+                4
+            } else {
+                5
+            },
+            JsonNumber => node.val_end - node.val_start,
+            JsonString => std
+                .json
+                .quoted_length(arena_text_view(arena, node.val_start, node.val_end))?,
+            JsonArray | JsonObject => 1,
+        }
+        n = int.checked_add(n, width)?
+        advance(arena, mut pos)
+    }
+    Some(n)
+}
+
+fn arena_emit_document(
+    mut t: std.json.Traversal,
+    arena: PatchArena,
+) -> Result[std.json.DeepDocument, PatchError] {
+    let Some(size) = arena_measure_output(arena) else {
+        return Error(Deep(Overflow))
+    }
+    let mut out: Bytes = []
+    list.try_reserve(mut out, size) ?=> |c| Deep(Workspace(c))
+    let mut pos = walk(arena.root)
+    while pos.id != NONE_ID {
+        let node = arena.nodes[pos.id]
+        if !pos.closing && node.parent != NONE_ID {
+            let parent = arena.nodes[node.parent]
+            if parent.first_child != pos.id {
+                list.push(mut out, b',')
+            }
+            if parent.kind == JsonObject {
+                std.json.append_quoted(
+                    mut out,
+                    arena_text_view(arena, node.key_start, node.key_end),
+                )
+                list.push(mut out, b':')
+            }
+        }
+        match node.kind {
+            JsonNull => list.append(mut out, b"null"),
+            JsonBool => list.append(
+                mut out,
+                if node.val_start != 0 {
+                    b"true"
+                } else {
+                    b"false"
+                },
+            ),
+            JsonNumber => list.append(
+                mut out,
+                list.slice(arena.text, node.val_start, node.val_end),
+            ),
+            JsonString => std.json.append_quoted(
+                mut out,
+                arena_text_view(arena, node.val_start, node.val_end),
+            ),
+            JsonArray => list.push(
+                mut out,
+                if pos.closing {
+                    b']'
+                } else {
+                    b'['
+                },
+            ),
+            JsonObject => list.push(
+                mut out,
+                if pos.closing {
+                    b'}'
+                } else {
+                    b'{'
+                },
+            ),
+        }
+        advance(arena, mut pos)
+    }
+    let source = match string.from_utf8(take out) {
+        Ok(take text) => take text,
+        Error(_) => fail("emitted JSON document is UTF-8"),
+    }
+    let doc = std.json.parse_with(mut t, take source) ?=> Deep
+    Ok(take doc)
+}

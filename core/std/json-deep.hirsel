@@ -1,4 +1,4 @@
-// Iterative, caller-funded deep JSON traversal, document, patch and typed wire operations.
+// Iterative, caller-funded deep JSON traversal, document and typed wire operations.
 // Ordinary compact JSON (depth 128) and B-4/external typed JSON (depth 64) stay unchanged.
 
 /// Depth and total traversal workspace bounds for deep JSON operations.
@@ -17,7 +17,6 @@ pub type DeepError =
     | Syntax(Error)
     | Typed(TypedError)
     | Write(TypedWriteError)
-    | Patch(PatchError)
 
 type DeepFrame: plain + send {
     kind: u8,
@@ -89,12 +88,18 @@ pub fn traversal(limits: DeepLimits) -> Result[Traversal, DeepError] {
 
 // WorkBudget enforces `limits.work_bytes - fixed_bytes` on temporary scratch
 // without charging separately-accounted document or output buffers.
-type WorkBudget {
+pub opaque type WorkBudget {
     limit: u64,
     used: u64
 }
 
-fn work_budget(t: Traversal) -> WorkBudget noalloc {
+/// The limits used to construct this traversal.
+pub fn traversal_limits(t: Traversal) -> DeepLimits noalloc {
+    t.limits
+}
+
+/// Starts one operation with the space left after the traversal's fixed reservation.
+pub fn work_budget(t: Traversal) -> WorkBudget noalloc {
     WorkBudget(limit: t.extra_bytes, used: 0)
 }
 
@@ -152,19 +157,22 @@ fn work_reserve_seq[T](mut w: WorkBudget, mut xs: List[T], add: u64) -> Result[(
     Ok(())
 }
 
-fn work_release_seq[T](mut w: WorkBudget, xs: List[T]) noalloc {
+/// Drops a temporary list and returns its capacity to the budget that funded it.
+pub fn work_release_seq[T: noalloc_drop](mut w: WorkBudget, take xs: List[T]) noalloc {
     if let Some(c) = charge.seq(bytes[T], list.capacity(xs)) {
         w.used = int.saturating_sub(w.used, c)
     }
 }
 
-fn work_push[T](mut w: WorkBudget, mut xs: List[T], take item: T) -> Result[(), DeepError] {
+/// Grows a temporary list, charging the peak while both allocations are live.
+pub fn work_push[T](mut w: WorkBudget, mut xs: List[T], take item: T) -> Result[(), DeepError] {
     work_reserve_seq(mut w, mut xs, 1)?
     list.push(mut xs, take item)
     Ok(())
 }
 
-fn work_append_bytes(mut w: WorkBudget, mut dst: Bytes, src: Bytes) -> Result[(), DeepError] {
+/// Appends bytes to a temporary buffer under the same growth rules as work_push.
+pub fn work_append_bytes(mut w: WorkBudget, mut dst: Bytes, src: Bytes) -> Result[(), DeepError] {
     work_reserve_seq(mut w, mut dst, list.len(src))?
     list.append(mut dst, src)
     Ok(())
@@ -205,6 +213,19 @@ fn work_clone_bytes(mut w: WorkBudget, b: Bytes) -> Result[(Bytes, u64), DeepErr
     Ok((take cloned, actual))
 }
 
+/// Appends the decoded bytes of one quoted string to a workspace buffer.
+pub fn work_unquote(mut w: WorkBudget, mut dst: Bytes, s: String) -> Result[(), DeepError] {
+    if at(s, 0) != b'"' {
+        return Error(Syntax(WrongKind(0)))
+    }
+    let mut end = 0u64
+    let _ = string_size(s, mut end) ?=> Syntax
+    if end != string.byte_len(s) {
+        return Error(Syntax(Syntax(end)))
+    }
+    work_decode_into(mut w, mut dst, s, 1)
+}
+
 fn work_decode_into(
     mut w: WorkBudget,
     mut dst: Bytes,
@@ -232,7 +253,7 @@ fn work_decode_into(
     Ok(())
 }
 
-// Tracked maps for duplicate-key detection and object comparison inside WorkBudget.
+// Tracked maps for duplicate-key detection inside WorkBudget.
 type DeepStrSet {
     entries: Map[String, ()],
     cap: u64,
@@ -323,53 +344,6 @@ fn deep_bytes_set_release(mut w: WorkBudget, set: DeepBytesSet) noalloc {
         w.used = int.saturating_sub(w.used, mc)
     }
     w.used = int.saturating_sub(w.used, set.key_bytes)
-}
-
-type DeepKeyMap {
-    entries: Map[String, u64],
-    cap: u64,
-    key_bytes: u64
-}
-
-fn deep_key_map_new() -> DeepKeyMap noalloc {
-    DeepKeyMap(entries: map.new(), cap: 0, key_bytes: 0)
-}
-
-fn deep_key_map_insert(
-    mut w: WorkBudget,
-    mut m: DeepKeyMap,
-    key: String,
-    value: u64,
-) -> Result[bool, DeepError] {
-    if map.contains(m.entries, key) {
-        return Ok(false)
-    }
-    let kb = work_seq_charge(bytes[u8], string.byte_len(key))?
-    if map.len(m.entries) == m.cap {
-        let next_cap = if m.cap == 0 {
-            4u64
-        } else {
-            work_checked_mul(m.cap, 2)?
-        }
-        let old_mc = work_map_charge(bytes[String], bytes[u64], m.cap)?
-        let new_mc = work_map_charge(bytes[String], bytes[u64], next_cap)?
-        let peak = work_checked_add(new_mc, kb)?
-        work_check(w, peak)?
-        map.try_reserve(mut m.entries, 1) ?=> Workspace
-        w.used = (w.used - old_mc) + new_mc
-        m.cap = next_cap
-    }
-    let (take owned, actual_kb) = work_clone_string(mut w, key)?
-    m.key_bytes += actual_kb
-    map.insert(mut m.entries, take owned, value)
-    Ok(true)
-}
-
-fn deep_key_map_release(mut w: WorkBudget, m: DeepKeyMap) noalloc {
-    if let Some(mc) = charge.map(bytes[String], bytes[u64], m.cap) {
-        w.used = int.saturating_sub(w.used, mc)
-    }
-    w.used = int.saturating_sub(w.used, m.key_bytes)
 }
 
 /// Computes the same compact logical size as `size`, iteratively up to `t`'s depth.
@@ -647,6 +621,14 @@ pub fn node_kind(doc: DeepDocument, id: NodeId) -> Option[ValueKind] noalloc {
         return None
     }
     Some(doc.nodes[id.index].kind)
+}
+
+/// Parent of a non-root node, or None for the root or an invalid handle.
+pub fn parent(doc: DeepDocument, id: NodeId) -> Option[NodeId] noalloc {
+    if id.index == 0 || id.index >= list.len(doc.nodes) {
+        return None
+    }
+    Some(NodeId(index: doc.nodes[id.index].parent))
 }
 
 /// First child of `id` in `doc`, or None for scalars, empty containers, or invalid `id`.

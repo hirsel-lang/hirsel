@@ -291,40 +291,14 @@ The quote includes both blocks at admission. It uses `charge.seq` and
 `charge.map` for element sizes, map entry overhead and rounding. An empty
 buffer costs zero. [Logical charges and growth](../../../docs/spec/budgets.md#mem-24-logical-charges)
 
-## JSON Schema
+## Prepared wire plans
 
-`json.schema(mut out, format, annotations)` appends a JSON Schema draft
-2020-12 document to Bytes. Use an empty list to omit descriptions.
-Each annotation pairs an RFC 6901 JSON Pointer to a schema object with its
-description. For example, `""` selects the root and `"/properties/query"`
-selects the schema for the record's `query` field. Escape `~` as `~0` and
-`/` as `~1` in path segments. If a pointer does not select a schema object or
-appears twice, the call returns `UnknownAnnotation` or `DuplicateAnnotation`
-and leaves `out` intact.
-
-Record schemas from `typed()` and `interop(RejectUnknown)` set
-`additionalProperties` to false. `interop(IgnoreUnknown)` omits that keyword
-for records. String maps in either external plan still use the map value's
-schema for `additionalProperties`. Fields with a
-declared default and optional fields may be absent. Unit variants are tag
-strings. Payload variants are single-member objects keyed by the tag. The value
-is an object when the variant names its fields, even one:
-`{"Transfer": {"from": "a", "to": "b"}}` for `Transfer(from: String, to: String)`,
-under the same rules for unknown, missing and repeated members as a record,
-and none of them has a default. Without names, one field is the value itself and
-several are a fixed-length array in declaration order. A Result
-uses an `ok` or `error` member. Tuple schemas use `prefixItems` and fix
-`minItems` and `maxItems` to the tuple arity. Recursive and shared shapes use
-local references. A pointer to a reference can give that occurrence its own
-description.
-
-The schema describes parsed JSON values. Integer schemas carry the type's
-range. An f32 schema excludes magnitudes from 2^128 - 2^103 up, the first
-value that rounds past the largest finite f32 under ties to even. Numeric
-keywords see values, not spellings, so the schema cannot refuse `1.0`, `1e0`
-or `-0` for an integer. The decoder also checks the input's number
-spellings, finite float conversion, duplicate members and map keys, nesting
-and allocation limits, and codec `via` constraints.
+`json.plan(format)` shares the prepared `JsonPlan` without rebuilding the
+codec graph. It retains the resolved wire names and unknown-member policy.
+Use `field_default` for a field's original codec bytes and `untagged_children`
+for a sum's variant shapes in declaration order. The
+[JSON Schema export library](../../programs/runner/json_schema_export/README.md)
+writes draft 2020-12 documents from these plans.
 
 ## Documents, callback readers and writers
 
@@ -388,30 +362,14 @@ Capacity. A quoted string appends its opening quote, each unescaped run
 or escape, and its closing quote as separate requests. An object member
 writes its key this way before appending the colon.
 
-## JSON Patch
-
-`std.json.patch(r, input, operations)` applies an RFC 6902 array in order.
-Its `add`, `remove`, `replace`, `move`, `copy` and `test` operations take
-RFC 6901 pointers. The empty pointer addresses the root. Array additions
-insert before the given index or append at the array length or `-`.
-A move resolves its destination after removing the source.
-
-The function borrows both inputs. It edits a private tree and publishes the
-result into `r` after all operations have succeeded. `Ok(None)` represents
-a removed root, and a later root add can restore a document in the same
-patch. An error publishes nothing. Operation errors carry a zero-based index.
-An operation can have extra fields. Duplicate required fields and paths to
-ambiguous object members fail.
-
-The `test` operation compares numbers by exact decimal value, strings by
-decoded code points, arrays in order, and objects by their uniquely named
-members in any order. Results keep number spellings, object member order and
-the JSON document's nesting limit. Working allocations include the editable
-tree, copies requested by the patch, and a serialization of the final result.
+The [JSON Patch library](../../../tools/toolchain-dist/ready/json_patch/README.md)
+edits compact and deep documents using RFC 6902. `pointer_unescape` decodes
+a single RFC 6901 reference token. `quoted_length` gives the exact output
+size of `append_quoted`, including both delimiters.
 
 ## Prepaid deep JSON traversal
 
-Ordinary compact JSON (`size`, `parse`, `skip_value`, `parse_tree`, `patch`)
+Ordinary compact JSON (`size`, `parse`, `skip_value`, `parse_tree`)
 keeps its 128-container limit, and typed/B-4 JSON keeps its 64-container limit
 and 1024-byte inline writer cursor. When an application needs deeper nesting, it
 purchases explicit traversal workspace with `DeepLimits(depth, work_bytes)`.
@@ -420,7 +378,7 @@ purchases explicit traversal workspace with `DeepLimits(depth, work_bytes)`.
 simultaneously open JSON containers (depth zero permits scalars only).
 `traversal(limits)` reserves those fixed frames upfront and bounds all temporary
 width-dependent workspace (indexes, duplicate-key tables, record reordering,
-path stacks, and patch arenas) within `limits.work_bytes`. Document and output
+and path stacks) within `limits.work_bytes`. Document and output
 storage remain separately charged. A `Traversal` resets its stack on every
 return and can be reused after errors.
 
@@ -430,13 +388,9 @@ return and can be reused after errors.
 - `parse_with(mut t, take s)` retains the validated source once with a flat
   preorder node table (`DeepDocument`). Quote its storage separately with
   `document_bytes(nodes, source_capacity)`. Navigate with `root`, `node_count`,
-  `node_kind`, checked `first_child` and `next_sibling`, `raw`, and `key_raw`.
+  `node_kind`, checked `parent`, `first_child` and `next_sibling`, `raw`, and `key_raw`.
 - `parse_tree_with(mut t, s, before, make, wrap)` folds `s` iteratively in the
   same preorder/postorder sequence as `parse_tree`.
-- `patch_with(mut t, input, ops)` applies an RFC 6902 array iteratively in a
-  flat edit arena, bounding interim depth (`parent_depth + moved_subtree_height`)
-  on every add, replace, copy, and move, and publishing only a complete new
-  `DeepDocument` (or `None` when the root is removed).
 - `wire_bytes_with`, `wire_length_with`, `write_wire_with`, `typed_length_with`,
   and `write_typed_with` perform iterative deep codec-wire conversions with
   preflight validation before streaming callbacks and `wire_bytes_budget_with`
@@ -445,3 +399,10 @@ return and can be reused after errors.
   purchased depth is refused with `Typed(Input(offset, pointer, DepthLimit))`,
   at the bracket that opens the container.
 
+For a custom traversal, `traversal_limits(t)` returns the declared limits.
+Start one `work_budget(t)` per operation. Grow initially empty temporary
+lists with `work_push` and byte buffers with `work_append_bytes` or
+`work_unquote`. The latter decodes a complete quoted JSON string, including
+a token from `key_raw`. Retire a buffer once with `work_release_seq`
+when it goes out of scope. The budget counts both allocations during growth
+and returns `Workspace` if the peak would exceed the available space.
