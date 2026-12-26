@@ -856,7 +856,11 @@ pub fn live_reset_resubscribe_events_latest_and_malformed_unit(
     Ok(())
 }
 
-fn anon_switch_peer(take inbox: Inbox[std.wsock.Dial], clock: Clock) waits {
+fn anon_switch_peer(
+    take inbox: Inbox[std.wsock.Dial],
+    clock: Clock,
+    take stalled: Option[Sender[()]],
+) waits {
     let (take r1, take w1, take out1) = q2b_handshake(inbox, clock, 1u8, b"anon-a")
     let mut r = take r1
     let mut w = take w1
@@ -866,6 +870,21 @@ fn anon_switch_peer(take inbox: Inbox[std.wsock.Dial], clock: Clock) waits {
         fail("anon-a expected first call 0x01")
     }
     let _ = (take r, take w, take out)
+    if let Some(take signal) = take stalled {
+        let mut pending = script_accept(inbox, clock)
+        result.unwrap(channel.send(signal, ()))
+        if let Ok(
+            _,
+        ) = wire_client.receive(
+            mut pending.reader,
+            mut pending.writer,
+            mut pending.out,
+            clock,
+            Never,
+        ) {
+            fail("cancelled handshake received another frame")
+        }
+    }
     let (take r2, take w2, take out2) = q2b_handshake(inbox, clock, 1u8, b"anon-b")
     let mut r2m = take r2
     let mut w2m = take w2
@@ -894,8 +913,26 @@ pub fn live_anonymous_caller_switch(
     clock: Clock,
     random: Random,
 ) -> Result[(), ()] waits {
+    anonymous_switch_receipt(tasks, clock, random, false)
+    Ok(())
+}
+
+fn anonymous_switch_receipt(tasks: Tasks, clock: Clock, random: Random, cancel: bool) waits {
     let (dialer, take inbox) = result.unwrap(std.wsock.dials(4u64))
-    let peer = task.spawn(tasks, bytes 1048576u64, take inbox, clock, anon_switch_peer)
+    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let stalled = if cancel {
+        Some(take tx)
+    } else {
+        None
+    }
+    let peer = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        take inbox,
+        clock,
+        take stalled,
+        anon_switch_peer,
+    )
     let (wake_tx, wake_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
     let access = default_access(Dial(dialer), Anonymous)
     let limits = default_limits(Anonymous)
@@ -915,6 +952,10 @@ pub fn live_anonymous_caller_switch(
     let (_, i1) = result.unwrap(submit_call(mut s, 1u32, b"\x01", None, None))
     let (_, i2) = result.unwrap(submit_call(mut s, 1u32, b"\x02", None, None))
     let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+    if cancel {
+        result.unwrap(channel.receive_until(rx, At(clock, until)))
+        let _ = result.unwrap(submit_reconnect(mut s))
+    }
     let mut saw_i1_unknown = false
     let mut saw_i2_ok = false
     while !saw_i1_unknown || !saw_i2_ok {
@@ -923,9 +964,11 @@ pub fn live_anonymous_caller_switch(
                 if let UnitBatch(_, _, _, fates) = publication(p).unit {
                     for f in fates {
                         if f.intent == i1 {
-                            if let FateLocallyUnknown = f.outcome {
-                                saw_i1_unknown = true
+                            let FateLocallyUnknown = f.outcome else {
+                                fail("caller switch changed the lost call's fate")
                             }
+                            assert(!saw_i1_unknown)
+                            saw_i1_unknown = true
                         } else if f.intent == i2 {
                             if let FateRunner(Returned(_), 1u64) = f.outcome {
                                 saw_i2_ok = true
@@ -945,9 +988,31 @@ pub fn live_anonymous_caller_switch(
     if list.len(pending(s)) != 1u64 || pending(s)[0u64].intent != i1 {
         fail("expected only i1 retained after anonymous switch")
     }
-    let _ = close(take s)
+    if cancel {
+        let stale = result.unwrap(submit_acknowledge(mut s, i2))
+        loop {
+            match pull(mut s, limits.hard) {
+                Notice(CommandRefused(t, RefusedUnknownIntent)) if t == stale => break,
+                Notice(_) => fail("stale acknowledgment was not refused"),
+                Page(take p) => {
+                    release(take p)
+                    fail("unexpected publication after settlement")
+                },
+                NeedBudget(_) => fail("unexpected NeedBudget"),
+                Empty => {
+                    let _ = result.unwrap(channel.receive_until(wake_rx, At(clock, until)))
+                },
+            }
+        }
+        assert(option.unwrap(pending_arguments_authorized(s, i1)) == b"\x01")
+    }
+    let report = close(take s)
+    assert(list.len(report.owed) == 0u64 && list.len(report.retained) == 1u64)
+    assert(report.retained[0u64].intent == i1)
+    let PhaseRetained(FateLocallyUnknown) = report.retained[0u64].phase else {
+        fail("caller switch lost the retained unknown fate")
+    }
     result.unwrap(task.join(take peer))
-    Ok(())
 }
 
 fn offline_sent(pending: List[PendingIntent], id: IntentId, position: u64) -> bool noalloc {
@@ -1062,32 +1127,129 @@ fn offline_local_receipt(tasks: Tasks, clock: Clock, random: Random) waits {
         fail("lost local call was not retained as LocallyUnknown")
     }
     result.unwrap(task.join(take peer))
-    offline_local_transition(intent, id)
 }
 
-fn offline_local_transition(intent: IntentId, id: u64) {
-    let caller = store.Caller(issuer: 2u8, subject: b"local")
-    let mut flights: List[
-        StoredFlight,
+fn disconnect_sample(id: u64, take state: FlightState) -> StoredFlight {
+    StoredFlight(
+        intent: client.IntentId(id),
+        queue: b"q",
+        order: id,
+        slot: 1u32,
+        entry_key: b"key",
+        arg: b"arg",
+        submitted_mono_ns: 7u64,
+        deadline_mono_ns: Some(19u64),
+        state: take state,
+    )
+}
+
+fn disconnect_call(kind: FlightKind, caller: store.Caller, id: u64) -> KeyedFlightCall {
+    KeyedFlightCall(
+        kind,
+        caller: clone(caller),
+        stream: store.StreamId(t: 8u64, n: id),
+        p: id + 10u64,
+    )
+}
+
+fn disconnect_receipt(path: DisconnectPath) {
+    let caller = store.Caller(issuer: 2u8, subject: b"original")
+    let routes: List[
+        FlightRoute,
+    ] = [KeyedFlightRoute(FlightOneShot), KeyedFlightRoute(FlightTransaction), LocalFlightRoute]
+    let states: List[
+        FlightState,
     ] = [
-        StoredFlight(
-            intent,
-            queue: b"q",
-            order: 1u64,
-            slot: 2u32,
-            entry_key: b"q2b_unrec",
-            arg: b"\x04",
-            submitted_mono_ns: 0u64,
-            deadline_mono_ns: None,
-            state: FlightLocalSent(clone(caller), id),
-        ),
+        FlightQueued(routes[0u64], Some(clone(caller)), AskedFlightCredit),
+        FlightQueued(routes[1u64], Some(clone(caller)), AskedFlightCredit),
+        FlightQueued(routes[2u64], Some(clone(caller)), AskedFlightCredit),
+        FlightKeyedReady(disconnect_call(FlightOneShot, caller, 4u64), AskedFlightCredit),
+        FlightKeyedReady(disconnect_call(FlightTransaction, caller, 5u64), AskedFlightCredit),
+        FlightKeyedSent(disconnect_call(FlightTransaction, caller, 6u64)),
+        FlightKeyedSent(disconnect_call(FlightOneShot, caller, 7u64)),
+        FlightLocalSent(clone(caller), 27u64),
+        FlightRetained(Some(clone(caller)), FateLocalRefusal("prior")),
     ]
-    let fates = disconnect_flights(mut flights)
-    assert(list.len(flights) == 1u64 && list.len(fates) == 1u64)
-    assert(flights[0u64].intent == intent && fates[0u64].intent == intent)
-    if let FlightRetained(Some(owner), FateLocallyUnknown) = flights[0u64].state {
-        assert(owner == caller)
-    } else {
-        fail("loss did not retain the local transaction without its coordinates")
+    let mut flights: List[StoredFlight] = list.new()
+    for take state in take states {
+        let id = list.len(flights) + 1u64
+        list.push(mut flights, disconnect_sample(id, take state))
     }
+    let fates = disconnect_flights(mut flights, path)
+    if list.len(fates) != 2u64 || fates[0u64].intent.id != 7u64 || fates[1u64].intent.id != 8u64 {
+        fail("only the sent one-shot and local call may become unknown")
+    }
+    for fate in fates {
+        let FateLocallyUnknown = fate.outcome else {
+            fail("loss fabricated a known outcome")
+        }
+    }
+    assert(list.len(flights) == 8u64)
+    let credit = if path == RecoverableDisconnect {
+        NeedsFlightCredit
+    } else {
+        AskedFlightCredit
+    }
+    for i in 0 .. list.len(flights) {
+        let f = view flights[i]
+        let id = if i < 6u64 {
+            i + 1u64
+        } else {
+            i + 2u64
+        }
+        assert(f.intent.id == id && f.order == id && f.arg == b"arg")
+        assert(option.unwrap(flight_caller(f.state)) == caller)
+        let keyed_tx = id == 2u64 || id == 5u64 || id == 6u64
+        assert(flight_keyed_transaction(f.state) == keyed_tx)
+        assert(flight_transaction(f.state) == (keyed_tx || id == 3u64))
+        if i < 3u64 {
+            let FlightQueued(route, _, actual) = f.state else {
+                fail("disconnect dispatched a queued call")
+            }
+            assert(route == routes[i] && actual == credit)
+        } else if i < 6u64 {
+            let call = option.unwrap(keyed_in_flight(f.state))
+            assert(call.p == id + 10u64 && call.stream == store.StreamId(t: 8u64, n: id))
+            assert((call.kind == FlightTransaction) == keyed_tx)
+            if id == 6u64 && path == TerminalDisconnect {
+                let FlightKeyedSent(..) = f.state else {
+                    fail("terminal loss rewound a sent transaction")
+                }
+            } else {
+                let FlightKeyedReady(_, actual) = f.state else {
+                    fail("missing ready call")
+                }
+                assert(actual == credit)
+            }
+        } else if id == 8u64 {
+            let FlightRetained(Some(_), FateLocallyUnknown) = f.state else {
+                fail("local loss did not retain the unknown outcome")
+            }
+        } else {
+            let FlightRetained(Some(_), FateLocalRefusal(why)) = f.state else {
+                fail("disconnect overwrote a retained refusal")
+            }
+            assert(why == "prior")
+        }
+    }
+    assert(list.len(disconnect_flights(mut flights, TerminalDisconnect)) == 0u64)
+    let owed = collect_owed_recoveries(flights)
+    assert(list.len(owed) == 2u64)
+    for i in 0 .. list.len(owed) {
+        let id = i + 5u64
+        assert(owed[i].intent.id == id && owed[i].caller == caller)
+        assert(owed[i].stream == store.StreamId(t: 8u64, n: id) && owed[i].p == id + 10u64)
+    }
+}
+
+@test
+pub fn live_disconnect_fates_and_identities(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    disconnect_receipt(RecoverableDisconnect)
+    disconnect_receipt(TerminalDisconnect)
+    anonymous_switch_receipt(tasks, clock, random, true)
+    Ok(())
 }

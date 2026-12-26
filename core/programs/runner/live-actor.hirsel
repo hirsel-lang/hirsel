@@ -429,7 +429,7 @@ fn flight_caller(state: FlightState) -> Option[View[store.Caller]] in state noal
         FlightKeyedSent(call) => Some(view call.caller),
         FlightLocalSent(caller, _) => Some(caller),
         FlightRetained(Some(caller), _) => Some(caller),
-        _ => None,
+        FlightQueued(_, None, _) | FlightRetained(None, _) => None,
     }
 }
 
@@ -462,44 +462,71 @@ fn keyed_in_flight(state: FlightState) -> Option[View[KeyedFlightCall]] in state
     match view state {
         FlightKeyedReady(call, _) => Some(call),
         FlightKeyedSent(call) => Some(call),
-        _ => None,
+        FlightQueued(..) | FlightLocalSent(..) | FlightRetained(..) => None,
+    }
+}
+
+type DisconnectPath: key = RecoverableDisconnect | TerminalDisconnect
+
+type FlightDisconnect: key =
+    RenewOneShot
+    | RenewTransaction
+    | RenewLocal
+    | RetryTransaction
+    | DropUnknown
+    | RetainUnknown
+    | KeepRetained
+
+fn flight_disconnect(state: FlightState) -> FlightDisconnect noalloc {
+    match state {
+        FlightQueued(route, ..) => match route {
+            KeyedFlightRoute(FlightOneShot) => RenewOneShot,
+            KeyedFlightRoute(FlightTransaction) => RenewTransaction,
+            LocalFlightRoute => RenewLocal,
+        },
+        FlightKeyedReady(call, ..) => match call.kind {
+            FlightOneShot => RenewOneShot,
+            FlightTransaction => RenewTransaction,
+        },
+        FlightKeyedSent(call) => match call.kind {
+            FlightOneShot => DropUnknown,
+            FlightTransaction => RetryTransaction,
+        },
+        FlightLocalSent(..) => RetainUnknown,
+        FlightRetained(..) => KeepRetained,
     }
 }
 
 fn flight_keyed_transaction(state: FlightState) -> bool noalloc {
-    match state {
-        FlightQueued(KeyedFlightRoute(FlightTransaction), ..) => true,
-        FlightKeyedReady(KeyedFlightCall(kind: FlightTransaction, ..), _) => true,
-        FlightKeyedSent(KeyedFlightCall(kind: FlightTransaction, ..)) => true,
-        _ => false,
+    match flight_disconnect(state) {
+        RenewTransaction | RetryTransaction => true,
+        RenewOneShot | RenewLocal | DropUnknown | RetainUnknown | KeepRetained => false,
     }
 }
 
 fn flight_transaction(state: FlightState) -> bool noalloc {
-    match state {
-        FlightQueued(LocalFlightRoute, ..) => true,
-        FlightLocalSent(..) => true,
-        _ => flight_keyed_transaction(state),
+    match flight_disconnect(state) {
+        RenewTransaction | RetryTransaction | RenewLocal | RetainUnknown => true,
+        RenewOneShot | DropUnknown | KeepRetained => false,
     }
 }
 
-fn flight_lost_on_disconnect(state: FlightState) -> bool noalloc {
-    match state {
-        FlightLocalSent(..) => true,
-        FlightKeyedSent(KeyedFlightCall(kind: FlightOneShot, ..)) => true,
-        _ => false,
-    }
-}
-
-fn collect_owed_recoveries[B: shareable + send, P: send](
-    a: ActorState[B, P],
-) -> List[RecoveryIdentity] {
+fn collect_owed_recoveries(intents: List[StoredFlight]) -> List[RecoveryIdentity] {
     let mut out: List[RecoveryIdentity] = list.new()
-    for f in a.calls.intents {
-        if let Some(
-            KeyedFlightCall(kind: FlightTransaction, caller, stream, p),
-        ) = keyed_in_flight(f.state) {
-            list.push(mut out, RecoveryIdentity(caller: clone(caller), intent: f.intent, stream, p))
+    for f in intents {
+        if let Some(call) = keyed_in_flight(f.state) {
+            match call.kind {
+                FlightOneShot => (),
+                FlightTransaction => list.push(
+                    mut out,
+                    RecoveryIdentity(
+                        caller: clone(call.caller),
+                        intent: f.intent,
+                        stream: call.stream,
+                        p: call.p,
+                    ),
+                ),
+            }
         }
     }
     take out
@@ -591,20 +618,25 @@ fn emit_capacity_end[B: shareable + send, P: send](
     }
     cancel_connect(mut a)
     let _ = client.client_disconnect(mut a.connection.client)
-    let owed = collect_owed_recoveries(a)
+    let owed = collect_owed_recoveries(a.calls.intents)
     let mut fates = take extra_fates
-    for i in 0 .. list.len(a.calls.intents) {
-        let f = view a.calls.intents[i]
-        if flight_lost_on_disconnect(f.state) {
-            let mut already = false
-            for existing in fates {
-                if existing.intent == f.intent {
-                    already = true
-                }
+    for f in a.calls.intents {
+        match flight_disconnect(f.state) {
+            RenewOneShot
+                | RenewTransaction
+                | RenewLocal
+                | RetryTransaction
+                | KeepRetained => continue,
+            DropUnknown | RetainUnknown => (),
+        }
+        let mut already = false
+        for existing in fates {
+            if existing.intent == f.intent {
+                already = true
             }
-            if !already {
-                list.push(mut fates, Fate(intent: f.intent, outcome: FateLocallyUnknown))
-            }
+        }
+        if !already {
+            list.push(mut fates, Fate(intent: f.intent, outcome: FateLocallyUnknown))
         }
     }
     let cap_end = CapacityEnd(required, hard: a.limits.hard, owed: take owed)
@@ -644,22 +676,7 @@ fn enter_terminal[B: shareable + send, P: send](
     }
     cancel_connect(mut a)
     let _ = client.client_disconnect(mut a.connection.client)
-    let mut fates: List[Fate] = list.new()
-    let mut kept: List[StoredFlight] = list.new()
-    let old = replace(mut a.calls.intents, list.new())
-    for take f in take old {
-        if flight_lost_on_disconnect(f.state) {
-            list.push(mut fates, Fate(intent: f.intent, outcome: FateLocallyUnknown))
-            if flight_transaction(f.state) {
-                let mut retained = take f
-                retain_flight(mut retained.state, FateLocallyUnknown)
-                list.push(mut kept, take retained)
-            }
-        } else {
-            list.push(mut kept, take f)
-        }
-    }
-    a.calls.intents = take kept
+    let fates = disconnect_flights(mut a.calls.intents, TerminalDisconnect)
     let reserve = a.limits.reserve
     let close_code = client.last_close_code(a.connection.client)
     a.connection.conn_state = StateClosed(clone_end_reason(reason))
@@ -766,32 +783,44 @@ fn drain_releases[B: shareable + send, P: send](mut a: ActorState[B, P]) {
     }
 }
 
-fn disconnect_flights(mut intents: List[StoredFlight]) -> List[Fate] {
+fn disconnect_flights(mut intents: List[StoredFlight], path: DisconnectPath) -> List[Fate] {
+    let recover = match path {
+        RecoverableDisconnect => true,
+        TerminalDisconnect => false,
+    }
     let mut fates: List[Fate] = list.new()
     let mut kept: List[StoredFlight] = list.new()
     let old = replace(mut intents, list.new())
     for take f in take old {
         let mut item = take f
-        let prior = replace(mut item.state, FlightRetained(None, FateLocallyUnknown))
-        item.state = match take prior {
-            FlightQueued(
-                route,
-                take caller,
-                _,
-            ) => FlightQueued(route, take caller, NeedsFlightCredit),
-            FlightKeyedReady(take call, _) => FlightKeyedReady(take call, NeedsFlightCredit),
-            FlightKeyedSent(
-                take call,
-            ) if call.kind == FlightTransaction => FlightKeyedReady(take call, NeedsFlightCredit),
-            FlightKeyedSent(_) => {
+        match flight_disconnect(item.state) {
+            RenewOneShot | RenewTransaction | RenewLocal => {
+                if recover {
+                    if let FlightQueued(_, _, mut credit)
+                        | FlightKeyedReady(_, mut credit) = item.state {
+                        credit = NeedsFlightCredit
+                    }
+                }
+            },
+            RetryTransaction => {
+                if recover {
+                    let FlightKeyedSent(
+                        take call,
+                    ) = replace(mut item.state, FlightRetained(None, FateLocallyUnknown)) else {
+                        fail("retry requires a sent transaction")
+                    }
+                    item.state = FlightKeyedReady(take call, NeedsFlightCredit)
+                }
+            },
+            DropUnknown => {
                 list.push(mut fates, Fate(intent: item.intent, outcome: FateLocallyUnknown))
                 continue
             },
-            FlightLocalSent(take caller, _) => {
+            RetainUnknown => {
                 list.push(mut fates, Fate(intent: item.intent, outcome: FateLocallyUnknown))
-                FlightRetained(Some(take caller), FateLocallyUnknown)
+                retain_flight(mut item.state, FateLocallyUnknown)
             },
-            take retained => take retained,
+            KeepRetained => (),
         }
         list.push(mut kept, take item)
     }
@@ -828,7 +857,7 @@ fn handle_disconnect[B: shareable + send, P: send](mut a: ActorState[B, P]) wait
         a.calls.latest = LatestPending(stream)
     }
     let (take gap_handles, take gap_events) = detach_subscriptions(mut a.subscriptions)
-    let fates = disconnect_flights(mut a.calls.intents)
+    let fates = disconnect_flights(mut a.calls.intents, RecoverableDisconnect)
     let prev_ver = if a.published_version > 0u64 {
         Some(a.published_version)
     } else {
@@ -919,15 +948,7 @@ fn adopt_welcome_caller[B: shareable + send, P: send](
                     _,
                     credit,
                 ) => FlightQueued(route, Some(clone(next_caller)), credit),
-                FlightKeyedReady(..) => {
-                    list.push(mut fates, Fate(intent: item.intent, outcome: FateLocallyUnknown))
-                    FlightRetained(Some(clone(next_caller)), FateLocallyUnknown)
-                },
-                FlightKeyedSent(..) => {
-                    list.push(mut fates, Fate(intent: item.intent, outcome: FateLocallyUnknown))
-                    FlightRetained(Some(clone(next_caller)), FateLocallyUnknown)
-                },
-                FlightLocalSent(..) => {
+                FlightKeyedReady(..) | FlightKeyedSent(..) | FlightLocalSent(..) => {
                     list.push(mut fates, Fate(intent: item.intent, outcome: FateLocallyUnknown))
                     FlightRetained(Some(clone(next_caller)), FateLocallyUnknown)
                 },
@@ -935,7 +956,10 @@ fn adopt_welcome_caller[B: shareable + send, P: send](
                     None,
                     take outcome,
                 ) => FlightRetained(Some(clone(next_caller)), take outcome),
-                take retained => take retained,
+                FlightRetained(
+                    Some(take caller),
+                    take outcome,
+                ) => FlightRetained(Some(take caller), take outcome),
             }
         }
         list.push(mut updated, take item)
@@ -1190,7 +1214,7 @@ fn actor_main[B: shareable + send, P: send](take seed: ActorSeed[B, P]) -> Close
         }
     }
     cancel_connect(mut a)
-    let owed = collect_owed_recoveries(a)
+    let owed = collect_owed_recoveries(a.calls.intents)
     let retained = collect_retained_intents(a)
     let held_count = map.len(a.output.held_pages)
     let final_state = if actor_closed(a.connection.conn_state) {
