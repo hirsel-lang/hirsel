@@ -2280,14 +2280,19 @@ fn a_call_result_read_partly_into_a_record_keeps_its_unread_words() {
 }
 
 fn wf_has_runtime(b: ir.Body, name: String) -> bool {
+    wf_runtime_count(b, name) != 0
+}
+
+fn wf_runtime_count(b: ir.Body, name: String) -> u64 {
+    let mut count = 0u64
     for inst in b.insts {
         if let ir.Call(call: c) = inst {
             if let ir.Runtime(r) = b.calls[int.widen(c.id)].callee && ir.spelled(b, r, name) {
-                return true
+                count += 1
             }
         }
     }
-    false
+    count
 }
 
 @test
@@ -2684,4 +2689,221 @@ fn a_wide_subject_tested_by_tag_or_word_is_read_where_it_lies() {
     if ran.result != Some([42]) || ran.leaked != 0 {
         fail("wide subject reads failed: \(ran.label) \(ran.out)")
     }
+}
+
+@test
+fn call_result_if_let_adopts_fresh_return_slot() {
+    let source =
+        #|type Page { first: Note, data: Inline[u64, WIDTH], last: Note }
+        #|fn open(out: Stdout, ok: bool) -> Result[Page, Note] {
+        #|    if ok {
+        #|        Ok(Page(first: note(out, "a"), data: [7; WIDTH], last: note(out, "b")))
+        #|    } else {
+        #|        Error(note(out, "E"))
+        #|    }
+        #|}
+        #|fn read(out: Stdout, ok: bool, divisor: u64) -> u64 waits {
+        #|    if let Ok(take page) = open(out, ok) {
+        #|        mark(out, "Y")
+        #|        (page.data[0] + page.data[WIDTH - 1]) / divisor
+        #|    } else {
+        #|        mark(out, "N")
+        #|        3
+        #|    }
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    read(out, false, 1) + read(out, true, 1)
+        #|}
+        #|
+    for width in [53u64, 59u64, 71u64] {
+        let w = "\(width)"
+        let text = swap(swap(swap(source, "WIDTH", w), "WIDTH", w), "WIDTH", w)
+        let src = "\(rn_note())\(text)"
+        let (m, c, bodies) = wf_lower(src)
+        let b = view bodies[wf_fn_index(m, "read")]
+        wf_verify_direct(b)
+        let (slots, loads, stores) = wf_stats(b)
+        if slots >= width * 2
+            || loads >= width
+            || stores >= width
+            || wf_has_runtime(b, "move_bytes") {
+            fail("\(width) payload words took \(slots) slots, \(loads) reads, \(stores) stores")
+        }
+        let ran = rn_start(c, bodies)
+        assert(ran.result == Some([17]) && ran.out == "ENYba" && ran.leaked == 0)
+        let failed = rn_run(swap(src, "read(out, true, 1)", "read(out, true, 0)"))
+        assert(failed.result == None && failed.out == "ENYba" && failed.leaked == 0)
+    }
+}
+
+@test
+fn call_result_moves_through_a_guarded_match_without_word_copies() {
+    let source =
+        #|type Page = Small(Note) | Large(data: Inline[u64, 54], note: Note)
+        #|fn next(mut k: u64, out: Stdout) -> Result[Page, Note] {
+        #|    k += 1
+        #|    if k == 1 { return Error(note(out, "E")) }
+        #|    if k == 2 { return Ok(Small(note(out, "S"))) }
+        #|    Ok(Large(data: [k; 54], note: note(out, "L")))
+        #|}
+        #|fn read(out: Stdout, start: u64, skip: bool) -> u64 waits {
+        #|    let mut k = start
+        #|    let mut pending: Option[Page] = None
+        #|    if let Ok(take page) = next(mut k, out) {
+        #|        pending = Some(take page)
+        #|    }
+        #|    let mut result: Option[Page] = None
+        #|    match take pending {
+        #|        Some(Small(take s)) if skip => return k,
+        #|        take rest => { result = take rest },
+        #|    }
+        #|    mark(out, "|")
+        #|    match view result {
+        #|        Some(Large(data: a, ..)) => a[53] + k,
+        #|        Some(Small(_)) => 11,
+        #|        None => 0,
+        #|    }
+        #|}
+        #|
+    let code = "\(rn_note())\(source)"
+    let entry =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    read(out, 0, true) + read(out, 1, true) + read(out, 1, false) + read(out, 2, true)
+        #|}
+        #|
+    assert(rn_gave("\(code)\(entry)", 19, "E|S|S|L"))
+    let tasks = "pub fn main(t: Tasks) -> Result[(), Exit] waits { Ok(()) }\n"
+    for main in [entry, tasks] {
+        let (m, _, bodies) = wf_lower("\(code)\(main)")
+        let b = view bodies[wf_fn_index(m, "read")]
+        wf_verify_direct(b)
+        let (_, reads, _) = wf_stats(b)
+        let mut zero: List[bool] = []
+        list.fill(mut zero, int.widen(b.values), false)
+        let mut stores = 0u64
+        for inst in b.insts {
+            match inst {
+                ir.Const(result: v, bits: 0) => {
+                    zero[int.widen(v.id)] = true
+                }
+                ir.Store(value: v, ..) if !zero[int.widen(v.id)] => {
+                    stores += 1
+                }
+                _ => {}
+            }
+        }
+        let moves = wf_runtime_count(b, "move_bytes")
+        if reads >= 54 || stores >= 54 || moves > 3 {
+            fail("guarded transfer took \(reads) reads, \(stores) nonzero stores, \(moves) moves")
+        }
+    }
+}
+
+@test
+fn call_result_match_guard_keeps_spill_for_fallback_and_unwind() {
+    let src =
+        #|type Page { data: Inline[u64, 55], note: Note }
+        #|fn open(out: Stdout, ok: bool) -> Result[Page, Note] {
+        #|    if ok { Ok(Page(data: [7; 55], note: note(out, "P"))) } else { Error(note(out, "E")) }
+        #|}
+        #|fn read(out: Stdout, ok: bool, divisor: u64) -> u64 waits {
+        #|    match open(out, ok) {
+        #|        Ok(take page) if 2 / divisor == 2 => page.data[0] * 10,
+        #|        Ok(take page) => page.data[54],
+        #|        Error(_) => 0,
+        #|    }
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    read(out, true, 1) + read(out, true, 2) + read(out, false, 1)
+        #|}
+        #|
+    let code = "\(rn_note())\(src)"
+    let (m, c, bodies) = wf_lower(code)
+    let b = view bodies[wf_fn_index(m, "read")]
+    wf_verify_direct(b)
+    assert(wf_stats(b).2 < 55)
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([77]) && ran.out == "PPE" && ran.leaked == 0)
+    let failed = rn_run(swap(code, "read(out, true, 2)", "read(out, true, 0)"))
+    assert(failed.result == None && failed.out == "PP" && failed.leaked == 0)
+}
+
+fn wf_drop_rows() -> String {
+    #|resource type Stamp { out: Stdout, tag: String, d: u64 } drop(s) {
+    #|    let _ = stdout.write(s.out, s.tag)
+    #|    let _ = 1u64 / s.d
+    #|}
+    #|type Row { first: u64, data: Inline[u64, 55], stamp: Stamp }
+    #|fn row(out: Stdout, tag: String, k: u64, d: u64) -> Row {
+    #|    let Ok(take s) = Stamp(out: out, tag: clone(tag), d: d) else { fail("stamp") }
+    #|    Row(first: k, data: [k + 1; 55], stamp: take s)
+    #|}
+    #|fn old(out: Stdout, d: u64) -> Option[Row] { Some(row(out, "A", 3, d)) }
+    #|
+}
+
+@test
+fn disjoint_wide_overwrites_keep_the_source_live_until_the_old_drop_succeeds() {
+    let source =
+        #|fn direct(out: Stdout, d: u64) -> u64 waits {
+        #|    let mut dst = row(out, "A", 3, d)
+        #|    let src = row(out, "B", 8, 1)
+        #|    dst = take src
+        #|    mark(out, "|")
+        #|    dst.first + dst.data[54]
+        #|}
+        #|fn wrap(out: Stdout, d: u64) -> u64 waits {
+        #|    let mut dst = old(out, d)
+        #|    let src = row(out, "B", 8, 1)
+        #|    dst = Some(take src)
+        #|    mark(out, "|")
+        #|    match view dst { Some(r) => r.first + r.data[54], None => 0 }
+        #|}
+        #|
+    let code = "\(rn_note())\(wf_drop_rows())\(source)"
+    for name in ["direct", "wrap"] {
+        let src = "\(code)fn main(out: Stdout) -> u64 waits { \(name)(out, 1) }\n"
+        let (m, c, bodies) = wf_lower(src)
+        let b = view bodies[wf_fn_index(m, name)]
+        wf_verify_direct(b)
+        assert(wf_runtime_count(b, "move_bytes") == 1 && wf_stats(b).2 < 55)
+        let ran = rn_start(c, bodies)
+        assert(ran.result == Some([17]) && ran.out == "A|B" && ran.leaked == 0)
+        let failed = rn_run(swap(src, "\(name)(out, 1)", "\(name)(out, 0)"))
+        assert(failed.result == None && failed.out == "AB" && failed.leaked == 0)
+    }
+}
+
+@test
+fn wide_overwrites_respect_self_moves_field_evaluation_and_intervening_drops() {
+    let source =
+        #|type Packet = Empty | Data(first: u64, body: Row, last: u64)
+        #|fn send(out: Stdout, div: u64) -> u64 waits {
+        #|    let mut dst = Data(first: 1, body: row(out, "A", 2, 1), last: 2)
+        #|    dst = take dst
+        #|    let src = row(out, "B", 8, 1)
+        #|    dst = Data(last: 6 / div, body: take src, first: 4)
+        #|    mark(out, "|")
+        #|    match view dst { Data(first: x, body: y, last: z) => x + y.data[54] + z, Empty => 0 }
+        #|}
+        #|fn main(out: Stdout) -> u64 waits { send(out, 2) }
+        #|
+    let code = "\(rn_note())\(wf_drop_rows())"
+    let src = "\(code)\(source)"
+    assert(rn_gave(src, 16, "A|B"))
+    let failed = rn_run(swap(src, "send(out, 2)", "send(out, 0)"))
+    assert(failed.result == None && failed.out == "BA" && failed.leaked == 0)
+    let pure = swap(src, "6 / div", "div")
+    assert(rn_gave(pure, 15, "A|B"))
+    let middle =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut dst = old(out, 0)
+        #|    let visible = note(out, "!")
+        #|    let src = row(out, "B", 8, 1)
+        #|    dst = Some(take src)
+        #|    0
+        #|}
+        #|
+    let ordered = rn_run("\(code)\(middle)")
+    assert(ordered.result == None && ordered.out == "A!B" && ordered.leaked == 0)
 }

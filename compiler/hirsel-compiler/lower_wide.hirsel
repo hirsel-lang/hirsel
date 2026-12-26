@@ -234,6 +234,62 @@ fn adopt(mut l: Lower, xs: List[ir.ValueId]) -> Option[u32] {
     }
 }
 
+// Below WIDE, undo only the private output loads emitted by call_result itself.
+fn fresh_match_slot(mut l: Lower, xs: List[ir.ValueId], first: u32) -> Option[u32] {
+    let n = list.len(xs)
+    if n < LARGE_ARGUMENT || list.is_empty(l.slot_results) {
+        return None
+    }
+    let (id, count) = l.slot_results[list.len(l.slot_results) - 1]
+    if count != n || int.widen(id) + 1 != list.len(l.calls) {
+        return None
+    }
+    let row = l.calls[int.widen(id)]
+    let ir.ByAddress(a) = l.args[int.widen(row.args.start)] else {
+        return None
+    }
+    let output = l.addresses[int.widen(a.id)]
+    let ir.SlotBase(slot) = output.base else {
+        return None
+    }
+    if output.steps.len != 0 || int.widen(slot.id) + 1 < int.widen(first) + n {
+        return None
+    }
+    if whole_run(l, xs) == Some(slot.id) {
+        return Some(slot.id)
+    }
+    let b: u64 = int.widen(l.cur?)
+    let code = view l.drafts[b].insts
+    let end = list.len(l.addresses)
+    if list.len(code) <= 2 * n || end < n || int.widen(xs[0].id) + n != int.widen(l.values) {
+        return None
+    }
+    let start = list.len(code) - 2 * n
+    if code[start - 1] != ir.Call(call: ir.CallId(id: id)) {
+        return None
+    }
+    for i in 0u64 .. n {
+        let at = ir.AddressId(id: ir.narrow(end - n + i))
+        let src = l.addresses[int.widen(at.id)]
+        if xs[i].id != xs[0].id + ir.narrow(i)
+            || code[start + 2 * i] != ir.Place(address: at, fail: None)
+            || code[start + 2 * i + 1] != ir.Read(result: xs[i], address: at)
+            || src.steps.len != 0
+            || src.base != ir.SlotBase(ir.SlotId(id: slot.id - ir.narrow(i))) {
+            return None
+        }
+    }
+    if result_slot(l, xs) == Some(slot.id) {
+        let _ = ir.pop(mut l.results)
+    }
+    ir.truncate(mut l.drafts[b].insts, start)
+    ir.truncate(mut l.drafts[b].origins, start)
+    ir.truncate(mut l.addresses, end - n)
+    l.values = xs[0].id
+    ir.truncate(mut l.consts, int.widen(l.values))
+    Some(slot.id)
+}
+
 fn bind_words(mut l: Lower, local: u64, take xs: List[ir.ValueId]) {
     let mut kept = check.NONE
     let mut i = 0u64
@@ -1205,6 +1261,186 @@ fn entry_home(l: Lower, local: u64) -> Option[ir.ValueId] {
     None
 }
 
+fn private_owner_slot(c: check.Checked, l: Lower, local: u64) -> Option[u32] {
+    if binding(l, local).held == NO_MARK
+        || l.program.captured[local]
+        || c.local_view[local]
+        || is_error_slot(l, local)
+        || binding(l, local).borrowed {
+        return None
+    }
+    local_slot(l, local)
+}
+
+// On failure the source unwinds in its original slot. An intervening finalizer
+// would see a different order than if the replacement had already been installed.
+fn same_release_order(m: source.syntax.Module, c: check.Checked, l: Lower, a: u64, b: u64) -> bool {
+    if l.fail != None || l.cleaning || l.depth != NO_MARK {
+        return false
+    }
+    for i in least(a, b) + 1 .. order.max(a, b) {
+        if let Gone(_) = l.scope[i] {
+            continue
+        }
+        let Some(t) = held_type(c, l.scope[i]) else {
+            return false
+        }
+        if release_shows(m, c, t) {
+            return false
+        }
+    }
+    true
+}
+
+fn scalar_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    v: source.syntax.ExprId,
+    t: u32,
+) -> bool {
+    let Some(id) = bare_local(m, c, v) else {
+        return false
+    }
+    c.local_ty[id] == t
+        && !c.local_view[id]
+        && !l.program.captured[id]
+        && !binding(l, id).borrowed
+        && local_ptr(l, id) == None
+}
+
+// One move and only infallible scalar reads, in payload order.
+fn move_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    v: source.syntax.ExprId,
+    t: u32,
+) -> Option[(u32, List[source.syntax.ExprId], u64)] {
+    if let Moved(mode: md, operand: y, ..) = source.syntax.expr(m, v) && md == source.syntax.TAKE {
+        return Some((check.NONE, [y], 0))
+    }
+    let vi: u64 = int.widen(v.index)
+    let Call(args: args, ..) = source.syntax.expr(m, v) else {
+        return None
+    }
+    let tag = c.target[vi]
+    if c.kind[vi] != check.VARIANT || compact(c, t) || reader_fields(m, c, t, tag) != None {
+        return None
+    }
+    let parts = types.payload(m, c.tys, c.field_ty, t, tag)
+    if list.len(parts) != int.widen(args.len) {
+        return None
+    }
+    let mut fields: List[source.syntax.ExprId] = ir.empty_list()
+    ir.fill(mut fields, list.len(parts), v)
+    let mut moved = list.len(parts)
+    for i in check.low(args) .. check.high(args) {
+        let arg = m.args[i]
+        let k = if c.arg_field[i] == check.NONE {
+            i - check.low(args)
+        } else {
+            int.widen(c.arg_field[i])
+        }
+        let ty = type_at(c, arg.value)
+        if ty != parts[k] {
+            return None
+        }
+        if arg.mode == source.syntax.TAKE {
+            if moved != list.len(parts) {
+                return None
+            }
+            moved = k
+        } else if arg.mode != source.syntax.PLAIN
+            || !(types.is_integer(ty) || ty == types.BOOL)
+            || !c.constant[int.widen(arg.value.index)] && !scalar_local(m, c, l, arg.value, ty) {
+            return None
+        }
+        fields[k] = arg.value
+    }
+    if moved == list.len(parts) {
+        return None
+    }
+    Some((tag, take fields, moved))
+}
+
+fn overwrite_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+    v: source.syntax.ExprId,
+) -> bool {
+    let Some(dst) = bare_local(m, c, x) else {
+        return false
+    }
+    let t = c.local_ty[dst]
+    let n = words(m, c, t)
+    if n < LARGE_ARGUMENT || type_at(c, v) != t || type_at(c, x) != t {
+        return false
+    }
+    let Some(to) = private_owner_slot(c, l, dst) else {
+        return false
+    }
+    let Some((tag, fields, moved)) = move_fields(m, c, l, v, t) else {
+        return false
+    }
+    let Some(src) = bare_local(m, c, fields[moved]) else {
+        return false
+    }
+    let Some(from) = private_owner_slot(c, l, src) else {
+        return false
+    }
+    let ty = c.local_ty[src]
+    let width = words(m, c, ty)
+    if src == dst
+        || width < LARGE_ARGUMENT
+        || type_at(c, fields[moved]) != ty
+        || tag == check.NONE && ty != t
+        || int.widen(from) < int.widen(to) + width && int.widen(to) < int.widen(from) + n
+        || borrows_temp(m, c.tys, t)
+        || holds_secret(m, c, mut l, t)
+        || !needs_drop(m, c, mut l, ty) {
+        return false
+    }
+    let clean = releases_clean(m, c, mut l.program, t)
+    if !clean && !same_release_order(m, c, l, binding(l, src).held, binding(l, dst).held) {
+        return false
+    }
+    let mut xs: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(fields) {
+        let at: u64 = int.widen(fields[i].index)
+        if i == moved {
+            ir.extend(mut xs, run_words(mut l, from, width))
+        } else if c.constant[at] {
+            ir.push(mut xs, constant(mut l, c.bits[at]))
+        } else {
+            ir.extend(mut xs, local_value(m, c, mut l, int.widen(c.target[at])))
+        }
+    }
+    if tag != check.NONE {
+        xs = variant_value(m, c, mut l, t, tag, xs)
+    }
+    let target = helper(mut l, RELEASE, t)
+    let at = slot_address(mut l, to)
+    let failure = if clean {
+        None
+    } else {
+        let next = fail_block(mut l)
+        let failed = block(mut l, 0)
+        let saved = l.cur
+        l.cur = Some(failed)
+        zero_part(m, c, mut l, check.NONE, dst, 0, n)
+        jump0(mut l, next.id)
+        l.cur = saved
+        Some(ir.BlockId(id: failed))
+    }
+    let _ = call_to(mut l, target, [ir.ByAddress(at)], 0, failure)
+    store_slots(mut l, to, xs)
+    zero_part(m, c, mut l, check.NONE, src, 0, width)
+    true
+}
+
 fn move_owner_into(m: source.syntax.Module, c: check.Checked, mut l: Lower, s: u64) -> bool {
     let Assign(op: op, target: x, value: v, ..) = m.stmts[s] else {
         return false
@@ -1213,6 +1449,9 @@ fn move_owner_into(m: source.syntax.Module, c: check.Checked, mut l: Lower, s: u
         || c.kind[int.widen(x.index)] == check.VIEW_FIELD
         || c.kind[int.widen(v.index)] == check.VIEW_BINDING {
         return false
+    }
+    if overwrite_local(m, c, mut l, x, v) {
+        return true
     }
     let y = match source.syntax.expr(m, v) {
         Moved(mode: md, operand: e, ..) if md == source.syntax.TAKE => e,
