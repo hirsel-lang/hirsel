@@ -1,10 +1,17 @@
-// The Windows native shell writer sits beside the existing ELF and Darwin
-// writers and uses the same standalone image and cache identity seams.  The
-// bytes are a real PE32+ image, not a test marker.
+// The Windows native PE32+ writer and Win64 x64 ABI emitter sit beside the
+// existing ELF and Darwin writers and use the same standalone image and cache
+// identity seams.  Compiled Hirsel functions are lowered under the Microsoft
+// x64 ABI (RCX/RDX/R8/R9, XMM0..XMM3, 32-byte home/shadow space, 16-byte stack
+// alignment, RBX/RBP/RDI/RSI/R12..R15 + XMM6..XMM15 callee-saved set) and
+// linked into a real PE32+ executable importing kernel32.dll.
 
 pub const WINDOWS_TRIPLE: String = "x86_64-pc-windows-msvc"
 
 pub const WINDOWS_ABI: String = "win64;pe32+;kernel32;shadow32;stack16"
+
+pub const WIN64_SHADOW_SPACE: u64 = 32
+
+pub const WIN64_STACK_ALIGN: u64 = 16
 
 const FILE_ALIGNMENT: u64 = 512
 
@@ -14,29 +21,246 @@ const HEADERS_SIZE: u64 = 1024
 
 const TEXT_RVA: u64 = 4096
 
-const RDATA_RVA: u64 = 8192
-
-const IDATA_RVA: u64 = 12288
-
 const TEXT_FILE: u64 = 1024
 
-const RDATA_FILE: u64 = 1536
-
-const IDATA_FILE: u64 = 2048
-
-const IMAGE_SIZE: u64 = 16384
-
-const TEXT_RAW_SIZE: u64 = 512
-
-const RDATA_RAW_SIZE: u64 = 512
-
-const IDATA_RAW_SIZE: u64 = 512
+const IMAGE_BASE: u64 = 0x140000000
 
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664
 
 const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x20b
 
 const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3
+
+const IMAGE_DLL_CHARACTERISTICS: u16 = 0x8160
+
+const IDATA_ILT_OFFSET: u64 = 0x40
+
+const IDATA_IAT_OFFSET: u64 = 0x60
+
+const IDATA_IAT_SIZE: u64 = 32
+
+const IDATA_NAME_OFFSET: u64 = 0xa0
+
+const IDATA_HINT_GET_STD_HANDLE: u64 = 0xb0
+
+const IDATA_HINT_WRITE_FILE: u64 = 0xc0
+
+const IDATA_HINT_EXIT_PROCESS: u64 = 0xd0
+
+const IDATA_VIRTUAL_SIZE: u64 = 0xe0
+
+const RELOC_VIRTUAL_SIZE: u64 = 12
+
+const IAT_GET_STD_HANDLE: u64 = 0
+
+const IAT_WRITE_FILE: u64 = 1
+
+const IAT_EXIT_PROCESS: u64 = 2
+
+const WIN64_SMOKE_SOURCE: String =
+    #|fn combine(a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 {
+    #|    ((a + b) ^ (c + d)) ^ e
+    #|}
+    #|
+    #|pub fn smoke_exit() -> u64 {
+    #|    combine(19, 23, 20, 22, 0)
+    #|}
+    #|
+
+pub type Win64ArgKind: key = Win64Int | Win64Float
+
+pub type Win64ArgLoc: key =
+    Win64Reg(u8)
+    | Win64Xmm(u8)
+    | Win64Stack(caller_offset: u64, callee_rbp_offset: u64)
+
+pub type Win64FramePlan: key {
+    saved_gprs: List[u8],
+    saved_xmms: List[u8],
+    locals_bytes: u64,
+    max_call_args: u64,
+    makes_calls: bool,
+    shadow_bytes: u64,
+    outgoing_bytes: u64,
+    xmm_save_bytes: u64,
+    xmm_top_offset: u64,
+    locals_top_offset: u64,
+    sub_rsp: u64,
+}
+
+pub type Win64RelocTarget: key = Win64Iat(u64) | Win64Rdata(u64) | Win64Fn(u64)
+
+pub type Win64Reloc: key {
+    site: u64,
+    target: Win64RelocTarget,
+}
+
+pub type Win64Function {
+    name: String,
+    id: u32,
+    frame: Win64FramePlan,
+    code: Bytes,
+    relocs: List[Win64Reloc],
+}
+
+pub fn win64_int_arg_regs() -> List[u8] {
+    [machine.RCX, machine.RDX, machine.R8, machine.R9]
+}
+
+pub fn win64_float_arg_regs() -> List[u8] {
+    [machine.XMM0, machine.XMM1, machine.XMM0 + 2, machine.XMM0 + 3]
+}
+
+pub fn win64_callee_saved_gprs() -> List[u8] {
+    [
+        machine.RBX,
+        machine.RBP,
+        machine.RDI,
+        machine.RSI,
+        machine.R12,
+        machine.R13,
+        machine.R14,
+        machine.R15,
+    ]
+}
+
+pub fn win64_callee_saved_xmms() -> List[u8] {
+    [
+        machine.XMM0 + 6,
+        machine.XMM0 + 7,
+        machine.XMM0 + 8,
+        machine.XMM0 + 9,
+        machine.XMM0 + 10,
+        machine.XMM0 + 11,
+        machine.XMM0 + 12,
+        machine.XMM0 + 13,
+        machine.XMM0 + 14,
+        machine.XMM0 + 15,
+    ]
+}
+
+pub fn win64_is_callee_saved_gpr(reg: u8) -> bool {
+    reg == machine.RBX
+        || reg == machine.RBP
+        || reg == machine.RDI
+        || reg == machine.RSI
+        || reg == machine.R12
+        || reg == machine.R13
+        || reg == machine.R14
+        || reg == machine.R15
+}
+
+pub fn win64_is_callee_saved_xmm(reg: u8) -> bool {
+    reg >= machine.XMM0 + 6 && reg <= machine.XMM15
+}
+
+// Win64 uses positional slot assignment across GPR and XMM argument registers:
+// slot 0..3 maps to RCX/RDX/R8/R9 for integers or XMM0..XMM3 for floats;
+// slot >= 4 passes on the stack immediately above the 32-byte home space.
+pub fn win64_arg_location(index: u64, kind: Win64ArgKind) -> Win64ArgLoc {
+    if index < 4 {
+        let int_regs = win64_int_arg_regs()
+        let float_regs = win64_float_arg_regs()
+        match kind {
+            Win64Int => Win64Reg(int_regs[index]),
+            Win64Float => Win64Xmm(float_regs[index]),
+        }
+    } else {
+        let stack_off = WIN64_SHADOW_SPACE + (index - 4) * 8
+        Win64Stack(caller_offset: stack_off, callee_rbp_offset: 16 + stack_off)
+    }
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    if value == 0 {
+        return 0
+    }
+    let rem = value % align
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+// Plan a Win64 x64 stack frame whose prologue (`push rbp; mov rbp, rsp;
+// push saved_gprs...; sub rsp, sub_rsp`) maintains exact 16-byte stack
+// alignment before every `call`, allocates 16-byte-aligned XMM6..XMM15 save
+// slots, and reserves 32-byte shadow space plus outgoing stack arg slots.
+pub fn win64_plan_frame(
+    saved_gprs: List[u8],
+    saved_xmms: List[u8],
+    locals_bytes: u64,
+    max_call_args: u64,
+    makes_calls: bool,
+) -> Result[Win64FramePlan, String] {
+    let mut filtered_gprs: List[u8] = ir.empty_list()
+    for reg in saved_gprs {
+        if reg == machine.RBP {
+            continue
+        }
+        if !win64_is_callee_saved_gpr(reg) {
+            return Error("register is not Win64 callee-saved GPR")
+        }
+        ir.push(mut filtered_gprs, reg)
+    }
+    let mut filtered_xmms: List[u8] = ir.empty_list()
+    for reg in saved_xmms {
+        if !win64_is_callee_saved_xmm(reg) {
+            return Error("register is not Win64 callee-saved XMM")
+        }
+        ir.push(mut filtered_xmms, reg)
+    }
+    let gpr_bytes = list.len(filtered_gprs) * 8
+    let pad = gpr_bytes % WIN64_STACK_ALIGN
+    let xmm_top = gpr_bytes + pad
+    let xmm_bytes = list.len(filtered_xmms) * 16
+    let locals_top = xmm_top + xmm_bytes
+    let locals_aligned = align_up(locals_bytes, 8)
+    let shadow = if makes_calls {
+        WIN64_SHADOW_SPACE
+    } else {
+        0u64
+    }
+    let outgoing = if makes_calls && max_call_args > 4 {
+        (max_call_args - 4) * 8
+    } else {
+        0u64
+    }
+    let total_below_rbp = align_up(
+        locals_top + locals_aligned + shadow + outgoing,
+        WIN64_STACK_ALIGN,
+    )
+    let sub_rsp = total_below_rbp - gpr_bytes
+    Ok(Win64FramePlan(
+        saved_gprs: take filtered_gprs,
+        saved_xmms: take filtered_xmms,
+        locals_bytes: locals_aligned,
+        max_call_args,
+        makes_calls,
+        shadow_bytes: shadow,
+        outgoing_bytes: outgoing,
+        xmm_save_bytes: xmm_bytes,
+        xmm_top_offset: xmm_top,
+        locals_top_offset: locals_top,
+        sub_rsp,
+    ))
+}
+
+pub fn win64_frame_is_aligned(plan: Win64FramePlan) -> bool {
+    let total_below_rbp = list.len(plan.saved_gprs) * 8 + plan.sub_rsp
+    let shadow_ok = !plan.makes_calls || plan.shadow_bytes == WIN64_SHADOW_SPACE
+    let outgoing_need = if plan.makes_calls && plan.max_call_args > 4 {
+        (plan.max_call_args - 4) * 8
+    } else {
+        0u64
+    }
+    let need = plan.locals_top_offset + plan.locals_bytes + plan.shadow_bytes + outgoing_need
+    total_below_rbp % WIN64_STACK_ALIGN == 0
+        && plan.xmm_top_offset % WIN64_STACK_ALIGN == 0
+        && total_below_rbp >= need
+        && shadow_ok
+}
 
 fn set_u16(mut out: Bytes, at: u64, value: u16) {
     out[at] = int.truncate(value)
@@ -61,86 +285,619 @@ fn put(mut out: Bytes, at: u64, data: Bytes) {
     }
 }
 
-fn set_rel32(mut out: Bytes, site: u64, target: u64) {
-    set_u32(mut out, site, int.narrow(target - (site + 4)))
+fn put_u32_le(mut out: Bytes, value: u32) {
+    ir.put_word_le(mut out, value)
 }
 
-pub fn target_descriptor() -> String {
-    "x86_64-pc-windows-msvc|pe32+|amd64|windows-cui|section=4096|file=512|kernel32.dll:GetStdHandle,WriteFile,ExitProcess"
+fn put_u64_le(mut out: Bytes, value: u64) {
+    ir.put_word_le(mut out, value)
 }
 
-// The unified native cache can use this framing alongside the existing target
-// and ABI fields.  Including the full target descriptor prevents a Windows
-// image from sharing a Linux or Darwin member page.
-pub fn target_identity(source: Bytes) -> Bytes {
-    let mut framed: Bytes = b"hirsel.native.target.v1"
-    list.put_word_le(mut framed, string.byte_len(WINDOWS_TRIPLE))
-    list.append(mut framed, string.as_bytes(WINDOWS_TRIPLE))
-    list.put_word_le(mut framed, string.byte_len(WINDOWS_ABI))
-    list.append(mut framed, string.as_bytes(WINDOWS_ABI))
-    list.put_word_le(mut framed, string.byte_len(target_descriptor()))
-    list.append(mut framed, string.as_bytes(target_descriptor()))
-    list.put_word_le(mut framed, list.len(source))
-    list.append(mut framed, source)
-    sha256_bytes(framed)
+fn set_rel32_at(mut out: Bytes, file_site: u64, site_rva: u64, target_rva: u64) {
+    let next_rva = site_rva + 4
+    let delta: i64 = match signed_diff(target_rva, next_rva) {
+        Some(d) => d,
+        None => 0i64,
+    }
+    set_u32(mut out, file_site, int.truncate(delta))
 }
 
-fn smoke_code() -> Bytes {
-    // and rsp,-16; sub rsp,32 reserves Win64 shadow space.  The three
-    // indirect calls use the IAT, and all four argument registers follow the
-    // Microsoft x64 ABI.
-    [
-        0x48u8,
-        0x83,
-        0xe4,
-        0xf0,
-        0x48,
-        0x83,
-        0xec,
-        0x20,
-        0xb9,
-        0xf5,
-        0xff,
-        0xff,
-        0xff,
-        0xff,
-        0x15,
-        0,
-        0,
-        0,
-        0,
-        0x48,
-        0x8d,
-        0x15,
-        0,
-        0,
-        0,
-        0,
-        0x41,
-        0xb8,
-        0x16,
-        0,
-        0,
-        0,
-        0x45,
-        0x33,
-        0xc9,
-        0xff,
-        0x15,
-        0,
-        0,
-        0,
-        0,
-        0x31,
-        0xc9,
-        0xff,
-        0x15,
-        0,
-        0,
-        0,
-        0,
-        0xcc,
-    ]
+fn win64_rex(w: bool, r: u8, x: u8, b: u8) -> u8 {
+    let mut prefix = 0x40u8
+    if w {
+        prefix = prefix | 0x08u8
+    }
+    if r >= 8 {
+        prefix = prefix | 0x04u8
+    }
+    if x >= 8 {
+        prefix = prefix | 0x02u8
+    }
+    if b >= 8 {
+        prefix = prefix | 0x01u8
+    }
+    prefix
+}
+
+fn win64_modrm(mode: u8, reg: u8, rm: u8) -> u8 {
+    ((mode & 3u8) << 6) | ((reg & 7u8) << 3) | (rm & 7u8)
+}
+
+fn emit_push(mut code: Bytes, reg: u8) {
+    if reg >= 8 {
+        ir.push(mut code, 0x41u8)
+    }
+    ir.push(mut code, 0x50u8 + (reg & 7u8))
+}
+
+fn emit_pop(mut code: Bytes, reg: u8) {
+    if reg >= 8 {
+        ir.push(mut code, 0x41u8)
+    }
+    ir.push(mut code, 0x58u8 + (reg & 7u8))
+}
+
+fn emit_mov_rr(mut code: Bytes, dst: u8, src: u8) {
+    if dst == src {
+        return
+    }
+    ir.push(mut code, win64_rex(true, src, 0, dst))
+    ir.push(mut code, 0x89u8)
+    ir.push(mut code, win64_modrm(3, src, dst))
+}
+
+fn emit_mov_imm64(mut code: Bytes, dst: u8, value: u64) {
+    if value == 0 {
+        let prefix = win64_rex(false, dst, 0, dst)
+        if prefix != 0x40u8 {
+            ir.push(mut code, prefix)
+        }
+        ir.push(mut code, 0x31u8)
+        ir.push(mut code, win64_modrm(3, dst, dst))
+        return
+    }
+    if value <= 0x7fffffffu64 {
+        if dst >= 8 {
+            ir.push(mut code, 0x41u8)
+        }
+        ir.push(mut code, 0xb8u8 + (dst & 7u8))
+        put_u32_le(mut code, int.narrow(value))
+        return
+    }
+    ir.push(mut code, win64_rex(true, 0, 0, dst))
+    ir.push(mut code, 0xb8u8 + (dst & 7u8))
+    put_u64_le(mut code, value)
+}
+
+fn emit_mov_imm32_dword(mut code: Bytes, dst: u8, value: u32) {
+    if dst >= 8 {
+        ir.push(mut code, 0x41u8)
+    }
+    ir.push(mut code, 0xb8u8 + (dst & 7u8))
+    put_u32_le(mut code, value)
+}
+
+fn emit_sub_rsp(mut code: Bytes, amount: u64) {
+    if amount == 0 {
+        return
+    }
+    if amount <= 127 {
+        ir.push(mut code, 0x48u8)
+        ir.push(mut code, 0x83u8)
+        ir.push(mut code, 0xecu8)
+        ir.push(mut code, int.narrow(amount))
+    } else {
+        ir.push(mut code, 0x48u8)
+        ir.push(mut code, 0x81u8)
+        ir.push(mut code, 0xecu8)
+        put_u32_le(mut code, int.narrow(amount))
+    }
+}
+
+fn emit_add_rsp(mut code: Bytes, amount: u64) {
+    if amount == 0 {
+        return
+    }
+    if amount <= 127 {
+        ir.push(mut code, 0x48u8)
+        ir.push(mut code, 0x83u8)
+        ir.push(mut code, 0xc4u8)
+        ir.push(mut code, int.narrow(amount))
+    } else {
+        ir.push(mut code, 0x48u8)
+        ir.push(mut code, 0x81u8)
+        ir.push(mut code, 0xc4u8)
+        put_u32_le(mut code, int.narrow(amount))
+    }
+}
+
+fn emit_disp_rbp(mut code: Bytes, reg: u8, disp: i64) {
+    if disp >= -128i64 && disp <= 127i64 {
+        ir.push(mut code, win64_modrm(1, reg, machine.RBP))
+        ir.push(mut code, int.truncate(disp))
+    } else {
+        ir.push(mut code, win64_modrm(2, reg, machine.RBP))
+        put_u32_le(mut code, int.truncate(disp))
+    }
+}
+
+fn emit_load_rbp(mut code: Bytes, dst: u8, disp: i64) {
+    ir.push(mut code, win64_rex(true, dst, 0, machine.RBP))
+    ir.push(mut code, 0x8bu8)
+    emit_disp_rbp(mut code, dst, disp)
+}
+
+fn emit_store_rbp(mut code: Bytes, disp: i64, src: u8) {
+    ir.push(mut code, win64_rex(true, src, 0, machine.RBP))
+    ir.push(mut code, 0x89u8)
+    emit_disp_rbp(mut code, src, disp)
+}
+
+fn emit_store_rsp(mut code: Bytes, disp: u64, src: u8) {
+    ir.push(mut code, win64_rex(true, src, 0, machine.RSP))
+    ir.push(mut code, 0x89u8)
+    if disp == 0 {
+        ir.push(mut code, win64_modrm(0, src, machine.RSP))
+        ir.push(mut code, 0x24u8)
+    } else if disp <= 127 {
+        ir.push(mut code, win64_modrm(1, src, machine.RSP))
+        ir.push(mut code, 0x24u8)
+        ir.push(mut code, int.narrow(disp))
+    } else {
+        ir.push(mut code, win64_modrm(2, src, machine.RSP))
+        ir.push(mut code, 0x24u8)
+        put_u32_le(mut code, int.narrow(disp))
+    }
+}
+
+fn emit_lea_rsp(mut code: Bytes, dst: u8, disp: u64) {
+    ir.push(mut code, win64_rex(true, dst, 0, machine.RSP))
+    ir.push(mut code, 0x8du8)
+    if disp == 0 {
+        ir.push(mut code, win64_modrm(0, dst, machine.RSP))
+        ir.push(mut code, 0x24u8)
+    } else if disp <= 127 {
+        ir.push(mut code, win64_modrm(1, dst, machine.RSP))
+        ir.push(mut code, 0x24u8)
+        ir.push(mut code, int.narrow(disp))
+    } else {
+        ir.push(mut code, win64_modrm(2, dst, machine.RSP))
+        ir.push(mut code, 0x24u8)
+        put_u32_le(mut code, int.narrow(disp))
+    }
+}
+
+fn emit_movdqu_save_rbp(mut code: Bytes, disp: i64, xmm: u8) {
+    let idx = xmm - machine.XMM0
+    ir.push(mut code, 0xf3u8)
+    if idx >= 8 {
+        ir.push(mut code, 0x44u8)
+    }
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0x7fu8)
+    emit_disp_rbp(mut code, idx, disp)
+}
+
+fn emit_movdqu_load_rbp(mut code: Bytes, xmm: u8, disp: i64) {
+    let idx = xmm - machine.XMM0
+    ir.push(mut code, 0xf3u8)
+    if idx >= 8 {
+        ir.push(mut code, 0x44u8)
+    }
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0x6fu8)
+    emit_disp_rbp(mut code, idx, disp)
+}
+
+fn emit_alu_rr(mut code: Bytes, opcode: u8, dst: u8, src: u8) {
+    ir.push(mut code, win64_rex(true, src, 0, dst))
+    ir.push(mut code, opcode)
+    ir.push(mut code, win64_modrm(3, src, dst))
+}
+
+fn emit_imul_rr(mut code: Bytes, dst: u8, src: u8) {
+    ir.push(mut code, win64_rex(true, dst, 0, src))
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0xafu8)
+    ir.push(mut code, win64_modrm(3, dst, src))
+}
+
+fn emit_shift_cl(mut code: Bytes, subop: u8, dst: u8) {
+    ir.push(mut code, win64_rex(true, 0, 0, dst))
+    ir.push(mut code, 0xd3u8)
+    ir.push(mut code, win64_modrm(3, subop, dst))
+}
+
+fn emit_lea_rip_rdata(mut code: Bytes, mut relocs: List[Win64Reloc], dst: u8, rdata_offset: u64) {
+    ir.push(mut code, win64_rex(true, dst, 0, 0))
+    ir.push(mut code, 0x8du8)
+    ir.push(mut code, win64_modrm(0, dst, 5))
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64Reloc(site, target: Win64Rdata(rdata_offset)))
+}
+
+fn emit_call_iat(mut code: Bytes, mut relocs: List[Win64Reloc], iat_index: u64) {
+    ir.push(mut code, 0xffu8)
+    ir.push(mut code, 0x15u8)
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64Reloc(site, target: Win64Iat(iat_index)))
+}
+
+fn emit_call_fn(mut code: Bytes, mut relocs: List[Win64Reloc], fn_index: u64) {
+    ir.push(mut code, 0xe8u8)
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    ir.push(mut relocs, Win64Reloc(site, target: Win64Fn(fn_index)))
+}
+
+fn emit_jmp_rel32(mut code: Bytes) -> u64 {
+    ir.push(mut code, 0xe9u8)
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    site
+}
+
+fn emit_jcc_rel32(mut code: Bytes, cc: u8) -> u64 {
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0x80u8 + cc)
+    let site = list.len(code)
+    put_u32_le(mut code, 0u32)
+    site
+}
+
+fn emit_ud2(mut code: Bytes) {
+    ir.push(mut code, 0x0fu8)
+    ir.push(mut code, 0x0bu8)
+}
+
+fn emit_ret(mut code: Bytes) {
+    ir.push(mut code, 0xc3u8)
+}
+
+pub fn emit_win64_prologue(mut code: Bytes, plan: Win64FramePlan) {
+    emit_push(mut code, machine.RBP)
+    emit_mov_rr(mut code, machine.RBP, machine.RSP)
+    for reg in plan.saved_gprs {
+        emit_push(mut code, reg)
+    }
+    emit_sub_rsp(mut code, plan.sub_rsp)
+    for i in 0u64 .. list.len(plan.saved_xmms) {
+        let disp: i64 = -(int.truncate::[u64, i64](plan.xmm_top_offset + (i + 1) * 16))
+        emit_movdqu_save_rbp(mut code, disp, plan.saved_xmms[i])
+    }
+}
+
+pub fn emit_win64_epilogue(mut code: Bytes, plan: Win64FramePlan) {
+    for i in 0u64 .. list.len(plan.saved_xmms) {
+        let idx = list.len(plan.saved_xmms) - 1 - i
+        let disp: i64 = -(int.truncate::[u64, i64](plan.xmm_top_offset + (idx + 1) * 16))
+        emit_movdqu_load_rbp(mut code, plan.saved_xmms[idx], disp)
+    }
+    emit_add_rsp(mut code, plan.sub_rsp)
+    for i in 0u64 .. list.len(plan.saved_gprs) {
+        let idx = list.len(plan.saved_gprs) - 1 - i
+        emit_pop(mut code, plan.saved_gprs[idx])
+    }
+    emit_pop(mut code, machine.RBP)
+    emit_ret(mut code)
+}
+
+// Emit a Win64 scalar double-precision function taking up to 4 float args in
+// XMM0..XMM3 and preserving any requested callee-saved XMM6..XMM15 registers.
+pub fn emit_win64_float_add_fn(
+    name: String,
+    id: u32,
+    saved_xmms: List[u8],
+) -> Result[Win64Function, String] {
+    let plan = win64_plan_frame([], saved_xmms, 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+    // addsd xmm0, xmm1; addsd xmm0, xmm2; addsd xmm0, xmm3
+    for src in [1u8, 2u8, 3u8] {
+        ir.push(mut code, 0xf2u8)
+        ir.push(mut code, 0x0fu8)
+        ir.push(mut code, 0x58u8)
+        ir.push(mut code, win64_modrm(3, 0, src))
+    }
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64Function(name: ir.dup(name), id, frame: plan, code: take code, relocs: ir.empty_list()))
+}
+
+fn value_rbp_disp(plan: Win64FramePlan, v: ir.ValueId) -> i64 {
+    let idx: u64 = int.widen(v.id)
+    -(int.truncate::[u64, i64](plan.locals_top_offset + (idx + 1) * 8))
+}
+
+fn is_signed_int(ty: ir.Int) -> bool {
+    match ty {
+        ir.I64 | ir.I32 | ir.I16 | ir.I8 => true,
+        ir.U64 | ir.U32 | ir.U16 | ir.U8 => false,
+    }
+}
+
+fn cmp_cc(op: ir.CompareOp, signed: bool) -> u8 {
+    match op {
+        ir.Eq => 0x04u8,
+        ir.Ne => 0x05u8,
+        ir.Lt => if signed {
+            0x0cu8
+        } else {
+            0x02u8
+        },
+        ir.Le => if signed {
+            0x0eu8
+        } else {
+            0x06u8
+        },
+        ir.Gt => if signed {
+            0x0fu8
+        } else {
+            0x07u8
+        },
+        ir.Ge => if signed {
+            0x0du8
+        } else {
+            0x03u8
+        },
+    }
+}
+
+fn emit_edge_copies(mut code: Bytes, plan: Win64FramePlan, b: ir.Body, edge: ir.Edge) {
+    let dst_block = view b.blocks[int.widen(edge.target.id)]
+    let count: u64 = int.widen(edge.args.len)
+    for i in 0u64 .. count {
+        let src_val = b.pool[int.widen(edge.args.start) + i]
+        let dst_val = b.pool[int.widen(dst_block.params.start) + i]
+        if src_val.id != dst_val.id {
+            emit_load_rbp(mut code, machine.RAX, value_rbp_disp(plan, src_val))
+            emit_store_rbp(mut code, value_rbp_disp(plan, dst_val), machine.RAX)
+        }
+    }
+}
+
+// Lower a compiled Hirsel `ir.Body` into Win64 x64 machine code adhering to
+// the Microsoft x64 ABI (RCX/RDX/R8/R9 + stack args, 32-byte shadow space,
+// 16-byte stack alignment, and callee-saved GPR/XMM preservation).
+pub fn compile_win64_body(
+    name: String,
+    id: u32,
+    b: ir.Body,
+    fn_map: List[(u32, u64)],
+    saved_gprs: List[u8],
+    saved_xmms: List[u8],
+) -> Result[Win64Function, String] {
+    let mut max_call_args = 0u64
+    let mut makes_calls = false
+    for call in b.calls {
+        makes_calls = true
+        let n: u64 = int.widen(call.args.len)
+        if n > max_call_args {
+            max_call_args = n
+        }
+    }
+    let locals_bytes: u64 = int.widen(b.values) * 8
+    let plan = win64_plan_frame(saved_gprs, saved_xmms, locals_bytes, max_call_args, makes_calls)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64Reloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    // Spill entry block parameters from Win64 argument locations into their
+    // local stack slots.
+    if !list.is_empty(b.blocks) {
+        let entry_params = b.blocks[0].params
+        for i in 0u64 .. int.widen(entry_params.len) {
+            let param = b.pool[int.widen(entry_params.start) + i]
+            let dst_disp = value_rbp_disp(plan, param)
+            match win64_arg_location(i, Win64Int) {
+                Win64Reg(reg) => emit_store_rbp(mut code, dst_disp, reg),
+                Win64Xmm(_) => return Error("unexpected XMM location for integer parameter"),
+                Win64Stack(caller_offset: _, callee_rbp_offset: src_off) => {
+                    emit_load_rbp(mut code, machine.RAX, int.truncate::[u64, i64](src_off))
+                    emit_store_rbp(mut code, dst_disp, machine.RAX)
+                },
+            }
+        }
+    }
+
+    let mut block_offsets: List[u64] = ir.empty_list()
+    ir.fill(mut block_offsets, list.len(b.blocks), 0u64)
+    let mut fixups: List[(u64, u64)] = ir.empty_list()
+
+    for bi in 0u64 .. list.len(b.blocks) {
+        block_offsets[bi] = list.len(code)
+        let blk = view b.blocks[bi]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            match b.insts[k] {
+                ir.Const(result: res, bits: bits) => {
+                    emit_mov_imm64(mut code, machine.RAX, bits)
+                    emit_store_rbp(mut code, value_rbp_disp(plan, res), machine.RAX)
+                },
+                ir.Binary(op: op, ty: ty, result: res, left: lhs, right: rhs, fail: fail_block) => {
+                    emit_load_rbp(mut code, machine.RAX, value_rbp_disp(plan, lhs))
+                    emit_load_rbp(mut code, machine.RCX, value_rbp_disp(plan, rhs))
+                    match op {
+                        ir.Add => emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RCX),
+                        ir.Sub => emit_alu_rr(mut code, 0x29u8, machine.RAX, machine.RCX),
+                        ir.Mul => emit_imul_rr(mut code, machine.RAX, machine.RCX),
+                        ir.BitAnd => emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX),
+                        ir.BitOr => emit_alu_rr(mut code, 0x09u8, machine.RAX, machine.RCX),
+                        ir.BitXor => emit_alu_rr(mut code, 0x31u8, machine.RAX, machine.RCX),
+                        ir.Shl => emit_shift_cl(mut code, 4u8, machine.RAX),
+                        ir.Shr => emit_shift_cl(
+                            mut code,
+                            if is_signed_int(ty) {
+                                7u8
+                            } else {
+                                5u8
+                            },
+                            machine.RAX,
+                        ),
+                        ir.Div | ir.Rem | ir.Min | ir.Max => {
+                            return Error("unsupported Win64 binary op in smoke lowering")
+                        },
+                    }
+                    if let Some(target_blk) = fail_block {
+                        let cc = if is_signed_int(ty) || op == ir.Mul {
+                            0x00u8
+                        } else {
+                            0x02u8
+                        }
+                        let site = emit_jcc_rel32(mut code, cc)
+                        ir.push(mut fixups, (site, int.widen(target_blk.id)))
+                    }
+                    emit_store_rbp(mut code, value_rbp_disp(plan, res), machine.RAX)
+                },
+                ir.Compare(op: op, ty: ty, result: res, left: lhs, right: rhs) => {
+                    emit_load_rbp(mut code, machine.RAX, value_rbp_disp(plan, lhs))
+                    emit_load_rbp(mut code, machine.RCX, value_rbp_disp(plan, rhs))
+                    emit_alu_rr(mut code, 0x39u8, machine.RAX, machine.RCX)
+                    ir.push(mut code, 0x0fu8)
+                    ir.push(mut code, 0x90u8 + cmp_cc(op, is_signed_int(ty)))
+                    ir.push(mut code, 0xc0u8)
+                    ir.push(mut code, 0x0fu8)
+                    ir.push(mut code, 0xb6u8)
+                    ir.push(mut code, 0xc0u8)
+                    emit_store_rbp(mut code, value_rbp_disp(plan, res), machine.RAX)
+                },
+                ir.Call(call: cid) => {
+                    let row = view b.calls[int.widen(cid.id)]
+                    let ir.Direct(callee_id) = row.callee else {
+                        return Error("unsupported indirect call in Win64 smoke lowering")
+                    }
+                    let mut target_index: Option[u64] = None
+                    for (fid, idx) in fn_map {
+                        if fid == callee_id {
+                            target_index = Some(idx)
+                        }
+                    }
+                    let Some(fn_idx) = target_index else {
+                        return Error("unresolved Win64 callee function")
+                    }
+                    let argc: u64 = int.widen(row.args.len)
+                    // Marshal stack arguments first (>= 4) at [rsp + 0x20 + 8*(i-4)],
+                    // then register arguments 0..3 into RCX, RDX, R8, R9.
+                    for i in 0u64 .. argc {
+                        let idx = argc - 1 - i
+                        let ir.ByValue(arg_val) = b.args[int.widen(row.args.start) + idx] else {
+                            return Error("unsupported by-address arg in Win64 smoke lowering")
+                        }
+                        match win64_arg_location(idx, Win64Int) {
+                            Win64Reg(reg) => {
+                                emit_load_rbp(mut code, reg, value_rbp_disp(plan, arg_val))
+                            },
+                            Win64Xmm(_) => {
+                                return Error("unexpected XMM location for integer call arg")
+                            },
+                            Win64Stack(caller_offset: off, callee_rbp_offset: _) => {
+                                emit_load_rbp(mut code, machine.RAX, value_rbp_disp(plan, arg_val))
+                                emit_store_rsp(mut code, off, machine.RAX)
+                            },
+                        }
+                    }
+                    emit_call_fn(mut code, mut relocs, fn_idx)
+                    if row.results.len > 0 {
+                        let ret_val = b.pool[int.widen(row.results.start)]
+                        emit_store_rbp(mut code, value_rbp_disp(plan, ret_val), machine.RAX)
+                    }
+                },
+                ir.Literal(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => {
+                    return Error("unsupported IR instruction in Win64 smoke lowering")
+                },
+            }
+        }
+        match blk.term {
+            ir.Return(vals) => {
+                if vals.len > 0 {
+                    let ret_val = b.pool[int.widen(vals.start)]
+                    emit_load_rbp(mut code, machine.RAX, value_rbp_disp(plan, ret_val))
+                } else {
+                    emit_mov_imm64(mut code, machine.RAX, 0)
+                }
+                emit_win64_epilogue(mut code, plan)
+            },
+            ir.Jump(eid) => {
+                let edge = b.edges[int.widen(eid.id)]
+                emit_edge_copies(mut code, plan, b, edge)
+                let site = emit_jmp_rel32(mut code)
+                ir.push(mut fixups, (site, int.widen(edge.target.id)))
+            },
+            ir.Branch(condition: cond, yes: yes_id, no: no_id) => {
+                let yes_edge = b.edges[int.widen(yes_id.id)]
+                let no_edge = b.edges[int.widen(no_id.id)]
+                emit_load_rbp(mut code, machine.RAX, value_rbp_disp(plan, cond))
+                emit_alu_rr(mut code, 0x85u8, machine.RAX, machine.RAX)
+                let no_jump = emit_jcc_rel32(mut code, 0x04u8)
+                emit_edge_copies(mut code, plan, b, yes_edge)
+                let yes_site = emit_jmp_rel32(mut code)
+                ir.push(mut fixups, (yes_site, int.widen(yes_edge.target.id)))
+                let no_start = list.len(code)
+                set_rel32_at(mut code, no_jump, no_jump, no_start)
+                emit_edge_copies(mut code, plan, b, no_edge)
+                let no_site = emit_jmp_rel32(mut code)
+                ir.push(mut fixups, (no_site, int.widen(no_edge.target.id)))
+            },
+            ir.Raise(..) | ir.Propagate | ir.Unreachable => {
+                emit_ud2(mut code)
+            },
+            ir.Switch(..) => {
+                return Error("unsupported switch terminator in Win64 smoke lowering")
+            },
+        }
+    }
+
+    for (site, target_blk) in fixups {
+        set_rel32_at(mut code, site, site, block_offsets[target_blk])
+    }
+
+    Ok(Win64Function(name: ir.dup(name), id, frame: plan, code: take code, relocs: take relocs))
+}
+
+fn emit_win64_entry_wrapper(
+    entry_fn_index: u64,
+    message_len: u64,
+) -> Result[Win64Function, String] {
+    // Entry reserves 32-byte Win64 shadow space + 16 bytes for WriteFile's
+    // 5th stack arg ([rsp+0x20] = NULL) and written-bytes DWORD ([rsp+0x28]),
+    // while saving callee-saved RBX to carry the compiled Hirsel exit code
+    // across kernel32 calls.
+    let plan = win64_plan_frame([machine.RBX], [], 16, 5, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64Reloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    // 1. Call compiled Hirsel entry function -> exit status in RAX, keep in RBX.
+    emit_call_fn(mut code, mut relocs, entry_fn_index)
+    emit_mov_rr(mut code, machine.RBX, machine.RAX)
+
+    // 2. GetStdHandle(STD_OUTPUT_HANDLE = -11u32 -> 0xfffffff5) -> handle in RAX.
+    emit_mov_imm32_dword(mut code, machine.RCX, 0xfffffff5u32)
+    emit_call_iat(mut code, mut relocs, IAT_GET_STD_HANDLE)
+
+    // 3. WriteFile(hFile=rcx, lpBuffer=rdx, nNumberOfBytesToWrite=r8d,
+    //              lpNumberOfBytesWritten=r9 (&[rsp+0x28]), lpOverlapped=[rsp+0x20]=0).
+    emit_mov_rr(mut code, machine.RCX, machine.RAX)
+    emit_lea_rip_rdata(mut code, mut relocs, machine.RDX, 0)
+    emit_mov_imm32_dword(mut code, machine.R8, int.narrow(message_len))
+    emit_lea_rsp(mut code, machine.R9, 0x28)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rsp(mut code, 0x20, machine.RAX)
+    emit_store_rsp(mut code, 0x28, machine.RAX)
+    emit_call_iat(mut code, mut relocs, IAT_WRITE_FILE)
+
+    // 4. ExitProcess(uExitCode = rbx -> rcx).
+    emit_mov_rr(mut code, machine.RCX, machine.RBX)
+    emit_call_iat(mut code, mut relocs, IAT_EXIT_PROCESS)
+    ir.push(mut code, 0xccu8)
+
+    Ok(Win64Function(name: "_start", id: 0u32, frame: plan, code: take code, relocs: take relocs))
 }
 
 fn section(
@@ -161,63 +918,141 @@ fn section(
     set_u32(mut out, at + 36, characteristics)
 }
 
-// Emit a deterministic PE32+ console executable that writes one line through
-// kernel32.dll and exits with status zero.  The image has real import lookup
-// and address tables, section headers, and an AMD64 entrypoint.
-pub fn windows_smoke_image() -> Bytes {
-    let message = b"hirsel windows smoke\r\n"
-    let mut out: Bytes = list.with_capacity(4096)
-    list.fill(mut out, 4096, 0u8)
+// Link Win64 functions + read-only message payload into a deterministic PE32+
+// console executable importing kernel32.dll (GetStdHandle, WriteFile,
+// ExitProcess) with aligned .text, .rdata, .idata, and .reloc sections.
+pub fn link_win64_pe_image(
+    functions: List[Win64Function],
+    entry_index: u64,
+    rdata: Bytes,
+) -> Result[Bytes, String] {
+    if list.is_empty(functions) || entry_index >= list.len(functions) {
+        return Error("missing Win64 entry function")
+    }
+    let mut fn_offsets: List[u64] = ir.empty_list()
+    let mut text: Bytes = ir.empty_list()
+    for i in 0u64 .. list.len(functions) {
+        let aligned = align_up(list.len(text), 16)
+        while list.len(text) < aligned {
+            ir.push(mut text, 0xccu8)
+        }
+        ir.push(mut fn_offsets, list.len(text))
+        ir.extend(mut text, functions[i].code)
+    }
+
+    let text_vsize = list.len(text)
+    let text_raw_size = align_up(
+        if text_vsize == 0 {
+            1
+        } else {
+            text_vsize
+        },
+        FILE_ALIGNMENT,
+    )
+    let rdata_vsize = list.len(rdata)
+    let rdata_raw_size = align_up(
+        if rdata_vsize == 0 {
+            1
+        } else {
+            rdata_vsize
+        },
+        FILE_ALIGNMENT,
+    )
+    let idata_raw_size = FILE_ALIGNMENT
+    let reloc_raw_size = FILE_ALIGNMENT
+
+    let rdata_rva = TEXT_RVA + align_up(text_raw_size, SECTION_ALIGNMENT)
+    let idata_rva = rdata_rva + align_up(rdata_raw_size, SECTION_ALIGNMENT)
+    let reloc_rva = idata_rva + align_up(idata_raw_size, SECTION_ALIGNMENT)
+    let image_size = reloc_rva + SECTION_ALIGNMENT
+
+    let rdata_file = TEXT_FILE + text_raw_size
+    let idata_file = rdata_file + rdata_raw_size
+    let reloc_file = idata_file + idata_raw_size
+    let total_file_size = reloc_file + reloc_raw_size
+
+    // Resolve all RIP-relative IAT, .rdata, and inter-function relocations.
+    for i in 0u64 .. list.len(functions) {
+        let base = fn_offsets[i]
+        for reloc in functions[i].relocs {
+            let site_off = base + reloc.site
+            let site_rva = TEXT_RVA + site_off
+            let target_rva = match reloc.target {
+                Win64Iat(slot) => idata_rva + IDATA_IAT_OFFSET + slot * 8,
+                Win64Rdata(off) => rdata_rva + off,
+                Win64Fn(callee) => {
+                    if callee >= list.len(fn_offsets) {
+                        return Error("Win64 function relocation out of range")
+                    }
+                    TEXT_RVA + fn_offsets[callee]
+                },
+            }
+            set_rel32_at(mut text, site_off, site_rva, target_rva)
+        }
+    }
+
+    let mut out: Bytes = ir.empty_list()
+    ir.fill(mut out, total_file_size, 0u8)
+
+    // DOS header + stub
     put(mut out, 0, b"MZ")
     set_u32(mut out, 0x3c, 0x80)
     put(mut out, 0x40, b"This program cannot be run in DOS mode.\r\n$")
+
+    // PE signature + COFF header (4 sections)
     put(mut out, 0x80, b"PE\0\0")
     set_u16(mut out, 0x84, IMAGE_FILE_MACHINE_AMD64)
-    set_u16(mut out, 0x86, 3)
+    set_u16(mut out, 0x86, 4)
     set_u32(mut out, 0x88, 0)
     set_u32(mut out, 0x8c, 0)
     set_u32(mut out, 0x90, 0)
     set_u16(mut out, 0x94, 0xf0)
     set_u16(mut out, 0x96, 0x22)
 
+    // PE32+ Optional Header
     let oh = 0x98u64
     set_u16(mut out, oh, IMAGE_NT_OPTIONAL_HDR64_MAGIC)
     out[oh + 2] = 14
     out[oh + 3] = 0
-    set_u32(mut out, oh + 4, int.narrow(TEXT_RAW_SIZE))
-    set_u32(mut out, oh + 8, int.narrow(RDATA_RAW_SIZE + IDATA_RAW_SIZE))
+    set_u32(mut out, oh + 4, int.narrow(text_raw_size))
+    set_u32(mut out, oh + 8, int.narrow(rdata_raw_size + idata_raw_size + reloc_raw_size))
     set_u32(mut out, oh + 12, 0)
-    set_u32(mut out, oh + 16, int.narrow(TEXT_RVA))
+    set_u32(mut out, oh + 16, int.narrow(TEXT_RVA + fn_offsets[entry_index]))
     set_u32(mut out, oh + 20, int.narrow(TEXT_RVA))
-    set_u64(mut out, oh + 24, 0x140000000)
+    set_u64(mut out, oh + 24, IMAGE_BASE)
     set_u32(mut out, oh + 32, int.narrow(SECTION_ALIGNMENT))
     set_u32(mut out, oh + 36, int.narrow(FILE_ALIGNMENT))
     set_u16(mut out, oh + 40, 6)
     set_u16(mut out, oh + 48, 6)
     set_u16(mut out, oh + 50, 0)
-    set_u32(mut out, oh + 56, int.narrow(IMAGE_SIZE))
+    set_u32(mut out, oh + 56, int.narrow(image_size))
     set_u32(mut out, oh + 60, int.narrow(HEADERS_SIZE))
     set_u16(mut out, oh + 68, IMAGE_SUBSYSTEM_WINDOWS_CUI)
-    set_u16(mut out, oh + 70, 0x8160)
+    set_u16(mut out, oh + 70, IMAGE_DLL_CHARACTERISTICS)
     set_u64(mut out, oh + 72, 0x100000)
     set_u64(mut out, oh + 80, 0x1000)
     set_u64(mut out, oh + 88, 0x100000)
     set_u64(mut out, oh + 96, 0x1000)
     set_u32(mut out, oh + 104, 0)
     set_u32(mut out, oh + 108, 16)
-    // Import directory and IAT directory.
-    set_u32(mut out, oh + 120, int.narrow(IDATA_RVA))
+    // Data Directory[1]: Import Table
+    set_u32(mut out, oh + 120, int.narrow(idata_rva))
     set_u32(mut out, oh + 124, 40)
-    set_u32(mut out, oh + 208, 0x3058)
-    set_u32(mut out, oh + 212, 24)
+    // Data Directory[5]: Base Relocation Table
+    set_u32(mut out, oh + 152, int.narrow(reloc_rva))
+    set_u32(mut out, oh + 156, int.narrow(RELOC_VIRTUAL_SIZE))
+    // Data Directory[12]: Import Address Table (IAT)
+    set_u32(mut out, oh + 208, int.narrow(idata_rva + IDATA_IAT_OFFSET))
+    set_u32(mut out, oh + 212, int.narrow(IDATA_IAT_SIZE))
 
+    // Section headers
     section(
         mut out,
         0x188,
         ".text",
-        50,
+        int.narrow(text_vsize),
         int.narrow(TEXT_RVA),
-        int.narrow(TEXT_RAW_SIZE),
+        int.narrow(text_raw_size),
         int.narrow(TEXT_FILE),
         0x60000020,
     )
@@ -225,60 +1060,225 @@ pub fn windows_smoke_image() -> Bytes {
         mut out,
         0x1b0,
         ".rdata",
-        int.narrow(list.len(message)),
-        int.narrow(RDATA_RVA),
-        int.narrow(RDATA_RAW_SIZE),
-        int.narrow(RDATA_FILE),
+        int.narrow(rdata_vsize),
+        int.narrow(rdata_rva),
+        int.narrow(rdata_raw_size),
+        int.narrow(rdata_file),
         0x40000040,
     )
     section(
         mut out,
         0x1d8,
         ".idata",
-        232,
-        int.narrow(IDATA_RVA),
-        int.narrow(IDATA_RAW_SIZE),
-        int.narrow(IDATA_FILE),
+        int.narrow(IDATA_VIRTUAL_SIZE),
+        int.narrow(idata_rva),
+        int.narrow(idata_raw_size),
+        int.narrow(idata_file),
         0xc0000040,
     )
+    section(
+        mut out,
+        0x200,
+        ".reloc",
+        int.narrow(RELOC_VIRTUAL_SIZE),
+        int.narrow(reloc_rva),
+        int.narrow(reloc_raw_size),
+        int.narrow(reloc_file),
+        0x42000040,
+    )
 
-    put(mut out, TEXT_FILE, smoke_code())
-    put(mut out, RDATA_FILE, message)
+    // .text & .rdata payloads
+    put(mut out, TEXT_FILE, text)
+    put(mut out, rdata_file, rdata)
 
-    let idata = IDATA_FILE
-    set_u32(mut out, idata, 0x3040)
-    set_u32(mut out, idata + 12, 0x30a0)
-    set_u32(mut out, idata + 16, 0x3058)
-    set_u64(mut out, idata + 0x40, 0x30b0)
-    set_u64(mut out, idata + 0x48, 0x30c0)
-    set_u64(mut out, idata + 0x50, 0x30d0)
-    set_u64(mut out, idata + 0x58, 0x30b0)
-    set_u64(mut out, idata + 0x60, 0x30c0)
-    set_u64(mut out, idata + 0x68, 0x30d0)
-    put(mut out, idata + 0xa0, b"kernel32.dll\0")
-    set_u16(mut out, idata + 0xb0, 0)
-    put(mut out, idata + 0xb2, b"GetStdHandle\0")
-    set_u16(mut out, idata + 0xc0, 0)
-    put(mut out, idata + 0xc2, b"WriteFile\0")
-    set_u16(mut out, idata + 0xd0, 0)
-    put(mut out, idata + 0xd2, b"ExitProcess\0")
+    // .idata: Import Descriptor for kernel32.dll + null-terminated ILT & IAT
+    let idata = idata_file
+    set_u32(mut out, idata, int.narrow(idata_rva + IDATA_ILT_OFFSET))
+    set_u32(mut out, idata + 12, int.narrow(idata_rva + IDATA_NAME_OFFSET))
+    set_u32(mut out, idata + 16, int.narrow(idata_rva + IDATA_IAT_OFFSET))
+    set_u64(mut out, idata + IDATA_ILT_OFFSET, idata_rva + IDATA_HINT_GET_STD_HANDLE)
+    set_u64(mut out, idata + IDATA_ILT_OFFSET + 8, idata_rva + IDATA_HINT_WRITE_FILE)
+    set_u64(mut out, idata + IDATA_ILT_OFFSET + 16, idata_rva + IDATA_HINT_EXIT_PROCESS)
+    set_u64(mut out, idata + IDATA_ILT_OFFSET + 24, 0)
+    set_u64(mut out, idata + IDATA_IAT_OFFSET, idata_rva + IDATA_HINT_GET_STD_HANDLE)
+    set_u64(mut out, idata + IDATA_IAT_OFFSET + 8, idata_rva + IDATA_HINT_WRITE_FILE)
+    set_u64(mut out, idata + IDATA_IAT_OFFSET + 16, idata_rva + IDATA_HINT_EXIT_PROCESS)
+    set_u64(mut out, idata + IDATA_IAT_OFFSET + 24, 0)
+    put(mut out, idata + IDATA_NAME_OFFSET, b"kernel32.dll\0")
+    set_u16(mut out, idata + IDATA_HINT_GET_STD_HANDLE, 0)
+    put(mut out, idata + IDATA_HINT_GET_STD_HANDLE + 2, b"GetStdHandle\0")
+    set_u16(mut out, idata + IDATA_HINT_WRITE_FILE, 0)
+    put(mut out, idata + IDATA_HINT_WRITE_FILE + 2, b"WriteFile\0")
+    set_u16(mut out, idata + IDATA_HINT_EXIT_PROCESS, 0)
+    put(mut out, idata + IDATA_HINT_EXIT_PROCESS + 2, b"ExitProcess\0")
 
-    let mut code = smoke_code()
-    set_rel32(mut code, 15, IDATA_RVA - TEXT_RVA + 0x58)
-    set_rel32(mut code, 21, RDATA_RVA - TEXT_RVA)
-    set_rel32(mut code, 37, IDATA_RVA - TEXT_RVA + 0x60)
-    set_rel32(mut code, 45, IDATA_RVA - TEXT_RVA + 0x68)
-    put(mut out, TEXT_FILE, code)
-    take out
+    // .reloc: valid 12-byte base relocation block for .text (ABSOLUTE padding
+    // entries since emitted x86-64 code is 100% RIP-relative).
+    set_u32(mut out, reloc_file, int.narrow(TEXT_RVA))
+    set_u32(mut out, reloc_file + 4, int.narrow(RELOC_VIRTUAL_SIZE))
+    set_u16(mut out, reloc_file + 8, 0)
+    set_u16(mut out, reloc_file + 10, 0)
+
+    Ok(take out)
+}
+
+fn collect_reachable_win64(bodies: List[ir.Body], entry: u32) -> List[u32] {
+    let mut order: List[u32] = ir.empty_list()
+    let mut pending: List[u32] = [entry]
+    while let Some(fid) = ir.pop(mut pending) {
+        let mut seen = false
+        for prev in order {
+            if prev == fid {
+                seen = true
+            }
+        }
+        if seen {
+            continue
+        }
+        ir.push(mut order, fid)
+        let body = view bodies[int.widen(fid)]
+        for call in body.calls {
+            if let ir.Direct(callee) = call.callee {
+                ir.push(mut pending, callee)
+            }
+        }
+    }
+    take order
+}
+
+// Compile a real Hirsel source module through check -> native.bodies(...,
+// member.X86_64Windows) -> Win64 x64 lowering -> PE32+ console executable.
+pub fn compile_win64_pe_program(
+    source_text: String,
+    entry_name: String,
+    message: Bytes,
+) -> Result[Bytes, String] {
+    let raw = ir.dup(string.as_bytes(source_text))
+    let end = list.len(raw)
+    let mut m = check.read_units(take raw, ["main"], [end], 1048576)
+        ?=> |_| "failed to parse Windows Hirsel source"
+    let c = check.check(mut m) ?=> |r| clone(r.message)
+    let bodies = native.bodies(m, c, member.X86_64Windows)?
+    let mut entry_id: Option[u32] = None
+    for i in 0u64 .. list.len(m.functions) {
+        if check.spelled(m, m.functions[i].name, entry_name) {
+            entry_id = Some(ir.narrow(i))
+        }
+    }
+    let Some(root_id) = entry_id else {
+        return Error("missing Windows entry function \(entry_name)")
+    }
+    let reachable = collect_reachable_win64(bodies, root_id)
+    // Function 0 in the PE image is _start; compiled Hirsel functions follow
+    // at indices 1 .. 1 + len(reachable).
+    let mut fn_map: List[(u32, u64)] = ir.empty_list()
+    for i in 0u64 .. list.len(reachable) {
+        ir.push(mut fn_map, (reachable[i], i + 1))
+    }
+    let wrapper = emit_win64_entry_wrapper(1, list.len(message))?
+    let mut functions: List[Win64Function] = [take wrapper]
+    for i in 0u64 .. list.len(reachable) {
+        let fid = reachable[i]
+        let fn_name = check.token_text(m, m.functions[int.widen(fid)].name)
+        // Exercise Win64 callee-saved GPR preservation (RDI, RSI) in compiled
+        // helpers to lock in Win64 non-volatile conventions.
+        let saved_gprs: List[u8] = if i == 0 {
+            [machine.RDI, machine.RSI]
+        } else {
+            [machine.RBX]
+        }
+        let compiled = compile_win64_body(
+            fn_name,
+            fid,
+            bodies[int.widen(fid)],
+            fn_map,
+            saved_gprs,
+            [],
+        )?
+        ir.push(mut functions, take compiled)
+    }
+    link_win64_pe_image(functions, 0, message)
+}
+
+pub fn target_descriptor() -> String {
+    "x86_64-pc-windows-msvc|pe32+|amd64|windows-cui|section=4096|file=512|kernel32.dll:GetStdHandle,WriteFile,ExitProcess"
+}
+
+fn target_descriptor_for(target: member.Target) -> String {
+    match target {
+        member.X86_64Linux => "x86_64-unknown-linux-gnu|elf64-pie|amd64|sysv-amd64|page=4096",
+        member.Aarch64Linux => "aarch64-unknown-linux-gnu|elf64-pie|arm64|aapcs64|page=4096",
+        member.Aarch64Darwin => "aarch64-apple-darwin|macho64|arm64|darwin-arm64|page=16384",
+        member.X86_64Windows => target_descriptor(),
+    }
+}
+
+fn target_triple_for(target: member.Target) -> String {
+    match target {
+        member.X86_64Linux => "x86_64-unknown-linux-gnu",
+        member.Aarch64Linux => "aarch64-unknown-linux-gnu",
+        member.Aarch64Darwin => "aarch64-apple-darwin",
+        member.X86_64Windows => WINDOWS_TRIPLE,
+    }
+}
+
+fn target_abi_for(target: member.Target) -> String {
+    match target {
+        member.X86_64Linux => "sysv-x86_64;elf64-pie;glibc-2.28",
+        member.Aarch64Linux => "aapcs64;elf64-pie;glibc-2.28",
+        member.Aarch64Darwin => "aapcs64;macho64;macos-26.0;libSystem",
+        member.X86_64Windows => WINDOWS_ABI,
+    }
+}
+
+// Unified native cache identity framing keyed by target triple, ABI, target
+// descriptor, and source payload so X86_64Linux and X86_64Windows never share
+// cached pages or artifacts.
+pub fn target_cache_identity(target: member.Target, source: Bytes) -> Bytes {
+    let triple = target_triple_for(target)
+    let abi = target_abi_for(target)
+    let desc = target_descriptor_for(target)
+    let mut framed: Bytes = ir.dup(b"hirsel.native.target.v1")
+    ir.put_word_le(mut framed, string.byte_len(triple))
+    ir.extend(mut framed, string.as_bytes(triple))
+    ir.put_word_le(mut framed, string.byte_len(abi))
+    ir.extend(mut framed, string.as_bytes(abi))
+    ir.put_word_le(mut framed, string.byte_len(desc))
+    ir.extend(mut framed, string.as_bytes(desc))
+    ir.put_word_le(mut framed, list.len(source))
+    ir.extend(mut framed, source)
+    sha256_bytes(framed)
+}
+
+pub fn target_identity(source: Bytes) -> Bytes {
+    target_cache_identity(member.X86_64Windows, source)
+}
+
+// Emit a deterministic PE32+ console executable compiled from a real Hirsel
+// smoke program through the Win64 x64 ABI emitter.  It executes the compiled
+// Hirsel functions, writes "hirsel windows smoke\r\n" via kernel32.dll, and
+// exits with the computed status (0).
+pub fn windows_smoke_image() -> Bytes {
+    let message = b"hirsel windows smoke\r\n"
+    match compile_win64_pe_program(WIN64_SMOKE_SOURCE, "smoke_exit", message) {
+        Ok(take image) => take image,
+        Error(_) => ir.empty_list(),
+    }
 }
 
 pub fn pe32_plus_header_valid(image: Bytes) -> bool {
-    list.len(image) == 4096
-        && list.slice(image, 0, 2) == b"MZ"
-        && list.slice(image, 0x80, 0x84) == b"PE\0\0"
-        && list.word_le::[u16](image, 0x84) == IMAGE_FILE_MACHINE_AMD64
-        && list.word_le::[u16](image, 0x98) == IMAGE_NT_OPTIONAL_HDR64_MAGIC
-        && list.word_le::[u16](image, 0x98 + 68) == IMAGE_SUBSYSTEM_WINDOWS_CUI
-        && list.word_le::[u32](image, 0x98 + 32) == 4096u32
-        && list.word_le::[u32](image, 0x98 + 36) == 512u32
+    if list.len(image) < 0x188 || ir.slice_list(image, 0, 2) != b"MZ" {
+        return false
+    }
+    let pe: u64 = int.widen(u32_le(image, 0x3c))
+    if pe != 0x80 || list.len(image) < pe + 0x18 + 0xf0 {
+        return false
+    }
+    let oh = pe + 0x18
+    ir.slice_list(image, pe, pe + 4) == b"PE\0\0"
+        && u16_le(image, pe + 4) == IMAGE_FILE_MACHINE_AMD64
+        && u16_le(image, oh) == IMAGE_NT_OPTIONAL_HDR64_MAGIC
+        && u16_le(image, oh + 68) == IMAGE_SUBSYSTEM_WINDOWS_CUI
+        && u32_le(image, oh + 32) == 4096u32
+        && u32_le(image, oh + 36) == 512u32
 }
