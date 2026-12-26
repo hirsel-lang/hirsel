@@ -412,22 +412,40 @@ fn decode_sequences_fast(
                 && r1 <= int.wrapping_sub(dst, room.origin) {
                 // With LL = OF = 0, repeat 1 swaps the first two offsets. When
                 // all transitions read zero bits, their top is the next state.
-                let both = int.wrapping_sub(r0, 16) <= room.window
-                    && r0 <= int.wrapping_sub(int.wrapping_add(dst, match_length), room.origin)
+                let repeat_limit = if int.wrapping_sub(r0, 16) <= room.window
+                    && r0 <= int.wrapping_sub(int.wrapping_add(dst, match_length), room.origin) {
+                    room.out
+                } else {
+                    0u64
+                }
                 let mut n = match_length
                 while true {
                     let v: Simd[u8, 16] = list.lanes(out, int.wrapping_sub(dst, r1))
                     list.set_lanes(mut out, dst, v)
-                    let old = r0
-                    r0 = r1
-                    r1 = old
+                    dst = int.wrapping_add(dst, n)
+                    left = int.wrapping_sub(left, 1)
+                    n = int.wrapping_add((m >> 23) & 0x1ffff, 3)
+                    if left == 0
+                        || (((l | m) & 0x7fffff) | (o & 0x7ff)) != 0
+                        || n > 16
+                        || int.wrapping_add(dst, n) > repeat_limit {
+                        let old = r0
+                        r0 = r1
+                        r1 = old
+                        break
+                    }
+                    l = tables.literals.entries[l >> 55]
+                    m = tables.matches.entries[m >> 55]
+                    o = tables.offsets.entries[o >> 55]
+                    let v2: Simd[u8, 16] = list.lanes(out, int.wrapping_sub(dst, r0))
+                    list.set_lanes(mut out, dst, v2)
                     dst = int.wrapping_add(dst, n)
                     left = int.wrapping_sub(left, 1)
                     if left == 0 || (((l | m) & 0x7fffff) | (o & 0x7ff)) != 0 {
                         break
                     }
                     n = int.wrapping_add((m >> 23) & 0x1ffff, 3)
-                    if !both || n > 16 || int.wrapping_add(dst, n) > room.out {
+                    if n > 16 || int.wrapping_add(dst, n) > repeat_limit {
                         break
                     }
                     l = tables.literals.entries[l >> 55]
@@ -479,15 +497,8 @@ fn decode_sequences_fast(
         let next = int.wrapping_add(match_at, match_length)
         if next <= room.out && distance <= int.wrapping_sub(match_at, room.origin) {
             if int.wrapping_sub(distance, 16) <= room.window {
-                if literal_length <= 64 {
-                    let after = int.wrapping_add(used, literal_length)
-                    if after > room.lits {
-                        brk.ll = literal_length
-                        brk.ml = match_length
-                        brk.distance = distance
-                        brk.pending = true
-                        break
-                    }
+                let after = int.wrapping_add(used, literal_length)
+                if after <= room.lits {
                     let v: Simd[u8, 16] = list.lanes(lits, used)
                     list.set_lanes(mut out, dst, v)
                     if literal_length > 16 {
@@ -496,9 +507,11 @@ fn decode_sequences_fast(
                         if literal_length > 32 {
                             let v2: Simd[u8, 16] = list.lanes(lits, int.wrapping_add(used, 32))
                             list.set_lanes(mut out, int.wrapping_add(dst, 32), v2)
-                            if literal_length > 48 {
-                                let v3: Simd[u8, 16] = list.lanes(lits, int.wrapping_add(used, 48))
-                                list.set_lanes(mut out, int.wrapping_add(dst, 48), v3)
+                            let mut i = 48u64
+                            while i < literal_length {
+                                let v3: Simd[u8, 16] = list.lanes(lits, int.wrapping_add(used, i))
+                                list.set_lanes(mut out, int.wrapping_add(dst, i), v3)
+                                i = int.wrapping_add(i, 16)
                             }
                         }
                     }
@@ -616,10 +629,9 @@ fn resolve_offset(mut repeats: Inline[u64, 3], offset: u64, literal_length: u64)
 
 fn decode_sequences_into(
     data: Bytes,
-    mut c: Cursor,
+    section: LiteralSection,
     mut tables: Tables,
-    lits: Bytes,
-    lit_len: u64,
+    mut scratch_lits: Bytes,
     mut out: Bytes,
     out_base: u64,
     contig_origin: u64,
@@ -629,6 +641,27 @@ fn decode_sequences_into(
     mut f: Frame,
     room: u64,
 ) -> Result[u64, ZstdError] noalloc {
+    let lit_len = section.size
+    if section.direct {
+        decode_literals(data, section, mut tables, mut out, out_base)?
+        f.size += lit_len
+        return Ok(lit_len)
+    }
+    let lits = if section.kind == 0 {
+        list.slice(data, section.start, list.len(data))
+    } else {
+        if lit_len > list.capacity(scratch_lits) {
+            return Error(ContentSize())
+        }
+        let want = smaller(lit_len + 16, list.capacity(scratch_lits))
+        let have = list.len(scratch_lits)
+        if have < want {
+            assert(list.fill_within(mut scratch_lits, want - have, 0))
+        }
+        decode_literals(data, section, mut tables, mut scratch_lits, 0)?
+        list.slice(scratch_lits, 0, list.len(scratch_lits))
+    }
+    let mut c = Cursor(pos: section.end)
     let first = word(data, mut c, 1)?
     let count = if first < 128 {
         first
@@ -828,61 +861,12 @@ fn sequence_bits_one(
     Ok(((lens >> 6) & 0x1ffff, ((lens >> 23) & 0x1ffff) + 3, offset))
 }
 
-fn peek_literals_size(
-    data: Bytes,
-    block_limit: u64,
-    output_room: u64,
-    declared_left: Option[u64],
-) -> Result[(u64, u64), ZstdError] noalloc {
-    let mut c = Cursor(pos: 0)
-    let first = word(data, mut c, 1)?
-    let kind = first & 3
-    let format = first >> 2 & 3
-    let mut size: u64 = 0
-    let mut need: u64 = 0
-    if kind < 2 {
-        size = if format == 0 || format == 2 {
-            first >> 3
-        } else if format == 1 {
-            first >> 4 | word(data, mut c, 1)? << 4
-        } else {
-            first >> 4 | word(data, mut c, 2)? << 4
-        }
-        need = if kind == 1 {
-            1
-        } else {
-            size
-        }
-    } else {
-        let mut header = first | word(data, mut c, 2)? << 8
-        if format < 2 {
-            size = header >> 4 & 1023
-            need = header >> 14
-        } else if format == 2 {
-            header = header | word(data, mut c, 1)? << 24
-            size = header >> 4 & 16383
-            need = header >> 18
-        } else {
-            header = header | word(data, mut c, 2)? << 24
-            size = header >> 4 & 262143
-            need = header >> 22
-        }
-    }
-    if size > block_limit {
-        return Error(BlockOversize())
-    }
-    if size > output_room {
-        return Error(TooLarge())
-    }
-    if let Some(left) = declared_left {
-        if size > left {
-            return Error(ContentSize())
-        }
-    }
-    if need > list.len(data) - c.pos {
-        return Error(Truncated())
-    }
-    Ok((kind, size))
+type LiteralSection {
+    kind: u64,
+    size: u64,
+    start: u64,
+    end: u64,
+    direct: bool
 }
 
 fn start_frame_direct(
@@ -939,8 +923,7 @@ type DirectBlock {
     kind: u64,
     size: u64,
     start: u64,
-    lit_kind: u64,
-    lit_size: u64,
+    literals: LiteralSection,
     block_max: u64
 }
 
@@ -977,7 +960,7 @@ fn read_block_direct(
             None() => None(),
         }
         let payload = list.slice(data, start, c.pos)
-        let (lit_kind, lit_size) = peek_literals_size(payload, block_limit, room, declared_left)?
+        let literals = read_literal_section(payload, block_limit, room, declared_left)?
         let mut block_max = smaller(block_limit, room)
         if let Some(left) = declared_left {
             block_max = smaller(block_max, left)
@@ -986,13 +969,22 @@ fn read_block_direct(
             kind: kind,
             size: size,
             start: start,
-            lit_kind: lit_kind,
-            lit_size: lit_size,
-            block_max: block_max,
+            literals: literals,
+            block_max: if literals.direct {
+                literals.size
+            } else {
+                block_max
+            },
         ))
     }
     check_room(frame, 0, size, room)?
-    Ok(DirectBlock(kind: kind, size: size, start: start, lit_kind: 0, lit_size: 0, block_max: size))
+    Ok(DirectBlock(
+        kind: kind,
+        size: size,
+        start: start,
+        literals: LiteralSection(kind: 0, size: 0, start: 0, end: 0, direct: false),
+        block_max: size,
+    ))
 }
 
 fn decode_block_direct(
@@ -1010,27 +1002,7 @@ fn decode_block_direct(
     let out_base = list.len(out)
     let payload = list.slice(data, b.start, end)
     let produced = if b.kind == 2 {
-        let block_limit = smaller(frame.window, BLOCK_LIMIT)
-        let mut bc = Cursor(pos: 0)
-        let (
-            raw_lits,
-            lit_lo,
-            lit_hi,
-        ) = read_literals_inner(
-            payload,
-            mut bc,
-            mut tables,
-            block_limit,
-            room,
-            mut scratch_lits,
-            false,
-        )?
         assert(list.fill_within(mut out, b.block_max, 0))
-        let lits = if raw_lits {
-            list.slice(payload, lit_lo, list.len(payload))
-        } else {
-            list.slice(scratch_lits, 0, list.len(scratch_lits))
-        }
         let empty_bytes = list.slice(payload, 0, 0)
         let dict_bytes = match dict {
             Some(saved) => saved.content,
@@ -1038,10 +1010,9 @@ fn decode_block_direct(
         }
         let n = decode_sequences_into(
             payload,
-            mut bc,
+            b.literals,
             mut tables,
-            lits,
-            lit_hi - lit_lo,
+            mut scratch_lits,
             mut out,
             out_base,
             frame_origin,
@@ -1159,9 +1130,11 @@ fn decode_frames_direct(
             while !frame.last {
                 let room = max_output - total
                 let b = read_block_direct(data, mut c, 0xffffffffffffffff, room, mut frame)?
-                if b.kind == 2 && b.lit_kind != 0 && list.capacity(scratch_lits) < b.lit_size + 16 {
+                if b.literals.kind != 0
+                    && !b.literals.direct
+                    && list.capacity(scratch_lits) < b.literals.size + 16 {
                     list.clear(mut scratch_lits)
-                    list.reserve(mut scratch_lits, b.lit_size + 16)
+                    list.reserve(mut scratch_lits, b.literals.size + 16)
                 }
                 if b.block_max != 0 && list.capacity(out) - list.len(out) < b.block_max {
                     list.reserve(mut out, b.block_max)

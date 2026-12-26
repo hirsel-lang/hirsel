@@ -861,12 +861,13 @@ fn huffman_four(
     data: Bytes,
     tree: View[Huffman],
     mut s: Inline[Codes, 4],
-    quarter: u64,
     size: u64,
     mut out: Bytes,
+    base: u64,
 ) -> Result[(), ZstdError] noalloc {
-    let last = size - 3 * quarter
-    let mut k: u64 = 0
+    let quarter = (size + 3) / 4
+    let last = base + (size - 3 * quarter)
+    let mut k = base
     while k + 8 <= last {
         let mut rounds = (last - k - 3) / 5
         let mut i: u64 = 0
@@ -882,50 +883,50 @@ fn huffman_four(
         }
         k = huffman_four_x1_fast(data, view tree.x1, mut s, quarter, k, rounds, mut out)
     }
-    finish_codes(data, tree, s[0], k, quarter, mut out)?
-    finish_codes(data, tree, s[1], quarter + k, 2 * quarter, mut out)?
-    finish_codes(data, tree, s[2], 2 * quarter + k, 3 * quarter, mut out)?
-    finish_codes(data, tree, s[3], 3 * quarter + k, size, mut out)
+    finish_codes(data, tree, s[0], k, base + quarter, mut out)?
+    finish_codes(data, tree, s[1], quarter + k, base + 2 * quarter, mut out)?
+    finish_codes(data, tree, s[2], 2 * quarter + k, base + 3 * quarter, mut out)?
+    finish_codes(data, tree, s[3], 3 * quarter + k, base + size, mut out)
 }
 
-// Parse literals section header and decode into `out` when RLE or Huffman.
-// For raw literals (kind == 0), returns (true, start, end) naming data[start..end]
-// directly with zero copy; otherwise returns (false, 0, size) naming out[0..size].
-fn read_literals_inner(
+fn read_literal_section(
     data: Bytes,
-    mut c: Cursor,
-    mut tables: Tables,
     block_limit: u64,
     output_room: u64,
-    mut out: Bytes,
-    check_cap: bool,
-) -> Result[(bool, u64, u64), ZstdError] noalloc {
+    declared_left: Option[u64],
+) -> Result[LiteralSection, ZstdError] noalloc {
+    let mut c = Cursor(pos: 0)
     let first = word(data, mut c, 1)?
     let kind = first & 3
     let format = first >> 2 & 3
     let mut size: u64 = 0
-    let mut compressed: u64 = 0
+    let mut need: u64 = 0
     if kind < 2 {
-        if format == 0 || format == 2 {
-            size = first >> 3
+        size = if format == 0 || format == 2 {
+            first >> 3
         } else if format == 1 {
-            size = first >> 4 | word(data, mut c, 1)? << 4
+            first >> 4 | word(data, mut c, 1)? << 4
         } else {
-            size = first >> 4 | word(data, mut c, 2)? << 4
+            first >> 4 | word(data, mut c, 2)? << 4
+        }
+        need = if kind == 1 {
+            1
+        } else {
+            size
         }
     } else {
         let mut header = first | word(data, mut c, 2)? << 8
         if format < 2 {
             size = header >> 4 & 1023
-            compressed = header >> 14
+            need = header >> 14
         } else if format == 2 {
             header = header | word(data, mut c, 1)? << 24
             size = header >> 4 & 16383
-            compressed = header >> 18
+            need = header >> 18
         } else {
             header = header | word(data, mut c, 2)? << 24
             size = header >> 4 & 262143
-            compressed = header >> 22
+            need = header >> 22
         }
     }
     if size > block_limit {
@@ -934,36 +935,35 @@ fn read_literals_inner(
     if size > output_room {
         return Error(TooLarge())
     }
-    // A one-shot decode sizes the literals buffer to the declared content, so
-    // more literals than that overrun the frame.
-    if check_cap && size > list.capacity(out) {
-        return Error(ContentSize())
+    if let Some(left) = declared_left {
+        if size > left {
+            return Error(ContentSize())
+        }
     }
-    if kind == 0 {
-        let start_bytes = section(data, mut c, size)?
-        return Ok((true, start_bytes, c.pos))
-    }
-    let want = smaller(size + 16, list.capacity(out))
-    let cur_len = list.len(out)
-    if cur_len < want {
-        assert(list.fill_within(mut out, want - cur_len, 0))
-    }
+    let start = section(data, mut c, need)?
+    Ok(LiteralSection(
+        kind: kind,
+        size: size,
+        start: start,
+        end: c.pos,
+        direct: kind != 0 && c.pos + 1 == list.len(data) && data[c.pos] == 0,
+    ))
+}
+
+fn decode_literals(
+    data: Bytes,
+    section: LiteralSection,
+    mut tables: Tables,
+    mut out: Bytes,
+    base: u64,
+) -> Result[(), ZstdError] noalloc {
+    let kind = section.kind
+    let size = section.size
     if kind == 1 {
-        let byte: u8 = int.narrow(word(data, mut c, 1)?)
-        let b64: u64 = int.widen(byte)
-        let pat = int.wrapping_mul(b64, 0x0101010101010101u64)
-        let mut i: u64 = 0
-        while int.wrapping_add(i, 8) <= size {
-            list.set_word_le(mut out, i, pat)
-            i = int.wrapping_add(i, 8)
-        }
-        while i < size {
-            out[i] = byte
-            i = int.wrapping_add(i, 1)
-        }
+        list.fill_slice(mut out, base, size, data[section.start])
     } else {
-        let start_bytes = section(data, mut c, compressed)?
-        let chunk = list.slice(data, start_bytes, c.pos)
+        let format = (data[0] >> 2) & 3
+        let chunk = list.slice(data, section.start, section.end)
         let mut at = Cursor(pos: 0)
         if kind == 2 {
             read_huffman(chunk, mut at, mut tables.huffman)?
@@ -972,7 +972,7 @@ fn read_literals_inner(
         }
         if format == 0 {
             let codes = open_codes(chunk, at.pos, list.len(chunk))?
-            finish_codes(chunk, view tables.huffman, codes, 0, size, mut out)?
+            finish_codes(chunk, view tables.huffman, codes, base, base + size, mut out)?
         } else {
             if size < 6 {
                 return Error(Corrupt())
@@ -992,10 +992,10 @@ fn read_literals_inner(
                 open_codes(chunk, s3, s4)?,
                 open_codes(chunk, s4, list.len(chunk))?,
             ]
-            huffman_four(chunk, view tables.huffman, mut streams, (size + 3) / 4, size, mut out)?
+            huffman_four(chunk, view tables.huffman, mut streams, size, mut out, base)?
         }
     }
-    Ok((false, 0u64, size))
+    Ok(())
 }
 
 fn sequence_table(
@@ -1571,24 +1571,12 @@ fn compressed_block(
         Some(decl) => Some(decl - f.size),
         None() => None(),
     }
-    let _ = peek_literals_size(data, block_limit, room, declared_left)?
-    let mut c = Cursor(pos: 0)
-    let (
-        raw_lits,
-        lit_lo,
-        lit_hi,
-    ) = read_literals_inner(data, mut c, mut s.tables[0], block_limit, room, mut s.literals, true)?
-    let lits = if raw_lits {
-        list.slice(data, lit_lo, list.len(data))
-    } else {
-        list.slice(s.literals, 0, list.len(s.literals))
-    }
+    let section = read_literal_section(data, block_limit, room, declared_left)?
     let produced = decode_sequences_into(
         data,
-        mut c,
+        section,
         mut s.tables[0],
-        lits,
-        lit_hi - lit_lo,
+        mut s.literals,
         mut s.pending,
         0,
         0,
