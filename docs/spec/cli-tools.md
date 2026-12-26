@@ -479,7 +479,7 @@ Directory Store commands grant the installed `store_tool` the source and destina
 | `hirsel store backup DIR TARGET --custody C --clean` | Reclaims a private copy before sealing it for restore. Requires a new or empty target and a stopped Directory. |
 | `hirsel store backup DIR TARGET --custody C` | locks the offline store at `DIR`, captures and checks its recovered head into private scratch, seals it into the empty directory `TARGET` under `C`'s checkpoint key and recipients, advances `C`'s anchor, deletes the scratch capture, and prints `backup <store id> head <H> pointer <sequence>:<digest>` (or repeats only the anchor step when `TARGET` already holds a backup that verifies under `C`) |
 | `hirsel store backup --state DIR --group NAME[@INCARNATION] TARGET [--custody C]` | backs up a served group through its running host without stopping the serving place (or offline when the group is cold), seals the capture into `TARGET` using `C` (defaulting to `DIR`), advances the anchor, deletes the capture, and prints `backup <store id> head <H> pointer <sequence>:<digest>` |
-| `hirsel store restore --from SOURCE --target SELECTOR --to DEST [--custody C] [--pointer POINTER] [--plan] [--context NAME\|/FILE] [--json]` | verifies a sealed backup under `C`'s restore grant (requiring `C`'s anchor for its Store unless `--pointer SEQUENCE:DIGEST` names that exact backup) or a Bucket Place profile (`@place.json`), and resolves the selector. With `--plan` it verifies the selected boundary in private scratch, prints the plan and exits 0 without creating or writing `DEST`. Without `--plan`, a local sealed backup restore needs the same custody grant and publishes the planned boundary as a fresh child into `DEST`, which must be absent or empty; an occupied `DEST` is refused unchanged ([STORE-SPEC §15.4](../../core/programs/store/STORE-SPEC.md#154-hirsel-store-backup-and-hirsel-store-restore)). A Bucket Place profile or `--context` restore goes through the operator instead: submit the plan's exact digest with `op decide` to publish the fresh child at the reviewed destination. |
+| `hirsel store restore --from SOURCE --target SELECTOR --to DEST [--custody C] [--pointer POINTER] [--plan] [--json]` | verifies a sealed backup under `C`'s restore grant (requiring `C`'s anchor for its Store unless `--pointer SEQUENCE:DIGEST` names that exact backup) and resolves the selector. With `--plan` it verifies the selected boundary in private scratch, prints the plan and exits 0 without creating or writing `DEST`. Without `--plan`, a local sealed backup restore needs the same custody grant and publishes the planned boundary as a fresh child into `DEST`, which must be absent or empty; an occupied `DEST` is refused unchanged ([STORE-SPEC §15.4](../../core/programs/store/STORE-SPEC.md#154-hirsel-store-backup-and-hirsel-store-restore)). The native CLI publishes a local sealed Directory only. Use `--context` on the subsequent `host adopt` command. |
 | `hirsel store inspect SOURCE [--at SELECTOR] [--schema]` | opens the store read-only beside a live writer and prints its identity and head, then each table and index with its state, revision and exact row count. `--schema` prints every retained value schema as generated declarations |
 | `hirsel store stats SOURCE [--at SELECTOR] [--memory BYTES] [--values]` | the `inspect` lines with each collection's charged bytes, plus the journal's segments and bytes, the last complete scrub round, the account at the cut, pins and pack rows. A directory at `latest` is read as one streamed capture that holds no rows, in the memory that capture needs (`store.capture_need`). `--memory BYTES` is a ceiling on that need: below it the command is refused `Memory(requested: BYTES, minimum: M)` before any line is printed. `--values` (a directory at `latest` only) walks each table's row tree and adds `values table NAME: K of N out of line`, the rows whose value encoding is longer than `store.INLINE_VALUE_MAX` (1,022 bytes), and a `note:` line for a Tiered table where most are, since each such value is its own pager frame |
 | `hirsel store rows SOURCE COLLECTION [--at SELECTOR] [--key KEY] [--lo KEY] [--hi KEY] [--limit N] [--json]` | prints the collection's rows in key order from `--lo` (inclusive) to `--hi` (exclusive), or the one row at `--key`, as `KEY VALUE` lines. An integer, `bool` or `String` key is written as its value, any other as `0x` hex. With `--limit N` it stops after N rows and prints `next KEY` to continue from. `--json` prints one [envelope](cli.md#machine-output): `result.rows` holds a `key` and `value` object per row and `result.next` the key to continue from, or `null` |
@@ -496,25 +496,40 @@ Directory Store commands grant the installed `store_tool` the source and destina
 | `hirsel store repair DIR --release EXE` | on DIR itself: demotes each index with a wrong entry and builds every index to the end; refuses while a deploy's export lease is held |
 | `hirsel store repair DIR --from SRC --custody C [--pointer POINTER]` | on DIR itself: a repairing open with the sealed backup `SRC` read under `C`'s restore grant (and optional `--pointer`) as its source, then close; prints `repair N packs`, and exits nonzero with the fault when `SRC` holds no verifying copy of a damaged pack; a damaged checkpoint index is rebuilt and needs no copy (STORE-SPEC §15.6) |
 
-For an explicit host-wide context, the pinned operator session takes the same restore
-source, selector and destination. The source and destination are absolute paths on
-the selected host. A path prefixed with `@` names an archive descriptor or Bucket
-destination profile. Use the same context for `op get` and `op decide`.
+### Admit a restored Directory
 
-For a single hosted root declared in an App, `hirsel host adopt --as PATH` accepts
-`--package-store DIR` to resolve that composition locally.
+On the replacement host, publish the local sealed backup into the new group's
+directory. Use relative Store paths from the working directory. Save the complete
+JSON reply outside the child. Select a saved context for the replacement host.
 
-`hirsel host adopt @RESTORE.json --as MANIFEST.hdata --assembly HEX --context NAME`
-proposes a restored child as a new group. A Directory child must have been restored into the
-new group's directory `STATE/groups/LEAF`; adoption refuses a receipt whose Directory is
-anywhere else. A standalone Bucket child names its profile with
-`--set deploy.store=@/absolute/bucket.json`. The profile must match the receipt and HEX
-must identify the assembly. If the host has collected the assembly, supply
-`--code-source /absolute/place.json` with the source Place profile on that host. The
-launcher uses the restore reader credential and the receipt's recipe digest to fetch code.
-The rebuilt artifact must match the assembly pin, when supplied, and the saved image
-digest for a Directory child. Use `--plan` to review the proposal before approving it. See the
-[Store recovery runbook](../ops/store-recovery-runbook.md).
+```sh
+hirsel store restore --from sealed --target latest --to replacement/groups/ledger --custody custody --json > restore.json
+hirsel login replacement --local
+hirsel host adopt @restore.json --as app --assembly "$ASSEMBLY" --context local --plan --json > adoption.json
+hirsel op inspect @adoption.json
+hirsel host adopt @restore.json --as app --assembly "$ASSEMBLY" --context local --wait --json
+```
+
+The example assumes a running replacement host and an App at `app` with one
+independent hosted Place named `ledger`. `--as` also accepts an explicit composition
+file. Use `--package-store DIR` to resolve packages and the same release settings,
+recipe bindings and `--code-store DIR` used for deployment. Set `ASSEMBLY` to
+the original group's `result.assembly` from `hirsel status --group ledger --json`.
+The pin is required for unactivated children and releases with no recorded
+executable digest. The host checks it against the rebuilt assembly.
+
+Only the v2 `store restore` submit reply with exit zero, `Applied` and `committed`
+identifies a published child. The CLI checks the absolute `result.destination`
+against the selected host's `STATE/groups/LEAF`, opens that Directory with the
+expected StoreId, and verifies its recorded parent, attempt, boundary, branch,
+versions, timestamps and release selection. A local restore plan cannot be adopted.
+
+The creation plan is pinned to the host Catalog and the checked release. Applying
+it supplies the requested source or code objects. A new admission decision returns
+exit 75 and `AwaitDecision`. Review the operation and approve its exact digest as
+described in the [Store recovery runbook](../ops/store-recovery-runbook.md).
+An installed adoption reports the group, incarnation, birth, serving generation,
+StoreId, activation, assembly, release binding and health.
 
 For offline replay of served calls, see
 [Recording a serving Place](../recording.md#recording-a-serving-place).
@@ -524,9 +539,9 @@ another incarnation holds the name, reads, `snapshot`, `backup` and `horizon` re
 any byte of its Store is used. If a reply to `store backup` is lost, run the same command
 again: a `TARGET` that already holds a committed backup answers with that backup.
 
-The native command line does not serve `dev[:DIR]` or `@PROFILE.json` sources, nor
-`store restore` from a profile or with `--context`. Each is refused with exit 70 before any
-I/O.
+The native command line does not serve `dev[:DIR]` or `@PROFILE.json` sources.
+`store restore --context` validates the context and refuses remote publication.
+It never falls back to local paths. Use the local restore and admission sequence above.
 
 Local paths (`DIR`, `DEST`, `EXE`, `--state`, `--custody` and other file operands) lie below the
 working directory. An absolute path, or one that leaves the directory with `..`, is refused with

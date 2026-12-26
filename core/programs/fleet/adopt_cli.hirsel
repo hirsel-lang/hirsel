@@ -1,0 +1,302 @@
+fn recovery_facts(mut out: String, child: platform.operator.Recovery, name: String) {
+    string.push(
+        mut out, ",\"domain\":\"hirsel.host.deploy.plan.v2\",\"recovery\":{\"parent\":\"\(catalog_text(child.parent))\"",
+    )
+    field(mut out, "child", catalog_text(child.child))
+    field(mut out, "attempt", child.attempt)
+    field(mut out, "boundary", child.boundary)
+    field(mut out, "branch", "\(child.branch)")
+    field(mut out, "version", "\(child.cut)")
+    field(mut out, "at_ms", "\(child.at_ms)")
+    field(mut out, "main_version", "\(child.main_version)")
+    field(mut out, "main_at_ms", "\(child.main_at_ms)")
+    field(mut out, "activation", "\(child.activation)")
+    field(mut out, "release_binding", child.release_binding)
+    field(mut out, "generation", child.generation)
+    if let Some(data) = view child.directory {
+        field(mut out, "recipe", std.hex.encode(data.recipe))
+        field(mut out, "destination", "groups/\(option.unwrap(platform.launcher.group_leaf(name)))")
+    }
+    string.push(mut out, ",\"assembly\":\(hex_json(child.assembly))}")
+}
+
+fn adoption_id(argv: Args, at: u64) -> Option[platform.operator.CatalogStore] {
+    let raw = result.ok(std.hex.decode_string(argument(argv, at)?))?
+    if list.len(raw) != 16 {
+        return None
+    }
+    Some(platform.operator.CatalogStore(hi: list.word_be(raw, 0), lo: list.word_be(raw, 8)))
+}
+
+fn adoption_input(
+    argv: Args,
+    code: platform.operator.DirectoryCode,
+    raw: Bytes,
+) -> Option[platform.operator.Recovery] {
+    let pin = args.get(argv, 6)?
+    let assembly: Option[Bytes] = if pin != "" {
+        let decoded = result.ok(std.hex.decode_string(pin))?
+        if list.len(decoded) != 32 {
+            return None
+        }
+        Some(take decoded)
+    } else {
+        None
+    }
+    let text = string.trim(string.view_utf8(raw)?)
+    let activation = zeroable_count_arg(argv, 15, int.U64_MAX)?
+    let description: Bytes = if text == "unactivated" {
+        if activation != 0 || option.is_none(assembly) {
+            return None
+        }
+        []
+    } else {
+        let desc = result.ok(std.hex.decode_string(text))?
+        if activation == 0 {
+            return None
+        }
+        take desc
+    }
+    let recipe = result.ok(std.hex.decode_string(argument(argv, 20)?))?
+    Some(platform.operator.Recovery(
+        parent: adoption_id(argv, 19)?,
+        child: adoption_id(argv, 18)?,
+        branch: zeroable_count_arg(argv, 8, 4294967295)?,
+        boundary: argument(argv, 9)?,
+        attempt: argument(argv, 10)?,
+        cut: zeroable_count_arg(argv, 11, int.U64_MAX)?,
+        at_ms: zeroable_count_arg(argv, 12, int.U64_MAX)?,
+        main_version: zeroable_count_arg(argv, 13, int.U64_MAX)?,
+        main_at_ms: zeroable_count_arg(argv, 14, int.U64_MAX)?,
+        activation,
+        release_binding: argument(argv, 16)?,
+        generation: argument(argv, 17)?,
+        assembly: take assembly,
+        bucket: None,
+        code: None,
+        directory: Some(platform.operator.DirectoryChild(
+            code: clone(code),
+            recipe: take recipe,
+            description: take description,
+        )),
+    ))
+}
+
+fn serving_adoption(
+    client: platform.operator.OperatorClient,
+    status: platform.operator.OperationStatus,
+    until: Until,
+) -> Result[List[(String, String)], platform.operator.ClientError] waits {
+    let RecoveredInput(child) = view status.input else {
+        return Ok([])
+    }
+    let InstalledPhase(activation, assembly, report) = view status.phase else {
+        return Ok([])
+    }
+    if let StartFailed(_) = view report.pause {
+        return Ok([])
+    }
+    let observe = scoped fn() -> Result[
+        platform.operator.Workload,
+        platform.operator.ClientError,
+    ] waits {
+        platform.operator.workload_status(
+            client,
+            status.group.name,
+            Some(status.group.incarnation),
+            until,
+        )
+    }
+    let mut row = observe()?
+    if let At(c, deadline) = until {
+        while health_label(row) == "Starting" && host.mono_ns(c) < deadline {
+            std.clock.sleep_ns(
+                c,
+                order.min(100000000u64, int.saturating_sub(deadline, host.mono_ns(c))),
+            )
+            row = observe()?
+        }
+    }
+    let Some(gen) = row.generation else {
+        return Error(Refusal(BusyClass, "no serving generation for the restored child"))
+    }
+    if gen == 0
+        || row.group.incarnation == 0
+        || health_label(row) != "Serving"
+        || row.store_id != Some(child.child)
+        || row.assembly != assembly
+        || row.activation != activation {
+        return Error(Refusal(
+            ConflictClass,
+            "the restored child is not serving the installed release",
+        ))
+    }
+    Ok([
+        ("birth", "\(row.group.incarnation)"),
+        ("generation", "\(gen)"),
+        ("store_id", catalog_text(child.child)),
+        ("health", health_label(row)),
+        ("release_binding", clone(child.release_binding)),
+    ])
+}
+
+fn adoption_readback(
+    client: platform.operator.OperatorClient,
+    id: Bytes,
+    status: platform.operator.OperationStatus,
+    until: Until,
+) -> Result[String, platform.operator.ClientError] waits {
+    let shown = inspection_json(id, status)?
+    let facts = serving_adoption(client, status, until)?
+    if list.is_empty(facts) {
+        return Ok(take shown)
+    }
+    let mut out = clone(option.unwrap(string.strip_suffix(shown, "}\n")))
+    for (key, value) in facts {
+        field(mut out, key, value)
+    }
+    string.push(mut out, "}\n")
+    Ok(take out)
+}
+
+fn adopt_release(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    release: Release,
+    description: Bytes,
+) -> Result[String, PublishRefusal] waits {
+    let bad = (64u8, "invalid Directory adoption arguments")
+    let hi = zeroable_count_arg(argv, 2, int.U64_MAX) ?=> |_| bad
+    let lo = zeroable_count_arg(argv, 3, int.U64_MAX) ?=> |_| bad
+    let mode = argument(argv, 4) ?=> |_| bad
+    let limit = zeroable_count_arg(argv, 24, int.U64_MAX) ?=> |_| bad
+    if args.len(argv) != 25
+        || !list.contains(["plan", "apply", "wait"], mode)
+        || list.len(release.members) != 1 {
+        return Error(bad)
+    }
+    let member = view release.members[0]
+    if member.job
+        || !list.is_empty(member.dependencies)
+        || platform.launcher.group_leaf(member.name) != argument(argv, 5) {
+        return Error((64, "restore the child into STATE/groups/LEAF for this App root"))
+    }
+    let spec = release_registration(member, release.asset_digests[0])
+    let code: platform.operator.DirectoryCode = match view member.recipe {
+        Some(root) => AppRecipe(clone(root)),
+        None => AppSource(release_manifest(member, release.digests[0]) ?=> |why| (64, take why)),
+    }
+    let recovery = adoption_input(argv, code, description) ?=> |_| bad
+    if let Some(data) = view recovery.directory {
+        if recovery.activation != 0 {
+            let saved = runner.decode_description(data.description) ?=> |_| bad
+            if list.is_empty(saved.digest) && option.is_none(recovery.assembly) {
+                return Error((
+                    64,
+                    "this restored release has no image digest. Supply its original --assembly HEX",
+                ))
+            }
+        }
+    }
+    let catalog = platform.operator.CatalogStore(hi, lo)
+    let client = platform.operator.unix_client(n, "fleet", catalog, platform.operator.MAX_FRAME)
+    let until = within(
+        c,
+        if limit == 0 {
+            PUBLISH_MS
+        } else {
+            limit
+        },
+    )
+    let subject = platform.operator.group_subject(client, member.name, until)
+        ?=> |e| client_refusal(e)
+    if option.is_some(subject.predecessor) {
+        return Error((1, "adoption requires a fresh group name"))
+    }
+    let proposal = scoped fn(id: Bytes) -> platform.operator.Ask {
+        RegisterAsk(
+            clone(id),
+            clone(spec),
+            RecoveredInput(clone(recovery)),
+            [],
+            [],
+            clone(subject),
+            false,
+        )
+    }
+    let supplied = args.get(argv, 7) ?=> |_| bad
+    let id = if supplied == "" {
+        let digest = std.sha256.hash(platform.operator.ask_bytes(proposal([])))
+        clone(bytebuf.view_inline(digest, 0, 16))
+    } else {
+        std.hex.decode_string(supplied) ?=> |_| bad
+    }
+    let before = platform.operator.propose_adoption(client, proposal(id), until)
+        ?=> |e| client_refusal(e)
+    if mode == "plan" {
+        if option.is_none(before.held) {
+            return Error((1, "adoption no longer awaits a decision"))
+        }
+        return Ok(inspection_json(id, before) ?=> |e| client_refusal(e))
+    }
+    if let Some(review) = view before.held {
+        if let CreationStage = review.plan.facts.stage {
+            let _ = platform.operator.approve_with_objects(
+                client,
+                id,
+                before,
+                runner.fate.none(),
+                scoped fn(wanted: platform.launcher.Wanted) -> Option[Bytes] waits {
+                    release_object(release, wanted)
+                },
+                until,
+            )
+                ?=> |e| approval_refusal(e)
+        }
+    }
+    let after = if mode == "wait" {
+        let (
+            take current,
+            _,
+        ) = await_operation(
+            c,
+            limit,
+            scoped fn(
+                ms: u64,
+            ) -> Result[platform.operator.OperationStatus, platform.operator.ClientError] waits {
+                platform.operator.operation_status(client, id, within(c, ms))
+            },
+        )?
+        take current
+    } else {
+        platform.operator.operation_status(client, id, until) ?=> |e| client_refusal(e)
+    }
+    if let InstalledPhase(_, _, report) = view after.phase {
+        if let StartFailed(detail) = view report.pause {
+            return Error((1, clone(detail)))
+        }
+    }
+    Ok(adoption_readback(client, id, after, within(c, ASK_MS)) ?=> |e| client_refusal(e))
+}
+
+fn ask_adoption(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let raw = read_release_bytes(input, err)?
+    let mut at = 0u64
+    let description = std.codec.take_bytes(raw, mut at)
+        ?=> |_| refuse(err, "adopt", "invalid restored description", 64)
+    let release = read_release(list.slice(raw, at, list.len(raw)))
+        ?=> |why| refuse(err, "adopt", why, 64)
+    validate_release(release) ?=> |why| refuse(err, "adopt", why, 64)
+    let shown = adopt_release(n, c, argv, release, description)
+        ?=> |(status, why)| refuse(err, "adopt", why, status)
+    stdout.write(out, shown) ?=> |_| Exit(status: 74)
+    Ok(())
+}

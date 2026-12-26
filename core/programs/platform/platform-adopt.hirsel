@@ -1,3 +1,9 @@
+// Independent Catalogs both start at one. Use the fresh Store identities to
+// separate restored group counters and leave room for subsequent increments.
+fn restored_counter(word: u64) -> u64 {
+    (word & 0x3fffffffffffffffu64) + 2u64
+}
+
 fn restore_listener_available(h: Host, listen: String) -> bool waits {
     let Ok(rd) = store.reader(h.db) else {
         return false
@@ -55,7 +61,16 @@ fn prepare_adopted_launch(
         }
         return Ok(None)
     }
-    let Some(raw) = view witness else {
+    if let Some(pin) = view recovered.assembly {
+        if pin != key {
+            return Error(Denied("restored assembly identity mismatch"))
+        }
+    }
+    let evidence = match view recovered.directory {
+        Some(data) if recovered.activation != 0 => Some(clone(data.description)),
+        _ => clone(witness),
+    }
+    let Some(raw) = view evidence else {
         return Error(Denied("missing recovery evidence"))
     }
     let (description, claim): (Bytes, Option[store.Claim]) = if let Some(_) = recovered.bucket {
@@ -77,7 +92,15 @@ fn prepare_adopted_launch(
         return Error(Denied("invalid approved boundary"))
     }
     let child = store.StoreId(hi: recovered.child.hi, lo: recovered.child.lo)
-    if desc.digest != digest
+    // A native serving launch can record no executable digest. The assembly
+    // pin above then binds the exact linked image, and PlaceOpened must still
+    // reproduce the verified release, Describe and Store identity.
+    let image_matches = if list.is_empty(desc.digest) && option.is_some(recovered.directory) {
+        list.len(digest) == 32 && recovered.activation != 0 && option.is_some(recovered.assembly)
+    } else {
+        desc.digest == digest
+    }
+    if !image_matches
         || child == token.parent
         || token.parent.hi != recovered.parent.hi
         || token.parent.lo != recovered.parent.lo {
@@ -137,7 +160,14 @@ fn local_restored_assets(
     tx: store.Tx,
     t: Tables,
     adopted: AdoptedLaunch,
+    staged: Option[Bytes],
 ) -> Result[Option[Bytes], Refused] {
+    if option.is_some(staged) {
+        if launch_generation(staged) != adopted.generation {
+            return Error(Denied("the App does not reproduce the restored asset generation"))
+        }
+        return Ok(clone(staged))
+    }
     let mut groups = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
     while let Some((_, parent)) = st(store.next_in(tx, mut groups))? {
         if parent.store_id != Some((adopted.parent.hi, adopted.parent.lo)) {
@@ -235,12 +265,16 @@ fn install_first(
                 }
                 let mut g = found
                 g.assembly = clone(call_env.3)
+                let Some(
+                    staging,
+                ) = st(store.fetch(tx, call_env.5.requests, call_env.1.request))? else {
+                    return Error(Unknown)
+                }
                 g.assets = match call_env.6 {
-                    Some(adopted) => local_restored_assets(tx, call_env.5, adopted)?,
-                    None => match st(store.fetch(tx, call_env.5.requests, call_env.1.request))? {
-                        Some(row) => clone(row.assets),
-                        None => None,
-                    },
+                    Some(
+                        adopted,
+                    ) => local_restored_assets(tx, call_env.5, adopted, staging.assets)?,
+                    None => clone(staging.assets),
                 }
                 g.activation = 0u64
                 g.open_binding = clone(call_env.8)
@@ -272,11 +306,18 @@ fn install_first(
                     option.is_some(call_env.6),
                 )?
                 st(store.put(mut tx, call_env.5.groups, call_env.4, g))?
+                let prior_gen = match view staging.input {
+                    RecoveredInput(child) if option.is_some(child.directory) => {
+                        let (catalog, _) = store.table_identity(call_env.5.requests)
+                        restored_counter(catalog.lo ^ child.child.lo) - 1u64
+                    },
+                    _ => 0u64,
+                }
                 st(store.put(
                     mut tx,
                     call_env.5.wake,
                     call_env.4,
-                    WakeRow(wake: Clean(None), gen: 0u64),
+                    WakeRow(wake: Clean(None), gen: prior_gen),
                 ))?
                 let report = operator.Report(
                     fetch_ns: Some(call_env.2),
@@ -307,8 +348,43 @@ fn install_first(
     }
 }
 
+fn restored_description_matches(
+    h: Host,
+    name: String,
+    intent: RestoredLaunch,
+    raw: Bytes,
+) -> Result[bool, Refused] waits {
+    if digest_of(raw) == intent.describe_digest {
+        return Ok(true)
+    }
+    if intent.accepted || intent.activation == 0 {
+        return Ok(false)
+    }
+    // Runner persists a table-free activation and reports the schema on open.
+    // Only the first opening of this Directory may supply those declarations.
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(id) = st(store.get(rd, snap, h.t.active, name))? else {
+        return Ok(false)
+    }
+    let Some(row) = st(store.get(rd, snap, h.t.requests, id))? else {
+        return Ok(false)
+    }
+    let RecoveredInput(child) = view row.input else {
+        return Ok(false)
+    }
+    let Ok(take opened) = runner.decode_description(raw) else {
+        return Ok(false)
+    }
+    Ok(
+        option.is_some(child.directory)
+            && class_describe_digests(take opened, raw).without_tables == intent.describe_digest,
+    )
+}
+
 fn check_restored_launch(
     h: Host,
+    name: String,
     g: GroupRow,
     ready: runner.PlaceReady,
     current_gen: bool,
@@ -336,7 +412,7 @@ fn check_restored_launch(
         || (intent.activation != 0 && ready.version != intent.activation)
         || (g.activation != 0 && g.activation != ready.version)
         || ready.release != intent.release
-        || digest_of(ready.describe) != intent.describe_digest
+        || !restored_description_matches(h, name, intent, ready.describe)?
         || read.binding != intent.binding.identity
         || read.n_place != Some(intent.binding.n_place)
         || read.store_hi != ready.store_hi

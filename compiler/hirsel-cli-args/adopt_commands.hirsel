@@ -1,0 +1,223 @@
+pub type Adoption {
+    path: String,
+    deploy: Deployment,
+    assembly: Option[String],
+    wait_ms: u64,
+}
+
+fn adoption(
+    cmd: table.Command,
+    req: parse.Request,
+    opts: Map[String, String],
+) -> Result[Adoption, String] {
+    let Some(file) = view req.positional else {
+        return Error("expected @RESTORE.json")
+    }
+    let Some(path) = string.strip_prefix(file, "@") else {
+        return Error("expected @RESTORE.json")
+    }
+    let target = required(opts, "--as")?
+    if path == ""
+        || target == ""
+        || string.starts_with(target, "@")
+        || string.ends_with(target, ".hdata")
+        || string.contains(target, "\0") {
+        return Error("give @RESTORE.json and --as PATH to a hosted App")
+    }
+    let assembly = optional(opts, "--assembly")
+    if let Some(pin) = view assembly {
+        if result.is_err(std.hex.decode_fixed32(pin)) {
+            return Error("--assembly expects 64 hexadecimal digits")
+        }
+    }
+    if map.contains(opts, "--code-source") {
+        return Error("Directory admission rebuilds the checked App, without a Bucket code source")
+    }
+    let mut selected = clone(req)
+    selected.positional = Some(take target)
+    let Deploy(take deploy) = deployment(cmd, selected, opts)? else {
+        return Error("expected --as PATH to a hosted App")
+    }
+    let wait_ms = match view deploy.wait {
+        Some(flag) => match string.strip_prefix(flag, "--wait=") {
+            Some(duration) => parse.wait_duration(duration)?,
+            None => 0u64,
+        },
+        None => 0u64,
+    }
+    Ok(Adoption(path: clone(path), deploy: take deploy, assembly: take assembly, wait_ms))
+}
+
+pub type RestoreReceipt {
+    destination: String,
+    arguments: List[String],
+}
+
+fn receipt_field(x: std.json.Json, key: String) -> Result[String, String] {
+    let value = std.json.text_field(x, key) ?=> |_| "missing restore field \(key)"
+    if value == "" || string.contains(value, "\0") {
+        return Error("invalid restore field \(key)")
+    }
+    Ok(clone(value))
+}
+
+fn restore_receipt(raw: Bytes) -> Result[RestoreReceipt, String] {
+    let bad = "expected a successful, published Directory restore receipt"
+    let text = string.view_utf8(raw) ?=> |_| bad
+    region r {
+        let doc = std.json.parse(r, clone(text)) ?=> |_| "invalid restore JSON"
+        let outcome = std.json.field(doc, "outcome") ?=> |_| bad
+        let point = std.json.field(doc, "result") ?=> |_| bad
+        if !unique_object(doc)
+            || !unique_object(outcome)
+            || !unique_object(point)
+            || std.json.u64_field(doc, "v") != Ok(2)
+            || std.json.u64_field(doc, "exit") != Ok(0)
+            || std.json.text_field(doc, "command") != Ok("store restore")
+            || std.json.text_field(doc, "contract") != Ok("submit")
+            || std.json.text_field(outcome, "kind") != Ok("Applied")
+            || std.json.text_field(outcome, "effect") != Ok("committed") {
+            return Error(bad)
+        }
+        let destination = receipt_field(point, "destination")?
+        let mut arguments: List[String] = ["inspect-restored", "selected"]
+        for key in [
+            "branch",
+            "boundary",
+            "attempt",
+            "version",
+            "at_ms",
+            "main_version",
+            "main_at_ms",
+            "activation",
+            "release_binding",
+            "generation",
+            "child",
+            "parent",
+            "recipe",
+            "base",
+            "unit",
+            "frame_end",
+        ] {
+            let value = receipt_field(point, key)?
+            let valid = match key {
+                "boundary" => string.byte_len(value) < 4096,
+                "parent"
+                    | "child"
+                    | "attempt" => string.byte_len(value) == 32
+                    && result.is_ok(std.hex.decode_string(value)),
+                "release_binding"
+                    | "generation"
+                    | "recipe" => result.is_ok(std.hex.decode_fixed32(value)),
+                _ => match int.parse_uint(value, 10u32) {
+                    Ok(n) => value == "\(n)" && (key != "branch" || n <= 4294967295),
+                    Error(_) => false,
+                },
+            }
+            if !valid {
+                return Error("invalid restore field \(key)")
+            }
+            list.push(mut arguments, take value)
+        }
+        if arguments[12] == arguments[13] {
+            return Error("a restored child must differ from its parent")
+        }
+        Ok(RestoreReceipt(destination: take destination, arguments: take arguments))
+    }
+}
+
+fn invalid_adoption(plan: Plan, field: String, why: String) -> render.Output {
+    render.refusal_output(
+        plan.json,
+        plan.name,
+        plan.contract,
+        Class(Invalid()),
+        "invalid_input",
+        why,
+        Some(clone(field)),
+    )
+}
+
+pub fn load_restore(
+    plan: Plan,
+    adopt: Adoption,
+    read: scoped fn(String) -> Result[Bytes, String] waits,
+) -> Result[RestoreReceipt, render.Output] waits {
+    let raw = read(adopt.path)
+        ?=> |_| invalid_adoption(plan, "receipt", "cannot read restore receipt \(adopt.path)")
+    let restored = restore_receipt(raw) ?=> |why| invalid_adoption(plan, "receipt", why)
+    if restored.arguments[9] == "0" && option.is_none(adopt.assembly) {
+        return Error(invalid_adoption(
+            plan,
+            "--assembly",
+            "an unactivated child needs --assembly HEX",
+        ))
+    }
+    Ok(take restored)
+}
+
+pub fn adoption_output(
+    plan: Plan,
+    local: LocalCatalog,
+    ran: Result[(u8, Bytes, Bytes), String],
+) -> render.Output {
+    let invalid = "the operator did not return a complete adoption reply"
+    let (status, out, err) = match ran {
+        Ok(triple) => clone(triple),
+        Error(why) => return retire_declined(plan, Blocked(), "unavailable", why),
+    }
+    if status != 0 && list.is_empty(out) {
+        if let Some((exit, code, why)) = helper_refusal(status, err) {
+            return retire_declined(plan, exit, code, why)
+        }
+        return retire_declined(plan, Blocked(), "unavailable", string.lossy_utf8(err))
+    }
+    region r {
+        let Ok(doc) = std.json.parse(r, string.lossy_utf8(out)) else {
+            return retire_declined(plan, Blocked(), "invalid_reply", invalid)
+        }
+        let Ok(request) = std.json.text_field(doc, "request") else {
+            return retire_declined(plan, Blocked(), "invalid_reply", invalid)
+        }
+        let AdoptGroup(adopt) = view plan.operation else {
+            return retire_declined(plan, Blocked(), "invalid_reply", invalid)
+        }
+        if result.is_err(hex_id(request, "request")) {
+            return retire_declined(plan, Blocked(), "invalid_reply", invalid)
+        }
+        let op = HostOperation(
+            context: clone(adopt.deploy.context),
+            hi: local.hi,
+            lo: local.lo,
+            request: clone(request),
+            wait: None,
+        )
+        let Some(found) = inspection(op, local, out) else {
+            return retire_declined(plan, Blocked(), "invalid_reply", invalid)
+        }
+        let mut end = if plan.contract == "plan" && found.phase == "awaiting a decision" {
+            retirement_end(Success(), "Planned", "none", "", found.text)
+        } else if found.phase == "installed" && status == 0 {
+            retirement_end(Success(), "Applied", "committed", "", found.text)
+        } else if found.phase == "awaiting a decision" {
+            retirement_end(
+                Blocked(),
+                "AwaitDecision",
+                "possible",
+                "held", "\(found.text)Review with hirsel op inspect host/\(catalog_name(local))/\(request)",
+            )
+        } else if found.phase == "failed" {
+            retirement_end(Negative(), "Refused", "none", "conflict", found.text)
+        } else {
+            retirement_end(Blocked(), "Blocked", "possible", "unavailable", found.text)
+        }
+        if found.phase == "awaiting a decision" {
+            let mut inspect = read_command(op, plan.json)
+            inspect[2] = "inspect"
+            end.next = [(take inspect, "Review the held adoption.")]
+        }
+        end.phase = Some(clone(found.phase))
+        end.raw = Some(clone(found.raw))
+        retirement_output(plan, op, end)
+    }
+}
