@@ -110,6 +110,80 @@ private final class WebSocketTransport: FrameTransport {
     }
 }
 
+private struct PartialRecord: Sendable {
+    let transfer: UInt64
+    let total: UInt32
+    var record: Data
+}
+
+private enum AssemblyStep: Sendable {
+    case incomplete
+    case complete(Frame)
+    case invalid
+}
+
+private struct LiveLink: Sendable {
+    let attempt: UInt64
+    let transport: any FrameTransport
+    var receiver: Task<Void, Never>? = nil
+    /// A record arriving as Pieces: inert until its last byte, then one Batch carrying a Complete.
+    var assembling: PartialRecord? = nil
+    var sender: Task<Void, Never>? = nil
+    var sends: [StepEffect] = []
+
+    mutating func assemble(_ transfer: UInt64, _ total: UInt32, _ offset: UInt32, _ data: Data,
+                           recordLimit: Int) -> AssemblyStep {
+        guard !data.isEmpty else { return .invalid }
+        var open: PartialRecord
+        if let current = assembling {
+            open = current
+        } else {
+            guard offset == 0, Int(total) <= recordLimit else { return .invalid }
+            open = PartialRecord(transfer: transfer, total: total, record: Data(capacity: Int(total)))
+        }
+        assembling = nil
+        guard open.transfer == transfer, open.total == total, Int(offset) == open.record.count,
+              data.count <= Int(total) - open.record.count else { return .invalid }
+        open.record.append(data)
+        if open.record.count < Int(total) {
+            assembling = open
+            return .incomplete
+        }
+        guard let frame = try? FrameCodec.decode(open.record),
+              case let .batch(_, _, _, groups, _, _, _, _, _) = frame,
+              groups.contains(where: { if case .complete = $0 { true } else { false } }) else { return .invalid }
+        return .complete(frame)
+    }
+
+    func close() {
+        receiver?.cancel()
+        sender?.cancel()
+        transport.close()
+    }
+}
+
+private enum Link: Sendable {
+    case down
+    case dialing(attempt: UInt64, transport: any FrameTransport)
+    case up(LiveLink)
+
+    var attempt: UInt64? {
+        switch self {
+        case .down: return nil
+        case let .dialing(attempt, _): return attempt
+        case let .up(live): return live.attempt
+        }
+    }
+
+    func close() {
+        switch self {
+        case .down: break
+        case let .dialing(_, transport): transport.close()
+        case let .up(live): live.close()
+        }
+    }
+}
+
 public actor RemoteSession {
     /// The first argument is the bearer token this connection presents, nil for none.
     public typealias Dial = @Sendable (Data?, @escaping @Sendable (String?) -> Void, @escaping @Sendable (UInt32) -> Void) throws -> any FrameTransport
@@ -117,14 +191,7 @@ public actor RemoteSession {
     private let credential: @Sendable () async throws -> Data?
     private var token: Data?
     private var state: ClientState
-    private var attempt: UInt64?
-    private var connected = false
-    private var transport: (any FrameTransport)?
-    private var receiver: Task<Void, Never>?
-    /// A record arriving as Pieces: inert until its last byte, then one Batch carrying a Complete.
-    private var assembling: (transfer: UInt64, total: UInt32, record: Data)?
-    private var sender: Task<Void, Never>?
-    private var sends: [StepEffect] = []
+    private var link: Link = .down
     private var waiter: (UUID, CheckedContinuation<Void, Never>)?
     private var opening: CheckedContinuation<Void, any Error>?
     private var pulling = false
@@ -149,7 +216,7 @@ public actor RemoteSession {
         self.state = ClientState(place: place, nonce: .random(in: .min ... .max))
     }
 
-    deinit { transport?.close() }
+    deinit { link.close() }
 
     public var handshakeRefusal: HandshakeRefusal? { state.handshakeRefusal }
     public var isOffline: Bool { state.isOffline }
@@ -252,7 +319,9 @@ public actor RemoteSession {
         case .connect:
             dial(effect.operation)
         case .send:
-            sends.append(effect)
+            guard case var .up(live) = link else { return }
+            live.sends.append(effect)
+            link = .up(live)
             sendIfReady()
         case .hangup:
             hangup()
@@ -272,34 +341,38 @@ public actor RemoteSession {
     }
 
     private func dial(_ id: UInt64) {
-        attempt = id
         do {
             let channel = try connect(token,
                 { [weak self] name in Task { await self?.opened(id, name) } },
                 { [weak self] code in Task { await self?.failedHandshake(id, code) } })
-            transport = channel
+            link = .dialing(attempt: id, transport: channel)
             channel.start()
-        } catch { lost(id, 1006) }
+        } catch {
+            _ = apply(.lost(id, 1006), fromPeer: true)
+        }
     }
 
     private func opened(_ id: UInt64, _ name: String?) {
-        guard attempt == id else { return }
+        guard case let .dialing(attempt, transport) = link, attempt == id else { return }
         // A server on another wire revision selects the neutral entry and closes 4405 at once;
         // that close completes the task and ends the session.
         if name == neutralSubprotocolName { return }
         guard name == subprotocolName else { lost(id, 1007, fromPeer: false); return }
-        connected = true
+        link = .up(LiveLink(attempt: id, transport: transport))
         _ = apply(.completed(id, .done))
     }
 
     private func failedHandshake(_ id: UInt64, _ code: UInt32) {
-        if !connected { lost(id, code) }
+        guard case let .dialing(attempt, _) = link, attempt == id else { return }
+        lost(id, code)
     }
 
     private func sendIfReady() {
-        guard sender == nil, let id = attempt, let transport, let head = sends.first,
+        guard case var .up(live) = link, live.sender == nil, let head = live.sends.first,
               case let .send(frame) = head.request else { return }
-        sender = Task { [weak self] in
+        let id = live.attempt
+        let transport = live.transport
+        live.sender = Task { [weak self] in
             do {
                 try await transport.send(try FrameCodec.encode(frame))
                 await self?.sent(id, head.operation)
@@ -312,21 +385,24 @@ public actor RemoteSession {
                 await self?.lost(id, 1006, fromPeer: false)
             }
         }
+        link = .up(live)
     }
 
     private func sent(_ id: UInt64, _ operation: UInt64) {
-        guard attempt == id else { return }
-        sender = nil
-        sends.removeFirst()
+        guard case var .up(live) = link, live.attempt == id else { return }
+        live.sender = nil
+        live.sends.removeFirst()
+        link = .up(live)
         _ = apply(.completed(operation, .done))
         sendIfReady()
     }
 
     private func readIfReady() {
-        guard connected, receiver == nil, state.canReceive,
-              let id = attempt, let transport else { return }
+        guard case var .up(live) = link, live.receiver == nil, state.canReceive else { return }
+        let id = live.attempt
+        let transport = live.transport
         let limit = state.receiveLimit
-        receiver = Task { [weak self] in
+        live.receiver = Task { [weak self] in
             do {
                 let bytes = try await transport.receive(limit: limit)
                 try await self?.received(id, FrameCodec.decode(bytes))
@@ -336,70 +412,50 @@ public actor RemoteSession {
                 await self?.lost(id, 1007, fromPeer: false)
             }
         }
+        link = .up(live)
     }
 
     private func received(_ id: UInt64, _ frame: Frame) {
-        guard attempt == id else { return }
-        receiver = nil
+        guard case var .up(live) = link, live.attempt == id else { return }
+        live.receiver = nil
         var whole = frame
         switch frame {
         case let .piece(transfer, total, offset, data):
-            guard let step = assemble(transfer, total, offset, data) else { lost(id, 1007, fromPeer: false); return }
-            guard let record = step else { readIfReady(); return }
-            whole = record
-        case .batch where assembling != nil:
+            switch live.assemble(transfer, total, offset, data, recordLimit: state.recordLimit) {
+            case .invalid:
+                link = .up(live)
+                lost(id, 1007, fromPeer: false)
+                return
+            case .incomplete:
+                link = .up(live)
+                readIfReady()
+                return
+            case let .complete(record):
+                whole = record
+            }
+        case .batch where live.assembling != nil:
+            link = .up(live)
             lost(id, 1007, fromPeer: false)
             return
         case .reset:
-            assembling = nil
+            live.assembling = nil
         default:
             break
         }
+        link = .up(live)
         _ = apply(.received(id, whole), arrivalUs: DispatchTime.now().uptimeNanoseconds / 1000)
     }
 
-    /// Takes the next Piece of the open record, or opens one at offset zero: nil refuses the
-    /// Piece, `.some(nil)` waits for more, and the last Piece yields the record's frame.
-    private func assemble(_ transfer: UInt64, _ total: UInt32, _ offset: UInt32, _ data: Data) -> Frame?? {
-        guard !data.isEmpty else { return nil }
-        var open: (transfer: UInt64, total: UInt32, record: Data)
-        if let current = assembling {
-            open = current
-        } else {
-            guard offset == 0, Int(total) <= state.recordLimit else { return nil }
-            open = (transfer, total, Data(capacity: Int(total)))
-        }
-        assembling = nil
-        guard open.transfer == transfer, open.total == total, Int(offset) == open.record.count,
-              data.count <= Int(total) - open.record.count else { return nil }
-        open.record.append(data)
-        if open.record.count < Int(total) {
-            assembling = open
-            return .some(nil)
-        }
-        guard let frame = try? FrameCodec.decode(open.record),
-              case let .batch(_, _, _, groups, _, _, _, _, _) = frame,
-              groups.contains(where: { if case .complete = $0 { true } else { false } }) else { return nil }
-        return .some(frame)
-    }
-
     private func lost(_ id: UInt64, _ code: UInt32, fromPeer: Bool = true) {
-        guard attempt == id else { return }
+        guard link.attempt == id else { return }
         hangup()
         _ = apply(.lost(id, code), fromPeer: fromPeer)
     }
 
     private func hangup() {
-        assembling = nil
-        attempt = nil
-        connected = false
-        receiver?.cancel()
-        receiver = nil
-        sender?.cancel()
-        sender = nil
-        sends.removeAll()
-        transport?.close()
-        transport = nil
+        let current = link
+        link = .down
+        current.close()
     }
 
     private func cancelPull(_ id: UUID) {

@@ -30,14 +30,18 @@ private extension Budget {
     }
 }
 
+private struct LiveSubscription: Sendable {
+    let wire: UInt32
+    var established = false
+    var denied = false
+    var roster: Roster?
+}
+
 private struct Subscription: Sendable {
     let handle: UInt32
     let entry: Int
     let arguments: Data
-    var wire: UInt32?
-    var established = false
-    var denied = false
-    var roster: Roster?
+    var live: LiveSubscription?
     var playback: RoomPlayback?
 }
 
@@ -56,17 +60,52 @@ private struct Lane: Sendable {
     var occupied = false
 }
 
+private enum SendAttempt: Sendable, Equatable {
+    case initial
+    case replay
+}
+
+private enum IntentState: Sendable {
+    case unsent
+    case sendingLocal
+    case sendingStream(lane: UInt64, position: UInt64, attempt: SendAttempt)
+    case retryStream(lane: UInt64, position: UInt64)
+    case publishing(IntentPhase)
+}
+
 private struct Intent: Sendable {
     let id: Data
     let order: UInt64
     let entry: Int
     let argument: Data
     let deadline: UInt32
-    var lane: UInt64?
-    var position: UInt64?
-    var sent = false
-    var retrying = false
-    var settling = false
+    var state: IntentState = .unsent
+
+    var visiblePhase: IntentPhase {
+        switch state {
+        case .unsent, .sendingLocal: return .queued
+        case let .sendingStream(_, position, _): return .sent(position)
+        case let .retryStream(_, position): return .persisted(position)
+        case let .publishing(phase): return phase
+        }
+    }
+
+    var isSettling: Bool {
+        if case .publishing = state { return true }
+        return false
+    }
+
+    var isWaiting: Bool {
+        if case .unsent = state { return true }
+        return false
+    }
+
+    var isDispatchable: Bool {
+        switch state {
+        case .unsent, .retryStream: return true
+        default: return false
+        }
+    }
 }
 
 private struct Unit: Sendable {
@@ -75,8 +114,59 @@ private struct Unit: Sendable {
     let fates: [Fate]
 }
 
-private enum Phase: Sendable, Equatable {
-    case idle, dialing, welcome, placing, ready, offline, ended
+private struct LiveConnection: Sendable {
+    let attempt: UInt64
+    let recordOffer: UInt32
+    let store: StoreId
+    let branch: UInt32
+    let sample: UInt64
+    let retention: UInt64
+    let itemLimit: UInt32
+    let argumentLimit: UInt64
+    let creditEpoch: UInt64
+    var clockSample: UInt64? = nil
+    var entries: [Entry] = []
+    var version: UInt64? = nil
+    var credit: CallCredit
+    var spentCalls: UInt64 = 0
+    var spentBytes: UInt64 = 0
+    var window: WindowWant?
+    /// The room `Send` frames this connection may have written, and those it has.
+    var sendCredit: UInt64 = 0
+    var sends: UInt64 = 0
+
+    mutating func advance(_ current: UInt64) throws {
+        if let version, current < version { throw HirselCodecError.invalidTag }
+        version = current
+    }
+}
+
+private enum Phase: Sendable {
+    case idle
+    case awaitingCredential
+    case dialing(attempt: UInt64)
+    case awaitingWelcome(attempt: UInt64, window: WindowWant, recordOffer: UInt32)
+    case placing(LiveConnection)
+    case ready(LiveConnection)
+    case offline
+    case ended
+
+    var attempt: UInt64? {
+        switch self {
+        case .idle, .awaitingCredential, .offline, .ended: return nil
+        case let .dialing(attempt): return attempt
+        case let .awaitingWelcome(attempt, _, _): return attempt
+        case let .placing(conn), let .ready(conn): return conn.attempt
+        }
+    }
+
+    var recordOffer: UInt32 {
+        switch self {
+        case let .awaitingWelcome(_, _, offer): return offer
+        case let .placing(conn), let .ready(conn): return conn.recordOffer
+        default: return 0
+        }
+    }
 }
 
 public enum HandshakeRefusal: Error, Equatable, Sendable {
@@ -88,31 +178,21 @@ public enum HandshakeRefusal: Error, Equatable, Sendable {
 public struct ClientState: Sendable {
     public private(set) var handshakeRefusal: HandshakeRefusal?
     public private(set) var bookmark: StorePosition?
-    package var awaitingWelcome: Bool { phase == .dialing || phase == .welcome }
+    package var awaitingWelcome: Bool {
+        switch phase {
+        case .awaitingCredential, .dialing, .awaitingWelcome: return true
+        default: return false
+        }
+    }
 
     private let place: PlaceConfiguration
     private let nonce: UInt64
     private var phase: Phase = .idle
-    private var attempt: UInt64?
     private var nextOperation: UInt64 = 1
     private var inFlight: [UInt64: DriverRequest] = [:]
     private var caller: Caller?
-    private var sample: UInt64 = 0
-    private var clockSample: UInt64?
-    private var retention: UInt64 = 0
-    private var entries: [Entry] = []
     private var subscriptions: [Subscription] = []
     private var nextWire: UInt64 = 1
-    private var version: UInt64?
-    private var positionDomain: (StoreId, UInt32)?
-    private var credit: CallCredit?
-    private var creditEpoch: UInt64 = 0
-    private var spentCalls: UInt64 = 0
-    private var spentBytes: UInt64 = 0
-    private var window: WindowWant?
-    /// The room `Send` frames this connection may have written, and those it has.
-    private var sendCredit: UInt64 = 0
-    private var sends: UInt64 = 0
     private var intents: [Intent] = []
     private var lanes: [UInt64: Lane] = [:]
     private var nextLane: UInt64 = 0
@@ -127,9 +207,6 @@ public struct ClientState: Sendable {
     private var nextPage: UInt64 = 1
 
     private var frameLimit = 262_144
-    private var recordOffer: UInt32 = 0
-    private var itemLimit: UInt32 = 0
-    private var argumentLimit: UInt64 = 0
 
     public init(place: PlaceConfiguration, nonce: UInt64) {
         self.place = place
@@ -137,7 +214,7 @@ public struct ClientState: Sendable {
     }
 
     public var canReceive: Bool {
-        attempt != nil && queued.isEmpty && held.isEmpty
+        phase.attempt != nil && queued.isEmpty && held.isEmpty
     }
 
     public var receiveLimit: Int {
@@ -147,21 +224,31 @@ public struct ClientState: Sendable {
 
     /// The largest Batch carrying a Complete this connection takes, whole or from Pieces: the
     /// offer its Hello made.
-    public var recordLimit: Int { Int(recordOffer) }
+    public var recordLimit: Int { Int(phase.recordOffer) }
 
     private var provisionedOffer: UInt32 {
         guard let open else { return 0 }
         return UInt32(clamping: recordOfferWithin(open.hard.bytes - open.reserve.bytes))
     }
 
-    public var isEnded: Bool { phase == .ended }
-    public var isOffline: Bool { phase == .offline }
+    public var isEnded: Bool {
+        if case .ended = phase { return true }
+        return false
+    }
+
+    public var isOffline: Bool {
+        if case .offline = phase { return true }
+        return false
+    }
+
     public private(set) var lastCloseCode: UInt32?
 
     public var pendingIDs: [Data] { intents.map(\.id) }
 
+    var hasLatest: Bool { latest != nil }
+
     func roomRoster(_ handle: UInt32) -> Roster? {
-        subscriptions.first { $0.handle == handle }?.roster
+        subscriptions.first { $0.handle == handle }?.live?.roster
     }
 
     package mutating func playout(_ handle: UInt32, want: Want, rate: UInt32, minDelayUs: UInt32,
@@ -180,15 +267,9 @@ public struct ClientState: Sendable {
 
     public var pending: [PendingIntent] {
         intents.map { intent in
-            let phase: IntentPhase
-            if let position = intent.position {
-                phase = intent.sent ? .sent(position) : .persisted(position)
-            } else {
-                phase = .queued
-            }
-            return PendingIntent(
+            PendingIntent(
                 intent: intent.id, queue: Data(), order: intent.order, entry: place.entries[intent.entry].want,
-                arguments: intent.argument, phase: phase
+                arguments: intent.argument, phase: intent.visiblePhase
             )
         }
     }
@@ -210,9 +291,9 @@ public struct ClientState: Sendable {
             case let .completed(operation, completion):
                 try state.complete(operation, completion, &effects)
             case let .received(attempt, frame):
-                if attempt == state.attempt { try state.receive(frame, arrivalUs, &effects) }
+                if attempt == state.phase.attempt { try state.receive(frame, arrivalUs, &effects) }
             case let .lost(attempt, code):
-                if attempt == state.attempt { try state.lost(code, &effects, fromPeer: fromPeer) }
+                if attempt == state.phase.attempt { try state.lost(code, &effects, fromPeer: fromPeer) }
             case .leaseLost:
                 break
             }
@@ -239,7 +320,7 @@ public struct ClientState: Sendable {
     private mutating func command(_ command: HostCommand, _ effects: inout [StepEffect]) throws -> (PullResult?, EndReason?) {
         switch command {
         case let .open(config):
-            guard phase == .idle else { return (nil, .closed) }
+            guard case .idle = phase else { return (nil, .closed) }
             if let capability = config.required.first(where: { $0 == .crashDurable }) {
                 return (nil, .capabilityUnavailable(capability))
             }
@@ -248,7 +329,7 @@ public struct ClientState: Sendable {
                   config.hard.work > config.reserve.work, config.hard.bytes > config.reserve.bytes
             else { return (nil, .malformed) }
             open = config
-            phase = .dialing
+            phase = .awaitingCredential
             _ = effect(.credential, &effects)
         case let .pull(budget):
             guard let head = queued.first else { return (.empty, nil) }
@@ -265,16 +346,16 @@ public struct ClientState: Sendable {
         case .close:
             end(.closed, &effects)
         case .reconnect:
-            if attempt != nil {
+            if phase.attempt != nil {
                 try lost(1006, &effects, fromPeer: false)
                 _ = effect(.hangup, &effects)
             }
-            guard phase == .offline else { return (nil, nil) }
+            guard case .offline = phase else { return (nil, nil) }
             handshakeRefusal = nil
-            phase = .dialing
+            phase = .awaitingCredential
             _ = effect(.credential, &effects)
         default:
-            guard let open, phase != .ended else { return (nil, .closed) }
+            guard let open, !isEnded else { return (nil, .closed) }
             switch command {
             // This port stores no intent: a call names a deadline and no queue.
             case let .call(id, want, argument, limit, queue):
@@ -300,30 +381,32 @@ public struct ClientState: Sendable {
                 subscriptions.append(Subscription(handle: handle, entry: entry, arguments: argument))
             case let .unsubscribe(handle):
                 if let index = subscriptions.firstIndex(where: { $0.handle == handle }) {
-                    if let wire = subscriptions.remove(at: index).wire { send(.unsubscribe(wire), &effects) }
+                    if let wire = subscriptions.remove(at: index).live?.wire { send(.unsubscribe(wire), &effects) }
                 }
             case let .detach(id):
-                if let index = intents.firstIndex(where: { $0.id == id && !$0.sent && $0.position == nil && !$0.settling }) {
-                    intents[index].settling = true
-                    try publishLocal([Fate(intent: id, outcome: .localRefusal("Cancelled"))])
+                if let index = intents.firstIndex(where: { $0.id == id && $0.isWaiting }) {
+                    let fate = refuse(index, "Cancelled")
+                    try publishLocal([fate])
                 }
             case let .set(handle, state):
                 guard let sub = subscriptions.first(where: { $0.handle == handle }),
-                      let validate = place.entries[sub.entry].state, let wire = sub.wire,
-                      sub.roster?.seat != nil else { return (nil, .malformed) }
+                      let validate = place.entries[sub.entry].state, let live = sub.live,
+                      live.roster?.seat != nil else { return (nil, .malformed) }
                 if let state { try validate(state) }
-                send(.set(wire, state), &effects)
+                send(.set(live.wire, state), &effects)
             case let .send(handle, peer, message):
-                guard let sub = subscriptions.first(where: { $0.handle == handle }),
-                      let validate = place.entries[sub.entry].message, let wire = sub.wire,
-                      sub.roster?.seat != nil else { return (nil, .malformed) }
+                guard case var .ready(conn) = phase,
+                      let sub = subscriptions.first(where: { $0.handle == handle }),
+                      let validate = place.entries[sub.entry].message, let live = sub.live,
+                      live.roster?.seat != nil else { return (nil, .malformed) }
                 try validate(message)
-                guard sends < sendCredit else {
+                guard conn.sends < conn.sendCredit else {
                     return (nil, .capacity(CapacityEnd(required: Budget(bytes: UInt64(message.count), work: 1),
                                                        hard: open.hard, owed: [])))
                 }
-                sends += 1
-                send(.send(wire, peer, message), &effects)
+                conn.sends += 1
+                phase = .ready(conn)
+                send(.send(live.wire, peer, message), &effects)
             case .acknowledge:
                 // Nothing is retained in session memory.
                 return (nil, .malformed)
@@ -333,7 +416,7 @@ public struct ClientState: Sendable {
             default:
                 break
             }
-            if phase == .ready { try activate(&effects) }
+            if case .ready = phase { try activate(&effects) }
         }
         return (nil, nil)
     }
@@ -346,21 +429,30 @@ public struct ClientState: Sendable {
         guard let request = inFlight.removeValue(forKey: id) else { return }
         switch (request, completion) {
         case (.credential, .credential):
-            attempt = effect(.connect, &effects)
+            guard case .awaitingCredential = phase else { return }
+            phase = .dialing(attempt: effect(.connect, &effects))
         case (.connect, .done):
-            guard attempt == id, phase == .dialing else { return }
-            phase = .welcome
+            guard case let .dialing(attempt) = phase, attempt == id else { return }
             let want = WindowWant(calls: 1, byte_count: UInt64(frameLimit), head_bytes: 0)
-            window = want
-            recordOffer = provisionedOffer
-            send(.hello(place.entries.map(\.want), want, bookmark, recordOffer), &effects)
+            let offer = provisionedOffer
+            phase = .awaitingWelcome(attempt: attempt, window: want, recordOffer: offer)
+            send(.hello(place.entries.map(\.want), want, bookmark, offer), &effects)
         case (.send, .done), (.hangup, .done):
             break
         case let (.clock, .time(ms)):
-            let anchor = clockSample ?? ms
-            clockSample = anchor
-            let (now, overflow) = sample.addingReportingOverflow(ms - min(ms, anchor))
-            if phase == .ready { try activate(&effects, keyedNow: overflow ? .max : now) }
+            switch phase {
+            case var .placing(conn):
+                conn.clockSample = conn.clockSample ?? ms
+                phase = .placing(conn)
+            case var .ready(conn):
+                let anchor = conn.clockSample ?? ms
+                conn.clockSample = anchor
+                let (now, overflow) = conn.sample.addingReportingOverflow(ms - min(ms, anchor))
+                phase = .ready(conn)
+                try activate(&effects, keyedNow: overflow ? .max : now)
+            default:
+                break
+            }
         case (.credential, .failed):
             end(.fenced, &effects)
         default:
@@ -377,20 +469,18 @@ public struct ClientState: Sendable {
         }
         guard bytes <= limit else { throw HirselCodecError.invalidTag }
         switch (phase, frame) {
-        case let (.welcome, .refusedOpen(.behind(applied))):
+        case (.awaitingWelcome, let .refusedOpen(.behind(applied))):
             try refusedOpen(.behind(applied), &effects)
-        case let (.welcome, .reset(_, _, _, stored, local, queued)) where stored.isEmpty && local.isEmpty && queued.isEmpty:
+        case (.awaitingWelcome, let .reset(_, _, _, stored, local, queued))
+            where stored.isEmpty && local.isEmpty && queued.isEmpty:
             try refusedOpen(.bookmarkReset, &effects)
-        case let (.welcome, .subjectTooLong(limit, actual)):
+        case (.awaitingWelcome, let .subjectTooLong(limit, actual)):
             guard actual > limit else { throw HirselCodecError.invalidTag }
             handshakeRefusal = .subjectTooLong(limit: limit, actual: actual)
-            phase = .ended
-            attempt = nil
-            inFlight.removeAll()
             intents.removeAll()
-            subscriptions.removeAll()
-            _ = effect(.hangup, &effects)
-        case let (.welcome, .welcome(principal, epoch, grant, limit, argumentMax, digest, target, allowance, time, ttl, store, branch, limits)):
+            retire(&effects)
+        case let (.awaitingWelcome(attempt, window, recordOffer),
+                  .welcome(principal, epoch, grant, limit, argumentMax, digest, target, allowance, time, ttl, store, branch, limits)):
             guard limit >= frameHeader, digest == place.digest, target == place.target,
                   allowance == place.allowance, principal.subject.count <= 64 else {
                 end(.fenced, &effects)
@@ -407,58 +497,58 @@ public struct ClientState: Sendable {
                 lanes.removeAll()
             }
             caller = principal
-            positionDomain = (store, branch)
             handshakeRefusal = nil
-            sample = time
-            clockSample = nil
-            _ = effect(.clock, &effects)
-            retention = ttl
             frameLimit = Int(limit)
-            itemLimit = limits.item_bytes
-            argumentLimit = argumentMax
-            credit = grant
-            creditEpoch = epoch
-            spentCalls = 0
-            spentBytes = 0
-            phase = place.entries.isEmpty ? .ready : .placing
-        case let (.placing, .placed(entry)):
-            entries.append(entry)
-            if entries.count == place.entries.count { phase = .ready }
-        case let (.ready, .credit(epoch, grant)):
-            if epoch == creditEpoch, let credit,
-               grant.calls >= credit.calls, grant.byte_count >= credit.byte_count {
-                self.credit = grant
+            _ = effect(.clock, &effects)
+            let conn = LiveConnection(
+                attempt: attempt, recordOffer: recordOffer, store: store, branch: branch,
+                sample: time, retention: ttl, itemLimit: limits.item_bytes,
+                argumentLimit: argumentMax, creditEpoch: epoch, credit: grant, window: window
+            )
+            phase = place.entries.isEmpty ? .ready(conn) : .placing(conn)
+        case (var .placing(conn), let .placed(entry)):
+            conn.entries.append(entry)
+            phase = conn.entries.count == place.entries.count ? .ready(conn) : .placing(conn)
+        case (var .ready(conn), let .credit(epoch, grant)):
+            if epoch == conn.creditEpoch,
+               grant.calls >= conn.credit.calls, grant.byte_count >= conn.credit.byte_count {
+                conn.credit = grant
+                phase = .ready(conn)
             }
-        case let (.ready, .windowRefused(epoch, head, _)):
-            if epoch == creditEpoch, let window, window.head_bytes == head {
-                self.window = nil
-                if let index = intents.firstIndex(where: { !$0.sent && !$0.settling }) {
+        case (var .ready(conn), let .windowRefused(epoch, head, _)):
+            if epoch == conn.creditEpoch, let window = conn.window, window.head_bytes == head {
+                conn.window = nil
+                phase = .ready(conn)
+                if let index = intents.firstIndex(where: \.isDispatchable) {
                     let fate = refuse(index, "WindowRefused")
                     try publishLocal([fate])
                 }
             }
-        case let (.ready, .sendCredit(total)):
-            sendCredit = max(sendCredit, total)
-        case let (.ready, .batch(version, _, _, groups, stored, local, queued, credit, _)) where queued.isEmpty:
-            if let grant = credit, let current = self.credit,
-               grant.calls >= current.calls, grant.byte_count >= current.byte_count {
-                self.credit = grant
+        case (var .ready(conn), let .sendCredit(total)):
+            conn.sendCredit = max(conn.sendCredit, total)
+            phase = .ready(conn)
+        case (var .ready(conn), let .batch(version, _, _, groups, stored, local, queued, credit, _))
+            where queued.isEmpty:
+            if let grant = credit,
+               grant.calls >= conn.credit.calls, grant.byte_count >= conn.credit.byte_count {
+                conn.credit = grant
             }
-            try advance(version)
+            try conn.advance(version)
+            phase = .ready(conn)
             let fates = try settle(stored, local, version)
             let ordered = groups.enumerated().sorted {
-                (wireID($0.element), $0.offset) < (wireID($1.element), $1.offset)
+                (wireID($0.element), $0.offset) < (wireID($1.element), $0.offset)
             }
             var roomGrants: [Int: Data] = [:]
             let mapped = try ordered.compactMap { try apply($0.element, roomGrants: &roomGrants) }
             for (index, grant) in roomGrants {
                 // runner.Grant's Denied variant has the little-endian u32 tag 0.
                 let denied = grant == Data(repeating: 0, count: 4)
-                if denied && !subscriptions[index].denied {
-                    subscriptions[index].roster = nil
+                if denied && subscriptions[index].live?.denied == false {
+                    subscriptions[index].live?.roster = nil
                     subscriptions[index].playback?.tracks.removeAll()
                 }
-                subscriptions[index].denied = denied
+                subscriptions[index].live?.denied = denied
             }
             let work = mapped.reduce(fates.count) { count, group in
                 switch group {
@@ -469,25 +559,26 @@ public struct ClientState: Sendable {
             try enqueue(.batch(PublishedBatch(version: version, groups: mapped, fates: fates)),
                         bytes, work, fates, &effects)
             remember(version)
-        case let (.ready, .reset(version, _, _, stored, local, queued)) where queued.isEmpty:
-            let after = self.version
-            try advance(version)
+        case (var .ready(conn), let .reset(version, _, _, stored, local, queued)) where queued.isEmpty:
+            let after = conn.version
+            try conn.advance(version)
+            phase = .ready(conn)
             let fates = try settle(stored, local, version)
-            let affected = invalidate(&effects)
+            let affected = invalidate(sendUnsubscribe: true, &effects)
             let gap = PublishedGap(after: after, handles: affected, fates: fates)
             try enqueue(.gap(gap), bytes, fates.count, fates, &effects)
             remember(version)
-        case let (.ready, .ended(wire, outcome)):
+        case (.ready, let .ended(wire, outcome)):
             if let index = try subscription(wire) {
                 let sub = subscriptions.remove(at: index)
                 try validate(outcome, sub.entry, stored: false)
                 try enqueue(.ended(PublishedEnd(reason: .subscription(sub.handle, outcome), fates: [])),
                             bytes, 0, [], &effects)
             }
-        case let (.ready, .live(parts)):
+        case (.ready, let .live(parts)):
             let mapped = try parts.compactMap { try apply($0, arrivalUs) }
             if !mapped.isEmpty { try enqueue(.room(mapped), bytes, 0, [], &effects) }
-        case let (.ready, .latestPosition(stream, answer)):
+        case (.ready, let .latestPosition(stream, answer)):
             // The answer names the stream of the one ask this connection carries.
             guard let asked = latest, asked.sent, asked.stream == stream,
                   answer.map({ $0.item1.count == 32 }) ?? true
@@ -498,13 +589,14 @@ public struct ClientState: Sendable {
         default:
             throw HirselCodecError.invalidTag
         }
-        if phase == .ready { try activate(&effects) }
+        if case .ready = phase { try activate(&effects) }
     }
 
     private mutating func activate(_ effects: inout [StepEffect], keyedNow: UInt64? = nil) throws {
-        for index in subscriptions.indices where subscriptions[index].wire == nil {
+        guard case var .ready(conn) = phase else { return }
+        for index in subscriptions.indices where subscriptions[index].live == nil {
             let sub = subscriptions[index]
-            guard case let .ready(slot) = entries[sub.entry] else {
+            guard case let .ready(slot) = conn.entries[sub.entry] else {
                 throw HirselCodecError.invalidTag
             }
             guard let wire = UInt32(exactly: nextWire) else {
@@ -512,7 +604,7 @@ public struct ClientState: Sendable {
                 return
             }
             nextWire += 1
-            subscriptions[index].wire = wire
+            subscriptions[index].live = LiveSubscription(wire: wire)
             send(.subscribe(wire, slot, sub.arguments, nil, nil, nil), &effects)
         }
         if let asked = latest, !asked.sent {
@@ -520,19 +612,24 @@ public struct ClientState: Sendable {
             send(.latest(asked.stream), &effects)
         }
 
-        guard let credit else { return }
+        let credit = conn.credit
+        let window = conn.window
         var fates: [Fate] = []
         var head: UInt64 = 0
-        for index in intents.indices where !intents[index].settling {
+        for index in intents.indices where intents[index].isDispatchable {
             let intent = intents[index]
-            // A previously sent intent is retried only by the loss transition.
-            guard !intent.sent else { continue }
             let recovery = place.entries[intent.entry].want.recovery
             let usesStream = recovery == nil || recovery == .recovered
+            let retryingPosition: (lane: UInt64, position: UInt64)?
+            if case let .retryStream(lane, position) = intent.state {
+                retryingPosition = (lane, position)
+            } else {
+                retryingPosition = nil
+            }
             let slot: UInt32
-            switch entries[intent.entry] {
+            switch conn.entries[intent.entry] {
             case let .ready(value): slot = value
-            case let .resolve(value, _) where recovery == .recovered && intent.position != nil: slot = value
+            case let .resolve(value, _) where recovery == .recovered && retryingPosition != nil: slot = value
             default:
                 fates.append(refuse(index, "NoEntry"))
                 continue
@@ -548,50 +645,52 @@ public struct ClientState: Sendable {
             let width = frameLimit - 20
             let pieces = length > initial ? 1 + (length - initial - 1) / width : 0
             let cost = UInt64(metadata + length + pieces * 20)
-            guard UInt64(length) <= argumentLimit, cost <= itemLimit else {
+            guard UInt64(length) <= conn.argumentLimit, cost <= conn.itemLimit else {
                 fates.append(refuse(index, "WindowRefused"))
                 continue
             }
-            guard spentCalls < credit.calls, cost <= credit.byte_count - spentBytes else {
+            guard conn.spentCalls < credit.calls, cost <= credit.byte_count - conn.spentBytes else {
                 head = cost
                 break
             }
             let frame: Frame
             if usesStream {
                 let id: UInt64
-                if let previous = intent.lane {
-                    id = previous
+                let sendAttempt: SendAttempt
+                if let previous = retryingPosition {
+                    id = previous.lane
+                    sendAttempt = .replay
                 } else if let keyedNow {
-                    id = availableLane(at: keyedNow)
+                    id = availableLane(at: keyedNow, retention: conn.retention)
+                    sendAttempt = .initial
                 } else {
                     if !inFlight.values.contains(.clock) { _ = effect(.clock, &effects) }
                     head = cost
                     break
                 }
                 var lane = lanes[id]!
-                if sample >= retention && lane.stream.t <= sample - retention {
+                if conn.sample >= conn.retention && lane.stream.t <= conn.sample - conn.retention {
                     fates.append(refuse(index, "HistoryUnavailable"))
                     continue
                 }
-                let position = intent.position ?? lane.position
+                let position = retryingPosition?.position ?? lane.position
                 lane.occupied = true
                 lanes[id] = lane
-                intents[index].lane = id
-                intents[index].position = position
+                intents[index].state = .sendingStream(lane: id, position: position, attempt: sendAttempt)
                 frame = .call([.streamStart(UInt32(length), CallItem(stream: lane.stream, p: position, slot: slot,
                                         deadline_ms: intent.deadline, arg: intent.argument.prefix(initial), trace: nil))], [])
             } else {
+                intents[index].state = .sendingLocal
                 frame = .call([.localStart(UInt32(length), LocalItem(id: intent.order, slot: slot, deadline_ms: intent.deadline, arg: intent.argument.prefix(initial), trace: nil))], [])
             }
-            intents[index].sent = true
-            spentCalls += 1
-            spentBytes += cost
+            conn.spentCalls += 1
+            conn.spentBytes += cost
             send(frame, &effects)
             var offset = initial
             while offset < length {
                 let end = offset + min(width, length - offset)
                 let bytes = intent.argument.dropFirst(offset).prefix(end - offset)
-                send(.callPiece(spentCalls - 1, UInt32(offset), bytes), &effects)
+                send(.callPiece(conn.spentCalls - 1, UInt32(offset), bytes), &effects)
                 offset = end
             }
         }
@@ -599,24 +698,43 @@ public struct ClientState: Sendable {
         let demand = WindowWant(calls: 1, byte_count: head == 0 ? UInt64(frameLimit) : head, head_bytes: UInt32(head))
         let keepCalls = max(UInt64(credit.share_calls), head == 0 ? 0 : 1)
         let keepBytes = max(credit.share_bytes, head)
-        let calls = credit.calls - spentCalls
-        let bytes = credit.byte_count - spentBytes
+        let calls = credit.calls - conn.spentCalls
+        let bytes = credit.byte_count - conn.spentBytes
         if window != demand || calls > keepCalls || bytes > keepBytes {
-            if calls > keepCalls { spentCalls += calls - keepCalls }
-            if bytes > keepBytes { spentBytes += bytes - keepBytes }
-            window = demand
-            send(.window(creditEpoch, demand, spentCalls, spentBytes, []), &effects)
+            if calls > keepCalls { conn.spentCalls += calls - keepCalls }
+            if bytes > keepBytes { conn.spentBytes += bytes - keepBytes }
+            conn.window = demand
+            phase = .ready(conn)
+            send(.window(conn.creditEpoch, demand, conn.spentCalls, conn.spentBytes, []), &effects)
+        } else {
+            phase = .ready(conn)
         }
     }
 
     private mutating func refuse(_ index: Int, _ reason: String) -> Fate {
         let intent = intents[index]
-        if let lane = intent.lane { lanes.removeValue(forKey: lane) }
-        intents[index].settling = true
-        return Fate(intent: intent.id, outcome: intent.position == nil ? .localRefusal(reason) : .locallyUnknown)
+        switch intent.state {
+        case .unsent:
+            intents[index].state = .publishing(.queued)
+            return Fate(intent: intent.id, outcome: .localRefusal(reason))
+        case .sendingLocal:
+            intents[index].state = .publishing(.queued)
+            return Fate(intent: intent.id, outcome: .locallyUnknown)
+        case let .sendingStream(lane, position, _):
+            lanes.removeValue(forKey: lane)
+            intents[index].state = .publishing(.sent(position))
+            return Fate(intent: intent.id, outcome: .locallyUnknown)
+        case let .retryStream(lane, position):
+            lanes.removeValue(forKey: lane)
+            intents[index].state = .publishing(.persisted(position))
+            return Fate(intent: intent.id, outcome: .locallyUnknown)
+        case let .publishing(phase):
+            intents[index].state = .publishing(phase)
+            return Fate(intent: intent.id, outcome: .locallyUnknown)
+        }
     }
 
-    private mutating func availableLane(at now: UInt64) -> UInt64 {
+    private mutating func availableLane(at now: UInt64, retention: UInt64) -> UInt64 {
         if now >= retention {
             lanes = lanes.filter { $0.value.occupied || $0.value.stream.t > now - retention }
         }
@@ -631,7 +749,13 @@ public struct ClientState: Sendable {
         var fates: [Fate] = []
         for done in stored {
             guard let id = lanes.first(where: { $0.value.stream == done.stream })?.key,
-                  let index = intents.firstIndex(where: { $0.lane == id && $0.position == done.p && $0.sent && !$0.settling })
+                  let index = intents.firstIndex(where: {
+                      if case let .sendingStream(lane, position, _) = $0.state {
+                          return lane == id && position == done.p
+                      }
+                      return false
+                  }),
+                  case let .sendingStream(_, _, attempt) = intents[index].state
             else { throw HirselCodecError.invalidTag }
             let intent = intents[index]
             let recorded = place.entries[intent.entry].want.recovery == .recovered
@@ -650,9 +774,9 @@ public struct ClientState: Sendable {
                     lanes[id]?.occupied = false
                 }
             }
-            intents[index].settling = true
+            intents[index].state = .publishing(.sent(done.p))
             let outcome: FateOutcome
-            if intent.retrying && done.outcome == .refused(.historyUnavailable) {
+            if attempt == .replay && done.outcome == .refused(.historyUnavailable) {
                 outcome = .locallyUnknown
             } else {
                 outcome = .runner(done.outcome, version)
@@ -660,10 +784,13 @@ public struct ClientState: Sendable {
             fates.append(Fate(intent: intent.id, outcome: outcome))
         }
         for done in local {
-            guard let index = intents.firstIndex(where: { $0.order == done.id && $0.lane == nil && $0.sent && !$0.settling })
+            guard let index = intents.firstIndex(where: {
+                if case .sendingLocal = $0.state { return $0.order == done.id }
+                return false
+            })
             else { throw HirselCodecError.invalidTag }
             try validate(done.outcome, intents[index].entry, stored: false)
-            intents[index].settling = true
+            intents[index].state = .publishing(.queued)
             fates.append(Fate(intent: intents[index].id, outcome: .runner(done.outcome, version)))
         }
         return fates
@@ -681,19 +808,14 @@ public struct ClientState: Sendable {
     }
 
     private mutating func remember(_ version: UInt64) {
-        if phase == .ready, let (store, branch) = positionDomain {
-            bookmark = StorePosition(store: store, branch: branch, version: version)
+        if case let .ready(conn) = phase {
+            bookmark = StorePosition(store: conn.store, branch: conn.branch, version: version)
         }
-    }
-
-    private mutating func advance(_ current: UInt64) throws {
-        if let version, current < version { throw HirselCodecError.invalidTag }
-        version = current
     }
 
     private func subscription(_ wire: UInt32) throws -> Int? {
         guard wire != 0 && UInt64(wire) < nextWire else { throw HirselCodecError.invalidTag }
-        return subscriptions.firstIndex { $0.wire == wire }
+        return subscriptions.firstIndex { $0.live?.wire == wire }
     }
 
     private func wireID(_ group: Group) -> UInt32 {
@@ -736,14 +858,14 @@ public struct ClientState: Sendable {
                 guard row.value != nil else { throw HirselCodecError.invalidTag }
                 try entry.validate(row)
             }
-            subscriptions[index].established = true
+            subscriptions[index].live?.established = true
             if entry.kind == .room { roomGrants[index] = value }
             return .complete(sub.handle, value, rows, covers)
         case let .delta(wire, value, rows, events, covers):
             guard let index = try subscription(wire) else { return nil }
             let sub = subscriptions[index]
             let entry = place.entries[sub.entry]
-            guard sub.established else { throw HirselCodecError.invalidTag }
+            guard sub.live?.established == true else { throw HirselCodecError.invalidTag }
             if let value { try entry.result(value) }
             if entry.kind == .room, let value { roomGrants[index] = value }
             for row in rows { try entry.validate(row) }
@@ -774,20 +896,20 @@ public struct ClientState: Sendable {
         switch part {
         case let .waiting(_, reason):
             subscriptions[index].playback?.tracks.removeAll()
-            subscriptions[index].roster = nil
+            subscriptions[index].live?.roster = nil
             return .waiting(sub.handle, reason)
         case let .complete(_, seat, body):
             update = body
             current = Roster(hi: body.incarnation.item0, lo: body.incarnation.item1,
                              revision: body.revision, seat: seat, members: [])
         case let .delta(_, body):
-            guard let prior = sub.roster, prior.hi == body.incarnation.item0,
+            guard let prior = sub.live?.roster, prior.hi == body.incarnation.item0,
                   prior.lo == body.incarnation.item1, body.revision >= prior.revision
             else { throw HirselCodecError.invalidTag }
             update = body
             current = prior
         }
-        if let old = sub.roster, old.hi != update.incarnation.item0 || old.lo != update.incarnation.item1 {
+        if let old = sub.live?.roster, old.hi != update.incarnation.item0 || old.lo != update.incarnation.item1 {
             subscriptions[index].playback?.tracks.removeAll()
         }
         for peer in update.joined {
@@ -821,7 +943,7 @@ public struct ClientState: Sendable {
                 }
             }
         }
-        subscriptions[index].roster = current
+        subscriptions[index].live?.roster = current
         switch part {
         case .waiting:
             preconditionFailure("unreachable")
@@ -832,27 +954,27 @@ public struct ClientState: Sendable {
         }
     }
 
-    private mutating func invalidate(_ effects: inout [StepEffect]) -> [UInt32] {
+    private mutating func invalidate(sendUnsubscribe: Bool, _ effects: inout [StepEffect]) -> [UInt32] {
         var affected: [UInt32] = []
         for index in subscriptions.indices {
-            let sub = subscriptions[index]
-            if sub.established && place.entries[sub.entry].kind == .event { affected.append(sub.handle) }
-            if let wire = sub.wire, attempt != nil { send(.unsubscribe(wire), &effects) }
-            subscriptions[index].wire = nil
-            subscriptions[index].established = false
-            subscriptions[index].denied = false
-            subscriptions[index].roster = nil
+            if let live = subscriptions[index].live {
+                if live.established && place.entries[subscriptions[index].entry].kind == .event {
+                    affected.append(subscriptions[index].handle)
+                }
+                if sendUnsubscribe { send(.unsubscribe(live.wire), &effects) }
+                subscriptions[index].live = nil
+            }
             subscriptions[index].playback?.tracks.removeAll()
         }
         return affected
     }
 
     private mutating func lost(_ code: UInt32, _ effects: inout [StepEffect], fromPeer: Bool) throws {
-        positionDomain = nil
+        let after: UInt64?
+        if case let .ready(conn) = phase { after = conn.version } else { after = nil }
         lastCloseCode = fromPeer && ![0, 1005, 1006, 1015].contains(code) ? code : nil
-        attempt = nil
         inFlight.removeAll()
-        (sendCredit, sends) = (0, 0)
+        phase = .offline
         if [1002, 1003, 1007, 1009, 4404, 4405].contains(code) {
             end(.malformed, &effects)
             return
@@ -861,33 +983,48 @@ public struct ClientState: Sendable {
             end(.fenced, &effects)
             return
         }
-        phase = .offline
         // The read changes nothing, so the next connection asks again.
         latest?.sent = false
-        entries.removeAll()
-        let affected = invalidate(&effects)
+        let affected = invalidate(sendUnsubscribe: false, &effects)
         let fates = unknownFates(nonReplayableOnly: true)
-        for index in intents.indices where !intents[index].settling {
-            intents[index].retrying = intents[index].position != nil
-            intents[index].sent = false
+        for index in intents.indices {
+            if case let .sendingStream(lane, position, _) = intents[index].state {
+                intents[index].state = .retryStream(lane: lane, position: position)
+            }
         }
-        let gap = PublishedGap(after: version, handles: affected, fates: fates)
-        version = nil
+        let gap = PublishedGap(after: after, handles: affected, fates: fates)
         try enqueue(.gap(gap), 0, fates.count, fates, &effects)
     }
 
     private mutating func unknownFates(nonReplayableOnly: Bool = false, includeQueued: Bool = false) -> [Fate] {
         var fates: [Fate] = []
-        for index in intents.indices where !intents[index].settling {
+        for index in intents.indices where !intents[index].isSettling {
             let intent = intents[index]
-            if nonReplayableOnly, let lane = intent.lane {
-                guard place.entries[intent.entry].kind == .granted else { continue }
-                lanes[lane]?.occupied = false
+            switch intent.state {
+            case .unsent:
+                guard includeQueued else { continue }
+                intents[index].state = .publishing(.queued)
+                fates.append(Fate(intent: intent.id, outcome: .localRefusal("Closed")))
+            case .sendingLocal:
+                intents[index].state = .publishing(.queued)
+                fates.append(Fate(intent: intent.id, outcome: .locallyUnknown))
+            case let .sendingStream(lane, position, _):
+                if nonReplayableOnly {
+                    guard place.entries[intent.entry].kind == .granted else { continue }
+                    lanes[lane]?.occupied = false
+                }
+                intents[index].state = .publishing(.sent(position))
+                fates.append(Fate(intent: intent.id, outcome: .locallyUnknown))
+            case let .retryStream(lane, position):
+                if nonReplayableOnly {
+                    guard place.entries[intent.entry].kind == .granted else { continue }
+                    lanes[lane]?.occupied = false
+                }
+                intents[index].state = .publishing(.persisted(position))
+                fates.append(Fate(intent: intent.id, outcome: .locallyUnknown))
+            case .publishing:
+                continue
             }
-            let unknown = intent.sent || intent.position != nil
-            if !unknown && !includeQueued { continue }
-            intents[index].settling = true
-            fates.append(Fate(intent: intent.id, outcome: unknown ? .locallyUnknown : .localRefusal("Closed")))
         }
         return fates
     }
@@ -914,15 +1051,19 @@ public struct ClientState: Sendable {
         queued.append(Unit(publication: unit, budget: budget, fates: fates))
     }
 
-    private mutating func end(_ reason: EndReason, _ effects: inout [StepEffect], settled: [Fate] = []) {
-        guard phase != .ended else { return }
+    private mutating func retire(_ effects: inout [StepEffect]) {
+        let hadAttempt = phase.attempt != nil
         phase = .ended
         inFlight.removeAll()
-        if attempt != nil { _ = effect(.hangup, &effects) }
-        attempt = nil
         subscriptions.removeAll()
         latest = nil
+        if hadAttempt { _ = effect(.hangup, &effects) }
+    }
+
+    private mutating func end(_ reason: EndReason, _ effects: inout [StepEffect], settled: [Fate] = []) {
+        guard !isEnded else { return }
         let owed = settled + unknownFates(includeQueued: true)
+        retire(&effects)
         let size = Budget(bytes: 0, work: UInt64(owed.count))
         queued.append(Unit(publication: .ended(PublishedEnd(reason: reason, fates: owed)), budget: size, fates: owed))
         used = used + size
