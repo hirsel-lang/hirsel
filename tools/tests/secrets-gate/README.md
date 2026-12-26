@@ -27,7 +27,7 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
   terminal control_dns certs_host
 ```
 
-Name one or more checks. Each needs a fresh work directory if it is run twice. `state`,
+Name one or more checks. Each needs a fresh work directory if it is run twice. `config_permissions`, `state`,
 `inventory`, `malformed`, `terminal_set`, `terminal_encrypt`, `terminal_binary` and `app_manifest`
 all use the same state directory, and `app_state` and `app_lifecycle` the same App. Give each its
 own work directory. `runner_journal`, `runner_fork` and `runner_workspace` need `perl`, which passes
@@ -51,6 +51,7 @@ Nightly runs these:
 
 | check | proves |
 |---|---|
+| `config_permissions` | Host key creation and reads explain writable config directories. A private directory works and duplicate initialization still fails. |
 | `state` | `hirsel secret` with `--state` seals, rotates, reopens and recovers a value across processes. A repeated set, a wrong generation, name, recipient or recovery key, an empty value and an escaping name are refused and leave every stored byte unchanged. Another host cannot open the state until it recovers it, and the recipient survives recovery. |
 | `inventory` | `hirsel secret status --json` lists each sealed name with its generation and no value. |
 | `malformed` | An empty, truncated or foreign value entry makes `hirsel secret status --json` refuse and leaves every stored byte unchanged. The restored entry reads again. |

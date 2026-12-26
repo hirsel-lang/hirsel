@@ -458,11 +458,18 @@ function reaches. The instructions come from `perf_event_open`, and a kernel tha
 it leaves them unknown. Without a request a note costs one load. Linux Arm64 and macOS
 launchers do not trace.
 
-## Sealed line input
+## Vault replies and sealed line input
 
 A 65,824-byte slot 26 buffer starting `HIRSEL_VAULT__01` carries an operation
-at 16, a payload length at 24, a name at 32 and the payload at 288. Operation
-18 prepares sealed input from descriptor 0. Its eight-byte payload is a limit
+at 16, a payload length at 24, a name at 32 and the payload at 288. Success
+clears the operation and returns 288 plus the payload size. Failure wipes the
+payload and returns an I/O error. For host key reads and creation (13 and 14),
+status `-4095` gives `Error(Other(4095))` (reply words `1, 4, 4095`) when a
+directory fails the ownership or write-permission check. This covers the
+absolute `$XDG_CONFIG_HOME` or the fallback `$HOME` and `$HOME/.config`, and
+the `hirsel-sealing` subdirectory. The latter also requires mode 0700.
+
+Operation 18 prepares sealed input from descriptor 0. Its eight-byte payload is a limit
 from 1 to 1024.
 
 | Descriptor 0 | Result |
