@@ -2517,12 +2517,12 @@ const FOREGROUND: String =
     #|}
     #|
 
-// Reads until the output holds `want`, and returns what follows it.
-fn read_past(mut pipe: ReadHalf, take unread: String, want: String) -> String waits {
+// Reads until the output holds `want`, returning what preceded it and what follows it.
+fn read_until(mut pipe: ReadHalf, take unread: String, want: String) -> (String, String) waits {
     let mut seen = take unread
     loop {
-        if let Some((_, rest)) = string.split_once(seen, want) {
-            return clone(rest)
+        if let Some((before, rest)) = string.split_once(seen, want) {
+            return (clone(before), clone(rest))
         }
         let mut chunk: Bytes = list.with_capacity(4096)
         let Ok(got) = host.recv_bounded(mut pipe, mut chunk, 4096, Never) else {
@@ -2536,6 +2536,33 @@ fn read_past(mut pipe: ReadHalf, take unread: String, want: String) -> String wa
         }
         string.push(mut seen, text)
     }
+}
+
+// Reads until the output holds `want`, and returns what follows it.
+fn read_past(mut pipe: ReadHalf, take unread: String, want: String) -> String waits {
+    let (_, take rest) = read_until(mut pipe, take unread, want)
+    take rest
+}
+
+fn probe_line(n: Net, port: u16, label: String) -> String waits {
+    let Ok(take socket) = host.connect(n, std.net.localhost(port), Never) else {
+        fail("\(label): cannot connect to serving generation on 127.0.0.1:\(port)")
+    }
+    let (take read, _) = net.split(take socket)
+    let mut input = take read
+    let mut data: Bytes = list.with_capacity(16)
+    loop {
+        let Ok(got) = host.recv_bounded(mut input, mut data, 16, Never) else {
+            fail("\(label): cannot read from serving generation")
+        }
+        if got == 0 {
+            break
+        }
+    }
+    let Some(text) = string.view_utf8(data) else {
+        fail("\(label): response is not UTF-8")
+    }
+    clone(text)
 }
 
 /// oracle: docs/spec/app.md, APP-4 and APP-6: `dev` gives its foreground program the signals and
@@ -2805,6 +2832,170 @@ fn hirsel_dev_keeps_the_allowed_program_until_an_edit_is_allowed(root: Dir, x: E
     match exec.wait(mut p, Never) {
         Ok(Exited(7)) => {},
         _ => fail("dev did not end with the program's 7\n\(said)"),
+    }
+}
+
+/// oracle: A live `hirsel dev` session keeps its ready serving generation answering across failed
+/// reloads, deduplicates repeated saves of the same failed digest (both exact-byte rewrites and
+/// layout-preserving comments), reports distinct failures once, clears deduplication on recovery,
+/// and leaves live query tracing opt-in (off by default).
+/// bug: A failed reload tears down the serving generation, re-saving the same broken input repeats
+/// the build and error, a distinct failure is suppressed, or a valid edit fails to clear dedup.
+@test
+fn hirsel_dev_keeps_serving_and_dedups_repeated_failed_saves(
+    root: Dir,
+    x: Exec,
+    n: Net,
+    c: Clock,
+) waits {
+    let s = cli.site(root, x, "app-dev-reload-dedup")
+    let app_v1 =
+        "pub fn compose() -> app.App {\n    let show = app.program(\"show\", \"show\")\n    app.new(\"shown\", [app.entry(show)])\n}\n"
+    let serve_v1 =
+        #|pub fn main(given: Args, p: Process, n: Net, out: Stdout) -> Result[(), Exit] waits {
+        #|    if args.len(given) > 0 {
+        #|        return Error(Exit(status: 7))
+        #|    }
+        #|    let (take open, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
+        #|    let mut listener = take open
+        #|    result.unwrap(stdout.write(out, "\((int.widen(addr.port) : u64))\n"))
+        #|    for _ in 0u64 .. 6 {
+        #|        let (take conn, _) = result.unwrap(host.accept(mut listener, Never))
+        #|        let (_, take write) = net.split(take conn)
+        #|        let mut w = take write
+        #|        let _ = result.unwrap(host.send_pair(mut w, b"v1\n", b"", Never))
+        #|    }
+        #|    host.stopped(p)
+        #|    Error(Exit(status: 7))
+        #|}
+        #|
+    cli.put(s, "ws/hirsel.hdata", "pkg_v1.Workspace(members: [\"show\"])\n")
+    cli.put(s, "ws/app.hirsel", app_v1)
+    cli.put(
+        s,
+        "ws/show/hirsel.hdata",
+        "pkg_v1.Package(name: \"local/show\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Args, Net(Listen(cidr: \"127.0.0.1/32\", first_port: 0, last_port: 65535)), Process, Stdout]))))\n",
+    )
+    cli.put(s, "ws/show/main.hirsel", serve_v1)
+    let _ = cli.pass(s, "lock ws")
+    let inside = cli.Site(x: s.x, home: s.home, name: "app-dev-reload-dedup/ws")
+    let asked = cli.run_as(inside, "hirsel", "dev . --json --no-reload -- now")
+    let approve = if string.contains(asked.out, "\"approval_required\"") {
+        " --approve \(review_digest(asked))"
+    } else {
+        ""
+    }
+
+    // 1. Start hirsel dev -> verify v1 becomes ready/serving and tracing stays opt-in/off.
+    let Spawned(
+        take child,
+        _,
+        Some(take stdout),
+        Some(take stderr),
+    ) = cli.start(inside, "hirsel", "dev .\(approve)") else {
+        fail("missing pipes")
+    }
+    let mut p = take child
+    let mut out = take stdout
+    let mut err = take stderr
+    let Some(port) = port_of(mut out) else {
+        ended_early(take p, take err)
+    }
+    cli.same("v1 initial serve", probe_line(n, port, "v1 startup"), "v1\n")
+    cli.absent(s, "ws/.hirsel-dev")
+    let calls = cli.run_as(inside, "hirsel", "dev calls .")
+    if calls.status == 0 {
+        fail("tracing must stay opt-in by default, but `dev calls` succeeded:\n\(calls.out)")
+    }
+
+    // 2. Broken edit A -> error emitted once and v1 stays live/answering.
+    let broken_a = cli.replace_all(
+        serve_v1,
+        "if args.len(given) > 0 {",
+        "broken_edit_alpha()\n    if args.len(given) > 0 {",
+    )
+    cli.put(s, "ws/show/main.hirsel", broken_a)
+    let (_, take rest_a) = read_until(mut err, "", "name `broken_edit_alpha` was not found")
+    let (_, take after_a) = read_until(mut err, take rest_a, "\n")
+    cli.same("v1 after broken edit A", probe_line(n, port, "after broken A"), "v1\n")
+
+    // 3. Save identical broken edit A again (exact bytes + comment-only layout-preserving save) ->
+    //    dedup suppresses duplicate rebuild/error and v1 stays live.
+    std.clock.sleep_ns(c, 150_000_000)
+    cli.put(s, "ws/show/main.hirsel", broken_a)
+    std.clock.sleep_ns(c, 200_000_000)
+    cli.put(s, "ws/show/main.hirsel", "\(broken_a)// retry\n")
+    std.clock.sleep_ns(c, 200_000_000)
+    cli.same("v1 after repeated broken A", probe_line(n, port, "after repeated A"), "v1\n")
+
+    // 4. Different broken edit B -> new failure emitted once, zero duplicate of A, v1 still live.
+    let broken_b = cli.replace_all(
+        serve_v1,
+        "if args.len(given) > 0 {",
+        "broken_edit_beta()\n    if args.len(given) > 0 {",
+    )
+    cli.put(s, "ws/show/main.hirsel", broken_b)
+    let (
+        before_b,
+        take rest_b,
+    ) = read_until(mut err, take after_a, "name `broken_edit_beta` was not found")
+    let (_, take after_b) = read_until(mut err, take rest_b, "\n")
+    if string.contains(before_b, "name `broken_edit_alpha` was not found") {
+        fail("repeated broken edit A emitted a duplicate diagnostic:\n\(before_b)")
+    }
+    if string.contains(before_b, "restart_needed") {
+        fail("unexpected ready rebuild during broken edits:\n\(before_b)")
+    }
+    cli.same("v1 after broken edit B", probe_line(n, port, "after broken B"), "v1\n")
+
+    // 5. Valid edit v2 -> clears dedup and builds cleanly without tearing down v1.
+    let serve_v2 = cli.replace_all(serve_v1, "status: 7", "status: 8")
+    cli.put(s, "ws/show/main.hirsel", serve_v2)
+    let (before_v2, take after_v2) = read_until(mut err, take after_b, "restart_needed")
+    if string.contains(before_v2, "name `broken_edit_beta` was not found") {
+        fail("broken edit B emitted a duplicate diagnostic:\n\(before_v2)")
+    }
+    cli.same("v1 after valid v2 build", probe_line(n, port, "after valid v2"), "v1\n")
+
+    // 6. Projection failure on app.hirsel -> identical repeat deduped, distinct error emitted once,
+    //    then restored cleanly while v1 stays live.
+    let broken_app_a = cli.replace_all(app_v1, "let show =", "broken_app_gamma()\n    let show =")
+    let broken_app_b = cli.replace_all(app_v1, "let show =", "broken_app_delta()\n    let show =")
+    cli.put(s, "ws/app.hirsel", broken_app_a)
+    let (
+        _,
+        take rest_app_a,
+    ) = read_until(mut err, take after_v2, "name `broken_app_gamma` was not found")
+    let (_, take after_app_a) = read_until(mut err, take rest_app_a, "\n")
+    std.clock.sleep_ns(c, 150_000_000)
+    cli.put(s, "ws/app.hirsel", broken_app_a)
+    std.clock.sleep_ns(c, 200_000_000)
+    cli.put(s, "ws/app.hirsel", broken_app_b)
+    let (
+        before_app_b,
+        take rest_app_b,
+    ) = read_until(mut err, take after_app_a, "name `broken_app_delta` was not found")
+    let _ = read_until(mut err, take rest_app_b, "\n")
+    if string.contains(before_app_b, "name `broken_app_gamma` was not found") {
+        fail("repeated broken app.hirsel emitted a duplicate projection error:\n\(before_app_b)")
+    }
+    cli.put(s, "ws/app.hirsel", app_v1)
+    cli.same("v1 after app.hirsel recovery", probe_line(n, port, "after app recovery"), "v1\n")
+
+    let Ok(_) = exec.signal(mut p, SigTerm) else {
+        fail("cannot signal the session")
+    }
+    cli.same("stdout after the program started", cli.drain(take out), "")
+    let said = cli.drain(take err)
+    match exec.wait(mut p, Never) {
+        Ok(Exited(7)) => {},
+        Ok(Exited(code)) => fail("dev exited \(code), want v1's 7\n\(said)"),
+        Ok(Signalled(sig)) => fail("dev died of signal \(sig)\n\(said)"),
+        Error(_) => fail("cannot wait for dev"),
+    }
+    let v2_run = cli.run_as(inside, "hirsel", "dev .\(approve) -- now")
+    if v2_run.status != 8 {
+        fail("v2 exited \(v2_run.status), want 8\n\(v2_run.out)\(v2_run.err)")
     }
 }
 

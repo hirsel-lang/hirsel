@@ -242,10 +242,7 @@ fn dev_wait_session(d: Dir, target: String) -> Result[String, String] waits {
             let Directory = child.kind else {
                 continue
             }
-            let receipt = app_cli.app_join_rel(
-                members,
-                "\(child.name)/addresses.json",
-            )
+            let receipt = app_cli.app_join_rel(members, "\(child.name)/addresses.json")
             let mut raw: String = ""
             match std.file.read_string_bounded(d, mut raw, receipt, 4096) {
                 Ok(()) => return Ok(app_cli.app_join_rel(apps, entry.name)),
@@ -535,10 +532,27 @@ fn session_members(
     session: Session,
     app: app_cli.DevApp,
     mut seen: Map[String, Bytes],
+    mut stale: bool,
 ) -> Result[List[release_input.Member], String] waits {
     let mut members: List[release_input.Member] = []
     for place in app.places {
-        let mut files = app_cli.dev_files(d, app.secrets.workspace, place)?
+        let mut files = match app_cli.dev_files(d, app.secrets.workspace, place) {
+            Ok(take files) => take files,
+            Error(take why) => {
+                for file in place.files {
+                    let path = app_cli.app_join_rel(app.secrets.workspace, file.path)
+                    if let Ok(take read) = app_cli.dev_file(d, path) {
+                        if app_cli.dev_stale(file, read) {
+                            stale = true
+                            map.insert(mut seen, take path, [])
+                        } else {
+                            map.insert(mut seen, take path, take read)
+                        }
+                    }
+                }
+                return Error(take why)
+            },
+        }
         for (path, body) in files {
             map.insert(mut seen, app_cli.app_join_rel(app.secrets.workspace, path), clone(body))
         }
@@ -594,10 +608,7 @@ fn helper_reason(code: u8, err: Bytes) -> String {
     }
 }
 
-fn same_digest(
-    a: Option[Inline[u8, 32]],
-    b: Option[Inline[u8, 32]],
-) -> bool {
+fn same_digest(a: Option[Inline[u8, 32]], b: Option[Inline[u8, 32]]) -> bool {
     let Some(x) = view a else {
         return false
     }
@@ -1386,28 +1397,27 @@ fn follow_app(
     let mut builds = app.entry != None
     let mut served = !publishes
     let mut built = !builds
-    let mut current_digest: Option[Inline[u8, 32]] = None
     let mut failed_digest: Option[Inline[u8, 32]] = None
     loop {
         let mut seen: Map[String, Bytes] = map.new()
         for (path, body) in app.inputs {
             map.insert(mut seen, clone(path), clone(body))
         }
+        let mut publish_stale = false
         let published: Option[Result[List[release_input.Outcome], String]] = if !publishes {
             None
         } else if list.is_empty(child) {
             Some(Error("the development host has stopped; restart hirsel dev"))
-        } else if same_digest(failed_digest, current_digest) {
-            None
         } else {
             Some(
-                match session_members(d, session, app, mut seen) {
+                match session_members(d, session, app, mut seen, mut publish_stale) {
                     Ok(members) => publish(d, session, app.secrets.key, members),
                     Error(why) => Error(why),
                 },
             )
         }
         let mut prepared: Option[Result[(), String]] = None
+        let mut entry_stale = false
         if let Some(entry) = view app.entry {
             if builds {
                 let mut stale: Option[String] = None
@@ -1426,7 +1436,10 @@ fn follow_app(
                 }
                 prepared = Some(
                     match take stale {
-                        Some(path) => Error("hirsel: \(path) changed while dev read it\n"),
+                        Some(path) => {
+                            entry_stale = true
+                            Error("hirsel: \(path) changed while dev read it\n")
+                        },
                         None => match build_entry(d, t, session, app, entry) {
                             Ok(take p) => {
                                 if let Some(take older) = replace(mut ready, Some(take p)) {
@@ -1441,11 +1454,12 @@ fn follow_app(
             }
         }
         let mut snap = watch_cli.build_snapshot(d, files, watch_dirs(files), seen)
-        current_digest = Some(watch_cli.snapshot_digest(clone(snap)))
+        let snap_digest = watch_cli.snapshot_digest(clone(snap))
         // A stop during the publish also ends the publish.
         if let Ended(take over) = tick(session, mut child, mut program, 0)? {
             return Ok(take over)
         }
+        let mut round_failed = false
         match take published {
             Some(Ok(rows)) => {
                 if !announced {
@@ -1453,18 +1467,16 @@ fn follow_app(
                     announced = true
                 }
                 let ready = report(session, app.places, rows)?
-                if ready {
-                    failed_digest = None
-                } else {
-                    failed_digest = clone(current_digest)
+                if !ready {
+                    round_failed = true
                 }
                 // A refused replacement leaves the previously ready generation in place.
                 served = served || ready
             },
             Some(Error(why)) => {
-                if !same_digest(failed_digest, current_digest) {
-                    dev_problem(session, why)?
-                    failed_digest = clone(current_digest)
+                dev_problem(session, why)?
+                if !publish_stale {
+                    round_failed = true
                 }
             },
             None => {},
@@ -1500,14 +1512,14 @@ fn follow_app(
                 },
                 Some(Error(why)) => {
                     built = false
-                    if !same_digest(failed_digest, current_digest) {
-                        if session.json {
-                            let text = string.trim(why)
-                            dev_problem(session, string.from(text))?
-                        } else {
-                            stderr.write(session.err, why) ?=> main.stderr_exit
-                        }
-                        failed_digest = clone(current_digest)
+                    if session.json {
+                        let text = string.trim(why)
+                        dev_problem(session, string.from(text))?
+                    } else {
+                        stderr.write(session.err, why) ?=> main.stderr_exit
+                    }
+                    if !entry_stale {
+                        round_failed = true
                     }
                 },
                 None => {},
@@ -1526,6 +1538,11 @@ fn follow_app(
                     started = Some(take p)
                 }
             }
+        }
+        failed_digest = if round_failed {
+            Some(take snap_digest)
+        } else {
+            None
         }
         if parsed.no_reload && list.is_empty(program) && !(served && built) {
             stop(mut child)
@@ -1558,30 +1575,25 @@ fn follow_app(
                 let next = match app_cli.dev_projection(d, t, session.launcher, ask, parsed) {
                     Ok(take next) => take next,
                     Error(why) => {
-                        if !same_digest(failed_digest, Some(clone(edit_digest))) {
-                            dev_problem(session, why)?
-                            failed_digest = Some(clone(edit_digest))
-                        }
+                        dev_problem(session, why)?
+                        failed_digest = Some(clone(edit_digest))
                         continue
                     },
                 }
                 if let Some(why) = refusal(parsed, next) {
-                    if !same_digest(failed_digest, Some(clone(edit_digest))) {
-                        dev_problem(session, why)?
-                        failed_digest = Some(clone(edit_digest))
-                    }
+                    dev_problem(session, why)?
+                    failed_digest = Some(clone(edit_digest))
                     continue
                 }
                 if !same_places(app, next) {
-                    if !same_digest(failed_digest, Some(clone(edit_digest))) {
-                        dev_problem(
-                            session,
-                            "the App's Places, program or sealed values changed; restart hirsel dev",
-                        )?
-                        failed_digest = Some(clone(edit_digest))
-                    }
+                    dev_problem(
+                        session,
+                        "the App's Places, program or sealed values changed; restart hirsel dev",
+                    )?
+                    failed_digest = Some(clone(edit_digest))
                     continue
                 }
+                failed_digest = None
                 held = Some(take next)
             } else if polls % FULL_CHECK != 0 {
                 continue
