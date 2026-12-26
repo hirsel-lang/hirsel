@@ -262,6 +262,183 @@ fn direct_call_count(b: ir.Body) -> u64 {
     count
 }
 
+fn inline_ieee_library(width: String, suffix: String) -> String {
+    let sign = if width == "32" {
+        "0x80000000"
+    } else {
+        "0x8000000000000000"
+    }
+    let inf = if width == "32" {
+        "0x7f800000"
+    } else {
+        "0x7ff0000000000000"
+    }
+    let mut lib = "const SIGN: u\(width) = \(sign)\nconst INF: u\(width) = \(inf)\n"
+    let magnitude = "(float.to_bits\(width)(x) & ~SIGN)"
+    let t = "f\(width)"
+    string.push(mut lib, "pub fn is_nan\(suffix)(x: \(t)) -> bool { \(magnitude) > INF }\n")
+    string.push(mut lib, "pub fn is_infinite\(suffix)(x: \(t)) -> bool { \(magnitude) == INF }\n")
+    string.push(
+        mut lib, "pub fn copysign\(suffix)(x: \(t), y: \(t)) -> \(t) { float.from_bits\(width)(\(magnitude) | (float.to_bits\(width)(y) & SIGN)) }\n",
+    )
+    string.push(
+        mut lib, "pub fn signum\(suffix)(x: \(t)) -> \(t) { if is_nan\(suffix)(x) { x } else { copysign\(suffix)(1.0, x) } }\n",
+    )
+    for (name, cmp, op) in [("min", "lt", "|"), ("max", "gt", "&")] {
+        string.push(mut lib, "pub fn \(name)\(suffix)(x: \(t), y: \(t)) -> \(t) {\n")
+        string.push(mut lib, "    if is_nan\(suffix)(y) || float.\(cmp)(x, y) { x }\n")
+        string.push(mut lib, "    else if float.eq(x, 0.0) && float.eq(y, 0.0) {\n")
+        string.push(
+            mut lib, "        float.from_bits\(width)(float.to_bits\(width)(x) \(op) float.to_bits\(width)(y))\n    } else { y }\n}\n",
+        )
+    }
+    let bounds =
+        #|pub fn clamp[F: float](x: F, lo: F, hi: F) -> F {
+        #|    assert(float.eq(lo, lo))
+        #|    assert(float.eq(hi, hi))
+        #|    assert(!float.gt(lo, hi))
+        #|    if float.lt(x, lo) { lo } else if float.gt(x, hi) { hi } else { x }
+        #|}
+        #|
+    string.push(mut lib, bounds)
+    take lib
+}
+
+@test
+fn float_leaves_inline_across_modules_and_keep_ieee_bits_and_bounds() {
+    for wide in [false, true] {
+        let (width, suffix) = if wide {
+            ("64", "")
+        } else {
+            ("32", "_f32")
+        }
+        let lib = inline_ieee_library(width, suffix)
+        let words = held(wide)
+        let t = "f\(width)"
+        for op in ["is_nan", "is_infinite", "signum", "copysign", "min", "max", "clamp"] {
+            let predicate = op == "is_nan" || op == "is_infinite"
+            let unary = predicate || op == "signum"
+            let name = if op == "clamp" {
+                "clamp"
+            } else {
+                "\(op)\(suffix)"
+            }
+            let args = if unary {
+                "x"
+            } else if op == "clamp" {
+                "x, y, z"
+            } else {
+                "x, y"
+            }
+            let ret = if predicate {
+                "bool"
+            } else {
+                clone(t)
+            }
+            let head = "fn probe(x: \(t), y: \(t), z: \(t)) -> \(ret)"
+            let app = "\(head) { std.float.\(name)(\(args)) }\npub fn main(tasks: Tasks) -> Result[(), Exit] waits { Ok(()) }\n"
+            let mut m = inc_read_units([("std.float", clone(lib)), ("main", take app)])
+            let c = match check.check(mut m) {
+                Ok(take c) => take c,
+                Error(r) => fail(clone(r.message)),
+            }
+            let id = wf_fn_index(m, "probe")
+            let mut target = check.NONE
+            for e in check.body_expressions(m, m.functions[id].body) {
+                if c.kind[int.widen(e)] == check.FUNCTION {
+                    target = c.target[int.widen(e)]
+                }
+            }
+            assert(target != check.NONE && m.functions[int.widen(target)].unit == 0)
+            assert(check.free_call(m, c, int.widen(target)), name)
+            let mut p = lower.program(m, c)
+            p.tasks = true
+            let Ok(lower.Core(body: take b, ..)) = lower.core(m, c, int.narrow(id), mut p) else {
+                fail("lowering \(name)")
+            }
+            assert(direct_call_count(b) == 0, name)
+            wf_verify_direct(b)
+            let link = source_link("\(head) { \(name)(\(args)) }\n\(lib)")
+            for x in words {
+                for y in words {
+                    for z in words {
+                        if op == "clamp" && !ordered_bounds(wide, y, z) {
+                            let Trapped(
+                                ..,
+                            ) = execute_on(
+                                link.image,
+                                [],
+                                [],
+                                link.starts[1],
+                                [x, y, z],
+                                100,
+                                512,
+                            ) else {
+                                fail("accepted invalid bounds \(y), \(z)")
+                            }
+                        } else {
+                            let want = if op != "signum" {
+                                host_ieee(wide, name, x, y, z)
+                            } else if wide {
+                                float.to_bits64(std.float.signum(float.from_bits64(x)))
+                            } else {
+                                int.widen(float.to_bits32(std.float.signum_f32(host_single(x))))
+                            }
+                            assert(fp_value(link, [x, y, z]) == want, name)
+                        }
+                        if op != "clamp" {
+                            break
+                        }
+                    }
+                    if unary {
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn plain_assertions_keep_failure_sites_and_message_calls_keep_their_step() {
+    let source =
+        #|fn guard(x: u64) -> u64 { assert(x != 0); x }
+        #|fn explain(x: u64, message: String) -> u64 { assert(x != 0, message); x }
+        #|fn main() -> u64 { guard(0) }
+        #|
+    let (m, c, _) = wf_lower(source)
+    let guard = wf_fn_index(m, "guard")
+    let explain = wf_fn_index(m, "explain")
+    assert(check.inlined(m, c, guard) == Some(true))
+    assert(check.free_call(m, c, guard))
+    assert(check.inlined(m, c, explain) == Some(true))
+    assert(!check.free_call(m, c, explain))
+    let ran = rn_run(source)
+    assert(ran.result == None && ran.leaked == 0)
+}
+
+@test
+fn scalar_call_growth_accounts_for_removed_calls_and_stays_bounded() {
+    let lib = inline_ieee_library("32", "_f32")
+    for n in [20u64, 80u64] {
+        let mut app = "fn probe(x: f32, y: f32) -> f32 {\n    let mut a = x\n"
+        for _ in 0u64 .. n {
+            string.push(mut app, "    a = std.float.max_f32(a, y)\n")
+        }
+        string.push(mut app, "    a\n}\nfn main() -> i64 { 42 }\n")
+        let mut m = inc_read_units([("std.float", clone(lib)), ("main", take app)])
+        let c = result.unwrap(check.check(mut m))
+        let mut p = lower.program(m, c)
+        let id = wf_fn_index(m, "probe")
+        let Ok(lower.Core(body: take b, ..)) = lower.core(m, c, int.narrow(id), mut p) else {
+            fail("lowering repeated leaves")
+        }
+        let calls = calls_of(b, wf_fn_index(m, "max_f32"))
+        assert(list.is_empty(calls) == (n == 20))
+        assert(list.len(calls) < n)
+    }
+}
+
 @test
 fn view_inline_array_callee_inlines_and_leaves_caller_a_leaf() {
     let source =
