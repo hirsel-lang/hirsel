@@ -106,90 +106,6 @@ fn other_byte_matches(
     simd.eq(block, v1) | (simd.eq(block, v2) | simd.eq(block, v3))
 }
 
-fn find_byte2_lanes(xs: Bytes, lo: u64, hi: u64, n0: u8, n1: u8) -> u64 noalloc {
-    let hay = list.slice(xs, lo, hi)
-    let end = list.len(hay)
-    let v0: Simd[u8, 32] = simd.splat(n0)
-    let v1: Simd[u8, 32] = simd.splat(n1)
-    let head: Simd[u8, 32] = list.lanes(hay, 0)
-    let first_mask = simd.bitmask(simd.eq(head, v0) | simd.eq(head, v1))
-    if first_mask != 0 {
-        return int.widen(int.trailing_zeros(first_mask))
-    }
-    let mut i: u64 = 32
-    if end - i >= 128 {
-        let last_group = end - 128
-        while i <= last_group {
-            let block = list.slice(hay, i, int.wrapping_add(i, 128))
-            let a: Simd[u8, 32] = list.lanes(block, 0)
-            let b: Simd[u8, 32] = list.lanes(block, 32)
-            let c: Simd[u8, 32] = list.lanes(block, 64)
-            let d: Simd[u8, 32] = list.lanes(block, 96)
-            let ma = simd.eq(a, v0) | simd.eq(a, v1)
-            let mb = simd.eq(b, v0) | simd.eq(b, v1)
-            let mc = simd.eq(c, v0) | simd.eq(c, v1)
-            let md = simd.eq(d, v0) | simd.eq(d, v1)
-            if simd.bitmask((ma | mb) | (mc | md)) != 0 {
-                let low = simd.bitmask(ma) | (simd.bitmask(mb) << 32)
-                let high = simd.bitmask(mc) | (simd.bitmask(md) << 32)
-                let mask = if low != 0 {
-                    low
-                } else {
-                    high
-                }
-                let base = if low != 0 {
-                    i
-                } else {
-                    int.wrapping_add(i, 64)
-                }
-                let offset: u64 = int.widen(int.trailing_zeros(mask))
-                return int.wrapping_add(base, offset)
-            }
-            i = int.wrapping_add(i, 128)
-        }
-    }
-    while end - i >= 32 {
-        let block: Simd[u8, 32] = list.lanes(hay, i)
-        let mask = simd.bitmask(simd.eq(block, v0) | simd.eq(block, v1))
-        if mask != 0 {
-            let offset: u64 = int.widen(int.trailing_zeros(mask))
-            return int.wrapping_add(i, offset)
-        }
-        i = int.wrapping_add(i, 32)
-    }
-    if i < end {
-        let at = end - 32
-        let tail: Simd[u8, 32] = list.lanes(hay, at)
-        let mask = simd.bitmask(simd.eq(tail, v0) | simd.eq(tail, v1))
-        if mask != 0 {
-            let offset: u64 = int.widen(int.trailing_zeros(mask))
-            return int.wrapping_add(at, offset)
-        }
-    }
-    end
-}
-
-fn find_byte2_lanes16(hay: Bytes, n0: u8, n1: u8) -> Option[u64] noalloc {
-    let n = list.len(hay)
-    let v0: Simd[u8, 16] = simd.splat(n0)
-    let v1: Simd[u8, 16] = simd.splat(n1)
-    let head: Simd[u8, 16] = list.lanes(hay, 0)
-    let mask = simd.bitmask(simd.eq(head, v0) | simd.eq(head, v1))
-    if mask != 0 {
-        return Some(int.widen(int.trailing_zeros(mask)))
-    }
-    if n > 16 {
-        let at = n - 16
-        let tail: Simd[u8, 16] = list.lanes(hay, at)
-        let tail_mask = simd.bitmask(simd.eq(tail, v0) | simd.eq(tail, v1))
-        if tail_mask != 0 {
-            let offset: u64 = int.widen(int.trailing_zeros(tail_mask))
-            return Some(at + offset)
-        }
-    }
-    None
-}
-
 fn find_byte3_lanes(xs: Bytes, lo: u64, hi: u64, n0: u8, n1: u8, n2: u8) -> u64 noalloc {
     let hay = list.slice(xs, lo, hi)
     let end = list.len(hay)
@@ -637,11 +553,14 @@ pkg fn rfind_byte(xs: Bytes, start: u64, end: u64, byte: u8) -> Option[u64] noal
     None
 }
 
+// A borrow in zero_byte_marks can set extra bits above its first match.
+// With little-endian loads the lowest mark in the union is still exact,
+// so this mask is suitable for a forward search only.
 fn any_of2_marks(word: u64, a: u8, b: u8) -> u64 noalloc {
     let ones: u64 = 0x0101010101010101
-    let a_one: u64 = int.widen(a)
-    let b_one: u64 = int.widen(b)
-    int.zero_byte_marks(word ^ a_one * ones) | int.zero_byte_marks(word ^ b_one * ones)
+    let a_bytes = int.wrapping_mul(ones, int.widen(a))
+    let b_bytes = int.wrapping_mul(ones, int.widen(b))
+    int.zero_byte_marks(word ^ a_bytes) | int.zero_byte_marks(word ^ b_bytes)
 }
 
 fn any_of3_marks(word: u64, a: u8, b: u8, c: u8) -> u64 noalloc {
@@ -654,34 +573,115 @@ fn any_of3_marks(word: u64, a: u8, b: u8, c: u8) -> u64 noalloc {
         | int.zero_byte_marks(word ^ c_one * ones)
 }
 
-/// As find_byte, matching either byte. Rust memchr2.
+/// The first absolute index in xs[start..end] whose byte equals a or b.
+/// Returns None for an empty range or a miss. Either needle can match
+/// first. Equal needles give the same result as find_byte.
+/// An index is relative to xs even when xs is itself a slice.
+/// Fails with Bounds if start > end or end > len(xs), even on an early hit.
+/// Allocates nothing. Worst-case cost is O(end - start).
+/// Ex. `list.find_byte2(b"x\ny\r", 2, 4, b'\r', b'\n') == Some(3)`
 pub fn find_byte2(xs: Bytes, start: u64, end: u64, a: u8, b: u8) -> Option[u64] noalloc {
     let hay = list.slice(xs, start, end)
     let n = list.len(hay)
+    // Every match offset is below n. Adding start to it therefore fits
+    // in u64, including when a match occupies the last byte of the view.
     if n >= 32 {
-        let found = find_byte2_lanes(xs, start, end, a, b)
-        return if found < n {
-            Some(int.wrapping_add(start, found))
-        } else {
-            None
+        let v0: Simd[u8, 32] = simd.splat(a)
+        let v1: Simd[u8, 32] = simd.splat(b)
+        // A parser can pass the entire remaining stream for each short line.
+        // Check the head before touching the rest of a group.
+        let head: Simd[u8, 32] = list.lanes(hay, 0)
+        let first = simd.bitmask(simd.eq(head, v0) | simd.eq(head, v1))
+        if first != 0 {
+            return Some(int.wrapping_add(start, int.widen(int.trailing_zeros(first))))
         }
+        let mut i: u64 = 32
+        if n - i >= 128 {
+            // The group bound covers the last load at i + 96 through i + 127
+            // and keeps the next i at or below n.
+            let last_group = n - 128
+            while i <= last_group {
+                let x0: Simd[u8, 32] = list.lanes(hay, i)
+                let m0 = simd.eq(x0, v0) | simd.eq(x0, v1)
+                let x1: Simd[u8, 32] = list.lanes(hay, i + 32)
+                let m1 = simd.eq(x1, v0) | simd.eq(x1, v1)
+                let x2: Simd[u8, 32] = list.lanes(hay, i + 64)
+                let m2 = simd.eq(x2, v0) | simd.eq(x2, v1)
+                let x3: Simd[u8, 32] = list.lanes(hay, i + 96)
+                let m3 = simd.eq(x3, v0) | simd.eq(x3, v1)
+                // The union loses vector order. Use it only to skip misses.
+                // On a hit, test the low pair first and put each earlier
+                // vector in the low bits before counting trailing zeros.
+                if simd.bitmask((m0 | m1) | (m2 | m3)) != 0 {
+                    let low = simd.bitmask(m0) | (simd.bitmask(m1) << 32)
+                    let base = int.wrapping_add(start, i)
+                    if low != 0 {
+                        return Some(int.wrapping_add(base, int.widen(int.trailing_zeros(low))))
+                    }
+                    let high = simd.bitmask(m2) | (simd.bitmask(m3) << 32)
+                    let offset: u64 = int.widen(int.trailing_zeros(high))
+                    return Some(int.wrapping_add(base, int.wrapping_add(64, offset)))
+                }
+                i = int.wrapping_add(i, 128)
+            }
+        }
+        if i == n {
+            return None
+        }
+        // Leave the final vector for one load ending exactly at n.
+        // It can overlap a prefix already known to contain no match.
+        let last = n - 32
+        while i < last {
+            let block: Simd[u8, 32] = list.lanes(hay, i)
+            let mask = simd.bitmask(simd.eq(block, v0) | simd.eq(block, v1))
+            if mask != 0 {
+                let offset: u64 = int.widen(int.trailing_zeros(mask))
+                return Some(int.wrapping_add(start, int.wrapping_add(i, offset)))
+            }
+            i = int.wrapping_add(i, 32)
+        }
+        let tail: Simd[u8, 32] = list.lanes(hay, last)
+        let mask = simd.bitmask(simd.eq(tail, v0) | simd.eq(tail, v1))
+        if mask != 0 {
+            let offset: u64 = int.widen(int.trailing_zeros(mask))
+            return Some(int.wrapping_add(start, int.wrapping_add(last, offset)))
+        }
+        return None
     }
     if n >= 16 {
-        return match find_byte2_lanes16(hay, a, b) {
-            Some(found) => Some(start + found),
-            None => None,
+        // Two in-range loads cover 16..31 bytes. As with the word path
+        // below, any hit in the overlap is found by the head first.
+        let v0: Simd[u8, 16] = simd.splat(a)
+        let v1: Simd[u8, 16] = simd.splat(b)
+        let head: Simd[u8, 16] = list.lanes(hay, 0)
+        let mask = simd.bitmask(simd.eq(head, v0) | simd.eq(head, v1))
+        if mask != 0 {
+            return Some(int.wrapping_add(start, int.widen(int.trailing_zeros(mask))))
         }
+        if n > 16 {
+            let at = n - 16
+            let tail: Simd[u8, 16] = list.lanes(hay, at)
+            let tail_mask = simd.bitmask(simd.eq(tail, v0) | simd.eq(tail, v1))
+            if tail_mask != 0 {
+                let offset: u64 = int.widen(int.trailing_zeros(tail_mask))
+                return Some(int.wrapping_add(start, int.wrapping_add(at, offset)))
+            }
+        }
+        return None
     }
     if n >= 8 {
         let head = any_of2_marks(list.word_le(hay, 0), a, b)
         if head != 0 {
             let bit: u64 = int.widen(int.trailing_zeros(head))
-            return Some(start + (bit >> 3))
+            return Some(int.wrapping_add(start, bit >> 3))
+        }
+        if n == 8 {
+            return None
         }
         let tail = any_of2_marks(list.word_le(hay, n - 8), a, b)
         if tail != 0 {
             let bit: u64 = int.widen(int.trailing_zeros(tail))
-            return Some(start + n - 8 + (bit >> 3))
+            return Some(int.wrapping_add(end - 8, bit >> 3))
         }
         return None
     }
