@@ -1,8 +1,88 @@
+/// The bytes of a saved fact, and their digest from when they were made.
+pub type SealedFact: codec + key {
+    digest: Digest,
+    data: Bytes
+}
+
+/// The copies that the program asks for. `Checkpoint.schedule` is the digest of `rows`. `bound` has
+/// the field types and signatures that they settled.
+pub type ScheduleFacts: codec + key {
+    rows: Bytes,
+    bound: Option[SealedFact]
+}
+
+/// What the next build starts from besides the proofs.
+pub type CheckFacts: codec + key {
+    // What the bodies may do, for the judgement of the member.
+    own: Option[SealedFact],
+    // The constants and which kernels were judged.
+    values: Option[SealedFact],
+    // The names and source numbers of the functions.
+    numbering: Option[SealedFact],
+    // The text around the bodies and the runs of their signatures.
+    keys: Option[SealedFact],
+    // What each body adds to the library card.
+    card: Option[SealedFact],
+    // The inferred loans of the declared functions. A build that has a schedule keeps them even
+    // when there are none, so None says that its facts were lost.
+    borrows: Option[SealedFact],
+    // A digest of what the copies were asked with.
+    copy_inputs: Option[SealedFact],
+    schedule: Option[ScheduleFacts]
+}
+
+pub fn no_check_facts() -> CheckFacts {
+    CheckFacts(
+        own: None,
+        values: None,
+        numbering: None,
+        keys: None,
+        card: None,
+        borrows: None,
+        copy_inputs: None,
+        schedule: None,
+    )
+}
+
+fn seal_fact(take data: Bytes) -> Option[SealedFact] {
+    if list.is_empty(data) {
+        return None
+    }
+    Some(sealed(take data))
+}
+
+fn sealed(take data: Bytes) -> SealedFact {
+    SealedFact(digest: digest_bytes(data), data: take data)
+}
+
+fn whole_fact(fact: Option[SealedFact]) -> bool {
+    match view fact {
+        Some(kept) => digest_bytes(kept.data) == kept.digest,
+        None => true,
+    }
+}
+
+fn whole_facts(cp: Checkpoint) -> bool {
+    let facts = view cp.facts
+    let scheduled = match view facts.schedule {
+        Some(kept) => digest_bytes(kept.rows) == cp.schedule && whole_fact(kept.bound),
+        None => true,
+    }
+    scheduled
+        && whole_fact(facts.own)
+        && whole_fact(facts.values)
+        && whole_fact(facts.numbering)
+        && whole_fact(facts.keys)
+        && whole_fact(facts.card)
+        && whole_fact(facts.borrows)
+        && whole_fact(facts.copy_inputs)
+}
+
 /// A successful revision: what the next one compares, and a proof of each body it kept.
 pub type Checkpoint: codec {
-    region: PageRoot,
-    header_group: PageRoot,
-    checked_pages: PageRoot,
+    region: PageRoot[LoanDictionary],
+    header_group: HeaderGroup,
+    checked_pages: PageRoot[RowStream],
     schedule: Digest,
     context: Digest,
     files: List[Digest],
@@ -28,16 +108,14 @@ pub type Checkpoint: codec {
     patched: Option[(u64, List[u32])],
     // The generic bodies that stand on their own, by their file and place in it.
     templates: List[(u32, u32)],
-    // What `join_facts` wrote. Empty when the program has no entry or test to judge.
-    facts: Bytes,
-    facts_digest: Digest,
+    facts: CheckFacts,
     blob: Bytes
 }
 
 pub fn no_checkpoint() -> Checkpoint {
     Checkpoint(
         region: empty_root(),
-        header_group: empty_root(),
+        header_group: no_header_group(),
         checked_pages: empty_root(),
         schedule: [0; 8],
         context: [0; 8],
@@ -59,8 +137,7 @@ pub fn no_checkpoint() -> Checkpoint {
         strings: [],
         patched: None,
         templates: [],
-        facts: [],
-        facts_digest: [0; 8],
+        facts: no_check_facts(),
         blob: [],
     )
 }
@@ -679,23 +756,19 @@ fn check_checkpoint_in(
     take deferred: List[bool],
 ) -> Result[Checked, List[Refusal]] {
     s.stats = replace(mut stats, compile_stats.no_check_stats())
-    if prior.facts_digest != [0; 8] && digest_bytes(prior.facts) != prior.facts_digest {
+    if !whole_facts(prior) {
         compile_stats.enter(mut s.stats.sections)
-        compile_stats.handled(mut s.stats.sections, 1, list.len(prior.facts))
-        compile_stats.leave(
-            mut s.stats.sections,
-            if list.is_empty(prior.facts) {
-                "PageMissing(facts)"
-            } else {
-                "PageDamaged(facts)"
-            },
-        )
-        prior.facts = []
+        compile_stats.leave(mut s.stats.sections, "PageDamaged(facts)")
+        prior.facts = no_check_facts()
     }
     // Checking adds text to `m`. The context binds every initializer as well
     // as all the text which remains when initializers are removed.
-    let keys = if !all && next.build != None && outline_differs(next, prior) == None {
-        option.unwrap_or(facts_part(prior.facts, BUILD_KEYS_PART), [])
+    let keys = if let Some(
+        kept,
+    ) = view prior
+        .facts
+        .keys && !all && next.build != None && outline_differs(next, prior) == None {
+        ir.dup(kept.data)
     } else {
         []
     }
@@ -786,12 +859,21 @@ fn check_checkpoint_in(
         }
         return Ok(take checked)
     }
-    save_header_group(prior, mut s.recording.next, s.recording.handed.rows)
+    save_header_group(mut s.recording.next, s.recording.handed.rows)
     made = replace(mut s.recording.next, no_checkpoint())
-    if s.recording.mode == Proofs(NextBuild) {
-        transfer_pages(mut prior.region, mut made.region)
-        transfer_pages(mut prior.checked_pages, mut made.checked_pages)
-    }
+    let last = s.recording.mode == Proofs(NextBuild)
+    made
+        .region = settle_pages(
+        mut prior.region,
+        last,
+        replace(mut s.recording.loan_pages, no_pending(0)),
+    )
+    made
+        .checked_pages = settle_pages(
+        mut prior.checked_pages,
+        last,
+        replace(mut s.recording.body_pages, no_pending(0)),
+    )
     if hands {
         headers = replace(mut s.recording.handed, no_handover())
     }
@@ -823,7 +905,7 @@ fn check_checkpoint_in(
                 digest_bytes(ir.slice_list(packed, 64, list.len(packed)))
             }
             put_digest(mut packed, made.signatures)
-            append_fact(mut made.facts, BUILD_KEYS_PART, packed)
+            made.facts.keys = seal_fact(take packed)
             if s.recording.names == Ordered
                 && prior.signatures == made.signatures
                 && list.len(prior.code_names) == list.len(made.fn_units) {
@@ -838,9 +920,6 @@ fn check_checkpoint_in(
             name_code(m, mut checked, made, take around)
         }
         compile_stats.lap(mut checked.stats, compile_stats.KEYS, list.len(checked.names))
-    }
-    if !list.is_empty(made.facts) {
-        made.facts_digest = digest_bytes(made.facts)
     }
     Ok(take checked)
 }
@@ -977,8 +1056,6 @@ fn stable_names(m: source.syntax.Module, c: Checked, cp: Checkpoint) -> List[Dig
     }
     take names
 }
-
-const BUILD_KEYS_PART: u64 = 5
 
 // The type numbers of parameters and results can shift even on a replay.
 // Compare them exactly, storing adjacent equal signatures only once.
@@ -1392,8 +1469,8 @@ fn borrow_contracts_changed(
     prior: Checkpoint,
     declared: u64,
 ) -> bool {
-    if let Some(saved) = facts_part(prior.facts, BORROW_PART) {
-        return saved != pack_inferred_borrows(m, c, declared)
+    if let Some(saved) = view prior.facts.borrows {
+        return saved.data != pack_inferred_borrows(m, c, declared)
     }
     let mut at = 0u64
     for row in view prior.names.rows {

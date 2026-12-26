@@ -1745,7 +1745,10 @@ const ROW_STREAMS: u64 = 16
 
 const IMAGE_SLOTS: u64 = 17
 
-const TABLE_COUNT: u64 = 18
+// The header rows of a whole program that asks for copies in its headers.
+const PROGRAM_HEADERS: u64 = 18
+
+const TABLE_COUNT: u64 = 19
 
 type PageDirectory: codec {
     guard: Inline[u32, 8],
@@ -1932,24 +1935,38 @@ fn load_range(
 // keep dirty-row streams independently addressable.
 const INDEX_WIDTH: u64 = 16
 
-fn read_index_page(
+fn read_index_page[P](
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
+    codec: std.codec.Codec[List[P]],
     addr: Blob,
     count: u64,
     first: u64,
     mut timed: compile_stats.Sections,
-) -> List[Bytes] waits {
+) -> List[P] waits {
     let data = load_range(store, mut reader, addr, count, first, mut timed)
-    let codec: std.codec.Codec[List[Bytes]] = std.codec.of()
     if let Ok(take parts) = std.codec.decode(codec, data) && list.len(parts) == count {
         return take parts
     }
     []
 }
 
-fn pack_index(mut objects: Objects, parts: List[Bytes]) -> Option[Blob] {
-    let codec: std.codec.Codec[List[Bytes]] = std.codec.of()
+// The object that holds `parts`: the one that every one of them came from, if there is one.
+fn save_index_page[P](
+    mut objects: Objects,
+    codec: std.codec.Codec[List[P]],
+    stored: List[Option[Blob]],
+    parts: List[P],
+) -> Option[Blob] {
+    let mut same = stored[0]
+    for was in stored {
+        if was != same {
+            same = None
+        }
+    }
+    if same != None {
+        return same
+    }
     let mut data: Bytes = []
     if let Error(_) = std.codec.encode(codec, mut data, parts) {
         return None
@@ -1960,36 +1977,33 @@ fn pack_index(mut objects: Objects, parts: List[Bytes]) -> Option[Blob] {
     Some(add_object(mut objects, take data))
 }
 
-fn load_ranges(
+fn load_ranges[T](
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
     refs: List[Blob],
     mut slot: u64,
-    mut root: check.PageRoot,
-    width: u64,
+    mut root: check.PageRoot[T],
     mut timed: compile_stats.Sections,
 ) waits {
+    let codec: std.codec.Codec[List[check.PageIndex]] = std.codec.of()
     let mut first = 0u64
     while first < list.len(root.ranges) {
-        let end = order.min(first + width, list.len(root.ranges))
+        let end = order.min(first + INDEX_WIDTH, list.len(root.ranges))
         let addr = refs[slot]
         let mut parts = read_index_page(
             store,
             mut reader,
+            codec,
             addr,
-            (end - first) * 2,
+            end - first,
             root.ranges[first].first,
             mut timed,
         )
+        list.reverse(mut parts)
         for i in first .. end {
-            let at = (i - first) * 2
-            root.ranges[i].loaded = None
-            root.ranges[i].values = []
-            root.ranges[i].reads = []
-            if !list.is_empty(parts) {
-                root.ranges[i].reads = replace(mut parts[at], [])
-                root.ranges[i].values = replace(mut parts[at + 1], [])
-                root.ranges[i].loaded = Some(addr)
+            root.ranges[i].index = match list.pop(mut parts) {
+                Some(take page) => Some(check.KeptPage(stored: Some(addr), page: take page)),
+                None => None,
             }
         }
         first = end
@@ -1997,31 +2011,109 @@ fn load_ranges(
     }
 }
 
-fn save_ranges(
-    mut objects: Objects,
-    mut refs: List[Blob],
-    mut root: check.PageRoot,
-    width: u64,
-) -> bool {
+fn save_ranges[T](mut objects: Objects, mut refs: List[Blob], mut root: check.PageRoot[T]) -> bool {
+    let codec: std.codec.Codec[List[check.PageIndex]] = std.codec.of()
     let mut first = 0u64
     while first < list.len(root.ranges) {
-        let end = order.min(first + width, list.len(root.ranges))
-        let mut prior = root.ranges[first].loaded
-        let mut parts: List[Bytes] = []
+        let end = order.min(first + INDEX_WIDTH, list.len(root.ranges))
+        let mut stored: List[Option[Blob]] = []
+        let mut parts: List[check.PageIndex] = []
         for i in first .. end {
-            if replace(mut root.ranges[i].loaded, None) != prior {
-                prior = None
+            let Some(
+                check.KeptPage(stored: was, page: take page),
+            ) = replace(mut root.ranges[i].index, None) else {
+                return false
             }
-            list.push(mut parts, replace(mut root.ranges[i].reads, []))
-            list.push(mut parts, replace(mut root.ranges[i].values, []))
+            list.push(mut stored, was)
+            list.push(mut parts, take page)
         }
-        if let Some(addr) = prior {
-            list.push(mut refs, addr)
-        } else if let Some(addr) = pack_index(mut objects, parts) {
-            list.push(mut refs, addr)
-        } else {
+        let Some(addr) = save_index_page(mut objects, codec, stored, parts) else {
             return false
         }
+        list.push(mut refs, addr)
+        first = end
+    }
+    true
+}
+
+fn load_headers(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    refs: List[Blob],
+    mut slot: u64,
+    program: List[Blob],
+    mut group: check.HeaderGroup,
+    mut timed: compile_stats.Sections,
+) waits {
+    // The units leave out the copies that the headers ask for, which only the rows of the program
+    // have. They serve no check without those rows.
+    if !list.is_empty(program) {
+        let rows = load_range(store, mut reader, program[0], 1, 0, mut timed)
+        if list.is_empty(rows) {
+            return
+        }
+        group.program = Some(check.KeptPage(stored: Some(program[0]), page: take rows))
+    }
+    let codec: std.codec.Codec[List[check.UnitHeader]] = std.codec.of()
+    let mut first = 0u64
+    while first < list.len(group.units) {
+        let end = order.min(first + INDEX_WIDTH, list.len(group.units))
+        let addr = refs[slot]
+        let mut parts = read_index_page(
+            store,
+            mut reader,
+            codec,
+            addr,
+            end - first,
+            first,
+            mut timed,
+        )
+        list.reverse(mut parts)
+        for i in first .. end {
+            group.units[i] = match list.pop(mut parts) {
+                Some(take unit) => Some(check.KeptPage(stored: Some(addr), page: take unit)),
+                None => None,
+            }
+        }
+        first = end
+        slot += 1
+    }
+}
+
+fn save_headers(
+    mut objects: Objects,
+    mut refs: List[Blob],
+    mut program: List[Blob],
+    mut group: check.HeaderGroup,
+) -> bool {
+    if let Some(check.KeptPage(stored: was, page: take rows)) = replace(mut group.program, None) {
+        if let Some(addr) = was {
+            list.push(mut program, addr)
+        } else if list.len(rows) > HISTORY_OBJECT_BYTES {
+            return false
+        } else {
+            list.push(mut program, add_object(mut objects, take rows))
+        }
+    }
+    let codec: std.codec.Codec[List[check.UnitHeader]] = std.codec.of()
+    let mut first = 0u64
+    while first < list.len(group.units) {
+        let end = order.min(first + INDEX_WIDTH, list.len(group.units))
+        let mut stored: List[Option[Blob]] = []
+        let mut parts: List[check.UnitHeader] = []
+        for i in first .. end {
+            let Some(
+                check.KeptPage(stored: was, page: take unit),
+            ) = replace(mut group.units[i], None) else {
+                return false
+            }
+            list.push(mut stored, was)
+            list.push(mut parts, take unit)
+        }
+        let Some(addr) = save_index_page(mut objects, codec, stored, parts) else {
+            return false
+        }
+        list.push(mut refs, addr)
         first = end
     }
     true
@@ -2031,7 +2123,7 @@ fn load_streams(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
     streams: List[Blob],
-    mut root: check.PageRoot,
+    mut root: check.PageRoot[check.RowStream],
     before: BodyHashes,
     after: BodyHashes,
     mut timed: compile_stats.Sections,
@@ -2042,16 +2134,15 @@ fn load_streams(
     for i in 0u64 .. list.len(root.ranges) {
         let first = root.ranges[i].first - root.base
         let count = root.ranges[i].count
-        let addr = streams[i]
-        root.ranges[i].detail = Some(addr)
+        let (hash, size) = streams[i]
+        root.ranges[i].rest = check.StoredRows(hash, size)
         for j in first .. order.min(first + count, list.len(before)) {
             if before[j] != after[j] {
-                let rows = load_range(store, mut reader, addr, count, first, mut timed)
+                let rows = load_range(store, mut reader, (hash, size), count, first, mut timed)
                 if list.is_empty(rows) {
-                    root.ranges[i].reads = []
-                    root.ranges[i].loaded = None
-                } else if root.ranges[i].loaded != None {
-                    list.append(mut root.ranges[i].reads, take rows)
+                    root.ranges[i].index = None
+                } else {
+                    root.ranges[i].rest = check.LoadedRows(hash, size, take rows)
                 }
                 break
             }
@@ -2753,8 +2844,8 @@ fn history_rows(
     true
 }
 
-fn index_count(root: check.PageRoot) -> u64 {
-    (list.len(root.ranges) + INDEX_WIDTH - 1) / INDEX_WIDTH
+fn index_count(pages: u64) -> u64 {
+    (pages + INDEX_WIDTH - 1) / INDEX_WIDTH
 }
 
 fn request_ranges(
@@ -2770,14 +2861,25 @@ fn request_ranges(
     }
     let refs = view row.tables[READ_TABLES]
     if list.len(refs)
-        != index_count(cp.region) + index_count(cp.checked_pages) + index_count(cp.header_group)
+        != index_count(list.len(cp.region.ranges))
+            + index_count(list.len(cp.checked_pages.ranges))
+            + index_count(list.len(cp.header_group.units))
+        || list.len(row.tables[PROGRAM_HEADERS]) > 1
         || list.len(row.tables[ROW_STREAMS]) != list.len(cp.checked_pages.ranges) {
         return false
     }
     let mut slot = 0u64
-    load_ranges(store, mut reader, refs, mut slot, mut cp.region, INDEX_WIDTH, mut timed)
-    load_ranges(store, mut reader, refs, mut slot, mut cp.checked_pages, INDEX_WIDTH, mut timed)
-    load_ranges(store, mut reader, refs, mut slot, mut cp.header_group, INDEX_WIDTH, mut timed)
+    load_ranges(store, mut reader, refs, mut slot, mut cp.region, mut timed)
+    load_ranges(store, mut reader, refs, mut slot, mut cp.checked_pages, mut timed)
+    load_headers(
+        store,
+        mut reader,
+        refs,
+        mut slot,
+        row.tables[PROGRAM_HEADERS],
+        mut cp.header_group,
+        mut timed,
+    )
     load_streams(
         store,
         mut reader,
@@ -2790,19 +2892,19 @@ fn request_ranges(
     true
 }
 
-fn save_streams(mut objects: Objects, mut refs: List[Blob], mut root: check.PageRoot) -> bool {
+fn save_streams(
+    mut objects: Objects,
+    mut refs: List[Blob],
+    mut root: check.PageRoot[check.RowStream],
+) -> bool {
     for i in 0u64 .. list.len(root.ranges) {
-        let size = check.table_size(root.ranges[i].reads)
-        if size == 0 {
-            return false
+        let addr = match replace(mut root.ranges[i].rest, check.UnreadRows) {
+            check.UnreadRows => return false,
+            check.FreshRows(take rows) => add_object(mut objects, take rows),
+            check.StoredRows(hash, size) => (hash, size),
+            check.LoadedRows(hash, size, _) => (hash, size),
         }
-        if let Some(addr) = replace(mut root.ranges[i].detail, None) {
-            list.push(mut refs, addr)
-        } else {
-            let rows = clone(list.slice(root.ranges[i].reads, size, list.len(root.ranges[i].reads)))
-            list.push(mut refs, add_object(mut objects, take rows))
-        }
-        list.truncate(mut root.ranges[i].reads, size)
+        list.push(mut refs, addr)
     }
     true
 }
@@ -2846,8 +2948,15 @@ fn load_checkpoint(
     let mut cp = take original
     cp.bodies = take bodies
     cp.files = history_keys(store, mut reader, row.tables[SOURCE_KEYS], mut timed)?
-    cp.facts = history_pages(store, mut reader, row.tables[CONTRIBUTIONS])?
-    compile_stats.handled(mut timed, list.len(row.tables[CONTRIBUTIONS]), list.len(cp.facts))
+    if !list.is_empty(row.tables[CONTRIBUTIONS]) {
+        let raw = history_pages(store, mut reader, row.tables[CONTRIBUTIONS])?
+        compile_stats.handled(mut timed, list.len(row.tables[CONTRIBUTIONS]), list.len(raw))
+        let facts: std.codec.Codec[check.CheckFacts] = std.codec.of()
+        let Ok(take kept) = std.codec.decode(facts, raw) else {
+            return None
+        }
+        cp.facts = take kept
+    }
     if !history_rows(store, mut reader, row, mut cp, sparse, mut timed) {
         return None
     }
@@ -3194,7 +3303,7 @@ fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
         return false
     }
     for i in 0u64 .. list.len(a.region.ranges) {
-        if a.region.ranges[i].contracts != b.region.ranges[i].contracts {
+        if a.region.ranges[i].rest != b.region.ranges[i].rest {
             return false
         }
     }
@@ -3209,9 +3318,7 @@ fn same_basis(a: check.Checkpoint, b: check.Checkpoint) -> bool {
         && a.signatures != [0; 8]
         && a.build == b.build
         && a.guard == b.guard
-        && a.facts_digest == b.facts_digest
-        && a.header_group.base == b.header_group.base
-        && a.header_group.count == b.header_group.count
+        && list.len(a.header_group.units) == list.len(b.header_group.units)
         && a.schedule == b.schedule
         && a.checked_pages.base == b.checked_pages.base
         && a.checked_pages.count == b.checked_pages.count
@@ -3271,27 +3378,28 @@ fn add_proofs(
         return NoPages
     }
     pages.tables[PROOF_INDEX] = take rows
-    pages.tables[CONTRIBUTIONS] = if held.same_facts {
+    pages.tables[CONTRIBUTIONS] = if cp.facts == check.no_check_facts() {
+        []
+    } else if held.same_facts {
         clone(held.pages.tables[CONTRIBUTIONS])
     } else {
-        store_chunks(mut objects, replace(mut cp.facts, []))
+        let facts: std.codec.Codec[check.CheckFacts] = std.codec.of()
+        let mut raw: Bytes = []
+        if let Error(_) = std.codec.encode(facts, mut raw, cp.facts) {
+            return NoPages
+        }
+        store_chunks(mut objects, take raw)
     }
     if !save_streams(mut objects, mut pages.tables[ROW_STREAMS], mut cp.checked_pages)
-        || !save_ranges(mut objects, mut pages.tables[READ_TABLES], mut cp.region, INDEX_WIDTH)
-        || !save_ranges(
-            mut objects,
-            mut pages.tables[READ_TABLES],
-            mut cp.checked_pages,
-            INDEX_WIDTH,
-        )
-        || !save_ranges(
-            mut objects,
-            mut pages.tables[READ_TABLES],
-            mut cp.header_group,
-            INDEX_WIDTH,
-        ) {
+        || !save_ranges(mut objects, mut pages.tables[READ_TABLES], mut cp.region)
+        || !save_ranges(mut objects, mut pages.tables[READ_TABLES], mut cp.checked_pages) {
         return NoPages
     }
+    let mut program: List[Blob] = []
+    if !save_headers(mut objects, mut pages.tables[READ_TABLES], mut program, mut cp.header_group) {
+        return NoPages
+    }
+    pages.tables[PROGRAM_HEADERS] = take program
     let same = held.same
     if cp.build != None {
         if list.is_empty(cp.names.rows) {
@@ -3310,7 +3418,7 @@ fn add_proofs(
     let proofs = replace(mut cp.blob, [])
     cp.bodies = []
     cp.files = []
-    cp.facts = []
+    cp.facts = check.no_check_facts()
     cp.proofs = []
     if same {
         pages.tables[OUTLINE] = clone(held.pages.tables[OUTLINE])

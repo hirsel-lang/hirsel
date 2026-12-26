@@ -54,62 +54,6 @@ fn has_body(f: source.syntax.Function) -> bool {
     return !signature_only(f) && (f.generics.len == 0 || f.codec_value)
 }
 
-// Whole-program facts carried to the downstream checks and lowering.
-const OWN_PART: u64 = 0
-
-const COPIES_PART: u64 = 1
-
-// The schedule stamp also binds the rows needed to skip discovery on an ordinary edit.
-const SCHEDULE_PART: u64 = 9
-
-const BOUND_PART: u64 = 10
-
-const VALUES_PART: u64 = 3
-
-const NUMBERING_PART: u64 = 4
-
-const BORROW_PART: u64 = 7
-
-fn append_fact(mut out: Bytes, kind: u64, data: Bytes) {
-    append_hashed_fact(mut out, kind, data, digest_bytes(data))
-}
-
-fn append_hashed_fact(mut out: Bytes, kind: u64, data: Bytes, digest: Digest) {
-    put_u64(mut out, kind)
-    put_u64(mut out, list.len(data))
-    put_digest(mut out, digest)
-    ir.extend(mut out, data)
-}
-
-// The part of that kind, or None when there is none that is whole.
-pkg fn facts_part(buf: Bytes, kind: u64) -> Option[Bytes] {
-    let (take data, _) = checked_part(buf, kind)?
-    Some(take data)
-}
-
-fn checked_part(buf: Bytes, kind: u64) -> Option[(Bytes, Digest)] {
-    let mut pos = 0u64
-    let mut ok = true
-    let mut out: Option[(Bytes, Digest)] = None
-    while pos < list.len(buf) {
-        let found = par_rd_u64(buf, mut pos, mut ok)
-        let n = par_rd_u64(buf, mut pos, mut ok)
-        let digest = rd_digest(buf, mut pos, mut ok)
-        if !ok || n > list.len(buf) - pos {
-            return None
-        }
-        if found == kind {
-            let data = ir.slice_list(buf, pos, pos + n)
-            if digest_bytes(data) != digest {
-                return None
-            }
-            out = Some((ir.dup(data), digest))
-        }
-        pos += n
-    }
-    take out
-}
-
 // Adds what the next build starts from to an accepted round's record.
 fn save_contributions(
     m: source.syntax.Module,
@@ -123,70 +67,41 @@ fn save_contributions(
     if r.names != Ordered {
         seal_unit_exports(m, mut r.next)
     }
-    let mut parts: List[(u64, Bytes)] = ir.empty_list()
-    if !list.is_empty(r.next.facts) {
-        ir.push(mut parts, (OWN_PART, replace(mut r.next.facts, ir.empty_list())))
-    }
+    let mut facts = no_check_facts()
+    facts.own = seal_fact(replace(mut r.own, []))
     if r.next.build != None {
         if !list.is_empty(r.schedule_rows) {
-            ir.push(mut parts, (SCHEDULE_PART, replace(mut r.schedule_rows, [])))
-            if !list.is_empty(r.bound_rows) {
-                ir.push(mut parts, (BOUND_PART, replace(mut r.bound_rows, [])))
-            }
-        }
-        if !list.is_empty(r.copies) {
-            ir.push(mut parts, (COPIES_PART, replace(mut r.copies, [])))
+            facts
+                .schedule = Some(ScheduleFacts(
+                rows: replace(mut r.schedule_rows, []),
+                bound: match replace(mut r.bound, None) {
+                    Some(BoundRows(rows: take rows, ..)) => seal_fact(take rows),
+                    None => None,
+                },
+            ))
         }
         if let Some(row) = view selected {
             let kept = replace(mut r.values, ir.empty_list())
-            let values = if list.is_empty(kept) || map.len(c.ranges) > 0 || c.dynamic_bounds {
-                pack_values(m, c, row)
-            } else {
-                take kept
-            }
-            ir.push(mut parts, (VALUES_PART, take values))
+            facts
+                .values = seal_fact(
+                if list.is_empty(kept) || map.len(c.ranges) > 0 || c.dynamic_bounds {
+                    pack_values(m, c, row)
+                } else {
+                    take kept
+                },
+            )
         }
     }
-    if !list.is_empty(parts) {
+    if facts != no_check_facts() || r.next.build != None && r.next.schedule != [0; 8] {
         // The ordered schedule already established that no inferred
-        // contract changed. Carry its authenticated table forward.
-        let borrows = if r.names == Ordered {
-            match facts_part(r.previous.facts, BORROW_PART) {
-                Some(take kept) => take kept,
-                None => pack_inferred_borrows(m, c, c.generic.functions),
-            }
+        // contract changed. Carry its table forward.
+        facts.borrows = if option.is_some(r.previous.facts.borrows) && r.names == Ordered {
+            ir.dup(r.previous.facts.borrows)
         } else {
-            pack_inferred_borrows(m, c, c.generic.functions)
-        }
-        if !list.is_empty(borrows) {
-            ir.push(mut parts, (BORROW_PART, take borrows))
+            Some(sealed(pack_inferred_borrows(m, c, c.generic.functions)))
         }
     }
-    // Numbering and build keys follow the authority record in this same
-    // buffer. Leave space for them to avoid copying the checkpoint again.
-    let mut size = 48 * list.len(parts)
-    for (_, data) in view parts {
-        size += list.len(data)
-    }
-    if r.mode == Proofs(NextBuild) {
-        let n = list.len(m.functions) + list.len(c.item.lifted)
-        if n > ORDERED_SOURCES {
-            size += 56 + 36 * n + 4 * (list.len(m.records) + list.len(c.item.lifted))
-        }
-        size += 144 + 12 * list.len(r.next.fn_units)
-        if !list.is_empty(r.copy_inputs) {
-            size += 48 + list.len(r.copy_inputs)
-        }
-    }
-    let mut packed: Bytes = list.with_capacity(size)
-    for (kind, data) in view parts {
-        if kind == SCHEDULE_PART {
-            append_hashed_fact(mut packed, kind, data, r.next.schedule)
-        } else {
-            append_fact(mut packed, kind, data)
-        }
-    }
-    r.next.facts = take packed
+    r.next.facts = take facts
 }
 
 // For each type parameter, the bounds that the record or sum it belongs to adds to it.
@@ -463,14 +378,14 @@ fn bound_headers(
     headers: HeaderPass,
     r: Recording,
     idx: RevIndex,
-) -> Bytes {
+) -> Option[BoundRows] {
     if !headers.settled
         || headers.prelude_resource != NONE
         || list.len(c.signatures) != list.len(m.functions)
         || list.len(c.field_ty) != list.len(m.fields)
         || list.len(c.borrow_hashes) != list.len(m.functions)
         || list.len(c.layout_hashes) != list.len(m.records) {
-        return []
+        return None
     }
     let mut to = Settle(rows: [], slots: [], moved: [], find: false)
     ir.fill(mut to.rows, types.FIRST_COMPOSITE, types.Fixed)
@@ -484,8 +399,6 @@ fn bound_headers(
     move_all(c.tys, mut to, mut fields)
     move_signatures(c.tys, mut to, mut signatures)
     let mut buf: Bytes = list.with_capacity(12 * list.len(signatures) + 32 * list.len(m.records))
-    put_digest(mut buf, r.next.context)
-    put_digest(mut buf, r.next.schedule)
     put_var(mut buf, first)
     let mut sites = Sealing(order: [], names: map.new(), sites: [], failed: false)
     for k in first .. list.len(to.rows) {
@@ -591,7 +504,7 @@ fn bound_headers(
         }
     }
     if sites.failed {
-        return []
+        return None
     }
     put_var(mut buf, list.len(sites.sites))
     for at in sites.sites {
@@ -600,7 +513,7 @@ fn bound_headers(
         put_row(mut buf, at.off)
     }
     if let Error(_) = put_schedule_types(m, to, first, true, mut buf) {
-        return []
+        return None
     }
     put_bool(mut buf, headers.program_box)
     put_rows(mut buf, fields)
@@ -647,7 +560,7 @@ fn bound_headers(
         }
         put_bool(mut buf, contract.source_result)
     }
-    take buf
+    Some(BoundRows(context: r.next.context, schedule: r.next.schedule, rows: take buf))
 }
 
 fn put_paths(mut buf: Bytes, paths: List[source.borrow_contract.FieldPath]) {
@@ -672,19 +585,16 @@ type BoundLoans {
     contracts: LoanDictionary
 }
 
-// Called only after exact_outline and the authenticated schedule match.
+// Called only after exact_outline and the schedule match.
 // Do not publish a prefix if any of the header rows is missing.
 fn read_bound_headers(
     m: source.syntax.Module,
     c: Ctx,
-    r: Recording,
     buf: Bytes,
 ) -> Option[(List[types.TypeRow], List[u32], List[Signature], bool, List[String], BoundLoans)] {
     let mut pos = 0u64
     let mut ok = true
-    if rd_digest(buf, mut pos, mut ok) != r.next.context
-        || rd_digest(buf, mut pos, mut ok) != r.previous.schedule
-        || rd_count(buf, mut pos, mut ok) != list.len(c.tys) {
+    if rd_count(buf, mut pos, mut ok) != list.len(c.tys) {
         return None
     }
     let own = (c.generic.functions, c.generic.records, c.generic.sums)
@@ -825,12 +735,12 @@ fn bind_saved_headers(
     mut headers: HeaderPass,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] {
-    let Some(take buf) = facts_part(r.previous.facts, BOUND_PART) else {
+    let Some(ScheduleFacts(bound: Some(saved), ..)) = view r.previous.facts.schedule else {
         return Ok(())
     }
     let Some(
         (take extra, take fields, take signatures, boxed, take names, take loans),
-    ) = read_bound_headers(m, c, r, buf) else {
+    ) = read_bound_headers(m, c, saved.data) else {
         return Ok(())
     }
     type_names(m, mut c) ?=> |_| "type_names"
@@ -877,11 +787,16 @@ fn bind_saved_headers(
             r.templates.states[i] = ALONE
         }
     }
-    compile_stats.handled(mut timed, list.len(c.signatures), list.len(buf))
+    compile_stats.handled(mut timed, list.len(c.signatures), list.len(saved.data))
     compile_stats.leave(mut timed, "bound_headers")
     headers.bound = true
     r.copy_names = take names
-    r.bound_rows = take buf
+    r
+        .bound = Some(BoundRows(
+        context: r.next.context,
+        schedule: r.previous.schedule,
+        rows: ir.dup(saved.data),
+    ))
     Ok(())
 }
 
@@ -909,16 +824,17 @@ fn resume_build(
     // A missing checked value forces capture of its body again. Replay
     // discovery too, so that capture includes its original generic visits.
     for page in view s.recording.previous.checked_pages.ranges {
-        if list.len(page.values) != 32 * page.count || list.is_empty(page.reads) {
+        let Some(held) = view page.index else {
+            return
+        }
+        if list.len(held.page.values) != 32 * page.count {
             return
         }
     }
-    let Some((take part, digest)) = checked_part(s.recording.previous.facts, SCHEDULE_PART) else {
+    let Some(schedule) = view s.recording.previous.facts.schedule else {
         return
     }
-    if digest != s.recording.previous.schedule {
-        return
-    }
+    let part = ir.dup(schedule.rows)
     let Some((take tys, take saved)) = unpack_copies(m, part) else {
         return
     }
@@ -941,7 +857,7 @@ fn resume_build(
         r = first_round()
         s.recording.templates = no_templates()
         s.recording.handed = no_handover()
-        s.recording.bound_rows = []
+        s.recording.bound = None
         s.recording.copy_names = []
         compile_stats.enter(mut s.stats.sections)
         compile_stats.leave(mut s.stats.sections, ir.cat2("discover_again_", why))
@@ -951,7 +867,7 @@ fn resume_build(
         compile_stats.handled(mut s.stats.sections, list.len(r.generic.rows), list.len(part))
         compile_stats.leave(mut s.stats.sections, "schedule_matched")
         s.recording.schedule_rows = take part
-        s.recording.next.schedule = digest
+        s.recording.next.schedule = s.recording.previous.schedule
     }
 }
 
@@ -1017,7 +933,7 @@ fn resume_copies(
     // Generic bodies are part of the exact outline. Their open checks leave
     // only the requests in the schedule and temporary types removed at
     // settlement. The loans they read have now been compared as well.
-    if !list.is_empty(s.recording.bound_rows) {
+    if option.is_some(s.recording.bound) {
         ir.fill(mut r.work.opened, own.0, true)
     } else {
         open_bodies(m, mut c, mut r.work.opened) ?=> |_| "open_body"
@@ -1064,7 +980,6 @@ fn compare_contributions(m: source.syntax.Module, c: Ctx, mut r: Recording) {
     let Ok(take schedule) = pack_copies(m, c) else {
         return
     }
-    let mut stamp: Bytes = []
     r.next.schedule = digest_bytes(schedule)
     if r.next.build == None {
         return
@@ -1072,15 +987,10 @@ fn compare_contributions(m: source.syntax.Module, c: Ctx, mut r: Recording) {
     if !list.is_empty(c.generic.instances.rows) {
         r.schedule_rows = take schedule
     }
-    put_digest(mut stamp, r.next.schedule)
-    r.copies = take stamp
-    if exact_outline(r.next, r.previous) != None {
-        return
-    }
-    let Some(prior) = facts_part(r.previous.facts, COPIES_PART) else {
-        return
-    }
-    if prior != r.copies {
+    // Without the facts of the last check, the numbers that its order stands for are gone too.
+    if option.is_none(r.previous.facts.borrows)
+        || r.previous.schedule != r.next.schedule
+        || exact_outline(r.next, r.previous) != None {
         return
     }
     if edits_inferred_borrow(m, c, r)
@@ -1165,7 +1075,10 @@ fn earlier_facts(
     if r.names != Ordered || list.len(names) != list.len(m.functions) {
         return None
     }
-    let saved = unpack_facts(facts_part(r.previous.facts, OWN_PART)?, true)?
+    let Some(own) = view r.previous.facts.own else {
+        return None
+    }
+    let saved = unpack_facts(ir.dup(own.data), true)?
     let declared = c.generic.functions
     let Sealed(digest) = saved.head.copies else {
         return None
@@ -1322,10 +1235,10 @@ fn kept_values(
     if folds(saved.facts, run, saved.head.dropped, changed) {
         return no_values()
     }
-    let Some(take part) = facts_part(r.previous.facts, VALUES_PART) else {
+    let Some(part) = view r.previous.facts.values else {
         return no_values()
     }
-    let Some(mut found) = unpack_values(m, c, entry, part) else {
+    let Some(mut found) = unpack_values(m, c, entry, part.data) else {
         return no_values()
     }
     // Kernel rules inspect callees too. A changed path must first change
@@ -1337,7 +1250,7 @@ fn kept_values(
     found.kernels = !folds(saved.facts, run, saved.head.dropped, changed)
     found.kernel_roots_known = found.kernels
     if found.bounds == [0; 8] && map.len(c.ranges) == 0 {
-        r.values = take part
+        r.values = ir.dup(part.data)
     }
     take found
 }
@@ -1472,7 +1385,7 @@ fn keep_numbering(m: source.syntax.Module, c: Checked, mut cp: Checkpoint, take 
             put_u32(mut data, number)
         }
     }
-    append_fact(mut cp.facts, NUMBERING_PART, data)
+    cp.facts.numbering = seal_fact(take data)
 }
 
 fn restore_numbering(
@@ -1546,7 +1459,7 @@ fn open_unit_headers(
     let mut rows = no_header_rows()
     // A group containing generic header requests must be sealed as a
     // whole. A partial replay would lose its request log on the next edit.
-    if !list.is_empty(group.ranges[0].values) {
+    if option.is_some(group.program) {
         return false
     }
     for k in 0u64 .. list.len(was) {
@@ -1557,28 +1470,21 @@ fn open_unit_headers(
     let mut to = Settle(rows: [], slots: [], moved: [], find: false)
     ir.fill(mut to.rows, types.FIRST_COMPOSITE, types.Fixed)
     let marks = program_marks(m, contained)
-    for p in 1u64 .. list.len(group.ranges) {
-        let page = view group.ranges[p]
-        if !valid_unit_page(page, group.base + p) {
+    for unit in view group.units {
+        let Some(held) = view unit else {
             continue
         }
-        let end = signature_limit(page.values)
-        let size = ir.word_le::[u64](page.values, 32)
-        if size == 0 || end == list.len(page.values) {
+        let page = view held.page
+        let size = list.len(page.signatures)
+        if size == 0 || list.is_empty(page.rows) {
             continue
         }
-        let Some(
-            saved,
-        ) = unpack_header_rows(
-            list.slice(page.values, end, list.len(page.values)),
-            [0, 0, size],
-            marks,
-        ) else {
+        let Some(saved) = unpack_header_rows(page.rows, [0, 0, size], marks) else {
             continue
         }
         refill(mut to.moved, list.len(saved.tys), NONE)
         for k in 0u64 .. size {
-            let i = ir.word_le::[u64](page.values, 40 + 40 * k)
+            let i = page.signatures[k].0
             let from = saved.log.first[funcs][k]
             if i >= own.0 || changed[i] || from == NONE {
                 continue
@@ -1611,7 +1517,7 @@ fn save_unit_signatures(
     m: source.syntax.Module,
     c: Ctx,
     log: HeaderContributions,
-    mut group: PageRoot,
+    mut group: HeaderGroup,
 ) {
     let mut skip: List[bool] = []
     ir.fill(mut skip, c.generic.functions, false)
@@ -1623,20 +1529,19 @@ fn save_unit_signatures(
     let marks = program_marks(m, !list.is_empty(c.contained_kinds))
     let mut to = Settle(rows: [], slots: [], moved: [], find: false)
     ir.fill(mut to.moved, list.len(c.tys), NONE)
-    for p in 1u64 .. list.len(group.ranges) {
-        let size = ir.word_le::[u64](group.ranges[p].values, 32)
-        if size == 0 {
+    for u in 0u64 .. list.len(group.units) {
+        let Some(held) = view group.units[u] else {
             continue
         }
-        let end = signature_limit(group.ranges[p].values)
-        if list.len(group.ranges[p].values) > end {
+        let size = list.len(held.page.signatures)
+        if size == 0 || !list.is_empty(held.page.rows) {
             continue
         }
         let mut rows = no_header_rows()
         rows.log.first = [[], [], []]
         ir.fill(mut to.rows, types.FIRST_COMPOSITE, types.Fixed)
         for k in 0u64 .. size {
-            let i = ir.word_le::[u64](group.ranges[p].values, 40 + 40 * k)
+            let i = held.page.signatures[k].0
             if skip[i] {
                 list.push(mut rows.log.first[2], NONE)
                 continue
@@ -1700,8 +1605,11 @@ fn save_unit_signatures(
             to.moved[i] = NONE
         }
         if local {
-            group.ranges[p].loaded = None
-            ir.extend(mut group.ranges[p].values, pack_header_rows(rows, [0, 0, size], marks))
+            if let Some(mut unit) = replace(mut group.units[u], None) {
+                unit.page.rows = pack_header_rows(rows, [0, 0, size], marks)
+                unit.stored = None
+                group.units[u] = Some(take unit)
+            }
         }
     }
 }
@@ -1785,7 +1693,7 @@ fn begin_headers(m: source.syntax.Module, c: Ctx, mut s: Session, mut headers: H
         && (
             s.recording.mode == Proofs(NextCheck)
                 || alone
-                || !list.is_empty(s.recording.next.header_group.ranges)
+                || !list.is_empty(s.recording.next.header_group.units)
         ) {
         headers.log.on = true
         headers.log.bodies = true
@@ -1804,10 +1712,9 @@ fn end_headers(
     if !failed && headers.loans.record && list.len(c.borrow_contracts) >= c.generic.functions {
         seal_loans(
             mut headers.loans,
-            s.recording.previous.region,
-            s.recording.mode == Proofs(NextBuild),
             c,
-            mut s.recording.next,
+            s.recording.next,
+            mut s.recording.loan_pages,
             mut s.stats.sections,
         )
     }
@@ -1847,7 +1754,7 @@ fn end_headers(
                 ir.push(mut asking, h.row)
             }
         }
-        if !list.is_empty(s.recording.next.header_group.ranges)
+        if !list.is_empty(s.recording.next.header_group.units)
             && !refused
             && !log.spoiled
             && log.pass == 1
@@ -1870,11 +1777,18 @@ fn end_headers(
             )
         }
         if s.recording.mode == Resident && s.recording.handed.made {
-            save_header_group(s.header_outline, mut s.recording.next, s.recording.handed.rows)
-            s.header_outline = replace(mut s.recording.next, no_checkpoint())
-            s.header_fits = !list.is_empty(s.header_outline.header_group.ranges)
-            s.header_refused = ir.dup(s.recording.templates.refused)
-            s.header_asking = take asking
+            save_header_group(mut s.recording.next, s.recording.handed.rows)
+            let outline = replace(mut s.recording.next, no_checkpoint())
+            s.kept_headers = if option.is_some(outline.header_group.program) {
+                Some(KeptHeaders(
+                    outline: take outline,
+                    refused: ir.dup(s.recording.templates.refused),
+                    asking: take asking,
+                    fits: true,
+                ))
+            } else {
+                None
+            }
             s.recording.handed = no_handover()
         }
         compile_stats.leave(mut s.stats.sections, "headers_sealed")
