@@ -1972,3 +1972,168 @@ fn http_distinct_connections_reset_request_storage(
     }
     Ok(())
 }
+
+type MixedConnection: send {
+    clock: Clock,
+    calls: Sender[u64]
+}
+
+fn mixed_reply(
+    req: std.http.Request,
+    _scratch: Region,
+    state: MixedConnection,
+) -> Result[std.http.Response, std.http.HandlerError] {
+    let id = option.unwrap(parse_u64_ascii(std.http.query(req)))
+    result.unwrap(channel.try_send(state.calls, id))
+    let mut body = std.http.copy_bytes(std.http.query(req))
+    if id == 94 {
+        list.fill(mut body, 6144, b'x')
+    }
+    std.http.response(200, take body, false)
+}
+
+fn mixed_waiting(
+    req: std.http.Request,
+    scratch: Region,
+    mut _body: std.http.Responder,
+    state: MixedConnection,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let response = mixed_reply(req, scratch, state)?
+    if std.http.query(req) == b"91" {
+        host.sleep_until(state.clock, after_ms(host.mono_ns(state.clock), 12))
+    } else if std.http.query(req) == b"92" {
+        host.sleep_until(state.clock, after_ms(std.http.handler_deadline(req), 100))
+        fail("handler escaped cancellation")
+    }
+    Ok(Reply(take response))
+}
+
+fn serve_mixed(take listener: Listener, c: Clock, tasks: Tasks, take calls: Sender[u64]) waits {
+    let mut cfg = test_config()
+    cfg.http_max = 6
+    cfg.sockets_max = 6
+    cfg.conns_max = 6
+    cfg.ip_sockets_max = 6
+    cfg.handler_bytes = 32768
+    cfg.handler_ms = 25
+    cfg.idle_ms = 500
+    let mut routes: std.router.Builder[MixedConnection] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/d", std.router.direct(mixed_reply, 65536)))
+    result.unwrap(std.router.add(mut routes, "GET", "/w", std.router.raw(mixed_waiting)))
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    result
+        .unwrap(std.http.serve_with_factory(
+        take listeners,
+        c,
+        tasks,
+        discard_diagnostics(),
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        1024,
+        fn() -> MixedConnection {
+            MixedConnection(clock: c, calls: channel.sender(calls))
+        },
+        None,
+    ))
+}
+
+fn mixed_clients(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    for depth in [17u64, 64u64] {
+        let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
+        let (record, calls): (Sender[u64], Receiver[u64]) = channel.new(128)
+        let server = task.spawn(
+            tasks,
+            bytes 1048576,
+            take listener,
+            c,
+            tasks,
+            take record,
+            serve_mixed,
+        )
+        let start = host.mono_ns(c)
+        let early = after_ms(start, 5)
+        let end = after_ms(start, 40)
+        let mut readers: List[ReadHalf] = list.new()
+        let mut writers: List[WriteHalf] = list.new()
+        let mut buffers: List[Bytes] = list.new()
+        for i in 0u64 .. 4 {
+            let (r, w) = net.split(result.unwrap(host.connect(n, addr, At(c, early))))
+            list.push(mut readers, take r)
+            list.push(mut writers, take w)
+            list.push(mut buffers, list.with_capacity(16384))
+            let id = 95 + i
+            let wire = string.as_bytes("GET /w?\(id) HTTP/1.1\r\nHost: a\r\n\r\n")
+            assert(client_send(mut writers[i], wire, At(c, early)))
+            let (status, body) = read_response_body(mut readers[i], mut buffers[i], c, early)
+            assert(status == 200 && body == string.as_bytes("\(id)"))
+            assert(result.unwrap(channel.receive(calls)) == id)
+        }
+        assert(client_send(mut writers[0], b"GET /d?94 HTTP/1.1\r\nHost: a\r\n\r\n", At(c, early)))
+        assert(result.unwrap(channel.receive(calls)) == 94)
+        assert(client_send(mut writers[1], b"GET /w?90 HTTP/1.1\r\nHo", At(c, early)))
+        let mut flood = string.new()
+        for i in 1u64 .. depth + 1 {
+            string.push(mut flood, "GET /d?\(i) HTTP/1.1\r\nHost: a\r\n\r\n")
+        }
+        assert(client_send(mut writers[3], string.as_bytes(flood), At(c, early)))
+        assert(result.unwrap(channel.receive(calls)) == 1)
+        let ahead = channel.depth(calls)
+        if depth == 64 {
+            assert(ahead < 31)
+        }
+        assert(client_send(
+            mut writers[1],
+            b"st: a\r\n\r\nGET /w?91 HTTP/1.1\r\nHost: a\r\n\r\n",
+            At(c, early),
+        ))
+        assert(client_send(mut writers[2], b"GET /w?92 HTTP/1.1\r\nHost: a\r\n\r\n", At(c, early)))
+        let half = option.unwrap(list.pop(mut writers))
+        drop(take half)
+        let (fast, first) = read_response_body(mut readers[1], mut buffers[1], c, early)
+        assert(fast == 200 && first == b"90" && host.mono_ns(c) == start)
+        let (large, data) = read_response_body(mut readers[0], mut buffers[0], c, early)
+        assert(large == 200 && list.len(data) == 6146 && list.slice(data, 0, 2) == b"94")
+        for i in 2u64 .. list.len(data) {
+            assert(data[i] == b'x')
+        }
+        for i in 1u64 .. depth + 1 {
+            let (status, body) = read_response_body(mut readers[3], mut buffers[3], c, early)
+            assert(status == 200 && body == string.as_bytes("\(i)"))
+        }
+        assert(
+            list.is_empty(buffers[3]) && client_end(mut readers[3], mut buffers[3], At(c, early)),
+        )
+        assert(list.is_empty(buffers[3]))
+        let (slow, next) = read_response_body(mut readers[1], mut buffers[1], c, end)
+        assert(slow == 200 && next == b"91" && host.mono_ns(c) == after_ms(start, 12))
+        let (expired, empty) = read_response_body(mut readers[2], mut buffers[2], c, end)
+        assert(expired == 503 && list.is_empty(empty) && host.mono_ns(c) == after_ms(start, 25))
+        let mut expected = 2u64
+        let mut sparse = 90u64
+        let mut cancelled = false
+        while let Ok(id) = channel.try_receive(calls) {
+            if id == 92 {
+                assert(!cancelled)
+                cancelled = true
+            } else if id >= 90 {
+                assert(id == sparse && id <= 91)
+                if id == 90 {
+                    assert(expected <= 2 + ahead + 32)
+                }
+                sparse += 1
+            } else {
+                assert(id == expected)
+                expected += 1
+            }
+        }
+        assert(expected == depth + 1 && sparse == 92 && cancelled)
+        let _ = std.task.cancel_join(take server)
+    }
+    true
+}
+
+@test
+fn http_mixed_connection_progress(tasks: Tasks) waits {
+    network.simulated_whole(tasks, mixed_clients)
+}

@@ -662,22 +662,7 @@ cold fn client_ended(mut b: WireBody, head_end: u64, cfg: Config) -> bool waits 
     ended
 }
 
-// The time a client's reset has to answer a reply that it can no longer receive.
-const RESET_WAIT_NS: u64 = 20000000
-
-// A client that ended its side can still be reading. Only one that has left resets the
-// connection when a reply reaches it, and then the socket has no peer.
-fn client_lost(take r: ReadHalf, take w: WriteHalf, c: Clock) -> (ReadHalf, WriteHalf, bool) waits {
-    host.sleep_until(c, host.mono_ns(c) + RESET_WAIT_NS)
-    match net.join(take r, take w) {
-        Ok(take socket) => {
-            let lost = result.is_err(net.peer_addr(socket))
-            let (take reader, take writer) = net.split(take socket)
-            (take reader, take writer, lost)
-        },
-        Error(Unjoined(take reader, take writer)) => (take reader, take writer, false),
-    }
-}
+const HEADS_PER_TURN: u64 = 16
 
 fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C: send](
     take opening: Box[ConnectionStart[S, P]],
@@ -722,6 +707,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     let mut load = http_desk.new_turn(accepted)
     let mut refusing = false
     let mut ended_early = false
+    let mut probe_read = false
     let mut completion = take own_completion
     completion.armed = true
     let until = clock.deadline_after_ms(accepted, cfg.first_head_ms)
@@ -737,7 +723,6 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             claim_rx: None,
             segments: None,
             matched: None,
-            start: None,
             input: None,
             scratch: list.new(),
         ),
@@ -752,7 +737,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     let mut idle_set = offered_set
     let mut current_source = charged
     let mut start = accepted
-    let mut batch: u64 = 0
+    let mut heads: u64 = 0
     let mut date = http_writer.copy_date(latest.read(shared_date))
     let mut date_until = http_writer.date_until(date)
     let notice = match view exchange_target {
@@ -792,6 +777,15 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         pool.idle = Some(take idle)
     }
     loop {
+        if heads == HEADS_PER_TURN {
+            task.check_cancel()
+            if !send_held(mut b) {
+                ended_early = ended_early || http_desk.sampled(load)
+                break
+            }
+            let_others_run(tasks)
+            heads = 0
+        }
         let fresh = b.input_at == list.len(b.input)
         // Only the parsed field prefix is visible to request consumers.
         // A fresh cursor supplies the other request offsets before Ready.
@@ -834,6 +828,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 break
             },
             Resting(end) => {
+                heads = 0
                 let Some(set) = idle_set else {
                     break
                 }
@@ -868,13 +863,17 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             },
             Ready(at) => at,
         }
+        heads += 1
         if let Some(d) = desk {
             if fresh {
                 refusing = !http_desk.admits(d, mut load, completed)
                 ended_early = false
             }
-            if http_desk.looked_at(load) && !ended_early {
+            if !ended_early
+                && http_desk.take_probe(mut load, probe_read || option.is_none(waiting)) {
+                let before = list.len(b.input)
                 ended_early = client_ended(mut b, hb.head.end, cfg)
+                probe_read = list.len(b.input) > before
             }
             if refusing {
                 let mut refused_at = completed
@@ -1051,6 +1050,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             mut completion.trace,
             mut pool,
             mut worker,
+            mut heads,
             warm_worker,
             just_woke,
             turn,
@@ -1104,6 +1104,9 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             RepliedAndClose(cause) => cause,
             CloseConnection(cause) => cause,
             BudgetRefused(_) => PeerLost,
+        }
+        if let CloseConnection(PeerLost) = step {
+            ended_early = ended_early || http_desk.sampled(load)
         }
         if let Some(finished_request) = request_done {
             if let Some(active) = state {
@@ -1285,13 +1288,10 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         }
         just_woke = false
         first = false
-        batch += 1
-        if batch == 16 {
-            task.check_cancel()
-            batch = 0
-        }
     }
-    let _ = send_held(mut b)
+    if !send_held(mut b) && http_desk.sampled(load) {
+        ended_early = true
+    }
     close_wire(
         take b,
         desk,
@@ -1524,7 +1524,6 @@ fn save_pool[S: send](mut cached: Option[ConnPool[S]], take kept: ConnPool[S], w
     if warm {
         let mut pool = take kept
         pool.claim_rx = None
-        pool.start = None
         if option.is_some(pool.matched) {
             pool.matched = None
             if let Some(take kept_segments) = replace(mut pool.segments, None) {
@@ -1919,6 +1918,23 @@ const ROOM_RETRY_MS: u64 = 5
 fn let_others_run(tasks: Tasks) waits {
     if let Ok(take child) = task.try_spawn(tasks, bytes 64, fn() {}) {
         let _ = task.join(take child)
+    }
+}
+
+// The time a client's reset has to answer a reply that it can no longer receive.
+const RESET_WAIT_NS: u64 = 20000000
+
+// A client that ended its side can still be reading. Only one that has left resets the
+// connection when a reply reaches it, and then the socket has no peer.
+fn client_lost(take r: ReadHalf, take w: WriteHalf, c: Clock) -> (ReadHalf, WriteHalf, bool) waits {
+    host.sleep_until(c, host.mono_ns(c) + RESET_WAIT_NS)
+    match net.join(take r, take w) {
+        Ok(take socket) => {
+            let lost = result.is_err(net.peer_addr(socket))
+            let (take reader, take writer) = net.split(take socket)
+            (take reader, take writer, lost)
+        },
+        Error(Unjoined(take reader, take writer)) => (take reader, take writer, false),
     }
 }
 

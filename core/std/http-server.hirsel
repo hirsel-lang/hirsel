@@ -452,7 +452,7 @@ fn send_held(mut b: WireBody) -> bool waits {
 // Also says whether any byte was sent.
 fn send_held_until(mut b: WireBody, mut at: u64, until: u64) -> (bool, bool) waits {
     let mut started = false
-    let sent = write_succeeded(http_writer.write_with_progress(
+    let sent = write_succeeded(http_writer.write_fixed_at(
         mut b.writer,
         b.scratch,
         b"",
@@ -462,7 +462,6 @@ fn send_held_until(mut b: WireBody, mut at: u64, until: u64) -> (bool, bool) wai
         b.stop,
         None,
         mut started,
-        None,
     ))
     b.held = 0
     list.clear(mut b.scratch)
@@ -625,10 +624,12 @@ fn lay_reply(
     let need = head + list.len(body)
     let until = clock.deadline_after_ms(at, cfg.write_ms)
     if need > HELD_BYTES - b.held {
-        if !send_held(mut b) {
+        at = host.mono_ns(b.clock)
+        let flush_end = clock.deadline_after_ms(at, b.write_ms)
+        let (sent, _) = send_held_until(mut b, mut at, flush_end)
+        if !sent {
             return Some(FinalReply(false))
         }
-        at = host.mono_ns(b.clock)
     }
     if b.held == 0 {
         open_held(
@@ -707,6 +708,7 @@ fn send_response(
     cfg: Config,
     mut cache: http_writer.DateCache,
     pipe: Option[WriterPipe],
+    mut at: u64,
 ) -> OutputResult waits {
     let has_payload = !suppress && http_writer.has_body(r.status)
     if !send_held(mut b) {
@@ -737,7 +739,8 @@ fn send_response(
         }
         return ClosingReply(sent)
     }
-    let until = clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms)
+    at = host.mono_ns(b.clock)
+    let until = clock.deadline_after_ms(at, cfg.write_ms)
     if stream_watch.revoked(checks.auth_guard, b.clock)
         || stream.auth_lapsed(b.clock, checks.auth_end) {
         b.committed = true
@@ -782,7 +785,9 @@ fn send_response(
         }
     }
     if let RelayBody(..) = r.body {
-        return send_relayed(mut b, mut out, mut r, checks, version, suppress, cfg, write_end)
+        let sent = send_relayed(mut b, mut out, mut r, checks, version, suppress, cfg, write_end)
+        at = host.mono_ns(b.clock)
+        return sent
     }
     let length = response_length(r)
     let chunked = version == 1 && length == None
@@ -795,12 +800,19 @@ fn send_response(
         }
         return FinalReply(true)
     }
+    if option.is_some(b.exchange)
+        || option.is_some(checks.auth_guard)
+        || option.is_some(checks.auth_end)
+        || option.is_some(checks.release) {
+        at = host.mono_ns(b.clock)
+    }
     let sent = if !has_payload {
-        write_succeeded(http_writer.write_guarded_progress(
+        write_succeeded(http_writer.write_fixed_at(
             mut b.writer,
             out,
             string.as_bytes(""),
             b.clock,
+            mut at,
             write_end,
             b.stop,
             checks.auth_guard,
@@ -810,11 +822,12 @@ fn send_response(
         match r.body {
             OwnedBody(
                 data,
-            ) => write_succeeded(http_writer.write_guarded_progress(
+            ) => write_succeeded(http_writer.write_fixed_at(
                 mut b.writer,
                 out,
                 bytebuf.as_bytes(data),
                 b.clock,
+                mut at,
                 write_end,
                 b.stop,
                 checks.auth_guard,
@@ -822,11 +835,12 @@ fn send_response(
             )),
             SharedBody(
                 data,
-            ) => write_succeeded(http_writer.write_guarded_progress(
+            ) => write_succeeded(http_writer.write_fixed_at(
                 mut b.writer,
                 out,
                 http_writer.shared_bytes(data),
                 b.clock,
+                mut at,
                 write_end,
                 b.stop,
                 checks.auth_guard,
@@ -882,6 +896,14 @@ fn send_response(
                 mut b.committed,
             ),
             RelayBody(..) | TrailerBody(..) => false,
+        }
+    }
+    if has_payload {
+        match r.body {
+            OwnedBody(_) | SharedBody(_) => {},
+            _ => {
+                at = host.mono_ns(b.clock)
+            },
         }
     }
     if b.committed {
@@ -1157,8 +1179,7 @@ type JobRequest[S: send]: send {
     index: u64,
     peer: TransportPeer,
     attributed_ip: Option[Ip],
-    deadline: u64,
-    started: Option[Sender[()]]
+    deadline: u64
 }
 
 type Job[S: send]: send {
@@ -1188,11 +1209,6 @@ type IdleJob[S: send]: send {
     answers: Sender[Pull]
 }
 
-type HandlerStart: send {
-    tell: Sender[()],
-    told: Receiver[()]
-}
-
 // A request's head stays in one block for the whole connection.
 type HeadBox: send {
     head: http1.Head
@@ -1207,8 +1223,6 @@ type ConnPool[S: send]: send {
     segments: Option[List[String]],
     // The last fixed registration whose exact method and path matched on this connection.
     matched: Option[MatchedRoute],
-    // Made when the connection first holds a reply.
-    start: Option[HandlerStart],
     input: Option[Arc[Bytes]],
     scratch: Bytes,
 }
@@ -1230,7 +1244,8 @@ type HandlerWork[S: send, E: send]: send {
     head: Box[HeadBox],
     job: Box[Job[S]],
     state: E,
-    allowance: u64
+    allowance: u64,
+    holding: bool
 }
 
 type HandlerWorker[S: send, E: send] {
@@ -1251,9 +1266,21 @@ fn handle_in_child[S: send, E: send](
 ) -> Option[ChildDone[S, E]] waits {
     let mut work = take first
     loop {
-        let HandlerWork(head: take head, job: take job, state: take state, allowance) = take work
+        let HandlerWork(
+            head: take head,
+            job: take job,
+            state: take state,
+            allowance,
+            holding,
+        ) = take work
         let mut held = take job
         let answer = if option.is_some(queue) {
+            if holding {
+                if let Some(ends) = view held.ends {
+                    // try_send-drop-ok: a queued wake already gives the connection its turn
+                    let _ = channel.try_send(ends.requests, HandlerDone)
+                }
+            }
             result.unwrap(
                 bound bytes allowance {
                     invoke(mut held, head, state)
@@ -1264,10 +1291,14 @@ fn handle_in_child[S: send, E: send](
         }
         let done = ChildDone(head: take head, job: take held, state: take state, answer)
         let Some(q) = view queue else {
+            if let Some(ends) = view done.job.ends {
+                let _ = channel.send(ends.requests, HandlerDone)
+            }
             return Some(take done)
         }
-        if option.is_none(done.job.ends) {
-            return Some(take done)
+        let wake = match view done.job.ends {
+            Some(ends) => channel.sender(ends.requests),
+            None => return Some(take done),
         }
         if let Error(short) = task.give_back(bytes 18446744073709551615) {
             result.unwrap(task.give_back(bytes short.available))
@@ -1275,6 +1306,10 @@ fn handle_in_child[S: send, E: send](
         if let Error(_) = channel.send(q.results, take done) {
             return None
         }
+        // try_send-drop-ok: publication precedes the wake. If the first turn's wake
+        // is still queued it covers both, including a result that raced the receiver.
+        let _ = channel.try_send(wake, HandlerDone)
+        drop(take wake)
         work = match channel.receive(q.jobs) {
             Ok(take next) => take next,
             Error(_) => return None,
@@ -1443,10 +1478,6 @@ fn run_handler[S: send](
     let Some(request) = view job.request else {
         fail("missing handler request")
     }
-    if let Some(connection) = request.started {
-        // try_send-drop-ok: a signal still in the slot says the same
-        let _ = channel.try_send(connection, ())
-    }
     let meta = request.meta
     let frame = request.frame
     let clock = job.clock
@@ -1537,15 +1568,10 @@ fn run_handler[S: send](
             job.reply = None
         },
     }
-    if !used {
-        if let Some(ends) = view job.ends {
-            if let Ok(()) = channel.send(ends.requests, HandlerDone) {
-                return answer
-            }
-        }
+    if used {
+        // The drop of the only request sender wakes the connection.
+        job.ends = None
     }
-    // The drop of the only request sender wakes the connection.
-    job.ends = None
     answer
 }
 
@@ -1883,6 +1909,7 @@ fn handle[S: send, E: send, P: shareable + send](
     mut trace: Option[RequestTrace],
     mut pool: ConnPool[S],
     mut worker: Option[HandlerWorker[S, E]],
+    mut heads: u64,
     keep_worker: bool,
     resumed: bool,
     turn: u64,
@@ -2258,17 +2285,12 @@ fn handle[S: send, E: send, P: shareable + send](
             IdleJob(job: take job, commands: take c, answers: take a)
         },
     }
-    let start_signal: Option[Sender[()]] = if b.held == 0 {
-        None
-    } else {
-        if option.is_none(pool.start) {
-            let (tell, told): (Sender[()], Receiver[()]) = channel.new(1)
-            pool.start = Some(HandlerStart(tell: take tell, told: take told))
-        }
-        match view pool.start {
-            Some(start) => Some(channel.sender(start.tell)),
-            None => None,
-        }
+    if option.is_some(entry.route.steps) {
+        worker = None
+    }
+    if option.is_none(worker) {
+        // A final wake can race the previous worker's published result.
+        let _ = channel.try_receive(commands)
     }
     let mut job = take block
     job
@@ -2284,7 +2306,6 @@ fn handle[S: send, E: send, P: shareable + send](
         peer,
         attributed_ip,
         deadline: b.handler_deadline,
-        started: take start_signal,
     ))
     let worker_head = option.unwrap(replace(mut pool.head, None))
     let worker_state = option.unwrap(replace(mut state, None))
@@ -2293,10 +2314,10 @@ fn handle[S: send, E: send, P: shareable + send](
         job: take job,
         state: take worker_state,
         allowance: bytes_left,
+        holding: b.held != 0,
     )
     let mut reuse: Option[(Sender[HandlerWork[S, E]], Receiver[ChildDone[S, E]])] = None
     let started = if let Some(n) = entry.route.steps {
-        worker = None
         match (
             bound steps n {
                 task.try_spawn(tasks, bytes bytes_left, take work, invoke, None, handle_in_child)
@@ -2330,41 +2351,40 @@ fn handle[S: send, E: send, P: shareable + send](
             return (reject(mut b, 500), take b)
         },
     }
-    // There is only one request sender. Its mechanical drop also wakes this loop on failure.
+    // Completing a request in the child already costs the connection a turn.
+    heads = 0
     let mut rendered: Option[Step] = None
     let mut permit: Option[ReadPermit] = None
     let mut timed_out = false
     let mut timed_out_by_handler = false
     let mut timed_out_at = 0u64
-    let mut handler_done = false
+    let mut completed: Option[ChildDone[S, E]] = None
+    if option.is_none(reuse) && !send_held(mut b) {
+        task.cancel(mut child)
+        let _ = task.join(take child)
+        return (CloseConnection(PeerLost), take b)
+    }
     loop {
         let next = if option.is_some(rendered) {
             channel.receive_until(commands, Never)
-        } else if b.held != 0 {
-            // The handler's task wakes this one as it starts, so this one runs again when the
-            // handler waits, ends or has used up its turn. Unless it has ended by then, the
-            // held replies go out.
-            if let Some(start) = view pool.start {
-                let end = clamp_deadline(b.stop, b.handler_deadline)
-                let _ = channel.receive_until(start.told, At(b.clock, end))
-            }
-            let early = channel.try_receive(commands)
-            let finished = match early {
-                Ok(HandlerDone) => true,
-                _ => false,
-            }
-            if !finished && !send_held(mut b) {
-                b.output_failed = true
-                task.cancel(mut child)
-                break
-            }
-            if let Error(Empty) = early {
-                continue
-            }
-            take early
         } else {
             let end = clamp_deadline(b.stop, b.handler_deadline)
             channel.receive_until(commands, At(b.clock, end))
+        }
+        if let Ok(HandlerDone) = next {
+            if let Some((_, rx)) = view reuse {
+                if let Ok(take done) = channel.try_receive(rx) {
+                    completed = Some(take done)
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if b.held != 0 && !send_held(mut b) {
+            b.output_failed = true
+            task.cancel(mut child)
+            break
         }
         let command = match take next {
             Ok(take command) => take command,
@@ -2379,10 +2399,7 @@ fn handle[S: send, E: send, P: shareable + send](
             Error(_) => break,
         }
         match take command {
-            HandlerDone => {
-                handler_done = true
-                break
-            },
+            HandlerDone => continue,
             LendBody(take boxed, consumed) => {
                 let BodyLoan(
                     source: take loan,
@@ -2482,21 +2499,9 @@ fn handle[S: send, E: send, P: shareable + send](
         }
     }
     let joined = if let Some((take tx, take rx)) = take reuse {
-        if handler_done {
-            match channel.receive(rx) {
-                Ok(take done) => {
-                    worker = Some(HandlerWorker(
-                        child: take child,
-                        submit: take tx,
-                        completed: take rx,
-                    ))
-                    Ok(take done)
-                },
-                Error(_) => match task.join(take child) {
-                    Error(take e) => Error(take e),
-                    Ok(_) => fail("missing handler result"),
-                },
-            }
+        if let Some(take done) = take completed {
+            worker = Some(HandlerWorker(child: take child, submit: take tx, completed: take rx))
+            Ok(take done)
         } else {
             drop(take tx)
             match task.join(take child) {
@@ -2679,15 +2684,19 @@ fn handle[S: send, E: send, P: shareable + send](
         Error(e) => Error(e),
     }
     let decision = settle(mut b, take prepared, cfg, entry, mut note)
-    if handler_done && option.is_some(job.ends) {
+    if option.is_some(job.ends) {
         if (
             match decision {
                 Keep(..) | RepliedAndClose(Completed) => true,
                 _ => false,
             }
         ) {
-            let request = option.unwrap(replace(mut job.request, None))
-            let JobRequest(normalized: take segments, ..) = take request
+            let segments = if let Some(mut request) = job.request {
+                replace(mut request.normalized, list.new())
+            } else {
+                fail("missing handler request")
+            }
+            job.request = None
             if keep_match {
                 pool.matched = Some(MatchedWaiting(index))
                 pool.segments = Some(take segments)
@@ -2784,20 +2793,17 @@ fn handle_reply[S: send, E: send](
     let mut at = returned
     let sent = match lay_reply(mut b, reply, version, has_payload, close, mut at, cfg, mut cache) {
         Some(done) => done,
-        None => {
-            let done = send_response(
-                mut b,
-                mut reply,
-                version,
-                suppress,
-                close,
-                cfg,
-                mut cache,
-                pipe,
-            )
-            at = host.mono_ns(b.clock)
-            done
-        },
+        None => send_response(
+            mut b,
+            mut reply,
+            version,
+            suppress,
+            close,
+            cfg,
+            mut cache,
+            pipe,
+            mut at,
+        ),
     }
     if let Some(take permit) = take_read_permit(mut reply) {
         let mut held = take permit
