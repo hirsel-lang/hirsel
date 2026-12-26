@@ -288,7 +288,7 @@ Store binds this `u64` at open. All writers. The planner assigns the largest fun
 
 ## `store.journal_limit`
 
-Store binds this `u64` at open. Directory and Bucket. Defaults to checkpoint_bytes plus the effective frame limit. Both the sum and the uncovered bytes plus outstanding terminal frame credits must fit. Measured in bytes of accepted journal frames.
+Store binds this `u64` at open. Directory and Bucket. The minimum is checkpoint_bytes plus the effective frame limit. The default adds the smaller of checkpoint_bytes and the default checkpoint threshold, up to the u64 maximum. Uncovered bytes plus outstanding terminal frame credits must fit. Measured in bytes of accepted journal frames.
 
 <a id="store-checkpoint-bytes"></a>
 

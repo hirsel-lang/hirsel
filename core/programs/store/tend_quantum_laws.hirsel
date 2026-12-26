@@ -1087,6 +1087,104 @@ fn disk_test_tend_cut_commits_preserve_directory_allocation(
 }
 
 @test
+fn default_journal_bounds_with_custom_checkpoint_and_frame() {
+    let share = 128 * history.MIB
+    let limits = small_place_limits()
+    let maximum = 18446744073709551615u64
+    for (
+        threshold,
+        extra,
+    ) in [
+        (65536u64, 65536u64),
+        (8 * history.MIB, 2 * history.MIB),
+        (maximum - limits.frame - 1, 1u64),
+    ] {
+        let mut settings = default_settings()
+        settings.limits = Some(limits)
+        settings.checkpoint_bytes = Some(threshold)
+        let floor = threshold + limits.frame
+        let sizes = result.unwrap(writer_sizes(writer_opening(Directory, share, settings)))
+        if sizes.journal_limit != floor + extra {
+            fail("TEND-6: incorrect default journal for checkpoint threshold \(threshold)")
+        }
+        settings.journal_limit = Some(floor + 1)
+        let exact = result.unwrap(writer_sizes(writer_opening(Directory, share, settings)))
+        if exact.journal_limit != floor + 1 {
+            fail("TEND-6: caller's journal cap changed")
+        }
+    }
+}
+
+@test
+fn disk_test_default_journal_paces_cut_and_recovers_tail(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let share = 128 * history.MIB
+    let interval = 262144u64
+    let keys = 128u64
+    for tight in [false, true] {
+        let dir = disk_test_directory(d)
+        let mut settings = default_settings()
+        settings.pack_bytes = Some(interval)
+        if tight {
+            settings.journal_limit = Some(interval + FRAME_LIMIT)
+        }
+        let mut db = open(tasks, dir, c, r, writer_opening(Directory, share, settings))?
+        let high = if tight {
+            interval
+        } else {
+            2 * interval
+        }
+        if disk_state(db).options.checkpoint_bytes != interval
+            || journal_high_water(db) != high
+            || disk_state(db).options.journal_limit != high + db.limits.frame {
+            fail("TEND-6: incorrect journal reserve for tight=\(tight)")
+        }
+        let rows = win2_bind_table(mut db)?
+        let mut oracle: Map[u64, Bytes] = map.new()
+        let generation = db.accounting.checkpointed
+        let mut overlapped = false
+        let mut step = 0u64
+        while db.accounting.checkpointed == generation limit 1024 {
+            if let Some(CutFlight(work: WorkBgEmit(..), ..)) = view db.tend.flight {
+                overlapped = true
+            }
+            let ticket = win2_apply_step(mut db, rows, mut oracle, step, keys)?
+            durable(mut db, ticket)?
+            step += 1
+            let now = accounts(db)
+            if now.journal > high || (!tight && now.backpressure_quanta != 0) {
+                fail("TEND-6: journal exceeded high water or forced a cut within headroom")
+            }
+            if tight && option.is_some(db.tend.flight) {
+                fail("TEND-6: a cut escaped backpressure at the explicit journal floor")
+            }
+        }
+        let installed = accounts(db)
+        if tight {
+            if installed.backpressure_quanta == 0 || installed.journal != 0 {
+                fail("TEND-6: the explicit journal floor did not force the crossing write")
+            }
+        } else if !overlapped || installed.journal == 0 {
+            fail("TEND-6: no acknowledged suffix across background emission")
+        }
+        let ticket = win2_apply_step(mut db, rows, mut oracle, step, keys)?
+        durable(mut db, ticket)?
+        win2_verify_oracle(db, rows, oracle, keys, "after install")?
+        close_without_cut(take db)?
+        settings.create = Some(false)
+        let mut reopened = open(tasks, dir, c, r, writer_opening(Directory, share, settings))?
+        let recovered = table(mut reopened, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+        win2_verify_oracle(reopened, recovered, oracle, keys, "checkpoint plus journal suffix")?
+        close(take reopened)?
+    }
+    Ok(())
+}
+
+@test
 fn disk_test_relief_quanta_paces_and_gates_only_at_pin(
     d: Dir,
     c: Clock,
