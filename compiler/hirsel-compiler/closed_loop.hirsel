@@ -6,6 +6,151 @@ type Yield: plain {
     join: Join,
 }
 
+type LoopTarget: plain {
+    label: u32,
+    body: u32,
+    frame: Option[Iteration],
+    yield_at: u64,
+}
+
+fn loop_expression(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    body: source.syntax.ExprId,
+    label: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let target = LoopTarget(
+        label: label,
+        body: body.index,
+        frame: None,
+        yield_at: list.len(w.yields),
+    )
+    ir.push(mut w.loops, target)
+    let lowered = match source.syntax.expr(m, x) {
+        Loop(limit: lim, ..) if empty_type(c.types[int.widen(x.index)]) => {
+            bounded_loop(m, c, ids, mut w, body, lim)
+        },
+        Loop(limit: lim, ..) => value_loop(m, c, ids, mut w, x, body, lim, output),
+        While(condition: condition, limit: lim, ..) => {
+            bounded_while(m, c, ids, mut w, condition, body, lim)
+        },
+        For(pattern: p, iter: r, token: token, ..) => {
+            for_iteration(m, c, ids, mut w, p, body, r, token)
+        },
+        _ => Error(Expression(x.index)),
+    }
+    let _ = ir.pop(mut w.loops)
+    lowered
+}
+
+fn for_iteration(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    body: source.syntax.ExprId,
+    r: source.syntax.ExprId,
+    token: u32,
+) -> Result[u32, Issue] {
+    let Interval(low: lo, high: hi, inclusive: inclusive, ..) = source.syntax.expr(m, r) else {
+        return interval(m, c, ids, mut w, p, r, body, token)
+    }
+    let t = c.types[int.widen(lo.index)]
+    if t != c.types[int.widen(hi.index)] || !types.is_integer(t) {
+        return Error(Expression(r.index))
+    }
+    let from = expression(m, c, ids, mut w, lo)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let to = expression(m, c, ids, mut w, hi)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let mut at = scalar_join(None, register(mut w, t)?)
+    leg(mut w, mut at, from)?
+    let index = resume(mut w, at)
+    let enter = block(mut w)
+    let next = block(mut w)
+    let done = block(mut w)
+    let cmp = if inclusive {
+        source.syntax.LE
+    } else {
+        source.syntax.LT
+    }
+    let more = binary(mut w, cmp, t, index, to)?
+    split(mut w, more, enter, done)
+    start(mut w, enter, 0)
+    let mark = list.len(w.owned_text)
+    bind_parts(m, c, ids, mut w, p, index, r.index)?
+    iterated_body(m, c, ids, mut w, body, next, done, mark)?
+    start(mut w, next, 0)
+    metered_step(mut w)
+    if inclusive {
+        let last = binary(mut w, source.syntax.EQ, t, index, to)?
+        let inc = block(mut w)
+        split(mut w, last, done, inc)
+        start(mut w, inc, 0)
+    }
+    let one = literal(mut w, t, 1)?
+    let after = if t == types.U64 {
+        let (n, _) = arithmetic(mut w, 0, index, one, false)?
+        n
+    } else {
+        binary(mut w, source.syntax.ADD, t, index, one)?
+    }
+    leg(mut w, mut at, after)?
+    start(mut w, done, 0)
+    Ok(check.NONE)
+}
+
+fn loop_jump(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    label: u32,
+    again: bool,
+    value: Option[source.syntax.ExprId],
+) -> Result[u32, Issue] {
+    let mut i = list.len(w.loops)
+    while i != 0 {
+        i -= 1
+        let target = w.loops[i]
+        let Some(frame) = target.frame else {
+            continue
+        }
+        if label != source.syntax.NO_TOKEN
+            && (
+                target.label == source.syntax.NO_TOKEN || !check.same_name(m, label, target.label)
+            ) {
+            continue
+        }
+        if let Some(v) = value {
+            if !empty_type(c.types[int.widen(v.index)]) {
+                return break_value(m, c, ids, mut w, x, v, frame, target.yield_at)
+            }
+            let _ = expression(m, c, ids, mut w, v)?
+            if w.terminated {
+                return Ok(check.NONE)
+            }
+        }
+        let current = w.iteration
+        w.iteration = w.loops[i].frame
+        let result = leave_iteration(c, mut w, x, again)
+        w.loops[i].frame = w.iteration
+        w.iteration = current
+        return result
+    }
+    Error(Expression(x.index))
+}
+
 // The word an operand or condition reads, through its holder if it has one.
 fn word_of(
     m: source.syntax.Module,
@@ -174,8 +319,6 @@ fn bounded_while(
         return Ok(check.NONE)
     }
     let head = block(mut w)
-    let yes = block(mut w)
-    let no = block(mut w)
     jump(mut w, head)
     start(mut w, head, 0)
     let mark = list.len(w.owned_text)
@@ -183,6 +326,11 @@ fn bounded_while(
     let pred = word_of(m, c, ids, mut w, condition)?
     end_condition(mut w, mark)
     end_since(c, mut w, from, pred, check.NONE)
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let yes = block(mut w)
+    let no = block(mut w)
     split(mut w, pred, yes, no)
     start(mut w, yes, 0)
     repeat_body(m, c, ids, mut w, body, head, no, counter, bound)
@@ -220,21 +368,30 @@ fn break_value(
     mut w: Writer,
     x: source.syntax.ExprId,
     v: source.syntax.ExprId,
+    frame: Iteration,
+    yield_at: u64,
 ) -> Result[u32, Issue] {
-    let Some(frame) = w.iteration else {
+    if yield_at >= list.len(w.yields) {
         return Error(Expression(x.index))
     }
-    if empty_type(c.types[int.widen(v.index)]) {
-        let _ = expression(m, c, ids, mut w, v)?
+    let target = w.yields[yield_at]
+    if !w.normal {
+        if ids.hook && !hook_gives(m, c, ids, v) {
+            return Error(Expression(v.index))
+        }
+        let t = c.types[int.widen(target.site)]
+        let value = callable_as(m, c, ids, mut w, v, t, check.NONE)?
         if w.terminated {
             return Ok(check.NONE)
         }
-        return leave_iteration(c, mut w, x, false)
+        let kept = kept_copy(c, ids, mut w, t, value)
+        exit_scopes(mut w, frame.mark, frame.scope_mark, None)
+        end_since(c, mut w, frame.floor, kept, check.NONE)
+        let mut j = w.yields[yield_at].join
+        leg(mut w, mut j, kept)?
+        w.yields[yield_at].join = j
+        return Ok(check.NONE)
     }
-    let Some(target) = ir.pop(mut w.yields) else {
-        return Error(Expression(x.index))
-    }
-    ir.push(mut w.yields, target)
     let dest = leg_output(target.join)
     let mark = list.len(w.owned_text)
     let t = c.types[int.widen(target.site)]
@@ -242,8 +399,7 @@ fn break_value(
     let reads = value_reads(m, c, ids, w, v)
     // What a function gives back as a view reads nothing that ends in it.
     let passes = ir.map_contains(ids.given_views, v.index)
-    let copies = w.normal
-        && !passes
+    let copies = !passes
         && copied(m, c, t)
         && !fresh_owner_expr(m, c, ids, w, v, true)
         && reads_from(reads, target.first)
@@ -292,15 +448,14 @@ fn break_value(
         None
     }
     exit_scopes(mut w, frame.mark, frame.scope_mark, pending)
-    let mut j = target.join
+    let mut j = w.yields[yield_at].join
     let given = if made {
         value
     } else {
         branch_value(m, c, ids, mut w, v, t, value, dest)
     }
     give_leg(m, c, ids, mut w, mut j, v, given)?
-    let top = list.len(w.yields) - 1
-    w.yields[top] = Yield(site: target.site, first: target.first, join: j)
+    w.yields[yield_at].join = j
     Ok(check.NONE)
 }
 
