@@ -2,6 +2,148 @@ fn spill_load(r: u8, slot: u64) -> machine.Op {
     machine.MovePack(dst: machine.Reg(r), src: machine.Slot(slot))
 }
 
+fn ymm_slot(off: i32) -> machine.Sum {
+    machine.Sum(base: machine.RBP, index: machine.NO_REG, shift: 0, offset: off)
+}
+
+fn double_pair(mut ops: List[machine.Op], off: i32) {
+    for r in [18u8, 19u8] {
+        let x = ymm_slot(off + 16 * int.widen::[u8, i32](r - 18))
+        list.push(mut ops, machine.LoadAt(dst: r, at: x, width: 16, signed: false))
+    }
+    for r in [18u8, 19u8] {
+        list.push(
+            mut ops,
+            machine.Pack(op: machine.PackAddI32, count: None, dst: r, left: r, right: r),
+        )
+    }
+    list.push(mut ops, machine.StoreAt(src: 18, at: ymm_slot(off), width: 16))
+    list.push(mut ops, machine.StoreAt(src: 19, at: ymm_slot(off + 16), width: 16))
+}
+
+fn guarded_pairs(take ops: List[machine.Op]) -> member.Member {
+    let b = frame_test_body()
+    let Ok((_, _, take live)) = direct.native_selection(b) else {
+        fail("frame selection")
+    }
+    let mut p = frame_plan(768, 760)
+    ir.extend(mut ops, p.blocks[1].ops)
+    p.blocks[1].ops = take ops
+    let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, false))
+    assert(direct_check.references([clone(m)], 0) == Ok(()))
+    assert(x86_needs(m) == 0)
+    take m
+}
+
+@test
+fn x86_ymm_groups_forward_only_disjoint_frame_pairs() {
+    let mut ops: List[machine.Op] = []
+    for off in [-256i32, -192i32, -256i32, -192i32] {
+        double_pair(mut ops, off)
+    }
+    // Two frame loads, four doubles, two observable stores. The
+    // repeated SSE2 body must not contribute any VEX instructions.
+    assert(
+        ymm_opcodes(guarded_pairs(take ops))
+            == [0x16Fu64, 0x1FE, 0x16F, 0x1FE, 0x1FE, 0x17F, 0x1FE, 0x17F, 0x77],
+    )
+    for delta in [1i32, 8i32, 16i32, 24i32] {
+        let mut alias: List[machine.Op] = []
+        double_pair(mut alias, -256)
+        double_pair(mut alias, -256 + delta)
+        assert(list.is_empty(ymm_opcodes(guarded_pairs(take alias))))
+    }
+}
+
+@test
+fn x86_ymm_evicts_only_the_furthest_of_seventeen_frame_values() {
+    let mut ops: List[machine.Op] = []
+    for _ in 0u64 .. 2 {
+        for i in 0u64 .. 17 {
+            double_pair(mut ops, -608i32 + int.truncate::[u64, i32](32 * i))
+        }
+    }
+    let mut loads = 0u64
+    let mut stores = 0u64
+    let mut adds = 0u64
+    let mut exits = 0u64
+    for opcode in ymm_opcodes(guarded_pairs(take ops)) {
+        match opcode {
+            0x16F => {
+                loads += 1
+            }
+            0x17F => {
+                stores += 1
+            }
+            0x1FE => {
+                adds += 1
+            }
+            0x77 => {
+                exits += 1
+            }
+            _ => fail("unexpected packed instruction"),
+        }
+    }
+    assert(loads == 18 && stores == 18 && adds == 34 && exits == 1)
+}
+
+@test
+fn x86_ymm_groups_materialize_live_halves_and_stop_at_clobbers() {
+    let clobber = machine.StoreAt(src: machine.RDI, at: ymm_slot(-256), width: 8)
+    for r in [18u8, 19u8] {
+        let mut ops: List[machine.Op] = []
+        double_pair(mut ops, -256)
+        double_pair(mut ops, -256)
+        list.push(mut ops, clobber)
+        list.push(mut ops, machine.StoreAt(src: r, at: ymm_slot(-128), width: 16))
+        double_pair(mut ops, -256)
+        let m = guarded_pairs(take ops)
+        assert(
+            ymm_opcodes(m)
+                == [0x16Fu64, 0x1FE, 0x1FE, 0x17F, 0x339, 0x77, 0x16F, 0x1FE, 0x17F, 0x77],
+        )
+        let code = code_of(m)
+        for ins in decoded(code) {
+            let k = ins.at
+            if code[k] == 0xC4 && code[k + 3] == 0x39 {
+                assert(code[k + 4] & 7 == r - 16)
+                assert(code[k + 5] == r - 18)
+            }
+        }
+    }
+}
+
+fn rotate_pair(mut x: Simd[u32, 8], y: Simd[u32, 8]) noalloc {
+    let sum = simd.wrapping_add(x, y)
+    x = (sum >> 8) | (sum << 24)
+}
+
+@test
+fn x86_ymm_repeated_rotations_match_scalar_lanes() {
+    let mut data: List[u32] = []
+    for i in 0u64 .. 49 {
+        list.push(mut data, int.truncate(0xFFFF0001u64 + i * 0x71234567))
+    }
+    for off in 0u64 .. 32 {
+        let mut x: Simd[u32, 8] = list.lanes(data, off)
+        let y: Simd[u32, 8] = list.lanes(data, off + 8)
+        rotate_pair(mut x, y)
+        rotate_pair(mut x, y)
+        rotate_pair(mut x, y)
+        rotate_pair(mut x, y)
+        let mut got: Inline[u32, 8] = [0; 8]
+        inline.set_lanes(mut got, 0, x)
+        for i in 0u64 .. 8 {
+            let mut v = data[off + i]
+            for _ in 0u64 .. 4 {
+                let sum = int.wrapping_add(v, data[off + i + 8])
+                v = (sum >> 8) | (sum << 24)
+            }
+            assert(got[i] == v)
+        }
+    }
+}
+
 fn spill_store(slot: u64, r: u8) -> machine.Op {
     machine.MovePack(dst: machine.Slot(slot), src: machine.Reg(r))
 }
