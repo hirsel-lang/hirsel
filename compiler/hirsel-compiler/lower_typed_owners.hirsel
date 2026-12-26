@@ -513,6 +513,177 @@ fn native_finish_value(mut w: Writer, mark: u64, result: NativeValue) -> Result[
     Ok(())
 }
 
+fn native_keeps_temps(
+    m: source.syntax.Module,
+    c: check.Checked,
+    w: Writer,
+    t: u32,
+    v: NativeValue,
+) -> bool {
+    if v.guard == check.NONE {
+        types.owns(m, c.tys, c.field_ty, t, 0) || native_borrows_temp(m, c.tys, t)
+    } else {
+        native_borrows_temp(m, c.tys, t) || split_parts(w, v.id) != None
+    }
+}
+
+fn native_drop_under(mut w: Writer, mark: u64, tail_mark: u64) -> List[u32] {
+    let mut kept: List[u32] = ir.empty_list()
+    let n = list.len(w.owned_text)
+    for k in tail_mark .. n {
+        ir.push(mut kept, w.owned_text[k])
+    }
+    ir.truncate(mut w.owned_text, tail_mark)
+    while list.len(w.owned_text) > mark {
+        let Some(v) = ir.pop(mut w.owned_text) else {
+            break
+        }
+        if native_cleared(w, v) {
+            continue
+        }
+        let base = list.len(w.owned_text)
+        for item in kept {
+            ir.push(mut w.owned_text, item)
+        }
+        drop_temporary(mut w, v)
+        ir.truncate(mut w.owned_text, base)
+    }
+    take kept
+}
+
+fn native_guard_kept_items(
+    mut w: Writer,
+    items: List[u32],
+    mut kept: List[u32],
+    mut guards: List[u32],
+) -> Result[(), Issue] {
+    for h in items {
+        let Some(home) = row_for(w.byte_locals, h) else {
+            return Error(Unbound(h))
+        }
+        if w.addresses[int.widen(home)].base_kind != 0 {
+            return Error(Unbound(h))
+        }
+        let existing = option.unwrap_or(row_for(w.move_guards, h), NATIVE_TEMP)
+        let g = if existing == NATIVE_TEMP {
+            let flag = owner_guard(mut w, 1)?
+            bind_row(mut w.move_guards, h, flag)
+            flag
+        } else {
+            existing
+        }
+        ir.push(mut kept, h)
+        if !list.contains(guards, g) {
+            ir.push(mut guards, g)
+        }
+    }
+    Ok(())
+}
+
+fn native_guard_kept(
+    mut w: Writer,
+    mark: u64,
+    mut kept: List[u32],
+    mut guards: List[u32],
+) -> Result[(), Issue] {
+    let mut items: List[u32] = ir.empty_list()
+    for k in mark .. list.len(w.owned_text) {
+        ir.push(mut items, w.owned_text[k])
+    }
+    ir.truncate(mut w.owned_text, mark)
+    native_guard_kept_items(mut w, items, mut kept, mut guards)
+}
+
+fn native_zero_guards(
+    mut w: Writer,
+    blk: u64,
+    pos: u64,
+    guards: List[u32],
+    site: u32,
+) -> Result[(), Issue] {
+    if list.is_empty(guards) {
+        return Ok(())
+    }
+    let mut prefix: List[source.closed_ops.Inst] = ir.empty_list()
+    let mut psites: List[u32] = ir.empty_list()
+    for g in guards {
+        let zero = register(mut w, types.BOOL)?
+        ir.push(mut prefix, source.closed_ops.Const(zero, 0))
+        ir.push(mut psites, site)
+        ir.push(mut prefix, source.closed_ops.Store(g, zero))
+        ir.push(mut psites, site)
+    }
+    let old_insts = replace(mut w.blocks[blk].insts, ir.empty_list())
+    let old_sites = replace(mut w.inst_sites[blk], ir.empty_list())
+    let mut i = 0u64
+    let mut inserted = false
+    for take inst in old_insts {
+        if !inserted && i == pos {
+            for take p in replace(mut prefix, ir.empty_list()) {
+                ir.push(mut w.blocks[blk].insts, take p)
+            }
+            for s in psites {
+                ir.push(mut w.inst_sites[blk], s)
+            }
+            inserted = true
+        }
+        ir.push(mut w.blocks[blk].insts, take inst)
+        ir.push(mut w.inst_sites[blk], old_sites[i])
+        i += 1
+    }
+    if !inserted {
+        for take p in take prefix {
+            ir.push(mut w.blocks[blk].insts, take p)
+        }
+        for s in psites {
+            ir.push(mut w.inst_sites[blk], s)
+        }
+    }
+    Ok(())
+}
+
+fn drop_owner_keeping(mut w: Writer, pending: Option[u32], kept: List[u32]) {
+    let Some(v) = ir.pop(mut w.owned_text) else {
+        return
+    }
+    if native_cleared(w, v) {
+        return
+    }
+    let base = list.len(w.owned_text)
+    for item in kept {
+        ir.push(mut w.owned_text, item)
+    }
+    if let Some(result) = pending {
+        ir.push(mut w.owned_text, result)
+    }
+    drop_temporary(mut w, v)
+    ir.truncate(mut w.owned_text, base)
+}
+
+fn native_exit_scopes_keeping(
+    mut w: Writer,
+    owned_mark: u64,
+    scope_mark: u64,
+    pending: Option[u32],
+    kept: List[u32],
+) {
+    let saved_owned = ir.dup(w.owned_text)
+    let saved_scopes = ir.dup(w.scopes)
+    while list.len(w.scopes) > scope_mark {
+        let scope = w.scopes[list.len(w.scopes) - 1]
+        while list.len(w.owned_text) > scope.owned_mark {
+            drop_owner_keeping(mut w, pending, kept)
+        }
+        leave_scope(mut w, scope)
+        let _ = ir.pop(mut w.scopes)
+    }
+    while list.len(w.owned_text) > owned_mark {
+        drop_owner_keeping(mut w, pending, kept)
+    }
+    w.owned_text = saved_owned
+    w.scopes = saved_scopes
+}
+
 fn native_has_try(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
     match source.syntax.expr(m, x) {
         Try(..) | TryMap(..) => true,
@@ -650,8 +821,7 @@ fn native_block(
                         }
                         bind(mut w, key, home)
                         if types.owns(m, c.tys, c.field_ty, t, 0)
-                            || types.lent_slot(c.tys, t)
-                            || types.lends_slot(c.tys, t) {
+                            || native_borrows_temp(m, c.tys, t) {
                             continue
                         }
                     } else if mutable && !empty_type(t) {
@@ -820,6 +990,7 @@ fn native_block(
             break
         }
     }
+    let tail_mark = list.len(w.owned_text)
     let result = if let Some(x) = tail && !w.terminated {
         native_as(m, c, ids, mut w, x, expected, lend)?
     } else {
@@ -831,7 +1002,12 @@ fn native_block(
     if result.guard != check.NONE && !w.terminated {
         let end = list.len(w.owned_text)
         if end > mark && w.owned_text[end - 1] == result.id {
-            if end > mark + 1 {
+            if native_borrows_temp(m, c.tys, expected) && end > tail_mark + 1 {
+                let kept = native_drop_under(mut w, mark, tail_mark)
+                for item in kept {
+                    ir.push(mut w.owned_text, item)
+                }
+            } else if end > mark + 1 {
                 native_finish_value(mut w, mark, result)?
                 ir.push(mut w.owned_text, result.id)
             }
@@ -858,16 +1034,12 @@ fn native_block(
         let ptr = address_of(mut w, at, row)
         return native_held(mut w, ptr, at, row)
     }
-    if !w.terminated && list.len(w.owned_text) > mark {
-        if let Some(
-            y,
-        ) = tail && (
-            types.owns(m, c.tys, c.field_ty, c.types[int.widen(y.index)], 0)
-                || types.lent_slot(c.tys, c.types[int.widen(y.index)])
-                || types.lends_slot(c.tys, c.types[int.widen(y.index)])
-        ) {
-            // A block tail can lend a local view backed by a temporary.
-            // Keep the backing owner through the enclosing expression.
+    if !w.terminated && list.len(w.owned_text) > tail_mark {
+        if let Some(y) = tail && native_keeps_temps(m, c, w, c.types[int.widen(y.index)], result) {
+            let kept = native_drop_under(mut w, mark, tail_mark)
+            for item in kept {
+                ir.push(mut w.owned_text, item)
+            }
             return Ok(result)
         }
     }
@@ -923,6 +1095,7 @@ fn native_emit(
     } else if previous != 0
         && !list.is_empty(w.owned_text)
         && w.unwinds[previous - 1].values == w.owned_text
+        && w.unwinds[previous - 1].paths == w.paths
         && list.is_empty(w.scopes)
         && list.is_empty(w.unwinds[previous - 1].scopes)
         && w.unwinds[previous - 1].output == w.output_live
@@ -2011,9 +2184,21 @@ fn native_resume_value(
     mut w: Writer,
     x: source.syntax.ExprId,
     target: Yield,
+    depth: u64,
+    init_block: u64,
+    init_pos: u64,
+    init_site: u32,
 ) -> Result[NativeValue, Issue] {
     let t = c.types[int.widen(x.index)]
     let out = resume(mut w, target.join)
+    if let Some(guards) = ir.map_remove(mut w.yield_guards, depth) {
+        native_zero_guards(mut w, init_block, init_pos, guards, init_site)?
+    }
+    if let Some(kept) = ir.map_remove(mut w.yield_kept, depth) && !w.terminated {
+        for h in kept {
+            ir.push(mut w.owned_text, h)
+        }
+    }
     if target.first == check.NONE {
         return Ok(native_read(out))
     }
@@ -2035,10 +2220,12 @@ fn native_yield(
     k: u64,
     frame: Iteration,
     value: NativeValue,
+    val_mark: u64,
 ) -> Result[(), Issue] {
     let x = source.syntax.ExprId(index: w.yields[k].site)
     let ty = c.types[int.widen(x.index)]
     let mut pending: Option[u32] = None
+    let keeps = native_keeps_temps(m, c, w, ty, value)
     if types.owns(m, c.tys, c.field_ty, ty, 0) {
         if value.guard == check.NONE {
             w.yields[k].first = check.NONE
@@ -2058,7 +2245,21 @@ fn native_yield(
             }
         }
     }
-    exit_scopes(mut w, frame.mark, frame.scope_mark, pending)
+    if keeps && list.len(w.owned_text) > val_mark {
+        let mut kept: List[u32] = ir.empty_list()
+        for j in val_mark .. list.len(w.owned_text) {
+            ir.push(mut kept, w.owned_text[j])
+        }
+        ir.truncate(mut w.owned_text, val_mark)
+        native_exit_scopes_keeping(mut w, frame.mark, frame.scope_mark, pending, kept)
+        let mut yk = option.unwrap_or(ir.map_remove(mut w.yield_kept, k), ir.empty_list())
+        let mut yg = option.unwrap_or(ir.map_remove(mut w.yield_guards, k), ir.empty_list())
+        native_guard_kept_items(mut w, kept, mut yk, mut yg)?
+        ir.map_insert(mut w.yield_kept, k, take yk)
+        ir.map_insert(mut w.yield_guards, k, take yg)
+    } else {
+        exit_scopes(mut w, frame.mark, frame.scope_mark, pending)
+    }
     let mut j = w.yields[k].join
     leg(mut w, mut j, value.id)?
     w.yields[k].join = j
@@ -2249,6 +2450,9 @@ fn native_eval_at(
         },
         Block(stmts: stmts, tail: tail, label: label, ..) => {
             if label != source.syntax.NO_TOKEN {
+                let init_block = w.here
+                let init_pos = list.len(w.blocks[init_block].insts)
+                let init_site = w.site
                 let mark = list.len(w.owned_text)
                 let j = native_join(m, c, ids, mut w, x, false)?
                 let depth = list.len(w.yields)
@@ -2269,14 +2473,25 @@ fn native_eval_at(
                 ir.push(mut w.yields, Yield(site: x.index, first: w.base, join: j))
                 let value = native_block(m, c, ids, mut w, x, stmts, tail, t, None)?
                 if !w.terminated {
-                    native_yield(m, c, ids, mut w, depth, frame, value)?
+                    native_yield(m, c, ids, mut w, depth, frame, value, mark)?
                 }
                 ir.truncate(mut w.owned_text, mark)
                 let _ = ir.pop(mut w.loops)
                 let Some(target) = ir.pop(mut w.yields) else {
                     return Error(Expression(x.index))
                 }
-                return native_resume_value(m, c, ids, mut w, x, target)
+                return native_resume_value(
+                    m,
+                    c,
+                    ids,
+                    mut w,
+                    x,
+                    target,
+                    depth,
+                    init_block,
+                    init_pos,
+                    init_site,
+                )
             }
             if let Some(y) = tail && w.returned_local == x.index {
                 w.returned_local = y.index
@@ -2562,6 +2777,9 @@ fn native_eval_at(
             let mark = list.len(w.owned_text)
             let test = native_truth(m, c, ids, mut w, a)?
             native_finish(mut w, mark)
+            let init_block = w.here
+            let init_pos = list.len(w.blocks[init_block].insts)
+            let init_site = w.site
             let yes = block(mut w)
             let no = block(mut w)
             split(mut w, test.id, yes, no)
@@ -2569,6 +2787,8 @@ fn native_eval_at(
             let mut joined = false
             let mut literal = false
             let mut split_owner = false
+            let mut kept: List[u32] = ir.empty_list()
+            let mut kept_guards: List[u32] = ir.empty_list()
             for path in [true, false] {
                 start(
                     mut w,
@@ -2636,9 +2856,17 @@ fn native_eval_at(
                     }
                     literal = constant_text
                     joined = true
+                    let keeps = native_keeps_temps(m, c, w, t, v)
                     if owned {
                         split_owner = split_owner || split_parts(w, v.id) != None
-                        native_finish_value(mut w, mark, v)?
+                        if keeps {
+                            native_transfer(mut w, v, mark)?
+                            native_guard_kept(mut w, mark, mut kept, mut kept_guards)?
+                        } else {
+                            native_finish_value(mut w, mark, v)?
+                        }
+                    } else if keeps && list.len(w.owned_text) > mark {
+                        native_guard_kept(mut w, mark, mut kept, mut kept_guards)?
                     } else {
                         native_finish(mut w, mark)
                     }
@@ -2660,6 +2888,12 @@ fn native_eval_at(
                 leg(mut w, mut j, v.id)?
             }
             let result = resume(mut w, j)
+            native_zero_guards(mut w, init_block, init_pos, kept_guards, init_site)?
+            if !w.terminated {
+                for h in kept {
+                    ir.push(mut w.owned_text, h)
+                }
+            }
             if forward && !w.terminated {
                 let Some(layout) = declared(c, ids, t) else {
                     return Error(Layout(t))
@@ -2674,7 +2908,7 @@ fn native_eval_at(
                 let Some(layout) = declared(c, ids, t) else {
                     return Error(Layout(t))
                 }
-                let at = declared_place(mut w, 1, result, layout.row)
+                let at = native_home(mut w, result, layout.row)
                 if split_owner {
                     let ptr = address_of(mut w, at, layout.row)
                     return native_split_result(mut w, ptr, at, layout.row)
@@ -2777,10 +3011,31 @@ fn native_eval_at(
                     let types.ResultOf(err: dest, ..) = c.tys[int.widen(want)] else {
                         return Error(Layout(want))
                     }
-                    if types.owns(m, c.tys, c.field_ty, dest, 0) {
-                        native_move(mut w, mapped_error)?
+                    let out_err = if types.owns(m, c.tys, c.field_ty, dest, 0) {
+                        if mapped_error.guard != check.NONE {
+                            native_move(mut w, mapped_error)?
+                            mapped_error.id
+                        } else if check.can_copy(m, c, dest) {
+                            let arg = native_arg(c, ids, mut w, dest, mapped_error.id)
+                            let cloned = native_op(
+                                c,
+                                ids,
+                                mut w,
+                                NATIVE_CLONE,
+                                f.index,
+                                dest,
+                                [arg],
+                                true,
+                            )?
+                            native_move(mut w, cloned)?
+                            cloned.id
+                        } else {
+                            return Error(Expression(f.index))
+                        }
+                    } else {
+                        mapped_error.id
                     }
-                    native_propagate(m, c, ids, mut w, want, 1, dest, mapped_error.id, dst)?
+                    native_propagate(m, c, ids, mut w, want, 1, dest, out_err, dst)?
                 }
             } else {
                 native_propagate(m, c, ids, mut w, want, bad, err, payload, dst)?
@@ -2807,10 +3062,14 @@ fn native_eval_at(
         },
         Loop(body: b, label: label, limit: limit, ..) => {
             let (counter, bound) = native_limit(m, c, ids, mut w, limit)?
+            let init_block = w.here
+            let init_pos = list.len(w.blocks[init_block].insts)
+            let init_site = w.site
             let outer = w.iteration
             let mark = list.len(w.owned_text)
             let head = block(mut w)
-            let result = join(m, c, ids, mut w, x, check.NONE)?
+            let result = native_join(m, c, ids, mut w, x, false)?
+            let depth = list.len(w.yields)
             ir.push(
                 mut w.yields,
                 Yield(site: x.index, first: w.base + ir.narrow(list.len(w.locals)), join: result),
@@ -2841,13 +3100,15 @@ fn native_eval_at(
                 return Error(Expression(x.index))
             }
             if frame.exit != check.NONE {
+                let _ = ir.map_remove(mut w.yield_kept, depth)
+                let _ = ir.map_remove(mut w.yield_guards, depth)
                 if target.join.block != None {
                     return Error(Expression(x.index))
                 }
                 start(mut w, frame.exit, 0)
                 return Ok(native_read(check.NONE))
             }
-            native_resume_value(m, c, ids, mut w, x, target)
+            native_resume_value(m, c, ids, mut w, x, target, depth, init_block, init_pos, init_site)
         },
         Break(label: label, value: Some(a), ..) => {
             let mut selected = w.iteration
@@ -2876,11 +3137,12 @@ fn native_eval_at(
             if k >= list.len(w.yields) || w.yields[k].site == check.NONE {
                 return Error(Expression(x.index))
             }
+            let val_mark = list.len(w.owned_text)
             let value = native_eval(m, c, ids, mut w, a)?
             if w.terminated {
                 return Ok(native_read(check.NONE))
             }
-            native_yield(m, c, ids, mut w, k, frame, value)?
+            native_yield(m, c, ids, mut w, k, frame, value, val_mark)?
             Ok(native_read(check.NONE))
         },
         While(condition: a, body: b, label: label, limit: limit, ..) => {
