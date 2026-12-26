@@ -56,6 +56,23 @@ syncs it, links it under a random temporary name, renames it with
 `RENAME_NOREPLACE` and syncs the directory. Reading and capture need a writable current directory
 for private staging and an output filesystem with O_TMPFILE support.
 
+## Profile the CI reachability check
+
+From the repository root on Linux, use a fresh output directory for each capture.
+
+```sh
+out=$(mktemp -d)
+"$HIRSEL" build tools/ci/check --release -o "$out/check"
+"$HIRSEL" prof exec "$out/check" --out "$out/reach.hprof" -- reach
+"$HIRSEL" prof top "$out/reach.hprof" --limit 80 --json
+perf stat -e instructions:u -- "$out/check" reach
+```
+
+Look for self cycles in `reach/has_word`, `reach/breaks` and the string helpers
+they call. Treat inclusive totals as lower bounds when stacks are incomplete. To compare
+two builds, run both executables on the same checkout and compare their exit
+status and diagnostics before comparing unprofiled instruction counts.
+
 ## Release kits
 
 From the repository root, run `tools/self-hosting/build_3target_kits.sh` with
