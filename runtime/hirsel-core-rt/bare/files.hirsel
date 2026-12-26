@@ -63,6 +63,33 @@ fn protected_leaf(state: u64, info: u64) -> bool noalloc {
     found
 }
 
+// Zero when a change may replace or move this entry. Only a missing entry
+// passes unseen, and the change itself reports that.
+@private_kernel
+fn protect_entry(state: u64, dir: u64, name: u64) -> u64 noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let os = rt.borrow(OsConfig, t.input)
+    let mut secrets = false
+    let mut i = 0
+    while !secrets && i < os.parameters_len {
+        let b = rt.borrow(Binding, t.resources.bindings + i * bytes[Binding])
+        secrets = b.kind == 11 && b.secret.inode != 0
+        i = i + 1
+    }
+    if !secrets { 0 } else {
+        let how = rt.stack_alloc(32, 8)
+        let fd = hirsel_core_host_beneath(dir, name, leaf_flags(5) | core_link_itself(), 0, 1, how)
+        let error = rt.sys_errno(fd)
+        if error == 2 { 0 } else if error != 0 { fd } else {
+            let info = rt.stack_alloc(bytes[FileInfo], 8)
+            let mut rc = file_info(fd, info)
+            if rc == 0 && protected_leaf(state, info) { rc = 0 - 13 }
+            let closed = hirsel_core_host_close(fd)
+            rc
+        }
+    }
+}
+
 @private_kernel
 fn stat_result(p: u64, inode: u64) -> Outcome noalloc {
     let meta = rt.borrow(FileInfo, p)
@@ -78,6 +105,9 @@ type SyncRequest {
     mode: u64,
     data: u64,
     size: u64,
+    at: u64,
+    positioned: bool,
+    zero: bool,
     answer: Outcome
 }
 
@@ -87,7 +117,7 @@ fn run_sync(arg: u64) -> u64 noalloc {
     if r.path != 0 {
         r.answer = io_result(sync_directory(r.fd, r.path))
     } else if r.mode == 5 || r.mode == 6 {
-        r.answer = write_file(r.fd, r.data, r.size, r.mode)
+        r.answer = write_file(arg)
     } else {
         r.answer = io_result(hirsel_core_host_sync(r.fd))
     }
@@ -127,14 +157,10 @@ fn write_or_sync(ctx: u64, state: u64, handle: u64, op: u8, operand: u64, site: 
             let n = rt.load64(operand + 8)
             let cap = rt.load64(operand + 16)
             if valid_span(data, n) && (cap == 0 || n <= cap) {
-                if f.mode == 5 || f.mode == 6 {
-                    r.mode = f.mode
-                    r.data = data
-                    r.size = n
-                    result = wait_sync(ctx, state, arg, site)
-                } else {
-                    result = write_file(f.fd, data, n, f.mode)
-                }
+                r.mode = f.mode
+                r.data = data
+                r.size = n
+                result = write_through(ctx, state, arg, site)
             }
         }
         let closed = drop_file(file)
@@ -142,15 +168,26 @@ fn write_or_sync(ctx: u64, state: u64, handle: u64, op: u8, operand: u64, site: 
     result
 }
 
-// This archive has no positioned writes, so a Direct handle stays buffered
-// O_DSYNC, which keeps its completion contract.
 @private_kernel
-fn write_file(fd: u64, data: u64, n: u64, mode: u64) -> Outcome noalloc {
+fn write_through(ctx: u64, state: u64, arg: u64, site: u64) -> Outcome noalloc {
+    let r = rt.borrow(SyncRequest, arg)
+    if r.mode == 5 || r.mode == 6 { wait_sync(ctx, state, arg, site) } else { write_file(arg) }
+}
+
+// A Direct handle stays buffered O_DSYNC, which keeps its completion contract.
+@private_kernel
+fn write_file(arg: u64) -> Outcome noalloc {
+    let r = rt.borrow(SyncRequest, arg)
+    let n = r.size
     let mut done = 0
     let mut error = 0
-    let mut pending = true
+    let mut pending = !r.positioned || n != 0
     while pending {
-        let rc = hirsel_core_host_write(fd, data + done, n - done)
+        let src = if r.zero { r.data } else { r.data + done }
+        let count = if r.zero && n - done > 4096 { 4096 } else { n - done }
+        let rc = if !r.positioned { hirsel_core_host_write(r.fd, src, count) }
+            else if r.at + done > 0x7fffffffffffffff { 0 - 27 }
+            else { core_pwrite(r.fd, src, count, r.at + done) }
         if rt.sys_errno(rc) == 0 {
             done = done + rc
             pending = done < n && rc != 0
@@ -160,9 +197,75 @@ fn write_file(fd: u64, data: u64, n: u64, mode: u64) -> Outcome noalloc {
             pending = false
         }
     }
-    let synced = if done != 0 && (mode == 5 || mode == 6) && durable_flag() == 0 { hirsel_core_host_sync(fd) } else { 0 }
+    let synced = if done != 0 && (r.mode == 5 || r.mode == 6) && durable_flag() == 0 { hirsel_core_host_sync(r.fd) } else { 0 }
     if rt.sys_errno(synced) != 0 { io_error(synced) }
-    else { Outcome(value: if error == 0 { done } else { 0 }, error: error, written: done, status: 0u8, kind: 0u8) }
+    else { Outcome(value: if error == 0 && !r.positioned { done } else { 0 }, error: error, written: if r.zero { 0 } else { done }, status: 0u8, kind: 0u8) }
+}
+
+// data is a Buffer, or the length for op 173.
+@private_kernel
+fn positioned(ctx: u64, state: u64, op: u8, handle: u64, at: u64, data: u64, site: u64) -> Outcome noalloc {
+    let zero = op == 173u8
+    let source = if zero || data == 0 { 0 } else { rt.load64(data) }
+    let used = if zero { data } else if data == 0 { 0 } else { rt.load64(data + 8) }
+    let cap = if zero || data == 0 { 0 } else { rt.load64(data + 16) }
+    let mut result = denied()
+    if !zero && (data == 0 || !valid_span(source, if op == 37u8 { cap } else { used }) || ((op == 37u8 || cap != 0) && used > cap)) {
+        result = denied()
+    } else if op == 37u8 && cap == used {
+        result.error = 6
+    } else if op == 38u8 && at + used < at {
+        hirsel_core_raise_builtin(ctx, 1u8, site)
+        result = cancelled()
+    } else {
+        let file = hold_file(state, handle, false)
+        if file != 0 {
+            let f = rt.borrow(OpenFile, file)
+            if op == 37u8 {
+                if f.mode == 0 || f.mode == 4 {
+                    if at > 0x7fffffffffffffff { result = success(0, 0) }
+                    else if test_io(ctx, rt.u64(op), site) { result = io_error(0 - 5) }
+                    else {
+                        let mut got = core_pread(f.fd, source + used, cap - used, at)
+                        while rt.sys_errno(got) == 4 { got = core_pread(f.fd, source + used, cap - used, at) }
+                        if rt.sys_errno(got) != 0 { result = io_error(got) } else {
+                            rt.store64(data + 8, used + got)
+                            result = success(got, 0)
+                        }
+                    }
+                }
+            } else if f.mode != 0 && f.mode != 2 {
+                if f.mode == 6 && ((at | used | source) & 4095) != 0 { result = io_error(0 - 22) }
+                else if zero && (at > 0x7fffffffffffffff || used > 0x7fffffffffffffff - at) { result = io_error(0 - 27) }
+                else if test_io(ctx, rt.u64(op), site) { result = io_error(0 - 5) }
+                else {
+                    let arg = rt.stack_alloc(bytes[SyncRequest], 8)
+                    rt.zero(arg, bytes[SyncRequest])
+                    let blank = rt.stack_alloc(4096, 8)
+                    if zero { rt.zero(blank, 4096) }
+                    let r = rt.borrow_mut(SyncRequest, arg)
+                    r.fd = f.fd
+                    r.mode = f.mode
+                    r.data = if zero { blank } else { source }
+                    r.size = used
+                    r.at = at
+                    r.positioned = true
+                    r.zero = zero
+                    result = write_through(ctx, state, arg, site)
+                }
+            }
+            let closed = drop_file(file)
+        }
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_host_at(ctx: u64, op: u8, handle: u64, at: u64, data: u64, site: u64) -> Outcome noalloc {
+    let state = core_state(ctx)
+    if hirsel_core_check_cancel(ctx, site) != 0u8 { cancelled() }
+    else if state == 0 || rt.load64(state) != 0 || (op != 37u8 && op != 38u8) { denied() }
+    else { positioned(ctx, state, op, handle, at, data, site) }
 }
 
 // Store launches and embedded Places keep private state, so only the owner may use what they create.

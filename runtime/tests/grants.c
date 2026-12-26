@@ -118,6 +118,136 @@ static void *swap(void *arg) {
     return NULL;
 }
 
+static void put(const char *path, const char *text) {
+    int fd = open(path,O_CREAT|O_TRUNC|O_WRONLY,0600);
+    assert(fd >= 0 && write(fd,text,strlen(text)) == (ssize_t)strlen(text) && !close(fd));
+}
+
+static word opened(HirselCoreContext *ctx, word dir, const char *name, byte mode) {
+    HirselCoreBuffer path = {(byte *)name,strlen(name),0};
+    HirselCoreHostOutcome r = hirsel_core_host_op(ctx,0,dir,&path,mode,0);
+    assert(r.value && !r.error.tag);
+    return r.value;
+}
+
+static void closed(HirselCoreContext *ctx, word file) { assert(!hirsel_core_host_op(ctx,3,file,NULL,0,0).error.tag); }
+
+static void holds(const char *path, const char *want, size_t n) {
+    char got[64];
+    int fd = open(path,O_RDONLY);
+    assert(fd >= 0 && read(fd,got,sizeof got) == (ssize_t)n && !memcmp(got,want,n) && !close(fd));
+}
+
+// The driver takes both lists from the compiler's lowering table, so an operation that
+// compiled programs send and this archive does not serve fails here.
+static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
+    static const byte entry[] = {DIR_ENTRY_OPS}, at[] = {HOST_AT_OPS};
+    HirselCoreBuffer from = BUFFER("from"), to = BUFFER("to"), text = BUFFER("XY");
+    byte bytes[8];
+    put("scope/spare","");
+    for (size_t i=0;i<sizeof entry + sizeof at;i++) {
+        bool second = i >= sizeof entry;
+        byte op = second ? at[i - sizeof entry] : entry[i];
+        HirselCoreBuffer into = {bytes,0,sizeof bytes};
+        HirselCoreHostOutcome r = {0};
+        put("scope/from","contents");
+        word file = opened(ctx,rw,"from",4), shut = 0;
+        if (second && op == 37) {
+            r = hirsel_core_host_at(ctx,op,file,2,&into,0);
+            shut = opened(ctx,rw,"spare",1);
+            assert(io_err(hirsel_core_host_at(ctx,op,shut,0,&into,0).error, 2, 0));
+        } else if (second && op == 38) {
+            r = hirsel_core_host_at(ctx,op,file,2,&text,0);
+            shut = opened(ctx,ro,"from",0);
+            assert(io_err(hirsel_core_host_at(ctx,op,shut,0,&text,0).error, 2, 0));
+        } else if (!second && op == 173) {
+            r = hirsel_core_host_dir_entry(ctx,op,file,(void *)2,(void *)3,0);
+            shut = opened(ctx,ro,"from",0);
+            assert(io_err(hirsel_core_host_dir_entry(ctx,op,shut,NULL,(void *)1,0).error, 2, 0));
+        } else if (!second && (op == 14 || op == 214)) {
+            assert(io_err(hirsel_core_host_dir_entry(ctx,op,ro,&from,&to,0).error, 2, 0));
+            r = hirsel_core_host_dir_entry(ctx,op,rw,&from,&to,0);
+            assert(access("scope/from",F_OK) && !rename("scope/to","scope/from"));
+        } else if (!second && op == 82) {
+            r = hirsel_core_host_dir_entry(ctx,op,file,NULL,NULL,0);
+        } else {
+            fprintf(stderr,"no case for lowered %s operation %u\n",second ? "host_at" : "host_dir_entry",op);
+            abort();
+        }
+        if (r.error.tag || r.status) fprintf(stderr,"archive refuses lowered operation %u\n",op);
+        assert(!r.error.tag && !r.status);
+        closed(ctx,file);
+        if (shut) closed(ctx,shut);
+    }
+    assert(!unlink("scope/from") && !unlink("scope/spare"));
+}
+
+static void positioned_files(HirselCoreContext *ctx, word rw) {
+    byte bytes[8] = "ab";
+    HirselCoreBuffer into = {bytes,2,sizeof bytes}, text = BUFFER("XY"), none = BUFFER("");
+    put("scope/at","contents");
+    word file = opened(ctx,rw,"at",4);
+    assert(hirsel_core_host_at(ctx,37,file,5,&into,0).value == 3 && into.len == 5 && !memcmp(bytes,"abnts",5));
+    assert(!hirsel_core_host_at(ctx,37,file,8,&into,0).value && into.len == 5);
+    into.len = sizeof bytes;
+    assert(io_err(hirsel_core_host_at(ctx,37,file,0,&into,0).error, 6, 0));
+    assert(hirsel_core_host_at(ctx,38,file,1,&text,0).written == 2);
+    assert(!hirsel_core_host_at(ctx,38,file,1,&none,0).error.tag);
+    // None of these moved the cursor.
+    into.len = 0;
+    assert(hirsel_core_host_op(ctx,1,file,&into,0,0).value == 8 && !memcmp(bytes,"cXYtents",8));
+    HirselCoreHostOutcome r = hirsel_core_host_dir_entry(ctx,173,file,(void *)2,(void *)3,0);
+    assert(!r.error.tag && !r.value && !r.written);
+    holds("scope/at","cX\0\0\0nts",8);
+    struct stat st;
+    assert(!hirsel_core_host_dir_entry(ctx,173,file,(void *)6,(void *)5000,0).error.tag);
+    assert(!stat("scope/at",&st) && st.st_size == 5006);
+    assert(io_err(hirsel_core_host_dir_entry(ctx,173,file,(void *)INT64_MAX,(void *)1,0).error, 5, EFBIG));
+    closed(ctx,file);
+    assert(io_err(hirsel_core_host_at(ctx,38,file,0,&text,0).error, 2, 0));
+    // An append handle has no positioned access either way.
+    file = opened(ctx,rw,"at",2);
+    into.len = 0;
+    assert(io_err(hirsel_core_host_at(ctx,37,file,0,&into,0).error, 2, 0));
+    assert(io_err(hirsel_core_host_at(ctx,38,file,0,&text,0).error, 2, 0));
+    assert(io_err(hirsel_core_host_dir_entry(ctx,173,file,NULL,(void *)1,0).error, 2, 0));
+    closed(ctx,file);
+    for (byte mode=5;mode<=6;mode++) {
+        file = opened(ctx,rw,"at",mode);
+        assert(!hirsel_core_host_dir_entry(ctx,173,file,NULL,(void *)4096,0).error.tag);
+        r = hirsel_core_host_at(ctx,38,file,1,&text,0);
+        if (mode == 5) assert(!r.error.tag && r.written == 2);
+        else assert(io_err(r.error, 5, EINVAL) && !r.written);
+        assert(!stat("scope/at",&st) && st.st_size == 4096);
+        closed(ctx,file);
+    }
+    assert(!unlink("scope/at"));
+}
+
+static void renames(HirselCoreContext *ctx, word rw) {
+    HirselCoreBuffer a=BUFFER("a"), b=BUFFER("b"), below=BUFFER("d/b"), out=BUFFER("alias/b"), up=BUFFER("../b"), hard=BUFFER("hard");
+    put("scope/a","one");
+    put("scope/b","two");
+    assert(!mkdir("scope/d",0700));
+    assert(hirsel_core_host_dir_entry(ctx,214,rw,&a,&b,0).error.tag == 3);
+    assert(!hirsel_core_host_dir_entry(ctx,14,rw,&a,&b,0).error.tag);
+    holds("scope/b","one",3);
+    assert(hirsel_core_host_dir_entry(ctx,14,rw,&a,&b,0).error.tag == 1);
+    assert(!hirsel_core_host_dir_entry(ctx,14,rw,&b,&below,0).error.tag);
+    for (byte op=14;;op=214) {
+        assert(io_err(hirsel_core_host_dir_entry(ctx,op,rw,&below,&up,0).error, 2, 0));
+        assert(io_err(hirsel_core_host_dir_entry(ctx,op,rw,&below,NULL,0).error, 2, 0));
+        assert(hirsel_core_host_dir_entry(ctx,op,rw,&below,&out,0).error.tag == 2);
+        // A link to a secret's source file can be neither moved nor replaced.
+        assert(hirsel_core_host_dir_entry(ctx,op,rw,&hard,&a,0).error.tag == 2);
+        assert(hirsel_core_host_dir_entry(ctx,op,rw,&below,&hard,0).error.tag == 2);
+        if (op == 214) break;
+    }
+    assert(!access("scope/hard",F_OK));
+    holds("scope/d/b","one",3);
+    assert(!unlink("scope/d/b") && !rmdir("scope/d"));
+}
+
 // A directory of mode 0111 can be searched but not listed.
 static void search_only(HirselCoreContext *ctx, word rw, word ro) {
     HirselCoreBuffer shut=BUFFER("shut"), file=BUFFER("file"), below=BUFFER("shut/sub/new"), sub=BUFFER("sub");
@@ -141,7 +271,7 @@ static void search_only(HirselCoreContext *ctx, word rw, word ro) {
         }
     }
     assert(!hirsel_core_host_op(ctx,6,rw,&below,0,0).error.tag);
-    assert(!hirsel_core_host_rename_dir(ctx,rw,&below,&moved,0).error.tag);
+    assert(!hirsel_core_host_dir_entry(ctx,214,rw,&below,&moved,0).error.tag);
     assert(!hirsel_core_host_op(ctx,9,rw,&moved,0,0).error.tag);
     assert(!chmod("scope/shut",0700) && !hirsel_core_host_op(ctx,9,rw,&shut,0,0).error.tag);
 }
@@ -328,8 +458,8 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
     assert(buffer.len == 5 && !memcmp(bytes+1,"tool",4));
     HirselCoreBuffer sub=BUFFER("sub"), renamed=BUFFER("renamed");
     assert(!hirsel_core_host_op(ctx,6,g[2],&sub,0,0).error.tag);
-    assert(hirsel_core_host_rename_dir(ctx,g[2],&sub,&exe,0).error.tag);
-    assert(!hirsel_core_host_rename_dir(ctx,g[2],&sub,&renamed,0).error.tag);
+    assert(hirsel_core_host_dir_entry(ctx,214,g[2],&sub,&exe,0).error.tag);
+    assert(!hirsel_core_host_dir_entry(ctx,214,g[2],&sub,&renamed,0).error.tag);
     word listing = hirsel_core_host_op(ctx,44,g[8],NULL,0,0).value;
     byte page[4096];
     HirselCoreBuffer entries={page,0,sizeof page};
@@ -362,13 +492,16 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
     }
     assert(lowest_fd() == lowest && !unlink("scope/through") && !unlink("scope/renamed/inner/tool"));
     HirselCoreBuffer nested_link=BUFFER("renamed/inner/link");
-    assert(!hirsel_core_host_rename(ctx,g[2],&link,&nested_link,0).error.tag);
+    assert(!hirsel_core_host_dir_entry(ctx,14,g[2],&link,&nested_link,0).error.tag);
     assert(hirsel_core_host_op(ctx,9,g[8],&renamed,0,0).error.tag);
     assert(!hirsel_core_host_op(ctx,9,g[2],&renamed,0,0).error.tag);
     assert(hirsel_core_host_stat(ctx,46,g[2],&exe,0,0).inode);
     assert(hirsel_core_host_stat(ctx,46,g[2],&renamed,0,0).outcome.error.tag);
     remove_trees(ctx,g[2]);
     search_only(ctx,g[2],g[8]);
+    lowered_operations(ctx,g[2],g[8]);
+    positioned_files(ctx,g[2]);
+    renames(ctx,g[2]);
 
     }
     HirselCoreBuffer denied[] = {BUFFER("../outside"),BUFFER("/outside"),BUFFER("alias"),BUFFER("hard"),BUFFER("data\0suffix")};
@@ -415,11 +548,6 @@ static byte sourced(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, 
     for (int i=0;i<2;i++) assert(!hirsel_core_secret_hmac_sha256(ctx,g[skip+i],&message,tags[i],0).error.tag);
     assert(!memcmp(tags[0],tags[1],32));
     return 0;
-}
-
-static void put(const char *path, const char *text) {
-    int fd = open(path,O_CREAT|O_TRUNC|O_WRONLY,0600);
-    assert(fd >= 0 && write(fd,text,strlen(text)) == (ssize_t)strlen(text) && !close(fd));
 }
 
 // The value.key file holds what each source must give.

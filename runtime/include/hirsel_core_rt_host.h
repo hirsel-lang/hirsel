@@ -71,7 +71,10 @@ void hirsel_core_ready(uint64_t token);
    No row admits or grows/frees carrier storage. Null operand for no operand.
    Call hirsel_core_host_stat for Stat and StatFile. */
 HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
-/* Live only. 81 OpenRegular, 82 ClassifyExecutable, 83 ReadLink,
+/* Live only. 14 Rename and 214 RenameDir take two paths of one or more components.
+   214 follows no link in them and refuses an existing target. 173 ZeroAt takes an open
+   file, a byte offset in place of name and a length in place of data.
+   81 OpenRegular, 82 ClassifyExecutable, 83 ReadLink,
    84 CreateExecutable, 85 CreateLink. Name is one component, NULL for 82. For 81 it is a
    path of one or more components, none of which may be a symlink.
    Data is an append destination for 83, a borrowed target for 85, NULL otherwise.
@@ -89,11 +92,11 @@ HirselCoreHostOutcome hirsel_core_host_io(HirselCoreContext *, uint8_t op, uint6
 HirselCoreHostOutcome hirsel_core_host_clock(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
 typedef struct { HirselCoreHostOutcome outcome; uint64_t inode; } HirselCoreStatOutcome;
 HirselCoreStatOutcome hirsel_core_host_stat(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
+/* Live only. 37 ReadAt appends to operand, 38 WriteAt writes it. Neither moves the file cursor.
+   A write reports its bytes in written, not value. */
 HirselCoreHostOutcome hirsel_core_host_at(HirselCoreContext *, uint8_t op, uint64_t handle, uint64_t at, HirselCoreBuffer *operand, uint64_t site);
 /* Shared sets: receive from a channel into a set. */
 HirselCoreHostOutcome hirsel_core_host_shared_receive(HirselCoreContext *, HirselCoreChannel *, uint64_t note, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_rename(HirselCoreContext *, uint64_t handle, HirselCoreBuffer *from, HirselCoreBuffer *to, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_rename_dir(HirselCoreContext *, uint64_t handle, HirselCoreBuffer *from, HirselCoreBuffer *to, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_sleep_until(HirselCoreContext *, uint64_t handle, uint64_t deadline_ns, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_wait_until(HirselCoreContext *, uint64_t handle, uint64_t deadline_ns, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_sleep_until_wall(HirselCoreContext *, uint64_t handle, uint64_t wall_ms, uint64_t site);
