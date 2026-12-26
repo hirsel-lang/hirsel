@@ -241,12 +241,8 @@ fn work_decode_into(
                 end,
             ) => work_append_bytes(mut w, mut dst, list.slice(string.as_bytes(s), from, end))?,
             StringEscape(c) => {
-                let mut tmp = string.new()
-                let n = char.utf8_len(c)
-                let need = work_seq_charge(bytes[u8], order.max(4u64, n))?
-                work_check(w, need)?
-                string.push_char(mut tmp, c)
-                work_append_bytes(mut w, mut dst, string.as_bytes(tmp))?
+                work_reserve_seq(mut w, mut dst, char.utf8_len(c))?
+                put_utf8_char(mut dst, c)
             },
         }
     }
@@ -443,8 +439,7 @@ pub fn parse_with(mut t: Traversal, take s: String) -> Result[DeepDocument, Deep
     let nodes = counted?
     let mut table: List[DeepNode] = list.new()
     list.try_reserve(mut table, nodes) ?=> Workspace
-    deep_fill_nodes(mut t, s, mut table)
-    list.clear(mut t.frames)
+    deep_fill_nodes(s, mut table)
     Ok(DeepDocument(source: take s, nodes: take table))
 }
 
@@ -453,9 +448,9 @@ fn deep_count_nodes(mut t: Traversal, s: String) -> Result[u64, DeepError] noall
     let mut i = 0u64
     let mut nodes = 0u64
     loop {
-        skip(s, mut i)
+        let first = next_byte(s, mut i)
         let start = i
-        let opened: u8 = match value_start(s, mut i) ?=> Syntax {
+        let opened: u8 = match value_from(s, mut i, first) ?=> Syntax {
             JsonNull => 0,
             JsonBool => 0,
             JsonString => {
@@ -501,20 +496,33 @@ fn deep_count_nodes(mut t: Traversal, s: String) -> Result[u64, DeepError] noall
     }
 }
 
-fn deep_fill_nodes(mut t: Traversal, s: String, mut table: List[DeepNode]) noalloc {
+// The count pass validated every escape. Skip its code byte, including an escaped quote.
+fn valid_string_end(s: String, start: u64) -> u64 noalloc {
+    let mut end = string_run_end(s, start + 1)
+    while at(s, end) == b'\\' {
+        end = string_run_end(s, end + 2)
+    }
+    end + 1
+}
+
+// Parent links in the preorder table double as the stack of open containers.
+fn deep_fill_nodes(s: String, mut table: List[DeepNode]) noalloc {
     let mut i = 0u64
-    let mut key_start = 0u64
-    let mut key_end = 0u64
+    let mut parent = 0u64
     loop {
-        skip(s, mut i)
-        let val_start = i
-        let parent = if list.len(t.frames) == 0 {
-            0u64
-        } else {
-            t.frames[list.len(t.frames) - 1].child
-        }
         let node_idx = list.len(table)
-        let c = at(s, i)
+        let mut key_start = 0u64
+        let mut key_end = 0u64
+        if node_idx != 0 && table[parent].kind == JsonObject {
+            skip(s, mut i)
+            key_start = i
+            key_end = valid_string_end(s, i)
+            i = key_end
+            skip(s, mut i)
+            i += 1
+        }
+        let c = next_byte(s, mut i)
+        let start = i
         let (kind, opened): (ValueKind, u8) = if c == b'n' {
             i += 4
             (JsonNull, 0)
@@ -525,7 +533,7 @@ fn deep_fill_nodes(mut t: Traversal, s: String, mut table: List[DeepNode]) noall
             i += 5
             (JsonBool, 0)
         } else if c == b'"' {
-            let _ = string_size(s, mut i)
+            i = valid_string_end(s, i)
             (JsonString, 0)
         } else if c == b'[' {
             i += 1
@@ -534,73 +542,28 @@ fn deep_fill_nodes(mut t: Traversal, s: String, mut table: List[DeepNode]) noall
             i += 1
             (JsonObject, b'}')
         } else {
-            i = number_end(s, val_start)
+            i = json_scan.valid_number_end(string.as_bytes(s), start)
             (JsonNumber, 0)
         }
+        let descend = opened != 0 && !ends(s, mut i, opened)
         let _ = list.push_within(
             mut table,
-            DeepNode(
-                kind,
-                start: val_start,
-                end: i,
-                subtree_end: node_idx + 1,
-                key_start,
-                key_end,
-                parent,
-            ),
+            DeepNode(kind, start, end: i, subtree_end: node_idx + 1, key_start, key_end, parent),
         )
-        key_start = 0
-        key_end = 0
-        if opened != 0 {
-            if ends(s, mut i, opened) {
-                table[node_idx].end = i
-                table[node_idx].subtree_end = node_idx + 1
-            } else {
-                let _ = list.push_within(
-                    mut t.frames,
-                    DeepFrame(
-                        kind: opened,
-                        phase: 0,
-                        count: 0,
-                        start: val_start,
-                        cursor: 0,
-                        child: node_idx,
-                    ),
-                )
-                if opened == b'}' {
-                    skip(s, mut i)
-                    key_start = i
-                    let _ = string_size(s, mut i)
-                    key_end = i
-                    skip(s, mut i)
-                    i += 1
-                }
-                continue
-            }
+        if descend {
+            parent = node_idx
+            continue
         }
-        while list.len(t.frames) != 0 {
-            let top = t.frames[list.len(t.frames) - 1]
-            skip(s, mut i)
-            if at(s, i) == top.kind {
-                i += 1
-                table[top.child].end = i
-                table[top.child].subtree_end = list.len(table)
-                let _ = list.pop(mut t.frames)
-            } else {
-                i += 1
-                if top.kind == b'}' {
-                    skip(s, mut i)
-                    key_start = i
-                    let _ = string_size(s, mut i)
-                    key_end = i
-                    skip(s, mut i)
-                    i += 1
-                }
-                break
-            }
-        }
-        if list.len(t.frames) == 0 {
+        if node_idx == 0 {
             return
+        }
+        while !more_items(s, mut i) {
+            table[parent].end = i
+            table[parent].subtree_end = list.len(table)
+            if parent == 0 {
+                return
+            }
+            parent = table[parent].parent
         }
     }
 }
@@ -725,8 +688,7 @@ pub fn parse_tree_with[T, E](
                 built = Some(make(Num(take spelling)))
             },
             JsonString => {
-                let _ = string_size(s, mut i) ?=> |e| wrap(Syntax(e))
-                let value = decode_string(s, value_at + 1) ?=> |e| wrap(Syntax(e))
+                let value = tree_string(s, mut i) ?=> |e| wrap(Syntax(e))
                 built = Some(make(Str(take value)))
             },
             JsonArray => if ends(s, mut i, b']') {
@@ -738,8 +700,7 @@ pub fn parse_tree_with[T, E](
             JsonObject => if ends(s, mut i, b'}') {
                 built = Some(make(Obj(map.new())))
             } else {
-                let (start, _, _) = member_name(s, mut i) ?=> |e| wrap(Syntax(e))
-                let key = decode_string(s, start) ?=> |e| wrap(Syntax(e))
+                let key = tree_key(s, mut i) ?=> |e| wrap(Syntax(e))
                 list.push(mut stack, DeepTreeObj(map.new(), take key))
                 continue
             },
@@ -773,8 +734,7 @@ pub fn parse_tree_with[T, E](
                     if after_item(s, mut i, b'}') ?=> |e| wrap(Syntax(e)) {
                         current = make(Obj(take ms))
                     } else {
-                        let (start, _, _) = member_name(s, mut i) ?=> |e| wrap(Syntax(e))
-                        let next_key = decode_string(s, start) ?=> |e| wrap(Syntax(e))
+                        let next_key = tree_key(s, mut i) ?=> |e| wrap(Syntax(e))
                         list.push(mut stack, DeepTreeObj(take ms, take next_key))
                         break
                     }
