@@ -38,15 +38,84 @@ pub type Reference {
 // locations as part of decoding so hashing uses the same parsed fields.
 pub type Encoding = Variant(u64) | Length(u64) | IndexAt(u64)
 
-pub type Formal {
-    mode: u8,
-    at: u64,
-    loan: u8,
-    access: source.borrow_contract.ParamAccess,
+pub type PlaceLoan: key =
+    PlaceMut
+    | PlaceView
+    | PlaceTake
+    | PlacePartial(source.borrow_contract.ParamAccess)
+
+pub type PointerLoan: plain + key = PointerMut | PointerView | PointerTake
+
+pub type ParamSpec: key =
+    ParamValue(u64)
+    | ParamPlace(u64, PlaceLoan)
+    | ParamOwn(u32)
+    | ParamPointer(u32, PointerLoan)
+
+pub type ReturnSpec: plain + key = ReturnValue(u64) | ReturnOwn(u32) | ReturnBorrow(u32)
+
+fn owns_result(p: ReturnSpec) -> bool {
+    match p {
+        ReturnOwn(_) => true,
+        _ => false
+    }
 }
 
-fn empty_access() -> source.borrow_contract.ParamAccess {
-    source.borrow_contract.ParamAccess(reads: list.new(), writes: list.new())
+fn is_value_param(p: ParamSpec) -> bool {
+    match p {
+        ParamValue(_) => true,
+        _ => false
+    }
+}
+
+fn is_place(p: ParamSpec) -> bool {
+    match p {
+        ParamPlace(..) => true,
+        _ => false
+    }
+}
+
+fn is_mut_place(p: ParamSpec) -> bool {
+    match p {
+        ParamPlace(_, PlaceMut) => true,
+        _ => false
+    }
+}
+
+fn mut_loan(p: ParamSpec) -> bool {
+    match p {
+        ParamPlace(_, PlaceMut) | ParamPointer(_, PointerMut) => true,
+        _ => false
+    }
+}
+
+fn view_loan(p: ParamSpec) -> bool {
+    match p {
+        ParamPlace(_, PlaceView) | ParamPointer(_, PointerView) => true,
+        ParamPlace(_, PlacePartial(access)) => list.is_empty(access.writes),
+        _ => false,
+    }
+}
+
+fn writes_loan(p: ParamSpec) -> bool {
+    match p {
+        ParamPlace(_, PlacePartial(access)) => !list.is_empty(access.writes),
+        _ => mut_loan(p),
+    }
+}
+
+fn takes_loan(p: ParamSpec) -> bool {
+    match p {
+        ParamPlace(_, PlaceTake) | ParamPointer(_, PointerTake) => true,
+        _ => false
+    }
+}
+
+fn partial_access(p: ParamSpec) -> Option[View[source.borrow_contract.ParamAccess]] in p {
+    match view p {
+        ParamPlace(_, PlacePartial(a)) => Some(a),
+        _ => None,
+    }
 }
 
 pub type Anchor {
@@ -89,12 +158,12 @@ pub type ShapeRow {
     presentation: Option[u64],
 }
 
-pub type SignatureReturn = Diverges | Returns(values: List[Formal], dest: Option[u32])
+pub type SignatureReturn = Diverges | Returns(values: List[ReturnSpec], dest: Option[u32])
 
 pub type SignatureRow {
     wire: RowWire,
     encoding: List[Encoding],
-    params: List[Formal],
+    params: List[ParamSpec],
     outcome: SignatureReturn,
     anchors: List[Anchor],
 }
@@ -548,6 +617,44 @@ fn shape_row(
     ))
 }
 
+fn place_loan(
+    raw: Bytes,
+    mut at: u64,
+    mut d: Debit,
+    mut r: RowRead,
+) -> Result[PlaceLoan, AdmissionError] {
+    match variant(raw, mut at, mut r, source.borrow_contract.LOAN_PARTIAL, "unknown Loan tag")? {
+        0 => return Ok(PlaceMut),
+        1 => return Ok(PlaceView),
+        2 => return Ok(PlaceTake),
+        _ => {},
+    }
+    let avail = d.limits.decoded_bytes - d.decoded
+    let max_paths = avail / 24
+    let max_depth = avail / 4
+    let decoded = match source.borrow_contract.decode_param_access(
+        raw,
+        mut at,
+        max_paths,
+        max_depth,
+    ) {
+        Ok(take a) => take a,
+        Error(why) => {
+            if why == "partial loan exceeds path budget" {
+                return Error(over(d, DecodeBytes, d.limits.decoded_bytes, d.limits.decoded_bytes))
+            }
+            return Error(InvalidCoreIr(why))
+        },
+    }
+    for path in decoded.reads {
+        charge(mut d, 24 + list.len(path) * 4)?
+    }
+    for path in decoded.writes {
+        charge(mut d, 24 + list.len(path) * 4)?
+    }
+    Ok(PlacePartial(take decoded))
+}
+
 fn signature_row(
     raw: Bytes,
     mut at: u64,
@@ -555,70 +662,44 @@ fn signature_row(
     mut r: RowRead,
     g: u64,
 ) -> Result[SignatureRow, AdmissionError] {
-    let mut params: List[Formal] = list.new()
+    let mut params: List[ParamSpec] = list.new()
     let n = table_vector(raw, mut at, d, mut r, 3)?
     for i in 0u64 .. n {
         let t = variant(raw, mut at, mut r, 3, "unknown Param tag")?
         let start = at
-        if t == 0 {
-            let _ = lane_type(raw, mut at, mut r, true)?
-        } else if t == 1 {
-            place_type(raw, mut at, mut r, false)?
-        } else {
-            reference(raw, mut at, mut r, PointeeRef)?
-        }
-        let max_loan = if t == 1 {
-            source.borrow_contract.LOAN_PARTIAL
-        } else {
-            2u8
-        }
-        let loan = if t == 1 || t == 3 {
-            variant(raw, mut at, mut r, max_loan, "unknown Loan tag")?
-        } else {
-            0u8
-        }
-        let access = if t == 1 && loan == source.borrow_contract.LOAN_PARTIAL {
-            let avail = d.limits.decoded_bytes - d.decoded
-            let max_paths = avail / 24
-            let max_depth = avail / 4
-            let decoded = match source.borrow_contract.decode_param_access(
-                raw,
-                mut at,
-                max_paths,
-                max_depth,
-            ) {
-                Ok(take a) => take a,
-                Error(why) => {
-                    if why == "partial loan exceeds path budget" {
-                        return Error(over(
-                            d,
-                            DecodeBytes,
-                            d.limits.decoded_bytes,
-                            d.limits.decoded_bytes,
-                        ))
+        let param = match t {
+            0 => {
+                let _ = lane_type(raw, mut at, mut r, true)?
+                ParamValue(start)
+            },
+            1 => {
+                place_type(raw, mut at, mut r, false)?
+                ParamPlace(start, place_loan(raw, mut at, mut d, mut r)?)
+            },
+            _ => {
+                reference(raw, mut at, mut r, PointeeRef)?
+                let id = r.refs[list.len(r.refs) - 1].id
+                if t == 2 {
+                    ParamOwn(id)
+                } else {
+                    let loan = match variant(raw, mut at, mut r, 2, "unknown Loan tag")? {
+                        0 => PointerMut,
+                        1 => PointerView,
+                        _ => PointerTake,
                     }
-                    return Error(InvalidCoreIr(why))
-                },
-            }
-            for path in decoded.reads {
-                charge(mut d, 24 + list.len(path) * 4)?
-            }
-            for path in decoded.writes {
-                charge(mut d, 24 + list.len(path) * 4)?
-            }
-            take decoded
-        } else {
-            empty_access()
+                    ParamPointer(id, loan)
+                }
+            },
         }
         row(mut d, i, 12)?
-        list.push(mut params, Formal(mode: t, at: start, loan: loan, access: take access))
+        list.push(mut params, take param)
     }
-    let mut returns: List[Formal] = list.new()
+    let mut returns: List[ReturnSpec] = list.new()
     let results = table_vector(raw, mut at, d, mut r, 3)?
     for i in 0u64 .. results {
         let t = variant(raw, mut at, mut r, 2, "unknown Result_ tag")?
         let start = at
-        if t == 0 {
+        let result = if t == 0 {
             // A Value(Ptr) still has a global index on the body wire.
             // Only Own and Borrow participate in result pool remapping
             // and layout or closure reachability (Result_::pt).
@@ -626,11 +707,18 @@ fn signature_row(
                 let last = list.len(r.refs) - 1
                 r.refs[last].kind = ResultPtrRef
             }
+            ReturnValue(start)
         } else {
             reference(raw, mut at, mut r, PointeeRef)?
+            let id = r.refs[list.len(r.refs) - 1].id
+            if t == 1 {
+                ReturnOwn(id)
+            } else {
+                ReturnBorrow(id)
+            }
         }
         row(mut d, i, 8)?
-        list.push(mut returns, Formal(mode: t, at: start, loan: 0, access: empty_access()))
+        list.push(mut returns, result)
     }
     let mut dest: Option[u32] = None
     if flag(raw, mut at)? {
@@ -851,6 +939,16 @@ fn carried_at(raw: Bytes, row: ShapeRow) -> Result[u64, AdmissionError] {
     )
 }
 
-fn scalar_formal(raw: Bytes, p: Formal, tag: u8) -> bool {
-    p.mode == 0 && raw[p.at] == 0 && raw[p.at + 1] == tag
+fn scalar_param(raw: Bytes, p: ParamSpec, tag: u8) -> bool {
+    let ParamValue(at) = p else {
+        return false
+    }
+    raw[at] == 0 && raw[at + 1] == tag
+}
+
+fn scalar_return(raw: Bytes, p: ReturnSpec, tag: u8) -> bool {
+    let ReturnValue(at) = p else {
+        return false
+    }
+    raw[at] == 0 && raw[at + 1] == tag
 }

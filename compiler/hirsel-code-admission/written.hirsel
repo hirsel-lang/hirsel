@@ -1,5 +1,288 @@
-// Track writes to exact projections. A parent can cover a child and
-// vice versa at a read, but the control-flow meet is on exact paths.
+// Partial writes are permissions (including permission to read). Only a
+// store before any read, on every normal return, can supply a missing input.
+type InitialUse: plain + key = NeedsInput | Preserves | Initializes
+
+type InitEffects = Map[(u64, u64, u64), InitialUse]
+
+fn partial_writes(sig: SignatureRow) -> bool {
+    for p in sig.params {
+        if let Some(a) = partial_access(p) && !list.is_empty(a.writes) {
+            return true
+        }
+    }
+    false
+}
+
+// Visit direct partial callees first. Unavailable bodies and recursive
+// back edges retain the conservative input requirement.
+fn partial_order(raw: Bytes, m: Module, mut d: Debit) -> Result[List[u64], AdmissionError] {
+    let n = list.len(m.functions)
+    let mut order: List[u64] = []
+    let mut seen: Bytes = []
+    for sig in m.tables.signatures {
+        if partial_writes(sig) {
+            charge(mut d, 25 * n)?
+            seen = filled(n, 0)
+            order = list.with_capacity(n)
+            break
+        }
+    }
+    if list.is_empty(seen) {
+        return Ok(take order)
+    }
+    let mut stack: List[(u64, u64)] = list.with_capacity(n)
+    for root in 0u64 .. n {
+        if seen[root] != 0 {
+            continue
+        }
+        seen[root] = 1
+        list.push(mut stack, (root, 0))
+        while let Some((f, start)) = list.pop(mut stack) {
+            let mut descend = false
+            if let Some(b) = view m.functions[f].body {
+                for j in start .. list.len(b.calls) {
+                    let c = view b.calls[j]
+                    if raw[c.row.start] != 0 {
+                        continue
+                    }
+                    let to: u64 = int.widen(c.row.refs[0].id)
+                    if seen[to] != 0 || !partial_writes(call_sig(m, c)) {
+                        continue
+                    }
+                    seen[to] = 1
+                    list.push(mut stack, (f, j + 1))
+                    list.push(mut stack, (to, 0))
+                    descend = true
+                    break
+                }
+            }
+            if !descend {
+                list.push(mut order, f)
+            }
+        }
+    }
+    d.decoded -= 17 * n
+    Ok(take order)
+}
+
+fn partial_effect(c: Call, effects: InitEffects, k: u64, j: u64) -> InitialUse {
+    if c.row.refs[0].kind == FunctionRef {
+        let f: u64 = int.widen(c.row.refs[0].id)
+        if let Some(effect) = map.get(effects, (f, k, j)) {
+            return effect
+        }
+    }
+    NeedsInput
+}
+
+fn nested_use(
+    raw: Bytes,
+    m: Module,
+    c: Call,
+    effects: InitEffects,
+    arg: u64,
+    prefix: List[u32],
+    path: List[u32],
+) -> InitialUse {
+    let sig = call_sig(m, c)
+    let dest = if option.is_some(sig_dest(sig)) {
+        1u64
+    } else {
+        0u64
+    }
+    if arg < c.args {
+        return NeedsInput
+    }
+    if arg < c.args + dest {
+        return if source.borrow_contract.path_is_prefix(prefix, path) {
+            Initializes
+        } else {
+            Preserves
+        }
+    }
+    let skip = if raw[c.row.start] == 4 {
+        1u64
+    } else {
+        0u64
+    }
+    let k = arg - c.args - dest + skip
+    let Some(a) = partial_access(sig.params[k]) else {
+        return NeedsInput
+    }
+    if list.len(path) < list.len(prefix) {
+        return NeedsInput
+    }
+    let rest = list.slice(path, list.len(prefix), list.len(path))
+    for r in a.reads {
+        if source.borrow_contract.path_overlaps(rest, r) {
+            return NeedsInput
+        }
+    }
+    let mut use = Preserves
+    for j in 0u64 .. list.len(a.writes) {
+        let w = view a.writes[j]
+        if !source.borrow_contract.path_overlaps(rest, w) {
+            continue
+        }
+        match partial_effect(c, effects, k, j) {
+            NeedsInput => return NeedsInput,
+            Initializes if source.borrow_contract.path_is_prefix(w, rest) => {
+                use = Initializes
+            },
+            _ => {},
+        }
+    }
+    use
+}
+
+fn initial_operand(
+    prov: PartialProv,
+    param: u64,
+    path: List[u32],
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    inst: Instruction,
+    arg: u64,
+    effects: InitEffects,
+) -> InitialUse {
+    let Tracked(origins, mixed) = view prov else {
+        return Preserves
+    }
+    for o in origins {
+        if int.widen(o.param) != param || !source.borrow_contract.path_overlaps(o.path, path) {
+            continue
+        }
+        if inst.opcode == 11 && !o.beyond {
+            continue
+        }
+        if o.beyond || mixed || list.len(origins) != 1 {
+            return NeedsInput
+        }
+        if inst.opcode == 17 {
+            let c = view b.calls[int.widen(inst.operands.refs[0].id)]
+            return nested_use(raw, m, c, effects, arg, o.path, path)
+        }
+        let store = match inst.opcode {
+            13 | 22 | 25 | 42 | 44 | 54 | 55 => arg == 0,
+            57 => arg == 1,
+            _ => false,
+        }
+        if !store {
+            return NeedsInput
+        }
+        if source.borrow_contract.path_is_prefix(o.path, path) {
+            return Initializes
+        }
+    }
+    Preserves
+}
+
+fn visit_unwritten(mut seen: Bytes, mut queue: List[u64], to: u64) {
+    if seen[to] == 0 {
+        seen[to] = 1
+        list.push(mut queue, to)
+    }
+}
+
+// Explore exactly the blocks reachable without a covering store. A
+// failing instruction transfers to its handler before its writes.
+fn initial_use(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    addresses: List[PartialProv],
+    values: List[PartialProv],
+    effects: InitEffects,
+    param: u64,
+    path: List[u32],
+    mut spent: u64,
+    mut d: Debit,
+) -> Result[InitialUse, AdmissionError] {
+    let n = list.len(b.blocks)
+    charge(mut d, 9 * n)?
+    let mut seen = filled(n, 0)
+    let mut queue: List[u64] = list.with_capacity(n)
+    visit_unwritten(mut seen, mut queue, 0)
+    let mut has_store = false
+    let mut result = Initializes
+    while let Some(bi) = list.pop(mut queue) {
+        let block = view b.blocks[bi]
+        let mut stored = false
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let refs = if inst.opcode == 17 {
+                view b.calls[int.widen(inst.operands.refs[0].id)].row.refs
+            } else {
+                view inst.operands.refs
+            }
+            spend(mut spent, 1 + list.len(refs))?
+            if let Some(to) = fail_target(b, inst) {
+                visit_unwritten(mut seen, mut queue, to)
+            }
+            for j in 0u64 .. list.len(refs) {
+                let r = view refs[j]
+                if r.kind != AddressRef && r.kind != ValueRef {
+                    continue
+                }
+                if r.kind == ValueRef {
+                    if inst.opcode == 17 {
+                        if j >= b.calls[int.widen(inst.operands.refs[0].id)].results.start {
+                            continue
+                        }
+                    } else if j < inst.results {
+                        continue
+                    }
+                }
+                let prov = if r.kind == AddressRef {
+                    view addresses[int.widen(r.id)]
+                } else {
+                    view values[int.widen(r.id)]
+                }
+                match initial_operand(prov, param, path, raw, m, b, inst, j, effects) {
+                    NeedsInput => return Ok(NeedsInput),
+                    Initializes => {
+                        stored = true
+                    },
+                    Preserves => {},
+                }
+            }
+            if stored {
+                break
+            }
+        }
+        if stored {
+            has_store = true
+            continue
+        }
+        if block.term.opcode == 3 {
+            result = Preserves
+        }
+        for r in block.term.row.refs {
+            if r.kind == EdgeRef || r.kind == BlockRef {
+                visit_unwritten(mut seen, mut queue, successor(b, r))
+            } else if r.kind == AddressRef {
+                if let Tracked(origins, _) = view addresses[int.widen(r.id)] {
+                    for o in origins {
+                        if int.widen(o.param) == param
+                            && source.borrow_contract.path_overlaps(o.path, path) {
+                            return Ok(NeedsInput)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(
+        if has_store {
+            result
+        } else {
+            Preserves
+        },
+    )
+}
+
+// Track writes to exact projections. The control-flow meet is on exact paths.
 type Touched {
     reads: List[u64],
     writes: List[u64],
@@ -48,11 +331,142 @@ fn touch_place(
     Ok(())
 }
 
+fn inline_record(raw: Bytes, field: Span) -> Result[Option[u32], AdmissionError] {
+    if raw[field.start] != 1 {
+        return Ok(None)
+    }
+    let mut at = field.start + 1
+    Ok(Some(index(raw, mut at)?))
+}
+
+fn record_slot(mut p: Places, node: u64, shape: u32, mut d: Debit) -> Result[(), AdmissionError] {
+    if option.is_none(map.get(p.partial_records, node)) {
+        charge(mut d, 48)?
+        map.insert(mut p.partial_records, node, shape)
+    }
+    Ok(())
+}
+
+// The callee can name a field the caller never addresses explicitly.
+fn partial_slots(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    c: Call,
+    sig: SignatureRow,
+    mut p: Places,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let first = c.args
+        + if option.is_some(sig_dest(sig)) {
+            1u64
+        } else {
+            0u64
+        }
+    let skip = if raw[c.row.start] == 4 {
+        1u64
+    } else {
+        0u64
+    }
+    for i in first .. c.results.start {
+        let arg = view c.row.refs[i]
+        if arg.kind != AddressRef {
+            continue
+        }
+        let Some(access) = partial_access(sig.params[i - first + skip]) else {
+            continue
+        }
+        let addr: u64 = int.widen(arg.id)
+        if p.addresses[addr].slot.indexed {
+            continue
+        }
+        let Some(base) = slot_node(p.addresses[addr]) else {
+            continue
+        }
+        let Declared(shape) = storage_type(raw, b.addresses[addr].place_at)? else {
+            continue
+        }
+        let root = p.roots[base]
+        if let Declared(t) = storage_type(raw, b.slots[root].place_at)? {
+            record_slot(mut p, root, t, mut d)?
+        }
+        record_slot(mut p, base, shape, mut d)?
+        for i in 0u64 .. (list.len(access.reads) + list.len(access.writes)) {
+            let path = if i < list.len(access.reads) {
+                view access.reads[i]
+            } else {
+                view access.writes[i - list.len(access.reads)]
+            }
+            let mut node = base
+            for field in path {
+                node = slot_step(mut p, node, StepField(field), mut d)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn partial_records(
+    raw: Bytes,
+    m: Module,
+    mut p: Places,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    if map.is_empty(p.partial_records) {
+        return Ok(())
+    }
+    for i in 0u64 .. list.len(p.paths) {
+        let SlotAt(parent: parent, step: StepField(field)) = p.paths[i] else {
+            continue
+        }
+        let Some(t) = map.get(p.partial_records, parent) else {
+            continue
+        }
+        let row = view m.tables.shapes[int.widen(t)]
+        if row.is_variant || int.widen(field) >= list.len(row.field_ranges) {
+            continue
+        }
+        if let Some(child) = inline_record(raw, row.field_ranges[int.widen(field)])? {
+            record_slot(mut p, i, child, mut d)?
+        }
+    }
+    Ok(())
+}
+
+fn touch_partial(
+    p: Places,
+    base: u64,
+    path: List[u32],
+    effect: InitialUse,
+    mut t: Touched,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    if effect == Preserves {
+        return Ok(())
+    }
+    let mut node = base
+    for field in path {
+        let next = SlotAt(parent: node, step: StepField(field))
+        node = option.unwrap(map.get(p.ids, next))
+    }
+    if let Some(id) = map.get(p.partial_records, node) && p.empty[int.widen(id)] != 0 {
+        return Ok(())
+    }
+    charge(mut d, 32)?
+    if effect == NeedsInput {
+        list.push(mut t.reads, node)
+    } else {
+        list.push(mut t.writes, node)
+    }
+    Ok(())
+}
+
 fn touches(
     raw: Bytes,
     m: Module,
     b: LocalBody,
     p: Places,
+    effects: InitEffects,
     inst: Instruction,
     mut t: Touched,
     mut d: Debit,
@@ -91,8 +505,32 @@ fn touches(
                     continue
                 }
                 let index = i - call.args
-                let write = index < dest || sig.params[index - dest + skip].loan == 0
-                touch_place(p, arg, mut t, !write, write, false, mut d)?
+                if index < dest {
+                    touch_place(p, arg, mut t, false, true, false, mut d)?
+                    continue
+                }
+                let k = index - dest + skip
+                let param = view sig.params[k]
+                if let Some(access) = partial_access(param) {
+                    let indexed = p.addresses[int.widen(arg.id)].slot.indexed
+                    touch_place(p, arg, mut t, indexed, false, false, mut d)?
+                    if indexed {
+                        continue
+                    }
+                    let Some(base) = slot_node(p.addresses[int.widen(arg.id)]) else {
+                        continue
+                    }
+                    for path in access.reads {
+                        touch_partial(p, base, path, NeedsInput, mut t, mut d)?
+                    }
+                    for j in 0u64 .. list.len(access.writes) {
+                        let effect = partial_effect(call, effects, k, j)
+                        touch_partial(p, base, access.writes[j], effect, mut t, mut d)?
+                    }
+                } else {
+                    let write = is_mut_place(param)
+                    touch_place(p, arg, mut t, !write, write, false, mut d)?
+                }
             }
         },
         18 => touch_place(p, r[1], mut t, false, true, true, mut d)?,
@@ -147,6 +585,7 @@ fn write_facts(
     m: Module,
     b: LocalBody,
     p: Places,
+    effects: InitEffects,
     mut d: Debit,
 ) -> Result[Writes, AdmissionError] {
     let slots = list.len(b.slots)
@@ -202,7 +641,7 @@ fn write_facts(
         }
         let reads = list.len(w.touched.reads)
         let writes = list.len(w.touched.writes)
-        let reset = touches(raw, m, b, p, inst, mut w.touched, mut d)?
+        let reset = touches(raw, m, b, p, effects, inst, mut w.touched, mut d)?
         list.push(mut w.insts, Touch(reads: reads, writes: writes, reset: reset))
     }
     list.push(
@@ -375,7 +814,67 @@ fn write_guards(
     Ok(take next)
 }
 
+// Only an entire record or all its nonempty fields suffice for a record
+// read. Interning gives every child a higher index than its parent.
+fn record_written(
+    raw: Bytes,
+    m: Module,
+    p: Places,
+    nodes: List[u64],
+    now: List[u64],
+    target: u64,
+    mut complete: Bytes,
+) -> Result[bool, AdmissionError] {
+    for k in nodes {
+        complete[k] = 0
+    }
+    let mut i = list.len(nodes)
+    while i != 0 {
+        i -= 1
+        let k = nodes[i]
+        if k < target {
+            break
+        }
+        let mut done = ((now[k / 64] >> (k % 64)) & 1) != 0
+        if !done {
+            if let Some(
+                t,
+            ) = map.get(p.partial_records, k) && !m.tables.shapes[int.widen(t)].is_variant {
+                let fields = view m.tables.shapes[int.widen(t)].field_ranges
+                done = true
+                for j in 0u64 .. list.len(fields) {
+                    if let Some(
+                        id,
+                    ) = inline_record(raw, fields[j])? && p.empty[int.widen(id)] != 0 {
+                        continue
+                    }
+                    let child = SlotAt(parent: k, step: StepField(int.narrow(j)))
+                    if let Some(n) = map.get(p.ids, child) && complete[n] != 0 {
+                        continue
+                    }
+                    done = false
+                    break
+                }
+            } else {
+                done = complete[k] != 0
+            }
+        }
+        complete[k] = if done {
+            1u8
+        } else {
+            0u8
+        }
+        if let SlotAt(parent: parent, ..) = p.paths[k] && done {
+            complete[parent] = 1
+        }
+    }
+    Ok(complete[target] != 0)
+}
+
 fn check_reads(
+    raw: Bytes,
+    m: Module,
+    mut complete: Bytes,
     p: Places,
     w: Writes,
     now: List[u64],
@@ -388,12 +887,17 @@ fn check_reads(
     for j in from .. to {
         let node = reads[j]
         let mut found = false
-        for k in w.by_slot[p.roots[node]] {
+        let strict = option.is_some(map.get(p.partial_records, node))
+        let nodes = view w.by_slot[p.roots[node]]
+        for k in nodes {
             if ((now[k / 64] >> (k % 64)) & 1) != 0
-                && (place_contains(p, node, k) || place_contains(p, k, node)) {
+                && (place_contains(p, k, node) || (!strict && place_contains(p, node, k))) {
                 found = true
                 break
             }
+        }
+        if !found && strict {
+            found = record_written(raw, m, p, nodes, now, node, mut complete)?
         }
         if !found {
             return Error(invalid_block(
@@ -410,6 +914,7 @@ fn written(
     m: Module,
     b: LocalBody,
     p: Places,
+    effects: InitEffects,
     f: u64,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
@@ -417,7 +922,12 @@ fn written(
         return Ok(())
     }
     let held = d.decoded
-    let w = write_facts(raw, m, b, p, mut d)?
+    let w = write_facts(raw, m, b, p, effects, mut d)?
+    let mut complete: Bytes = []
+    if !map.is_empty(p.partial_records) {
+        charge(mut d, list.len(p.paths))?
+        complete = filled(list.len(p.paths), 0)
+    }
     let mut guards: List[List[u64]] = list.new()
     let base = d.decoded
     loop {
@@ -440,6 +950,9 @@ fn written(
             let block = view b.blocks[bi]
             for i in block.insts.start .. block.insts.end {
                 check_reads(
+                    raw,
+                    m,
+                    mut complete,
                     p,
                     w,
                     now,
@@ -458,7 +971,19 @@ fn written(
                     }
                     let mut t = Touched(reads: list.new(), writes: list.new())
                     touch_place(p, r, mut t, true, false, false, mut d)?
-                    check_reads(p, w, now, t.reads, 0, list.len(t.reads), f, bi)?
+                    check_reads(
+                        raw,
+                        m,
+                        mut complete,
+                        p,
+                        w,
+                        now,
+                        t.reads,
+                        0,
+                        list.len(t.reads),
+                        f,
+                        bi,
+                    )?
                 }
             }
         }

@@ -148,6 +148,7 @@ type SlotTarget: plain + key {
 type SlotPath: plain + key {
     target: Option[SlotTarget],
     deref: Option[u64],
+    indexed: bool,
 }
 
 type LocalPlace {
@@ -179,6 +180,9 @@ type Places {
     paths: List[SlotNode],
     roots: List[u64],
     addresses: List[LocalPlace],
+    ids: Map[SlotNode, u64],
+    partial_records: Map[u64, u32],
+    empty: Bytes,
 }
 
 fn place_contains(p: Places, parent: u64, child: u64) -> bool {
@@ -1165,6 +1169,26 @@ fn walked_address(
     Ok(take item)
 }
 
+fn slot_step(
+    mut p: Places,
+    parent: u64,
+    step: PathStep,
+    mut d: Debit,
+) -> Result[u64, AdmissionError] {
+    let next = SlotAt(parent: parent, step: step)
+    if let Some(k) = map.get(p.ids, next) {
+        return Ok(k)
+    }
+    let k = list.len(p.paths)
+    row(mut d, k, 32)?
+    charge(mut d, 64)?
+    let root = p.roots[parent]
+    list.push(mut p.roots, root)
+    list.push(mut p.paths, next)
+    map.insert(mut p.ids, next, k)
+    Ok(k)
+}
+
 fn local_places(
     raw: Bytes,
     m: Module,
@@ -1192,19 +1216,21 @@ fn local_places(
         paths: list.new(),
         roots: list.new(),
         addresses: list.with_capacity(list.len(walked)),
+        ids: map.new(),
+        partial_records: map.new(),
+        empty: empty_records(raw, m, mut d)?,
     )
-    let mut ids: Map[SlotNode, u64] = map.new()
     for s in 0u64 .. n {
         row(mut d, s, 32)?
         list.push(mut p.paths, SlotRoot(s))
         list.push(mut p.roots, s)
     }
-    let empty = empty_records(raw, m, mut d)?
     for i in 0u64 .. list.len(b.addresses) {
         let a = view b.addresses[i]
         let base = view a.refs[0]
         let mut node: Option[u64] = None
         let mut deref: Option[u64] = None
+        let mut indexed = false
         if base.kind == SlotRef {
             node = Some(int.widen(base.id))
         } else if base.kind == AddressRef {
@@ -1215,6 +1241,7 @@ fn local_places(
                 None
             }
             deref = prior.deref
+            indexed = prior.indexed
         }
         let mut at = base.end
         let count = number(raw, mut at)?
@@ -1230,6 +1257,7 @@ fn local_places(
                 },
                 StepIndex(_) | StepElement(_) | StepByteOffset(_) => {
                     cut = true
+                    indexed = true
                 },
                 StepField(_) | StepCase(_, _) | StepSeqWord(_) => {
                     if cut {
@@ -1238,26 +1266,14 @@ fn local_places(
                     let Some(parent) = node else {
                         continue
                     }
-                    let next_node = SlotAt(parent: parent, step: step)
-                    if let Some(k) = map.get(ids, next_node) {
-                        node = Some(k)
-                    } else {
-                        let k = list.len(p.paths)
-                        row(mut d, k, 32)?
-                        charge(mut d, 64)?
-                        let root = p.roots[parent]
-                        list.push(mut p.roots, root)
-                        list.push(mut p.paths, next_node)
-                        map.insert(mut ids, next_node, k)
-                        node = Some(k)
-                    }
+                    node = Some(slot_step(mut p, parent, step, mut d)?)
                 },
             }
         }
         let declared = storage_type(raw, a.place_at)?
         let target = if let Some(k) = node {
             let is_empty = if let Declared(t) = declared {
-                empty[int.widen(t)] != 0
+                p.empty[int.widen(t)] != 0
             } else {
                 false
             }
@@ -1267,7 +1283,10 @@ fn local_places(
         }
         list.push(
             mut p.addresses,
-            LocalPlace(walked: clone(walked[i]), slot: SlotPath(target: target, deref: deref)),
+            LocalPlace(
+                walked: clone(walked[i]),
+                slot: SlotPath(target: target, deref: deref, indexed: indexed),
+            ),
         )
     }
     for anchor in sig.anchors {
@@ -1280,7 +1299,11 @@ fn local_places(
             p.carries = true
         }
         if inst.opcode == 17 {
-            let callee = call_sig(m, b.calls[int.widen(inst.operands.refs[0].id)])
+            let call = view b.calls[int.widen(inst.operands.refs[0].id)]
+            let callee = call_sig(m, call)
+            if n != 0 {
+                partial_slots(raw, m, b, call, callee, mut p, mut d)?
+            }
             for anchor in callee.anchors {
                 if anchor.source == 1 {
                     p.carries = true
@@ -1319,6 +1342,7 @@ fn local_places(
             map.insert(mut p.unwraps, r[0].id, r[1].id)
         }
     }
+    partial_records(raw, m, mut p, mut d)?
     index_words(raw, m, b, mut p, f, mut d)?
     if p.carries {
         index_carriers(raw, m, b, sig, mut p, mut d)?

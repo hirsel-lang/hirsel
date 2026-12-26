@@ -20,7 +20,8 @@ type RuntimeWord: key =
     | PairList
     | SecretList
     | TicketList
-    | RowAddress(u32, u8)
+    | RowInput(u32)
+    | RowOutput(u32)
     | ChannelBatch(u32)
     | NodeWord(u8, u32, bool)
     | BindDescriptor(u32)
@@ -75,83 +76,99 @@ fn runtime_plain(
     Ok(layout.size >= size)
 }
 
-fn runtime_word(
+fn runtime_param(
     raw: Bytes,
     m: Module,
     layouts: List[Option[SizeAlign]],
-    p: Formal,
-    result: bool,
+    p: ParamSpec,
     want: RuntimeWord,
     mut d: Debit,
 ) -> Result[bool, AdmissionError] {
     if let RtScalar(tag) = want {
-        return Ok(scalar_formal(raw, p, tag))
+        return Ok(scalar_param(raw, p, tag))
     }
-    if let RowAddress(id, loan) = want {
-        return Ok(
-            !result && p.mode == 1 && p.loan == loan && storage_type(raw, p.at)? == Declared(id),
-        )
+    if let RowInput(id) = want {
+        return row_param(raw, p, PlaceTake, int.widen(id))
+    }
+    if let RowOutput(id) = want {
+        return row_param(raw, p, PlaceMut, int.widen(id))
     }
     if let ChannelBatch(item) = want {
-        if result || p.mode != 1 || p.loan != 0 {
+        let ParamPlace(at, PlaceMut) = p else {
             return Ok(false)
         }
-        let Declared(id) = storage_type(raw, p.at)? else {
+        let Declared(id) = storage_type(raw, at)? else {
             return Ok(false)
         }
         return channel_batch(raw, m, id, item)
     }
-    let held_mode = if result {
-        1u8
-    } else {
-        3u8
+    let id = match want {
+        NodeWord(_, _, true) => {
+            let ParamOwn(pt) = p else {
+                return Ok(false)
+            }
+            pt
+        },
+        WritePlain(_) | PlaceOutput(_) => {
+            let ParamPointer(pt, PointerMut) = p else {
+                return Ok(false)
+            }
+            pt
+        },
+        _ => {
+            let ParamPointer(pt, PointerView) = p else {
+                return Ok(false)
+            }
+            pt
+        },
     }
+    runtime_pointee(raw, m, layouts, id, want, mut d)
+}
+
+fn runtime_return(
+    raw: Bytes,
+    m: Module,
+    layouts: List[Option[SizeAlign]],
+    result: ReturnSpec,
+    want: RuntimeWord,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    if let RtScalar(tag) = want {
+        return Ok(scalar_return(raw, result, tag))
+    }
+    let ReturnOwn(id) = result else {
+        return Ok(false)
+    }
+    match want {
+        RowInput(_) | RowOutput(_) | ChannelBatch(_) | NoteSender => Ok(false),
+        _ => runtime_pointee(raw, m, layouts, id, want, mut d),
+    }
+}
+
+fn runtime_pointee(
+    raw: Bytes,
+    m: Module,
+    layouts: List[Option[SizeAlign]],
+    id: u32,
+    want: RuntimeWord,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
     if let ConnWord(item) = want {
         return Ok(
-            token_argument(raw, m, p, 10, Some(item), held_mode)?
-                || token_argument(raw, m, p, 11, Some(item), held_mode)?,
+            runtime_token(raw, m, id, 10, Some(item)) || runtime_token(raw, m, id, 11, Some(item)),
         )
     }
     if let TokenWord(kind, item) = want {
-        return token_argument(raw, m, p, kind, Some(item), held_mode)
+        return Ok(runtime_token(raw, m, id, kind, Some(item)))
     }
     if let HandleWord(kind) = want {
-        return token_argument(raw, m, p, kind, None, held_mode)
+        return Ok(runtime_token(raw, m, id, kind, None))
     }
     if want == NoteSender {
-        return note_sender(raw, m, p)
+        return note_sender(raw, m, id)
     }
-    if let NodeWord(tag, row, own) = want {
-        let mode = if result {
-            1u8
-        } else if own {
-            2u8
-        } else {
-            3u8
-        }
-        if p.mode != mode || (mode == 3 && p.loan != 1) {
-            return Ok(false)
-        }
-        let Pointer(id) = formal_word(raw, p)? else {
-            return Ok(false)
-        }
+    if let NodeWord(tag, row, _) = want {
         return node_word(raw, m, m.tables.pointees[int.widen(id)], tag, row)
-    }
-    if result {
-        if p.mode != 1 {
-            return Ok(false)
-        }
-    } else {
-        let loan = match want {
-            WritePlain(_) | PlaceOutput(_) => 0u8,
-            _ => 1u8,
-        }
-        if p.mode != 3 || p.loan != loan {
-            return Ok(false)
-        }
-    }
-    let Pointer(id) = formal_word(raw, p)? else {
-        return Ok(false)
     }
     let pt = view m.tables.pointees[int.widen(id)]
     let t = raw[pt.wire.start]
@@ -215,11 +232,8 @@ fn runtime_word(
 }
 
 // The host writes a u64 into the channel, so the sender's item is one u64.
-fn note_sender(raw: Bytes, m: Module, p: Formal) -> Result[bool, AdmissionError] {
-    if !token_argument(raw, m, p, 1, None, 3)? {
-        return Ok(false)
-    }
-    let Pointer(id) = formal_word(raw, p)? else {
+fn note_sender(raw: Bytes, m: Module, id: u32) -> Result[bool, AdmissionError] {
+    if !runtime_token(raw, m, id, 1, None) {
         return Ok(false)
     }
     let row = view m.tables.shapes[int.widen(m.tables.pointees[int.widen(id)].wire.refs[0].id)]
@@ -262,12 +276,12 @@ fn match_runtime(
         return Ok(false)
     }
     for i in 0u64 .. list.len(spec.params) {
-        if !runtime_word(raw, m, layouts, sig.params[i], false, spec.params[i], mut d)? {
+        if !runtime_param(raw, m, layouts, sig.params[i], spec.params[i], mut d)? {
             return Ok(false)
         }
     }
     for i in 0u64 .. list.len(spec.results) {
-        if !runtime_word(raw, m, layouts, returns[i], true, spec.results[i], mut d)? {
+        if !runtime_return(raw, m, layouts, returns[i], spec.results[i], mut d)? {
             return Ok(false)
         }
     }
