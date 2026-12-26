@@ -493,6 +493,279 @@ fn journal_crash_options() -> OpenPlan {
     options
 }
 
+fn journal_growth_width(key: u64) -> u64 {
+    if key % 8 >= 6 {
+        96u64
+    } else {
+        3000u64
+    }
+}
+
+fn journal_growth_reopen(tasks: Tasks, stop: u64) -> Result[(), Error] waits {
+    let (c, initial) = provide.clock(0, 0)
+    let mut hand = take initial
+    let mut sentinel = task.spawn(
+        tasks,
+        bytes 0,
+        c,
+        fn(clock: Clock) waits {
+            host.sleep_until(clock, 1000000000)
+        },
+    )
+    let r = provide.random(702)
+    let limit = 65536 + vopr_journal_limits().frame
+    let mut options = vopr_journal_open_plan(65536, limit)
+    options.group_commits = 10
+    let (d, mount) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(702), 8388608)
+    let mut first = open_funded(tasks, d, c, r, options)?
+    let _ = law_table(mut first, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    close(take first)?
+    options.create = false
+    let mut db = open_funded(tasks, d, c, r, options)?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let seq = file_seq(db)
+    let segment = manifest.journal_path(seq, "")?
+    let mut synced = 72u64
+    for k in 0u64 .. stop {
+        let edit = run(
+            mut db,
+            None,
+            (copy_env(rows), k),
+            fn(mut tx, input) -> Result[(), Error] {
+                put(
+                    mut tx,
+                    input.0,
+                    input.1,
+                    disk_window_value(input.1, journal_growth_width(input.1)),
+                )
+            },
+        )?
+        let Committed(done) = edit else {
+            fail("journal growth refused an admitted frame")
+        }
+        durable(mut db, done.ticket)?
+        assert(accounts(db).journal <= limit)
+        if k == 6 || k == 7 {
+            let end = file_end(db)
+            assert(journal.disk_end(d, db.store, seq)? == Some(end))
+            let idle = option.unwrap(clock.idle(mut hand))
+            assert(idle > 0 && idle < 10000000)
+            assert(manifest.disk_io(host.stat(d, segment))?.size == end)
+            if k == 7 {
+                clock.advance_to(mut hand, idle)
+                cadence_wait(mut hand, Some(10000000u64))
+                let size = manifest.disk_io(host.stat(d, segment))?.size
+                assert(size > end && size <= end * 2 && size % 4096 == 0)
+                clock.advance_to(mut hand, 10000000)
+                cadence_wait(mut hand, Some(1000000000u64))
+                synced = end
+            }
+        }
+    }
+    if stop > 50 {
+        assert(file_seq(db) > seq)
+    }
+    let id = db.store
+    let head = version(snapshot(db))
+    drop(take db)
+    let image = sim_disk_unmount(take d, take mount)
+    for keep in [false, true] {
+        let (
+            root,
+            disk,
+        ) = sim_disk_mount(tasks, c, csim_persist(image, keep), std.sim.world.plan(703), 8388608)
+        if !keep && stop <= 9 {
+            assert(journal.disk_end(root, id, seq)? == Some(synced))
+        }
+        let mut reopened = open_funded(tasks, root, c, r, options)?
+        let recovered = table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+        let capture = snapshot(reopened)
+        assert(version(capture) == head && accounts(reopened).journal <= limit)
+        let read = reader(reopened)?
+        for k in 0u64 .. stop {
+            let Some(value) = get(read, capture, recovered, k)? else {
+                fail("lost durable journal row")
+            }
+            assert(value == disk_window_value(k, journal_growth_width(k)))
+        }
+        assert(option.is_none(get(read, capture, recovered, stop)?))
+        drop(take read)
+        drop(take capture)
+        close(take reopened)?
+        let _ = sim_disk_unmount(take root, take disk)
+    }
+    task.cancel(mut sentinel)
+    let _ = task.join(take sentinel)
+    Ok(())
+}
+
+@test
+fn journal_growth_idle_sync_and_power_loss(tasks: Tasks) -> Result[(), Error] waits {
+    for stop in [7u64, 8u64, 9u64, 18u64, 19u64, 64u64] {
+        journal_growth_reopen(tasks, stop)?
+    }
+    Ok(())
+}
+
+fn journal_hold_end(take port: core.Served[DirOp], refuse: bool) -> u64 waits {
+    let mut served = take port
+    let mut held: Option[Call[DirOp]] = None
+    let mut frames = 0u64
+    let mut markers = 0u64
+    let mut syncs = 0u64
+    while let Some(take call) = provide.next(mut served) forever {
+        let reply: DirReply = match provide.dir_op(call) {
+            Open(path: 3, mode: Durable, ..) => File(1),
+            Open(path: 7, mode: Write, ..) => File(2),
+            Open(path: 7, mode: Read, ..) => File(3),
+            TryLock(file: 1) => Locked(true),
+            WriteAt(file: 1, at: 0, len: 72)
+                | WriteAt(file: 2, at: 0, len: 96)
+                | SyncDir(..)
+                | Close(..) => Done,
+            Sync(file: 2) => {
+                assert(frames == 0)
+                Done
+            },
+            WriteAt(file: 1, at: at, len: 42) => {
+                assert(frames == markers && at == 72 + frames * 42)
+                frames += 1
+                assert(frames <= 8 || (!refuse && option.is_none(held)))
+                Done
+            },
+            WriteAt(file: 2, at: 80, len: 16) => {
+                markers += 1
+                assert(frames == markers)
+                Done
+            },
+            Sync(file: 3) => {
+                syncs += 1
+                if syncs == 1 {
+                    assert(markers == 2)
+                    held = Some(take call)
+                    continue
+                }
+                assert(markers >= 8)
+                Done
+            },
+            Stat(..) => {
+                assert(markers == 8)
+                let paused = option.unwrap(replace(mut held, None))
+                let answer: DirReply = if refuse {
+                    Failed(Other(125))
+                } else {
+                    Done
+                }
+                fd_proxy_reply(mut served, take paused, answer)
+                Failed(NotFound)
+            },
+            Released(..) => continue,
+            _ => fail("unexpected operation while END was held"),
+        }
+        fd_proxy_reply(mut served, take call, reply)
+    }
+    assert(frames == markers && option.is_none(held))
+    syncs
+}
+
+@test
+fn journal_deadlines_behind_held_sync(tasks: Tasks) -> Result[(), Error] waits {
+    for refuse in [false, true] {
+        let (c, initial) = provide.clock(0, 0)
+        let mut hand = take initial
+        let mut sentinel = task.spawn(
+            tasks,
+            bytes 0,
+            c,
+            fn(clock: Clock) waits {
+                host.sleep_until(clock, 1000000000)
+            },
+        )
+        let (d, port) = provide.dir(bytes 65536)
+        let server = task.spawn(tasks, bytes 262144, take port, refuse, journal_hold_end)
+        let journal.DirJournalChannels(
+            acks: take acks,
+            received: take received,
+            ready: take ready,
+            waiting: take waiting,
+            written_send: take written,
+            synced_send: take wake,
+            synced_receive: take synced,
+            returned_send: take returned,
+            returned_receive: take recycled,
+            ..,
+        ) = result.unwrap(journal.dir_journal_channels())
+        let group = journal.group_head(65536, take recycled)
+        let id = StoreId(hi: 1, lo: 2)
+        let ctx = format.DiskContext(store: id, role: 2, seq: 7)
+        let input = journal.LogUnitStart(
+            d,
+            clock: c,
+            store: id,
+            seq: 7,
+            prev_end: 0,
+            poll_ns: DEFAULT_LOCK_POLL_NS,
+            group_bytes: 65536,
+            cadence: journal.directory_cadence(8),
+            mode: journal.EagerSegment,
+            acks: take acks,
+            ready: take ready,
+            written: take written,
+            synced: take wake,
+            returned: take returned,
+            trace: None,
+        )
+        let worker = result
+            .unwrap(journal.spawn_log(tasks, journal.log_unit_grant(65536), take input))
+        let send = result.unwrap(conn.receive(waiting))?
+        for n in 1u64 .. 10 {
+            cadence_frame(group, send, ctx, n)
+            result.unwrap(journal.seal_group(group, send, true))
+            if n < 9 {
+                cadence_ack(received, synced, n)
+            }
+            if n < 8 && n % 2 == 0 {
+                let due = n / 2 * 10000000
+                cadence_wait(mut hand, Some(due))
+                clock.advance_to(mut hand, due)
+                cadence_wait(mut hand, Some(1000000000u64))
+            }
+        }
+        cadence_wait(mut hand, Some(1000000000u64))
+        let Error(Empty) = conn.try_receive(received) else {
+            fail("acknowledged past the unsynced group limit")
+        }
+        let Error(NotFound) = host.stat(d, "release") else {
+            fail("missing END release")
+        }
+        drop(take send)
+        if refuse {
+            let Ok(DirBroken(Other(125))) = conn.receive(received) else {
+                fail("lost asynchronous END error")
+            }
+            let Ok(Error(Io(Other(125)))) = task.join(take worker) else {
+                fail("incorrect END worker failure")
+            }
+        } else {
+            cadence_ack(received, synced, 9)
+            result.unwrap(task.join(take worker))?
+        }
+        drop(take d)
+        let syncs = result.unwrap(task.join(take server))
+        assert(
+            syncs
+                == if refuse {
+                    1u64
+                } else {
+                    3u64
+                },
+        )
+        task.cancel(mut sentinel)
+        let _ = task.join(take sentinel)
+    }
+    Ok(())
+}
+
 fn journal_note(out: Stdout, head: u64) waits {
     let mut line = string.with_capacity(32)
     string.push(mut line, "ACK ")

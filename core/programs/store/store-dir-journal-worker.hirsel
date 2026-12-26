@@ -125,6 +125,10 @@ const JOURNAL_ZERO_RUN: u64 = 64
 // frequent that they slow concurrent writers.
 const JOURNAL_ZERO_ROOM: u64 = 32768
 
+const JOURNAL_ZERO_IDLE_NS: u64 = 250000
+
+const JOURNAL_ZERO_YIELDS: u64 = 2
+
 // The window's new end when a step is due after a group. The window is kept a quarter of
 // a step ahead, and a larger group takes none, so every step holds several groups.
 pkg fn journal_zero_due(
@@ -197,6 +201,144 @@ fn sync_end(seq: u64, mut end_file: HostFile) -> Result[(), store.Error] waits {
         prof.count(types.PROF_COUNTER_EXPLICIT_SYNCS, prof.ENTITY_SYNC, seq, 1u64)
     }
     synced
+}
+
+type EndFlusher {
+    requests: core.Client[()],
+    completed: Inbox[Result[(), store.Error]],
+    worker: Task[Result[(), store.Error]],
+    pending: u64,
+    queued: u64
+}
+
+fn flush_end_worker(
+    d: Dir,
+    seq: u64,
+    take ready: core.Client[core.Client[()]],
+    take completed: core.Client[Result[(), store.Error]],
+) -> Result[(), store.Error] waits {
+    let path = manifest.journal_path(seq, ".end")?
+    let mut file = manifest.disk_io(host.open(d, path, Read))?
+    let (send, receive): (core.Client[()], Inbox[()]) = types.capacity(conn.new(1, bytes 0))?
+    if let Ok(()) = conn.send(ready, take send) {
+        while let Ok(()) = conn.receive(receive) forever {
+            if let Error(take failure) = sync_end(seq, mut file) {
+                let _ = conn.send(completed, Error(take failure))
+                break
+            }
+            if let Error(_) = conn.send(completed, Ok(())) {
+                break
+            }
+        }
+    }
+    manifest.disk_io(host.close(take file))
+}
+
+fn join_end_worker(take worker: Task[Result[(), store.Error]]) -> Result[(), store.Error] waits {
+    match task.join(take worker) {
+        Ok(take outcome) => take outcome,
+        Error(_) => Error(Io(Closed)),
+    }
+}
+
+fn start_end_flusher(tasks: Tasks, d: Dir, seq: u64) -> Result[EndFlusher, store.Error] waits {
+    let (
+        ready,
+        waiting,
+    ): (
+        core.Client[core.Client[()]],
+        Inbox[core.Client[()]],
+    ) = types.capacity(conn.new(1, bytes 0))?
+    let (
+        send,
+        completed,
+    ): (
+        core.Client[Result[(), store.Error]],
+        Inbox[Result[(), store.Error]],
+    ) = types.capacity(conn.new(2, bytes 0))?
+    let worker = match task.try_spawn_unit(
+        tasks,
+        bytes 8192,
+        d,
+        seq,
+        take ready,
+        take send,
+        flush_end_worker,
+    ) {
+        Ok(take task) => take task,
+        Error((c, _)) => return Error(Full(Allocation(c))),
+    }
+    let Ok(take requests) = conn.receive(waiting) else {
+        join_end_worker(take worker)?
+        return Error(Io(Closed))
+    }
+    Ok(EndFlusher(take requests, take completed, take worker, pending: 0, queued: 0))
+}
+
+fn end_progress(mut flusher: EndFlusher, wait: bool) -> Result[(), store.Error] waits {
+    while flusher.pending > 0 forever {
+        if wait {
+            match conn.receive(flusher.completed) {
+                Ok(take done) => (take done)?,
+                Error(_) => return Error(Io(Closed)),
+            }
+        } else {
+            match conn.try_receive(flusher.completed) {
+                Ok(take done) => (take done)?,
+                Error(Empty) => break,
+                Error(_) => return Error(Io(Closed)),
+            }
+        }
+        flusher.pending = flusher.queued
+        flusher.queued = 0
+    }
+    Ok(())
+}
+
+fn request_end_sync(
+    seq: u64,
+    mut end_handle: Option[HostFile],
+    mut flusher: Option[EndFlusher],
+    count: u64,
+) -> Result[(), store.Error] waits {
+    if let Some(mut f) = flusher {
+        match conn.try_send(f.requests, ()) {
+            Ok(()) => {
+                // Taking the second request requires publishing the first result.
+                if f.queued != 0 {
+                    end_progress(mut f, false)?
+                }
+                if f.pending == 0 {
+                    f.pending = count
+                } else {
+                    f.queued = count
+                }
+            },
+            Error(Full(_)) => {
+                // The buffered sync has not started yet and will cover this END too.
+                if f.queued != 0 {
+                    f.queued += count
+                } else {
+                    f.pending += count
+                }
+            },
+            Error(Closed(_)) => {
+                end_progress(mut f, true)?
+                return Error(Io(Closed))
+            },
+        }
+    } else if let Some(mut file) = end_handle {
+        sync_end(seq, mut file)?
+    }
+    Ok(())
+}
+
+fn finish_end_flusher(take flusher: EndFlusher) -> Result[(), store.Error] waits {
+    let mut f = take flusher
+    end_progress(mut f, true)?
+    let EndFlusher(requests: take requests, worker: take worker, ..) = take f
+    drop(take requests)
+    join_end_worker(take worker)
 }
 
 pkg fn journal_group_room(limit: u64) -> u64 {
@@ -285,6 +427,14 @@ fn seal_group_frames(
 }
 
 pkg fn log_unit_worker(take input: LogUnitStart) -> Result[(), store.Error] waits {
+    start_log_unit(None, take input)
+}
+
+fn timed_log_unit_worker(tasks: Tasks, take input: LogUnitStart) -> Result[(), store.Error] waits {
+    start_log_unit(Some(tasks), take input)
+}
+
+fn start_log_unit(tasks: Option[Tasks], take input: LogUnitStart) -> Result[(), store.Error] waits {
     let limit = group_payload(int.widen(input.group_bytes))
     let inbox_room = log_inbox_room(int.widen(input.group_bytes))
     let made: Result[
@@ -369,6 +519,7 @@ pkg fn log_unit_worker(take input: LogUnitStart) -> Result[(), store.Error] wait
     ) = take input
     let mut trace_writer = take trace
     let result = log_unit_run(
+        tasks,
         d,
         clock,
         id,
@@ -521,6 +672,7 @@ fn close_optional_handles(
 }
 
 fn log_unit_run(
+    tasks: Option[Tasks],
     d: Dir,
     clock: Clock,
     id: store.StoreId,
@@ -551,6 +703,7 @@ fn log_unit_run(
     let mut written = 0u64
     // Every byte of the segment from `end` to `zeroed` is a durable zero.
     let mut zeroed = 0u64
+    let mut zero_yields = 0u64
     // Writes in a row, up to the last one, that held at most two commits each.
     let mut run = 0u64
     // The host's answer, asked for when the first step is due.
@@ -560,6 +713,8 @@ fn log_unit_run(
     let mut buffered_groups = 0u64
     let mut groups = 0u64
     let interval_ns = int.saturating_mul(cadence_spec.end_interval_ms, 1000000u64)
+    let group_cap: u64 = int.widen(cadence_spec.end_groups)
+    let mut flusher: Option[EndFlusher] = None
     let mut end_due: Option[u64] = None
     let JournalBuffers(end_bytes: take initial_end, binding: take initial_binding) = take scratch
     let mut end_bytes = take initial_end
@@ -594,9 +749,12 @@ fn log_unit_run(
                     if interval_ns != 0 && groups == 1 {
                         buffered_groups += 1
                     } else {
-                        if let Some(mut end_f) = end_handle {
-                            sync_end(seq, mut end_f)?
-                        }
+                        request_end_sync(
+                            seq,
+                            mut end_handle,
+                            mut flusher,
+                            buffered_groups + groups,
+                        )?
                         buffered_groups = 0
                     }
                     groups = 0
@@ -614,6 +772,13 @@ fn log_unit_run(
                 Error(Closed) => None,
                 Error(Capacity(c)) => return Error(Full(Allocation(c))),
             }
+        }
+        let pending = if let Some(mut f) = flusher {
+            let full = f.pending + f.queued + buffered_groups + groups >= group_cap
+            end_progress(mut f, full)?
+            f.pending + f.queued
+        } else {
+            0u64
         }
         let mut rotate_target: Option[(u64, u64)] = None
         let mut group_bytes = 0u64
@@ -673,7 +838,7 @@ fn log_unit_run(
                 let mut second: Option[Bytes] = None
                 // The two credits bound this drain. Keep a non-fitting command
                 // at the front, including a partial group, barrier or rotation.
-                if buffered_groups + groups + 1 < int.widen(cadence_spec.end_groups) {
+                if pending + buffered_groups + groups + 1 < group_cap {
                     match conn.try_receive(receive) {
                         Ok(Group(take more, next, n, count)) if n <= group_room - size => {
                             second = Some(take more)
@@ -882,6 +1047,13 @@ fn log_unit_run(
             }
             // The group is durable. Name it before any ack, so that recovery after
             // a process death refuses damage in every acknowledged frame.
+            if interval_ns != 0 && group_cap > 1 && option.is_none(flusher) {
+                if let Some(pool) = tasks {
+                    // Keep the sync descriptor open from before the first dirty marker,
+                    // so a writeback error cannot precede its error cursor.
+                    flusher = Some(start_end_flusher(pool, d, seq)?)
+                }
+            }
             if let Some(mut end_f) = end_handle {
                 journal_write_end(id, seq, end, mut end_f, mut end_bytes, mut schema_binding)?
             }
@@ -911,22 +1083,24 @@ fn log_unit_run(
             }
         }
         let rotate_now = option.is_some(rotate_target)
-        let load_end = buffered_groups + groups >= int.widen(cadence_spec.end_groups)
+        let load_end = pending + buffered_groups + groups >= group_cap
         let time_end = match end_due {
             Some(due) => group_bytes != 0 && host.mono_ns(clock) >= due,
             None => false,
         }
         if time_end || closing || rotate_now || load_end {
             if buffered_groups != 0 || groups != 0 {
-                if let Some(mut end_f) = end_handle {
-                    sync_end(seq, mut end_f)?
-                }
+                request_end_sync(seq, mut end_handle, mut flusher, buffered_groups + groups)?
             }
             buffered_groups = 0
             groups = 0
             end_due = None
         }
-        // After the ack, and never ahead of a command that already waits.
+        if closing || rotate_now {
+            if let Some(take f) = replace(mut flusher, None) {
+                finish_end_flusher(take f)?
+            }
+        }
         if !closing && option.is_none(pending_command) && admitted != Some(false) {
             if let Some(to) = journal_zero_due(end, zeroed, group_bytes, group_room, run) {
                 if admitted == None {
@@ -938,6 +1112,32 @@ fn log_unit_run(
                     )
                 }
                 if admitted == Some(true) {
+                    if interval_ns != 0 && group_cap > 1 {
+                        // A continuous serial writer still needs a window. After two
+                        // interrupted waits take the next empty queue between groups.
+                        let queued = if zero_yields < JOURNAL_ZERO_YIELDS {
+                            zero_yields += 1
+                            let idle = int.saturating_add(host.mono_ns(clock), JOURNAL_ZERO_IDLE_NS)
+                            if let Some(due) = end_due && due <= idle {
+                                continue
+                            }
+                            match conn.receive_until(receive, At(clock, idle)) {
+                                Error(Empty) => conn.try_receive(receive),
+                                take received => take received,
+                            }
+                        } else {
+                            conn.try_receive(receive)
+                        }
+                        match take queued {
+                            Ok(take msg) => {
+                                pending_command = Some(take msg)
+                                continue
+                            },
+                            Error(Closed) => continue,
+                            Error(Capacity(c)) => return Error(Full(Allocation(c))),
+                            Error(Empty) => (),
+                        }
+                    }
                     if let Some(mut seg) = segment_file {
                         journal_zero_step(
                             mut seg,
@@ -948,6 +1148,7 @@ fn log_unit_run(
                         )?
                     }
                     zeroed = to
+                    zero_yields = 0
                 }
             }
         }
@@ -967,6 +1168,7 @@ fn log_unit_run(
             journal_end_header(id, seq, mut end_bytes, mut schema_binding)
             end = 72
             zeroed = 0
+            zero_yields = 0
             // try_send-drop-ok: cap 2 is one Written per Barrier or Rotate the head reads before its next command, plus the terminal WriteFailed
             let _ = conn.try_send(notices, Written)
         }
