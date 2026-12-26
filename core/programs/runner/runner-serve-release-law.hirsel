@@ -190,6 +190,154 @@ fn release_spans_extend_only_the_last_queue_event() -> Result[(), String] {
 }
 
 @test
+fn staged_spans_reach_every_session(tasks: Tasks, clock: Clock) -> Result[(), String] waits {
+    let mut config = wire_defaults(8192u64, std.http_origin.native_origin())
+    config.socket.max_frame = 4096u64
+    config.n_pool = 2097152u64
+    let window = operator.call_window(operator.defaults())
+    let (to, _events): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(8u64)
+    let (out, _writes): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(8u64)
+    let (publisher, _posted) = publisher_channel(4u64, RowsOnly)
+    let pool = result.unwrap(std.wsock.pending(config.socket))
+    let mut shared = result
+        .unwrap(wire_shared(
+        tasks,
+        config,
+        clock,
+        config.n_pool,
+        3u64,
+        window,
+        to,
+        isolation_law_ops(),
+        fn(mut _s: IsolationLawState, take _a: ServiceAllocation) -> Result[ServicePlan, u16] {
+            Error(1011u16)
+        },
+    ))
+    let mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]] = seat_table()
+    for id in 1u64 .. 4u64 {
+        isolation_law_seat(
+            mut seats,
+            mut shared,
+            id,
+            config,
+            window,
+            clock,
+            tasks,
+            publisher,
+            to,
+            out,
+            pool,
+            0u64,
+        )
+    }
+    let parked = option.unwrap(seat_position(seats, 2u64))
+    let Some(Resident(take held)) = replace(mut seats.rows[parked].1.row, None) else {
+        return Error("missing second session")
+    }
+    seats.rows[parked].1.row = Some(Parked(park_wire_row(box.unbox(take held)), ()))
+    let mut ready: Deque[u64] = deque.new()
+    let ids: List[u64] = [1, 1, 1, 2, 3, 2, 2, 1, 3]
+    let mut rows: List[CrossQueueReplyPayload] = list.new()
+    for i in 0 .. list.len(ids) {
+        let mut row = release_law_row(i, i + 1u64, int.truncate(i + 10u64))
+        row.row_id = ids[i]
+        row.queue_id += ids[i]
+        list.push(mut rows, take row)
+    }
+    let mut pending = private_replies()
+    let mark = release_law_mark(92)
+    result.unwrap(keep_private(mut pending, 17, ReleasedOrdered(clone(rows[0]))))
+    let packet = option.unwrap(release_queue_spans(list.slice(rows, 1, list.len(rows))))
+    result.unwrap(keep_private_owned(mut pending, 17, take packet))
+    let mut approval = release_law_approval(17, list.len(rows))
+    approval.exceptions = [(2, CrossPreAwaitPrefix), (5, CrossPreRevoked), (8, CrossPreAwaitPrefix)]
+    result.unwrap(approve_private_owned(mut pending, take approval, mark))
+    pending.visible = Some((92, [17]))
+    let CompletedPublication(
+        queues: take chunks,
+        ..,
+    ) = result.unwrap(complete_publication_spans(mut pending, Some(92), mark, ReleaseOnly))
+    assert(list.len(chunks) == 2 && list.len(chunks[1].spans) == list.len(ids) - 1)
+    for chunk in chunks {
+        deliver_cross_spans(
+            mut seats,
+            mut ready,
+            chunk.spans,
+            chunk.data,
+            chunk.offset,
+            chunk.version,
+            chunk.epoch,
+            chunk.exceptions,
+        )
+    }
+    let WireShared(relay: take relay, ..) = take shared
+    let _ = task.cancel_join(take relay)
+    for id in 1u64 .. 4u64 {
+        assert(deque.pop_front(mut ready) == Some(id))
+        let mut seat = option.unwrap(seat_remove(mut seats, id))
+        let mut mail = match seat.row {
+            Some(Resident(mut row)) => replace(mut row.turn.intake.mail, deque.new()),
+            Some(Parked(mut row, _)) => {
+                if let Some(mut turn) = row.turn {
+                    replace(mut turn.intake.mail, deque.new())
+                } else {
+                    return Error("parked session did not wake")
+                }
+            },
+            None => return Error("missing session"),
+        }
+        let Some(take replies) = take_cross_tail(mut mail) else {
+            return Error("missing session replies")
+        }
+        assert(deque.len(mail) == 0)
+        let mut next = 0u64
+        for i in 0 .. list.len(rows) {
+            let expected = view rows[i]
+            if expected.row_id != id {
+                continue
+            }
+            assert(next < list.len(replies))
+            let got = view replies[next]
+            assert(got.row_id == id && got.send_id == expected.send_id)
+            assert(got.queue_id == expected.queue_id && got.pos == expected.pos)
+            assert(got.position == expected.position && got.version == 92)
+            assert(got.pre_fence_epoch == 7)
+            if i == 5 {
+                assert(got.pre_status == Some(CrossPreRevoked) && list.is_empty(got.payload))
+            } else {
+                let status = if i == 2 || i == 8 {
+                    CrossPreAwaitPrefix
+                } else {
+                    CrossPreIssued
+                }
+                assert(got.pre_status == Some(status) && got.payload == expected.payload)
+            }
+            next += 1
+        }
+        assert(next == list.len(replies))
+    }
+    assert(deque.len(ready) == 0)
+    Ok(())
+}
+
+@test
+fn invalid_span_run_preserves_queued_replies() {
+    let rows: List[CrossQueueReplyPayload] = [release_law_row(1, 2, 1), release_law_row(2, 2, 2)]
+    let ReleasedQueue(mut spans, take data) = option.unwrap(release_queue_spans(rows)) else {
+        fail("missing queue spans")
+    }
+    let mut mail: Deque[WireEvent] = deque.new()
+    push_cross_replies_to_mail(mut mail, [release_law_row(0, 1, 42)])
+    for end in [1u64, 5u64] {
+        spans[1].end = end
+        append_cross_spans(mut mail, spans, data, 0, 0, 92, 7, list.new())
+    }
+    let prior = option.unwrap(take_cross_tail(mut mail))
+    assert(deque.len(mail) == 0 && list.len(prior) == 1)
+    assert(prior[0].send_id == 0 && prior[0].payload == b"*")
+}
+
+@test
 fn w3_1_ordered_release_keeps_companions() -> Result[(), String] waits {
     let (
         to,
