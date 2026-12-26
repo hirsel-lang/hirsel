@@ -1323,13 +1323,7 @@ fn map_find_or_append(
     jump2(mut l, write, row, search_hash)
     l.cur = Some(reserve)
     let extra = constant(mut l, 1)
-    let mark = list.len(l.scope)
-    hold_temp(m, c, mut l, key, k)
-    hold_temp(m, c, mut l, item, v)
     let _ = map_reserve_op(m, c, mut l, p, k, v, extra, false)?
-    let success = replace(mut l.cur, None)
-    close_to(m, c, mut l, mark)
-    l.cur = success
     let a = spot(mut l, p, 0)
     let next = load(mut l, a)
     let n_res = read_word(mut l, next, 1)
@@ -1827,6 +1821,33 @@ fn map_update_op(
     Ok(params_of(l, done))
 }
 
+// A block that releases `v` and then goes to `next`.
+fn release_edge(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+    next: Option[ir.BlockId],
+) -> Option[ir.BlockId] {
+    if !needs_drop(m, c, mut l, t) {
+        return next
+    }
+    let edge = ir.BlockId(id: block(mut l, 0))
+    let live = replace(mut l.cur, Some(edge.id))
+    let outer = replace(mut l.fail, next)
+    let cleaning = replace(mut l.cleaning, true)
+    release_cleaning(m, c, mut l, Temp(values: ir.dup(v), ty: t, made: check.NONE), None)
+    let onward = fail_block(mut l)
+    jump0(mut l, onward.id)
+    l.cleaning = cleaning
+    l.fail = outer
+    l.cur = live
+    Some(edge)
+}
+
+// Owns `key` and `item` from its first step. The row owns them once it holds them, so a failure
+// of the callback releases neither here.
 fn map_update_or_insert_op(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1839,12 +1860,15 @@ fn map_update_or_insert_op(
     f: source.syntax.ExprId,
     callee: List[ir.ValueId],
     res_ty: u32,
-    pending: List[u64],
 ) -> Result[List[ir.ValueId], String] {
     let a = spot(mut l, p, 0)
     let ptr = load(mut l, a)
     let k_width = words(m, c, k)
     let found = block(mut l, 2)
+    let outer = l.fail
+    let key_edge = release_edge(m, c, mut l, k, key, outer)
+    let item_edge = release_edge(m, c, mut l, v, item, key_edge)
+    l.fail = item_edge
     if l.program.tasks {
         task_tick(mut l)
     }
@@ -1853,17 +1877,18 @@ fn map_update_or_insert_op(
     } else {
         Some(live_hash(m, c, mut l, k, key))
     }
-    commit_arguments(m, c, mut l, pending)
     let invoke = block(mut l, 1)
     let dest = map_find_or_append(m, c, mut l, p, k, v, ptr, fixed_hash, key, item, found)?
     jump1(mut l, invoke, dest)
     l.cur = Some(found)
     let row = params_of(l, found)[0]
-    if needs_drop(m, c, mut l, k) {
-        drop_value(m, c, mut l, k, key)
-    }
+    l.fail = key_edge
     if needs_drop(m, c, mut l, v) {
         drop_value(m, c, mut l, v, item)
+    }
+    l.fail = outer
+    if needs_drop(m, c, mut l, k) {
+        drop_value(m, c, mut l, k, key)
     }
     jump1(mut l, invoke, row)
     l.cur = Some(invoke)
@@ -2034,27 +2059,16 @@ fn map_expr(
         if l.cur == None {
             return Ok(None)
         }
+        commit_arguments(m, c, mut l, pending)
         return Ok(Some(
-            map_update_or_insert_op(
-                m,
-                c,
-                mut l,
-                p,
-                k,
-                v,
-                key,
-                item,
-                f,
-                callee,
-                type_at(c, e),
-                pending,
-            )?,
+            map_update_or_insert_op(m, c, mut l, p, k, v, key, item, f, callee, type_at(c, e))?,
         ))
     }
     if l.cur == None {
         return Ok(None)
     }
-    Ok(Some(map_insert_values(m, c, mut l, k, v, p, key, item, pending)?))
+    commit_arguments(m, c, mut l, pending)
+    Ok(Some(map_insert_values(m, c, mut l, k, v, p, key, item)?))
 }
 
 fn map_lookup(
@@ -2077,6 +2091,7 @@ fn map_lookup(
     Ok(take got)
 }
 
+// Owns `key` and `item` from its first step, as `map_update_or_insert_op` does.
 fn map_insert_values(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2086,8 +2101,11 @@ fn map_insert_values(
     p: Place,
     key: List[ir.ValueId],
     item: List[ir.ValueId],
-    pending: List[u64],
 ) -> Result[List[ir.ValueId], String] {
+    let outer = l.fail
+    let key_edge = release_edge(m, c, mut l, k, key, outer)
+    let item_edge = release_edge(m, c, mut l, v, item, key_edge)
+    l.fail = item_edge
     if l.program.tasks {
         task_tick(mut l)
     }
@@ -2096,10 +2114,32 @@ fn map_insert_values(
     } else {
         Some(live_hash(m, c, mut l, k, key))
     }
-    commit_arguments(m, c, mut l, pending)
     let a = spot(mut l, p, 0)
     let ptr = load(mut l, a)
-    map_put(m, c, mut l, k, v, ptr, key, item, p, fixed_hash)?
+    let k_width = words(m, c, k)
+    let v_width = words(m, c, v)
+    let found = block(mut l, 2)
+    let done = block(mut l, 0)
+    let _ = map_find_or_append(m, c, mut l, p, k, v, ptr, fixed_hash, key, item, found)?
+    jump0(mut l, done)
+    l.cur = Some(found)
+    let row = params_of(l, found)[0]
+    l.fail = key_edge
+    if v_width > 0 {
+        if needs_drop(m, c, mut l, v) {
+            let old = read_words(mut l, row, k_width, v_width)
+            store_words(mut l, row, k_width, item)
+            drop_value(m, c, mut l, v, old)
+        } else {
+            store_words(mut l, row, k_width, item)
+        }
+    }
+    l.fail = outer
+    if needs_drop(m, c, mut l, k) {
+        drop_value(m, c, mut l, k, key)
+    }
+    jump0(mut l, done)
+    l.cur = Some(done)
     Ok(ir.empty_list())
 }
 
@@ -2158,43 +2198,6 @@ fn map_find(
     jump(mut l, done, some)
     l.cur = Some(done)
     Ok(params_of(l, done))
-}
-
-fn map_put(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    k: u32,
-    v: u32,
-    ptr: ir.ValueId,
-    key: List[ir.ValueId],
-    item: List[ir.ValueId],
-    p: Place,
-    fixed_hash: Option[ir.ValueId],
-) -> Result[(), String] {
-    let k_width = words(m, c, k)
-    let v_width = words(m, c, v)
-    let found = block(mut l, 2)
-    let done = block(mut l, 0)
-    let _ = map_find_or_append(m, c, mut l, p, k, v, ptr, fixed_hash, key, item, found)?
-    jump0(mut l, done)
-    l.cur = Some(found)
-    let row = params_of(l, found)[0]
-    if v_width > 0 {
-        if needs_drop(m, c, mut l, v) {
-            let old = read_words(mut l, row, k_width, v_width)
-            store_words(mut l, row, k_width, item)
-            drop_value(m, c, mut l, v, old)
-        } else {
-            store_words(mut l, row, k_width, item)
-        }
-    }
-    if needs_drop(m, c, mut l, k) {
-        drop_value(m, c, mut l, k, key)
-    }
-    jump0(mut l, done)
-    l.cur = Some(done)
-    Ok(())
 }
 
 // Storage for a copy of the entries at `ptr`, which goes to `none` when there are none.
