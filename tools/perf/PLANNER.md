@@ -93,3 +93,66 @@ receipts, nightly ledger segments and discovery inputs. Append only new
 accepted measurements to `history.tsv` and retain their original revision
 and timestamp in `live/`. Continue running `bin/hirsel-discover` over those
 sources to generate `OPPORTUNITIES.md` and `opportunities.json`.
+
+## Shared kit rollout
+
+Run `hirsel-perf planner rollout jobs.json --json` in place of `planner plan`
+when live receipts are available. Supply the usual `tick` and `jobs`, plus
+the compiler digest from the shared kit's version output as `kit_digest`,
+the full landed Hirsel revision as `landed_sha`, and one entry in
+`changes` per job, in the same order. Set each job's `revision` to the
+rolled kit revision. A LangArena change entry looks like this.
+
+```json
+{
+  "measured_sha": "d398c3a3447e09c9092b1f6e14eddaea94aa255a",
+  "measured_digest": "a6e3370996434d5de3cb02f253a5f421dfddd1e2e9c5922650e529eeb5bfbf12",
+  "repo_sha": "",
+  "repo_head": "5b45dbb37864e464b3ad666c712eb439cab469f0",
+  "scope": "langarena",
+  "components": ["codegen", "runtime", "stdlib"],
+  "rolled_paths": ["compiler/hirsel-compiler/native_crc.hirsel"],
+  "landed_paths": [],
+  "repo_paths": ["speedtest/bench.hirsel"],
+  "live_at": 1798248739
+}
+```
+
+- Diff each measured SHA to the rolled kit for `rolled_paths`, then the kit
+  to landed main for `landed_paths`. Include deleted paths and both sides of
+  renames. Supply Git paths or component names. Compiler measurements can
+  consume `compiler`, including code generation. Peer-only work uses
+  `components: []`. Supply the measured compiler digest in `measured_digest`.
+  Use an empty string if unknown. Some receipts use `driver_digest` for the
+  benchmark executable and record the compiler separately.
+- Diff the measured suite repository to its checked-out head for
+  `repo_paths`. The planner matches the directory named by `scope` or the
+  whole repository for an empty scope. Use empty strings and an empty list
+  for absent repository inputs. For older receipts without a repository SHA,
+  coarse uses paths committed since measurement and keeps the SHA unknown.
+- Retain the previous job's artifact digest in the live receipt. A relevant
+  rollout replaces it with a digest of the selected inputs. Keep runner,
+  flags, oracle and peer digests specific to the job. Set `live_at` to the
+  original Unix measurement second only for a verified, qualified receipt
+  with matching inputs. Otherwise use zero. This permits reuse before the
+  first checkpoint, within the normal horizon. Existing checkpoints retain
+  their expiry, retry and deterministic failure rules.
+- Read `plan.rows` for dispatch and checkpoint the corresponding returned
+  `jobs` with that plan's ticket and timestamp. Save the tested `repo_sha`
+  and `compiler_digest` on new live receipts when applicable. A target with
+  `waiting: true` names a landed change still missing from the kit. It can
+  put a gap on hold without triggering a run on the old compiler.
+
+Before dispatch, pass the affected `targets` array as one JSON argument to
+`hirsel-discover --rollout-json '…'` under the same publication lock as the
+renderer. This updates only `opportunities.json`. Normal discovery reads
+unresolved targets from that file and publishes both JSON and Markdown.
+Keep that file across ticks alongside the original evidence.
+
+`pending` preserves each superseded measurement with its `stale_reason`,
+outside the active peer and tail rankings. An admitted rerun must match the
+target revision, compiler and suite inputs, workload identity, metric,
+direction, unit and peer. Failed, missing or mismatched rows leave the gap
+pending. A noisy persisting gap appears in `unqualified`. A qualified rerun
+refreshes the active factor or moves the gap to `retired` with both samples
+when Hirsel wins or the ratio falls within the existing 0.5% parity band.

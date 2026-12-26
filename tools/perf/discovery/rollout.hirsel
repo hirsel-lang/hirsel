@@ -1,0 +1,176 @@
+type Target: codec {
+    suite: String,
+    hirsel_sha: String,
+    driver_digest: String,
+    repo_sha: String,
+    trigger: String,
+    waiting: bool
+}
+
+type Previous: codec {
+    peer_gaps: List[Gap],
+    tail_latency: List[Gap],
+    targets: Option[List[Target]],
+    pending: Option[List[Gap]],
+    retired: Option[List[Gap]],
+    unqualified: Option[List[Gap]]
+}
+
+fn tracked(r: Report, id: String) -> bool {
+    for gap in r.pending {
+        if gap.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn matches(t: Target, sample: Sample) -> bool {
+    !t.waiting
+        && sample.hirsel_sha == t.hirsel_sha
+        && (
+            t.driver_digest == ""
+                || option.unwrap_or(clone(sample.compiler_digest), clone(sample.driver_digest))
+                    == t.driver_digest
+        )
+        && (t.repo_sha == "" || sample.repo_sha == Some(clone(t.repo_sha)))
+}
+
+fn pending(mut r: Report, gap: Gap, t: Target) {
+    let mut g = clone(gap)
+    let mut cause = "\(t.trigger) supersedes this measurement at Hirsel \(t.hirsel_sha)"
+    if t.driver_digest != "" {
+        string.push(mut cause, ", compiler \(t.driver_digest)")
+    }
+    if t.repo_sha != "" {
+        string.push(mut cause, ", suite \(t.repo_sha)")
+    }
+    g.status = "pending"
+    g.stale_reason = Some(clone(cause))
+    g.reason = take cause
+    g.next = if t.waiting {
+        "Wait for the shared kit to include the landed change, then rerun both arms."
+    } else {
+        "Rerun both arms on the selected inputs and verify the oracle."
+    }
+    list.push(mut r.pending, take g)
+}
+
+fn begin_rollout(mut r: Report, raw: String, updates: List[Target]) {
+    let fmt: std.json.Format[Previous] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let previous = std.json.from_string_in_scope(fmt, raw)
+    if let Ok(p) = previous {
+        r.targets = option.unwrap_or(clone(p.targets), [])
+        r.retired = option.unwrap_or(clone(p.retired), [])
+    }
+    for t in updates {
+        if t.trigger == "" {
+            continue
+        }
+        std.list.retain(
+            mut r.targets,
+            scoped fn(old: Target) -> bool {
+                old.suite != t.suite
+            },
+        )
+        list.push(mut r.targets, clone(t))
+    }
+    let Ok(p) = previous else {
+        return
+    }
+    for gaps in [
+        clone(p.peer_gaps),
+        clone(p.tail_latency),
+        option.unwrap_or(clone(p.pending), []),
+        option.unwrap_or(clone(p.unqualified), []),
+    ] {
+        for gap in gaps {
+            for t in r.targets {
+                if t.suite == gap.series.suite
+                    && (
+                        !matches(t, gap.current)
+                            || gap.status == "pending"
+                            || gap.status == "unqualified"
+                    ) {
+                    let target = clone(t)
+                    pending(mut r, gap, target)
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn current_sample(targets: List[Target], x: Reading) -> bool {
+    for t in targets {
+        if t.suite == x.series.suite {
+            return matches(t, x.sample)
+        }
+    }
+    true
+}
+
+fn remove_id(mut gaps: List[Gap], id: String) {
+    std.list.retain(
+        mut gaps,
+        scoped fn(gap: Gap) -> bool {
+            gap.id != id
+        },
+    )
+}
+
+fn current_gap(mut r: Report, gap: Gap, open: bool, refusal: String) -> bool {
+    for t in r.targets {
+        if t.suite == gap.series.suite && !matches(t, gap.current) {
+            if open && refusal == "" && !tracked(r, gap.id) {
+                let target = clone(t)
+                pending(mut r, gap, target)
+            }
+            return false
+        }
+    }
+    for i in 0u64 .. list.len(r.pending) {
+        if r.pending[i].id != gap.id {
+            continue
+        }
+        let g = clone(r.pending[i])
+        if identity(g.series, false) != identity(gap.series, false)
+            || g.current.unit != gap.current.unit
+            || g.current.higher_is_better != gap.current.higher_is_better
+            || gap.current.measured_epoch < g.current.measured_epoch
+            || (
+                float.eq(gap.current.measured_epoch, g.current.measured_epoch)
+                    && (
+                        gap.current.hirsel_sha != g.current.hirsel_sha
+                            || gap.current.driver_digest != g.current.driver_digest
+                            || gap.current.repo_sha != g.current.repo_sha
+                    )
+            ) {
+            return false
+        }
+        if refusal != "" {
+            if open
+                && !string.contains(refusal, "stale")
+                && !string.contains(refusal, "diagnostic") {
+                let mut noisy = clone(gap)
+                noisy.status = "unqualified"
+                noisy.previous = Some(option.unwrap_or(clone(g.previous), clone(g.current)))
+                list.push(mut r.unqualified, take noisy)
+                remove_id(mut r.pending, gap.id)
+            }
+            return false
+        }
+        if !open {
+            let mut closed = clone(gap)
+            closed.status = "retired"
+            closed.previous = Some(option.unwrap_or(clone(g.previous), clone(g.current)))
+            closed.reason = "Verified matched rerun reached parity or beat the peer."
+            closed.next = "No open gap."
+            remove_id(mut r.retired, gap.id)
+            list.push(mut r.retired, take closed)
+        }
+        remove_id(mut r.pending, gap.id)
+        break
+    }
+    true
+}
