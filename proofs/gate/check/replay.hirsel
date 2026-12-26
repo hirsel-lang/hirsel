@@ -1,24 +1,21 @@
-// Diagnostic replay is deliberately smaller than CheckedIR.Eval. Only a
-// validated, terminating path returning a scalar can supply a counterexample.
-fn literal_shift(blocks: List[J], insts: List[J], idx: u64, amount: u64, width: u64) -> bool {
-    if idx == 0 || idx >= list.len(insts) {
+fn literal_shift(
+    block_insts: List[(u64, u64)],
+    insts: List[PInst],
+    idx: u64,
+    amount: u64,
+    width: u64,
+) -> bool {
+    if idx == 0 || idx > list.len(insts) {
         return false
     }
-    let prev = insts[idx - 1]
-    if text(prev, "kind") != "const" || num_at(prev, "result") != Some(amount) {
+    let PConst(result: r, bits: bits) = insts[idx - 1] else {
         return false
     }
-    let Some(bits) = num_at(prev, "bits") else {
-        return false
-    }
-    if bits >= width {
+    if r != amount || bits >= width {
         return false
     }
     let mut inside = false
-    for blk in blocks {
-        let Ok((start, end)) = prop_interval(blk, "insts", list.len(insts)) else {
-            return false
-        }
+    for (start, end) in block_insts {
         if start < idx && idx < end {
             inside = true
         }
@@ -93,13 +90,7 @@ fn sample(mut obs: Observation, body: PropBody) -> Result[(), String] {
             obs.operation = if origin == 0 {
                 Str("return")
             } else {
-                let inst = body.insts[origin - 1]
-                let op = text(inst, "op")
-                if op == "" {
-                    Str(text(inst, "kind"))
-                } else {
-                    Str(take op)
-                }
+                Str(inst_op_name(body.insts[origin - 1]))
             }
             if obs.obligation == "tail_mask_spec" {
                 let mut bit = 0u64
@@ -195,21 +186,57 @@ pub fn replay(c: Requirement, defs: List[J]) -> Result[Assessment, String] {
     Ok(take result)
 }
 
+pub type PIntTy: plain = PU8 | PU16 | PU32 | PU64
+
+pub type PBinOp: plain = PBitAnd | PBitOr | PBitXor | PAdd | PSub | PMul | PDiv | PRem | PShl | PShr
+
+pub type PCmpOp: plain = PEq | PNe | PLt | PLe | PGt | PGe
+
+pub type PInst: plain =
+    PConst(result: u64, bits: u64)
+    | PPlace
+    | PRead(result: u64, field: u64)
+    | PNarrow(value: u64, bound: u64, result: u64, fail: u64)
+    | PCompare(op: PCmpOp, result: u64, left: u64, right: u64)
+    | PBinary(op: PBinOp, ty: PIntTy, result: u64, left: u64, right: u64, fail: Option[u64])
+
+pub type PEdge: plain {
+    target: u64,
+    args_start: u64,
+    args_end: u64,
+}
+
+pub type PSwitchArm: plain {
+    key: u64,
+    edge: u64,
+}
+
+pub type PTerm =
+    PReturn(value: u64)
+    | PPropagate
+    | PRaise(cause: String)
+    | PUnreachable
+    | PJump(edge: u64)
+    | PBranch(condition: u64, yes: u64, no: u64)
+    | PSwitch(value: u64, arms_start: u64, arms_end: u64, otherwise: u64)
+
+pub type PBlock {
+    params_start: u64,
+    params_end: u64,
+    insts_start: u64,
+    insts_end: u64,
+    term: PTerm,
+}
+
 pub type PropBody {
     values: u64,
     extra: u64,
     pool: List[u64],
-    blocks: List[J],
-    edges: List[J],
-    insts: List[J],
-    calls: List[J],
-    args: List[J],
-    arms: List[J],
-    addresses: List[J],
-    steps: List[J],
-    origins: List[J],
-    sites: List[J],
-    spelling: String,
+    blocks: List[PBlock],
+    edges: List[PEdge],
+    insts: List[PInst],
+    arms: List[PSwitchArm],
+    origin_sites: List[Option[String]],
     param_names: List[String],
 }
 
@@ -290,40 +317,186 @@ fn prop_type_matches(j: J, want: String) -> bool {
         && num_at(ty, "width") == Some(width)
 }
 
-fn prop_frame_field(body: PropBody, addr_idx: u64) -> Option[u64] {
-    if body.extra == 0 || addr_idx >= list.len(body.addresses) {
-        return None
-    }
-    let entry = body.blocks[0]
-    let Ok((ep_lo, ep_hi)) = prop_interval(entry, "params", list.len(body.pool)) else {
-        return None
-    }
-    if ep_hi - ep_lo != 6 {
-        return None
-    }
-    let fp = body.pool[ep_lo + 5]
-    let row = body.addresses[addr_idx]
+fn decode_frame_field(row: J, raw_steps: List[J], fp: u64, extra: u64) -> Option[u64] {
     let Some(base) = get(row, "base") else {
         return None
     }
     if text(base, "kind") != "value" || num_at(base, "id") != Some(fp) {
         return None
     }
-    let Ok((sl, sh)) = prop_interval(row, "steps", list.len(body.steps)) else {
+    let Ok((sl, sh)) = prop_interval(row, "steps", list.len(raw_steps)) else {
         return None
     }
     if sh - sl != 1 {
         return None
     }
-    let step = body.steps[sl]
+    let step = raw_steps[sl]
     if text(step, "kind") != "field" {
         return None
     }
     let k = num_at(step, "value")?
-    if k < body.extra {
+    if k < extra {
         Some(k)
     } else {
         None
+    }
+}
+
+fn decode_int_ty(ty: String, selector: String) -> Result[PIntTy, String] {
+    if ty == "u8" {
+        Ok(PU8)
+    } else if ty == "u16" {
+        Ok(PU16)
+    } else if ty == "u32" {
+        Ok(PU32)
+    } else if ty == "u64" {
+        Ok(PU64)
+    } else {
+        Error("unsupported operand type `\(ty)` in `\(selector)`")
+    }
+}
+
+fn decode_cmp_op(op: String) -> Result[PCmpOp, String] {
+    if op == "eq" {
+        Ok(PEq)
+    } else if op == "ne" {
+        Ok(PNe)
+    } else if op == "lt" {
+        Ok(PLt)
+    } else if op == "le" {
+        Ok(PLe)
+    } else if op == "gt" {
+        Ok(PGt)
+    } else if op == "ge" {
+        Ok(PGe)
+    } else {
+        Error("unsupported compare op `\(op)`")
+    }
+}
+
+fn decode_bin_op(op: String) -> Result[PBinOp, String] {
+    if op == "bit_and" {
+        Ok(PBitAnd)
+    } else if op == "bit_or" {
+        Ok(PBitOr)
+    } else if op == "bit_xor" {
+        Ok(PBitXor)
+    } else if op == "add" {
+        Ok(PAdd)
+    } else if op == "sub" {
+        Ok(PSub)
+    } else if op == "mul" {
+        Ok(PMul)
+    } else if op == "div" {
+        Ok(PDiv)
+    } else if op == "rem" {
+        Ok(PRem)
+    } else if op == "shl" {
+        Ok(PShl)
+    } else if op == "shr" {
+        Ok(PShr)
+    } else {
+        Error("unsupported binary op `\(op)`")
+    }
+}
+
+fn decode_call_arg(row: J, values: u64) -> Result[u64, String] {
+    let kind = text(row, "kind")
+    if kind == "address" {
+        return Error("unsupported by-address call argument")
+    }
+    if kind != "value" {
+        return Error("invalid call argument kind")
+    }
+    prop_bounded(row, "id", values)
+}
+
+fn decode_narrow_call(
+    crow: J,
+    raw_args: List[J],
+    pool: List[u64],
+    values: u64,
+    nb: u64,
+) -> Result[(u64, u64, u64, u64), String] {
+    let Some(callee) = get(crow, "callee") else {
+        return Error("missing callee")
+    }
+    if text(callee, "kind") != "runtime" || text(callee, "name") != "narrow" {
+        return Error("unsupported call in scalar fragment")
+    }
+    let (alo, ahi) = prop_interval(crow, "args", list.len(raw_args))?
+    let (rlo, rhi) = prop_interval(crow, "results", list.len(pool))?
+    if ahi - alo != 2 || rhi - rlo != 1 {
+        return Error("narrow call expects 2 arguments and 1 result")
+    }
+    let val = decode_call_arg(raw_args[alo], values)?
+    let bound = decode_call_arg(raw_args[alo + 1], values)?
+    let fb = prop_bounded(crow, "fail", nb)?
+    Ok((val, bound, pool[rlo], fb))
+}
+
+fn bin_op_name(op: PBinOp) -> String {
+    match op {
+        PBitAnd => "bit_and",
+        PBitOr => "bit_or",
+        PBitXor => "bit_xor",
+        PAdd => "add",
+        PSub => "sub",
+        PMul => "mul",
+        PDiv => "div",
+        PRem => "rem",
+        PShl => "shl",
+        PShr => "shr",
+    }
+}
+
+fn cmp_op_name(op: PCmpOp) -> String {
+    match op {
+        PEq => "eq",
+        PNe => "ne",
+        PLt => "lt",
+        PLe => "le",
+        PGt => "gt",
+        PGe => "ge",
+    }
+}
+
+fn inst_op_name(inst: PInst) -> String {
+    match inst {
+        PConst(..) => "const",
+        PPlace => "place",
+        PRead(..) => "read",
+        PNarrow(..) => "call",
+        PCompare(op: op, ..) => cmp_op_name(op),
+        PBinary(op: op, ..) => bin_op_name(op),
+    }
+}
+
+fn int_ty_width(ty: PIntTy) -> u64 {
+    match ty {
+        PU8 => 8,
+        PU16 => 16,
+        PU32 => 32,
+        PU64 => 64,
+    }
+}
+
+fn int_ty_max(ty: PIntTy) -> u64 {
+    match ty {
+        PU8 => 255,
+        PU16 => 65535,
+        PU32 => 4294967295,
+        PU64 => 18446744073709551615,
+    }
+}
+
+fn origin_site_json(origin_sites: List[Option[String]], origin: u64) -> J {
+    if origin == 0 || origin > list.len(origin_sites) {
+        return Null
+    }
+    match origin_sites[origin - 1] {
+        Some(s) => Str(clone(s)),
+        None => Null,
     }
 }
 
@@ -413,170 +586,241 @@ fn prop_body(
     let Some(b) = get(def, "body") else {
         return Error("missing body")
     }
-    let body = PropBody(
-        values: prop_bounded(b, "values", 4097)?,
-        extra: extra,
-        pool: nums_at(b, "pool"),
-        blocks: items(b, "blocks"),
-        edges: items(b, "edges"),
-        insts: items(b, "insts"),
-        calls: items(b, "calls"),
-        args: items(b, "args"),
-        arms: items(b, "arms"),
-        addresses: items(b, "addresses"),
-        steps: items(b, "steps"),
-        origins: items(b, "origins"),
-        sites: items(b, "sites"),
-        spelling: text(b, "spelling"),
-        param_names: take param_names,
-    )
-    let nb = list.len(body.blocks)
-    if nb == 0 || nb > 256 || list.len(body.insts) > 2048 || list.len(body.edges) > 512 {
+    let values = prop_bounded(b, "values", 4097)?
+    let pool = nums_at(b, "pool")
+    let raw_blocks = items(b, "blocks")
+    let raw_edges = items(b, "edges")
+    let raw_insts = items(b, "insts")
+    let raw_calls = items(b, "calls")
+    let raw_args = items(b, "args")
+    let raw_arms = items(b, "arms")
+    let raw_addresses = items(b, "addresses")
+    let raw_steps = items(b, "steps")
+    let raw_origins = items(b, "origins")
+    let raw_sites = items(b, "sites")
+    let nb = list.len(raw_blocks)
+    let inst_len = list.len(raw_insts)
+    let pool_len = list.len(pool)
+    if nb == 0 || nb > 256 || inst_len > 2048 || list.len(raw_edges) > 512 {
         return Error("unsupported body size in `\(selector)`")
     }
-    if list.len(body.origins) != list.len(body.insts)
+    if list.len(raw_origins) != inst_len
         || list.len(items(b, "raises")) != nb
-        || list.len(body.pool) != list.len(items(b, "pool")) {
+        || pool_len != list.len(items(b, "pool")) {
         return Error("invalid body tables for `\(selector)`")
     }
-    if extra == 0 && (!list.is_empty(body.addresses) || !list.is_empty(body.steps)) {
+    if extra == 0 && (!list.is_empty(raw_addresses) || !list.is_empty(raw_steps)) {
         return Error("unsupported memory operation in `\(selector)`")
     }
-    for a in 0u64 .. list.len(body.addresses) {
-        if prop_frame_field(body, a) == None {
-            return Error("unsupported non-frame address in `\(selector)`")
+    let mut origin_sites: List[Option[String]] = []
+    for orig in raw_origins {
+        let resolved: Option[String] = match num_at(orig, "site") {
+            Some(site) => if site == 0 || site > list.len(raw_sites) {
+                None
+            } else {
+                match raw_sites[site - 1] {
+                    Str(s) => Some(clone(s)),
+                    _ => None,
+                }
+            },
+            None => None,
         }
+        list.push(mut origin_sites, take resolved)
     }
-    for v in body.pool {
-        if v >= body.values {
+    for v in pool {
+        if v >= values {
             return Error("pool value out of bounds")
         }
     }
-    for edge in body.edges {
+    let mut block_params: List[(u64, u64)] = []
+    let mut block_insts: List[(u64, u64)] = []
+    for bi in 0u64 .. nb {
+        let blk = raw_blocks[bi]
+        let (plo, phi) = prop_interval(blk, "params", pool_len)?
+        if bi == 0 && phi - plo != entry_arity {
+            return Error("entry block parameter count mismatch")
+        }
+        let (ilo, ihi) = prop_interval(blk, "insts", inst_len)?
+        list.push(mut block_params, (plo, phi))
+        list.push(mut block_insts, (ilo, ihi))
+    }
+    let mut frame_fields: List[u64] = []
+    if !list.is_empty(raw_addresses) {
+        let (ep_lo, _) = block_params[0]
+        let fp = pool[ep_lo + 5]
+        for row in raw_addresses {
+            let Some(field) = decode_frame_field(row, raw_steps, fp, extra) else {
+                return Error("unsupported non-frame address in `\(selector)`")
+            }
+            list.push(mut frame_fields, field)
+        }
+    }
+    let mut edges: List[PEdge] = []
+    for edge in raw_edges {
         let to = prop_bounded(edge, "target", nb)?
-        let (alo, ahi) = prop_interval(edge, "args", list.len(body.pool))?
-        let (plo, phi) = prop_interval(body.blocks[to], "params", list.len(body.pool))?
+        let (alo, ahi) = prop_interval(edge, "args", pool_len)?
+        let (plo, phi) = block_params[to]
         if ahi - alo != phi - plo {
             return Error(
                 "edge arity mismatch: \(ahi - alo) arguments for the \(phi - plo) parameters of block \(to)",
             )
         }
+        list.push(mut edges, PEdge(target: to, args_start: alo, args_end: ahi))
     }
-    let mut succs: List[List[u64]] = []
-    let mut done: List[bool] = []
-    for bi in 0u64 .. nb {
-        let blk = body.blocks[bi]
-        let (plo, phi) = prop_interval(blk, "params", list.len(body.pool))?
-        if bi == 0 && phi - plo != entry_arity {
-            return Error("entry block parameter count mismatch")
+    let mut arms: List[PSwitchArm] = []
+    for arm in raw_arms {
+        let Some(key) = num_at(arm, "key") else {
+            return Error("missing unsigned `key`")
         }
-        let (ilo, ihi) = prop_interval(blk, "insts", list.len(body.insts))?
-        let mut next: List[u64] = []
-        for ii in ilo .. ihi {
-            at = prop_origin_site(body, ii + 1)
-            let inst = body.insts[ii]
-            let k = text(inst, "kind")
-            if k == "const" {
-                let _ = prop_bounded(inst, "result", body.values)?
-                if num_at(inst, "bits") == None {
-                    return Error("invalid const bits")
-                }
-            } else if k == "binary" || k == "compare" {
-                let _ = prop_bounded(inst, "result", body.values)?
-                let _ = prop_bounded(inst, "left", body.values)?
-                let right = prop_bounded(inst, "right", body.values)?
-                let ty = text(inst, "ty")
-                if ty != "u8" && ty != "u16" && ty != "u32" && ty != "u64" {
-                    return Error("unsupported operand type `\(ty)` in `\(selector)`")
-                }
-                let op = text(inst, "op")
-                if k == "compare" {
-                    if !list.contains(["eq", "ne", "lt", "le", "gt", "ge"], op) {
-                        return Error("unsupported compare op `\(op)`")
-                    }
-                } else if list.contains(["bit_and", "bit_or", "bit_xor"], op) {
+        let edge = prop_bounded(arm, "edge", list.len(edges))?
+        list.push(mut arms, PSwitchArm(key: key, edge: edge))
+    }
+    let mut insts: List[PInst] = []
+    for ii in 0u64 .. inst_len {
+        at = origin_site_json(origin_sites, ii + 1)
+        let inst = raw_insts[ii]
+        let k = text(inst, "kind")
+        if k == "const" {
+            let r = prop_bounded(inst, "result", values)?
+            let Some(bits) = num_at(inst, "bits") else {
+                return Error("invalid const bits")
+            }
+            list.push(mut insts, PConst(result: r, bits: bits))
+        } else if k == "compare" {
+            let r = prop_bounded(inst, "result", values)?
+            let left = prop_bounded(inst, "left", values)?
+            let right = prop_bounded(inst, "right", values)?
+            let _ = decode_int_ty(text(inst, "ty"), selector)?
+            let op = decode_cmp_op(text(inst, "op"))?
+            list.push(mut insts, PCompare(op: op, result: r, left: left, right: right))
+        } else if k == "binary" {
+            let r = prop_bounded(inst, "result", values)?
+            let left = prop_bounded(inst, "left", values)?
+            let right = prop_bounded(inst, "right", values)?
+            let ty = decode_int_ty(text(inst, "ty"), selector)?
+            let op = decode_bin_op(text(inst, "op"))?
+            let fail: Option[u64] = match op {
+                PBitAnd | PBitOr | PBitXor => {
                     let Some(Null) = get(inst, "fail") else {
                         return Error("unexpected fail edge on bitwise op")
                     }
-                } else if list.contains(["add", "sub", "mul", "div", "rem", "shl", "shr"], op) {
-                    if let Some(Null) = get(inst, "fail") {
-                        if (op != "shl" && op != "shr")
-                            || !literal_shift(
-                                body.blocks,
-                                body.insts,
-                                ii,
-                                right,
-                                unsigned_width(ty),
-                            ) {
-                            return Error("missing unsigned `fail`")
-                        }
-                    } else {
-                        let fb = prop_bounded(inst, "fail", nb)?
-                        list.push(mut next, fb)
+                    None
+                },
+                _ => if let Some(Null) = get(inst, "fail") {
+                    let is_shift = match op {
+                        PShl | PShr => true,
+                        _ => false,
                     }
+                    if !is_shift
+                        || !literal_shift(block_insts, insts, ii, right, int_ty_width(ty)) {
+                        return Error("missing unsigned `fail`")
+                    }
+                    None
                 } else {
-                    return Error("unsupported binary op `\(op)`")
-                }
-            } else if k == "place" {
-                let Some(Null) = get(inst, "fail") else {
-                    return Error("unsupported failing place")
-                }
-                let a = prop_bounded(inst, "address", list.len(body.addresses))?
-                if prop_frame_field(body, a) == None {
-                    return Error("unsupported non-frame place")
-                }
-            } else if k == "read" {
-                let _ = prop_bounded(inst, "result", body.values)?
-                let a = prop_bounded(inst, "address", list.len(body.addresses))?
-                if prop_frame_field(body, a) == None {
-                    return Error("unsupported non-frame read")
-                }
-            } else if k == "call" {
-                let cid = prop_bounded(inst, "call", list.len(body.calls))?
-                let crow = body.calls[cid]
-                let Some(callee) = get(crow, "callee") else {
-                    return Error("missing callee")
-                }
-                if text(callee, "kind") != "runtime" || text(callee, "name") != "narrow" {
-                    return Error("unsupported call in scalar fragment")
-                }
-                let fb = prop_bounded(crow, "fail", nb)?
-                list.push(mut next, fb)
-            } else {
-                return Error("unsupported instruction `\(k)` in `\(selector)`")
+                    Some(prop_bounded(inst, "fail", nb)?)
+                },
+            }
+            list.push(
+                mut insts,
+                PBinary(op: op, ty: ty, result: r, left: left, right: right, fail: fail),
+            )
+        } else if k == "place" {
+            let Some(Null) = get(inst, "fail") else {
+                return Error("unsupported failing place")
+            }
+            let _ = prop_bounded(inst, "address", list.len(frame_fields))?
+            list.push(mut insts, PPlace)
+        } else if k == "read" {
+            let r = prop_bounded(inst, "result", values)?
+            let a = prop_bounded(inst, "address", list.len(frame_fields))?
+            list.push(mut insts, PRead(result: r, field: frame_fields[a]))
+        } else if k == "call" {
+            let cid = prop_bounded(inst, "call", list.len(raw_calls))?
+            let (
+                val,
+                bound,
+                res,
+                fb,
+            ) = decode_narrow_call(raw_calls[cid], raw_args, pool, values, nb)?
+            list.push(mut insts, PNarrow(value: val, bound: bound, result: res, fail: fb))
+        } else {
+            return Error("unsupported instruction `\(k)` in `\(selector)`")
+        }
+    }
+    at = Null
+    for arg in raw_args {
+        let _ = decode_call_arg(arg, values)?
+    }
+    for crow in raw_calls {
+        let _ = decode_narrow_call(crow, raw_args, pool, values, nb)?
+    }
+    let mut blocks: List[PBlock] = []
+    let mut succs: List[List[u64]] = []
+    let mut done: List[bool] = []
+    for bi in 0u64 .. nb {
+        let (plo, phi) = block_params[bi]
+        let (ilo, ihi) = block_insts[bi]
+        let mut next: List[u64] = []
+        for ii in ilo .. ihi {
+            match insts[ii] {
+                PBinary(fail: Some(fb), ..) => list.push(mut next, fb),
+                PNarrow(fail: fb, ..) => list.push(mut next, fb),
+                _ => {},
             }
         }
-        at = Null
-        let Some(term) = get(blk, "term") else {
+        let Some(term) = get(raw_blocks[bi], "term") else {
             return Error("missing terminator")
         }
         let tk = text(term, "kind")
-        if tk == "return" {
-            let (rlo, rhi) = prop_interval(term, "values", list.len(body.pool))?
+        let decoded_term = if tk == "return" {
+            let (rlo, rhi) = prop_interval(term, "values", pool_len)?
             if rhi != rlo + 1 {
                 return Error("unsupported non-scalar return")
             }
+            PReturn(value: pool[rlo])
         } else if tk == "jump" {
-            let e = prop_bounded(term, "edge", list.len(body.edges))?
-            list.push(mut next, prop_bounded(body.edges[e], "target", nb)?)
+            let e = prop_bounded(term, "edge", list.len(edges))?
+            list.push(mut next, edges[e].target)
+            PJump(edge: e)
         } else if tk == "branch" {
-            let _ = prop_bounded(term, "condition", body.values)?
-            for key in ["yes", "no"] {
-                let e = prop_bounded(term, key, list.len(body.edges))?
-                list.push(mut next, prop_bounded(body.edges[e], "target", nb)?)
-            }
+            let cond = prop_bounded(term, "condition", values)?
+            let yes = prop_bounded(term, "yes", list.len(edges))?
+            let no = prop_bounded(term, "no", list.len(edges))?
+            list.push(mut next, edges[yes].target)
+            list.push(mut next, edges[no].target)
+            PBranch(condition: cond, yes: yes, no: no)
         } else if tk == "switch" {
-            let _ = prop_bounded(term, "value", body.values)?
-            let (alo, ahi) = prop_interval(term, "arms", list.len(body.arms))?
+            let val = prop_bounded(term, "value", values)?
+            let (alo, ahi) = prop_interval(term, "arms", list.len(arms))?
             for ai in alo .. ahi {
-                let e = prop_bounded(body.arms[ai], "edge", list.len(body.edges))?
-                list.push(mut next, prop_bounded(body.edges[e], "target", nb)?)
+                list.push(mut next, edges[arms[ai].edge].target)
             }
-            let ow = prop_bounded(term, "otherwise", list.len(body.edges))?
-            list.push(mut next, prop_bounded(body.edges[ow], "target", nb)?)
-        } else if tk != "propagate" && tk != "unreachable" && tk != "raise" {
+            let ow = prop_bounded(term, "otherwise", list.len(edges))?
+            list.push(mut next, edges[ow].target)
+            PSwitch(value: val, arms_start: alo, arms_end: ahi, otherwise: ow)
+        } else if tk == "propagate" {
+            PPropagate
+        } else if tk == "unreachable" {
+            PUnreachable
+        } else if tk == "raise" {
+            let fk = match get(term, "cause") {
+                Some(c) => text(c, "kind"),
+                None => "raise",
+            }
+            PRaise(cause: take fk)
+        } else {
             return Error("unsupported terminator `\(tk)`")
         }
+        list.push(
+            mut blocks,
+            PBlock(
+                params_start: plo,
+                params_end: phi,
+                insts_start: ilo,
+                insts_end: ihi,
+                term: take decoded_term,
+            ),
+        )
         list.push(mut succs, take next)
         list.push(mut done, false)
     }
@@ -603,19 +847,17 @@ fn prop_body(
             return Error("control-flow cycle")
         }
     }
-    Ok(take body)
-}
-
-fn unsigned_width(ty: String) -> u64 {
-    if ty == "u8" {
-        8
-    } else if ty == "u16" {
-        16
-    } else if ty == "u32" {
-        32
-    } else {
-        64
-    }
+    Ok(PropBody(
+        values: values,
+        extra: extra,
+        pool: take pool,
+        blocks: take blocks,
+        edges: take edges,
+        insts: take insts,
+        arms: take arms,
+        origin_sites: take origin_sites,
+        param_names: take param_names,
+    ))
 }
 
 fn unsigned_max(ty: String) -> u64 {
@@ -631,19 +873,7 @@ fn unsigned_max(ty: String) -> u64 {
 }
 
 fn prop_origin_site(body: PropBody, origin: u64) -> J {
-    if origin == 0 || origin > list.len(body.origins) {
-        return Null
-    }
-    let Some(site) = num_at(body.origins[origin - 1], "site") else {
-        return Null
-    }
-    if site == 0 || site > list.len(body.sites) {
-        return Null
-    }
-    let Str(s) = body.sites[site - 1] else {
-        return Null
-    }
-    Str(clone(s))
+    origin_site_json(body.origin_sites, origin)
 }
 
 pub fn eval_prop_body(body: PropBody, inputs: List[u64]) -> PropEval {
@@ -670,246 +900,219 @@ pub fn eval_prop_body(body: PropBody, inputs: List[u64]) -> PropEval {
     let mut pending_kind = string.new()
     let mut pending_op = string.new()
     let mut pending_origin = 0u64
-    let psize = list.len(body.pool)
     let mut fuel = list.len(body.blocks) + 2
     while fuel > 0 {
         fuel -= 1
-        let blk = body.blocks[pc]
-        let Ok((plo, phi)) = prop_interval(blk, "params", psize) else {
-            return PropUnsupported("bad block params")
-        }
+        let blk = view body.blocks[pc]
         if body.extra > 0 && pc == 0 {
             for i in 0u64 .. 5 {
-                env[body.pool[plo + i]] = Some(args[i])
+                env[body.pool[blk.params_start + i]] = Some(args[i])
             }
         } else {
-            for i in plo .. phi {
-                env[body.pool[i]] = Some(args[i - plo])
+            for i in blk.params_start .. blk.params_end {
+                env[body.pool[i]] = Some(args[i - blk.params_start])
             }
         }
-        let Ok((ilo, ihi)) = prop_interval(blk, "insts", list.len(body.insts)) else {
-            return PropUnsupported("bad block insts")
-        }
         let mut branched_fail: Option[u64] = None
-        for ii in ilo .. ihi {
-            let inst = body.insts[ii]
-            let k = text(inst, "kind")
-            if k == "const" {
-                let r = option.unwrap(num_at(inst, "result"))
-                let bits = option.unwrap(num_at(inst, "bits"))
-                env[r] = Some((bits, ii + 1))
-            } else if k == "place" {
-                continue
-            } else if k == "read" {
-                let r = option.unwrap(num_at(inst, "result"))
-                let a = option.unwrap(num_at(inst, "address"))
-                let Some(field) = prop_frame_field(body, a) else {
-                    return PropUnsupported("bad frame read")
-                }
-                env[r] = Some((frame[field], ii + 1))
-            } else if k == "call" {
-                let cid = option.unwrap(num_at(inst, "call"))
-                let crow = body.calls[cid]
-                let Ok((alo, ahi)) = prop_interval(crow, "args", list.len(body.args)) else {
-                    return PropUnsupported("bad narrow args")
-                }
-                let Ok((rlo, rhi)) = prop_interval(crow, "results", psize) else {
-                    return PropUnsupported("bad narrow results")
-                }
-                if ahi - alo != 2 || rhi - rlo != 1 {
-                    return PropUnsupported("bad narrow shape")
-                }
-                let Some((v, _)) = env[option.unwrap(num_at(body.args[alo], "id"))] else {
-                    return PropUnsupported("undef narrow value")
-                }
-                let Some((bound, _)) = env[option.unwrap(num_at(body.args[alo + 1], "id"))] else {
-                    return PropUnsupported("undef narrow bound")
-                }
-                if v <= bound {
-                    env[body.pool[rlo]] = Some((v, ii + 1))
-                } else {
-                    let Some(fb) = num_at(crow, "fail") else {
-                        return PropUnsupported("failing narrow without failure edge")
+        for ii in blk.insts_start .. blk.insts_end {
+            match body.insts[ii] {
+                PConst(result: r, bits: bits) => {
+                    env[r] = Some((bits, ii + 1))
+                },
+                PPlace => {},
+                PRead(result: r, field: field) => {
+                    env[r] = Some((frame[field], ii + 1))
+                },
+                PNarrow(value: val_id, bound: bound_id, result: res_id, fail: fb) => {
+                    let Some((v, _)) = env[val_id] else {
+                        return PropUnsupported("undef narrow value")
                     }
-                    pending_kind = "overflow"
-                    pending_op = "narrow"
-                    pending_origin = ii + 1
-                    branched_fail = Some(fb)
-                    break
-                }
-            } else if k == "compare" {
-                let r = option.unwrap(num_at(inst, "result"))
-                let Some((a, _)) = env[option.unwrap(num_at(inst, "left"))] else {
-                    return PropUnsupported("undef compare left")
-                }
-                let Some((b, _)) = env[option.unwrap(num_at(inst, "right"))] else {
-                    return PropUnsupported("undef compare right")
-                }
-                let op = text(inst, "op")
-                let yes = (op == "eq" && a == b)
-                    || (op == "ne" && a != b)
-                    || (op == "lt" && a < b)
-                    || (op == "le" && a <= b)
-                    || (op == "gt" && a > b)
-                    || (op == "ge" && a >= b)
-                env[r] = Some((
-                    if yes {
-                        1
+                    let Some((bound, _)) = env[bound_id] else {
+                        return PropUnsupported("undef narrow bound")
+                    }
+                    if v <= bound {
+                        env[res_id] = Some((v, ii + 1))
                     } else {
-                        0
-                    },
-                    ii + 1,
-                ))
-            } else if k == "binary" {
-                let r = option.unwrap(num_at(inst, "result"))
-                let Some((a, _)) = env[option.unwrap(num_at(inst, "left"))] else {
-                    return PropUnsupported("undef binary left")
-                }
-                let Some((b, _)) = env[option.unwrap(num_at(inst, "right"))] else {
-                    return PropUnsupported("undef binary right")
-                }
-                let ty = text(inst, "ty")
-                let op = text(inst, "op")
-                let maxv = unsigned_max(ty)
-                let w = unsigned_width(ty)
-                let mut ok_val: Option[u64] = None
-                let mut fkind = "overflow"
-                if op == "bit_and" {
-                    ok_val = Some(a & b)
-                } else if op == "bit_or" {
-                    ok_val = Some(a | b)
-                } else if op == "bit_xor" {
-                    ok_val = Some(a ^ b)
-                } else if op == "add" {
-                    if let Some(s) = int.checked_add(a, b) {
-                        if s <= maxv {
-                            ok_val = Some(s)
-                        }
-                    }
-                } else if op == "sub" {
-                    if b <= a {
-                        ok_val = Some(a - b)
-                    }
-                } else if op == "mul" {
-                    if let Some(p) = int.checked_mul(a, b) {
-                        if p <= maxv {
-                            ok_val = Some(p)
-                        }
-                    }
-                } else if op == "div" {
-                    fkind = "division"
-                    if b != 0 {
-                        ok_val = Some(a / b)
-                    }
-                } else if op == "rem" {
-                    fkind = "division"
-                    if b != 0 {
-                        ok_val = Some(a % b)
-                    }
-                } else if op == "shl" {
-                    if b < w {
-                        let shifted = a << b
-                        ok_val = Some(shifted & maxv)
-                    }
-                } else if op == "shr" {
-                    if b < w {
-                        ok_val = Some(a >> b)
-                    }
-                }
-                match ok_val {
-                    Some(v) => {
-                        env[r] = Some((v, ii + 1))
-                    },
-                    None => {
-                        let Some(fb) = num_at(inst, "fail") else {
-                            return PropUnsupported("failing binary op without failure edge")
-                        }
-                        pending_kind = take fkind
-                        pending_op = clone(op)
+                        pending_kind = "overflow"
+                        pending_op = "narrow"
                         pending_origin = ii + 1
                         branched_fail = Some(fb)
                         break
-                    },
-                }
+                    }
+                },
+                PCompare(op: op, result: r, left: left_id, right: right_id) => {
+                    let Some((a, _)) = env[left_id] else {
+                        return PropUnsupported("undef compare left")
+                    }
+                    let Some((b, _)) = env[right_id] else {
+                        return PropUnsupported("undef compare right")
+                    }
+                    let yes = match op {
+                        PEq => a == b,
+                        PNe => a != b,
+                        PLt => a < b,
+                        PLe => a <= b,
+                        PGt => a > b,
+                        PGe => a >= b,
+                    }
+                    env[r] = Some((
+                        if yes {
+                            1
+                        } else {
+                            0
+                        },
+                        ii + 1,
+                    ))
+                },
+                PBinary(
+                    op: op,
+                    ty: ty,
+                    result: r,
+                    left: left_id,
+                    right: right_id,
+                    fail: fail_edge,
+                ) => {
+                    let Some((a, _)) = env[left_id] else {
+                        return PropUnsupported("undef binary left")
+                    }
+                    let Some((b, _)) = env[right_id] else {
+                        return PropUnsupported("undef binary right")
+                    }
+                    let maxv = int_ty_max(ty)
+                    let w = int_ty_width(ty)
+                    let mut ok_val: Option[u64] = None
+                    let mut fkind = "overflow"
+                    match op {
+                        PBitAnd => {
+                            ok_val = Some(a & b)
+                        },
+                        PBitOr => {
+                            ok_val = Some(a | b)
+                        },
+                        PBitXor => {
+                            ok_val = Some(a ^ b)
+                        },
+                        PAdd => {
+                            if let Some(s) = int.checked_add(a, b) {
+                                if s <= maxv {
+                                    ok_val = Some(s)
+                                }
+                            }
+                        },
+                        PSub => {
+                            if b <= a {
+                                ok_val = Some(a - b)
+                            }
+                        },
+                        PMul => {
+                            if let Some(p) = int.checked_mul(a, b) {
+                                if p <= maxv {
+                                    ok_val = Some(p)
+                                }
+                            }
+                        },
+                        PDiv => {
+                            fkind = "division"
+                            if b != 0 {
+                                ok_val = Some(a / b)
+                            }
+                        },
+                        PRem => {
+                            fkind = "division"
+                            if b != 0 {
+                                ok_val = Some(a % b)
+                            }
+                        },
+                        PShl => {
+                            if b < w {
+                                let shifted = a << b
+                                ok_val = Some(shifted & maxv)
+                            }
+                        },
+                        PShr => {
+                            if b < w {
+                                ok_val = Some(a >> b)
+                            }
+                        },
+                    }
+                    match ok_val {
+                        Some(v) => {
+                            env[r] = Some((v, ii + 1))
+                        },
+                        None => {
+                            let Some(fb) = fail_edge else {
+                                return PropUnsupported("failing binary op without failure edge")
+                            }
+                            pending_kind = take fkind
+                            pending_op = bin_op_name(op)
+                            pending_origin = ii + 1
+                            branched_fail = Some(fb)
+                            break
+                        },
+                    }
+                },
             }
         }
         if let Some(fb) = branched_fail {
             pc = fb
             continue
         }
-        let term = option.unwrap(get(blk, "term"))
-        let tk = text(term, "kind")
-        if tk == "return" {
-            let Ok((rlo, _)) = prop_interval(term, "values", psize) else {
-                return PropUnsupported("bad return")
-            }
-            let Some((val, orig)) = env[body.pool[rlo]] else {
-                return PropUnsupported("undef return")
-            }
-            return PropReturned(value: val, origin: orig)
-        }
-        if tk == "propagate" {
-            let fk = if string.is_empty(pending_kind) {
-                "propagate"
-            } else {
-                clone(pending_kind)
-            }
-            return PropFailed(kind: take fk, op: clone(pending_op), origin: pending_origin)
-        }
-        if tk == "raise" {
-            let fk = match get(term, "cause") {
-                Some(c) => text(c, "kind"),
-                None => "raise",
-            }
-            return PropFailed(kind: take fk, op: "raise", origin: pending_origin)
-        }
-        if tk == "unreachable" {
-            return PropFailed(kind: "unreachable", op: "unreachable", origin: pending_origin)
-        }
-        let edge_idx = if tk == "jump" {
-            option.unwrap(num_at(term, "edge"))
-        } else if tk == "branch" {
-            let Some((cv, _)) = env[option.unwrap(num_at(term, "condition"))] else {
-                return PropUnsupported("undef branch cond")
-            }
-            option.unwrap(num_at(
-                term,
-                if cv != 0 {
-                    "yes"
-                } else {
-                    "no"
-                },
-            ))
-        } else if tk == "switch" {
-            let Some((sv, _)) = env[option.unwrap(num_at(term, "value"))] else {
-                return PropUnsupported("undef switch val")
-            }
-            let Ok((alo, ahi)) = prop_interval(term, "arms", list.len(body.arms)) else {
-                return PropUnsupported("bad switch arms")
-            }
-            let mut chosen = option.unwrap(num_at(term, "otherwise"))
-            for ai in alo .. ahi {
-                if num_at(body.arms[ai], "key") == Some(sv) {
-                    chosen = option.unwrap(num_at(body.arms[ai], "edge"))
-                    break
+        let edge_idx = match blk.term {
+            PReturn(value: val_id) => {
+                let Some((val, orig)) = env[val_id] else {
+                    return PropUnsupported("undef return")
                 }
-            }
-            chosen
-        } else {
-            return PropUnsupported("unsupported terminator")
+                return PropReturned(value: val, origin: orig)
+            },
+            PPropagate => {
+                let fk = if string.is_empty(pending_kind) {
+                    "propagate"
+                } else {
+                    clone(pending_kind)
+                }
+                return PropFailed(kind: take fk, op: clone(pending_op), origin: pending_origin)
+            },
+            PRaise(cause: c) => {
+                return PropFailed(kind: clone(c), op: "raise", origin: pending_origin)
+            },
+            PUnreachable => {
+                return PropFailed(kind: "unreachable", op: "unreachable", origin: pending_origin)
+            },
+            PJump(edge: e) => e,
+            PBranch(condition: cond_id, yes: y, no: n) => {
+                let Some((cv, _)) = env[cond_id] else {
+                    return PropUnsupported("undef branch cond")
+                }
+                if cv != 0 {
+                    y
+                } else {
+                    n
+                }
+            },
+            PSwitch(value: val_id, arms_start: alo, arms_end: ahi, otherwise: ow) => {
+                let Some((sv, _)) = env[val_id] else {
+                    return PropUnsupported("undef switch val")
+                }
+                let mut chosen = ow
+                for ai in alo .. ahi {
+                    let arm = body.arms[ai]
+                    if arm.key == sv {
+                        chosen = arm.edge
+                        break
+                    }
+                }
+                chosen
+            },
         }
         let edge = body.edges[edge_idx]
-        let Ok((elo, ehi)) = prop_interval(edge, "args", psize) else {
-            return PropUnsupported("bad edge args")
-        }
         list.clear(mut args)
-        for i in elo .. ehi {
+        for i in edge.args_start .. edge.args_end {
             let Some(v) = env[body.pool[i]] else {
                 return PropUnsupported("undef edge arg")
             }
             list.push(mut args, v)
         }
-        pc = option.unwrap(num_at(edge, "target"))
+        pc = edge.target
     }
     PropUnsupported("evaluation exceeded block fuel")
 }
@@ -933,17 +1136,13 @@ fn push_unique_u64(mut out: List[u64], v: u64, limit: u64) {
 fn harvest_body_consts(sub_body: PropBody, rule_body: PropBody) -> List[u64] {
     let mut out: List[u64] = []
     for inst in sub_body.insts {
-        if text(inst, "kind") == "const" {
-            if let Some(bits) = num_at(inst, "bits") {
-                push_unique_u64(mut out, bits, 6)
-            }
+        if let PConst(bits: bits, ..) = inst {
+            push_unique_u64(mut out, bits, 6)
         }
     }
     for inst in rule_body.insts {
-        if text(inst, "kind") == "const" {
-            if let Some(bits) = num_at(inst, "bits") {
-                push_unique_u64(mut out, bits, 8)
-            }
+        if let PConst(bits: bits, ..) = inst {
+            push_unique_u64(mut out, bits, 8)
         }
     }
     take out
@@ -1101,17 +1300,14 @@ fn replay_equivalence_bodies(
                 )
             }
         }
-        // The subject's failure is reported first; a reference failure only when the
-        // subject returned.
-        let mut body = clone(sub_body)
         let mut sel = clone(p.subject_selector)
-        let mut orig = 0u64
+        let mut loc: J = Null
         let mut op = "return"
         let mut reason = string.new()
         let mut observed: J = Null
         match got {
             PropFailed(kind: fk, op: fop, origin: o) => {
-                orig = o
+                loc = prop_origin_site(sub_body, o)
                 op = clone(fop)
                 reason = "subject `\(p.subject_selector)` failed with \(fk) (expected normal_return)"
             },
@@ -1122,13 +1318,12 @@ fn replay_equivalence_bodies(
                         if a == b {
                             continue
                         }
-                        orig = o
+                        loc = prop_origin_site(sub_body, o)
                         reason = "subject `\(p.subject_selector)` returned \(a) where reference `\(p.rule_selector)` returned \(b)"
                     },
                     PropFailed(kind: fk, op: fop, origin: ro) => {
-                        body = clone(ref_body)
                         sel = clone(p.rule_selector)
-                        orig = ro
+                        loc = prop_origin_site(ref_body, ro)
                         op = clone(fop)
                         reason = "reference `\(p.rule_selector)` failed with \(fk) (expected normal_return)"
                     },
@@ -1145,7 +1340,7 @@ fn replay_equivalence_bodies(
             ("observed", take observed),
             ("rule_outcome", Str(eval_outcome_word(want))),
             ("blocking_operation", Str(clone(op))),
-            ("source_location", prop_origin_site(body, orig)),
+            ("source_location", take loc),
             ("replay_test", Str(replay_snippet(p, inp))),
         ])
         return PropReplayOutcome(
@@ -1316,13 +1511,7 @@ pub fn replay_property_bodies(
                                     if orig == 0 {
                                         "return"
                                     } else {
-                                        let inst = sub_body.insts[orig - 1]
-                                        let op = text(inst, "op")
-                                        if op == "" {
-                                            text(inst, "kind")
-                                        } else {
-                                            take op
-                                        }
+                                        inst_op_name(sub_body.insts[orig - 1])
                                     },
                                 ),
                             ),
@@ -1414,6 +1603,43 @@ pub fn finite_domain_bounds(params: List[String]) -> Option[List[u64]] {
     Some(take bounds)
 }
 
+fn scan_ir_features(
+    body: PropBody,
+    mut has_mul: bool,
+    mut has_div_rem: bool,
+    mut has_bitwise: bool,
+    mut has_shift: bool,
+    mut has_branches: bool,
+) {
+    for inst in body.insts {
+        if let PBinary(op: op, ..) = inst {
+            match op {
+                PMul => {
+                    has_mul = true
+                },
+                PDiv | PRem => {
+                    has_div_rem = true
+                },
+                PBitAnd | PBitOr | PBitXor => {
+                    has_bitwise = true
+                },
+                PShl | PShr => {
+                    has_shift = true
+                },
+                _ => {},
+            }
+        }
+    }
+    for blk in body.blocks {
+        match blk.term {
+            PBranch(..) | PSwitch(..) => {
+                has_branches = true
+            },
+            _ => {},
+        }
+    }
+}
+
 pub fn classify_property_ir(
     p: PropertySpec,
     sub_body: PropBody,
@@ -1424,30 +1650,22 @@ pub fn classify_property_ir(
     let mut has_bitwise = false
     let mut has_shift = false
     let mut has_branches = false
-    for body in [clone(sub_body), clone(rule_body)] {
-        for inst in body.insts {
-            if text(inst, "kind") == "binary" {
-                let op = text(inst, "op")
-                if op == "mul" {
-                    has_mul = true
-                } else if op == "div" || op == "rem" {
-                    has_div_rem = true
-                } else if op == "bit_and" || op == "bit_or" || op == "bit_xor" {
-                    has_bitwise = true
-                } else if op == "shl" || op == "shr" {
-                    has_shift = true
-                }
-            }
-        }
-        for blk in body.blocks {
-            if let Some(term) = get(blk, "term") {
-                let tk = text(term, "kind")
-                if tk == "branch" || tk == "switch" {
-                    has_branches = true
-                }
-            }
-        }
-    }
+    scan_ir_features(
+        sub_body,
+        mut has_mul,
+        mut has_div_rem,
+        mut has_bitwise,
+        mut has_shift,
+        mut has_branches,
+    )
+    scan_ir_features(
+        rule_body,
+        mut has_mul,
+        mut has_div_rem,
+        mut has_bitwise,
+        mut has_shift,
+        mut has_branches,
+    )
     let fsize: Option[u64] = match finite_domain_bounds(p.subject_params) {
         Some(bs) => {
             let mut prod = 1u64
