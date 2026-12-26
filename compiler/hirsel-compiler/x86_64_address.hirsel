@@ -865,41 +865,35 @@ fn fuse_block(
     }
 }
 
-pkg fn fuse_addresses(
+fn fuse_addresses(
     mut p: machine.Plan,
     mut ins: List[u64],
     origins: List[ir.Origin],
     mut notes: Option[List[lower.DecisionNote]],
     mut scratch: BackendScratch,
+    kinds: List[u64],
 ) {
     scratch.tail.block = int.U64_MAX
     let mut changed = false
     let mut checked_ins = !list.is_empty(ins)
     for i in 0u64 .. list.len(p.blocks) {
-        let mut worth = false
-        for o in view p.blocks[i].ops {
-            match o {
-                machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
-                    | machine.Arith(op: machine.Add, ..)
-                    | machine.Arith(op: machine.Or, ..)
-                    | machine.ArithImm(op: machine.Add | machine.Sub, ..)
-                    | machine.ShiftImm(op: machine.ShiftLeft, ..)
-                    | machine.Address(..) => {
-                    worth = true
-                    break
-                }
-                _ => {}
-            }
+        let worth = if list.is_empty(kinds) {
+            patterns(p.blocks[i].ops)
+        } else {
+            kinds[i]
         }
-        if worth {
+        if worth & ADDRESS_FORM != 0 {
             if !checked_ins {
                 checked_ins = true
                 if has_sum_access_field(p) {
-                    find_live_ins(p, mut ins, mut scratch)
+                    solve_live(p, mut ins, mut scratch, !list.is_empty(kinds))
                 }
             }
             if let Some(take next) = fuse_block(p, ins, mut scratch.tail, i, origins, mut notes) {
                 p.blocks[i].ops = take next
+                if !list.is_empty(kinds) {
+                    scratch.links[i].dirty = true
+                }
                 changed = true
             }
         }
@@ -916,7 +910,7 @@ pkg fn fuse_addresses_for_test(
     mut scratch: BackendScratch,
 ) {
     let mut none: Option[List[lower.DecisionNote]] = None
-    fuse_addresses(mut p, mut ins, ir.empty_list(), mut none, mut scratch)
+    fuse_addresses(mut p, mut ins, ir.empty_list(), mut none, mut scratch, [])
 }
 
 // Op `o` with its result in `d` in place of `s`, and whether that begins the word there. None
@@ -1151,6 +1145,9 @@ fn fold_updates(
     scratch.tail.block = int.U64_MAX
     let mut changed = false
     for i in 0u64 .. list.len(p.blocks) {
+        if kinds[i] & ADDRESS_FORM == 0 {
+            continue
+        }
         for j in 0u64 .. list.len(p.blocks[i].ops) {
             let machine.Address(dst: d, at: x) = p.blocks[i].ops[j] else {
                 continue
@@ -1159,11 +1156,13 @@ fn fold_updates(
                 continue
             }
             if list.is_empty(ins) {
-                find_live_ins(p, mut ins, mut scratch)
+                solve_live(p, mut ins, mut scratch, true)
             }
             if let Some((t, at, made)) = guarded_index(p, ins, mut scratch, i, j, d, x) {
                 p.blocks[i].ops[j] = machine.Term
                 p.blocks[t].ops[at] = made
+                scratch.links[i].dirty = true
+                scratch.links[t].dirty = true
                 ir.clear(mut ins)
                 scratch.tail.block = int.U64_MAX
                 changed = true
@@ -1188,6 +1187,7 @@ fn fold_updates(
             ops[field] = machine.Term
             ops[store] = machine.StoreAt(src: d, at: x, width: width)
             p.blocks[i].ops = take ops
+            scratch.links[i].dirty = true
             changed = true
         }
     }
@@ -1331,7 +1331,7 @@ fn fold_float_loads(
                 continue
             }
             if list.is_empty(ins) {
-                find_live_ins(p, mut ins, mut scratch)
+                solve_live(p, mut ins, mut scratch, true)
             }
             if live_at(p, ins, mut scratch.tail, i, mv + 1) & reg_bit(gpr) != 0 {
                 continue
@@ -1346,6 +1346,7 @@ fn fold_float_loads(
             changed = true
         }
         if block_changed {
+            scratch.links[i].dirty = true
             remove_terms(mut p.blocks[i].ops)
             ir.clear(mut ins)
             scratch.tail.block = int.U64_MAX
@@ -1386,7 +1387,7 @@ fn fold_float_loads(
                             }
                             if let Some(left_reg) = other {
                                 if list.is_empty(ins) {
-                                    find_live_ins(p, mut ins, mut scratch)
+                                    solve_live(p, mut ins, mut scratch, true)
                                 }
                                 if d == r
                                     || live_at(p, ins, mut scratch.tail, i, k + 1) & reg_bit(r)
@@ -1438,6 +1439,7 @@ fn fold_float_loads(
             j = load_end + 1
         }
         if block_changed {
+            scratch.links[i].dirty = true
             remove_terms(mut p.blocks[i].ops)
             ir.clear(mut ins)
             scratch.tail.block = int.U64_MAX
@@ -1445,7 +1447,7 @@ fn fold_float_loads(
     }
     if changed {
         ir.clear(mut ins)
-        land_results(mut p, mut ins, mut scratch)
+        land_results(mut p, mut ins, mut scratch, [])
     }
 }
 
@@ -1539,7 +1541,12 @@ fn swap_select_land(mut ops: List[machine.Op], j: u64, s: u8, d: u8) -> bool {
 }
 
 // Build a word that is only moved on where it is wanted.
-fn land_results(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+fn land_results(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    kinds: List[u64],
+) {
     scratch.tail.block = int.U64_MAX
     let mut changed = false
     let fixed = reg_bit(machine.RSP)
@@ -1547,6 +1554,9 @@ fn land_results(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScr
         | reg_bit(machine.R14)
         | reg_bit(machine.R10)
     for i in 0u64 .. list.len(p.blocks) {
+        if !list.is_empty(kinds) && kinds[i] & REG_MOVE == 0 {
+            continue
+        }
         for j in 1u64 .. list.len(p.blocks[i].ops) {
             let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = p.blocks[i].ops[j] else {
                 continue
@@ -1557,7 +1567,7 @@ fn land_results(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScr
                 continue
             }
             if list.is_empty(ins) {
-                find_live_ins(p, mut ins, mut scratch)
+                solve_live(p, mut ins, mut scratch, true)
             }
             if live_at(p, ins, mut scratch.tail, i, j + 1) & reg_bit(s) != 0 {
                 continue
@@ -1569,10 +1579,12 @@ fn land_results(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScr
                     }
                 }
                 p.blocks[i].ops[j] = machine.Term
+                scratch.links[i].dirty = true
                 changed = true
                 continue
             }
             if swap_select_land(mut p.blocks[i].ops, j, s, d) {
+                scratch.links[i].dirty = true
                 changed = true
             }
         }

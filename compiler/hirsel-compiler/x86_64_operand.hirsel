@@ -36,6 +36,10 @@ const TEST_WORD: u64 = 256
 
 const FLOAT_COMPARE: u64 = 512
 
+const REG_MOVE: u64 = 1024
+
+const ADDRESS_FORM: u64 = 2048
+
 // After immediate folding, later passes can rename or remove these operands.
 // Include the operations float lowering and address fusion can introduce.
 fn patterns(ops: List[machine.Op]) -> u64 {
@@ -52,7 +56,15 @@ fn patterns(ops: List[machine.Op]) -> u64 {
                     ..,
                 ) => FLOAT_COMPARE | BIT_RESULT | ZERO_WORD,
                 machine.Float(..) => FLOAT_USE,
-                machine.Move(dst: machine.Reg(d), src: machine.Reg(_)) if d >= 16 => FLOAT_USE,
+                machine.Move(dst: machine.Reg(d), src: machine.Reg(_)) => if d >= 16 {
+                    FLOAT_USE | REG_MOVE | ADDRESS_FORM
+                } else {
+                    REG_MOVE | ADDRESS_FORM
+                },
+                machine.Arith(op: machine.Add | machine.Or, ..)
+                    | machine.ArithImm(op: machine.Add | machine.Sub, ..)
+                    | machine.ShiftImm(op: machine.ShiftLeft, ..)
+                    | machine.Address(..) => ADDRESS_FORM,
                 machine.Move(src: machine.Slot(_), ..) | machine.MovePack(..) => SLOT_READ,
                 machine.Pack(..) => PACK_OP,
                 machine.SetBit(..) => BIT_RESULT,
@@ -89,13 +101,13 @@ fn tighten_with(
     if any & BIT_RESULT != 0 {
         fuse_select_flags(mut p, mut ins, kinds)
     }
-    drop_dead_words(mut p, mut ins, mut scratch)
+    drop_dead_words(mut p, mut ins, mut scratch, false)
     let exhausted = list.is_empty(ins)
-    land_results(mut p, mut ins, mut scratch)
+    land_results(mut p, mut ins, mut scratch, kinds)
     // Address fusion can refill an invalidated live set. Remember an earlier
     // edit (or an exhausted four-round sweep) before that happens.
     let dirty = exhausted || list.is_empty(ins)
-    fuse_addresses(mut p, mut ins, origins, mut notes, mut scratch)
+    fuse_addresses(mut p, mut ins, origins, mut notes, mut scratch, kinds)
     if any & LARGE_WORD != 0 {
         share_large_words(mut p, mut ins, mut scratch)
     }
@@ -106,14 +118,14 @@ fn tighten_with(
         elide_narrow_store_extend(mut p, mut ins, mut scratch, kinds)
     }
     if dirty || list.is_empty(ins) || any & (LARGE_WORD | SHIFT_MASK | NARROW_STORE) != 0 {
-        drop_dead_words(mut p, mut ins, mut scratch)
+        drop_dead_words(mut p, mut ins, mut scratch, true)
     }
     fold_updates(mut p, mut ins, mut scratch, kinds)
     if any & TEST_WORD != 0 {
-        elide_tests(mut p, mut ins, kinds)
+        elide_tests(mut p, mut ins, kinds, mut scratch)
     }
     if list.is_empty(ins) {
-        drop_dead_words(mut p, mut ins, mut scratch)
+        drop_dead_words(mut p, mut ins, mut scratch, true)
     }
     if any & SLOT_READ != 0 {
         read_slots(mut p, mut ins, mut scratch, kinds)
@@ -365,7 +377,7 @@ fn promote_repeated_r10(
         return false
     }
     if list.is_empty(ins) {
-        find_live_ins(p, mut ins, mut scratch)
+        solve_live(p, mut ins, mut scratch, true)
     }
     scratch.tail.block = int.U64_MAX
     let r10_bit = reg_bit(machine.R10)
@@ -765,7 +777,7 @@ fn hoist_loop_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: 
         }
         if valid {
             if list.is_empty(ins) {
-                find_live_ins(p, mut ins, mut scratch)
+                solve_live(p, mut ins, mut scratch, true)
             }
             let mut loop_busy = entry_live(ins, h)
             let mut vals: List[u64] = ir.empty_list()
@@ -936,6 +948,7 @@ fn hoist_loop_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: 
                         ir.push(mut next_pre, pre_ops[k])
                     }
                     p.blocks[pre].ops = take next_pre
+                    scratch.links[pre].dirty = true
                     for b in view members {
                         let mut changed_b = false
                         let lim = switch_tail_start(p.blocks[b].ops)
@@ -1021,6 +1034,7 @@ fn hoist_loop_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: 
                             }
                         }
                         if changed_b {
+                            scratch.links[b].dirty = true
                             remove_terms(mut p.blocks[b].ops)
                         }
                     }
@@ -1054,6 +1068,7 @@ fn share_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backe
         }
         falls = entered && (list.is_empty(ops) || !departs(ops))
         if share_large_block(p, i, mut ops, mut state, mut entry, mut saved, count, true) {
+            scratch.links[i].dirty = true
             ir.clear(mut ins)
         }
         p.blocks[i].ops = take ops
@@ -1065,6 +1080,7 @@ fn share_large_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backe
     for i in 0u64 .. list.len(p.blocks) {
         let mut round = 0u64
         while round < 8 && promote_repeated_r10(mut p, i, mut ins, mut scratch) {
+            scratch.links[i].dirty = true
             ir.clear(mut ins)
             let mut ops = replace(mut p.blocks[i].ops, [])
             let mut local = LargeWords(known: 0, vals: [0; 16])
@@ -1092,11 +1108,11 @@ fn tighten_moves(mut p: machine.Plan, mut scratch: BackendScratch) {
     }
     let mut ins = replace(mut scratch.ins, [])
     ir.clear(mut ins)
-    drop_dead_words(mut p, mut ins, mut scratch)
+    drop_dead_words(mut p, mut ins, mut scratch, false)
     let exhausted = list.is_empty(ins)
-    land_results(mut p, mut ins, mut scratch)
+    land_results(mut p, mut ins, mut scratch, [])
     if exhausted || list.is_empty(ins) {
-        drop_dead_words(mut p, mut ins, mut scratch)
+        drop_dead_words(mut p, mut ins, mut scratch, true)
     }
     scratch.ins = take ins
 }
@@ -2070,13 +2086,18 @@ fn fold_immediates(mut p: machine.Plan) {
 }
 
 // Remove constants, addresses, no-op self-ops, and moves into registers nothing reads again.
-fn drop_dead_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+fn drop_dead_words(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    resume: bool,
+) {
     let mut round = 0u64
     let mut fresh = list.is_empty(ins)
     if fresh {
-        find_live_ins(p, mut ins, mut scratch)
+        solve_live(p, mut ins, mut scratch, resume)
     }
-    let mut partial = false
+    let mut partial = resume
     while round < 4 {
         let mut changed = false
         for i in 0u64 .. list.len(p.blocks) {
@@ -2143,7 +2164,7 @@ fn drop_dead_words(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backend
             }
             // Liveness stops at an unconditional transfer. An unreachable
             // tail may still mention successors outside that graph.
-            scratch.links[i].dirty = dropped || scratch.links[i].tail
+            scratch.links[i].dirty = !fresh || dropped || scratch.links[i].tail
             p.blocks[i].ops = take ops
         }
         if !changed {
