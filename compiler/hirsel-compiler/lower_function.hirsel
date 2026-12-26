@@ -1209,8 +1209,6 @@ fn observe(
         )
     }
     let n = words(m, c, c.signatures[i].result)
-    let same = agreed(b, n)
-    let words = left_out(same, p.read[i], n)
     for k in 0u64 .. list.len(b.calls) {
         if let ir.Direct(f) = b.calls[k].callee {
             if int.widen::[u32, u64](f) < list.len(c.signatures) {
@@ -1218,6 +1216,19 @@ fn observe(
             }
         }
     }
+    let result: Option[u32] = if !list.is_empty(callees)
+        && n < LARGE_ARGUMENT
+        && p.header_counts[i] == 0
+        && !pinned(m, p, i)
+        && !m.functions[i].secret_fn
+        && !m.functions[i].private_kernel
+        && result_parts(c, c.signatures[i].result) != None {
+        Some(ir.narrow(i))
+    } else {
+        None
+    }
+    let same = agreed(b, n, result)
+    let words = left_out(same, p.read[i], n)
     let seen = native.planned(p, check.NONE, callees)
     ObservedProbe(
         body: body,
@@ -1973,12 +1984,120 @@ fn numbered_words(mut lidx: check.LoweringIndex, saved: Probe) -> Option[List[(u
     Some(take out)
 }
 
+// Only the first load from the hidden destination immediately after the call. A later
+// read, even of this same slot, need not still see the returned tag.
+fn recursive_tag(b: ir.Body, row: ir.CallRow, k: u64, end: u64) -> Option[ir.ValueId] {
+    if row.results.len != 0 || row.args.len == 0 || k + 2 >= end {
+        return None
+    }
+    let ir.ByAddress(dest) = b.args[int.widen(row.args.start)] else {
+        return None
+    }
+    let Some(slot) = addr_slot(b, dest) else {
+        return None
+    }
+    let ir.Place(address: a, fail: None) = b.insts[k + 1] else {
+        return None
+    }
+    if let ir.Read(
+        result: tag,
+        address: src,
+    ) = b.insts[k + 2] && src == a && addr_slot(b, a) == Some(slot) {
+        return Some(tag)
+    }
+    None
+}
+
+// First find a normal exit without assuming that any self call returns. By induction on
+// completed calls its tag may then guide self-call branches, provided every remaining
+// normal exit proves that same tag. Failure and cleanup edges are unconditional here.
+fn result_exits(
+    b: ir.Body,
+    f: u32,
+    state: List[u8],
+    bits: List[u64],
+    mark: List[u32],
+) -> List[bool] {
+    let mut reached: List[bool] = ir.empty_list()
+    ir.fill(mut reached, list.len(b.blocks), false)
+    let mut next: List[u64] = [0u64]
+    let mut deferred: List[u64] = ir.empty_list()
+    let mut tag: Option[u64] = None
+    while let Some(t) = ir.pop(mut next) {
+        if reached[t] {
+            continue
+        }
+        reached[t] = true
+        let block = b.blocks[t]
+        let mut recursive = false
+        let mut returned: Option[ir.ValueId] = None
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            push_fail(b, k, mut next)
+            if let ir.Call(call: id) = b.insts[k] {
+                let row = b.calls[int.widen(id.id)]
+                if row.callee == ir.Direct(f) {
+                    recursive = true
+                    if tag == None {
+                        break
+                    }
+                    returned = recursive_tag(b, row, k, ir.end(block.insts))
+                }
+            }
+        }
+        if recursive && tag == None {
+            ir.push(mut deferred, t)
+            continue
+        }
+        if let ir.Return(r) = block.term {
+            if r.len == 0 {
+                return ir.empty_list()
+            }
+            let v = ir.value_name(b.pool[int.widen(r.start)])
+            if state[v] != SAME || mark[v] != 0 || bits[v] > 1 {
+                return ir.empty_list()
+            }
+            if tag == None {
+                tag = Some(bits[v])
+                for d in deferred {
+                    reached[d] = false
+                    ir.push(mut next, d)
+                }
+            } else if tag != Some(bits[v]) {
+                return ir.empty_list()
+            }
+        } else if let ir.Branch(condition: x, yes: y, no: n) = block.term {
+            let v = ir.value_name(x)
+            let known = if returned == Some(x) {
+                tag
+            } else if state[v] == SAME && mark[v] == 0 {
+                Some(bits[v])
+            } else {
+                None
+            }
+            if let Some(value) = known {
+                let edge = if value == 0 {
+                    n
+                } else {
+                    y
+                }
+                ir.push(mut next, int.widen(b.edges[int.widen(edge.id)].target.id))
+                continue
+            }
+        }
+        ir.successors(b, t, mut next)
+    }
+    if tag == None {
+        return ir.empty_list()
+    }
+    take reached
+}
+
 // The result words, of `n`, that every return of `b` gives as one constant, or as the number
 // of one function. A block
 // parameter is constant when every edge into it passes that constant. The entry's
 // parameters and those of blocks a failure or a raise continues in vary. A value nothing
 // defines on a path to a return varies there.
-fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
+fn agreed(b: ir.Body, n: u64, result: Option[u32]) -> List[(u32, u64)] {
     let count: u64 = int.widen(b.values)
     let mut state: List[u8] = ir.empty_list()
     let mut bits: List[u64] = ir.empty_list()
@@ -2045,6 +2164,10 @@ fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
             }
         }
     }
+    let exits = match result {
+        Some(f) => result_exits(b, f, state, bits, mark),
+        None => ir.empty_list(),
+    }
     let mut word: List[u8] = ir.empty_list()
     let mut word_bits: List[u64] = ir.empty_list()
     ir.fill(mut word, n, UNSEEN)
@@ -2054,6 +2177,9 @@ fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
     let mut returns = 0u64
     for t in 0u64 .. list.len(b.blocks) {
         let ir.Return(r) = b.blocks[t].term else {
+            continue
+        }
+        if !list.is_empty(exits) && !exits[t] {
             continue
         }
         if int.widen(r.len) != n {
