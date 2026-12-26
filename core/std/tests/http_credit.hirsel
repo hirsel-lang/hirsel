@@ -108,6 +108,16 @@ fn hold_credit(
     Ok(Stream(take held))
 }
 
+fn burst_next(mut step: u64) -> Result[Option[std.stream.Piece], ()] {
+    if step == 257 {
+        return Ok(None)
+    }
+    let mut raw: Bytes = []
+    list.put_word_le(mut raw, step)
+    step += 1
+    Ok(Some(Made(take raw)))
+}
+
 fn stream_credit_route(
     req: std.http.Request,
     _scratch: Region,
@@ -115,6 +125,20 @@ fn stream_credit_route(
     state: StreamCredit,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let room = std.stream.Bounds(event_max: 4096, producer_bytes: 32768, producer_steps: 8192)
+    if std.http.path(req) == b"/burst" {
+        let driver = fn(take seed: std.stream.Seed, take _reader: Sender[std.stream.Read]) waits {
+            std.stream.produce_pieces(take seed, 0u64, burst_next)
+        }
+        let spec = std.stream.spec_fixed(
+            req,
+            200,
+            257 * 8,
+            room,
+            channel.sender(state.pull),
+            take driver,
+        )?
+        return hold_credit(take spec, state.pool)
+    }
     if std.http.path(req) == b"/fixed" {
         let driver = fn(take seed: std.stream.Seed, take reader: Sender[std.stream.Read]) waits {
             std.stream.produce_pieces(take seed, Gated(pull: take reader, step: 0), gated_next)
@@ -218,9 +242,9 @@ fn run_stream_credit_server(take job: StreamCreditServer) waits {
     let mut listeners: List[Listener] = list.with_capacity(1)
     list.push(mut listeners, take listener)
     let mut builder: std.router.Builder[StreamCredit] = std.router.builder()
-    for path in ["/fixed", "/relayed"] {
+    for path in ["/fixed", "/relayed", "/burst"] {
         let mut route = std.router.raw(stream_credit_route)
-        if path == "/fixed" {
+        if path != "/relayed" {
             route.stream_bytes = Some(131072)
         }
         result.unwrap(std.router.add(mut builder, "GET", path, take route))
@@ -313,6 +337,49 @@ fn credit_spans_gated_body(n: Net, c: Clock, tasks: Tasks, relayed: bool) -> boo
     let _ = std.task.cancel_join(take upstream)
     drop(take pool)
     head.status == 200 && held && body && settled && once
+}
+
+fn burst_fifo(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
+    let (pool, returns): (Sender[()], Receiver[()]) = channel.new(2)
+    let (pull, _pulls): (Sender[std.stream.Read], Receiver[std.stream.Read]) = channel.new(1)
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304u64,
+        StreamCreditServer(
+            listener: take listener,
+            pool: take pool,
+            pull: take pull,
+            c,
+            n,
+            origin: addr,
+            tasks,
+            stop: take stop,
+        ),
+        run_stream_credit_server,
+    )
+    let (take from, take to) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take from
+    let mut output = take to
+    send_request(mut output, b"GET /burst HTTP/1.1\r\nHost: a\r\n\r\n", until)
+    let (take wire, head) = response_head(mut input, until)
+    let mut received = take wire
+    for i in 0u64 .. 257 {
+        read_to(mut input, mut received, head.end + (i + 1) * 8, until)
+        let value: u64 = list.word_le(received, head.end + i * 8)
+        assert(value == i)
+    }
+    let settled = credit_returned(returns, c, 2000)
+    result.unwrap(channel.send(halt, host.mono_ns(c)))
+    result.unwrap(task.join(take server))
+    head.status == 200 && list.len(received) == head.end + 257 * 8 && settled
+}
+
+@test
+fn stream_burst_drains_in_fifo_order(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(tasks, support.seed(seed_grant, 1), burst_fifo))
 }
 
 fn fixed_stream_credit_returns_once_after_its_body_settles(

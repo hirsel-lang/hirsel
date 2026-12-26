@@ -2,7 +2,6 @@
 pub type ChainPurpose = ServerName(String) | ClientAuth
 
 type Anchor: send {
-    subject: Bytes,
     spki: Bytes,
     name_constraints: Option[Bytes],
     // The certificate itself when its keyUsage lacks keyCertSign. Such an anchor
@@ -12,7 +11,27 @@ type Anchor: send {
 
 /// Immutable set of parsed X.509 trust anchors.
 pub opaque type AnchorSet: send {
-    anchors: List[Anchor]
+    anchors: List[Anchor],
+    by_subject: Map[Bytes, List[u64]]
+}
+
+fn anchor_set(capacity: u64) -> AnchorSet {
+    AnchorSet(anchors: list.with_capacity(capacity), by_subject: map.new())
+}
+
+fn add_anchor(mut roots: AnchorSet, der: Bytes) -> Result[(), ()] {
+    let (take subject, take anchor) = parse_anchor(der)?
+    let i = list.len(roots.anchors)
+    map.update_or_insert(
+        mut roots.by_subject,
+        take subject,
+        [],
+        scoped fn(mut matches: List[u64]) {
+            list.push(mut matches, i)
+        },
+    )
+    list.push(mut roots.anchors, take anchor)
+    Ok(())
 }
 
 /// Number of trusted anchors in the set. Alloc: nothing.
@@ -20,7 +39,7 @@ pub fn anchor_count(roots: AnchorSet) -> u64 noalloc {
     list.len(roots.anchors)
 }
 
-fn parse_anchor(der: Bytes) -> Result[Anchor, ()] {
+fn parse_anchor(der: Bytes) -> Result[(Bytes, Anchor), ()] {
     if list.len(der) > 65535 {
         return Error(())
     }
@@ -29,11 +48,9 @@ fn parse_anchor(der: Bytes) -> Result[Anchor, ()] {
         if cert.unique_ids || cert.extensions.start != cert.extensions.end {
             return Error(())
         }
-        return Ok(Anchor(
-            subject: clone(body(der, cert.subject)),
-            spki: clone(body(der, cert.spki)),
-            name_constraints: None,
-            only: None,
+        return Ok((
+            clone(body(der, cert.subject)),
+            Anchor(spki: clone(body(der, cert.spki)), name_constraints: None, only: None),
         ))
     }
     if body(der, cert.version) != b"\x02\x01\x02"
@@ -84,11 +101,13 @@ fn parse_anchor(der: Bytes) -> Result[Anchor, ()] {
             }
         }
     }
-    Ok(Anchor(
-        subject: clone(body(der, cert.subject)),
-        spki: clone(body(der, cert.spki)),
-        name_constraints: take name_constraints,
-        only: take only,
+    Ok((
+        clone(body(der, cert.subject)),
+        Anchor(
+            spki: clone(body(der, cert.spki)),
+            name_constraints: take name_constraints,
+            only: take only,
+        ),
     ))
 }
 
@@ -96,28 +115,24 @@ fn parse_anchor(der: Bytes) -> Result[Anchor, ()] {
 /// Fails closed with Invalid on any unparsable certificate.
 /// An empty list yields Ok with anchor_count == 0.
 pub fn anchors_from_der(certs: List[Bytes]) -> Result[AnchorSet, CertFailure] {
-    let mut anchors: List[Anchor] = list.with_capacity(list.len(certs))
+    let mut anchors = anchor_set(list.len(certs))
     for der in certs {
-        let anchor = parse_anchor(der) ?=> |_| Invalid
-        list.push(mut anchors, take anchor)
+        add_anchor(mut anchors, der) ?=> |_| Invalid
     }
-    Ok(AnchorSet(anchors: take anchors))
+    Ok(take anchors)
 }
 
 /// Parse DER certificates into an immutable anchor set, skipping unparsable
 /// entries and returning `(anchors, skipped)`.
 pub fn anchors_from_der_parsable(certs: List[Bytes]) -> (AnchorSet, u64) {
-    let mut anchors: List[Anchor] = list.with_capacity(list.len(certs))
+    let mut anchors = anchor_set(list.len(certs))
     let mut skipped = 0u64
     for der in certs {
-        match parse_anchor(der) {
-            Ok(take anchor) => list.push(mut anchors, take anchor),
-            Error(()) => {
-                skipped += 1
-            },
+        if result.is_err(add_anchor(mut anchors, der)) {
+            skipped += 1
         }
     }
-    (AnchorSet(anchors: take anchors), skipped)
+    (take anchors, skipped)
 }
 
 /// Parse a strict PEM bundle into an immutable anchor set.
@@ -125,17 +140,16 @@ pub fn anchors_from_der_parsable(certs: List[Bytes]) -> (AnchorSet, u64) {
 /// An empty bundle yields Ok with anchor_count == 0; callers requiring at
 /// least one root (such as custom Roots(PEM)) check anchor_count == 0.
 pub fn anchors_from_pem(bundle: Bytes) -> Result[AnchorSet, CertFailure] {
-    let mut anchors: List[Anchor] = list.new()
+    let mut anchors = anchor_set(0)
     let mut reader = pem.reader(clone(bundle))
     loop {
         match pem.next(mut reader, 65535) {
-            Ok(None) => return Ok(AnchorSet(anchors: take anchors)),
+            Ok(None) => return Ok(take anchors),
             Ok(Some(take block)) => {
                 if block.label != pem.Certificate {
                     return Error(Invalid)
                 }
-                let anchor = parse_anchor(block.der) ?=> |_| Invalid
-                list.push(mut anchors, take anchor)
+                add_anchor(mut anchors, block.der) ?=> |_| Invalid
             },
             Error(_) => return Error(Invalid),
         }
@@ -166,7 +180,7 @@ fn find_begin(bundle: Bytes, start: u64) -> Option[u64] {
 /// Parse a PEM bundle into an immutable anchor set, skipping malformed blocks,
 /// non-CERTIFICATE labels, and unparsable DER. Returns `(anchors, skipped)`.
 pub fn anchors_from_pem_parsable(bundle: Bytes) -> (AnchorSet, u64) {
-    let mut anchors: List[Anchor] = list.new()
+    let mut anchors = anchor_set(0)
     let mut skipped = 0u64
     let mut at = 0u64
     let n = list.len(bundle)
@@ -199,11 +213,8 @@ pub fn anchors_from_pem_parsable(bundle: Bytes) -> (AnchorSet, u64) {
                     skipped += 1
                     continue
                 }
-                match parse_anchor(block.der) {
-                    Ok(take anchor) => list.push(mut anchors, take anchor),
-                    Error(()) => {
-                        skipped += 1
-                    },
+                if result.is_err(add_anchor(mut anchors, block.der)) {
+                    skipped += 1
                 }
             },
             _ => {
@@ -211,7 +222,7 @@ pub fn anchors_from_pem_parsable(bundle: Bytes) -> (AnchorSet, u64) {
             },
         }
     }
-    (AnchorSet(anchors: take anchors), skipped)
+    (take anchors, skipped)
 }
 
 fn positive_integer(data: Bytes, mut at: u64, end: u64) -> Result[Body, ()] noalloc {
@@ -379,7 +390,6 @@ pub fn verify_chain(
     let ext = check_cert(chain[0], leaf, 0, role, now_s)?
     let mut path: List[Step] = list.with_capacity(7)
     list.push(mut path, Step(index: 0, cert: leaf, san: ext.san, next: 0))
-    let anchor_len = list.len(roots.anchors)
     let mut failure: CertFailure = UnknownIssuer
     let mut signatures = 100u64
     let mut comparisons = 250000u64
@@ -387,8 +397,30 @@ pub fn verify_chain(
     while list.len(path) > 0 {
         let depth = list.len(path)
         let step = path[depth - 1]
-        let anchor = step.next < anchor_len
-        if !anchor && (depth == 7 || step.next - anchor_len >= list.len(chain) - 1) {
+        let child = view chain[step.index]
+        let candidates = map.get(roots.by_subject, body(child, step.cert.issuer))
+        let count = match candidates {
+            Some(indices) => list.len(indices),
+            None => 0,
+        }
+        // Charge skipped roots against the same search budget as a full scan.
+        let mut root_index = list.len(roots.anchors)
+        if step.next <= count {
+            let mut first = 0u64
+            if let Some(indices) = candidates {
+                if step.next > 0 {
+                    first = indices[step.next - 1] + 1
+                }
+                if step.next < count {
+                    root_index = indices[step.next]
+                }
+            }
+            if root_index - first > attempts {
+                return Error(Invalid)
+            }
+            attempts -= root_index - first
+        }
+        if step.next >= count && (depth == 7 || step.next - count >= list.len(chain) - 1) {
             let _ = list.pop(mut path)
             continue
         }
@@ -397,12 +429,8 @@ pub fn verify_chain(
         }
         attempts -= 1
         path[depth - 1].next += 1
-        let child = view chain[step.index]
-        if anchor {
-            let root = view roots.anchors[step.next]
-            if body(child, step.cert.issuer) != root.subject {
-                continue
-            }
+        if step.next < count {
+            let root = view roots.anchors[root_index]
             if let Some(only) = root.only {
                 if child != only {
                     failure = Invalid
@@ -437,7 +465,7 @@ pub fn verify_chain(
             }
             return Ok(())
         }
-        let index = step.next - anchor_len + 1
+        let index = step.next - count + 1
         let issuer = view chain[index]
         let Ok(ca) = fields(issuer) else {
             continue
