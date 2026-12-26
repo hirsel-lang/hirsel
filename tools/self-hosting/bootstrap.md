@@ -68,6 +68,28 @@ Both need `bwrap`. An equal C2 and C3 show a stable compiler, not a correct one.
 two digests may differ from each other: the CLI that runs the bootstrap supplies
 `std@1` and the build request, and the seed's are older than the checkout's.
 
+## Evidence scope
+
+Every bootstrap and kit receipt has one evidence scope. Keep these scopes separate when
+describing a build or deciding whether a release is qualified.
+
+| Scope | Establishes | Does not establish |
+| --- | --- | --- |
+| `fixpoint=compared` | C1, C2 and C3 were built from the selected sources and C2 equals C3 | compiler correctness, target execution, or hardware behavior |
+| `fixpoint=reused` | the existing cache entry matches the requested key and image digest | a fresh fixed-point comparison |
+| `check-prefix` | the staged kit is source-closed, uses the recorded compiler, and has no outside image link | execution on the kit's target hardware |
+| cross-target kit | target-specific linking and static inspection succeeded for the named triple | running that image on the target OS or device |
+| target execution receipt | the named image ran on the named target under the recorded harness | results for another target or a later image |
+
+Cross-target builds therefore remain useful release inputs, but they must be reported as
+cross-build evidence until the matching execution receipt exists. A physical-device claim
+requires the device receipt and its image digest. A QEMU receipt is execution evidence for
+the emulated target and is not a physical-device receipt.
+
+The first four scopes all use the existing `native-build-cache` key space. Do not add a
+second cache for target evidence or fixed points. A cache hit can make an ordinary build
+fast, while `--fresh` remains the explicit path when a new comparison is required.
+
 ## Kit of a commit
 
 ```sh
