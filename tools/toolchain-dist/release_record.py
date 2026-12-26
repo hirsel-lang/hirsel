@@ -95,13 +95,16 @@ def check_archive_executables(path, required_executables):
 
 def check_notices(path, notices, *, seed=False, required_executables=()):
     seen = set()
+    seen_members = set()
     expected_execs = set(required_executables)
     seen_execs = set()
     with tarfile.open(path, 'r|gz') as archive:
         for member in archive:
             name = member.name.removeprefix('./')
+            check(name not in seen_members, f"duplicate archive member: {name}")
+            seen_members.add(name)
             check(member.offset_data + member.size <= MAX_HOST_EXPANDED_BYTES, "oversized archive")
-            check(not seed or member.isdir() or member.isreg(), f"unexpected native seed member: {name}")
+            check(member.isdir() or member.isreg(), f"unexpected archive member: {name}")
             if name in expected_execs:
                 check(member.isreg() and (member.mode & 0o100) != 0,
                       f"required executable {name} must be an executable regular file in archive")
