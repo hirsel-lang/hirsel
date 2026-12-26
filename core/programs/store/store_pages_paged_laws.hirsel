@@ -628,6 +628,182 @@ fn head_directory_patch_matches_rebuild(
     close(take db)
 }
 
+fn staged_batch_key(i: u64) -> Bytes {
+    if i < 256 {
+        return types.key_word(i)
+    }
+    let mut key: Bytes = list.new()
+    list.fill(mut key, 32, 255u8)
+    list.push(mut key, int.truncate(i / 128))
+    list.fill(mut key, 8, 0u8)
+    list.put_word_be(mut key, i)
+    take key
+}
+
+fn staged_batch_body(
+    mut tx: Tx,
+    env: (Table[Bytes, u64], List[(u64, Option[u64])]),
+) -> Result[Bytes, Error] {
+    for (i, value) in env.1 {
+        let key = staged_batch_key(i)
+        if let Some(v) = value {
+            put(mut tx, env.0, key, v)?
+        } else {
+            let _ = delete(mut tx, env.0, key)?
+        }
+        assert(fetch(tx, env.0, key)? == value)
+    }
+    let base = pages.share_page_tree(txn.tx_roots(tx.inner).collections)
+    let ci = info(mut tx)
+    let frame = types
+        .capacity(txn.test_encode_rows(
+        mut tx.inner,
+        scoped fn(mut rows: pages.DataRows, streams: pages.DataRows) -> Result[Bytes, Capacity] {
+            let order = pages.data_order(rows)?
+            encode_staged(
+                ci,
+                Some(view base),
+                Some(pages.tree_stamp(base)),
+                None,
+                mut rows,
+                order,
+                pages.NO_FRAME_TAIL,
+                streams,
+                None,
+                1,
+                72,
+                FRAME_LIMIT,
+            )
+        },
+    ))?
+    assert(txn.tx_frame_bytes(tx.inner) == Some(list.len(frame)))
+    assert(format.read_le(frame, 0, 2) == 0x11 && format.read_le(frame, 2, 2) == 1)
+    assert(format.read_le(frame, 4, 4) + 16 == list.len(frame))
+    let mut binding: Bytes = list.filled(format.BINDING_BYTES, 0u8)
+    let ctx = format.DiskContext(store: ci.id.store, role: 2, seq: 1)
+    assert(
+        format.check_frame_in_chunk(mut binding, frame, ctx, 72, 0, list.len(frame) - 16)
+            == format.read_le(frame, 8, 8),
+    )
+    Ok(take frame)
+}
+
+fn staged_batch_count(
+    db: Db,
+    rows: Table[Bytes, u64],
+    model: List[Option[u64]],
+) -> Result[u64, Error] waits {
+    let handle = reader(db)?
+    let mut scan_rows = scan(handle, snapshot(db), rows, Unbounded, Unbounded)?
+    let mut count = 0u64
+    for i in 0 .. list.len(model) {
+        if let Some(v) = model[i] {
+            assert(next(handle, mut scan_rows)? == Some((staged_batch_key(i), v)))
+            count += 1
+        }
+    }
+    assert(next(handle, mut scan_rows)? == None)
+    Ok(count)
+}
+
+@test
+fn head_directory_staged_batches(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    law_table(mut db, "batches", std.codec.key_bytes(), std.codec.of_u64())?
+    let rows = table(mut db, "batches", std.codec.key_bytes(), std.codec.of_u64())?
+    let mut model: List[Option[u64]] = list.new()
+    for _ in 0u64 .. 768 {
+        list.push(mut model, None)
+    }
+    let mut g = std.rand.new(5791, 0x9e3779b97f4a7c15)
+    for phase in 0u64 .. 5 {
+        let mut edits: List[(u64, Option[u64])] = list.new()
+        for i in 0u64 .. 256 {
+            let k = if phase < 3 {
+                phase * 256 + i
+            } else {
+                std.rand.below(mut g, 768)
+            }
+            list.push(mut edits, (k, Some(std.rand.next(mut g))))
+            if phase == 0 {
+                list.swap(mut edits, i, std.rand.below(mut g, i + 1))
+            } else if phase == 2 && i % 31 == 9 {
+                list.swap(mut edits, i - 1, i)
+            } else if phase == 3 {
+                list.push(mut edits, (k, Some(i)))
+            } else if phase == 4 && i % 2 == 0 {
+                list.push(mut edits, (k, None))
+            }
+        }
+        let before = clone(model)
+        let mut touched = list.filled(768, false)
+        for (i, v) in edits {
+            touched[i] = true
+            model[i] = v
+        }
+        let result = run(mut db, None, (copy_env(rows), take edits), staged_batch_body)?
+        let Committed(Done(value: take frame, ticket: ticket, ..)) = take result else {
+            return Error(Missing("staged batch did not commit"))
+        }
+        let decoded = journal_decode_commit("batch", list.slice(frame, 16, list.len(frame)))?
+        let mut at = 0u64
+        for i in 0 .. list.len(model) {
+            if touched[i] {
+                let Row(row) = view decoded.data[at] else {
+                    return Error(Missing("unexpected journal operation"))
+                }
+                let mut key = catalog.prefix(rows.id)?
+                std.codec.encode_key(rows.key, mut key, staged_batch_key(i))
+                assert(row.key == key)
+                assert(
+                    row.prior
+                        == if option.is_some(before[i]) {
+                            11u32
+                        } else {
+                            0u32
+                        },
+                )
+                match (model[i], view row.edit) {
+                    (Some(v), JournalPut(raw)) => {
+                        let mut expected: Bytes = list.new()
+                        list.put_word_le(mut expected, rows.readers.current)
+                        list.put_word_le(mut expected, v)
+                        assert(raw == expected)
+                    },
+                    (None, JournalDelete) => (),
+                    _ => return Error(Missing("wrong final journal edit")),
+                }
+                at += 1
+            }
+        }
+        assert(at == list.len(decoded.data))
+        durable(mut db, ticket)?
+        assert(directory_parity(db)? == staged_batch_count(db, rows, model)?)
+        if phase == 2 {
+            let cut = checkpoint(mut db)?
+            durable(mut db, cut)?
+            assert(directory_parity(db)? == staged_batch_count(db, rows, model)?)
+        }
+    }
+    let hashes = head_directory.row_hashes(pages.holder_heads(db.holders)[0u64].bank)
+    close(take db)?
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    let again = table(mut reopened, "batches", std.codec.key_bytes(), std.codec.of_u64())?
+    assert(staged_batch_count(reopened, again, model)? == list.len(hashes))
+    hydrate_checkpoint_holders(mut reopened)?
+    let head = pages.holder_heads(reopened.holders)[0u64]
+    let rebuilt = option.unwrap(head_directory.build(head.roots.collections.root))
+    assert(head_directory.row_hashes(rebuilt) == hashes)
+    close(take reopened)
+}
+
 fn check_patch_against_rebuild(
     mut bank: head_directory.Bank,
     base_root: Arc[page_layout.Page],

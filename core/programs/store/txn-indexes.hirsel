@@ -267,6 +267,84 @@ pkg fn encoded_row[V](schema: u16, codec: std.codec.Codec[V], v: V) -> Result[By
     Ok(take raw)
 }
 
+fn right_leaf(root: Arc[page_layout.Page]) -> Option[View[Arc[page_layout.Page]]] in root noalloc {
+    let image = page_layout.image_of(root)
+    if page_layout.level(image) == 0 {
+        return Some(view root)
+    }
+    let HotPage(child) = page_layout.child_slot(root, page_layout.count(image) - 1)? else {
+        return None
+    }
+    right_leaf(child)
+}
+
+fn beyond_right_edge(mut held: TxCollection, key: Bytes) -> bool {
+    // The collection cache is scoped by map stamp and ID. A cursor just
+    // past the last slot denotes the rightmost leaf until a hit moves it.
+    if let Some(cur) = view held.cursor {
+        if cur.last_slot == cur.count {
+            return page_inline.compare_key(
+                page_layout.payload(page_layout.image_of(cur.leaf)),
+                cur.count,
+                cur.count - 1,
+                key,
+            )
+                == Less
+        }
+    }
+    let Some(leaf) = right_leaf(held.root) else {
+        return false
+    }
+    let image = page_layout.image_of(leaf)
+    let count = page_layout.count(image)
+    if count == 0
+        || page_inline.compare_key(page_layout.payload(image), count, count - 1, key) != Less {
+        return false
+    }
+    held.cursor = Some(TxLeafCursor(leaf: arc.share(leaf), count, last_slot: count))
+    true
+}
+
+fn new_inline_charge[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    key: Bytes,
+) -> Result[(u64, u64, Option[u32], Option[head_directory.Location]), store.Error] {
+    cache_collection(mut tx, key)?
+    let ascending = pages.rows_ascending(tx.owned.ops.rows)
+    let map_height = tx_collections_height(tx)
+    if let Some(mut held) = tx.owned.base_collection {
+        let image = page_layout.image_of(held.root)
+        let depth: u64 = int.widen(page_layout.level(image))
+        if held.kind == TableCollection
+            && (
+                page_layout.count(image) == 0
+                    || (ascending && beyond_right_edge(mut held, list.slice(key, 4, list.len(key))))
+            ) {
+            return Ok((0u64, map_height + depth + 1, Some(0u32), None))
+        }
+    }
+    put_charge(mut tx, key)
+}
+
+fn save_new_inline[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    take key: Bytes,
+    take span: format.StagedValue,
+    prior: Option[u32],
+) -> u64 {
+    let slot = tx.owned.counts.rows
+    if pages.index_inline_append(mut tx.owned.ops, key) {
+        pages.push_data_row(
+            mut tx.owned.ops.rows,
+            format.DataOp(key: take key, value: Some(take span), trim: None, prior: prior),
+        )
+    } else {
+        push_new_op(mut tx.owned.ops, take key, Some(take span), prior)
+    }
+    tx.owned.counts.rows += 1
+    slot
+}
+
 pkg fn put_typed[Event: inert + shareable + send, V](
     mut tx: TxState[Event],
     registry: indexes.IndexRows,
@@ -283,45 +361,59 @@ pkg fn put_typed[Event: inert + shareable + send, V](
     let inline_limit = tx_collections_inline(tx)
     if list.len(bound_records) == 0 && size <= inline_limit {
         let frame = put_frame_len(tx, p, size, tx.owned.frame_bytes)?
-        if option.is_none(pages.op_slot(tx.owned.ops, p))
-            && list.len(tx.owned.ops.rows.arena) + size <= 4294967295u64 {
-            let charge = memory_data_charge_len(tx, p, size)
-            let (old_charge, height, prior, path) = put_charge(mut tx, p)?
+        // Frame pricing already looked through every layer. Only an absent
+        // edit grows the frame by the entire encoded put.
+        let fresh = match (tx.owned.frame_bytes, frame) {
+            (Some(before), Some(after)) => after == before + 13 + list.len(p) + size,
+            _ => option.is_none(pages.op_slot(tx.owned.ops, p)),
+        }
+        if fresh && list.len(tx.owned.ops.rows.arena) + size <= 4294967295u64 {
+            let direct = pages.data_row_count(tx.owned.ops.rows) >= pages.SCANNED_OPS
+                && list.is_empty(tx.owned.below)
+                && option.is_none(tx.shared)
+                && option.is_none(tx_collections(tx).checkpoint)
+                && (option.is_none(tx.attempt) || !pager.tiered_data_key(tx_collections(tx), p))
+            let charge = if direct {
+                entry_len(list.len(p), size)
+            } else {
+                memory_data_charge_len(tx, p, size)
+            }
+            let (old_charge, height, prior, path) = if direct {
+                new_inline_charge(mut tx, p)?
+            } else {
+                put_charge(mut tx, p)?
+            }
             let _ = reserve_ids(mut tx, height)?
             let start = list.len(tx.owned.ops.rows.arena)
-            let cap = list.capacity(tx.owned.ops.rows.arena)
-            let need = start + size
-            if need > cap {
-                let target = if cap == 0 {
-                    size
+            if direct && list.len(tx.owned.ops.rows.rest) == 64 {
+                let _ = list.try_reserve(mut tx.owned.ops.rows.rest, 256 - 64)
+            }
+            if start + size > list.capacity(tx.owned.ops.rows.arena) {
+                let reserve = if direct && start == 64 * size {
+                    order.min(32768u64, 192 * size)
                 } else {
-                    order.max(need, cap * 2)
+                    size
                 }
-                if let Error(_) = list.try_reserve(mut tx.owned.ops.rows.arena, target - start) {
+                if let Error(_) = list.try_reserve(mut tx.owned.ops.rows.arena, reserve) {
                     types.capacity(list.try_reserve(mut tx.owned.ops.rows.arena, size))?
                 }
             }
-            if let Error(
-                c,
-            ) = format.le(
-                mut tx.owned.ops.rows.arena,
-                int.widen(schema),
-                types.SCHEMA_PREFIX_BYTES,
-            ) {
-                list.truncate(mut tx.owned.ops.rows.arena, start)
-                return Error(Full(Allocation(c)))
-            }
+            list.put_word_le(mut tx.owned.ops.rows.arena, schema)
             if let Error(_) = std.codec.encode(codec, mut tx.owned.ops.rows.arena, v) {
                 list.truncate(mut tx.owned.ops.rows.arena, start)
                 return Error(Limit(Value))
             }
             let span = format.PageSpan(int.truncate(start), int.truncate(size))
-            let (slot_order, replaced) = match save_table_op(mut tx, take p, Some(span), prior) {
-                Ok(out) => out,
-                Error(take problem) => {
-                    list.truncate(mut tx.owned.ops.rows.arena, start)
-                    return Error(take problem)
-                },
+            let (slot_order, replaced): (u64, Option[u64]) = if direct {
+                (save_new_inline(mut tx, take p, take span, prior), None)
+            } else {
+                match save_table_op(mut tx, take p, Some(take span), prior) {
+                    Ok(out) => out,
+                    Error(take problem) => {
+                        list.truncate(mut tx.owned.ops.rows.arena, start)
+                        return Error(take problem)
+                    },
+                }
             }
             finish_apply_put(
                 mut tx,

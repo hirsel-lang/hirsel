@@ -31,18 +31,18 @@ fn tree_holds(tree: Option[Arc[page_layout.Page]], key: Bytes) -> bool {
     option.is_some(page_layout.walk_position(root, key))
 }
 
-// What one put or delete did to its collection, read from the root row counts
-// alone. A count that moved against the operation is not explained by it, so
-// both trees answer for the key instead.
-type SingleKeyChange = InferredNoChange | InferredAdded | InferredGone | Fallback
+// Each coalesced put can add at most one row and cannot remove one. The
+// reverse holds for deletes. Only the two extremes identify every change.
+type Membership = InferredNoChange | InferredAdded | InferredGone | Fallback
 
-fn infer_single_change(
+fn infer_change(
     put: bool,
+    count: u64,
     before_tree: Arc[page_layout.Page],
     before_kind: page_descriptor.CollectionKind,
     after_tree: Arc[page_layout.Page],
     after_kind: page_descriptor.CollectionKind,
-) -> SingleKeyChange noalloc {
+) -> Membership noalloc {
     if before_kind != after_kind {
         return Fallback
     }
@@ -56,9 +56,9 @@ fn infer_single_change(
     }
     if after_rows == before_rows {
         InferredNoChange
-    } else if put && int.checked_sub(after_rows, before_rows) == Some(1) {
+    } else if put && int.checked_sub(after_rows, before_rows) == Some(count) {
         InferredAdded
-    } else if !put && int.checked_sub(before_rows, after_rows) == Some(1) {
+    } else if !put && int.checked_sub(before_rows, after_rows) == Some(count) {
         InferredGone
     } else {
         Fallback
@@ -128,11 +128,15 @@ type Changes {
     added: List[u64]
 }
 
-// The hashes of the keys that the commit's rows removed from, and added to,
-// the collections held in memory. Both trees answer for each key, so the
-// result does not depend on how the commit staged or placed its rows.
-// For a single non-trim edit to a resident Table or Index, the root row count
-// delta determines membership change without descending either tree.
+fn batch_hashes(mut hashes: List[u64], rows: pages.DataRows, id: u32) {
+    let count = pages.data_row_count(rows)
+    list.reserve(mut hashes, count)
+    for i in 0 .. count {
+        let op = pages.data_row(rows, i)
+        list.push(mut hashes, key_hash_whole(id, list.slice(op.key, 4, list.len(op.key))))
+    }
+}
+
 fn changes(
     base_root: Arc[page_layout.Page],
     root: Arc[page_layout.Page],
@@ -140,9 +144,24 @@ fn changes(
 ) -> Changes {
     let mut out = Changes(gone: list.new(), added: list.new())
     let count = pages.data_row_count(rows)
-    if count == 1 {
-        let op = pages.data_row(rows, 0)
-        if let None = op.trim {
+    if count == 0 {
+        return take out
+    }
+    let op = pages.data_row(rows, 0)
+    if let None = op.trim {
+        let id: u32 = list.word_be(op.key, 0)
+        let put = option.is_some(op.value)
+        let mut uniform = true
+        for i in 1 .. count {
+            let next = pages.data_row(rows, i)
+            if option.is_some(next.trim)
+                || option.is_some(next.value) != put
+                || list.word_be(next.key, 0) != id {
+                uniform = false
+                break
+            }
+        }
+        if uniform {
             let prefix = list.slice(op.key, 0, 4)
             let before = resident_collection(base_root, prefix)
             let after = resident_collection(root, prefix)
@@ -150,47 +169,19 @@ fn changes(
                 Some((before_tree, before_kind)),
                 Some((after_tree, after_kind)),
             ) = (before, after) {
-                match infer_single_change(
-                    option.is_some(op.value),
-                    before_tree,
-                    before_kind,
-                    after_tree,
-                    after_kind,
-                ) {
+                match infer_change(put, count, before_tree, before_kind, after_tree, after_kind) {
                     InferredNoChange => return take out,
                     InferredAdded => {
-                        let id: u32 = list.word_be(op.key, 0)
-                        let key = list.slice(op.key, 4, list.len(op.key))
-                        list.push(mut out.added, key_hash(id, key, b""))
+                        batch_hashes(mut out.added, rows, id)
                         return take out
                     },
                     InferredGone => {
-                        let id: u32 = list.word_be(op.key, 0)
-                        let key = list.slice(op.key, 4, list.len(op.key))
-                        list.push(mut out.gone, key_hash(id, key, b""))
+                        batch_hashes(mut out.gone, rows, id)
                         return take out
                     },
                     Fallback => (),
                 }
             }
-            let id: u32 = list.word_be(op.key, 0)
-            let key = list.slice(op.key, 4, list.len(op.key))
-            let was = match before {
-                Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
-                None => false,
-            }
-            let now = match after {
-                Some((tree, _)) => option.is_some(page_layout.walk_position(tree, key)),
-                None => false,
-            }
-            if was != now {
-                if !was {
-                    list.push(mut out.added, key_hash(id, key, b""))
-                } else {
-                    list.push(mut out.gone, key_hash(id, key, b""))
-                }
-            }
-            return take out
         }
     }
     let mut trims: List[Trim] = list.new()
@@ -232,8 +223,9 @@ fn changes(
                 Some((before_tree, before_kind)),
                 Some((after_tree, after_kind)),
             ) = (view before, view after) {
-                match infer_single_change(
+                match infer_change(
                     option.is_some(op.value),
+                    1,
                     before_tree,
                     before_kind,
                     after_tree,
@@ -242,12 +234,12 @@ fn changes(
                     InferredNoChange => continue,
                     InferredAdded => {
                         let key = list.slice(op.key, 4, list.len(op.key))
-                        list.push(mut out.added, key_hash(id, key, b""))
+                        list.push(mut out.added, key_hash_whole(id, key))
                         continue
                     },
                     InferredGone => {
                         let key = list.slice(op.key, 4, list.len(op.key))
-                        list.push(mut out.gone, key_hash(id, key, b""))
+                        list.push(mut out.gone, key_hash_whole(id, key))
                         continue
                     },
                     Fallback => (),
@@ -265,9 +257,9 @@ fn changes(
         }
         if was != now {
             if !was {
-                list.push(mut out.added, key_hash(id, key, b""))
+                list.push(mut out.added, key_hash_whole(id, key))
             } else if list.len(trims) == 0 || !trimmed(trims, id, key) {
-                list.push(mut out.gone, key_hash(id, key, b""))
+                list.push(mut out.gone, key_hash_whole(id, key))
             }
         }
     }
