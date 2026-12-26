@@ -535,6 +535,20 @@ fn typed_locate(
             if types.held(c.tys, p.ty) != types.NO_TYPE {
                 typed_deref(c, mut l, mut p)?
             }
+            if compact(c, p.ty) {
+                let (arm, field) = match step {
+                    FieldStep(index) => (0u32, index),
+                    VariantFieldStep(tag, index) => (tag, index),
+                    _ => return Error("missing compact field"),
+                }
+                let xs = typed_words(mut l, p, 3)
+                let part = typed_compact_field(m, c, mut l, p.ty, xs, arm, field)?
+                p.base = ir.ValueBase(spilled(mut l, part))
+                p.at = 0
+                p.ty = t
+                p.handle = None
+                continue
+            }
             if resource_of(m, c, p.ty) != None {
                 let node = typed_header(mut l, p)
                 p.base = ir.ValueBase(read_word(mut l, node, 0))
@@ -551,7 +565,11 @@ fn typed_locate(
             },
             IndexStep(idx) | ElemStep(idx) => {
                 if through {
-                    let Some(el) = types.element(c.tys, p.ty) else {
+                    let el = if let types.Stream(item: item, ..) = c.tys[int.widen(p.ty)] {
+                        item
+                    } else if let Some(item) = list_element(c, p.ty) {
+                        item
+                    } else {
                         return Error("missing sequence element")
                     }
                     let header = typed_header(mut l, p)
@@ -681,6 +699,30 @@ fn typed_locate(
     Ok(p)
 }
 
+fn typed_view_anchor(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    t: u32,
+) -> Option[ir.ValueId] {
+    let caller = l.law_caller
+    if caller >= list.len(m.functions) || caller >= list.len(c.local_base) {
+        return None
+    }
+    let sig = view c.signatures[caller]
+    let mut anchor: Option[ir.ValueId] = None
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] == source.syntax.PLAIN && sig.params[k] == t {
+            let at: u64 = int.widen(c.local_base[caller]) + k
+            if anchor != None || !stable_input(c, l, at) {
+                return None
+            }
+            anchor = backing_addr(binding(l, at))
+        }
+    }
+    anchor
+}
+
 fn typed_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -767,7 +809,48 @@ fn typed_call(
     if j != list.len(args) {
         return Error("wrong native call arity")
     }
+    if destination
+        && !split
+        && variant == None
+        && !l.program.tasks
+        && list.is_empty(l.exits)
+        && map.len(c.coverage) == 0
+        && list.len(sig.params) == 1
+        && sig.modes[0] == source.syntax.PLAIN
+        && n > 3
+        && n < WIDE
+        && indirect[0]
+        && option_view(m, c, sig.result) == Some(sig.params[0])
+        && embeds(m, c, mut l, f)
+        && view_anchor_param(m, f, mut l.program) == Some(0) {
+        if let Some(from) = typed_view_anchor(m, c, l, sig.params[0]) {
+            if let Some(offset) = boxed_accessor(m, c, mut l, f, sig.params[0], sig.result) {
+                let mut field = places[int.widen(args[1].id)]
+                field.at += ir.narrow(offset)
+                let pair = typed_words(mut l, field, 2)
+                let tag = pair[0]
+                let child = pair[1]
+                let zero = constant(mut l, 0)
+                let mask = wrap(mut l, ir.Sub, zero, tag)
+                let diff = wrap(mut l, ir.BitXor, child, from)
+                let bits = wrap(mut l, ir.BitAnd, diff, mask)
+                let ptr = wrap(mut l, ir.BitXor, bits, from)
+                let mut projected: List[ir.ValueId] = [tag]
+                ir.extend(mut projected, read_words(mut l, ptr, 0, n - 1))
+                let dst = places[int.widen(args[0].id)]
+                store_aggregate(mut l, dst.base, int.widen(dst.at), projected)
+                return Ok(())
+            }
+        }
+    }
     let mut placed = false
+    let handler = l.fail
+    let prior = l.propagate
+    let redirect = handler != None && list.is_empty(l.scope)
+    if redirect {
+        l.propagate = handler
+        l.fail = None
+    }
     let out = if variant == None
         && embeds(m, c, mut l, f)
         && profitable_inline(m, c, mut l, f, values, indirect) {
@@ -797,7 +880,8 @@ fn typed_call(
             verifier_call(m, mut l, f)
             if is_view_ptr(mut l.program, f) {
                 let ptr = one(call(mut l, ir.Direct(callee), take passed, 1, true))
-                if destination && l.view_ptr {
+                if destination
+                    && (l.view_ptr || n >= WIDE && option_view(m, c, sig.result) == None) {
                     let k: u64 = int.widen(args[0].id)
                     if option_view(m, c, sig.result) != None {
                         places[k].loan = Some(ptr)
@@ -815,6 +899,10 @@ fn typed_call(
                 call_result(mut l, target, callee, n, check.NONE, take passed)
             }
         }
+    }
+    if redirect {
+        l.propagate = prior
+        l.fail = handler
     }
     if l.cur == None {
         return Ok(())
@@ -876,8 +964,185 @@ fn typed_memory(
     mut places: List[TypedPlace],
     headers: Map[u32, ir.ValueId],
     mut origins: Map[u32, u32],
+    mut refund_frames: Map[u32, (bool, Option[ir.ValueId])],
 ) -> Result[(), String] {
     match inst {
+        BoundStepsEnter(clamped, result, detail, size) => {
+            if !l.program.tasks {
+                return Error("step limits require the task runtime")
+            }
+            let record = scratch_words(mut l, 6)
+            let n = vs[int.widen(size)]
+            if clamped {
+                vs[
+                    int.widen(result)
+                ] = one(runtime2(mut l, "task_step_clamped", record, n, 1, false))
+            } else if let Some(id) = detail {
+                let site = task_site(mut l)
+                vs[int.widen(id)] = site
+                vs[
+                    int.widen(result)
+                ] = one(runtime3(mut l, "task_step_enter", record, n, site, 1, false))
+            }
+        },
+        BoundStepsLeave(true, Some(caught), Some(site)) => {
+            let got = runtime0(mut l, "task_step_catch", 2, false)
+            vs[int.widen(caught)] = got[0]
+            vs[int.widen(site)] = got[1]
+        },
+        BoundStepsLeave(false, None, None) => {
+            let _ = runtime0(mut l, "task_step_leave", 0, false)
+        },
+        Call(PrimitiveCall(code, _), _, args, outputs, _) if code == closed.NATIVE_CAUSE_FIRST => {
+            vs[int.widen(outputs[0])] = if l.program.tasks {
+                typed_header(mut l, places[int.widen(args[0].id)])
+            } else {
+                constant(mut l, 0)
+            }
+        },
+        Call(PrimitiveCall(code, _), _, args, outputs, _) if code == closed.NATIVE_CAUSE_NEXT => {
+            let at = vs[int.widen(args[1].id)]
+            let dst = places[int.widen(args[2].id)]
+            let zero = constant(mut l, 0)
+            let header = typed_header(mut l, places[int.widen(args[0].id)])
+            let more = if l.program.tasks {
+                compare(mut l, ir.Ne, types.U64, at, zero)
+            } else {
+                let n = read_word(mut l, header, 1)
+                compare(mut l, ir.Lt, types.U64, at, n)
+            }
+            let present = block(mut l, 0)
+            let done = block(mut l, 1)
+            let yes = edge(mut l, present, [])
+            let no = edge(mut l, done, [zero])
+            close(mut l, ir.Branch(condition: more, yes: yes, no: no))
+            l.cur = Some(present)
+            let next = if l.program.tasks {
+                let a = read_word(mut l, at, 0)
+                let b = read_word(mut l, at, 1)
+                let cap = read_word(mut l, at, 2)
+                let site = read_word(mut l, at, 3)
+                let shift = constant(mut l, 63)
+                let plain = wrap(mut l, ir.Shr, cap, shift)
+                let mask = constant(mut l, 9223372036854775807)
+                let kind = wrap(mut l, ir.BitAnd, cap, mask)
+                let text = constant(mut l, 4)
+                let tag = select(mut l, plain, kind, text)
+                let p0 = select(mut l, plain, a, at)
+                let p1 = select(mut l, plain, b, zero)
+                store_aggregate(mut l, dst.base, int.widen(dst.at), [tag, p0, p1, site])
+                read_word(mut l, at, 4)
+            } else {
+                let ptr = element_address(mut l, header, at, element_size(m, c, dst.ty))
+                let row = element(m, c, mut l, dst.ty, ptr)
+                store_aggregate(mut l, dst.base, int.widen(dst.at), row)
+                let one = constant(mut l, 1)
+                wrap(mut l, ir.Add, at, one)
+            }
+            jump1(mut l, done, next)
+            l.cur = Some(done)
+            vs[int.widen(outputs[0])] = more
+            vs[int.widen(outputs[1])] = params_of(l, done)[0]
+        },
+        Call(PrimitiveCall(code, _), _, args, _, _) if code == closed.NATIVE_VACATE => {
+            let p = places[int.widen(args[0].id)]
+            if holds_secret(m, c, mut l, p.ty) {
+                let ptr = typed_pointer(mut l, p)
+                clear_words(mut l, ptr, typed_width(m, c, p.ty))
+            }
+        },
+        Call(PrimitiveCall(code, modes), site, args, _, _) if code == closed.NATIVE_COMPOUND => {
+            let p = typed_home(mut l, places[int.widen(args[0].id)])
+            let rhs = args[1]
+            let values = if rhs.is_place {
+                let q = places[int.widen(rhs.id)]
+                typed_words(mut l, q, typed_width(m, c, q.ty))
+            } else {
+                [vs[int.widen(rhs.id)]]
+            }
+            compound(mut l, c, p, c.types[int.widen(site)], modes[0], values)
+        },
+        Call(PrimitiveCall(code, _), _, args, _, _) if code == closed.NATIVE_KEEP_HEADERS => {
+            let dst = places[int.widen(args[0].id)]
+            let src = places[int.widen(args[1].id)]
+            let mut xs = typed_words(mut l, src, words(m, c, dst.ty))
+            let held = headers_for(m, c, dst.ty, false)
+            if !list.is_empty(held) {
+                let storage = scratch_words(mut l, 3 * header_units(held, l.inline_loans))
+                copy_headers(mut l, held, storage, mut xs)
+            }
+            store_aggregate(mut l, dst.base, int.widen(dst.at), xs)
+        },
+        Call(
+            PrimitiveCall(code, modes),
+            _,
+            args,
+            outputs,
+            _,
+        ) if code == closed.NATIVE_LIMIT_ENTER => {
+            let n = vs[int.widen(args[0].id)]
+            if l.program.tasks {
+                let checked = runtime1(mut l, "task_limit_enter", n, 2, false)
+                vs[int.widen(outputs[0])] = checked[0]
+                vs[int.widen(outputs[1])] = checked[1]
+                vs[int.widen(outputs[2])] = n
+            } else {
+                let w = limit_word(mut l)
+                let max = constant(mut l, 18446744073709551615)
+                let room = wrap(mut l, ir.BitXor, w, max)
+                let ok = compare(mut l, ir.Le, types.U64, n, room)
+                vs[int.widen(outputs[0])] = ok
+                vs[int.widen(outputs[1])] = room
+                let clocks = if l.program.clock_root != None {
+                    enter_clocks(mut l, false)
+                    let Some(ClockScope(head: head, ..)) = ir.pop(mut l.scope) else {
+                        return Error("missing clock scope")
+                    }
+                    Some(head)
+                } else {
+                    None
+                }
+                let enter = block(mut l, 0)
+                let done = block(mut l, 1)
+                let zero = constant(mut l, 0)
+                let yes = edge(mut l, enter, [])
+                let no = edge(mut l, done, [zero])
+                close(mut l, ir.Branch(condition: ok, yes: yes, no: no))
+                l.cur = Some(enter)
+                let framed = !list.is_empty(modes) || needs_refund_frame(c, l)
+                ir.map_insert(mut refund_frames, outputs[2], (framed, clocks))
+                let token = match enter_byte_limit(mut l, w, n, max, framed) {
+                    Limit(record) | SavedLimit(record) => record,
+                    _ => return Error("missing byte limit"),
+                }
+                jump1(mut l, done, token)
+                l.cur = Some(done)
+                vs[int.widen(outputs[2])] = params_of(l, done)[0]
+            }
+        },
+        Call(PrimitiveCall(code, _), _, args, _, _) if code == closed.NATIVE_LIMIT_EXIT => {
+            let token = vs[int.widen(args[0].id)]
+            if l.program.tasks {
+                let _ = runtime0(mut l, "task_limit_exit", 0, false)
+            } else {
+                let Some((framed, clocks)) = ir.map_get(refund_frames, args[0].id) else {
+                    return Error("missing byte limit entry")
+                }
+                if let Some(head) = clocks {
+                    leave_clocks(mut l, head, None)
+                }
+                if framed {
+                    leave_bound(mut l, token)
+                } else {
+                    restore_limit(mut l, token)
+                }
+            }
+        },
+        Call(PrimitiveCall(code, _), _, _, outputs, _) if code == closed.NATIVE_REGION_OPEN => {
+            l.unwind = true
+            vs[int.widen(outputs[0])] = one(runtime0(mut l, "list_new", 1, true))
+        },
+        RegionClose(src) => release_arena(mut l, vs[int.widen(src)]),
         Locate(id, _) => {
             let k: u64 = int.widen(id)
             let p = typed_locate(
@@ -945,6 +1210,12 @@ fn typed_memory(
                 }
                 store_aggregate(mut l, a.base, int.widen(a.at), x)
             }
+            if let Copy(_, _, _, 1, false) = inst {
+                if holds_secret(m, c, mut l, b.ty) {
+                    let old = typed_pointer(mut l, b)
+                    clear_words(mut l, old, n)
+                }
+            }
         },
         TagWrite(at, tag) => {
             let p = places[int.widen(at)]
@@ -973,9 +1244,50 @@ fn typed_memory(
             let text = literal_addr(mut l, c.pat_bits[int.widen(pattern)])
             vs[int.widen(results[0])] = same_list(mut l, input, text, 1)
         },
+        Call(PrimitiveCall(code, _), expr, args, results, _) if code == closed.NATIVE_MARKERS => {
+            if !l.program.tasks {
+                return Ok(())
+            }
+            if list.is_empty(args) {
+                let held = guard_hold(m, c, mut l, source.syntax.ExprId(index: expr))
+                vs[int.widen(results[0])] = one(held)
+            } else {
+                guard_release(mut l, [vs[int.widen(args[0].id)]])
+            }
+        },
+        Call(PrimitiveCall(code, _), expr, args, _, _) if code == closed.NATIVE_ASSERT_VALUES => {
+            let e = source.syntax.ExprId(index: expr)
+            let Binary(left: left, op: op, ..) = source.syntax.expr(m, e) else {
+                return Error("missing comparison")
+            }
+            let t = type_at(c, left)
+            let width = words(m, c, t)
+            let xs = typed_words(mut l, places[int.widen(args[0].id)], width)
+            let ys = typed_words(mut l, places[int.widen(args[1].id)], width)
+            shown_assert(m, c, mut l, e, op, t, take xs, ys)?
+        },
+        Call(PrimitiveCall(code, _), expr, args, results, _) if code == closed.NATIVE_TRUTH => {
+            let p = places[int.widen(args[0].id)]
+            if counted_payload(c, p.ty) != Some(types.BOOL) {
+                let x = source.syntax.ExprId(index: expr)
+                let at = source.lex.span_of(source.syntax.token(m, check.token_of(m, x))).start
+                return Error(ir.numbered(
+                    "@",
+                    at,
+                    ": a value read through its Box or Arc payload is outside the native subset",
+                ))
+            }
+            let handle = typed_header(mut l, p)
+            vs[int.widen(results[0])] = read_word(mut l, handle, 1)
+        },
         Call(PrimitiveCall(code, _), _, args, _, _) if code == closed.NATIVE_UNWIND_DROP => {
             let p = places[int.widen(args[0].id)]
-            let h: Held = FieldAt(ptr: typed_pointer(mut l, p), offset: 0, ty: p.ty)
+            let ptr = if let Some(header) = p.handle {
+                spilled(mut l, [header])
+            } else {
+                typed_pointer(mut l, p)
+            }
+            let h: Held = FieldAt(ptr: ptr, offset: 0, ty: p.ty)
             let outer = l.cleaning
             l.cleaning = true
             release_cleaning(m, c, mut l, h, None)
@@ -1001,6 +1313,19 @@ fn typed_memory(
         },
         Call(
             PrimitiveCall(code, _),
+            _,
+            args,
+            results,
+            _,
+        ) if code == closed.NATIVE_ROW && list.len(args) == 1 => {
+            let seq = places[int.widen(args[0].id)]
+            let xs = typed_words(mut l, seq, 3)
+            vs[
+                int.widen(results[0])
+            ] = compact_word(mut l, xs[0], xs[1], check.span_width(m, c, seq.ty)?)
+        },
+        Call(
+            PrimitiveCall(code, _),
             site,
             args,
             results,
@@ -1015,17 +1340,23 @@ fn typed_memory(
             } else {
                 None
             }
-            let row = loop_row(
-                m,
-                c,
-                mut l,
-                source.syntax.ExprId(index: site),
-                dst.ty,
-                p,
-                idx,
-                skip,
-                code == closed.NATIVE_TAKE_ROW,
-            )
+            let row: List[ir.ValueId] = if compact(c, seq.ty) {
+                let xs = typed_words(mut l, seq, 3)
+                let pos = compact_element(mut l, xs[0], xs[1], idx, check.span_width(m, c, seq.ty)?)
+                [xs[0], pos, xs[2]]
+            } else {
+                loop_row(
+                    m,
+                    c,
+                    mut l,
+                    source.syntax.ExprId(index: site),
+                    dst.ty,
+                    p,
+                    idx,
+                    skip,
+                    code == closed.NATIVE_TAKE_ROW,
+                )
+            }
             store_aggregate(mut l, dst.base, int.widen(dst.at), row)
             let yes = constant(mut l, 1)
             vs[int.widen(results[0])] = if let Some(vacant) = skip {
@@ -1047,7 +1378,14 @@ fn typed_memory(
             results,
             _,
         ) if code >= closed.NATIVE_MEMBER => {
-            typed_primitive(
+            let expression = source.syntax.ExprId(index: site)
+            let line = if code == closed.NATIVE_MEMBER || code == closed.NATIVE_MAP {
+                receiver_of(m, c, expression)
+            } else {
+                ""
+            }
+            let outer = receive(mut l, take line)
+            let result = typed_primitive(
                 m,
                 c,
                 mut l,
@@ -1059,7 +1397,12 @@ fn typed_memory(
                 mut places,
                 mut vs,
                 native.fixed_headers,
-            )?
+            )
+            let review = received(c, mut l, take outer)
+            result?
+            if let Error(take why) = take review {
+                let _ = refuse(m, expression, take why)?
+            }
         },
         Call(DirectCall(row), _, args, results, _) => {
             let target = native.functions[int.widen(row)]
@@ -1310,7 +1653,11 @@ fn typed_raise(
         RaiseAssert(at) => {
             let a = typed_address(mut l, places[int.widen(at)])
             let ptr = load(mut l, a)
-            fail_with(mut l, ptr)
+            if l.program.tasks {
+                task_fail_text(mut l, ptr)
+            } else {
+                fail_with(mut l, ptr)
+            }
             return
         },
         RaiseCompare(
@@ -1722,6 +2069,7 @@ fn project_typed(
     }
     let mut places: List[TypedPlace] = ir.empty_list()
     let mut origins: Map[u32, u32] = map.new()
+    let mut refund_frames: Map[u32, (bool, Option[ir.ValueId])] = map.new()
     let mut unwraps: Map[u32, u32] = map.new()
     for addr in f.addresses {
         let slot = if addr.base_kind == 0 {
@@ -1851,8 +2199,13 @@ fn project_typed(
                 },
                 TagRead(tag, from) => {
                     let p = places[int.widen(from)]
-                    let addr = typed_address(mut l, p)
-                    let test = load(mut l, addr)
+                    let test = if let Some(checked) = c && compact(checked, p.ty) {
+                        let xs = typed_words(mut l, p, 3)
+                        subject_key(checked, mut l, p.ty, xs)
+                    } else {
+                        let addr = typed_address(mut l, p)
+                        load(mut l, addr)
+                    }
                     vs[int.widen(tag)] = test
                     if let Some(checked) = c && !fragment {
                         if let Some((yes, no)) = typed_result_edges(f, k, j, tag, checked, p.ty) {
@@ -1942,6 +2295,7 @@ fn project_typed(
                             mut places,
                             headers,
                             mut origins,
+                            mut refund_frames,
                         )?
                     }
                 },
@@ -2081,9 +2435,6 @@ fn typed_function(
     index: u64,
     base: u64,
 ) -> Result[bool, String] {
-    if !list.is_empty(l.callback_args) {
-        return Ok(false)
-    }
     let steps = if l.program.tasks {
         declared_steps(m, mut l.program, index)
     } else {
@@ -2096,7 +2447,7 @@ fn typed_function(
         c,
         index,
         take steps,
-        l.view_ptr,
+        l.view_ptr && list.is_empty(l.exits),
         l.program.has_isolate,
         l.program.tasks,
     ) else {
@@ -2125,7 +2476,7 @@ fn typed_function(
     let mut headers: Map[u32, ir.ValueId] = map.new()
     let mut output: Option[ir.ValueId] = None
     if list.len(params) > arity {
-        let ptr = if l.view_ptr {
+        let ptr = if l.view_ptr && list.is_empty(l.exits) {
             // The address is the single return operand, with no output home.
             ir.ValueId(id: check.NONE)
         } else if l.out != check.NONE && list.is_empty(l.exits) && l.view_out == check.NONE {
@@ -2166,7 +2517,11 @@ fn typed_function(
                 let xs = local_words(mut l, id, 0, words(m, c, t))
                 if list.len(xs) == 1
                     && sig.modes[k] == source.syntax.PLAIN
-                    && (t == types.STRING || option.is_some(types.element(c.tys, t))) {
+                    && (
+                        t == types.STRING
+                            || option.is_some(types.element(c.tys, t))
+                            || types.held(c.tys, t) != types.NO_TYPE
+                    ) {
                     ir.map_insert(mut headers, param, xs[0])
                     xs[0]
                 } else {

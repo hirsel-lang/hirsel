@@ -411,6 +411,12 @@ fn member_values(
         split_values(c, mut l, e, values)
     } else if kind == check.CODE_CALLABLE {
         [one(values), constant(mut l, 0)]
+    } else if kind == check.LIBRARY_CALL && tail_constructor(m, e) {
+        if args.len == 3 {
+            try_reserve(mut l, values[0], packed_list(1), values[1])
+        } else {
+            [with_capacity(mut l, packed_list(1), values[list.len(values) - 1])]
+        }
     } else if kind == check.LIBRARY_CALL && library_member(m, e, "string", "rsplit_once") {
         rsplit_text(mut l, values[0], values[1])
     } else if kind == check.LIBRARY_CALL
@@ -546,7 +552,18 @@ fn typed_callable(
     vs: List[ir.ValueId],
 ) -> Result[List[ir.ValueId], String] {
     let i: u64 = int.widen(e.index)
-    let target = c.target[i]
+    let slot = c.kind[i] == check.HANDLE_CALL
+    let target = if slot {
+        let Call(args: inputs, ..) = source.syntax.expr(m, e) else {
+            return Error("missing slot")
+        }
+        let Some(ft) = check.slot_callable(m, c, type_at(c, check.arg(m, inputs, 0).value)) else {
+            return Error("missing slot signature")
+        }
+        ft
+    } else {
+        c.target[i]
+    }
     let closure = code == closed.NATIVE_CLOSURE
     let borrowed = closure && types.scoped_callable(c.tys, c.lifted[int.widen(target)].ty)
     let modes: List[u8] = if closure {
@@ -620,9 +637,13 @@ fn typed_callable(
     let Call(callee: f, ..) = source.syntax.expr(m, e) else {
         return Error("missing callable")
     }
-    let Some(
-        take result,
-    ) = apply_value(m, c, mut l, c.types[i], target, f, callee, values, homes, writes)? else {
+    let Some(take result) = (
+        if slot {
+            apply_slot(m, c, mut l, c.types[i], target, callee, values, homes, writes)?
+        } else {
+            apply_value(m, c, mut l, c.types[i], target, f, callee, values, homes, writes)?
+        }
+    ) else {
         return Ok([])
     }
     Ok(take result)
@@ -662,6 +683,22 @@ fn typed_primitive(
         n -= 1
     }
     let mut values: List[ir.ValueId] = ir.empty_list()
+    if code == closed.NATIVE_LITERAL && c.kind[i] == check.INTRINSIC_VALUE {
+        let _ = refuse(m, e, "a core function value is outside the native subset")?
+        return Ok(())
+    }
+    if code == closed.NATIVE_CONSTANT && dest {
+        if let Some(table) = static_constant(m, c, mut l.program, e) {
+            let at: u64 = int.widen(args[n].id)
+            places[at].base = ir.ValueBase(static_data(mut l, table))
+            return Ok(())
+        }
+    }
+    if code == closed.NATIVE_MEMBER && c.kind[i] == check.SAME_WORDS && dest {
+        if let Some(length) = frozen_bytes_len(m, c, mut l.program, e) {
+            places[int.widen(args[n].id)].length = Some(constant(mut l, length))
+        }
+    }
     if code == closed.NATIVE_COMPARE || code == closed.NATIVE_ORDER_TEST {
         let Binary(op: op, left: a, ..) = source.syntax.expr(m, e) else {
             return Error("missing comparison")
@@ -696,6 +733,20 @@ fn typed_primitive(
             vs[int.widen(results[0])] = one(out)
             return Ok(())
         }
+        if let Some((lane, count)) = types.simd_parts(c.tys, ty) {
+            let shape = types.vector_layout(lane, count)
+            let xs = typed_words(mut l, places[int.widen(args[0].id)], shape.size / 8)
+            let rhs = args[1]
+            let ys = if rhs.is_place {
+                typed_words(mut l, places[int.widen(rhs.id)], shape.size / 8)
+            } else {
+                [vs[int.widen(rhs.id)]]
+            }
+            let result = vector_binary(mut l, shape, op, xs, ys)
+            let dest = places[int.widen(args[2].id)]
+            store_aggregate(mut l, dest.base, int.widen(dest.at), result)
+            return Ok(())
+        }
         let nwords = words(m, c, ty)
         let xs = typed_words(mut l, places[int.widen(args[0].id)], nwords)
         let ys = typed_words(mut l, places[int.widen(args[1].id)], nwords)
@@ -707,13 +758,14 @@ fn typed_primitive(
     let callable = code == closed.NATIVE_CLOSURE || code == closed.NATIVE_APPLY
     // Operations which edit an Inline or digest state use its address. Never
     // load the full state into SSA just to skip those words at the call.
-    let start = if callable {
+    let start = if callable || code == closed.NATIVE_MEMBER && c.kind[i] == check.DIGEST_BLOCK {
         n
     } else if code == closed.NATIVE_MEMBER
         && n != 0
         && args[0].is_place
         && (
-            c.kind[i] == check.DIGEST_BLOCKS
+            c.kind[i] == check.LANES_CALL
+                || c.kind[i] == check.DIGEST_BLOCKS
                 || c.kind[i] == check.INLINE_WORD
                 || (
                     c.kind[i] == check.PREFETCH
@@ -731,8 +783,21 @@ fn typed_primitive(
         let u: u64 = int.widen(a.id)
         if a.is_place {
             let p = places[u]
+            if code == closed.NATIVE_FORMAT {
+                if let Some(size) = types.octets(c.tys, p.ty) {
+                    let ptr = typed_pointer(mut l, p)
+                    let length = constant(mut l, size)
+                    ir.push(mut values, local_slice(mut l, ptr, length))
+                    continue
+                }
+            }
             let raw = typed_words(mut l, p, typed_width(m, c, p.ty))
-            let want = if code == closed.NATIVE_MEMBER && held_list_arg(c.kind[i], j) {
+            let want = if code == closed.NATIVE_MEMBER
+                && (
+                    held_list_arg(c.kind[i], j)
+                        || c.kind[i] == check.WORD_LE
+                        || c.kind[i] == check.WORD_BE
+                ) {
                 held_base(c, p.ty)
             } else if code == closed.NATIVE_MAP
                 && j < 2
@@ -771,9 +836,22 @@ fn typed_primitive(
         }
     }
     let out: List[ir.ValueId] = if callable {
-        typed_callable(m, c, mut l, code, e, args, n, places, vs)?
+        if let Binary(left: a, right: b, op: op, ..) = source.syntax.expr(m, e) {
+            let ty = type_at(c, a)
+            let lhs = typed_callable(m, c, mut l, code, a, args, n, places, vs)?
+            if l.cur == None {
+                return Ok(())
+            }
+            let rhs = variant_value(m, c, mut l, ty, c.target[int.widen(b.index)], [])
+            let Some(take result) = binary_values(m, c, mut l, e, op, ty, take lhs, rhs)? else {
+                return Ok(())
+            }
+            take result
+        } else {
+            typed_callable(m, c, mut l, code, e, args, n, places, vs)?
+        }
     } else if code == closed.NATIVE_CONSTANT
-        && !list.is_empty(c.const_words[int.widen(c.target[i])]) {
+        && (!list.is_empty(c.const_words[int.widen(c.target[i])]) || words(m, c, t) == 0) {
         let known = evaluated(c, mut l.program, int.widen(c.target[i]))
         let Some(take xs) = constant_words(m, c, mut l, t, known) else {
             return Error("incomplete typed constant")
@@ -788,7 +866,7 @@ fn typed_primitive(
         let at: u64 = int.widen(init.index)
         if c.constant[at] {
             [constant(mut l, c.bits[at])]
-        } else if t == types.STRING || c.kind[at] == check.LENT_BYTES {
+        } else if types.static_buffer(c.tys, t) || c.kind[at] == check.LENT_BYTES {
             [literal_addr(mut l, c.bits[at])]
         } else {
             let Literal(token: token) = source.syntax.expr(m, init) else {
@@ -799,6 +877,43 @@ fn typed_primitive(
                 return Error("invalid byte literal")
             }
             [literal_list(mut l, data)]
+        }
+    } else if let Repeat(
+        count: k,
+        ..,
+    ) = source.syntax.expr(
+        m,
+        e,
+    ) && (code == closed.NATIVE_LIST || code == closed.NATIVE_REPEAT)
+        && types.inline_parts(c.tys, t) == None {
+        let Some(n) = check.repeat_count(m, k) else {
+            return Error("missing repeat count")
+        }
+        let Some(el) = types.element(c.tys, t) else {
+            return Error("missing repeat type")
+        }
+        let layout = list_layout(m, c, el)?
+        let count = constant(mut l, n)
+        if code == closed.NATIVE_LIST {
+            let ptr = one(runtime0(mut l, "list_new", 1, true))
+            if n != 0 {
+                let _ = extend_new(mut l, ptr, layout, count, 0, 8)
+                let zero = constant(mut l, 0)
+                store_word(mut l, ptr, 1, zero)
+            }
+            [ptr]
+        } else {
+            let ptr = values[0]
+            if metered(l) {
+                element_work(mut l, count, layout.logical, 12, 0)
+            }
+            if n != 0 {
+                let data = read_word(mut l, ptr, 0)
+                let item = slice(values, 1, list.len(values) - 1)
+                write_copies(m, c, mut l, data, count, el, layout, item)
+                store_word(mut l, ptr, 1, count)
+            }
+            [ptr]
         }
     } else if code == closed.NATIVE_REPEAT {
         let Some((el, count)) = types.inline_parts(c.tys, t) else {
@@ -848,8 +963,10 @@ fn typed_primitive(
         }
         let ptr = values[0]
         let len = read_word(mut l, ptr, 1)
-        let at = element_address(mut l, ptr, len, element_size(m, c, el))
-        store_element(m, c, mut l, at, el, values, 1)
+        if words(m, c, el) != 0 {
+            let at = element_address(mut l, ptr, len, element_size(m, c, el))
+            store_element(m, c, mut l, at, el, values, 1)
+        }
         let step = constant(mut l, 1)
         let next = wrap(mut l, ir.Add, len, step)
         store_word(mut l, ptr, 1, next)
@@ -862,6 +979,12 @@ fn typed_primitive(
             return Ok(())
         }
         take xs
+    } else if code == closed.NATIVE_MAP && c.target[i] == check.MAP_OP_STRONG {
+        let Call(args: source_args, ..) = source.syntax.expr(m, e) else {
+            return Error("missing map key")
+        }
+        let key = type_at(c, check.arg(m, source_args, 0).value)
+        [strong_hash(m, c, mut l, key, values)]
     } else if code == closed.NATIVE_MAP {
         typed_map(m, c, mut l, e, places[int.widen(args[0].id)], values)?
     } else {
@@ -870,7 +993,9 @@ fn typed_primitive(
         }
         let first = if source_args.len != 0 {
             let ty = edited_type(m, c, source_args)
-            if held_list_arg(c.kind[i], 0) {
+            if held_list_arg(c.kind[i], 0)
+                || c.kind[i] == check.WORD_LE
+                || c.kind[i] == check.WORD_BE {
                 held_base(c, ty)
             } else {
                 ty
@@ -888,7 +1013,183 @@ fn typed_primitive(
             places[int.widen(args[n].id)].length = Some(size)
         }
         let inline = types.inline_parts(c.tys, first)
-        let result: Values = if kind == check.HANDLE_CALL {
+        let result: Values = if kind == check.CODE_REVISION || kind == check.CODE_IDENTITY {
+            descriptor_values(m, c, mut l, e, values)?
+        } else if kind == check.DECIMAL_CALL {
+            let ops = ir.decimal_ops()
+            let op = ops[int.widen(c.target[i])]
+            let mut passed: List[ir.Arg] = []
+            for j in 0u64 .. n {
+                let a = args[j]
+                if a.is_place {
+                    ir.push(mut passed, ir.ByAddress(typed_address(mut l, places[int.widen(a.id)])))
+                } else {
+                    ir.push(mut passed, ir.ByValue(vs[int.widen(a.id)]))
+                }
+            }
+            let start: u32 = ir.narrow(string.byte_len(l.spelling))
+            ir.put_text(mut l.spelling, op.1)
+            let name = ir.Range(start: start, len: ir.narrow(string.byte_len(op.1)))
+            Some(call(mut l, ir.Runtime(name), take passed, words(m, c, t), true))
+        } else if (
+            kind == check.HANDLE_TAKE
+                || kind == check.HANDLE_CALL
+                || kind == check.LIBRARY_CALL
+                || kind == check.CONNECTION_NEW
+        )
+            && typed_handle(m, e) {
+            typed_service(m, c, mut l, e, first, t, take values)?
+        } else if kind == check.SET_WALL
+            || kind == check.LIBRARY_CALL && c.target[i] == types.CLOCK && !l.program.tasks {
+            if l.program.tasks {
+                let site = task_site(mut l)
+                task_tick(mut l)
+                let _ = designation_outcome(mut l, "clock_set_wall", values, site)
+                Some([])
+            } else {
+                typed_local_clock(m, c, mut l, e, kind, values[0], values[1])?
+            }
+        } else if kind == check.STREAM_PROVIDER
+            && !check.served_has(c.served, check.ServedStreams) {
+            unlowered_call(m, c, mut l, e)?
+        } else if (
+            kind == check.STREAM_PROVIDER
+                || kind == check.LIBRARY_CALL
+                || kind == check.HANDLE_CALL
+                || kind == check.HANDLE_TAKE
+        )
+            && typed_provision(m, e) {
+            typed_provide(m, c, mut l, e, mut values, t)?
+        } else if kind == check.LIBRARY_CALL
+            && (library_member(m, e, "code", "describe") || library_member(m, e, "code", "bind")) {
+            let at: u64 = int.widen(check.arg(m, source_args, 0).value.index)
+            if c.kind[at] != check.FUNCTION_VALUE {
+                return Error("missing function descriptor")
+            }
+            Some([function_word(c, mut l, int.widen(c.target[at]))])
+        } else if kind == check.RESERVE_NEW {
+            Some(runtime0(mut l, "task_reserve_new", 1, false))
+        } else if kind == check.RESERVE_DROP {
+            Some(runtime1(mut l, "task_reserve_drop", values[0], 0, false))
+        } else if kind == check.RESERVE_REFILL {
+            let admitted = runtime1(mut l, "task_reserve_refill", values[0], 2, false)
+            let zero = constant(mut l, 0)
+            let tag = compare(mut l, ir.Eq, types.U64, admitted[0], zero)
+            let cell = constant(mut l, 32)
+            Some([tag, cell, admitted[1]])
+        } else if kind == check.SPAN_FINISH {
+            Some([values[0]])
+        } else if kind == check.SPAN_NEW || kind == check.SPAN_PUSH {
+            typed_span(
+                m,
+                c,
+                mut l,
+                if kind == check.SPAN_NEW {
+                    t
+                } else {
+                    first
+                },
+                values,
+                kind == check.SPAN_NEW,
+            )?
+        } else if kind == check.ENV_CALL {
+            Some(env_call(mut l, values, c.target[i]))
+        } else if kind == check.WALL_MS {
+            if l.program.tasks && (l.program.task_clock || l.program.network_run) {
+                Some(typed_clock(mut l, values[0], 10))
+            } else if l.program.clock_root == None {
+                Some(runtime0(mut l, "wall_ms", 1, true))
+            } else {
+                let cell = clock_cell(mut l, values[0])
+                Some([read_word(mut l, cell, 3)])
+            }
+        } else if kind == check.UNIQUE_NEW && l.program.tasks {
+            Some(runtime0(mut l, "task_dest_id", 1, false))
+        } else if kind == check.SIMD_CALL || kind == check.LANES_CALL {
+            let Call(callee: f, ..) = source.syntax.expr(m, e) else {
+                return Error("missing packet operation")
+            }
+            let op = check.token_text(m, check.token_of(m, f))
+            if kind == check.SIMD_CALL {
+                typed_packet(m, c, mut l, e, source_args, op, values)?
+            } else {
+                let p = places[int.widen(args[0].id)]
+                let base = if inline != None {
+                    typed_pointer(mut l, p)
+                } else {
+                    typed_header(mut l, p)
+                }
+                typed_lanes(m, c, mut l, e, source_args, op, base, values)?
+            }
+        } else if kind == check.BUILD_STREAM || kind == check.BUILD_DEST {
+            let cb = m.args[check.high(source_args) - 1].value
+            typed_build_stream(m, c, mut l, cb, values, kind == check.BUILD_DEST)?
+        } else if kind == check.DEST_PUT {
+            typed_dest_put(m, c, mut l, source_args, values)?
+        } else if kind == check.STREAM_WRITE {
+            typed_writer(m, c, mut l, e, source_args, values)?
+        } else if kind == check.STREAM_FINISH {
+            if c.target[i] == 1 {
+                trim_stream(mut l, values[0])
+            }
+            if let types.Stream(item: item, ..) = c.tys[int.widen(first)] && item == types.STRING {
+                let start = constant(mut l, 8)
+                let used = read_word(mut l, values[0], 1)
+                Some([values[0], start, wrap(mut l, ir.Sub, used, start)])
+            } else {
+                Some([values[0], values[2], values[1]])
+            }
+        } else if kind == check.HANDLE_TAKE && library_member(m, e, "task", "spawn") {
+            if !l.program.tasks {
+                refuse(m, e, ir.cat2(callee_text(m, e), "library call outside the native subset"))?
+            } else {
+                let cb = m.args[check.high(source_args) - 1].value
+                typed_spawn(m, c, mut l, cb, values)?
+            }
+        } else if kind == check.HANDLE_TAKE && library_member(m, e, "task", "join") {
+            let types.TaskOf(item) = c.tys[int.widen(first)] else {
+                return Error("missing task handle")
+            }
+            let width = words(m, c, item)
+            let plan = match unit_plan(m, c, l.program.network_run, item, false) {
+                Ok(take layout) => take layout,
+                Error(_) => ConnLayout(size: width + 1, rows: []),
+            }
+            let result = scratch_words(mut l, plan.size)
+            if plan.size > width + 1 {
+                let zero = constant(mut l, 0)
+                store_word(mut l, result, ir.narrow(width), zero)
+            }
+            let site = task_site(mut l)
+            task_tick(mut l)
+            let got = runtime3(mut l, "task_join", values[0], result, site, 2, true)
+            let done = join_block(mut l, words(m, c, t))
+            joined_value(m, c, mut l, t, width, plan, result, got, done, [])?
+        } else if kind == check.ISOLATE {
+            let f = m.args[check.high(source_args) - 1].value
+            let start = if source_args.len == 2 {
+                1u64
+            } else {
+                0u64
+            }
+            let reserve = if start == 0 {
+                None
+            } else {
+                Some(values[0])
+            }
+            let callee = slice(values, start, list.len(values) - start)
+            isolate_values(m, c, mut l, f, t, reserve, callee)?
+        } else if kind == check.BOX_NEW {
+            let node = allocate_node(m, c, mut l, first, list.len(values), 0)?
+            store_words(mut l, node, 0, values)
+            Some([node])
+        } else if kind == check.BOX_UNBOX {
+            let data = read_words(mut l, values[0], 0, words(m, c, t))
+            let _ = runtime1(mut l, "free", values[0], 0, false)
+            Some(take data)
+        } else if kind == check.HANDLE_CALL && library_member(m, e, "code", "share") {
+            Some(take values)
+        } else if kind == check.HANDLE_CALL {
             share_node(c, mut l, t, values[0])
             Some([values[0]])
         } else if kind == check.HANDLE_TAKE
@@ -925,7 +1226,35 @@ fn typed_primitive(
             }
             let _ = runtime1(mut l, init, node, 0, false)
             Some([node])
+        } else if kind == check.HOST_CALL && c.target[i] == check.MONO_NS {
+            if l.program.tasks && (l.program.task_clock || l.program.network_run) {
+                Some(typed_clock(mut l, values[0], 11))
+            } else {
+                Some(process_call(mut l, values, c.target[i], 1))
+            }
+        } else if kind == check.HOST_CALL {
+            let op = c.target[i]
+            if op == check.COMPONENT {
+                Some(component(m, c, mut l, first, values[0]))
+            } else {
+                if waiting_file_op(op) {
+                    task_cancel_point(mut l)
+                }
+                if !l.program.served_dir && dir_view_op(op) {
+                    Some(descriptor_view(mut l, op, values))
+                } else if l.program.served_dir
+                    && (
+                        first == types.DIR
+                            || first == types.HOST_FILE
+                            || first == types.HOST_ENTRIES
+                    ) {
+                    directory_call(m, c, mut l, source_args, op, t, first, take values)?
+                } else {
+                    local_host_call(m, c, mut l, source_args, op, t, take values)?
+                }
+            }
         } else if kind == check.STDIN_READ
+            || kind == check.STDIN_SECRET
             || kind == check.WRITE_BYTES
             || kind == check.ARGS_GET
             || kind == check.ARGS_LEN {
@@ -961,6 +1290,12 @@ fn typed_primitive(
             }
             let data = slice(values, 1, list.len(values) - 1)
             inline_word_at(mut l, ptr, count, values[0], width, data, c.target[i] == 1)?
+        } else if kind == check.DIGEST_BLOCK {
+            let state = typed_pointer(mut l, places[int.widen(args[0].id)])
+            let buf = typed_pointer(mut l, places[int.widen(args[1].id)])
+            let count = constant(mut l, 1)
+            digest_run(mut l, c.target[i], state, buf, count, false)
+            Some(ir.empty_list())
         } else if kind == check.DIGEST_BLOCKS {
             let state = typed_pointer(mut l, places[int.widen(args[0].id)])
             digest_many(mut l, c.target[i], state, values)?
@@ -1036,9 +1371,961 @@ fn typed_primitive(
             store_aggregate(mut l, p.base, int.widen(p.at), out)
         }
     } else if !list.is_empty(results) {
-        vs[int.widen(results[0])] = one(out)
+        if list.len(results) != list.len(out) {
+            return Error("wrong native result arity")
+        }
+        for j in 0u64 .. list.len(results) {
+            vs[int.widen(results[j])] = out[j]
+        }
     }
     Ok(())
+}
+
+fn typed_channel_new(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    cap: ir.ValueId,
+) -> Result[Values, String] {
+    let pair = types.items(c.tys, ty)
+    if list.len(pair) != 2 {
+        return Error("expected channel pair")
+    }
+    let types.SenderOf(item_ty) = c.tys[int.widen(pair[0])] else {
+        return Error("expected channel sender")
+    }
+    let val_ptr = scratch_words(mut l, 4)
+    let size = task_layout(m, c, mut l, val_ptr, 0, item_ty, words(m, c, item_ty), TASK_CLEAN)?
+    let out_ptr = scratch_words(mut l, 3)
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let _ = runtime(mut l, "task_channel_new", [cap, val_ptr, site, out_ptr], 0, true)
+    let sender = read_word(mut l, out_ptr, 0)
+    let receiver = read_word(mut l, out_ptr, 1)
+    let avail = read_word(mut l, out_ptr, 2)
+    let ok = block(mut l, 0)
+    let no = block(mut l, 0)
+    branch(mut l, sender, ok, no)
+    l.cur = Some(no)
+    let max = constant(mut l, 18446744073709551615)
+    let base = constant(mut l, 64)
+    let requested = if size == 0 {
+        base
+    } else {
+        let lim = constant(mut l, (18446744073709551615 - 64) / size)
+        let too_big = compare(mut l, ir.Gt, types.U64, cap, lim)
+        let item_sz = constant(mut l, size)
+        let prod = wrap(mut l, ir.Mul, cap, item_sz)
+        let total = wrap(mut l, ir.Add, prod, base)
+        select(mut l, too_big, max, total)
+    }
+    let _ = runtime3(mut l, "task_raise_capacity", site, requested, avail, 0, true)
+    close(mut l, ir.Unreachable)
+    l.cur = Some(ok)
+    pair_result(sender, receiver)
+}
+
+fn typed_channel_send(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    ch: ir.ValueId,
+    val: List[ir.ValueId],
+    poll: bool,
+) -> Result[Values, String] {
+    let Some((_, err_ty)) = result_parts(c, ty) else {
+        return Error("expected send result")
+    }
+    let buf = scratch_words(mut l, list.len(val) + 1)
+    store_words(mut l, buf, 0, val)
+    let done = join_block(mut l, words(m, c, ty))
+    if poll {
+        let code = one(runtime2(mut l, "task_channel_try_send", ch, buf, 1, false))
+        let zero = constant(mut l, 0)
+        let one_v = constant(mut l, 1)
+        let is_ok = compare(mut l, ir.Eq, types.U64, code, zero)
+        let ok_b = block(mut l, 0)
+        let err_b = block(mut l, 0)
+        branch(mut l, is_ok, ok_b, err_b)
+        l.cur = Some(ok_b)
+        let ok_v = variant_value(m, c, mut l, ty, 0, ir.empty_list())
+        jump(mut l, done, ok_v)
+        l.cur = Some(err_b)
+        let is_full = compare(mut l, ir.Eq, types.U64, code, one_v)
+        let full_b = block(mut l, 0)
+        let closed_b = block(mut l, 0)
+        branch(mut l, is_full, full_b, closed_b)
+        l.cur = Some(full_b)
+        let e0 = variant_value(m, c, mut l, err_ty, 0, ir.dup(val))
+        let err_v0 = variant_value(m, c, mut l, ty, 1, e0)
+        jump(mut l, done, err_v0)
+        l.cur = Some(closed_b)
+        let e1 = variant_value(m, c, mut l, err_ty, 1, val)
+        let err_v1 = variant_value(m, c, mut l, ty, 1, e1)
+        jump(mut l, done, err_v1)
+    } else {
+        let site = task_site(mut l)
+        task_tick(mut l)
+        let sent = one(runtime3(mut l, "task_channel_send", ch, buf, site, 1, true))
+        let ok_b = block(mut l, 0)
+        let closed_b = block(mut l, 0)
+        branch(mut l, sent, ok_b, closed_b)
+        l.cur = Some(ok_b)
+        let ok_v = variant_value(m, c, mut l, ty, 0, ir.empty_list())
+        jump(mut l, done, ok_v)
+        l.cur = Some(closed_b)
+        let cerr = variant_value(m, c, mut l, err_ty, 0, val)
+        let cerr_v = variant_value(m, c, mut l, ty, 1, cerr)
+        jump(mut l, done, cerr_v)
+    }
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn typed_channel_receive(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    r_ty: u32,
+    ch: ir.ValueId,
+    until: List[ir.ValueId],
+    poll: bool,
+) -> Result[Values, String] {
+    let types.ReceiverOf(item_ty) = c.tys[int.widen(r_ty)] else {
+        return Error("expected channel receiver")
+    }
+    let Some((_, err_ty)) = result_parts(c, ty) else {
+        return Error("expected receive result")
+    }
+    let n = words(m, c, item_ty)
+    let buf = scratch_words(mut l, n + 1)
+    let done = join_block(mut l, words(m, c, ty))
+    // A timed receive returns the same kind as a poll, plus a separate
+    // scheduler status. Never and At both use the checked runtime row.
+    if poll || !list.is_empty(until) {
+        let code = if poll {
+            one(runtime2(mut l, "task_channel_try_receive", ch, buf, 1, false))
+        } else {
+            let site = task_site(mut l)
+            let inputs = scratch_words(mut l, 6)
+            store_words(mut l, inputs, 0, [ch, buf, until[0], until[1], until[2], site])
+            task_tick(mut l)
+            one(runtime1(mut l, "task_channel_receive_until", inputs, 1, true))
+        }
+        let zero = constant(mut l, 0)
+        let one_v = constant(mut l, 1)
+        let is_ok = compare(mut l, ir.Eq, types.U64, code, zero)
+        let ok_b = block(mut l, 0)
+        let err_b = block(mut l, 0)
+        branch(mut l, is_ok, ok_b, err_b)
+        l.cur = Some(ok_b)
+        let got = read_words(mut l, buf, 0, n)
+        let ok_v = variant_value(m, c, mut l, ty, 0, got)
+        jump(mut l, done, ok_v)
+        l.cur = Some(err_b)
+        let is_empty = compare(mut l, ir.Eq, types.U64, code, one_v)
+        let empty_b = block(mut l, 0)
+        let closed_b = block(mut l, 0)
+        branch(mut l, is_empty, empty_b, closed_b)
+        l.cur = Some(empty_b)
+        let e0 = variant_value(m, c, mut l, err_ty, 0, ir.empty_list())
+        let err_v0 = variant_value(m, c, mut l, ty, 1, e0)
+        jump(mut l, done, err_v0)
+        l.cur = Some(closed_b)
+        let e1 = variant_value(m, c, mut l, err_ty, 1, ir.empty_list())
+        let err_v1 = variant_value(m, c, mut l, ty, 1, e1)
+        jump(mut l, done, err_v1)
+    } else {
+        let site = task_site(mut l)
+        task_tick(mut l)
+        let got = one(runtime3(mut l, "task_channel_receive", ch, buf, site, 1, true))
+        let ok_b = block(mut l, 0)
+        let closed_b = block(mut l, 0)
+        branch(mut l, got, ok_b, closed_b)
+        l.cur = Some(ok_b)
+        let val = read_words(mut l, buf, 0, n)
+        let ok_v = variant_value(m, c, mut l, ty, 0, val)
+        jump(mut l, done, ok_v)
+        l.cur = Some(closed_b)
+        let cerr = variant_value(m, c, mut l, err_ty, 0, ir.empty_list())
+        let cerr_v = variant_value(m, c, mut l, ty, 1, cerr)
+        jump(mut l, done, cerr_v)
+    }
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn typed_conn_new(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    e: source.syntax.ExprId,
+    item: u32,
+    plan: ConnLayout,
+    cap: ir.ValueId,
+    room: ir.ValueId,
+) -> Result[Values, String] {
+
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, item) else {
+        return refuse(m, e, "unknown connection payload charge")
+    }
+    let desc = connection_descriptor(mut l, plan)
+    let width = constant(mut l, size)
+    let site = task_site(mut l)
+    let out = scratch_words(mut l, 4)
+    task_tick(mut l)
+    let _ = runtime(mut l, "task_conn_new", [out, cap, room, desc, width, site], 0, true)
+    let client = read_word(mut l, out, 0)
+    let inbox = read_word(mut l, out, 1)
+    let available = read_word(mut l, out, 2)
+    let ok = block(mut l, 0)
+    let no = block(mut l, 0)
+    let done = block(mut l, 3)
+    branch(mut l, client, ok, no)
+    l.cur = Some(ok)
+    let zero = constant(mut l, 0)
+    jump(mut l, done, [zero, client, inbox])
+    l.cur = Some(no)
+    let one_v = constant(mut l, 1)
+    let base = constant(mut l, 64)
+    let slots = saturating(mut l, source.syntax.MUL, types.U64, cap, width)
+    let fixed = saturating(mut l, source.syntax.ADD, types.U64, base, slots)
+    let requested = saturating(mut l, source.syntax.ADD, types.U64, fixed, room)
+    jump(mut l, done, [one_v, requested, available])
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn typed_conn_send(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    plan: ConnLayout,
+    client: ir.ValueId,
+    data: List[ir.ValueId],
+    poll: bool,
+) -> Result[Values, String] {
+    let buf = scratch_words(mut l, plan.size + 1)
+    let mut packed = ir.dup(data)
+    zeros(mut l, plan.size - list.len(data), mut packed)
+    store_words(mut l, buf, 0, packed)
+    if plan.size > list.len(data) {
+        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, data, PackItem)
+    }
+    let site = task_site(mut l)
+    let wait = constant(
+        mut l,
+        if poll {
+            0u64
+        } else {
+            1u64
+        },
+    )
+    if !poll {
+        task_tick(mut l)
+    }
+    let code = one(runtime(mut l, "task_conn_send", [client, buf, site, wait], 1, true))
+    let done = join_block(mut l, words(m, c, ty))
+    let error = block(mut l, 0)
+    let ok = block(mut l, 0)
+    branch(mut l, code, error, ok)
+    l.cur = Some(error)
+    let closed = constant(mut l, 1)
+    let tag = if poll {
+        compare(mut l, ir.Eq, types.U64, code, closed)
+    } else {
+        constant(mut l, 0)
+    }
+    let mut returned: List[ir.ValueId] = [tag]
+    ir.extend(mut returned, data)
+    let bad = variant_value(m, c, mut l, ty, 1, returned)
+    jump(mut l, done, bad)
+    l.cur = Some(ok)
+    if plan.size > list.len(data) {
+        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, data, ReleaseHeaders)
+    }
+    let good = variant_value(m, c, mut l, ty, 0, ir.empty_list())
+    jump(mut l, done, good)
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn typed_conn_receive(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    item: u32,
+    plan: ConnLayout,
+    inbox: ir.ValueId,
+    until: List[ir.ValueId],
+    poll: bool,
+) -> Result[Values, String] {
+    let buf = scratch_words(mut l, plan.size + 1)
+    let site = task_site(mut l)
+    let timed = !list.is_empty(until)
+    let got = if timed {
+        let inputs = scratch_words(mut l, 6)
+        store_words(mut l, inputs, 0, [inbox, buf, until[0], until[1], until[2], site])
+        task_tick(mut l)
+        runtime1(mut l, "task_conn_receive_until", inputs, 2, true)
+    } else {
+        let wait = constant(
+            mut l,
+            if poll {
+                0u64
+            } else {
+                1u64
+            },
+        )
+        if !poll {
+            task_tick(mut l)
+        }
+        runtime(mut l, "task_conn_receive", [inbox, buf, site, wait], 2, true)
+    }
+    let mask = constant(mut l, 255)
+    let code = wrap(mut l, ir.BitAnd, got[0], mask)
+    let done = join_block(mut l, words(m, c, ty))
+    let error = block(mut l, 0)
+    let ok = block(mut l, 0)
+    branch(mut l, code, error, ok)
+    l.cur = Some(error)
+    // The kernel numbers Closed, Capacity and Empty as 1, 2 and 3.
+    let tag = if poll || timed {
+        let empty = constant(mut l, 3)
+        let zero = constant(mut l, 0)
+        let is_empty = compare(mut l, ir.Eq, types.U64, code, empty)
+        select(mut l, is_empty, zero, code)
+    } else {
+        let one_v = constant(mut l, 1)
+        wrap(mut l, ir.Sub, code, one_v)
+    }
+    let shift = constant(mut l, 16)
+    let requested = binary_op(mut l, ir.Shr, types.U64, got[0], shift)
+    let bad = variant_value(m, c, mut l, ty, 1, [tag, requested, got[1]])
+    jump(mut l, done, bad)
+    l.cur = Some(ok)
+    let n = words(m, c, item)
+    if plan.size > n {
+        connection_headers(mut l, plan.rows, 0, list.len(plan.rows), buf, [], UnpackItem)
+    }
+    let data = read_words(mut l, buf, 0, n)
+    let good = variant_value(m, c, mut l, ty, 0, data)
+    jump(mut l, done, good)
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn typed_connection(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    e: source.syntax.ExprId,
+    first: u32,
+    name: String,
+    data: List[ir.ValueId],
+) -> Result[Values, String] {
+
+    if name == "client" {
+        return Ok(Some(runtime1(mut l, "task_conn_client", data[0], 1, false)))
+    }
+    let handle = if name == "new" {
+        let Some((ok, _)) = result_parts(c, ty) else {
+            return refuse(m, e, "expected connection result")
+        }
+        types.items(c.tys, ok)[0]
+    } else {
+        first
+    }
+    let item = match c.tys[int.widen(handle)] {
+        types.ClientOf(t) | types.InboxOf(t) => t,
+        _ => return refuse(m, e, "expected connection handle"),
+    }
+    let mut plan = ConnLayout(size: words(m, c, item), rows: ir.empty_list())
+    if !connection_rows(m, c, l.program.network_run, item, 0, mut plan) {
+        return refuse(
+            m,
+            e,
+            ir.cat4(
+                "conn.",
+                name,
+                ": unsupported Cross layout for ",
+                check.checked_text(m, c, item),
+            ),
+        )
+    }
+    if name == "new" {
+        return typed_conn_new(m, c, mut l, ty, e, item, plan, data[0], data[1])
+    }
+    let rest = slice(data, 1, list.len(data) - 1)
+    if name == "send" || name == "try_send" {
+        return typed_conn_send(m, c, mut l, ty, plan, data[0], rest, name == "try_send")
+    }
+    typed_conn_receive(m, c, mut l, ty, item, plan, data[0], rest, name == "try_receive")
+}
+
+pkg fn typed_connection_op(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
+    let Some((q, _)) = check.handle_call_target(m, x.index) else {
+        return false
+    }
+    check.spelled(m, q, "conn")
+}
+
+pkg fn typed_handle(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    let Some((q, n)) = check.handle_call_target(m, e.index) else {
+        return false
+    }
+    let op = check.token_text(m, n)
+    match check.token_text(m, q) {
+        "shared" => check.listed(" new share ", op),
+        "code" => check.listed(" hold take_as ", op),
+        "secret" => check.listed(" seal share render ", op),
+        "conn" => check.listed(" new client send try_send receive try_receive receive_until ", op),
+        "channel" => check.listed(
+            " new sender depth send try_send receive try_receive receive_until ",
+            op,
+        ),
+        "runtime" => check.listed(" root_limit remaining_steps return_idle_memory ", op),
+        "task" => check.listed(" cancel check_cancel widen give_back ", op),
+        "host" => check.listed(" sleep_until sleep_until_wall boot_ns thread_cpu_ns ", op)
+            || shared_mode(op) != None,
+        "clock" => op == "advance_to",
+        "crc64nvme" => op == "update",
+        "cores" => op == "available",
+        "prof" => true,
+        "compiler" => check.listed(" open_call open_library_input ", op),
+        "places" => check.listed(
+            " restrict_io generation_io within seed_key seed_bytes seed_place send_out ",
+            op,
+        ),
+        "cred" => op == "fetch",
+        _ => false,
+    }
+}
+
+fn typed_service(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    first: u32,
+    ty: u32,
+    take values: List[ir.ValueId],
+) -> Result[Values, String] {
+    let Some((q, n)) = check.handle_call_target(m, e.index) else {
+        return Error("missing service name")
+    }
+    let unit = check.token_text(m, q)
+    let name = check.token_text(m, n)
+    if unit == "places" && first == types.SEED {
+        let Call(args: args, ..) = source.syntax.expr(m, e) else {
+            return Error("missing seed")
+        }
+        if let Some(part) = seed_part(m, c, e, args) {
+            let src = read_word(mut l, values[0], part)
+            if part == SEED_PLACE && c.test_entry {
+                require_seed_place(mut l, src)
+            }
+            return Ok(clone_value(m, c, mut l, ty, [src]))
+        }
+    }
+    if unit == "runtime" {
+        if library_member(m, e, "runtime", "root_limit") {
+            if l.program.tasks {
+                return Ok(Some(runtime0(mut l, "task_root_limit", 1, false)))
+            }
+            return single_result(constant(mut l, option.unwrap_or(c.root_limit, 67108864u64)))
+        }
+        if library_member(m, e, "runtime", "remaining_steps") {
+            if l.program.tasks {
+                return Ok(Some(runtime0(mut l, "task_step_remaining", 1, false)))
+            }
+            return single_result(constant(mut l, int.U64_MAX))
+        }
+        if library_member(m, e, "runtime", "return_idle_memory") {
+            // Only the heap of a native program keeps the free pages that this gives back.
+            if l.program.tasks
+                || l.program.addressing == NamedRoom
+                || l.program.component_headers != None {
+                return refuse(
+                    m,
+                    e,
+                    "`runtime.return_idle_memory` needs a native program without Tasks",
+                )
+            }
+            let _ = runtime(mut l, "idle_return", [], 0, false)
+            return Ok(Some(ir.empty_list()))
+        }
+    }
+    if unit == "prof" {
+        let name = n
+        if check.spelled(m, name, "enabled") {
+            return single_result(constant(
+                mut l,
+                if c.prof_markers {
+                    1
+                } else {
+                    0
+                },
+            ))
+        }
+        if check.spelled(m, name, "word") || check.spelled(m, name, "value") {
+            if c.prof_markers {
+                return single_result(values[0])
+            }
+            return if check.spelled(m, name, "value") {
+                single_result(constant(mut l, 0))
+            } else {
+                Ok(Some(ir.empty_list()))
+            }
+        }
+        if check.spelled(m, name, "memory_point") || check.spelled(m, name, "memory_cache") {
+            // A Compute module has no report of its own.
+            if l.program.addressing != NamedRoom && l.program.component_headers == None {
+                let op = check.token_text(m, name)
+                let routine = if l.program.tasks {
+                    ir.cat2("task_", op)
+                } else {
+                    op
+                }
+                memory_words(mut l, routine, values)
+            }
+            return Ok(Some(ir.empty_list()))
+        }
+        if c.prof_markers && l.program.tasks {
+            let base = argument_slot(mut l, values)
+            let addr = slot_address(mut l, base)
+            let ptr = value(mut l)
+            emit(mut l, ir.Locate(result: ptr, address: addr))
+            let _ = runtime(
+                mut l,
+                ir.cat2("task_prof_", check.token_text(m, name)),
+                [ptr],
+                0,
+                false,
+            )
+        }
+        return Ok(Some(ir.empty_list()))
+    }
+    if unit == "crc64nvme" {
+        return single_result(crc_update(mut l, "crc64nvme", values[0], values[1]))
+    }
+    if unit == "secret" {
+        if name == "seal" {
+            return typed_seal(m, c, mut l, first, values[0], values[1])
+        }
+        if name == "render" {
+            return single_result(literal_addr(mut l, c.bits[int.widen(e.index)]))
+        }
+        if l.program.network_run {
+            task_tick(mut l)
+            return Ok(Some(runtime(mut l, "live_secret_share", take values, 1, false)))
+        }
+        if check.served_has(c.served, check.ServedNet) {
+            return Ok(Some(runtime(mut l, "task_secret_share", take values, 1, false)))
+        }
+        retain_local_secret(mut l, values[0])
+        return Ok(Some(take values))
+    }
+    if unit == "code" {
+        return typed_held(m, c, mut l, first, ty, values)
+    }
+    if unit == "shared" {
+        if name == "new" {
+            return typed_shared(m, c, mut l, e, ty, values)
+        }
+        return Ok(Some(retain_shared(mut l, values[0])))
+    }
+    if unit == "host" && (name == "boot_ns" || name == "thread_cpu_ns") {
+        if l.program.tasks && (l.program.task_clock || l.program.network_run) {
+            return Ok(Some(typed_clock(
+                mut l,
+                values[0],
+                if name == "boot_ns" {
+                    184
+                } else {
+                    190
+                },
+            )))
+        }
+        if l.program.clock_root == None {
+            return Ok(Some(runtime(mut l, name, [], 1, true)))
+        }
+        let cell = clock_cell(mut l, values[0])
+        return single_result(read_word(mut l, cell, 2))
+    }
+    if !l.program.tasks {
+        return unlowered_call(m, c, mut l, e)
+    }
+    if unit == "conn" {
+        return typed_connection(m, c, mut l, ty, e, first, name, values)
+    }
+    if unit == "channel" {
+        let ch = values[0]
+        if name == "new" {
+            return typed_channel_new(m, c, mut l, ty, ch)
+        }
+        if name == "depth" || name == "sender" {
+            task_tick(mut l)
+            return Ok(Some(runtime1(mut l, ir.cat2("task_channel_", name), ch, 1, false)))
+        }
+        let rest = slice(values, 1, list.len(values) - 1)
+        if name == "send" || name == "try_send" {
+            return typed_channel_send(m, c, mut l, ty, ch, rest, name == "try_send")
+        }
+        return typed_channel_receive(m, c, mut l, ty, first, ch, rest, name == "try_receive")
+    }
+    let site = task_site(mut l)
+    if unit == "cores" {
+        let zero = constant(mut l, 0)
+        let out = tls_io(mut l, "cores_io", 249, 0, values[0], zero, site)
+        return single_result(read_word(mut l, out, 0))
+    }
+    task_tick(mut l)
+    if unit == "task" {
+        if name == "widen" || name == "give_back" {
+            let requested = values[list.len(values) - 1]
+            let got = runtime(mut l, ir.cat2("task_", name), take values, 2, false)
+            let zero = constant(mut l, 0)
+            let failed = compare(mut l, ir.Eq, types.U64, got[0], zero)
+            return Ok(Some([failed, select(mut l, failed, requested, zero), got[1]]))
+        }
+        if name == "cancel" {
+            let _ = runtime1(mut l, "task_cancel", values[0], 0, false)
+        } else {
+            let _ = runtime1(mut l, "task_check_cancel", site, 0, true)
+        }
+        return Ok(Some(ir.empty_list()))
+    }
+    if let Some(mode) = shared_mode(name) {
+        return Ok(Some(shared_receive_call(mut l, mode, values, site, words(m, c, ty))))
+    }
+    if unit == "cred" {
+        return Ok(Some(credential_fetch(mut l, values, site)))
+    }
+    let Some(op) = provider_operation(m, e, true) else {
+        return unlowered_call(m, c, mut l, e)
+    }
+    if unit == "compiler" {
+        return Ok(Some(compiler_streams(c, mut l, op, values, site)))
+    }
+    if op == "places_restrict_io" || op == "places_generation_io" {
+        let out = if op == "places_restrict_io" {
+            tls_io(mut l, "places_within", 231, 1, values[0], values[1], site)
+        } else {
+            let zero = constant(mut l, 0)
+            tls_io(mut l, "places_within", 231, 2, values[0], zero, site)
+        }
+        return single_result(places_designation(mut l, out, site))
+    }
+    if unit == "places" && op != "places_within" {
+        if let Some(mode) = place_ref_mode(name) {
+            return single_result(place_ref_call(mut l, mode, values, site))
+        }
+        return Ok(Some(place_link_call(m, c, mut l, op, values, site)))
+    }
+    let out = designation_outcome(mut l, op, values, site)
+    if op == "places_within" {
+        return single_result(places_designation(mut l, out, site))
+    }
+    if ty == types.UNIT {
+        return Ok(Some(ir.empty_list()))
+    }
+    single_result(read_word(mut l, out, 0))
+}
+
+fn typed_shared(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    ty: u32,
+    data: List[ir.ValueId],
+) -> Result[Values, String] {
+    if !l.program.tasks {
+        return refuse(m, e, "Shared requires a task runtime")
+    }
+    let types.SharedOf(item) = c.tys[int.widen(ty)] else {
+        return refuse(m, e, "expected Shared")
+    }
+    let n = words(m, c, item)
+    let mut plan = ConnLayout(size: n, rows: ir.empty_list())
+    if !connection_rows(m, c, l.program.network_run, item, 0, mut plan) {
+        return refuse(m, e, "unsupported shared.new Cross layout")
+    }
+    let Some(logical) = types.logical_size(m, c.tys, c.field_ty, item) else {
+        return refuse(m, e, "unknown Shared payload size")
+    }
+    let Some(cost) = charge.shared(logical) else {
+        return refuse(m, e, "Shared payload size overflow")
+    }
+    let zero = constant(mut l, 0)
+    let input = scratch_words(mut l, plan.size)
+    let mut packed = ir.dup(data)
+    zeros(mut l, plan.size - n, mut packed)
+    store_words(mut l, input, 0, packed)
+    let end = list.len(plan.rows)
+    connection_headers(mut l, plan.rows, 0, end, input, data, PackItem)
+    let cross = connection_descriptor(mut l, plan)
+    let price = constant(mut l, cost)
+    let site = task_site(mut l)
+    let got = runtime3(mut l, "task_shared_new", input, cross, price, 2, false)
+    let ok = compare(mut l, ir.Ne, types.U64, got[0], zero)
+    provider_capacity(mut l, ok, site, price, got[1])
+    connection_headers(mut l, plan.rows, 0, end, input, data, ReleaseHeaders)
+    // The payload keeps its own word order, so a loan of it is an address. Its
+    // list headers follow it and are pointed at once the node has its address.
+    if plan.size > n {
+        let first = address(mut l, ir.ValueBase(got[0]), [ir.Field(1)])
+        let at = value(mut l)
+        emit(mut l, ir.Locate(result: at, address: first))
+        connection_headers(mut l, plan.rows, 0, end, at, data, LinkHeaders)
+    }
+    single_result(got[0])
+}
+
+fn typed_held(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    first: u32,
+    ty: u32,
+    data: List[ir.ValueId],
+) -> Result[Values, String] {
+    if types.is_held(ty) {
+        let t = first
+        let node = allocate_node(m, c, mut l, t, list.len(data), 1)?
+        store_words(mut l, node, 1, data)
+        let kind = held_witness(mut l, ty, t)
+        let witness = constant(mut l, kind)
+        store_words(mut l, node, 0, [witness])
+        return single_result(node)
+    }
+    let Some((t, _)) = types.result_parts(c.tys, ty) else {
+        return Error("missing extraction result")
+    }
+    let node = data[0]
+    let witness = read_word(mut l, node, 0)
+    let kind = held_witness(mut l, first, t)
+    let requested = constant(mut l, kind)
+    let matched = compare(mut l, ir.Eq, types.U64, witness, requested)
+    let yes = block(mut l, 0)
+    let no = block(mut l, 0)
+    let done = join_block(mut l, words(m, c, ty))
+    branch(mut l, matched, yes, no)
+    l.cur = Some(yes)
+    let value = read_words(mut l, node, 1, words(m, c, t))
+    let _ = runtime1(mut l, "free", node, 0, false)
+    let ok = variant_value(m, c, mut l, ty, 0, value)
+    jump(mut l, done, ok)
+    l.cur = Some(no)
+    let mismatch = constant(mut l, 0)
+    let err = variant_value(m, c, mut l, ty, 1, [mismatch, node])
+    jump(mut l, done, err)
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}
+
+fn typed_seal(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    b_ty: u32,
+    b: ir.ValueId,
+    uses: ir.ValueId,
+) -> Result[Values, String] {
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    if l.program.network_run {
+        let out = live_outcome(mut l, "live_secret_seal", [b, uses])
+        let tag = live_error(mut l, out)
+        let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+        let result = read_word(mut l, out, 0)
+        let error = block(mut l, 0)
+        let ok = block(mut l, 0)
+        let join = block(mut l, 5)
+        branch(mut l, failed, error, ok)
+        l.cur = Some(error)
+        let kind = wrap(mut l, ir.Sub, tag, one_v)
+        let available = read_word(mut l, out, 2)
+        jump(mut l, join, [one_v, kind, result, available, b])
+        l.cur = Some(ok)
+        drop_value(m, c, mut l, b_ty, [b])
+        jump(mut l, join, [zero, result, zero, zero, zero])
+        l.cur = Some(join)
+        return Ok(Some(params_of(l, join)))
+    }
+    let b_data = read_word(mut l, b, 0)
+    let b_len = read_word(mut l, b, 1)
+    let b_cap = read_word(mut l, b, 2)
+    let mask = one(runtime(mut l, "secret_parse_seal", [uses, b_len], 1, false))
+    let ok_policy = compare(mut l, ir.Ne, types.U64, mask, zero)
+    let check_room = block(mut l, 0)
+    let bad_policy = block(mut l, 0)
+    let no_room = block(mut l, 2)
+    let join = block(mut l, 5)
+    branch(mut l, ok_policy, check_room, bad_policy)
+    l.cur = Some(bad_policy)
+    jump(mut l, join, [one_v, zero, zero, zero, b])
+    l.cur = Some(no_room)
+    let lack = params_of(l, no_room)
+    jump(mut l, join, [one_v, one_v, lack[0], lack[1], b])
+    l.cur = Some(check_room)
+    let charge = secret_charge(mut l, b_len)
+    let hdr = constant(mut l, 24)
+    let physical = wrap(mut l, ir.Add, b_len, hdr)
+    let handle = if l.program.tasks {
+        secret_storage(mut l, physical, charge, no_room)
+    } else {
+        let w = limit_word(mut l)
+        let max_u64 = constant(mut l, 18446744073709551615)
+        let room = binary_op(mut l, ir.BitXor, types.U64, w, max_u64)
+        let fits = compare(mut l, ir.Le, types.U64, charge, room)
+        let short = block(mut l, 0)
+        let do_alloc = block(mut l, 0)
+        branch(mut l, fits, do_alloc, short)
+        l.cur = Some(short)
+        jump(mut l, no_room, [charge, room])
+        l.cur = Some(do_alloc)
+        one(runtime(mut l, "map_alloc", [physical, charge], 1, true))
+    }
+    store_word(mut l, handle, 0, one_v)
+    store_word(mut l, handle, 1, mask)
+    store_word(mut l, handle, 2, b_len)
+    let dst = wrap(mut l, ir.Add, handle, hdr)
+    let has_bytes = compare(mut l, ir.Ne, types.U64, b_len, zero)
+    let do_copy = block(mut l, 0)
+    let after_copy = block(mut l, 0)
+    branch(mut l, has_bytes, do_copy, after_copy)
+    l.cur = Some(do_copy)
+    let _ = runtime(mut l, "move_bytes", [dst, b_data, b_len], 0, false)
+    let writable = compare(mut l, ir.Ne, types.U64, b_cap, zero)
+    let do_wipe = block(mut l, 0)
+    branch(mut l, writable, do_wipe, after_copy)
+    l.cur = Some(do_wipe)
+    zeroize_bytes(mut l, b_data, b_len)
+    jump(mut l, after_copy, [])
+    l.cur = Some(after_copy)
+    drop_value(m, c, mut l, b_ty, [b])
+    jump(mut l, join, [zero, handle, zero, zero, zero])
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)))
+}
+
+pkg fn typed_provision(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
+    let Some(op) = provider_operation(m, x, true) else {
+        return false
+    }
+    check.listed(
+        " provide_dir provide_clock provide_random provide_exec provide_net provide_stdout provide_stderr provide_dir_with_rights provide_process ",
+        op,
+    )
+}
+
+fn typed_provide(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+    mut inputs: List[ir.ValueId],
+    ty: u32,
+) -> Result[Values, String] {
+    let Some(op) = provider_operation(m, x, true) else {
+        return Error("missing provider operation")
+    }
+    let stream = op == "provide_stdout" || op == "provide_stderr"
+    if stream {
+        // A terminal is marked with bit 32 above cols | rows << 16.
+        let packed = live_pack(mut l, inputs[2], inputs[3], 16)
+        let flag = constant(mut l, 4294967296)
+        let marked = wrap(mut l, ir.BitOr, packed, flag)
+        let zero = constant(mut l, 0)
+        let size = select(mut l, inputs[1], marked, zero)
+        inputs = [inputs[0], size]
+    }
+    let site = task_site(mut l)
+    task_tick(mut l)
+    if op == "provide_dir_with_rights" {
+        return Ok(Some(served_dir_with_rights(m, c, mut l, ty, inputs[0], inputs[1], site)))
+    }
+    if op == "provide_process" {
+        return Ok(Some(process_provider(mut l, inputs, site)))
+    }
+    let out = designation_outcome(mut l, op, inputs, site)
+    let value = read_word(mut l, out, 0)
+    let written = read_word(mut l, out, 2)
+    let port = op == "provide_dir" || op == "provide_net" || op == "provide_exec"
+    let cell = constant(
+        mut l,
+        if port {
+            672
+        } else {
+            448
+        },
+    )
+    let requested = if op == "provide_clock" || op == "provide_random" {
+        cell
+    } else {
+        let total = wrap(mut l, ir.Add, inputs[0], cell)
+        let overflow = compare(mut l, ir.Lt, types.U64, total, cell)
+        let max = constant(mut l, 18446744073709551615)
+        select(mut l, overflow, max, total)
+    }
+    provider_capacity(mut l, value, site, requested, written)
+    if op == "provide_random" {
+        return single_result(value)
+    }
+    if op == "provide_dir" && l.program.mixed_dir {
+        let tag = constant(mut l, PROVIDER_DIR)
+        return pair_result(wrap(mut l, ir.BitOr, value, tag), written)
+    }
+    return pair_result(value, written)
+}
+
+fn typed_local_clock(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    kind: u8,
+    x: ir.ValueId,
+    wall: ir.ValueId,
+) -> Result[Values, String] {
+    if l.program.clock_root == None {
+        return refuse(m, e, "library call outside the native subset")
+    }
+    if kind == check.SET_WALL {
+        let cell = clock_cell(mut l, x)
+        store_word(mut l, cell, 3, wall)
+        return Ok(Some([]))
+    }
+    let state = state_address(mut l, native.CLOCKS)
+    let head = read_word(mut l, state, 0)
+    let last = read_word(mut l, state, 1)
+    let step = constant(mut l, 1)
+    let id = binary_op(mut l, ir.Add, types.U64, last, step)
+    let size = constant(mut l, 32)
+    let price = constant(mut l, 448)
+    let cell = one(runtime(mut l, "map_alloc", [size, price], 1, true))
+    store_words(mut l, cell, 0, [head, id, x, wall])
+    store_word(mut l, state, 0, cell)
+    store_word(mut l, state, 1, id)
+    Ok(Some([id, id]))
+}
+
+fn typed_clock(mut l: Lower, clock: ir.ValueId, op: u64) -> List[ir.ValueId] {
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let zero = constant(mut l, 0)
+    let code = constant(mut l, op)
+    let out = provider_outcome(mut l, "host_clock", [code, clock, zero, zero], site)
+    [read_word(mut l, out, 0)]
 }
 
 fn typed_stream(
@@ -1052,6 +2339,60 @@ fn typed_stream(
     values: List[ir.ValueId],
 ) -> Result[Values, String] {
     let n = words(m, c, first)
+    if kind == check.STDIN_SECRET {
+        if !l.program.tasks {
+            return Error("stdin.read_secret requires the scheduler")
+        }
+        let count = words(m, c, t)
+        if count < 5 || list.len(values) != n + 4 {
+            return Error("invalid stdin.read_secret layout")
+        }
+        let handle = if check.served_has(c.served, check.ServedStreams) && n != 0 {
+            values[0]
+        } else {
+            constant(mut l, 7)
+        }
+        let policy = values[n]
+        let mode = values[n + 1]
+        let timed = spilled(mut l, [policy, values[n + 2], values[n + 3]])
+        let input = select(mut l, mode, timed, policy)
+        let op = constant(mut l, STDIN_SECRET_OP)
+        task_tick(mut l)
+        let site = task_site(mut l)
+        let response = provider_outcome(mut l, "stdin_read_secret", [op, handle, input, mode], site)
+        let tag = live_error(mut l, response)
+        let value = read_word(mut l, response, 0)
+        let available = read_word(mut l, response, 2)
+        let raw = read_word(mut l, response, 1)
+        let detail = live_bits(mut l, raw, 32, 0xffffffff)
+        let zero = constant(mut l, 0)
+        let unit = constant(mut l, 1)
+        let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+        let six = constant(mut l, 6)
+        let swap = compare(mut l, ir.Ge, types.U64, tag, six)
+        let index = wrap(mut l, ir.Sub, tag, unit)
+        let odd = wrap(mut l, ir.BitAnd, tag, unit)
+        let pair = wrap(mut l, ir.Add, odd, odd)
+        let mapped = wrap(mut l, ir.Sub, tag, pair)
+        let variant = select(mut l, swap, mapped, index)
+        let eight = constant(mut l, 8)
+        let nine = constant(mut l, 9)
+        let other = compare(mut l, ir.Eq, types.U64, tag, eight)
+        let refused = compare(mut l, ir.Eq, types.U64, tag, nine)
+        let reason = wrap(mut l, ir.Sub, detail, unit)
+        let kind = select(mut l, refused, reason, zero)
+        let mut out: List[
+            ir.ValueId,
+        ] = [
+            failed,
+            select(mut l, failed, variant, value),
+            select(mut l, other, detail, kind),
+            select(mut l, refused, value, zero),
+            select(mut l, refused, available, zero),
+        ]
+        zeros(mut l, count - 5, mut out)
+        return Ok(Some(take out))
+    }
     if kind == check.STDIN_READ {
         let buf = values[n]
         let until = slice(values, n + 1, list.len(values) - n - 1)
@@ -1105,4 +2446,887 @@ fn typed_stream(
         return Error("expected an argument view")
     }
     Ok(Some(get_at(m, c, mut l, values[0], values[1], payload, words(m, c, t))))
+}
+
+fn typed_spawn(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    cb: source.syntax.ExprId,
+    values: List[ir.ValueId],
+) -> Result[Values, String] {
+    let target: u64 = int.widen(c.target[int.widen(cb.index)])
+    let input = check.task_payload(c.tys, type_at(c, cb))
+    let result = signature_of(c, mut l.program, target).result
+    let size = list.len(values) - 1
+    let data = spilled(mut l, slice(values, 1, size))
+    let entry = scratch_words(mut l, 8)
+    let _ = task_layout(m, c, mut l, entry, 0, input, size, 0)?
+    let cost = task_layout(m, c, mut l, entry, 4, result, words(m, c, result), TASK_CLEAN)?
+    let body = task_adapter(mut l, target, false)
+    let site = task_site(mut l)
+    task_tick(mut l)
+    let budget = values[1]
+    let got = runtime(mut l, "task_spawn", [values[0], budget, data, body, entry, site], 2, true)
+    let admitted = block(mut l, 0)
+    let refused = block(mut l, 0)
+    branch(mut l, got[0], admitted, refused)
+    l.cur = Some(refused)
+    let fixed = constant(mut l, 288 + cost)
+    let total = wrap(mut l, ir.Add, budget, fixed)
+    let overflow = compare(mut l, ir.Lt, types.U64, total, budget)
+    let max = constant(mut l, 18446744073709551615)
+    let requested = select(mut l, overflow, max, total)
+    let _ = runtime3(mut l, "task_raise_capacity", site, requested, got[1], 0, true)
+    close(mut l, ir.Unreachable)
+    l.cur = Some(admitted)
+    Ok(Some([got[0]]))
+}
+
+fn typed_build_stream(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    cb: source.syntax.ExprId,
+    values: List[ir.ValueId],
+    dest: bool,
+) -> Result[Values, String] {
+    let Some(item) = check.stream_cb_item(c, cb) else {
+        return Error("missing stream element")
+    }
+    let ft = type_at(c, cb)
+    let Some((_, result)) = types.callable_parts(c.tys, ft) else {
+        return Error("missing stream callback")
+    }
+    let arena = values[0]
+    let cap = values[1]
+    let width = check.stream_width(m, c, item)
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let maximum = constant(mut l, check.stream_max(width))
+    let overflow = block(mut l, 0)
+    let allocate = block(mut l, 0)
+    let join = block(mut l, 4)
+    let fits = compare(mut l, ir.Le, types.U64, cap, maximum)
+    branch(mut l, fits, allocate, overflow)
+    l.cur = Some(overflow)
+    jump(mut l, join, [one_v, zero, zero, zero])
+    l.cur = Some(allocate)
+    let buf = arena_list(mut l, arena)
+    let grow = block(mut l, 0)
+    let ready = block(mut l, 0)
+    branch(mut l, cap, grow, ready)
+    l.cur = Some(grow)
+    let _ = extend_list(mut l, buf, packed_list(1), cap, LIST_MIN)
+    jump0(mut l, ready)
+    l.cur = Some(ready)
+    let callee = slice(values, 2, list.len(values) - 2)
+    if dest {
+        let dest_id = if l.program.tasks {
+            one(runtime0(mut l, "task_dest_id", 1, false))
+        } else {
+            let cell = state_address(mut l, native.DEST_ID)
+            let prev = read_word(mut l, cell, 0)
+            let next_id = wrap(mut l, ir.Add, prev, one_v)
+            store_word(mut l, cell, 0, next_id)
+            next_id
+        }
+        let root = scratch_words(mut l, 4)
+        store_words(mut l, root, 0, [buf, cap, zero, dest_id])
+        let at = spilled(mut l, [root])
+        let place = Place(local: 0, at: Some(at), offset: 0, packed: types.NO_TYPE)
+        let res = apply_value(m, c, mut l, result, ft, cb, callee, [[]], [place], [true])?
+        if let Some(rv) = res {
+            let ok_tag = compare(mut l, ir.Eq, types.U64, rv[0], zero)
+            let ok_id = compare(mut l, ir.Eq, types.U64, rv[1], dest_id)
+            let check_id = block(mut l, 0)
+            let ok_blk = block(mut l, 0)
+            let bad_id = block(mut l, 0)
+            branch(mut l, ok_tag, check_id, overflow)
+            l.cur = Some(check_id)
+            branch(mut l, ok_id, ok_blk, bad_id)
+            l.cur = Some(bad_id)
+            l.unwind = true
+            let bad_cleanup = Some(fail_block(mut l))
+            close(mut l, ir.Raise(cause: ir.Bounds, cleanup: bad_cleanup))
+            l.cur = Some(ok_blk)
+            let used = read_word(mut l, root, 2)
+            store_word(mut l, buf, 1, used)
+            jump(mut l, join, [zero, buf, arena, rv[2]])
+        }
+    } else {
+        let root = spilled(mut l, [buf, cap, zero])
+        typed_child(m, c, mut l, root, item, width, cb, overflow, callee)?
+        if l.cur != None {
+            let used = read_word(mut l, root, 2)
+            store_word(mut l, buf, 1, used)
+            jump(mut l, join, [zero, buf, arena, zero])
+        }
+    }
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)))
+}
+
+fn typed_lanes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    op: String,
+    base: ir.ValueId,
+    values: List[ir.ValueId],
+) -> Result[Values, String] {
+    let first = check.low(args)
+    l.unwind = true
+    let target = m.args[first].value
+    let read = op == "lanes"
+    let put = op == "put_lanes"
+    let vector = if read {
+        e
+    } else if put {
+        m.args[first + 1].value
+    } else {
+        m.args[first + 2].value
+    }
+    let Some((lane, count)) = types.simd_parts(c.tys, type_at(c, vector)) else {
+        return refuse(m, e, "expected a vector")
+    }
+    let shape = types.vector_layout(lane, count)
+    let inline = types.inline_parts(c.tys, type_at(c, target))
+    let mut stride = element_size(m, c, lane)
+    let mut offset = 0u64
+    if inline != None {
+        stride = inline_stride(m, c, lane)
+    } else if let Some((_, row, field)) = column_of(m, c, target) {
+        if let Some(layout) = data_schema.list_packing(m, c, row) {
+            let packet = slice(values, 1, list.len(values) - 1)
+            return column_lane_values(mut l, layout, field, shape, base, values[0], packet, read)
+        }
+        stride = element_size(m, c, row)
+        offset = offset_of(m, c, row, field) * 8
+    }
+    let ptr = base
+    if put {
+        let at: u64 = int.widen(m.args[first + 2].value.index)
+        let known = if c.constant[at] {
+            Some(c.bits[at])
+        } else {
+            None
+        }
+        let last = list.len(values) - 1
+        let packet = slice(values, 0, last)
+        append_lanes(mut l, shape, ptr, packet, values[last], known, stride)
+        return Ok(Some(ir.empty_list()))
+    }
+    let index = values[0]
+    let packet = slice(values, 1, list.len(values) - 1)
+    let start = if let Some((_, n)) = inline {
+        let starts = if count > n {
+            0u64
+        } else {
+            n - count + 1
+        }
+        inline_element(mut l, ptr, index, stride, starts)
+    } else {
+        let width = constant(mut l, count)
+        range_within(mut l, ptr, index, width)
+        let data = read_word(mut l, ptr, 0)
+        if stride == 1 {
+            wrap(mut l, ir.Add, data, index)
+        } else {
+            let size = constant(mut l, stride)
+            let delta = wrap(mut l, ir.Mul, index, size)
+            let base = wrap(mut l, ir.Add, data, delta)
+            let field = constant(mut l, offset)
+            wrap(mut l, ir.Add, base, field)
+        }
+    }
+    if stride == shape.alignment && stride < 8 {
+        if read {
+            return Ok(Some(load_octets(mut l, start, shape.size)))
+        }
+        store_packet(mut l, start, packet)
+        return Ok(Some(ir.empty_list()))
+    }
+    if read {
+        let mut items: List[ir.ValueId] = ir.empty_list()
+        for i in 0u64 .. count {
+            let a = lane_address(mut l, start, stride, i)
+            ir.push(mut items, load(mut l, a))
+        }
+        return Ok(Some(gather_lanes(mut l, shape, items)))
+    }
+    let items = spread_lanes(mut l, shape, packet)
+    for i in 0u64 .. count {
+        let a = lane_address(mut l, start, stride, i)
+        emit(mut l, ir.Store(address: a, value: items[i]))
+    }
+    Ok(Some(ir.empty_list()))
+}
+
+// Fixed native packets travel through typed places as the same two
+// or four words used for fields, returns and sequence elements. All
+// operands have already been evaluated by the typed writer.
+fn typed_packet(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    op: String,
+    values: List[ir.ValueId],
+) -> Result[Values, String] {
+    let first = check.low(args)
+    let input = type_at(c, m.args[first].value)
+    let result = type_at(c, e)
+    if op == "from" && list.is_empty(values) {
+        let x = m.args[first].value
+        let xat: u64 = int.widen(x.index)
+        if c.kind[xat] == check.CONSTANT {
+            let k: u64 = int.widen(c.target[xat])
+            let known = evaluated(c, mut l.program, k)
+            if let Some(
+                (lane, count),
+            ) = types.simd_parts(c.tys, result) && list.len(known) == count {
+                let shape = types.vector_layout(lane, count)
+                let mut out: List[ir.ValueId] = ir.empty_list()
+                if shape.alignment == 8 {
+                    for word in known {
+                        ir.push(mut out, constant(mut l, word))
+                    }
+                } else {
+                    let per = 8 / shape.alignment
+                    let bits = 8 * shape.alignment
+                    let mask = (1u64 << bits) - 1
+                    for g in 0u64 .. shape.size / 8 {
+                        let mut word = known[g * per] & mask
+                        for j in 1u64 .. per {
+                            word = word | ((known[g * per + j] & mask) << (bits * j))
+                        }
+                        ir.push(mut out, constant(mut l, word))
+                    }
+                }
+                return Ok(Some(take out))
+            }
+        }
+        return Error("missing inline packet constant")
+    }
+    let mut at = 0u64
+    let size = match types.simd_parts(c.tys, input) {
+        Some((lane, count)) => types.vector_layout(lane, count).alignment,
+        None => 8u64,
+    }
+    let input_lane = match types.simd_parts(c.tys, input) {
+        Some((lane, _)) => lane,
+        None => types.U8,
+    }
+    let whole = vector_covers(op, input_lane)
+        || op == "mul_add" && l.program.addressing != NamedRoom
+        || op == "bitmask"
+        || op == "sum"
+        || op == "reduce_min"
+        || op == "reduce_max"
+        || op == "dot"
+        || op == "from_bits"
+        || op == "pack_saturating"
+        || op == "widen"
+        || op == "widen_low"
+        || op == "widen_high"
+        || op == "narrow"
+        || op == "narrow_pair"
+        || op == "from_int" && types.simd_parts(c.tys, input) != None && input_lane == types.I32
+    let packed = whole || op == "swizzle" || op == "extract"
+    let mut operands: List[List[ir.ValueId]] = ir.empty_list()
+    for i in first .. check.high(args) {
+        let x = m.args[i].value
+        if op == "shuffle" && i == first + 2 || op == "extract" && i == first + 1 {
+            break
+        }
+        let width = words(m, c, type_at(c, x))
+        let words = slice(values, at, width)
+        at += width
+        if op == "cast" || op == "to_bits" {
+            return Ok(Some(take words))
+        }
+        if packed || op == "any" || op == "shuffle" && size < 8 {
+            ir.push(mut operands, take words)
+        } else if let Some((lane, count)) = types.simd_parts(c.tys, type_at(c, x)) {
+            let items = unpack_lanes(mut l, types.vector_layout(lane, count), words)
+            ir.push(mut operands, take items)
+        } else if let Some(
+            (el, n),
+        ) = types.inline_parts(
+            c.tys,
+            type_at(c, x),
+        ) && op != "from" && types.inline_packed_width(el) != 0 {
+            ir.push(mut operands, unpack_inline(mut l, words, el, n))
+        } else {
+            ir.push(mut operands, take words)
+        }
+    }
+    let xs = view operands[0]
+    if op == "extract" {
+        let Some((lane, count)) = types.simd_parts(c.tys, input) else {
+            return refuse(m, e, "expected a vector")
+        }
+        let shape = types.vector_layout(lane, count)
+        let idx = c.bits[int.widen(m.args[first + 1].value.index)]
+        return single_result(extract_lane(mut l, shape, xs, idx))
+    }
+    if op == "any" {
+        let mut half = slice(xs, 0, 2)
+        for i in 1u64 .. list.len(xs) / 2 {
+            half = vector2(mut l, "or", half, slice(xs, 2 * i, 2))
+        }
+        let bits = wrap(mut l, ir.BitOr, half[0], half[1])
+        let zero = constant(mut l, 0)
+        return single_result(compare(mut l, ir.Ne, types.U64, bits, zero))
+    }
+    if whole {
+        let Some((lane, count)) = types.simd_parts(c.tys, input) else {
+            return refuse(m, e, "expected a vector")
+        }
+        let shape = types.vector_layout(lane, count)
+        if op == "bitmask" {
+            return single_result(vector_bitmask(mut l, shape, xs))
+        }
+        if op == "sum" || op == "reduce_min" || op == "reduce_max" {
+            return single_result(vector_reduce(mut l, op, shape, xs))
+        }
+        if op == "mul_add" {
+            let name = lane_op(op, shape, true)
+            let mut out: List[ir.ValueId] = ir.empty_list()
+            for i in 0u64 .. list.len(xs) / 2 {
+                let j = 2 * i
+                let args: List[
+                    ir.ValueId,
+                ] = [
+                    xs[j],
+                    xs[j + 1],
+                    operands[1][j],
+                    operands[1][j + 1],
+                    operands[2][j],
+                    operands[2][j + 1],
+                ]
+                ir.extend(mut out, vector_call(mut l, name, take args, 2))
+            }
+            return Ok(Some(take out))
+        }
+        if op == "dot" {
+            let products = vector2(mut l, lane_op("mul", shape, true), xs, operands[1])
+            return single_result(vector_reduce(mut l, "sum", shape, products))
+        }
+        if op == "pack_saturating" {
+            let Some((out_lane, _)) = types.simd_parts(c.tys, result) else {
+                return refuse(m, e, "expected a packet result")
+            }
+            let name = if out_lane == types.I8 {
+                "packss_i16"
+            } else if out_lane == types.U8 {
+                "packus_i16"
+            } else if out_lane == types.I16 {
+                "packss_i32"
+            } else {
+                "packus_i32"
+            }
+            return Ok(Some(vector_pack_pair(mut l, name, xs, operands[1])))
+        }
+        if op == "widen" || op == "widen_low" || op == "widen_high" {
+            return Ok(Some(vector_widen_f32(mut l, op, xs)))
+        }
+        if op == "narrow" {
+            return Ok(Some(vector_call(mut l, "narrow_f64", [xs[0], xs[1], xs[2], xs[3]], 2)))
+        }
+        if op == "narrow_pair" {
+            return Ok(Some(vector_pack_pair(mut l, "narrow_f64", xs, operands[1])))
+        }
+        if op == "from_int" {
+            let Some((out_lane, _)) = types.simd_parts(c.tys, result) else {
+                return refuse(m, e, "expected a packet result")
+            }
+            return Ok(Some(vector_from_i32(mut l, out_lane, xs)))
+        }
+        return Ok(Some(vector_operation(mut l, op, lane, shape, operands)))
+    }
+    if op == "swizzle" {
+        return Ok(Some(byte_lookup(mut l, operands)))
+    }
+    if op == "to_int" {
+        let Some((ok, _)) = types.result_parts(c.tys, result) else {
+            return refuse(m, e, "expected a conversion result")
+        }
+        let Some((to, _)) = types.inline_parts(c.tys, ok) else {
+            return refuse(m, e, "expected inline integers")
+        }
+        let Some((from, _)) = types.simd_parts(c.tys, input) else {
+            return refuse(m, e, "expected float lanes")
+        }
+        return Ok(Some(packet_to_int(mut l, from, to, xs)))
+    }
+    let Some((lane, count)) = types.simd_parts(c.tys, result) else {
+        return refuse(m, e, "expected a packet result")
+    }
+    let shape = types.vector_layout(lane, count)
+    if op == "from" {
+        return Ok(Some(
+            if types.inline_packed_width(lane) != 0 {
+                ir.dup(xs)
+            } else {
+                pack_lanes(mut l, shape, xs)
+            },
+        ))
+    }
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    if op == "splat" {
+        return Ok(Some(vector_splat(mut l, shape, xs[0])))
+    } else if op == "from_int" {
+        let items = match types.simd_parts(c.tys, input) {
+            Some(parts) => Some(parts),
+            None => types.inline_parts(c.tys, input),
+        }
+        let Some((from, _)) = items else {
+            return refuse(m, e, "expected integer lanes")
+        }
+        for item in xs {
+            ir.push(mut out, float_from_int(mut l, from, lane, item))
+        }
+    } else if op == "shuffle" {
+        let Elements(items: indices, ..) = source.syntax.expr(m, m.args[first + 2].value) else {
+            return refuse(m, e, "expected literal shuffle indices")
+        }
+        let mut lanes: List[u64] = ir.empty_list()
+        for i in check.low(indices) .. check.high(indices) {
+            ir.push(mut lanes, c.bits[int.widen(m.args[i].value.index)])
+        }
+        if size < 8 {
+            return Ok(Some(shuffle_words(mut l, shape, operands, lanes)))
+        }
+        for k in lanes {
+            ir.push(mut out, operands[k / count][k % count])
+        }
+    } else {
+        let Some((from, _)) = types.simd_parts(c.tys, input) else {
+            return refuse(m, e, "expected a packet operand")
+        }
+        for i in 0u64 .. count {
+            let Some(item) = packet_lane(mut l, op, from, lane, operands, i) else {
+                return refuse(m, e, "unsupported packet operation")
+            }
+            ir.push(mut out, item)
+        }
+    }
+    Ok(Some(pack_lanes(mut l, shape, out)))
+}
+
+fn typed_span(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    b: List[ir.ValueId],
+    creating: bool,
+) -> Result[Values, String] {
+    let types.Stream(item: item, ..) = c.tys[int.widen(t)] else {
+        return Error("expected a span builder")
+    }
+    let layout = list_layout(m, c, item)?
+    if creating {
+        let h = arena_list(mut l, b[0])
+        if list.len(b) == 2 {
+            let _ = span_storage(mut l, h, layout, b[1])
+        }
+        return pair_result(h, b[0])
+    }
+    let values = slice(b, 2, list.len(b) - 2)
+    let h = b[0]
+    let n = read_word(mut l, h, 1)
+    let cap = read_word(mut l, h, 2)
+    let grow = block(mut l, 0)
+    let ready = block(mut l, 0)
+    let full = compare(mut l, ir.Eq, types.U64, n, cap)
+    branch(mut l, full, grow, ready)
+    l.cur = Some(grow)
+    let doubled = binary_op(mut l, ir.Add, types.U64, cap, cap)
+    let floor = constant(mut l, LIST_MIN)
+    let small = compare(mut l, ir.Lt, types.U64, doubled, floor)
+    let target = select(mut l, small, floor, doubled)
+    let fresh = arena_list(mut l, b[1])
+    let data = span_storage(mut l, fresh, layout, target)
+    let words = if l.program.tasks {
+        4u64
+    } else {
+        3u64
+    }
+    let old = read_words(mut l, h, 0, words)
+    let replacement = read_words(mut l, fresh, 0, words)
+    let stride = constant(mut l, layout.stride)
+    let byte_count = wrap(mut l, ir.Mul, n, stride)
+    let _ = runtime3(mut l, "move_bytes", data, old[0], byte_count, 0, false)
+    store_words(mut l, fresh, 0, old)
+    store_words(mut l, h, 0, replacement)
+    store_word(mut l, h, 1, n)
+    jump0(mut l, ready)
+    l.cur = Some(ready)
+    let addr = reserve_one(mut l, h, layout)
+    store_element(m, c, mut l, addr, item, values, 0)
+    Ok(Some(ir.empty_list()))
+}
+
+fn typed_compact_field(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+    arm: u32,
+    field: u32,
+) -> Result[List[ir.ValueId], String] {
+    let types.CompactRef(name: name, ..) = c.tys[int.widen(t)] else {
+        return Error("missing compact type")
+    }
+    for sum in m.sums {
+        if sum.name == name {
+            let fields = m.variants[check.low(sum.variants) + int.widen(arm)].fields
+            let pos = compact_add(mut l, v[1], 1)
+            return compact_field(
+                m,
+                mut l,
+                sum.unit,
+                fields,
+                check.compact_width(m, sum.compact),
+                v,
+                pos,
+                int.widen(field),
+            )
+        }
+    }
+    compact_record_field(m, c, mut l, t, v, int.widen(field))
+}
+
+fn typed_child(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    root: ir.ValueId,
+    item: u32,
+    width: u64,
+    cb_expr: source.syntax.ExprId,
+    overflow: u32,
+    callee: List[ir.ValueId],
+) -> Result[(), String] {
+    let child = stream_open_frame(c, mut l, root, item, width, overflow)
+    let cleanup = block(mut l, 0)
+    let outer = l.fail
+    l.fail = Some(ir.BlockId(id: cleanup))
+    let ft = type_at(c, cb_expr)
+    let Some((_, result)) = types.callable_parts(c.tys, ft) else {
+        return Error("missing stream callback")
+    }
+    let place = Place(local: 0, at: None, offset: 0, packed: types.NO_TYPE)
+    let res = apply_value(m, c, mut l, result, ft, cb_expr, callee, [[child]], [place], [false])?
+    l.fail = outer
+    let live = l.cur
+    l.cur = Some(cleanup)
+    stream_free_offsets(mut l, child)
+    let next = fail_block(mut l)
+    jump0(mut l, next.id)
+    l.cur = live
+    let Some(rv) = res else {
+        return Ok(())
+    }
+    let zero = constant(mut l, 0)
+    let ok_flag = compare(mut l, ir.Eq, types.U64, rv[0], zero)
+    let ok_blk = block(mut l, 0)
+    let err_blk = block(mut l, 0)
+    branch(mut l, ok_flag, ok_blk, err_blk)
+    l.cur = Some(err_blk)
+    stream_free_offsets(mut l, child)
+    jump0(mut l, overflow)
+    l.cur = Some(ok_blk)
+    Ok(())
+}
+
+fn typed_dest_put(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+    values: List[ir.ValueId],
+) -> Result[Values, String] {
+    let start = check.low(args)
+    let d_expr = m.args[start].value
+    let ctor_expr = m.args[start + 1].value
+    let types.Stream(item: item, ..) = c.tys[int.widen(type_at(c, d_expr))] else {
+        return refuse(m, d_expr, "expected a destination")
+    }
+    let types.CompactRef(name: name, ..) = c.tys[int.widen(item)] else {
+        return refuse(m, d_expr, "expected a compact node")
+    }
+    let root = values[0]
+    let mut offset = 1u64
+    let op_args = match source.syntax.expr(m, ctor_expr) {
+        Name(..) => source.syntax.Range(start: 0, len: 0),
+        Call(args: a, ..) => a,
+        _ => return refuse(m, ctor_expr, "expected a construction literal"),
+    }
+    let is_sum = check.stream_is_sum(m, name)
+    let width = check.stream_width(m, c, item)
+    let mut child_ids: List[ir.ValueId] = ir.empty_list()
+    let mut vals: List[ir.ValueId] = ir.empty_list()
+    let mut widths: List[u64] = ir.empty_list()
+    let mut links: List[bool] = ir.empty_list()
+    let mut node_size: u64 = if is_sum {
+        1
+    } else {
+        0
+    }
+    for j in check.low(op_args) .. check.high(op_args) {
+        let fv = m.args[j].value
+        let fty = type_at(c, fv)
+        let v = slice(values, offset, words(m, c, fty))
+        offset += list.len(v)
+        if int.widen(fty) >= types.FIRST_COMPOSITE {
+            if let types.Stream(role: rl, ..) = c.tys[int.widen(fty)] {
+                if rl == types.CHILD {
+                    ir.push(mut child_ids, v[0])
+                    ir.push(mut vals, v[1])
+                    ir.push(mut widths, width)
+                    ir.push(mut links, true)
+                    node_size += width
+                    continue
+                }
+            }
+        }
+        let w = check.compact_scalar_bytes(fty)
+        ir.push(mut vals, one(v))
+        ir.push(mut widths, w)
+        ir.push(mut links, false)
+        node_size += w
+    }
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let overflow = block(mut l, 0)
+    let join = block(mut l, 3)
+    let dest_id = read_word(mut l, root, 3)
+    for cid in child_ids {
+        let ok = compare(mut l, ir.Eq, types.U64, cid, dest_id)
+        bounds_unless(mut l, ok, root)
+    }
+    let sz_val = constant(mut l, node_size)
+    let node_off = stream_reserve(mut l, root, sz_val, overflow)
+    let mut cur_off = 0u64
+    if is_sum {
+        let tag = constant(mut l, int.widen(c.target[int.widen(ctor_expr.index)]))
+        stream_store_byte(mut l, root, node_off, tag)
+        cur_off = 1
+    }
+    for k in 0u64 .. list.len(vals) {
+        let at = if cur_off == 0 {
+            node_off
+        } else {
+            let off_val = constant(mut l, cur_off)
+            wrap(mut l, ir.Add, node_off, off_val)
+        }
+        // MEM-10: a link is the distance back from its field to the earlier child.
+        let stored = if links[k] {
+            wrap(mut l, ir.Sub, at, vals[k])
+        } else {
+            vals[k]
+        }
+        stream_store_le(mut l, root, at, stored, widths[k])
+        cur_off += widths[k]
+    }
+    jump(mut l, join, [zero, dest_id, node_off])
+    l.cur = Some(overflow)
+    jump(mut l, join, [one_v, zero, zero])
+    l.cur = Some(join)
+    l.owned = true
+    Ok(Some(params_of(l, join)))
+}
+
+fn typed_writer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    values: List[ir.ValueId],
+) -> Result[Values, String] {
+    let Call(callee: callee, ..) = source.syntax.expr(m, e) else {
+        return refuse(m, e, "expected a stream write")
+    }
+    let name = match source.syntax.expr(m, callee) {
+        Name(token: n) => n,
+        Field(name: n, ..) => n,
+        _ => return refuse(m, e, "expected a stream write"),
+    }
+    let start = check.low(args)
+    let w_expr = m.args[start].value
+    let types.Stream(item: item, ..) = c.tys[int.widen(type_at(c, w_expr))] else {
+        return refuse(m, w_expr, "expected a writer")
+    }
+    let frame = values[0]
+    let root = read_word(mut l, frame, 0)
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let nw = words(m, c, type_at(c, e))
+    let ok_args: List[ir.ValueId] = if nw == 3 {
+        [zero, zero, zero]
+    } else {
+        [zero, zero]
+    }
+    let err_args: List[ir.ValueId] = if nw == 3 {
+        [one_v, zero, zero]
+    } else {
+        [one_v, zero]
+    }
+    let overflow = block(mut l, 0)
+    let join = block(mut l, nw)
+    let emit_text = item == types.STRING && check.spelled(m, name, "emit")
+    if emit_text || check.spelled(m, name, "push") {
+        let text = values[1]
+        let src = read_word(mut l, text, 0)
+        let len = read_word(mut l, text, 1)
+        let pos = stream_text_room(mut l, root, len, Some(len), overflow)
+        stream_copy_bytes(mut l, root, pos, src, len)
+        if emit_text {
+            stream_close_text(mut l, frame, root, overflow)
+        }
+        jump(mut l, join, ir.dup(ok_args))
+    } else if check.spelled(m, name, "scalar") {
+        stream_write_scalar(mut l, root, values[1], overflow)
+        jump(mut l, join, ir.dup(ok_args))
+    } else if check.spelled(m, name, "close") {
+        if item == types.STRING {
+            stream_close_text(mut l, frame, root, overflow)
+        } else {
+            let width = check.span_width(m, c, item)?
+            let fstart = read_word(mut l, frame, 1)
+            let used = read_word(mut l, root, 2)
+            let count = read_word(mut l, frame, 2)
+            let word = constant(mut l, width)
+            let head = constant(mut l, 2 * width)
+            let head_end = wrap(mut l, ir.Add, fstart, head)
+            let payload = wrap(mut l, ir.Sub, used, head_end)
+            if width < 8 {
+                let max = constant(mut l, check.stream_max(width))
+                let fits = compare(mut l, ir.Le, types.U64, payload, max)
+                let ok = block(mut l, 0)
+                branch(mut l, fits, ok, overflow)
+                l.cur = Some(ok)
+            }
+            if check.stream_is_seq(c, item) {
+                stream_store_le(mut l, root, fstart, count, width)
+                let p_at = wrap(mut l, ir.Add, fstart, word)
+                stream_store_le(mut l, root, p_at, payload, width)
+            } else {
+                let offsets = read_word(mut l, frame, 3)
+                let eight = constant(mut l, 8)
+                let trailer = wrap(mut l, ir.Mul, count, word)
+                let tpos = stream_reserve(mut l, root, trailer, overflow)
+                stream_store_le(mut l, root, fstart, count, width)
+                let p_at = wrap(mut l, ir.Add, fstart, word)
+                stream_store_le(mut l, root, p_at, payload, width)
+                let odata = read_word(mut l, offsets, 0)
+                let lh = block(mut l, 1)
+                let lb = block(mut l, 0)
+                let ld = block(mut l, 0)
+                jump1(mut l, lh, zero)
+                l.cur = Some(lh)
+                let k = params_of(l, lh)[0]
+                let more = compare(mut l, ir.Lt, types.U64, k, count)
+                branch(mut l, more, lb, ld)
+                l.cur = Some(lb)
+                let o_off = wrap(mut l, ir.Mul, k, eight)
+                let oa = wrap(mut l, ir.Add, odata, o_off)
+                let rel = read_word(mut l, oa, 0)
+                let d_off = wrap(mut l, ir.Mul, k, word)
+                let dst = wrap(mut l, ir.Add, tpos, d_off)
+                stream_store_le(mut l, root, dst, rel, width)
+                let next_k = wrap(mut l, ir.Add, k, one_v)
+                jump1(mut l, lh, next_k)
+                l.cur = Some(ld)
+                stream_free_offsets(mut l, frame)
+            }
+        }
+        jump(mut l, join, ir.dup(ok_args))
+    } else if check.spelled(m, name, "append") {
+        let cb = m.args[start + 1].value
+        let Some(el_item) = check.stream_cb_item(c, cb) else {
+            return refuse(m, cb, "expected a writer callback")
+        }
+        let width = check.span_width(m, c, item)?
+        if !check.stream_is_seq(c, item) {
+            let elem_start = read_word(mut l, root, 2)
+            let head = constant(mut l, 2 * width)
+            let fstart = read_word(mut l, frame, 1)
+            let seq_start = wrap(mut l, ir.Add, fstart, head)
+            let rel = wrap(mut l, ir.Sub, elem_start, seq_start)
+            let offsets = read_word(mut l, frame, 3)
+            let slot = reserve_one(mut l, offsets, ListLayout(stride: 8, logical: 0))
+            store_word(mut l, slot, 0, rel)
+        }
+        let old_count = read_word(mut l, frame, 2)
+        let next_count = wrap(mut l, ir.Add, old_count, one_v)
+        store_word(mut l, frame, 2, next_count)
+        let callee = slice(values, 1, list.len(values) - 1)
+        typed_child(m, c, mut l, root, el_item, width, cb, overflow, callee)?
+        if l.cur != None {
+            jump(mut l, join, ir.dup(ok_args))
+        }
+    } else if check.spelled(m, name, "emit") {
+        let literal = m.args[start + 1].value
+        if let types.CompactRef(name: cname, ..) = c.tys[int.widen(item)] {
+            if check.stream_is_sum(m, cname) {
+                let pos = stream_reserve(mut l, root, one_v, overflow)
+                let tag = constant(mut l, int.widen(c.target[int.widen(literal.index)]))
+                stream_store_byte(mut l, root, pos, tag)
+            }
+            let width = check.stream_width(m, c, item)
+            if let Call(args: fields, ..) = source.syntax.expr(m, literal) {
+                let mut offset = 1u64
+                for j in check.low(fields) .. check.high(fields) {
+                    let fv = m.args[j].value
+                    let ty = type_at(c, fv)
+                    if c.kind[int.widen(fv.index)] == check.STREAM_LITERAL {
+                        let Call(args: args, ..) = source.syntax.expr(m, fv) else {
+                            return Error("missing nested writer")
+                        }
+                        let cb = check.arg(m, args, 0).value
+                        let Some(child) = check.stream_cb_item(c, cb) else {
+                            return Error("missing nested writer item")
+                        }
+                        let callee = slice(values, offset, words(m, c, type_at(c, cb)))
+                        offset += list.len(callee)
+                        typed_child(m, c, mut l, root, child, width, cb, overflow, callee)?
+                    } else if ty == types.STRING {
+                        stream_write_text(mut l, root, values[offset], width, overflow)
+                        offset += 1
+                    } else {
+                        let w = check.compact_scalar_bytes(ty)
+                        let n = constant(mut l, w)
+                        let pos = stream_reserve(mut l, root, n, overflow)
+                        stream_store_le(mut l, root, pos, values[offset], w)
+                        offset += 1
+                    }
+                }
+            }
+        } else {
+            let w = check.compact_scalar_bytes(item)
+            let n = constant(mut l, w)
+            let pos = stream_reserve(mut l, root, n, overflow)
+            stream_store_le(mut l, root, pos, values[1], w)
+        }
+        if l.cur != None {
+            jump(mut l, join, ir.dup(ok_args))
+        }
+    } else {
+        return refuse(m, e, "unsupported stream write")
+    }
+    l.cur = Some(overflow)
+    jump(mut l, join, err_args)
+    l.cur = Some(join)
+    l.owned = true
+    Ok(Some(params_of(l, join)))
 }

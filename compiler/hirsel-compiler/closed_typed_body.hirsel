@@ -387,7 +387,14 @@ fn native_type(m: source.syntax.Module, c: check.Checked, mut ids: Indices, t: u
             bind_layout(mut ids.fixed, t, item)
             return true
         },
-        types.Stream(role: role, ..) if role == types.SEQ_SPAN => {
+        types.Stream(
+            role: role,
+            item: el,
+            ..,
+        ) if role == types.SEQ_SPAN || role == types.FIXED_SPAN => {
+            if !native_type(m, c, mut ids, el) {
+                return false
+            }
             let item = sequence_fixed(add_row(mut ids, Plain))
             bind_layout(mut ids.fixed, t, item)
             return true
@@ -419,7 +426,7 @@ fn native_type(m: source.syntax.Module, c: check.Checked, mut ids: Indices, t: u
         let _ = text_layout(mut ids)
         return true
     }
-    if let types.ListOf(item) = c.tys[int.widen(t)] {
+    if let types.ListOf(item) | types.ColumnsOf(item) = c.tys[int.widen(t)] {
         let seq = sequence_fixed(add_row(mut ids, Plain))
         bind_layout(mut ids.fixed, t, seq)
         if !native_type(m, c, mut ids, item) {
@@ -432,28 +439,33 @@ fn native_type(m: source.syntax.Module, c: check.Checked, mut ids: Indices, t: u
         }
         return true
     }
-    if types.inline_parts(c.tys, t) != None || t == types.FLOAT_ERROR || t == types.CAPACITY {
+    if let Some((element, _)) = types.inline_parts(c.tys, t) {
+        if !types.owns(m, c.tys, c.field_ty, t, 0) {
+            return result.is_ok(include_type(m, c, mut ids, t))
+        }
+        if !native_type(m, c, mut ids, element) {
+            return false
+        }
+    }
+    if t == types.FLOAT_ERROR || t == types.CAPACITY {
         return result.is_ok(include_type(m, c, mut ids, t))
+    }
+    if let types.OptionOf(inner) = c.tys[int.widen(t)] {
+        if !native_type(m, c, mut ids, inner) {
+            return false
+        }
     }
     if let types.ResultOf(err: err, ..) = c.tys[int.widen(t)] {
         if (err == types.FLOAT_ERROR || err == types.CAPACITY) && !native_type(m, c, mut ids, err) {
             return false
         }
     }
-    if unheld(m, c, t) && types.map_parts(c.tys, t) == None {
-        match c.tys[int.widen(t)] {
-            types.ArcOf(item) | types.RcOf(item) => {
-                if !native_type(m, c, mut ids, item) {
-                    return false
-                }
-            },
-            types.CellOf(_) => {},
-            types.RecordOf(r) if m.records[int.widen(r)].is_resource => {},
-            _ if t == types.STDIN
-                || t == types.STDOUT
-                || t == types.STDERR
-                || t == types.ARGS => {},
-            _ => return false,
+    if let types.ArcOf(item)
+        | types.RcOf(item)
+        | types.BoxOf(item)
+        | types.SharedOf(item) = c.tys[int.widen(t)] {
+        if !native_type(m, c, mut ids, item) {
+            return false
         }
     }
     let i: u64 = int.widen(t)
@@ -508,9 +520,7 @@ fn native_signature(
 fn native_callee(m: source.syntax.Module, c: check.Checked, mut ids: Indices, target: u32) -> bool {
     let at: u64 = int.widen(target)
     if !ir.map_contains(ids.functions, target) {
-        if at >= list.len(m.functions)
-            || check.signature_only(m.functions[at]) && !pack_export.cell_primitive(m, target)
-            || !native_signature(m, c, mut ids, at) {
+        if at >= list.len(m.functions) || !native_signature(m, c, mut ids, at) {
             return false
         }
         let row: u32 = ir.narrow(list.len(ids.member_functions))
@@ -661,7 +671,15 @@ fn native_bindings(
         }
         // Even a plain result may project through a counted holder. Its
         // fields are relative to the payload, beyond the reference count.
-        if !owners && types.held(c.tys, t) != types.NO_TYPE {
+        if !owners
+            && (
+                types.held(c.tys, t) != types.NO_TYPE
+                    || types.simd_parts(c.tys, t) != None
+                    || kind == check.COLUMN
+            ) {
+            owners = true
+        }
+        if let types.CompactRef(..) = c.tys[int.widen(t)] {
             owners = true
         }
         if kind == check.LOCAL || c.constant[i] && kind != check.NARROW {
@@ -676,9 +694,14 @@ fn native_bindings(
                 },
             }
         }
+        if kind == check.CORE_RECORD {
+            owners = true
+        }
         if kind == check.CONSTANT {
             let at: u64 = int.widen(c.target[i])
-            if list.is_empty(c.const_words[at]) {
+            if list.is_empty(c.const_words[at])
+                && !map.contains(c.const_static, c.target[i])
+                && c.settled_words[int.widen(t)] != 0 {
                 let init = m.constants[at].value
                 if init.index == source.syntax.NO_BODY {
                     return false
@@ -686,10 +709,24 @@ fn native_bindings(
                 let Literal(..) = source.syntax.expr(m, init) else {
                     return false
                 }
-                if t != types.STRING && !octets(c, t) && !c.constant[int.widen(init.index)] {
+                if !types.static_buffer(c.tys, t)
+                    && !octets(c, t)
+                    && !c.constant[int.widen(init.index)] {
                     return false
                 }
             }
+            owners = true
+            continue
+        }
+        if kind == check.STREAM_LITERAL {
+            if let Call(args: args, ..) = source.syntax.expr(m, x) {
+                for j in check.low(args) .. check.high(args) {
+                    ir.push(mut pending, m.args[j].value)
+                }
+            }
+            continue
+        }
+        if kind == check.INTRINSIC_VALUE {
             owners = true
             continue
         }
@@ -713,7 +750,7 @@ fn native_bindings(
                     }
                 }
             },
-            Literal(..) if t == types.STRING || octets(c, t) => {
+            Literal(..) if types.static_buffer(c.tys, t) || octets(c, t) => {
                 owners = true
             }
             Format(..) => {
@@ -733,13 +770,33 @@ fn native_bindings(
                 let _ = text_layout(mut ids);
                 ir.push(mut pending, b)
             }
+            StepBound(size: s, body: body, ..) | Bound(size: s, body: body, ..) => {
+                if let StepBound(..) = source.syntax.expr(m, x) {
+                    let Some((_, err)) = types.result_parts(c.tys, t) else {
+                        return false
+                    }
+                    if !native_type(m, c, mut ids, err) {
+                        return false
+                    }
+                    for field in types.payload(m, c.tys, c.field_ty, err, 0) {
+                        if !native_type(m, c, mut ids, field) {
+                            return false
+                        }
+                    }
+                }
+                owners = true
+                ir.push(mut pending, s)
+                ir.push(mut pending, body)
+            }
+            RegionBlock(body: body, ..) => {
+                owners = true
+                ir.push(mut pending, body)
+            }
             Name(..) | Field(..) if kind == check.VARIANT => {}
-            Block(
-                stmts: stmts,
-                tail: tail,
-                label: label,
-                ..,
-            ) if label == source.syntax.NO_TOKEN => {
+            Block(stmts: stmts, tail: tail, label: label, ..) => {
+                if label != source.syntax.NO_TOKEN {
+                    owners = true
+                }
                 if let Some(v) = tail {
                     if x == m.functions[index].body {
                         moved_local(c, mut ids, source.syntax.TAKE, v)
@@ -760,6 +817,22 @@ fn native_bindings(
                             ir.push(mut pending, v)
                         },
                         Let(value: v, ..) => {
+                            let key: u64 = int.widen(c.binds[k])
+                            let annotated = if let Let(ty: Some(written), ..) = m.stmts[k] {
+                                check.mentions_view(m, written)
+                            } else {
+                                false
+                            }
+                            if annotated || key < list.len(c.local_view) && c.local_view[key] {
+                                let branch = match source.syntax.expr(m, v) {
+                                    Moved(operand: y, ..) | Ascribe(value: y, ..) => y,
+                                    _ => v,
+                                }
+                                if let If(..) = source.syntax.expr(m, branch) {
+                                    ir.map_insert(mut ids.given_views, branch.index, true)
+                                    owners = true
+                                }
+                            }
                             let root: u64 = int.widen(native_root(m, c, v))
                             if root >= list.len(c.local_view) || !c.local_view[root] {
                                 native_moved(m, c, mut ids, mut transfers, v)
@@ -777,9 +850,6 @@ fn native_bindings(
                                 if last < a.index {
                                     ir.map_insert(mut reassigned, c.target[at], a.index)
                                 }
-                            }
-                            if let types.OptionViewOf(..) = c.tys[int.widen(ty)] {
-                                return false
                             }
                             if let types.ListOf(_) = c.tys[int.widen(ty)] {
                                 fixed_headers = false
@@ -842,9 +912,6 @@ fn native_bindings(
             },
             Binary(left: a, right: b, ..) => {
                 if !result.is_ok(tag(c.types[int.widen(a.index)])) {
-                    if c.kind[int.widen(a.index)] == check.CALL_VALUE {
-                        return false
-                    }
                     owners = true
                 }
                 ir.push(mut pending, a)
@@ -855,6 +922,15 @@ fn native_bindings(
                 ir.push(mut pending, b)
             },
             If(condition: a, yes: b, no: other, ..) => {
+                if let Some(kept) = lower.build_decides(m, c, a) {
+                    owners = true
+                    if kept {
+                        ir.push(mut pending, b)
+                    } else if let Some(z) = other {
+                        ir.push(mut pending, z)
+                    }
+                    continue
+                }
                 ir.push(mut pending, a)
                 ir.push(mut pending, b)
                 if let Some(v) = other {
@@ -878,7 +954,7 @@ fn native_bindings(
             },
             Return(value: v, ..) | Break(value: v, ..) => {
                 if let Some(arg) = v {
-                    if !map.is_empty(ids.given_views) {
+                    if ir.map_contains(ids.given_views, m.functions[index].body.index) {
                         if let Return(..) = source.syntax.expr(m, x) {
                             if !native_view_path(m, c, mut ids, arg) {
                                 return false
@@ -955,7 +1031,24 @@ fn native_bindings(
                         let Some((q, op)) = check.handle_call_target(m, x.index) else {
                             return false
                         }
-                        if !(check.spelled(m, q, "string") && check.spelled(m, op, "rsplit_once"))
+                        if let types.StaticFnOf(ft) = c.tys[int.widen(t)] && args.len == 1 {
+                            let arg = check.arg(m, args, 0).value
+                            let target = c.target[int.widen(arg.index)]
+                            ir.map_insert(mut ids.descriptor_ids, (target, ft), target)
+                        }
+                        if !lower.tail_constructor(m, x)
+                            && !lower.typed_handle(m, x)
+                            && !lower.typed_provision(m, x)
+                            && !(
+                                check.spelled(m, q, "code")
+                                    && (
+                                        check.spelled(m, op, "describe")
+                                            || check.spelled(m, op, "bind")
+                                    )
+                            )
+                            && !(
+                                check.spelled(m, q, "string") && check.spelled(m, op, "rsplit_once")
+                            )
                             && !(check.spelled(m, q, "crc32c") && check.spelled(m, op, "update"))
                             && !(
                                 check.spelled(m, q, "crc32") && check.spelled(m, op, "update_bytes")
@@ -964,16 +1057,47 @@ fn native_bindings(
                         }
                         owners = true
                     } else if native_heap_member(kind) {
+                        if !tasks
+                            && (
+                                kind == check.CONNECTION_NEW
+                                    || (kind == check.HANDLE_CALL || kind == check.HANDLE_TAKE)
+                                        && lower.typed_connection_op(m, x)
+                            ) {
+                            return false
+                        }
+                        if kind == check.SIMD_CALL {
+                            let name = check.token_text(m, check.token_of(m, f))
+                            if !check.listed(
+                                " wrapping_add wrapping_sub saturating_add saturating_sub eq lt splat cast from_bits to_bits swizzle from wrapping_mul madd_i16 madd_saturating_u8_i8 sad_u8 mulhi_i16 pack_saturating extract bitmask any neg abs sqrt is_nan is_finite sum reduce_min reduce_max widen widen_low widen_high narrow narrow_pair from_int add sub mul div min max ne le gt ge dot mul_add select shuffle to_int ",
+                                name,
+                            ) {
+                                return false
+                            }
+                        }
                         if kind == check.HANDLE_CALL || kind == check.HANDLE_TAKE {
                             let Some((q, op)) = check.handle_call_target(m, x.index) else {
                                 return false
                             }
-                            if !(check.spelled(m, q, "arc") || check.spelled(m, q, "rc"))
-                                || !(
+                            let counted = (check.spelled(m, q, "arc") || check.spelled(m, q, "rc"))
+                                && (
                                     check.spelled(m, op, "new")
                                         || check.spelled(m, op, "share")
                                         || check.spelled(m, op, "try_unwrap")
-                                ) {
+                                )
+                            let task = kind == check.HANDLE_TAKE
+                                && check.spelled(m, q, "task")
+                                && (check.spelled(m, op, "spawn") || check.spelled(m, op, "join"))
+                            let slot = kind == check.HANDLE_CALL
+                                && check.spelled(m, q, "code")
+                                && (
+                                    check.spelled(m, op, "share")
+                                        || check.spelled(m, op, "dispatch")
+                                )
+                            if !counted
+                                && !task
+                                && !slot
+                                && !lower.typed_handle(m, x)
+                                && !lower.typed_provision(m, x) {
                                 return false
                             }
                         }
@@ -1028,11 +1152,10 @@ fn native_bindings(
                         if let Literal(..) = source.syntax.expr(m, msg) {
                             static_text(c, mut ids, msg)
                             ir.push(mut literals, c.bits[int.widen(msg.index)])
-                        } else if tasks {
-                            // RaiseAssert borrows the text. A joined task needs task_fail_text
-                            // to transfer the backing allocation before unwinding its frame.
-                            return false
                         } else {
+                            if tasks {
+                                ir.map_insert(mut ids.moves, x.index, true)
+                            }
                             owners = true
                         }
                     }
@@ -1161,6 +1284,38 @@ fn native_assertion_args(mut w: Writer, assertions: Map[u32, NativeAssertion]) {
     }
 }
 
+// A recursive result inspected by ? cannot be a tail transfer. The
+// cursor loop pass requires every recursive edge to return directly.
+fn consumes_self_result(
+    m: source.syntax.Module,
+    c: check.Checked,
+    index: u64,
+    nodes: check.BodyNodes,
+) -> bool {
+    for site in nodes.exprs {
+        if let Try(value: a, ..)
+            | TryMap(value: a, ..) = source.syntax.expr(m, source.syntax.ExprId(index: site)) {
+            let at: u64 = int.widen(a.index)
+            if c.kind[at] == check.FUNCTION && int.widen(c.target[at]) == index {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pkg fn cursor_tail(m: source.syntax.Module, c: check.Checked, index: u64) -> bool {
+    if !check.tail_candidate(m, c, index) {
+        return false
+    }
+    if index < list.len(c.body_nodes) {
+        if let Some(nodes) = view c.body_nodes[index] {
+            return !consumes_self_result(m, c, index, nodes)
+        }
+    }
+    !consumes_self_result(m, c, index, check.checkpoint_nodes(m, index))
+}
+
 pkg fn native_typed_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1182,6 +1337,7 @@ pkg fn native_typed_body(
     let mut assertions: Map[u32, NativeAssertion] = map.new()
     let mut callbacks: Map[u32, source.syntax.Range] = map.new()
     let mut owners = view_ptr
+        || types.result_parts(c.tys, c.signatures[index].result) != None && cursor_tail(m, c, index)
     if view_ptr && !native_view_path(m, c, mut ids, m.functions[index].body) {
         return None
     }
@@ -1221,8 +1377,9 @@ pkg fn native_typed_body(
     }
     let mut w = take w
     native_assertion_args(mut w, assertions)
-    let switched = native_switches(mut w)
-    let built_body = if !switched {
+    let rows = native_rows(c, ids)
+    let simplify = native_switches(m, c, rows, mut w)
+    let built_body = if !simplify {
         built_typed_body(take w, id, true)
     } else {
         writer_typed_body(take w, id, true)
@@ -1233,7 +1390,7 @@ pkg fn native_typed_body(
     Some(NativeBody(
         fixed_headers: fixed_headers && list.len(ids.member_functions) == 1,
         body: take body,
-        rows: native_rows(c, ids),
+        rows: take rows,
         functions: replace(mut ids.member_functions, ir.empty_list()),
         literals: take literals,
         assertions: take assertions,
@@ -1324,12 +1481,21 @@ fn native_key(w: Writer, k: u64, head: bool) -> Option[NativeKey] {
     Some(NativeKey(selector: x, tag: tag, key: key, yes: yes.target, no: no.target))
 }
 
-fn native_switches(mut w: Writer) -> bool {
+fn native_switches(
+    m: source.syntax.Module,
+    c: check.Checked,
+    rows: List[u32],
+    mut w: Writer,
+) -> bool {
     if list.len(w.blocks) < 3 {
         return false
     }
     let mut covered: Map[u32, bool] = map.new()
+    let mut unreachable = false
     for i in 0u64 .. list.len(w.blocks) {
+        if let Unreachable = w.blocks[i].term {
+            unreachable = true
+        }
         native_loop_limit(mut w, i)
         let Some(first) = native_key(w, i, true) else {
             continue
@@ -1368,10 +1534,22 @@ fn native_switches(mut w: Writer) -> bool {
             }
         }
         if list.len(arms) > 1 {
+            if first.tag != check.NONE && list.is_empty(w.blocks[int.widen(next)].insts) {
+                if let (
+                    PointerVal(row),
+                    Unreachable,
+                ) = (w.values[int.widen(first.tag)], w.blocks[int.widen(next)].term) {
+                    let t = rows[int.widen(row)]
+                    if t != types.NO_TYPE && int.widen(case_count(m, c, t)) == list.len(arms) {
+                        let last = option.unwrap(ir.pop(mut arms))
+                        next = last.edge.target
+                    }
+                }
+            }
             w.blocks[i].term = source.closed_ops.Switch(first.selector, take arms, edge_to(next))
         }
     }
-    !map.is_empty(covered)
+    unreachable || !map.is_empty(covered)
 }
 
 fn native_loop_limit(mut w: Writer, i: u64) {
@@ -1400,6 +1578,7 @@ fn native_loop_limit(mut w: Writer, i: u64) {
     w.blocks[i].insts[1] = take compare
     w.inst_sites[i][1] = w.inst_sites[i][2]
     let _ = ir.pop(mut w.inst_sites[i])
-    ir.push(mut w.blocks[0].insts, source.closed_ops.Const(b, bits))
-    ir.push(mut w.inst_sites[0], site)
+    // A fused tag test may omit its comparison constant. Keep the shared definition before it.
+    list.insert(mut w.blocks[0].insts, 0, source.closed_ops.Const(b, bits))
+    list.insert(mut w.inst_sites[0], 0, site)
 }
