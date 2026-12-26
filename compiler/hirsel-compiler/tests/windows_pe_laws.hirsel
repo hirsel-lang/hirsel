@@ -118,6 +118,12 @@ fn win64_shadow_space_and_16_byte_stack_alignment_invariants() -> Result[(), Str
             }
         }
     }
+    // Frames allocating >= 4096 bytes must emit the Windows x64 4 KiB guard-page probe loop.
+    let big_plan = standalone.win64_plan_frame([], [], 8192, 4, true)?
+    assert(big_plan.sub_rsp >= 4096)
+    let mut big_code: Bytes = []
+    standalone.emit_win64_prologue(mut big_code, big_plan)
+    assert(option.is_some(win_pe_find_bytes(big_code, [0x48u8, 0x85u8, 0x04u8, 0x24u8])))
     Ok(())
 }
 
@@ -474,29 +480,30 @@ fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe
     assert(u32(image, 0x98 + 152) == reloc_rva && u32(image, 0x98 + 156) == 12)
     let iat_rva = u32(image, 0x98 + 208)
     let iat_size = u32(image, 0x98 + 212)
-    assert(iat_size == 88)
+    let imports = standalone.win32_kernel32_imports()
+    let import_count = list.len(imports)
+    assert(import_count == 21)
+    assert(iat_size == (import_count + 1) * 8)
     assert(iat_rva > idata_rva)
 
     // `.rdata` holds the compiled program's static string literals.
     let rdata = list.slice(image, rdata_file, rdata_file + rdata_vsize)
     assert(option.is_some(win_pe_find_bytes(rdata, b"win32-direct-sum=")))
 
-    // `.idata` holds kernel32.dll and all 10 required Win32 API imports.
+    // `.idata` holds kernel32.dll and all 21 required Win32 API imports.
     let idata = list.slice(image, idata_file, idata_file + idata_raw)
     assert(option.is_some(win_pe_find_bytes(idata, b"kernel32.dll\0")))
-    let imports = standalone.win32_kernel32_imports()
-    assert(list.len(imports) == 10)
     for imp in imports {
         assert(option.is_some(win_pe_find_bytes(idata, string.as_bytes(imp))))
     }
 
     // Every RIP-relative `call [rip+disp32]` (ff 15) in `.text` lands on a valid
-    // 8-byte aligned IAT slot, and all 10 kernel32.dll imports are targeted.
+    // 8-byte aligned IAT slot, and all 21 kernel32.dll imports are targeted.
     let text = list.slice(image, text_file, text_file + text_vsize)
     let mut hit_slots: List[bool] = ir.empty_list()
-    ir.fill(mut hit_slots, 10, false)
+    ir.fill(mut hit_slots, import_count, false)
     let iat_start: i64 = int.truncate::[u64, i64](iat_rva)
-    let iat_end: i64 = iat_start + 80i64
+    let iat_end: i64 = iat_start + int.truncate::[u64, i64](import_count * 8)
     for i in 0u64 .. text_vsize - 6 {
         if text[i] == 0xff && text[i + 1] == 0x15 {
             let target = 0x1000i64 + int.truncate::[u64, i64](i + 6) + win_pe_i32_at(text, i + 2)
@@ -506,8 +513,209 @@ fn windows_direct_shell_runtime_imports_all_kernel32_apis_and_emits_5_section_pe
             }
         }
     }
-    for slot in 0u64 .. 10 {
+    for slot in 0u64 .. import_count {
         assert(hit_slots[slot])
+    }
+    Ok(())
+}
+
+@test
+fn windows_direct_fs_env_args_clock_multi_capability_pe() -> Result[(), String] {
+    let src =
+        #|pub fn main(out: Stdout, argv: Args, clk: Clock, d: Dir, e: Env) -> Result[(), Exit] {
+        #|    let t0 = host.mono_ns(clk)
+        #|    let arg_count = args.len(argv)
+        #|    let first_arg = match args.get(argv, 0) {
+        #|        Some(s) => clone(s),
+        #|        None => clone("none"),
+        #|    }
+        #|    let env_val = match env.get(e, "WIN_SMOKE_VAR") {
+        #|        Ok(Some(v)) => clone(v),
+        #|        Ok(None) => clone("missing"),
+        #|        Error(_) => clone("denied"),
+        #|    }
+        #|    let env_count = env.len(e)
+        #|    let _ = env.name(e, 0)
+        #|    let _ = env.narrow(e, "WIN_SMOKE_VAR")
+        #|    let _ = host.mkdir(d, "win_probe_dir")
+        #|    if let Ok(mut f) = host.open(d, "win_probe_dir/probe.txt", Write) {
+        #|        let _ = host.write(mut f, b"win32-fs-payload")
+        #|        let _ = host.write_at(mut f, 0, b"WIN32")
+        #|        let _ = host.close(take f)
+        #|    }
+        #|    let mut file_size = 0u64
+        #|    if let Ok(st) = host.stat(d, "win_probe_dir/probe.txt") {
+        #|        file_size = st.size
+        #|    }
+        #|    let mut buf: Bytes = list.with_capacity(64)
+        #|    if let Ok(mut r) = host.open(d, "win_probe_dir/probe.txt", Read) {
+        #|        let _ = host.stat_file(mut r)
+        #|        let _ = host.read(mut r, mut buf)
+        #|        let mut peek: Bytes = list.with_capacity(16)
+        #|        let _ = host.read_at(mut r, 0, mut peek)
+        #|        let _ = host.close(take r)
+        #|    }
+        #|    let _ = host.remove(d, "win_probe_dir/probe.txt")
+        #|    let _ = host.remove(d, "win_probe_dir")
+        #|    let t1 = host.mono_ns(clk)
+        #|    let elapsed = if t1 >= t0 {
+        #|        t1 - t0
+        #|    } else {
+        #|        0u64
+        #|    }
+        #|    let mut msg = clone("win32-cap-ok:")
+        #|    string.push(mut msg, "argc=\(arg_count),a0=\(first_arg),env=\(env_val),ec=\(env_count),sz=\(file_size),rd=\(list.len(buf)),dt=\(elapsed)\r\n")
+        #|    let _ = stdout.write(out, msg)
+        #|    if t1 >= t0 {
+        #|        Error(Exit(status: 42))
+        #|    } else {
+        #|        Error(Exit(status: 99))
+        #|    }
+        #|}
+        #|
+    let (m, c) = check_windows_program_module(src)?
+    let g_clk = option.unwrap(native.grant("Clock"))
+    let g_dir = option.unwrap(native.grant("Dir=."))
+    let g_env = option.unwrap(native.grant("Env=WIN_SMOKE_VAR,WIN_SMOKE_*"))
+    let grants: List[native.Grant] = [take g_clk, take g_dir, take g_env]
+
+    let shell = standalone.windows_direct_shell()
+    let desc = standalone.windows_direct_shell_descriptor()
+    let pin = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut s1 = native.one_shot()
+    let image = standalone.compile_standalone(mut s1, m, c, clone(grants), shell, pin)
+        ?=> |f| "windows multi-cap compile_standalone failed: \(standalone.fault_text(f))"
+
+    let (m2, c2) = check_windows_program_module(src)?
+    let mut s2 = native.one_shot()
+    let pin2 = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let second = standalone.compile_standalone(mut s2, m2, c2, grants, shell, pin2)
+        ?=> |f| "second windows multi-cap compile_standalone failed: \(standalone.fault_text(f))"
+    assert(image == second)
+    assert(standalone.pe32_plus_header_valid(image))
+    assert(u16(image, 0x86) == 5)
+
+    let table = 0x188u64
+    let rdata_vsize = u32(image, table + 40 + 8)
+    let rdata_file = u32(image, table + 40 + 20)
+    let rdata = list.slice(image, rdata_file, rdata_file + rdata_vsize)
+    assert(option.is_some(win_pe_find_bytes(rdata, b"win32-cap-ok:")))
+    assert(option.is_some(win_pe_find_bytes(rdata, b"WIN_SMOKE_VAR,WIN_SMOKE_*\0")))
+    assert(option.is_some(win_pe_find_bytes(rdata, b".\0")))
+
+    let idata_file = u32(image, table + 120 + 20)
+    let idata_raw = u32(image, table + 120 + 16)
+    let idata = list.slice(image, idata_file, idata_file + idata_raw)
+    for api in [
+        "CreateFileA",
+        "ReadFile",
+        "WriteFile",
+        "CloseHandle",
+        "DeleteFileA",
+        "RemoveDirectoryA",
+        "GetFileAttributesExA",
+        "CreateDirectoryA",
+        "GetEnvironmentVariableA",
+        "GetLastError",
+        "SetFilePointerEx",
+        "GetFileInformationByHandle",
+        "GetCommandLineA",
+        "QueryPerformanceCounter",
+        "QueryPerformanceFrequency",
+    ] {
+        assert(option.is_some(win_pe_find_bytes(idata, string.as_bytes(api))))
+    }
+    Ok(())
+}
+
+@test
+fn windows_direct_read_only_dir_grant_and_invalid_grant_refusals() -> Result[(), String] {
+    let dir_src =
+        #|pub fn main(d: Dir) -> Result[(), Exit] {
+        #|    let _ = host.stat(d, ".")
+        #|    Ok(())
+        #|}
+        #|
+    let shell = standalone.windows_direct_shell()
+    let desc = standalone.windows_direct_shell_descriptor()
+
+    // ReadOnlyDir=. compiles cleanly.
+    let (m_ro, c_ro) = check_windows_program_module(dir_src)?
+    let g_ro = option.unwrap(native.grant("ReadOnlyDir=."))
+    let pin_ro = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut s_ro = native.one_shot()
+    let ro_img = standalone.compile_standalone(mut s_ro, m_ro, c_ro, [take g_ro], shell, pin_ro)
+        ?=> |f| "ReadOnlyDir compile failed: \(standalone.fault_text(f))"
+    assert(standalone.pe32_plus_header_valid(ro_img))
+
+    // Dir without a matching grant is refused honestly.
+    let (m_missing, c_missing) = check_windows_program_module(dir_src)?
+    let pin_missing = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut s_missing = native.one_shot()
+    match standalone.compile_standalone(
+        mut s_missing,
+        m_missing,
+        c_missing,
+        [],
+        shell,
+        pin_missing,
+    ) {
+        Error(standalone.CompileFailed(reason: why)) => {
+            assert(string.contains(why, "Dir") && string.contains(why, "grant"))
+        },
+        _ => fail("expected Windows missing Dir grant refusal"),
+    }
+
+    // Env without a matching grant is refused honestly.
+    let env_src =
+        #|pub fn main(e: Env) -> Result[(), Exit] {
+        #|    let _ = env.len(e)
+        #|    Ok(())
+        #|}
+        #|
+    let (m_env, c_env) = check_windows_program_module(env_src)?
+    let pin_env = standalone.Pin(
+        target: member.X86_64Windows,
+        shell_digest: Some(clone(desc)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut s_env = native.one_shot()
+    match standalone.compile_standalone(mut s_env, m_env, c_env, [], shell, pin_env) {
+        Error(standalone.CompileFailed(reason: why)) => {
+            assert(string.contains(why, "Env") && string.contains(why, "grant"))
+        },
+        _ => fail("expected Windows missing Env grant refusal"),
     }
     Ok(())
 }
@@ -556,16 +764,16 @@ fn windows_direct_standalone_honest_refusals() -> Result[(), String] {
         _ => fail("expected Windows recording refusal"),
     }
 
-    // Unsupported entry capabilities (Dir) are refused honestly.
-    let dir_src =
-        #|pub fn main(d: Dir) -> Result[(), Exit] {
-        #|    let _ = d
+    // Unsupported entry capabilities (Random) are refused honestly.
+    let rand_src =
+        #|pub fn main(r: Random) -> Result[(), Exit] {
+        #|    let _ = r
         #|    Ok(())
         #|}
         #|
-    let (m_dir, c_dir) = check_windows_program_module(dir_src)?
-    let mut s_dir = native.one_shot()
-    let dir_pin = standalone.Pin(
+    let (m_rand, c_rand) = check_windows_program_module(rand_src)?
+    let mut s_rand = native.one_shot()
+    let rand_pin = standalone.Pin(
         target: member.X86_64Windows,
         shell_digest: Some(clone(desc)),
         image_digest: None,
@@ -573,11 +781,11 @@ fn windows_direct_standalone_honest_refusals() -> Result[(), String] {
         entry_origin: None,
         output_limit: standalone.OUTPUT_LIMIT,
     )
-    match standalone.compile_standalone(mut s_dir, m_dir, c_dir, [], shell, dir_pin) {
+    match standalone.compile_standalone(mut s_rand, m_rand, c_rand, [], shell, rand_pin) {
         Error(standalone.CompileFailed(reason: why)) => {
-            assert(string.contains(why, "Dir") && string.contains(why, "x86_64-pc-windows-msvc"))
+            assert(string.contains(why, "Random") && string.contains(why, "x86_64-pc-windows-msvc"))
         },
-        _ => fail("expected Windows Dir capability refusal"),
+        _ => fail("expected Windows Random capability refusal"),
     }
     Ok(())
 }

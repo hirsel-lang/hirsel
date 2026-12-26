@@ -28,6 +28,28 @@ const DIRECT_IAT_QUERY_PERFORMANCE_FREQUENCY: u64 = 8
 
 const DIRECT_IAT_EXIT_PROCESS: u64 = 9
 
+const DIRECT_IAT_CREATE_FILE_A: u64 = 10
+
+const DIRECT_IAT_READ_FILE: u64 = 11
+
+const DIRECT_IAT_CLOSE_HANDLE: u64 = 12
+
+const DIRECT_IAT_DELETE_FILE_A: u64 = 13
+
+const DIRECT_IAT_REMOVE_DIRECTORY_A: u64 = 14
+
+const DIRECT_IAT_GET_FILE_ATTRIBUTES_EX_A: u64 = 15
+
+const DIRECT_IAT_CREATE_DIRECTORY_A: u64 = 16
+
+const DIRECT_IAT_GET_ENVIRONMENT_VARIABLE_A: u64 = 17
+
+const DIRECT_IAT_GET_LAST_ERROR: u64 = 18
+
+const DIRECT_IAT_SET_FILE_POINTER_EX: u64 = 19
+
+const DIRECT_IAT_GET_FILE_INFORMATION_BY_HANDLE: u64 = 20
+
 // `.data` runtime globals block (all accessed RIP-relatively for ASLR safety).
 const DATA_HEAP: u64 = 0
 
@@ -45,7 +67,21 @@ const DATA_CAUSE_HDR: u64 = 48
 
 const DATA_CAUSE_FLAGS: u64 = 56
 
-const DATA_STATICS_START: u64 = 64
+const DATA_DIR_TABLE: u64 = 64
+
+const DATA_FILE_TABLE: u64 = 72
+
+const DATA_STATICS_START: u64 = 80
+
+// Win32 Dir / HostFile handle table parameters and bit tags.
+// `WIN32_READ_ONLY_DIR` matches `lower_host.hirsel`'s `READ_ONLY_DIR = 1 << 32`.
+const WIN32_HANDLE_SLOTS: u64 = 1024
+
+const WIN32_READ_ONLY_DIR: u64 = 4294967296
+
+const WIN32_DIR_TAG: u64 = 0x40000000
+
+const WIN32_EPOCH_DIFF: u64 = 116444736000000000
 
 // Fixed function indices inside a direct Windows PE32+ executable.
 const FN_START: u64 = 0
@@ -90,7 +126,49 @@ const FN_CT_BARRIER: u64 = 19
 
 const FN_HEX_BYTES: u64 = 20
 
-const FN_FIRST_USER: u64 = 21
+const FN_WIN32_ERRNO: u64 = 21
+
+const FN_WIN32_JOIN_PATH: u64 = 22
+
+const FN_WIN32_FILL_STAT: u64 = 23
+
+const FN_DIR_GRANT: u64 = 24
+
+const FN_DIR_OPEN: u64 = 25
+
+const FN_FILE_READ: u64 = 26
+
+const FN_FILE_WRITE: u64 = 27
+
+const FN_FILE_READ_AT: u64 = 28
+
+const FN_FILE_WRITE_AT: u64 = 29
+
+const FN_FILE_CLOSE: u64 = 30
+
+const FN_DIR_STAT: u64 = 31
+
+const FN_FILE_STAT: u64 = 32
+
+const FN_DIR_MKDIR: u64 = 33
+
+const FN_DIR_REMOVE: u64 = 34
+
+const FN_ENV_RULES_VALID: u64 = 35
+
+const FN_ENV_MATCH_RULE_LIST: u64 = 36
+
+const FN_ENV_COVERS: u64 = 37
+
+const FN_ENV_VALUE: u64 = 38
+
+const FN_ENV_LEN: u64 = 39
+
+const FN_ENV_NAME: u64 = 40
+
+const FN_ENV_NARROW: u64 = 41
+
+const FN_FIRST_USER: u64 = 42
 
 pub fn win32_kernel32_imports() -> List[String] {
     [
@@ -104,6 +182,17 @@ pub fn win32_kernel32_imports() -> List[String] {
         "QueryPerformanceCounter",
         "QueryPerformanceFrequency",
         "ExitProcess",
+        "CreateFileA",
+        "ReadFile",
+        "CloseHandle",
+        "DeleteFileA",
+        "RemoveDirectoryA",
+        "GetFileAttributesExA",
+        "CreateDirectoryA",
+        "GetEnvironmentVariableA",
+        "GetLastError",
+        "SetFilePointerEx",
+        "GetFileInformationByHandle",
     ]
 }
 
@@ -140,7 +229,12 @@ type Win64StaticsPlan {
     data_size: u64,
 }
 
-type Win64EntryArgKind: key = EntryArgs | EntryClock | EntryHiddenOut
+type Win64EntryArgKind: key =
+    EntryArgs
+    | EntryClock
+    | EntryDir(u64, u64, bool)
+    | EntryEnv(u64, u64)
+    | EntryHiddenOut
 
 type Win64EntryExitKind: key = ExitInt | ExitUnit | ExitResultExit | ExitResultOther
 
@@ -553,6 +647,14 @@ fn emit_win32_rt_init(statics: Win64StaticsPlan) -> Result[Win64DirectFunction, 
     // 5. GetCommandLineA() -> [DATA_CMDLINE]
     emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_COMMAND_LINE_A)
     emit_direct_store_data(mut code, mut relocs, DATA_CMDLINE, machine.RAX)
+
+    // 5b. Allocate zero-initialized Dir and HostFile handle tables (1024 * 8 bytes each).
+    emit_mov_imm64(mut code, machine.RCX, WIN32_HANDLE_SLOTS * 8)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_direct_store_data(mut code, mut relocs, DATA_DIR_TABLE, machine.RAX)
+    emit_mov_imm64(mut code, machine.RCX, WIN32_HANDLE_SLOTS * 8)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_direct_store_data(mut code, mut relocs, DATA_FILE_TABLE, machine.RAX)
 
     // 6. Populate ASLR-safe static literal headers in `.data` from `.rdata` descriptors.
     emit_direct_lea_data(mut code, mut relocs, machine.R12, DATA_STATICS_START)
@@ -1395,14 +1497,27 @@ fn emit_win32_mono_ns() -> Result[Win64DirectFunction, String] {
     ))
 }
 
+fn emit_push_tok_byte(mut code: Bytes, buf_reg: u8, len_reg: u8, val_reg: u8, cap: i32) {
+    emit_cmp_imm32(mut code, len_reg, cap)
+    let skip = emit_jcc_rel32(mut code, 0x03u8) // jae
+    emit_mov_rr(mut code, machine.RCX, buf_reg)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, len_reg)
+    emit_store_mem(mut code, machine.RCX, 0, val_reg, 1)
+    emit_add_imm32(mut code, len_reg, 1i32)
+    patch_local_rel32(mut code, skip, list.len(code))
+}
+
 fn emit_win32_arg_text() -> Result[Win64DirectFunction, String] {
     // Args: rcx=stack (ignored on Windows), rdx=skip.
-    // Parses [DATA_CMDLINE] (from GetCommandLineA) into List[String], skipping
-    // argv[0] + `skip` arguments.
+    // Parses [DATA_CMDLINE] (from GetCommandLineA) into List[String] per
+    // Win32 / Microsoft C runtime command-line rules (quoted spans, embedded
+    // quotes, 2n/2n+1 backslash-quote escaping, "" inside quotes, empty
+    // quoted arguments, and space/tab separators), skipping argv[0] + `skip`.
+    // Keep stack locals well below 4096 bytes so Windows guard-page probing is never skipped.
     let plan = win64_plan_frame(
         [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
         [],
-        24,
+        1040,
         6,
         true,
     )?
@@ -1412,7 +1527,7 @@ fn emit_win32_arg_text() -> Result[Win64DirectFunction, String] {
 
     let disp_skip_rem: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
     let disp_str_hdr: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 16))
-    let disp_tok_len: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 24))
+    let disp_tok_buf: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1040))
 
     // skip_rem = skip + 1 (always skip argv[0])
     emit_mov_rr(mut code, machine.RAX, machine.RDX)
@@ -1425,12 +1540,15 @@ fn emit_win32_arg_text() -> Result[Win64DirectFunction, String] {
     let fail_outer = emit_jcc_rel32(mut code, 0x05u8)
     emit_mov_rr(mut code, machine.RBX, machine.RAX)
 
+    // r15 = &tok_buf[0]
+    emit_lea_rbp(mut code, machine.R15, disp_tok_buf)
+
     // r12 = cursor into GetCommandLineA()
     emit_direct_load_data(mut code, mut relocs, machine.R12, DATA_CMDLINE)
     emit_test_rr(mut code, machine.R12, machine.R12)
     let done_null_cmd = emit_jcc_rel32(mut code, 0x04u8)
 
-    // Outer token loop: skip spaces/tabs
+    // Outer loop: skip spaces/tabs between arguments
     let skip_ws = list.len(code)
     emit_load_mem(mut code, machine.RAX, machine.R12, 0, 1, false)
     emit_test_rr(mut code, machine.RAX, machine.RAX)
@@ -1438,62 +1556,130 @@ fn emit_win32_arg_text() -> Result[Win64DirectFunction, String] {
     emit_cmp_imm32(mut code, machine.RAX, 0x20i32) // ' '
     let is_sp = emit_jcc_rel32(mut code, 0x04u8)
     emit_cmp_imm32(mut code, machine.RAX, 0x09i32) // '\t'
-    let not_ws = emit_jcc_rel32(mut code, 0x05u8)
+    let start_tok = emit_jcc_rel32(mut code, 0x05u8)
     patch_local_rel32(mut code, is_sp, list.len(code))
     emit_add_imm32(mut code, machine.R12, 1i32)
     let ws_back = emit_jmp_rel32(mut code)
     patch_local_rel32(mut code, ws_back, skip_ws)
 
-    // Token start: check if double-quoted
-    patch_local_rel32(mut code, not_ws, list.len(code))
-    emit_cmp_imm32(mut code, machine.RAX, 0x22i32) // '"'
-    let unquoted = emit_jcc_rel32(mut code, 0x05u8)
+    // Decode one argument into tok_buf[0..r14) with r13 = in_quote (0 or 1).
+    patch_local_rel32(mut code, start_tok, list.len(code))
+    emit_mov_imm64(mut code, machine.R13, 0) // in_quote = 0
+    emit_mov_imm64(mut code, machine.R14, 0) // tok_len = 0
 
-    // Quoted token: skip opening quote, scan until closing quote or NUL
-    emit_add_imm32(mut code, machine.R12, 1i32)
-    emit_mov_rr(mut code, machine.R13, machine.R12) // r13 = tok_start
-    let q_loop = list.len(code)
+    let tok_loop = list.len(code)
     emit_load_mem(mut code, machine.RAX, machine.R12, 0, 1, false)
     emit_test_rr(mut code, machine.RAX, machine.RAX)
-    let q_end_nul = emit_jcc_rel32(mut code, 0x04u8)
-    emit_cmp_imm32(mut code, machine.RAX, 0x22i32)
-    let q_end_quote = emit_jcc_rel32(mut code, 0x04u8)
-    emit_add_imm32(mut code, machine.R12, 1i32)
-    let q_back = emit_jmp_rel32(mut code)
-    patch_local_rel32(mut code, q_back, q_loop)
+    let tok_end_nul = emit_jcc_rel32(mut code, 0x04u8)
 
-    patch_local_rel32(mut code, q_end_quote, list.len(code))
-    emit_mov_rr(mut code, machine.R14, machine.R12) // r14 = tok_end
-    emit_add_imm32(mut code, machine.R12, 1i32) // advance past closing '"'
-    let have_tok_q = emit_jmp_rel32(mut code)
-
-    patch_local_rel32(mut code, q_end_nul, list.len(code))
-    emit_mov_rr(mut code, machine.R14, machine.R12)
-    let have_tok_qn = emit_jmp_rel32(mut code)
-
-    // Unquoted token: scan until space, tab, or NUL
-    patch_local_rel32(mut code, unquoted, list.len(code))
-    emit_mov_rr(mut code, machine.R13, machine.R12)
-    let u_loop = list.len(code)
-    emit_load_mem(mut code, machine.RAX, machine.R12, 0, 1, false)
-    emit_test_rr(mut code, machine.RAX, machine.RAX)
-    let u_end1 = emit_jcc_rel32(mut code, 0x04u8)
+    // If unquoted, space or tab ends the token
+    emit_test_rr(mut code, machine.R13, machine.R13)
+    let in_q_skip_ws = emit_jcc_rel32(mut code, 0x05u8)
     emit_cmp_imm32(mut code, machine.RAX, 0x20i32)
-    let u_end2 = emit_jcc_rel32(mut code, 0x04u8)
+    let tok_end_sp = emit_jcc_rel32(mut code, 0x04u8)
     emit_cmp_imm32(mut code, machine.RAX, 0x09i32)
-    let u_end3 = emit_jcc_rel32(mut code, 0x04u8)
+    let tok_end_tab = emit_jcc_rel32(mut code, 0x04u8)
+    patch_local_rel32(mut code, in_q_skip_ws, list.len(code))
+
+    // Check for backslash sequence (`\`)
+    emit_cmp_imm32(mut code, machine.RAX, 0x5ci32)
+    let not_bs = emit_jcc_rel32(mut code, 0x05u8)
+
+    // Count consecutive backslashes in rdi
+    emit_mov_imm64(mut code, machine.RDI, 0)
+    let bs_count_loop = list.len(code)
+    emit_load_mem(mut code, machine.RAX, machine.R12, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x5ci32)
+    let bs_count_done = emit_jcc_rel32(mut code, 0x05u8)
     emit_add_imm32(mut code, machine.R12, 1i32)
-    let u_back = emit_jmp_rel32(mut code)
-    patch_local_rel32(mut code, u_back, u_loop)
+    emit_add_imm32(mut code, machine.RDI, 1i32)
+    let bs_count_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, bs_count_back, bs_count_loop)
 
-    patch_local_rel32(mut code, u_end1, list.len(code))
-    patch_local_rel32(mut code, u_end2, list.len(code))
-    patch_local_rel32(mut code, u_end3, list.len(code))
-    emit_mov_rr(mut code, machine.R14, machine.R12)
+    patch_local_rel32(mut code, bs_count_done, list.len(code))
+    // Peek byte following backslashes (in rax)
+    emit_cmp_imm32(mut code, machine.RAX, 0x22i32) // '"'
+    let bs_not_before_quote = emit_jcc_rel32(mut code, 0x05u8)
 
-    // Token [r13 .. r14) ready; check skip_rem
-    patch_local_rel32(mut code, have_tok_q, list.len(code))
-    patch_local_rel32(mut code, have_tok_qn, list.len(code))
+    // Backslashes followed by '"': emit (rdi / 2) literal '\'
+    emit_mov_rr(mut code, machine.RSI, machine.RDI)
+    emit_shr_imm8(mut code, machine.RSI, 1)
+    let bs_half_loop = list.len(code)
+    emit_test_rr(mut code, machine.RSI, machine.RSI)
+    let bs_half_done = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x5c)
+    emit_push_tok_byte(mut code, machine.R15, machine.R14, machine.RAX, 1024i32)
+    emit_sub_imm32(mut code, machine.RSI, 1i32)
+    let bs_half_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, bs_half_back, bs_half_loop)
+
+    patch_local_rel32(mut code, bs_half_done, list.len(code))
+    // If rdi is odd, the '"' is a literal quote; if even, handle quote delimiter
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RDI) // rax = rdi & 1
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bs_even_quote = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x22)
+    emit_push_tok_byte(mut code, machine.R15, machine.R14, machine.RAX, 1024i32)
+    emit_add_imm32(mut code, machine.R12, 1i32) // consume '"'
+    let bs_odd_next = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, bs_odd_next, tok_loop)
+
+    // Backslashes NOT followed by '"': emit all rdi literal '\'
+    patch_local_rel32(mut code, bs_not_before_quote, list.len(code))
+    emit_mov_rr(mut code, machine.RSI, machine.RDI)
+    let bs_all_loop = list.len(code)
+    emit_test_rr(mut code, machine.RSI, machine.RSI)
+    let bs_all_done = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x5c)
+    emit_push_tok_byte(mut code, machine.R15, machine.R14, machine.RAX, 1024i32)
+    emit_sub_imm32(mut code, machine.RSI, 1i32)
+    let bs_all_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, bs_all_back, bs_all_loop)
+    patch_local_rel32(mut code, bs_all_done, list.len(code))
+    let bs_all_next = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, bs_all_next, tok_loop)
+
+    // Not a backslash: check for '"'
+    patch_local_rel32(mut code, not_bs, list.len(code))
+    emit_cmp_imm32(mut code, machine.RAX, 0x22i32)
+    let not_quote = emit_jcc_rel32(mut code, 0x05u8)
+
+    // Handle quote delimiter (also reached from even-backslash-before-quote)
+    patch_local_rel32(mut code, bs_even_quote, list.len(code))
+    emit_add_imm32(mut code, machine.R12, 1i32) // consume '"'
+    emit_test_rr(mut code, machine.R13, machine.R13)
+    let quote_enter = emit_jcc_rel32(mut code, 0x04u8)
+    // Currently inside quotes: doubled `""` emits literal '"' and stays in quotes
+    emit_load_mem(mut code, machine.RAX, machine.R12, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x22i32)
+    let quote_exit = emit_jcc_rel32(mut code, 0x05u8)
+    emit_push_tok_byte(mut code, machine.R15, machine.R14, machine.RAX, 1024i32)
+    emit_add_imm32(mut code, machine.R12, 1i32) // consume second '"'
+    let quote_dbl_next = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, quote_dbl_next, tok_loop)
+
+    patch_local_rel32(mut code, quote_exit, list.len(code))
+    emit_mov_imm64(mut code, machine.R13, 0)
+    let quote_exit_next = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, quote_exit_next, tok_loop)
+
+    patch_local_rel32(mut code, quote_enter, list.len(code))
+    emit_mov_imm64(mut code, machine.R13, 1)
+    let quote_enter_next = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, quote_enter_next, tok_loop)
+
+    // Ordinary byte: append to tok_buf and advance cursor
+    patch_local_rel32(mut code, not_quote, list.len(code))
+    emit_push_tok_byte(mut code, machine.R15, machine.R14, machine.RAX, 1024i32)
+    emit_add_imm32(mut code, machine.R12, 1i32)
+    let ord_next = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, ord_next, tok_loop)
+
+    // Token finished in tok_buf[0..r14); check skip_rem
+    patch_local_rel32(mut code, tok_end_nul, list.len(code))
+    patch_local_rel32(mut code, tok_end_sp, list.len(code))
+    patch_local_rel32(mut code, tok_end_tab, list.len(code))
     emit_load_rbp(mut code, machine.RAX, disp_skip_rem)
     emit_test_rr(mut code, machine.RAX, machine.RAX)
     let keep_tok = emit_jcc_rel32(mut code, 0x04u8)
@@ -1502,19 +1688,14 @@ fn emit_win32_arg_text() -> Result[Win64DirectFunction, String] {
     let skipped_next = emit_jmp_rel32(mut code)
     patch_local_rel32(mut code, skipped_next, skip_ws)
 
-    // Keep token: build String header and push onto outer List[String]
+    // Keep token: allocate String header, copy tok_buf[0..r14), push onto outer list
     patch_local_rel32(mut code, keep_tok, list.len(code))
-    emit_mov_rr(mut code, machine.RAX, machine.R14)
-    emit_alu_rr(mut code, 0x29u8, machine.RAX, machine.R13)
-    emit_store_rbp(mut code, disp_tok_len, machine.RAX)
-
     emit_direct_call_fn(mut code, mut relocs, FN_LIST_NEW)
     emit_test_rr(mut code, machine.RDX, machine.RDX)
     let fail_str = emit_jcc_rel32(mut code, 0x05u8)
     emit_store_rbp(mut code, disp_str_hdr, machine.RAX)
 
-    emit_load_rbp(mut code, machine.R8, disp_tok_len)
-    emit_test_rr(mut code, machine.R8, machine.R8)
+    emit_test_rr(mut code, machine.R14, machine.R14)
     let empty_tok = emit_jcc_rel32(mut code, 0x04u8)
 
     // list_reserve(str_hdr, 1, tok_len, 1, 16, 1)
@@ -1524,15 +1705,16 @@ fn emit_win32_arg_text() -> Result[Win64DirectFunction, String] {
     emit_store_rsp(mut code, WIN64_SHADOW_SPACE + 8, machine.RAX)
     emit_load_rbp(mut code, machine.RCX, disp_str_hdr)
     emit_mov_imm64(mut code, machine.RDX, 1)
+    emit_mov_rr(mut code, machine.R8, machine.R14)
     emit_mov_imm64(mut code, machine.R9, 1)
     emit_direct_call_fn(mut code, mut relocs, FN_LIST_RESERVE)
     emit_test_rr(mut code, machine.RDX, machine.RDX)
     let fail_str_res = emit_jcc_rel32(mut code, 0x05u8)
 
-    // move_bytes(dst, r13, tok_len)
+    // move_bytes(dst, tok_buf, tok_len)
     emit_mov_rr(mut code, machine.RCX, machine.RAX)
-    emit_mov_rr(mut code, machine.RDX, machine.R13)
-    emit_load_rbp(mut code, machine.R8, disp_tok_len)
+    emit_mov_rr(mut code, machine.RDX, machine.R15)
+    emit_mov_rr(mut code, machine.R8, machine.R14)
     emit_direct_call_fn(mut code, mut relocs, FN_MOVE_BYTES)
 
     patch_local_rel32(mut code, empty_tok, list.len(code))
@@ -1645,6 +1827,2463 @@ fn emit_win32_hex_bytes() -> Result[Win64DirectFunction, String] {
 }
 
 // ============================================================================
+// Win32 Filesystem Runtime Routines (kernel32.dll)
+// ============================================================================
+
+fn emit_win32_errno() -> Result[Win64DirectFunction, String] {
+    // Maps Win32 GetLastError() to negative Linux errno values matching `lower_host.hirsel`.
+    let plan = win64_plan_frame([], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_LAST_ERROR)
+    // EAX holds DWORD Win32 error code (zero-extended in RAX).
+
+    // 2 (FILE_NOT_FOUND), 3 (PATH_NOT_FOUND) -> -2 (ENOENT / NotFound)
+    emit_cmp_imm32(mut code, machine.RAX, 2i32)
+    let is_nf1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 3i32)
+    let is_nf2 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 5 (ACCESS_DENIED), 19 (WRITE_PROTECT), 32 (SHARING_VIOLATION),
+    // 123 (INVALID_NAME), 267 (DIRECTORY) -> -13 (EACCES / Denied)
+    emit_cmp_imm32(mut code, machine.RAX, 5i32)
+    let is_den1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 19i32)
+    let is_den2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 32i32)
+    let is_den3 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 123i32)
+    let is_den4 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 267i32)
+    let is_den5 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 6 (INVALID_HANDLE) -> -9 (EBADF / Closed)
+    emit_cmp_imm32(mut code, machine.RAX, 6i32)
+    let is_ebadf = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 109 (BROKEN_PIPE), 232 (NO_DATA) -> -32 (EPIPE / Closed)
+    emit_cmp_imm32(mut code, machine.RAX, 109i32)
+    let is_pipe1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 232i32)
+    let is_pipe2 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 80 (FILE_EXISTS), 183 (ALREADY_EXISTS) -> -17 (EEXIST / Exists)
+    emit_cmp_imm32(mut code, machine.RAX, 80i32)
+    let is_ex1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 183i32)
+    let is_ex2 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 39 (HANDLE_DISK_FULL), 112 (DISK_FULL) -> -28 (ENOSPC / NoSpace)
+    emit_cmp_imm32(mut code, machine.RAX, 39i32)
+    let is_spc1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 112i32)
+    let is_spc2 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 0 -> -5 (EIO)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let is_zero = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Default: -err
+    emit_mov_rr(mut code, machine.RCX, machine.RAX)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_alu_rr(mut code, 0x29u8, machine.RAX, machine.RCX)
+    let done_other = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_nf1, list.len(code))
+    patch_local_rel32(mut code, is_nf2, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffffeu64) // -2
+    let done_nf = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_den1, list.len(code))
+    patch_local_rel32(mut code, is_den2, list.len(code))
+    patch_local_rel32(mut code, is_den3, list.len(code))
+    patch_local_rel32(mut code, is_den4, list.len(code))
+    patch_local_rel32(mut code, is_den5, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13
+    let done_den = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_ebadf, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff7u64) // -9
+    let done_ebadf = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_pipe1, list.len(code))
+    patch_local_rel32(mut code, is_pipe2, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xffffffffffffffe0u64) // -32
+    let done_pipe = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_ex1, list.len(code))
+    patch_local_rel32(mut code, is_ex2, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xffffffffffffffefu64) // -17
+    let done_ex = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_spc1, list.len(code))
+    patch_local_rel32(mut code, is_spc2, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xffffffffffffffe4u64) // -28
+    let done_spc = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_zero, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffffbu64) // -5
+
+    patch_local_rel32(mut code, done_other, list.len(code))
+    patch_local_rel32(mut code, done_nf, list.len(code))
+    patch_local_rel32(mut code, done_den, list.len(code))
+    patch_local_rel32(mut code, done_ebadf, list.len(code))
+    patch_local_rel32(mut code, done_pipe, list.len(code))
+    patch_local_rel32(mut code, done_ex, list.len(code))
+    patch_local_rel32(mut code, done_spc, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(name: "win32_errno", frame: plan, code: take code, relocs: take relocs))
+}
+
+fn emit_win32_join_path() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=dir_handle, rdx=rel_hdr, r8=out_buf (1024 bytes), r9=allow_dot (0/1).
+    // Validates relative path (rejecting empty, NUL, ':', leading '/' or '\',
+    // empty segments, '.', and '..' traversal) and joins base + '\' + rel + '\0'.
+    // Returns RAX = 0 on ok or negative errno (-9/-2/-13/-36), RDX = 0.
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        0,
+        0,
+        false,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    // 1. Validate dir_handle and look up base_ptr in DATA_DIR_TABLE -> r12
+    emit_mov_imm64(mut code, machine.RAX, WIN32_DIR_TAG)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_dir1 = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_mov_imm64(mut code, machine.RAX, 0x3ff)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX) // slot
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_dir2 = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_direct_load_data(mut code, mut relocs, machine.R10, DATA_DIR_TABLE)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let bad_dir3 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_shl_imm8(mut code, machine.RAX, 3)
+    emit_alu_rr(mut code, 0x01u8, machine.R10, machine.RAX)
+    emit_load_mem64(mut code, machine.R12, machine.R10, 0) // r12 = base_ptr
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let bad_dir4 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 2. Load rel_ptr (r13), rel_len (r14), out_buf (r15), allow_dot (rdi)
+    emit_load_mem64(mut code, machine.R13, machine.RDX, 0)
+    emit_load_mem64(mut code, machine.R14, machine.RDX, 8)
+    emit_mov_rr(mut code, machine.R15, machine.R8)
+    emit_mov_rr(mut code, machine.RDI, machine.R9)
+
+    emit_test_rr(mut code, machine.R14, machine.R14)
+    let empty_rel = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R14, 900i32)
+    let too_long1 = emit_jcc_rel32(mut code, 0x07u8) // ja
+    emit_test_rr(mut code, machine.R13, machine.R13)
+    let bad_rel_null = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 3. Special case exact "." when allow_dot != 0
+    emit_cmp_imm32(mut code, machine.R14, 1i32)
+    let not_exact_dot = emit_jcc_rel32(mut code, 0x05u8)
+    emit_load_mem(mut code, machine.RAX, machine.R13, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x2ei32) // '.'
+    let not_exact_dot2 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_test_rr(mut code, machine.RDI, machine.RDI)
+    let deny_dot = emit_jcc_rel32(mut code, 0x04u8)
+    // Copy base_ptr directly to out_buf + NUL
+    emit_mov_imm64(mut code, machine.RSI, 0)
+    let dot_copy = list.len(code)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let dot_copy_done = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RSI, 1000i32)
+    let too_long_dot = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+    emit_add_imm32(mut code, machine.RSI, 1i32)
+    let dot_copy_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, dot_copy_back, dot_copy)
+    patch_local_rel32(mut code, dot_copy_done, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+    let ok_dot = emit_jmp_rel32(mut code)
+
+    // 4. Reject leading '/' or '\'
+    patch_local_rel32(mut code, not_exact_dot, list.len(code))
+    patch_local_rel32(mut code, not_exact_dot2, list.len(code))
+    emit_load_mem(mut code, machine.RAX, machine.R13, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x2fi32) // '/'
+    let deny_lead1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 0x5ci32) // '\'
+    let deny_lead2 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 5. Scan rel_ptr[0..r14): reject NUL, ':', empty segments, '.', and '..'
+    emit_mov_imm64(mut code, machine.RSI, 0) // i = 0
+    emit_mov_imm64(mut code, machine.RBX, 0) // seg_start = 0
+    let scan_loop = list.len(code)
+    emit_cmp_rr(mut code, machine.RSI, machine.R14)
+    let scan_done = emit_jcc_rel32(mut code, 0x03u8) // jae
+    emit_mov_rr(mut code, machine.RCX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let deny_nul = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 0x3ai32) // ':'
+    let deny_colon = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_cmp_imm32(mut code, machine.RAX, 0x2fi32) // '/'
+    let is_sep1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 0x5ci32) // '\'
+    let not_sep = emit_jcc_rel32(mut code, 0x05u8)
+
+    patch_local_rel32(mut code, is_sep1, list.len(code))
+    // Check segment [rbx..rsi)
+    emit_mov_rr(mut code, machine.R8, machine.RSI)
+    emit_alu_rr(mut code, 0x29u8, machine.R8, machine.RBX) // seg_len
+    emit_test_rr(mut code, machine.R8, machine.R8)
+    let deny_empty_seg = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_rr(mut code, machine.R9, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.R9, machine.RBX)
+    emit_load_mem(mut code, machine.RAX, machine.R9, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x2ei32)
+    let seg_ok = emit_jcc_rel32(mut code, 0x05u8)
+    emit_cmp_imm32(mut code, machine.R8, 1i32)
+    let deny_dot_seg = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R8, 2i32)
+    let seg_ok2 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_load_mem(mut code, machine.RAX, machine.R9, 1, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x2ei32)
+    let deny_dotdot_seg = emit_jcc_rel32(mut code, 0x04u8)
+
+    patch_local_rel32(mut code, seg_ok, list.len(code))
+    patch_local_rel32(mut code, seg_ok2, list.len(code))
+    emit_mov_rr(mut code, machine.RBX, machine.RSI)
+    emit_add_imm32(mut code, machine.RBX, 1i32) // seg_start = i + 1
+
+    patch_local_rel32(mut code, not_sep, list.len(code))
+    emit_add_imm32(mut code, machine.RSI, 1i32)
+    let scan_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, scan_back, scan_loop)
+
+    // Check trailing segment [rbx..r14)
+    patch_local_rel32(mut code, scan_done, list.len(code))
+    emit_mov_rr(mut code, machine.R8, machine.R14)
+    emit_alu_rr(mut code, 0x29u8, machine.R8, machine.RBX)
+    emit_test_rr(mut code, machine.R8, machine.R8)
+    let deny_trail_empty = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_rr(mut code, machine.R9, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.R9, machine.RBX)
+    emit_load_mem(mut code, machine.RAX, machine.R9, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x2ei32)
+    let trail_ok1 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_cmp_imm32(mut code, machine.R8, 1i32)
+    let deny_trail_dot = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R8, 2i32)
+    let trail_ok2 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_load_mem(mut code, machine.RAX, machine.R9, 1, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x2ei32)
+    let deny_trail_dotdot = emit_jcc_rel32(mut code, 0x04u8)
+
+    patch_local_rel32(mut code, trail_ok1, list.len(code))
+    patch_local_rel32(mut code, trail_ok2, list.len(code))
+
+    // 6. Copy base_ptr into out_buf (rsi = out_idx)
+    emit_mov_imm64(mut code, machine.RSI, 0)
+    let base_copy = list.len(code)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let base_done = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RSI, 950i32)
+    let too_long_base = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+    emit_add_imm32(mut code, machine.RSI, 1i32)
+    let base_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, base_back, base_copy)
+
+    patch_local_rel32(mut code, base_done, list.len(code))
+    // Append '\' separator unless base already ends with '\'
+    emit_test_rr(mut code, machine.RSI, machine.RSI)
+    let skip_sep = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, -1i64, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x5ci32)
+    let already_sep = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x5c)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+    emit_add_imm32(mut code, machine.RSI, 1i32)
+    patch_local_rel32(mut code, skip_sep, list.len(code))
+    patch_local_rel32(mut code, already_sep, list.len(code))
+
+    // Check total length fits in 1020 bytes
+    emit_mov_rr(mut code, machine.RAX, machine.RSI)
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.R14)
+    emit_cmp_imm32(mut code, machine.RAX, 1020i32)
+    let too_long_total = emit_jcc_rel32(mut code, 0x03u8)
+
+    // 7. Copy rel_ptr[0..r14) mapping '/' -> '\'
+    emit_mov_imm64(mut code, machine.RBX, 0)
+    let rel_copy = list.len(code)
+    emit_cmp_rr(mut code, machine.RBX, machine.R14)
+    let rel_done = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RBX)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x2fi32)
+    let not_slash = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x5c)
+    patch_local_rel32(mut code, not_slash, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+    emit_add_imm32(mut code, machine.RSI, 1i32)
+    emit_add_imm32(mut code, machine.RBX, 1i32)
+    let rel_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, rel_back, rel_copy)
+
+    patch_local_rel32(mut code, rel_done, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+    let ok_join = emit_jmp_rel32(mut code)
+
+    // Error returns
+    patch_local_rel32(mut code, bad_dir1, list.len(code))
+    patch_local_rel32(mut code, bad_dir2, list.len(code))
+    patch_local_rel32(mut code, bad_dir3, list.len(code))
+    patch_local_rel32(mut code, bad_dir4, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff7u64) // -9 EBADF
+    let err_ebadf = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, empty_rel, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffffeu64) // -2 ENOENT
+    let err_enoent = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, too_long1, list.len(code))
+    patch_local_rel32(mut code, too_long_dot, list.len(code))
+    patch_local_rel32(mut code, too_long_base, list.len(code))
+    patch_local_rel32(mut code, too_long_total, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xffffffffffffffdcu64) // -36 ENAMETOOLONG
+    let err_toolong = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad_rel_null, list.len(code))
+    patch_local_rel32(mut code, deny_dot, list.len(code))
+    patch_local_rel32(mut code, deny_lead1, list.len(code))
+    patch_local_rel32(mut code, deny_lead2, list.len(code))
+    patch_local_rel32(mut code, deny_nul, list.len(code))
+    patch_local_rel32(mut code, deny_colon, list.len(code))
+    patch_local_rel32(mut code, deny_empty_seg, list.len(code))
+    patch_local_rel32(mut code, deny_dot_seg, list.len(code))
+    patch_local_rel32(mut code, deny_dotdot_seg, list.len(code))
+    patch_local_rel32(mut code, deny_trail_empty, list.len(code))
+    patch_local_rel32(mut code, deny_trail_dot, list.len(code))
+    patch_local_rel32(mut code, deny_trail_dotdot, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13 EACCES
+    let err_deny = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, ok_dot, list.len(code))
+    patch_local_rel32(mut code, ok_join, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+
+    patch_local_rel32(mut code, err_ebadf, list.len(code))
+    patch_local_rel32(mut code, err_enoent, list.len(code))
+    patch_local_rel32(mut code, err_toolong, list.len(code))
+    patch_local_rel32(mut code, err_deny, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_join_path",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_fill_stat() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=stat_out (18 words), rdx=dwFileAttributes, r8=size_u64, r9=ft_write_u64.
+    // Populates mode (+24), size (+48), mtime_sec (+88), mtime_nsec (+96).
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    // Zero all 18 words
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    for w in 0u64 .. 18 {
+        emit_store_mem64(mut code, machine.RCX, int.truncate::[u64, i64](w * 8), machine.RAX)
+    }
+
+    // Mode: 0xa000 (reparse point / symlink), 0x4000 (dir), 0x8000 (regular file)
+    emit_mov_imm64(mut code, machine.RAX, 0x400)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RDX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let not_link = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RAX, 0xa000)
+    let mode_done1 = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, not_link, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0x10)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RDX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let not_dir = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x4000)
+    let mode_done2 = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, not_dir, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0x8000)
+
+    patch_local_rel32(mut code, mode_done1, list.len(code))
+    patch_local_rel32(mut code, mode_done2, list.len(code))
+    emit_store_mem64(mut code, machine.RCX, 24, machine.RAX)
+    emit_store_mem64(mut code, machine.RCX, 48, machine.R8)
+
+    // Convert FILETIME (100ns ticks since 1601-01-01) to Unix mtime_sec (+88) and mtime_nsec (+96)
+    emit_mov_imm64(mut code, machine.R10, WIN32_EPOCH_DIFF)
+    emit_cmp_rr(mut code, machine.R9, machine.R10)
+    let before_epoch = emit_jcc_rel32(mut code, 0x02u8) // jb
+    emit_mov_rr(mut code, machine.RAX, machine.R9)
+    emit_alu_rr(mut code, 0x29u8, machine.RAX, machine.R10) // diff in 100ns units
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_mov_imm64(mut code, machine.R10, 10000000)
+    emit_div_u64_rax(mut code, machine.R10) // rax = sec, rdx = rem_100ns
+    emit_store_mem64(mut code, machine.RCX, 88, machine.RAX)
+    emit_mov_imm64(mut code, machine.R10, 100)
+    emit_imul_rr(mut code, machine.RDX, machine.R10)
+    emit_store_mem64(mut code, machine.RCX, 96, machine.RDX)
+
+    patch_local_rel32(mut code, before_epoch, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_fill_stat",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+fn emit_win32_dir_grant() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=path_hdr ({ptr, len, cap}), rdx=rights (WIN32_READ_ONLY_DIR or 0).
+    // Validates the granted directory exists on Windows, copies its path into
+    // DATA_DIR_TABLE, and returns WIN32_DIR_TAG | slot | (rights & WIN32_READ_ONLY_DIR).
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        48,
+        4,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_attr: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 48))
+
+    emit_load_mem64(mut code, machine.R12, machine.RCX, 0) // src_ptr
+    emit_load_mem64(mut code, machine.R13, machine.RCX, 8) // src_len
+    emit_mov_imm64(mut code, machine.RAX, WIN32_READ_ONLY_DIR)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RDX)
+    emit_mov_rr(mut code, machine.R14, machine.RAX) // ro_flag
+
+    emit_test_rr(mut code, machine.R13, machine.R13)
+    let bad_len1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R13, 900i32)
+    let bad_len2 = emit_jcc_rel32(mut code, 0x07u8)
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let bad_ptr = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Reject embedded NUL bytes
+    emit_mov_imm64(mut code, machine.RBX, 0)
+    let nul_loop = list.len(code)
+    emit_cmp_rr(mut code, machine.RBX, machine.R13)
+    let nul_ok = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RBX)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let has_nul = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.RBX, 1i32)
+    let nul_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, nul_back, nul_loop)
+
+    // Allocate heap buffer (src_len + 1) -> r15
+    patch_local_rel32(mut code, nul_ok, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R13)
+    emit_add_imm32(mut code, machine.RCX, 1i32)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let oom = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_rr(mut code, machine.R15, machine.RAX)
+
+    // Copy src_ptr[0..r13) mapping '/' -> '\'
+    emit_mov_imm64(mut code, machine.RBX, 0)
+    let cp_loop = list.len(code)
+    emit_cmp_rr(mut code, machine.RBX, machine.R13)
+    let cp_done = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RBX)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 0x2fi32)
+    let not_sl = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x5c)
+    patch_local_rel32(mut code, not_sl, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RBX)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+    emit_add_imm32(mut code, machine.RBX, 1i32)
+    let cp_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, cp_back, cp_loop)
+    patch_local_rel32(mut code, cp_done, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.R13)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+
+    // Check GetFileAttributesExA(r15, 0, &attr)
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_lea_rbp(mut code, machine.R8, disp_attr)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_FILE_ATTRIBUTES_EX_A)
+    emit_test_r32(mut code, machine.RAX)
+    let stat_fail = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Verify FILE_ATTRIBUTE_DIRECTORY (0x10)
+    emit_load_mem(mut code, machine.RAX, machine.RBP, disp_attr, 4, false)
+    emit_mov_imm64(mut code, machine.RCX, 0x10)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let not_a_dir = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Find free slot 1..1023 in DATA_DIR_TABLE
+    emit_direct_load_data(mut code, mut relocs, machine.R12, DATA_DIR_TABLE)
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let no_table = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RBX, 1)
+    let slot_loop = list.len(code)
+    emit_cmp_imm32(mut code, machine.RBX, int.truncate::[u64, i32](WIN32_HANDLE_SLOTS))
+    let table_full = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.RBX)
+    emit_shl_imm8(mut code, machine.RCX, 3)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.R12)
+    emit_load_mem64(mut code, machine.RAX, machine.RCX, 0)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let found_slot = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.RBX, 1i32)
+    let slot_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, slot_back, slot_loop)
+
+    patch_local_rel32(mut code, found_slot, list.len(code))
+    emit_store_mem64(mut code, machine.RCX, 0, machine.R15)
+    emit_mov_imm64(mut code, machine.RAX, WIN32_DIR_TAG)
+    emit_alu_rr(mut code, 0x09u8, machine.RAX, machine.RBX)
+    emit_alu_rr(mut code, 0x09u8, machine.RAX, machine.R14)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let ok_done = emit_jmp_rel32(mut code)
+
+    // Error paths
+    patch_local_rel32(mut code, stat_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    emit_mov_rr(mut code, machine.RBX, machine.RAX)
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
+    emit_mov_rr(mut code, machine.RAX, machine.RBX)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let err_stat = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, not_a_dir, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
+    emit_mov_imm64(mut code, machine.RAX, 0xffffffffffffffecu64) // -20 ENOTDIR
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let err_notdir = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_table, list.len(code))
+    patch_local_rel32(mut code, table_full, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
+    emit_mov_imm64(mut code, machine.RAX, 0xffffffffffffffe8u64) // -24 EMFILE
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let err_full = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad_len1, list.len(code))
+    patch_local_rel32(mut code, bad_len2, list.len(code))
+    patch_local_rel32(mut code, bad_ptr, list.len(code))
+    patch_local_rel32(mut code, has_nul, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13 EACCES
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let err_bad = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, oom, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff4u64) // -12 ENOMEM
+    emit_mov_imm64(mut code, machine.RDX, 0)
+
+    patch_local_rel32(mut code, ok_done, list.len(code))
+    patch_local_rel32(mut code, err_stat, list.len(code))
+    patch_local_rel32(mut code, err_notdir, list.len(code))
+    patch_local_rel32(mut code, err_full, list.len(code))
+    patch_local_rel32(mut code, err_bad, list.len(code))
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_dir_grant",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_dir_open() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=dir, rdx=path_hdr, r8=kind.
+    // kind: 0=Read, 1=Write, 2=Append, 3=CreateNew, 4=ReadWrite, 5=Durable,
+    //       8=OpenDir, 9=OpenRegular.
+    // Returns HostFile or Dir handle (>= 0), or negative errno.
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        1088,
+        7,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_path_buf: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1024))
+    let disp_sub_hdr: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1056))
+    let disp_rights: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1064))
+
+    emit_mov_rr(mut code, machine.R12, machine.RCX) // dir
+    emit_mov_rr(mut code, machine.R13, machine.RDX) // path_hdr
+    emit_mov_rr(mut code, machine.R14, machine.R8) // kind
+
+    // Check OpenDir (kind == 8)
+    emit_cmp_imm32(mut code, machine.R14, 8i32)
+    let not_open_dir = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_mov_rr(mut code, machine.RDX, machine.R13)
+    emit_lea_rbp(mut code, machine.R8, disp_path_buf)
+    emit_mov_imm64(mut code, machine.R9, 1) // allow_dot = 1 for open_dir
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_JOIN_PATH)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let open_dir_join_err = emit_jcc_rel32(mut code, 0x08u8) // js
+
+    // Compute length of NUL-terminated path_buf -> rbx
+    emit_lea_rbp(mut code, machine.R15, disp_path_buf)
+    emit_mov_imm64(mut code, machine.RBX, 0)
+    let len_loop = list.len(code)
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RBX)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let len_done = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.RBX, 1i32)
+    let len_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, len_back, len_loop)
+    patch_local_rel32(mut code, len_done, list.len(code))
+
+    emit_store_rbp(mut code, disp_sub_hdr, machine.R15)
+    emit_store_rbp(mut code, disp_sub_hdr + 8, machine.RBX)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, disp_sub_hdr + 16, machine.RAX)
+    emit_lea_rbp(mut code, machine.RCX, disp_sub_hdr)
+    emit_mov_imm64(mut code, machine.RDX, WIN32_READ_ONLY_DIR)
+    emit_alu_rr(mut code, 0x21u8, machine.RDX, machine.R12)
+    emit_direct_call_fn(mut code, mut relocs, FN_DIR_GRANT)
+    let done_open_dir = emit_jmp_rel32(mut code)
+
+    // File open modes (0..5, 9)
+    patch_local_rel32(mut code, not_open_dir, list.len(code))
+    // For write modes (1..5), enforce writable Dir
+    emit_cmp_imm32(mut code, machine.R14, 1i32)
+    let not_write_mode1 = emit_jcc_rel32(mut code, 0x02u8) // jb (<1)
+    emit_cmp_imm32(mut code, machine.R14, 5i32)
+    let not_write_mode2 = emit_jcc_rel32(mut code, 0x07u8) // ja (>5)
+    emit_mov_imm64(mut code, machine.RAX, WIN32_READ_ONLY_DIR)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.R12)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let deny_ro = emit_jcc_rel32(mut code, 0x05u8) // jne -> read-only dir!
+    patch_local_rel32(mut code, not_write_mode1, list.len(code))
+    patch_local_rel32(mut code, not_write_mode2, list.len(code))
+
+    // Join path (allow_dot = 0 for file opens)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_mov_rr(mut code, machine.RDX, machine.R13)
+    emit_lea_rbp(mut code, machine.R8, disp_path_buf)
+    emit_mov_imm64(mut code, machine.R9, 0)
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_JOIN_PATH)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let join_err = emit_jcc_rel32(mut code, 0x08u8) // js
+
+    // Map kind -> (dwDesiredAccess in rdx, dwCreationDisposition in r15, rights in [disp_rights])
+    emit_cmp_imm32(mut code, machine.R14, 0i32)
+    let is_read1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R14, 9i32)
+    let is_read2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R14, 1i32)
+    let is_write1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R14, 5i32)
+    let is_write2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R14, 2i32)
+    let is_append = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R14, 3i32)
+    let is_createnew = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.R14, 4i32)
+    let is_readwrite = emit_jcc_rel32(mut code, 0x04u8)
+    let bad_kind = emit_jmp_rel32(mut code)
+
+    // Read (0 or 9): GENERIC_READ=0x80000000, OPEN_EXISTING=3, rights=1
+    patch_local_rel32(mut code, is_read1, list.len(code))
+    patch_local_rel32(mut code, is_read2, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0x80000000)
+    emit_mov_imm64(mut code, machine.R15, 3)
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    emit_store_rbp(mut code, disp_rights, machine.RAX)
+    let mode_ready1 = emit_jmp_rel32(mut code)
+
+    // Write/Durable (1 or 5): GENERIC_WRITE=0x40000000, CREATE_ALWAYS=2, rights=2
+    patch_local_rel32(mut code, is_write1, list.len(code))
+    patch_local_rel32(mut code, is_write2, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0x40000000)
+    emit_mov_imm64(mut code, machine.R15, 2)
+    emit_mov_imm64(mut code, machine.RAX, 2)
+    emit_store_rbp(mut code, disp_rights, machine.RAX)
+    let mode_ready2 = emit_jmp_rel32(mut code)
+
+    // Append (2): GENERIC_WRITE=0x40000000, OPEN_ALWAYS=4, rights=6 (write|append)
+    patch_local_rel32(mut code, is_append, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0x40000000)
+    emit_mov_imm64(mut code, machine.R15, 4)
+    emit_mov_imm64(mut code, machine.RAX, 6)
+    emit_store_rbp(mut code, disp_rights, machine.RAX)
+    let mode_ready3 = emit_jmp_rel32(mut code)
+
+    // CreateNew (3): GENERIC_WRITE=0x40000000, CREATE_NEW=1, rights=2
+    patch_local_rel32(mut code, is_createnew, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0x40000000)
+    emit_mov_imm64(mut code, machine.R15, 1)
+    emit_mov_imm64(mut code, machine.RAX, 2)
+    emit_store_rbp(mut code, disp_rights, machine.RAX)
+    let mode_ready4 = emit_jmp_rel32(mut code)
+
+    // ReadWrite (4): GENERIC_READ|GENERIC_WRITE=0xc0000000, OPEN_ALWAYS=4, rights=3
+    patch_local_rel32(mut code, is_readwrite, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0xc0000000)
+    emit_mov_imm64(mut code, machine.R15, 4)
+    emit_mov_imm64(mut code, machine.RAX, 3)
+    emit_store_rbp(mut code, disp_rights, machine.RAX)
+
+    patch_local_rel32(mut code, mode_ready1, list.len(code))
+    patch_local_rel32(mut code, mode_ready2, list.len(code))
+    patch_local_rel32(mut code, mode_ready3, list.len(code))
+    patch_local_rel32(mut code, mode_ready4, list.len(code))
+
+    // CreateFileA(path_buf, dwDesiredAccess, FILE_SHARE_READ|WRITE|DELETE=7, NULL,
+    //             dwCreationDisposition, FILE_ATTRIBUTE_NORMAL=0x80, NULL)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE, machine.R15) // arg5: dwCreationDisposition
+    emit_mov_imm64(mut code, machine.RAX, 0x80)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE + 8, machine.RAX) // arg6: FILE_ATTRIBUTE_NORMAL
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE + 16, machine.RAX) // arg7: hTemplateFile = NULL
+    emit_lea_rbp(mut code, machine.RCX, disp_path_buf)
+    // rdx already holds dwDesiredAccess
+    emit_mov_imm64(mut code, machine.R8, 7) // FILE_SHARE_READ|WRITE|DELETE
+    emit_mov_imm64(mut code, machine.R9, 0) // lpSecurityAttributes = NULL
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_CREATE_FILE_A)
+
+    // Check INVALID_HANDLE_VALUE (-1)
+    emit_cmp_imm32(mut code, machine.RAX, -1i32)
+    let create_fail = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_rr(mut code, machine.R15, machine.RAX) // r15 = HANDLE
+
+    // Allocate slot 1..1023 in DATA_FILE_TABLE
+    emit_direct_load_data(mut code, mut relocs, machine.R12, DATA_FILE_TABLE)
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let no_ftable = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RBX, 1)
+    let fslot_loop = list.len(code)
+    emit_cmp_imm32(mut code, machine.RBX, int.truncate::[u64, i32](WIN32_HANDLE_SLOTS))
+    let ftable_full = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.RBX)
+    emit_shl_imm8(mut code, machine.RCX, 3)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.R12)
+    emit_load_mem64(mut code, machine.RAX, machine.RCX, 0)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let fslot_found = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.RBX, 1i32)
+    let fslot_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, fslot_back, fslot_loop)
+
+    patch_local_rel32(mut code, fslot_found, list.len(code))
+    emit_store_mem64(mut code, machine.RCX, 0, machine.R15)
+    emit_load_rbp(mut code, machine.RAX, disp_rights)
+    emit_shl_imm8(mut code, machine.RAX, 32)
+    emit_alu_rr(mut code, 0x09u8, machine.RAX, machine.RBX) // slot | (rights << 32)
+    let ok_file = emit_jmp_rel32(mut code)
+
+    // Error paths
+    patch_local_rel32(mut code, create_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    let err_create = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_ftable, list.len(code))
+    patch_local_rel32(mut code, ftable_full, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_CLOSE_HANDLE)
+    emit_mov_imm64(mut code, machine.RAX, 0xffffffffffffffe8u64) // -24 EMFILE
+    let err_full = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, deny_ro, list.len(code))
+    patch_local_rel32(mut code, bad_kind, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13 EACCES
+
+    patch_local_rel32(mut code, open_dir_join_err, list.len(code))
+    patch_local_rel32(mut code, done_open_dir, list.len(code))
+    patch_local_rel32(mut code, join_err, list.len(code))
+    patch_local_rel32(mut code, ok_file, list.len(code))
+    patch_local_rel32(mut code, err_create, list.len(code))
+    patch_local_rel32(mut code, err_full, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_dir_open",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_file_read() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=file_handle, rdx=buf_hdr ({data, len, cap}).
+    // Appends up to (cap - len) bytes from file into buf and updates len.
+    // Returns bytes_read (>= 0, 0 on EOF) or negative errno (-9/-13/-28/etc.).
+    let plan = win64_plan_frame(
+        [machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        16,
+        5,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_read_n: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
+
+    // Validate HostFile handle (not Dir, slot 1..1023, read right bit 0 in upper 32)
+    emit_mov_imm64(mut code, machine.RAX, WIN32_DIR_TAG)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h1 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x3ff)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_direct_load_data(mut code, mut relocs, machine.R10, DATA_FILE_TABLE)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let bad_h3 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_shl_imm8(mut code, machine.RAX, 3)
+    emit_alu_rr(mut code, 0x01u8, machine.R10, machine.RAX)
+    emit_load_mem64(mut code, machine.R12, machine.R10, 0) // r12 = HANDLE
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let bad_h4 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Check read right: (file >> 32) & 1 != 0
+    emit_mov_rr(mut code, machine.RAX, machine.RCX)
+    emit_shr_imm8(mut code, machine.RAX, 32)
+    emit_mov_imm64(mut code, machine.R10, 1)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.R10)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let no_read = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_mov_rr(mut code, machine.R13, machine.RDX) // r13 = buf_hdr
+    emit_load_mem64(mut code, machine.R14, machine.R13, 0) // data
+    emit_load_mem64(mut code, machine.R15, machine.R13, 8) // len
+    emit_load_mem64(mut code, machine.R8, machine.R13, 16) // cap
+    emit_cmp_rr(mut code, machine.R8, machine.R15)
+    let no_space = emit_jcc_rel32(mut code, 0x06u8) // jbe (cap <= len)
+
+    // avail = min(cap - len, 0x40000000)
+    emit_alu_rr(mut code, 0x29u8, machine.R8, machine.R15)
+    emit_mov_imm64(mut code, machine.RAX, 0x40000000)
+    emit_cmp_rr(mut code, machine.R8, machine.RAX)
+    emit_cmovcc(mut code, 0x07u8, machine.R8, machine.RAX)
+
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, disp_read_n, machine.RAX)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE, machine.RAX) // lpOverlapped = NULL
+
+    emit_mov_rr(mut code, machine.RCX, machine.R12) // hFile
+    emit_mov_rr(mut code, machine.RDX, machine.R14)
+    emit_alu_rr(mut code, 0x01u8, machine.RDX, machine.R15) // data + len
+    emit_lea_rbp(mut code, machine.R9, disp_read_n)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_READ_FILE)
+
+    emit_test_r32(mut code, machine.RAX)
+    let read_fail = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_load_mem(mut code, machine.RAX, machine.RBP, disp_read_n, 4, false)
+    emit_alu_rr(mut code, 0x01u8, machine.R15, machine.RAX)
+    emit_store_mem64(mut code, machine.R13, 8, machine.R15)
+    let done_ok = emit_jmp_rel32(mut code)
+
+    // ReadFile failed: ERROR_HANDLE_EOF (38) or ERROR_BROKEN_PIPE (109) -> EOF (0)
+    patch_local_rel32(mut code, read_fail, list.len(code))
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_LAST_ERROR)
+    emit_cmp_imm32(mut code, machine.RAX, 38i32)
+    let is_eof1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 109i32)
+    let is_eof2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    let done_err = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_eof1, list.len(code))
+    patch_local_rel32(mut code, is_eof2, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    let done_eof = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad_h1, list.len(code))
+    patch_local_rel32(mut code, bad_h2, list.len(code))
+    patch_local_rel32(mut code, bad_h3, list.len(code))
+    patch_local_rel32(mut code, bad_h4, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff7u64) // -9
+    let done_ebadf = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_read, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13
+    let done_deny = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_space, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xffffffffffffffe4u64) // -28
+
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    patch_local_rel32(mut code, done_err, list.len(code))
+    patch_local_rel32(mut code, done_eof, list.len(code))
+    patch_local_rel32(mut code, done_ebadf, list.len(code))
+    patch_local_rel32(mut code, done_deny, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_file_read",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_file_write() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=file_handle, rdx=buf_hdr ({data, len, cap}).
+    // Returns (RAX = 0 on ok or -errno on error, R11 = committed bytes, RDX = 0).
+    let plan = win64_plan_frame(
+        [machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        16,
+        5,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_written: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
+
+    emit_mov_imm64(mut code, machine.R15, 0) // committed = 0
+
+    // Validate HostFile handle
+    emit_mov_imm64(mut code, machine.RAX, WIN32_DIR_TAG)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h1 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x3ff)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_direct_load_data(mut code, mut relocs, machine.R10, DATA_FILE_TABLE)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let bad_h3 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_shl_imm8(mut code, machine.RAX, 3)
+    emit_alu_rr(mut code, 0x01u8, machine.R10, machine.RAX)
+    emit_load_mem64(mut code, machine.R12, machine.R10, 0) // r12 = HANDLE
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let bad_h4 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Check write right: (file >> 32) & 2 != 0
+    emit_mov_rr(mut code, machine.RAX, machine.RCX)
+    emit_shr_imm8(mut code, machine.RAX, 32)
+    emit_mov_imm64(mut code, machine.R10, 2)
+    emit_alu_rr(mut code, 0x21u8, machine.R10, machine.RAX)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let no_write = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_load_mem64(mut code, machine.R13, machine.RDX, 0) // data
+    emit_load_mem64(mut code, machine.R14, machine.RDX, 8) // total len
+
+    // If append bit ((file >> 32) & 4 != 0), seek to FILE_END (2)
+    emit_mov_imm64(mut code, machine.R10, 4)
+    emit_alu_rr(mut code, 0x21u8, machine.R10, machine.RAX)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let not_append = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_mov_imm64(mut code, machine.R8, 0)
+    emit_mov_imm64(mut code, machine.R9, 2) // FILE_END
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_SET_FILE_POINTER_EX)
+    patch_local_rel32(mut code, not_append, list.len(code))
+
+    let loop_head = list.len(code)
+    emit_cmp_rr(mut code, machine.R15, machine.R14)
+    let done_ok = emit_jcc_rel32(mut code, 0x03u8)
+
+    emit_mov_rr(mut code, machine.R8, machine.R14)
+    emit_alu_rr(mut code, 0x29u8, machine.R8, machine.R15)
+    emit_mov_imm64(mut code, machine.RAX, 0x40000000)
+    emit_cmp_rr(mut code, machine.R8, machine.RAX)
+    emit_cmovcc(mut code, 0x07u8, machine.R8, machine.RAX)
+
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, disp_written, machine.RAX)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE, machine.RAX)
+
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_mov_rr(mut code, machine.RDX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RDX, machine.R15)
+    emit_lea_rbp(mut code, machine.R9, disp_written)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_WRITE_FILE)
+
+    emit_test_r32(mut code, machine.RAX)
+    let write_fail = emit_jcc_rel32(mut code, 0x04u8)
+    emit_load_mem(mut code, machine.RAX, machine.RBP, disp_written, 4, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let write_zero = emit_jcc_rel32(mut code, 0x04u8)
+    emit_alu_rr(mut code, 0x01u8, machine.R15, machine.RAX)
+    let back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, back, loop_head)
+
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    let finish1 = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, write_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    let finish2 = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, write_zero, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffffbu64) // -5
+    let finish3 = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad_h1, list.len(code))
+    patch_local_rel32(mut code, bad_h2, list.len(code))
+    patch_local_rel32(mut code, bad_h3, list.len(code))
+    patch_local_rel32(mut code, bad_h4, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff7u64) // -9
+    let finish4 = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_write, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13
+
+    patch_local_rel32(mut code, finish1, list.len(code))
+    patch_local_rel32(mut code, finish2, list.len(code))
+    patch_local_rel32(mut code, finish3, list.len(code))
+    patch_local_rel32(mut code, finish4, list.len(code))
+    emit_mov_rr(mut code, machine.R11, machine.R15)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_file_write",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_file_read_at() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=file_handle, rdx=offset, r8=buf_hdr.
+    // Saves position, seeks to offset, reads into buf_hdr, restores position.
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        24,
+        5,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_saved: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
+    let disp_read_n: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 16))
+    let disp_off: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 24))
+
+    emit_store_rbp(mut code, disp_off, machine.RDX)
+
+    // Validate HostFile handle
+    emit_mov_imm64(mut code, machine.RAX, WIN32_DIR_TAG)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h1 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x3ff)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_direct_load_data(mut code, mut relocs, machine.R10, DATA_FILE_TABLE)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let bad_h3 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_shl_imm8(mut code, machine.RAX, 3)
+    emit_alu_rr(mut code, 0x01u8, machine.R10, machine.RAX)
+    emit_load_mem64(mut code, machine.R12, machine.R10, 0) // HANDLE
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let bad_h4 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Check read right
+    emit_mov_rr(mut code, machine.RAX, machine.RCX)
+    emit_shr_imm8(mut code, machine.RAX, 32)
+    emit_mov_imm64(mut code, machine.R10, 1)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.R10)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let no_read = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_mov_rr(mut code, machine.R13, machine.R8) // buf_hdr
+    emit_load_mem64(mut code, machine.R14, machine.R13, 0) // data
+    emit_load_mem64(mut code, machine.R15, machine.R13, 8) // len
+    emit_load_mem64(mut code, machine.RBX, machine.R13, 16) // cap
+    emit_cmp_rr(mut code, machine.RBX, machine.R15)
+    let no_space = emit_jcc_rel32(mut code, 0x06u8) // cap <= len
+
+    // Save current position
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, disp_saved, machine.RAX)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_lea_rbp(mut code, machine.R8, disp_saved)
+    emit_mov_imm64(mut code, machine.R9, 1) // FILE_CURRENT
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_SET_FILE_POINTER_EX)
+    emit_test_r32(mut code, machine.RAX)
+    let seek_save_fail = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Seek to offset
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_load_rbp(mut code, machine.RDX, disp_off)
+    emit_mov_imm64(mut code, machine.R8, 0)
+    emit_mov_imm64(mut code, machine.R9, 0) // FILE_BEGIN
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_SET_FILE_POINTER_EX)
+    emit_test_r32(mut code, machine.RAX)
+    let seek_to_fail = emit_jcc_rel32(mut code, 0x04u8)
+
+    // ReadFile
+    emit_mov_rr(mut code, machine.R8, machine.RBX)
+    emit_alu_rr(mut code, 0x29u8, machine.R8, machine.R15)
+    emit_mov_imm64(mut code, machine.RAX, 0x40000000)
+    emit_cmp_rr(mut code, machine.R8, machine.RAX)
+    emit_cmovcc(mut code, 0x07u8, machine.R8, machine.RAX)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, disp_read_n, machine.RAX)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE, machine.RAX)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_mov_rr(mut code, machine.RDX, machine.R14)
+    emit_alu_rr(mut code, 0x01u8, machine.RDX, machine.R15)
+    emit_lea_rbp(mut code, machine.R9, disp_read_n)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_READ_FILE)
+
+    emit_test_r32(mut code, machine.RAX)
+    let rd_fail = emit_jcc_rel32(mut code, 0x04u8)
+    emit_load_mem(mut code, machine.RBX, machine.RBP, disp_read_n, 4, false)
+    emit_alu_rr(mut code, 0x01u8, machine.R15, machine.RBX)
+    emit_store_mem64(mut code, machine.R13, 8, machine.R15)
+    let restore = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, rd_fail, list.len(code))
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_LAST_ERROR)
+    emit_cmp_imm32(mut code, machine.RAX, 38i32)
+    let eof1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 109i32)
+    let eof2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    emit_mov_rr(mut code, machine.RBX, machine.RAX)
+    let restore2 = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, eof1, list.len(code))
+    patch_local_rel32(mut code, eof2, list.len(code))
+    emit_mov_imm64(mut code, machine.RBX, 0)
+
+    // Restore original position
+    patch_local_rel32(mut code, restore, list.len(code))
+    patch_local_rel32(mut code, restore2, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_load_rbp(mut code, machine.RDX, disp_saved)
+    emit_mov_imm64(mut code, machine.R8, 0)
+    emit_mov_imm64(mut code, machine.R9, 0) // FILE_BEGIN
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_SET_FILE_POINTER_EX)
+    emit_mov_rr(mut code, machine.RAX, machine.RBX)
+    let done_restored = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, seek_save_fail, list.len(code))
+    patch_local_rel32(mut code, seek_to_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    let done_seek_err = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad_h1, list.len(code))
+    patch_local_rel32(mut code, bad_h2, list.len(code))
+    patch_local_rel32(mut code, bad_h3, list.len(code))
+    patch_local_rel32(mut code, bad_h4, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff7u64) // -9
+    let done_ebadf = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_read, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13
+    let done_deny = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_space, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xffffffffffffffe4u64) // -28
+
+    patch_local_rel32(mut code, done_restored, list.len(code))
+    patch_local_rel32(mut code, done_seek_err, list.len(code))
+    patch_local_rel32(mut code, done_ebadf, list.len(code))
+    patch_local_rel32(mut code, done_deny, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_file_read_at",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_file_write_at() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=file_handle, rdx=offset, r8=buf_hdr.
+    // Returns (RAX = 0 or -errno, R11 = committed bytes, RDX = 0).
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        24,
+        5,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_saved: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 8))
+    let disp_written: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 16))
+    let disp_off: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 24))
+
+    emit_store_rbp(mut code, disp_off, machine.RDX)
+    emit_mov_imm64(mut code, machine.R15, 0) // committed = 0
+
+    // Validate HostFile handle
+    emit_mov_imm64(mut code, machine.RAX, WIN32_DIR_TAG)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h1 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x3ff)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_direct_load_data(mut code, mut relocs, machine.R10, DATA_FILE_TABLE)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let bad_h3 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_shl_imm8(mut code, machine.RAX, 3)
+    emit_alu_rr(mut code, 0x01u8, machine.R10, machine.RAX)
+    emit_load_mem64(mut code, machine.R12, machine.R10, 0)
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let bad_h4 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Check write right
+    emit_mov_rr(mut code, machine.RAX, machine.RCX)
+    emit_shr_imm8(mut code, machine.RAX, 32)
+    emit_mov_imm64(mut code, machine.R10, 2)
+    emit_alu_rr(mut code, 0x21u8, machine.R10, machine.RAX)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let no_write = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_load_mem64(mut code, machine.R13, machine.R8, 0) // data
+    emit_load_mem64(mut code, machine.R14, machine.R8, 8) // len
+
+    // Save current position
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, disp_saved, machine.RAX)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_lea_rbp(mut code, machine.R8, disp_saved)
+    emit_mov_imm64(mut code, machine.R9, 1) // FILE_CURRENT
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_SET_FILE_POINTER_EX)
+    emit_test_r32(mut code, machine.RAX)
+    let seek_save_fail = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Seek to offset
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_load_rbp(mut code, machine.RDX, disp_off)
+    emit_mov_imm64(mut code, machine.R8, 0)
+    emit_mov_imm64(mut code, machine.R9, 0) // FILE_BEGIN
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_SET_FILE_POINTER_EX)
+    emit_test_r32(mut code, machine.RAX)
+    let seek_to_fail = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Write loop
+    emit_mov_imm64(mut code, machine.RBX, 0) // status = 0
+    let wloop = list.len(code)
+    emit_cmp_rr(mut code, machine.R15, machine.R14)
+    let wdone = emit_jcc_rel32(mut code, 0x03u8)
+
+    emit_mov_rr(mut code, machine.R8, machine.R14)
+    emit_alu_rr(mut code, 0x29u8, machine.R8, machine.R15)
+    emit_mov_imm64(mut code, machine.RAX, 0x40000000)
+    emit_cmp_rr(mut code, machine.R8, machine.RAX)
+    emit_cmovcc(mut code, 0x07u8, machine.R8, machine.RAX)
+
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, disp_written, machine.RAX)
+    emit_store_rsp(mut code, WIN64_SHADOW_SPACE, machine.RAX)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_mov_rr(mut code, machine.RDX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RDX, machine.R15)
+    emit_lea_rbp(mut code, machine.R9, disp_written)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_WRITE_FILE)
+
+    emit_test_r32(mut code, machine.RAX)
+    let wfail = emit_jcc_rel32(mut code, 0x04u8)
+    emit_load_mem(mut code, machine.RAX, machine.RBP, disp_written, 4, false)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let wzero = emit_jcc_rel32(mut code, 0x04u8)
+    emit_alu_rr(mut code, 0x01u8, machine.R15, machine.RAX)
+    let wback = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, wback, wloop)
+
+    patch_local_rel32(mut code, wfail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    emit_mov_rr(mut code, machine.RBX, machine.RAX)
+    let wrestore1 = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, wzero, list.len(code))
+    emit_mov_imm64(mut code, machine.RBX, 0xfffffffffffffffbu64) // -5
+
+    patch_local_rel32(mut code, wdone, list.len(code))
+    patch_local_rel32(mut code, wrestore1, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_load_rbp(mut code, machine.RDX, disp_saved)
+    emit_mov_imm64(mut code, machine.R8, 0)
+    emit_mov_imm64(mut code, machine.R9, 0)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_SET_FILE_POINTER_EX)
+    emit_mov_rr(mut code, machine.RAX, machine.RBX)
+    let done_restored = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, seek_save_fail, list.len(code))
+    patch_local_rel32(mut code, seek_to_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    let done_seek_err = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad_h1, list.len(code))
+    patch_local_rel32(mut code, bad_h2, list.len(code))
+    patch_local_rel32(mut code, bad_h3, list.len(code))
+    patch_local_rel32(mut code, bad_h4, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff7u64) // -9
+    let done_ebadf = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_write, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13
+
+    patch_local_rel32(mut code, done_restored, list.len(code))
+    patch_local_rel32(mut code, done_seek_err, list.len(code))
+    patch_local_rel32(mut code, done_ebadf, list.len(code))
+    emit_mov_rr(mut code, machine.R11, machine.R15)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_file_write_at",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_file_close() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=handle (HostFile or Dir). Closes HostFile via CloseHandle; Dir is a safe no-op.
+    let plan = win64_plan_frame([machine.R12], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    // Dir handles have WIN32_DIR_TAG set -> return 0
+    emit_mov_imm64(mut code, machine.RAX, WIN32_DIR_TAG)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let is_dir = emit_jcc_rel32(mut code, 0x05u8)
+
+    emit_mov_imm64(mut code, machine.RAX, 0x3ff)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_direct_load_data(mut code, mut relocs, machine.R10, DATA_FILE_TABLE)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let bad_h2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_shl_imm8(mut code, machine.RAX, 3)
+    emit_alu_rr(mut code, 0x01u8, machine.R10, machine.RAX)
+    emit_load_mem64(mut code, machine.R12, machine.R10, 0)
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let bad_h3 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Clear slot before CloseHandle
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem64(mut code, machine.R10, 0, machine.RAX)
+
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_CLOSE_HANDLE)
+    emit_test_r32(mut code, machine.RAX)
+    let close_fail = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    let done_ok = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, close_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    let done_err = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad_h1, list.len(code))
+    patch_local_rel32(mut code, bad_h2, list.len(code))
+    patch_local_rel32(mut code, bad_h3, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff7u64) // -9
+    let done_ebadf = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_dir, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    patch_local_rel32(mut code, done_err, list.len(code))
+    patch_local_rel32(mut code, done_ebadf, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_file_close",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_dir_stat() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=dir, rdx=path_hdr, r8=stat_out (18 words).
+    let plan = win64_plan_frame([machine.R12], [], 1072, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_path_buf: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1024))
+    let disp_attr: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1072))
+
+    emit_mov_rr(mut code, machine.R12, machine.R8) // stat_out
+    emit_lea_rbp(mut code, machine.R8, disp_path_buf)
+    emit_mov_imm64(mut code, machine.R9, 1) // allow_dot = 1 for stat
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_JOIN_PATH)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let join_err = emit_jcc_rel32(mut code, 0x08u8)
+
+    emit_lea_rbp(mut code, machine.RCX, disp_path_buf)
+    emit_mov_imm64(mut code, machine.RDX, 0) // GetFileExInfoStandard
+    emit_lea_rbp(mut code, machine.R8, disp_attr)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_FILE_ATTRIBUTES_EX_A)
+    emit_test_r32(mut code, machine.RAX)
+    let stat_fail = emit_jcc_rel32(mut code, 0x04u8)
+
+    // WIN32_FILE_ATTRIBUTE_DATA: +0 attrs(u32), +20 ftWrite(u64), +28 sizeHi(u32), +32 sizeLo(u32)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_load_mem(mut code, machine.RDX, machine.RBP, disp_attr, 4, false)
+    emit_load_mem(mut code, machine.R8, machine.RBP, disp_attr + 28, 4, false)
+    emit_shl_imm8(mut code, machine.R8, 32)
+    emit_load_mem(mut code, machine.RAX, machine.RBP, disp_attr + 32, 4, false)
+    emit_alu_rr(mut code, 0x09u8, machine.R8, machine.RAX)
+    emit_load_mem64(mut code, machine.R9, machine.RBP, disp_attr + 20)
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_FILL_STAT)
+    let done_ok = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, stat_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+
+    patch_local_rel32(mut code, join_err, list.len(code))
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_dir_stat",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_file_stat() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=file_handle, rdx=stat_out (18 words).
+    let plan = win64_plan_frame([machine.R12], [], 64, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_info: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 64))
+
+    emit_mov_rr(mut code, machine.R12, machine.RDX) // stat_out
+
+    // Validate HostFile handle
+    emit_mov_imm64(mut code, machine.RAX, WIN32_DIR_TAG)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h1 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_imm64(mut code, machine.RAX, 0x3ff)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_h2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_direct_load_data(mut code, mut relocs, machine.R10, DATA_FILE_TABLE)
+    emit_test_rr(mut code, machine.R10, machine.R10)
+    let bad_h3 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_shl_imm8(mut code, machine.RAX, 3)
+    emit_alu_rr(mut code, 0x01u8, machine.R10, machine.RAX)
+    emit_load_mem64(mut code, machine.RCX, machine.R10, 0)
+    emit_test_rr(mut code, machine.RCX, machine.RCX)
+    let bad_h4 = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_lea_rbp(mut code, machine.RDX, disp_info)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_FILE_INFORMATION_BY_HANDLE)
+    emit_test_r32(mut code, machine.RAX)
+    let info_fail = emit_jcc_rel32(mut code, 0x04u8)
+
+    // BY_HANDLE_FILE_INFORMATION: +0 attrs(u32), +20 ftWrite(u64), +32 sizeHi(u32), +36 sizeLo(u32)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_load_mem(mut code, machine.RDX, machine.RBP, disp_info, 4, false)
+    emit_load_mem(mut code, machine.R8, machine.RBP, disp_info + 32, 4, false)
+    emit_shl_imm8(mut code, machine.R8, 32)
+    emit_load_mem(mut code, machine.RAX, machine.RBP, disp_info + 36, 4, false)
+    emit_alu_rr(mut code, 0x09u8, machine.R8, machine.RAX)
+    emit_load_mem64(mut code, machine.R9, machine.RBP, disp_info + 20)
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_FILL_STAT)
+    let done_ok = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, info_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    let done_err = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, bad_h1, list.len(code))
+    patch_local_rel32(mut code, bad_h2, list.len(code))
+    patch_local_rel32(mut code, bad_h3, list.len(code))
+    patch_local_rel32(mut code, bad_h4, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff7u64) // -9
+
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    patch_local_rel32(mut code, done_err, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_file_stat",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_dir_mkdir() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=dir, rdx=path_hdr.
+    let plan = win64_plan_frame([], [], 1024, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_path_buf: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1024))
+
+    // Enforce writable Dir
+    emit_mov_imm64(mut code, machine.RAX, WIN32_READ_ONLY_DIR)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let deny_ro = emit_jcc_rel32(mut code, 0x05u8)
+
+    emit_lea_rbp(mut code, machine.R8, disp_path_buf)
+    emit_mov_imm64(mut code, machine.R9, 0)
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_JOIN_PATH)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let join_err = emit_jcc_rel32(mut code, 0x08u8)
+
+    emit_lea_rbp(mut code, machine.RCX, disp_path_buf)
+    emit_mov_imm64(mut code, machine.RDX, 0) // lpSecurityAttributes = NULL
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_CREATE_DIRECTORY_A)
+    emit_test_r32(mut code, machine.RAX)
+    let mk_fail = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    let done_ok = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, mk_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    let done_err = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, deny_ro, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13
+
+    patch_local_rel32(mut code, join_err, list.len(code))
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    patch_local_rel32(mut code, done_err, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_dir_mkdir",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_dir_remove() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=dir, rdx=path_hdr.
+    // Removes a file (DeleteFileA) or empty directory (RemoveDirectoryA).
+    let plan = win64_plan_frame([], [], 1072, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_path_buf: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1024))
+    let disp_attr: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1072))
+
+    // Enforce writable Dir
+    emit_mov_imm64(mut code, machine.RAX, WIN32_READ_ONLY_DIR)
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let deny_ro = emit_jcc_rel32(mut code, 0x05u8)
+
+    emit_lea_rbp(mut code, machine.R8, disp_path_buf)
+    emit_mov_imm64(mut code, machine.R9, 0)
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_JOIN_PATH)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let join_err = emit_jcc_rel32(mut code, 0x08u8)
+
+    emit_lea_rbp(mut code, machine.RCX, disp_path_buf)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_lea_rbp(mut code, machine.R8, disp_attr)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_FILE_ATTRIBUTES_EX_A)
+    emit_test_r32(mut code, machine.RAX)
+    let stat_fail = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_load_mem(mut code, machine.RAX, machine.RBP, disp_attr, 4, false)
+    emit_mov_imm64(mut code, machine.RCX, 0x10) // FILE_ATTRIBUTE_DIRECTORY
+    emit_alu_rr(mut code, 0x21u8, machine.RAX, machine.RCX)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let is_file = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_lea_rbp(mut code, machine.RCX, disp_path_buf)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_REMOVE_DIRECTORY_A)
+    let check_rm = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, is_file, list.len(code))
+    emit_lea_rbp(mut code, machine.RCX, disp_path_buf)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_DELETE_FILE_A)
+
+    patch_local_rel32(mut code, check_rm, list.len(code))
+    emit_test_r32(mut code, machine.RAX)
+    let rm_fail = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    let done_ok = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, stat_fail, list.len(code))
+    patch_local_rel32(mut code, rm_fail, list.len(code))
+    emit_direct_call_fn(mut code, mut relocs, FN_WIN32_ERRNO)
+    let done_err = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, deny_ro, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0xfffffffffffffff3u64) // -13
+
+    patch_local_rel32(mut code, join_err, list.len(code))
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    patch_local_rel32(mut code, done_err, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_dir_remove",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+// ============================================================================
+// Win32 Environment Variable Runtime Routines (kernel32.dll)
+// ============================================================================
+
+fn emit_win32_env_rules_valid() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=ptr, rdx=len, r8=allow_list (0 for single var name, 1 for comma-separated patterns).
+    // Matches `native_env.hirsel`'s `valid(raw, patterns)`.
+    // Returns RAX = 1 if valid, 0 if invalid, RDX = 0.
+    let plan = win64_plan_frame([], [], 0, 0, false)?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let empty_invalid = emit_jcc_rel32(mut code, 0x04u8)
+    emit_test_rr(mut code, machine.RCX, machine.RCX)
+    let null_invalid = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_mov_imm64(mut code, machine.R9, 0) // start = 0
+    emit_mov_imm64(mut code, machine.R10, 0) // i = 0
+
+    let lp = list.len(code)
+    emit_cmp_rr(mut code, machine.R10, machine.RDX)
+    let lp_done = emit_jcc_rel32(mut code, 0x03u8)
+
+    emit_mov_rr(mut code, machine.R11, machine.RCX)
+    emit_alu_rr(mut code, 0x01u8, machine.R11, machine.R10)
+    emit_load_mem(mut code, machine.RAX, machine.R11, 0, 1, false)
+
+    // Reject NUL (0) or '=' (61)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let bad_nul = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RAX, 61i32)
+    let bad_eq = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Comma ',' (44): only when allow_list != 0 && start != i
+    emit_cmp_imm32(mut code, machine.RAX, 44i32)
+    let not_comma = emit_jcc_rel32(mut code, 0x05u8)
+    emit_test_rr(mut code, machine.R8, machine.R8)
+    let bad_comma1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_rr(mut code, machine.R9, machine.R10)
+    let bad_comma2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_rr(mut code, machine.R9, machine.R10)
+    emit_add_imm32(mut code, machine.R9, 1i32)
+    let comma_next = emit_jmp_rel32(mut code)
+
+    // Star '*' (42): only when allow_list != 0 and at end or followed by ','
+    patch_local_rel32(mut code, not_comma, list.len(code))
+    emit_cmp_imm32(mut code, machine.RAX, 42i32)
+    let not_star = emit_jcc_rel32(mut code, 0x05u8)
+    emit_test_rr(mut code, machine.R8, machine.R8)
+    let bad_star1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_mov_rr(mut code, machine.RAX, machine.R10)
+    emit_add_imm32(mut code, machine.RAX, 1i32)
+    emit_cmp_rr(mut code, machine.RAX, machine.RDX)
+    let star_at_end = emit_jcc_rel32(mut code, 0x03u8)
+    emit_load_mem(mut code, machine.RAX, machine.R11, 1, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 44i32)
+    let bad_star2 = emit_jcc_rel32(mut code, 0x05u8)
+
+    patch_local_rel32(mut code, comma_next, list.len(code))
+    patch_local_rel32(mut code, not_star, list.len(code))
+    patch_local_rel32(mut code, star_at_end, list.len(code))
+    emit_add_imm32(mut code, machine.R10, 1i32)
+    let lp_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, lp_back, lp)
+
+    // Valid iff start < len (no trailing comma)
+    patch_local_rel32(mut code, lp_done, list.len(code))
+    emit_cmp_rr(mut code, machine.R9, machine.RDX)
+    let bad_trail = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    let done_ok = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, empty_invalid, list.len(code))
+    patch_local_rel32(mut code, null_invalid, list.len(code))
+    patch_local_rel32(mut code, bad_nul, list.len(code))
+    patch_local_rel32(mut code, bad_eq, list.len(code))
+    patch_local_rel32(mut code, bad_comma1, list.len(code))
+    patch_local_rel32(mut code, bad_comma2, list.len(code))
+    patch_local_rel32(mut code, bad_star1, list.len(code))
+    patch_local_rel32(mut code, bad_star2, list.len(code))
+    patch_local_rel32(mut code, bad_trail, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_env_rules_valid",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+fn emit_win32_env_match_rule_list() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=rules_ptr, rdx=rules_len, r8=name_ptr, r9=name_len.
+    // Returns RAX = 1 if any comma-separated exact or `PREFIX*` rule matches `name`, else 0.
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        0,
+        0,
+        false,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_mov_rr(mut code, machine.R12, machine.RCX) // rules_ptr
+    emit_mov_rr(mut code, machine.R13, machine.RDX) // rules_len
+    emit_mov_rr(mut code, machine.R14, machine.R8) // name_ptr
+    emit_mov_rr(mut code, machine.R15, machine.R9) // name_len
+
+    emit_mov_imm64(mut code, machine.RBX, 0) // pos = 0
+
+    let seg_loop = list.len(code)
+    emit_cmp_rr(mut code, machine.RBX, machine.R13)
+    let no_match = emit_jcc_rel32(mut code, 0x03u8)
+
+    // Find segment end (comma or rules_len) -> rdi
+    emit_mov_rr(mut code, machine.RDI, machine.RBX)
+    let find_end = list.len(code)
+    emit_cmp_rr(mut code, machine.RDI, machine.R13)
+    let end_found1 = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RDI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 44i32) // ','
+    let end_found2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.RDI, 1i32)
+    let find_end_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, find_end_back, find_end)
+
+    patch_local_rel32(mut code, end_found1, list.len(code))
+    patch_local_rel32(mut code, end_found2, list.len(code))
+
+    // seg_len = rdi - rbx -> rsi
+    emit_mov_rr(mut code, machine.RSI, machine.RDI)
+    emit_alu_rr(mut code, 0x29u8, machine.RSI, machine.RBX)
+    emit_test_rr(mut code, machine.RSI, machine.RSI)
+    let next_seg_empty = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Check if last byte of segment is '*' (42)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RDI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, -1i64, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 42i32)
+    let is_exact = emit_jcc_rel32(mut code, 0x05u8)
+
+    // Wildcard `PREFIX*`: plen = rsi - 1; requires name_len >= plen and prefix match
+    emit_sub_imm32(mut code, machine.RSI, 1i32)
+    emit_cmp_rr(mut code, machine.R15, machine.RSI)
+    let next_seg_wc_short = emit_jcc_rel32(mut code, 0x02u8) // jb
+    let do_cmp_wc = emit_jmp_rel32(mut code)
+
+    // Exact match: requires name_len == rsi
+    patch_local_rel32(mut code, is_exact, list.len(code))
+    emit_cmp_rr(mut code, machine.R15, machine.RSI)
+    let next_seg_len_ne = emit_jcc_rel32(mut code, 0x05u8)
+
+    // Compare rsi bytes between (r12 + rbx) and r14
+    patch_local_rel32(mut code, do_cmp_wc, list.len(code))
+    emit_mov_imm64(mut code, machine.R10, 0)
+    let cmp_loop = list.len(code)
+    emit_cmp_rr(mut code, machine.R10, machine.RSI)
+    let matched = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RBX)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.R10)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_mov_rr(mut code, machine.RDX, machine.R14)
+    emit_alu_rr(mut code, 0x01u8, machine.RDX, machine.R10)
+    emit_load_mem(mut code, machine.R11, machine.RDX, 0, 1, false)
+    emit_cmp_rr(mut code, machine.RAX, machine.R11)
+    let next_seg_diff = emit_jcc_rel32(mut code, 0x05u8)
+    emit_add_imm32(mut code, machine.R10, 1i32)
+    let cmp_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, cmp_back, cmp_loop)
+
+    // Advance to next segment: pos = rdi + 1
+    patch_local_rel32(mut code, next_seg_empty, list.len(code))
+    patch_local_rel32(mut code, next_seg_wc_short, list.len(code))
+    patch_local_rel32(mut code, next_seg_len_ne, list.len(code))
+    patch_local_rel32(mut code, next_seg_diff, list.len(code))
+    emit_mov_rr(mut code, machine.RBX, machine.RDI)
+    emit_add_imm32(mut code, machine.RBX, 1i32)
+    let seg_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, seg_back, seg_loop)
+
+    patch_local_rel32(mut code, matched, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    let done_yes = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_match, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+
+    patch_local_rel32(mut code, done_yes, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_env_match_rule_list",
+        frame: plan,
+        code: take code,
+        relocs: ir.empty_list(),
+    ))
+}
+
+fn emit_win32_env_covers() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=env_handle (Win32EnvHandle* = {ptr, len, parent}), rdx=name_hdr.
+    // Returns RAX = 1 if valid name & covered by every rule layer in the parent chain, else 0.
+    let plan = win64_plan_frame([machine.R12, machine.R13, machine.R14], [], 0, 4, true)?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_mov_rr(mut code, machine.R12, machine.RCX) // cur env_handle
+    emit_load_mem64(mut code, machine.R13, machine.RDX, 0) // name_ptr
+    emit_load_mem64(mut code, machine.R14, machine.RDX, 8) // name_len
+
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let no_env = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Validate name (allow_list = 0)
+    emit_mov_rr(mut code, machine.RCX, machine.R13)
+    emit_mov_rr(mut code, machine.RDX, machine.R14)
+    emit_mov_imm64(mut code, machine.R8, 0)
+    emit_direct_call_fn(mut code, mut relocs, FN_ENV_RULES_VALID)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let invalid_name = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Walk handle chain: every layer must cover `name`
+    let chain_loop = list.len(code)
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let all_covered = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_load_mem64(mut code, machine.RCX, machine.R12, 0) // rules_ptr
+    emit_load_mem64(mut code, machine.RDX, machine.R12, 8) // rules_len
+    emit_mov_rr(mut code, machine.R8, machine.R13) // name_ptr
+    emit_mov_rr(mut code, machine.R9, machine.R14) // name_len
+    emit_direct_call_fn(mut code, mut relocs, FN_ENV_MATCH_RULE_LIST)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let not_covered = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_load_mem64(mut code, machine.R12, machine.R12, 16) // parent
+    let chain_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, chain_back, chain_loop)
+
+    patch_local_rel32(mut code, all_covered, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    let done_yes = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, no_env, list.len(code))
+    patch_local_rel32(mut code, invalid_name, list.len(code))
+    patch_local_rel32(mut code, not_covered, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+
+    patch_local_rel32(mut code, done_yes, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_env_covers",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_env_value() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=env_handle, rdx=name_hdr, r8=out_view_hdr (3 words).
+    // Checks coverage via FN_ENV_COVERS, then queries GetEnvironmentVariableA with
+    // two-call sizing and explicit ERROR_ENVVAR_NOT_FOUND (203) handling.
+    // Returns (RAX = 1, R11 = out_view_hdr) if present, or (RAX = 0, R11 = 0) if absent/denied.
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        1040,
+        4,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_name_buf: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1024))
+
+    emit_mov_rr(mut code, machine.R12, machine.RDX) // name_hdr
+    emit_mov_rr(mut code, machine.R13, machine.R8) // out_view_hdr
+
+    // 1. Check coverage (rcx=env_handle, rdx=name_hdr)
+    emit_direct_call_fn(mut code, mut relocs, FN_ENV_COVERS)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let not_covered = emit_jcc_rel32(mut code, 0x04u8)
+
+    // 2. Copy NUL-terminated name into name_buf (max 1000 bytes)
+    emit_load_mem64(mut code, machine.R14, machine.R12, 0) // name_ptr
+    emit_load_mem64(mut code, machine.R15, machine.R12, 8) // name_len
+    emit_cmp_imm32(mut code, machine.R15, 1000i32)
+    let name_too_long = emit_jcc_rel32(mut code, 0x07u8)
+
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_mov_rr(mut code, machine.RDX, machine.R14)
+    emit_mov_rr(mut code, machine.R8, machine.R15)
+    emit_direct_call_fn(mut code, mut relocs, FN_MOVE_BYTES)
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.R15)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+
+    // 3. Query buffer size: GetEnvironmentVariableA(&name_buf, NULL, 0)
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_mov_imm64(mut code, machine.R8, 0)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_ENVIRONMENT_VARIABLE_A)
+
+    emit_test_r32(mut code, machine.RAX)
+    let first_zero = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Non-zero needed (includes NUL): allocate (needed + 1) -> r15
+    emit_mov_rr(mut code, machine.R14, machine.RAX) // r14 = needed
+    emit_mov_rr(mut code, machine.RCX, machine.R14)
+    emit_add_imm32(mut code, machine.RCX, 1i32)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let oom1 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_rr(mut code, machine.R15, machine.RAX) // r15 = val_buf
+
+    // Call 2: GetEnvironmentVariableA(&name_buf, val_buf, needed)
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_mov_rr(mut code, machine.RDX, machine.R15)
+    emit_mov_rr(mut code, machine.R8, machine.R14)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_ENVIRONMENT_VARIABLE_A)
+    emit_mov_rr(mut code, machine.RBX, machine.RAX) // rbx = got_len
+
+    // Check if env var disappeared or returned 0
+    emit_test_rr(mut code, machine.RBX, machine.RBX)
+    let second_zero = emit_jcc_rel32(mut code, 0x04u8)
+    // Check if env var grew concurrently (rbx >= r14): retry once with new size
+    emit_cmp_rr(mut code, machine.RBX, machine.R14)
+    let got_ok = emit_jcc_rel32(mut code, 0x02u8) // jb (rbx < r14 -> fit!)
+
+    // Concurrent growth retry: free old, alloc (rbx + 1), query again
+    emit_mov_rr(mut code, machine.R14, machine.RBX)
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
+    emit_mov_rr(mut code, machine.RCX, machine.R14)
+    emit_add_imm32(mut code, machine.RCX, 1i32)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let oom2 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_rr(mut code, machine.R15, machine.RAX)
+
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_mov_rr(mut code, machine.RDX, machine.R15)
+    emit_mov_rr(mut code, machine.R8, machine.R14)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_ENVIRONMENT_VARIABLE_A)
+    emit_mov_rr(mut code, machine.RBX, machine.RAX)
+    emit_cmp_rr(mut code, machine.RBX, machine.R14)
+    let retry_fail = emit_jcc_rel32(mut code, 0x03u8)
+
+    let got_ok_target = list.len(code)
+    patch_local_rel32(mut code, got_ok, got_ok_target)
+    // Populate out_view_hdr: {val_buf, got_len, 0}
+    emit_store_mem64(mut code, machine.R13, 0, machine.R15)
+    emit_store_mem64(mut code, machine.R13, 8, machine.RBX)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem64(mut code, machine.R13, 16, machine.RAX)
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    emit_mov_rr(mut code, machine.R11, machine.R13)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let done_present = emit_jmp_rel32(mut code)
+
+    // Second call returned 0: check GetLastError() == 0 (empty value) vs 203 (absent)
+    patch_local_rel32(mut code, second_zero, list.len(code))
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_LAST_ERROR)
+    emit_test_r32(mut code, machine.RAX)
+    let second_empty_ok = emit_jcc_rel32(mut code, 0x04u8)
+    // Absent or error -> free r15 and return None
+    patch_local_rel32(mut code, retry_fail, list.len(code))
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_FREE)
+    let ret_none_after_free = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, second_empty_ok, list.len(code))
+    emit_mov_imm64(mut code, machine.RBX, 0)
+    let emit_empty_hdr = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, emit_empty_hdr, got_ok_target)
+
+    // First call returned 0: check GetLastError() == 203 (ERROR_ENVVAR_NOT_FOUND) vs 0 (empty)
+    patch_local_rel32(mut code, first_zero, list.len(code))
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_LAST_ERROR)
+    emit_cmp_imm32(mut code, machine.RAX, 203i32) // ERROR_ENVVAR_NOT_FOUND
+    let err_not_found = emit_jcc_rel32(mut code, 0x04u8)
+    emit_test_r32(mut code, machine.RAX)
+    let err_other = emit_jcc_rel32(mut code, 0x05u8)
+
+    // Present with empty value ("")
+    emit_mov_imm64(mut code, machine.RCX, 1)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let oom3 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_store_mem64(mut code, machine.R13, 0, machine.RAX)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem64(mut code, machine.R13, 8, machine.RAX)
+    emit_store_mem64(mut code, machine.R13, 16, machine.RAX)
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    emit_mov_rr(mut code, machine.R11, machine.R13)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let done_empty_present = emit_jmp_rel32(mut code)
+
+    // Absent or denied: return (RAX = 0, R11 = 0, RDX = 0)
+    patch_local_rel32(mut code, not_covered, list.len(code))
+    patch_local_rel32(mut code, name_too_long, list.len(code))
+    patch_local_rel32(mut code, ret_none_after_free, list.len(code))
+    patch_local_rel32(mut code, err_not_found, list.len(code))
+    patch_local_rel32(mut code, err_other, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.R11, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let done_absent = emit_jmp_rel32(mut code)
+
+    // OOM failure
+    patch_local_rel32(mut code, oom1, list.len(code))
+    patch_local_rel32(mut code, oom2, list.len(code))
+    patch_local_rel32(mut code, oom3, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.R11, 0)
+    emit_mov_imm64(mut code, machine.RDX, 7)
+
+    patch_local_rel32(mut code, done_present, list.len(code))
+    patch_local_rel32(mut code, done_empty_present, list.len(code))
+    patch_local_rel32(mut code, done_absent, list.len(code))
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_env_value",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_env_len() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=env_handle. Counts exact granted names currently set in the Windows environment.
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        1056,
+        4,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_name_buf: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1024))
+    let disp_seg_hdr: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1056))
+
+    emit_mov_rr(mut code, machine.R12, machine.RCX) // env_handle
+    emit_mov_imm64(mut code, machine.R15, 0) // count = 0
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let done_null = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_load_mem64(mut code, machine.R13, machine.R12, 0) // rules_ptr
+    emit_load_mem64(mut code, machine.R14, machine.R12, 8) // rules_len
+    emit_mov_imm64(mut code, machine.RBX, 0) // pos = 0
+
+    let seg_loop = list.len(code)
+    emit_cmp_rr(mut code, machine.RBX, machine.R14)
+    let loop_done = emit_jcc_rel32(mut code, 0x03u8)
+
+    emit_mov_rr(mut code, machine.RDI, machine.RBX)
+    let find_end = list.len(code)
+    emit_cmp_rr(mut code, machine.RDI, machine.R14)
+    let ef1 = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RDI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 44i32)
+    let ef2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.RDI, 1i32)
+    let ef_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, ef_back, find_end)
+
+    patch_local_rel32(mut code, ef1, list.len(code))
+    patch_local_rel32(mut code, ef2, list.len(code))
+
+    emit_mov_rr(mut code, machine.RSI, machine.RDI)
+    emit_alu_rr(mut code, 0x29u8, machine.RSI, machine.RBX) // seg_len
+    emit_test_rr(mut code, machine.RSI, machine.RSI)
+    let skip_seg1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RSI, 1000i32)
+    let skip_seg2 = emit_jcc_rel32(mut code, 0x07u8)
+
+    // Skip wildcard patterns ending in '*'
+    emit_mov_rr(mut code, machine.RCX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RDI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, -1i64, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 42i32)
+    let skip_seg3 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Check coverage across parent chain
+    emit_mov_rr(mut code, machine.RAX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RBX)
+    emit_store_rbp(mut code, disp_seg_hdr, machine.RAX)
+    emit_store_rbp(mut code, disp_seg_hdr + 8, machine.RSI)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, disp_seg_hdr + 16, machine.RAX)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_lea_rbp(mut code, machine.RDX, disp_seg_hdr)
+    emit_direct_call_fn(mut code, mut relocs, FN_ENV_COVERS)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let skip_seg4 = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Probe GetEnvironmentVariableA
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_mov_rr(mut code, machine.RDX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RDX, machine.RBX)
+    emit_mov_rr(mut code, machine.R8, machine.RSI)
+    emit_direct_call_fn(mut code, mut relocs, FN_MOVE_BYTES)
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_mov_imm64(mut code, machine.R8, 0)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_ENVIRONMENT_VARIABLE_A)
+    emit_test_r32(mut code, machine.RAX)
+    let is_present = emit_jcc_rel32(mut code, 0x05u8)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_LAST_ERROR)
+    emit_test_r32(mut code, machine.RAX)
+    let skip_seg5 = emit_jcc_rel32(mut code, 0x05u8)
+
+    patch_local_rel32(mut code, is_present, list.len(code))
+    emit_add_imm32(mut code, machine.R15, 1i32)
+
+    patch_local_rel32(mut code, skip_seg1, list.len(code))
+    patch_local_rel32(mut code, skip_seg2, list.len(code))
+    patch_local_rel32(mut code, skip_seg3, list.len(code))
+    patch_local_rel32(mut code, skip_seg4, list.len(code))
+    patch_local_rel32(mut code, skip_seg5, list.len(code))
+    emit_mov_rr(mut code, machine.RBX, machine.RDI)
+    emit_add_imm32(mut code, machine.RBX, 1i32)
+    let seg_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, seg_back, seg_loop)
+
+    patch_local_rel32(mut code, done_null, list.len(code))
+    patch_local_rel32(mut code, loop_done, list.len(code))
+    emit_mov_rr(mut code, machine.RAX, machine.R15)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_env_len",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_env_name() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=env_handle, rdx=target_idx, r8=out_view_hdr (3 words).
+    // Returns (RAX = 1, R11 = out_view_hdr) for the target_idx-th present exact grant,
+    // or (RAX = 0, R11 = 0) if out of bounds.
+    let plan = win64_plan_frame(
+        [machine.RBX, machine.RDI, machine.RSI, machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        1072,
+        4,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    let disp_name_buf: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1024))
+    let disp_seg_hdr: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1056))
+    let disp_target: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1064))
+    let disp_out_hdr: i64 = -(int.truncate::[u64, i64](plan.locals_top_offset + 1072))
+
+    emit_mov_rr(mut code, machine.R12, machine.RCX) // env_handle
+    emit_store_rbp(mut code, disp_target, machine.RDX)
+    emit_store_rbp(mut code, disp_out_hdr, machine.R8)
+    emit_mov_imm64(mut code, machine.R15, 0) // seen_idx = 0
+    emit_test_rr(mut code, machine.R12, machine.R12)
+    let done_null = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_load_mem64(mut code, machine.R13, machine.R12, 0) // rules_ptr
+    emit_load_mem64(mut code, machine.R14, machine.R12, 8) // rules_len
+    emit_mov_imm64(mut code, machine.RBX, 0) // pos = 0
+
+    let seg_loop = list.len(code)
+    emit_cmp_rr(mut code, machine.RBX, machine.R14)
+    let not_found = emit_jcc_rel32(mut code, 0x03u8)
+
+    emit_mov_rr(mut code, machine.RDI, machine.RBX)
+    let find_end = list.len(code)
+    emit_cmp_rr(mut code, machine.RDI, machine.R14)
+    let ef1 = emit_jcc_rel32(mut code, 0x03u8)
+    emit_mov_rr(mut code, machine.RCX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RDI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, 0, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 44i32)
+    let ef2 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.RDI, 1i32)
+    let ef_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, ef_back, find_end)
+
+    patch_local_rel32(mut code, ef1, list.len(code))
+    patch_local_rel32(mut code, ef2, list.len(code))
+
+    emit_mov_rr(mut code, machine.RSI, machine.RDI)
+    emit_alu_rr(mut code, 0x29u8, machine.RSI, machine.RBX)
+    emit_test_rr(mut code, machine.RSI, machine.RSI)
+    let skip_seg1 = emit_jcc_rel32(mut code, 0x04u8)
+    emit_cmp_imm32(mut code, machine.RSI, 1000i32)
+    let skip_seg2 = emit_jcc_rel32(mut code, 0x07u8)
+
+    emit_mov_rr(mut code, machine.RCX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RDI)
+    emit_load_mem(mut code, machine.RAX, machine.RCX, -1i64, 1, false)
+    emit_cmp_imm32(mut code, machine.RAX, 42i32)
+    let skip_seg3 = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_mov_rr(mut code, machine.RAX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RBX)
+    emit_store_rbp(mut code, disp_seg_hdr, machine.RAX)
+    emit_store_rbp(mut code, disp_seg_hdr + 8, machine.RSI)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_rbp(mut code, disp_seg_hdr + 16, machine.RAX)
+    emit_mov_rr(mut code, machine.RCX, machine.R12)
+    emit_lea_rbp(mut code, machine.RDX, disp_seg_hdr)
+    emit_direct_call_fn(mut code, mut relocs, FN_ENV_COVERS)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let skip_seg4 = emit_jcc_rel32(mut code, 0x04u8)
+
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_mov_rr(mut code, machine.RDX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RDX, machine.RBX)
+    emit_mov_rr(mut code, machine.R8, machine.RSI)
+    emit_direct_call_fn(mut code, mut relocs, FN_MOVE_BYTES)
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_alu_rr(mut code, 0x01u8, machine.RCX, machine.RSI)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem(mut code, machine.RCX, 0, machine.RAX, 1)
+
+    emit_lea_rbp(mut code, machine.RCX, disp_name_buf)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_mov_imm64(mut code, machine.R8, 0)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_ENVIRONMENT_VARIABLE_A)
+    emit_test_r32(mut code, machine.RAX)
+    let is_present = emit_jcc_rel32(mut code, 0x05u8)
+    emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_GET_LAST_ERROR)
+    emit_test_r32(mut code, machine.RAX)
+    let skip_seg5 = emit_jcc_rel32(mut code, 0x05u8)
+
+    patch_local_rel32(mut code, is_present, list.len(code))
+    emit_load_rbp(mut code, machine.RAX, disp_target)
+    emit_cmp_rr(mut code, machine.R15, machine.RAX)
+    let found_target = emit_jcc_rel32(mut code, 0x04u8)
+    emit_add_imm32(mut code, machine.R15, 1i32)
+
+    patch_local_rel32(mut code, skip_seg1, list.len(code))
+    patch_local_rel32(mut code, skip_seg2, list.len(code))
+    patch_local_rel32(mut code, skip_seg3, list.len(code))
+    patch_local_rel32(mut code, skip_seg4, list.len(code))
+    patch_local_rel32(mut code, skip_seg5, list.len(code))
+    emit_mov_rr(mut code, machine.RBX, machine.RDI)
+    emit_add_imm32(mut code, machine.RBX, 1i32)
+    let seg_back = emit_jmp_rel32(mut code)
+    patch_local_rel32(mut code, seg_back, seg_loop)
+
+    patch_local_rel32(mut code, found_target, list.len(code))
+    emit_load_rbp(mut code, machine.R11, disp_out_hdr)
+    emit_mov_rr(mut code, machine.RAX, machine.R13)
+    emit_alu_rr(mut code, 0x01u8, machine.RAX, machine.RBX)
+    emit_store_mem64(mut code, machine.R11, 0, machine.RAX)
+    emit_store_mem64(mut code, machine.R11, 8, machine.RSI)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_store_mem64(mut code, machine.R11, 16, machine.RAX)
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    let done_ok = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, done_null, list.len(code))
+    patch_local_rel32(mut code, not_found, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.R11, 0)
+
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_env_name",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+fn emit_win32_env_narrow() -> Result[Win64DirectFunction, String] {
+    // Args: rcx=env_handle, rdx=patterns_hdr.
+    // Returns Result[Handle, RuleError]: (RAX=0, R11=new_handle) on Ok, (RAX=1, R11=0) on Invalid.
+    let plan = win64_plan_frame(
+        [machine.R12, machine.R13, machine.R14, machine.R15],
+        [],
+        0,
+        4,
+        true,
+    )?
+    let mut code: Bytes = ir.empty_list()
+    let mut relocs: List[Win64DirectReloc] = ir.empty_list()
+    emit_win64_prologue(mut code, plan)
+
+    emit_mov_rr(mut code, machine.R12, machine.RCX) // parent env_handle
+    emit_load_mem64(mut code, machine.R13, machine.RDX, 0) // patterns_ptr
+    emit_load_mem64(mut code, machine.R14, machine.RDX, 8) // patterns_len
+
+    // Validate patterns (allow_list = 1)
+    emit_mov_rr(mut code, machine.RCX, machine.R13)
+    emit_mov_rr(mut code, machine.RDX, machine.R14)
+    emit_mov_imm64(mut code, machine.R8, 1)
+    emit_direct_call_fn(mut code, mut relocs, FN_ENV_RULES_VALID)
+    emit_test_rr(mut code, machine.RAX, machine.RAX)
+    let invalid = emit_jcc_rel32(mut code, 0x04u8)
+
+    // Copy patterns to heap buffer -> r15
+    emit_mov_rr(mut code, machine.RCX, machine.R14)
+    emit_add_imm32(mut code, machine.RCX, 1i32)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let oom1 = emit_jcc_rel32(mut code, 0x05u8)
+    emit_mov_rr(mut code, machine.R15, machine.RAX)
+
+    emit_mov_rr(mut code, machine.RCX, machine.R15)
+    emit_mov_rr(mut code, machine.RDX, machine.R13)
+    emit_mov_rr(mut code, machine.R8, machine.R14)
+    emit_direct_call_fn(mut code, mut relocs, FN_MOVE_BYTES)
+
+    // Allocate 24-byte Win32EnvHandle: {copied_ptr, len, parent}
+    emit_mov_imm64(mut code, machine.RCX, 24)
+    emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+    emit_test_rr(mut code, machine.RDX, machine.RDX)
+    let oom2 = emit_jcc_rel32(mut code, 0x05u8)
+
+    emit_store_mem64(mut code, machine.RAX, 0, machine.R15)
+    emit_store_mem64(mut code, machine.RAX, 8, machine.R14)
+    emit_store_mem64(mut code, machine.RAX, 16, machine.R12)
+    emit_mov_rr(mut code, machine.R11, machine.RAX)
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let done_ok = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, invalid, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 1)
+    emit_mov_imm64(mut code, machine.R11, 0)
+    emit_mov_imm64(mut code, machine.RDX, 0)
+    let done_err = emit_jmp_rel32(mut code)
+
+    patch_local_rel32(mut code, oom1, list.len(code))
+    patch_local_rel32(mut code, oom2, list.len(code))
+    emit_mov_imm64(mut code, machine.RAX, 0)
+    emit_mov_imm64(mut code, machine.R11, 0)
+    emit_mov_imm64(mut code, machine.RDX, 7)
+
+    patch_local_rel32(mut code, done_ok, list.len(code))
+    patch_local_rel32(mut code, done_err, list.len(code))
+    emit_win64_epilogue(mut code, plan)
+    Ok(Win64DirectFunction(
+        name: "win32_env_narrow",
+        frame: plan,
+        code: take code,
+        relocs: take relocs,
+    ))
+}
+
+// ============================================================================
 // Entry point `_start` trampoline for compiled Hirsel programs
 // ============================================================================
 
@@ -1655,8 +4294,10 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
     } else {
         4u64
     }
-    // Locals: arg_count * 8 bytes for prepared args + 256 bytes for optional hidden result buffer.
+    // Locals: arg_count * 8 bytes for prepared args + 32 bytes for grant slice hdr +
+    // optional 256 bytes for hidden result buffer.
     let args_bytes = arg_count * 8
+    let hdr_bytes = 32u64
     let out_bytes = if entry.hidden_out {
         256u64
     } else {
@@ -1665,7 +4306,7 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
     let plan = win64_plan_frame(
         [machine.R12, machine.R13],
         [],
-        args_bytes + out_bytes,
+        args_bytes + hdr_bytes + out_bytes,
         max_args,
         true,
     )?
@@ -1673,11 +4314,14 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
     let mut relocs: List[Win64DirectReloc] = ir.empty_list()
     emit_win64_prologue(mut code, plan)
 
-    // Initialize Win32 heap, stdio handles, QPF frequency, command line, and static literals.
+    // Initialize Win32 heap, stdio handles, QPF frequency, command line, handle tables, and statics.
     emit_direct_call_fn(mut code, mut relocs, FN_RT_INIT)
 
+    let grant_hdr_disp: i64 = -(
+        int.truncate::[u64, i64](plan.locals_top_offset + args_bytes + hdr_bytes)
+    )
     let out_buf_disp: i64 = -(
-        int.truncate::[u64, i64](plan.locals_top_offset + args_bytes + out_bytes)
+        int.truncate::[u64, i64](plan.locals_top_offset + args_bytes + hdr_bytes + out_bytes)
     )
 
     // Zero the hidden result buffer if used.
@@ -1687,6 +4331,8 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
             emit_store_rbp(mut code, out_buf_disp + int.truncate::[u64, i64](w * 8), machine.RAX)
         }
     }
+
+    let mut grant_fail_sites: List[u64] = ir.empty_list()
 
     // Prepare entry arguments into local slots first so nested calls cannot clobber them.
     for i in 0u64 .. arg_count {
@@ -1705,6 +4351,42 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
             EntryClock => {
                 emit_mov_imm64(mut code, machine.RAX, 0)
                 emit_store_rbp(mut code, slot_disp, machine.RAX)
+            },
+            EntryDir(rdata_off, len, read_only) => {
+                emit_direct_lea_rdata(mut code, mut relocs, machine.RAX, rdata_off)
+                emit_store_rbp(mut code, grant_hdr_disp, machine.RAX)
+                emit_mov_imm64(mut code, machine.RAX, len)
+                emit_store_rbp(mut code, grant_hdr_disp + 8, machine.RAX)
+                emit_mov_imm64(mut code, machine.RAX, 0)
+                emit_store_rbp(mut code, grant_hdr_disp + 16, machine.RAX)
+                emit_lea_rbp(mut code, machine.RCX, grant_hdr_disp)
+                emit_mov_imm64(
+                    mut code,
+                    machine.RDX,
+                    if read_only {
+                        WIN32_READ_ONLY_DIR
+                    } else {
+                        0u64
+                    },
+                )
+                emit_direct_call_fn(mut code, mut relocs, FN_DIR_GRANT)
+                emit_test_rr(mut code, machine.RAX, machine.RAX)
+                ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, 0x08u8)) // js (< 0)
+                emit_store_rbp(mut code, slot_disp, machine.RAX)
+            },
+            EntryEnv(rdata_off, len) => {
+                emit_mov_imm64(mut code, machine.RCX, 24)
+                emit_direct_call_fn(mut code, mut relocs, FN_HEAP_ALLOC)
+                emit_test_rr(mut code, machine.RDX, machine.RDX)
+                ir.push(mut grant_fail_sites, emit_jcc_rel32(mut code, 0x05u8))
+                emit_mov_rr(mut code, machine.R12, machine.RAX)
+                emit_direct_lea_rdata(mut code, mut relocs, machine.RAX, rdata_off)
+                emit_store_mem64(mut code, machine.R12, 0, machine.RAX)
+                emit_mov_imm64(mut code, machine.RAX, len)
+                emit_store_mem64(mut code, machine.R12, 8, machine.RAX)
+                emit_mov_imm64(mut code, machine.RAX, 0)
+                emit_store_mem64(mut code, machine.R12, 16, machine.RAX)
+                emit_store_rbp(mut code, slot_disp, machine.R12)
             },
         }
     }
@@ -1766,8 +4448,18 @@ fn emit_win32_entry_start(entry: Win64EntryPlan) -> Result[Win64DirectFunction, 
 
     patch_local_rel32(mut code, uncaught, list.len(code))
     emit_mov_imm32_dword(mut code, machine.RCX, 101u32)
+    let do_exit_uncaught = emit_jmp_rel32(mut code)
+
+    if !list.is_empty(grant_fail_sites) {
+        let gf_target = list.len(code)
+        for site in grant_fail_sites {
+            patch_local_rel32(mut code, site, gf_target)
+        }
+        emit_mov_imm32_dword(mut code, machine.RCX, 103u32)
+    }
 
     patch_local_rel32(mut code, do_exit, list.len(code))
+    patch_local_rel32(mut code, do_exit_uncaught, list.len(code))
     emit_direct_call_iat(mut code, mut relocs, DIRECT_IAT_EXIT_PROCESS)
     emit_ud2(mut code)
 
@@ -1855,6 +4547,38 @@ fn lookup_win32_runtime_fn(name: String) -> Option[u64] {
         Some(FN_CT_BARRIER)
     } else if name == "hex_bytes" {
         Some(FN_HEX_BYTES)
+    } else if name == "dir_grant" {
+        Some(FN_DIR_GRANT)
+    } else if name == "dir_open" {
+        Some(FN_DIR_OPEN)
+    } else if name == "file_read" {
+        Some(FN_FILE_READ)
+    } else if name == "file_write" {
+        Some(FN_FILE_WRITE)
+    } else if name == "file_read_at" {
+        Some(FN_FILE_READ_AT)
+    } else if name == "file_write_at" {
+        Some(FN_FILE_WRITE_AT)
+    } else if name == "file_close" {
+        Some(FN_FILE_CLOSE)
+    } else if name == "dir_stat" {
+        Some(FN_DIR_STAT)
+    } else if name == "file_stat" {
+        Some(FN_FILE_STAT)
+    } else if name == "dir_mkdir" {
+        Some(FN_DIR_MKDIR)
+    } else if name == "dir_remove" {
+        Some(FN_DIR_REMOVE)
+    } else if name == "env_covers" {
+        Some(FN_ENV_COVERS)
+    } else if name == "env_value" {
+        Some(FN_ENV_VALUE)
+    } else if name == "env_len" {
+        Some(FN_ENV_LEN)
+    } else if name == "env_name" {
+        Some(FN_ENV_NAME)
+    } else if name == "env_narrow" {
+        Some(FN_ENV_NARROW)
     } else {
         None
     }
@@ -2836,12 +5560,24 @@ fn plan_win64_statics(
     ))
 }
 
+fn append_win64_rdata_text(mut rdata: Bytes, text: String) -> (u64, u64) {
+    while list.len(rdata) % 8 != 0 {
+        ir.push(mut rdata, 0u8)
+    }
+    let off = list.len(rdata)
+    let raw = string.as_bytes(text)
+    ir.put_bytes(mut rdata, raw)
+    ir.push(mut rdata, 0u8)
+    (off, list.len(raw))
+}
+
 fn plan_win64_entry(
     m: source.syntax.Module,
     c: check.Checked,
     grants: List[native.Grant],
     entry_id: u32,
     entry_body: ir.Body,
+    mut rdata: Bytes,
 ) -> Result[Win64EntryPlan, String] {
     let sig = view c.signatures[int.widen(entry_id)]
     let mut explicit_args: List[Win64EntryArgKind] = ir.empty_list()
@@ -2871,11 +5607,43 @@ fn plan_win64_entry(
             ir.push(mut explicit_args, EntryClock)
             continue
         }
-        let kind_name = if ty == types.DIR {
-            "Dir"
-        } else if ty == types.ENV {
-            "Env"
-        } else if ty == types.EXEC {
+        if ty == types.DIR {
+            if grant_idx >= list.len(grants)
+                || native.parameter_kind(grants[grant_idx].kind) != check.launch_grant(c, ty) {
+                return Error("entry capability Dir requires a matching grant")
+            }
+            let g = view grants[grant_idx]
+            if g.installed
+                || g.kind == native.LAUNCH_DIR
+                || g.kind == native.VIEW_DIR
+                || check.requires_scope(g.kind) {
+                return Error(
+                    "directory grant variant is not yet supported on target x86_64-pc-windows-msvc",
+                )
+            }
+            if string.is_empty(g.value) || ir.contains_text(g.value, "\0") {
+                return Error("invalid Dir grant path for target x86_64-pc-windows-msvc")
+            }
+            let (off, len) = append_win64_rdata_text(mut rdata, g.value)
+            ir.push(mut explicit_args, EntryDir(off, len, g.read_only))
+            grant_idx += 1
+            continue
+        }
+        if ty == types.ENV {
+            if grant_idx >= list.len(grants)
+                || native.parameter_kind(grants[grant_idx].kind) != check.launch_grant(c, ty) {
+                return Error("entry capability Env requires a matching grant")
+            }
+            let g = view grants[grant_idx]
+            if ir.contains_text(g.value, "\0") {
+                return Error("invalid Env grant pattern for target x86_64-pc-windows-msvc")
+            }
+            let (off, len) = append_win64_rdata_text(mut rdata, g.value)
+            ir.push(mut explicit_args, EntryEnv(off, len))
+            grant_idx += 1
+            continue
+        }
+        let kind_name = if ty == types.EXEC {
             "Exec"
         } else if ty == types.TASKS {
             "Tasks"
@@ -3203,8 +5971,15 @@ pub fn compile_win64_standalone(
     for i in 0u64 .. list.len(reachable) {
         ir.push(mut fn_map, (reachable[i], FN_FIRST_USER + i))
     }
-    let statics = plan_win64_statics(c, bodies, reachable)?
-    let entry_plan = plan_win64_entry(m, c, grants, root_id, bodies[int.widen(root_id)])?
+    let mut statics = plan_win64_statics(c, bodies, reachable)?
+    let entry_plan = plan_win64_entry(
+        m,
+        c,
+        grants,
+        root_id,
+        bodies[int.widen(root_id)],
+        mut statics.rdata,
+    )?
 
     let mut functions: List[
         Win64DirectFunction,
@@ -3230,6 +6005,27 @@ pub fn compile_win64_standalone(
         emit_win32_arg_text()?,
         emit_win32_ct_barrier()?,
         emit_win32_hex_bytes()?,
+        emit_win32_errno()?,
+        emit_win32_join_path()?,
+        emit_win32_fill_stat()?,
+        emit_win32_dir_grant()?,
+        emit_win32_dir_open()?,
+        emit_win32_file_read()?,
+        emit_win32_file_write()?,
+        emit_win32_file_read_at()?,
+        emit_win32_file_write_at()?,
+        emit_win32_file_close()?,
+        emit_win32_dir_stat()?,
+        emit_win32_file_stat()?,
+        emit_win32_dir_mkdir()?,
+        emit_win32_dir_remove()?,
+        emit_win32_env_rules_valid()?,
+        emit_win32_env_match_rule_list()?,
+        emit_win32_env_covers()?,
+        emit_win32_env_value()?,
+        emit_win32_env_len()?,
+        emit_win32_env_name()?,
+        emit_win32_env_narrow()?,
     ]
 
     for i in 0u64 .. list.len(reachable) {
