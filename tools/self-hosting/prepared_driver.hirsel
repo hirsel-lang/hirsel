@@ -1364,11 +1364,6 @@ fn shared_input(
     Some((take i, take s, take h, take m))
 }
 
-fn identify_image(take image: Bytes) -> (Bytes, Bytes) {
-    let digest = standalone.sha256_bytes(image)
-    (take image, take digest)
-}
-
 fn test_failure(request: Request, take why: PrepareError) -> PrepareError {
     if let Tests(
         names,
@@ -1437,19 +1432,15 @@ fn emit_image(
     if request.native.engine != "direct" || !tests && request.native.triple != host_triple() {
         return Error(Compile("incompatible native launch plan"))
     }
+    if !tests && progress.pid == 0 {
+        progress.pid = result.unwrap_or(generation_platform.report_pid(), 0u64)
+    }
     let mut at = stage_start(progress)
     let seeded = seeded_build(launcher, request, fixtures)?
     let inputs = image_inputs(request, fixtures, seeded)
     if let Some(
         (streams, pure, take alone, memory, take image, take digest),
-    ) = reused_image(
-        launcher,
-        request,
-        inputs,
-        unanswered(store, request),
-        keys_settled(store, request),
-        mut progress,
-    ) {
+    ) = reused_image(launcher, request, inputs, None, keys_settled(store, request), mut progress) {
         let cases = reused_cases(launcher, tools, request)?
         stage(mut progress, "inputs", mut at)?
         return Ok((
@@ -1577,6 +1568,11 @@ fn emit_image(
     let mut repeated: Option[Repeated] = None
     let mut installed_run = false
     let mut run_cache: Option[(self_host.BuildCache, Bytes, Bytes)] = None
+    let cacheable_run = !tests
+        && list.is_empty(input.foreign)
+        && request.native.runtime != "recording"
+        && request.native.record_path == None
+        && option.is_none(view request.native.assembly)
     let named = match view request.permissions {
         Granted(given, root) => Some((clone(given), clone(root))),
         Rebound(_, given) if !list.is_empty(given) => Some((clone(given), None)),
@@ -1607,7 +1603,7 @@ fn emit_image(
         }
         worker_grant(entry.streams, request.native) ?=> |why| CheckFailed(clone(why))
         // Foreign archives are separate build inputs outside the source capture.
-        if let Some(pin) = view binding && list.is_empty(input.foreign) {
+        if let Some(pin) = view binding && cacheable_run {
             run_cache = Some(
                 run_image_cache(launcher, request, given, pin) ?=> |why| CheckFailed(clone(why)),
             )
@@ -1618,7 +1614,7 @@ fn emit_image(
     } else {
         worker_grant(entry.streams, request.native) ?=> |why| CheckFailed(clone(why))
     }
-    if option.is_some(staged) && list.is_empty(input.foreign) {
+    if option.is_some(staged) && cacheable_run {
         let mut given = named_grants(request.permissions)
         if let Some(held) = view request.native.reviewed {
             for (name, file) in held.key_files {
@@ -1630,13 +1626,35 @@ fn emit_image(
             run_image_cache(launcher, request, given, "staged") ?=> |why| CheckFailed(clone(why)),
         )
     }
+    if cacheable_run
+        && option.is_none(view run_cache)
+        && !host_exec
+        && !check.grants_has(entry.streams, check.GrantExec)
+        && !check.grants_has(entry.streams, check.GrantHostExec)
+        && !check.grants_has(entry.streams, check.GrantSecret)
+        && !check.grants_has(entry.streams, check.GrantCred)
+        && !check.grants_has(entry.streams, check.GrantCompiler) {
+        run_cache = result
+            .ok(run_image_cache(launcher, request, named_grants(request.permissions), "program"))
+    }
     if let Some((cache, scope, key)) = view run_cache {
         let hit = self_host.cache_lookup(cache, scope, key) ?=> |why| CheckFailed(clone(why))
-        if let Some((take body, _)) = take hit && list.len(body) > 32 {
-            let digest = clone(list.slice(body, 0, 32))
-            let image = clone(list.slice(body, 32, list.len(body)))
+        if let Some((mut image, _)) = take hit && list.len(image) > 32 {
+            let end = list.len(image) - 32
+            let digest = clone(list.slice(image, end, end + 32))
+            list.truncate(mut image, end)
+            note_lookup(mut progress, "run_binary", true, None)
             return Ok((entry.streams, (take image, take digest), None, false, [], None, no_turns()))
         }
+        note_lookup(mut progress, "run_binary", false, None)
+    }
+    if !tests && progress.pid != 0 {
+        progress
+            .observed = observe_tests(
+            compiler_flags_core.Report(phases: true, frames: false, profile: false),
+            false,
+            false,
+        )
     }
     let declared_streams = entry.streams
     generation_platform.enter_phase("check")
@@ -1895,22 +1913,6 @@ fn emit_image(
         Tests(names, _, _) => shared_turns(m, checked, names, grants),
         Member(..) => no_turns(),
     }
-    let mut only = unanswered(store, request)
-    if let Tests(names, _, _) = view request.invocation {
-        let whole = match view only {
-            // Without the other tests, one that takes `Tasks` could start in another shell.
-            Some(missed) => {
-                !check.tests_take_nothing(checked) || !narrow_suite(m, mut checked, names, missed)?
-            },
-            None => true,
-        }
-        if whole {
-            only = None
-        } else if option.is_some(sites) {
-            // The smaller suite numbers its sources by itself.
-            sites = Some(raise_sites(m, checked))
-        }
-    }
     let reusable = option.is_none(foreign)
         && list.is_empty(rights)
         && !lower.host_exec(checked)
@@ -1951,6 +1953,7 @@ fn emit_image(
         }
         saving = Some(take program)
     }
+    code.omit_frames = request.native.release
     code.recording = request.native.runtime == "recording"
     if code.recording {
         let mut plan = string.into_bytes(compiler_flags_core.native_identity(request.native))
@@ -1966,7 +1969,7 @@ fn emit_image(
     code.libraries = replace(mut progress.libraries, native.no_libraries())
     let mut object: Bytes = []
     let (
-        take image,
+        mut image,
         take digest,
     ) = match standalone.compile_for_launch(
         mut code,
@@ -1980,12 +1983,16 @@ fn emit_image(
         // The image of a program with helpers still lacks the path of their directory.
         Ok((take image, take digest)) => if !list.is_empty(digest) {
             (take image, take digest)
+        } else if pin.target != member.Aarch64Darwin {
+            return Error(Compile("missing launch image digest"))
         } else if option.is_some(request.native.starts) {
-            identify_image(take image)
+            let digest = match view code.saved_image {
+                Some(saved) => clone(saved.sha256),
+                None => standalone.sha256_bytes(image),
+            }
+            (take image, take digest)
         } else {
-            if option.is_some(view saving)
-                && option.is_none(view only)
-                && option.is_some(view code.saved_image) {
+            if option.is_some(view saving) && option.is_some(view code.saved_image) {
                 object = clone(image)
             }
             linked_launch(tools, take image)?
@@ -2018,11 +2025,25 @@ fn emit_image(
             turns,
             image,
             digest,
-            only,
+            None,
             reusable,
         )
     }
-    if let Some(program) = view saving && option.is_none(view only) {
+    if let Some(program) = view saving {
+        // Linking replaces the inputs and carries the guard only for test programs.
+        if let Some(named) = view keys {
+            code.inputs.guard = named.guard
+        }
+        if let Observing(active) = view progress.observed && !tests {
+            let stats = view active.all.check
+            let made = compile_stats.rechecked_bodies(stats)
+            let kept = option.unwrap_or(compile_stats.reused_bodies(stats, made), 0u64)
+            note_lookup(mut progress, "run_check", kept > 0, None)
+            note_lookup(mut progress, "run_lowering", code.inputs.replayed > 0, None)
+        }
+        if observing(progress.observed) {
+            note_lookup(mut progress, "linked_image", !code.work.full && code.work.kept > 0, None)
+        }
         if list.is_empty(object) {
             keep_code(program, mut code, image, mut progress)
         } else {
@@ -2030,9 +2051,10 @@ fn emit_image(
         }
     }
     if let Some((cache, scope, key)) = view run_cache {
-        let mut body = clone(digest)
-        list.append(mut body, image)
-        let _ = self_host.cache_store(cache, scope, key, body) ?=> |why| CheckFailed(clone(why))
+        let end = list.len(image)
+        list.append(mut image, digest)
+        let _ = self_host.cache_store(cache, scope, key, image) ?=> |why| CheckFailed(clone(why))
+        list.truncate(mut image, end)
     }
     leave_module(mut progress, request, take m, take input, take standard, take shell)
     Ok((
@@ -2273,12 +2295,12 @@ fn run_image_cache(
     pin: String,
 ) -> Result[(self_host.BuildCache, Bytes, Bytes), String] waits {
     let cache = self_host.cache_open_default(launcher.workspace, launcher, None, None, true)?
-    let scope = standalone.sha256_bytes(b"hirsel.run.installed.v2")
-    let key = installed_run_key(launcher, request, given, pin, scope)
+    let scope = standalone.sha256_bytes(b"hirsel.run.binary.v3")
+    let key = run_image_key(launcher, request, given, pin, scope)
     Ok((take cache, take scope, take key))
 }
 
-fn installed_run_key(
+fn run_image_key(
     launcher: Launcher,
     request: Request,
     specs: List[String],

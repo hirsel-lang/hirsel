@@ -7,6 +7,150 @@ fn in_shell(s: cli.Site, script: String) -> String waits {
     clone(ran.out)
 }
 
+fn image_app(s: cli.Site, source: String) waits {
+    cli.put(s, "app/main.hirsel", source)
+    cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
+    let _ = cli.pass(s, "lock app")
+}
+
+@test
+fn a_run_reuses_the_check_lowering_and_link_across_body_edits(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "run-image")
+    let program = fn(n: u64) -> String {
+        let fixed =
+            #|fn scale(n: u64) -> u64 {
+            #|    let mut total = 0u64
+            #|    for _ in 0u64 .. n { total += 3 }
+            #|    total
+            #|}
+            #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+            #|    let _ = stdout.write(out, "\(scale(value()))\n")
+            #|    Ok(())
+            #|}
+            #|
+        "\(fixed)fn value() -> u64 { \(n) }\n"
+    }
+    image_app(s, program(11))
+    let launch = scoped fn(n: u64) -> List[String] waits {
+        cli.put(s, "progress.jsonl", "")
+        let cmd = "HIRSEL_LAW_REPORT=progress.jsonl HIRSEL_CACHE_DIR=\"$PWD/user-cache\" exec \(cli.image_path(root)) run app --grant Stdout"
+        cli.same("program output", in_shell(s, cmd), "\(n * 3)\n")
+        let raw = cli.get(s, "progress.jsonl")
+        let mut lookups: List[String] = []
+        let mut at = 0u64
+        while let Some((line, next)) = std.string.next_line(raw, at) {
+            at = next
+            region r {
+                let doc = result.unwrap(std.json.parse(r, line))
+                if let Some(name) = cli.text_at(doc, "/lookup") {
+                    let outcome = option.unwrap(cli.text_at(doc, "/outcome"))
+                    list.push(mut lookups, "\(name) \(outcome)")
+                }
+            }
+        }
+        take lookups
+    }
+    let cold = launch(11)
+    assert(list.contains(cold, "run_binary miss") && list.contains(cold, "linked_image miss"))
+    for n in [12u64, 13u64] {
+        cli.put(s, "app/main.hirsel", program(n))
+        let edited = launch(n)
+        for expected in [
+            "run_binary miss",
+            "run_check hit",
+            "run_lowering hit",
+            "linked_image hit",
+        ] {
+            if !list.contains(edited, expected) {
+                fail("missing \(expected) after editing value to \(n)")
+            }
+        }
+        assert(launch(n) == ["run_binary hit"])
+    }
+}
+
+fn cache_hit(doc: std.json.Json, name: String) -> bool {
+    for i in 0u64 .. cli.count_at(doc, "/result/cache") {
+        let at = "/result/cache/\(i)"
+        if cli.text_at(doc, "\(at)/cache") == Some(clone(name)) {
+            return cli.u64_at(doc, "\(at)/hits") == Some(1)
+                && cli.u64_at(doc, "\(at)/misses") == Some(0)
+        }
+    }
+    fail("no \(name) lookup")
+}
+
+fn same_suite(reference: std.json.Json, report: std.json.Json, partial: bool, n: u64) {
+    let names: List[String] = ["first", "middle", "third"]
+    assert(cli.count_at(reference, "/result/tests") == list.len(names))
+    assert(cli.count_at(report, "/result/tests") == list.len(names))
+    for i in 0u64 .. list.len(names) {
+        let at = "/result/tests/\(i)"
+        let name = "local/app@1/main/\(names[i])"
+        let passed = i != 1 || n == 11
+        assert(cli.text_at(reference, "\(at)/definition") == Some(clone(name)))
+        assert(cli.text_at(report, "\(at)/definition") == Some(name))
+        assert(cli.bool_at(reference, "\(at)/passed") == Some(passed))
+        assert(cli.bool_at(report, "\(at)/passed") == Some(passed))
+        assert(cli.text_at(reference, "\(at)/source") == Some("executed"))
+        if partial && i != 1 {
+            assert(cli.text_at(report, "\(at)/source") == Some("cached"))
+            continue
+        }
+        assert(cli.text_at(report, "\(at)/source") == Some("executed"))
+        let status = "\(at)/status"
+        assert(cli.u64_at(report, status) == cli.u64_at(reference, status))
+        for key in ["stdout", "stderr", "failure/kind", "failure/site", "failure/detail"] {
+            let path = "\(at)/\(key)"
+            assert(cli.text_at(report, path) == cli.text_at(reference, path))
+        }
+    }
+}
+
+@test
+fn partial_passes_dispatch_by_name_and_keep_the_whole_suite_image(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "suite-image")
+    let suite = fn(n: u64) -> String {
+        let fixed =
+            #|@test
+            #|fn first() { assert(left() == 1) }
+            #|@test
+            #|fn middle() { assert(edited() < 12) }
+            #|@test
+            #|fn third() { assert(right() == 3) }
+            #|fn left() -> u64 { 1 }
+            #|fn right() -> u64 { 3 }
+            #|
+        "\(fixed)fn edited() -> u64 { \(n) }\n"
+    }
+    image_app(s, suite(10))
+    let line = "test app --all --json --report-phases"
+    let _ = cache_laws.accepted(s, root, line)
+    for n in [12u64, 11u64] {
+        cli.put(s, "app/main.hirsel", suite(n))
+        let all = "\(line) --no-cache"
+        let partial = cache_laws.cached(s, root, line)
+        let again = cache_laws.cached(s, root, all)
+        let cold = cache_laws.with_jobs(s, root, "cold-\(n)", 1, all)
+        let status = if n == 12 {
+            1u8
+        } else {
+            0u8
+        }
+        assert(cold.status == status && partial.status == status && again.status == status)
+        region r {
+            let reference = result.unwrap(std.json.parse(r, cold.out))
+            let changed = result.unwrap(std.json.parse(r, partial.out))
+            let full = result.unwrap(std.json.parse(r, again.out))
+            assert(!cache_hit(reference, "test_binary"))
+            assert(!cache_hit(changed, "test_binary") && cache_hit(changed, "linked_image"))
+            assert(cache_hit(full, "test_binary"))
+            same_suite(reference, changed, true, n)
+            same_suite(reference, full, false, n)
+        }
+    }
+}
+
 /// A save removes old files that no index names and empties the history of an older format,
 /// once nothing has saved there for a day. It keeps newer files, which a save may yet name.
 @test
