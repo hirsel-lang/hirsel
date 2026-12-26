@@ -8,13 +8,18 @@ const HBIN_STRIDE: u64 = 48
 
 const HBIN_MAX_SLOTS: u64 = 1048576
 
+const HBIN_VERSION: u64 = 2
+
+type HbinManifestState = Empty | Sealed(Bytes)
+
 type HbinIndex {
     generation: u64,
     end: u64,
     count: u64,
     live_bytes: u64,
     table: Bytes,
-    manifest: Bytes,
+    manifest: HbinManifestState,
+    forgotten: Map[Inline[u8, 32], bool],
 }
 
 pub opaque type Hbin {
@@ -24,8 +29,23 @@ pub opaque type Hbin {
 
 type HbinLive = Map[Inline[u8, 32], u64]
 
-fn hbin_empty() -> HbinIndex {
-    HbinIndex(generation: 0, end: HBIN_START, count: 0, live_bytes: 0, table: [], manifest: [])
+fn hbin_empty(generation: u64) -> HbinIndex {
+    HbinIndex(
+        generation,
+        end: HBIN_START,
+        count: 0,
+        live_bytes: 0,
+        table: [],
+        manifest: Empty,
+        forgotten: map.new(),
+    )
+}
+
+fn hbin_manifest_len(state: HbinManifestState) -> u64 {
+    match view state {
+        Empty => 0,
+        Sealed(data) => list.len(data),
+    }
 }
 
 fn hbin_read(mut file: HostFile, off: u64, size: u64) -> Option[Bytes] waits {
@@ -46,25 +66,27 @@ fn hbin_read(mut file: HostFile, off: u64, size: u64) -> Option[Bytes] waits {
     Some(take out)
 }
 
-fn hbin_digest(slot: Bytes, table: Bytes, manifest: Bytes) -> Inline[u8, 32] {
+fn hbin_digest(slot: Bytes, table: Bytes, manifest: HbinManifestState) -> Inline[u8, 32] {
     let mut hash = std.sha256.start()
     std.sha256.add(mut hash, slot, 0, HBIN_SLOT - 32)
     std.sha256.add(mut hash, table, 0, list.len(table))
-    std.sha256.add(mut hash, manifest, 0, list.len(manifest))
+    if let Sealed(raw) = view manifest {
+        std.sha256.add(mut hash, raw, 0, list.len(raw))
+    }
     std.sha256.finish(hash)
 }
 
 fn hbin_slot(index: HbinIndex) -> Bytes {
     let mut slot: Bytes = list.with_capacity(HBIN_SLOT)
     list.append(mut slot, b"HirselHB")
-    list.put_word_le(mut slot, 1u64)
+    list.put_word_le(mut slot, HBIN_VERSION)
     list.put_word_le(mut slot, index.generation)
     list.put_word_le(mut slot, index.end)
     list.put_word_le(mut slot, index.end - list.len(index.table))
     list.put_word_le(mut slot, list.len(index.table) / HBIN_STRIDE)
     list.put_word_le(mut slot, index.count)
     list.put_word_le(mut slot, index.live_bytes)
-    list.put_word_le(mut slot, list.len(index.manifest))
+    list.put_word_le(mut slot, hbin_manifest_len(index.manifest))
     list.fill(mut slot, HBIN_SLOT - 32 - list.len(slot), 0)
     let digest = hbin_digest(slot, index.table, index.manifest)
     list.append(mut slot, inline.as_list(digest))
@@ -77,7 +99,7 @@ fn hbin_candidate(
     slot: Bytes,
     which: u64,
 ) -> Option[HbinIndex] waits {
-    if list.slice(slot, 0, 8) != b"HirselHB" || list.word_le(slot, 8) != 1u64 {
+    if list.slice(slot, 0, 8) != b"HirselHB" || list.word_le(slot, 8) != HBIN_VERSION {
         return None
     }
     let generation: u64 = list.word_le(slot, 16)
@@ -92,23 +114,37 @@ fn hbin_candidate(
         || end > size
         || off < HBIN_START
         || off > end
-        || cap == 0
         || cap > HBIN_MAX_SLOTS
-        || cap & (cap - 1) != 0
+        || cap > 0 && cap & (cap - 1) != 0
         || end - off != cap * HBIN_STRIDE
-        || count >= cap
+        || (count == 0) != (cap == 0)
+        || count > 0 && count >= cap
+        || count == 0 && live_bytes != 0
+        || count == 0 && root == 0 && end != HBIN_START
         || root > cache_auth.MAX_PACK_BYTES
         || root > off - HBIN_START
         || live_bytes > off - HBIN_START - root {
         return None
     }
     let table = hbin_read(mut file, off, end - off)?
-    let manifest = hbin_read(mut file, off - root, root)?
+    let manifest = if root == 0 {
+        Empty
+    } else {
+        Sealed(hbin_read(mut file, off - root, root)?)
+    }
     let digest = hbin_digest(slot, table, manifest)
     if inline.as_list(digest) != list.slice(slot, HBIN_SLOT - 32, HBIN_SLOT) {
         return None
     }
-    Some(HbinIndex(generation, end, count, live_bytes, table: take table, manifest: take manifest))
+    Some(HbinIndex(
+        generation,
+        end,
+        count,
+        live_bytes,
+        table: take table,
+        manifest: take manifest,
+        forgotten: map.new(),
+    ))
 }
 
 fn hbin_index(mut file: HostFile, size: u64) -> Option[HbinIndex] waits {
@@ -169,12 +205,13 @@ fn hbin_address(index: HbinIndex, blob: Blob) -> Option[u64] {
     let at = hbin_probe(index.table, blob.0)?
     let off: u64 = list.word_le(index.table, at + 32)
     let len: u64 = list.word_le(index.table, at + 40)
-    let end = index.end - list.len(index.table) - list.len(index.manifest)
+    let end = index.end - list.len(index.table) - hbin_manifest_len(index.manifest)
     if off < HBIN_START
         || off > end
         || len != blob.1
         || len > HISTORY_OBJECT_BYTES
-        || len > end - off {
+        || len > end - off
+        || !map.is_empty(index.forgotten) && map.contains(index.forgotten, blob.0) {
         return None
     }
     Some(off)
@@ -190,10 +227,10 @@ fn hbin_matches(mut arena: Hbin, blob: Blob, data: Bytes) -> bool waits {
     old == data
 }
 
-// Different bytes at the right address. Force the commit to append the repair.
+// Counts and offsets describe the immutable snapshot. Only the writer skips damaged pages.
 fn hbin_forget(mut index: HbinIndex, blob: Blob) {
-    if let Some(field) = hbin_probe(index.table, blob.0) {
-        list.set_word_le(mut index.table, field + 40, int.U64_MAX)
+    if hbin_address(index, blob) != None {
+        map.insert(mut index.forgotten, blob.0, true)
     }
 }
 
@@ -207,6 +244,9 @@ fn hbin_get(mut reader: Hbin, blob: Blob) -> Option[Bytes] waits {
 }
 
 fn hbin_table(count: u64) -> Result[Bytes, String] {
+    if count == 0 {
+        return Ok([])
+    }
     let mut cap = 4u64
     while cap * 2 < count * 3 {
         cap *= 2
@@ -225,7 +265,7 @@ fn hbin_lock(dir: Dir) -> Result[Hbin, String] waits {
         let here = host.stat_file(mut file) ?=> |_| "cannot stat open history"
         let current = host.stat(dir, HBIN) ?=> |_| "cannot stat history"
         if current.inode == here.inode {
-            let index = option.unwrap_or(hbin_index(mut file, here.size), hbin_empty())
+            let index = option.unwrap_or(hbin_index(mut file, here.size), hbin_empty(0))
             return Ok(Hbin(file: take file, index: take index))
         }
         self_host.release_lock(take file)
@@ -241,8 +281,14 @@ fn hbin_write(mut file: HostFile, at: u64, data: Bytes) -> Result[(), String] wa
 // Reordered writes to object bodies are caught independently by hbin_get before use.
 fn hbin_flip(mut file: HostFile, index: HbinIndex) -> Result[(), String] waits {
     let off = index.end - list.len(index.table)
-    hbin_write(mut file, off - list.len(index.manifest), index.manifest)?
-    hbin_write(mut file, off, index.table)?
+    if let Sealed(raw) = view index.manifest {
+        hbin_write(mut file, off - list.len(raw), raw)?
+    }
+    if !list.is_empty(index.table) {
+        hbin_write(mut file, off, index.table)?
+    } else if index.end == HBIN_START && index.generation % 2 == 1 {
+        hbin_write(mut file, HBIN_START - 1, [0])?
+    }
     hbin_write(mut file, (index.generation - 1) % 2 * HBIN_SLOT, hbin_slot(index))?
     Ok(())
 }
@@ -272,7 +318,7 @@ fn hbin_copy(
             copied += n
         }
     }
-    index.end = at + list.len(index.manifest) + list.len(index.table)
+    index.end = at + hbin_manifest_len(index.manifest) + list.len(index.table)
     hbin_flip(mut dest, index)
 }
 
@@ -347,17 +393,36 @@ fn hbin_image(
 
 fn hbin_commit(
     dir: Dir,
+    master: Bytes,
     mut arena: Hbin,
     live: HbinLive,
     objects: Objects,
     output: Option[OutputRef],
     image: Bytes,
-    take manifest: Bytes,
+    encoded: Bytes,
     limit: u64,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
-    if arena.index.generation == int.U64_MAX || list.len(manifest) > cache_auth.MAX_PACK_BYTES {
+    if arena.index.generation == int.U64_MAX {
         return Error("history generation too large")
+    }
+    let next_generation = arena.index.generation + 1
+    if map.is_empty(live) && list.is_empty(encoded) {
+        let mut empty = hbin_empty(next_generation)
+        return hbin_compact(dir, mut arena.file, mut empty)
+    }
+    let manifest = if list.is_empty(encoded) {
+        Empty
+    } else {
+        let scope = hbin_manifest_scope(next_generation)
+        let sealed = cache_auth.seal_record(
+            master,
+            scope,
+            scope,
+            encoded,
+            cache_auth.MAX_PACK_BYTES,
+        )?
+        Sealed(take sealed)
     }
     let mut table = hbin_table(map.len(live))?
     let mut tail = if let Some(saved) = view output {
@@ -391,14 +456,15 @@ fn hbin_commit(
         }
         hbin_slot_at(mut table, at, hash, off, n)
     }
-    let end = tail + list.len(table) + list.len(manifest)
+    let end = tail + list.len(table) + hbin_manifest_len(manifest)
     let mut index = HbinIndex(
-        generation: arena.index.generation + 1,
+        generation: next_generation,
         end,
         count: map.len(live),
         live_bytes,
         table: take table,
         manifest: take manifest,
+        forgotten: map.new(),
     )
     let dead = tail - HBIN_START - live_bytes
     let pressure = end >= limit - limit / 10
@@ -409,37 +475,22 @@ fn hbin_commit(
     hbin_flip(mut arena.file, index)
 }
 
-fn hbin_manifest(
-    store: self_host.BuildCache,
-    generation: u64,
-    data: Bytes,
-) -> Result[Bytes, String] {
-    let scope = history_scope()
-    let sealed = cache_auth.seal_record(
-        store.master,
-        scope,
-        scope,
-        data,
-        cache_auth.MAX_PACK_BYTES,
-    )?
-    let mut raw: Bytes = list.with_capacity(24 + list.len(sealed))
+fn hbin_manifest_scope(generation: u64) -> Bytes {
+    let mut raw = history_scope()
     list.put_word_le(mut raw, generation)
-    list.put_word_le(mut raw, list.len(sealed))
-    list.put_word_le(mut raw, 0u64)
-    list.append(mut raw, sealed)
-    Ok(take raw)
+    cache_auth.inline32_to_bytes(std.sha256.hash(raw))
 }
 
-fn hbin_unseal(store: self_host.BuildCache, raw: Bytes) -> Option[Bytes] {
-    if list.len(raw) < 24 || list.word_le(raw, 8) != list.len(raw) - 24 {
+fn hbin_unseal(store: self_host.BuildCache, index: HbinIndex) -> Option[Bytes] {
+    let Sealed(raw) = view index.manifest else {
         return None
     }
-    let scope = history_scope()
+    let scope = hbin_manifest_scope(index.generation)
     match cache_auth.open_sealed_record(
         store.master,
         scope,
         scope,
-        clone(list.slice(raw, 24, list.len(raw))),
+        clone(raw),
         cache_auth.MAX_PACK_BYTES,
     ) {
         Ok(take raw) => Some(take raw),
@@ -463,6 +514,7 @@ fn hbin_reject(store: self_host.BuildCache, generation: u64, blob: Blob) waits {
     let mut timed = compile_stats.sections(false)
     let _ = hbin_commit(
         dir,
+        store.master,
         mut writer,
         map.new(),
         map.new(),
@@ -483,9 +535,25 @@ type ImageSave {
 // rebuilt instead of being decoded as a different layout.
 const IMAGE_SLOTS_VERSION: u64 = 3
 
-fn slot_put_count(mut raw: Bytes, n: u64) {
+const SLOT_MAX_SECTIONS: u64 = 1024
+
+const SLOT_MAX_DEFINITIONS: u64 = 4096
+
+fn slot_put_count(mut raw: Bytes, n: u64, limit: u64) -> Result[(), String] {
+    if n > limit {
+        return Error("image slot count \(n) exceeds limit \(limit)")
+    }
     let count: u32 = int.narrow(n)
     list.put_word_le(mut raw, count)
+    Ok(())
+}
+
+fn slot_take_count(raw: Bytes, mut at: u64, limit: u64) -> Result[u64, std.codec.DecodeError] {
+    let n: u64 = int.widen(std.codec.take_u32(raw, mut at)?)
+    if n > limit {
+        return Error(std.codec.Value(at))
+    }
+    Ok(n)
 }
 
 fn slot_put_symbol(mut raw: Bytes, symbol: member.Symbol) {
@@ -540,8 +608,8 @@ fn slot_take_digest(raw: Bytes, mut at: u64) -> Result[Inline[u32, 8], std.codec
     Ok(digest)
 }
 
-fn slot_put_sections(mut raw: Bytes, sections: List[member.Section]) {
-    slot_put_count(mut raw, list.len(sections))
+fn slot_put_sections(mut raw: Bytes, sections: List[member.Section]) -> Result[(), String] {
+    slot_put_count(mut raw, list.len(sections), SLOT_MAX_SECTIONS)?
     for section in sections {
         list.push(
             mut raw,
@@ -555,16 +623,14 @@ fn slot_put_sections(mut raw: Bytes, sections: List[member.Section]) {
         list.put_word_le(mut raw, section.len)
         list.put_word_le(mut raw, section.zero)
     }
+    Ok(())
 }
 
 fn slot_take_sections(
     raw: Bytes,
     mut at: u64,
 ) -> Result[List[member.Section], std.codec.DecodeError] {
-    let n: u64 = int.widen(std.codec.take_u32(raw, mut at)?)
-    if n > 1024 {
-        return Error(std.codec.Value(at))
-    }
+    let n = slot_take_count(raw, mut at, SLOT_MAX_SECTIONS)?
     let mut out: List[member.Section] = list.with_capacity(n)
     for _ in 0u64 .. n {
         let role = std.codec.take_u8(raw, mut at)?
@@ -586,22 +652,20 @@ fn slot_take_sections(
     Ok(take out)
 }
 
-fn slot_put_definitions(mut raw: Bytes, defs: List[(member.Symbol, u64)]) {
-    slot_put_count(mut raw, list.len(defs))
+fn slot_put_definitions(mut raw: Bytes, defs: List[(member.Symbol, u64)]) -> Result[(), String] {
+    slot_put_count(mut raw, list.len(defs), SLOT_MAX_DEFINITIONS)?
     for (symbol, at) in defs {
         slot_put_symbol(mut raw, symbol)
         list.put_word_le(mut raw, at)
     }
+    Ok(())
 }
 
 fn slot_take_definitions(
     raw: Bytes,
     mut at: u64,
 ) -> Result[List[(member.Symbol, u64)], std.codec.DecodeError] {
-    let n: u64 = int.widen(std.codec.take_u32(raw, mut at)?)
-    if n > 4096 {
-        return Error(std.codec.Value(at))
-    }
+    let n = slot_take_count(raw, mut at, SLOT_MAX_DEFINITIONS)?
     let mut out: List[(member.Symbol, u64)] = list.with_capacity(n)
     for _ in 0u64 .. n {
         let symbol = slot_take_symbol(raw, mut at)?
@@ -611,7 +675,7 @@ fn slot_take_definitions(
     Ok(take out)
 }
 
-fn slot_put_row(mut raw: Bytes, row: layout.Slot, page: Bytes) {
+fn slot_put_row(mut raw: Bytes, row: layout.Slot, page: Bytes) -> Result[(), String] {
     slot_put_symbol(mut raw, row.origin)
     list.put_word_le(mut raw, row.code_off)
     list.put_word_le(mut raw, row.code_len)
@@ -619,8 +683,8 @@ fn slot_put_row(mut raw: Bytes, row: layout.Slot, page: Bytes) {
     slot_put_digest(mut raw, row.digest)
     slot_put_digest(mut raw, row.code_key)
     slot_put_digest(mut raw, row.lines)
-    slot_put_sections(mut raw, row.sections)
-    slot_put_definitions(mut raw, row.definitions)
+    slot_put_sections(mut raw, row.sections)?
+    slot_put_definitions(mut raw, row.definitions)?
     if let Some(span) = row.packed {
         list.append(mut raw, list.slice(page, span.start, span.end))
     } else {
@@ -659,6 +723,7 @@ fn slot_put_row(mut raw: Bytes, row: layout.Slot, page: Bytes) {
         },
         None => list.push(mut raw, 0u8),
     }
+    Ok(())
 }
 
 fn slot_take_bool(raw: Bytes, mut at: u64) -> Result[bool, std.codec.DecodeError] {
@@ -743,10 +808,10 @@ fn slot_match_digest(raw: Bytes, mut at: u64, want: Inline[u32, 8]) -> bool {
 }
 
 fn slot_match_sections(raw: Bytes, mut at: u64, want: List[member.Section]) -> bool {
-    let Ok(count) = std.codec.take_u32(raw, mut at) else {
+    let Ok(n) = slot_take_count(raw, mut at, SLOT_MAX_SECTIONS) else {
         return false
     }
-    if int.widen(count) != list.len(want) {
+    if n != list.len(want) {
         return false
     }
     for section in want {
@@ -785,10 +850,10 @@ fn slot_match_sections(raw: Bytes, mut at: u64, want: List[member.Section]) -> b
 }
 
 fn slot_match_definitions(raw: Bytes, mut at: u64, want: List[(member.Symbol, u64)]) -> bool {
-    let Ok(count) = std.codec.take_u32(raw, mut at) else {
+    let Ok(n) = slot_take_count(raw, mut at, SLOT_MAX_DEFINITIONS) else {
         return false
     }
-    if int.widen(count) != list.len(want) {
+    if n != list.len(want) {
         return false
     }
     for (symbol, value) in want {
@@ -922,8 +987,8 @@ fn same_slots(raw: Bytes, rows: List[layout.Slot]) -> Result[bool, std.codec.Dec
         return Ok(false)
     }
     let mut at = 8u64
-    let n: u64 = int.widen(std.codec.take_u32(raw, mut at)?)
-    if n != list.len(rows) {
+    let n = slot_take_count(raw, mut at, layout.SLOT_PAGE)?
+    if n == 0 || n != list.len(rows) {
         return Ok(false)
     }
     for row in rows {
@@ -963,9 +1028,9 @@ fn hbin_save_rows(
         }
         let mut raw: Bytes = []
         list.put_word_le(mut raw, IMAGE_SLOTS_VERSION)
-        slot_put_count(mut raw, list.len(part))
+        slot_put_count(mut raw, list.len(part), layout.SLOT_PAGE)?
         for row in part {
-            slot_put_row(mut raw, row, part[0].page)
+            slot_put_row(mut raw, row, part[0].page)?
         }
         if list.len(raw) > HISTORY_OBJECT_BYTES {
             return Error("image slots too large")
@@ -1002,11 +1067,10 @@ fn hbin_decode_rows(
             return false
         }
         let mut at = 8u64
-        let Ok(n32) = std.codec.take_u32(raw, mut at) else {
+        let Ok(n) = slot_take_count(raw, mut at, layout.SLOT_PAGE) else {
             return false
         }
-        let n: u64 = int.widen(n32)
-        if n == 0 || n > layout.SLOT_PAGE || end != list.len(batch) && n != layout.SLOT_PAGE {
+        if n == 0 || end != list.len(batch) && n != layout.SLOT_PAGE {
             return false
         }
         let first = list.len(rows)
