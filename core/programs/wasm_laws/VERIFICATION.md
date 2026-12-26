@@ -150,3 +150,16 @@ and `tgrow`.
 | Tests of `wasm_laws` | The `clock` result of FW3 and FW12 for `k` = 10. |
 | The installed `tape-laws` | The refusal of FW17, and a tape made with another module. |
 | No harness | FW8, FW9, FW18 to FW20, FW29, and the refusals of FW1 to FW4 not named above. |
+
+## Host allocator
+
+The `allocator` package uses `guest.wat` with a private imported memory,
+a heap-base global, an allocator at function slot zero and a second ordinary
+callback. Regenerate it with `wat2wasm guest.wat -o guest.wasm` in that
+directory, copy it to `fixed.wasm` and update both pins. The same bytes also run with guest loan
+placement, a zero base and growth disabled.
+
+The program prints `copy=BB offset=65552` after growing, mutating an exclusive
+loan and copying a packed byte result. The tests repeat the call on one
+instance, probe independent instances, check trapped and rejected allocations,
+and exercise exact byte limits for the state, ranges, and drop.

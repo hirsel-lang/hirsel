@@ -1,51 +1,97 @@
-fn memory_contract(m: WasmModule, table: Imports, name: String, module: String) -> Result[(), AdmissionError] {
-    let Some((lo, hi)) = m.memory else { return Error(Refused("\(module): no memory")) }
+fn memory_contract(
+    m: WasmModule,
+    table: Imports,
+    name: String,
+    module: String,
+) -> Result[(), AdmissionError] {
+    let Some((lo, hi)) = m.memory else {
+        return Error(Refused("\(module): no memory"))
+    }
     let exported = wasm_export_get(m, name)
     if let Some((ns, field, initial, maximum)) = view table.imported {
-        let Some((space, key)) = view m.imported else { return Error(Refused("\(module): missing declared memory import")) }
+        let Some((space, key)) = view m.imported else {
+            return Error(Refused("\(module): missing declared memory import"))
+        }
         let floor: u64 = int.widen(initial)
         let ceiling: u64 = int.widen(maximum)
         let mut duplicate = false
         for row in m.imports {
-            if row.namespace == ns && row.field == field { duplicate = true }
+            if row.namespace == ns && row.field == field {
+                duplicate = true
+            }
         }
-        if space != ns || key != field || duplicate || floor < lo || floor > ceiling || ceiling > hi {
+        if space != ns
+            || key != field
+            || duplicate
+            || floor < lo
+            || floor > ceiling
+            || ceiling > hi {
             return Error(Refused("\(module): incompatible private memory import"))
         }
         if let Some((kind, _)) = exported {
-            if kind != 2 { return Error(Refused("\(module): memory export name collision")) }
+            if kind != 2 {
+                return Error(Refused("\(module): memory export name collision"))
+            }
         }
     } else {
-        if option.is_some(m.imported) { return Error(Refused("\(module): an imported memory")) }
-        let Some((2, _)) = exported else { return Error(Refused("\(module): a memory not exported as \(name)")) }
+        if option.is_some(m.imported) {
+            return Error(Refused("\(module): an imported memory"))
+        }
+        let Some((2, _)) = exported else {
+            return Error(Refused("\(module): a memory not exported as \(name)"))
+        }
     }
     Ok(())
 }
 
-fn allocator_contract(m: WasmModule, table: Imports, module: String) -> Result[(), AdmissionError] {
-    let Some(a) = view table.allocator else { return Ok(()) }
-    if a.heap_base != "" {
-        let Some((3, idx)) = wasm_export_get(m, a.heap_base) else { return Error(Refused("\(module): expected immutable i32 heap base")) }
-        let (ty, mutable) = m.globals[idx]
-        if mutable || ty != 127 { return Error(Refused("\(module): expected immutable i32 heap base")) }
+fn allocator_contract(
+    m: WasmModule,
+    bindings: List[GuestBinding],
+    table: Imports,
+    module: String,
+) -> Result[(), AdmissionError] {
+    let Some(a) = view table.allocator else {
+        return Ok(())
     }
-    let Some((_, max_pages)) = m.memory else { return Error(Refused("\(module): no memory")) }
-    let ceiling: u64 = if let Some((_, _, _, cap)) = view table.imported { int.widen(cap) } else { max_pages }
+    let Some((min_pages, max_pages)) = m.memory else {
+        return Error(Refused("\(module): no memory"))
+    }
+    let (initial, ceiling) = if let Some((_, _, lo, hi)) = view table.imported {
+        (int.widen::[u32, u64](lo), int.widen::[u32, u64](hi))
+    } else {
+        (min_pages, max_pages)
+    }
     let start: u64 = int.widen(a.start)
-    let align = a.alignment
-    if start == 0 || align < 8 || (align & (align-1)) != 0 || a.start % align != 0 || start >= a.end ||
-        a.end > ceiling*65536 || (a.place_inputs && table.loans != "") {
+    if a.heap_base != "" {
+        let Some((3, idx)) = wasm_export_get(m, a.heap_base) else {
+            return Error(Refused("\(module): expected immutable i32 heap base"))
+        }
+        let (ty, mutable, value) = m.globals[idx]
+        if mutable || ty != 127 {
+            return Error(Refused("\(module): expected immutable i32 heap base"))
+        }
+        if value > initial * 65536 || value > start {
+            return Error(Refused("\(module): heap base exceeds initial memory or allocator start"))
+        }
+    }
+    if !source.content.valid_allocator(start, a.end, int.widen(a.alignment))
+        || a.end > ceiling * 65536
+        || (a.place_inputs && table.loans != "") {
         return Error(Refused("\(module): invalid allocator region or placement"))
     }
     let index: u64 = int.widen(a.slot)
-    if index >= list.len(m.imports) { return Error(Refused("\(module): missing allocator import")) }
-    let row = view table.rows[index]
+    if index >= list.len(m.imports) || index >= list.len(bindings) {
+        return Error(Refused("\(module): missing allocator import"))
+    }
+    let row = view bindings[index]
     if row.params != b"\x02" || row.result != 2 || row.requesting || option.is_some(table.state) {
         return Error(Refused("\(module): invalid allocator signature"))
     }
     for segment in m.segments {
         let (lo, hi) = segment
-        if lo < a.end && hi > start { return Error(Refused("\(module): allocator overlaps active data")) }
+        if lo < hi && lo < a.end && hi > start {
+            return Error(Refused("\(module): allocator overlaps active data"))
+        }
     }
     Ok(())
 }
@@ -61,7 +107,9 @@ fn wasm_leb(mut out: Bytes, value: u64) {
 }
 
 fn emit_section(mut out: Bytes, id: u8, data: Bytes) -> Result[(), AdmissionError] {
-    if list.len(data) > 0xffffffff { return Error(Refused("private memory section too large")) }
+    if list.len(data) > 0xffffffff {
+        return Error(Refused("private memory section too large"))
+    }
     list.push(mut out, id)
     wasm_leb(mut out, list.len(data))
     list.append(mut out, data)
@@ -71,11 +119,20 @@ fn emit_section(mut out: Bytes, id: u8, data: Bytes) -> Result[(), AdmissionErro
 // Rebuild only the import list, memory zero and its optional alias.
 // Keep the original module borrowed throughout. No engine output can
 // replace this member in the candidate.
-fn lower_private(raw: Bytes, m: WasmModule, initial: u32, maximum: u32, name: String, mut d: Debit) -> Result[Bytes, AdmissionError] {
+fn lower_private(
+    raw: Bytes,
+    m: WasmModule,
+    initial: u32,
+    maximum: u32,
+    name: String,
+    mut d: Debit,
+) -> Result[Bytes, AdmissionError] {
     let alias = !option.is_some(wasm_export_get(m, name))
-    if string.byte_len(name) > 0xffffffff { return Error(Refused("memory alias too long")) }
-    let bound = list.len(raw)+string.byte_len(name)+48
-    charge(mut d, 3*bound)?
+    if string.byte_len(name) > 0xffffffff {
+        return Error(Refused("memory alias too long"))
+    }
+    let bound = list.len(raw) + string.byte_len(name) + 48
+    charge(mut d, 3 * bound)?
     let mut out: Bytes = list.with_capacity(bound)
     list.append(mut out, list.slice(raw, 0, 8))
     let mut memory = b"\x01\x01"
@@ -115,7 +172,7 @@ fn lower_private(raw: Bytes, m: WasmModule, initial: u32, maximum: u32, name: St
             let mut at = 0u64
             let count = wasm_uint(payload, mut at)?
             let mut entries: Bytes = list.new()
-            wasm_leb(mut entries, count+1)
+            wasm_leb(mut entries, count + 1)
             list.append(mut entries, list.slice(payload, at, list.len(payload)))
             list.append(mut entries, extra)
             emit_section(mut out, 7, entries)?
@@ -124,12 +181,14 @@ fn lower_private(raw: Bytes, m: WasmModule, initial: u32, maximum: u32, name: St
             emit_section(mut out, id, payload)?
         }
     }
-    if insert_memory { emit_section(mut out, 5, memory)? }
+    if insert_memory {
+        emit_section(mut out, 5, memory)?
+    }
     if insert_export {
         let mut entries = b"\x01"
         list.append(mut entries, extra)
         emit_section(mut out, 7, entries)?
     }
-    d.decoded -= 2*bound
+    d.decoded -= 2 * bound
     Ok(take out)
 }

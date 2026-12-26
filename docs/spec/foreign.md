@@ -1143,19 +1143,23 @@ foreign: Some([
   select the instance lifetime (FFI-13). These declarations, together with the
   import bindings, belong to canonical package content and the recipe.
 
-The current compiler reads `symbols`, `file`, `sha256`, `imports`, `instances`,
-`export`, `byte_results` and `imported_memory`. Explicit `memory`, `initialize`,
-`loans` and `allocator` settings still produce
-`foreign.M: Wasm field F is not supported yet` when checking or packing that
-package or a dependent package. Other workspace members are unaffected.
+The compiler reads `symbols`, `file`, `sha256`, `imports`, `instances`, `export`,
+`byte_results`, `imported_memory` and `allocator`. Explicit `memory`, `initialize`
+and `loans` settings remain refused until their corresponding lowering is enabled.
+The compiler checks the declared region when it reads the binding and checks
+the selected import, heap base and active data against the pinned module.
+The [allocator fixture](../../core/programs/wasm_laws/allocator/hirsel.hdata)
+combines these settings with an owned instance and an imported memory.
 
 The [Wasm fixture build](../../core/programs/wasm_laws/build.sh) shows how to produce
 a pinned module. The generated `hirsel inspect --foreign-header P` header uses 32-bit
 linear-memory addresses. `hirsel inspect --foreign-abi P` prints the host ABI.
 Admission ignores custom sections, including `hirsel_abi`, and unrelated exports.
 Both inspection commands take the
-interface's host state from the import targets of its bound modules (FFI-12): with no
-namespace bound it is unit, and when those targets all take one `S` it is `S`. When they
+interface's host state from the ordinary import targets of its bound modules (FFI-12).
+An allocator's private word never becomes a header operand. With a declared
+allocator or no namespace bound the host state is unit. Otherwise, when the
+targets all take one `S` it is `S`. When they
 take more than one state, or there is no target, the state rests on which targets the
 module imports, and both commands refuse rather than read `mut s: S` as a loan.
 
@@ -1289,10 +1293,12 @@ The guest reserves the nonempty region from a nonzero aligned start through
 end exclusive. It must fit the ceiling and exclude active data. Alignment
 is a power of two of at least eight. The runtime checks each allocation
 against current memory, the region, alignment and earlier live allocations.
-State and reservations end with the instance. There is no individual free. The policy, resolved base and input interval
-cost 72 bytes in addition to the 8-byte state. Each live nonempty guest
+State and reservations end with the instance. There is no individual free.
+The policy, resolved base and input interval cost 72 bytes in addition to the
+8-byte state. Each live nonempty guest
 allocation costs 16 bytes. Each nonempty allocation checks existing ranges
-for 1 + floor(log2(existing allocation count + 1)) steps.
+for 1 + floor(log2(existing allocation count + 1)) steps. The input interval
+is part of the fixed 72 bytes. Only guest allocations increase the count.
 
 With `place_inputs`, this target also chooses the loan area before copying,
 with input set to one instead of zero. It cannot coexist with an explicit
@@ -1459,8 +1465,9 @@ resuming or aborting. Reacquire it at each import, including after growth.
 
 **Discarding.** A pre-issue stop leaves the instance untouched and restores
 unissued operands. After entry a guest stop, failure, cancellation or exhausted bound
-aborts the continuation and **discards** the instance. An invalid allocator
-result preserves a stateless instance but discards a stateful one. Release
+aborts the continuation and **discards** the instance. An invalid guest loan-area
+result preserves a stateless instance but discards a stateful one. A host
+allocator owns mutable private state, so its failure discards the instance. Release
 borrows, drop the continuation before its store and clear the entry guard on
 every exit. Deliver results, handles and loan copies only after final settlement
 and the publication checkpoint.
@@ -1705,11 +1712,15 @@ module fails with `Fail("foreign instance discarded")`. Any other pairing of
 mode and key, an unknown mode, and a drop of another module's instance fail
 with `Fail("contained instance mode mismatch")`. These refusals enter nothing.
 
-The 64-byte call descriptor points to a 96-byte module descriptor. After
+The 64-byte call descriptor points to a 152-byte module descriptor. After
 artifact address and length, loan-area name address and length and operations
 address come the immutable import table address at byte 40 and count at 48,
 then the mode byte at 56 and seven zero bytes. Memory and initializer
-name address-length pairs follow at bytes 64 and 80.
+name address-length pairs follow at bytes 64 and 80. Seven words at byte 96
+carry the allocator slot, resolved heap base, start, exclusive end, alignment,
+input placement and growth flags. An absent allocator uses an all-ones slot and
+six zero words. The allocator import row describes the one-argument guest
+signature. The wrapper receives the six host scalar arguments separately.
 Each 64-byte row aligned to 8 bytes holds namespace address and length, field address
 and length, lane-byte address and parameter count, result tag at 48, request
 authority at 49 (0 for a bare reply or 1 for a requesting target), six

@@ -376,6 +376,55 @@ fn wasm_instances(
     Error(ir.cat2(site, ": instances is Task, PerCall or Owned"))
 }
 
+fn wasm_allocator(
+    doc: source.hdata.Document,
+    value: source.hdata.NodeId,
+    site: String,
+) -> Result[Option[source.content.WasmAllocator], String] {
+    let Some(raw) = cfg_option(doc, value, "allocator")? else {
+        return Ok(None)
+    }
+    if !cfg_is(doc, raw, source.hdata.CALL, "Allocator") {
+        return Error(ir.cat2(site, ": allocator must be Allocator"))
+    }
+    if let Error(
+        why,
+    ) = cfg_fields(
+        doc,
+        raw,
+        ["slot", "heap_base", "start", "end", "alignment", "place_inputs", "grow"],
+    ) {
+        return Error(ir.cat3(site, ": ", why))
+    }
+    let slot = cfg_uint(doc, cfg_get(doc, raw, "slot")?, source.number.U32)?
+    let start = cfg_uint(doc, cfg_get(doc, raw, "start")?, source.number.U32)?
+    let end = cfg_uint(doc, cfg_get(doc, raw, "end")?, source.number.U64)?
+    let alignment = cfg_uint(doc, cfg_get(doc, raw, "alignment")?, source.number.U32)?
+    let place = cfg_bool(doc, cfg_get(doc, raw, "place_inputs")?)?
+    let grow = cfg_bool(doc, cfg_get(doc, raw, "grow")?)?
+    let heap_base = if let Some(inner) = cfg_option(doc, raw, "heap_base")? {
+        let name = cfg_text(doc, inner)?
+        if string.is_empty(name) {
+            return Error(ir.cat2(site, ": allocator heap_base must be nonempty"))
+        }
+        take name
+    } else {
+        ""
+    }
+    if !source.content.valid_allocator(start, end, alignment) {
+        return Error(ir.cat2(site, ": invalid allocator region or alignment"))
+    }
+    Ok(Some(source.content.WasmAllocator(
+        slot: ir.narrow(slot),
+        heap_base: take heap_base,
+        start: ir.narrow(start),
+        end: end,
+        alignment: ir.narrow(alignment),
+        place_inputs: place,
+        grow: grow,
+    )))
+}
+
 // The module paths `Package.foreign` lists, each with its code, checked against `sources`,
 // `test_sources` and the other rows. Each row's files are added to `archives`.
 pub fn foreign_modules(
@@ -479,7 +528,7 @@ pub fn foreign_modules(
         ir.push(mut prefixes, (ir.dup(key), ir.dup(symbols)))
         if contained {
             let mut refusal: Option[String] = None
-            for name in ["allocator", "loans", "memory", "initialize"] {
+            for name in ["loans", "memory", "initialize"] {
                 if refusal == None && option.is_some(cfg_option(doc, value, name)?) {
                     refusal = Some(ir.cat4(site, ": Wasm field `", name, "` is not supported yet"))
                 }
@@ -488,6 +537,7 @@ pub fn foreign_modules(
             let byte_results = wasm_byte_results(doc, value, site)?
             let imported_memory = wasm_imported_memory(doc, value, site)?
             let instances = wasm_instances(doc, value, site)?
+            let allocator = wasm_allocator(doc, value, site)?
             // FFI-10's file rule; the module's own shape is FFI-11's, checked when it builds.
             let file = cfg_text(doc, cfg_get(doc, value, "file")?)?
             if !valid_member_path(file, ".wasm") {
@@ -522,6 +572,7 @@ pub fn foreign_modules(
                             exports: take export,
                             results: take byte_results,
                             imported: take imported_memory,
+                            allocator: take allocator,
                             instances: instances,
                         ),
                         refusal: take refusal,
@@ -1039,6 +1090,26 @@ fn guest_declarations(m: source.syntax.Module, row: ForeignUnit) -> Result[(), R
     Ok(())
 }
 
+pub fn allocator_signature(
+    m: source.syntax.Module,
+    tys: List[types.TypeRow],
+    sig: Signature,
+) -> bool {
+    if list.len(sig.params) != 8
+        || sig.result != types.U64
+        || sig.params[0] != types.U64
+        || sig.modes[0] != source.syntax.MUT
+        || guest_memory_parameter(m, tys, sig) != Some(1) {
+        return false
+    }
+    for k in 2u64 .. 8 {
+        if sig.params[k] != types.U32 || sig.modes[k] != source.syntax.PLAIN {
+            return false
+        }
+    }
+    true
+}
+
 // FFI-12: a contained function returns Result[T, foreign.GuestStop] and takes no Dir.
 fn foreign_headers(
     m: source.syntax.Module,
@@ -1153,7 +1224,8 @@ fn foreign_headers(
                 continue
             }
             let mut state = types.NO_TYPE
-            for (_, _, target) in binding.callbacks {
+            for k in 0u64 .. list.len(binding.callbacks) {
+                let target = binding.callbacks[k].2
                 let host = view c.signatures[int.widen(target)]
                 let at = m.functions[int.widen(target)].name
                 let Some(pos) = guest_memory_parameter(m, c.tys, host) else {
@@ -1163,6 +1235,25 @@ fn foreign_headers(
                         "FFI-12",
                         "an import takes mut foreign.GuestMemory after any host state",
                     ))
+                }
+                if let Some(a) = view binding.binding.allocator {
+                    if int.widen(a.slot) == k {
+                        if !allocator_signature(m, c.tys, host) {
+                            return Error(refuse(m, at, "FFI-12", "invalid allocator signature"))
+                        }
+                        if m.functions[int.widen(target)].waits {
+                            return Error(refuse(m, at, "FFI-12", "an allocator cannot wait"))
+                        }
+                        continue
+                    }
+                    if pos != 0 {
+                        return Error(refuse(
+                            m,
+                            at,
+                            "FFI-12",
+                            "other imports of an allocator module require unit host state",
+                        ))
+                    }
                 }
                 let s = if pos == 0 {
                     types.UNIT
@@ -2188,7 +2279,9 @@ pub fn inspect_foreign(
     let c = resolved_headers(entry, mut m)?
     let mut first = 1u64
     for binding in entry.foreign {
-        if int.widen::[u32, u64](binding.unit) == unit && !list.is_empty(binding.callbacks) {
+        if int.widen::[u32, u64](binding.unit) == unit
+            && option.is_none(binding.binding.allocator)
+            && !list.is_empty(binding.callbacks) {
             let target = binding.callbacks[0].2
             if guest_memory_parameter(m, c.tys, c.signatures[int.widen(target)]) == Some(1) {
                 first = 2
@@ -2214,6 +2307,11 @@ pub fn inspect_foreign(
         abi_only || system,
     )) else {
         return Error("invalid foreign header text")
+    }
+    if let Some(a) = view settings.allocator && abi_only {
+        return Ok(
+            "\(rendered)allocator slot=\(a.slot) heap_base=\(a.heap_base) start=\(a.start) end=\(a.end) alignment=\(a.alignment) place_inputs=\(a.place_inputs) grow=\(a.grow)\n",
+        )
     }
     if let SystemCode(symbols) = view code && !abi_only {
         return Ok(ir.cat2(rendered, source.system_plan.describe(symbols.targets, thread)))

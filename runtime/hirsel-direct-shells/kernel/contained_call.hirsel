@@ -22,7 +22,14 @@ type GuestModule {
     memory: u64,
     memory_length: u64,
     initialize: u64,
-    initialize_length: u64
+    initialize_length: u64,
+    allocator_slot: u64,
+    allocator_base: u64,
+    allocator_start: u64,
+    allocator_end: u64,
+    allocator_alignment: u64,
+    allocator_place: u64,
+    allocator_grow: u64
 }
 
 type Loans {
@@ -30,6 +37,159 @@ type Loans {
     steps: u64,
     last: u64,
     any: u64
+}
+
+type GuestAllocator {
+    state: u64,
+    input_start: u64,
+    input_end: u64,
+    ranges: u64,
+    count: u64,
+    capacity: u64,
+    root: u64
+}
+
+// A left-leaning red-black tree. Each 16-byte row holds offset (low bit
+// red), length, and two u32 child indices. Index zero is the black leaf.
+@private_kernel
+fn range_red(rows: u64, index: u64) -> bool noalloc {
+    (rt.load32(rows + 16 * index) & 1) != 0
+}
+
+@private_kernel
+fn range_rotate(rows: u64, root: u64, side: u64) -> u64 noalloc {
+    let a = rows + 16 * root
+    let child = rt.load32(a + side)
+    let b = rows + 16 * child
+    rt.store32(a + side, rt.load32(b + (20 - side)))
+    rt.store32(b + (20 - side), root)
+    rt.store32(b, (rt.load32(b) & 0xfffffffe) | (rt.load32(a) & 1))
+    rt.store32(a, rt.load32(a) | 1)
+    child
+}
+
+@private_kernel
+fn balance_range(rows: u64, index: u64) -> u64 noalloc {
+    let mut root = index
+    let mut p = rows + 16 * root
+    if range_red(rows, rt.load32(p + 12)) && !range_red(rows, rt.load32(p + 8)) {
+        root = range_rotate(rows, root, 12)
+        p = rows + 16 * root
+    }
+    let left = rt.load32(p + 8)
+    if range_red(rows, left) && range_red(rows, rt.load32(rows + 16 * left + 8)) {
+        root = range_rotate(rows, root, 8)
+        p = rows + 16 * root
+    }
+    let l = rows + 16 * rt.load32(p + 8)
+    let r = rows + 16 * rt.load32(p + 12)
+    if (rt.load32(l) & rt.load32(r) & 1) != 0 {
+        rt.store32(l, rt.load32(l) ^ 1)
+        rt.store32(r, rt.load32(r) ^ 1)
+        rt.store32(p, rt.load32(p) ^ 1)
+    }
+    root
+}
+
+@private_kernel
+fn allocator_reserve(ctx: u64, inst: u64, offset: u64, n: u64, input: bool) -> u8 noalloc {
+    let i = rt.borrow(Contained, inst)
+    let module = rt.borrow(GuestModule, i.module)
+    let a = rt.borrow_mut(GuestAllocator, i.allocator)
+    let end = offset + n
+    let mut steps = 1
+    let mut level = a.count + 1
+    while level > 1 {
+        level = level >> 1
+        steps = steps + 1
+    }
+    if offset == 0
+        || offset < module.allocator_start
+        || (offset & (module.allocator_alignment - 1)) != 0
+        || end > rt.load64(guest_context(inst) + 8)
+        || end > module.allocator_end {
+        contained_fail(ctx, i.site, rt.global(text_area), 33)
+    } else if n == 0 {
+        0u8
+    } else if hirsel_core_work_steps(ctx, 0, 0, steps, i.site) != 0u8 {
+        1u8
+    } else {
+        reserve_range(ctx, inst, offset, end, input)
+    }
+}
+
+@private_kernel
+fn reserve_range(ctx: u64, inst: u64, offset: u64, end: u64, input: bool) -> u8 noalloc {
+    let i = rt.borrow(Contained, inst)
+    let a = rt.borrow_mut(GuestAllocator, i.allocator)
+    let mut overlaps = offset < a.input_end && a.input_start < end
+    // With nonzero 8-aligned memory32 offsets there are fewer than 2^29
+    // nodes, so the tree height is below 58. Save link offsets across resize.
+    let path = rt.stack_alloc(512, 8)
+    let mut depth = 0
+    let mut node = a.root
+    while node != 0 && !overlaps {
+        let row = a.ranges + 16 * node
+        let start = rt.load32(row) & 0xfffffffe
+        if offset < start + rt.load32(row + 4) && start < end {
+            overlaps = true
+        }
+        let side = if end <= start {
+            8
+        } else {
+            12
+        }
+        rt.store64(path + depth, 16 * node + side)
+        depth = depth + 8
+        node = rt.load32(row + side)
+    }
+    if overlaps {
+        contained_fail(ctx, i.site, rt.global(text_area), 33)
+    } else if input {
+        a.input_start = offset
+        a.input_end = end
+        0u8
+    } else {
+        let charge = hold_charge(ctx, inst, 16)
+        if charge.ptr == 0 {
+            hirsel_core_raise_capacity(ctx, i.site, charge.requested, charge.available)
+            1u8
+        } else {
+            insert_range(ctx, i.allocator, offset, end - offset, path, depth)
+            0u8
+        }
+    }
+}
+
+@private_kernel
+fn insert_range(ctx: u64, allocator: u64, offset: u64, n: u64, path: u64, length: u64) noalloc {
+    let a = rt.borrow_mut(GuestAllocator, allocator)
+    let mut depth = length
+    if a.count == a.capacity {
+        a.capacity = 2 * a.capacity + 1
+        let fresh = block(ctx, 0, 16 * (a.capacity + 1), 8, 0)
+        if a.ranges != 0 {
+            rt.copy(fresh, a.ranges, 16 * (a.count + 1))
+            discard(a.ranges)
+        } else {
+            rt.zero(fresh, 16)
+        }
+        a.ranges = fresh
+    }
+    a.count = a.count + 1
+    let mut node = a.count
+    let fresh = a.ranges + 16 * node
+    rt.store64(fresh, (n << 32) | offset | 1)
+    rt.store64(fresh + 8, 0)
+    while depth != 0 {
+        depth = depth - 8
+        let link = rt.load64(path + depth)
+        rt.store32(a.ranges + link, node)
+        node = balance_range(a.ranges, link >> 4)
+    }
+    a.root = node
+    let root = a.ranges + 16 * node
+    rt.store32(root, rt.load32(root) & 0xfffffffe)
 }
 
 @private_kernel
@@ -382,21 +542,29 @@ fn run_contained(
     let mut area = 0
     if l.any != 0 {
         rt.store64(words, l.total)
-        let allocator = guest_export(i.image, module.area, module.area_length)
-        if allocator == 0 {
-            let failed = contained_fail(ctx, i.site, rt.global(text_image), 28)
-            status = 3u8
+        if module.allocator_place != 0 {
+            let task = rt.borrow_mut(ContainedTask, rt.borrow(DirectContext, ctx).contained_task)
+            task.active = inst
+            status = call_import(ctx, inst, module.allocator_slot, words, true)
+            task.active = 0
+            area = rt.load64(words) & 0xffffffff
         } else {
-            status = run_guest(ctx, inst, allocator, words)
+            let allocator = guest_export(i.image, module.area, module.area_length)
+            if allocator == 0 {
+                let failed = contained_fail(ctx, i.site, rt.global(text_image), 28)
+                status = 3u8
+            } else {
+                status = run_guest(ctx, inst, allocator, words)
+                area = rt.load64(words) & 0xffffffff
+            }
         }
         if status == 0u8 {
-            area = rt.load64(words) & 0xffffffff
             if area == 0
                 || (area & 7) != 0
                 || area + l.total > rt.load64(vm + 8)
                 || area + l.last > 0xffffffff {
                 status = contained_fail(ctx, i.site, rt.global(text_area), 33)
-                if i.state == 0 {
+                if i.state == 0 && module.allocator_slot == 0xffffffffffffffff {
                     status = 3u8
                 }
             } else {
@@ -492,6 +660,11 @@ fn finish_contained(
             copy_loans_back(d.types, args, d.count, rt.load64(loans + rt.offset_of(Loans, last)))
         }
         rt.store64(out, value)
+    }
+    if i.allocator != 0 {
+        let a = rt.borrow_mut(GuestAllocator, i.allocator)
+        a.input_start = 0
+        a.input_end = 0
     }
     if i.mode == 1 {
         end_instance(ctx, inst, false)
