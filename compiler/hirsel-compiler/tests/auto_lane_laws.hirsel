@@ -476,6 +476,199 @@ fn check_scalar_loops() {
     assert(lane_result(lane_image(auto_body(raw[5])), [], [1, ALL]) == 1)
 }
 
+fn lane_edges(bits: u64) -> List[u64] {
+    let high = 1u64 << (bits - 1)
+    [0, 1, 255, 0xffff, 0x8000, high, high - 1, ALL, 0x76543210fedcba98, 0x95a3]
+}
+
+fn lane_map_memory(link: layout.Link, width: u64, n: u64, k: u64) -> (u64, List[u64]) {
+    let buffer = STACK_TOP - 8192
+    let mut c = cpu(link.image, [HEAP + 8, buffer, n], [], link.starts[0], [HEAP, k], 1000, 2048)
+    let values = lane_edges(width * 8)
+    for i in 0u64 .. n {
+        store_at(mut c, buffer + i * width, width, values[i % list.len(values)])
+    }
+    let status = returned(execute_cpu(mut c))[1]
+    (status, clone(list.slice(c.mem, 1023, 1093)))
+}
+
+fn check_lane_map(ty: String, width: u64, expr: String, op: machine.PackOp, by: Option[u64]) {
+    let raw = cost_bodies(
+        "fn f(mut xs: List[\(ty)], k: \(ty)) {\nfor i in 0u64 .. list.len(xs) { xs[i] = \(expr) }\n}\n",
+    )
+    let b = auto_body(raw[0])
+    if by != Some(0) && packs(b, op) != 2 {
+        fail("missing packed \(ty) \(expr)\n\(graph.print(b))")
+    }
+    if let Some(count) = by && count != 0 {
+        let mut seen = 0u64
+        for block in plan_of(b).blocks {
+            for step in block.ops {
+                if let machine.Pack(op: p, count: n, ..) = step && p == op {
+                    assert(n == Some(count))
+                    seen += 1
+                }
+            }
+        }
+        assert(seen == 2)
+    }
+    let scalar = lane_image(raw[0])
+    let packed = lane_image(b)
+    for n in 0u64 .. 68 {
+        let want = lane_map_memory(scalar, width, n, 0x715b)
+        if want.0 != 0 || lane_map_memory(packed, width, n, 0x715b) != want {
+            fail("\(ty) \(expr) differs at length \(n)")
+        }
+    }
+}
+
+@test
+fn halfword_maps_and_folds_match_scalar_at_every_tail() {
+    for ty in ["u16", "i16"] {
+        check_lane_map(ty, 2, "int.wrapping_add(xs[i], k)", machine.PackAddI16, None)
+        check_lane_map(ty, 2, "int.wrapping_sub(xs[i], k)", machine.PackSubI16, None)
+        check_lane_map(ty, 2, "int.wrapping_mul(xs[i], k)", machine.PackMulI16, None)
+        check_lane_map(ty, 2, "xs[i] ^ k", machine.PackXor, None)
+        let raw = cost_bodies(
+            "fn sum(xs: List[\(ty)]) -> \(ty) {\nlet mut n = 7\(ty)\nfor x in xs { n = int.wrapping_add(x, n) }\nn\n}\n",
+        )
+        let b = auto_body(raw[0])
+        assert(packs(b, machine.PackAddI16) >= 2)
+        let packed = lane_image(b)
+        let scalar = lane_image(raw[0])
+        let values = lane_edges(16)
+        for n in 0u64 .. 68 {
+            let mut heap: List[u64] = [HEAP + 16, n]
+            for i in 0u64 .. n {
+                if i % 4 == 0 {
+                    list.push(mut heap, 0)
+                }
+                heap[2 + i / 4] |= (values[i % list.len(values)] & 65535) << (16 * (i % 4))
+            }
+            assert(lane_result(packed, heap, [HEAP]) == lane_result(scalar, heap, [HEAP]))
+        }
+    }
+}
+
+@test
+fn constant_shift_maps_match_scalar_at_every_tail() {
+    for (
+        ty,
+        width,
+        left,
+        right,
+    ) in [
+        ("u8", 1u64, machine.PackShlI16, machine.PackShrI16),
+        ("u16", 2u64, machine.PackShlI16, machine.PackShrI16),
+        ("i16", 2u64, machine.PackShlI16, machine.PackSarI16),
+        ("u32", 4u64, machine.PackShlI32, machine.PackShrI32),
+        ("i32", 4u64, machine.PackShlI32, machine.PackSarI32),
+        ("u64", 8u64, machine.PackShlI64, machine.PackShrI64),
+        ("i64", 8u64, machine.PackShlI64, machine.PackShrI64),
+    ] {
+        for count in [0u64, 1u64, width * 8 - 1] {
+            check_lane_map(ty, width, "xs[i] << \(count)", left, Some(count))
+            check_lane_map(ty, width, "xs[i] >> \(count)", right, Some(count))
+        }
+    }
+}
+
+@test
+fn widening_byte_sums_accumulate_before_truncating() {
+    for (ty, mask) in [("u32", LOW32), ("u64", ALL)] {
+        let raw = cost_bodies(
+            "fn sum(xs: Bytes, seed: \(ty)) -> \(ty) {\nlet mut n = seed\nfor x in xs { let y: \(ty) = int.widen(x)\nn = int.wrapping_add(n, y) }\nn\n}\n",
+        )
+        let b = auto_body(raw[0])
+        if packs(b, machine.PackSadI8) != 2 || packs(b, machine.PackAddI64) < 2 {
+            fail("missing widening \(ty) sum\n\(graph.print(b))")
+        }
+        let packed = lane_image(b)
+        for n in 0u64 .. 68 {
+            let mut heap: List[u64] = [HEAP + 16, n]
+            let mut total = 0u64
+            for i in 0u64 .. n {
+                if i % 8 == 0 {
+                    list.push(mut heap, 0)
+                }
+                let x = if i % 9 < 2 {
+                    i % 9
+                } else {
+                    255u64
+                }
+                heap[2 + i / 8] |= x << (8 * (i % 8))
+                total += x
+            }
+            for seed in [0u64, 65534u64, LOW32 - 1, mask - 1] {
+                let want = int.wrapping_add(seed, total) & mask
+                assert(lane_result(packed, heap, [HEAP, seed]) == want)
+            }
+        }
+        let mut full: List[u64] = [HEAP + 16, 1057]
+        for _ in 0u64 .. 133 {
+            list.push(mut full, ALL)
+        }
+        assert(lane_result(packed, full, [HEAP, 0]) == 1057 * 255)
+    }
+}
+
+@test
+fn unsupported_lane_widths_and_checked_maps_retain_scalar_faults() {
+    let text =
+        #|fn dynamic(mut xs: List[u16], k: u16) {
+        #|    for i in 0u64 .. list.len(xs) { xs[i] = xs[i] >> k }
+        #|}
+        #|fn too_far(mut xs: List[u16]) {
+        #|    for i in 0u64 .. list.len(xs) { xs[i] = xs[i] << 16 }
+        #|}
+        #|fn checked(mut xs: List[u16]) {
+        #|    for i in 0u64 .. list.len(xs) { xs[i] += 1 }
+        #|}
+        #|fn narrow(xs: Bytes) -> u16 {
+        #|    let mut n = 0u16
+        #|    for x in xs { n = int.wrapping_add(n, int.widen::[u8, u16](x)) }
+        #|    n
+        #|}
+        #|fn wider(xs: List[u16]) -> u32 {
+        #|    let mut n = 0u32
+        #|    for x in xs { n = int.wrapping_add(n, int.widen::[u16, u32](x)) }
+        #|    n
+        #|}
+        #|fn bits(xs: Bytes) -> u64 {
+        #|    let mut n = 0u64
+        #|    for x in xs { n = n ^ int.widen::[u8, u64](x) }
+        #|    n
+        #|}
+        #|fn checked_sum(xs: Bytes) -> u32 {
+        #|    let mut n = 0xffffffffu32
+        #|    for x in xs { n += int.widen::[u8, u32](x) }
+        #|    n
+        #|}
+        #|fn mixed(mut xs: List[u16], ys: Bytes) {
+        #|    for i in 0u64 .. list.len(ys) { xs[i] = xs[i] ^ int.widen::[u8, u16](ys[i]) }
+        #|}
+        #|fn widened_shift(mut xs: List[i16]) {
+        #|    for i in 0u64 .. list.len(xs) {
+        #|        let x: i64 = int.widen(xs[i])
+        #|        xs[i] = int.truncate(x >> 17)
+        #|    }
+        #|}
+    let raw = cost_bodies(text)
+    for i in 0u64 .. list.len(raw) {
+        let b = auto_body(raw[i])
+        assert(b.packed.len == 0)
+        if i < 3 {
+            let scalar = lane_image(raw[i])
+            let optimized = lane_image(b)
+            for n in [0u64, 1u64, 17u64, 67u64] {
+                let want = lane_map_memory(scalar, 2, n, 16)
+                assert(lane_map_memory(optimized, 2, n, 16) == want)
+                assert((want.0 & 255 == OVER) == (n > 0 && (i != 2 || n > 3)))
+            }
+        }
+    }
+}
+
 fn run_lane_map(link: layout.Link, dst: u64, src: u64, room: u64, n: u64) -> (u64, List[u64]) {
     let base = STACK_TOP - 8192
     let headers: List[u64] = [HEAP + 8, base + dst, room, base + src, n]
