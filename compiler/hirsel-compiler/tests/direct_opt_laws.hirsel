@@ -2516,6 +2516,270 @@ fn has_bitor_and_eq(b: ir.Body) -> bool {
 }
 
 @test
+fn fuse_comparisons_ordered_points_and_dominated_guards() {
+    let src =
+        #|fn tighter(x: i8) -> bool { x > -45 && x >= -20 }
+        #|fn cut(x: i8) -> bool { x <= 15 && x != 15 }
+        #|fn point(x: i8) -> bool { x < -90 && x == -99 }
+        #|fn sign(x: i8) -> bool { x == -125 || x == 3 }
+        #|fn ruled_out(x: i8) -> i64 {
+        #|    if x < -12 { return 7 }
+        #|    if x <= -13 { return 8 }
+        #|    9
+        #|}
+        #|fn checked(x: i64) -> bool { x < 0 && x - 1 < 0 }
+        #|
+    let done = led_loops(cost_bodies(src))
+    for i in 0u64 .. 5 {
+        assert(count_compares(done[i]) == 1, "comparison \(i): \(count_compares(done[i]))")
+    }
+    assert(has_bitor_and_eq(done[3]))
+    for i in 0u64 .. 5 {
+        for plan in x86_selections(done[i]) {
+            for x in -128i64 .. 128 {
+                let expected: u64 = match i {
+                    0 => if x >= -20 {
+                        1
+                    } else {
+                        0
+                    },
+                    1 => if x < 15 {
+                        1
+                    } else {
+                        0
+                    },
+                    2 => if x == -99 {
+                        1
+                    } else {
+                        0
+                    },
+                    3 => if x == -125 || x == 3 {
+                        1
+                    } else {
+                        0
+                    },
+                    _ => if x < -12 {
+                        7
+                    } else {
+                        9
+                    },
+                }
+                assert(x86_run(plan, [int.truncate(x)]) == (expected, 0))
+            }
+        }
+    }
+    for plan in x86_selections(done[5]) {
+        assert(x86_run(plan, [0]) == (0, 0))
+        assert(x86_run(plan, [1u64 << 63]).1 == OVER)
+    }
+}
+
+@test
+fn joined_word_and_tag_tests_keep_edge_values() {
+    let src =
+        #|type Cell { x: i64, y: i64 }
+        #|fn update(mut cell: Cell, v: i64) -> i64 {
+        #|    cell.x = v
+        #|    if v > 9 { cell.x = 9 }
+        #|    if cell.x < 0 { cell.x = 0 }
+        #|    cell.x
+        #|}
+        #|fn tag(x: f64, y: f64) -> i64 {
+        #|    let result = if float.eq(x, y) { 1i64 } else if float.lt(x, y) { 2 } else { 3 }
+        #|    if result == 1 { -9 } else { result }
+        #|}
+        #|fn indexed(mut xs: Inline[u64, 4], i: u64, j: u64, flag: bool) -> u64 {
+        #|    xs[i] = 4
+        #|    if flag { xs[j] = 7 }
+        #|    xs[i]
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut c = Cell(x: 0, y: 1)
+        #|    assert(update(mut c, -1) == 0 && c.x == 0)
+        #|    assert(update(mut c, 5) == 5 && c.x == 5)
+        #|    assert(update(mut c, 10) == 9 && c.x == 9)
+        #|    let mut xs: Inline[u64, 4] = [0; 4]
+        #|    assert(indexed(mut xs, 2, 2, true) == 7)
+        #|    assert(indexed(mut xs, 2, 1, true) == 4)
+        #|    assert(indexed(mut xs, 2, 4, false) == 4)
+        #|    c.x
+        #|}
+        #|
+    let done = led_loops(cost_bodies(src))
+    let (_, reads, _) = wf_stats(done[0])
+    assert(reads == 0, "joined reads \(reads) \(graph.print(done[0]))")
+    assert(count_compares(done[1]) == 0, "tag compares \(graph.print(done[1]))")
+    let (plan, link) = fp_no_helpers(done[1])
+    let cases: List[
+        (u64, u64, u64),
+    ] = [
+        (0, 1u64 << 63, int.truncate(-9i64)),
+        (0, 0x3ff0000000000000, 2),
+        (0x7ff8000000000034, 0, 3),
+    ]
+    for (x, y, expected) in cases {
+        let args: List[u64] = [x, y]
+        assert(x86_run(plan, args) == (expected, 0))
+        assert(returned(execute(link.image, link.starts[0], args, 1000))[0] == expected)
+    }
+    let mut vm = rn_vm()
+    let addr = rn_alloc_words(mut vm, [0, 1])
+    for v in -12i64 .. 20 {
+        let want: u64 = int.truncate(order.clamp(v, 0, 9))
+        assert(rn_body(mut vm, done, 0, [addr, int.truncate(v)]) == Some([want]))
+        assert(rn_load(vm, addr) == want && rn_load(vm, addr + 8) == 1)
+    }
+    let ran = rn_run_object(src)
+    assert(ran.result == Some([9]) && ran.leaked == 0)
+}
+
+@test
+fn descending_indexes_keep_the_first_failing_access() {
+    let src =
+        #|fn scan(xs: Inline[u64, 8], n: u64) -> u64 {
+        #|    if n == 0 { return 0 }
+        #|    let top = n - 1
+        #|    let mut i = n
+        #|    let mut out = 0u64
+        #|    while i != 0 {
+        #|        i -= 1
+        #|        out = int.wrapping_add(out, xs[top] ^ xs[i])
+        #|    }
+        #|    out
+        #|}
+        #|fn wrap(xs: Inline[u64, 8], n: u64) -> u64 {
+        #|    let mut i = n
+        #|    while i != 0 {
+        #|        i = int.wrapping_sub(i, 2)
+        #|        if xs[n - 1] == xs[i] { return i }
+        #|    }
+        #|    0
+        #|}
+        #|
+    let raw = cost_bodies(src)
+    let done = led_loops(raw)
+    assert(bounds_tests(done[0]) <= 1, "descending bounds \(graph.print(done[0]))")
+    for i in 0u64 .. 2 {
+        let sizes: List[u64] = [0, 1, 2, 7, 8, 9, int.U64_MAX]
+        for n in sizes {
+            let mut a = rn_vm()
+            let mut b = rn_vm()
+            let data: List[u64] = [1, 2, 3, 4, 5, 6, 7, 8]
+            let x = rn_alloc_words(mut a, data)
+            let y = rn_alloc_words(mut b, data)
+            let original = rn_body(mut a, raw, i, [x, n])
+            let optimized = rn_body(mut b, done, i, [y, n])
+            assert(original == optimized && a.status == b.status)
+            if n > 8 || i == 1 && n == 1 {
+                assert(b.status == int.widen(direct.cause_code(ir.Bounds)))
+            }
+        }
+    }
+}
+
+@test
+fn short_circuit_calls_pass_the_zero_result_without_a_saved_literal() {
+    let src =
+        #|fn visit(x: u64, stop: u64) -> bool {
+        #|    if x == 0 { return stop == 0 }
+        #|    visit(x - 1, stop) && visit(x - 1, 0)
+        #|}
+        #|fn main() -> i64 {
+        #|    assert(visit(4, 0) && !visit(4, 1))
+        #|    17
+        #|}
+        #|
+    let bodies = led_loops(cost_bodies(src))
+    let b = view bodies[0]
+    let mut forwarded = false
+    for blk in b.blocks {
+        if let ir.Branch(condition: v, no: no, ..) = blk.term {
+            let args = b.edges[int.widen(no.id)].args
+            if args.len == 1 && b.pool[int.widen(args.start)] == v {
+                forwarded = true
+            }
+        }
+    }
+    assert(forwarded, graph.print(b))
+    let ran = rn_run_object(src)
+    assert(ran.result == Some([17]) && ran.leaked == 0)
+}
+
+@test
+fn comparison_only_trees_reuse_float_operands_and_preserve_unordered() {
+    let src =
+        #|fn relation(x: f64, y: f64) -> u64 {
+        #|    if float.eq(x, y) { return 1 }
+        #|    if float.lt(x, y) { return 2 }
+        #|    if float.lt(y, x) { return 3 }
+        #|    4
+        #|}
+        #|
+    let bodies = led_loops(cost_bodies(src))
+    let b = view bodies[0]
+    let (plan, link) = fp_no_helpers(b)
+    assert(banked(plan.homes, 18))
+    assert(banked(arm_plan_of(b).homes, 32))
+    let cases: List[
+        (u64, u64, u64),
+    ] = [
+        (0, 1u64 << 63, 1),
+        (0, 0x3ff0000000000000, 2),
+        (0x7ff0000000000000, 0, 3),
+        (0x7ff8000000000034, 0, 4),
+        (0, 0xfff8000000000099, 4),
+    ]
+    for (x, y, expected) in cases {
+        let args: List[u64] = [x, y]
+        assert(x86_run(plan, args) == (expected, 0))
+        let actual = returned(execute(link.image, link.starts[0], args, 1000))
+        assert(actual[0] == expected && actual[1] == 0)
+    }
+}
+
+@test
+fn guarded_byte_reuse_observes_writes_and_fallbacks() {
+    let src =
+        #|fn peek(xs: Bytes, i: u64) -> u8 {
+        #|    if i < list.len(xs) { xs[i] } else { 0 }
+        #|}
+        #|fn classify(xs: Bytes, i: u64) -> u64 {
+        #|    if peek(xs, i) == 12 { return 1 }
+        #|    if peek(xs, i) == 45 { return 2 }
+        #|    if peek(xs, i) < 10 { return 3 }
+        #|    4
+        #|}
+        #|fn changed(mut xs: Bytes, i: u64, j: u64) -> u8 {
+        #|    let old = peek(xs, i)
+        #|    xs[j] = 3
+        #|    old ^ peek(xs, i)
+        #|}
+        #|fn different(xs: Bytes, ys: Bytes, i: u64) -> u8 {
+        #|    let a = if i < list.len(xs) { xs[i] } else { 1u8 }
+        #|    let b = if i < list.len(xs) { xs[i] } else { 2u8 }
+        #|    a ^ b ^ peek(ys, i)
+        #|}
+        #|
+    let done = led_loops(cost_bodies(src))
+    let (_, reads, _) = wf_stats(done[1])
+    assert(reads == 3, "guarded reads \(reads) \(graph.print(done[1]))")
+    let mut vm = rn_vm()
+    let xs = rn_make_bytes(mut vm, [12, 45, 99])
+    let ys = rn_make_bytes(mut vm, [99])
+    let slot = rn_alloc_words(mut vm, [xs])
+    let cases: List[(u64, u64)] = [(0, 1), (1, 2), (2, 4), (3, 3), (int.U64_MAX, 3)]
+    for (i, expected) in cases {
+        assert(rn_body(mut vm, done, 1, [xs, i]) == Some([expected]))
+    }
+    assert(rn_body(mut vm, done, 2, [slot, 0, 0]) == Some([15]))
+    assert(rn_body(mut vm, done, 2, [slot, 1, 0]) == Some([0]))
+    assert(rn_body(mut vm, done, 3, [xs, ys, 0]) == Some([99]))
+    assert(rn_body(mut vm, done, 3, [xs, ys, 3]) == Some([3]))
+    assert(rn_body(mut vm, done, 2, [slot, 0, 3]) == None)
+    assert(vm.status == int.widen(direct.cause_code(ir.Bounds)))
+}
+
+@test
 fn fuse_comparisons_range_checks_and_boundaries() {
     let src =
         #|fn is_digit(b: u8) -> bool {

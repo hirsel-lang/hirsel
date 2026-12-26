@@ -2200,6 +2200,132 @@ fn reuse_check_sub(
     }
 }
 
+fn descending_limit(
+    b: ir.Body,
+    f: PrFlow,
+    k: Walk,
+    s: Sums,
+    to: List[u64],
+    facts: Facts,
+    x: u64,
+    t: u64,
+) -> Option[(u64, u64)] {
+    let Some((ir.Sub, counter, step)) = exact_parts(b, to, facts, x) else {
+        return None
+    }
+    let head = facts.enters[counter].0
+    if head == PR_NONE
+        || head == 0
+        || f.exc[head]
+        || list.len(f.preds[head]) != 2
+        || s.root[step] != PR_NONE
+        || s.offset[step] == 0
+        || !pr_dominates(k.idom, head * 2, t * 2) {
+        return None
+    }
+    let args = passed(b, f, to, facts, counter)
+    if list.len(args) != 2 {
+        return None
+    }
+    let (entry, back) = if args[0].1 == x {
+        (args[1], args[0])
+    } else {
+        (args[0], args[1])
+    }
+    if back.1 != x
+        || k.at[entry.0] >= k.at[head]
+        || k.at[back.0] < k.at[head]
+        || !pr_dominates(k.idom, head * 2, back.0 * 2 + 1) {
+        return None
+    }
+    Some((s.root[entry.1], int.wrapping_sub(s.offset[entry.1], s.offset[step])))
+}
+
+fn guarded_comparison(
+    b: ir.Body,
+    f: PrFlow,
+    k: Walk,
+    s: Sums,
+    to: List[u64],
+    facts: Facts,
+    inst: ir.Inst,
+    t: u64,
+) -> Option[bool] {
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = inst else {
+        return None
+    }
+    let (a, c) = (pr_resolve(to, ir.value_name(l)), pr_resolve(to, ir.value_name(r)))
+    let (x, bound, test) = if s.root[c] == PR_NONE {
+        (a, s.offset[c], op)
+    } else if s.root[a] == PR_NONE {
+        (c, s.offset[a], mirrored(op))
+    } else {
+        return None
+    }
+    if s.root[x] == PR_NONE || rw_extend(bound, ty) != bound {
+        return None
+    }
+    let limit = if ty == ir.U64 && (test == ir.Lt || test == ir.Ge) {
+        descending_limit(b, f, k, s, to, facts, x, t)
+    } else {
+        None
+    }
+    if limit == None && !rw_signed(ty) {
+        return None
+    }
+    let mut node = t * 2
+    for _ in 0u64 .. FACT_CLIMB {
+        if node == 0 || node == PR_NONE {
+            break
+        }
+        let d = node / 2
+        let tested = starts_tested(f, node)
+        node = k.idom[node]
+        if !tested {
+            continue
+        }
+        let ir.Branch(condition: v, yes: y, ..) = b.blocks[f.preds[d][0]].term else {
+            continue
+        }
+        let at = facts.at[pr_resolve(to, ir.value_name(v))]
+        if at == PR_NONE {
+            continue
+        }
+        let ir.Compare(op: rel, ty: kind, left: lhs, right: rhs, ..) = b.insts[at] else {
+            continue
+        }
+        if kind != ty {
+            continue
+        }
+        let u = pr_resolve(to, ir.value_name(lhs))
+        let v = pr_resolve(to, ir.value_name(rhs))
+        let (word, bits, cmp) = if s.root[v] == PR_NONE {
+            (u, s.offset[v], rel)
+        } else if s.root[u] == PR_NONE {
+            (v, s.offset[u], mirrored(rel))
+        } else {
+            continue
+        }
+        let holds = if int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id) == d {
+            cmp
+        } else {
+            ir.opposite(cmp)
+        }
+        if holds == ir.Lt && bits <= bound && limit == Some((s.root[word], s.offset[word])) {
+            return Some(test == ir.Lt)
+        }
+        if word == x && rw_extend(bits, ty) == bits {
+            if fuse_and(ty, holds, bits, test, bound) == Some(Always(false)) {
+                return Some(false)
+            }
+            if fuse_and(ty, holds, bits, ir.opposite(test), bound) == Some(Always(false)) {
+                return Some(true)
+            }
+        }
+    }
+    None
+}
+
 fn reuse_pre_inst(
     cur: ir.Body,
     f: PrFlow,
@@ -2219,7 +2345,10 @@ fn reuse_pre_inst(
     }
     reuse_check_sub(cur, f, k.idom, s, to, mut facts, i, t)
     if let ir.Compare(result: r, ..) = cur.insts[i] {
-        let holds = decided(cur, f, k.idom, s, to, facts, cur.insts[i], t)
+        let mut holds = decided(cur, f, k.idom, s, to, facts, cur.insts[i], t)
+        if holds == None {
+            holds = guarded_comparison(cur, f, k, s, to, facts, cur.insts[i], t)
+        }
         if holds != None {
             let bits = if holds == Some(true) {
                 1u64
@@ -2545,6 +2674,72 @@ fn pending_loop_sub(cur: ir.Body, s: Sums, to: List[u64], facts: Facts, i: u64) 
     facts.enters[a].0 != PR_NONE && facts.enters[a].0 != 0 && s.root[c] == PR_NONE
 }
 
+fn joined_read(
+    b: ir.Body,
+    f: PrFlow,
+    k: Walk,
+    s: Sums,
+    gone: List[bool],
+    t: u64,
+) -> Option[(u64, u64, u64, u64)] {
+    if t == 0 || f.exc[t] || b.task_base != 0 || list.len(f.preds[t]) != 2 {
+        return None
+    }
+    let (a, c) = (f.preds[t][0], f.preds[t][1])
+    if a == c
+        || k.at[a] >= k.at[t]
+        || k.at[c] >= k.at[t]
+        || cache_empty(k.left[a])
+        || cache_empty(k.left[c]) {
+        return None
+    }
+    let r = b.blocks[t].insts
+    for i in int.widen(r.start) .. ir.end(r) {
+        if gone[i] {
+            continue
+        }
+        match b.insts[i] {
+            ir.Const(..) | ir.Place(fail: None, ..) | ir.Compare(..) => {}
+            ir.Read(result: v, address: addr) => {
+                let at = touched(b, s, addr, v)?
+                if at.width != 8 || at.index != PR_NONE {
+                    return None
+                }
+                let x = cache_lookup(k.left[a], at)
+                let y = cache_lookup(k.left[c], at)
+                if x != PR_NONE && y != PR_NONE && x != y {
+                    return Some((i, ir.value_name(v), x, y))
+                }
+                return None
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn pass_joined_word(mut w: ir.Body, f: PrFlow, t: u64, result: u64, x: u64, y: u64) {
+    let params = w.blocks[t].params
+    let ps = pr_append(mut w, params, Some(value_of(result)))
+    w.blocks[t].params = ps
+    let mut edges: List[u64] = ir.empty_list()
+    for p in f.preds[t] {
+        rw_term_edges(w, p, mut edges)
+    }
+    for e in edges {
+        let edge = w.edges[e]
+        if int.widen::[u32, u64](edge.target.id) == t {
+            let v = if f.src[e] == f.preds[t][0] {
+                x
+            } else {
+                y
+            }
+            let args = pr_append(mut w, edge.args, Some(value_of(v)))
+            w.edges[e].args = args
+        }
+    }
+}
+
 fn reuse_results(
     b: ir.Body,
     mut owned: Option[ir.Body],
@@ -2694,6 +2889,20 @@ fn reuse_results(
             }
         }
         k.left[t] = take held
+        let joined = match view owned {
+            Some(w) => joined_read(w, f, k, s, gone, t),
+            None => joined_read(b, f, k, s, gone, t),
+        }
+        if let Some((i, result, x, y)) = joined {
+            let mut w = match replace(mut owned, None) {
+                Some(take w) => take w,
+                None => ir.dup(b),
+            }
+            pass_joined_word(mut w, f, t, result, x, y)
+            gone[i] = true
+            any = true
+            owned = Some(take w)
+        }
         let term_edit = match view owned {
             Some(w) => reuse_term(w, f, k, s, to, mut branches, t),
             None => reuse_term(b, f, k, s, to, mut branches, t),
@@ -3418,7 +3627,7 @@ type FuseCmp: plain {
     c: u64
 }
 
-type FusedPlan: plain =
+type FusedPlan: plain + key =
     Always(bool)
     | SingleCmp(op: ir.CompareOp, ty: ir.Int, rhs: u64)
     | SubCmp(op: ir.CompareOp, sub: u64, rhs: u64)
@@ -3517,6 +3726,47 @@ fn fuse_and(
     op2: ir.CompareOp,
     c2: u64,
 ) -> Option[FusedPlan] {
+    if op1 == ir.Eq || op2 == ir.Eq {
+        let (point, op, bound) = if op1 == ir.Eq {
+            (c1, op2, c2)
+        } else {
+            (c2, op1, c1)
+        }
+        if rw_order(op, fuse_less(ty, point, bound), point == bound) {
+            return Some(SingleCmp(op: ir.Eq, ty: ty, rhs: point))
+        }
+        return Some(Always(false))
+    }
+    if fuse_is_lower(op1) && fuse_is_lower(op2) || fuse_is_upper(op1) && fuse_is_upper(op2) {
+        let first = if c1 == c2 {
+            op1 == ir.Gt || op1 == ir.Lt
+        } else {
+            fuse_less(ty, c1, c2) == fuse_is_upper(op1)
+        }
+        if first {
+            return Some(SingleCmp(op: op1, ty: ty, rhs: c1))
+        }
+        return Some(SingleCmp(op: op2, ty: ty, rhs: c2))
+    }
+    if (op1 == ir.Ne) != (op2 == ir.Ne) {
+        let (point, op, bound) = if op1 == ir.Ne {
+            (c1, op2, c2)
+        } else {
+            (c2, op1, c1)
+        }
+        if !rw_order(op, fuse_less(ty, point, bound), point == bound) {
+            return Some(SingleCmp(op: op, ty: ty, rhs: bound))
+        }
+        if point == bound {
+            let strict = if op == ir.Ge {
+                ir.Gt
+            } else {
+                ir.Lt
+            }
+            return Some(SingleCmp(op: strict, ty: ty, rhs: bound))
+        }
+        return None
+    }
     let range_bounds = if fuse_is_lower(op1) && fuse_is_upper(op2) {
         Some((op1, c1, op2, c2))
     } else if fuse_is_lower(op2) && fuse_is_upper(op1) {
@@ -3565,7 +3815,7 @@ fn fuse_and(
         let mask = fuse_width_mask(ty)
         let diff = c1 ^ c2
         let masked_diff = (c1 & mask) ^ (c2 & mask)
-        if diff == masked_diff && diff != 0 && (diff & (diff - 1)) == 0 {
+        if masked_diff != 0 && (masked_diff & (masked_diff - 1)) == 0 {
             return Some(OrCmp(op: ir.Ne, mask: diff, rhs: c1 | c2))
         }
         let max_v = fuse_max(ty)
@@ -4058,6 +4308,136 @@ fn fuse_match_range_arm(
 // 1-bit-diff / contiguous equality disjunctions (`x == c || x == d`), and proven nonwrapping
 // `range_within` double guards (`c <= n && at <= n - c` -> `at + c <= n`) across pure single-pred
 // blocks without speculating memory reads, traps, or differentiated block parameters.
+type GuardedRead: plain + key {
+    condition: ir.ValueId,
+    when_true: bool,
+    base: ir.ValueId,
+    field: u32,
+    index: ir.ValueId,
+    fallback: u64
+}
+
+fn guarded_read(
+    b: ir.Body,
+    f: PrFlow,
+    constants: List[Option[u64]],
+    cond: ir.ValueId,
+    positive: bool,
+    read: ir.EdgeId,
+    other: ir.EdgeId,
+) -> Option[(u64, GuardedRead)] {
+    let mut edge = b.edges[int.widen(read.id)]
+    for _ in 0u64 .. 3 {
+        let t: u64 = int.widen(edge.target.id)
+        if t == 0 || f.exc[t] || list.len(f.preds[t]) != 1 || edge.args.len != 0 {
+            return None
+        }
+        let ir.Jump(out) = b.blocks[t].term else {
+            return None
+        }
+        edge = b.edges[int.widen(out.id)]
+        let r = b.blocks[t].insts
+        if r.len == 0 {
+            continue
+        }
+        if r.len != 6 || edge.args.len != 1 {
+            return None
+        }
+        let i: u64 = int.widen(r.start)
+        let ir.Place(address: a, fail: None) = b.insts[i] else {
+            return None
+        }
+        let ir.Read(result: data, address: header) = b.insts[i + 1] else {
+            return None
+        }
+        let ir.Binary(
+            op: ir.Add,
+            ty: ir.I64 | ir.U64,
+            result: ptr,
+            left: l,
+            right: index,
+            fail: None,
+        ) = b.insts[i + 2] else {
+            return None
+        }
+        let ir.Const(result: zero, bits: 0) = b.insts[i + 3] else {
+            return None
+        }
+        let ir.Place(address: d, fail: None) = b.insts[i + 4] else {
+            return None
+        }
+        let ir.Read(result: v, address: at) = b.insts[i + 5] else {
+            return None
+        }
+        if header != a || data != l || d != at || b.pool[int.widen(edge.args.start)] != v {
+            return None
+        }
+        let h = b.addresses[int.widen(a.id)]
+        let item = b.addresses[int.widen(at.id)]
+        let ir.ValueBase(base) = h.base else {
+            return None
+        }
+        if h.steps.len != 1
+            || item.base != ir.ValueBase(ptr)
+            || item.steps.len != 1
+            || b.steps[int.widen(item.steps.start)] != ir.Byte(zero) {
+            return None
+        }
+        let ir.Field(field) = b.steps[int.widen(h.steps.start)] else {
+            return None
+        }
+        let side = choice_arm(b, f, other)?
+        let fallback = constants[ir.value_name(side.value)]?
+        let join: u64 = int.widen(edge.target.id)
+        if join == 0 || side.join != join || f.exc[join] || list.len(f.preds[join]) != 2 {
+            return None
+        }
+        return Some((
+            join,
+            GuardedRead(
+                condition: cond,
+                when_true: positive,
+                base: base,
+                field: field,
+                index: index,
+                fallback: fallback,
+            ),
+        ))
+    }
+    None
+}
+
+fn prior_guarded_read(
+    b: ir.Body,
+    f: PrFlow,
+    joins: Map[u64, GuardedRead],
+    current: GuardedRead,
+    start: u64,
+) -> Option[ir.ValueId] {
+    let mut t = start
+    for _ in 0u64 .. 4 {
+        let r = b.blocks[t].insts
+        for i in int.widen(r.start) .. ir.end(r) {
+            match b.insts[i] {
+                ir.Const(..)
+                    | ir.Compare(..)
+                    | ir.Binary(fail: None, ..)
+                    | ir.Place(fail: None, ..)
+                    | ir.Read(..) => {}
+                _ => return None,
+            }
+        }
+        if ir.map_get(joins, t) == Some(current) {
+            return Some(ir.param(b, t, 0))
+        }
+        if t == 0 || f.exc[t] || list.len(f.preds[t]) != 1 {
+            return None
+        }
+        t = f.preds[t][0]
+    }
+    None
+}
+
 fn fuse_comparisons(b: ir.Body, f: PrFlow, mut s: Sums) -> Option[ir.Body] {
     let nv: u64 = int.widen(b.values)
     let mut def_inst: List[u64] = ir.empty_list()
@@ -4074,12 +4454,21 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow, mut s: Sums) -> Option[ir.Body] {
             ir.Compare(result: r, ..) | ir.Binary(op: ir.Sub, fail: None, result: r, ..) => {
                 def_inst[ir.value_name(r)] = i
             }
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)]
+                if is_direct_call(row) && row.results.len == 1 {
+                    def_inst[ir.value_name(b.pool[int.widen(row.results.start)])] = i
+                }
+            }
             _ => {}
         }
     }
     let mut consumed: List[bool] = ir.empty_list()
     ir.fill(mut consumed, list.len(b.blocks), false)
     let mut found: List[FuseSite] = ir.empty_list()
+    let mut joins: Map[u64, GuardedRead] = map.new()
+    let mut repeated: List[(u64, u64, ir.ValueId)] = ir.empty_list()
+    let mut zeros: List[(ir.EdgeId, ir.ValueId)] = ir.empty_list()
     let mut rf: Option[FuseRangeFacts] = None
     for p in f.order {
         if consumed[p] {
@@ -4087,6 +4476,33 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow, mut s: Sums) -> Option[ir.Body] {
         }
         let ir.Branch(condition: cond1, yes: e_p_yes, no: e_p_no) = b.blocks[p].term else {
             continue
+        }
+        let at = def_inst[ir.value_name(cond1)]
+        if at != PR_NONE
+            && at >= int.widen(b.blocks[p].insts.start)
+            && at < ir.end(b.blocks[p].insts)
+            && !machine.is_wide(b, cond1) {
+            if let ir.Call(..) = b.insts[at] {
+                let args = b.edges[int.widen(e_p_no.id)].args
+                if args.len == 1
+                    && const_val[ir.value_name(b.pool[int.widen(args.start)])] == Some(0) {
+                    ir.push(mut zeros, (e_p_no, cond1))
+                }
+            }
+        }
+        if b.packed.len == 0 {
+            let read = match guarded_read(b, f, const_val, cond1, true, e_p_yes, e_p_no) {
+                Some(pair) => Some(pair),
+                None => guarded_read(b, f, const_val, cond1, false, e_p_no, e_p_yes),
+            }
+            if let Some((join, key)) = read && join != p {
+                let earlier = prior_guarded_read(b, f, joins, key, p)
+                ir.map_insert(mut joins, join, key)
+                if let Some(v) = earlier {
+                    ir.push(mut repeated, (p, join, v))
+                    continue
+                }
+            }
         }
         let Some(cmp1) = fuse_extract_cmp(b, def_inst, const_val, cond1) else {
             continue
@@ -4157,10 +4573,18 @@ fn fuse_comparisons(b: ir.Body, f: PrFlow, mut s: Sums) -> Option[ir.Body] {
             ir.push(mut found, matched)
         }
     }
-    if list.is_empty(found) {
+    if list.is_empty(found) && list.is_empty(repeated) && list.is_empty(zeros) {
         return None
     }
     let mut w = ir.dup(b)
+    for (no, v) in zeros {
+        let args = pk_pool(mut w, [v])
+        w.edges[int.widen(no.id)].args = args
+    }
+    for (p, join, v) in repeated {
+        let edge = fresh_edge(mut w, join, [v])
+        w.blocks[p].term = ir.Jump(edge)
+    }
     let has_origins = !list.is_empty(w.origins)
     for site in found {
         let (p, mid) = match site {

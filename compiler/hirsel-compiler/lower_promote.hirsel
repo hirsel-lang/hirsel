@@ -482,15 +482,51 @@ fn pr_param_index(b: ir.Body, t: u64, v: ir.ValueId) -> u64 {
     PR_NONE
 }
 
-// The test of an empty block that some edge decides by a constant.
-fn pr_test_of(b: ir.Body, t: u64) -> Option[(ir.ValueId, ir.EdgeId, ir.EdgeId)] {
-    if b.blocks[t].insts.len != 0 {
+fn pr_literal_test(b: ir.Body, t: u64) -> Option[(ir.ValueId, ir.CompareOp, ir.Int, u64)] {
+    let blk = b.blocks[t]
+    if blk.params.len != 1 || blk.insts.len != 2 {
         return None
     }
+    let ir.Branch(condition: v, ..) = blk.term else {
+        return None
+    }
+    let ir.Const(result: c, bits: bits) = b.insts[int.widen(blk.insts.start)] else {
+        return None
+    }
+    let ir.Compare(
+        op: op,
+        ty: ty,
+        result: r,
+        left: l,
+        right: x,
+    ) = b.insts[ir.end(blk.insts) - 1] else {
+        return None
+    }
+    let p = ir.param(b, t, 0)
+    if r != v {
+        return None
+    }
+    if l == p && x == c {
+        return Some((p, op, ty, bits))
+    }
+    if x == p && l == c {
+        return Some((p, mirrored(op), ty, bits))
+    }
+    None
+}
+
+fn pr_test_of(b: ir.Body, t: u64) -> Option[(ir.ValueId, ir.EdgeId, ir.EdgeId)] {
     let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
         return None
     }
-    if pr_param_index(b, t, c) == PR_NONE || y == n {
+    if y == n {
+        return None
+    }
+    if b.blocks[t].insts.len != 0 {
+        let (p, _, _, _) = pr_literal_test(b, t)?
+        return Some((p, y, n))
+    }
+    if pr_param_index(b, t, c) == PR_NONE {
         return None
     }
     Some((c, y, n))
@@ -708,7 +744,29 @@ fn pr_hand_on(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) {
                 }
             }
             if c == p {
-                w.blocks[t].term = ir.Branch(condition: own, yes: y, no: n)
+                if w.blocks[t].insts.len == 0 {
+                    w.blocks[t].term = ir.Branch(condition: own, yes: y, no: n)
+                } else {
+                    let k = ir.end(w.blocks[t].insts) - 1
+                    let ir.Compare(op: op, ty: ty, result: r, left: l, right: x) = w.insts[k] else {
+                        fail("missing parameter comparison")
+                    }
+                    w.insts[k] = ir.Compare(
+                        op: op,
+                        ty: ty,
+                        result: r,
+                        left: if l == p {
+                            own
+                        } else {
+                            l
+                        },
+                        right: if x == p {
+                            own
+                        } else {
+                            x
+                        },
+                    )
+                }
             }
             let e: u64 = int.widen(sides[to].id)
             let s: u64 = int.widen(w.edges[e].target.id)
@@ -767,10 +825,40 @@ fn loop_headers(f: PrFlow) -> List[bool] {
     take headers
 }
 
+fn pr_literal_inputs(b: ir.Body, f: PrFlow, t: u64, consts: Map[u32, u64], depth: u64) -> bool {
+    if depth == 0 || t == 0 || f.exc[t] || list.len(f.preds[t]) > 8 {
+        return false
+    }
+    for p in f.preds[t] {
+        let blk = b.blocks[p]
+        let ir.Jump(out) = blk.term else {
+            return false
+        }
+        let edge = b.edges[int.widen(out.id)]
+        if int.widen::[u32, u64](edge.target.id) != t {
+            continue
+        }
+        if edge.args.len != 1 {
+            return false
+        }
+        let v = b.pool[int.widen(edge.args.start)]
+        if ir.map_get(consts, v.id) == None
+            && (
+                blk.insts.len != 0
+                    || blk.params.len != 1
+                    || ir.param(b, p, 0) != v
+                    || !pr_literal_inputs(b, f, p, consts, depth - 1)
+            ) {
+            return false
+        }
+    }
+    true
+}
+
 fn pr_thread(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) -> bool {
     let mut has_test = false
     for block in w.blocks {
-        if block.insts.len == 0 && block.params.len != 0 {
+        if block.insts.len <= 2 && block.params.len != 0 {
             match block.term {
                 ir.Branch(..) | ir.Switch(..) => {
                     has_test = true
@@ -805,19 +893,69 @@ fn pr_thread(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) -> bool {
             let edge = w.edges[e]
             let t: u64 = int.widen(edge.target.id)
             let blk = w.blocks[t]
-            if blk.insts.len != 0 || edge.args.len != blk.params.len {
+            if edge.args.len != blk.params.len || headers[t] || t == 0 {
                 break
             }
-            let c = match blk.term {
-                ir.Branch(condition: c, ..) | ir.Switch(value: c, ..) => c,
-                _ => break,
+            let mut decision: Option[ir.EdgeId] = None
+            let c = if blk.insts.len != 0 {
+                let Some((p, op, ty, bound)) = pr_literal_test(w, t) else {
+                    break
+                }
+                let ir.Branch(condition: v, yes: y, no: n) = blk.term else {
+                    break
+                }
+                let ir.Const(result: lit, ..) = w.insts[int.widen(blk.insts.start)] else {
+                    break
+                }
+                if uses[ir.value_name(v)] != 1 || uses[ir.value_name(lit)] != 1 {
+                    break
+                }
+                let arg = w.pool[int.widen(edge.args.start)]
+                let Some(bits) = ir.map_get(consts, arg.id) else {
+                    break
+                }
+                if !pr_literal_inputs(w, f, t, consts, 2) {
+                    break
+                }
+                let Ok(holds) = rw_compare(op, ty, bits, bound) else {
+                    break
+                }
+                decision = Some(
+                    if holds {
+                        y
+                    } else {
+                        n
+                    },
+                )
+                p
+            } else {
+                match blk.term {
+                    ir.Branch(condition: c, ..) | ir.Switch(value: c, ..) => c,
+                    ir.Jump(out) if blk.params.len == 1 => {
+                        let after = w.edges[int.widen(out.id)]
+                        if after.args.len != 1
+                            || pr_literal_test(w, int.widen(after.target.id)) == None {
+                            break
+                        }
+                        let arg = w.pool[int.widen(edge.args.start)]
+                        if ir.map_get(consts, arg.id) == None {
+                            break
+                        }
+                        decision = Some(out)
+                        w.pool[int.widen(after.args.start)]
+                    }
+                    _ => break,
+                }
             }
             let i = pr_param_index(w, t, c)
-            if i == PR_NONE || headers[t] {
+            if i == PR_NONE {
                 break
             }
             let mut own: List[u64] = ir.empty_list()
             ir.terminator_uses(w, t, mut own)
+            if blk.insts.len != 0 {
+                ir.push(mut own, ir.value_name(c))
+            }
             let mut private = true
             for j in 0u64 .. int.widen(blk.params.len) {
                 let p = ir.value_name(w.pool[int.widen(blk.params.start) + j])
@@ -833,6 +971,14 @@ fn pr_thread(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) -> bool {
             }
             if !private {
                 break
+            }
+            if let Some(to) = decision {
+                let bypass = pr_bypass(mut w, mut uses, edge, t, to)
+                pr_unused(w, mut uses, edge)
+                w.edges[e] = bypass
+                changed = true
+                hops += 1
+                continue
             }
             let arg = w.pool[int.widen(edge.args.start) + i]
             let Some(bits) = ir.map_get(consts, arg.id) else {
