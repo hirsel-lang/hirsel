@@ -329,6 +329,20 @@ A record reader or `visit_object` callback receives decoded keys in their input 
 chooses which fields to keep. It calls `skip_value` for unknown fields to
 check their syntax without building a DOM.
 
+When you know the keys in advance, use `visit_selected(s, mut c, keys, member)`.
+It calls `member(key, s, mut c)` for every matching field in input order and
+validates and skips the rest. `visit_selected_indexed(s, mut c, keys, member)`
+passes `member(index, s, mut c)` instead. The zero-based index is the first
+position of the decoded name in `keys`. With `["name", "id", "id"]`, both
+`"id"` and `"\u0069d"` give index `1` each time they appear. Use that index
+to store a `read_raw_span` result directly in the corresponding slot.
+
+Both callbacks must consume the current value before returning `Ok(Continue)`.
+Otherwise the visitor returns `Error(Syntax(offset))` at the value's first byte.
+`Ok(Stop)` may leave the value unread. The visitor validates and skips that
+value and the remaining members without calling the callback again. An empty
+key list validates the entire object without invoking the callback.
+
 `size`, `parse`, and cursor readers (`visit_array`, `visit_object`, `list_of`, `record_of`,
 `read_raw`, `read_raw_span`, `skip_value`) share the 128-container nesting limit, counting
 the root container as one. A 129th container returns `Error(Depth)`. The sizing pass checks
