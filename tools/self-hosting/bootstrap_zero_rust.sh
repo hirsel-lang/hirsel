@@ -19,6 +19,20 @@ if [[ ${1:-} == --reader ]]; then
     cd "$root"
     "$seed" lock compiler --frozen --package-store core/vendor
     cp -R compiler core runtime tools docs config proofs "$scratch/"
+    # Only the temporary reader compiles both the seed's captured helpers and
+    # the checkout's. Pin the former by length and digest in its scratch copy.
+    verifiers=${seed%/*}/toolchain/lsp/std@1/src/core@1
+    if [[ -d $verifiers ]]; then
+        for module in verify_hash verify_field verify_ecdsa p256 p384 verify_ed ed25519 verify_rsa rsa; do
+            src=$verifiers/$module.hirsel
+            dst=$scratch/core/core/$module.hirsel
+            cmp -s "$src" "$dst" && continue
+            cp "$src" "$dst"
+            words=$(shasum -a 256 "$dst" | cut -d' ' -f1 | sed -E 's/([0-9a-f]{8})/0x\1,/g')
+            pin="pinned_digest(raw, start, len, $(wc -c <"$dst"), [$words])"
+            edit "$scratch/compiler/hirsel-compiler/check_core.hirsel" "s/\"$module\" => pinned_digest(/\"$module\" => $pin || pinned_digest(/"
+        done
+    fi
     if [[ ${4:-} == --project ]]; then
         mkdir -p "$scratch/compiler/hirsel-git" "$scratch/project/seed-store"
         cp -R compiler/hirsel-source "$scratch/project/"
