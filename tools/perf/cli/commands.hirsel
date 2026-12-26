@@ -487,8 +487,12 @@ const CHANGE_JOB: String = "change"
 /// Why this binary cannot run a phase, or None when `worker` has a producer for it.
 fn unproducible(phase: String, suite: String, shard: String, host: String) -> Option[String] {
     if phase == control.queue.BUILD {
-        return match registry.kit(suite) {
-            Some(_) => None,
+        return match registry.parse_family(suite) {
+            Some(fam) => if registry.family_spec(fam).has_kit {
+                None
+            } else {
+                Some("no native kit recipe for \(suite); kits: \(registry.kit_families())")
+            },
             None => Some("no native kit recipe for \(suite); kits: \(registry.kit_families())"),
         }
     }
@@ -806,13 +810,17 @@ fn night(
                 }
                 admissible(registry.rows(), present, d, ev.host, present)
                     ?=> |why| Invalid("nightly \(ev.dir): \(why)")
+                let (
+                    verified,
+                    errs,
+                ) = decode_local_evidence(d, present, base, "nightly \(ev.dir)", ev.commit, ev.host)
                 let mut attempts: List[Attempted] = list.new()
                 let mut why: List[String] = list.new()
-                for id in present {
-                    match local_run(d, base, "nightly \(ev.dir)", id, ev.commit, ev.host) {
-                        Ok(v) => list.push(mut attempts, single(v)),
-                        Error(e) => list.push(mut why, fail_text(e)),
-                    }
+                for v in verified {
+                    list.push(mut attempts, single(v))
+                }
+                for e in errs {
+                    list.push(mut why, fail_text(e))
                 }
                 string.push(
                     mut text, "measured \(list.len(present)) of \(list.len(f.rows)) rows from \(ev.dir) on \(ev.host)\n",
@@ -958,32 +966,10 @@ pub fn classes(
 /// The kit family a row runs from: its suite, the first segment of its path, the
 /// competing-place or pair kit, or for the HTTP rows the network kit.
 pub fn family_of(row: String) -> String {
-    if option.is_some(suites.pair.case(row)) {
-        return registry.PAIR
+    match registry.classify_row(row) {
+        Some(fam) => registry.family_name(fam),
+        None => clone(row),
     }
-    if option.is_some(suites.sr.competing_place_case(row)) {
-        return registry.COMPETING_PLACE
-    }
-    if option.is_some(suites.sr.tiered_served_case(row)) {
-        return registry.STORE_TIERED_SERVED
-    }
-    if option.is_some(suites.packets.case(row)) {
-        return registry.PACKETS
-    }
-    let b = string.as_bytes(row)
-    for i in 0u64 .. list.len(b) {
-        if b[i] == b'/' {
-            let suite = string.slice(row, 0u64, i)
-            return clone(
-                if suite == "http" {
-                    registry.NETWORK
-                } else {
-                    suite
-                },
-            )
-        }
-    }
-    clone(row)
 }
 
 /// Every (host class, kit family) group the selected rows need, with those rows, in catalog
@@ -1022,7 +1008,10 @@ pub fn received(
     reply: String,
 ) -> Result[(Dir, List[Verified], List[Unrun]), Fail] waits {
     let (ev, _) = control.measure.parse_reply(clone(r), reply) ?=> |why| Producer(why)
-    if !measures(r.family) {
+    let Some(fam) = registry.parse_family(r.family) else {
+        return Error(Invalid("\(r.host) returned \(r.family) evidence, which has no ingestion"))
+    }
+    if !registry.family_spec(fam).measures {
         return Error(Invalid("\(r.host) returned \(r.family) evidence, which has no ingestion"))
     }
     let at = "evidence/\(r.lease)"
@@ -1039,11 +1028,42 @@ pub fn received(
             put(row, name, clone(text))?
         }
     }
-    let (runs, red) = if r.family == registry.LONGLIVED {
-        let (good, red) = longlived_runs(base, r.rows, r.commit)?
-        (at_clock(base, lease_label(r), good)?, red)
-    } else {
-        (local_runs(d, r.rows, base, lease_label(r), r.commit, r.host)?, [])
+    let (runs, red) = match fam {
+        Longlived => {
+            let (good, red) = longlived_runs(base, r.rows, r.commit)?
+            (at_clock(base, lease_label(r), good)?, red)
+        },
+        Awfy
+            | CompetingPlace
+            | Compile
+            | Flows
+            | Multicore
+            | Network
+            | Packets
+            | Pair
+            | PkgRegistry
+            | Portable
+            | Regress
+            | Runtime
+            | Store
+            | StoreTieredServed
+            | Synth
+            | Systems
+            | Ui
+            | WasmHostImports => (
+            local_runs(d, r.rows, base, lease_label(r), r.commit, r.host)?,
+            [],
+        ),
+        Checks
+            | Churn
+            | Clients
+            | CoreStd
+            | Hostcal
+            | Metal
+            | Peers
+            | Search => return Error(Invalid(
+            "\(r.host) returned \(r.family) evidence, which has no ingestion",
+        )),
     }
     Ok((base, runs, red))
 }
@@ -1086,24 +1106,19 @@ fn measured(
     Ok(red)
 }
 
-/// The accepted long-lived rows, ready to record, and the red ones with their reasons.
-fn longlived_runs(
-    base: Dir,
-    rows: List[String],
+fn read_longlived_ran(base: Dir, id: String) -> Result[suites.longlived.Ran, Fail] waits {
+    let dir = std.dir.narrow(base, id) ?=> |_| Invalid("no evidence for \(id)")
+    Ok(suites.longlived.Ran(
+        row: clone(id),
+        status: need_text(dir, "status", 65536u64)?,
+        points: need_text(dir, "points", 16777216u64)?,
+    ))
+}
+
+fn judge_longlived_runs(
+    runs: List[suites.longlived.Ran],
     commit: String,
-) -> Result[(List[Verified], List[Unrun]), Fail] waits {
-    let mut runs: List[suites.longlived.Ran] = []
-    for id in rows {
-        let dir = std.dir.narrow(base, id) ?=> |_| Invalid("no evidence for \(id)")
-        list.push(
-            mut runs,
-            suites.longlived.Ran(
-                row: clone(id),
-                status: need_text(dir, "status", 65536u64)?,
-                points: need_text(dir, "points", 16777216u64)?,
-            ),
-        )
-    }
+) -> Result[(List[Verified], List[Unrun]), Fail] {
     let mut good: List[Verified] = []
     let mut red: List[Unrun] = []
     let results = suites.longlived.judged(runs)
@@ -1126,6 +1141,19 @@ fn longlived_runs(
         }
     }
     Ok((good, red))
+}
+
+/// The accepted long-lived rows, ready to record, and the red ones with their reasons.
+fn longlived_runs(
+    base: Dir,
+    rows: List[String],
+    commit: String,
+) -> Result[(List[Verified], List[Unrun]), Fail] waits {
+    let mut runs: List[suites.longlived.Ran] = []
+    for id in rows {
+        list.push(mut runs, read_longlived_ran(base, id)?)
+    }
+    judge_longlived_runs(runs, commit)
 }
 
 fn longlived_method(id: String) -> Result[model.identity.Method, Fail] {
@@ -1200,36 +1228,19 @@ const WINDOW_WAIT_S: u64 = 1220u64
 
 /// The kit families a box window measures.
 pub fn measures(family: String) -> bool {
-    list.contains(
-        [
-            "store",
-            "awfy",
-            "runtime",
-            "multicore",
-            registry.COMPETING_PLACE,
-            registry.STORE_TIERED_SERVED,
-            registry.COMPILE,
-            registry.SYSTEMS,
-            registry.NETWORK,
-            registry.PACKETS,
-            registry.FLOWS,
-            registry.SYNTH,
-            registry.UI,
-            registry.PKG_REGISTRY,
-            registry.WASM_HOST_IMPORTS,
-            registry.REGRESS,
-            registry.LONGLIVED,
-            registry.PAIR,
-            registry.PORTABLE,
-        ],
-        family,
-    )
+    match registry.parse_family(family) {
+        Some(fam) => registry.family_spec(fam).measures,
+        None => false,
+    }
 }
 
 /// Why no box window measures `row`, or None when one does.
 pub fn no_window(row: String) -> Option[String] {
-    let plan: Result[(), String] = match family_of(row) {
-        "systems" | "network" => match suites.network.load_row(row) {
+    let Some(fam) = registry.classify_row(row) else {
+        return Some("no kit is declared for \(row) rows")
+    }
+    let plan: Result[(), String] = match fam {
+        Systems | Network => match suites.network.load_row(row) {
             Some(l) => match suites.network.unserved(l) {
                 Some(why) => Error(why),
                 None => if suites.network.outpaced(row) {
@@ -1240,74 +1251,74 @@ pub fn no_window(row: String) -> Option[String] {
             },
             None => Error("no kit holds its server and client"),
         },
-        "store" | "competing-place" | "store-tiered-served" => match box_run(row) {
+        Store | CompetingPlace | StoreTieredServed => match box_run(row) {
             Ok(_) => Ok(()),
             Error(why) => Error(why),
         },
-        "awfy" => match runners.awfy.box_run(row, "") {
+        Awfy => match runners.awfy.box_run(row, "") {
             Ok(_) => Ok(()),
             Error(why) => Error(why),
         },
-        "runtime" => match suites.calibration.box_run(row) {
+        Runtime => match suites.calibration.box_run(row) {
             Ok(_) => Ok(()),
             Error(why) => Error(why),
         },
-        "compile" => if row == runners.compile.SIZE || option.is_some(runners.compile.cell(row)) {
+        Compile => if row == runners.compile.SIZE || option.is_some(runners.compile.cell(row)) {
             Ok(())
         } else {
             Error("\(row) has no runner")
         },
-        "longlived" => match suites.longlived.case(row) {
+        Longlived => match suites.longlived.case(row) {
             Some(_) => Ok(()),
             None => Error("\(row) has no runner"),
         },
-        "synth" => match suites.synth.box_case(row) {
+        Synth => match suites.synth.box_case(row) {
             Some(_) => Ok(()),
             None => Error(suites.synth.WHOLE),
         },
-        "ui" => match model.catalog.row_by_id(suites.ui.rows(), row) {
+        Ui => match model.catalog.row_by_id(suites.ui.rows(), row) {
             Some(_) => Ok(()),
             None => Error("unknown UI row"),
         },
-        "pkg-registry" => match model.catalog.row_by_id(suites.pkg_registry.rows(), row) {
+        PkgRegistry => match model.catalog.row_by_id(suites.pkg_registry.rows(), row) {
             Some(_) => Ok(()),
             None => Error("unknown pkg-registry row"),
         },
-        "wasm_host_imports" => match model.catalog.row_by_id(suites.wasm_host_imports.rows(), row) {
+        WasmHostImports => match model.catalog.row_by_id(suites.wasm_host_imports.rows(), row) {
             Some(_) => Ok(()),
             None => Error("wasm_host_imports has no such row"),
         },
-        "packets" => Ok(()),
-        "regress" => match suites.regress.box_run(row) {
+        Packets => Ok(()),
+        Regress => match suites.regress.box_run(row) {
             Ok(_) => Ok(()),
             Error(why) => Error(why),
         },
-        "pair" => Ok(()),
-        "portable" => match suites.portable.unleased(row) {
+        Pair => Ok(()),
+        Portable => match suites.portable.unleased(row) {
             None => Ok(()),
             Some(why) => Error(why),
         },
-        "flows" => if row == runners.flows.WASM {
+        Flows => if row == runners.flows.WASM {
             Ok(())
         } else {
             Error("\(row) has no runner")
         },
-        "multicore" => match suites.multicore.cell(row) {
+        Multicore => match suites.multicore.cell(row) {
             Some(c) => match suites.multicore.unleased(c) {
                 None => Ok(()),
                 Some(why) => Error(why),
             },
             None => Error("\(row) is not a multicore cell"),
         },
-        "hostcal" => Error(
+        Hostcal => Error(
             "its image digest is part of its method, so it needs one fixed program in the kit",
         ),
-        "peers" => Error("no kit holds the SpeedTest comparison it imports or its peer programs"),
-        "metal" => Error("no kit holds the store-transfer Place and the client that drives it"),
-        "clients" => Error("no kit holds the checkouts and the driver of its compiler sessions"),
-        "churn" => Error("the comparison that writes its three receipts is outside this tree"),
-        "search" => Error("no kit holds the search driver and the file trees it searches"),
-        other => Error("no kit is declared for \(other) rows"),
+        Peers => Error("no kit holds the SpeedTest comparison it imports or its peer programs"),
+        Metal => Error("no kit holds the store-transfer Place and the client that drives it"),
+        Clients => Error("no kit holds the checkouts and the driver of its compiler sessions"),
+        Churn => Error("the comparison that writes its three receipts is outside this tree"),
+        Search => Error("no kit holds the search driver and the file trees it searches"),
+        Checks | CoreStd => Error("no kit is declared for \(registry.family_name(fam)) rows"),
     }
     match plan {
         Ok(()) => None,
@@ -1464,16 +1475,20 @@ fn fly(
 /// single build of the compiler and its preparation, so each compile row has its own. Each
 /// portable workload has its own too: the rows of a request fail together.
 pub fn requests(family: String, rows: List[String]) -> List[List[String]] {
-    if family != "compile" && family != registry.PORTABLE {
+    let Some(fam) = registry.parse_family(family) else {
+        return [clone(rows)]
+    }
+    let split = registry.family_spec(fam).request_split
+    if split == Whole {
         return [clone(rows)]
     }
     let mut out: List[List[String]] = list.new()
     let mut keys: List[String] = list.new()
     for id in rows {
-        let key = if family == "compile" {
-            clone(id)
-        } else {
-            suites.portable.workload(id)
+        let key = match split {
+            Whole => clone(id),
+            PerRow => clone(id),
+            PerPortableWorkload => suites.portable.workload(id),
         }
         let mut at = 0u64
         while at < list.len(keys) && keys[at] != key {
@@ -2595,62 +2610,88 @@ pub fn inspect(env: Env, what: String, rest: List[String]) -> Result[Report, Fai
         let (_, t) = census(env, ["diff", clone(rest[0u64]), clone(rest[1u64])])?
         return Ok(said(t))
     }
-    if what == "ui" {
-        let samples = if string.ends_with(rest[0], ".jsonl") {
-            suites.ui.read(need_text(env.data, rest[0], EVIDENCE_MAX)?, "", "", "")
-                ?=> |why| Invalid(why)
-        } else {
-            let (samples, _) = ui_data(open_evidence(env, rest[0])?, "", "")?
-            samples
+    if let Some(fam) = registry.parse_family(what) {
+        match fam {
+            Ui => {
+                let samples = if string.ends_with(rest[0], ".jsonl") {
+                    suites.ui.read(need_text(env.data, rest[0], EVIDENCE_MAX)?, "", "", "")
+                        ?=> |why| Invalid(why)
+                } else {
+                    let (samples, _) = ui_data(open_evidence(env, rest[0])?, "", "")?
+                    samples
+                }
+                let mut text = string.new()
+                for x in samples {
+                    string.push(mut text, "\(x.summary)\n")
+                }
+                return Ok(said(text))
+            },
+            PkgRegistry => {
+                let raw = if string.ends_with(rest[0], ".jsonl") {
+                    need_text(env.data, rest[0], EVIDENCE_MAX)?
+                } else {
+                    need_text(open_evidence(env, rest[0])?, "pkg-registry.jsonl", EVIDENCE_MAX)?
+                }
+                let samples = suites.pkg_registry.read(raw, "", "") ?=> |why| Invalid(why)
+                let mut text = string.new()
+                for x in samples {
+                    string.push(mut text, "\(x.summary)\n")
+                }
+                return Ok(said(text))
+            },
+            Synth => {
+                let data = need_text(env.data, rest[0], EVIDENCE_MAX)?
+                let summary = suites.synth.inspect(data) ?=> |why| Invalid(why)
+                return Ok(said(summary))
+            },
+            WasmHostImports => {
+                let data = need_text(env.data, rest[0], EVIDENCE_MAX)?
+                let samples = suites.wasm_host_imports.read(data) ?=> |why| Invalid(why)
+                let mut text = string.new()
+                for x in samples {
+                    string.push(mut text, x.summary)
+                }
+                return Ok(said(text))
+            },
+            Regress => {
+                let dir = rest[0u64]
+                let receipt = need_text(env.data, "\(dir)/receipt.txt", EVIDENCE_MAX)?
+                let mut traces: List[(String, String)] = list.new()
+                for (_, file, _) in suites.regress.windows() {
+                    list.push(
+                        mut traces,
+                        (clone(file), need_text(env.data, "\(dir)/\(file)", EVIDENCE_MAX)?),
+                    )
+                }
+                let c = suites.regress.check(receipt, traces) ?=> |why| Invalid(why)
+                if c.failed > 0u64 {
+                    return Error(Regression(clone(c.text)))
+                }
+                return Ok(said(c.text))
+            },
+            Awfy
+                | Checks
+                | Churn
+                | Clients
+                | CompetingPlace
+                | Compile
+                | CoreStd
+                | Flows
+                | Hostcal
+                | Longlived
+                | Metal
+                | Multicore
+                | Network
+                | Packets
+                | Pair
+                | Peers
+                | Portable
+                | Runtime
+                | Search
+                | Store
+                | StoreTieredServed
+                | Systems => (),
         }
-        let mut text = string.new()
-        for x in samples {
-            string.push(mut text, "\(x.summary)\n")
-        }
-        return Ok(said(text))
-    }
-    if what == "pkg-registry" {
-        let raw = if string.ends_with(rest[0], ".jsonl") {
-            need_text(env.data, rest[0], EVIDENCE_MAX)?
-        } else {
-            need_text(open_evidence(env, rest[0])?, "pkg-registry.jsonl", EVIDENCE_MAX)?
-        }
-        let samples = suites.pkg_registry.read(raw, "", "") ?=> |why| Invalid(why)
-        let mut text = string.new()
-        for x in samples {
-            string.push(mut text, "\(x.summary)\n")
-        }
-        return Ok(said(text))
-    }
-    if what == "synth" {
-        let data = need_text(env.data, rest[0], EVIDENCE_MAX)?
-        let summary = suites.synth.inspect(data) ?=> |why| Invalid(why)
-        return Ok(said(summary))
-    }
-    if what == "wasm_host_imports" {
-        let data = need_text(env.data, rest[0], EVIDENCE_MAX)?
-        let samples = suites.wasm_host_imports.read(data) ?=> |why| Invalid(why)
-        let mut text = string.new()
-        for x in samples {
-            string.push(mut text, x.summary)
-        }
-        return Ok(said(text))
-    }
-    if what == "regress" {
-        let dir = rest[0u64]
-        let receipt = need_text(env.data, "\(dir)/receipt.txt", EVIDENCE_MAX)?
-        let mut traces: List[(String, String)] = list.new()
-        for (_, file, _) in suites.regress.windows() {
-            list.push(
-                mut traces,
-                (clone(file), need_text(env.data, "\(dir)/\(file)", EVIDENCE_MAX)?),
-            )
-        }
-        let c = suites.regress.check(receipt, traces) ?=> |why| Invalid(why)
-        if c.failed > 0u64 {
-            return Error(Regression(clone(c.text)))
-        }
-        return Ok(said(c.text))
     }
     if what == "capture" {
         return capture(env, rest[0u64], rest[1u64])
@@ -4428,143 +4469,300 @@ fn local_run(
         Ok(x) => x,
         Error(_) => return Error(Invalid("\(label): no evidence for selected row \(id)")),
     }
-    if let Some(_) = suites.pair.case(id) {
-        let x = PairRun(
-            row: clone(id),
-            time: need_text(dir, "time.csv", 16777216u64)?,
-            alloc: need_text(dir, "alloc.csv", 16777216u64)?,
-            banner: need_text(dir, "banner", 65536u64)?,
-        )
-        return Ok(verify_pair(x, commit) ?=> |why| Invalid("\(label): \(why)"))
-    }
-    let family = family_of(id)
-    if family == "multicore" {
-        let cpuinfo = need_text(dir, "cpuinfo", 4194304u64)?
-        let obs = multicore_cell(dir, "\(label) \(id)", id, pin_of(d, host_id)?, cpuinfo)?
-        return Ok(observed(obs[0u64], commit) ?=> |why| Invalid("\(label): \(why)"))
-    }
-    if family == "awfy" {
-        let x = awfy_run(dir, id)?
-        return Ok(verify_awfy(d, host_id, x, commit) ?=> |why| Invalid("\(label): \(why)"))
-    }
-    if family == "runtime" {
-        return Ok(
-            verify_runtime(id, runtime_runs(dir, id)?, commit)
-                ?=> |why| Invalid("\(label): \(why)"),
-        )
-    }
-    if id == runners.compile.SIZE {
-        let record = need_text(dir, "record.json", 65536u64)?
-        return Ok(verify_compiler_size(record, commit) ?=> |why| Invalid("\(label): \(why)"))
-    }
-    if family == "compile" {
-        return verify_compile_local(d, dir, id, commit, host_id)
-    }
-    if family == "synth" {
-        return verify_synth_local(d, dir, id, commit, host_id)
-    }
-    if family == registry.UI {
-        let runs = ui_readings(d, dir, commit, host_id)?
-        if list.len(runs) != 1 || runs[0].row != id {
-            return Error(Invalid("expected only \(id)"))
-        }
-        return Ok(clone(runs[0]))
-    }
-    if family == registry.PKG_REGISTRY {
-        let runs = pkg_registry_readings(d, dir, commit, host_id)?
-        for v in runs {
-            if v.row == id {
-                return Ok(clone(v))
-            }
-        }
-        return Error(Invalid("missing \(id)"))
-    }
-    if family == "wasm_host_imports" {
-        let runs = wasm_readings(d, dir, commit, host_id)?
-        for v in runs {
-            if v.row == id {
-                return Ok(clone(v))
-            }
-        }
-        return Error(Invalid("missing \(id)"))
-    }
-    if family == "regress" {
-        return verify_regress_local(d, dir, id, commit, host_id)
-    }
-    if family == "clients" {
-        return verify_clients_local(d, dir, id, commit, host_id)
-    }
-    if id == runners.flows.WASM {
-        let samples = need_text(dir, "samples.json", 65536u64)?
-        let node = string.from(string.trim(need_text(dir, "node", 256u64)?))
-        return Ok(verify_wasm(samples, node, commit) ?=> |why| Invalid("\(label): \(why)"))
-    }
-    let checked = if family == "hostcal" {
-        let x = HostcalRun(
-            row: clone(id),
-            bundle: host.evidence.Bundle(
-                counts: need_text(dir, "counts", 1048576u64)?,
-                stdout: need_text(dir, "stdout", 1048576u64)?,
-                cpuinfo: need_text(dir, "cpuinfo", 4194304u64)?,
-            ),
-            image: string.from(string.trim(need_text(dir, "image", 256u64)?)),
-            time: read_text(dir, "time", 4096u64)?,
-        )
-        verify_hostcal(d, host_id, x, commit)
-    } else if family == registry.COMPETING_PLACE {
-        let report = need_text(dir, "report", 16777216u64)?
-        verify_competing_place(id, report, need_text(dir, "counts", 65536u64)?, commit)
-    } else if family == registry.STORE_TIERED_SERVED {
-        let report = need_text(dir, "report", 16777216u64)?
-        verify_store_tiered_served(id, report, need_text(dir, "counts", 65536u64)?, commit)
-    } else if family == registry.PACKETS {
-        let report = need_text(dir, "report", 1048576u64)?
-        verify_packets(id, report, need_text(dir, "counts", 65536u64)?, commit)
-    } else if family == "store" {
-        let x = StoreRun(
-            row: clone(id),
-            workload: string.from(string.trim(need_text(dir, "workload", 256u64)?)),
-            response: need_text(dir, "response.json", 67108864u64)?,
-            counts: need_text(dir, "counts", 1048576u64)?,
-            report: match read_text(dir, "report", 1048576u64)? {
-                Some(text) => text,
-                None => string.new(),
-            },
-        )
-        verify_store(x, commit)
-    } else if family == registry.NETWORK || family == "systems" {
-        let x = LoadRun(
-            row: clone(id),
-            client: need_text(dir, "client.json", 67108864u64)?,
-            server_time: need_text(dir, "server.time", 4096u64)?,
-            client_time: need_text(dir, "client.time", 4096u64)?,
-            traced_client: need_text(dir, "traced.json", 67108864u64)?,
-            server_strace: need_text(dir, "server.strace", 65536u64)?,
-            client_strace: need_text(dir, "client.strace", 65536u64)?,
-        )
-        verify_load_run(x, commit)
-    } else {
+    let Some(fam) = registry.classify_row(id) else {
         return Error(Invalid("\(id) takes no local evidence"))
     }
+    let checked = match fam {
+        Pair => {
+            let x = PairRun(
+                row: clone(id),
+                time: need_text(dir, "time.csv", 16777216u64)?,
+                alloc: need_text(dir, "alloc.csv", 16777216u64)?,
+                banner: need_text(dir, "banner", 65536u64)?,
+            )
+            verify_pair(x, commit)
+        },
+        Awfy => {
+            let x = awfy_run(dir, id)?
+            verify_awfy(d, host_id, x, commit)
+        },
+        Runtime => verify_runtime(id, runtime_runs(dir, id)?, commit),
+        Compile => if id == runners.compile.SIZE {
+            let record = need_text(dir, "record.json", 65536u64)?
+            verify_compiler_size(record, commit)
+        } else {
+            return verify_compile_local(d, dir, id, commit, host_id)
+        },
+        Synth => return verify_synth_local(d, dir, id, commit, host_id),
+        Ui => {
+            let runs = ui_readings(d, dir, commit, host_id)?
+            if list.len(runs) != 1 || runs[0].row != id {
+                return Error(Invalid("expected only \(id)"))
+            }
+            return Ok(clone(runs[0]))
+        },
+        PkgRegistry => {
+            let runs = pkg_registry_readings(d, dir, commit, host_id)?
+            for v in runs {
+                if v.row == id {
+                    return Ok(clone(v))
+                }
+            }
+            return Error(Invalid("missing \(id)"))
+        },
+        WasmHostImports => {
+            let runs = wasm_readings(d, dir, commit, host_id)?
+            for v in runs {
+                if v.row == id {
+                    return Ok(clone(v))
+                }
+            }
+            return Error(Invalid("missing \(id)"))
+        },
+        Regress => return verify_regress_local(d, dir, id, commit, host_id),
+        Clients => return verify_clients_local(d, dir, id, commit, host_id),
+        Flows => if id == runners.flows.WASM {
+            let samples = need_text(dir, "samples.json", 65536u64)?
+            let node = string.from(string.trim(need_text(dir, "node", 256u64)?))
+            verify_wasm(samples, node, commit)
+        } else {
+            return Error(Invalid("\(id) takes no local evidence"))
+        },
+        Hostcal => {
+            let x = HostcalRun(
+                row: clone(id),
+                bundle: host.evidence.Bundle(
+                    counts: need_text(dir, "counts", 1048576u64)?,
+                    stdout: need_text(dir, "stdout", 1048576u64)?,
+                    cpuinfo: need_text(dir, "cpuinfo", 4194304u64)?,
+                ),
+                image: string.from(string.trim(need_text(dir, "image", 256u64)?)),
+                time: read_text(dir, "time", 4096u64)?,
+            )
+            verify_hostcal(d, host_id, x, commit)
+        },
+        CompetingPlace => {
+            let report = need_text(dir, "report", 16777216u64)?
+            verify_competing_place(id, report, need_text(dir, "counts", 65536u64)?, commit)
+        },
+        StoreTieredServed => {
+            let report = need_text(dir, "report", 16777216u64)?
+            verify_store_tiered_served(id, report, need_text(dir, "counts", 65536u64)?, commit)
+        },
+        Packets => {
+            let report = need_text(dir, "report", 1048576u64)?
+            verify_packets(id, report, need_text(dir, "counts", 65536u64)?, commit)
+        },
+        Store => {
+            let x = StoreRun(
+                row: clone(id),
+                workload: string.from(string.trim(need_text(dir, "workload", 256u64)?)),
+                response: need_text(dir, "response.json", 67108864u64)?,
+                counts: need_text(dir, "counts", 1048576u64)?,
+                report: match read_text(dir, "report", 1048576u64)? {
+                    Some(text) => text,
+                    None => string.new(),
+                },
+            )
+            verify_store(x, commit)
+        },
+        Network | Systems => {
+            let x = LoadRun(
+                row: clone(id),
+                client: need_text(dir, "client.json", 67108864u64)?,
+                server_time: need_text(dir, "server.time", 4096u64)?,
+                client_time: need_text(dir, "client.time", 4096u64)?,
+                traced_client: need_text(dir, "traced.json", 67108864u64)?,
+                server_strace: need_text(dir, "server.strace", 65536u64)?,
+                client_strace: need_text(dir, "client.strace", 65536u64)?,
+            )
+            verify_load_run(x, commit)
+        },
+        Multicore
+            | Portable
+            | Longlived
+            | Checks
+            | Churn
+            | CoreStd
+            | Metal
+            | Peers
+            | Search => return Error(Invalid("\(id) takes no local evidence")),
+    }
     Ok(checked ?=> |why| Invalid("\(label): \(why)"))
+}
+
+fn at_clock_one(base: Dir, label: String, v: Verified) -> Result[Verified, Fail] waits {
+    let mut v = clone(v)
+    let dir = std.dir.narrow(base, v.row) ?=> |_| Invalid("\(label): no evidence for \(v.row)")
+    if let Some(text) = read_text(dir, boxlease.CLOCK_FILE, 4096u64)? {
+        let state = string.trim(text)
+        if !host.clock.state_ok(state) {
+            return Error(Invalid("\(label): \(v.row) names no clock state"))
+        }
+        v.method = host.clock.method(v.method, state)
+    }
+    Ok(v)
 }
 
 /// Each reading under the method of the clock state its folder records.
 fn at_clock(base: Dir, label: String, runs: List[Verified]) -> Result[List[Verified], Fail] waits {
     let mut out: List[Verified] = list.new()
     for v in runs {
-        let mut v = clone(v)
-        let dir = std.dir.narrow(base, v.row) ?=> |_| Invalid("\(label): no evidence for \(v.row)")
-        if let Some(text) = read_text(dir, boxlease.CLOCK_FILE, 4096u64)? {
-            let state = string.trim(text)
-            if !host.clock.state_ok(state) {
-                return Error(Invalid("\(label): \(v.row) names no clock state"))
-            }
-            v.method = host.clock.method(v.method, state)
-        }
-        list.push(mut out, take v)
+        list.push(mut out, at_clock_one(base, label, v)?)
     }
     Ok(out)
+}
+
+/// Decodes every selected row's local evidence below `base`, batching multicore (shared
+/// folder-0 `cpuinfo`, Go arms, and `suites.multicore.witnessed`), portable, and longlived
+/// rows and stamping each verified reading with its clock state. Collects every refusal
+/// rather than stopping at the first error.
+fn decode_local_evidence(
+    d: control.plan.Deployment,
+    picked: List[String],
+    base: Dir,
+    label: String,
+    commit: String,
+    host_id: String,
+) -> (List[Verified], List[Fail]) waits {
+    let mut out: List[Verified] = list.new()
+    let mut errs: List[Fail] = list.new()
+    let mut mc_ids: List[String] = list.new()
+    let mut ll_ids: List[String] = list.new()
+    for id in picked {
+        let Some(fam) = registry.classify_row(id) else {
+            list.push(mut errs, Invalid("\(id) takes no local evidence"))
+            continue
+        }
+        match fam {
+            Multicore => list.push(mut mc_ids, clone(id)),
+            Longlived => list.push(mut ll_ids, clone(id)),
+            Portable => match portable_runs(d, base, label, id, commit, host_id) {
+                Ok(vs) => for v in vs {
+                    match at_clock_one(base, label, v) {
+                        Ok(clocked) => list.push(mut out, take clocked),
+                        Error(e) => list.push(mut errs, take e),
+                    }
+                },
+                Error(e) => list.push(mut errs, take e),
+            },
+            Awfy
+                | Checks
+                | Churn
+                | Clients
+                | CompetingPlace
+                | Compile
+                | CoreStd
+                | Flows
+                | Hostcal
+                | Metal
+                | Network
+                | Packets
+                | Pair
+                | Peers
+                | PkgRegistry
+                | Regress
+                | Runtime
+                | Search
+                | Store
+                | StoreTieredServed
+                | Synth
+                | Systems
+                | Ui
+                | WasmHostImports => match local_run(d, base, label, id, commit, host_id) {
+                Ok(v) => match at_clock_one(base, label, v) {
+                    Ok(clocked) => list.push(mut out, take clocked),
+                    Error(e) => list.push(mut errs, take e),
+                },
+                Error(e) => list.push(mut errs, take e),
+            },
+        }
+    }
+    if !list.is_empty(mc_ids) {
+        match pin_of(d, host_id) {
+            Error(e) => list.push(mut errs, take e),
+            Ok(pin) => {
+                let mut cpuinfo = string.new()
+                let mut obs: List[suites.multicore.Observed] = list.new()
+                let mut mc_errs = 0u64
+                for id in mc_ids {
+                    let dir = match std.dir.narrow(base, id) {
+                        Ok(x) => x,
+                        Error(_) => {
+                            list.push(mut errs, Invalid("\(label): no evidence for cell \(id)"))
+                            mc_errs += 1u64
+                            continue
+                        },
+                    }
+                    match read_text(dir, "cpuinfo", 4194304u64) {
+                        Ok(Some(own)) => {
+                            cpuinfo = clone(own)
+                        },
+                        Ok(None) => (),
+                        Error(e) => {
+                            list.push(mut errs, take e)
+                            mc_errs += 1u64
+                            continue
+                        },
+                    }
+                    if string.is_empty(cpuinfo) {
+                        list.push(mut errs, Invalid("\(label) \(id): the batch names no cpuinfo"))
+                        mc_errs += 1u64
+                        continue
+                    }
+                    match multicore_cell(dir, label, id, pin, cpuinfo) {
+                        Ok(cell_obs) => for o in cell_obs {
+                            list.push(mut obs, clone(o))
+                        },
+                        Error(e) => {
+                            list.push(mut errs, take e)
+                            mc_errs += 1u64
+                        },
+                    }
+                }
+                if mc_errs == 0u64 {
+                    match suites.multicore.witnessed(obs) {
+                        Ok(_) => for o in obs {
+                            match observed(o, commit) {
+                                Ok(v) => match at_clock_one(base, label, v) {
+                                    Ok(clocked) => list.push(mut out, take clocked),
+                                    Error(e) => list.push(mut errs, take e),
+                                },
+                                Error(why) => list.push(mut errs, Invalid("\(label): \(why)")),
+                            }
+                        },
+                        Error(why) => list.push(mut errs, Invalid("\(label): \(why)")),
+                    }
+                }
+            },
+        }
+    }
+    if !list.is_empty(ll_ids) {
+        let mut ll_runs: List[suites.longlived.Ran] = []
+        for id in ll_ids {
+            match read_longlived_ran(base, id) {
+                Ok(ran) => list.push(mut ll_runs, take ran),
+                Error(e) => list.push(mut errs, take e),
+            }
+        }
+        if !list.is_empty(ll_runs) {
+            match judge_longlived_runs(ll_runs, commit) {
+                Ok((good, red)) => {
+                    for v in good {
+                        match at_clock_one(base, label, v) {
+                            Ok(clocked) => list.push(mut out, take clocked),
+                            Error(e) => list.push(mut errs, take e),
+                        }
+                    }
+                    for u in red {
+                        list.push(mut errs, Invalid(clone(u.why)))
+                    }
+                },
+                Error(e) => list.push(mut errs, take e),
+            }
+        }
+    }
+    (out, errs)
 }
 
 /// Every selected row's local evidence below `base`, verified: exactly the selected rows,
@@ -4578,29 +4776,11 @@ fn local_runs(
     host_id: String,
 ) -> Result[List[Verified], Fail] waits {
     admissible(registry.rows(), picked, d, host_id, picked) ?=> |why| Invalid("\(label): \(why)")
-    let mut out: List[Verified] = list.new()
-    let mut cells: List[String] = list.new()
-    for id in picked {
-        if family_of(id) == "multicore" {
-            list.push(mut cells, clone(id))
-            continue
-        }
-        if family_of(id) == registry.PORTABLE {
-            for v in portable_runs(d, base, label, id, commit, host_id)? {
-                list.push(mut out, clone(v))
-            }
-            continue
-        }
-        list.push(mut out, local_run(d, base, label, id, commit, host_id)?)
+    let (out, errs) = decode_local_evidence(d, picked, base, label, commit, host_id)
+    if !list.is_empty(errs) {
+        return Error(clone(errs[0u64]))
     }
-    if !list.is_empty(cells) {
-        let obs = multicore_batch(base, label, cells, pin_of(d, host_id)?)?
-        let _ = suites.multicore.witnessed(obs) ?=> |why| Invalid("\(label): \(why)")
-        for o in obs {
-            list.push(mut out, observed(o, commit) ?=> |why| Invalid("\(label): \(why)"))
-        }
-    }
-    at_clock(base, label, out)
+    Ok(out)
 }
 
 /// The hardware digest a deployed host pins.
@@ -4781,6 +4961,18 @@ fn record_all(env: Env, records: List[List[String]]) -> Result[u64, Fail] waits 
     commit(env, planned)
 }
 
+type RunSuite: key = FamilySuite(registry.Family) | HttpSuite
+
+fn parse_run_suite(suite: String) -> Option[RunSuite] {
+    if suite == "http" {
+        return Some(HttpSuite)
+    }
+    match registry.parse_family(suite) {
+        Some(fam) => Some(FamilySuite(fam)),
+        None => None,
+    }
+}
+
 /// An ad hoc run validates its selection before any build or lease. With local evidence,
 /// each selected Store or hostcal row is verified and recorded into history; otherwise the
 /// rows go to the leased measurement path the nightly flight uses, at the commit and with the
@@ -4800,56 +4992,50 @@ pub fn run(
         }
         prefix = clone(r)
     }
+    let target = parse_run_suite(suite)
     // Naming a suite selects its receipt-only rows too, which no night schedules.
-    let picked = if suite == registry.UI && option.is_none(evidence) {
+    let picked = if target == Some(FamilySuite(Ui)) && option.is_none(evidence) {
         control.plan.select(p, model.catalog.Prefixes([prefix])) ?=> |e| plan_fail(e)
     } else {
         control.plan.select_receipts(p, model.catalog.Prefixes([prefix])) ?=> |e| plan_fail(e)
     }
     if let Some(ev) = evidence {
-        if suite == registry.UI {
-            return run_ui(env, d, p, picked, ev, option.is_some(rows))
-        }
-        if suite == registry.PKG_REGISTRY {
-            return run_pkg_registry(env, d, p, picked, ev)
-        }
-        if suite == "multicore" {
-            return run_multicore(env, d, p, picked, ev)
-        }
-        if suite == "regress" {
-            return run_regress(env, d, p, picked, ev)
-        }
-        if suite == "synth" {
-            return run_synth(env, d, p, picked, ev)
-        }
-        if suite == "wasm_host_imports" {
-            return run_wasm_host_imports(env, d, p, picked, ev)
-        }
-        if suite == "peers" {
-            return run_peers(env, d, p, picked, ev)
-        }
-        if suite == "churn" {
-            return run_churn(env, d, p, picked, ev)
-        }
-        if suite == "portable" {
-            return run_portable(env, d, p, picked, ev, option.is_some(rows))
-        }
-        let local: List[
-            String,
-        ] = [
-            "store",
-            "hostcal",
-            "network",
-            "http",
-            "systems",
-            "awfy",
-            "compile",
-            "clients",
-            "runtime",
-            registry.FLOWS,
-        ]
-        if !list.contains(local, suite) {
+        let Some(selected_suite) = target else {
             return Error(Invalid("run \(suite) takes no local evidence"))
+        }
+        match selected_suite {
+            FamilySuite(fam) => match fam {
+                Ui => return run_ui(env, d, p, picked, ev, option.is_some(rows)),
+                PkgRegistry => return run_pkg_registry(env, d, p, picked, ev),
+                Multicore => return run_multicore(env, d, p, picked, ev),
+                Regress => return run_regress(env, d, p, picked, ev),
+                Synth => return run_synth(env, d, p, picked, ev),
+                WasmHostImports => return run_wasm_host_imports(env, d, p, picked, ev),
+                Peers => return run_peers(env, d, p, picked, ev),
+                Churn => return run_churn(env, d, p, picked, ev),
+                Portable => return run_portable(env, d, p, picked, ev, option.is_some(rows)),
+                Store
+                    | Hostcal
+                    | Network
+                    | Systems
+                    | Awfy
+                    | Compile
+                    | Clients
+                    | Runtime
+                    | Flows => (),
+                Checks
+                    | CompetingPlace
+                    | CoreStd
+                    | Longlived
+                    | Metal
+                    | Packets
+                    | Pair
+                    | Search
+                    | StoreTieredServed => return Error(Invalid(
+                    "run \(suite) takes no local evidence",
+                )),
+            },
+            HttpSuite => (),
         }
         let base = open_evidence(env, ev.dir)?
         let runs = local_runs(d, picked, base, "run \(suite) \(ev.dir)", ev.commit, ev.host)?
