@@ -1366,6 +1366,16 @@ type EraseS3Val: send =
     | EraseRetireFound(EraseRetireSeen)
     | EraseRetireErr
 
+type EraseS3Kind: key = HeadRead | TombstoneRead | RetireRead
+
+fn erase_s3_kind(val: EraseS3Val) -> EraseS3Kind {
+    match val {
+        EraseHeadFound(..) | EraseHeadNotFound | EraseHeadErr => HeadRead,
+        EraseTombstoneFound(..) | EraseTombstoneErr => TombstoneRead,
+        EraseRetireFound(..) | EraseRetireErr => RetireRead,
+    }
+}
+
 type EraseS3Result: send {
     ticket: u64,
     place: u64,
@@ -1383,7 +1393,8 @@ type EraseS3Pool {
     worker: Option[EraseS3Worker],
     ticket: u64,
     inflight: Map[u64, u64],
-    ready: Map[u64, EraseS3Val]
+    // One step can need two kinds of read, so an answer waits until its own kind is asked for.
+    ready: Map[(u64, EraseS3Kind), EraseS3Val]
 }
 
 fn erase_s3_pool_new() -> EraseS3Pool {
@@ -1401,11 +1412,18 @@ fn detach_erase_s3(mut c: Control) waits {
     c.erase_s3.ready = map.new()
 }
 
+// Answers read for an earlier order must not serve the next one.
+fn erase_answers_drop(mut c: Control, place: u64) {
+    let _ = map.remove(mut c.erase_s3.inflight, place)
+    for kind in [HeadRead, TombstoneRead, RetireRead] {
+        let _ = map.remove(mut c.erase_s3.ready, (place, kind))
+    }
+}
+
 fn erase_place_cleanup(mut c: Control, place: u64) {
     let _ = map.remove(mut c.erases, place)
     let _ = map.remove(mut c.erase_backoff, place)
-    let _ = map.remove(mut c.erase_s3.inflight, place)
-    let _ = map.remove(mut c.erase_s3.ready, place)
+    erase_answers_drop(mut c, place)
     let mut stale: List[(GenesisRecipient, u64)] = list.new()
     for (key, _) in c.genesis_sigs {
         if key.0.place == place {
@@ -1483,7 +1501,8 @@ fn drain_erase_s3(mut c: Control) -> bool {
             let EraseS3Result(ticket, place, val: take val) = take res
             if option.copied(map.get(c.erase_s3.inflight, place)) == Some(ticket) {
                 let _ = map.remove(mut c.erase_s3.inflight, place)
-                map.insert(mut c.erase_s3.ready, place, take val)
+                let kind = erase_s3_kind(val)
+                map.insert(mut c.erase_s3.ready, (place, kind), take val)
                 let _ = map.remove(mut c.erase_backoff, place)
                 got = true
             }
@@ -1567,11 +1586,8 @@ fn erase_fetch_head(
             },
         )
     }
-    if let Some(take val) = map.remove(mut c.erase_s3.ready, place) {
-        match val {
-            EraseHeadFound(..) | EraseHeadNotFound | EraseHeadErr => return Some(take val),
-            _ => (),
-        }
+    if let Some(take val) = map.remove(mut c.erase_s3.ready, (place, HeadRead)) {
+        return Some(take val)
     }
     dispatch_erase_s3(mut c, place, EraseHeadOp(expect))
     None
@@ -1602,11 +1618,8 @@ fn erase_fetch_tombstone(
             },
         )
     }
-    if let Some(take val) = map.remove(mut c.erase_s3.ready, place) {
-        match val {
-            EraseTombstoneFound(..) | EraseTombstoneErr => return Some(take val),
-            _ => (),
-        }
+    if let Some(take val) = map.remove(mut c.erase_s3.ready, (place, TombstoneRead)) {
+        return Some(take val)
     }
     dispatch_erase_s3(
         mut c,
@@ -1653,11 +1666,8 @@ fn erase_fetch_retire(
             },
         )
     }
-    if let Some(take val) = map.remove(mut c.erase_s3.ready, place) {
-        match val {
-            EraseRetireFound(..) | EraseRetireErr => return Some(take val),
-            _ => (),
-        }
+    if let Some(take val) = map.remove(mut c.erase_s3.ready, (place, RetireRead)) {
+        return Some(take val)
     }
     dispatch_erase_s3(mut c, place, EraseRetireOp(id, clone(pair), clone(signed)))
     None
@@ -2116,7 +2126,7 @@ fn record_erase_order(
 
 fn persist_designation(
     mut db: store.Db,
-    c: Control,
+    mut c: Control,
     d: Deliveries,
     place: u64,
     prior: EraseDelivery,
@@ -2165,11 +2175,12 @@ fn persist_designation(
     if !done.value {
         return Ok(None)
     }
+    erase_answers_drop(mut c, place)
     Ok(Some(take next))
 }
 
 fn redesignate(
-    c: Control,
+    mut c: Control,
     d: Deliveries,
     mut db: store.Db,
     hub: host_links.HostLinks,
@@ -2196,7 +2207,7 @@ fn redesignate(
         generation: prior.order.generation,
         scope: clone(prior.order.scope),
     )
-    persist_designation(mut db, c, d, place, prior, order, next)
+    persist_designation(mut db, mut c, d, place, prior, order, next)
 }
 
 fn refresh_erase_predecessor(
@@ -2253,7 +2264,7 @@ fn refresh_erase_predecessor(
     bound.store = Some(seen.store_id)
     bound.auth.mode = Permit(clone(seen.claim), None)
     bound.retirement = Some(take signed)
-    persist_designation(mut db, c, d, place, prior, clone(prior.order), bound)
+    persist_designation(mut db, mut c, d, place, prior, clone(prior.order), bound)
 }
 
 pub type DetachedHead: codec + send {
@@ -2442,7 +2453,7 @@ fn resume_erase_order(
     }
     if option.is_none(prior.receipt)
         && !eraser_holds(c, d, db, hub, prior.order.node, prior.order.incarnation)? {
-        return redesignate(c, d, mut db, hub, place, prior, claim)
+        return redesignate(mut c, d, mut db, hub, place, prior, claim)
     }
     if claim.step == FinishErase {
         if settle_erased(mut db, mut c, removal, prior)? {
