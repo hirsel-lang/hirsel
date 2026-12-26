@@ -114,6 +114,20 @@ fn cleanup_pointer(
     wrapping(mut b, mut out, hcompiler.ir.Add, p, by)
 }
 
+type CleanHi {
+    open_len: u64,
+    open_small: Inline[u32, 8],
+    open_dense: Option[Bytes],
+    seen_dense: Option[Bytes],
+    seen_gen: u8,
+}
+
+type CleanWork {
+    depth: u64,
+    open_low: u64,
+    hi: Option[Box[CleanHi]],
+}
+
 fn clean_buffer(
     raw: Bytes,
     shapes: Shapes,
@@ -123,7 +137,7 @@ fn clean_buffer(
     mut b: hcompiler.ir.Body,
     mut out: Out,
     mut c: Cursor,
-    mut open: List[u32],
+    mut work: CleanWork,
 ) -> Result[(), String] {
     let kind = raw[ft]
     let elem = ft + 1
@@ -220,7 +234,7 @@ fn clean_buffer(
         } else {
             None
         }
-        clean_elements(
+        clean_elements_walk(
             raw,
             shapes,
             placements,
@@ -232,7 +246,7 @@ fn clean_buffer(
             mut b,
             mut out,
             mut c,
-            mut open,
+            mut work,
         )?
         import_call(mut b, row_of("hirsel_core_free_box"), true, false, [data, charge], [])
     }
@@ -264,6 +278,37 @@ fn clean_elements(
     mut c: Cursor,
     mut open: List[u32],
 ) -> Result[(), String] {
+    let mut work = clean_work_from(open, list.len(shapes))
+    clean_elements_walk(
+        raw,
+        shapes,
+        placements,
+        ft,
+        entries,
+        data,
+        first,
+        length,
+        mut b,
+        mut out,
+        mut c,
+        mut work,
+    )
+}
+
+fn clean_elements_walk(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    ft: u64,
+    entries: Option[Entry],
+    data: hcompiler.ir.ValueId,
+    first: hcompiler.ir.ValueId,
+    length: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    mut c: Cursor,
+    mut work: CleanWork,
+) -> Result[(), String] {
     // A child of one item among several can't be handed over: the loop would not go on.
     let nested = without_handoff(out.drain)
     let outer = replace(mut out.drain, take nested)
@@ -291,13 +336,33 @@ fn clean_elements(
         let live = split_on(mut b, mut out, c.id, c.params, c.start, hcompiler.ir.Eq, meta, skip)
         c = begin(b, live)
         let key = cleanup_pointer(mut b, mut out, p, entry.offsets[1])
-        clean_field(raw, shapes, placements, entry.key_at, key, mut b, mut out, mut c, mut open)?
+        clean_field_walk(
+            raw,
+            shapes,
+            placements,
+            entry.key_at,
+            key,
+            mut b,
+            mut out,
+            mut c,
+            mut work,
+        )?
         let val = cleanup_pointer(mut b, mut out, p, entry.offsets[2])
-        clean_field(raw, shapes, placements, entry.value_at, val, mut b, mut out, mut c, mut open)?
+        clean_field_walk(
+            raw,
+            shapes,
+            placements,
+            entry.value_at,
+            val,
+            mut b,
+            mut out,
+            mut c,
+            mut work,
+        )?
         jump(mut b, mut out, c, skip)
         c = begin(b, skip)
     } else {
-        clean_field(raw, shapes, placements, ft, p, mut b, mut out, mut c, mut open)?
+        clean_field_walk(raw, shapes, placements, ft, p, mut b, mut out, mut c, mut work)?
     }
     let next = cleanup_pointer(mut b, mut out, index, 1)
     let again = jump_with(mut b, head, [next])
@@ -318,6 +383,22 @@ fn clean_counted(
     mut out: Out,
     mut c: Cursor,
     mut open: List[u32],
+) -> Result[(), String] {
+    let mut work = clean_work_from(open, list.len(shapes))
+    clean_counted_walk(raw, shapes, placements, t, atomic, node, mut b, mut out, mut c, mut work)
+}
+
+fn clean_counted_walk(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    t: u32,
+    atomic: bool,
+    node: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    mut c: Cursor,
+    mut work: CleanWork,
 ) -> Result[(), String] {
     let one = constant(mut b, mut out, 1)
     let last = if atomic {
@@ -348,11 +429,11 @@ fn clean_counted(
     }
     let logical = logical_shape(raw, shapes, placements, int.widen(t))?
     let charge = constant(mut b, mut out, checked_sum(logical, 15)? & ~7u64)
-    if plain(raw, shapes, t) {
+    if plain_fast(raw, shapes, t) {
         import_call(mut b, out.rows.free, true, false, [node, charge], [])
     } else {
         let payload = cleanup_pointer(mut b, mut out, node, 8)
-        clean_pointee(raw, shapes, placements, t, payload, mut b, mut out, mut c, mut open)?
+        clean_pointee(raw, shapes, placements, t, payload, mut b, mut out, mut c, mut work)?
         import_call(mut b, row_of("hirsel_core_free_box"), true, false, [node, charge], [])
     }
     jump(mut b, mut out, c, done)
@@ -371,13 +452,28 @@ fn clean_field(
     mut c: Cursor,
     mut open: List[u32],
 ) -> Result[(), String] {
+    let mut work = clean_work_from(open, list.len(shapes))
+    clean_field_walk(raw, shapes, placements, ft, p, mut b, mut out, mut c, mut work)
+}
+
+fn clean_field_walk(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    ft: u64,
+    p: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    mut c: Cursor,
+    mut work: CleanWork,
+) -> Result[(), String] {
     let kind = raw[ft]
     let mut at = ft + 1
     match kind {
         1 => {
             let t = count(leb(raw, mut at))
-            if !plain(raw, shapes, t) {
-                clean_shape(raw, shapes, placements, t, p, mut b, mut out, mut c, mut open)?
+            if !plain_fast(raw, shapes, t) {
+                clean_shape_walk(raw, shapes, placements, t, p, mut b, mut out, mut c, mut work)?
             }
         },
         2 | 35 => {
@@ -392,17 +488,17 @@ fn clean_field(
             }
             let logical = logical_shape(raw, shapes, placements, int.widen(t))?
             let charge = constant(mut b, mut out, checked_sum(logical, 7)? & ~7u64)
-            if plain(raw, shapes, t) {
+            if plain_fast(raw, shapes, t) {
                 import_call(mut b, out.rows.free, true, false, [block, charge], [])
             } else {
-                clean_pointee(raw, shapes, placements, t, block, mut b, mut out, mut c, mut open)?
+                clean_pointee(raw, shapes, placements, t, block, mut b, mut out, mut c, mut work)?
                 import_call(mut b, row_of("hirsel_core_free_box"), true, false, [block, charge], [])
             }
         },
         4 | 5 => {
             let t = count(leb(raw, mut at))
             let node = load_word(mut b, mut out, p, 0)
-            clean_counted(
+            clean_counted_walk(
                 raw,
                 shapes,
                 placements,
@@ -412,17 +508,17 @@ fn clean_field(
                 mut b,
                 mut out,
                 mut c,
-                mut open,
+                mut work,
             )?
         },
         3
             | 13
-            | 22 => clean_buffer(raw, shapes, placements, ft, p, mut b, mut out, mut c, mut open)?,
+            | 22 => clean_buffer(raw, shapes, placements, ft, p, mut b, mut out, mut c, mut work)?,
         7 => {
             let n: u64 = list.word_le(raw, field_end(raw, at))
             let length = constant(mut b, mut out, n)
             let zero = constant(mut b, mut out, 0)
-            clean_elements(
+            clean_elements_walk(
                 raw,
                 shapes,
                 placements,
@@ -434,7 +530,7 @@ fn clean_field(
                 mut b,
                 mut out,
                 mut c,
-                mut open,
+                mut work,
             )?
         },
         // Each half of a Place link closes its own direction.
@@ -524,7 +620,7 @@ fn clean_field(
             mut b,
             mut out,
             mut c,
-            mut open,
+            mut work,
         )?,
         21 => {
             let shared = load_word(mut b, mut out, p, 0)
@@ -549,6 +645,22 @@ fn clean_row(
     mut c: Cursor,
     mut open: List[u32],
 ) -> Result[(), String] {
+    let mut work = clean_work_from(open, list.len(shapes))
+    clean_row_walk(raw, shapes, placements, t, case_id, p, mut b, mut out, mut c, mut work)
+}
+
+fn clean_row_walk(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    t: u64,
+    case_id: u64,
+    p: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    mut c: Cursor,
+    mut work: CleanWork,
+) -> Result[(), String] {
     let row = view shapes[t]
     let Some(place) = view placements[t] else {
         return Error("unplaced cleanup row")
@@ -558,7 +670,7 @@ fn clean_row(
         let ft = row.field_ranges[i].start
         let field = cleanup_pointer(mut b, mut out, p, place.cases[case_id][i - span.start])
         let point = match out.drain {
-            FixedNode(joins) if list.len(open) == 1 => option.copied(map.get(joins, ft)),
+            FixedNode(joins) if work.depth == 1 => option.copied(map.get(joins, ft)),
             _ => None,
         }
         let outer = if let Some(join) = point {
@@ -566,7 +678,7 @@ fn clean_row(
         } else {
             None
         }
-        clean_field(raw, shapes, placements, ft, field, mut b, mut out, mut c, mut open)?
+        clean_field_walk(raw, shapes, placements, ft, field, mut b, mut out, mut c, mut work)?
         if let Some(take mode) = outer {
             out.drain = take mode
         }
@@ -621,11 +733,11 @@ fn clean_pointee(
     mut b: hcompiler.ir.Body,
     mut out: Out,
     mut c: Cursor,
-    mut open: List[u32],
+    mut work: CleanWork,
 ) -> Result[(), String] {
     let nested = without_handoff(out.drain)
     let outer = replace(mut out.drain, take nested)
-    clean_shape(raw, shapes, placements, t, p, mut b, mut out, mut c, mut open)?
+    clean_shape_walk(raw, shapes, placements, t, p, mut b, mut out, mut c, mut work)?
     out.drain = take outer
     Ok(())
 }
@@ -641,25 +753,38 @@ fn clean_shape(
     mut c: Cursor,
     mut open: List[u32],
 ) -> Result[(), String] {
+    let mut work = clean_work_from(open, list.len(shapes))
+    clean_shape_walk(raw, shapes, placements, t, p, mut b, mut out, mut c, mut work)
+}
+
+fn clean_shape_walk(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    t: u32,
+    p: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: Out,
+    mut c: Cursor,
+    mut work: CleanWork,
+) -> Result[(), String] {
     let id: u64 = int.widen(t)
     let row = view shapes[id]
     // A cycle the resumable paths do not stage runs its own shared glue.
-    if list.contains(open, t) {
+    let in_open = if work.depth == 0 {
+        false
+    } else if t < 64 {
+        (work.open_low & (1u64 << id)) != 0
+    } else {
+        clean_work_contains_hi(work, t)
+    }
+    if in_open {
         return field_call(t, p, mut b, mut out, mut c)
     }
-    if list.len(open) >= 2 {
-        let mut shared = match out.drain {
-            LocalCleanup(_) | Worklist => true,
+    if work.depth >= 2 {
+        let shared = match out.drain {
+            LocalCleanup(_) | Worklist => !reaches_any_open(raw, shapes, t, mut work),
             _ => false,
-        }
-        if shared {
-            for owner in open {
-                let mut seen: List[u32] = []
-                if reaches(raw, shapes, t, Some(owner), mut seen) {
-                    shared = false;
-                    break
-                }
-            }
         }
         if shared {
             return field_call(t, p, mut b, mut out, mut c)
@@ -688,7 +813,12 @@ fn clean_shape(
     let Some(place) = view placements[id] else {
         return Error("unplaced cleanup \(row.name)")
     }
-    list.push(mut open, t)
+    work.depth += 1
+    if t < 64 {
+        work.open_low = work.open_low | (1u64 << id)
+    } else {
+        clean_work_push_hi(mut work, t, list.len(shapes))
+    }
     if let Some(tag) = place.tag {
         if tag.offset > 2147483647 {
             return Error("cleanup tag offset")
@@ -728,14 +858,19 @@ fn clean_shape(
         )
         for i in 0u64 .. list.len(blocks) {
             c = begin(b, blocks[i])
-            clean_row(raw, shapes, placements, id, i, p, mut b, mut out, mut c, mut open)?
+            clean_row_walk(raw, shapes, placements, id, i, p, mut b, mut out, mut c, mut work)?
             jump(mut b, mut out, c, done)
         }
         c = begin(b, done)
     } else {
-        clean_row(raw, shapes, placements, id, 0, p, mut b, mut out, mut c, mut open)?
+        clean_row_walk(raw, shapes, placements, id, 0, p, mut b, mut out, mut c, mut work)?
     }
-    let _ = list.pop(mut open)
+    work.depth -= 1
+    if t < 64 {
+        work.open_low = work.open_low & ~(1u64 << id)
+    } else {
+        clean_work_pop_hi(mut work, t)
+    }
     Ok(())
 }
 
@@ -807,10 +942,15 @@ fn glue(
     )
     let p = hcompiler.ir.ValueId(id: 0)
     let mut c = Cursor(id: 0, start: 0, params: pool_values(mut b, [p]))
-    let mut open: List[u32] = []
-    let mut seen: List[u32] = []
-    begin_cleanup(reaches(raw, shapes, t, None, mut seen), 0, mut b, mut out)?
-    clean_shape(raw, shapes, placements, t, p, mut b, mut out, mut c, mut open)?
+    let mut work = CleanWork(depth: 0, open_low: 0, hi: None)
+    let fails = if list.len(shapes) <= 64 {
+        let mut seen = 0u64
+        reaches_failure_bits(raw, shapes, t, mut seen)
+    } else {
+        reaches_failure_large_entry(raw, shapes, t, mut work)
+    }
+    begin_cleanup(fails, 0, mut b, mut out)?
+    clean_shape_walk(raw, shapes, placements, t, p, mut b, mut out, mut c, mut work)?
     finish_cleanup(mut b, mut out, mut c, None)
     complete(mut b, mut out, c, hcompiler.ir.Return(empty_range()))
     for x in out.late {
@@ -824,87 +964,983 @@ fn glue(
     Ok(take b)
 }
 
-fn send_field(raw: Bytes, shapes: Shapes, at: u64, mut open: List[u32]) -> bool {
+fn empty_effect_work() -> EffectWork {
+    EffectWork(
+        seen_low: 0,
+        seen_len: 0,
+        seen_small: [0; 16],
+        seen_dense: None,
+        send_ok_low: 0,
+        send_bad_low: 0,
+        send_seen_low: 0,
+        send_small_len: 0,
+        send_small_work: 0,
+        send_small: [0; 16],
+        send_dense: None,
+        send_gen: 0,
+    )
+}
+
+fn send_shape_small(
+    raw: Bytes,
+    shapes: Shapes,
+    t: u32,
+    mut send_seen: u64,
+    mut send_ok: u64,
+    mut send_bad: u64,
+    mut hit_cycle: bool,
+) -> bool {
+    let bit = 1u64 << int.widen(t)
+    if (send_ok & bit) != 0 {
+        return true
+    }
+    if (send_bad & bit) != 0 {
+        return false
+    }
+    if (send_seen & bit) != 0 {
+        hit_cycle = true
+        return true
+    }
+    let row = view shapes[int.widen(t)]
+    if raw[row.grant_at + 8] & 1 == 0 {
+        send_bad = send_bad | bit
+        return false
+    }
+    send_seen = send_seen | bit
+    let mut child_hit = false
+    for field in row.field_ranges {
+        if !send_field_small(
+            raw,
+            shapes,
+            field.start,
+            mut send_seen,
+            mut send_ok,
+            mut send_bad,
+            mut child_hit,
+        ) {
+            send_bad = send_bad | bit
+            return false
+        }
+    }
+    if child_hit {
+        hit_cycle = true
+    } else {
+        send_ok = send_ok | bit
+    }
+    true
+}
+
+fn send_field_small(
+    raw: Bytes,
+    shapes: Shapes,
+    at: u64,
+    mut send_seen: u64,
+    mut send_ok: u64,
+    mut send_bad: u64,
+    mut hit_cycle: bool,
+) -> bool {
     let mut i = at + 1
     match raw[at] {
-        1 | 2 | 35 => {
-            let t = count(leb(raw, mut i))
-            if list.contains(open, t) {
-                return true
-            }
-            let row = view shapes[int.widen(t)]
-            if raw[row.grant_at + 8] & 1 == 0 {
-                return false
-            }
-            list.push(mut open, t)
-            let mut ok = true
-            for field in row.field_ranges {
-                if !send_field(raw, shapes, field.start, mut open) {
-                    ok = false;
-                    break
-                }
-            }
-            let _ = list.pop(mut open)
-            ok
-        },
-        3 | 7 | 22 => send_field(raw, shapes, i, mut open),
-        13 => send_field(raw, shapes, i, mut open)
-            && send_field(raw, shapes, field_end(raw, i), mut open),
+        1
+            | 2
+            | 35 => send_shape_small(
+            raw,
+            shapes,
+            count(leb(raw, mut i)),
+            mut send_seen,
+            mut send_ok,
+            mut send_bad,
+            mut hit_cycle,
+        ),
+        3
+            | 7
+            | 22 => send_field_small(
+            raw,
+            shapes,
+            i,
+            mut send_seen,
+            mut send_ok,
+            mut send_bad,
+            mut hit_cycle,
+        ),
+        13 => send_field_small(
+            raw,
+            shapes,
+            i,
+            mut send_seen,
+            mut send_ok,
+            mut send_bad,
+            mut hit_cycle,
+        )
+            && send_field_small(
+                raw,
+                shapes,
+                field_end(raw, i),
+                mut send_seen,
+                mut send_ok,
+                mut send_bad,
+                mut hit_cycle,
+            ),
         4 | 6 | 9 | 10 | 11 | 24 | 25 | 27 | 30 | 31 => false,
         _ => true,
     }
 }
 
-fn effect_field(raw: Bytes, shapes: Shapes, at: u64, mut seen: List[u32]) -> bool {
+fn effect_field_small(
+    raw: Bytes,
+    shapes: Shapes,
+    at: u64,
+    mut seen: u64,
+    mut send_ok: u64,
+    mut send_bad: u64,
+) -> bool {
     let mut i = at + 1
-    let mut open: List[u32] = []
-    let sent = source.recipe_operations.sole_node(raw[at])
-        || raw[at] == 3
-        || raw[at] == 13
-        || raw[at] == 22
-    if sent && send_field(raw, shapes, at, mut open) {
-        return true
-    }
     match raw[at] {
-        1 | 2 | 4 | 35 => effect_shape(raw, shapes, count(leb(raw, mut i)), mut seen),
-        3 | 7 | 15 | 16 | 17 | 22 => effect_field(raw, shapes, i, mut seen),
-        13 => effect_field(raw, shapes, i, mut seen)
-            || effect_field(raw, shapes, field_end(raw, i), mut seen),
+        1
+            | 4 => effect_shape_small(
+            raw,
+            shapes,
+            count(leb(raw, mut i)),
+            mut seen,
+            mut send_ok,
+            mut send_bad,
+        ),
+        2 | 35 => {
+            let t = count(leb(raw, mut i))
+            let mut send_seen = 0u64
+            let mut hit_cycle = false
+            send_shape_small(
+                raw,
+                shapes,
+                t,
+                mut send_seen,
+                mut send_ok,
+                mut send_bad,
+                mut hit_cycle,
+            )
+                || effect_shape_small(raw, shapes, t, mut seen, mut send_ok, mut send_bad)
+        },
+        3 | 22 => {
+            let mut send_seen = 0u64
+            let mut hit_cycle = false
+            send_field_small(
+                raw,
+                shapes,
+                i,
+                mut send_seen,
+                mut send_ok,
+                mut send_bad,
+                mut hit_cycle,
+            )
+                || effect_field_small(raw, shapes, i, mut seen, mut send_ok, mut send_bad)
+        },
+        13 => {
+            let val = field_end(raw, i)
+            let mut send_seen = 0u64
+            let mut hit_cycle = false
+            if send_field_small(
+                raw,
+                shapes,
+                i,
+                mut send_seen,
+                mut send_ok,
+                mut send_bad,
+                mut hit_cycle,
+            )
+                && send_field_small(
+                    raw,
+                    shapes,
+                    val,
+                    mut send_seen,
+                    mut send_ok,
+                    mut send_bad,
+                    mut hit_cycle,
+                ) {
+                return true
+            }
+            effect_field_small(raw, shapes, i, mut seen, mut send_ok, mut send_bad)
+                || effect_field_small(raw, shapes, val, mut seen, mut send_ok, mut send_bad)
+        },
+        7 | 15 | 16 | 17 => effect_field_small(raw, shapes, i, mut seen, mut send_ok, mut send_bad),
         5 | 6 | 9 | 20 | 21 | 26 | 29 | 33 | 34 => true,
         12 => raw[i] != 4,
         _ => false,
     }
 }
 
-fn effect_shape(raw: Bytes, shapes: Shapes, t: u32, mut seen: List[u32]) -> bool {
-    if list.contains(seen, t) {
+fn effect_shape_small(
+    raw: Bytes,
+    shapes: Shapes,
+    t: u32,
+    mut seen: u64,
+    mut send_ok: u64,
+    mut send_bad: u64,
+) -> bool {
+    let bit = 1u64 << int.widen(t)
+    if (seen & bit) != 0 {
         return false
     }
-    list.push(mut seen, t)
+    seen = seen | bit
     let row = view shapes[int.widen(t)]
     if repr(raw, row) == 1 || row.hooks.drop != None {
         return true
     }
     for field in row.field_ranges {
-        if effect_field(raw, shapes, field.start, mut seen) {
+        if effect_field_small(raw, shapes, field.start, mut seen, mut send_ok, mut send_bad) {
             return true
         }
     }
     false
 }
 
+fn send_start_large(mut work: EffectWork) {
+    work.send_seen_low = 0
+    work.send_small_len = 0
+    if let Some(mut d) = work.send_dense {
+        if work.send_gen == 253 {
+            for i in 0u64 .. list.len(d) {
+                if d[i] < 254 {
+                    d[i] = 0
+                }
+            }
+            work.send_gen = 1
+        } else {
+            work.send_gen += 1
+        }
+    }
+}
+
+fn send_probe_hi(work: EffectWork, t: u32) -> u8 {
+    if let Some(d) = view work.send_dense {
+        let st = d[int.widen(t)]
+        if st == 254 {
+            return 1
+        }
+        if st == 255 {
+            return 2
+        }
+        if st == work.send_gen {
+            return 3
+        }
+        return 0
+    }
+    for i in 0u64 .. work.send_small_len {
+        if work.send_small[i] == t {
+            return 3
+        }
+    }
+    0
+}
+
+fn send_mark_active_hi(mut work: EffectWork, t: u32, total: u64) {
+    if let Some(mut d) = work.send_dense {
+        d[int.widen(t)] = work.send_gen
+        return
+    }
+    work.send_small_work += 1
+    if work.send_small_len < 16 && work.send_small_work < 16 {
+        work.send_small[work.send_small_len] = t
+        work.send_small_len += 1
+        return
+    }
+    let mut d: Bytes = list.with_capacity(total)
+    list.fill(mut d, total, 0u8)
+    work.send_gen = 1
+    for i in 0u64 .. work.send_small_len {
+        d[int.widen(work.send_small[i])] = 1
+    }
+    d[int.widen(t)] = 1
+    work.send_dense = Some(take d)
+}
+
+fn send_mark_result_hi(mut work: EffectWork, t: u32, value: u8) {
+    if let Some(mut d) = work.send_dense {
+        d[int.widen(t)] = value
+    }
+}
+
+fn send_shape_large(
+    raw: Bytes,
+    shapes: Shapes,
+    t: u32,
+    mut work: EffectWork,
+    mut hit_cycle: bool,
+) -> bool {
+    if t < 64 {
+        let bit = 1u64 << int.widen(t)
+        if (work.send_ok_low & bit) != 0 {
+            return true
+        }
+        if (work.send_bad_low & bit) != 0 {
+            return false
+        }
+        if (work.send_seen_low & bit) != 0 {
+            hit_cycle = true
+            return true
+        }
+        let row = view shapes[int.widen(t)]
+        if raw[row.grant_at + 8] & 1 == 0 {
+            work.send_bad_low = work.send_bad_low | bit
+            return false
+        }
+        work.send_seen_low = work.send_seen_low | bit
+        let mut child_hit = false
+        for field in row.field_ranges {
+            if !send_field_large(raw, shapes, field.start, mut work, mut child_hit) {
+                work.send_bad_low = work.send_bad_low | bit
+                return false
+            }
+        }
+        if child_hit {
+            hit_cycle = true
+        } else {
+            work.send_ok_low = work.send_ok_low | bit
+        }
+        return true
+    }
+    let st = send_probe_hi(work, t)
+    if st == 1 {
+        return true
+    }
+    if st == 2 {
+        return false
+    }
+    if st == 3 {
+        hit_cycle = true
+        return true
+    }
+    let row = view shapes[int.widen(t)]
+    if raw[row.grant_at + 8] & 1 == 0 {
+        send_mark_result_hi(mut work, t, 255)
+        return false
+    }
+    send_mark_active_hi(mut work, t, list.len(shapes))
+    let mut child_hit = false
+    for field in row.field_ranges {
+        if !send_field_large(raw, shapes, field.start, mut work, mut child_hit) {
+            send_mark_result_hi(mut work, t, 255)
+            return false
+        }
+    }
+    if child_hit {
+        hit_cycle = true
+    } else {
+        send_mark_result_hi(mut work, t, 254)
+    }
+    true
+}
+
+fn send_field_large(
+    raw: Bytes,
+    shapes: Shapes,
+    at: u64,
+    mut work: EffectWork,
+    mut hit_cycle: bool,
+) -> bool {
+    let mut i = at + 1
+    match raw[at] {
+        1
+            | 2
+            | 35 => send_shape_large(raw, shapes, count(leb(raw, mut i)), mut work, mut hit_cycle),
+        3 | 7 | 22 => send_field_large(raw, shapes, i, mut work, mut hit_cycle),
+        13 => send_field_large(raw, shapes, i, mut work, mut hit_cycle)
+            && send_field_large(raw, shapes, field_end(raw, i), mut work, mut hit_cycle),
+        4 | 6 | 9 | 10 | 11 | 24 | 25 | 27 | 30 | 31 => false,
+        _ => true,
+    }
+}
+
+fn effect_mark_seen(mut work: EffectWork, t: u32, total: u64) -> bool {
+    if t < 64 {
+        let bit = 1u64 << int.widen(t)
+        if (work.seen_low & bit) != 0 {
+            return false
+        }
+        work.seen_low = work.seen_low | bit
+        return true
+    }
+    if let Some(mut d) = work.seen_dense {
+        let idx: u64 = int.widen(t)
+        if d[idx] != 0 {
+            return false
+        }
+        d[idx] = 1
+        return true
+    }
+    for i in 0u64 .. work.seen_len {
+        if work.seen_small[i] == t {
+            return false
+        }
+    }
+    if work.seen_len < 16 {
+        work.seen_small[work.seen_len] = t
+        work.seen_len += 1
+        return true
+    }
+    let mut d: Bytes = list.with_capacity(total)
+    list.fill(mut d, total, 0u8)
+    for i in 0u64 .. 16u64 {
+        d[int.widen(work.seen_small[i])] = 1
+    }
+    d[int.widen(t)] = 1
+    work.seen_dense = Some(take d)
+    true
+}
+
+fn effect_field_large(raw: Bytes, shapes: Shapes, at: u64, mut work: EffectWork) -> bool {
+    let mut i = at + 1
+    match raw[at] {
+        1 | 4 => effect_shape_large(raw, shapes, count(leb(raw, mut i)), mut work),
+        2 | 35 => {
+            let t = count(leb(raw, mut i))
+            send_start_large(mut work)
+            let mut hit_cycle = false
+            send_shape_large(raw, shapes, t, mut work, mut hit_cycle)
+                || effect_shape_large(raw, shapes, t, mut work)
+        },
+        3 | 22 => {
+            send_start_large(mut work)
+            let mut hit_cycle = false
+            send_field_large(raw, shapes, i, mut work, mut hit_cycle)
+                || effect_field_large(raw, shapes, i, mut work)
+        },
+        13 => {
+            let val = field_end(raw, i)
+            send_start_large(mut work)
+            let mut hit_cycle = false
+            if send_field_large(raw, shapes, i, mut work, mut hit_cycle)
+                && send_field_large(raw, shapes, val, mut work, mut hit_cycle) {
+                return true
+            }
+            effect_field_large(raw, shapes, i, mut work)
+                || effect_field_large(raw, shapes, val, mut work)
+        },
+        7 | 15 | 16 | 17 => effect_field_large(raw, shapes, i, mut work),
+        5 | 6 | 9 | 20 | 21 | 26 | 29 | 33 | 34 => true,
+        12 => raw[i] != 4,
+        _ => false,
+    }
+}
+
+fn effect_shape_large(raw: Bytes, shapes: Shapes, t: u32, mut work: EffectWork) -> bool {
+    if !effect_mark_seen(mut work, t, list.len(shapes)) {
+        return false
+    }
+    let row = view shapes[int.widen(t)]
+    if repr(raw, row) == 1 || row.hooks.drop != None {
+        return true
+    }
+    for field in row.field_ranges {
+        if effect_field_large(raw, shapes, field.start, mut work) {
+            return true
+        }
+    }
+    false
+}
+
+fn effect_shape_entry(raw: Bytes, shapes: Shapes, t: u32) -> bool {
+    let row = view shapes[int.widen(t)]
+    if repr(raw, row) == 1 || row.hooks.drop != None {
+        return true
+    }
+    if list.len(shapes) <= 64 {
+        let mut seen = 1u64 << int.widen(t)
+        let mut send_ok = 0u64
+        let mut send_bad = 0u64
+        for field in row.field_ranges {
+            if effect_field_small(raw, shapes, field.start, mut seen, mut send_ok, mut send_bad) {
+                return true
+            }
+        }
+        return false
+    }
+    let mut work = empty_effect_work()
+    let _ = effect_mark_seen(mut work, t, list.len(shapes))
+    for field in row.field_ranges {
+        if effect_field_large(raw, shapes, field.start, mut work) {
+            return true
+        }
+    }
+    false
+}
+
+fn field_free_bits(
+    raw: Bytes,
+    shapes: Shapes,
+    row: admission.publication.ShapeRow,
+    at: u64,
+    open_mask: u64,
+) -> bool {
+    match raw[at] {
+        1 => {
+            let Some(t) = layout_at(row, at + 1) else {
+                return false
+            }
+            let i: u64 = int.widen(t)
+            i < list.len(shapes)
+                && (repr(raw, shapes[i]) == 3 || drop_free_bits(raw, shapes, t, open_mask))
+        },
+        7 => field_free_bits(raw, shapes, row, at + 1, open_mask),
+        12 => raw[at + 1] == 4,
+        2 | 3 | 4 | 5 | 9 | 13 | 20 | 21 | 22 | 26 | 29 | 33 | 34 | 35 => false,
+        _ => true,
+    }
+}
+
+fn drop_free_bits(raw: Bytes, shapes: Shapes, t: u32, open_mask: u64) -> bool {
+    let i: u64 = int.widen(t)
+    if i >= list.len(shapes) {
+        return false
+    }
+    let bit = 1u64 << i
+    if (open_mask & bit) != 0 {
+        return false
+    }
+    let row = view shapes[i]
+    if repr(raw, row) == 1 || row.hooks.drop != None {
+        return false
+    }
+    let next_open = open_mask | bit
+    for f in row.field_ranges {
+        if !field_free_bits(raw, shapes, row, f.start, next_open) {
+            return false
+        }
+    }
+    true
+}
+
+fn field_free_hi(
+    raw: Bytes,
+    shapes: Shapes,
+    row: admission.publication.ShapeRow,
+    at: u64,
+    low: u64,
+    mut hi: Inline[u32, 16],
+    len: u64,
+) -> bool {
+    match raw[at] {
+        1 => {
+            let Some(t) = layout_at(row, at + 1) else {
+                return false
+            }
+            let i: u64 = int.widen(t)
+            i < list.len(shapes)
+                && (repr(raw, shapes[i]) == 3 || drop_free_hi(raw, shapes, t, low, mut hi, len))
+        },
+        7 => field_free_hi(raw, shapes, row, at + 1, low, mut hi, len),
+        12 => raw[at + 1] == 4,
+        2 | 3 | 4 | 5 | 9 | 13 | 20 | 21 | 22 | 26 | 29 | 33 | 34 | 35 => false,
+        _ => true,
+    }
+}
+
+fn drop_free_hi(
+    raw: Bytes,
+    shapes: Shapes,
+    t: u32,
+    low: u64,
+    mut hi: Inline[u32, 16],
+    len: u64,
+) -> bool {
+    let i: u64 = int.widen(t)
+    if i >= list.len(shapes) {
+        return false
+    }
+    let mut next_low = low
+    let mut next_len = len
+    if t < 64 {
+        let bit = 1u64 << i
+        if (low & bit) != 0 {
+            return false
+        }
+        next_low = low | bit
+    } else {
+        for j in 0u64 .. len {
+            if hi[j] == t {
+                return false
+            }
+        }
+        if len >= 16 {
+            let mut open: List[u32] = []
+            for b in 0u64 .. 64u64 {
+                if (low & (1u64 << b)) != 0 {
+                    list.push(mut open, count(b))
+                }
+            }
+            for j in 0u64 .. len {
+                list.push(mut open, hi[j])
+            }
+            return drop_free(raw, shapes, t, mut open)
+        }
+        hi[len] = t
+        next_len = len + 1
+    }
+    let row = view shapes[i]
+    if repr(raw, row) == 1 || row.hooks.drop != None {
+        return false
+    }
+    for f in row.field_ranges {
+        if !field_free_hi(raw, shapes, row, f.start, next_low, mut hi, next_len) {
+            return false
+        }
+    }
+    true
+}
+
+fn plain_fast(raw: Bytes, shapes: Shapes, t: u32) -> bool {
+    if list.len(shapes) <= 64 {
+        return drop_free_bits(raw, shapes, t, 0u64)
+    }
+    let mut hi: Inline[u32, 16] = [0; 16]
+    drop_free_hi(raw, shapes, t, 0u64, mut hi, 0u64)
+}
+
 fn drop_indices(raw: Bytes, shapes: Shapes, t: u64, k: u64) -> List[u64] {
     let row = view shapes[t]
     let span = row.cases[k]
     let mut fields: List[u64] = []
-    let mut open: List[u32] = []
+    if span.start == span.end {
+        return take fields
+    }
+    let small = list.len(shapes) <= 64
     for i in span.start .. span.end {
-        if !field_free(raw, shapes, row, row.field_ranges[i].start, mut open) {
+        let at = row.field_ranges[i].start
+        let owned = match raw[at] {
+            1 | 7 => if small {
+                !field_free_bits(raw, shapes, row, at, 0u64)
+            } else {
+                let mut hi: Inline[u32, 16] = [0; 16]
+                !field_free_hi(raw, shapes, row, at, 0u64, mut hi, 0u64)
+            },
+            12 => raw[at + 1] != 4,
+            2 | 3 | 4 | 5 | 9 | 13 | 20 | 21 | 22 | 26 | 29 | 33 | 34 | 35 => true,
+            _ => false,
+        }
+        if owned {
             list.push(mut fields, i)
         }
     }
-    if list.len(fields) > 1 && effect_shape(raw, shapes, count(t), mut open) {
+    if list.len(fields) > 1 && effect_shape_entry(raw, shapes, count(t)) {
         list.reverse(mut fields)
     }
     take fields
+}
+
+type SeenScan {
+    low: u64,
+    len: u64,
+    small: Inline[u32, 16],
+}
+
+type EffectWork {
+    seen_low: u64,
+    seen_len: u64,
+    seen_small: Inline[u32, 16],
+    seen_dense: Option[Bytes],
+    send_ok_low: u64,
+    send_bad_low: u64,
+    send_seen_low: u64,
+    send_small_len: u64,
+    send_small_work: u64,
+    send_small: Inline[u32, 16],
+    send_dense: Option[Bytes],
+    send_gen: u8,
+}
+
+fn empty_clean_hi() -> CleanHi {
+    CleanHi(open_len: 0, open_small: [0; 8], open_dense: None, seen_dense: None, seen_gen: 0)
+}
+
+fn clean_work_from(open: List[u32], total: u64) -> CleanWork {
+    let mut work = CleanWork(depth: 0, open_low: 0, hi: None)
+    for x in open {
+        work.depth += 1
+        if x < 64 {
+            work.open_low = work.open_low | (1u64 << int.widen(x))
+        } else {
+            clean_work_push_hi(mut work, x, total)
+        }
+    }
+    take work
+}
+
+fn clean_work_contains_hi(work: CleanWork, t: u32) -> bool {
+    let Some(h) = view work.hi else {
+        return false
+    }
+    if let Some(d) = view h.open_dense {
+        return d[int.widen(t)] != 0
+    }
+    for i in 0u64 .. h.open_len {
+        if h.open_small[i] == t {
+            return true
+        }
+    }
+    false
+}
+
+fn clean_work_contains(work: CleanWork, t: u32) -> bool {
+    if work.depth == 0 {
+        return false
+    }
+    if t < 64 {
+        return (work.open_low & (1u64 << int.widen(t))) != 0
+    }
+    clean_work_contains_hi(work, t)
+}
+
+fn clean_work_push_hi(mut work: CleanWork, t: u32, total: u64) {
+    if let Some(mut h) = work.hi {
+        if let Some(mut d) = h.open_dense {
+            d[int.widen(t)] = 1
+            return
+        }
+        if h.open_len < 8 {
+            h.open_small[h.open_len] = t
+            h.open_len += 1
+            return
+        }
+        let mut d: Bytes = list.with_capacity(total)
+        list.fill(mut d, total, 0u8)
+        for i in 0u64 .. 8u64 {
+            d[int.widen(h.open_small[i])] = 1
+        }
+        d[int.widen(t)] = 1
+        h.open_dense = Some(take d)
+        return
+    }
+    let mut h = empty_clean_hi()
+    h.open_small[0] = t
+    h.open_len = 1
+    work.hi = Some(box.new(take h))
+}
+
+fn clean_work_pop_hi(mut work: CleanWork, t: u32) {
+    if let Some(mut h) = work.hi {
+        if let Some(mut d) = h.open_dense {
+            d[int.widen(t)] = 0
+            return
+        }
+        h.open_len -= 1
+    }
+}
+
+fn next_seen_gen(mut work: CleanWork) {
+    if let Some(mut h) = work.hi {
+        if let Some(mut d) = h.seen_dense {
+            if h.seen_gen == 255 {
+                list.fill_slice(mut d, 0, list.len(d), 0u8)
+                h.seen_gen = 1
+            } else {
+                h.seen_gen += 1
+            }
+        }
+    }
+}
+
+fn mark_clean_seen(mut work: CleanWork, mut scan: SeenScan, t: u32, total: u64) -> bool {
+    if t < 64 {
+        let bit = 1u64 << int.widen(t)
+        if (scan.low & bit) != 0 {
+            return false
+        }
+        scan.low = scan.low | bit
+        return true
+    }
+    if let Some(mut h) = work.hi {
+        if let Some(mut d) = h.seen_dense {
+            let idx: u64 = int.widen(t)
+            if d[idx] == h.seen_gen {
+                return false
+            }
+            d[idx] = h.seen_gen
+            return true
+        }
+    }
+    for i in 0u64 .. scan.len {
+        if scan.small[i] == t {
+            return false
+        }
+    }
+    if scan.len < 16 {
+        scan.small[scan.len] = t
+        scan.len += 1
+        return true
+    }
+    let mut d: Bytes = list.with_capacity(total)
+    list.fill(mut d, total, 0u8)
+    for i in 0u64 .. 16u64 {
+        d[int.widen(scan.small[i])] = 1
+    }
+    d[int.widen(t)] = 1
+    if let Some(mut h) = work.hi {
+        h.seen_gen = 1
+        h.seen_dense = Some(take d)
+    } else {
+        let mut h = empty_clean_hi()
+        h.seen_gen = 1
+        h.seen_dense = Some(take d)
+        work.hi = Some(box.new(take h))
+    }
+    true
+}
+
+fn depends_failure_bits(raw: Bytes, shapes: Shapes, at: u64, mut seen: u64) -> bool {
+    let mut i = at + 1
+    match raw[at] {
+        1 | 2 | 4 | 5 => reaches_failure_bits(raw, shapes, count(leb(raw, mut i)), mut seen),
+        3 | 7 | 22 => depends_failure_bits(raw, shapes, i, mut seen),
+        13 => depends_failure_bits(raw, shapes, i, mut seen)
+            || depends_failure_bits(raw, shapes, field_end(raw, i), mut seen),
+        9 | 33 | 34 => true,
+        12 => source.recipe_operations.release_fails(raw[i]),
+        _ => false,
+    }
+}
+
+fn reaches_failure_bits(raw: Bytes, shapes: Shapes, t: u32, mut seen: u64) -> bool {
+    let bit = 1u64 << int.widen(t)
+    if (seen & bit) != 0 {
+        return false
+    }
+    seen = seen | bit
+    let row = view shapes[int.widen(t)]
+    if repr(raw, row) == 1 || row.hooks.drop != None {
+        return true
+    }
+    for f in row.field_ranges {
+        if depends_failure_bits(raw, shapes, f.start, mut seen) {
+            return true
+        }
+    }
+    false
+}
+
+fn depends_failure_large(
+    raw: Bytes,
+    shapes: Shapes,
+    at: u64,
+    mut work: CleanWork,
+    mut scan: SeenScan,
+) -> bool {
+    let mut i = at + 1
+    match raw[at] {
+        1
+            | 2
+            | 4
+            | 5 => reaches_failure_large(raw, shapes, count(leb(raw, mut i)), mut work, mut scan),
+        3 | 7 | 22 => depends_failure_large(raw, shapes, i, mut work, mut scan),
+        13 => depends_failure_large(raw, shapes, i, mut work, mut scan)
+            || depends_failure_large(raw, shapes, field_end(raw, i), mut work, mut scan),
+        9 | 33 | 34 => true,
+        12 => source.recipe_operations.release_fails(raw[i]),
+        _ => false,
+    }
+}
+
+fn reaches_failure_large(
+    raw: Bytes,
+    shapes: Shapes,
+    t: u32,
+    mut work: CleanWork,
+    mut scan: SeenScan,
+) -> bool {
+    if !mark_clean_seen(mut work, mut scan, t, list.len(shapes)) {
+        return false
+    }
+    let row = view shapes[int.widen(t)]
+    if repr(raw, row) == 1 || row.hooks.drop != None {
+        return true
+    }
+    for f in row.field_ranges {
+        if depends_failure_large(raw, shapes, f.start, mut work, mut scan) {
+            return true
+        }
+    }
+    false
+}
+
+fn reaches_failure_large_entry(raw: Bytes, shapes: Shapes, t: u32, mut work: CleanWork) -> bool {
+    next_seen_gen(mut work)
+    let mut scan = SeenScan(low: 0, len: 0, small: [0; 16])
+    reaches_failure_large(raw, shapes, t, mut work, mut scan)
+}
+
+fn depends_open_bits(raw: Bytes, shapes: Shapes, at: u64, open_mask: u64, mut seen: u64) -> bool {
+    let mut i = at + 1
+    match raw[at] {
+        1 | 2 | 4 | 5 => {
+            let u = count(leb(raw, mut i))
+            (open_mask & (1u64 << int.widen(u))) != 0
+                || reaches_open_bits(raw, shapes, u, open_mask, mut seen)
+        },
+        3 | 7 | 22 => depends_open_bits(raw, shapes, i, open_mask, mut seen),
+        13 => depends_open_bits(raw, shapes, i, open_mask, mut seen)
+            || depends_open_bits(raw, shapes, field_end(raw, i), open_mask, mut seen),
+        _ => false,
+    }
+}
+
+fn reaches_open_bits(raw: Bytes, shapes: Shapes, t: u32, open_mask: u64, mut seen: u64) -> bool {
+    let bit = 1u64 << int.widen(t)
+    if (seen & bit) != 0 {
+        return false
+    }
+    seen = seen | bit
+    let row = view shapes[int.widen(t)]
+    for f in row.field_ranges {
+        if depends_open_bits(raw, shapes, f.start, open_mask, mut seen) {
+            return true
+        }
+    }
+    false
+}
+
+fn depends_open_large(
+    raw: Bytes,
+    shapes: Shapes,
+    at: u64,
+    mut work: CleanWork,
+    mut scan: SeenScan,
+) -> bool {
+    let mut i = at + 1
+    match raw[at] {
+        1 | 2 | 4 | 5 => {
+            let u = count(leb(raw, mut i))
+            clean_work_contains(work, u) || reaches_open_large(raw, shapes, u, mut work, mut scan)
+        },
+        3 | 7 | 22 => depends_open_large(raw, shapes, i, mut work, mut scan),
+        13 => depends_open_large(raw, shapes, i, mut work, mut scan)
+            || depends_open_large(raw, shapes, field_end(raw, i), mut work, mut scan),
+        _ => false,
+    }
+}
+
+fn reaches_open_large(
+    raw: Bytes,
+    shapes: Shapes,
+    t: u32,
+    mut work: CleanWork,
+    mut scan: SeenScan,
+) -> bool {
+    if !mark_clean_seen(mut work, mut scan, t, list.len(shapes)) {
+        return false
+    }
+    let row = view shapes[int.widen(t)]
+    for f in row.field_ranges {
+        if depends_open_large(raw, shapes, f.start, mut work, mut scan) {
+            return true
+        }
+    }
+    false
+}
+
+fn reaches_any_open(raw: Bytes, shapes: Shapes, t: u32, mut work: CleanWork) -> bool {
+    if list.len(shapes) <= 64 {
+        let mut seen = 0u64
+        return reaches_open_bits(raw, shapes, t, work.open_low, mut seen)
+    }
+    next_seen_gen(mut work)
+    let mut scan = SeenScan(low: 0, len: 0, small: [0; 16])
+    reaches_open_large(raw, shapes, t, mut work, mut scan)
 }
