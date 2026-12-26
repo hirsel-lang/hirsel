@@ -1,0 +1,583 @@
+// A fresh list whose only growth is one push on any path. Keep the two words
+// (length and element) in private slots for promotion. Index checks, their sites,
+// and their exceptional edges stay where lowering put them.
+type SmallListUses {
+    def: List[u64],
+    offsets: List[u64],
+    users: List[u64],
+    block: List[u64],
+    private: List[bool],
+    slot: List[u64]
+}
+
+type FirstPush: plain {
+    test: u64,
+    fast: u64,
+    grow: ir.EdgeId,
+    call: u64,
+    next: ir.EdgeId,
+    length: ir.AddressId,
+    capacity: ir.AddressId,
+    one: ir.ValueId,
+    element: ir.AddressId
+}
+
+type SmallList {
+    init: u64,
+    lengths: List[ir.AddressId],
+    elements: List[ir.AddressId],
+    pushes: List[FirstPush],
+    frees: List[u64]
+}
+
+fn small_users(b: ir.Body, f: PrFlow) -> Option[SmallListUses] {
+    let def = bound_defs(b, f)?
+    let mut slot: List[u64] = []
+    let private = pr_candidates(b, mut slot)
+    let names = ir.names(b)
+    let mut used: List[u64] = []
+    let mut sites: List[u64] = []
+    let mut made: List[u64] = []
+    let mut block: List[u64] = []
+    ir.fill(mut block, list.len(b.insts), PR_NONE)
+    for t in f.order {
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            block[k] = t
+            let inst = b.insts[k]
+            ir.clear(mut made)
+            ir.operands(b, inst, mut used, mut made)
+            if let ir.Read(address: a, ..) | ir.Store(address: a, ..) = inst {
+                let s = slot[int.widen(a.id)]
+                if s < list.len(private) && private[s] {
+                    ir.push(mut used, names + s)
+                }
+            }
+            while list.len(sites) < list.len(used) {
+                ir.push(mut sites, k)
+            }
+        }
+        ir.terminator_uses(b, t, mut used)
+        while list.len(sites) < list.len(used) {
+            ir.push(mut sites, list.len(b.insts) + t)
+        }
+    }
+    // Group use sites by name, then private slot, without a buffer per name.
+    let mut offsets: List[u64] = []
+    ir.fill(mut offsets, names + list.len(private) + 1, 0)
+    for name in used {
+        offsets[name] += 1
+    }
+    for i in 1u64 .. list.len(offsets) {
+        offsets[i] = offsets[i] + offsets[i - 1]
+    }
+    let mut users: List[u64] = []
+    ir.fill(mut users, list.len(used), 0)
+    for i in 0u64 .. list.len(used) {
+        let name = used[i]
+        offsets[name] -= 1
+        users[offsets[name]] = sites[i]
+    }
+    Some(SmallListUses(
+        def: take def,
+        offsets: take offsets,
+        users: take users,
+        block: take block,
+        private: take private,
+        slot: take slot,
+    ))
+}
+
+fn small_sites(u: SmallListUses, name: u64) -> View[List[u64]] in u {
+    ir.slice_list(u.users, u.offsets[name], u.offsets[name + 1])
+}
+
+fn small_only(b: ir.Body, u: SmallListUses, name: u64) -> Option[u64] {
+    let uses = small_sites(u, name)
+    if list.len(uses) != 1 || uses[0] >= list.len(b.insts) {
+        return None
+    }
+    Some(uses[0])
+}
+
+fn small_definition(b: ir.Body, u: SmallListUses, v: ir.ValueId) -> Option[ir.Inst] {
+    let k = u.def[ir.value_name(v)]
+    if k == PR_NONE {
+        return None
+    }
+    Some(b.insts[k])
+}
+
+fn small_word(b: ir.Body, u: SmallListUses, v: ir.ValueId, store: bool) -> Option[ir.AddressId] {
+    let k = small_only(b, u, ir.value_name(v))?
+    let ir.Place(address: a, fail: None) = b.insts[k] else {
+        return None
+    }
+    if bare_word(b, ir.value_name(v), a) != Some(0) {
+        return None
+    }
+    let access = small_only(b, u, ir.address_name(b, a))?
+    match b.insts[access] {
+        ir.Store(..) if store => Some(a),
+        ir.Read(..) if !store => Some(a),
+        _ => None,
+    }
+}
+
+// Lowering branches on 1 <= capacity - length. The two arms supply the
+// destination address to one store. On the first push only the grow arm can run.
+fn first_push(
+    b: ir.Body,
+    f: PrFlow,
+    u: SmallListUses,
+    k: u64,
+    row: ir.CallRow,
+) -> Option[FirstPush] {
+    if row.args.len != 6 || row.results.len != 1 {
+        return None
+    }
+    let args: u64 = int.widen(row.args.start)
+    let ir.ByValue(ptr) = b.args[args] else {
+        return None
+    }
+    let ir.ByValue(one) = b.args[args + 2] else {
+        return None
+    }
+    let expected: List[u64] = [8, 1, 8, LIST_MIN, 8]
+    for i in 0u64 .. 5 {
+        let ir.ByValue(v) = b.args[args + 1 + i] else {
+            return None
+        }
+        if bits_made(b, u.def, ir.value_name(v)) != Some(expected[i]) {
+            return None
+        }
+    }
+    let g = u.block[k]
+    if g == 0 || f.exc[g] || list.len(f.preds[g]) != 1 {
+        return None
+    }
+    let t = f.preds[g][0]
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    let fast: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+    if int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) != g
+        || fast == 0
+        || fast == g
+        || f.exc[fast]
+        || list.len(f.preds[fast]) != 1 {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Le,
+        ty: ir.U64,
+        left: count,
+        right: room,
+        ..,
+    ) = small_definition(b, u, c)? else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.I64,
+        left: cap,
+        right: len,
+        fail: None,
+        ..,
+    ) = small_definition(b, u, room)? else {
+        return None
+    }
+    let ir.Read(address: capacity, ..) = small_definition(b, u, cap)? else {
+        return None
+    }
+    let ir.Read(address: length, ..) = small_definition(b, u, len)? else {
+        return None
+    }
+    if count != one
+        || bare_word(b, ir.value_name(ptr), capacity) != Some(2)
+        || bare_word(b, ir.value_name(ptr), length) != Some(1)
+        || u.block[u.def[ir.value_name(cap)]] != t
+        || u.block[u.def[ir.value_name(len)]] != t
+        || list.len(small_sites(u, ir.value_name(cap))) != 1
+        || list.len(small_sites(u, ir.value_name(room))) != 1
+        || list.len(small_sites(u, ir.value_name(c))) != 1 {
+        return None
+    }
+    let ir.Jump(next) = b.blocks[g].term else {
+        return None
+    }
+    let ir.Jump(other) = b.blocks[fast].term else {
+        return None
+    }
+    let edge = b.edges[int.widen(next.id)]
+    let join: u64 = int.widen(edge.target.id)
+    let returned = b.pool[int.widen(row.results.start)]
+    if b.edges[int.widen(other.id)].target != edge.target
+        || join == 0
+        || f.exc[join]
+        || list.len(f.preds[join]) != 2
+        || edge.args.len != 1
+        || b.pool[int.widen(edge.args.start)] != returned
+        || list.len(small_sites(u, ir.value_name(returned))) != 1 {
+        return None
+    }
+    let element = small_word(b, u, ir.param(b, join, 0), true)?
+    Some(FirstPush(
+        test: t,
+        fast: fast,
+        grow: n,
+        call: k,
+        next: next,
+        length: length,
+        capacity: capacity,
+        one: one,
+        element: element,
+    ))
+}
+
+// Walk the union of paths after a push, including failure and cleanup edges.
+// Meeting any push (including the starting one) disqualifies this list.
+fn separate_pushes(f: PrFlow, pushes: List[FirstPush]) -> bool {
+    if list.is_empty(pushes) || list.len(pushes) == 1 && list.is_empty(f.headers) {
+        return true
+    }
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, list.len(f.reach), false)
+    let mut pending: List[u64] = []
+    for p in pushes {
+        ir.extend(mut pending, f.succs[p.test])
+    }
+    while let Some(t) = ir.pop(mut pending) {
+        if !seen[t] {
+            seen[t] = true
+            ir.extend(mut pending, f.succs[t])
+        }
+    }
+    for p in pushes {
+        if seen[p.test] {
+            return false
+        }
+    }
+    true
+}
+
+// A cleanup edge can keep an otherwise promotable handle in its slot. Require
+// one private writer and no path to a read that misses it, even on failure.
+fn small_handles(b: ir.Body, u: SmallListUses, root: ir.ValueId) -> Option[List[ir.ValueId]] {
+    let uses = small_sites(u, ir.value_name(root))
+    if list.len(uses) != 1 || uses[0] >= list.len(b.insts) {
+        return Some([root])
+    }
+    let store = uses[0]
+    let ir.Store(address: a, ..) = b.insts[store] else {
+        return Some([root])
+    }
+    let slot = u.slot[int.widen(a.id)]
+    if slot >= list.len(u.private) || !u.private[slot] {
+        return None
+    }
+    let mut handles: List[ir.ValueId] = []
+    for k in small_sites(u, ir.names(b) + slot) {
+        if k != store {
+            let ir.Read(result: r, ..) = b.insts[k] else {
+                return None
+            }
+            ir.push(mut handles, r)
+        }
+    }
+    let mut pending: List[u64] = [0]
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, list.len(b.blocks), false)
+    while let Some(t) = ir.pop(mut pending) {
+        if seen[t] {
+            continue
+        }
+        seen[t] = true
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if k == store {
+                break
+            }
+            if let ir.Read(address: src, ..) = b.insts[k] && u.slot[int.widen(src.id)] == slot {
+                return None
+            }
+            if let Some(to) = ir.fail_of(b, b.insts[k]) {
+                ir.push(mut pending, int.widen(to.id))
+            }
+        }
+        if t != u.block[store] {
+            ir.successors(b, t, mut pending)
+        }
+    }
+    Some(take handles)
+}
+
+fn small_access(
+    b: ir.Body,
+    u: SmallListUses,
+    mut plan: SmallList,
+    ptr: ir.ValueId,
+    k: u64,
+) -> Option[()] {
+    let ir.Place(address: a, fail: None) = b.insts[k] else {
+        return None
+    }
+    let field = bare_word(b, ir.value_name(ptr), a)?
+    let use_at = small_only(b, u, ir.address_name(b, a))?
+    if field == 2 {
+        for p in plan.pushes {
+            if p.capacity == a {
+                return Some(())
+            }
+        }
+        return None
+    }
+    if field == 1 {
+        match b.insts[use_at] {
+            ir.Read(..) => {}
+            ir.Store(value: x, ..) => {
+                if bits_made(b, u.def, ir.value_name(x)) != Some(0) {
+                    let ir.Binary(
+                        op: ir.Sub,
+                        ty: ir.U64,
+                        left: n,
+                        right: one,
+                        fail: Some(_),
+                        ..,
+                    ) = small_definition(b, u, x)? else {
+                        return None
+                    }
+                    let ir.Read(address: len, ..) = small_definition(b, u, n)? else {
+                        return None
+                    }
+                    if bare_word(b, ir.value_name(ptr), len) != Some(1)
+                        || bits_made(b, u.def, ir.value_name(one)) != Some(1) {
+                        return None
+                    }
+                }
+            }
+            _ => return None,
+        }
+        ir.push(mut plan.lengths, a)
+        return Some(())
+    }
+    if field != 0 {
+        return None
+    }
+    let ir.Read(result: data, ..) = b.insts[use_at] else {
+        return None
+    }
+    let add = small_only(b, u, ir.value_name(data))?
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64,
+        left: base,
+        right: offset,
+        result: addr,
+        fail: None,
+    ) = b.insts[add] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Mul,
+        ty: ir.I64,
+        right: stride,
+        fail: None,
+        ..,
+    ) = small_definition(b, u, offset)? else {
+        return None
+    }
+    if base != data || bits_made(b, u.def, ir.value_name(stride)) != Some(8) {
+        return None
+    }
+    let item = small_word(b, u, addr, false)?
+    ir.push(mut plan.elements, item)
+    Some(())
+}
+
+fn small_plan(
+    b: ir.Body,
+    f: PrFlow,
+    u: SmallListUses,
+    init: u64,
+    root: ir.ValueId,
+) -> Option[SmallList] {
+    let handles = small_handles(b, u, root)?
+    let mut plan = SmallList(init: init, lengths: [], elements: [], pushes: [], frees: [])
+    for ptr in handles {
+        for k in small_sites(u, ir.value_name(ptr)) {
+            if k >= list.len(b.insts) {
+                return None
+            }
+            match b.insts[k] {
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    if row.args.len == 0 || b.args[int.widen(row.args.start)] != ir.ByValue(ptr) {
+                        return None
+                    }
+                    if frees_list(b, row)
+                        && row.args.len == 1
+                        && row.results.len == 0
+                        && row.fail == None {
+                        ir.push(mut plan.frees, k)
+                    } else if let ir.Runtime(r) = row.callee && ir.spelled(b, r, "list_reserve") {
+                        let p = first_push(b, f, u, k, row)?
+                        ir.push(mut plan.pushes, p)
+                        ir.push(mut plan.elements, p.element)
+                    } else {
+                        return None
+                    }
+                }
+                ir.Place(fail: None, ..) => {}
+                _ => return None,
+            }
+        }
+    }
+    if list.is_empty(plan.frees) || !separate_pushes(f, plan.pushes) {
+        return None
+    }
+    for ptr in handles {
+        for k in small_sites(u, ir.value_name(ptr)) {
+            if let ir.Place(..) = b.insts[k] {
+                let mut dead = false
+                for p in plan.pushes {
+                    dead = dead || u.block[k] == p.fast
+                }
+                if !dead {
+                    small_access(b, u, mut plan, ptr, k)?
+                }
+            }
+        }
+    }
+    Some(take plan)
+}
+
+fn small_slot(id: u64) -> ir.AddressRow {
+    ir.AddressRow(
+        base: ir.SlotBase(ir.SlotId(id: ir.narrow(id))),
+        steps: ir.Range(start: 0, len: 0),
+    )
+}
+
+fn small_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || list.is_empty(b.calls) {
+        return None
+    }
+    let mut freed = false
+    for row in b.calls {
+        if frees_list(b, row) {
+            freed = true
+            break
+        }
+    }
+    if !freed {
+        return None
+    }
+    let mut news: List[(u64, ir.ValueId)] = []
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Call(call: c) = b.insts[k] {
+            let row = b.calls[int.widen(c.id)]
+            if let ir.Runtime(
+                r,
+            ) = row
+                .callee && row.args.len == 0
+                && row.results.len == 1
+                && ir.spelled(b, r, "list_new") {
+                ir.push(mut news, (k, b.pool[int.widen(row.results.start)]))
+            }
+        }
+    }
+    if list.is_empty(news) || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    if list.contains(f.reach, false) {
+        return None
+    }
+    for a in b.addresses {
+        if a.base == ir.StackBase {
+            return None
+        }
+    }
+    let u = small_users(b, f)?
+    let mut plans: List[SmallList] = []
+    for (init, root) in news {
+        if let Some(take plan) = small_plan(b, f, u, init, root) {
+            ir.push(mut plans, take plan)
+        }
+    }
+    if list.is_empty(plans) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut start: List[u64] = []
+    let mut gone: List[bool] = []
+    ir.fill(mut start, list.len(b.insts), PR_NONE)
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut slot = pr_slots(b)
+    for plan in plans {
+        start[plan.init] = slot
+        for a in plan.lengths {
+            w.addresses[int.widen(a.id)] = small_slot(slot)
+        }
+        for a in plan.elements {
+            w.addresses[int.widen(a.id)] = small_slot(slot + 1)
+        }
+        for p in plan.pushes {
+            w.blocks[p.test].term = ir.Jump(p.grow)
+            w.insts[p.call] = ir.Store(address: p.length, value: p.one)
+            let next: u64 = int.widen(p.next.id)
+            let join: u64 = int.widen(w.edges[next].target.id)
+            w.edges[next].args.len = 0
+            w.blocks[join].params.len = 0
+        }
+        for k in plan.frees {
+            gone[k] = true
+        }
+        slot += 2
+    }
+    let mut out = SplitOut(
+        insts: list.with_capacity(list.len(b.insts)),
+        origins: list.with_capacity(list.len(b.insts)),
+        origin: ir.origin(0, false, 0),
+        next: b.values,
+    )
+    for t in 0u64 .. list.len(b.blocks) {
+        let first = list.len(out.insts)
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            out.origin = b.origins[k]
+            if start[k] != PR_NONE {
+                let ir.Call(call: c) = b.insts[k] else {
+                    return None
+                }
+                let zero = b.pool[int.widen(b.calls[int.widen(c.id)].results.start)]
+                sp_put(mut out, ir.Const(result: zero, bits: 0))
+                for s in start[k] .. start[k] + 2 {
+                    let a = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+                    ir.push(mut w.addresses, small_slot(s))
+                    sp_put(mut out, ir.Place(address: a, fail: None))
+                    sp_put(mut out, ir.Store(address: a, value: zero))
+                }
+            } else if !gone[k] {
+                sp_put(mut out, w.insts[k])
+            }
+        }
+        w.blocks[t].insts = pk_range(first, list.len(out.insts))
+    }
+    let SplitOut(insts: take insts, origins: take origins, ..) = take out
+    w.insts = take insts
+    w.origins = take origins
+    if let Some(take live) = without_unreached(w, mut known) {
+        w = take live
+    }
+    if !know_flow(w, mut known) {
+        return None
+    }
+    if let Some(flow) = view known.flow {
+        let _ = drop_unused(mut w, flow)
+    }
+    Some(take w)
+}
