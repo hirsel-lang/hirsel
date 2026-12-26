@@ -999,6 +999,177 @@ fn ptr_runtime_call(
     ptr_runtime_call_ref(mut w, op_code, LayoutRow(r0), LayoutRow(r1), LayoutRow(r2), args, results)
 }
 
+// The rows the digest or hash call `j` names, for its signature.
+fn digest_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    j: u64,
+) -> Result[(), Issue] {
+    let source.syntax.Call(
+        args: args,
+        ..,
+    ) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(j))) else {
+        return Ok(())
+    }
+    let storage = ids.storage
+    if c.kind[j] == check.SHA256_HASH {
+        let octet = pointee(c, ids, types.U8)?
+        digest_row(mut ids, 17, ids.sha256_state, octet, 0)
+        digest_row(mut ids, 17, ids.sha256_state, ids.sha1_pad, 0)
+        return Ok(())
+    }
+    let hash = c.kind[j] == check.XXH3
+    if !hash && c.kind[j] != check.DIGEST_BLOCKS && c.kind[j] != check.DIGEST_BLOCK {
+        return Ok(())
+    }
+    let mut rows: Inline[u32, 3] = [storage; 3]
+    for k in 0u64 .. 3 {
+        if k < int.widen(args.len) {
+            if let Some(
+                layout,
+            ) = declared(c, ids, operand_type(c, ids, check.arg(m, args, k).value)) {
+                rows[k] = layout.row
+            }
+        }
+    }
+    let which = c.target[j]
+    if c.kind[j] == check.DIGEST_BLOCK {
+        digest_row(mut ids, digest_operation(which), rows[0], rows[1], 0)
+        return Ok(())
+    }
+    let octet = pointee(c, ids, types.U8)?
+    if hash {
+        if which == check.XXH3_SHORT {
+            digest_row(mut ids, 38, storage, 0, 0)
+        } else if which == check.XXH3_SHORT_INLINE {
+            digest_row(mut ids, 38, rows[0], 0, 0)
+        } else if which == check.XXH3_BLOCKS {
+            digest_row(mut ids, 152, rows[0], storage, rows[2])
+        } else if which == check.XXH3_STRIPE {
+            digest_row(mut ids, 39, rows[0], rows[1], octet)
+        } else {
+            digest_row(mut ids, 39, rows[0], storage, octet)
+        }
+        return Ok(())
+    }
+    let op = digest_operation(which)
+    digest_row(mut ids, op, rows[0], octet, 0)
+    if ids.sha1_pad != check.NONE {
+        digest_row(mut ids, op, rows[0], ids.sha1_pad, 0)
+    }
+    Ok(())
+}
+
+fn digest_row(mut ids: Indices, op: u8, r0: u32, r1: u32, r2: u32) {
+    if digest_place(ids, op, r0, r1, r2) == list.len(ids.digests) {
+        ir.push(mut ids.digests, (op, r0, r1, r2))
+    }
+}
+
+fn digest_place(ids: Indices, op: u8, r0: u32, r1: u32, r2: u32) -> u64 {
+    let mut at = 0u64
+    while at < list.len(ids.digests) && ids.digests[at] != (op, r0, r1, r2) {
+        at += 1
+    }
+    at
+}
+
+fn digest_operation(digest: u32) -> u8 {
+    if digest == check.DIGEST_SHA512 {
+        76
+    } else if digest == check.DIGEST_SHA1 {
+        82
+    } else {
+        17
+    }
+}
+
+fn digest_signatures(mut row: Bytes, ids: Indices) {
+    for (op, r0, r1, r2) in ids.digests {
+        let state = op != 38 && op != 151 && op != 67
+        let pointers: List[u32] = match op {
+            39 | 152 => [r0, r1, r2],
+            17 | 76 | 82 => [r0, r1],
+            _ => [r0],
+        }
+        let seeded = op == 151 || op == 67
+        let word: u8 = if seeded {
+            8
+        } else {
+            9
+        }
+        ir.put_byte(mut row, 0u8)
+        ir.put_word_le(
+            mut row,
+            ir.narrow::[u64, u32](list.len(pointers))
+                + if seeded {
+                    2u32
+                } else {
+                    1
+                },
+        )
+        if seeded {
+            ir.put_bytes3(mut row, 0u8, 0, 8)
+        }
+        for k in 0u64 .. list.len(pointers) {
+            ir.put_bytes3(
+                mut row,
+                if state && k == 0 {
+                    2u8
+                } else {
+                    1u8
+                },
+                0,
+                1,
+            )
+            ir.put_word_le(mut row, pointers[k])
+        }
+        ir.put_bytes3(mut row, 0u8, 0, 9)
+        if state {
+            ir.put_word_le(mut row, 0u32)
+        } else {
+            ir.put_word_le(mut row, 1u32)
+            ir.put_bytes2(mut row, 0u8, word)
+        }
+    }
+}
+
+// Run a digest, checksum or hash primitive. The native runtime and the closed machine number the
+// same operations apart.
+fn digest_primitive(
+    mut w: Writer,
+    ids: Indices,
+    op_code: u8,
+    r0: u32,
+    r1: u32,
+    r2: u32,
+    args: List[u32],
+    results: List[u32],
+) -> Result[(), Issue] {
+    if !w.reference {
+        ptr_runtime_call(mut w, op_code, r0, r1, r2, args, results)
+        return Ok(())
+    }
+    let number = digest_place(ids, op_code, r0, r1, r2)
+    if number == list.len(ids.digests) {
+        return Error(Layout(r0))
+    }
+    let machine: u8 = match op_code {
+        82 => 59,
+        17 => 60,
+        76 => 61,
+        38 => 62,
+        39 => 63,
+        152 => 64,
+        151 => 65,
+        _ => 66,
+    }
+    let signature = ids.static_string + ir.narrow::[u64, u32](list.len(ids.raw_text) + number)
+    emit_primitive(mut w, machine, signature, args, results, None)
+    Ok(())
+}
+
 fn hash_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1030,9 +1201,9 @@ fn hash_call(
             let max = literal(mut w, types.U64, 240)?
             let fits = binary(mut w, source.syntax.LE, types.U64, n, max)?
             require_in_bounds(mut w, fits)
-            metered_step(mut w)
+            core_step(mut w)
             let res = register(mut w, types.U64)?
-            ptr_runtime_call(mut w, 38, data_row, 0, 0, [data_ptr, n], [res])
+            digest_primitive(mut w, ids, 38, data_row, 0, 0, [data_ptr, n], [res])?
             release_text(mut w, mark)
             return Ok(res)
         }
@@ -1118,7 +1289,7 @@ fn hash_call(
         }
         // MEM-30: the row of the whole input once, before the first stripe. One stripe takes none.
         if which == check.XXH3_STRIPE {
-            metered_step(mut w)
+            core_step(mut w)
         } else {
             let log = literal(
                 mut w,
@@ -1137,35 +1308,30 @@ fn hash_call(
         } else {
             39u8
         }
-        ptr_runtime_call(
+        digest_primitive(
             mut w,
+            ids,
             rt_op,
             acc_layout.row,
             data_row,
             from_row,
             [state, data_ptr, from_ptr, count],
             ir.empty_list(),
-        )
+        )?
         release_text(mut w, mark)
         return Ok(check.NONE)
     }
     let digest = c.target[i]
     // Two-operand SHA-1 blocks also pad the message.
     let pads = digest == check.DIGEST_SHA1 && kind == check.DIGEST_BLOCKS && args.len == 2
-    if digest != check.DIGEST_SHA256 && !w.normal {
+    if digest != check.DIGEST_SHA256 && !w.normal && !w.reference {
         let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, x) else {
             return Error(Expression(x.index))
         }
         return intrinsic_call(m, c, ids, mut w, x, f, args, check.NONE)
     }
     let wide = digest == check.DIGEST_SHA512
-    let compress: u8 = if wide {
-        76
-    } else if digest == check.DIGEST_SHA1 {
-        82
-    } else {
-        17
-    }
+    let compress = digest_operation(digest)
     let state_expr = check.arg(m, args, 0).value
     let state_ty = c.types[int.widen(state_expr.index)]
     let Some(state_layout) = declared(c, ids, state_ty) else {
@@ -1180,17 +1346,18 @@ fn hash_call(
         let Some(il) = declared(c, ids, input_ty) else {
             return Error(Layout(input_ty))
         }
-        metered_step(mut w)
+        core_step(mut w)
         let one = literal(mut w, types.U64, 1)?
-        ptr_runtime_call(
+        digest_primitive(
             mut w,
+            ids,
             compress,
             state_layout.row,
             il.row,
             0,
             [state, input_ptr, one],
             ir.empty_list(),
-        )
+        )?
         release_text(mut w, mark)
         return Ok(check.NONE)
     }
@@ -1215,15 +1382,16 @@ fn hash_call(
         invariant(mut w, inside0)
         let at0 = word_at(mut w, base, zero, types.U8)?
         let data_ptr = address_of(mut w, at0, u8_row)
-        ptr_runtime_call(
+        digest_primitive(
             mut w,
+            ids,
             compress,
             state_layout.row,
             u8_row,
             0,
             [state, data_ptr, blocks],
             ir.empty_list(),
-        )
+        )?
         jump(mut w, after_full)
         start(mut w, after_full, 0)
         let tail = declared_slot(mut w, ids.sha1_pad, 128)
@@ -1319,15 +1487,16 @@ fn hash_call(
         let fits_tail = binary(mut w, source.syntax.LE, types.U64, count, max_blocks)?
         invariant(mut w, fits_tail)
         let tail_ptr = address_of(mut w, tail, ids.sha1_pad)
-        ptr_runtime_call(
+        digest_primitive(
             mut w,
+            ids,
             compress,
             state_layout.row,
             ids.sha1_pad,
             0,
             [state, tail_ptr, count],
             ir.empty_list(),
-        )
+        )?
         release_text(mut w, mark)
         return Ok(check.NONE)
     }
@@ -1351,7 +1520,7 @@ fn hash_call(
     let fits = binary(mut w, source.syntax.LE, types.U64, count, whole)?
     require_in_bounds(mut w, fits)
     let units = binary(mut w, source.syntax.SHL, types.U64, count, log)?
-    work_steps(
+    own_row(
         mut w,
         ids,
         units,
@@ -1360,7 +1529,6 @@ fn hash_call(
         } else {
             8
         },
-        1,
     )?
     let zero = literal(mut w, types.U64, 0)?
     let has = binary(mut w, source.syntax.NE, types.U64, count, zero)?
@@ -1373,15 +1541,16 @@ fn hash_call(
     let u8_row = pointee(c, ids, types.U8)?
     let at_place = word_at(mut w, base, at_val, types.U8)?
     let data_ptr = address_of(mut w, at_place, u8_row)
-    ptr_runtime_call(
+    digest_primitive(
         mut w,
+        ids,
         compress,
         state_layout.row,
         u8_row,
         0,
         [state, data_ptr, count],
         ir.empty_list(),
-    )
+    )?
     jump(mut w, done)
     start(mut w, done, 0)
     release_text(mut w, mark)
@@ -1457,15 +1626,16 @@ fn sha256_hash_call(
     invariant(mut w, inside0)
     let at0 = word_at(mut w, base, zero, types.U8)?
     let data_ptr = address_of(mut w, at0, u8_row)
-    ptr_runtime_call(
+    digest_primitive(
         mut w,
+        ids,
         17,
         ids.sha256_state,
         u8_row,
         0,
         [state_ptr, data_ptr, blocks],
         ir.empty_list(),
-    )
+    )?
     jump(mut w, after_full)
     start(mut w, after_full, 0)
     let tail = declared_slot(mut w, ids.sha1_pad, 128)
@@ -1561,15 +1731,16 @@ fn sha256_hash_call(
     let fits_tail = binary(mut w, source.syntax.LE, types.U64, count, max_blocks)?
     invariant(mut w, fits_tail)
     let tail_ptr = address_of(mut w, tail, ids.sha1_pad)
-    ptr_runtime_call(
+    digest_primitive(
         mut w,
+        ids,
         17,
         ids.sha256_state,
         ids.sha1_pad,
         0,
         [state_ptr, tail_ptr, count],
         ir.empty_list(),
-    )
+    )?
     let dst = if output == check.NONE {
         declared_slot(mut w, out_layout.row, out_layout.size)
     } else {
@@ -1600,6 +1771,57 @@ fn sha256_hash_call(
     }
     release_text(mut w, mark)
     Ok(address_of(mut w, dst, out_layout.row))
+}
+
+// The scalars of a text: its bytes that do not continue one.
+fn scalar_count(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    text: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let mark = list.len(w.owned_text)
+    let input = expression(m, c, ids, mut w, text)?
+    let base = declared_place(mut w, 1, input, 0)
+    let n = header_word(mut w, base, 1)?
+    own_row(mut w, ids, n, 6)?
+    let zero = literal(mut w, types.U64, 0)?
+    let one = literal(mut w, types.U64, 1)?
+    let mask = literal(mut w, types.U8, 0xc0)?
+    let tail = literal(mut w, types.U8, 0x80)?
+    let total = slot(mut w, types.U64)?
+    write(mut w, total, zero)
+    let cur = slot(mut w, types.U64)?
+    write(mut w, cur, zero)
+    let head = block(mut w)
+    let body = block(mut w)
+    let first = block(mut w)
+    let next = block(mut w)
+    let done = block(mut w)
+    jump_to(mut w, head)
+    let k = read(mut w, cur, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, k, n)?
+    split(mut w, more, body, done)
+    start(mut w, body, 0)
+    let at = word_at(mut w, base, k, types.U8)?
+    let byte = read(mut w, at, types.U8)?
+    let high = binary(mut w, source.syntax.BIT_AND, types.U8, byte, mask)?
+    let leads = binary(mut w, source.syntax.NE, types.U8, high, tail)?
+    split(mut w, leads, first, next)
+    start(mut w, first, 0)
+    let before = read(mut w, total, types.U64)?
+    let (after, _) = arithmetic(mut w, 0, before, one, false)?
+    write(mut w, total, after)
+    jump(mut w, next)
+    start(mut w, next, 0)
+    let (following, _) = arithmetic(mut w, 0, k, one, false)?
+    write(mut w, cur, following)
+    jump(mut w, head)
+    start(mut w, done, 0)
+    let count = read(mut w, total, types.U64)?
+    release_text(mut w, mark)
+    Ok(count)
 }
 
 fn crc64nvme_update_call(

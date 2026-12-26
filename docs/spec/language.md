@@ -1199,67 +1199,48 @@ constant, and the refusal names the function (`it calls X, which a constant cann
 the chain of calls. Its arguments are not evaluated first, so an argument that would fail does not
 change the refusal. When another core function reaches one in its own body, the refusal names the
 core function that code outside core called. That can depend on the input: `hashbank.draft` is
-refused for more rows than a small bank holds, and `sha3.next_byte` past the first block of output.
+refused for more rows than a small bank holds.
 Every function that makes a vector, an `Arc`, an `Rc`, a `Cell` or a `Log` is listed, so a computed
 constant never holds one and no constant runs a function that takes one. A manifest constant may
 hold a vector (**Vectors in constants**, below).
 
 These expressions refuse a constant too: a `region` block; a named function used as a value; a
-closure that writes what it captures; a `mut` argument that is a field or an element and not a
-whole local; and a `match` on a string or byte string literal. So does building a resource: a
-constant runs no finalizer, so reaching the constructor of a resource type refuses it, wherever the
-constructor is, and the refusal names the type and the chain of calls.
+closure that writes what it captures; and a `match` on a string or byte string literal. So does
+building a resource: a constant runs no finalizer, so reaching the constructor of a resource type
+refuses it, wherever the constructor is, and the refusal names the type and the chain of calls.
 
 The functions, by module:
 
 - `arc`: `new`;
 - `argon2`: `id`;
 - `box`: `new`, `unbox`;
-- `bytebuf`: `try_reserve_hint`, `with_tail`, `from_tail`, `append_inline`, `append_within`,
-  `within`;
+- `bytebuf`: `within`;
 - `cell`: `new`, `into_inner`;
-- `check`: `xxh3_short`, `xxh3_short_inline`, `xxh3_stripes`, `xxh3_blocks`, `xxh3_stripe`;
 - `clock`: `advance_common`;
 - `code`: `identity`, `callable`, `bind`, `hold`;
 - `columns`: `new`, `with_capacity`;
 - `compiler`: `export_abi`;
-- `core`: `fail_causes`, `drop`, `replace`;
-- `core_decimal`: `add_digit`, `shift_right`, `shift_left`, `push_fixed64`, `push_zeros`,
-  `write_zeros`;
+- `core_decimal`: `add_digit`, `shift_right`, `shift_left`, `push_fixed64`, `push_zeros`;
 - `core_ryu`: `shortest64`, `shortest32`, `decimal_quotient`, `parse_factor`, `decimal_power`;
-- `crc32`: `update_bytes`;
-- `crc32c`: `update`;
-- `crc64nvme`: `update`;
-- `deque`: `reserve`, `push_back`, `push_back_within`, `push_front`, `set`, `remove`,
-  `swap_remove_back`, `swap_remove_front`;
 - `ed25519`: `verify`;
 - `hashbank`: `draft`, `seal`, `patch`;
-- `heap`: `push`, `pop`;
 - `host`: `component`;
-- `inline`: `as_list`, `swap`, `lanes`;
-- `list`: `with_capacity_aligned`, `capacity`, `lanes`, `put_word_le_within`, `put_word_be_within`,
-  `append_within`, `fill_within`, `push_within`;
+- `inline`: `lanes`;
+- `list`: `lanes`;
 - `log`: `new`;
-- `map`: `index_of`, `include_source`, `include_owned`, `update`, `update_or_insert`;
 - `mldsa65`: `verify`;
 - `mlkem`: `public_from_bytes`;
 - `p256`: `verify`, `verify_der`, `verify_der_sha384`, `verify_der_sha512`;
 - `p384`: `verify`, `verify_der`, `verify_der_sha256`, `verify_der_sha512`;
-- `places`: `link_bytes`, `append_cut_id_prefix`, `cut_id_bytes`;
+- `places`: `link_bytes`;
 - `posted`: `new`;
 - `prof`: `enabled`, `word`, `mark`, `link`, `unit_state`, `count`, `memory_point`, `memory_cache`;
 - `rc`: `new`;
 - `rsa`: `verify_pkcs1_sha256`, `verify_pkcs1_sha384`, `verify_pkcs1_sha512`, `verify_pss_sha256`,
   `verify_pss_sha384`, `verify_pss_sha512`;
 - `runtime`: `measured_steps`;
-- `sha1`: `blocks`, `compress`, `block`;
-- `sha256`: `blocks`, `block`;
-- `sha3`: `next_byte`;
-- `sha512`: `blocks`, `block`;
 - `shared`: `new`;
 - `simd`: `splat`, `from`;
-- `string`: `with_capacity`, `append_base64_bytes`, `push_base64`, `append_utf8_lossy`,
-  `lossy_utf8`, `lossy_utf8_range`, `push_fill`, `push_within`, `fill_within`, `scalar_count`;
 - `task`: `set`, `give_back`;
 - `telemetry`: `dim`.
 
