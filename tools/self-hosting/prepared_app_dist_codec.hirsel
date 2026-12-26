@@ -20,34 +20,11 @@ const APP_PACKAGE_LIMIT: u64 = 4096u64
 
 const APP_MAX_MANIFEST_BYTES: u64 = 4194304u64
 
-type DistDepSpec {
-    alias: String,
-    kind: u8, // 0=Toolchain, 1=Path, 2=Published
-    package_name: String,
-    major: u64,
-    path: String,
-    root: Option[Inline[u8, 32]],
-}
-
-type DistPkgMeta {
-    selector: String,
-    name: String,
-    version: String,
-    major: u64,
-    id: String,
-    min_hirsel: (u64, u64, u64),
-    deps: List[DistDepSpec],
-    sources: List[(String, String)],
-    assets: List[String],
-    foreign_files: List[String],
-    raw_manifest: Bytes,
-}
+type DistFileKind = DistDir | DistFile(u64, Inline[u8, 32])
 
 type DistFileEntry {
     path: String,
-    is_file: bool,
-    len: u64,
-    digest: Inline[u8, 32],
+    kind: DistFileKind,
 }
 
 type DistPortable {
@@ -260,249 +237,6 @@ fn dist_is_prefix_overlap(a: String, b: String) -> bool {
     string.starts_with(b, ap) || string.starts_with(a, bp)
 }
 
-fn dist_parse_dep_node(
-    doc: source.hdata.Document,
-    alias: String,
-    dep_node: source.hdata.NodeId,
-    ws_deps: Map[String, DistDepSpec],
-) -> Result[DistDepSpec, String] {
-    let Some(cname) = source.app_manifest.call_name(doc, dep_node) else {
-        return Error("invalid dependency entry")
-    }
-    if cname == "Inherit" {
-        let Some(found) = map.get(ws_deps, alias) else {
-            return Error("missing workspace dependency \(alias)")
-        }
-        return Ok(clone(found))
-    }
-    if cname == "Toolchain" {
-        let pkg = match source.hdata.field(doc, dep_node, "package") {
-            Ok(Some(v)) => option.unwrap_or(source.app_manifest.string_value(doc, v), ""),
-            _ => "",
-        }
-        let maj = match source.hdata.field(doc, dep_node, "major") {
-            Ok(
-                Some(v),
-            ) => option.unwrap_or(parse_u64_dec(source.app_manifest.raw_slice(doc, v)), 1u64),
-            _ => 1u64,
-        }
-        return Ok(DistDepSpec(
-            alias: clone(alias),
-            kind: 0u8,
-            package_name: take pkg,
-            major: maj,
-            path: "",
-            root: None,
-        ))
-    }
-    if cname == "Path" {
-        let path = match source.hdata.field(doc, dep_node, "path") {
-            Ok(Some(v)) => option.unwrap_or(source.app_manifest.string_value(doc, v), ""),
-            _ => "",
-        }
-        return Ok(DistDepSpec(
-            alias: clone(alias),
-            kind: 1u8,
-            package_name: "",
-            major: 0u64,
-            path: take path,
-            root: None,
-        ))
-    }
-    if cname == "Published" {
-        let pkg = match source.hdata.field(doc, dep_node, "package") {
-            Ok(Some(v)) => option.unwrap_or(source.app_manifest.string_value(doc, v), ""),
-            _ => "",
-        }
-        let maj = match source.hdata.field(doc, dep_node, "major") {
-            Ok(
-                Some(v),
-            ) => option.unwrap_or(parse_u64_dec(source.app_manifest.raw_slice(doc, v)), 1u64),
-            _ => 1u64,
-        }
-        let root_opt = match source.hdata.field(doc, dep_node, "root") {
-            Ok(Some(v)) => match source.app_manifest.string_value(doc, v) {
-                Some(rs) => pkg_archive.parse_root_hex(rs),
-                None => None,
-            },
-            _ => None,
-        }
-        return Ok(DistDepSpec(
-            alias: clone(alias),
-            kind: 2u8,
-            package_name: take pkg,
-            major: maj,
-            path: "",
-            root: root_opt,
-        ))
-    }
-    Error("unsupported dependency kind \(cname)")
-}
-
-fn dist_parse_pkg_meta(
-    selector: String,
-    manifest_bytes: Bytes,
-    is_root_pkg: bool,
-    ws_deps: Map[String, DistDepSpec],
-) -> Result[DistPkgMeta, String] {
-    let doc = match source.hdata.read(clone(manifest_bytes), source.hdata.limits()) {
-        Ok(take d) => take d,
-        Error(_) => return Error("invalid package manifest for \(selector)"),
-    }
-    let path = if selector == "." {
-        "hirsel.hdata"
-    } else {
-        "\(selector)/hirsel.hdata"
-    }
-    source.hdata.check_document_release(path, doc, generation_platform.release())?
-    let root_node = source.hdata.root()
-    let pkg_node = if is_root_pkg {
-        let root_sp = source.lex.span_of(source.hdata.token(doc, source.hdata.root_name(doc)))
-        if source.lex.spelled(doc.source, root_sp, "Workspace") {
-            match source.hdata.field(doc, root_node, "root_package") {
-                Ok(Some(rpn)) => match source.app_manifest.some_value(doc, rpn) {
-                    Some(inner) => inner,
-                    None => return Error("missing root_package"),
-                },
-                _ => return Error("missing root_package"),
-            }
-        } else {
-            root_node
-        }
-    } else {
-        root_node
-    }
-
-    let check.PackageHeader(
-        name: take name,
-        version: take version,
-        parsed: (major_num, _, _, _),
-        minimum: (a, b, c),
-    ) = check.package_header(doc, pkg_node)?
-    let major: u64 = int.widen(major_num)
-    let id = "\(name)@\(major)"
-    let min_hirsel: (u64, u64, u64) = (int.widen(a), int.widen(b), int.widen(c))
-
-    let mut deps: List[DistDepSpec] = list.new()
-    if let Ok(Some(dn)) = source.hdata.field(doc, pkg_node, "dependencies") {
-        let ln = source.hdata.node(doc, dn)
-        if ln.kind == source.hdata.LIST {
-            for i in 0u32 .. ln.count {
-                let pair = source.hdata.child(doc, dn, i)
-                let pn = source.hdata.node(doc, pair)
-                if pn.kind == source.hdata.TUPLE && pn.count == 2u32 {
-                    if let Some(
-                        alias,
-                    ) = source.app_manifest.string_value(doc, source.hdata.child(doc, pair, 0u32)) {
-                        let dep = dist_parse_dep_node(
-                            doc,
-                            alias,
-                            source.hdata.child(doc, pair, 1u32),
-                            ws_deps,
-                        )?
-                        list.push(mut deps, take dep)
-                    }
-                }
-            }
-        }
-    }
-
-    let mut sources: List[(String, String)] = list.new()
-    if let Ok(Some(sn)) = source.hdata.field(doc, pkg_node, "sources") {
-        let ln = source.hdata.node(doc, sn)
-        if ln.kind == source.hdata.LIST {
-            for i in 0u32 .. ln.count {
-                let pair = source.hdata.child(doc, sn, i)
-                let pn = source.hdata.node(doc, pair)
-                if pn.kind == source.hdata.TUPLE && pn.count == 2u32 {
-                    if let Some(
-                        p,
-                    ) = source.app_manifest.string_value(doc, source.hdata.child(doc, pair, 0u32)) {
-                        if let Some(
-                            m,
-                        ) = source.app_manifest.string_value(
-                            doc,
-                            source.hdata.child(doc, pair, 1u32),
-                        ) {
-                            list.push(mut sources, (take p, take m))
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let mut assets: List[String] = list.new()
-    if let Ok(Some(an)) = source.hdata.field(doc, pkg_node, "assets") {
-        let ln = source.hdata.node(doc, an)
-        if ln.kind == source.hdata.LIST {
-            for i in 0u32 .. ln.count {
-                let item = source.hdata.child(doc, an, i)
-                if let Some(ap) = source.app_manifest.string_value(doc, item) {
-                    list.push(mut assets, take ap)
-                } else {
-                    let in_n = source.hdata.node(doc, item)
-                    if in_n.kind == source.hdata.TUPLE && in_n.count >= 1u32 {
-                        if let Some(
-                            ap,
-                        ) = source.app_manifest.string_value(
-                            doc,
-                            source.hdata.child(doc, item, 0u32),
-                        ) {
-                            list.push(mut assets, take ap)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(DistPkgMeta(
-        selector: clone(selector),
-        name: take name,
-        version: take version,
-        major: major,
-        id: take id,
-        min_hirsel: min_hirsel,
-        deps: take deps,
-        sources: take sources,
-        assets: take assets,
-        foreign_files: source.app_manifest.foreign_files(doc, pkg_node),
-        raw_manifest: clone(manifest_bytes),
-    ))
-}
-
-// ---------------------------------------------------------------------------
-// Portable collection (works from disk OR in-memory reopened archive!)
-// ---------------------------------------------------------------------------
-
-fn dist_read_ws_file(
-    ws_dir: Dir,
-    ws_rel: String,
-    mem_files: Option[Map[String, Bytes]],
-    rel: String,
-    limit: u64,
-) -> Result[Bytes, String] waits {
-    if let Some(m) = view mem_files {
-        let Some(data) = map.get(m, rel) else {
-            return Error("missing App file \(rel)")
-        }
-        if list.len(data) > limit {
-            return Error("App file \(rel) exceeds limit")
-        }
-        return Ok(clone(data))
-    }
-    let full = app_join_rel(ws_rel, rel)
-    match std.dir.stat(ws_dir, clone(full)) {
-        Ok(meta) => match meta.kind {
-            File => {},
-            _ => return Error("expected regular App file \(rel)"),
-        },
-        Error(_) => return Error("missing App file \(rel)"),
-    }
-    app_read_file_rel(ws_dir, full, limit)
-}
-
 fn dist_open_store_ro(store_opt: Option[String]) -> Result[Option[Dir], String] waits {
     match view store_opt {
         Some(path) => match driver_call.open_readonly_dir(clone(path)) {
@@ -519,28 +253,27 @@ fn dist_open_store_ro(store_opt: Option[String]) -> Result[Option[Dir], String] 
 fn dist_load_library(
     root: Inline[u8, 32],
     expected_id: String,
-    mem_libs: Option[Map[String, Bytes]],
+    input: AppSource,
     store_dir: Option[Dir],
 ) -> Result[pkg_archive.DecodedContent, String] waits {
     let hex = pkg_archive.hex_digest(root)
-    if let Some(m) = view mem_libs {
-        let Some(raw) = map.get(m, hex) else {
-            return Error("missing App library \(pkg_archive.format_root_hex(root))")
-        }
-        let dec = pkg_archive.decode_store_entry_bytes(clone(raw), root)?
-        if dec.id != expected_id {
-            return Error("wrong App library identity")
-        }
-        return Ok(take dec)
-    }
-    let Some(sdir) = store_dir else {
-        return Error("missing App library \(pkg_archive.format_root_hex(root))")
-    }
-    let entry_rel = "\(string.slice(hex, 0u64, 2u64))/\(string.slice(hex, 2u64, 64u64))"
-    let mut raw: Bytes = list.new()
-    match std.file.read_bounded(sdir, mut raw, entry_rel, APP_CONTENT_LIMIT) {
-        Ok(()) => {},
-        Error(_) => return Error("missing App library \(pkg_archive.format_root_hex(root))"),
+    let raw = match input {
+        ArchiveSource(_, _, libs) => {
+            let Some(data) = map.get(libs, hex) else {
+                return Error("missing App library \(pkg_archive.format_root_hex(root))")
+            }
+            clone(data)
+        },
+        DiskSource(..) => {
+            let Some(sdir) = store_dir else {
+                return Error("missing App library \(pkg_archive.format_root_hex(root))")
+            }
+            let entry_rel = "\(string.slice(hex, 0u64, 2u64))/\(string.slice(hex, 2u64, 64u64))"
+            let mut data: Bytes = []
+            std.file.read_bounded(sdir, mut data, entry_rel, APP_CONTENT_LIMIT)
+                ?=> |_| "missing App library \(pkg_archive.format_root_hex(root))"
+            take data
+        },
     }
     let dec = pkg_archive.decode_store_entry_bytes(raw, root)?
     if dec.id != expected_id {
@@ -583,16 +316,15 @@ fn dist_add_file(
             map.insert(
                 mut entries_map,
                 clone(path),
-                DistFileEntry(path: clone(path), is_file: true, len: sz, digest: digest),
+                DistFileEntry(path: clone(path), kind: DistFile(sz, digest)),
             )
             list.push(mut entries_order, clone(path))
         },
         None => {
-            let zero: Inline[u8, 32] = [0u8; 32]
             map.insert(
                 mut entries_map,
                 clone(path),
-                DistFileEntry(path: clone(path), is_file: false, len: 0u64, digest: zero),
+                DistFileEntry(path: clone(path), kind: DistDir),
             )
             list.push(mut entries_order, clone(path))
         },
@@ -832,42 +564,6 @@ fn dist_unpack_record(
     Ok((take files_map, take dirs_map))
 }
 
-fn app_review_mem_assets(
-    files_map: Map[String, Bytes],
-    asset_dirs: List[String],
-) -> Map[String, List[CapturedFile]] {
-    let mut assets: Map[String, List[CapturedFile]] = map.new()
-    for ad in asset_dirs {
-        if option.is_some(map.get(assets, ad)) {
-            continue
-        }
-        let prefix = "\(ad)/"
-        let mut walked: List[CapturedFile] = list.new()
-        for (fp, fdata) in files_map {
-            if string.starts_with(fp, prefix) {
-                list.push(
-                    mut walked,
-                    CapturedFile(
-                        path: clone(fp),
-                        digest: app_content_hash_bytes(fdata),
-                        len: list.len(fdata),
-                    ),
-                )
-            }
-        }
-        let wn = list.len(walked)
-        for i in 1u64 .. wn {
-            let mut j = i
-            while j > 0u64 && app_str_lt(walked[j].path, walked[j - 1u64].path) {
-                list.swap(mut walked, j - 1u64, j)
-                j -= 1u64
-            }
-        }
-        map.insert(mut assets, clone(ad), take walked)
-    }
-    take assets
-}
-
 fn app_content_hash_bytes(payload: Bytes) -> String {
     let db = string.as_bytes("hirsel.text.v1")
     let mut buf: Bytes = list.with_capacity(16u64 + list.len(db) + list.len(payload))
@@ -878,7 +574,7 @@ fn app_content_hash_bytes(payload: Bytes) -> String {
     app_review_core.hex_digest(std.sha256.hash(buf))
 }
 
-fn dist_publishable(key: String, sel: String, pm: DistPkgMeta) -> Result[(), String] {
+fn dist_publishable(key: String, sel: String, pm: AppPackage) -> Result[(), String] {
     for file in pm.foreign_files {
         return Error(
             "\(key) publishes the member \(sel), whose foreign file \(app_join_rel(sel, file)) cannot be published: a publication carries only sources and assets",
@@ -893,7 +589,6 @@ fn dist_child_input(
     d: Dir,
     child: std.app.Fact,
     plan: AppPlan,
-    packages: Map[String, DistPkgMeta],
     files: Map[String, Bytes],
     libraries: Map[String, (Inline[u8, 32], Bytes)],
     grants: List[String],
@@ -908,18 +603,20 @@ fn dist_child_input(
             continue
         }
         list.push(mut selected, clone(sel))
-        let Some(pm) = map.get(packages, sel) else {
+        let Some(pm) = map.get(plan.packages, sel) else {
             return Error("missing publication member")
         }
         dist_publishable(child.key, sel, pm)?
         for dep in pm.deps {
-            if dep.kind == 1 {
-                let Some(path) = app_review_core.dependency_selector(sel, dep.path) else {
-                    return Error("invalid publication path")
-                }
-                list.push(mut needed, take path)
-            } else if dep.kind == 2 {
-                list.push(mut selections, "\(dep.package_name)@\(dep.major)")
+            match dep {
+                PathDep(relative) => {
+                    let Some(path) = app_review_core.dependency_selector(sel, relative) else {
+                        return Error("invalid publication path")
+                    }
+                    list.push(mut needed, take path)
+                },
+                PublishedDep(id: id, ..) => list.push(mut selections, clone(id)),
+                ToolchainDep(..) | OpenDep(_) => {},
             }
         }
         let mut paths = clone(pm.assets)
@@ -976,7 +673,7 @@ fn dist_child_input(
 fn dist_metadata(
     d: Dir,
     plan: AppPlan,
-    packages: Map[String, DistPkgMeta],
+    ceiling_grants: Map[String, List[String]],
     entries: Map[String, DistFileEntry],
     blobs: Map[String, (Inline[u8, 32], Bytes)],
     libraries: Map[String, (Inline[u8, 32], Bytes)],
@@ -988,23 +685,22 @@ fn dist_metadata(
     )
     let mut files: Map[String, Bytes] = map.new()
     for (path, file) in entries {
-        if !file.is_file {
-            continue
+        match file.kind {
+            DistDir => {},
+            DistFile(_, digest) => {
+                let Some(blob) = map.get(blobs, pkg_archive.hex_digest(digest)) else {
+                    return Error("missing captured blob")
+                }
+                map.insert(mut files, clone(path), clone(blob.1))
+            },
         }
-        let Some(blob) = map.get(blobs, pkg_archive.hex_digest(file.digest)) else {
-            return Error("missing captured blob")
-        }
-        map.insert(mut files, clone(path), clone(blob.1))
     }
     for root in plan.rows {
         if root.kind != std.app.Host && root.kind != std.app.Local && root.kind != std.app.Job {
             continue
         }
-        let Some(pkg) = map.get(packages, root.package) else {
+        let Some(pkg) = map.get(plan.packages, root.package) else {
             return Error("missing permission owner")
-        }
-        let Some(owner) = map.get(plan.packages, root.package) else {
-            return Error("missing permission member")
         }
         let mut published = false
         let mut interfaces: List[String] = []
@@ -1028,7 +724,7 @@ fn dist_metadata(
             list.push(mut sources, (clone(unit), clone(data)))
         }
         let entry = if string.is_empty(root.value) {
-            match view owner.default_entry {
+            match view pkg.default_entry {
                 Function(name) => clone(name),
                 DriverSupplied => return Error(
                     "cannot check permissions for a driver-supplied entry",
@@ -1063,17 +759,16 @@ fn dist_metadata(
                 }
             }
             for dep in pkg.deps {
-                if dep.alias == "store"
-                    && dep.kind == 0
-                    && dep.package_name == "store"
-                    && dep.major == 1 {
-                    store = true
-                }
-                if dep.alias == "runner"
-                    && dep.kind == 0
-                    && dep.package_name == "runner"
-                    && dep.major == 1 {
-                    runner = true
+                match dep {
+                    ToolchainDep(alias: alias, package: package, major: major) => {
+                        if alias == "store" && package == "store" && major == 1 {
+                            store = true
+                        }
+                        if alias == "runner" && package == "runner" && major == 1 {
+                            runner = true
+                        }
+                    },
+                    PathDep(_) | PublishedDep(..) | OpenDep(_) => {},
                 }
             }
             for (_, unit) in pkg.sources {
@@ -1099,8 +794,12 @@ fn dist_metadata(
                 return Error("missing configuration ceiling")
             }
             clone(direct)
+        } else if let Some(grants) = map.get(ceiling_grants, child.package) {
+            clone(grants)
         } else {
-            let ceiling_pkg = app_review_load_mem_ceiling(files, child.package)?
+            let Some(ceiling_pkg) = map.get(plan.packages, child.package) else {
+                return Error("missing configuration ceiling")
+            }
             app_review_core.creation_bounded(ceiling_pkg.grants)
         }
         let Some(owner) = map.get(plan.packages, child.selector) else {
@@ -1136,7 +835,7 @@ fn dist_metadata(
         }
         list.sort_ordered(mut grants)
         if !map.contains(meta.inputs, child.peer) {
-            let input = dist_child_input(d, child, plan, packages, files, libraries, grants)?
+            let input = dist_child_input(d, child, plan, files, libraries, grants)?
             map.insert(mut meta.inputs, clone(child.peer), take input)
         }
         app_review_core.add_publication(

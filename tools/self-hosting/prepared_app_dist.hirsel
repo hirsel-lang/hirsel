@@ -1,67 +1,23 @@
 // App distribution portable capture, archive reopen, and CLI handlers (pack + inspect FILE.hpkg).
 
+fn workspace_package(plan: AppPlan, selector: String) -> bool {
+    if let Some(pkg) = map.get(plan.packages, selector) {
+        return pkg.role == WorkspaceMember
+    }
+    false
+}
+
 fn dist_collect_portable(
-    ws_dir: Dir,
-    ws_rel: String,
+    d: Dir,
+    input: AppSource,
     plan: AppPlan,
-    mem_files: Option[Map[String, Bytes]],
-    mem_libs: Option[Map[String, Bytes]],
     store_opt: Option[String],
     check_member: scoped fn(Dir, String) -> Result[(), String] waits,
 ) -> Result[DistPortable, String] waits {
-    let app_bytes = dist_read_ws_file(
-        ws_dir,
-        ws_rel,
-        mem_files,
-        "app.hirsel",
-        APP_MAX_MANIFEST_BYTES,
-    )?
-    let root_raw = dist_read_ws_file(
-        ws_dir,
-        ws_rel,
-        mem_files,
-        "hirsel.hdata",
-        APP_MAX_MANIFEST_BYTES,
-    )?
+    let app_bytes = read_source_file(input, "app.hirsel", APP_MAX_MANIFEST_BYTES)?
+    let root_raw = read_source_file(input, "hirsel.hdata", APP_MAX_MANIFEST_BYTES)?
     if root_raw != plan.root_manifest {
         return Error("APP-STALE: workspace manifest changed")
-    }
-    let inherited_str = source.app_manifest.inherited_dependencies(root_raw)?
-
-    // Parse workspace inherited DistDepSpec map
-    let mut ws_deps: Map[String, DistDepSpec] = map.new()
-    if let Ok(rdoc) = source.hdata.read(clone(root_raw), source.hdata.limits()) {
-        let rsp = source.lex.span_of(source.hdata.token(rdoc, source.hdata.root_name(rdoc)))
-        if source.lex.spelled(rdoc.source, rsp, "Workspace") {
-            if let Ok(Some(dn)) = source.hdata.field(rdoc, source.hdata.root(), "dependencies") {
-                if let Some(inner) = source.app_manifest.some_value(rdoc, dn) {
-                    let ln = source.hdata.node(rdoc, inner)
-                    if ln.kind == source.hdata.LIST {
-                        let empty_deps: Map[String, DistDepSpec] = map.new()
-                        for i in 0u32 .. ln.count {
-                            let pair = source.hdata.child(rdoc, inner, i)
-                            let pn = source.hdata.node(rdoc, pair)
-                            if pn.kind == source.hdata.TUPLE && pn.count == 2u32 {
-                                if let Some(
-                                    al,
-                                ) = source.app_manifest.string_value(
-                                    rdoc,
-                                    source.hdata.child(rdoc, pair, 0u32),
-                                ) {
-                                    let dspec = dist_parse_dep_node(
-                                        rdoc,
-                                        clone(al),
-                                        source.hdata.child(rdoc, pair, 1u32),
-                                        empty_deps,
-                                    )?
-                                    map.insert(mut ws_deps, take al, take dspec)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // Load lockfile published selections if present
@@ -81,22 +37,18 @@ fn dist_collect_portable(
         }
     }
 
-    // Parse DistPkgMeta for all workspace packages known to plan
-    let mut meta_by_sel: Map[String, DistPkgMeta] = map.new()
     let mut sel_by_id: Map[String, String] = map.new()
     for (sel, member) in plan.packages {
-        let mpath = if sel == "." {
-            "hirsel.hdata"
-        } else {
-            "\(sel)/hirsel.hdata"
+        if member.role == CeilingManifest {
+            continue
         }
-        let mbytes = dist_read_ws_file(ws_dir, ws_rel, mem_files, mpath, APP_MAX_MANIFEST_BYTES)?
-        if mbytes != member.raw_manifest {
-            return Error("APP-STALE: member manifest changed")
+        if sel != "." {
+            let path = app_join_rel(sel, "hirsel.hdata")
+            if read_source_file(input, path, APP_MAX_MANIFEST_BYTES)? != member.raw_manifest {
+                return Error("APP-STALE: member manifest changed")
+            }
         }
-        let pm = dist_parse_pkg_meta(clone(sel), mbytes, sel == ".", ws_deps)?
-        map.insert(mut sel_by_id, clone(pm.id), clone(sel))
-        map.insert(mut meta_by_sel, clone(sel), take pm)
+        map.insert(mut sel_by_id, clone(member.id), clone(sel))
     }
 
     // Collect initial selectors, assets, sdks, workdirs from plan.rows
@@ -125,7 +77,7 @@ fn dist_collect_portable(
     for r in plan.rows {
         if !string.is_empty(r.package)
             && !list.contains(selectors, r.package)
-            && (map.contains(meta_by_sel, r.package) || !accepts_publication(plan.rows, r.key)) {
+            && (workspace_package(plan, r.package) || !accepts_publication(plan.rows, r.key)) {
             list.push(mut selectors, clone(r.package))
         }
         match r.kind {
@@ -140,7 +92,7 @@ fn dist_collect_portable(
                 }
             },
             std.app.Tool | std.app.Create | std.app.RouteTool => {
-                if option.is_some(map.get(meta_by_sel, r.selector)) {
+                if workspace_package(plan, r.selector) {
                     if !list.contains(selectors, r.selector) {
                         list.push(mut selectors, clone(r.selector))
                     }
@@ -207,7 +159,7 @@ fn dist_collect_portable(
     // BFS transitive workspace members + edges + published library pins
     let mut needed: List[String] = list.new()
     for s in selectors {
-        if option.is_some(map.get(meta_by_sel, s)) {
+        if workspace_package(plan, s) {
             list.push(mut needed, clone(s))
         }
     }
@@ -225,7 +177,7 @@ fn dist_collect_portable(
         }
         map.insert(mut reached_map, clone(sel), true)
         list.push(mut reached, clone(sel))
-        let Some(pm) = map.get(meta_by_sel, sel) else {
+        let Some(pm) = map.get(plan.packages, sel) else {
             return Error("missing App member \(sel)")
         }
         if dist_core_gt(pm.min_hirsel, minimum) {
@@ -234,44 +186,47 @@ fn dist_collect_portable(
         for dep in pm.deps {
             let mut row: Bytes = list.new()
             app_review_core.put_text(mut row, sel)
-            if dep.kind == 0u8 {
-                let dep_id = "\(dep.package_name)@\(dep.major)"
-                app_review_core.put_text(mut row, dep_id)
-                bytebuf.append_uleb(mut row, 0u64)
-            } else if dep.kind == 1u8 {
-                let Some(target_sel) = app_review_core.dependency_selector(sel, dep.path) else {
-                    return Error("invalid path dependency \(dep.path)")
-                }
-                let Some(tmeta) = map.get(meta_by_sel, target_sel) else {
-                    return Error("missing workspace dependency \(dep.path)")
-                }
-                app_review_core.put_text(mut row, tmeta.id)
-                bytebuf.append_uleb(mut row, 1u64)
-                list.push(mut needed, take target_sel)
-            } else {
-                let dep_id = "\(dep.package_name)@\(dep.major)"
-                let Some(tested) = dep.root else {
-                    return Error("unpinned published dependency \(dep_id)")
-                }
-                app_review_core.put_text(mut row, clone(dep_id))
-                bytebuf.append_uleb(mut row, 2u64)
-                app_review_core.put_digest(mut row, tested)
-                list.push(mut pending_libs, (clone(dep_id), tested))
-                if let Some(msel) = map.get(sel_by_id, dep_id) {
+            match dep {
+                ToolchainDep(package: package, major: major, ..) => {
+                    let dep_id = "\(package)@\(major)"
+                    app_review_core.put_text(mut row, dep_id)
                     bytebuf.append_uleb(mut row, 0u64)
-                    list.push(mut needed, clone(msel))
-                } else {
-                    let actual = match option.copied(map.get(published_sel, dep_id)) {
-                        Some(r) => r,
-                        None => tested,
+                },
+                PathDep(path) => {
+                    let Some(target_sel) = app_review_core.dependency_selector(sel, path) else {
+                        return Error("invalid path dependency \(path)")
                     }
+                    let Some(tmeta) = map.get(plan.packages, target_sel) else {
+                        return Error("missing workspace dependency \(path)")
+                    }
+                    app_review_core.put_text(mut row, tmeta.id)
                     bytebuf.append_uleb(mut row, 1u64)
-                    app_review_core.put_digest(mut row, actual)
-                    list.push(mut pending_libs, (clone(dep_id), actual))
-                    if !list.contains(reached_selections, dep_id) {
-                        list.push(mut reached_selections, clone(dep_id))
+                    list.push(mut needed, take target_sel)
+                },
+                PublishedDep(id: dep_id, root: tested) => {
+                    app_review_core.put_text(mut row, clone(dep_id))
+                    bytebuf.append_uleb(mut row, 2u64)
+                    app_review_core.put_digest(mut row, tested)
+                    list.push(mut pending_libs, (clone(dep_id), tested))
+                    if let Some(msel) = map.get(sel_by_id, dep_id) {
+                        bytebuf.append_uleb(mut row, 0u64)
+                        list.push(mut needed, clone(msel))
+                    } else {
+                        let actual = match option.copied(map.get(published_sel, dep_id)) {
+                            Some(r) => r,
+                            None => tested,
+                        }
+                        bytebuf.append_uleb(mut row, 1u64)
+                        app_review_core.put_digest(mut row, actual)
+                        list.push(mut pending_libs, (clone(dep_id), actual))
+                        if !list.contains(reached_selections, dep_id) {
+                            list.push(mut reached_selections, clone(dep_id))
+                        }
                     }
-                }
+                },
+                OpenDep(alias) => {
+                    return Error("open dependency \(alias) cannot be collected into a portable App")
+                },
             }
             let rhex = std.digest.sha256_hex(row)
             if option.is_none(map.get(edge_seen, rhex)) {
@@ -287,34 +242,30 @@ fn dist_collect_portable(
 
     // Collect ceiling manifests (if any)
     let mut manifests_list: List[(String, Inline[u8, 32])] = list.new()
+    let mut ceiling_grants: Map[String, List[String]] = map.new()
     list.sort_ordered(mut ceiling_sels)
     for csel in ceiling_sels {
         let cpath = "\(csel)/hirsel.hdata"
-        let craw = dist_read_ws_file(
-            ws_dir,
-            ws_rel,
-            mem_files,
-            clone(cpath),
-            APP_MAX_MANIFEST_BYTES,
-        )?
-        let cmeta = dist_parse_pkg_meta(clone(csel), clone(craw), false, ws_deps)?
+        let cmeta = match map.get(plan.packages, csel) {
+            Some(pkg) => clone(pkg),
+            None => load_app_ceiling(input, csel, plan.inherited)?,
+        }
+        map.insert(mut ceiling_grants, clone(csel), app_review_core.creation_bounded(cmeta.grants))
         for dep in cmeta.deps {
-            if dep.kind == 2u8 {
-                let dep_id = "\(dep.package_name)@\(dep.major)"
-                let Some(pin) = dep.root else {
-                    return Error("invalid ceiling root")
-                }
-                list.push(mut pending_libs, (take dep_id, pin))
-            } else if dep.kind != 0u8 {
-                return Error("invalid configuration dependency")
+            match dep {
+                PublishedDep(id: id, root: pin) => list.push(mut pending_libs, (clone(id), pin)),
+                ToolchainDep(..) => {},
+                OpenDep(
+                    alias,
+                ) => return Error(
+                    "open dependency \(alias) cannot be collected into a portable App",
+                ),
+                PathDep(_) => {
+                    return Error("invalid configuration dependency")
+                },
             }
         }
-        let cnorm = source.app_manifest.portable_manifest(
-            craw,
-            reached,
-            reached_selections,
-            inherited_str,
-        )?
+        let cnorm = clone(cmeta.package_manifest)
         list.push(mut manifests_list, (clone(csel), std.sha256.hash(cnorm)))
         dist_add_file(
             mut files_map,
@@ -340,10 +291,9 @@ fn dist_collect_portable(
     // Published library closure
     let mut libs_map: Map[String, (Inline[u8, 32], Bytes)] = map.new()
     let mut lib_hexes: List[String] = list.new()
-    let store_dir_opt = if list.is_empty(pending_libs) || option.is_some(mem_libs) {
-        None
-    } else {
-        dist_open_store_ro(store_opt)?
+    let store_dir_opt = match input {
+        DiskSource(..) if !list.is_empty(pending_libs) => dist_open_store_ro(store_opt)?,
+        _ => None,
     }
     while let Some((dep_id, root)) = list.pop(mut pending_libs) {
         let rhex = pkg_archive.hex_digest(root)
@@ -353,7 +303,7 @@ fn dist_collect_portable(
         if list.len(reached) + list.len(ceiling_sels) + list.len(lib_hexes) >= APP_PACKAGE_LIMIT {
             return Error("App package count exceeds 4096")
         }
-        let lib = dist_load_library(root, dep_id, mem_libs, store_dir_opt)?
+        let lib = dist_load_library(root, dep_id, input, store_dir_opt)?
         for b in lib.bindings {
             if let Some(pin) = b.root {
                 list.push(mut pending_libs, (clone(b.id), pin))
@@ -374,7 +324,7 @@ fn dist_collect_portable(
         root_raw,
         reached,
         reached_selections,
-        inherited_str,
+        plan.inherited.rendered,
     )?
     dist_add_file(
         mut files_map,
@@ -390,17 +340,12 @@ fn dist_collect_portable(
     // Reached member manifests + sources + assets + foreign files
     list.sort_ordered(mut reached)
     for sel in reached {
-        let Some(pm) = map.get(meta_by_sel, sel) else {
+        let Some(pm) = map.get(plan.packages, sel) else {
             return Error("missing App member \(sel)")
         }
         if sel != "." {
             let mpath = "\(sel)/hirsel.hdata"
-            let mnorm = source.app_manifest.portable_manifest(
-                pm.raw_manifest,
-                reached,
-                reached_selections,
-                inherited_str,
-            )?
+            let mnorm = clone(pm.package_manifest)
             list.push(mut manifests_list, (clone(sel), std.sha256.hash(mnorm)))
             dist_add_file(
                 mut files_map,
@@ -421,7 +366,7 @@ fn dist_collect_portable(
             } else {
                 "\(sel)/\(sp.0)"
             }
-            let raw = dist_read_ws_file(ws_dir, ws_rel, mem_files, clone(fp), APP_CONTENT_LIMIT)?
+            let raw = read_source_file(input, fp, APP_CONTENT_LIMIT)?
             dist_add_file(
                 mut files_map,
                 mut files_order,
@@ -433,19 +378,18 @@ fn dist_collect_portable(
                 Some(take raw),
             )?
         }
-        let Some(member) = map.get(plan.packages, sel) else {
-            return Error("missing captured member \(sel)")
-        }
-        for file in member.files {
+        for file in pm.files {
             if file.path == "hirsel.hdata" || file.path == "\(sel)/hirsel.hdata" {
                 continue
             }
             let Some(entry) = map.get(files_map, file.path) else {
                 return Error("APP-STALE: missing member source \(file.path)")
             }
-            if !entry.is_file
-                || entry.len != file.len
-                || "sha256:\(app_review_core.hex_digest(entry.digest))" != file.digest {
+            let DistFile(entry_len, entry_digest) = entry.kind else {
+                return Error("APP-STALE: member source changed \(file.path)")
+            }
+            if entry_len != file.len
+                || "sha256:\(app_review_core.hex_digest(entry_digest))" != file.digest {
                 return Error("APP-STALE: member source changed \(file.path)")
             }
         }
@@ -455,7 +399,7 @@ fn dist_collect_portable(
             } else {
                 "\(sel)/\(ap)"
             }
-            let raw = dist_read_ws_file(ws_dir, ws_rel, mem_files, clone(fp), APP_CONTENT_LIMIT)?
+            let raw = read_source_file(input, fp, APP_CONTENT_LIMIT)?
             dist_add_file(
                 mut files_map,
                 mut files_order,
@@ -469,14 +413,14 @@ fn dist_collect_portable(
         }
         // An archive being reopened was checked when it was packed.
         let mut pins: List[(String, String)] = []
-        if option.is_none(mem_files) && !list.is_empty(pm.foreign_files) {
+        if let DiskSource(ws_dir, ws_rel) = input && !list.is_empty(pm.foreign_files) {
             if ws_rel == "." {
                 check_member(ws_dir, sel)?
             } else {
                 let home = host.open_dir(ws_dir, ws_rel) ?=> |_| "cannot open workspace \(ws_rel)"
                 check_member(home, sel)?
             }
-            pins = dist_foreign_pins(pm)?
+            pins = foreign_pins(pm)?
         }
         for ff in pm.foreign_files {
             let fp = if sel == "." {
@@ -484,7 +428,7 @@ fn dist_collect_portable(
             } else {
                 "\(sel)/\(ff)"
             }
-            let raw = dist_read_ws_file(ws_dir, ws_rel, mem_files, clone(fp), APP_CONTENT_LIMIT)?
+            let raw = read_source_file(input, fp, APP_CONTENT_LIMIT)?
             for (file, pin) in pins {
                 if file == ff && std.sha256.hex(raw) != pin {
                     return Error("APP-STALE: foreign file changed \(fp)")
@@ -525,13 +469,7 @@ fn dist_collect_portable(
         }
         if let Some(afiles) = map.get(plan.assets, ad) {
             for af in afiles {
-                let raw = dist_read_ws_file(
-                    ws_dir,
-                    ws_rel,
-                    mem_files,
-                    clone(af.path),
-                    MAX_ASSET_TOTAL_BYTES,
-                )?
+                let raw = read_source_file(input, af.path, MAX_ASSET_TOTAL_BYTES)?
                 if app_content_hash_bytes(raw) != af.digest {
                     return Error("APP-STALE: asset changed")
                 }
@@ -554,7 +492,7 @@ fn dist_collect_portable(
         (String, Option[Inline[u8, 32]]),
     ] = list.with_capacity(list.len(reached))
     for sel in reached {
-        let Some(pm) = map.get(meta_by_sel, sel) else {
+        let Some(pm) = map.get(plan.packages, sel) else {
             return Error("missing App member \(sel)")
         }
         let mut sources: List[(String, Inline[u8, 32])] = list.new()
@@ -563,14 +501,18 @@ fn dist_collect_portable(
             let Some(fe) = map.get(files_map, fp) else {
                 return Error("missing App file \(fp)")
             }
-            list.push(mut sources, (clone(sp.0), fe.digest))
+            let digest = match fe.kind {
+                DistFile(_, digest) => digest,
+                DistDir => return Error("App source is a directory"),
+            }
+            list.push(mut sources, (clone(sp.0), digest))
         }
         let mroot = source.app_archive.member_digest(pm.name, pm.major, pm.version, mut sources)
         list.push(mut members_out, (clone(sel), mroot))
     }
 
     let req_encoded = source.app_archive.requirements(minimum, dist_std_digest()?)
-    let metadata = dist_metadata(ws_dir, plan, meta_by_sel, files_map, blobs_map, libs_map)?
+    let metadata = dist_metadata(d, plan, ceiling_grants, files_map, blobs_map, libs_map)?
     let decl_digest = dist_declaration_digest(plan, manifests_list, metadata)
 
     // Encode canonical Portable::record
@@ -604,12 +546,15 @@ fn dist_collect_portable(
             list.push(mut files_sorted, clone(fe))
             let mut row: Bytes = list.new()
             app_review_core.put_text(mut row, fe.path)
-            if fe.is_file {
-                bytebuf.append_uleb(mut row, 1u64)
-                bytebuf.append_uleb(mut row, fe.len)
-                app_review_core.put_digest(mut row, fe.digest)
-            } else {
-                bytebuf.append_uleb(mut row, 0u64)
+            match fe.kind {
+                DistFile(len, digest) => {
+                    bytebuf.append_uleb(mut row, 1u64)
+                    bytebuf.append_uleb(mut row, len)
+                    app_review_core.put_digest(mut row, digest)
+                },
+                DistDir => {
+                    bytebuf.append_uleb(mut row, 0u64)
+                },
             }
             list.push(mut file_rows, take row)
         }
@@ -671,16 +616,9 @@ fn dist_collect_portable(
 }
 
 // The `sha256` that a member's manifest gives each of its foreign files.
-fn dist_foreign_pins(pm: DistPkgMeta) -> Result[List[(String, String)], String] {
-    let doc = match source.hdata.read(clone(pm.raw_manifest), source.hdata.limits()) {
-        Ok(take d) => take d,
-        Error(_) => return Error("invalid package manifest for \(pm.selector)"),
-    }
-    let mut pkg = source.hdata.root()
-    if let Ok(Some(field)) = source.hdata.field(doc, pkg, "root_package") {
-        if let Some(inner) = source.app_manifest.some_value(doc, field) {
-            pkg = inner
-        }
+fn foreign_pins(pm: AppPackage) -> Result[List[(String, String)], String] {
+    let Some((doc, pkg)) = view pm.foreign_manifest else {
+        return Ok([])
     }
     let mut sources: List[(String, List[String])] = []
     for (path, name) in pm.sources {
@@ -702,303 +640,6 @@ fn dist_foreign_pins(pm: DistPkgMeta) -> Result[List[(String, String)], String] 
         }
     }
     Ok(take pins)
-}
-
-// `NAME@MAJOR` of a package.
-fn package_id(doc: source.hdata.Document, node: source.hdata.NodeId) -> Result[String, String] {
-    let pkg_name = match source.hdata.field(doc, node, "name") {
-        Ok(Some(nn)) => match source.app_manifest.string_value(doc, nn) {
-            Some(take s) => take s,
-            None => return Error("invalid package name"),
-        },
-        _ => return Error("missing package name"),
-    }
-    let ver_str = match source.hdata.field(doc, node, "version") {
-        Ok(Some(vn)) => match source.app_manifest.string_value(doc, vn) {
-            Some(take s) => take s,
-            None => return Error("invalid package version"),
-        },
-        _ => return Error("missing package version"),
-    }
-    let major = match string.split_once(ver_str, ".") {
-        Some((mj, _)) => clone(mj),
-        None => clone(ver_str),
-    }
-    Ok("\(pkg_name)@\(major)")
-}
-
-fn dist_parse_one_package_mem(
-    selector: String,
-    doc: source.hdata.Document,
-    pkg_node: source.hdata.NodeId,
-    manifest_bytes: Bytes,
-    files_map: Map[String, Bytes],
-) -> Result[AppPackage, String] {
-    let pkg_id = package_id(doc, pkg_node)?
-    let program = declared_program(doc, pkg_node)
-    let mut grants: List[String] = list.new()
-    let mut dir_grants: List[DirGrantKind] = list.new()
-    let mut env_all = false
-    let mut env_keys: List[String] = list.new()
-    for node in program.grants {
-        parse_grant_node(
-            doc,
-            node,
-            mut grants,
-            mut dir_grants,
-            mut env_all,
-            mut env_keys,
-            "hirsel.hdata",
-        )?
-    }
-    let resolved = resolved_grants(doc, program)?
-
-    let manifest_rel = if selector == "." {
-        "hirsel.hdata"
-    } else {
-        "\(selector)/hirsel.hdata"
-    }
-    let mut files: List[
-        CapturedFile,
-    ] = [
-        CapturedFile(
-            path: clone(manifest_rel),
-            digest: app_review_core.sha256_prefixed(manifest_bytes),
-            len: list.len(manifest_bytes),
-        ),
-    ]
-    let mut source_paths: List[String] = list.new()
-    let mut entries: Map[String, PkgEntry] = map.new()
-    for (path, module) in package_sources(doc, pkg_node) {
-        let ws_file_rel = if selector == "." {
-            clone(path)
-        } else {
-            "\(selector)/\(path)"
-        }
-        let Some(raw) = map.get(files_map, ws_file_rel) else {
-            return Error("missing archived source \(ws_file_rel)")
-        }
-        collect_source_entries(module, raw, mut entries)
-        list.push(mut source_paths, clone(ws_file_rel))
-        list.push(
-            mut files,
-            CapturedFile(
-                path: take ws_file_rel,
-                digest: app_review_core.sha256_prefixed(raw),
-                len: list.len(raw),
-            ),
-        )
-    }
-
-    Ok(AppPackage(
-        selector: clone(selector),
-        id: take pkg_id,
-        default_entry: clone(program.entry),
-        entries: take entries,
-        grants: take grants,
-        grant_site: grant_site(doc, program.site, manifest_rel),
-        raw_manifest: clone(manifest_bytes),
-        package_manifest: plan_manifest(doc, pkg_node, map.new())?,
-        dir_grants: take dir_grants,
-        env_all: env_all,
-        env_keys: take env_keys,
-        resolved: take resolved,
-        files: take files,
-        source_paths: take source_paths,
-        root_limit: manifest_root_limit(doc, pkg_node)?,
-    ))
-}
-
-fn dist_build_plan_from_mem(
-    t: Dir,
-    files_map: Map[String, Bytes],
-    dirs_map: Map[String, bool],
-    selection: app_review_core.AppReviewSelection,
-    bindings: List[app_review_core.SiteBinding],
-) -> Result[AppPlan, String] waits {
-    let Some(app_bytes) = map.get(files_map, "app.hirsel") else {
-        return Error("missing archived app.hirsel")
-    }
-    let (root_bytes, mut packages) = app_review_load_packages_from_mem(files_map)?
-    let (att, bind) = driver_call.app_eval_tuples(selection, bindings)
-    let mut std_bytes: Bytes = list.new()
-    if let Error(_) = std.file.read(t, mut std_bytes, "std@1.capture") {
-        return Error("the development toolchain has no std@1.capture")
-    }
-    let (
-        app_key,
-        rows,
-        raw_selected,
-        choices,
-        sites,
-    ) = match driver_call.eval_app_composition_with_sites(
-        "app.hirsel",
-        clone(app_bytes),
-        true,
-        app_review_core.cmd_name(selection.command),
-        clone(selection.members),
-        att,
-        selection.disconnected,
-        selection.offline,
-        bind,
-        None,
-        std_bytes,
-    ) {
-        driver_call.AppEvalNotApp => return Error("missing App composition"),
-        driver_call.AppEvalError(category: cat, message: msg, key: _, slot: _, sites: _) => {
-            return Error("\(cat): \(msg)")
-        },
-        driver_call.AppEvalOk(
-            key: take k,
-            rows: take rs,
-            selected: take sel,
-            choices: take chs,
-            sites: take ss,
-        ) => (take k, take rs, take sel, take chs, take ss),
-    }
-
-    let mut selected = clone(raw_selected)
-    list.sort_ordered(mut selected)
-    selected = app_review_core.plan_dedup_sorted(selected)
-
-    let mut functions: Map[String, String] = map.new()
-    for r in rows {
-        if r.kind == std.app.Create
-            && !string.is_empty(r.selector)
-            && !map.contains(packages, r.selector) {
-            let pkg = app_review_load_mem_ceiling(files_map, r.selector)?
-            map.insert(mut packages, clone(r.selector), take pkg)
-        }
-        if app_member_kind(r.kind) {
-            map.insert(mut functions, clone(r.key), clone(r.value))
-        }
-    }
-
-    let mut asset_dirs: List[String] = []
-    let mut bundle_edges: Map[String, List[String]] = map.new()
-    let mut bundle_nodes: List[String] = list.new()
-    let mut root_limits: Map[String, u64] = map.new()
-    let mut limits_bytes: Map[String, u64] = map.new()
-    for r in rows {
-        match r.kind {
-            std.app.Workdir => {
-                if option.is_none(map.get(dirs_map, r.value)) {
-                    return Error("missing archived workdir \(r.value)")
-                }
-            },
-            std.app.ProtocolSdk => continue,
-            std.app.RootLimit => {
-                map.insert(mut root_limits, clone(r.key), r.amount)
-            },
-            std.app.Memory => {
-                map.insert(mut limits_bytes, clone(r.key), r.amount)
-            },
-            std.app.Entry
-                | std.app.Host
-                | std.app.Local
-                | std.app.Default
-                | std.app.Assets
-                | std.app.Bundle
-                | std.app.Publish
-                | std.app.Link
-                | std.app.Export
-                | std.app.Argument
-                | std.app.Sdk
-                | std.app.Tool
-                | std.app.Job
-                | std.app.Create
-                | std.app.Placement
-                | std.app.Retention
-                | std.app.Readiness
-                | std.app.Policy
-                | std.app.PlaceAssets
-                | std.app.PrivateEnv
-                | std.app.Rooms
-                | std.app.ProgramInput
-                | std.app.ProgramExport
-                | std.app.RouteTool
-                | std.app.LocalProgram
-                | std.app.Grants
-                | std.app.Publication
-                | std.app.Manage
-                | std.app.Publications
-                | std.app.Network
-                | std.app.Surface
-                | std.app.AssetBytes => {},
-        }
-        if string.is_empty(r.package) && accepts_publication(rows, r.key) {
-            continue
-        }
-        let Some(owner) = map.get(packages, r.package) else {
-            return Error("unknown member package \(r.package)")
-        }
-        if r.kind == std.app.Bundle {
-            if option.is_none(map.get(packages, r.value)) || r.package == r.value {
-                return Error("unknown or circular bundle package")
-            }
-            let mut list_out = match map.get(bundle_edges, r.package) {
-                Some(xs) => clone(xs),
-                None => {
-                    list.push(mut bundle_nodes, clone(r.package))
-                    list.new()
-                },
-            }
-            list.push(mut list_out, clone(r.value))
-            map.insert(mut bundle_edges, clone(r.package), take list_out)
-        }
-        let fn_name = match map.get(functions, r.key) {
-            Some(fn_s) => clone(fn_s),
-            None => "",
-        }
-        check_pkg_fact(owner, r, fn_name)?
-        if (r.kind == std.app.Assets || r.kind == std.app.PlaceAssets)
-            && !list.contains(asset_dirs, r.value) {
-            list.push(mut asset_dirs, clone(r.value))
-        }
-    }
-    check_bundle_cycles_map(bundle_edges, bundle_nodes)?
-    let assets = app_review_mem_assets(files_map, asset_dirs)
-    let mut selectors: List[String] = []
-    for (sel, _) in packages {
-        list.push(mut selectors, clone(sel))
-    }
-    let lock = match map.get(files_map, "hirsel.lock") {
-        Some(b) => Some(clone(b)),
-        None => None
-    }
-    let capture = compute_capture_digest(
-        "app.hirsel",
-        true,
-        app_bytes,
-        root_bytes,
-        lock,
-        packages,
-        assets,
-        selectors,
-        asset_dirs,
-    )
-    Ok(
-        assemble_app(
-            app_key,
-            selection,
-            rows,
-            choices,
-            sites,
-            selected,
-            capture,
-            root_bytes,
-            lock,
-            "app.hirsel",
-            ".",
-            true,
-            packages,
-            assets,
-            root_limits,
-            limits_bytes,
-            bindings,
-        )
-            ?=> |diag| render_app_diag_text(diag),
-    )
 }
 
 fn dist_reopen_archive(
@@ -1419,6 +1060,25 @@ fn dist_opt_has(names: List[String], flag: String) -> bool {
     false
 }
 
+fn app_signing_name(raw: Bytes) -> Result[String, String] {
+    let doc = source.hdata.read(clone(raw), source.hdata.limits()) ?=> |_| "invalid root manifest"
+    source.hdata.check_document_release("hirsel.hdata", doc, generation_platform.release())?
+    let root = source.hdata.root()
+    let node = if dep_edit_core.dep_manifest_root_kind(doc) == 2 {
+        let Ok(Some(field)) = source.hdata.field(doc, root, "root_package") else {
+            return Error("missing root_package")
+        }
+        let Some(inner) = source.app_manifest.some_value(doc, field) else {
+            return Error("missing root_package")
+        }
+        inner
+    } else {
+        root
+    }
+    let header = check.package_header(doc, node)?
+    Ok(clone(header.name))
+}
+
 pub fn serve_pack(
     d: Dir,
     t: Dir,
@@ -1588,9 +1248,8 @@ pub fn serve_pack(
                     APP_MAX_MANIFEST_BYTES,
                 ) {
                     Ok(rb) => {
-                        let empty_deps: Map[String, DistDepSpec] = map.new()
-                        match dist_parse_pkg_meta(".", rb, true, empty_deps) {
-                            Ok(pm) => source.content.registry_name(pm.name),
+                        match app_signing_name(rb) {
+                            Ok(name) => source.content.registry_name(name),
                             Error(_) => false,
                         }
                     },
@@ -1648,10 +1307,8 @@ pub fn serve_pack(
     }
     let portable = match dist_collect_portable(
         ws_dir,
-        ws_rel,
+        DiskSource(ws_dir, clone(ws_rel)),
         plan,
-        None,
-        None,
         store_opt,
         check_member,
     ) {
@@ -1729,10 +1386,8 @@ fn op_pack_dir(
     }
     let portable = match dist_collect_portable(
         ws_dir,
-        ws_rel,
+        DiskSource(ws_dir, clone(ws_rel)),
         plan,
-        None,
-        None,
         req.store,
         scoped fn(dir: Dir, member: String) -> Result[(), String] waits {
             check_member(dir, member, req.store)
@@ -1760,25 +1415,6 @@ fn op_pack_dir(
         root: portable.root,
         declarations: portable.declarations,
     ))
-}
-
-fn app_review_load_mem_ceiling(
-    files_map: Map[String, Bytes],
-    selector: String,
-) -> Result[AppPackage, String] {
-    let mpath = if selector == "." {
-        "hirsel.hdata"
-    } else {
-        "\(selector)/hirsel.hdata"
-    }
-    let Some(mbytes) = map.get(files_map, mpath) else {
-        return Error("missing archived ceiling manifest \(mpath)")
-    }
-    let mdoc = match source.hdata.read(clone(mbytes), source.hdata.limits()) {
-        Ok(take parsed) => take parsed,
-        Error(_) => return Error("invalid archived ceiling manifest \(mpath)"),
-    }
-    dist_parse_one_package_mem(clone(selector), mdoc, source.hdata.root(), clone(mbytes), files_map)
 }
 
 // `update --instance ALIAS ARCHIVE --plan --offline` reviews a local App archive

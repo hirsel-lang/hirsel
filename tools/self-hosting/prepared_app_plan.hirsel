@@ -26,6 +26,23 @@ type CapturedFile: key {
     len: u64,
 }
 
+scoped type AppSource =
+    DiskSource(Dir, String)
+    | ArchiveSource(View[Map[String, Bytes]], View[Map[String, bool]], View[Map[String, Bytes]])
+
+type PackageDep =
+    ToolchainDep(alias: String, package: String, major: u32)
+    | PathDep(String)
+    | PublishedDep(id: String, root: Inline[u8, 32])
+    | OpenDep(String)
+
+type AppInheritance {
+    rendered: Map[String, String],
+    bindings: List[pkg_resolve.DepEntry],
+}
+
+type PackageRole: key = WorkspaceMember | CeilingManifest
+
 type DirGrantKind {
     is_readonly: bool,
     is_installed: bool,
@@ -37,6 +54,16 @@ type ProgramEntry: key = DriverSupplied | Function(String)
 type AppPackage {
     selector: String,
     id: String,
+    role: PackageRole,
+    name: String,
+    version: String,
+    major: u64,
+    min_hirsel: (u64, u64, u64),
+    deps: List[PackageDep],
+    sources: List[(String, String)],
+    assets: List[String],
+    foreign_files: List[String],
+    foreign_manifest: Option[(source.hdata.Document, source.hdata.NodeId)],
     default_entry: ProgramEntry,
     entries: Map[String, PkgEntry],
     grants: List[String],
@@ -60,6 +87,7 @@ type AppPlan {
     base: Option[String],
     checked: app_review_core.CheckedPlan,
     root_manifest: Bytes,
+    inherited: AppInheritance,
     lock: Option[Bytes],
     rows: List[std.app.Fact],
     packages: Map[String, AppPackage],
@@ -242,6 +270,44 @@ pub fn app_read_file_rel(d: Dir, rel: String, limit: u64) -> Result[Bytes, Strin
     match std.file.read_bounded(d, mut data, clone(rel), limit) {
         Ok(()) => Ok(take data),
         Error(_) => Error("cannot read \(rel)"),
+    }
+}
+
+fn app_workspace(input: AppSource) -> String {
+    match input {
+        DiskSource(_, workspace) => clone(workspace),
+        ArchiveSource(..) => ".",
+    }
+}
+
+fn read_source_file(input: AppSource, path: String, limit: u64) -> Result[Bytes, String] waits {
+    match input {
+        DiskSource(d, ws) => {
+            let full = app_join_rel(ws, path)
+            match std.dir.stat(d, full) {
+                Ok(meta) => match meta.kind {
+                    File => app_read_file_rel(d, full, limit),
+                    _ => Error("expected regular App file \(path)"),
+                },
+                Error(_) => Error("missing App file \(path)"),
+            }
+        },
+        ArchiveSource(files, _, _) => {
+            let Some(data) = map.get(files, path) else {
+                return Error("missing App file \(path)")
+            }
+            if list.len(data) > limit {
+                return Error("App file \(path) exceeds limit")
+            }
+            Ok(clone(data))
+        },
+    }
+}
+
+fn source_dir_exists(input: AppSource, path: String) -> bool waits {
+    match input {
+        DiskSource(d, ws) => app_dir_exists_rel(d, app_join_rel(ws, path)),
+        ArchiveSource(_, dirs, _) => map.contains(dirs, path),
     }
 }
 
@@ -566,54 +632,74 @@ fn resolved_grants(
     Ok(take out)
 }
 
-// Each source of a package and the module it is.
+fn package_id(doc: source.hdata.Document, node: source.hdata.NodeId) -> Result[String, String] {
+    let Some((name, major)) = config_cut1_cli.parse_package_id(doc, node) else {
+        return Error("invalid package identity")
+    }
+    Ok("\(name)@\(major)")
+}
+
 fn package_sources(
     doc: source.hdata.Document,
     package: source.hdata.NodeId,
 ) -> List[(String, String)] {
-    let mut out: List[(String, String)] = []
-    let Ok(Some(rows)) = source.hdata.field(doc, package, "sources") else {
-        return out
+    let Ok(Some(node)) = source.hdata.field(doc, package, "sources") else {
+        return []
     }
-    let held = source.hdata.node(doc, rows)
-    if held.kind != source.hdata.LIST {
-        return out
+    let Ok(sources) = pkg_resolve.dep_parse_sources(doc, node) else {
+        return []
     }
-    for i in 0u32 .. held.count {
-        let pair = source.hdata.child(doc, rows, i)
-        let n = source.hdata.node(doc, pair)
-        if n.kind != source.hdata.TUPLE || n.count != 2u32 {
-            continue
-        }
-        if let (
-            Some(take path),
-            Some(take module),
-        ) = (
-            source.app_manifest.string_value(doc, source.hdata.child(doc, pair, 0u32)),
-            source.app_manifest.string_value(doc, source.hdata.child(doc, pair, 1u32)),
-        ) {
-            list.push(mut out, (take path, take module))
-        }
-    }
-    out
+    source_modules(sources)
 }
 
-fn parse_one_package(
-    d: Dir,
-    ws_rel: String,
+fn source_modules(sources: List[(String, List[String])]) -> List[(String, String)] {
+    let mut out: List[(String, String)] = []
+    for (path, parts) in sources {
+        let mut module = ""
+        std.string.join(mut module, parts, ".")
+        list.push(mut out, (clone(path), take module))
+    }
+    take out
+}
+
+fn app_dependency(edge: pkg_resolve.DepEntry) -> PackageDep {
+    match edge.binding {
+        pkg_resolve.Toolchain(
+            package_name: name,
+            major: major,
+        ) => ToolchainDep(alias: clone(edge.alias), package: clone(name), major: major),
+        pkg_resolve.Path(path: path, ..) => PathDep(clone(path)),
+        pkg_resolve.Published(
+            package_name: name,
+            major: major,
+            root: pin,
+            ..,
+        ) => PublishedDep(id: "\(name)@\(major)", root: pin),
+        pkg_resolve.Open => OpenDep(clone(edge.alias)),
+    }
+}
+
+fn parse_app_package(
+    input: AppSource,
     selector: String,
     member: pkg_resolve.DepMember,
-    inherited: Map[String, String],
+    inherited: AppInheritance,
+    role: PackageRole,
 ) -> Result[AppPackage, String] waits {
     let doc = view member.doc
     let pkg_node = member.node
     let manifest_bytes = view doc.source
-    let pkg_id = clone(member.id)
     let program = declared_program(doc, pkg_node)
-    let manifest_rel = if selector == "." {
-        "hirsel.hdata"
+    let manifest_rel = app_join_rel(selector, "hirsel.hdata")
+    let mut deps: List[PackageDep] = []
+    for edge in member.deps {
+        list.push(mut deps, app_dependency(edge))
+    }
+    let foreign_files = source.app_manifest.foreign_files(doc, pkg_node)
+    let foreign_manifest = if list.is_empty(foreign_files) {
+        None
     } else {
-        "\(selector)/hirsel.hdata"
+        Some((clone(doc), pkg_node))
     }
     let mut grants: List[String] = list.new()
     let mut dir_grants: List[DirGrantKind] = list.new()
@@ -632,11 +718,6 @@ fn parse_one_package(
     }
     let resolved = resolved_grants(doc, program)?
 
-    let pkg_dir_rel = if selector == "." {
-        clone(ws_rel)
-    } else {
-        app_join_rel(ws_rel, selector)
-    }
     let mut files: List[
         CapturedFile,
     ] = [
@@ -649,15 +730,15 @@ fn parse_one_package(
     let mut source_paths: List[String] = list.new()
     let mut entries: Map[String, PkgEntry] = map.new()
 
-    for (path, module) in package_sources(doc, pkg_node) {
-        let ws_file_rel = if selector == "." {
-            clone(path)
-        } else {
-            "\(selector)/\(path)"
-        }
-        let raw = app_read_file_rel(d, app_join_rel(pkg_dir_rel, path), MAX_APP_FILE_BYTES)?
-        collect_source_entries(module, raw, mut entries)
+    let sources = source_modules(member.sources)
+    for (path, module) in sources {
+        let ws_file_rel = app_join_rel(selector, path)
         list.push(mut source_paths, clone(ws_file_rel))
+        if role == CeilingManifest {
+            continue
+        }
+        let raw = read_source_file(input, ws_file_rel, MAX_APP_FILE_BYTES)?
+        collect_source_entries(module, raw, mut entries)
         list.push(
             mut files,
             CapturedFile(
@@ -670,13 +751,27 @@ fn parse_one_package(
 
     Ok(AppPackage(
         selector: clone(selector),
-        id: take pkg_id,
+        id: clone(member.id),
+        role,
+        name: clone(member.name),
+        version: clone(member.version_str),
+        major: int.widen(member.major),
+        min_hirsel: (
+            int.widen(member.minimum.0),
+            int.widen(member.minimum.1),
+            int.widen(member.minimum.2),
+        ),
+        deps: take deps,
+        sources: take sources,
+        assets: clone(member.assets),
+        foreign_files: take foreign_files,
+        foreign_manifest: take foreign_manifest,
         default_entry: clone(program.entry),
         entries: take entries,
         grants: take grants,
         grant_site: grant_site(doc, program.site, manifest_rel),
         raw_manifest: clone(manifest_bytes),
-        package_manifest: plan_manifest(doc, pkg_node, inherited)?,
+        package_manifest: plan_manifest(doc, pkg_node, inherited.rendered)?,
         dir_grants: take dir_grants,
         env_all: env_all,
         env_keys: take env_keys,
@@ -688,91 +783,128 @@ fn parse_one_package(
 }
 
 fn load_workspace_packages(
-    d: Dir,
-    ws_rel: String,
-) -> Result[(Bytes, Map[String, AppPackage]), String] waits {
-    let root = if ws_rel == "." {
-        ""
-    } else {
-        clone(ws_rel)
+    input: AppSource,
+) -> Result[(Bytes, Map[String, AppPackage], AppInheritance), String] waits {
+    let ws = match input {
+        DiskSource(d, ws_rel) => {
+            let root = if ws_rel == "." {
+                ""
+            } else {
+                clone(ws_rel)
+            }
+            let found = dep_edit_cli.ops_discover_at(d, map.new(), root, false)?
+            if found.root_rel != root {
+                return Error("app manifest must name a workspace root")
+            }
+            take found
+        },
+        ArchiveSource(
+            files,
+            _,
+            _,
+        ) => pkg_resolve.capture_manifests(None, "", files, false, generation_platform.release())?,
     }
-    let ws = dep_edit_cli.ops_discover_at(d, map.new(), root, false)?
-    if ws.root_rel != root {
-        return Error("app manifest must name a workspace root")
-    }
+    let inherited = AppInheritance(
+        rendered: source.app_manifest.inherited_dependencies(ws.root_bytes)?,
+        bindings: clone(ws.workspace_deps),
+    )
     let mut packages: Map[String, AppPackage] = map.new()
-    let inherited = source.app_manifest.inherited_dependencies(ws.root_bytes)?
-    for i in 0u64 .. list.len(ws.members) {
-        let member = view ws.members[i]
-        let selector = if member.dir_rel == root {
-            "."
-        } else {
-            app_strip_rel_prefix(member.dir_rel, root)
-        }
-        let pkg = parse_one_package(d, ws_rel, selector, member, inherited)?
+    for member in ws.members {
+        let selector = dep_edit_core.dep_lock_dir_str(ws.root_rel, member.dir_rel)
+        let pkg = parse_app_package(input, selector, member, inherited, WorkspaceMember)?
         map.insert(mut packages, take selector, take pkg)
     }
-    Ok((clone(ws.root_bytes), take packages))
+    Ok((clone(ws.root_bytes), take packages, take inherited))
 }
 
-fn walk_assets_tree(
-    d: Dir,
-    ws_rel: String,
+fn load_app_ceiling(
+    input: AppSource,
+    selector: String,
+    inherited: AppInheritance,
+) -> Result[AppPackage, String] waits {
+    let path = app_join_rel(selector, "hirsel.hdata")
+    let raw = read_source_file(input, path, APP_MAX_MANIFEST_BYTES)?
+    let doc = source.hdata.read(take raw, source.hdata.limits())
+        ?=> |_| "invalid ceiling manifest \(path)"
+    source.hdata.check_document_release(path, doc, generation_platform.release())?
+    let node = source.hdata.root()
+    let check.PackageHeader(
+        name: take name,
+        version: take version,
+        parsed: take parsed,
+        minimum: minimum,
+    ) = check.package_header(doc, node)?
+    let member = pkg_resolve.member(
+        doc,
+        node,
+        selector,
+        path,
+        inherited.bindings,
+        "",
+        false,
+        take name,
+        take version,
+        take parsed,
+        minimum,
+        check.audit_grant_mask,
+    )?
+    parse_app_package(input, selector, member, inherited, CeilingManifest)
+}
+
+fn collect_source_assets(
+    input: AppSource,
     asset_dir: String,
 ) -> Result[List[CapturedFile], String] waits {
-    app_path_rule(clone(asset_dir))?
-    let root_rel = app_join_rel(ws_rel, asset_dir)
-    if !app_dir_exists_rel(d, clone(root_rel)) {
+    app_path_rule(asset_dir)?
+    if !source_dir_exists(input, asset_dir) {
         return Error("missing asset directory \(asset_dir)")
     }
-    let mut stack: List[String] = [clone(asset_dir)]
-    let mut files: List[CapturedFile] = list.new()
-    let mut total_bytes = 0u64
-    while let Some(cur) = list.pop(mut stack) {
-        let cur_ws = app_join_rel(ws_rel, cur)
-        let mut ents: List[std.dir.Entry] = list.new()
-        let at_opt = if cur_ws == "." || string.is_empty(cur_ws) {
-            None
-        } else {
-            Some(clone(cur_ws))
-        }
-        if let Error(_) = std.dir.list(d, mut ents, at_opt) {
-            return Error("cannot list asset directory \(cur)")
-        }
-        for e in ents {
-            let next_rel = "\(cur)/\(e.name)"
-            app_asset_path_rule(clone(next_rel))?
-            match e.kind {
-                Directory => list.push(mut stack, take next_rel),
-                File => {
-                    let full_rel = app_join_rel(ws_rel, next_rel)
-                    let left = MAX_ASSET_TOTAL_BYTES - total_bytes
-                    let raw = app_read_file_rel(d, full_rel, left)?
-                    total_bytes += list.len(raw)
-                    list.push(
-                        mut files,
-                        CapturedFile(
-                            path: take next_rel,
-                            digest: app_content_hash_bytes(raw),
-                            len: list.len(raw),
-                        ),
-                    )
-                },
-                _ => return Error("unexpected file in asset tree"),
+    let mut paths: List[String] = []
+    match input {
+        DiskSource(d, ws) => {
+            let mut stack: List[String] = [clone(asset_dir)]
+            while let Some(cur) = list.pop(mut stack) {
+                let mut entries: List[std.dir.Entry] = []
+                if let Error(_) = std.dir.list(d, mut entries, Some(app_join_rel(ws, cur))) {
+                    return Error("cannot list asset directory \(cur)")
+                }
+                for entry in entries {
+                    let path = app_join_rel(cur, entry.name)
+                    match entry.kind {
+                        Directory => {
+                            app_asset_path_rule(path)?
+                            list.push(mut stack, take path)
+                        },
+                        File => list.push(mut paths, take path),
+                        _ => return Error("unexpected file in asset tree"),
+                    }
+                }
             }
-        }
+        },
+        ArchiveSource(held, _, _) => {
+            let prefix = "\(asset_dir)/"
+            for (path, _) in held {
+                if string.starts_with(path, prefix) {
+                    list.push(mut paths, clone(path))
+                }
+            }
+        },
     }
-    // Sort deterministically by path.
-    let n = list.len(files)
-    for i in 1u64 .. n {
-        let mut j = i
-        while j > 0u64 && app_str_lt(files[j].path, files[j - 1u64].path) {
-            let a = clone(files[j - 1u64])
-            let b = clone(files[j])
-            files[j - 1u64] = take b
-            files[j] = take a
-            j -= 1u64
-        }
+    list.sort_ordered(mut paths)
+    let mut files: List[CapturedFile] = []
+    let mut left = MAX_ASSET_TOTAL_BYTES
+    for path in paths {
+        app_asset_path_rule(path)?
+        let raw = read_source_file(input, path, left)?
+        left -= list.len(raw)
+        list.push(
+            mut files,
+            CapturedFile(
+                path: clone(path),
+                digest: app_content_hash_bytes(raw),
+                len: list.len(raw),
+            ),
+        )
     }
     Ok(take files)
 }
@@ -1120,7 +1252,13 @@ fn compute_capture_digest(
     app_content_hash_parts("hirsel.app.capture.v2", payload)
 }
 
-fn capture_lock(d: Dir, workspace: String) -> Result[Option[Bytes], String] waits {
+fn capture_lock(input: AppSource) -> Result[Option[Bytes], String] waits {
+    let DiskSource(d, workspace) = input else {
+        if let ArchiveSource(files, _, _) = input && map.contains(files, "hirsel.lock") {
+            return Ok(Some(read_source_file(input, "hirsel.lock", MAX_APP_FILE_BYTES)?))
+        }
+        return Ok(None)
+    }
     let path = app_join_rel(workspace, "hirsel.lock")
     let mut raw: Bytes = []
     match std.file.read_bounded(d, mut raw, path, MAX_APP_FILE_BYTES) {
@@ -1128,6 +1266,99 @@ fn capture_lock(d: Dir, workspace: String) -> Result[Option[Bytes], String] wait
         Error(ReadError(Io(NotFound))) => Ok(None),
         Error(_) => Error("cannot read \(path)"),
     }
+}
+
+fn composition_available(
+    input: AppSource,
+    path: String,
+    sources: List[String],
+    explicit: bool,
+) -> Result[bool, String] {
+    if !list.contains(sources, app_strip_rel_prefix(path, app_workspace(input))) {
+        return Ok(true)
+    }
+    if explicit {
+        return Error("app.hirsel is also a package source module")
+    }
+    Ok(false)
+}
+
+fn app_input_rule[T](
+    input: AppSource,
+    rows: List[std.app.Fact],
+    r: std.app.Fact,
+    packages: Map[String, T],
+) -> Result[(), String] waits {
+    match r.kind {
+        std.app.Create | std.app.Tool | std.app.RouteTool => {
+            if (r.kind != std.app.Create || !accepts_publication(rows, r.peer))
+                && !map.contains(packages, r.selector) {
+                return Error("missing runnable configuration or tool package")
+            }
+        },
+        std.app.Sdk | std.app.ProtocolSdk | std.app.Workdir => {
+            app_path_rule(r.value)?
+            if r.kind == std.app.Workdir && !source_dir_exists(input, r.value) {
+                return Error("missing workdir")
+            }
+        },
+        std.app.RootLimit => {
+            if r.amount < ROOT_MIN_BYTES {
+                return Error("build.root_limit must be at least 288 bytes")
+            }
+        },
+        std.app.Argument => {
+            if r.amount == 0 {
+                return Error("invalid argument position")
+            }
+        },
+        _ => {},
+    }
+    let checks_slot_path = match r.kind {
+        std.app.Bundle
+            | std.app.Assets
+            | std.app.PlaceAssets
+            | std.app.Link
+            | std.app.Argument
+            | std.app.PrivateEnv
+            | std.app.ProgramInput
+            | std.app.Create
+            | std.app.Export
+            | std.app.ProgramExport => true,
+        std.app.Entry
+            | std.app.Host
+            | std.app.Local
+            | std.app.Default
+            | std.app.Publish
+            | std.app.Sdk
+            | std.app.Workdir
+            | std.app.Tool
+            | std.app.Job
+            | std.app.Placement
+            | std.app.Memory
+            | std.app.Retention
+            | std.app.Readiness
+            | std.app.Policy
+            | std.app.Rooms
+            | std.app.ProtocolSdk
+            | std.app.RouteTool
+            | std.app.LocalProgram
+            | std.app.Grants
+            | std.app.RootLimit
+            | std.app.Publication
+            | std.app.Manage
+            | std.app.Publications
+            | std.app.Network
+            | std.app.Surface
+            | std.app.AssetBytes => false,
+    }
+    if checks_slot_path {
+        app_path_rule(r.slot)?
+        if string.contains(r.slot, "/") {
+            return Error("invalid destination name")
+        }
+    }
+    Ok(())
 }
 
 fn build_checked_plan(
@@ -1139,34 +1370,40 @@ fn build_checked_plan(
     selection: app_review_core.AppReviewSelection,
     locked: bool,
 ) -> Result[Option[AppPlan], AppDiag] waits {
-    let app_bytes = match app_read_file_rel(d, clone(source_path), MAX_APP_FILE_BYTES) {
-        Ok(take b) => take b,
-        Error(why) => return Error(app_diag("APP-PACKAGE", why, "", "", None)),
-    }
-    let (root_manifest_bytes, packages) = match load_workspace_packages(d, clone(ws_rel)) {
-        Ok(take pair) => take pair,
-        Error(why) => return Error(app_diag("APP-PACKAGE", why, "", "", None)),
-    }
-    let app_ws_rel = app_strip_rel_prefix(source_path, ws_rel)
-    let mut pkg_selectors: List[String] = list.new()
+    build_app_plan(DiskSource(d, clone(ws_rel)), t, source_path, explicit, selection, locked, [])
+}
+
+fn build_app_plan(
+    input: AppSource,
+    t: Dir,
+    source_path: String,
+    explicit: bool,
+    selection: app_review_core.AppReviewSelection,
+    locked: bool,
+    bindings: List[app_review_core.SiteBinding],
+) -> Result[Option[AppPlan], AppDiag] waits {
+    let ws_rel = app_workspace(input)
+    let app_bytes = read_source_file(
+        input,
+        app_strip_rel_prefix(source_path, ws_rel),
+        MAX_APP_FILE_BYTES,
+    )
+        ?=> |why| app_diag("APP-PACKAGE", why, "", "", None)
+    let (
+        take root_manifest_bytes,
+        take mut packages,
+        take inherited,
+    ) = load_workspace_packages(input) ?=> |why| app_diag("APP-PACKAGE", why, "", "", None)
+    let mut pkg_selectors: List[String] = []
     for (sel, pkg) in packages {
         list.push(mut pkg_selectors, clone(sel))
-        if list.contains(pkg.source_paths, app_ws_rel) {
-            // Only an unclaimed `app.hirsel` is its directory's App.
-            if !explicit {
-                return Ok(None)
-            }
-            return Error(app_diag(
-                "APP-PACKAGE",
-                "app.hirsel is also a package source module",
-                "",
-                "",
-                None,
-            ))
+        let available = composition_available(input, source_path, pkg.source_paths, explicit)
+            ?=> |why| app_diag("APP-PACKAGE", why, "", "", None)
+        if !available {
+            return Ok(None)
         }
     }
-
-    let lock_bytes = capture_lock(d, ws_rel) ?=> |why| app_diag("APP-LOCK", why, "", "", None)
+    let lock_bytes = capture_lock(input) ?=> |why| app_diag("APP-LOCK", why, "", "", None)
     if locked && option.is_none(lock_bytes) {
         return Error(app_diag(
             "APP-LOCK",
@@ -1188,7 +1425,7 @@ fn build_checked_plan(
         ))
     }
 
-    let (att, bindings) = driver_call.app_eval_tuples(selection, [])
+    let (att, bind) = driver_call.app_eval_tuples(selection, bindings)
     let (
         app_key,
         rows,
@@ -1204,7 +1441,7 @@ fn build_checked_plan(
         att,
         selection.disconnected,
         selection.offline,
-        bindings,
+        bind,
         None,
         std_bytes,
     ) {
@@ -1257,80 +1494,17 @@ fn build_checked_plan(
         } else {
             None
         }
-        match r.kind {
-            std.app.Create | std.app.Tool | std.app.RouteTool => {
-                if (r.kind != std.app.Create || !accepts_publication(rows, r.peer))
-                    && option.is_none(map.get(packages, r.selector)) {
-                    return Error(app_diag(
-                        "APP-INPUT",
-                        "missing runnable configuration or tool package",
-                        clone(r.key),
-                        clone(r.slot),
-                        span_opt,
-                    ))
-                }
-            },
-            std.app.Sdk | std.app.ProtocolSdk | std.app.Workdir => {
-                if let Error(why) = app_path_rule(clone(r.value)) {
-                    return Error(app_diag("APP-INPUT", why, clone(r.key), clone(r.slot), span_opt))
-                }
-                if r.kind == std.app.Workdir
-                    && !app_dir_exists_rel(d, app_join_rel(ws_rel, r.value)) {
-                    return Error(app_diag(
-                        "APP-INPUT",
-                        "missing workdir",
-                        clone(r.key),
-                        clone(r.slot),
-                        span_opt,
-                    ))
-                }
-                if r.kind == std.app.ProtocolSdk {
-                    continue
-                }
-            },
-            std.app.RootLimit => {
-                if r.amount < ROOT_MIN_BYTES {
-                    return Error(app_diag(
-                        "APP-INPUT",
-                        "build.root_limit must be at least 288 bytes",
-                        clone(r.key),
-                        clone(r.slot),
-                        span_opt,
-                    ))
-                }
-                map.insert(mut root_limits, clone(r.key), r.amount)
-            },
-            std.app.Memory => {
-                map.insert(mut limits_bytes, clone(r.key), r.amount)
-            },
-            std.app.Entry
-                | std.app.Host
-                | std.app.Local
-                | std.app.Default
-                | std.app.Assets
-                | std.app.Bundle
-                | std.app.Publish
-                | std.app.Link
-                | std.app.Export
-                | std.app.Argument
-                | std.app.Job
-                | std.app.Placement
-                | std.app.Retention
-                | std.app.Readiness
-                | std.app.Policy
-                | std.app.PlaceAssets
-                | std.app.PrivateEnv
-                | std.app.Rooms
-                | std.app.ProgramInput
-                | std.app.ProgramExport
-                | std.app.LocalProgram
-                | std.app.Grants
-                | std.app.Publication
-                | std.app.Manage
-                | std.app.Publications
-                | std.app.Network
-                | std.app.Surface
-                | std.app.AssetBytes => {},
+        if let Error(why) = app_input_rule(input, rows, r, packages) {
+            return Error(app_diag("APP-INPUT", why, r.key, r.slot, span_opt))
+        }
+        if r.kind == std.app.ProtocolSdk {
+            continue
+        }
+        if r.kind == std.app.RootLimit {
+            map.insert(mut root_limits, clone(r.key), r.amount)
+        }
+        if r.kind == std.app.Memory {
+            map.insert(mut limits_bytes, clone(r.key), r.amount)
         }
         let Some(owner) = map.get(packages, r.package) else {
             if accepts_publication(rows, r.key) {
@@ -1364,15 +1538,6 @@ fn build_checked_plan(
             list.push(mut list_out, clone(r.value))
             map.insert(mut bundle_edges, clone(r.package), take list_out)
         }
-        if r.kind == std.app.Argument && r.amount == 0u64 {
-            return Error(app_diag(
-                "APP-INPUT",
-                "invalid argument position",
-                clone(r.key),
-                clone(r.slot),
-                span_opt,
-            ))
-        }
         let fn_name = match map.get(functions, r.key) {
             Some(fn_s) => clone(fn_s),
             None => "",
@@ -1380,61 +1545,9 @@ fn build_checked_plan(
         if let Error(why) = check_pkg_fact(owner, r, fn_name) {
             return Error(app_diag("APP-INPUT", why, clone(r.key), clone(r.slot), span_opt))
         }
-        let checks_slot_path = match r.kind {
-            std.app.Bundle
-                | std.app.Assets
-                | std.app.PlaceAssets
-                | std.app.Link
-                | std.app.Argument
-                | std.app.PrivateEnv
-                | std.app.ProgramInput
-                | std.app.Create
-                | std.app.Export
-                | std.app.ProgramExport => true,
-            std.app.Entry
-                | std.app.Host
-                | std.app.Local
-                | std.app.Default
-                | std.app.Publish
-                | std.app.Sdk
-                | std.app.Workdir
-                | std.app.Tool
-                | std.app.Job
-                | std.app.Placement
-                | std.app.Memory
-                | std.app.Retention
-                | std.app.Readiness
-                | std.app.Policy
-                | std.app.Rooms
-                | std.app.ProtocolSdk
-                | std.app.RouteTool
-                | std.app.LocalProgram
-                | std.app.Grants
-                | std.app.RootLimit
-                | std.app.Publication
-                | std.app.Manage
-                | std.app.Publications
-                | std.app.Network
-                | std.app.Surface
-                | std.app.AssetBytes => false,
-        }
-        if checks_slot_path {
-            if let Error(why) = app_path_rule(clone(r.slot)) {
-                return Error(app_diag("APP-INPUT", why, clone(r.key), clone(r.slot), span_opt))
-            }
-            if string.contains(r.slot, "/") {
-                return Error(app_diag(
-                    "APP-INPUT",
-                    "invalid destination name",
-                    clone(r.key),
-                    clone(r.slot),
-                    span_opt,
-                ))
-            }
-        }
         if (r.kind == std.app.Assets || r.kind == std.app.PlaceAssets)
             && option.is_none(map.get(assets, r.value)) {
-            let walked = match walk_assets_tree(d, ws_rel, r.value) {
+            let walked = match collect_source_assets(input, r.value) {
                 Ok(take fs) => take fs,
                 Error(
                     why,
@@ -1455,6 +1568,18 @@ fn build_checked_plan(
         return Error(app_diag("APP-INPUT", why, "", "", None))
     }
 
+    if let ArchiveSource(..) = input {
+        for r in rows {
+            if r.kind == std.app.Create
+                && !string.is_empty(r.selector)
+                && !map.contains(packages, r.selector) {
+                let pkg = load_app_ceiling(input, r.selector, inherited)
+                    ?=> |why| app_diag("APP-PACKAGE", why, r.key, r.slot, None)
+                list.push(mut pkg_selectors, clone(r.selector))
+                map.insert(mut packages, clone(r.selector), take pkg)
+            }
+        }
+    }
     let capture_digest = compute_capture_digest(
         clone(source_path),
         explicit,
@@ -1477,6 +1602,7 @@ fn build_checked_plan(
             selected,
             capture_digest,
             root_manifest_bytes,
+            inherited,
             lock_bytes,
             source_path,
             ws_rel,
@@ -1485,7 +1611,7 @@ fn build_checked_plan(
             assets,
             root_limits,
             limits_bytes,
-            [],
+            bindings,
         )?,
     ))
 }
@@ -1547,6 +1673,7 @@ fn assemble_app(
     selected: List[String],
     capture_digest: String,
     root_manifest: Bytes,
+    inherited: AppInheritance,
     lock: Option[Bytes],
     source_path: String,
     workspace: String,
@@ -1671,6 +1798,7 @@ fn assemble_app(
     Ok(AppPlan(
         checked: take checked,
         root_manifest: clone(root_manifest),
+        inherited: clone(inherited),
         lock: clone(lock),
         rows: clone(rows),
         packages: clone(packages),
@@ -1683,6 +1811,7 @@ fn assemble_app(
 }
 
 fn revalidate_plan(d: Dir, plan: AppPlan) -> Result[(), AppDiag] waits {
+    let input = DiskSource(d, clone(plan.checked.workspace))
     let app_bytes = match app_read_file_rel(d, clone(plan.checked.source), MAX_APP_FILE_BYTES) {
         Ok(take b) => take b,
         Error(
@@ -1694,10 +1823,7 @@ fn revalidate_plan(d: Dir, plan: AppPlan) -> Result[(), AppDiag] waits {
             None,
         )),
     }
-    let (
-        root_manifest_bytes,
-        packages,
-    ) = match load_workspace_packages(d, clone(plan.checked.workspace)) {
+    let (root_manifest_bytes, packages, _) = match load_workspace_packages(input) {
         Ok(take pair) => take pair,
         Error(
             why,
@@ -1712,12 +1838,12 @@ fn revalidate_plan(d: Dir, plan: AppPlan) -> Result[(), AppDiag] waits {
     for (sel, _) in packages {
         list.push(mut pkg_selectors, clone(sel))
     }
-    let lock_bytes = capture_lock(d, plan.checked.workspace)
+    let lock_bytes = capture_lock(input)
         ?=> |why| app_diag("APP-STALE", why, plan.checked.key, "", None)
     let mut assets: Map[String, List[CapturedFile]] = map.new()
     let mut asset_dirs: List[String] = list.new()
     for (ad, _) in plan.assets {
-        let walked = match walk_assets_tree(d, plan.checked.workspace, ad) {
+        let walked = match collect_source_assets(input, ad) {
             Ok(take fs) => take fs,
             Error(
                 why,
