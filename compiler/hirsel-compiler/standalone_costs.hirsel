@@ -24,17 +24,24 @@ type CostRows {
     index: Map[String, u64]
 }
 
-fn body_places(m: source.syntax.Module, c: check.Checked, i: u64) -> BodyPlaces {
-    let mut out = BodyPlaces(
+fn empty_body_places() -> BodyPlaces {
+    BodyPlaces(
         calls: map.new(),
         values: map.new(),
         others: map.new(),
         results: map.new(),
         sums: map.new(),
     )
+}
+
+fn insert_first(mut m: Map[u32, u32], at: u32, index: u32) {
+    let _ = map.update_or_insert(mut m, at, index, fn(mut _: u32) {})
+}
+
+fn body_places(m: source.syntax.Module, c: check.Checked, i: u64) -> BodyPlaces {
     let body = if i < list.len(m.functions) {
         if check.signature_only(m.functions[i]) {
-            return out
+            return empty_body_places()
         }
         m.functions[i].body
     } else if i < list.len(c.signatures) {
@@ -42,29 +49,24 @@ fn body_places(m: source.syntax.Module, c: check.Checked, i: u64) -> BodyPlaces 
     } else {
         let row = i - list.len(c.signatures)
         if row >= list.len(m.records) {
-            return out
+            return empty_body_places()
         }
         let Some(dropper) = m.records[row].finalizer else {
-            return out
+            return empty_body_places()
         }
         dropper.body
     }
+    let mut out = empty_body_places()
     for index in check.body_expressions(m, body) {
         let e = source.syntax.ExprId(index: index)
         let at = source.syntax.expr_span(m, e).start
         match source.syntax.expr(m, e) {
             Call(..) => {
-                if !ir.map_contains(out.calls, at) {
-                    ir.map_insert(mut out.calls, at, index)
-                }
-                if !ir.map_contains(out.values, at) {
-                    ir.map_insert(mut out.values, at, index)
-                }
+                insert_first(mut out.calls, at, index)
+                insert_first(mut out.values, at, index)
             }
             Name(..) | Field(..) | Index(..) | Moved(..) | Update(..) | Tuple(..) | Repeat(..) => {
-                if !ir.map_contains(out.values, at) {
-                    ir.map_insert(mut out.values, at, index)
-                }
+                insert_first(mut out.values, at, index)
             }
             Block(tail: Some(x), ..) => {
                 // The block a `while let` stands for starts where its result does.
@@ -73,15 +75,12 @@ fn body_places(m: source.syntax.Module, c: check.Checked, i: u64) -> BodyPlaces 
                 }
             }
             Block(..) => {}
+            Binary(..) => {
+                insert_first(mut out.sums, at, index)
+                insert_first(mut out.others, at, index)
+            }
             _ => {
-                if let source.syntax.Binary(..) = source.syntax.expr(m, e) {
-                    if !ir.map_contains(out.sums, at) {
-                        ir.map_insert(mut out.sums, at, index)
-                    }
-                }
-                if !ir.map_contains(out.others, at) {
-                    ir.map_insert(mut out.others, at, index)
-                }
+                insert_first(mut out.others, at, index)
             }
         }
     }
@@ -91,10 +90,19 @@ fn body_places(m: source.syntax.Module, c: check.Checked, i: u64) -> BodyPlaces 
 // The text of an expression on one line, cut short when it is long.
 fn excerpt(m: source.syntax.Module, index: u32) -> String {
     let span = source.syntax.expr_span(m, source.syntax.ExprId(index: index))
+    let len: u64 = int.widen(span.len)
+    if len == 0 {
+        return ir.empty_text()
+    }
     let start: u64 = int.widen(span.start)
-    let mut raw: Bytes = ir.empty_list()
+    let cap = if len < EXCERPT {
+        len
+    } else {
+        EXCERPT + 3
+    }
+    let mut raw: Bytes = list.with_capacity(cap)
     let mut gap = false
-    for x in ir.slice_list(m.source, start, start + int.widen(span.len)) {
+    for x in ir.slice_list(m.source, start, start + len) {
         if x == b' ' || x == b'\n' || x == b'\t' {
             gap = !list.is_empty(raw)
             continue
@@ -173,12 +181,19 @@ fn declared(
 }
 
 fn add_row(mut r: CostRows, take head: String, take tail: String, count: u64) {
-    let key = ir.cat3(head, "\n", tail)
-    if let Some(i) = map.get(r.index, key) {
-        r.rows[i].1 += count
+    let next = list.len(r.rows)
+    let slot = map.update_or_insert(
+        mut r.index,
+        ir.cat3(head, "\n", tail),
+        next,
+        fn(mut existing: u64) -> u64 {
+            existing
+        },
+    )
+    if slot < next {
+        r.rows[slot].1 += count
         return
     }
-    map.insert(mut r.index, take key, list.len(r.rows))
     ir.push(mut r.rows, (take head, count, take tail))
 }
 
@@ -186,6 +201,13 @@ type PlacedSite {
     offset: Option[u32],
     call: Option[u32],
     text: evidence.CostText
+}
+
+fn expression_index_at(found: BodyPlaces, at: u32) -> Option[u32] {
+    match ir.map_get(found.values, at) {
+        Some(x) => Some(x),
+        None => ir.map_get(found.others, at),
+    }
 }
 
 // The offset and text of a place other than a row's own.
@@ -202,13 +224,14 @@ fn placed_expression(
     let (offset, base, _) = site_offset(m, c, mut r.sources, code, place)
     let at = offset?
     let i = based_definition(c, base)?
-    if !ir.map_contains(r.places, i) {
-        map.insert(mut r.places, i, body_places(m, c, i))
-    }
-    let found = map.get(r.places, i)?
-    let index = match ir.map_get(found.values, at) {
-        Some(x) => x,
-        None => ir.map_get(found.others, at)?,
+    let index = match map.get(r.places, i) {
+        Some(found) => expression_index_at(found, at)?,
+        None => {
+            let built = body_places(m, c, i)
+            let found_idx = expression_index_at(built, at)
+            map.insert(mut r.places, i, take built)
+            found_idx?
+        }
     }
     Some((evidence.placed_source(m, mut r.lines, "", 0, at), excerpt(m, index)))
 }
@@ -250,23 +273,61 @@ fn inline_path(
 // The addresses of each place's own instructions, for code placed at `start`.
 fn emitted_ranges(rows: List[member.CodeRow], start: u64, len: u64) -> Map[u32, List[(u64, u64)]] {
     let mut out: Map[u32, List[(u64, u64)]] = map.new()
-    for i in 0u64 .. list.len(rows) {
-        let end = if i + 1 < list.len(rows) {
+    let count = list.len(rows)
+    for i in 0u64 .. count {
+        let row = rows[i]
+        let end = if i + 1 < count {
             rows[i + 1].insn
         } else {
             len
         }
-        if rows[i].at == 0 || end <= rows[i].insn {
+        if row.at == 0 || end <= row.insn {
             continue
         }
-        let mut ranges: List[(u64, u64)] = match map.get(out, rows[i].at) {
-            Some(have) => clone(have),
-            None => ir.empty_list(),
-        }
-        ir.push(mut ranges, (start + rows[i].insn, start + end))
-        map.insert(mut out, rows[i].at, take ranges)
+        let span = (start + row.insn, start + end)
+        map.update_or_insert(
+            mut out,
+            row.at,
+            ir.empty_list(),
+            fn(mut ranges: List[(u64, u64)]) {
+                ir.push(mut ranges, span)
+            },
+        )
     }
     out
+}
+
+fn resolve_body_place(
+    m: source.syntax.Module,
+    found: BodyPlaces,
+    at: u32,
+    kind: evidence.CostKind,
+    mechanism: String,
+) -> (u32, Option[u32], Option[u32]) {
+    let mut from = at
+    if kind != evidence.ReleaseCost {
+        // A cost of leaving a block with its result is written where the result is.
+        while let Some(tail) = ir.map_get(found.results, from) {
+            from = source.syntax.expr_span(m, source.syntax.ExprId(index: tail)).start
+        }
+    }
+    let call = ir.map_get(found.calls, from)
+    let on_call = mechanism == "bounds" || mechanism == "conversion"
+    let shown = if kind == evidence.CheckCost && !on_call {
+        match ir.map_get(found.sums, from) {
+            Some(sum) => Some(sum),
+            None => if call != None {
+                call
+            } else {
+                expression_index_at(found, from)
+            },
+        }
+    } else if kind != evidence.CopyCost && call != None {
+        call
+    } else {
+        expression_index_at(found, from)
+    }
+    (from, call, shown)
 }
 
 fn placed_site(
@@ -281,8 +342,12 @@ fn placed_site(
     if let Some(have) = map.get(ranges, site.place) {
         out.text.emitted = clone(have)
     }
-    out.text.known_until = placed_expression(m, c, mut r, code, site.known_until)
-    out.text.inlined_at = inline_path(m, c, mut r, code, site.place)
+    if site.known_until != 0 && code.base != 0 {
+        out.text.known_until = placed_expression(m, c, mut r, code, site.known_until)
+    }
+    if !list.is_empty(code.inlined) {
+        out.text.inlined_at = inline_path(m, c, mut r, code, site.place)
+    }
     if site.place == 0 || code.base == 0 {
         return out
     }
@@ -293,31 +358,17 @@ fn placed_site(
     let Some(i) = based_definition(c, base) else {
         return out
     }
-    if !ir.map_contains(r.places, i) {
-        map.insert(mut r.places, i, body_places(m, c, i))
-    }
-    let Some(found) = map.get(r.places, i) else {
-        return out
-    }
-    let mut from = at
-    if site.kind != evidence.ReleaseCost {
-        // A cost of leaving a block with its result is written where the result is.
-        while let Some(tail) = ir.map_get(found.results, from) {
-            from = source.syntax.expr_span(m, source.syntax.ExprId(index: tail)).start
+    let (from, call, shown) = match map.get(r.places, i) {
+        Some(found) => resolve_body_place(m, found, at, site.kind, site.mechanism),
+        None => {
+            let built = body_places(m, c, i)
+            let resolved = resolve_body_place(m, built, at, site.kind, site.mechanism)
+            map.insert(mut r.places, i, take built)
+            resolved
         }
     }
     out.offset = Some(from)
-    out.call = ir.map_get(found.calls, from)
-    let mut shown = ir.map_get(found.values, from)
-    let sum = ir.map_get(found.sums, from)
-    let on_call = site.mechanism == "bounds" || site.mechanism == "conversion"
-    if site.kind == evidence.CheckCost && !on_call && sum != None {
-        shown = sum
-    } else if site.kind != evidence.CopyCost && out.call != None {
-        shown = out.call
-    } else if shown == None {
-        shown = ir.map_get(found.others, from)
-    }
+    out.call = call
     if let Some(index) = shown {
         out.text.expression = Some(excerpt(m, index))
     }
@@ -344,58 +395,75 @@ fn expression_rows(
     results: Map[u32, u64],
     src: evidence.ForwardSource,
     id: u32,
-    b: ir.Body,
+    take b: ir.Body,
     notes: lower.Notes,
     refused: Map[u32, lower.ForwardMiss],
     code: member.CodeSource,
+    mut ranges: Map[u32, List[(u64, u64)]],
+    mut ranges_ready: bool,
     placed: Option[(u64, u64)],
     target: String,
 ) {
-    let ranges = match placed {
-        Some((start, len)) => emitted_ranges(code.rows, start, len),
-        None => map.new(),
+    let mut sites = evidence.cost_sites(mut a, s, results, take b, notes, refused)
+    if list.is_empty(sites) {
+        return
     }
-    let sites = evidence.cost_sites(mut a, s, results, clone(b), notes, refused)
-    let mut chosen: Map[u32, List[u32]] = map.new()
+    if !ranges_ready {
+        ranges_ready = true
+        if let Some((start, len)) = placed {
+            ranges = emitted_ranges(code.rows, start, len)
+        }
+    }
+    let mut chosen_seen: Map[(u32, u32), bool] = map.new()
+    let mut chosen: Map[u32, u64] = map.new()
     for site in sites {
-        if let Some(callee) = site.target && site.kind == evidence.InliningCost {
-            let mut seen: List[u32] = match map.get(chosen, site.place) {
-                Some(have) => clone(have),
-                None => ir.empty_list(),
-            }
-            if !list.contains(seen, callee) {
-                ir.push(mut seen, callee)
-                map.insert(mut chosen, site.place, take seen)
+        if site.kind == evidence.InliningCost {
+            if let Some(callee) = site.target {
+                let pair = (site.place, callee)
+                if !ir.map_contains(chosen_seen, pair) {
+                    ir.map_insert(mut chosen_seen, pair, true)
+                    map.update_or_insert(
+                        mut chosen,
+                        site.place,
+                        0u64,
+                        fn(mut count: u64) {
+                            count += 1
+                        },
+                    )
+                }
             }
         }
     }
     let mut told: Map[u32, bool] = map.new()
-    for site in sites {
-        let mut row = clone(site)
-        let mut at = placed_site(m, c, mut r, code, ranges, row)
-        let through_value = match at.call {
-            Some(index) => c.kind[int.widen(index)] == check.CALL_VALUE,
-            None => false,
-        }
-        if row.kind == evidence.InliningCost {
-            let Some(callee) = row.target else {
+    for i in 0u64 .. list.len(sites) {
+        let mut at = placed_site(m, c, mut r, code, ranges, sites[i])
+        if sites[i].kind == evidence.InliningCost {
+            let Some(callee) = sites[i].target else {
                 continue
             }
-            let choices = match map.get(chosen, row.place) {
-                Some(seen) => list.len(seen),
+            let choices = match ir.map_get(chosen, sites[i].place) {
+                Some(count) => count,
                 None => 1u64,
             }
-            row.outcome = "missed"
-            if through_value && choices > 1 {
-                if ir.map_contains(told, row.place) {
+            sites[i].outcome = "missed"
+            let through_value = if choices > 1 {
+                match at.call {
+                    Some(index) => c.kind[int.widen(index)] == check.CALL_VALUE,
+                    None => false,
+                }
+            } else {
+                false
+            }
+            if through_value {
+                if ir.map_contains(told, sites[i].place) {
                     continue
                 }
-                ir.map_insert(mut told, row.place, true)
-                row.kind = evidence.SpecializationCost
-                row.mechanism = "switch_over_targets"
-                row.reason = "several_targets"
+                ir.map_insert(mut told, sites[i].place, true)
+                sites[i].kind = evidence.SpecializationCost
+                sites[i].mechanism = "switch_over_targets"
+                sites[i].reason = "several_targets"
                 at.text.targets = Some(choices)
-                row
+                sites[i]
                     .decision = Some(evidence.DecisionMeta(
                     pass: "inline",
                     reason_kind: "profitability",
@@ -407,31 +475,31 @@ fn expression_rows(
                     decision_id: "inline.several_targets",
                 ))
             } else {
-                refuse(m, c, s, mut r, mut row, mut at, id, callee)
+                refuse(m, c, s, mut r, mut sites[i], mut at, id, callee)
             }
-        } else if row.kind == evidence.SpecializationCost {
-            row.outcome = "missed"
-            row.reason = if row.mechanism == "shared_dispatcher" {
+        } else if sites[i].kind == evidence.SpecializationCost {
+            sites[i].outcome = "missed"
+            sites[i].reason = if sites[i].mechanism == "shared_dispatcher" {
                 "too_many_targets"
             } else {
                 "target_unknown_until_run"
             }
-            row
+            sites[i]
                 .decision = Some(evidence.DecisionMeta(
                 pass: "inline",
-                reason_kind: if row.reason == "too_many_targets" {
+                reason_kind: if sites[i].reason == "too_many_targets" {
                     "profitability"
                 } else {
                     "unavailable_data"
                 },
-                decision_evidence: lower.evidence_detail(row.reason),
+                decision_evidence: lower.evidence_detail(sites[i].reason),
                 upside_insns: 6,
                 upside_spills: 0,
                 upside_calls: 1,
                 next_step: "narrow callable dispatch targets or devirtualize call",
-                decision_id: ir.cat2("inline.", row.reason),
+                decision_id: ir.cat2("inline.", sites[i].reason),
             ))
-        } else if let Some(callee) = row.target {
+        } else if let Some(callee) = sites[i].target {
             at.text.callee = callee_name(m, c, s, callee)
             at.text.callee_package = other_package(m, c, at.offset, callee)
         }
@@ -441,7 +509,7 @@ fn expression_rows(
             }
             None => clone(src),
         }
-        let (take head, take tail) = evidence.cost_row(place, row, at.text, target)
+        let (take head, take tail) = evidence.cost_row(place, sites[i], at.text, target)
         add_row(mut r, take head, take tail, 1)
     }
 }
@@ -458,8 +526,12 @@ fn move_rows(
     start: u64,
     target: String,
 ) {
+    if list.is_empty(moves) {
+        return
+    }
+    let empty_ranges: Map[u32, List[(u64, u64)]] = map.new()
     for move in moves {
-        let mut at = placed_site(m, c, mut r, code, map.new(), move.site)
+        let mut at = placed_site(m, c, mut r, code, empty_ranges, move.site)
         for (first, end) in move.code {
             ir.push(mut at.text.emitted, (start + first, start + end))
         }
@@ -491,6 +563,7 @@ fn other_package(
 // write the result to.
 fn memory_results(m: source.syntax.Module, c: check.Checked, s: native.Session) -> Map[u32, u64] {
     let mut out: Map[u32, u64] = map.new()
+    let has_streams = check.served_has(c.served, check.ServedStreams)
     for i in 0u64 .. list.len(c.signatures) {
         let Some(slot) = ir.map_get(s.inputs.index, ir.narrow(i)) else {
             continue
@@ -503,7 +576,7 @@ fn memory_results(m: source.syntax.Module, c: check.Checked, s: native.Session) 
             c.tys,
             c.field_ty,
             c.signatures[i].result,
-            check.served_has(c.served, check.ServedStreams),
+            has_streams,
             c.fault_runtime,
         )
         if n > 2 {
@@ -523,15 +596,18 @@ fn refuse(
     id: u32,
     callee: u32,
 ) {
-    if !ir.map_contains(r.refusals, callee) {
-        map.insert(mut r.refusals, callee, check.inline_refusal(m, c, int.widen(callee)))
-    }
     at.text.callee = callee_name(m, c, s, callee)
-    let Some((why, blocker)) = map.get(r.refusals, callee) else {
-        return
+    let (why, blocker) = match map.get(r.refusals, callee) {
+        Some((found_why, found_blocker)) => (clone(found_why), found_blocker),
+        None => {
+            let computed = check.inline_refusal(m, c, int.widen(callee))
+            let pair = (clone(computed.0), computed.1)
+            map.insert(mut r.refusals, callee, take computed)
+            take pair
+        }
     }
     if !string.is_empty(why) {
-        row.reason = clone(why)
+        row.reason = take why
     } else if int.widen(id) < list.len(m.functions)
         && !check.embeds_calls(m, m.functions[int.widen(id)]) {
         row.reason = "caller_keeps_its_calls"
@@ -622,16 +698,14 @@ fn decision_rows(
     id: u32,
     decisions: List[lower.DecisionNote],
     code: member.CodeSource,
+    mut ranges: Map[u32, List[(u64, u64)]],
+    mut ranges_ready: bool,
     placed: Option[(u64, u64)],
     target: String,
     skip_inline: bool,
 ) {
     if list.is_empty(decisions) {
         return
-    }
-    let ranges = match placed {
-        Some((start, len)) => emitted_ranges(code.rows, start, len),
-        None => map.new(),
     }
     for d in decisions {
         if d.decision_id == "facts.div_rem_refused" {
@@ -643,6 +717,12 @@ fn decision_rows(
             && d.decision_id != "inline.unnumbered"
             && d.decision_id != "inline.callee_not_local_or_mono" {
             continue
+        }
+        if !ranges_ready {
+            ranges_ready = true
+            if let Some((start, len)) = placed {
+                ranges = emitted_ranges(code.rows, start, len)
+            }
         }
         let site = evidence.decision_site(d)
         let at = placed_site(m, c, mut r, code, ranges, site)
@@ -691,6 +771,7 @@ fn source_remarks(
         rows: [],
         index: map.new(),
     )
+    let no_forwarding: List[lower.ForwardRemark] = ir.empty_list()
     for k in 0u64 .. list.len(link.members) {
         let mem = view link.members[k]
         let Some(cs) = member.code_section(mem) else {
@@ -721,21 +802,6 @@ fn source_remarks(
             } else {
                 None
             }
-            let mut forwarding: List[lower.ForwardRemark] = ir.empty_list()
-            let mut lower_decisions: List[lower.DecisionNote] = ir.empty_list()
-            let mut bounds_decisions: List[lower.DecisionNote] = ir.empty_list()
-            if let Some(report) = view s.inputs.forwarding {
-                if let Some(found) = map.get(report.rows, id) {
-                    forwarding = ir.dup(found)
-                }
-                if let Some(found) = map.get(report.decisions, id) {
-                    lower_decisions = ir.dup(found)
-                }
-                if let Some(found) = map.get(report.bounds_decisions, id) {
-                    bounds_decisions = ir.dup(found)
-                }
-            }
-            let refused = evidence.refused_builds(b, forwarding)
             let target = if member.is_arm64(mem.header.target) {
                 "aarch64"
             } else {
@@ -745,24 +811,49 @@ fn source_remarks(
                 Some(have) => evidence.move_sites(compiled, mem, have),
                 None => ir.empty_list(),
             }
-            let pass_decisions = ir.dup(notes.decisions)
             let backend_decisions = evidence.backend_decisions(compiled, target, s.x86_v3)
             let body_placed = match placed {
                 Some((_, address)) => Some((address + at, sec.len)),
                 None => None,
             }
-            evidence.definition_rows(
-                mut rows,
-                src,
-                compiled,
-                target,
-                s.x86_v3,
-                list.len(mem.exec.insns),
-                list.len(mem.exec.calls),
-                traffic,
-                forwarding,
-                forwards,
-            )
+            let mut refused: Map[u32, lower.ForwardMiss] = map.new()
+            let mut defined_rows = false
+            if let Some(report) = view s.inputs.forwarding {
+                if let Some(found) = map.get(report.rows, id) {
+                    evidence.definition_rows(
+                        mut rows,
+                        src,
+                        compiled,
+                        target,
+                        s.x86_v3,
+                        list.len(mem.exec.insns),
+                        list.len(mem.exec.calls),
+                        traffic,
+                        found,
+                        forwards,
+                    )
+                    if !list.is_empty(found) {
+                        refused = evidence.refused_builds(b, found)
+                    }
+                    defined_rows = true
+                }
+            }
+            if !defined_rows {
+                evidence.definition_rows(
+                    mut rows,
+                    src,
+                    compiled,
+                    target,
+                    s.x86_v3,
+                    list.len(mem.exec.insns),
+                    list.len(mem.exec.calls),
+                    traffic,
+                    no_forwarding,
+                    forwards,
+                )
+            }
+            let mut body_ranges: Map[u32, List[(u64, u64)]] = map.new()
+            let mut body_ranges_ready = option.is_none(body_placed)
             expression_rows(
                 m,
                 c,
@@ -772,45 +863,59 @@ fn source_remarks(
                 results,
                 src,
                 id,
-                compiled,
+                take compiled,
                 notes,
                 refused,
                 mem.exec.source,
+                mut body_ranges,
+                mut body_ranges_ready,
                 body_placed,
                 target,
             )
+            if let Some(report) = view s.inputs.forwarding {
+                if let Some(found) = map.get(report.decisions, id) {
+                    decision_rows(
+                        m,
+                        c,
+                        mut r,
+                        src,
+                        id,
+                        found,
+                        mem.exec.source,
+                        mut body_ranges,
+                        mut body_ranges_ready,
+                        body_placed,
+                        target,
+                        true,
+                    )
+                }
+                if let Some(found) = map.get(report.bounds_decisions, id) {
+                    decision_rows(
+                        m,
+                        c,
+                        mut r,
+                        src,
+                        id,
+                        found,
+                        mem.exec.source,
+                        mut body_ranges,
+                        mut body_ranges_ready,
+                        body_placed,
+                        target,
+                        false,
+                    )
+                }
+            }
             decision_rows(
                 m,
                 c,
                 mut r,
                 src,
                 id,
-                lower_decisions,
+                notes.decisions,
                 mem.exec.source,
-                body_placed,
-                target,
-                true,
-            )
-            decision_rows(
-                m,
-                c,
-                mut r,
-                src,
-                id,
-                bounds_decisions,
-                mem.exec.source,
-                body_placed,
-                target,
-                false,
-            )
-            decision_rows(
-                m,
-                c,
-                mut r,
-                src,
-                id,
-                pass_decisions,
-                mem.exec.source,
+                mut body_ranges,
+                mut body_ranges_ready,
                 body_placed,
                 target,
                 false,
@@ -823,6 +928,8 @@ fn source_remarks(
                 id,
                 backend_decisions,
                 mem.exec.source,
+                mut body_ranges,
+                mut body_ranges_ready,
                 body_placed,
                 target,
                 false,
@@ -837,6 +944,7 @@ fn source_remarks(
             }
         }
     }
+    list.reserve(mut rows, list.len(r.rows))
     for (head, count, tail) in r.rows {
         ir.push(mut rows, ir.cat3(head, ir.int_text(count), tail))
     }
