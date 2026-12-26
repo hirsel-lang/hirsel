@@ -472,7 +472,8 @@ fn native_bind_pattern(
             bind(mut w, local, home)
             return Ok(())
         }
-        let v = if snapshot_plain && types.plain(m, c.tys, c.field_ty, ty) {
+        let v = if snapshot_plain
+            && (types.plain(m, c.tys, c.field_ty, ty) || c.local_view[int.widen(local)]) {
             if let Some(layout) = declared(c, ids, ty) {
                 snapshot(mut w, layout, value)
             } else {
@@ -536,7 +537,9 @@ fn native_takes_pattern(
         }
     }
     if c.pat_kind[i] == patterns.P_BIND {
-        return types.owns(m, c.tys, c.field_ty, c.pat_ty[i], 0) && pattern_takes_owner(m, c, ids, p)
+        return !lent_payload(m, c, p)
+            && types.owns(m, c.tys, c.field_ty, c.pat_ty[i], 0)
+            && pattern_takes_owner(m, c, ids, p)
     }
     let parts = match source.syntax.pattern_of(m, p) {
         Ctor(fields: fs, ..) | TuplePattern(items: fs, ..) | Alt(items: fs) => fs,
@@ -885,7 +888,7 @@ fn native_match(
     if w.terminated {
         return Ok(native_read(check.NONE))
     }
-    let mutable = native_may_write(m, c, subject)
+    let mutable = native_may_write(m, c, subject) || native_borrowed_root(m, c, ids, subject)
     let mut owns = lend == None && types.owns(m, c.tys, c.field_ty, t, 0)
     let mut literals_only = t == types.STRING
     let mut joined = false
@@ -911,7 +914,15 @@ fn native_match(
         let p = arm.pattern
         let pattern_ty = c.pat_ty[int.widen(p.index)]
         let through = held && pattern_ty != subject_ty
-        let taking = !through && v.guard != check.NONE && native_takes_pattern(m, c, ids, p, fresh)
+        let mapper = check.spelled(m, check.token_of(m, x), "|")
+        let destructure = check.spelled(m, check.token_of(m, x), "let")
+        let taking = !through
+            && v.guard != check.NONE
+            && (
+                mapper
+                    || fresh && destructure && c.pat_kind[int.widen(p.index)] == patterns.P_RECORD
+                    || native_takes_pattern(m, c, ids, p, fresh)
+            )
         if taking && v.guard == NATIVE_TEMP && !fresh {
             return Error(Expression(x.index))
         }
@@ -938,7 +949,15 @@ fn native_match(
                     }
                     let sub = m.pat_fields[check.low(f)].pattern
                     native_test(m, c, ids, mut w, sub, v, next, x)?
-                    native_bind_pattern(m, c, ids, mut w, sub, v.id, false)?
+                    native_bind_pattern(
+                        m,
+                        c,
+                        ids,
+                        mut w,
+                        sub,
+                        v.id,
+                        c.pat_kind[int.widen(sub.index)] != patterns.P_BIND,
+                    )?
                 }
             }
         } else if let Some((at, row)) = payload {
@@ -960,7 +979,7 @@ fn native_match(
                     bind(mut w, key, value)
                     let _ = native_held(mut w, value, at, row)?
                 } else {
-                    native_take_parts(m, c, ids, mut w, part, value, arm.body, false)?
+                    native_take_parts(m, c, ids, mut w, part, value, arm.body, KeepRest)?
                 }
             }
         } else {
@@ -1008,7 +1027,13 @@ fn native_match(
                 p,
                 whole,
                 arm.body,
-                check.spelled(m, check.token_of(m, x), "let"),
+                if mapper {
+                    MapError
+                } else if destructure {
+                    DropRest
+                } else {
+                    KeepRest
+                },
             )?
         } else if fresh
             && !pattern_has_bindings(m, c, p)
@@ -1329,7 +1354,7 @@ fn native_each(
     let outer = w.iteration
     let held = list.len(w.owned_text)
     if consuming {
-        native_take_parts(m, c, ids, mut w, p, el, body, false)?
+        native_take_parts(m, c, ids, mut w, p, el, body, KeepRest)?
     } else {
         native_bind_pattern(m, c, ids, mut w, p, el, false)?
     }
@@ -1499,6 +1524,18 @@ fn native_changes(
     }
 }
 
+fn native_borrowed_root(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+) -> bool {
+    let root: u64 = int.widen(native_root(m, c, x))
+    root >= list.len(c.local_view)
+        || c.local_view[root]
+        || ir.map_contains(ids.lent_locals, ir.narrow(root))
+}
+
 fn native_may_write(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
     let root = native_root(m, c, x)
     root != check.NONE && c.local_binding[int.widen(root)] != check.Immutable
@@ -1613,6 +1650,10 @@ fn native_fallback(
     check.NONE
 }
 
+// A let releases unmentioned fields, but a named wildcard still belongs
+// to the subject. A mapper disposes of every omitted owner before its call.
+type NativeRest: plain = KeepRest | DropRest | MapError
+
 fn native_take_parts(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1621,7 +1662,7 @@ fn native_take_parts(
     p: source.syntax.PatId,
     value: u32,
     body: source.syntax.ExprId,
-    release_rest: bool,
+    release_rest: NativeRest,
 ) -> Result[(), Issue] {
     let i: u64 = int.widen(p.index)
     let ty = c.pat_ty[i]
@@ -1665,7 +1706,7 @@ fn native_take_parts(
             let part = m.pat_fields[k].pattern
             let next = block(mut w)
             native_test(m, c, ids, mut w, part, native_read(value), next, body)?
-            native_take_parts(m, c, ids, mut w, part, value, body, true)?
+            native_take_parts(m, c, ids, mut w, part, value, body, DropRest)?
             native_finish(mut w, mark)
             jump(mut w, done)
             start(mut w, next, 0)
@@ -1692,6 +1733,11 @@ fn native_take_parts(
                 },
             )
         }
+        return Ok(())
+    }
+    if let MapError = release_rest && kind == patterns.P_WILD {
+        let edge = failure(mut w)
+        emit_inst(mut w, source.closed_ops.Drop(at, layout.row, edge))
         return Ok(())
     }
     if kind == patterns.P_BIND || kind == patterns.P_WILD {
@@ -1832,7 +1878,7 @@ fn native_take_parts(
         if !named
             && types.owns(m, c.tys, c.field_ty, child, 0)
             && !view_part(m, c, ty, arm, ir.narrow(k)) {
-            if release_rest {
+            if let DropRest | MapError = release_rest {
                 let Some(layout) = declared(c, ids, child) else {
                     return Error(Layout(child))
                 }

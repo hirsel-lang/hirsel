@@ -86,6 +86,7 @@ fn native_heap_member(k: u8) -> bool {
         || k == check.LIST_SLICE
         || k == check.STRING_SLICE
         || k == check.STRING_RESERVE
+        || k == check.MAKE_ASCII_CASE
         || k == check.INTO_BYTES
         || k == check.OF_BYTES
         || k == check.VIEW_UTF8
@@ -327,6 +328,29 @@ fn native_return(
     )
 }
 
+fn native_name(mut w: Writer, value: u32, key: u32) {
+    if let Some(mut trace) = w.native_trace {
+        ir.map_insert(mut trace.names, value, key)
+    }
+}
+
+// Report the very stack used for cleanup. The checker supplies each
+// named slot's live/moved state at the corresponding source edge.
+fn native_scope(mut w: Writer, x: source.syntax.ExprId, phase: String, mark: u64) {
+    if let Some(mut trace) = w.native_trace {
+        let mut actions: List[(u64, String)] = []
+        let mut k = list.len(w.owned_text)
+        while k > mark {
+            k -= 1
+            if let Some(key) = ir.map_get(trace.names, w.owned_text[k]) {
+                ir.push(mut actions, (int.widen(key), "drop"))
+            }
+        }
+        let event = lower.CleanupEvent(expr: x, exit: clone(phase), actions: take actions)
+        ir.push(mut trace.events, take event)
+    }
+}
+
 fn native_owned_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -334,10 +358,12 @@ fn native_owned_body(
     index: u64,
     view_ptr: bool,
     can_finalize: bool,
+    take trace: Option[NativeTrace],
 ) -> Result[Writer, Issue] {
     let sig = view c.signatures[index]
     let base = c.local_base[index]
     let mut w = writer(base, next_row(ids))
+    w.native_trace = take trace
     if can_finalize {
         for (t, layout) in ids.fixed {
             if int.widen(t) >= types.FIRST_COMPOSITE && lower.drop_can_fail(m, c, t) {
@@ -490,6 +516,7 @@ fn native_block(
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
+    block_expr: source.syntax.ExprId,
     stmts: source.syntax.Range,
     tail: Option[source.syntax.ExprId],
     expected: u32,
@@ -542,6 +569,7 @@ fn native_block(
                             v.id
                         }
                         bind(mut w, key, home)
+                        native_name(mut w, v.id, key)
                         if v.guard != NATIVE_TEMP {
                             bind_row(mut w.move_flags, key, v.guard)
                         } else if ir.map_contains(ids.moved_locals, key) {
@@ -569,11 +597,22 @@ fn native_block(
                                 int.widen(key) < list.len(c.local_view)
                                     && c.local_view[int.widen(key)]
                             )
+                            && !ir.map_contains(ids.lent_locals, key)
                             && passing_place(m, c, ids, x)
-                            && native_may_write(m, c, x)
                             && (
-                                layout.size <= 16
-                                    || native_binding_changes(m, c, x, k, check.high(stmts), tail)
+                                native_borrowed_root(m, c, ids, x)
+                                    || native_may_write(m, c, x)
+                                        && (
+                                            layout.size <= 16
+                                                || native_binding_changes(
+                                                    m,
+                                                    c,
+                                                    x,
+                                                    k,
+                                                    check.high(stmts),
+                                                    tail,
+                                                )
+                                        )
                             ) {
                             let site = w.site
                             w.site = source.syntax.expr_span(m, x).start
@@ -584,7 +623,9 @@ fn native_block(
                             v.id
                         }
                         bind(mut w, key, home)
-                        if types.owns(m, c.tys, c.field_ty, t, 0) {
+                        if types.owns(m, c.tys, c.field_ty, t, 0)
+                            || types.lent_slot(c.tys, t)
+                            || types.lends_slot(c.tys, t) {
                             continue
                         }
                     } else if mutable && !empty_type(t) {
@@ -758,6 +799,9 @@ fn native_block(
     } else {
         native_read(check.NONE)
     }
+    if !w.terminated && option.is_some(view w.native_trace) {
+        native_scope(mut w, block_expr, "scope", mark)
+    }
     if result.guard != check.NONE && !w.terminated {
         let end = list.len(w.owned_text)
         if end > mark && w.owned_text[end - 1] == result.id {
@@ -789,7 +833,13 @@ fn native_block(
         return native_held(mut w, ptr, at, row)
     }
     if !w.terminated && list.len(w.owned_text) > mark {
-        if let Some(y) = tail && types.owns(m, c.tys, c.field_ty, c.types[int.widen(y.index)], 0) {
+        if let Some(
+            y,
+        ) = tail && (
+            types.owns(m, c.tys, c.field_ty, c.types[int.widen(y.index)], 0)
+                || types.lent_slot(c.tys, c.types[int.widen(y.index)])
+                || types.lends_slot(c.tys, c.types[int.widen(y.index)])
+        ) {
             // A block tail can lend a local view backed by a temporary.
             // Keep the backing owner through the enclosing expression.
             return Ok(result)
@@ -1322,7 +1372,8 @@ fn native_invoke(
         }
         if a.mode == source.syntax.MUT {
             let base = native_place(m, c, ids, mut w, a.value)?
-            let at = if direct && ty != c.signatures[int.widen(target)].params[k] {
+            let at = if direct && ty != c.signatures[int.widen(target)].params[k]
+                || !direct && types.unboxed(c.tys, ty) != ty && kind != check.REPLACE {
                 native_payload(c, ids, mut w, base, ty)?
             } else {
                 base
@@ -1649,6 +1700,7 @@ fn native_invoke(
     ) {
         return Error(Expression(x.index))
     }
+    // string.new starts from a static header, but mutation can give it a heap allocation.
     let lent = kind == check.LIST_SLICE
         || kind == check.TEXT_AS_STRING
         || kind == check.LOCAL_TEXT
@@ -1659,7 +1711,6 @@ fn native_invoke(
         || kind == check.CODE_IDENTITY
         || kind == check.CODE_REVISION
         || kind == check.CODE_TYPE_TEXT
-        || kind == check.STATIC_TEXT
         || kind == check.LIBRARY_CALL
             && !lower.tail_constructor(m, x)
             && !lower.typed_provision(m, x)
@@ -1827,6 +1878,41 @@ fn native_use(
     }
     let site = w.site
     w.site = source.syntax.expr_span(m, x).start
+    if let Some(q) = view w.native_trace && !w.terminated {
+        if q.point == Some(x) {
+            native_scope(mut w, x, "pending", 0)
+        }
+        match source.syntax.expr(m, x) {
+            Call(..) => native_scope(mut w, x, "unwind", 0),
+            Return(..) => native_scope(mut w, x, "return", 0),
+            Break(label: label, ..) | Continue(label: label, ..) => {
+                let mut frame = w.iteration
+                let mut i = list.len(w.loops)
+                while i > 0 {
+                    i -= 1
+                    let target = w.loops[i]
+                    if option.is_some(target.frame)
+                        && (
+                            label == source.syntax.NO_TOKEN
+                                || target.label != source.syntax.NO_TOKEN
+                                    && check.same_name(m, label, target.label)
+                        ) {
+                        frame = target.frame
+                        break
+                    }
+                }
+                if let Some(exit) = frame {
+                    let phase = if let Continue(..) = source.syntax.expr(m, x) {
+                        "continue"
+                    } else {
+                        "break"
+                    }
+                    native_scope(mut w, x, phase, exit.mark)
+                }
+            },
+            _ => {}
+        }
+    }
     let out = native_eval_at(m, c, ids, mut w, x, borrow, lend)
     w.site = site
     out
@@ -2138,7 +2224,7 @@ fn native_eval_at(
                     LoopTarget(label: label, body: x.index, frame: Some(frame), yield_at: depth),
                 )
                 ir.push(mut w.yields, Yield(site: x.index, first: w.base, join: j))
-                let value = native_block(m, c, ids, mut w, stmts, tail, t, None)?
+                let value = native_block(m, c, ids, mut w, x, stmts, tail, t, None)?
                 if !w.terminated {
                     native_yield(m, c, ids, mut w, depth, frame, value)?
                 }
@@ -2152,7 +2238,7 @@ fn native_eval_at(
             if let Some(y) = tail && w.returned_local == x.index {
                 w.returned_local = y.index
             }
-            native_block(m, c, ids, mut w, stmts, tail, t, lend)
+            native_block(m, c, ids, mut w, x, stmts, tail, t, lend)
         },
         Tuple(..) => native_construct(m, c, ids, mut w, x),
         Match(subject: v, arms: arms, ..) => native_match(m, c, ids, mut w, x, v, arms, lend),
@@ -2599,6 +2685,7 @@ fn native_eval_at(
             let stop = block(mut w)
             case_test(mut w, from, src.row, bad, stop, pass)?
             start(mut w, stop, 0)
+            native_scope(mut w, x, "propagate", 0)
             let payload = if empty_type(err) {
                 check.NONE
             } else {
