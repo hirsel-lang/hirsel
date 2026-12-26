@@ -892,6 +892,53 @@ pub fn bind_dir_views(mut c: Checked) {
     served_add(mut c.served, ServedDir)
 }
 
+fn has_system_provider(c: Checked) -> bool {
+    for row in c.foreign {
+        if option.is_some(system_table(row)) {
+            return true
+        }
+    }
+    false
+}
+
+fn discard_branch(m: source.syntax.Module, mut dead: List[bool], body: source.syntax.ExprId) {
+    for e in body_expressions(m, body) {
+        dead[int.widen(e)] = true
+    }
+}
+
+// Use the same decisions as lowering. A saved span can enumerate children before
+// their parent, so mark all discarded subtrees before collecting any calls.
+fn target_branches(m: source.syntax.Module, c: Checked, nodes: BodyNodes, mut dead: List[bool]) {
+    for e in nodes.exprs {
+        if dead[int.widen(e)] {
+            continue
+        }
+        match source.syntax.expr(m, source.syntax.ExprId(index: e)) {
+            If(condition: pred, yes: yes, no: no, ..) => {
+                if let Some(taken) = compute_scalar.condition(m, c, pred) {
+                    discard_branch(m, mut dead, pred)
+                    if !taken {
+                        discard_branch(m, mut dead, yes)
+                    } else if let Some(other) = no {
+                        discard_branch(m, mut dead, other)
+                    }
+                }
+            },
+            Match(subject: subject, arms: arms, ..) => {
+                if let Some(kept) = compute_scalar.kept_arm(m, c, subject, arms) {
+                    for i in low(arms) .. high(arms) {
+                        if m.arms[i].body != kept {
+                            discard_branch(m, mut dead, m.arms[i].body)
+                        }
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
 // The checker sees every closure in every imported module. Only a function
 // value that reached code constructs can take an indirect call. Walk
 // checked IDs after authority and move checking, preserving dispatch order and
@@ -900,6 +947,7 @@ pub fn bind_dir_views(mut c: Checked) {
 fn selected_calls(
     m: source.syntax.Module,
     c: Checked,
+    linking: bool,
     spans: Spans,
     entry: u32,
     mut startup: StartupCalls,
@@ -919,17 +967,25 @@ fn selected_calls(
     // Finalizers sit below the entry and so are walked last: an unused resource's
     // finalizer is checked but never lowered, and reaches nothing for the entry.
     let mut pending: List[source.syntax.ExprId] = ir.empty_list()
-    for i in 0u64 .. list.len(c.finalizer_self) {
-        if let Some(
-            dropper,
-        ) = m.records[i]
-            .finalizer && c.finalizer_self[i] != NONE
-            && !list.contains(found.instances, ir.narrow(i)) {
-            ir.push(mut pending, dropper.body)
+    let mut dead: List[bool] = []
+    let mut constructed: List[bool] = []
+    if linking {
+        ir.fill(mut dead, list.len(c.kind), false)
+        ir.fill(mut constructed, list.len(c.finalizer_self), false)
+        ir.fill(mut found.constants, list.len(m.constants), false)
+    } else {
+        for i in 0u64 .. list.len(c.finalizer_self) {
+            if let Some(
+                dropper,
+            ) = m.records[i]
+                .finalizer && c.finalizer_self[i] != NONE
+                && !list.contains(found.instances, ir.narrow(i)) {
+                ir.push(mut pending, dropper.body)
+            }
         }
     }
     // A program links the kernels of its modules without a call to them.
-    let kernels = if found.on {
+    let kernels = if c.test_entry {
         protected_functions(m)
     } else {
         ir.empty_list()
@@ -944,7 +1000,7 @@ fn selected_calls(
         ir.push(mut pending, m.functions[int.widen(row)].body)
     }
     // The walk of a test program comes to an initializer by the name of its constant.
-    if !found.on {
+    if !found.on && !linking {
         for k in m.constants {
             if k.value.index != source.syntax.NO_BODY {
                 ir.push(mut pending, k.value)
@@ -955,7 +1011,7 @@ fn selected_calls(
     let mut enabled: List[bool] = ir.empty_list()
     ir.fill(mut seen, list.len(m.functions), false)
     ir.fill(mut enabled, list.len(m.functions) + list.len(c.lifted), false)
-    if found.on {
+    if c.test_entry {
         for k in kernels {
             seen[int.widen(k)] = true
         }
@@ -974,10 +1030,15 @@ fn selected_calls(
             continue
         }
         read_nodes(m, spans, mut nodes, body)
-        if found.on {
+        if linking {
+            target_branches(m, c, nodes, mut dead)
+        } else if found.on {
             note_body(m, c, mut found, body, nodes)
         }
         for (expr, _, _) in nodes.formats {
+            if linking && dead[int.widen(expr)] {
+                continue
+            }
             if let Some(plan) = map.get(c.formats, expr) {
                 for helper in format_helpers(plan) {
                     enqueue_callback_body(m, mut pending, mut seen, int.widen(helper))
@@ -986,6 +1047,25 @@ fn selected_calls(
         }
         for expr in nodes.exprs {
             let at: u64 = int.widen(expr)
+            if linking {
+                if dead[at] {
+                    continue
+                }
+                let index: u64 = int.widen(c.target[at])
+                if c.kind[at] == RECORD
+                    && index < list.len(constructed)
+                    && !constructed[index]
+                    && c.finalizer_self[index] != NONE {
+                    constructed[index] = true
+                    if let Some(dropper) = m.records[index].finalizer {
+                        ir.push(mut pending, dropper.body)
+                    }
+                }
+                if c.kind[at] == CONSTANT && !found.constants[index] {
+                    found.constants[index] = true
+                    ir.push(mut found.initializers, c.target[at])
+                }
+            }
             if c.kind[at] == HANDLE_TAKE && unit_spawn(m, expr) {
                 pool = true
             }
@@ -1013,7 +1093,7 @@ fn selected_calls(
                 served_add(mut served, ServedTerminal)
             }
             if c.kind[at] == LIBRARY_CALL || c.kind[at] == HANDLE_TAKE {
-                if found.on {
+                if c.test_entry {
                     for f in library_callees(m, expr) {
                         enqueue_callback_body(m, mut pending, mut seen, int.widen(f))
                     }
