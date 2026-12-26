@@ -77,14 +77,20 @@ jobs:
         run: |
           if [[ "$EVENT" == pull_request ]]; then
             echo "base=$PR_BASE" >> "$GITHUB_OUTPUT"
-            if git diff --quiet "$PR_BASE" "$HEAD_SHA" -- core; then echo 'changed_core=false' >> "$GITHUB_OUTPUT"; else echo 'changed_core=true' >> "$GITHUB_OUTPUT"; fi
+            if [[ -n "$PR_BASE" ]] && git diff --quiet "$PR_BASE" "$HEAD_SHA" -- core compiler runtime; then
+              echo 'changed_core=false' >> "$GITHUB_OUTPUT"
+            else
+              echo 'changed_core=true' >> "$GITHUB_OUTPUT"
+            fi
             exit 0
           fi
           source "$RUNNER_TEMP/tiers.bash"
           tested=$(tiers tested "$GITHUB_REPOSITORY" "$HEAD_SHA")
-          echo "tested=$tested" >> "$GITHUB_OUTPUT"
-          echo "base=$tested" >> "$GITHUB_OUTPUT"
-          if git diff --quiet "$tested" "$HEAD_SHA" -- core; then echo 'changed_core=false' >> "$GITHUB_OUTPUT"; else echo 'changed_core=true' >> "$GITHUB_OUTPUT"; fi
+          {
+            echo "tested=$tested"
+            echo "base=$tested"
+            echo 'changed_core=true'
+          } >> "$GITHUB_OUTPUT"
   release-records:
     name: Release canary, cut and compute archive checks
     needs:
@@ -252,7 +258,7 @@ jobs:
           export HIRSEL_MAX_JOBS=2
           mkdir -p target
           work=$(mktemp -d target/core-laws.XXXXXXXX)
-          if [[ -n $BASE ]]; then
+          if [[ -n $BASE ]] && git diff --quiet "$BASE" HEAD -- compiler runtime; then
             git diff --no-renames --name-only -z "$BASE" HEAD -- core > "$work/changed"
           else
             git ls-files -z -- core > "$work/changed"
@@ -275,29 +281,61 @@ jobs:
     if: ${{ !cancelled() && !inputs.release_cut }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: ${{ needs.plan.outputs.base }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Use this run's Linux compiler
+        timeout-minutes: 10
         uses: ./.github/actions/linux-compiler
         with:
           artifact: ${{ needs.compiler.outputs.artifact }}
           sha256: ${{ needs.compiler.outputs.sha256 }}
       - name: Run changed ownership mutants
-        timeout-minutes: 20
+        timeout-minutes: 15
         run: |
           set -euo pipefail
-          changed=$(git diff --name-only "${{ needs.plan.outputs.base }}" HEAD -- compiler | paste -sd' ' -)
-          if [[ -z $changed ]]; then echo 'No ownership surface changed'; exit 0; fi
-          echo "diff-scoped ownership mutants: $changed"
+          if [[ -n "$BASE" ]]; then
+            mapfile -t changed < <(git diff --name-only "$BASE" HEAD -- compiler/hirsel-code-admission)
+          else
+            changed=(
+              compiler/hirsel-code-admission/partial_loans.hirsel
+              compiler/hirsel-code-admission/core_facts.hirsel
+            )
+          fi
+          if (( ${#changed[@]} == 0 )); then
+            echo 'No ownership admission files changed; skipping ownership mutants.'
+            exit 0
+          fi
+          changed_args=()
+          for path in "${changed[@]}"; do
+            changed_args+=(--changed "$path")
+          done
           mkdir -p target
           image=$(realpath "$HIRSEL_BIN")
-          "$image" run tools/ci/exec_policy --offline --grant Stdout --grant Stderr -- mutants "image=$image" "home=$HOME" "cache=$RUNNER_TEMP/hirsel-cache" "repo=$PWD" > target/mutants-exec.hdata
-          args=(--target ownership --enforce --remote --timeout 300)
-          while IFS= read -r path; do args+=(--changed "$path"); done <<< "$changed"
-          HIRSEL_CACHE_DIR="$RUNNER_TEMP/hirsel-cache" "$image" run tools/ci/cli --grant Stdout --grant Stderr --grant Tasks --grant "Exec=target/mutants-exec.hdata hirsel" --dir . -- mutants "${args[@]}"
+          "$image" run tools/ci/exec_policy --offline --grant Stdout --grant Stderr -- mutants \
+            "image=$image" "home=$HOME" "cache=$RUNNER_TEMP/hirsel-cache" "repo=$PWD" > target/mutants-exec.hdata
+          list_err=$(mktemp)
+          trap 'rm -f "$list_err"' EXIT
+          if ! listed=$(HIRSEL_CACHE_DIR="$RUNNER_TEMP/hirsel-cache" "$image" run tools/ci/cli --grant Stdout --grant Stderr --grant Tasks \
+            --grant "Exec=target/mutants-exec.hdata hirsel" --dir . -- mutants --target ownership "${changed_args[@]}" --list 2>"$list_err"); then
+            if grep -q 'no ownership rules selected by' "$list_err"; then
+              echo "No ownership mutation rules match changed files: ${changed[*]}"
+              exit 0
+            fi
+            cat "$list_err" >&2
+            exit 1
+          fi
+          echo 'Running diff-scoped ownership mutants:'
+          printf '%s\n' "$listed"
+          HIRSEL_CACHE_DIR="$RUNNER_TEMP/hirsel-cache" "$image" run tools/ci/cli --grant Stdout --grant Stderr --grant Tasks \
+            --grant "Exec=target/mutants-exec.hdata hirsel" --dir . -- mutants --target ownership "${changed_args[@]}" --enforce --timeout 300
   native:
     name: Native compiler gates
     needs:
@@ -1224,14 +1262,16 @@ jobs:
         timeout-minutes: 5
         run: |
           if [[ -z "$BASE" ]] || git diff --name-only "$BASE" HEAD -- \
-              tools/ci/sim .github/workflows/sim.yml | grep -q .; then
+              core/tools/vopr tools/ci/sim .github/workflows/sim.yml | grep -q .; then
             echo run=true >> "$GITHUB_OUTPUT"
           fi
       - name: Run the simulation package tests
         id: sim-run
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' && steps.sim.outputs.run == 'true' }}
         timeout-minutes: 10
-        run: "\"$HIRSEL_BIN\" test tools/ci/sim --all --test-timeout 300"
+        run: |
+          "$HIRSEL_BIN" test core/tools/vopr --all --test-timeout 300
+          "$HIRSEL_BIN" test tools/ci/sim --all --test-timeout 300
       - name: Check the scalar compute SDK release ceiling
         id: sdk-ceiling
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
@@ -1694,7 +1734,7 @@ jobs:
         if: ${{ always() }}
         timeout-minutes: 5
         env:
-          OUTCOMES: "{\"front-corpus\": \"${{ steps.front-corpus.outcome }}\", \"store-models\": \"${{ steps.store-models.outcome }}\", \"runtime-parity\": \"${{ steps.runtime-parity.outcome }}\", \"core-embed\": \"${{ steps.core-embed.outcome }}\", \"direct-laws\": \"${{ steps.direct-laws.outcome }}\", \"direct-probes\": \"${{ steps.direct-probes.outcome }}\", \"rsa-signer\": \"${{ steps.rsa-signer.outcome }}\", \"library-vectors\": \"${{ steps.library-vectors.outcome }}\", \"hirsel-ci-runner\": \"${{ steps.hirsel-ci-runner.outcome }}\", \"native-cli\": \"${{ steps.native-cli.outcome }}\", \"runner-front\": \"${{ steps.runner-front-run.outcome }}\", \"runner-h3-udp\": \"${{ steps.runner-h3-udp.outcome }}\", \"http1\": \"${{ steps.http1.outcome }}\", \"h2spec\": \"${{ steps.h2spec-run.outcome }}\", \"h3spec\": \"${{ steps.h3spec-run.outcome }}\", \"fleet-sim\": \"${{ steps.fleet-sim.outcome }}\", \"crash-sim\": \"${{ steps.crash-sim.outcome }}\", \"sdk-ceiling\": \"${{ steps.sdk-ceiling.outcome }}\", \"call-mcp-live\": \"${{ steps.call-mcp-live.outcome }}\", \"columns\": \"${{ steps.columns.outcome }}\", \"compute-laws\": \"${{ steps.compute-laws.outcome }}\", \"remote-laws\": \"${{ steps.remote-laws.outcome }}\", \"net-client\": \"${{ steps.net-client.outcome }}\", \"cli-laws\": \"${{ steps.cli-laws.outcome }}\", \"command-smoke\": \"${{ steps.command-smoke.outcome }}\", \"dev-laws\": \"${{ steps.dev-laws.outcome }}\", \"agent-docs\": \"${{ steps.agent-docs.outcome }}\", \"vscode\": \"${{ steps.vscode-run.outcome }}\", \"wire-loopback\": \"${{ steps.wire-loopback.outcome }}\", \"vopr\": \"${{ steps.vopr-run.outcome }}\", \"autobahn\": \"${{ steps.autobahn-run.outcome }}\", \"deploy-front\": \"${{ steps.deploy-front-run.outcome }}\", \"edge-prep\": \"${{ steps.edge-prep-run.outcome }}\", \"client-corpus\": \"${{ steps.client-corpus.outcome }}\", \"installed-kit\": \"${{ steps.installed-run.outcome }}\", \"checkbox-wire\": \"${{ steps.checkbox-wire-run.outcome }}\", \"package-laws\": \"${{ steps.package-laws.outcome }}\", \"exec-laws\": \"${{ steps.exec-laws.outcome }}\"}"
+          OUTCOMES: "{\"front-corpus\": \"${{ steps.front-corpus.outcome }}\", \"store-models\": \"${{ steps.store-models.outcome }}\", \"runtime-parity\": \"${{ steps.runtime-parity.outcome }}\", \"core-embed\": \"${{ steps.core-embed.outcome }}\", \"direct-laws\": \"${{ steps.direct-laws.outcome }}\", \"direct-probes\": \"${{ steps.direct-probes.outcome }}\", \"rsa-signer\": \"${{ steps.rsa-signer.outcome }}\", \"library-vectors\": \"${{ steps.library-vectors.outcome }}\", \"hirsel-ci-runner\": \"${{ steps.hirsel-ci-runner.outcome }}\", \"native-cli\": \"${{ steps.native-cli.outcome }}\", \"runner-front\": \"${{ steps.runner-front-run.outcome }}\", \"runner-h3-udp\": \"${{ steps.runner-h3-udp.outcome }}\", \"http1\": \"${{ steps.http1.outcome }}\", \"h2spec\": \"${{ steps.h2spec-run.outcome }}\", \"h3spec\": \"${{ steps.h3spec-run.outcome }}\", \"fleet-sim\": \"${{ steps.fleet-sim.outcome }}\", \"crash-sim\": \"${{ steps.crash-sim.outcome }}\", \"sdk-ceiling\": \"${{ steps.sdk-ceiling.outcome }}\", \"call-mcp-live\": \"${{ steps.call-mcp-live.outcome }}\", \"columns\": \"${{ steps.columns.outcome }}\", \"compute-laws\": \"${{ steps.compute-laws.outcome }}\", \"remote-laws\": \"${{ steps.remote-laws.outcome }}\", \"net-client\": \"${{ steps.net-client.outcome }}\", \"cli-laws\": \"${{ steps.cli-laws.outcome }}\", \"command-smoke\": \"${{ steps.command-smoke.outcome }}\", \"dev-laws\": \"${{ steps.dev-laws.outcome }}\", \"agent-docs\": \"${{ steps.agent-docs.outcome }}\", \"vscode\": \"${{ steps.vscode-run.outcome }}\", \"wire-loopback\": \"${{ steps.wire-loopback.outcome }}\", \"sim\": \"${{ steps.sim-run.outcome }}\", \"autobahn\": \"${{ steps.autobahn-run.outcome }}\", \"deploy-front\": \"${{ steps.deploy-front-run.outcome }}\", \"edge-prep\": \"${{ steps.edge-prep-run.outcome }}\", \"client-corpus\": \"${{ steps.client-corpus.outcome }}\", \"installed-kit\": \"${{ steps.installed-run.outcome }}\", \"checkbox-wire\": \"${{ steps.checkbox-wire-run.outcome }}\", \"package-laws\": \"${{ steps.package-laws.outcome }}\", \"exec-laws\": \"${{ steps.exec-laws.outcome }}\"}"
         run: echo "gates=$(jq -c . <<< "$OUTCOMES")" >> "$GITHUB_OUTPUT"
   lint:
     name: Source lints
@@ -2085,6 +2125,7 @@ jobs:
       - release-records
       - native
       - core-laws
+      - ownership-mutants
       - lint
       - qns-quinn
       - proofs
