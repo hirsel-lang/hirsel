@@ -17,8 +17,10 @@ type Flow {
     anchors: List[u64],
     unrelated: Bytes,
     guards: Bytes,
-    // Flags, then pointers, that may have been written since they were read.
+    // Bits 0/1 mean unbound, 2/3 bound, in the true/false flag halves.
+    bindings: Bytes,
     stale_reads: Bytes,
+    stale_pointers: Bytes,
     // Pairs of tracked places that may hold one value, bucketed by first end.
     links: List[List[u64]],
     link_count: u64,
@@ -70,34 +72,27 @@ fn guard_begun(s: u8) -> u8 {
         | (s & UNDECIDED)
 }
 
-fn guard_flag(s: u8, val: Option[bool]) -> u8 {
-    let z = (s & 3) != 0
-    let d = (s & 12) != 0
-    let (zs, ds) = match val {
-        Some(true) => (1u8, 4u8),
-        Some(false) => (2u8, 8u8),
-        None => (3u8, 12u8),
-    }
-    let kept = if (s & UNDECIDED) != 0 {
-        ds << 2
+fn write_halves(s: u8, halves: u8) -> u8 {
+    let low = if (s & 3) != 0 {
+        halves
     } else {
         0u8
     }
-    (
-        if z {
-            zs
+    let high = if (s & 12) != 0 {
+        halves << 2
+    } else {
+        0u8
+    }
+    low | high
+}
+
+fn guard_flag(s: u8, halves: u8) -> u8 {
+    write_halves(s, halves)
+        | if (s & UNDECIDED) != 0 {
+            halves << 4
         } else {
             0u8
         }
-    )
-        | (
-            if d {
-                ds
-            } else {
-                0u8
-            }
-        )
-        | kept
 }
 
 // Whether the result is lent from a place, by an anchor of source `also` too.
@@ -175,7 +170,9 @@ fn no_flow() -> Flow {
         consumed: list.new(),
         anchors: list.new(),
         guards: list.new(),
+        bindings: list.new(),
         stale_reads: list.new(),
+        stale_pointers: list.new(),
         links: list.new(),
         link_count: 0,
         link_bits: list.new(),
@@ -198,7 +195,9 @@ fn copy_flow(state: Flow) -> Flow {
         consumed: clone(state.consumed),
         anchors: clone(state.anchors),
         guards: clone(state.guards),
+        bindings: clone(state.bindings),
         stale_reads: clone(state.stale_reads),
+        stale_pointers: clone(state.stale_pointers),
         links: clone(state.links),
         link_count: state.link_count,
         link_bits: clone(state.link_bits),
@@ -220,6 +219,7 @@ fn last_arm(mut now: Flow, places: bool, guarded: bool, params: bool) -> Flow {
     let next = replace(mut now, no_flow())
     if places || guarded {
         now.guards = clone(next.guards)
+        now.bindings = clone(next.bindings)
     }
     if places {
         now.derived = clone(next.derived)
@@ -281,7 +281,13 @@ fn join_flow(
         if union_bits(mut acc.guards, state.guards) {
             changed = true
         }
+        if union_bits(mut acc.bindings, state.bindings) {
+            changed = true
+        }
         if union_bits(mut acc.stale_reads, state.stale_reads) {
+            changed = true
+        }
+        if union_bits(mut acc.stale_pointers, state.stale_pointers) {
             changed = true
         }
         if union_bits(mut acc.unrelated, state.unrelated) {
@@ -1506,12 +1512,10 @@ fn step_flow(
 
 // A drop guard holds every flag value its place may still see. An arm
 // that leaves a guard on the flag it reads with none is never taken.
-fn flag_refutes(dg: DropGuards, now: Flow, f: u64, mask: u8) -> bool {
-    for pairs in dg.pairs {
-        for p in pairs {
-            if dg.flags[p] == f && (now.guards[p] & mask) == 0 {
-                return true
-            }
+fn flag_refutes(dg: DropGuards, now: Flow, f: u32, mask: u8) -> bool {
+    for p in 0u64 .. list.len(dg.guard_slots) {
+        if dg.guard_slots[p] == OnFlag(f) && (now.guards[p] & mask) == 0 {
+            return true
         }
     }
     false
@@ -1591,11 +1595,11 @@ fn terminate_flow(
             for i in 0u64 .. list.len(params) {
                 available(b, now, e[i + 1], f, bi)?
             }
-            let mut flag: Option[u64] = None
+            let mut flag: Option[u32] = None
             if term.opcode == 1 {
                 if let Some(ri) = dg.read_idx[int.widen(term.row.refs[0].id)] {
-                    if now.stale_reads[ri] == 0 && dg.read_flag[ri] < n - 1 {
-                        flag = Some(dg.read_flag[ri])
+                    if let FlagRead(slot) = dg.reads[ri] && now.stale_reads[ri] == 0 {
+                        flag = Some(slot)
                     }
                 }
             }
@@ -1755,9 +1759,10 @@ fn ordered_flow(
     let n = list.len(b.slots) + 1
     // Only a body with such a call keeps undecided places.
     let mut asks = 0u64
-    for flag in dg.read_flag {
-        if flag >= n {
+    for read in dg.reads {
+        if let CallAnswerRead(..) = read {
             asks = list.len(dg.names.tracked)
+            break
         }
     }
     for plan in dg.shared.plans {
@@ -1768,7 +1773,10 @@ fn ordered_flow(
     }
     let access = initial_access(raw, m, b, p, sig, mut d)?
     let handle_bytes = int.saturating_mul(p.loan_count, 4)
-    let guard_bytes = list.len(dg.flags) + list.len(dg.read_flag) + dg.loaded.count
+    let guard_bytes = list.len(dg.guard_slots)
+        + list.len(dg.binding_slots)
+        + list.len(dg.reads)
+        + dg.loaded.count
     // Definedness per value and address, status per slot and the anchor words.
     // Loan rows are charged per cell once, when the row table stores them.
     let anchor_words = slot_words(n, n)
@@ -1785,7 +1793,7 @@ fn ordered_flow(
     } else {
         0u64
     }
-    let fixed = 336
+    let fixed = 384
         + asks * 4
         + origins
         + list.len(dg.borrows)
@@ -1816,8 +1824,10 @@ fn ordered_flow(
         derived: filled(list.len(dg.names.tracked), 0),
         active: filled(list.len(dg.borrows), 0),
         anchors: list.new(),
-        guards: filled(list.len(dg.flags), 3),
-        stale_reads: filled(list.len(dg.read_flag) + dg.loaded.count, 1),
+        guards: filled(list.len(dg.guard_slots), 3u8),
+        bindings: filled(list.len(dg.binding_slots), 3u8),
+        stale_reads: filled(list.len(dg.reads), 1),
+        stale_pointers: filled(dg.loaded.count, 1),
         links: list.new(),
         link_count: 0,
         link_bits: zeros(link_words),
