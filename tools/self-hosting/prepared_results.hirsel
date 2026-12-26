@@ -59,6 +59,7 @@ resource type ActiveTest {
     name: String,
     start_ns: u64,
     body_ns: u64,
+    exact: bool,
     out: HostFile,
     err: HostFile,
     // The harness of its Places, stopped when this is dropped.
@@ -475,6 +476,10 @@ fn spawn_test(
         name: clone(name),
         start_ns: start_ns,
         body_ns: body_ns,
+        exact: match view p.invocation {
+            Tests(_, _, opts) => option.is_some(opts.inputs.outputs),
+            _ => false,
+        },
         out: take out,
         err: take err,
         hosts: take hosts,
@@ -499,6 +504,7 @@ fn finish_active(
         name: take name,
         start_ns,
         body_ns,
+        exact,
         out: take out,
         err: take err,
         hosts: take hosts,
@@ -530,8 +536,8 @@ fn finish_active(
         suite: false,
         name: take name,
         status: status,
-        stdout: test_controls.bounded_output(take out, record) ?=> |_| Other(5),
-        stderr: test_controls.bounded_output(take err, false) ?=> |_| Other(5),
+        stdout: test_controls.bounded_output(take out, record || exact) ?=> |_| Other(5),
+        stderr: test_controls.bounded_output(take err, exact) ?=> |_| Other(5),
         elapsed_ns: elapsed_ns,
         timed_out: timed_out,
         cause: take cause,
@@ -543,7 +549,16 @@ fn finish_active(
         sweep: None,
         coverage: None,
     )
-    if let Exited(103) = status {
+    if exact && list.len(row.stdout) + list.len(row.stderr) > test_controls.RECORD_LIMIT {
+        let limit = test_controls.RECORD_LIMIT
+        row.status = Exited(1u8)
+        row.cause = Some("output_limit")
+        row.detail = Some("--test-outputs exceeds \(limit) bytes of combined stdout and stderr")
+        row.stdout = []
+        row.stderr = []
+        return Ok(take row)
+    }
+    if let Exited(103) = status && !exact {
         let stderr = refused_source(replace(mut row.stderr, []))
         row.stderr = take stderr
     }
@@ -585,6 +600,42 @@ fn test_argv(
         list.push(mut argv, argument(line)?)
     }
     Ok(take argv)
+}
+
+fn loader_controls(p: Prepared, opts: driver.TestOptions) -> Result[List[String], ExecError] waits {
+    let mut controls: List[String] = []
+    let library = if string.ends_with(opts.native.triple, "-darwin") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    }
+    for (
+        name,
+        paths,
+    ) in [
+        (library, clone(opts.inputs.library_paths)),
+        ("VK_DRIVER_FILES", clone(opts.inputs.vulkan_icds)),
+    ] {
+        if list.is_empty(paths) {
+            continue
+        }
+        let mut line = "\(name)="
+        for i in 0u64 .. list.len(paths) {
+            if i != 0 {
+                string.push(mut line, ":")
+            }
+            if !string.starts_with(paths[i], "/") {
+                let base = workspace_path(p.workspace)?
+                if string.contains(base, ":") || string.contains(base, ";") {
+                    return Error(Denied)
+                }
+                string.push(mut line, "\(base)/")
+            }
+            string.push(mut line, paths[i])
+        }
+        list.push(mut controls, take line)
+    }
+    Ok(take controls)
 }
 
 fn seed_lines(seed: Option[u64]) -> List[String] {
@@ -810,7 +861,10 @@ fn observed(
     let mut clipped = false
     let seeded = seed != None || option.is_some(opts.controls.corpus)
     if record || seeded {
-        clipped = test_controls.output_clipped(row.stdout, record)
+        clipped = test_controls.output_clipped(
+            row.stdout,
+            record || option.is_some(opts.inputs.outputs),
+        )
         let reach = evaluator.test_report.observe(mut row, opts.inputs.laws)
         if (seeded || opts.inputs.laws) && evaluator.test_report.succeeded(row) {
             if clipped {
@@ -1030,6 +1084,7 @@ fn dispatch_suite(
         }
         return Ok(Some([take row]))
     }
+    let loader = loader_controls(p, opts)?
     let timeout_label: u64 = option.unwrap_or(timeout_secs, 0u64)
     let mut slots: List[Option[evaluator.test_report.TestResult]] = list.with_capacity(total)
     for _ in 0u64 .. total {
@@ -1084,6 +1139,9 @@ fn dispatch_suite(
                 private_dir(room.dir, "\(room.path)/.hirsel-test-control")
                     ?=> |_| start_fault_at(room.dir)
                 controls = test_controls.sim_launch(plan, seed, TEST_REPORT) ?=> |_| Denied
+            }
+            for line in loader {
+                list.push(mut controls, clone(line))
             }
             let argv = test_control_args(base, controls)?
             let (
@@ -1848,7 +1906,7 @@ fn suite_rounds(
                 && !sweeping
                 && !option.is_some(opts.controls.reactor)
                 && round_sim == option.is_some(opts.controls.sim) {
-                remember_passes(store, results, seed)?
+                remember_passes(store, results, seed, option.is_some(opts.inputs.outputs))?
             }
         }
         for i in 0u64 .. list.len(results) {

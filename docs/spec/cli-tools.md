@@ -932,6 +932,21 @@ and only for tests that take `Net`; a selection without one is refused.
 It cannot be combined with `--fail-each` or simulation, keeps the test
 timeout and bypasses the ordinary test pass cache.
 
+### Native test loader paths
+
+For a local native run, repeat `--library-path DIR` to set the test child's
+`LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on Darwin) and `--vulkan-icd FILE` to set
+`VK_DRIVER_FILES`. Each list is joined with colons in command-line order.
+Relative paths start at the invoking directory. Each argument must be a single
+nonempty path without NUL, `:`, `;` or a `..` component. The loader resolves
+the files when it runs. These settings apply only to the native test process.
+They do not change the compiler, helpers or the test's guest `Env` grant.
+
+Either option bypasses reading and writing recorded passes, because libraries and
+manifests can change in place. They require a local run and cannot be combined
+with `--remote`, `--list`, `--explain`, `--link-only`, simulation, corpus replay,
+recording, `--failed` or `--fail-each`.
+
 ### Test outputs
 
 - **`--test-outputs DIR`** writes the standard output and standard error of every
@@ -941,8 +956,13 @@ timeout and bypasses the ordinary test pass cache.
   replacing an existing file. Workspace members share `DIR`. Each definition
   path includes its package identity. A run the runner stopped, a not-run instance and a
   refusal case write nothing. A failed write fails the request after its report. This
-  is the machine channel for a test's exact output bytes; the JSON report carries
-  `stdout` only. It cannot be combined with `--link-only`.
+  is the machine channel for exact binary output, including NUL and non-UTF-8
+  bytes. Report text can abbreviate long streams. With `--test-outputs`, a run
+  exceeding 64 MiB of combined captured stdout and stderr (including any
+  observation records) fails with `output_limit` and writes neither file.
+  A deterministic test taking only `Stdout` or `Stderr` can replay its saved
+  bytes. An abbreviated report is never used to reconstruct a stream.
+  `--test-outputs` cannot be combined with `--link-only`.
 
 ### Law report file
 
