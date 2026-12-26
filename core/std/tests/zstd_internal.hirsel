@@ -1679,6 +1679,173 @@ fn literal_only_blocks_append_without_scratch() {
     }
 }
 
+// The explicit weights sum to 1024. The implicit weight 11 gives symbol 11
+// code 1, symbol 10 code 01, down to 1 and 0 with eleven-bit codes.
+fn x2_tree() -> Bytes {
+    b"\x8a\x11\x23\x45\x67\x89\xa0"
+}
+
+@test
+fn huffman_x2_prefix_boundaries() {
+    let mut t = empty_tables()
+    let mut c = Cursor(pos: 0)
+    result.unwrap(read_huffman(x2_tree(), mut c, mut t.huffman))
+    assert(t.huffman.log == 11)
+    let mut entries: X2Table = [0; 2048]
+    build_huffman_x2(view t.huffman, mut entries)
+    assert(entries[0] == 0x0000080b)
+    assert(entries[1] == 0x0001080b)
+    assert(entries[2] == 0x0002080a)
+    assert(entries[3] == 0x0b02100b)
+    assert(entries[2047] == 0x0b0b1002)
+    c.pos = 0
+    result.unwrap(read_huffman(b"\x80\x10", mut c, mut t.huffman))
+    assert(t.huffman.log == 1)
+    build_huffman_x2(view t.huffman, mut entries)
+    assert(entries[0] == 0x00001002 && entries[2047] == 0x01011002)
+    c.pos = 0
+    expect_zerr(read_huffman(b"\x80\xc0", mut c, mut t.huffman), Corrupt())
+}
+
+@test
+fn huffman_x2_agrees_with_two_x1_lookups() {
+    let mut t = empty_tables()
+    let mut entries: X2Table = [0; 2048]
+    for depth in 1u64 .. 12 {
+        let mut weights = empty_weights()
+        weight_push(mut weights, 1)
+        for w in 1u64 .. depth {
+            weight_push(mut weights, w)
+        }
+        result.unwrap(build_huffman(mut weights, mut t.huffman))
+        assert(t.huffman.log == depth)
+        build_huffman_x2(view t.huffman, mut entries)
+        for i in 0u64 .. 2048 {
+            let first = 2 * i
+            let bits: u64 = int.widen(t.huffman.x1[first])
+            let second = 2 * ((i << bits) & 2047)
+            let total = bits + int.widen(t.huffman.x1[second])
+            let entry: u64 = int.widen(entries[i])
+            assert((entry >> 16 & 255) == int.widen(t.huffman.x1[first + 1]))
+            if total <= 11 {
+                assert((entry & 65535) == 4096 + total)
+                assert((entry >> 24) == int.widen(t.huffman.x1[second + 1]))
+            } else {
+                assert((entry & 65535) == 2048 + bits && entry >> 24 == 0)
+            }
+        }
+    }
+}
+
+fn x2_literals(size: u64, repeat: bool, extra: bool, mut expected: Bytes) -> Bytes {
+    let quarter = (size + 3) / 4
+    let mut payload: Bytes = list.new()
+    if !repeat {
+        list.append(mut payload, x2_tree())
+    }
+    let jump = list.len(payload)
+    list.fill(mut payload, 6, 0)
+    for lane in 0u64 .. 4 {
+        let start = list.len(payload)
+        let lo = list.len(expected)
+        let count = smaller(quarter, size - lane * quarter)
+        for i in 0u64 .. count {
+            let pattern = b"\x00\x0b\x02\x0b\x0a\x01\x0b\x09\x0b\x0a\x0b"
+            list.push(mut expected, pattern[(i + lane) % (8 + lane)])
+        }
+        if extra && lane == 3 {
+            list.push(mut payload, 0)
+        }
+        let mut acc = 0u64
+        let mut bits = 0u64
+        let mut i = count
+        while i != 0 {
+            i -= 1
+            let sym: u64 = int.widen(expected[lo + i])
+            let width = smaller(11, 12 - sym)
+            let next = push_bits(mut payload, acc, bits, smaller(1, sym), width)
+            acc = next.0
+            bits = next.1
+        }
+        list.push(mut payload, int.truncate(acc | (1u64 << bits)))
+        if lane < 3 {
+            let len: u16 = int.narrow(list.len(payload) - start)
+            list.set_word_le(mut payload, jump + 2 * lane, len)
+        }
+    }
+    let kind = if repeat {
+        15u64
+    } else {
+        14u64
+    }
+    let header = kind | (size << 4) | (list.len(payload) << 22)
+    let mut block: Bytes = list.with_capacity(6 + list.len(payload))
+    put32(mut block, int.truncate(header))
+    list.push(mut block, int.truncate(header >> 32))
+    list.append(mut block, payload)
+    list.push(mut block, 0)
+    take block
+}
+
+@test
+fn huffman_x2_repeated_tree_and_tails() {
+    for tail in 0u64 .. 8 {
+        let mut expected: Bytes = list.new()
+        let mut wire: Bytes = list.new()
+        list.append(mut wire, b"\x28\xb5\x2f\xfd\x00\x38")
+        let first = x2_literals(16385, false, false, mut expected)
+        push_block(mut wire, 2, false, first)
+        let second = x2_literals(1024 + tail, true, false, mut expected)
+        push_block(mut wire, 2, true, second)
+        let n = list.len(expected)
+        let mut d = decoder(BLOCK_LIMIT, n, None())
+        let mut out: Bytes = list.with_capacity(n + 4)
+        list.append(mut out, b"keep")
+        result.unwrap(decode_frame(mut d, mut out, wire))
+        assert(list.slice(out, 0, 4) == b"keep" && list.slice(out, 4, n + 4) == expected)
+        assert(result.unwrap(stream_decode_chunks(wire, BLOCK_LIMIT, n, 137, 251)) == expected)
+    }
+}
+
+@test
+fn huffman_x2_cache_follows_the_tree() {
+    let mut t = empty_tables()
+    let mut x2: X2Table = [0; 2048]
+    // A small new tree starts cold. A large treeless block builds its table,
+    // a short repeat keeps it, and even a small replacement invalidates it.
+    for i in 0u64 .. 4 {
+        let n = if i == 1 {
+            16384u64
+        } else {
+            1025u64
+        }
+        let repeat = i == 1 || i == 2
+        let mut expected: Bytes = list.new()
+        let data = x2_literals(n, repeat, false, mut expected)
+        let section = result.unwrap(read_literal_section(data, BLOCK_LIMIT, n, None()))
+        let mut out: Bytes = list.filled(n, 0)
+        result.unwrap(decode_literals(data, section, mut t, mut x2, mut out, 0))
+        assert(out == expected)
+        assert((x2[0] != 0) == repeat)
+        if repeat {
+            assert(x2[2047] == 0x0b0b1002)
+        }
+    }
+}
+
+@test
+fn huffman_x2_rejects_trailing_bits_and_missing_marker() {
+    let mut expected: Bytes = list.new()
+    let mut wire: Bytes = list.new()
+    list.append(mut wire, b"\x28\xb5\x2f\xfd\x00\x38")
+    let block = x2_literals(16387, false, true, mut expected)
+    push_block(mut wire, 2, true, block)
+    expect_all_err(wire, BLOCK_LIMIT, 16387, Corrupt())
+    let marker = list.len(wire) - 2
+    wire[marker] = 0
+    expect_all_err(wire, BLOCK_LIMIT, 16387, Corrupt())
+}
+
 fn synth_wire_frame(mut seed: u64) -> Bytes {
     let mut w: Bytes = list.with_capacity(128)
     let pick = next_rand(mut seed) % 10

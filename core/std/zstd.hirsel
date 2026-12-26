@@ -304,9 +304,10 @@ fn fill_fse_seq(
         let sym: u64 = int.widen(symbols[i & 511]) & 63
         let state = next[sym]
         next[sym] = int.wrapping_add(state, 1)
-        let bits = int.wrapping_sub(accuracy, int.widen(FSE_LOG2[state & 1023])) & 15
+        let bits = int.wrapping_sub(accuracy, log2(state)) & 15
         let base = int.wrapping_sub(state << bits, size)
-        table.entries[i & 511] = vals[sym] | FSE_BITS_TOP[bits] | (base << 46) | (base << 55)
+        let mask = int.wrapping_sub(1u64 << bits, 1)
+        table.entries[i & 511] = vals[sym] | bits | (base << 46) | ((base | mask) << 55)
         i = int.wrapping_add(i, 1)
     }
 }
@@ -507,8 +508,7 @@ fn fse_weights(data: Bytes, mut weights: Weights) -> Result[(), ZstdError] noall
 fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
     let mut total: u64 = 0
     let mut i: u64 = 0
-    let wlen = weights.len
-    while i < wlen {
+    while i < weights.len {
         let w = weights.values[i]
         if w > 11 {
             return Error(Corrupt())
@@ -528,9 +528,8 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
     }
     weight_push(mut weights, log2(remainder) + 1)
     let mut count: Inline[u64, 12] = [0; 12]
-    let wlen2 = weights.len
     i = 0
-    while i < wlen2 {
+    while i < weights.len {
         let w = weights.values[i]
         count[w] = int.wrapping_add(count[w], 1)
         i = int.wrapping_add(i, 1)
@@ -554,7 +553,7 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
     }
     let acc1 = int.wrapping_add(accuracy, 1)
     i = 0
-    while i < wlen2 {
+    while i < weights.len {
         let w = weights.values[i]
         if w > 0 {
             let n = 1u64 << int.wrapping_add(spare, int.wrapping_sub(w, 1))
@@ -857,7 +856,7 @@ fn huffman_four_x1_fast(
     k
 }
 
-fn huffman_four(
+fn huffman_four_x1(
     data: Bytes,
     tree: View[Huffman],
     mut s: Inline[Codes, 4],
@@ -954,19 +953,20 @@ fn decode_literals(
     data: Bytes,
     section: LiteralSection,
     mut tables: Tables,
+    mut x2: X2Table,
     mut out: Bytes,
     base: u64,
 ) -> Result[(), ZstdError] noalloc {
-    let kind = section.kind
     let size = section.size
-    if kind == 1 {
+    if section.kind == 1 {
         list.fill_slice(mut out, base, size, data[section.start])
     } else {
         let format = (data[0] >> 2) & 3
         let chunk = list.slice(data, section.start, section.end)
         let mut at = Cursor(pos: 0)
-        if kind == 2 {
+        if section.kind == 2 {
             read_huffman(chunk, mut at, mut tables.huffman)?
+            x2[0] = 0
         } else if tables.huffman.log == 0 {
             return Error(Corrupt())
         }
@@ -992,7 +992,7 @@ fn decode_literals(
                 open_codes(chunk, s3, s4)?,
                 open_codes(chunk, s4, list.len(chunk))?,
             ]
-            huffman_four(chunk, view tables.huffman, mut streams, size, mut out, base)?
+            huffman_four(chunk, view tables.huffman, mut x2, mut streams, size, mut out, base)?
         }
     }
     Ok(())
@@ -1563,6 +1563,7 @@ fn compressed_block(
     data: Bytes,
     mut f: Frame,
     mut s: Scratch,
+    mut x2: X2Table,
     dict: Bytes,
     room: u64,
 ) -> Result[(), ZstdError] noalloc {
@@ -1576,6 +1577,7 @@ fn compressed_block(
         data,
         section,
         mut s.tables[0],
+        mut x2,
         mut s.literals,
         mut s.pending,
         0,
@@ -1592,24 +1594,18 @@ fn compressed_block(
 
 fn block(
     mut d: DecodeState,
+    mut x2: X2Table,
     kind: u64,
     size: u64,
     dict: Option[View[DictionaryState]],
 ) -> Result[(), ZstdError] noalloc {
     let room = d.max_output - d.total
     if kind == 2 {
-        match dict {
-            Some(
-                saved,
-            ) => compressed_block(d.payload, mut d.frame, mut d.scratch, saved.content, room)?,
-            None() => compressed_block(
-                d.payload,
-                mut d.frame,
-                mut d.scratch,
-                list.slice(d.payload, 0, 0),
-                room,
-            )?,
+        let content = match dict {
+            Some(saved) => saved.content,
+            None() => list.slice(d.payload, 0, 0),
         }
+        compressed_block(d.payload, mut d.frame, mut d.scratch, mut x2, content, room)?
     } else {
         check_room(d.frame, 0, size, room)?
         if size != 0 {
@@ -1709,6 +1705,7 @@ fn frame_header(
 
 fn advance(
     mut d: DecodeState,
+    mut x2: X2Table,
     input: Bytes,
     mut at: u64,
     whole: bool,
@@ -1835,7 +1832,7 @@ fn advance(
             if !fill_buffer(mut d.payload, input, mut at, chunk) {
                 return Ok(Some(Stopped(NeedInput())))
             }
-            block(mut d, kind, size, dict)?
+            block(mut d, mut x2, kind, size, dict)?
         },
         Flush() => {
             flush_pending(mut d, mut out)
@@ -1884,8 +1881,11 @@ fn run(
     mut out: Bytes,
     dict: Option[View[DictionaryState]],
 ) -> Result[Halt, ZstdError] noalloc {
+    // Keep the derived table across blocks in this call. Only the canonical
+    // tree needs to survive a streaming pause or a dictionary reset.
+    let mut x2: X2Table = [0; 2048]
     while true {
-        match advance(mut d, input, mut at, whole, mut out, dict) {
+        match advance(mut d, mut x2, input, mut at, whole, mut out, dict) {
             Ok(None()) => (),
             Ok(Some(halt)) => return Ok(halt),
             Error(error) => {
@@ -2076,4 +2076,163 @@ pkg fn same_byte(data: Bytes, at: u64, n: u64) -> bool noalloc {
         i += 1
     }
     true
+}
+
+// X1 maps an 11-bit prefix to (code length, symbol). X2 uses the same prefix
+// for one or two symbols. Its low bytes count input and output bits respectively.
+// Every populated entry consumes at least one bit, so a zero first entry
+// marks a cold table without clearing the other 2047 entries.
+type X2Table = Inline[u32, 2048]
+
+fn build_huffman_x2(tree: View[Huffman], mut entries: X2Table) noalloc {
+    let mut i = 0u64
+    while i < 2048 {
+        let u: u16 = inline.word_le(view tree.x1, i << 1)
+        let first: u64 = int.widen(u)
+        let bits = first & 63
+        let single = ((first & 0xff00) << 8) | (8 << 8) | bits
+        // The next 2^(11 - bits) prefixes share this first code. Removing it
+        // leaves their second-symbol indices spaced by 2^bits in X1.
+        let step = 1u64 << bits
+        let mut j = 0u64
+        while j < 2048 {
+            let v: u16 = inline.word_le(view tree.x1, j << 1)
+            let second: u64 = int.widen(v)
+            let total = int.wrapping_add(bits, second & 63)
+            let entry = if total <= 11 {
+                int.wrapping_add(single, ((second & 0xff00) << 16) | (8 << 8) | (second & 63))
+            } else {
+                single
+            }
+            entries[i & 2047] = int.truncate(entry)
+            i = int.wrapping_add(i, 1)
+            j = int.wrapping_add(j, step)
+        }
+    }
+}
+
+fn next_x2(x2: View[X2Table], c: u64) -> u64 noalloc {
+    int.widen(x2[c >> 53])
+}
+
+// Four lookups use at most 44 input and 64 output bits. Adding the packed
+// entries therefore sums both byte-sized counts without a carry between them.
+fn x2_word(x2: View[X2Table], word: u64, to: u64, mut out: Bytes) -> u64 noalloc {
+    let mut c = word
+    let e0 = next_x2(x2, c)
+    c = c << (e0 & 63)
+    let e1 = next_x2(x2, c)
+    c = c << (e1 & 63)
+    let n2 = int.wrapping_add(e0, e1)
+    let first = (e0 >> 16) | ((e1 >> 16) << ((e0 >> 8) & 63))
+    let e2 = next_x2(x2, c)
+    c = c << (e2 & 63)
+    let e3 = next_x2(x2, c)
+    let second = (e2 >> 16) | ((e3 >> 16) << ((e2 >> 8) & 63))
+    let w = first | (second << ((n2 >> 8) & 63))
+    let n4 = int.wrapping_add(n2, int.wrapping_add(e2, e3))
+    list.set_word_le(mut out, to, w)
+    n4
+}
+
+fn x2_load(data: Bytes, at: u64) -> u64 noalloc {
+    let end = int.wrapping_add(at, 7) >> 3
+    list.word_le(data, int.wrapping_sub(end, 8)) << (int.wrapping_sub(0, at) & 7)
+}
+
+fn huffman_four_x2_fast(
+    data: Bytes,
+    x2: View[X2Table],
+    mut s: Inline[Codes, 4],
+    mut pos: Inline[u64, 4],
+    rounds_in: u64,
+    mut out: Bytes,
+) noalloc {
+    if list.len(data) < 8 || list.len(out) < 8 {
+        return
+    }
+    let mut a = s[0].at
+    let mut pa = pos[0]
+    let mut b = s[1].at
+    let mut pb = pos[1]
+    let mut c = s[2].at
+    let mut pc = pos[2]
+    let mut d = s[3].at
+    let mut pd = pos[3]
+    let mut rounds = rounds_in
+    while rounds != 0 {
+        let ca = x2_load(data, a)
+        let cb = x2_load(data, b)
+        let na = x2_word(x2, ca, pa, mut out)
+        a = int.wrapping_sub(a, na & 63)
+        pa = int.wrapping_add(pa, (na >> 11) & 15)
+        let nb = x2_word(x2, cb, pb, mut out)
+        b = int.wrapping_sub(b, nb & 63)
+        pb = int.wrapping_add(pb, (nb >> 11) & 15)
+        let cc = x2_load(data, c)
+        let cd = x2_load(data, d)
+        let nc = x2_word(x2, cc, pc, mut out)
+        c = int.wrapping_sub(c, nc & 63)
+        pc = int.wrapping_add(pc, (nc >> 11) & 15)
+        let nd = x2_word(x2, cd, pd, mut out)
+        d = int.wrapping_sub(d, nd & 63)
+        pd = int.wrapping_add(pd, (nd >> 11) & 15)
+        rounds = int.wrapping_sub(rounds, 1)
+    }
+    s[0].at = a
+    pos[0] = pa
+    s[1].at = b
+    pos[1] = pb
+    s[2].at = c
+    pos[2] = pc
+    s[3].at = d
+    pos[3] = pd
+}
+
+fn huffman_four(
+    data: Bytes,
+    tree: View[Huffman],
+    mut x2: X2Table,
+    mut s: Inline[Codes, 4],
+    size: u64,
+    mut out: Bytes,
+    base: u64,
+) -> Result[(), ZstdError] noalloc {
+    // At most five bits per code guarantees pairs. For taller trees, avoid
+    // building 2048 entries for small sections or more than six bits per literal.
+    let dense = tree.log <= 5 || list.len(data) * 4 <= size * 3
+    if !dense || size < 1024 {
+        return huffman_four_x1(data, tree, mut s, size, mut out, base)
+    }
+    if x2[0] == 0 {
+        if size < 16384 {
+            return huffman_four_x1(data, tree, mut s, size, mut out, base)
+        }
+        build_huffman_x2(tree, mut x2)
+    }
+    let q = (size + 3) / 4
+    let mut pos = [base, base + q, base + 2 * q, base + 3 * q]
+    let end = [base + q, base + 2 * q, base + 3 * q, base + size]
+    loop {
+        let mut rounds = q >> 3
+        for i in 0u64 .. 4 {
+            rounds = smaller(rounds, (end[i] - pos[i]) >> 3)
+            let left = s[i].at - s[i].start * 8
+            // A word load needs 57 bits, then four entries consume at most 44.
+            if left < 57 {
+                rounds = 0
+                break
+            } else {
+                rounds = smaller(rounds, 1 + (left - 57) / 44)
+            }
+        }
+        if rounds == 0 {
+            break
+        }
+        huffman_four_x2_fast(data, view x2, mut s, mut pos, rounds, mut out)
+    }
+    for i in 0u64 .. 4 {
+        finish_codes(data, tree, s[i], pos[i], end[i], mut out)?
+    }
+    Ok(())
 }
