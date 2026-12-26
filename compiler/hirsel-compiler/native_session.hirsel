@@ -1599,6 +1599,57 @@ fn place_by_calls(mut batch: Batch, mut members: List[member.Member], first: u64
 pkg fn call_order(index: Map[u32, u64], members: List[member.Member], first: u64) -> List[u64] {
     let n = list.len(members) - first
     let places = places_of(index)
+    let workers = par_width(n / 512, None)
+    let width = if workers > 1 {
+        (n + workers - 1) / workers
+    } else {
+        n
+    }
+    let edges = par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let start = w * width
+            let end = if start + width < n {
+                start + width
+            } else {
+                n
+            }
+            let mut data: Bytes = list.with_capacity(48 * (end - start))
+            ir.fill(mut data, 8 * (end - start + 1), 0u8)
+            ir.set_word_le(mut data, 0, list.len(data))
+            for i in start .. end {
+                if i + 12 < end {
+                    list.prefetch(members[first + i + 12].refs, 0)
+                }
+                for r in members[first + i].refs {
+                    if let Some(
+                        slot,
+                    ) = function_place(places, index, r.target) && slot + 1 >= first {
+                        ir.put_word_le(mut data, slot + 1 - first)
+                    }
+                }
+                ir.set_word_le(mut data, (i - start + 1) * 8, list.len(data))
+            }
+            take data
+        },
+    )
+    let push = scoped fn(i: u64, seen: List[bool], mut stack: List[u64]) {
+        if let Some(parts) = view edges {
+            let data = view parts[i / width]
+            let at = i % width * 8
+            let start: u64 = ir.word_le(data, at)
+            let mut end: u64 = ir.word_le(data, at + 8)
+            while end > start {
+                end -= 8
+                let k: u64 = ir.word_le(data, end)
+                if !seen[k] {
+                    ir.push(mut stack, k)
+                }
+            }
+        } else {
+            push_callees(places, index, members[first + i], first, seen, mut stack)
+        }
+    }
     let mut order: List[u64] = list.with_capacity(n)
     let mut seen: List[bool] = ir.empty_list()
     ir.fill(mut seen, n, false)
@@ -1609,7 +1660,7 @@ pkg fn call_order(index: Map[u32, u64], members: List[member.Member], first: u64
     let mut stack: List[u64] = list.with_capacity(n)
     for root in 0u64 .. n {
         if root < WALK_HEAD {
-            push_callees(places, index, members[first + root], first, seen, mut stack)
+            push(root, seen, mut stack)
         } else if !seen[root] {
             ir.push(mut stack, root)
         } else {
@@ -1621,7 +1672,7 @@ pkg fn call_order(index: Map[u32, u64], members: List[member.Member], first: u64
             }
             seen[k] = true
             ir.push(mut order, k)
-            push_callees(places, index, members[first + k], first, seen, mut stack)
+            push(k, seen, mut stack)
         }
     }
     take order
@@ -1904,40 +1955,34 @@ fn same_family(a: Definition, b: Definition) -> bool {
     }
 }
 
-// Address-taken symbols keep distinct addresses. Only direct branches
-// can substitute a different target in the same class.
-pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] {
+fn sharing_rows(
+    inputs: Inputs,
+    members: List[member.Member],
+    places: List[u64],
+    start: u64,
+    end: u64,
+) -> Bytes {
     let n = list.len(members)
-    let places = places_of(inputs.index)
-    let mut addressed: List[bool] = []
-    ir.fill(mut addressed, n, false)
-    for item in members {
+    let mut rows: Bytes = list.with_capacity(8 * (end - start))
+    ir.fill(mut rows, 8 * (end - start), 0u8)
+    for i in start .. end {
+        if i + 12 < end {
+            list.prefetch(members[i + 12].refs, 0)
+            list.prefetch(members[i + 12].defs, 0)
+        }
+        let item = view members[i]
         for r in item.refs {
             if !direct_branch(r.kind) {
                 if let Some(slot) = function_place(places, inputs.index, r.target) && slot + 1 < n {
-                    addressed[slot + 1] = true
+                    ir.put_word_le(mut rows, slot + 1)
                 }
             }
         }
-    }
-    let mut classes: List[u64] = list.with_capacity(n)
-    let mut heads: List[u64] = []
-    let mut chain: List[u64] = []
-    ir.fill(mut heads, n, n)
-    ir.fill(mut chain, n, n)
-    let mut candidates: List[u64] = []
-    for i in 0u64 .. n {
-        let item = view members[i]
         let sym = item.header.origin
-        ir.push(mut classes, i)
-        let member.Function(_) = sym else {
-            continue
-        }
         let Some(slot) = function_place(places, inputs.index, sym) else {
             continue
         }
         if slot + 1 != i
-            || addressed[i]
             || list.len(item.defs) != 1
             || item.defs[0].symbol != sym
             || item.defs[0].section != 0
@@ -1960,6 +2005,54 @@ pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] 
             _ => continue,
         }
         let key = (tag + list.len(item.bytes) * 31 + list.len(item.refs)) % n
+        ir.set_word_le(mut rows, (i - start) * 8, key + 1)
+    }
+    take rows
+}
+
+// Each worker appends address uses after its own fixed-width bucket numbers.
+// Collect every use before admitting any member to a sharing class.
+pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] {
+    let n = list.len(members)
+    let places = places_of(inputs.index)
+    let workers = par_width(n / 512, None)
+    let groups = match par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            sharing_rows(inputs, members, places, n * w / workers, n * (w + 1) / workers)
+        },
+    ) {
+        Some(take rows) => take rows,
+        None => [sharing_rows(inputs, members, places, 0, n)],
+    }
+    let mut addressed: List[bool] = []
+    ir.fill(mut addressed, n, false)
+    let mut keys: Bytes = list.with_capacity(8 * n)
+    for w in 0u64 .. list.len(groups) {
+        let start = n * w / list.len(groups)
+        let end = n * (w + 1) / list.len(groups)
+        let data = view groups[w]
+        ir.put_bytes(mut keys, ir.slice_list(data, 0, (end - start) * 8))
+        for j in end - start .. list.len(data) / 8 {
+            let slot: u64 = ir.word_le(data, 8 * j)
+            addressed[slot] = true
+        }
+    }
+    let mut classes: List[u64] = list.with_capacity(n)
+    let mut heads: List[u64] = []
+    let mut chain: List[u64] = []
+    ir.fill(mut heads, n, n)
+    ir.fill(mut chain, n, n)
+    let mut candidates: List[u64] = []
+    for i in 0u64 .. n {
+        ir.push(mut classes, i)
+        let bucket: u64 = ir.word_le(keys, 8 * i)
+        if bucket == 0 || addressed[i] {
+            continue
+        }
+        let key = bucket - 1
+        let item = view members[i]
+        let family = view inputs.rows[i - 1].definition
         let mut j = heads[key]
         while j != n {
             if list.len(item.bytes) == list.len(members[j].bytes)

@@ -82,6 +82,7 @@ fn unit_stamp(
     row: List[CodeSite],
     hashes: List[Bytes],
     generated: List[bool],
+    parallel: bool,
 ) -> Bytes {
     if option.is_none(s.build_flags) {
         return []
@@ -89,6 +90,60 @@ fn unit_stamp(
     let runtime = direct.runtime_names()
     let mut files: Map[u64, bool] = map.new()
     let mut buf: Bytes = []
+    let n = list.len(row)
+    let workers = if parallel {
+        native.par_width(n / 256, None)
+    } else {
+        1u64
+    }
+    if let Some(parts) = native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut data: Bytes = []
+            let mut used: Map[u64, bool] = map.new()
+            let sites = ir.slice_list(row, n * w / workers, n * (w + 1) / workers)
+            stamp_sites(m, c, s, link, sites, runtime, mut data, mut used)
+            for (i, _) in used {
+                ir.put_word_le(mut data, i)
+            }
+            ir.put_word_le(mut data, map.len(used))
+            take data
+        },
+    ) {
+        // Contiguous chunks preserve both site order and first use of each file.
+        for part in parts {
+            let end = list.len(part) - 8
+            let count: u64 = ir.word_le(part, end)
+            let mut at = end - 8 * count
+            ir.put_bytes(mut buf, ir.slice_list(part, 0, at))
+            while at < end {
+                ir.map_insert(mut files, next_word(part, mut at), true)
+            }
+        }
+    } else {
+        stamp_sites(m, c, s, link, row, runtime, mut buf, mut files)
+    }
+    for (i, _) in files {
+        ir.put_bytes(mut buf, hashes[i])
+        if generated[i] {
+            ir.put_word_le(mut buf, 0u64)
+        } else {
+            put_sized_bytes(mut buf, string.as_bytes(check.unit_path(m, i)))
+        }
+    }
+    sha256_bytes(buf)
+}
+
+fn stamp_sites(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    link: layout.Link,
+    row: List[CodeSite],
+    runtime: List[String],
+    mut buf: Bytes,
+    mut files: Map[u64, bool],
+) {
     for site in row {
         let item = view link.members[site.slot]
         let d = view item.defs[site.definition]
@@ -120,23 +175,18 @@ fn unit_stamp(
             }
         }
     }
-    for (i, _) in files {
-        ir.put_bytes(mut buf, hashes[i])
-        if generated[i] {
-            ir.put_word_le(mut buf, 0u64)
-        } else {
-            put_sized_bytes(mut buf, string.as_bytes(check.unit_path(m, i)))
-        }
-    }
-    sha256_bytes(buf)
 }
 
 fn saved_slice(image: Bytes, span: (u64, u64)) -> Option[Bytes] {
+    Some(ir.dup(saved_view(image, span)?))
+}
+
+fn saved_view(image: Bytes, span: (u64, u64)) -> Option[View[Bytes]] in image {
     let (at, size) = span
     if at > list.len(image) || size > list.len(image) - at {
         return None
     }
-    Some(ir.dup(ir.slice_list(image, at, at + size)))
+    Some(ir.slice_list(image, at, at + size))
 }
 
 fn saved_unit(
@@ -146,6 +196,7 @@ fn saved_unit(
     files: Map[String, u64],
     stamp: Bytes,
     previous: Bytes,
+    defer_copy: bool,
 ) -> Option[DebugUnit] {
     let Some(table) = view s.saved_image else {
         return None
@@ -154,9 +205,63 @@ fn saved_unit(
         return None
     }
     let u = view table.units[k]
-    let info = saved_slice(previous, u.info)?
-    let line = saved_slice(previous, u.line)?
-    let strs = saved_slice(previous, u.strs)?
+    valid_unit(table, u, code, previous)?
+    let mut current: List[(String, u64)] = []
+    for (name, _) in u.files {
+        let index = ir.map_get(files, name)?
+        ir.push(mut current, (ir.dup(name), index))
+    }
+    let mut restored = restored_unit(u, code, take current)
+    if defer_copy && table.target != member.Aarch64Darwin {
+        return Some(take restored)
+    }
+    restored.prior = None
+    restored.info = saved_slice(previous, u.info)?
+    restored.line = saved_slice(previous, u.line)?
+    restored.strs = saved_slice(previous, u.strs)?
+    Some(take restored)
+}
+
+fn unchanged_unit(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    link: layout.Link,
+    row: List[CodeSite],
+    file: u64,
+    plan: native.SourcePlan,
+    table: native.SavedImage,
+    index: u64,
+    files: Map[String, u64],
+    previous: Bytes,
+) -> bool {
+    let u = view table.units[index]
+    if let Some((stamp, bindings)) = local_stamp(m, c, s, link, row, file, plan) {
+        if u.stamp != stamp || u.bindings != bindings {
+            return false
+        }
+    } else if table.plan.shape != plan.shape
+        || list.is_empty(u.bindings)
+        || u.bindings != unit_bindings(m, c, s, link, row, file) {
+        return false
+    }
+    for (name, i) in u.files {
+        if ir.map_get(files, name) != Some(i) {
+            return false
+        }
+    }
+    option.is_some(valid_unit(table, u, row, previous))
+}
+
+fn valid_unit(
+    table: native.SavedImage,
+    u: native.SavedUnit,
+    code: List[CodeSite],
+    previous: Bytes,
+) -> Option[()] {
+    let info = saved_view(previous, u.info)?
+    let line = saved_view(previous, u.line)?
+    let strs = saved_view(previous, u.strs)?
     if u.program > list.len(info)
         || list.len(info) - u.program < 16
         || list.len(u.starts) != list.len(code)
@@ -203,26 +308,30 @@ fn saved_unit(
     if first != list.len(u.addresses) {
         return None
     }
-    let mut current: List[(String, u64)] = []
-    for (name, _) in u.files {
-        let index = ir.map_get(files, name)?
-        ir.push(mut current, (ir.dup(name), index))
-    }
-    Some(DebugUnit(
+    Some(())
+}
+
+fn restored_unit(
+    u: native.SavedUnit,
+    code: List[CodeSite],
+    take current: List[(String, u64)],
+) -> DebugUnit {
+    DebugUnit(
+        prior: Some(DwarfSpans(parts: [u.info, u.line, u.strs])),
         bases: (u.line_base, u.strs_base),
         code: ir.dup(code),
-        bindings: [],
-        stamp: ir.dup(stamp),
+        bindings: ir.dup(u.bindings),
+        stamp: ir.dup(u.stamp),
         files: take current,
-        info: take info,
-        line: take line,
-        strs: take strs,
+        info: [],
+        line: [],
+        strs: [],
         program: u.program,
         names: ir.dup(u.names),
         addresses: ir.dup(u.addresses),
         starts: ir.dup(u.starts),
         ends: ir.dup(u.ends),
-    ))
+    )
 }
 
 // The CFI program is relative to the function. write_unwind supplies the
@@ -320,13 +429,13 @@ fn index_parts(
     list.reserve(mut table.units, list.len(units))
     for take u in units {
         let k = list.len(table.units)
+        let info_len = dwarf_size(u, 0)
+        let line_len = dwarf_size(u, 1)
+        let str_len = dwarf_size(u, 2)
         let DebugUnit(
             bindings: take bindings,
             stamp: take stamp,
             files: take files,
-            info: take info_bytes,
-            line: take line_bytes,
-            strs: take str_bytes,
             program: program,
             names: take names,
             addresses: take addresses,
@@ -341,9 +450,9 @@ fn index_parts(
                 bindings: take bindings,
                 stamp: take stamp,
                 files: take files,
-                info: (info, list.len(info_bytes)),
-                line: (line + line_base, list.len(line_bytes)),
-                strs: (strs + strs_base, list.len(str_bytes)),
+                info: (info, info_len),
+                line: (line + line_base, line_len),
+                strs: (strs + strs_base, str_len),
                 line_base: line_base,
                 strs_base: strs_base,
                 program: program,
@@ -353,9 +462,9 @@ fn index_parts(
                 ends: take ends,
             ),
         )
-        info += list.len(info_bytes)
-        line_base += list.len(line_bytes)
-        strs_base += list.len(str_bytes)
+        info += info_len
+        line_base += line_len
+        strs_base += str_len
         for site in code {
             table.rows[site.slot].cu_idx = Some(k)
         }

@@ -196,6 +196,7 @@ fn next_part(data: Bytes, mut at: u64, mut out: ImageParts, code: List[CodeSite]
     ir.push(
         mut out.units,
         DebugUnit(
+            prior: None,
             bases: bases,
             bindings: take bindings,
             stamp: take stamp,
@@ -247,7 +248,10 @@ fn image_parts(
         map.reserve(mut files, list.len(m.units))
         for i in 0u64 .. list.len(table.units) {
             let u = view table.units[i]
-            let name = if list.is_empty(u.files) {
+            let name = if list.is_empty(u.files)
+                || !list.is_empty(table.rows)
+                    && table.rows[0].origin == member.Runtime(native.START)
+                    && table.rows[0].cu_idx == Some(i) {
                 "<generated>"
             } else {
                 ir.dup(u.files[0].0)
@@ -262,24 +266,29 @@ fn image_parts(
             }
         }
     }
-    let unit = scoped fn(k: u64, mut lines: List[check.FileLines]) -> DebugUnit {
-        let (file, row) = view rows[k]
-        let mut index = int.U64_MAX
-        if prior {
-            let name = if file < list.len(generated) {
-                check.unit_path(m, file)
-            } else {
-                "<generated>"
-            }
-            index = option.unwrap_or(ir.map_get(by_path, name), int.U64_MAX)
+    let unit_index = scoped fn(file: u64) -> u64 {
+        if !prior {
+            return int.U64_MAX
         }
+        let name = if file < list.len(generated) {
+            check.unit_path(m, file)
+        } else {
+            "<generated>"
+        }
+        option.unwrap_or(ir.map_get(by_path, name), int.U64_MAX)
+    }
+    let unit = scoped fn(k: u64, mut lines: List[check.FileLines], parallel: bool) -> DebugUnit {
+        let (file, row) = view rows[k]
+        let index = unit_index(file)
         let (
             take stamp,
             take bindings,
         ) = if let Some(take local) = local_stamp(m, c, s, link, row, file, plan) {
             take local
         } else {
-            let key = if list.is_empty(plan.shape) {
+            // Generated helpers have no local stops. Compute their names once,
+            // as part of the full stamp, instead of also binding all their types.
+            let key = if file >= list.len(generated) || list.is_empty(plan.shape) {
                 []
             } else {
                 unit_bindings(m, c, s, link, row, file)
@@ -294,11 +303,11 @@ fn image_parts(
                 && table.units[index].bindings == key {
                 ir.dup(table.units[index].stamp)
             } else {
-                unit_stamp(m, c, s, link, row, hashes, generated)
+                unit_stamp(m, c, s, link, row, hashes, generated, parallel)
             }
             (take stamp, take key)
         }
-        if let Some(take mut saved) = saved_unit(s, row, index, files, stamp, previous) {
+        if let Some(take mut saved) = saved_unit(s, row, index, files, stamp, previous, parallel) {
             saved.bindings = take bindings
             return take saved
         }
@@ -324,7 +333,7 @@ fn image_parts(
     }
     let make_frames = option.is_none(view out.frames)
     let make_sources = tasks && list.is_empty(out.sources)
-    // A hit needs neither scheduling nor serializing every unit into a worker message.
+    // Send only a tag for a hit. A large miss can use all workers for its stamp.
     if let Some(
         table,
     ) = view s
@@ -332,10 +341,63 @@ fn image_parts(
         && !make_sources
         && !make_frames
         && same_declarations(table.plan, plan) {
+        let workers = if n >= 16 {
+            native.par_width(n, None)
+        } else {
+            1u64
+        }
+        let keep = scoped fn(k: u64) -> bool {
+            let (file, row) = view rows[k]
+            let index = unit_index(file)
+            file < list.len(generated)
+                && table.target != member.Aarch64Darwin
+                && index < list.len(table.units)
+                && unchanged_unit(m, c, s, link, row, file, plan, table, index, files, previous)
+        }
+        let retained = native.par_map(
+            workers,
+            scoped fn(w: u64) -> Bytes {
+                let mut data: Bytes = []
+                let mut lines: List[check.FileLines] = []
+                let mut k = w
+                while k < n {
+                    if keep(k) {
+                        ir.put_byte(mut data, 1)
+                    } else if list.len(rows[k].1) >= 512 {
+                        ir.put_byte(mut data, 0)
+                    } else {
+                        ir.put_byte(mut data, 2)
+                        put_unit_part(mut data, unit(k, mut lines, false), [])
+                    }
+                    k += workers
+                }
+                take data
+            },
+        )
         let mut lines: List[check.FileLines] = []
+        let mut at: List[u64] = []
+        ir.fill(mut at, workers, 0u64)
         list.reserve(mut out.units, n)
         for k in 0u64 .. n {
-            ir.push(mut out.units, unit(k, mut lines))
+            let hit = match view retained {
+                Some(parts) => {
+                    let w = k % workers
+                    let tag = parts[w][at[w]]
+                    at[w] += 1
+                    if tag == 2 {
+                        next_part(parts[w], mut at[w], mut out, rows[k].1)
+                        continue
+                    }
+                    tag == 1
+                },
+                None => keep(k),
+            }
+            if hit {
+                let u = view table.units[unit_index(rows[k].0)]
+                ir.push(mut out.units, restored_unit(u, rows[k].1, ir.dup(u.files)))
+                continue
+            }
+            ir.push(mut out.units, unit(k, mut lines, true))
         }
         return take out
     }
@@ -399,7 +461,7 @@ fn image_parts(
                     } else {
                         []
                     }
-                    put_unit_part(mut data, unit(k, mut lines), unwind)
+                    put_unit_part(mut data, unit(k, mut lines, false), unwind)
                 }
             }
             if make_sources && owner[n] == w {
@@ -421,7 +483,7 @@ fn image_parts(
     }
     let mut lines: List[check.FileLines] = ir.empty_list()
     for k in 0u64 .. n {
-        ir.push(mut out.units, unit(k, mut lines))
+        ir.push(mut out.units, unit(k, mut lines, true))
     }
     if make_frames {
         out

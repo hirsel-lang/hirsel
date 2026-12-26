@@ -1630,7 +1630,12 @@ const DEBUG_LINE: u64 = 2
 
 const DEBUG_RANGES: u64 = 4
 
+type DwarfSpans: plain {
+    parts: Inline[(u64, u64), 3]
+}
+
 type DebugUnit {
+    prior: Option[DwarfSpans],
     bases: (u64, u64),
     bindings: Bytes,
     stamp: Bytes,
@@ -1832,6 +1837,7 @@ fn debug_unit(d: ImageDebug, sites: List[CodeSite]) -> DebugUnit {
         ir.push(mut files, (ir.dup(d.files[i]), d.origins[i]))
     }
     DebugUnit(
+        prior: None,
         bases: (0, 0),
         bindings: [],
         stamp: [],
@@ -1861,6 +1867,45 @@ fn dwarf_address(mut out: Bytes, mut edits: List[PageEdit], at: u64, value: u64)
     ir.set_word_le(mut out, at, value)
 }
 
+fn dwarf_bytes(u: DebugUnit, part: u64) -> View[Bytes] in u {
+    match part {
+        0 => view u.info,
+        1 => view u.line,
+        _ => view u.strs,
+    }
+}
+
+fn dwarf_size(u: DebugUnit, part: u64) -> u64 {
+    if let Some(spans) = u.prior {
+        return spans.parts[part].1
+    }
+    list.len(dwarf_bytes(u, part))
+}
+
+// Preserve a moving slice before earlier sections can overwrite it. An in-place
+// slice is disjoint from all earlier writes, including the text and the prefix.
+fn moving_dwarf(d: DebugUnits, previous: Bytes, start: u64, in_place: bool) -> List[Bytes] {
+    let mut at = start + list.len(debug_abbrev())
+    let mut moved: List[Bytes] = []
+    for part in 0u64 .. 3 {
+        for u in d.units {
+            if let Some(spans) = u.prior {
+                let (off, size) = spans.parts[part]
+                ir.push(
+                    mut moved,
+                    if in_place && at == off {
+                        []
+                    } else {
+                        ir.dup(ir.slice_list(previous, off, off + size))
+                    },
+                )
+            }
+            at += dwarf_size(u, part)
+        }
+    }
+    take moved
+}
+
 // Write each unit directly into its final section. Address fixups are section
 // relative in an object, but absolute in a loaded image.
 fn put_dwarf(
@@ -1868,6 +1913,7 @@ fn put_dwarf(
     mut edits: List[PageEdit],
     mut end: u64,
     d: DebugUnits,
+    moved: List[Bytes],
     text: u64,
     mut places: List[(u64, u64)],
 ) -> List[(String, u64, u64)] {
@@ -1875,21 +1921,25 @@ fn put_dwarf(
     let start = end
     patch_bytes(mut out, mut edits, start, abbrev)
     end += list.len(abbrev)
-    let info = end
-    for u in d.units {
-        patch_bytes(mut out, mut edits, end, u.info)
-        end += list.len(u.info)
+    let mut offsets = [0u64; 3]
+    let mut next = 0u64
+    for part in 0u64 .. 3 {
+        offsets[part] = end
+        for u in d.units {
+            if let Some(_) = u.prior {
+                if !list.is_empty(moved[next]) {
+                    patch_bytes(mut out, mut edits, end, moved[next])
+                }
+                next += 1
+            } else {
+                patch_bytes(mut out, mut edits, end, dwarf_bytes(u, part))
+            }
+            end += dwarf_size(u, part)
+        }
     }
-    let line = end
-    for u in d.units {
-        patch_bytes(mut out, mut edits, end, u.line)
-        end += list.len(u.line)
-    }
-    let strs = end
-    for u in d.units {
-        patch_bytes(mut out, mut edits, end, u.strs)
-        end += list.len(u.strs)
-    }
+    let info = offsets[0]
+    let line = offsets[1]
+    let strs = offsets[2]
     let mut info_at = 0u64
     let mut line_at = 0u64
     let mut strs_at = 0u64
@@ -1901,7 +1951,7 @@ fn put_dwarf(
         }
         if strs_at != old_strs {
             for at in u.names {
-                let was: u64 = int.widen(ir.word_le::[u32](u.info, at))
+                let was: u64 = int.widen(ir.word_le::[u32](out, info + info_at + at))
                 dwarf_offset(mut out, mut edits, info + info_at + at, was - old_strs + strs_at)
             }
         }
@@ -1910,7 +1960,7 @@ fn put_dwarf(
         for i in 0u64 .. list.len(u.code) {
             let site = u.code[i]
             let pc = text + site.start
-            let old: u64 = ir.word_le(u.line, u.starts[i])
+            let old: u64 = ir.word_le(out, line + line_at + u.starts[i])
             if text == 0 {
                 ir.push(mut places, (DEBUG_LINE, line_at + u.starts[i]))
                 ir.push(mut places, (DEBUG_RANGES, list.len(ranges)))
@@ -1922,7 +1972,7 @@ fn put_dwarf(
                 dwarf_address(mut out, mut edits, line + line_at + u.starts[i], pc)
                 for j in first .. u.ends[i] {
                     let at = u.addresses[j]
-                    let was: u64 = ir.word_le(u.info, at)
+                    let was: u64 = ir.word_le(out, info + info_at + at)
                     dwarf_address(mut out, mut edits, info + info_at + at, was - old + pc)
                     if text == 0 {
                         ir.push(mut places, (DEBUG_INFO, info_at + at))
@@ -1933,9 +1983,9 @@ fn put_dwarf(
         }
         ir.put_word_le(mut ranges, 0u64)
         ir.put_word_le(mut ranges, 0u64)
-        info_at += list.len(u.info)
-        line_at += list.len(u.line)
-        strs_at += list.len(u.strs)
+        info_at += dwarf_size(u, 0)
+        line_at += dwarf_size(u, 1)
+        strs_at += dwarf_size(u, 2)
     }
     let range_at = end
     patch_bytes(mut out, mut edits, end, ranges)
@@ -1977,7 +2027,7 @@ fn object_debug(units: DebugUnits) -> archive_object.Debug {
     let mut data: Bytes = []
     let mut edits: List[PageEdit] = []
     let mut at = 0u64
-    for (name, off, len) in put_dwarf(mut data, mut edits, mut at, units, 0, mut places) {
+    for (name, off, len) in put_dwarf(mut data, mut edits, mut at, units, [], 0, mut places) {
         let long = ir.cat2("__", string.slice(name, 1, string.byte_len(name)))
         let end = if string.byte_len(long) > 16 {
             16u64
@@ -2125,7 +2175,7 @@ pub fn name_launcher(
     let mut at = list.len(out)
     let mut edits: List[PageEdit] = []
     let mut places: List[(u64, u64)] = []
-    let spans = put_dwarf(mut out, mut edits, mut at, d, text, mut places)
+    let spans = put_dwarf(mut out, mut edits, mut at, d, [], text, mut places)
     append_debug(mut shstr, mut sections, spans, None)?
     let mut names = empty
     names.name = add_string(mut shstr, ".shstrtab")?
