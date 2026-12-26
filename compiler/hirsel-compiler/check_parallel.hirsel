@@ -1,14 +1,32 @@
 // Parallel body and move checking via HIRSEL_UNITS_V01 (`native.par_map`).
 //
-// Each worker clones `Ctx` into its private bump arena, checks its assigned
-// slice of concrete functions in ascending index order, runs `moves` right
-// inside the worker on the complete final round, and streams compact per-body
-// deltas into its output buffer. The main thread merges all worker buffers in
-// strict `0 .. len(m.functions)` order, re-interning new types, literals, and
-// generic requests in exact canonical order so `Checked` and all emitted native
-// binaries are 100% bit-exact with single-core execution.
+// Workers send body deltas in source order. The caller merges those deltas
+// before moves can read the final local numbers and callee parameter modes.
 
-const PAR_CHECK_MIN_JOBS: u64 = 128
+const CHECK_JOBS_PER_WORKER: u64 = 128
+
+fn check_workers(jobs: u64) -> u64 {
+    if jobs < 2 * CHECK_JOBS_PER_WORKER {
+        return 1
+    }
+    native.par_width(jobs / CHECK_JOBS_PER_WORKER, None)
+}
+
+fn small_edit(recording: Recording, nf: u64) -> bool {
+    if list.len(recording.unchanged) != nf {
+        return false
+    }
+    let mut dirty = 0u64
+    for i in 0u64 .. nf {
+        if !recording.unchanged[i] && !recording.kept[i] {
+            dirty += 1
+            if dirty >= native.INLINE_LIMIT {
+                return false
+            }
+        }
+    }
+    true
+}
 
 fn worker_ctx(c: Ctx) -> Ctx {
     Ctx(
@@ -838,6 +856,11 @@ fn check_bodies_recorded(
     mut reused_count: u64,
     mut stats: compile_stats.CheckStats,
 ) -> Result[Option[bool], Refusal] {
+    let nf = list.len(m.functions)
+    if int.saturating_sub(nf, reused_count) < 2 * CHECK_JOBS_PER_WORKER
+        || small_edit(recording, nf) {
+        return Ok(None)
+    }
     if !list.is_empty(c.item.inspection.refusals) {
         return Ok(None)
     }
@@ -848,7 +871,6 @@ fn check_bodies_recorded(
             return Ok(None)
         }
     }
-    let nf = list.len(m.functions)
     let mut jobs: List[u64] = ir.empty_list()
     for i in 0u64 .. nf {
         let f = m.functions[i]
@@ -865,20 +887,7 @@ fn check_bodies_recorded(
         ir.push(mut jobs, i)
     }
     let njobs = list.len(jobs)
-    if njobs < PAR_CHECK_MIN_JOBS {
-        return Ok(None)
-    }
-    let mut workers = native.par_cpus()
-    if workers > native.PARALLEL_MAX_WORKERS {
-        workers = native.PARALLEL_MAX_WORKERS
-    }
-    if workers <= 1 {
-        return Ok(None)
-    }
-    let max_useful = njobs / 128
-    if max_useful < workers {
-        workers = max_useful
-    }
+    let workers = check_workers(njobs)
     if workers <= 1 {
         return Ok(None)
     }
@@ -1197,31 +1206,34 @@ fn check_moves_parallel(
     inspect: bool,
     mut stats: compile_stats.CheckStats,
 ) -> Result[bool, Refusal] {
-    let mut jobs: List[u64] = ir.empty_list()
+    let mut jobs: List[u64] = []
     for i in 0u64 .. list.len(m.functions) {
-        if (m.functions[i].generics.len == 0 || m.functions[i].codec_value)
-            && !signature_only(m.functions[i])
-            && !skip_moves[i] {
+        if !skip_moves[i]
+            && (m.functions[i].generics.len == 0 || m.functions[i].codec_value)
+            && !signature_only(m.functions[i]) {
             ir.push(mut jobs, i)
         }
     }
     let njobs = list.len(jobs)
-    if njobs < PAR_CHECK_MIN_JOBS {
-        return Ok(false)
-    }
-    let mut workers = native.par_cpus()
-    if workers > native.PARALLEL_MAX_WORKERS {
-        workers = native.PARALLEL_MAX_WORKERS
-    }
+    let workers = check_workers(njobs)
     if workers <= 1 {
-        return Ok(false)
-    }
-    let max_useful = njobs / 128
-    if max_useful < workers {
-        workers = max_useful
-    }
-    if workers <= 1 {
-        return Ok(false)
+        for i in jobs {
+            let end: u64 = if i + 1 == list.len(local_base) {
+                list.len(c.item.local_ty)
+            } else {
+                int.widen(local_base[i + 1])
+            }
+            if let Error(take r) = moves(m, mut c, i, int.widen(local_base[i]), end) {
+                if !inspect {
+                    return Error(take r)
+                }
+                ir.push(mut c.item.inspection.refusals, (FunctionItem(i), take r))
+            }
+        }
+        if njobs > 0 {
+            compile_stats.lap_alone(mut stats, compile_stats.OWNERSHIP, njobs)
+        }
+        return Ok(true)
     }
     let obs = stats.enabled
     let began = if obs {

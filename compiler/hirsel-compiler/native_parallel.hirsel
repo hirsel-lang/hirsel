@@ -1,5 +1,7 @@
 // Bounded multi-core parallel codegen via HIRSEL_UNITS_V01.
 
+pkg const INLINE_LIMIT: u64 = PARALLEL_MIN_JOBS
+
 fn has_compiler_units(m: source.syntax.Module) -> bool {
     let mut mask = 0u8
     for u in m.units {
@@ -233,6 +235,7 @@ fn compile_batch_parallel(
     m: source.syntax.Module,
     c: check.Checked,
     jobs: List[(u32, ir.Body)],
+    workers: u64,
     target: member.Target,
     profile: Codegen,
     launcher: bool,
@@ -240,10 +243,6 @@ fn compile_batch_parallel(
     mut spans: Spans,
 ) -> Result[List[Option[member.Member]], String] {
     let count = list.len(jobs)
-    let workers = worker_count(count)
-    if workers <= 1 {
-        return Ok([])
-    }
     let mut costs: List[u64] = list.with_capacity(count)
     for (_, body) in jobs {
         ir.push(mut costs, list.len(body.insts) + 1)
@@ -355,7 +354,39 @@ fn compile_batch_parallel(
 // The first members were ready, the rest were compiled in the gaps.
 fn restore_link_order(mut items: List[member.Member], positions: List[u64]) {
     let n = list.len(items)
-    if list.is_empty(positions) || list.len(positions) == n {
+    if list.is_empty(positions) || positions[0] == n - list.len(positions) {
+        return
+    }
+    if list.len(positions) < PARALLEL_MIN_JOBS {
+        // Every nontrivial cycle includes a compiled member. A ready member
+        // moves right by the number of gaps up to its destination.
+        let ready = n - list.len(positions)
+        let mut done: Inline[bool, PARALLEL_MIN_JOBS] = [false; 16]
+        for q in 0u64 .. list.len(positions) {
+            if done[q] {
+                continue
+            }
+            let start = ready + q
+            let mut i = start
+            let mut gaps = 0u64
+            loop {
+                if i >= ready {
+                    let row = i - ready
+                    done[row] = true
+                    i = positions[row]
+                    gaps = row + 1
+                } else {
+                    while gaps < list.len(positions) && positions[gaps] <= i + gaps {
+                        gaps += 1
+                    }
+                    i += gaps
+                }
+                if i == start {
+                    break
+                }
+                list.swap(mut items, start, i)
+            }
+        }
         return
     }
     let mut to: List[u64] = list.with_capacity(n)
@@ -759,12 +790,13 @@ fn compile_waves(
     // Even an empty checkpoint needs fingerprints in final helper-ID order.
     // Fused waves assign worker-local IDs and remap them after encoding.
     // They give no bodies, which a selection is judged by.
-    let mut scratch = backend_scratch()
-    let own = selected_functions(s, m)
-    let fused = parallel_cpus() >= 2
+    let cpus = parallel_cpus()
+    let fused = cpus >= 2
         && option.is_none(view batch.next.prior)
         && option.is_none(view s.assembly)
-    if fused || parallel_cpus() <= 1 {
+    if fused || cpus <= 1 {
+        let mut scratch = backend_scratch()
+        let own = selected_functions(s, m)
         let mut next = 0u64
         while next < list.len(pending) {
             let wave_avail = list.len(pending)
@@ -972,19 +1004,26 @@ fn compile_waves(
     }
     mark_lowered(mut batch.marks)
     let MemberJobs(ready: take mut items, bodies: take jobs, positions: take positions) = take slots
-    let compiled = compile_batch_parallel(
-        m,
-        c,
-        jobs,
-        target,
-        codegen(batch),
-        launcher,
-        lower_err,
-        mut batch.spans,
-    )?
+    let workers = worker_count(list.len(jobs))
+    let compiled = if workers > 1 {
+        compile_batch_parallel(
+            m,
+            c,
+            jobs,
+            workers,
+            target,
+            codegen(batch),
+            launcher,
+            lower_err,
+            mut batch.spans,
+        )?
+    } else {
+        []
+    }
     let mut at = clock_ns()
     list.reserve(mut items, list.len(jobs))
-    if list.is_empty(compiled) {
+    if !list.is_empty(jobs) && list.is_empty(compiled) {
+        let mut scratch = backend_scratch()
         for take (id, take body) in take jobs {
             begin_work(m, c, int.widen(id))
             let item = compile_body_job(
@@ -1377,14 +1416,6 @@ fn place_cold(
     Some(())
 }
 
-fn run_cold(workers: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
-    if workers == 1 {
-        Some([work(0)])
-    } else {
-        par_map(workers, work)
-    }
-}
-
 fn cold_workers(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1415,11 +1446,10 @@ fn cold_workers(
     } else {
         schedule(weights, workers, m.visits, BySize)
     }
-    run_cold(
+    par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
-            // A single worker runs here on the calling thread.
-            let mut wp = worker_lower_program(p, workers > 1)
+            let mut wp = worker_lower_program(p, true)
             let mut buf: Bytes = list.with_capacity(65536)
             let mut timed = no_spans()
             let mut scratch = backend_scratch()
@@ -1757,7 +1787,8 @@ fn cold_members(
         }
     }
     ready.helpers = ir.dup(p.helpers)
-    if list.is_empty(deferred) {
+    // The ordered walk lowers any outstanding rows in the caller's program.
+    if list.len(deferred) < PARALLEL_MIN_JOBS {
         return take ready
     }
     let p_index2 = match view batch.next.prior {
