@@ -1894,6 +1894,215 @@ fn native_key(w: Writer, k: u64, head: bool) -> Option[NativeKey] {
     Some(NativeKey(selector: x, tag: tag, key: key, yes: yes.target, no: no.target))
 }
 
+type NativeFact: plain {
+    tag: u32,
+    key: u64,
+    same: bool,
+}
+
+fn native_fact(facts: List[NativeFact], tag: u32, key: u64) -> Option[bool] {
+    for f in facts {
+        if f.tag == tag {
+            if f.same {
+                return Some(f.key == key)
+            }
+            if f.key == key {
+                return Some(false)
+            }
+        }
+    }
+    None
+}
+
+fn native_fail_edge(inst: source.closed_ops.Inst) -> Option[u32] {
+    match inst {
+        Unary(_, _, _, fail) => fail,
+        Binary(_, _, _, _, fail) => fail,
+        Locate(_, fail) => fail,
+        Call(_, _, _, _, fail) => fail,
+        Drop(_, _, fail) => fail,
+        Step(fail) => fail,
+        Point(fail) => fail,
+        SeqTruncate(_, _, _, fail) => fail,
+        IsolateCatchCauses(_, fail) => fail,
+        IsolateFailCauses(_, fail) => fail,
+        Count(_, fail) => fail,
+        _ => None,
+    }
+}
+
+// Whether every stored word survives `inst`.
+fn native_reads_only(inst: source.closed_ops.Inst) -> bool {
+    match inst {
+        Const(..)
+            | Static(..)
+            | Compare(..)
+            | Convert(..)
+            | Locate(..)
+            | Load(..)
+            | Address(..)
+            | TagRead(..) => true,
+        Call(PrimitiveCall(code, _), ..) => code == NATIVE_TEXT_TEST,
+        _ => false,
+    }
+}
+
+fn native_targets(term: source.closed_ops.Term) -> List[u32] {
+    let mut out: List[u32] = ir.empty_list()
+    match term {
+        Jump(e) => ir.push(mut out, e.target),
+        Branch(_, yes, no) => {
+            ir.push(mut out, yes.target)
+            ir.push(mut out, no.target)
+        },
+        Switch(_, arms, other) => {
+            for arm in arms {
+                ir.push(mut out, arm.edge.target)
+            }
+            ir.push(mut out, other.target)
+        },
+        Raise(_, Some(fail)) => ir.push(mut out, fail),
+        _ => {},
+    }
+    take out
+}
+
+// The block that `facts` lead to from `to`, past tag tests that they already answer.
+fn native_past(w: Writer, facts: List[NativeFact], to: u32) -> u32 {
+    let mut at = to
+    for _ in 0u64 .. list.len(w.blocks) {
+        let Some(k) = native_key(w, int.widen(at), false) else {
+            return at
+        }
+        if k.tag == check.NONE {
+            return at
+        }
+        let Some(same) = native_fact(facts, k.tag, k.key) else {
+            return at
+        }
+        at = if same {
+            k.yes
+        } else {
+            k.no
+        }
+    }
+    at
+}
+
+// One edge into `at` is gone. A block without any loses its own edges.
+fn native_unlink(w: Writer, mut entries: List[u32], at: u32) {
+    let mut gone: List[u32] = [at]
+    while let Some(k) = ir.pop(mut gone) {
+        let i: u64 = int.widen(k)
+        entries[i] -= 1
+        if entries[i] == 0 {
+            for to in native_targets(w.blocks[i].term) {
+                ir.push(mut gone, to)
+            }
+        }
+    }
+}
+
+// A nested pattern that refuses a payload enters the next arm with the tag still known.
+// Follow each path that only reads and bypass the tests of a tag it has already tested.
+fn native_known_tags(mut w: Writer) -> bool {
+    let count = list.len(w.blocks)
+    let mut tests = 0u64
+    for i in 0u64 .. count {
+        if let Some(k) = native_key(w, i, true) && k.tag != check.NONE {
+            tests += 1
+        }
+    }
+    if tests < 2 {
+        return false
+    }
+    let mut entries: List[u32] = ir.empty_list()
+    ir.fill(mut entries, count, 0u32)
+    entries[0] = 2
+    for block in w.blocks {
+        for to in native_targets(block.term) {
+            entries[int.widen(to)] += 1
+        }
+        for inst in block.insts {
+            if let Some(fail) = native_fail_edge(inst) {
+                entries[int.widen(fail)] += 2
+            }
+        }
+        if let Raise(_, Some(fail)) = block.term {
+            entries[int.widen(fail)] += 2
+        }
+    }
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, count, false)
+    let mut changed = false
+    let mut joins: List[u32] = [0u32]
+    let mut paths: List[(u32, List[NativeFact])] = ir.empty_list()
+    while !list.is_empty(paths) || !list.is_empty(joins) {
+        if list.is_empty(paths) {
+            let Some(at) = ir.pop(mut joins) else {
+                break
+            }
+            ir.push(mut paths, (at, ir.empty_list()))
+        }
+        let Some((at, take known)) = ir.pop(mut paths) else {
+            break
+        }
+        let i: u64 = int.widen(at)
+        if seen[i] {
+            continue
+        }
+        seen[i] = true
+        let mut facts = take known
+        for inst in w.blocks[i].insts {
+            if !native_reads_only(inst) {
+                ir.clear(mut facts)
+            }
+        }
+        let tested = native_key(w, i, true)
+        let targets = native_targets(w.blocks[i].term)
+        for j in 0u64 .. list.len(targets) {
+            let mut leaves = ir.dup(facts)
+            if let Some(k) = tested && k.tag != check.NONE && list.len(leaves) < 64 {
+                ir.push(mut leaves, NativeFact(tag: k.tag, key: k.key, same: j == 0))
+            }
+            let old = targets[j]
+            let bare = match w.blocks[i].term {
+                Jump(e) => list.is_empty(e.args),
+                Branch(_, yes, no) => list.is_empty(yes.args) && list.is_empty(no.args),
+                _ => false,
+            }
+            let to = if bare {
+                native_past(w, leaves, old)
+            } else {
+                old
+            }
+            if to != old {
+                changed = true
+                entries[int.widen(to)] += 1
+                w.blocks[i].term = match w.blocks[i].term {
+                    Branch(
+                        test,
+                        yes,
+                        no,
+                    ) => if j == 0 {
+                        source.closed_ops.Branch(test, edge_to(to), edge_to(no.target))
+                    } else {
+                        source.closed_ops.Branch(test, edge_to(yes.target), edge_to(to))
+                    },
+                    _ => source.closed_ops.Jump(edge_to(to)),
+                }
+                native_unlink(w, mut entries, old)
+            }
+            if entries[int.widen(to)] == 1 {
+                ir.push(mut paths, (to, take leaves))
+            } else {
+                ir.push(mut joins, to)
+            }
+        }
+    }
+    changed
+}
+
 fn native_switches(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1904,7 +2113,7 @@ fn native_switches(
         return false
     }
     let mut covered: Map[u32, bool] = map.new()
-    let mut unreachable = false
+    let mut unreachable = native_known_tags(mut w)
     for i in 0u64 .. list.len(w.blocks) {
         if let Unreachable = w.blocks[i].term {
             unreachable = true
