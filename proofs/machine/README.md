@@ -106,8 +106,10 @@ hirsel optimize extract app member.is_power_of_two --release -o draft
 cp draft/evidence.json proofs/machine/HirselMachine/is_power_of_two.json
 ```
 
-Git ignores that file. `load_subject` reads it, but Lake doesn't notice when it changes, so then also touch
-the module. Edit `draft/function.s`, and prove `Implements` for its bytes. Then export the theorem
+Git ignores that file. `load_subject` reads it, and the [lakefile](lakefile.toml) names it as an input, so
+Lake checks the proof again when it changes. List the evidence of your own proofs there too.
+`HirselMachine.Consumers` also needs `total.json` and `scan.json`, which are made below.
+Edit `draft/function.s`, and prove `Implements` for its bytes. Then export the theorem
 after the names in [`shared-roots`](shared-roots), and pack it:
 
 ```bash
@@ -242,7 +244,6 @@ od -An -v -tx1 scan.bin | awk '{
 }' >> draft/function.s
 cp draft/evidence.json proofs/machine/HirselMachine/scan.json
 cd proofs/machine
-touch HirselMachine/Scan.lean
 lake build HirselMachine.Consumers
 lake env leanexport HirselMachine.Shared -- $(cat shared-roots) > ../../shared.ndjson
 lake env leanexport HirselMachine.Consumers -- $(cat shared-roots) HirselMachine.scan_runs \
