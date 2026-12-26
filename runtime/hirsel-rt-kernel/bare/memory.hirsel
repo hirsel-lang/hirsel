@@ -23,7 +23,9 @@ type SlabInbox {
 
 type PageCache {
     slabs: Inline[u64, 8],
-    payers: Inline[u64, 32]
+    payers: Inline[u64, 32],
+    blocks: Inline[u64, 8],
+    double_blocks: Inline[u64, 4]
 }
 
 type Allocation {
@@ -96,11 +98,17 @@ fn aligned(p: u64, a: u64) -> u64 noalloc {
 // have no context and always unmap. An exchange transfers the entire mapping.
 @private_kernel
 fn cache_range(cache: u64, size: u64) -> Pair noalloc {
-    let middle = cache + rt.offset_of(PageCache, payers)
+    let payers = cache + rt.offset_of(PageCache, payers)
+    let blocks = cache + rt.offset_of(PageCache, blocks)
+    let doubles = cache + rt.offset_of(PageCache, double_blocks)
     if size == 65536 {
-        Pair(first: cache, second: middle)
+        Pair(first: cache, second: payers)
+    } else if size == bytes[GrantAccount] {
+        Pair(first: payers, second: blocks)
+    } else if size == 4096 {
+        Pair(first: blocks, second: doubles)
     } else {
-        Pair(first: middle, second: cache + bytes[PageCache])
+        Pair(first: doubles, second: cache + bytes[PageCache])
     }
 }
 
@@ -120,14 +128,6 @@ fn take_page(cache: u64, size: u64) -> u64 noalloc {
     if p == 0 {
         pages(size)
     } else {
-        p
-    }
-}
-
-@private_kernel
-fn recycle_page(cache: u64, p: u64, size: u64) noalloc {
-    let mut kept = false
-    if cache != 0 {
         rt.zero(
             p,
             if size == 65536 {
@@ -136,6 +136,14 @@ fn recycle_page(cache: u64, p: u64, size: u64) noalloc {
                 size
             },
         )
+        p
+    }
+}
+
+@private_kernel
+fn recycle_page(cache: u64, p: u64, size: u64) noalloc {
+    let mut kept = false
+    if cache != 0 {
         let slots = cache_range(cache, size)
         let mut at = slots.first
         while !kept && at < slots.second {
@@ -149,22 +157,24 @@ fn recycle_page(cache: u64, p: u64, size: u64) noalloc {
 }
 
 @private_kernel
-fn drain_pages(cache: u64) noalloc {
-    let mut at = cache
-    while at < cache + bytes[PageCache] {
+fn drain_range(cache: u64, size: u64) noalloc {
+    let slots = cache_range(cache, size)
+    let mut at = slots.first
+    while at < slots.second {
         let p = rt.load64(at)
         if p != 0 {
-            unmap(
-                p,
-                if at < cache + rt.offset_of(PageCache, payers) {
-                    65536
-                } else {
-                    bytes[GrantAccount]
-                },
-            )
+            unmap(p, size)
         }
         at = at + 8
     }
+}
+
+@private_kernel
+fn drain_pages(cache: u64) noalloc {
+    drain_range(cache, 65536)
+    drain_range(cache, bytes[GrantAccount])
+    drain_range(cache, 4096)
+    drain_range(cache, 8192)
 }
 
 @private_kernel
@@ -333,46 +343,61 @@ fn open_slab(ctx: u64, full: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn small(ctx: u64) -> u64 noalloc {
-    let s = rt.borrow(Context, ctx).slab
-    let mut p = 0
-    if s != 0 {
-        let slab = rt.borrow_mut(DirectSlab, s)
-        p = slab.local_free
-        let inbox = s + bytes[DirectSlab] + rt.offset_of(SlabInbox, head)
-        if p == 0 && rt.atomic_load64(inbox, Acquire) != 0 {
-            p = returned_slots(s)
-        }
-        if p != 0 {
-            slab.local_free = rt.load64(p)
-        } else if slab.cursor < 65536 {
-            p = s + slab.cursor
-            slab.cursor = slab.cursor + 256
-        }
+fn mapped_block(ctx: u64, n: u64, a: u64) -> u64 noalloc {
+    if a == 0 || a > 0x4000000000000000 || n > 0x7fffffffffffffdf - a {
+        stop_memory()
     }
-    if p == 0 {
-        p = open_slab(ctx, s)
+    let size = n + a + bytes[BlockHeader]
+    let base = if size <= 8192 && ctx != 0 {
+        take_page(rt.borrow(Context, ctx).page_cache, aligned(size, 4096))
+    } else {
+        pages(size)
     }
-    let header = rt.borrow_mut(BlockHeader, p)
-    header.base = rt.borrow(Context, ctx).slab
-    header.flags = 0
-    p + bytes[BlockHeader]
+    let p = aligned(base + bytes[BlockHeader], a)
+    rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, base), base)
+    rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, flags), size)
+    p
 }
 
 @private_kernel
 fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
     let mut p = 0
     if n <= 224 && a <= 32 && ctx != 0 {
-        p = small(ctx)
-    } else {
-        if a == 0 || a > 0x4000000000000000 || n > 0x7fffffffffffffdf - a {
-            stop_memory()
+        let mut s = rt.borrow(Context, ctx).slab
+        if s != 0 {
+            p = rt.load64(s + rt.offset_of(DirectSlab, local_free))
+            if p == 0 {
+                let inbox = s + bytes[DirectSlab] + rt.offset_of(SlabInbox, head)
+                if rt.atomic_load64(inbox, Acquire) != 0 {
+                    p = returned_slots(s)
+                }
+            }
+            if p != 0 {
+                rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(p))
+            } else {
+                let slab = rt.borrow_mut(DirectSlab, s)
+                if slab.cursor < 65536 {
+                    p = s + slab.cursor
+                    slab.cursor = slab.cursor + 256
+                }
+            }
         }
-        let size = n + a + bytes[BlockHeader]
-        let base = pages(size)
-        p = aligned(base + bytes[BlockHeader], a)
-        rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, base), base)
-        rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, flags), size)
+        if p == 0 {
+            p = open_slab(ctx, s)
+            s = rt.borrow(Context, ctx).slab
+        }
+        rt.store64(p + rt.offset_of(BlockHeader, base), s)
+        rt.store64(p + rt.offset_of(BlockHeader, flags), 0)
+        p = p + bytes[BlockHeader]
+        if n > 128 {
+            rt.zero(p, 224)
+        } else if n > 64 {
+            rt.zero(p, 128)
+        } else {
+            rt.zero(p, 64)
+        }
+    } else {
+        p = mapped_block(ctx, n, a)
     }
     rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, charge), charge)
     rt.store64(p - bytes[BlockHeader] + rt.offset_of(BlockHeader, payer), payer)
@@ -395,9 +420,6 @@ fn discard(p: u64) noalloc {
         )
     }
     if n == 0 {
-        if flags == 0 {
-            rt.zero(p, 224)
-        }
         let slot = p - bytes[BlockHeader]
         let current = rt.tls_get()
         let inbox = s + bytes[DirectSlab]
@@ -417,6 +439,13 @@ fn discard(p: u64) noalloc {
                 seen = rt.atomic_cas64(head, first, slot, AcqRel)
             }
             drop_slab_refs(s, 1, 0)
+        }
+    } else if n <= 8192 {
+        let current = rt.tls_get()
+        if current != 0 && (current & 1) == 0 {
+            recycle_page(rt.borrow(Context, current).page_cache, s, aligned(n, 4096))
+        } else {
+            unmap(s, n)
         }
     } else {
         unmap(s, n)
