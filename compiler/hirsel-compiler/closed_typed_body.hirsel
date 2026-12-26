@@ -343,46 +343,132 @@ pub fn encode_typed_program(p: source.closed_ops.TypedProgram) -> Bytes {
     section_bytes(row)
 }
 
-fn scalar_call(kind: u8, target: u32) -> bool {
-    if kind == check.WRAPPING {
-        return target == int.widen(source.syntax.ADD)
-            || target == int.widen(source.syntax.SUB)
-            || target == int.widen(source.syntax.MUL)
-    }
-    scalar_intrinsic(kind)
-        || kind == check.SATURATING
-        || kind == check.SAME_WORDS
-        || kind == check.TRUNCATE
-        || kind == check.NARROW
-        || kind == check.LEADING_ZEROS
-        || kind == check.TRAILING_ZEROS
-        || kind == check.COUNT_ONES
-        || kind == check.REVERSE
+pkg type NativeAssertion: plain {
+    ty: u32,
+    op: u8,
+    constants: Option[(u64, u64)],
 }
 
-pkg fn scalar_body(m: source.syntax.Module, c: check.Checked, index: u64) -> bool {
+pkg type NativeBody {
+    body: source.closed_ops.TypedBody,
+    rows: List[u32],
+    functions: List[u32],
+    literals: List[u64],
+    assertions: Map[u32, NativeAssertion],
+}
+
+fn native_type(m: source.syntax.Module, c: check.Checked, mut ids: Indices, t: u32) -> bool {
+    if empty_type(t) || result.is_ok(pack_export.scalar(t)) || ir.map_contains(ids.fixed, t) {
+        return true
+    }
+    if int.widen(t) >= list.len(c.tys) {
+        return false
+    }
+    match c.tys[int.widen(t)] {
+        types.StaticFnOf(ft) => return result.is_ok(descriptor_layout(c, mut ids, t, ft)),
+        types.CallableOf(..) => {
+            if types.callable_scope(c.tys, t) != Some(source.syntax.PLAIN)
+                || result.is_err(scope_signature(c, mut ids, t)) {
+                return false
+            }
+            return result.is_ok(scoped_layout(mut ids, t, false))
+        },
+        _ => {},
+    }
+    if !types.plain(m, c.tys, c.field_ty, t)
+        || types.has_view_field(m, c.tys, t)
+        || result.is_err(include_type(m, c, mut ids, t)) {
+        return false
+    }
+    ir.map_contains(ids.fixed, t)
+}
+
+fn native_signature(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    index: u64,
+) -> bool {
     let sig = view c.signatures[index]
-    if result.is_err(pack_export.scalar(sig.result)) {
+    if anchored(m, ir.narrow(index)) || !native_type(m, c, mut ids, sig.result) {
         return false
     }
     for k in 0u64 .. list.len(sig.params) {
-        if sig.modes[k] != source.syntax.PLAIN || result.is_err(pack_export.scalar(sig.params[k])) {
+        let t = sig.params[k]
+        if !native_type(m, c, mut ids, t) {
+            return false
+        }
+        if sig.modes[k] == source.syntax.MUT
+            && !empty_type(t)
+            && option.is_none(declared(c, ids, t))
+            && result.is_err(scalar_pointer(m, c, mut ids, t)) {
             return false
         }
     }
+    true
+}
+
+fn native_operation(kind: u8) -> bool {
+    numeric_member(kind)
+        || kind == check.WORK_STEPS
+        || kind == check.FUNCTION
+        || kind == check.RECORD
+        || kind == check.VARIANT
+        || kind == check.TAG_IS
+        || kind == check.ASSERT
+        || kind == check.FAIL
+        || kind == check.REPLACE
+        || kind == check.UNWRAP
+        || kind == check.UNWRAP_OR
+        || kind == check.ORDER
+        || kind == check.COMPARE_ORDER
+        || kind == check.LIST_SWAP
+        || kind == check.SAME_WORDS
+}
+
+fn native_bindings(
+    m: source.syntax.Module,
+    c: check.Checked,
+    index: u64,
+    mut ids: Indices,
+    mut literals: List[u64],
+    mut assertions: Map[u32, NativeAssertion],
+) -> bool {
+    if !native_signature(m, c, mut ids, index) {
+        return false
+    }
     let mut pending: List[source.syntax.ExprId] = [m.functions[index].body]
-    while let Some(x) = list.pop(mut pending) {
+    while let Some(x) = ir.pop(mut pending) {
         let i: u64 = int.widen(x.index)
         let t = c.types[i]
-        if (t != types.UNIT && result.is_err(pack_export.scalar(t)))
-            || map.len(c.coverage) != 0 && map.contains(c.coverage, x.index) {
+        let kind = c.kind[i]
+        if map.len(c.coverage) != 0 && map.contains(c.coverage, x.index) {
             return false
         }
-        if c.kind[i] == check.LOCAL || c.constant[i] && c.kind[i] != check.NARROW {
+        if t == types.STRING {
+            if !ir.map_contains(ids.strings, x.index) {
+                return false
+            }
+            continue
+        }
+        if !native_type(m, c, mut ids, t) {
+            return false
+        }
+        if kind == check.LOCAL || c.constant[i] && kind != check.NARROW {
+            continue
+        }
+        if kind == check.FUNCTION_VALUE {
+            if let types.StaticFnOf(ft) = c.tys[int.widen(t)] {
+                ir.map_insert(mut ids.descriptor_ids, (c.target[i], ft), c.target[i])
+            } else {
+                ir.map_insert(mut ids.wrappers, (c.target[i], t), c.target[i])
+            }
             continue
         }
         match source.syntax.expr(m, x) {
             Unit(..) => {}
+            Continue(..) => {}
+            Name(..) | Field(..) if kind == check.VARIANT => {}
             Block(
                 stmts: stmts,
                 tail: tail,
@@ -390,74 +476,133 @@ pkg fn scalar_body(m: source.syntax.Module, c: check.Checked, index: u64) -> boo
                 ..,
             ) if label == source.syntax.NO_TOKEN => {
                 if let Some(v) = tail {
-                    list.push(mut pending, v)
+                    ir.push(mut pending, v)
                 }
                 for k in check.low(stmts) .. check.high(stmts) {
                     match m.stmts[k] {
-                        Let(value: v, ..) | Eval(v) => list.push(mut pending, v),
+                        Let(value: v, ..) | Eval(v) => ir.push(mut pending, v),
                         Assign(target: a, value: v, ..) => {
-                            if c.kind[int.widen(a.index)] != check.LOCAL {
-                                return false
-                            }
-                            list.push(mut pending, a)
-                            list.push(mut pending, v)
+                            ir.push(mut pending, a)
+                            ir.push(mut pending, v)
                         },
                     }
                 }
             },
-            Ascribe(value: v, ..) | Unary(operand: v, ..) => list.push(mut pending, v),
-            Binary(left: a, right: b, ..) => {
-                list.push(mut pending, a)
-                list.push(mut pending, b)
+            Ascribe(value: v, ..)
+                | Unary(operand: v, ..)
+                | Repeat(value: v, ..)
+                | Try(value: v, ..)
+                | Field(base: v, ..) => ir.push(mut pending, v),
+            Moved(
+                operand: v,
+                mode: mode,
+                ..,
+            ) if mode != source.syntax.VIEW => ir.push(mut pending, v),
+            Binary(left: a, right: b, ..) | Index(base: a, index: b, ..) => {
+                ir.push(mut pending, a)
+                ir.push(mut pending, b)
             },
             If(condition: a, yes: b, no: other, ..) => {
-                list.push(mut pending, a)
-                list.push(mut pending, b)
+                ir.push(mut pending, a)
+                ir.push(mut pending, b)
                 if let Some(v) = other {
-                    list.push(mut pending, v)
+                    ir.push(mut pending, v)
                 }
             },
             While(condition: a, body: b, limit: None, ..) => {
-                list.push(mut pending, a)
-                list.push(mut pending, b)
+                ir.push(mut pending, a)
+                ir.push(mut pending, b)
             },
-            For(pattern: p, iter: r, body: b, ..) => {
+            Loop(body: b, limit: None, ..) => ir.push(mut pending, b),
+            Return(value: v, ..) | Break(value: v, ..) => {
+                if let Some(arg) = v {
+                    ir.push(mut pending, arg)
+                }
+            },
+            For(iter: r, body: b, ..) => {
                 let Interval(low: lo, high: hi, ..) = source.syntax.expr(m, r) else {
                     return false
                 }
-                let at: u64 = int.widen(p.index)
-                if c.pat_kind[at] != patterns.P_WILD
-                    && (
-                        c.pat_kind[at] != patterns.P_BIND
-                            || c.local_binding[int.widen(c.pat_target[at])] != check.Immutable
-                    ) {
-                    return false
-                }
-                list.push(mut pending, lo)
-                list.push(mut pending, hi)
-                list.push(mut pending, b)
+                ir.push(mut pending, lo)
+                ir.push(mut pending, hi)
+                ir.push(mut pending, b)
             },
             Match(subject: v, arms: arms, ..) => {
-                let subject = c.types[int.widen(v.index)]
-                if !types.is_integer(subject) && subject != types.BOOL && subject != types.CHAR {
-                    return false
-                }
-                list.push(mut pending, v)
+                ir.push(mut pending, v)
                 for k in check.low(arms) .. check.high(arms) {
                     let arm = m.arms[k]
-                    let p = c.pat_kind[int.widen(arm.pattern.index)]
-                    if p != patterns.P_VALUE && p != patterns.P_WILD && p != patterns.P_RANGE {
-                        return false
-                    }
                     if let Some(g) = arm.guard {
-                        list.push(mut pending, g)
+                        ir.push(mut pending, g)
                     }
-                    list.push(mut pending, arm.body)
+                    ir.push(mut pending, arm.body)
                 }
             },
-            Call(args: args, ..) if scalar_call(c.kind[i], c.target[i]) => {
+            Tuple(items: args, ..) | Elements(items: args, ..) | Call(args: args, ..) => {
+                if let Call(..) = source.syntax.expr(m, x) {
+                    if !native_operation(kind) {
+                        return false
+                    }
+                    if kind == check.FUNCTION {
+                        let target = c.target[i]
+                        let at: u64 = int.widen(target)
+                        if !ir.map_contains(ids.functions, target) {
+                            if at >= list.len(m.functions)
+                                || check.signature_only(m.functions[at])
+                                || !native_signature(m, c, mut ids, at) {
+                                return false
+                            }
+                            let row: u32 = ir.narrow(list.len(ids.member_functions))
+                            ir.map_insert(mut ids.functions, target, row)
+                            ir.push(mut ids.member_functions, target)
+                            ir.push(mut ids.units, m.functions[at].unit)
+                            ir.push(
+                                mut ids.steps,
+                                check.BodySteps(
+                                    entry: false,
+                                    caller: false,
+                                    turns: false,
+                                    probe: false,
+                                ),
+                            )
+                        }
+                    }
+                    if kind == check.ASSERT && args.len == 1
+                        || kind == check.ORDER && c.target[i] == 2
+                        || kind == check.FLOAT_CALL && c.target[i] / 256 == 22 {
+                        let mut detail = NativeAssertion(ty: types.NO_TYPE, op: 0, constants: None)
+                        if kind == check.ASSERT && c.target[i] != check.NONE {
+                            let arg = check.arg(m, args, 0).value
+                            if let Binary(
+                                op: op,
+                                left: a,
+                                right: b,
+                                ..,
+                            ) = source.syntax.expr(m, arg) {
+                                detail.ty = c.target[i]
+                                detail.op = op
+                                let u: u64 = int.widen(a.index)
+                                let v: u64 = int.widen(b.index)
+                                if c.constant[u] && c.constant[v] {
+                                    detail.constants = Some((c.bits[u], c.bits[v]))
+                                }
+                            }
+                        }
+                        ir.map_insert(mut assertions, source.syntax.expr_span(m, x).start, detail)
+                    }
+                    if kind == check.FAIL || kind == check.ASSERT && args.len == 2 {
+                        let msg = m.args[check.high(args) - 1].value
+                        let Literal(..) = source.syntax.expr(m, msg) else {
+                            return false
+                        }
+                        static_text(c, mut ids, msg)
+                        ir.push(mut literals, c.bits[int.widen(msg.index)])
+                    }
+                }
                 for k in check.low(args) .. check.high(args) {
-                    list.push(mut pending, m.args[k].value)
+                    if m.args[k].mode == source.syntax.VIEW {
+                        return false
+                    }
+                    ir.push(mut pending, m.args[k].value)
                 }
             },
             _ => return false,
@@ -466,19 +611,79 @@ pkg fn scalar_body(m: source.syntax.Module, c: check.Checked, index: u64) -> boo
     true
 }
 
-pkg fn typed_scalar_body(
+fn native_rows(ids: Indices) -> List[u32] {
+    let mut rows: List[u32] = ir.empty_list()
+    ir.fill(mut rows, list.len(ids.rows), types.NO_TYPE)
+    for (ty, layout) in ids.fixed {
+        rows[int.widen(layout.row)] = ty
+    }
+    for (ty, row) in ids.pointers {
+        rows[int.widen(row)] = ty
+    }
+    take rows
+}
+
+fn native_assertion_args(mut w: Writer, assertions: Map[u32, NativeAssertion]) {
+    if map.is_empty(assertions) {
+        return
+    }
+    for i in 0u64 .. list.len(w.blocks) {
+        let Branch(test, yes, no) = w.blocks[i].term else {
+            continue
+        }
+        let target = no.target
+        let j: u64 = int.widen(target)
+        let Raise(RaiseUnwrap(None), None) = w.blocks[j].term else {
+            continue
+        }
+        let Some(detail) = ir.map_get(assertions, w.term_sites[j]) else {
+            continue
+        }
+        if detail.ty == types.NO_TYPE || detail.constants != None {
+            continue
+        }
+        let mut operands: Option[(u32, u32)] = None
+        for inst in w.blocks[i].insts {
+            if let Compare(result, _, x, y) = inst {
+                if result == test {
+                    operands = Some((x, y))
+                }
+            }
+        }
+        let Some((x, y)) = operands else {
+            continue
+        }
+        let pass = clone(yes)
+        let tx = w.values[int.widen(x)]
+        let ty = w.values[int.widen(y)]
+        let left = add_value(mut w, tx)
+        let right = add_value(mut w, ty)
+        w.blocks[j].params = [left, right]
+        w.blocks[i].term = source.closed_ops.Branch(test, take pass, edge_with(target, [x, y]))
+    }
+}
+
+pkg fn native_typed_body(
     m: source.syntax.Module,
     c: check.Checked,
     index: u64,
     take steps: check.BodySteps,
-) -> Result[source.closed_ops.TypedBody, String] {
+) -> Option[NativeBody] {
     let mut graph = pack_export.empty_graph()
     let id: u32 = ir.narrow(index)
-    list.push(mut graph.members, id)
+    ir.push(mut graph.members, id)
     let mut ids = body_indices(m, graph, EvalRun)
-    list.push(mut ids.units, m.functions[index].unit)
-    list.push(mut ids.steps, take steps)
-    let w = lower_body(
+    ids.static_string = 0
+    ir.push(mut ids.units, m.functions[index].unit)
+    ir.push(mut ids.steps, take steps)
+    let mut literals: List[u64] = ir.empty_list()
+    let mut assertions: Map[u32, NativeAssertion] = map.new()
+    if !native_bindings(m, c, index, mut ids, mut literals, mut assertions) {
+        return None
+    }
+    let Ok(
+        take w,
+    ) = lower_body(
         m,
         c,
         ids,
@@ -489,7 +694,24 @@ pkg fn typed_scalar_body(
         None,
         false,
         true,
-    )
-        ?=> |issue| normal_issue(m, c, issue)
-    Ok(writer_typed_body(take w, id, true) ?=> |issue| normal_issue(m, c, issue))
+    ) else {
+        return None
+    }
+    let mut w = take w
+    native_assertion_args(mut w, assertions)
+    let Ok(take body) = writer_typed_body(take w, id, true) else {
+        return None
+    }
+    Some(NativeBody(
+        body: take body,
+        rows: native_rows(ids),
+        functions: replace(mut ids.member_functions, ir.empty_list()),
+        literals: take literals,
+        assertions: take assertions,
+    ))
+}
+
+pkg fn scalar_body(m: source.syntax.Module, c: check.Checked, index: u64) -> bool {
+    let steps = check.BodySteps(entry: false, caller: false, turns: false, probe: false)
+    option.is_some(native_typed_body(m, c, index, take steps))
 }

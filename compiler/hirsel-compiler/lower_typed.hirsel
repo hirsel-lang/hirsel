@@ -2,6 +2,10 @@ fn typed_word(f: source.closed_ops.TypedBody, id: u32) -> u32 {
     let source.closed_ops.ScalarVal(s) = f.values[int.widen(id)] else {
         fail("non-scalar in scalar body")
     }
+    typed_scalar_type(s)
+}
+
+fn typed_scalar_type(s: u8) -> u32 {
     match s {
         0 => types.BOOL,
         1 => types.CHAR,
@@ -35,16 +39,142 @@ fn typed_operator(code: u8) -> u8 {
     }
 }
 
-fn typed_inst(
+fn typed_binary(mut l: Lower, t: u32, kind: u8, x: ir.ValueId, y: ir.ValueId) -> ir.ValueId {
+    if kind <= 9 {
+        return arithmetic(mut l, typed_operator(kind), t, x, y)
+    }
+    if types.is_float(t) {
+        return float_extreme(mut l, t, kind, x, y)
+    }
+    if kind == 15 {
+        return mul_wide(mut l, x, y)[0]
+    }
+    if kind == 14 {
+        let mask = constant(mut l, types.width(t) - 1)
+        let zero = constant(mut l, 0)
+        let neg = wrap(mut l, ir.Sub, zero, y)
+        let n = wrap(mut l, ir.BitAnd, y, mask)
+        let other = wrap(mut l, ir.BitAnd, neg, mask)
+        let full = constant(mut l, unsigned_max(t))
+        let bits = wrap(mut l, ir.BitAnd, x, full)
+        let a = unchecked_shift(mut l, ir.Shl, types.U64, bits, n)
+        let b = unchecked_shift(mut l, ir.Shr, types.U64, bits, other)
+        let both = wrap(mut l, ir.BitOr, a, b)
+        return truncate(mut l, both, t)
+    }
+    let test = compare(
+        mut l,
+        if kind == 10 {
+            ir.Lt
+        } else {
+            ir.Gt
+        },
+        t,
+        x,
+        y,
+    )
+    select(mut l, test, x, y)
+}
+
+fn typed_unary(mut l: Lower, t: u32, kind: u8, x: ir.ValueId) -> ir.ValueId {
+    if types.is_float(t) {
+        if kind == 6 {
+            return unsigned_part(mut l, t, x)
+        }
+        if kind == 7 {
+            return negate(mut l, t, x)
+        }
+        let name = match kind {
+            0 => "sqrt",
+            1 => "floor",
+            2 => "ceil",
+            3 => "trunc",
+            4 => "round",
+            5 => "round_even",
+            _ => fail("unknown typed float operation"),
+        }
+        return scalar_float(mut l, t, name, [x])
+    }
+    match kind {
+        7 => leading_zeros(mut l, x, t),
+        8 => trailing_zeros(mut l, x, t),
+        9 => count_ones(mut l, x, t),
+        10 => reverse_groups(mut l, t, x, 8),
+        11 => reverse_groups(mut l, t, x, 1),
+        _ => fail("unknown typed bit operation"),
+    }
+}
+
+fn typed_convert(
+    mut l: Lower,
+    from: u32,
+    to: u32,
+    mode: u8,
+    x: ir.ValueId,
+    flag: Option[u32],
+    mut vs: List[ir.ValueId],
+) -> ir.ValueId {
+    match (mode, flag) {
+        (0, None) => x,
+        (1, None) => truncate(mut l, x, to),
+        (2, Some(ok)) => {
+            let pair: List[ir.ValueId] = if to == types.CHAR {
+                let low = constant(mut l, 55296)
+                let high = constant(mut l, 57343)
+                let top = constant(mut l, 1114111)
+                let below = compare(mut l, ir.Lt, types.U64, x, low)
+                let above = compare(mut l, ir.Gt, types.U64, x, high)
+                let within = compare(mut l, ir.Le, types.U64, x, top)
+                let upper = wrap(mut l, ir.BitAnd, above, within)
+                let valid = wrap(mut l, ir.BitOr, below, upper)
+                [valid, wrap(mut l, ir.Mul, x, valid)]
+            } else {
+                try_narrow(mut l, x, from, to)
+            }
+            vs[int.widen(ok)] = pair[0]
+            pair[1]
+        },
+        (3, Some(status)) => {
+            let pair = float_to_int(mut l, to, from, x)
+            let one = constant(mut l, 1)
+            let zero = constant(mut l, 0)
+            let error = wrap(mut l, ir.Add, pair[1], one)
+            vs[int.widen(status)] = select(mut l, pair[0], error, zero)
+            select(mut l, pair[0], zero, pair[1])
+        },
+        (4, None) => float_from_int(mut l, from, to, x),
+        (5, None) => if types.is_float(to) {
+            scalar_float(mut l, to, "canonical", [x])
+        } else {
+            x
+        },
+        (6, None) => scalar_float(
+            mut l,
+            from,
+            if from == types.F32 {
+                "widen"
+            } else {
+                "narrow"
+            },
+            [x],
+        ),
+        _ => fail("unknown typed conversion"),
+    }
+}
+
+fn typed_scalar(
     mut l: Lower,
     f: source.closed_ops.TypedBody,
     inst: source.closed_ops.Inst,
     mut vs: List[ir.ValueId],
-    slots: List[u32],
-) -> Result[(), String] {
+) -> bool {
     match inst {
         Const(dst, bits) => {
-            let t = typed_word(f, dst)
+            let t = if let ScalarVal(_) = f.values[int.widen(dst)] {
+                typed_word(f, dst)
+            } else {
+                types.U64
+            }
             let word = if types.is_integer(t) {
                 rw_extend(bits, int_type(t))
             } else {
@@ -52,7 +182,7 @@ fn typed_inst(
             }
             vs[int.widen(dst)] = constant(mut l, word)
         },
-        Unary(dst, kind, a, None) => {
+        Unary(dst, kind, a, _) => {
             let t = typed_word(f, dst)
             let x = vs[int.widen(a)]
             vs[int.widen(dst)] = match kind {
@@ -65,13 +195,13 @@ fn typed_inst(
                     let mask = constant(mut l, check.invert_mask(t))
                     binary_op(mut l, ir.BitXor, t, x, mask)
                 },
-                _ => return Error("unsupported scalar unary operation"),
+                _ => fail("unknown typed unary operation"),
             }
         },
-        Binary(dst, kind, a, b, None) => {
+        Binary(dst, kind, a, b, _) => {
             let x = vs[int.widen(a)]
             let y = vs[int.widen(b)]
-            vs[int.widen(dst)] = arithmetic(mut l, typed_operator(kind), typed_word(f, dst), x, y)
+            vs[int.widen(dst)] = typed_binary(mut l, typed_word(f, dst), kind, x, y)
         },
         Compare(dst, kind, a, b) => {
             let t = typed_word(f, a)
@@ -86,57 +216,503 @@ fn typed_inst(
             }
         },
         Convert(dst, flag, a, mode) => {
-            let t = typed_word(f, dst)
             let x = vs[int.widen(a)]
-            let result = match (mode, flag) {
-                (0, None) => x,
-                (1, None) => truncate(mut l, x, t),
-                (2, Some(ok)) => {
-                    let pair = try_narrow(mut l, x, typed_word(f, a), t)
-                    vs[int.widen(ok)] = pair[0]
-                    pair[1]
-                },
-                _ => return Error("unsupported scalar conversion"),
-            }
+            let result = typed_convert(
+                mut l,
+                typed_word(f, a),
+                typed_word(f, dst),
+                mode,
+                x,
+                flag,
+                mut vs,
+            )
             vs[int.widen(dst)] = result
         },
-        IntOp(dst, None, kind, mode, a, b) => {
+        IntOp(dst, flag, kind, mode, a, b) => {
             let x = vs[int.widen(a)]
             let y = vs[int.widen(b)]
             let op = typed_operator(kind)
             let t = typed_word(f, dst)
-            vs[int.widen(dst)] = match mode {
-                0 => {
+            let result = match (mode, flag) {
+                (0, None) => {
                     let wide = wrap(mut l, arith(op), x, y)
                     truncate(mut l, wide, t)
                 },
-                1 => saturating(mut l, op, t, x, y),
-                _ => return Error("unsupported scalar integer operation"),
+                (1, None) => saturating(mut l, op, t, x, y),
+                (2, Some(over)) => {
+                    let pair = checked(mut l, op, t, x, y)
+                    let zero = constant(mut l, 0)
+                    vs[int.widen(over)] = compare(mut l, ir.Eq, types.BOOL, pair[0], zero)
+                    pair[1]
+                },
+                _ => fail("unknown typed integer operation"),
             }
+            vs[int.widen(dst)] = result
         },
         ScalarUnary(dst, kind, a) => {
             let x = vs[int.widen(a)]
-            let t = typed_word(f, a)
-            vs[int.widen(dst)] = match kind {
-                7 => leading_zeros(mut l, x, t),
-                8 => trailing_zeros(mut l, x, t),
-                9 => count_ones(mut l, x, t),
-                10 => reverse_groups(mut l, t, x, 8),
-                11 => reverse_groups(mut l, t, x, 1),
-                _ => return Error("unsupported scalar bit operation"),
-            }
+            vs[int.widen(dst)] = typed_unary(mut l, typed_word(f, a), kind, x)
         },
-        SlotLive(_) | SlotDead(_) | Locate(_, None) => {}
-        Load(dst, at, 0) => {
-            let a = slot_address(mut l, slots[int.widen(at)])
-            vs[int.widen(dst)] = load(mut l, a)
-        },
-        Store(at, x) => {
-            let a = slot_address(mut l, slots[int.widen(at)])
-            emit(mut l, ir.Store(address: a, value: vs[int.widen(x)]))
+        FloatFma(dst, a, b, c) => {
+            let args: List[ir.ValueId] = [vs[int.widen(a)], vs[int.widen(b)], vs[int.widen(c)]]
+            vs[int.widen(dst)] = scalar_float(mut l, typed_word(f, a), "mul_add", take args)
         },
         Step(None) => task_tick(mut l),
-        _ => return Error("unsupported instruction in scalar body"),
+        SlotLive(_) | SlotDead(_) => {}
+        _ => return false,
+    }
+    true
+}
+
+type TypedPlace {
+    base: ir.AddressBase,
+    at: u32,
+    packed: u32,
+    ty: u32,
+}
+
+fn typed_address(mut l: Lower, p: TypedPlace) -> ir.AddressId {
+    if p.packed != types.NO_TYPE {
+        let ir.ValueBase(ptr) = p.base else {
+            fail("missing inline element pointer")
+        }
+        return packed_address(mut l, ptr, p.packed)
+    }
+    aggregate_address(mut l, p.base, p.at)
+}
+
+fn typed_pointer(mut l: Lower, p: TypedPlace) -> ir.ValueId {
+    if p.at == 0 {
+        if let ir.ValueBase(ptr) = p.base {
+            return ptr
+        }
+    }
+    let a = typed_address(mut l, p)
+    let ptr = value(mut l)
+    emit(mut l, ir.Locate(result: ptr, address: a))
+    ptr
+}
+
+// Keep freshly constructed words in SSA so the result-convention probe sees them.
+// Only stores at fixed offsets in the current block can be forwarded.
+fn typed_words(mut l: Lower, p: TypedPlace, n: u64) -> List[ir.ValueId] {
+    if n >= WIDE {
+        let ptr = typed_pointer(mut l, p)
+        return read_words(mut l, ptr, 0, n)
+    }
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    ir.fill(mut out, n, ir.ValueId(id: check.NONE))
+    let Some(block) = l.cur else {
+        return ir.empty_list()
+    }
+    let mut k = list.len(l.drafts[int.widen(block)].insts)
+    let mut missing = n
+    while k != 0 && missing != 0 {
+        k -= 1
+        let inst = l.drafts[int.widen(block)].insts[k]
+        match inst {
+            ir.Store(address: id, value: v) => {
+                let a = l.addresses[int.widen(id.id)]
+                let offset = match (p.base, a.base) {
+                    (ir.SlotBase(dst), ir.SlotBase(src)) if a.steps.len == 0 => {
+                        if src.id > dst.id {
+                            continue
+                        }
+                        dst.id - src.id
+                    },
+                    (ir.ValueBase(dst), ir.ValueBase(src)) if dst == src && a.steps.len == 1 => {
+                        let ir.Field(at) = l.steps[int.widen(a.steps.start)] else {
+                            break
+                        }
+                        at
+                    },
+                    _ => break,
+                }
+                if offset < p.at {
+                    continue
+                }
+                let j: u64 = int.widen(offset - p.at)
+                if j < n && out[j].id == check.NONE {
+                    out[j] = v
+                    missing -= 1
+                }
+            },
+            ir.Drop(..) | ir.Call(..) => break,
+            _ => {},
+        }
+    }
+    for j in 0u64 .. n {
+        if out[j].id == check.NONE {
+            let a = aggregate_address(mut l, p.base, p.at + ir.narrow(j))
+            out[j] = load(mut l, a)
+        }
+    }
+    out
+}
+
+fn typed_type(rows: List[u32], slot: source.closed_ops.SlotType) -> u32 {
+    if let LayoutSlot(row) = slot {
+        return rows[int.widen(row)]
+    }
+    types.NO_TYPE
+}
+
+fn typed_width(m: source.syntax.Module, c: check.Checked, ty: u32) -> u64 {
+    if ty == types.NO_TYPE {
+        1
+    } else if ty == types.STRING {
+        3
+    } else {
+        words(m, c, ty)
+    }
+}
+
+fn typed_field(m: source.syntax.Module, c: check.Checked, t: u32, arm: u32, field: u32) -> u32 {
+    if t == types.EXIT || types.inline_parts(c.tys, t) != None {
+        return 0
+    }
+    let fields = types.payload(m, c.tys, c.field_ty, t, arm)
+    let mut at = if types.is_product(c.tys, t) {
+        0u64
+    } else {
+        1u64
+    }
+    for k in 0u64 .. int.widen(field) {
+        at += words(m, c, fields[k])
+    }
+    ir.narrow(at)
+}
+
+fn typed_locate(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    rows: List[u32],
+    addr: source.closed_ops.AddrSpec,
+    slots: List[u32],
+    vs: List[ir.ValueId],
+    places: List[TypedPlace],
+    origins: Map[u32, u32],
+) -> Result[TypedPlace, String] {
+    let k: u64 = int.widen(addr.base_id)
+    let t = typed_type(rows, addr.ty)
+    let mut p = if addr.base_kind == 2 {
+        places[k]
+    } else if addr.base_kind == 1 && ir.map_contains(origins, addr.base_id) {
+        let Some(id) = ir.map_get(origins, addr.base_id) else {
+            fail("missing typed address")
+        }
+        places[int.widen(id)]
+    } else {
+        let base = if addr.base_kind == 0 {
+            ir.SlotBase(ir.SlotId(id: slots[k]))
+        } else {
+            ir.ValueBase(vs[k])
+        }
+        TypedPlace(base: base, at: 0, packed: types.NO_TYPE, ty: t)
+    }
+    for step in addr.steps {
+        match step {
+            FieldStep(index) => {
+                p.at += typed_field(m, c, p.ty, 0, index)
+            },
+            VariantFieldStep(arm, index) => {
+                p.at += typed_field(m, c, p.ty, arm, index)
+            },
+            IndexStep(idx) | ElemStep(idx) => {
+                let Some((el, n)) = types.inline_parts(c.tys, p.ty) else {
+                    return Error("missing inline array layout")
+                }
+                let base = typed_pointer(mut l, p)
+                let packed = types.inline_packed_width(el)
+                let stride = if packed == 0 {
+                    words(m, c, el) * 8
+                } else {
+                    packed
+                }
+                let item = inline_element(mut l, base, vs[int.widen(idx)], stride, n)
+                p = TypedPlace(
+                    base: ir.ValueBase(item),
+                    at: 0,
+                    packed: inline_packed_element(el),
+                    ty: el,
+                )
+            },
+            OffsetStep(index) => {
+                let ptr = typed_pointer(mut l, p)
+                let at = wrap(mut l, ir.Add, ptr, vs[int.widen(index)])
+                let ValueSlot(ScalarVal(tag)) = addr.ty else {
+                    return Error("missing byte offset access type")
+                }
+                let word = typed_scalar_type(tag)
+                p = TypedPlace(
+                    base: ir.ValueBase(at),
+                    at: 0,
+                    packed: inline_packed_element(word),
+                    ty: word,
+                )
+            },
+            HeaderStep(field) => {
+                p.at += int.widen(field)
+            },
+            DerefStep => return Error("unexpected dereference of a plain place"),
+        }
+    }
+    p.ty = t
+    Ok(p)
+}
+
+fn typed_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: u32,
+    args: List[source.closed_ops.CallArg],
+    results: List[u32],
+    places: List[TypedPlace],
+    mut vs: List[ir.ValueId],
+) -> Result[(), String] {
+    let f: u64 = int.widen(target)
+    let sig = signature_of(c, mut l.program, f)
+    let n = if sig.result == types.NEVER {
+        0u64
+    } else {
+        words(m, c, sig.result)
+    }
+    let base = direct_base(mut l, target, n)
+    let mut prefix: List[ir.Arg] = ir.empty_list()
+    if base != check.NONE {
+        let a = slot_address(mut l, base)
+        ir.push(mut prefix, ir.ByAddress(a))
+    }
+    let mut values: List[List[ir.ValueId]] = ir.empty_list()
+    let mut indirect: List[bool] = ir.empty_list()
+    let mut copies: List[(ir.AddressId, ir.AddressId)] = ir.empty_list()
+    let mut j = if list.is_empty(results) && sig.result != types.UNIT && sig.result != types.NEVER {
+        1u64
+    } else {
+        0u64
+    }
+    let destination = j == 1
+    for i in 0u64 .. list.len(sig.params) {
+        let t = sig.params[i]
+        if t == types.UNIT || t == types.NEVER {
+            if by_address(m, c, sig, f, i) {
+                let slot = slots_for(mut l, 1)
+                let a = slot_address(mut l, slot)
+                ir.push(mut prefix, ir.ByAddress(a))
+            }
+            continue
+        }
+        let arg = args[j]
+        j += 1
+        let k: u64 = int.widen(arg.id)
+        if by_address(m, c, sig, f, i) {
+            if !arg.is_place {
+                return Error("missing typed argument place")
+            }
+            let p = places[k]
+            let a = typed_address(mut l, p)
+            if p.packed != types.NO_TYPE {
+                let slot = slots_for(mut l, 1)
+                let tmp = slot_address(mut l, slot)
+                let v = load(mut l, a)
+                emit(mut l, ir.Store(address: tmp, value: v))
+                ir.push(mut prefix, ir.ByAddress(tmp))
+                ir.push(mut copies, (a, tmp))
+            } else {
+                ir.push(mut prefix, ir.ByAddress(a))
+            }
+        } else if words(m, c, t) != 0 {
+            let v = if arg.is_place {
+                let a = typed_address(mut l, places[k])
+                load(mut l, a)
+            } else {
+                vs[k]
+            }
+            ir.push(mut values, [v])
+            ir.push(mut indirect, false)
+        }
+    }
+    if j != list.len(args) {
+        return Error("wrong native call arity")
+    }
+    if !destination
+        && list.len(results) == 1
+        && list.len(values) == list.len(sig.params)
+        && embeds(m, c, mut l, f)
+        && profitable_inline(m, c, mut l, f, values, indirect) {
+        let out = embedded(m, c, mut l, f, values, [], indirect)?
+        if l.cur != None {
+            vs[int.widen(results[0])] = one(out)
+        }
+        return Ok(())
+    }
+    header_argument(mut l, f, mut values, mut indirect)
+    let mut passed: List[ir.Arg] = ir.empty_list()
+    marshal_units(mut l, values, [], indirect, take prefix, mut passed)?
+    verifier_call(m, mut l, f)
+    let out = direct_result(mut l, target, n, base, take passed)
+    for (a, tmp) in copies {
+        let v = load(mut l, tmp)
+        emit(mut l, ir.Store(address: a, value: v))
+    }
+    if destination {
+        let p = places[int.widen(args[0].id)]
+        store_aggregate(mut l, p.base, int.widen(p.at), out)
+    } else if !list.is_empty(results) {
+        vs[int.widen(results[0])] = one(out)
+    }
+    Ok(())
+}
+
+fn typed_memory(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    native: closed.NativeBody,
+    inst: source.closed_ops.Inst,
+    mut vs: List[ir.ValueId],
+    slots: List[u32],
+    mut places: List[TypedPlace],
+    mut origins: Map[u32, u32],
+) -> Result[(), String] {
+    match inst {
+        Locate(id, None) => {
+            let k: u64 = int.widen(id)
+            let p = typed_locate(
+                m,
+                c,
+                mut l,
+                native.rows,
+                native.body.addresses[k],
+                slots,
+                vs,
+                places,
+                origins,
+            )?
+            places[k] = p
+        },
+        Address(dst, id) => {
+            let p = places[int.widen(id)]
+            vs[int.widen(dst)] = typed_pointer(mut l, p)
+            ir.map_insert(mut origins, dst, id)
+        },
+        Copy(dst, src, CopyWhole, _, _) | Exchange(dst, src) => {
+            let a = places[int.widen(dst)]
+            let b = places[int.widen(src)]
+            let n = typed_width(m, c, a.ty)
+            if n == 1 {
+                let to = typed_address(mut l, a)
+                let from = typed_address(mut l, b)
+                let x = load(mut l, from)
+                if let Exchange(..) = inst {
+                    let y = load(mut l, to)
+                    emit(mut l, ir.Store(address: from, value: y))
+                }
+                emit(mut l, ir.Store(address: to, value: x))
+            } else if n > 1 {
+                let x = typed_words(mut l, b, n)
+                if let Exchange(..) = inst {
+                    let y = typed_words(mut l, a, n)
+                    store_aggregate(mut l, b.base, int.widen(b.at), y)
+                }
+                store_aggregate(mut l, a.base, int.widen(a.at), x)
+            }
+        },
+        TagWrite(at, tag) => {
+            let p = places[int.widen(at)]
+            let v = constant(mut l, int.widen(tag))
+            let a = typed_address(mut l, p)
+            emit(mut l, ir.Store(address: a, value: v))
+            let n = typed_width(m, c, p.ty)
+            if n > 1 {
+                let zero = constant(mut l, 0)
+                let payload = aggregate_address(mut l, p.base, p.at + 1)
+                if n > 8 {
+                    let _ = fill_words(mut l, payload, n - 1, zero)
+                } else {
+                    for k in 1u32 .. ir.narrow::[u64, u32](n) {
+                        let dest = aggregate_address(mut l, p.base, p.at + k)
+                        emit(mut l, ir.Store(address: dest, value: zero))
+                    }
+                }
+            }
+        },
+        TagRead(dst, at) => {
+            let a = typed_address(mut l, places[int.widen(at)])
+            vs[int.widen(dst)] = load(mut l, a)
+        },
+        Call(DirectCall(row), _, args, results, None) => {
+            typed_call(
+                m,
+                c,
+                mut l,
+                native.functions[int.widen(row)],
+                args,
+                results,
+                places,
+                mut vs,
+            )?
+        },
+        Static(dst, index) => {
+            let header = literal_addr(mut l, native.literals[int.widen(index)])
+            vs[int.widen(dst)] = read_word(mut l, header, 0)
+        },
+        Call(PrimitiveCall(0, _), _, args, _, None) => {
+            if l.program.tasks {
+                let units = vs[int.widen(args[0].id)]
+                let Some(shift) = const_bits(l, vs[int.widen(args[1].id)]) else {
+                    return Error("missing work row shift")
+                }
+                let Some(weight) = const_bits(l, vs[int.widen(args[2].id)]) else {
+                    return Error("missing work row weight")
+                }
+                task_work(mut l, units, shift, weight)
+            }
+        },
+        Call(PrimitiveCall(5, _), _, args, results, None) => {
+            let data = vs[int.widen(args[0].id)]
+            let size = vs[int.widen(args[1].id)]
+            vs[int.widen(results[0])] = data
+            vs[int.widen(results[1])] = size
+        },
+        CarrierInit(at, CarrierRaw(ptr, len, cap)) => {
+            let p = places[int.widen(at)]
+            store_aggregate(
+                mut l,
+                p.base,
+                int.widen(p.at),
+                [vs[int.widen(ptr)], vs[int.widen(len)], vs[int.widen(cap)]],
+            )
+        },
+        CarrierInit(at, CarrierEmpty) => {
+            let p = places[int.widen(at)]
+            let zero = constant(mut l, 0)
+            store_aggregate(mut l, p.base, int.widen(p.at), [zero, zero, zero])
+        },
+        Function(dst, target) | Descriptor(dst, target) => {
+            vs[int.widen(dst)] = function_word(c, mut l, int.widen(target))
+        },
+        ClosureInit(at, code, env) => {
+            let p = places[int.widen(at)]
+            store_aggregate(
+                mut l,
+                p.base,
+                int.widen(p.at),
+                [vs[int.widen(code)], vs[int.widen(env)]],
+            )
+        },
+        _ => {
+            let mut encoded: Bytes = []
+            source.closed_ops.put_inst(mut encoded, inst, false)
+            let f = view m.functions[int.widen(native.body.signature)]
+            return Error(ir.cat3(
+                "unsupported plain operation ",
+                ir.int_text(encoded[0]),
+                ir.cat2(" in ", check.token_text(m, f.name)),
+            ))
+        },
     }
     Ok(())
 }
@@ -156,13 +732,78 @@ fn typed_edge(
     edge(mut l, blocks[int.widen(e.target)], args)
 }
 
-fn project_scalar(
+fn typed_raise(
     mut l: Lower,
-    f: source.closed_ops.TypedBody,
+    cause: source.closed_ops.RaiseCause,
+    places: List[TypedPlace],
+    vs: List[ir.ValueId],
+    assertion: bool,
+) {
+    let why = match cause {
+        RaiseBounds | RaiseUnwrap(None) if assertion => {
+            raise_assertion(mut l)
+            return
+        },
+        RaiseBounds => ir.Bounds,
+        RaiseUnwrap(None) => ir.Unwrap(None),
+        RaiseUnwrap(Some(at)) => ir.Unwrap(Some(typed_address(mut l, places[int.widen(at)]))),
+        RaiseAssert(at) => {
+            let ptr = typed_pointer(mut l, places[int.widen(at)])
+            fail_with(mut l, ptr)
+            return
+        },
+        RaiseCompare(
+            x,
+            y,
+            msg,
+            op,
+        ) => ir.Assert(
+            op: compare_inst(source.syntax.EQ + op),
+            text: typed_address(mut l, places[int.widen(msg)]),
+            left: typed_address(mut l, places[int.widen(x)]),
+            right: typed_address(mut l, places[int.widen(y)]),
+        ),
+        RaiseCapacity(
+            a,
+            b,
+        ) => ir.Capacity(requested: vs[int.widen(a)], available: vs[int.widen(b)]),
+    }
+    let cleanup = Some(fail_block(mut l))
+    close(mut l, ir.Raise(cause: why, cleanup: cleanup))
+}
+
+fn typed_unwrap(m: source.syntax.Module, c: check.Checked, mut l: Lower, p: TypedPlace) {
+    let held = if let Some((_, err)) = result_parts(c, p.ty) {
+        let mut payload = p
+        payload.at += 1
+        (err, typed_words(mut l, payload, words(m, c, err)))
+    } else {
+        (types.NO_TYPE, ir.empty_list())
+    }
+    raise_unwrap(m, c, mut l, held, None, None)
+}
+
+fn typed_site(mut l: Lower, at: u32, site: u32, start: u32) {
+    l.at = at
+    let inside = written_from(mut l, start)
+    l.site = if l.program.tasks && inside {
+        l.at
+    } else {
+        site
+    }
+}
+
+fn project_typed(
+    m: Option[View[source.syntax.Module]],
+    c: Option[View[check.Checked]],
+    mut l: Lower,
+    native: closed.NativeBody,
     inputs: List[ir.ValueId],
-) -> Result[ir.ValueId, String] {
+    output: Option[ir.ValueId],
+) -> Result[List[ir.ValueId], String] {
+    let f = view native.body
     let Some(entry) = l.cur else {
-        return Error("missing native scalar entry")
+        return Error("missing native typed entry")
     }
     let mut vs: List[ir.ValueId] = ir.empty_list()
     ir.fill(mut vs, list.len(f.values), ir.ValueId(id: check.NONE))
@@ -173,7 +814,7 @@ fn project_scalar(
         let params = view f.blocks[k].params
         if k == 0 {
             if list.len(params) != list.len(inputs) {
-                return Error("wrong native scalar arity")
+                return Error("wrong native typed arity")
             }
             for j in 0u64 .. list.len(inputs) {
                 vs[int.widen(params[j])] = inputs[j]
@@ -187,26 +828,45 @@ fn project_scalar(
             }
         }
     }
-    let mut homes: List[u32] = ir.empty_list()
-    for slot in f.slots {
-        let ValueSlot(ScalarVal(_)) = slot else {
-            return Error("non-scalar slot in scalar body")
-        }
-        ir.push(mut homes, slots_for(mut l, 1))
-    }
     let mut slots: List[u32] = ir.empty_list()
-    for addr in f.addresses {
-        if addr.base_kind != 0 || !list.is_empty(addr.steps) {
-            return Error("non-local address in scalar body")
+    for slot in f.slots {
+        let n = if let Some(module) = m {
+            let Some(checked) = c else {
+                return Error("missing slot type")
+            }
+            typed_width(module, checked, typed_type(native.rows, slot))
+        } else {
+            1u64
         }
-        ir.push(mut slots, homes[int.widen(addr.base_id)])
+        ir.push(mut slots, slots_for(mut l, n))
+    }
+    let mut places: List[TypedPlace] = ir.empty_list()
+    let mut origins: Map[u32, u32] = map.new()
+    let mut unwraps: Map[u32, u32] = map.new()
+    for addr in f.addresses {
+        let slot = if addr.base_kind == 0 {
+            slots[int.widen(addr.base_id)]
+        } else {
+            check.NONE
+        }
+        ir.push(
+            mut places,
+            TypedPlace(
+                base: ir.SlotBase(ir.SlotId(id: slot)),
+                at: 0,
+                packed: types.NO_TYPE,
+                ty: typed_type(native.rows, addr.ty),
+            ),
+        )
     }
     let at = l.at
     let site = l.site
-    let sited = at != 0 && !list.is_empty(f.inst_sites)
+    let fragment = list.is_empty(f.inst_sites)
+    let sited = at != 0 && !fragment
     let named = sited && site == check.NONE
     let mut pending: List[u32] = [0u32]
-    let mut exit: Option[(u32, ir.ValueId)] = None
+    let mut exit: Option[u32] = None
+    let mut values: List[ir.ValueId] = ir.empty_list()
     while let Some(next) = ir.pop(mut pending) {
         let k: u64 = int.widen(next)
         if seen[k] {
@@ -217,18 +877,70 @@ fn project_scalar(
         let b = view f.blocks[k]
         for j in 0u64 .. list.len(b.insts) {
             if sited {
-                l.at = at
-                let inside = written_from(mut l, f.inst_sites[k][j])
-                l.site = if l.program.tasks && inside {
-                    l.at
-                } else {
-                    site
-                }
+                typed_site(mut l, at, site, f.inst_sites[k][j])
             }
-            typed_inst(mut l, f, b.insts[j], mut vs, slots)?
+            let inst = view b.insts[j]
+            let failure = l.fail
+            let handler = match inst {
+                Unary(_, _, _, edge) | Binary(_, _, _, _, edge) => edge,
+                _ => None,
+            }
+            if let Some(target) = handler {
+                ir.push(mut pending, target)
+                l.fail = Some(ir.BlockId(id: blocks[int.widen(target)]))
+            }
+            match inst {
+                Step(Some(_)) => {
+                    // The writer guards the message until Raise. A literal has no native owner.
+                    let Raise(RaiseAssert(_), None) = b.term else {
+                        return Error("owned step in a plain typed body")
+                    }
+                    task_tick(mut l)
+                },
+                Locate(id, None) if f.addresses[int.widen(id)].base_kind == 0 => {},
+                Load(dst, id, _) => {
+                    let a = typed_address(mut l, places[int.widen(id)])
+                    vs[int.widen(dst)] = load(mut l, a)
+                },
+                Store(id, x) => {
+                    let a = typed_address(mut l, places[int.widen(id)])
+                    emit(mut l, ir.Store(address: a, value: vs[int.widen(x)]))
+                },
+                _ => {
+                    if !typed_scalar(mut l, f, inst, mut vs) {
+                        let Some(module) = m else {
+                            return Error("missing native module")
+                        }
+                        let Some(checked) = c else {
+                            return Error("missing native types")
+                        }
+                        typed_memory(
+                            module,
+                            checked,
+                            mut l,
+                            native,
+                            inst,
+                            mut vs,
+                            slots,
+                            mut places,
+                            mut origins,
+                        )?
+                    }
+                },
+            }
+            l.fail = failure
             if named && l.site != check.NONE {
                 l.site_offsets[int.widen(l.site) - 1] = l.at
             }
+            if l.cur == None {
+                break
+            }
+        }
+        if l.cur == None {
+            continue
+        }
+        if sited {
+            typed_site(mut l, at, site, f.term_sites[k])
         }
         match b.term {
             Jump(e) => {
@@ -241,6 +953,15 @@ fn project_scalar(
                 close(mut l, ir.Branch(condition: vs[int.widen(test)], yes: a, no: b))
             },
             Switch(test, arms, other) => {
+                if let Raise(RaiseUnwrap(None), None) = f.blocks[int.widen(other.target)].term {
+                    for inst in b.insts {
+                        if let TagRead(tag, from) = inst {
+                            if tag == test {
+                                ir.map_insert(mut unwraps, other.target, from)
+                            }
+                        }
+                    }
+                }
                 let start: u32 = ir.narrow(list.len(l.arms))
                 for arm in arms {
                     let e = typed_edge(mut l, arm.edge, vs, blocks, mut pending)
@@ -255,24 +976,75 @@ fn project_scalar(
             },
             Unreachable => close(mut l, ir.Unreachable),
             Return(xs) => {
-                if list.len(xs) != 1 || exit != None {
-                    return Error("expected one scalar return")
+                let mut result: List[ir.ValueId] = ir.empty_list()
+                for x in xs {
+                    ir.push(mut result, vs[int.widen(x)])
                 }
-                let Some(end) = l.cur else {
-                    return Error("missing scalar return block")
+                if fragment {
+                    if exit != None {
+                        return Error("multiple intrinsic exits")
+                    }
+                    exit = l.cur
+                    values = take result
+                } else {
+                    let Some(module) = m else {
+                        return Error("missing return module")
+                    }
+                    let Some(checked) = c else {
+                        return Error("missing return types")
+                    }
+                    if let Some(ptr) = output {
+                        let t = checked.signatures[int.widen(f.signature)].result
+                        let p = TypedPlace(
+                            base: ir.ValueBase(ptr),
+                            at: 0,
+                            packed: types.NO_TYPE,
+                            ty: t,
+                        )
+                        result = typed_words(mut l, p, words(module, checked, t))
+                    }
+                    if list.is_empty(l.exits) {
+                        ret(module, checked, mut l, result)
+                    } else {
+                        leave_embedded(module, checked, mut l, result)
+                    }
                 }
-                exit = Some((end, vs[int.widen(xs[0])]))
             },
-            _ => return Error("unsupported terminator in scalar body"),
+            Raise(cause, None) => {
+                let assertion = if fragment {
+                    None
+                } else {
+                    ir.map_get(native.assertions, f.term_sites[k])
+                }
+                if let (Some(module), Some(checked), Some(id)) = (m, c, ir.map_get(unwraps, next)) {
+                    typed_unwrap(module, checked, mut l, places[int.widen(id)])
+                } else if let Some(detail) = assertion {
+                    if let Some((x, y)) = detail.constants {
+                        let a = constant(mut l, x)
+                        let b = constant(mut l, y)
+                        raise_comparison(mut l, detail.op, detail.ty, a, b)
+                    } else if detail.ty != types.NO_TYPE && list.len(b.params) == 2 {
+                        let x = vs[int.widen(b.params[0])]
+                        let y = vs[int.widen(b.params[1])]
+                        raise_comparison(mut l, detail.op, detail.ty, x, y)
+                    } else {
+                        raise_assertion(mut l)
+                    }
+                } else {
+                    typed_raise(mut l, cause, places, vs, fragment)
+                }
+            },
+            Propagate => close(mut l, ir.Propagate),
+            Raise(_, Some(_)) => return Error("cleanup in a plain typed body"),
+        }
+        if named && l.site != check.NONE {
+            l.site_offsets[int.widen(l.site) - 1] = l.at
         }
     }
-    let Some((end, result)) = exit else {
-        return Error("missing scalar return")
-    }
-    l.cur = Some(end)
+    l.cur = exit
     l.at = at
     l.site = site
-    Ok(result)
+    Ok(take values)
 }
 
 fn typed_function(
@@ -281,16 +1053,60 @@ fn typed_function(
     mut l: Lower,
     index: u64,
     base: u64,
-) -> Result[ir.ValueId, String] {
+) -> Result[bool, String] {
+    if l.returns == ANCHORED || !list.is_empty(l.callback_args) {
+        return Ok(false)
+    }
     let steps = if l.program.tasks {
         declared_steps(m, mut l.program, index)
     } else {
-        check.BodySteps(entry: false, caller: false, turns: true, probe: false)
+        check.BodySteps(entry: false, caller: false, turns: false, probe: false)
     }
-    let body = closed.typed_scalar_body(m, c, index, take steps)?
+    let Some(take native) = closed.native_typed_body(m, c, index, take steps) else {
+        return Ok(false)
+    }
+    let sig = view c.signatures[index]
+    let params = view native.body.blocks[0].params
+    let mut arity = 0u64
+    for t in sig.params {
+        if t != types.UNIT && t != types.NEVER {
+            arity += 1
+        }
+    }
     let mut inputs: List[ir.ValueId] = ir.empty_list()
-    for k in 0u64 .. list.len(body.blocks[0].params) {
-        let word = one(local_words(mut l, base + k, 0, 1))
+    let mut output: Option[ir.ValueId] = None
+    if list.len(params) > arity {
+        let slot = slots_for(mut l, words(m, c, sig.result))
+        let ptr = slot_addr(mut l, slot)
+        output = Some(ptr)
+        ir.push(mut inputs, ptr)
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        let t = sig.params[k]
+        if t == types.UNIT || t == types.NEVER {
+            continue
+        }
+        let id = base + k
+        let param = params[list.len(inputs)]
+        let descriptor = if let types.StaticFnOf(_) = c.tys[int.widen(t)] {
+            sig.modes[k] != source.syntax.MUT
+        } else {
+            false
+        }
+        let word = if descriptor {
+            one(local_words(mut l, id, 0, 1))
+        } else if let PointerVal(_) = native.body.values[int.widen(param)] {
+            if let Some(ptr) = backing_addr(binding(l, id)) {
+                ptr
+            } else if let Some(slot) = local_slot(l, id) {
+                slot_addr(mut l, slot)
+            } else {
+                let xs = local_words(mut l, id, 0, words(m, c, t))
+                spilled(mut l, xs)
+            }
+        } else {
+            one(local_words(mut l, id, 0, 1))
+        }
         ir.push(mut inputs, word)
     }
     let before = list.len(l.sites)
@@ -298,18 +1114,18 @@ fn typed_function(
     if c.entry != None && !l.program.tasks {
         l.site = check.NONE
     }
-    let value = project_scalar(mut l, body, inputs)?
+    let _ = project_typed(Some(view m), Some(view c), mut l, native, inputs, output)?
     l.site = site
     if !l.program.tasks {
         for k in before .. list.len(l.sites) {
             let offset = l.site_offsets[k]
-            if offset > 0 {
-                let pos = l.program.source_start + (offset - 1)
+            if offset > l.inline_row && string.is_empty(l.sites[k]) {
+                let pos = l.program.source_start + (offset - l.inline_row - 1)
                 l.sites[k] = check.source_site(m, mut l.program.lines, pos)
             }
         }
     }
-    Ok(value)
+    Ok(true)
 }
 
 fn typed_intrinsic(
@@ -320,5 +1136,28 @@ fn typed_intrinsic(
     inputs: List[ir.ValueId],
 ) -> Result[ir.ValueId, String] {
     let body = closed.typed_intrinsic(kind, ty, target)?
-    project_scalar(mut l, body, inputs)
+    let native = closed.NativeBody(
+        body: take body,
+        rows: [],
+        functions: [],
+        literals: [],
+        assertions: map.new(),
+    )
+    Ok(one(project_typed(None, None, mut l, native, inputs, None)?))
+}
+
+fn typed_member(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    i: u64,
+    args: source.syntax.Range,
+    values: List[ir.ValueId],
+) -> Result[List[ir.ValueId], String] {
+    let native = closed.typed_member(m, c, i, args)?
+    let result = project_typed(Some(view m), Some(view c), mut l, native, values, None)?
+    if words(m, c, c.types[i]) == 1 {
+        return Ok(take result)
+    }
+    Ok(read_words(mut l, one(result), 0, words(m, c, c.types[i])))
 }
