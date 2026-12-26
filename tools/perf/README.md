@@ -678,3 +678,26 @@ revision and the compiler commit being measured.
   `gpuix.jsonl` and set `gpuix_revision` to `162e372`, `gpuix_host` and
   `gpuix_fonts_sha256` to the matched peer's values. Keep the same four
   cores, scale 2, 1280 × 800 scene, Markdown content and font files.
+
+## Package registry measurements
+
+The `suites/pkg-registry` route drives the pinned `pkg-registry` harness from
+`hirsel-lang/benchmarks` (`b39577c8`) and the pinned `hirsel-lang/registry`
+loopback servers (`local_front` and `local_writer`, `c6637b15`) without
+duplicating harness source into this repository. Nightly and
+`hirsel-perf run pkg-registry --commit SHA` stage the kit (`pkg-registry-bench`,
+`local_front`, `local_writer`, the commit's `toolchain.tar.gz`, and the
+pure-Hirsel `pkg-registry-driver`) and measure all 13 scheduled rows:
+
+* Client cold lock (`hirsel lock`) and warm offline verify
+  (`hirsel lock --locked --offline`) across 50, 200, and 500-package
+  deterministic diamond DAG workspaces (`median_ns` and `peak_rss_bytes`).
+* Scoped package packing (`hirsel pack`) latency and peak RSS.
+* Live loopback registry throughput (`qps`) and latency (`p99_ns`, optional
+  `p50_ns`) for `GET /log/checkpoint`, `GET /status/checkpoint`,
+  `GET /c/<root>.zst`, and the mixed 60% 200 / 25% 304 / 15% 404 workload,
+  plus `local_front` and `local_writer` peak RSS (`VmHWM` from `/proc`).
+
+Use `hirsel-perf inspect pkg-registry DIR_OR_JSONL` to validate and summarize
+a run, and `hirsel-perf run pkg-registry --evidence DIR --host HOST --commit SHA`
+to record verified evidence (containing `pkg-registry.jsonl` and `cpuinfo`).

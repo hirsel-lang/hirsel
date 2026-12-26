@@ -1,0 +1,203 @@
+pub const ROUTE: String = "suites/pkg-registry"
+
+pub type RowKind: key = ClientLock(u64) | ClientPack | ServerRead(String) | ServerRss(String)
+
+type Spec: key {
+    id: String,
+    shard: String,
+    kind: RowKind
+}
+
+fn specs() -> List[Spec] {
+    [
+        Spec(id: "pkg-registry/client/cold-lock/50", shard: "client", kind: ClientLock(50u64)),
+        Spec(id: "pkg-registry/client/cold-lock/200", shard: "client", kind: ClientLock(200u64)),
+        Spec(id: "pkg-registry/client/cold-lock/500", shard: "client", kind: ClientLock(500u64)),
+        Spec(id: "pkg-registry/client/warm-verify/50", shard: "client", kind: ClientLock(50u64)),
+        Spec(id: "pkg-registry/client/warm-verify/200", shard: "client", kind: ClientLock(200u64)),
+        Spec(id: "pkg-registry/client/warm-verify/500", shard: "client", kind: ClientLock(500u64)),
+        Spec(id: "pkg-registry/client/pack", shard: "client", kind: ClientPack),
+        Spec(id: "pkg-registry/server/checkpoint", shard: "server", kind: ServerRead("checkpoint")),
+        Spec(
+            id: "pkg-registry/server/status-checkpoint",
+            shard: "server",
+            kind: ServerRead("status"),
+        ),
+        Spec(id: "pkg-registry/server/archive", shard: "server", kind: ServerRead("archive")),
+        Spec(id: "pkg-registry/server/mixed", shard: "server", kind: ServerRead("mixed")),
+        Spec(id: "pkg-registry/server/rss/front", shard: "server", kind: ServerRss("front")),
+        Spec(id: "pkg-registry/server/rss/writer", shard: "server", kind: ServerRss("writer")),
+    ]
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let mut out: List[model.catalog.Row] = list.new()
+    for s in specs() {
+        let metrics: List[model.wire.MetricDecl] = match s.kind {
+            ClientLock(_)
+                | ClientPack => [runners.decl.wall_ns("median_ns"), runners.decl.peak_rss()],
+            ServerRead(
+                _,
+            ) => [
+                runners.decl.rate("qps"),
+                runners.decl.wall_ns("p99_ns"),
+                runners.decl.optional(runners.decl.wall_ns("p50_ns")),
+            ],
+            ServerRss(_) => [runners.decl.peak_rss()],
+        }
+        let f = runners.decl.Family(
+            route: ROUTE,
+            shard: clone(s.shard),
+            cadence: Nightly,
+            owner: "pkg-registry",
+            host_class: "i9",
+            requires: ["reserved-cores"],
+            budget: model.catalog.Budget(wall_s: 120, rss_bytes: 4294967296, cpus: 1),
+        )
+        list.push(mut out, runners.decl.row(f, s.id, take metrics))
+    }
+    out
+}
+
+pub type Reading: key {
+    id: String,
+    metrics: List[model.wire.Metric],
+    summary: String,
+    pins: List[model.wire.Pin]
+}
+
+fn base_pins(o: runners.pkg_registry.Origin) -> List[model.wire.Pin] {
+    [
+        model.wire.Pin(name: "pkg-registry-benchmarks", value: clone(o.benchmarks_rev)),
+        model.wire.Pin(name: "pkg-registry-server", value: clone(o.registry_rev)),
+    ]
+}
+
+pub fn read(raw: String, host: String, commit: String) -> Result[List[Reading], String] {
+    if string.is_empty(raw) || !string.ends_with(raw, "\n") {
+        return Error("incomplete pkg-registry JSONL")
+    }
+    let mut records: List[runners.pkg_registry.Record] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        let r = runners.pkg_registry.decode(line)?
+        if (!string.is_empty(host) && r.origin.host != host)
+            || (!string.is_empty(commit) && r.origin.toolchain != commit)
+            || (
+                !string.is_empty(commit)
+                    && (
+                        r.origin.benchmarks_rev != runners.pkg_registry.BENCHMARKS_PIN
+                            || r.origin.registry_rev != runners.pkg_registry.REGISTRY_PIN
+                    )
+            )
+            || (!list.is_empty(records) && r.origin != records[0].origin) {
+            return Error("pkg-registry host, commit, or pin mismatch")
+        }
+        list.push(mut records, take r)
+        at = next
+    }
+    if list.is_empty(records) {
+        return Error("empty pkg-registry JSONL")
+    }
+    let mut out: List[Reading] = list.new()
+    let mut seen_rows: List[String] = list.new()
+    let all = specs()
+    for r in records {
+        if list.contains(seen_rows, r.row) {
+            return Error("duplicate pkg-registry row \(r.row)")
+        }
+        let mut matched: Option[Spec] = None
+        for s in all {
+            if s.id == r.row {
+                matched = Some(clone(s))
+                break
+            }
+        }
+        let Some(spec) = matched else {
+            return Error("unknown pkg-registry row \(r.row)")
+        }
+        list.push(mut seen_rows, clone(r.row))
+        let mut pins = base_pins(r.origin)
+        match spec.kind {
+            ClientLock(_) => {
+                let (ns, rss) = runners.pkg_registry.validate_client(r, true)?
+                list.push(mut pins, model.wire.Pin(name: "fixture", value: clone(r.fixture_sha256)))
+                list.push(
+                    mut out,
+                    Reading(
+                        id: clone(r.row),
+                        metrics: [
+                            runners.decl.whole("median_ns", ns),
+                            runners.decl.whole("peak_rss_bytes", rss),
+                        ],
+                        summary: "\(r.row) median=\(ns)ns peak_rss=\(rss)B",
+                        pins: take pins,
+                    ),
+                )
+            },
+            ClientPack => {
+                let (ns, rss) = runners.pkg_registry.validate_client(r, false)?
+                list.push(
+                    mut out,
+                    Reading(
+                        id: clone(r.row),
+                        metrics: [
+                            runners.decl.whole("median_ns", ns),
+                            runners.decl.whole("peak_rss_bytes", rss),
+                        ],
+                        summary: "\(r.row) median=\(ns)ns peak_rss=\(rss)B",
+                        pins: take pins,
+                    ),
+                )
+            },
+            ServerRead(mode) => {
+                let (qps, p99_ns, p50_ns) = runners.pkg_registry.validate_server(r, mode)?
+                let mut ms: List[
+                    model.wire.Metric,
+                ] = [runners.decl.dec("qps", qps), runners.decl.whole("p99_ns", p99_ns)]
+                if p50_ns > 0 {
+                    list.push(mut ms, runners.decl.whole("p50_ns", p50_ns))
+                }
+                list.push(mut pins, model.wire.Pin(name: "workers", value: "\(r.workers)"))
+                list.push(
+                    mut out,
+                    Reading(
+                        id: clone(r.row),
+                        metrics: take ms,
+                        summary: "\(r.row) qps=\(qps) p99=\(p99_ns)ns p50=\(p50_ns)ns",
+                        pins: take pins,
+                    ),
+                )
+            },
+            ServerRss(_) => {
+                let rss = runners.pkg_registry.validate_rss(r)?
+                list.push(
+                    mut out,
+                    Reading(
+                        id: clone(r.row),
+                        metrics: [runners.decl.whole("peak_rss_bytes", rss)],
+                        summary: "\(r.row) peak_rss=\(rss)B",
+                        pins: take pins,
+                    ),
+                )
+            },
+        }
+    }
+    Ok(out)
+}
+
+pub fn method(row: model.catalog.Row, x: Reading) -> model.identity.Method {
+    model.identity.Method(
+        workload: clone(row.id),
+        corpus: "hirsel-public-benchmarks/pkg-registry",
+        metrics: clone(row.metrics),
+        oracle: if row.shard == "server" {
+            "pkg-registry-server-v1"
+        } else {
+            "pkg-registry-client-v1"
+        },
+        timing: "monotonic",
+        build: "direct-release",
+        pins: clone(x.pins),
+    )
+}

@@ -125,6 +125,12 @@ fn sweep_kits(env: Env) -> Result[(), Fail] waits {
 
 pub const UI_CHECKOUT: String = "hirsel-ui"
 
+pub const PUBLIC_BENCHMARKS_CHECKOUT: String = "hirsel-public-benchmarks"
+
+pub const REGISTRY_CHECKOUT: String = "hirsel-registry"
+
+pub const MCP_CHECKOUT: String = "hirsel-mcp"
+
 fn needs_benchmarks(k: registry.Kit) -> bool {
     string.starts_with(k.package, "bench/")
 }
@@ -159,6 +165,31 @@ fn recipe(k: registry.Kit) -> String {
         for (name, from) in registry.compile_archives(CHECKOUT) {
             list.push(mut steps, [clone(name), clone(from)])
         }
+    } else if k.family == registry.PKG_REGISTRY {
+        list.push(
+            mut steps,
+            [
+                runners.pkg_registry.BENCHMARKS_PIN,
+                runners.pkg_registry.REGISTRY_PIN,
+                runners.pkg_registry.MCP_PIN,
+                "toolchain",
+            ],
+        )
+        list.push(
+            mut steps,
+            registry.pkg_registry_bench_build(
+                PUBLIC_BENCHMARKS_CHECKOUT,
+                CHECKOUT,
+                registry.PKG_REGISTRY_BENCH,
+            ),
+        )
+        list.push(
+            mut steps,
+            registry.pkg_registry_driver_build(CHECKOUT, registry.PKG_REGISTRY_DRIVER),
+        )
+        list.push(mut steps, registry.pkg_registry_mcp_pack(MCP_CHECKOUT, "mcp"))
+        list.push(mut steps, registry.pkg_registry_reg_lock())
+        list.push(mut steps, registry.pkg_registry_reg_build("../../\(CHECKOUT)/core", None))
     } else {
         for image in registry.images(k) {
             if registry.is_assembled(image) {
@@ -370,6 +401,11 @@ fn held_kit(env: Env, k: registry.Kit, sha: String) -> Result[Staged, Fail] wait
         checkout_at(env, CHECKOUT, sha)?
         if k.family == registry.UI {
             checkout_at(env, UI_CHECKOUT, runners.ui.PIN)?
+        }
+        if k.family == registry.PKG_REGISTRY {
+            checkout_at(env, PUBLIC_BENCHMARKS_CHECKOUT, runners.pkg_registry.BENCHMARKS_PIN)?
+            checkout_at(env, REGISTRY_CHECKOUT, runners.pkg_registry.REGISTRY_PIN)?
+            checkout_at(env, MCP_CHECKOUT, runners.pkg_registry.MCP_PIN)?
         }
         if needs_benchmarks(k) {
             checkout_at(env, BENCHMARKS, registry.BENCHMARKS_PIN)?
@@ -736,6 +772,9 @@ fn build_kit(env: Env, k: registry.Kit, sha: String, work: String) -> Result[(),
     if k.family == registry.PORTABLE {
         return portable_kit(env, sha, work)
     }
+    if k.family == registry.PKG_REGISTRY {
+        return pkg_registry_kit(env, out, work)
+    }
     if k.family == registry.LONGLIVED {
         archive(env, out, "toolchain", "toolchain")?
     }
@@ -926,6 +965,73 @@ fn place_load_kit(env: Env, k: registry.Kit, out: String) -> Result[(), Fail] wa
             ?=> |e| Unavailable("stage \(image): \(host.durable.io_text(e))")
     }
     absent(std.dir.remove_all(env.data, work), "remove \(work)")?
+    Ok(())
+}
+
+/// Builds the pkg-registry kit: the pinned external bench binary, real local_front and
+/// local_writer binaries from the pinned registry repo, the commit's toolchain archive,
+/// and the pure-Hirsel driver + Exec policy.
+fn pkg_registry_kit(env: Env, out: String, work: String) -> Result[(), Fail] waits {
+    archive(env, out, "toolchain", "toolchain")?
+    let bench_argv = registry.pkg_registry_bench_build(
+        PUBLIC_BENCHMARKS_CHECKOUT,
+        CHECKOUT, "\(out)/\(registry.PKG_REGISTRY_BENCH)",
+    )
+    let _ = exec(env, TOOLCHAIN, bench_argv, "", 2700u64)?
+    copy_file(
+        env, "\(CHECKOUT)/tools/perf/cli/pkg_registry.policy", "\(out)/\(registry.PKG_REGISTRY_POLICY)",
+    )?
+    copy_file(env, "\(CHECKOUT)/tools/perf/cli/pkg_registry.policy", registry.PKG_REGISTRY_POLICY)?
+    let driver_argv = registry.pkg_registry_driver_build(
+        CHECKOUT, "\(out)/\(registry.PKG_REGISTRY_DRIVER)",
+    )
+    let built_driver = exec(env, TOOLCHAIN, driver_argv, "", 2700u64)
+    let _ = std.file.remove(env.data, registry.PKG_REGISTRY_POLICY)
+    let _ = built_driver?
+    let reg = "\(work)/registry"
+    absent(std.dir.remove_all(env.data, reg), "remove \(reg)")?
+    let mut scratch: Bytes = list.with_capacity(1048576u64)
+    let limits = std.dir.CopyLimits(entries: 100000u64, bytes: 1073741824u64)
+    let src = std.dir.narrow(env.data, REGISTRY_CHECKOUT)
+        ?=> |_| Invalid("cannot open \(REGISTRY_CHECKOUT)")
+    let dst = subdir(env.data, reg)?
+    let _ = std.dir.copy_tree(src, dst, limits, mut scratch)
+        ?=> |_| Unavailable("copy \(REGISTRY_CHECKOUT) into \(reg)")
+    let manifest = need_text(env.data, "\(reg)/hirsel.hdata", 1048576u64)?
+    put(dst, "hirsel.hdata", runners.pkg_registry.align_registry_manifest(manifest))?
+    let s3_dst = "\(reg)/core/vendor/46/e0c32c85cd8f76ddcbd014c033f8b71a01b6ce65b453576a3bee05d1fa391d"
+    if result.is_err(std.dir.stat(env.data, s3_dst)) {
+        let _ = subdir(env.data, "\(reg)/core/vendor/46")?
+        copy_file(
+            env, "\(CHECKOUT)/core/vendor/46/e0c32c85cd8f76ddcbd014c033f8b71a01b6ce65b453576a3bee05d1fa391d",
+            s3_dst,
+        )?
+    }
+    let mcp_dst = "\(reg)/core/vendor/60/c22c33b9c729b62cde27f074eef21d06802be9a3bc25f04b0898ac0e4ce4ae"
+    if result.is_err(std.dir.stat(env.data, mcp_dst)) {
+        let _ = subdir(env.data, "\(reg)/core/vendor/60")?
+        let _ = exec(
+            env,
+            TOOLCHAIN,
+            registry.pkg_registry_mcp_pack(MCP_CHECKOUT, mcp_dst),
+            "",
+            600u64,
+        )?
+    }
+    let _ = exec(env, TOOLCHAIN, registry.pkg_registry_reg_lock(), reg, 300u64)?
+    let build_words = registry.pkg_registry_reg_build("../../\(CHECKOUT)/core", None)
+    let _ = match exec(env, TOOLCHAIN, clone(build_words), reg, 2700u64) {
+        Error(Producer(why)) => match approving(build_words, why) {
+            Some(again) => exec(env, TOOLCHAIN, again, reg, 2700u64)?,
+            None => return Error(Producer(why)),
+        },
+        got => got?,
+    }
+    for bin in [registry.PKG_REGISTRY_FRONT, registry.PKG_REGISTRY_WRITER] {
+        core.host.rename(env.data, "\(reg)/.bench-build-out/\(bin)/\(bin)", "\(out)/\(bin)")
+            ?=> |e| Unavailable("stage \(bin): \(host.durable.io_text(e))")
+    }
+    absent(std.dir.remove_all(env.data, reg), "remove \(reg)")?
     Ok(())
 }
 

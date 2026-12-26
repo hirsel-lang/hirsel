@@ -1,0 +1,813 @@
+// Pure-Hirsel driver for the pkg-registry benchmark suite. Drives the pinned external
+// pkg-registry bench harness and real local_front + local_writer registry binaries,
+// measuring client cold-lock/warm-verify/pack latency + peak RSS and live loopback
+// server throughput/p99/VmHWM with deterministic child and temp-dir cleanup.
+
+const USAGE_EXIT: u8 = 64u8
+
+const FAILED_EXIT: u8 = 1u8
+
+const WRITE_EXIT: u8 = 74u8
+
+const CMD_TIMEOUT_S: u64 = 300u64
+
+const POLL_NS: u64 = 50000000u64
+
+const FRONT_WAIT_NS: u64 = 15000000000u64
+
+const WRITER_WAIT_NS: u64 = 30000000000u64
+
+type Config {
+    bench: String,
+    hirsel: String,
+    front: String,
+    writer: String,
+    root: String,
+    work: String,
+    out: String,
+    host: String,
+    commit: String,
+    rounds: u64,
+    workers: u64,
+    reqs: u64
+}
+
+type Ctx {
+    cwd: Dir,
+    proc: Dir,
+    tasks: Tasks,
+    e: Exec,
+    c: Clock,
+    cfg: Config
+}
+
+resource type ChildGuard {
+    proc: Proc,
+    clock: Clock
+} drop(g) {
+    let _ = exec.signal(mut g.proc, SigTerm)
+    let soft = int.saturating_add(core.host.mono_ns(g.clock), 2000000000u64)
+    if result.is_err(exec.wait(mut g.proc, At(g.clock, soft))) {
+        let _ = exec.signal(mut g.proc, SigKill)
+        let hard = int.saturating_add(core.host.mono_ns(g.clock), 3000000000u64)
+        let _ = exec.wait(mut g.proc, At(g.clock, hard))
+    }
+}
+
+fn parse_config(argv: Args) -> Result[Config, String] {
+    let mut bench = string.new()
+    let mut hirsel = string.new()
+    let mut front = string.new()
+    let mut writer = string.new()
+    let mut root = string.new()
+    let mut work = string.from("work")
+    let mut out = string.from("pkg-registry.jsonl")
+    let mut host = string.new()
+    let mut commit = string.new()
+    let mut rounds = runners.pkg_registry.DEFAULT_ROUNDS
+    let mut workers = runners.pkg_registry.DEFAULT_WORKERS
+    let mut reqs = runners.pkg_registry.DEFAULT_REQS_PER_WORKER
+    let n = args.len(argv)
+    let mut i = 0u64
+    while i < n {
+        let Some(flag) = args.get(argv, i) else {
+            break
+        }
+        if flag == "--trial" {
+            rounds = runners.pkg_registry.TRIAL_ROUNDS
+            reqs = runners.pkg_registry.TRIAL_REQS_PER_WORKER
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            return Error("missing value for \(flag)")
+        }
+        let Some(val) = args.get(argv, i + 1) else {
+            return Error("missing value for \(flag)")
+        }
+        if flag == "--bench" {
+            bench = clone(val)
+        } else if flag == "--hirsel" {
+            hirsel = clone(val)
+        } else if flag == "--front" {
+            front = clone(val)
+        } else if flag == "--writer" {
+            writer = clone(val)
+        } else if flag == "--root" {
+            root = clone(val)
+        } else if flag == "--work" {
+            work = clone(val)
+        } else if flag == "--out" {
+            out = clone(val)
+        } else if flag == "--host" {
+            host = clone(val)
+        } else if flag == "--commit" {
+            commit = clone(val)
+        } else if flag == "--rounds" {
+            rounds = int.parse_uint(val, 10) ?=> |_| "invalid --rounds"
+        } else if flag == "--workers" {
+            workers = int.parse_uint(val, 10) ?=> |_| "invalid --workers"
+        } else if flag == "--reqs" {
+            reqs = int.parse_uint(val, 10) ?=> |_| "invalid --reqs"
+        } else {
+            return Error("unknown flag \(flag)")
+        }
+        i += 2
+    }
+    if string.is_empty(bench)
+        || string.is_empty(hirsel)
+        || string.is_empty(front)
+        || string.is_empty(writer)
+        || string.is_empty(root)
+        || string.is_empty(host)
+        || string.is_empty(commit) {
+        return Error("required: --bench --hirsel --front --writer --root --host --commit")
+    }
+    if !model.wire.is_commit(commit) {
+        return Error("invalid --commit \(commit)")
+    }
+    if string.starts_with(work, "/") || string.contains(work, "..") || string.is_empty(work) {
+        return Error("--work must be a relative path below --root")
+    }
+    if string.starts_with(out, "/") || string.contains(out, "..") || string.is_empty(out) {
+        return Error("--out must be a relative path below --root")
+    }
+    if rounds == 0 || workers == 0 || reqs == 0 {
+        return Error("rounds, workers, and reqs must be positive")
+    }
+    Ok(Config(
+        bench: take bench,
+        hirsel: take hirsel,
+        front: take front,
+        writer: take writer,
+        root: take root,
+        work: take work,
+        out: take out,
+        host: take host,
+        commit: take commit,
+        rounds: rounds,
+        workers: workers,
+        reqs: reqs,
+    ))
+}
+
+fn env_args(cwd_abs: String, extra_env: List[String], cmd: List[String]) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    list.push(mut out, b"--")
+    list.push(mut out, b"/usr/bin/env")
+    list.push(mut out, b"-C")
+    list.push(mut out, string.into_bytes(clone(cwd_abs)))
+    for kv in extra_env {
+        list.push(mut out, string.into_bytes(clone(kv)))
+    }
+    for a in cmd {
+        list.push(mut out, string.into_bytes(clone(a)))
+    }
+    out
+}
+
+fn base_env(x: Ctx) -> List[String] {
+    let w = "\(x.cfg.root)/\(x.cfg.work)"
+    [
+        "HOME=\(w)/home", "HIRSEL_CACHE_DIR=\(w)/cache", "XDG_CONFIG_HOME=\(w)/xdg", "XDG_CACHE_HOME=\(w)/xdg-cache",
+        "LC_ALL=C",
+    ]
+}
+
+fn run_capture(
+    x: Ctx,
+    cwd_abs: String,
+    extra_env: List[String],
+    cmd: List[String],
+    timeout_s: u64,
+) -> Result[String, String] waits {
+    let spec = host.command.Spec(
+        program: string.from("setpriv"),
+        args: env_args(cwd_abs, extra_env, clone(cmd)),
+        env: list.new(),
+        dir: string.from("root"),
+        path: string.new(),
+        stdout_max: 4194304u64,
+        stderr_max: 1048576u64,
+        timeout_ns: int.saturating_mul(timeout_s, 1000000000u64),
+    )
+    let r = host.command.run(x.tasks, x.e, x.c, spec)
+        ?=> |e| "\(cmd[0u64]): \(host.command.error_text(e))"
+    let stdout = string.from_utf8(clone(r.stdout.data)) ?=> |_| "\(cmd[0u64]): stdout is not UTF-8"
+    if !host.command.clean(r) {
+        let stderr = match string.from_utf8(clone(r.stderr.data)) {
+            Ok(s) => string.from(string.trim(s)),
+            Error(_) => string.from("(non-UTF-8 stderr)"),
+        }
+        let detail = if !string.is_empty(stderr) {
+            stderr
+        } else {
+            string.from(string.trim(stdout))
+        }
+        let sub = if list.len(cmd) > 1u64 {
+            " \(cmd[1u64])"
+        } else {
+            string.new()
+        }
+        return Error("\(cmd[0u64])\(sub) failed: \(detail)")
+    }
+    Ok(stdout)
+}
+
+fn run_timed(
+    x: Ctx,
+    cwd_abs: String,
+    extra_env: List[String],
+    cmd: List[String],
+    timeout_s: u64,
+) -> Result[(u64, u64), String] waits {
+    let launch = Launch(
+        program: string.from("setpriv"),
+        args: env_args(cwd_abs, extra_env, clone(cmd)),
+        env: list.new(),
+        dir: string.from("root"),
+        path: string.new(),
+        io: Streams(stdin: Discard, stdout: Discard, stderr: Discard),
+    )
+    let t0 = core.host.mono_ns(x.c)
+    let spawned = exec.spawn(x.e, launch) ?=> |_| "spawn \(cmd[0u64]) failed"
+    let Spawned(take child, _, _, _) = take spawned
+    let until = At(x.c, int.saturating_add(t0, int.saturating_mul(timeout_s, 1000000000u64)))
+    let usage = std.process.wait_with_usage(take child, until) ?=> |_| "wait \(cmd[0u64]) failed"
+    let t1 = core.host.mono_ns(x.c)
+    match usage.termination {
+        Exited(0) => (),
+        Exited(code) => return Error("\(cmd[0u64]) exited \(code)"),
+        Signalled(sig) => return Error("\(cmd[0u64]) killed by signal \(sig)"),
+    }
+    let elapsed = if t1 > t0 {
+        t1 - t0
+    } else {
+        1u64
+    }
+    Ok((elapsed, usage.peak_rss_bytes))
+}
+
+fn spawn_bg(
+    x: Ctx,
+    cwd_abs: String,
+    extra_env: List[String],
+    cmd: List[String],
+) -> Result[ChildGuard, String] waits {
+    let launch = Launch(
+        program: string.from("setpriv"),
+        args: env_args(cwd_abs, extra_env, clone(cmd)),
+        env: list.new(),
+        dir: string.from("root"),
+        path: string.new(),
+        io: Streams(stdin: Discard, stdout: Discard, stderr: Discard),
+    )
+    let spawned = exec.spawn(x.e, launch) ?=> |_| "spawn background \(cmd[0u64]) failed"
+    let Spawned(take child, _, _, _) = take spawned
+    let guard = match ChildGuard(proc: take child, clock: x.c) {
+        Ok(take g) => take g,
+        Error((_, (take p, _))) => {
+            let mut m = take p
+            let _ = exec.signal(mut m, SigKill)
+            let _ = exec.release(take m)
+            return Error("cannot allocate child guard")
+        },
+    }
+    Ok(take guard)
+}
+
+fn read_text_file(d: Dir, path: String) -> Result[String, String] waits {
+    let mut s = string.new()
+    std.file.read_string_bounded(d, mut s, path, 4194304u64) ?=> |_| "cannot read \(path)"
+    Ok(s)
+}
+
+fn wait_for_file(x: Ctx, path: String, wait_ns: u64) -> Result[(), String] waits {
+    let deadline = int.saturating_add(core.host.mono_ns(x.c), wait_ns)
+    while core.host.mono_ns(x.c) < deadline {
+        if result.is_ok(std.dir.stat(x.cwd, path)) {
+            return Ok(())
+        }
+        std.clock.sleep_ns(x.c, POLL_NS)
+    }
+    Error("timed out waiting for \(path)")
+}
+
+fn remove_if_present(d: Dir, path: String) -> Result[(), String] waits {
+    match std.file.remove(d, path) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(_) => Error("cannot remove \(path)"),
+    }
+}
+
+fn remove_tree_if_present(d: Dir, path: String) -> Result[(), String] waits {
+    match std.dir.remove_all(d, path) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(_) => Error("cannot remove directory \(path)"),
+    }
+}
+
+fn json_subject(raw: String) -> Result[String, String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| string.from("invalid keygen JSON")
+        let Some(sub) = std.json.pointer(doc, "/result/subject") else {
+            return Error(string.from("keygen JSON missing result.subject"))
+        }
+        let mut out = string.new()
+        std.json.push_json(mut out, sub)
+        Ok(take out)
+    }
+}
+
+fn json_pointer_text(raw: String, ptr: String, label: String) -> Result[String, String] {
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid \(label) JSON"
+        let Some(node) = std.json.pointer(doc, ptr) else {
+            return Error("\(label) JSON missing \(ptr)")
+        }
+        let Some(val) = std.json.as_text(node) else {
+            return Error("\(label) JSON \(ptr) is not a string")
+        }
+        Ok(string.from(val))
+    }
+}
+
+fn cmdline_contains(proc: Dir, pid: String, needle: String) -> bool waits {
+    let mut raw: Bytes = list.new()
+    if result.is_err(std.file.read_bounded(proc, mut raw, "\(pid)/cmdline", 65536u64)) {
+        return false
+    }
+    let mut text = string.new()
+    for b in raw {
+        if b == 0u8 {
+            string.push(mut text, " ")
+        } else if b >= 32u8 && b < 127u8 {
+            string.push_char(mut text, option.unwrap(char.from_u32(int.widen(b))))
+        }
+    }
+    string.contains(text, needle)
+}
+
+type ProcEntry: key {
+    pid: u64,
+    ppid: u64,
+    vmhwm_kb: u64,
+    name: String
+}
+
+fn snapshot_procs(proc: Dir) -> Result[(u64, u64, List[ProcEntry]), String] waits {
+    let self_status = read_text_file(proc, "self/status")?
+    let Some(my_pid) = runners.pkg_registry.parse_proc_status_u64(self_status, "Pid") else {
+        return Error("cannot parse self Pid from /proc/self/status")
+    }
+    let my_ppid = option.unwrap_or(
+        runners.pkg_registry.parse_proc_status_u64(self_status, "PPid"),
+        0u64,
+    )
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(proc, mut entries, None) ?=> |_| "cannot list /proc"
+    let mut out: List[ProcEntry] = list.new()
+    for en in entries {
+        let Ok(pid) = int.parse_uint(en.name, 10) else {
+            continue
+        }
+        let Ok(status) = read_text_file(proc, "\(en.name)/status") else {
+            continue
+        }
+        let Some(ppid) = runners.pkg_registry.parse_proc_status_u64(status, "PPid") else {
+            continue
+        }
+        let hwm = option.unwrap_or(
+            runners.pkg_registry.parse_proc_status_u64(status, "VmHWM"),
+            0u64,
+        )
+        list.push(mut out, ProcEntry(pid: pid, ppid: ppid, vmhwm_kb: hwm, name: clone(en.name)))
+    }
+    Ok((my_pid, my_ppid, out))
+}
+
+fn is_descendant(procs: List[ProcEntry], root_pid: u64, candidate: u64) -> bool {
+    if root_pid == 0 {
+        return false
+    }
+    let mut cur = candidate
+    for _ in 0u64 .. 16u64 {
+        if cur == root_pid {
+            return true
+        }
+        let mut next = 0u64
+        for p in procs {
+            if p.pid == cur {
+                next = p.ppid
+                break
+            }
+        }
+        if next == 0 || next == cur {
+            return false
+        }
+        cur = next
+    }
+    false
+}
+
+fn find_server_vmhwm_bytes(
+    proc: Dir,
+    front_bin: String,
+    writer_bin: String,
+) -> Result[(u64, u64), String] waits {
+    let (my_pid, my_ppid, procs) = snapshot_procs(proc)?
+    let mut front_kb = 0u64
+    let mut writer_kb = 0u64
+    let mut writer_fallback_kb = 0u64
+    for p in procs {
+        if p.pid == my_pid {
+            continue
+        }
+        let related = is_descendant(procs, my_pid, p.pid) || is_descendant(procs, my_ppid, p.pid)
+        if !related {
+            continue
+        }
+        if cmdline_contains(proc, p.name, front_bin) {
+            if p.vmhwm_kb > front_kb {
+                front_kb = p.vmhwm_kb
+            }
+        } else if cmdline_contains(proc, p.name, writer_bin) {
+            if !cmdline_contains(proc, p.name, "launcher") {
+                if p.vmhwm_kb > writer_kb {
+                    writer_kb = p.vmhwm_kb
+                }
+            } else if p.vmhwm_kb > writer_fallback_kb {
+                writer_fallback_kb = p.vmhwm_kb
+            }
+        }
+    }
+    if writer_kb == 0 {
+        writer_kb = writer_fallback_kb
+    }
+    if front_kb == 0 {
+        return Error("could not read front VmHWM from /proc")
+    }
+    if writer_kb == 0 {
+        return Error("could not read writer VmHWM from /proc")
+    }
+    Ok((int.saturating_mul(front_kb, 1024u64), int.saturating_mul(writer_kb, 1024u64)))
+}
+
+fn empty_record(
+    origin: runners.pkg_registry.Origin,
+    row: String,
+    rounds: u64,
+) -> runners.pkg_registry.Record {
+    runners.pkg_registry.Record(
+        schema: runners.pkg_registry.SCHEMA,
+        row: clone(row),
+        origin: clone(origin),
+        rounds: rounds,
+        wall_ns: list.new(),
+        peak_rss_bytes: list.new(),
+        fixture_sha256: string.new(),
+        workers: 0u64,
+        reqs_per_worker: 0u64,
+        total_reqs: list.new(),
+        wall_us: list.new(),
+        p50_us: list.new(),
+        p99_us: list.new(),
+        s200: 0u64,
+        s304: 0u64,
+        s404: 0u64,
+        s429: 0u64,
+        s5xx: 0u64,
+        errs: 0u64,
+        vmhwm_bytes: 0u64,
+    )
+}
+
+fn run_client_benchmarks(
+    x: Ctx,
+    origin: runners.pkg_registry.Origin,
+    mut out: List[runners.pkg_registry.Record],
+) -> Result[(), String] waits {
+    let env = base_env(x)
+    let work_abs = "\(x.cfg.root)/\(x.cfg.work)"
+    for n in [50u64, 200u64, 500u64] {
+        let c_rel = "\(x.cfg.work)/corpus_\(n)"
+        let fix_out = run_capture(
+            x,
+            work_abs,
+            clone(env),
+            [clone(x.cfg.bench), "fixture", "corpus_\(n)", "\(n)", "20"],
+            CMD_TIMEOUT_S,
+        )?
+        let receipt = runners.pkg_registry.parse_fixture_sha256(fix_out)?
+        let mut cold_ns: List[u64] = list.new()
+        let mut cold_rss: List[u64] = list.new()
+        let mut warm_ns: List[u64] = list.new()
+        let mut warm_rss: List[u64] = list.new()
+        for _ in 0 .. x.cfg.rounds {
+            remove_if_present(x.cwd, "\(c_rel)/hirsel/hirsel.lock")?
+            let (
+                cn,
+                cr,
+            ) = run_timed(
+                x,
+                work_abs,
+                clone(env),
+                [clone(x.cfg.hirsel), "lock", "corpus_\(n)/hirsel"],
+                CMD_TIMEOUT_S,
+            )?
+            list.push(mut cold_ns, cn)
+            list.push(mut cold_rss, cr)
+            let (
+                wn,
+                wr,
+            ) = run_timed(
+                x,
+                work_abs,
+                clone(env),
+                [clone(x.cfg.hirsel), "lock", "corpus_\(n)/hirsel", "--locked", "--offline"],
+                CMD_TIMEOUT_S,
+            )?
+            list.push(mut warm_ns, wn)
+            list.push(mut warm_rss, wr)
+        }
+        let mut cold = empty_record(origin, "pkg-registry/client/cold-lock/\(n)", x.cfg.rounds)
+        cold.wall_ns = take cold_ns
+        cold.peak_rss_bytes = take cold_rss
+        cold.fixture_sha256 = clone(receipt)
+        list.push(mut out, take cold)
+        let mut warm = empty_record(origin, "pkg-registry/client/warm-verify/\(n)", x.cfg.rounds)
+        warm.wall_ns = take warm_ns
+        warm.peak_rss_bytes = take warm_rss
+        warm.fixture_sha256 = take receipt
+        list.push(mut out, take warm)
+        remove_tree_if_present(x.cwd, c_rel)?
+    }
+    let pack_rel = "\(x.cfg.work)/pack_pkg"
+    let _ = run_capture(
+        x,
+        work_abs,
+        clone(env),
+        [clone(x.cfg.bench), "pub-fixture", "pack_pkg", "bench.test", "1", "12"],
+        CMD_TIMEOUT_S,
+    )?
+    let _ = run_capture(
+        x,
+        work_abs,
+        clone(env),
+        [clone(x.cfg.hirsel), "lock", "pack_pkg/bench_000"],
+        CMD_TIMEOUT_S,
+    )?
+    let mut pack_ns: List[u64] = list.new()
+    let mut pack_rss: List[u64] = list.new()
+    for _ in 0 .. x.cfg.rounds {
+        remove_if_present(x.cwd, "\(x.cfg.work)/bench_000.hpkg")?
+        let (
+            pn,
+            pr,
+        ) = run_timed(
+            x,
+            work_abs,
+            clone(env),
+            [clone(x.cfg.hirsel), "pack", "pack_pkg/bench_000", "-o", "bench_000.hpkg"],
+            CMD_TIMEOUT_S,
+        )?
+        list.push(mut pack_ns, pn)
+        list.push(mut pack_rss, pr)
+    }
+    let mut pack = empty_record(origin, "pkg-registry/client/pack", x.cfg.rounds)
+    pack.wall_ns = take pack_ns
+    pack.peak_rss_bytes = take pack_rss
+    list.push(mut out, take pack)
+    remove_tree_if_present(x.cwd, pack_rel)?
+    remove_if_present(x.cwd, "\(x.cfg.work)/bench_000.hpkg")?
+    Ok(())
+}
+
+fn run_server_benchmarks(
+    x: Ctx,
+    origin: runners.pkg_registry.Origin,
+    mut out: List[runners.pkg_registry.Record],
+) -> Result[(), String] waits {
+    let env = base_env(x)
+    let state_rel = "\(x.cfg.work)/state"
+    let state_abs = "\(x.cfg.root)/\(state_rel)"
+    let _ = std.dir.create_dir_all(x.cwd, "\(state_rel)/stage") ?=> |_| "cannot create state/stage"
+    let _ = std.dir.create_dir_all(x.cwd, "\(state_rel)/assets")
+        ?=> |_| "cannot create state/assets"
+
+    let front_guard = spawn_bg(x, clone(state_abs), clone(env), [clone(x.cfg.front)])?
+    wait_for_file(x, "\(state_rel)/front.port", FRONT_WAIT_NS)?
+    let writer_guard = spawn_bg(
+        x,
+        clone(state_abs),
+        clone(env),
+        [clone(x.cfg.hirsel), "launcher", "run", clone(x.cfg.writer)],
+    )?
+    wait_for_file(x, "\(state_rel)/ready", WRITER_WAIT_NS)?
+
+    let front_port = string.from(string.trim(read_text_file(x.cwd, "\(state_rel)/front.port")?))
+    let writer_port = string.from(string.trim(read_text_file(x.cwd, "\(state_rel)/writer.port")?))
+    let rkey = string.from(string.trim(read_text_file(x.cwd, "\(state_rel)/release.key")?))
+    let skey = string.from(string.trim(read_text_file(x.cwd, "\(state_rel)/status.key")?))
+    let lkey = string.from(string.trim(read_text_file(x.cwd, "\(state_rel)/legal.key")?))
+    let lbytes = std.base64.decode_to_bytes(lkey) ?=> |_| "invalid legal.key base64"
+    let lhex = std.hex.encode(lbytes)
+    let reg_spec = ",https://127.0.0.1:\(front_port),\(rkey),\(skey),\(lhex)"
+
+    let key_json = run_capture(
+        x,
+        clone(state_abs),
+        clone(env),
+        [clone(x.cfg.hirsel), "registry", "keygen", "owner.key", "--json"],
+        CMD_TIMEOUT_S,
+    )?
+    let subject = json_subject(key_json)?
+    std.file.write(x.cwd, "\(state_rel)/owner.pub", string.into_bytes(take subject))
+        ?=> |_| "cannot write owner.pub"
+
+    let enroll_json = run_capture(
+        x,
+        clone(state_abs),
+        clone(env),
+        [
+            clone(x.cfg.hirsel),
+            "registry",
+            "enroll",
+            "--self-certified",
+            "--owner",
+            "owner.pub",
+            "--key",
+            "owner.key",
+            "--yes",
+            "--registry",
+            clone(reg_spec),
+            "--roots",
+            "ca.pem",
+            "--json",
+        ],
+        CMD_TIMEOUT_S,
+    )?
+    let scope = json_pointer_text(enroll_json, "/result/scope/name", "enroll")?
+
+    let _ = run_capture(
+        x,
+        clone(state_abs),
+        clone(env),
+        [clone(x.cfg.bench), "pub-fixture", "pkgs", clone(scope), "1", "8"],
+        CMD_TIMEOUT_S,
+    )?
+    let _ = run_capture(
+        x,
+        clone(state_abs),
+        clone(env),
+        [clone(x.cfg.hirsel), "lock", "pkgs/bench_000"],
+        CMD_TIMEOUT_S,
+    )?
+    let pub_json = run_capture(
+        x,
+        clone(state_abs),
+        clone(env),
+        [
+            clone(x.cfg.hirsel),
+            "publish",
+            "pkgs/bench_000",
+            "--key",
+            "owner.key",
+            "--registry",
+            clone(reg_spec),
+            "--roots",
+            "ca.pem",
+            "--json",
+        ],
+        CMD_TIMEOUT_S,
+    )?
+    let raw_root = json_pointer_text(pub_json, "/result/root", "publish")?
+    let root_hex = match string.strip_prefix(raw_root, "sha256:") {
+        Some(h) => string.from(h),
+        None => raw_root,
+    }
+    if !model.wire.is_hex(root_hex, 64) {
+        return Error("publish returned invalid root \(root_hex)")
+    }
+
+    let base_url = "http://127.0.0.1:\(writer_port)"
+    let arc_path = "/c/\(root_hex).zst"
+    let tile_path = "/status/checkpoint"
+    let miss_path = "/c/0000000000000000000000000000000000000000000000000000000000000000.zst"
+
+    let cases: List[
+        (String, String, List[String]),
+    ] = [
+        ("pkg-registry/server/checkpoint", "checkpoint", ["/log/checkpoint"]),
+        ("pkg-registry/server/status-checkpoint", "status", ["/status/checkpoint"]),
+        ("pkg-registry/server/archive", "archive", [clone(arc_path)]),
+        (
+            "pkg-registry/server/mixed",
+            "mixed",
+            ["/log/checkpoint", clone(arc_path), clone(tile_path), clone(miss_path)],
+        ),
+    ]
+
+    for (row_id, mode, paths) in cases {
+        let mut rec = empty_record(origin, row_id, x.cfg.rounds)
+        rec.workers = x.cfg.workers
+        rec.reqs_per_worker = x.cfg.reqs
+        for _ in 0 .. x.cfg.rounds {
+            let mut cmd: List[
+                String,
+            ] = [
+                clone(x.cfg.bench),
+                "server-read",
+                clone(base_url),
+                "none", "\(x.cfg.workers)", "\(x.cfg.reqs)",
+                clone(mode),
+            ]
+            for p in paths {
+                list.push(mut cmd, clone(p))
+            }
+            let stdout = run_capture(x, clone(state_abs), clone(env), cmd, CMD_TIMEOUT_S)?
+            let run = runners.pkg_registry.parse_server_read(stdout)?
+            list.push(mut rec.total_reqs, run.total)
+            list.push(mut rec.wall_us, run.wall_us)
+            list.push(mut rec.p50_us, run.p50_us)
+            list.push(mut rec.p99_us, run.p99_us)
+            rec.s200 += run.s200
+            rec.s304 += run.s304
+            rec.s404 += run.s404
+            rec.s429 += run.s429
+            rec.s5xx += run.s5xx
+            rec.errs += run.errs
+        }
+        list.push(mut out, take rec)
+    }
+
+    let (front_rss, writer_rss) = find_server_vmhwm_bytes(x.proc, x.cfg.front, x.cfg.writer)?
+    let mut fr = empty_record(origin, "pkg-registry/server/rss/front", 1u64)
+    fr.vmhwm_bytes = front_rss
+    list.push(mut out, take fr)
+    let mut wr = empty_record(origin, "pkg-registry/server/rss/writer", 1u64)
+    wr.vmhwm_bytes = writer_rss
+    list.push(mut out, take wr)
+
+    drop(take writer_guard)
+    drop(take front_guard)
+    Ok(())
+}
+
+fn run_all(x: Ctx) -> Result[String, String] waits {
+    remove_tree_if_present(x.cwd, x.cfg.work)?
+    for sub in ["home", "cache", "xdg", "xdg-cache"] {
+        let _ = std.dir.create_dir_all(x.cwd, "\(x.cfg.work)/\(sub)")
+            ?=> |_| "cannot create \(x.cfg.work)/\(sub)"
+    }
+    let origin = runners.pkg_registry.Origin(
+        benchmarks_rev: runners.pkg_registry.BENCHMARKS_PIN,
+        registry_rev: runners.pkg_registry.REGISTRY_PIN,
+        toolchain: clone(x.cfg.commit),
+        host: clone(x.cfg.host),
+    )
+    let mut records: List[runners.pkg_registry.Record] = list.new()
+    run_client_benchmarks(x, origin, mut records)?
+    run_server_benchmarks(x, origin, mut records)?
+    let mut jsonl = string.new()
+    for rec in records {
+        string.push(mut jsonl, runners.pkg_registry.encode(rec)?)
+        string.push(mut jsonl, "\n")
+    }
+    std.file.write(x.cwd, x.cfg.out, string.into_bytes(clone(jsonl)))
+        ?=> |_| "cannot write \(x.cfg.out)"
+    Ok("wrote \(list.len(records)) pkg-registry records to \(x.cfg.out)\n")
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    cwd: Dir,
+    proc: Dir,
+    tasks: Tasks,
+    e: Exec,
+    c: Clock,
+) -> Result[(), Exit] waits {
+    let cfg = match parse_config(argv) {
+        Ok(c2) => c2,
+        Error(why) => {
+            stderr.write(err, "pkg-registry-driver: \(why)\n") ?=> |_| Exit(status: WRITE_EXIT)
+            return Error(Exit(status: USAGE_EXIT))
+        },
+    }
+    let work = clone(cfg.work)
+    let x = Ctx(cwd: cwd, proc: proc, tasks: tasks, e: e, c: c, cfg: cfg)
+    let ran = run_all(x)
+    let _ = remove_tree_if_present(cwd, work)
+    match ran {
+        Ok(summary) => {
+            stdout.write(out, summary) ?=> |_| Exit(status: WRITE_EXIT)
+            Ok(())
+        },
+        Error(why) => {
+            stderr.write(err, "pkg-registry-driver: \(why)\n") ?=> |_| Exit(status: WRITE_EXIT)
+            Error(Exit(status: FAILED_EXIT))
+        },
+    }
+}
