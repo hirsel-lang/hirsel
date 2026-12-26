@@ -1,5 +1,5 @@
 // Values only float operations read live in the float bank: xmm2..15 on x86-64 and v16..31
-// on AArch64. Every call may destroy the whole bank, so no value is there across one. A NaN
+// on AArch64. Calls may destroy the whole bank, so live invariants need a saved word. A NaN
 // keeps its payload while only float operations read it; the others give it the canonical
 // bits when it leaves the bank.
 
@@ -241,6 +241,12 @@ fn from_integer(op: machine.FloatOp) -> bool {
     op == machine.FFromI64 || op == machine.FFromU64
 }
 
+type BankDepths: plain {
+    definition: u64,
+    read: u64,
+    clobber: u64
+}
+
 // The operations computed in place leave xmm2 and v16 up. Contained code refills its step
 // window through an import.
 fn bank_clobber(b: ir.Body, k: u64, contained: bool) -> bool {
@@ -328,7 +334,16 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool, contai
     let mut defs: List[u64] = ir.empty_list()
     let whole = whole_words(b)
     let wides = machine.wide_mask(b, live.words)
-    let mut kept = true
+    let mut entry_lift = true
+    let reload = !arm
+        && !contained
+        && b.task_base == 0
+        && n <= COLOR_LIMIT
+        && !list.is_empty(f.saved)
+    let mut levels: List[BankDepths] = []
+    if reload {
+        ir.fill(mut levels, n, BankDepths(definition: UNSEEN, read: 0, clobber: 0))
+    }
     for t in 0u64 .. list.len(b.blocks) {
         let w = depth_weight(depths[t])
         let range = b.blocks[t].insts
@@ -347,7 +362,13 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool, contai
                     } else {
                         direct_read[x] = true
                         direct_float_w[x] += w
+                        if reload && depths[t] > levels[x].read {
+                            levels[x].read = depths[t]
+                        }
                     }
+                }
+                if reload && bank_math(op) {
+                    levels[defs[0]].definition = depths[t]
                 }
                 if bank_compare(op) {
                     for x in defs {
@@ -400,6 +421,9 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool, contai
             match b.insts[k] {
                 ir.Const(..) => {
                     constant[defs[0]] = true
+                    if reload {
+                        levels[defs[0]].definition = depths[t]
+                    }
                 }
                 ir.Read(..) => {}
                 _ => for x in defs {
@@ -407,7 +431,11 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool, contai
                 },
             }
             if bank_clobber(b, k, contained) {
-                kept = false
+                entry_lift = false
+                let saved_call = match b.insts[k] {
+                    ir.Call(..) => reload && !ir.opens_handler(b, k),
+                    _ => false,
+                }
                 let grows = machine.grows_list(b, k)
                 if let Some(row) = liveness.row_of(live, k) {
                     for word_i in 0u64 .. live.words {
@@ -416,7 +444,12 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool, contai
                             bits = bits & ~wides[word_i]
                         }
                         while bits != 0 {
-                            must_word[word_i * 64 + int.widen(int.trailing_zeros(bits))] = true
+                            let x = word_i * 64 + int.widen(int.trailing_zeros(bits))
+                            if saved_call && f.homes[x] != frame.NO_HOME {
+                                levels[x].clobber = order.max(levels[x].clobber, depths[t])
+                            } else {
+                                must_word[x] = true
+                            }
                             bits = bits & (bits - 1)
                         }
                     }
@@ -457,9 +490,17 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool, contai
             }
         }
     }
+    // The allocator saves these words at calls and reloads them on paths into the
+    // deeper loop. They participate in normal interference, unlike entry constants.
     for x in 0u64 .. n {
         if (contained || canon[x] == CANON_UNSAFE) && !wide_name(b, x)
-            || f.homes[x] != frame.NO_HOME {
+            || f.homes[x] != frame.NO_HOME
+                && (
+                    !reload
+                        || levels[x].read <= levels[x].definition
+                        || levels[x].read <= levels[x].clobber
+                        || direct_word_w[x] != 0
+                ) {
             must_word[x] = true
         }
     }
@@ -520,7 +561,7 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool, contai
                 outer = true
             }
         }
-        if kept {
+        if entry_lift {
             for e in view b.edges {
                 for j in 0u64 .. int.widen(e.args.len) {
                     let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
@@ -535,10 +576,10 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool, contai
     let mut lifted: List[u64] = ir.empty_list()
     let mut held: List[bool] = ir.empty_list()
     for x in 0u64 .. n {
-        if !word[x] && kept && constant[x] {
+        if !word[x] && entry_lift && constant[x] {
             ir.push(mut lifted, x)
         }
-        ir.push(mut held, !word[x] && !(kept && constant[x]))
+        ir.push(mut held, !word[x] && !(entry_lift && constant[x]))
     }
     Bank(
         held: take held,
