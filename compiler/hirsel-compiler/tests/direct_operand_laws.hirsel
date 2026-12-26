@@ -2715,6 +2715,175 @@ fn x86_indexed_fields_require_intact_operands_until_the_last_address_use() {
     }
 }
 
+fn branch_address(x: machine.Sum, d: u8, width: u8) -> machine.Plan {
+    let mut p = frame_plan(16, 0)
+    let mut next = x
+    next.offset += 8
+    p.blocks[1]
+        .ops = [
+        machine.StoreAt(src: machine.RDX, at: x, width: 8),
+        machine.StoreAt(src: machine.RDX, at: next, width: 8),
+        machine.Address(dst: d, at: x),
+        machine.CmpImm(left: machine.RSI, imm: 16),
+        machine.Branch(cond: machine.Below, to: 2),
+        machine.Jump(to: 3),
+    ]
+    let read = if width == 8 {
+        machine.Load(dst: machine.RAX)
+    } else {
+        machine.LoadNarrow(dst: machine.RAX, width: width, signed: true)
+    }
+    let write = if width == 8 {
+        machine.Store(src: machine.RCX)
+    } else {
+        machine.StoreNarrow(src: machine.RCX, width: width)
+    }
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Body(block: 1),
+            ops: [
+                machine.Field(base: d, offset: 0),
+                machine.Origin(inst: 0),
+                read,
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        ),
+    )
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Body(block: 2),
+            ops: [
+                machine.Field(base: d, offset: 8),
+                write,
+                machine.LoadAt(dst: machine.RAX, at: next, width: width, signed: false),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        ),
+    )
+    take p
+}
+
+@test
+fn x86_branch_addresses_fold_both_memory_operands_and_preserve_width() {
+    for (
+        index,
+        shift,
+    ) in [
+        (machine.NO_REG, 0u8),
+        (machine.RSI, 0u8),
+        (machine.RSI, 1u8),
+        (machine.RSI, 2u8),
+        (machine.RSI, 3u8),
+    ] {
+        let x = machine.Sum(base: machine.RDI, index: index, shift: shift, offset: 16)
+        for width in [1u8, 2u8, 4u8, 8u8] {
+            let p = branch_address(x, machine.R8, width)
+            let mut q = clone(p)
+            x86_64.tighten(mut q)
+            let before = code_of(encoded(p, 0, 0))
+            let after = code_of(encoded(q, 0, 0))
+            assert(list.len(decoded(after)) + 1 == list.len(decoded(before)))
+            assert(frame_words(after) == frame_words(before))
+            if width == 8 {
+                if index == machine.NO_REG {
+                    assert(has_bytes(after, b"\x48\x8b\x47\x10"))
+                    assert(has_bytes(after, b"\x48\x89\x4f\x18"))
+                } else {
+                    let sib = (shift << 6) | 0x37
+                    assert(has_bytes(after, [0x48u8, 0x8b, 0x44, sib, 16]))
+                    assert(has_bytes(after, [0x48u8, 0x89, 0x4c, sib, 24]))
+                }
+            }
+            for i in [0u64, 8u64, 16u64, 24u64] {
+                let args: List[u64] = [X86_RBP - 4096, i, 0x81ff80fe, 0x123456789abcdef0]
+                let want = if i < 16 {
+                    sign_of(args[2], int.widen(width) * 8)
+                } else {
+                    args[3] & (int.U64_MAX >> (64 - int.widen(width) * 8))
+                }
+                assert(x86_run(p, args) == (want, 0))
+                assert(x86_run(q, args) == (want, 0))
+            }
+            if width == 8 && shift == 3 {
+                let mut chain = clone(p)
+                chain.blocks[1].ops[2] = br_move(machine.R8, machine.RSI)
+                list.insert(
+                    mut chain.blocks[1].ops,
+                    3,
+                    machine.ShiftImm(op: machine.ShiftLeft, dst: machine.R8, count: 3),
+                )
+                list.insert(
+                    mut chain.blocks[1].ops,
+                    4,
+                    machine.Arith(op: machine.Add, dst: machine.R8, src: machine.RDI),
+                )
+                list.insert(
+                    mut chain.blocks[1].ops,
+                    5,
+                    machine.ArithImm(op: machine.Add, dst: machine.R8, imm: 16),
+                )
+                let at = machine.Sum(base: machine.R8, index: machine.NO_REG, shift: 0, offset: 0)
+                chain.blocks[2].ops[0] = machine.Term
+                chain.blocks[2].ops[
+                    2
+                ] = machine.LoadAt(dst: machine.RAX, at: at, width: 8, signed: false)
+                let mut other = at
+                other.offset = 8
+                chain.blocks[3].ops[0] = machine.Term
+                chain.blocks[3].ops[1] = machine.StoreAt(src: machine.RCX, at: other, width: 8)
+                x86_64.tighten(mut chain)
+                assert(code_of(encoded(chain, 0, 0)) == after)
+            }
+        }
+    }
+}
+
+@test
+fn x86_branch_addresses_keep_the_shared_word_when_either_arm_needs_it() {
+    let x = machine.Sum(base: machine.RDI, index: machine.RSI, shift: 3, offset: 16)
+    let mut calls = branch_address(x, machine.RBX, 8)
+    let save = machine.Move(dst: machine.Slot(8), src: machine.Reg(machine.RBX))
+    let restore = machine.Move(dst: machine.Reg(machine.RBX), src: machine.Slot(8))
+    list.insert(mut calls.blocks[1].ops, 0, save)
+    for t in [2u64, 3u64] {
+        list.insert(mut calls.blocks[t].ops, 4, restore)
+    }
+    for _ in 0u64 .. 3 {
+        list.insert(mut calls.blocks[2].ops, 0, machine.Call(member.Function(2), machine.passes(1)))
+    }
+    let mut clobber = branch_address(x, machine.R8, 8)
+    list.insert(
+        mut clobber.blocks[2].ops,
+        0,
+        machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RDI, count: 1),
+    )
+    list.insert(
+        mut clobber.blocks[2].ops,
+        4,
+        machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RDI),
+    )
+    let mut stored = branch_address(x, machine.R8, 8)
+    stored.blocks[3].ops[1] = machine.Store(src: machine.R8)
+    for p in [take calls, take clobber, take stored] {
+        let mut q = clone(p)
+        x86_64.tighten(mut q)
+        assert(code_of(encoded(q, 0, 0)) == code_of(encoded(p, 0, 0)))
+        for i in [0u64, 16u64] {
+            let args: List[u64] = [X86_RBP - 4096, i, 42, 91]
+            assert(x86_run(q, args) == x86_run(p, args))
+        }
+    }
+    let mut wide = branch_address(x, machine.R8, 8)
+    wide.blocks[3].ops[0] = machine.Field(base: machine.R8, offset: 2147483640)
+    let mut kept = clone(wide)
+    x86_64.tighten(mut kept)
+    assert(code_of(encoded(kept, 0, 0)) == code_of(encoded(wide, 0, 0)))
+}
+
 @test
 fn x86_fuse_addresses_preserves_live_ins_on_noop_and_invalidates_on_edit() {
     let mut scratch = x86_64.backend_scratch()

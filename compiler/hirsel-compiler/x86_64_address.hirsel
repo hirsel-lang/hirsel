@@ -1046,16 +1046,104 @@ fn builds_in(p: machine.Plan, ins: List[u64], i: u64, j: u64, s: u8, d: u8) -> O
     None
 }
 
-fn guarded_index(
+fn guarded_sum(x: machine.Sum, d: u8, y: machine.Sum) -> Option[machine.Sum] {
+    if y.base == d && y.index == machine.NO_REG {
+        return shifted(x, int.widen(y.offset))
+    }
+    if x.index != machine.NO_REG || y.index == machine.RSP || y.shift > 3 {
+        return None
+    }
+    let mut sum = shifted(y, int.widen(x.offset))?
+    if y.base == d && y.index != d {
+        sum.base = x.base
+    } else if y.index == d && y.shift == 0 && y.base != d && x.base != machine.RSP {
+        sum.index = x.base
+    } else {
+        return None
+    }
+    Some(sum)
+}
+
+fn guarded_use(
     p: machine.Plan,
+    ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    t: u64,
+    d: u8,
+    x: machine.Sum,
+) -> Option[(u64, u64, machine.Op)] {
+    if t == 0 || t == i || t >= list.len(scratch.links) {
+        return None
+    }
+    let edge = scratch.links[t].first
+    if edge >= list.len(scratch.edges)
+        || scratch.edges[edge].pred != i
+        || scratch.edges[edge].next != int.U64_MAX {
+        return None
+    }
+    let mut prev = t - 1
+    while prev > 0 && list.is_empty(p.blocks[prev].ops) {
+        prev -= 1
+    }
+    if !departs(p.blocks[prev].ops) {
+        return None
+    }
+    let arm = view p.blocks[t].ops
+    let mut k = 0u64
+    let mut use_at = next_op(arm, mut k)?
+    if let machine.ShiftImm(op: machine.ShiftLeft, dst: r, ..) = arm[use_at] {
+        if r == d || r == x.base || x.index != machine.NO_REG {
+            return None
+        }
+        use_at = next_op(arm, mut k)?
+    }
+    let first = use_at
+    let (dst, made) = match arm[use_at] {
+        machine.Arith(
+            op: machine.Add,
+            dst: r,
+            src: s,
+        ) if s == d && r != d && flags_dead(arm, use_at) => {
+            (r, machine.Address(dst: r, at: joined_sum(x, only(r))?))
+        }
+        machine.Field(base: b, offset: off) if b == d => {
+            let sum = shifted(x, int.widen(off))?
+            use_at = next_op(arm, mut k)?
+            let dst = match arm[use_at] {
+                machine.Load(dst: r) | machine.LoadNarrow(dst: r, ..) => r,
+                machine.Store(src: s) | machine.StoreNarrow(src: s, ..) if s != d => machine.NO_REG,
+                _ => return None,
+            }
+            (dst, access_at(arm[use_at], sum)?)
+        }
+        machine.LoadAt(dst: r, at: y, width: w, signed: s) => {
+            (r, machine.LoadAt(dst: r, at: guarded_sum(x, d, y)?, width: w, signed: s))
+        }
+        machine.StoreAt(src: r, at: y, width: w) if r != d => {
+            (machine.NO_REG, machine.StoreAt(src: r, at: guarded_sum(x, d, y)?, width: w))
+        }
+        _ => return None,
+    }
+    if dst != d && live_at(p, ins, mut scratch.tail, t, k) & reg_bit(d) != 0 {
+        return None
+    }
+    Some((first, use_at, made))
+}
+
+fn fold_guarded(
+    mut p: machine.Plan,
     ins: List[u64],
     mut scratch: BackendScratch,
     i: u64,
     j: u64,
     d: u8,
     x: machine.Sum,
-) -> Option[(u64, u64, machine.Op)] {
-    if x.index != machine.NO_REG || x.base == machine.NO_REG || x.offset == 0 {
+) -> Option[()] {
+    if x.base == machine.NO_REG
+        || (x.index == machine.NO_REG && x.offset == 0)
+        || x.index == machine.RSP
+        || x.shift > 3 {
         return None
     }
     let ops = view p.blocks[i].ops
@@ -1079,59 +1167,21 @@ fn guarded_index(
     } else {
         (no, yes)
     }
-    if t == 0
-        || t == i
-        || t >= list.len(scratch.links)
-        || entry_live(ins, other) & reg_bit(d) != 0 {
-        return None
+    // Both arms must consume the address before any call or input clobber.
+    // Check the last live arm before changing either one.
+    let (first, last, made) = guarded_use(p, ins, mut scratch, i, t, d, x)?
+    if entry_live(ins, other) & reg_bit(d) != 0 {
+        let (start, end, op) = guarded_use(p, ins, mut scratch, i, other, d, x)?
+        p.blocks[other].ops[start] = machine.Term
+        p.blocks[other].ops[end] = op
+        scratch.links[other].dirty = true
     }
-    let edge = scratch.links[t].first
-    if edge >= list.len(scratch.edges)
-        || scratch.edges[edge].pred != i
-        || scratch.edges[edge].next != int.U64_MAX {
-        return None
-    }
-    let mut prev = t - 1
-    while prev > 0 && list.is_empty(p.blocks[prev].ops) {
-        prev -= 1
-    }
-    if !departs(p.blocks[prev].ops) {
-        return None
-    }
-    let arm = view p.blocks[t].ops
-    let mut k = 0u64
-    let mut use_at = next_op(arm, mut k)?
-    if let machine.ShiftImm(op: machine.ShiftLeft, dst: r, ..) = arm[use_at] {
-        if r == d || r == x.base {
-            return None
-        }
-        use_at = next_op(arm, mut k)?
-    }
-    let (dst, made) = match arm[use_at] {
-        machine.Arith(
-            op: machine.Add,
-            dst: r,
-            src: s,
-        ) if s == d && r != d && flags_dead(arm, use_at) => {
-            (r, machine.Address(dst: r, at: joined_sum(x, only(r))?))
-        }
-        machine.LoadAt(dst: r, at: y, width: w, signed: s) => {
-            let mut sum = shifted(y, int.widen(x.offset))?
-            if y.base == d && y.index != d && y.index != machine.NO_REG {
-                sum.base = x.base
-            } else if y.index == d && y.shift == 0 && y.base != d && x.base != machine.RSP {
-                sum.index = x.base
-            } else {
-                return None
-            }
-            (r, machine.LoadAt(dst: r, at: sum, width: w, signed: s))
-        }
-        _ => return None,
-    }
-    if dst != d && live_at(p, ins, mut scratch.tail, t, k) & reg_bit(d) != 0 {
-        return None
-    }
-    Some((t, use_at, made))
+    p.blocks[t].ops[first] = machine.Term
+    p.blocks[t].ops[last] = made
+    scratch.links[t].dirty = true
+    p.blocks[i].ops[j] = machine.Term
+    scratch.links[i].dirty = true
+    Some(())
 }
 
 // When the load overwrites an index, build the updated word in the address register
@@ -1158,11 +1208,7 @@ fn fold_updates(
             if list.is_empty(ins) {
                 solve_live(p, mut ins, mut scratch, true)
             }
-            if let Some((t, at, made)) = guarded_index(p, ins, mut scratch, i, j, d, x) {
-                p.blocks[i].ops[j] = machine.Term
-                p.blocks[t].ops[at] = made
-                scratch.links[i].dirty = true
-                scratch.links[t].dirty = true
+            if let Some(()) = fold_guarded(mut p, ins, mut scratch, i, j, d, x) {
                 ir.clear(mut ins)
                 scratch.tail.block = int.U64_MAX
                 changed = true
