@@ -1958,6 +1958,9 @@
 .section .text.boot_ns,"ax"
     clock_member 4                  // CLOCK_MONOTONIC_RAW counts through sleep.
 
+.section .text.thread_cpu_ns,"ax"
+    clock_member 16                 // CLOCK_THREAD_CPUTIME_ID
+
 .section .text.private_umask,"ax"
     stp x29, x30, [sp, #-16]!
     mov w0, #63                     // 077

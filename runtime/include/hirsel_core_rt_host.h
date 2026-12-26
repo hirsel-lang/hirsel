@@ -10,6 +10,7 @@
    RenameDir 214, DirWindowsBacked 215.
    DirWindowsBacked takes a granted Dir and returns its Boolean in value.
    BootNs 184 returns suspend-inclusive elapsed nanoseconds under Clock.
+   ThreadCpuNs 190 returns calling-thread CPU nanoseconds under Clock.
    Entries takes an optional path (path_len 0 means the grant root).
    Positioned requests carry an eight-byte little-endian
    offset in path and the original open mode in mode.

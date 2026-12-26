@@ -11,6 +11,10 @@ reading and completion. No allocation or ambient clock authority is introduced.
 counting while the host or a simulated node is suspended. It reads the clock
 once and allocates nothing.
 
+`thread_cpu_ns` reads the CPU time consumed by the calling OS thread in
+nanoseconds. Compare readings on the same thread. Sleeping contributes no CPU
+time. A provided clock reports its monotonic reading.
+
 `deadline_after_ms` adds milliseconds to an absolute monotonic nanosecond
 reading. The conversion and sum saturate at the maximum u64. It reads
 no clock and allocates nothing. For example, call

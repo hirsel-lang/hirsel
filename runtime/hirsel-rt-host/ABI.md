@@ -194,8 +194,8 @@ to the runtime. No application-callable generic syscall operation.
    namespace. Flush the file before rename and the directory after it.
    A failed directory sync leaves visibility committed and durability unknown.
 4. **Time and events.** clock_gettime(CLOCK_REALTIME, CLOCK_MONOTONIC,
-   CLOCK_BOOTTIME on Linux), mach_timebase_info and mach_continuous_time on
-   Darwin. Use checked nanoseconds. Seed bounds from an authorized clock,
+   CLOCK_THREAD_CPUTIME_ID, CLOCK_BOOTTIME on Linux), mach_timebase_info and
+   mach_continuous_time on Darwin. Use checked nanoseconds. Seed bounds from an authorized clock,
    then intersect each observation with the interval advanced by elapsed
    time on the same clock. Refuse unavailable or inconsistent samples.
    Readiness, timer and wake operations use the selector imports below.

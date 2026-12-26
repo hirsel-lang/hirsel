@@ -128,8 +128,10 @@ pub fn trigger(mut t: StopTrigger)
   ([NET-7](net.md#net-7-owned-connections)). `secret.scram_sha256` on a virtual TLS half
   reaches its server only as `Send` calls, and only for a sealed `Secret[Bytes]`
   ([TLS-6](tls.md#tls-6-scram-sha-256)).
-- **Cells.** `host.mono_ns`, `host.boot_ns`, `host.wall_ms`, `host.random` and `host.stopped` on a cell's
-  capability answer at issue from the cell, never switch task and never allocate.
+- **Cells.** `host.mono_ns`, `host.boot_ns`, `host.thread_cpu_ns`, `host.wall_ms`, `host.random` and
+  `host.stopped` on a cell's capability answer at issue from the cell, never switch task
+  and never allocate. The thread CPU reading follows the cell's monotonic time, so
+  advancing boot time alone leaves it unchanged.
   `provide.clock` starts its monotonic and boot readings at `start_mono_ns` and its wall
   reading at `start_wall_ms`. `clock.advance_to(mut h, t)` raises monotonic
   time to `t` (a smaller `t` changes nothing), advances boot time by the same increase,

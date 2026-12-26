@@ -2340,9 +2340,9 @@
     umov x2, v0.d[1]
     finish
 
-// Monotonic nanoseconds into x0 using 16 bytes at [sp], leaving 1e9 in x12.
-.macro monotonic error
-    mov x0, #1
+// Nanoseconds into x0 using 16 bytes at [sp], leaving 1e9 in x12.
+.macro clock_nanos clock, error
+    mov x0, #\clock
     mov x1, sp
     mov x8, #113
     svc #0
@@ -2362,7 +2362,7 @@
     ldr x9, [x20, #\offset]
     mov x2, #0
     cbz x9, .Lpoll\@
-    monotonic \error
+    clock_nanos 1, \error
     ldr x10, [x20, #(\offset + 16)]
     subs x10, x10, x0
     b.ls \timeout
@@ -2436,24 +2436,22 @@
     svc #0
     finish
 
-.section .text.boot_ns,"ax"
-    // CLOCK_BOOTTIME in nanoseconds.
+.macro clock_member clock
     sub sp, sp, #16
-    mov x0, #7
-    mov x1, sp
-    mov x8, #113
-    svc #0
-    tbnz x0, #63, 1f
-    ldp x0, x1, [sp]
-    mov x12, #0xca00
-    movk x12, #0x3b9a, lsl #16
-    madd x0, x0, x12, x1
+    clock_nanos \clock, 1f
     add sp, sp, #16
     finish
 1:  add sp, sp, #16
     mov x0, #0
     mov x1, #5
     ret
+.endm
+
+.section .text.boot_ns,"ax"
+    clock_member 7                 // CLOCK_BOOTTIME
+
+.section .text.thread_cpu_ns,"ax"
+    clock_member 3                 // CLOCK_THREAD_CPUTIME_ID
 
 .section .text.wall_ms,"ax"
     // CLOCK_REALTIME in milliseconds.
@@ -2477,15 +2475,7 @@
     ret
 
 .section .text.mono_ns,"ax"
-    sub sp, sp, #16
-    monotonic .Lclock_error
-    add sp, sp, #16
-    finish
-.Lclock_error:
-    add sp, sp, #16
-    mov x0, #0
-    mov x1, #5
-    ret
+    clock_member 1                 // CLOCK_MONOTONIC
 
 .section .text.wait_until,"ax"
     sub sp, sp, #16

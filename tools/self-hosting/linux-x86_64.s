@@ -5124,14 +5124,14 @@
     mov edx, 5
     ret
 
-.section .text.boot_ns,"ax"
+.macro clock_member clock
     sub rsp, 16
-    mov edi, 7
+    mov edi, \clock
     mov rsi, rsp
     mov eax, 228
     syscall
     test rax, rax
-    js .Lboot_error
+    js .Lclock_error\@
     mov rax, [rsp]
     mov ecx, 1000000000
     imul rax, rcx
@@ -5139,10 +5139,17 @@
     add rax, rcx
     add rsp, 16
     finish
-.Lboot_error:
+.Lclock_error\@:
     add rsp, 16
     mov edx, 5
     ret
+.endm
+
+.section .text.boot_ns,"ax"
+    clock_member 7                 # CLOCK_BOOTTIME
+
+.section .text.thread_cpu_ns,"ax"
+    clock_member 3                 # CLOCK_THREAD_CPUTIME_ID
 
 # Store files hold private state, so its programs start under umask 077.
 .section .text.private_umask,"ax"

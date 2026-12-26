@@ -904,6 +904,12 @@ Outcome: success.
   `mach_continuous_time` on macOS, offset by the run's monotonic epoch. The reading never
   decreases and includes time the host spent suspended. It reads once without waiting,
   allocating, or checking cancellation. `std.clock.boot_ns` exposes the same reading.
+  `host.thread_cpu_ns(c: Clock) -> u64 noalloc` reads the calling OS thread's cumulative
+  CPU time in nanoseconds using `CLOCK_THREAD_CPUTIME_ID` on Linux and macOS. Readings
+  never decrease on the same thread and exclude time asleep. A task may resume on a
+  different thread after a wait. Compare readings only on the same thread.
+  `std.time.thread_cpu_ns` and `std.clock.thread_cpu_ns` expose the same reading.
+  Provided clocks and simulated tests report their virtual monotonic time.
   The recording stores each live reading in a clock frame, and replay delivers that value.
   `host.sleep_until(c, deadline_ns)` returns once
   `host.mono_ns(c) >= deadline_ns`, at once for a deadline already reached. On a

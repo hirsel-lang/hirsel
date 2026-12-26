@@ -2,12 +2,18 @@
 
 [API overview](../API.md). [Operations and contracts](../time.hirsel).
 
-`std.time` is calendar arithmetic and timestamp text: instants on the UTC time line, civil
-dates and times at a fixed UTC offset, RFC 3339 text, and Go's duration text, plus a
-fixed-rate `Ticker` over monotonic readings. It has no capability and reads no clock. An instant comes from `host.wall_ms(c)` or `CallInfo.at`
-through `from_unix_ms`, or from parsed text. It knows no time zones. An offset is a number
-of minutes that the caller supplies or that the text carries. Every operation is pure and
-allocates nothing except the `push_*` appenders, which grow a caller-owned String.
+`std.time` provides calendar arithmetic, timestamp and duration text, a fixed-rate
+`Ticker` over monotonic readings, and a thread CPU clock. Calendar operations use
+UTC or a caller-supplied offset in minutes. Construct an instant from `host.wall_ms(c)`
+or `CallInfo.at` through `from_unix_ms`, or parse RFC 3339 text. Only the `push_*`
+appenders grow a caller-owned String.
+
+## Thread CPU time
+
+`thread_cpu_ns(c: Clock) -> u64 noalloc` reads CPU nanoseconds accumulated by the
+calling OS thread. Subtract readings on the same thread to measure the CPU cost
+of a block of work. A live reading excludes time asleep, and a provided clock
+returns its monotonic reading. This is the only operation here that reads a clock.
 
 ## Types
 
