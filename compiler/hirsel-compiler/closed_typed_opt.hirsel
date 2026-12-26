@@ -1,0 +1,1244 @@
+type OptExpr: plain + key =
+    KeepInst
+    | SameValue(u32)
+    | KnownBits(u64)
+    | KnownPair(u64, u32, u32)
+    | PureUnary(u8, u32)
+    | PureBinary(u8, u32, u32)
+    | PureCompare(u8, u32, u32)
+    | PureConvert(u8, u32)
+    | PureInt(u8, u8, u32, u32)
+
+fn opt_tag(values: List[source.closed_ops.ValueType], v: u32) -> u8 {
+    match values[int.widen(v)] {
+        ScalarVal(s) => s,
+        _ => 255,
+    }
+}
+
+fn opt_width(s: u8) -> u64 {
+    match s {
+        0 | 2 | 6 => 8,
+        3 | 7 => 16,
+        1 | 4 | 8 | 10 => 32,
+        _ => 64,
+    }
+}
+
+fn opt_mask(s: u8) -> u64 {
+    int.U64_MAX >> (64 - opt_width(s))
+}
+
+fn opt_sign(s: u8) -> u64 {
+    if s >= 2 && s <= 5 {
+        opt_mask(s) / 2 + 1
+    } else {
+        0
+    }
+}
+
+fn opt_extend(s: u8, x: u64) -> u64 {
+    if (x & opt_sign(s)) != 0 {
+        x | (int.U64_MAX ^ opt_mask(s))
+    } else {
+        x
+    }
+}
+
+fn opt_integer(s: u8, op: u8, x: u64, y: u64) -> Option[u64] {
+    let mask = opt_mask(s)
+    let sign = opt_sign(s)
+    if x > mask || y > mask {
+        return None
+    }
+    let a: i64 = int.truncate(opt_extend(s, x))
+    let b: i64 = int.truncate(opt_extend(s, y))
+    if op <= 4 {
+        if sign == 0 {
+            let z = match op {
+                0 => int.checked_add(x, y)?,
+                1 => int.checked_sub(x, y)?,
+                2 => int.checked_mul(x, y)?,
+                3 => int.checked_div(x, y)?,
+                _ => int.checked_rem(x, y)?,
+            }
+            if z > mask {
+                return None
+            }
+            return Some(z)
+        }
+        if op >= 3 && x == sign && y == mask {
+            return None
+        }
+        let z: u64 = int.truncate(
+            match op {
+                0 => int.checked_add(a, b)?,
+                1 => int.checked_sub(a, b)?,
+                2 => int.checked_mul(a, b)?,
+                3 => int.checked_div(a, b)?,
+                _ => int.checked_rem(a, b)?,
+            },
+        )
+        if opt_extend(s, z & mask) != z {
+            return None
+        }
+        return Some(z & mask)
+    }
+    let width = opt_width(s)
+    Some(
+        match op {
+            5 if y < width => (x << y) & mask,
+            6 if y < width && sign != 0 => int.truncate::[i64, u64](a >> b) & mask,
+            6 if y < width => x >> y,
+            7 => x & y,
+            8 => x | y,
+            9 => x ^ y,
+            10 | 11 => if ((x ^ sign) < (y ^ sign)) == (op == 10) {
+                x
+            } else {
+                y
+            },
+            14 => if y % width == 0 {
+                x
+            } else {
+                ((x << (y % width)) | (x >> (width - y % width))) & mask
+            },
+            15 => int.mul_wide(x, y).0,
+            _ => return None,
+        },
+    )
+}
+
+fn opt_float(s: u8, op: u8, x: u64, y: u64) -> Option[u64] {
+    let width = opt_width(s)
+    let code = match op {
+        0 => source.syntax.ADD,
+        1 => source.syntax.SUB,
+        2 => source.syntax.MUL,
+        3 => source.syntax.DIV,
+        10 | 11 | 12 | 13 => {
+            if !check.float_order(source.syntax.LE, width, x, x) {
+                return Some(
+                    if op >= 12 {
+                        y
+                    } else {
+                        x
+                    },
+                )
+            }
+            if !check.float_order(source.syntax.LE, width, y, y) {
+                return Some(
+                    if op >= 12 {
+                        x
+                    } else {
+                        y
+                    },
+                )
+            }
+            let less = check.total_key(x, width) < check.total_key(y, width)
+            return Some(
+                if less == (op == 10 || op == 12) {
+                    x
+                } else {
+                    y
+                },
+            )
+        },
+        _ => return None,
+    }
+    Some(check.float_operation(code, width, x, y))
+}
+
+fn opt_compare(s: u8, op: u8, x: u64, y: u64) -> bool {
+    if s >= 10 {
+        let w = opt_width(s)
+        if op <= 1 {
+            let equal = check.float_order(source.syntax.LE, w, x, y)
+                && check.float_order(source.syntax.GE, w, x, y)
+            return equal == (op == 0)
+        }
+        return check.float_order(source.syntax.EQ + op, w, x, y)
+    }
+    let a = x ^ opt_sign(s)
+    let b = y ^ opt_sign(s)
+    match op {
+        0 => a == b,
+        1 => a != b,
+        2 => a < b,
+        3 => a <= b,
+        4 => a > b,
+        _ => a >= b,
+    }
+}
+
+fn opt_convert(from: u8, to: u8, mode: u8, x: u64) -> Option[(u64, u64)] {
+    let mask = opt_mask(to)
+    let sign = opt_sign(to)
+    let negative = (x & opt_sign(from)) != 0
+    let bits = opt_extend(from, x)
+    let mag = if negative {
+        int.wrapping_sub(0u64, bits)
+    } else {
+        x
+    }
+    match mode {
+        0 => Some((bits & mask, 0)),
+        1 => Some((x & mask, 0)),
+        2 => {
+            let fits = if to == 1 {
+                x < 0xd800 || x >= 0xe000 && x <= 0x10ffff
+            } else if negative {
+                mag <= sign
+            } else {
+                x <= mask - sign
+            }
+            Some((
+                if to == 1 && !fits {
+                    0
+                } else {
+                    bits & mask
+                },
+                if fits {
+                    1
+                } else {
+                    0
+                },
+            ))
+        },
+        3 => {
+            let (neg, n) = match check.float_to_int(x, opt_width(from)) {
+                Ok(pair) => pair,
+                Error(e) => return Some((0, int.widen(e) + 1)),
+            }
+            if neg && n > sign || !neg && n > mask - sign {
+                return Some((0, 2))
+            }
+            Some((
+                if neg {
+                    int.wrapping_sub(0u64, n) & mask
+                } else {
+                    n
+                },
+                0,
+            ))
+        },
+        4 => Some((check.float_from_int(negative, mag, opt_width(to)), 0)),
+        5 if from >= 10 || to >= 10 => Some((check.float_from_bits(opt_width(to), x), 0)),
+        6 if from != to => Some((
+            check.float_called(
+                if to == 10 {
+                    13
+                } else {
+                    12
+                },
+                opt_width(from),
+                [x],
+            )?,
+            0,
+        )),
+        _ => None,
+    }
+}
+
+fn opt_bits(facts: List[OptExpr], v: u32) -> Option[u64] {
+    match facts[int.widen(v)] {
+        KnownBits(x) | KnownPair(x, _, _) => Some(x),
+        _ => None,
+    }
+}
+
+fn opt_input(facts: List[OptExpr], v: u32) -> u32 {
+    if let SameValue(id) = facts[int.widen(v)] {
+        return id
+    }
+    v
+}
+
+fn opt_binary(facts: List[OptExpr], s: u8, op: u8, a: u32, b: u32) -> OptExpr {
+    let left = opt_bits(facts, a)
+    let right = opt_bits(facts, b)
+    if let (Some(x), Some(y)) = (left, right) {
+        let folded = if s >= 10 {
+            opt_float(s, op, x, y)
+        } else {
+            opt_integer(s, op, x, y)
+        }
+        if let Some(z) = folded {
+            return KnownBits(z)
+        }
+        return KeepInst
+    }
+    if s < 10 {
+        if (right == Some(0) && (op == 0 || op == 1 || op == 8 || op == 9))
+            || (op == 2 && right == Some(1)) {
+            return SameValue(a)
+        }
+        if (left == Some(0) && (op == 0 || op == 8 || op == 9)) || (op == 2 && left == Some(1)) {
+            return SameValue(b)
+        }
+        if op <= 6 {
+            return KeepInst
+        }
+    }
+    PureBinary(op, a, b)
+}
+
+fn opt_expression(
+    values: List[source.closed_ops.ValueType],
+    facts: List[OptExpr],
+    inst: source.closed_ops.Inst,
+) -> OptExpr {
+    match inst {
+        Const(_, bits) => KnownBits(bits),
+        Unary(dst, op, v, _) => {
+            let s = opt_tag(values, dst)
+            let a = opt_input(facts, v)
+            if let Some(x) = opt_bits(facts, a) {
+                if s >= 10 {
+                    return KnownBits(check.float_negate(opt_width(s), x))
+                }
+                if op == 0 {
+                    if x != 0 && x == opt_sign(s) {
+                        return KeepInst
+                    }
+                    return KnownBits(int.wrapping_sub(0u64, x) & opt_mask(s))
+                }
+                return KnownBits(
+                    x
+                        ^ if op == 1 {
+                            1
+                        } else {
+                            opt_mask(s)
+                        },
+                )
+            }
+            if let PureUnary(1, inner) = facts[int.widen(a)] && op == 1 {
+                return SameValue(inner)
+            }
+            if op == 0 && s < 10 {
+                return KeepInst
+            }
+            PureUnary(op, a)
+        },
+        Binary(
+            dst,
+            op,
+            x,
+            y,
+            _,
+        ) => opt_binary(facts, opt_tag(values, dst), op, opt_input(facts, x), opt_input(facts, y)),
+        Compare(_, op, x, y) => {
+            let a = opt_input(facts, x)
+            let b = opt_input(facts, y)
+            let s = opt_tag(values, x)
+            if s < 10 && a == b && op <= 1 {
+                return KnownBits(
+                    if op == 0 {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            }
+            if let (Some(l), Some(r)) = (opt_bits(facts, a), opt_bits(facts, b)) && s <= 11 {
+                return KnownBits(
+                    if opt_compare(s, op, l, r) {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            }
+            PureCompare(op, a, b)
+        },
+        Convert(dst, None, v, mode) if mode < 7 => {
+            let from = opt_tag(values, v)
+            let to = opt_tag(values, dst)
+            let a = opt_input(facts, v)
+            if from == to && mode <= 1 {
+                return SameValue(a)
+            }
+            if let Some(x) = opt_bits(facts, a) {
+                if let Some((bits, _)) = opt_convert(from, to, mode, x) {
+                    return KnownBits(bits)
+                }
+            }
+            PureConvert(mode, a)
+        },
+        IntOp(dst, None, op, mode, x, y) if op <= 2 && mode <= 1 => {
+            let a = opt_input(facts, x)
+            let b = opt_input(facts, y)
+            let s = opt_tag(values, dst)
+            if let (Some(l), Some(r)) = (opt_bits(facts, a), opt_bits(facts, b)) {
+                if mode == 0 {
+                    let z = match op {
+                        0 => int.wrapping_add(l, r),
+                        1 => int.wrapping_sub(l, r),
+                        _ => int.wrapping_mul(l, r),
+                    }
+                    return KnownBits(z & opt_mask(s))
+                }
+                if let Some(z) = opt_integer(s, op, l, r) {
+                    return KnownBits(z)
+                }
+                let sign = opt_sign(s)
+                let neg = if op == 2 {
+                    ((l ^ r) & sign) != 0
+                } else {
+                    (l & sign) != 0 || sign == 0 && op == 1
+                }
+                return KnownBits(
+                    if neg {
+                        sign
+                    } else {
+                        opt_mask(s) - sign
+                    },
+                )
+            }
+            PureInt(op, mode, a, b)
+        },
+        _ => KeepInst,
+    }
+}
+
+fn opt_dst(inst: source.closed_ops.Inst) -> Option[u32] {
+    match inst {
+        Const(d, _)
+            | Unary(d, ..)
+            | Binary(d, ..)
+            | Compare(d, ..)
+            | Convert(d, ..)
+            | IntOp(d, ..) => Some(d),
+        _ => None,
+    }
+}
+
+type OptTable = Map[(source.closed_ops.ValueType, OptExpr), u32]
+
+fn opt_record(
+    values: List[source.closed_ops.ValueType],
+    mut facts: List[OptExpr],
+    mut table: OptTable,
+    dst: u32,
+    expr: OptExpr,
+) {
+    let i: u64 = int.widen(dst)
+    match expr {
+        KeepInst | SameValue(_) => {
+            facts[i] = expr
+        },
+        _ => {
+            let key = (values[i], expr)
+            if let Some(prev) = ir.map_get(table, key) {
+                facts[i] = SameValue(prev)
+            } else {
+                ir.map_insert(mut table, key, dst)
+                facts[i] = expr
+            }
+        },
+    }
+}
+
+fn opt_facts(body: source.closed_ops.TypedBody) -> List[OptExpr] {
+    let mut facts: List[OptExpr] = list.with_capacity(list.len(body.values))
+    ir.fill(mut facts, list.len(body.values), KeepInst)
+    for block in body.blocks {
+        let mut table: OptTable = map.new()
+        for inst in block.insts {
+            let Some(d) = opt_dst(inst) else {
+                continue
+            }
+            if let Convert(_, Some(flag), v, mode) = inst {
+                if let Some(x) = opt_bits(facts, opt_input(facts, v)) {
+                    let from = opt_tag(body.values, v)
+                    let to = opt_tag(body.values, d)
+                    if let Some((bits, status)) = opt_convert(from, to, mode, x) {
+                        opt_record(body.values, mut facts, mut table, d, KnownBits(bits))
+                        opt_record(body.values, mut facts, mut table, flag, KnownBits(status))
+                        if let (
+                            KnownBits(_),
+                            KnownBits(_),
+                        ) = (facts[int.widen(d)], facts[int.widen(flag)]) {
+                            facts[int.widen(d)] = KnownPair(bits, flag, v)
+                            facts[int.widen(flag)] = KnownPair(status, d, v)
+                        }
+                    }
+                }
+                continue
+            }
+            let expr = opt_expression(body.values, facts, inst)
+            match inst {
+                Unary(_, _, _, Some(_)) | Binary(_, _, _, _, Some(_)) => {
+                    match expr {
+                        PureUnary(..) | PureBinary(..) => continue,
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            opt_record(body.values, mut facts, mut table, d, expr)
+        }
+    }
+    take facts
+}
+
+fn opt_chosen(
+    facts: List[OptExpr],
+    term: source.closed_ops.Term,
+) -> Option[source.closed_ops.Edge] {
+    match term {
+        Branch(test, yes, no) => {
+            let x = opt_bits(facts, opt_input(facts, test))?
+            if x == 0 {
+                Some(clone(no))
+            } else {
+                Some(clone(yes))
+            }
+        },
+        Switch(test, arms, fallback) => {
+            let x = opt_bits(facts, opt_input(facts, test))?
+            for arm in arms {
+                if arm.value == x {
+                    return Some(clone(arm.edge))
+                }
+            }
+            Some(clone(fallback))
+        },
+        _ => None,
+    }
+}
+
+type OptNames {
+    root: List[u32],
+    rank: List[u32],
+    pending: List[u32],
+}
+
+fn opt_names(take next: List[u32]) -> OptNames {
+    let n = list.len(next)
+    let mut root: List[u32] = list.with_capacity(n)
+    let mut rank: List[u32] = list.with_capacity(n + 1)
+    ir.fill(mut root, n, check.NONE)
+    ir.fill(mut rank, n + 1, check.NONE)
+    let mut path: List[u64] = list.new()
+    for i in 0u64 .. n {
+        let mut here = i
+        while root[here] == check.NONE {
+            root[here] = ir.narrow(here)
+            list.push(mut path, here)
+            here = int.widen(next[here])
+        }
+        let last = root[here]
+        while let Some(k) = list.pop(mut path) {
+            root[k] = last
+        }
+    }
+    OptNames(root: take root, rank: take rank, pending: list.new())
+}
+
+fn opt_id(mut names: OptNames, id: u32) -> u32 {
+    let root = names.root[int.widen(id)]
+    let i: u64 = int.widen(root)
+    if names.rank[i] == check.NONE {
+        names.rank[i] = root
+        list.push(mut names.pending, root)
+    }
+    names.rank[i]
+}
+
+fn opt_optional(mut names: OptNames, id: Option[u32]) -> Option[u32] {
+    match id {
+        Some(i) => Some(opt_id(mut names, i)),
+        None => None,
+    }
+}
+
+fn opt_ids(mut names: OptNames, mut ids: List[u32]) {
+    for k in 0u64 .. list.len(ids) {
+        ids[k] = opt_id(mut names, ids[k])
+    }
+}
+
+fn opt_rank(mut names: OptNames) -> u64 {
+    let mut count = 0u32
+    for i in 0u64 .. list.len(names.rank) {
+        let live = names.rank[i] != check.NONE
+        names.rank[i] = count
+        if live {
+            count += 1
+        }
+    }
+    int.widen(count)
+}
+
+fn opt_live(names: OptNames, i: u64) -> bool {
+    names.rank[i] != names.rank[i + 1]
+}
+
+type OptMap {
+    values: OptNames,
+    addresses: OptNames,
+    blocks: OptNames,
+}
+
+fn opt_map(mut body: source.closed_ops.TypedBody, facts: List[OptExpr]) -> OptMap {
+    let mut vs: List[u32] = list.with_capacity(list.len(facts))
+    for k in 0u64 .. list.len(facts) {
+        list.push(mut vs, opt_input(facts, ir.narrow(k)))
+    }
+    let mut addrs: List[u32] = list.with_capacity(list.len(body.addresses))
+    for k in 0u64 .. list.len(body.addresses) {
+        list.push(mut addrs, ir.narrow(k))
+    }
+    let mut targets: List[u32] = list.with_capacity(list.len(body.blocks))
+    for k in 0u64 .. list.len(body.blocks) {
+        if let Some(take edge) = opt_chosen(facts, body.blocks[k].term) {
+            body.blocks[k].term = source.closed_ops.Jump(take edge)
+        }
+        let b = view body.blocks[k]
+        let mut target: u32 = ir.narrow(k)
+        if let Jump(
+            e,
+        ) = b
+            .term && k != 0
+            && list.is_empty(b.insts)
+            && list.is_empty(b.params)
+            && list.is_empty(e.args) {
+            target = e.target
+        }
+        list.push(mut targets, target)
+    }
+    OptMap(
+        values: opt_names(take vs),
+        addresses: opt_names(take addrs),
+        blocks: opt_names(take targets),
+    )
+}
+
+fn opt_value(mut m: OptMap, id: u32) -> u32 {
+    opt_id(mut m.values, id)
+}
+
+fn opt_addr(mut m: OptMap, id: u32) -> u32 {
+    opt_id(mut m.addresses, id)
+}
+
+fn opt_fail(mut m: OptMap, target: Option[u32]) -> Option[u32] {
+    opt_optional(mut m.blocks, target)
+}
+
+fn opt_edge(mut m: OptMap, mut e: source.closed_ops.Edge) {
+    e.target = opt_id(mut m.blocks, e.target)
+    opt_ids(mut m.values, mut e.args)
+}
+
+fn opt_cause(mut m: OptMap, cause: source.closed_ops.RaiseCause) -> source.closed_ops.RaiseCause {
+    match cause {
+        RaiseUnwrap(a) => RaiseUnwrap(opt_optional(mut m.addresses, a)),
+        RaiseBounds => RaiseBounds,
+        RaiseAssert(a) => RaiseAssert(opt_addr(mut m, a)),
+        RaiseCompare(
+            x,
+            y,
+            msg,
+            code,
+        ) => RaiseCompare(opt_addr(mut m, x), opt_addr(mut m, y), opt_addr(mut m, msg), code),
+        RaiseCapacity(x, y) => RaiseCapacity(opt_value(mut m, x), opt_value(mut m, y)),
+    }
+}
+
+fn opt_term(mut m: OptMap, take term: source.closed_ops.Term) -> source.closed_ops.Term {
+    match take term {
+        Jump(take edge) => {
+            let mut e = take edge
+            opt_edge(mut m, mut e)
+            Jump(take e)
+        },
+        Branch(on, take yes, take no) => {
+            let mut y = take yes
+            let mut n = take no
+            opt_edge(mut m, mut y)
+            opt_edge(mut m, mut n)
+            Branch(opt_value(mut m, on), take y, take n)
+        },
+        Switch(on, take arms, take fallback) => {
+            let mut cases = take arms
+            let mut other = take fallback
+            for i in 0u64 .. list.len(cases) {
+                opt_edge(mut m, mut cases[i].edge)
+            }
+            opt_edge(mut m, mut other)
+            Switch(opt_value(mut m, on), take cases, take other)
+        },
+        Return(take vals) => {
+            let mut ids = take vals
+            opt_ids(mut m.values, mut ids)
+            Return(take ids)
+        },
+        Raise(cause, fail) => Raise(opt_cause(mut m, cause), opt_fail(mut m, fail)),
+        Unreachable => Unreachable,
+        Propagate => Propagate,
+    }
+}
+
+fn opt_charge(mut m: OptMap, charge: source.closed_ops.ChargeSpec) -> source.closed_ops.ChargeSpec {
+    source.closed_ops.ChargeSpec(
+        amount: opt_value(mut m, charge.amount),
+        overflow: opt_optional(mut m.values, charge.overflow),
+    )
+}
+
+fn opt_site(mut m: OptMap, site: source.closed_ops.CreateSite) -> source.closed_ops.CreateSite {
+    match site {
+        SiteHeap(_) => site,
+        SiteRegion(v) => SiteRegion(opt_value(mut m, v)),
+        SiteLike(v) => SiteLike(opt_value(mut m, v)),
+        SiteLent(a) => SiteLent(opt_addr(mut m, a)),
+        SiteBorrowed(k, v) => SiteBorrowed(k, opt_value(mut m, v)),
+    }
+}
+
+fn opt_carrier(
+    mut m: OptMap,
+    init: source.closed_ops.CarrierInit,
+) -> source.closed_ops.CarrierInit {
+    match init {
+        CarrierRaw(
+            p,
+            n,
+            c,
+        ) => CarrierRaw(opt_value(mut m, p), opt_value(mut m, n), opt_value(mut m, c)),
+        CarrierSlice(
+            a,
+            l,
+            h,
+        ) => CarrierSlice(opt_addr(mut m, a), opt_value(mut m, l), opt_value(mut m, h)),
+        CarrierColumn(a, k) => CarrierColumn(opt_addr(mut m, a), k),
+        CarrierDescHeader(v) => CarrierDescHeader(opt_value(mut m, v)),
+        CarrierDescDelta(v) => CarrierDescDelta(opt_value(mut m, v)),
+        CarrierAddrRaw(
+            a,
+            n,
+            c,
+        ) => CarrierAddrRaw(opt_addr(mut m, a), opt_value(mut m, n), opt_value(mut m, c)),
+        CarrierMapGroups(a) => CarrierMapGroups(opt_addr(mut m, a)),
+        CarrierInlineText(a) => CarrierInlineText(opt_addr(mut m, a)),
+        CarrierWindow(a) => CarrierWindow(opt_addr(mut m, a)),
+        CarrierEmpty
+            | CarrierSentinel
+            | CarrierStaticLen(..)
+            | CarrierStaticHeader(_)
+            | CarrierStaticWindow(..) => init,
+    }
+}
+
+fn opt_callee(
+    mut m: OptMap,
+    take callee: source.closed_ops.CallCallee,
+) -> source.closed_ops.CallCallee {
+    match take callee {
+        DirectCall(f) => DirectCall(f),
+        IndirectCall(v) => IndirectCall(opt_value(mut m, v)),
+        ClosureCall(a) => ClosureCall(opt_addr(mut m, a)),
+        PrimitiveCall(code, take data) => PrimitiveCall(code, take data),
+    }
+}
+
+fn opt_length(mut m: OptMap, length: source.closed_ops.CopyLen) -> source.closed_ops.CopyLen {
+    match length {
+        CopyWhole => CopyWhole,
+        CopyCount(v) => CopyCount(opt_value(mut m, v)),
+        CopyBytes(v) => CopyBytes(opt_value(mut m, v)),
+    }
+}
+
+fn opt_inst(mut m: OptMap, take inst: source.closed_ops.Inst) -> source.closed_ops.Inst {
+    match take inst {
+        Const(d, bits) => Const(opt_value(mut m, d), bits),
+        Static(d, id) => Static(opt_value(mut m, d), id),
+        Function(d, id) => Function(opt_value(mut m, d), id),
+        Descriptor(d, id) => Descriptor(opt_value(mut m, d), id),
+        Unary(
+            d,
+            k,
+            x,
+            fail,
+        ) => Unary(opt_value(mut m, d), k, opt_value(mut m, x), opt_fail(mut m, fail)),
+        Binary(
+            d,
+            k,
+            x,
+            y,
+            fail,
+        ) => Binary(
+            opt_value(mut m, d),
+            k,
+            opt_value(mut m, x),
+            opt_value(mut m, y),
+            opt_fail(mut m, fail),
+        ),
+        Compare(
+            d,
+            k,
+            x,
+            y,
+        ) => Compare(opt_value(mut m, d), k, opt_value(mut m, x), opt_value(mut m, y)),
+        Convert(
+            d,
+            flag,
+            x,
+            mode,
+        ) => Convert(
+            opt_value(mut m, d),
+            opt_optional(mut m.values, flag),
+            opt_value(mut m, x),
+            mode,
+        ),
+        IntOp(
+            d,
+            flag,
+            k,
+            mode,
+            x,
+            y,
+        ) => IntOp(
+            opt_value(mut m, d),
+            opt_optional(mut m.values, flag),
+            k,
+            mode,
+            opt_value(mut m, x),
+            opt_value(mut m, y),
+        ),
+        FloatFma(
+            d,
+            x,
+            y,
+            z,
+        ) => FloatFma(
+            opt_value(mut m, d),
+            opt_value(mut m, x),
+            opt_value(mut m, y),
+            opt_value(mut m, z),
+        ),
+        ScalarUnary(d, k, x) => ScalarUnary(opt_value(mut m, d), k, opt_value(mut m, x)),
+        Locate(at, fail) => Locate(opt_addr(mut m, at), opt_fail(mut m, fail)),
+        Load(d, at, mode) => Load(opt_value(mut m, d), opt_addr(mut m, at), mode),
+        Store(at, v) => Store(opt_addr(mut m, at), opt_value(mut m, v)),
+        SlotLive(slot) => SlotLive(slot),
+        SlotDead(slot) => SlotDead(slot),
+        MaskBit(d, x, field, set) => MaskBit(opt_value(mut m, d), opt_value(mut m, x), field, set),
+        Address(d, at) => Address(opt_value(mut m, d), opt_addr(mut m, at)),
+        Create(
+            d,
+            available,
+            entry,
+            kind,
+            site,
+            charge,
+            capacity,
+            n,
+            align,
+        ) => Create(
+            opt_value(mut m, d),
+            opt_value(mut m, available),
+            opt_optional(mut m.values, entry),
+            kind,
+            opt_site(mut m, site),
+            opt_charge(mut m, charge),
+            capacity,
+            opt_value(mut m, n),
+            align,
+        ),
+        Discard(v, price) => Discard(opt_value(mut m, v), opt_value(mut m, price)),
+        ChargeEnter(
+            at,
+            admitted,
+            available,
+            charge,
+            update,
+        ) => ChargeEnter(
+            opt_addr(mut m, at),
+            opt_value(mut m, admitted),
+            opt_value(mut m, available),
+            opt_charge(mut m, charge),
+            update,
+        ),
+        ChargeLive(at, d) => ChargeLive(opt_addr(mut m, at), opt_value(mut m, d)),
+        ChargeRefund(at) => ChargeRefund(opt_addr(mut m, at)),
+        Copy(
+            dst,
+            from,
+            length,
+            overlap,
+            raw,
+        ) => Copy(
+            opt_addr(mut m, dst),
+            opt_addr(mut m, from),
+            opt_length(mut m, length),
+            overlap,
+            raw,
+        ),
+        Grow(
+            d,
+            available,
+            at,
+            charge,
+            extra,
+            capacity,
+            moved,
+            refund,
+        ) => Grow(
+            opt_value(mut m, d),
+            opt_value(mut m, available),
+            opt_addr(mut m, at),
+            opt_charge(mut m, charge),
+            extra,
+            opt_value(mut m, capacity),
+            opt_value(mut m, moved),
+            opt_value(mut m, refund),
+        ),
+        TagRead(d, at) => TagRead(opt_value(mut m, d), opt_addr(mut m, at)),
+        TagWrite(at, arm) => TagWrite(opt_addr(mut m, at), arm),
+        RegionOpen(d) => RegionOpen(opt_value(mut m, d)),
+        RegionClose(v) => RegionClose(opt_value(mut m, v)),
+        RegionTrim(
+            data,
+            arena,
+            entry,
+            was,
+            now,
+        ) => RegionTrim(
+            opt_value(mut m, data),
+            opt_value(mut m, arena),
+            opt_value(mut m, entry),
+            opt_value(mut m, was),
+            opt_value(mut m, now),
+        ),
+        Drop(at, row, fail) => Drop(opt_addr(mut m, at), row, opt_fail(mut m, fail)),
+        Share(d, node, kind) => Share(opt_value(mut m, d), opt_value(mut m, node), kind),
+        Release(node, kind, row) => Release(opt_value(mut m, node), kind, row),
+        Unique(d, node, kind) => Unique(opt_value(mut m, d), opt_value(mut m, node), kind),
+        Step(fail) => Step(opt_fail(mut m, fail)),
+        Promote(at) => Promote(opt_addr(mut m, at)),
+        VecWidth(d, size, row) => VecWidth(opt_value(mut m, d), opt_value(mut m, size), row),
+        VecOp(
+            d,
+            code,
+            x,
+            y,
+            fail,
+        ) => VecOp(
+            opt_value(mut m, d),
+            code,
+            opt_value(mut m, x),
+            opt_optional(mut m.values, y),
+            opt_fail(mut m, fail),
+        ),
+        VecTernary(
+            d,
+            code,
+            x,
+            y,
+            z,
+        ) => VecTernary(
+            opt_value(mut m, d),
+            code,
+            opt_value(mut m, x),
+            opt_value(mut m, y),
+            opt_value(mut m, z),
+        ),
+        VecGetLane(d, x, lane) => VecGetLane(opt_value(mut m, d), opt_value(mut m, x), lane),
+        VecPutLane(
+            at,
+            x,
+            lane,
+        ) => VecPutLane(opt_addr(mut m, at), opt_value(mut m, x), opt_value(mut m, lane)),
+        Invariant(x, y) => Invariant(opt_value(mut m, x), opt_value(mut m, y)),
+        Point(fail) => Point(opt_fail(mut m, fail)),
+        ClosureInit(
+            at,
+            code,
+            env,
+        ) => ClosureInit(opt_addr(mut m, at), opt_value(mut m, code), opt_value(mut m, env)),
+        CarrierInit(at, carrier) => CarrierInit(opt_addr(mut m, at), opt_carrier(mut m, carrier)),
+        SeqItem(at, item, pop) => SeqItem(opt_addr(mut m, at), opt_addr(mut m, item), pop),
+        SeqTruncate(
+            at,
+            n,
+            row,
+            fail,
+        ) => SeqTruncate(opt_addr(mut m, at), opt_value(mut m, n), row, opt_fail(mut m, fail)),
+        Exchange(a, b) => Exchange(opt_addr(mut m, a), opt_addr(mut m, b)),
+        BoundBytesEnter(
+            fits,
+            available,
+            n,
+        ) => BoundBytesEnter(
+            opt_value(mut m, fits),
+            opt_value(mut m, available),
+            opt_value(mut m, n),
+        ),
+        BoundBytesLeave => BoundBytesLeave,
+        BoundStepsEnter(
+            strict,
+            fits,
+            site,
+            n,
+        ) => BoundStepsEnter(
+            strict,
+            opt_value(mut m, fits),
+            opt_optional(mut m.values, site),
+            opt_value(mut m, n),
+        ),
+        BoundStepsLeave(
+            catching,
+            caught,
+            site,
+        ) => BoundStepsLeave(
+            catching,
+            opt_optional(mut m.values, caught),
+            opt_optional(mut m.values, site),
+        ),
+        IsolateEnter(
+            entered,
+            available,
+        ) => IsolateEnter(opt_value(mut m, entered), opt_value(mut m, available)),
+        IsolateLeave => IsolateLeave,
+        IsolateCatchCauses(
+            d,
+            fail,
+        ) => IsolateCatchCauses(opt_value(mut m, d), opt_fail(mut m, fail)),
+        IsolateFailCauses(
+            handle,
+            fail,
+        ) => IsolateFailCauses(opt_value(mut m, handle), opt_fail(mut m, fail)),
+        IsolateCauseItem(
+            d,
+            cur,
+            row,
+        ) => IsolateCauseItem(opt_value(mut m, d), opt_value(mut m, cur), row),
+        IsolateCauseNext(d, cur) => IsolateCauseNext(opt_value(mut m, d), opt_value(mut m, cur)),
+        Refuse(expr) => Refuse(expr),
+        Count(kind, fail) => Count(kind, opt_fail(mut m, fail)),
+        Moved(v, size, live) => Moved(opt_value(mut m, v), size, live),
+        Call(take callee, signature, take args, take results, fail) => {
+            let mut actuals = take args
+            let mut outputs = take results
+            for k in 0u64 .. list.len(actuals) {
+                let arg = actuals[k]
+                actuals[k].id = if arg.is_place {
+                    opt_addr(mut m, arg.id)
+                } else {
+                    opt_value(mut m, arg.id)
+                }
+            }
+            opt_ids(mut m.values, mut outputs)
+            Call(
+                opt_callee(mut m, take callee),
+                signature,
+                take actuals,
+                take outputs,
+                opt_fail(mut m, fail),
+            )
+        },
+        VecShuffle(
+            d,
+            x,
+            y,
+            tag,
+            take lanes,
+        ) => VecShuffle(
+            opt_value(mut m, d),
+            opt_value(mut m, x),
+            opt_value(mut m, y),
+            tag,
+            take lanes,
+        ),
+        Ended(take e) => Ended(take e),
+    }
+}
+
+fn opt_spec(mut m: OptMap, mut a: source.closed_ops.AddrSpec) {
+    if a.base_kind == 1 {
+        a.base_id = opt_value(mut m, a.base_id)
+    }
+    if a.base_kind == 2 {
+        a.base_id = opt_addr(mut m, a.base_id)
+    }
+    for k in 0u64 .. list.len(a.steps) {
+        a.steps[k] = match a.steps[k] {
+            IndexStep(v) => IndexStep(opt_value(mut m, v)),
+            ElemStep(v) => ElemStep(opt_value(mut m, v)),
+            OffsetStep(v) => OffsetStep(opt_value(mut m, v)),
+            other => other,
+        }
+    }
+}
+
+fn opt_pure(facts: List[OptExpr], inst: source.closed_ops.Inst) -> Option[u32] {
+    let dst = opt_dst(inst)?
+    if facts[int.widen(dst)] == KeepInst {
+        return None
+    }
+    Some(dst)
+}
+
+fn opt_mark(mut body: source.closed_ops.TypedBody, facts: List[OptExpr], mut m: OptMap) {
+    let _ = opt_id(mut m.blocks, 0)
+    while let Some(block) = list.pop(mut m.blocks.pending) {
+        let i: u64 = int.widen(block)
+        opt_ids(mut m.values, mut body.blocks[i].params)
+        let term = replace(mut body.blocks[i].term, source.closed_ops.Unreachable)
+        body.blocks[i].term = opt_term(mut m, take term)
+        for k in 0u64 .. list.len(body.blocks[i].insts) {
+            if option.is_some(opt_pure(facts, body.blocks[i].insts[k])) {
+                continue
+            }
+            let inst = replace(mut body.blocks[i].insts[k], source.closed_ops.IsolateLeave)
+            body.blocks[i].insts[k] = opt_inst(mut m, take inst)
+        }
+    }
+    while let Some(addr) = list.pop(mut m.addresses.pending) {
+        opt_spec(mut m, mut body.addresses[int.widen(addr)])
+    }
+    while let Some(value) = list.pop(mut m.values.pending) {
+        match facts[int.widen(value)] {
+            PureUnary(_, a) | PureConvert(_, a) => {
+                let _ = opt_value(mut m, a)
+            },
+            PureBinary(_, a, b) | PureCompare(_, a, b) | PureInt(_, _, a, b) => {
+                let _ = opt_value(mut m, a)
+                let _ = opt_value(mut m, b)
+            },
+            KnownPair(_, other, input) => {
+                if m.values.rank[int.widen(other)] != check.NONE {
+                    let _ = opt_value(mut m, input)
+                }
+            },
+            KeepInst | KnownBits(_) | SameValue(_) => {},
+        }
+    }
+}
+
+fn opt_range(names: OptNames, span: (u32, u32)) -> (u32, u32) {
+    (names.rank[int.widen(span.0)], names.rank[int.widen(span.1)])
+}
+
+fn opt_kept(names: OptNames, kept: List[u32]) -> List[u32] {
+    let mut ids: List[u32] = list.new()
+    for v in kept {
+        let i: u64 = int.widen(v)
+        if opt_live(names, i) {
+            list.push(mut ids, names.rank[i])
+        }
+    }
+    take ids
+}
+
+fn opt_scope(m: OptMap, e: source.closed_ops.ScopeEnd) -> source.closed_ops.Inst {
+    Ended(source.closed_ops.ScopeEnd(
+        values: opt_range(m.values, e.values),
+        slots: e.slots,
+        addresses: opt_range(m.addresses, e.addresses),
+        kept_values: opt_kept(m.values, e.kept_values),
+        kept_addresses: opt_kept(m.addresses, e.kept_addresses),
+    ))
+}
+
+fn opt_survivor(
+    mut m: OptMap,
+    facts: List[OptExpr],
+    take inst: source.closed_ops.Inst,
+) -> Option[source.closed_ops.Inst] {
+    if let Ended(e) = inst {
+        return Some(opt_scope(m, e))
+    }
+    if let Some(d) = opt_pure(facts, inst) {
+        let live = opt_live(m.values, int.widen(d))
+        if let Convert(_, Some(flag), _, _) = inst && opt_live(m.values, int.widen(flag)) {
+            if live {
+                return Some(opt_inst(mut m, take inst))
+            }
+            let status = option.unwrap(opt_bits(facts, flag))
+            return Some(source.closed_ops.Const(opt_value(mut m, flag), status))
+        }
+        if !live {
+            return None
+        }
+        if let Some(bits) = opt_bits(facts, d) {
+            return Some(source.closed_ops.Const(opt_value(mut m, d), bits))
+        }
+    }
+    Some(opt_inst(mut m, take inst))
+}
+
+fn opt_write_block(
+    mut m: OptMap,
+    facts: List[OptExpr],
+    mut block: source.closed_ops.TypedBlock,
+    mut sites: List[u32],
+) {
+    opt_ids(mut m.values, mut block.params)
+    let term = replace(mut block.term, source.closed_ops.Unreachable)
+    block.term = opt_term(mut m, take term)
+    let mut out = 0u64
+    for k in 0u64 .. list.len(block.insts) {
+        let inst = replace(mut block.insts[k], source.closed_ops.IsolateLeave)
+        if let Some(take mapped) = opt_survivor(mut m, facts, take inst) {
+            block.insts[out] = take mapped
+            if !list.is_empty(sites) {
+                sites[out] = sites[k]
+            }
+            out += 1
+        }
+    }
+    list.truncate(mut block.insts, out)
+    if !list.is_empty(sites) {
+        list.truncate(mut sites, out)
+    }
+}
+
+fn opt_compact[T](mut rows: List[T], names: OptNames, size: u64) {
+    for k in 0u64 .. list.len(rows) {
+        if opt_live(names, k) && int.widen::[u32, u64](names.rank[k]) != k {
+            list.swap(mut rows, k, int.widen(names.rank[k]))
+        }
+    }
+    list.truncate(mut rows, size)
+}
+
+fn optimize_typed_body(take input: source.closed_ops.TypedBody) -> source.closed_ops.TypedBody {
+    let mut body = take input
+    let facts = opt_facts(body)
+    let mut m = opt_map(mut body, facts)
+    opt_mark(mut body, facts, mut m)
+    let values = opt_rank(mut m.values)
+    let addresses = opt_rank(mut m.addresses)
+    let blocks = opt_rank(mut m.blocks)
+    body
+        .frame_bytes -= (list.len(body.values) - values) * 8
+        + (list.len(body.addresses) - addresses) * 16
+    opt_compact(mut body.values, m.values, values)
+    opt_compact(mut body.addresses, m.addresses, addresses)
+    opt_compact(mut body.blocks, m.blocks, blocks)
+    let sited = !list.is_empty(body.term_sites)
+    if sited {
+        opt_compact(mut body.inst_sites, m.blocks, blocks)
+        opt_compact(mut body.term_sites, m.blocks, blocks)
+    }
+    for i in 0u64 .. addresses {
+        opt_spec(mut m, mut body.addresses[i])
+    }
+    for i in 0u64 .. blocks {
+        let mut sites: List[u32] = if sited {
+            replace(mut body.inst_sites[i], list.new())
+        } else {
+            list.new()
+        }
+        opt_write_block(mut m, facts, mut body.blocks[i], mut sites)
+        if sited {
+            body.inst_sites[i] = take sites
+        }
+    }
+    take body
+}

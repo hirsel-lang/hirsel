@@ -1,0 +1,448 @@
+fn opt_programs(
+    text: String,
+    emission: Emission,
+) -> (source.closed_ops.TypedProgram, source.closed_ops.TypedProgram) {
+    let Ok(
+        take parsed,
+    ) = check.read_units(
+        clone(string.as_bytes(text)),
+        ["app"],
+        [string.byte_len(text)],
+        1048576,
+    ) else {
+        fail("parse")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(e) => fail("check: \(e.message)"),
+    }
+    let Ok(take session) = emitted_session(m, c, ["app@1/app"], 0, [0u8; 32], emission) else {
+        fail("session")
+    }
+    let mut s = take session
+    let mut originals: List[source.closed_ops.TypedBody] = list.new()
+    for function in s.graph.members {
+        let i: u64 = int.widen(function)
+        let number = function_row(s.ids, function)
+        let Ok(
+            take w,
+        ) = lower_body(
+            m,
+            c,
+            s.ids,
+            m.functions[i].body,
+            c.local_base[i],
+            c.signatures[i],
+            number,
+            None,
+            false,
+            false,
+        ) else {
+            fail("body")
+        }
+        list.push(
+            mut originals,
+            source.closed_ops.TypedBody(
+                signature: number,
+                frame_bytes: 64 + int.widen(w.registers) * 8 + int.widen(w.paths) * 16 + w.held,
+                values: clone(w.values),
+                slots: clone(w.slots),
+                addresses: clone(w.addresses),
+                blocks: clone(w.blocks),
+                inst_sites: if s.ids.reference {
+                    clone(w.inst_sites)
+                } else {
+                    []
+                },
+                term_sites: if s.ids.reference {
+                    clone(w.term_sites)
+                } else {
+                    []
+                },
+            ),
+        )
+    }
+    let Ok(take optimized) = session_program(m, c, mut s) else {
+        fail("program")
+    }
+    let mut original = clone(optimized)
+    assert(list.len(original.bodies) == list.len(originals))
+    original.bodies = take originals
+    if emission == Guest && !list.is_empty(c.signatures[0].params) {
+        let Ok(input) = guest(m, c, ["app@1/app"], 0, [0u8; 32]) else {
+            fail("guest")
+        }
+        assert(input == encode_typed_program(optimized))
+    }
+    (take original, take optimized)
+}
+
+fn opt_shape(body: source.closed_ops.TypedBody) -> (u64, u64, u64, u64, u64) {
+    let mut n = 0u64
+    for b in body.blocks {
+        n += list.len(b.insts)
+    }
+    (n, list.len(body.blocks), list.len(body.values), list.len(body.addresses), body.frame_bytes)
+}
+
+fn opt_ticks(body: source.closed_ops.TypedBody) -> List[(u8, u32)] {
+    let mut ticks: List[(u8, u32)] = list.new()
+    assert(list.len(body.blocks) == list.len(body.term_sites))
+    assert(list.len(body.blocks) == list.len(body.inst_sites))
+    for i in 0u64 .. list.len(body.blocks) {
+        let insts = view body.blocks[i].insts
+        assert(list.len(insts) == list.len(body.inst_sites[i]))
+        for j in 0u64 .. list.len(insts) {
+            let code = match insts[j] {
+                Step(_) => 10u8,
+                Count(k, _) => k,
+                ChargeEnter(..) => 11u8,
+                ChargeLive(..) => 12u8,
+                ChargeRefund(_) => 13u8,
+                Ended(_) => 14u8,
+                _ => continue,
+            }
+            list.push(mut ticks, (code, body.inst_sites[i][j]))
+        }
+    }
+    take ticks
+}
+
+@test
+fn typed_body_opt_folds_and_reprices_compiled_branches() {
+    let text =
+        #|fn compute() -> u64 {
+        #|    let n = 7u64
+        #|    let p = n * 6
+        #|    if p == 42 {
+        #|        (p + 0) * 1
+        #|    } else {
+        #|        let mut dead = n
+        #|        dead += 10
+        #|        dead
+        #|    }
+        #|}
+        #|
+    let (take before, take after) = opt_programs(text, Guest)
+    let (i, b, v, a, f) = opt_shape(before.bodies[0])
+    let (ii, bb, vv, aa, ff) = opt_shape(after.bodies[0])
+    assert(i > ii && b > bb && v > vv && a > aa && f > ff)
+    assert(ff == f - 8 * (v - vv) - 16 * (a - aa))
+    assert(before.bodies[0].slots == after.bodies[0].slots)
+    assert(list.is_empty(after.bodies[0].inst_sites) && list.is_empty(after.bodies[0].term_sites))
+    let old = source.closed_vm.eval_typed_scalar(take before, GuestPolicy, 1000, 4096)
+    let new = source.closed_vm.eval_typed_scalar(take after, GuestPolicy, 1000, 4096)
+    assert(old.outcome == Ok(42) && new.outcome == old.outcome)
+    assert(
+        (ii, bb, ff)
+            == (2, 3, 88), "branch \(i)/\(b)/\(v)/\(a)/\(f) -> \(ii)/\(bb)/\(vv)/\(aa)/\(ff)",
+    )
+}
+
+@test
+fn typed_body_opt_keeps_metered_turns() {
+    let loop_text =
+        #|fn compute() -> u64 {
+        #|    let mut n = 0u64
+        #|    while n < 7 { n = (n + 1) * 1 }
+        #|    n ^ 0
+        #|}
+        #|
+    let (take before, take after) = opt_programs(loop_text, ConstantRun)
+    let ticks = opt_ticks(before.bodies[0])
+    assert(!list.is_empty(ticks) && opt_ticks(after.bodies[0]) == ticks)
+    let (i, b, v, a, f) = opt_shape(before.bodies[0])
+    let (ii, bb, vv, aa, ff) = opt_shape(after.bodies[0])
+    assert(i > ii && f > ff)
+    let old = source.closed_vm.eval_comptime(take before, 1000, 4096, 20)
+    let new = source.closed_vm.eval_comptime(clone(after), old.spent, 4096, 20)
+    assert(old.outcome == Ok(7) && new.outcome == old.outcome && old.spent == new.spent)
+    let short = source.closed_vm.eval_comptime(take after, old.spent - 1, 4096, 20)
+    assert(short.outcome == Error(Steps))
+    assert(
+        (ii, bb, ff)
+            == (14, 4, 152), "loop \(i)/\(b)/\(v)/\(a)/\(f) -> \(ii)/\(bb)/\(vv)/\(aa)/\(ff)",
+    )
+}
+
+@test
+fn typed_body_opt_preserves_unwind_sites_in_compiled_calls() {
+    for expr in [
+        "let x = 0u64\nlet _ = 10 / x",
+        "let x = 255u8\nlet _ = x + 1",
+        "let x = 0u64\nlet _ = 10 % x",
+        "let x = -128i8\nlet _ = x / -1",
+        "let x = 64u64\nlet _ = 1u64 << x",
+        "let x = 256u64\nlet _ = int.narrow::[u64, u8](x)",
+        "let xs: Bytes = [0]\nlet _ = xs[3]",
+        "let x: Option[u64] = None\nlet _ = option.unwrap(x)",
+    ] {
+        let text = "fn compute() -> u64 { helper() + 0 }\nfn helper() -> u64 {\nlet n = 1u64\nlet _ = n * 1\n\(expr)\n42\n}\n"
+        let (take before, take after) = opt_programs(text, ConstantRun)
+        for body in after.bodies {
+            let _ = opt_ticks(body)
+        }
+        let old = source.closed_vm.evaluate_constant(take before, 10000, 1048576, 32)
+        let new = source.closed_vm.evaluate_constant(take after, 10000, 1048576, 32)
+        assert(option.is_some(old.cause) && new.cause == old.cause, expr)
+        assert(list.len(old.trail) >= 2 && old.trail == new.trail && old.spent == new.spent, expr)
+    }
+}
+
+@test
+fn typed_body_opt_keeps_wire_and_native_results() {
+    let text =
+        #|pub fn run(input: Bytes) -> Bytes {
+        #|    let mut out: Bytes = list.new()
+        #|    list.put_word_le(mut out, common(list.len(input)))
+        #|    take out
+        #|}
+        #|fn common(n: u64) -> u64 {
+        #|    let p = (n + 0) * 1
+        #|    let x = (p | 0) ^ 0
+        #|    let y = x & 255
+        #|    let z = x & 255
+        #|    if !(!(y == z)) { (y + z) - 0 } else { 42 }
+        #|}
+        #|
+    let (take before, take after) = opt_programs(text, Guest)
+    let mut ands = 0u64
+    for b in after.bodies[1].blocks {
+        for inst in b.insts {
+            match inst {
+                Binary(_, 7, _, _, _) => {
+                    ands += 1
+                },
+                Binary(_, 0, a, b, _) => assert(a == b),
+                Binary(..) | Compare(..) | Unary(..) => fail("unsimplified scalar"),
+                _ => {},
+            }
+        }
+    }
+    assert(ands == 1)
+    let Ok(g) = evaluator.hook_ops.guest(encode_typed_program(after)) else {
+        fail("admission")
+    }
+    for input in [b"", b"xyz", b"0123456789"] {
+        let old = source.closed_vm.eval_typed_bytes(
+            clone(before),
+            clone(input),
+            GuestPolicy,
+            10000,
+            1048576,
+        )
+        let new = source.closed_vm.eval_typed_bytes(
+            clone(after),
+            clone(input),
+            GuestPolicy,
+            10000,
+            1048576,
+        )
+        let wire = evaluator.hook_ops.evaluate(g, clone(input), 10000, 1048576)
+        let mut native: Bytes = list.new()
+        list.put_word_le(mut native, list.len(input) * 2)
+        assert(
+            old.outcome == Ok(native) && new.outcome == old.outcome && wire.outcome == old.outcome,
+        )
+        assert(new.spent == wire.spent && new.peak == wire.peak && old.work == new.work)
+    }
+}
+
+@test
+fn typed_body_opt_threads_switches_without_skipping_steps_or_failure_edges() {
+    for selector in [4u64, 5u64] {
+        let mut w = writer(0, 0)
+        let entry = block(mut w)
+        let other = block(mut w)
+        let first = block(mut w)
+        let next = block(mut w)
+        let turn = block(mut w)
+        let exit = block(mut w)
+        let cleanup = block(mut w)
+        start(mut w, entry, 0)
+        w.site = 10
+        let key = scalar_value(mut w, 9)
+        emit_inst(mut w, source.closed_ops.Const(key, selector))
+        let arm = source.closed_ops.SwitchArm(value: 4, edge: edge_to(first))
+        emit_term(mut w, source.closed_ops.Switch(key, [take arm], edge_to(other)))
+        start(mut w, other, 0)
+        w.site = 11
+        emit_term(mut w, source.closed_ops.Raise(source.closed_ops.RaiseBounds, None))
+        start(mut w, first, 0)
+        jump(mut w, next)
+        start(mut w, next, 0)
+        jump(mut w, turn)
+        start(mut w, turn, 0)
+        w.site = 12
+        emit_inst(mut w, source.closed_ops.Step(Some(cleanup)))
+        w.site = 13
+        jump(mut w, exit)
+        start(mut w, exit, 0)
+        w.site = 14
+        emit_term(mut w, source.closed_ops.Return([]))
+        start(mut w, cleanup, 0)
+        w.site = 15
+        emit_term(mut w, source.closed_ops.Propagate)
+        let Ok(body) = writer_typed_body(take w, 0, true) else {
+            fail("switch")
+        }
+        assert(list.is_empty(body.values) && body.frame_bytes == 64)
+        let Jump(edge) = view body.blocks[0].term else {
+            fail("not folded")
+        }
+        assert(edge.target == 1)
+        if selector == 4 {
+            assert(body.term_sites == [10, 13, 14, 15])
+            assert(body.inst_sites == [[], [12], [], []])
+            let Step(Some(3)) = view body.blocks[1].insts[0] else {
+                fail("failure edge")
+            }
+            let Jump(done) = view body.blocks[1].term else {
+                fail("missing jump")
+            }
+            assert(done.target == 2)
+        } else {
+            assert(body.term_sites == [10, 11] && body.inst_sites == [[], []])
+            let Raise(RaiseBounds, None) = view body.blocks[1].term else {
+                fail("default")
+            }
+        }
+    }
+}
+
+@test
+fn typed_body_opt_renumbers_charge_paths_and_scope_ranges() {
+    let mut w = writer(0, 0)
+    let entry = block(mut w)
+    let yes = block(mut w)
+    let no = block(mut w)
+    start(mut w, entry, 0)
+    let slot = add_slot(mut w, scalar_slot(9), 8)
+    let _ = add_address(mut w, 0, slot, [], scalar_slot(9))
+    let addr = locate(mut w, 0, slot, [], scalar_slot(9))
+    let zero = scalar_value(mut w, 9)
+    let size = scalar_value(mut w, 9)
+    let fits = scalar_value(mut w, 0)
+    let room = scalar_value(mut w, 9)
+    emit_inst(mut w, source.closed_ops.Const(zero, 0))
+    emit_inst(mut w, source.closed_ops.Const(size, 8))
+    w.site = 20
+    emit_inst(
+        mut w,
+        source.closed_ops.ChargeEnter(
+            addr,
+            fits,
+            room,
+            source.closed_ops.ChargeSpec(amount: size, overflow: None),
+            false,
+        ),
+    )
+    split(mut w, fits, yes, no)
+    start(mut w, yes, 0)
+    w.site = 21
+    emit_inst(mut w, source.closed_ops.ChargeRefund(addr))
+    w.site = 22
+    emit_inst(
+        mut w,
+        source
+            .closed_ops
+            .Ended(source.closed_ops.ScopeEnd(
+            values: (1, 4),
+            slots: (0, 1),
+            addresses: (1, 2),
+            kept_values: [size],
+            kept_addresses: [addr],
+        )),
+    )
+    jump(mut w, no)
+    start(mut w, no, 0)
+    emit_term(mut w, source.closed_ops.Return([room]))
+    let Ok(body) = writer_typed_body(take w, 0, true) else {
+        fail("charge")
+    }
+    assert(opt_shape(body) == (6, 3, 3, 1, 112))
+    assert(opt_ticks(body) == [(11, 20), (13, 21), (14, 22)])
+    let ChargeEnter(0, 1, 2, price, false) = view body.blocks[0].insts[3] else {
+        fail("enter")
+    }
+    assert(price.amount == 0)
+    let ChargeRefund(0) = view body.blocks[1].insts[0] else {
+        fail("refund")
+    }
+    let Ended(scope) = view body.blocks[1].insts[1] else {
+        fail("scope")
+    }
+    assert(scope.values == (0, 3) && scope.slots == (0, 1) && scope.addresses == (0, 1))
+    assert(scope.kept_values == [0] && scope.kept_addresses == [0])
+}
+
+@test
+fn typed_body_opt_matches_scalar_machine_at_width_boundaries() {
+    for (
+        ty,
+        expr,
+    ) in [
+        ("i8", "let x = -127i8\n(x >> 2) + 1"),
+        ("i16", "let x = -32767i16\n-x"),
+        ("i32", "let x = -17i32\nx % 5"),
+        ("i64", "let x = -9223372036854775807i64\nx / 7"),
+        ("u8", "let x = 255u8\nint.wrapping_add(x, 2)"),
+        ("u16", "let x = 65535u16\nx << 15"),
+        ("u32", "let x = 4294967294u32\n~x"),
+        ("u64", "let x = 18446744073709551615u64\nx - 3"),
+        ("i64", "let x = -25i8\nint.widen(x)"),
+        ("u8", "let x = 257u64\nint.truncate(x)"),
+        ("u32", "let x = -0.0f32\nfloat.to_bits32(x * 2.0)"),
+        ("u64", "let x = 0.0f64\nfloat.to_bits64(x / x)"),
+        ("f64", "let x = 3.25f64\n-x * 1.5"),
+    ] {
+        let text = "fn compute() -> \(ty) {\n\(expr)\n}\n"
+        let (take before, take after) = opt_programs(text, Guest)
+        let old = source.closed_vm.eval_typed_scalar(take before, GuestPolicy, 1000, 4096)
+        let new = source.closed_vm.eval_typed_scalar(take after, GuestPolicy, 1000, 4096)
+        let Ok(bits) = old.outcome else {
+            fail(text)
+        }
+        assert(new.outcome == Ok(bits), text)
+    }
+}
+
+@test
+fn typed_body_opt_never_expands_a_conversion_with_two_live_outputs() {
+    for uses in [0u8, 1u8, 2u8, 3u8] {
+        let mut w = writer(0, 0)
+        let entry = block(mut w)
+        start(mut w, entry, 0)
+        let word = scalar_value(mut w, 9)
+        let byte = scalar_value(mut w, 6)
+        let ok = scalar_value(mut w, 0)
+        w.site = 40
+        emit_inst(mut w, source.closed_ops.Const(word, 258))
+        w.site = 41
+        emit_inst(mut w, source.closed_ops.Convert(byte, Some(ok), word, 2))
+        let mut returned: List[u32] = [word]
+        if (uses & 1) != 0 {
+            list.push(mut returned, byte)
+        }
+        if (uses & 2) != 0 {
+            list.push(mut returned, ok)
+        }
+        emit_term(mut w, source.closed_ops.Return(take returned))
+        let Ok(body) = writer_typed_body(take w, 0, true) else {
+            fail("conversion")
+        }
+        let block = view body.blocks[0]
+        if uses == 0 {
+            assert(body.inst_sites == [[40]] && list.len(block.insts) == 1)
+        } else {
+            assert(body.inst_sites == [[40, 41]] && list.len(block.insts) == 2)
+            match block.insts[1] {
+                Const(1, 2) => assert(uses == 1),
+                Const(1, 0) => assert(uses == 2),
+                Convert(1, Some(2), 0, 2) => assert(uses == 3),
+                _ => fail("wrong result or status"),
+            }
+        }
+    }
+}
