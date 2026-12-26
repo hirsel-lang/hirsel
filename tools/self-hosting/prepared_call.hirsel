@@ -171,21 +171,21 @@ pub fn resolve_build(
             plan.workers = check.executable_workers(take manifest, plan.workers)?
         }
     }
-    if compiler_flags_core.native_runtime_path(plan) != None
+    if compiler_flags_core.native_selected_runtime(plan)
         || compiler_flags_core.native_triple(plan) != host {
         let triple = Some(clone(compiler_flags_core.native_triple(plan)))
-        let shell = build_shell(
-            cwd,
-            tools,
-            triple,
-            compiler_flags_core.native_runtime_path(plan),
-            false,
-            command == "build",
-        )?
+        let shell = build_shell(cwd, tools, triple, clone(plan.runtime), false, command == "build")?
         list.push(mut plan.tools, ("selected-shell", std.sha256.hex(shell.bytes)))
-        if compiler_flags_core.native_runtime_path(plan) == None
+        if !compiler_flags_core.native_selected_runtime(plan)
             && compiler_flags_core.native_linker(plan) != "direct-windows" {
-            let live = build_shell(cwd, tools, triple, None, true, command == "build")?
+            let live = build_shell(
+                cwd,
+                tools,
+                triple,
+                compiler_flags_core.CheckedReach,
+                true,
+                command == "build",
+            )?
             list.push(mut plan.tools, ("selected-tasks-shell", std.sha256.hex(live.bytes)))
         }
     }
@@ -224,14 +224,7 @@ pub fn build_target(
         let (take shell, take descriptor) = prepared_run.recording_runtime(tools)?
         ShellInput(fault_runtime: false, bytes: take shell, descriptor: take descriptor)
     } else {
-        build_shell(
-            cwd,
-            tools,
-            triple,
-            compiler_flags_core.native_runtime_path(plan),
-            live_shell,
-            true,
-        )?
+        build_shell(cwd, tools, triple, clone(plan.runtime), live_shell, true)?
     }
     compiler_flags_core.validate_workers(plan)?
     selected_shell(plan, input.bytes)?
@@ -303,7 +296,7 @@ pub fn target_shell(
         tools,
         tools,
         Some(clone(compiler_flags_core.native_triple(plan))),
-        None,
+        compiler_flags_core.CheckedReach,
         live,
         false,
     )?
@@ -315,7 +308,7 @@ fn build_shell(
     cwd: Dir,
     tools: Dir,
     target: Option[String],
-    runtime: Option[String],
+    runtime: compiler_flags_core.RuntimePolicy,
     live: bool,
     // Whether the command accepts --runtime.
     supplied: bool,
@@ -328,45 +321,74 @@ fn build_shell(
     let triple = option.unwrap_or(clone(target), clone(local))
     let cross = triple != local
     let dir = "targets/\(triple)"
-    if cross && runtime == Some("@prof-tasks") {
-        return Error("--tasks records programs for this machine only")
+    let (selected, diagnostic, explicit_path): (bool, bool, Option[String]) = match view runtime {
+        compiler_flags_core.ProfTasks => (true, true, None),
+        compiler_flags_core.ProfMemory => (true, true, None),
+        compiler_flags_core.Explicit(path) => (true, false, Some(clone(path))),
+        compiler_flags_core.CheckedReach
+            | compiler_flags_core.Recording(_)
+            | compiler_flags_core.RecipeShell
+            | compiler_flags_core.StagedHost
+            | compiler_flags_core.StagedTarget
+            | compiler_flags_core.TasksShell
+            | compiler_flags_core.Freestanding
+            | compiler_flags_core.Relocatable => (false, false, None),
     }
-    let diagnostic = !cross && (runtime == Some("@prof-memory") || runtime == Some("@prof-tasks"))
-    let raw = if diagnostic && runtime == Some("@prof-tasks") {
-        prepared_run.observing_runtime(tools)?
-    } else if diagnostic {
-        prepared_run.memory_runtime(tools)?
-    } else if let Some(path) = view runtime {
-        compiler_flags_cli.read_build_runtime(cwd, path)?
-    } else if triple == "x86_64-pc-windows-msvc" {
-        if live {
-            return Error("live Tasks shell is not supported for target x86_64-pc-windows-msvc")
-        }
-        return Ok(ShellInput(
-            fault_runtime: false,
-            bytes: standalone.windows_direct_shell(),
-            descriptor: standalone.windows_direct_shell_descriptor(),
-        ))
-    } else if cross && !live && triple == "aarch64-apple-darwin" {
-        let (take stub, take digest) = prepared_run.darwin_stub(tools)?
-        return Ok(ShellInput(fault_runtime: false, bytes: take stub, descriptor: take digest))
-    } else if cross {
-        let leaf = if live {
-            "tasks-shell"
+    let raw = match runtime {
+        compiler_flags_core.ProfTasks => {
+            if cross {
+                return Error("--tasks records programs for this machine only")
+            }
+            prepared_run.observing_runtime(tools)?
+        },
+        compiler_flags_core.ProfMemory => {
+            if cross {
+                return Error("--mem records programs for this machine only")
+            }
+            prepared_run.memory_runtime(tools)?
+        },
+        compiler_flags_core.Explicit(path) => compiler_flags_cli.read_build_runtime(cwd, path)?,
+        compiler_flags_core.CheckedReach
+            | compiler_flags_core.Recording(_)
+            | compiler_flags_core.RecipeShell
+            | compiler_flags_core.StagedHost
+            | compiler_flags_core.StagedTarget
+            | compiler_flags_core.TasksShell
+            | compiler_flags_core.Freestanding
+            | compiler_flags_core.Relocatable => if triple == "x86_64-pc-windows-msvc" {
+            if live {
+                return Error("live Tasks shell is not supported for target x86_64-pc-windows-msvc")
+            }
+            return Ok(ShellInput(
+                fault_runtime: false,
+                bytes: standalone.windows_direct_shell(),
+                descriptor: standalone.windows_direct_shell_descriptor(),
+            ))
+        } else if cross && !live && triple == "aarch64-apple-darwin" {
+            let (take stub, take digest) = prepared_run.darwin_stub(tools)?
+            return Ok(ShellInput(fault_runtime: false, bytes: take stub, descriptor: take digest))
+        } else if cross {
+            let leaf = if live {
+                "tasks-shell"
+            } else {
+                "shell"
+            }
+            let mut data: Bytes = []
+            std.file.read_bounded(tools, mut data, "\(dir)/\(leaf)", 33554432)
+                ?=> |_| "no staged target shell for \(triple); \(if supplied { "supply --runtime or " } else { "" })stage toolchain/\(dir)/\(leaf)"
+            take data
+        } else if live {
+            let mut data: Bytes = []
+            std.file.read_bounded(tools, mut data, "tasks-shell", 33554432)
+                ?=> |_| "cannot read staged Tasks shell"
+            take data
         } else {
-            "shell"
-        }
-        let mut data: Bytes = []
-        std.file.read_bounded(tools, mut data, "\(dir)/\(leaf)", 33554432)
-            ?=> |_| "no staged target shell for \(triple); \(if supplied { "supply --runtime or " } else { "" })stage toolchain/\(dir)/\(leaf)"
-        take data
-    } else if live {
-        let mut data: Bytes = []
-        std.file.read_bounded(tools, mut data, "tasks-shell", 33554432)
-            ?=> |_| "cannot read staged Tasks shell"
-        take data
-    } else {
-        return Ok(ShellInput(fault_runtime: false, bytes: take host_shell, descriptor: take pin))
+            return Ok(ShellInput(
+                fault_runtime: false,
+                bytes: take host_shell,
+                descriptor: take pin,
+            ))
+        },
     }
     let actual = standalone.shell_triple(raw)
     if actual != triple {
@@ -377,7 +399,7 @@ fn build_shell(
     if live && !standalone.has_task_exports(parsed) {
         return Error("expected a live Tasks shell for \(triple)")
     }
-    let fault_runtime = runtime != None
+    let fault_runtime = selected
         && standalone.sim_shell(parsed)
         && (
             standalone.has_cap(parsed, source.shell_marks.FaultRuntime)
@@ -386,7 +408,7 @@ fn build_shell(
         )
     let staged = cross
         && (
-            runtime == None
+            !selected
                 || match host.stat(tools, "\(dir)/descriptor") {
                     Error(NotFound) => false,
                     Ok(..)
@@ -401,7 +423,7 @@ fn build_shell(
         None
     } else if staged {
         let mut data: Bytes = []
-        let leaf = if runtime == None && !live {
+        let leaf = if !selected && !live {
             "shell.descriptor"
         } else {
             "descriptor"
@@ -410,7 +432,7 @@ fn build_shell(
             ?=> |_| "missing staged descriptor for \(triple); stage toolchain/\(dir)/\(leaf)"
         Some(take data)
     } else if cross {
-        let Some(path) = view runtime else {
+        let Some(path) = view explicit_path else {
             return Error("missing target shell for \(triple)")
         }
         // read_shell reconstructs the entire pinned Darwin slot object.
@@ -912,9 +934,9 @@ pub fn resident_target(
     specs: List[String],
     report_reach: bool,
 ) -> Result[PackageTarget, String] waits {
-    if compiler_flags_core.native_runtime_path(plan) != None
+    if compiler_flags_core.native_selected_runtime(plan)
         || compiler_flags_core.native_triple(plan) != prepared_run.host_triple()
-        || compiler_flags_core.native_runtime(plan) == "recording" {
+        || compiler_flags_core.native_recording(plan) {
         return Error("requires a different runtime")
     }
     if hot.profile != Some(compiler_flags_core.native_is_release(plan)) {
@@ -940,7 +962,7 @@ pub fn resident_target(
             cwd,
             tools,
             Some(clone(compiler_flags_core.native_triple(plan))),
-            None,
+            compiler_flags_core.CheckedReach,
             tasks,
             true,
         )?
@@ -1676,10 +1698,7 @@ fn compile_input(
                     && record
                     && list.is_empty(input.foreign)
                     && !required
-                    && !compiler_flags_core.native_is_recipe(plan)
-                    && compiler_flags_core.native_triple(plan) == "x86_64-unknown-linux-gnu"
-                    && compiler_flags_core.native_runtime_path(plan) == None
-                    && plan.workers == None
+                    && compiler_flags_core.plain_release_lookup(plan)
                     && !runtime.fault_runtime
                     && n_place == None
                     && charge_report == None {
@@ -1761,13 +1780,7 @@ fn compile_input(
                     && n_place == None
                     && input.n_place == None
                     && charge_report == None
-                    && plan.workers == None
-                    && compiler_flags_core.native_runtime_path(plan) == None
-                    && list.is_empty(plan.installed)
-                    && list.is_empty(plan.withheld)
-                    && !compiler_flags_core.has_values(plan.given)
-                    && option.is_none(plan.bundled)
-                    && option.is_none(plan.starts)
+                    && compiler_flags_core.plain_component_cache(plan)
                     && !runtime.fault_runtime
                     && visits == None {
                     component = check.component(input, capture, library.data, MAX_REQUEST_BYTES)
@@ -2257,27 +2270,27 @@ fn compile_input(
     checked.charge_report = take charge_report
     if let Some(plan) = view native_plan {
         checked.worker_count = plan.workers
-        checked.describe = plan.describe
-        if let Some((slot, image)) = view plan.bundled {
-            let mut held = clone(grants)
-            for dir in input.dirs {
-                list.push(mut held, native.directory_grant(dir))
-            }
-            if let Error(take why) = native.bind_bundled(mut checked, slot, image, held) {
-                return Failed(65, take why)
+        if let Some(app) = view plan.app {
+            checked.describe = app.describe
+            if let Some((slot, image)) = view app.bundled {
+                let mut held = clone(grants)
+                for dir in input.dirs {
+                    list.push(mut held, native.directory_grant(dir))
+                }
+                if let Error(take why) = native.bind_bundled(mut checked, slot, image, held) {
+                    return Failed(65, take why)
+                }
             }
         }
     }
     let memory = if let Some(plan) = view native_plan {
-        compiler_flags_core.native_runtime_path(plan) == Some("@prof-memory")
-            && compiler_flags_core.native_triple(plan) == "x86_64-unknown-linux-gnu"
+        plan.runtime == compiler_flags_core.ProfMemory
+            && plan.target == compiler_flags_core.LinuxX64
     } else {
         false
     }
     checked.memory_profile = memory && !check.task_root(checked) && !check.scoped_root(checked)
-    if let Some(
-        plan,
-    ) = view native_plan && compiler_flags_core.native_runtime_path(plan) == Some("@prof-tasks") {
+    if let Some(plan) = view native_plan && plan.runtime == compiler_flags_core.ProfTasks {
         if !check.task_root(checked)
             && !check.scoped_root(checked)
             && !check.constructs_granted_resource(checked) {
@@ -2426,15 +2439,17 @@ fn compile_input(
     let check.MemberInput(units: take units, dirs: take dirs, net: take net, ..) = take input
     let mut dirs = take dirs
     if let Some(plan) = view native_plan {
-        if let Error(take why) = bind_installed(m, checked, plan.installed, mut dirs) {
-            return Failed(65, take why)
-        }
-        if let Some(entry) = checked.entry && !list.is_empty(plan.given.roots) {
-            let name = check.def_path(m, int.widen(entry))
-            if let Error(
-                take why,
-            ) = check.rebind_dirs(m, checked, name, plan.given.roots, true, mut dirs) {
+        if let Some(app) = view plan.app {
+            if let Error(take why) = bind_installed(m, checked, app.installed, mut dirs) {
                 return Failed(65, take why)
+            }
+            if let Some(entry) = checked.entry && !list.is_empty(app.given.roots) {
+                let name = check.def_path(m, int.widen(entry))
+                if let Error(
+                    take why,
+                ) = check.rebind_dirs(m, checked, name, app.given.roots, true, mut dirs) {
+                    return Failed(65, take why)
+                }
             }
         }
     }
@@ -2503,10 +2518,7 @@ fn compile_input(
                 && selected.descriptor != descriptor_pin()
                 && standalone.sha256_bytes(selected.bytes) != tasks_shell_pin()
                 && selected.bytes != live {
-            if let Some(
-                plan,
-            ) = view native_plan && compiler_flags_core.native_runtime_path(plan)
-                == Some("@prof-tasks") {
+            if let Some(plan) = view native_plan && plan.runtime == compiler_flags_core.ProfTasks {
                 return Failed(65, "--tasks cannot record a program that takes Exec")
             }
             return Failed(65, "Exec requires the staged Exec shell")
@@ -2579,7 +2591,7 @@ fn compile_input(
     }
     let target = standalone.shell_target(runtime.bytes)
     let digest = std.sha256.hex(runtime.bytes)
-    if compiler_flags_core.native_runtime_path(plan) != None
+    if compiler_flags_core.native_selected_runtime(plan)
         && !list.contains(plan.tools, ("selected-shell", clone(digest))) {
         return Failed(65, "checked program requires a different runtime than --runtime")
     }
