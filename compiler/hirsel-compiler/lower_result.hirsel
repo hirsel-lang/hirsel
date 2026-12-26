@@ -300,10 +300,7 @@ fn homes_apart(b: ir.Body, x: List[bool], y: List[bool]) -> bool {
     true
 }
 
-fn build_in_result(mut b: ir.Body, out: u32, width: u64, groups: List[(u32, u32)]) {
-    if out == check.NONE || list.is_empty(b.calls) {
-        return
-    }
+fn move_defs(b: ir.Body) -> List[u64] {
     let mut defs: List[u64] = ir.empty_list()
     ir.fill(mut defs, int.widen(b.values), NO_INDEX)
     for k in 0u64 .. list.len(b.insts) {
@@ -314,6 +311,143 @@ fn build_in_result(mut b: ir.Body, out: u32, width: u64, groups: List[(u32, u32)
             _ => {}
         }
     }
+    take defs
+}
+
+// Only two addresses name this entire allocation: the write of the snapshot and
+// the read that installs it. No other word of the group may have been lent.
+fn private_snapshot(
+    b: ir.Body,
+    info: BodyInfo,
+    groups: List[(u32, u32)],
+    write: ir.AddressId,
+    read: ir.AddressId,
+    n: u64,
+) -> bool {
+    let Some(top) = addr_slot(b, write) else {
+        return false
+    }
+    let end = int.widen::[u32, u64](top) + 1
+    if end < n
+        || write == read
+        || addr_slot(b, read) != Some(top)
+        || info.slot_places[end - 1] != 2
+        || !list.contains(groups, (ir.narrow(end - n), ir.narrow(n))) {
+        return false
+    }
+    for a in [write, read] {
+        if info.addr_defs[int.widen(a.id)] != 1 || info.addr_uses[int.widen(a.id)] != 1 {
+            return false
+        }
+    }
+    for i in end - n .. end - 1 {
+        if info.slot_places[i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+// Keep the snapshot at its original evaluation point. Only address formation
+// separates it from the field store, so no mutation or failure moves across it.
+fn forward_field_moves(mut b: ir.Body, info: BodyInfo, groups: List[(u32, u32)]) {
+    if list.len(groups) < 2 || !info.has_located_slot {
+        return
+    }
+    let mut copies = 0u64
+    for row in b.calls {
+        if let ir.Runtime(r) = row.callee && ir.spelled(b, r, "move_bytes") {
+            copies += 1
+        }
+    }
+    if copies < 2 {
+        return
+    }
+    for row in b.addresses {
+        if let ir.StackBase = row.base {
+            return
+        }
+    }
+    let defs = move_defs(b)
+    let mut gone: List[bool] = ir.empty_list()
+    for blk in b.blocks {
+        let mut prior = NO_INDEX
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            match b.insts[k] {
+                ir.Const(..) => continue,
+                ir.Place(address: a, fail: None)
+                    | ir.Locate(address: a, ..) if addr_slot(b, a) != None => continue,
+                ir.Call(..) => {},
+                _ => {
+                    prior = NO_INDEX
+                    continue
+                }
+            }
+            let first = replace(mut prior, k)
+            if first == NO_INDEX
+                || ir.fail_of(b, b.insts[first]) != None
+                || ir.fail_of(b, b.insts[k]) != None {
+                continue
+            }
+            let Some((to, src, n)) = moved_words(b, defs, first) else {
+                continue
+            }
+            let Some((dst, from, count)) = moved_words(b, defs, k) else {
+                continue
+            }
+            if count != n
+                || n < WIDE
+                || info.val_uses[ir.value_name(to)] != 1
+                || info.val_uses[ir.value_name(from)] != 1 {
+                continue
+            }
+            let (Some(a), Some(z)) = (located(b, defs, src), located(b, defs, dst)) else {
+                continue
+            }
+            let Some(slot) = addr_slot(b, z) else {
+                continue
+            }
+            let apart = match b.addresses[int.widen(a.id)].base {
+                ir.ValueBase(p) => {
+                    let params = b.blocks[0].params
+                    list.contains(ir.slice_list(b.pool, int.widen(params.start), ir.end(params)), p)
+                        && addr_out_field(b, a, p.id) != None
+                }
+                ir.SlotBase(
+                    s,
+                ) => addr_slot(b, a) != None
+                    && (
+                        int.widen::[u32, u64](s.id) + n <= int.widen(slot)
+                            || int.widen::[u32, u64](slot) + n <= int.widen(s.id)
+                    ),
+                _ => false,
+            }
+            let (Some(write), Some(read)) = (located(b, defs, to), located(b, defs, from)) else {
+                continue
+            }
+            if !apart || !private_snapshot(b, info, groups, write, read, n) {
+                continue
+            }
+            let target = b.addresses[int.widen(z.id)]
+            b.addresses[int.widen(write.id)] = target
+            b.addresses[int.widen(read.id)] = target
+            if list.is_empty(gone) {
+                ir.fill(mut gone, list.len(b.insts), false)
+            }
+            gone[k] = true
+            prior = NO_INDEX
+        }
+    }
+    if !list.is_empty(gone) {
+        pr_apply(mut b, [], gone)
+    }
+}
+
+fn build_in_result(mut b: ir.Body, out: u32, width: u64, groups: List[(u32, u32)]) {
+    if out == check.NONE || list.is_empty(b.calls) {
+        return
+    }
+    let defs = move_defs(b)
     let mut moves: List[ResultMove] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
         let blk = b.blocks[t]
@@ -360,8 +494,11 @@ fn build_in_result(mut b: ir.Body, out: u32, width: u64, groups: List[(u32, u32)
         }
         let reach = home_reach(b, h)
         let mut apart = true
-        for other in view reached {
-            if !homes_apart(b, reach, other) {
+        for i in 0u64 .. list.len(reached) {
+            let other = homes[i]
+            if word <= other.word + (other.high - other.low)
+                && other.word < word + int.widen(count)
+                && !homes_apart(b, reach, reached[i]) {
                 apart = false
                 break
             }

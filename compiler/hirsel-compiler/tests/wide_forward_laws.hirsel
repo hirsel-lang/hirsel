@@ -1257,6 +1257,185 @@ fn located_disjoint_slot_passed_by_value_allows_forwarding() {
     wf_located_call(false)
 }
 
+fn wf_offset(b: ir.Body, a: ir.AddressId, param: u64) -> u32 {
+    let row = b.addresses[int.widen(a.id)]
+    assert(row.base == ir.ValueBase(ir.param(b, 0, param)) && row.steps.len == 1)
+    let ir.Field(offset) = b.steps[int.widen(row.steps.start)] else {
+        fail("expected a direct field of an argument")
+    }
+    offset
+}
+
+fn wf_moves(b: ir.Body, release: bool) -> List[(u32, u32, u64)] {
+    wf_verify_direct(b)
+    let mut loc: Map[u32, ir.AddressId] = map.new()
+    let mut sizes: Map[u32, u64] = map.new()
+    let mut moves: List[(u32, u32, u64)] = []
+    let mut dropped: Option[u32] = None
+    for inst in b.insts {
+        match inst {
+            ir.Locate(result: v, address: a) => map.insert(mut loc, v.id, a),
+            ir.Const(result: v, bits: n) => map.insert(mut sizes, v.id, n),
+            ir.Call(call: id) => {
+                let row = b.calls[int.widen(id.id)]
+                let at: u64 = int.widen(row.args.start)
+                if let ir.Direct(_) = row.callee && release {
+                    assert(dropped == None && list.is_empty(moves) && row.fail == None)
+                    let ir.ByAddress(a) = b.args[at] else {
+                        fail("expected release in place")
+                    }
+                    dropped = Some(wf_offset(b, a, 0))
+                }
+                let ir.Runtime(name) = row.callee else {
+                    continue
+                }
+                if !ir.spelled(b, name, "move_bytes") {
+                    continue
+                }
+                let (
+                    ir.ByValue(to),
+                    ir.ByValue(from),
+                    ir.ByValue(size),
+                ) = (b.args[at], b.args[at + 1], b.args[at + 2]) else {
+                    fail("expected three transfer arguments")
+                }
+                let dst = wf_offset(b, option.unwrap(map.get(loc, to.id)), 0)
+                let src = wf_offset(b, option.unwrap(map.get(loc, from.id)), 1)
+                if release {
+                    assert(dropped == Some(dst))
+                }
+                list.push(mut moves, (dst, src, option.unwrap(map.get(sizes, size.id))))
+            }
+            _ => {}
+        }
+    }
+    moves
+}
+
+@test
+fn wide_owner_moves_directly_after_releasing_the_old_field_once() {
+    let source =
+        #|type Piece { a: List[u64], tag: u64, data: Inline[u64, 64], b: List[u64] }
+        #|type Pair { mark: u64, piece: Piece, end: u64 }
+        #|fn install(mut p: Pair, take incoming: Piece) {
+        #|    let mut next = take incoming
+        #|    next.tag = p.piece.tag
+        #|    p.piece = take next
+        #|}
+        #|fn direct(mut p: Piece, take incoming: Piece) {
+        #|    p = incoming
+        #|}
+        #|fn make(n: u64) -> Piece { Piece(a: [n], tag: n, data: [n + 1; 64], b: [n + 2]) }
+        #|fn main() -> u64 {
+        #|    let mut p = Pair(mark: 10, piece: make(2), end: 100)
+        #|    install(mut p, make(7))
+        #|    let value = p.piece.tag + p.piece.a[0] + p.piece.data[0] + p.piece.data[63] + p.piece.b[0]
+        #|    direct(mut p.piece, make(11))
+        #|    value + p.mark + p.end + p.piece.a[0] + p.piece.data[63] + p.piece.b[0]
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    assert(wf_moves(bodies[wf_fn_index(m, "install")], true) == [(1, 0, 536)])
+    assert(wf_moves(bodies[wf_fn_index(m, "direct")], true) == [(0, 0, 536)])
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([180u64]) && ran.leaked == 0)
+}
+
+@test
+fn wide_fields_reach_their_result_words_before_the_source_changes() {
+    let source =
+        #|type Source { pad: u64, a: Inline[u64, 80], b: Inline[u64, 80] }
+        #|type Frame { pre: u64, data: Inline[u64, 80], post: u64 }
+        #|fn publish(mut s: Source) -> Frame {
+        #|    let mut result = Frame(pre: s.pad, data: s.a, post: s.b[79])
+        #|    s.a[0] = 100
+        #|    result.post += 1
+        #|    result
+        #|}
+        #|fn field(s: Source) -> Inline[u64, 80] { s.b }
+        #|type Owned { pad: List[u64], a: Inline[u64, 80], post: u64 }
+        #|fn owned(take s: Owned) -> Frame {
+        #|    let mut result = Frame(pre: s.pad[0], data: s.a, post: s.post)
+        #|    result.post += 1
+        #|    result
+        #|}
+        #|fn flipped(s: Source) -> Source { Source(pad: s.pad, a: s.b, b: s.a) }
+        #|fn main() -> u64 {
+        #|    let mut s = Source(pad: 2, a: [3; 80], b: [5; 80])
+        #|    let f = flipped(s)
+        #|    let r = publish(mut s)
+        #|    let b = field(s)
+        #|    let q = owned(Owned(pad: [11], a: [12; 80], post: 13))
+        #|    f.a[0] * 10 + f.b[79] + q.pre + q.data[0] + q.data[79] + q.post + r.pre + r.data[0] + r.data[79] + r.post + s.a[0] + b[0] + b[79]
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(source)
+    for name in ["publish", "owned"] {
+        assert(wf_moves(bodies[wf_fn_index(m, name)], false) == [(1, 1, 640)])
+    }
+    assert(wf_moves(bodies[wf_fn_index(m, "field")], false) == [(0, 81, 640)])
+    assert(wf_moves(bodies[wf_fn_index(m, "flipped")], false) == [(1, 81, 640), (81, 1, 640)])
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([226u64]) && ran.leaked == 0)
+}
+
+@test
+fn overwrites_preserve_self_moves_sibling_swaps_and_reads_of_the_old_owner() {
+    let source =
+        #|type Piece { a: List[u64], data: Inline[u64, 64], b: List[u64] }
+        #|type Pair { left: Piece, right: Piece }
+        #|fn make(n: u64) -> Piece { Piece(a: [n], data: [n + 1; 64], b: [n + 2]) }
+        #|fn main() -> u64 {
+        #|    let mut p = Pair(left: make(2), right: make(4))
+        #|    p = take p
+        #|    let a = replace(mut p.left, make(7))
+        #|    p.left = replace(mut p.right, take a)
+        #|    p.right = Piece(a: clone(p.right.b), data: p.right.data, b: clone(p.right.a))
+        #|    p.left.a[0] * 1000 + p.right.a[0] * 100 + p.right.data[63] * 10 + p.right.b[0]
+        #|}
+        #|
+    assert(rn_gave(source, 4432, ""))
+    for projected in ["take p.left", "take p.right"] {
+        assert(twins(
+            swap(source, "p = take p", "p.left = \(projected)"),
+            source,
+            "only a whole owning slot can move",
+        ))
+    }
+    let tree =
+        #|type Node { inner: List[Node], a: List[u64], data: Inline[u64, 64] }
+        #|fn main() -> u64 {
+        #|    let child = Node(inner: [], a: [7], data: [12; 64])
+        #|    let mut x = Node(inner: [take child], a: [3], data: [14; 64])
+        #|    x = option.unwrap(list.pop(mut x.inner))
+        #|    x.a[0] + x.data[63]
+        #|}
+        #|
+    assert(rn_gave(tree, 19, ""))
+    assert(twins(
+        swap(tree, "option.unwrap(list.pop(mut x.inner))", "take x.inner[0]"),
+        tree,
+        "only a whole owning slot can move",
+    ))
+    let observed =
+        #|type Item { first: Note, data: Inline[u64, 64], last: Note }
+        #|type Pair { left: Item, right: Item }
+        #|fn change(mut p: Pair, take fresh: Item, out: Stdout) waits {
+        #|    p.left = replace(mut p.right, take fresh)
+        #|    mark(out, "|")
+        #|}
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut p = Pair(
+        #|        left: Item(first: note(out, "a"), data: [1; 64], last: note(out, "b")),
+        #|        right: Item(first: note(out, "c"), data: [2; 64], last: note(out, "d")),
+        #|    )
+        #|    change(mut p, Item(first: note(out, "e"), data: [3; 64], last: note(out, "f")), out)
+        #|    p.left.data[63] * 10 + p.right.data[0]
+        #|}
+        #|
+    assert(rn_gave("\(rn_note())\(observed)", 23, "ba|fedc"))
+}
+
 @test
 fn wide_moves_clear_only_the_moved_owner_and_preserve_both_ends() {
     let src =
