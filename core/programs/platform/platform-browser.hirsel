@@ -1,10 +1,12 @@
-// Handoff and cookie values are opaque, memory-only references. The only
-// authority is the existing caller's exact, still-consented App selection.
+type BrowserApproval = OwnerGrant(operator.AppGrant) | GuestApproval(operator.AppRecipient, u64)
+
+type BrowserConsent: send = OwnerConsent(u64) | GuestConsent
+
 type BrowserAccess: send {
     principal: OperatorIdentity,
     grant: operator.AppGrant,
     selection: operator.AppSelection,
-    since: u64,
+    consent: BrowserConsent,
     site: BrowserSite,
     origin: String,
     selection_id: Bytes,
@@ -49,23 +51,37 @@ fn browser_memory_current(h: Host, access: BrowserAccess) -> Option[Bytes] {
         return None
     }
     if h.routes_dirty
+        || h.failed
+        || !h.binds_sent
+        || option.is_some(h.unsynced)
         || access.owner_bytes != access.site.owner
-        || !app_session_current(h, access.principal, access.grant) {
+        || access.grant.issuer != h.catalog_instance
+        || h.observed_ms >= access.grant.until_ms
+        || !site_in_time(access.site.review, h.observed_ms)
+        || run_gen(h, access.site.birth.name) != Some(access.selection.scope.generation) {
         return None
     }
-    let session = map.get(h.sessions, access.grant.grant)?
-    let choice = map.get(session.selections, access.selection_id)?
-    if choice.since != access.since {
-        return None
+    match access.consent {
+        OwnerConsent(since) => {
+            if !app_session_current(h, access.principal, access.grant) {
+                return None
+            }
+            let session = map.get(h.sessions, access.grant.grant)?
+            let choice = map.get(session.selections, access.selection_id)?
+            if choice.since != since {
+                return None
+            }
+        },
+        GuestConsent => {
+            let guest = map.get(h.guests, access.grant.grant)?
+            if h.observed_mono_ns >= guest.deadline
+                || guest.grant.session != access.grant.session
+                || option.is_none(guest.site) {
+                return None
+            }
+        },
     }
     Some(clone(key))
-}
-
-fn browser_current(h: Host, access: BrowserAccess) -> bool waits {
-    let Some(key) = browser_memory_current(h, access) else {
-        return false
-    }
-    browser_store_current(h, key, access)
 }
 
 fn browser_current_cached(mut h: Host, access: BrowserAccess) -> bool waits {
@@ -84,41 +100,58 @@ fn browser_current_cached(mut h: Host, access: BrowserAccess) -> bool waits {
     ok
 }
 
-// What a key-authenticated owner with a live session and consent for the
-// exact child selection may learn about that child's browser site. A live
-// site carries no initiating Origin yet: the handoff names one.
-type BrowserGate = PrivateClass | NoSite | LiveSite(BrowserAccess, List[String])
+type BrowserGate = PrivateClass | NoSite | LiveSite(BrowserAccess)
 
 fn browser_gate(
     h: Host,
     principal: OperatorIdentity,
-    grant: operator.AppGrant,
+    approval: BrowserApproval,
     selection: operator.AppSelection,
 ) -> Result[BrowserGate, DeploymentError] waits {
-    let Key(_) = principal else {
+    let Key(key) = principal else {
         return Error(app_denied())
     }
-    if !app_session_current(h, principal, grant) {
-        return Error(app_denied())
+    if let OwnerGrant(grant) = view approval {
+        if !app_session_current(h, principal, grant) {
+            return Error(app_denied())
+        }
     }
     let Some((_, _, birth)) = app_offer(h, selection)? else {
         return Error(app_denied())
     }
-    let since = app_since(h, grant.grant, selection) ?=> |_| app_denied()
+    let selection_id = digest_of(plan_bytes(selection))
+    let consent: BrowserConsent = match view approval {
+        OwnerGrant(grant) => {
+            let session = map.get(h.sessions, grant.grant) ?=> |_| app_denied()
+            let choice = map.get(session.selections, selection_id) ?=> |_| app_denied()
+            OwnerConsent(choice.since)
+        },
+        GuestApproval(..) => GuestConsent,
+    }
     let group = deployment_get(h, h.t.groups, birth)? ?=> |_| app_denied()
     let class = group_config(group) ?=> |_| app_denied()
     let row = deployment_get(h, h.t.place_configs, class)? ?=> |_| app_denied()
     let Some(at) = service_index(row, birth) else {
         return Ok(PrivateClass)
     }
-    let BrowserAssets(_, _, _, origins) = view row.services[at].surface else {
+    let BrowserAssets(..) = view row.services[at].surface else {
         return Ok(PrivateClass)
     }
     let Ok(site) = browser_site(h, class, birth) else {
         return Ok(NoSite)
     }
-    let selection_id = digest_of(plan_bytes(selection))
     let owner_bytes = plan_bytes(principal)
+    let grant = match view approval {
+        OwnerGrant(held) => clone(held),
+        GuestApproval(recipient, until_ms) => {
+            if owner_bytes != site.owner {
+                return Error(app_denied())
+            }
+            let mut issued = guest_grant(h, selection, recipient, until_ms)?
+            issued.until_ms = order.min(until_ms, site.review.until_ms)
+            take issued
+        },
+    }
     let site_bytes = plan_bytes(site)
     let cache_key = digest_of(plan_bytes((
         clone(owner_bytes),
@@ -127,9 +160,9 @@ fn browser_gate(
     )))
     let access = BrowserAccess(
         principal: clone(principal),
-        grant: clone(grant),
+        grant: take grant,
         selection: clone(selection),
-        since,
+        consent: take consent,
         site: take site,
         origin: "",
         selection_id: take selection_id,
@@ -137,27 +170,29 @@ fn browser_gate(
         site_bytes: take site_bytes,
         cache_key: take cache_key,
     )
-    if !browser_current(h, access) {
+    if h.routes_dirty
+        || access.owner_bytes != access.site.owner
+        || !browser_store_current(h, key, access) {
         return Ok(NoSite)
     }
-    Ok(LiveSite(take access, clone(origins)))
+    Ok(LiveSite(take access))
 }
 
 fn browser_begin(
     mut h: Host,
     conn: u64,
     principal: OperatorIdentity,
-    grant: operator.AppGrant,
+    approval: BrowserApproval,
     selection: operator.AppSelection,
     publication: u64,
     origin: String,
     mut out: List[launcher.Request],
 ) -> Result[(), DeploymentError] waits {
-    let LiveSite(take live, take origins) = browser_gate(h, principal, grant, selection)? else {
+    let LiveSite(take live) = browser_gate(h, principal, approval, selection)? else {
         return Error(app_denied())
     }
     let mut access = take live
-    if access.site.publication != publication || !list.contains(origins, origin) {
+    if access.site.publication != publication || !list.contains(access.site.origins, origin) {
         return Error(app_denied())
     }
     access.origin = clone(origin)
@@ -165,6 +200,9 @@ fn browser_begin(
         return Error(DeploymentWait("browser site capacity"))
     }
     let id = int.checked_add(h.next_site, 1u64) ?=> |_| app_denied()
+    if let GuestConsent = access.consent {
+        remember_guest(mut h, principal, access.grant, selection, Some(clone(access.site)))?
+    }
     h.next_site = id
     let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, h.policy.admission_ms)
     probe_site(mut h, access.site, id, mut out)
@@ -173,8 +211,9 @@ fn browser_begin(
 }
 
 fn browser_token(mut h: Host, access: BrowserAccess, handoff: bool) -> Result[Bytes, Refused] {
-    let Some(session) = map.get(h.sessions, access.grant.grant) else {
-        return Error(Unknown)
+    let expires_ns = match access.consent {
+        OwnerConsent(_) => (map.get(h.sessions, access.grant.grant) ?=> |_| Unknown).expires_ns,
+        GuestConsent => (map.get(h.guests, access.grant.grant) ?=> |_| Unknown).deadline,
     }
     let end = order.min(access.grant.until_ms, access.site.review.until_ms)
     if end <= h.observed_ms || map.len(h.browser_tokens) >= 4096 {
@@ -185,10 +224,7 @@ fn browser_token(mut h: Host, access: BrowserAccess, handoff: bool) -> Result[By
     } else {
         end - h.observed_ms
     }
-    let deadline = order.min(
-        session.expires_ns,
-        std.clock.deadline_after_ms(h.observed_mono_ns, ttl),
-    )
+    let deadline = order.min(expires_ns, std.clock.deadline_after_ms(h.observed_mono_ns, ttl))
     let mut random: Bytes = list.with_capacity(32)
     host.random(h.random, mut random)
     let token = clone(string.as_bytes("\(random:x)"))
@@ -211,13 +247,26 @@ fn browser_checked(mut h: Host, take check: BrowserCheck, status: launcher.SiteS
         && browser_current_cached(mut h, access) {
         let url = "https://\(access.site.authority)/hirsel/handoff"
         if let Ok(code) = browser_token(mut h, access, true) {
-            say(mut h, conn, AppHandoffAnswer(take url, take code), true)
+            let reply: operator.Answer = match access.consent {
+                OwnerConsent(_) => AppHandoffAnswer(take url, take code),
+                GuestConsent => AppGuestHandoffAnswer(
+                    guest_handle(access.grant),
+                    take url,
+                    take code,
+                ),
+            }
+            say(mut h, conn, take reply, true)
             return
         }
-        deployment_refuse(mut h, conn, app_denied())
-        return
     }
+    browser_abandon(mut h, access)
     deployment_refuse(mut h, conn, app_denied())
+}
+
+fn browser_abandon(mut h: Host, access: BrowserAccess) {
+    if let GuestConsent = access.consent {
+        let _ = map.remove(mut h.guests, access.grant.grant)
+    }
 }
 
 fn browser_detach(mut h: Host, conn: u64) {
@@ -228,7 +277,9 @@ fn browser_detach(mut h: Host, conn: u64) {
         }
     }
     for id in lost {
-        let _ = map.remove(mut h.browser_checks, id)
+        if let Some(check) = map.remove(mut h.browser_checks, id) {
+            browser_abandon(mut h, check.access)
+        }
     }
 }
 
@@ -241,6 +292,7 @@ fn expire_browser(mut h: Host) {
     }
     for id in due {
         if let Some(check) = map.remove(mut h.browser_checks, id) {
+            browser_abandon(mut h, check.access)
             deployment_refuse(mut h, check.conn, app_denied())
         }
     }
@@ -248,7 +300,12 @@ fn expire_browser(mut h: Host) {
     for (digest, token) in h.browser_tokens {
         if token.deadline <= h.observed_mono_ns
             || token.until_ms <= h.observed_ms
-            || !map.contains(h.sessions, token.access.grant.grant) {
+            || (
+                match token.access.consent {
+                    OwnerConsent(_) => !map.contains(h.sessions, token.access.grant.grant),
+                    GuestConsent => !map.contains(h.guests, token.access.grant.grant),
+                }
+            ) {
             list.push(mut stale, clone(digest))
         }
     }
@@ -281,7 +338,14 @@ fn browser_authorize(
         }
         match carrier {
             BrowserHandoff if is_handoff && origin == access.origin => {},
-            BrowserAsset if !is_handoff => return Ok(take access),
+            BrowserAsset if !is_handoff => {
+                if let GuestConsent = access.consent {
+                    if origin != "" && origin != access.origin {
+                        return Error(Unknown)
+                    }
+                }
+                return Ok(take access)
+            },
             _ => return Error(Unknown),
         }
     }
@@ -429,6 +493,15 @@ fn browser_output(
         _ => return Error(Unknown),
     }
     let response = runner.encode_browser_response(result) ?=> |_| Unknown
+    if let (BrowserHandoff, GuestConsent) = (peer.carrier, access.consent) {
+        let _ = map.update(
+            mut h.guests,
+            access.grant.grant,
+            fn(mut guest) {
+                guest.redeemed = true
+            },
+        )
+    }
     flight.stage = WritingAsset
     list.push(mut out, BrowserReply(id, expires, take response))
     Ok(())

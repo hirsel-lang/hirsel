@@ -470,6 +470,63 @@ Origins. Keep the one-use answer in memory for the
 [browser form submission](../../core/programs/runner/RUNNER-SPEC.md).
 The session must remain live while the browser uses the site.
 
+#### Guest handoff
+
+Each issuer approves its own entry in a cross-deployment invitation. After
+authenticating the recipient, the installation owner sends
+`AppGuestHandoffAsk(selection, publication, origin, recipient, until_ms)`
+over its key-authenticated operator connection. Use the complete
+`AppSelection` from the current permission projection, the publication
+from the manager's bound endpoint and one reviewed initiating HTTPS Origin.
+`AppRecipient(authority, subject)` names the authenticated recipient in
+the issuer's invitation system. Each field takes 1–256 bytes. The issuer
+owns invitation redemption, recovery and delivery to that recipient.
+
+The host checks the owner, installation, revision, member, birth,
+activation, serving generation, projection, offer key, interface and
+callable identity. It probes the live Front and checks the binding again
+before returning `AppGuestHandoffAnswer(guest, url, code)`. The requested
+exclusive Unix millisecond expiry must be in the next five minutes.
+`guest.until_ms` is the earlier of that expiry and the review deadline.
+The host also enforces elapsed time on its monotonic clock.
+
+Use `platform.browser.guest_handoff(selection, publication, origin,
+recipient, until_ms, now_ms, exchange)`. Keep the returned `AppGuest`
+handle with the issuer. Give the recipient only the `Handoff` form, over
+the approved channel. POST `code` from that exact Origin to
+`https://<authority>/hirsel/handoff` within 30 seconds and before expiry.
+The code is a one-use bearer value. Front commits the usual host-only
+cookie for protected asset GET and HEAD requests. A supplied guest
+Origin must match the initiating Origin. The browser needs no
+operator key or machine enrollment. The in-memory approval survives
+operator disconnect and is independent of every owner App session.
+
+The cookie grants no Wire operations. For an approved Query, the issuer
+can serve a recipient's subscription one pull at a time after the handoff.
+For a hosted member without a child site, call
+`browser.guest_reader(selection, recipient, until_ms, now_ms, exchange)`
+after redeeming the invitation. Its `AppGuestReaderAsk(selection, recipient,
+until_ms)` returns `AppGuestReaderAnswer(guest)` only for a checked Query
+on a direct member of the owner's installation. It issues no code or
+cookie and cannot select a published child. The five-minute limit applies.
+
+Authenticate the recipient on each pull and look up its retained handle.
+`browser.query_guest(guest, args, now_ms, exchange)` sends
+`AppGuestQueryAsk(guest, args)` and decodes the single Runner view in
+`AppResultAnswer`. The host selects the original offer and supplies the
+Runner permission Caller. Its issuer is 2 and its stable subject is
+`browser.guest_subject(guest.issuer, selection.scope.install_id, recipient)`.
+The recipient cannot supply a different offer or Caller.
+
+On withdrawal, call `browser.end_guest(guest, exchange)` on the issuing
+host. `AppGuestEndAsk(guest)` requires the same owner key and returns
+`AppAcceptedAnswer`. Stop forwarding immediately, including when a reply
+is lost. Withdrawal, expiry, owner key or site revocation, replacement of
+the checked binding and host restart invalidate outstanding codes and
+cookies. The host closes in-flight Front exchanges and cancels pending
+queries. A late reply cannot resume delivery. Other live approvals remain
+independent.
+
 For private same-pack calls, `places.wire(p, net, reach, SamePack, 65536u64)`
 requires both the scoped Places grant and a Net grant for the issued base.
 Use only a `Linked` result for this route. Stop on `Public` or refusal.

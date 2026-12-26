@@ -1,0 +1,231 @@
+type GuestSession {
+    key: Bytes,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    site: Option[BrowserSite],
+    deadline: u64,
+    redeemed: bool,
+}
+
+fn guest_handle(grant: operator.AppGrant) -> operator.AppGuest {
+    operator.AppGuest(issuer: clone(grant.issuer), id: clone(grant.grant), until_ms: grant.until_ms)
+}
+
+fn guest_grant(
+    h: Host,
+    selection: operator.AppSelection,
+    recipient: operator.AppRecipient,
+    until_ms: u64,
+) -> Result[operator.AppGrant, DeploymentError] {
+    if until_ms <= h.observed_ms || until_ms - h.observed_ms > operator.GUEST_MAX_MS {
+        return Error(app_denied())
+    }
+    let caller = operator.guest_identity(selection.scope.install_id, recipient) ?=> |_| app_denied()
+    Ok(operator.AppGrant(
+        issuer: clone(h.catalog_instance),
+        caller: take caller,
+        session: fresh_nonce(h),
+        grant: fresh_nonce(h),
+        until_ms,
+    ))
+}
+
+fn remember_guest(
+    mut h: Host,
+    principal: OperatorIdentity,
+    grant: operator.AppGrant,
+    selection: operator.AppSelection,
+    take site: Option[BrowserSite],
+) -> Result[(), DeploymentError] {
+    let Key(key) = principal else {
+        return Error(app_denied())
+    }
+    if map.len(h.guests) >= 1024 || map.contains(h.guests, grant.grant) {
+        return Error(DeploymentWait("guest session capacity"))
+    }
+    let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, grant.until_ms - h.observed_ms)
+    let redeemed = option.is_none(site)
+    map.insert(
+        mut h.guests,
+        clone(grant.grant),
+        GuestSession(
+            key: clone(key),
+            grant: clone(grant),
+            selection: clone(selection),
+            site: take site,
+            deadline,
+            redeemed,
+        ),
+    )
+    Ok(())
+}
+
+fn guest_member(
+    h: Host,
+    principal: OperatorIdentity,
+    scope: operator.AppScope,
+) -> Result[(), DeploymentError] waits {
+    let revision = deployment_current(h, scope.revision)?
+    let Some(state) = view revision.installation else {
+        return Error(app_denied())
+    }
+    if state.owner != plan_bytes(principal)
+        || state.plan.install_id != scope.install_id
+        || !list.contains(state.plan.members, scope.member) {
+        return Error(app_denied())
+    }
+    Ok(())
+}
+
+fn guest_reader(
+    mut h: Host,
+    principal: OperatorIdentity,
+    selection: operator.AppSelection,
+    recipient: operator.AppRecipient,
+    until_ms: u64,
+) -> Result[operator.Answer, DeploymentError] waits {
+    let Key(_) = principal else {
+        return Error(app_denied())
+    }
+    let Some((offer, _, _)) = app_offer(h, selection)? else {
+        return Error(app_denied())
+    }
+    if offer.kind != Query {
+        return Error(app_denied())
+    }
+    guest_member(h, principal, selection.scope)?
+    let grant = guest_grant(h, selection, recipient, until_ms)?
+    remember_guest(mut h, principal, grant, selection, None)?
+    Ok(AppGuestReaderAnswer(guest_handle(grant)))
+}
+
+fn guest_owned(
+    h: Host,
+    principal: OperatorIdentity,
+    handle: operator.AppGuest,
+) -> Option[View[GuestSession]] in h {
+    let Key(key) = principal else {
+        return None
+    }
+    let guest = map.get(h.guests, handle.id)?
+    if guest_handle(guest.grant) != handle || guest.key != key {
+        return None
+    }
+    Some(guest)
+}
+
+fn guest_end(
+    mut h: Host,
+    principal: OperatorIdentity,
+    handle: operator.AppGuest,
+) -> Result[operator.Answer, DeploymentError] {
+    if option.is_none(guest_owned(h, principal, handle)) {
+        return Error(app_denied())
+    }
+    let _ = map.remove(mut h.guests, handle.id)
+    expire_browser(mut h)
+    Ok(AppAcceptedAnswer)
+}
+
+fn forget_guest_owner(mut h: Host, key: Bytes) {
+    let mut stale: List[Bytes] = list.new()
+    for (id, guest) in h.guests {
+        if guest.key == key {
+            list.push(mut stale, clone(id))
+        }
+    }
+    for id in stale {
+        let _ = map.remove(mut h.guests, id)
+    }
+}
+
+fn guest_expired(h: Host, guest: GuestSession) -> bool {
+    guest.grant.issuer != h.catalog_instance
+        || guest.grant.until_ms <= h.observed_ms
+        || guest.deadline <= h.observed_mono_ns
+}
+
+fn guest_offer(
+    h: Host,
+    guest: GuestSession,
+) -> Result[(runner.PermissionOffer, Bytes, String), DeploymentError] waits {
+    if guest_expired(h, guest) || deployment_get(h, h.t.operator_keys, guest.key)? != Some(true) {
+        return Error(app_denied())
+    }
+    let Some(take target) = app_offer(h, guest.selection)? else {
+        return Error(app_denied())
+    }
+    if let Some(site) = view guest.site {
+        let current = browser_site(h, site.class, site.birth.name)?
+        if h.routes_dirty || plan_bytes(current) != plan_bytes(site) {
+            return Error(app_denied())
+        }
+    } else {
+        guest_member(h, Key(clone(guest.key)), guest.selection.scope)?
+    }
+    Ok(take target)
+}
+
+fn retire_guests(mut h: Host) waits {
+    ensure_serving_cache(mut h)
+    let mut stale: List[Bytes] = list.new()
+    for (id, guest) in h.guests {
+        if guest_expired(h, guest)
+            || !h.serving_cache.guests_checked && result.is_err(guest_offer(h, guest)) {
+            list.push(mut stale, clone(id))
+        }
+    }
+    h.serving_cache.guests_checked = true
+    for id in stale {
+        let _ = map.remove(mut h.guests, id)
+    }
+}
+
+fn withdrawn_guest_query(h: Host) -> bool {
+    for (_, call) in h.calls.apps {
+        if call.guest && !map.contains(h.guests, call.grant) {
+            return true
+        }
+    }
+    false
+}
+
+fn guest_query(
+    mut h: Host,
+    principal: OperatorIdentity,
+    conn: u64,
+    handle: operator.AppGuest,
+    args: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), DeploymentError] waits {
+    let guest = guest_owned(h, principal, handle) ?=> |_| app_denied()
+    if !guest.redeemed {
+        return Error(app_denied())
+    }
+    let target = guest_offer(h, guest)?
+    if target.0.kind != Query {
+        return Error(app_denied())
+    }
+    let selection = clone(guest.selection)
+    let grant = clone(guest.grant)
+    let deadline = guest.deadline
+    let binding = store.GrantOrigin(
+        operation: fresh_nonce(h),
+        grant: clone(grant.grant),
+        request: app_request_id(h)?,
+        intent: app_intent(grant, selection, 1, args),
+    )
+    app_deliver(
+        mut h,
+        grant,
+        deadline,
+        true,
+        conn,
+        None,
+        selection,
+        take target,
+        binding,
+        args,
+        mut out,
+    )
+}
