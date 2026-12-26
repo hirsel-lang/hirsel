@@ -46,6 +46,10 @@ const EVERY_RESULT_WORD: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 type SavedFacts: codec {
     plan: Option[LoweringPlanSummary],
+    // A callback variant lowers its owner's body with a particular set of
+    // arguments. Keep the ordered convention beside the packed body proof.
+    callbacks: Map[(u8, u32), (Digest, Bytes)],
+    inline_reads: List[(u32, u32)],
     replaced_pages: List[u64],
     backing: List[LoweringPage],
     retained: Bytes,
@@ -80,6 +84,8 @@ type SavedFacts: codec {
 fn no_saved_facts() -> SavedFacts {
     SavedFacts(
         plan: None,
+        callbacks: map.new(),
+        inline_reads: [],
         replaced_pages: [],
         backing: [],
         retained: [],
@@ -1406,18 +1412,19 @@ fn validate_outside(
     let mut remapped = false
     let mut out: List[FactRead] = ir.empty_list()
     for k in 0u64 .. len {
-        let entry = if list.is_empty(packed) {
-            outside[k]
-        } else {
-            match packed_fact(saved, packed, k) {
-                Some(read) => read,
-                None => return Error(PageDamaged("outside")),
+        // A packed read names its slot directly in the authenticated fact table.
+        // Each validator checks the range. Only a detached row needs an identity
+        // comparison or can be rewritten to a different slot.
+        let (kind, old_id) = if list.is_empty(packed) {
+            let entry = outside[k]
+            let slot: u64 = int.widen(entry.slot)
+            if fact_name(saved, entry.kind, slot) != Some(entry.name) {
+                return Error(PageDamaged("outside"))
             }
-        }
-        let kind = entry.kind
-        let old_id: u64 = int.widen(entry.slot)
-        if list.is_empty(packed) && fact_name(saved, kind, old_id) != Some(entry.name) {
-            return Error(PageDamaged("outside"))
+            (entry.kind, slot)
+        } else {
+            let at = OUTSIDE_AT + 4 + k * READ_WIDTH
+            (packed[at], count_at(packed, at + 1))
         }
         let new_id = if kind == lower.CONSTANT_VALUE {
             match validate_const(saved, mut cache, mut next_facts, m, c, mut lidx, old_id) {
@@ -1509,9 +1516,9 @@ fn validate_outside(
                     ir.push(mut out, outside[j])
                 }
             }
-            ir.push(mut out, placed_read(entry, new_id))
+            ir.push(mut out, placed_read(outside[k], new_id))
         } else if remapped {
-            ir.push(mut out, entry)
+            ir.push(mut out, outside[k])
         }
     }
     Ok((take out, remapped))
@@ -1565,8 +1572,28 @@ fn all_fn_refs(ids: List[u32], n: u64) -> bool {
     true
 }
 
-// Replay function `id` (`id < n`) via `s.inputs.fn_proofs` + `s.inputs.facts`, or helper (`id >= n`)
-// via `s.inputs.proofs`.
+// An action selects a slot in the ordered callback convention. Its digest covers
+// the canonical owner, argument slots, target identities and signatures.
+fn callback_proof(
+    s: Session,
+    cache: FactCache,
+    p: lower.Program,
+    k: u64,
+) -> Option[View[Bytes]] in s {
+    if !cache.preserve_fact_slots || s.inputs.carry || k >= list.len(p.helpers) {
+        return None
+    }
+    let (action, f) = p.helpers[k]
+    if !lower.is_callback_variant(action) || !map.contains(p.callbacks, f) {
+        return None
+    }
+    let (key, raw) = view map.get(s.inputs.facts.callbacks, (action, f))?
+    if key != convention_digest(p, int.widen(f)) || !valid_discovery(raw) {
+        return None
+    }
+    Some(raw)
+}
+
 fn replay_member_discovery(
     s: Session,
     mut batch: Batch,
@@ -1603,6 +1630,21 @@ fn replay_member_discovery(
         return Ok((take item, take edges))
     }
     if i >= n {
+        if let Some(raw) = callback_proof(s, cache, p, i - n) {
+            return replay_packed(
+                s,
+                mut batch,
+                mut cache,
+                m,
+                c,
+                id,
+                mut p,
+                current_base,
+                mut lidx,
+                mut marks,
+                raw,
+            )
+        }
         return replay_helper_discovery(s, mut batch, m, c, id, mut p, current_base, mut lidx)
     }
     if !cache.has_saved || option.is_none(view batch.next.prior) {
@@ -1709,6 +1751,7 @@ fn replay_member_discovery(
         forget_helpers(mut p, mut batch, h_start)
         return Error(PageMissing(digest_prefix(saved.fingerprint)))
     }
+    note_inline_reads(mut batch.next.facts, i, embedded)
     ir.map_insert(mut batch.next.slots, id, (saved.fingerprint, ir.dup(callees)))
     if cache.same_layout && !remapped {
         ir.push(mut batch.kept_proofs, (i, old_i))
@@ -1935,6 +1978,12 @@ fn record_outside_facts(
     Some(take out)
 }
 
+fn note_inline_reads(mut facts: SavedFacts, owner: u64, embedded: List[u64]) {
+    for f in embedded {
+        ir.push(mut facts.inline_reads, (ir.narrow(owner), ir.narrow(f)))
+    }
+}
+
 fn save_member_discovery(
     mut batch: Batch,
     mut cache: FactCache,
@@ -1955,12 +2004,16 @@ fn save_member_discovery(
     let Some(current_base) = base else {
         return
     }
-    let i: u64 = int.widen(id)
+    let member_id: u64 = int.widen(id)
     let n = list.len(c.signatures)
     let Some((fingerprint, take callees)) = pending_fingerprint(batch, id) else {
         return
     }
-    if i >= n {
+    let callback = member_id >= n
+        && member_id - n < list.len(p.helpers)
+        && lower.is_callback_variant(p.helpers[member_id - n].0)
+    if member_id >= n && !callback {
+        let i = member_id
         let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
             return
         }
@@ -1986,6 +2039,11 @@ fn save_member_discovery(
             ),
         )
         return
+    }
+    let i: u64 = if callback {
+        int.widen(p.helpers[member_id - n].1)
+    } else {
+        member_id
     }
     if outside_flags & lower.OUTSIDE_UNCACHEABLE != 0 || i >= list.len(batch.next.fn_proofs) {
         return
@@ -2027,9 +2085,8 @@ fn save_member_discovery(
     } else {
         None
     }
-    batch.next.fn_proofs[
-        i
-    ] = Some(FnDiscovery(
+    note_inline_reads(mut batch.next.facts, i, embedded)
+    let row = FnDiscovery(
         base: current_base,
         own_mode: own_mode,
         own_key: own_key,
@@ -2041,7 +2098,18 @@ fn save_member_discovery(
         fingerprint: fingerprint,
         callees: take saved_callees,
         pinned_slot: pinned_slot(indexed, id),
-    ))
+    )
+    if callback {
+        let mut raw: Bytes = []
+        pack_discovery(mut raw, row)
+        ir.map_insert(
+            mut batch.next.facts.callbacks,
+            p.helpers[member_id - n],
+            (convention_digest(p, i), take raw),
+        )
+    } else {
+        batch.next.fn_proofs[i] = Some(take row)
+    }
 }
 
 fn fn_proof_header_holds(
@@ -2060,6 +2128,9 @@ fn fn_proof_header_holds(
     let i: u64 = int.widen(id)
     let n = list.len(c.signatures)
     if i >= n {
+        if let Some(raw) = callback_proof(s, cache, p, i - n) {
+            return cache.type_decls_ok && packed_header(raw, current_base, id)
+        }
         let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
             return false
         }
@@ -2101,6 +2172,23 @@ fn fn_replay_checks_out(
     let i: u64 = int.widen(id)
     let n = list.len(c.signatures)
     if i >= n {
+        if let Some(raw) = callback_proof(s, cache, p, i - n) {
+            let mut embedded: List[u64] = []
+            let owner: u64 = int.widen(p.helpers[i - n].1)
+            return result
+                .is_ok(packed_reads(
+                s,
+                mut batch,
+                mut cache,
+                m,
+                c,
+                mut p,
+                mut lidx,
+                raw,
+                owner,
+                mut embedded,
+            ))
+        }
         let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
             return false
         }

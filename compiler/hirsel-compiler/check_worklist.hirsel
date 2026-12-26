@@ -59,6 +59,9 @@ const OWN_PART: u64 = 0
 
 const COPIES_PART: u64 = 1
 
+// The schedule stamp also binds the rows needed to skip discovery on an ordinary edit.
+const SCHEDULE_PART: u64 = 9
+
 const VALUES_PART: u64 = 3
 
 const NUMBERING_PART: u64 = 4
@@ -118,6 +121,9 @@ fn save_contributions(
         ir.push(mut parts, (OWN_PART, replace(mut r.next.facts, ir.empty_list())))
     }
     if r.next.build != None {
+        if !list.is_empty(r.schedule_rows) {
+            ir.push(mut parts, (SCHEDULE_PART, replace(mut r.schedule_rows, [])))
+        }
         if !list.is_empty(r.copies) {
             ir.push(mut parts, (COPIES_PART, replace(mut r.copies, [])))
         }
@@ -228,9 +234,255 @@ fn pack_copies(m: source.syntax.Module, c: Ctx) -> Result[Bytes, String] {
     Ok(take buf)
 }
 
+fn unpack_copies(m: source.syntax.Module, buf: Bytes) -> Option[(List[types.TypeRow], Instances)] {
+    let mut pos = 0u64
+    let mut ok = true
+    let none: List[u32] = ir.empty_list()
+    let mut tys: List[types.TypeRow] = ir.empty_list()
+    ir.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
+    let owners = owner_bounds(m)
+    for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+        let mut row = par_rd_type_row(buf, mut pos, int.U64_MAX, none, mut ok)
+        if let types.Formal(index: i, bounds: kept) = row {
+            let at: u64 = int.widen(i)
+            if at >= list.len(owners) {
+                return None
+            }
+            let empty = source.syntax.Range(start: 0, len: 0)
+            row = types.Formal(
+                index: i,
+                bounds: if kept.start == 1 {
+                    owners[at]
+                } else {
+                    empty
+                },
+            )
+        }
+        ir.push(mut tys, row)
+    }
+    let mut g = no_instances()
+    g.args = rd_rows(buf, mut pos, mut ok)
+    let n = rd_count(buf, mut pos, mut ok)
+    if !ok || n == 0 || n > MOST_INSTANCES {
+        return None
+    }
+    for t in g.args {
+        if int.widen::[u32, u64](t) >= list.len(tys) {
+            return None
+        }
+    }
+    let mut start = 0u64
+    for i in 0u64 .. n {
+        let kind = par_rd_u8(buf, mut pos, mut ok)
+        let template = rd_var(buf, mut pos, mut ok)
+        let len = rd_var(buf, mut pos, mut ok)
+        let maker = rd_var(buf, mut pos, mut ok)
+        let parent = rd_var(buf, mut pos, mut ok)
+        let declared = if kind == GENERIC_FUNCTION {
+            list.len(m.functions)
+        } else if kind == GENERIC_RECORD {
+            list.len(m.records)
+        } else {
+            list.len(m.sums)
+        }
+        if !ok
+            || kind > GENERIC_SUM
+            || template >= declared
+            || parent > i
+            || len > list.len(g.args) - start
+            || maker > int.widen::[u32, u64](AFTER_BODIES) {
+            return None
+        }
+        // Only a refusal shows where a copy was asked for first, and none is given from here.
+        let at = if kind == GENERIC_FUNCTION {
+            m.functions[template].name
+        } else if kind == GENERIC_RECORD {
+            m.records[template].name
+        } else {
+            m.sums[template].name
+        }
+        ir.push(
+            mut g.rows,
+            Instance(
+                kind: kind,
+                template: ir.narrow(template),
+                start: ir.narrow(start),
+                len: ir.narrow(len),
+                index: NONE,
+                at: at,
+                parent: if parent == 0 {
+                    NONE
+                } else {
+                    ir.narrow(parent - 1)
+                },
+                maker: ir.narrow(maker),
+            ),
+        )
+        start += len
+    }
+    g.batches = rd_rows(buf, mut pos, mut ok)
+    if !ok || pos != list.len(buf) || start != list.len(g.args) {
+        return None
+    }
+    let mut last = 0u64
+    for batch in g.batches {
+        let end: u64 = int.widen(batch)
+        if end <= last || end > n {
+            return None
+        }
+        last = end
+    }
+    if last != n {
+        return None
+    }
+    let mut cap = 16u64
+    while cap < n * 2 {
+        cap *= 2
+    }
+    rehash_instances(mut g, cap)
+    Some((take tys, take g))
+}
+
+// Only ordinary bodies are omitted from the outline. Materialize the old requests
+// provisionally and compare every changed body's first requests at each batch boundary.
+// The usual complete round still checks proofs, ownership and the new bodies.
+fn resume_build(
+    mut s: Session,
+    mut m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    schemas: List[source.syntax.Range],
+    own: (u64, u64, u64),
+    mut r: Rounds,
+) {
+    if s.recording.next.build == None
+        || s.recording.previous.schedule == [0; 8]
+        || exact_outline(s.recording.next, s.recording.previous) != None
+        || list.len(s.recording.next.bodies) != own.0
+        || !list.is_empty(m.faults) {
+        return
+    }
+    let Some(row) = view selected else {
+        return
+    }
+    let Some(part) = facts_part(s.recording.previous.facts, SCHEDULE_PART) else {
+        return
+    }
+    if digest_bytes(part) != s.recording.previous.schedule {
+        return
+    }
+    let Some((take tys, take saved)) = unpack_copies(m, part) else {
+        return
+    }
+    // Capture the unit directory before instance syntax extends the declaration lists.
+    unit_headers(m, s.recording.previous, mut s.recording.next)
+    let written = source.syntax.extent(m)
+    let result = resume_copies(
+        mut s,
+        mut m,
+        row,
+        selected,
+        schemas,
+        own,
+        mut r,
+        take tys,
+        take saved,
+    )
+    if let Error(why) = result {
+        source.syntax.cut(mut m, written)
+        r = first_round()
+        s.recording.templates = no_templates()
+        s.recording.handed = no_handover()
+        compile_stats.enter(mut s.stats.sections)
+        compile_stats.leave(mut s.stats.sections, ir.cat2("discover_again_", why))
+    } else {
+        s.recording.handed = replace(mut s.recording.handover, no_handover())
+        compile_stats.enter(mut s.stats.sections)
+        compile_stats.handled(mut s.stats.sections, list.len(r.generic.rows), list.len(part))
+        compile_stats.leave(mut s.stats.sections, "schedule_matched")
+    }
+}
+
+fn resume_copies(
+    mut s: Session,
+    mut m: source.syntax.Module,
+    row: MemberEntry,
+    selected: Option[MemberEntry],
+    schemas: List[source.syntax.Range],
+    own: (u64, u64, u64),
+    mut r: Rounds,
+    take tys: List[types.TypeRow],
+    take saved: Instances,
+) -> Result[(), String] {
+    let mut g = take saved
+    let batches = replace(mut g.batches, ir.empty_list())
+    instantiate(mut m, mut g) ?=> |_| "refused_copy"
+    g.batches = take batches
+    let mut c = context(m, take tys, take g, own, mut r.headers)
+    c.stated_loops = ir.dup(row.stated_loops)
+    c.contained_kinds = contained_kinds(m, row.foreign)
+    begin_templates(m, c, mut s.recording)
+    // The discovery log expects pending requests. Here the copies already
+    // exist, so check the settled headers and keep the log for discovery.
+    r
+        .headers
+        .loans = opening_loans(s.recording.previous, [], s.recording.next, mut s.stats.sections)
+    let ends = round_headers(m, mut c, schemas, selected, mut r.headers, mut s.recording.templates)
+    if end_headers(m, c, mut s, mut r.headers, result.is_err(ends)) {
+        return Error("refused_header")
+    }
+    let (entry, _) = ends ?=> |_| "refused_header"
+    compile_stats.lap(
+        mut s.stats,
+        compile_stats.HEADERS,
+        list.len(m.records) + list.len(m.sums) + list.len(m.functions),
+    )
+    r.work.rounds += 1
+    settle_keys(mut c, mut r.work)
+    if requested(c) {
+        return Error("header_copies")
+    }
+    if edits_inferred_borrow(m, c, s.recording)
+        && borrow_contracts_changed(m, c, s.recording.previous, own.0) {
+        return Error("borrow_changed")
+    }
+    settle_templates(m, mut c, mut s.recording, true, mut s.stats)
+    if s.recording.templates.over {
+        return Error("templates")
+    }
+    // Open bodies may intern temporary formal types. As in discovery, check
+    // them before settlement so these types never reach the final columns.
+    open_bodies(m, mut c, mut r.work.opened) ?=> |_| "open_body"
+    if requested(c) {
+        return Error("open_copies")
+    }
+    for i in 0u64 .. own.0 {
+        if s.recording.next.bodies[i] == s.recording.previous.bodies[i] {
+            continue
+        }
+        if !has_body(m.functions[i])
+            || m.functions[i].generics.len != 0
+            || !(asks_again(m, mut c, mut r.work, i, entry) ?=> |_| "refused_body") {
+            return Error("body_copies")
+        }
+    }
+    r
+        .work
+        .unsettled = next_round(
+        mut c,
+        mut r.headers,
+        mut r.entered,
+        mut r.tys,
+        mut r.generic,
+        true,
+        true,
+    )
+    Ok(())
+}
+
 fn compare_contributions(m: source.syntax.Module, c: Ctx, mut r: Recording) {
     r.ordered = false
     r.next.schedule = [0; 8]
+    r.schedule_rows = []
     if requested(c) {
         return
     }
@@ -241,6 +493,9 @@ fn compare_contributions(m: source.syntax.Module, c: Ctx, mut r: Recording) {
     r.next.schedule = digest_bytes(schedule)
     if r.next.build == None {
         return
+    }
+    if !list.is_empty(c.generic.instances.rows) {
+        r.schedule_rows = take schedule
     }
     put_digest(mut stamp, r.next.schedule)
     r.copies = take stamp
@@ -636,78 +891,62 @@ fn open_unit_headers(
     let mut was = ir.dup(went)
     let funcs: u64 = int.widen(READ_FUNCTION)
     let mut rows = no_header_rows()
+    // A group containing generic header requests must be sealed as a
+    // whole. A partial replay would lose its request log on the next edit.
     if !list.is_empty(group.ranges[0].values) {
-        let Some(
-            take full,
-        ) = unpack_header_rows(group.ranges[0].values, counts, program_marks(m, contained)) else {
-            return false
-        }
-        for i in 0u64 .. own.0 {
-            if changed[i] {
-                was[funcs][i] = NONE
-                went[funcs][i] = NONE
-            } else {
-                kept += 1
-            }
-        }
-        rows = take full
-        headers.log.spoiled = true
-    } else {
-        for k in 0u64 .. list.len(was) {
-            refill(mut was[k], counts[k], NONE)
-        }
-        rows.log.first = [[], [], []]
-        ir.fill(mut rows.log.first[funcs], own.0, NONE)
-        let mut to = Settle(rows: [], slots: [], moved: [], find: false)
-        ir.fill(mut to.rows, types.FIRST_COMPOSITE, types.Fixed)
-        let marks = program_marks(m, contained)
-        for p in 1u64 .. list.len(group.ranges) {
-            let page = view group.ranges[p]
-            if !valid_unit_page(page, group.base + p) {
-                continue
-            }
-            let end = signature_limit(page.values)
-            let size = ir.word_le::[u64](page.values, 32)
-            if size == 0 || end == list.len(page.values) {
-                continue
-            }
-            let Some(
-                saved,
-            ) = unpack_header_rows(
-                list.slice(page.values, end, list.len(page.values)),
-                [0, 0, size],
-                marks,
-            ) else {
-                continue
-            }
-            refill(mut to.moved, list.len(saved.tys), NONE)
-            for k in 0u64 .. size {
-                let i = ir.word_le::[u64](page.values, 40 + 40 * k)
-                let from = saved.log.first[funcs][k]
-                if i >= own.0 || changed[i] || from == NONE {
-                    continue
-                }
-                let at: u64 = int.widen(from)
-                let stop = at + int.widen::[u32, u64](m.functions[i].params.len) + 1
-                if stop > list.len(saved.log.values) {
-                    return false
-                }
-                was[funcs][i] = ir.narrow(i)
-                rows.log.first[funcs][i] = ir.narrow(list.len(rows.log.values))
-                for j in at .. stop {
-                    list.push(
-                        mut rows.log.values,
-                        transplant(saved.tys, mut to, saved.log.values[j]),
-                    )
-                }
-                kept += 1
-            }
-        }
-        if kept == 0 {
-            return false
-        }
-        rows.tys = replace(mut to.rows, [])
+        return false
     }
+    for k in 0u64 .. list.len(was) {
+        refill(mut was[k], counts[k], NONE)
+    }
+    rows.log.first = [[], [], []]
+    ir.fill(mut rows.log.first[funcs], own.0, NONE)
+    let mut to = Settle(rows: [], slots: [], moved: [], find: false)
+    ir.fill(mut to.rows, types.FIRST_COMPOSITE, types.Fixed)
+    let marks = program_marks(m, contained)
+    for p in 1u64 .. list.len(group.ranges) {
+        let page = view group.ranges[p]
+        if !valid_unit_page(page, group.base + p) {
+            continue
+        }
+        let end = signature_limit(page.values)
+        let size = ir.word_le::[u64](page.values, 32)
+        if size == 0 || end == list.len(page.values) {
+            continue
+        }
+        let Some(
+            saved,
+        ) = unpack_header_rows(
+            list.slice(page.values, end, list.len(page.values)),
+            [0, 0, size],
+            marks,
+        ) else {
+            continue
+        }
+        refill(mut to.moved, list.len(saved.tys), NONE)
+        for k in 0u64 .. size {
+            let i = ir.word_le::[u64](page.values, 40 + 40 * k)
+            let from = saved.log.first[funcs][k]
+            if i >= own.0 || changed[i] || from == NONE {
+                continue
+            }
+            let at: u64 = int.widen(from)
+            let stop = at + int.widen::[u32, u64](m.functions[i].params.len) + 1
+            if stop > list.len(saved.log.values) {
+                return false
+            }
+            was[funcs][i] = ir.narrow(i)
+            rows.log.first[funcs][i] = ir.narrow(list.len(rows.log.values))
+            for j in at .. stop {
+                list.push(mut rows.log.values, transplant(saved.tys, mut to, saved.log.values[j]))
+            }
+            kept += 1
+        }
+    }
+    if kept == 0 {
+        return false
+    }
+    rows.tys = replace(mut to.rows, [])
     take_rows(m, own, take rows, take went, take was, false, mut headers)
     compile_stats.handled(mut timed, kept, 0)
     true
