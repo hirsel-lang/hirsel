@@ -86,11 +86,8 @@ const EMPTY_NODE: u64 = 0x8000000000000000
 
 // Four little-endian bytes in a schema whose enclosing bounds were checked.
 fn count_at(b: Bytes, at: u64) -> u64 noalloc {
-    let a: u64 = int.widen(b[at])
-    let c: u64 = int.widen(b[at + 1])
-    let d: u64 = int.widen(b[at + 2])
-    let e: u64 = int.widen(b[at + 3])
-    a | (c << 8) | (d << 16) | (e << 24)
+    let n: u32 = list.word_le(b, at)
+    int.widen(n)
 }
 
 // The end of the name at `at`, or None past `end`.
@@ -330,6 +327,7 @@ fn names_fields(b: Bytes, name_at: u64) -> bool noalloc {
 // The entries of the record or sum whose kind byte is at k: (live, name, type or fields).
 fn entries(b: Bytes, k: u64, mut out: List[(bool, u64, u64)]) {
     let n = count_at(b, k + 1)
+    list.reserve(mut out, n)
     let mut i = k + 5
     for _ in 0 .. n {
         let live = b[i] & 1 == 0
@@ -397,6 +395,9 @@ fn aliased(p: Plan, def: u64, entry_at: u64, old_at: u64) -> bool noalloc {
 // The reader's entry that declares the name at old_at as an earlier name, or SKIP.
 fn find_was(p: Plan, def: u64, es: List[(bool, u64, u64)], old_at: u64) -> u64 noalloc {
     let mut i: u64 = 0
+    if list.len(p.aliases) == 0 {
+        return SKIP
+    }
     for (_, n, _) in es {
         if aliased(p, def, n, old_at) {
             return i
@@ -674,6 +675,59 @@ fn definition(mut p: Plan, wd: u64, rd: u64) -> u64 {
     }
 }
 
+fn entry_index(
+    b: Bytes,
+    es: List[(bool, u64, u64)],
+    live_count: u64,
+    probes: u64,
+) -> Map[u64, (u64, u64)] {
+    let mut index: Map[u64, (u64, u64)] = map.new()
+    if live_count <= 16 || probes <= 16 {
+        return take index
+    }
+    let mut position = live_count
+    let mut i = list.len(es)
+    while i > 0 {
+        i -= 1
+        let (live, name, _) = es[i]
+        if live {
+            position -= 1
+        }
+        let hash = check.xxh3(b, name + 4, payload_type(b, name))
+        map.insert(mut index, hash, (i, position))
+    }
+    take index
+}
+
+fn locate(
+    b: Bytes,
+    es: List[(bool, u64, u64)],
+    index: Map[u64, (u64, u64)],
+    name: u64,
+) -> (u64, u64) noalloc {
+    if !map.is_empty(index) {
+        let hash = check.xxh3(b, name + 4, payload_type(b, name))
+        let Some((i, position)) = map.get(index, hash) else {
+            return (SKIP, SKIP)
+        }
+        if same_name(b, es[i].1, name) {
+            return (i, position)
+        }
+    }
+    let mut position = 0u64
+    let mut i = 0u64
+    for (live, n, _) in es {
+        if same_name(b, n, name) {
+            return (i, position)
+        }
+        if live {
+            position += 1
+        }
+        i += 1
+    }
+    (SKIP, SKIP)
+}
+
 // Writer fields in the writer's order, each to a reader position or dropped (a field the
 // reader removed, still checked and resolved against the tombstone's type); a writer's
 // tombstone is a field it lacks. Then the reader's fields from the writer or a default.
@@ -705,6 +759,8 @@ fn record_node(
     emit(mut p, 1)
     emit(mut p, wn)
     let mut identity = wn == rn
+    let writers = entry_index(p.all, ws, wn, rn)
+    let readers = entry_index(p.all, rs, rn, wn)
     // Per reader entry, the writer's live field that reaches it by an earlier name.
     let mut claimed: List[u64] = list.with_capacity(list.len(rs))
     for _ in rs {
@@ -716,7 +772,9 @@ fn record_node(
         if !live {
             continue
         }
-        let mut q = find(p.all, rs, name_at)
+        let (entry, pos) = locate(p.all, rs, readers, name_at)
+        let mut q = entry
+        let mut position = pos
         if q == SKIP {
             q = find_was(p, reader_def, rs, name_at)
             if q == SKIP {
@@ -725,7 +783,8 @@ fn record_node(
                 fault(mut p, name_at - 1, take path, FieldNotDeclared, take stored, string.new())
                 continue
             }
-            let current = find(p.all, ws, rs[q].1)
+            position = live_position(rs, q)
+            let (current, _) = locate(p.all, ws, writers, rs[q].1)
             if claimed[q] != SKIP || (current != SKIP && ws[current].0) {
                 let path = entry_place(p, name_at)
                 let stored = codec_mismatch.name_text(p.all, name_at)
@@ -737,7 +796,6 @@ fn record_node(
         }
         let slot = list.len(p.ops) + 1
         if rs[q].0 {
-            let position = live_position(rs, q)
             if position != j {
                 identity = false
             }
@@ -759,9 +817,9 @@ fn record_node(
         if !live {
             continue
         }
-        let k = find(p.all, ws, name_at)
+        let (k, position) = locate(p.all, ws, writers, name_at)
         if k != SKIP && ws[k].0 {
-            emit(mut p, live_position(ws, k))
+            emit(mut p, position)
         } else if claimed[i - 1] != SKIP {
             emit(mut p, claimed[i - 1])
         } else {
@@ -1473,10 +1531,10 @@ fn transcode(
                 // The key's reader bytes, from its first chunk to the last.
                 let mut key: Bytes = list.new()
                 run_bytes(o, f.before, o.last, mut key)
-                if map.contains(f.keys, key) {
+                map.insert(mut f.keys, take key, ())
+                if map.len(f.keys) != f.i {
                     return Error(Duplicate(f.key_at))
                 }
-                map.insert(mut f.keys, take key, ())
                 f.keyed = false
                 next = ops[f.node + 2]
                 starting = true
