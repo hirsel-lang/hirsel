@@ -2,7 +2,7 @@
 
 `tools/qns/gate` is a native Hirsel program that exercises two QUIC Interop Runner (QNS) endpoints.
 
-- `tools/qns/endpoint.hirsel` provides HQ and the HTTP/3 client on pinned `h3`, `quic` and `bitpack` sources.
+- `tools/qns/endpoint.hirsel` provides HQ and the HTTP/3 client on the `h3@6`, `quic@3` and `bitpack@1` roots in `core/vendor`.
 - `core/programs/wire/qns_h3.hirsel` serves HTTP/3 through the live Edge Front.
 
 The gate has six modes.
@@ -103,7 +103,7 @@ hirsel build tools/qns/gate --offline --grant Stdout --grant Clock --grant Rando
   --grant ReadOnlyDir=/ --dir "$work" --grant "Exec=target/qns/exec.hdata hirsel,endpoint,identity" \
   -o target/qns/qns-gate
 target/qns/qns-gate "--hirsel-exec=target/qns/exec.hdata hirsel,endpoint,identity" loopback \
-  --repo "$PWD" --work "$work" --h3-src H3 --quic-src QUIC --bitpack-src BITPACK
+  --repo "$PWD" --work "$work"
 ```
 
 Approve every profile the gate was built with in `--hirsel-exec`. A missing approval stops the
