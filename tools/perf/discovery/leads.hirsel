@@ -1,0 +1,238 @@
+type Lead: codec {
+    id: String,
+    kind: String,
+    family: String,
+    consumer: String,
+    owner: String,
+    evidence: String,
+    source: String,
+    revision: String,
+    next: String,
+    status: String,
+    cost_ns: Option[f64],
+    frequency_hz: Option[f64],
+    path: String,
+    line: u64
+}
+
+type Group: codec {
+    family: String,
+    kind: String,
+    consumers: List[String],
+    score_ns_per_s: Option[f64],
+    evidence: List[Lead]
+}
+
+fn optional_number(doc: std.json.Json, name: String) -> Result[Option[f64], String] {
+    if !present(doc, name) {
+        return Ok(None)
+    }
+    let v = std.json.f64_field(doc, name) ?=> |_| "invalid \(name)"
+    if !std.float.is_finite(v) || v < 0.0 {
+        return Error("negative or non-finite \(name)")
+    }
+    Ok(Some(v))
+}
+
+fn parse_lead(path: String, line: u64, raw: String) -> Result[Lead, String] {
+    region g {
+        let doc = std.json.parse(g, raw) ?=> |_| "invalid JSON"
+        if !valid_object(doc) {
+            return Error("expected object with unique keys")
+        }
+        let status = required(doc, "status")?
+        if !list.contains(["lead", "verified", "in_flight", "landed", "dropped"], status) {
+            return Error("invalid status \(status)")
+        }
+        Ok(Lead(
+            id: required(doc, "id")?,
+            kind: required(doc, "kind")?,
+            family: required(doc, "family")?,
+            consumer: required(doc, "consumer")?,
+            owner: required(doc, "owner")?,
+            evidence: required(doc, "evidence")?,
+            source: required(doc, "source")?,
+            revision: required(doc, "revision")?,
+            next: required(doc, "next")?,
+            status: status,
+            cost_ns: optional_number(doc, "cost_ns")?,
+            frequency_hz: optional_number(doc, "frequency_hz")?,
+            path: clone(path),
+            line: line,
+        ))
+    }
+}
+
+fn producer_bytes(mut r: Report, mut leads: List[Lead], path: String, raw: Bytes) {
+    let mut at = 0u64
+    let mut line = 0u64
+    let mut errors = 0u64
+    while at < list.len(raw) {
+        let end = option.unwrap_or(list.find_byte(raw, at, list.len(raw), b'\n'), list.len(raw))
+        let part = list.slice(raw, at, end)
+        at = end + 1
+        line += 1
+        let parsed = match string.view_utf8(part) {
+            None => Error("invalid UTF-8"),
+            Some(text) => {
+                if string.is_empty(string.trim(text)) {
+                    continue
+                }
+                parse_lead(path, line, text)
+            },
+        }
+        match take parsed {
+            Ok(take x) => list.push(mut leads, take x),
+            Error(why) => {
+                errors += 1
+                note(mut r.quarantine, path, "line \(line)", "malformed JSONL row, \(why)")
+            },
+        }
+    }
+    r.malformed_rows += errors
+    map.insert(mut r.malformed_by_file, clone(path), errors)
+}
+
+fn claims(leads: List[Lead]) -> Map[String, String] {
+    let mut claimed: Map[String, String] = map.new()
+    for x in leads {
+        if x.status != "lead" && x.status != "verified" {
+            map.insert(mut claimed, clone(x.id), "\(x.status) at \(x.path) line \(x.line)")
+        }
+    }
+    take claimed
+}
+
+fn score(x: Lead, n: u64) -> Option[f64] {
+    let (Some(cost), Some(hz)) = (x.cost_ns, x.frequency_hz) else {
+        return None
+    }
+    if !positive(cost) || !positive(hz) {
+        return None
+    }
+    let (a, pa) = std.float.shortest64(cost)
+    let (b, pb) = std.float.shortest64(hz)
+    let product = match int.checked_mul(a, b) {
+        Some(ab) => int.checked_mul(ab, n),
+        None => None,
+    }
+    let total = match product {
+        Some(v) => result.ok(std.float.parse64("\(v)e\(pa + pb)")),
+        None => Some(cost * hz * float.from_int(n)),
+    }
+    if let Some(v) = total {
+        if positive(v) {
+            return Some(v)
+        }
+    }
+    None
+}
+
+fn suppress_lead(mut r: Report, x: Lead, reason: String) {
+    list.push(
+        mut r.suppressed,
+        Notice(
+            path: clone(x.path),
+            subject: "\(x.id) \(x.status) line \(x.line) at \(x.revision)",
+            reason: clone(reason),
+            id: Some(clone(x.id)),
+            status: Some(clone(x.status)),
+        ),
+    )
+}
+
+fn count_order(a: Group, b: Group) -> Order {
+    order.compare(list.len(b.consumers), list.len(a.consumers))
+}
+
+fn group_order(a: Group, b: Group) -> Order {
+    match (a.score_ns_per_s, b.score_ns_per_s) {
+        (Some(x), Some(y)) if !float.eq(x, y) => return float.total_order(y, x),
+        (Some(_), None) => return Less,
+        (None, Some(_)) => return Greater,
+        (None, None) if list.len(a.consumers) != list.len(b.consumers) => return count_order(a, b),
+        _ => {},
+    }
+    if a.family != b.family {
+        return order.compare(a.family, b.family)
+    }
+    order.compare(a.evidence[0].id, b.evidence[0].id)
+}
+
+fn lead_order(a: Lead, b: Lead) -> Order {
+    if a.status != b.status {
+        return order.compare(b.status, a.status)
+    }
+    if a.path != b.path {
+        return order.compare(a.path, b.path)
+    }
+    order.compare(a.line, b.line)
+}
+
+type GroupKey: key {
+    family: String,
+    kind: String,
+    cost: Option[u64],
+    rate: Option[u64]
+}
+
+fn bits(v: Option[f64]) -> Option[u64] {
+    match v {
+        Some(x) => Some(float.to_bits64(x)),
+        None => None,
+    }
+}
+
+fn group_leads(
+    mut r: Report,
+    mut leads: List[Lead],
+    claimed: Map[String, String],
+    live_ids: Map[String, bool],
+) {
+    let mut seen: Map[(String, String), bool] = map.new()
+    let mut groups: Map[GroupKey, Group] = map.new()
+    list.sort(mut leads, lead_order)
+    for x in leads {
+        if let Some(reason) = map.get(claimed, x.id) {
+            suppress_lead(mut r, x, reason)
+            continue
+        }
+        let pair = (clone(x.id), clone(x.consumer))
+        if map.contains(live_ids, x.id) || map.contains(seen, pair) {
+            suppress_lead(mut r, x, "duplicate candidate id")
+            continue
+        }
+        map.insert(mut seen, take pair, true)
+        let key = GroupKey(
+            family: clone(x.family),
+            kind: clone(x.kind),
+            cost: bits(x.cost_ns),
+            rate: bits(x.frequency_hz),
+        )
+        let mut group = match map.remove(mut groups, key) {
+            Some(take g) => take g,
+            None => Group(
+                family: clone(x.family),
+                kind: clone(x.kind),
+                consumers: [],
+                score_ns_per_s: None,
+                evidence: [],
+            ),
+        }
+        if !list.contains(group.consumers, x.consumer) {
+            list.push(mut group.consumers, clone(x.consumer))
+        }
+        list.push(mut group.evidence, clone(x))
+        group.score_ns_per_s = score(x, list.len(group.consumers))
+        map.insert(mut groups, take key, take group)
+    }
+    for (_, g) in groups {
+        if g.kind == "tail" {
+            list.push(mut r.tail_leads, clone(g))
+        } else {
+            list.push(mut r.leads, clone(g))
+        }
+    }
+    list.sort(mut r.leads, group_order)
+    list.sort(mut r.tail_leads, group_order)
+}

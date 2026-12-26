@@ -1,0 +1,127 @@
+const HEADER: String =
+    "measured_at_utc\tmeasured_epoch\ttier\tsuite\thost\thirsel_sha\tdriver_digest\tworkload\tmetric\thirsel_num\thirsel_display\tpeer_name\tpeer_num\tpeer_display\tratio_display"
+
+type Recent {
+    latest: Sample,
+    previous: Option[Sample]
+}
+
+fn history_num(s: String, name: String) -> Result[f64, String] {
+    match std.float.parse64(s) {
+        Ok(v) if positive(v) => Ok(v),
+        _ => Error("invalid or non-positive \(name)"),
+    }
+}
+
+fn history_row(line: String, row: u64) -> Result[(Series, Sample), String] {
+    let mut fields: List[String] = []
+    let mut at = 0u64
+    while let Some((word, end)) = string.next_split(line, at, "\t") {
+        list.push(mut fields, string.from(word))
+        at = end
+    }
+    if list.len(fields) != 15 {
+        return Error("expected 15 TSV fields")
+    }
+    for i in [3u64, 4u64, 5u64, 6u64, 7u64, 8u64] {
+        if string.is_empty(string.trim(fields[i])) {
+            return Error("missing history identity or revision")
+        }
+    }
+    if unavailable(fields[11], fields[14]) || failed_label(fields[10]) || failed_label(fields[13]) {
+        return Error("incomparable peer or status for \(fields[3]) \(fields[7])")
+    }
+    let series = Series(
+        host: clone(fields[4]),
+        suite: clone(fields[3]),
+        driver_digest: clone(fields[6]),
+        workload: clone(fields[7]),
+        metric: clone(fields[8]),
+        peer_name: clone(fields[11]),
+    )
+    let sample = Sample(
+        path: "history.tsv",
+        row: row,
+        hirsel_sha: clone(fields[5]),
+        measured_epoch: history_num(fields[1], "measured_epoch")?,
+        hirsel_num: history_num(fields[9], "hirsel_num")?,
+        peer_num: history_num(fields[12], "peer_num")?,
+        unit: inferred_unit(fields[8]),
+        higher_is_better: higher(fields[8], fields[14]),
+    )
+    Ok((series, sample))
+}
+
+fn remember(mut recent: Map[Series, Recent], take key: Series, take value: Sample) {
+    let Some(take pair) = map.remove(mut recent, key) else {
+        map.insert(mut recent, take key, Recent(latest: take value, previous: None))
+        return
+    }
+    let Recent(latest: take latest, previous: take prev) = take pair
+    if value.measured_epoch > latest.measured_epoch {
+        map.insert(mut recent, take key, Recent(latest: take value, previous: Some(take latest)))
+    } else {
+        let replace = value.measured_epoch < latest.measured_epoch
+            && match prev {
+                None => true,
+                Some(p) => value.measured_epoch > p.measured_epoch,
+            }
+        let older = if replace {
+            Some(take value)
+        } else {
+            take prev
+        }
+        map.insert(mut recent, take key, Recent(latest: take latest, previous: older))
+    }
+}
+
+fn history(mut r: Report, raw: String) {
+    let mut at = 0u64
+    let mut row = 0u64
+    let mut recent: Map[Series, Recent] = map.new()
+    let mut detail: Map[(String, String, String), bool] = map.new()
+    while let Some((line, end)) = string.next_line(raw, at) {
+        at = end
+        row += 1
+        if row == 1 {
+            if line != HEADER {
+                note(mut r.quarantine, "history.tsv", "header", "invalid history header")
+                return
+            }
+            continue
+        }
+        if line == "" {
+            continue
+        }
+        match history_row(line, row) {
+            Ok((s, sample)) => {
+                if !aggregate(s.workload, s.suite) {
+                    map.insert(
+                        mut detail,
+                        (clone(s.host), clone(s.suite), clone(s.driver_digest)),
+                        true,
+                    )
+                }
+                remember(mut recent, take s, take sample)
+            },
+            Error(why) => note(mut r.quarantine, "history.tsv", "line \(row)", why),
+        }
+    }
+    if row == 0 {
+        note(mut r.quarantine, "history.tsv", "header", "missing history header")
+    }
+    for (s, pair) in recent {
+        let Some(p) = view pair.previous else {
+            continue
+        }
+        let id = identity(s, true)
+        if aggregate(s.workload, s.suite)
+            && map.contains(detail, (clone(s.host), clone(s.suite), clone(s.driver_digest))) {
+            note(mut r.suppressed, "history.tsv", id, "aggregate duplicates workload history")
+        } else if pair.latest.higher_is_better != p.higher_is_better {
+            note(mut r.quarantine, "history.tsv", id, "inconsistent metric direction")
+        } else {
+            compare(mut r, id, s, pair.latest, pair.previous, "")
+        }
+    }
+}

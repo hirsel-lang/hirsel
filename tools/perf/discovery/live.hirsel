@@ -1,0 +1,422 @@
+type Receipt {
+    suite: String,
+    path: String,
+    host: String,
+    digest: String,
+    sha: String,
+    epoch: f64,
+    refusal: String
+}
+
+type Reading {
+    series: Series,
+    sample: Sample,
+    id: String,
+    refusal: String
+}
+
+fn valid_object[in a](x: std.json.Json in a) -> bool {
+    let Obj(ms) = x else {
+        return false
+    }
+    !std.json.has_duplicates(std.json.index(ms))
+}
+
+fn field(x: std.json.Json, name: String) -> String {
+    result.unwrap_or(std.json.text_field(x, name), "")
+}
+
+fn required(x: std.json.Json, name: String) -> Result[String, String] {
+    let value = field(x, name)
+    if string.is_empty(string.trim(value)) {
+        return Error("missing or invalid \(name)")
+    }
+    Ok(value)
+}
+
+fn present(x: std.json.Json, name: String) -> bool {
+    option.is_some(std.json.field(x, name))
+}
+
+fn oracle_failure(x: std.json.Json) -> bool {
+    for name in ["oracle_ok", "reopen_ok", "kill_recovery_ok"] {
+        if present(x, name) && !result.unwrap_or(std.json.bool_field(x, name), false) {
+            return true
+        }
+    }
+    false
+}
+
+fn diagnostic_peer(x: std.json.Json) -> bool {
+    string.contains(lower(field(x, "notes")), "unqualified-diagnostic")
+}
+
+fn failed_label(label: String) -> bool {
+    let text = lower(label)
+    for token in ["fail", "error", "blocked", "skip", "mismatch", "invalid", "n/a"] {
+        if string.starts_with(text, token) {
+            return true
+        }
+    }
+    false
+}
+
+fn row_refusal(row: std.json.Json) -> String {
+    let status = field(row, "status")
+    if present(row, "status") && status != "ok" {
+        return "invalid row status \(status)"
+    }
+    if oracle_failure(row) {
+        return "failed oracle or reopen check"
+    }
+    if present(row, "qualified")
+        && !result.unwrap_or(std.json.bool_field(row, "qualified"), false) {
+        return "unqualified row"
+    }
+    let notes = lower(field(row, "notes"))
+    for token in ["mismatch", "error", "failed", "segfault", "invalid peer", "not comparable"] {
+        if string.contains(notes, token) {
+            return "invalid comparison (\(token) in row notes)"
+        }
+    }
+    let peer = lower(field(row, "peer_name"))
+    let label = lower(field(row, "peer"))
+    if label != "" && !string.contains(peer, label) && !string.contains(label, peer) {
+        return "mismatched peer names \(peer) and \(label)"
+    }
+    for key in ["peer_display", "hirsel_display", "ratio_display"] {
+        let text = field(row, key)
+        if failed_label(text) {
+            return "incomparable \(key) \(text)"
+        }
+    }
+    ""
+}
+
+fn admission(doc: std.json.Json, path: String, clock_s: f64) -> Result[Receipt, String] {
+    let mut why: List[String] = []
+    let status = field(doc, "status")
+    if status != "ok" {
+        list.push(
+            mut why,
+            if status == "" {
+                "missing or invalid status"
+            } else {
+                "status \(status)"
+            },
+        )
+    }
+    if oracle_failure(doc) {
+        list.push(mut why, "failed oracle")
+    }
+    if diagnostic_peer(doc) {
+        list.push(mut why, "unqualified-diagnostic peer")
+    }
+    if !result.unwrap_or(std.json.bool_field(doc, "qualified"), false) {
+        list.push(mut why, "unqualified (qualified must be true)")
+    }
+    match std.json.f64_field(doc, "load1") {
+        Ok(v) if std.float.is_finite(v) && v >= 0.0 => {
+            if v >= 0.25 {
+                list.push(mut why, "noisy (load1 \(number(v)) >= 0.25)")
+            }
+        },
+        _ => list.push(mut why, "missing or invalid load1"),
+    }
+    let age = if present(doc, "max_age_min") {
+        result.ok(std.json.f64_field(doc, "max_age_min"))
+    } else {
+        match field(doc, "tier") {
+            "fast" => Some(30.0),
+            "coarse" => Some(180.0),
+            _ => None,
+        }
+    }
+    let epoch = result.ok(std.json.f64_field(doc, "measured_epoch"))
+    let mut invalid_time = false
+    match (age, epoch) {
+        (Some(limit), Some(t)) if positive(limit) && positive(t) && t <= clock_s => {
+            if (clock_s - t) / 60.0 > limit {
+                list.push(mut why, "stale (older than \(number(limit)) min)")
+            }
+        },
+        _ => {
+            invalid_time = true
+            list.push(mut why, "missing, future or invalid measured_epoch or freshness window")
+        },
+    }
+    let count = match std.json.array_field(doc, "rows") {
+        Ok(rows) => option.unwrap_or(std.json.array_len(rows), 0),
+        Error(_) => 0,
+    }
+    if count == 0 {
+        list.push(mut why, "missing or empty rows")
+    }
+    let mut joined = string.new()
+    string.join(mut joined, why, ", ")
+    if status != "ok" || oracle_failure(doc) || invalid_time || count == 0 {
+        return Error(take joined)
+    }
+    Ok(Receipt(
+        suite: required(doc, "suite")?,
+        path: clone(path),
+        host: required(doc, "host")?,
+        digest: required(doc, "driver_digest")?,
+        sha: required(doc, "hirsel_sha")?,
+        epoch: option.unwrap(epoch),
+        refusal: take joined,
+    ))
+}
+
+fn magnitude(x: std.json.Json, name: String) -> Result[f64, String] {
+    match std.json.f64_field(x, name) {
+        Ok(v) if positive(v) => Ok(v),
+        _ => Error("incomparable missing, invalid or non-positive \(name)"),
+    }
+}
+
+fn display_unit(label: String) -> String {
+    let Some((_, rest)) = string.split_once(string.trim(label), " ") else {
+        return ""
+    }
+    let candidate = match string.split_once(rest, " ") {
+        Some((word, _)) => lower(word),
+        None => lower(rest),
+    }
+    if list.contains(
+        ["s", "ms", "us", "µs", "ns", "mb", "mib", "bytes", "rps", "tps", "ops/s", "cyc/b"],
+        candidate,
+    ) {
+        return candidate
+    }
+    ""
+}
+
+fn units(row: std.json.Json, metric: String) -> Result[String, String] {
+    let mut unit = string.new()
+    for name in ["unit", "units", "hirsel_unit", "peer_unit", "hirsel_units", "peer_units"] {
+        if present(row, name) {
+            let v = required(row, name)?
+            if unit != "" && v != unit {
+                return Error("incomparable units \(unit) and \(v)")
+            }
+            unit = v
+        }
+    }
+    let h = display_unit(field(row, "hirsel_display"))
+    let p = display_unit(field(row, "peer_display"))
+    if h != "" && p != "" && h != p {
+        return Error("incomparable display units \(h) and \(p)")
+    }
+    if unit == "" {
+        unit = inferred_unit(metric)
+    }
+    Ok(take unit)
+}
+
+fn reading(
+    receipt: Receipt,
+    row: std.json.Json,
+    index: u64,
+    embedded: String,
+    refusal: String,
+) -> Result[Reading, String] {
+    let peer = required(row, "peer_name")?
+    let display = field(row, "ratio_display")
+    if unavailable(peer, display) {
+        return Error("incomparable peer \(peer) or status \(display)")
+    }
+    let nested = embedded != ""
+    let metric = if nested {
+        clone(embedded)
+    } else {
+        required(row, "metric")?
+    }
+    let direction = if nested {
+        false
+    } else if present(row, "higher_is_better") {
+        std.json.bool_field(row, "higher_is_better") ?=> |_| "invalid higher_is_better"
+    } else {
+        higher(metric, display)
+    }
+    let h = if nested {
+        "hirsel_\(metric)"
+    } else {
+        "hirsel_num"
+    }
+    let p = if nested {
+        "peer_\(metric)"
+    } else {
+        "peer_num"
+    }
+    let s = Series(
+        host: clone(receipt.host),
+        suite: clone(receipt.suite),
+        driver_digest: clone(receipt.digest),
+        workload: required(row, "workload")?,
+        metric: clone(metric),
+        peer_name: peer,
+    )
+    let id = if !nested && present(row, "id") {
+        required(row, "id")?
+    } else {
+        identity(s, false)
+    }
+    Ok(Reading(
+        series: s,
+        id: id,
+        refusal: clone(refusal),
+        sample: Sample(
+            path: clone(receipt.path),
+            row: index,
+            hirsel_sha: clone(receipt.sha),
+            measured_epoch: receipt.epoch,
+            hirsel_num: magnitude(row, h)?,
+            peer_num: magnitude(row, p)?,
+            unit: if nested {
+                inferred_unit(metric)
+            } else {
+                units(row, metric)?
+            },
+            higher_is_better: direction,
+        ),
+    ))
+}
+
+fn live(mut r: Report, mut readings: List[Reading], path: String, raw: String, clock_s: f64) {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            note(mut r.quarantine, path, "receipt", "invalid JSON")
+            return
+        }
+        if !valid_object(doc) {
+            note(mut r.quarantine, path, "receipt", "expected object with unique keys")
+            return
+        }
+        let receipt = match admission(doc, path, clock_s) {
+            Ok(x) => x,
+            Error(why) => {
+                note(mut r.quarantine, path, field(doc, "suite"), why)
+                return
+            },
+        }
+        if receipt.refusal == "" {
+            r.qualified_suites += 1
+        } else {
+            note(mut r.quarantine, path, receipt.suite, receipt.refusal)
+        }
+        let Ok(rows) = std.json.array_field(doc, "rows") else {
+            return
+        }
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0) {
+            let Some(row) = std.json.array_get(rows, i) else {
+                break
+            }
+            let work = field(row, "workload")
+            let subject = "\(receipt.suite) row \(i + 1) \(work)"
+            if !valid_object(row) {
+                note(mut r.quarantine, path, subject, "invalid row or duplicate keys")
+                continue
+            }
+            let failure = row_refusal(row)
+            if failure != "" {
+                note(mut r.quarantine, path, subject, failure)
+                continue
+            }
+            let marked = diagnostic_peer(row) || diagnostic_peer(doc)
+            let mut refusal = clone(receipt.refusal)
+            if marked && !diagnostic_peer(doc) {
+                if refusal != "" {
+                    string.push(mut refusal, ", ")
+                }
+                string.push(mut refusal, "unqualified-diagnostic peer")
+                note(mut r.quarantine, path, subject, refusal)
+            }
+            let diagnostic = marked
+                || list.contains(["keynote2", "spacetimedb-keynote2"], receipt.suite)
+            for extra in [
+                "",
+                "cycles_per_ack",
+                "p95_ms",
+                "p99_ms",
+                "p999_ms",
+                "p95_us",
+                "p99_us",
+                "p999_us",
+                "p95_ns",
+                "p99_ns",
+                "p999_ns",
+            ] {
+                if extra != "" {
+                    if extra == field(row, "metric") {
+                        continue
+                    }
+                    let h = std.json.opt_f64_field(row, "hirsel_\(extra)")
+                    let p = std.json.opt_f64_field(row, "peer_\(extra)")
+                    if let (Ok(None), Ok(None)) = (h, p) {
+                        continue
+                    }
+                }
+                match reading(receipt, row, i + 1, extra, refusal) {
+                    Ok(x) => {
+                        if x.series.metric == "wall_ms" && !aggregate(work, receipt.suite) {
+                            work_vs_wall(mut r, row, x)
+                        }
+                        if refusal == "" || diagnostic {
+                            list.push(mut readings, take x)
+                        }
+                    },
+                    Error(why) => note(mut r.quarantine, path, subject, why),
+                }
+            }
+        }
+    }
+}
+
+fn newer(a: Reading, b: Reading) -> Order {
+    if (a.refusal == "") != (b.refusal == "") {
+        return if a.refusal == "" {
+            Less
+        } else {
+            Greater
+        }
+    }
+    if !float.eq(a.sample.measured_epoch, b.sample.measured_epoch) {
+        return float.total_order(b.sample.measured_epoch, a.sample.measured_epoch)
+    }
+    if a.sample.path != b.sample.path {
+        return order.compare(a.sample.path, b.sample.path)
+    }
+    order.compare(a.sample.row, b.sample.row)
+}
+
+fn select_live(
+    mut r: Report,
+    take xs: List[Reading],
+    claimed: Map[String, String],
+) -> Map[String, bool] {
+    let mut detail: Map[String, bool] = map.new()
+    for x in xs {
+        if !aggregate(x.series.workload, x.series.suite) {
+            map.insert(mut detail, clone(x.series.suite), true)
+        }
+    }
+    let mut seen: Map[String, bool] = map.new()
+    let mut rows = take xs
+    list.sort(mut rows, newer)
+    for x in rows {
+        let s = view x.series
+        let loc = "\(x.id) row \(x.sample.row)"
+        if aggregate(s.workload, s.suite) && map.contains(detail, s.suite) {
+            note(mut r.suppressed, x.sample.path, loc, "aggregate duplicates workload rows")
+        } else if map.contains(seen, x.id) {
+            note(mut r.suppressed, x.sample.path, loc, "duplicate live id")
+        } else if let Some(reason) = map.get(claimed, x.id) {
+            note(mut r.suppressed, x.sample.path, loc, reason)
+        } else {
+            map.insert(mut seen, clone(x.id), true)
+            compare(mut r, x.id, s, x.sample, None, x.refusal)
+        }
+    }
+    take seen
+}
