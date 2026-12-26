@@ -12,6 +12,7 @@ pub type FrontRequest: codec + send =
     | InvokeSlot(FrontExport, LocalItem)
     | ReadSlot(FrontExport, u32, Bytes)
     | InvokePermission(PermissionContext, PermissionOffer, Bytes)
+    | SubscribePermission(PermissionContext, PermissionOffer, Bytes)
 
 pub type FrontResult: codec + send = Slots(Frame, List[Entry]) | Answer(Frame)
 
@@ -32,7 +33,15 @@ type FrontPlan: send =
     | InvokeLocal(u64, LocalSend, Option[store.GrantOrigin])
     | InvokeRecovered(Send, store.GrantOrigin)
     | Computed(u64, Outcome)
-    | ReadView(PublisherPost, u32, Caller, Bytes, Bytes)
+    | ReadView(PublisherPost, u32, Caller, Bytes, Bytes, Option[Box[PermissionRead]])
+
+type PermissionRead: send {
+    origin: store.GrantOrigin,
+    window: Latest[Option[DrainWindow]],
+    check: PermissionCheck,
+    activation: Option[u64],
+    live: bool,
+}
 
 fn front_registered[G: send, H: shareable + inert + send](
     r: Registry[G, H],
@@ -138,7 +147,14 @@ fn front_prepare[G: send, H: shareable + inert + send](
             )
             Ok(PlacedSlots(take welcome, take placed))
         },
-        InvokePermission(context, offer, arg) => {
+        InvokePermission(context, offer, arg) | SubscribePermission(context, offer, arg) => {
+            let live = match d.request {
+                SubscribePermission(..) => true,
+                _ => false,
+            }
+            if live && offer.kind != Query {
+                return Error(Denied)
+            }
             let check = r.permission ?=> |_| Denied
             let stream: StreamId = std.codec.decode(std.codec.of(), context.request) ?=> |_| Denied
             if stream.t > store.keyed_time(db)
@@ -149,6 +165,20 @@ fn front_prepare[G: send, H: shareable + inert + send](
                 || list.len(arg) > offer.args_max {
                 return Error(Denied)
             }
+            let checked = view context.checked
+            let (version, installed) = latest_release(db) ?=> |_| Denied
+            if context.activation != version
+                || checked.version != 1
+                || checked.member.executable != installed.digest
+                || checked.member.release != installed.release
+                || checked.member.n_place != installed.n_place
+                || context.offer >= list.len(checked.offers)
+                || checked.offers[context.offer] != offer
+                || (permission_projection(checked.member, checked.offers) ?=> |_| Denied).digest
+                    != checked.digest {
+                return Error(Denied)
+            }
+            check_permission_declarations(checked.member.member, checked.offers) ?=> |_| Denied
             permission_entry(r.t.exported, offer, 0) ?=> |_| Denied
             let key = entry_key(view offer.identity, offer.args_fp, offer.result_fp, offer.recovery)
             if !wire_origin_allows(r, key, false)
@@ -165,6 +195,14 @@ fn front_prepare[G: send, H: shareable + inert + send](
                     clone(d.caller),
                     take key,
                     clone(arg),
+                    Some(box
+                        .new(PermissionRead(
+                        origin: permission_origin(context, ctl.clock),
+                        window: latest.handle(ctl.window),
+                        check,
+                        activation: r.activation,
+                        live,
+                    ))),
                 )),
                 Transact if offer.recovery == Some(Recovered) => {
                     let a = admitted(clone(d.caller), None, [clone(key)], now, now, 65536, 65536)
@@ -182,7 +220,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
                         ?=> |_| Denied
                     send.deadline = order.min(send.deadline, op.end)
                     send.activation = r.activation
-                    Ok(InvokeRecovered(take send, permission_origin(context)))
+                    Ok(InvokeRecovered(take send, permission_origin(context, ctl.clock)))
                 },
                 Transact if offer.recovery == Some(Unrecovered) => {
                     front_local(
@@ -194,7 +232,7 @@ fn front_prepare[G: send, H: shareable + inert + send](
                         10000,
                         now,
                         op.end,
-                        Some(permission_origin(context)),
+                        Some(permission_origin(context, ctl.clock)),
                     )
                 },
                 _ => Error(Denied),
@@ -219,13 +257,30 @@ fn front_prepare[G: send, H: shareable + inert + send](
         },
         ReadSlot(selected, sub, arg) => {
             let key = front_registered(r, selected, Query)?
-            Ok(ReadView(share_post(publisher), sub, clone(d.caller), take key, clone(arg)))
+            Ok(ReadView(share_post(publisher), sub, clone(d.caller), take key, clone(arg), None))
         },
     }
 }
 
-fn permission_origin(context: PermissionContext) -> store.GrantOrigin {
+fn current_grant(origin: store.GrantOrigin, clock: Clock) -> store.GrantOrigin {
+    let mut current = clone(origin)
+    current.now_ms = host.wall_ms(clock)
+    take current
+}
+
+fn permission_origin(context: PermissionContext, clock: Clock) -> store.GrantOrigin {
     store.GrantOrigin(
+        issuer: clone(context.issuer),
+        install_id: clone(context.install_id),
+        caller: clone(context.caller),
+        session: clone(context.session),
+        revision: clone(context.revision),
+        birth: context.birth,
+        activation: context.activation,
+        generation: context.generation,
+        projection: clone(context.checked.digest),
+        offer: context.offer,
+        now_ms: host.wall_ms(clock),
         operation: clone(context.operation),
         grant: clone(context.grant),
         request: clone(context.request),
@@ -292,12 +347,16 @@ fn front_submit(
     Ok((version, take_local_row(take row)))
 }
 
-fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
-    let codec: std.codec.Codec[FrontDelivery] = std.codec.of()
-    let delivery = std.codec.decode(codec, job.payload) ?=> |_| Malformed
+fn prepare_delivery(
+    job: FrontJob,
+    delivery: FrontDelivery,
+    guard: Option[View[Box[PermissionRead]]],
+) -> Result[FrontPlan, places.CallError] waits {
     match (job.origin, view delivery.request) {
-        (AppDelivery, InvokePermission(..)) => (),
-        (AppDelivery, _) | (_, InvokePermission(..)) => return Error(Denied),
+        (AppDelivery, InvokePermission(..)) | (AppDelivery, SubscribePermission(..)) => (),
+        (AppDelivery, _)
+            | (_, InvokePermission(..))
+            | (_, SubscribePermission(..)) => return Error(Denied),
         _ => (),
     }
     let (
@@ -311,15 +370,53 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
         job.head,
         FrontPrepare(box
             .new(FrontPreparation(
-            delivery: take delivery,
+            delivery: clone(delivery),
             end: job.end,
             cancelled: latest.handle(job.cancelled),
             answer: take to,
         ))),
     )
         ?=> |_| Busy
-    let made = channel.receive_until(inbox, At(job.clock, job.end)) ?=> |_| Deadline
-    let plan = made?
+    let made = delivery_receive(job, inbox, guard, None)?
+    take made
+}
+
+fn delivery_receive[T: send](
+    job: FrontJob,
+    inbox: Receiver[T],
+    guard: Option[View[Box[PermissionRead]]],
+    visible: Option[View[Latest[RoundAt]]],
+) -> Result[T, places.CallError] waits {
+    loop {
+        if let Some(bound) = guard {
+            if option.is_some(drain_window(latest.read(bound.window))) {
+                return Error(Denied)
+            }
+        }
+        if let Some(round) = visible {
+            if latest.read(round).at == ROUND_HALTED {
+                return Error(Unavailable)
+            }
+        }
+        if ticket_cancelled(job.cancelled) {
+            return Error(Denied)
+        }
+        let now = host.mono_ns(job.clock)
+        if now >= job.end {
+            return Error(Deadline)
+        }
+        let until = order.min(job.end, std.clock.deadline_after_ms(now, 25))
+        match channel.receive_until(inbox, At(job.clock, until)) {
+            Ok(take received) => return Ok(take received),
+            Error(_) if host.mono_ns(job.clock) < until => return Error(Unavailable),
+            _ => (),
+        }
+    }
+}
+
+fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
+    let delivery: FrontDelivery = std.codec.decode(std.codec.of(), job.payload) ?=> |_| Malformed
+    let plan = prepare_delivery(job, delivery, None)?
     let now = host.mono_ns(job.clock)
     if ticket_cancelled(job.cancelled) {
         return Error(Denied)
@@ -352,7 +449,7 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
                 id,
                 take seed,
                 take send,
-                FrontTicket(latest.handle(job.cancelled), take grant),
+                FrontTicket(latest.handle(job.cancelled), job.clock, take grant),
                 now,
             )
             let (version, take row) = front_submit(job, take req)?
@@ -385,7 +482,7 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
                 lease,
                 take seed,
                 take send,
-                FrontTicket(latest.handle(job.cancelled), Some(take grant)),
+                FrontTicket(latest.handle(job.cancelled), job.clock, Some(take grant)),
                 now,
             )
             let (version, take row) = front_submit(job, take req)?
@@ -411,53 +508,166 @@ fn front_answer(job: FrontJob) -> Result[FrontResult, places.CallError] waits {
                 None,
             )))
         },
-        ReadView(take publisher, sub, take caller, take key, take arg) => {
+        ReadView(take publisher, sub, take caller, take key, take arg, take permission) => {
             let input = http_subscription_input(
                 take caller,
                 take key,
                 take arg,
-                1048576u64,
-                65536u64,
-                65536u64,
+                1048576,
+                65536,
+                65536,
                 false,
             )
                 ?=> |_| Denied
-            let (take owned, take ports) = http_owner(publisher, 3u64) ?=> |_| Busy
+            let (take owned, take ports) = http_owner(publisher, 3) ?=> |_| Busy
             let mut owner = take owned
+            let (refund, tokens): (Sender[()], Receiver[()]) = channel.new(2)
+            let credit = match view permission {
+                Some(bound) => {
+                    channel.try_send(refund, ()) ?=> |_| Busy
+                    channel.try_send(refund, ()) ?=> |_| Busy
+                    Some(HttpBatchCredit(
+                        permission: Some(box
+                            .new(QueryPermission(origin: clone(bound.origin), clock: job.clock))),
+                        take_from: take tokens,
+                        refund: channel.sender(refund),
+                    ))
+                },
+                None => None,
+            }
             if ticket_cancelled(job.cancelled) {
                 return Error(Denied)
             }
-            http_join(owner, take ports, take input, None, None) ?=> |_| Busy
-            let frame = http_initial_frame(mut owner, job.clock, job.tasks, job.end)
-                ?=> |_| Deadline
-            let HttpBatch(version, take groups) = take frame else {
-                return Error(Denied)
+            http_join(owner, take ports, take input, take credit, None) ?=> |_| Busy
+            let guard = match view permission {
+                Some(bound) => Some(bound),
+                None => None,
             }
-            let Some(round) = view owner.round else {
-                return Error(Denied)
+            let mut initial = true
+            loop {
+                let visible = match view owner.round {
+                    Some(round) => Some(round),
+                    None => None,
+                }
+                let WireEvent(e: take notice) = delivery_receive(job, owner.from, guard, visible)?
+                let frame = match take notice {
+                    JoinReady => {
+                        http_admitted(mut owner) ?=> |_| Busy
+                        continue
+                    },
+                    FromRunner(take message) => match http_frame(take message) {
+                        Some(take frame) => take frame,
+                        None => continue,
+                    },
+                    _ => return Error(Denied),
+                }
+                let HttpBatch(version, take groups) = take frame else {
+                    return Error(Denied)
+                }
+                let Some(round) = view owner.round else {
+                    return Error(Denied)
+                }
+                if list.len(groups) != 1
+                    || (initial && !groups[0].complete)
+                    || latest.read(round).at < version
+                    || !release_load(round, owner.fence, version) {
+                    return Error(Denied)
+                }
+                let mut rows = take groups
+                rows[0].sub = sub
+                let batch: Frame = Batch(
+                    version,
+                    Holder,
+                    0,
+                    [unpack_group(rows[0])],
+                    list.new(),
+                    list.new(),
+                    list.new(),
+                    None,
+                    None,
+                )
+                let Some(bound) = guard else {
+                    return Ok(Answer(take batch))
+                }
+                if !initial {
+                    let ReadView(
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                        Some(fresh),
+                    ) = prepare_delivery(job, delivery, guard)? else {
+                        return Error(Denied)
+                    }
+                    if fresh.activation != bound.activation {
+                        return Error(Denied)
+                    }
+                }
+                let allowed = match view delivery.request {
+                    InvokePermission(context, offer, args)
+                        | SubscribePermission(
+                            context,
+                            offer,
+                            args,
+                        ) => permission_allowed(bound.check, context, offer, args),
+                    _ => false,
+                }
+                if !allowed
+                    || ticket_cancelled(job.cancelled)
+                    || option.is_some(drain_window(latest.read(bound.window))) {
+                    return Error(Denied)
+                }
+                if !bound.live {
+                    return Ok(Answer(take batch))
+                }
+                permission_frame(job, bound, round, owner.fence, version, take batch)?
+                initial = false
+                channel.try_send(refund, ()) ?=> |_| Busy
+                http_stream_progress(owner)
             }
-            if list.len(groups) != 1u64
-                || !groups[0u64].complete
-                || !release_load(round, owner.fence, version) {
-                return Error(Denied)
-            }
-            let mut rows = take groups
-            rows[0u64].sub = sub
-            let mut answers: List[Group] = list.new()
-            list.push(mut answers, unpack_group(rows[0u64]))
-            Ok(Answer(Batch(
-                version,
-                Holder,
-                0u64,
-                take answers,
-                list.new(),
-                list.new(),
-                list.new(),
-                None,
-                None,
-            )))
         },
     }
+}
+
+fn permission_frame(
+    job: FrontJob,
+    bound: Box[PermissionRead],
+    round: Latest[RoundAt],
+    fence: Latest[Fence],
+    version: u64,
+    take batch: Frame,
+) -> Result[(), places.CallError] waits {
+    let reply: HostReply = PlacePermissionFrame(job.ticket, take batch)
+    let codec: std.codec.Codec[HostReply] = std.codec.of()
+    let size = std.codec.encoded_len(codec, reply) ?=> |_| TooLarge
+    if size > 65536 + 28 {
+        return Error(TooLarge)
+    }
+    let mut frame: Bytes = list.with_capacity(size + 4)
+    std.codec.put_u32(mut frame, int.narrow(size))
+    std.codec.encode(codec, mut frame, reply) ?=> |_| TooLarge
+    let (done, ack): (Sender[bool], Receiver[bool]) = channel.new(1)
+    channel.try_send(
+        job.answer,
+        GuardedFrame(box
+            .new(PermissionWrite(
+            frame: take frame,
+            clock: job.clock,
+            end: job.end,
+            cancelled: latest.handle(job.cancelled),
+            window: latest.handle(bound.window),
+            round: latest.handle(round),
+            fence: latest.handle(fence),
+            version,
+            done: take done,
+        ))),
+    )
+        ?=> |_| Busy
+    if !delivery_receive(job, ack, Some(view bound), Some(view round))? {
+        return Error(Denied)
+    }
+    Ok(())
 }
 
 fn deliver_front_job(take job: FrontJob) waits {

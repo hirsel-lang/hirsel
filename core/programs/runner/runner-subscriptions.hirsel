@@ -141,7 +141,13 @@ fn sub_is_live(state: SubState) -> bool noalloc {
     state != SubEnded
 }
 
+type QueryPermission: send {
+    origin: store.GrantOrigin,
+    clock: Clock,
+}
+
 type Sub {
+    permission: Option[Box[QueryPermission]],
     serial: u64,
     generation: u64,
     input: Box[SubscriptionInput],
@@ -814,6 +820,22 @@ fn run_query[G: send, H: shareable + inert + send](
     old: Option[View[List[Cover]]],
     rows: Log[Row],
 ) -> Queried waits {
+    run_query_with(r, h, access, read_handle, at, input, prior, old, rows, None)
+}
+
+fn run_query_with[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    h: H,
+    reads: PublisherReads,
+    read_handle: store.Reader,
+    at: store.Snapshot,
+    input: SubscriptionInput,
+    prior: store.Snapshot,
+    old: Option[View[List[Cover]]],
+    rows: Log[Row],
+    permission: Option[View[Box[QueryPermission]]],
+) -> Queried waits {
+    let access = QueryAccess(reads: view reads, permission)
     let Some(Query(n, s, registered)) = registered_adapter(r, input.key) else {
         return Stopped(Refused(NoEntry))
     }
@@ -885,6 +907,17 @@ fn at_base_generation[G: send, H: shareable + inert + send](
     generation: u64,
     take supplied: SubscriptionInput,
 ) -> Owe waits {
+    at_base_permission(mut b, who, sub, generation, take supplied, None)
+}
+
+fn at_base_permission[G: send, H: shareable + inert + send](
+    mut b: Board[G, H],
+    who: u64,
+    sub: u32,
+    generation: u64,
+    take supplied: SubscriptionInput,
+    take permission: Option[Box[QueryPermission]],
+) -> Owe waits {
     let mut input = take supplied
     let version = published_version(b.base)
     if let Some(take required) = replace(mut input.required, None) {
@@ -903,7 +936,12 @@ fn at_base_generation[G: send, H: shareable + inert + send](
             return take o
         },
     }
-    let key = match subscription_key(b.r, input) {
+    let separate = if option.is_some(permission) {
+        Some(who)
+    } else {
+        None
+    }
+    let key = match subscription_key(b.r, input, separate) {
         Ok(take lookup) => take lookup,
         Error(take problem) => {
             let _ = remove_sub(mut b.subs, who, sub)
@@ -911,7 +949,16 @@ fn at_base_generation[G: send, H: shareable + inert + send](
             return take o
         },
     }
-    let initial = initial_view(b, key, input, rows)
+    let initial = initial_view(
+        b,
+        key,
+        input,
+        rows,
+        match view permission {
+            Some(v) => Some(v),
+            None => None
+        },
+    )
     let _ = remove_sub(mut b.subs, who, sub)
     match take initial {
         Ok(take image) => {
@@ -930,7 +977,7 @@ fn at_base_generation[G: send, H: shareable + inert + send](
                         sub,
                         generation,
                         take input,
-                        Some((take key, take image)),
+                        Some((take key, take image, take permission)),
                         assigned,
                         list.new(),
                     ) {
@@ -1083,6 +1130,7 @@ fn initial_view[G: send, H: shareable + inert + send](
     key: Arc[ViewKey],
     input: SubscriptionInput,
     rows: Log[Row],
+    permission: Option[View[Box[QueryPermission]]],
 ) -> Result[Arc[Viewed], Queried] waits {
     if let Some(serial) = seat_value(b.subs.views, key) {
         let existing = option.unwrap(seat_value(b.subs.indexed, serial))
@@ -1092,7 +1140,7 @@ fn initial_view[G: send, H: shareable + inert + send](
         view_image_rows(b, input.key, image, rows)?
         return Ok(arc.share(image))
     }
-    match run_query(
+    match run_query_with(
         b.r,
         b.h,
         b.reads,
@@ -1102,6 +1150,7 @@ fn initial_view[G: send, H: shareable + inert + send](
         published_rows(b.base),
         None,
         rows,
+        permission,
     ) {
         Imaged(take image) => Ok(arc.new(take image)),
         take problem => Error(take problem),
@@ -1114,7 +1163,7 @@ fn add_subscription(
     sub: u32,
     generation: u64,
     take input: SubscriptionInput,
-    take sharing: Option[(Arc[ViewKey], Arc[Viewed])],
+    take sharing: Option[(Arc[ViewKey], Arc[Viewed], Option[Box[QueryPermission]])],
     charge: u64,
     take failed_reads: List[store.Read],
 ) -> Result[(), Capacity] {
@@ -1122,14 +1171,18 @@ fn add_subscription(
     let id = SubId(who: who, sub: sub, serial: subs.serial)
     let live = option.is_some(sharing)
     let saved = box.new(take input)
+    let mut permission: Option[Box[QueryPermission]] = None
     let routes = match take sharing {
-        Some((take key, take image)) => match shared_view_serial(subs.views, key) {
-            Some(existing) => existing,
-            None => {
-                let serial = index_view(mut subs, Some(take image), list.new())?
-                publish_view(mut subs, serial, take key)
-                serial
-            },
+        Some((take key, take image, take bound)) => {
+            permission = take bound
+            match shared_view_serial(subs.views, key) {
+                Some(existing) => existing,
+                None => {
+                    let serial = index_view(mut subs, Some(take image), list.new())?
+                    publish_view(mut subs, serial, take key)
+                    serial
+                },
+            }
         },
         None => index_view(mut subs, None, take failed_reads)?,
     }
@@ -1137,6 +1190,7 @@ fn add_subscription(
         mut subs,
         id,
         Sub(
+            permission: take permission,
             serial: id.serial,
             generation: generation,
             input: take saved,
@@ -1284,7 +1338,9 @@ fn regenerate_subscriptions[G: send, H: shareable + inert + send](
             seat_walk(
                 group,
                 scoped fn(sub: u32, entry: Sub) {
-                    if sub_is_live(entry.state) {
+                    if option.is_some(entry.permission) {
+                        gone = true
+                    } else if sub_is_live(entry.state) {
                         let key: View[Bytes] = entry.input.key
                         if !map.contains(decisions, key) {
                             let decision = regenerated_entry(replaced, activated, key)
@@ -1761,9 +1817,9 @@ fn advance_view[G: send, H: shareable + inert + send](
             return EndSub(Refused(Budget(capacity_room(f))))
         },
     }
-    if read {
+    if read || option.is_some(entry.permission) {
         let previous_spans = view image.covers
-        return match run_query(
+        return match run_query_with(
             b.r,
             b.h,
             b.reads,
@@ -1773,6 +1829,10 @@ fn advance_view[G: send, H: shareable + inert + send](
             published_rows(b.base),
             Some(previous_spans),
             rows,
+            match view entry.permission {
+                Some(v) => Some(v),
+                None => None
+            },
         ) {
             Imaged(take v) => {
                 let changed = v.value != image.value

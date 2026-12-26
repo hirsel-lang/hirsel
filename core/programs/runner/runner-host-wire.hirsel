@@ -78,7 +78,7 @@ fn read_host_frame(mut input: ReadHalf, maximum: u64, clock: Clock) -> Option[By
         return None
     }
     let tag: u32 = list.word_le(body, 0u64)
-    let call = (tag >= 24u32 && tag <= 26u32) || tag == 28u32
+    let call = tag >= 24u32 && tag <= 28u32
     let until: Until = if call || tag == 19u32 || tag == 29u32 {
         if (call && size > CALL_FRAME_MAX)
             || (tag == 19u32 && size != 28u64)
@@ -371,7 +371,49 @@ pub type KeepImport: send {
 
 // What the host writer takes. `Last` is the control stream's final reply: the writer sends it
 // and ends, so a task that joins the writer knows that reply reached the socket.
-type HostOut: send = Reply(HostReply) | Last(HostReply)
+type HostOut: send = Reply(HostReply) | Last(HostReply) | GuardedFrame(Box[PermissionWrite])
+
+type PermissionWrite: send {
+    frame: Bytes,
+    clock: Clock,
+    end: u64,
+    cancelled: Latest[bool],
+    window: Latest[Option[DrainWindow]],
+    round: Latest[RoundAt],
+    fence: Latest[Fence],
+    version: u64,
+    done: Sender[bool],
+}
+
+fn write_permission_frame(mut socket: WriteHalf, frame: PermissionWrite) -> bool waits {
+    let mut at = 0u64
+    while at < list.len(frame.frame) {
+        let now = host.mono_ns(frame.clock)
+        if ticket_cancelled(frame.cancelled)
+            || now >= frame.end
+            || option.is_some(drain_window(latest.read(frame.window)))
+            || latest.read(frame.round).at < frame.version
+            || !release_load(frame.round, frame.fence, frame.version) {
+            let _ = channel.send(frame.done, false)
+            return at == 0
+        }
+        let deadline = order.min(frame.end, std.clock.deadline_after_ms(now, 25))
+        match host.send_pair(
+            mut socket,
+            list.slice(frame.frame, at, list.len(frame.frame)),
+            b"",
+            At(frame.clock, deadline),
+        ) {
+            Ok(n) if n != 0 => {
+                at += n
+            },
+            Error(TimedOut) => continue,
+            _ => return false,
+        }
+    }
+    let _ = channel.send(frame.done, true)
+    true
+}
 
 type HostControl {
     answer: Sender[HostOut],
@@ -1408,4 +1450,5 @@ pub type HostReply: codec + send =
     | PlaceStageDeclined(StageDecline)
     | PlaceExecutionAsk(Bytes)
     | PlaceCalled(u64, Bytes)
+    | PlacePermissionFrame(HubTicket, Frame)
     | PlaceEnded(u8, u8)

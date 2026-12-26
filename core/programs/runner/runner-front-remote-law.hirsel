@@ -338,6 +338,20 @@ fn front_grant_write(
     caller: Caller,
     take input: FrontGrantInput,
 ) -> Result[u32, u32] {
+    let grant = option.unwrap(store.bound_grant(tx))
+    assert(
+        grant.issuer == b"receiver"
+            && grant.caller == b"sender"
+            && grant.install_id == b"installed",
+    )
+    assert(grant.birth == 7 && grant.activation == 8 && grant.generation == 1)
+    assert(grant.revision == b"revision" && grant.operation == b"0123456789abcdef")
+    assert(grant.now_ms > 0 && list.len(grant.projection) == 32 && grant.offer == 0)
+    assert(
+        grant.session == b"one" && grant.grant == b"first"
+            || grant.session == b"other" && grant.grant == b"second",
+    )
+    assert(caller == permission_caller_for(grant.issuer, grant.caller))
     let key: u64 = int.widen(input.item)
     let before = store.fetch(tx, h.data, key) ?=> |_| 1u32
     let count = option.unwrap_or(before, 0u32) + 1u32
@@ -378,11 +392,13 @@ fn front_grant_check(context: PermissionContext, offer: PermissionOffer, args: B
         )
 }
 
-fn front_grant_context(id: StreamId, sibling: bool) -> PermissionContext {
+fn front_grant_context(id: StreamId, sibling: bool, offer: PermissionOffer) -> PermissionContext {
     let mut request: Bytes = list.new()
     std.codec.put_u64(mut request, id.t)
     std.codec.put_u64(mut request, id.n)
     PermissionContext(
+        checked: front_law_projection(offer),
+        offer: 0,
         operation: b"0123456789abcdef",
         issuer: b"receiver",
         caller: b"sender",
@@ -456,6 +472,7 @@ fn front_withdrawal_pair(
     c: Clock,
     recovery: Recovery,
 ) -> Result[(), store.Error] waits {
+    front_law_install(mut rig.head.db, 8)?
     let mut offer = front_grant_offer(mut rig, recovery)
     let publishing = ordered_law_publisher(mut rig, tasks)
     let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(16)
@@ -501,12 +518,12 @@ fn front_withdrawal_pair(
         let ticket: HubTicket = ([9u8; 16], number * 2)
         let sibling = number == 2 || number == 4
         let stream = store.StreamId(t: store.keyed_time(rig.head.db), n: number)
-        let context = front_grant_context(stream, sibling)
         offer.key = if sibling && recovery == Recovered {
             "bulk"
         } else {
             "write"
         }
+        let context = front_grant_context(stream, sibling, offer)
         let request = FrontDelivery(
             generation: 1,
             release: clone(release),
@@ -563,7 +580,7 @@ fn front_withdrawal_pair(
 
 fn deadline_law_delivery(rig: W3cRig, offer: PermissionOffer, release: Bytes, item: u64) -> Bytes {
     let stream = store.StreamId(t: store.keyed_time(rig.head.db), n: item)
-    let context = front_grant_context(stream, false)
+    let context = front_grant_context(stream, false, offer)
     let request = FrontDelivery(
         generation: 1,
         release: clone(release),
@@ -624,6 +641,7 @@ fn front_deadlines_follow_the_host_cutoff(
         fail("missing OS clock epoch")
     }
     let mut rig = w3c_rig(tasks, c, rnd, tel)
+    front_law_install(mut rig.head.db, 8)?
     let offer = front_grant_offer(mut rig, Unrecovered)
     result.unwrap(on_front_policy(mut rig.head.r, front_law_policy, 65536u64, DEFAULT_STEPS))
     let decided = store.run(
@@ -846,5 +864,399 @@ fn front_deadlines_on_a_supplied_clock_are_unavailable(
     drop(take output)
     drop(take input)
     drop(take attached)
+    Ok(())
+}
+
+fn permission_law_view(
+    tx: store.Tx,
+    h: W3cHandles,
+    caller: Caller,
+    take key: u64,
+) -> Result[Answer[(u32, store.GrantOrigin)], Capacity] {
+    let origin = option.unwrap(store.bound_grant(tx))
+    assert(caller == permission_caller_for(origin.issuer, origin.caller))
+    let value = option.unwrap_or(result.unwrap(store.fetch(tx, h.data, key)), 0u32)
+    Ok(Answer(value: (value, take origin), covers: covers()))
+}
+
+fn permission_law_allow(context: PermissionContext, offer: PermissionOffer, args: Bytes) -> bool {
+    context.session == b"one" && offer.key == "view" && args == b"\x07\x00\x00\x00\x00\x00\x00\x00"
+}
+
+fn permission_law_deny(_context: PermissionContext, _offer: PermissionOffer, _args: Bytes) -> bool {
+    false
+}
+
+fn permission_law_register(mut r: Registry[(), W3cHandles]) -> Result[(), RegisterError] {
+    on_permission(mut r, permission_law_allow)?
+    query_as(mut r, permission_law_view, slots(), 131072, DEFAULT_STEPS)
+}
+
+fn permission_law_change(mut rig: W3cRig, count: u32) -> Result[(), store.Error] waits {
+    let committed = store.run(
+        mut rig.head.db,
+        None,
+        (store.copy_env(rig.head.h.data), count),
+        fn(mut tx, pair) -> Result[(), store.Error] {
+            store.put(mut tx, pair.0, 7u64, pair.1)
+        },
+    )?
+    let Committed(done) = committed else {
+        fail("missing Query commit")
+    }
+    store.durable(mut rig.head.db, done.ticket)?
+    sse_law_publish(rig.head.out, rig.head.db)
+    Ok(())
+}
+
+fn permission_law_prepare(
+    rig: W3cRig,
+    inbox: Receiver[HeadInput],
+    until: Until,
+    drain: Option[HeadDrain],
+) waits {
+    let FrontPrepare(take pending) = deadline_law_next(inbox, until) else {
+        fail("expected permission preparation")
+    }
+    let plan = front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, false, pending)
+    result.unwrap(channel.send(pending.answer, take plan))
+}
+
+fn permission_law_value(
+    frame: Frame,
+    version: u64,
+    initial: bool,
+    value: u32,
+    context: PermissionContext,
+    after: u64,
+) -> u64 {
+    let Batch(at, Holder, _, groups, _, _, _, _, _) = view frame else {
+        fail("expected Query batch")
+    }
+    assert(at == version && list.len(groups) == 1)
+    let raw = match view groups[0] {
+        Complete(1, data, _, _) if initial => data,
+        Delta(1, Some(data), _, _, _) if !initial => data,
+        _ => fail("expected initial complete or matching delta"),
+    }
+    let codec: std.codec.Codec[(u32, store.GrantOrigin)] = std.codec.of()
+    let (count, grant) = result.unwrap(std.codec.decode(codec, raw))
+    assert(count == value && grant.now_ms >= after)
+    assert(
+        grant.issuer == context.issuer
+            && grant.caller == context.caller
+            && grant.session == context.session,
+    )
+    assert(
+        grant.birth == context.birth
+            && grant.install_id == context.install_id
+            && grant.revision == context.revision,
+    )
+    assert(grant.activation == context.activation && grant.generation == context.generation)
+    assert(
+        grant.operation == context.operation
+            && grant.grant == context.grant
+            && grant.request == context.request
+            && grant.intent == context.intent,
+    )
+    assert(grant.projection == context.checked.digest && grant.offer == context.offer)
+    grant.now_ms
+}
+
+fn permission_law_retired(to: PublisherPost) waits {
+    let (reply, seen): (Sender[(u64, u64, u64)], Receiver[(u64, u64, u64)]) = channel.new(1)
+    result.unwrap(send_input(to, Drained))
+    result.unwrap(send_input(to, MeasurePublisher(take reply)))
+    let (_, joined, subs) = result.unwrap(channel.receive(seen))
+    assert(joined == 0 && subs == 0)
+}
+
+@test
+fn permission_query_lifetime(
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    rnd: Random,
+    tel: Telemetry,
+) -> Result[(), store.Error] waits {
+    let mut rig = w3c_rig(tasks, c, rnd, tel)
+    front_law_install(mut rig.head.db, 8)?
+    result.unwrap(permission_law_register(mut rig.head.r))
+    let mut exports = front_exports(rig.head.r.t.exported)
+    let op = option.unwrap(list.pop(mut exports))
+    let offer = PermissionOffer(
+        key: "view",
+        member: "sample",
+        interface: "items",
+        identity: clone(op.identity),
+        kind: Query,
+        recovery: None,
+        args_fp: op.args_fp,
+        result_fp: op.result_fp,
+        args_max: 8,
+        reply_max: DEFAULT_REPLY_MAX,
+        review: "Watch an item",
+    )
+    let (
+        take post,
+        take publishing,
+    ) = result
+        .unwrap(start_publisher(
+        rig.head.db,
+        true,
+        result.unwrap(placed(permission_law_register, 1048576)),
+        arc.share(rig.head.h),
+        result.unwrap(mailbox(8, RowsOnly)),
+        tasks,
+        8388608,
+        None,
+        None,
+    ))
+    rig.head.out = take post
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(16)
+    let (events, life): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(16)
+    let (take controller, take peer) = cold_control_pair(n)
+    let mut fields = standalone_fields(launch_env())
+    fields.generation = 1
+    fields.images = Executable(option.unwrap(digest_inline(trigger_scan_law_bytes(32, 5u8))))
+    let release = serving_executable(fields)
+    let funds = result.unwrap(call_funding(list.new()))
+    let place_bytes = 65536u64 + 2 * charged_task(2097152u64)
+    let attached = result
+        .unwrap(start_host_control(
+        Some(LifecycleStartup(
+            stream: take controller,
+            scratch: d,
+            read_control: code.describe(read_control),
+        )),
+        tasks,
+        c,
+        place_bytes,
+        place_bytes + funds.reader,
+        to,
+        events,
+        list.new(),
+        false,
+    ))
+    let drain = call_law_drain(c, tasks, to, take fields)
+    let (take from, take out) = net.split(take peer)
+    let mut input = take from
+    let mut output = take out
+    let cutoff = std.clock.deadline_after_ms(host.mono_ns(c), 10000)
+    let until = At(c, cutoff)
+    let end = option.unwrap(lifecycle_origin(c)) + cutoff
+    deploy_law_send(mut output, HostStoreAccepted)
+    let StoreAccepted(take ack, false) = result.unwrap(channel.receive_until(life, until)) else {
+        fail("store acceptance")
+    }
+    result.unwrap(channel.send(ack, ()))
+
+    let mut count = 0u32
+    let mut arg: Bytes = list.new()
+    std.codec.put_u64(mut arg, 7)
+    for i in 1u64 .. 14u64 {
+        let ticket: HubTicket = ([6u8; 16], 2 * i)
+        let mut context = front_grant_context(
+            store.StreamId(t: store.keyed_time(rig.head.db), n: i),
+            false,
+            offer,
+        )
+        let mut selected = clone(offer)
+        let mut caller = permission_caller(context)
+        match i {
+            1 => {
+                context.generation += 1
+            },
+            2 => {
+                caller.subject = b"wrong"
+            },
+            3 => {
+                selected.review = "Substitute"
+            },
+            4 => {
+                context.session = b"other"
+            },
+            5 => {
+                context.activation += 1
+            },
+            6 => {
+                context.checked.digest = trigger_scan_law_bytes(32, 99u8)
+            },
+            7 => {
+                context.offer = 1
+            },
+            _ => (),
+        }
+        let request: FrontRequest = if i == 8 {
+            InvokePermission(clone(context), take selected, clone(arg))
+        } else {
+            SubscribePermission(clone(context), take selected, clone(arg))
+        }
+        let delivery = FrontDelivery(
+            generation: 1,
+            release: clone(release),
+            caller: take caller,
+            request: take request,
+        )
+        let mut payload: Bytes = list.new()
+        result.unwrap(std.codec.encode(std.codec.of(), mut payload, delivery))
+        let deadline = if i == 10 {
+            option.unwrap(lifecycle_origin(c)) + std.clock.deadline_after_ms(host.mono_ns(c), 300)
+        } else {
+            end
+        }
+        let start = host.wall_ms(c)
+        deploy_law_send(mut output, HostAppDelivery(ticket, deadline, take payload))
+        permission_law_prepare(rig, inbox, until, drain)
+        if i < 8 {
+            assert(call_law_answer(mut input, c, ticket) == b"\x04")
+            permission_law_retired(rig.head.out)
+            continue
+        }
+        let base = store.version(store.snapshot(rig.head.db))
+        if i == 8 {
+            let raw = call_law_answer(mut input, c, ticket)
+            let codec: std.codec.Codec[FrontResult] = std.codec.of()
+            let Ok(Answer(frame)) = std.codec.decode_at(codec, raw, 1) else {
+                fail("one-shot Query refused")
+            }
+            let _ = permission_law_value(frame, base, true, count, context, start)
+            permission_law_retired(rig.head.out)
+            continue
+        }
+        let Some(PlacePermissionFrame(t, first)) = deploy_law_receive(mut input, c) else {
+            fail("missing initial frame")
+        }
+        assert(t == ticket)
+        let began = permission_law_value(first, base, true, count, context, start)
+        if i == 9 {
+            let other_ticket: HubTicket = (ticket.0, ticket.1 + 1)
+            let mut other = clone(context)
+            other.grant = b"different grant"
+            let sibling = FrontDelivery(
+                generation: 1,
+                release: clone(release),
+                caller: permission_caller(other),
+                request: SubscribePermission(clone(other), clone(offer), clone(arg)),
+            )
+            let mut encoded: Bytes = list.new()
+            result.unwrap(std.codec.encode(std.codec.of(), mut encoded, sibling))
+            deploy_law_send(mut output, HostAppDelivery(other_ticket, end, take encoded))
+            permission_law_prepare(rig, inbox, until, drain)
+            let Some(
+                PlacePermissionFrame(sibling_id, image),
+            ) = deploy_law_receive(mut input, c) else {
+                fail("missing independent permission image")
+            }
+            assert(sibling_id == other_ticket)
+            let _ = permission_law_value(image, base, true, count, other, start)
+            deploy_law_send(mut output, HostCallCancel(other_ticket))
+            assert(call_law_answer(mut input, c, other_ticket) == b"\x04")
+            for step in 1u64 .. 4u64 {
+                count += 1
+                let before = host.wall_ms(c)
+                permission_law_change(mut rig, count)?
+                permission_law_prepare(rig, inbox, until, drain)
+                let Some(
+                    PlacePermissionFrame(next, frame),
+                ) = deploy_law_receive(mut input, c) else {
+                    fail("missing change")
+                }
+                assert(next == ticket)
+                let now = permission_law_value(frame, base + step, false, count, context, before)
+                assert(now >= began)
+            }
+            deploy_law_send(mut output, HostCallCancel(ticket))
+        } else if i == 11 {
+            rig.head.r.permission = Some(code.describe(permission_law_deny))
+            count += 1
+            permission_law_change(mut rig, count)?
+            permission_law_prepare(rig, inbox, until, drain)
+            rig.head.r.permission = Some(code.describe(permission_law_allow))
+        } else if i == 12 {
+            count += 1
+            permission_law_change(mut rig, count)?
+            let FrontPrepare(take held) = deadline_law_next(inbox, until) else {
+                fail("missing revalidation")
+            }
+            deploy_law_send(mut output, HostCallCancel(ticket))
+            assert(call_law_answer(mut input, c, ticket) == b"\x04")
+            assert(result
+                .is_err(front_prepare(rig.head.db, rig.head.r, rig.head.out, drain, false, held)))
+        } else if i == 13 {
+            deploy_law_send(mut output, HostDrain)
+        }
+        if i != 12 {
+            let terminal = call_law_answer(mut input, c, ticket)
+            assert(
+                terminal
+                    == if i == 10 {
+                        b"\x14"
+                    } else {
+                        b"\x04"
+                    },
+            )
+        }
+        permission_law_retired(rig.head.out)
+        count += 1
+        permission_law_change(mut rig, count)?
+        permission_law_retired(rig.head.out)
+    }
+    let barrier: HubTicket = ([6u8; 16], 28)
+    deploy_law_send(mut output, HostFrontDelivery(0, barrier, end, list.new()))
+    assert(call_law_answer(mut input, c, barrier) == b"\x05")
+    drop(take output)
+    drop(take input)
+    drop(take attached)
+    ordered_law_finish(mut rig, take publishing)
+    w3c_close(take rig)
+    Ok(())
+}
+
+@test
+fn permission_writer_rechecks_queued_frames(n: Net, c: Clock) -> Result[(), ()] waits {
+    let (take local, take peer) = cold_control_pair(n)
+    let (_, take write) = net.split(take local)
+    let (take read, _) = net.split(take peer)
+    let mut output = take write
+    let mut input = take read
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 2000)
+    for reason in 0u64 .. 6u64 {
+        let (done, answered): (Sender[bool], Receiver[bool]) = channel.new(1)
+        let frame = PermissionWrite(
+            frame: b"\x01\x00\x00\x00x",
+            clock: c,
+            end: if reason == 1 {
+                host.mono_ns(c)
+            } else {
+                end
+            },
+            cancelled: latest.new(arc.new(false)),
+            window: latest.new(arc.new(None)),
+            round: latest.new(arc.new(std.http.ReleaseRound(at: 8))),
+            fence: latest.new(arc.new(std.http.ReleaseFence(prior: 0, latest: 8))),
+            version: 8,
+            done: take done,
+        )
+        match reason {
+            0 => latest.publish(frame.cancelled, arc.new(true)),
+            2 => latest.publish(
+                frame.window,
+                arc.new(Some(DrainWindow(admission: 1, deadline: end))),
+            ),
+            3 => {
+                latest.publish(frame.fence, arc.new(std.http.ReleaseFence(prior: 8, latest: 9)))
+                latest.publish(frame.round, arc.new(std.http.ReleaseRound(at: 9)))
+            },
+            4 => latest.publish(frame.round, arc.new(std.http.ReleaseRound(at: ROUND_HALTED))),
+            _ => (),
+        }
+        assert(write_permission_frame(mut output, frame))
+        assert(result.unwrap(channel.receive_until(answered, At(c, end))) == (reason == 5))
+    }
+    drop(take output)
+    assert(read_frame(mut input, 8, At(c, end)) == Some(b"x"))
+    assert(option.is_none(read_frame(mut input, 8, At(c, end))))
     Ok(())
 }
