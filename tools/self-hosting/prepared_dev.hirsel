@@ -221,60 +221,120 @@ fn dev_control_dir_error(cmd: table.Command, json: bool, message: String) -> ren
     render.reason_output(json, cmd.name, render.mode(cmd), r)
 }
 
-// App sessions do not use the legacy fleet control socket.  The address
-// receipt is the live-session proof written while the host owns its catalog.
-fn dev_wait_session(d: Dir, target: String) -> Result[String, String] waits {
-    let apps = app_cli.app_join_rel(target, ".hirsel-dev/apps")
-    let mut entries: List[std.dir.Entry] = list.new()
-    if let Error(_) = std.dir.list(d, mut entries, Some(clone(apps))) {
-        return Error("no live dev session")
+/// The process that `/proc/ID/stat` describes: its ID and when it started, which together name one
+/// process even after its ID is used again.
+fn process(id: String) -> Option[(u64, u64)] waits {
+    let (dir, _, _) = result.ok(prepared_run.readonly_dir("/proc/\(id)"))?
+    let mut text = ""
+    result.ok(std.file.read_string_bounded(dir, mut text, "stat", 4096))?
+    let (pid, _) = string.split_once(text, " ")?
+    // The command name before the last parenthesis may hold spaces and parentheses.
+    let (_, rest) = string.rsplit_once(text, ") ")?
+    let mut at = 0u64
+    for _ in 0u64 .. 19 {
+        let (_, next) = string.next_split(rest, at, " ")?
+        at = next
     }
-    for entry in entries {
-        let Directory = entry.kind else {
-            continue
-        }
-        let members = app_cli.app_join_rel(apps, "\(entry.name)/members")
-        let mut children: List[std.dir.Entry] = list.new()
-        if let Error(_) = std.dir.list(d, mut children, Some(clone(members))) {
-            continue
-        }
-        for child in children {
-            let Directory = child.kind else {
-                continue
-            }
-            let receipt = app_cli.app_join_rel(members, "\(child.name)/addresses.json")
-            let mut raw: String = ""
-            match std.file.read_string_bounded(d, mut raw, receipt, 4096) {
-                Ok(()) => return Ok(app_cli.app_join_rel(apps, entry.name)),
-                Error(_) => (),
-            }
-        }
-    }
-    Error("no live dev session")
+    let (started, _) = string.next_split(rest, at, " ")?
+    Some((result.ok(int.parse::[u64](pid))?, result.ok(int.parse::[u64](started))?))
 }
 
-fn launch_dev_wait(
-    d: Dir,
-    command: table.Command,
-    target: String,
-    json: bool,
-) -> render.Output waits {
-    match dev_wait_session(d, target) {
-        Ok(_) => if json {
-            render.finished("dev wait", render.mode(command), "Unchanged", "none", "null", [], "[]")
-        } else {
-            render.Output(status: 0, out: "", err: "")
-        },
+/// What the App state directory at `path` in `workspace` says, while its session runs.
+fn live_edit(workspace: Dir, path: String) -> Option[watch_cli.DevEdit] waits {
+    let mut text = ""
+    result.ok(std.file.read_string_bounded(workspace, mut text, "\(path)/\(DEV_EDIT)", 16777216))?
+    let edit = watch_cli.read_dev_edit(text)?
+    if process("\(edit.session.0)")? != edit.session {
+        return None
+    }
+    Some(take edit)
+}
+
+fn live_session(workspace: Dir) -> Result[String, String] waits {
+    let apps = ".hirsel-dev/apps"
+    let mut entries: List[std.dir.Entry] = list.new()
+    let mut found: Option[String] = None
+    if let Ok(()) = std.dir.list(workspace, mut entries, Some(clone(apps))) {
+        for entry in entries {
+            let path = "\(apps)/\(entry.name)"
+            if option.is_none(live_edit(workspace, path)) {
+                continue
+            }
+            if option.is_some(found) {
+                return Error("more than one dev session is live in this workspace")
+            }
+            found = Some(take path)
+        }
+    }
+    Ok((take found) ?=> "no live dev session")
+}
+
+fn files_digest(workspace: Dir, files: List[String]) -> String waits {
+    let snap = watch_cli.build_snapshot(workspace, files, watch_dirs(files), map.new())
+    std.hex.encode(bytebuf.view_inline(watch_cli.snapshot_digest(snap), 0, 32))
+}
+
+/// Waits until the session has settled the contents the watched files have now.
+fn settled_edit(target: String) -> Result[watch_cli.DevEdit, String] waits {
+    let at = if target == "" {
+        "."
+    } else {
+        clone(target)
+    }
+    let (workspace, _, _) = prepared_run.readonly_dir(at) ?=> |_| "no live dev session"
+    let path = live_session(workspace)?
+    let mut chosen: Option[(List[String], String)] = None
+    loop {
+        let Some(take now) = live_edit(workspace, path) else {
+            return Error("the dev session ended before the edit settled")
+        }
+        if let Some((files, wanted)) = view chosen {
+            if now.digest == wanted && now.files == files {
+                return Ok(take now)
+            }
+            if files_digest(workspace, files) != wanted {
+                return Error("a newer save superseded the edit")
+            }
+        }
+        let here = files_digest(workspace, now.files)
+        if now.digest == here {
+            return Ok(take now)
+        }
+        if option.is_none(chosen) {
+            chosen = Some((clone(now.files), take here))
+        }
+        prepared_run.pause_ms(100)
+    }
+}
+
+fn launch_dev_wait(command: table.Command, target: String, json: bool) -> render.Output waits {
+    let mode = render.mode(command)
+    let edit = match settled_edit(target) {
+        Ok(take edit) => take edit,
         Error(why) => {
             let mut r = render.reason(Class(Blocked()), "unavailable", why)
             r.field = Some("directory")
-            render.reason_output(json, command.name, render.mode(command), r)
+            return render.reason_output(json, command.name, mode, r)
+        },
+    }
+    match edit.state {
+        DevActive => if json {
+            render.finished("dev wait", mode, "Activated", "none", "null", [], "[]")
+        } else {
+            render.Output(status: 0, out: "", err: "")
+        },
+        DevFailed => {
+            let r = render.reason(Class(Negative()), "failed", edit.message)
+            render.reason_output(json, command.name, mode, r)
+        },
+        DevBuilding | DevRestart => {
+            let r = render.reason(Class(Blocked()), "unavailable", edit.message)
+            render.reason_output(json, command.name, mode, r)
         },
     }
 }
 
 pub fn launch_dev_control(
-    d: Dir,
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
@@ -318,7 +378,7 @@ pub fn launch_dev_control(
         target_dir
     }
     if cmd == "dev wait" {
-        return launch_dev_wait(d, command, target_dir, json)
+        return launch_dev_wait(command, target_dir, json)
     }
     if cmd == "dev trace" || cmd == "dev calls" || cmd == "dev replay" {
         if cmd == "dev trace" && parse.has_option(commands, request, "--follow") {
@@ -372,6 +432,8 @@ const FULL_CHECK: u64 = 25
 const PUBLISH_TRIES: u64 = 20
 
 const DEV_RECORD: String = "dev-release"
+
+const DEV_EDIT: String = "dev-edit"
 
 const RESTART_NEEDED: String = "restart_needed: restart hirsel dev to run the new program"
 
@@ -462,19 +524,48 @@ fn hex_id(key: String) -> String {
     std.hex.encode(bytebuf.view_inline(digest, 0, 16))
 }
 
-/// The process ID in the first field of /proc/self/stat, or 0 where there is none.
-fn own_pid() -> u64 waits {
-    let Ok((dir, _, _)) = prepared_run.readonly_dir("/proc/self") else {
-        return 0
+/// Records what the session did with the contents that `digest` names, for `hirsel dev wait`.
+fn record_edit(
+    d: Dir,
+    session: Session,
+    app: app_cli.DevApp,
+    files: List[String],
+    digest: Option[Inline[u8, 32]],
+    state: watch_cli.DevState,
+    message: String,
+) -> Result[(), Exit] waits {
+    if session.root == "" {
+        return Ok(())
     }
-    let mut text = ""
-    if result.is_err(std.file.read_string_bounded(dir, mut text, "stat", 4096)) {
-        return 0
+    let mut paths: List[String] = []
+    for path in files {
+        list.push(
+            mut paths,
+            match string.strip_prefix(path, "\(app.secrets.workspace)/") {
+                Some(inner) => clone(inner),
+                None => clone(path),
+            },
+        )
     }
-    match string.split_once(text, " ") {
-        Some((first, _)) => result.unwrap_or(int.parse::[u64](first), 0),
-        None => 0,
+    let edit = watch_cli.DevEdit(
+        session: option.unwrap_or(process("self"), (0, 0)),
+        state,
+        digest: match view digest {
+            Some(raw) => std.hex.encode(bytebuf.view_inline(raw, 0, 32)),
+            None => "-",
+        },
+        files: take paths,
+        message: clone(message),
+    )
+    let text = watch_cli.dev_edit_text(edit)
+    let written = match std.dir.narrow(d, session.root) {
+        Ok(root) => result.is_ok(std.file.replace(root, DEV_EDIT, string.as_bytes(text))),
+        Error(_) => false,
     }
+    if !written {
+        dev_problem(session, "cannot write \(session.root)/\(DEV_EDIT)")?
+    }
+    Ok(())
 }
 
 fn address_path(session: Session, key: String) -> String {
@@ -488,7 +579,7 @@ fn write_addresses(
     id: String,
 ) -> Result[(), String] waits {
     let root = std.dir.narrow(d, session.root) ?=> |_| "cannot open \(session.root)"
-    let pid = own_pid()
+    let (pid, _) = option.unwrap_or(process("self"), (0, 0))
     match prepared_run.private_dir(root, "members") {
         Ok(()) | Error(Exists) => {},
         Error(
@@ -515,6 +606,7 @@ fn remove_addresses(d: Dir, session: Session, places: List[app_cli.DevPlace]) wa
     for place in places {
         let _ = std.file.remove(d, "\(address_path(session, place.key))/addresses.json")
     }
+    let _ = std.file.remove(d, "\(session.root)/\(DEV_EDIT)")
 }
 
 fn dev_history(d: Dir, root: String, requested: u64) -> (u64, List[String]) waits {
@@ -1486,12 +1578,15 @@ fn follow_app(
     // Whether the last publish that was asked for took effect.
     let mut placed = true
     let mut built = !builds
+    // Whether a newer program than the running one was built.
+    let mut restart = false
     let mut failed_digest: Option[Inline[u8, 32]] = None
     loop {
         let mut seen: Map[String, Bytes] = map.new()
         for (path, body) in app.inputs {
             map.insert(mut seen, clone(path), clone(body))
         }
+        record_edit(d, session, app, files, None, DevBuilding, "")?
         if publishes && !session.json {
             stderr.write(session.err, "hirsel dev: building\n") ?=> main.stderr_exit
         }
@@ -1578,6 +1673,7 @@ fn follow_app(
                     if let Some(take p) = take unused {
                         let current = prepared_run.member_launch(p) == running
                         prepared_run.unstage(take p)
+                        restart = !current
                         if current {
                             entry_event(
                                 session,
@@ -1630,9 +1726,20 @@ fn follow_app(
         // sees them.
         let settled = !publish_stale && !entry_stale
         failed_digest = if settled && option.is_some(failure) {
-            Some(take snap_digest)
+            Some(clone(snap_digest))
         } else {
             None
+        }
+        if settled {
+            let (state, said): (watch_cli.DevState, String) = match take failure {
+                Some(take why) => (DevFailed, take why),
+                None => if restart {
+                    (DevRestart, RESTART_NEEDED)
+                } else {
+                    (DevActive, "")
+                },
+            }
+            record_edit(d, session, app, files, Some(take snap_digest), state, said)?
         }
         if parsed.no_reload && list.is_empty(program) && !(served && built) {
             stop(mut child)
@@ -1662,16 +1769,28 @@ fn follow_app(
                 if same_digest(failed_digest, Some(clone(edit_digest))) {
                     continue
                 }
+                record_edit(d, session, app, files, None, DevBuilding, "")?
                 let next = match app_cli.dev_projection(d, t, session.launcher, ask, parsed) {
                     Ok(take next) => take next,
                     Error(why) => {
                         dev_problem(session, why)?
+                        record_edit(
+                            d,
+                            session,
+                            app,
+                            files,
+                            Some(clone(edit_digest)),
+                            DevFailed,
+                            why,
+                        )?
                         failed_digest = Some(clone(edit_digest))
                         continue
                     },
                 }
                 if let Some(why) = refusal(parsed, next) {
                     dev_problem(session, why)?
+                    let failed = Some(clone(edit_digest))
+                    record_edit(d, session, app, files, failed, DevFailed, why)?
                     failed_digest = Some(clone(edit_digest))
                     continue
                 }
@@ -1679,6 +1798,8 @@ fn follow_app(
                     let why =
                         "the App's Places, program or sealed values changed; restart hirsel dev"
                     dev_problem(session, why)?
+                    let refused = Some(clone(edit_digest))
+                    record_edit(d, session, app, files, refused, DevRestart, why)?
                     failed_digest = Some(clone(edit_digest))
                     continue
                 }
@@ -1701,6 +1822,8 @@ fn follow_app(
                     if edited {
                         let why = app_cli.held_edit_text(next.review, rows)
                         dev_problem(session, why)?
+                        let asked = Some(watch_cli.snapshot_digest(clone(snap)))
+                        record_edit(d, session, app, files, asked, DevFailed, why)?
                     }
                     held = Some(take next)
                     continue
@@ -1708,6 +1831,8 @@ fn follow_app(
                 Error(why) => {
                     if edited {
                         dev_problem(session, why)?
+                        let asked = Some(watch_cli.snapshot_digest(clone(snap)))
+                        record_edit(d, session, app, files, asked, DevFailed, why)?
                     }
                     held = Some(take next)
                     continue
