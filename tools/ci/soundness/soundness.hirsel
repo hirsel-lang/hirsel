@@ -49,6 +49,8 @@ const LSP: String = "compiler/hirsel-lsp"
 
 const STDTESTS: String = "core/std/tests"
 
+const KIT_REVISION: String = "/home/sam/.cache/hirsel/self-host/revision"
+
 type State {
     last_checked_sha: String,
     failing_tests: List[String],
@@ -122,6 +124,56 @@ fn failures(report: Report) -> List[String] {
     difference(ids, [])
 }
 
+fn package_of(id: String) -> String {
+    for pkg in [LSP, STDTESTS] {
+        if string.starts_with(id, "COMPILE_ERROR:\(pkg):") {
+            return clone(pkg)
+        }
+    }
+    if string.starts_with(id, "local/hirsel_lsp@") {
+        LSP
+    } else if string.starts_with(id, "local/stdtests@") {
+        STDTESTS
+    } else {
+        COMPILER
+    }
+}
+
+fn next_failures(report: Report, previous: List[String], std_ran: bool) -> List[String] {
+    let mut ids = failures(report)
+    if !std_ran {
+        for id in previous {
+            if package_of(id) == STDTESTS {
+                list.push(mut ids, clone(id))
+            }
+        }
+    }
+    difference(ids, [])
+}
+
+fn short(rev: String) -> String {
+    if string.byte_len(rev) > 12 && string.is_boundary(rev, 12) {
+        string.from(string.slice(rev, 0, 12))
+    } else {
+        string.from(rev)
+    }
+}
+
+fn std_skip(kit: String, latest: String, ancestor_code: u64) -> Option[String] {
+    if kit == "" {
+        return Some("installed kit revision is unreadable")
+    }
+    if ancestor_code == 0 {
+        return None
+    }
+    if ancestor_code == 1 {
+        return Some(
+            "installed kit \(short(kit)) is behind latest core/std/ commit \(short(latest))",
+        )
+    }
+    Some("cannot compare installed kit \(short(kit)) with core/std/ commit \(short(latest))")
+}
+
 fn parse(
     pkg: String,
     expected: List[String],
@@ -188,7 +240,10 @@ fn definitions(file: String, source: String) -> Result[List[String], String] {
         "local/hirsel_lsp@0/laws"
     } else if file == "typed_body_opt_laws" {
         "local/hirsel_compiler@0/closed"
-    } else if file == "json_presence_laws" || file == "json_visitor_laws" || file == "json_ergonomics_laws" || file == "http_fetch_zstd_laws" {
+    } else if file == "json_presence_laws"
+        || file == "json_visitor_laws"
+        || file == "json_ergonomics_laws"
+        || file == "http_fetch_zstd_laws" {
         "local/stdtests@1/\(file)"
     } else {
         "local/hirsel_compiler@0/laws"
@@ -466,21 +521,38 @@ fn after_join(
     take done
 }
 
-fn all(h: Host) -> Result[Report, String] waits {
+fn std_ready(h: Host, rev: String) -> Result[bool, String] waits {
+    let latest = git(h, ["rev-list", "-1", clone(rev), "--", "core/std"])?
+    let kit = result.unwrap_or(checked(h, "roster", [string.from(KIT_REVISION)]), "")
+    let code = if kit == "" {
+        1u64
+    } else {
+        run(h, "git", ["merge-base", "--is-ancestor", clone(latest), clone(kit)])?.code
+    }
+    let Some(reason) = std_skip(kit, latest, code) else {
+        return Ok(true)
+    }
+    log(h, "skipping core/std/tests leg: \(reason)")
+    Ok(false)
+}
+
+fn all(h: Host, std_ran: bool) -> Result[Report, String] waits {
     let worker = task.spawn(h.tasks, bytes 268435456, clone(h), string.from(LSP), suite)
     let compiler = suite(h, string.from(COMPILER))
     let joined = task.join(take worker) ?=> |_| "LSP task failed"
     let mut report = after_join(h, COMPILER, take compiler)?
     let lsp = after_join(h, LSP, take joined)?
-    let std = after_join(h, STDTESTS, suite(h, STDTESTS))?
     for e in lsp.errors {
         list.push(mut report.errors, clone(e))
     }
     report.ran += lsp.ran
-    for e in std.errors {
-        list.push(mut report.errors, clone(e))
+    if std_ran {
+        let std = after_join(h, STDTESTS, suite(h, STDTESTS))?
+        for e in std.errors {
+            list.push(mut report.errors, clone(e))
+        }
+        report.ran += std.ran
     }
-    report.ran += std.ran
     Ok(take report)
 }
 
@@ -488,12 +560,11 @@ fn midpoint(lo: u64, hi: u64) -> u64 {
     lo + (hi - lo) / 2
 }
 
-fn probe(h: Host, id: String) -> Result[bool, String] waits {
-    let pkg = if string.starts_with(id, "local/hirsel_lsp@")
-        || string.starts_with(id, "COMPILE_ERROR:compiler/hirsel-lsp:") {
-        LSP
-    } else {
-        COMPILER
+fn probe(h: Host, rev: String, id: String) -> Result[bool, String] waits {
+    move_to(h, rev)?
+    let pkg = package_of(id)
+    if pkg == STDTESTS && !std_ready(h, rev)? {
+        return Error("inconclusive probe, core/std/tests skipped at \(short(rev))")
     }
     let compile = string.starts_with(id, "COMPILE_ERROR:")
     let ids: List[String] = if compile {
@@ -522,11 +593,17 @@ fn locate(
     }
     let mut lo = 0u64
     let mut hi = list.len(commits) - 1
+    // Skipped ticks advance the base without running core/std/tests.
+    if package_of(id) == STDTESTS && budget > 0 {
+        budget -= 1
+        if probe(h, git(h, ["rev-parse", "\(commits[0])^1"])?, id)? {
+            return Ok(None)
+        }
+    }
     while lo < hi && budget > 0 && host.mono_ns(h.clock) < h.probe_until {
         let mid = midpoint(lo, hi)
         budget -= 1
-        move_to(h, commits[mid])?
-        if probe(h, id)? {
+        if probe(h, commits[mid], id)? {
             hi = mid
         } else {
             lo = mid + 1
@@ -663,8 +740,9 @@ fn tick_locked(h: Host, now: i64, force: bool) -> Result[(), String] waits {
     if !force && ancestor && list.is_empty(history(h, base, head, false)?) {
         log(h, "no-op \(head) no relevant changes")
     } else {
-        let report = all(h)?
-        state.failing_tests = failures(report)
+        let std_ran = std_ready(h, head)?
+        let report = all(h, std_ran)?
+        state.failing_tests = next_failures(report, old.failing_tests, std_ran)
         let delta = difference(state.failing_tests, old.failing_tests)
         log(
             h, "\(head) executed \(report.ran), failures \(list.len(state.failing_tests)), new \(list.len(delta))",
