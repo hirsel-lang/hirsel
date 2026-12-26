@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <assert.h>
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/filter.h>
@@ -418,6 +419,29 @@ static void helpers(void) {
     refused("wrong digest", w, NULL, 122, "SHA-256");
 }
 
+static void interpreters(void) {
+    struct {
+        Elf64_Ehdr header;
+        Elf64_Phdr programs[2];
+        char path[16];
+    } image = {0};
+    int fd = open(helper, O_RDONLY);
+    assert(fd >= 0 && read(fd, &image.header, sizeof image.header) == sizeof image.header && !close(fd));
+    image.header.e_phoff = sizeof image.header;
+    image.header.e_phnum = 2;
+    strcpy(image.path, "/bin/true");
+    image.programs[0].p_type = PT_INTERP;
+    image.programs[0].p_offset = (char *)image.path - (char *)&image;
+    for (size_t n = strlen(image.path); n <= sizeof image.path; ++n) {
+        image.programs[0].p_filesz = n;
+        if (n == strlen(image.path) + 1) image.programs[1] = image.programs[0];
+        else image.programs[1].p_type = PT_NULL;
+        store("interp", &image, sizeof image);
+        assert(!chmod("interp", 0755));
+        refused("malformed interpreter", plain(local("interp")), NULL, 122, "interpreter");
+    }
+}
+
 static void paths(void) {
     static const char *reads[] = {"--read=/", "--read=/usr/..", "--read=/proc", "--read=/proc/self/environ", "--read=/missing"};
     for (unsigned i = 0; i < COUNT(reads); ++i) {
@@ -463,6 +487,25 @@ static void reports(Words w) {
     launch(&w, hold_descriptors, "text", 4);
     if (result.code != 7 || strcmp(result.out, "HIRSEL_CONFINED=1\n[a b][] 0 1 2\ntext")) complain("report");
     no_children("report");
+}
+
+static void digests(void) {
+    copy(helper, "pinned", 0755);
+    struct stat st;
+    assert(!stat("pinned", &st));
+    off_t base = (st.st_size + 32639) / 32640 * 32640;
+    const unsigned tails[] = {0, 1, 55, 56, 63, 64, 65};
+    for (unsigned i = 0; i < COUNT(tails); ++i) {
+        assert(!truncate("pinned", base + tails[i]));
+        char digest[74] = "--sha256=";
+        FILE *sum = popen("sha256sum pinned", "r");
+        assert(sum && fread(digest + 9, 1, 64, sum) == 64 && !pclose(sum));
+        Words w = plain(NULL);
+        push(&w, digest); push(&w, "--"); push(&w, local("pinned"));
+        reports(w);
+        assert(!truncate("pinned", base + tails[i] + 1));
+        refused("changed length", w, NULL, 122, "SHA-256");
+    }
 }
 
 static void signals(void) {
@@ -624,8 +667,37 @@ static Words system_words(const char *program) {
 // Root of the new user namespace is nobody that the kernel knows as root.
 static void other_root(void) { if (unshare(CLONE_NEWUSER)) _exit(126); }
 
+// The loader takes the last dynamic table and reads it to its null entry.
+static void dynamics(void) {
+    static uint64_t words[1 << 19];
+    char *data = (char *)words;
+    int fd = open(helper, O_RDONLY);
+    ssize_t n = read(fd, data, sizeof words);
+    assert(n > 0 && n < (ssize_t)sizeof words && !close(fd));
+    Elf64_Ehdr *header = (Elf64_Ehdr *)data;
+    Elf64_Phdr *programs = (Elf64_Phdr *)(data + header->e_phoff), *dynamic = NULL, *spare = NULL;
+    for (unsigned i = 0; i < header->e_phnum; ++i) {
+        if (programs[i].p_type == PT_DYNAMIC) dynamic = programs + i;
+        if (programs[i].p_type == PT_GNU_STACK) spare = programs + i;
+    }
+    assert(dynamic && spare);
+    Elf64_Phdr one = *dynamic, other = *spare;
+    *spare = one;
+    store("dynamic", data, n);
+    assert(!chmod("dynamic", 0755));
+    refused("two dynamic tables", system_words(local("dynamic")), NULL, 122, "libraries it needs");
+    *spare = other;
+    Elf64_Dyn *entries = (Elf64_Dyn *)(data + one.p_offset);
+    dynamic->p_filesz = 0;
+    while (entries[dynamic->p_filesz / sizeof *entries].d_tag != DT_NULL) dynamic->p_filesz += sizeof *entries;
+    store("dynamic", data, n);
+    assert(!chmod("dynamic", 0755));
+    refused("open dynamic table", system_words(local("dynamic")), NULL, 122, "libraries it needs");
+}
+
 static void system_host(void) {
     reports(system_words(helper));
+    dynamics();
     refused("another root", system_words(helper), other_root, 121, "another user");
     lost = SYS_fstatfs;
     match_arg0 = false;
@@ -789,9 +861,11 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[1], "run")) {
             usage();
             helpers();
+            interpreters();
             paths();
             faults();
             reports(plain(helper));
+            digests();
             signals();
             interrupted();
         }
