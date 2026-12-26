@@ -11,18 +11,85 @@ type GroupIndex {
     uses: List[List[(u64, u64)]],
 }
 
-fn member_address(h: Inline[u8, 32], ordinal: u64) -> Inline[u8, 32] {
-    let mut data = pin_bytes(h)
+fn member_address_prefix() -> std.sha256.Sha256 noalloc {
+    let mut state = std.sha256.start()
+    let mut n: Inline[u8, 8] = [0; 8]
+    inline.set_word_le(mut n, 0, 22u64)
+    std.sha256.add(mut state, inline.as_list(n), 0, 8)
+    std.sha256.add(mut state, string.as_bytes("hirsel.code-address.v1"), 0, 22)
+    inline.set_word_le(mut n, 0, 36u64)
+    std.sha256.add(mut state, inline.as_list(n), 0, 8)
+    state
+}
+
+fn member_address_with(
+    prefix: std.sha256.Sha256,
+    h: Inline[u8, 32],
+    ordinal: u64,
+) -> Inline[u8, 32] noalloc {
+    let mut state = prefix
+    std.sha256.add(mut state, inline.as_list(h), 0, 32)
     let id: u32 = int.truncate(ordinal)
-    list.put_word_le(mut data, id)
-    hash_parts("hirsel.code-address.v1", b"", data)
+    let mut tail: Inline[u8, 4] = [0; 4]
+    inline.set_word_le(mut tail, 0, id)
+    std.sha256.add(mut state, inline.as_list(tail), 0, 4)
+    std.sha256.finish(state)
+}
+
+fn member_address(h: Inline[u8, 32], ordinal: u64) -> Inline[u8, 32] {
+    member_address_with(member_address_prefix(), h, ordinal)
+}
+
+fn groups_disjoint_sorted(
+    loose: List[ObjectRef],
+    singles: List[(Inline[u8, 32], GroupMember)],
+) -> bool {
+    let ln = list.len(loose)
+    let sn = list.len(singles)
+    let mut k = 1u64
+    while k < ln {
+        if hash_order(loose[k - 1].hash, loose[k].hash) != Less {
+            return false
+        }
+        k += 1
+    }
+    k = 1
+    while k < sn {
+        let (prev, _) = view singles[k - 1]
+        let (cur, _) = view singles[k]
+        if hash_order(prev, cur) != Less {
+            return false
+        }
+        k += 1
+    }
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < ln && j < sn {
+        let (pin, _) = view singles[j]
+        match hash_order(loose[i].hash, pin) {
+            Less => {
+                i += 1
+            },
+            Greater => {
+                j += 1
+            },
+            Equal => return false,
+        }
+    }
+    true
 }
 
 fn group_index(c: Candidate, mut d: Debit) -> Result[GroupIndex, AdmissionError] {
     let r = view c.recipe
-    let n = list.len(r.groups)+list.len(r.inline_groups)
-    charge(mut d, n*120 + list.len(r.bodies)*104)?
-    let mut g = GroupIndex(by_hash: map.new(), groups: list.with_capacity(n), bodies: map.new(), members: map.new(), uses: list.new())
+    let n = list.len(r.groups) + list.len(r.inline_groups)
+    charge(mut d, n * 120 + list.len(r.bodies) * 104)?
+    let mut g = GroupIndex(
+        by_hash: map.new(),
+        groups: list.with_capacity(n),
+        bodies: map.new(),
+        members: map.new(),
+        uses: list.new(),
+    )
     for i in 0u64 .. list.len(r.bodies) {
         map.insert(mut g.bodies, r.bodies[i].body.hash, i)
         list.push(mut g.uses, list.new())
@@ -36,18 +103,21 @@ fn group_index(c: Candidate, mut d: Debit) -> Result[GroupIndex, AdmissionError]
     d.object = None
     for pair in r.inline_groups {
         let (pin, item) = view pair
-        charge(mut d, 56 + 36*list.len(item.slots))?
+        charge(mut d, 56 + 36 * list.len(item.slots))?
         let mut rows: List[GroupMember] = list.new()
         list.push(mut rows, clone(item))
         list.push(mut g.groups, Group(hash: pin, items: take rows))
     }
+    let prefix = member_address_prefix()
     for i in 0u64 .. n {
         let group = view g.groups[i]
         map.insert(mut g.by_hash, group.hash, i)
-        charge(mut d, list.len(group.items)*112)?
+        charge(mut d, list.len(group.items) * 112)?
         for j in 0u64 .. list.len(group.items) {
-            let address = member_address(group.hash, j)
-            if let Some(_) = map.get(g.members, address) { return Error(Binding("duplicate member address")) }
+            let address = member_address_with(prefix, group.hash, j)
+            if let Some(_) = map.get(g.members, address) {
+                return Error(Binding("duplicate member address"))
+            }
             map.insert(mut g.members, address, (i, j))
             if let Some(at) = map.get(g.bodies, group.items[j].body) {
                 list.push(mut g.uses[at], (i, j))
@@ -62,13 +132,77 @@ fn group_index(c: Candidate, mut d: Debit) -> Result[GroupIndex, AdmissionError]
 // against the verified summaries before a launch plan can use a verdict.
 pub fn serving_body_hint(c: Candidate, mut d: Debit) -> Option[Inline[u8, 32]] {
     for e in c.recipe.exports {
-        if e.name != "main" || !serve(e.role) { continue }
-        for obj in c.recipe.groups {
-            if let Error(_) = member(c, 2, obj) { return None }
+        if e.name != "main" || !serve(e.role) {
+            continue
         }
-        let Ok(take g) = group_index(c, mut d) else { return None }
-        let Some((i, j)) = map.get(g.members, e.target.address) else { return None }
-        return Some(g.groups[i].items[j].body)
+        for obj in c.recipe.groups {
+            if let Error(_) = member(c, 2, obj) {
+                return None
+            }
+        }
+        let r = view c.recipe
+        if !groups_disjoint_sorted(r.groups, r.inline_groups) {
+            let Ok(take g) = group_index(c, mut d) else {
+                return None
+            }
+            let Some((i, j)) = map.get(g.members, e.target.address) else {
+                return None
+            }
+            return Some(g.groups[i].items[j].body)
+        }
+        let n = list.len(r.groups) + list.len(r.inline_groups)
+        let Ok(_) = charge(mut d, n * 120 + list.len(r.bodies) * 104) else {
+            return None
+        }
+        let prefix = member_address_prefix()
+        let mut found: Option[Inline[u8, 32]] = None
+        let mut loose_counts: List[u64] = list.with_capacity(list.len(r.groups))
+        for obj in r.groups {
+            d.object = Some(Key(kind: 2, digest: obj.hash))
+            let Ok(data) = held_object(c, 2, obj) else {
+                return None
+            }
+            let Ok(rows) = decode_group(data, mut d) else {
+                return None
+            }
+            let m = list.len(rows)
+            list.push(mut loose_counts, m)
+            if option.is_none(found) {
+                for j in 0u64 .. m {
+                    if member_address_with(prefix, obj.hash, j) == e.target.address {
+                        found = Some(rows[j].body)
+                        break
+                    }
+                }
+            }
+        }
+        d.object = None
+        for pair in r.inline_groups {
+            let (_, item) = view pair
+            let Ok(_) = charge(mut d, 56 + 36 * list.len(item.slots)) else {
+                return None
+            }
+        }
+        for cnt in loose_counts {
+            let Ok(_) = charge(mut d, cnt * 112) else {
+                return None
+            }
+        }
+        for _ in r.inline_groups {
+            let Ok(_) = charge(mut d, 112) else {
+                return None
+            }
+        }
+        if option.is_some(found) {
+            return found
+        }
+        for pair in r.inline_groups {
+            let (pin, item) = view pair
+            if member_address_with(prefix, pin, 0) == e.target.address {
+                return Some(item.body)
+            }
+        }
+        return None
     }
     None
 }
@@ -116,14 +250,22 @@ fn summarize_pair(
     let mut body = decode_body_with(raw, layout, mut d)?
     let mut summary = summarize(r, raw, annex, body, layout, mut late, mut d)?
     for loc in g.uses[ordinal] {
-        if list.is_empty(body.constants) || option.is_some(late.value) { break }
+        if list.is_empty(body.constants) || option.is_some(late.value) {
+            break
+        }
         let (i, j) = view loc
         let scratch = d.decoded
-        if let Error(take problem) = bind_values(raw, mut body, g.groups[i].items[j], mut values, mut d) {
+        if let Error(
+            take problem,
+        ) = bind_values(raw, mut body, g.groups[i].items[j], mut values, mut d) {
             late.value = Some(take problem)
         } else if let Error(take failure) = check_core(raw, body.module, mut d) {
-            let InvalidCoreIr(why) = view failure else { return Error(take failure) }
-            if option.is_none(late.bound_wf) { late.bound_wf = Some(string.from(why)) }
+            let InvalidCoreIr(why) = view failure else {
+                return Error(take failure)
+            }
+            if option.is_none(late.bound_wf) {
+                late.bound_wf = Some(string.from(why))
+            }
         }
         d.decoded = scratch
     }
@@ -131,20 +273,38 @@ fn summarize_pair(
     summary.bad_foreign = take bad
     // The caller reads the checked body before it is dropped. After a
     // deferred error the candidate is refused, so later bodies are not shown.
-    if option.is_none(late.engine) && option.is_none(late.wf) && option.is_none(late.bound_wf) && option.is_none(late.value) {
+    if option.is_none(late.engine)
+        && option.is_none(late.wf)
+        && option.is_none(late.bound_wf)
+        && option.is_none(late.value) {
         checked(ordinal, raw, body)
     }
     d.decoded = held
     d.object = None
-    charge(mut d, 552+list.len(summary.place.pins)*4+list.len(summary.place.launch)*40+list.len(summary.abi.slots)*105+map.len(summary.bad_foreign)*96)?
-    for op in summary.place.launch { charge(mut d, list.len(op.name))? }
-    if let Some(op) = view summary.place.registration { charge(mut d, list.len(op.name))? }
+    charge(
+        mut d,
+        552
+            + list.len(summary.place.pins) * 4
+            + list.len(summary.place.launch) * 40
+            + list.len(summary.abi.slots) * 105
+            + map.len(summary.bad_foreign) * 96,
+    )?
+    for op in summary.place.launch {
+        charge(mut d, list.len(op.name))?
+    }
+    if let Some(op) = view summary.place.registration {
+        charge(mut d, list.len(op.name))?
+    }
     if let Some(cb) = view summary.callback {
         charge(mut d, list.len(cb.params))?
-        if let Some(name) = view cb.state { charge(mut d, string.byte_len(name))? }
+        if let Some(name) = view cb.state {
+            charge(mut d, string.byte_len(name))?
+        }
     }
     identity_cost(summary.abi.identity.definition, mut d)?
-    for slot in summary.abi.slots { identity_cost(slot.identity.definition, mut d)? }
+    for slot in summary.abi.slots {
+        identity_cost(slot.identity.definition, mut d)?
+    }
     Ok(take summary)
 }
 
@@ -162,30 +322,41 @@ pub type PackHandoff {
     rows: List[AdmittedPack],
 }
 
-fn summaries(c: Candidate, g: GroupIndex, foreign: ForeignIndex, libs: List[PreparedIndex], checked: scoped fn(u64, Bytes, DecodedBody), mut reuse: PackHandoff, mut late: Deferred, mut d: Debit) -> Result[List[BodySummary], AdmissionError] {
+fn summaries(
+    c: Candidate,
+    g: GroupIndex,
+    foreign: ForeignIndex,
+    libs: List[PreparedIndex],
+    checked: scoped fn(u64, Bytes, DecodedBody),
+    mut reuse: PackHandoff,
+    mut late: Deferred,
+    mut d: Debit,
+) -> Result[List[BodySummary], AdmissionError] {
     let mut values = value_index(c, mut d)?
     // Visit loose bodies first, then each pack once, even when body
     // hashes from several packs interleave. Restore recipe order for
     // address lookup only after recording the first engine and WF errors.
     let pairs = view c.recipe.bodies
     let n = list.len(pairs)
-    let count = list.len(c.recipe.packs)+1
-    let scratch = n*16+count*24
+    let count = list.len(c.recipe.packs) + 1
+    let scratch = n * 16 + count * 24
     charge(mut d, scratch)?
     let mut by_pack = adjacency(count)
     let mut positions: List[u64] = list.with_capacity(n)
     let mut rows: List[BodySummary] = list.with_capacity(n)
-    for i in 0u64 .. n { list.push(mut by_pack[pairs[i].pack], i) }
+    for i in 0u64 .. n {
+        list.push(mut by_pack[pairs[i].pack], i)
+    }
     for current in 0u64 .. count {
         let before = d.decoded
         let mut loaded: Option[Pack] = None
         if current != 0 {
-            let obj = view c.recipe.packs[current-1]
+            let obj = view c.recipe.packs[current - 1]
             let encoded = held_object(c, 0, obj)?
             let raw = inflate_pack(encoded, obj.hash, mut d)?
             loaded = Some(decode_pack(take raw, mut d)?)
         }
-        let pack_cost = d.decoded-before
+        let pack_cost = d.decoded - before
         let mut memo = layout_memo()
         for i in by_pack[current] {
             let pair = view pairs[i]
@@ -193,7 +364,9 @@ fn summaries(c: Candidate, g: GroupIndex, foreign: ForeignIndex, libs: List[Prep
             let mut summary = if let Some(p) = view loaded {
                 let pos = pack_entry(p, pair.body.hash)?
                 let annex = packed_annex(p, pos, pair.annex)?
-                if let Some(take hit) = reusable_summary(c.recipe, g, libs, i, mut values, mut required, mut d)? {
+                if let Some(
+                    take hit,
+                ) = reusable_summary(c.recipe, g, libs, i, mut values, mut required, mut d)? {
                     take hit
                 } else {
                     let raw = unpack_body(p, pos, pair.body, mut d)?
@@ -220,7 +393,9 @@ fn summaries(c: Candidate, g: GroupIndex, foreign: ForeignIndex, libs: List[Prep
             } else {
                 let raw = held_object(c, 0, pair.body)?
                 let annex = held_object(c, 1, pair.annex)?
-                if let Some(take hit) = reusable_summary(c.recipe, g, libs, i, mut values, mut required, mut d)? {
+                if let Some(
+                    take hit,
+                ) = reusable_summary(c.recipe, g, libs, i, mut values, mut required, mut d)? {
                     take hit
                 } else {
                     summarize_pair(
@@ -241,8 +416,12 @@ fn summaries(c: Candidate, g: GroupIndex, foreign: ForeignIndex, libs: List[Prep
                     )?
                 }
             }
-            if option.is_some(required) { summary.engine = take required }
-            if !option.is_some(late.engine) { late.engine = replace(mut summary.engine, None) }
+            if option.is_some(required) {
+                summary.engine = take required
+            }
+            if !option.is_some(late.engine) {
+                late.engine = replace(mut summary.engine, None)
+            }
             list.push(mut positions, i)
             list.push(mut rows, take summary)
         }
@@ -253,7 +432,9 @@ fn summaries(c: Candidate, g: GroupIndex, foreign: ForeignIndex, libs: List[Prep
             if list.len(p.bodies) != list.len(expected) {
                 for j in 0u64 .. list.len(p.bodies) {
                     let hash = p.bodies[j].hash
-                    if j >= list.len(expected) || hash != pairs[expected[j]].body.hash { return Error(Extra(digest_key(hash))) }
+                    if j >= list.len(expected) || hash != pairs[expected[j]].body.hash {
+                        return Error(Extra(digest_key(hash)))
+                    }
                 }
             }
         }
@@ -261,11 +442,17 @@ fn summaries(c: Candidate, g: GroupIndex, foreign: ForeignIndex, libs: List[Prep
         // it at first use, in its own decode order and byte scope.
         if current != 0 && pack_cost <= reuse.room {
             if let Some(take pack) = take loaded {
-                list.push(mut reuse.rows, AdmittedPack(
-                    ordinal: current, digest: c.recipe.packs[current-1].hash,
-                    available: d.limits.decoded_bytes-before, nesting: d.limits.nesting,
-                    cost: pack_cost, pack: take pack,
-                ))
+                list.push(
+                    mut reuse.rows,
+                    AdmittedPack(
+                        ordinal: current,
+                        digest: c.recipe.packs[current - 1].hash,
+                        available: d.limits.decoded_bytes - before,
+                        nesting: d.limits.nesting,
+                        cost: pack_cost,
+                        pack: take pack,
+                    ),
+                )
                 reuse.room -= pack_cost
             }
         }
@@ -291,7 +478,9 @@ fn summaries(c: Candidate, g: GroupIndex, foreign: ForeignIndex, libs: List[Prep
 fn body_at(g: GroupIndex, loc: (u64, u64)) -> Result[u64, AdmissionError] {
     let (i, j) = loc
     let h = g.groups[i].items[j].body
-    let Some(at) = map.get(g.bodies, h) else { return Error(Missing(digest_key(h))) }
+    let Some(at) = map.get(g.bodies, h) else {
+        return Error(Missing(digest_key(h)))
+    }
     Ok(at)
 }
 
@@ -302,7 +491,9 @@ fn member_slot(slot: PreparedSlot, target: MemberAbi, mut order: BindingOrder) {
     }
     if !same_id(slot.identity, target.identity) {
         remember_binding(mut order, "slot identity differs from its bound member")
-    } else if sig != target.signature { remember_conflict(mut order, slot.identity) }
+    } else if sig != target.signature {
+        remember_conflict(mut order, slot.identity)
+    }
 }
 
 fn connected(arcs: List[List[u64]]) -> bool {
@@ -324,12 +515,20 @@ fn connected(arcs: List[List[u64]]) -> bool {
     count == n
 }
 
-fn group_edges(recipe: Recipe, g: GroupIndex, summaries: List[BodySummary], i: u64, mut foreign: ForeignIndex, mut order: BindingOrder, mut d: Debit) -> Result[List[u64], AdmissionError] {
+fn group_edges(
+    recipe: Recipe,
+    g: GroupIndex,
+    summaries: List[BodySummary],
+    i: u64,
+    mut foreign: ForeignIndex,
+    mut order: BindingOrder,
+    mut d: Debit,
+) -> Result[List[u64], AdmissionError] {
     let rows = view g.groups[i].items
     let n = list.len(rows)
     let held = d.decoded
     let retained = order.retained
-    charge(mut d, n*57)?
+    charge(mut d, n * 57)?
     let mut forward = adjacency(n)
     let mut reverse = adjacency(n)
     let mut out: List[u64] = list.new()
@@ -346,11 +545,15 @@ fn group_edges(recipe: Recipe, g: GroupIndex, summaries: List[BodySummary], i: u
         }
         record_target(mut order, b.abi.identity, (0u8, i, j), mut d)?
         let count = list.len(b.abi.slots)
-        if list.len(row.slots) != count+b.constants { remember_binding(mut order, "group binding count differs from the body slots") }
-        charge(mut d, list.len(row.slots)*16)?
+        if list.len(row.slots) != count + b.constants {
+            remember_binding(mut order, "group binding count differs from the body slots")
+        }
+        charge(mut d, list.len(row.slots) * 16)?
         for k in 0u64 .. list.len(row.slots) {
             if k >= count {
-                if let Value(_) = row.slots[k] { continue }
+                if let Value(_) = row.slots[k] {
+                    continue
+                }
                 remember_binding(mut order, "a value binds exactly the constant slots")
                 continue
             }
@@ -369,42 +572,75 @@ fn group_edges(recipe: Recipe, g: GroupIndex, summaries: List[BodySummary], i: u
                 External(address) => {
                     if let Some(loc) = map.get(g.members, address) {
                         let (to, _) = loc
-                        if to == i { remember_binding(mut order, "external binding stays within the group") }
-                        else { list.push(mut out, to) }
+                        if to == i {
+                            remember_binding(mut order, "external binding stays within the group")
+                        } else {
+                            list.push(mut out, to)
+                        }
                         member_slot(slot, summaries[body_at(g, loc)?].abi, mut order)
                     } else {
                         let mismatch = option.is_some(map.get(b.bad_foreign, (k, address)))
-                        foreign_slot(recipe, mut foreign, g, summaries, i, slot, mismatch, address, mut out, mut order, mut d)?
+                        foreign_slot(
+                            recipe,
+                            mut foreign,
+                            g,
+                            summaries,
+                            i,
+                            slot,
+                            mismatch,
+                            address,
+                            mut out,
+                            mut order,
+                            mut d,
+                        )?
                     }
                 },
                 Builtin(version) => {
                     record_target(mut order, slot.identity, (2u8, int.widen(version), 0u64), mut d)?
-                    if let CallableSlot(..) = slot.binding { remember_binding(mut order, "callable slot must bind to a member") }
+                    if let CallableSlot(..) = slot.binding {
+                        remember_binding(mut order, "callable slot must bind to a member")
+                    }
                 },
                 Value(_) => remember_binding(mut order, "a value binds exactly the constant slots"),
             }
         }
     }
-    if n > 1 && (!connected(forward) || !connected(reverse)) { remember_binding(mut order, "group is not strongly connected") }
-    d.decoded = held + (order.retained-retained)
-    charge(mut d, list.len(out)*8)?
+    if n > 1 && (!connected(forward) || !connected(reverse)) {
+        remember_binding(mut order, "group is not strongly connected")
+    }
+    d.decoded = held + (order.retained - retained)
+    charge(mut d, list.len(out) * 8)?
     Ok(take out)
 }
 
 // Binding, reachability and launch refusals take precedence over backend
 // support. Only use this after verifying every group and its slot count.
-fn backend_support(target: String, g: GroupIndex, bodies: List[BodySummary]) -> Result[(), AdmissionError] {
-    if target != "x86_64-unknown-linux-gnu" && target != "aarch64-unknown-linux-gnu" && native.archive.apple_platform(target) == 0 {
+fn backend_support(
+    target: String,
+    g: GroupIndex,
+    bodies: List[BodySummary],
+) -> Result[(), AdmissionError] {
+    if target != "x86_64-unknown-linux-gnu"
+        && target != "aarch64-unknown-linux-gnu"
+        && native.archive.apple_platform(target) == 0 {
         return Error(Unsupported("native backend target"))
     }
     for group in g.groups {
         for item in group.items {
-            let Some(k) = map.get(g.bodies, item.body) else { return Error(Missing(digest_key(item.body))) }
+            let Some(k) = map.get(g.bodies, item.body) else {
+                return Error(Missing(digest_key(item.body)))
+            }
             let slots = view bodies[k].abi.slots
             for i in 0u64 .. list.len(slots) {
-                if i >= list.len(item.slots) { break }
+                if i >= list.len(item.slots) {
+                    break
+                }
                 if let Builtin(version) = item.slots[i] {
-                    if !builtin_matches(slots[i], version) { return Error(Unsupported("builtin \(slots[i].identity.definition), version \(version)")) }
+                    if !builtin_matches(slots[i], version) {
+                        return Error(Unsupported(
+                            "builtin \(slots[i].identity.definition), version \(version)",
+                        ))
+                    }
                 }
             }
         }
