@@ -173,6 +173,7 @@ fn a_saved_profile_with_a_misplaced_reference_is_refused(tasks: Tasks) waits {
     let mut broken: Map[String, String] = map.new()
     let t = full_syn(1)
     let whole = result.unwrap(imported(tasks, syn_files(t, shape_of("run")), "run", t.events))
+    let whole_raw = hprof_format.encode(whole)
     for what in [
         "a sample's callsite",
         "a sample's thread",
@@ -189,8 +190,21 @@ fn a_saved_profile_with_a_misplaced_reference_is_refused(tasks: Tasks) waits {
     ] {
         let mut p = clone(whole)
         misdirect(mut p, what)
-        if result.is_ok(opened(hprof_format.encode(p))) {
+        let raw = hprof_format.encode(p)
+        if result.is_ok(opened(raw)) {
             map.insert(mut broken, clone(what), "accepted")
+        }
+        for words in saved_commands(whole) {
+            // These find rows by searching for their numbers, and the stage text has only stages.
+            if words[0] != "query" && words[0] != "snapshot" || list.contains(words, "--text") {
+                continue
+            }
+            match commanded(tasks, whole_raw, raw, words) {
+                Ok(_) => map.insert(mut broken, "\(what) \(words_text(words))", "accepted"),
+                Error(why) => if string.starts_with(why, "CRASH") {
+                    map.insert(mut broken, "\(what) \(words_text(words))", take why)
+                },
+            }
         }
     }
     all_kept(broken)
@@ -591,6 +605,168 @@ fn a_saved_profile_whose_counts_overflow_together_is_refused(tasks: Tasks) waits
         }
     }
     all_kept(broken)
+}
+
+// --- Every command that opens a saved profile ---
+
+type Command: send {
+    dir: Dir,
+    words: List[String],
+}
+
+fn words_text(words: List[String]) -> String {
+    let mut out = clone("")
+    for w in words {
+        string.push(mut out, w)
+        string.push(mut out, " ")
+    }
+    out
+}
+
+// The commands that read a file `base`. A diff also reads the undamaged `whole`.
+fn saved_commands(p: hprof_format.Hprof) -> List[List[String]] {
+    let mut target = clone("")
+    for f in p.functions {
+        if f.module_kind == "hirsel" && target == "" {
+            target = option.unwrap_or(clone(f.def_path), clone(f.name))
+        }
+    }
+    let mut out: List[
+        List[String],
+    ] = [
+        ["query", "stages", "base", "--text"],
+        ["query", "diff", "base", "whole"],
+        ["query", "diff", "whole", "base"],
+        ["snapshot", "base"],
+        ["timeline", "base"],
+        ["view", "base"],
+        ["export", "base", "--format", "pprof"],
+        ["export", "base", "--format", "folded"],
+    ]
+    for sub in [
+        "causes",
+        "summary",
+        "costs",
+        "stages",
+        "top",
+        "tail",
+        "units",
+        "losses",
+        "schema",
+        "remarks",
+    ] {
+        list.push(mut out, ["query", clone(sub), "base"])
+    }
+    for sub in ["callers", "callees", "annotate"] {
+        list.push(mut out, ["query", clone(sub), "base", clone(target)])
+    }
+    if hprof_format.meta_get(p, "memory_enabled") == Some("1") {
+        list.push(mut out, ["query", "peak-mem", "base"])
+        list.push(mut out, ["export", "base", "--format", "folded", "--mem"])
+    }
+    out
+}
+
+fn run_saved(take job: Command) -> Result[(), String] waits {
+    let Command(dir: take d, words: take words) = take job
+    match words[0] {
+        "query" => {
+            let _ = main.run_query(d, words)?
+        },
+        "export" => {
+            let _ = main.export_file(d, words[1], clone(list.slice(words, 2, list.len(words))))?
+        },
+        "snapshot" => {
+            let mut raw: Bytes = []
+            result.unwrap(std.file.read(d, mut raw, words[1]))
+            let _ = prof_rolling.saved_snapshot(main.open_saved(raw, "snapshot", false)?, "base")?
+        },
+        _ => {
+            let _ = main.run_timeline_cmd(d, words, words[0] == "view")?
+        },
+    }
+    Ok(())
+}
+
+fn commanded(
+    tasks: Tasks,
+    whole: Bytes,
+    base: Bytes,
+    words: List[String],
+) -> Result[(), String] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 9437184)
+    let server = task.spawn(tasks, bytes 12582912, Disk(port: take port, clock: c), serve_disk)
+    result.unwrap(std.file.write(d, "whole", whole))
+    result.unwrap(std.file.write(d, "base", base))
+    let job = Command(dir: take d, words: clone(words))
+    let ended = task.join(task.spawn(tasks, bytes 16777216, take job, run_saved))
+    result.unwrap(task.join(take server))
+    match take ended {
+        Ok(take r) => take r,
+        Error(Failed(take causes)) => Error("CRASH \(crash_text(causes))"),
+        Error(Cancelled(take causes)) => Error("CRASH \(crash_text(causes))"),
+    }
+}
+
+// Each command answers for a whole file, and answers or refuses once a stated figure, or any
+// other bytes, are changed.
+fn commands_survive(tasks: Tasks, which: u64) waits {
+    let mut broken: Map[String, String] = map.new()
+    let mut r = Rng(state: 9300 + which)
+    let values: List[u64] = [0, 1, 2, 0x7fffffffffffffff, 0xffffffffffffffff, 0xfffffffffffffff0]
+    let (name, whole) = clone(whole_profiles(tasks)[which])
+    let raw = hprof_format.encode(whole)
+    let places = sections_of(raw)
+    let commands = saved_commands(whole)
+    for words in commands {
+        if let Error(why) = commanded(tasks, raw, raw, words) {
+            map.insert(mut broken, "\(words_text(words)) of a whole file", take why)
+        }
+    }
+    let mut try_all = scoped fn(what: String, bad: Bytes) waits {
+        for words in commands {
+            if let Error(why) = commanded(tasks, raw, bad, words) {
+                if string.starts_with(why, "CRASH") {
+                    map.insert(mut broken, "\(words_text(words)) \(why)", "\(name) \(what)")
+                }
+            }
+        }
+    }
+    for e in whole.meta {
+        if e.is_u64 {
+            let mut p = clone(whole)
+            hprof_format.meta_set(mut p.meta, e.key, "18446744073709551615", true)
+            try_all("\(e.key) of 2^64 - 1", hprof_format.encode(p))
+        }
+    }
+    for i in 0u64 .. list.len(places) {
+        let Section(from, to) = places[i]
+        for _ in 0u64 .. 20 {
+            let width = 1u64 << draw(mut r, 4)
+            let at = from + draw(mut r, to - from - width)
+            let value = values[draw(mut r, list.len(values))]
+            let mut bad = clone(raw)
+            put_at(mut bad, at, width, value)
+            try_all("section \(i) byte \(at) width \(width) value \(value)", resealed(bad))
+        }
+    }
+    all_kept(broken)
+}
+
+@test
+fn no_changed_byte_of_a_run_crashes_a_command(tasks: Tasks) waits {
+    commands_survive(tasks, 0)
+}
+
+@test
+fn no_changed_byte_of_a_rolling_profile_crashes_a_command(tasks: Tasks) waits {
+    commands_survive(tasks, 1)
+}
+
+@test
+fn no_changed_byte_of_a_memory_replay_crashes_a_command(tasks: Tasks) waits {
+    commands_survive(tasks, 2)
 }
 
 // --- Files of another version or kind ---
