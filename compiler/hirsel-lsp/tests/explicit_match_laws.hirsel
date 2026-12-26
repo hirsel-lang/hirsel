@@ -1,0 +1,500 @@
+fn explicit_match_manifest() -> Bytes {
+    b"pkg_v1.Package(name: \"local/explicit\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+}
+
+fn explicit_match_provider(src: Bytes) -> workspace.Provider {
+    let mut prov = workspace.new()
+    workspace.open(
+        mut prov,
+        compiler.Workspace(
+            members: [
+                compiler.WorkspaceMember(
+                    directory: clone(diagnostics.ROOT_MEMBER),
+                    files: [
+                        compiler.WorkspaceFile(
+                            path: "hirsel.hdata",
+                            content: explicit_match_manifest(),
+                        ),
+                        compiler.WorkspaceFile(path: "main.hirsel", content: clone(src)),
+                    ],
+                ),
+            ],
+            pins: list.new(),
+            target: "host",
+            include_tests: true,
+        ),
+        None,
+        None,
+        None,
+    )
+    take prov
+}
+
+fn explicit_match_published(prov: workspace.Provider, doc: text.Document, enc: u8) -> List[String] {
+    let answer = workspace.diagnostics(prov)
+    let mut groups = diagnostics.project_answer(answer, "/ws", [clone(doc)], enc, false)
+    let explicit = workspace.explicit_matches(prov, "/ws", None)
+    diagnostics.append_explicit_matches(mut groups, explicit, [clone(doc)], enc, answer.revision)
+    let mut items: List[String] = list.new()
+    for g in groups {
+        for it in g.items {
+            list.push(mut items, clone(it))
+        }
+    }
+    take items
+}
+
+// Applies the `edit` WorkspaceEdit of the first action matching `want_kind` in a
+// `textDocument/codeAction` JSON array reply against `files`.
+fn apply_code_action_edit(
+    mut files: List[ClientFile],
+    actions_json: String,
+    want_kind: String,
+    enc: u8,
+) -> Result[(), String] {
+    let mut plan: List[PlannedFile] = list.new()
+    let mut matched = false
+    region reg {
+        let Ok(root) = std.json.parse(reg, actions_json) else {
+            return Error("actions reply is not JSON")
+        }
+        let Arr(xs) = root else {
+            return Error("actions reply is not an array")
+        }
+        let mut i = 0u64
+        loop {
+            let Some(item) = indexed.get(xs, i) else {
+                break
+            }
+            i += 1
+            let Obj(ms) = item else {
+                continue
+            }
+            let Some(kv) = std.json.find(ms, "kind") else {
+                continue
+            }
+            if std.json.as_text(kv) != Some(view want_kind) {
+                continue
+            }
+            let Some(ev) = std.json.find(ms, "edit") else {
+                return Error("matched action has no edit")
+            }
+            let Obj(ems) = ev else {
+                return Error("action edit is not an object")
+            }
+            let Some(dc) = std.json.find(ems, "documentChanges") else {
+                return Error("action edit missing documentChanges")
+            }
+            let Arr(changes) = dc else {
+                return Error("documentChanges is not an array")
+            }
+            let mut ci = 0u64
+            loop {
+                let Some(entry) = indexed.get(changes, ci) else {
+                    break
+                }
+                ci += 1
+                let p = plan_entry(files, entry, enc)?
+                list.push(mut plan, take p)
+            }
+            matched = true
+            break
+        }
+    }
+    if !matched {
+        return Error("no action of kind \(want_kind)")
+    }
+    for p in plan {
+        let old = clone(files[p.file].text)
+        let mut out: Bytes = list.new()
+        let mut at = 0u64
+        for e in p.edits {
+            list.append(mut out, list.slice(old, at, e.start))
+            list.append(mut out, e.replacement)
+            at = e.end
+        }
+        list.append(mut out, list.slice(old, at, list.len(old)))
+        files[p.file].text = take out
+        if let Some(v) = files[p.file].version {
+            files[p.file].version = Some(v + 1)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn explicit_enum_code_action_quickfix_expands_missing_variants_and_clears_diagnostic() -> Result[
+    (),
+    String,
+] {
+    // Include a supplementary UTF-16 scalar ("😀", 4 UTF-8 bytes / 2 UTF-16 code units)
+    // before the match so UTF-16 position conversion is verified end-to-end.
+    let src = string.into_bytes(
+        "type Light = Red | Amber | Green(u64)\npub fn score(x: Light) -> u64 { let _ = \"😀\"; match x { Red => 1u64, _ => 2u64 } }\n",
+    )
+    let expected = string.into_bytes(
+        "type Light = Red | Amber | Green(u64)\npub fn score(x: Light) -> u64 { let _ = \"😀\"; match x { Red => 1u64, Amber | Green(..) => 2u64 } }\n",
+    )
+    let mut prov = explicit_match_provider(clone(src))
+    assert(list.is_empty(workspace.diagnostics(prov).members[0].diagnostics.rows))
+    let doc = text.open_document("file:///ws/main.hirsel", "/ws/main.hirsel", 3, clone(src))
+    let published = explicit_match_published(prov, clone(doc), text.ENC_UTF16)
+    assert(list.len(published) == 1)
+    assert(string.contains(published[0], "\"code\":\"LANG-17\""))
+    assert(string.contains(published[0], "Amber, Green(..)"))
+    assert(string.contains(published[0], "\"revision\":"))
+
+    let caps = editor.Caps(
+        defer_code_action_edits: false,
+        register_watchers: false,
+        inlay_hint_refresh: false,
+    )
+    let req = "{\"textDocument\":{\"uri\":\"file:///ws/main.hirsel\"},\"range\":{\"start\":{\"line\":1,\"character\":46},\"end\":{\"line\":1,\"character\":51}},\"context\":{\"diagnostics\":[\(published[0])],\"only\":[\"quickfix\"]}}"
+    let mut actions = ""
+    region reg {
+        let Ok(params) = std.json.parse(reg, req) else {
+            return Error("parse quickfix params")
+        }
+        let Ok(
+            take reply,
+        ) = editor.code_actions(
+            params,
+            prov,
+            "/ws",
+            [clone(doc)],
+            clone(published),
+            text.ENC_UTF16,
+            caps,
+            3,
+        ) else {
+            return Error("code_actions failed")
+        }
+        actions = take reply
+    }
+    assert(string.contains(actions, "\"kind\":\"quickfix\""))
+    assert(string.contains(actions, "\"isPreferred\":true"))
+    assert(string.contains(actions, "\"newText\":\"Amber | Green(..)\""))
+    assert(string.contains(actions, "\"version\":3"))
+
+    let mut client: List[
+        ClientFile,
+    ] = [ClientFile(path: "/ws/main.hirsel", text: clone(src), version: Some(3))]
+    apply_code_action_edit(mut client, actions, "quickfix", text.ENC_UTF16)?
+    assert(client[0].text == expected)
+    assert(client[0].version == Some(4))
+
+    workspace.edit(
+        mut prov,
+        [
+            Put(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(client[0].text)),
+            ),
+        ],
+    )
+    assert(list.is_empty(workspace.diagnostics(prov).members[0].diagnostics.rows))
+    assert(list.is_empty(workspace.explicit_matches(prov, "/ws", None)))
+
+    // Multi-edit quickfix preserving a used bare binding (`other => id(other)`).
+    let bind_src =
+        b"type Mode = A | B | C\nfn id(m: Mode) -> Mode { m }\npub fn keep(x: Mode) -> Mode { match x { A => A, other => id(other) } }\n"
+    let bind_expected =
+        b"type Mode = A | B | C\nfn id(m: Mode) -> Mode { m }\npub fn keep(x: Mode) -> Mode { match x { A => A, B | C => { let other = x; id(other) } } }\n"
+    workspace.edit(
+        mut prov,
+        [
+            Put(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(bind_src)),
+            ),
+        ],
+    )
+    let bind_doc = text.open_document(
+        "file:///ws/main.hirsel",
+        "/ws/main.hirsel",
+        5,
+        clone(bind_src),
+    )
+    let bind_pub = explicit_match_published(prov, clone(bind_doc), text.ENC_UTF16)
+    assert(list.len(bind_pub) == 1)
+    let bind_req = "{\"textDocument\":{\"uri\":\"file:///ws/main.hirsel\"},\"range\":{\"start\":{\"line\":2,\"character\":31},\"end\":{\"line\":2,\"character\":36}},\"context\":{\"diagnostics\":[\(bind_pub[0])],\"only\":[\"quickfix\"]}}"
+    let mut bind_actions = ""
+    region reg_bind {
+        let Ok(params) = std.json.parse(reg_bind, bind_req) else {
+            return Error("parse bind quickfix params")
+        }
+        let Ok(
+            take reply,
+        ) = editor.code_actions(
+            params,
+            prov,
+            "/ws",
+            [bind_doc],
+            bind_pub,
+            text.ENC_UTF16,
+            caps,
+            5,
+        ) else {
+            return Error("bind code_actions failed")
+        }
+        bind_actions = take reply
+    }
+    let mut bind_client: List[
+        ClientFile,
+    ] = [ClientFile(path: "/ws/main.hirsel", text: clone(bind_src), version: Some(5))]
+    apply_code_action_edit(mut bind_client, bind_actions, "quickfix", text.ENC_UTF16)?
+    assert(bind_client[0].text == bind_expected)
+    workspace.edit(
+        mut prov,
+        [
+            Put(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                file: compiler.WorkspaceFile(
+                    path: "main.hirsel",
+                    content: clone(bind_client[0].text),
+                ),
+            ),
+        ],
+    )
+    assert(list.is_empty(workspace.diagnostics(prov).members[0].diagnostics.rows))
+    assert(list.is_empty(workspace.explicit_matches(prov, "/ws", None)))
+    Ok(())
+}
+
+@test
+fn explicit_enum_code_action_fix_all_combines_safe_non_overlapping_edits() -> Result[(), String] {
+    let src =
+        b"type Light = Red | Amber | Green(u64)\npub fn first(x: Light) -> u64 { match x { Red => 1u64, _ => 2u64 } }\npub fn guarded(x: Light, flag: bool) -> u64 { match x { Red if flag => 1u64, _ => 2u64 } }\n"
+    let expected =
+        b"type Light = Red | Amber | Green(u64)\npub fn first(x: Light) -> u64 { match x { Red => 1u64, Amber | Green(..) => 2u64 } }\npub fn guarded(x: Light, flag: bool) -> u64 { match x { Red if flag => 1u64, Red | Amber | Green(..) => 2u64 } }\n"
+    let mut prov = explicit_match_provider(clone(src))
+    let doc = text.open_document("file:///ws/main.hirsel", "/ws/main.hirsel", 1, clone(src))
+    let published = explicit_match_published(prov, clone(doc), text.ENC_UTF16)
+    assert(list.len(published) == 2)
+
+    let caps = editor.Caps(
+        defer_code_action_edits: false,
+        register_watchers: false,
+        inlay_hint_refresh: false,
+    )
+    let req =
+        "{\"textDocument\":{\"uri\":\"file:///ws/main.hirsel\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":3,\"character\":0}},\"context\":{\"diagnostics\":[],\"only\":[\"source.fixAll\"]}}"
+    let mut actions = ""
+    region reg {
+        let Ok(params) = std.json.parse(reg, req) else {
+            return Error("parse fixAll params")
+        }
+        let Ok(
+            take reply,
+        ) = editor.code_actions(
+            params,
+            prov,
+            "/ws",
+            [doc],
+            published,
+            text.ENC_UTF16,
+            caps,
+            1,
+        ) else {
+            return Error("fixAll code_actions failed")
+        }
+        actions = take reply
+    }
+    assert(string.contains(actions, "\"kind\":\"source.fixAll\""))
+    assert(string.contains(actions, "Apply 2 safe fixes"))
+
+    let mut client: List[
+        ClientFile,
+    ] = [ClientFile(path: "/ws/main.hirsel", text: clone(src), version: Some(1))]
+    apply_code_action_edit(mut client, actions, "source.fixAll", text.ENC_UTF16)?
+    assert(client[0].text == expected)
+    workspace.edit(
+        mut prov,
+        [
+            Put(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(client[0].text)),
+            ),
+        ],
+    )
+    assert(list.is_empty(workspace.diagnostics(prov).members[0].diagnostics.rows))
+    assert(list.is_empty(workspace.explicit_matches(prov, "/ws", None)))
+    Ok(())
+}
+
+@test
+fn explicit_enum_code_action_rejects_stale_revision_and_skips_non_enum_matches() -> Result[
+    (),
+    String,
+] {
+    let v1 =
+        b"type Light = Red | Amber | Green(u64)\npub fn score(x: Light) -> u64 { match x { Red => 1u64, _ => 2u64 } }\n"
+    let v2 =
+        b"type Light = Red | Amber | Green(u64)\npub fn score(x: Light) -> u64 { match x { Red => 1u64, _ => 2u64 } }\n\n"
+    let mut prov = explicit_match_provider(clone(v1))
+    let doc_v1 = text.open_document("file:///ws/main.hirsel", "/ws/main.hirsel", 1, clone(v1))
+    let pub_v1 = explicit_match_published(prov, clone(doc_v1), text.ENC_UTF16)
+    assert(list.len(pub_v1) == 1)
+
+    workspace.edit(
+        mut prov,
+        [
+            Put(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(v2)),
+            ),
+        ],
+    )
+    let doc_v2 = text.open_document("file:///ws/main.hirsel", "/ws/main.hirsel", 2, clone(v2))
+    let pub_v2 = explicit_match_published(prov, clone(doc_v2), text.ENC_UTF16)
+    assert(list.len(pub_v2) == 1)
+
+    let caps = editor.Caps(
+        defer_code_action_edits: false,
+        register_watchers: false,
+        inlay_hint_refresh: false,
+    )
+    // 1. Stale diagnostic revision in context.diagnostics returns [].
+    let stale_diag_req = "{\"textDocument\":{\"uri\":\"file:///ws/main.hirsel\"},\"range\":{\"start\":{\"line\":1,\"character\":32},\"end\":{\"line\":1,\"character\":37}},\"context\":{\"diagnostics\":[\(pub_v1[0])],\"only\":[\"quickfix\"]}}"
+    // 2. Stale open document text ahead of checked revision returns [].
+    let fresh_req = "{\"textDocument\":{\"uri\":\"file:///ws/main.hirsel\"},\"range\":{\"start\":{\"line\":1,\"character\":32},\"end\":{\"line\":1,\"character\":37}},\"context\":{\"diagnostics\":[\(pub_v2[0])],\"only\":[\"quickfix\"]}}"
+    region reg_stale {
+        let Ok(p_stale) = std.json.parse(reg_stale, stale_diag_req) else {
+            return Error("parse stale diag req")
+        }
+        let Ok(
+            r_stale,
+        ) = editor.code_actions(
+            p_stale,
+            prov,
+            "/ws",
+            [clone(doc_v2)],
+            clone(pub_v2),
+            text.ENC_UTF16,
+            caps,
+            2,
+        ) else {
+            return Error("stale diag code_actions failed")
+        }
+        assert(r_stale == "[]")
+
+        let Ok(p_fresh) = std.json.parse(reg_stale, fresh_req) else {
+            return Error("parse fresh req")
+        }
+        let Ok(
+            r_text_stale,
+        ) = editor.code_actions(
+            p_fresh,
+            prov,
+            "/ws",
+            [doc_v1],
+            pub_v2,
+            text.ENC_UTF16,
+            caps,
+            2,
+        ) else {
+            return Error("stale text code_actions failed")
+        }
+        assert(r_text_stale == "[]")
+    }
+
+    // 3. Stale deferred codeAction/resolve generation is rejected with -32801.
+    region reg_res {
+        let Ok(
+            action,
+        ) = std.json.parse(
+            reg_res,
+            "{\"title\":\"fix\",\"data\":{\"fix\":{\"generation\":1,\"uri\":\"file:///ws/main.hirsel\",\"index\":0}}}",
+        ) else {
+            return Error("parse resolve action")
+        }
+        let Error(
+            (code, _),
+        ) = editor.resolve_code_action(action, prov, "/ws", [doc_v2], text.ENC_UTF16, 2) else {
+            return Error("expected stale resolve refusal")
+        }
+        assert(code == -32801)
+    }
+
+    // 4. Non-enum wildcard matches (u64, String, bool) and unrewritable call-subject
+    // bindings produce zero bogus edits.
+    let non_enum =
+        b"type Mode = A | B | C\nfn id(m: Mode) -> Mode { m }\npub fn scalars(n: u64, s: String, b: bool) -> u64 {\n    let a = match n { 0u64 => 1u64, _ => 2u64 }\n    let c = match s { \"x\" => 1u64, _ => 2u64 }\n    let d = match b { true => 1u64, _ => 2u64 }\n    a + c + d\n}\npub fn unrewritable(x: Mode) -> Mode { match id(x) { A => A, other => id(other) } }\n"
+    workspace.edit(
+        mut prov,
+        [
+            Put(
+                directory: clone(diagnostics.ROOT_MEMBER),
+                file: compiler.WorkspaceFile(path: "main.hirsel", content: clone(non_enum)),
+            ),
+        ],
+    )
+    let em = workspace.explicit_matches(prov, "/ws", None)
+    assert(list.len(em) == 1 && list.is_empty(em[0].edits))
+    assert(list.is_empty(workspace.fixes_in(prov, "/ws", "/ws/main.hirsel")))
+    let ne_doc = text.open_document("file:///ws/main.hirsel", "/ws/main.hirsel", 3, clone(non_enum))
+    let ne_pub = explicit_match_published(prov, clone(ne_doc), text.ENC_UTF16)
+    assert(list.len(ne_pub) == 1)
+    let ne_req =
+        "{\"textDocument\":{\"uri\":\"file:///ws/main.hirsel\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":9,\"character\":0}},\"context\":{\"diagnostics\":[],\"only\":[\"quickfix\",\"source.fixAll\"]}}"
+    region reg_ne {
+        let Ok(p_ne) = std.json.parse(reg_ne, ne_req) else {
+            return Error("parse non-enum req")
+        }
+        let Ok(
+            r_ne,
+        ) = editor.code_actions(p_ne, prov, "/ws", [ne_doc], ne_pub, text.ENC_UTF16, caps, 3) else {
+            return Error("non-enum code_actions failed")
+        }
+        assert(r_ne == "[]")
+    }
+    Ok(())
+}
+
+@test
+fn explicit_enum_code_action_end_to_end_server_roundtrip() -> Result[(), String] waits {
+    let mut sess = trace_new_session()
+    let uri = "file:///ws/a.hirsel"
+    let src =
+        "type Light = Red | Amber | Green(u64)\npub fn score(x: Light) -> u64 { match x { Red => 1u64, _ => 2u64 } }\n"
+    server.feed_message(mut sess, trace_init_msg(1, "utf-16"))
+    let _ = server.drain_in_process(mut sess)?
+    let _ = server.take_outbox(mut sess)
+    server.feed_message(mut sess, protocol.json_notify("initialized", "{}"))
+    let _ = server.drain_in_process(mut sess)?
+    let _ = server.take_outbox(mut sess)
+
+    server.feed_message(mut sess, trace_did_open_msg(uri, 1, src))
+    let _ = server.drain_in_process(mut sess)?
+    let open_out = server.take_outbox(mut sess)
+    let mut saw_explicit_diag = false
+    for frame in open_out {
+        if string.contains(frame, "textDocument/publishDiagnostics")
+            && string.contains(frame, "\"code\":\"LANG-17\"")
+            && string.contains(frame, "Amber, Green(..)") {
+            saw_explicit_diag = true
+        }
+    }
+    assert(saw_explicit_diag)
+
+    let ca_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"\(uri)\"},\"range\":{\"start\":{\"line\":1,\"character\":32},\"end\":{\"line\":1,\"character\":37}},\"context\":{\"diagnostics\":[],\"only\":[\"quickfix\",\"source.fixAll\"]}}}"
+    server.feed_message(mut sess, ca_req)
+    let _ = server.drain_in_process(mut sess)?
+    let ca_out = server.take_outbox(mut sess)
+    let mut saw_quickfix = false
+    let mut saw_fix_all = false
+    for frame in ca_out {
+        if string.contains(frame, "\"id\":2") {
+            if string.contains(frame, "\"kind\":\"quickfix\"")
+                && string.contains(frame, "\"newText\":\"Amber | Green(..)\"") {
+                saw_quickfix = true
+            }
+            if string.contains(frame, "\"kind\":\"source.fixAll\"")
+                && string.contains(frame, "Apply 1 safe fix") {
+                saw_fix_all = true
+            }
+        }
+    }
+    assert(saw_quickfix && saw_fix_all)
+    Ok(())
+}
