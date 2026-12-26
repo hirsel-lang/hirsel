@@ -102,6 +102,135 @@ fn x86_three_invariant_homes_leave_the_loop_but_a_written_word_stays() {
     }
 }
 
+@test
+fn boxed_field_cursors_follow_the_owner_and_unwind_once() {
+    let src =
+        #|type Cell { weight: u64, pad: Inline[u64, 5], child: Option[Box[Cell]] }
+        #|fn descend(c: Cell) -> Option[View[Cell]] in c {
+        #|    match c.child { None => None, Some(k) => Some(view k) }
+        #|}
+        #|fn walk(root: Cell) -> u64 {
+        #|    let mut at = Some(view root)
+        #|    let mut total = 0u64
+        #|    while let Some(c) = at {
+        #|        total = int.wrapping_add(total, c.weight)
+        #|        at = descend(c)
+        #|    }
+        #|    total
+        #|}
+        #|fn sum(c: Cell) -> u64 {
+        #|    match descend(c) { Some(k) => c.weight + sum(k), None => c.weight }
+        #|}
+        #|fn main() -> u64 {
+        #|    let end = Cell(weight: 7, pad: [1; 5], child: None)
+        #|    if walk(end) != 7 { return 1 }
+        #|    let mid = Cell(weight: 5, pad: [2; 5], child: Some(box.new(take end)))
+        #|    let root = Cell(weight: 9, pad: [3; 5], child: Some(box.new(take mid)))
+        #|    walk(root) + sum(root)
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    let optimized = rv_simplified(clone(bodies))
+    let walk = view optimized[wf_fn_index(m, "walk")]
+    assert(has_cycle(walk) && direct_call_count(walk) == 0)
+    let mut choices = 0u64
+    for block in walk.blocks {
+        if let ir.Switch(..) | ir.Branch(..) = block.term {
+            choices += 1
+        }
+    }
+    assert(choices == 1)
+    wf_verify_direct(walk)
+    assert(rn_start(c, bodies).result == Some([42]))
+    let ran = rn_start(c, optimized)
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+    let failed = rn_run(swap(
+        src,
+        "at = descend(c)",
+        "if c.weight == 5 { fail(\"mid\") }; at = descend(c)",
+    ))
+    if failed.result != None || failed.leaked != 0 || failed.label != "Fail(\"mid\")" {
+        fail("cursor failure label '\(failed.label)', leaked \(failed.leaked)")
+    }
+    let stopped = swap(src, "match c.child", "if c.weight == 5 { return None }; match c.child")
+    assert(rn_gave(stopped, 28, ""))
+    let reset = swap(
+        src,
+        "at = descend(c)",
+        "if c.weight == 5 { at = None } else { at = descend(c) }",
+    )
+    assert(rn_gave(reset, 35, ""))
+}
+
+@test
+fn matched_aggregates_stay_in_registers_across_a_single_caller() {
+    let mut src =
+        #|type Work = Both(Option[u64], Option[u64]) | Done
+        #|type Row { extra: u64, work: Work }
+        #|fn combine(x: Option[u64], y: Option[u64]) -> u64 {
+        #|    let Some(a) = x else { return 0 }
+        #|    let Some(b) = y else { return 1 }
+        #|    let mut v = 40u64
+        #|    let d = a - 2
+        #|
+    for _ in 0u64 .. 25 {
+        string.push(mut src, "    v = int.wrapping_mul(v ^ a, b) ^ d\n")
+    }
+    string.push(
+        mut src,
+        #|    v
+        #|}
+        #|fn step(mut rows: List[Row], i: u64) -> u64 {
+        #|    match rows[i].work {
+        #|        Done => 0,
+        #|        Both(x, y) => {
+        #|            rows[i].work = Done
+        #|            combine(x, y)
+        #|        }
+        #|    }
+        #|}
+        #|fn main() -> u64 {
+        #|    let work = Both(Some(3), Some(1))
+        #|    let mut rows: List[Row] = [Row(extra: 99, work: work)]
+        #|    let v = step(mut rows, 0)
+        #|    v + step(mut rows, 0)
+        #|}
+        #|
+        ,
+    )
+    let (m, c, bodies) = wf_lower(src)
+    let step = view bodies[wf_fn_index(m, "step")]
+    if direct_call_count(step) != 0 {
+        let target = wf_fn_index(m, "combine")
+        let (why, _) = check.inline_refusal(m, c, target)
+        let p = lower.program(m, c)
+        fail("call remains: \(why) single=\(p.single[target])")
+    }
+    wf_verify_direct(step)
+    assert(rn_gave(src, 42, ""))
+}
+
+@test
+fn indexed_record_reads_load_only_the_requested_field_and_keep_bounds() {
+    let src =
+        #|type Row { pad: Inline[u64, 10], n: u64, pair: Option[u64] }
+        #|fn get(rows: List[Row], i: u64) -> u64 { rows[i].n }
+        #|fn main() -> u64 {
+        #|    let rows: List[Row] = [Row(pad: [3; 10], n: 9, pair: None), Row(pad: [6; 10], n: 42, pair: Some(5))]
+        #|    get(rows, 1)
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(src)
+    let get = view bodies[wf_fn_index(m, "get")]
+    assert(has_bounds_raise(get))
+    let (_, reads, _) = wf_stats(get)
+    assert(reads <= 3)
+    wf_verify_direct(get)
+    assert(rn_gave(src, 42, ""))
+    let failed = rn_run(swap(src, "get(rows, 1)", "get(rows, 2)"))
+    assert(failed.result == None && failed.leaked == 0)
+}
+
 fn has_bounds_raise(b: ir.Body) -> bool {
     for blk in b.blocks {
         if let ir.Raise(cause: ir.Bounds, ..) = blk.term {

@@ -1175,6 +1175,316 @@ fn binds_owner(
     false
 }
 
+type CursorStep: plain {
+    value: u32,
+    source: u64,
+    offset: u64
+}
+
+fn cursor_step(l: Lower, e: source.syntax.ExprId) -> Option[CursorStep] {
+    for h in view l.scope {
+        if let CursorLoan(steps: steps, ..) = h {
+            for step in steps {
+                if step.value == e.index {
+                    return Some(step)
+                }
+            }
+        }
+    }
+    None
+}
+
+fn bare_local(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> Option[u64] {
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] == check.LOCAL {
+        if let Name(..) = source.syntax.expr(m, x) {
+            return Some(int.widen(c.target[at]))
+        }
+    }
+    None
+}
+
+fn some_view_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+) -> Option[u64] {
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] != check.VARIANT || c.target[at] != 1 {
+        return None
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, x) else {
+        return None
+    }
+    if args.len != 1 || check.arg(m, args, 0).mode != source.syntax.VIEW {
+        return None
+    }
+    bare_local(m, c, check.arg(m, args, 0).value)
+}
+
+fn payload_binding(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: source.syntax.PatId,
+) -> Option[u64] {
+    let source.syntax.Ctor(fields: fs, ..) = source.syntax.pattern_of(m, p) else {
+        return None
+    }
+    if fs.len != 1
+        || c.pat_kind[int.widen(p.index)] != patterns.P_TAG
+        || c.pat_target[int.widen(p.index)] != 1 {
+        return None
+    }
+    let part = m.pat_fields[check.low(fs)].pattern
+    let source.syntax.Bind(name: n, mutable: false) = source.syntax.pattern_of(m, part) else {
+        return None
+    }
+    if explicit_take_bind(m, n, false) || c.pat_kind[int.widen(part.index)] != patterns.P_BIND {
+        return None
+    }
+    Some(int.widen(c.pat_target[int.widen(part.index)]))
+}
+
+// An accessor that only rewraps a boxed field as a borrow needs no payload snapshot.
+fn boxed_projection(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+) -> Option[(u64, u64)] {
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] != check.FUNCTION || !list.is_empty(l.exits) || map.len(c.coverage) != 0 {
+        return None
+    }
+    let payload = option_view(m, c, c.types[at])?
+    let Call(args: args, ..) = source.syntax.expr(m, x) else {
+        return None
+    }
+    let f: u64 = int.widen(c.target[at])
+    if args.len != 1
+        || f >= list.len(m.functions)
+        || !embeds(m, c, mut l, f)
+        || view_anchor_param(m, f, mut l.program) != Some(0) {
+        return None
+    }
+    let arg = check.arg(m, args, 0)
+    let local = bare_local(m, c, arg.value)?
+    let sig = signature_of(c, mut l.program, f)
+    if arg.mode != source.syntax.PLAIN
+        || sig.modes[0] != source.syntax.PLAIN
+        || !same_arg_layout(c, c.local_ty[local], sig.params[0])
+        || sig.result != c.types[at] {
+        return None
+    }
+    let body = embedded_body(m, mut l.program, f)
+    let Block(stmts: stmts, tail: Some(tail), ..) = source.syntax.expr(m, body) else {
+        return None
+    }
+    let Match(subject: field, arms: arms, ..) = source.syntax.expr(m, tail) else {
+        return None
+    }
+    if stmts.len != 0 || arms.len != 2 || arms_have_guard(m, arms) {
+        return None
+    }
+    let types.OptionOf(boxed) = c.tys[int.widen(type_at(c, field))] else {
+        return None
+    }
+    if c.tys[int.widen(boxed)] != types.BoxOf(payload) {
+        return None
+    }
+    let (param, offset) = local_field(m, c, field)?
+    if param != embedded_base(m, c, mut l.program, f) {
+        return None
+    }
+    let mut present = false
+    let mut absent = false
+    for i in check.low(arms) .. check.high(arms) {
+        let arm = m.arms[i]
+        let p: u64 = int.widen(arm.pattern.index)
+        let b: u64 = int.widen(arm.body.index)
+        if c.pat_kind[p] != patterns.P_TAG || c.types[b] != sig.result {
+            return None
+        }
+        if c.pat_target[p] == 0 {
+            absent = c.kind[b] == check.VARIANT && c.target[b] == 0
+        } else {
+            let bound = payload_binding(m, c, arm.pattern)?
+            present = some_view_local(m, c, arm.body) == Some(bound) && c.local_ty[bound] == boxed
+        }
+    }
+    if !present || !absent {
+        return None
+    }
+    if !list.contains(l.embedded, f) {
+        ir.push(mut l.embedded, f)
+    }
+    Some((local, offset))
+}
+
+fn stable_input(c: check.Checked, l: Lower, local: u64) -> bool {
+    if c.local_binding[local] != check.Immutable || l.program.captured[local] {
+        return false
+    }
+    if let CallerLoan = binding(l, local).loan {
+        return true
+    }
+    false
+}
+
+fn projection_arms(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    arms: source.syntax.Range,
+) -> bool {
+    for i in check.low(arms) .. check.high(arms) {
+        let a = m.arms[i]
+        if a.guard != None {
+            return false
+        }
+        let p: u64 = int.widen(a.pattern.index)
+        if c.pat_kind[p] == patterns.P_WILD
+            || c.pat_kind[p] == patterns.P_TAG && c.pat_target[p] == 0 {
+            continue
+        }
+        let Some(local) = payload_binding(m, c, a.pattern) else {
+            return false
+        }
+        if l.program.captured[local] {
+            return false
+        }
+    }
+    true
+}
+
+fn projected_borrow(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+    arms: source.syntax.Range,
+) -> Option[(ir.ValueId, ir.ValueId)] {
+    if !list.is_empty(l.exits)
+        || option_view(m, c, type_at(c, x)) == None
+        || !projection_arms(m, c, l, arms) {
+        return None
+    }
+    let (local, offset) = if let Some(id) = bare_local(m, c, x) {
+        let mut found = false
+        for h in view l.scope {
+            if let CursorLoan(local: cursor, ..) = h && cursor == id {
+                found = true
+                break
+            }
+        }
+        if !found {
+            return None
+        }
+        (id, 0u64)
+    } else {
+        let (root, start) = boxed_projection(m, c, mut l, x)?
+        if !stable_input(c, l, root) || l.view_ptr && !binding(l, root).outliving {
+            return None
+        }
+        (root, start)
+    }
+    let pair = local_words(mut l, local, offset, 2)
+    Some((pair[0], pair[1]))
+}
+
+// Keep a private borrowed option as (tag, address) only when every read opens it
+// and every update follows a boxed field of a payload opened from this same local.
+fn bind_cursor(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    local: u64,
+    v: source.syntax.ExprId,
+) -> bool {
+    let t = c.local_ty[local]
+    if l.program.tasks
+        || l.view_ptr
+        || !list.is_empty(l.exits)
+        || l.law_caller >= list.len(m.functions)
+        || l.program.captured[local]
+        || type_at(c, v) != t {
+        return false
+    }
+    let Some(payload) = option_view(m, c, t) else {
+        return false
+    }
+    let Some(input) = some_view_local(m, c, v) else {
+        return false
+    }
+    if !stable_input(c, l, input)
+        || c.local_ty[input] != payload
+        || !list.is_empty(headers_for(m, c, t, false)) {
+        return false
+    }
+    let Some(ptr) = backing_addr(binding(l, input)) else {
+        return false
+    }
+    let mut steps: List[CursorStep] = ir.empty_list()
+    let mut bound: List[u64] = ir.empty_list()
+    let mut named = 0u64
+    let mut used = 0u64
+    for id in check.expressions(m, m.functions[l.law_caller].body) {
+        let e = source.syntax.ExprId(index: id)
+        match source.syntax.expr(m, e) {
+            Name(..) if bare_local(m, c, e) == Some(local) => {
+                named += 1
+            }
+            Match(subject: x, arms: arms, ..) if bare_local(m, c, x) == Some(local) => {
+                if check.spelled(m, check.token_of(m, e), "|") || !projection_arms(m, c, l, arms) {
+                    return false
+                }
+                used += 1
+                for i in check.low(arms) .. check.high(arms) {
+                    if let Some(b) = payload_binding(m, c, m.arms[i].pattern) {
+                        ir.push(mut bound, b)
+                    }
+                }
+            }
+            Block(stmts: stmts, ..) => {
+                for i in check.low(stmts) .. check.high(stmts) {
+                    if let Assign(
+                        target: x,
+                        value: y,
+                        op: op,
+                        ..,
+                    ) = m.stmts[i] && bare_local(m, c, x) == Some(local) {
+                        if op != source.syntax.SET || type_at(c, y) != t {
+                            return false
+                        }
+                        let Some((source, offset)) = boxed_projection(m, c, mut l, y) else {
+                            return false
+                        }
+                        used += 1
+                        ir.push(
+                            mut steps,
+                            CursorStep(value: y.index, source: source, offset: offset),
+                        )
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if used != named || list.is_empty(steps) {
+        return false
+    }
+    for step in steps {
+        if !list.contains(bound, step.source) {
+            return false
+        }
+    }
+    ir.push(mut l.scope, CursorLoan(local: local, steps: take steps))
+    let tag = constant(mut l, 1)
+    settle_copy(mut l, local, [tag, ptr])
+    lend(c, mut l, local, v)
+    true
+}
+
 // Binds `local` to the value of `v`, whose scope starts at `mark`.
 fn bind_value(
     m: source.syntax.Module,
@@ -1188,6 +1498,9 @@ fn bind_value(
 ) -> Result[(), String] {
     let t = c.local_ty[local]
     // A binding of a view reads its owner, which still drops the value.
+    if mutable && bind_cursor(m, c, mut l, local, v) {
+        return Ok(())
+    }
     let read = if c.local_view[local] {
         PASS
     } else {
