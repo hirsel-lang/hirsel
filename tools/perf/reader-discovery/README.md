@@ -19,6 +19,22 @@ have identical winners throughout. In the read arm equal ranks rotate in
 FIFO order, giving each ready socket a turn. Compare the first two arms
 to price discovery. Use the read arm's phase times for the changing queue.
 
+## Replace scheduler registrations
+
+Append `--churn 0`, `--churn 50` or `--churn 100` after `FIRST` and before
+an optional `--perf`. Omitting the option keeps every initial ticket.
+The scheduler first admits all members. At 50% it retires and immediately
+replaces every second ticket, starting with the second. At 100% it
+replaces them all. Each replacement keeps the logical ID, credit and rank.
+Sockets join the shared receive set once in original ordinal order.
+The ready range, FIFO sequence of logical IDs and payloads stay fixed.
+
+The original keys are 1 through 4096. Replacement keys start at 4097,
+in replacement order. The scheduler reuses the vacated slots, so every
+replacement key exceeds the slot count and requires a host-key map lookup
+in the selector with a direct slot check. Compare `selection_ns` across
+churn levels. The read phase can also include host lookup by key.
+
 ## Run on a Linux measurement host
 
 From the checkout root, set `RUN` to an absolute path for an empty output
@@ -50,12 +66,19 @@ for first in 0 1023 2047 3071 4095; do
     taskset -c "$CPU" ./readers "$arm" equal 1 "$first" >> raw.jsonl
   done
 done
+for churn in 0 50 100; do
+  for rank in equal promoted; do
+    for arm in prepared read; do
+      taskset -c "$CPU" ./readers "$arm" "$rank" 4096 0 --churn "$churn" >> churn.jsonl
+    done
+  done
+done
 ```
 
 The singleton sweep holds the ready fraction, decision and byte budget
 fixed while moving the winner through registration order. A rise in
 `read_ns` alone points to the host's lookup of the selected key. Inspect
-`shared_read` and `member_link` in the matching runtime. A rise in
+`shared_read` and its reader lookup in the matching runtime. A rise in
 `discovery_ns` with ready count instead points to refresh and hint copying.
 
 ## Counters and observations
@@ -72,7 +95,11 @@ perf stat -D -1 --control=fifo:perf.ctl,perf.ack --no-big-num -x ';' \
 ```
 
 Each JSON line records one invocation. `setup_ns` covers connections,
-preloading, registration, initial readiness and allocation. The initial
+preloading, registration and replacement, initial readiness and allocation.
+`trial.churn_percent` is the requested percentage. `displaced_members`
+and `displaced_ready` count observed keys beyond the slot range across
+all tickets and the ready subset. `ready_keys` records the initial host
+snapshot, including its order. The initial
 probes must make progress toward the exact registration-order snapshot.
 `setup_hint_counts` retains their successive lengths. During measurement
 there are no retries. `probes` counts calls to `host.shared_hints` and

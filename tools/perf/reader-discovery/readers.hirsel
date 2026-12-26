@@ -4,6 +4,7 @@ type Trial: codec {
     first: u64,
     ready: u64,
     promoted: bool,
+    churn_percent: u64,
     samples: u64
 }
 
@@ -11,6 +12,9 @@ type Observation: codec {
     trial: Trial,
     setup_ns: u64,
     setup_hint_counts: List[u64],
+    ready_keys: List[u64],
+    displaced_members: u64,
+    displaced_ready: u64,
     probes: u64,
     hints_returned: u64,
     winners: u64,
@@ -28,6 +32,32 @@ fn scheduler(members: u64, budget: u64) -> std.net.SelectScheduler {
         std.net.ServiceClass,
     ] = [std.net.ServiceClass(round_budget_bytes: budget, max_take_bytes: 1)]
     result.unwrap(std.net.new_select_scheduler(LiveRun, classes, members))
+}
+
+fn admit(mut sched: std.net.SelectScheduler, cfg: Trial, index: u64) -> std.net.SelectiveTicket {
+    let rank = if cfg.promoted && index + 1 == cfg.first + cfg.ready {
+        0u64
+    } else {
+        1u64
+    }
+    result
+        .unwrap(std.net.select_admit_member(
+        mut sched,
+        10000 + index,
+        CreditNativePlain,
+        0,
+        rank,
+        cfg.samples + 1,
+    ))
+}
+
+fn expected_key(cfg: Trial, index: u64) -> u64 {
+    let replacements = (index + 1) * cfg.churn_percent / 100
+    if replacements > index * cfg.churn_percent / 100 {
+        cfg.members + replacements
+    } else {
+        index + 1
+    }
 }
 
 fn connect_reader(
@@ -62,11 +92,12 @@ fn checked_winner(
     decision: std.net.SelectDecision,
     ticket: std.net.SelectiveTicket,
     index: u64,
+    expected: u64,
 ) -> u64 {
     let SelectMember(chosen, key, 0, 1) = decision else {
         fail("expected a class-zero ticket with one byte of allowance")
     }
-    assert(chosen == ticket && key == index + 1)
+    assert(chosen == ticket && key == expected)
     assert(std.net.selective_ticket_logical_id(chosen) == 10000 + index)
     assert(std.net.selective_ticket_host_key(chosen) == key)
     key
@@ -86,6 +117,27 @@ fn run_trial(n: Net, c: Clock, cfg: Trial, counters: Option[Dir]) -> Observation
     let credit = cfg.samples + 1
     let end = cfg.first + cfg.ready
     for i in 0u64 .. cfg.members {
+        let ticket = admit(mut sched, cfg, i)
+        assert(std.net.selective_ticket_host_key(ticket) == i + 1)
+        list.push(mut tickets, ticket)
+    }
+    let mut displaced_members = 0u64
+    let mut displaced_ready = 0u64
+    for i in 0u64 .. cfg.members {
+        if cfg.churn_percent == 100 || (cfg.churn_percent == 50 && i % 2 == 1) {
+            let retired = result.unwrap(std.net.select_remove_member(mut sched, tickets[i]))
+            let replacement = admit(mut sched, cfg, i)
+            let _ = list.set(mut tickets, i, replacement)
+            assert(retired == i + 1 && std.net.select_resolve_hint_key(sched, retired) == None)
+        }
+        let key = std.net.selective_ticket_host_key(tickets[i])
+        assert(key == expected_key(cfg, i))
+        if key > cfg.members {
+            displaced_members += 1
+            if i >= cfg.first && i < end {
+                displaced_ready += 1
+            }
+        }
         let (mut r, mut w) = connect_reader(n, mut listener, addr, until)
         let priority = cfg.promoted && i + 1 == end
         if i >= cfg.first && i < end {
@@ -100,34 +152,18 @@ fn run_trial(n: Net, c: Clock, cfg: Trial, counters: Option[Dir]) -> Observation
             }
             result.unwrap(std.net.send_all(mut w, data, b"", until))
             result.unwrap(host.recv_ready(mut r, until))
-            list.push(mut prepared, i + 1)
+            list.push(mut prepared, key)
         }
-        let rank = if priority {
-            0u64
-        } else {
-            1u64
-        }
-        let ticket = result
-            .unwrap(std.net.select_admit_member(
-            mut sched,
-            10000 + i,
-            CreditNativePlain,
-            0,
-            rank,
-            credit,
-        ))
-        let key = std.net.selective_ticket_host_key(ticket)
-        assert(key == i + 1)
         result.unwrap(std.net.shared_add_credit(mut shared, take r, key, credit))
         list.push(mut peers, take w)
-        list.push(mut tickets, ticket)
     }
+    assert(displaced_members == cfg.members * cfg.churn_percent / 100)
     assert(std.net.select_live_members(sched) == cfg.members)
     let counts = prime(mut shared, mut hints, prepared)
     let mut order: List[u64] = list.with_capacity(2 * cfg.ready)
     for _ in 0u64 .. 2 {
         for i in cfg.first .. end {
-            list.push(mut order, i + 1)
+            list.push(mut order, expected_key(cfg, i))
         }
     }
     let discover = cfg.arm != "prepared"
@@ -138,6 +174,9 @@ fn run_trial(n: Net, c: Clock, cfg: Trial, counters: Option[Dir]) -> Observation
         trial: clone(cfg),
         setup_ns: 0,
         setup_hint_counts: take counts,
+        ready_keys: clone(hints),
+        displaced_members,
+        displaced_ready,
         probes: 0,
         hints_returned: 0,
         winners: 0,
@@ -200,7 +239,7 @@ fn run_trial(n: Net, c: Clock, cfg: Trial, counters: Option[Dir]) -> Observation
             cfg.first + head
         }
         let ticket = tickets[index]
-        let key = checked_winner(decision, ticket, index)
+        let key = checked_winner(decision, ticket, index, order[index - cfg.first])
         list.push(mut row.winner_keys, key)
         row.winners += 1
         if consume {
