@@ -437,7 +437,8 @@ fn store_capture(
 }
 
 fn ask_store(
-    n: Net,
+    take route: OperatorRoute,
+    c: Clock,
     argv: Args,
     verb: String,
     selection: String,
@@ -469,7 +470,22 @@ fn ask_store(
             Some((hi, lo)) => PinnedAsk(hi, lo, platform.operator.ask_bytes(ask)),
             None => clone(ask),
         }
-        platform.operator.exchange(n, "fleet", "operator.sock", request, STORE_REPLY_BYTES, Never)
+        match route {
+            LocalSocket(
+                n,
+            ) => platform.operator.exchange(
+                n,
+                "fleet",
+                "operator.sock",
+                request,
+                STORE_REPLY_BYTES,
+                Never,
+            ),
+            Paired(
+                client,
+                _,
+            ) => platform.operator.exchange_client(client, request, within(c, EXCHANGE_MS)),
+        }
     }
     let incarnation = if args.get(argv, at + 1) == Some("-") {
         None
@@ -506,5 +522,149 @@ fn ask_store(
     match cell.get(stopped) {
         Some(status) => Error(Exit(status: status)),
         None => read,
+    }
+}
+
+type OperatorRoute =
+    LocalSocket(Net)
+    | Paired(platform.operator.OperatorClient, platform.operator.CatalogStore)
+
+fn operator_for(
+    take route: OperatorRoute,
+    catalog: platform.operator.CatalogStore,
+    err: Stderr,
+) -> Result[platform.operator.OperatorClient, Exit] waits {
+    match take route {
+        LocalSocket(
+            n,
+        ) => Ok(platform.operator.unix_client(n, "fleet", catalog, platform.operator.MAX_FRAME)),
+        Paired(take client, saved) => {
+            if saved != catalog {
+                return Error(refuse(err, "operator", "catalog identity changed", 75))
+            }
+            Ok(take client)
+        },
+    }
+}
+
+fn operator_bytes(input: Stdin, size: u64) -> Result[Bytes, Exit] waits {
+    let mut packet: Bytes = list.with_capacity(size)
+    while list.len(packet) < size {
+        if (stdin.read(input, mut packet, Never) ?=> |_| Exit(status: 75)) == 0 {
+            return Error(Exit(status: 75))
+        }
+    }
+    Ok(take packet)
+}
+
+type Workstation {
+    address: Addr,
+    public: Bytes,
+    key: Secret[Bytes],
+    pin: Bytes,
+    catalog: platform.operator.CatalogStore,
+}
+
+fn workstation(input: Stdin) -> Result[Workstation, Exit] waits {
+    let mut packet = operator_bytes(input, 144)?
+    let n: u64 = int.widen(packet[0])
+    if n == 0 || n >= 64 {
+        return Error(Exit(status: 64))
+    }
+    let text = string.view_utf8(list.slice(packet, 1, n + 1)) ?=> |_| Exit(status: 64)
+    let address = std.net.parse_addr(text) ?=> |_| Exit(status: 64)
+    let seed = secret.seal(clone(list.slice(packet, 64, 96)), "seed(ed25519)")
+        ?=> |_| Exit(status: 75)
+    for i in 64u64 .. 96 {
+        packet[i] = 0u8
+    }
+    let mut public: Bytes = list.with_capacity(32)
+    let key = secret.sign_key_from_seed(Ed25519, seed, "sign(ed25519)", mut public)
+        ?=> |_| Exit(status: 75)
+    let pin = clone(list.slice(packet, 96, 128))
+    let catalog = platform.operator.CatalogStore(
+        hi: list.word_le(packet, 128),
+        lo: list.word_le(packet, 136),
+    )
+    Ok(Workstation(address, public: take public, key: take key, pin: take pin, catalog))
+}
+
+fn login_operator(
+    n: Net,
+    c: Clock,
+    r: Random,
+    input: Stdin,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let station = workstation(input)?
+    let mut raw = operator_bytes(input, 2064)?
+    let parsed = platform.pairing.invitation(raw)
+    for i in 0u64 .. list.len(raw) {
+        raw[i] = 0u8
+    }
+    let Some(take inv) = take parsed else {
+        return Error(Exit(status: 64))
+    }
+    if inv.catalog != station.catalog || inv.host != station.pin {
+        return Error(Exit(status: 64))
+    }
+    if host.wall_ms(c) / 1000 >= inv.expires {
+        return Error(Exit(status: 66))
+    }
+    let mut public: Bytes = list.with_capacity(1952)
+    let signing = secret.sign_key(MlDsa65, r, "sign(mldsa65)", mut public) ?=> |_| Exit(status: 75)
+    let keys = platform.pairing.Identity(
+        signing: take signing,
+        transport: secret.share(station.key),
+    )
+    let Some(
+        _,
+    ) = platform.pairing.connect_pair(
+        n,
+        r,
+        station.address,
+        inv,
+        keys,
+        within(c, EXCHANGE_MS),
+        fn(pin) -> bool {
+            !ed25519.weak_point(pin)
+        },
+        fn() -> u64 {
+            host.wall_ms(c) / 1000
+        },
+        false,
+    ) else {
+        return Error(Exit(status: 75))
+    }
+    let _ = stdout.write_bytes(out, station.public) ?=> |_| Exit(status: 75)
+    Ok(())
+}
+
+fn paired_route(
+    n: Net,
+    c: Clock,
+    r: Random,
+    input: Stdin,
+    err: Stderr,
+) -> Result[OperatorRoute, Exit] waits {
+    let station = workstation(input)?
+    let client = platform.operator.wire_client(
+        n,
+        r,
+        station.address,
+        station.pin,
+        station.public,
+        station.key,
+        station.catalog,
+        platform.operator.MAX_FRAME,
+    )
+        ?=> |_| Exit(status: 75)
+    match platform.operator.exchange_client(client, IdentifyAsk, within(c, EXCHANGE_MS)) {
+        Some(
+            CatalogAnswer(hi, lo),
+        ) if hi == station.catalog.hi
+            && lo == station.catalog.lo => Ok(Paired(take client, station.catalog)),
+        Some(ErrorAnswer(_, why)) => Error(refuse(err, "operator", why, 75)),
+        _ => Error(refuse(err, "operator", "no answer from the pinned catalog", 75)),
     }
 }

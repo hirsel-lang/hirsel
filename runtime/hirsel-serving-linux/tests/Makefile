@@ -215,14 +215,18 @@ assembly-run:
 	test "$$({ printf '\031\0\0\0\0\0\0\0hirsel.assembly-record.v7\231\0\0\0\0\0\0\0'; cat assemblies/*; } | sha256sum | cut -d' ' -f1)" = "$${records[0]#assemblies/}"
 	echo 'Assembly custody laws passed'
 
-.PHONY: catalog
-catalog:
-	@test -n "$(OUT)"
-	trap 'rm -rf -- "$(OUT)"' EXIT
+.PHONY: catalog-observer
+catalog-observer:
 	$(MAKE) -sf runtime/tests/Makefile OUT=$(OUT)/rt HIRSEL=$(HIRSEL)
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) $(HERE)/packed.hirsel > $(OUT)/test.o
 	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_test_platform $(OUT)/test.o >$(OUT)/observer
 	chmod 500 $(OUT)/observer
+
+.PHONY: catalog
+catalog:
+	@test -n "$(OUT)"
+	trap 'rm -rf -- "$(OUT)"' EXIT
+	$(MAKE) -sf $(HERE)/Makefile catalog-observer OUT=$(OUT) HIRSEL=$(HIRSEL)
 	cp -R $(HERE)/catalog $(OUT)/client-src
 	cp -R compiler/hirsel-source $(OUT)/client-src/
 	cp compiler/hirsel-cli-args/release_input.hirsel $(OUT)/client-src/program/
@@ -526,3 +530,110 @@ upload-traces:
 	    fi
 	    (cd "$$mode"; exec ../capture "$$mode") > "$$dest/recipe-upload-$$mode.ndjson"
 	done
+
+# Installed Linux CLI, with the catalog helpers plus fleet_pair. Use a private
+# parent for the workstation and host even when the checkout is group-writable.
+PAIR_PORT ?= 17443
+.PHONY: owner-pair
+owner-pair:
+	@test -n "$(OUT)"
+	trap 'rm -rf -- "$(OUT)"' EXIT
+	$(MAKE) -sf $(HERE)/Makefile catalog-observer OUT=$(OUT) HIRSEL=$(HIRSEL)
+	cp -R $(HERE)/owner-pair $(OUT)/client-src
+	$(HIRSEL) build $(OUT)/client-src --frozen --dir . --grant Stdout -o $(OUT)/verify
+	umask 077
+	out=$$(realpath "$(OUT)")
+	cli=$$(realpath "$(HIRSEL)")
+	helpers=$$(dirname "$$cli")/toolchain/libexec/hirsel
+	compiler=$$("$$cli" --version | awk '$$1=="compiler"{print $$2}')
+	pin() { sha256sum "$$helpers/$$1" | cut -d' ' -f1; }
+	pins="$$(pin platform_main)$$compiler$$(pin assembly-worker)$$(pin packed-place)$$(pin code_publish)"
+	address=127.0.0.1:$(PAIR_PORT)
+	root=$$(mktemp -d "$$HOME/.hirsel-pair-XXXXXXXX")
+	stop_pair_host() {
+	    if test -n "$${parent:-}"; then
+	        if test "$$(ps -o comm= -p "$$parent")" = host-run; then kill -TERM "$$parent"; fi
+	        wait "$$parent" || tail -5 "$$root/host.log" >&2
+	    fi
+	    rm -rf -- "$$root" "$$out"
+	}
+	trap stop_pair_host EXIT
+	cd "$$root"
+	mkdir state config workstation
+	export XDG_CONFIG_HOME=$$root/config
+	(cd state && HIRSEL_SERVING_PINS="$$pins" exec "$$helpers/host-run" "$$PWD" dev-launcher \
+	    "$$helpers/platform_main" "host.operator_listen=$$address" 21784) >host.log 2>&1 &
+	parent=$$!
+	"$$out/observer" state launcher-pair.sock wait
+	redeem() { "$$cli" login "$$address" --invitation "$$1" >login.log 2>&1; }
+	refused() { local code=0; "$$@" >refused.log 2>&1 || code=$$?; test "$$code" = 75; }
+	keys() { "$$cli" host operators --context local --json >inventory.json; }
+	"$$cli" login "$$root/state" --local
+	cp config/hirsel/contexts.json saved
+	for field in founder catalog secret; do
+	    "$$cli" host pair copy --context local
+	    "$$out/verify" "$$field"
+	    refused redeem bad
+	    grep -q 'host operators' login.log
+	    test -f bad
+	    rm bad copy
+	done
+	"$$cli" host pair owner.invitation --context local
+	cp owner.invitation copy
+	refused redeem missing
+	echo malformed > bad
+	refused redeem bad
+	rm bad
+	"$$out/verify" expired
+	refused redeem bad
+	grep -q expired login.log
+	rm bad
+	ln -s owner.invitation bad
+	refused redeem bad
+	chmod 644 owner.invitation
+	refused redeem owner.invitation
+	chmod 600 owner.invitation
+	chmod 755 config/hirsel
+	refused redeem owner.invitation
+	chmod 700 config/hirsel
+	chmod 644 config/hirsel/contexts.json
+	refused redeem owner.invitation
+	chmod 600 config/hirsel/contexts.json
+	cmp config/hirsel/contexts.json saved
+	cmp owner.invitation copy
+	keys
+	grep -Fq '"keys":[]' inventory.json
+	redeem owner.invitation
+	test ! -e owner.invitation
+	test "$$(stat -c %a config/hirsel)" = 700
+	test "$$(stat -c %a config/hirsel/contexts.json)" = 600
+	keys
+	key=$$("$$out/verify" verify "$$address")
+	"$$cli" host show --json >active.json
+	"$$cli" ps --context "$$address" --json >selected.json
+	cp config/hirsel/contexts.json saved
+	refused redeem copy
+	grep -q 'host operators' login.log
+	test -f copy
+	cmp config/hirsel/contexts.json saved
+	"$$cli" host operators revoke "$$key" --context local --json >revoked.json
+	grep -Fq "$$key" revoked.json
+	refused "$$cli" host show --json
+	keys
+	grep -Fq '"keys":[]' inventory.json
+	"$$cli" login "$$root/state" --local
+	grep -Fq "$$address" config/hirsel/contexts.json
+	refused "$$cli" ps --context "$$address" --json
+	"$$cli" host show --json >local.json
+	"$$cli" host pair workstation/owner.invitation
+	cd workstation
+	mkdir config
+	cp owner.invitation copy
+	XDG_CONFIG_HOME=$$PWD/config redeem owner.invitation
+	keys
+	second=$$("$$out/verify" fresh "$$address")
+	test "$$key" != "$$second"
+	XDG_CONFIG_HOME=$$PWD/config "$$cli" host show --json >fresh.json
+	"$$cli" host operators revoke "$$second" --context local --json >revoked.json
+	XDG_CONFIG_HOME=$$PWD/config refused "$$cli" host show --json
+	echo "$$address $$key paired, read, replay refused, revoked, access denied"

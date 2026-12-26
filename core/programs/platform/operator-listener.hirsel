@@ -1,0 +1,425 @@
+// The private issuer and both QUIC protocols share one bounded invitation
+// table. A hello removes its slot before sending a challenge. The Catalog
+// independently consumes it durably in the transaction that enables the key.
+type OperatorListener: send {
+    socket: UdpSocket,
+    requests: Receiver[Socket],
+    catalog: operator.CatalogStore,
+    identity: pairing.Identity,
+    clock: Clock,
+    random: Random,
+    to: Sender[platform.Input],
+}
+
+fn accept_invitations(take listener: UnixListener, take to: Sender[Socket]) waits {
+    let mut l = take listener
+    while let Ok(take s) = host.accept_unix(mut l, Never) {
+        if let Error(_) = channel.send(to, take s) {
+            return
+        }
+    }
+}
+
+fn start_operator_listener(
+    h: platform.Host,
+    addr: Addr,
+    n: Net,
+    r: Random,
+    c: Clock,
+    tasks: Tasks,
+    take to: Sender[platform.Input],
+) -> Result[(Task[()], Task[()]), Exit] waits {
+    let Some((identity, catalog)) = platform.operator_identity(h) else {
+        return Error(Exit(status: 74))
+    }
+    let (take socket, _) = host.udp_bind(n, addr, net.udp_defaults()) ?=> |_| Exit(status: 74)
+    let l = host.listen_unix(n, CATALOG_NET, "launcher-pair.sock", 16u16) ?=> |_| Exit(status: 74)
+    let (tx, rx): (Sender[Socket], Receiver[Socket]) = channel.new(16)
+    let issuing = task.spawn(tasks, bytes 1048576, take l, take tx, accept_invitations)
+    let listening = task.spawn(
+        tasks,
+        bytes 536870912,
+        OperatorListener(
+            socket: take socket,
+            requests: take rx,
+            catalog: catalog,
+            identity: identity,
+            clock: c,
+            random: r,
+            to: take to,
+        ),
+        drive_operator_listener,
+    )
+    Ok((take issuing, take listening))
+}
+
+type Slots = Map[Bytes, pairing.Invitation]
+
+fn issue_invitation(
+    mut slots: Slots,
+    take request: Socket,
+    keys: pairing.Identity,
+    catalog: operator.CatalogStore,
+    r: Random,
+    c: Clock,
+) waits {
+    let now = host.wall_ms(c) / 1000
+    let mut stale: List[Bytes] = list.new()
+    for (slot, inv) in slots {
+        if now >= inv.expires {
+            list.push(mut stale, clone(slot))
+        }
+    }
+    for slot in stale {
+        let _ = map.remove(mut slots, slot)
+    }
+    if map.len(slots) >= 32 {
+        return
+    }
+    let Some(raw) = pairing.issue(keys, r, catalog, now + 120) else {
+        return
+    }
+    let Some(take inv) = pairing.invitation(raw) else {
+        return
+    }
+    let (_, take wr) = net.split(take request)
+    let mut writer = take wr
+    let until: Until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 1000))
+    if let Ok(_) = std.net.send_all(mut writer, raw, b"", until) {
+        map.insert(mut slots, clone(list.slice(raw, 8, 24)), take inv)
+    }
+}
+
+fn confirm_operator(
+    to: Sender[platform.Input],
+    id: u64,
+    catalog: operator.CatalogStore,
+    slot: Inline[u8, 16],
+    expires: u64,
+    point: Bytes,
+) -> bool waits {
+    let mut offer: Bytes = list.new()
+    list.put_word_le(mut offer, catalog.lo)
+    list.put_word_le(mut offer, catalog.hi)
+    list.append(mut offer, bytebuf.view_inline(slot, 0, 16))
+    list.put_word_le(mut offer, expires)
+    let mut expected = clone(point)
+    list.append(mut expected, offer)
+    let (tx, rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
+    if let Error(_) = channel.send(to, OperatorPairAsked(id, clone(point), take offer, take tx)) {
+        return false
+    }
+    let Ok(Some(confirmed)) = channel.receive(rx) else {
+        return false
+    }
+    confirmed == expected
+}
+
+type WirePhase =
+    AwaitHello
+    | AwaitProof(pairing.Invitation, Bytes, pairing.Challenge)
+    | Paired
+    | Serving(Receiver[Bytes])
+
+type WireSession {
+    id: u64,
+    point: Bytes,
+    phase: WirePhase,
+    input: Bytes,
+    output: Bytes,
+    written: u64,
+}
+
+fn wire_request(
+    mut session: WireSession,
+    mut slots: Slots,
+    keys: pairing.Identity,
+    catalog: operator.CatalogStore,
+    r: Random,
+    clock: Clock,
+    to: Sender[platform.Input],
+) -> Option[()] waits {
+    let id = session.id
+    let now = host.wall_ms(clock) / 1000
+    let packet = replace(mut session.input, list.new())
+    match replace(mut session.phase, Paired) {
+        AwaitHello => {
+            let codec: std.codec.Codec[Bytes] = std.codec.of()
+            let hello = result.ok(std.codec.decode(codec, packet))?
+            if list.len(hello) != 2032 {
+                return None
+            }
+            let inv = map.remove(mut slots, list.slice(hello, 0, 16))?
+            let challenge = pairing.challenge(
+                inv,
+                keys,
+                r,
+                hello,
+                session.point,
+                catalog,
+                now,
+                false,
+            )?
+            session.output = pairing.frames(challenge, std.codec.of())?
+            session.phase = AwaitProof(take inv, take hello, take challenge)
+        },
+        AwaitProof(take inv, take hello, take challenge) => {
+            let proof = pairing.parse_proof(packet)?
+            let ack = pairing.enroll(
+                inv,
+                keys,
+                r,
+                hello,
+                session.point,
+                challenge,
+                proof,
+                fn(expected, slot, expires, point) -> bool waits {
+                    confirm_operator(to, id, expected, slot, expires, point)
+                },
+            )?
+            session.output = pairing.frames(ack, std.codec.of())?
+        },
+        Serving(take rx) => {
+            let body = clone(list.slice(packet, 4, list.len(packet)))
+            let _ = result.ok(channel.send(to, Asked(id, Key(clone(session.point)), take body)))?
+            session.phase = Serving(take rx)
+        },
+        Paired => return None,
+    }
+    Some(())
+}
+
+fn read_operator_wire(
+    mut ep: quic.Endpoint,
+    conn: quic.ConnectionHandle,
+    mut session: WireSession,
+    mut slots: Slots,
+    keys: pairing.Identity,
+    catalog: operator.CatalogStore,
+    r: Random,
+    clock: Clock,
+    to: Sender[platform.Input],
+) -> Option[()] waits {
+    loop {
+        let need = match view session.phase {
+            AwaitHello => 2036u64,
+            AwaitProof(..) => 3417u64,
+            Paired => break,
+            Serving(_) => if list.len(session.input) < 4 {
+                4u64
+            } else {
+                let codec: std.codec.Codec[u32] = std.codec.of()
+                let n = result.ok(std.codec.decode(codec, list.slice(session.input, 0, 4)))?
+                if n == 0 || int.widen(n) > operator.MAX_FRAME {
+                    return None
+                }
+                4 + int.widen(n)
+            },
+        }
+        let remaining = need - list.len(session.input)
+        let _ = result.ok(list.try_reserve(mut session.input, remaining))?
+        let before = list.len(session.input)
+        let fin = result
+            .ok(quic.read_at_most(mut ep, conn, quic.StreamId(0), remaining, mut session.input))?
+        if list.len(session.input) < need {
+            if fin {
+                return None
+            }
+            if list.len(session.input) == before {
+                break
+            }
+            continue
+        }
+        if need != 4 {
+            wire_request(mut session, mut slots, keys, catalog, r, clock, to)?
+            if list.len(session.output) != 0 || fin {
+                break
+            }
+        }
+    }
+    Some(())
+}
+
+fn write_operator_wire(
+    mut ep: quic.Endpoint,
+    conn: quic.ConnectionHandle,
+    mut session: WireSession,
+    to: Sender[platform.Input],
+) -> Option[()] waits {
+    loop {
+        if list.len(session.output) == 0 {
+            let Serving(rx) = view session.phase else {
+                break
+            }
+            match channel.try_receive(rx) {
+                Ok(take frame) => {
+                    std.codec.put_u32(mut session.output, int.narrow(list.len(frame)))
+                    list.append(mut session.output, frame)
+                },
+                Error(Empty) => break,
+                Error(Closed) => return None,
+            }
+        }
+        let end = list.len(session.output)
+        session
+            .written += result
+            .ok(quic.write(
+            mut ep,
+            conn,
+            quic.StreamId(0),
+            list.slice(session.output, session.written, end),
+            false,
+        ))?
+        if session.written < end {
+            break
+        }
+        if let Serving(_) = view session.phase {
+            let _ = result.ok(channel.send(to, Wrote(session.id, end)))?
+        }
+        session.output = list.new()
+        session.written = 0
+    }
+    Some(())
+}
+
+fn join_operator(
+    ep: quic.Endpoint,
+    conn: quic.ConnectionHandle,
+    alpn: String,
+    id: u64,
+    to: Sender[platform.Input],
+) -> Option[WireSession] waits {
+    let point = quic.peer_raw_key(ep, conn)?
+    let phase: WirePhase = if alpn == pairing.PAIR {
+        AwaitHello
+    } else {
+        if alpn != operator.OPERATOR_ALPN {
+            return None
+        }
+        let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(OPERATOR_PIPELINE)
+        let _ = result.ok(channel.send(to, WireJoined(id, clone(point), take tx)))?
+        Serving(take rx)
+    }
+    Some(WireSession(
+        id: id,
+        point: take point,
+        phase: take phase,
+        input: list.new(),
+        output: list.new(),
+        written: 0,
+    ))
+}
+
+fn drop_wire(
+    mut sessions: Map[quic.ConnectionHandle, WireSession],
+    conn: quic.ConnectionHandle,
+    to: Sender[platform.Input],
+) waits {
+    if let Some(take s) = map.remove(mut sessions, conn) {
+        let _ = channel.send(to, Flushed(s.id))
+    }
+}
+
+fn drive_operator_listener(take server: OperatorListener) waits {
+    let OperatorListener(
+        socket: take socket,
+        requests: take requests,
+        catalog,
+        identity: take keys,
+        clock: c,
+        random: r,
+        to: take to,
+    ) = take server
+    let mut sock = take socket
+    let mut public: Bytes = list.with_capacity(32)
+    if let Error(_) = secret.public_key(keys.transport, Ed25519, mut public) {
+        let _ = channel.send(to, Lost)
+        return
+    }
+    let Some(take endpoint) = operator.operator_endpoint(r, public, keys.transport) else {
+        let _ = channel.send(to, Lost)
+        return
+    }
+    let mut ep = take endpoint
+    let mut slots: Slots = map.new()
+    let mut sessions: Map[quic.ConnectionHandle, WireSession] = map.new()
+    let mut id = 9223372036854775808u64
+    loop {
+        if let Ok(take socket) = channel.try_receive(requests) {
+            issue_invitation(mut slots, take socket, keys, catalog, r, c)
+        }
+        let mut events: List[quic.Event] = list.new()
+        let deadline = std.clock.deadline_after_ms(
+            host.mono_ns(c),
+            if map.len(sessions) == 0 {
+                50
+            } else {
+                5
+            },
+        )
+        if let Error(_) = quic.drive(mut ep, c, mut sock, mut events, deadline) {
+            let _ = channel.send(to, Lost)
+            return
+        }
+        for event in events {
+            match event {
+                Connected(c: conn, alpn: protocol) => {
+                    id += 1
+                    if let Some(take open) = join_operator(ep, conn, protocol, id, to) {
+                        map.insert(mut sessions, conn, take open)
+                    } else {
+                        quic.close(mut ep, conn, 1, b"")
+                    }
+                },
+                Readable(c: conn, s: stream, early_data: early) => {
+                    let Some(take live) = map.remove(mut sessions, conn) else {
+                        quic.close(mut ep, conn, 1, b"")
+                        continue
+                    }
+                    let mut session = take live
+                    if !early
+                        && stream == quic.StreamId(0)
+                        && option
+                            .is_some(read_operator_wire(
+                            mut ep,
+                            conn,
+                            mut session,
+                            mut slots,
+                            keys,
+                            catalog,
+                            r,
+                            c,
+                            to,
+                        )) {
+                        map.insert(mut sessions, conn, take session)
+                    } else {
+                        let _ = channel.send(to, Flushed(session.id))
+                        quic.close(mut ep, conn, 1, b"")
+                    }
+                },
+                Closed(conn, _) => drop_wire(mut sessions, conn, to),
+                Reset(c: conn, ..) | Stopped(c: conn, ..) => {
+                    drop_wire(mut sessions, conn, to)
+                    quic.close(mut ep, conn, 1, b"")
+                },
+                _ => (),
+            }
+        }
+        let mut ready: List[quic.ConnectionHandle] = list.new()
+        for (conn, _) in sessions {
+            list.push(mut ready, conn)
+        }
+        for conn in ready {
+            let Some(take live) = map.remove(mut sessions, conn) else {
+                continue
+            }
+            let mut session = take live
+            if option.is_some(write_operator_wire(mut ep, conn, mut session, to)) {
+                map.insert(mut sessions, conn, take session)
+            } else {
+                let _ = channel.send(to, Flushed(session.id))
+                quic.close(mut ep, conn, 1, b"")
+            }
+        }
+    }
+}

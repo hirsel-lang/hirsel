@@ -744,12 +744,10 @@ The exits are those of a refused retirement in the table above. A saved plan cou
 the same digest. A member of a parked release cannot be refused alone and exits 1 with `conflict`: the
 operator who parked the release has to take it back first.
 
-This version serves `hirsel login STATE --local`, reads and inspects a host operation by its ID
+This version serves local and invitation login. It reads and inspects a host operation by its ID
 or its saved plan, reads a host's groups and node ledger, retires a group, decides a held retirement, refuses a held deployment and approves a first or a later release.
-It refuses the other forms by name with exit 75: `login --invitation`, `status --context dev`, an
-absolute `--context` file, a Store operation for `op get`, `op inspect` and `op decide`, and for `op decide`
-also `--approve` with a file, `--decision -` and the options `--package-store` and `--wait`. Signing in
-from another machine comes in a follow-up.
+It refuses an absolute `--context` file, a Store operation for `op get`, `op inspect` and `op decide`, and for `op decide`
+also `--approve` with a file, `--decision -` and the options `--package-store` and `--wait` with exit 75.
 
 Set `host.operator_listen` to a UDP/QUIC `IP:PORT` endpoint in the host settings (pairing uses QUIC profile `hirsel-operator-pair/3`, never TCP). On the host, `hirsel login STATE --local` checks the
 owner, permissions and peer UID of the local operator socket and records the
@@ -761,11 +759,16 @@ a symbolic link. Login replaces only the
 `local` context, in one step, and keeps every other saved context. When it
 refuses, it leaves the saved contexts unchanged. Local login works on Linux only. `hirsel host pair FILE [--context local]` requires the local host state/socket (not an arbitrary remote context) and creates a new,
 operator-owned mode-0600 file carrying the issuing Catalog StoreId, founder ML-DSA-65 key, host Ed25519 transport pin, and invitation secret. Transfer it privately over an authenticated
-out-of-band channel. On the workstation, `hirsel login HOST:PORT --invitation FILE`
+out-of-band channel. Keep the file under a private directory on the workstation, owned by
+the signing-in user with mode 0600, without symbolic links. On Linux, `hirsel login HOST:PORT --invitation FILE`
+takes an IPv4 address and port or a bracketed IPv6 address and port. It
 verifies the Catalog StoreId and founder's pinned ML-DSA-65 key and proves possession of the invitation
 secret and the workstation's pairing key. After the catalog enrolls the
-workstation's transport key, login saves the host address, transport pin and
-catalog identity. The CLI never prints the secret or takes it as an argument.
+workstation's transport key, login atomically saves the host address, transport pin,
+Catalog identity and workstation key in mode-0600 `contexts.json` inside the mode-0700
+`hirsel` configuration folder. The address becomes the active context. Login preserves
+all other contexts, including `local`. Use `hirsel host show` with the active context
+or `hirsel ps --context HOST:PORT` to select the same address explicitly. The CLI never prints the secret or takes it as an argument.
 The founder expires the invitation after 120 seconds. Anyone with a copy can
 claim it first. Login deletes its file after saving the context. A refusal
 after the hello directs the user to the founder's operator inventory.
@@ -780,7 +783,7 @@ Login saves contexts and the active name in the private
 `$XDG_CONFIG_HOME/hirsel/contexts.json` or `~/.config/hirsel/contexts.json`.
 The local context is named `local` and each remote context is named by its
 address. `--context NAME` selects a saved context for one invocation. An
-absolute `--context` file selects its saved active context. `--group` selects
+absolute `--context` file is currently unsupported. `--group` selects
 an explicit workload and can pin its incarnation. `user_v1.Config` configures
 package and compiler settings. It refuses the former operator context fields.
 
