@@ -1211,6 +1211,7 @@ fn parse_units(
                 take constants,
                 take items,
                 take paths,
+                None,
                 take units,
                 take starts,
                 take packages,
@@ -1308,7 +1309,15 @@ fn prelude_type(name: Bytes) -> bool {
         || name == b"FloatError"
 }
 
-fn bind(mut m: Module, t: u32, kind: u8, unit: u32, row: u64, tag: u32) {
+fn binding_order(kind: u8) -> u8 {
+    if kind == VARIANT_NAME {
+        SUM_NAME
+    } else {
+        kind
+    }
+}
+
+fn bind(mut m: Module, t: u32, kind: u8, unit: u32, row: u64, tag: u32, extending: bool) {
     let key = clone(spelling(m, t))
     let typed = kind == RECORD_NAME || kind == SUM_NAME || kind == ALIAS_NAME
     if typed && !m.hides_prelude && m.units[int.widen(unit)].package != 0 && prelude_type(key) {
@@ -1320,19 +1329,30 @@ fn bind(mut m: Module, t: u32, kind: u8, unit: u32, row: u64, tag: u32) {
         take key,
         list.new(),
         scoped fn(mut rows: List[Symbol]) {
+            let mut at = list.len(rows)
             list.push(mut rows, entry)
+            if extending {
+                while at > 0 && binding_order(rows[at - 1].kind) > binding_order(kind) {
+                    list.swap(mut rows, at - 1, at)
+                    at -= 1
+                }
+            }
         },
     )
 }
 
 pub fn index_sum(mut m: Module, i: u64) {
+    bind_sum(mut m, i, false)
+}
+
+fn bind_sum(mut m: Module, i: u64, extending: bool) {
     let unit = m.sums[i].unit
     let name = m.sums[i].name
     let vs = m.sums[i].variants
-    bind(mut m, name, SUM_NAME, unit, i, 0)
+    bind(mut m, name, SUM_NAME, unit, i, 0, extending)
     for tag in 0u32 .. vs.len {
         let n = m.variants[int.widen(vs.start + tag)].name
-        bind(mut m, n, VARIANT_NAME, unit, i, tag)
+        bind(mut m, n, VARIANT_NAME, unit, i, tag, extending)
     }
 }
 
@@ -1363,29 +1383,34 @@ fn unbind(mut m: Module, t: u32) {
 pub fn index_items(mut m: Module) {
     m.symbols = map.new()
     m.hides_prelude = false
-    for i in 0u64 .. list.len(m.functions) {
+    map.reserve(mut m.symbols, list.len(m.functions) + list.len(m.records) + list.len(m.variants))
+    bind_items(mut m, 0, 0, 0, 0, 0, false)
+}
+
+fn bind_items(mut m: Module, f: u64, c: u64, r: u64, s: u64, a: u64, extending: bool) {
+    for i in f .. list.len(m.functions) {
         let name = m.functions[i].name
         let unit = m.functions[i].unit
-        bind(mut m, name, FUNCTION_NAME, unit, i, 0)
+        bind(mut m, name, FUNCTION_NAME, unit, i, 0, extending)
     }
-    for i in 0u64 .. list.len(m.constants) {
+    for i in c .. list.len(m.constants) {
         let k = m.constants[i]
         if spelling(m, k.name) != b"_" {
-            bind(mut m, k.name, CONSTANT_NAME, k.unit, i, 0)
+            bind(mut m, k.name, CONSTANT_NAME, k.unit, i, 0, extending)
         }
     }
-    for i in 0u64 .. list.len(m.records) {
+    for i in r .. list.len(m.records) {
         let name = m.records[i].name
         let unit = m.records[i].unit
-        bind(mut m, name, RECORD_NAME, unit, i, 0)
+        bind(mut m, name, RECORD_NAME, unit, i, 0, extending)
     }
-    for i in 0u64 .. list.len(m.sums) {
-        index_sum(mut m, i)
+    for i in s .. list.len(m.sums) {
+        bind_sum(mut m, i, extending)
     }
-    for i in 0u64 .. list.len(m.aliases) {
+    for i in a .. list.len(m.aliases) {
         let name = m.aliases[i].name
         let unit = m.aliases[i].unit
-        bind(mut m, name, ALIAS_NAME, unit, i, 0)
+        bind(mut m, name, ALIAS_NAME, unit, i, 0, extending)
     }
 }
 
@@ -1667,6 +1692,7 @@ pub opaque type Reads {
     end: Option[Bases],
     changed: List[bool],
     units: List[Option[ParsedUnit]],
+    resident: Option[List[(bool, u64, u64)]],
     reused: u64,
     work: ReadWork,
     originals: u64,
@@ -1707,6 +1733,7 @@ pub fn reads(keep: bool) -> Reads {
         end: None,
         changed: list.new(),
         units: list.new(),
+        resident: None,
         reused: 0,
         originals: 0,
         projecting: false,
@@ -1760,7 +1787,7 @@ pub fn has_expression(r: Reads) -> bool {
 }
 
 pub fn read_core_bodies(mut r: Reads) {
-    if !r.joined {
+    if !r.joined && option.is_none(view r.resident) {
         r = reads(true)
     }
     r.core_bodies = true
@@ -1829,6 +1856,7 @@ type ParsedUnit {
     first: List[bool],
     tokens: List[lex.Token],
     exprs: Bytes,
+    wire: Option[WireRows],
     stmts: List[Stmt],
     args: List[Arg],
     generics: List[Generic],
@@ -1901,8 +1929,27 @@ fn save_unit(
     constants: List[Constant],
     items: Items,
 ) -> ParsedUnit {
+    save_rows(unit, staged, limit, base, p, functions, clones, constants, items, None)
+}
+
+fn save_rows(
+    unit: Unit,
+    staged: bool,
+    limit: u64,
+    base: Bases,
+    p: Parser,
+    functions: List[Function],
+    clones: List[Function],
+    constants: List[Constant],
+    items: Items,
+    take wire: Option[WireRows],
+) -> ParsedUnit {
     let mut exprs: Bytes = list.new()
-    append_expr_rows(mut exprs, p.exprs, int.widen(base.exprs))
+    let mut first: List[bool] = []
+    if option.is_none(view wire) {
+        append_expr_rows(mut exprs, p.exprs, int.widen(base.exprs))
+        first = clone(list.slice(p.first, int.widen(base.tokens), p.at))
+    }
     ParsedUnit(
         name: clone(unit.name),
         text: clone(list.slice(p.src, unit.start, unit.start + unit.len)),
@@ -1910,9 +1957,10 @@ fn save_unit(
         limit: limit,
         staged: staged,
         base: base,
-        first: clone(list.slice(p.first, int.widen(base.tokens), p.at)),
+        first: take first,
         tokens: clone(list.slice(p.toks, int.widen(base.tokens), p.at)),
         exprs: take exprs,
+        wire: take wire,
         stmts: clone(list.slice(p.stmts, int.widen(base.stmts), list.len(p.stmts))),
         args: clone(list.slice(p.args, int.widen(base.args), list.len(p.args))),
         generics: clone(list.slice(p.generics, int.widen(base.generics), list.len(p.generics))),
@@ -2416,6 +2464,15 @@ fn replay(
         list.append(mut p.pat_fields, row.pat_fields)
         list.append(mut p.arms, row.arms)
         list.append(mut p.outlives, row.outlives)
+        if let Some(w) = row.wire && w.unit == unit {
+            list.append(mut functions, row.functions)
+            list.append(mut clones, row.clones)
+            list.append(mut constants, row.constants)
+            list.append(mut items.records, row.records)
+            list.append(mut items.sums, row.sums)
+            list.append(mut items.aliases, row.aliases)
+            return
+        }
     } else {
         for x in row.stmts {
             list.push(mut p.stmts, move_stmt_row(d, x))
