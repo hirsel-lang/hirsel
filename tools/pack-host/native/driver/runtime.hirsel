@@ -1,16 +1,3 @@
-fn sources(root: Dir, part: String) -> Result[List[String], String] waits {
-    let mut files: List[std.dir.Entry] = []
-    std.dir.list(root, mut files, Some(clone(part))) ?=> |_| "cannot list \(part)"
-    let mut paths: List[String] = []
-    for file in files {
-        if string.ends_with(file.name, ".hirsel") {
-            list.push(mut paths, "\(part)/\(file.name)")
-        }
-    }
-    tool.verdict.expect(!list.is_empty(paths), "no sources in \(part)")?
-    Ok(take paths)
-}
-
 fn omitted_runtime_source(file: String) -> bool {
     list.contains(
         [
@@ -23,19 +10,45 @@ fn omitted_runtime_source(file: String) -> bool {
     )
 }
 
-fn stage_runtime(b: Build) -> Result[(), String] waits {
-    if b.target == "linux-x86_64" {
-        let dest = ".build/runtime"
-        if let Ok(_) = std.dir.stat(b.root, dest) {
-            std.dir.remove_all(b.root, dest) ?=> |_| "cannot clear runtime sources"
-        }
-        let _ = run(b, "cp", ["-R", "../../runtime", clone(dest)])?
-    }
+// Both compilers reject paths outside tools/pack-host. Link read-only
+// inputs into each target's private scratch directory for the build.
+fn link_inputs(b: Build, source: String, dest: String) -> Result[(), String] waits {
+    let _ = run(b, "cp", ["-Rl", clone(source), clone(dest)])?
     Ok(())
 }
 
+fn runtime_inputs(
+    b: Build,
+    tmp: Dir,
+    dir: String,
+    parts: List[String],
+) -> Result[List[String], String] waits {
+    let mut args: List[String] = []
+    for part in parts {
+        let path = "\(dir)/\(part)"
+        if let Error(NotFound) = std.dir.stat(tmp, part) {
+            if let Some(parent) = std.path.parent(part) {
+                let _ = std.dir.create_dir_all(tmp, parent) ?=> |_| "cannot create \(parent)"
+            }
+            link_inputs(b, "../../runtime/\(part)", path)?
+        }
+        if part == "hirsel-core-rt/bare" || part == "hirsel-rt-tls/pq" {
+            let mut files: List[std.dir.Entry] = []
+            std.dir.list(tmp, mut files, Some(clone(part))) ?=> |_| "cannot list \(part)"
+            for file in files {
+                if string.ends_with(file.name, ".hirsel")
+                    && !omitted_runtime_source("\(part)/\(file.name)") {
+                    list.push(mut args, "\(path)/\(file.name)")
+                }
+            }
+        } else {
+            list.push(mut args, take path)
+        }
+    }
+    Ok(take args)
+}
+
 fn runtime_object(b: Build) -> Result[(), String] waits {
-    let root = std.dir.narrow(b.root, ".build/runtime") ?=> |_| "stage linux-x86_64 first"
     let (os, arch) = option.unwrap(string.split_once(b.target, "-"))
     let mut parts: List[String] = if b.darwin {
         [
@@ -74,12 +87,12 @@ fn runtime_object(b: Build) -> Result[(), String] waits {
             "hirsel-rt-tls/reactor.hirsel",
             "hirsel-rt-tls/bare",
             "hirsel-rt-tls/native",
-            "hirsel-rt-tls/pq/keccak.hirsel",
             "hirsel-rt-tls/mldsa", "hirsel-rt-kernel/platform/\(arch).hirsel", "hirsel-rt-kernel/platform/\(os).hirsel", "hirsel-core-rt/platform/\(os).hirsel",
             "hirsel-rt-sim/bare",
             "hirsel-exec-loader", "hirsel-exec-loader/\(os)",
             "hirsel-core-rt/bare",
             "hirsel-rt-tls/pq",
+            "hirsel-rt-tls/pq/keccak.hirsel",
             "hirsel-direct-shells/bare/sha512.hirsel",
             "hirsel-direct-shells/bare/hash.hirsel",
             "hirsel-direct-shells/bare/edwards.hirsel",
@@ -87,53 +100,25 @@ fn runtime_object(b: Build) -> Result[(), String] waits {
             "hirsel-direct-shells/adapters/net_wire.hirsel",
         ],
     )
-    let mut args: List[String] = ["--runtime-build", "--emit=obj", "--target=\(b.target)"]
-    for part in parts {
-        if string.ends_with(part, ".hirsel") {
-            list.push(mut args, ".build/runtime/\(part)")
-        } else {
-            for file in sources(root, part)? {
-                if !omitted_runtime_source(file) {
-                    list.push(mut args, ".build/runtime/\(file)")
-                }
-            }
-        }
-    }
-    for file in sources(b.root, "native/adapters/bare")? {
-        list.push(mut args, clone(file))
-    }
-    add_flags(
-        mut args,
-        [
-            "native/adapters/platform/\(os).hirsel",
-            "native/services.hirsel",
-            "native/operator.hirsel",
-        ],
-    )
-    let object = capture(b, command("rt-build", "", args))?
-    std.file.write(b.root, "\(b.out)/core.o", object) ?=> |_| "cannot write runtime object"
+    let out = std.dir.narrow(b.root, b.out) ?=> |_| "missing \(b.out)"
+    tool.scratch.with_dir(
+        out,
+        "core-",
+        scoped fn(tmp: Dir, name: String) -> Result[(), String] waits {
+            let mut args: List[String] = ["--runtime-build", "--emit=obj", "--target=\(b.target)"]
+            add_flags(mut args, runtime_inputs(b, tmp, "\(b.out)/\(name)", parts)?)
+            add_flags(
+                mut args,
+                [
+                    "native/adapters/bare", "native/adapters/platform/\(os).hirsel",
+                    "native/services.hirsel",
+                    "native/operator.hirsel",
+                ],
+            )
+            std.file.write(out, "core.o", run(b, "rt-build", args)?)
+                ?=> |_| "cannot write runtime object"
+            Ok(())
+        },
+    )?
     ordinary(b)
-}
-
-fn stage_vectors(b: Build) -> Result[(), String] waits {
-    let dir = ".build/vectors"
-    let _ = std.dir.create_dir_all(b.root, dir) ?=> |_| "cannot stage vectors"
-    let _ = run(
-        b,
-        "cp",
-        ["-R", "../../core/vector-tests/core_cases/vectors/mldsa65/acvp/.", clone(dir)],
-    )?
-    let _ = run(
-        b,
-        "cp",
-        [
-            "../../runtime/hirsel-rt-tls/pq/keccak.hirsel",
-            "../../runtime/hirsel-rt-tls/mldsa/poly.hirsel",
-            "../../runtime/hirsel-rt-tls/mldsa/keys.hirsel",
-            "../../runtime/hirsel-rt-tls/mldsa/sign.hirsel",
-            "../../runtime/hirsel-rt-tls/mldsa/verify.hirsel",
-            clone(dir),
-        ],
-    )?
-    Ok(())
 }
