@@ -1577,7 +1577,7 @@ fn place_by_calls(mut batch: Batch, mut members: List[member.Member], first: u64
         order[at] = at
     }
     for k in 0u64 .. n {
-        if let member.Function(id) = members[first + k].header.origin {
+        if let member.Function(id) = members[first + k].header.origin && placed[k] != k {
             ir.map_insert(mut batch.next.index, id, base + k)
         }
     }
@@ -1603,9 +1603,11 @@ pkg fn call_order(index: Map[u32, u64], members: List[member.Member], first: u64
     let mut stack: List[u64] = ir.empty_list()
     for root in 0u64 .. n {
         if root < WALK_HEAD {
-            push_callees(places, members[first + root], first, seen, mut stack)
-        } else {
+            push_callees(places, index, members[first + root], first, seen, mut stack)
+        } else if !seen[root] {
             ir.push(mut stack, root)
+        } else {
+            continue
         }
         while let Some(k) = ir.pop(mut stack) {
             if seen[k] {
@@ -1613,7 +1615,7 @@ pkg fn call_order(index: Map[u32, u64], members: List[member.Member], first: u64
             }
             seen[k] = true
             ir.push(mut order, k)
-            push_callees(places, members[first + k], first, seen, mut stack)
+            push_callees(places, index, members[first + k], first, seen, mut stack)
         }
     }
     take order
@@ -1621,7 +1623,8 @@ pkg fn call_order(index: Map[u32, u64], members: List[member.Member], first: u64
 
 // The first callee goes on last, to come off first.
 fn push_callees(
-    places: member.SymbolTable,
+    places: List[u64],
+    index: Map[u32, u64],
     item: member.Member,
     first: u64,
     seen: List[bool],
@@ -1631,7 +1634,7 @@ fn push_callees(
     while r > 0 {
         r -= 1
         // Only functions have a place.
-        let Some(slot) = member.symbol_get(places, item.refs[r].target) else {
+        let Some(slot) = function_place(places, index, item.refs[r].target) else {
             continue
         }
         if slot + 1 >= first && !seen[slot + 1 - first] {
@@ -1852,12 +1855,32 @@ pub fn keeps_base(held: u64, unused: u64) -> bool {
 }
 
 // The row of each function by its symbol.
-fn places_of(index: Map[u32, u64]) -> member.SymbolTable {
-    let mut out = member.symbol_table()
+// Most function numbers are dense. Sparse generated ids still use the
+// original index, so a high number never dictates the allocation size.
+fn places_of(index: Map[u32, u64]) -> List[u64] {
+    let mut out: List[u64] = []
+    ir.fill(mut out, 2 * map.len(index), int.U64_MAX)
     for (id, slot) in index {
-        member.symbol_set(mut out, member.Function(id), slot)
+        let i: u64 = int.widen(id)
+        if i < list.len(out) {
+            out[i] = slot
+        }
     }
     take out
+}
+
+fn function_place(places: List[u64], index: Map[u32, u64], sym: member.Symbol) -> Option[u64] {
+    let member.Function(id) = sym else {
+        return None
+    }
+    let i: u64 = int.widen(id)
+    if i >= list.len(places) {
+        ir.map_get(index, id)
+    } else if places[i] == int.U64_MAX {
+        None
+    } else {
+        Some(places[i])
+    }
 }
 
 fn direct_branch(kind: member.RefKind) -> bool {
@@ -1867,21 +1890,35 @@ fn direct_branch(kind: member.RefKind) -> bool {
         || kind == member.Jump26
 }
 
+fn same_family(a: Definition, b: Definition) -> bool {
+    match (view a, view b) {
+        (Helper(action: x, ..), Helper(action: y, ..)) => x == y,
+        (Named(..), Named(..)) => a == b,
+        _ => false,
+    }
+}
+
 // Address-taken symbols keep distinct addresses. Only direct branches
 // can substitute a different target in the same class.
 pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] {
-    let mut addressed = member.symbol_table()
+    let n = list.len(members)
+    let places = places_of(inputs.index)
+    let mut addressed: List[bool] = []
+    ir.fill(mut addressed, n, false)
     for item in members {
         for r in item.refs {
             if !direct_branch(r.kind) {
-                member.symbol_set(mut addressed, r.target, 0)
+                if let Some(slot) = function_place(places, inputs.index, r.target) && slot + 1 < n {
+                    addressed[slot + 1] = true
+                }
             }
         }
     }
-    let n = list.len(members)
-    let places = places_of(inputs.index)
     let mut classes: List[u64] = list.with_capacity(n)
-    let mut families: Map[(Definition, u64, u64), u64] = map.new()
+    let mut heads: List[u64] = []
+    let mut chain: List[u64] = []
+    ir.fill(mut heads, n, n)
+    ir.fill(mut chain, n, n)
     let mut candidates: List[u64] = []
     for i in 0u64 .. n {
         let item = view members[i]
@@ -1890,11 +1927,11 @@ pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] 
         let member.Function(_) = sym else {
             continue
         }
-        let Some(slot) = member.symbol_get(places, sym) else {
+        let Some(slot) = function_place(places, inputs.index, sym) else {
             continue
         }
         if slot + 1 != i
-            || option.is_some(member.symbol_get(addressed, sym))
+            || addressed[i]
             || list.len(item.defs) != 1
             || item.defs[0].symbol != sym
             || item.defs[0].section != 0
@@ -1903,17 +1940,34 @@ pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] 
             || list.len(item.sections) != 1 {
             continue
         }
-        let family = match view inputs.rows[slot].definition {
-            Named(..) => ir.dup(inputs.rows[slot].definition),
-            Helper(action: a, ..) => Helper(action: a, ty: 0),
+        let family = view inputs.rows[slot].definition
+        let tag: u64 = match view family {
+            Named(
+                unit: unit,
+                name: name,
+            ) => int
+                .widen(crc32c.update(
+                crc32c.update(0, string.as_bytes(unit)),
+                string.as_bytes(name),
+            )),
+            Helper(action: a, ..) => int.widen(a),
             _ => continue,
         }
-        let key = (take family, list.len(item.bytes), list.len(item.refs))
-        if let Some(first) = ir.map_get(families, key) {
-            classes[i] = first
-            ir.push(mut candidates, i)
-        } else {
-            ir.map_insert(mut families, take key, i)
+        let key = (tag + list.len(item.bytes) * 31 + list.len(item.refs)) % n
+        let mut j = heads[key]
+        while j != n {
+            if list.len(item.bytes) == list.len(members[j].bytes)
+                && list.len(item.refs) == list.len(members[j].refs)
+                && same_family(family, inputs.rows[j - 1].definition) {
+                classes[i] = j
+                ir.push(mut candidates, i)
+                break
+            }
+            j = chain[j]
+        }
+        if j == n {
+            chain[i] = heads[key]
+            heads[key] = i
         }
     }
     if list.is_empty(candidates) {
@@ -1922,10 +1976,8 @@ pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] 
     // Split until every matching call reaches the same class. A difference
     // deep in a recursive group can split callers several rounds later. The
     // first member of each class stays its own representative forever.
-    let mut heads: List[u64] = []
-    let mut chain: List[u64] = []
-    ir.fill(mut heads, n, n)
-    ir.fill(mut chain, n, n)
+    list.fill_slice(mut heads, 0, n, n)
+    list.fill_slice(mut chain, 0, n, n)
     loop {
         let mut changes: List[(u64, u64)] = []
         for i in candidates {
@@ -1939,7 +1991,7 @@ pkg fn shared_bodies(inputs: Inputs, members: List[member.Member]) -> List[u64] 
                 heads[first]
             }
             let head = j
-            while j != n && !same_body(places, classes, members[i], members[j]) {
+            while j != n && !same_body(places, inputs.index, classes, members[i], members[j]) {
                 j = chain[j]
             }
             if j == n {
@@ -1977,7 +2029,8 @@ fn same_exec(a: member.Exec, b: member.Exec) -> bool {
 }
 
 fn same_body(
-    places: member.SymbolTable,
+    places: List[u64],
+    index: Map[u32, u64],
     classes: List[u64],
     a: member.Member,
     b: member.Member,
@@ -2001,10 +2054,10 @@ fn same_body(
         }
         if x.target != y.target {
             // Only functions have a place.
-            let Some(u) = member.symbol_get(places, x.target) else {
+            let Some(u) = function_place(places, index, x.target) else {
                 return false
             }
-            let Some(v) = member.symbol_get(places, y.target) else {
+            let Some(v) = function_place(places, index, y.target) else {
                 return false
             }
             if classes[u + 1] != classes[v + 1] {

@@ -411,12 +411,14 @@ fn index_parts(
 // Keep token boundaries and everything that can change names or positions.
 // Plain decimal values have no declaration edges. Keep tuple selectors,
 // suffixes and base prefixes, as well as escapes and non-ASCII text.
-fn file_shape(m: source.syntax.Module, i: u64) -> Bytes {
+fn file_shape(m: source.syntax.Module, i: u64) -> (Bytes, Bytes) {
     let u = view m.units[i]
     let end = u.start + u.len
     let first = check.first_token_from(m, u.start)
     let last = check.first_token_from(m, end)
     let mut buf = ir.dup(ir.slice_list(m.source, u.start, end))
+    let mut declarations: Bytes = []
+    let mut last_text = u.start
     for at in first .. last {
         let token = m.tokens[at]
         let kind = source.lex.kind_of(token)
@@ -435,6 +437,12 @@ fn file_shape(m: source.syntax.Module, i: u64) -> Bytes {
         let to = source.lex.end(span)
         if from < u.start || to > end {
             continue
+        }
+        // A string can grow without changing the declarations a body reads.
+        // Keep every byte between string tokens, including all type uses.
+        if kind == source.lex.STRING {
+            put_sized_bytes(mut declarations, ir.slice_list(m.source, last_text, from))
+            last_text = to
         }
         if decimal {
             let mut plain = true
@@ -458,7 +466,8 @@ fn file_shape(m: source.syntax.Module, i: u64) -> Bytes {
             }
         }
     }
-    sha256_bytes(buf)
+    put_sized_bytes(mut declarations, ir.slice_list(m.source, last_text, end))
+    (sha256_bytes(buf), sha256_bytes(declarations))
 }
 
 fn source_plan(
@@ -467,7 +476,7 @@ fn source_plan(
     s: native.Session,
     hashes: List[Bytes],
 ) -> native.SourcePlan {
-    let mut plan = native.SourcePlan(layout: [], files: [], shape: [], reach: None, sources: (0, 0))
+    let mut plan = native.empty_source_plan()
     let mut buf: Bytes = []
     if list.is_empty(hashes)
         || !check.emitted_shape(
@@ -480,27 +489,45 @@ fn source_plan(
         return take plan
     }
     plan.layout = ir.dup(c.around.layout)
+    // A changed inline width can switch the entire image to guarded calls
+    // even when the file's masked decimal tokens have the same shape.
+    ir.put_byte(
+        mut buf,
+        if s.check_all {
+            1
+        } else {
+            0
+        },
+    )
     let supplied: u64 = int.widen(check.program_units(m))
     ir.put_word_le(mut buf, supplied)
     ir.put_word_le(mut buf, list.len(hashes))
+    let mut positions: Bytes = []
     for i in 0u64 .. list.len(hashes) {
-        let shape = if i >= supplied {
-            ir.dup(hashes[i])
+        let (take shape, take declarations) = if i >= supplied {
+            (ir.dup(hashes[i]), ir.dup(hashes[i]))
         } else if let Some(
             old,
         ) = view s.saved_image && i < list.len(old.plan.files) && old.plan.files[i].0 == hashes[i] {
-            ir.dup(old.plan.files[i].1)
+            (ir.dup(old.plan.files[i].1), ir.dup(old.plan.files[i].2))
         } else {
             file_shape(m, i)
         }
-        ir.put_word_le(mut buf, m.units[i].start)
-        ir.put_word_le(mut buf, m.units[i].len)
         put_sized_bytes(mut buf, string.as_bytes(check.unit_path(m, i)))
-        ir.put_bytes(mut buf, shape)
-        ir.push(mut plan.files, (ir.dup(hashes[i]), take shape))
+        ir.put_word_le(mut positions, m.units[i].start)
+        ir.put_word_le(mut positions, m.units[i].len)
+        ir.put_bytes(mut positions, shape)
+        ir.push(mut plan.files, (ir.dup(hashes[i]), take shape, take declarations))
     }
-    plan.shape = sha256_bytes(buf)
-    if let Some(old) = view s.saved_image && old.plan.shape == plan.shape {
+    let emitted = sha256_bytes(buf)
+    ir.put_bytes(mut positions, emitted)
+    plan.shape = sha256_bytes(positions)
+    let mut body = take emitted
+    for (_, _, declarations) in plan.files {
+        ir.put_bytes(mut body, declarations)
+    }
+    plan.declarations = sha256_bytes(body)
+    if let Some(old) = view s.saved_image && same_declarations(old.plan, plan) {
         plan.reach = old.plan.reach
     }
     take plan
@@ -522,6 +549,9 @@ fn prior_sources(s: native.Session, plan: native.SourcePlan, previous: Bytes) ->
     let mut changed: Map[Bytes, u64] = map.new()
     for i in 0u64 .. list.len(plan.files) {
         if old.files[i].0 != plan.files[i].0 {
+            if list.len(old.files[i].0) != 32 || list.len(plan.files[i].0) != 32 {
+                return None
+            }
             ir.map_insert(mut changed, ir.dup(old.files[i].0), i)
         }
     }
@@ -536,7 +566,17 @@ fn prior_sources(s: native.Session, plan: native.SourcePlan, previous: Bytes) ->
     if count > (list.len(data) - 8) / 72 {
         return None
     }
-    if !map.is_empty(changed) {
+    if map.len(changed) == 1 {
+        for (digest, i) in changed {
+            let first: u64 = ir.word_le(digest, 0)
+            for k in 0u64 .. count {
+                let at = 8 + 72 * k + 40
+                if ir.word_le::[u64](data, at) == first && bytes_eq_at(data, at, digest, 0, 32) {
+                    list.copy_from_slice(mut data, at, plan.files[i].0)
+                }
+            }
+        }
+    } else if !map.is_empty(changed) {
         for k in 0u64 .. count {
             let at = 8 + 72 * k + 40
             if let Some(i) = ir.map_get(changed, ir.slice_list(data, at, at + 32)) {
@@ -547,11 +587,8 @@ fn prior_sources(s: native.Session, plan: native.SourcePlan, previous: Bytes) ->
     Some(take data)
 }
 
-fn prior_plan(s: native.Session, plan: native.SourcePlan) -> bool {
-    if let Some(table) = view s.saved_image {
-        return !list.is_empty(plan.shape) && plan.shape == table.plan.shape
-    }
-    false
+fn same_declarations(old: native.SourcePlan, plan: native.SourcePlan) -> bool {
+    !list.is_empty(plan.shape) && (plan.shape == old.shape || plan.declarations == old.declarations)
 }
 
 // For an ordinary file with no inlined callees all names and line positions

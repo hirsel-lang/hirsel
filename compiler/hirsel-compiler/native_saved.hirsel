@@ -39,8 +39,10 @@ pub type SavedUnit: codec {
 // same-width text literal. Keep the two identities separate.
 pub type SourcePlan: codec {
     layout: List[Digest],
-    files: List[(Bytes, Bytes)],
+    // File digest, position-sensitive shape, and spelling outside strings.
+    files: List[(Bytes, Bytes, Bytes)],
     shape: Bytes,
+    declarations: Bytes,
     reach: Option[(u64, u64)],
     sources: (u64, u64),
 }
@@ -419,33 +421,62 @@ pkg fn rename_slots(mut old: layout.Prior, members: List[member.Member], inputs:
 // Function numbers can be reassigned after a source insertion. The page
 // key names a candidate only. Literal fields, patches and sections still
 // have to match, and changed definition names require fresh resolution.
-fn rebind_rows(mut old: layout.Prior, members: List[member.Member], inputs: Inputs) {
-    let mut keys: Map[Digest, u64] = map.new()
-    let mut indexed = false
-    for item in members {
+fn rebind_rows(mut old: layout.Prior, members: List[member.Member], keys: List[Digest]) {
+    let mut missing: List[u64] = []
+    let distinct = !old.rebound && member.symbol_count(old.old_by_origin) == list.len(old.rows)
+    for i in 0u64 .. list.len(members) {
+        let item = view members[i]
         let sym = item.header.origin
         let member.Function(_) = sym else {
             continue
         }
-        let key = code_key(inputs, item)
+        let key = keys[i]
         if key == [0; 8] {
+            continue
+        }
+        if distinct && i < list.len(old.rows) && old.rows[i].origin == sym {
+            if old.rows[i].code_key != key {
+                ir.push(mut missing, i)
+            }
             continue
         }
         if let Some(k) = member.symbol_get(old.old_by_origin, sym) && old.rows[k].code_key == key {
             continue
         }
-        if !indexed {
-            for i in 0u64 .. list.len(old.rows) {
-                let prior = old.rows[i].code_key
-                if prior != [0; 8] {
-                    ir.map_insert(mut keys, prior, i)
-                }
+        ir.push(mut missing, i)
+    }
+    if list.is_empty(missing) {
+        return
+    }
+    let n = list.len(old.rows)
+    if list.len(missing) == 1 {
+        let i = missing[0]
+        let key = keys[i]
+        let mut j = n
+        while j > 0 {
+            j -= 1
+            if old.rows[j].code_key == key {
+                old.rebound = true
+                member.symbol_set(mut old.old_by_origin, members[i].header.origin, j)
+                break
             }
-            indexed = true
         }
-        if let Some(index) = ir.map_get(keys, key) {
+        return
+    }
+    let mut matches: Map[Digest, u64] = map.new()
+    for i in missing {
+        ir.map_insert(mut matches, keys[i], n)
+    }
+    for i in 0u64 .. n {
+        let key = old.rows[i].code_key
+        if map.contains(matches, key) {
+            ir.map_insert(mut matches, key, i)
+        }
+    }
+    for i in missing {
+        if let Some(index) = ir.map_get(matches, keys[i]) && index < n {
             old.rebound = true
-            member.symbol_set(mut old.old_by_origin, sym, index)
+            member.symbol_set(mut old.old_by_origin, members[i].header.origin, index)
         }
     }
 }
@@ -457,9 +488,14 @@ fn link_features(
     inputs: Inputs,
 ) -> (u64, bool) {
     let mut checked = member.symbol_table()
+    let mut keys: List[Digest] = []
     if let Some(mut old) = s.old_link {
-        if !s.stored || !rename_slots(mut old, members, inputs) {
-            rebind_rows(mut old, members, inputs)
+        if !rename_slots(mut old, members, inputs) {
+            keys = list.with_capacity(list.len(members))
+            for item in members {
+                ir.push(mut keys, code_key(inputs, item))
+            }
+            rebind_rows(mut old, members, keys)
         }
         for id in inputs.checked {
             member.symbol_set(mut checked, member.Function(id), 0)
@@ -486,13 +522,23 @@ fn link_features(
         let k = match view s.old_link {
             Some(
                 old,
+            ) if !old.rebound
+                && i < list.len(old.rows)
+                && old.rows[i].origin == item.header.origin
+                && member.symbol_count(old.old_by_origin) == list.len(old.rows) => i,
+            Some(
+                old,
             ) => option.unwrap_or(
                 member.symbol_get(old.old_by_origin, item.header.origin),
                 list.len(old.rows),
             ),
             None => 0u64,
         }
-        let key = code_key(inputs, item)
+        let key = if i < list.len(keys) {
+            keys[i]
+        } else {
+            code_key(inputs, item)
+        }
         let (
             digest,
             from_page,
@@ -774,7 +820,7 @@ pkg fn save_image(
     SavedImage(
         pages: None,
         stack: ir.dup(s.stack),
-        plan: SourcePlan(layout: [], files: [], shape: [], reach: None, sources: (0, 0)),
+        plan: empty_source_plan(),
         sha256: take digest,
         shell_digest: take shell,
         flags: option.unwrap(s.build_flags),
@@ -798,8 +844,11 @@ pkg fn save_image(
     )
 }
 
-// The declaration walk reads the written names and types of the emitted
-// definitions. Only the authenticated image's matching plan carries a count.
+pkg fn empty_source_plan() -> SourcePlan {
+    SourcePlan(layout: [], files: [], shape: [], declarations: [], reach: None, sources: (0, 0))
+}
+
+// The declaration walk also reads references and type uses inside bodies.
 pub fn build_reach(mut s: Session, m: source.syntax.Module, c: check.Checked) -> check.BuildReach {
     if option.is_none(s.build_flags) {
         return check.build_reach(m, c, s.inputs.index)
