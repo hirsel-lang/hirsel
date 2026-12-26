@@ -574,6 +574,17 @@ pub fn tick(env: Env, dry: bool) -> Result[Report, Fail] waits {
             string.push(mut text, "started \(unit)\n")
         }
     }
+    if control.nightly.failed_setup(l.state, env.now)
+        && control.nightly.retry(l.state, env.now, preflight_key(env, sha, p)) {
+        let _ = exec(
+            env,
+            SYSTEMCTL,
+            ["--user", "start", "--no-block", "hirsel-perf-nightly.service"],
+            "",
+            10u64,
+        )?
+        string.push(mut text, "retrying nightly preflight\n")
+    }
     Ok(said(text))
 }
 
@@ -836,18 +847,19 @@ fn night(
             if evidence == None {
                 let staged = prepare_flight(env, d, f.head, f.rows)
                 if staged.ready == 0u64 {
-                    record_refusals(env, f, staged.stopped)?
-                    return Error(Unavailable(
-                        "night \(f.day) not opened: \(option.unwrap_or(unrun_text(staged.stopped), "")); fix this and rerun nightly before 23:35 UTC",
-                    ))
+                    let why = option.unwrap_or(unrun_text(staged.stopped), "no runnable kits")
+                    let immutable = list.len(staged.stopped) == 1u64
+                        && control.nightly.toolchain_failure(why) != None
+                    record_preflight(env, f, p, staged.stopped, why, immutable)?
+                    return Error(Unavailable("night \(f.day) preflight failed: \(why)"))
                 }
                 string.push(mut text, staged.done)
                 stopped = clone(staged.stopped)
                 let spent = (core.host.mono_ns(env.c) - began) / 1000000000u64
                 if spent >= f.lease_left {
-                    return Error(Unavailable(
-                        "night \(f.day) not opened, nothing recorded: staging its kits took \(spent) s and the last lease start was in \(f.lease_left) s",
-                    ))
+                    let why = "staging kits took \(spent) s and the last lease start was in \(f.lease_left) s"
+                    record_preflight(env, f, p, stopped, why, false)?
+                    return Error(Unavailable("night \(f.day) preflight failed: \(why)"))
                 }
             }
             let planned = control.nightly.record(
@@ -1328,8 +1340,7 @@ fn unrun_text(xs: List[Unrun]) -> Option[String] {
     Some(why)
 }
 
-/// Records each failed setup on the rows it stopped.
-fn record_refusals(env: Env, f: control.nightly.Flight, xs: List[Unrun]) -> Result[(), Fail] waits {
+fn setup_records(env: Env, f: control.nightly.Flight, xs: List[Unrun]) -> List[List[String]] {
     let mut records: List[List[String]] = list.new()
     let at = control.publish.stamp(env.now)
     for x in xs {
@@ -1337,6 +1348,35 @@ fn record_refusals(env: Env, f: control.nightly.Flight, xs: List[Unrun]) -> Resu
             list.push(mut records, clone(r))
         }
     }
+    take records
+}
+
+fn record_preflight(
+    env: Env,
+    f: control.nightly.Flight,
+    p: control.plan.Plan,
+    xs: List[Unrun],
+    why: String,
+    immutable: bool,
+) -> Result[(), Fail] waits {
+    let mut records = setup_records(env, f, xs)
+    let key = preflight_key(env, f.head, p)
+    list.push(
+        mut records,
+        ledger.preflight.refusal(
+            f.head,
+            key,
+            why,
+            immutable && model.wire.is_hex(key, 64),
+            control.publish.stamp(env.now),
+        ),
+    )
+    let _ = record_all(env, records)?
+    Ok(())
+}
+
+fn record_refusals(env: Env, f: control.nightly.Flight, xs: List[Unrun]) -> Result[(), Fail] waits {
+    let records = setup_records(env, f, xs)
     if !list.is_empty(records) {
         let _ = record_all(env, records)?
     }
@@ -1711,15 +1751,32 @@ fn prepare_flight(
                 string.push(mut done, "kit \(k.at): \(k.how)\n")
                 ready += 1u64
             },
-            Error(
-                e,
-            ) => list.push(
-                mut failures,
-                Unrun(refused: runs, why: "\(family) kit at \(sha): \(fail_text(e))"),
-            ),
+            Error(e) => {
+                let why = fail_text(e)
+                if control.nightly.toolchain_failure(why) != None {
+                    group_failure(mut failures, runs, why)
+                } else {
+                    list.push(
+                        mut failures,
+                        Unrun(refused: runs, why: "\(family) kit at \(sha): \(why)"),
+                    )
+                }
+            },
         }
     }
     Preflight(done: done, ready: ready, stopped: failures)
+}
+
+fn group_failure(mut failures: List[Unrun], runs: List[String], why: String) {
+    for i in 0u64 .. list.len(failures) {
+        if failures[i].why == why {
+            for id in runs {
+                list.push(mut failures[i].refused, clone(id))
+            }
+            return
+        }
+    }
+    list.push(mut failures, Unrun(refused: clone(runs), why: clone(why)))
 }
 
 fn ask_box(

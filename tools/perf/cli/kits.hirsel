@@ -307,12 +307,57 @@ fn known_kit(family: String) -> Result[registry.Kit, Fail] {
     }
 }
 
+fn toolchain_key(env: Env, sha: String, seed: String) -> Result[String, Fail] waits {
+    let installed = read_text(env.data, "INSTALLED", 65536u64)?
+    let deployment = read_text(env.root, registry.DEPLOYMENT, control.plan.DEPLOYMENT_BYTES_MAX)?
+    let receipt = read_text(env.data, "kits/\(sha)/toolchain.inputs", 4096u64)?
+    Ok(model.identity.fingerprint(
+        "hirsel.perf.bootstrap.v1",
+        [
+            clone(sha),
+            clone(seed),
+            clone(COMPILER_CYCLE_PROGRAM),
+            ledger.fold.opt(installed),
+            ledger.fold.opt(deployment),
+            ledger.fold.opt(receipt),
+        ],
+    ))
+}
+
+fn preflight_key(env: Env, sha: String, p: control.plan.Plan) -> String waits {
+    match preflight_digest(env, sha, p) {
+        Ok(key) => key,
+        Error(_) => "unknown-\(sha)",
+    }
+}
+
+fn preflight_digest(env: Env, sha: String, p: control.plan.Plan) -> Result[String, Fail] waits {
+    let mut inputs: List[
+        String,
+    ] = [toolchain_key(env, sha, seed_digest(env)?)?, clone(p.hash), clone(registry.BENCHMARKS_PIN)]
+    for (_, family, _) in groups(registry.rows(), registry.nightly_rows(p)) {
+        if let Some(k) = registry.kit(family) {
+            list.push(mut inputs, recipe(k))
+            list.push(
+                mut inputs,
+                ledger.fold.opt(read_text(env.data, "kits/\(sha)/\(family).inputs", 4096u64)?),
+            )
+        }
+    }
+    Ok(model.identity.fingerprint("hirsel.perf.preflight.v1", inputs))
+}
+
 /// ensure_kit for a caller that holds the kit lock.
 fn held_kit(env: Env, k: registry.Kit, sha: String) -> Result[Staged, Fail] waits {
     let at = "kits/\(sha)/\(k.family)"
     let seed = seed_digest(env)?
     let Some(why) = unusable(env, k, sha, seed, at) else {
         return Ok(Staged(at: at, how: "verified, reused"))
+    }
+    let key = toolchain_key(env, sha, seed)?
+    let blocked = "bootstrap-\(key).refused"
+    if let Some(why) = read_text(env.data, "refused/\(blocked)", 65536u64)? {
+        return Error(Producer(why))
     }
     sweep_kits(env)?
     let builder = builder_of(env)?
@@ -329,7 +374,14 @@ fn held_kit(env: Env, k: registry.Kit, sha: String) -> Result[Staged, Fail] wait
     let result = publish_kit(env, builder, k, sha, seed, work, at)
     std.dir.remove_all(env.data, work)
         ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
-    result?
+    if let Error(f) = result {
+        if let Some(cause) = control.nightly.toolchain_failure(fail_text(f)) {
+            let why = "cannot stage the toolchain at \(sha): \(cause)"
+            put(subdir(env.data, "refused")?, blocked, why)?
+            return Error(Producer(why))
+        }
+        return Error(clone(f))
+    }
     let by = match builder {
         Some((id, _)) => " on \(id)",
         None => string.new(),
