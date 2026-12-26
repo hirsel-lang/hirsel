@@ -121,25 +121,29 @@ pub fn component_hit(
             ..,
         ) = take built
         spans.discover += discover
-        let read = (counts.files, counts.source_bytes)
-        let artifact: ArtifactInfo = (clone(want), clone(runtime), reach, read, take published)
         let linked = compile_stats.instant(mut timed)
         at = linked
-        let _ = driver_call.save_build(
-            mut hot,
-            mut flight,
-            defer,
-            store,
-            identity,
-            root,
-            Some(take artifact),
-            image,
-            (no_pages(), UncheckedRevision),
-            Some(take state),
-            None,
-            mut counts.notes,
-            mut timed,
-        )
+        if plan.write_cache {
+            let read = (counts.files, counts.source_bytes)
+            let artifact: ArtifactInfo = (clone(want), clone(runtime), reach, read, take published)
+            let _ = driver_call.save_build(
+                mut hot,
+                mut flight,
+                defer && store.shared,
+                store.shared && names_program(),
+                None,
+                store,
+                identity,
+                root,
+                Some(take artifact),
+                image,
+                (no_pages(), UncheckedRevision),
+                Some(take state),
+                None,
+                mut counts.notes,
+                mut timed,
+            )
+        }
         native.lap(mut at, mut spans.facts)
         counts.spans = native.span_rows(marks, spans)
         counts.passes = native.pass_rows(marks, spans)
@@ -488,7 +492,7 @@ const RECENT_NS: i64 = 3600000000000
 /// Dates a pack of the shared store by its last use: writes its first byte again, which leaves
 /// the contents alone.
 pub fn mark_used(store: self_host.BuildCache, path: String) waits {
-    if !store.shared {
+    if !store.shared || store.lent {
         return
     }
     if let Ok(take f) = host.open(store.workspace, path, ReadWrite) {
@@ -1279,6 +1283,228 @@ pub fn save_revision(
     )
 }
 
+type GenerationWire = (
+    Option[PreparedRevision],
+    PreparedRevision,
+    Option[ArtifactInfo],
+    Option[self_host.BuildUpload],
+    bool,
+    u64,
+)
+
+pub fn publisher_key(store: self_host.BuildCache) -> String waits {
+    let mut scope = b"hirsel.build.publisher.v1"
+    list.append(mut scope, writer_identity())
+    list.append(mut scope, store.master)
+    if let Ok(Some(path)) = generation_platform.working_directory() {
+        list.append(mut scope, string.as_bytes(path))
+    }
+    std.sha256.hex(scope)
+}
+
+pub fn send_revision(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    root: String,
+    take artifact: Option[ArtifactInfo],
+    image: Bytes,
+    take saved: (MemberPages, RevisionFacts),
+    take component: Option[standalone.ComponentState],
+    take checks: Option[PreparedRevision],
+    take upload: Option[self_host.BuildUpload],
+    mut flight: Option[HostFile],
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> Result[(), String] waits {
+    let ready = prepare_revision(
+        identity,
+        root,
+        None,
+        [],
+        take saved,
+        take component,
+        no_held_check(),
+        None,
+        mut notes,
+        mut timed,
+    )?
+    let size = if option.is_some(view artifact) && image_fits(image, mut notes) {
+        list.len(image)
+    } else {
+        0u64
+    }
+    let frame: GenerationWire = (
+        take checks,
+        take ready,
+        take artifact,
+        take upload,
+        option.is_some(view flight),
+        size,
+    )
+    let codec: std.codec.Codec[GenerationWire] = std.codec.of()
+    let mut data: Bytes = []
+    std.codec.encode(codec, mut data, frame) ?=> |_| "cannot encode build generation"
+    if list.len(data) > cache_auth.MAX_PACK_BYTES
+        || !generation_platform.resident_endpoint(publisher_key(store), 1) {
+        return Error("cannot start build publisher")
+    }
+    let shared = if let Some(mut lock) = flight {
+        result.unwrap_or(host.try_lock_shared(mut lock), false)
+    } else {
+        true
+    }
+    let accepted = shared
+        && generation_platform.resident_send(data)
+        && (size == 0 || generation_platform.send_image(image))
+        && generation_platform.resident_receive(1, 2000) == Some(b"1")
+    generation_platform.resident_disconnect()
+    if accepted {
+        Ok(())
+    } else {
+        Error("build publisher unavailable")
+    }
+}
+
+type Generation {
+    check: Option[PreparedRevision],
+    build: PreparedRevision,
+    artifact: Option[ArtifactInfo],
+    image: Bytes,
+    upload: Option[self_host.BuildUpload],
+    flight: Option[HostFile],
+}
+
+fn receive_generation(store: self_host.BuildCache) -> Option[Generation] waits {
+    let raw = generation_platform.resident_receive(cache_auth.MAX_PACK_BYTES, 5000)?
+    let codec: std.codec.Codec[GenerationWire] = std.codec.of()
+    let Ok(
+        (take check, take build, take artifact, take upload, locked, size),
+    ) = std.codec.decode(codec, raw) else {
+        return None
+    }
+    if build.row.writer != writer_identity() || size > HISTORY_OBJECT_BYTES {
+        return None
+    }
+    let image = if size == 0 {
+        []
+    } else {
+        generation_platform.receive_image(size)?
+    }
+    if list.len(image) != size {
+        return None
+    }
+    let flight = if locked {
+        let Some(info) = view artifact else {
+            return None
+        }
+        Some(
+            compiler_flags_core.follow_flight(
+                store.workspace,
+                store.cache_rel,
+                build.row.identity,
+                info.0,
+            )?,
+        )
+    } else {
+        None
+    }
+    if !generation_platform.resident_send(b"1") {
+        if let Some(take lock) = take flight {
+            self_host.release_lock(take lock)
+        }
+        return None
+    }
+    Some(Generation(
+        check: take check,
+        build: take build,
+        artifact: take artifact,
+        image: take image,
+        upload: take upload,
+        flight: take flight,
+    ))
+}
+
+fn commit_generation(
+    store: self_host.BuildCache,
+    take wire: PreparedRevision,
+    image: Bytes,
+    take artifact: Option[ArtifactInfo],
+) -> bool waits {
+    let PreparedRevision(row: mut row, objects: take objects, slots: take slots) = take wire
+    for (hash, data) in objects {
+        if std.sha256.hash(data) != hash {
+            return false
+        }
+    }
+    if let Some(
+        (take key, take runtime, reach, read, take published),
+    ) = take artifact && !list.is_empty(image) {
+        row
+            .output = Some((
+            take key,
+            take runtime,
+            reach,
+            read,
+            take published,
+            add_image(None, image),
+        ))
+    }
+    let mut notes = ""
+    let mut timed = compile_stats.sections(false)
+    result.is_ok(commit_revision(store, take row, take objects, image, slots, mut notes, mut timed))
+}
+
+pub fn publish_generations(
+    d: Dir,
+    launcher: Launcher,
+    store: self_host.BuildCache,
+    idle: u64,
+) waits {
+    let base = generation_platform.directory_scope(d)
+    let mut next = generation_platform.resident_accept(idle)
+    while option.is_some(next) {
+        let received = receive_generation(store)
+        generation_platform.resident_disconnect()
+        if let Some(
+            Generation(
+                check: take check,
+                build: take build,
+                artifact: take artifact,
+                image: take image,
+                upload: take upload,
+                flight: take flight,
+            ),
+        ) = take received {
+            next = generation_platform.resident_accept(0)
+            let mut committed = false
+            if option.is_none(next) {
+                if let Some(take ready) = take check {
+                    let _ = commit_generation(store, take ready, [], None)
+                    next = generation_platform.resident_accept(0)
+                }
+                if option.is_none(next) {
+                    committed = commit_generation(store, take build, image, take artifact)
+                }
+            }
+            if let Some(take lock) = take flight {
+                self_host.release_lock(take lock)
+            }
+            if committed {
+                next = generation_platform.resident_accept(0)
+                if let Some(take target) = take upload && option.is_none(next) {
+                    self_host.publish_build(launcher, take target)
+                }
+            }
+        } else {
+            next = None
+        }
+        generation_platform.release_directories(clone(base), d)
+        if option.is_none(next) {
+            next = generation_platform.resident_accept(idle)
+        }
+    }
+}
+
 pub fn save_checked(
     store: self_host.BuildCache,
     identity: Bytes,
@@ -1327,6 +1553,43 @@ fn save_using(
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
+    let PreparedRevision(
+        row: take row,
+        objects: take objects,
+        slots: take slots,
+    ) = prepare_revision(
+        identity,
+        root,
+        take artifact,
+        image,
+        take saved,
+        take component,
+        take held,
+        take accepted,
+        mut notes,
+        mut timed,
+    )?
+    commit_revision(store, take row, take objects, image, slots, mut notes, mut timed)
+}
+
+pub opaque type PreparedRevision: codec {
+    row: Revision,
+    objects: Objects,
+    slots: List[layout.Slot],
+}
+
+fn prepare_revision(
+    identity: Bytes,
+    root: String,
+    take artifact: Option[ArtifactInfo],
+    image: Bytes,
+    take saved: (MemberPages, RevisionFacts),
+    take component: Option[standalone.ComponentState],
+    take held: HeldCheck,
+    take accepted: Option[CheckArtifact],
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> Result[PreparedRevision, String] waits {
     compile_stats.enter(mut timed)
     let (take members, take facts) = take saved
     let mut objects: Objects = map.new()
@@ -1429,7 +1692,7 @@ fn save_using(
         compile_stats.handled(mut timed, 1, list.len(data))
     }
     compile_stats.leave(mut timed, "history_encode")
-    commit_revision(store, take row, take objects, image, pending.rows, mut notes, mut timed)
+    Ok(PreparedRevision(row: take row, objects: take objects, slots: replace(mut pending.rows, [])))
 }
 
 // The proofs a test run's checks start from, and where the member's checks keep them.
@@ -1888,6 +2151,8 @@ pub fn keep_build_check(
     take held: HeldCheck,
     take lowering: native.Lowering,
     rechecked: u64,
+    background: bool,
+    mut staged: Option[PreparedRevision],
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> RevisionFacts waits {
@@ -1902,8 +2167,9 @@ pub fn keep_build_check(
     }
     let facts = CheckpointRevision(take proofs, native.no_lowering(), [])
     compile_stats.leave(mut timed, "history_encode")
-    let _ = save_using(
-        store,
+    if let Ok(
+        take ready,
+    ) = prepare_revision(
         checks,
         SHARED_PROOFS,
         None,
@@ -1914,7 +2180,18 @@ pub fn keep_build_check(
         None,
         mut notes,
         mut timed,
-    )
+    ) {
+        if background {
+            staged = Some(take ready)
+        } else {
+            let PreparedRevision(
+                row: take row,
+                objects: take objects,
+                slots: take slots,
+            ) = take ready
+            let _ = commit_revision(store, take row, take objects, [], slots, mut notes, mut timed)
+        }
+    }
     compile_stats.enter(mut timed)
     LoweredRevision(guard, take lowering)
 }

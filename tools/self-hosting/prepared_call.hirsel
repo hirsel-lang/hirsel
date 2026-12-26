@@ -668,6 +668,7 @@ type ResidentBuild {
     checkpoint: check.Checkpoint,
     lowering: native.Lowering,
     members: native.Members,
+    artifact: Option[prepared_run.ArtifactInfo],
     image: Option[BuildImage],
 }
 
@@ -739,6 +740,7 @@ pub fn retain_image(mut hot: ResidentCompiler, take image: Bytes) {
     if let Some(mut build) = hot.build && option.is_none(view build.image) {
         build.image = Some(EmittedBytes(take image))
         if let Some(mut pending) = hot.pending {
+            build.artifact = clone(pending.artifact)
             pending.image = RetainedImage
         }
     } else if let Some(mut pending) = hot.pending {
@@ -746,10 +748,40 @@ pub fn retain_image(mut hot: ResidentCompiler, take image: Bytes) {
     }
 }
 
+fn emitted(
+    hot: Option[ResidentCompiler],
+    identity: Bytes,
+    key: Bytes,
+) -> Option[prepared_run.Artifact] {
+    let Some(held) = view hot else {
+        return None
+    }
+    let Some(build) = view held.build else {
+        return None
+    }
+    let Some(info) = view build.artifact else {
+        return None
+    }
+    if build.identity != identity || info.0 != key {
+        return None
+    }
+    let image = match view build.image {
+        Some(EmittedBytes(data)) => clone(data),
+        Some(CheckedBytes(held)) => clone(native.verified_bytes(held)),
+        None => return None,
+    }
+    if list.is_empty(image) {
+        return None
+    }
+    Some((clone(info.0), clone(info.1), info.2, info.3, clone(info.4), take image))
+}
+
 pub fn save_build(
     mut hot: Option[ResidentCompiler],
     mut flight: Option[HostFile],
     defer: bool,
+    background: bool,
+    take checks: Option[prepared_run.PreparedRevision],
     store: self_host.BuildCache,
     identity: Bytes,
     root: String,
@@ -781,6 +813,22 @@ pub fn save_build(
         }
         return Ok(())
     }
+    if background {
+        return prepared_run.send_revision(
+            store,
+            identity,
+            root,
+            take artifact,
+            image,
+            take saved,
+            take component,
+            take checks,
+            build_upload(take publication),
+            mut flight,
+            mut notes,
+            mut timed,
+        )
+    }
     prepared_run.save_revision(
         store,
         identity,
@@ -794,56 +842,50 @@ pub fn save_build(
     )
 }
 
-// A following CLI waits on the same flight until the new root is visible. An
-// abandoned emission has no image, so it only releases the flight.
-pub fn flush_resident(mut hot: ResidentCompiler) waits {
+fn build_upload(
+    take publication: Option[PendingPublication],
+) -> Option[self_host.BuildUpload] waits {
+    let Some(
+        PendingPublication(depot: take depot, program: take program, pages: take pages),
+    ) = take publication else {
+        return None
+    }
+    self_host.build_upload(depot, program, take pages)
+}
+
+pub fn flush_resident(mut hot: ResidentCompiler, delivered: bool) waits {
     hot.retired = []
     let Some(mut pending) = replace(mut hot.pending, None) else {
         return
     }
-    let flight = replace(mut pending.flight, None)
-    let mut publication: Option[PendingPublication] = None
-    match replace(mut pending.image, AwaitingEmission) {
-        RetainedImage => {
-            if let Some(mut build) = hot.build {
-                if let Some(EmittedBytes(take image)) = replace(mut build.image, None) {
-                    publication = flush_image(take pending, image)
-                    build.image = match native.verify_image(build.lowering, take image) {
-                        Some(take verified) => Some(CheckedBytes(take verified)),
-                        None => Some(EmittedBytes([])),
+    let mut flight = replace(mut pending.flight, None)
+    if delivered {
+        match replace(mut pending.image, AwaitingEmission) {
+            RetainedImage => {
+                if let Some(mut build) = hot.build {
+                    if let Some(EmittedBytes(take image)) = replace(mut build.image, None) {
+                        flush_image(take pending, image, mut flight)
+                        build.image = match native.verify_image(build.lowering, take image) {
+                            Some(take verified) => Some(CheckedBytes(take verified)),
+                            None => Some(EmittedBytes([])),
+                        }
                     }
                 }
-            }
-        },
-        ReplayImage(take image) => {
-            publication = flush_image(take pending, image)
-        },
-        AwaitingEmission => {
-            hot.build = None
-        },
-    }
-    if let Some(
-        PendingPublication(depot: take depot, program: take program, pages: take pages),
-    ) = take publication {
-        let mut notes = ""
-        let mut traffic = build_report.traffic(0, Some(0), Some(0))
-        self_host.depot_publish(
-            depot,
-            program,
-            pages,
-            scoped fn(_: Bytes) -> bool {
-                false
             },
-            mut notes,
-            mut traffic,
-        )
+            ReplayImage(take image) => flush_image(take pending, image, mut flight),
+            AwaitingEmission => {
+                hot.build = None
+            },
+        }
+    } else {
+        hot.build = None
     }
     if let Some(take lock) = take flight {
         self_host.release_lock(take lock)
     }
 }
 
-fn flush_image(take pending: PendingSave, image: Bytes) -> Option[PendingPublication] waits {
+fn flush_image(take pending: PendingSave, image: Bytes, mut flight: Option[HostFile]) waits {
     let PendingSave(
         store: take store,
         identity: take identity,
@@ -856,7 +898,7 @@ fn flush_image(take pending: PendingSave, image: Bytes) -> Option[PendingPublica
     ) = take pending
     let mut notes = ""
     let mut timed = compile_stats.sections(false)
-    let saved = prepared_run.save_revision(
+    let _ = prepared_run.send_revision(
         store,
         identity,
         root,
@@ -864,14 +906,12 @@ fn flush_image(take pending: PendingSave, image: Bytes) -> Option[PendingPublica
         image,
         take saved,
         take component,
+        None,
+        build_upload(take publication),
+        mut flight,
         mut notes,
         mut timed,
     )
-    if result.is_ok(saved) {
-        take publication
-    } else {
-        None
-    }
 }
 
 pub fn resident_target(
@@ -1278,6 +1318,10 @@ fn compile_workspace(
         },
     }
     let owner = check_owner(member, input)
+    let write_cache = match view build {
+        Some(image) => image.plan.write_cache,
+        None => true,
+    }
     let outcome = compile_input(
         tools,
         dirs,
@@ -1326,7 +1370,9 @@ fn compile_workspace(
         save_snapshot(cache, accepted, saved)
         begun(take saved, started)
     } else {
-        keep_proofs(cache, owner, root_hex, None, mut shared)
+        if write_cache {
+            keep_proofs(cache, owner, root_hex, None, mut shared)
+        }
         begun(take outcome, started)
     }
 }
@@ -1381,6 +1427,10 @@ fn compile_input(
     }
     // Without a store there is no saved executable, member or lowering to take or to leave. A
     // build that places assembly has none, and at most one to read.
+    let write_cache = match view native_plan {
+        Some(plan) => plan.write_cache,
+        None => true,
+    }
     let required = option.is_some(view code_store)
     let storage = if asked == None {
         member_store(cache, take code_store)
@@ -1510,7 +1560,11 @@ fn compile_input(
             // Acquire before reading the index, outside the publication lock.
             // A waiter authenticates the leader's result exactly like any hit.
             // A miss after an abort, eviction or failed lock simply builds.
-            if let Some(want) = view exact {
+            let mut retained = match view exact {
+                Some(want) => emitted(hot, identity, want),
+                None => None,
+            }
+            if let Some(want) = view exact && write_cache && option.is_none(view retained) {
                 let mut asked = native.clock_ns()
                 let mut ns = 0u64
                 flight = compiler_flags_core.native_flight(
@@ -1525,10 +1579,16 @@ fn compile_input(
                     waited = Some(ns)
                 }
             }
-            history = prepared_run.revisions(store, identity, 0, mut sections)
+            if option.is_none(view retained) {
+                history = prepared_run.revisions(store, identity, 0, mut sections)
+            }
             if let Some(want) = view exact {
                 let kept = list.len(history)
-                let cached = prepared_run.exact_artifact(store, mut history, want, mut sections)
+                let cached = if option.is_some(view retained) {
+                    replace(mut retained, None)
+                } else {
+                    prepared_run.exact_artifact(store, mut history, want, mut sections)
+                }
                 let found = option.is_some(view cached)
                 let mut local_hit = false
                 let mut restored = match take cached {
@@ -1550,7 +1610,7 @@ fn compile_input(
                     None => None,
                 }
                 list.push(mut tiers, executable_tier(found, list.len(history) < kept, local_hit))
-                if local_hit {
+                if local_hit && write_cache {
                     prepared_run.tally(store.workspace, clone(store.cache_rel), b"h")
                 }
                 if option.is_none(view restored) {
@@ -1639,7 +1699,9 @@ fn compile_input(
                     finish_restored(mut counts, take sections, started, waited)
                     return Accepted(take counts, take binary)
                 }
-                prepared_run.tally(store.workspace, clone(store.cache_rel), b"m")
+                if write_cache {
+                    prepared_run.tally(store.workspace, clone(store.cache_rel), b"m")
+                }
                 if release
                     && record
                     && list.is_empty(input.foreign)
@@ -1730,7 +1792,7 @@ fn compile_input(
     let parsed = check.read_member_observed(input, MAX_REQUEST_BYTES, mut next_reads, mut sections)
     let scanned = check.take_unit_hashes(mut next_reads)
     if result.is_ok(view parsed) {
-        if !resident {
+        if !resident && write_cache {
             settle_reads(storage, pin, mut next_reads, part == ParentCheck, mut sections)
         } else if part == ParentCheck {
             let refreshed = check.resident_reads(mut next_reads)
@@ -2415,6 +2477,8 @@ fn compile_input(
     } else {
         native.one_shot()
     }
+    let may_defer = !required && !plan.from_recipe && prepared_run.names_program()
+    native.set_write_cache(mut code, write_cache)
     code.marks = native.fresh_marks(observe)
     code.omit_frames = release
     code.stored = !resident
@@ -2534,7 +2598,7 @@ fn compile_input(
             }
             at = compile_stats.instant(mut checked.stats.sections)
             let linked_at = at
-            let saving = revision != None && option.is_some(view storage)
+            let saving = write_cache && revision != None && option.is_some(view storage)
             let saved = if let Some(take part) = take component && saving {
                 if let Some(runtime) = view req.shell {
                     standalone.record_component(
@@ -2607,7 +2671,7 @@ fn compile_input(
                     ),
                 )
             }
-            if let Some((_, identity)) = view revision {
+            if let Some((_, identity)) = view revision && saving {
                 if let Some(store) = view storage {
                     compile_stats.enter(mut stats.sections)
                     let retain = resident && record && store.capacity >= root_state.DEFAULT_CAPACITY
@@ -2628,13 +2692,15 @@ fn compile_input(
                     }
                     compile_stats.leave(mut stats.sections, "history_encode")
                     native.lap(mut at, mut facts_ns)
-                    let defer_save = retain && !required
-                    let defer_publish = defer_save
-                        && (option.is_some(view exact) || option.is_some(view saved))
+                    let background = store.shared && may_defer
+                    let defer_save = retain && background
+                    let defer_publish = background
                     let mut publication: Option[PendingPublication] = None
                     if let Some((take depot, take program)) = take remote {
                         let pages = if retain {
                             take fresh_pages
+                        } else if background {
+                            clone(members.pages)
                         } else {
                             prepared_run.whole_pages(store, members)
                         }
@@ -2682,6 +2748,7 @@ fn compile_input(
                                 checkpoint: replace(mut checkpoint, check.no_checkpoint()),
                                 lowering: replace(mut saved_lowering, native.no_lowering()),
                                 members: take retained,
+                                artifact: None,
                                 image: take linked,
                             ))
                         }
@@ -2689,6 +2756,7 @@ fn compile_input(
                     if !remarks && !retire {
                         native.release_program(mut code)
                     }
+                    let mut staged: Option[prepared_run.PreparedRevision] = None
                     let facts = if retain {
                         prepared_run.UncheckedRevision
                     } else if let Some(checks) = view proofs && !list.is_empty(checkpoint.proofs) {
@@ -2699,6 +2767,8 @@ fn compile_input(
                             take held_check,
                             take saved_lowering,
                             counts.rechecked,
+                            background,
+                            mut staged,
                             mut counts.notes,
                             mut stats.sections,
                         )
@@ -2729,7 +2799,9 @@ fn compile_input(
                     let result = save_build(
                         mut hot,
                         mut flight,
-                        retain && !required,
+                        defer_save,
+                        background,
+                        take staged,
                         store,
                         identity,
                         root_hex,

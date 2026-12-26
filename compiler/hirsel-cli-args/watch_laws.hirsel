@@ -381,14 +381,63 @@ fn workspace_edits() {
     }
 }
 
-// A reply completes before the resident flush, so the following request is the visibility oracle
-// for the deferred save path. It must observe the same retained result without a cold rebuild.
-fn deferred_save_next_request_visibility() {
+fn deferred_save_next_request_visibility(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    result.unwrap(host.mkdir(d, "cache"))
+    result.unwrap(host.mkdir(d, "cache/tmp"))
     let mut hot = hcompiler.main.resident_session()
-    let units: List[(String, String)] = [("main", "pub fn main() -> i64 { 7 }\n")]
-    let first = workspace_reply(mut hot, "native", clone(units))
-    let next = workspace_reply(mut hot, "native", units)
-    assert(first.status == 0 && next.status == 0 && first.body == next.body)
+    let mut committed: Bytes = []
+    let mut expected: Map[String, Bytes] = map.new()
+    let mut count = 0u64
+    for value in ["7", "8", "9", "8", "7", "11", "12", "13", "11", "7"] {
+        let units: List[(String, String)] = [("main", "pub fn main() -> i64 { \(value) }\n")]
+        let image = compare_revision(mut hot, units, false)
+        if let Some(prior) = map.get(expected, value) {
+            assert(image == prior)
+        } else {
+            map.insert(mut expected, clone(value), clone(image))
+        }
+        let key = string.as_bytes(value)
+        let mut leader = option
+            .unwrap(compiler_flags_core.native_flight(
+            d,
+            "cache",
+            b"rev",
+            key,
+            scoped fn(_: i64) waits {
+                fail("abandoned flight")
+            },
+        ))
+        assert(option.is_none(compiler_flags_core.follow_flight(d, "cache", b"rev", key)))
+        assert(result.unwrap(host.try_lock_shared(mut leader)))
+        let writer = option.unwrap(compiler_flags_core.follow_flight(d, "cache", b"rev", key))
+        assert(!result.unwrap(host.try_lock(mut leader)))
+        result.unwrap(host.close(take leader))
+        if count % 3 != 1 {
+            result.unwrap(std.file.replace(d, "image", image))
+            committed = clone(image)
+        }
+        result.unwrap(host.close(take writer))
+        let observer = option
+            .unwrap(compiler_flags_core.native_flight(
+            d,
+            "cache",
+            b"rev",
+            key,
+            scoped fn(_: i64) waits {
+                fail("leaked flight")
+            },
+        ))
+        let mut found: Bytes = []
+        result.unwrap(std.file.read(d, mut found, "image"))
+        assert(found == committed)
+        result.unwrap(host.close(take observer))
+        let again = workspace_reply(mut hot, "native", units)
+        assert(again.status == 0 && again.body == image)
+        count += 1
+    }
+    result.unwrap(std.dir.remove_all(parent, name))
 }
 
 fn rescan_after_dropped_saves(parent: Dir) waits {
@@ -421,7 +470,7 @@ fn rescan_after_dropped_saves(parent: Dir) waits {
 @test
 fn watch_laws(parent: Dir) -> Result[(), String] waits {
     workspace_edits()
-    deferred_save_next_request_visibility()
+    deferred_save_next_request_visibility(parent)
     let mut hot = hcompiler.main.resident_session()
     let mut last: Bytes = []
     for value in ["211", "212", "213", "8172635"] {
@@ -797,6 +846,22 @@ fn replay_edits(p: Probe) waits {
         assert(string.contains(hit.out, "\"artifact_hit\":true") && discovery_count(hit) == 0)
         let cold = invoke(p, build, true)
         assert(cold.status == 0 && cold.image == edited.image)
+    }
+    let mut read = clone(build)
+    list.push(mut read, "--no-cache-write")
+    let mut images: Map[String, Bytes] = map.new()
+    for value in ["482", "483", "484", "483", "482"] {
+        source(p, value)
+        let result = invoke(p, read, false)
+        assert(result.status == 0 && !string.is_empty(result.pid))
+        assert(!string.contains(result.out, "\"name\":\"history_write\""))
+        let cold = invoke(p, read, true)
+        assert(cold.status == 0 && cold.image == result.image)
+        if let Some(old) = map.get(images, value) {
+            assert(old == result.image)
+        } else {
+            map.insert(mut images, clone(value), clone(result.image))
+        }
     }
 }
 

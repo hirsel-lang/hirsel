@@ -1135,6 +1135,7 @@ pub opaque type Depot {
     launcher: prepared_run.Launcher,
     network: prepared_run.Network,
     remote: depot_cache.Remote,
+    write_cache: bool,
     signer: Option[depot_cache.Builder],
     read_token: Option[String],
     write_token: Option[String],
@@ -1268,7 +1269,8 @@ pub fn open_depot(
             return Ok(None)
         }
     }
-    connect_depot(launcher, take chosen, depot_domain(launcher))
+    let write = !parse.has_option(commands, request, "--no-cache-write")
+    connect_depot(launcher, take chosen, depot_domain(launcher), write)
 }
 
 /// Opens the remote cache of `chosen` for the catalogs of `domain`.
@@ -1276,8 +1278,13 @@ pub fn connect_depot(
     launcher: prepared_run.Launcher,
     take chosen: depot_cache.Settings,
     domain: String,
+    write_cache: bool,
 ) -> Result[Option[Depot], String] waits {
-    let signer = depot_signer(chosen)?
+    let signer = if write_cache {
+        depot_signer(chosen)?
+    } else {
+        None
+    }
     if list.is_empty(chosen.trusted) && option.is_none(signer) {
         return Ok(None)
     }
@@ -1285,18 +1292,30 @@ pub fn connect_depot(
         return Ok(None)
     }
     let read_token = depot_token(launcher, chosen.read_auth)?
-    let write_token = depot_token(launcher, chosen.write_auth)?
+    let write_token = if write_cache {
+        depot_token(launcher, chosen.write_auth)?
+    } else {
+        None
+    }
     let Ok(root) = prepared_run.cache_root_dir() else {
         return Error("cannot open the user cache root")
     }
-    let mut store = cache_open(root, launcher, "native-build-cache", None, true)?
-    store.shared = true
-    let keep = std.dir.create_dir_all(root, "\(store.cache_rel)/\(KEPT_DEPOTS)")
-        ?=> |_| "cannot create \(KEPT_DEPOTS) in the user build cache"
+    let keep = if write_cache {
+        let store = cache_open(root, launcher, "native-build-cache", None, true)?
+        std.dir.create_dir_all(root, "\(store.cache_rel)/\(KEPT_DEPOTS)")
+            ?=> |_| "cannot create \(KEPT_DEPOTS) in the user build cache"
+    } else {
+        host
+            .read_only(result.unwrap_or(
+            host.open_dir(root, "native-build-cache/\(KEPT_DEPOTS)"),
+            root,
+        ))
+    }
     Ok(Some(Depot(
         launcher: clone(launcher),
         network,
         remote: depot_cache.Remote(settings: take chosen, domain: clone(domain), keep),
+        write_cache,
         signer: take signer,
         read_token: take read_token,
         write_token: take write_token,
@@ -1304,6 +1323,67 @@ pub fn connect_depot(
 }
 
 /// The keys whose records a build may link, in one order.
+pub type BuildUpload = (Bytes, Bytes, Bytes, String, String, Bytes, List[Bytes])
+
+pub fn build_upload(
+    depot: Depot,
+    program: depot_cache.Program,
+    take pages: List[Bytes],
+) -> Option[BuildUpload] waits {
+    let Some(signer) = view depot.signer else {
+        return None
+    }
+    if list.is_empty(pages) {
+        return None
+    }
+    Some((
+        clone(program.base),
+        clone(program.name),
+        clone(program.source),
+        clone(depot.remote.settings.url),
+        clone(depot.remote.settings.space),
+        depot_cache.builder_key(signer),
+        take pages,
+    ))
+}
+
+pub fn publish_build(launcher: prepared_run.Launcher, take upload: BuildUpload) waits {
+    let (take base, take name, take source, url, space, key, take pages) = take upload
+    let Ok(Some(data)) = user_config(launcher) else {
+        return
+    }
+    let Ok(Some(take settings)) = depot_cache.configured(data, []) else {
+        return
+    }
+    if settings.url != url || settings.space != space {
+        return
+    }
+    let Ok(
+        Some(depot),
+    ) = connect_depot(launcher, take settings, depot_domain(launcher), true) else {
+        return
+    }
+    let Some(signer) = view depot.signer else {
+        return
+    }
+    if depot_cache.builder_key(signer) != key {
+        return
+    }
+    let program = depot_cache.Program(base: take base, name: take name, source: take source)
+    let mut notes = ""
+    let mut traffic = build_report.traffic(0, Some(0), Some(0))
+    depot_publish(
+        depot,
+        program,
+        pages,
+        scoped fn(_: Bytes) -> bool {
+            false
+        },
+        mut notes,
+        mut traffic,
+    )
+}
+
 pub fn depot_trust(settings: depot_cache.Settings) -> List[Bytes] {
     let mut keys = clone(settings.trusted)
     std.list.sort(
@@ -1486,12 +1566,14 @@ fn depot_ask(
         },
         Error(why) => {
             session.failure = Some(clone(why))
-            let now = host.wall_ms(depot.network.clock)
-            let _ = std.file.replace(
-                depot.remote.keep,
-                pause_file(depot),
-                string.as_bytes("\(now)"),
-            )
+            if depot.write_cache {
+                let now = host.wall_ms(depot.network.clock)
+                let _ = std.file.replace(
+                    depot.remote.keep,
+                    pause_file(depot),
+                    string.as_bytes("\(now)"),
+                )
+            }
         },
     }
     take answer
@@ -1526,8 +1608,9 @@ pub fn depot_receive(
     }
     let began = host.mono_ns(depot.network.clock)
     let mut session = depot_session(depot, None)
-    let found = depot_cache.receive(
+    let found = depot_cache.receive_members(
         depot.remote,
+        depot.write_cache,
         program,
         have,
         scoped fn(want: depot_cache.Ask) -> Result[depot_cache.Answer, String] waits {
@@ -1751,7 +1834,7 @@ fn serve_kit_archive(
         return Ok(absent("HIRSEL_OFFLINE is set"))
     }
     let domain = "kit:\(prepared_run.host_triple()):\(words[2])"
-    let Some(depot) = connect_depot(launcher, take settings, domain)? else {
+    let Some(depot) = connect_depot(launcher, take settings, domain, true)? else {
         return Ok(absent("the remote cache is closed to this user"))
     }
     let program = depot_cache.Program(base: take key, name: clone(b"kit"), source: take seed)
