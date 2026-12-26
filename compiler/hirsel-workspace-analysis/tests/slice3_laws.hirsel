@@ -32,6 +32,18 @@ fn encode_content_v7(
     bindings: List[(String, String, u64, u64, Option[Bytes])],
     files: List[(String, List[String], Bytes)],
 ) -> Bytes {
+    encode_versioned_content_v7(name, major, 0, 0, "", bindings, files)
+}
+
+fn encode_versioned_content_v7(
+    name: String,
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: String,
+    bindings: List[(String, String, u64, u64, Option[Bytes])],
+    files: List[(String, List[String], Bytes)],
+) -> Bytes {
     let mut out: Bytes = list.new()
     push_uleb_test(mut out, 7u64) // version 7
     push_uleb_test(mut out, 0u64) // min_maj
@@ -47,9 +59,9 @@ fn encode_content_v7(
     push_uleb_test(mut out, 0u64) // min_pat
     push_text_test(mut out, name)
     push_uleb_test(mut out, major)
-    push_uleb_test(mut out, 0u64) // minor
-    push_uleb_test(mut out, 0u64) // patch
-    push_text_test(mut out, "") // pre
+    push_uleb_test(mut out, minor)
+    push_uleb_test(mut out, patch)
+    push_text_test(mut out, pre)
     push_text_test(mut out, "charge-v1")
     push_uleb_test(mut out, 1000000u64) // step_limit
     push_uleb_test(mut out, 1048576u64) // byte_limit
@@ -653,6 +665,7 @@ fn build_multi_entry_hpkg(entries: List[Bytes]) -> (String, Bytes) {
 
 fn mock_tc_archive(id: String, aliases: List[(String, String)]) -> hcompiler.check.VerifiedArchive {
     hcompiler.check.VerifiedArchive(
+        version: "1.0.0",
         bounds: [],
         id: clone(id),
         root: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
@@ -674,9 +687,6 @@ fn synthesized_lock_marks_bundled_transitive_toolchains_as_toolchain_under_froze
     (),
     (),
 ] {
-    // Transitive bare-name and domain-qualified toolchain packages bundled inside
-    // one top-level toolchain entry in `tc_pool` (not listed in `tc_heads`), plus
-    // a transitive published dependency.
     let unicode = encode_content_v7(
         "unicode_text",
         1u64,
@@ -799,29 +809,6 @@ fn synthesized_lock_marks_bundled_transitive_toolchains_as_toolchain_under_froze
         assert(string.contains(lock_text, "(\"\(pub_id)\", LockRow(\n            kind: Published("))
     }
 
-    let mut extra_tcs: Map[String, List[hcompiler.check.VerifiedArchive]] = map.new()
-    map.insert(
-        mut extra_tcs,
-        "workspace_analysis@1",
-        [
-            mock_tc_archive(
-                "workspace_analysis@1",
-                [("s3", "hirsel.ai/s3@2"), ("claim_rule", "claim_rule@1")],
-            ),
-            mock_tc_archive("hirsel.ai/s3@2", []),
-        ],
-    )
-    let extra_lock = workspace.synthesize_member_lock_with_toolchains(
-        [meta],
-        false,
-        pub_arcs,
-        extra_tcs,
-    )
-    let extra_text = result.unwrap(string.from_utf8(extra_lock))
-    for tc_id in ["hirsel.ai/s3@2", "claim_rule@1"] {
-        assert(string.contains(extra_text, "(\"\(tc_id)\", LockRow(\n            kind: Toolchain,"))
-    }
-
     let mut ws = workspace.new()
     workspace.set_std(mut ws, Ok(slice3_std_capture()))
     result.unwrap(workspace.set_toolchain(mut ws, "workspace_analysis@1", wa_hpkg))
@@ -861,5 +848,116 @@ fn synthesized_lock_marks_bundled_transitive_toolchains_as_toolchain_under_froze
     for edge in cov.members[0].edges {
         assert(edge.locked && edge.resolved)
     }
+    Ok(())
+}
+
+@test
+fn synthesized_locks_preserve_scoped_dependencies_inside_toolchain_bundles() -> Result[(), ()] {
+    let leaf = encode_versioned_content_v7(
+        "org.test/leaf",
+        2,
+        4,
+        3,
+        "rc.1",
+        [("std", "std", 1, 0, None)],
+        [("leaf.hirsel", ["leaf"], b"pub fn one() -> u64 { std.math.inc(0) }\n")],
+    )
+    let bridge = encode_content_v7(
+        "org.test/bridge",
+        6,
+        [("leaf", "org.test/leaf", 2, 1, Some(source.library.id(leaf)))],
+        [("bridge.hirsel", ["bridge"], b"pub fn two() -> u64 { leaf.one() + 1 }\n")],
+    )
+    let runner = encode_content_v7(
+        "runner",
+        1,
+        [("bridge", "org.test/bridge", 6, 1, Some(source.library.id(bridge)))],
+        [("runner.hirsel", ["runner"], b"pub fn run() -> u64 { bridge.two() }\n")],
+    )
+    let (_, bundle) = build_multi_entry_hpkg([take runner, clone(bridge), clone(leaf)])
+    let mut ws = workspace.new()
+    result.unwrap(workspace.set_toolchain(mut ws, "runner@1", bundle))
+    result.unwrap(workspace.set_toolchain(mut ws, "std@1", slice3_std_capture()))
+    let root = b"pkg_v1.Workspace(members: [\"app\"], dependencies: None)\n"
+    let manifest = string.into_bytes(
+        "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"app.hirsel\", \"app\")], dependencies: [(\"runner\", Toolchain(package: \"runner\", major: 1, authority: []))], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], dependencies: Some([(\"bridge\", Published(package: \"org.test/bridge\", major: 6, root: \"\(root_text(bridge))\", locator: Registry(\"https://registry.example.org\"), authority: []))]), grants: [], runs: [])))\n",
+    )
+    let meta = result
+        .unwrap(workspace.parse_pkg_meta("app", clone(manifest), Some(clone(root)), true))
+    for tested in [false, true] {
+        let lock = workspace.synthesize_member_lock_with_toolchains(
+            [clone(meta)],
+            tested,
+            [],
+            ws.toolchains,
+        )
+        let rows = result.unwrap(source.lock.read(lock))
+        let file = if tested {
+            "hirsel.test.lock"
+        } else {
+            "hirsel.lock"
+        }
+        assert(source.lock.encode(rows, file) == Ok(clone(lock)))
+        assert(list.len(rows) == 5)
+        assert(rows[0].id == "local/app@1" && rows[0].kind == source.lock.Member)
+        let locator = if tested {
+            assert(rows[0].edges == ["org.test/bridge@6", "runner@1"])
+            source.lock.Registry("https://registry.example.org")
+        } else {
+            assert(rows[0].edges == ["runner@1"])
+            source.lock.Store
+        }
+        assert(rows[1].id == "org.test/bridge@6" && rows[1].kind == source.lock.Published(locator))
+        assert(
+            rows[1].version == "6.0.0"
+                && rows[1].root == source.lock.parse_root_str(root_text(bridge)),
+        )
+        assert(rows[1].edges == ["org.test/leaf@2"])
+        assert(
+            rows[2].id == "org.test/leaf@2"
+                && rows[2].kind == source.lock.Published(source.lock.Store),
+        )
+        assert(
+            rows[2].version == "2.4.3-rc.1"
+                && rows[2].root == source.lock.parse_root_str(root_text(leaf)),
+        )
+        assert(rows[2].edges == ["std@1"])
+        assert(rows[3].id == "runner@1" && rows[3].kind == source.lock.Toolchain)
+        assert(rows[3].edges == ["org.test/bridge@6"])
+        assert(rows[4].id == "std@1" && rows[4].kind == source.lock.Toolchain)
+        assert(list.is_empty(rows[4].edges))
+    }
+    workspace.open(
+        mut ws,
+        workspace.WorkspaceSnapshot(
+            members: [
+                workspace.WorkspaceMember(
+                    directory: "app",
+                    files: [
+                        workspace.WorkspaceFile(path: "hirsel.hdata", content: take manifest),
+                        workspace.WorkspaceFile(
+                            path: "app.hirsel",
+                            content: b"pub fn run() -> u64 { runner.run() }\n",
+                        ),
+                        workspace.WorkspaceFile(
+                            path: "laws.hirsel",
+                            content: b"@test\nfn run() -> Result[(), ()] { assert(app.run() == bridge.two())\n Ok(()) }\n",
+                        ),
+                    ],
+                ),
+            ],
+            root_manifest: Some(take root),
+            root_lock: None,
+            root_test_lock: None,
+            include_tests: true,
+        ),
+    )
+    let diag = workspace.diagnostics(ws)
+    assert(list.len(diag.members) == 1)
+    if !list.is_empty(diag.members[0].rows) {
+        fail(diag.members[0].rows[0].message)
+    }
+    assert(diag.members[0].coverage == workspace.CoverageComplete)
+    assert(list.is_empty(workspace.coverage(ws).missing_pins))
     Ok(())
 }

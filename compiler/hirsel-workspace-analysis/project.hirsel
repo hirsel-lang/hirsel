@@ -220,7 +220,7 @@ pub fn parse_pkg_meta(
             base,
             path,
             pin,
-            git,
+            locator,
         ): (
             DependencyKind,
             String,
@@ -229,7 +229,7 @@ pub fn parse_pkg_meta(
             Option[source.lock.LockSource],
         ) = match edge.binding {
             LocalBinding(base: from, path: rel) => (PathDep, clone(from), clone(rel), "", None),
-            PublishedBinding(root: digest, archive: arc, git: loc) => {
+            PublishedBinding(root: digest, archive: arc, locator: loc) => {
                 (PublishedDep, ".", clone(arc), clone(digest), clone(loc))
             },
             ToolchainBinding => (ToolchainDep, "", "", "", None),
@@ -247,7 +247,7 @@ pub fn parse_pkg_meta(
                 base: take base,
                 path: take path,
                 root: take pin,
-                git: take git,
+                locator: take locator,
             ),
         )
     }
@@ -262,204 +262,127 @@ pub fn parse_pkg_meta(
     ))
 }
 
-fn split_id_name_major(id: String) -> (String, String) {
-    let b = string.as_bytes(id)
-    for i in 0u64 .. list.len(b) {
-        if b[i] == b'@' {
-            return (clone(string.slice(id, 0, i)), clone(string.slice(id, i + 1, list.len(b))))
-        }
-    }
-    (clone(id), "0")
-}
-
-pub fn synthesize_member_lock(
-    metas: List[ParsedPkgMeta],
-    include_tests: bool,
-    published: List[hcompiler.check.VerifiedArchive],
-) -> Bytes {
-    synthesize_member_lock_with_toolchains(metas, include_tests, published, map.new())
-}
-
 pub fn synthesize_member_lock_with_toolchains(
     metas: List[ParsedPkgMeta],
     include_tests: bool,
     published: List[hcompiler.check.VerifiedArchive],
     toolchains: Map[String, List[hcompiler.check.VerifiedArchive]],
 ) -> Bytes {
-    let mut names: List[String] = list.new()
-    let mut encoded: Map[String, String] = map.new()
-    let mut needs_std = false
-    let mut pub_by_id: Map[String, u64] = map.new()
-    for i in 0u64 .. list.len(published) {
-        map.insert(mut pub_by_id, clone(published[i].id), i)
+    synthesize_member_lock(metas, include_tests, combined_archive_pool(published, toolchains))
+}
+
+fn enqueue_archive(mut pending: List[String], mut seen: Map[String, bool], id: String) {
+    if !map.contains(seen, id) {
+        map.insert(mut seen, clone(id), true)
+        list.push(mut pending, clone(id))
     }
-    let mut tc_pool: List[hcompiler.check.VerifiedArchive] = list.new()
-    let mut tc_by_id: Map[String, u64] = map.new()
-    let mut tc_heads: Map[String, bool] = map.new()
-    for (tid, arcs) in toolchains {
-        map.insert(mut tc_heads, clone(tid), true)
-        for a in arcs {
-            if option.is_none(map.get(tc_by_id, a.id)) {
-                map.insert(mut tc_by_id, clone(a.id), list.len(tc_pool))
-                list.push(mut tc_pool, clone(a))
-            }
-        }
+}
+
+pub fn synthesize_member_lock(
+    metas: List[ParsedPkgMeta],
+    include_tests: bool,
+    archives: List[hcompiler.check.VerifiedArchive],
+) -> Bytes {
+    let mut by_id: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(archives) {
+        map.insert(mut by_id, clone(archives[i].id), i)
     }
-    let mut needed_ext: List[(String, bool)] = list.new()
-    let mut seen_ext: Map[String, bool] = map.new()
+    let mut pending: List[String] = []
+    let mut seen: Map[String, bool] = map.new()
     let mut sources: Map[String, source.lock.LockSource] = map.new()
+    let mut rows: List[source.lock.LockRow] = []
     for row in metas {
-        let mut target_names: List[String] = list.new()
-        let mut by_name: Map[String, String] = map.new()
+        let mut edges: List[String] = []
         for e in row.edges {
-            if e.test_only && !include_tests {
+            if e.test_only && !include_tests || e.kind == OpenDep {
                 continue
             }
-            match e.kind {
-                ToolchainDep => {
-                    if e.id == "std@1" {
-                        needs_std = true
-                    } else if option.is_none(map.get(seen_ext, e.id)) {
-                        map.insert(mut seen_ext, clone(e.id), true)
-                        list.push(mut needed_ext, (clone(e.id), true))
-                    }
-                },
-                PublishedDep => {
-                    if option.is_none(map.get(sources, e.id)) {
-                        if let Some(loc) = view e.git {
-                            map.insert(mut sources, clone(e.id), clone(loc))
-                        } else if !string.is_empty(e.path) {
-                            map.insert(mut sources, clone(e.id), source.lock.Archive(clone(e.path)))
-                        }
-                    }
-                    if option.is_none(map.get(seen_ext, e.id)) {
-                        map.insert(mut seen_ext, clone(e.id), true)
-                        list.push(mut needed_ext, (clone(e.id), false))
-                    }
-                },
-                _ => {},
+            if e.kind == PublishedDep && !map.contains(sources, e.id) {
+                if let Some(loc) = view e.locator {
+                    map.insert(mut sources, clone(e.id), clone(loc))
+                } else if !string.is_empty(e.path) {
+                    map.insert(mut sources, clone(e.id), source.lock.Archive(clone(e.path)))
+                }
             }
-            let (ename, _) = split_id_name_major(e.id)
-            if option.is_none(map.get(by_name, ename)) {
-                map.insert(mut by_name, clone(ename), clone(e.id))
-                list.push(mut target_names, take ename)
+            if e.kind == ToolchainDep || e.kind == PublishedDep {
+                enqueue_archive(mut pending, mut seen, e.id)
             }
+            push_unique_str(mut edges, e.id)
         }
-        list.sort_ordered(mut target_names)
-        let mut line = "        (\"\(row.id)\", LockRow(\n            kind: Member(\n"
-        string.push(
-            mut line, "                version: \"\(row.version)\",\n                dir: \"\(row.dir)\",\n",
+        if let Error(_) = source.lock.sort_ids(mut edges) {
+            return []
+        }
+        list.push(
+            mut rows,
+            source.lock.LockRow(
+                id: clone(row.id),
+                kind: source.lock.Member,
+                version: clone(row.version),
+                dir: clone(row.dir),
+                root: None,
+                edges: take edges,
+                tested: [],
+            ),
         )
-        string.push(mut line, "            ),\n            edges: [")
-        for k in 0u64 .. list.len(target_names) {
-            if k > 0 {
-                string.push(mut line, ", ")
-            }
-            if let Some(tid) = map.get(by_name, target_names[k]) {
-                std.json.push_quoted(mut line, tid)
-            }
-        }
-        string.push(mut line, "],\n        )),\n")
-        list.push(mut names, clone(row.name))
-        map.insert(mut encoded, clone(row.name), take line)
     }
-    let mut pi = 0u64
-    while pi < list.len(needed_ext) {
-        let (pid, is_tc_hint) = clone(needed_ext[pi])
-        pi += 1
-        let is_tc = is_tc_hint
-            || option.is_some(map.get(tc_heads, pid))
-            || option.is_some(map.get(tc_by_id, pid))
-            || !string.contains(pid, "/")
-        let arc_opt: Option[
-            hcompiler.check.VerifiedArchive,
-        ] = if let Some(idx) = option.copied(map.get(tc_by_id, pid)) {
-            Some(clone(tc_pool[idx]))
-        } else if let Some(idx) = option.copied(map.get(pub_by_id, pid)) {
-            Some(clone(published[idx]))
-        } else {
-            None
-        }
-        if let Some(a) = take arc_opt {
-            let (aname, amaj) = split_id_name_major(a.id)
-            let mut pedge_names: List[String] = list.new()
-            let mut pby_name: Map[String, String] = map.new()
-            for (_, tgt) in a.aliases {
-                if tgt == "std@1" {
-                    needs_std = true
-                } else if option.is_none(map.get(seen_ext, tgt)) {
-                    let tgt_is_tc = option.is_some(map.get(tc_heads, tgt))
-                        || option.is_some(map.get(tc_by_id, tgt))
-                        || !string.contains(tgt, "/")
-                    map.insert(mut seen_ext, clone(tgt), true)
-                    list.push(mut needed_ext, (clone(tgt), tgt_is_tc))
-                }
-                let (ename, _) = split_id_name_major(tgt)
-                if option.is_none(map.get(pby_name, ename)) {
-                    map.insert(mut pby_name, clone(ename), clone(tgt))
-                    list.push(mut pedge_names, take ename)
-                }
+    while let Some(take id) = list.pop(mut pending) {
+        let mut edges: List[String] = []
+        let mut kind = source.lock.Toolchain
+        let mut version = ""
+        let mut root: Option[Inline[u8, 32]] = None
+        let published = string.contains(id, "/")
+        if let Some(idx) = option.copied(map.get(by_id, id)) {
+            let a = view archives[idx]
+            if published {
+                let locator = option.unwrap_or(map.remove(mut sources, id), source.lock.Store)
+                kind = source.lock.Published(take locator)
+                version = clone(a.version)
+                root = source.lock.parse_root_str(a.root)
             }
-            list.sort_ordered(mut pedge_names)
-            let mut line = if is_tc {
-                "        (\"\(a.id)\", LockRow(\n            kind: Toolchain,\n            edges: ["
+            for (_, target) in a.aliases {
+                enqueue_archive(mut pending, mut seen, target)
+                push_unique_str(mut edges, target)
+            }
+            if let Error(_) = source.lock.sort_ids(mut edges) {
+                return []
+            }
+        } else if published {
+            continue
+        }
+        list.push(
+            mut rows,
+            source.lock.LockRow(
+                id: take id,
+                kind: take kind,
+                version: take version,
+                dir: "",
+                root: root,
+                edges: take edges,
+                tested: [],
+            ),
+        )
+    }
+    list.sort(
+        mut rows,
+        scoped fn(a: source.lock.LockRow, b: source.lock.LockRow) -> Order {
+            if source.lock.before(a.id, b.id) {
+                Less
+            } else if a.id == b.id {
+                Equal
             } else {
-                let locator = match map.get(sources, a.id) {
-                    Some(loc) => source.lock.source_text(loc),
-                    None => "Store",
-                }
-                let mut head = "        (\"\(a.id)\", LockRow(\n            kind: Published(\n"
-                string.push(
-                    mut head, "                version: \"\(amaj).0.0\",\n                root: \"\(a.root)\",\n                source: \(locator),\n",
-                )
-                string.push(mut head, "            ),\n            edges: [")
-                take head
+                Greater
             }
-            for k in 0u64 .. list.len(pedge_names) {
-                if k > 0 {
-                    string.push(mut line, ", ")
-                }
-                if let Some(tid) = map.get(pby_name, pedge_names[k]) {
-                    std.json.push_quoted(mut line, tid)
-                }
-            }
-            string.push(mut line, "],\n        )),\n")
-            if option.is_none(map.get(encoded, aname)) {
-                list.push(mut names, clone(aname))
-                map.insert(mut encoded, take aname, take line)
-            }
-        } else if is_tc {
-            let (aname, _) = split_id_name_major(pid)
-            if option.is_none(map.get(encoded, aname)) {
-                list.push(mut names, clone(aname))
-                map.insert(
-                    mut encoded,
-                    take aname, "        (\"\(pid)\", LockRow(\n            kind: Toolchain,\n            edges: [],\n        )),\n",
-                )
-            }
-        }
-    }
-    if needs_std {
-        list.push(mut names, "std")
-        map.insert(
-            mut encoded,
-            "std",
-            "        (\"std@1\", LockRow(\n            kind: Toolchain,\n            edges: [],\n        )),\n",
-        )
-    }
-    list.sort_ordered(mut names)
-    let mut text = if include_tests {
-        "// hirsel.test.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n"
+        },
+    )
+    let file = if include_tests {
+        "hirsel.test.lock"
     } else {
-        "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n"
+        "hirsel.lock"
     }
-    for name in names {
-        if let Some(line) = map.get(encoded, name) {
-            string.push(mut text, line)
-        }
+    match source.lock.encode(rows, file) {
+        Ok(take encoded) => take encoded,
+        Error(_) => [],
     }
-    string.push(mut text, "    ],\n)\n")
-    string.into_bytes(take text)
 }
 
 pub fn lock_matches_metas(
