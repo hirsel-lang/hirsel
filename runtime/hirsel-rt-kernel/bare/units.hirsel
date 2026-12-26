@@ -1,5 +1,15 @@
-struct UnitEntry { bridge: fn(u64, u64, u64) -> u8, adapter: u64, layout: TaskLayout }
-struct UnitSpawn { task: u64, requested: u64, available: u64, status: u8 }
+type UnitEntry {
+    bridge: fn(u64, u64, u64) -> u8,
+    adapter: u64,
+    layout: TaskLayout
+}
+
+type UnitSpawn {
+    task: u64,
+    requested: u64,
+    available: u64,
+    status: u8
+}
 
 // A thread pool starts with its lock, wake ticket, closing flag and thread count.
 @private_kernel
@@ -17,67 +27,110 @@ fn rouse_worker(pool: u64) noalloc {
     wake_one(pool + 8)
 }
 
-// Each queue holds whole units, oldest first.
-@private_kernel
-fn queue_unit(pool: u64, worker: u64, t: u64, fresh: bool) noalloc {
-    let q = pool + 56 + 16 * worker
-    lock(pool)
-    let tail = rt.load64(q + 8)
-    let tv = rt.borrow_mut(Task, t)
-    tv.unit_next = 0
-    if tail == 0 {
-        rt.store64(q, t)
-    } else {
-        let prev = rt.borrow_mut(Task, tail)
-        prev.unit_next = t
-    }
-    rt.store64(q + 8, t)
-    if fresh { let old = rt.atomic_fetch_add32(pool + 8, 1, Release) }
-    unlock(pool)
+type UnitWorker {
+    pool: u64,
+    index: u64,
+    thread: u64,
+    mutex: u64,
+    head: u64,
+    tail: u64,
+    padding: Inline[u64, 2]
 }
 
-// The unit can finish and end the pool before the wake, which uses only the address.
+@private_kernel
+fn worker_queue(pool: u64, index: u64) -> u64 noalloc {
+    pool + 64 + bytes[UnitWorker] * index
+}
+
+@private_kernel
+fn append_unit(q: u64, t: u64) noalloc {
+    let queue = rt.borrow_mut(UnitWorker, q)
+    let task = rt.borrow_mut(Task, t)
+    task.unit_next = 0
+    if queue.tail == 0 {
+        rt.atomic_store64(q + rt.offset_of(UnitWorker, head), t, Release)
+    } else {
+        let prev = rt.borrow_mut(Task, queue.tail)
+        prev.unit_next = t
+    }
+    queue.tail = t
+}
+
+// The ticket changes before a thief can take the unit. Once unlocked, only
+// the wake address is safe to use: the new executor can already finish it.
 @private_kernel
 fn publish_unit(pool: u64, worker: u64, t: u64) noalloc {
-    queue_unit(pool, worker, t, true)
+    let q = worker_queue(pool, worker)
+    lock(q + rt.offset_of(UnitWorker, mutex))
+    append_unit(q, t)
+    let old = rt.atomic_fetch_add32(pool + 8, 1, Release)
+    unlock(q + rt.offset_of(UnitWorker, mutex))
     wake_one(pool + 8)
 }
 
-// A worker takes the oldest unit of its own queue, then of each peer's.
+// Keep a runnable unit in hand unless an older one is waiting. In that case
+// rotate both under one queue lock. Thieves pass zero and only remove work.
 @private_kernel
-fn next_unit(pool: u64, worker: u64) -> u64 noalloc {
-    lock(pool)
-    let count = rt.load64(pool + 24)
-    let mut t = 0
-    let mut peer = worker
-    let mut i = 0
-    while t == 0 && i < count {
-        let q = pool + 56 + 16 * peer
-        t = rt.load64(q)
-        if t != 0 {
-            let next = rt.borrow(Task, t).unit_next
-            rt.store64(q, next)
-            if next == 0 { rt.store64(q + 8, 0) }
+fn take_unit(q: u64, ready: u64) -> u64 noalloc {
+    let head = q + rt.offset_of(UnitWorker, head)
+    let mut t = ready
+    if rt.atomic_load64(head, Acquire) != 0 {
+        lock(q + rt.offset_of(UnitWorker, mutex))
+        let first = rt.atomic_load64(head, Relaxed)
+        if first != 0 {
+            if ready != 0 {
+                append_unit(q, ready)
+            }
+            let task = rt.borrow_mut(Task, first)
+            let next = task.unit_next
+            task.unit_next = 0
+            rt.atomic_store64(head, next, Release)
+            if next == 0 {
+                rt.store64(q + rt.offset_of(UnitWorker, tail), 0)
+            }
+            t = first
         }
-        peer = if peer + 1 == count { 0 } else { peer + 1 }
+        unlock(q + rt.offset_of(UnitWorker, mutex))
+    }
+    t
+}
+
+@private_kernel
+fn next_unit(pool: u64, worker: u64, ready: u64) -> u64 noalloc {
+    let count = rt.load64(pool + 24)
+    let mut t = take_unit(worker_queue(pool, worker), ready)
+    let mut peer = worker
+    let mut i = 1
+    while t == 0 && i < count {
+        peer = if peer + 1 == count {
+            0
+        } else {
+            peer + 1
+        }
+        t = take_unit(worker_queue(pool, peer), 0)
         i = i + 1
     }
-    unlock(pool)
     t
 }
 
 // The unit owns one queue at t.unit_queue. A unit whose tasks are all parked leaves
 // the pool until a wake publishes it again.
 @private_kernel
-fn run_unit(pool: u64, worker: u64, t: u64) noalloc {
+fn run_unit(worker: u64, t: u64) -> u64 noalloc {
     let lead = rt.borrow(Task, t).child
     let lc = rt.borrow_mut(Context, lead)
     let q = t + rt.offset_of(Task, unit_queue)
     lc.worker_index = worker
     let ready = collect(lead, q)
     run_one(q)
-    if lc.live_tasks == 0 { complete(t) }
-    else if collect(lead, q) || !doze(lead) { queue_unit(pool, worker, t, false) }
+    if lc.live_tasks == 0 {
+        complete(t)
+        0
+    } else if collect(lead, q) || !doze(lead) {
+        t
+    } else {
+        0
+    }
 }
 
 // One sleeping worker watches the earliest deadline, kept at pool+48.
@@ -89,29 +142,43 @@ fn sleep_worker(pool: u64, ticket: u64, next: u64) noalloc {
         lock(timers)
         let watched = rt.load64(pool + 48)
         watches = watched == 0 || next < watched
-        if watches { rt.atomic_store64(pool + 48, next, Release) }
+        if watches {
+            rt.atomic_store64(pool + 48, next, Release)
+        }
         unlock(timers)
     }
     if watches {
         park_until(pool + 8, ticket, next)
         lock(timers)
-        if rt.load64(pool + 48) == next { rt.atomic_store64(pool + 48, 0, Release) }
+        if rt.load64(pool + 48) == next {
+            rt.atomic_store64(pool + 48, 0, Release)
+        }
         unlock(timers)
-    } else { park_worker(pool + 8, ticket) }
+    } else {
+        park_worker(pool + 8, ticket)
+    }
 }
 
 @private_kernel
 fn worker_main(arg: u64) -> u64 noalloc {
-    let pool = rt.load64(arg)
-    let worker = rt.load64(arg + 8)
+    let info = rt.borrow(UnitWorker, arg)
+    let pool = info.pool
+    let worker = info.index
+    let mut ready = 0
     let mut live = true
     while live {
         let ticket = rt.atomic_load32(pool + 8, Acquire)
-        let next = expire(pool + 32)
-        let t = next_unit(pool, worker)
+        let next = if rt.atomic_load64(pool + 40, Acquire) == 0 {
+            0xffffffffffffffff
+        } else {
+            expire(pool + 32)
+        }
+        let t = next_unit(pool, worker, ready)
         if t != 0 {
-            if next != 0xffffffffffffffff && rt.atomic_load64(pool + 48, Acquire) == 0 { rouse_worker(pool) }
-            run_unit(pool, worker, t)
+            if next != 0xffffffffffffffff && rt.atomic_load64(pool + 48, Acquire) == 0 {
+                rouse_worker(pool)
+            }
+            ready = run_unit(worker, t)
         } else if rt.atomic_load64(pool + 16, Acquire) != 0 {
             live = false
         } else {
@@ -135,7 +202,9 @@ fn fixed_text(buf: u64, n: u64) noalloc {
 fn claim_refusal() noalloc {
     let refused = kernel_state() + rt.offset_of(KernelState, refused)
     if rt.atomic_exchange64(refused, 1, AcqRel) != 0 {
-        while rt.atomic_load64(refused, Relaxed) != 0 { yield_worker() }
+        while rt.atomic_load64(refused, Relaxed) != 0 {
+            yield_worker()
+        }
     }
 }
 
@@ -170,17 +239,20 @@ fn pool_for(ctx: u64) -> u64 noalloc {
     let mut pool = cx.pool
     if pool == 0 {
         let count = pool_width(ctx)
-        pool = pages(56 + count * 40)
+        pool = pages(64 + count * bytes[UnitWorker])
         rt.store64(pool + 24, count)
         cx.pool = pool
         cx.owns_pool = 1
         let mut i = 0
         while i < count {
-            let arg = pool + 56 + count * 16 + i * 24
-            rt.store64(arg, pool)
-            rt.store64(arg + 8, i)
-            let rc = c.pthread_create(arg + 16, 0, worker_main, arg)
-            if rc != 0i32 { stop_unstarted(cx.config, count, rt.u64(rc)) }
+            let arg = worker_queue(pool, i)
+            let info = rt.borrow_mut(UnitWorker, arg)
+            info.pool = pool
+            info.index = i
+            let rc = c.pthread_create(arg + rt.offset_of(UnitWorker, thread), 0, worker_main, arg)
+            if rc != 0i32 {
+                stop_unstarted(cx.config, count, rt.u64(rc))
+            }
             i = i + 1
         }
     }
@@ -193,15 +265,24 @@ fn finish_pool(pool: u64) noalloc {
     let count = rt.load64(pool + 24)
     let mut i = 0
     while i < count {
-        let arg = pool + 56 + count * 16 + i * 24
-        if c.pthread_join(rt.load64(arg + 16), 0) != 0i32 { stop(102) }
+        let arg = worker_queue(pool, i)
+        if c.pthread_join(rt.borrow(UnitWorker, arg).thread, 0) != 0i32 {
+            stop(102)
+        }
         i = i + 1
     }
-    unmap(pool, 56 + count * 40)
+    unmap(pool, 64 + count * bytes[UnitWorker])
 }
 
 @private_kernel
-pub fn hirsel_core_spawn_unit(ctx: u64, tasks: u64, n: u64, input: u64, entry: u64, site: u64) -> UnitSpawn noalloc {
+pub fn hirsel_core_spawn_unit(
+    ctx: u64,
+    tasks: u64,
+    n: u64,
+    input: u64,
+    entry: u64,
+    site: u64,
+) -> UnitSpawn noalloc {
     let cx = rt.borrow(Context, ctx)
     let e = rt.borrow(UnitEntry, entry)
     let cost = e.layout.result.logical + 288
@@ -209,9 +290,11 @@ pub fn hirsel_core_spawn_unit(ctx: u64, tasks: u64, n: u64, input: u64, entry: u
     let x = entry + 88
     let charge = content_charge(x, input)
     let mut result = UnitSpawn(task: 0, requested: total, available: 0, status: 0u8)
-    if cost < 288 || total < n { result.requested = 0xffffffffffffffff }
-    else if total > rt.load64(cx.payer) { result.available = rt.load64(cx.payer) }
-    else if charge > n {
+    if cost < 288 || total < n {
+        result.requested = 0xffffffffffffffff
+    } else if total > rt.load64(cx.payer) {
+        result.available = rt.load64(cx.payer)
+    } else if charge > n {
         result.requested = charge
         result.available = n
     } else {
@@ -241,12 +324,20 @@ pub fn hirsel_core_spawn_unit(ctx: u64, tasks: u64, n: u64, input: u64, entry: u
 }
 
 @private_kernel
-pub fn hirsel_core_os_run_with_units(input: u64, names: u64, sources: u64, entry: fn(u64, u64, u64) -> u8, omit: bool) -> u8 noalloc {
+pub fn hirsel_core_os_run_with_units(
+    input: u64,
+    names: u64,
+    sources: u64,
+    entry: fn(u64, u64, u64) -> u8,
+    omit: bool,
+) -> u8 noalloc {
     hirsel_core_os_run_with_sources(input, names, sources, entry)
 }
 
 @private_kernel
-pub fn hirsel_core_cores_available(p: u64) -> u32 noalloc { rt.u32(rt.load64(p + 8)) }
+pub fn hirsel_core_cores_available(p: u64) -> u32 noalloc {
+    rt.u32(rt.load64(p + 8))
+}
 
 @private_kernel
 pub fn hirsel_core_cores_split(ctx: u64, p: u64, n: u32) -> Allocation noalloc {
@@ -270,8 +361,12 @@ pub fn hirsel_core_cores_split(ctx: u64, p: u64, n: u32) -> Allocation noalloc {
 @private_kernel
 fn return_cores(p: u64, n: u64) noalloc {
     let mut at = p
-    while at != 0 && rt.load64(at + 24) == 0 { at = rt.load64(at + 16) }
-    if at != 0 { rt.store64(at + 8, rt.load64(at + 8) + n) }
+    while at != 0 && rt.load64(at + 24) == 0 {
+        at = rt.load64(at + 16)
+    }
+    if at != 0 {
+        rt.store64(at + 8, rt.load64(at + 8) + n)
+    }
     at = p
     while at != 0 && hirsel_core_arc_decrement_for_replay(at) {
         let parent = rt.load64(at + 16)
@@ -288,7 +383,15 @@ pub fn hirsel_core_cores_drop(ctx: u64, p: u64) noalloc {
 }
 
 @private_kernel
-pub fn hirsel_core_spawn_unit_on(ctx: u64, tasks: u64, cores: u64, n: u64, input: u64, entry: u64, site: u64) -> UnitSpawn noalloc {
+pub fn hirsel_core_spawn_unit_on(
+    ctx: u64,
+    tasks: u64,
+    cores: u64,
+    n: u64,
+    input: u64,
+    entry: u64,
+    site: u64,
+) -> UnitSpawn noalloc {
     if rt.load64(cores + 8) == 0 {
         UnitSpawn(task: 0, requested: 1, available: 0, status: 0u8)
     } else {

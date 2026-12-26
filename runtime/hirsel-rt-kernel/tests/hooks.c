@@ -256,6 +256,8 @@ extern UnitSpawn hirsel_core_spawn_unit(W,W,W,W *,const Unit *,W);
 extern Join hirsel_core_join(W,W,W *,W);
 extern B hirsel_core_foreign_wait(W,W (*)(W *),W *,B,W *,W);
 
+#include "concurrency.inc"
+
 // No host can map these stacks, so every later thread is refused.
 static void refuse(void) {
     pthread_attr_t attr;
@@ -360,7 +362,11 @@ int main(int argc,char **argv) {
     else if (!strcmp(argv[1],"statuses")) statuses();
     else if (!strcmp(argv[1],"causes")) causes();
     else if (!strcmp(argv[1],"refused")) refusals();
-    else if (!strcmp(argv[1],"services")) service_tests();
+    else if (!strcmp(argv[1],"services")) {
+        service_tests();
+        concurrency_tests();
+    }
+    else if (!strcmp(argv[1],"kernel-bench")) kernel_bench();
     else {
         W input[64] = {4096}, len;
         hirsel_core_law_timing_init();

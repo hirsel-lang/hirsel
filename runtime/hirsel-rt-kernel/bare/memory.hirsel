@@ -16,6 +16,16 @@ type DirectSlab {
     previous: u64
 }
 
+type SlabInbox {
+    owner: u64,
+    head: u64
+}
+
+type PageCache {
+    slabs: Inline[u64, 8],
+    payers: Inline[u64, 32]
+}
+
 type Allocation {
     ptr: u64,
     requested: u64,
@@ -77,23 +87,131 @@ fn aligned(p: u64, a: u64) -> u64 noalloc {
     (p + a - 1) & (0 - a)
 }
 
-// A slab retains one reference for its allocating context and one for each
-// live block. A result can outlive the task that allocated it. A reused
-// block is cleared, because a new one starts as zero pages.
+// Only the root and its live descendants can access this cache. Late returns
+// have no context and always unmap. An exchange transfers the entire mapping.
 @private_kernel
-fn release_slab(s: u64) noalloc {
-    if rt.atomic_fetch_sub64(s + rt.offset_of(DirectSlab, refs), 1, AcqRel) == 1 {
-        settle_slab(s)
+fn cache_range(cache: u64, size: u64) -> Pair noalloc {
+    let middle = cache + rt.offset_of(PageCache, payers)
+    if size == 65536 {
+        Pair(first: cache, second: middle)
+    } else {
+        Pair(first: middle, second: cache + bytes[PageCache])
     }
 }
 
 @private_kernel
-fn settle_slab(s: u64) noalloc {
-    if rt.borrow(DirectSlab, s).shelf == 0 {
-        unmap(s, 65536)
-    } else {
-        visit_slab(s)
+fn take_page(cache: u64, size: u64) -> u64 noalloc {
+    let mut p = 0
+    if cache != 0 {
+        let slots = cache_range(cache, size)
+        let mut at = slots.first
+        while p == 0 && at < slots.second {
+            if rt.atomic_load64(at, Relaxed) != 0 {
+                p = rt.atomic_exchange64(at, 0, AcqRel)
+            }
+            at = at + 8
+        }
     }
+    if p == 0 {
+        pages(size)
+    } else {
+        p
+    }
+}
+
+@private_kernel
+fn recycle_page(cache: u64, p: u64, size: u64) noalloc {
+    let mut kept = false
+    if cache != 0 {
+        rt.zero(
+            p,
+            if size == 65536 {
+                256
+            } else {
+                size
+            },
+        )
+        let slots = cache_range(cache, size)
+        let mut at = slots.first
+        while !kept && at < slots.second {
+            kept = rt.atomic_load64(at, Relaxed) == 0 && rt.atomic_cas64(at, 0, p, AcqRel) == 0
+            at = at + 8
+        }
+    }
+    if !kept {
+        unmap(p, size)
+    }
+}
+
+@private_kernel
+fn drain_pages(cache: u64) noalloc {
+    let mut at = cache
+    while at < cache + bytes[PageCache] {
+        let p = rt.load64(at)
+        if p != 0 {
+            unmap(
+                p,
+                if at < cache + rt.offset_of(PageCache, payers) {
+                    65536
+                } else {
+                    bytes[GrantAccount]
+                },
+            )
+        }
+        at = at + 8
+    }
+}
+
+@private_kernel
+fn drop_slab_refs(s: u64, n: u64, cache: u64) noalloc {
+    if rt.atomic_fetch_sub64(s + rt.offset_of(DirectSlab, refs), n, AcqRel) == n {
+        if rt.borrow(DirectSlab, s).shelf == 0 {
+            recycle_page(cache, s, 65536)
+        } else {
+            visit_slab(s)
+        }
+    }
+}
+
+@private_kernel
+fn slot_count(first: u64) -> u64 noalloc {
+    let mut p = first
+    let mut count = 0
+    while p != 0 {
+        count = count + 1
+        p = rt.load64(p)
+    }
+    count
+}
+
+// Prepay all 255 slot references. Local bump, free and reuse only move
+// them. Remote returns release one after publishing and a drain buys the
+// entire list back at once. The context pin protects both operations.
+@private_kernel
+fn close_slab(s: u64, cache: u64) noalloc {
+    rt.atomic_store64(s + bytes[DirectSlab] + rt.offset_of(SlabInbox, owner), 0, Release)
+    let slab = rt.borrow(DirectSlab, s)
+    let unused = (65536 - slab.cursor) >> 8
+    drop_slab_refs(s, 1 + unused + slot_count(slab.local_free), cache)
+}
+
+@private_kernel
+fn release_slab(s: u64) noalloc {
+    close_slab(s, 0)
+}
+
+@private_kernel
+fn returned_slots(s: u64) -> u64 noalloc {
+    let inbox = s + bytes[DirectSlab] + rt.offset_of(SlabInbox, head)
+    let head = rt.atomic_exchange64(inbox, 0, AcqRel)
+    if head != 0 {
+        let old = rt.atomic_fetch_add64(
+            s + rt.offset_of(DirectSlab, refs),
+            slot_count(head),
+            Relaxed,
+        )
+    }
+    head
 }
 
 // A context that fills a slab shares a shelf with its slabs, which lists the
@@ -165,74 +283,73 @@ fn reopen_slab(shelf: u64) -> u64 noalloc {
     }
 }
 
-// Takes a slot from a shelved slab, or else from a new one, in place of a full slab.
 @private_kernel
-fn replace_slab(ctx: u64, full: u64, n: u64) -> u64 noalloc {
-    let mut shelf = rt.borrow(DirectSlab, full).shelf
+fn open_slab(ctx: u64, full: u64) -> u64 noalloc {
+    let cx = rt.borrow_mut(Context, ctx)
+    let mut shelf = 0
     let mut s = 0
-    if shelf == 0 {
-        shelf = pages(bytes[DirectSlab])
-        rt.store64(shelf + rt.offset_of(DirectSlab, refs), 1)
-        rt.store64(shelf + rt.offset_of(DirectSlab, next), shelf)
-        rt.store64(shelf + rt.offset_of(DirectSlab, previous), shelf)
-        rt.store64(full + rt.offset_of(DirectSlab, shelf), shelf)
-    } else {
-        s = reopen_slab(shelf)
+    if full != 0 {
+        shelf = rt.borrow(DirectSlab, full).shelf
+        if shelf == 0 {
+            shelf = pages(bytes[DirectSlab])
+            rt.store64(shelf + rt.offset_of(DirectSlab, refs), 1)
+            rt.store64(shelf + rt.offset_of(DirectSlab, next), shelf)
+            rt.store64(shelf + rt.offset_of(DirectSlab, previous), shelf)
+            rt.store64(full + rt.offset_of(DirectSlab, shelf), shelf)
+        } else {
+            s = reopen_slab(shelf)
+        }
     }
     let mut p = 0
     if s == 0 {
-        s = pages(65536)
+        s = take_page(cx.page_cache, 65536)
         p = s + 256
-        rt.store64(s + rt.offset_of(DirectSlab, refs), 1)
-        rt.store64(s + rt.offset_of(DirectSlab, cursor), 512)
-        rt.store64(s + rt.offset_of(DirectSlab, shelf), shelf)
-        let old = rt.atomic_fetch_add64(shelf + rt.offset_of(DirectSlab, refs), 1, Relaxed)
+        let slab = rt.borrow_mut(DirectSlab, s)
+        slab.refs = 256
+        slab.cursor = 512
+        if shelf != 0 {
+            slab.shelf = shelf
+            let old = rt.atomic_fetch_add64(shelf + rt.offset_of(DirectSlab, refs), 1, Relaxed)
+        }
     } else {
-        lock(s + rt.offset_of(DirectSlab, mutex))
-        p = rt.borrow(DirectSlab, s).local_free
+        p = returned_slots(s)
         rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(p))
-        unlock(s + rt.offset_of(DirectSlab, mutex))
-        rt.zero(p + bytes[BlockHeader], n)
     }
-    let cx = rt.borrow_mut(Context, ctx)
+    rt.atomic_store64(s + bytes[DirectSlab] + rt.offset_of(SlabInbox, owner), ctx, Release)
     cx.slab = s
-    rt.store64(full + rt.offset_of(DirectSlab, full), 1)
-    if rt.atomic_fetch_sub64(full + rt.offset_of(DirectSlab, refs), 224, AcqRel) <= 224 {
-        visit_slab(full)
+    if full != 0 {
+        rt.atomic_store64(full + bytes[DirectSlab] + rt.offset_of(SlabInbox, owner), 0, Release)
+        rt.store64(full + rt.offset_of(DirectSlab, full), 1)
+        if rt.atomic_fetch_sub64(full + rt.offset_of(DirectSlab, refs), 224, AcqRel) <= 224 {
+            visit_slab(full)
+        }
     }
     p
 }
 
 @private_kernel
-fn small(ctx: u64, n: u64) -> u64 noalloc {
-    let cx = rt.borrow_mut(Context, ctx)
-    let mut s = cx.slab
+fn small(ctx: u64) -> u64 noalloc {
+    let s = rt.borrow(Context, ctx).slab
     let mut p = 0
-    if s == 0 {
-        s = pages(65536)
-        cx.slab = s
-        rt.store64(s + rt.offset_of(DirectSlab, refs), 1)
-        rt.store64(s + rt.offset_of(DirectSlab, cursor), 512)
-        p = s + 256
-    } else {
-        lock(s + rt.offset_of(DirectSlab, mutex))
-        p = rt.borrow(DirectSlab, s).local_free
-        if p != 0 {
-            rt.store64(s + rt.offset_of(DirectSlab, local_free), rt.load64(p))
-            rt.zero(p + bytes[BlockHeader], n)
-        } else if rt.borrow(DirectSlab, s).cursor < 65536 {
-            p = s + rt.borrow(DirectSlab, s).cursor
-            rt.store64(s + rt.offset_of(DirectSlab, cursor), p - s + 256)
+    if s != 0 {
+        let slab = rt.borrow_mut(DirectSlab, s)
+        p = slab.local_free
+        let inbox = s + bytes[DirectSlab] + rt.offset_of(SlabInbox, head)
+        if p == 0 && rt.atomic_load64(inbox, Acquire) != 0 {
+            p = returned_slots(s)
         }
-        unlock(s + rt.offset_of(DirectSlab, mutex))
-        if p == 0 {
-            p = replace_slab(ctx, s, n)
-            s = cx.slab
+        if p != 0 {
+            slab.local_free = rt.load64(p)
+        } else if slab.cursor < 65536 {
+            p = s + slab.cursor
+            slab.cursor = slab.cursor + 256
         }
     }
-    let old = rt.atomic_fetch_add64(s + rt.offset_of(DirectSlab, refs), 1, Relaxed)
+    if p == 0 {
+        p = open_slab(ctx, s)
+    }
     let header = rt.borrow_mut(BlockHeader, p)
-    header.base = s
+    header.base = rt.borrow(Context, ctx).slab
     header.flags = 0
     p + bytes[BlockHeader]
 }
@@ -241,7 +358,7 @@ fn small(ctx: u64, n: u64) -> u64 noalloc {
 fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
     let mut p = 0
     if n <= 224 && a <= 32 && ctx != 0 {
-        p = small(ctx, n)
+        p = small(ctx)
     } else {
         if a == 0 || a > 0x4000000000000000 || n > 0x7fffffffffffffdf - a {
             stop_memory()
@@ -273,14 +390,29 @@ fn discard(p: u64) noalloc {
         )
     }
     if n == 0 {
-        lock(s + rt.offset_of(DirectSlab, mutex))
-        rt.store64(
-            p - bytes[BlockHeader] + rt.offset_of(BlockHeader, base),
-            rt.borrow(DirectSlab, s).local_free,
-        )
-        rt.store64(s + rt.offset_of(DirectSlab, local_free), p - bytes[BlockHeader])
-        unlock(s + rt.offset_of(DirectSlab, mutex))
-        release_slab(s)
+        if flags == 0 {
+            rt.zero(p, 224)
+        }
+        let slot = p - bytes[BlockHeader]
+        let current = rt.tls_get()
+        let inbox = s + bytes[DirectSlab]
+        if current != 0
+            && current == rt.atomic_load64(inbox + rt.offset_of(SlabInbox, owner), Acquire) {
+            let slab = rt.borrow_mut(DirectSlab, s)
+            rt.store64(slot, slab.local_free)
+            slab.local_free = slot
+        } else {
+            let head = inbox + rt.offset_of(SlabInbox, head)
+            let mut first = rt.atomic_load64(head, Acquire)
+            rt.store64(slot, first)
+            let mut seen = rt.atomic_cas64(head, first, slot, AcqRel)
+            while seen != first {
+                first = seen
+                rt.store64(slot, first)
+                seen = rt.atomic_cas64(head, first, slot, AcqRel)
+            }
+            drop_slab_refs(s, 1, 0)
+        }
     } else {
         unmap(s, n)
     }
@@ -288,7 +420,7 @@ fn discard(p: u64) noalloc {
 
 @private_kernel
 fn funded(ctx: u64, n: u64, parent: u64) -> u64 noalloc {
-    let p = pages(bytes[GrantAccount])
+    let p = take_page(rt.borrow(Context, ctx).page_cache, bytes[GrantAccount])
     rt.store64(p + rt.offset_of(GrantAccount, available), n)
     rt.store64(
         p + rt.offset_of(GrantAccount, refund_flag),
@@ -397,6 +529,11 @@ pub fn hirsel_core_refunds_drain(ctx: u64) noalloc {
 
 @private_kernel
 fn settle(first: u64, amount: u64, close: bool) noalloc {
+    settle_account(first, amount, close, 0)
+}
+
+@private_kernel
+fn settle_account(first: u64, amount: u64, close: bool, cache: u64) noalloc {
     let mut p = first
     let mut n = amount
     let mut closing = close
@@ -435,7 +572,7 @@ fn settle(first: u64, amount: u64, close: bool) noalloc {
         let dead = closed && rt.borrow(GrantAccount, p).outstanding == 0
         unlock(p + rt.offset_of(GrantAccount, lock))
         if dead {
-            unmap(p, bytes[GrantAccount])
+            recycle_page(cache, p, bytes[GrantAccount])
         }
         p = if closed && n != 0 {
             parent
@@ -459,7 +596,7 @@ fn binding_head(root: u64) -> u64 noalloc {
 
 @private_kernel
 fn context_size() -> u64 noalloc {
-    bytes[Context]
+    bytes[Context] + bytes[PageCache]
 }
 
 @private_kernel
@@ -523,11 +660,21 @@ fn context_layout_ok() -> bool noalloc {
 
 @private_kernel
 pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
+    new_context(amount, 0)
+}
+
+@private_kernel
+fn new_context(amount: u64, parent: u64) -> u64 noalloc {
     if !context_layout_ok() {
         stop(102)
     }
     let ctx = pages(context_size())
     let cx = rt.borrow_mut(Context, ctx)
+    cx.page_cache = if parent == 0 {
+        ctx + bytes[Context]
+    } else {
+        rt.borrow(Context, parent).page_cache
+    }
     let payer = funded(ctx, amount, 0)
     cx.payer = payer
     cx.root = ctx
@@ -595,7 +742,7 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
     hirsel_core_causes_drop(cx.causes)
     let slab = cx.slab
     if slab != 0 {
-        release_slab(slab)
+        close_slab(slab, cx.page_cache)
     }
     let p = cx.payer
     hirsel_core_refund(p, cx.start_charge)
@@ -612,6 +759,7 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
     }
     if cx.root == ctx {
         settle(p, 0, true)
+        drain_pages(cx.page_cache)
     } else {
         close_account(ctx, p)
     }

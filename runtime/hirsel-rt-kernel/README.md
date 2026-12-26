@@ -16,9 +16,25 @@ timing. The [program tests](../hirsel-native-tests/programs.hirsel) exercise
 bare probes, a native object and ordinary programs in development and release builds.
 
 ```sh
-"$d/launch" "$d/driver" "$d" archives "$H"
+"$d/launch" "$d/driver" "$d" archives x86_64
 "$d/launch" "$d/driver" "$d" programs "$CLI"
 ```
+
+The archive service tests race remote returns with account closure, check
+the root retains at most eight empty slabs and 32 payer pages, and run
+timed receives and nested joins with one, two, four and eight workers.
+To measure the same Linux x86-64 archive, build the hooks in release mode.
+
+```sh
+cc -std=c11 -O2 -static -pthread runtime/hirsel-rt-kernel/tests/hooks.c \
+    runtime/hirsel-rt-kernel/tests/services.c "$d/libhirsel_rt_linux_x86_64.a" -o "$d/hooks"
+"$d/hooks" kernel-bench
+```
+
+The rates count 64-byte allocation/free pairs (preadmitted and charged),
+256-byte limit scopes, and completed top-level units per second. Eight
+workers run 32 batches of 64 units. Alternate batches add a child join.
+Each leaf crosses 128 scheduling checkpoints.
 
 The [step probe](tests/programs/steps.hirsel) checks both sides of MEM-30.
 A zero-step parent fails before entering `spawn_unit`. With one step it
