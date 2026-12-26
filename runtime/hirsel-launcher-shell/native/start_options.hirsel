@@ -13,6 +13,37 @@ type ResolverMode = ResolverStandard | ResolverPlace | ResolverNone
 // - RightsWithEnv (tag 2): install rights_fd at fd 7 and emit HIRSEL_SECRET_RIGHTS=<pid>:7.
 type RightsDelivery = RightsNone | RightsFdOnly | RightsWithEnv
 
+// Landlock directory access policy for Linux Store and Join helpers.
+// - StoreReadOnly (tag 0): deny mutation beneath all installed roots.
+// - StoreWritable (tag 1): permit mutation beneath all installed roots.
+// - StoreEnroll (tag 2): set umask 077 and permit fresh enrollment creation beneath roots.
+// - StorePrivateAll (tag 3): set umask 077 and permit mutation beneath all roots.
+// - StorePrivateBackup (tag 4): set umask 077, keep root 0 read-only, permit mutation beneath roots 1..count.
+type StoreAccess =
+    StoreReadOnly
+    | StoreWritable
+    | StoreEnroll
+    | StorePrivateAll
+    | StorePrivateBackup
+
+// Stack-allocated store directory confinement plan passed via StartOptions.store_plan (48 bytes).
+// count must be in 1..=4, access tag in 0..=4, dirs[0..count] hold the directory descriptors.
+type StorePlan {
+    count: u64,
+    access: StoreAccess,
+    dirs: Inline[u64, 4],
+}
+
+// Stack-allocated test control plan passed via StartOptions.controls (80 bytes).
+// count must be <= 6; private_cwd_fd may only be non-zero when report_dir_fd != 0.
+type TestControlsPlan {
+    count: u64,
+    report_dir_fd: u64,
+    private_cwd_fd: u64,
+    places_stream: u64,
+    entries: Inline[u64, 6],
+}
+
 // Stack-allocated launch options passed by pointer to start_streams and os_start.
 // Zero-initialized storage represents a standard launch: no fixture, no rights,
 // no extra env entry, no store plan, no test controls, ResolverStandard, RightsNone,
@@ -69,8 +100,72 @@ fn resolver_enabled(mode: ResolverMode) -> bool noalloc {
     }
 }
 
+@private_kernel
+fn store_access_private_umask(access: StoreAccess) -> bool noalloc {
+    match access {
+        StoreReadOnly => false,
+        StoreWritable => false,
+        StoreEnroll => true,
+        StorePrivateAll => true,
+        StorePrivateBackup => true,
+    }
+}
+
+@private_kernel
+fn store_access_grant_rights(access: StoreAccess) -> u64 noalloc {
+    match access {
+        StoreReadOnly => 0,
+        StoreWritable => 0x61b2,
+        StoreEnroll => 0x102,
+        StorePrivateAll => 0x61b2,
+        StorePrivateBackup => 0x61b2,
+    }
+}
+
+@private_kernel
+fn store_access_first_writable(access: StoreAccess, count: u64) -> u64 noalloc {
+    match access {
+        StoreReadOnly => count,
+        StoreWritable => 0,
+        StoreEnroll => 0,
+        StorePrivateAll => 0,
+        StorePrivateBackup => 1,
+    }
+}
+
+@private_kernel
+fn rights_delivery_matches_fd(delivery: RightsDelivery, fd: u64) -> bool noalloc {
+    match delivery {
+        RightsNone => fd == 0,
+        RightsFdOnly => fd != 0,
+        RightsWithEnv => fd != 0,
+    }
+}
+
+@private_kernel
+fn store_plan_valid(plan: u64) -> bool noalloc {
+    if plan == 0 {
+        true
+    } else {
+        let sp = rt.borrow(StorePlan, plan)
+        let access_tag = rt.load32(plan + rt.offset_of(StorePlan, access))
+        sp.count >= 1 && sp.count <= 4 && access_tag <= 4
+    }
+}
+
+@private_kernel
+fn test_controls_plan_valid(plan: u64) -> bool noalloc {
+    if plan == 0 {
+        true
+    } else {
+        let ctrl = rt.borrow(TestControlsPlan, plan)
+        ctrl.count <= 6 && (ctrl.private_cwd_fd == 0 || ctrl.report_dir_fd != 0)
+    }
+}
+
 // Reject malformed options before spawning: rights_fd and rights_delivery must agree,
-// and enum tags must be in range.
+// enum tags must be in range, and any attached StorePlan or TestControlsPlan must
+// satisfy its structural invariants.
 @private_kernel
 fn start_options_valid(opts: u64) -> bool noalloc {
     if opts == 0 {
@@ -82,11 +177,9 @@ fn start_options_valid(opts: u64) -> bool noalloc {
             false
         } else {
             let o = rt.borrow(StartOptions, opts)
-            match o.rights_delivery {
-                RightsNone => o.rights_fd == 0,
-                RightsFdOnly => o.rights_fd != 0,
-                RightsWithEnv => o.rights_fd != 0,
-            }
+            rights_delivery_matches_fd(o.rights_delivery, o.rights_fd)
+                && store_plan_valid(o.store_plan)
+                && test_controls_plan_valid(o.controls)
         }
     }
 }
