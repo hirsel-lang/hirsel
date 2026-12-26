@@ -388,7 +388,8 @@ fn release_queued_fork(mut tx: store.Tx, t: Tables, place: String) -> Result[(),
                 KeepDisposal => false,
             }
             queue_fork_cleanup(mut tx, t, nonce, work, discard)?
-        } else if !queue_bucket_cleanup(mut tx, t, nonce, job)? {
+        } else if !queue_bucket_cleanup(mut tx, t, nonce, job)?
+            && !fork_attempt_owed(tx, t, group_of(place, job.incarnation))? {
             u.fork_workers -= 1
             u.fork_capture_bytes -= job.capture_bytes
             u.fork_reseal_bytes -= job.reseal_bytes
@@ -514,6 +515,153 @@ fn fork_source_eligible(source: GroupRow, w: ForkHandoff) -> bool {
         && option.is_none(source.retiring)
 }
 
+type DirectoryWork: send = WorkReady(DirectoryFork) | WorkWaits | WorkLost
+
+/// The Directory work of an accepted job, started on the serving generation
+/// `serving` when the job has none. `WorkLost` once its source is gone.
+fn directory_work(
+    mut tx: store.Tx,
+    t: Tables,
+    job: ForkJob,
+    take existing: Option[DirectoryFork],
+    serving: Option[u64],
+) -> Result[DirectoryWork, Refused] {
+    let w = view job.handoff
+    let Some(name) = view w.intent.source else {
+        return Error(Unknown)
+    }
+    let Some((incarnation, expected)) = job.source else {
+        return Error(Unknown)
+    }
+    let Some(source) = st(store.fetch(tx, t.groups, name))? else {
+        return Ok(lost_work(existing))
+    }
+    if !fork_source_eligible(source, w)
+        || source.incarnation != incarnation
+        || source.store_id != Some((expected.hi, expected.lo)) {
+        return Ok(lost_work(existing))
+    }
+    if option.is_some(st(store.fetch(tx, t.standalone_buckets, source.incarnation))?)
+        || option.is_some(st(store.fetch(tx, t.assignments, name))?) {
+        return Ok(WorkWaits)
+    }
+    if let Some(prior) = take existing {
+        return Ok(WorkReady(take prior))
+    }
+    let target = group_of(w.destination, job.incarnation)
+    let Some(gen) = serving else {
+        return Ok(WorkWaits)
+    }
+    if fork_attempt_owed(tx, t, target)? {
+        return Ok(WorkWaits)
+    }
+    let work = DirectoryFork(
+        tenant: string.from(w.grant.tenant),
+        source: child_of(name, source.incarnation, gen),
+        target: take target,
+        expected,
+        capture: job.capture_bytes,
+        reseal: job.reseal_bytes,
+        resident: place_planned_bytes(source),
+        stage: DirCapturing,
+    )
+    let tag = bytebuf.view_inline(w.intent.attempt, 0, 16)
+    st(store.put(mut tx, t.directory_forks, tag, clone(work)))?
+    Ok(WorkReady(take work))
+}
+
+/// A finished export outlives its source, so only an unfinished one is lost.
+fn lost_work(existing: Option[DirectoryFork]) -> DirectoryWork {
+    match view existing {
+        Some(DirectoryFork(stage: DirCaptured(_), ..)) => WorkWaits,
+        _ => WorkLost,
+    }
+}
+
+/// Wakes the source of a fork that has no capture yet, and ends the fork when
+/// its source cannot run again.
+fn wake_fork_source(
+    mut h: Host,
+    place: String,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    if option.is_some(fleet_bucket(h)) {
+        return Ok(())
+    }
+    let rd = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(job) = st(store.get(rd, snap, h.t.fork_jobs, place))? else {
+        return Ok(())
+    }
+    let tag = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
+    let Some(name) = view job.handoff.intent.source else {
+        return Ok(())
+    }
+    if option.is_some(serving_ready(h, name))
+        || option.is_some(st(store.get(rd, snap, h.t.directory_forks, tag))?) {
+        return Ok(())
+    }
+    let runnable = match wake_cause(mut h, name, Arrival, now, mut out) {
+        Ok(()) => {
+            let v = vol_read(h, name)
+            !(v.failing && launch_idle(v))
+        },
+        Error(Unknown) | Error(Retiring) | Error(Denied(_)) => false,
+        Error(take why) => return Error(take why),
+    }
+    if runnable {
+        return Ok(())
+    }
+    let ended = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), string.from(place)),
+        fn(mut tx, e) -> Result[(), Refused] {
+            end_fork(mut tx, e.0, e.1, runner.fork_refused_reply(SourceMissing))
+        },
+    )
+    decided(mut h, take ended)
+}
+
+/// Whether the Catalog knows that no process of generation `holder` is left to
+/// finish its work. A group it has not read back yet may still have one.
+fn fork_holder_gone(h: Host, holder: launcher.Child) -> bool {
+    let Serving(gen) = holder.role else {
+        return false
+    }
+    let name = view holder.group.name
+    if !h.binds_sent || h.failed || group_unread(h, name) || run_gen(h, name) == Some(gen) {
+        return false
+    }
+    match cut_of(h, name) {
+        Some(cut) => cut.old != gen && cut.candidate != gen,
+        None => true,
+    }
+}
+
+/// Fences the attempt whose holder is gone and gives its job a new one. The
+/// old attempt's charge covers the new one, which starts once it is reaped.
+fn restart_directory_capture(
+    mut tx: store.Tx,
+    t: Tables,
+    tag: Bytes,
+    work: DirectoryFork,
+    take job: ForkJob,
+    resolving: bool,
+) -> Result[(), Refused] {
+    let name = view work.target.name
+    let mut next = take job
+    next.handoff.intent.attempt = runner.fork_attempt("\(name)/\(std.hex.encode(tag))")
+    queue_fork_cleanup(mut tx, t, tag, work, false)?
+    if !resolving {
+        return st(store.put(mut tx, t.fork_jobs, name, next))
+    }
+    let mut open = st(store.fetch(tx, t.cut_resolves, resolve_key(name)))? ?=> |_| Unknown
+    open.job = take next
+    st(store.put(mut tx, t.cut_resolves, resolve_key(name), open))
+}
+
 fn drive_directory_fork(
     mut h: Host,
     place: String,
@@ -562,42 +710,14 @@ fn drive_directory_fork(
                     DirCapturing | DirCaptured(_) => (),
                 }
             }
-            let Some(name) = view w.intent.source else {
-                return Error(Unknown)
+            match directory_work(mut tx, t, job, take existing, e.2)? {
+                WorkReady(take work) => Ok(Some((take work, take job))),
+                WorkWaits => Ok(None),
+                WorkLost => {
+                    end_fork(mut tx, t, e.1, runner.fork_refused_reply(SourceMissing))?
+                    Ok(None)
+                }
             }
-            let Some(source) = st(store.fetch(tx, t.groups, name))? else {
-                return Ok(None)
-            }
-            let Some((incarnation, expected)) = job.source else {
-                return Error(Unknown)
-            }
-            if !fork_source_eligible(source, w)
-                || source.incarnation != incarnation
-                || source.store_id != Some((expected.hi, expected.lo)) {
-                return Ok(None)
-            }
-            if option.is_some(st(store.fetch(tx, t.standalone_buckets, source.incarnation))?)
-                || option.is_some(st(store.fetch(tx, t.assignments, name))?) {
-                return Ok(None)
-            }
-            if let Some(prior) = take existing {
-                return Ok(Some((take prior, take job)))
-            }
-            let Some(gen) = e.2 else {
-                return Ok(None)
-            }
-            let work = DirectoryFork(
-                tenant: string.from(w.grant.tenant),
-                source: child_of(name, source.incarnation, gen),
-                target: group_of(w.destination, job.incarnation),
-                expected,
-                capture: job.capture_bytes,
-                reseal: job.reseal_bytes,
-                resident: place_planned_bytes(source),
-                stage: DirCapturing,
-            )
-            st(store.put(mut tx, t.directory_forks, e.3, clone(work)))?
-            Ok(Some((take work, take job)))
         },
     )
     if let Some((work, job)) = decided(mut h, take made)? {
@@ -607,13 +727,20 @@ fn drive_directory_fork(
 }
 
 fn directory_capture_refused(mut h: Host, holder: launcher.Child, tag: Bytes, reason: Bytes) waits {
-    if list.len(tag) != 16 || !runner.definitive_fork_refusal(reason) {
+    let gone = reason == runner.fork_refused_reply(Unavailable) && fork_holder_gone(h, holder)
+    if list.len(tag) != 16 || !(gone || runner.definitive_fork_refusal(reason)) {
         return
     }
     let made = store.run(
         mut h.db,
         None,
-        (store.copy_env(h.t), store.copy_env(holder), store.copy_env(tag), store.copy_env(reason)),
+        (
+            store.copy_env(h.t),
+            store.copy_env(holder),
+            store.copy_env(tag),
+            store.copy_env(reason),
+            gone,
+        ),
         fn(mut tx, e) -> Result[(), Refused] {
             let t = view e.0
             let Some(take artifact) = st(store.fetch(tx, t.directory_forks, e.2))? else {
@@ -630,6 +757,9 @@ fn directory_capture_refused(mut h: Host, holder: launcher.Child, tag: Bytes, re
             }
             if job.incarnation != artifact.target.incarnation {
                 return Ok(())
+            }
+            if e.4 {
+                return restart_directory_capture(mut tx, t, e.2, artifact, take job, resolving)
             }
             if resolving {
                 return settle_cut_resolve(mut tx, t, artifact.target.name, e.3)

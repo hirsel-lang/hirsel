@@ -442,6 +442,12 @@ fn workload_quota(
     Quota(groups: groups, live: live, template_bytes: templates, deploy_rate: rate, fork: None)
 }
 
+/// How a holder ends before its export is finished.
+type LostHolder: send {
+    clean: bool,
+    restarted: bool
+}
+
 type CaptureCase: send =
     RestoreOnDemand
     | SelectorFuture
@@ -451,7 +457,9 @@ type CaptureCase: send =
     | TemplateMismatch
     | ForeignBinding
     | PublishedWithoutDemand
-    | ResolveLabel
+    | ResolveLabel(bool)
+    | HolderLost(LostHolder)
+    | HolderUnreplaced(bool)
     | FailedAfterPin
     | RetiredAfterPin(bool)
 
@@ -547,6 +555,213 @@ fn repeats_ended_fork(take r: Rig, q: ForkSpec, dest: String, expected: Bytes) w
     close_rig(take again)
 }
 
+@test
+fn unfinished_capture_completes_from_the_next_holder(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, HolderLost(LostHolder(clean: false, restarted: false)))?
+    exercise_directory_capture(c, rnd, HolderLost(LostHolder(clean: true, restarted: false)))
+}
+
+@test
+fn unfinished_capture_completes_across_a_catalog_restart(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, HolderLost(LostHolder(clean: false, restarted: true)))?
+    exercise_directory_capture(c, rnd, HolderLost(LostHolder(clean: true, restarted: true)))
+}
+
+@test
+fn fork_without_a_possible_holder_is_refused(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, HolderUnreplaced(true))?
+    exercise_directory_capture(c, rnd, HolderUnreplaced(false))
+}
+
+/// A living holder may be unreachable for a moment: its attempt stays.
+fn keeps_the_attempt_of_a_living_holder(
+    mut r: Rig,
+    holder: launcher.Child,
+    q: ForkSpec,
+    tag: Bytes,
+) waits {
+    let version = catalog_version(r)
+    let _ = apply(
+        mut r,
+        Got(Placed(
+            clone(holder),
+            PlaceForkRefused(clone(tag), runner.fork_refused_reply(Unavailable)),
+        )),
+    )
+    let from = list.len(r.asked)
+    assert(root_forks(mut r, q) == runner.fork_refused_reply(Busy))
+    expect(
+        catalog_version(r) == version && option.is_some(capture_asked(r, from, holder, tag)),
+        "a living holder lost its capture over one unavailable answer",
+    )
+}
+
+fn lose_holder(mut r: Rig, holder: launcher.Child, clean: bool) waits {
+    let Serving(serving) = holder.role else {
+        fail("missing Directory holder")
+    }
+    if clean {
+        idle_stop_child(mut r, holder.group.name, serving)
+    } else {
+        crash(mut r, holder.group.name)
+    }
+}
+
+/// Runs the Catalog's next due work and starts the source if it was woken.
+fn turn_forks(mut r: Rig) waits {
+    if let Some(due) = timers(r.h).mono_ns {
+        r.now.mono_ns = order.max(r.now.mono_ns, due)
+    }
+    let due = tick(mut r.h, r.now)
+    pump(mut r, take due)
+}
+
+/// Answers for the dead `holder` as the launcher does, then reaps its attempt.
+/// Nothing it said may count any more, and no other capture may start before
+/// its files are gone. Returns the destination the attempt was for.
+fn fence_lost_attempt(mut r: Rig, holder: launcher.Child, tag: Bytes) -> String waits {
+    let from = list.len(r.asked)
+    let refused = apply(
+        mut r,
+        Got(Placed(
+            clone(holder),
+            PlaceForkRefused(clone(tag), runner.fork_refused_reply(Unavailable)),
+        )),
+    )
+    pump(mut r, take refused)
+    let version = catalog_version(r)
+    for req in apply(mut r, Got(Placed(clone(holder), PlaceForkCaptured(clone(tag), 1, 2, 19)))) {
+        if let RunFork(..) = req {
+            fail("a late answer revived the dead attempt")
+        }
+    }
+    assert(catalog_version(r) == version)
+    let mut reap: Option[(launcher.Group, launcher.Attempt, u64)] = None
+    for _ in 0u64 .. 8 {
+        if option.is_some(reap) {
+            break
+        }
+        turn_forks(mut r)
+        for i in from .. list.len(r.asked) {
+            match view r.asked[i] {
+                ReapFork(source, target, attempt, generation, hi, lo, _, discard) => {
+                    assert(source == holder && attempt_bytes(attempt) == tag)
+                    assert(hi == 1 && lo == 2 && !discard)
+                    reap = Some((clone(target), attempt, generation))
+                },
+                Command(
+                    _,
+                    HostCaptureForkDirectory(_, _, other, _),
+                ) => expect(other == tag, "a second capture started beside the files of the first"),
+                _ => (),
+            }
+        }
+    }
+    let Some((target, attempt, generation)) = take reap else {
+        fail("the attempt of a dead holder was never cleaned up")
+    }
+    assert(tenant_usage(mut r, "ci").fork_workers == 1)
+    let done = apply(
+        mut r,
+        Got(ForkReaped(Some(clone(holder)), clone(target), attempt, generation)),
+    )
+    pump(mut r, take done)
+    string.from(target.name)
+}
+
+/// The generation of the source that runs now, started or adopted.
+fn running_source(r: Rig) -> Option[launcher.Child] waits {
+    let gen = run_gen(r.h, PLACE_R1)?
+    let row = option.unwrap(must(group_row(r.h, PLACE_R1), "the source's row"))
+    Some(child_of(PLACE_R1, row.incarnation, gen))
+}
+
+/// Lets the source open its next generation.
+fn reopen_source(mut r: Rig) waits {
+    for _ in 0u64 .. 16 {
+        if option.is_some(serving_ready(r.h, PLACE_R1)) {
+            return
+        }
+        match running_source(r) {
+            Some(take child) => child_opened(mut r, take child, 1),
+            None => turn_forks(mut r),
+        }
+    }
+    fail("the source of a waiting fork was not woken")
+}
+
+/// The capture the Catalog asks of the source's next holder.
+fn next_fork_capture(mut r: Rig) -> (launcher.Child, ForkHandoff) waits {
+    reopen_source(mut r)
+    let used = tenant_usage(mut r, "ci")
+    assert(
+        used.fork_workers == 1 && used.fork_capture_bytes == 3072 && used.fork_reseal_bytes == 6144,
+    )
+    let next = option.unwrap(running_source(r))
+    let job = option.unwrap(fork_work(r, "r-2"))
+    let tag: Bytes = clone(bytebuf.view_inline(job.intent.attempt, 0, 16))
+    for _ in 0u64 .. 8 {
+        let from = list.len(r.asked)
+        turn_forks(mut r)
+        if option.is_some(capture_asked(r, from, next, tag)) {
+            return (take next, take job)
+        }
+    }
+    fail("the fork was not captured from its source's next holder")
+}
+
+/// The holder dies and its source is removed, or cannot be started again.
+fn refuse_unreplaced_holder(
+    mut r: Rig,
+    holder: launcher.Child,
+    q: ForkSpec,
+    job: ForkHandoff,
+    retired: bool,
+) waits {
+    let tag: Bytes = clone(bytebuf.view_inline(job.intent.attempt, 0, 16))
+    lose_holder(mut r, holder, false)
+    if retired {
+        place_must(retire_child_on(mut r, PLACE_R1), "remove the source")
+        turn_forks(mut r)
+        expect_fork_released(mut r, holder, job)
+    } else {
+        assert(fence_lost_attempt(mut r, holder, tag) == job.destination)
+        for _ in 0u64 .. 16 {
+            if option.is_some(run_gen(r.h, PLACE_R1)) {
+                break
+            }
+            turn_forks(mut r)
+        }
+        let next = last(r, PLACE_R1)
+        assert(!launcher.same_child(next, holder))
+        let _ = apply(mut r, Got(Refused(take next, Unbuilt("no image"))))
+        for _ in 0u64 .. 4 {
+            turn_forks(mut r)
+        }
+    }
+    expect(
+        root_forks(mut r, q) == runner.fork_refused_reply(SourceMissing),
+        "a fork kept waiting for a source that cannot run",
+    )
+    let used = tenant_usage(mut r, "ci")
+    assert(used.fork_workers == 0 && used.fork_capture_bytes == 0 && used.fork_reseal_bytes == 0)
+    assert(option.is_none(fork_work(r, "r-2")) && !has_group(r, job.destination))
+    if !retired {
+        let again = fork_of("r-2", Version(17), 3u8)
+        assert(root_forks(mut r, again) == runner.fork_refused_reply(Busy))
+        expect(
+            option.unwrap(fork_work(r, "r-2")).destination != job.destination,
+            "a refused fork kept its destination",
+        )
+    }
+}
+
 fn exercise_directory_capture(
     c: Clock,
     rnd: Random,
@@ -589,12 +804,12 @@ fn exercise_directory_capture(
     let _ = fill_fixed_child(mut r, PLACE_R1, "r-1", "seed")
     op_wake(mut r, PLACE_R1)
     answer_opened(mut r, PLACE_R1, 1)
-    let holder = last(r, PLACE_R1)
+    let mut holder = last(r, PLACE_R1)
     fund_forks(mut r, 8, directory_budget(4096, 8192, 1))
     let q = fork_of("r-2", Version(17), 1u8)
     match scenario {
-        ResolveLabel => {
-            resolve_directory_label(mut r, holder, binding)
+        ResolveLabel(lost) => {
+            resolve_directory_label(mut r, holder, binding, lost)
             close_rig(take r)
             return Ok(())
         },
@@ -616,11 +831,30 @@ fn exercise_directory_capture(
     }
     let asked_at = list.len(r.asked)
     assert(root_forks(mut r, q) == runner.fork_refused_reply(Busy))
-    let job = option.unwrap(fork_work(r, "r-2"))
+    let mut job = option.unwrap(fork_work(r, "r-2"))
     let dest = string.from(job.destination)
-    let tag: Bytes = clone(bytebuf.view_inline(job.intent.attempt, 0, 16))
+    let mut tag: Bytes = clone(bytebuf.view_inline(job.intent.attempt, 0, 16))
     let Some((hi, lo)) = capture_asked(r, asked_at, holder, tag) else {
         fail("admitted fork issued no bounded capture to the live Directory holder")
+    }
+    if let HolderUnreplaced(retired) = scenario {
+        refuse_unreplaced_holder(mut r, holder, q, job, retired)
+        close_rig(take r)
+        return Ok(())
+    }
+    if let HolderLost(how) = scenario {
+        keeps_the_attempt_of_a_living_holder(mut r, holder, q, tag)
+        lose_holder(mut r, holder, how.clean)
+        if how.restarted {
+            r = reopened_root(take r, 4)
+        }
+        assert(fence_lost_attempt(mut r, holder, tag) == dest)
+        let (take next, take moved) = next_fork_capture(mut r)
+        assert(moved.destination == dest && moved.intent.attempt != job.intent.attempt)
+        assert(!launcher.same_child(next, holder))
+        holder = take next
+        job = take moved
+        tag = clone(bytebuf.view_inline(job.intent.attempt, 0, 16))
     }
     if let LostHolderReply = scenario {
         let Serving(serving) = holder.role else {

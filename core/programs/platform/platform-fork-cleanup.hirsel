@@ -33,6 +33,18 @@ fn queue_fork_cleanup(
     Ok(())
 }
 
+/// Whether an earlier attempt of the job that founds `target` is not reaped
+/// yet. That debt then carries the job's charge.
+fn fork_attempt_owed(tx: store.Tx, t: Tables, target: launcher.Group) -> Result[bool, Refused] {
+    let mut debts = store.range(tx, t.fork_cleanup, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((_, debt)) = st(store.next_in(tx, mut debts))? {
+        if debt.target == target {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
 fn queue_bucket_cleanup(
     mut tx: store.Tx,
     t: Tables,
@@ -185,11 +197,17 @@ fn fork_reaped(
             if holder != e.1 || work.target != e.2 {
                 return Ok(())
             }
-            let mut u = usage_of(tx, t, work.tenant)?
-            u.fork_capture_bytes -= work.capture
-            u.fork_reseal_bytes -= work.reseal
-            u.fork_workers -= 1
-            st(store.put(mut tx, t.usage, work.tenant, u))?
+            let restarted = match directory_job(tx, t, work.target.name)? {
+                Some((job, _)) => job.incarnation == work.target.incarnation,
+                None => false,
+            }
+            if !restarted {
+                let mut u = usage_of(tx, t, work.tenant)?
+                u.fork_capture_bytes -= work.capture
+                u.fork_reseal_bytes -= work.reseal
+                u.fork_workers -= 1
+                st(store.put(mut tx, t.usage, work.tenant, u))?
+            }
             let _ = st(store.delete(mut tx, t.fork_cleanup, e.3))?
             Ok(())
         },
@@ -212,7 +230,7 @@ fn next_fork_job(
 
 /// Takes the next accepted fork one step on: ends it when its approval is
 /// gone, seats it when it is verified, otherwise drives its Directory work.
-fn drive_queued_fork(mut h: Host, mut out: List[launcher.Request]) waits {
+fn drive_queued_fork(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
     let place = match next_fork_job(h, h.scheduler.probe_after) {
         Error(Store(Poisoned(_))) => {
             fail_catalog(mut h)
@@ -243,7 +261,10 @@ fn drive_queued_fork(mut h: Host, mut out: List[launcher.Request]) waits {
     )
     let stepped = match decided_route_neutral(mut h, take checked) {
         Ok(true) => match seat_fork(mut h, place, mut out) {
-            Ok(None) => drive_directory_fork(mut h, place, mut out),
+            Ok(None) => match wake_fork_source(mut h, place, now, mut out) {
+                Ok(()) => drive_directory_fork(mut h, place, mut out),
+                Error(take why) => Error(take why),
+            },
             Ok(Some(_)) => Ok(()),
             Error(take why) => Error(take why)
         },
