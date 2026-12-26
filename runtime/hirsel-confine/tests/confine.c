@@ -605,9 +605,7 @@ static void verifies(char **tools) {
         {"network", "socket", "sockets", {NULL}}, {"children", "fork", "child", {NULL}},
         {"shared objects", "shared", "shared", {NULL}}, {"core limit", "core", "core", {NULL}},
         {"no core limit", "limit", "core", {NULL}},
-#ifdef __x86_64__
         {"second ABI", "arch", "ABI", {NULL}},
-#endif
         {"capabilities", "", "capabilities", {"--cap-add", "CAP_NET_ADMIN"}},
         {"proc", "", "proc", {"--proc", "/proc"}}, {"devices", "", "", {"--dev", "/dev"}},
         {"writable path", "", "writable", {"--tmpfs", "/scratch"}},

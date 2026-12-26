@@ -170,32 +170,40 @@ fn mul_gt(a: u64, b: u64, c: u64, d: u64) -> bool noalloc {
     hi1 > hi2 || (hi1 == hi2 && lo1 > lo2)
 }
 
-fn estimate_observed_ppm(dir_delta_ns: u64, holder_delta_ns: u64) -> Result[u64, DirError] noalloc {
+fn estimate_observed_ppm(dir_delta_ns: u64, holder_delta_ns: u64) -> u64 noalloc {
+    if dir_delta_ns == 0 {
+        return int.U64_MAX
+    }
     let diff = if holder_delta_ns >= dir_delta_ns {
         holder_delta_ns - dir_delta_ns
     } else {
         dir_delta_ns - holder_delta_ns
     }
     let Some(whole_ppm) = int.checked_mul(diff / dir_delta_ns, PPM) else {
-        return Error(Overflow)
+        return int.U64_MAX
     }
     let r = diff % dir_delta_ns
     let (hi, lo) = int.mul_wide(r, PPM)
-    if hi == 0 {
-        return deadline_ns(whole_ppm, lo / dir_delta_ns)
-    }
-    // r / dir_delta_ns is below one. Find its fractional ppm without narrowing the product.
-    let mut low = 0u64
-    let mut high = PPM
-    while high - low > 1 {
-        let mid = low + (high - low) / 2
-        if mul_gt(mid, dir_delta_ns, r, PPM) {
-            high = mid
-        } else {
-            low = mid
+    let frac = if hi == 0 {
+        lo / dir_delta_ns
+    } else {
+        // r / dir_delta_ns is below one. Find its fractional ppm without narrowing the product.
+        let mut low = 0u64
+        let mut high = PPM
+        while high - low > 1 {
+            let mid = low + (high - low) / 2
+            if mul_gt(mid, dir_delta_ns, r, PPM) {
+                high = mid
+            } else {
+                low = mid
+            }
         }
+        low
     }
-    deadline_ns(whole_ppm, low)
+    match int.checked_add(whole_ppm, frac) {
+        Some(total) => total,
+        None => int.U64_MAX,
+    }
 }
 
 fn check_declared_drift(reported_ppm: u64, bound_ppm: u64) -> Result[(), DirError] noalloc {
@@ -214,29 +222,40 @@ fn validate_drift(
     holder_boot_ns: u64,
     reported_ppm: u64,
     max_rtt_ns: u64,
+    lease_ns: u64,
 ) -> Result[(), DirError] noalloc {
     check_declared_drift(reported_ppm, cfg.drift_ppm)?
+    if max_rtt_ns >= lease_ns {
+        return Error(InvalidConfig)
+    }
     if holder_boot_ns < row.last_holder_boot_ns {
         return Error(DriftExceeded(PPM, cfg.drift_ppm))
     }
     if !same_open {
         return Ok(())
     }
-    let dir_delta = dir_boot_ns - row.last_dir_boot_ns
-    if dir_delta <= max_rtt_ns {
-        return Ok(())
+    if dir_boot_ns < row.last_dir_boot_ns {
+        return Error(RegressedHead)
     }
+    if row.lease_end_boot_ns <= row.last_dir_boot_ns {
+        return Error(Expired)
+    }
+    let window = row.lease_end_boot_ns - row.last_dir_boot_ns
+    if max_rtt_ns >= window {
+        return Error(InvalidConfig)
+    }
+    let dir_delta = dir_boot_ns - row.last_dir_boot_ns
     let holder_delta = holder_boot_ns - row.last_holder_boot_ns
     let slow = PPM - cfg.drift_ppm
     let fast = PPM + cfg.drift_ppm
-    let too_slow = mul_gt(dir_delta - max_rtt_ns, slow, holder_delta, fast)
-    // If D+r exceeds u64::MAX its upper bound already exceeds every possible H.
-    let too_fast = match int.checked_add(dir_delta, max_rtt_ns) {
-        Some(max_dir) => mul_gt(holder_delta, slow, max_dir, fast),
-        None => false,
+    let Some(max_dir) = int.checked_add(dir_delta, max_rtt_ns) else {
+        return Error(Overflow)
     }
+    let too_slow = dir_delta > max_rtt_ns
+        && mul_gt(dir_delta - max_rtt_ns, slow, holder_delta, fast)
+    let too_fast = mul_gt(holder_delta, slow, max_dir, fast)
     if too_slow || too_fast {
-        return Error(DriftExceeded(estimate_observed_ppm(dir_delta, holder_delta)?, cfg.drift_ppm))
+        return Error(DriftExceeded(estimate_observed_ppm(dir_delta, holder_delta), cfg.drift_ppm))
     }
     Ok(())
 }
@@ -425,15 +444,6 @@ pub fn eval_renew[K](
     } else if next_row.state != Active || boot_ns >= session.quarantine_until_boot_ns {
         return Error(Expired)
     }
-    validate_drift(
-        meta.config,
-        next_row,
-        same_open,
-        boot_ns,
-        req.holder_boot_ns,
-        req.reported_drift_ppm,
-        req.max_rtt_ns,
-    )?
     let lease_ns = if req.lease_ns == 0 {
         meta.config.default_lease_ns
     } else {
@@ -442,6 +452,16 @@ pub fn eval_renew[K](
     if lease_ns == 0 || lease_ns > meta.config.max_lease_cap_ns {
         return Error(InvalidConfig)
     }
+    validate_drift(
+        meta.config,
+        next_row,
+        same_open,
+        boot_ns,
+        req.holder_boot_ns,
+        req.reported_drift_ppm,
+        req.max_rtt_ns,
+        lease_ns,
+    )?
     let wait_ns = lease_wait_ns(lease_ns, meta.config.drift_ppm, meta.config.wait_unit)?
     let new_end = deadline_ns(boot_ns, lease_ns)?
     let new_exclusion = deadline_ns(boot_ns, wait_ns)?

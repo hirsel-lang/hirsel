@@ -1,0 +1,145 @@
+fn law_attempt() -> protocol.Attempt noalloc {
+    protocol.Attempt(caller: 5, principal: 6, session: 7, seq: 1, digest: (11, 22))
+}
+
+fn law_credit(host: u64, serial: u64) -> protocol.Credit[u64, u64] noalloc {
+    protocol.Credit(host: host, run: 8, serial: serial, owner_epoch: 1, desk_session: 4)
+}
+
+fn effectful_policy() -> ReleasePolicy noalloc {
+    ReleasePolicy(
+        no_grants: false,
+        deterministic: false,
+        tolerates_duplicates: false,
+        sinks_deduplicate: false,
+        single_handle: true,
+        has_net: false,
+    )
+}
+
+fn pure_policy() -> ReleasePolicy noalloc {
+    ReleasePolicy(
+        no_grants: true,
+        deterministic: true,
+        tolerates_duplicates: true,
+        sinks_deduplicate: false,
+        single_handle: false,
+        has_net: false,
+    )
+}
+
+fn keyed_policy() -> ReleasePolicy noalloc {
+    ReleasePolicy(
+        no_grants: false,
+        deterministic: false,
+        tolerates_duplicates: false,
+        sinks_deduplicate: true,
+        single_handle: false,
+        has_net: false,
+    )
+}
+
+fn sent_state(policy: ReleasePolicy, credit: protocol.Credit[u64, u64]) -> State[u64, u64, u64] {
+    let s0: State[u64, u64, u64] = init(1u64, 0, law_attempt(), policy, false)
+    let (s1, _) = step(take s0, Begin)
+    let (s2, sent_actions) = step(take s1, Placed(1, credit))
+    let Send(1, sent_credit, _, _) = sent_actions[0] else {
+        fail("expected initial Send action")
+    }
+    assert(sent_credit == credit)
+    take s2
+}
+
+@test
+fn effectful_pending_then_refused_never_redispatches() -> Result[(), ()] {
+    let target = law_credit(9, 1)
+    let reasons: List[
+        protocol.Refusal,
+    ] = [
+        Capacity,
+        Limit,
+        UnknownCredit,
+        SpentCredit,
+        BoundExhausted,
+        LateUnknownId,
+        DigestConflict,
+        Denied,
+    ]
+    for reason in reasons {
+        let s0 = sent_state(effectful_policy(), target)
+        let (pending, pending_actions) = step(take s0, WorkerReply(1, Answer(Pending)))
+        assert(list.is_empty(pending_actions))
+        assert(pending.uncertain)
+        let (s2, after_refusal) = step(take pending, WorkerReply(1, Answer(Refused(reason))))
+        assert(list.len(after_refusal) == 1)
+        let Recover(2, pin2, _) = after_refusal[0] else {
+            fail("uncertain effectful attempt must recover on the pinned target, never re-place")
+        }
+        assert(pin2 == target)
+        let (s3, third_actions) = step(take s2, WorkerReply(2, Answer(Refused(reason))))
+        assert(list.len(third_actions) == 1)
+        let Recover(3, pin3, _) = third_actions[0] else {
+            fail("pinned recovery must stay on the same target")
+        }
+        assert(pin3 == target)
+        let (_, done_actions) = step(take s3, WorkerReply(3, Answer(Refused(reason))))
+        assert(list.len(done_actions) == 1)
+        let Finish(Undecided) = done_actions[0] else {
+            fail("exhausted uncertain effectful attempt must finish Undecided")
+        }
+    }
+    let s_gone = sent_state(effectful_policy(), target)
+    let (pending_gone, _) = step(take s_gone, WorkerReply(1, Answer(Pending)))
+    let (_, gone_actions) = step(take pending_gone, WorkerReply(1, Gone(false)))
+    assert(list.len(gone_actions) == 1)
+    let Finish(Undecided) = gone_actions[0] else {
+        fail("Gone(false) after Pending on Effectful must finish Undecided, never re-place")
+    }
+    let s_refused_send = sent_state(effectful_policy(), target)
+    let (pending_send, _) = step(take s_refused_send, WorkerReply(1, Answer(Pending)))
+    let (_, send_refused_actions) = step(take pending_send, ExchangeSendRefused(1))
+    assert(list.len(send_refused_actions) == 1)
+    let Recover(2, pin_send, _) = send_refused_actions[0] else {
+        fail("ExchangeSendRefused after Pending on Effectful must recover on the same target")
+    }
+    assert(pin_send == target)
+    Ok(())
+}
+
+@test
+fn pure_and_keyed_pending_then_refused_still_redispatch_and_end_undecided_on_exhaustion() -> Result[
+    (),
+    (),
+] {
+    let target1 = law_credit(9, 1)
+    let target2 = law_credit(10, 2)
+    let target3 = law_credit(11, 3)
+    for policy in [pure_policy(), keyed_policy()] {
+        let s0 = sent_state(policy, target1)
+        let (pending, _) = step(take s0, WorkerReply(1, Answer(Pending)))
+        let (placing2, retry1) = step(take pending, WorkerReply(1, Answer(Refused(Capacity))))
+        assert(list.len(retry1) == 1)
+        let Find(1, 2, 0, 6, false) = retry1[0] else {
+            fail("Pure/Keyed attempt should re-place after Pending + Refused(Capacity)")
+        }
+        let (sent2, send2) = step(take placing2, Placed(2, target2))
+        let Send(2, c2, _, _) = send2[0] else {
+            fail("expected second Send for Pure/Keyed")
+        }
+        assert(c2 == target2)
+        let (placing3, retry2) = step(take sent2, WorkerReply(2, Answer(Refused(Limit))))
+        let Find(1, 3, 0, 6, false) = retry2[0] else {
+            fail("Pure/Keyed attempt should re-place on second exchange refusal")
+        }
+        let (sent3, send3) = step(take placing3, Placed(3, target3))
+        let Send(3, c3, _, _) = send3[0] else {
+            fail("expected third Send for Pure/Keyed")
+        }
+        assert(c3 == target3)
+        let (_, exhausted) = step(take sent3, WorkerReply(3, Answer(Refused(Capacity))))
+        let Finish(Undecided) = exhausted[0] else {
+            fail("exhaustion after earlier Pending must report Undecided, not RefusedCapacity")
+        }
+    }
+    Ok(())
+}

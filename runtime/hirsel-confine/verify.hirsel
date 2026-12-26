@@ -2,9 +2,16 @@ const foreign_result: u64 = 0
 
 const foreign_alive: u64 = 0
 
-// int 0x80 numbers that name exit_group, close, getuid and write or a socket
-// on x86-64, so a filter blind to the ABI lets at least one through.
-const foreign_calls: Inline[u64, 7] = [231, 3, 102, 20, 359, 0x40000027, 0x40000029]
+// int 0x80 and x32 numbers that name exit_group, close, getuid, getpid and a
+// socket on x86-64, so a filter blind to the ABI lets at least one through.
+const foreign_calls_amd: Inline[u64, 7] = [231, 3, 102, 20, 359, 0x40000027, 0x40000029]
+
+// High-bit foreign-ABI syscall numbers on ARM64 (bit 30 set on ARM64
+// exit_group, close, getuid, getpid, socket, plus x32 getpid and socket).
+const foreign_calls_arm: Inline[
+    u64,
+    7,
+] = [0x4000005e, 0x40000039, 0x400000ae, 0x400000ac, 0x400000c6, 0x40000027, 0x40000029]
 
 const process_kinds: Inline[
     u64,
@@ -278,29 +285,62 @@ fn check_shared() noalloc {
     )
 }
 
+@private_kernel
+fn foreign_call_count(arm64: bool) -> u64 noalloc {
+    if arm64 {
+        7
+    } else {
+        7
+    }
+}
+
+@private_kernel
+fn foreign_call_at(arm64: bool, index: u64) -> u64 noalloc {
+    let table = if arm64 {
+        rt.global(foreign_calls_arm)
+    } else {
+        rt.global(foreign_calls_amd)
+    }
+    rt.load64(table + 8 * index)
+}
+
+// On ARM64 the kernel answers unknown high-bit syscalls with ENOSYS even
+// without a filter, so verify requires an explicit EPERM/EACCES filter refusal
+// (or thread termination, which leaves foreign_result == 1).
+@private_kernel
+fn foreign_refused(arm64: bool, rc: u64) -> bool noalloc {
+    let errno = rt.sys_errno(rc)
+    if arm64 {
+        errno == 1 || errno == 13
+    } else {
+        errno == 1 || errno == 13 || errno == 38
+    }
+}
+
 // 1 means the attempt was refused, and stays when the filter ends the thread.
 // Its end clears foreign_alive and wakes the waiter.
 @private_kernel
 fn call_foreign() noalloc {
+    let arm64 = rt.linux_arm64() == 1
     need(
-        rt.sys_errno(raw(218, rt.global(foreign_alive), 0, 0, 0)) == 0,
+        rt.sys_errno(raw(native(218, 96), rt.global(foreign_alive), 0, 0, 0)) == 0,
         121,
         rt.global(see_foreign),
     )
     let job = rt.load64(rt.global(thread_job))
-    let call = rt.load64(rt.global(foreign_calls) + 8 * (job - 1))
-    let family = if call == 231 || call == 3 {
+    let call = foreign_call_at(arm64, job - 1)
+    let family = if call == 231 || call == 3 || call == 0x4000005e || call == 0x40000039 {
         0 - 1
     } else {
         1
     }
-    let page = rt.borrow(Raw, rt.global(raw_slot) + 16)
-    let rc = if call < 0x40000000 {
+    let rc = if !arm64 && call < 0x40000000 {
+        let page = rt.borrow(Raw, rt.global(raw_slot) + 16)
         page.call(call, family, 11, 0, 0, 0)
     } else {
         raw(call, family, 11, 0, 0)
     }
-    if !refused(rc) {
+    if !foreign_refused(arm64, rc) {
         rt.store64(rt.global(foreign_result), 0)
     }
 }
@@ -315,31 +355,31 @@ fn foreign_fault() noalloc {
 
 @private_kernel
 fn check_foreign() noalloc {
-    if rt.linux_arm64() == 0 {
-        let action = rt.stack_alloc(32, 8)
-        let before = rt.stack_alloc(32, 8)
-        rt.zero(action, 32)
-        rt.store64(action, rt.ptr(foreign_fault))
-        rt.store64(action + 8, 0x4000000)
-        rt.store64(action + 16, rt.ptr(foreign_fault))
-        need(rt.syscall(13, 11, action, before, 8) == 0, 121, rt.global(see_foreign))
-        rt.store64(rt.global(foreign_result), 1)
-        let mut job = 1
-        while job < 8 {
-            let alive = rt.global(foreign_alive)
-            rt.atomic_store64(alive, 1, Release)
-            start_thread(job)
-            while rt.atomic_load64(alive, Acquire) != 0 {
-                let woken = rt.syscall(202, alive, 0, 1, 0)
-            }
-            job = job + 1
+    let arm64 = rt.linux_arm64() == 1
+    let action = rt.stack_alloc(32, 8)
+    let before = rt.stack_alloc(32, 8)
+    rt.zero(action, 32)
+    rt.store64(action, rt.ptr(foreign_fault))
+    rt.store64(action + 8, native(0x4000000, 0))
+    rt.store64(action + 16, rt.ptr(foreign_fault))
+    need(rt.syscall(13, 11, action, before, 8) == 0, 121, rt.global(see_foreign))
+    rt.store64(rt.global(foreign_result), 1)
+    let count = foreign_call_count(arm64)
+    let mut job = 1
+    while job <= count {
+        let alive = rt.global(foreign_alive)
+        rt.atomic_store64(alive, 1, Release)
+        start_thread(job)
+        while rt.atomic_load64(alive, Acquire) != 0 {
+            let woken = rt.syscall(202, alive, 0, 1, 0)
         }
-        need(
-            rt.load64(rt.global(foreign_result)) == 1 && rt.syscall(13, 11, before, 0, 8) == 0,
-            121,
-            rt.global(see_foreign),
-        )
+        job = job + 1
     }
+    need(
+        rt.load64(rt.global(foreign_result)) == 1 && rt.syscall(13, 11, before, 0, 8) == 0,
+        121,
+        rt.global(see_foreign),
+    )
 }
 
 @private_kernel

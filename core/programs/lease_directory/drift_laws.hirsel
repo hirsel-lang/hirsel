@@ -1,0 +1,199 @@
+fn drift_law_holder(node: u64) -> HolderId noalloc {
+    HolderId(node: node, incarnation: 1, session_key_digest: (0, 0, 0, 0))
+}
+
+fn drift_law_config(drift_ppm: u64, lease_ns: u64, max_cap_ns: u64) -> DirectoryConfig noalloc {
+    DirectoryConfig(
+        partition_id: 0,
+        drift_ppm: drift_ppm,
+        default_lease_ns: lease_ns,
+        max_lease_cap_ns: max_cap_ns,
+        first_renew_ns: lease_ns,
+        wait_unit: Nanoseconds,
+    )
+}
+
+fn drift_law_row(
+    holder: HolderId,
+    last_dir_boot_ns: u64,
+    lease_end_boot_ns: u64,
+    last_holder_boot_ns: u64,
+    lease_ns: u64,
+) -> LeaseRow {
+    LeaseRow(
+        holder: holder,
+        term: 1,
+        state: Active,
+        lease_ns: lease_ns,
+        dir_epoch: 1,
+        last_dir_boot_ns: last_dir_boot_ns,
+        lease_end_boot_ns: lease_end_boot_ns,
+        exclusion_end_boot_ns: lease_end_boot_ns,
+        last_holder_boot_ns: last_holder_boot_ns,
+        seq: 1,
+        payload: b"",
+    )
+}
+
+@test
+fn validate_drift_rejects_max_rtt_overflow_and_unbounded_rtt() -> Result[(), ()] {
+    let h = drift_law_holder(1)
+    let huge_lease = int.U64_MAX
+    let huge_cfg = drift_law_config(0, huge_lease, huge_lease)
+    // Near-MAX dir_delta + non-zero max_rtt_ns overflows u64: must return Error(Overflow),
+    // never silently flip too_fast = false.
+    let overflow_row = drift_law_row(h, 0, int.U64_MAX, 0, huge_lease)
+    let overflow_dir_boot = int.U64_MAX - 10
+    let overflow_rtt = 20u64
+    let Error(
+        Overflow,
+    ) = validate_drift(
+        huge_cfg,
+        overflow_row,
+        true,
+        overflow_dir_boot,
+        int.U64_MAX,
+        0,
+        overflow_rtt,
+        huge_lease,
+    ) else {
+        fail("dir_delta + max_rtt_ns overflow must fail closed with Error(Overflow)")
+    }
+    // Huge max_rtt_ns near U64_MAX (below huge_lease) with small dir_delta also overflows D + r.
+    let near_max_rtt_row = drift_law_row(h, 0, int.U64_MAX, 0, huge_lease)
+    let Error(
+        Overflow,
+    ) = validate_drift(
+        huge_cfg,
+        near_max_rtt_row,
+        true,
+        100,
+        int.U64_MAX,
+        0,
+        int.U64_MAX - 1,
+        huge_lease,
+    ) else {
+        fail("huge max_rtt_ns overflowing dir_delta + max_rtt_ns must return Error(Overflow)")
+    }
+    // Unbounded max_rtt_ns >= lease_ns (including U64_MAX) is rejected even with drifting clocks.
+    let lease_ns = 10000000000u64
+    let cfg = drift_law_config(200, lease_ns, 60000000000u64)
+    let mut meta = PartitionMeta(
+        config: cfg,
+        min_key_bytes: b"",
+        max_key_bytes: b"",
+        max_lease_ns: lease_ns,
+        dir_epoch: 1,
+    )
+    let session = DirSession(dir_epoch: 1, takeover_boot_ns: 0, quarantine_until_boot_ns: 0)
+    for bad_rtt in [lease_ns, lease_ns + 1, int.U64_MAX] {
+        let row = drift_law_row(h, 1000, 1000 + lease_ns, 1000, lease_ns)
+        let req = RenewReq(
+            key: 7u64,
+            holder: h,
+            term: 1,
+            seq: 2,
+            lease_ns: lease_ns,
+            holder_boot_ns: 1000 + 2010000000u64,
+            reported_drift_ppm: 200,
+            max_rtt_ns: bad_rtt,
+        )
+        let Error(
+            InvalidConfig,
+        ) = eval_renew(mut meta, session, Some(take row), 1000 + 2000000000u64, req) else {
+            fail("eval_renew accepted unbounded max_rtt_ns >= lease_ns")
+        }
+    }
+    // Even if req.lease_ns increases to max_lease_cap_ns, max_rtt_ns >= active window is rejected.
+    let row_win = drift_law_row(h, 1000, 1000 + lease_ns, 1000, lease_ns)
+    let widen_req = RenewReq(
+        key: 7u64,
+        holder: h,
+        term: 1,
+        seq: 2,
+        lease_ns: 60000000000u64,
+        holder_boot_ns: 1000 + 2010000000u64,
+        reported_drift_ppm: 200,
+        max_rtt_ns: lease_ns,
+    )
+    let Error(
+        InvalidConfig,
+    ) = eval_renew(mut meta, session, Some(take row_win), 1000 + 2000000000u64, widen_req) else {
+        fail("eval_renew accepted max_rtt_ns >= current open window")
+    }
+    Ok(())
+}
+
+@test
+fn validate_drift_enforces_fast_clock_when_dir_delta_within_rtt_and_accepts_healthy_rtt() -> Result[
+    (),
+    (),
+] {
+    let h = drift_law_holder(2)
+    let lease_ns = 24000000000u64
+    let rtt_ns = 5000000000u64
+    let cfg = drift_law_config(1000, lease_ns, lease_ns)
+    // Fast clock jump while dir_delta <= max_rtt_ns must still be caught by too_fast.
+    let fast_row = drift_law_row(h, 1000, 1000 + lease_ns, 1000, lease_ns)
+    let Error(
+        DriftExceeded(_, 1000),
+    ) = validate_drift(
+        cfg,
+        fast_row,
+        true,
+        1000 + 1000000u64,
+        1000 + 6000000000u64,
+        1000,
+        rtt_ns,
+        lease_ns,
+    ) else {
+        fail("fast clock jump with dir_delta <= max_rtt_ns bypassed too_fast guard")
+    }
+    // Zero dir_delta with fast jump beyond RTT bound must reject cleanly without divide-by-zero.
+    let zero_delta_row = drift_law_row(h, 1000, 1000 + lease_ns, 1000, lease_ns)
+    let Error(
+        DriftExceeded(obs, 1000),
+    ) = validate_drift(
+        cfg,
+        zero_delta_row,
+        true,
+        1000,
+        1000 + 6000000000u64,
+        1000,
+        rtt_ns,
+        lease_ns,
+    ) else {
+        fail("zero dir_delta fast jump must return DriftExceeded")
+    }
+    assert(obs == int.U64_MAX)
+    // Healthy clock with valid max_rtt_ns < lease_ns succeeds both within and past max_rtt_ns.
+    let ok_within = drift_law_row(h, 1000, 1000 + lease_ns, 1000, lease_ns)
+    assert(
+        validate_drift(
+            cfg,
+            ok_within,
+            true,
+            1000 + 1000000000u64,
+            1000 + 1000000000u64,
+            1000,
+            rtt_ns,
+            lease_ns,
+        )
+            == Ok(()),
+    )
+    let ok_past = drift_law_row(h, 1000, 1000 + lease_ns, 1000, lease_ns)
+    assert(
+        validate_drift(
+            cfg,
+            ok_past,
+            true,
+            1000 + 8000000000u64,
+            1000 + 8000000000u64,
+            1000,
+            rtt_ns,
+            lease_ns,
+        )
+            == Ok(()),
+    )
+    Ok(())
+}

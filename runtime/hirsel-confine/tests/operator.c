@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
     add((struct sock_filter)FIELD(nr));
     WITH("arch") {
         add((struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JGE|BPF_K, 0x40000000, 0, 1));
-        add((struct sock_filter)ANSWER(ENOSYS));
+        add((struct sock_filter)ANSWER(EPERM));
     }
     WITH("socket") refuse(SYS_socket);
     WITH("fork") {
