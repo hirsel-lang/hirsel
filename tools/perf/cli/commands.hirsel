@@ -1214,6 +1214,7 @@ pub fn measures(family: String) -> bool {
             registry.PACKETS,
             registry.FLOWS,
             registry.SYNTH,
+            registry.UI,
             registry.WASM_HOST_IMPORTS,
             registry.REGRESS,
             registry.LONGLIVED,
@@ -1262,6 +1263,10 @@ pub fn no_window(row: String) -> Option[String] {
         "synth" => match suites.synth.box_case(row) {
             Some(_) => Ok(()),
             None => Error(suites.synth.WHOLE),
+        },
+        "ui" => match model.catalog.row_by_id(suites.ui.rows(), row) {
+            Some(_) => Ok(()),
+            None => Error("unknown UI row"),
         },
         "wasm_host_imports" => match model.catalog.row_by_id(suites.wasm_host_imports.rows(), row) {
             Some(_) => Ok(()),
@@ -2584,6 +2589,20 @@ pub fn inspect(env: Env, what: String, rest: List[String]) -> Result[Report, Fai
     if what == "diff" {
         let (_, t) = census(env, ["diff", clone(rest[0u64]), clone(rest[1u64])])?
         return Ok(said(t))
+    }
+    if what == "ui" {
+        let samples = if string.ends_with(rest[0], ".jsonl") {
+            suites.ui.read(need_text(env.data, rest[0], EVIDENCE_MAX)?, "", "", "")
+                ?=> |why| Invalid(why)
+        } else {
+            let (samples, _) = ui_data(open_evidence(env, rest[0])?, "", "")?
+            samples
+        }
+        let mut text = string.new()
+        for x in samples {
+            string.push(mut text, "\(x.summary)\n")
+        }
+        return Ok(said(text))
     }
     if what == "synth" {
         let data = need_text(env.data, rest[0], EVIDENCE_MAX)?
@@ -4426,6 +4445,13 @@ fn local_run(
     if family == "synth" {
         return verify_synth_local(d, dir, id, commit, host_id)
     }
+    if family == registry.UI {
+        let runs = ui_readings(d, dir, commit, host_id)?
+        if list.len(runs) != 1 || runs[0].row != id {
+            return Error(Invalid("expected only \(id)"))
+        }
+        return Ok(clone(runs[0]))
+    }
     if family == "wasm_host_imports" {
         let runs = wasm_readings(d, dir, commit, host_id)?
         for v in runs {
@@ -4748,9 +4774,15 @@ pub fn run(
         prefix = clone(r)
     }
     // Naming a suite selects its receipt-only rows too, which no night schedules.
-    let picked = control.plan.select_receipts(p, model.catalog.Prefixes([prefix]))
-        ?=> |e| plan_fail(e)
+    let picked = if suite == registry.UI && option.is_none(evidence) {
+        control.plan.select(p, model.catalog.Prefixes([prefix])) ?=> |e| plan_fail(e)
+    } else {
+        control.plan.select_receipts(p, model.catalog.Prefixes([prefix])) ?=> |e| plan_fail(e)
+    }
     if let Some(ev) = evidence {
+        if suite == registry.UI {
+            return run_ui(env, d, p, picked, ev, option.is_some(rows))
+        }
         if suite == "multicore" {
             return run_multicore(env, d, p, picked, ev)
         }
@@ -5414,5 +5446,112 @@ fn run_wasm_host_imports(
     let generation = record_runs(env, p, ev, label, attempts)?
     Ok(said(
         "recorded \(list.len(attempts)) wasm_host_imports rows at \(ev.commit) on \(ev.host), generation \(generation)\n",
+    ))
+}
+
+fn ui_data(
+    dir: Dir,
+    host_id: String,
+    commit: String,
+) -> Result[(List[suites.ui.Reading], String), Fail] waits {
+    let mut out: List[suites.ui.Reading] = []
+    let mut parts: List[String] = []
+    let peers = option.unwrap_or(read_text(dir, "peers.jsonl", EVIDENCE_MAX)?, string.new())
+    if let Some(raw) = read_text(dir, "ui.jsonl", EVIDENCE_MAX)? {
+        out = suites.ui.read(raw, peers, host_id, commit) ?=> |why| Invalid(why)
+        list.push(mut parts, clone(raw))
+        list.push(mut parts, clone(peers))
+    } else if !string.is_empty(peers) {
+        return Error(Invalid("peers without UI records"))
+    }
+    let mut files: List[(u64, bool, String)] = []
+    for n in [1u64, 1000u64, 10000u64] {
+        for mode in ["mount", "frames"] {
+            if mode == "frames" && n == 1 {
+                continue
+            }
+            let name = "\(mode)-\(n).txt"
+            if let Some(text) = read_text(dir, name, 1048576u64)? {
+                list.push(mut parts, "\(name)\n\(text)")
+                list.push(mut files, (n, mode == "mount", clone(text)))
+            }
+        }
+    }
+    let gpuix = option.unwrap_or(read_text(dir, "gpuix.jsonl", EVIDENCE_MAX)?, string.new())
+    if !list.is_empty(files) || !string.is_empty(gpuix) {
+        let meta = need_text(dir, "chat.json", 1048576u64)?
+        let chat = suites.ui.chat(files, meta, gpuix, host_id, commit) ?=> |why| Invalid(why)
+        for sample in chat {
+            list.push(mut out, clone(sample))
+        }
+        list.push(mut parts, clone(meta))
+        list.push(mut parts, clone(gpuix))
+    }
+    if list.is_empty(out) {
+        return Error(Invalid("no UI evidence"))
+    }
+    Ok((out, model.identity.fingerprint("hirsel.perf.ui.v1", parts)))
+}
+
+fn ui_readings(
+    d: control.plan.Deployment,
+    dir: Dir,
+    commit: String,
+    host_id: String,
+) -> Result[List[Verified], Fail] waits {
+    let cpuinfo = need_text(dir, "cpuinfo", 4194304u64)?
+    verify_hardware(d, host_id, cpuinfo) ?=> |why| Invalid(why)
+    let (samples, digest) = ui_data(dir, host_id, commit)?
+    let evidence = model.identity.fingerprint("hirsel.perf.ui.host.v1", [digest, cpuinfo])
+    let rows = suites.ui.rows()
+    let mut out: List[Verified] = []
+    for x in samples {
+        let Some(row) = model.catalog.row_by_id(rows, x.id) else {
+            return Error(Invalid("unknown \(x.id)"))
+        }
+        model.wire.check_metrics(row.metrics, x.metrics)
+            ?=> |e| Invalid(runners.decl.schema_text(e))
+        let method = method_of(x.id, suites.ui.method(row, x), commit) ?=> |why| Invalid(why)
+        list.push(
+            mut out,
+            Verified(
+                row: clone(x.id),
+                engine: "hirsel",
+                method: method,
+                metrics: clone(x.metrics),
+                evidence: clone(evidence),
+            ),
+        )
+    }
+    Ok(out)
+}
+
+fn run_ui(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    picked: List[String],
+    ev: args.Evidence,
+    explicit: bool,
+) -> Result[Report, Fail] waits {
+    let runs = ui_readings(d, open_evidence(env, ev.dir)?, ev.commit, ev.host)?
+    let mut attempts: List[Attempted] = []
+    let mut ran: List[String] = []
+    for v in runs {
+        if list.contains(picked, v.row) {
+            list.push(mut ran, clone(v.row))
+            list.push(mut attempts, single(clone(v)))
+        }
+    }
+    let mut required: List[String] = []
+    for id in picked {
+        if explicit || model.catalog.covers("ui/cpu", id) || list.contains(ran, id) {
+            list.push(mut required, clone(id))
+        }
+    }
+    admissible(registry.rows(), required, d, ev.host, ran) ?=> |why| Invalid(why)
+    let generation = record_runs(env, p, ev, "run ui \(ev.dir)", attempts)?
+    Ok(said(
+        "recorded \(list.len(ran)) ui rows at \(ev.commit) on \(ev.host), generation \(generation)\n",
     ))
 }

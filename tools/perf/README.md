@@ -636,3 +636,45 @@ build. The others are recorded. Only `churn_bytes` is compared with the base.
 The [short and wide batch probes](batch/README.md) measure a scoped fold over
 complete and truncated records. The wide probe also measures validation without
 a callback. Compiler laws lower these same sources and check their loop shapes.
+
+## UI measurements
+
+The `suites/ui` route stages the pinned hirsel-ui checkout under the perf data
+directory. Nightly and `hirsel-perf run ui --commit SHA` build
+`examples/bench` in release mode and run the 51 CPU draw-list workloads.
+For one workload, add `--rows ui/cpu/rune.editor_typing`. The 12 submitted
+Vulkan rows and nine chat rows accept receipts. Neither a GPU nor system
+fonts are needed for the scheduled run.
+
+For a local run, put the following files under a directory in the data grant.
+Use `hirsel-perf inspect ui DIR` to check the records and print medians and
+ratios. A single bench JSONL file also works for inspection. Use
+`hirsel-perf run ui --evidence DIR --host HOST --commit SHA` to record the
+CPU suite plus any supplied optional rows. Add `--rows ui/chat`,
+`--rows ui/gpu` or a complete row ID to record only those rows. Recording
+checks the host's `cpuinfo` against the deployment and requires the pinned UI
+revision and the compiler commit being measured.
+
+* Save `/proc/cpuinfo` as `cpuinfo`. Run the pinned `examples/bench` with
+  `run all to=ui.jsonl profile=release host=HOST rev=UI_SHA toolchain=SHA`.
+  Copy the file from `out/`. For Vulkan, run `examples/bench_gpu` with the
+  same arguments on a host with a working ICD and render node. Append its
+  records to the same file or supply them alone for a GPU selection.
+  Submission time excludes GPU completion. GPU timestamps and frames held
+  back are separate metrics.
+* For Rune and GPUI, use the UI harness's `import` command to prepare
+  `peers.jsonl`. Run both sides for at least three rounds with matching
+  fonts, inputs, host, clock and renderer. GPUI refresh pairs with submitted
+  repaint. The CPU dashboard and the submitted refresh control have no peer.
+  `hirsel_over_peer` divides the median Hirsel time by the peer median.
+* For chat, save stdout of `chat_bench mount N` as `mount-N.txt` for 1,
+  1000 and 10000 turns and `chat_bench frames N` as `frames-N.txt` for
+  1000 and 10000. Use the accessibility-enabled idle and wheel measurements.
+  On hosts without system fonts, build with `--rebind-dir fonts_root=ABS_PATH`
+  pointing to the same font tree. Supply `chat.json` with string fields
+  `host`, `revision`, `toolchain`, `profile` (`release`) and `fonts_sha256`
+  (SHA-256 of the font files concatenated in relative path order).
+  For comparisons add JSON lines from GPUIX's `baseline-scroll.tsx` as
+  `gpuix.jsonl` and set `gpuix_revision` to `162e372`, `gpuix_host` and
+  `gpuix_fonts_sha256` to the matched peer's values. Keep the same four
+  cores, scale 2, 1280 × 800 scene, Markdown content and font files.
