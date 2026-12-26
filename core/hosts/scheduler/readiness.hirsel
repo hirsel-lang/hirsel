@@ -1,5 +1,5 @@
-// Checked scheduler readiness registry: Watch slots, WaitArms, and the five
-// scalar readiness operations (watch, forget, arm, park, disarm).
+// Checked scheduler readiness registry: Watch slots, WaitArms, shared noalloc
+// per-record transitions, and the five scalar readiness operations.
 const DIR_READING: u8 = 1
 
 const DIR_WRITING: u8 = 2
@@ -36,18 +36,28 @@ type Direction: key = Reading | Writing
 
 type WakeReason: key = Ready | Cancelled | Deadline | ClosedOrError | Invalid
 
-type ArmState: key = Armed | LatchedReady | LatchedClosed | Parked
+type SideWait: key = Idle | Waiting(u64) | Latched
+
+type WatchHealth: key = Open | Closed | Failed
+
+// Split ArmParked / ArmParkedUntil avoids Option[u64] (16B) so WaitReg stays 72B
+// and avoids clashing with ParkState::Parked in this module.
+type ArmState: key =
+    ArmArmed
+    | ArmLatchedReady
+    | ArmLatchedClosed
+    | ArmParked(last_turn: u64)
+    | ArmParkedUntil(deadline_ns: u64, last_turn: u64)
+    | FinalPollPending
+    | FinalPollReady
+    | FinalPollClosed
 
 type WatchSlot {
     fd: i32,
     tag: u64,
-    reader: Option[u64],
-    writer: Option[u64],
-    latched_read: bool,
-    latched_write: bool,
-    terminal: bool,
-    failed: bool,
-    active: bool,
+    reader: SideWait,
+    writer: SideWait,
+    health: WatchHealth,
 }
 
 type WaitReg {
@@ -57,9 +67,7 @@ type WaitReg {
     direction: Direction,
     token: u64,
     identity: u64,
-    deadline_ns: u64,
     state: ArmState,
-    last_turn: u64,
 }
 
 type ReadyArm: key {
@@ -74,6 +82,18 @@ type WakeTarget: key {
     token: u64,
     reason: WakeReason,
 }
+
+type EdgeDelivery: key {
+    token: u64,
+    closed: bool,
+}
+
+type WatchDelivery: key {
+    reader: Option[EdgeDelivery],
+    writer: Option[EdgeDelivery],
+}
+
+type ArmParkStep: key = ParkReject | ParkRetire(WakeReason) | ParkFinalPoll | ParkSuspended
 
 type ParkOutcome: key = Complete(WakeReason) | Suspend(u64)
 
@@ -125,13 +145,295 @@ fn valid_watch_tag(tag: u64) -> bool noalloc {
     !is_reserved_tag(tag) && ((tag >> 24) & 0xffff) != 0
 }
 
+fn watch_new(fd: i32, tag: u64) -> WatchSlot noalloc {
+    WatchSlot(fd: fd, tag: tag, reader: Idle, writer: Idle, health: Open)
+}
+
+fn watch_clear_token(mut slot: WatchSlot, dir: Direction, token: u64) noalloc {
+    match dir {
+        Reading => {
+            if slot.reader == Waiting(token) {
+                slot.reader = Idle
+            }
+        }
+        Writing => {
+            if slot.writer == Waiting(token) {
+                slot.writer = Idle
+            }
+        }
+    }
+}
+
+fn side_arm(mut side: SideWait, closed: bool, token: u64) -> Option[ArmState] noalloc {
+    match side {
+        Waiting(_) => None,
+        Idle => {
+            if closed {
+                Some(ArmLatchedClosed)
+            } else {
+                side = Waiting(token)
+                Some(ArmArmed)
+            }
+        }
+        Latched => {
+            side = Idle
+            Some(
+                if closed {
+                    ArmLatchedClosed
+                } else {
+                    ArmLatchedReady
+                },
+            )
+        }
+    }
+}
+
+fn watch_arm(mut slot: WatchSlot, dir: Direction, token: u64) -> Option[ArmState] noalloc {
+    match dir {
+        Reading => side_arm(mut slot.reader, slot.health != Open, token),
+        Writing => side_arm(mut slot.writer, slot.health == Failed, token),
+    }
+}
+
+fn side_deliver(mut side: SideWait, closed: bool) -> Option[EdgeDelivery] noalloc {
+    match side {
+        Waiting(tok) => Some(EdgeDelivery(token: tok, closed: closed)),
+        Idle | Latched => {
+            side = Latched
+            None
+        }
+    }
+}
+
+fn watch_deliver_edge(
+    mut slot: WatchSlot,
+    events: u32,
+    stamps_only: bool,
+) -> WatchDelivery noalloc {
+    let failed = (events & EV_HUP) != 0 || ((events & EV_ERR) != 0 && !stamps_only)
+    let terminal = failed || (events & EV_RDHUP) != 0
+    if failed {
+        slot.health = Failed
+    } else if terminal && slot.health == Open {
+        slot.health = Closed
+    }
+    let reader = if terminal || (events & EV_IN) != 0 {
+        side_deliver(mut slot.reader, slot.health != Open)
+    } else {
+        None
+    }
+    let writer = if failed || (events & EV_OUT) != 0 {
+        side_deliver(mut slot.writer, slot.health == Failed)
+    } else {
+        None
+    }
+    WatchDelivery(reader: reader, writer: writer)
+}
+
+fn edge_reason(closed: bool) -> WakeReason noalloc {
+    if closed {
+        ClosedOrError
+    } else {
+        Ready
+    }
+}
+
+fn arm_is_parked(state: ArmState) -> bool noalloc {
+    match state {
+        ArmParked(last_turn: _) | ArmParkedUntil(deadline_ns: _, last_turn: _) => true,
+        _ => false,
+    }
+}
+
+fn arm_deliver_edge(mut arm: WaitReg, closed: bool, turn: u64) -> Option[ReadyArm] noalloc {
+    match arm.state {
+        ArmArmed => {
+            arm.state = if closed {
+                ArmLatchedClosed
+            } else {
+                ArmLatchedReady
+            }
+            None
+        }
+        ArmLatchedReady => {
+            if closed {
+                arm.state = ArmLatchedClosed
+            }
+            None
+        }
+        FinalPollPending => {
+            arm.state = if closed {
+                FinalPollClosed
+            } else {
+                FinalPollReady
+            }
+            None
+        }
+        FinalPollReady => {
+            if closed {
+                arm.state = FinalPollClosed
+            }
+            None
+        }
+        ArmParked(last_turn: last_turn) => {
+            if last_turn != turn {
+                arm.state = ArmParked(last_turn: turn)
+                Some(ReadyArm(
+                    token: arm.token,
+                    identity: arm.identity,
+                    reason: edge_reason(closed),
+                ))
+            } else {
+                None
+            }
+        }
+        ArmParkedUntil(deadline_ns: deadline_ns, last_turn: last_turn) => {
+            if last_turn != turn {
+                arm.state = ArmParkedUntil(deadline_ns: deadline_ns, last_turn: turn)
+                Some(ReadyArm(
+                    token: arm.token,
+                    identity: arm.identity,
+                    reason: edge_reason(closed),
+                ))
+            } else {
+                None
+            }
+        }
+        ArmLatchedClosed | FinalPollClosed => None,
+    }
+}
+
+fn arm_try_park(
+    mut arm: WaitReg,
+    run: u64,
+    task: u64,
+    deadline_ns: u64,
+    cancel_pending: bool,
+    now_ns: u64,
+) -> ArmParkStep noalloc {
+    if arm.run != run || arm.task != task {
+        return ParkReject
+    }
+    match arm.state {
+        ArmLatchedClosed => ParkRetire(
+            if cancel_pending {
+                Cancelled
+            } else {
+                ClosedOrError
+            },
+        ),
+        ArmLatchedReady => ParkRetire(
+            if cancel_pending {
+                Cancelled
+            } else {
+                Ready
+            },
+        ),
+        ArmArmed => {
+            if cancel_pending {
+                ParkRetire(Cancelled)
+            } else if deadline_ns != 0 && now_ns >= deadline_ns {
+                arm.state = FinalPollPending
+                ParkFinalPoll
+            } else if deadline_ns == 0 {
+                arm.state = ArmParked(last_turn: 0)
+                ParkSuspended
+            } else {
+                arm.state = ArmParkedUntil(deadline_ns: deadline_ns, last_turn: 0)
+                ParkSuspended
+            }
+        }
+        ArmParked(last_turn: _)
+            | ArmParkedUntil(deadline_ns: _, last_turn: _)
+            | FinalPollPending
+            | FinalPollReady
+            | FinalPollClosed => ParkReject,
+    }
+}
+
+fn arm_after_final(arm: WaitReg, run: u64, task: u64) -> Option[WakeReason] noalloc {
+    if arm.run != run || arm.task != task {
+        return None
+    }
+    match arm.state {
+        FinalPollPending => Some(Deadline),
+        FinalPollReady => Some(Ready),
+        FinalPollClosed => Some(ClosedOrError),
+        ArmArmed
+            | ArmLatchedReady
+            | ArmLatchedClosed
+            | ArmParked(last_turn: _)
+            | ArmParkedUntil(deadline_ns: _, last_turn: _) => None,
+    }
+}
+
+fn arm_deadline_if_parked(arm: WaitReg) -> Option[u64] noalloc {
+    match arm.state {
+        ArmParkedUntil(deadline_ns: deadline_ns, last_turn: _) => Some(deadline_ns),
+        _ => None,
+    }
+}
+
+fn min_deadline(best: Option[u64], cand: Option[u64]) -> Option[u64] noalloc {
+    let Some(at) = cand else {
+        return best
+    }
+    match best {
+        None => Some(at),
+        Some(cur) => Some(
+            if at < cur {
+                at
+            } else {
+                cur
+            },
+        ),
+    }
+}
+
+fn arm_wake_if_due(arm: WaitReg, now_ns: u64) -> Option[WakeTarget] noalloc {
+    match arm.state {
+        ArmParkedUntil(deadline_ns: deadline_ns, last_turn: _) => {
+            if deadline_ns <= now_ns {
+                Some(WakeTarget(run: arm.run, task: arm.task, token: arm.token, reason: Deadline))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn arm_wake_if_captured(arm: WaitReg, ready: ReadyArm) -> Option[WakeTarget] noalloc {
+    if arm.identity == ready.identity && arm_is_parked(arm.state) {
+        Some(WakeTarget(run: arm.run, task: arm.task, token: arm.token, reason: ready.reason))
+    } else {
+        None
+    }
+}
+
+fn arm_wake_if_cancelled(arm: WaitReg, run: u64, task: u64) -> Option[WakeTarget] noalloc {
+    if arm.run == run && arm.task == task && arm_is_parked(arm.state) {
+        Some(WakeTarget(run: arm.run, task: arm.task, token: arm.token, reason: Cancelled))
+    } else {
+        None
+    }
+}
+
+fn arm_wake_if_forgotten(arm: WaitReg) -> Option[WakeTarget] noalloc {
+    if arm_is_parked(arm.state) {
+        Some(WakeTarget(run: arm.run, task: arm.task, token: arm.token, reason: ClosedOrError))
+    } else {
+        None
+    }
+}
+
 fn registry_new() -> Registry {
     Registry(watches: [], arms: [], next_token: 1, next_identity: 1, turn: 0)
 }
 
 fn find_watch_by_tag(reg: Registry, tag: u64) -> Option[u64] noalloc {
     for i in 0u64 .. list.len(reg.watches) {
-        if reg.watches[i].active && reg.watches[i].tag == tag {
+        if reg.watches[i].tag == tag {
             return Some(i)
         }
     }
@@ -140,7 +442,7 @@ fn find_watch_by_tag(reg: Registry, tag: u64) -> Option[u64] noalloc {
 
 fn find_watch_by_fd(reg: Registry, fd: i32) -> Option[u64] noalloc {
     for i in 0u64 .. list.len(reg.watches) {
-        if reg.watches[i].active && reg.watches[i].fd == fd {
+        if reg.watches[i].fd == fd {
             return Some(i)
         }
     }
@@ -160,18 +462,7 @@ fn clear_watch_token(mut reg: Registry, tag: u64, dir: Direction, token: u64) no
     let Some(wi) = find_watch_by_tag(reg, tag) else {
         return
     }
-    match dir {
-        Reading => {
-            if reg.watches[wi].reader == Some(token) {
-                reg.watches[wi].reader = None
-            }
-        }
-        Writing => {
-            if reg.watches[wi].writer == Some(token) {
-                reg.watches[wi].writer = None
-            }
-        }
-    }
+    watch_clear_token(mut reg.watches[wi], dir, token)
 }
 
 fn remove_arm_at(mut reg: Registry, idx: u64) {
@@ -195,7 +486,7 @@ fn remove_watch_at(mut reg: Registry, idx: u64) {
 fn has_latched_arms(reg: Registry) -> bool noalloc {
     for i in 0u64 .. list.len(reg.arms) {
         match reg.arms[i].state {
-            LatchedReady | LatchedClosed => return true,
+            ArmLatchedReady | ArmLatchedClosed => return true,
             _ => (),
         }
     }
@@ -224,20 +515,7 @@ fn ready_watch(
         return Error(ERR_EEXIST)
     }
     watch_fd(fd, tag)?
-    list.push(
-        mut reg.watches,
-        WatchSlot(
-            fd: fd,
-            tag: tag,
-            reader: None,
-            writer: None,
-            latched_read: false,
-            latched_write: false,
-            terminal: false,
-            failed: false,
-            active: true,
-        ),
-    )
+    list.push(mut reg.watches, watch_new(fd, tag))
     Ok(())
 }
 
@@ -265,11 +543,8 @@ fn ready_forget(
     while i < list.len(reg.arms) {
         let a = reg.arms[i]
         if a.tag == tag {
-            if a.state == Parked {
-                list.push(
-                    mut woken,
-                    WakeTarget(run: a.run, task: a.task, token: a.token, reason: ClosedOrError),
-                )
+            if let Some(target) = arm_wake_if_forgotten(a) {
+                list.push(mut woken, target)
             }
             remove_arm_at(mut reg, i)
         } else {
@@ -295,48 +570,13 @@ fn ready_arm(mut reg: Registry, run: u64, task: u64, tag: u64, dir_code: u8) -> 
     if reg.next_token == MAX_U64 || reg.next_identity == MAX_U64 {
         return 0
     }
-    match dir {
-        Reading => {
-            if reg.watches[wi].reader != None {
-                return 0
-            }
-        }
-        Writing => {
-            if reg.watches[wi].writer != None {
-                return 0
-            }
-        }
-    }
     let token = reg.next_token
+    let Some(state) = watch_arm(mut reg.watches[wi], dir, token) else {
+        return 0
+    }
     reg.next_token += 1
     let identity = reg.next_identity
     reg.next_identity += 1
-    let state = match dir {
-        Reading => {
-            if reg.watches[wi].failed || reg.watches[wi].terminal {
-                reg.watches[wi].latched_read = false
-                LatchedClosed
-            } else if reg.watches[wi].latched_read {
-                reg.watches[wi].latched_read = false
-                LatchedReady
-            } else {
-                reg.watches[wi].reader = Some(token)
-                Armed
-            }
-        }
-        Writing => {
-            if reg.watches[wi].failed {
-                reg.watches[wi].latched_write = false
-                LatchedClosed
-            } else if reg.watches[wi].latched_write {
-                reg.watches[wi].latched_write = false
-                LatchedReady
-            } else {
-                reg.watches[wi].writer = Some(token)
-                Armed
-            }
-        }
-    }
     list.push(
         mut reg.arms,
         WaitReg(
@@ -346,9 +586,7 @@ fn ready_arm(mut reg: Registry, run: u64, task: u64, tag: u64, dir_code: u8) -> 
             direction: dir,
             token: token,
             identity: identity,
-            deadline_ns: 0,
             state: state,
-            last_turn: 0,
         ),
     )
     token
@@ -369,45 +607,30 @@ fn ready_park(
     let Some(ai) = find_arm_by_token(reg, token) else {
         return Complete(Invalid)
     }
-    let arm = reg.arms[ai]
-    if arm.run != run || arm.task != task || arm.state == Parked {
-        return Complete(Invalid)
-    }
-    if cancel_pending {
-        clear_watch_token(mut reg, arm.tag, arm.direction, token)
-        remove_arm_at(mut reg, ai)
-        return Complete(Cancelled)
-    }
-    match arm.state {
-        LatchedClosed => {
-            clear_watch_token(mut reg, arm.tag, arm.direction, token)
+    let tag = reg.arms[ai].tag
+    let dir = reg.arms[ai].direction
+    match arm_try_park(mut reg.arms[ai], run, task, deadline_ns, cancel_pending, now_ns) {
+        ParkReject => Complete(Invalid),
+        ParkRetire(reason) => {
+            clear_watch_token(mut reg, tag, dir, token)
             remove_arm_at(mut reg, ai)
-            return Complete(ClosedOrError)
+            Complete(reason)
         }
-        LatchedReady => {
-            clear_watch_token(mut reg, arm.tag, arm.direction, token)
-            remove_arm_at(mut reg, ai)
-            return Complete(Ready)
+        ParkFinalPoll => {
+            final_poll(mut reg)
+            let Some(after_idx) = find_arm_by_token(reg, token) else {
+                return Complete(ClosedOrError)
+            }
+            let after = reg.arms[after_idx]
+            let Some(reason) = arm_after_final(after, run, task) else {
+                return Complete(Invalid)
+            }
+            clear_watch_token(mut reg, after.tag, after.direction, token)
+            remove_arm_at(mut reg, after_idx)
+            Complete(reason)
         }
-        _ => (),
+        ParkSuspended => Suspend(token),
     }
-    if deadline_ns != 0 && now_ns >= deadline_ns {
-        final_poll(mut reg)
-        let Some(after_idx) = find_arm_by_token(reg, token) else {
-            return Complete(ClosedOrError)
-        }
-        let after = reg.arms[after_idx]
-        clear_watch_token(mut reg, after.tag, after.direction, token)
-        remove_arm_at(mut reg, after_idx)
-        return match after.state {
-            LatchedClosed => Complete(ClosedOrError),
-            LatchedReady => Complete(Ready),
-            _ => Complete(Deadline),
-        }
-    }
-    reg.arms[ai].deadline_ns = deadline_ns
-    reg.arms[ai].state = Parked
-    Suspend(token)
 }
 
 // Exact disarm for (run, task, token). A late or mismatched disarm is a no-op
@@ -431,41 +654,6 @@ fn begin_poll_turn(mut reg: Registry) {
     }
 }
 
-fn deliver_direction_edge(mut reg: Registry, token: u64, closed: bool, mut out: List[ReadyArm]) {
-    let Some(ai) = find_arm_by_token(reg, token) else {
-        return
-    }
-    match reg.arms[ai].state {
-        Armed => {
-            reg.arms[ai].state = if closed {
-                LatchedClosed
-            } else {
-                LatchedReady
-            }
-        }
-        LatchedReady => {
-            if closed {
-                reg.arms[ai].state = LatchedClosed
-            }
-        }
-        Parked => {
-            if reg.arms[ai].last_turn != reg.turn {
-                reg.arms[ai].last_turn = reg.turn
-                let reason = if closed {
-                    ClosedOrError
-                } else {
-                    Ready
-                }
-                list.push(
-                    mut out,
-                    ReadyArm(token: token, identity: reg.arms[ai].identity, reason: reason),
-                )
-            }
-        }
-        LatchedClosed => (),
-    }
-}
-
 // Dispatches one epoll event into the readiness registry. Reserved unit 0xffffff
 // tags and stale watch tags are ignored; timestamp-only EPOLLERR never wakes.
 fn dispatch_epoll_event(
@@ -481,27 +669,18 @@ fn dispatch_epoll_event(
     let Some(wi) = find_watch_by_tag(reg, tag) else {
         return out
     }
-    let failed = (events & EV_HUP) != 0 || ((events & EV_ERR) != 0 && !stamps_only)
-    let terminal = failed || (events & EV_RDHUP) != 0
-    if failed {
-        reg.watches[wi].failed = true
-    }
-    if terminal {
-        reg.watches[wi].terminal = true
-    }
-    if terminal || (events & EV_IN) != 0 {
-        match reg.watches[wi].reader {
-            Some(rtok) => deliver_direction_edge(mut reg, rtok, terminal, mut out),
-            None => {
-                reg.watches[wi].latched_read = true
+    let delivery = watch_deliver_edge(mut reg.watches[wi], events, stamps_only)
+    if let Some(edge) = delivery.reader {
+        if let Some(ai) = find_arm_by_token(reg, edge.token) {
+            if let Some(ra) = arm_deliver_edge(mut reg.arms[ai], edge.closed, reg.turn) {
+                list.push(mut out, ra)
             }
         }
     }
-    if failed || (events & EV_OUT) != 0 {
-        match reg.watches[wi].writer {
-            Some(wtok) => deliver_direction_edge(mut reg, wtok, failed, mut out),
-            None => {
-                reg.watches[wi].latched_write = true
+    if let Some(edge) = delivery.writer {
+        if let Some(ai) = find_arm_by_token(reg, edge.token) {
+            if let Some(wa) = arm_deliver_edge(mut reg.arms[ai], edge.closed, reg.turn) {
+                list.push(mut out, wa)
             }
         }
     }
@@ -514,12 +693,12 @@ fn take_captured(mut reg: Registry, ready: ReadyArm) -> Option[WakeTarget] {
         return None
     }
     let arm = reg.arms[ai]
-    if arm.identity != ready.identity || arm.state != Parked {
+    let Some(target) = arm_wake_if_captured(arm, ready) else {
         return None
     }
     clear_watch_token(mut reg, arm.tag, arm.direction, arm.token)
     remove_arm_at(mut reg, ai)
-    Some(WakeTarget(run: arm.run, task: arm.task, token: arm.token, reason: ready.reason))
+    Some(target)
 }
 
 // Retires every parked arm for a cancelled (run, task) and wakes it once.
@@ -528,12 +707,9 @@ fn wake_cancel(mut reg: Registry, run: u64, task: u64) -> List[WakeTarget] {
     let mut i = 0u64
     while i < list.len(reg.arms) {
         let arm = reg.arms[i]
-        if arm.run == run && arm.task == task && arm.state == Parked {
+        if let Some(target) = arm_wake_if_cancelled(arm, run, task) {
             clear_watch_token(mut reg, arm.tag, arm.direction, arm.token)
-            list.push(
-                mut woken,
-                WakeTarget(run: arm.run, task: arm.task, token: arm.token, reason: Cancelled),
-            )
+            list.push(mut woken, target)
             remove_arm_at(mut reg, i)
         } else {
             i += 1
@@ -545,19 +721,7 @@ fn wake_cancel(mut reg: Registry, run: u64, task: u64) -> List[WakeTarget] {
 fn nearest_deadline(reg: Registry) -> Option[u64] noalloc {
     let mut best: Option[u64] = None
     for i in 0u64 .. list.len(reg.arms) {
-        let arm = reg.arms[i]
-        if arm.state == Parked && arm.deadline_ns != 0 {
-            best = match best {
-                None => Some(arm.deadline_ns),
-                Some(cur) => Some(
-                    if arm.deadline_ns < cur {
-                        arm.deadline_ns
-                    } else {
-                        cur
-                    },
-                ),
-            }
-        }
+        best = min_deadline(best, arm_deadline_if_parked(reg.arms[i]))
     }
     best
 }
@@ -567,12 +731,9 @@ fn wake_due_timers(mut reg: Registry, now_ns: u64) -> List[WakeTarget] {
     let mut i = 0u64
     while i < list.len(reg.arms) {
         let arm = reg.arms[i]
-        if arm.state == Parked && arm.deadline_ns != 0 && arm.deadline_ns <= now_ns {
+        if let Some(target) = arm_wake_if_due(arm, now_ns) {
             clear_watch_token(mut reg, arm.tag, arm.direction, arm.token)
-            list.push(
-                mut woken,
-                WakeTarget(run: arm.run, task: arm.task, token: arm.token, reason: Deadline),
-            )
+            list.push(mut woken, target)
             remove_arm_at(mut reg, i)
         } else {
             i += 1

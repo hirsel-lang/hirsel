@@ -1077,3 +1077,232 @@ fn outside_capacity_reserves_slot_and_invalid_identity_refused() -> Result[(), (
     assert(outside_pop(mut q) == Some(777u64))
     Ok(())
 }
+
+@test
+fn wait_reg_size_and_watch_health_monotonicity() -> Result[(), ()] {
+    assert(bytes[WaitReg] == 72)
+
+    let mut reg = bounded_new()
+    let Some(tag_a) = make_watch_tag(8, 1, 1) else {
+        return Error(())
+    }
+    let Some(tag_b) = make_watch_tag(8, 2, 1) else {
+        return Error(())
+    }
+    assert(bounded_watch_commit(mut reg, 31, tag_a) == 0)
+    assert(bounded_watch_commit(mut reg, 32, tag_b) == 0)
+
+    // Timestamp-only EPOLLERR keeps WatchHealth Open and latches nothing.
+    bounded_begin_turn(mut reg)
+    assert(bounded_dispatch(mut reg, tag_a, EV_ERR, true).count == 0)
+    assert(reg.watches[0].health == Open)
+    assert(reg.watches[0].reader == Idle && reg.watches[0].writer == Idle)
+
+    // EV_RDHUP moves Open -> Closed: Reading sees ClosedOrError, Writing still wakes Ready.
+    bounded_begin_turn(mut reg)
+    assert(bounded_dispatch(mut reg, tag_a, EV_RDHUP, false).count == 0)
+    let rtok = bounded_arm(mut reg, 1, 1201, tag_a, DIR_READING)
+    assert(rtok != 0)
+    assert(bounded_park(mut reg, 1, 1201, rtok, 0, false, 100) == BoundedComplete(ClosedOrError))
+
+    let wtok = bounded_arm(mut reg, 1, 1202, tag_a, DIR_WRITING)
+    assert(wtok != 0)
+    assert(bounded_park(mut reg, 1, 1202, wtok, 0, false, 100) == BoundedSuspend(wtok))
+    bounded_begin_turn(mut reg)
+    let wb = bounded_dispatch(mut reg, tag_a, EV_OUT, false)
+    assert(wb.count == 1)
+    let Some(woke_w) = bounded_take_captured(mut reg, wb.items[0]) else {
+        return Error(())
+    }
+    assert(woke_w == WakeTarget(run: 1, task: 1202, token: wtok, reason: Ready))
+
+    // EV_HUP moves to Failed; a later EV_RDHUP must not downgrade Failed -> Closed.
+    bounded_begin_turn(mut reg)
+    assert(bounded_dispatch(mut reg, tag_b, EV_HUP, false).count == 0)
+    bounded_begin_turn(mut reg)
+    assert(bounded_dispatch(mut reg, tag_b, EV_RDHUP, false).count == 0)
+    let wfail = bounded_arm(mut reg, 1, 1203, tag_b, DIR_WRITING)
+    assert(wfail != 0)
+    assert(bounded_park(mut reg, 1, 1203, wfail, 0, false, 100) == BoundedComplete(ClosedOrError))
+    Ok(())
+}
+
+@test
+fn bounded_park_after_final_rejects_non_final_arms_without_deleting() -> Result[(), ()] {
+    let mut reg = bounded_new()
+    let Some(tag_a) = make_watch_tag(6, 1, 1) else {
+        return Error(())
+    }
+    let Some(tag_b) = make_watch_tag(6, 2, 1) else {
+        return Error(())
+    }
+    assert(bounded_watch_commit(mut reg, 40, tag_a) == 0)
+    assert(bounded_watch_commit(mut reg, 41, tag_b) == 0)
+
+    // 1. ArmArmed: rejected without deleting arm or clearing watch slot.
+    let tok_armed = bounded_arm(mut reg, 1, 1001, tag_a, DIR_READING)
+    assert(tok_armed != 0 && reg.arm_count == 1)
+    assert(bounded_park_after_final(mut reg, 1, 1001, tok_armed) == Invalid)
+    assert(reg.arm_count == 1)
+    assert(bounded_arm(mut reg, 1, 1099, tag_a, DIR_READING) == 0)
+
+    // 2. ArmLatchedReady (post-arm edge): rejected without deleting; bounded_park still sees Ready.
+    bounded_begin_turn(mut reg)
+    assert(bounded_dispatch(mut reg, tag_a, EV_IN, false).count == 0)
+    assert(bounded_park_after_final(mut reg, 1, 1001, tok_armed) == Invalid)
+    assert(reg.arm_count == 1)
+    assert(bounded_park(mut reg, 1, 1001, tok_armed, 0, false, 100) == BoundedComplete(Ready))
+    assert(reg.arm_count == 0)
+
+    // 3. ArmLatchedReady (pre-arm latch): rejected without deleting; bounded_park still sees Ready.
+    bounded_begin_turn(mut reg)
+    assert(bounded_dispatch(mut reg, tag_a, EV_IN, false).count == 0)
+    let tok_pre = bounded_arm(mut reg, 1, 1002, tag_a, DIR_READING)
+    assert(tok_pre != 0 && reg.arm_count == 1)
+    assert(bounded_park_after_final(mut reg, 1, 1002, tok_pre) == Invalid)
+    assert(reg.arm_count == 1)
+    assert(bounded_park(mut reg, 1, 1002, tok_pre, 0, false, 100) == BoundedComplete(Ready))
+    assert(reg.arm_count == 0)
+
+    // 4. ArmLatchedClosed: rejected without deleting; bounded_park still sees ClosedOrError.
+    bounded_begin_turn(mut reg)
+    assert(bounded_dispatch(mut reg, tag_b, EV_RDHUP, false).count == 0)
+    let tok_closed = bounded_arm(mut reg, 1, 1003, tag_b, DIR_READING)
+    assert(tok_closed != 0 && reg.arm_count == 1)
+    assert(bounded_park_after_final(mut reg, 1, 1003, tok_closed) == Invalid)
+    assert(reg.arm_count == 1)
+    assert(
+        bounded_park(mut reg, 1, 1003, tok_closed, 0, false, 100) == BoundedComplete(ClosedOrError),
+    )
+    assert(reg.arm_count == 0)
+
+    // 5. ArmParked (no deadline): rejected without deleting; EV_IN still wakes it.
+    let tok_parked = bounded_arm(mut reg, 1, 1004, tag_a, DIR_READING)
+    assert(bounded_park(mut reg, 1, 1004, tok_parked, 0, false, 100) == BoundedSuspend(tok_parked))
+    assert(bounded_park_after_final(mut reg, 1, 1004, tok_parked) == Invalid)
+    assert(reg.arm_count == 1)
+    bounded_begin_turn(mut reg)
+    let b = bounded_dispatch(mut reg, tag_a, EV_IN, false)
+    assert(b.count == 1)
+    let Some(w) = bounded_take_captured(mut reg, b.items[0]) else {
+        return Error(())
+    }
+    assert(w == WakeTarget(run: 1, task: 1004, token: tok_parked, reason: Ready))
+    assert(reg.arm_count == 0)
+
+    // 6. ArmParkedUntil (with deadline): rejected without deleting; timer still fires.
+    let tok_timed = bounded_arm(mut reg, 1, 1005, tag_a, DIR_WRITING)
+    assert(
+        bounded_park(mut reg, 1, 1005, tok_timed, 5000, false, 1000) == BoundedSuspend(tok_timed),
+    )
+    assert(bounded_park_after_final(mut reg, 1, 1005, tok_timed) == Invalid)
+    assert(reg.arm_count == 1 && bounded_nearest_deadline(reg) == Some(5000u64))
+    let Some(due) = bounded_take_due_timer(mut reg, 5000) else {
+        return Error(())
+    }
+    assert(due == WakeTarget(run: 1, task: 1005, token: tok_timed, reason: Deadline))
+    assert(reg.arm_count == 0)
+    Ok(())
+}
+
+@test
+fn final_poll_rejects_second_park_and_preserves_forget_closed_or_error() -> Result[(), ()] {
+    let mut reg = bounded_new()
+    let Some(tag_a) = make_watch_tag(6, 10, 1) else {
+        return Error(())
+    }
+    let Some(tag_b) = make_watch_tag(6, 11, 1) else {
+        return Error(())
+    }
+    assert(bounded_watch_commit(mut reg, 50, tag_a) == 0)
+    assert(bounded_watch_commit(mut reg, 51, tag_b) == 0)
+
+    // 1. FinalPollPending: second bounded_park (any args) is rejected; arm stays intact for Deadline.
+    let tok1 = bounded_arm(mut reg, 1, 1101, tag_a, DIR_READING)
+    assert(bounded_park(mut reg, 1, 1101, tok1, 500, false, 500) == BoundedNeedFinalPoll(tok1))
+    assert(bounded_park(mut reg, 1, 1101, tok1, 0, false, 500) == BoundedComplete(Invalid))
+    assert(bounded_park(mut reg, 1, 1101, tok1, 9000, false, 500) == BoundedComplete(Invalid))
+    assert(bounded_park(mut reg, 1, 1101, tok1, 500, false, 600) == BoundedComplete(Invalid))
+    assert(bounded_park(mut reg, 1, 1101, tok1, 0, true, 500) == BoundedComplete(Invalid))
+    assert(bounded_park_after_final(mut reg, 2, 1101, tok1) == Invalid)
+    assert(bounded_park_after_final(mut reg, 1, 9999, tok1) == Invalid)
+    assert(
+        reg.arm_count == 1
+            && bounded_nearest_deadline(reg) == None
+            && bounded_take_due_timer(mut reg, 9999) == None
+            && bounded_wake_cancel(mut reg, 1, 1101) == None,
+    )
+    assert(bounded_park_after_final(mut reg, 1, 1101, tok1) == Deadline)
+    assert(reg.arm_count == 0)
+
+    // 2. FinalPollReady: second bounded_park is rejected; after_final resolves Ready.
+    let tok2 = bounded_arm(mut reg, 1, 1102, tag_a, DIR_READING)
+    assert(bounded_park(mut reg, 1, 1102, tok2, 500, false, 500) == BoundedNeedFinalPoll(tok2))
+    bounded_begin_turn(mut reg)
+    assert(bounded_dispatch(mut reg, tag_a, EV_IN, false).count == 0)
+    assert(bounded_park(mut reg, 1, 1102, tok2, 0, false, 500) == BoundedComplete(Invalid))
+    assert(bounded_park(mut reg, 1, 1102, tok2, 0, true, 500) == BoundedComplete(Invalid))
+    assert(reg.arm_count == 1)
+    assert(bounded_park_after_final(mut reg, 1, 1102, tok2) == Ready)
+    assert(reg.arm_count == 0)
+
+    // 3. FinalPollClosed (upgraded from FinalPollReady): second bounded_park rejected; resolves ClosedOrError.
+    let tok3 = bounded_arm(mut reg, 1, 1103, tag_a, DIR_READING)
+    assert(bounded_park(mut reg, 1, 1103, tok3, 500, false, 500) == BoundedNeedFinalPoll(tok3))
+    bounded_begin_turn(mut reg)
+    assert(bounded_dispatch(mut reg, tag_a, EV_IN, false).count == 0)
+    assert(bounded_dispatch(mut reg, tag_a, EV_RDHUP, false).count == 0)
+    assert(bounded_park(mut reg, 1, 1103, tok3, 0, false, 500) == BoundedComplete(Invalid))
+    assert(bounded_park(mut reg, 1, 1103, tok3, 0, true, 500) == BoundedComplete(Invalid))
+    assert(reg.arm_count == 1)
+    assert(bounded_park_after_final(mut reg, 1, 1103, tok3) == ClosedOrError)
+    assert(reg.arm_count == 0)
+
+    // 4. Forgetting mid-final-poll removes arm without parked wake and preserves ClosedOrError.
+    let tok4 = bounded_arm(mut reg, 1, 1104, tag_b, DIR_READING)
+    assert(bounded_park(mut reg, 1, 1104, tok4, 500, false, 500) == BoundedNeedFinalPoll(tok4))
+    let fg = bounded_forget_commit(mut reg, 51, tag_b)
+    assert(fg.status == 0 && fg.count == 0 && reg.arm_count == 0)
+    assert(bounded_park_after_final(mut reg, 1, 1104, tok4) == ClosedOrError)
+
+    // 5. Re-entrant ready_park inside final_poll callback is also rejected on Registry.
+    let mut ureg = registry_new()
+    let Some(utag) = make_watch_tag(6, 12, 1) else {
+        return Error(())
+    }
+    let Ok(()) = ready_watch(mut ureg, 52, utag, ok_watch) else {
+        return Error(())
+    }
+    let utok = ready_arm(mut ureg, 1, 1105, utag, DIR_READING)
+    let nested_rejected = cell.new(false)
+    let Complete(Ready) = ready_park(
+        mut ureg,
+        1,
+        1105,
+        utok,
+        500,
+        false,
+        500,
+        fn(mut r: Registry) {
+            let nested = ready_park(
+                mut r,
+                1,
+                1105,
+                utok,
+                0,
+                false,
+                500,
+                fn(mut inner: Registry) {
+                    noop_poll(inner)
+                },
+            )
+            cell.set(nested_rejected, nested == Complete(Invalid))
+            begin_poll_turn(mut r)
+            let _ = dispatch_epoll_event(mut r, utag, EV_IN, false)
+        },
+    ) else {
+        return Error(())
+    }
+    assert(cell.get(nested_rejected) && active_arm_count(ureg) == 0)
+    Ok(())
+}
