@@ -18,9 +18,12 @@ pub type ProofRow: codec + key {
     digest: Digest,
     // What stands for the proof of a body that does nothing a later pass looks for except call:
     // its function, its number of locals, the bytes and the number of its literals, whether it
-    // uses a type that no revision can hold (bit 0) or has only local columns (bit 1), then its calls.
+    // uses a type that no revision can hold (bit 0), has only local columns (bit 1),
+    // or needs its type prefix in body order (bit 2), then its calls.
     quiet: List[u32]
 }
+
+const LOCAL_TYPES: u32 = 4
 
 type Recording {
     enabled: bool,
@@ -1110,18 +1113,20 @@ fn inspect_recorded(
         put_digest(mut out, key)
         let flags = if !list.is_empty(body.visits) {
             1u8
-        } else if list.is_empty(body.type_pool)
-            && list.is_empty(body.lifted)
+        } else if list.is_empty(body.lifted)
             && list.is_empty(body.called)
             && list.is_empty(body.statics)
-            && list.is_empty(body.generic_reqs)
             && body.prelude_resource_off == None
             && !body.program_box {
-            2u8
+            if list.is_empty(body.type_pool) {
+                ir.narrow::[u32, u8](LOCAL_COLUMNS)
+            } else {
+                ir.narrow::[u32, u8](LOCAL_COLUMNS | LOCAL_TYPES)
+            }
         } else {
             0u8
         }
-        put_u8(mut out, flags | (proof_tier(m, c, idx, r.tiers, i, body) << 2))
+        put_u8(mut out, flags | (proof_tier(m, c, idx, r.tiers, i, body) << 3))
         put_u64(mut out, list.len(packed))
         put_u32(mut out, ir.narrow(list.len(body.local_ty)))
         put_u64(mut out, list.len(body.statics))
@@ -1482,7 +1487,7 @@ fn finish_proofs(
                     int.widen::[u32, u64](row.quiet[2]),
                     int.widen::[u32, u64](row.quiet[3]),
                 )
-                let columns = row.quiet[4] & LOCAL_COLUMNS
+                let columns = row.quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES)
                 row.quiet = note_calls(m, c, i, nodes, local_base, mut h, numbers)
                 if !list.is_empty(row.quiet) {
                     row.quiet[4] |= columns
@@ -1658,15 +1663,16 @@ fn fresh_row(
     let mut quiet: List[u32] = []
     if !asks {
         quiet = note_calls(m, c, i, nodes, local_base, mut h, (locals, encoded, count))
-        if flags & 2 != 0 && !list.is_empty(quiet) {
-            quiet[4] |= LOCAL_COLUMNS
+        let columns = int.widen::[u8, u32](flags) & (LOCAL_COLUMNS | LOCAL_TYPES)
+        if columns & LOCAL_COLUMNS != 0 && !list.is_empty(quiet) {
+            quiet[4] |= columns
         }
     }
     ProofRow(
         name: ir.dup(idx.fn_names[i]),
         key: key,
         asks: asks,
-        min_durability: flags >> 2,
+        min_durability: flags >> 3,
         constants: take constants,
         views: take views,
         lent: take lent,
@@ -1819,7 +1825,7 @@ pub fn separate_proofs(mut cp: Checkpoint, deferred: List[bool]) -> List[Bytes] 
         let n = cp.proofs[i].len
         let quiet = view cp.proofs[i].quiet
         let cold = list.len(quiet) >= UNREAD_CALLS
-            && quiet[4] & LOCAL_COLUMNS != 0
+            && quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES) == LOCAL_COLUMNS
             && int.widen(quiet[0]) < list.len(deferred)
             && deferred[int.widen(quiet[0])]
         if cold {
@@ -1859,7 +1865,8 @@ pub fn proof_pages(cp: Checkpoint, lengths: List[u64], wanted: List[bool]) -> Op
         if page == 0 {
             continue
         }
-        if list.len(row.quiet) < UNREAD_CALLS || row.quiet[4] & LOCAL_COLUMNS == 0 {
+        if list.len(row.quiet) < UNREAD_CALLS
+            || row.quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES) != LOCAL_COLUMNS {
             return None
         }
         let i: u64 = int.widen(row.quiet[0])
@@ -1882,24 +1889,32 @@ pub fn restore_proofs(
     let Some(take need) = proof_pages(cp, lengths, wanted) else {
         return false
     }
-    let mut offsets: List[u64] = []
-    let mut end = list.len(cp.blob)
     for i in 0u64 .. list.len(pages) {
-        ir.push(mut offsets, end)
         let n = list.len(pages[i])
         if !need[i] && n == 0 {
             continue
         }
-        if n == 0 || n != lengths[i] || n > PROOF_STRIDE - end {
+        if n == 0 || n != lengths[i] || n > PROOF_STRIDE {
             return false
         }
-        end += n
     }
-    for row in view cp.proofs {
+    let mut selected: List[u64] = []
+    let mut size = 0u64
+    for k in 0u64 .. list.len(cp.proofs) {
+        let row = view cp.proofs[k]
         let page = row.start / PROOF_STRIDE
-        if page == 0 || list.is_empty(pages[page - 1]) {
+        if page == 0 || !need[page - 1] {
             continue
         }
+        let i: u64 = int.widen(row.quiet[0])
+        if !list.is_empty(wanted) && (i >= list.len(wanted) || !wanted[i]) {
+            continue
+        }
+        if row.len > PROOF_STRIDE - list.len(cp.blob) - size {
+            return false
+        }
+        size += row.len
+        ir.push(mut selected, k)
         let start = row.start % PROOF_STRIDE
         let data = ir.slice_list(pages[page - 1], start, start + row.len)
         let mut ok = true
@@ -1925,14 +1940,12 @@ pub fn restore_proofs(
             return false
         }
     }
-    for i in 0u64 .. list.len(cp.proofs) {
+    list.reserve(mut cp.blob, size)
+    for i in selected {
         let start = cp.proofs[i].start
-        let page = start / PROOF_STRIDE
-        if page != 0 && !list.is_empty(pages[page - 1]) {
-            cp.proofs[i].start = offsets[page - 1] + start % PROOF_STRIDE
-        }
-    }
-    for data in pages {
+        let from = start % PROOF_STRIDE
+        let data = ir.slice_list(pages[start / PROOF_STRIDE - 1], from, from + cp.proofs[i].len)
+        cp.proofs[i].start = list.len(cp.blob)
         ir.extend(mut cp.blob, data)
     }
     true
@@ -1947,7 +1960,7 @@ pub fn local_page(rows: List[ProofRow]) -> Option[Bytes] {
             || !list.is_empty(row.views)
             || !list.is_empty(row.lent)
             || list.len(row.quiet) < UNREAD_CALLS
-            || row.quiet[4] & LOCAL_COLUMNS == 0
+            || row.quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES) != LOCAL_COLUMNS
             || row.name == "" {
             return None
         }
@@ -2001,7 +2014,7 @@ pub fn read_local_page(data: Bytes, limit: u64, mut rows: List[ProofRow]) -> boo
             ir.push(mut quiet, ir.word_le(data, pos))
             pos += 4
         }
-        if quiet[4] & LOCAL_COLUMNS == 0 {
+        if quiet[4] & (LOCAL_COLUMNS | LOCAL_TYPES) != LOCAL_COLUMNS {
             return false
         }
         ir.push(
@@ -2056,6 +2069,35 @@ fn exchange_columns(mut c: Ctx, mut checked: Checked) {
     checked.spans = replace(mut c.spans, take spans)
 }
 
+// Unread records point into the previous proof table. A build normally patches
+// that table in place. If it compacted the slots, use the new table's own ids.
+fn column_slots(
+    m: source.syntax.Module,
+    checked: Checked,
+    cp: Checkpoint,
+    wanted: List[bool],
+) -> Option[List[u64]] {
+    let saved = view checked.unread.saved
+    let mut at = 0u64
+    let mut slots: List[u64] = []
+    while at < list.len(saved) {
+        let i: u64 = int.widen(saved[at])
+        let slot: u64 = int.widen(saved[at + 1])
+        at += UNREAD_CALLS + int.widen(saved[at + 3])
+        if !list.is_empty(wanted) && (i >= list.len(wanted) || !wanted[i])
+            || !left_unread(m, checked, i) {
+            continue
+        }
+        if slot >= list.len(cp.proofs)
+            || list.len(cp.proofs[slot].quiet) < UNREAD_CALLS
+            || int.widen(cp.proofs[slot].quiet[0]) != i {
+            return None
+        }
+        ir.push(mut slots, slot)
+    }
+    Some(take slots)
+}
+
 pub fn load_columns(
     m: source.syntax.Module,
     mut checked: Checked,
@@ -2064,6 +2106,14 @@ pub fn load_columns(
 ) -> bool {
     if !any_unread(checked) {
         return true
+    }
+    let slots = column_slots(m, checked, cp, wanted)
+    let count = match view slots {
+        Some(found) => list.len(found),
+        None => list.len(cp.proofs),
+    }
+    if count == 0 {
+        return !list.is_empty(wanted)
     }
     let g = view checked.instances
     let records = if g.rec_base == NONE {
@@ -2088,7 +2138,12 @@ pub fn load_columns(
     extend_rev_index(m, c, mut idx)
     exchange_columns(mut c, mut checked)
     let mut ok = true
-    for row in view cp.proofs {
+    for k in 0u64 .. count {
+        let slot = match view slots {
+            Some(found) => found[k],
+            None => k,
+        }
+        let row = view cp.proofs[slot]
         if list.len(row.quiet) < UNREAD_CALLS || row.quiet[4] & LOCAL_COLUMNS == 0 {
             continue
         }
@@ -2170,6 +2225,37 @@ fn read_body(
         int.widen(local_base[i]),
         mut stats,
     )
+}
+
+// A deferred body can still introduce types. Intern its prefix at the original
+// point in body order so a later lookup, including a late read, sees the same ids.
+fn number_unread_types(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    idx: RevIndex,
+    r: Recording,
+    i: u64,
+) -> bool {
+    let cp = view r.previous
+    let row = view cp.proofs[int.widen(r.rows[i])]
+    if row.quiet[4] & LOCAL_TYPES == 0 {
+        return true
+    }
+    if row.start > list.len(cp.blob) || row.len > list.len(cp.blob) - row.start {
+        return false
+    }
+    let mut pos = row.start
+    let mut ok = true
+    let front = read_front(cp.strings, cp.blob, mut pos, mut ok, true, false)
+    if !ok || pos >= row.start + row.len {
+        return false
+    }
+    let pool = unpack_pool(cp.strings, front.names, cp.blob, mut pos, mut ok)
+    if !ok || pos >= row.start + row.len {
+        return false
+    }
+    let (_, missing) = intern_pool(m, mut c, idx, i, pool)
+    !missing
 }
 
 fn read_columns(
