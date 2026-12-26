@@ -1,0 +1,383 @@
+type Inputs: plain {
+    index: u64,
+    x: u64,
+    y: u64,
+    z: u64,
+    addr: u32,
+    pad: u32,
+}
+
+fn show_inputs(c: Inputs, mut out: String) {
+    string.push(
+        mut out, "probe \(c.index), x=\(c.x:x) y=\(c.y:x) z=\(c.z:x) addr=\(c.addr:x) pad=\(c.pad)",
+    )
+}
+
+fn edge_words() -> List[u64] {
+    [
+        0,
+        1,
+        0xffffffffffffffff,
+        0x8000000000000000,
+        0x7fffffffffffffff,
+        0x80000000,
+        0x7fffffff,
+        0xffffffff,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        0x7fa12345,
+        0xffc54321,
+        0x7f800000,
+        0xff800000,
+        0x80000001,
+        0x007fffff,
+        0x4f000000,
+        0x4f800000,
+        0xcf000001,
+        0x5f800000,
+        0xbf000000,
+        0x3f800000,
+        0x7ff0000000000000,
+        0xfff0000000000000,
+        0x7ff00123456789ab,
+        0xfff8deadbeef0001,
+        0x8000000000000001,
+        0x000fffffffffffff,
+        0x41e0000000000000,
+        0xc1e0000000100000,
+        0x43f0000000000000,
+        0x43e0000000000000,
+        0xbfe0000000000000,
+        0x3ff0000000000000,
+        2,
+        3,
+        65536,
+        7,
+        8,
+        9,
+        15,
+        16,
+        17,
+    ]
+}
+
+fn draw_word(mut s: std.prop.Source) -> u64 {
+    if std.prop.weighted(mut s, 1, 2) {
+        let edges = edge_words()
+        return edges[std.prop.below(mut s, list.len(edges))]
+    }
+    std.prop.word(mut s)
+}
+
+fn draw_inputs(n: u64) -> std.prop.Gen[Inputs] {
+    std.prop.make(
+        fn(mut s: std.prop.Source) -> Inputs {
+            Inputs(
+                index: std.prop.below(mut s, n),
+                x: draw_word(mut s),
+                y: draw_word(mut s),
+                z: draw_word(mut s),
+                addr: int.narrow(std.prop.below(mut s, 131080)),
+                pad: int.narrow(std.prop.below(mut s, 16)),
+            )
+        },
+        show_inputs,
+    )
+}
+
+fn differential_debit() -> admission.publication.Debit {
+    admission.publication.debit(
+        admission.publication.Limits(
+            recipe_bytes: 1048576,
+            closure_objects: 64,
+            object_bytes: 1048576,
+            decoded_bytes: 16777216,
+            members: 64,
+            edges: 65536,
+            nesting: 1024,
+        ),
+        [0; 32],
+    )
+}
+
+fn engine_stop(t: admission.publication.WasmTrap) -> String {
+    match t {
+        TrapUnreachable => "unreachable",
+        TrapMemory => "memory",
+        TrapTable => "table",
+        TrapNull => "null",
+        TrapSignature => "signature",
+        TrapOverflow => "overflow",
+        TrapDivision => "division",
+        TrapConversion => "conversion",
+        TrapStack => "stack",
+        TrapFuel => "fuel",
+    }
+}
+
+fn native_stop(t: foreign.GuestStop) -> String {
+    match t {
+        Unreachable => "unreachable",
+        MemoryOutOfBounds => "memory",
+        TableOutOfBounds => "table",
+        IndirectCallToNull => "null",
+        BadSignature => "signature",
+        IntegerOverflow => "overflow",
+        IntegerDivisionByZero => "division",
+        BadConversionToInteger => "conversion",
+        StackOverflow => "stack",
+        RequestedExit(_) => "exit",
+        RequestedTrap => "host trap",
+    }
+}
+
+const STEP_LIMIT: u64 = 1000000
+
+// FFI-13 gives the guest 16 fuel per step after entering the measured body.
+// A stop discards the instance and adds one granule to the last saved fuel.
+fn grant_fuel(steps: u64) -> u64 {
+    1 + (steps - 1) * 16
+}
+
+fn compare_probe(
+    f: Foreign[laws.Differential],
+    mut w: admission.publication.WasmMachine,
+    c: Inputs,
+    steps_available: u64,
+) -> Result[u64, String] {
+    let fuel = grant_fuel(steps_available)
+    admission.publication.wasm_set_fuel(mut w, fuel)
+    let mut ev = admission.publication.wasm_call(
+        mut w,
+        0,
+        [c.index, c.x, c.y, c.z, int.widen(c.addr), int.widen(c.pad)],
+    )
+    loop {
+        if let WasmCheckpoint(left) = ev {
+            ev = admission.publication.wasm_grant(mut w, left)
+        } else if let WasmAdmit(_) = ev {
+            ev = admission.publication.wasm_admit(mut w, true)
+        } else {
+            break
+        }
+    }
+    let used = fuel - admission.publication.wasm_fuel(w)
+    let expected = match ev {
+        WasmReturned(values) => "0x\(values[0]:x)",
+        WasmTrapped(t) => engine_stop(t),
+        WasmCalled(..)
+            | WasmAdmit(..)
+            | WasmCheckpoint(..)
+            | WasmHostMemory => return Error("unexpected engine interruption"),
+    }
+    let (
+        observed,
+        left,
+    ) = runtime.measured_steps(
+        steps_available,
+        scoped fn() -> (foreign.Instance[laws.Differential], Result[u64, foreign.GuestStop]) {
+            let mut d = result.unwrap(guest.instantiate(f))
+            let r = guest.run(f, mut d, int.narrow(c.index), c.x, c.y, c.z, c.addr, c.pad)
+            (take d, take r)
+        },
+    )
+    if let Ok(Ok(Error(_))) = observed {
+        if expected == "fuel" && left == 0 {
+            return Ok(used)
+        }
+        return Error("native ran out of fuel, engine \(expected)")
+    }
+    let Ok(Ok(Ok((take instance, take value)))) = take observed else {
+        return Error("native isolation failed")
+    }
+    let mut d = take instance
+    let mut steps = 1 + (used + 15) / 16
+    let actual = match value {
+        Ok(v) => "0x\(v:x)",
+        Error(t) => {
+            steps = order.min(steps_available, steps + 1024)
+            native_stop(t)
+        }
+    }
+    if expected != actual {
+        return Error("native \(actual), engine \(expected)")
+    }
+    if steps_available - left != steps {
+        return Error(
+            "\(actual) native charged \(steps_available - left) steps, engine \(steps) (\(used) fuel)",
+        )
+    }
+    if let Ok(_) = value {
+        let g = result.unwrap(guest.global(f, mut d))
+        if g != w.globals[0] {
+            return Error("global native 0x\(g:x), engine 0x\(w.globals[0]:x)")
+        }
+        let ram = result.unwrap(guest.image(f, mut d))
+        if list.len(ram) != list.len(w.memory) {
+            return Error("memory size native \(list.len(ram)), engine \(list.len(w.memory))")
+        }
+        if ram != w.memory {
+            for i in 0u64 .. list.len(ram) {
+                if ram[i] != w.memory[i] {
+                    return Error("byte \(i) native \(ram[i]), engine \(w.memory[i])")
+                }
+            }
+        }
+    }
+    Ok(used)
+}
+
+fn check_ops(p: admission.publication.WasmProgram) -> Result[(), String] {
+    let mut seen = list.filled(1024, false)
+    for body in p.bodies {
+        for o in body.code {
+            if o.ty != 0 {
+                seen[int.widen(o.op)] = true
+            }
+        }
+    }
+    for op in 0u16 .. 1024 {
+        if option.is_some(translation(op)) && !seen[int.widen(op)] {
+            return Error("missing probe for operator \(op)")
+        }
+    }
+    Ok(())
+}
+
+fn fresh_probe(
+    f: Foreign[laws.Differential],
+    raw: Bytes,
+    m: admission.publication.WasmModule,
+    mut w: admission.publication.WasmMachine,
+    c: Inputs,
+    steps: u64,
+) -> Result[u64, String] {
+    let mut debit = differential_debit()
+    admission.publication.wasm_reset(mut w, raw, m, mut debit)
+        ?=> |e| admission.publication.publication_error(e)
+    match compare_probe(f, mut w, c, steps) {
+        Ok(used) => Ok(used),
+        Error(why) => {
+            let mut text = ""
+            show_inputs(c, mut text)
+            Error("\(text) budget=\(steps): \(why)")
+        },
+    }
+}
+
+// Adjacent totals of 16k and 16k+1 expose even a one-unit error after rounding.
+fn boundaries(
+    f: Foreign[laws.Differential],
+    raw: Bytes,
+    m: admission.publication.WasmModule,
+    mut w: admission.publication.WasmMachine,
+    c: Inputs,
+) -> Result[(), String] {
+    let used = fresh_probe(f, raw, m, mut w, c, STEP_LIMIT)?
+    // Exhaustion consumes the entire grant regardless of padding.
+    if used == grant_fuel(STEP_LIMIT) {
+        return Ok(())
+    }
+    let base = used - int.widen(c.pad)
+    for extra in 0u64 .. 2 {
+        let mut aligned = c
+        aligned.pad = int.narrow((16 + extra - base % 16) % 16)
+        if aligned.pad != c.pad {
+            let total = fresh_probe(f, raw, m, mut w, aligned, STEP_LIMIT)?
+            if total != base + int.widen(aligned.pad) {
+                return Error(
+                    "expected \(base) fuel plus \(aligned.pad) units, got \(total) for x=\(c.x:x)",
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fixed_inputs(
+    f: Foreign[laws.Differential],
+    raw: Bytes,
+    m: admission.publication.WasmModule,
+    probes: List[Probe],
+    mut w: admission.publication.WasmMachine,
+) -> Result[(), String] {
+    let edges = edge_words()
+    for i in 0u64 .. list.len(probes) {
+        let width = order.max(1u64, probes[i].width)
+        let addresses: List[
+            u64,
+        ] = [0, 3, 65536 - width, 65535, 65536, 131072 - width, 131073 - width, 131072, 0xffffffff]
+        let n = list.len(edges)
+        for j in 0u64 .. n + 2 {
+            let (x, y) = if j < n {
+                (edges[j], edges[(j + 7) % n])
+            } else {
+                let min = if j == n {
+                    0x80000000u64
+                } else {
+                    0x8000000000000000u64
+                }
+                (min, 0xffffffffffffffffu64)
+            }
+            let c = Inputs(
+                index: i,
+                x,
+                y,
+                z: edges[(j + 13) % n],
+                addr: int.narrow(addresses[j % list.len(addresses)]),
+                pad: int.narrow(j % 16),
+            )
+            if j == 0 {
+                let _ = fresh_probe(f, raw, m, mut w, c, 2)?
+            }
+            boundaries(f, raw, m, mut w, c) ?=> |why| "\(probes[i].name), \(why)"
+        }
+    }
+    Ok(())
+}
+
+@test
+fn native_matches_wasm(f: Foreign[laws.Differential]) -> Result[(), String] {
+    let cases = probes()
+    let raw = fixture(cases)
+    let mut debit = differential_debit()
+    let p = admission.publication.wasm_program(raw, mut debit)
+        ?=> |e| admission.publication.publication_error(e)
+    check_ops(p)?
+    let entries: List[(String, u64)] = [("run", 0), ("image", 1), ("global", 2)]
+    for target in [X86_64, AArch64] {
+        let image = compile(target, raw, p, entries, None)?
+        assert(!list.is_empty(image.text))
+    }
+    let mut w = admission.publication.wasm_machine(raw, p.module, 1048576, mut debit)
+        ?=> |e| admission.publication.publication_error(e)
+    let mut instance = result.unwrap(guest.instantiate(f))
+    if result.unwrap(guest.image(f, mut instance)) != w.memory {
+        return Error(
+            "regenerate tests/differential.wasm with emit_wasm_probes and update the manifest pin",
+        )
+    }
+    fixed_inputs(f, raw, p.module, cases, mut w)?
+    admission.publication.wasm_reset(mut w, raw, p.module, mut debit)
+        ?=> |e| admission.publication.publication_error(e)
+    let mut cfg = std.prop.config()
+    cfg.seed = 0x65646765
+    cfg.cases = 256
+    cfg.case_bytes = 8388608
+    cfg.max_shrinks = 128
+    std.prop.check(
+        cfg,
+        draw_inputs(list.len(cases)),
+        fn(input: Inputs) -> Result[(), String] {
+            let mut fresh = clone(w)
+            let _ = compare_probe(f, mut fresh, input, STEP_LIMIT)?
+            Ok(())
+        },
+    )
+        ?=> |_| "differential search failed"
+    Ok(())
+}
