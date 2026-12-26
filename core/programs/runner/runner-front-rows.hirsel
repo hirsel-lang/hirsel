@@ -252,32 +252,46 @@ fn front_row_emit(
     mut row: Box[FrontRow],
     kind: u8,
     take payload: Bytes,
+    scanned: Option[StartSpan],
 ) -> Option[bool] {
     row.credit -= 1u64
-    let tag: u32 = if kind <= 2u8 {
-        list.word_le(payload, 0u64)
-    } else {
-        int.U32_MAX
+    if kind > 2u8 {
+        if !front_send(mut group, mut site, Control(session, kind, take payload)) {
+            return None
+        }
+        return Some(true)
     }
+    let tag: u32 = list.word_le(payload, 0u64)
     if tag == 12u32 {
         row.hashes.next_send = list.word_le(payload, 28u64)
     }
-    if prof.enabled() {
-        if kind == 1u8 {
-            front_admit_calls(row.profile_queues, session, row.hashes.next_send, payload)
-        }
+    if prof.enabled() && kind == 1u8 {
+        front_admit_calls(row.profile_queues, session, row.hashes.next_send, payload)
     }
-    let trailer: Bytes = if kind == 1u8 || tag == 24u32 {
-        let max_frame = row.maximum
-        let digest = replace(mut row.digest, AwaitSlots)
-        let hashed = if tag == 24u32 {
-            ingress_piece_trailer(payload, max_frame, digest, mut row.hashes)
-        } else {
-            call_digest_trailer(payload, digest, mut row.hashes)
+    let mut stamp: Option[store.RequestDigest] = None
+    let mut extra = 0u64
+    if kind == 1u8 || tag == 24u32 {
+        let checked: Result[Option[store.RequestDigest], u16] = match view row.digest {
+            AwaitSlots => Error(1008u16),
+            ForwardOnly => Ok(None),
+            BoundSlots(_) => if kind == 1u8 {
+                let count: u32 = list.word_le(payload, 4u64)
+                if count > CALLS_MAX || int.widen(count) > int.U64_MAX - row.hashes.next_send {
+                    Error(1008u16)
+                } else {
+                    extra = digest_trailer_bytes(int.widen(count))
+                    Ok(None)
+                }
+            } else {
+                piece_digest(payload, row.maximum, mut row.hashes)
+            },
         }
-        row.digest = take digest
-        match take hashed {
-            Ok(take digests) => take digests,
+        match take checked {
+            Ok(Some(digest)) => {
+                stamp = Some(digest)
+                extra = 32u64
+            },
+            Ok(None) => (),
             Error(
                 why,
             ) => return front_dismiss(
@@ -290,25 +304,47 @@ fn front_row_emit(
                 false,
             ),
         }
-    } else {
-        list.new()
     }
-    let size = list.len(payload) + list.len(trailer)
-    if kind > 2u8 {
-        if !front_send(mut group, mut site, Control(session, kind, take payload)) {
-            return None
-        }
-        return Some(true)
-    }
+    let size = list.len(payload) + extra
     let most = group.limits.frame - 64u64
     if list.len(site.batch) + size + 24u64 * (list.len(site.spans) + 1u64) > most {
         if !front_flush(mut group, mut site) {
             return None
         }
     }
+    let entry = list.len(site.batch)
+    if entry == 0u64 && extra == 0u64 {
+        site.batch = take payload
+    } else {
+        if size > list.capacity(site.batch) - entry {
+            list.reserve(mut site.batch, size)
+        }
+        list.append(mut site.batch, payload)
+        if let Some(digest) = stamp {
+            store.append_request_digest(mut site.batch, digest)
+        } else if kind == 1u8 {
+            let hashed = append_call_digests(
+                mut site.batch,
+                payload,
+                row.digest,
+                mut row.hashes,
+                scanned,
+            )
+            if let Error(why) = hashed {
+                list.truncate(mut site.batch, entry)
+                return front_dismiss(
+                    mut group,
+                    mut site,
+                    session,
+                    mut row,
+                    Violation(why),
+                    Some(why),
+                    false,
+                )
+            }
+        }
+    }
     list.push(mut site.spans, (session, size))
-    list.append(mut site.batch, payload)
-    list.append(mut site.batch, trailer)
     Some(true)
 }
 
@@ -341,7 +377,15 @@ fn front_row_flush(
         if kind != 1u8 {
             row.uncovered -= list.len(payload) + FRONT_ITEM_BYTES
         }
-        let emitted = front_row_emit(mut group, mut site, session, mut row, kind, take payload)
+        let emitted = front_row_emit(
+            mut group,
+            mut site,
+            session,
+            mut row,
+            kind,
+            take payload,
+            None,
+        )
         if emitted != Some(true) {
             return emitted
         }
@@ -489,6 +533,7 @@ fn front_row_decode(
             front_set_deadline(mut site, session, mut row, None)
         }
         let mut direct_item: Option[(u8, Bytes)] = None
+        let mut scanned: Option[StartSpan] = None
         let can_direct = deque.len(row.backlog) == 0u64 && row.credit > 0u64
         let refusal: u16 = match take decoded {
             Need => break,
@@ -559,14 +604,15 @@ fn front_row_decode(
                         deque.push_back(mut row.backlog, (0u8, take payload))
                         0u16
                     } else if tag == 1u32 {
-                        match wire_call_cost(payload, remaining, row.maximum) {
-                            Ok(cost) => {
+                        match wire_scan_call(payload, remaining, row.maximum) {
+                            Ok((cost, span)) => {
                                 row
                                     .spent = CreditAmount(
                                     calls: row.spent.calls + cost.calls,
                                     byte_count: row.spent.byte_count + cost.byte_count,
                                 )
                                 if can_direct {
+                                    scanned = Some(span)
                                     direct_item = Some((1u8, take payload))
                                 } else {
                                     deque.push_back(mut row.backlog, (1u8, take payload))
@@ -621,6 +667,7 @@ fn front_row_decode(
                     mut row,
                     kind,
                     take payload,
+                    scanned,
                 )
                 if emitted == Some(true) {
                     front_row_release_scratch(mut site, mut row)

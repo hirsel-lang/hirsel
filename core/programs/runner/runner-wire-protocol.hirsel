@@ -784,10 +784,188 @@ fn materialize_frame(take frame: Frame, tapes: List[OwedGroup]) -> Frame {
 
 fn put_batch_prefix(mut dst: Bytes, version: u64, by: Server, age_ms: u64) {
     std.codec.put_u32(mut dst, 6u32)
+    put_reply_header(mut dst, version, by, age_ms)
+}
+
+fn put_reply_header(mut dst: Bytes, version: u64, by: Server, age_ms: u64) {
     std.codec.put_u64(mut dst, version)
-    let codec: std.codec.Codec[Server] = std.codec.of()
-    result.unwrap(std.codec.encode(codec, mut dst, by))
+    std.codec.put_u32(
+        mut dst,
+        match by {
+            Holder => 0u32,
+            Reader => 1u32,
+        },
+    )
     std.codec.put_u64(mut dst, age_ms)
+}
+
+fn put_wire_count(mut dst: Bytes, n: u64) -> Result[(), u16] {
+    if n > int.widen(int.U32_MAX) {
+        return Error(1011u16)
+    }
+    std.codec.put_u32(mut dst, int.narrow(n))
+    Ok(())
+}
+
+fn put_call_body(
+    mut dst: Bytes,
+    position: u64,
+    slot: u32,
+    deadline_ms: u32,
+    arg: Bytes,
+    trace: Option[std.telemetry.Context],
+) -> Result[(), u16] {
+    std.codec.put_u64(mut dst, position)
+    std.codec.put_u32(mut dst, slot)
+    std.codec.put_u32(mut dst, deadline_ms)
+    std.codec.put_bytes(mut dst, arg) ?=> |_| 1011u16
+    if let Some(context) = trace {
+        std.codec.put_u32(mut dst, 1u32)
+        let raw = std.telemetry.w3c(context)
+        list.append(mut dst, bytebuf.view_inline(raw, 0u64, 25u64))
+    } else {
+        std.codec.put_u32(mut dst, 0u32)
+    }
+    Ok(())
+}
+
+fn put_wire_calls(
+    mut dst: Bytes,
+    items: List[CallStart],
+    cursors: List[SettledCursor],
+) -> Result[(), u16] {
+    std.codec.put_u32(mut dst, 1u32)
+    put_wire_count(mut dst, list.len(items))?
+    for item in items {
+        match view item {
+            StreamStart(length, v) => {
+                std.codec.put_u32(mut dst, 0u32)
+                std.codec.put_u32(mut dst, length)
+                std.codec.put_u64(mut dst, v.stream.t)
+                std.codec.put_u64(mut dst, v.stream.n)
+                put_call_body(mut dst, v.p, v.slot, v.deadline_ms, v.arg, v.trace)?
+            },
+            LocalStart(length, v) => {
+                std.codec.put_u32(mut dst, 1u32)
+                std.codec.put_u32(mut dst, length)
+                put_call_body(mut dst, v.id, v.slot, v.deadline_ms, v.arg, v.trace)?
+            },
+            NumberedStart(length, v) | OnceStart(length, v) => {
+                std.codec.put_u32(
+                    mut dst,
+                    if let NumberedStart(..) = item {
+                        2u32
+                    } else {
+                        3u32
+                    },
+                )
+                std.codec.put_u32(mut dst, length)
+                std.codec.put_u64(mut dst, v.handle)
+                std.codec.put_u64(mut dst, v.epoch)
+                std.codec.put_bytes(mut dst, v.key) ?=> |_| 1011u16
+                put_call_body(mut dst, v.position, v.slot, v.deadline_ms, v.arg, v.trace)?
+            },
+        }
+    }
+    put_wire_count(mut dst, list.len(cursors))?
+    for cursor in cursors {
+        std.codec.put_u64(mut dst, cursor.handle)
+        std.codec.put_u64(mut dst, cursor.epoch)
+        std.codec.put_u64(mut dst, cursor.through)
+    }
+    Ok(())
+}
+
+fn put_wire_replies(
+    mut dst: Bytes,
+    done: List[Done],
+    local: List[LocalDone],
+    queued: List[QueueReply],
+) -> Result[(), u16] {
+    let outcome: std.codec.Codec[Outcome] = std.codec.of()
+    put_wire_count(mut dst, list.len(done))?
+    for row in done {
+        std.codec.put_u64(mut dst, row.stream.t)
+        std.codec.put_u64(mut dst, row.stream.n)
+        std.codec.put_u64(mut dst, row.p)
+        std.codec.encode(outcome, mut dst, row.outcome) ?=> |_| 1011u16
+    }
+    put_wire_count(mut dst, list.len(local))?
+    for row in local {
+        std.codec.put_u64(mut dst, row.id)
+        std.codec.encode(outcome, mut dst, row.outcome) ?=> |_| 1011u16
+    }
+    put_wire_count(mut dst, list.len(queued))?
+    for row in queued {
+        std.codec.put_u64(mut dst, row.send_id)
+        std.codec.put_u64(mut dst, row.handle)
+        std.codec.put_u64(mut dst, row.epoch)
+        std.codec.put_u64(mut dst, row.position)
+        let (tag, result) = match view row.result {
+            Decided(value) => (0u32, view value),
+            OnceDecided(value) => (1u32, view value),
+            RetryNumbered(value) => (2u32, view value),
+            RetryOnce(value) => (3u32, view value),
+            Settled(through) => {
+                std.codec.put_u32(mut dst, 4u32)
+                std.codec.put_u64(mut dst, through)
+                continue
+            },
+        }
+        std.codec.put_u32(mut dst, tag)
+        if let Returned(raw) = result {
+            std.codec.put_u32(mut dst, 0u32)
+            std.codec.put_bytes(mut dst, raw) ?=> |_| 1011u16
+        } else {
+            std.codec.encode(outcome, mut dst, result) ?=> |_| 1011u16
+        }
+    }
+    Ok(())
+}
+
+fn put_wire_payload(mut dst: Bytes, frame: Frame, tapes: List[OwedGroup]) -> Result[(), u16] {
+    if list.len(tapes) != 0u64 {
+        if let Batch(..) = frame {} else {
+            fail("runner: group tapes outside Batch")
+        }
+    }
+    match view frame {
+        Call(items, cursors) => put_wire_calls(mut dst, items, cursors),
+        Reset(version, by, age_ms, done, local, queued) => {
+            std.codec.put_u32(mut dst, 8u32)
+            put_reply_header(mut dst, version, by, age_ms)
+            put_wire_replies(mut dst, done, local, queued)
+        },
+        Batch(version, by, age_ms, extra_groups, done, local, queued, credit, round) => {
+            put_batch_prefix(mut dst, version, by, age_ms)
+            put_wire_count(mut dst, list.len(tapes) + list.len(extra_groups))?
+            for group in tapes {
+                std.codec.put_u32(
+                    mut dst,
+                    if group.complete {
+                        0u32
+                    } else {
+                        1u32
+                    },
+                )
+                std.codec.put_u32(mut dst, group.sub)
+                list.append(mut dst, group.payload)
+            }
+            if list.len(extra_groups) != 0u64 {
+                let group_codec: std.codec.Codec[Group] = std.codec.of()
+                for group in extra_groups {
+                    std.codec.encode(group_codec, mut dst, group) ?=> |_| 1011u16
+                }
+            }
+            put_wire_replies(mut dst, done, local, queued)?
+            put_batch_tail(mut dst, credit, round)
+        },
+        _ => {
+            let codec: std.codec.Codec[Frame] = std.codec.of()
+            std.codec.encode(codec, mut dst, frame) ?=> |_| 1011u16
+            Ok(())
+        },
+    }
 }
 
 fn encode_published_frame(
@@ -795,22 +973,6 @@ fn encode_published_frame(
     frame: Frame,
     tapes: List[OwedGroup],
 ) -> Result[Bytes, std.wsock.Error] {
-    if list.len(tapes) == 0u64 {
-        return row_frame(framing, frame)
-    }
-    let Batch(
-        version,
-        by,
-        age_ms,
-        extra_groups,
-        done,
-        local,
-        queued,
-        credit,
-        round,
-    ) = view frame else {
-        fail("runner: group tapes outside Batch")
-    }
     let size = wire_output_size(frame) + cached_groups_size(tapes)
     let mut b: Bytes = list.new()
     row_frame_parts(
@@ -818,37 +980,7 @@ fn encode_published_frame(
         mut b,
         size,
         scoped fn(mut bytes_out: Bytes) -> Result[(), u16] {
-            put_batch_prefix(mut bytes_out, version, by, age_ms)
-            std.codec.put_u32(mut bytes_out, int.truncate(list.len(tapes) + list.len(extra_groups)))
-            for group in tapes {
-                std.codec.put_u32(
-                    mut bytes_out,
-                    if group.complete {
-                        0u32
-                    } else {
-                        1u32
-                    },
-                )
-                std.codec.put_u32(mut bytes_out, group.sub)
-                list.append(mut bytes_out, group.payload)
-            }
-            if list.len(extra_groups) != 0u64 {
-                let group_codec: std.codec.Codec[Group] = std.codec.of()
-                for group in extra_groups {
-                    std.codec.encode(group_codec, mut bytes_out, group) ?=> |_| 1011u16
-                }
-            }
-            let outcomes: std.codec.Codec[List[Done]] = std.codec.of_list()
-            std.codec.encode(outcomes, mut bytes_out, done) ?=> |_| 1011u16
-            let locals: std.codec.Codec[List[LocalDone]] = std.codec.of_list()
-            std.codec.encode(locals, mut bytes_out, local) ?=> |_| 1011u16
-            let replies: std.codec.Codec[List[QueueReply]] = std.codec.of_list()
-            std.codec.encode(replies, mut bytes_out, queued) ?=> |_| 1011u16
-            let grant: std.codec.Codec[Option[CallCredit]] = std.codec.of()
-            std.codec.encode(grant, mut bytes_out, credit) ?=> |_| 1011u16
-            let marks: std.codec.Codec[Option[Round]] = std.codec.of()
-            std.codec.encode(marks, mut bytes_out, round) ?=> |_| 1011u16
-            Ok(())
+            put_wire_payload(mut bytes_out, frame, tapes)
         },
     )?
     Ok(take b)
@@ -1082,7 +1214,7 @@ fn start_charge(
     } else {
         1u64 + (left - 1u64) / width
     }
-    let charge = metadata + length + pieces * CALL_PIECE_HEADER_BYTES
+    let charge = int.saturating_add(metadata, length + pieces * CALL_PIECE_HEADER_BYTES)
     if charge > int.widen(int.U32_MAX) {
         return Error(1008u16)
     }
@@ -1090,11 +1222,13 @@ fn start_charge(
 }
 
 pub fn inline_capacity(metadata: u64, frame_max: u64) -> u64 noalloc {
-    int.saturating_sub(frame_max, CALL_FRAME_HEADER_BYTES + metadata)
+    int.saturating_sub(int.saturating_sub(frame_max, CALL_FRAME_HEADER_BYTES), metadata)
 }
 
 pub fn client_start_cost(length: u64, metadata: u64, frame_max: u64) -> u64 noalloc {
-    if length > int.widen(int.U32_MAX) || frame_max < CALL_FRAME_HEADER_BYTES + metadata {
+    if length > int.widen(int.U32_MAX)
+        || frame_max < CALL_FRAME_HEADER_BYTES
+        || metadata > frame_max - CALL_FRAME_HEADER_BYTES {
         return int.U64_MAX
     }
     match start_charge(
@@ -1116,6 +1250,7 @@ type StartSpan {
     key_hi: u64,
     lo: u64,
     hi: u64,
+    end: u64,
 }
 
 fn wire_call_item(b: Bytes, mut next: u64) -> Result[StartSpan, u16] noalloc {
@@ -1170,7 +1305,7 @@ fn wire_call_item(b: Bytes, mut next: u64) -> Result[StartSpan, u16] noalloc {
     } else if present != 0u32 {
         return Error(1007u16)
     }
-    Ok(StartSpan(slot, tag, declared, key_lo, key_hi, lo, hi))
+    Ok(StartSpan(slot, tag, declared, key_lo, key_hi, lo, hi, end: next))
 }
 
 fn wire_call_cost(
@@ -1178,6 +1313,15 @@ fn wire_call_cost(
     remaining: CreditAmount,
     frame_max: u64,
 ) -> Result[CreditAmount, u16] noalloc {
+    let (cost, _) = wire_scan_call(b, remaining, frame_max)?
+    Ok(cost)
+}
+
+fn wire_scan_call(
+    b: Bytes,
+    remaining: CreditAmount,
+    frame_max: u64,
+) -> Result[(CreditAmount, StartSpan), u16] noalloc {
     if list.len(b) < CALL_FRAME_HEADER_BYTES {
         return Error(1007u16)
     }
@@ -1187,10 +1331,19 @@ fn wire_call_cost(
         return Error(1008u16)
     }
     let mut next = 8u64
+    let first = wire_call_item(b, mut next)?
     let mut bytes_spent = 0u64
-    for _ in 0 .. calls {
-        let start = next
-        let span = wire_call_item(b, mut next)?
+    for i in 0 .. calls {
+        let start = if i == 0u64 {
+            8u64
+        } else {
+            next
+        }
+        let span = if i == 0u64 {
+            first
+        } else {
+            wire_call_item(b, mut next)?
+        }
         let initial = span.hi - span.lo
         bytes_spent += start_charge(span.declared, initial, next - start - initial, frame_max)?
         if bytes_spent > remaining.byte_count {
@@ -1198,7 +1351,7 @@ fn wire_call_cost(
         }
     }
     wire_counted_tail(b, next, 24u64, WIRE_WANTS_MAX)?
-    Ok(CreditAmount(calls, byte_count: bytes_spent))
+    Ok((CreditAmount(calls, byte_count: bytes_spent), first))
 }
 
 const QUEUE_PENDING_MAX: u64 = 64u64
@@ -1251,11 +1404,82 @@ fn wire_queue_control(b: Bytes, tag: u32) -> Result[(), u16] noalloc {
     wire_counted_tail(b, at + 1u64, QUEUE_PENDING_BYTES, QUEUE_PENDING_MAX)
 }
 
-fn wire_input_cost(
+fn wire_read_call(b: Bytes, count: u64, first: StartSpan) -> Result[Frame, u16] {
+    let mut items: List[CallStart] = list.with_capacity(count)
+    let mut next = first.end
+    for i in 0u64 .. count {
+        let span = if i == 0u64 {
+            first
+        } else {
+            wire_call_item(b, mut next)?
+        }
+        let trace = if span.end == span.hi + 4u64 {
+            None
+        } else {
+            let codec: std.codec.Codec[std.telemetry.Context] = std.codec.of()
+            Some(std.codec.decode(codec, list.slice(b, span.hi + 4u64, span.end)) ?=> |_| 1007u16)
+        }
+        let position: u64 = list.word_le(b, span.lo - 20u64)
+        let deadline_ms: u32 = list.word_le(b, span.lo - 8u64)
+        let arg = clone(list.slice(b, span.lo, span.hi))
+        let slot = span.slot
+        let item = match span.tag {
+            0u32 => {
+                let stream = store.StreamId(
+                    t: list.word_le(b, span.key_lo),
+                    n: list.word_le(b, span.key_lo + 8u64),
+                )
+                StreamStart(
+                    span.declared,
+                    CallItem(stream, p: position, slot, deadline_ms, arg: take arg, trace),
+                )
+            },
+            1u32 => LocalStart(
+                span.declared,
+                LocalItem(id: position, slot, deadline_ms, arg: take arg, trace),
+            ),
+            _ => {
+                let queued = QueueCallItem(
+                    handle: list.word_le(b, span.key_lo - 20u64),
+                    epoch: list.word_le(b, span.key_lo - 12u64),
+                    key: clone(list.slice(b, span.key_lo, span.key_hi)),
+                    position,
+                    slot,
+                    deadline_ms,
+                    arg: take arg,
+                    trace,
+                )
+                if span.tag == 2u32 {
+                    NumberedStart(span.declared, take queued)
+                } else {
+                    OnceStart(span.declared, take queued)
+                }
+            },
+        }
+        list.push(mut items, take item)
+    }
+    let n: u32 = list.word_le(b, next)
+    next += 4u64
+    let mut cursors: List[SettledCursor] = list.with_capacity(int.widen(n))
+    for _ in 0u32 .. n {
+        list.push(
+            mut cursors,
+            SettledCursor(
+                handle: list.word_le(b, next),
+                epoch: list.word_le(b, next + 8u64),
+                through: list.word_le(b, next + 16u64),
+            ),
+        )
+        next += 24u64
+    }
+    Ok(Call(take items, take cursors))
+}
+
+fn wire_decode(
     b: Bytes,
     remaining: CreditAmount,
     frame_max: u64,
-) -> Result[Option[CreditAmount], u16] noalloc {
+) -> Result[(Frame, Option[CreditAmount]), u16] {
     if list.len(b) < 4u64 {
         return Error(1007u16)
     }
@@ -1273,18 +1497,9 @@ fn wire_input_cost(
         wire_queue_control(b, tag)?
     }
     if tag == 1u32 {
-        Ok(Some(wire_call_cost(b, remaining, frame_max)?))
-    } else {
-        Ok(None)
+        let (cost, first) = wire_scan_call(b, remaining, frame_max)?
+        return Ok((wire_read_call(b, cost.calls, first)?, Some(cost)))
     }
-}
-
-fn wire_decode(
-    b: Bytes,
-    remaining: CreditAmount,
-    frame_max: u64,
-) -> Result[(Frame, Option[CreditAmount]), u16] {
-    let cost = wire_input_cost(b, remaining, frame_max)?
     let codec: std.codec.Codec[Frame] = std.codec.of()
-    Ok((std.codec.decode(codec, b) ?=> |_| 1007u16, cost))
+    Ok((std.codec.decode(codec, b) ?=> |_| 1007u16, None))
 }

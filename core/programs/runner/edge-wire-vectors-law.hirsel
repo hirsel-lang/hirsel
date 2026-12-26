@@ -95,3 +95,221 @@ fn plans_edge_policy_vector_decodes_as_runner_types() -> Result[(), ()] {
     )
     Ok(())
 }
+
+fn edge_wire_round_trip(frame: Frame) {
+    let want = link_law_frame(frame)
+    let n = list.len(want)
+    assert(wire_output_size(frame) == n)
+    let bare = result.unwrap(encode_published_frame(BareFraming(n), frame, list.new()))
+    assert(bare == want)
+    let Error(
+        Protocol(1009u16),
+    ) = encode_published_frame(BareFraming(n - 1u64), frame, list.new()) else {
+        fail("over-limit frame")
+    }
+    let cfg = std.wsock.defaults(std.http_origin.native_origin())
+    let out = result.unwrap(std.wsock.outbound(Server, cfg, None))
+    let mut reference = result.unwrap(std.wsock.outbound(Server, cfg, None))
+    let mut packet: Bytes = list.new()
+    result.unwrap(std.wsock.encode(mut reference, mut packet, true, 2u8, want))
+    assert(result.unwrap(wire_encode(out, frame)) == packet)
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let decoded = result.unwrap(std.codec.decode(codec, bare))
+    assert(link_law_frame(decoded) == want)
+    if let Call(items, _) = frame {
+        let grant = CreditAmount(calls: list.len(items), byte_count: int.U64_MAX)
+        let (take calls, charge) = result.unwrap(wire_decode(bare, grant, WIRE_FRAME_MAX))
+        assert(link_law_frame(calls) == want)
+        let spent = option.unwrap(charge)
+        assert(spent.calls == grant.calls)
+        assert(result
+            .is_err(wire_decode(
+            bare,
+            CreditAmount(calls: spent.calls, byte_count: spent.byte_count - 1u64),
+            WIRE_FRAME_MAX,
+        )))
+    }
+}
+
+fn edge_queue_item(slot: u32, take arg: Bytes) -> QueueCallItem {
+    QueueCallItem(
+        handle: 0x0102FF0405060708u64,
+        epoch: int.U64_MAX,
+        key: b"key",
+        position: 0x9988776655443322u64,
+        slot,
+        deadline_ms: 0xDEADBEEFu32,
+        arg: take arg,
+        trace: None,
+    )
+}
+
+@test
+fn edge_call_bytes_and_charges() {
+    let trace = result.unwrap(std.telemetry.from_w3c([0x96u8; 25]))
+    let mixed: Frame = Call(
+        [
+            StreamStart(
+                7u32,
+                CallItem(
+                    stream: store.StreamId(t: 11, n: 12),
+                    p: 13,
+                    slot: 2,
+                    deadline_ms: 40,
+                    arg: b"test",
+                    trace: Some(trace),
+                ),
+            ),
+            LocalStart(0u32, LocalItem(id: 99, slot: 8, deadline_ms: 91, arg: b"", trace: None)),
+            NumberedStart(4u32, edge_queue_item(7u32, b"abcd")),
+            OnceStart(6u32, edge_queue_item(0u32, b"hello!")),
+        ],
+        [
+            SettledCursor(handle: 1, epoch: 2, through: 3),
+            SettledCursor(handle: 4, epoch: 5, through: int.U64_MAX),
+        ],
+    )
+    edge_wire_round_trip(mixed)
+    for size in [0u64, 65u64, 66u64, 65475u64, 65476u64, WIRE_FRAME_MAX - 60u64] {
+        let mut arg: Bytes = list.with_capacity(size)
+        list.fill(mut arg, size, 0xFAu8)
+        edge_wire_round_trip(single_call(store.StreamId(t: 7, n: 8), 0, 0, 5, take arg))
+    }
+    let mut items: List[CallStart] = list.with_capacity(int.widen(CALLS_MAX))
+    for i in 0u32 .. CALLS_MAX {
+        list.push(mut items, OnceStart(1u32, edge_queue_item(i, b"x")))
+    }
+    edge_wire_round_trip(Call(take items, list.new()))
+}
+
+@test
+fn edge_reply_lists_match_codec() {
+    let replies: List[
+        QueueReply,
+    ] = [
+        QueueReply(send_id: 1, handle: 2, epoch: 3, position: 4, result: Decided(Returned(b"one"))),
+        QueueReply(
+            send_id: 5,
+            handle: 6,
+            epoch: 7,
+            position: 8,
+            result: OnceDecided(Returned(b"")),
+        ),
+        QueueReply(
+            send_id: 9,
+            handle: 10,
+            epoch: 11,
+            position: 12,
+            result: RetryNumbered(Refused(Deadline)),
+        ),
+        QueueReply(
+            send_id: 13,
+            handle: 14,
+            epoch: 15,
+            position: 16,
+            result: RetryOnce(Failed(Conflict("key"))),
+        ),
+        QueueReply(send_id: 17, handle: 18, epoch: 19, position: 20, result: Settled(int.U64_MAX)),
+    ]
+    let done: List[Done] = [Done(stream: store.StreamId(t: 42, n: 41), p: 40, outcome: Abandoned)]
+    let local: List[LocalDone] = [LocalDone(id: 5, outcome: InDoubt)]
+    edge_wire_round_trip(Batch(
+        3,
+        Reader,
+        17,
+        list.new(),
+        clone(done),
+        clone(local),
+        clone(replies),
+        Some(CallCredit(calls: 2, byte_count: 77, share_calls: 1, share_bytes: 38)),
+        Some(Round(advances: [(5u64, None), (6u64, Some(11u64))], due: [1u32, 2u32])),
+    ))
+    edge_wire_round_trip(Reset(9, Holder, 0, take done, take local, take replies))
+}
+
+@test
+fn edge_call_rejects_malformed_lengths_before_decode() {
+    let raw = link_law_frame(Call([NumberedStart(3u32, edge_queue_item(1u32, b"arg"))], list.new()))
+    let remaining = CreditAmount(calls: 1, byte_count: int.U64_MAX)
+    for end in 0u64 .. list.len(raw) {
+        assert(result.is_err(wire_decode(list.slice(raw, 0, end), remaining, WIRE_FRAME_MAX)))
+    }
+    for at in [4u64, 8u64, 12u64, 32u64, 55u64, 62u64, 66u64] {
+        let mut broken = clone(raw)
+        list.set_word_le(mut broken, at, int.U32_MAX)
+        assert(result.is_err(wire_decode(broken, remaining, WIRE_FRAME_MAX)))
+    }
+    let mut extra = clone(raw)
+    list.push(mut extra, 0u8)
+    assert(result.is_err(wire_decode(extra, remaining, WIRE_FRAME_MAX)))
+    let mut invalid_trace = clone(raw)
+    list.truncate(mut invalid_trace, 62u64)
+    std.codec.put_u32(mut invalid_trace, 1u32)
+    list.fill(mut invalid_trace, 29u64, 0u8)
+    assert(result.is_err(wire_decode(invalid_trace, remaining, WIRE_FRAME_MAX)))
+    assert(client_start_cost(1, int.U64_MAX, int.U64_MAX) == int.U64_MAX)
+    assert(inline_capacity(int.U64_MAX, int.U64_MAX) == 0u64)
+    assert(result.is_err(start_charge(1, 1, int.U64_MAX, WIRE_FRAME_MAX)))
+    assert(result.is_err(start_charge(int.U32_MAX, 0, 0, CALL_PIECE_HEADER_BYTES + 1u64)))
+}
+
+fn edge_digest_reference(key: Bytes, arg: Bytes) -> Bytes {
+    let mut raw: Bytes = [17u8]
+    list.append(mut raw, b"hirsel.request.v1")
+    std.codec.put_u32(mut raw, int.narrow(list.len(key)))
+    list.append(mut raw, key)
+    std.codec.put_u32(mut raw, int.narrow(list.len(arg)))
+    list.append(mut raw, arg)
+    clone(bytebuf.view_inline(std.sha256.hash(raw), 0, 32))
+}
+
+@test
+fn edge_digest_bytes_cover_all_starts_and_pieces() {
+    let mut catalog: Bytes = list.new()
+    std.codec.put_u64(mut catalog, 3u64)
+    list.append(mut catalog, b"key")
+    let mode = BoundSlots(box
+        .new(DigestSlots(activation: 7, keys: arc.new(take catalog), offsets: [0u64])))
+    let mut hashes = argument_hashes()
+    let raw = link_law_frame(Call(
+        [
+            NumberedStart(3u32, edge_queue_item(0u32, b"arg")),
+            OnceStart(1u32, edge_queue_item(0u32, b"x")),
+            NumberedStart(7u32, edge_queue_item(1u32, b"ab")),
+            LocalStart(0u32, LocalItem(id: 1, slot: 0, deadline_ms: 8, arg: b"", trace: None)),
+            StreamStart(
+                0u32,
+                CallItem(
+                    stream: store.StreamId(t: 3, n: 4),
+                    p: 5,
+                    slot: 0,
+                    deadline_ms: 0,
+                    arg: b"",
+                    trace: None,
+                ),
+            ),
+        ],
+        list.new(),
+    ))
+    let (
+        _,
+        first,
+    ) = result.unwrap(wire_scan_call(raw, CreditAmount(calls: 5, byte_count: 9999), WIRE_FRAME_MAX))
+    let mut batch = clone(raw)
+    result.unwrap(append_call_digests(mut batch, raw, mode, mut hashes, Some(first)))
+    let mut want = edge_digest_reference(b"key", b"arg")
+    list.fill(mut want, 96u64, 0u8)
+    list.append(mut want, edge_digest_reference(b"key", b""))
+    list.push(mut want, 17u8)
+    assert(list.slice(batch, 0, list.len(raw)) == raw)
+    assert(list.slice(batch, list.len(raw), list.len(batch)) == want)
+    assert(result.unwrap(wire_message_end(batch)) == list.len(raw))
+    let piece = link_law_frame(CallPiece(2, 2, b"cdefg"))
+    assert(
+        result.unwrap(piece_digest_trailer(piece, WIRE_FRAME_MAX, mut hashes))
+            == edge_digest_reference(b"key", b"abcdefg"),
+    )
+    assert(result.is_err(piece_digest_trailer(piece, WIRE_FRAME_MAX, mut hashes)))
+    hashes.next_send = int.U64_MAX
+    assert(result.is_err(call_digest_trailer(raw, mode, mut hashes)))
+}
