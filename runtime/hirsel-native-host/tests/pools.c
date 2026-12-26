@@ -44,6 +44,32 @@ static uint8_t root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, 
 static Word resolve_pool(HirselCoreView v) {
     return hirsel_pack_open_pool((Name){(const char *)v.data, v.len});
 }
+static void admission_bounds(const Frame *f) {
+    uint8_t key[32], untouched[32];
+    memset(untouched, 0x5a, sizeof untouched);
+    memcpy(key, untouched, sizeof key);
+    for (size_t left = 0; left < 32; ++left) {
+        void *partial = (void *)(UINTPTR_MAX - left);
+        assert(hirsel_core_pool_admit(pool, partial, f->size, f->digest, key) == -EINVAL);
+        assert(hirsel_core_pool_admit(pool, f->raw, f->size, partial, key) == -EINVAL);
+        assert(hirsel_core_pool_admit(pool, f->raw, f->size, f->digest, partial) == -EINVAL);
+    }
+    const size_t page = getpagesize(), span = (f->size + page - 1) / page * page;
+    uint8_t *base = mmap(NULL, span + page, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(base != MAP_FAILED && !mprotect(base + span, page, PROT_NONE));
+    const size_t cuts[] = {0, 1, 175, 176, 177, 207, 208, 209, f->size / 2, f->size - 1};
+    for (size_t i = 0; i < sizeof cuts / sizeof *cuts; ++i) {
+        size_t n = cuts[i];
+        uint8_t *raw = base + span - n;
+        if (n) memcpy(raw, f->raw, n);
+        assert(hirsel_core_pool_admit(pool, raw, n, f->digest, key) ==
+               (n < 176 ? -EINVAL : -EBADMSG));
+    }
+    assert(!munmap(base, span + page));
+    assert(!memcmp(key, untouched, sizeof key));
+}
+
 static Word load(Frame *f) {
     uint8_t key[32];
     Word h = 0;
@@ -97,6 +123,8 @@ int main(void) {
     Word slot = hirsel_core_code_slot_new(pool), wrong = hirsel_core_code_slot_new(other);
     Word version = 0, old = 0, next = 0;
     assert(slot && wrong && !hirsel_core_code_slot_new(0));
+    admission_bounds(&frames[0]);
+    admission_bounds(&frames[1]);
     Word first = load(frames);
     Word desc = ((Word *)first)[1];
     Word *slots = (Word *)(desc-4272);

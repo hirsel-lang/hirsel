@@ -1,0 +1,224 @@
+type NetSockaddrUnix {
+    family: u16,
+    path: Inline[u8, 108],
+}
+
+@private_kernel
+fn bind_roots(state: u64) -> bool noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let os = rt.borrow(OsConfig, t.input)
+    let mut ok = true
+    let mut i = 0
+    let name = rt.stack_alloc(4096, 8)
+    while ok && i < os.net_rules_len {
+        let r = os.net_rules + i * bytes[NetUnixRule]
+        let u = rt.borrow(NetUnixRule, r)
+        if u.kind == 5u8 {
+            copy_name(name, u.text + u.label_len, u.text_len - u.label_len)
+            let fd = core_dir(name)
+            ok = rt.sys_errno(fd) == 0
+            ok = ok && keep_socket(state, fd, 5, 0, r, false) == 0
+        }
+        i = i + 1
+    }
+    ok
+}
+
+// Root directories stay on the list until the run ends, so they need no pin.
+@private_kernel
+fn unix_parent(state: u64, dir: u64, label: u64, path: u64) -> u64 noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let os = rt.borrow(OsConfig, t.input)
+    let rows = os.net_rules
+    let count = os.net_rules_len
+    let n = rt.borrow(View, label).len
+    let size = rt.borrow(View, path).len
+    let mut parent = 0
+    let mut i = 0
+    while parent == 0 && i < count {
+        let r = rows + i * bytes[NetUnixRule]
+        let u = rt.borrow(NetUnixRule, r)
+        if u.kind == 4u8
+            && rt.u64(u.direction) == dir
+            && u.label_len == n
+            && u.text_len == n + size
+            && equal(u.text, rt.borrow(View, label).data, n)
+            && equal(u.text + n, rt.borrow(View, path).data, size) {
+            acquire_tape(state)
+            parent = socket_for(state, unix_root_row(rows, count, u.text, n), 5)
+            release_tape(state)
+        }
+        i = i + 1
+    }
+    parent
+}
+
+const proc_fd: Inline[u64, 2] = [0x65732f636f72702f, 0x2f64662f666c]
+
+@private_kernel
+fn unix_address(addr: u64, fd: u64, leaf: u64, n: u64) -> u64 noalloc {
+    // Build the decimal fd backwards, then append the variable-length path.
+    let digits = rt.stack_alloc(bytes[Inline[u8, 20]], 8)
+    let width = bytes[Inline[u8, 20]]
+    let mut num = fd
+    let mut pos = width
+    while num != 0 || pos == width {
+        let q = quotient(num, 10)
+        pos = pos - 1
+        rt.store8(digits + pos, 48 + num - 10 * q)
+        num = q
+    }
+    let prefix = 14
+    let path = rt.offset_of(NetSockaddrUnix, path)
+    let mut end = path + prefix + (width - pos)
+    if n > bytes[NetSockaddrUnix] - end - 2 {
+        0
+    } else {
+        let local = rt.borrow_mut(NetSockaddrUnix, addr)
+        local.family = rt.u16(1)
+        rt.copy(addr + path, rt.global(proc_fd), prefix)
+        rt.copy(addr + path + prefix, digits + pos, width - pos)
+        if n > 0 {
+            rt.store8(addr + end, 47)
+            end = end + 1
+            rt.copy(addr + end, leaf, n)
+            end = end + n
+        }
+        rt.store8(addr + end, 0)
+        end + 1
+    }
+}
+
+@private_kernel
+fn unix_socket(state: u64, parent: u64, dir: u64, path: u64, backlog: u64) -> Outcome noalloc {
+    let n = rt.borrow(View, path).len
+    let name = rt.stack_alloc(4096, 8)
+    copy_name(name, rt.borrow(View, path).data, n)
+    let how = rt.stack_alloc(32, 8)
+    let bind = dir == 1 || dir == 2
+    let mut split = if bind {
+        n
+    } else {
+        0
+    }
+    while split != 0 && rt.load8(name + split - 1) != 47 {
+        split = split - 1
+    }
+    let base = rt.borrow(NetSocket, parent).fd
+    let mut pin = base
+    if !bind || split != 0 {
+        if bind {
+            rt.store8(name + split - 1, 0)
+        }
+        pin = hirsel_core_host_beneath(base, name, 0x200000, 0, 0, how)
+    }
+    let mut result = denied()
+    if rt.sys_errno(pin) == 0 {
+        let addr = rt.stack_alloc(bytes[NetSockaddrUnix], 8)
+        let size = unix_address(
+            addr,
+            pin,
+            name + split,
+            if bind {
+                n - split
+            } else {
+                0
+            },
+        )
+        let fd = if size == 0 {
+            0 - 36
+        } else {
+            hirsel_core_host_socket(
+                1,
+                if dir < 2 {
+                    0x80001
+                } else {
+                    0x80802
+                },
+                0,
+            )
+        }
+        let mut rc = fd
+        if rt.sys_errno(fd) == 0 {
+            rc = if bind {
+                hirsel_core_host_bind(fd, addr, size)
+            } else {
+                hirsel_core_host_sys_connect(fd, addr, size)
+            }
+            if rc == 0 && dir == 1 {
+                rc = hirsel_core_host_sys_listen(fd, backlog)
+            }
+            let token = new_handle()
+            if rc != 0 {
+                let closed = hirsel_core_host_close(fd)
+            } else {
+                rc = keep_socket(state, fd, 8 + dir, 0, token, false)
+            }
+            if rc == 0 {
+                result = success(token, 0)
+            }
+        }
+        if rc != 0 {
+            result = io_error(rc)
+        }
+        if pin != base {
+            let closed = hirsel_core_host_close(pin)
+        }
+    }
+    result
+}
+
+@private_kernel
+fn unix_issue(
+    ctx: u64,
+    handle: u64,
+    dir: u64,
+    label: u64,
+    path: u64,
+    backlog: u64,
+) -> Outcome noalloc {
+    let state = core_state(ctx)
+    let mut result = denied()
+    if core_family() == 2
+        && live_net(state, handle)
+        && buffer_valid(label)
+        && buffer_valid(path)
+        && safe_leaf(rt.borrow(View, path).data, rt.borrow(View, path).len)
+        && (dir != 1 || backlog != 0) {
+        let p = unix_parent(state, dir, label, path)
+        if p != 0 {
+            result = unix_socket(state, p, dir, path, backlog)
+        }
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_host_listen_unix(
+    ctx: u64,
+    handle: u64,
+    label: u64,
+    path: u64,
+    backlog: u16,
+    site: u64,
+) -> Outcome noalloc {
+    unix_issue(ctx, handle, 1, label, path, rt.u64(backlog))
+}
+
+@private_kernel
+fn tape_host_connect_unix(
+    ctx: u64,
+    handle: u64,
+    label: u64,
+    path: u64,
+    until: u8,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    if until == 0u8 {
+        unix_issue(ctx, handle, 0, label, path, 0)
+    } else {
+        denied()
+    }
+}

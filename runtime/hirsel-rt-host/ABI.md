@@ -2,7 +2,10 @@
 
 `hirsel.ai/rt_host@1` is an authority-free policy library. The files in
 `native/` implement the Linux operations below without foreign imports.
-Direct shares `native/linux_amd64.hirsel` and uses `direct/clock.hirsel` for
+Direct and standalone helpers compile `native/linux_amd64.hirsel` alone for the shared
+Linux calls. The bare archive also includes `linux_process.hirsel` for contained
+spawn and process accounting, `linux_files.hirsel` for metadata and vectored I/O,
+and `linux_ring.hirsel` for queued operations. Direct uses `direct/clock.hirsel` for
 libc vDSO resolution in place of the bare `native/clock.hirsel` syscall. The ordinary
 checker excludes private kernels by design. The bare compiler accepts word
 operations and cannot yet lower the package's maps, lists, sums or SHA-256
