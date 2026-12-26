@@ -782,7 +782,7 @@ backslashes, or empty, `.` or `..` path components. See
 [data-reader]: ../../compiler/hirsel-source/schema.hirsel
 [data-limits]: ../../compiler/hirsel-source/hdata.hirsel
 [data-editor]: ../../compiler/hirsel-cli-args/dep_edit_core.hirsel
-[project-roots]: ../../compiler/hirsel-os-worker/dp_workspace.hirsel
+[project-roots]: ../../compiler/hirsel-app-and-deps/dp_workspace.hirsel
 [pkg-schema]: ../../config/schema/schemas/pkg_v1.hirsel
 [grant-schema]: ../../config/schema/schemas/grants.hirsel
 [manifest-loader]: ../../compiler/hirsel-cli-args/pkg_capture.hirsel

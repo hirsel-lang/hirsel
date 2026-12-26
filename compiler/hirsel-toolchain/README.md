@@ -129,8 +129,8 @@ credentials. See [the executable session laws](session_laws.hirsel) for
 lost replies, replay fencing, cancellation and signed fixtures.
 
 The library supplies the control flow and verifier. The embedding host owns
-durable storage, authenticated transport and worker isolation. Installed-kit,
-live runner and Depot checks belong to the Hirsel OS integration gate.
+durable storage, authenticated transport and worker isolation. Keld’s private
+integration tests cover the installed kit, live runner and Depot.
 
 ## Consumer acceptance
 
