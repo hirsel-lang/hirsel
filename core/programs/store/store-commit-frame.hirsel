@@ -13,10 +13,13 @@ fn encode_staged(
     frame_limit: u64,
 ) -> Result[Bytes, Capacity] {
     let mut empty: Bytes = list.new()
-    let encoded = encode_staged_at(
+    let encoded = pager.encode_frame(
         mut empty,
         0,
-        ci,
+        ci.id.store,
+        ci.id.branch,
+        ci.id.version,
+        ci.at,
         base,
         prior_stamp,
         tiered,
@@ -37,226 +40,293 @@ fn encode_staged(
     }
 }
 
-fn encode_staged_at(
-    mut active: Bytes,
-    available: u64,
-    ci: CallInfo,
-    base: Option[View[pages.PageTree]],
-    prior_stamp: Option[u64],
-    tiered: Option[View[List[Option[format.TieredDataDelta]]]],
-    mut ops: pages.DataRows,
-    order: format.DataOrder,
-    tail: u64,
-    streams: pages.DataRows,
-    keyed: Option[View[format.KeyedDraft]],
-    seq: u64,
-    offset: u64,
-    frame_limit: u64,
-    seal_over: Option[u64],
-    single_frame_hint: bool,
-) -> Result[format.DraftFrame, Capacity] {
-    pager.encode_frame(
-        mut active,
-        available,
-        ci.id.store,
-        ci.id.branch,
-        ci.id.version,
-        ci.at,
-        base,
-        prior_stamp,
-        tiered,
-        mut ops,
-        order,
-        tail,
+type CommitLayout {
+    size: u64,
+    data: bool,
+    streams: u64,
+    control: Option[u64],
+    keyed: u64,
+    cached: bool,
+    lookup: Option[pages.PageTree],
+}
+
+fn commit_layout(draft: txn.Prepared, base: pages.PageTree) -> CommitLayout {
+    let n = pages.data_row_count(draft.ops)
+    let m = pages.data_row_count(draft.stream_ops)
+    let keyed = match view draft.keyed {
+        Some(edits) => format.keyed_frame_bytes(edits.edits),
+        None => 0u64,
+    }
+    let data = n != 0 || (m == 0 && keyed == 0)
+    let mut size = 37u64 + keyed
+    if data {
+        size += 5
+    }
+    let cached = n == 0 || draft.base_stamp == pages.tree_stamp(base)
+    let mut lookup = false
+    for i in 0 .. n {
+        let row = pages.data_row(draft.ops, i)
+        lookup = lookup || ((!cached || option.is_none(row.prior)) && option.is_none(row.trim))
+        size += format.data_op_size(row, false)
+    }
+    let mut control: Option[u64] = None
+    let mut streams = m
+    for i in 0 .. m {
+        let row = pages.data_row(draft.stream_ops, i)
+        if list.is_empty(row.key) {
+            control = Some(i)
+            streams -= 1
+            size += 5
+        }
+        size += format.data_op_size(row, true)
+    }
+    if streams != 0 {
+        size += 5
+    }
+    CommitLayout(
+        size,
+        data,
         streams,
+        control,
         keyed,
-        seq,
-        offset,
-        frame_limit,
-        seal_over,
-        single_frame_hint,
+        cached,
+        lookup: if lookup {
+            Some(pages.share_page_tree(base))
+        } else {
+            None
+        },
     )
 }
 
-type InlineFrame {
-    prepared: Box[txn.Prepared],
-    start: u64,
-    size: u64,
-    limit: u64,
-    single: bool,
-    branch: u32,
-    version: u64,
-    at: u64,
-}
-
-fn inline_frame_size(draft: txn.Prepared, base: pages.PageTree) -> Option[u64] {
+// The Head must resolve priors against the deciding tree before publication.
+// Only owned bytes and scalar descriptors cross into the Log Unit.
+fn stage_data_rows(mut out: Bytes, draft: txn.Prepared, layout: CommitLayout) {
+    let deltas = txn.prepared_plan_deltas(draft)
     let n = pages.data_row_count(draft.ops)
-    let m = pages.data_row_count(draft.stream_ops)
-    let has_keyed = match view draft.keyed {
-        Some(_) => true,
-        None => false,
-    }
-    if n == 0
-        || n > 2
-        || option.is_some(draft.tiered)
-        || has_keyed
-        || pages.draft_has_chunks(draft.ops)
-        || pages.draft_has_chunks(draft.stream_ops)
-        || draft.base_stamp != pages.tree_stamp(base) {
-        return None
-    }
-    let mut size = 42u64
+    stage_section(mut out, 0, n)
     for i in 0 .. n {
-        let row = pages.data_row(draft.ops, i)
-        if option.is_none(row.prior) || option.is_some(row.trim) {
-            return None
+        let slot = pager.ordered_slot(draft.order, i)
+        let op = pages.data_row(draft.ops, slot)
+        let delta = match deltas {
+            Some(plan) => plan[i],
+            None => None,
         }
-        size += format.data_op_size(row, false)
-    }
-    if m > 0 {
-        size += 5
-        for i in 0 .. m {
-            let row = pages.data_row(draft.stream_ops, i)
-            if list.is_empty(row.key) || option.is_some(row.trim) {
-                return None
+        if let Some(trim) = op.trim {
+            let dropped = if let Some(TieredDropped(bytes_out)) = delta {
+                bytes_out
+            } else {
+                trim.dropped
             }
-            size += format.data_op_size(row, true)
+            list.append(mut out, op.key)
+            list.push(mut out, 3u8)
+            list.put_word_le(mut out, trim.floor)
+            list.put_word_le(mut out, dropped)
+            continue
+        }
+        let prior = if let Some(TieredPrior(width)) = delta {
+            width
+        } else if layout.cached && option.is_some(op.prior) {
+            option.unwrap(op.prior)
+        } else {
+            let Some(base) = view layout.lookup else {
+                fail("store: missing deciding tree")
+            }
+            if pages.collection_kind(base, list.slice(op.key, 0, 4)) == Some(LogCollection) {
+                0u32
+            } else {
+                format.stored_prior(pages.get_page_row(base, op.key))
+            }
+        }
+        if let Some(SealedChunk(chunk)) = view op.value {
+            let width: u32 = int.narrow(list.len(op.key))
+            list.put_word_le(mut out, width)
+            list.push(mut out, 4u8)
+            list.put_word_le(mut out, prior)
+            list.append(mut out, op.key)
+            let place = chunk.place
+            list.put_word_le(mut out, place.stamp)
+            list.put_word_le(mut out, place.len)
+            list.put_word_le(mut out, place.checksum)
+            list.put_word_le(mut out, place.pack)
+            list.put_word_le(mut out, place.offset)
+            list.put_word_le(mut out, place.epoch)
+            list.put_word_le(mut out, place.pack_len)
+            list.put_word_le(mut out, place.digest)
+        } else {
+            stage_row(mut out, op.key, pages.data_row_value_bytes(draft.ops, slot), Some(prior))
         }
     }
-    Some(size)
 }
 
-fn write_inline_section(
-    mut out: Bytes,
-    rows: pages.DataRows,
-    order: format.DataOrder,
-    stream: bool,
-) {
-    let count = pages.data_row_count(rows)
+fn stage_section(mut out: Bytes, kind: u8, count: u64) {
+    let width: u32 = int.narrow(count)
+    list.put_word_le(mut out, width)
+    list.push(mut out, kind)
+}
+
+fn stage_row(mut out: Bytes, key: Bytes, value: Option[View[Bytes]], prior: Option[u32]) {
+    let width: u32 = int.narrow(list.len(key))
+    list.put_word_le(mut out, width)
     list.push(
         mut out,
-        if stream {
+        if option.is_some(value) {
             1u8
         } else {
             0u8
         },
     )
-    let width: u32 = int.truncate(count)
-    list.put_word_le(mut out, width)
-    for i in 0 .. count {
-        let slot = pager.ordered_slot(order, i)
-        let op = pages.data_row(rows, slot)
-        let raw = pages.data_row_value_bytes(rows, slot)
-        list.push(
-            mut out,
-            if option.is_some(raw) {
-                1u8
-            } else {
-                2u8
-            },
-        )
-        let key_len: u32 = int.truncate(list.len(op.key))
-        list.put_word_le(mut out, key_len)
-        list.append(mut out, op.key)
-        if !stream {
-            list.put_word_le(mut out, option.unwrap(op.prior))
+    if let Some(raw) = value {
+        let n: u32 = int.narrow(list.len(raw))
+        if let Some(p) = prior {
+            let pair: u64 = int.widen(p) | (int.widen(n) << 32)
+            list.put_word_le(mut out, pair)
+        } else {
+            list.put_word_le(mut out, n)
         }
-        if let Some(value) = raw {
-            let len: u32 = int.truncate(list.len(value))
-            list.put_word_le(mut out, len)
-            list.append(mut out, value)
-        }
+    } else if let Some(p) = prior {
+        list.put_word_le(mut out, p)
+    }
+    list.append(mut out, key)
+    if let Some(raw) = value {
+        list.append(mut out, raw)
     }
 }
 
-fn write_inline_frame(
-    mut active: Bytes,
-    take frame: InlineFrame,
-) -> Result[Box[txn.Prepared], Capacity] {
-    list.truncate(mut active, frame.start)
-    pager.reserve_group_frame_hint(mut active, frame.size, frame.limit, frame.single)?
-    let streams = pages.data_row_count(frame.prepared.stream_ops) != 0
-    list.put_word_le(mut active, 0x00010011u64 | ((frame.size - 16) << 32))
-    list.put_word_le(mut active, 0u64)
-    list.put_word_le(mut active, frame.branch)
-    list.put_word_le(mut active, frame.version)
-    list.put_word_le(mut active, frame.at)
-    list.push(
-        mut active,
-        if streams {
-            2u8
-        } else {
-            1u8
-        },
-    )
-    write_inline_section(mut active, frame.prepared.ops, frame.prepared.order, false)
-    if streams {
-        let order = pages.data_order(frame.prepared.stream_ops)?
-        write_inline_section(mut active, frame.prepared.stream_ops, order, true)
+fn stage_commit(
+    mut out: Bytes,
+    draft: txn.Prepared,
+    ci: CallInfo,
+    layout: CommitLayout,
+) -> Result[(), Capacity] {
+    let start = list.len(out)
+    list.put_word_le(mut out, (layout.size - 16) << 32)
+    list.put_word_le(mut out, ci.id.version)
+    list.put_word_le(mut out, ci.at)
+    list.put_word_le(mut out, ci.id.branch)
+    let mut sections = 0u8
+    if layout.data {
+        sections += 1
     }
-    assert(list.len(active) == frame.start + frame.size)
-    let size = frame.size
-    let InlineFrame(prepared: take held, ..) = take frame
-    let mut draft = take held
-    draft.frame = Some(InGroup(size))
-    Ok(take draft)
+    if layout.streams != 0 {
+        sections += 1
+    }
+    if option.is_some(layout.control) {
+        sections += 1
+    }
+    if layout.keyed != 0 {
+        sections += 1
+    }
+    list.push(mut out, sections)
+    list.put_word_le(mut out, 0u64)
+    if layout.data {
+        stage_data_rows(mut out, draft, layout)
+    }
+    let rows = view draft.stream_ops
+    if layout.streams > 0 {
+        stage_section(mut out, 1, layout.streams)
+        let order = pages.data_order(rows)?
+        for i in 0 .. pages.data_row_count(rows) {
+            let slot = pager.ordered_slot(order, i)
+            let row = pages.data_row(rows, slot)
+            if !list.is_empty(row.key) {
+                stage_row(mut out, row.key, pages.data_row_value_bytes(rows, slot), None)
+            }
+        }
+    }
+    if let Some(slot) = layout.control {
+        stage_section(mut out, 2, 1)
+        stage_row(mut out, b"", pages.data_row_value_bytes(rows, slot), None)
+    }
+    if layout.keyed != 0 {
+        let Some(keyed) = view draft.keyed else {
+            fail("store: missing keyed edits")
+        }
+        stage_section(mut out, 3, list.len(keyed.edits))
+        for edit in keyed.edits {
+            list.push(mut out, edit.tree)
+            let value: Option[View[Bytes]] = match view edit.value {
+                Some(raw) => Some(view raw),
+                None => None,
+            }
+            stage_row(mut out, edit.key, value, None)
+        }
+    }
+    assert(list.len(out) == start + layout.size)
+    Ok(())
 }
 
 type GroupDraft {
     prepared: Box[txn.Prepared],
-    base: pages.PageTree,
+    layout: CommitLayout,
     ci: CallInfo,
     start: u64,
     available: u64,
-    seq: u64,
-    offset: u64,
     frame_limit: u64,
     group_limit: u64,
     single_hint: bool
 }
 
-fn write_group_draft(
+fn stage_group_draft(
     mut active: Bytes,
     take input: GroupDraft,
 ) -> Result[Box[txn.Prepared], Capacity] {
-    let mut group = take input
-    list.truncate(mut active, group.start)
-    write_prepared_frame(
-        mut active,
-        mut group.prepared,
-        group.base,
-        group.ci,
-        group.available,
-        group.seq,
-        group.offset,
-        group.frame_limit,
-        Some(group.group_limit),
-        group.single_hint,
-    )?
-    let GroupDraft(prepared: take framed, ..) = take group
-    Ok(take framed)
+    let GroupDraft(
+        prepared: take held,
+        layout: take layout,
+        ci,
+        start,
+        available,
+        frame_limit,
+        group_limit,
+        single_hint,
+    ) = take input
+    let mut draft = take held
+    list.truncate(mut active, start)
+    let size = layout.size
+    if size > frame_limit {
+        return Error(Capacity(requested: size, available: frame_limit))
+    }
+    if size <= available {
+        pager.reserve_group_frame_hint(mut active, size, group_limit, single_hint)?
+        stage_commit(mut active, draft, ci, layout)?
+        draft.frame = Some(InGroup(size))
+    } else {
+        let tail = draft.frame_tail
+        let mut out: Bytes = if tail < 2 {
+            if let Some(mut row) = draft.ops.first[tail] {
+                bytebuf.from_tail(mut row.key, size)
+            } else {
+                fail("store: missing staged row")
+            }
+        } else if tail < pages.OPEN_FRAME_TAIL {
+            if let Some(mut rest) = draft.ops.rest {
+                bytebuf.from_tail(mut rest[tail - 2].key, size)
+            } else {
+                fail("store: missing staged row")
+            }
+        } else {
+            list.with_capacity(size)
+        }
+        stage_commit(mut out, draft, ci, layout)?
+        draft.frame = Some(Detached(take out))
+    }
+    Ok(take draft)
 }
 
-fn write_prepared_frame(
-    mut active: Bytes,
+fn encode_prepared(
     mut draft: txn.Prepared,
     base: pages.PageTree,
     ci: CallInfo,
-    available: u64,
     seq: u64,
     offset: u64,
     frame_limit: u64,
-    group_limit: Option[u64],
-    single_hint: bool,
-) -> Result[(), Capacity] {
+) -> Result[Bytes, Capacity] {
     let deltas = txn.prepared_plan_deltas(draft)
     let keyed_view: Option[View[format.KeyedDraft]] = match view draft.keyed {
         Some(keyed) => Some(view keyed),
         None => None,
     }
-    let frame = encode_staged_at(
-        mut active,
-        available,
+    encode_staged(
         ci,
         Some(view base),
         Some(draft.base_stamp),
@@ -269,11 +339,7 @@ fn write_prepared_frame(
         seq,
         offset,
         frame_limit,
-        group_limit,
-        single_hint,
-    )?
-    draft.frame = Some(take frame)
-    Ok(())
+    )
 }
 
 fn frame_draft(
@@ -337,64 +403,40 @@ fn frame_draft(
                     }
                     // A step stop can interrupt any call, including returning a buffer
                     // to its cell. Keep the published prefix in place throughout encoding.
-                    let size = option.unwrap_or(inline_frame_size(prepared, base), 0u64)
-                    if size > 0
-                        && size <= available
-                        && size <= db.limits.frame
-                        && size <= group_limit {
-                        cell.with(
-                            journal.group_buffer(group),
-                            InlineFrame(
-                                prepared: take prepared,
-                                start,
-                                size,
-                                limit: group_limit,
-                                single: journal.group_single_hint(group),
-                                branch: ci.id.branch,
-                                version: ci.id.version,
-                                at: ci.at,
-                            ),
-                            write_inline_frame,
-                        )
-                    } else {
-                        cell.with(
-                            journal.group_buffer(group),
-                            GroupDraft(
-                                prepared: take prepared,
-                                base: pages.share_page_tree(base),
-                                ci,
-                                start,
-                                available,
-                                seq: journal.segment_seq(directory),
-                                offset,
-                                frame_limit: db.limits.frame,
-                                group_limit,
-                                single_hint: journal.group_single_hint(group),
-                            ),
-                            write_group_draft,
-                        )
-                    }
+                    let layout = commit_layout(prepared, base)
+                    cell.with(
+                        journal.group_buffer(group),
+                        GroupDraft(
+                            prepared: take prepared,
+                            layout: take layout,
+                            ci,
+                            start,
+                            available,
+                            frame_limit: db.limits.frame,
+                            group_limit,
+                            single_hint: journal.group_single_hint(group),
+                        ),
+                        stage_group_draft,
+                    )
                 },
                 ObjectJournal(obj) => {
-                    let mut empty: Bytes = list.new()
-                    match write_prepared_frame(
-                        mut empty,
+                    match encode_prepared(
                         mut prepared,
                         base,
                         ci,
-                        0,
                         (obj.ops.segment_seq)(obj.state),
                         (obj.ops.segment_end)(obj.state),
                         db.limits.frame,
-                        None,
-                        false,
                     ) {
-                        Ok(()) => Ok(take prepared),
+                        Ok(take raw) => {
+                            prepared.frame = Some(Detached(take raw))
+                            Ok(take prepared)
+                        },
                         Error(problem) => Error(problem),
                     }
                 },
             },
-            _ => fail("store: a disk store is required"),
+            MemoryDb | CheckedMemoryDb(_) | OverlayDb(_) => fail("store: a disk store is required"),
         }
         if prof.enabled() {
             match view encoded {
@@ -437,357 +479,146 @@ fn frame_draft(
     Ok(take prepared)
 }
 
-fn take_journal_zstd(mut db: Db) -> manifest.JournalZstdEncoder {
-    if !is_disk(db) {
-        return manifest.journal_zstd_encoder()
+fn encode_for_admission(
+    state: journal.DirJournalState,
+    take payload: Bytes,
+) -> Result[Bytes, Error] waits {
+    let room = option.unwrap(charge.seq(bytes[u8], list.capacity(payload)))
+    let (to, from): (core.Client[Bytes], Inbox[Bytes]) = types.capacity(conn.new(1, bytes room))?
+    if let Error(_) = conn.send(journal.dir_sender(state), EncodeCommit(take payload, take to)) {
+        return Error(Poisoned(Closed))
     }
-    edit_disk(
-        mut db.mode,
-        scoped fn(mut state: DiskState) -> manifest.JournalZstdEncoder {
-            replace(mut state.journal_zstd, manifest.journal_zstd_encoder())
-        },
-    )
+    match conn.receive(from) {
+        Ok(take raw) => Ok(take raw),
+        Error(Capacity(c)) => Error(Full(Allocation(c))),
+        Error(Closed) => Error(Poisoned(Closed)),
+    }
 }
 
-fn put_journal_zstd(mut db: Db, take zstd: manifest.JournalZstdEncoder) {
-    if !is_disk(db) {
-        return
-    }
-    write_disk(
-        mut db.mode,
-        take zstd,
-        scoped fn(mut state: DiskState, take enc: manifest.JournalZstdEncoder) {
-            state.journal_zstd = take enc
+// An oversized frame cannot enter the command inbox. Keep its immutable
+// input in the write grant and receive the encoded bytes in bounded pieces.
+// A compression miss returns no pieces and leaves the sealed raw frame intact.
+fn render_large_commit(
+    state: journal.DirJournalState,
+    mut raw: Bytes,
+    compress: bool,
+) -> Result[(), Error] waits {
+    let room = option.unwrap(charge.seq(bytes[u8], journal.COMMIT_PART))
+    let (
+        to,
+        from,
+    ): (core.Client[(u64, Bytes)], Inbox[(u64, Bytes)]) = types.capacity(conn.new(1, bytes room))?
+    let input = manifest.disk_allocation(
+        scoped fn() -> Result[Shared[Bytes], Error] {
+            Ok(shared.new(clone(raw)))
         },
+    )?
+    let request: journal.DirJournalMsg = EncodeLarge(
+        take input,
+        journal.segment_end(state),
+        compress,
+        take to,
     )
+    if let Error(_) = conn.send(journal.dir_sender(state), take request) {
+        return Error(Poisoned(Closed))
+    }
+    let mut at = 0u64
+    loop forever {
+        match conn.receive(from) {
+            Ok((check, take part)) => {
+                let len = list.len(part)
+                list.copy_from_slice(mut raw, at, part)
+                at += len
+                if len < journal.COMMIT_PART {
+                    if at != 0 {
+                        list.truncate(mut raw, at)
+                        list.set_word_le(mut raw, 8, check)
+                    }
+                    return Ok(())
+                }
+            },
+            Error(Capacity(c)) => return Error(Full(Allocation(c))),
+            Error(Closed) => return Error(Poisoned(Closed)),
+        }
+    }
 }
 
-// Re-encodes an eligible Directory 0x0011 COMMIT frame (>= COMMIT_ZSTD1_MIN_BYTES
-// for plain data commits, >= COMMIT_ZSTD1_STREAM_MIN_BYTES when Section 1 stream
-// ops are present, and <= ZSTD1_LOGICAL_MAX, with no DirectPut ops) in place as
-// a Format-25 §2.7 0x0014 COMMIT_ZSTD1 frame iff `wire < logical` (and
-// `wire <= ZSTD1_WIRE_MAX`). Runs outside the caller's `bound bytes` and
-// `bound steps` in `settle_draft`.
-fn compress_draft_frame(mut db: Db, mut ran: RanDraft) {
-    let frame_len = match view ran.draft.frame {
-        None => return,
-        Some(raw) => format.frame_length(raw),
+// Only a compression candidate needs a size answer before admission. All
+// other group slots stay unframed until their group reaches the Log Unit.
+fn size_directory_commit(db: Db, mut ran: RanDraft) -> Result[(), Error] waits {
+    let Some(frame) = view ran.draft.frame else {
+        return Ok(())
     }
-    let logical_len = if frame_len > 16 {
-        frame_len - 16
-    } else {
-        0u64
+    let DiskDb(state) = view db.mode else {
+        return Ok(())
     }
-    let min_bytes = if pages.data_row_count(ran.draft.stream_ops) == 0 {
+    let DirJournal(directory) = view state.backend else {
+        return Ok(())
+    }
+    let logical = format.frame_length(frame) - 16
+    let minimum = if pages.data_row_count(ran.draft.stream_ops) == 0 {
         format.COMMIT_ZSTD1_MIN_BYTES
     } else {
         format.COMMIT_ZSTD1_STREAM_MIN_BYTES
     }
-    let resident_limit: Option[u64] = match view db.mode {
-        DiskDb(state) => Some(state.options.resident_limit),
-        _ => None,
+    let compress = logical >= minimum
+        && logical <= page_layout.ZSTD1_LOGICAL_MAX
+        && !pages.draft_has_chunks(ran.draft.ops)
+        && journal_zstd_funded(state.options.resident_limit)
+    let group = journal.draft_group(directory)
+    if !compress && logical + 16 <= journal.group_limit(group) {
+        return Ok(())
     }
-    let skip = logical_len < min_bytes || logical_len > page_layout.ZSTD1_LOGICAL_MAX
-    if skip {
-        if prof.enabled() {
-            if let Some(limit) = resident_limit {
-                if !pages.draft_has_chunks(ran.draft.ops) && journal_zstd_funded(limit) {
-                    let kind_id: u64 = int.widen(format.COMMIT_ZSTD1_KIND)
-                    prof.mark(
-                        types.PROF_STAGE_CODEC,
-                        prof.EDGE_POINT,
-                        types.PROF_ENTITY_COMMIT,
-                        ran.info.id.version,
-                        kind_id,
-                        logical_len,
-                        types.PROF_REASON_SKIPPED,
-                    )
-                    prof.count(
-                        types.PROF_COUNTER_CODEC_INPUT_BYTES,
-                        types.PROF_ENTITY_COMMIT,
-                        kind_id,
-                        logical_len,
-                    )
-                    prof.count(
-                        types.PROF_COUNTER_CODEC_STORED_BYTES,
-                        types.PROF_ENTITY_COMMIT,
-                        kind_id,
-                        logical_len,
-                    )
-                }
+    match replace(mut ran.draft.frame, None) {
+        None => (),
+        Some(InGroup(n)) => {
+            let start: u64 = if let Some(staging) = dir_batch_staging(db) {
+                int.widen(staging.group_base_size + staging.staged_bytes)
+            } else {
+                journal.group_used(group)
             }
-        }
-        return
-    }
-    let Some(limit) = resident_limit else {
-        return
-    }
-    if pages.draft_has_chunks(ran.draft.ops) || !journal_zstd_funded(limit) {
-        return
-    }
-    let mut zstd = take_journal_zstd(mut db)
-    {
-        if let DiskDb(state) = view db.mode {
-            if let DirJournal(directory) = view state.backend {
-                let group = journal.draft_group(directory)
-                let group_limit = journal.group_limit(group)
-                let kind_id: u64 = int.widen(format.COMMIT_ZSTD1_KIND)
-                let commit_version = ran.info.id.version
-                match replace(mut ran.draft.frame, None) {
-                    None => (),
-                    Some(InGroup(n)) => {
-                        let start: u64 = match view db.turn_batch {
-                            BatchActive(active) => match view active.journal {
-                                DirStaging(
-                                    staging,
-                                ) => int.widen(staging.group_base_size + staging.staged_bytes),
-                                NoDirStaging => journal.group_used(group),
-                            },
-                            BatchIdle(_) => journal.group_used(group),
-                        }
-                        let buffer = journal.group_buffer(group)
-                        let (
-                            take returned_zstd,
-                            new_size,
-                        ) = cell.with(
-                            buffer,
-                            (take zstd, start, n, commit_version, kind_id, logical_len),
-                            fn(
-                                mut active: Bytes,
-                                take args: (manifest.JournalZstdEncoder, u64, u64, u64, u64, u64),
-                            ) -> (manifest.JournalZstdEncoder, u64) {
-                                let (take zstd0, at, len, version, kind, logical) = take args
-                                let mut zstd_local = take zstd0
-                                let mut out_size = len
-                                let is_raw_commit = at + len <= list.len(active)
-                                    && {
-                                        let header_kind: u16 = list.word_le(active, at)
-                                        header_kind == 0x0011u16
-                                    }
-                                if is_raw_commit {
-                                    if prof.enabled() {
-                                        prof.mark(
-                                            types.PROF_STAGE_CODEC,
-                                            prof.EDGE_BEGIN,
-                                            types.PROF_ENTITY_COMMIT,
-                                            version,
-                                            kind,
-                                            logical,
-                                            prof.REASON_NONE,
-                                        )
-                                    }
-                                    let outcome = manifest.try_compress_commit_zstd1_range_outcome(
-                                        mut zstd_local,
-                                        active,
-                                        at + 16,
-                                        at + len,
-                                    )
-                                    let mut stored_bytes = logical
-                                    if let Zstd1Kept = outcome {
-                                        let wire = list.len(zstd_local.out)
-                                        stored_bytes = wire
-                                        let encoded_wire: u32 = int.narrow(wire)
-                                        list.set_word_le(mut active, at, format.COMMIT_ZSTD1_KIND)
-                                        list.set_word_le(mut active, at + 2, 1u16)
-                                        list.set_word_le(mut active, at + 4, encoded_wire)
-                                        list.set_word_le(mut active, at + 8, 0u64)
-                                        list.truncate(mut active, at + 16)
-                                        list.append(mut active, zstd_local.out)
-                                        out_size = 16 + wire
-                                    }
-                                    if prof.enabled() {
-                                        let reason = match outcome {
-                                            Zstd1Kept => prof.REASON_COMMIT,
-                                            Zstd1Skipped => types.PROF_REASON_SKIPPED,
-                                            Zstd1Rejected => prof.REASON_REFUSED,
-                                        }
-                                        prof.mark(
-                                            types.PROF_STAGE_CODEC,
-                                            prof.EDGE_END,
-                                            types.PROF_ENTITY_COMMIT,
-                                            version,
-                                            kind,
-                                            stored_bytes,
-                                            reason,
-                                        )
-                                        prof.count(
-                                            types.PROF_COUNTER_CODEC_INPUT_BYTES,
-                                            types.PROF_ENTITY_COMMIT,
-                                            kind,
-                                            logical,
-                                        )
-                                        prof.count(
-                                            types.PROF_COUNTER_CODEC_STORED_BYTES,
-                                            types.PROF_ENTITY_COMMIT,
-                                            kind,
-                                            stored_bytes,
-                                        )
-                                        match outcome {
-                                            Zstd1Kept => {
-                                                prof.count(
-                                                    types.PROF_COUNTER_CODEC_ATTEMPTS,
-                                                    types.PROF_ENTITY_COMMIT,
-                                                    kind,
-                                                    1u64,
-                                                )
-                                                prof.count(
-                                                    types.PROF_COUNTER_CODEC_KEPT,
-                                                    types.PROF_ENTITY_COMMIT,
-                                                    kind,
-                                                    1u64,
-                                                )
-                                            },
-                                            Zstd1Rejected => {
-                                                prof.count(
-                                                    types.PROF_COUNTER_CODEC_ATTEMPTS,
-                                                    types.PROF_ENTITY_COMMIT,
-                                                    kind,
-                                                    1u64,
-                                                )
-                                                prof.count(
-                                                    types.PROF_COUNTER_CODEC_REJECTED,
-                                                    types.PROF_ENTITY_COMMIT,
-                                                    kind,
-                                                    1u64,
-                                                )
-                                            },
-                                            Zstd1Skipped => (),
-                                        }
-                                    }
-                                }
-                                (take zstd_local, out_size)
-                            },
-                        )
-                        zstd = take returned_zstd
-                        ran.draft.frame = Some(InGroup(new_size))
-                    },
-                    Some(Detached(take raw)) => {
-                        let n = list.len(raw)
-                        let is_raw_commit = {
-                            let kind: u16 = list.word_le(raw, 0)
-                            kind == 0x0011u16
-                        }
-                        if is_raw_commit {
-                            if prof.enabled() {
-                                prof.mark(
-                                    types.PROF_STAGE_CODEC,
-                                    prof.EDGE_BEGIN,
-                                    types.PROF_ENTITY_COMMIT,
-                                    commit_version,
-                                    kind_id,
-                                    logical_len,
-                                    prof.REASON_NONE,
-                                )
-                            }
-                            let outcome = manifest.try_compress_commit_zstd1_range_outcome(
-                                mut zstd,
-                                raw,
-                                16,
-                                n,
-                            )
-                            let mut stored_bytes = logical_len
-                            if let Zstd1Kept = outcome {
-                                let wire = list.len(zstd.out)
-                                stored_bytes = wire
-                                let encoded_wire: u32 = int.narrow(wire)
-                                let mut out = take raw
-                                list.set_word_le(mut out, 0, format.COMMIT_ZSTD1_KIND)
-                                list.set_word_le(mut out, 2, 1u16)
-                                list.set_word_le(mut out, 4, encoded_wire)
-                                list.set_word_le(mut out, 8, 0u64)
-                                list.truncate(mut out, 16)
-                                list.append(mut out, zstd.out)
-                                if 16 + wire > group_limit {
-                                    let _ = list.try_reserve(mut out, format.BINDING_BYTES)
-                                    let _ = format.seal_frame_at(
-                                        mut out,
-                                        0,
-                                        format.DiskContext(
-                                            store: db.store,
-                                            role: 2,
-                                            seq: file_seq(db),
-                                        ),
-                                        file_end(db),
-                                    )
-                                    if prof.enabled() {
-                                        types.prof_journal_seal(
-                                            prof.ENTITY_COMMIT,
-                                            ran.info.id.version,
-                                            1,
-                                            wire + 8 + format.BINDING_BYTES,
-                                        )
-                                    }
-                                }
-                                ran.draft.frame = Some(Detached(take out))
-                            } else {
-                                ran.draft.frame = Some(Detached(take raw))
-                            }
-                            if prof.enabled() {
-                                let reason = match outcome {
-                                    Zstd1Kept => prof.REASON_COMMIT,
-                                    Zstd1Skipped => types.PROF_REASON_SKIPPED,
-                                    Zstd1Rejected => prof.REASON_REFUSED,
-                                }
-                                prof.mark(
-                                    types.PROF_STAGE_CODEC,
-                                    prof.EDGE_END,
-                                    types.PROF_ENTITY_COMMIT,
-                                    commit_version,
-                                    kind_id,
-                                    stored_bytes,
-                                    reason,
-                                )
-                                prof.count(
-                                    types.PROF_COUNTER_CODEC_INPUT_BYTES,
-                                    types.PROF_ENTITY_COMMIT,
-                                    kind_id,
-                                    logical_len,
-                                )
-                                prof.count(
-                                    types.PROF_COUNTER_CODEC_STORED_BYTES,
-                                    types.PROF_ENTITY_COMMIT,
-                                    kind_id,
-                                    stored_bytes,
-                                )
-                                match outcome {
-                                    Zstd1Kept => {
-                                        prof.count(
-                                            types.PROF_COUNTER_CODEC_ATTEMPTS,
-                                            types.PROF_ENTITY_COMMIT,
-                                            kind_id,
-                                            1u64,
-                                        )
-                                        prof.count(
-                                            types.PROF_COUNTER_CODEC_KEPT,
-                                            types.PROF_ENTITY_COMMIT,
-                                            kind_id,
-                                            1u64,
-                                        )
-                                    },
-                                    Zstd1Rejected => {
-                                        prof.count(
-                                            types.PROF_COUNTER_CODEC_ATTEMPTS,
-                                            types.PROF_ENTITY_COMMIT,
-                                            kind_id,
-                                            1u64,
-                                        )
-                                        prof.count(
-                                            types.PROF_COUNTER_CODEC_REJECTED,
-                                            types.PROF_ENTITY_COMMIT,
-                                            kind_id,
-                                            1u64,
-                                        )
-                                    },
-                                    Zstd1Skipped => (),
-                                }
-                            }
-                        } else {
-                            ran.draft.frame = Some(Detached(take raw))
-                        }
-                    },
+            let buffer = journal.group_buffer(group)
+            let slot = manifest.disk_read_buffer(n)?
+            let input = cell.with(
+                buffer,
+                (start, n, take slot),
+                fn(mut active: Bytes, take span: (u64, u64, Bytes)) -> Bytes {
+                    let (at, size, take empty) = take span
+                    let mut out = take empty
+                    list.append(mut out, list.slice(active, at, at + size))
+                    list.truncate(mut active, at)
+                    take out
+                },
+            )
+            let raw = encode_for_admission(directory, take input)?
+            let size = list.len(raw)
+            cell.with(
+                buffer,
+                take raw,
+                fn(mut active: Bytes, take bytes_out: Bytes) {
+                    list.append(mut active, bytes_out)
+                },
+            )
+            ran.draft.frame = Some(InGroup(size))
+        },
+        Some(Detached(take raw)) => {
+            let encoded = if list.len(raw) > journal.group_limit(group) {
+                let mut out = take raw
+                render_large_commit(directory, mut out, false)?
+                if compress {
+                    render_large_commit(directory, mut out, true)?
                 }
+                take out
+            } else if list.capacity(raw) <= journal.LOG_UNIT_CHUNK
+                && list.capacity(raw) <= journal.group_limit(group) {
+                encode_for_admission(directory, take raw)?
+            } else {
+                let mut slot = manifest.disk_read_buffer(list.len(raw))?
+                list.append(mut slot, raw)
+                encode_for_admission(directory, take slot)?
             }
-        }
+            ran.draft.frame = Some(Detached(take encoded))
+        },
     }
-    put_journal_zstd(mut db, take zstd)
+    Ok(())
 }

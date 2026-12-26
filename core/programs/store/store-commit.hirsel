@@ -737,7 +737,6 @@ fn settle_draft(
     mut publication: CommitPublication,
 ) -> Result[Option[StoreCapacity], Error] waits {
     let staged_bytes = dir_batch_staged_bytes(db)
-    let mut compressed = false
     let mut needs_room = false
     let check_info: Option[(u64, u64, u64, u64)] = match view ran.draft.frame {
         Some(raw) => match view db.mode {
@@ -757,17 +756,8 @@ fn settle_draft(
     }
     if let Some((uncovered, inflight, limit, size)) = check_info {
         needs_room = inflight > db.limits.frame - size
-        if needs_room || option.is_some(txn.journal_refusal(uncovered, size, limit)) {
-            compress_draft_frame(mut db, mut ran)
-            compressed = true
-            let Some(framed) = view ran.draft.frame else {
-                fail("store: compression lost a journal frame")
-            }
-            let actual = format.frame_length(framed)
-            if let Some(overflow) = txn.journal_refusal(uncovered, actual, limit) {
-                return Ok(Some(Journal(overflow)))
-            }
-            needs_room = inflight > db.limits.frame - actual
+        if let Some(overflow) = txn.journal_refusal(uncovered, size, limit) {
+            return Ok(Some(Journal(overflow)))
         }
     }
     if let BatchActive(active) = view db.turn_batch {
@@ -811,9 +801,6 @@ fn settle_draft(
             wait_for_frame_room(mut db, ran.draft.frame)?
         }
         let checked = prepare_run_commit_into(mut db, i, mut ran, mut reserves, mut publication)?
-        if option.is_none(checked) && is_disk(db) && !compressed {
-            compress_draft_frame(mut db, mut ran)
-        }
         return Ok(checked)
     }
     match candidate_for_admission(mut db, i, mut ran) {
@@ -850,9 +837,6 @@ fn settle_draft(
     if option.is_none(checked) {
         if needs_room {
             wait_for_frame_room(mut db, ran.draft.frame)?
-        }
-        if is_disk(db) && !compressed {
-            compress_draft_frame(mut db, mut ran)
         }
     }
     Ok(checked)
@@ -1110,9 +1094,6 @@ fn try_admit_direct_overwrite(
             prof.REASON_COMMIT,
         )
     }
-    if is_disk(db) {
-        compress_draft_frame(mut db, mut draft)
-    }
     let room = match view draft.draft.frame {
         Some(_) if dir_batch_staging_active(db) => None,
         Some(raw) => match reserve_entry_room(db, format.frame_length(raw)) {
@@ -1131,6 +1112,21 @@ fn admit_draft_step(
     mut reserves: InlineReserves,
     mut publication: CommitPublication,
 ) -> CommitAdmit waits {
+    match size_directory_commit(db, mut draft) {
+        Ok(()) => (),
+        Error(Full(problem)) => return CommitOverLimit(problem),
+        Error(Poisoned(Closed)) => {
+            // A prefetched request can be dropped just before the worker
+            // reports an earlier write failure. Drain through its terminal ack.
+            loop forever {
+                let ack = journal_receive(db)
+                if let Error(take cause) = journal_ack(mut db, take ack) {
+                    return CommitBeforeError(take cause)
+                }
+            }
+        },
+        Error(take problem) => return CommitBeforeError(take problem),
+    }
     if let Some(take fast) = try_admit_direct_overwrite(mut db, i, mut draft, mut reserves) {
         return take fast
     }

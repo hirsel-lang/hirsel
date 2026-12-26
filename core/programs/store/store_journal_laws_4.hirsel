@@ -1759,44 +1759,229 @@ fn journal_inline_frames_match_general_encoder() {
                 }
             }
         }
+        if variant % 3 == 0 {
+            pages.push_data_row(
+                mut draft.ops,
+                format.DataOp(
+                    key: b"trim",
+                    value: None,
+                    prior: None,
+                    trim: Some(format.JournalTrim(floor: 0x0102030405060708, dropped: 31337)),
+                ),
+            )
+        }
+        if variant % 5 == 0 {
+            pages.push_data_row(
+                mut draft.stream_ops,
+                format.DataOp(
+                    key: b"",
+                    value: Some(PageValue(b"control")),
+                    prior: None,
+                    trim: None,
+                ),
+            )
+        }
+        if variant % 7 == 0 {
+            let mut edits: List[format.KeyedEdit] = list.new()
+            list.push(
+                mut edits,
+                format.KeyedEdit(tree: format.CLAIMS, key: b"claim", value: Some(b"v")),
+            )
+            list.push(
+                mut edits,
+                format.KeyedEdit(tree: format.CLAIMS, key: b"removed", value: None),
+            )
+            draft
+                .keyed = Some(box
+                .new(format.KeyedDraft(edits: take edits, after: format.no_keyed_credit())))
+        }
         draft.ops.arena = Some(b"abcde")
         draft.stream_ops.arena = Some(b"98765")
         draft.order = result.unwrap(pages.data_order(draft.ops))
         let mut expected: Bytes = b"prior"
         let mut actual = clone(expected)
-        let size = option.unwrap(inline_frame_size(draft, base))
-        result
-            .unwrap(write_prepared_frame(
-            mut expected,
-            mut draft,
-            base,
-            ci,
-            4096,
-            1,
-            5,
-            4096,
-            Some(4096),
-            false,
-        ))
-        draft.frame = None
+        let layout = commit_layout(draft, base)
+        assert(option.is_none(layout.lookup))
+        let size = layout.size
+        let sealed = result.unwrap(encode_prepared(mut draft, base, ci, 1, 5, 4096))
+        list.append(mut expected, sealed)
         let framed = result
-            .unwrap(write_inline_frame(
+            .unwrap(stage_group_draft(
             mut actual,
-            InlineFrame(
+            GroupDraft(
                 prepared: take draft,
+                layout: take layout,
+                ci,
                 start: 5,
-                size,
-                limit: 4096,
-                single: false,
-                branch: ci.id.branch,
-                version: ci.id.version,
-                at: ci.at,
+                available: 4096,
+                frame_limit: 4096,
+                group_limit: 4096,
+                single_hint: false,
             ),
         ))
+        assert(size == list.len(actual) - 5)
+        let end = list.len(actual)
+        journal.encode_group_commit(mut actual, 5, end)
+        let ctx = format.DiskContext(store: ci.id.store, role: 2, seq: 1)
+        list.reserve(mut actual, format.BINDING_BYTES)
+        result.unwrap(format.seal_frame_at(mut actual, 5, ctx, 5))
         assert(actual == expected)
         let Some(InGroup(n)) = framed.frame else {
             fail("inline group detached")
         }
         assert(n == list.len(expected) - 5)
     }
+}
+
+fn journal_wire_trial(
+    tasks: Tasks,
+    funded: bool,
+    group: u32,
+    drain: bool,
+) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(1000, 0)
+    let r = provide.random(4217)
+    let (d, mount) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(4217), 8388608)
+    let mut options = journal_crash_options()
+    let threshold = law_zstd1_encoder_bytes() + 117968
+    options.resident_limit = if funded {
+        threshold
+    } else {
+        threshold - 1
+    }
+    options.group_bytes = group
+    options.checkpoint_bytes = 1048576
+    let mut db = open_funded_with(
+        tasks,
+        d,
+        c,
+        r,
+        options,
+        scoped fn(
+            t: Tasks,
+            grant: u64,
+            take start: journal.LogUnitStart,
+        ) -> Result[Task[Result[(), Error]], (Capacity, journal.LogUnitStart)] {
+            let codec = if funded {
+                threshold
+            } else {
+                0u64
+            }
+            assert(grant == journal.log_unit_grant(int.widen(group)) + codec)
+            journal.spawn_log(t, grant, take start)
+        },
+    )?
+    let schema = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    durable(mut db, schema)?
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    assert(manage_journal_groups(mut db))
+    let start = file_end(db)
+    let seq = file_seq(db)
+    let ctx = format.DiskContext(store: db.store, role: 2, seq)
+    let mut expected: Bytes = list.new()
+    let mut encoder = manifest.journal_zstd_encoder()
+    let mut last = schema
+    let widths = [9u64, 16384u64, 8u64, 890u64, 31u64]
+    for k in 0u64 .. 5 {
+        let value = mixed_value(int.narrow(k + 1), widths[k])
+        let offset = start + list.len(expected)
+        let edit = run(
+            mut db,
+            None,
+            (copy_env(rows), k, copy_env(value)),
+            fn(mut tx, input) -> Result[(), Error] {
+                put(mut tx, input.0, input.1, input.2)
+            },
+        )?
+        let Committed(done) = edit else {
+            fail("wire trial refused")
+        }
+        last = done.ticket
+        let mut stored: Bytes = list.new()
+        list.put_word_le(mut stored, rows.readers.current)
+        result.unwrap(std.codec.encode(std.codec.of_bytes(), mut stored, value))
+        let mut ops = pages.new_data_rows()
+        pages.push_data_row(
+            mut ops,
+            format.DataOp(
+                key: catalog.logical_key(rows.id, types.key_word(k))?,
+                prior: Some(0u32),
+                trim: None,
+                value: Some(PageValue(take stored)),
+            ),
+        )
+        let plain = types
+            .capacity(encode_staged(
+            option.unwrap(done.info),
+            None,
+            None,
+            None,
+            mut ops,
+            InOrder,
+            pages.NO_FRAME_TAIL,
+            pages.new_data_rows(),
+            None,
+            seq,
+            offset,
+            FRAME_LIMIT,
+        ))?
+        if funded && (k == 1 || k == 3) {
+            assert(manifest.try_compress_commit_zstd1(
+                mut encoder,
+                list.slice(plain, 16, list.len(plain)),
+            ))
+            let packed = types.capacity(format.disk_seal(ctx, offset, 0x0014, 1, encoder.out))?
+            list.append(mut expected, packed)
+        } else {
+            list.append(mut expected, plain)
+        }
+        assert(file_seq(db) == seq && file_end(db) == start + list.len(expected))
+    }
+    let head = version(snapshot(db))
+    if group == 65536 {
+        assert(!ticket_acknowledged(db, last)?)
+        assert(queue_accounting(disk_state(db)).inflight == list.len(expected))
+    }
+    if drain {
+        close_without_cut(take db)?
+    } else {
+        durable(mut db, last)?
+        assert(ticket_acknowledged(db, last)?)
+        assert(queue_accounting(disk_state(db)).inflight == 0)
+        drop(take db)
+    }
+    let wal = manifest.disk_read_file(d, manifest.journal_path(seq, "")?, 1048576)?
+    assert(list.slice(wal, start, start + list.len(expected)) == expected)
+    let image = sim_disk_unmount(take d, take mount)
+    for keep in [false, true] {
+        let (
+            root,
+            disk,
+        ) = sim_disk_mount(tasks, c, csim_persist(image, keep), std.sim.world.plan(4218), 8388608)
+        options.create = false
+        let mut back = open_funded(tasks, root, c, r, options)?
+        let restored = table(mut back, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+        let snap = snapshot(back)
+        assert(version(snap) == head)
+        let rd = reader(back)?
+        for k in 0u64 .. 5 {
+            assert(get(rd, snap, restored, k)? == Some(mixed_value(int.narrow(k + 1), widths[k])))
+        }
+        assert(option.is_none(get(rd, snap, restored, 5)?))
+        drop(take rd)
+        drop(take snap)
+        close(take back)?
+        let _ = sim_disk_unmount(take root, take disk)
+    }
+    Ok(())
+}
+
+@test
+fn journal_deferred_wire_and_reopen(tasks: Tasks) -> Result[(), Error] waits {
+    for funded in [false, true] {
+        journal_wire_trial(tasks, funded, 65536, false)?
+        journal_wire_trial(tasks, funded, 65536, true)?
+        journal_wire_trial(tasks, funded, 256, false)?
+    }
+    Ok(())
 }
