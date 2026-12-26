@@ -9,12 +9,21 @@ pub type SystemTarget =
     | ObjC(receivers: List[String], class_method: bool, selector: String)
     | CallbackOrOwner(entry: String)
 
+pub type WaylandExtension {
+    role: u64,
+    name: String,
+    requests: List[(String, String)],
+    events: List[(String, String)],
+}
+
 pub type SystemEntry {
     key: String,
     operation: u64,
     target: SystemTarget,
     signature: String,
     shapes: List[String],
+    operands: List[String],
+    extensions: List[WaylandExtension],
     returns: String,
 }
 
@@ -30,8 +39,31 @@ type SystemImport {
     name: Bytes,
 }
 
-type SystemPlan {
+type AppleDirectOp: key = CreateDevice | ReleaseDevice
+
+type CallbackHeader: key = NoCallbacks | PipewireCallbacks | AudioCallback | WaylandCallback
+
+type ProjectionFamily: key =
+    NoProjection
+    | VulkanTable
+    | ObjcTable
+    | VulkanPacket
+    | WaylandPacket
+    | XkbPacket
+    | ObjcTyped
+
+type OwnerBinding {
     header: String,
+    operation: u64,
+    cells: List[String],
+    callbacks: CallbackHeader,
+    projection: ProjectionFamily,
+}
+
+type SystemDispatch = LinuxDirect | AppleDirect(AppleDirectOp) | Owner(OwnerBinding)
+
+type SystemPlan {
+    dispatch: SystemDispatch,
     entries: List[SystemEntry],
     imports: List[SystemImport],
     libraries: List[String],
@@ -39,7 +71,6 @@ type SystemPlan {
 
 pub opaque type SystemLink {
     machine: Machine,
-    catalog: String,
     plans: Map[String, SystemPlan],
     homes: Map[Bytes, String],
 }
@@ -112,18 +143,70 @@ fn optional_text(item: std.json.Json, key: String) -> String {
     }
 }
 
-fn objc_receivers(item: std.json.Json) -> Result[List[String], ArchiveError] {
-    let Some(Arr(names)) = std.json.field(item, "receivers") else {
-        return Error(Refusal("missing ObjC receivers"))
+fn catalog_strings(item: std.json.Json, key: String) -> Result[List[String], ArchiveError] {
+    let Some(Arr(names)) = std.json.field(item, key) else {
+        return Error(Refusal("missing System array \(key)"))
     }
-    let mut receivers: List[String] = []
+    let mut values: List[String] = []
     for name in names {
         let Some(t) = std.json.as_text(name) else {
-            return Error(Refusal("invalid ObjC receiver"))
+            return Error(Refusal("invalid System string in \(key)"))
         }
-        list.push(mut receivers, clone(t))
+        list.push(mut values, clone(t))
     }
-    Ok(take receivers)
+    Ok(take values)
+}
+
+fn catalog_messages(
+    extension: std.json.Json,
+    key: String,
+) -> Result[List[(String, String)], ArchiveError] {
+    let Some(Arr(messages)) = std.json.field(extension, key) else {
+        return Error(Refusal("missing Wayland messages"))
+    }
+    let mut result: List[(String, String)] = []
+    for message in messages {
+        let Some(Str(name)) = std.json.array_get(message, 0) else {
+            return Error(Refusal("missing Wayland message name"))
+        }
+        let Some(Str(signature)) = std.json.array_get(message, 1) else {
+            return Error(Refusal("missing Wayland message signature"))
+        }
+        let sig = text.as_string(signature)
+        if string.byte_len(sig) > 8 || key == "events" && string.contains(sig, "n") {
+            return Error(Refusal("unsupported Wayland extension signature"))
+        }
+        list.push(mut result, (clone(text.as_string(name)), clone(sig)))
+    }
+    Ok(take result)
+}
+
+fn catalog_extensions(upload: std.json.Json) -> Result[List[WaylandExtension], ArchiveError] {
+    let Some(Arr(extensions)) = std.json.field(upload, "extensions") else {
+        return Error(Refusal("missing Wayland extensions"))
+    }
+    let mut result: List[WaylandExtension] = []
+    let mut seen = 0u64
+    for extension in extensions {
+        let role = catalog_number(extension, "role")?
+        if role < 400 || role > 406 || (seen & (1u64 << (role - 400))) != 0 {
+            return Error(Refusal("invalid Wayland extension role"))
+        }
+        seen |= 1u64 << (role - 400)
+        list.push(
+            mut result,
+            WaylandExtension(
+                role: role,
+                name: catalog_text(extension, "name")?,
+                requests: catalog_messages(extension, "requests")?,
+                events: catalog_messages(extension, "events")?,
+            ),
+        )
+    }
+    if seen != 127 {
+        return Error(Refusal("incomplete Wayland extensions"))
+    }
+    Ok(take result)
 }
 
 fn system_entry(
@@ -163,7 +246,7 @@ fn system_entry(
             slot: catalog_number(item, "slot")?,
         ),
         "ObjC" => ObjC(
-            receivers: objc_receivers(item)?,
+            receivers: catalog_strings(item, "receivers")?,
             class_method: std.json.bool_field(item, "classMethod")
                 ?=> |_| Refusal("missing ObjC classMethod"),
             selector: if let Ok(take selector) = std.json.text_field(item, "selector") {
@@ -192,12 +275,23 @@ fn system_entry(
         Ok(id) => id,
         Error(_) => 0u64,
     }
+    let operands = if target == "aarch64-apple-darwin" && operation != 0 {
+        catalog_strings(item, "operands")?
+    } else {
+        []
+    }
     Ok(SystemEntry(
         key: clone(name),
         operation: operation,
         target: take call,
         signature: optional_text(item, "signature"),
         shapes: take shapes,
+        operands: take operands,
+        extensions: if name == "ProtocolUpload" {
+            catalog_extensions(item)?
+        } else {
+            []
+        },
         returns: optional_text(item, "returns"),
     ))
 }
@@ -232,37 +326,45 @@ fn packet_operation(provider: std.json.Json, binding: String, id: u64) -> bool {
     false
 }
 
-fn header_entries(provider: String, binding: String) -> List[String] {
+fn direct_binding(
+    target: String,
+    provider: String,
+    binding: String,
+) -> Option[(SystemDispatch, List[String])] {
     if provider == "gfx/vulkan@0" {
-        return match binding {
-            "xkbcommon.xkb_context_new" => ["xkb_context_new"],
-            "xkbcommon.xkb_context_unref" => ["xkb_context_unref"],
-            "xkbcommon.xkb_state_key_get_utf32" => ["xkb_state_key_get_utf32"],
-            "wayland-client.wl_display_connect" => ["wl_display_connect"],
-            "wayland-client.wl_display_disconnect" => ["wl_display_disconnect"],
-            "wayland-client.wl_display_get_fd" => ["wl_display_get_fd"],
-            "vulkan.vkCmdSetDepthBias" => ["vkCmdSetDepthBias"],
-            _ => [],
+        let entry = match binding {
+            "xkbcommon.xkb_context_new" => "xkb_context_new",
+            "xkbcommon.xkb_context_unref" => "xkb_context_unref",
+            "xkbcommon.xkb_state_key_get_utf32" => "xkb_state_key_get_utf32",
+            "wayland-client.wl_display_connect" => "wl_display_connect",
+            "wayland-client.wl_display_disconnect" => "wl_display_disconnect",
+            "wayland-client.wl_display_get_fd" => "wl_display_get_fd",
+            "vulkan.vkCmdSetDepthBias" => {
+                if target != "x86_64-unknown-linux-gnu" {
+                    return None
+                }
+                "vkCmdSetDepthBias"
+            },
+            _ => return None,
         }
+        return Some((LinuxDirect, [take entry]))
     }
     if provider == "gfx/metal@1" {
         return match binding {
-            "Metal.MTLCreateSystemDefaultDevice" => [
-                "MTLCreateSystemDefaultDevice",
-                "objc_release",
-            ],
-            "objc.release.device" => ["objc_release"],
-            "AppKit.NSView.bounds" => ["NSView", "bounds"],
-            "QuartzCore.CAMetalLayer.setDrawableSize" => ["CAMetalLayer", "setDrawableSize:"],
-            _ => [],
+            "Metal.MTLCreateSystemDefaultDevice" => Some((
+                AppleDirect(CreateDevice),
+                ["MTLCreateSystemDefaultDevice", "objc_release"],
+            )),
+            "objc.release.device" => Some((AppleDirect(ReleaseDevice), ["objc_release"])),
+            _ => None,
         }
     }
-    []
+    None
 }
 
 fn implicit_entries(binding: String) -> List[String] {
     if string.starts_with(binding, "pipewire-0.3.pcm.") {
-        let mut keys = system_cells(10)
+        let mut keys = pipewire_cells()
         for key in [
             "Core.add_listener",
             "Core.get_registry",
@@ -325,7 +427,7 @@ fn binding_entries(
     target: String,
     providers: std.json.Json,
     binding: String,
-) -> Result[(String, List[SystemEntry]), ArchiveError] {
+) -> Result[(SystemDispatch, List[SystemEntry]), ArchiveError] {
     let Obj(all) = providers else {
         return Error(Refusal("invalid System providers"))
     }
@@ -339,36 +441,50 @@ fn binding_entries(
         if catalog_text(p.value, "platform")? != platform {
             continue
         }
-        let mut keys = header_entries(provider, binding)
         let Some(bindings) = std.json.field(p.value, "bindings") else {
             continue
         }
         let Some(Obj(entries)) = std.json.field(p.value, "entries") else {
             continue
         }
-        let mut header = ""
-        if let Some(spec) = std.json.field(bindings, binding) {
-            header = catalog_text(spec, "header")?
+        let (take dispatch, take initial) = if let Some(spec) = std.json.field(bindings, binding) {
+            let owner = owner_binding(binding, catalog_text(spec, "header")?)?
+            let mut keys: List[String] = []
             add_dependency(mut keys, optional_text(spec, "entry"))
-            for key in system_cells(system_binding(binding)) {
+            for key in owner.cells {
                 add_dependency(mut keys, key)
             }
             for key in implicit_entries(binding) {
                 add_dependency(mut keys, key)
             }
-            for e in entries {
-                let key = text.as_string(e.key)
-                if binding == "objc.typed" {
-                    add_dependency(mut keys, key)
-                } else if let Ok(id) = std.json.u64_field(e.value, "id") {
-                    if packet_operation(p.value, binding, id) {
-                        add_dependency(mut keys, key)
+            match owner.projection {
+                ObjcTyped => {
+                    for e in entries {
+                        add_dependency(mut keys, text.as_string(e.key))
                     }
                 }
+                VulkanPacket | WaylandPacket | XkbPacket => {
+                    for e in entries {
+                        if let Ok(
+                            id,
+                        ) = std.json.u64_field(
+                            e.value,
+                            "id",
+                        ) && packet_operation(p.value, binding, id) {
+                            add_dependency(mut keys, text.as_string(e.key))
+                        }
+                    }
+                }
+                NoProjection | VulkanTable | ObjcTable => {}
             }
-        } else if list.is_empty(keys) {
-            continue
+            (Owner(take owner), take keys)
+        } else {
+            let Some(take direct) = direct_binding(target, provider, binding) else {
+                continue
+            }
+            take direct
         }
+        let mut keys = take initial
         let index = std.json.index(entries)
         let mut result: List[SystemEntry] = []
         let mut i = 0u64
@@ -398,7 +514,7 @@ fn binding_entries(
         if list.is_empty(result) {
             return Error(unknown_binding(binding))
         }
-        return Ok((take header, take result))
+        return Ok((take dispatch, take result))
     }
     Error(unknown_binding(binding))
 }

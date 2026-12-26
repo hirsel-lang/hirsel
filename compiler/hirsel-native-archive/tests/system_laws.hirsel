@@ -70,7 +70,12 @@ fn wayland_interfaces() -> List[(u64, String)] {
 }
 
 fn linux_catalog(d: Dir, catalog: String, target: String) waits {
-    let table = reviewed_lists(d, target, ["vulkan", "wayland-client", "xkbcommon", "pipewire-0.3"])
+    let names: List[String] = ["vulkan", "wayland-client", "xkbcommon", "pipewire-0.3"]
+    let table = reviewed_lists(d, target, names)
+    catalog_dispatch(table, catalog, names)
+    if target == "aarch64-unknown-linux-gnu" {
+        rejected_direct(table, catalog, "vulkan.vkCmdSetDepthBias", ["vulkan"])
+    }
     let audio = SystemRow(
         context: "audio",
         system: ["pipewire-0.3"],
@@ -284,6 +289,132 @@ fn wayland_projection(text: Bytes, data: Bytes, table: u64, cells: Map[Bytes, u6
     }
 }
 
+fn catalog_call(id: String, header: String) -> NativeFunction {
+    let Some((params, suffix)) = string.split_once(header, ")") else {
+        fail(header)
+    }
+    let mut args: List[NativeArg] = []
+    let mut from = 0u64
+    while let Some((field, next)) = string.next_split(params, from, ", ") {
+        from = next
+        let Some((name, t)) = string.split_once(field, ": ") else {
+            fail(field)
+        }
+        if string.starts_with(t, "Foreign[") {
+            continue
+        }
+        let arg = if string.starts_with(t, "foreign.Ptr[") {
+            Handle(kind: clone(t), release: string.starts_with(name, "take "))
+        } else if t == "Bytes" || string.starts_with(t, "List[") {
+            Loan
+        } else {
+            match t {
+                "u32" => Word(float: 0, width: 4),
+                "u64" => Word(float: 0, width: 8),
+                _ => fail(field),
+            }
+        }
+        list.push(mut args, take arg)
+    }
+    let output = if let Some(rest) = string.strip_prefix(suffix, " -> Option[") {
+        let Some(kind) = string.strip_suffix(rest, "] waits") else {
+            fail(header)
+        }
+        NewHandle(kind: clone(kind))
+    } else {
+        match suffix {
+            "" | " waits" => NoResult,
+            " -> i32" | " -> i32 waits" => Integer(width: 4, signed: true),
+            " -> u8" | " -> u8 waits" => Integer(width: 1, signed: false),
+            _ => fail(header),
+        }
+    }
+    NativeFunction(
+        symbol: clone(string.as_bytes(id)),
+        lane: 1,
+        waits: string.ends_with(suffix, " waits"),
+        args: take args,
+        result: take output,
+    )
+}
+
+fn catalog_dispatch(table: SystemLists, catalog: String, libraries: List[String]) {
+    let apple = table.target == "aarch64-apple-darwin"
+    let platform = if apple {
+        "darwin"
+    } else {
+        "linux"
+    }
+    let mut ids: List[String] = []
+    let mut functions: List[NativeFunction] = []
+    let mut bindings: Map[u64, String] = map.new()
+    region r {
+        let Ok(doc) = std.json.parse(r, clone(catalog)) else {
+            fail("catalog")
+        }
+        let Some(Obj(providers)) = std.json.field(doc, "providers") else {
+            fail("providers")
+        }
+        for provider in providers {
+            if result.unwrap(std.json.text_field(provider.value, "platform")) != platform {
+                continue
+            }
+            let Some(Obj(specs)) = std.json.field(provider.value, "bindings") else {
+                fail("bindings")
+            }
+            for spec in specs {
+                let id = text.as_string(spec.key)
+                let header = result.unwrap(std.json.text_field(spec.value, "header"))
+                map.insert(mut bindings, list.len(ids), clone(id))
+                list.push(mut ids, clone(id))
+                list.push(mut functions, catalog_call(id, header))
+            }
+        }
+    }
+    let row = SystemRow(context: "catalog", system: clone(libraries), bindings: take ids)
+    let link = reviewed_link(table, catalog, [take row])
+    let mut p = placement(link.machine)
+    let mut d = roomy()
+    let offsets = match system_calls(mut p, functions, bindings, link, "catalog", mut d) {
+        Ok(take calls) => take calls,
+        Error(Refusal(why)) => fail(why),
+        Error(_) => fail("catalog ledger"),
+    }
+    let (text, data) = linked(p)
+    for at in offsets {
+        assert(data[at + 32] == 3)
+        let thunk = list.word_le::[u64](data, at) - TEXT()
+        if link.machine == X86_64 {
+            assert(list.slice(text, thunk, thunk + 6) == b"\x49\x89\xf3\x48\x8d\x35")
+        } else {
+            assert(list.word_le::[u32](text, thunk + 12) == 0xd61f0200)
+        }
+    }
+}
+
+fn rejected_direct(table: SystemLists, catalog: String, id: String, take libraries: List[String]) {
+    let row = SystemRow(context: "unsupported", system: take libraries, bindings: [clone(id)])
+    let Error(
+        Refusal(why),
+    ) = check_system_imports([], [], map.new(), table, catalog, [take row]) else {
+        fail("admitted unsupported direct header \(id)")
+    }
+    assert(why == "FFI-3: unknown System binding \(id) for this target")
+}
+
+fn system_golden(p: Placement, text: Bytes, data: Bytes, expected: String) {
+    let mut golden = clone(data)
+    list.append(mut golden, text)
+    for (symbol, cell) in p.imports {
+        list.append(mut golden, symbol)
+        list.put_word_le(mut golden, cell)
+    }
+    let digest = std.sha256.hex(golden)
+    if digest != expected {
+        fail("unexpected System image \(digest)")
+    }
+}
+
 fn graphics_calls(mut p: Placement, link: SystemLink, all: bool) {
     let mut d = roomy()
     let mut ids: List[String] = ["vulkan.session.open", "vulkan.packet"]
@@ -344,6 +475,21 @@ fn graphics_calls(mut p: Placement, link: SystemLink, all: bool) {
         Error(_) => fail("graphics ledger"),
     }
     let (text, data) = linked(p)
+    let expected = if p.machine == X86_64 {
+        if all {
+            "77f568dff65b19997e5ea1df8bf37e30714a2cacc57b8091faf69a96015bb944"
+        } else {
+            "09ffa7565a9d95797dd0816c4f031960a7741d3afa308d66bf49dfe246f02e4b"
+        }
+    } else {
+        if all {
+            "b707aa8a2bdfdb9e7aa745418909e2fc816bdee3a32a37dd887c5255b7fa356b"
+        } else {
+            "5e7319f9afd0fec41d09228512b8d3eecbf1acbf8d74d92288aea5da924a5c39"
+        }
+    }
+    system_golden(p, text, data, expected)
+
     let mut cells: Map[Bytes, u64] = map.new()
     for (name, at) in p.imports {
         assert(!map.contains(cells, name))
@@ -468,11 +614,20 @@ fn direct_calls(table: SystemLists, catalog: String) {
         "wayland-client.wl_display_connect",
         "wayland-client.wl_display_get_fd",
         "wayland-client.wl_display_disconnect",
+        "xkbcommon.xkb_context_new",
+        "xkbcommon.xkb_context_unref",
+        "xkbcommon.xkb_state_key_get_utf32",
     ]
     let link = reviewed_link(
         table,
         catalog,
-        [SystemRow(context: "direct", system: ["wayland-client"], bindings: clone(ids))],
+        [
+            SystemRow(
+                context: "direct",
+                system: ["wayland-client", "xkbcommon"],
+                bindings: clone(ids),
+            ),
+        ],
     )
     let mut bindings: Map[u64, String] = map.new()
     for i in 0u64 .. list.len(ids) {
@@ -504,6 +659,27 @@ fn direct_calls(table: SystemLists, catalog: String) {
             args: [Handle(kind: "display", release: true)],
             result: NoResult,
         ),
+        NativeFunction(
+            symbol: b"xkb_new",
+            waits: true,
+            lane: 1,
+            args: [Word(float: 0, width: 4)],
+            result: NewHandle(kind: "xkb"),
+        ),
+        NativeFunction(
+            symbol: b"xkb_drop",
+            waits: true,
+            lane: 1,
+            args: [Handle(kind: "xkb", release: true)],
+            result: NoResult,
+        ),
+        NativeFunction(
+            symbol: b"xkb_utf32",
+            waits: true,
+            lane: 1,
+            args: [Handle(kind: "xkb", release: false), Word(float: 0, width: 4)],
+            result: Integer(width: 4, signed: false),
+        ),
     ]
     assert(result.is_err(foreign_calls(mut p, calls, "archive", mut d)))
     let Ok(offsets) = system_calls(mut p, calls, bindings, link, "direct", mut d) else {
@@ -515,6 +691,9 @@ fn direct_calls(table: SystemLists, catalog: String) {
                 (b"wl_display_connect", 0),
                 (b"wl_display_get_fd", 8),
                 (b"wl_display_disconnect", 16),
+                (b"xkb_context_new", 24),
+                (b"xkb_context_unref", 32),
+                (b"xkb_state_key_get_utf32", 40),
             ],
     )
     let (text, data) = linked(p)
@@ -597,6 +776,14 @@ fn apple_catalog(d: Dir, catalog: String) waits {
     let mut libraries: List[String] = clone(names)
     list.push(mut libraries, "CoreAudio")
     let table = reviewed_lists(d, "aarch64-apple-darwin", libraries)
+    catalog_dispatch(table, catalog, libraries)
+    rejected_direct(table, catalog, "AppKit.NSView.bounds", ["AppKit", "objc"])
+    rejected_direct(
+        table,
+        catalog,
+        "QuartzCore.CAMetalLayer.setDrawableSize",
+        ["QuartzCore", "objc"],
+    )
     let link = reviewed_link(
         table,
         catalog,
@@ -774,6 +961,13 @@ fn apple_calls(link: SystemLink, typed: bool) {
         assert(map.contains(slots, name) == typed)
     }
     let (text, data) = linked(p)
+    let expected = if typed {
+        "a3e1e41815fde3c037d2f85b9608f4c3da121d136965229e5f73a55664039ffe"
+    } else {
+        "8e0249ec8386edf4650e5ebc92c67657df7c3d6cdf89fb8b954af08aac43c53e"
+    }
+    system_golden(p, text, data, expected)
+
     let mut pages: Map[u64, u64] = map.new()
     for fixup in p.fixups {
         match fixup {

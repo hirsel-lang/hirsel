@@ -51,13 +51,13 @@ fn empty_slots() -> Slots {
     Slots(got: map.new(), imported: map.new(), stubs: map.new())
 }
 
-fn apple_header_matches(f: NativeFunction, id: String) -> bool {
+fn apple_header_matches(f: NativeFunction, op: AppleDirectOp) -> bool {
     if !f.waits {
         return false
     }
-    match (id, view f.result) {
-        ("Metal.MTLCreateSystemDefaultDevice", NewHandle(..)) => list.is_empty(f.args),
-        ("objc.release.device", NoResult) => {
+    match (op, view f.result) {
+        (CreateDevice, NewHandle(..)) => list.is_empty(f.args),
+        (ReleaseDevice, NoResult) => {
             let Some(Handle(release: true, ..)) = list.first(f.args) else {
                 return false
             }
@@ -71,26 +71,21 @@ fn apple_header_matches(f: NativeFunction, id: String) -> bool {
 // handle contains the Metal object itself. Only a session goes through system_owner.
 fn apple_device_thunk(
     mut p: Placement,
-    binding: String,
-    catalog: String,
+    op: AppleDirectOp,
     slots: Map[String, u64],
     mut d: Ledger,
 ) -> Result[u64, ArchiveError] {
-    let key = match binding {
-        "Metal.MTLCreateSystemDefaultDevice" => "MTLCreateSystemDefaultDevice",
-        "objc.release.device" => "objc_release",
-        _ => return Error(unknown_binding(binding)),
+    let key = match op {
+        CreateDevice => "MTLCreateSystemDefaultDevice",
+        ReleaseDevice => "objc_release",
     }
     let Some(slot) = map.get(slots, key) else {
         return Error(Refusal("missing system import \(key)"))
     }
-    if std.sha256.hex(string.as_bytes(catalog)) != SYSTEM_ABI_SHA256
-        || slot % 8 != 0
-        || slot >= list.len(p.data)
-        || list.len(p.data) - slot < 8 {
+    if slot % 8 != 0 || slot >= list.len(p.data) || list.len(p.data) - slot < 8 {
         return Error(Refusal("invalid direct System import \(key)"))
     }
-    let release = key == "objc_release"
+    let release = op == ReleaseDevice
     charge(
         mut d,
         15
@@ -138,10 +133,10 @@ fn reached_slots(
         let Some(plan) = map.get(link.plans, binding) else {
             return Error(unknown_binding(binding))
         }
-        let valid = if string.is_empty(plan.header) {
-            p.machine != AppleArm || apple_header_matches(functions[i], binding)
-        } else {
-            system_signature(functions[i], plan.header)
+        let valid = match view plan.dispatch {
+            LinuxDirect => true,
+            AppleDirect(op) => apple_header_matches(functions[i], op),
+            Owner(owner) => system_signature(functions[i], owner.header),
         }
         if !valid {
             return Error(Refusal("FFI-3: invalid System rows for \(binding)"))
@@ -153,7 +148,7 @@ fn reached_slots(
                     "System import \(item.key) collides with an archive definition",
                 ))
             }
-            if string.is_empty(plan.header) && p.machine != AppleArm {
+            if let LinuxDirect = view plan.dispatch {
                 continue
             }
             let at = got_slot(mut p, mut placed, None, item.name, mut d)?
@@ -189,6 +184,7 @@ pub fn system_calls(
     }
     let mut placed = empty_slots()
     let slots = reached_slots(mut p, mut placed, functions, bindings, link, mut d)?
+    let packets = retained_packets(link, bindings)
     let mut thunks: List[u64] = []
     for i in 0u64 .. list.len(functions) {
         let f = view functions[i]
@@ -197,13 +193,13 @@ pub fn system_calls(
             list.push(mut thunks, at)
             continue
         }
-        let at = if p.machine != AppleArm && system_binding(id) == 0 {
-            let Some(plan) = map.get(link.plans, id) else {
-                return Error(unknown_binding(id))
-            }
-            linux_header(mut p, mut placed, f, id, plan, mut d)?
-        } else {
-            system_thunk(mut p, id, link.catalog, slots, mut d)?
+        let Some(plan) = map.get(link.plans, id) else {
+            return Error(unknown_binding(id))
+        }
+        let at = match view plan.dispatch {
+            LinuxDirect => linux_header(mut p, mut placed, f, id, plan, mut d)?,
+            AppleDirect(op) => apple_device_thunk(mut p, op, slots, mut d)?,
+            Owner(owner) => system_thunk(mut p, id, owner, link, packets, slots, mut d)?,
         }
         if at >= list.len(p.text) {
             return Error(Refusal("missing System thunk for \(id)"))
