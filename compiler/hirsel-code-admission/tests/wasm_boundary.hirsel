@@ -809,7 +809,9 @@ fn wasm_session_phase_cleanup() -> Result[(), String] {
     if contained_wasm(mut s, mut ab, empty, mut out) != STATUS_OK || ab.count != 2 {
         return Error("abandon from suspended count \(ab.count)")
     }
-    if !wasm_session_is_reclaimed(s) || wasm_session_is_active(s) || wasm_session_is_suspended(s)
+    if !wasm_session_is_reclaimed(s)
+        || wasm_session_is_active(s)
+        || wasm_session_is_suspended(s)
         || wasm_session_live_count(s) != 0 {
         return Error("phase after abandon")
     }
@@ -856,7 +858,9 @@ fn wasm_session_phase_cleanup() -> Result[(), String] {
     if contained_wasm(mut s2, mut r2, empty, mut out) != STATUS_OK || r2.out != 42 {
         return Error("phase2 resume")
     }
-    if wasm_session_is_suspended(s2) || wasm_session_is_active(s2) || wasm_session_live_count(s2) != 1 {
+    if wasm_session_is_suspended(s2)
+        || wasm_session_is_active(s2)
+        || wasm_session_live_count(s2) != 1 {
         return Error("phase2 after resume")
     }
     let mut gm3 = wasm_host_frame_zero(OP_GUEST_SIZE)
@@ -984,24 +988,6 @@ fn boundary_runtime(raw: Bytes, m: WasmModule) -> Result[(), String] {
     if wasm_ledger_settle(mut tr, tr.armed - 9, true) != Some(1024) {
         return Error("ledger trap surcharge")
     }
-    // Target selection, reentrancy guard, and idle slot reuse across drop/discard.
-    let k0 = WasmInstanceKey(id: 0, generation: 0)
-    let k1 = WasmInstanceKey(id: 1, generation: 7)
-    if let Error(_) = wasm_select_target(0, false, k0) {
-        return Error("target task")
-    }
-    if let Error(_) = wasm_select_target(1, false, k0) {
-        return Error("target per call")
-    }
-    if let Error(_) = wasm_select_target(2, true, k1) {
-        return Error("target owned")
-    }
-    if let Ok(_) = wasm_select_target(0, true, k1) {
-        return Error("target task+key")
-    }
-    if let Ok(_) = wasm_select_target(2, false, k0) {
-        return Error("target owned no key")
-    }
     let mut rt_task = wasm_task_new(7, 2)
     let mut d = box_debit()
     let Some((0, count_fn)) = wasm_export_get(m, "hwl_count") else {
@@ -1010,9 +996,14 @@ fn boundary_runtime(raw: Bytes, m: WasmModule) -> Result[(), String] {
     match rt_task.state {
         SessionReclaimed => return Error("rt not live"),
         SessionLive(mut rt) => {
-            wasm_enter_guard(mut rt)?
-            if let Ok(_) = wasm_enter_guard(mut rt) {
-                return Error("reentrant guard")
+            rt.call = SessionRunning
+            let mut out: Bytes = list.new()
+            for op in [OP_INSTANTIATE, OP_CALL, OP_DROP_OWNED] {
+                let mut re = wasm_host_frame_zero(op)
+                if contained_wasm_live(mut rt, mut re, raw, mut out) != STATUS_FAIL
+                    || re.error_code != ERR_REENTRANT {
+                    return Error("reentrant operation \(op)")
+                }
             }
             wasm_leave_guard(mut rt)
             let Ok(take w0) = wasm_acquire(mut rt, 42, raw, m, 1048576, mut d) else {
@@ -1022,12 +1013,12 @@ fn boundary_runtime(raw: Bytes, m: WasmModule) -> Result[(), String] {
             wasm_set_fuel(mut w, 1000000)
             let _ = wasm_call(mut w, count_fn, list.new())
             let key = wasm_next_key(mut rt)
-            wasm_live_put(mut rt.live, key, 42, take w)
-            if let Ok(_) = wasm_drop_owned(mut rt, 99, 2, clone(key)) {
+            wasm_live_put(mut rt.live, key, 42, OwnedInstance, take w)
+            if let Ok(_) = wasm_drop_owned(mut rt, 99, OwnedInstance, key) {
                 return Error("drop wrong module")
             }
-            wasm_drop_owned(mut rt, 42, 2, clone(key))?
-            wasm_drop_owned(mut rt, 42, 2, clone(key))?
+            wasm_drop_owned(mut rt, 42, OwnedInstance, key)?
+            wasm_drop_owned(mut rt, 42, OwnedInstance, key)?
             let Ok(take w2) = wasm_acquire(mut rt, 42, raw, m, 1048576, mut d) else {
                 return Error("acquire 2")
             }
@@ -1067,6 +1058,118 @@ fn boundary_runtime(raw: Bytes, m: WasmModule) -> Result[(), String] {
     wasm_compute_retire(mut g)
     if wasm_compute_rest(g)? != (4, 0) {
         return Error("compute retired")
+    }
+    Ok(())
+}
+
+fn boundary_instance_modes(raw: Bytes, m: WasmModule) -> Result[(), String] {
+    let Some((0, count_fn)) = wasm_export_get(m, "hwl_count") else {
+        return Error("instance count export")
+    }
+    let empty: Bytes = list.new()
+    let mut out: Bytes = list.new()
+    let mut s = wasm_task_new(7, 2)
+    let mut invalid = wasm_host_frame_zero(OP_INSTANTIATE)
+    invalid.mode = 3
+    if contained_wasm(mut s, mut invalid, raw, mut out) != STATUS_FAIL
+        || invalid.error_code != ERR_MODE_MISMATCH {
+        return Error("unknown instance mode")
+    }
+    let mut owned = wasm_host_frame_zero(OP_CALL)
+    for actual in [2u8, 1u8, 0u8] {
+        let mut inst = wasm_host_frame_zero(OP_INSTANTIATE)
+        inst.module_id = 42
+        inst.mode = actual
+        if contained_wasm(mut s, mut inst, raw, mut out) != STATUS_OK {
+            return Error("instantiate mode \(actual)")
+        }
+        let mut call = wasm_host_frame_zero(OP_CALL)
+        call.module_id = inst.module_id
+        call.inst_id = inst.inst_id
+        call.inst_gen = inst.inst_gen
+        call.mode = actual
+        call.flags = if actual == 2 {
+            2u8
+        } else {
+            0u8
+        }
+        call.a = count_fn
+        call.result_tag = 2
+        call.fuel = 1000000
+        if actual != 1 {
+            if contained_wasm(mut s, mut call, empty, mut out) != STATUS_OK || call.out != 1 {
+                return Error("initial counter for mode \(actual)")
+            }
+        }
+        for requested in [0u8, 1u8, 2u8, 3u8] {
+            if actual != 2 || requested != 2 {
+                let mut drop_frame = inst
+                drop_frame.op = OP_DROP_OWNED
+                drop_frame.mode = requested
+                if contained_wasm(mut s, mut drop_frame, empty, mut out) != STATUS_FAIL
+                    || drop_frame.error_code != ERR_MODE_MISMATCH {
+                    return Error("drop mode \(requested) on \(actual)")
+                }
+            }
+            for flags in [0u8, 2u8] {
+                if requested == actual && flags == call.flags {
+                    continue
+                }
+                let mut bad = call
+                bad.mode = requested
+                bad.flags = flags
+                let expected = if requested == 0 && flags == 0 {
+                    ERR_DISCARDED
+                } else {
+                    ERR_MODE_MISMATCH
+                }
+                if contained_wasm(mut s, mut bad, empty, mut out) != STATUS_FAIL
+                    || bad.error_code != expected {
+                    return Error("call mode \(requested) flags \(flags) on \(actual)")
+                }
+            }
+        }
+        let mut wrong = call
+        wrong.module_id += 1
+        if contained_wasm(mut s, mut wrong, empty, mut out) != STATUS_FAIL
+            || wrong.error_code != ERR_DISCARDED {
+            return Error("wrong module for mode \(actual)")
+        }
+        let expected = if actual == 1 {
+            1u64
+        } else {
+            2u64
+        }
+        if contained_wasm(mut s, mut call, empty, mut out) != STATUS_OK || call.out != expected {
+            return Error("counter after refused operations for mode \(actual)")
+        }
+        if actual == 2 {
+            owned = call
+        } else if actual == 1 {
+            if contained_wasm(mut s, mut call, empty, mut out) != STATUS_FAIL
+                || call.error_code != ERR_DISCARDED {
+                return Error("per-call instance survived return")
+            }
+        }
+    }
+    if contained_wasm(mut s, mut owned, empty, mut out) != STATUS_OK || owned.out != 3 {
+        return Error("owned state changed alongside task instance")
+    }
+    let mut close = owned
+    close.op = OP_DROP_OWNED
+    if contained_wasm(mut s, mut close, empty, mut out) != STATUS_OK
+        || contained_wasm(mut s, mut close, empty, mut out) != STATUS_OK
+        || contained_wasm(mut s, mut owned, empty, mut out) != STATUS_FAIL
+        || owned.error_code != ERR_DISCARDED {
+        return Error("owned drop did not retire exactly once")
+    }
+    let mut task_call = wasm_host_frame_zero(OP_CALL)
+    task_call.module_id = 42
+    task_call.a = count_fn
+    task_call.result_tag = 2
+    task_call.fuel = 1000000
+    if contained_wasm(mut s, mut task_call, empty, mut out) != STATUS_OK || task_call.out != 3 {
+        return Error("owned drop disturbed task pin")
     }
     Ok(())
 }
@@ -1770,7 +1873,10 @@ fn boundary_replay_and_faults(raw: Bytes, m: WasmModule, tasks: Tasks) -> Result
         Ok(st) => st == STATUS_HOST_MEMORY,
         Error(_) => false
     }
-    if !inst_oom || wasm_session_is_active(s30) || wasm_session_is_reclaimed(s30) || wasm_session_live_count(s30) != 0 {
+    if !inst_oom
+        || wasm_session_is_active(s30)
+        || wasm_session_is_reclaimed(s30)
+        || wasm_session_live_count(s30) != 0 {
         return Error("FW30 instantiate refusal")
     }
     let mut bi_ok = wasm_host_frame_zero(OP_INSTANTIATE)
@@ -1806,7 +1912,10 @@ fn boundary_replay_and_faults(raw: Bytes, m: WasmModule, tasks: Tasks) -> Result
         Ok(st) => st == STATUS_HOST_MEMORY,
         Error(_) => false
     }
-    if !grow_oom || wasm_session_is_active(s30g) || wasm_session_is_reclaimed(s30g) || wasm_session_live_count(s30g) != 0 {
+    if !grow_oom
+        || wasm_session_is_active(s30g)
+        || wasm_session_is_reclaimed(s30g)
+        || wasm_session_live_count(s30g) != 0 {
         return Error("FW30 grow refusal")
     }
     let mut gi2 = wasm_host_frame_zero(OP_INSTANTIATE)
@@ -1822,6 +1931,7 @@ fn boundary_laws(raw: Bytes, m: WasmModule, tasks: Tasks) -> Result[(), String] 
     boundary_loans(raw, m)?
     boundary_handles(raw, m)?
     boundary_runtime(raw, m)?
+    boundary_instance_modes(raw, m)?
     boundary_component(raw, m)?
     boundary_identity(raw)?
     boundary_replay_and_faults(raw, m, tasks)?
