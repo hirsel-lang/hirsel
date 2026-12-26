@@ -1905,13 +1905,13 @@ fn session_cold_place_has_zero_worker_idle_state() {
     let (load, read) = posted.new(shared.new(WorkerLoad(live: 0u64)))
     let permits: List[
         Option[WorkerPermit],
-    ] = [Some(WorkerPermit(id: 0u64, sockets: 4u64, counts: take read, handoff: take to))]
-    let mut pressure = session_load()
+    ] = [Some(WorkerPermit(id: 0u64, sockets: 8u64, counts: take read, handoff: take to))]
+    let pressure = session_load()
     for count in 1u64 .. SESSION_WORKER_LIMIT + 1u64 {
-        for live in [0u64, 1u64, 4u64, 0u64] {
+        for live in [0u64, 1u64, 3u64, SESSION_WORKER_EXPAND_LOAD, 8u64, 0u64] {
             let _ = posted.publish(load, shared.new(WorkerLoad(live)))
             assert(next_session_worker(permits, count, pressure, false) == None)
-            let expected = if live == 0u64 || count == 1u64 {
+            let expected = if live < SESSION_WORKER_EXPAND_LOAD || count == 1u64 {
                 0u64
             } else {
                 1u64
@@ -1924,9 +1924,267 @@ fn session_cold_place_has_zero_worker_idle_state() {
         }
         assert(total == 37u64)
     }
-    let _ = posted.publish(load, shared.new(WorkerLoad(live: 1u64)))
-    sample_worker_cpu(mut pressure, 1000u64, 500000u64)
-    assert(next_session_worker(permits, SESSION_WORKER_LIMIT, pressure, true) == Some(0u64))
-    sample_worker_cpu(mut pressure, 500000u64, 500000u64)
-    assert(next_session_worker(permits, SESSION_WORKER_LIMIT, pressure, true) == Some(1u64))
+    // A worker with a smaller socket grant still expands as soon as it is full.
+    let (
+        small_to,
+        _,
+    ): (core.Client[EdgeSocket], Inbox[EdgeSocket]) = result.unwrap(conn.new(1u64, bytes 0u64))
+    let (small_load, small_read) = posted.new(shared.new(WorkerLoad(live: 1u64)))
+    let small_permits: List[
+        Option[WorkerPermit],
+    ] = [
+        Some(WorkerPermit(
+            id: 0u64,
+            sockets: 2u64,
+            counts: take small_read,
+            handoff: take small_to,
+        )),
+    ]
+    assert(next_session_worker(small_permits, SESSION_WORKER_LIMIT, pressure, true) == Some(0u64))
+    let _ = posted.publish(small_load, shared.new(WorkerLoad(live: 2u64)))
+    assert(next_session_worker(small_permits, SESSION_WORKER_LIMIT, pressure, true) == Some(1u64))
+}
+
+@test
+fn session_steady_state_calls_emit_zero_lease_churn() {
+    let window = operator.Window(calls: 64u64, byte_count: 65536u64, reclaim_ns: 1000000000u64)
+    let mut book = session_leases(window)
+    let (
+        to,
+        _,
+    ): (core.Client[WorkerEvent], Inbox[WorkerEvent]) = result.unwrap(conn.new(4u64, bytes 1024u64))
+    let mut local = place_credit(book.credit.limit, 64u64, 10000000u64, 10000000u64)
+    local.worker = Some((0u64, take to))
+    let initial = WindowWant(calls: 40u32, byte_count: 16384u64, head_bytes: 128u32)
+    let epoch = credit_join(mut local, b"steady", initial, list.new())
+    while let Some(take req) = deque.pop_front(mut local.requests) {
+        for (_, grant) in settle_leases(mut book, 0u64, take req) {
+            assert(install_lease(mut local, grant))
+        }
+    }
+    let _ = credit_raises(mut local)
+    // First call clears the initial join's head_bytes once; thereafter steady state emits zero requests.
+    let one = CreditAmount(calls: 1u64, byte_count: 128u64)
+    assert(credit_arrived(mut local, epoch, one))
+    while let Some(take req) = deque.pop_front(mut local.requests) {
+        for (_, grant) in settle_leases(mut book, 0u64, take req) {
+            assert(install_lease(mut local, grant))
+        }
+    }
+    credit_finished(mut local, epoch, one, REFUSAL_ROW_BYTES)
+    assert(deque.len(local.requests) == 0u64)
+    let _ = credit_raises(mut local)
+    let mut arrived = one
+    for step in 0u64 .. 100u64 {
+        let want = if step % 3u64 == 0u64 {
+            initial
+        } else if step % 3u64 == 1u64 {
+            WindowWant(calls: 8u32, byte_count: 1024u64, head_bytes: 128u32)
+        } else {
+            NO_WANT
+        }
+        assert(credit_window_update(mut local, epoch, arrived, want) != InvalidWindow)
+        assert(deque.len(local.requests) == 0u64)
+        let _ = credit_raises(mut local)
+        assert(credit_arrived(mut local, epoch, one))
+        arrived = credit_add(arrived, one)
+        assert(deque.len(local.requests) == 0u64)
+        credit_finished(mut local, epoch, one, REFUSAL_ROW_BYTES)
+        assert(deque.len(local.requests) == 0u64)
+        let _ = credit_raises(mut local)
+        assert(deque.len(local.requests) == 0u64)
+    }
+    // Depth-saturated pipelining: all leased calls in flight with a queued WindowWant
+    // within lease capacity must NOT creep leased_want upward or emit supervisor churn.
+    let fill = CreditAmount(calls: 39u64, byte_count: 39u64 * 128u64)
+    assert(credit_arrived(mut local, epoch, fill))
+    arrived = credit_add(arrived, fill)
+    assert(credit_arrived(mut local, epoch, one))
+    arrived = credit_add(arrived, one)
+    assert(
+        credit_window_update(
+            mut local,
+            epoch,
+            arrived,
+            WindowWant(calls: 1u32, byte_count: 128u64, head_bytes: 128u32),
+        )
+            != InvalidWindow,
+    )
+    assert(deque.len(local.requests) == 0u64)
+    credit_finished(mut local, epoch, fill, REFUSAL_ROW_BYTES)
+    credit_finished(mut local, epoch, one, REFUSAL_ROW_BYTES)
+    let _ = credit_raises(mut local)
+    assert(deque.len(local.requests) == 0u64)
+    // Coalescing: multiple demand escalations within one turn produce a single LeaseWant.
+    assert(
+        credit_window_update(
+            mut local,
+            epoch,
+            arrived,
+            WindowWant(calls: 48u32, byte_count: 24576u64, head_bytes: 128u32),
+        )
+            != InvalidWindow,
+    )
+    assert(
+        credit_window_update(
+            mut local,
+            epoch,
+            arrived,
+            WindowWant(calls: 56u32, byte_count: 32768u64, head_bytes: 128u32),
+        )
+            != InvalidWindow,
+    )
+    assert(deque.len(local.requests) == 1u64)
+    let Some(LeaseWant(req_epoch, req_want)) = deque.pop_front(mut local.requests) else {
+        fail("expected coalesced LeaseWant")
+    }
+    assert(
+        req_epoch == epoch
+            && req_want.calls == 56u32
+            && req_want.byte_count == 32768u64
+            && req_want.head_bytes == 0u32,
+    )
+    // Coalescing: multiple returns for one epoch sum into one LeaseReturn.
+    queue_lease_return(mut local.requests, epoch, CreditAmount(calls: 2u64, byte_count: 256u64))
+    queue_lease_return(mut local.requests, epoch, CreditAmount(calls: 3u64, byte_count: 512u64))
+    assert(deque.len(local.requests) == 1u64)
+    let Some(LeaseReturn(ret_epoch, ret_amt)) = deque.pop_front(mut local.requests) else {
+        fail("expected coalesced LeaseReturn")
+    }
+    assert(ret_epoch == epoch && ret_amt == CreditAmount(calls: 5u64, byte_count: 768u64))
+    // Coalescing: leave + finish within one turn collapses into a single LeaseLeft.
+    assert(credit_arrived(mut local, epoch, one))
+    credit_leave(mut local, epoch)
+    credit_finished(mut local, epoch, one, REFUSAL_ROW_BYTES)
+    assert(deque.len(local.requests) == 1u64)
+    let Some(LeaseLeft(left_epoch)) = deque.pop_front(mut local.requests) else {
+        fail("expected single LeaseLeft after leave + finish")
+    }
+    assert(left_epoch == epoch)
+}
+
+@test
+fn session_large_call_head_escalation_and_clear_on_worker() {
+    let window = operator.Window(calls: 12u64, byte_count: 12000u64, reclaim_ns: 1000000000u64)
+    let mut book = session_leases(window)
+    let small = WindowWant(calls: 12u32, byte_count: 12000u64, head_bytes: 0u32)
+    let _ = settle_leases(mut book, 0u64, LeaseJoin(1u64, b"holder", small, 12u64, 12u64))
+    let (
+        to,
+        _,
+    ): (core.Client[WorkerEvent], Inbox[WorkerEvent]) = result.unwrap(conn.new(4u64, bytes 1024u64))
+    let mut worker1 = place_credit(book.credit.limit, 12u64, 10000000u64, 10000000u64)
+    worker1.worker = Some((1u64, take to))
+    let initial = WindowWant(calls: 1u32, byte_count: 1000u64, head_bytes: 0u32)
+    let epoch = credit_join(mut worker1, b"large", initial, list.new())
+    while let Some(take req) = deque.pop_front(mut worker1.requests) {
+        for (id, grant) in settle_leases(mut book, 1u64, take req) {
+            if id == 1u64 {
+                assert(install_lease(mut worker1, grant))
+            }
+        }
+    }
+    // Worker 0 returns (1, 1000) so worker 1 gets its small (1, 1000) lease.
+    for (
+        id,
+        grant,
+    ) in settle_leases(
+        mut book,
+        0u64,
+        LeaseReturn(1u64, CreditAmount(calls: 1u64, byte_count: 1000u64)),
+    ) {
+        if id == 1u64 {
+            assert(install_lease(mut worker1, grant))
+        }
+    }
+    assert(deque.len(worker1.requests) == 0u64)
+    // Now worker 1 requests a large 11000-byte head call exceeding its (1, 1000) share.
+    let large = WindowWant(calls: 1u32, byte_count: 11000u64, head_bytes: 11000u32)
+    assert(credit_window_update(mut worker1, epoch, NO_CREDIT, large) != InvalidWindow)
+    assert(deque.len(worker1.requests) == 1u64)
+    let Some(take esc) = deque.pop_front(mut worker1.requests) else {
+        fail("large head_bytes did not escalate LeaseWant")
+    }
+    let LeaseWant(_, esc_want) = view esc else {
+        fail("expected LeaseWant for large head")
+    }
+    assert(esc_want.head_bytes == 11000u32)
+    let offers = settle_leases(mut book, 1u64, take esc)
+    assert(!list.is_empty(offers))
+    // Worker 0 returns remaining bytes so supervisor grants worker 1 the 11000-byte escape lease.
+    for (
+        id,
+        grant,
+    ) in settle_leases(
+        mut book,
+        0u64,
+        LeaseReturn(1u64, CreditAmount(calls: 10u64, byte_count: 10000u64)),
+    ) {
+        if id == 1u64 {
+            assert(install_lease(mut worker1, grant))
+        }
+    }
+    // Before the large call arrives, install_lease must NOT prematurely drop head elevation.
+    assert(deque.len(worker1.requests) == 0u64)
+    let _ = credit_raises(mut worker1)
+    let big = CreditAmount(calls: 1u64, byte_count: 11000u64)
+    assert(credit_arrived(mut worker1, epoch, big))
+    // Arrival clears head elevation ONCE and restores supervisor target without returning in-flight bytes.
+    assert(deque.len(worker1.requests) == 1u64)
+    let Some(take clear) = deque.pop_front(mut worker1.requests) else {
+        fail("expected head-clear LeaseWant on large arrival")
+    }
+    let LeaseWant(_, cleared_want) = view clear else {
+        fail("expected LeaseWant clearing head_bytes")
+    }
+    assert(cleared_want.head_bytes == 0u32)
+    for (id, grant) in settle_leases(mut book, 1u64, take clear) {
+        if id == 1u64 {
+            assert(install_lease(mut worker1, grant))
+        }
+    }
+    assert(deque.len(worker1.requests) == 0u64)
+    // Finishing the large call releases the excess lease back to the supervisor.
+    credit_finished(mut worker1, epoch, big, REFUSAL_ROW_BYTES)
+    while let Some(take ret) = deque.pop_front(mut worker1.requests) {
+        let _ = settle_leases(mut book, 1u64, take ret)
+    }
+    assert(credit_within(book.credit.held, book.credit.limit))
+}
+
+@test
+fn session_batched_settle_leases_matches_single_step_semantics() {
+    let window = operator.Window(calls: 12u64, byte_count: 12000u64, reclaim_ns: 1000000000u64)
+    let mut batched = session_leases(window)
+    let mut single = session_leases(window)
+    let want_a = WindowWant(calls: 4u32, byte_count: 4000u64, head_bytes: 0u32)
+    let want_b = WindowWant(calls: 5u32, byte_count: 5000u64, head_bytes: 0u32)
+    let mut touched: List[u64] = list.new()
+    // Batch 1: uncontended joins across 3 workers (total 9 <= 12, caller_max 6).
+    apply_lease_command(mut batched, 0u64, LeaseJoin(1u64, b"a", want_a, 12u64, 6u64), mut touched)
+    apply_lease_command(mut batched, 1u64, LeaseJoin(1u64, b"b", want_b, 12u64, 6u64), mut touched)
+    let batch_grants = finish_settle_leases(mut batched, touched)
+    assert(
+        list.len(batch_grants) == 2u64 && !batched.was_divided && batched.over_caller_max == 0u64,
+    )
+    let _ = settle_leases(mut single, 0u64, LeaseJoin(1u64, b"a", want_a, 12u64, 6u64))
+    let _ = settle_leases(mut single, 1u64, LeaseJoin(1u64, b"b", want_b, 12u64, 6u64))
+    assert(batched.credit.held == single.credit.held)
+    assert(batched.credit.held == CreditAmount(calls: 9u64, byte_count: 9000u64))
+    // Batch 2: same caller "a" joins on worker 2 (4 + 4 = 8 > caller_max 6) -> single divide pass.
+    let mut touched2: List[u64] = list.new()
+    apply_lease_command(mut batched, 2u64, LeaseJoin(1u64, b"a", want_a, 12u64, 6u64), mut touched2)
+    let _ = finish_settle_leases(mut batched, touched2)
+    let _ = settle_leases(mut single, 2u64, LeaseJoin(1u64, b"a", want_a, 12u64, 6u64))
+    assert(batched.was_divided && batched.over_caller_max == 1u64)
+    assert(batched.credit.held == single.credit.held)
+    assert(batched.credit.held == CreditAmount(calls: 11u64, byte_count: 12000u64))
+    // Batch 3: worker 2 leaves -> back to uncontended, exact state matches single-step.
+    let mut touched3: List[u64] = list.new()
+    apply_lease_command(mut batched, 2u64, LeaseLeft(1u64), mut touched3)
+    let _ = finish_settle_leases(mut batched, touched3)
+    let _ = settle_leases(mut single, 2u64, LeaseLeft(1u64))
+    assert(!batched.was_divided && batched.over_caller_max == 0u64)
+    assert(batched.credit.held == single.credit.held)
+    assert(batched.credit.held == CreditAmount(calls: 9u64, byte_count: 9000u64))
 }

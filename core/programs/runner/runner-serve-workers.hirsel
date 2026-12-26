@@ -1,4 +1,8 @@
-const SESSION_WORKER_LIMIT: u64 = 16u64
+const SESSION_WORKER_LIMIT: u64 = 4u64
+
+const SESSION_WORKER_EXPAND_LOAD: u64 = 4u64
+
+const WORKER_DEMAND_BATCH_LIMIT: u64 = 64u64
 
 fn worker_capacity(total: u64, count: u64, id: u64) -> u64 noalloc {
     total / count
@@ -354,20 +358,10 @@ fn relay_worker_control(workers: List[SessionWorker], take control: ServeControl
 
 type SessionLoad {
     cursor: u64,
-    busy_ns: u64,
-    elapsed_ns: u64,
 }
 
 fn session_load() -> SessionLoad {
-    SessionLoad(cursor: 0u64, busy_ns: 0u64, elapsed_ns: 0u64)
-}
-
-fn sample_worker_cpu(mut load: SessionLoad, cpu: u64, elapsed: u64) noalloc {
-    if cpu == 0u64 || cpu > elapsed {
-        return
-    }
-    load.busy_ns = load.busy_ns / 2u64 + cpu
-    load.elapsed_ns = load.elapsed_ns / 2u64 + elapsed
+    SessionLoad(cursor: 0u64)
 }
 
 fn next_session_worker(
@@ -397,8 +391,7 @@ fn next_session_worker(
             }
         }
     }
-    let cpu_available = load.elapsed_ns < 100000u64 || load.busy_ns >= load.elapsed_ns / 2u64
-    if fewest != 0u64 && count < capacity && (cpu_available || option.is_none(best)) {
+    if count < capacity && (option.is_none(best) || fewest >= SESSION_WORKER_EXPAND_LOAD) {
         Some(count)
     } else if option.is_some(best) {
         best
@@ -445,7 +438,7 @@ fn supervise_workers[G: send, H: shareable + inert + send](
     ): (
         core.Client[WorkerEvent],
         Inbox[WorkerEvent],
-    ) = conn.new(16u64 * count + 16u64, bytes 262144u64) ?=> hosting_shortage
+    ) = conn.new(32u64 * count + 32u64, bytes 262144u64) ?=> hosting_shortage
     let (take rooms, take room_task) = start_room_network(c)?
     let first = launch_worker(start, 0u64, count, plans[0], rooms, events)?
     let mut workers: List[SessionWorker] = [take first]
@@ -495,9 +488,16 @@ fn supervise_workers[G: send, H: shareable + inert + send](
     let mut draining = false
     let mut growing = true
     let mut pending: Option[EdgeSocket] = None
+    let mut stashed: Option[WorkerEvent] = None
     let result = loop {
-        let Ok(take event) = conn.receive(inbox) else {
-            break ServeUnitMissing("session supervisor")
+        let take event = match replace(mut stashed, None) {
+            Some(take held) => take held,
+            None => {
+                let Ok(take arrived) = conn.receive(inbox) else {
+                    break ServeUnitMissing("session supervisor")
+                }
+                take arrived
+            },
         }
         match take event {
             WorkerControl(take ctrl) => {
@@ -530,15 +530,23 @@ fn supervise_workers[G: send, H: shareable + inert + send](
                 pending = Some(take socket)
             },
             WorkerDemand(id, take request) => {
-                let started = host.mono_ns(c.clock)
-                let cpu = host.thread_cpu_ns(c.clock)
-                let grants = settle_leases(mut leases, id, take request)
-                let busy = int.saturating_sub(host.thread_cpu_ns(c.clock), cpu)
-                sample_worker_cpu(
-                    mut load,
-                    busy,
-                    int.saturating_sub(host.mono_ns(c.clock), started),
-                )
+                let mut touched: List[u64] = list.new()
+                apply_lease_command(mut leases, id, take request, mut touched)
+                let mut drained = 1u64
+                while drained < WORKER_DEMAND_BATCH_LIMIT {
+                    match conn.try_receive(inbox) {
+                        Ok(WorkerDemand(next_id, take next_request)) => {
+                            apply_lease_command(mut leases, next_id, take next_request, mut touched)
+                            drained += 1u64
+                        },
+                        Ok(take other) => {
+                            stashed = Some(take other)
+                            break
+                        },
+                        Error(_) => break,
+                    }
+                }
+                let grants = finish_settle_leases(mut leases, touched)
                 for take (worker, grant) in take grants {
                     let _ = conn.send(workers[worker].control, CtrlLease(grant))
                 }
