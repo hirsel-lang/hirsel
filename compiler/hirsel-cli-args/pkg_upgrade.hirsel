@@ -11,8 +11,69 @@ type Decision {
     at: u64,
 }
 
-fn advance(mut steps: List[Decision]) -> bool {
+type StepUndo {
+    id: String,
+    added_sources: List[String],
+    added_needs: u64,
+    pushed_edges: List[String],
+}
+
+fn undo_step(
+    undo: StepUndo,
+    mut chosen: Map[String, Pin],
+    mut sources: Map[String, String],
+    mut needs: List[String],
+    mut need_index: Map[String, u64],
+    mut constraints: Map[String, List[pkg_archive_core.DecodedBinding]],
+    mut owners: Map[String, List[(String, Pin)]],
+) {
+    let _ = map.remove(mut chosen, undo.id)
+    for id in undo.added_sources {
+        let _ = map.remove(mut sources, id)
+    }
+    for _ in 0u64 .. undo.added_needs {
+        if let Some(take popped) = list.pop(mut needs) {
+            let _ = map.remove(mut need_index, popped)
+        }
+    }
+    for id in undo.pushed_edges {
+        if let Some(mut incoming) = map.remove(mut constraints, id) {
+            let _ = list.pop(mut incoming)
+            if !list.is_empty(incoming) {
+                map.insert(mut constraints, clone(id), take incoming)
+            }
+        }
+        if let Some(mut list_owners) = map.remove(mut owners, id) {
+            let _ = list.pop(mut list_owners)
+            if !list.is_empty(list_owners) {
+                map.insert(mut owners, clone(id), take list_owners)
+            }
+        }
+    }
+}
+
+fn backtrack(
+    mut steps: List[Decision],
+    mut undos: List[StepUndo],
+    mut chosen: Map[String, Pin],
+    mut sources: Map[String, String],
+    mut needs: List[String],
+    mut need_index: Map[String, u64],
+    mut constraints: Map[String, List[pkg_archive_core.DecodedBinding]],
+    mut owners: Map[String, List[(String, Pin)]],
+) -> bool {
     while !list.is_empty(steps) {
+        if let Some(take u) = list.pop(mut undos) {
+            undo_step(
+                u,
+                mut chosen,
+                mut sources,
+                mut needs,
+                mut need_index,
+                mut constraints,
+                mut owners,
+            )
+        }
         let last = list.len(steps) - 1
         steps[last].at += 1
         if steps[last].at < list.len(steps[last].choices) {
@@ -21,6 +82,24 @@ fn advance(mut steps: List[Decision]) -> bool {
         let _ = list.pop(mut steps)
     }
     false
+}
+
+fn format_owners(owners: Map[String, List[(String, Pin)]], id: String) -> String {
+    let Some(entries) = map.get(owners, id) else {
+        return "workspace"
+    }
+    if list.is_empty(entries) {
+        return "workspace"
+    }
+    let mut names = string.new()
+    for i in 0u64 .. list.len(entries) {
+        if i > 0 {
+            string.push(mut names, ", ")
+        }
+        let (owner_id, pin) = view entries[i]
+        string.push(mut names, "\(owner_id) tested \(pkg_archive_core.root_display(pin))")
+    }
+    take names
 }
 
 fn apply_roots(mut deps: List[DepEntry], chosen: Map[String, Pin]) {
@@ -157,23 +236,34 @@ pub fn upgrade_mixed(
     }
     source.lock.sort_ids(mut initial)?
     let mut cache: Map[Pin, pkg_archive_core.DecodedContent] = map.new()
+    let mut parsed_versions: Map[Pin, (u32, u32, u32, String)] = map.new()
+    let mut verified_pins: Map[(String, String, Pin), String] = map.new()
     let mut steps: List[Decision] = []
+    let mut undos: List[StepUndo] = []
+    let mut chosen: Map[String, Pin] = map.new()
+    let mut needs = clone(initial)
+    let mut need_index: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(needs) {
+        map.insert(mut need_index, clone(needs[i]), i)
+    }
+    let mut constraints: Map[String, List[pkg_archive_core.DecodedBinding]] = map.new()
+    let mut owners: Map[String, List[(String, Pin)]] = map.new()
+    let mut sources = clone(routes)
     let mut reason = "no consistent registry resolution"
     loop {
-        let mut chosen: Map[String, Pin] = map.new()
-        let mut needs = clone(initial)
-        let mut constraints: Map[String, List[pkg_archive_core.DecodedBinding]] = map.new()
-        let mut owners: Map[String, String] = map.new()
         let mut failed = false
-        let mut sources = clone(routes)
-        for step in steps {
+        if list.len(undos) < list.len(steps) {
+            let step = view steps[list.len(undos)]
             let origin = view step.origin
             let Some(history) = map.get(histories, origin) else {
                 return Error("missing trusted history for \(origin)")
             }
             let root = step.choices[step.at]
-            map.insert(mut chosen, clone(step.id), root)
-            let _ = pkg_registry.verify_pin(history, origin, step.id, root, now)?
+            let vkey = (clone(origin), clone(step.id), root)
+            if !map.contains(verified_pins, vkey) {
+                let ver = pkg_registry.verify_pin(history, origin, step.id, root, now)?
+                map.insert(mut verified_pins, take vkey, take ver)
+            }
             if !map.contains(cache, root) {
                 let content = pkg_registry.load_pin(
                     history,
@@ -186,17 +276,35 @@ pub fn upgrade_mixed(
                     ws.release,
                     read,
                 )?
+                let parsed = source.hdata.package_version(content.version)?
+                map.insert(mut parsed_versions, root, take parsed)
                 map.insert(mut cache, root, take content)
             }
             let Some(item) = map.get(cache, root) else {
                 return Error("missing verified content")
             }
+            let mut undo = StepUndo(
+                id: clone(step.id),
+                added_sources: [],
+                added_needs: 0,
+                pushed_edges: [],
+            )
+            map.insert(mut chosen, clone(step.id), root)
+            let mut bad_idx: Option[u64] = None
             for edge in item.bindings {
                 let Some(pin) = edge.root else {
                     continue
                 }
                 if edge.tag == 2 {
-                    let version = pkg_registry.verify_pin(history, origin, edge.id, pin, now)?
+                    let ekey = (clone(origin), clone(edge.id), pin)
+                    let version = match map.get(verified_pins, ekey) {
+                        Some(cached) => clone(cached),
+                        None => {
+                            let ver = pkg_registry.verify_pin(history, origin, edge.id, pin, now)?
+                            map.insert(mut verified_pins, take ekey, clone(ver))
+                            take ver
+                        },
+                    }
                     if version != "\(edge.major).\(edge.floor_minor).\(edge.floor_patch)" {
                         return Error("unverified floor for \(edge.id)")
                     }
@@ -208,38 +316,84 @@ pub fn upgrade_mixed(
                             failed = true
                             break
                         }
+                    } else {
+                        map.insert(mut sources, clone(edge.id), clone(origin))
+                        list.push(mut undo.added_sources, clone(edge.id))
                     }
-                    map.insert(mut sources, clone(edge.id), clone(origin))
                 }
                 let mut incoming = option.unwrap_or(map.remove(mut constraints, edge.id), [])
                 if list.is_empty(incoming) && !map.contains(direct, edge.id) {
+                    map.insert(mut need_index, clone(edge.id), list.len(needs))
                     list.push(mut needs, clone(edge.id))
+                    undo.added_needs += 1
                 }
                 list.push(mut incoming, clone(edge))
                 map.insert(mut constraints, clone(edge.id), take incoming)
-                let mut names = option.unwrap_or(map.remove(mut owners, edge.id), "")
-                if !string.is_empty(names) {
-                    string.push(mut names, ", ")
+                let mut list_owners = option.unwrap_or(map.remove(mut owners, edge.id), [])
+                list.push(mut list_owners, (clone(step.id), pin))
+                map.insert(mut owners, clone(edge.id), take list_owners)
+                list.push(mut undo.pushed_edges, clone(edge.id))
+                if let Some(chosen_pin) = option.copied(map.get(chosen, edge.id)) {
+                    let Some(parsed) = map.get(parsed_versions, chosen_pin) else {
+                        return Error("missing verified candidate")
+                    }
+                    if !pkg_archive_core.accepts_binding(edge, chosen_pin, parsed) {
+                        if let Some(idx) = option.copied(map.get(need_index, edge.id)) {
+                            bad_idx = match bad_idx {
+                                Some(prev) if prev < idx => Some(prev),
+                                _ => Some(idx),
+                            }
+                        }
+                    }
                 }
-                string.push(mut names, "\(step.id) tested \(pkg_archive_core.root_display(pin))")
-                map.insert(mut owners, clone(edge.id), take names)
+            }
+            list.push(mut undos, take undo)
+            if !failed {
+                if let Some(bi) = bad_idx {
+                    let bad_id = view needs[bi]
+                    let Some(bad_origin) = map.get(sources, bad_id) else {
+                        return Error("no registry route for \(bad_id)")
+                    }
+                    let Some(bad_history) = map.get(histories, bad_origin) else {
+                        return Error("missing trusted history for \(bad_origin)")
+                    }
+                    let detail = format_owners(owners, bad_id)
+                    let bound = match least(limits, bad_id, running) {
+                        Some(limit) => "min_hirsel \(limit.0).\(limit.1).\(limit.2), ",
+                        None => "",
+                    }
+                    reason = "no compatible release of \(bad_id) for \(detail) from \(bad_origin) (\(bound)cooldown \(pkg_registry.min_age(bad_history))s)"
+                    failed = true
+                }
+            }
+            if failed {
+                if !backtrack(
+                    mut steps,
+                    mut undos,
+                    mut chosen,
+                    mut sources,
+                    mut needs,
+                    mut need_index,
+                    mut constraints,
+                    mut owners,
+                ) {
+                    return Error(take reason)
+                }
+                continue
             }
         }
-        if failed {
-            if !advance(mut steps) {
-                return Error(take reason)
-            }
-            continue
-        }
-        let mut extended = false
-        for id in needs {
+        if list.len(steps) < list.len(needs) {
+            let id = clone(needs[list.len(steps)])
             let Some(origin) = map.get(sources, id) else {
                 return Error("no registry route for \(id)")
             }
             let Some(history) = map.get(histories, origin) else {
                 return Error("missing trusted history for \(origin)")
             }
-            let incoming = option.unwrap_or(map.remove(mut constraints, id), [])
+            let incoming = match map.get(constraints, id) {
+                Some(existing) => clone(existing),
+                None => [],
+            }
             let mut current = option.copied(map.get(direct, id))
             if option.is_none(current) {
                 current = option.copied(map.get(locked, id))
@@ -262,77 +416,66 @@ pub fn upgrade_mixed(
                 }
                 required = Some(f.root)
             }
+            let q = pkg_registry.Query(
+                id: clone(id),
+                exact: take exact,
+                current,
+                minimum: least(limits, id, running),
+                constraints: clone(incoming),
+            )
+            let options = pkg_registry.candidates(history, origin, q, now)?
+            let mut preferred = current
+            if option.is_none(preferred) && !list.is_empty(incoming) {
+                preferred = incoming[0].root
+            }
             let mut choices: List[Pin] = []
-            if let Some(pin) = option.copied(map.get(chosen, id)) {
-                let Some(content) = map.get(cache, pin) else {
-                    return Error("missing verified candidate")
-                }
-                let parsed = source.hdata.package_version(content.version)?
-                let mut fits = true
-                for binding in incoming {
-                    if !pkg_archive_core.accepts_binding(binding, pin, parsed) {
-                        fits = false
-                    }
-                }
-                if fits {
+            for pin in options {
+                if option.is_some(required) && required != Some(pin) {
                     continue
                 }
-            } else {
-                let q = pkg_registry.Query(
-                    id: clone(id),
-                    exact: take exact,
-                    current,
-                    minimum: least(limits, id, running),
-                    constraints: clone(incoming),
-                )
-                let options = pkg_registry.candidates(history, origin, q, now)?
-                let mut preferred = current
-                if option.is_none(preferred) && !list.is_empty(incoming) {
-                    preferred = incoming[0].root
-                }
-                for pin in options {
-                    if option.is_some(required) && required != Some(pin) {
-                        continue
+                list.push(mut choices, pin)
+                if !map.contains(targets, id) && preferred == Some(pin) {
+                    let j = list.len(choices) - 1
+                    for i in 0u64 .. j {
+                        choices[j - i] = choices[j - i - 1]
                     }
-                    list.push(mut choices, pin)
-                    if !map.contains(targets, id) && preferred == Some(pin) {
-                        let j = list.len(choices) - 1
-                        for i in 0u64 .. j {
-                            choices[j - i] = choices[j - i - 1]
-                        }
-                        choices[0] = pin
-                    }
+                    choices[0] = pin
                 }
             }
             if list.is_empty(choices) {
-                let detail = option.unwrap_or(map.remove(mut owners, id), "workspace")
+                let detail = format_owners(owners, id)
                 let bound = match least(limits, id, running) {
                     Some(limit) => "min_hirsel \(limit.0).\(limit.1).\(limit.2), ",
                     None => "",
                 }
                 reason = "no compatible release of \(id) for \(detail) from \(origin) (\(bound)cooldown \(pkg_registry.min_age(history))s)"
-                failed = true
-            } else {
-                if list.len(steps) >= pkg_archive_core.PACKAGE_LIMIT {
-                    return Error("registry closure exceeds package limit")
-                }
-                list.push(
+                if !backtrack(
                     mut steps,
-                    Decision(origin: clone(origin), id: clone(id), choices: take choices, at: 0),
-                )
-                extended = true
+                    mut undos,
+                    mut chosen,
+                    mut sources,
+                    mut needs,
+                    mut need_index,
+                    mut constraints,
+                    mut owners,
+                ) {
+                    return Error(take reason)
+                }
+                continue
             }
-            break
-        }
-        if extended {
+            if list.len(steps) >= pkg_archive_core.PACKAGE_LIMIT {
+                return Error("registry closure exceeds package limit")
+            }
+            list.push(
+                mut steps,
+                Decision(origin: clone(origin), id: clone(id), choices: take choices, at: 0),
+            )
             continue
         }
-        if !failed {
-            for (id, _) in targets {
-                if !map.contains(chosen, id) {
-                    reason = "upgrade target \(id) is not reachable"
-                    failed = true
-                }
+        for (id, _) in targets {
+            if !map.contains(chosen, id) {
+                reason = "upgrade target \(id) is not reachable"
+                failed = true
             }
         }
         if !failed {
@@ -384,7 +527,16 @@ pub fn upgrade_mixed(
                 },
             }
         }
-        if !advance(mut steps) {
+        if !backtrack(
+            mut steps,
+            mut undos,
+            mut chosen,
+            mut sources,
+            mut needs,
+            mut need_index,
+            mut constraints,
+            mut owners,
+        ) {
             return Error(take reason)
         }
     }

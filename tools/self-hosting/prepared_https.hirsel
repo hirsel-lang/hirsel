@@ -617,6 +617,251 @@ pub fn git_exchange(
     done
 }
 
+pub opaque type RegistrySession {
+    clock: Clock,
+    random: Random,
+    roots_loaded: bool,
+    roots_key: Option[Bytes],
+    anchors: Option[std.x509_key.AnchorSet],
+    lines: Map[String, Line],
+}
+
+pub fn registry_session(clock: Clock, random: Random) -> RegistrySession {
+    RegistrySession(
+        clock: clone(clock),
+        random: clone(random),
+        roots_loaded: false,
+        roots_key: None,
+        anchors: None,
+        lines: map.new(),
+    )
+}
+
+pub fn close_registry_session(mut session: RegistrySession) waits {
+    for (_, line) in session.lines {
+        hang_up(line.ch.fd)
+    }
+    session.lines = map.new()
+}
+
+pub fn close_registry_session_fds(session: RegistrySession) waits {
+    for (_, line) in session.lines {
+        hang_up(line.ch.fd)
+    }
+}
+
+pub fn session_registry_request(
+    mut session: RegistrySession,
+    roots: Option[Bytes],
+    url: String,
+    body: Bytes,
+    limit: u64,
+    silence: u64,
+) -> Result[Bytes, String] waits {
+    let method = if list.is_empty(body) {
+        "GET"
+    } else {
+        "POST"
+    }
+    let Reply(
+        payload: take payload,
+        ..,
+    ) = session_https_reply(
+        mut session,
+        roots,
+        url,
+        method,
+        b"",
+        true,
+        body,
+        limit,
+        EachWithin(silence),
+        Public,
+    )?
+    Ok(take payload)
+}
+
+pub fn session_registry_read(
+    mut session: RegistrySession,
+    origin: String,
+    url: String,
+    limit: u64,
+    silence: u64,
+) -> Result[Bytes, String] waits {
+    let Reply(
+        payload: take payload,
+        ..,
+    ) = session_https_reply(
+        mut session,
+        None,
+        url,
+        "GET",
+        b"",
+        false,
+        b"",
+        limit,
+        EachWithin(silence),
+        Registry(clone(origin)),
+    )?
+    Ok(take payload)
+}
+
+fn session_anchors(
+    mut session: RegistrySession,
+    roots: Option[Bytes],
+    allowance: Allowance,
+) -> Result[std.x509_key.AnchorSet, String] waits {
+    if session.roots_loaded && session.roots_key == roots {
+        if let Some(cached) = view session.anchors {
+            return Ok(clone(cached))
+        }
+    }
+    close_registry_session(mut session)
+    let trust = if let Some(pem) = roots {
+        std.x509_key.anchors_from_pem(pem) ?=> |_| "TLS verification failed: invalid roots"
+    } else {
+        trust_roots(step_deadline(session.clock, allowance))?
+    }
+    session.roots_loaded = true
+    session.roots_key = clone(roots)
+    session.anchors = Some(clone(trust))
+    Ok(take trust)
+}
+
+fn session_https_reply(
+    mut session: RegistrySession,
+    roots: Option[Bytes],
+    url: String,
+    verb: String,
+    bearer: Bytes,
+    reuse: bool,
+    body: Bytes,
+    limit: u64,
+    allowance: Allowance,
+    route: Route,
+) -> Result[Reply, String] waits {
+    let reach = admitted(route, url, bearer, option.is_some(roots))?
+    let mut dest = destination(url, reach)?
+    let trust = session_anchors(mut session, roots, allowance)?
+    let mut method = clone(verb)
+    let mut current = clone(url)
+    let mut seen: List[String] = []
+    let mut authorized = true
+    loop {
+        for previous in seen {
+            if previous == current {
+                return Error("redirect loop")
+            }
+        }
+        if list.len(seen) > 5 {
+            return Error("too many redirects")
+        }
+        list.push(mut seen, clone(current))
+        let mut location: Option[String] = None
+        let mut served: Option[String] = None
+        let mut payload: Bytes = []
+        let mut status = 0u16
+        let mut refused = false
+        loop {
+            let mut reused = false
+            let mut line = match map.remove(mut session.lines, dest.authority) {
+                Some(take existing) => {
+                    reused = true
+                    let mut active = take existing
+                    active.ch = channel(active.ch.fd, session.clock, allowance)
+                    take active
+                },
+                None => {
+                    let fd = dial(dest, step_deadline(session.clock, allowance))?
+                    let ch = channel(fd, session.clock, allowance)
+                    let network = Network(
+                        clock: clone(session.clock),
+                        random: clone(session.random),
+                    )
+                    match secured(ch, network, trust, dest) {
+                        Ok(take ready) => take ready,
+                        Error(take why) => {
+                            hang_up(fd)
+                            return Error(take why)
+                        },
+                    }
+                },
+            }
+            location = None
+            served = None
+            payload = []
+            status = 0u16
+            refused = false
+            let mut got_head = false
+            let done = converse(
+                mut line,
+                method,
+                dest.authority,
+                dest.target,
+                request_fields(list.len(body), authorized, bearer),
+                body,
+                limit,
+                scoped fn(
+                    head: std.http1.Head,
+                    opening: bool,
+                    data: Bytes,
+                ) -> Result[bool, String] waits {
+                    if opening {
+                        got_head = true
+                        status = head.status
+                        refused = method == "POST" && status >= 400
+                        if refused {
+                            return Ok(true)
+                        }
+                        location = response_location(data, head, method)?
+                        served = http_answer.field(data, head, b"hirsel-release-head")
+                        return Ok(option.is_none(location))
+                    }
+                    list.append(mut payload, data)
+                    Ok(true)
+                },
+            )
+            match done {
+                Ok(keep) => {
+                    if keep {
+                        map.insert(mut session.lines, clone(dest.authority), take line)
+                    } else {
+                        hang_up(line.ch.fd)
+                    }
+                    break
+                },
+                Error(take why) => {
+                    hang_up(line.ch.fd)
+                    if refused {
+                        return Error("HTTP \(status) incomplete reply")
+                    }
+                    if reused && !got_head && (method == "GET" || method == "HEAD") {
+                        continue
+                    }
+                    return Error(take why)
+                },
+            }
+        }
+        if refused {
+            let why = string.from_utf8(take payload) ?=> |_| "HTTP \(status)"
+            return Error("HTTP \(status) \(why)")
+        }
+        let Some(next) = location else {
+            return Ok(Reply(release_head: take served, payload: take payload))
+        }
+        if route != Public {
+            return Error("refusing redirect")
+        }
+        if status == 303 {
+            method = "GET"
+        }
+        current = redirect_url(current, next)?
+        let target = destination(current, reach)?
+        authorized = authorized && reuse && target.authority == dest.authority
+        dest = take target
+    }
+}
+
 /// One request to a registry that may send nothing for `silence` seconds at a time.
 pub fn registry_request(
     clock: Clock,

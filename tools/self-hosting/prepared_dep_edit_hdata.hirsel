@@ -56,6 +56,65 @@ fn dep_io_msg(e: IoError) -> String {
     }
 }
 
+fn dep_read_file_bounded(
+    d: Dir,
+    rel: String,
+    display: String,
+    limit: u64,
+) -> Result[Option[Bytes], String] waits {
+    let mut f = match host.open(d, clone(rel), Read) {
+        Ok(take opened) => take opened,
+        Error(NotFound) => return Ok(None),
+        Error(e) => return Error("\(display): \(dep_io_msg(e))"),
+    }
+    let meta = match host.stat_file(mut f) {
+        Ok(m) => m,
+        Error(e) => {
+            let _ = host.close(take f)
+            return Error("\(display): \(dep_io_msg(e))")
+        },
+    }
+    match meta.kind {
+        File => {},
+        _ => {
+            let _ = host.close(take f)
+            return Error("\(display): expected a regular file")
+        },
+    }
+    if meta.size > limit {
+        let _ = host.close(take f)
+        return Error("\(display): exceeds size limit")
+    }
+    let ceiling = int.saturating_add(limit, 1)
+    let cap = order.min(int.saturating_add(meta.size, 1), ceiling)
+    let mut buf: Bytes = list.with_capacity(cap)
+    loop {
+        if list.len(buf) == list.capacity(buf) {
+            let got = list.len(buf)
+            if got >= ceiling {
+                let _ = host.close(take f)
+                return Error("\(display): exceeds size limit")
+            }
+            list.reserve(mut buf, order.min(order.max(got, 4096u64), ceiling - got))
+        }
+        match host.read(mut f, mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                if list.len(buf) > limit {
+                    let _ = host.close(take f)
+                    return Error("\(display): exceeds size limit")
+                }
+            },
+            Error(e) => {
+                let _ = host.close(take f)
+                return Error("\(display): \(dep_io_msg(e))")
+            },
+        }
+    }
+    let _ = host.close(take f)
+    Ok(Some(take buf))
+}
+
 fn dep_read_optional(
     d: Dir,
     overrides: Map[String, Bytes],
@@ -65,25 +124,7 @@ fn dep_read_optional(
     if let Some(ov) = map.get(overrides, rel) {
         return Ok(Some(clone(ov)))
     }
-    match host.stat(d, clone(rel)) {
-        Ok(meta) => match meta.kind {
-            File | Symlink => {
-                if let File = meta.kind && meta.size > limit {
-                    return Error("\(rel): exceeds size limit")
-                }
-                let mut buf: Bytes = list.new()
-                match std.file.read_bounded(d, mut buf, clone(rel), limit) {
-                    Ok(()) => Ok(Some(take buf)),
-                    Error(TooLarge(_)) => Error("\(rel): exceeds size limit"),
-                    Error(ReadError(Io(e))) => Error("\(rel): \(dep_io_msg(e))"),
-                    Error(ReadError(NotUtf8)) => Error("\(rel): cannot read file"),
-                }
-            },
-            _ => Error("\(rel): expected a regular file"),
-        },
-        Error(NotFound) => Ok(None),
-        Error(e) => Error("\(rel): \(dep_io_msg(e))"),
-    }
+    dep_read_file_bounded(d, clone(rel), rel, limit)
 }
 
 fn dep_read_regular(
@@ -254,16 +295,7 @@ fn refused_at(root: Dir, path: String, scope: String) -> Option[String] waits {
     None
 }
 
-/// Why `path` reaches no regular file inside `base`, or None when it reaches one. The host
-/// refuses a link that leaves the directory it reads under, and a link loop, the same way.
-pub fn path_fault(d: Dir, base: String, path: String, scope: String) -> Option[String] waits {
-    let mut root = d
-    if !string.is_empty(base) {
-        let Ok(dir) = host.open_dir(d, base) else {
-            return None
-        }
-        root = dir
-    }
+fn path_fault_in(root: Dir, path: String, scope: String) -> Option[String] waits {
     if let Ok(meta) = host.stat(root, clone(path)) {
         match meta.kind {
             File => return None,
@@ -280,12 +312,32 @@ pub fn path_fault(d: Dir, base: String, path: String, scope: String) -> Option[S
     }
 }
 
+/// Why `path` reaches no regular file inside `base`, or None when it reaches one. The host
+/// refuses a link that leaves the directory it reads under, and a link loop, the same way.
+pub fn path_fault(d: Dir, base: String, path: String, scope: String) -> Option[String] waits {
+    let mut root = d
+    if !string.is_empty(base) {
+        let Ok(dir) = host.open_dir(d, base) else {
+            return None
+        }
+        root = dir
+    }
+    path_fault_in(root, path, scope)
+}
+
 /// How a refusal names a manifest's own file.
 pub fn listed_path(path: String) -> String {
     if string.ends_with(path, ".hirsel") {
         "sources: \"\(path)\""
     } else {
         "\"\(path)\""
+    }
+}
+
+fn member_fault_in(root: Dir, dir: String) -> Option[String] waits {
+    match path_fault_in(root, dep_join_rel(dir, "hirsel.hdata"), "workspace") {
+        Some(why) if why == "does not exist" => Some("has no hirsel.hdata"),
+        why => why,
     }
 }
 
@@ -612,6 +664,18 @@ fn dep_load_workspace_doc(
     }
     if let Some(dirs) = view declared_dirs {
         let mut between: Map[String, bool] = map.new()
+        let ws_dir_opt = if option.is_none(reference) {
+            if string.is_empty(ws_root_rel) {
+                Some(d)
+            } else {
+                match host.open_dir(d, clone(ws_root_rel)) {
+                    Ok(dir) => Some(dir),
+                    Error(_) => None,
+                }
+            }
+        } else {
+            None
+        }
         for mpath in dirs {
             let mdir = dep_join_rel(ws_root_rel, mpath)
             if let Some(
@@ -622,16 +686,30 @@ fn dep_load_workspace_doc(
                 )
             }
             let mrel = dep_join_rel(mdir, "hirsel.hdata")
-            let read = input_regular(d, mut reference, overrides, mrel, syntax.bytes)
-            // `d` can be above the workspace, so a member linked out of it still reads.
-            let suspect = match read {
-                Ok(_) => !map.contains(overrides, mrel),
-                Error(_) => true,
+            let read = if let Some(ov) = map.get(overrides, mrel) {
+                Ok(clone(ov))
+            } else if let Some(ws_dir) = ws_dir_opt {
+                match dep_read_file_bounded(
+                    ws_dir,
+                    dep_join_rel(mpath, "hirsel.hdata"),
+                    mrel,
+                    syntax.bytes,
+                ) {
+                    Ok(Some(take raw)) => Ok(take raw),
+                    Ok(None) => Error("\(mrel): not found"),
+                    Error(take why) => Error(take why),
+                }
+            } else {
+                input_regular(d, mut reference, overrides, mrel, syntax.bytes)
             }
-            if suspect && option.is_none(reference) {
-                if let Some(fault) = member_fault(d, ws_root_rel, mpath) {
+            if result.is_err(read) && option.is_none(reference) {
+                let fault = match ws_dir_opt {
+                    Some(ws_dir) => member_fault_in(ws_dir, mpath),
+                    None => member_fault(d, ws_root_rel, mpath),
+                }
+                if let Some(why) = fault {
                     return Error(
-                        "\(dep_join_rel(ws_root_rel, "hirsel.hdata")): workspace.members: \"\(mpath)\" \(fault)",
+                        "\(dep_join_rel(ws_root_rel, "hirsel.hdata")): workspace.members: \"\(mpath)\" \(why)",
                     )
                 }
             }

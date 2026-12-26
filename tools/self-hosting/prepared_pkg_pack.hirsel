@@ -1181,6 +1181,7 @@ pub type Acquisition {
     admitted: bool,
     remaining: u64,
     network: Option[prepared_run.Network],
+    http: List[prepared_run.RegistrySession],
     vendored: Option[Dir],
     budget: git.wire.Budget,
 }
@@ -1203,6 +1204,7 @@ pub fn acquisition(
         histories: map.new(),
         pending: [],
         network: clone(network),
+        http: [],
         vendored: take vendored,
         budget: git.wire.budget(""),
         snapshots: map.new(),
@@ -1328,28 +1330,44 @@ fn registry_policy(
     pkg_registry.route_for(routes, name, pin)
 }
 
+fn take_http(
+    mut state: Acquisition,
+    network: prepared_run.Network,
+) -> prepared_run.RegistrySession {
+    match list.pop(mut state.http) {
+        Some(take active) => take active,
+        None => prepared_run.registry_session(network.clock, network.random),
+    }
+}
+
 fn refresh_registry(
     mut state: Acquisition,
     policy: pkg_registry.Trust,
     store: Option[Dir],
 ) -> Result[u64, String] waits {
-    let (true, Some(network)) = (state.registry_reads, view state.network) else {
+    let (true, Some(network)) = (state.registry_reads, clone(state.network)) else {
         return Error("registry access is offline")
     }
     let now = host.wall_ms(network.clock) / 1000
     if !map.contains(state.histories, policy.origin) {
-        let (
-            take history,
-            take pending,
-        ) = pkg_registry.prepare_history(
+        let mut http = take_http(mut state, network)
+        let fetched = pkg_registry.prepare_history(
             policy,
             store,
             now,
             false,
             scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
-                prepared_run.registry_read(network, policy.origin, url, limit, policy.silence)
+                prepared_run.session_registry_read(
+                    mut http,
+                    policy.origin,
+                    url,
+                    limit,
+                    policy.silence,
+                )
             },
-        )?
+        )
+        list.push(mut state.http, take http)
+        let (take history, take pending) = fetched?
         map.insert(mut state.histories, clone(policy.origin), take history)
         if let Some(take update) = pending {
             list.push(mut state.pending, take update)
@@ -1406,26 +1424,33 @@ pub fn registry_pinned(
                 pkg_registry.check_supplied(history, origin, wanted, root, content, now)?
                 None
             } else {
-                let history = option.unwrap(map.get(state.histories, origin))
-                let Some(network) = view state.network else {
+                let Some(network) = clone(state.network) else {
                     return Error("registry access is offline")
                 }
-                Some(
-                    pkg_registry.load_locked(
-                        history,
-                        origin,
-                        wanted,
-                        root,
-                        now,
-                        None,
-                        store,
-                        false,
-                        generation_platform.release(),
-                        scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
-                            prepared_run.registry_read(network, origin, url, limit, policy.silence)
-                        },
-                    )?,
+                let mut http = take_http(mut state, network)
+                let history = option.unwrap(map.get(state.histories, origin))
+                let loaded = pkg_registry.load_locked(
+                    history,
+                    origin,
+                    wanted,
+                    root,
+                    now,
+                    None,
+                    store,
+                    false,
+                    generation_platform.release(),
+                    scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+                        prepared_run.session_registry_read(
+                            mut http,
+                            origin,
+                            url,
+                            limit,
+                            policy.silence,
+                        )
+                    },
                 )
+                list.push(mut state.http, take http)
+                Some(loaded?)
             }
             if let Some(content) = missing {
                 hold(mut state, root, content)?
@@ -1879,6 +1904,9 @@ pub fn install_acquisition(
     store_path: Option[String],
     state: Acquisition,
 ) -> Result[(), String] waits {
+    for http in state.http {
+        prepared_run.close_registry_session_fds(http)
+    }
     if list.is_empty(state.fetched) && !state.admitted && list.is_empty(state.pending) {
         return Ok(())
     }
