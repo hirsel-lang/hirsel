@@ -405,6 +405,23 @@ fn member_values(
         v
     } else if kind == check.FIND_BYTE {
         find_byte(mut l, values[0], values[1], c.target[at])
+    } else if kind == check.NEXT_LINE || kind == check.SPLIT_BYTE {
+        split_values(c, mut l, e, values)
+    } else if kind == check.CODE_CALLABLE {
+        [one(values), constant(mut l, 0)]
+    } else if kind == check.LIBRARY_CALL && library_member(m, e, "string", "rsplit_once") {
+        rsplit_text(mut l, values[0], values[1])
+    } else if kind == check.LIBRARY_CALL
+        && (
+            library_member(m, e, "crc32c", "update")
+                || library_member(m, e, "crc32", "update_bytes")
+        ) {
+        let name = if library_member(m, e, "crc32c", "update") {
+            "crc32c"
+        } else {
+            "crc32"
+        }
+        [crc_update(mut l, name, values[0], values[1])]
     } else if kind == check.RSPLIT_BYTE {
         rsplit_byte(mut l, values[0], c.target[at])
     } else if kind == check.STARTS_WITH {
@@ -449,13 +466,14 @@ fn typed_map(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
-    op: u32,
+    e: source.syntax.ExprId,
     root: TypedPlace,
     values: List[ir.ValueId],
 ) -> Result[List[ir.ValueId], String] {
-    let Some((k, v)) = types.map_parts(c.tys, root.ty) else {
+    let Some((k, v)) = types.map_parts(c.tys, held_base(c, root.ty)) else {
         return Error("missing map type")
     }
+    let op = c.target[int.widen(e.index)]
     let table = values[0]
     let key = slice(
         values,
@@ -476,7 +494,41 @@ fn typed_map(
     if op == check.MAP_OP_REMOVE {
         return map_remove_op(m, c, mut l, table, k, v, key)
     }
+    if op == check.MAP_OP_UPDATE {
+        let Call(args: args, ..) = source.syntax.expr(m, e) else {
+            return Error("missing map callback")
+        }
+        let f = check.arg(m, args, 2).value
+        let at = 1 + list.len(key)
+        let callee = slice(values, at, list.len(values) - at)
+        let Some(res) = types.option_of(c.tys, type_at(c, e)) else {
+            return Error("missing map result")
+        }
+        return map_update_op(m, c, mut l, table, k, v, key, f, callee, res)
+    }
     let item = slice(values, 1 + list.len(key), words(m, c, v))
+    if op == check.MAP_OP_UPDATE_OR_INSERT {
+        let Call(args: args, ..) = source.syntax.expr(m, e) else {
+            return Error("missing map callback")
+        }
+        let f = check.arg(m, args, 3).value
+        let at = 1 + list.len(key) + list.len(item)
+        let callee = slice(values, at, list.len(values) - at)
+        return map_update_or_insert_op(
+            m,
+            c,
+            mut l,
+            p,
+            k,
+            v,
+            key,
+            item,
+            f,
+            callee,
+            type_at(c, e),
+            [],
+        )
+    }
     map_insert_values(m, c, mut l, k, v, p, key, item, [])
 }
 
@@ -504,8 +556,30 @@ fn typed_callable(
     let mut homes: List[Place] = ir.empty_list()
     let mut writes: List[bool] = ir.empty_list()
     let mut callee: List[ir.ValueId] = ir.empty_list()
-    for j in 0u64 .. n {
-        let arg = args[j]
+    let count = if closure {
+        list.len(c.lifted[int.widen(target)].captures)
+    } else {
+        n
+    }
+    let mut next = 0u64
+    for j in 0u64 .. count {
+        if closure {
+            let key = c.lifted[int.widen(target)].captures[j]
+            let ty = c.local_ty[int.widen(key)]
+            // Unit has no register, but the environment keeps source capture
+            // order. A scoped environment reserves one address per capture.
+            if ty == types.UNIT || ty == types.NEVER {
+                let empty: List[ir.ValueId] = if borrowed {
+                    [constant(mut l, 0)]
+                } else {
+                    []
+                }
+                ir.push(mut values, take empty)
+                continue
+            }
+        }
+        let arg = args[next]
+        next += 1
         let k: u64 = int.widen(arg.id)
         let indirect = !closure && j != 0 && modes[j - 1] == source.syntax.MUT
         let mut home = Place(local: 0, at: None, offset: 0, packed: types.NO_TYPE)
@@ -557,6 +631,7 @@ fn typed_primitive(
     c: check.Checked,
     mut l: Lower,
     code: u8,
+    modes: Bytes,
     site: u32,
     args: List[source.closed_ops.CallArg],
     results: List[u32],
@@ -568,6 +643,8 @@ fn typed_primitive(
     let i: u64 = int.widen(site)
     let t = if code == closed.NATIVE_ITEM {
         types.UNIT
+    } else if let Entered(..) = source.syntax.expr(m, e) && code == closed.NATIVE_LITERAL {
+        types.STRING
     } else {
         c.types[i]
     }
@@ -577,11 +654,40 @@ fn typed_primitive(
         n -= 1
     }
     let mut values: List[ir.ValueId] = ir.empty_list()
-    if code == closed.NATIVE_COMPARE {
+    if code == closed.NATIVE_COMPARE || code == closed.NATIVE_ORDER_TEST {
         let Binary(op: op, left: a, ..) = source.syntax.expr(m, e) else {
             return Error("missing comparison")
         }
         let ty = type_at(c, a)
+        if code == closed.NATIVE_ORDER_TEST {
+            let Call(args: inputs, ..) = source.syntax.expr(m, a) else {
+                return Error("missing comparison operands")
+            }
+            let Binary(right: tag, ..) = source.syntax.expr(m, e) else {
+                return Error("missing comparison tag")
+            }
+            let first = type_at(c, check.arg(m, inputs, 0).value)
+            let mut xs: List[ir.ValueId] = ir.empty_list()
+            for arg in args {
+                if arg.is_place {
+                    let part = typed_words(mut l, places[int.widen(arg.id)], words(m, c, first))
+                    ir.extend(mut xs, part)
+                } else {
+                    ir.push(mut xs, vs[int.widen(arg.id)])
+                }
+            }
+            let Some(
+                take order,
+            ) = member_values(m, c, mut l, a, inputs, first, take xs, false)? else {
+                return Ok(())
+            }
+            let known = constant(mut l, int.widen(c.target[int.widen(tag.index)]))
+            let Some(out) = binary_values(m, c, mut l, e, op, ty, take order, [known])? else {
+                return Ok(())
+            }
+            vs[int.widen(results[0])] = one(out)
+            return Ok(())
+        }
         let nwords = words(m, c, ty)
         let xs = typed_words(mut l, places[int.widen(args[0].id)], nwords)
         let ys = typed_words(mut l, places[int.widen(args[1].id)], nwords)
@@ -591,15 +697,57 @@ fn typed_primitive(
         return Ok(())
     }
     let callable = code == closed.NATIVE_CLOSURE || code == closed.NATIVE_APPLY
-    for j in 0u64 .. n {
-        if callable {
-            break
-        }
+    // Operations which edit an Inline or digest state use its address. Never
+    // load the full state into SSA just to skip those words at the call.
+    let start = if callable {
+        n
+    } else if code == closed.NATIVE_MEMBER
+        && n != 0
+        && args[0].is_place
+        && (
+            c.kind[i] == check.DIGEST_BLOCKS
+                || (
+                    c.kind[i] == check.PREFETCH
+                        || c.kind[i] == check.LIST_SWAP
+                        || c.kind[i] == check.COPY_WITHIN
+                )
+                    && types.inline_parts(c.tys, places[int.widen(args[0].id)].ty) != None
+        ) {
+        1u64
+    } else {
+        0u64
+    }
+    for j in start .. n {
         let a = args[j]
         let u: u64 = int.widen(a.id)
         if a.is_place {
             let p = places[u]
-            let xs = typed_words(mut l, p, typed_width(m, c, p.ty))
+            let raw = typed_words(mut l, p, typed_width(m, c, p.ty))
+            let want = if code == closed.NATIVE_MEMBER && held_list_arg(c.kind[i], j) {
+                held_base(c, p.ty)
+            } else if code == closed.NATIVE_MAP
+                && (c.target[i] == check.MAP_OP_GET || c.target[i] == check.MAP_OP_CONTAINS)
+                && types.held(c.tys, p.ty) != types.NO_TYPE {
+                let table = held_base(c, places[int.widen(args[0].id)].ty)
+                let Some((key, _)) = types.map_parts(c.tys, table) else {
+                    return Error("missing map type")
+                }
+                if j == 0 {
+                    table
+                } else {
+                    key
+                }
+            } else {
+                p.ty
+            }
+            let xs = if holder_read(c, p.ty, want) {
+                let Some(data) = held_words(m, c, mut l, p.ty, raw, want) else {
+                    return Error("missing borrowed payload")
+                }
+                data
+            } else {
+                take raw
+            }
             for v in xs {
                 ir.push(mut values, v)
             }
@@ -645,7 +793,15 @@ fn typed_primitive(
             repeat_packed_inline(mut l, el, values[0], count)
         } else {
             let mut xs: List[ir.ValueId] = ir.empty_list()
-            ir.fill(mut xs, count, values[0])
+            if list.len(values) == 1 {
+                ir.fill(mut xs, count, values[0])
+            } else {
+                for _ in 0u64 .. count {
+                    for word in values {
+                        ir.push(mut xs, word)
+                    }
+                }
+            }
             take xs
         }
     } else if code == closed.NATIVE_LIST {
@@ -692,13 +848,18 @@ fn typed_primitive(
         }
         take xs
     } else if code == closed.NATIVE_MAP {
-        typed_map(m, c, mut l, c.target[i], places[int.widen(args[0].id)], values)?
+        typed_map(m, c, mut l, e, places[int.widen(args[0].id)], values)?
     } else {
         let Call(args: source_args, ..) = source.syntax.expr(m, e) else {
             return Error("missing member signature")
         }
         let first = if source_args.len != 0 {
-            edited_type(m, c, source_args)
+            let ty = edited_type(m, c, source_args)
+            if held_list_arg(c.kind[i], 0) {
+                held_base(c, ty)
+            } else {
+                ty
+            }
         } else {
             types.NO_TYPE
         }
@@ -711,7 +872,102 @@ fn typed_primitive(
             }
             places[int.widen(args[n].id)].length = Some(size)
         }
-        let result: Values = if kind == check.LIST_LEN
+        let inline = types.inline_parts(c.tys, first)
+        let result: Values = if kind == check.HANDLE_CALL {
+            share_node(c, mut l, t, values[0])
+            Some([values[0]])
+        } else if kind == check.HANDLE_TAKE
+            && counted_payload(c, first) != None
+            && counted_payload(c, t) == None {
+            let dst = places[int.widen(args[n].id)]
+            let payload = option.unwrap(counted_payload(c, first))
+            let node = values[0]
+            let unique = unique_node(c, mut l, first, node)
+            let yes = block(mut l, 0)
+            let no = block(mut l, 0)
+            let done = block(mut l, 0)
+            branch(mut l, unique, yes, no)
+            l.cur = Some(yes)
+            typed_tag(m, c, mut l, dst, 0)
+            let data = read_words(mut l, node, 1, words(m, c, payload))
+            store_aggregate(mut l, dst.base, int.widen(dst.at) + 1, data)
+            let _ = runtime1(mut l, "free", node, 0, false)
+            jump0(mut l, done)
+            l.cur = Some(no)
+            typed_tag(m, c, mut l, dst, 1)
+            store_aggregate(mut l, dst.base, int.widen(dst.at) + 1, [node])
+            jump0(mut l, done)
+            l.cur = Some(done)
+            return Ok(())
+        } else if kind == check.HANDLE_TAKE {
+            // The typed cleanup edge holds the payload until allocation commits.
+            let node = allocate_node(m, c, mut l, first, list.len(values), 1)?
+            store_words(mut l, node, 1, values)
+            let init = if observed_arc(c, l, t) {
+                "task_counted_init"
+            } else {
+                "arc_init"
+            }
+            let _ = runtime1(mut l, init, node, 0, false)
+            Some([node])
+        } else if kind == check.STDIN_READ
+            || kind == check.WRITE_BYTES
+            || kind == check.ARGS_GET
+            || kind == check.ARGS_LEN {
+            typed_stream(m, c, mut l, kind, c.target[i], t, first, values)?
+        } else if kind == check.UNWRAP_OR && !list.is_empty(modes) {
+            let at = words(m, c, first)
+            let subject = slice(values, 0, at)
+            let other = slice(values, at, list.len(values) - at)
+            let fixed = static_text(m, c, check.arg(m, source_args, 1).value, mut l.program)
+            unwrap_or_values(
+                m,
+                c,
+                mut l,
+                e,
+                first,
+                t,
+                subject,
+                other,
+                modes[0] != 0,
+                modes[1] != 0 && !fixed,
+                fixed,
+                values,
+            )?
+        } else if kind == check.DIGEST_BLOCKS {
+            let state = typed_pointer(mut l, places[int.widen(args[0].id)])
+            digest_many(mut l, c.target[i], state, values)?
+        } else if kind == check.PREFETCH {
+            if let Some((el, count)) = inline {
+                let ptr = typed_pointer(mut l, places[int.widen(args[0].id)])
+                prefetch_inline(mut l, ptr, values[0], inline_stride(m, c, el), count)?
+            } else {
+                prefetch_list(m, c, mut l, first, values[0], values[1])?
+            }
+        } else if let Some(
+            (el, count),
+        ) = inline && (kind == check.LIST_SWAP || kind == check.COPY_WITHIN) {
+            let p = typed_home(mut l, places[int.widen(args[0].id)])
+            if kind == check.LIST_SWAP {
+                swap_at(m, c, mut l, p, count, el, values[0], values[1])?
+            } else {
+                let last = list.len(values) - 1
+                let other = slice(values, 1, last - 1)
+                copy_at(
+                    m,
+                    c,
+                    mut l,
+                    p,
+                    count,
+                    el,
+                    c.target[i] == 1,
+                    values[0],
+                    other,
+                    values[last],
+                    None,
+                )?
+            }
+        } else if kind == check.LIST_LEN
             && args[0].is_place
             && places[int.widen(args[0].id)].length != None {
             Some([option.unwrap(places[int.widen(args[0].id)].length)])
@@ -756,4 +1012,70 @@ fn typed_primitive(
         vs[int.widen(results[0])] = one(out)
     }
     Ok(())
+}
+
+fn typed_stream(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    kind: u8,
+    target: u32,
+    t: u32,
+    first: u32,
+    values: List[ir.ValueId],
+) -> Result[Values, String] {
+    let n = words(m, c, first)
+    if kind == check.STDIN_READ {
+        let buf = values[n]
+        let until = slice(values, n + 1, list.len(values) - n - 1)
+        if l.program.tasks || c.fault_runtime {
+            let input = slice(values, 0, n)
+            return Ok(Some(stdin_parked(c, mut l, input, buf, until)))
+        }
+        let join = stdin_room(mut l, buf)
+        let result = if const_bits(l, until[0]) == Some(0) {
+            stdin_read(mut l, buf)
+        } else {
+            stdin_until(mut l, buf, until)
+        }
+        return Ok(Some(stdin_joined(mut l, join, result)))
+    }
+    if kind == check.WRITE_BYTES {
+        task_cancel_point(mut l)
+        if check.served_has(c.served, check.ServedStreams) {
+            if !l.program.tasks {
+                return Error("served streams require the scheduler")
+            }
+            if target > 2 {
+                return Ok(Some(stream_write_line(
+                    m,
+                    c,
+                    mut l,
+                    values[1],
+                    target - 2,
+                    Some(values[0]),
+                )))
+            }
+            return Ok(Some(designated_write(c, mut l, values[0], values[1], target)))
+        }
+        if target > 2 {
+            return Ok(Some(stream_write_line(m, c, mut l, values[0], target - 2, None)))
+        }
+        return Ok(Some(stream_write(c, mut l, values[0], target)))
+    }
+    if c.fault_runtime || c.runner_launch {
+        if kind == check.ARGS_LEN {
+            return Ok(Some(runtime1(mut l, "task_args_len", values[0], 1, false)))
+        }
+        let header = one(runtime2(mut l, "task_args_get", values[0], values[1], 1, false))
+        let zero = constant(mut l, 0)
+        return Ok(Some([compare(mut l, ir.Ne, types.U64, header, zero), header]))
+    }
+    if kind == check.ARGS_LEN {
+        return Ok(Some([read_word(mut l, values[0], 1)]))
+    }
+    let types.OptionViewOf(payload: payload, ..) = c.tys[int.widen(t)] else {
+        return Error("expected an argument view")
+    }
+    Ok(Some(get_at(m, c, mut l, values[0], values[1], payload, words(m, c, t))))
 }

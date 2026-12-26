@@ -441,7 +441,27 @@ fn native_type(m: source.syntax.Module, c: check.Checked, mut ids: Indices, t: u
         }
     }
     if unheld(m, c, t) && types.map_parts(c.tys, t) == None {
-        return false
+        match c.tys[int.widen(t)] {
+            types.ArcOf(item) | types.RcOf(item) => {
+                if !native_type(m, c, mut ids, item) {
+                    return false
+                }
+            },
+            types.CellOf(_) => {},
+            types.RecordOf(r) if m.records[int.widen(r)].is_resource => {
+                // Node construction can hand the fields back on refusal. An
+                // owning payload requires the resource finalizer's field plan.
+                let fields = types.payload(m, c.tys, c.field_ty, t, 0)
+                if types.parts_own(m, c.tys, c.field_ty, fields, 0) {
+                    return false
+                }
+            },
+            _ if t == types.STDIN
+                || t == types.STDOUT
+                || t == types.STDERR
+                || t == types.ARGS => {},
+            _ => return false,
+        }
     }
     let i: u64 = int.widen(t)
     let n = if i < list.len(c.settled_words) && c.settled_words[i] != types.UNSETTLED {
@@ -492,11 +512,32 @@ fn native_signature(
     true
 }
 
+fn native_callee(m: source.syntax.Module, c: check.Checked, mut ids: Indices, target: u32) -> bool {
+    let at: u64 = int.widen(target)
+    if !ir.map_contains(ids.functions, target) {
+        if at >= list.len(m.functions)
+            || check.signature_only(m.functions[at]) && !pack_export.cell_primitive(m, target)
+            || !native_signature(m, c, mut ids, at) {
+            return false
+        }
+        let row: u32 = ir.narrow(list.len(ids.member_functions))
+        ir.map_insert(mut ids.functions, target, row)
+        ir.push(mut ids.member_functions, target)
+        ir.push(mut ids.units, m.functions[at].unit)
+        ir.push(
+            mut ids.steps,
+            check.BodySteps(entry: false, caller: false, turns: false, probe: false),
+        )
+    }
+    true
+}
+
 fn native_operation(kind: u8) -> bool {
     numeric_member(kind)
         || kind == check.WORK_STEPS
         || kind == check.FUNCTION
         || kind == check.RECORD
+        || kind == check.CORE_RECORD
         || kind == check.VARIANT
         || kind == check.TAG_IS
         || kind == check.ASSERT
@@ -608,7 +649,7 @@ fn native_bindings(
         || anchored(m, ir.narrow(index))
         || int.widen(sig.result) < list.len(c.settled_words)
             && c.settled_words[int.widen(sig.result)] >= 64
-    let mut reassigned: Map[u32, bool] = map.new()
+    let mut reassigned: Map[u32, u32] = map.new()
     let mut transfers: List[(u32, u32)] = []
     let mut pending: List[source.syntax.ExprId] = [m.functions[index].body]
     while let Some(x) = ir.pop(mut pending) {
@@ -623,6 +664,11 @@ fn native_bindings(
         }
         if !native_type(m, c, mut ids, t) {
             return false
+        }
+        // Even a plain result may project through a counted holder. Its
+        // fields are relative to the payload, beyond the reference count.
+        if !owners && types.held(c.tys, t) != types.NO_TYPE {
+            owners = true
         }
         if kind == check.LOCAL || c.constant[i] && kind != check.NARROW {
             continue
@@ -689,6 +735,10 @@ fn native_bindings(
             },
             Unit(..) => {}
             Continue(..) => {}
+            Entered(body: b, ..) => {
+                let _ = text_layout(mut ids);
+                ir.push(mut pending, b)
+            }
             Name(..) | Field(..) if kind == check.VARIANT => {}
             Block(
                 stmts: stmts,
@@ -728,7 +778,11 @@ fn native_bindings(
                             let ty = c.types[at]
                             if c.kind[at] == check.LOCAL
                                 && types.owns(m, c.tys, c.field_ty, ty, 0) {
-                                ir.map_insert(mut reassigned, c.target[at], true)
+                                ir.map_insert(mut ids.moved_locals, c.target[at], true)
+                                let last = option.unwrap_or(ir.map_get(reassigned, c.target[at]), 0)
+                                if last < a.index {
+                                    ir.map_insert(mut reassigned, c.target[at], a.index)
+                                }
                             }
                             if let types.OptionViewOf(..) = c.tys[int.widen(ty)] {
                                 return false
@@ -736,8 +790,8 @@ fn native_bindings(
                             if let types.ListOf(_) = c.tys[int.widen(ty)] {
                                 fixed_headers = false
                             }
-                            if !native_writable(m, c, a) {
-                                return false
+                            if native_packed(m, c, a) {
+                                owners = true
                             }
                             moved_local(c, mut ids, source.syntax.TAKE, v)
                             ir.push(mut pending, a)
@@ -767,14 +821,22 @@ fn native_bindings(
                 moved_local(c, mut ids, source.syntax.TAKE, v)
                 if let TryMap(mapper: f, ..) = source.syntax.expr(m, x) {
                     let fk = c.kind[int.widen(f.index)]
-                    if kind == check.CALL_VALUE
-                        || fk == check.MAPPED_VARIANT
-                        || check.mapper_path(m, f, fk) {
+                    if kind == check.CALL_VALUE {
                         return false
                     }
                     owners = true
-                    moved_local(c, mut ids, source.syntax.TAKE, f)
-                    ir.push(mut pending, f)
+                    if fk == check.MAPPED_VARIANT || check.mapper_path(m, f, fk) {
+                        if !native_type(m, c, mut ids, c.types[int.widen(f.index)]) {
+                            return false
+                        }
+                        if fk != check.MAPPED_VARIANT
+                            && !native_callee(m, c, mut ids, c.target[int.widen(f.index)]) {
+                            return false
+                        }
+                    } else {
+                        moved_local(c, mut ids, source.syntax.TAKE, f)
+                        ir.push(mut pending, f)
+                    }
                 }
                 ir.push(mut pending, v)
             },
@@ -805,26 +867,43 @@ fn native_bindings(
                     ir.push(mut pending, v)
                 }
             },
-            While(condition: a, body: b, limit: None, ..) => {
+            While(condition: a, body: b, limit: limit, ..) => {
+                if let Some(bound) = limit {
+                    owners = true
+                    ir.push(mut pending, bound)
+                }
                 ir.push(mut pending, a)
                 ir.push(mut pending, b)
             },
-            Loop(body: b, limit: None, ..) => {
+            Loop(body: b, limit: limit, ..) => {
                 owners = true
+                if let Some(bound) = limit {
+                    ir.push(mut pending, bound)
+                }
                 ir.push(mut pending, b)
             },
             Return(value: v, ..) | Break(value: v, ..) => {
                 if let Some(arg) = v {
+                    if !map.is_empty(ids.given_views) {
+                        if let Return(..) = source.syntax.expr(m, x) {
+                            if !native_view_path(m, c, mut ids, arg) {
+                                return false
+                            }
+                        }
+                    }
                     moved_local(c, mut ids, source.syntax.TAKE, arg)
                     ir.push(mut pending, arg)
                 }
             },
-            For(pattern: p, iter: r, body: b, ..) => {
+            For(pattern: p, iter: r, body: b, token: token, ..) => {
                 if let Interval(low: lo, high: hi, ..) = source.syntax.expr(m, r) {
                     ir.push(mut pending, lo)
                     ir.push(mut pending, hi)
                 } else {
                     owners = true
+                    if check.spelled(m, token + 1, "take") {
+                        moved_local(c, mut ids, source.syntax.TAKE, r)
+                    }
                     if !native_pattern_types(m, c, mut ids, p) {
                         return false
                     }
@@ -839,6 +918,14 @@ fn native_bindings(
                     ir.push(mut transfers, (x.index, c.target[int.widen(v.index)]))
                 }
                 let subject = c.types[int.widen(v.index)]
+                if let Some((_, record)) = native_projected_match(m, c, v) {
+                    for field in types.payload(m, c.tys, c.field_ty, record, 0) {
+                        if types.owns(m, c.tys, c.field_ty, field, 0)
+                            && !native_type(m, c, mut ids, field) {
+                            return false
+                        }
+                    }
+                }
                 if !owners
                     && !result.is_ok(tag(subject))
                     && (
@@ -872,7 +959,32 @@ fn native_bindings(
                     if kind == check.CALL_VALUE {
                         owners = true
                         ir.push(mut pending, f)
+                    } else if kind == check.LIBRARY_CALL {
+                        let Some((q, op)) = check.handle_call_target(m, x.index) else {
+                            return false
+                        }
+                        if !(check.spelled(m, q, "string") && check.spelled(m, op, "rsplit_once"))
+                            && !(check.spelled(m, q, "crc32c") && check.spelled(m, op, "update"))
+                            && !(
+                                check.spelled(m, q, "crc32") && check.spelled(m, op, "update_bytes")
+                            ) {
+                            return false
+                        }
+                        owners = true
                     } else if native_heap_member(kind) {
+                        if kind == check.HANDLE_CALL || kind == check.HANDLE_TAKE {
+                            let Some((q, op)) = check.handle_call_target(m, x.index) else {
+                                return false
+                            }
+                            if !(check.spelled(m, q, "arc") || check.spelled(m, q, "rc"))
+                                || !(
+                                    check.spelled(m, op, "new")
+                                        || check.spelled(m, op, "share")
+                                        || check.spelled(m, op, "try_unwrap")
+                                ) {
+                                return false
+                            }
+                        }
                         owners = true
                     } else if !native_operation(kind) {
                         return false
@@ -892,25 +1004,8 @@ fn native_bindings(
                                 }
                             }
                         }
-                        if !ir.map_contains(ids.functions, target) {
-                            if at >= list.len(m.functions)
-                                || check.signature_only(m.functions[at])
-                                || !native_signature(m, c, mut ids, at) {
-                                return false
-                            }
-                            let row: u32 = ir.narrow(list.len(ids.member_functions))
-                            ir.map_insert(mut ids.functions, target, row)
-                            ir.push(mut ids.member_functions, target)
-                            ir.push(mut ids.units, m.functions[at].unit)
-                            ir.push(
-                                mut ids.steps,
-                                check.BodySteps(
-                                    entry: false,
-                                    caller: false,
-                                    turns: false,
-                                    probe: false,
-                                ),
-                            )
+                        if !native_callee(m, c, mut ids, target) {
+                            return false
                         }
                     }
                     if kind == check.ASSERT && args.len == 1
@@ -946,13 +1041,22 @@ fn native_bindings(
                         }
                     }
                 }
+                let assembly = match source.syntax.expr(m, x) {
+                    Tuple(..) | Elements(..) => true,
+                    _ => false,
+                }
                 for k in check.low(args) .. check.high(args) {
                     let arg = m.args[k]
-                    if arg.mode == source.syntax.MUT && !native_writable(m, c, arg.value) {
-                        return false
+                    if arg.mode == source.syntax.MUT && native_packed(m, c, arg.value) {
+                        owners = true
                     }
                     if arg.mode == source.syntax.TAKE
+                        || assembly
                         || kind == check.RECORD
+                        || kind == check.HANDLE_TAKE
+                        || kind == check.UNWRAP_OR
+                        || kind == check.FROM_UTF8
+                        || kind == check.UNWRAP
                         || kind == check.VARIANT
                         || takes_operand(c, i, k - check.low(args)) {
                         moved_local(c, mut ids, source.syntax.TAKE, arg.value)
@@ -976,7 +1080,14 @@ fn native_bindings(
         }
     }
     for (site, key) in transfers {
-        if ir.map_contains(reassigned, key) {
+        // Match nodes follow their arms in the syntax arena. A mutation in
+        // an arm can precede the node index and still overwrite a taken field.
+        if let Some(last) = ir.map_get(reassigned, key) {
+            if last < site {
+                let Match(..) = source.syntax.expr(m, source.syntax.ExprId(index: site)) else {
+                    continue
+                }
+            }
             ir.map_insert(mut ids.moves, site, true)
         }
     }
@@ -1043,6 +1154,7 @@ pkg fn native_typed_body(
     c: check.Checked,
     index: u64,
     take steps: check.BodySteps,
+    view_ptr: bool,
 ) -> Option[NativeBody] {
     let mut graph = pack_export.empty_graph()
     let id: u32 = ir.narrow(index)
@@ -1055,7 +1167,10 @@ pkg fn native_typed_body(
     let mut literals: List[u64] = ir.empty_list()
     let mut assertions: Map[u32, NativeAssertion] = map.new()
     let mut callbacks: Map[u32, source.syntax.Range] = map.new()
-    let mut owners = false
+    let mut owners = view_ptr
+    if view_ptr && !native_view_path(m, c, mut ids, m.functions[index].body) {
+        return None
+    }
     let mut fixed_headers = true
     if !native_bindings(
         m,
@@ -1071,7 +1186,7 @@ pkg fn native_typed_body(
         return None
     }
     let built = if owners {
-        native_owned_body(m, c, ids, index)
+        native_owned_body(m, c, ids, index, view_ptr)
     } else {
         lower_body(
             m,
@@ -1113,7 +1228,7 @@ pkg fn native_typed_body(
 
 pkg fn scalar_body(m: source.syntax.Module, c: check.Checked, index: u64) -> bool {
     let steps = check.BodySteps(entry: false, caller: false, turns: false, probe: false)
-    option.is_some(native_typed_body(m, c, index, take steps))
+    option.is_some(native_typed_body(m, c, index, take steps, false))
 }
 
 type NativeKey: plain {

@@ -315,6 +315,10 @@ fn typed_scalar(
 }
 
 type TypedPlace {
+    // When the callee returns a nullable address, the option tag can
+    // be materialized locally but its payload still lives in the caller.
+    loan: Option[ir.ValueId],
+    writeback: Option[(ir.ValueId, ir.AddressBase, u32)],
     handle: Option[ir.ValueId],
     length: Option[ir.ValueId],
     base: ir.AddressBase,
@@ -450,6 +454,22 @@ fn typed_header(mut l: Lower, p: TypedPlace) -> ir.ValueId {
     load(mut l, a)
 }
 
+fn typed_deref(c: check.Checked, mut l: Lower, mut p: TypedPlace) -> Result[(), String] {
+    let Some(steps) = held_steps(c, l, p.ty, 0) else {
+        return Error("missing holder layout")
+    }
+    let node = typed_header(mut l, p)
+    let payload = held_place(mut l, node, steps)
+    let Some(ptr) = payload.at else {
+        return Error("missing holder payload")
+    }
+    p.base = ir.ValueBase(ptr)
+    p.at = ir.narrow(payload.offset)
+    p.handle = None
+    p.ty = held_base(c, p.ty)
+    Ok(())
+}
+
 fn typed_locate(
     m: source.syntax.Module,
     c: check.Checked,
@@ -493,6 +513,8 @@ fn typed_locate(
             None
         }
         TypedPlace(
+            loan: None,
+            writeback: None,
             length: None,
             handle: handle,
             base: base,
@@ -503,6 +525,23 @@ fn typed_locate(
     }
     let mut through = false
     for step in addr.steps {
+        if let FieldStep(_) | VariantFieldStep(..) = step {
+            if let Some(ptr) = p.loan {
+                p.base = ir.ValueBase(ptr)
+                p.at = 0
+                p.loan = None
+                continue
+            }
+            if types.held(c.tys, p.ty) != types.NO_TYPE {
+                typed_deref(c, mut l, mut p)?
+            }
+            if resource_of(m, c, p.ty) != None {
+                let node = typed_header(mut l, p)
+                p.base = ir.ValueBase(read_word(mut l, node, 0))
+                p.at = 0
+                p.handle = None
+            }
+        }
         match step {
             FieldStep(index) => {
                 p.at += typed_field(m, c, p.ty, 0, index)
@@ -530,6 +569,8 @@ fn typed_locate(
                         let home = ir.SlotBase(ir.SlotId(id: slot))
                         store_aggregate(mut l, home, 0, decoded)
                         p = TypedPlace(
+                            loan: None,
+                            writeback: Some((at, home, el)),
                             length: None,
                             handle: None,
                             base: home,
@@ -546,6 +587,8 @@ fn typed_locate(
                         types.NO_TYPE
                     }
                     p = TypedPlace(
+                        loan: None,
+                        writeback: None,
                         length: None,
                         handle: None,
                         base: ir.ValueBase(at),
@@ -575,6 +618,8 @@ fn typed_locate(
                 }
                 let item = inline_element(mut l, base, vs[int.widen(idx)], stride, n)
                 p = TypedPlace(
+                    loan: None,
+                    writeback: None,
                     length: None,
                     handle: None,
                     base: ir.ValueBase(item),
@@ -596,6 +641,8 @@ fn typed_locate(
                 }
                 let word = typed_scalar_type(tag)
                 p = TypedPlace(
+                    loan: None,
+                    writeback: None,
                     length: None,
                     handle: None,
                     base: ir.ValueBase(at),
@@ -607,6 +654,8 @@ fn typed_locate(
             HeaderStep(field) => {
                 let header = typed_header(mut l, p)
                 p = TypedPlace(
+                    loan: None,
+                    writeback: None,
                     length: None,
                     handle: if field == 1 {
                         p.length
@@ -620,7 +669,11 @@ fn typed_locate(
                 )
             },
             DerefStep => {
-                through = true
+                if types.held(c.tys, p.ty) != types.NO_TYPE {
+                    typed_deref(c, mut l, mut p)?
+                } else {
+                    through = true
+                }
             },
         }
     }
@@ -638,7 +691,7 @@ fn typed_call(
     mut loaded: Map[u32, ir.ValueId],
     args: List[source.closed_ops.CallArg],
     results: List[u32],
-    places: List[TypedPlace],
+    mut places: List[TypedPlace],
     mut vs: List[ir.ValueId],
 ) -> Result[(), String] {
     let f: u64 = int.widen(target)
@@ -742,7 +795,20 @@ fn typed_call(
             verifier_call(m, mut l, f)
             if is_view_ptr(mut l.program, f) {
                 let ptr = one(call(mut l, ir.Direct(callee), take passed, 1, true))
-                view_ptr_words(m, c, mut l, ptr, sig.result)
+                if destination && l.view_ptr {
+                    let k: u64 = int.widen(args[0].id)
+                    if option_view(m, c, sig.result) != None {
+                        places[k].loan = Some(ptr)
+                        view_ptr_words(m, c, mut l, ptr, sig.result)
+                    } else {
+                        places[k].base = ir.ValueBase(ptr)
+                        places[k].at = 0
+                        placed = true
+                        ir.empty_list()
+                    }
+                } else {
+                    view_ptr_words(m, c, mut l, ptr, sig.result)
+                }
             } else {
                 call_result(mut l, target, callee, n, check.NONE, take passed)
             }
@@ -848,7 +914,9 @@ fn typed_memory(
                     emit(mut l, ir.Store(address: from, value: y))
                 }
                 emit(mut l, ir.Store(address: to, value: x))
-            } else if n >= WIDE
+            } else if (
+                n >= WIDE || n >= LARGE_ARGUMENT && types.owns(m, c.tys, c.field_ty, a.ty, 0)
+            )
                 && (
                     match inst {
                         Copy(..) => true,
@@ -898,12 +966,72 @@ fn typed_memory(
             let text = literal_addr(mut l, c.pat_bits[int.widen(pattern)])
             vs[int.widen(results[0])] = same_list(mut l, input, text, 1)
         },
-        Call(PrimitiveCall(code, _), site, args, results, _) if code >= closed.NATIVE_MEMBER => {
+        Call(PrimitiveCall(code, _), _, args, _, _) if code == closed.NATIVE_REPACK => {
+            let mut row = places[int.widen(args[0].id)]
+            if let Some((ptr, home, ty)) = row.writeback {
+                row.base = home
+                row.at = 0
+                row.packed = types.NO_TYPE
+                row.ty = ty
+                row.handle = None
+                let values = typed_words(mut l, row, words(m, c, ty))
+                store_element(m, c, mut l, ptr, ty, values, 0)
+            }
+        },
+        Call(
+            PrimitiveCall(code, _),
+            site,
+            args,
+            results,
+            _,
+        ) if code == closed.NATIVE_ROW || code == closed.NATIVE_TAKE_ROW => {
+            let seq = places[int.widen(args[0].id)]
+            let p = typed_header(mut l, seq)
+            let idx = vs[int.widen(args[1].id)]
+            let dst = places[int.widen(args[2].id)]
+            let skip = if types.map_parts(c.tys, seq.ty) != None {
+                Some(block(mut l, 0))
+            } else {
+                None
+            }
+            let row = loop_row(
+                m,
+                c,
+                mut l,
+                source.syntax.ExprId(index: site),
+                dst.ty,
+                p,
+                idx,
+                skip,
+                code == closed.NATIVE_TAKE_ROW,
+            )
+            store_aggregate(mut l, dst.base, int.widen(dst.at), row)
+            let yes = constant(mut l, 1)
+            vs[int.widen(results[0])] = if let Some(vacant) = skip {
+                let join = block(mut l, 1)
+                jump1(mut l, join, yes)
+                l.cur = Some(vacant)
+                let no = constant(mut l, 0)
+                jump1(mut l, join, no)
+                l.cur = Some(join)
+                params_of(l, join)[0]
+            } else {
+                yes
+            }
+        },
+        Call(
+            PrimitiveCall(code, modes),
+            site,
+            args,
+            results,
+            _,
+        ) if code >= closed.NATIVE_MEMBER => {
             typed_primitive(
                 m,
                 c,
                 mut l,
                 code,
+                modes,
                 site,
                 args,
                 results,
@@ -929,7 +1057,7 @@ fn typed_memory(
                 mut loaded,
                 args,
                 results,
-                places,
+                mut places,
                 mut vs,
             )?
         },
@@ -1391,6 +1519,42 @@ fn typed_return_call(
     called
 }
 
+// narrow_integer represents a checked cast as a success test followed
+// by an unconditional overflow on the other edge. Preserve its unwind
+// target on the native narrow operation so loop optimizers can see it.
+fn typed_narrow_edge(
+    f: source.closed_ops.TypedBody,
+    k: u64,
+    ok: u32,
+) -> Option[(u32, Option[u32])] {
+    let Branch(test, yes, no) = f.blocks[k].term else {
+        return None
+    }
+    if test != ok || !list.is_empty(yes.args) || !list.is_empty(no.args) {
+        return None
+    }
+    let bad = view f.blocks[int.widen(no.target)]
+    let Unreachable = bad.term else {
+        return None
+    }
+    if list.len(bad.insts) != 3 {
+        return None
+    }
+    let Const(a, 255) = bad.insts[0] else {
+        return None
+    }
+    let Const(b, 1) = bad.insts[1] else {
+        return None
+    }
+    let Binary(z, 0, x, y, fail_to) = bad.insts[2] else {
+        return None
+    }
+    if x != a || y != b || typed_word(f, z) != types.U8 {
+        return None
+    }
+    Some((yes.target, fail_to))
+}
+
 fn project_typed(
     m: Option[View[source.syntax.Module]],
     c: Option[View[check.Checked]],
@@ -1479,6 +1643,8 @@ fn project_typed(
         ir.push(
             mut places,
             TypedPlace(
+                loan: None,
+                writeback: None,
                 length: None,
                 handle: None,
                 base: ir.SlotBase(ir.SlotId(id: slot)),
@@ -1515,11 +1681,59 @@ fn project_typed(
         l.cur = Some(blocks[k])
         let b = view f.blocks[k]
         let mut final_tag: Option[(u32, u32)] = None
+        let mut paired = false
         for j in 0u64 .. list.len(b.insts) {
             if sited {
                 typed_site(mut l, at, site, f.inst_sites[k][j])
             }
+            if paired {
+                paired = false
+                continue
+            }
             let inst = view b.insts[j]
+            if let Convert(
+                dst,
+                Some(ok),
+                src,
+                2,
+            ) = inst && j + 1 == list.len(b.insts) && types.is_integer(typed_word(f, dst)) {
+                if let Some((yes, edge)) = typed_narrow_edge(f, k, ok) {
+                    let outer = l.fail
+                    if let Some(target) = edge {
+                        ir.push(mut pending, target)
+                        l.fail = Some(ir.BlockId(id: blocks[int.widen(target)]))
+                    }
+                    vs[
+                        int.widen(dst)
+                    ] = narrow_value(
+                        mut l,
+                        vs[int.widen(src)],
+                        typed_word(f, src),
+                        typed_word(f, dst),
+                    )
+                    l.fail = outer
+                    ir.push(mut pending, yes)
+                    jump0(mut l, blocks[int.widen(yes)])
+                    break
+                }
+            }
+            // The closed integer form names both halves separately. One
+            // multiply defines both results and consumes each operand once.
+            if let IntOp(lo, None, 2, 0, x, y) = inst && j + 1 < list.len(b.insts) {
+                if let Binary(
+                    hi,
+                    15,
+                    a,
+                    d,
+                    None,
+                ) = b.insts[j + 1] && a == x && d == y && typed_word(f, lo) == types.U64 {
+                    let parts = mul_wide(mut l, vs[int.widen(x)], vs[int.widen(y)])
+                    vs[int.widen(hi)] = parts[0]
+                    vs[int.widen(lo)] = parts[1]
+                    paired = true
+                    continue
+                }
+            }
             let failure = l.fail
             let handler = match inst {
                 Unary(_, _, _, edge)
@@ -1680,6 +1894,8 @@ fn project_typed(
                     } else if let Some(ptr) = output {
                         let t = checked.signatures[int.widen(f.signature)].result
                         let p = TypedPlace(
+                            loan: None,
+                            writeback: None,
                             length: None,
                             handle: None,
                             base: ir.ValueBase(ptr),
@@ -1756,7 +1972,7 @@ fn typed_function(
     } else {
         check.BodySteps(entry: false, caller: false, turns: false, probe: false)
     }
-    let Some(take native) = closed.native_typed_body(m, c, index, take steps) else {
+    let Some(take native) = closed.native_typed_body(m, c, index, take steps, l.view_ptr) else {
         return Ok(false)
     }
     for target in native.functions {
@@ -1782,7 +1998,10 @@ fn typed_function(
     let mut headers: Map[u32, ir.ValueId] = map.new()
     let mut output: Option[ir.ValueId] = None
     if list.len(params) > arity {
-        let ptr = if l.out != check.NONE && list.is_empty(l.exits) && l.view_out == check.NONE {
+        let ptr = if l.view_ptr {
+            // The address is the single return operand, with no output home.
+            ir.ValueId(id: check.NONE)
+        } else if l.out != check.NONE && list.is_empty(l.exits) && l.view_out == check.NONE {
             ir.ValueId(id: l.out)
         } else if words(m, c, sig.result) < WIDE
             && types.is_product(c.tys, sig.result)

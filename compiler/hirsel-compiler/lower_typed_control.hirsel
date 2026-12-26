@@ -63,6 +63,29 @@ fn native_result(
     Ok(native_read(id))
 }
 
+fn native_payload(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    if types.held(c.tys, t) == types.NO_TYPE {
+        return Ok(at)
+    }
+    let item = innermost_payload(c, t)
+    let Some(layout) = declared(c, ids, item) else {
+        return Error(Layout(item))
+    }
+    Ok(locate(
+        mut w,
+        2,
+        at,
+        [source.closed_ops.DerefStep],
+        source.closed_ops.LayoutSlot(layout.row),
+    ))
+}
+
 fn native_place(
     m: source.syntax.Module,
     c: check.Checked,
@@ -76,20 +99,25 @@ fn native_place(
     }
     match source.syntax.expr(m, x) {
         Field(base: b, ..) if c.kind[i] == check.FIELD || c.kind[i] == check.VIEW_FIELD => {
-            let at = native_place(m, c, ids, mut w, b)?
+            let base = native_place(m, c, ids, mut w, b)?
+            let at = native_payload(c, ids, mut w, base, c.types[int.widen(b.index)])?
             field_place(c, ids, mut w, at, 0, c.target[i], c.types[i])
         },
         Index(base: b, index: idx, ..) => {
-            let t = c.types[int.widen(b.index)]
+            let container = c.types[int.widen(b.index)]
+            let t = innermost_payload(c, container)
             let it = c.types[int.widen(idx.index)]
             if !types.is_integer(it) || types.is_signed(it) {
                 return Error(Expression(idx.index))
             }
-            let at = native_place(m, c, ids, mut w, b)?
+            let base = native_place(m, c, ids, mut w, b)?
+            let at = native_payload(c, ids, mut w, base, container)?
             let v = native_eval(m, c, ids, mut w, idx)?
             let index = widen_unsigned(mut w, v.id, it, types.U64)?
             if let Some((el, _)) = types.inline_parts(c.tys, t) {
-                if !index_reads(m, c, idx) && passing_place(m, c, ids, b) {
+                if !index_reads(m, c, idx)
+                    && passing_place(m, c, ids, b)
+                    && native_changes(m, c, b, idx) {
                     return Error(Expression(idx.index))
                 }
                 return element_at(c, ids, mut w, at, index, el)
@@ -136,6 +164,167 @@ fn native_place(
     }
 }
 
+// A replacement must finish every fallible operand before it destroys
+// the previous value. Stage only the writes, so a nested constructor can
+// initialize the selected payload in place without a second full-width home.
+fn native_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    dst: u32,
+    deferred: bool,
+    mut moves: List[NativeValue],
+    mut stores: List[source.closed_ops.Inst],
+) -> Result[bool, Issue] {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    let fields = match source.syntax.expr(m, x) {
+        Call(args: args, ..) | Tuple(items: args, ..) | Elements(items: args, ..) => args,
+        _ => source.syntax.Range(start: 0, len: 0),
+    }
+    let inline = types.inline_parts(c.tys, t)
+    let slots = if types.lends_slot(c.tys, t) {
+        types.items(c.tys, t)
+    } else {
+        ir.empty_list()
+    }
+    let tag = if c.kind[i] == check.VARIANT {
+        c.target[i]
+    } else {
+        0u32
+    }
+    if c.kind[i] == check.VARIANT {
+        if deferred {
+            ir.push(mut stores, source.closed_ops.TagWrite(dst, tag))
+        } else {
+            emit_inst(mut w, source.closed_ops.TagWrite(dst, tag))
+        }
+    }
+    let mut borrowed = false
+    for k in check.low(fields) .. check.high(fields) {
+        let a = m.args[k]
+        let actual = c.types[int.widen(a.value.index)]
+        let field = if c.arg_field[k] != check.NONE {
+            c.arg_field[k]
+        } else {
+            ir.narrow(k - check.low(fields))
+        }
+        // A constructor may coerce a counted holder to its borrowed
+        // payload. The field stores the payload words, never the holder.
+        let ty = if types.held(c.tys, actual) != types.NO_TYPE && inline == None {
+            let parts = types.payload(m, c.tys, c.field_ty, t, tag)
+            if int.widen(field) < list.len(parts)
+                && parts[int.widen(field)] == innermost_payload(c, actual) {
+                parts[int.widen(field)]
+            } else {
+                actual
+            }
+        } else {
+            actual
+        }
+        if empty_type(ty) {
+            let _ = native_eval(m, c, ids, mut w, a.value)?
+            if w.terminated {
+                return Ok(false)
+            }
+            continue
+        }
+        let at = if let Some((item, _)) = inline {
+            if ty != item {
+                return Error(Layout(ty))
+            }
+            let index = literal(mut w, types.U64, k - check.low(fields))?
+            element_at(c, ids, mut w, dst, index, item)?
+        } else {
+            field_place(c, ids, mut w, dst, tag, field, ty)?
+        }
+        if deferred {
+            let kind = c.kind[int.widen(a.value.index)]
+            if kind == check.VARIANT || kind == check.RECORD {
+                if native_fields(m, c, ids, mut w, a.value, at, true, mut moves, mut stores)? {
+                    borrowed = true
+                }
+                if w.terminated {
+                    return Ok(false)
+                }
+                continue
+            }
+            if let Repeat(
+                value: seed,
+                ..,
+            ) = source.syntax.expr(m, a.value) && types.inline_parts(c.tys, ty) != None {
+                let v = native_eval(m, c, ids, mut w, seed)?
+                if w.terminated {
+                    return Ok(false)
+                }
+                let arg = native_arg(c, ids, mut w, c.types[int.widen(seed.index)], v.id)
+                ir.push(
+                    mut stores,
+                    source.closed_ops.Call(
+                        source.closed_ops.PrimitiveCall(NATIVE_REPEAT, []),
+                        a.value.index,
+                        [arg, place_arg(at)],
+                        [],
+                        None,
+                    ),
+                )
+                continue
+            }
+        }
+        let v = native_eval(m, c, ids, mut w, a.value)?
+        if w.terminated {
+            return Ok(false)
+        }
+        if let Some(child) = declared(c, ids, ty) {
+            let src = if actual != ty {
+                let arg = native_arg(c, ids, mut w, actual, v.id)
+                native_payload(c, ids, mut w, arg.id, actual)?
+            } else {
+                native_home(mut w, v.id, child.row)
+            }
+            if deferred {
+                if passing_place(m, c, ids, a.value) && types.plain(m, c.tys, c.field_ty, ty) {
+                    let ptr = snapshot(mut w, child, v.id)
+                    let saved = native_home(mut w, ptr, child.row)
+                    ir.push(
+                        mut stores,
+                        source.closed_ops.Copy(at, saved, source.closed_ops.CopyWhole, 0, true),
+                    )
+                } else {
+                    ir.push(
+                        mut stores,
+                        source.closed_ops.Copy(at, src, source.closed_ops.CopyWhole, 1, false),
+                    )
+                }
+            } else {
+                transfer(mut w, at, src)
+            }
+            if types.owns(m, c.tys, c.field_ty, ty, 0)
+                && a.mode != source.syntax.VIEW
+                && !(
+                    int.widen(field) < list.len(slots)
+                        && types.lent_slot(c.tys, slots[int.widen(field)])
+                )
+                && (inline != None || !view_part(m, c, t, tag, field)) {
+                if v.guard == check.NONE {
+                    borrowed = true
+                } else {
+                    ir.push(mut moves, v)
+                }
+            }
+        } else {
+            if deferred {
+                ir.push(mut stores, source.closed_ops.Store(at, v.id))
+            } else {
+                write(mut w, at, v.id)
+            }
+        }
+    }
+    Ok(borrowed)
+}
+
 fn native_construct(
     m: source.syntax.Module,
     c: check.Checked,
@@ -148,57 +337,18 @@ fn native_construct(
     let Some(layout) = declared(c, ids, t) else {
         return Error(Layout(t))
     }
-    let fields = match source.syntax.expr(m, x) {
-        Call(args: args, ..) | Tuple(items: args, ..) | Elements(items: args, ..) => args,
-        _ => source.syntax.Range(start: 0, len: 0),
-    }
-    let inline = types.inline_parts(c.tys, t)
-    let tag = if c.kind[i] == check.VARIANT {
-        c.target[i]
-    } else {
-        0u32
-    }
     let dst = native_destination_slot(mut w, x, layout)
-    if c.kind[i] == check.VARIANT {
-        emit_inst(mut w, source.closed_ops.TagWrite(dst, tag))
-    }
-    let mut moves: List[NativeValue] = ir.empty_list()
     let mark = list.len(w.owned_text)
-    for k in check.low(fields) .. check.high(fields) {
-        let a = m.args[k]
-        let ty = c.types[int.widen(a.value.index)]
-        let field = if c.arg_field[k] != check.NONE {
-            c.arg_field[k]
-        } else {
-            ir.narrow(k - check.low(fields))
-        }
-        let v = native_eval(m, c, ids, mut w, a.value)?
-        if w.terminated {
-            return Ok(native_read(check.NONE))
-        }
-        if empty_type(ty) {
-            continue
-        }
-        let at = if let Some((item, _)) = inline {
-            if ty != item {
-                return Error(Layout(ty))
-            }
-            let index = literal(mut w, types.U64, k - check.low(fields))?
-            element_at(c, ids, mut w, dst, index, item)?
-        } else {
-            field_place(c, ids, mut w, dst, tag, field, ty)?
-        }
-        if let Some(child) = declared(c, ids, ty) {
-            let src = native_home(mut w, v.id, child.row)
-            transfer(mut w, at, src)
-            if types.owns(m, c.tys, c.field_ty, ty, 0)
-                && a.mode != source.syntax.VIEW
-                && (inline != None || !view_part(m, c, t, tag, field)) {
-                ir.push(mut moves, v)
-            }
-        } else {
-            write(mut w, at, v.id)
-        }
+    let mut moves: List[NativeValue] = []
+    let mut stores: List[source.closed_ops.Inst] = []
+    let borrowed = native_fields(m, c, ids, mut w, x, dst, false, mut moves, mut stores)?
+    if w.terminated {
+        return Ok(native_read(check.NONE))
+    }
+    // A borrowed tuple is a projection. Its component temporaries stay
+    // separately owned until the enclosing expression ends.
+    if borrowed {
+        return Ok(native_read(address_of(mut w, dst, layout.row)))
     }
     while let Some(v) = ir.pop(mut moves) {
         native_transfer(mut w, v, mark)?
@@ -225,7 +375,18 @@ fn native_bind_pattern(
     if kind == patterns.P_BIND {
         let local = c.pat_target[i]
         if c.local_binding[int.widen(local)] != check.Immutable {
-            return bind_parts(m, c, ids, mut w, p, value, p.index)
+            let home = if let Some(layout) = declared(c, ids, ty) {
+                let ptr = snapshot(mut w, layout, value)
+                native_home(mut w, ptr, layout.row)
+            } else if empty_type(ty) {
+                value
+            } else {
+                let at = slot(mut w, ty)?
+                write(mut w, at, value)
+                at
+            }
+            bind(mut w, local, home)
+            return Ok(())
         }
         let v = if snapshot_plain && types.plain(m, c.tys, c.field_ty, ty) {
             if let Some(layout) = declared(c, ids, ty) {
@@ -264,6 +425,11 @@ fn native_bind_pattern(
             continue
         }
         let child = c.pat_ty[int.widen(part.index)]
+        if !empty_type(child) && lent_payload(m, c, part) {
+            let home = field_place(c, ids, mut w, at, arm, c.pat_field[k], child)?
+            bind(mut w, c.pat_target[int.widen(part.index)], home)
+            continue
+        }
         let v = get_field(c, ids, mut w, at, arm, c.pat_field[k], child)?
         native_bind_pattern(m, c, ids, mut w, part, v, snapshot_plain)?
     }
@@ -292,6 +458,202 @@ fn native_takes_pattern(
     false
 }
 
+fn native_test(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    v: NativeValue,
+    next: u32,
+    x: source.syntax.ExprId,
+) -> Result[(), Issue] {
+    let ty = c.pat_ty[int.widen(p.index)]
+    if let Alt(items: items) = source.syntax.pattern_of(m, p) {
+        let yes = block(mut w)
+        for k in check.low(items) .. check.high(items) {
+            let miss = if k + 1 == check.high(items) {
+                next
+            } else {
+                block(mut w)
+            }
+            native_test(m, c, ids, mut w, m.pat_fields[k].pattern, v, miss, x)?
+            jump(mut w, yes)
+            if miss != next {
+                start(mut w, miss, 0)
+            }
+        }
+        start(mut w, yes, 0)
+        return Ok(())
+    }
+    if c.pat_kind[int.widen(p.index)] == patterns.P_VALUE && (ty == types.STRING || octets(c, ty)) {
+        let arg = native_arg(c, ids, mut w, ty, v.id)
+        let same = native_op(c, ids, mut w, NATIVE_TEXT_TEST, p.index, types.BOOL, [arg], false)?
+        let yes = block(mut w)
+        split(mut w, same.id, yes, next)
+        start(mut w, yes, 0)
+    } else if c.pat_kind[int.widen(p.index)] == patterns.P_RECORD
+        || c.pat_kind[int.widen(p.index)] == patterns.P_TAG {
+        let at: u64 = int.widen(p.index)
+        let Some(layout) = declared(c, ids, ty) else {
+            return Error(Layout(ty))
+        }
+        let tag = if c.pat_kind[at] == patterns.P_TAG {
+            let yes = block(mut w)
+            arm_test(mut w, v.id, layout.row, c.pat_target[at], yes, next)?
+            start(mut w, yes, 0)
+            c.pat_target[at]
+        } else {
+            0u32
+        }
+        let fields = match source.syntax.pattern_of(m, p) {
+            Ctor(fields: f, ..) | TuplePattern(items: f, ..) => f,
+            _ => return Ok(()),
+        }
+        for k in check.low(fields) .. check.high(fields) {
+            let sub = m.pat_fields[k].pattern
+            let child: u64 = int.widen(sub.index)
+            if c.pat_kind[child] == patterns.P_WILD
+                || c.pat_kind[child] == patterns.P_BIND
+                || empty_type(c.pat_ty[child]) {
+                continue
+            }
+            let base = native_home(mut w, v.id, layout.row)
+            let word = get_field(c, ids, mut w, base, tag, c.pat_field[k], c.pat_ty[child])?
+            native_test(m, c, ids, mut w, sub, native_read(word), next, x)?
+        }
+    } else {
+        test_pattern(m, c, ids, mut w, p, v.id, next, x.index)?
+    }
+    Ok(())
+}
+
+// Once the native convention planner has proved an outliving result,
+// carry its address through control flow. A nullable view uses zero for None.
+fn native_view_path(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    x: source.syntax.ExprId,
+) -> bool {
+    let i: u64 = int.widen(x.index)
+    ir.map_insert(mut ids.given_views, x.index, true)
+    if c.types[i] == types.NEVER {
+        return true
+    }
+    if c.kind[i] == check.VARIANT {
+        if let Call(args: args, ..) = source.syntax.expr(m, x) {
+            return args.len == 1 && native_view_path(m, c, mut ids, m.args[check.low(args)].value)
+        }
+        return true
+    }
+    match source.syntax.expr(m, x) {
+        Block(tail: Some(v), ..)
+            | Moved(operand: v, ..)
+            | Ascribe(value: v, ..) => native_view_path(m, c, mut ids, v),
+        If(
+            yes: a,
+            no: Some(b),
+            ..,
+        ) => native_view_path(m, c, mut ids, a) && native_view_path(m, c, mut ids, b),
+        Match(arms: arms, ..) => {
+            for j in check.low(arms) .. check.high(arms) {
+                if !native_view_path(m, c, mut ids, m.arms[j].body) {
+                    return false
+                }
+            }
+            true
+        },
+        Name(..) | Field(..) | Index(..) => {
+            if let types.OptionViewOf(..) = c.tys[int.widen(c.types[i])] {
+                return false
+            }
+            native_root(m, c, x) != check.NONE && !native_packed(m, c, x)
+        },
+        _ => false,
+    }
+}
+
+fn native_join(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[Join, Issue] {
+    if ir.map_contains(ids.given_views, x.index) {
+        if let Some(layout) = declared(c, ids, c.types[int.widen(x.index)]) {
+            return Ok(scalar_join(None, pointer(mut w, layout.row)))
+        }
+    }
+    join(m, c, ids, mut w, x, check.NONE)
+}
+
+fn native_projected_match(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+) -> Option[(source.syntax.ExprId, u32)] {
+    let Field(base: b, ..) = source.syntax.expr(m, x) else {
+        return None
+    }
+    let Call(..) | Try(..) | TryMap(..) = source.syntax.expr(m, b) else {
+        return None
+    }
+    let i: u64 = int.widen(x.index)
+    let parent = c.types[int.widen(b.index)]
+    let types.RecordOf(r) = c.tys[int.widen(parent)] else {
+        return None
+    }
+    if c.kind[i] != check.FIELD
+        || unheld(m, c, parent)
+        || !types.owns(m, c.tys, c.field_ty, c.types[i], 0)
+        || view_part(m, c, parent, 0, c.target[i]) {
+        return None
+    }
+    Some((b, parent))
+}
+
+// Matching an owning field of a temporary consumes only that field. Keep
+// its siblings on the cleanup stack through every arm and failure edge.
+fn native_subject(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[NativeValue, Issue] {
+    let Some((base, parent)) = native_projected_match(m, c, x) else {
+        return native_eval(m, c, ids, mut w, x)
+    }
+    let v = native_eval(m, c, ids, mut w, base)?
+    if w.terminated {
+        return Ok(native_read(check.NONE))
+    }
+    let Some(layout) = declared(c, ids, parent) else {
+        return Error(Layout(parent))
+    }
+    let at = native_home(mut w, v.id, layout.row)
+    let index = c.target[int.widen(x.index)]
+    let t = c.types[int.widen(x.index)]
+    let selected = get_field(c, ids, mut w, at, 0, index, t)?
+    if v.guard != NATIVE_TEMP {
+        return Ok(native_read(selected))
+    }
+    native_move(mut w, v)?
+    let parts = types.payload(m, c.tys, c.field_ty, parent, 0)
+    for k in 0u64 .. list.len(parts) {
+        let field = ir.narrow::[u64, u32](k)
+        if field != index
+            && !view_part(m, c, parent, 0, field)
+            && types.owns(m, c.tys, c.field_ty, parts[k], 0) {
+            let other = get_field(c, ids, mut w, at, 0, field, parts[k])?
+            let _ = native_result(m, c, ids, mut w, parts[k], other)?
+        }
+    }
+    native_result(m, c, ids, mut w, t, selected)
+}
+
 fn native_match(
     m: source.syntax.Module,
     c: check.Checked,
@@ -302,14 +664,15 @@ fn native_match(
     arms: source.syntax.Range,
 ) -> Result[NativeValue, Issue] {
     let t = c.types[int.widen(x.index)]
-    let mut j = join(m, c, ids, mut w, x, check.NONE)?
+    let mut j = native_join(m, c, ids, mut w, x)?
     let before = list.len(w.owned_text)
-    let v = native_eval(m, c, ids, mut w, subject)?
+    let v = native_subject(m, c, ids, mut w, subject)?
     if w.terminated {
         return Ok(native_read(check.NONE))
     }
     let mutable = native_may_write(m, c, subject)
-    let owns = types.owns(m, c.tys, c.field_ty, t, 0)
+    let mut owns = types.owns(m, c.tys, c.field_ty, t, 0)
+    let mut joined = false
     let mark = list.len(w.owned_text)
     let fresh = v.guard == NATIVE_TEMP && mark > before && w.owned_text[mark - 1] == v.id
     let floor = if fresh {
@@ -321,7 +684,7 @@ fn native_match(
     for k in check.low(arms) .. check.high(arms) {
         let arm = m.arms[k]
         let p = arm.pattern
-        let taking = native_takes_pattern(m, c, ids, p)
+        let taking = v.guard != check.NONE && native_takes_pattern(m, c, ids, p)
         if taking && v.guard == NATIVE_TEMP && !fresh {
             return Error(Expression(x.index))
         }
@@ -330,26 +693,7 @@ fn native_match(
         } else {
             block(mut w)
         }
-        let ty = c.pat_ty[int.widen(p.index)]
-        if c.pat_kind[int.widen(p.index)] == patterns.P_VALUE
-            && (ty == types.STRING || octets(c, ty)) {
-            let arg = native_arg(c, ids, mut w, ty, v.id)
-            let same = native_op(
-                c,
-                ids,
-                mut w,
-                NATIVE_TEXT_TEST,
-                p.index,
-                types.BOOL,
-                [arg],
-                false,
-            )?
-            let yes = block(mut w)
-            split(mut w, same.id, yes, next)
-            start(mut w, yes, 0)
-        } else {
-            test_pattern(m, c, ids, mut w, p, v.id, next, x.index)?
-        }
+        native_test(m, c, ids, mut w, p, v, next, x)?
         if !taking || arm.guard != None {
             native_bind_pattern(m, c, ids, mut w, p, v.id, mutable)?
         }
@@ -380,6 +724,10 @@ fn native_match(
                 v.id
             }
             native_take_parts(m, c, ids, mut w, p, whole, arm.body)?
+        } else if fresh
+            && !pattern_has_bindings(m, c, p)
+            && !check.spelled(m, check.token_of(m, x), "match") {
+            drop_owner(mut w, None)
         } else if fresh && c.pat_kind[int.widen(p.index)] == patterns.P_TAG {
             let at: u64 = int.widen(p.index)
             let fields = types.payload(m, c.tys, c.field_ty, c.pat_ty[at], c.pat_target[at])
@@ -388,8 +736,15 @@ fn native_match(
             }
         }
         let result = native_eval(m, c, ids, mut w, arm.body)?
-        if owns && !w.terminated {
-            native_transfer(mut w, result, floor)?
+        if !w.terminated {
+            if joined && owns != (result.guard != check.NONE) {
+                return Error(Expression(x.index))
+            }
+            owns = result.guard != check.NONE
+            joined = true
+            if owns {
+                native_transfer(mut w, result, floor)?
+            }
         }
         native_finish(mut w, floor)
         leg(mut w, mut j, result.id)?
@@ -404,7 +759,11 @@ fn native_match(
     emit_term(mut w, source.closed_ops.Unreachable)
     let out = resume(mut w, j)
     native_finish(mut w, before)
-    native_result(m, c, ids, mut w, t, out)
+    if owns {
+        native_result(m, c, ids, mut w, t, out)
+    } else {
+        Ok(native_read(out))
+    }
 }
 
 fn native_each(
@@ -422,30 +781,76 @@ fn native_each(
         return Error(Layout(t))
     }
     let inline = types.inline_parts(c.tys, t)
+    let rows = types.map_parts(c.tys, t) != None
     let item = if let Some((el, _)) = inline {
         el
     } else if let types.ListOf(el) = c.tys[int.widen(t)] {
         el
+    } else if rows {
+        c.pat_ty[int.widen(p.index)]
     } else {
         return Error(Layout(t))
     }
-    if types.owns(m, c.tys, c.field_ty, item, 0)
-        && (check.spelled(m, token + 1, "take") || native_takes_pattern(m, c, ids, p)) {
-        return Error(Expression(r.index))
-    }
+    let consuming = check.spelled(m, token + 1, "take")
     let mark = list.len(w.owned_text)
     let v = native_eval(m, c, ids, mut w, r)?
     let at = native_home(mut w, v.id, layout.row)
+    if consuming && v.guard != NATIVE_TEMP {
+        native_move(mut w, v)?
+        let ptr = address_of(mut w, at, layout.row)
+        let _ = native_held(mut w, ptr, at, layout.row)?
+    }
     let zero = literal(mut w, types.U64, 0)?
     let n = if let Some((_, limit)) = inline {
         literal(mut w, types.U64, limit)?
     } else {
-        header_word(mut w, at, 1)?
+        header_word(
+            mut w,
+            at,
+            if rows {
+                5
+            } else {
+                1
+            },
+        )?
     }
     let done = block(mut w)
     let next = block(mut w)
     let mut range = range_head(mut w, zero, n, done)?
-    let el = if inline == None {
+    let advance_row = if rows {
+        block(mut w)
+    } else {
+        check.NONE
+    }
+    let el = if rows || consuming && types.owns(m, c.tys, c.field_ty, item, 0) {
+        let Some(child) = declared(c, ids, item) else {
+            return Error(Layout(item))
+        }
+        let dst = declared_slot(mut w, child.row, child.size)
+        let present = register(mut w, types.BOOL)?
+        let code = if consuming {
+            NATIVE_TAKE_ROW
+        } else {
+            NATIVE_ROW
+        }
+        let unwind = failure(mut w)
+        emit_inst(
+            mut w,
+            source.closed_ops.Call(
+                source.closed_ops.PrimitiveCall(code, []),
+                r.index,
+                [place_arg(at), value_arg(range.index), place_arg(dst)],
+                [present],
+                unwind,
+            ),
+        )
+        if rows {
+            let yes = block(mut w)
+            split(mut w, present, yes, advance_row)
+            start(mut w, yes, 0)
+        }
+        address_of(mut w, dst, child.row)
+    } else if inline == None {
         sequence_element(c, ids, mut w, at, range.index, item)?
     } else {
         let place = element_at(c, ids, mut w, at, range.index, item)?
@@ -455,9 +860,13 @@ fn native_each(
             read(mut w, place, item)?
         }
     }
-    native_bind_pattern(m, c, ids, mut w, p, el, false)?
     let outer = w.iteration
     let held = list.len(w.owned_text)
+    if consuming {
+        native_take_parts(m, c, ids, mut w, p, el, body)?
+    } else {
+        native_bind_pattern(m, c, ids, mut w, p, el, false)?
+    }
     w
         .iteration = Some(Iteration(
         head: next,
@@ -477,11 +886,60 @@ fn native_each(
     }
     start(mut w, next, 0)
     metered_step(mut w)
+    if rows {
+        jump_to(mut w, advance_row)
+    }
     let one = literal(mut w, types.U64, 1)?
     advance(mut w, mut range, one)?
     start(mut w, done, 0)
     native_finish(mut w, mark)
     Ok(native_read(check.NONE))
+}
+
+fn native_root_field(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> u32 {
+    match source.syntax.expr(m, x) {
+        Field(
+            base: b,
+            ..,
+        ) if c.kind[int.widen(b.index)] == check.LOCAL => c.target[int.widen(x.index)],
+        Field(base: b, ..)
+            | Index(base: b, ..)
+            | Moved(operand: b, ..) => native_root_field(m, c, b),
+        _ => check.NONE,
+    }
+}
+
+fn native_written_after(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    lo: u64,
+    hi: u64,
+    tail: Option[source.syntax.ExprId],
+) -> bool {
+    for k in lo .. hi {
+        let v = match m.stmts[k] {
+            Assign(target: a, value: b, ..) => {
+                if native_alias(m, c, x, a) || native_changes(m, c, x, a) {
+                    return true
+                }
+                b
+            },
+            Let(value: v, ..) | Eval(v) => {
+                if c.kind[int.widen(v.index)] == check.LOCAL && native_alias(m, c, x, v) {
+                    return true
+                }
+                v
+            },
+        }
+        if native_changes(m, c, x, v) {
+            return true
+        }
+    }
+    if let Some(t) = tail {
+        return native_changes(m, c, x, t)
+    }
+    false
 }
 
 fn native_alias(
@@ -493,15 +951,9 @@ fn native_alias(
     if native_root(m, c, a) != native_root(m, c, b) {
         return false
     }
-    if let (
-        Field(base: x, ..),
-        Field(base: y, ..),
-    ) = (source.syntax.expr(m, a), source.syntax.expr(m, b)) {
-        if c.kind[int.widen(x.index)] == check.LOCAL && c.kind[int.widen(y.index)] == check.LOCAL {
-            return c.target[int.widen(a.index)] == c.target[int.widen(b.index)]
-        }
-    }
-    true
+    let first = native_root_field(m, c, a)
+    let second = native_root_field(m, c, b)
+    first == check.NONE || second == check.NONE || first == second
 }
 
 fn native_changes(
@@ -514,6 +966,22 @@ fn native_changes(
         return false
     }
     match source.syntax.expr(m, x) {
+        Continue(..) | Break(value: None, ..) | Return(value: None, ..) => false,
+        Break(value: Some(b), ..) | Return(value: Some(b), ..) => native_changes(m, c, place, b),
+        Block(
+            stmts: stmts,
+            tail: tail,
+            ..,
+        ) => native_written_after(m, c, place, check.low(stmts), check.high(stmts), tail),
+        If(condition: a, yes: b, no: no, ..) => {
+            if native_changes(m, c, place, a) || native_changes(m, c, place, b) {
+                return true
+            }
+            if let Some(z) = no {
+                return native_changes(m, c, place, z)
+            }
+            false
+        },
         Binary(left: a, right: b, ..)
             | Index(
                 base: a,
@@ -703,10 +1171,22 @@ fn native_take_parts(
         } else {
             track_place_owner(mut w, local, owner, at, layout.row)?
         }
-        return bind_parts(m, c, ids, mut w, p, owner, p.index)
+        if local != check.NONE {
+            bind(
+                mut w,
+                local,
+                if c.local_binding[int.widen(local)] == check.Immutable {
+                    owner
+                } else {
+                    at
+                },
+            )
+        }
+        return Ok(())
     }
     let fields = match source.syntax.pattern_of(m, p) {
         Ctor(fields: fs, ..) | TuplePattern(items: fs, ..) => fs,
+        Bind(..) if kind == patterns.P_TAG => return Ok(()),
         _ => return Error(Layout(ty)),
     }
     let arm = if kind == patterns.P_TAG {
@@ -741,18 +1221,31 @@ fn native_take_parts(
     Ok(())
 }
 
-fn native_writable(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
+fn native_packed(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
     match source.syntax.expr(m, x) {
-        Field(base: b, ..) => native_writable(m, c, b),
+        Field(base: b, ..) => native_packed(m, c, b),
         Index(base: b, ..) => {
             let item = c.types[int.widen(x.index)]
             if types.is_product(c.tys, item)
                 && types.inline_parts(c.tys, c.types[int.widen(b.index)]) == None
                 && option.is_some(data_schema.list_packing(m, c, item)) {
-                return false
+                return true
             }
-            native_writable(m, c, b)
+            native_packed(m, c, b)
         },
-        _ => true,
+        _ => false,
     }
+}
+
+fn native_repack(mut w: Writer, at: u32) {
+    emit_inst(
+        mut w,
+        source.closed_ops.Call(
+            source.closed_ops.PrimitiveCall(NATIVE_REPACK, []),
+            check.NONE,
+            [place_arg(at)],
+            [],
+            None,
+        ),
+    )
 }
