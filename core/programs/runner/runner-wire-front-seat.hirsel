@@ -124,12 +124,43 @@ fn front_closed_wire_row[C: send, S: send](
     }
 }
 
+fn resolve_front_rows(
+    mut rows: List[(u64, u64)],
+    mut data: Bytes,
+    seats: Map[u64, u64],
+) -> Result[(), std.wsock.Error] {
+    let mut at = 0u64
+    let mut kept = 0u64
+    let mut end = 0u64
+    for i in 0 .. list.len(rows) {
+        let (session, count) = rows[i]
+        if count > list.len(data) - at {
+            return Error(Network(Reset))
+        }
+        if let Some(id) = map.get(seats, session) {
+            if at != end {
+                list.copy_within(mut data, at, end, count)
+            }
+            end += count
+            rows[kept] = (id, end)
+            kept += 1u64
+        }
+        at += count
+    }
+    if at != list.len(data) {
+        return Error(Network(Reset))
+    }
+    list.truncate(mut rows, kept)
+    list.truncate(mut data, end)
+    Ok(())
+}
+
 fn serve_rows_front_traffic(
     take frame: FrontTrafficReport,
     front_taken: Sender[()],
     front_fence: FrontFence,
     lifecycle: Option[ServeDrain],
-    cross_head: Option[core.Client[ServeToHead]],
+    cross_state: Option[ServeCrossState],
     seats: Map[u64, u64],
     mut session_owners: Option[SessionOwners],
     mut left: Option[u64],
@@ -144,10 +175,10 @@ fn serve_rows_front_traffic(
                 return Ok(())
             }
             if let ReaderRoute = caller.role {
-                if let Some(to_head) = view cross_head {
+                if let Some(cx) = view cross_state {
                     let FrontSeal(data: take raw) = take request
                     // try_send-drop-ok: tail_release resends the hold
-                    let _ = conn.try_send(to_head, CrossHoldReaderCapture(take raw))
+                    let _ = conn.try_send(cx.to_head, CrossHoldReaderCapture(take raw))
                 } else if let Some(control) = lifecycle {
                     if let Some(local) = view control.in_unit {
                         if let Some(take held) = unseal_front(request) {
@@ -183,36 +214,11 @@ fn serve_rows_front_traffic(
             let _ = step_ops(front_fence, OpeningWritten(id, front, count), mut queues)?
         },
         Messages(take spans, take data) => {
-            if list.len(spans) == 1u64 {
-                let (session, count) = spans[0u64]
-                if count > list.len(data) {
-                    return Error(Network(Reset))
-                }
-                if let Some(id) = map.get(seats, session) {
-                    let whole: Bytes = if count == list.len(data) {
-                        take data
-                    } else {
-                        let mut sliced: Bytes = list.with_capacity(count)
-                        list.append(mut sliced, list.slice(data, 0u64, count))
-                        take sliced
-                    }
-                    let _ = step_ops(front_fence, FrontMessage(id, take whole, None), mut queues)?
-                }
-            } else {
-                let mut at = 0u64
-                for (session, count) in spans {
-                    if count > list.len(data) - at {
-                        return Error(Network(Reset))
-                    }
-                    let from = at
-                    at += count
-                    let Some(id) = map.get(seats, session) else {
-                        continue
-                    }
-                    let mut whole: Bytes = list.with_capacity(count)
-                    list.append(mut whole, list.slice(data, from, from + count))
-                    let _ = step_ops(front_fence, FrontMessage(id, take whole, None), mut queues)?
-                }
+            let mut rows = take spans
+            let mut body = take data
+            resolve_front_rows(mut rows, mut body, seats)?
+            if !list.is_empty(rows) {
+                let _ = step_ops(front_fence, FrontBurst(take rows, take body), mut queues)?
             }
         },
         Control(session, kind, take payload) => {
@@ -282,6 +288,15 @@ fn forward_front_admissions(
     take out: Sender[ServeInput],
     take received: Receiver[()],
 ) waits {
+    relay_front_admissions(take inbox, take out, take received, false)
+}
+
+fn relay_front_admissions(
+    take inbox: Receiver[FrontAdmission],
+    take out: Sender[ServeInput],
+    take received: Receiver[()],
+    fused: bool,
+) waits {
     while let Ok(take exchange) = channel.receive(inbox) {
         let message = match take exchange {
             HttpOpen(take opened, take early) => {
@@ -297,6 +312,11 @@ fn forward_front_admissions(
             TrafficDrained(take ack) => {
                 let _ = channel.send(ack, ())
                 continue
+            },
+            Traffic(Messages(take spans, take data)) => if fused {
+                FrontTraffic(BoxedReport(box.new(Messages(take spans, take data))))
+            } else {
+                FrontTraffic(front_traffic_report(Messages(take spans, take data)))
             },
             Traffic(take frame) => FrontTraffic(front_traffic_report(take frame)),
         }
@@ -590,25 +610,33 @@ fn split_edge_queue(
     if even == 0u64 {
         return (ReleaseOnly, ReleasedQueue(take spans, take data))
     }
-    let mut a: List[CrossReplySpan] = list.with_capacity(even)
     let mut b: List[CrossReplySpan] = list.with_capacity(list.len(spans) - even)
-    let mut left: Bytes = list.with_capacity(bytes_even)
     let mut right: Bytes = list.with_capacity(list.len(data) - bytes_even)
+    let mut a = take spans
+    let mut left = take data
+    let mut kept = 0u64
+    let mut used = 0u64
     start = 0u64
-    for take row in take spans {
-        let mut span = take row
+    for i in 0 .. list.len(a) {
+        let mut span = a[i]
         let end = span.end
         if span.row_id % 2u64 == 0u64 {
-            list.append(mut left, list.slice(data, start, end))
-            span.end = list.len(left)
-            list.push(mut a, take span)
+            if used != start {
+                list.copy_within(mut left, start, used, end - start)
+            }
+            used += end - start
+            span.end = used
+            a[kept] = span
+            kept += 1u64
         } else {
-            list.append(mut right, list.slice(data, start, end))
+            list.append(mut right, list.slice(left, start, end))
             span.end = list.len(right)
-            list.push(mut b, take span)
+            list.push(mut b, span)
         }
         start = end
     }
+    list.truncate(mut a, even)
+    list.truncate(mut left, bytes_even)
     (ReleasedQueue(take a, take left), ReleasedQueue(take b, take right))
 }
 

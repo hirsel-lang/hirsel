@@ -197,6 +197,7 @@ type ServeRowOp =
     | OpeningVerified(u64, Bytes)
     | OpeningWritten(u64, u64, u64)
     | FrontMessage(u64, Bytes, Option[Bytes])
+    | FrontBurst(List[(u64, u64)], Bytes)
     | FrontControl(u64, u8, Bytes)
     | FrontGuardProbe(u64)
     | FrontClosed(u64, CloseCause, Option[u16])
@@ -208,6 +209,7 @@ type ServeRowOp =
     | SeatLink(u64, Option[Bytes], bool)
     | AttachRowCross(u64, Latest[ReleaseWatermark], Latest[Fence])
     | ApplyCrossRoomGrants(u64, u64, List[Option[CrossRoomGrantEntry]])
+    | DeliverQueueSpans(List[CrossReplySpan], Bytes)
     | DeliverCrossBatch(List[CrossQueueReplyPayload], List[CrossOwnerDeliveryPayload], List[Bytes])
     | WakeHeldPostRows
     | QueueCrossPubCleanup(u64, Option[u32])
@@ -250,6 +252,7 @@ fn serve_row_removed(take reply: ServeRowReply) -> Option[(Option[u64], Option[W
 }
 
 type ServeRowQueues {
+    recycle: Option[Sender[FrontSlab]],
     due: ServeDeadlines,
     // Wall time alone must never complete a monotonic deadline (B-9).
     wall_due: ServeDeadlines,
@@ -774,6 +777,14 @@ fn serve_rows_head_message(
                     )
                 }
             }
+            let mut queue: Option[(List[CrossReplySpan], Bytes)] = None
+            let decoded: Option[CrossReleasedPayload] = match take payload {
+                ReleasedQueue(take spans, take data) => {
+                    queue = Some((take spans, take data))
+                    None
+                },
+                take other => decode_cross_released_payload(other),
+            }
             if let Some(
                 CrossReleasedPayload(
                     room_grants: take rgs,
@@ -782,7 +793,7 @@ fn serve_rows_head_message(
                     blobs: take blobs,
                     ..,
                 ),
-            ) = decode_cross_released_payload(payload) {
+            ) = take decoded {
                 for take rg in rgs {
                     let CrossRoomGrantUpdatePayload(
                         row_id: rid,
@@ -815,6 +826,9 @@ fn serve_rows_head_message(
                 if !cx.cached_watermark.halted {
                     latest.publish(cx.local_rounds, arc.new(std.http.ReleaseRound(at: at_round)))
                 }
+            }
+            if let Some((take spans, take data)) = take queue {
+                let _ = step_ops(front_fence, DeliverQueueSpans(take spans, take data), mut queues)?
             }
             let _ = step_ops(front_fence, WakeHeldPostRows, mut queues)?
         },
@@ -1090,7 +1104,11 @@ fn serve_rows_loop(
         take incoming,
         channel.sender(to),
         take relay_wait,
-        forward_front_admissions,
+        match view cross_state {
+            Some(cx) => option.is_some(cx.recycle),
+            None => false,
+        },
+        relay_front_admissions,
     ))
     let mut replacement: Option[PlaceFront] = None
     let measure = match lifecycle {
@@ -1098,6 +1116,10 @@ fn serve_rows_loop(
         None => false,
     }
     let mut queues = ServeRowQueues(
+        recycle: match cross_state {
+            Some(mut cx) => replace(mut cx.recycle, None),
+            None => None,
+        },
         due: serve_deadlines(0u64),
         wall_due: serve_deadlines(0u64),
         effects: take early,
@@ -1245,6 +1267,7 @@ fn serve_rows_loop(
                     ),
                 ) = replace(mut replacement, None) {
                     if let Ok(()) = channel.send(next_routes, clone(retained_routes)) {
+                        queues.recycle = None
                         front_fence = take fence
                         if let Some(mut cx) = cross_state {
                             cx.last_front_watermark = 0u64
@@ -1561,16 +1584,12 @@ fn serve_rows_loop(
                 },
                 HttpReserve(_) => fail("HTTP reservation reached a socket listener"),
                 FrontTraffic(take frame) => {
-                    let cross_head_c: Option[core.Client[ServeToHead]] = match view cross_state {
-                        Some(cx) => Some(conn.client(cx.to_head)),
-                        None => None,
-                    }
                     serve_rows_front_traffic(
                         take frame,
                         front_taken,
                         front_fence,
                         lifecycle,
-                        cross_head_c,
+                        cross_state,
                         seats,
                         mut session_owners,
                         mut left,

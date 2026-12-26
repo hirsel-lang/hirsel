@@ -416,26 +416,115 @@ fn queue_cross_departure(mut outbox: ServeCrossOutbox, take departure: CrossDepa
     }
 }
 
+fn take_cross_tail(mut mail: Deque[WireEvent]) -> Option[List[CrossQueueReplyPayload]] {
+    if let Some(WireEvent(e: CrossQueueRepliesEv(_))) = deque.back(mail) {
+        if let Some(WireEvent(e: CrossQueueRepliesEv(take items))) = deque.pop_back(mut mail) {
+            return Some(take items)
+        }
+    }
+    None
+}
+
 fn push_cross_replies_to_mail(
     mut mail: Deque[WireEvent],
     take replies: List[CrossQueueReplyPayload],
 ) {
-    let tail_is_replies = match deque.back(mail) {
-        Some(WireEvent(e: CrossQueueRepliesEv(_))) => true,
-        _ => false,
-    }
-    if tail_is_replies {
-        if let Some(WireEvent(e: CrossQueueRepliesEv(take existing0))) = deque.pop_back(mut mail) {
-            let mut existing = take existing0
-            list.reserve(mut existing, list.len(replies))
+    let combined = match take_cross_tail(mut mail) {
+        Some(take tail) => {
+            let mut items = take tail
+            list.reserve(mut items, list.len(replies))
             for take r in replies {
-                list.push(mut existing, take r)
+                list.push(mut items, take r)
             }
-            deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take existing)))
-            return
-        }
+            take items
+        },
+        None => take replies,
+    }
+    deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take combined)))
+}
+
+fn append_cross_spans(
+    mut mail: Deque[WireEvent],
+    spans: List[CrossReplySpan],
+    data: Bytes,
+    start: u64,
+) {
+    let mut replies: List[CrossQueueReplyPayload] = match take_cross_tail(mut mail) {
+        Some(take tail) => {
+            let mut items = take tail
+            list.reserve(mut items, list.len(spans))
+            take items
+        },
+        None => list.with_capacity(list.len(spans)),
+    }
+    let mut first = start
+    for span in spans {
+        list.push(
+            mut replies,
+            CrossQueueReplyPayload(
+                row_id: span.row_id,
+                send_id: span.send_id,
+                queue_id: span.queue_id,
+                pos: span.pos,
+                position: span.position,
+                version: span.version,
+                payload: clone(list.slice(data, first, span.end)),
+                pre_status: span.pre_status,
+                pre_fence_epoch: span.pre_fence_epoch,
+            ),
+        )
+        first = span.end
     }
     deque.push_back(mut mail, wire_event(CrossQueueRepliesEv(take replies)))
+}
+
+fn deliver_cross_spans[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut ready: Deque[u64],
+    spans: List[CrossReplySpan],
+    data: Bytes,
+) {
+    let mut end = 0u64
+    for span in spans {
+        if span.end < end || span.end > list.len(data) {
+            return
+        }
+        end = span.end
+    }
+    if end != list.len(data) {
+        return
+    }
+    let mut first = 0u64
+    let mut offset = 0u64
+    while first < list.len(spans) {
+        let id = spans[first].row_id
+        let mut stop = first + 1u64
+        while stop < list.len(spans) && spans[stop].row_id == id {
+            stop += 1u64
+        }
+        let run = list.slice(spans, first, stop)
+        let start = offset
+        offset = spans[stop - 1u64].end
+        first = stop
+        let Some(i) = seat_position(owners, id) else {
+            continue
+        }
+        match owners.rows[i].1.row {
+            Some(Parked(mut row, _)) => {
+                wire_open_parked(mut row.turn)
+                if let Some(mut turn) = row.turn {
+                    append_cross_spans(mut turn.intake.mail, run, data, start)
+                }
+            },
+            Some(Resident(mut row)) => {
+                append_cross_spans(mut row.turn.intake.mail, run, data, start)
+            },
+            None => continue,
+        }
+        if !replace(mut owners.rows[i].1.scheduled, true) {
+            deque.push_back(mut ready, id)
+        }
+    }
 }
 
 fn deliver_cross_queue_replies[C: send, S: send](
