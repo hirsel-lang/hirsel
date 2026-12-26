@@ -210,6 +210,7 @@ type H2StreamReq {
     received: u64,
     req_head: Bytes,
     req_body: Bytes,
+    req_pos: u64,
     req_unconsumed: u64,
     pending_credit: u64,
 }
@@ -265,6 +266,38 @@ fn h2_stream_send_len(s: H2Stream) -> u64 noalloc {
     }
 }
 
+fn h2_req_body_len(r: H2StreamReq) -> u64 noalloc {
+    list.len(r.req_body) - r.req_pos
+}
+
+fn h2_compact_req_body(mut r: H2StreamReq) noalloc {
+    if r.req_pos != 0u64 && r.req_pos >= h2_req_body_len(r) {
+        list.drop_prefix(mut r.req_body, r.req_pos)
+        r.req_pos = 0u64
+    }
+}
+
+fn h2_pop_req_body(mut r: H2StreamReq, mut credit: u64) -> Option[(Bytes, u64)] {
+    let remaining = h2_req_body_len(r)
+    let n = order.min(remaining, credit)
+    if n == 0u64 {
+        return None
+    }
+    credit -= n
+    if r.req_pos == 0u64 && n == remaining {
+        return Some((replace(mut r.req_body, list.new()), n))
+    }
+    let end = r.req_pos + n
+    let part: Bytes = clone(list.slice(r.req_body, r.req_pos, end))
+    if n == remaining {
+        r.req_body = list.new()
+        r.req_pos = 0u64
+    } else {
+        r.req_pos = end
+    }
+    Some((take part, n))
+}
+
 fn h2_stream_gc_req(mut s: H2Stream) {
     let Some(take r) = h2_take_req(mut s) else {
         return
@@ -273,7 +306,7 @@ fn h2_stream_gc_req(mut s: H2Stream) {
         && s.req_ended
         && list.len(r.req_head) == 0u64
         && r.pending_credit == 0u64
-        && list.len(r.req_body) == 0u64
+        && h2_req_body_len(r) == 0u64
         && front_mux_headers_sent(s.resp)
     if !can_drop {
         h2_put_req(mut s, take r)
@@ -578,8 +611,7 @@ fn h2_flush_req_bytes(
             r.req_unconsumed -= n
             h2.engine.consumed(mut conn.c, mut pool, s.id, n)
         }
-        while leg.read_credit > 0u64
-            && (list.len(r.req_head) > 0u64 || list.len(r.req_body) > 0u64) {
+        while leg.read_credit > 0u64 && (list.len(r.req_head) > 0u64 || h2_req_body_len(r) > 0u64) {
             if leg.own_target && link_backlogged(dest) {
                 lanes_pause(mut group.lanes, PlaceLane(leg.id))
                 break
@@ -588,7 +620,7 @@ fn h2_flush_req_bytes(
             let slice = if head {
                 front_mux_pop_req_slice(mut r.req_head, mut leg.read_credit)
             } else {
-                front_mux_pop_req_slice(mut r.req_body, mut leg.read_credit)
+                h2_pop_req_body(mut r, mut leg.read_credit)
             }
             let Some((take part, n)) = take slice else {
                 break
@@ -607,7 +639,7 @@ fn h2_flush_req_bytes(
                 0u64
             } else if !s.chunked_req {
                 order.min(n, r.req_unconsumed)
-            } else if list.len(r.req_body) == 0u64 {
+            } else if h2_req_body_len(r) == 0u64 {
                 r.req_unconsumed
             } else {
                 0u64
@@ -695,6 +727,7 @@ fn h2_request(
         received: 0u64,
         req_head: take req_head,
         req_body: list.new(),
+        req_pos: 0u64,
         req_unconsumed: 0u64,
         pending_credit: 0u64,
     ))
@@ -1050,6 +1083,7 @@ fn h2_on_engine_event(
             r.received += hi - lo
             if hi > lo {
                 let slice = list.slice(chunk, lo, hi)
+                h2_compact_req_body(mut r)
                 if s.chunked_req {
                     front_mux_append_chunked_piece(mut r.req_body, slice)
                 } else {
@@ -1059,6 +1093,7 @@ fn h2_on_engine_event(
             }
             if end_stream {
                 if s.chunked_req && !s.req_ended {
+                    h2_compact_req_body(mut r)
                     list.append(mut r.req_body, b"0\r\n\r\n")
                 }
                 s.req_ended = true
@@ -1075,6 +1110,7 @@ fn h2_on_engine_event(
                 if s.chunked_req && !s.req_ended {
                     if let Some(take req) = h2_take_req(mut s) {
                         let mut r = take req
+                        h2_compact_req_body(mut r)
                         list.append(mut r.req_body, b"0\r\n\r\n")
                         h2_put_req(mut s, take r)
                     }
