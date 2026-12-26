@@ -1,5 +1,7 @@
-// Pure-Hirsel simulation campaign planner and evidence bridge for `.github/workflows/sim.yml`.
+// Pure-Hirsel simulation campaign planner, shard driver, evidence bridge, and fail-closed
+// verdict aggregator for `.github/workflows/sim.yml` and `hirsel-sim-nightly.service`.
 //
+// Subcommands:
 //   sim inventory
 //     Print every verified pure-simulation @test law definition, one per line.
 //   sim plan [--file PATH | LAW...]
@@ -10,6 +12,14 @@
 //     manifest.json compatible with `core/tools/vopr`.
 //   sim shard-state --shard N --phase PHASE --status CODE --out PATH
 //     Validate PHASE and write `shard.json` for `core/tools/vopr verdict`.
+//   sim shard --shard K --shards N [--day D] [--seeds M] [--seed S] [--seed-base B]
+//             [--property-corpus DIR] [--file PATH] [--laws-out PATH] [--report PATH]...
+//             [--output-log PATH]... [--package PKG] [--grant G]... [--out RECEIPT_JSON]
+//     Validate shard/seed/property-corpus flags, deterministically partition workloads across
+//     1..N, extract replay commands from reports/logs, and emit a structured shard receipt.
+//   sim verdict --shards N [--require-property-corpus] [--json] [--out PATH] RECEIPT_JSON...
+//     Strictly aggregate shard receipts 1..N (fail-closed on missing/malformed/unexecuted/
+//     build-failed/failing/timed-out shards) and print a scannable nightly verdict + replays.
 
 pub const CANARY: String = "local/stdtests@1/campaign_canary_laws/seed_residue"
 
@@ -158,6 +168,14 @@ pub fn catalog() -> List[LawSpec] {
     ]
 }
 
+pub fn catalog_definitions() -> List[String] {
+    let mut out: List[String] = list.new()
+    for spec in catalog() {
+        list.push(mut out, clone(spec.definition))
+    }
+    out
+}
+
 fn find_spec(def: String) -> Option[LawSpec] {
     for spec in catalog() {
         if spec.definition == def {
@@ -232,6 +250,156 @@ pub fn plan_text(selected: List[String]) -> Result[String, String] {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Deterministic sharding & CLI configuration validation
+// ---------------------------------------------------------------------------
+
+pub type ShardConfig {
+    shard: u64,
+    shards: u64,
+    day: u64,
+    seeds: Option[u64],
+    seed: Option[u64],
+    seed_base: Option[u64],
+    property_corpus: Option[String],
+}
+
+pub fn default_shard_config(shard: u64, shards: u64) -> ShardConfig {
+    ShardConfig(
+        shard: shard,
+        shards: shards,
+        day: 0u64,
+        seeds: None,
+        seed: None,
+        seed_base: None,
+        property_corpus: None,
+    )
+}
+
+pub fn validate_shard_config(cfg: ShardConfig) -> Result[ShardConfig, String] {
+    if cfg.shards == 0u64 {
+        return Error("invalid --shards 0: must be >= 1")
+    }
+    if cfg.shard == 0u64 || cfg.shard > cfg.shards {
+        return Error("invalid --shard \(cfg.shard): must be in 1..\(cfg.shards)")
+    }
+    if let Some(n) = cfg.seeds {
+        if n == 0u64 {
+            return Error("invalid --seeds 0: must be >= 1")
+        }
+    }
+    if option.is_some(cfg.seed) && option.is_some(cfg.seeds) {
+        let s = option.unwrap(cfg.seed)
+        let n = option.unwrap(cfg.seeds)
+        return Error("conflicting flags: --seed \(s) cannot be combined with --seeds \(n)")
+    }
+    if option.is_some(cfg.seed) && option.is_some(cfg.seed_base) {
+        return Error("conflicting flags: --seed cannot be combined with --seed-base")
+    }
+    if option.is_some(cfg.seed_base) && option.is_none(cfg.seeds) {
+        return Error("conflicting flags: --seed-base requires --seeds")
+    }
+    if let Some(dir) = cfg.property_corpus {
+        if string.is_empty(string.trim(dir)) {
+            return Error("--property-corpus requires a non-empty directory path")
+        }
+        if let Some(n) = cfg.seeds {
+            if n > 1u64 {
+                return Error(
+                    "conflicting flags: --property-corpus cannot be combined with --seeds \(n) (max 1 seed)",
+                )
+            }
+        }
+    }
+    Ok(clone(cfg))
+}
+
+pub fn normalize_workloads(raw_laws: List[String]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for raw in raw_laws {
+        let def = string.from(string.trim(raw))
+        if string.is_empty(def) || def == CANARY {
+            continue
+        }
+        if !list.contains(out, def) {
+            list.push(mut out, take def)
+        }
+    }
+    out
+}
+
+pub fn partition_laws(
+    raw_laws: List[String],
+    shard: u64,
+    shards: u64,
+    day: u64,
+) -> Result[List[String], String] {
+    if shards == 0u64 {
+        return Error("invalid --shards 0: must be >= 1")
+    }
+    if shard == 0u64 || shard > shards {
+        return Error("invalid --shard \(shard): must be in 1..\(shards)")
+    }
+    let normalized = normalize_workloads(raw_laws)
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. list.len(normalized) {
+        if ((i + day) % shards) + 1u64 == shard {
+            list.push(mut out, clone(normalized[i]))
+        }
+    }
+    Ok(out)
+}
+
+pub fn verify_partition(
+    raw_laws: List[String],
+    shards: u64,
+    day: u64,
+) -> Result[List[List[String]], String] {
+    if shards == 0u64 {
+        return Error("invalid --shards 0: must be >= 1")
+    }
+    let normalized = normalize_workloads(raw_laws)
+    let mut parts: List[List[String]] = list.new()
+    let mut seen: List[String] = list.new()
+    let mut min_len = list.len(normalized)
+    let mut max_len = 0u64
+    for s in 1u64 .. (shards + 1u64) {
+        let slice = partition_laws(normalized, s, shards, day)?
+        let n = list.len(slice)
+        if n < min_len {
+            min_len = n
+        }
+        if n > max_len {
+            max_len = n
+        }
+        for law in slice {
+            if list.contains(seen, law) {
+                return Error("partition duplicate law across shards: \(law)")
+            }
+            list.push(mut seen, clone(law))
+        }
+        list.push(mut parts, take slice)
+    }
+    if list.len(seen) != list.len(normalized) {
+        return Error(
+            "partition incomplete: assigned \(list.len(seen)) of \(list.len(normalized)) workloads",
+        )
+    }
+    for law in normalized {
+        if !list.contains(seen, law) {
+            return Error("partition missing workload: \(law)")
+        }
+    }
+    if max_len > min_len + 1u64 {
+        return Error("partition imbalanced: min=\(min_len) max=\(max_len)")
+    }
+    Ok(parts)
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding & decoding helpers
+// ---------------------------------------------------------------------------
+
 fn hex_nibble(n: u8) -> u8 {
     if n < 10u8 {
         48u8 + n
@@ -289,15 +457,597 @@ fn push_json_string(mut out: String, text: String) {
     string.push(mut out, "\"")
 }
 
-pub type Converted {
-    jsonl: String,
-    manifest: String,
-    rows: u64,
+fn push_json_opt_string(mut out: String, val: Option[String]) {
+    match val {
+        Some(s) => push_json_string(mut out, s),
+        None => string.push(mut out, "null"),
+    }
+}
+
+fn push_json_string_list(mut out: String, xs: List[String]) {
+    string.push(mut out, "[")
+    for i in 0u64 .. list.len(xs) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        push_json_string(mut out, xs[i])
+    }
+    string.push(mut out, "]")
 }
 
 fn field_text(obj: std.json.Json, key: String) -> Option[String] {
     let v = std.json.field(obj, key)?
     Some(string.from(std.json.as_text(v)?))
+}
+
+fn field_u64(obj: std.json.Json, key: String) -> Option[u64] {
+    let v = std.json.field(obj, key)?
+    std.json.as_u64(v)
+}
+
+fn field_bool(obj: std.json.Json, key: String) -> Option[bool] {
+    let v = std.json.field(obj, key)?
+    std.json.as_bool(v)
+}
+
+fn report_error_detail(doc: std.json.Json) -> Option[String] {
+    let err_obj = std.json.field(doc, "error")?
+    if let Some(msg) = field_text(err_obj, "message") {
+        if let Some(code) = field_text(err_obj, "code") {
+            return Some("\(code): \(msg)")
+        }
+        return Some(msg)
+    }
+    field_text(err_obj, "code")
+}
+
+// ---------------------------------------------------------------------------
+// Replayable failure receipts & verbose output extraction
+// ---------------------------------------------------------------------------
+
+pub type ReplayReceipt {
+    law: String,
+    seed: u64,
+    timed_out: bool,
+    command: String,
+    replay_token: Option[String],
+    reason: String,
+}
+
+fn shell_quote_if_needed(word: String) -> String {
+    let raw = string.as_bytes(word)
+    if list.is_empty(raw) {
+        return "''"
+    }
+    let mut needs = false
+    for b in raw {
+        if b <= 32u8
+            || b == 34u8
+            || b == 39u8
+            || b == 92u8
+            || b == 59u8
+            || b == 38u8
+            || b == 124u8 {
+            needs = true
+            break
+        }
+    }
+    if !needs {
+        return clone(word)
+    }
+    let mut out = string.from("'")
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == 39u8 {
+            string.push(mut out, "'\\''")
+        } else {
+            string.push(mut out, string.slice(word, i, i + 1u64))
+        }
+    }
+    string.push(mut out, "'")
+    out
+}
+
+pub fn build_replay_command(
+    law: String,
+    seed: u64,
+    package_override: Option[String],
+    grants_override: List[String],
+    property_corpus: Option[String],
+) -> String {
+    let (pkg, grants) = match find_spec(law) {
+        Some(spec) => (clone(spec.package), clone(spec.grants)),
+        None => (
+            option.unwrap_or(clone(package_override), string.from(".")),
+            clone(grants_override),
+        ),
+    }
+    let mut cmd = string.from("hirsel test ")
+    string.push(mut cmd, shell_quote_if_needed(pkg))
+    if string.starts_with(pkg, "core/") {
+        string.push(mut cmd, " --libraries core --package-store core/vendor --frozen")
+    }
+    string.push(mut cmd, " --all")
+    for g in grants {
+        if !string.is_empty(g) {
+            string.push(mut cmd, " --grant ")
+            string.push(mut cmd, shell_quote_if_needed(g))
+        }
+    }
+    if let Some(dir) = property_corpus {
+        let trimmed = string.from(string.trim(dir))
+        if !string.is_empty(trimmed) {
+            string.push(mut cmd, " --property-corpus ")
+            string.push(mut cmd, shell_quote_if_needed(trimmed))
+        }
+    }
+    string.push(mut cmd, " --sim --seed \(seed) --exact ")
+    string.push(mut cmd, shell_quote_if_needed(law))
+    cmd
+}
+
+fn split_ws(text: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let raw = string.as_bytes(text)
+    let n = list.len(raw)
+    let mut i = 0u64
+    while i < n {
+        while i < n && (raw[i] == 32u8 || raw[i] == 9u8 || raw[i] == 13u8 || raw[i] == 10u8) {
+            i = i + 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        if raw[i] == 39u8 || raw[i] == 34u8 {
+            let quote = raw[i]
+            i = i + 1u64
+            let inner = i
+            while i < n && raw[i] != quote {
+                i = i + 1u64
+            }
+            list.push(mut out, string.from(string.slice(text, inner, i)))
+            if i < n && raw[i] == quote {
+                i = i + 1u64
+            }
+        } else {
+            while i < n && raw[i] != 32u8 && raw[i] != 9u8 && raw[i] != 13u8 && raw[i] != 10u8 {
+                i = i + 1u64
+            }
+            list.push(mut out, string.from(string.slice(text, start, i)))
+        }
+    }
+    out
+}
+
+fn find_substring(haystack: String, needle: String) -> Option[u64] {
+    let h = string.as_bytes(haystack)
+    let n = string.as_bytes(needle)
+    let hlen = list.len(h)
+    let nlen = list.len(n)
+    if nlen == 0u64 {
+        return Some(0u64)
+    }
+    if nlen > hlen {
+        return None
+    }
+    let limit = hlen - nlen + 1u64
+    for i in 0u64 .. limit {
+        let mut matched = true
+        for j in 0u64 .. nlen {
+            if h[i + j] != n[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn contains_ci_timeout(text: String) -> bool {
+    string.contains(text, "timed out")
+        || string.contains(text, "Timed out")
+        || string.contains(text, "TIMED OUT")
+        || string.contains(text, "timeout")
+        || string.contains(text, "Timeout")
+}
+
+fn parse_u64_res(s: String) -> Result[u64, String] {
+    let n: u64 = int.parse(s) ?=> |_| "invalid u64"
+    Ok(n)
+}
+
+fn parse_u64(s: String) -> Option[u64] {
+    match parse_u64_res(s) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn extract_seed_from_text(text: String) -> Option[u64] {
+    if let Some(pos) = find_substring(text, "(seed ") {
+        let start = pos + 6u64
+        let rest = string.slice(text, start, string.byte_len(text))
+        if let Some(end) = find_substring(string.from(rest), ")") {
+            let num_s = string.from(string.trim(string.slice(string.from(rest), 0u64, end)))
+            if let Some(n) = parse_u64(num_s) {
+                return Some(n)
+            }
+        }
+    }
+    if let Some(pos) = find_substring(text, "seed=") {
+        let start = pos + 5u64
+        let raw = string.as_bytes(text)
+        let mut end = start
+        while end < list.len(raw) && raw[end] >= 48u8 && raw[end] <= 57u8 {
+            end = end + 1u64
+        }
+        if end > start {
+            let num_s = string.from(string.slice(text, start, end))
+            if let Some(n) = parse_u64(num_s) {
+                return Some(n)
+            }
+        }
+    }
+    None
+}
+
+fn extract_hsim_token(text: String) -> Option[String] {
+    let Some(pos) = find_substring(text, "hsim1:") else {
+        return None
+    }
+    let raw = string.as_bytes(text)
+    let mut end = pos
+    while end < list.len(raw) {
+        let b = raw[end]
+        if b <= 32u8 || b == 34u8 || b == 39u8 || b == 41u8 || b == 44u8 {
+            break
+        }
+        end = end + 1u64
+    }
+    if end > pos + 6u64 {
+        return Some(string.from(string.slice(text, pos, end)))
+    }
+    None
+}
+
+type ParsedReproLine {
+    package: Option[String],
+    grants: List[String],
+    seed: Option[u64],
+    law: Option[String],
+    property_corpus: Option[String],
+    replay_token: Option[String],
+}
+
+fn parse_repro_command(cmd_line: String) -> ParsedReproLine {
+    let tokens = split_ws(cmd_line)
+    let mut pkg: Option[String] = None
+    let mut grants: List[String] = list.new()
+    let mut seed: Option[u64] = None
+    let mut law: Option[String] = None
+    let mut corpus: Option[String] = None
+    let mut token = extract_hsim_token(cmd_line)
+    let mut i = 0u64
+    let n = list.len(tokens)
+    while i < n {
+        let w = tokens[i]
+        if w == "test" && i + 1u64 < n && !string.starts_with(tokens[i + 1u64], "-") {
+            pkg = Some(clone(tokens[i + 1u64]))
+            i = i + 2u64
+        } else if w == "--grant" && i + 1u64 < n {
+            if !list.contains(grants, tokens[i + 1u64]) {
+                list.push(mut grants, clone(tokens[i + 1u64]))
+            }
+            i = i + 2u64
+        } else if w == "--seed" && i + 1u64 < n {
+            if let Some(s) = parse_u64(tokens[i + 1u64]) {
+                seed = Some(s)
+            }
+            i = i + 2u64
+        } else if w == "--exact" && i + 1u64 < n {
+            law = Some(clone(tokens[i + 1u64]))
+            i = i + 2u64
+        } else if w == "--property-corpus" && i + 1u64 < n {
+            corpus = Some(clone(tokens[i + 1u64]))
+            i = i + 2u64
+        } else if w == "--sim-replay" && i + 1u64 < n {
+            token = Some(clone(tokens[i + 1u64]))
+            i = i + 2u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    ParsedReproLine(
+        package: take pkg,
+        grants: take grants,
+        seed: seed,
+        law: take law,
+        property_corpus: take corpus,
+        replay_token: take token,
+    )
+}
+
+fn push_unique_replay(mut out: List[ReplayReceipt], receipt: ReplayReceipt) {
+    for i in 0u64 .. list.len(out) {
+        if out[i].law == receipt.law && out[i].seed == receipt.seed {
+            if option.is_none(out[i].replay_token) && option.is_some(receipt.replay_token) {
+                out[i].replay_token = clone(receipt.replay_token)
+            }
+            if !out[i].timed_out && receipt.timed_out {
+                out[i].timed_out = true
+            }
+            return
+        }
+    }
+    list.push(mut out, clone(receipt))
+}
+
+type PendingHeader {
+    law: String,
+    seed: Option[u64],
+    timed_out: bool,
+    reason: String,
+}
+
+fn parse_failure_header(line: String) -> Option[PendingHeader] {
+    let trimmed = string.from(string.trim(line))
+    let (prefix_timeout, rest) = if let Some(r) = string.strip_prefix(trimmed, "fail executed ") {
+        (false, string.from(r))
+    } else if let Some(r) = string.strip_prefix(trimmed, "fail refused ") {
+        (false, string.from(r))
+    } else if let Some(r) = string.strip_prefix(trimmed, "timeout executed ") {
+        (true, string.from(r))
+    } else if let Some(r) = string.strip_prefix(trimmed, "timeout ") {
+        (true, string.from(r))
+    } else if let Some(r) = string.strip_prefix(trimmed, "incomplete executed ") {
+        (false, string.from(r))
+    } else {
+        return None
+    }
+    let (head_part, reason_part) = match find_substring(rest, ":") {
+        Some(
+            at,
+        ) => (
+            string.from(string.trim(string.slice(rest, 0u64, at))),
+            string.from(string.trim(string.slice(rest, at + 1u64, string.byte_len(rest)))),
+        ),
+        None => (clone(rest), string.new()),
+    }
+    let head_words = split_ws(head_part)
+    let Some(law) = list.get(head_words, 0u64) else {
+        return None
+    }
+    if string.is_empty(law) {
+        return None
+    }
+    let seed = extract_seed_from_text(head_part)
+    let timed_out = prefix_timeout || contains_ci_timeout(reason_part)
+    let reason = if string.is_empty(reason_part) {
+        if timed_out {
+            string.from("execution timed out")
+        } else {
+            string.from("failed")
+        }
+    } else {
+        take reason_part
+    }
+    Some(PendingHeader(law: clone(law), seed: seed, timed_out: timed_out, reason: take reason))
+}
+
+fn flush_pending(
+    mut out: List[ReplayReceipt],
+    pending: Option[PendingHeader],
+    default_package: Option[String],
+    default_grants: List[String],
+    property_corpus: Option[String],
+) {
+    let Some(p) = pending else {
+        return
+    }
+    let Some(seed) = p.seed else {
+        return
+    }
+    let cmd = build_replay_command(p.law, seed, default_package, default_grants, property_corpus)
+    push_unique_replay(
+        mut out,
+        ReplayReceipt(
+            law: clone(p.law),
+            seed: seed,
+            timed_out: p.timed_out,
+            command: take cmd,
+            replay_token: None,
+            reason: clone(p.reason),
+        ),
+    )
+}
+
+pub fn extract_replays_from_output(
+    output: String,
+    default_package: Option[String],
+    default_grants: List[String],
+    property_corpus: Option[String],
+) -> List[ReplayReceipt] {
+    let mut out: List[ReplayReceipt] = list.new()
+    let mut pending: Option[PendingHeader] = None
+    for line in split_lines(output) {
+        let trimmed = string.from(string.trim(line))
+        if let Some(hdr) = parse_failure_header(trimmed) {
+            flush_pending(mut out, pending, default_package, default_grants, property_corpus)
+            pending = Some(take hdr)
+            continue
+        }
+        if let Some(repro_raw) = string.strip_prefix(trimmed, "repro:") {
+            let parsed = parse_repro_command(string.from(string.trim(repro_raw)))
+            let eff_pkg = match parsed.package {
+                Some(p) => Some(clone(p)),
+                None => clone(default_package),
+            }
+            let eff_grants = if !list.is_empty(parsed.grants) {
+                clone(parsed.grants)
+            } else {
+                clone(default_grants)
+            }
+            let eff_corpus = match parsed.property_corpus {
+                Some(c) => Some(clone(c)),
+                None => clone(property_corpus),
+            }
+            match pending {
+                Some(p) => {
+                    let eff_law = option.unwrap_or(clone(parsed.law), clone(p.law))
+                    let eff_seed = match p.seed {
+                        Some(s) => Some(s),
+                        None => parsed.seed,
+                    }
+                    if let Some(s) = eff_seed {
+                        let cmd = build_replay_command(eff_law, s, eff_pkg, eff_grants, eff_corpus)
+                        push_unique_replay(
+                            mut out,
+                            ReplayReceipt(
+                                law: clone(eff_law),
+                                seed: s,
+                                timed_out: p.timed_out,
+                                command: take cmd,
+                                replay_token: clone(parsed.replay_token),
+                                reason: clone(p.reason),
+                            ),
+                        )
+                    }
+                    pending = None
+                },
+                None => {
+                    if let (Some(l), Some(s)) = (clone(parsed.law), parsed.seed) {
+                        let cmd = build_replay_command(l, s, eff_pkg, eff_grants, eff_corpus)
+                        push_unique_replay(
+                            mut out,
+                            ReplayReceipt(
+                                law: clone(l),
+                                seed: s,
+                                timed_out: false,
+                                command: take cmd,
+                                replay_token: clone(parsed.replay_token),
+                                reason: string.from("failed"),
+                            ),
+                        )
+                    }
+                },
+            }
+            continue
+        }
+        if string.starts_with(trimmed, "pass executed ")
+            || string.starts_with(trimmed, "pass cached ")
+            || string.starts_with(trimmed, "test result:") {
+            flush_pending(mut out, pending, default_package, default_grants, property_corpus)
+            pending = None
+        }
+    }
+    flush_pending(mut out, pending, default_package, default_grants, property_corpus)
+    out
+}
+
+pub fn extract_replays_from_report_json(
+    raw_json: String,
+    default_package: Option[String],
+    default_grants: List[String],
+    property_corpus: Option[String],
+) -> Result[List[ReplayReceipt], String] {
+    let mut out: List[ReplayReceipt] = list.new()
+    region r {
+        let Ok(doc) = std.json.parse(r, raw_json) else {
+            return Error("malformed hirsel test --json report")
+        }
+        let Some(result_obj) = std.json.field(doc, "result") else {
+            if let Some(err_msg) = report_error_detail(doc) {
+                return Error("compiler/test refusal: \(err_msg)")
+            }
+            return Error("report missing result object")
+        }
+        let Some(tests) = std.json.field(result_obj, "tests") else {
+            if let Some(err_msg) = report_error_detail(doc) {
+                return Error("compiler/test refusal: \(err_msg)")
+            }
+            return Error("report missing result.tests array")
+        }
+        let Some(len) = std.json.array_len(tests) else {
+            return Error("result.tests is not an array")
+        }
+        for i in 0u64 .. len {
+            let Some(row) = std.json.array_get(tests, i) else {
+                return Error("missing test entry")
+            }
+            let Some(def) = field_text(row, "definition") else {
+                return Error("test entry missing definition")
+            }
+            let timed_out = option.unwrap_or(field_bool(row, "timed_out"), false)
+            let status_opt = field_u64(row, "status")
+            let passed = match field_bool(row, "passed") {
+                Some(p) => p,
+                None => !timed_out && status_opt == Some(0u64),
+            }
+            let failed_row = !passed
+                || timed_out
+                || (option.is_some(status_opt) && status_opt != Some(0u64))
+            if !failed_row {
+                continue
+            }
+            let seed = option.unwrap_or(field_u64(row, "seed"), 0u64)
+            let token = match std.json.field(row, "sim") {
+                Some(sim_obj) => field_text(sim_obj, "replay"),
+                None => None,
+            }
+            let reason = if timed_out {
+                string.from("execution timed out")
+            } else if let Some(stderr_s) = field_text(row, "stderr") {
+                let first = string.from(string.trim(stderr_s))
+                if string.is_empty(first) {
+                    string.from("failed")
+                } else {
+                    first
+                }
+            } else {
+                string.from("failed")
+            }
+            let eff_corpus = match property_corpus {
+                Some(c) => Some(clone(c)),
+                None => match field_text(row, "repro") {
+                    Some(repro_s) => clone(parse_repro_command(repro_s).property_corpus),
+                    None => None,
+                },
+            }
+            let cmd = build_replay_command(def, seed, default_package, default_grants, eff_corpus)
+            push_unique_replay(
+                mut out,
+                ReplayReceipt(
+                    law: clone(def),
+                    seed: seed,
+                    timed_out: timed_out,
+                    command: take cmd,
+                    replay_token: take token,
+                    reason: take reason,
+                ),
+            )
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// VOPR v2 report conversion (preserving 100% sim.yml + vopr compatibility)
+// ---------------------------------------------------------------------------
+
+pub type Converted {
+    jsonl: String,
+    manifest: String,
+    rows: u64,
+    executed: u64,
+    passed: u64,
+    failed: u64,
+    timed_out: u64,
+    property_corpus_cases: u64,
+    seeds_run: u64,
+    replays: List[ReplayReceipt],
 }
 
 pub fn convert_reports(commit: String, reports: List[String]) -> Result[Converted, String] {
@@ -310,15 +1060,28 @@ pub fn convert_reports(commit: String, reports: List[String]) -> Result[Converte
     let mut jsonl = string.new()
     let mut laws: List[String] = list.new()
     let mut count = 0u64
+    let mut executed = 0u64
+    let mut passed_n = 0u64
+    let mut failed_n = 0u64
+    let mut timed_out_n = 0u64
+    let mut prop_cases = 0u64
+    let mut seeds_run = 0u64
+    let mut replays: List[ReplayReceipt] = list.new()
     for raw in reports {
         region r {
             let Ok(doc) = std.json.parse(r, raw) else {
                 return Error("malformed hirsel test --json report")
             }
             let Some(result_obj) = std.json.field(doc, "result") else {
+                if let Some(err_msg) = report_error_detail(doc) {
+                    return Error("compiler/test refusal: \(err_msg)")
+                }
                 return Error("report missing result object")
             }
             let Some(tests) = std.json.field(result_obj, "tests") else {
+                if let Some(err_msg) = report_error_detail(doc) {
+                    return Error("compiler/test refusal: \(err_msg)")
+                }
                 return Error("report missing result.tests array")
             }
             let Some(len) = std.json.array_len(tests) else {
@@ -349,6 +1112,50 @@ pub fn convert_reports(commit: String, reports: List[String]) -> Result[Converte
                     Some(v) => option.unwrap_or(std.json.as_bool(v), false),
                     None => false,
                 }
+                let passed = match field_bool(row, "passed") {
+                    Some(p) => p,
+                    None => !timed_out && status == 0u64,
+                }
+                if option.is_some(field_text(row, "property_corpus")) {
+                    prop_cases = prop_cases + 1u64
+                }
+                executed = executed + 1u64
+                seeds_run = seeds_run + 1u64
+                let expected_canary_red = def == CANARY && (seed % 2u64 == 1u64) && !timed_out
+                if timed_out {
+                    timed_out_n = timed_out_n + 1u64
+                } else if !passed || status != 0u64 {
+                    if !expected_canary_red {
+                        failed_n = failed_n + 1u64
+                    }
+                } else {
+                    passed_n = passed_n + 1u64
+                }
+                if (timed_out || !passed || status != 0u64) && !expected_canary_red {
+                    let token = match std.json.field(row, "sim") {
+                        Some(sim_obj) => field_text(sim_obj, "replay"),
+                        None => None,
+                    }
+                    let cmd = build_replay_command(def, seed, None, list.new(), None)
+                    let reason = if timed_out {
+                        string.from("execution timed out")
+                    } else if !string.is_empty(string.trim(stderr_s)) {
+                        string.from(string.trim(stderr_s))
+                    } else {
+                        "exit status \(status)"
+                    }
+                    push_unique_replay(
+                        mut replays,
+                        ReplayReceipt(
+                            law: clone(def),
+                            seed: seed,
+                            timed_out: timed_out,
+                            command: take cmd,
+                            replay_token: take token,
+                            reason: take reason,
+                        ),
+                    )
+                }
                 if !list.contains(laws, def) {
                     list.push(mut laws, clone(def))
                 }
@@ -364,13 +1171,16 @@ pub fn convert_reports(commit: String, reports: List[String]) -> Result[Converte
                     string.push(mut jsonl, ",\"timed_out\":true")
                 }
                 string.push(mut jsonl, "}\n")
-                count = count + 1
+                count = count + 1u64
             }
         }
     }
+    if count == 0u64 {
+        return Error("test reports contained 0 executed test rows")
+    }
     let mut manifest = string.from("[")
     for i in 0u64 .. list.len(laws) {
-        if i > 0 {
+        if i > 0u64 {
             string.push(mut manifest, ",")
         }
         string.push(mut manifest, "{\"build\":")
@@ -380,7 +1190,18 @@ pub fn convert_reports(commit: String, reports: List[String]) -> Result[Converte
         string.push(mut manifest, "}")
     }
     string.push(mut manifest, "]\n")
-    Ok(Converted(jsonl: take jsonl, manifest: take manifest, rows: count))
+    Ok(Converted(
+        jsonl: take jsonl,
+        manifest: take manifest,
+        rows: count,
+        executed: executed,
+        passed: passed_n,
+        failed: failed_n,
+        timed_out: timed_out_n,
+        property_corpus_cases: prop_cases,
+        seeds_run: seeds_run,
+        replays: take replays,
+    ))
 }
 
 pub fn valid_phase(phase: String) -> bool {
@@ -402,6 +1223,658 @@ pub fn shard_state_json(shard: u64, phase: String, status: u64) -> Result[String
     string.push(mut out, ",\"status\":\(status)}\n")
     Ok(out)
 }
+
+// ---------------------------------------------------------------------------
+// Shard receipts & strict fail-closed verdict aggregation
+// ---------------------------------------------------------------------------
+
+pub type ShardReceipt {
+    shard: u64,
+    shards: u64,
+    assigned_laws: List[String],
+    executed: u64,
+    passed: u64,
+    failed: u64,
+    timed_out: u64,
+    property_corpus_cases: u64,
+    seeds_run: u64,
+    property_corpus: Option[String],
+    build_failed: bool,
+    build_error: Option[String],
+    replays: List[ReplayReceipt],
+}
+
+pub fn shard_receipt_ok(rec: ShardReceipt) -> bool {
+    if rec.shards == 0u64 || rec.shard == 0u64 || rec.shard > rec.shards {
+        return false
+    }
+    if rec.build_failed {
+        return false
+    }
+    if rec.passed + rec.failed + rec.timed_out != rec.executed {
+        return false
+    }
+    if !list.is_empty(rec.assigned_laws) && rec.executed == 0u64 {
+        return false
+    }
+    if rec.failed > 0u64 || rec.timed_out > 0u64 {
+        return false
+    }
+    if option.is_some(rec.property_corpus)
+        && !list.is_empty(rec.assigned_laws)
+        && rec.property_corpus_cases == 0u64 {
+        return false
+    }
+    true
+}
+
+pub fn build_shard_receipt(
+    cfg: ShardConfig,
+    assigned_laws: List[String],
+    reports: List[String],
+    output_logs: List[String],
+    default_package: Option[String],
+    default_grants: List[String],
+) -> Result[ShardReceipt, String] {
+    let valid_cfg = validate_shard_config(cfg)?
+    let mut executed = 0u64
+    let mut passed_n = 0u64
+    let mut failed_n = 0u64
+    let mut timed_out_n = 0u64
+    let mut prop_cases = 0u64
+    let mut seeds_run = 0u64
+    let mut build_failed = false
+    let mut build_error: Option[String] = None
+    let mut replays: List[ReplayReceipt] = list.new()
+
+    for raw in reports {
+        region r {
+            let Ok(doc) = std.json.parse(r, raw) else {
+                build_failed = true
+                if option.is_none(build_error) {
+                    build_error = Some(string.from("malformed hirsel test --json report"))
+                }
+                continue
+            }
+            let Some(result_obj) = std.json.field(doc, "result") else {
+                build_failed = true
+                if option.is_none(build_error) {
+                    build_error = Some(option.unwrap_or(
+                        report_error_detail(doc),
+                        string.from("report missing result object"),
+                    ))
+                }
+                continue
+            }
+            let Some(tests) = std.json.field(result_obj, "tests") else {
+                build_failed = true
+                if option.is_none(build_error) {
+                    build_error = Some(option.unwrap_or(
+                        report_error_detail(doc),
+                        string.from("report missing result.tests array"),
+                    ))
+                }
+                continue
+            }
+            let Some(len) = std.json.array_len(tests) else {
+                build_failed = true
+                if option.is_none(build_error) {
+                    build_error = Some(string.from("result.tests is not an array"))
+                }
+                continue
+            }
+            for i in 0u64 .. len {
+                let Some(row) = std.json.array_get(tests, i) else {
+                    continue
+                }
+                let Some(def) = field_text(row, "definition") else {
+                    build_failed = true
+                    if option.is_none(build_error) {
+                        build_error = Some(string.from("test entry missing definition"))
+                    }
+                    continue
+                }
+                let source = option.unwrap_or(field_text(row, "source"), string.from("executed"))
+                let timed_out = option.unwrap_or(field_bool(row, "timed_out"), false)
+                let status_opt = field_u64(row, "status")
+                let seed_opt = field_u64(row, "seed")
+                let passed = match field_bool(row, "passed") {
+                    Some(p) => p,
+                    None => !timed_out && status_opt == Some(0u64) && source != "refused",
+                }
+                if source == "refused" {
+                    build_failed = true
+                    if option.is_none(build_error) {
+                        build_error = Some("test refused: \(def)")
+                    }
+                }
+                if source == "cached" {
+                    continue
+                }
+                executed = executed + 1u64
+                if option.is_some(seed_opt) {
+                    seeds_run = seeds_run + 1u64
+                }
+                if option.is_some(field_text(row, "property_corpus")) {
+                    prop_cases = prop_cases + 1u64
+                }
+                let seed = option.unwrap_or(seed_opt, option.unwrap_or(valid_cfg.seed, 0u64))
+                let expected_canary_red = def == CANARY && (seed % 2u64 == 1u64) && !timed_out
+                if timed_out {
+                    timed_out_n = timed_out_n + 1u64
+                } else if !passed || (option.is_some(status_opt) && status_opt != Some(0u64)) {
+                    if expected_canary_red {
+                        passed_n = passed_n + 1u64
+                    } else {
+                        failed_n = failed_n + 1u64
+                    }
+                } else {
+                    passed_n = passed_n + 1u64
+                }
+                if (
+                    timed_out || !passed || (option.is_some(status_opt) && status_opt != Some(0u64))
+                )
+                    && !expected_canary_red {
+                    let token = match std.json.field(row, "sim") {
+                        Some(sim_obj) => field_text(sim_obj, "replay"),
+                        None => None,
+                    }
+                    let stderr_s = option.unwrap_or(field_text(row, "stderr"), string.new())
+                    let reason = if timed_out {
+                        string.from("execution timed out")
+                    } else if !string.is_empty(string.trim(stderr_s)) {
+                        string.from(string.trim(stderr_s))
+                    } else if let Some(st) = status_opt {
+                        "exit status \(st)"
+                    } else {
+                        string.from("failed")
+                    }
+                    let cmd = build_replay_command(
+                        def,
+                        seed,
+                        default_package,
+                        default_grants,
+                        valid_cfg.property_corpus,
+                    )
+                    push_unique_replay(
+                        mut replays,
+                        ReplayReceipt(
+                            law: clone(def),
+                            seed: seed,
+                            timed_out: timed_out,
+                            command: take cmd,
+                            replay_token: take token,
+                            reason: take reason,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    for log_text in output_logs {
+        let extracted = extract_replays_from_output(
+            log_text,
+            default_package,
+            default_grants,
+            valid_cfg.property_corpus,
+        )
+        for rec in extracted {
+            push_unique_replay(mut replays, rec)
+        }
+    }
+
+    if list.is_empty(reports) && !list.is_empty(replays) {
+        for rp in replays {
+            executed = executed + 1u64
+            seeds_run = seeds_run + 1u64
+            if rp.timed_out {
+                timed_out_n = timed_out_n + 1u64
+            } else {
+                failed_n = failed_n + 1u64
+            }
+        }
+    }
+
+    Ok(ShardReceipt(
+        shard: valid_cfg.shard,
+        shards: valid_cfg.shards,
+        assigned_laws: clone(assigned_laws),
+        executed: executed,
+        passed: passed_n,
+        failed: failed_n,
+        timed_out: timed_out_n,
+        property_corpus_cases: prop_cases,
+        seeds_run: seeds_run,
+        property_corpus: clone(valid_cfg.property_corpus),
+        build_failed: build_failed,
+        build_error: take build_error,
+        replays: take replays,
+    ))
+}
+
+pub fn encode_shard_receipt_json(rec: ShardReceipt) -> String {
+    let mut out = string.from("{\"shard\":\(rec.shard),\"shards\":\(rec.shards),\"assigned_laws\":")
+    push_json_string_list(mut out, rec.assigned_laws)
+    string.push(
+        mut out, ",\"executed\":\(rec.executed),\"passed\":\(rec.passed),\"failed\":\(rec.failed),\"timed_out\":\(rec.timed_out),\"property_corpus_cases\":\(rec.property_corpus_cases),\"seeds_run\":\(rec.seeds_run),\"property_corpus\":",
+    )
+    push_json_opt_string(mut out, rec.property_corpus)
+    let bf = if rec.build_failed {
+        "true"
+    } else {
+        "false"
+    }
+    string.push(mut out, ",\"build_failed\":\(bf),\"build_error\":")
+    push_json_opt_string(mut out, rec.build_error)
+    string.push(mut out, ",\"replays\":[")
+    for i in 0u64 .. list.len(rec.replays) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        let rp = rec.replays[i]
+        let to = if rp.timed_out {
+            "true"
+        } else {
+            "false"
+        }
+        string.push(mut out, "{\"law\":")
+        push_json_string(mut out, rp.law)
+        string.push(mut out, ",\"seed\":\(rp.seed),\"timed_out\":\(to),\"command\":")
+        push_json_string(mut out, rp.command)
+        string.push(mut out, ",\"replay_token\":")
+        push_json_opt_string(mut out, rp.replay_token)
+        string.push(mut out, ",\"reason\":")
+        push_json_string(mut out, rp.reason)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]}\n")
+    out
+}
+
+pub fn parse_shard_receipt_json(raw: String) -> Result[ShardReceipt, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, raw) else {
+            return Error("malformed shard receipt JSON")
+        }
+        let Some(shard) = field_u64(doc, "shard") else {
+            return Error("shard receipt missing integer field 'shard'")
+        }
+        let Some(shards) = field_u64(doc, "shards") else {
+            return Error("shard receipt missing integer field 'shards'")
+        }
+        let Some(assigned_arr) = std.json.field(doc, "assigned_laws") else {
+            return Error("shard receipt missing array field 'assigned_laws'")
+        }
+        let Some(assigned_len) = std.json.array_len(assigned_arr) else {
+            return Error("shard receipt 'assigned_laws' is not an array")
+        }
+        let mut assigned: List[String] = list.new()
+        for i in 0u64 .. assigned_len {
+            let Some(el) = std.json.array_get(assigned_arr, i) else {
+                return Error("shard receipt 'assigned_laws' element missing")
+            }
+            let Some(s) = std.json.as_text(el) else {
+                return Error("shard receipt 'assigned_laws' element is not a string")
+            }
+            list.push(mut assigned, string.from(s))
+        }
+        let Some(executed) = field_u64(doc, "executed") else {
+            return Error("shard receipt missing integer field 'executed'")
+        }
+        let Some(passed) = field_u64(doc, "passed") else {
+            return Error("shard receipt missing integer field 'passed'")
+        }
+        let Some(failed) = field_u64(doc, "failed") else {
+            return Error("shard receipt missing integer field 'failed'")
+        }
+        let Some(timed_out) = field_u64(doc, "timed_out") else {
+            return Error("shard receipt missing integer field 'timed_out'")
+        }
+        let Some(prop_cases) = field_u64(doc, "property_corpus_cases") else {
+            return Error("shard receipt missing integer field 'property_corpus_cases'")
+        }
+        let Some(seeds_run) = field_u64(doc, "seeds_run") else {
+            return Error("shard receipt missing integer field 'seeds_run'")
+        }
+        let property_corpus = field_text(doc, "property_corpus")
+        let Some(build_failed) = field_bool(doc, "build_failed") else {
+            return Error("shard receipt missing boolean field 'build_failed'")
+        }
+        let build_error = field_text(doc, "build_error")
+        let Some(replays_arr) = std.json.field(doc, "replays") else {
+            return Error("shard receipt missing array field 'replays'")
+        }
+        let Some(replays_len) = std.json.array_len(replays_arr) else {
+            return Error("shard receipt 'replays' is not an array")
+        }
+        let mut replays: List[ReplayReceipt] = list.new()
+        for i in 0u64 .. replays_len {
+            let Some(el) = std.json.array_get(replays_arr, i) else {
+                return Error("shard receipt replay entry missing")
+            }
+            let Some(law) = field_text(el, "law") else {
+                return Error("shard receipt replay missing 'law'")
+            }
+            let Some(seed) = field_u64(el, "seed") else {
+                return Error("shard receipt replay missing 'seed'")
+            }
+            let Some(to) = field_bool(el, "timed_out") else {
+                return Error("shard receipt replay missing 'timed_out'")
+            }
+            let Some(cmd) = field_text(el, "command") else {
+                return Error("shard receipt replay missing 'command'")
+            }
+            let token = field_text(el, "replay_token")
+            let reason = option.unwrap_or(field_text(el, "reason"), string.from("failed"))
+            list.push(
+                mut replays,
+                ReplayReceipt(
+                    law: take law,
+                    seed: seed,
+                    timed_out: to,
+                    command: take cmd,
+                    replay_token: take token,
+                    reason: take reason,
+                ),
+            )
+        }
+        if passed + failed + timed_out != executed {
+            return Error(
+                "shard \(shard) inconsistent counts: passed(\(passed)) + failed(\(failed)) + timed_out(\(timed_out)) != executed(\(executed))",
+            )
+        }
+        Ok(ShardReceipt(
+            shard: shard,
+            shards: shards,
+            assigned_laws: take assigned,
+            executed: executed,
+            passed: passed,
+            failed: failed,
+            timed_out: timed_out,
+            property_corpus_cases: prop_cases,
+            seeds_run: seeds_run,
+            property_corpus: take property_corpus,
+            build_failed: build_failed,
+            build_error: take build_error,
+            replays: take replays,
+        ))
+    }
+}
+
+pub fn format_shard_summary(rec: ShardReceipt) -> String {
+    let status = if shard_receipt_ok(rec) {
+        "PASS"
+    } else {
+        "FAIL"
+    }
+    let mut out = "shard \(rec.shard)/\(rec.shards): \(status) assigned=\(list.len(rec.assigned_laws)) executed=\(rec.executed) passed=\(rec.passed) failed=\(rec.failed) timed_out=\(rec.timed_out) property_corpus_cases=\(rec.property_corpus_cases) seeds_run=\(rec.seeds_run)\n"
+    if rec.build_failed {
+        let msg = option.unwrap_or(
+            clone(rec.build_error),
+            string.from("unexpected build/compiler failure"),
+        )
+        string.push(mut out, "  build_error: \(msg)\n")
+    }
+    if !list.is_empty(rec.replays) {
+        string.push(mut out, "replays:\n")
+        for rp in rec.replays {
+            let kind = if rp.timed_out {
+                "timeout"
+            } else {
+                "failed"
+            }
+            string.push(mut out, "  - \(rp.law) (seed \(rp.seed), \(kind)): \(rp.command)\n")
+        }
+    }
+    out
+}
+
+pub type VerdictReplay {
+    shard: u64,
+    receipt: ReplayReceipt,
+}
+
+pub type VerdictReport {
+    ok: bool,
+    expected_shards: u64,
+    present_shards: u64,
+    executed: u64,
+    passed: u64,
+    failed: u64,
+    timed_out: u64,
+    property_corpus_cases: u64,
+    seeds_run: u64,
+    shards: List[Option[ShardReceipt]],
+    reasons: List[String],
+    replays: List[VerdictReplay],
+}
+
+pub fn evaluate_verdict(
+    expected_shards: u64,
+    raw_receipts: List[Result[String, String]],
+    require_property_corpus: bool,
+) -> VerdictReport {
+    let mut reasons: List[String] = list.new()
+    let mut slots: List[Option[ShardReceipt]] = list.new()
+    let mut replays: List[VerdictReplay] = list.new()
+    if expected_shards == 0u64 {
+        list.push(mut reasons, string.from("invalid --shards 0: must be >= 1"))
+        return VerdictReport(
+            ok: false,
+            expected_shards: 0u64,
+            present_shards: 0u64,
+            executed: 0u64,
+            passed: 0u64,
+            failed: 0u64,
+            timed_out: 0u64,
+            property_corpus_cases: 0u64,
+            seeds_run: 0u64,
+            shards: take slots,
+            reasons: take reasons,
+            replays: take replays,
+        )
+    }
+    for _ in 0u64 .. expected_shards {
+        list.push(mut slots, None)
+    }
+    let mut seen_laws: List[String] = list.new()
+    let mut present = 0u64
+    let mut total_executed = 0u64
+    let mut total_passed = 0u64
+    let mut total_failed = 0u64
+    let mut total_timed_out = 0u64
+    let mut total_prop = 0u64
+    let mut total_seeds = 0u64
+
+    for item in raw_receipts {
+        let text = match item {
+            Ok(t) => t,
+            Error(why) => {
+                list.push(mut reasons, "unreadable shard receipt: \(why)")
+                continue
+            },
+        }
+        let rec = match parse_shard_receipt_json(text) {
+            Ok(parsed) => parsed,
+            Error(why) => {
+                list.push(mut reasons, "malformed shard receipt: \(why)")
+                continue
+            },
+        }
+        if rec.shard == 0u64 || rec.shard > expected_shards {
+            list.push(
+                mut reasons, "out-of-range shard index \(rec.shard) (expected 1..\(expected_shards))",
+            )
+            continue
+        }
+        if rec.shards != expected_shards {
+            list.push(
+                mut reasons, "shard \(rec.shard) declared shards=\(rec.shards), expected \(expected_shards)",
+            )
+        }
+        let idx = rec.shard - 1u64
+        if option.is_some(slots[idx]) {
+            list.push(mut reasons, "duplicate receipt for shard \(rec.shard)/\(expected_shards)")
+            continue
+        }
+        present = present + 1u64
+        total_executed = total_executed + rec.executed
+        total_passed = total_passed + rec.passed
+        total_failed = total_failed + rec.failed
+        total_timed_out = total_timed_out + rec.timed_out
+        total_prop = total_prop + rec.property_corpus_cases
+        total_seeds = total_seeds + rec.seeds_run
+
+        for law in rec.assigned_laws {
+            if list.contains(seen_laws, law) {
+                list.push(mut reasons, "duplicate law assignment across shards: \(law)")
+            } else {
+                list.push(mut seen_laws, clone(law))
+            }
+        }
+        if rec.build_failed {
+            let msg = option.unwrap_or(
+                clone(rec.build_error),
+                string.from("unexpected build/compiler failure"),
+            )
+            list.push(mut reasons, "shard \(rec.shard)/\(expected_shards): build failure: \(msg)")
+        }
+        if !list.is_empty(rec.assigned_laws) && rec.executed == 0u64 {
+            list.push(
+                mut reasons, "shard \(rec.shard)/\(expected_shards): assigned \(list.len(rec.assigned_laws)) law(s) but executed 0 (anti-silent-green)",
+            )
+        }
+        if rec.failed > 0u64 || rec.timed_out > 0u64 {
+            list.push(
+                mut reasons, "shard \(rec.shard)/\(expected_shards): \(rec.failed) failed, \(rec.timed_out) timed out",
+            )
+            if list.is_empty(rec.replays) {
+                list.push(
+                    mut reasons, "shard \(rec.shard)/\(expected_shards): missing replay commands for failure/timeout",
+                )
+            }
+        }
+        if option.is_some(rec.property_corpus)
+            && !list.is_empty(rec.assigned_laws)
+            && rec.property_corpus_cases == 0u64 {
+            list.push(
+                mut reasons, "shard \(rec.shard)/\(expected_shards): property-corpus configured but ran 0 cases",
+            )
+        }
+        for rp in rec.replays {
+            list.push(mut replays, VerdictReplay(shard: rec.shard, receipt: clone(rp)))
+        }
+        slots[idx] = Some(take rec)
+    }
+
+    for i in 0u64 .. expected_shards {
+        if option.is_none(slots[i]) {
+            list.push(mut reasons, "missing shard \(i + 1u64)/\(expected_shards)")
+        }
+    }
+    if require_property_corpus && total_prop == 0u64 {
+        list.push(mut reasons, string.from("property-corpus verification required but ran 0 cases"))
+    }
+    if total_executed == 0u64 && list.is_empty(reasons) {
+        list.push(mut reasons, string.from("verdict executed 0 tests across all shards"))
+    }
+
+    VerdictReport(
+        ok: list.is_empty(reasons),
+        expected_shards: expected_shards,
+        present_shards: present,
+        executed: total_executed,
+        passed: total_passed,
+        failed: total_failed,
+        timed_out: total_timed_out,
+        property_corpus_cases: total_prop,
+        seeds_run: total_seeds,
+        shards: take slots,
+        reasons: take reasons,
+        replays: take replays,
+    )
+}
+
+pub fn format_verdict_text(v: VerdictReport) -> String {
+    let label = if v.ok {
+        "PASS"
+    } else {
+        "FAIL"
+    }
+    let mut out = "verdict: \(label) (shards=\(v.present_shards)/\(v.expected_shards) executed=\(v.executed) passed=\(v.passed) failed=\(v.failed) timed_out=\(v.timed_out) property_corpus_cases=\(v.property_corpus_cases) seeds_run=\(v.seeds_run))\n"
+    for i in 0u64 .. list.len(v.shards) {
+        let s = i + 1u64
+        match v.shards[i] {
+            Some(rec) => {
+                let st = if shard_receipt_ok(rec) && rec.shards == v.expected_shards {
+                    "PASS"
+                } else {
+                    "FAIL"
+                }
+                string.push(
+                    mut out, "shard \(s)/\(v.expected_shards): \(st) assigned=\(list.len(rec.assigned_laws)) executed=\(rec.executed) passed=\(rec.passed) failed=\(rec.failed) timed_out=\(rec.timed_out) property_corpus_cases=\(rec.property_corpus_cases) seeds_run=\(rec.seeds_run)\n",
+                )
+            },
+            None => {
+                string.push(mut out, "shard \(s)/\(v.expected_shards): MISSING\n")
+            },
+        }
+    }
+    if !list.is_empty(v.reasons) {
+        string.push(mut out, "reasons:\n")
+        for r in v.reasons {
+            string.push(mut out, "  - \(r)\n")
+        }
+    }
+    if !list.is_empty(v.replays) {
+        string.push(mut out, "replays:\n")
+        for rp in v.replays {
+            let kind = if rp.receipt.timed_out {
+                "timeout"
+            } else {
+                "failed"
+            }
+            string.push(
+                mut out, "  - [shard \(rp.shard)] \(rp.receipt.law) (seed \(rp.receipt.seed), \(kind)): \(rp.receipt.command)\n",
+            )
+        }
+    }
+    out
+}
+
+pub fn format_verdict_json(v: VerdictReport) -> String {
+    let ok_s = if v.ok {
+        "true"
+    } else {
+        "false"
+    }
+    let mut out = "{\"ok\":\(ok_s),\"expected_shards\":\(v.expected_shards),\"present_shards\":\(v.present_shards),\"executed\":\(v.executed),\"passed\":\(v.passed),\"failed\":\(v.failed),\"timed_out\":\(v.timed_out),\"property_corpus_cases\":\(v.property_corpus_cases),\"seeds_run\":\(v.seeds_run),\"reasons\":"
+    push_json_string_list(mut out, v.reasons)
+    string.push(mut out, ",\"replays\":[")
+    for i in 0u64 .. list.len(v.replays) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        let rp = v.replays[i]
+        let to = if rp.receipt.timed_out {
+            "true"
+        } else {
+            "false"
+        }
+        string.push(mut out, "{\"shard\":\(rp.shard),\"law\":")
+        push_json_string(mut out, rp.receipt.law)
+        string.push(mut out, ",\"seed\":\(rp.receipt.seed),\"timed_out\":\(to),\"command\":")
+        push_json_string(mut out, rp.receipt.command)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]}\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// File & CLI helpers
+// ---------------------------------------------------------------------------
 
 fn rel(p: String) -> Result[String, String] {
     match string.strip_prefix(p, "/") {
@@ -441,7 +1914,129 @@ fn split_lines(text: String) -> List[String] {
 }
 
 fn usage() -> String {
-    "usage: sim inventory | plan [--file PATH | LAW...] | convert --commit SHA --out GZ --manifest JSON REPORT... | shard-state --shard N --phase PHASE --status CODE --out PATH"
+    "usage: sim inventory | plan [--file PATH | LAW...] | convert --commit SHA --out GZ --manifest JSON REPORT... | shard-state --shard N --phase PHASE --status CODE --out PATH | shard --shard K --shards N [--day D] [--seeds M] [--seed S] [--seed-base B] [--property-corpus DIR] [--file PATH] [--laws-out PATH] [--report PATH]... [--output-log PATH]... [--package PKG] [--grant G]... [--out RECEIPT_JSON] | verdict --shards N [--require-property-corpus] [--json] [--out PATH] RECEIPT_JSON..."
+}
+
+pub type ParsedShardCli {
+    config: ShardConfig,
+    file_path: Option[String],
+    laws_out: Option[String],
+    report_paths: List[String],
+    output_log_paths: List[String],
+    default_package: Option[String],
+    default_grants: List[String],
+    out_path: Option[String],
+    explicit_laws: List[String],
+}
+
+pub fn parse_shard_cli(words: List[String]) -> Result[ParsedShardCli, String] {
+    let mut shard: Option[u64] = None
+    let mut shards: Option[u64] = None
+    let mut day = 0u64
+    let mut seeds: Option[u64] = None
+    let mut seed: Option[u64] = None
+    let mut seed_base: Option[u64] = None
+    let mut property_corpus: Option[String] = None
+    let mut file_path: Option[String] = None
+    let mut laws_out: Option[String] = None
+    let mut report_paths: List[String] = list.new()
+    let mut output_log_paths: List[String] = list.new()
+    let mut default_package: Option[String] = None
+    let mut default_grants: List[String] = list.new()
+    let mut out_path: Option[String] = None
+    let mut explicit_laws: List[String] = list.new()
+
+    let mut i = 0u64
+    while i < list.len(words) {
+        let w = words[i]
+        if w == "--shard"
+            || w == "--shards"
+            || w == "--day"
+            || w == "--seeds"
+            || w == "--seed"
+            || w == "--seed-base"
+            || w == "--property-corpus"
+            || w == "--file"
+            || w == "--laws-out"
+            || w == "--report"
+            || w == "--output-log"
+            || w == "--package"
+            || w == "--grant"
+            || w == "--out" {
+            if i + 1u64 >= list.len(words) {
+                return Error("\(w) requires a value")
+            }
+            let v = clone(words[i + 1u64])
+            if w == "--shard" {
+                let n: u64 = int.parse(v) ?=> |_| "--shard must be a non-negative integer"
+                shard = Some(n)
+            } else if w == "--shards" {
+                let n: u64 = int.parse(v) ?=> |_| "--shards must be a non-negative integer"
+                shards = Some(n)
+            } else if w == "--day" {
+                let n: u64 = int.parse(v) ?=> |_| "--day must be a non-negative integer"
+                day = n
+            } else if w == "--seeds" {
+                let n: u64 = int.parse(v) ?=> |_| "--seeds must be a non-negative integer"
+                seeds = Some(n)
+            } else if w == "--seed" {
+                let n: u64 = int.parse(v) ?=> |_| "--seed must be a non-negative integer"
+                seed = Some(n)
+            } else if w == "--seed-base" {
+                let n: u64 = int.parse(v) ?=> |_| "--seed-base must be a non-negative integer"
+                seed_base = Some(n)
+            } else if w == "--property-corpus" {
+                property_corpus = Some(take v)
+            } else if w == "--file" {
+                file_path = Some(take v)
+            } else if w == "--laws-out" {
+                laws_out = Some(take v)
+            } else if w == "--report" {
+                list.push(mut report_paths, take v)
+            } else if w == "--output-log" {
+                list.push(mut output_log_paths, take v)
+            } else if w == "--package" {
+                default_package = Some(take v)
+            } else if w == "--grant" {
+                list.push(mut default_grants, take v)
+            } else {
+                out_path = Some(take v)
+            }
+            i = i + 2u64
+        } else if string.starts_with(w, "-") {
+            return Error("unknown shard flag: \(w)")
+        } else {
+            list.push(mut explicit_laws, clone(w))
+            i = i + 1u64
+        }
+    }
+
+    let Some(sh) = shard else {
+        return Error("shard requires --shard K")
+    }
+    let Some(tot) = shards else {
+        return Error("shard requires --shards N")
+    }
+    let cfg = validate_shard_config(ShardConfig(
+        shard: sh,
+        shards: tot,
+        day: day,
+        seeds: seeds,
+        seed: seed,
+        seed_base: seed_base,
+        property_corpus: take property_corpus,
+    ))?
+    Ok(ParsedShardCli(
+        config: take cfg,
+        file_path: take file_path,
+        laws_out: take laws_out,
+        report_paths: take report_paths,
+        output_log_paths: take output_log_paths,
+        default_package: take default_package,
+        default_grants: take default_grants,
+        out_path: take out_path,
+        explicit_laws: take explicit_laws,
+    ))
 }
 
 fn run(root: Dir, out: Stdout, words: List[String]) -> Result[(), String] waits {
@@ -556,6 +2151,120 @@ fn run(root: Dir, out: Stdout, words: List[String]) -> Result[(), String] waits 
         }
         let body = shard_state_json(sh, phase, st)?
         write_bytes(root, out_path, string.as_bytes(body))?
+        return Ok(())
+    }
+    if cmd == "shard" {
+        let mut rest: List[String] = list.new()
+        for i in 1u64 .. list.len(words) {
+            list.push(mut rest, clone(words[i]))
+        }
+        let cli = parse_shard_cli(rest)?
+        let workloads = if let Some(fp) = cli.file_path {
+            split_lines(read_text(root, fp)?)
+        } else if !list.is_empty(cli.explicit_laws) {
+            clone(cli.explicit_laws)
+        } else {
+            catalog_definitions()
+        }
+        let all_parts = verify_partition(workloads, cli.config.shards, cli.config.day)?
+        let assigned = clone(all_parts[cli.config.shard - 1u64])
+        if let Some(laws_path) = cli.laws_out {
+            let mut body = string.new()
+            for l in assigned {
+                string.push(mut body, "\(l)\n")
+            }
+            write_bytes(root, laws_path, string.as_bytes(body))?
+        }
+        if list.is_empty(cli.report_paths)
+            && list.is_empty(cli.output_log_paths)
+            && option.is_none(cli.out_path) {
+            let mut body = string.new()
+            for l in assigned {
+                string.push(mut body, "\(l)\n")
+            }
+            stdout.write(out, body) ?=> |_| "cannot write stdout"
+            return Ok(())
+        }
+        let mut reports: List[String] = list.new()
+        for rp in cli.report_paths {
+            list.push(mut reports, read_text(root, rp)?)
+        }
+        let mut logs: List[String] = list.new()
+        for lp in cli.output_log_paths {
+            list.push(mut logs, read_text(root, lp)?)
+        }
+        let receipt = build_shard_receipt(
+            cli.config,
+            assigned,
+            reports,
+            logs,
+            cli.default_package,
+            cli.default_grants,
+        )?
+        if let Some(op) = cli.out_path {
+            let encoded = encode_shard_receipt_json(receipt)
+            write_bytes(root, op, string.as_bytes(encoded))?
+        }
+        stdout.write(out, format_shard_summary(receipt)) ?=> |_| "cannot write stdout"
+        if !shard_receipt_ok(receipt) {
+            return Error("shard \(receipt.shard)/\(receipt.shards) failed")
+        }
+        return Ok(())
+    }
+    if cmd == "verdict" {
+        let mut expected_shards: Option[u64] = None
+        let mut require_prop = false
+        let mut as_json = false
+        let mut out_path: Option[String] = None
+        let mut receipt_paths: List[String] = list.new()
+        let mut i = 1u64
+        while i < list.len(words) {
+            let w = words[i]
+            if w == "--shards" || w == "--out" {
+                if i + 1u64 >= list.len(words) {
+                    return Error("\(w) requires a value")
+                }
+                let v = clone(words[i + 1u64])
+                if w == "--shards" {
+                    let n: u64 = int.parse(v) ?=> |_| "--shards must be a non-negative integer"
+                    expected_shards = Some(n)
+                } else {
+                    out_path = Some(take v)
+                }
+                i = i + 2u64
+            } else if w == "--require-property-corpus" {
+                require_prop = true
+                i = i + 1u64
+            } else if w == "--json" {
+                as_json = true
+                i = i + 1u64
+            } else if string.starts_with(w, "-") {
+                return Error("unknown verdict flag: \(w)")
+            } else {
+                list.push(mut receipt_paths, clone(w))
+                i = i + 1u64
+            }
+        }
+        let Some(tot) = expected_shards else {
+            return Error("verdict requires --shards N")
+        }
+        let mut raw_receipts: List[Result[String, String]] = list.new()
+        for p in receipt_paths {
+            list.push(mut raw_receipts, read_text(root, p))
+        }
+        let verdict = evaluate_verdict(tot, raw_receipts, require_prop)
+        let rendered = if as_json {
+            format_verdict_json(verdict)
+        } else {
+            format_verdict_text(verdict)
+        }
+        if let Some(op) = out_path {
+            write_bytes(root, op, string.as_bytes(rendered))?
+        }
+        stdout.write(out, rendered) ?=> |_| "cannot write stdout"
+        if !verdict.ok {
+            return Error("simulation verdict failed")
+        }
         return Ok(())
     }
     Error(usage())

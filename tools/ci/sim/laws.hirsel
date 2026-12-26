@@ -1,3 +1,7 @@
+// Regression laws for `tools/ci/sim`: inventory/plan compatibility, VOPR report conversion,
+// deterministic balanced sharding, replay-command extraction, property-corpus verification,
+// flag conflict validation, and strict fail-closed verdict aggregation.
+
 @test
 fn inventory_contains_unique_pure_sim_laws_across_all_four_programs() -> Result[(), String] {
     let specs = catalog()
@@ -60,6 +64,18 @@ fn convert_reports_emits_vopr_rows_and_manifest_with_canary_contract() -> Result
     let canary_report = "{\"v\":2,\"result\":{\"passed\":false,\"tests\":[{\"definition\":\"\(CANARY)\",\"passed\":true,\"seed\":256,\"source\":\"executed\",\"status\":0,\"stdout\":\"\",\"stderr\":\"\",\"timed_out\":false},{\"definition\":\"\(CANARY)\",\"passed\":false,\"seed\":257,\"source\":\"executed\",\"status\":1,\"stdout\":\"\",\"stderr\":\"error: ()\\n\",\"timed_out\":false}]}}"
     let converted = convert_reports("deadbeef", [store_report, canary_report])?
     assert(converted.rows == 4u64)
+    assert(converted.executed == 4u64)
+    assert(converted.passed == 2u64)
+    assert(converted.failed == 0u64)
+    assert(converted.timed_out == 1u64)
+    assert(list.len(converted.replays) == 1u64)
+    std.test.eq_str(converted.replays[0].law, "store@1/store/test_l69_random_arm")?
+    assert(converted.replays[0].seed == 257u64)
+    assert(converted.replays[0].timed_out)
+    assert(string.contains(
+        converted.replays[0].command,
+        "--sim --seed 257 --exact store@1/store/test_l69_random_arm",
+    ))
     let want_jsonl = "{\"build\":\"deadbeef\",\"law\":\"store@1/store/test_store_crash_sim\",\"seed\":256,\"status\":0,\"stdout\":\"\",\"stderr\":\"\"}\n{\"build\":\"deadbeef\",\"law\":\"store@1/store/test_l69_random_arm\",\"seed\":257,\"status\":1,\"stdout\":\"line\\n\",\"stderr\":\"boom\\\"x\\\"\",\"timed_out\":true}\n{\"build\":\"deadbeef\",\"law\":\"\(CANARY)\",\"seed\":256,\"status\":0,\"stdout\":\"\",\"stderr\":\"\"}\n{\"build\":\"deadbeef\",\"law\":\"\(CANARY)\",\"seed\":257,\"status\":1,\"stdout\":\"\",\"stderr\":\"error: ()\\n\"}\n"
     std.test.eq_str(converted.jsonl, want_jsonl)?
     let want_manifest = "[{\"build\":\"deadbeef\",\"law\":\"store@1/store/test_store_crash_sim\"},{\"build\":\"deadbeef\",\"law\":\"store@1/store/test_l69_random_arm\"},{\"build\":\"deadbeef\",\"law\":\"\(CANARY)\"}]\n"
@@ -77,11 +93,441 @@ fn convert_reports_emits_vopr_rows_and_manifest_with_canary_contract() -> Result
 }
 
 @test
+fn convert_reports_rejects_compiler_refusal_and_empty_reports() -> Result[(), String] {
+    let refusal =
+        "{\"v\":2,\"command\":\"test\",\"exit\":1,\"result\":null,\"error\":{\"code\":\"check_refused\",\"message\":\"OWN-4 field type is not shareable\"}}"
+    let Err_refusal = convert_reports("deadbeef", [refusal])
+    assert(result.is_err(Err_refusal))
+    let empty_tests = "{\"v\":2,\"result\":{\"passed\":true,\"tests\":[]}}"
+    assert(result.is_err(convert_reports("deadbeef", [empty_tests])))
+    Ok(())
+}
+
+@test
 fn shard_state_validates_vopr_phases_and_formats_json() -> Result[(), String] {
     std.test.eq_str(
         shard_state_json(3u64, "finished", 0u64)?,
         "{\"shard\":3,\"phase\":\"finished\",\"status\":0}\n",
     )?
     assert(result.is_err(shard_state_json(0u64, "bogus-phase", 0u64)))
+    Ok(())
+}
+
+@test
+fn partition_is_complete_disjoint_balanced_and_deterministic_across_1_2_4_8_shards() -> Result[
+    (),
+    String,
+] {
+    let defs = catalog_definitions()
+    assert(list.len(defs) == 26u64)
+    for shards in [1u64, 2u64, 4u64, 8u64] {
+        for day in [0u64, 1u64, 37u64] {
+            let parts = verify_partition(defs, shards, day)?
+            assert(list.len(parts) == shards)
+            let mut union: List[String] = list.new()
+            let mut min_n = 1000u64
+            let mut max_n = 0u64
+            for s in 0u64 .. shards {
+                let n = list.len(parts[s])
+                if n < min_n {
+                    min_n = n
+                }
+                if n > max_n {
+                    max_n = n
+                }
+                // Deterministic re-query for the same shard returns identical order.
+                let again = partition_laws(defs, s + 1u64, shards, day)?
+                assert(list.len(again) == n)
+                for k in 0u64 .. n {
+                    std.test.eq_str(again[k], parts[s][k])?
+                    assert(!list.contains(union, again[k]), "duplicate law across shards")
+                    list.push(mut union, clone(again[k]))
+                }
+            }
+            assert(list.len(union) == list.len(defs), "partition dropped a law")
+            for d in defs {
+                assert(list.contains(union, d), "missing law \(d)")
+            }
+            assert(max_n <= min_n + 1u64, "imbalanced shard sizes")
+        }
+    }
+    // Canary and duplicate inputs are normalized out without breaking partition completeness.
+    let noisy: List[
+        String,
+    ] = [
+        "store@1/store/test_model",
+        CANARY,
+        "  store@1/store/test_model  ",
+        "",
+        "runner@1/runner/law_trigger_model",
+    ]
+    let p2 = verify_partition(noisy, 2u64, 0u64)?
+    assert(list.len(p2[0]) == 1u64 && list.len(p2[1]) == 1u64)
+    Ok(())
+}
+
+@test
+fn flag_validation_rejects_invalid_bounds_and_conflicting_seed_or_corpus_flags() -> Result[
+    (),
+    String,
+] {
+    // Valid baseline configurations
+    let ok1 = validate_shard_config(default_shard_config(1u64, 4u64))?
+    assert(ok1.shard == 1u64 && ok1.shards == 4u64)
+    let ok_corpus_one = parse_shard_cli([
+        "--shard",
+        "2",
+        "--shards",
+        "4",
+        "--seeds",
+        "1",
+        "--property-corpus",
+        "target/corpus",
+    ])?
+    assert(ok_corpus_one.config.shard == 2u64)
+    let ok_corpus_seed = parse_shard_cli([
+        "--shard",
+        "1",
+        "--shards",
+        "1",
+        "--seed",
+        "42",
+        "--property-corpus",
+        "target/corpus",
+    ])?
+    assert(ok_corpus_seed.config.seed == Some(42u64))
+    let ok_seed_base = parse_shard_cli([
+        "--shard",
+        "3",
+        "--shards",
+        "8",
+        "--seeds",
+        "16",
+        "--seed-base",
+        "256",
+    ])?
+    assert(ok_seed_base.config.seed_base == Some(256u64))
+
+    // Out-of-bounds shard / shards
+    assert(result.is_err(validate_shard_config(default_shard_config(0u64, 4u64))))
+    assert(result.is_err(validate_shard_config(default_shard_config(5u64, 4u64))))
+    assert(result.is_err(validate_shard_config(default_shard_config(1u64, 0u64))))
+
+    // --seeds 0 refused
+    assert(result.is_err(parse_shard_cli(["--shard", "1", "--shards", "2", "--seeds", "0"])))
+
+    // --property-corpus + --seeds > 1 refused
+    assert(result
+        .is_err(parse_shard_cli([
+        "--shard",
+        "1",
+        "--shards",
+        "2",
+        "--property-corpus",
+        "target/corpus",
+        "--seeds",
+        "8",
+    ])))
+    // Empty --property-corpus path refused
+    assert(result
+        .is_err(parse_shard_cli(["--shard", "1", "--shards", "2", "--property-corpus", "   "])))
+
+    // --seed + --seeds conflict refused
+    assert(result
+        .is_err(parse_shard_cli(["--shard", "1", "--shards", "2", "--seed", "7", "--seeds", "4"])))
+    // --seed + --seed-base conflict refused
+    assert(result
+        .is_err(parse_shard_cli([
+        "--shard",
+        "1",
+        "--shards",
+        "2",
+        "--seed",
+        "7",
+        "--seed-base",
+        "100",
+    ])))
+    // --seed-base without --seeds refused
+    assert(result.is_err(parse_shard_cli(["--shard", "1", "--shards", "2", "--seed-base", "100"])))
+    // Unknown flag refused
+    assert(result.is_err(parse_shard_cli(["--shard", "1", "--shards", "2", "--bogus-flag"])))
+    Ok(())
+}
+
+@test
+fn replay_extraction_captures_failing_and_timed_out_seeds_from_verbose_output() -> Result[
+    (),
+    String,
+] {
+    let verbose =
+        "pass executed store@1/store/test_model (seed 10) (4.200 ms)\nfail executed store@1/store/test_store_crash_sim (seed 17): returned an error, exit status 1: checksum mismatch (18.400 ms)\n  stdout: trace line 1\n  stdout: trace line 2\n  repro: hirsel test core/programs/store --all --grant Clock --grant Env --grant Tasks --exact store@1/store/test_store_crash_sim --seed 17 --sim --sim-replay hsim1:deadbeef\n  property corpus: saved target/corpus/case-17\nfail executed runner@1/runner/law_trigger_model (seed 99): execution timed out (300001.000 ms)\n  repro: hirsel test core/programs/runner --all --exact runner@1/runner/law_trigger_model --seed 99 --sim\ntimeout executed platform@1/platform/seeded_multi_group_wake_and_restart (seed 5): deadline exceeded\ntest result: 1 passed, 2 failed, 1 timed out, 0 cached, 0 not run\n"
+    let replays = extract_replays_from_output(verbose, None, list.new(), None)
+    assert(list.len(replays) == 3u64)
+
+    // Failure with sim replay token
+    std.test.eq_str(replays[0].law, "store@1/store/test_store_crash_sim")?
+    assert(replays[0].seed == 17u64)
+    assert(!replays[0].timed_out)
+    std.test.eq_str(
+        replays[0].command,
+        "hirsel test core/programs/store --libraries core --package-store core/vendor --frozen --all --grant Clock --grant Env --grant Tasks --sim --seed 17 --exact store@1/store/test_store_crash_sim",
+    )?
+    assert(replays[0].replay_token == Some(string.from("hsim1:deadbeef")))
+
+    // Timeout detected via reason text
+    std.test.eq_str(replays[1].law, "runner@1/runner/law_trigger_model")?
+    assert(replays[1].seed == 99u64)
+    assert(replays[1].timed_out)
+    std.test.eq_str(
+        replays[1].command,
+        "hirsel test core/programs/runner --libraries core --package-store core/vendor --frozen --all --grant Clock --grant Env --grant Tasks --grant Telemetry --sim --seed 99 --exact runner@1/runner/law_trigger_model",
+    )?
+
+    // Timeout without a following repro line still yields exact replay command
+    std.test.eq_str(replays[2].law, "platform@1/platform/seeded_multi_group_wake_and_restart")?
+    assert(replays[2].seed == 5u64)
+    assert(replays[2].timed_out)
+    std.test.eq_str(
+        replays[2].command,
+        "hirsel test core/programs/platform --libraries core --package-store core/vendor --frozen --all --grant Env --grant Tasks --sim --seed 5 --exact platform@1/platform/seeded_multi_group_wake_and_restart",
+    )?
+    Ok(())
+}
+
+@test
+fn replay_extraction_preserves_property_corpus_flag_from_json_report() -> Result[(), String] {
+    let report =
+        "{\"v\":2,\"result\":{\"passed\":false,\"tests\":[{\"definition\":\"local/pkg@1/prop/roundtrip\",\"passed\":false,\"seed\":13,\"source\":\"executed\",\"status\":1,\"stdout\":\"\",\"stderr\":\"counterexample\",\"timed_out\":false,\"property_corpus\":\"saved\",\"repro\":\"hirsel test tools/ci/sim --all --property-corpus /tmp/corpus --exact local/pkg@1/prop/roundtrip --seed 13 --sim\",\"sim\":{\"replay\":\"hsim1:abc123\"}}]}}"
+    let replays = extract_replays_from_report_json(
+        report,
+        Some(string.from("tools/ci/sim")),
+        ["Env"],
+        None,
+    )?
+    assert(list.len(replays) == 1u64)
+    std.test.eq_str(
+        replays[0].command,
+        "hirsel test tools/ci/sim --all --grant Env --property-corpus /tmp/corpus --sim --seed 13 --exact local/pkg@1/prop/roundtrip",
+    )?
+    assert(replays[0].replay_token == Some(string.from("hsim1:abc123")))
+    Ok(())
+}
+
+fn green_shard_receipt_json(
+    shard: u64,
+    shards: u64,
+    law: String,
+    seeds: u64,
+    prop_cases: u64,
+) -> String {
+    let rec = ShardReceipt(
+        shard: shard,
+        shards: shards,
+        assigned_laws: [clone(law)],
+        executed: seeds,
+        passed: seeds,
+        failed: 0u64,
+        timed_out: 0u64,
+        property_corpus_cases: prop_cases,
+        seeds_run: seeds,
+        property_corpus: if prop_cases > 0u64 {
+            Some(string.from("target/corpus"))
+        } else {
+            None
+        },
+        build_failed: false,
+        build_error: None,
+        replays: list.new(),
+    )
+    encode_shard_receipt_json(rec)
+}
+
+@test
+fn verdict_passes_when_all_shards_are_green_and_emits_structured_summary() -> Result[(), String] {
+    let s1 = green_shard_receipt_json(1u64, 2u64, "store@1/store/test_model", 16u64, 2u64)
+    let s2 = green_shard_receipt_json(2u64, 2u64, "runner@1/runner/law_trigger_model", 16u64, 1u64)
+    let v = evaluate_verdict(2u64, [Ok(s1), Ok(s2)], true)
+    assert(v.ok)
+    assert(v.expected_shards == 2u64)
+    assert(v.present_shards == 2u64)
+    assert(v.executed == 32u64)
+    assert(v.passed == 32u64)
+    assert(v.failed == 0u64)
+    assert(v.timed_out == 0u64)
+    assert(v.property_corpus_cases == 3u64)
+    assert(v.seeds_run == 32u64)
+    assert(list.is_empty(v.reasons))
+    let txt = format_verdict_text(v)
+    assert(string.contains(
+        txt,
+        "verdict: PASS (shards=2/2 executed=32 passed=32 failed=0 timed_out=0 property_corpus_cases=3 seeds_run=32)",
+    ))
+    assert(string.contains(txt, "shard 1/2: PASS"))
+    assert(string.contains(txt, "shard 2/2: PASS"))
+    let js = format_verdict_json(v)
+    assert(string.contains(js, "\"ok\":true"))
+    assert(string.contains(js, "\"property_corpus_cases\":3"))
+    assert(string.contains(js, "\"seeds_run\":32"))
+    Ok(())
+}
+
+@test
+fn verdict_fails_closed_on_missing_shard() -> Result[(), String] {
+    let s1 = green_shard_receipt_json(1u64, 3u64, "store@1/store/test_model", 8u64, 0u64)
+    let s3 = green_shard_receipt_json(3u64, 3u64, "runner@1/runner/law_trigger_model", 8u64, 0u64)
+    let v = evaluate_verdict(3u64, [Ok(s1), Ok(s3)], false)
+    assert(!v.ok)
+    assert(v.present_shards == 2u64)
+    let txt = format_verdict_text(v)
+    assert(string.contains(txt, "verdict: FAIL"))
+    assert(string.contains(txt, "shard 2/3: MISSING"))
+    assert(string.contains(txt, "missing shard 2/3"))
+    Ok(())
+}
+
+@test
+fn verdict_fails_closed_on_malformed_or_unreadable_shard_receipt() -> Result[(), String] {
+    let s1 = green_shard_receipt_json(1u64, 2u64, "store@1/store/test_model", 8u64, 0u64)
+    let bad = "{not valid json"
+    let v1 = evaluate_verdict(2u64, [Ok(clone(s1)), Ok(bad)], false)
+    assert(!v1.ok)
+    assert(string.contains(format_verdict_text(v1), "malformed shard receipt"))
+
+    let v2 = evaluate_verdict(
+        2u64,
+        [Ok(clone(s1)), Error(string.from("/tmp/s2.json: cannot read"))],
+        false,
+    )
+    assert(!v2.ok)
+    assert(string.contains(format_verdict_text(v2), "unreadable shard receipt"))
+
+    // Inconsistent counts inside valid JSON must also be refused
+    let inconsistent =
+        "{\"shard\":2,\"shards\":2,\"assigned_laws\":[\"runner@1/runner/law_trigger_model\"],\"executed\":10,\"passed\":9,\"failed\":0,\"timed_out\":0,\"property_corpus_cases\":0,\"seeds_run\":10,\"property_corpus\":null,\"build_failed\":false,\"build_error\":null,\"replays\":[]}"
+    let v3 = evaluate_verdict(2u64, [Ok(clone(s1)), Ok(inconsistent)], false)
+    assert(!v3.ok)
+    assert(string.contains(format_verdict_text(v3), "inconsistent counts"))
+    Ok(())
+}
+
+@test
+fn verdict_fails_closed_on_zero_executed_assigned_shard_and_build_failure() -> Result[(), String] {
+    let s1 = green_shard_receipt_json(1u64, 2u64, "store@1/store/test_model", 8u64, 0u64)
+    let silent_green = encode_shard_receipt_json(ShardReceipt(
+        shard: 2u64,
+        shards: 2u64,
+        assigned_laws: ["runner@1/runner/law_trigger_model"],
+        executed: 0u64,
+        passed: 0u64,
+        failed: 0u64,
+        timed_out: 0u64,
+        property_corpus_cases: 0u64,
+        seeds_run: 0u64,
+        property_corpus: None,
+        build_failed: false,
+        build_error: None,
+        replays: list.new(),
+    ))
+    let v1 = evaluate_verdict(2u64, [Ok(clone(s1)), Ok(silent_green)], false)
+    assert(!v1.ok)
+    assert(string.contains(format_verdict_text(v1), "anti-silent-green"))
+
+    // Build / compiler refusal captured by build_shard_receipt fails verdict closed.
+    let cfg = default_shard_config(2u64, 2u64)
+    let compiler_err =
+        "{\"v\":2,\"command\":\"test\",\"exit\":1,\"result\":null,\"error\":{\"code\":\"check_refused\",\"message\":\"OWN-4 error\"}}"
+    let built_rec = build_shard_receipt(
+        cfg,
+        ["runner@1/runner/law_trigger_model"],
+        [compiler_err],
+        list.new(),
+        None,
+        list.new(),
+    )?
+    assert(built_rec.build_failed)
+    assert(!shard_receipt_ok(built_rec))
+    let v2 = evaluate_verdict(
+        2u64,
+        [Ok(clone(s1)), Ok(encode_shard_receipt_json(built_rec))],
+        false,
+    )
+    assert(!v2.ok)
+    assert(string.contains(format_verdict_text(v2), "build failure"))
+    Ok(())
+}
+
+@test
+fn verdict_fails_and_surfaces_replay_command_when_one_shard_fails_among_green_shards() -> Result[
+    (),
+    String,
+] {
+    let s1 = green_shard_receipt_json(1u64, 3u64, "store@1/store/test_model", 8u64, 0u64)
+    let s3 = green_shard_receipt_json(
+        3u64,
+        3u64,
+        "platform@1/platform/seeded_multi_group_wake_and_restart",
+        8u64,
+        0u64,
+    )
+
+    let cfg2 = default_shard_config(2u64, 3u64)
+    let failing_report =
+        "{\"v\":2,\"result\":{\"passed\":false,\"tests\":[{\"definition\":\"runner@1/runner/law_trigger_model\",\"passed\":true,\"seed\":100,\"source\":\"executed\",\"status\":0,\"stdout\":\"\",\"stderr\":\"\",\"timed_out\":false},{\"definition\":\"runner@1/runner/law_trigger_model\",\"passed\":false,\"seed\":101,\"source\":\"executed\",\"status\":1,\"stdout\":\"\",\"stderr\":\"invariant violated\",\"timed_out\":false}]}}"
+    let rec2 = build_shard_receipt(
+        cfg2,
+        ["runner@1/runner/law_trigger_model"],
+        [failing_report],
+        list.new(),
+        None,
+        list.new(),
+    )?
+    assert(!shard_receipt_ok(rec2))
+    assert(rec2.executed == 2u64 && rec2.passed == 1u64 && rec2.failed == 1u64)
+    assert(list.len(rec2.replays) == 1u64)
+    let shard_summary = format_shard_summary(rec2)
+    let want_cmd =
+        "hirsel test core/programs/runner --libraries core --package-store core/vendor --frozen --all --grant Clock --grant Env --grant Tasks --grant Telemetry --sim --seed 101 --exact runner@1/runner/law_trigger_model"
+    assert(string.contains(shard_summary, want_cmd))
+
+    let v = evaluate_verdict(3u64, [Ok(s1), Ok(encode_shard_receipt_json(rec2)), Ok(s3)], false)
+    assert(!v.ok)
+    assert(v.executed == 18u64)
+    assert(v.passed == 17u64)
+    assert(v.failed == 1u64)
+    assert(v.timed_out == 0u64)
+    assert(list.len(v.replays) == 1u64)
+    std.test.eq_str(v.replays[0].receipt.command, want_cmd)?
+    let txt = format_verdict_text(v)
+    assert(string.contains(txt, "verdict: FAIL"))
+    assert(string.contains(txt, "shard 1/3: PASS"))
+    assert(string.contains(txt, "shard 2/3: FAIL"))
+    assert(string.contains(txt, "shard 3/3: PASS"))
+    assert(string.contains(txt, want_cmd))
+    Ok(())
+}
+
+@test
+fn verdict_refuses_missing_property_corpus_coverage_when_configured_or_required() -> Result[
+    (),
+    String,
+] {
+    let mut cfg = default_shard_config(1u64, 1u64)
+    cfg.property_corpus = Some(string.from("target/corpus"))
+    let report_without_corpus =
+        "{\"v\":2,\"result\":{\"passed\":true,\"tests\":[{\"definition\":\"store@1/store/test_model\",\"passed\":true,\"seed\":0,\"source\":\"executed\",\"status\":0,\"stdout\":\"\",\"stderr\":\"\",\"timed_out\":false}]}}"
+    let rec = build_shard_receipt(
+        cfg,
+        ["store@1/store/test_model"],
+        [report_without_corpus],
+        list.new(),
+        None,
+        list.new(),
+    )?
+    assert(rec.property_corpus_cases == 0u64)
+    assert(!shard_receipt_ok(rec))
+    let v = evaluate_verdict(1u64, [Ok(encode_shard_receipt_json(rec))], true)
+    assert(!v.ok)
+    let txt = format_verdict_text(v)
+    assert(string.contains(txt, "property-corpus"))
     Ok(())
 }
