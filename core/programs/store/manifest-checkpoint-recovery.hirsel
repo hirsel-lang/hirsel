@@ -25,6 +25,7 @@ type IndexedCheckpointReader: send {
     cached: Option[Arc[pages.CheckpointCache]],
     shared: Option[Arc[pages.CheckpointReadCache]],
     promoting: bool,
+    promotion_leaf: Option[(u64, u8, Arc[pages.CheckpointCacheNode])],
     allow_bulk: bool,
     pack_bulk_after: u64,
     nodes: Map[(u64, u64), Arc[pages.CheckpointCacheNode]],
@@ -128,6 +129,7 @@ fn new_indexed_checkpoint_reader(
             cached: take cached,
             shared: take shared,
             promoting: false,
+            promotion_leaf: None,
             allow_bulk,
             pack_bulk_after,
             nodes: map.new(),
@@ -297,6 +299,7 @@ fn reader_drain_buffered_cache(mut source: CheckpointReader, units: u64) -> bool
             return true
         },
         IndexedCheckpoint(mut indexed) => {
+            indexed.promotion_leaf = None
             let pack_limit = order.min(units, 48)
             let mut removed_packs = 0u64
             while removed_packs < pack_limit && !list.is_empty(indexed.dirty_packs) forever {
@@ -430,11 +433,14 @@ pkg fn reader_publish_cache(
                 take new_nodes,
                 take new_frames,
             )
-            let current = latest.read(slot)
-            indexed.shared = if pages.checkpoint_read_cache_matches(current, id, indexed.root) {
-                Some(take current)
-            } else {
-                None
+            // Only scan cursors continue reading after publication.
+            if scan {
+                let current = latest.read(slot)
+                indexed.shared = if pages.checkpoint_read_cache_matches(current, id, indexed.root) {
+                    Some(take current)
+                } else {
+                    None
+                }
             }
         },
     }
@@ -490,13 +496,24 @@ fn reader_node(
     expected: Option[(u8, u64)],
 ) -> Result[Arc[pages.CheckpointCacheNode], store.Error] waits {
     let key = (at.pack, at.node.offset)
-    let path = paged_pack_path(at.pack)?
     if let Some(take held) = reader_held_node(indexed, key) {
-        check_node_place(held, shape, path, at.node, lower, expected)?
+        if let Some(why) = node_place_fault(held, shape, at.node, lower, expected) {
+            return Error(format.disk_fault(paged_pack_path(at.pack)?, at.node.offset, why))
+        }
         return Ok(take held)
     }
+    let path = paged_pack_path(at.pack)?
     let width = index_width(at)?
-    let raw = reader_extent(d, mut indexed, at.pack, at.node.offset, width, at.node.digest, true)?
+    let raw = reader_extent(
+        d,
+        mut indexed,
+        path,
+        at.pack,
+        at.node.offset,
+        width,
+        at.node.digest,
+        true,
+    )?
     let node = arc.new(parse_index_node(shape, take raw, path, at.node, lower, expected)?)
     if let Ok(()) = map.try_reserve(mut indexed.nodes, 1) {
         if let Ok(()) = list.try_reserve(mut indexed.dirty_nodes, 1) {
@@ -527,11 +544,38 @@ fn reader_index_row(
     )
 }
 
+// A promotion visits neighboring frames. A table leaf reached through this
+// reader's immutable root has already had its key range and digest verified.
+// Reuse only an exact row, then check stamp, place, class and bytes as usual.
+fn promotion_table_frame(
+    indexed: IndexedCheckpointReader,
+    place: page_layout.LocatedFrame,
+) -> Option[CheckpointFrame] noalloc {
+    let Some((pack, class, leaf)) = view indexed.promotion_leaf else {
+        return None
+    }
+    if pack != place.pack {
+        return None
+    }
+    let mut lower = 0u64
+    let row = index_row_at(leaf, place.offset, mut lower)?
+    let offset: u64 = list.word_le(leaf.raw, row)
+    if offset != place.offset {
+        return None
+    }
+    Some(table_frame(leaf.raw, row, pack, class))
+}
+
 fn indexed_frame_row(
     d: Dir,
     mut indexed: IndexedCheckpointReader,
     place: page_layout.LocatedFrame,
 ) -> Result[CheckpointFrame, store.Error] waits {
+    if let Some(frame) = promotion_table_frame(indexed, place) {
+        if frame.place.stamp == place.stamp {
+            return Ok(frame)
+        }
+    }
     let packs = indexed.head.packs
     let Some(
         (listed, at),
@@ -560,6 +604,9 @@ fn indexed_frame_row(
             place.offset,
             Dangling(place.stamp),
         ))
+    }
+    if indexed.promoting {
+        indexed.promotion_leaf = Some((place.pack, class, take leaf))
     }
     Ok(frame)
 }
@@ -768,13 +815,13 @@ fn buffered_extent(
 fn reader_extent(
     d: Dir,
     mut indexed: IndexedCheckpointReader,
+    name: String,
     seq: u64,
     offset: u64,
     width: u64,
     digest: Inline[u8, 32],
     index: bool,
 ) -> Result[Bytes, store.Error] waits {
-    let name = paged_pack_path(seq)?
     if offset < 72 || width == 0 {
         return Error(format.disk_fault(name, offset, Malformed))
     }
@@ -864,17 +911,17 @@ fn reader_extent(
     }
 }
 
-fn reader_read_frame(
+fn reader_frame_bytes(
     d: Dir,
     mut indexed: IndexedCheckpointReader,
+    path: String,
     frame: CheckpointFrame,
-    expected: page_layout.LocatedFrame,
-    class: u8,
 ) -> Result[Bytes, store.Error] waits {
-    check_frame_row(paged_pack_path(expected.pack)?, frame, expected, class)?
+    let expected = frame.place
     reader_extent(
         d,
         mut indexed,
+        path,
         expected.pack,
         expected.offset,
         16 + int.widen(expected.wire),
@@ -923,10 +970,10 @@ fn read_unindexed_frame(
 
 fn recovery_frame(
     mut source: CheckpointReader,
+    path: String,
     place: page_layout.LocatedFrame,
     class: u8,
 ) -> Result[Bytes, store.Error] waits {
-    let path = paged_pack_path(place.pack)?
     if place.stamp == 0 || place.stamp >= source.next_stamp {
         return Error(format.disk_fault(path, place.offset, Malformed))
     }
@@ -936,7 +983,8 @@ fn recovery_frame(
         UnindexedCheckpoint => read_unindexed_frame(d, id, path, place, class),
         IndexedCheckpoint(mut indexed) => {
             let frame = indexed_frame_row(d, mut indexed, place)?
-            reader_read_frame(d, mut indexed, frame, place, class)
+            check_frame_row(path, frame, place, class)?
+            reader_frame_bytes(d, mut indexed, path, frame)
         },
     }
 }
@@ -978,7 +1026,7 @@ fn recovery_page_image_named(
                 }
                 return decode_memory_page_from_frame(path, id, ptr, slice, domain)
             }
-            let raw = reader_read_frame(d, mut indexed, frame, place, 0u8)?
+            let raw = reader_frame_bytes(d, mut indexed, path, frame)?
             decode_memory_page(path, id, ptr, take raw, domain)
         },
     }
@@ -997,8 +1045,8 @@ pkg fn reader_list_page(
     mut source: CheckpointReader,
     ptr: page_layout.PagePtr,
 ) -> Result[(String, page_layout.Image), store.Error] waits {
-    let raw = recovery_frame(mut source, page_layout.page_frame(ptr), 2)?
     let name = paged_pack_path(ptr.pack)?
+    let raw = recovery_frame(mut source, name, page_layout.page_frame(ptr), 2)?
     let image = decode_list_page(name, source.id, ptr, take raw)?
     Ok((take name, take image))
 }
@@ -1069,7 +1117,7 @@ fn recovery_page(
             return Error(format.disk_fault(path, ptr.offset, Malformed))
         }
     }
-    let raw = recovery_frame(mut source, page_layout.page_frame(ptr), 0)?
+    let raw = recovery_frame(mut source, path, page_layout.page_frame(ptr), 0)?
     let image = decode_memory_page(path, source.id, ptr, take raw, domain)?
     let height = page_layout.level(image)
     if height >= 65 || (expected != None && expected != Some(height)) {
@@ -1137,7 +1185,12 @@ fn recovery_page(
                         },
                         None => 1u8,
                     }
-                    let wire = recovery_frame(mut source, page_layout.blob_frame(body), class)?
+                    let wire = recovery_frame(
+                        mut source,
+                        name,
+                        page_layout.blob_frame(body),
+                        class,
+                    )?
                     let mut zstd = zstd_slot()
                     let frame = read_tiered_frame(
                         name,
@@ -1483,6 +1536,10 @@ fn check_collection_edges(
     if page_layout.level(image) >= 65 {
         return Error(format.disk_fault(name, ptr.offset, Malformed))
     }
+    // A data leaf can own blobs, but never a child page.
+    if page_layout.level(image) == 0 && page_layout.key_domain(image) != CollectionMap {
+        return Ok(())
+    }
     for i in 0 .. page_layout.count(image) {
         if let Some(PageEdge(child)) = page_layout.owning_edge(image, i) {
             if child.stamp != 0 {
@@ -1507,7 +1564,7 @@ pkg fn reader_load_collection_page(
             return Ok(arc.share(page))
         }
     }
-    let raw = recovery_frame(mut source, page_layout.page_frame(ptr), 0)?
+    let raw = recovery_frame(mut source, name, page_layout.page_frame(ptr), 0)?
     let image = decode_memory_page(name, source.id, ptr, take raw, Collection)?
     check_collection_edges(name, ptr, image)?
     match page_layout.attach_checkpoint_page(take image) {
@@ -1529,7 +1586,7 @@ pkg fn reader_load_blob(
             return Ok(arc.share(raw))
         }
     }
-    let wire = recovery_frame(mut source, page_layout.blob_frame(body), 1)?
+    let wire = recovery_frame(mut source, name, page_layout.blob_frame(body), 1)?
     let mut zstd = zstd_slot()
     let frame = read_tiered_frame(
         name,

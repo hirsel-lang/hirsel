@@ -392,18 +392,38 @@ fn checkpoint_cached_blob(
     }
 }
 
-type CheckpointLookup {
-    reader: Option[CheckpointReader],
-    shared: Option[Arc[pages.CheckpointReadCache]],
-    local: Map[(u64, u64), Arc[format.TieredFrame]],
+type CheckpointReads: send {
+    reader: CheckpointReader,
+    local: Map[(u64, u64), Arc[format.TieredFrame]]
 }
 
-fn checkpoint_lookup(slot: Option[Latest[pages.CheckpointReadCache]]) -> CheckpointLookup {
-    let shared = match view slot {
+type CheckpointLookup {
+    reads: Option[CheckpointReads],
+    shared: Option[Arc[pages.CheckpointReadCache]]
+}
+
+fn checkpoint_shared(
+    slot: Option[Latest[pages.CheckpointReadCache]],
+) -> Option[Arc[pages.CheckpointReadCache]] {
+    match view slot {
         Some(cache) => Some(latest.read(cache)),
         None => None,
     }
-    CheckpointLookup(reader: None, shared: take shared, local: map.new())
+}
+
+fn checkpoint_lookup(slot: Option[Latest[pages.CheckpointReadCache]]) -> CheckpointLookup {
+    CheckpointLookup(reads: None, shared: checkpoint_shared(slot))
+}
+
+fn close_checkpoint_reads(
+    take reads: CheckpointReads,
+    slot: Option[Latest[pages.CheckpointReadCache]],
+) -> Result[(), store.Error] waits {
+    let CheckpointReads(reader: mut reader, local: take frames) = take reads
+    if let Some(cache) = view slot {
+        reader_publish_cache(mut reader, cache, false, take frames)
+    }
+    close_checkpoint_reader(take reader)
 }
 
 fn ensure_lookup_reader(
@@ -411,12 +431,9 @@ fn ensure_lookup_reader(
     mut lookup: CheckpointLookup,
     tree: pages.DirectoryTree,
 ) -> Result[(), store.Error] waits {
-    if option.is_none(lookup.reader) {
-        let shared = match view lookup.shared {
-            Some(held) => Some(arc.share(held)),
-            None => None,
-        }
-        lookup.reader = Some(open_checkpoint_reader_with_cache(d, tree, take shared, false)?)
+    if option.is_none(lookup.reads) {
+        let reader = open_checkpoint_reader_with_cache(d, tree, clone(lookup.shared), false)?
+        lookup.reads = Some(CheckpointReads(reader: take reader, local: map.new()))
     }
     Ok(())
 }
@@ -426,15 +443,15 @@ fn finish_lookup[T](
     slot: Option[Latest[pages.CheckpointReadCache]],
     take found: Result[T, store.Error],
 ) -> Result[T, store.Error] waits {
-    let CheckpointLookup(reader: take opened, local: take frames, ..) = take lookup
-    let Some(take source) = take opened else {
+    let CheckpointLookup(reads: take opened, ..) = take lookup
+    let Some(take reads) = take opened else {
         return take found
     }
-    let mut reader = take source
-    if let (Ok(_), Some(cache)) = (view found, view slot) {
-        reader_publish_cache(mut reader, cache, false, take frames)
+    let closed = if result.is_ok(found) {
+        close_checkpoint_reads(take reads, slot)
+    } else {
+        close_checkpoint_reads(take reads, None)
     }
-    let closed = close_checkpoint_reader(take reader)
     let row = found?
     closed?
     Ok(take row)
@@ -451,25 +468,26 @@ fn lookup_collection_page(
     }
     ensure_lookup_reader(d, mut lookup, tree)?
     let name = paged_pack_path(ptr.pack)?
-    let image = match lookup.reader {
-        Some(mut reader) => recovery_page_image_named(mut reader, ptr, Collection, name)?,
-        None => return Error(format.disk_fault(name, ptr.offset, Absent)),
+    if let Some(mut reads) = lookup.reads {
+        let image = recovery_page_image_named(mut reads.reader, ptr, Collection, name)?
+        let page = match page_layout.attach_checkpoint_page(take image) {
+            Ok(take ready) => take ready,
+            Error(_) => return Error(format.disk_fault(name, ptr.offset, Malformed)),
+        }
+        if option.is_some(lookup.shared) {
+            let _ = pages.record_decoded(
+                mut reads.local,
+                arc
+                    .new(format.TieredFrame(
+                    identity: format.tiered_frame_id(TieredPage(ptr)),
+                    payload: TieredImage(arc.share(page)),
+                )),
+            )
+        }
+        Ok(AttachedCheckpoint(take page))
+    } else {
+        Error(format.disk_fault(name, ptr.offset, Absent))
     }
-    let page = match page_layout.attach_checkpoint_page(take image) {
-        Ok(take ready) => take ready,
-        Error(_) => return Error(format.disk_fault(name, ptr.offset, Malformed)),
-    }
-    if option.is_some(lookup.shared) {
-        let _ = pages.record_decoded(
-            mut lookup.local,
-            arc
-                .new(format.TieredFrame(
-                identity: format.tiered_frame_id(TieredPage(ptr)),
-                payload: TieredImage(arc.share(page)),
-            )),
-        )
-    }
-    Ok(AttachedCheckpoint(take page))
 }
 
 fn lookup_blob(
@@ -482,21 +500,22 @@ fn lookup_blob(
         return Ok(clone(hit))
     }
     ensure_lookup_reader(d, mut lookup, tree)?
-    let blob = match lookup.reader {
-        Some(mut reader) => reader_load_blob(mut reader, body)?,
-        None => return Error(format.disk_fault(paged_pack_path(body.pack)?, body.offset, Absent)),
+    if let Some(mut reads) = lookup.reads {
+        let blob = reader_load_blob(mut reads.reader, body)?
+        if option.is_some(lookup.shared) {
+            let _ = pages.record_decoded(
+                mut reads.local,
+                arc
+                    .new(format.TieredFrame(
+                    identity: format.tiered_frame_id(TieredBlob(body)),
+                    payload: TieredValue(arc.share(blob)),
+                )),
+            )
+        }
+        Ok(clone(blob))
+    } else {
+        Error(format.disk_fault(paged_pack_path(body.pack)?, body.offset, Absent))
     }
-    if option.is_some(lookup.shared) {
-        let _ = pages.record_decoded(
-            mut lookup.local,
-            arc
-                .new(format.TieredFrame(
-                identity: format.tiered_frame_id(TieredBlob(body)),
-                payload: TieredValue(arc.share(blob)),
-            )),
-        )
-    }
-    Ok(clone(blob))
 }
 
 fn lookup_leaf_row(
@@ -522,8 +541,8 @@ fn lookup_leaf_row(
         )?
     } else {
         ensure_lookup_reader(d, mut lookup, tree)?
-        match lookup.reader {
-            Some(mut reader) => checkpoint_leaf(mut reader, tree, root, domain, key)?,
+        match lookup.reads {
+            Some(mut reads) => checkpoint_leaf(mut reads.reader, tree, root, domain, key)?,
             None => return Error(format.disk_fault(
                 paged_pack_path(root.pack)?,
                 root.offset,
@@ -624,10 +643,10 @@ pkg fn checkpoint_collection_row_cached(
     }
     let mut lookup = checkpoint_lookup(cache_slot)
     ensure_lookup_reader(d, mut lookup, tree)?
-    let child = match lookup.reader {
+    let child = match lookup.reads {
         Some(
-            mut source,
-        ) => checkpoint_collection_reader(mut source, tree, list.slice(logical, 0, 4)),
+            mut reads,
+        ) => checkpoint_collection_reader(mut reads.reader, tree, list.slice(logical, 0, 4)),
         None => fail("store: checkpoint collection reader missing"),
     }
     let found = match take child {
@@ -696,8 +715,8 @@ fn checkpoint_rank(
                 Dangling(ptr.stamp),
             ))
         }
-        let wire = recovery_frame(mut source, page_layout.page_frame(ptr), 0)?
         let name = paged_pack_path(ptr.pack)?
+        let wire = recovery_frame(mut source, name, page_layout.page_frame(ptr), 0)?
         let image = decode_memory_page(name, tree.store, ptr, take wire, Collection)?
         let level = page_layout.level(image)
         if level >= 65 || (option.is_some(expected) && expected != Some(level)) {
@@ -876,75 +895,33 @@ pkg fn checkpoint_mixed_count_cached(
 }
 
 pkg opaque type CheckpointPinSession: send {
-    reader: Option[CheckpointReader],
     cache_slot: Option[Latest[pages.CheckpointReadCache]],
-    shared: Option[Arc[pages.CheckpointReadCache]],
-    local: Map[(u64, u64), Arc[format.TieredFrame]]
+    reads: Option[CheckpointReads]
 }
 
 pkg fn new_checkpoint_pin_session(
     take cache_slot: Option[Latest[pages.CheckpointReadCache]],
 ) -> CheckpointPinSession {
-    let shared: Option[Arc[pages.CheckpointReadCache]] = match view cache_slot {
-        Some(slot) => Some(latest.read(slot)),
-        None => None,
-    }
-    CheckpointPinSession(
-        reader: None,
-        cache_slot: take cache_slot,
-        shared: take shared,
-        local: map.new(),
-    )
+    CheckpointPinSession(cache_slot: take cache_slot, reads: None)
 }
 
 pkg fn flush_checkpoint_pin_session(
     mut session: CheckpointPinSession,
 ) -> Result[(), store.Error] waits {
-    let new_frames = replace(mut session.local, map.new())
-    if let Some(take opened) = replace(mut session.reader, None) {
-        let mut r = take opened
-        if let Some(slot) = view session.cache_slot {
-            reader_publish_cache(mut r, slot, false, take new_frames)
-            let current = latest.read(slot)
-            session.shared = if !current.retired && current.index.pack != 0 {
-                Some(take current)
-            } else {
-                None
-            }
-        }
-        return close_checkpoint_reader(take r)
+    let Some(take reads) = replace(mut session.reads, None) else {
+        return Ok(())
     }
-    if let Some(slot) = view session.cache_slot {
-        if map.len(new_frames) != 0 {
-            let held = latest.read(slot)
-            if !held.retired && held.index.pack != 0 {
-                pages.publish_checkpoint_read_cache(
-                    slot,
-                    false,
-                    held.store,
-                    held.index,
-                    held.meta.head,
-                    map.new(),
-                    map.new(),
-                    take new_frames,
-                )
-            }
-            let current = latest.read(slot)
-            session.shared = if !current.retired && current.index.pack != 0 {
-                Some(take current)
-            } else {
-                None
-            }
-        }
-    }
-    Ok(())
+    close_checkpoint_reads(take reads, session.cache_slot)
 }
 
 pkg fn finish_checkpoint_pin_session(
     take session: CheckpointPinSession,
 ) -> Result[(), store.Error] waits {
-    let mut owned = take session
-    flush_checkpoint_pin_session(mut owned)
+    let CheckpointPinSession(cache_slot: take slot, reads: take opened) = take session
+    let Some(take reads) = take opened else {
+        return Ok(())
+    }
+    close_checkpoint_reads(take reads, slot)
 }
 
 fn checkpoint_pin_from_reader(
@@ -958,13 +935,7 @@ fn checkpoint_pin_from_reader(
     match target {
         TieredPage(ptr) => {
             let decoded = recovery_page_image_named(mut source, ptr, domain, name)?
-            for i in 0 .. page_layout.count(decoded) {
-                if let Some(PageEdge(child)) = page_layout.owning_edge(decoded, i) {
-                    if child.stamp != 0 {
-                        format.page_edge_order(name, ptr, child)?
-                    }
-                }
-            }
+            check_collection_edges(name, ptr, decoded)?
             match page_layout.attach_checkpoint_page(take decoded) {
                 Ok(
                     take page,
@@ -976,7 +947,7 @@ fn checkpoint_pin_from_reader(
             if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
                 return Error(format.disk_fault(name, identity.offset, Malformed))
             }
-            let raw = recovery_frame(mut source, page_layout.blob_frame(body), 1)?
+            let raw = recovery_frame(mut source, name, page_layout.blob_frame(body), 1)?
             let mut zstd = zstd_slot()
             read_tiered_frame(
                 name,
@@ -1011,52 +982,59 @@ pkg fn checkpoint_pin_in_session(
             ))
         }
     }
-    let need_reopen = match view session.reader {
-        Some(r) => !reader_matches_tree(r, tree),
-        None => true,
-    }
     let cacheable = match target {
         TieredPage(_) => domain == Collection,
         TieredBlob(_) => true,
     }
-    if cacheable {
-        if !need_reopen {
-            if let Some(hit) = map.get(session.local, (identity.pack, identity.offset)) {
+    if let Some(reads) = view session.reads {
+        if !reader_matches_tree(reads.reader, tree) {
+            flush_checkpoint_pin_session(mut session)?
+        } else if cacheable {
+            if let Some(hit) = map.get(reads.local, (identity.pack, identity.offset)) {
                 if hit.identity == identity {
                     return Ok(arc.share(hit))
                 }
             }
-        }
-        if let Some(hit) = checkpoint_cached_frame(session.shared, tree, identity) {
-            return Ok(arc.share(hit))
+            if let IndexedCheckpoint(indexed) = view reads.reader.mode {
+                if let Some(hit) = checkpoint_cached_frame(indexed.shared, tree, identity) {
+                    return Ok(arc.share(hit))
+                }
+            }
         }
     }
-    let name = paged_pack_path(identity.pack)?
-    if need_reopen {
-        flush_checkpoint_pin_session(mut session)?
-        let shared_for_reader: Option[Arc[pages.CheckpointReadCache]] = match view session.shared {
-            Some(held) => Some(arc.share(held)),
-            None => None,
+    if option.is_none(session.reads) {
+        let shared = checkpoint_shared(session.cache_slot)
+        if cacheable {
+            if let Some(hit) = checkpoint_cached_frame(shared, tree, identity) {
+                return Ok(arc.share(hit))
+            }
         }
-        let opened = open_checkpoint_reader_with_cache_mode(
+        let reader = open_checkpoint_reader_with_cache_mode(
             d,
             tree,
-            take shared_for_reader,
+            take shared,
             false,
             CHECKPOINT_PIN_PACK_BULK_AFTER,
         )?
-        session.reader = Some(take opened)
+        session.reads = Some(CheckpointReads(reader: take reader, local: map.new()))
     }
-    let frame = match session.reader {
-        Some(
-            mut source,
-        ) => checkpoint_pin_from_reader(mut source, tree, domain, target, identity, name)?,
-        None => return Error(format.disk_fault(name, identity.offset, Absent)),
+    let name = paged_pack_path(identity.pack)?
+    if let Some(mut reads) = session.reads {
+        let frame = checkpoint_pin_from_reader(
+            mut reads.reader,
+            tree,
+            domain,
+            target,
+            identity,
+            name,
+        )?
+        if cacheable && option.is_some(session.cache_slot) {
+            let _ = pages.record_decoded(mut reads.local, frame)
+        }
+        Ok(take frame)
+    } else {
+        Error(format.disk_fault(name, identity.offset, Absent))
     }
-    if cacheable && option.is_some(session.cache_slot) {
-        let _ = pages.record_decoded(mut session.local, frame)
-    }
-    Ok(take frame)
 }
 
 fn open_unindexed_pack(

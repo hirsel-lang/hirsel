@@ -46,7 +46,7 @@ const CHECKPOINT_SEGMENTS: u64 = 48
 const CHECKPOINT_BATCH: u64 = 512
 
 type MetadataSegments: shareable + send {
-    segments: List[Arc[CheckpointCache]]
+    segments: List[SealedSegment[CheckpointCache]]
 }
 
 type DecodedFrames = Map[(u64, u64), Arc[format.TieredFrame]]
@@ -57,8 +57,13 @@ type CheckpointSegment: shareable + send {
     scan: bool
 }
 
+type SealedSegment[T: shareable + send]: shareable + send {
+    filter: Inline[u64, 4],
+    segment: Arc[T]
+}
+
 type CheckpointHistory: shareable + send {
-    segments: List[Arc[CheckpointSegment]],
+    segments: List[SealedSegment[CheckpointSegment]],
     bytes: u64,
     scanned: u64
 }
@@ -249,8 +254,12 @@ pkg fn checkpoint_node(
     if let Some(node) = map.get(held.meta.nodes, key) {
         return Some(node)
     }
-    for segment in held.sealed_meta.segments {
-        if let Some(node) = map.get(segment.nodes, key) {
+    let (word, bits) = segment_bits(key)
+    for sealed in held.sealed_meta.segments {
+        if (sealed.filter[word] & bits) != bits {
+            continue
+        }
+        if let Some(node) = map.get(sealed.segment.nodes, key) {
             return Some(node)
         }
     }
@@ -264,12 +273,40 @@ pkg fn checkpoint_pack(
     if let Some(raw) = map.get(held.meta.packs_raw, seq) {
         return Some(raw)
     }
-    for segment in held.sealed_meta.segments {
-        if let Some(raw) = map.get(segment.packs_raw, seq) {
+    let (word, bits) = segment_bits((seq, 0))
+    for sealed in held.sealed_meta.segments {
+        if (sealed.filter[word] & bits) != bits {
+            continue
+        }
+        if let Some(raw) = map.get(sealed.segment.packs_raw, seq) {
             return Some(raw)
         }
     }
     None
+}
+
+// A blocked Bloom filter per sealed segment, with two bits in one of four
+// words. Keep the filters together so misses can skip maps without touching
+// them. The exact map key always decides a hit, even on a collision.
+fn segment_bits(key: (u64, u64)) -> (u64, u64) noalloc {
+    let h = int.wrapping_mul(key.0 ^ key.1, 0x9E3779B97F4A7C15u64)
+    (h >> 62, (1u64 << ((h >> 56) & 63)) | (1u64 << ((h >> 50) & 63)))
+}
+
+fn add_segment_key(mut filter: Inline[u64, 4], key: (u64, u64)) noalloc {
+    let (word, bits) = segment_bits(key)
+    filter[word] = filter[word] | bits
+}
+
+fn seal_metadata(take segment: Arc[CheckpointCache]) -> SealedSegment[CheckpointCache] {
+    let mut filter: Inline[u64, 4] = [0; 4]
+    for (key, _) in segment.nodes {
+        add_segment_key(mut filter, key)
+    }
+    for (seq, _) in segment.packs_raw {
+        add_segment_key(mut filter, (seq, 0))
+    }
+    SealedSegment(filter, segment: take segment)
 }
 
 pkg fn checkpoint_frame(
@@ -279,8 +316,12 @@ pkg fn checkpoint_frame(
     if let Some(frame) = map.get(held.decoded, key) {
         return Some(frame)
     }
-    for segment in held.history.segments {
-        if let Some(frame) = map.get(segment.frames, key) {
+    let (word, bits) = segment_bits(key)
+    for sealed in held.history.segments {
+        if (sealed.filter[word] & bits) != bits {
+            continue
+        }
+        if let Some(frame) = map.get(sealed.segment.frames, key) {
             return Some(frame)
         }
     }
@@ -377,9 +418,9 @@ pkg fn seed_checkpoint_read_cache(
     }
     let meta = arc
         .new(CheckpointCache(head: initial.head, packs_raw: take packs_raw, nodes: take nodes))
-    let mut sealed_meta: List[Arc[CheckpointCache]] = list.new()
+    let mut sealed_meta: List[SealedSegment[CheckpointCache]] = list.new()
     let active = if map.len(meta.nodes) + map.len(meta.packs_raw) >= CHECKPOINT_FRONT {
-        list.push(mut sealed_meta, take meta)
+        list.push(mut sealed_meta, seal_metadata(take meta))
         arc.new(CheckpointCache(head: initial.head, packs_raw: map.new(), nodes: map.new()))
     } else {
         take meta
@@ -538,11 +579,12 @@ fn checkpoint_rotate(
     if let Error(_) = map.try_reserve(mut frames, map.len(held.decoded)) {
         return None
     }
-    let mut segments: List[Arc[CheckpointSegment]] = list.new()
+    let mut segments: List[SealedSegment[CheckpointSegment]] = list.new()
     if let Error(_) = list.try_reserve(mut segments, list.len(history.segments) + 1) {
         return None
     }
     let mut sealed_bytes = held.front_bytes
+    let mut filter: Inline[u64, 4] = [0; 4]
     // Carry the branch path across point batches so pinning a new leaf
     // does not turn the next look into a fresh descent from the root.
     for (key, frame) in held.decoded {
@@ -561,21 +603,16 @@ fn checkpoint_rotate(
                 }
             }
         }
+        add_segment_key(mut filter, key)
         map.insert(mut frames, key, arc.share(frame))
     }
     if map.len(frames) != 0 {
-        list.push(
-            mut segments,
-            arc
-                .new(CheckpointSegment(
-                frames: take frames,
-                bytes: sealed_bytes,
-                scan: held.front_scan,
-            )),
-        )
+        let segment = arc
+            .new(CheckpointSegment(frames: take frames, bytes: sealed_bytes, scan: held.front_scan))
+        list.push(mut segments, SealedSegment(filter, segment: take segment))
     }
     for previous in history.segments {
-        list.push(mut segments, arc.share(previous))
+        list.push(mut segments, clone(previous))
     }
     let mut retained = history.bytes + sealed_bytes
     let mut from_scans = history.scanned
@@ -590,15 +627,15 @@ fn checkpoint_rotate(
                 || list.len(segments) > CHECKPOINT_SEGMENTS
         ) limit list.len(segments) {
         i -= 1
-        if scan && !segments[i].scan {
+        if scan && !segments[i].segment.scan {
             continue
         }
         let old = list.remove(mut segments, i)
-        cached -= old.bytes
-        retained -= old.bytes
-        if old.scan {
-            scan_bytes -= old.bytes
-            from_scans -= old.bytes
+        cached -= old.segment.bytes
+        retained -= old.segment.bytes
+        if old.segment.scan {
+            scan_bytes -= old.segment.bytes
+            from_scans -= old.segment.bytes
         }
     }
     if list.len(segments) > CHECKPOINT_SEGMENTS
@@ -768,16 +805,16 @@ fn checkpoint_read_cache_merge(
             (take next, arc.share(held.sealed_meta))
         } else {
             // Seal the whole incoming batch. No later miss copies its entries.
-            let mut segments: List[Arc[CheckpointCache]] = list.new()
+            let mut segments: List[SealedSegment[CheckpointCache]] = list.new()
             if let Error(
                 _,
             ) = list.try_reserve(mut segments, list.len(held.sealed_meta.segments) + 1) {
                 return None
             }
             for previous in held.sealed_meta.segments {
-                list.push(mut segments, arc.share(previous))
+                list.push(mut segments, clone(previous))
             }
-            list.push(mut segments, take next)
+            list.push(mut segments, seal_metadata(take next))
             (
                 arc.new(CheckpointCache(head: meta_head, packs_raw: map.new(), nodes: map.new())),
                 arc.new(MetadataSegments(segments: take segments)),
