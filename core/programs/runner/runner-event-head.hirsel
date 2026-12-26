@@ -405,20 +405,46 @@ fn ticket_frame(t: store.Ticket) -> u64 noalloc {
     }
 }
 
+fn ticket_in_prefix(ticket: store.Ticket, covered: Option[store.Ticket]) -> bool noalloc {
+    let Some(last) = covered else {
+        return false
+    }
+    if ticket.open != last.open || ticket.store != last.store {
+        return false
+    }
+    match (ticket.mark, last.mark) {
+        (Journal(n, _, _), Journal(high, _, _)) => n <= high,
+        (Cut(n), Cut(high)) => n <= high,
+        (Journal(..), Cut(_)) | (Cut(_), Journal(..)) => false,
+    }
+}
+
 fn handoff_confirmed[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
 ) -> Result[bool, store.Error] waits {
     let mut advanced = false
+    let covered = if deque.len(hd.held) > 1u64 {
+        match newest_held_ticket(hd.held) {
+            Some(ticket) => match store.ticket_acknowledged(hd.db, ticket) {
+                Ok(true) => Some(ticket),
+                Ok(false) | Error(_) => None,
+            },
+            None => None,
+        }
+    } else {
+        None
+    }
     while !hd.cut {
         if let Some(EventSealed(pending)) = deque.front(hd.held) {
-            if !store.ticket_acknowledged(hd.db, pending.ticket)? {
+            if !ticket_in_prefix(pending.ticket, covered)
+                && !store.ticket_acknowledged(hd.db, pending.ticket)? {
                 break
             }
             advanced = true
             handoff_event(mut hd)
             continue
         }
-        let run = covered_run(hd)?
+        let run = covered_run(hd, covered)?
         if run.count == 0u64 {
             break
         }
@@ -438,26 +464,29 @@ type HeldRun: plain {
 // may bring an image, so each staged round still meets its own snapshot.
 fn covered_run[G: send, H: shareable + inert + send](
     hd: Head[G, H],
+    covered: Option[store.Ticket],
 ) -> Result[HeldRun, store.Error] {
     let mut run = HeldRun(count: 0u64, version: None, sealed: false)
     while let Some(item) = deque.get(hd.held, run.count) {
         let (version, image) = match item {
             Sealed(ticket, at, _) => {
-                match store.ticket_acknowledged(hd.db, ticket) {
-                    Ok(true) => (),
-                    Ok(false) => break,
-                    Error(take problem) => {
-                        if run.count == 0u64 {
-                            return Error(take problem)
-                        }
-                        break
-                    },
+                if !ticket_in_prefix(ticket, covered) {
+                    match store.ticket_acknowledged(hd.db, ticket) {
+                        Ok(true) => (),
+                        Ok(false) => break,
+                        Error(take problem) => {
+                            if run.count == 0u64 {
+                                return Error(take problem)
+                            }
+                            break
+                        },
+                    }
                 }
                 (
                     Some(published_version(at)),
                     match at {
                         VersionAt(_) => false,
-                        _ => true,
+                        RowsAt(_) | FollowerAt(..) => true,
                     },
                 )
             },
@@ -498,6 +527,16 @@ fn mark_handoff(edge: u64, prefix: prof.Word, width: prof.Word, reason: u64) {
     )
 }
 
+fn only_staged(group: List[GroupReply]) -> bool noalloc {
+    for reply in group {
+        if let StagedReplies(_) = reply {
+            continue
+        }
+        return false
+    }
+    true
+}
+
 fn handoff_run[G: send, H: shareable + inert + send](mut hd: Head[G, H], run: HeldRun) waits {
     if let Some(at) = run.version {
         watermark_released(mut hd, at)
@@ -511,6 +550,32 @@ fn handoff_run[G: send, H: shareable + inert + send](mut hd: Head[G, H], run: He
         let mut group_calls: List[TriggerAnswer] = list.new()
         let mut next = match pop_held(mut hd) {
             Loose(take release) => take release,
+            Sealed(_, VersionAt(version), take group) if !prof.enabled() && only_staged(group) => {
+                let prior = list.len(ready.owed.progress)
+                for take reply in group {
+                    let StagedReplies(take plan) = take reply else {
+                        fail("runner: expected a prepared route")
+                    }
+                    if let Error(
+                        _,
+                    ) = confirm_route(
+                        mut hd.db,
+                        mut hd.ports,
+                        box.unbox(take plan),
+                        mut ready.owed.progress,
+                    ) {
+                        list.truncate(mut ready.owed.progress, prior)
+                        refused = true
+                        break
+                    }
+                }
+                if refused {
+                    break
+                }
+                ready.version = Some(version)
+                joined += 1u64
+                continue
+            },
             Sealed(ticket, take at, take group) => {
                 let mut prefix = prof.word(0u64)
                 if prof.enabled() {

@@ -4,6 +4,7 @@ type RootRowLease: send {
     live: Latest[HeadLife],
     identity: Latest[OwnerNumber],
     identified: bool,
+    bound: Option[Arc[Caller]],
     seed: Option[Arc[OwnerNumber]],
     session_work: Option[(Option[Sender[()]], Receiver[()])],
 }
@@ -80,11 +81,72 @@ fn root_row_lease(
             live: take live,
             identity: take identity,
             identified: false,
+            bound: None,
             seed: None,
             session_work: None,
         ),
     )
     (take live_h, take id_h, Some(arc.new(OwnerNumber(number: 0u64))))
+}
+
+fn withdraw_row_queues(
+    rows: Map[u64, RootRowLease],
+    row_id: u64,
+    head_to: Sender[HeadInput],
+) -> bool waits {
+    let Some(row) = map.get(rows, row_id) else {
+        return true
+    }
+    if !latest.read(row.live).active {
+        return true
+    }
+    latest.publish(row.live, arc.new(HeadLife(active: false)))
+    let owner = latest.read(row.identity).number
+    if owner != 0u64 {
+        if let Error(_) = channel.send(head_to, OwnerLeft(owner)) {
+            return false
+        }
+    }
+    result.is_ok(channel.send(head_to, CrossHeadOwnerLeft(row_id)))
+}
+
+fn bind_row_caller(
+    mut rows: Map[u64, RootRowLease],
+    row_id: u64,
+    caller: Caller,
+    opening: bool,
+    head_to: Sender[HeadInput],
+) -> bool waits {
+    if !map.contains(rows, row_id) {
+        let _ = root_row_cursor_lease(mut rows, row_id)
+    }
+    if let Some(row) = map.get(rows, row_id) {
+        if let Some(bound) = view row.bound {
+            if !opening
+                && latest.read(row.live).active
+                && bound.issuer == caller.issuer
+                && bound.subject == caller.subject {
+                return true
+            }
+            if !withdraw_row_queues(rows, row_id, head_to) {
+                return false
+            }
+        }
+        let _ = map.update(
+            mut rows,
+            row_id,
+            scoped fn(mut entry: RootRowLease) {
+                if !latest.read(entry.live).active {
+                    entry.live = latest.new(arc.new(HeadLife(active: true)))
+                    entry.identity = latest.new(arc.new(OwnerNumber(number: 0u64)))
+                    entry.identified = false
+                    entry.seed = Some(arc.new(OwnerNumber(number: 0u64)))
+                }
+                entry.bound = Some(arc.new(clone(caller)))
+            },
+        )
+    }
+    true
 }
 
 fn root_row_cursor_lease(
@@ -115,6 +177,7 @@ fn root_row_cursor_lease(
             live: take live,
             identity: take identity,
             identified: false,
+            bound: None,
             seed: Some(arc.new(OwnerNumber(number: 0u64))),
             session_work: None,
         ),
@@ -201,6 +264,7 @@ fn root_row_turn_destination(
             live: take live,
             identity: take identity,
             identified: false,
+            bound: None,
             seed: None,
             session_work: take session_work,
         ),
@@ -288,6 +352,7 @@ fn register_session_row(
                 live: latest.new(arc.new(HeadLife(active: true))),
                 identity: latest.new(arc.new(OwnerNumber(number: 0u64))),
                 identified: false,
+                bound: None,
                 seed: Some(arc.new(OwnerNumber(number: 0u64))),
                 session_work: None,
             ),
@@ -458,6 +523,8 @@ fn valid_cross_turn(payload: CrossTurn) -> bool noalloc {
 
 type TurnDestination: send {
     worker: u64,
+    caller: Arc[Caller],
+    authority: QueueAuthority,
     live: Latest[HeadLife],
     identity: Latest[OwnerNumber],
     seed: Option[Arc[OwnerNumber]],
@@ -572,6 +639,9 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
             let Ok(take claim) = std.codec.decode(codec, payload) else {
                 return true
             }
+            if !bind_row_caller(mut rows, row_id, claim.caller, false, head_to) {
+                return false
+            }
             let (take live, take identity, take seed) = root_row_lease(mut rows, row_id)
             if let Error(
                 _,
@@ -592,6 +662,9 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
             }
         },
         CrossOwnerLeft(row_id) => {
+            if !withdraw_row_queues(rows, row_id, head_to) {
+                return false
+            }
             if let Some(take entry) = map.remove(mut rows, row_id) {
                 let RootRowLease(
                     worker,
@@ -599,18 +672,10 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                     live: take live,
                     identity: take identity,
                     identified,
+                    bound: _,
                     seed: _,
                     session_work: take work_slot,
                 ) = take entry
-                if latest.read(live).active {
-                    latest.publish(live, arc.new(HeadLife(active: false)))
-                    let owner = latest.read(identity).number
-                    if owner != 0u64 {
-                        if let Error(_) = channel.send(head_to, OwnerLeft(owner)) {
-                            return false
-                        }
-                    }
-                }
                 if let Some((take active_slot, take work_rx)) = take work_slot {
                     drop(take active_slot)
                     if let Error(Closed) = channel.try_receive(work_rx) {
@@ -625,15 +690,13 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                                 live: take live,
                                 identity: take identity,
                                 identified,
+                                bound: None,
                                 seed: None,
                                 session_work: Some((None, take work_rx)),
                             ),
                         )
                     }
                 }
-            }
-            if let Error(_) = channel.send(head_to, CrossHeadOwnerLeft(row_id)) {
-                return false
             }
             if let Some(to_pub) = view pub_to {
                 let _ = send_input(to_pub, CrossRowLeft(row_id))
@@ -645,6 +708,9 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
             }
         },
         CrossOpenSession(row_id, take caller) => {
+            if !bind_row_caller(mut rows, row_id, caller, true, head_to) {
+                return false
+            }
             let to_serve = reply_route(routes, row_worker(rows, row_id))
             let (
                 reply_to,
@@ -679,18 +745,13 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
             }
         },
         CrossCloseSession(row_id, session_id, cause) => {
+            if !withdraw_row_queues(rows, row_id, head_to) {
+                return false
+            }
             let to_serve = reply_route(routes, row_worker(rows, row_id))
             let mut pending_work: Option[Receiver[()]] = None
             if let Some(take entry) = map.remove(mut rows, row_id) {
-                let RootRowLease(
-                    worker,
-                    row_id: _,
-                    live: take live,
-                    identity: take identity,
-                    identified,
-                    seed: take seed,
-                    session_work: take work_slot,
-                ) = take entry
+                let RootRowLease(session_work: take work_slot, ..) = take entry
                 if let Some((take active_slot, take work_rx)) = take work_slot {
                     drop(take active_slot)
                     if let Error(Closed) = channel.try_receive(work_rx) {
@@ -698,21 +759,6 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                     } else {
                         pending_work = Some(take work_rx)
                     }
-                }
-                if latest.read(live).active {
-                    map.insert(
-                        mut rows,
-                        row_id,
-                        RootRowLease(
-                            worker,
-                            row_id,
-                            live: take live,
-                            identity: take identity,
-                            identified,
-                            seed: take seed,
-                            session_work: None,
-                        ),
-                    )
                 }
             }
             let (
@@ -803,6 +849,11 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
             }
         },
         CrossBindAsk(row_id, req_id, take credential, take anonymous, ingress, bookmark) => {
+            if let Some(RootRowLease(bound: Some(_), ..)) = map.get(rows, row_id) {
+                if !withdraw_row_queues(rows, row_id, head_to) {
+                    return false
+                }
+            }
             let to_serve = reply_route(routes, row_worker(rows, row_id))
             // Only a fresh anonymous session can skip both binding and the bookmark fence.
             // Keep the Serve generation's own return connection and correlation IDs.
@@ -1307,12 +1358,38 @@ fn push_turn_destination[M](
     _mode: M,
     open: u64,
     run: CrossRun,
-    calls: List[CrossCallSpan],
+    turn: CrossTurn,
     first: u64,
+    head_to: Sender[HeadInput],
     mut rows: Map[u64, RootRowLease],
     routes: ReplyRoutes,
     mut destinations: List[TurnDestination],
-) {
+) -> bool waits {
+    let calls = view turn.calls
+    let start = if first == 0u64 {
+        0u64
+    } else {
+        calls[first - 1u64].arg_end
+    }
+    let subject = list.slice(turn.data, start, run.subject_end)
+    let (take caller, authority) = match map.get(rows, run.row_id) {
+        Some(RootRowLease(bound: Some(bound), ..)) => {
+            if bound.issuer != run.issuer || list.compare_bytes(bound.subject, subject) != Equal {
+                if !withdraw_row_queues(rows, run.row_id, head_to) {
+                    return false
+                }
+                let route = reply_route(routes, row_worker(rows, run.row_id))
+                // try_send-drop-ok: the lease is already inactive and Head has the withdrawal.
+                let _ = conn.try_send(route, CrossCursorRejected(run.row_id))
+            }
+            (arc.share(bound), ClaimedSession)
+        },
+        Some(_)
+            | None => (
+            arc.new(store.Caller(issuer: run.issuer, subject: clone(subject))),
+            CheckRequest,
+        ),
+    }
     let (
         worker,
         take live,
@@ -1333,6 +1410,8 @@ fn push_turn_destination[M](
         mut destinations,
         TurnDestination(
             worker,
+            caller: take caller,
+            authority,
             live: take live,
             identity: take identity,
             seed: take seed,
@@ -1340,6 +1419,7 @@ fn push_turn_destination[M](
             to: Some(take to),
         ),
     )
+    true
 }
 
 fn cross_turn_ingress[M](
@@ -1379,6 +1459,13 @@ fn cross_turn_ingress[M](
                 }
                 let subject = clone(list.slice(cursor_subjects, subj_start, span.subject_end))
                 subj_start = span.subject_end
+                if let Some(RootRowLease(bound: Some(bound), ..)) = map.get(rows, row_id) {
+                    if bound.issuer != span.issuer || bound.subject != subject {
+                        if !withdraw_row_queues(rows, row_id, head_to) {
+                            return false
+                        }
+                    }
+                }
                 list.push(
                     mut cursors,
                     CrossQueueCursorItem(
@@ -1404,31 +1491,22 @@ fn cross_turn_ingress[M](
     }
     let mut destinations: List[TurnDestination] = list.with_capacity(cross_run_count(turn))
     let mut first = 0u64
-    if let Some(run) = view turn.first {
-        push_turn_destination(
+    for i in 0u64 .. cross_run_count(turn) {
+        let run = cross_run_at(turn, i)
+        if !push_turn_destination(
             mode,
             open,
             run,
-            turn.calls,
+            turn,
             first,
+            head_to,
             mut rows,
             routes,
             mut destinations,
-        )
-        first = run.end
-        for extra in turn.rest {
-            push_turn_destination(
-                mode,
-                open,
-                extra,
-                turn.calls,
-                first,
-                mut rows,
-                routes,
-                mut destinations,
-            )
-            first = extra.end
+        ) {
+            return false
         }
+        first = run.end
     }
     if !list.is_empty(destinations) || !list.is_empty(cursor_batches) {
         let input = WriterTurn(

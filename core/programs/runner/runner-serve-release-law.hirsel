@@ -305,6 +305,17 @@ fn cross_session_noop_disconnect(
     Ok(())
 }
 
+fn turn_caller(turn: CrossTurn, i: u64) -> Caller {
+    let run = cross_run_at(turn, i)
+    let first = turn_first(turn, i)
+    let start = if first == 0u64 {
+        0u64
+    } else {
+        turn.calls[first - 1u64].arg_end
+    }
+    store.Caller(issuer: run.issuer, subject: clone(list.slice(turn.data, start, run.subject_end)))
+}
+
 fn cross_turn(
     batches: List[CrossRowPosts],
     capacity: u64,
@@ -1512,9 +1523,14 @@ fn writer_turn_keeps_each_owner_and_rechecks_after_renewal(
     for i in 0u64 .. 2u64 {
         let stream = w3c_stream(rig, int.narrow(i))
         let queue = ordered_law_claim(mut rig, stream, 1u64)
-        let (_, take identity, _) = root_row_lease(mut rows, 11u64 + i)
+        let (take live, take identity, _) = root_row_lease(mut rows, 11u64 + i)
+        assert(bind_row_caller(mut rows, 11u64 + i, caller, false, to))
         latest.publish(identity, arc.new(OwnerNumber(number: store.queue_owner_claim(queue))))
-        map.insert(mut rig.head.ports.cross_queues, 71u64 + i, (11u64 + i, arc.new(take queue)))
+        map.insert(
+            mut rig.head.ports.cross_queues,
+            71u64 + i,
+            SessionQueue(row: 11u64 + i, owner: arc.new(take queue), stream, live: take live),
+        )
     }
     let before = store.main_commit_version(rig.head.db)
     let mut batch = empty_cross_turn()
@@ -1990,7 +2006,16 @@ fn mixed_queue_batches_isolate_transports(
         inbox,
     ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(4u64, bytes 4096u64))
     reserve_destination(mut ports, 17, to)
-    map.insert(mut ports.cross_queues, 23, (17, arc.new(clone(session.owner))))
+    map.insert(
+        mut ports.cross_queues,
+        23,
+        SessionQueue(
+            row: 17,
+            owner: arc.new(clone(session.owner)),
+            stream: w3c_stream(rig, 1),
+            live: latest.new(arc.new(HeadLife(active: true))),
+        ),
+    )
     for early in [true, false] {
         for mask in 1u64 .. 15u64 {
             let (
@@ -2092,7 +2117,7 @@ fn mixed_queue_batches_isolate_transports(
             ) = conn.try_receive(inbox) else {
                 return Error("missing cross replies")
             }
-            assert(plan.id == batch && list.len(plan.checks) == list.len(cross_ids))
+            assert(plan.id == batch && plan.count == list.len(cross_ids))
             assert(!result.is_ok(conn.try_receive(inbox)))
             let mut replies: List[CrossQueueReplyPayload] = list.new()
             expand_completed_queue(
@@ -2155,4 +2180,257 @@ fn mixed_queue_batches_isolate_transports(
     }
     w3c_close(take rig)
     Ok(())
+}
+
+fn session_law_call(caller: Caller, queue_id: u64, id: u64) -> CrossHeadItem {
+    let mut item = release_call(id, caller.issuer, clone(caller.subject), b"x", b"")
+    item
+        .call
+        .ordered = Some(CrossOrderedMeta(queue_id, send_id: id, reply_max: 4096, refusal: None))
+    take item
+}
+
+@test
+fn session_rebind_withdraws_admission_and_pending_replies(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let (to, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(8)
+    let (
+        serve,
+        replies,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(16, bytes 16384))
+    let mut helpers = root_helpers(1)
+    let mut registration: Option[IngressGeneration[(), W3cHandles]] = None
+    let mut rows: Map[u64, RootRowLease] = map.new()
+    let caller = group_caller(rig)
+    let stream = w3c_stream(rig, 0)
+    let claim = CrossQueueClaimPayload(
+        caller: clone(caller),
+        stream,
+        binding: store.queue_binding([1u8; 16], [2u8; 16]),
+        epoch: 1,
+        settled: None,
+        allocated: None,
+        genesis: true,
+        request_max: 4096,
+        reply_max: 4096,
+        items: list.new(),
+        cursors: list.new(),
+    )
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut raw, claim))
+    assert(handle_serve_to_head(
+        CrossClaimQueue(17, take raw),
+        mut rows,
+        mut helpers,
+        to,
+        serve,
+        None,
+        None,
+        mut registration,
+        tasks,
+        clock,
+    ))
+    let Ok(CrossHeadClaimQueue(take request)) = channel.try_receive(inbox) else {
+        fail("missing claim")
+    }
+    result.unwrap(claim_cross_ordered_queue(mut rig.head, box.unbox(take request), false))
+    let Ok(
+        CrossQueueClaimed(17, _, _, queue, QueueReady(take owner, _, _)),
+    ) = conn.try_receive(replies) else {
+        fail("missing queue")
+    }
+    let number = store.queue_owner_claim(owner)
+    let mut wrong = session_law_call(caller, queue, 0)
+    wrong.call.recovered = Some((w3c_stream(rig, 1), store.request_digest(wrong.key, wrong.arg)))
+    let Ordered(wrong_stream) = turn_origin(rig.head.ports, 17, None, wrong.call) else {
+        fail("missing recovered route")
+    }
+    assert(option.is_none(recipient_owner(wrong_stream)))
+    let meta = CrossQueueDeliveryMeta(row_id: 17, send_id: 0, queue_id: queue, position: 0)
+    let mut deliveries: List[QueueDelivery] = list.new()
+    for i in 0u64 .. 4u64 {
+        let item = session_law_call(caller, queue, i)
+        let call = item.call
+        let mut batch = empty_cross_turn()
+        append_cross_run(mut batch, 17, None, [take item], 0)
+        assert(cross_turn_ingress(
+            (),
+            0,
+            take batch,
+            mut rows,
+            to,
+            ReplyRoutes(workers: [conn.client(serve)]),
+            clock,
+        ))
+        let Ok(RunTurn(take turn)) = channel.try_receive(inbox) else {
+            fail("lost session turn")
+        }
+        let ClaimedSession = turn.destinations[0].authority else {
+            fail("claim was forgotten across turns")
+        }
+        assert(latest.read(turn.destinations[0].identity).number == number)
+        let Ordered(take route) = turn_origin(rig.head.ports, 17, None, call) else {
+            fail("missing ordered route")
+        }
+        assert(result.unwrap(claimed_session_current(rig.head.db, route, number)))
+        assert(!result.unwrap(claimed_session_current(rig.head.db, route, number + 1)))
+        list.push(mut deliveries, ordered_outcome(take route, Immediate(Returned(b"kept")), None))
+    }
+    let mut owed = no_owed()
+    owed.queued = take deliveries
+    prepare_owed(mut rig.head.ports, mut owed)
+    let Ok(PrepareReplies(id, _)) = conn.try_receive(replies) else {
+        fail("missing private preparation")
+    }
+    let mut other = clone(caller)
+    list.push(mut other.subject, 0u8)
+    let forged = session_law_call(other, queue, 9)
+    let mut batch = empty_cross_turn()
+    append_cross_run(mut batch, 17, None, [take forged], 0)
+    assert(cross_turn_ingress(
+        (),
+        0,
+        take batch,
+        mut rows,
+        to,
+        ReplyRoutes(workers: [conn.client(serve)]),
+        clock,
+    ))
+    assert(option.is_none(cross_queue(rig.head.ports, meta)))
+    let Ok(OwnerLeft(ended)) = channel.try_receive(inbox) else {
+        fail("missing owner withdrawal")
+    }
+    assert(ended == number)
+    let Ok(CrossHeadOwnerLeft(17)) = channel.try_receive(inbox) else {
+        fail("missing row withdrawal")
+    }
+    let Ok(RunTurn(take denied)) = channel.try_receive(inbox) else {
+        fail("missing fenced turn")
+    }
+    assert(!latest.read(denied.destinations[0].live).active)
+    let Ok(CrossCursorRejected(17)) = conn.try_receive(replies) else {
+        fail("changed caller was not rejected")
+    }
+    assert(confirm_head_replies(mut rig.head.db, mut rig.head.ports, mut owed))
+    let Ok(ApproveReplies(approval)) = conn.try_receive(replies) else {
+        fail("stale replies escaped without exceptions")
+    }
+    assert(approval.id == id && approval.count == 4 && list.len(approval.exceptions) == 4)
+    for i in 0u64 .. 4u64 {
+        assert(approval.exceptions[i] == (i, CrossPreRevoked))
+    }
+    result.unwrap(reclaim_queue_claims_with_ports(mut rig.head.db, mut rig.head.ports, Some(ended)))
+    reclaim_cross_row_queues(mut rig.head.ports, 17)
+    assert(!result.unwrap(store.queue_owner_active(rig.head.db, owner)))
+    assert(bind_row_caller(mut rows, 17, other, true, to))
+    let (take live, take identity, mut seed) = root_row_lease(mut rows, 17)
+    let fresh = owner_number(mut rig.head, identity, mut seed)
+    assert(fresh != number && latest.read(live).active)
+    let QueueReady(
+        take next,
+        _,
+        _,
+    ) = result
+        .unwrap(store.resume_queue(
+        mut rig.head.db,
+        store.StreamKey(caller: clone(other), id: stream),
+        claim.binding,
+        1,
+        fresh,
+        None,
+        None,
+        true,
+    )) else {
+        fail("fresh caller could not bind a queue")
+    }
+    assert(!result.unwrap(store.queue_owner_active(rig.head.db, owner)))
+    assert(result.unwrap(store.queue_session_matches(rig.head.db, next, other, fresh)))
+    assert(!result.unwrap(store.queue_session_matches(rig.head.db, next, caller, fresh)))
+    assert(bind_row_caller(mut rows, 17, other, true, to))
+    assert(!latest.read(live).active && option.is_none(cross_queue(rig.head.ports, meta)))
+    w3c_close(take rig)
+}
+
+@test
+fn private_worker_encodes_mixed_queue_outcomes(clock: Clock, random: Random) waits {
+    let owner = ordered_fixture_owner(clock, random)
+    let (
+        to,
+        inbox,
+    ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(4, bytes 16384))
+    let mut ports = head_ports()
+    reserve_destination(mut ports, 17, to)
+    map.insert(
+        mut ports.cross_queues,
+        23,
+        SessionQueue(
+            row: 17,
+            owner: arc.new(take owner),
+            stream: store.StreamId(t: 1, n: 1),
+            live: latest.new(arc.new(HeadLife(active: true))),
+        ),
+    )
+    let cases: List[
+        Outcome,
+    ] = [
+        Returned(list.new()),
+        Returned(b"raw"),
+        Refused(Deadline),
+        Failed(Conflict("bad")),
+        Returned(list.filled(513, 255u8)),
+        Abandoned,
+        InDoubt,
+        Returned(b"last"),
+    ]
+    let mut owed = no_owed()
+    let mut expected: List[Bytes] = list.new()
+    let mut retained = 0u64
+    let caller = store.Caller(issuer: 1, subject: b"worker")
+    for i in 0u64 .. list.len(cases) {
+        let item = session_law_call(caller, 23, i)
+        let Ordered(take route) = turn_origin(ports, 17, None, item.call) else {
+            fail("missing worker route")
+        }
+        let exact = result.unwrap(encode_runner_reply(cases[i]))
+        retained += list.len(exact)
+        let response = if i == 1u64 {
+            EncodedOutcome(clone(exact))
+        } else {
+            Immediate(clone(cases[i]))
+        }
+        list.push(mut expected, take exact)
+        list.push(mut owed.queued, ordered_outcome(take route, take response, None))
+    }
+    prepare_owed(mut ports, mut owed)
+    let PreparedRoute(plan) = view owed.progress[0] else {
+        fail("missing release plan")
+    }
+    assert(plan.retained == retained && plan.count == list.len(cases))
+    let Ok(PrepareReplies(id, take body)) = conn.try_receive(inbox) else {
+        fail("missing worker inputs")
+    }
+    let ReleasedQueue(spans, data) = view body else {
+        fail("worker input was not a span batch")
+    }
+    assert(spans[0].end == PRIVATE_RETURN && spans[1].end == list.len(expected[1]))
+    assert(list.len(data) + 3u64 * RETURNED_OUTCOME_PREFIX_BYTES + 4u64 * bytes[u32] == retained)
+    let mut pending = private_replies()
+    result.unwrap(keep_private_owned(mut pending, id, take body))
+    let mark = release_law_mark(91)
+    result
+        .unwrap(approve_private_owned(mut pending, release_law_approval(id, list.len(cases)), mark))
+    let hidden = result.unwrap(complete_publication(mut pending, None, mark, ReleaseOnly))
+    assert(list.is_empty(hidden.ordered))
+    pending.visible = Some((91, [id]))
+    let visible = result.unwrap(complete_publication(mut pending, Some(91), mark, ReleaseOnly))
+    assert(list.len(visible.ordered) == list.len(cases))
+    for i in 0u64 .. list.len(cases) {
+        let row = view visible.ordered[i]
+        assert(row.send_id == i && row.version == 91 && row.payload == expected[i])
+    }
 }
