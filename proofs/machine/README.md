@@ -49,6 +49,22 @@ its proof covers every form of every instruction, and a recheck would check all 
 An instruction that needs a processor feature needs a case for that feature too. Split on the value
 of `features` there.
 
+### Where the code lies
+
+[`Placed.lean`](HirselMachine/Placed.lean) binds an admission to a linked image. `checkPlaced` takes
+the image's bytes, the evidence, and the address of a `call rel32`. If it holds, `BindsPlaced` says
+that `Admits` is about the bytes that the evidence places for the definition in `.text.hirsel`, and
+that the program headers map each of them at its address from the entry on, to read and execute and
+not to write. In a position-independent image, addresses are relative to where the image is loaded.
+
+`mapped` states what a loader does: it maps each `PT_LOAD` segment in order, in whole pages of
+4096 bytes, and a later one replaces an earlier one. The check requires that one segment alone
+covers the file range, inside its `p_filesz`, and that no other has a page at those addresses. The
+bytes at the call's address must encode a call that reaches the entry.
+
+[`PlacedConsumer.lean`](PlacedConsumer.lean) runs the check on an image and its evidence, and on
+damaged copies that it must refuse. The gate's `Machine` check builds [`example`](example) for it.
+
 ## What is assumed
 
 - Rattle's model matches the processor. The thread runs in 64-bit user mode without a shadow
@@ -58,13 +74,9 @@ of `features` there.
   Rattle's machine with several processors.
 - The checked IR in the evidence is the one the compiler lowered. See
   [checked-ir-verification.md](../../docs/checked-ir-verification.md).
-- `HirselMachine.Placed` parses the placed little-endian x86-64 ELF section table with checked
-  ranges, extracts the selected symbol's exact `.text` bytes and file offset, and checks an actual
-  `call rel32` target against both the target symbol and an independent expected address. Its
-  checked theorem binds `Admits` to that extracted slice, while malformed, truncated, changed-byte
-  and shifted-target cases refuse. The real `worker.elf` consumer exercises these checks. The
-  loader must still map the verified bytes executable, and unwind or safepoint metadata is outside
-  this theorem.
+- The kernel honours the program headers of the image (see [Where the code lies](#where-the-code-lies)), and
+  what runs before the code, such as the dynamic loader, changes neither the mapped bytes nor
+  their protection. Unwind and safepoint metadata is not checked.
 - `argumentRegs`, `scratchRegs` and `Returned` restate Hirsel's internal calling convention. No
   theorem ties them to the code generator.
 - A recheck trusts the checker, `leanexport`, and the reader of the statement.
@@ -254,7 +266,7 @@ Code size and correctness alone do not establish a speedup.
 ## Checking it
 
 `lake build` proves the contract for any evidence and allows only `propext`, `Classical.choice` and
-`Quot.sound`. The formal-proofs workflow builds `HirselMachine` on the pinned Lean toolchain and then stages fresh extraction evidence before checking `HirselMachine.Consumers`. The evidence-backed consumer check runs only in the Machine cell.
+`Quot.sound`. The formal-proofs workflow builds `HirselMachine` on the pinned Lean toolchain and then stages fresh extraction evidence before checking `HirselMachine.Consumers`. The evidence-backed consumer check and `PlacedConsumer.lean` run only in the Machine cell.
 
 For one build, from the repository root, export the evidence and bind it:
 
