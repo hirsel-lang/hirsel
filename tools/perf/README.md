@@ -642,7 +642,7 @@ a callback. Compiler laws lower these same sources and check their loop shapes.
 The `suites/ui` route stages the pinned hirsel-ui checkout under the perf data
 directory. Nightly and `hirsel-perf run ui --commit SHA` build
 `examples/bench` in release mode and run the 51 CPU draw-list workloads.
-For one workload, add `--rows ui/cpu/rune.editor_typing`. The 12 submitted
+For one workload, add `--rows ui/cpu/rune.editor_typing`<!-- doc-ref: external -->. The 12 submitted
 Vulkan rows and nine chat rows accept receipts. Neither a GPU nor system
 fonts are needed for the scheduled run.
 
@@ -650,8 +650,8 @@ For a local run, put the following files under a directory in the data grant.
 Use `hirsel-perf inspect ui DIR` to check the records and print medians and
 ratios. A single bench JSONL file also works for inspection. Use
 `hirsel-perf run ui --evidence DIR --host HOST --commit SHA` to record the
-CPU suite plus any supplied optional rows. Add `--rows ui/chat`,
-`--rows ui/gpu` or a complete row ID to record only those rows. Recording
+CPU suite plus any supplied optional rows. Add `--rows ui/chat`<!-- doc-ref: external -->,
+`--rows ui/gpu`<!-- doc-ref: external --> or a complete row ID to record only those rows. Recording
 checks the host's `cpuinfo` against the deployment and requires the pinned UI
 revision and the compiler commit being measured.
 
@@ -707,7 +707,7 @@ to record verified evidence (containing `pkg-registry.jsonl` and `cpuinfo`).
 `hirsel run tools/perf/verify --dir BASE -- LEDGER SITE [--claim SUBMISSION]...` reads a state root
 and a published site and changes neither. It replays every segment from the base, checks each raw
 sample against its recorded digest, ticket, catalog, arms and finish, then regenerates the site's
-current generation and requires the same bytes. Each `--claim` is a planner submission whose
+current generation and requires the same bytes. Each `--claim`<!-- doc-ref: external --> is a planner submission whose
 compiler, runtime, source and workload digests must match the recorded attempt. It prints one JSON
 report and exits 1 with the differing cells or digests on any mismatch.
 

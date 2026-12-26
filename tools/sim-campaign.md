@@ -8,8 +8,8 @@ report conversion, and shard state receipts).
 The focused native simulation command is:
 
 ```sh
-HIRSEL=/home/sam/.cache/hirsel/self-host/hirsel
-HIRSEL_CACHE_DIR=/home/sam/.cache/hirsel
+HIRSEL=$HOME/.cache/hirsel/self-host/hirsel
+HIRSEL_CACHE_DIR=$HOME/.cache/hirsel
 "$HIRSEL" test core/programs/store --libraries core --package-store core/vendor --frozen --all \
   --sim --sim-strategy pct3 --sim-skew bounded --sim-fail-on-starvation \
   --seeds 16 --grant Clock --grant Tasks --grant Env \
