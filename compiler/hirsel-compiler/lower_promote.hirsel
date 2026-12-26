@@ -1583,6 +1583,114 @@ fn pr_live_into(mut live: List[u64], kill: List[u64], words: u64, s: u64, t: u64
     changed
 }
 
+// The slots written only with constants, and which values those are.
+fn pr_flags(
+    w: ir.Body,
+    slot_of: List[u64],
+    cand: List[u64],
+    m: u64,
+    mut fixed: List[bool],
+    mut flags: List[bool],
+) {
+    ir.fill(mut fixed, int.widen(w.values), false)
+    ir.fill(mut flags, m, true)
+    for inst in view w.insts {
+        if let ir.Const(result: r, ..) = inst {
+            fixed[ir.value_name(r)] = true
+        }
+    }
+    for inst in view w.insts {
+        if let ir.Store(value: v, ..) = inst {
+            let s = pr_slot(w, slot_of, inst)
+            if s != PR_NONE && cand[s] != PR_NONE && !fixed[ir.value_name(v)] {
+                flags[cand[s]] = false
+            }
+        }
+    }
+}
+
+// What each way into a cold block finds in the slots the block reads, as the block's parameter
+// and a value, and the last value recorded for each parameter.
+type PrArrived {
+    values: List[(u64, u64)],
+    last: List[u64]
+}
+
+// `pr_arrive` for the block a failure continues in, if it has one.
+fn pr_failed(
+    joins: List[(u64, u64)],
+    param: List[u64],
+    slots: List[u64],
+    mut good: List[bool],
+    exit: List[u64],
+    row: u64,
+    cold: List[bool],
+    fails: Option[ir.BlockId],
+    mut came: PrArrived,
+) -> bool {
+    match fails {
+        Some(t) if cold[int.widen(t.id)] => {
+            pr_arrive(joins[int.widen(t.id)], param, slots, mut good, exit, row, mut came)
+        }
+        _ => true,
+    }
+}
+
+// Records what a way into a cold block finds. False when some slot has no value there.
+fn pr_arrive(
+    params: (u64, u64),
+    param: List[u64],
+    slots: List[u64],
+    mut good: List[bool],
+    exit: List[u64],
+    row: u64,
+    mut came: PrArrived,
+) -> bool {
+    let mut found = true
+    for j in params.0 .. params.1 {
+        let s = slots[param[j]]
+        let v = exit[row + param[j]]
+        if !good[s] {
+            continue
+        }
+        if v == PR_NONE {
+            good[s] = false
+            found = false
+        } else if v != came.last[j] {
+            came.last[j] = v
+            list.push(mut came.values, (j, v))
+        }
+    }
+    found
+}
+
+// Names each cold block's parameter after the one value every way in finds in its slot.
+fn pr_arrived(came: PrArrived, base: u64, mut to: List[u64]) -> bool {
+    let mut one: List[u64] = ir.empty_list()
+    let mut many: List[bool] = ir.empty_list()
+    ir.fill(mut one, list.len(came.last), PR_NONE)
+    ir.fill(mut many, list.len(came.last), false)
+    for (j, value) in came.values {
+        let v = pr_resolve(to, value)
+        if v != base + j && v != one[j] {
+            many[j] = many[j] || one[j] != PR_NONE
+            one[j] = v
+        }
+    }
+    let mut changed = false
+    for j in 0u64 .. list.len(one) {
+        if one[j] == PR_NONE || many[j] || pr_resolve(to, base + j) != base + j {
+            continue
+        }
+        let v = pr_resolve(to, one[j])
+        if v != base + j {
+            to[base + j] = v
+            changed = true
+        }
+    }
+    changed
+}
+
 fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
     let mut slot_of: List[u64] = ir.empty_list()
     let mut good = pr_candidates(w, mut slot_of)
@@ -1678,15 +1786,28 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
             only[t] = f.src[e]
         }
     }
+    // A failure passes no arguments. A flag can still leave memory when every way into the block
+    // a failure continues in finds the same constant in it, as for an owner not moved yet.
+    let mut flags: List[bool] = ir.empty_list()
+    let mut fixed: List[bool] = ir.empty_list()
+    let mut cold: List[bool] = ir.empty_list()
     for t in 0u64 .. n {
         if t != 0 && (!f.reach[t] || !f.exc[t]) {
             continue
         }
         for j in 0u64 .. words {
             let mut bits = live[t * words + j]
+            if bits != 0 && list.is_empty(cold) {
+                pr_flags(w, slot_of, cand, m, mut fixed, mut flags)
+                ir.fill(mut cold, n, false)
+            }
             while bits != 0 {
                 let c = (j << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
-                good[slots[c]] = false
+                if t != 0 && flags[c] {
+                    cold[t] = true
+                } else {
+                    good[slots[c]] = false
+                }
                 bits = bits & (bits - 1)
             }
         }
@@ -1698,6 +1819,7 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
     // those slots at each join instead of a second blocks-by-slots table.
     let mut param: List[u64] = []
     let mut joins: List[(u64, u64)] = []
+    let mut came = PrArrived(values: [], last: [])
     list.fill(mut joins, n, (0, 0))
     let mut exit: List[u64] = ir.empty_list()
     let mut to: List[u64] = ir.empty_list()
@@ -1709,7 +1831,7 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
         ir.fill(mut exit, n * m, PR_NONE)
         ir.clear(mut to)
         for t in f.order {
-            if t == 0 || edge_preds[t] < 2 {
+            if t == 0 || edge_preds[t] < 2 && (list.is_empty(cold) || !cold[t]) {
                 continue
             }
             let start = list.len(param)
@@ -1727,12 +1849,21 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
             joins[t] = (start, list.len(param))
         }
         pr_grow(mut to, base + list.len(param))
+        ir.clear(mut came.values)
+        ir.clear(mut came.last)
+        ir.fill(mut came.last, list.len(param), PR_NONE)
         for t in f.order {
             let row = t * m
             if edge_preds[t] == 1 && !f.exc[t] {
                 list.copy_within(mut exit, only[t] * m, row, m)
             }
             for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+                if !list.is_empty(cold) {
+                    let fails = ir.fail_of(w, w.insts[k])
+                    if !pr_failed(joins, param, slots, mut good, exit, row, cold, fails, mut came) {
+                        settled = false
+                    }
+                }
                 let s = pr_slot(w, slot_of, w.insts[k])
                 if s == PR_NONE || cand[s] == PR_NONE || !good[s] {
                     continue
@@ -1753,17 +1884,82 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
                     _ => {}
                 }
             }
+            if let ir.Raise(cleanup: fails, ..) = w.blocks[t].term && !list.is_empty(cold) {
+                if !pr_failed(joins, param, slots, mut good, exit, row, cold, fails, mut came) {
+                    settled = false
+                }
+            }
         }
         for e in 0u64 .. list.len(w.edges) {
             if f.src[e] == PR_NONE {
                 continue
             }
             let t: u64 = int.widen(w.edges[e].target.id)
+            if !list.is_empty(cold) && cold[t] {
+                if !pr_arrive(joins[t], param, slots, mut good, exit, f.src[e] * m, mut came) {
+                    settled = false
+                }
+                continue
+            }
             let (start, end) = joins[t]
             for j in start .. end {
                 let c = param[j]
                 if good[slots[c]] && exit[f.src[e] * m + c] == PR_NONE {
                     good[slots[c]] = false
+                    settled = false
+                }
+            }
+        }
+        if !settled {
+            continue
+        }
+        // A parameter every edge passes one other value to is that value.
+        let mut trivial = true
+        while trivial {
+            trivial = false
+            for t in f.order {
+                if !list.is_empty(cold) && cold[t] {
+                    continue
+                }
+                let (start, end) = joins[t]
+                for j in start .. end {
+                    let c = param[j]
+                    let p = base + j
+                    if pr_resolve(to, p) != p {
+                        continue
+                    }
+                    let mut one = PR_NONE
+                    let mut many = false
+                    for pred in f.preds[t] {
+                        let v = pr_resolve(to, exit[pred * m + c])
+                        if v == p || v == one {
+                            continue
+                        }
+                        if one == PR_NONE {
+                            one = v
+                        } else {
+                            many = true
+                        }
+                    }
+                    if !many && one != PR_NONE {
+                        to[p] = one
+                        trivial = true
+                    }
+                }
+            }
+            if pr_arrived(came, base, mut to) {
+                trivial = true
+            }
+        }
+        for t in f.order {
+            if list.is_empty(cold) || !cold[t] {
+                continue
+            }
+            let (start, end) = joins[t]
+            for j in start .. end {
+                let v = pr_resolve(to, base + j)
+                if v >= base || !fixed[v] {
+                    good[slots[param[j]]] = false
                     settled = false
                 }
             }
@@ -1777,39 +1973,6 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
     }
     if !any {
         return false
-    }
-    // A parameter every edge passes one other value to is that value.
-    let mut trivial = true
-    while trivial {
-        trivial = false
-        for t in f.order {
-            let (start, end) = joins[t]
-            for j in start .. end {
-                let c = param[j]
-                let p = base + j
-                if pr_resolve(to, p) != p {
-                    continue
-                }
-                let mut one = PR_NONE
-                let mut many = false
-                // Live parameters at exceptional entries were excluded above.
-                for pred in f.preds[t] {
-                    let v = pr_resolve(to, exit[pred * m + c])
-                    if v == p || v == one {
-                        continue
-                    }
-                    if one == PR_NONE {
-                        one = v
-                    } else {
-                        many = true
-                    }
-                }
-                if !many && one != PR_NONE {
-                    to[p] = one
-                    trivial = true
-                }
-            }
-        }
     }
     let mut kept: List[List[u64]] = list.with_capacity(n)
     for t in 0u64 .. n {
