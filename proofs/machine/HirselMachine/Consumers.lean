@@ -82,93 +82,64 @@ load_subject scanSubject "scan.json" "scan.first"
 
 open CheckedIR CheckedIR.Borrow X86
 
-private def atTest (s : State) (i len : Nat) (a : Nat) :=
-  ((s.set a (.word i)).set (a+1) (.word len)).set (a+2) (.word (if i < len then 1 else 0))
+/-- What `Returns` still needs after one block. -/
+private def Goes (b : Body) (xs : List Byte) (n : Nat) : Option Action → Prop
+  | some (.next pc s) => Returns b xs n pc s
+  | some (.done m) => m = n
+  | none => False
 
-private theorem testLength (xs : List Byte) (s : State) (i : Nat) (slot : s.slot = some i) :
-    block scanSubject xs 1 s = some (.next (if i < xs.length then 2 else 3) (atTest s i xs.length 3)) := by
-  cases s
-  cases slot
-  change jump scanSubject (atTest _ i xs.length 3)
-    (if (if i < xs.length then 1 else 0) = 0 then 2 else 1) = _
-  by_cases lt : i < xs.length
-  · rw [ite_eq_left lt, ite_eq_right (by decide), ite_eq_left lt]; rfl
-  · rw [ite_eq_right lt, ite_eq_left rfl, ite_eq_right lt]; rfl
+private theorem returns_of_goes {b : Body} {xs : List Byte} {n pc : Nat} {s : State}
+    (h : Goes b xs n (block b xs pc s)) : Returns b xs n pc s := by
+  match eq : block b xs pc s, h with
+  | some (.next _ _), h => exact .next eq h
+  | some (.done _), h => exact .ret (h ▸ eq)
 
-private theorem testBounds (xs : List Byte) (s : State) (i : Nat) (slot : s.slot = some i)
-    (lt : i < xs.length) :
-    block scanSubject xs 2 s = some (.next 4 (atTest s i xs.length 7)) := by
-  cases s
-  cases slot
-  simp [block, scanSubject, sliceList, step, Borrow.read, address, inRange, State.set, jump,
-    List.foldlM, Bind.bind, Option.bind, pure, Pure.pure, guard, atTest, lt]
+/-- The loop head: where the entry block goes. -/
+private def head : Nat :=
+  match block scanSubject [] 0 (initial 0) with
+  | some (.next pc _) => pc
+  | _ => 0
 
-private theorem testByte (xs : List Byte) (byte x : Byte) (s : State) (i : Nat)
-    (needle : s.get 1 = some (.word byte.toNat)) (index : s.get 7 = some (.word i))
-    (found : xs[i]? = some x) :
-    ∃ t, block scanSubject xs 4 s = some (.next (if x = byte then 6 else 7) t) ∧
-      t.slot = s.slot ∧ t.get 1 = some (.word byte.toNat) := by
-  simp [block, scanSubject, sliceList, step, Borrow.read, address, inRange, State.set, jump,
-    List.foldlM, Bind.bind, Option.bind, pure, Pure.pure, guard]
-  by_cases hnat : BitVec.toNat x = Bits.toNat byte
-  · have hit : x = byte := BitVec.toNat_inj.mp hnat
-    subst x
-    simp [hnat, needle, index, found]
-  · have hit : x ≠ byte := fun h => hnat (congrArg BitVec.toNat h)
-    simp [hnat, hit, needle, index, found]
-
-private theorem advance (xs : List Byte) (s : State) (i : Nat) (slot : s.slot = some i)
-    (lt : i + 1 < 2 ^ 64) :
-    ∃ t, block scanSubject xs 8 s = some (.next 1 t) ∧ t.slot = some (i+1) ∧ t.get 1 = s.get 1 := by
-  cases s
-  cases slot
-  exact ⟨_, rfl, congrArg some (Nat.mod_eq_of_lt lt), rfl⟩
-
-private theorem skip (xs : List Byte) (s : State) :
-    block scanSubject xs 7 s = some (.next 8 s) := by
-  rfl
-
-private theorem finish (xs : List Byte) (s : State) (i : Nat) (slot : s.slot = some i) :
-    Returns scanSubject xs i 3 s ∧ Returns scanSubject xs i 6 s := by
-  cases s
-  cases slot
-  exact ⟨.ret rfl, .ret rfl⟩
+/-- Runs the block that the goal is at, with facts that decide its branch. It names no block and no
+register, so the proof below holds for any numbering of them. -/
+local macro "run_block" "[" facts:Lean.Parser.Tactic.simpLemma,* "]" : tactic =>
+  `(tactic| (
+    refine returns_of_goes ?_
+    conv =>
+      arg 4
+      simp [head, block, scanSubject, sliceList, step, Borrow.read, address, inRange, State.set,
+        jump, initial, List.foldlM, Bind.bind, Option.bind, pure, Pure.pure, guard, $facts,*]
+    simp only [Goes]))
 
 theorem scanIR (xs : List Byte) (byte : Byte) (small : xs.length ≤ 2 ^ 47) :
     Returns scanSubject xs (xs.idxOf byte) 0 (initial byte) := by
   have loop (rest : List Byte) (i : Nat) (at_i : xs.drop i = rest) (le : i ≤ xs.length)
       (s : State) (slot : s.slot = some i) (needle : s.get 1 = some (.word byte.toNat)) :
-      Returns scanSubject xs (i + rest.idxOf byte) 1 s := by
+      Returns scanSubject xs (i + rest.idxOf byte) head s := by
     induction rest generalizing i s with
     | nil =>
       have endAt := congrArg List.length at_i
       simp only [List.length_drop, List.length_nil] at endAt
-      refine .next (testLength xs s i slot) ?_
-      rw [ite_eq_right (by omega)]
-      exact (finish xs (atTest s i xs.length 3) i slot).1
+      have past : ¬ i < xs.length := by omega
+      rw [List.idxOf_nil, Nat.add_zero]
+      repeat run_block [slot, needle, past]
     | cons x tail ih =>
-      have found : xs[i]? = some x := by
-        have h := List.getElem?_drop (xs := xs) (i := i) (j := 0)
-        rw [at_i, Nat.add_zero] at h
-        exact h.symm
-      have lt := (List.getElem?_eq_some_iff.1 found).1
-      refine .next (testLength xs s i slot) ?_
-      rw [ite_eq_left lt]
-      let t := atTest s i xs.length 3
-      refine .next (testBounds xs t i slot lt) ?_
-      obtain ⟨u, step, kept, same⟩ := testByte xs byte x (atTest t i xs.length 7) i needle rfl found
-      have saved := kept.trans slot
-      refine .next step ?_
+      have there := List.getElem?_drop (xs := xs) (i := i) (j := 0)
+      rw [at_i, Nat.add_zero] at there
+      obtain ⟨lt, found⟩ := List.getElem?_eq_some_iff.1 there.symm
       by_cases hit : x = byte
-      · subst x
-        rw [ite_eq_left rfl, List.idxOf_cons_self]
-        exact (finish _ _ _ saved).2
-      · rw [ite_eq_right hit, List.idxOf_cons, ite_eq_right (by simpa using hit),
+      · have same : BitVec.toNat x = BitVec.toNat byte := congrArg BitVec.toNat hit
+        rw [List.idxOf_cons, ite_eq_left (by simpa using hit), Nat.add_zero]
+        repeat run_block [slot, needle, lt, found, same]
+      · have miss : ¬ BitVec.toNat x = BitVec.toNat byte := fun h => hit (BitVec.toNat_inj.mp h)
+        have inc : (i + 1) % 18446744073709551616 = i + 1 := Nat.mod_eq_of_lt (by omega)
+        rw [List.idxOf_cons, ite_eq_right (by simpa using hit),
           show i + (tail.idxOf byte + 1) = i + 1 + tail.idxOf byte by omega]
-        obtain ⟨v, next, inc, eq⟩ := advance xs u i saved (by omega)
-        exact .next (skip _ _) (.next next (ih (i+1) (by rw [← List.drop_drop, at_i]; rfl) lt v inc
-          (eq.trans same)))
-  refine .next (pc' := 1) (s' := { (initial byte).set 2 (.word 0) with slot := some 0 }) rfl ?_
+        have again := fun s => ih (i + 1) (by rw [← List.drop_drop, at_i]; rfl) lt s
+        repeat first
+          | exact again _ rfl needle
+          | run_block [slot, needle, lt, found, miss, inc]
+  run_block []
   rw [← Nat.zero_add (xs.idxOf byte)]
   exact loop xs 0 rfl (Nat.zero_le _) _ rfl rfl
 
