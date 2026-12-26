@@ -518,14 +518,37 @@ Runner permission Caller. Its issuer is 2 and its stable subject is
 `browser.guest_subject(guest.issuer, selection.scope.install_id, recipient)`.
 The recipient cannot supply a different offer or Caller.
 
+For a browser handoff selecting a recovered transaction, the issuer can
+submit a recipient's action after redemption. Verify the recipient before
+each action. Retain the live guest handle, a fresh 16-byte operation ID
+and the exact encoded arguments before calling
+`browser.issue_guest(guest, operation, args, now_ms, exchange)`.
+`AppGuestIssueAsk(guest, operation, args)` returns
+`AppRequestAnswer(request)`. Keep the resulting `GuestRequest` with
+the issuer. `browser.guest_request_id(issued)` reads its 16-byte stream ID.
+
+`browser.dispatch_guest(issued, now_ms, exchange)` sends
+`AppGuestDispatchAsk(guest, request, args)`. It accepts an
+`AppResultAnswer` carrying a single Runner `Done` for that stream at
+position zero. Inspect its outcome before acknowledging the action.
+After a lost issue or dispatch reply, repeat issuance with the same
+guest, operation and arguments, then dispatch the same request to recover
+the retained receipt. For the same guest subject, the host rejects reuse
+of a retained operation with different arguments or a different grant.
+Use a new operation only for a new action.
+The host refuses unrecovered transactions and keeps reader grants and
+query calls read-only.
+
 On withdrawal, call `browser.end_guest(guest, exchange)` on the issuing
 host. `AppGuestEndAsk(guest)` requires the same owner key and returns
 `AppAcceptedAnswer`. Stop forwarding immediately, including when a reply
 is lost. Withdrawal, expiry, owner key or site revocation, replacement of
 the checked binding and host restart invalidate outstanding codes and
 cookies. The host closes in-flight Front exchanges and cancels pending
-queries. A late reply cannot resume delivery. Other live approvals remain
-independent.
+queries and transactions. The host refuses further issuance, dispatch
+and receipt recovery under the withdrawn grant. A late reply cannot
+resume delivery. A transaction already committed remains committed.
+Other live approvals remain independent.
 
 For private same-pack calls, `places.wire(p, net, reach, SamePack, 65536u64)`
 requires both the scoped Places grant and a Net grant for the issued base.

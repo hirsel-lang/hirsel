@@ -5,6 +5,7 @@ type GuestSession {
     site: Option[BrowserSite],
     deadline: u64,
     redeemed: bool,
+    minted: u64,
 }
 
 fn guest_handle(grant: operator.AppGrant) -> operator.AppGuest {
@@ -55,6 +56,7 @@ fn remember_guest(
             site: take site,
             deadline,
             redeemed,
+            minted: 0,
         ),
     )
     Ok(())
@@ -181,7 +183,7 @@ fn retire_guests(mut h: Host) waits {
     }
 }
 
-fn withdrawn_guest_query(h: Host) -> bool {
+fn withdrawn_guest_call(h: Host) -> bool {
     for (_, call) in h.calls.apps {
         if call.guest && !map.contains(h.guests, call.grant) {
             return true
@@ -190,11 +192,64 @@ fn withdrawn_guest_query(h: Host) -> bool {
     false
 }
 
-fn guest_query(
+// A guest has a single immutable selection for the lifetime of the grant.
+const GUEST_SINCE: u64 = 1u64
+
+fn guest_can_write(guest: GuestSession, offer: runner.PermissionOffer) -> bool {
+    option.is_some(guest.site) && offer.kind == Transact && offer.recovery == Some(Recovered)
+}
+
+fn guest_issue_request(
+    mut h: Host,
+    principal: OperatorIdentity,
+    handle: operator.AppGuest,
+    operation: Bytes,
+    args: Bytes,
+) -> Result[operator.Answer, DeploymentError] waits {
+    let guest = guest_owned(h, principal, handle) ?=> |_| app_denied()
+    if !guest.redeemed {
+        return Error(app_denied())
+    }
+    let (checked, index, _, _) = guest_offer(h, guest)?
+    let offer = view checked.offers[index]
+    if !guest_can_write(guest, offer) {
+        return Error(app_denied())
+    }
+    app_check_operation(operation)?
+    let grant = clone(guest.grant)
+    let selection = clone(guest.selection)
+    let minted = guest.minted
+    let (
+        request,
+        fresh,
+    ) = app_bind_operation(
+        mut h,
+        grant,
+        operation,
+        selection,
+        GUEST_SINCE,
+        args,
+        offer.args_max,
+        minted,
+    )?
+    if fresh {
+        let _ = map.update(
+            mut h.guests,
+            handle.id,
+            fn(mut held) {
+                held.minted += 1u64
+            },
+        )
+    }
+    Ok(AppRequestAnswer(take request))
+}
+
+fn guest_dispatch(
     mut h: Host,
     principal: OperatorIdentity,
     conn: u64,
     handle: operator.AppGuest,
+    request: Option[Bytes],
     args: Bytes,
     mut out: List[launcher.Request],
 ) -> Result[(), DeploymentError] waits {
@@ -203,18 +258,24 @@ fn guest_query(
         return Error(app_denied())
     }
     let target = guest_offer(h, guest)?
-    if target.0.offers[target.1].kind != Query {
-        return Error(app_denied())
-    }
+    let offer = view target.0.offers[target.1]
     let selection = clone(guest.selection)
     let grant = clone(guest.grant)
     let deadline = guest.deadline
-    let binding = store.GrantReceipt(
-        operation: fresh_nonce(h),
-        grant: clone(grant.grant),
-        request: app_request_id(h)?,
-        intent: app_intent(grant, selection, 1, args),
-    )
+    let binding = match request {
+        Some(id) if guest_can_write(guest, offer) => {
+            app_bound_request(h, id, grant, selection, GUEST_SINCE, args)?
+        },
+        None if offer.kind == Query => {
+            store.GrantReceipt(
+                operation: fresh_nonce(h),
+                grant: clone(grant.grant),
+                request: app_request_id(h)?,
+                intent: app_intent(grant, selection, GUEST_SINCE, args),
+            )
+        },
+        _ => return Error(app_denied()),
+    }
     app_deliver(
         mut h,
         grant,
