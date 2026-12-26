@@ -59,17 +59,52 @@ fn shell_member(
 
 fn shell_text(
     mut text: Bytes,
-    target: hcompiler.member.Target,
+    arch: hcompiler.member.Target,
     obj: Object,
-    start: Startup,
-    entry: u64,
-    exec: bool,
     pool: u64,
+    slot: u64,
+    mut called: List[String],
+    mut calls: List[(u64, u64)],
 ) -> Result[List[hcompiler.standalone.CodeFixup], String] {
     let mut fixups: List[hcompiler.standalone.CodeFixup] = []
-    let arm = target == hcompiler.member.Aarch64Linux
+    let arm = arch == hcompiler.member.Aarch64Linux
     for r in obj.text_relocs {
         match r.kind {
+            TextPc32(
+                Text,
+                offset,
+            ) if !arm => list.push(
+                mut fixups,
+                hcompiler.standalone.Pc32Code(site: r.site, code_offset: offset, addend: -4),
+            ),
+            TextPlt32(index) | TextArmCall26(index) => {
+                let idx: u64 = int.widen(index)
+                if idx >= list.len(obj.externals) {
+                    return Error("unknown recipe shell symbol")
+                }
+                // The activation bridge calls through the same export slots as recipe leaves.
+                let addr = pool + slot + list.len(called) * 8
+                list.push(mut called, clone(obj.externals[idx]))
+                let at = list.len(text)
+                if arm {
+                    let word = hcompiler.aarch64.patch(
+                        hcompiler.aarch64.Branch26,
+                        list.word_le(text, r.site),
+                        r.site,
+                        at,
+                    )
+                        ?=> |_| "invalid ARM recipe call"
+                    list.set_word_le(mut text, r.site, word)
+                    list.push(mut calls, (at, addr))
+                    for insn in [0x90000010u32, 0x91000210u32, 0xf9400210u32, 0xd61f0200u32] {
+                        put_u32(mut text, insn)
+                    }
+                } else {
+                    target(mut text, r.site + 4, at)
+                    list.push(mut calls, (at + 2, addr))
+                    list.append(mut text, b"\xff\x25\0\0\0\0")
+                }
+            },
             TextPc32(
                 Data,
                 offset,
@@ -114,7 +149,6 @@ fn shell_text(
             _ => return Error("unsupported recipe shell text relocation"),
         }
     }
-    argv_shell_start(mut text, mut fixups, start, entry, arm, pool, exec)?
     Ok(take fixups)
 }
 
@@ -407,8 +441,9 @@ fn shell_image(
             },
         }
     }
+    let mut fixups = shell_text(mut text, target, obj, pool, slot, mut called, mut calls)?
     let at = list.len(text)
-    let mut fixups = shell_text(mut text, target, obj, start, entry, exec, pool)?
+    argv_shell_start(mut text, mut fixups, start, entry, arm, pool, exec)?
     for (site, addr) in calls {
         if arm {
             list.push(
@@ -451,6 +486,9 @@ fn shell_image(
     list.append(mut payload, obj.data)
     if !list.is_empty(called) {
         for k in 0u64 .. list.len(called) {
+            if !map.contains(exports, called[k]) {
+                return Ok(None)
+            }
             list.push(
                 mut relocs,
                 hcompiler.standalone.RelExport(
@@ -468,6 +506,27 @@ fn shell_image(
     while list.len(payload) + 8 < elf.page {
         list.push(mut payload, 0u8)
     }
+    let mut named: List[hcompiler.standalone.NamedData] = []
+    let allowance = list.word_le::[u64](obj.launch, 0)
+    if allowance != 0 {
+        let base = if exec {
+            0u64
+        } else {
+            SHELL_POOL - 8
+        }
+        list.set_word_le(mut payload, base + start.config + 224, allowance)
+        let offset = align_words(mut payload)
+        list.push(
+            mut named,
+            hcompiler.standalone.NamedData(
+                name: ".hirsel_launch",
+                offset: pool - base + offset,
+                size: list.len(obj.launch),
+                align: 8,
+            ),
+        )
+        list.append(mut payload, obj.launch)
+    }
     let prog = hcompiler.standalone.Program(
         entry: id,
         prefix: [],
@@ -480,7 +539,7 @@ fn shell_image(
         data_relocs: take relocs,
         relro_growth: elf.page,
         unwind: [],
-        named_data: [],
+        named_data: take named,
         notes: [],
     )
     let image = hcompiler.standalone.lay_out(raw, pin, prog, link)
