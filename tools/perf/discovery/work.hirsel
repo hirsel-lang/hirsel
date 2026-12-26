@@ -2,7 +2,14 @@ type Counter: codec {
     unit: String,
     hirsel_num: f64,
     peer_num: f64,
+    hirsel_minus_peer: f64,
     ratio: f64
+}
+
+type CountPair: codec {
+    hirsel_num: i64,
+    peer_num: i64,
+    hirsel_minus_peer: i64
 }
 
 type Divergence: codec {
@@ -12,8 +19,12 @@ type Divergence: codec {
     series: Series,
     wall: Sample,
     wall_ratio: f64,
-    cycles: Counter,
+    wall_hirsel_minus_peer_ms: f64,
+    cycles: Option[Counter],
     instructions: Option[Counter],
+    user_ns: Option[CountPair],
+    system_ns: Option[CountPair],
+    minor_faults: Option[CountPair],
     reason: String,
     next: String
 }
@@ -31,25 +42,69 @@ fn counter(row: std.json.Json, name: String) -> Result[Option[Counter], String] 
         if !positive(a / b) {
             return Error("incomparable \(unit) ratio")
         }
-        return Ok(Some(Counter(unit: unit, hirsel_num: a, peer_num: b, ratio: a / b)))
+        return Ok(Some(Counter(
+            unit: unit,
+            hirsel_num: a,
+            peer_num: b,
+            hirsel_minus_peer: a - b,
+            ratio: a / b,
+        )))
     }
     Ok(None)
+}
+
+fn count_pair(
+    mut r: Report,
+    row: std.json.Json,
+    path: String,
+    subject: String,
+    name: String,
+) -> Option[CountPair] {
+    let h = "hirsel_\(name)"
+    let p = "peer_\(name)"
+    if !present(row, h) && !present(row, p) {
+        return None
+    }
+    match (std.json.i64_field(row, h), std.json.i64_field(row, p)) {
+        (
+            Ok(a),
+            Ok(b),
+        ) if a >= 0
+            && b >= 0 => Some(CountPair(hirsel_num: a, peer_num: b, hirsel_minus_peer: a - b)),
+        _ => {
+            note(mut r.quarantine, path, subject, "missing or invalid \(name) pair")
+            None
+        },
+    }
 }
 
 fn work_vs_wall(mut r: Report, row: std.json.Json, x: Reading) {
     let wall = view x.sample
     let subject = "\(x.series.suite) row \(wall.row) \(x.series.workload)"
     let cycles = match counter(row, "cycles") {
-        Ok(Some(c)) => c,
-        Ok(None) => return,
+        Ok(c) => c,
         Error(why) => {
             note(mut r.quarantine, wall.path, subject, why)
-            return
+            None
         },
     }
     let ratio = wall.hirsel_num / wall.peer_num
-    if !positive(ratio)
-        || !((ratio < 1.0 && cycles.ratio > 1.0) || (ratio > 1.0 && cycles.ratio < 1.0)) {
+    let user = count_pair(mut r, row, wall.path, subject, "user_ns")
+    let system = count_pair(mut r, row, wall.path, subject, "system_ns")
+    let faults = count_pair(mut r, row, wall.path, subject, "minor_faults")
+    let cycle_split = match view cycles {
+        Some(c) => (ratio < 1.0 && c.ratio > 1.0) || (ratio > 1.0 && c.ratio < 1.0),
+        None => false,
+    }
+    let cpu_split = match (view user, view system) {
+        (
+            Some(u),
+            Some(s),
+        ) => (ratio > 1.0 && u.hirsel_minus_peer < 0 && s.hirsel_minus_peer > 0)
+            || (ratio < 1.0 && u.hirsel_minus_peer > 0 && s.hirsel_minus_peer < 0),
+        _ => false,
+    }
+    if !positive(ratio) || !(cycle_split || cpu_split) {
         return
     }
     let instructions = match counter(row, "instructions") {
@@ -66,7 +121,26 @@ fn work_vs_wall(mut r: Report, row: std.json.Json, x: Reading) {
             return
         }
     }
-    let mut reason = string.from("Cycles and wall time favor opposite arms.")
+    let mut reason = string.new()
+    if cycle_split {
+        string.push(mut reason, "Cycles and wall time favor opposite arms.")
+    }
+    let check = if cpu_split {
+        if cycle_split {
+            string.push(mut reason, " ")
+        }
+        let slower = if ratio > 1.0 {
+            "Hirsel"
+        } else {
+            "The peer"
+        }
+        string.push(
+            mut reason, "\(slower) took longer despite less user CPU and used more system CPU.",
+        )
+        "Alternate arm order and compare kernel profiles to locate the extra system CPU time."
+    } else {
+        "Compare paired user cycles, instructions and wall time."
+    }
     if x.refusal != "" {
         string.push(mut reason, " \(x.refusal).")
     }
@@ -79,24 +153,41 @@ fn work_vs_wall(mut r: Report, row: std.json.Json, x: Reading) {
             series: clone(x.series),
             wall: clone(wall),
             wall_ratio: ratio,
+            wall_hirsel_minus_peer_ms: wall.hirsel_num - wall.peer_num,
             cycles: cycles,
             instructions: instructions,
+            user_ns: user,
+            system_ns: system,
+            minor_faults: faults,
             reason: take reason,
-            next: "Repeat \(x.series.suite)/\(x.series.workload) on \(x.series.host) with both arms pinned to the same core at load1 < 0.25. Compare paired user cycles, instructions and wall time.",
+            next: "Repeat \(x.series.suite)/\(x.series.workload) on \(x.series.host) with both arms pinned to the same core at load1 < 0.25. \(check)",
         ),
     )
 }
 
 fn counter_md(mut out: String, c: Counter) {
     string.push(
-        mut out, " \(code(c.unit)) \(number(c.hirsel_num)) / \(number(c.peer_num)) = \(number(c.ratio)).",
+        mut out, " \(code(c.unit)) \(number(c.hirsel_num)) / \(number(c.peer_num)) = \(number(c.ratio)) (Δ \(number(c.hirsel_minus_peer))).",
     )
+}
+
+fn count_md(mut out: String, label: String, pair: Option[CountPair]) {
+    if let Some(p) = pair {
+        string.push(
+            mut out, " \(label) \(p.hirsel_num) / \(p.peer_num) (Δ \(p.hirsel_minus_peer)).",
+        )
+    }
 }
 
 fn work_md(mut out: String, xs: List[Divergence]) {
     string.push(mut out, "\n## Work vs wall time — diagnostic only (\(list.len(xs)))\n\n")
     if list.is_empty(xs) {
         string.push(mut out, "None.\n")
+    } else {
+        string.push(
+            mut out,
+            "Δ is Hirsel minus peer. Minor faults are counts only and do not establish cause.\n\n",
+        )
     }
     for x in xs {
         let s = view x.series
@@ -105,12 +196,17 @@ fn work_md(mut out: String, xs: List[Divergence]) {
             mut out, "- **\(x.owner)** · \(code(s.suite)) / \(code(s.workload)) · Hirsel / \(code(s.peer_name))  \n",
         )
         string.push(
-            mut out, "  Wall time (\(code(w.unit))) \(number(w.hirsel_num)) / \(number(w.peer_num)) = \(number(x.wall_ratio)).",
+            mut out, "  Wall time (\(code(w.unit))) \(number(w.hirsel_num)) / \(number(w.peer_num)) = \(number(x.wall_ratio)) (Δ \(number(x.wall_hirsel_minus_peer_ms)) ms).",
         )
-        counter_md(mut out, x.cycles)
+        if let Some(c) = view x.cycles {
+            counter_md(mut out, c)
+        }
         if let Some(i) = view x.instructions {
             counter_md(mut out, i)
         }
+        count_md(mut out, "User CPU (ns)", x.user_ns)
+        count_md(mut out, "System CPU (ns)", x.system_ns)
+        count_md(mut out, "Minor faults (count)", x.minor_faults)
         string.push(
             mut out, " \(x.reason)  \n  \(code(w.path)) row \(w.row) · \(code(w.hirsel_sha)) · \(code(x.id))  \n  Next — \(code(x.next))\n",
         )
