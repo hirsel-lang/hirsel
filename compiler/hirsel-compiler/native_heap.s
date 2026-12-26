@@ -345,8 +345,7 @@
     pop rbx
 
 .macro observe ptr, size, class, caller
-    mov ecx, OBSERVE
-    mov rcx, [rcx]
+    mov rcx, [OBSERVE]
     test rcx, rcx
     je .Lskip_trace\@
     sub rsp, 56
@@ -369,54 +368,47 @@
 .Lskip_trace\@:
 .endm
 
-# A worker finds its page by its thread pointer. The first worker's page has room for 128 hints,
-# each the address of an entry of WORKER_TIDS, open addressed by a hash of that pointer. A
-# hint serves only while its entry holds the pointer, so one left by a finished worker is passed
-# over. The page is new and zero for each dispatch.
-.equ HINTS, 3072
-.equ HINT_MASK, 127*8
-.equ HINT_HASH, 0x61c88647
-.equ HINT_SHIFT, 34
-
-# \dst is the heap state of the current thread: STATE on the boot thread, else the worker's own
-# page. A thread that is neither traps. Clobbers only \dst, \t1, \t2 and \t3. Only
-# \t1 may be rax: the reference check does not read the short forms of `and` and `cmp` with it.
-.macro load_state dst, t1, t2, t3
-    mov \dst, STATE
-    mov \t1, [\dst + MT_FLAG]
-    test \t1, \t1
-    je .Lstate_ok\@
-    xor \t1, \t1
-    mov \t1, qword ptr fs:[\t1]
-    cmp [\dst + BOOT_TID], \t1
-    je .Lstate_ok\@
-    mov \dst, [\dst + WORKER_STATES]
-    imul \t3, \t1, HINT_HASH
-    shr \t3, HINT_SHIFT
-.Lstate_probe\@:
-    and \t3, HINT_MASK
-    mov \t2, [\dst + \t3 + HINTS]
-    test \t2, \t2
-    je .Lstate_new\@
-    cmp [\t2], \t1
-    je .Lstate_hit\@
-    add \t3, 8
-    jmp .Lstate_probe\@
-    # The first lookup of a worker, or one whose hint another overwrote at the same moment.
-.Lstate_new\@:
-    mov \t2, STATE + WORKER_TIDS
-.Lstate_scan\@:
-    cmp [\t2], \t1
-    je .Lstate_found\@
-    add \t2, 8
-    cmp \t2, STATE + WORKER_STATES
-    jne .Lstate_scan\@
+# Dispatch registers fs:0 for the duration of a callback. Check four live slots per
+# group, so the first group needs neither a loop nor a shared hint. The boot thread
+# may have no TLS outside dispatch. Only dst and tid are changed.
+.macro worker_state dst, tid, boot
+    mov \tid, qword ptr fs:[0]
+    cmp [\dst + BOOT_TID], \tid
+    je \boot
+.Lgroup\@:
+    .irp slot, 0, 1, 2, 3
+    cmp [\dst + WORKER_TIDS + 8*\slot], \tid
+    je .Lfound\@_\slot
+    .endr
+    add \dst, 32
+    cmp \dst, STATE + WORKER_STATES - WORKER_TIDS
+    jne .Lgroup\@
     ud2
-.Lstate_found\@:
-    mov [\dst + \t3 + HINTS], \t2
-.Lstate_hit\@:
-    mov \dst, [\t2 + WORKER_STATES - WORKER_TIDS]
+    .irp slot, 3, 2, 1, 0
+.Lfound\@_\slot:
+    mov \dst, [\dst + WORKER_STATES + 8*\slot]
+    .if \slot
+    jmp .Lstate_ok\@
+    .endif
+    .endr
 .Lstate_ok\@:
+.endm
+
+.macro load_state dst, tid
+    mov \dst, STATE
+    cmp qword ptr [STATE + MT_FLAG], 0
+    je .Lready\@
+    worker_state \dst, \tid, .Lready\@
+.Lready\@:
+.endm
+
+# The live worker tag is 11 followed by the low six bits of the state page number.
+.macro check_owner page, tag, low, owner, trap
+    mov \tag, \page
+    shr \tag, 12
+    or \tag, 192
+    cmp \owner, \low
+    jne \trap
 .endm
 
 # The size of the blocks of \class, 129 or more. Clobbers rcx.
@@ -567,10 +559,23 @@
     mov [r8 + CACHE + 8], rdx
 .endm
 
+# Zero ends the list. Only links in 1..65535 fail this unsigned range check.
+.macro pop_free head
+    mov rdx, [rax + 8]
+    lea rcx, [rdx - 1]
+    cmp rcx, 65535
+    jae .Lnext_ok\@
+    ud2
+.Lnext_ok\@:
+    mov [\head], rdx
+.endm
+
 # rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
-.macro allocate charge, denied, caller=0, zero=1, grow=0
-    load_state rdi, rax, rcx, rdx
+.macro allocate charge, denied, caller=0, zero=1, grow=0, resolved=0
+    .if !\resolved
+    load_state rdi, rax
+    .endif
     add rsi, 15
     jc .Lalloc_ovf\@
     and rsi, -16
@@ -601,14 +606,7 @@
     mov rax, [r10]
     test rax, rax
     je .Lbump\@
-    mov rdx, [rax + 8]
-    test rdx, rdx
-    je .Lnext_ok\@
-    cmp rdx, 0x10000
-    jae .Lnext_ok\@
-    ud2
-.Lnext_ok\@:
-    mov [r10], rdx
+    pop_free r10
 .ifdef HIRSEL_DEBUG_HEAP
     debug_take r9
 .endif
@@ -662,14 +660,7 @@
     jmp .Lbump\@
 .Ltake\@:
     mov r9, rdx
-    mov rdx, [rax + 8]
-    test rdx, rdx
-    je .Ltake_next_ok\@
-    cmp rdx, 0x10000
-    jae .Ltake_next_ok\@
-    ud2
-.Ltake_next_ok\@:
-    mov [r10], rdx
+    pop_free r10
 .ifdef HIRSEL_DEBUG_HEAP
     debug_take r9
 .endif
@@ -861,17 +852,8 @@
     add r11, \charge
     mov r9d, DIRECT_CLASS
 .Lcommit\@:
-    mov rdx, [rdi + 40]
-    test rdx, rdx
-    jns .Ltag_done\@
-    mov r10, rdi
-    shr r10, 12
-    and r10, 63
-    or r10, 64
-    shl r10, 56
-    or rdx, r10
-.Ltag_done\@:
-    or r9, rdx
+    # Dispatch initializes the worker epoch with its complete owner tag.
+    or r9, [rdi + EPOCH - STATE]
     mov [rax], r9
     mov [rax + 8], \charge
     add rax, 16
@@ -886,6 +868,7 @@
     mov r8, rdi
     mov r10, rax
     flush_cache
+    mov rdi, r8
     mov rax, r10
 .Lallocated\@:
 .endm
@@ -1059,7 +1042,7 @@
 .endm
 
 # Only a release with give=1 looks whether to give pages back. The others count for it.
-.macro release known=0, give=0
+.macro release known=0, give=0, resolved=0, header=0, caller=0
     .if \known == 0
     test rdi, rdi
     je .Ldone\@
@@ -1069,32 +1052,42 @@
     debug_live rdi
 .endif
     mov rax, [rdi]
+    .if !\resolved
     mov r11d, STATE
-    mov rdx, [r11 + MT_FLAG]
-    test rdx, rdx
+    .endif
+    cmp qword ptr [STATE + MT_FLAG], 0
     je .Lrel_own\@
-    mov rcx, rax
-    shr rcx, 62
-    test rcx, rcx
-    je .Ldone\@
-    cmp rcx, 3
-    jne .Lrel_trap\@
-    load_state r11, rdx, rcx, r8
-    mov edx, STATE
-    cmp r11, rdx
+    movzx edx, byte ptr [rdi + 7]
+    cmp edx, 64
+    jb .Ldone\@
+    .if \resolved
+    cmp r11, STATE
     je .Lrel_trap\@
-    mov rcx, rax
-    shr rcx, 56
-    and rcx, 63
-    mov r8, r11
-    shr r8, 12
-    and r8, 63
-    cmp rcx, r8
-    jne .Lrel_trap\@
-    jmp .Lrel_own\@
-.Lrel_trap\@:
-    ud2
+    .else
+    worker_state r11, rdx, .Lrel_trap\@
+    .endif
+    check_owner r11, r8, r8b, [rdi+7], .Lrel_trap\@
 .Lrel_own\@:
+    .if \header
+    mov rcx, [OBSERVE]
+    or rcx, [rdi + 8]
+    jne .Lgeneric\@
+    movzx edx, al
+    cmp edx, HEADER_CLASS
+    jne .Lgeneric\@
+    movabs rcx, 0x7f000000000000ff
+    and rax, rcx
+    mov [rdi], rax
+    mov rcx, [r11 + HEADER_FREE]
+    mov [rdi + 8], rcx
+    mov [r11 + HEADER_FREE], rdi
+.ifdef HIRSEL_DEBUG_HEAP
+    mov eax, HEADER_CLASS
+    debug_kill
+.endif
+    jmp .Ldone\@
+.Lgeneric\@:
+    .endif
     mov rsi, rax
     movzx eax, al
     mov edx, DIRECT_CLASS
@@ -1107,16 +1100,13 @@
 .Lretire\@:
     lea rdx, [rdi + 16]
     mov r8d, 256
-    observe rdx, r8, r8, 0
+    observe rdx, r8, r8, \caller
     refund
     mov r10d, RETURN_CLASS
     cmp rax, r10
     jae .Llarge\@
-    mov r10, [rdi]
-    shr r10, 56
-    and r10, 127
-    shl r10, 56
-    or r10, rax
+    movabs r10, 0x7f000000000000ff
+    and r10, [rdi]
     mov [rdi], r10
     lea r10, [r11 + 8*rax + 64]
     mov rcx, [r10]
@@ -1204,6 +1194,8 @@
     mov rdi, r10
     mov rsi, rdx
     jmp .Lkeep\@
+.Lrel_trap\@:
+    ud2
 .Lreturn\@:
     mov eax, 11
     syscall
@@ -1262,31 +1254,15 @@
 
 .section .text.list_new,"ax"
     # A header has a fixed class and no charge, so a returned one needs no admission.
-    load_state rdi, rax, rcx, rdx
+    load_state rdi, rax
     mov rax, [rdi + HEADER_FREE]
     test rax, rax
     je .Lnew_header
-    mov rdx, [rax + 8]
-    test rdx, rdx
-    je .Lhdr_next_ok
-    cmp rdx, 0x10000
-    jae .Lhdr_next_ok
-    ud2
-.Lhdr_next_ok:
-    mov [rdi + HEADER_FREE], rdx
+    pop_free rdi+HEADER_FREE
 .ifdef HIRSEL_DEBUG_HEAP
     debug_take HEADER_CLASS
 .endif
-    mov r9, [rdi + 40]
-    test r9, r9
-    jns .Lhdr_tag_done
-    mov r10, rdi
-    shr r10, 12
-    and r10, 63
-    or r10, 64
-    shl r10, 56
-    or r9, r10
-.Lhdr_tag_done:
+    mov r9, [rdi + EPOCH - STATE]
     or r9, HEADER_CLASS
     xor edx, edx
     mov [rax], r9
@@ -1303,7 +1279,7 @@
     push r15
     mov esi, 24
     xor r15d, r15d
-    allocate r15, .Lnew_denied, 8
+    allocate r15, .Lnew_denied, 8, resolved=1
     finish .Lnew_denied, r15
 
 .section .text.map_alloc,"ax"
@@ -1388,20 +1364,20 @@
 
 .section .text.list_reserve,"ax"
     # With room for them, the items go in place and no register is saved.
-    mov eax, STATE
-    mov rax, [rax + MT_FLAG]
-    test rax, rax
-    jne .Lres_mt
+    mov r9d, STATE
+    cmp qword ptr [STATE + MT_FLAG], 0
+    je .Lres_go
+    worker_state r9, rax, .Lres_boot
+    check_owner r9, r10, r10b, [rdi-9], .Lres_trap
 .Lres_go:
-    mov r10, [rdi + 8]
+    mov rax, [rdi + 8]
     mov r11, [rdi + 16]
-    mov r9, r10
-    add r9, rdx
+    mov r10, rax
+    add r10, rdx
     jc .Lgrow
-    cmp r9, r11
+    cmp r10, r11
     ja .Lgrow
-    mov [rdi + 8], r9
-    mov rax, r10
+    mov [rdi + 8], r10
     mul rsi
     add rax, [rdi]
     xor edx, edx
@@ -1412,17 +1388,19 @@
     push r12
     push rbx
     mov r15, rdi
+    mov rdi, r9
+    mov r9, rax
     mov rbx, rdx
     mov r12, rsi
-    cmp r9, r10
+    cmp r10, r9
     jb .Loverflow
     mov r13, r11
     add r13, r13
     jnc .Ldoubled
     mov r13, -1
 .Ldoubled:
-    cmp r13, r9
-    cmovb r13, r9
+    cmp r13, r10
+    cmovb r13, r10
     cmp r13, r8
     cmovb r13, r8
     # Allocate by stride. Charge round8(capacity * logical width).
@@ -1430,9 +1408,7 @@
     mul r12
     jo .Loverflow
     mov rsi, rax
-    mov rax, r10
-    mul r12
-    mov r12, rax
+    imul r12, r9
     mov rax, r13
     mul rcx
     jo .Loverflow
@@ -1441,13 +1417,16 @@
     and rax, -8
     push rbx
     mov rbx, rax
-    allocate rbx, .Lrestore_denied, 40, zero=0, grow=1
+    allocate rbx, .Lrestore_denied, 40, zero=0, grow=1, resolved=1
     pop rbx
     mov r9, rax
     cmp rax, [r15]
     je .Linstall
+    mov r11, rdi
     mov rdi, rax
     mov rsi, [r15]
+    test rsi, rsi
+    je .Lfirst
     mov rcx, r12
     # Copy 32 bytes, whole words, then trailing bytes. Each borrow restores the rest.
     sub rcx, 32
@@ -1483,7 +1462,8 @@
     jne .Lcopy_tail
 .Lrelease:
     mov rdi, [r15]
-    release
+    release known=1, resolved=1
+.Lfirst:
     mov [r15], r9
 .Linstall:
     mov [r15 + 16], r13
@@ -1499,7 +1479,6 @@
     mov rax, rbx
     pop rbx
 .Lrefuse:
-    load_state rdi, rdx, rcx, rsi
     mov r11, [rdi + 24]
     not r11
     mov [rdi + CAUSE_REQ - STATE], rax
@@ -1507,26 +1486,11 @@
     jmp .Ldenied
 .Lgrown:
     finish .Ldenied, rbx, r12, r13, r15
-.Lres_mt:
-    load_state r9, rax, r10, r11
-    mov eax, STATE
-    cmp r9, rax
-    mov rax, [rdi - 16]
-    je .Lres_boot
-    mov r10, rax
-    shr r10, 62
-    cmp r10, 3
-    jne .Lres_trap
-    shr rax, 56
-    and rax, 63
-    shr r9, 12
-    and r9, 63
-    cmp rax, r9
-    je .Lres_go
 .Lres_trap:
     ud2
     # A worker's header has bit 63 set and is not the boot thread's to change either.
 .Lres_boot:
+    mov rax, [rdi - 16]
     test rax, rax
     jns .Lres_go
     jmp .Lres_trap
@@ -1544,31 +1508,17 @@
 .ifdef HIRSEL_DEBUG_HEAP
     debug_live r9-16
 .endif
+    load_state r11, rdx
     mov rdi, [r9]
-    release give=1
-    mov r11d, STATE
-    lea rdi, [r9 - 16]
-    mov rcx, [r11 + OBSERVE - STATE]
-    or rcx, [r11 + MT_FLAG]
-    or rcx, [rdi + 8]
-    jne .Lheader_slow
-    movzx eax, byte ptr [rdi]
-    cmp eax, HEADER_CLASS
-    jne .Lheader_slow
-    mov [rdi], rax
-    mov rcx, [r11 + HEADER_FREE]
-    mov [rdi + 8], rcx
-    mov [r11 + HEADER_FREE], rdi
-.ifdef HIRSEL_DEBUG_HEAP
-    debug_kill
-.endif
-.Lempty:
-    xor eax, eax
-    xor edx, edx
-    ret
-.Lheader_slow:
+    test rdi, rdi
+    je .Lheader
+    push r11
+    release known=1, give=1, resolved=1, caller=8
+    pop r11
+.Lheader:
     mov rdi, r9
-    release known=1
+    release known=1, resolved=1, header=1
+.Lempty:
     xor eax, eax
     xor edx, edx
     ret
@@ -1915,7 +1865,7 @@
 # idle_return(): a program with nothing to do gives back what it holds past its charge,
 # within the same allowance.
 .section .text.idle_return,"ax"
-    load_state r11, rdx, rcx, r8
+    load_state r11, rdx
     mov rdx, [r11 + FREED]
     give_back times=0
     xor eax, eax
