@@ -25,10 +25,10 @@ export const controls = {
     '  return state && intact(state) ? {state, reset: false}',
     '  if (state) state.directory = Object.keys(state.streams);\n  return state ? {state, reset: false}'), 'lanes'],
   send_then_commit: ['commit_before_send', text => {
-    const send = 'for (const frame of window.frames(saved, room => access.cursors(room, false))) host.send(frame);';
-    const patch = '    const committed = host.patch(records, edits);\n    return committed === true ? commit() : committed.then(ok => ok ? commit() : undefined);';
-    return replace(replace(text, send, ''), patch, '    ' + send.replace('saved', 'starts') + '\n' + patch);
-  }, 'ordered-store'],
+    const send = 'for (const frame of window.frames(saved, room => this.cursors(room, false))) this.host.send(frame);';
+    const patch = '      const committed = this.host.patch(records, edits);\n      return committed === true ? commit() : committed.then(ok => ok ? commit() : undefined);';
+    return replace(replace(text, send, ''), patch, '      ' + send.replace('saved', 'starts') + '\n' + patch);
+  }, 'ordered'],
   settle_each_reply: ['adjacent_replies_share_a_durable_completion', text => replace(text,
     '      adjacent.push(frame);',
     '      adjacent.push(frame);\n      const settled = receive.settle(adjacent);\n      if (settled instanceof Promise) return settled.then(() => { empty(adjacent); return this.drain(batch, i + 1); });\n      empty(adjacent);'), 'inbox', /adjacent_replies_share_a_durable_completion/],

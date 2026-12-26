@@ -33,15 +33,20 @@ class QueueItem implements Item {
   get key(): string { return this.keyCache ??= queueKey(this.record.queue, this.record.order); }
 }
 
+export type ClaimPhase = 'claiming' | 'owned' | 'blocked' | 'retired';
+export interface ClaimAuth {
+  readonly ledger: MemoryLedger; readonly epoch: number; readonly caller: Caller | null;
+  readonly history: StoreId; readonly branch: number;
+}
 export interface Claim {
-  queue: Queue; record: StreamRecord & {ordered: QueueHeader}; owned: boolean;
-  authLedger?: MemoryLedger; authEpoch: number; authCaller?: Caller | null; authHistory?: StoreId; authBranch: number;
-  handle?: bigint; blocked?: boolean; cursor?: bigint; reported?: bigint; retired?: boolean; unconfirmed?: bigint;
-  issueStamp: number; issueAllocated?: bigint;
-  replyStamp: number; replyThrough?: bigint;
+  readonly queue: Queue; record: StreamRecord & {ordered: QueueHeader}; phase: ClaimPhase;
+  auth: ClaimAuth | undefined; handle: bigint | undefined;
+  cursor: bigint | undefined; reported: bigint | undefined; unconfirmed: bigint | undefined;
+  issueStamp: number; issueAllocated: bigint | undefined;
+  replyStamp: number; replyThrough: bigint | undefined;
   // The last item of the contiguous issued prefix. A retry reopens a hole.
-  dispatched?: Item;
-  onceInFlight?: Item;
+  dispatched: Item | undefined;
+  onceInFlight: Item | undefined;
 }
 export interface Issued {id: bigint; claim: Claim; item: Item; position: bigint; bytes: bigint; bytesNum?: number; once: boolean; seenStamp: number}
 export interface ReplySettlement { claim: Claim; item: Item; outcome: OwedDelivery['outcome']; version?: bigint; group?: number }
@@ -335,9 +340,9 @@ export class Queues {
       for (let bits = words[w]; bits; bits &= bits - 1) {
         const queue = owned[w * 32 + 31 - Math.clz32(bits & -bits)], claim = queue.claim;
         const first = queue.items.first;
-        if (first?.durable && !(claim && !claim.retired && idle(claim))) {
+        if (first?.durable && !(claim && claim.phase !== 'retired' && idle(claim))) {
           queues.push(queue);
-          if (!claim || claim.retired) needsClaim.push(queue);
+          if (!claim || claim.phase === 'retired') needsClaim.push(queue);
         }
         if (first?.record.delivery) { owed ??= []; for (const item of queue.items) { if (!item.record.delivery) break; owed.push(item); } }
       }

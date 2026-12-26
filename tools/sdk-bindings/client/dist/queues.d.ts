@@ -22,29 +22,31 @@ export interface Item {
     issueWhenStored?: true;
     memorySlot?: MemorySlot;
 }
+export type ClaimPhase = 'claiming' | 'owned' | 'blocked' | 'retired';
+export interface ClaimAuth {
+    readonly ledger: MemoryLedger;
+    readonly epoch: number;
+    readonly caller: Caller | null;
+    readonly history: StoreId;
+    readonly branch: number;
+}
 export interface Claim {
-    queue: Queue;
+    readonly queue: Queue;
     record: StreamRecord & {
         ordered: QueueHeader;
     };
-    owned: boolean;
-    authLedger?: MemoryLedger;
-    authEpoch: number;
-    authCaller?: Caller | null;
-    authHistory?: StoreId;
-    authBranch: number;
-    handle?: bigint;
-    blocked?: boolean;
-    cursor?: bigint;
-    reported?: bigint;
-    retired?: boolean;
-    unconfirmed?: bigint;
+    phase: ClaimPhase;
+    auth: ClaimAuth | undefined;
+    handle: bigint | undefined;
+    cursor: bigint | undefined;
+    reported: bigint | undefined;
+    unconfirmed: bigint | undefined;
     issueStamp: number;
-    issueAllocated?: bigint;
+    issueAllocated: bigint | undefined;
     replyStamp: number;
-    replyThrough?: bigint;
-    dispatched?: Item;
-    onceInFlight?: Item;
+    replyThrough: bigint | undefined;
+    dispatched: Item | undefined;
+    onceInFlight: Item | undefined;
 }
 export interface Issued {
     id: bigint;

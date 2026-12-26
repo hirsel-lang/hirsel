@@ -860,17 +860,17 @@ test('owned frames and the native writer share pending cursors but never share t
   const {OrderedDispatch} = await import(`${sdk.dir}/ordered.js`);
   const dispatch = new OrderedDispatch({}, true);
   dispatch.open({hi: 0n, lo: 0n}, 0, {positions: 4});
-  const claim = handle => ({handle, cursor: 0n, record: {ordered: {epoch: 1n, allocated: 1n}}});
+  const claim = handle => ({handle, phase: handle === undefined ? 'claiming' : 'owned', cursor: 0n, record: {ordered: {epoch: 1n, allocated: 1n}}});
   const busy = {...claim(1n), dispatched: {inFlight: 0n}}, waiting = claim(undefined);
   dispatch.claimList.push(busy, waiting, claim(3n), claim(4n));
-  dispatch.storedAccess.markCursors();
+  dispatch.markCursors();
   assert.deepEqual(dispatch.cursors(0, false), []);
   const owned = dispatch.cursors(1, true);
   assert.deepEqual(owned, [{handle: 3n, epoch: 1n, through: 0n}]);
   assert.equal(dispatch.fillCursors(4, true), 1);
   assert.equal(dispatch.cursorBuffer[0].handle, 4n);
   assert.deepEqual(dispatch.cursors(4, true), []);
-  waiting.handle = 2n;
+  waiting.handle = 2n; waiting.phase = 'owned';
   assert.equal(dispatch.fillCursors(4, false), 2);
   assert.deepEqual(dispatch.cursorBuffer.map(row => row.handle), [1n, 2n]);
   assert.deepEqual(owned, [{handle: 3n, epoch: 1n, through: 0n}]);
@@ -981,4 +981,262 @@ test('default-age sweep expires waiting intents in order, re-arms for later inte
   }], none, none]});
   assert.deepEqual(await dispatched, {tag: 'Returned', value: 1});
   assert.equal(Object.keys((await storage.read()).queue).length, 2);
+});
+
+test('Claim phase transitions cover blocked, retired, stale Revoked and managed unconfirmed cursor flush', async () => {
+  const {OrderedDispatch} = await import(`${sdk.dir}/ordered.js`);
+  const history = {hi: 0n, lo: 0n}, caller = {issuer: 1, subject: new Uint8Array(16)};
+  const streamId = {t: 1n, n: 2n}, stream = sdk.streamHex(streamId);
+  const makeQueue = (token, items) => {
+    const fifo = new Fifo();
+    for (const item of items) fifo.add(item);
+    return {token, stream, lease: {lost: new Promise(() => {}), release: async () => {}}, items: fifo, records: items.length, width: 1};
+  };
+  const makeHarness = ({managed = false, items = [], allocated = 1n, settled = 0n, genesis = false} = {}) => {
+    const retries = [], capacities = [], recovered = [], published = [];
+    let failed = 0, pumps = 0;
+    const queue = makeQueue(1n, items);
+    for (const item of items) item.queue = queue;
+    const streamRecord = {id: streamId, caller, next: 0n, retired: false, minter: 1n, sent: true,
+      ordered: {token: 1n, epoch: 1n, genesis, history, branch: 0, settled, allocated}};
+    const state = {
+      caller, nextDelivery: 0n,
+      stream: name => name === stream ? streamRecord : undefined,
+      intent: key => items.find(i => i.key === key)?.record,
+      nextDeliveryUnit(extra = 0) { const u = this.nextDelivery; this.nextDelivery += BigInt(extra + 1); return u; },
+    };
+    const host = {
+      managed, canResume: () => true, caller: () => caller, now: () => 100n, clock: () => 100, deadline: () => 5000,
+      current: () => true, gone: () => false, shareRequest: () => false, pump: () => { pumps++; },
+      releaseLedger() {}, acquireLedger: () => undefined,
+      rows: fn => fn(state), patch: () => true, send() {},
+      retry(ms, fn) { retries.push({ms, fn}); },
+      fail: async () => { failed++; }, fence: async () => {},
+      capacity(s, p, req, rep) { capacities.push({s, p, req, rep}); },
+      recovered(unit) { recovered.push(unit); return true; },
+      resubscribe: async () => {}, undecided() {},
+      queues: {
+        allBusy: false, directDispatch: true,
+        owned: () => [queue], updateScan() {},
+        collectDispatch(out, needs) {
+          const owed = [];
+          for (const item of queue.items) if (item.record.delivery) owed.push(item);
+          if (owed.length) return owed;
+          out.push(queue);
+          if (!queue.claim || queue.claim.phase === 'retired') needs.push(queue);
+        },
+        settleItem: () => true, present() {}, publish(item, outcome) { published.push({item, outcome}); },
+        applySettlement(item, edits) { if (edits[item.key] === null) queue.items.delete(item); },
+      },
+    };
+    const dispatch = new OrderedDispatch(host, false);
+    dispatch.open(history, 0, {positions: 8});
+    const claim = {
+      queue, record: structuredClone(streamRecord), phase: 'claiming', auth: {ledger: {}, epoch: 0, caller, history, branch: 0},
+      handle: undefined, cursor: undefined, reported: settled, unconfirmed: undefined,
+      issueStamp: 0, issueAllocated: undefined, replyStamp: 0, replyThrough: undefined, dispatched: undefined, onceInFlight: undefined,
+    };
+    queue.claim = claim; dispatch.claimList.push(claim); dispatch.claiming = claim;
+    return {dispatch, host, queue, claim, streamRecord, retries, capacities, recovered, published, get failed() { return failed; }, get pumps() { return pumps; }};
+  };
+
+  // claiming -> blocked (TooEarly) and retry clears owner
+  const h1 = makeHarness();
+  await h1.dispatch.control({tag: 'QueueReady', values: [streamId, 1n, {tag: 'TooEarly', value: 140n}]});
+  assert.equal(h1.claim.phase, 'blocked');
+  assert.equal(h1.claim.auth, undefined);
+  assert.equal(h1.retries.length, 1);
+  assert.equal(h1.retries[0].ms, 40);
+  h1.retries[0].fn();
+  assert.equal(h1.queue.claim, undefined);
+  assert.equal(h1.failed, 0);
+
+  // claiming -> blocked (QueueCapacity)
+  const h2 = makeHarness();
+  await h2.dispatch.control({tag: 'QueueReady', values: [streamId, 1n, {tag: 'QueueCapacity', values: [1n, 10n, 20n]}]});
+  assert.equal(h2.claim.phase, 'blocked');
+  assert.equal(h2.claim.auth, undefined);
+  assert.equal(h2.capacities.length, 1);
+  assert.equal(h2.failed, 0);
+
+  // claiming -> retired (HistoryMissing)
+  const item3 = {key: 'k0', durable: true, once: false, call: {}, record: {queue: 1n, key: 'q', order: 0n, intent: 1n, caller, want, args: bytes(1), at: 1, position: 1n, sent: true}};
+  const h3 = makeHarness({items: [item3]});
+  await h3.dispatch.control({tag: 'QueueReady', values: [streamId, 1n, {tag: 'HistoryMissing'}]});
+  assert.equal(h3.claim.phase, 'retired');
+  assert.equal(h3.claim.auth, undefined);
+  assert.equal(h3.claim.record.retired, true);
+  assert.equal(item3.record.delivery.outcome.tag, 'LocallyUnknown');
+  assert.equal(h3.failed, 0);
+
+  // Revoked on stale claim does NOT evict a replacement claiming owner; Revoked on active owner does
+  const h4 = makeHarness();
+  await h4.dispatch.control({tag: 'QueueReady', values: [streamId, 1n, {tag: 'Owned', values: [7n, {tag: 'Some', value: 0n}, {tag: 'Some', value: 1n}]}]});
+  assert.equal(h4.claim.phase, 'owned');
+  assert.equal(h4.claim.handle, 7n);
+  const fakeItem = {inFlight: 99n};
+  const replacement = {...h4.claim, phase: 'claiming', handle: undefined};
+  h4.queue.claim = replacement;
+  h4.dispatch.sends.add({id: 99n, claim: h4.claim, item: fakeItem, position: 1n, bytes: 10n, bytesNum: 10, once: false, seenStamp: 0});
+  await h4.dispatch.control({tag: 'Revoked', value: 99n});
+  assert.equal(h4.queue.claim, replacement);
+  h4.queue.claim = h4.claim;
+  h4.dispatch.sends.add({id: 100n, claim: h4.claim, item: fakeItem, position: 1n, bytes: 10n, bytesNum: 10, once: false, seenStamp: 0});
+  await h4.dispatch.control({tag: 'Revoked', value: 100n});
+  assert.equal(h4.queue.claim, undefined);
+  assert.equal(h4.failed, 0);
+
+  // Managed owned -> retired at unconfirmed preserves handle/cursor flush and owed receipt
+  const item5 = {key: 'k1', durable: true, once: false, call: {}, record: {queue: 1n, key: 'q', order: 1n, intent: 2n, caller, want, args: bytes(5), at: 1, position: 1n}};
+  const h5 = makeHarness({managed: true, items: [item5], settled: 0n, allocated: 1n});
+  await h5.dispatch.control({tag: 'QueueReady', values: [streamId, 1n, {tag: 'Owned', values: [9n, {tag: 'Some', value: 0n}, {tag: 'Some', value: 0n}]}]});
+  assert.equal(h5.claim.phase, 'owned');
+  assert.equal(h5.claim.unconfirmed, 1n);
+  h5.claim.cursor = 0n; h5.dispatch.markCursors();
+  await h5.dispatch.pump({availableCallsNum: 8, availableBytesNum: 65536, frameMax: 65536, argumentMax: 65524, itemMax: 65524});
+  assert.equal(h5.claim.phase, 'retired');
+  assert.equal(h5.claim.handle, 9n);
+  assert.deepEqual(h5.dispatch.cursors(4, false), [{handle: 9n, epoch: 1n, through: 0n}]);
+  assert.equal(item5.record.delivery.outcome.tag, 'LocallyUnknown');
+  await h5.dispatch.pump({availableCallsNum: 8, availableBytesNum: 65536, frameMax: 65536, argumentMax: 65524, itemMax: 65524});
+  assert.equal(h5.recovered.length, 1);
+  assert.equal(h5.queue.items.size, 0);
+  assert.equal(h5.failed, 0);
+});
+
+test('memory and async Storage stay in parity including managedScope validation fail-closed', async t => {
+  const asyncStorage = inner => ({
+    version: inner.version,
+    async read() { await Promise.resolve(); return inner.read(); },
+    async write(state) { await Promise.resolve(); return inner.write(state); },
+    async patch(scope, streams, queue) { await Promise.resolve(); return inner.patch(scope, streams, queue); },
+    async lock(name, wait) { await Promise.resolve(); return inner.lock(name, wait); },
+    async readImage(k) { await Promise.resolve(); return inner.readImage(k); },
+    async writeImage(k, v) { await Promise.resolve(); return inner.writeImage(k, v); },
+    async deleteImage(k) { await Promise.resolve(); return inner.deleteImage(k); },
+    async clearImages() { await Promise.resolve(); return inner.clearImages(); },
+  });
+  const reply = ({handle, epoch, position, send_id, arg}) =>
+    ({handle, epoch, position, send_id, result: {tag: 'Decided', value: {tag: 'Returned', value: arg}}});
+
+  // 1. Happy-path parity across single + multi-row adjacent replies
+  const runSequence = async storage => {
+    const {client, calls, emit} = await openOrdered(t, [want], 8, undefined, undefined, storage);
+    const p1 = client.call(want, bytes(10), raw => raw[0]);
+    await t.waitFor(() => assert.equal(calls.length, 1));
+    emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], [reply(calls[0])], none, none]});
+    const r1 = await p1;
+    const p2 = client.call(want, bytes(20), raw => raw[0]);
+    const p3 = client.call(want, bytes(30), raw => raw[0]);
+    await t.waitFor(() => assert.equal(calls.length, 3));
+    emit({tag: 'Batch', values: [2n, {tag: 'Holder'}, 0n, [], [], [], [reply(calls[1]), reply(calls[2])], none, none]});
+    const [r2, r3] = await Promise.all([p2, p3]);
+    const saved = await storage.read();
+    const header = Object.values(saved.streams).find(s => s.ordered).ordered;
+    await client.close();
+    return {results: [r1, r2, r3], queueSize: Object.keys(saved.queue).length, settled: header.settled, allocated: header.allocated};
+  };
+  const memOut = await runSequence(new sdk.MemoryStorage());
+  const asyncOut = await runSequence(asyncStorage(new sdk.MemoryStorage()));
+  assert.deepEqual(memOut, asyncOut);
+  assert.deepEqual(memOut, {
+    results: [{tag: 'Returned', value: 10}, {tag: 'Returned', value: 20}, {tag: 'Returned', value: 30}],
+    queueSize: 0, settled: 2n, allocated: 2n,
+  });
+
+  // 2. managedScope tamper fails closed identically on BOTH MemoryStorage and async Storage (settle & issue)
+  for (const useAsync of [false, true]) {
+    const inner = new sdk.MemoryStorage();
+    const storage = useAsync ? asyncStorage(inner) : inner;
+    const {client, calls, emit} = await openOrdered(t, [want], 8, undefined, undefined, storage);
+    const p1 = client.call(want, bytes(7), raw => raw[0]);
+    await t.waitFor(() => assert.equal(calls.length, 1));
+    const snap = await inner.read();
+    const [key, row] = Object.entries(snap.queue)[0];
+    assert.equal(await inner.patch(snap, {}, {[key]: {...row, managedScope: 'tampered-scope'}}), true);
+    const before = await inner.read();
+    const settled = Promise.allSettled([p1]);
+    emit({tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], [reply(calls[0])], none, none]});
+    await t.waitFor(() => assert.equal(client.state, 'Incompatible'));
+    assert.deepEqual(await inner.read(), before);
+    await client.close();
+    assert.notEqual((await settled)[0].value?.tag, 'Returned');
+  }
+});
+
+test('MemoryLedger issueSingle and 1-row direct adjacent settle stay synchronous with zero Promises', async () => {
+  const {OrderedDispatch} = await import(`${sdk.dir}/ordered.js`);
+  const storage = new sdk.MemoryStorage(), state = sdk.fresh(1n);
+  const history = {hi: 0n, lo: 0n}, caller = {issuer: 1, subject: new Uint8Array(16)};
+  const streamId = {t: 1n, n: 3n}, stream = sdk.streamHex(streamId);
+  state.caller = caller;
+  state.directory.push(stream);
+  state.streams[stream] = {id: streamId, caller, next: 0n, retired: false, minter: 1n, sent: false,
+    ordered: {token: 1n, epoch: 1n, genesis: false, history, branch: 0}};
+  await storage.write(state);
+  const lease = await storage.lock('install', true);
+  try {
+    const ledger = storage[sdk.memoryLedger](state);
+    const record = {queue: 1n, key: 'q', order: 0n, intent: 42n, caller, want, args: bytes(9), at: 1};
+    const slot = ledger.admitOne(record, false);
+    const fifo = new Fifo();
+    const queue = {token: 1n, stream, lease, items: fifo, records: 1, width: 1};
+    const item = {record, key: sdk.queueKey(1n, 0n), queue, call: {}, durable: true, once: false, memorySlot: slot};
+    fifo.add(item);
+    let sentOne = 0, directSettled = 0, dispatchedOne = 0, forgotten = 0, spent = 0;
+    const host = {
+      managed: false, canResume: () => true, caller: () => caller, now: () => 10n, clock: () => 10, deadline: () => 5000,
+      current: () => true, gone: () => false, shareRequest: () => false, pump() {},
+      acquireLedger: () => ledger, releaseLedger() {},
+      sendOrderedOne() { sentOne++; },
+      queues: {
+        allBusy: false, directDispatch: true, owned: () => [queue], updateScan() {},
+        dispatchedOne() { dispatchedOne++; },
+        retainedFailure: () => null,
+        forgetMemoryDirect() { forgotten++; },
+      },
+    };
+    const dispatch = new OrderedDispatch(host, false);
+    dispatch.open(history, 0, {positions: 8});
+    const claim = {
+      queue, record: state.streams[stream], phase: 'owned', auth: undefined, handle: 5n,
+      cursor: undefined, reported: undefined, unconfirmed: undefined,
+      issueStamp: 0, issueAllocated: undefined, replyStamp: 0, replyThrough: undefined, dispatched: undefined, onceInFlight: undefined,
+    };
+    queue.claim = claim; dispatch.claimList.push(claim);
+    const win = {
+      availableCallsNum: 8, availableBytesNum: 65536, frameMax: 65536, argumentMax: 65524, itemMax: 65524,
+      nextSend: 0n, spendOrdered() { spent++; },
+    };
+    const pumped = dispatch.pump(win);
+    assert.equal(pumped, undefined);
+    assert.equal(sentOne, 1);
+    assert.equal(dispatchedOne, 1);
+    assert.equal(spent, 1);
+    assert.equal(item.record.position, 0n);
+
+    const frame = {tag: 'Batch', values: [1n, {tag: 'Holder'}, 0n, [], [], [], [{
+      handle: 5n, epoch: 1n, position: 0n, send_id: 0n,
+      result: {tag: 'Decided', value: {tag: 'Returned', value: bytes(9)}},
+    }], none, none]};
+    const settled = dispatch.adjacent([frame], () => { throw new Error('directOne should bypass publish'); }, () => { directSettled++; });
+    assert.equal(settled, true);
+    assert.equal(directSettled, 1);
+    assert.equal(forgotten, 1);
+    assert.equal(claim.record.ordered.settled, 0n);
+    assert.equal(claim.cursor, 0n);
+    assert.equal(slot.live, false);
+
+    // Tampered managedScope on a MemoryLedger slot fails closed on issueSingle
+    let failed = 0;
+    host.fail = async () => { failed++; };
+    const record2 = {queue: 1n, key: 'q', order: 1n, intent: 43n, caller, want, args: bytes(8), at: 1, managedScope: 'scope-a'};
+    const slot2 = ledger.admitOne(record2, false);
+    slot2.managedScope = 'scope-b';
+    const item2 = {record: record2, key: sdk.queueKey(1n, 1n), queue, call: {}, durable: true, once: false, memorySlot: slot2};
+    fifo.delete(item); fifo.add(item2);
+    await dispatch.pump(win);
+    assert.equal(failed, 1);
+    assert.equal(sentOne, 1);
+  } finally { await lease.release(); }
 });
