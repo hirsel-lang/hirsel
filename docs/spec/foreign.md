@@ -548,14 +548,17 @@ table, and its reached functions. The table is the number of rows and then each 
 ascending order of target, as the target text, the 32-byte pin, the byte length as a
 number, and the row's system libraries: their number and then each name as a text, in
 ascending order. The thread byte and the rows, without the count between them, are exactly
-the bytes FFI-9's archive-set digest is taken over. The reached
+the bytes FFI-9's archive-set digest is taken over. A `System` leaf uses tag 5 and
+the canonical FFI-9 table in place of the archive provider and its rows. It contributes
+no archive object or pin. The reached
 functions are their number and then each function, in strictly ascending order of identity
 encoding, as that encoding and its PROG-9 header text `S` as a text. So a reader with no
 source recomputes every foreign function's address from the leaf, and selects the row for
 the recipe's target from it. The **foreign archives** part lists the distinct pins selected for
 the recipe's target by its leaves and by every entry `Foreign` binding, each as its SHA-256
-and byte length, in strictly ascending order of hash. A binding selects the pinned archive
-of its interface whether or not the entry reaches a call to it. Only reach places functions
+and byte length, in strictly ascending order of hash. A reached archive-backed interface selects its pinned archive.
+A reached System interface binds the recipe target and reached addresses as specified in
+[Launch](launch.md#release-recipe-and-host-assembly). Only reach places functions
 in leaves. An archive's bytes are an object of the code store, named
 by that SHA-256, and they are transferred, reserved, collected and reassembled as the
 recipe's other objects are. [Launch](launch.md#release-recipe-and-host-assembly) defines the
@@ -1051,7 +1054,8 @@ reused. Archive pins do not make native results deterministic. A build runs no n
 ### FFI-9: Foreign code in addresses and revisions
 
 A foreign function has no checked IR. Its code address ([PROG-10](programs.md#prog-10-code-addresses))
-is `H("hirsel.code-foreign.v1", e ‖ s ‖ x ‖ a)`. `e` is its identity encoding, and `s` its
+is `H(domain, e ‖ s ‖ x ‖ a)`. The domain is `hirsel.code-foreign.v1` for Native and
+`hirsel.code-system.v1` for System. `e` is its identity encoding, and `s` its
 PROG-9 header text `S` as a text. `x` is its C symbol or local thunk name as a text.
 For `Native`, `a` is the module's
 **archive-set digest**: SHA-256 over the module's thread declaration, as the foreign leaf's
@@ -1065,8 +1069,12 @@ is the same on every target, and it changes when any target's archive changes, w
 added, when a row's system libraries change, or when the header, the prefix or the thread
 declaration changes. A revision names the code a call runs on every
 target, so adding a musl row changes the revisions of the functions that reach that module.
-For `System`, `a` is SHA-256 of byte 5, the thread byte (0 for Any, 1 for Own,
-2 for Initial) and the counted target table. Each row encodes target text, a counted
+For `System`, `a` is SHA-256 of the literal bytes `hirsel.system-provider.v1`, four
+length-prefixed lowercase SHA-256 hex texts and the provider table. In order, the
+digests cover `system-abi.json`, `system-libraries.json`, the Linux `lists.sha256`
+and the Darwin `lists.sha256`. The catalog covers direct calls, indirect calls and
+callback contracts. The provider table starts with byte 5, the thread byte (0 for Any,
+1 for Own, 2 for Initial) and the counted target table. Each row encodes target text, a counted
 list of library texts and a counted list of (local name text, binding ID text) pairs.
 Counts and text lengths use unsigned LEB128 and FFI-2 determines the ordering.
 Changing a binding on any target changes the revision. Reordering rows does not.

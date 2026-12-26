@@ -16,6 +16,11 @@ fn foreign_code(
     code: ForeignCode,
     prefix: String,
 ) -> Result[Bytes, AdmissionError] {
+    if let System(..) = view code {
+        return Ok(pin_bytes(std
+            .sha256
+            .hash(source.system_plan.provider_bytes(list.slice(raw, start - 1, end)))))
+    }
     if let Wasm(module: pin, imports: _) = view code {
         let mut at = start + 32
         let _ = number(raw, mut at)?
@@ -72,6 +77,9 @@ fn foreign_address(
     let name = foreign_name(id.definition)?
     let mut symbol = "\(prefix)\(name)"
     let mut domain = "hirsel.code-foreign.v1"
+    if let System(..) = view code {
+        domain = "hirsel.code-system.v1"
+    }
     if let Wasm(module: _, imports: table) = view code {
         domain = "hirsel.code-contained.v2"
         for pair in table.exports {
@@ -120,6 +128,7 @@ fn unused_archive(recipe: Recipe, mut d: Debit) -> Result[Option[Inline[u8, 32]]
     let mut used = filled(n, 0)
     for leaf in recipe.foreign_modules {
         match leaf.code {
+            System(..) => {},
             Wasm(module: obj, imports: _) => require_archive(recipe, obj, mut used)?,
             Native(thread: _, targets: rows) => {
                 let mut found = false
@@ -139,7 +148,7 @@ fn unused_archive(recipe: Recipe, mut d: Debit) -> Result[Option[Inline[u8, 32]]
         }
     }
     for g in recipe.launch.grants {
-        if let ForeignGrant(archive: Some(obj), ..) = view g {
+        if let ForeignGrant(binding: ArchiveBinding(obj), ..) = view g {
             require_archive(recipe, obj, mut used)?
         }
     }
@@ -178,9 +187,17 @@ fn foreign_index(r: Recipe, mut d: Debit) -> Result[ForeignIndex, AdmissionError
         }
         row(mut d, i, 24)?
         list.push(mut entries.headers, list.new())
+        let mut roles: source.foreign_header.Roles = []
         for j in 0u64 .. list.len(leaf.functions) {
-            let (_, header) = view leaf.functions[j]
+            let (id, header) = view leaf.functions[j]
             let abi = foreign_header(header, leaf.code, mut d)?
+            if let System(thread: thread, targets: targets) = view leaf.code {
+                if j != 0 && entries.headers[i][0].interface != abi.interface {
+                    return Error(Binding("one System module has different interfaces"))
+                }
+                let name = foreign_name(id.definition)?
+                system_slot(abi, targets, r.launch.target, name, thread, mut roles)?
+            }
             list.push(mut entries.headers[i], take abi)
             edges(mut d, 1)?
             charge(mut d, 192)?
@@ -290,33 +307,32 @@ fn grant_interface(path: String) -> Result[String, AdmissionError] {
     Ok(result.unwrap(string.from_utf8(take out)))
 }
 
-fn same_archive(a: Option[ObjectRef], b: Option[ObjectRef]) -> bool {
-    let Some(first) = view a else {
-        return !option.is_some(b)
+fn same_binding(a: ForeignBinding, b: ForeignBinding) -> bool {
+    match (view a, view b) {
+        (Unbound, Unbound) => true,
+        (ArchiveBinding(x), ArchiveBinding(y)) => x.hash == y.hash && x.len == y.len,
+        (SystemBinding(x), SystemBinding(y)) => x == y,
+        _ => false,
     }
-    let Some(second) = view b else {
-        return false
-    }
-    first.hash == second.hash && first.len == second.len
 }
 
-fn archive_grants(r: Recipe, mut d: Debit) -> Result[(), AdmissionError] {
+fn provider_grants(r: Recipe, foreign: ForeignIndex, mut d: Debit) -> Result[(), AdmissionError] {
     let held = d.decoded
     let grants = view r.launch.grants
     charge(mut d, list.len(grants) * 97)?
     let mut names: Map[String, u64] = map.new()
     let mut used = filled(list.len(grants), 0)
     for i in 0u64 .. list.len(grants) {
-        let ForeignGrant(interface, archive) = view grants[i] else {
+        let ForeignGrant(interface, binding) = view grants[i] else {
             continue
         }
         charge(mut d, 3 * string.byte_len(interface))?
         let key = grant_interface(interface)?
         if let Some(first) = map.get(names, key) {
-            let ForeignGrant(archive: first_archive, ..) = view grants[first] else {
+            let ForeignGrant(binding: first_binding, ..) = view grants[first] else {
                 continue
             }
-            if !same_archive(first_archive, archive) {
+            if !same_binding(first_binding, binding) {
                 return Error(Binding("one foreign interface has different archive grants"))
             }
             used[i] = 1
@@ -324,46 +340,53 @@ fn archive_grants(r: Recipe, mut d: Debit) -> Result[(), AdmissionError] {
             map.insert(mut names, take key, i)
         }
     }
-    let prefix = "(core@1/core/Foreign["
-    for leaf in r.foreign_modules {
-        let mut selected: Option[ObjectRef] = None
+    for k in 0u64 .. list.len(r.foreign_modules) {
+        let leaf = view r.foreign_modules[k]
+        let mut selected = Unbound
         match leaf.code {
+            System(..) => {
+                selected = SystemBinding(std
+                    .sha256
+                    .hash(source.system_plan.grant_bytes(r.launch.target, leaf.addresses)))
+            },
             Wasm(module: pin, imports: _) => {
-                selected = Some(clone(pin))
+                selected = ArchiveBinding(clone(pin))
             },
             Native(thread: _, targets: rows) => {
                 for item in rows {
                     if item.target == r.launch.target {
-                        selected = Some(clone(item.archive))
+                        selected = ArchiveBinding(clone(item.archive))
                     }
                 }
             },
         }
-        for f in leaf.functions {
-            let (_, header) = view f
-            let Some(end) = std.string.find(header, 0, "]") else {
-                return Error(Binding("invalid foreign function header"))
-            }
-            if !std.string.starts_with(header, prefix) || end <= string.byte_len(prefix) {
-                return Error(Binding("invalid foreign function header"))
-            }
-            let key = string.slice(header, string.byte_len(prefix), end)
+        for header in foreign.headers[k] {
+            let key = view header.interface
             let Some(i) = map.get(names, key) else {
                 return Error(Binding("foreign function's interface has no grant binding"))
             }
-            let ForeignGrant(archive: granted_archive, ..) = view grants[i] else {
+            let ForeignGrant(binding: granted, ..) = view grants[i] else {
                 return Error(Binding("foreign function has no matching archive grant"))
             }
-            if !option.is_some(selected) || !same_archive(granted_archive, selected) {
+            if !same_binding(granted, selected) {
+                if let SystemBinding(_) = view selected {
+                    return Error(Binding("foreign function has no matching System grant"))
+                }
                 return Error(Binding("foreign function has no matching archive grant"))
             }
             used[i] = 1
         }
     }
     for i in 0u64 .. list.len(grants) {
-        if let ForeignGrant(archive: Some(_), ..) = view grants[i] {
-            if used[i] == 0 {
-                return Error(Binding("archive grant has no reached foreign function"))
+        if let ForeignGrant(binding: binding, ..) = view grants[i] && used[i] == 0 {
+            match binding {
+                Unbound => {},
+                ArchiveBinding(
+                    _,
+                ) => return Error(Binding("archive grant has no reached foreign function")),
+                SystemBinding(
+                    _,
+                ) => return Error(Binding("System grant has no reached foreign function")),
             }
         }
     }

@@ -85,7 +85,9 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
    with each row's system libraries followed by its bundle libraries: their count, then each,
    in strictly ascending order of path, as the path (a text), the number of its symbols, and
    each symbol as a text in strictly ascending order. A module uses tag `4` exactly when one of
-   its rows lists a bundle library.
+   its rows lists a bundle library. Tag `5` (`System`) carries the thread byte and counted
+   target table of [FFI-9](foreign.md#ffi-9-foreign-code-in-addresses-and-revisions).
+   This provider contributes no file path, pin or archive bytes.
    Only contained modules may use an empty prefix, which need not be unique.
 8. its **assets**, encoded as a count followed by rows in strictly increasing bytewise
    path order. Each row holds the path as text and the byte length as a number followed

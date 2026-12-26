@@ -556,7 +556,7 @@ version and these parts:
   hash and byte length, in strictly ascending order of hash. A value object holds the value
   hash and the value itself, so a host binds the constant without running the program;
 - the **foreign modules** ([FFI-3](foreign.md#ffi-3-archives-are-admitted-by-their-pin-before-linking)):
-  one foreign leaf per reached foreign module, with its identity, symbol prefix, whole archive
+  one foreign leaf per reached foreign module, with its identity, symbol prefix, provider
   table and reached functions, in strictly ascending order of module identity;
 - the **foreign archives** (FFI-3): the distinct archives the leaves and Foreign bindings
   select for the recipe's target, each its SHA-256 and byte length, in strictly ascending
@@ -614,9 +614,11 @@ gives the parameter's ordinal, its kind, and the values that parameter receives,
 with their count: each directory path a `Dir` parameter takes, each rule text a `Net`
 parameter takes, each name pattern an `Env` parameter takes, the policy the manifest declares
 for a `Secret` parameter, or the one interface definition identity a `Foreign` parameter takes.
-A `Foreign` binding then holds a presence byte. For a reached interface the byte is one,
-followed by the selected archive's SHA-256 and byte length. For an unreached interface
-the byte is zero with no payload. An
+A `Foreign` binding then holds a provider tag. Zero means an unreached interface and
+carries no payload. One selects an archive by SHA-256 and byte length. Five selects
+a `System` leaf by the SHA-256 of the literal bytes `hirsel.system-grant.v1`, the target
+as a length-prefixed text and the leaf's 32-byte function addresses in leaf order.
+A System binding contributes no archive to the object inventory. An
 `Exec` parameter takes the profile file path as given and the selected profile
 names, and its binding then holds the grant's policy digest
 ([EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing)). That digest covers each image path
@@ -891,7 +893,7 @@ objects it lacks.
    listed group, a `Serve` export not named `main` and a `main` that is not `Serve` are
    `Conflict(identity)`. A recipe without a `main` has no identity to name and is `Binding`.
    An `External` address that is no listed group's member is resolved to a foreign function by recomputing FFI-9's
-   address from each foreign leaf: its archive-set digest from the leaf's table, and each
+   address from each foreign leaf using its provider digest and each
    function's address from its identity, header text and C symbol, the leaf's prefix followed
    by the function's name. An address that neither a group nor a leaf gives is `Missing`. A
    leaf, or a function of one, that no slot reaches is `Extra`. Each leaf's table has a row
