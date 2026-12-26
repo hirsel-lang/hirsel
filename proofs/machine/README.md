@@ -33,7 +33,7 @@ constant test for zero. With `p = x - 1`, it returns whether `p < (x xor p)`, un
   saving it.
 
 `replacement_returns` shows an `Entry` for every argument and runs it, so the theorem is not
-vacuous. `buildContract`, in [`Consumers.lean`](HirselMachine/Consumers.lean), applies the contract to one
+vacuous. `buildContract`, in [`Build.lean`](HirselMachine/Build.lean), applies the contract to one
 build's evidence, and adds that the code this build placed is not the replacement.
 
 The scalar statement fits any leaf that takes up to six `u64` words, returns one, never fails, and needs
@@ -276,8 +276,8 @@ Then, here, build and recheck without Lean's elaborator. Use the Doppio binary t
 `../checked-ir/contracts.json` pins:
 
 ```bash
-lake build HirselMachine.Consumers
-lake env leanexport HirselMachine.Consumers -- HirselMachine.buildContract \
+lake build HirselMachine.Build
+lake env leanexport HirselMachine.Build -- HirselMachine.buildContract \
   HirselMachine.replacement_returns > export.ndjson
 doppio export.ndjson
 ```

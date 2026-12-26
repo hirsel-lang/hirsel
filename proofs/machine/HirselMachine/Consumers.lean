@@ -1,7 +1,5 @@
 import CheckedIR.AxiomAudit
-import CheckedIR.PowerOfTwoContract
 import CheckedIR.PowerOfTwoReference
-import HirselMachine.Contract
 import HirselMachine.Implements
 import HirselMachine.PowerOfTwo
 import HirselMachine.Projection
@@ -197,17 +195,6 @@ theorem scanAdmitted : Implements scanSubject "scan.first" .bytes "u64"
     scanSteps byte xs + 3, fun _ _ _ _ _ _ _ _ e borrow => scan_runs e borrow small⟩
   rw [← same]
   rfl
-
-open CheckedIR
-
-/-- The code that the build placed for this definition is not the replacement. -/
-def Replaces (b : EvidenceBundle) : Prop :=
-  ∃ ev, Decode.findDefinition b "member.is_power_of_two" = .ok ev ∧
-    ev.member.codeSha256 ≠ Sha256.digest replacement.bytes
-
-theorem buildContract :
-    IsPowerOfTwoContract EvidenceData.bundle ∧ Replaces EvidenceData.bundle :=
-  ⟨isPowerOfTwoContract powerOfTwoProof, _, rfl, code_digest ▸ by decide⟩
 
 end HirselMachine
 
