@@ -34,6 +34,175 @@ fn just(law: Law) -> List[Law] {
     take laws
 }
 
+const MINT_REQUESTS: u64 = 10
+
+type MintHistory: key + plain {
+    rank: Inline[u8, MINT_REQUESTS],
+    failed: Inline[bool, 4],
+    refused: Inline[bool, 4],
+    invalid: bool
+}
+
+type Tracked = std.model.History[Place, MintHistory]
+
+fn mint_history(p: Place) -> MintHistory {
+    assert(list.len(p.requests) <= MINT_REQUESTS)
+    for r in p.requests {
+        assert(r.phase == Unsent)
+    }
+    MintHistory(rank: [0u8; 10], failed: [false; 4], refused: [false; 4], invalid: false)
+}
+
+fn note_mint(h: MintHistory, p: Place, a: GrantAction, n: Place) -> MintHistory {
+    let mut next = h
+    let task = match a {
+        Open | Finish(_) => return h,
+        Arrive(i) => {
+            let t = task_of(p, p.requests[i].use)
+            let mut rank = 1u8
+            for j in 0 .. list.len(p.requests) {
+                if h.rank[j] > 0 && task_of(p, p.requests[j].use) == t {
+                    rank += 1
+                }
+            }
+            next.rank[i] = rank
+            return next
+        },
+        Mint(t) => {
+            if p.shared {
+                return h
+            }
+            t
+        },
+        Resolve(t) => t,
+    }
+    let Some(answer) = observe_grant(p, a, n) else {
+        next.invalid = true
+        return next
+    }
+    next.invalid = true
+    for i in 0 .. list.len(p.requests) {
+        let u = p.requests[i].use
+        if h.rank[i] == 0 || task_of(p, u) != task {
+            continue
+        }
+        next.rank[i] -= 1
+        if h.rank[i] == 1 && answer.use == u && answer.serial == serial_of(p, i) {
+            next.invalid = false
+            let k = use_index(u)
+            match n.requests[i].phase {
+                Failed(Raised) | Failed(OutOfTime) => {
+                    next.failed[k] = true
+                },
+                Failed(OutOfBytes) => {
+                    next.refused[k] = h.refused[k] || p.requests[i].ask == Refuses
+                },
+                Holding => {},
+                Unsent | Queued | Minting | Ended => {
+                    next.invalid = true
+                },
+            }
+        }
+    }
+    next
+}
+
+fn ordered_mints(
+    take m: std.model.Model[Place, GrantAction],
+) -> std.model.Model[Tracked, GrantAction] {
+    std.model.with_history(
+        take m,
+        std.model.Monitor(
+            label: "answer_matches_oldest_request",
+            start: mint_history,
+            step: note_mint,
+            bad: fn(h: MintHistory) -> bool {
+                h.invalid
+            },
+        ),
+    )
+}
+
+fn served_after(p: Tracked, a: GrantAction, n: Tracked, prior: Inline[bool, 4]) -> bool {
+    let Some(answer) = observe_grant(p.state, a, n.state) else {
+        return false
+    }
+    answer.saw == SawG && prior[use_index(answer.use)]
+}
+
+fn mint_pair(mixed: bool, reorder: bool) -> std.model.Model[Tracked, GrantAction] {
+    let start = if mixed {
+        place(true, one_each(), [], one(Plain), [], one(Plain))
+    } else {
+        place(true, one_each(), [], two(Plain, Plain), [], [])
+    }
+    let mut m = grant_model(take start, all_laws())
+    m.sometimes = [std.model.Sometimes(label: "both settled", holds: settled)]
+    if reorder {
+        let favored = if mixed {
+            0u64
+        } else {
+            1u64
+        }
+        m.step = fn(p: Place, a: GrantAction) -> Place {
+            let mut n = grant_step(p, a)
+            if list.len(n.tasks[0].queue) == 2 && n.tasks[0].queue[1] == favored {
+                list.reverse(mut n.tasks[0].queue)
+            }
+            take n
+        }
+    }
+    ordered_mints(take m)
+}
+
+@test
+fn grant_answer_order() {
+    let b = grant_bounds()
+    for mixed in [true, false] {
+        let broken = mint_pair(mixed, true)
+        let fixed = mint_pair(mixed, false)
+        if mixed {
+            let s = view broken.init[0]
+            let ab = broken.step(broken.step(s, Arrive(0)), Arrive(1))
+            let ba = broken.step(broken.step(s, Arrive(1)), Arrive(0))
+            assert(ab.state == ba.state && ab.memory != ba.memory)
+        }
+        let trace: List[GrantAction] = if mixed {
+            [Arrive(1), Arrive(0), Mint(0), Resolve(0)]
+        } else {
+            [Arrive(0), Arrive(1), Mint(0), Resolve(0)]
+        }
+        let Failed(f) = std.model.explore(broken, b, Examples) else {
+            fail("missed reordered answers")
+        }
+        assert(
+            std.model.kind(f) == Violated("answer_matches_oldest_request")
+                && std.model.depth(f) == 4,
+        )
+        let FollowFailed(
+            4,
+            FollowViolated("answer_matches_oldest_request"),
+        ) = std.model.follow(broken, b, trace) else {
+            fail("wrong violating edge")
+        }
+        let mut token = string.new()
+        std.model.token(f, mut token)
+        let Reproduced(r) = std.model.replay(broken, b, token) else {
+            fail("missing reordered replay")
+        }
+        assert(std.model.kind(r) == std.model.kind(f) && std.model.depth(r) == 4)
+        let NoLongerFails = std.model.replay(fixed, b, token) else {
+            fail("FIFO repair still fails")
+        }
+        let FollowedTrace(_) = std.model.follow(fixed, b, trace) else {
+            fail("FIFO repair changed the offered path")
+        }
+        let Closed(_) = std.model.explore(fixed, b, Examples) else {
+            fail("FIFO service must settle both requests")
+        }
+    }
+}
+
 @test
 fn grant_mints_v269_closed() -> Result[(), ()] {
     let mut calls = three(Plain, Faults, Plain)
@@ -46,7 +215,22 @@ fn grant_mints_v269_closed() -> Result[(), ()] {
         two(Faults, Plain),
         two(Refuses, Plain),
     )
-    let m = grant_model(take start, all_laws())
+    let mut m = ordered_mints(grant_model(take start, all_laws()))
+    m
+        .sometimes_step = [
+        std.model.SometimesStep(
+            label: "served_after_contained_failure",
+            holds: fn(p: Tracked, a: GrantAction, n: Tracked) -> bool {
+                served_after(p, a, n, p.memory.failed)
+            },
+        ),
+        std.model.SometimesStep(
+            label: "served_after_refusal",
+            holds: fn(p: Tracked, a: GrantAction, n: Tracked) -> bool {
+                served_after(p, a, n, p.memory.refused)
+            },
+        ),
+    ]
     let b = grant_bounds()
     let stats = match std.model.explore(m, b, Examples) {
         Closed(take stats) => take stats,

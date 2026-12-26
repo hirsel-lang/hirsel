@@ -566,6 +566,47 @@ the selected history and skips full model exploration. It can also report
 a bound. The tape records choices only, so retain the original fault to
 compare across implementations.
 
+## Exploring with history
+
+Use the [Monitor](#judging-a-trace-against-a-rule) from a trace rule to check
+every reachable prefix in a test. For example, an answer must match the oldest
+outstanding request on its queue.
+
+```hirsel
+pub type History[S: key, M: key + plain]: key { state: S, memory: M }
+pub fn with_history[S: key, A, M: key + plain](
+    take base: Model[S, A], take rule: Monitor[S, A, M],
+) -> Model[History[S, M], A]
+```
+
+`let m = std.model.with_history(take base, take rule)` builds an ordinary
+model. Construction calls `rule.start` on each root in order, under the
+caller's budget. The initial pseudo-edge checks that memory without advancing
+it. Each real edge runs the reducer once and passes the old memory, previous
+state, action and successor to `rule.step` within the same step budget.
+After the original invariants, a new invariant rejects `rule.bad(memory)`
+with `Violated(rule.label)`. It gets the usual predicate budget.
+
+Exploration merges paths exactly when both state and memory agree. Store only
+facts needed for future decisions and forget discharged obligations. A ghost
+field in the reducer would have the same effect on equality. This form keeps
+the rule independent of the reducer and lets tests reuse the same actions,
+terminal condition, laws, goal order and rendering. A test can add goals over
+`memory` directly. Use `explore`, `witness_actions`, `follow` and `replay`
+on the returned model. The state cap counts pairs, so a finite model can
+still reach `ToDepth` before closure. A cutoff leaves the rule undecided.
+
+The [Runner grant laws](../../programs/runner/grant_mint_model_laws.hirsel)
+track arrival ranks independently for each mint task, starting with up to ten
+unsent requests. The answer must match both use and serial number. In the
+seeded shared queue, a call jumps ahead of an earlier bind. Either arrival
+order now produces the same queue, but only one permits answering the call
+first. The shortest failure is `arrive 1, arrive 0, mint 0, resolve 0`.
+Restoring FIFO makes that replay succeed and both requests settle. The
+per-use model also witnesses a later grant after a fault or refusal on the
+same use, at the edge that grants it. All this memory belongs to the test.
+Closure covers the modeled schedules and request domain only.
+
 ## Judging a trace against a rule
 
 ```hirsel
