@@ -11,7 +11,7 @@ def valid (ev : DefinitionEvidence) (selector : String) : Bool :=
   ev.selector == selector && s!"{ev.unit}.{ev.name}" == selector &&
   ev.dependencies == ⟨[], []⟩ && b.taskBase == 0 && b.calls.isEmpty &&
   b.origins.length == b.insts.length && b.raises.length == b.blocks.length &&
-  b.origins.all (fun o => !o.cleaning && o.site < b.sites.length) &&
+  b.origins.all (fun o => !o.cleaning && o.site ≤ b.sites.length) &&
   b.raises.all (· ≤ b.sites.length) &&
   match ev.signature.params, b.blocks[0]? with
   | [xs, byte], some entry =>
@@ -20,6 +20,29 @@ def valid (ev : DefinitionEvidence) (selector : String) : Bool :=
       ⟨.int "u64" 64 false 1, 1, []⟩, false, true, 2⟩ &&
     entry.params.len == 2 && sliceList b.pool entry.params == [0, 1]
   | _, _ => false
+
+/-- What the compiler's `ir.validate` asks of the places in a body that numbers its own sites.
+Sites count from one, and zero is an operation that the compiler made. -/
+def Placed (b : Body) (sites : List String) (origins : List Origin) (raises : List Nat) : Prop :=
+  origins.length = b.insts.length ∧ raises.length = b.blocks.length ∧
+  (∀ o ∈ origins, o.site ≤ sites.length) ∧ ∀ r ∈ raises, r ≤ sites.length
+
+/-- `valid` accepts a definition with exactly the places that the compiler allows, except those of
+an operation that cleans up. -/
+theorem valid_places {ev : DefinitionEvidence} {selector : String}
+    (ok : valid ev selector = true) (sites : List String) (origins : List Origin)
+    (raises : List Nat) :
+    valid { ev with body := { ev.body with sites, origins, raises } } selector = true ↔
+      Placed ev.body sites origins raises ∧ ∀ o ∈ origins, o.cleaning = false := by
+  simp only [valid, Bool.and_eq_true, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨selected, named⟩, alone⟩, own⟩, calls⟩, _⟩, _⟩, _⟩, _⟩, shape⟩ := ok
+  simp only [valid, Placed, selected, named, alone, own, calls, shape, Bool.and_eq_true,
+    beq_iff_eq, List.all_eq_true, Bool.not_eq_true', decide_eq_true_eq, and_true, true_and]
+  constructor
+  · rintro ⟨⟨⟨origins, raises⟩, each⟩, located⟩
+    exact ⟨⟨origins, raises, fun o h => (each o h).2, located⟩, fun o h => (each o h).1⟩
+  · rintro ⟨⟨origins, raises, each, located⟩, kept⟩
+    exact ⟨⟨⟨origins, raises⟩, fun o h => ⟨kept o h, each o h⟩⟩, located⟩
 
 inductive Value where
   | word (n : Nat)
