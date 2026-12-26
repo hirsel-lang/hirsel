@@ -39,6 +39,14 @@ leaves every original element in the list. Use core's `list.sort_ordered(mut xs)
 for the natural order. It sorts fixed-width integers without allocating and
 uses the stable comparison sort for other ordered types.
 
+`list.sort_strings` and `list.sort_bytes` keep equal keys in input order and
+compare unsigned bytes, including embedded zeros. A proper prefix sorts first.
+The string order is UTF-8 byte order. For large unordered inputs these sorts
+skip each group's common prefix and distribute indices by the next byte.
+The two index buffers use eight bytes per element together, rounded up to
+eight bytes per buffer. Small inputs, long initial runs and lists beyond
+the 23-bit index range can use the regular stable sort and its scratch.
+
 `list.is_sorted(xs)` and `list.is_sorted_by(xs, before)` report whether no
 element is less than its predecessor, the order the sorts produce; equal
 neighbours count as sorted. They stop at the first descent. `list.dedup(mut xs)`
