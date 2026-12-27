@@ -361,6 +361,104 @@ fn lane_access(
     Ok(Some(ir.empty_list()))
 }
 
+// Match a 16-byte output slice `from[at .. at + 16]` against baseline SSE2/NEON
+// 32-bit/64-bit pack operations (or identity) instead of scalar splits or `pick_i8`.
+fn shuffle_pack(
+    mut l: Lower,
+    words: List[ir.ValueId],
+    from: List[u64],
+    at: u64,
+    chunks: u64,
+) -> Option[List[ir.ValueId]] {
+    let limit = 16 * chunks
+    let mut c: Inline[u64, 4] = [0; 4]
+    let mut s: Inline[u64, 4] = [0; 4]
+    for lane in 0u64 .. 4 {
+        let base = from[at + 4 * lane]
+        if base >= limit || base % 4 != 0 {
+            return None
+        }
+        for j in 1u64 .. 4 {
+            if from[at + 4 * lane + j] != base + j {
+                return None
+            }
+        }
+        c[lane] = base / 16
+        s[lane] = (base % 16) / 4
+    }
+    if c[0] == c[1]
+        && c[1] == c[2]
+        && c[2] == c[3]
+        && s[0] == 0
+        && s[1] == 1
+        && s[2] == 2
+        && s[3] == 3 {
+        return Some(slice(words, 2 * c[0], 2))
+    }
+    if c[0] == c[1]
+        && s[0] % 2 == 0
+        && s[1] == s[0] + 1
+        && c[2] == c[3]
+        && s[2] % 2 == 0
+        && s[3] == s[2] + 1 {
+        let h0 = s[0] / 2
+        let h1 = s[2] / 2
+        if l.program.addressing == NamedRoom {
+            return Some([words[2 * c[0] + h0], words[2 * c[2] + h1]])
+        }
+        let op = if h0 == 0 && h1 == 0 {
+            "low_low"
+        } else if h0 == 1 && h1 == 1 {
+            "high_high"
+        } else if h0 == 0 {
+            "low_high"
+        } else {
+            "high_low"
+        }
+        return Some(vector2(mut l, op, slice(words, 2 * c[0], 2), slice(words, 2 * c[2], 2)))
+    }
+    if l.program.addressing == NamedRoom {
+        return None
+    }
+    if c[0] == c[2] && c[1] == c[3] {
+        if s[0] == 0 && s[1] == 0 && s[2] == 1 && s[3] == 1 {
+            return Some(vector2(
+                mut l,
+                "low_i32",
+                slice(words, 2 * c[0], 2),
+                slice(words, 2 * c[1], 2),
+            ))
+        }
+        if s[0] == 2 && s[1] == 2 && s[2] == 3 && s[3] == 3 {
+            return Some(vector2(
+                mut l,
+                "high_i32",
+                slice(words, 2 * c[0], 2),
+                slice(words, 2 * c[1], 2),
+            ))
+        }
+    }
+    if c[0] == c[1] && c[2] == c[3] {
+        if s[0] == 0 && s[1] == 2 && s[2] == 0 && s[3] == 2 {
+            return Some(vector2(
+                mut l,
+                "even_i32",
+                slice(words, 2 * c[0], 2),
+                slice(words, 2 * c[2], 2),
+            ))
+        }
+        if s[0] == 1 && s[1] == 3 && s[2] == 1 && s[3] == 3 {
+            return Some(vector2(
+                mut l,
+                "odd_i32",
+                slice(words, 2 * c[0], 2),
+                slice(words, 2 * c[2], 2),
+            ))
+        }
+    }
+    None
+}
+
 // Every output byte names its input byte, so each half of the result gathers the bytes
 // it takes from each half of the inputs.
 fn shuffle_words(
@@ -380,22 +478,16 @@ fn shuffle_words(
             ir.push(mut from, k * shape.alignment + j)
         }
     }
+    let chunks = list.len(words) / 2
     let mut out: List[ir.ValueId] = ir.empty_list()
     for half in 0u64 .. per / 2 {
         let at = 16 * half
-        let mut whole = true
-        for i in 0u64 .. 16 {
-            whole = whole
-                && from[at + i] == from[at + (i & 8)] + (i & 7)
-                && from[at + (i & 8)] % 8 == 0
-        }
-        if whole {
-            ir.push(mut out, words[from[at] / 8])
-            ir.push(mut out, words[from[at + 8] / 8])
+        if let Some(take fast) = shuffle_pack(mut l, words, from, at, chunks) {
+            ir.extend(mut out, fast)
             continue
         }
         let mut found: List[ir.ValueId] = ir.empty_list()
-        for chunk in 0u64 .. list.len(words) / 2 {
+        for chunk in 0u64 .. chunks {
             let mut picks: Inline[u64, 2] = [18446744073709551615; 2]
             let mut any = false
             for i in 0u64 .. 16 {
@@ -675,10 +767,6 @@ fn packet_call(
             }
         }
     }
-    let size = match types.simd_parts(c.tys, input) {
-        Some((lane, count)) => types.vector_layout(lane, count).alignment,
-        None => 8u64,
-    }
     let input_lane = match types.simd_parts(c.tys, input) {
         Some((lane, _)) => lane,
         None => types.U8,
@@ -712,7 +800,7 @@ fn packet_call(
         if op == "cast" || op == "to_bits" {
             return Ok(Some(take words))
         }
-        if packed || op == "any" || op == "shuffle" && size < 8 {
+        if packed || op == "any" || op == "shuffle" {
             ir.push(mut operands, take words)
         } else if let Some((lane, count)) = types.simd_parts(c.tys, type_at(c, x)) {
             let items = unpack_lanes(mut l, types.vector_layout(lane, count), words)
@@ -862,12 +950,7 @@ fn packet_call(
         for i in check.low(indices) .. check.high(indices) {
             ir.push(mut lanes, c.bits[int.widen(m.args[i].value.index)])
         }
-        if size < 8 {
-            return Ok(Some(shuffle_words(mut l, shape, operands, lanes)))
-        }
-        for k in lanes {
-            ir.push(mut out, operands[k / count][k % count])
-        }
+        return Ok(Some(shuffle_words(mut l, shape, operands, lanes)))
     } else {
         let Some((from, _)) = types.simd_parts(c.tys, input) else {
             return refuse(m, e, "expected a packet operand")
