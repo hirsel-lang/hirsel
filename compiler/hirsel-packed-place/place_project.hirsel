@@ -387,7 +387,7 @@ fn walk_from(
         seen: take seen,
         out: take out,
         remaining: take remaining,
-        leaves: Leaves(known: map.new(), programs: [], ids: map.new()),
+        leaves: Leaves(known: map.new(), nested: map.new(), programs: [], ids: map.new()),
         store: take store,
         launches: false,
     ))
@@ -1581,9 +1581,15 @@ type Leaf {
     drops: List[(u32, hcompiler.ir.Body)],
 }
 
+// Which callees a body absorbs. A wrapper absorbs less than the caller it is prepared for, so
+// what it becomes depends on neither the order of the callers nor a cycle among wrappers.
+type Absorb: key = Plain | Wrappers | Nested
+
 // What the bodies of one projection share.
 type Leaves {
     known: Map[Hash, Option[Leaf]],
+    // Wrappers that have absorbed other wrappers.
+    nested: Map[Hash, Option[Leaf]],
     // The Show programs of failures, each once.
     programs: List[Bytes],
     ids: Map[Bytes, u32],
@@ -1637,14 +1643,27 @@ fn program_index(k: u32, n: u64) -> Option[u64] {
     }
 }
 
-fn forwarding(a: Admitted, g: hcompiler.ir.Body) -> Option[Leaf] {
-    if list.is_empty(g.calls)
-        || list.len(g.calls) > FORWARD_CALLS
-        || !hcompiler.lower.recipe_leaf(g, 0, list.len(a.module.functions)) {
-        return None
+// The leaf a prepared wrapper `g` makes. With a call `extra` that an absorbed wrapper forwards it
+// makes none: carrying those calls on into every caller grows images more than it saves.
+fn wrapper_leaf(
+    a: Admitted,
+    g: hcompiler.ir.Body,
+    drops: List[(u32, hcompiler.ir.Body)],
+    extra: List[(String, Hash)],
+) -> Option[Leaf] {
+    let first = list.len(a.module.functions)
+    if hcompiler.lower.recipe_leaf(g, first, list.len(drops)) {
+        return Some(Leaf(forward: [], body: clone(g), first: first, drops: clone(drops)))
     }
     // All direct rows have to name members here. The other leaf form
     // accepts only generated cleanup indices, never a mixture of the two.
+    if !list.is_empty(drops)
+        || !list.is_empty(extra)
+        || list.is_empty(g.calls)
+        || list.len(g.calls) > FORWARD_CALLS
+        || !hcompiler.lower.recipe_leaf(g, 0, first) {
+        return None
+    }
     let mut next: List[(u64, String, Hash)] = []
     for k in 0u64 .. list.len(g.calls) {
         let hcompiler.ir.Direct(j) = g.calls[k].callee else {
@@ -1660,18 +1679,35 @@ fn forwarding(a: Admitted, g: hcompiler.ir.Body) -> Option[Leaf] {
 
 // reach releases the raw body once its last definition is visited. Cache
 // both positive and negative decisions for callers reached after that.
-fn remember_leaf(mut leaves: Leaves, id: Hash, first: u64, unit: core_direct.Unit, eligible: bool) {
+fn remember_leaf(mut leaves: Leaves, id: Hash, first: u64, unit: core_direct.Unit) {
     if map.contains(leaves.known, id) {
         return
     }
-    let leaf = if eligible
-        && list.is_empty(unit.recipes)
+    let leaf = if list.is_empty(unit.recipes)
         && hcompiler.lower.recipe_leaf(unit.graph, first, list.len(unit.drops)) {
         Some(Leaf(forward: [], body: clone(unit.graph), first: first, drops: clone(unit.drops)))
     } else {
         None
     }
     map.insert(mut leaves.known, id, take leaf)
+}
+
+fn remember_wrapper(
+    mut leaves: Leaves,
+    id: Hash,
+    a: Admitted,
+    unit: core_direct.Unit,
+    extra: List[(String, Hash)],
+) {
+    if map.contains(leaves.nested, id) {
+        return
+    }
+    let leaf = if list.is_empty(unit.recipes) {
+        wrapper_leaf(a, unit.graph, unit.drops, extra)
+    } else {
+        None
+    }
+    map.insert(mut leaves.nested, id, take leaf)
 }
 
 fn projected_body(
@@ -1686,6 +1722,10 @@ fn projected_body(
     allow: bool,
     mut leaves: Leaves,
 ) -> Result[(core_direct.Unit, Option[PackedBody], List[(String, Hash)]), String] {
+    if allow && d.inline == Wrapper && !map.contains(leaves.known, id) {
+        let leaf = small_leaf(a, raw, index, d, name, refused, Plain, mut leaves)?
+        map.insert(mut leaves.known, id, take leaf)
+    }
     let sites = caller_sites(a, raw, index.defs, d)?
     let mut unit = translated(a, d, sites, mut leaves)?
     let mut extra: List[(String, Hash)] = []
@@ -1699,14 +1739,18 @@ fn projected_body(
             refused,
             mut leaves,
             mut unit.drops,
-            d.inline != Wrapper,
+            if d.inline == Wrapper {
+                Wrappers
+            } else {
+                Nested
+            },
             mut extra,
         )? {
         let written = replace(mut unit.graph, hcompiler.ir.empty())
         if let Ok(take g) = hcompiler.lower.settle_recipe(take written, true) {
             unit.graph = take g
             if d.inline == Wrapper {
-                remember_leaf(mut leaves, id, list.len(a.module.functions), unit, true)
+                remember_wrapper(mut leaves, id, a, unit, extra)
             }
             let threaded = thread_constants(mut unit.graph)
             if !threaded || result.is_ok(hcompiler.ir.validate(unit.graph, hcompiler.ir.After)) {
@@ -1720,27 +1764,25 @@ fn projected_body(
     }
     let written = replace(mut unit.graph, hcompiler.ir.empty())
     unit.graph = passed(name, take written)?
-    if allow
-        && d.inline == Wrapper
-        && list.is_empty(unit.recipes)
-        && !map.contains(leaves.known, id) {
-        map.insert(mut leaves.known, id, forwarding(a, unit.graph))
+    if allow && d.inline == Wrapper {
+        remember_wrapper(mut leaves, id, a, unit, [])
     }
-    if allow && d.inline != NoInline {
-        remember_leaf(mut leaves, id, list.len(a.module.functions), unit, d.inline == LeafBody)
+    if allow && d.inline == LeafBody {
+        remember_leaf(mut leaves, id, list.len(a.module.functions), unit)
     }
     Ok((take unit, None, []))
 }
 
 fn small_leaf(
+    a: Admitted,
     raw: Bodies,
     index: Index,
     d: Def,
     name: String,
     refused: Map[Hash, Bytes],
+    absorb: Absorb,
     mut leaves: Leaves,
 ) -> Result[Option[Leaf], String] {
-    let a = load(raw, [], index, d.body)?
     let sites = caller_sites(a, raw, index.defs, d)?
     let core_direct.Unit(
         graph: take g,
@@ -1753,9 +1795,7 @@ fn small_leaf(
     }
     let mut body = take g
     let mut generated = take drops
-    // A wrapper can absorb raw leaves or forward its original calls.
-    // Never expand another wrapper while preparing one.
-    let leaf = if d.inline == Wrapper {
+    if d.inline == Wrapper {
         let mut extra: List[(String, Hash)] = []
         if !splice_calls(
             mut body,
@@ -1765,19 +1805,18 @@ fn small_leaf(
             refused,
             mut leaves,
             mut generated,
-            false,
+            absorb,
             mut extra,
         )? {
             let g = passed(name, take body)?
-            return Ok(forwarding(a, g))
+            return Ok(wrapper_leaf(a, g, generated, []))
         }
         let Ok(take settled) = hcompiler.lower.settle_recipe(take body, true) else {
             return Ok(None)
         }
-        take settled
-    } else {
-        passed(name, take body)?
+        return Ok(wrapper_leaf(a, settled, generated, extra))
     }
+    let leaf = passed(name, take body)?
     let first = list.len(a.module.functions)
     if !hcompiler.lower.recipe_leaf(leaf, first, list.len(generated)) {
         return Ok(None)
@@ -1793,11 +1832,11 @@ fn splice_calls(
     refused: Map[Hash, Bytes],
     mut leaves: Leaves,
     mut generated: List[(u32, hcompiler.ir.Body)],
-    wrappers: bool,
+    absorb: Absorb,
     mut extra: List[(String, Hash)],
 ) -> Result[bool, String] {
     let size = list.len(b.insts)
-    if size >= 2048
+    if size >= 32768
         || b.packed.len != 0
         || list.is_empty(b.calls)
         || !hcompiler.lower.entry_check(b) {
@@ -1809,8 +1848,10 @@ fn splice_calls(
         128u64
     } else if size < 384 {
         size
-    } else {
+    } else if size < 1536 {
         384u64
+    } else {
+        size / 4
     }
     let mut changed = false
     let mut pending: List[u64] = []
@@ -1843,16 +1884,45 @@ fn splice_calls(
                 continue
             }
             if d.inline == NoInline
-                || (!wrappers && d.inline == Wrapper)
+                || (absorb == Plain && d.inline == Wrapper)
                 || map.contains(refused, key)
                 || member(id) != key {
                 continue
             }
-            if !map.contains(leaves.known, key) {
-                let found = small_leaf(raw, index, d, id.definition, refused, mut leaves)?
-                map.insert(mut leaves.known, key, take found)
+            let nested = absorb == Nested && d.inline == Wrapper
+            let known = if nested {
+                map.contains(leaves.nested, key)
+            } else {
+                map.contains(leaves.known, key)
             }
-            let Some(Some(leaf)) = map.get(leaves.known, key) else {
+            if !known {
+                let less = if nested {
+                    Wrappers
+                } else {
+                    Plain
+                }
+                let found = small_leaf(
+                    load(raw, [], index, d.body)?,
+                    raw,
+                    index,
+                    d,
+                    id.definition,
+                    refused,
+                    less,
+                    mut leaves,
+                )?
+                if nested {
+                    map.insert(mut leaves.nested, key, take found)
+                } else {
+                    map.insert(mut leaves.known, key, take found)
+                }
+            }
+            let ready = if nested {
+                view leaves.nested
+            } else {
+                view leaves.known
+            }
+            let Some(Some(leaf)) = map.get(ready, key) else {
                 continue
             }
             let g = view leaf.body
