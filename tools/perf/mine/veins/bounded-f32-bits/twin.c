@@ -17,7 +17,7 @@ int main(int argc, char **argv) {
             memcpy(&value, &index, sizeof value);
             uint32_t bits;
             memcpy(&bits, &value, sizeof bits);
-            sum += bits;
+            sum = sum * 31 + bits;
         }
     }
     printf("%u\n", sum);

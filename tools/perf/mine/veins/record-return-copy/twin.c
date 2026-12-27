@@ -18,8 +18,9 @@ int main(int argc, char **argv) {
     uint64_t total = 0;
     for (uint64_t i = 0; i < n; i++) {
         row.count = i % 48;
+        row.values[i % 47] = i;
         Record changed = refresh(&row, i);
-        total += changed.values[i % 47];
+        total = total * 31 + changed.values[i % 47];
     }
     printf("%llu\n", (unsigned long long)total);
 }
