@@ -1,226 +1,953 @@
-// Wave 1A runner helpers.  The runner keeps binary parsing here and returns the typed model from
-// `model.mine`; no timing or ratio is produced before the digest and marker gates pass.
-
 pub const HPROF_FORMAT: u64 = 7u64
 
-type Finding = model.mine.JoinedFinding
+pub type ImageMode: key = RequireIdentical | DualBuild
 
-pub type HprofSection: key {
-    tag: u64,
-    payload: Bytes
+pub type Mining {
+    event: String,
+    total_period: u64,
+    lost_samples: Option[u64],
+    omitted_code: u64,
+    image: census.ByteImage,
+    findings: List[model.mine.JoinedFinding]
 }
 
-pub type HotSite {
-    function: String,
-    samples: u64,
-    census: model.mine.StructuralSummary,
-    remark: Option[model.remarks.DirectRemark],
-    realised: f64,
-    pathology_class: String
-}
-
-fn le(raw: Bytes, at: u64, width: u64) -> Option[u64] {
-    if at + width > list.len(raw) { return None }
-    let mut n = 0u64
-    for i in 0u64 .. width {
-        n |= int.widen(raw[at + i]) << (8u64 * i)
+pub fn marker_images_equal(plain: Bytes, marked: Bytes) -> Result[bool, String] {
+    if census.elf_arch(plain)? != census.elf_arch(marked)? {
+        return Ok(false)
     }
-    Some(n)
-}
-
-fn same_prefix(raw: Bytes, prefix: Bytes) -> bool {
-    list.len(raw) >= list.len(prefix) && list.slice(raw, 0u64, list.len(prefix)) == prefix
-}
-
-pub fn hprof_version(raw: Bytes) -> Result[u64, String] {
-    if !same_prefix(raw, b"HPROF\0\0\x01") {
-        return Error("not an HPROF v7 archive")
-    }
-    let Some(v) = le(raw, 8u64, 4u64) else { return Error("truncated HPROF version") }
-    if v != HPROF_FORMAT { return Error("unsupported HPROF version") }
-    Ok(v)
-}
-
-pub fn hprof_sections(raw: Bytes) -> Result[List[HprofSection], String] {
-    hprof_version(raw)?
-    if list.len(raw) < 24u64 { return Error("truncated HPROF header") }
-    let Some(flags) = le(raw, 12u64, 4u64) else { return Error("truncated HPROF flags") }
-    if flags != 0u64 { return Error("unsupported HPROF flags") }
-    let Some(count) = le(raw, 16u64, 4u64) else { return Error("truncated HPROF section count") }
-    if list.len(raw) < 4u64 { return Error("truncated HPROF checksum") }
-    let limit = list.len(raw) - 4u64
-    let mut at = 20u64
-    let mut seen: List[u64] = list.new()
-    let mut out: List[HprofSection] = list.new()
-    for _ in 0u64 .. count {
-        let (Some(tag), Some(sf), Some(length)) = (le(raw, at, 2u64), le(raw, at + 2u64, 2u64), le(raw, at + 4u64, 8u64)) else {
-            return Error("truncated HPROF section header")
-        }
-        at += 12u64
-        if sf != 0u64 || tag == 0u64 || tag > 14u64 { return Error("unsupported HPROF section") }
-        if list.contains(seen, tag) { return Error("duplicate HPROF section") }
-        list.push(mut seen, tag)
-        let Some(end) = int.checked_add(at, length) else { return Error("HPROF section overflows") }
-        if end > limit { return Error("truncated HPROF section payload") }
-        list.push(mut out, HprofSection(tag: tag, payload: clone(list.slice(raw, at, end))))
-        at = end
-    }
-    if at != limit { return Error("trailing bytes in HPROF archive") }
-    Ok(take out)
-}
-
-pub fn hprof_machine_code(raw: Bytes) -> Result[Option[Bytes], String] {
-    for s in hprof_sections(raw)? {
-        if s.tag == 14u64 { return Ok(Some(clone(s.payload))) }
-    }
-    Ok(None)
-}
-
-pub fn census_hprof(raw: Bytes, funcs: List[census.Func], arch: census.ByteArch, base: u64) -> Result[census.ByteImage, String] {
-    let Some(code) = hprof_machine_code(raw)? else { return Error("HProf v7 has no embedded machine-code section") }
-    census.scan_bytes(code, arch, base, funcs)
-}
-
-pub fn hprof_has_remarks(raw: Bytes) -> Result[bool, String] {
-    for s in hprof_sections(raw)? {
-        if s.tag == 10u64 { return Ok(true) }
-    }
-    Ok(false)
-}
-
-// Compare executable PT_LOAD bytes, which excludes `.debug_hirsel_remarks` and every other
-// side-data section.  This is the marker perturbation guard used before timing.
-pub fn marker_images_equal(uninstrumented: Bytes, remarked: Bytes) -> Result[bool, String] {
-    let a = census.segments(uninstrumented)?
-    let b = census.segments(remarked)?
-    if list.len(a) != list.len(b) { return Ok(false) }
-    for i in 0u64 .. list.len(a) {
-        if a[i].offset != b[i].offset || a[i].vaddr != b[i].vaddr || a[i].size != b[i].size {
+    let mut found = false
+    for name in [".text", ".text.hirsel"] {
+        let a = host.elf.section(plain, name)?
+        let b = host.elf.section(marked, name)?
+        if a != b {
             return Ok(false)
         }
-        let ae = a[i].offset + a[i].size
-        let be = b[i].offset + b[i].size
-        if ae > list.len(uninstrumented) || be > list.len(remarked) { return Error("executable segment is truncated") }
-        if list.slice(uninstrumented, a[i].offset, ae) != list.slice(remarked, b[i].offset, be) {
-            return Ok(false)
+        if let Some(code) = a {
+            if !list.is_empty(code) {
+                found = true
+            }
         }
+    }
+    if !found {
+        return Error("missing executable text")
     }
     Ok(true)
 }
 
-pub fn require_marker_safe(uninstrumented: Bytes, remarked: Bytes) -> Result[(), String] {
-    if marker_images_equal(uninstrumented, remarked)? { Ok(()) } else {
-        Error("--prof-markers changed executable machine code; supply a dual-build timing image and remarked X-ray image")
+fn verify_text(raw: Bytes) -> Result[(), String] {
+    let segs = census.segments(raw)?
+    let mut found = false
+    for name in [".text", ".text.hirsel"] {
+        if let Some(span) = host.elf.find(raw, name)? {
+            if span.size == 0u64 {
+                continue
+            }
+            let end = host.parts.range_end(raw, name, span.offset, span.size)?
+            if census.vaddr_of(segs, span.offset) == None
+                || census.vaddr_of(segs, end - 1u64) == None {
+                return Error("unmapped text section")
+            }
+            found = true
+        }
     }
+    if !found {
+        return Error("missing executable text")
+    }
+    Ok(())
 }
 
-pub fn marker_perturbed(uninstrumented: Bytes, remarked: Bytes) -> Result[bool, String] {
-    match marker_images_equal(uninstrumented, remarked) {
-        Ok(equal) => Ok(!equal),
-        Error(e) => Error(e),
+pub fn check_images(plain: Bytes, marked: Bytes, mode: ImageMode) -> Result[(), String] {
+    remarks.check_uninstrumented_image(plain)?
+    if !remarks.has_remarks_section(marked)? {
+        return Error("missing .debug_hirsel_remarks in X-ray image")
     }
+    if census.elf_arch(plain)? != census.elf_arch(marked)? {
+        return Error("different image architectures")
+    }
+    verify_text(plain)?
+    verify_text(marked)?
+    if !marker_images_equal(plain, marked)? && mode != DualBuild {
+        return Error(
+            "--prof-markers changed machine code. Supply separate uninstrumented timing and remarked X-ray images.",
+        )
+    }
+    Ok(())
 }
 
-pub fn classify_symbol(name: String) -> String {
-    if string.contains(name, "native_heap") || string.contains(name, "malloc") || string.contains(name, "alloc") {
-        "allocator"
-    } else if string.contains(name, "retain") {
-        "retain"
-    } else if string.contains(name, "release") || string.contains(name, "drop") {
-        "release"
+pub fn compare_peer(
+    run: model.mine.WorkloadReceipt,
+    peer: model.mine.WorkloadReceipt,
+    plain: Bytes,
+    marked: Bytes,
+    mode: ImageMode,
+) -> Result[model.mine.PeerComparison, String] {
+    check_images(plain, marked, mode)?
+    Ok(model.mine.compare_peer(run, peer))
+}
+
+pub fn require_marker_safe(plain: Bytes, marked: Bytes) -> Result[(), String] {
+    check_images(plain, marked, RequireIdentical)
+}
+
+type Cursor = std.cursor.Cursor
+
+fn small(mut c: Cursor) -> Result[u32, String] {
+    Ok(std.cursor.take_le::[u32](mut c) ?=> |_| "truncated profile u32")
+}
+
+fn wide(mut c: Cursor) -> Result[u64, String] {
+    Ok(std.cursor.take_le::[u64](mut c) ?=> |_| "truncated profile u64")
+}
+
+fn flag(mut c: Cursor) -> Result[bool, String] {
+    Ok(std.cursor.take_bool(mut c) ?=> |_| "invalid profile flag")
+}
+
+fn text(mut c: Cursor) -> Result[String, String] {
+    Ok(clone(std.cursor.take_text(mut c, U32Le, int.U64_MAX) ?=> |_| "invalid profile string"))
+}
+
+fn done(c: Cursor) -> Result[(), String] {
+    Ok(std.cursor.end(c) ?=> |_| "trailing profile data")
+}
+
+pub fn hprof_version(raw: Bytes) -> Result[u64, String] {
+    let mut c = std.cursor.new(raw)
+    std.cursor.expect_magic(mut c, b"HPROF\0\0\x01") ?=> |_| "invalid HPROF magic"
+    let n: u64 = int.widen(small(mut c)?)
+    if n != HPROF_FORMAT {
+        return Error("unsupported HPROF version")
+    }
+    Ok(n)
+}
+
+pub type HprofSection: key {
+    tag: u16,
+    start: u64,
+    end: u64
+}
+
+pub fn hprof_sections(raw: Bytes) -> Result[List[HprofSection], String] {
+    hprof_version(raw)?
+    let end = list.len(raw) - 4u64
+    let expected: u32 = list.word_le(raw, end)
+    if std.crc32.update(0u32, raw, 0u64, end) != expected {
+        return Error("HPROF checksum mismatch")
+    }
+    let mut c = std.cursor.over(raw, 12u64, end) ?=> |_| "truncated HPROF header"
+    if small(mut c)? != 0u32 || small(mut c)? != 14u32 {
+        return Error("expected a full v7 CPU capture")
+    }
+    let mut sections: List[HprofSection] = []
+    let mut seen: List[u16] = []
+    for _ in 0u64 .. 14u64 {
+        let tag = std.cursor.take_le::[u16](mut c) ?=> |_| "missing section tag"
+        let flags = std.cursor.take_le::[u16](mut c) ?=> |_| "missing section flags"
+        if tag < 1u16 || tag > 14u16 || flags != 0u16 || list.contains(seen, tag) {
+            return Error("invalid or duplicate profile section")
+        }
+        list.push(mut seen, tag)
+        let data = std.cursor.take_frame(mut c, U64Le, int.U64_MAX)
+            ?=> |_| "truncated profile section"
+        if list.len(data) < 4u64 {
+            return Error("missing section body")
+        }
+        let limit = end - std.cursor.remaining(c)
+        list.push(mut sections, HprofSection(tag: tag, start: limit - list.len(data), end: limit))
+    }
+    done(c)?
+    std.list.sort_stable(
+        mut sections,
+        scoped fn(a: HprofSection, b: HprofSection) -> Order {
+            order.compare(a.tag, b.tag)
+        },
+    )
+    Ok(take sections)
+}
+
+fn section(raw: Bytes, sections: List[HprofSection], tag: u64) -> View[Bytes] in raw {
+    let span = sections[tag - 1u64]
+    list.slice(raw, span.start, span.end)
+}
+
+type Function: key {
+    definition: String,
+    instance: String,
+    name: String
+}
+
+type Functions = Map[u64, Function]
+
+type Meta = Map[String, String]
+
+type Sampled = costs.Sampled
+
+type Site: key {
+    id: u64,
+    file: String,
+    line: u32
+}
+
+type Weights {
+    functions: Map[u64, Sampled],
+    lines: Map[Site, Sampled],
+    period: u64
+}
+
+type Code {
+    image: census.ByteImage,
+    ids: List[u64],
+    omitted: u64
+}
+
+fn read_meta(raw: Bytes) -> Result[Meta, String] {
+    let mut c = std.cursor.new(raw)
+    let mut m: Meta = map.new()
+    let n = small(mut c)?
+    for _ in 0u32 .. n {
+        let k = text(mut c)?
+        let v = text(mut c)?
+        let _ = flag(mut c)?
+        if map.contains(m, k) {
+            return Error("duplicate profile metadata")
+        }
+        map.put(mut m, take k, take v)
+    }
+    done(c)?
+    Ok(take m)
+}
+
+fn number(m: Meta, key: String) -> Result[Option[u64], String] {
+    let Some(s) = map.get(m, key) else {
+        return Ok(None)
+    }
+    Ok(Some(int.parse_uint(s, 10) ?=> |_| "invalid profile counter \(key)"))
+}
+
+fn counter(m: Meta, names: List[String], fallback: Option[u64]) -> Result[Option[u64], String] {
+    for name in names {
+        for suffix in ["", ":u"] {
+            if let Some(value) = number(m, "cpu_period_counted.\(name)\(suffix)")? {
+                return Ok(Some(value))
+            }
+        }
+    }
+    Ok(fallback)
+}
+
+fn profile_pmu(m: Meta, p: model.mine.PmuCounters) -> Result[model.mine.PmuMetrics, String] {
+    Ok(model
+        .mine
+        .pmu(model.mine.PmuCounters(
+        cycles: counter(m, ["cycles", "cpu-cycles"], p.cycles)?,
+        instructions: counter(m, ["instructions"], p.instructions)?,
+        branch_misses: counter(m, ["branch-misses", "branch_misses"], p.branch_misses)?,
+        l1d_misses: counter(m, ["L1-dcache-load-misses", "l1d_misses"], p.l1d_misses)?,
+        llc_misses: counter(m, ["LLC-load-misses", "llc_misses"], p.llc_misses)?,
+        dtlb_misses: counter(m, ["dTLB-load-misses", "dtlb_misses"], p.dtlb_misses)?,
+        fe_stalls: counter(m, ["stalled-cycles-frontend", "fe_stalls"], p.fe_stalls)?,
+        be_stalls: counter(m, ["stalled-cycles-backend", "be_stalls"], p.be_stalls)?,
+    )))
+}
+
+fn read_functions(raw: Bytes) -> Result[Functions, String] {
+    let mut c = std.cursor.new(raw)
+    let mut out: Functions = map.new()
+    let n = small(mut c)?
+    for _ in 0u32 .. n {
+        let id = wide(mut c)?
+        if map.contains(out, id) {
+            return Error("duplicate function id")
+        }
+        let path = if flag(mut c)? {
+            text(mut c)?
+        } else {
+            ""
+        }
+        let instance = text(mut c)?
+        let name = text(mut c)?
+        let _ = text(mut c)?
+        map.put(mut out, id, Function(definition: path, instance: instance, name: name))
+    }
+    done(c)?
+    Ok(take out)
+}
+
+fn primary_period(raw: Bytes, event: String) -> Result[u64, String] {
+    let mut c = std.cursor.new(raw)
+    let n = small(mut c)?
+    let mut total = 0u64
+    for _ in 0u32 .. n {
+        let _ = std.cursor.take_bytes(mut c, 24u64) ?=> |_| "truncated CPU sample"
+        if flag(mut c)? {
+            let _ = small(mut c)?
+        }
+        if flag(mut c)? {
+            let _ = wide(mut c)?
+        }
+        let _ = std.cursor.take_bytes(mut c, 16u64) ?=> |_| "truncated sample PC"
+        let name = std.cursor.take_text(mut c, U32Le, int.U64_MAX) ?=> |_| "invalid sample event"
+        let period = wide(mut c)?
+        if name == event {
+            let Some(sum) = int.checked_add(total, period) else {
+                return Error("CPU period overflow")
+            }
+            total = sum
+        }
+        for _ in 0u64 .. 2u64 {
+            let _ = std.cursor.take_text(mut c, U32Le, int.U64_MAX) ?=> |_| "invalid CPU sample"
+        }
+        let _ = std.cursor.take_bytes(mut c, 2u64) ?=> |_| "truncated CPU class"
+    }
+    done(c)?
+    Ok(total)
+}
+
+fn read_weights(
+    raw: Bytes,
+    event: String,
+    total: u64,
+    functions: Functions,
+) -> Result[Weights, String] {
+    let mut c = std.cursor.new(raw)
+    let mut f: Map[u64, Sampled] = map.new()
+    let mut lines: Map[Site, Sampled] = map.new()
+    let mut sum = 0u64
+    let mut attributed: Map[u64, u64] = map.new()
+    let n = small(mut c)?
+    for _ in 0u32 .. n {
+        let id = wide(mut c)?
+        let source = text(mut c)?
+        let period = wide(mut c)?
+        let _ = wide(mut c)?
+        let samples = wide(mut c)?
+        if source != event {
+            continue
+        }
+        if !map.contains(functions, id) || map.contains(f, id) {
+            return Error("invalid function summary")
+        }
+        let Some(next) = int.checked_add(sum, period) else {
+            return Error("sample period overflow")
+        }
+        sum = next
+        map.put(mut f, id, costs.Sampled(samples: samples, period: period))
+    }
+    let count = small(mut c)?
+    for _ in 0u32 .. count {
+        let file = text(mut c)?
+        let line = small(mut c)?
+        let id = wide(mut c)?
+        let source = text(mut c)?
+        let period = wide(mut c)?
+        let samples = wide(mut c)?
+        if source != event {
+            continue
+        }
+        let site = Site(id: id, file: file, line: line)
+        let Some(parent) = map.get(f, id) else {
+            return Error("missing parent function summary")
+        }
+        if period > parent.period || samples > parent.samples || map.contains(lines, site) {
+            return Error("invalid source weight")
+        }
+        let previous = map.get_or(attributed, id, 0u64)
+        if previous > parent.period - period {
+            return Error("source periods exceed exclusive function weight")
+        }
+        map.put(mut attributed, id, previous + period)
+        map.put(mut lines, take site, costs.Sampled(samples: samples, period: period))
+    }
+    done(c)?
+    let period = total
+    if period == 0u64 || sum > period || sum == 0u64 {
+        return Error("no usable primary-event weights")
+    }
+    Ok(Weights(functions: take f, lines: take lines, period: period))
+}
+
+fn read_code(raw: Bytes, functions: Functions, timing: Bytes) -> Result[Code, String] {
+    let mut c = std.cursor.new(raw)
+    let arch: census.ByteArch = match text(mut c)? {
+        "x86_64" => X86_64,
+        "aarch64" => ARM64,
+        _ => return Error("unsupported embedded architecture"),
+    }
+    let omitted = wide(mut c)?
+    let bases = small(mut c)?
+    for _ in 0u32 .. bases {
+        let _ = wide(mut c)?;
+        let _ = wide(mut c)?
+    }
+    let names = small(mut c)?
+    for _ in 0u32 .. names {
+        let _ = text(mut c)?
+    }
+    let n = small(mut c)?
+    let mut syms: List[census.Func] = if list.is_empty(timing) {
+        []
     } else {
-        "call"
+        census.elf_functions(timing)?
     }
-}
-
-pub fn symbol_summary(names: List[String]) -> model.mine.StructuralSummary {
-    let mut s = model.mine.no_structural_summary()
-    for n in names {
-        let k = classify_symbol(n)
-        if k == "allocator" { s.allocator_calls += 1u64 }
-        else if k == "retain" { s.retain_calls += 1u64 }
-        else if k == "release" { s.release_calls += 1u64 }
-        else { s.calls += 1u64 }
+    let segments: List[census.Segment] = if list.is_empty(timing) {
+        []
+    } else {
+        census.segments(timing)?
     }
-    s
+    let mut ids: List[u64] = []
+    let mut rows: List[(census.Func, Bytes)] = []
+    for _ in 0u32 .. n {
+        let id = wide(mut c)?
+        let Some(f) = map.get(functions, id) else {
+            return Error("unknown function in embedded code")
+        }
+        let address = wide(mut c)?
+        let code = clone(
+            std.cursor.take_frame(mut c, U32Le, int.U64_MAX) ?=> |_| "truncated embedded code",
+        )
+        let Some(end) = int.checked_add(address, list.len(code)) else {
+            return Error("embedded code range overflow")
+        }
+        if !list.is_empty(timing) {
+            let mut verified = false
+            for seg in segments {
+                if address < seg.vaddr || end - seg.vaddr > seg.size {
+                    continue
+                }
+                let Some(at) = int.checked_add(seg.offset, address - seg.vaddr) else {
+                    return Error("embedded address overflow")
+                }
+                let limit = host.parts.range_end(timing, "embedded code", at, list.len(code))?
+                if list.slice(timing, at, limit) == code {
+                    verified = true;
+                    break
+                }
+            }
+            if !verified {
+                return Error("embedded machine code differs from timing image")
+            }
+        }
+        let func = census.Func(name: clone(f.name), low: address, end: end)
+        list.push(mut syms, clone(func))
+        list.push(mut rows, (func, code))
+        list.push(mut ids, id)
+        let line_n = small(mut c)?
+        let mut last = 0u32
+        for j in 0u32 .. line_n {
+            let at = small(mut c)?
+            if j > 0u32 && at <= last || int.widen(at) > end - address {
+                return Error("invalid code line offset")
+            }
+            last = at
+            if small(mut c)? > names || small(mut c)? > names {
+                return Error("unknown code name")
+            }
+            if flag(mut c)? {
+                let _ = small(mut c)?
+            }
+            if flag(mut c)? {
+                let _ = small(mut c)?
+            }
+        }
+    }
+    done(c)?
+    std.list.sort_stable(
+        mut syms,
+        scoped fn(a: census.Func, b: census.Func) -> Order {
+            order.compare(a.low, b.low)
+        },
+    )
+    let mut out: List[census.ByteFunction] = []
+    for (f, data) in rows {
+        list.push(mut out, census.scan_function(data, arch, f, syms)?)
+    }
+    Ok(Code(
+        image: census.ByteImage(arch: arch, functions: take out, outside_bytes: 0u64),
+        ids: ids,
+        omitted: omitted,
+    ))
 }
 
-pub fn merge_summary(a: model.mine.StructuralSummary, b: model.mine.StructuralSummary) -> model.mine.StructuralSummary {
-    let mut s = clone(a)
-    s.scalar_fp += b.scalar_fp
-    s.packed_xmm += b.packed_xmm
-    s.packed_ymm += b.packed_ymm
-    s.scalar_int += b.scalar_int
-    s.packed_int_xmm += b.packed_int_xmm
-    s.packed_int_ymm += b.packed_int_ymm
-    s.neon += b.neon
-    s.stack_stores += b.stack_stores
-    s.stack_loads += b.stack_loads
-    s.dead_spill_stores += b.dead_spill_stores
-    s.bounds_checks += b.bounds_checks
-    s.bulk_copies += b.bulk_copies
-    s.copied_bytes += b.copied_bytes
-    s.calls += b.calls
-    s.allocator_calls += b.allocator_calls
-    s.retain_calls += b.retain_calls
-    s.release_calls += b.release_calls
-    s.indirect_branches += b.indirect_branches
-    s
+pub fn census_hprof(raw: Bytes) -> Result[census.ByteImage, String] {
+    let sections = hprof_sections(raw)?
+    let funcs = read_functions(section(raw, sections, 4))?
+    let code = read_code(section(raw, sections, 14), funcs, [])?
+    Ok(clone(code.image))
 }
 
-pub fn join_receipt(
+type Remark = model.remarks.DirectRemark
+
+type Notes = Map[model.mine.RemarkKey, bool]
+
+type Candidates = Map[String, List[u64]]
+
+fn index_remarks(rows: List[Remark]) -> Candidates {
+    let mut found: Candidates = map.new()
+    for i in 0u64 .. list.len(rows) {
+        let r = view rows[i]
+        if !actionable(r) {
+            continue
+        }
+        let mut names: List[String] = []
+        for name in [clone(r.def_path), clone(r.instance), option.unwrap_or(clone(r.symbol), "")] {
+            if name == "" || list.contains(names, name) {
+                continue
+            }
+            list.push(mut names, clone(name))
+            if option.is_none(map.update(
+                mut found,
+                name,
+                scoped fn(mut hits: List[u64]) {
+                    list.push(mut hits, i)
+                },
+            )) {
+                map.put(mut found, clone(name), [i])
+            }
+        }
+    }
+    found
+}
+
+fn field(doc: std.json.Json, path: String) -> Option[String] {
+    let v = std.json.pointer(doc, path)?
+    Some(clone(std.json.as_text(v)?))
+}
+
+fn read_notes(raw: Bytes, functions: Functions) -> Result[Notes, String] {
+    let mut c = std.cursor.new(raw)
+    let mut notes: Notes = map.new()
+    let n = small(mut c)?
+    for _ in 0u32 .. n {
+        let id = wide(mut c)?
+        let file = text(mut c)?
+        let line = small(mut c)?
+        let _ = small(mut c)?
+        let kind = text(mut c)?
+        let outcome = text(mut c)?
+        let level = text(mut c)?
+        let _ = wide(mut c)?
+        let details = text(mut c)?
+        let Some(f) = map.get(functions, id) else {
+            return Error("unknown function in profile remarks")
+        }
+        if level != "source_remark" {
+            continue
+        }
+        region heap {
+            let doc = std.json.parse(heap, details) ?=> |_| "invalid remark details"
+            if field(doc, "/scope") != Some("static") {
+                return Error("non-static source remark")
+            }
+            let reason = option.unwrap_or(field(doc, "/reason"), clone(outcome))
+            let symbol = option.unwrap_or(field(doc, "/symbol"), clone(f.instance))
+            let key = model.mine.RemarkKey(
+                pass: kind,
+                reason: reason,
+                file: file,
+                line: line,
+                function: symbol,
+            )
+            map.put(mut notes, take key, true)
+        }
+    }
+    done(c)?
+    Ok(take notes)
+}
+
+fn pathology(r: Remark, s: model.mine.StructuralSummary) -> (String, u64) {
+    let mut label = ""
+    std.string.push_lower(mut label, "\(r.kind) \(option.unwrap_or(clone(r.reason),""))")
+    if string.contains(label, "vector")
+        || string.contains(label, "simd")
+        || string.contains(label, "scalar") {
+        return ("scalar", s.scalar_fp + s.scalar_int)
+    }
+    if string.contains(label, "spill") || string.contains(label, "stack") {
+        return ("spill", s.stack_loads + s.stack_stores)
+    }
+    if string.contains(label, "bound") || string.contains(label, "range_check") {
+        return ("bounds", s.bounds_checks)
+    }
+    if string.contains(label, "copy") || string.contains(label, "move_bytes") {
+        return ("copy", s.bulk_copies)
+    }
+    if string.contains(label, "alloc") || string.contains(label, "heap") {
+        return ("allocator", s.allocator_calls)
+    }
+    if string.contains(label, "retain")
+        || string.contains(label, "release")
+        || string.contains(label, "rc_") {
+        return ("retain_release", s.retain_calls + s.release_calls)
+    }
+    if string.contains(label, "devirt") || string.contains(label, "indirect") {
+        return ("indirect", s.indirect_branches)
+    }
+    if string.contains(label, "inline") {
+        return ("inline", s.calls)
+    }
+    ("other", 0u64)
+}
+
+fn actionable(r: Remark) -> bool {
+    r.outcome == "missed" || r.outcome == "avoidable" || r.outcome == "oversized"
+}
+
+fn finding(
     receipt: model.mine.WorkloadReceipt,
-    function: String,
+    r: Remark,
+    s: model.mine.StructuralSummary,
     samples: u64,
-    census: model.mine.StructuralSummary,
-    remark: Option[model.mine.RemarkEvidence],
-    uninstrumented: Bytes,
-    remarked: Bytes,
-) -> Result[model.mine.JoinedFinding, String] {
-    let equal = marker_images_equal(uninstrumented, remarked)?
-    Ok(model.mine.make_joined(receipt, function, remark, census, samples, equal))
+    weight: Sampled,
+    total: u64,
+) -> model.mine.JoinedFinding {
+    let (label, count) = pathology(r, s)
+    let numerator: f64 = float.from_int(order.min(count, s.instructions))
+    let denominator: f64 = float.from_int(order.max(s.instructions, 1u64))
+    let mut evidence = model.mine.remark_evidence(r, weight.samples, numerator / denominator, label)
+    evidence.basis = StructuralBound
+    model.mine.make_joined(
+        receipt,
+        clone(evidence.key.function),
+        Some(evidence),
+        s,
+        samples,
+        weight.period,
+        total,
+        true,
+    )
+}
+
+fn matches_function(f: Function, r: Remark) -> bool {
+    if f.definition != "" && f.definition != r.def_path {
+        return false
+    }
+    if f.instance != "" && r.instance != "" && r.instance != f.instance {
+        return false
+    }
+    f.definition == r.def_path && r.def_path != ""
+        || f.name == r.def_path
+        || f.name == r.instance
+        || Some(clone(f.name)) == r.symbol
+}
+
+fn check_digest(
+    digest: Option[String],
+    plain: Bytes,
+    marked: Bytes,
+    mode: ImageMode,
+) -> Result[(), String] {
+    if let Some(id) = digest {
+        if id != ""
+            && id != std.digest.sha256_hex(plain)
+            && (mode == DualBuild || id != std.digest.sha256_hex(marked)) {
+            return Error("profile does not match timing image")
+        }
+    }
+    Ok(())
 }
 
 pub fn join_hprof(
     receipt: model.mine.WorkloadReceipt,
-    function: String,
-    samples: u64,
-    census: model.mine.StructuralSummary,
-    remark: Option[model.mine.RemarkEvidence],
-    hprof: Bytes,
-) -> Result[model.mine.JoinedFinding, String] {
-    hprof_version(hprof)?
-    let _ = hprof_machine_code(hprof)?
-    let equal = !hprof_has_remarks(hprof)?
-    Ok(model.mine.make_joined(receipt, function, remark, census, samples, equal))
+    raw: Bytes,
+    plain: Bytes,
+    marked: Bytes,
+    mode: ImageMode,
+) -> Result[Mining, String] {
+    check_images(plain, marked, mode)?
+    let sections = hprof_sections(raw)?
+    let meta = read_meta(section(raw, sections, 1))?
+    if let Some(id) = map.get(meta, "image_digest") {
+        check_digest(Some(clone(id)), plain, marked, mode)?
+    }
+    let Some(event) = map.get(meta, "primary_event") else {
+        return Error("missing primary event")
+    }
+    let functions = read_functions(section(raw, sections, 4))?
+    let weights = read_weights(
+        section(raw, sections, 9),
+        event,
+        match number(meta, "cpu_period_sampled.\(event)")? {
+            Some(n) => n,
+            None => primary_period(section(raw, sections, 7), event)?,
+        },
+        functions,
+    )?
+    let notes = read_notes(section(raw, sections, 10), functions)?
+    let code = read_code(section(raw, sections, 14), functions, plain)?
+    if code.image.arch != census.elf_arch(plain)? {
+        return Error("embedded code architecture mismatch")
+    }
+    let mut run = clone(receipt)
+    run.pmu = profile_pmu(meta, receipt.pmu.counters)?
+    let rows = remarks.read_remarks(marked)?
+    let candidates = index_remarks(rows)
+    let mut out: List[model.mine.JoinedFinding] = []
+    for i in 0u64 .. list.len(code.ids) {
+        let id = code.ids[i]
+        let Some(f) = map.get(functions, id) else {
+            continue
+        }
+        let Some(hot) = map.get(weights.functions, id) else {
+            continue
+        }
+        let structural = view code.image.functions[i].structural
+        let mut matched: List[(Remark, Sampled)] = []
+        let mut multiplicity: Map[Site, u64] = map.new()
+        let mut seen: Notes = map.new()
+        let lookup = if f.definition == "" {
+            clone(f.name)
+        } else {
+            clone(f.definition)
+        }
+        if let Some(indices) = map.get(candidates, lookup) {
+            for j in indices {
+                let r = view rows[j]
+                if !matches_function(f, r) {
+                    continue
+                }
+                let site = Site(id: id, file: clone(r.file), line: r.line)
+                let Some(weight) = map.get(weights.lines, site) else {
+                    continue
+                }
+                let key = model.mine.remark_key(r)
+                if map.contains(seen, key) || map.len(notes) > 0u64 && !map.contains(notes, key) {
+                    continue
+                }
+                map.put(mut seen, take key, true)
+                let n = map.get_or(multiplicity, site, 0u64)
+                map.put(mut multiplicity, take site, n + 1u64)
+                list.push(mut matched, (clone(r), clone(weight)))
+            }
+        }
+        for (r, weight) in matched {
+            let n = map.get_or(multiplicity, Site(id: id, file: clone(r.file), line: r.line), 1u64)
+            let part = costs.Sampled(samples: weight.samples, period: weight.period / n)
+            list.push(mut out, finding(run, r, structural, hot.samples, part, weights.period))
+        }
+        if list.is_empty(matched) {
+            list.push(
+                mut out,
+                model.mine.make_joined(
+                    run,
+                    f.name,
+                    None,
+                    structural,
+                    hot.samples,
+                    hot.period,
+                    weights.period,
+                    true,
+                ),
+            )
+        }
+    }
+    Ok(Mining(
+        event: clone(event),
+        total_period: weights.period,
+        lost_samples: number(meta, "samples_lost")?,
+        omitted_code: code.omitted,
+        image: clone(code.image),
+        findings: take out,
+    ))
 }
 
-pub fn join_sites(
-    receipt: model.mine.WorkloadReceipt,
-    sites: List[HotSite],
-    uninstrumented: Bytes,
-    remarked: Bytes,
-) -> Result[List[Finding], String] {
-    let equal = marker_images_equal(uninstrumented, remarked)?
-    let mut out: List[Finding] = list.new()
-    for site in sites {
-        let evidence = match site.remark {
-            Some(r) => Some(model.mine.remark_evidence(r, site.samples, site.realised, site.pathology_class)),
-            None => None,
-        }
-        list.push(
-            mut out,
-            model.mine.make_joined(
-                receipt,
-                site.function,
-                evidence,
-                site.census,
-                site.samples,
-                equal,
-            ),
-        )
+fn count(doc: std.json.Json, path: String) -> Result[u64, String] {
+    let Some(v) = std.json.pointer(doc, path) else {
+        return Error("missing count \(path)")
     }
-    Ok(take out)
+    if let Some(n) = std.json.as_u64(v) {
+        return Ok(n)
+    }
+    if let Some(s) = std.json.as_text(v) {
+        return Ok(int.parse_uint(s, 10) ?=> |_| "bad count \(path)")
+    }
+    Error("invalid count \(path)")
+}
+
+type Quality: key {
+    digest: Option[String],
+    lost: Option[u64]
+}
+
+fn quality(doc: std.json.Json, event: String) -> Result[Quality, String] {
+    if field(doc, "/exit_class") != Some("ok") {
+        return Error("failed prof query")
+    }
+    if let Some(primary) = field(doc, "/result/quality/primary_event") {
+        if primary != event {
+            return Error("conflicting primary events")
+        }
+    }
+    let mut lost: Option[u64] = None
+    if let Some(value) = std.json.pointer(doc, "/result/quality/samples_lost") {
+        if let Null = value {
+            lost = None
+        } else {
+            lost = Some(count(doc, "/result/quality/samples_lost")?)
+        }
+    }
+    Ok(Quality(digest: field(doc, "/result/quality/image_digest"), lost: lost))
+}
+
+fn read_reports(
+    top: Bytes,
+    cost: Bytes,
+    losses: Bytes,
+    cap: costs.Capture,
+) -> Result[(Map[String, Sampled], Quality), String] {
+    let mut hot: Map[String, Sampled] = map.new()
+    let mut q = Quality(digest: None, lost: None)
+    read_report(mut hot, mut q, "top", top, cap)?
+    read_report(mut hot, mut q, "costs", cost, cap)?
+    read_report(mut hot, mut q, "losses", losses, cap)?
+    Ok((take hot, take q))
+}
+
+fn read_report(
+    mut hot: Map[String, Sampled],
+    mut q: Quality,
+    name: String,
+    raw: Bytes,
+    cap: costs.Capture,
+) -> Result[(), String] {
+    let Some(source) = string.view_utf8(raw) else {
+        return Error("profile JSON is not UTF-8")
+    }
+    region heap {
+        let doc = std.json.parse(heap, source) ?=> |_| "invalid profile JSON"
+        let info = quality(doc, cap.event)?
+        if q.digest != None && info.digest != None && q.digest != info.digest
+            || q.lost != None && info.lost != None && q.lost != info.lost {
+            return Error("queries describe different profiles")
+        }
+        if info.digest != None {
+            q.digest = clone(info.digest)
+        }
+        if info.lost != None {
+            q.lost = info.lost
+        }
+        let Some(data) = std.json.pointer(doc, "/result/result") else {
+            return Error("missing prof answer")
+        }
+        if name == "top" {
+            if field(data, "/event") != Some(clone(cap.event))
+                || count(data, "/coverage/total/period")? != cap.total.period
+                || count(data, "/coverage/total/samples")? != cap.total.samples {
+                return Error("top and costs totals differ")
+            }
+            let Some(cut) = std.json.field(data, "truncated") else {
+                return Error("missing top coverage")
+            }
+            if std.json.as_bool(cut) != Some(false) {
+                return Error("truncated prof top")
+            }
+            let Some(Arr(rows)) = std.json.field(data, "rows") else {
+                return Error("missing top rows")
+            }
+            for row in rows {
+                let Some(key) = field(row, "/function") else {
+                    return Error("missing function")
+                }
+                let samples = count(row, "/sample_count")?
+                let period = count(row, "/self_total")?
+                if map.contains(hot, key)
+                    || samples > cap.total.samples
+                    || period > cap.total.period {
+                    return Error("invalid top row")
+                }
+                map.put(mut hot, take key, costs.Sampled(samples: samples, period: period))
+            }
+        } else if name == "losses" {
+            for table in ["ledger", "gaps", "footers"] {
+                let Some(Arr(_)) = std.json.pointer(data, "/\(table)/rows") else {
+                    return Error("missing losses table")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn join_json(
+    receipt: model.mine.WorkloadReceipt,
+    top: Bytes,
+    cost: Bytes,
+    losses: Bytes,
+    plain: Bytes,
+    marked: Bytes,
+    mode: ImageMode,
+    ranges: List[census.Func],
+) -> Result[Mining, String] {
+    check_images(plain, marked, mode)?
+    let cap = costs.parse_capture(cost)?
+    let (hot, q) = read_reports(top, cost, losses, cap)?
+    check_digest(q.digest, plain, marked, mode)?
+    let img = census.census_elf(plain, ranges)?
+    let rows = remarks.read_remarks(marked)?
+    let candidates = index_remarks(rows)
+    let mut out: List[model.mine.JoinedFinding] = []
+    let mut locations: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(img.functions) {
+        map.put(mut locations, clone(img.functions[i].function.name), i)
+    }
+    for row in cap.rows {
+        let Some(indices) = map.get(candidates, row.definition) else {
+            continue
+        }
+        for index in indices {
+            let r = view rows[index]
+            let key = model.mine.remark_key(r)
+            if row.kind != key.pass
+                || row.file != key.file
+                || row.line != int.widen(key.line)
+                || row.outcome != r.outcome
+                || option.unwrap_or(clone(row.reason), clone(row.outcome)) != key.reason
+                || row.definition != r.def_path && row.definition != key.function {
+                continue
+            }
+            let Some(weight) = row.exclusive else {
+                continue
+            }
+            let mut depth: Option[u64] = None
+            for name in [clone(row.definition), clone(key.function), clone(r.instance)] {
+                if let Some(h) = map.get(hot, name) {
+                    depth = Some(h.samples);
+                    break
+                }
+            }
+            let Some(samples) = depth else {
+                continue
+            }
+            let mut placed = false
+            for name in [clone(key.function), clone(r.def_path), clone(r.instance)] {
+                if let Some(i) = map.get(locations, name) {
+                    list.push(
+                        mut out,
+                        finding(
+                            receipt,
+                            r,
+                            img.functions[i].structural,
+                            samples,
+                            weight,
+                            cap.total.period,
+                        ),
+                    )
+                    placed = true
+                    break
+                }
+            }
+            if placed {
+                break
+            }
+        }
+    }
+    Ok(Mining(
+        event: clone(cap.event),
+        total_period: cap.total.period,
+        lost_samples: q.lost,
+        omitted_code: 0u64,
+        image: img,
+        findings: take out,
+    ))
 }
 
 pub fn render_veins(veins: List[model.mine.Vein]) -> (String, String, String) {

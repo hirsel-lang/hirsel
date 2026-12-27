@@ -1,102 +1,621 @@
-fn as_bytes(xs: List[u8]) -> Bytes { clone(xs) }
+@test
+fn x86_vector_widths_and_instruction_boundaries() {
+    let code =
+        b"\xf3\x0f\x58\xc0\x0f\x58\xc0\xc4\xe1\x7d\x58\xc0\xc5\xfa\x58\xc1\x66\x0f\xfe\xc1\xc5\xfd\xfe\xc1\x48\x01\xf8"
+    let s = census.structural_bytes(code, X86_64)
+    assert(s.instructions == 7 && s.scalar_fp == 2 && s.packed_xmm == 1 && s.packed_ymm == 1)
+    assert(s.scalar_int == 1 && s.packed_int_xmm == 1 && s.packed_int_ymm == 1)
+    let noise =
+        b"\x48\xb8\xe8\xf3\xa4\xff\xd0\x0f\x58\xc0\x48\x8b\x84\x24\xe8\xff\xd0\xff\x75\xfc\xc5\xfd\x58"
+    let n = census.structural_bytes(noise, X86_64)
+    assert(
+        n.instructions == 3
+            && n.calls == 0
+            && n.indirect_branches == 0
+            && n.bulk_copies == 0
+            && n.packed_ymm == 0
+            && n.packed_xmm == 0
+            && n.bounds_checks == 0,
+    )
+}
 
 @test
-fn x86_scalar_xmm_ymm_spills_bounds_copy_and_indirect_branch_are_counted() -> Result[(), String] {
-    // addss, addps, vaddps (VEX.L=1), mov stack store/load, cmp/jcc, rep movsb and call *reg.
-    let raw: Bytes = as_bytes([
-        0xf3u8, 0x0fu8, 0x58u8, 0xc0u8,
-        0x0fu8, 0x58u8, 0xc0u8, 0xc0u8,
-        0xc4u8, 0xe1u8, 0x7du8, 0x58u8, 0xc0u8,
-        0x89u8, 0x44u8, 0x24u8, 0x08u8,
-        0x8bu8, 0x44u8, 0x24u8, 0x08u8,
-        0x83u8, 0xf8u8, 0x01u8, 0x75u8, 0x02u8,
-        0xf3u8, 0xa4u8, 0xffu8, 0xd0u8,
-    ])
-    let mut fs: List[census.Func] = list.new()
-    list.push(mut fs, census.Func(name: "hot", low: 0u64, end: list.len(raw)))
-    let img = result.unwrap(census.scan_bytes(raw, X86_64, 0u64, fs))
-    let s = img.functions[0u64].structural
-    if s.scalar_fp != 1u64 || s.packed_xmm == 0u64 || s.packed_ymm != 1u64 {
-        return Error("x86 arithmetic widths differ")
+fn spill_identity_excludes_source_register_and_stops_at_reload_or_control_flow() {
+    let s = census.structural_bytes(
+        b"\x89\x44\x24\x08\x89\x54\x24\x08\x8b\x4c\x24\x08\x89\x44\x24\x08\xff\xd0\x89\x54\x24\x08\xff\xe0",
+        X86_64,
+    )
+    assert(s.stack_stores == 4 && s.stack_loads == 1 && s.dead_spill_stores == 1)
+    assert(s.indirect_branches == 2 && s.calls == 1)
+    let n = census.structural_bytes(
+        b"\x89\x45\xf8\x89\x44\x24\xf8\x41\x89\x44\x24\xf8\x89\x44\x8c\xf8\x48\x89\x45\xf8",
+        X86_64,
+    )
+    assert(n.stack_stores == 3 && n.dead_spill_stores == 0)
+}
+
+@test
+fn backedges_are_loops_and_only_compare_to_trap_edges_are_bounds() -> Result[(), String] {
+    let raw = b"\xf3\x0f\x58\xc0\x83\xf8\x01\x75\xf7\x39\xd0\x73\x01\xc3\x0f\x0b"
+    let img = census.scan_bytes(raw, X86_64, 128, [census.Func(name: "hot", low: 128, end: 144)])?
+    let f = view img.functions[0]
+    assert(f.structural.bounds_checks == 1 && list.len(f.loops) == 1)
+    assert(
+        f.loops[0].low == 128
+            && f.loops[0].end == 137
+            && f.loops[0].structural.scalar_fp == 1
+            && f.loops[0].structural.bounds_checks == 0,
+    )
+    assert(result
+        .is_err(census.scan_bytes(
+        raw,
+        X86_64,
+        128,
+        [census.Func(name: "bad", low: 127, end: 130)],
+    )))
+    Ok(())
+}
+
+@test
+fn direct_calls_resolve_targets_and_copy_sizes_by_abi() -> Result[(), String] {
+    let raw =
+        b"\xba\x40\0\0\0\xe8\x16\0\0\0\xe8\x12\0\0\0\xe8\x0e\0\0\0\xe8\x0a\0\0\0\xb9\x08\0\0\0\xf3\xa4\xc3\xc3\xc3\xc3"
+    let img = census.scan_bytes(
+        raw,
+        X86_64,
+        0,
+        [
+            census.Func(name: "hot", low: 0, end: 32),
+            census.Func(name: "move_bytes", low: 32, end: 33),
+            census.Func(name: "native_heap", low: 33, end: 34),
+            census.Func(name: "rc_retain", low: 34, end: 35),
+            census.Func(name: "rc_release", low: 35, end: 36),
+        ],
+    )?
+    let s = img.functions[0].structural
+    assert(
+        s.calls == 4
+            && s.bulk_copies == 2
+            && s.copied_bytes == 72
+            && s.allocator_calls == 1
+            && s.retain_calls == 1
+            && s.release_calls == 1,
+    )
+    Ok(())
+}
+
+@test
+fn arm64_fp_neon_stack_and_control_flow_are_disjoint() {
+    let code =
+        b"\x20\x28\x20\x1e\x20\xd4\x20\x4e\x20\x84\x20\x4e\x20\x00\x02\x8b\xe0\x07\x00\xf9\xe1\x07\x00\xf9\xe2\x07\x40\xf9\x00\x04\x00\x39\x1f\x04\x00\xf1\x42\x00\x00\x54\x00\x00\x00\x94\x00\x00\x20\xd4\x00\x00\x3f\xd6\x00\x00\x1f\xd6"
+    let s = census.structural_bytes(code, ARM64)
+    assert(s.instructions == 14 && s.scalar_fp == 1 && s.scalar_int == 1 && s.neon == 2)
+    assert(s.stack_stores == 2 && s.stack_loads == 1 && s.dead_spill_stores == 1)
+    assert(s.calls == 2 && s.indirect_branches == 2 && s.bounds_checks == 1)
+    let n = census.structural_bytes(
+        b"\x20\x28\x20\x1e\x20\x84\x20\x0e\x00\x04\x40\x39\x40\x00\x00\x54",
+        ARM64,
+    )
+    assert(n.scalar_fp == 1 && n.neon == 0 && n.stack_loads == 0 && n.bounds_checks == 0)
+}
+
+const DETAILS: String = "{\"scope\":\"static\",\"symbol\":\"hot\",\"reason\":\"branch\"}"
+
+const NOTES: String =
+    "[[\"app/hot\",\"hot[u64]\",\"app.hirsel\",10,1,\"vectorize\",\"missed\",5,{\"scope\":\"static\",\"symbol\":\"hot\",\"reason\":\"branch\"}]]"
+
+fn x86() -> Bytes {
+    b"\xf3\x0f\x58\xc0\xc3"
+}
+
+fn zeros(mut b: Bytes, n: u64) {
+    for _ in 0u64 .. n {
+        list.push(mut b, 0u8)
     }
-    if s.stack_stores != 1u64 || s.stack_loads != 1u64 || s.bounds_checks == 0u64 || s.bulk_copies != 1u64 || s.indirect_branches != 1u64 {
-        let stores = s.stack_stores
-        let loads = s.stack_loads
-        let bounds = s.bounds_checks
-        let copies = s.bulk_copies
-        let indirect = s.indirect_branches
-        return Error("x86 structural counters differ \(stores)/\(loads)/\(bounds)/\(copies)/\(indirect)")
+}
+
+fn section(mut b: Bytes, name: u32, kind: u32, offset: u64, size: u64) {
+    list.put_word_le(mut b, name)
+    list.put_word_le(mut b, kind)
+    list.put_word_le(
+        mut b,
+        if name == 1u32 {
+            6u64
+        } else {
+            0u64
+        },
+    )
+    list.put_word_le(mut b, 0x400000u64 + offset)
+    list.put_word_le(mut b, offset)
+    list.put_word_le(mut b, size)
+    zeros(mut b, 24)
+}
+
+fn elf(code: Bytes, arch: u16, notes: String) -> Bytes {
+    let names = b"\0.text\0.debug_hirsel_remarks\0.shstrtab\0"
+    let mut b: Bytes = clone(b"\x7fELF\x02\x01\x01")
+    zeros(mut b, 9)
+    let n = list.len(code)
+    let m = string.byte_len(notes)
+    let end = 120u64 + n + m + list.len(names)
+    list.put_word_le(mut b, 2u16)
+    list.put_word_le(mut b, arch)
+    list.put_word_le(mut b, 1u32)
+    for x in [0x400078u64, 64u64, end] {
+        list.put_word_le(mut b, x)
+    }
+    list.put_word_le(mut b, 0u32)
+    let count = if m == 0u64 {
+        3u16
+    } else {
+        4u16
+    }
+    for x in [64u16, 56u16, 1u16, 64u16, count, count - 1u16] {
+        list.put_word_le(mut b, x)
+    }
+    list.put_word_le(mut b, 1u32)
+    list.put_word_le(mut b, 5u32)
+    for x in [0u64, 0x400000u64, 0x400000u64, 120u64 + n, 120u64 + n, 4096u64] {
+        list.put_word_le(mut b, x)
+    }
+    list.append(mut b, code)
+    list.append(mut b, string.as_bytes(notes))
+    list.append(mut b, names)
+    zeros(mut b, 64)
+    section(mut b, 1, 1, 120, n)
+    if m > 0 {
+        section(mut b, 7, 1, 120 + n, m)
+    }
+    section(mut b, 29, 3, 120 + n + m, list.len(names))
+    b
+}
+
+@test
+fn real_elf_address_mapping_and_marker_guard() -> Result[(), String] {
+    let plain = elf(x86(), 62, "")
+    let marked = elf(x86(), 62, NOTES)
+    let changed = elf(b"\x90\xc3", 62, NOTES)
+    mine_census.require_marker_safe(plain, marked)?
+    assert(result.is_err(mine_census.require_marker_safe(plain, changed)))
+    assert(result.is_err(mine_census.check_images(marked, changed, DualBuild)))
+    mine_census.check_images(plain, changed, DualBuild)?
+    assert(result.is_err(mine_census.marker_images_equal(b"bad", b"bad")))
+    assert(result.is_err(mine_census.marker_images_equal(elf(b"", 62, ""), elf(b"", 62, ""))))
+    let x = census.census_elf(plain, [])?
+    assert(x.functions[0].function.low == 0x400078 && x.functions[0].structural.instructions == 2)
+    let arm = census.census_elf(elf(b"\x20\xd4\x20\x4e", 183, ""), [])?
+    assert(
+        arm.arch == ARM64 && census.summary(arm).neon == 1 && census.summary(arm).instructions == 1,
+    )
+    Ok(())
+}
+
+fn run_receipt() -> model.mine.WorkloadReceipt {
+    model.mine.WorkloadReceipt(
+        workload_id: "fixture",
+        axis: DenseFpSimd,
+        kit_sha: "kit",
+        source_sha: "source",
+        cpu_model: "test",
+        pinned_core: 1,
+        digest_status: DigestMatched,
+        output_digest: Some("ok"),
+        state_digest: None,
+        peer_name: "peer",
+        peer_mode: SIMD,
+        instructions_median: Some(100),
+        instructions_mad: Some(1),
+        cycles_median: Some(50),
+        cycles_mad: Some(2),
+        pmu: model.mine.pmu(model.mine.no_pmu()),
+        arm64_static: None,
+        wasm32_digest: None,
+    )
+}
+
+fn put(mut b: Bytes, s: String) {
+    list.put_word_le::[u32](mut b, int.truncate(string.byte_len(s)))
+    list.append(mut b, string.as_bytes(s))
+}
+
+fn block(mut raw: Bytes, tag: u16, payload: Bytes) {
+    list.put_word_le(mut raw, tag)
+    list.put_word_le(mut raw, 0u16)
+    list.put_word_le(mut raw, list.len(payload))
+    list.append(mut raw, payload)
+}
+
+fn capture(plain: Bytes, embedded: bool) -> Bytes {
+    let mut raw = clone(b"HPROF\0\0\x01")
+    for x in [7u32, 0u32, 14u32] {
+        list.put_word_le(mut raw, x)
+    }
+    let mut meta: Bytes = []
+    let pairs: List[
+        (String, String),
+    ] = [
+        ("primary_event", "cycles"),
+        ("image_digest", std.digest.sha256_hex(plain)),
+        (
+            if embedded {
+                "cpu_period_sampled.cycles"
+            } else {
+                "cpu_period_retained.cycles"
+            },
+            "40000",
+        ),
+        ("cpu_period_counted.cycles", "50000"),
+        ("cpu_period_counted.instructions", "100000"),
+        ("cpu_period_counted.branch-misses", "200"),
+        ("samples_lost", "7"),
+        ("samples_total", "2001"),
+    ]
+    list.put_word_le::[u32](mut meta, int.truncate(list.len(pairs)))
+    for (k, v) in pairs {
+        put(mut meta, k)
+        put(mut meta, v)
+        list.push(
+            mut meta,
+            if k == "primary_event" || k == "image_digest" {
+                0u8
+            } else {
+                1u8
+            },
+        )
+    }
+    block(mut raw, 1, meta)
+    let mut m: Bytes = []
+    list.put_word_le(mut m, 1u32)
+    for x in [1u64, 0x400000u64, 0x401000u64, 0u64] {
+        list.put_word_le(mut m, x)
+    }
+    put(mut m, "app")
+    list.append(mut m, b"\0\x01")
+    put(mut m, std.digest.sha256_hex(plain))
+    zeros(mut m, 9)
+    block(mut raw, 2, m)
+    let mut t: Bytes = []
+    list.put_word_le(mut t, 1u32)
+    list.put_word_le(mut t, 1u64)
+    list.put_word_le(mut t, 1u32)
+    list.put_word_le(mut t, 1u32)
+    put(mut t, "thread")
+    zeros(mut t, 9)
+    block(mut raw, 3, t)
+    let mut f: Bytes = []
+    list.put_word_le(mut f, 1u32)
+    list.put_word_le(mut f, 1u64)
+    list.push(mut f, 1u8)
+    for s in ["app/hot", "hot[u64]", "app/hot", "hirsel"] {
+        put(mut f, s)
+    }
+    block(mut raw, 4, f)
+    let mut frames: Bytes = []
+    let mut calls: Bytes = []
+    list.put_word_le(mut frames, 2u32)
+    list.put_word_le(mut calls, 2u32)
+    for id in [1u64, 2u64] {
+        list.put_word_le(mut frames, id)
+        if id == 1u64 {
+            for x in [1u64, 120u64, 1u64] {
+                list.push(mut frames, 1u8);
+                list.put_word_le(mut frames, x)
+            }
+            list.push(mut frames, 1u8)
+            put(mut frames, "app.hirsel")
+            list.push(mut frames, 1u8)
+            list.put_word_le(mut frames, 10u32)
+            zeros(mut frames, 2)
+        } else {
+            zeros(mut frames, 7)
+        }
+        list.put_word_le(mut calls, id)
+        list.push(mut calls, 0u8)
+        list.put_word_le(mut calls, id)
+        list.put_word_le(mut calls, 1u32)
+    }
+    block(mut raw, 5, frames)
+    block(mut raw, 6, calls)
+    let mut cpu: Bytes = []
+    list.put_word_le(mut cpu, 2001u32)
+    for id in 1u64 .. 2002u64 {
+        for x in [id, id, 1u64] {
+            list.put_word_le(mut cpu, x)
+        }
+        zeros(mut cpu, 2)
+        list.put_word_le(
+            mut cpu,
+            if id <= 2000u64 {
+                1u64
+            } else {
+                2u64
+            },
+        )
+        list.put_word_le(mut cpu, 0x400078u64)
+        put(mut cpu, "cycles")
+        list.put_word_le(
+            mut cpu,
+            if id <= 2000u64 {
+                10u64
+            } else {
+                20000u64
+            },
+        )
+        put(mut cpu, "host")
+        put(mut cpu, "complete")
+        zeros(mut cpu, 2)
+    }
+    block(mut raw, 7, cpu)
+    block(mut raw, 8, b"\0\0\0\0")
+    let mut weights: Bytes = []
+    list.put_word_le(mut weights, 1u32)
+    list.put_word_le(mut weights, 1u64)
+    put(mut weights, "cycles")
+    for x in [20000u64, 20000u64, 2000u64] {
+        list.put_word_le(mut weights, x)
+    }
+    list.put_word_le(mut weights, 1u32)
+    put(mut weights, "app.hirsel")
+    list.put_word_le(mut weights, 10u32)
+    list.put_word_le(mut weights, 1u64)
+    put(mut weights, "cycles")
+    list.put_word_le(mut weights, 20000u64)
+    list.put_word_le(mut weights, 2000u64)
+    block(mut raw, 9, weights)
+    let mut notes: Bytes = []
+    list.put_word_le(mut notes, 1u32)
+    list.put_word_le(mut notes, 1u64)
+    put(mut notes, "app.hirsel")
+    list.put_word_le(mut notes, 10u32)
+    list.put_word_le(mut notes, 1u32)
+    for s in ["vectorize", "missed", "source_remark"] {
+        put(mut notes, s)
+    }
+    list.put_word_le(mut notes, 5u64)
+    put(mut notes, DETAILS)
+    if embedded {
+        block(mut raw, 10, notes)
+    } else {
+        block(mut raw, 10, b"\0\0\0\0")
+    }
+    for (tag, n) in [(11u16, 16u64), (12u16, 20u64), (13u16, 32u64)] {
+        let mut empty: Bytes = []
+        zeros(mut empty, n)
+        block(mut raw, tag, empty)
+    }
+    let mut code: Bytes = []
+    put(mut code, "x86_64")
+    list.put_word_le(mut code, 0u64)
+    list.put_word_le(mut code, 1u32)
+    list.put_word_le(mut code, 1u64)
+    list.put_word_le(mut code, 0x400000u64)
+    list.put_word_le(mut code, 2u32)
+    put(mut code, "hot")
+    put(mut code, "app.hirsel")
+    list.put_word_le(mut code, 1u32)
+    list.put_word_le(mut code, 1u64)
+    list.put_word_le(mut code, 0x400078u64)
+    list.put_word_le(mut code, 5u32)
+    list.append(mut code, x86())
+    for x in [1u32, 0u32, 1u32, 2u32] {
+        list.put_word_le(mut code, x)
+    }
+    list.push(mut code, 1u8)
+    list.put_word_le(mut code, 10u32)
+    list.push(mut code, 0u8)
+    block(mut raw, 14, code)
+    let crc = std.crc32.update(0u32, raw, 0u64, list.len(raw))
+    list.put_word_le(mut raw, crc)
+    raw
+}
+
+@test
+fn profile_joins_static_reasons_primary_weights_embedded_code_and_pmu() -> Result[(), String] {
+    let plain = elf(x86(), 62, "")
+    let raw = capture(plain, true)
+    let joined = mine_census.join_hprof(
+        run_receipt(),
+        raw,
+        plain,
+        elf(x86(), 62, NOTES),
+        RequireIdentical,
+    )?
+    assert(
+        joined.total_period == 40000
+            && joined.event == "cycles"
+            && joined.lost_samples == Some(7u64),
+    )
+    assert(list.len(joined.findings) == 1 && joined.image.functions[0].function.low == 0x400078)
+    let f = view joined.findings[0]
+    assert(
+        f.status == Joined
+            && f.samples == 2000
+            && f.exclusive_period == 20000
+            && f.function == "hot",
+    )
+    assert(f.census.instructions == 2 && f.census.scalar_fp == 1 && f.census.calls == 0)
+    assert(
+        float.eq(option.unwrap(f.pmu.ipc), 2.0) && float.eq(option.unwrap(f.pmu.branch_mpki), 2.0),
+    )
+    let Some(r) = f.remark else {
+        return Error("missing matched remark")
+    }
+    assert(
+        r.key.pass == "vectorize"
+            && r.key.reason == "branch"
+            && r.static_count == 5
+            && r.samples == 2000,
+    )
+    let veins = model.mine.cluster(joined.findings)
+    assert(list.len(veins) == 1 && float.eq(veins[0].leverage_score, -float.log1p(-0.25)))
+    let (json, md, latest) = mine_census.render_veins(veins)
+    assert(
+        string.contains(json, "exclusive_period")
+            && string.contains(md, "app.hirsel:10")
+            && string.contains(md, "(simd)")
+            && string.contains(latest, "vectorize"),
+    )
+    Ok(())
+}
+
+@test
+fn profile_mismatched_join_keys_cannot_receive_weight() -> Result[(), String] {
+    let plain = elf(x86(), 62, "")
+    let raw = capture(plain, true)
+    for (
+        key,
+        value,
+    ) in [
+        ("app/hot", "app/cold"),
+        ("app.hirsel", "other.hirsel"),
+        (",10,", ",11,"),
+        ("branch", "alignment"),
+        ("vectorize", "bounds"),
+        ("\"hot\"", "\"cold\""),
+    ] {
+        let mut bad = ""
+        string.push_replaced(mut bad, NOTES, key, value)
+        let result = mine_census.join_hprof(
+            run_receipt(),
+            raw,
+            plain,
+            elf(x86(), 62, bad),
+            RequireIdentical,
+        )?
+        assert(
+            option.is_none(result.findings[0].remark)
+                && list.is_empty(model.mine.cluster(result.findings)),
+        )
     }
     Ok(())
 }
 
 @test
-fn dead_spills_are_only_same_frame_slot_and_indirect_jumps_are_counted() -> Result[(), String] {
-    let raw: Bytes = as_bytes([
-        0x89u8, 0x44u8, 0x24u8, 0x08u8,
-        0x89u8, 0x44u8, 0x24u8, 0x08u8,
-        0x89u8, 0x44u8, 0x24u8, 0x10u8,
-        0xffu8, 0xe0u8,
-    ])
-    let mut fs: List[census.Func] = list.new()
-    list.push(mut fs, census.Func(name: "spill", low: 0u64, end: list.len(raw)))
-    let s = result.unwrap(census.scan_bytes(raw, X86_64, 0u64, fs)).functions[0u64].structural
-    if s.stack_stores != 3u64 || s.dead_spill_stores != 1u64 || s.indirect_branches != 1u64 {
-        return Error("dead spill or indirect jump classification differs")
+fn profile_framing_fails_closed_even_with_a_recomputed_checksum() {
+    let mut raw = capture(elf(x86(), 62, ""), true)
+    assert(result.is_ok(mine_census.census_hprof(raw)))
+    for n in [0u64, 11u64, 20u64, list.len(raw) - 1u64] {
+        assert(result.is_err(mine_census.hprof_sections(list.slice(raw, 0, n))))
     }
+    raw[20] = 2u8
+    assert(mine_census.hprof_sections(raw) == Error("HPROF checksum mismatch"))
+    let end = list.len(raw) - 4u64
+    let mut corrupt = clone(list.slice(raw, 0, end))
+    let crc = std.crc32.update(0u32, corrupt, 0u64, end)
+    list.put_word_le(mut corrupt, crc)
+    assert(mine_census.hprof_sections(corrupt) == Error("invalid or duplicate profile section"))
+}
+
+const TOP: String =
+    "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"samples_lost\":7,\"primary_event\":\"cycles\"},\"result\":{\"event\":\"cycles\",\"coverage\":{\"total\":{\"samples\":2500,\"period\":40000}},\"rows\":[{\"function\":\"app/hot\",\"file\":\"app.hirsel\",\"line\":10,\"sample_count\":2000,\"self_total\":20000}],\"truncated\":false}}}"
+
+const COST: String =
+    "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"samples_lost\":7,\"primary_event\":\"cycles\"},\"result\":{\"measurement_separation\":\"static_and_dynamic_never_combined\",\"static\":{\"measurement_basis\":\"static\"},\"dynamic\":{\"measurement_basis\":\"dynamic\",\"primary_event\":\"cycles\",\"total_samples\":2500,\"total_period\":40000},\"warnings\":[],\"truncated\":false,\"rows\":[{\"file\":\"app.hirsel\",\"line\":10,\"col\":1,\"kind\":\"vectorize\",\"reason\":\"branch\",\"outcome\":\"missed\",\"total_sites\":1,\"sites\":[{\"definition\":\"app/hot\"}],\"static\":{\"measurement_basis\":\"static\",\"count\":5,\"cost\":{}},\"dynamic\":{\"measurement_basis\":\"dynamic\",\"scope\":\"emitted_instructions\",\"own\":{\"samples\":500,\"period\":8000},\"with_callees\":{\"samples\":500,\"period\":8000},\"exclusive\":{\"samples\":500,\"period\":8000},\"unmapped_sites\":0}}]}}}"
+
+const LOSSES: String =
+    "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"samples_lost\":7,\"primary_event\":\"cycles\"},\"result\":{\"ledger\":{\"rows\":[]},\"gaps\":{\"rows\":[]},\"footers\":{\"rows\":[]}}}}"
+
+fn json_join(top: String, cost: String, losses: String) -> Result[mine_census.Mining, String] {
+    mine_census.join_json(
+        run_receipt(),
+        string.as_bytes(top),
+        string.as_bytes(cost),
+        string.as_bytes(losses),
+        elf(x86(), 62, ""),
+        elf(x86(), 62, NOTES),
+        RequireIdentical,
+        [census.Func(name: "hot", low: 0x400078, end: 0x40007d)],
+    )
+}
+
+fn swap(s: String, from: String, to: String) -> String {
+    let mut out = ""
+    string.push_replaced(mut out, s, from, to)
+    out
+}
+
+@test
+fn json_join_uses_exclusive_costs_and_top_depth_with_loss_accounting() -> Result[(), String] {
+    let found = json_join(TOP, COST, LOSSES)?
+    assert(list.len(found.findings) == 1 && found.lost_samples == Some(7u64))
+    let f = view found.findings[0]
+    assert(
+        f.status == Joined
+            && f.samples == 2000
+            && f.exclusive_period == 8000
+            && f.total_period == 40000,
+    )
+    let short = json_join(swap(TOP, "2000,", "999,"), COST, LOSSES)?
+    assert(
+        short.findings[0].status == UnderSampledStatus
+            && short.findings[0].scale_factor == Some(3u64),
+    )
+    assert(list.is_empty(model.mine.cluster(short.findings)))
+    assert(result.is_err(json_join(swap(TOP, "cycles", "instructions"), COST, LOSSES)))
+    assert(result.is_err(json_join(TOP, COST, swap(LOSSES, "7", "8"))))
+    assert(result.is_err(json_join(swap(TOP, "false", "true"), COST, LOSSES)))
+    let mismatch = json_join(TOP, swap(COST, "branch", "alias"), LOSSES)?
+    assert(list.is_empty(mismatch.findings))
     Ok(())
 }
 
 @test
-fn arm64_scalar_neon_stack_bounds_and_calls_are_counted() -> Result[(), String] {
-    // fadd scalar, fadd vector, stp/ldr-like unsigned stack accesses, cmp/b.cond, bl, br.
-    let raw: Bytes = as_bytes([
-        0x20u8, 0x28u8, 0x20u8, 0x1eu8,
-        0x20u8, 0x84u8, 0x20u8, 0x4eu8,
-        0x00u8, 0x04u8, 0x00u8, 0x39u8,
-        0x00u8, 0x04u8, 0x40u8, 0x39u8,
-        0x00u8, 0x00u8, 0x00u8, 0x54u8,
-        0x00u8, 0x00u8, 0x00u8, 0x94u8,
-        0x00u8, 0x00u8, 0x1fu8, 0xd6u8,
-    ])
-    let mut fs: List[census.Func] = list.new()
-    list.push(mut fs, census.Func(name: "arm", low: 0u64, end: list.len(raw)))
-    let img = result.unwrap(census.scan_bytes(raw, ARM64, 0u64, fs))
-    let s = img.functions[0u64].structural
-    if s.scalar_fp == 0u64 || s.neon == 0u64 || s.stack_stores == 0u64 || s.stack_loads == 0u64 || s.bounds_checks == 0u64 || s.calls != 1u64 || s.indirect_branches != 1u64 {
-        return Error("ARM64 structural counters differ")
+fn dual_build_uses_plain_samples_and_refuses_mismatched_images_and_peers() -> Result[(), String] {
+    let plain = elf(x86(), 62, "")
+    let marked = elf(b"\x90\xc3", 62, NOTES)
+    let raw = capture(plain, false)
+    let receipt = run_receipt()
+    let mut peer = clone(receipt)
+    peer.peer_mode = Scalar
+    peer.output_digest = Some("different")
+    assert(result.is_err(mine_census.compare_peer(receipt, peer, plain, marked, RequireIdentical)))
+    let comp = mine_census.compare_peer(receipt, peer, plain, marked, DualBuild)?
+    assert(comp.receipt.digest_status == DigestMismatch && comp.receipt.peer_mode == Scalar)
+    assert(option.is_none(comp.cycles_ratio) && option.is_none(comp.instructions_ratio))
+    let bad = mine_census.join_hprof(comp.receipt, raw, plain, marked, DualBuild)?
+    assert(
+        bad.findings[0].status == DigestMismatchStatus
+            && list.is_empty(model.mine.cluster(bad.findings)),
+    )
+    let found = mine_census.join_hprof(receipt, raw, plain, marked, DualBuild)?
+    assert(found.total_period == 40000 && found.findings[0].census.scalar_fp == 1)
+    let Some(r) = found.findings[0].remark else {
+        return Error("missing dual-build evidence")
     }
+    assert(r.key.reason == "branch" && r.basis == StructuralBound && float.eq(r.realised, 0.5))
+    assert(result
+        .is_err(mine_census.join_hprof(receipt, raw, elf(b"\x90\xc3", 62, ""), marked, DualBuild)))
+    let sections = mine_census.hprof_sections(raw)?
+    let mut shifted = clone(list.slice(raw, 0, list.len(raw) - 4u64))
+    let pos = sections[13].end - 27u64
+    assert(shifted[pos] == 0xf3u8)
+    shifted[pos] = 0x90u8
+    let crc = std.crc32.update(0u32, shifted, 0u64, list.len(shifted))
+    list.put_word_le(mut shifted, crc)
+    let Error(reason) = mine_census.join_hprof(receipt, shifted, plain, marked, DualBuild) else {
+        return Error("foreign code accepted")
+    }
+    assert(reason == "embedded machine code differs from timing image")
     Ok(())
 }
 
 @test
-fn marker_guard_compares_executable_segments_and_rejects_changes() -> Result[(), String] {
-    let mut a: Bytes = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8, 2u8, 1u8, 1u8]
-    let b = clone(a)
-    if result.is_ok(census.segments(a)) {
-        return Error("fixture accidentally became a partial ELF")
-    }
-    if mine_census.marker_images_equal(a, b) != Error("not an ELF image") {
-        return Error("malformed marker image was accepted")
-    }
-    a[6u64] = 2u8
-    if mine_census.marker_perturbed(a, b) != Error("not an ELF image") {
-        return Error("marker error handling differs")
-    }
-    Ok(())
-}
-
-@test
-fn hprof_v7_section_reader_exposes_embedded_code_and_remarks() -> Result[(), String] {
-    let mut b: Bytes = [0x48u8, 0x50u8, 0x52u8, 0x4fu8, 0x46u8, 0x00u8, 0x00u8, 0x01u8]
-    list.append(mut b, [7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8])
-    // tag 10, empty payload, tag 14, one code byte, then a placeholder CRC.
-    list.append(mut b, [10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
-    list.append(mut b, [14u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x90u8, 0u8, 0u8, 0u8])
-    if result.is_ok(mine_census.hprof_sections(b)) {
-        // The archive is intentionally rejected by the CRC-independent framing rule only when
-        // the section length is malformed. This branch documents that empty sections are legal.
-        return Error("section framing unexpectedly rejected")
-    }
+fn arm64_abi_copy_target_pair_spills_and_backedges() -> Result[(), String] {
+    let code =
+        b"\x02\x08\x80\xd2\x06\x00\x00\x94\xe0\x07\x01\xa9\xe2\x0f\x01\xa9\xe0\x07\x41\xa9\x20\xd4\x20\x4e\xe1\xff\xff\x54\xc0\x03\x5f\xd6"
+    let img = census.scan_bytes(
+        code,
+        ARM64,
+        0,
+        [census.Func(name: "loop", low: 0, end: 28), census.Func(name: "memcpy", low: 28, end: 32)],
+    )?
+    let f = view img.functions[0]
+    assert(f.structural.bulk_copies == 1 && f.structural.copied_bytes == 64)
+    assert(
+        f.structural.stack_stores == 2
+            && f.structural.stack_loads == 1
+            && f.structural.dead_spill_stores == 1,
+    )
+    assert(list.len(f.loops) == 1 && f.loops[0].low == 20 && f.loops[0].structural.neon == 1)
     Ok(())
 }

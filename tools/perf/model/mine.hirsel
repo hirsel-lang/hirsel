@@ -1,20 +1,29 @@
-// Wave 1A mining model.  This file is deliberately independent of the runner so receipts can
-// be checked, joined and rendered by a consumer without opening an executable or a profile.
-
 pub const SAMPLE_TARGET: u64 = 2000u64
 
-pub type Axis: key = ScalarPeer | SimdPeer | RuntimePeer | WasmPeer
+pub type Axis: codec + key =
+    DenseFpSimd
+    | BitstreamInt
+    | AllocCopyAbi
+    | CryptoWideInt
+    | PointerStore
+    | AsyncNetIpc
+    | MultiTarget
+    | CompileSpeed
 
 pub fn axis_name(a: Axis) -> String {
     match a {
-        ScalarPeer => "scalar",
-        SimdPeer => "simd",
-        RuntimePeer => "runtime",
-        WasmPeer => "wasm32",
+        DenseFpSimd => "dense_fp_simd",
+        BitstreamInt => "bitstream_int",
+        AllocCopyAbi => "alloc_copy_abi",
+        CryptoWideInt => "crypto_wide_int",
+        PointerStore => "pointer_store",
+        AsyncNetIpc => "async_net_ipc",
+        MultiTarget => "multi_target",
+        CompileSpeed => "compile_speed",
     }
 }
 
-pub type DigestStatus: key = DigestMatched | DigestMismatch | MissingDigest
+pub type DigestStatus: codec + key = DigestMatched | DigestMismatch | MissingDigest
 
 pub fn digest_status_name(s: DigestStatus) -> String {
     match s {
@@ -24,7 +33,7 @@ pub fn digest_status_name(s: DigestStatus) -> String {
     }
 }
 
-pub type PeerMode: key = Scalar | SIMD | Native | Wasm
+pub type PeerMode: codec + key = Scalar | SIMD | Native | Wasm
 
 pub fn peer_mode_name(m: PeerMode) -> String {
     match m {
@@ -35,7 +44,7 @@ pub fn peer_mode_name(m: PeerMode) -> String {
     }
 }
 
-pub type JoinStatus: key =
+pub type JoinStatus: codec + key =
     Joined
     | DigestMismatchStatus
     | MissingDigestStatus
@@ -52,13 +61,15 @@ pub fn join_status_name(s: JoinStatus) -> String {
     }
 }
 
-pub type SampleDepth: key = Adequate | UnderSampled(u64)
+pub type SampleDepth: codec + key = Adequate | UnderSampled(u64) | NoSamples
 
 pub fn sample_depth(samples: u64) -> SampleDepth {
-    if samples >= SAMPLE_TARGET {
+    if samples == 0u64 {
+        NoSamples
+    } else if samples >= SAMPLE_TARGET {
         Adequate
     } else {
-        UnderSampled((SAMPLE_TARGET + samples - 1u64) / order.max(samples, 1u64))
+        UnderSampled((SAMPLE_TARGET + samples - 1u64) / samples)
     }
 }
 
@@ -66,10 +77,11 @@ pub fn sample_depth_status(samples: u64) -> JoinStatus {
     match sample_depth(samples) {
         Adequate => Joined,
         UnderSampled(_) => UnderSampledStatus,
+        NoSamples => UnderSampledStatus,
     }
 }
 
-pub type PmuCounters: key {
+pub type PmuCounters: codec + key {
     cycles: Option[u64],
     instructions: Option[u64],
     branch_misses: Option[u64],
@@ -93,7 +105,10 @@ pub fn no_pmu() -> PmuCounters {
     )
 }
 
-pub type PmuMetrics {
+pub type StallClass: codec + key = Frontend | Backend | Balanced | Unknown
+
+pub type PmuMetrics: codec {
+    stalls: StallClass,
     counters: PmuCounters,
     ipc: Option[f64],
     branch_mpki: Option[f64],
@@ -117,17 +132,22 @@ fn rate(n: Option[u64], denominator: Option[u64], scale: f64) -> Option[f64] {
 }
 
 pub fn pmu(c: PmuCounters) -> PmuMetrics {
-    let ipc = match (c.instructions, c.cycles) {
-        (Some(i), Some(cy)) if cy > 0u64 => {
-            let fi: f64 = float.from_int(i)
-            let fc: f64 = float.from_int(cy)
-            Some(fi / fc)
-        },
-        (None | Some(..), None | Some(..)) => None,
+    let mut stalls: StallClass = Unknown
+    if let (Some(a), Some(b), Some(n)) = (c.fe_stalls, c.be_stalls, c.cycles) {
+        if n > 0u64 {
+            stalls = if a > b {
+                Frontend
+            } else if b > a {
+                Backend
+            } else {
+                Balanced
+            }
+        }
     }
     PmuMetrics(
+        stalls: stalls,
         counters: clone(c),
-        ipc: ipc,
+        ipc: rate(c.instructions, c.cycles, 1.0),
         branch_mpki: rate(c.branch_misses, c.instructions, 1000.0),
         l1d_mpki: rate(c.l1d_misses, c.instructions, 1000.0),
         llc_mpki: rate(c.llc_misses, c.instructions, 1000.0),
@@ -137,7 +157,7 @@ pub fn pmu(c: PmuCounters) -> PmuMetrics {
     )
 }
 
-pub type WorkloadReceipt {
+pub type WorkloadReceipt: codec {
     workload_id: String,
     axis: Axis,
     kit_sha: String,
@@ -159,15 +179,43 @@ pub type WorkloadReceipt {
 }
 
 pub fn digest_gate(r: WorkloadReceipt) -> DigestStatus {
-    match (r.digest_status, r.output_digest, r.state_digest) {
-        (DigestMatched, Some(_), None | Some(..)) => DigestMatched,
-        (DigestMatched, None | Some(..), Some(_)) => DigestMatched,
-        (DigestMismatch, _, _) => DigestMismatch,
-        (DigestMatched | DigestMismatch | MissingDigest, _, _) => MissingDigest,
+    if r.digest_status != DigestMatched {
+        return r.digest_status
     }
+    if r.output_digest == None && r.state_digest == None {
+        return MissingDigest
+    }
+    for value in [clone(r.output_digest), clone(r.state_digest)] {
+        if let Some(v) = value {
+            if string.trim(v) == "" {
+                return MissingDigest
+            }
+        }
+    }
+    DigestMatched
 }
 
-pub type ReceiptError: key = MissingOutputDigest | MissingTimingSamples | EmptyWorkload | EmptyPeer
+pub fn pair_gate(r: WorkloadReceipt, peer: WorkloadReceipt) -> DigestStatus {
+    for s in [digest_gate(r), digest_gate(peer)] {
+        if s != DigestMatched {
+            return s
+        }
+    }
+    if r.workload_id != peer.workload_id
+        || r.axis != peer.axis
+        || r.output_digest != peer.output_digest
+        || r.state_digest != peer.state_digest {
+        return DigestMismatch
+    }
+    DigestMatched
+}
+
+pub type ReceiptError: codec + key =
+    MissingOutputDigest
+    | IncorrectDigest
+    | MissingTimingSamples
+    | EmptyWorkload
+    | EmptyPeer
 
 pub fn check_receipt(r: WorkloadReceipt) -> Result[(), ReceiptError] {
     if string.byte_len(string.trim(r.workload_id)) == 0u64 {
@@ -179,6 +227,9 @@ pub fn check_receipt(r: WorkloadReceipt) -> Result[(), ReceiptError] {
     if digest_gate(r) == MissingDigest {
         return Error(MissingOutputDigest)
     }
+    if digest_gate(r) == DigestMismatch {
+        return Error(IncorrectDigest)
+    }
     if option.is_none(r.instructions_median) || option.is_none(r.cycles_median) {
         return Error(MissingTimingSamples)
     }
@@ -186,10 +237,7 @@ pub fn check_receipt(r: WorkloadReceipt) -> Result[(), ReceiptError] {
 }
 
 pub fn timing_eligible(r: WorkloadReceipt, markers_equal: bool) -> bool {
-    markers_equal
-        && digest_gate(r) == DigestMatched
-        && option.is_some(r.instructions_median)
-        && option.is_some(r.cycles_median)
+    markers_equal && result.is_ok(check_receipt(r))
 }
 
 pub fn receipt_status(r: WorkloadReceipt) -> JoinStatus {
@@ -201,36 +249,39 @@ pub fn receipt_status(r: WorkloadReceipt) -> JoinStatus {
 }
 
 pub fn ratio(r: WorkloadReceipt, peer: WorkloadReceipt) -> Option[f64] {
-    if digest_gate(r) != DigestMatched || digest_gate(peer) != DigestMatched {
+    if pair_gate(r, peer) != DigestMatched {
         return None
     }
-    let (Some(a), Some(b)) = (r.instructions_median, peer.instructions_median) else {
-        return None
-    }
-    if b == 0u64 {
-        return None
-    }
-    let af: f64 = float.from_int(a)
-    let bf: f64 = float.from_int(b)
-    Some(af / bf)
+    rate(r.instructions_median, peer.instructions_median, 1.0)
 }
 
 pub fn cycle_ratio(r: WorkloadReceipt, peer: WorkloadReceipt) -> Option[f64] {
-    if digest_gate(r) != DigestMatched || digest_gate(peer) != DigestMatched {
+    if pair_gate(r, peer) != DigestMatched {
         return None
     }
-    let (Some(a), Some(b)) = (r.cycles_median, peer.cycles_median) else {
-        return None
-    }
-    if b == 0u64 {
-        return None
-    }
-    let af: f64 = float.from_int(a)
-    let bf: f64 = float.from_int(b)
-    Some(af / bf)
+    rate(r.cycles_median, peer.cycles_median, 1.0)
 }
 
-pub type StructuralSummary: key {
+pub type PeerComparison: codec {
+    receipt: WorkloadReceipt,
+    instructions_ratio: Option[f64],
+    cycles_ratio: Option[f64]
+}
+
+pub fn compare_peer(run: WorkloadReceipt, peer: WorkloadReceipt) -> PeerComparison {
+    let mut checked = clone(run)
+    checked.digest_status = pair_gate(run, peer)
+    checked.peer_name = clone(peer.peer_name)
+    checked.peer_mode = peer.peer_mode
+    PeerComparison(
+        receipt: take checked,
+        instructions_ratio: ratio(run, peer),
+        cycles_ratio: cycle_ratio(run, peer),
+    )
+}
+
+pub type StructuralSummary: codec + key {
+    instructions: u64,
     scalar_fp: u64,
     packed_xmm: u64,
     packed_ymm: u64,
@@ -253,6 +304,7 @@ pub type StructuralSummary: key {
 
 pub fn no_structural_summary() -> StructuralSummary {
     StructuralSummary(
+        instructions: 0u64,
         scalar_fp: 0u64,
         packed_xmm: 0u64,
         packed_ymm: 0u64,
@@ -274,7 +326,7 @@ pub fn no_structural_summary() -> StructuralSummary {
     )
 }
 
-pub type RemarkKey: key {
+pub type RemarkKey: codec + key {
     pass: String,
     reason: String,
     file: String,
@@ -282,7 +334,10 @@ pub type RemarkKey: key {
     function: String
 }
 
-pub type RemarkEvidence {
+pub type BenefitBasis: codec + key = Measured | StructuralBound
+
+pub type RemarkEvidence: codec {
+    basis: BenefitBasis,
     key: RemarkKey,
     samples: u64,
     static_count: u64,
@@ -315,6 +370,7 @@ pub fn remark_evidence(
     pathology_class: String,
 ) -> RemarkEvidence {
     RemarkEvidence(
+        basis: Measured,
         key: remark_key(r),
         samples: samples,
         static_count: r.count,
@@ -323,7 +379,11 @@ pub fn remark_evidence(
     )
 }
 
-pub type JoinedFinding {
+pub type JoinedFinding: codec {
+    peer_name: String,
+    peer_mode: PeerMode,
+    exclusive_period: u64,
+    total_period: u64,
     workload_id: String,
     function: String,
     remark: Option[RemarkEvidence],
@@ -351,15 +411,22 @@ pub fn make_joined(
     remark: Option[RemarkEvidence],
     census: StructuralSummary,
     samples: u64,
+    exclusive_period: u64,
+    total_period: u64,
     markers_equal: bool,
 ) -> JoinedFinding {
     let status = join_status(samples, digest_gate(r), markers_equal)
     let scale = match sample_depth(samples) {
         Adequate => None,
+        NoSamples => None,
         UnderSampled(n) => Some(n),
     }
     JoinedFinding(
         workload_id: clone(r.workload_id),
+        peer_name: clone(r.peer_name),
+        peer_mode: r.peer_mode,
+        exclusive_period: exclusive_period,
+        total_period: total_period,
         function: clone(fn_name),
         remark: clone(remark),
         census: census,
@@ -370,14 +437,18 @@ pub fn make_joined(
     )
 }
 
-pub type Owner: key = Compiler | Stdlib | Runtime | App
+pub type Owner: codec + key = Compiler | Stdlib | Runtime | App
 
 pub fn owner_of(key: RemarkKey, pathology: String) -> Owner {
     let file = string.trim(key.file)
-    if string.contains(file, "/std/") || string.contains(file, "/core/") {
+    if string.contains(file, "/std/")
+        || string.starts_with(file, "core/std/")
+        || string.starts_with(file, "std/") {
         return Stdlib
     }
-    if string.contains(pathology, "alloc")
+    if string.contains(file, "/runtime/")
+        || string.starts_with(file, "runtime/")
+        || string.contains(pathology, "alloc")
         || string.contains(pathology, "retain")
         || string.contains(pathology, "release")
         || string.contains(pathology, "scheduler") {
@@ -388,6 +459,7 @@ pub fn owner_of(key: RemarkKey, pathology: String) -> Owner {
         || string.contains(pathology, "bounds")
         || string.contains(pathology, "copy")
         || string.contains(pathology, "vector")
+        || string.contains(pathology, "indirect")
         || string.contains(pathology, "inline") {
         return Compiler
     }
@@ -403,7 +475,7 @@ pub fn owner_name(o: Owner) -> String {
     }
 }
 
-pub type VeinKey: key {
+pub type VeinKey: codec + key {
     pass: String,
     reason: String,
     pathology_class: String
@@ -417,76 +489,125 @@ pub type Vein {
     owner: Owner
 }
 
-fn same_key(a: VeinKey, b: VeinKey) -> bool {
-    a.pass == b.pass && a.reason == b.reason && a.pathology_class == b.pathology_class
+fn contribution(f: JoinedFinding) -> f64 {
+    let Some(r) = f.remark else {
+        return 0.0
+    }
+    if f.status != Joined
+        || f.samples < SAMPLE_TARGET
+        || r.key.function != f.function
+        || f.total_period == 0u64
+        || f.exclusive_period > f.total_period
+        || !std.float.is_finite(r.realised)
+        || r.realised <= 0.0 {
+        return 0.0
+    }
+    let period: f64 = float.from_int(f.exclusive_period)
+    let total: f64 = float.from_int(f.total_period)
+    period
+        / total
+        * (
+            if r.realised > 1.0 {
+                1.0
+            } else {
+                r.realised
+            }
+        )
 }
 
-fn app_seen(xs: List[String], app: String) -> bool {
-    for x in xs {
-        if x == app {
-            return true
+fn site_order(a: JoinedFinding, b: JoinedFinding) -> Order {
+    let (Some(x), Some(y)) = (a.remark, b.remark) else {
+        return Equal
+    }
+    let k = std.order.then(
+        order.compare(x.key.pass, y.key.pass),
+        std.order.then(
+            order.compare(x.key.reason, y.key.reason),
+            order.compare(x.pathology_class, y.pathology_class),
+        ),
+    )
+    if k != Equal {
+        return k
+    }
+    let loc = std.order.then(
+        order.compare(a.workload_id, b.workload_id),
+        std.order.then(
+            order.compare(a.function, b.function),
+            std.order.then(
+                order.compare(x.key.file, y.key.file),
+                order.compare(x.key.line, y.key.line),
+            ),
+        ),
+    )
+    if loc != Equal {
+        return loc
+    }
+    if contribution(a) > contribution(b) {
+        return Less
+    }
+    if contribution(a) < contribution(b) {
+        return Greater
+    }
+    std.order.then(
+        order.compare(a.peer_name, b.peer_name),
+        order.compare(peer_mode_name(a.peer_mode), peer_mode_name(b.peer_mode)),
+    )
+}
+
+fn sites(findings: List[JoinedFinding]) -> List[JoinedFinding] {
+    let mut sorted: List[JoinedFinding] = list.new()
+    for f in findings {
+        if contribution(f) > 0.0 {
+            list.push(mut sorted, clone(f))
         }
     }
-    false
+    std.list.sort_stable(mut sorted, site_order)
+    let mut out: List[JoinedFinding] = list.new()
+    for f in sorted {
+        if !list.is_empty(out) {
+            let prev = view out[list.len(out) - 1u64]
+            if let (Some(a), Some(b)) = (prev.remark, f.remark) {
+                if prev.workload_id == f.workload_id
+                    && a.key == b.key
+                    && a.pathology_class == b.pathology_class {
+                    continue
+                }
+            }
+        }
+        list.push(mut out, clone(f))
+    }
+    out
 }
 
-fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
-    if x < lo {
-        lo
-    } else if x > hi {
-        hi
-    } else {
-        x
+fn score(sites: List[JoinedFinding]) -> (f64, u64) {
+    let mut score: f64 = 0.0
+    let mut apps: Map[String, f64] = map.new()
+    for f in sites {
+        let sum = map.get_or(apps, f.workload_id, 0.0) + contribution(f)
+        map.put(mut apps, clone(f.workload_id), sum)
     }
+    for (_, x) in apps {
+        score -= float.log1p(
+            -(
+                if x > 0.999 {
+                    0.999
+                } else {
+                    x
+                }
+            ),
+        )
+    }
+    (score, map.len(apps))
 }
 
 pub fn leverage(findings: List[JoinedFinding]) -> f64 {
-    let mut apps: List[String] = list.new()
-    let mut contributions: List[f64] = list.new()
-    for f in findings {
-        let Some(r) = f.remark else {
-            continue
-        }
-        let share = if f.samples == 0u64 {
-            0.0
-        } else {
-            let rs: f64 = float.from_int(r.samples)
-            let fs: f64 = float.from_int(f.samples)
-            rs / fs
-        }
-        let realised = if r.realised < 0.0 {
-            0.0
-        } else {
-            r.realised
-        }
-        let x = clamp(share * realised, 0.0, 0.999)
-        let mut found: Option[u64] = None
-        for i in 0u64 .. list.len(apps) {
-            if apps[i] == f.workload_id {
-                found = Some(i)
-                break
-            }
-        }
-        match found {
-            Some(i) => {
-                contributions[i] = clamp(contributions[i] + x, 0.0, 0.999)
-            },
-            None => {
-                list.push(mut apps, clone(f.workload_id))
-                list.push(mut contributions, x)
-            },
-        }
-    }
-    let mut score: f64 = 0.0
-    for x in contributions {
-        score += -float.log1p(-x)
-    }
-    score
+    let (s, _) = score(sites(findings))
+    s
 }
 
 pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
     let mut out: List[Vein] = list.new()
-    for f in findings {
+    for f in sites(findings) {
         let Some(r) = f.remark else {
             continue
         }
@@ -495,41 +616,39 @@ pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
             reason: clone(r.key.reason),
             pathology_class: clone(r.pathology_class),
         )
-        let mut found: Option[u64] = None
-        for i in 0u64 .. list.len(out) {
-            if same_key(out[i].key, key) {
-                found = Some(i)
-                break
-            }
-        }
-        match found {
-            Some(i) => {
-                list.push(mut out[i].findings, clone(f))
-                out[i].leverage_score = leverage(out[i].findings)
-                let mut apps: List[String] = list.new()
-                for x in out[i].findings {
-                    if !app_seen(apps, x.workload_id) {
-                        list.push(mut apps, clone(x.workload_id))
-                    }
-                }
-                out[i].distinct_apps = list.len(apps)
-            },
-            None => {
-                let mut findings: List[JoinedFinding] = list.new()
-                list.push(mut findings, clone(f))
-                list.push(
-                    mut out,
-                    Vein(
-                        key: key,
-                        findings: clone(findings),
-                        distinct_apps: 1u64,
-                        leverage_score: leverage(findings),
-                        owner: owner_of(r.key, r.pathology_class),
-                    ),
-                )
-            },
+        let n = list.len(out)
+        if n == 0u64 || out[n - 1u64].key != key {
+            list.push(
+                mut out,
+                Vein(
+                    key: key,
+                    findings: [clone(f)],
+                    distinct_apps: 0u64,
+                    leverage_score: 0.0,
+                    owner: owner_of(r.key, r.pathology_class),
+                ),
+            )
+        } else {
+            list.push(mut out[n - 1u64].findings, clone(f))
         }
     }
+    for i in 0u64 .. list.len(out) {
+        let (s, n) = score(out[i].findings)
+        out[i].leverage_score = s
+        out[i].distinct_apps = n
+    }
+    std.list.sort_stable(
+        mut out,
+        scoped fn(a: Vein, b: Vein) -> Order {
+            if a.leverage_score > b.leverage_score {
+                return Less
+            }
+            if a.leverage_score < b.leverage_score {
+                return Greater
+            }
+            order.compare(b.distinct_apps, a.distinct_apps)
+        },
+    )
     out
 }
 
@@ -547,40 +666,78 @@ pub fn render_veins_json(veins: List[Vein]) -> String {
         std.json.builder_field_array(mut b, "apps")
         let mut seen: List[String] = list.new()
         for f in v.findings {
-            if !app_seen(seen, f.workload_id) {
+            if !list.contains(seen, f.workload_id) {
                 list.push(mut seen, clone(f.workload_id))
                 std.json.builder_string(mut b, f.workload_id)
             }
         }
         std.json.end_array(mut b)
+        let evidence = measurement.json(v.findings)
+        result.unwrap(std.json.builder_field_raw(mut b, "findings", evidence))
         std.json.end_object(mut b)
     }
     std.json.end_array(mut b)
     std.json.finish_builder(take b)
 }
 
-pub fn render_veins_markdown(veins: List[Vein]) -> String {
-    let mut out =
-        "# Optimization veins\n\n| Pass | Reason | Pathology | Owner | Apps | Leverage |\n|---|---|---|---|---:|---:|\n"
+fn cell(s: String) -> String {
+    let mut out = ""
+    let mut clean = ""
+    let mut line = ""
+    std.string.push_replaced(mut clean, s, "\r", " ")
+    std.string.push_replaced(mut line, clean, "\n", " ")
+    std.string.push_replaced(mut out, line, "|", "\\|")
+    out
+}
+
+fn report(veins: List[Vein], details: bool) -> String {
+    let mut out = if details {
+        "# Optimization veins\n\n"
+    } else {
+        "# Latest mining summary\n\n"
+    }
+    string.push(
+        mut out,
+        "| Pass | Reason | Pathology | Owner | Apps | Leverage |\n|---|---|---|---|---:|---:|\n",
+    )
     for v in veins {
         let k = view v.key
-        let own = owner_name(v.owner)
         string.push(
-            mut out, "| \(k.pass) | \(k.reason) | \(k.pathology_class) | \(own) | \(v.distinct_apps) | \(v.leverage_score) |\n",
+            mut out, "| \(cell(k.pass)) | \(cell(k.reason)) | \(cell(k.pathology_class)) | \(owner_name(v.owner)) | \(v.distinct_apps) | ",
         )
+        std.float.push_fixed64(mut out, v.leverage_score, 5u64)
+        string.push(mut out, " |\n")
+    }
+    if details {
+        for v in veins {
+            string.push(
+                mut out, "\n## \(cell(v.key.pass)) / \(cell(v.key.reason)) · \(cell(v.key.pathology_class))\n\n",
+            )
+            for f in v.findings {
+                let Some(r) = f.remark else {
+                    continue
+                }
+                string.push(
+                    mut out, "- \(cell(f.workload_id)) · \(cell(f.peer_name)) (\(peer_mode_name(f.peer_mode))) · \(cell(f.function)) at \(cell(r.key.file)):\(r.key.line) · \(f.samples) function samples · \(f.exclusive_period)/\(f.total_period) period · ",
+                )
+                std.float.push_fixed64(mut out, 100.0 * r.realised, 2u64)
+                string.push(
+                    mut out,
+                    match r.basis {
+                        Measured => "% measured gain\n",
+                        StructuralBound => "% structural bound\n"
+                    },
+                )
+            }
+        }
     }
     out
 }
 
+pub fn render_veins_markdown(veins: List[Vein]) -> String {
+    report(veins, true)
+}
+
 pub fn render_latest(veins: List[Vein]) -> String {
-    let mut out =
-        "# Latest mining summary\n\n| Vein | Owner | Apps | Leverage |\n|---|---|---:|---:|\n"
-    for v in veins {
-        let k = view v.key
-        let own = owner_name(v.owner)
-        string.push(
-            mut out, "| \(k.pass)/\(k.reason) | \(own) | \(v.distinct_apps) | \(v.leverage_score) |\n",
-        )
-    }
-    out
+    report(veins, false)
 }
