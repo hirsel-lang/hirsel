@@ -1,6 +1,5 @@
-// What dominating branches and exact arithmetic say about words, as unsigned numbers. It
-// decides comparisons and removes checks that can't fail. A signed operand counts only
-// while its bound keeps it at or above zero, where both orders agree.
+// Order proofs compare unsigned words. Signed ranges spanning zero need a separate
+// interval because their canonical words lie at both ends of the unsigned range.
 
 // How many dominating points a question climbs.
 const FACT_CLIMB: u64 = 48
@@ -11,6 +10,7 @@ type Facts {
     // The least and greatest word each value can be, as unsigned 64-bit numbers.
     lo: List[u64],
     top: List[u64],
+    crossing: Map[u64, (i64, i64)],
     // Known 0-bits and known 1-bits of each 64-bit word. Invariant: (zeros & ones) == 0.
     zeros: List[u64],
     ones: List[u64],
@@ -62,6 +62,7 @@ fn no_facts(b: ir.Body) -> Facts {
     Facts(
         lo: take lo,
         top: take top,
+        crossing: map.new(),
         zeros: take zeros,
         ones: take ones,
         exact: take exact,
@@ -239,6 +240,71 @@ fn multiplied(a: u64, c: u64) -> u64 {
     option.unwrap_or(int.checked_mul(a, c), 18446744073709551615)
 }
 
+fn signed_bounds(k: Facts, x: u64) -> (i64, i64) {
+    let lo = rw_si(k.lo[x])
+    let hi = rw_si(k.top[x])
+    if lo <= hi {
+        return (lo, hi)
+    }
+    let floor = rw_si(k.ones[x] | (1u64 << 63))
+    let cap = rw_si(~k.zeros[x] & 9223372036854775807)
+    if let Some((a, b)) = ir.map_get(k.crossing, x) {
+        return (order.max(a, floor), order.min(b, cap))
+    }
+    (floor, cap)
+}
+
+fn record_span(mut k: Facts, x: u64, lo: i64, hi: i64) {
+    if lo < 0 && hi >= 0 {
+        if lo != int.I64_MIN || hi != int.I64_MAX {
+            ir.map_insert(mut k.crossing, x, (lo, hi))
+        }
+    } else {
+        let low = more(k.lo[x], int.truncate(lo))
+        let high = fewer(k.top[x], int.truncate(hi))
+        refine(mut k, x, low, high, k.zeros[x], k.ones[x])
+    }
+}
+
+fn signed_product(a: (i64, i64), b: (i64, i64)) -> Option[(i64, i64)] {
+    let ll = int.checked_mul(a.0, b.0)?
+    let lh = int.checked_mul(a.0, b.1)?
+    let hl = int.checked_mul(a.1, b.0)?
+    let hh = int.checked_mul(a.1, b.1)?
+    Some((
+        order.min(order.min(ll, lh), order.min(hl, hh)),
+        order.max(order.max(ll, lh), order.max(hl, hh)),
+    ))
+}
+
+// A signed truncate is a narrow left shift by zero. The low (width - shift)
+// bits are monotone until their sign bit changes from zero to one.
+fn signed_left(a: (i64, i64), ty: ir.Int, shift: u64) -> (i64, i64) {
+    let mask = greatest(ty) >> shift
+    let lo: u64 = int.truncate(a.0)
+    let hi: u64 = int.truncate(a.1)
+    let distance = int.wrapping_sub(hi, lo)
+    let room = int.wrapping_sub(mask, lo) & (mask | (mask + 1))
+    if distance > room {
+        return (rw_si(~greatest(ty)), rw_si(mask << shift))
+    }
+    (rw_si(rw_extend(lo << shift, ty)), rw_si(rw_extend(hi << shift, ty)))
+}
+
+fn signed_right(a: (i64, i64), least: u64, most: u64) -> (i64, i64) {
+    let low = if a.0 < 0 {
+        least
+    } else {
+        most
+    }
+    let high = if a.1 < 0 {
+        most
+    } else {
+        least
+    }
+    (int.wrapping_shr(a.0, ir.narrow(low)), int.wrapping_shr(a.1, ir.narrow(high)))
+}
+
 // The least mask that covers a word.
 fn filled(x: u64) -> u64 {
     if x == 0 {
@@ -390,6 +456,10 @@ fn learn_word(
                         let mask = (1u64 << (int.widen::[u8, u64](w) * 8)) - 1
                         refine(mut k, name, 0, mask, ~mask, 0)
                     }
+                    ir.Lane(width: w, signed: true, ..) if w > 0 && w < 8 => {
+                        let high = (1u64 << (int.widen::[u8, u64](w) * 8 - 1)) - 1
+                        record_span(mut k, name, rw_si(~high), rw_si(high))
+                    }
                     ir.Field(..) | ir.Index(..) | ir.Element(..) | ir.Lane(..) | ir.Deref => {}
                 }
             }
@@ -416,12 +486,22 @@ fn learn_word(
             let mut hi = 18446744073709551615u64
             let mut z = 0u64
             let mut o = 0u64
+            let mut span: Option[(i64, i64)] = None
             match op {
                 ir.BitAnd => {
                     z = az | cz
                     o = ao & co
                     lo = o
                     hi = fewer(a, c)
+                    if c == c_lo && c & int.wrapping_add(c, 1) == 0 && a - a_lo <= c - (a_lo & c) {
+                        lo = a_lo & c
+                        hi = a & c
+                    } else if a == a_lo
+                        && a & int.wrapping_add(a, 1) == 0
+                        && c - c_lo <= a - (c_lo & a) {
+                        lo = c_lo & a
+                        hi = c & a
+                    }
                 }
                 ir.BitOr => {
                     z = az & cz
@@ -457,6 +537,8 @@ fn learn_word(
                             lo = a_lo * c_lo
                             hi = prod
                         }
+                    } else {
+                        span = signed_product(signed_bounds(k, la), signed_bounds(k, y))
                     }
                 }
                 ir.Sub => {
@@ -491,6 +573,13 @@ fn learn_word(
                     } else if ty == ir.I64 && a_lo >= c {
                         lo = a_lo - c
                         hi = a - c_lo
+                    } else if ty == ir.I64 && c_lo == c && rw_si(c) < 0 {
+                        // Signed narrowing checks the unsigned distance from the lower limit.
+                        let (start, end) = signed_bounds(k, la)
+                        if start >= rw_si(c) {
+                            lo = int.wrapping_sub(int.truncate(start), c)
+                            hi = int.wrapping_sub(int.truncate(end), c)
+                        }
                     }
                 }
                 ir.Div if plain => {
@@ -543,6 +632,11 @@ fn learn_word(
                         }
                     }
                 }
+                ir.Shr if rw_signed(ty) => {
+                    if c_lo < 64 && (c < 64 || f != None) {
+                        span = Some(signed_right(signed_bounds(k, la), c_lo, fewer(c, 63)))
+                    }
+                }
                 ir.Shl if s.root[y] == PR_NONE => {
                     let sh = s.offset[y] & 63
                     let raw_z = (az << sh)
@@ -555,6 +649,9 @@ fn learn_word(
                         )
                     let raw_o = ao << sh
                     let w = direct_bits(ty)
+                    if rw_signed(ty) && sh < w {
+                        span = Some(signed_left(signed_bounds(k, la), ty, sh))
+                    }
                     if w < 64 {
                         let low_mask = (1u64 << w) - 1
                         let sign_bit = 1u64 << (w - 1)
@@ -606,6 +703,11 @@ fn learn_word(
                 hi = fewer(hi, limit)
             }
             refine(mut k, name, lo, hi, z, o)
+            if let Some((start, end)) = span {
+                record_span(mut k, name, start, end)
+            } else if rw_signed(ty) && limit < 9223372036854775807 && (f != None || op == ir.Shl) {
+                record_span(mut k, name, rw_si(~limit), rw_si(limit))
+            }
         }
         ir.Place(..) | ir.Locate(..) | ir.Store(..) | ir.Drop(..) | ir.Tick(..) => {}
     }
@@ -625,33 +727,22 @@ fn learn_call(
         return
     }
     if row.results.len == 1 && row.args.len == 1 {
-        let leading = ir.spelled(b, r, "u64_leading_zeros")
-        if !leading && !ir.spelled(b, r, "u64_trailing_zeros") {
+        let Some(op) = machine.inline_bit_count(b, i) else {
             return
         }
         let arg = call_word(b, to, row, 0)
-        let (set, may_be_set) = if arg == PR_NONE {
-            (0u64, 18446744073709551615u64)
-        } else {
-            (k.ones[arg], ~k.zeros[arg])
+        // Narrow inputs already carry the stop bit (clz/ctz) or low mask (popcnt).
+        let set = k.ones[arg]
+        let possible = ~k.zeros[arg]
+        let (lo, hi) = match op {
+            machine.Clz => (int.leading_zeros(possible), int.leading_zeros(set)),
+            machine.Ctz => (int.trailing_zeros(possible), int.trailing_zeros(set)),
+            machine.Popcnt => (int.count_ones(set), int.count_ones(possible)),
+            machine.ClzNonZero | machine.CtzNonZero | machine.SwapBytes => return,
         }
-        let hi: u64 = int.widen(
-            if leading {
-                int.leading_zeros(set)
-            } else {
-                int.trailing_zeros(set)
-            },
-        )
-        let lo: u64 = int.widen(
-            if leading {
-                int.leading_zeros(may_be_set)
-            } else {
-                int.trailing_zeros(may_be_set)
-            },
-        )
         let name = ir.value_name(b.pool[int.widen(row.results.start)])
         k.at[name] = i
-        refine(mut k, name, lo, hi, 0, 0)
+        refine(mut k, name, int.widen(lo), int.widen(hi), 0, 0)
     } else if machine.inline_narrow(b, i) {
         let x = call_word(b, to, row, 0)
         let limit = call_word(b, to, row, 1)
@@ -831,11 +922,11 @@ fn select_sat_sub(
     ) = b.insts[k.at[sub_v]] else {
         return None
     }
-    if sty != ir.U64 && sty != ir.I64 {
-        return None
-    }
     let sa = pr_resolve(to, ir.value_name(sl))
     let sb = pr_resolve(to, ir.value_name(sr))
+    if direct_bits(sty) < 64 && more(k.top[sa], k.top[sb]) > greatest(sty) {
+        return None
+    }
     let eff = if sub_when_true {
         op
     } else {
@@ -955,35 +1046,32 @@ fn phi_sat_sub(
     if k.at[sub_v] == PR_NONE {
         return None
     }
-    let ir.Binary(
-        op: ir.Sub,
-        ty: sty,
-        left: sl,
-        right: sr,
-        fail: sfail,
-        ..,
-    ) = b.insts[k.at[sub_v]] else {
+    let ir.Binary(op: ir.Sub, left: sl, right: sr, ..) = b.insts[k.at[sub_v]] else {
         return None
     }
-    if sty != ir.U64 && !(sty == ir.I64 && sfail == None) {
-        return None
-    }
-    let _ = p_zero
     let sa = pr_resolve(to, ir.value_name(sl))
     let sb = pr_resolve(to, ir.value_name(sr))
-    let mut cur = p_sub
-    for _ in 0u64 .. 4 {
-        if let Some((o, _)) = word_edge_order(b, f, s, to, k, cur * 2) {
-            if equal_words(s, o.low, sb) && equal_words(s, o.high, sa) {
-                return Some((sa, sb))
+    for (arm, low, high) in [(p_sub, sb, sa), (p_zero, sa, sb)] {
+        let mut cur = arm
+        let mut proved = false
+        for _ in 0u64 .. 4 {
+            if let Some((o, same)) = word_edge_order(b, f, s, to, k, cur * 2) {
+                if equal_words(s, o.low, low) && equal_words(s, o.high, high)
+                    || same && equal_words(s, o.low, high) && equal_words(s, o.high, low) {
+                    proved = true
+                    break
+                }
             }
+            if cur == 0 || f.exc[cur] || list.len(f.preds[cur]) != 1 {
+                break
+            }
+            cur = f.preds[cur][0]
         }
-        if cur == 0 || f.exc[cur] || list.len(f.preds[cur]) != 1 {
-            break
+        if !proved {
+            return None
         }
-        cur = f.preds[cur][0]
     }
-    None
+    Some((sa, sb))
 }
 
 fn sat_sub_parts(
@@ -1108,7 +1196,34 @@ fn min_max_parts(
 }
 
 fn wrapping_sub_order(b: ir.Body, s: WordView, to: List[u64], k: Facts, o: Order) -> Option[Order] {
-    if k.at[o.low] == PR_NONE {
+    let mut diff = o.low
+    if k.at[diff] == PR_NONE {
+        return None
+    }
+    let mut mask = int.U64_MAX
+    if let ir.Binary(op: op, ty: ty, left: l, right: r, fail: None, ..) = b.insts[k.at[diff]] {
+        let x = pr_resolve(to, ir.value_name(l))
+        let y = pr_resolve(to, ir.value_name(r))
+        if op == ir.BitAnd {
+            let (value, by) = if s.root[y] == PR_NONE {
+                (x, y)
+            } else {
+                (y, x)
+            }
+            if s.root[by] != PR_NONE {
+                return None
+            }
+            mask = s.offset[by]
+            if mask & int.wrapping_add(mask, 1) != 0 {
+                return None
+            }
+            diff = value
+        } else if op == ir.Shl && word_is(s, y, 0) {
+            mask = int.U64_MAX >> (64 - direct_bits(ty))
+            diff = x
+        }
+    }
+    if k.at[diff] == PR_NONE {
         return None
     }
     let ir.Binary(
@@ -1118,12 +1233,10 @@ fn wrapping_sub_order(b: ir.Body, s: WordView, to: List[u64], k: Facts, o: Order
         right: r,
         fail: None,
         ..,
-    ) = b.insts[k.at[o.low]] else {
+    ) = b.insts[k.at[diff]] else {
         return None
     }
-    if ty != ir.U64 && ty != ir.I64 {
-        return None
-    }
+    mask = fewer(mask, int.U64_MAX >> (64 - direct_bits(ty)))
     let a = pr_resolve(to, ir.value_name(l))
     let sub = pr_resolve(to, ir.value_name(r))
     let d_hi = if s.root[o.high] == PR_NONE {
@@ -1139,7 +1252,7 @@ fn wrapping_sub_order(b: ir.Body, s: WordView, to: List[u64], k: Facts, o: Order
     } else {
         d_hi
     }
-    if option.is_none(int.checked_add(k.top[sub], eff_d)) {
+    if eff_d > mask || k.top[sub] > mask - eff_d {
         return None
     }
     Some(Order(low: sub, high: a, strict: false))
@@ -1232,6 +1345,37 @@ type Climb: plain {
     left: u64
 }
 
+// Back edges may not have been visited yet. Only use bounds guaranteed by the
+// defining instruction itself there, never an assumption about the loop input.
+fn incoming_span(b: ir.Body, k: Facts, x: u64) -> (i64, i64) {
+    if k.at[x] == PR_NONE && !list.is_empty(k.cursor_at) && k.cursor_at[x] != PR_NONE {
+        let inst = b.insts[k.cursor_at[x]]
+        if let ir.Const(bits: bits, ..) = inst {
+            return (rw_si(bits), rw_si(bits))
+        }
+        if let ir.Binary(op: op, ty: ty, fail: fail, ..) = inst && (op == ir.Shl || fail != None) {
+            if rw_signed(ty) {
+                return (rw_si(~greatest(ty)), rw_si(greatest(ty)))
+            }
+            if ty != ir.U64 {
+                return (0, rw_si(greatest(ty)))
+            }
+        }
+        if let ir.Binary(op: ir.BitAnd, left: l, right: r, ..) = inst {
+            for v in [l, r] {
+                let i = k.cursor_at[ir.value_name(v)]
+                if i == PR_NONE {
+                    continue
+                }
+                if let ir.Const(bits: mask, ..) = b.insts[i] && rw_si(mask) >= 0 {
+                    return (0, rw_si(mask))
+                }
+            }
+        }
+    }
+    signed_bounds(k, x)
+}
+
 fn enter_facts(
     b: ir.Body,
     f: PrFlow,
@@ -1254,6 +1398,20 @@ fn enter_facts(
                     k.cursor_at[v] = i
                 }
             }
+        }
+    }
+    for i in 0u64 .. int.widen(b.blocks[t].params.len) {
+        let x = ir.value_name(ir.param(b, t, i))
+        let ways = passed(b, f, to, k, x)
+        let mut lo = int.I64_MAX
+        let mut hi = int.I64_MIN
+        for (_, arg) in ways {
+            let (start, end) = incoming_span(b, k, arg)
+            lo = order.min(lo, start)
+            hi = order.max(hi, end)
+        }
+        if lo <= hi {
+            record_span(mut k, x, lo, hi)
         }
     }
     if f.tested[t] {
@@ -3735,7 +3893,7 @@ fn never_fails(
     if op == ir.Shl || op == ir.Shr {
         return right < direct_bits(ty)
     }
-    if dominated_checked_binary(b, f, idom, s, to, k, op, ty, a, c, t) {
+    if op != ir.Mul && dominated_checked_binary(b, f, idom, s, to, k, op, ty, a, c, t) {
         return false
     }
     let limit = greatest(ty)
@@ -3744,6 +3902,21 @@ fn never_fails(
     }
     let left = word_max(b, f, idom, s, to, k, a, t)
     if rw_signed(ty) && more(left, right) > limit {
+        if op == ir.Mul {
+            let lhs = if rw_si(left) >= 0 {
+                (0i64, rw_si(left))
+            } else {
+                signed_bounds(k, a)
+            }
+            let rhs = if rw_si(right) >= 0 {
+                (0i64, rw_si(right))
+            } else {
+                signed_bounds(k, c)
+            }
+            if let Some((lo, hi)) = signed_product(lhs, rhs) {
+                return lo >= rw_si(~limit) && hi <= rw_si(limit)
+            }
+        }
         return false
     }
     match op {
@@ -3816,6 +3989,20 @@ fn decided(
         }
     }
     if rw_signed(ty) && more(k.top[a], k.top[c]) > 9223372036854775807 {
+        let (lo, hi) = signed_bounds(k, a)
+        let (other_lo, other_hi) = signed_bounds(k, c)
+        if hi < other_lo {
+            return Some(op == ir.Lt || op == ir.Le || op == ir.Ne)
+        }
+        if lo > other_hi {
+            return Some(op == ir.Gt || op == ir.Ge || op == ir.Ne)
+        }
+        if hi == other_lo && (op == ir.Le || op == ir.Gt) {
+            return Some(op == ir.Le)
+        }
+        if lo == other_hi && (op == ir.Ge || op == ir.Lt) {
+            return Some(op == ir.Ge)
+        }
         return None
     }
     let mut orders: Option[List[Order]] = None

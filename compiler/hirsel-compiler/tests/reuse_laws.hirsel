@@ -662,6 +662,7 @@ fn signed(ty: String) -> bool {
 fn fact_bits(ty: String) -> u64 {
     match ty {
         "u8" | "i8" => 8,
+        "u16" | "i16" => 16,
         "u32" | "i32" => 32,
         _ => 64,
     }
@@ -1166,17 +1167,158 @@ fn unfailing_result(l: layout.Link, x: u64) -> Option[u64] {
     gives(got[0], got[1])
 }
 
-// Words of known bit length and known lowest set bit. One less than the width is no bound:
-// zero has the width's count.
+@test
+fn widened_products_keep_precisely_the_overflowing_widths_checked() {
+    for (
+        a,
+        b,
+        ty,
+        checked,
+    ) in [
+        ("i32", "i16", "i64", false),
+        ("i32", "i32", "i64", false),
+        ("i16", "i16", "i32", false),
+        ("i8", "i8", "i16", false),
+        ("u32", "u32", "u64", false),
+        ("u16", "u16", "u32", false),
+        ("u8", "u8", "u16", false),
+        ("i32", "u32", "i64", false),
+        ("u32", "u32", "i64", true),
+        ("i32", "i32", "i32", true),
+        ("i64", "i64", "i64", true),
+        ("u64", "u64", "u64", true),
+    ] {
+        let expr = if a == ty {
+            "l * r"
+        } else {
+            "int.widen(l) * int.widen(r)"
+        }
+        let text = "fn f(x: u64, y: u64) -> \(ty) { let l: \(a) = int.truncate(x)\n let r: \(b) = int.truncate(y)\n \(expr) }\n"
+        let (body, arm, x86) = diff_loop_body(text)
+        let mut found = false
+        for inst in body.insts {
+            if let ir.Binary(op: ir.Mul, fail: edge, ..) = inst {
+                assert((edge != None) == checked, "\(text)\(graph.print(body))")
+                found = true
+            }
+        }
+        assert(found, graph.print(body))
+        let mut xs = fact_constants(a)
+        let mut ys = fact_constants(b)
+        list.push(mut xs, 4294967296)
+        list.push(mut ys, 4294967296)
+        list.push(mut ys, int.U64_MAX)
+        for x in xs {
+            for y in ys {
+                let expected = arithmetic(ty, "mul", kept_as(a, x), kept_as(b, y))
+                assert_loop_diff(arm, x86, [x, y], expected)
+            }
+        }
+    }
+}
+
+@test
+fn a_shifted_signed_product_narrows_only_inside_both_limits() {
+    for gain in [55542i64, 65536i64, 65537i64, -65535i64, -65536i64] {
+        let text = "fn f(x: i64) -> i32 { let n: i32 = int.truncate(x)\n let v: i64 = int.widen(n)\n int.narrow((v * \(gain)) >> 16) }\n"
+        let (body, arm, x86) = diff_loop_body(text)
+        let mut narrow = false
+        for i in 0u64 .. list.len(body.insts) {
+            narrow = narrow || machine.inline_narrow(body, i)
+        }
+        assert(narrow == (gain > 65536 || gain <= -65536), "\(text)\(graph.print(body))")
+        for x in [int.I32_MIN, -1i32, 0i32, 1i32, int.I32_MAX] {
+            let wide: i64 = int.widen(x)
+            let result = (wide * gain) >> 16
+            let want: Option[u64] = if result < -2147483648 || result > 2147483647 {
+                None
+            } else {
+                Some(int.truncate(result))
+            }
+            assert_loop_diff(arm, x86, [int.truncate(wide)], want)
+        }
+    }
+}
+
+@test
+fn a_loop_back_edge_must_preserve_the_widened_product_range() {
+    let text =
+        #|fn f(n: u64) -> i32 {
+        #|    let mut x = 89129i32
+        #|    for _ in 0u64 .. n {
+        #|        let v: i64 = int.widen(x)
+        #|        let scaled: i32 = int.narrow((v * 55542) >> 16)
+        #|        x = int.wrapping_add(scaled, 987654321)
+        #|    }
+        #|    x
+        #|}
+        #|
+    let (body, arm, x86) = diff_loop_body(text)
+    let mut product = false
+    for i in 0u64 .. list.len(body.insts) {
+        if let ir.Binary(op: ir.Mul, fail: edge, ..) = body.insts[i] {
+            assert(edge == None, graph.print(body))
+            product = true
+        }
+        assert(!machine.inline_narrow(body, i), graph.print(body))
+    }
+    assert(product, graph.print(body))
+    let mut x = 89129i32
+    for n in 0u64 .. 20 {
+        let wide: i64 = int.widen(x)
+        assert_loop_diff(arm, x86, [n], Some(int.truncate(wide)))
+        x = int.truncate((wide * 55542 >> 16) + 987654321)
+    }
+    let (bad, bad_arm, bad_x86) = diff_loop_body(
+        #|fn f(n: u64) -> i64 {
+        #|    let mut x = 89129i64
+        #|    for _ in 0u64 .. n {
+        #|        x = x * 55542
+        #|    }
+        #|    x
+        #|}
+        #|
+        ,
+    )
+    assert(checks(bad) > 0, graph.print(bad))
+    assert_loop_diff(bad_arm, bad_x86, [4], None)
+}
+
+@test
+fn narrow_subtraction_orders_respect_the_wrap_modulus() {
+    for width in [8u64, 16u64, 32u64] {
+        let ty = "u\(width)"
+        let top = low_ones(width)
+        let sat = "fn f(x: \(ty), y: \(ty)) -> \(ty) { x - int.saturating_sub(x, y) }\n"
+        let (body, arm, x86) = diff_loop_body(sat)
+        assert(sub_checks(body) == 0, graph.print(body))
+        for (x, y) in [(0u64, top), (top, 0u64), (top, top), (9u64, 3u64), (3u64, 9u64)] {
+            assert_loop_diff(arm, x86, [x, y], Some(order.min(x, y)))
+        }
+        for mask in [top - 15, top - 14, top] {
+            let text = "fn f(x: \(ty), y: \(ty)) -> \(ty) { let b = y & \(mask)\n if int.wrapping_sub(x, b) > 15 { return 42 }\n x - b }\n"
+            let (body, arm, x86) = diff_loop_body(text)
+            assert((sub_checks(body) == 0) == (mask == top - 15), "\(text)\(graph.print(body))")
+            assert_loop_diff(arm, x86, [mask, top], Some(0))
+            assert_loop_diff(arm, x86, [9, 0], Some(9))
+            assert_loop_diff(
+                arm,
+                x86,
+                [0, top],
+                if mask == top - 15 {
+                    Some(42u64)
+                } else {
+                    None
+                },
+            )
+        }
+    }
+}
+
 @test
 fn a_bit_count_is_at_most_its_width() {
     for width in [8u64, 16u64, 32u64, 64u64] {
-        for leading in [true, false] {
-            let count = if leading {
-                "leading_zeros"
-            } else {
-                "trailing_zeros"
-            }
+        for count in ["leading_zeros", "trailing_zeros", "count_ones"] {
             for limit in [width, width - 1] {
                 let (
                     l,
@@ -1184,9 +1326,11 @@ fn a_bit_count_is_at_most_its_width() {
                 ) = unfailing("fn f(v: u\(width)) -> u32 { \(limit) - int.\(count)(v) }\n")
                 assert((left == 0) == (limit == width))
                 for n in 0u64 .. width + 1 {
-                    let x = if n == width {
+                    let x = if count == "count_ones" {
+                        low_ones(n)
+                    } else if n == width {
                         0
-                    } else if leading {
+                    } else if count == "leading_zeros" {
                         int.U64_MAX >> (64 - width + n)
                     } else {
                         1u64 << n
