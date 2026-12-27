@@ -26,7 +26,8 @@ caller owns grants, quotas, descriptor generations and launch exclusion.
 Hold spawn exclusion during descriptor creation, reception and setup.
 Pair creates two nonblocking Unix stream sockets. Socket and accept4 take
 the nonblocking request bit 0x800. New endpoints get FD_CLOEXEC and
-SO_NOSIGPIPE. Peer checks socket type and Unix family before writing
+SO_NOSIGPIPE. A connection whose peer is already gone keeps the listener's
+SO_NOSIGPIPE and is accepted, so its data can be read. Peer checks socket type and Unix family before writing
 LOCAL_PEERPID, uid and gid in 16 bytes. Orders checks fd 3. Authenticate
 the creator before accepting any grants.
 
