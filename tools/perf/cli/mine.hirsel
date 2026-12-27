@@ -1214,6 +1214,7 @@ fn ssh_args(box: String, cmd: String) -> List[String] {
 fn portable_workload(w: mine.manifest.Workload) -> bool {
     string.starts_with(w.entry, "tools/perf/portable/workloads/")
         && string.ends_with(w.entry, "/workload.json")
+        || option.is_some(mine.manifest.sibling_suite(w))
 }
 
 pub fn portable_row_id(id: String) -> String {
@@ -1223,9 +1224,6 @@ pub fn portable_row_id(id: String) -> String {
 }
 
 pub fn portable_member(w: mine.manifest.Workload) -> Option[String] {
-    if !portable_workload(w) {
-        return None
-    }
     let Some(rest) = string.strip_prefix(w.entry, "tools/perf/portable/workloads/") else {
         return None
     }
@@ -1247,6 +1245,9 @@ pub fn portable_member(w: mine.manifest.Workload) -> Option[String] {
 // The output directory is not a source checkout. Archives come from the clean self-host
 // source mirror.
 const SOURCE_MIRROR: String = "/home/sam/.cache/hirsel/self-host-src"
+
+// Suites with their own Python and peer sources. Their committed `main` is measured.
+const SUITE_REPO: String = "/workspace/code/hirsel-benchmarks"
 
 fn data_root(path: String) -> String {
     match string.find(path, 1u64, "/") {
@@ -1281,7 +1282,7 @@ fn portable_archive(
     env: Env,
     path: String,
     workloads: List[mine.manifest.Workload],
-) -> Result[String, Fail] waits {
+) -> Result[(String, Option[String]), Fail] waits {
     let rel = data_path(env.data, path)?
     let stage = "\(rel)/\(STAGE)\(env.now)"
     let mut held: List[std.dir.Entry] = list.new()
@@ -1317,7 +1318,7 @@ fn stage_archive(
     root_prefix: String,
     stage: String,
     workloads: List[mine.manifest.Workload],
-) -> Result[String, Fail] waits {
+) -> Result[(String, Option[String]), Fail] waits {
     let source = "\(rel)/portable-source.tar.gz"
     let archive = "\(rel)/portable.tar.gz"
     let abs_stage = "\(root_prefix)\(stage)"
@@ -1364,13 +1365,68 @@ fn stage_archive(
     }
     string.push(mut members, "])\n")
     put(runner, "hirsel.hdata", members)?
+    // Suites that cannot be staged cost only their own rows.
+    let unstaged = match stage_suites(env, stage, root_prefix, workloads) {
+        Ok(_) => None,
+        Error(e) => Some("benchmark suites not staged: \(fail_text(e))"),
+    }
     let commit = option.unwrap_or(clone(env.head), "0000000000000000000000000000000000000000")
     put(
         subdir(env.data, stage)?,
         "bundle.json", "{\"commit\":\"\(commit)\",\"landed_at\":\(env.now),\"toolchain\":\"shared-kit\"}\n",
     )?
     let _ = exec(env, TAR, ["-czf", clone(abs_archive), "-C", clone(abs_stage), "."], "", 1200u64)?
-    Ok(archive)
+    Ok((archive, unstaged))
+}
+
+fn stage_suites(
+    env: Env,
+    stage: String,
+    root_prefix: String,
+    workloads: List[mine.manifest.Workload],
+) -> Result[(), Fail] waits {
+    // The suites drive one another's subjects and share one judge.
+    let mut dirs: List[String] = ["tools", "actor-churn"]
+    let mut wanted = false
+    for w in workloads {
+        if let Some(suite) = mine.manifest.sibling_suite(w) {
+            wanted = true
+            if !list.contains(dirs, suite) {
+                list.push(mut dirs, take suite)
+            }
+        }
+    }
+    if !wanted {
+        return Ok(())
+    }
+    let source = "\(stage)/suites.tar.gz"
+    let mut argv: List[
+        String,
+    ] = [
+        "-C",
+        clone(SUITE_REPO),
+        "archive",
+        "--format=tar.gz",
+        "--prefix=workloads/",
+        "-o", "\(root_prefix)\(source)",
+        "main",
+        "--",
+        ":(exclude,glob)*/results/**",
+    ]
+    for dir in dirs {
+        list.push(mut argv, clone(dir))
+    }
+    let _ = exec(env, GIT, argv, "", 120u64)?
+    let _ = exec(
+        env,
+        TAR,
+        ["-xf", "\(root_prefix)\(source)", "-C", "\(root_prefix)\(stage)"],
+        "",
+        120u64,
+    )?
+    std.file.remove(env.data, source)
+        ?=> |e| Unavailable("cannot remove \(source): \(host.durable.io_text(e))")
+    Ok(())
 }
 
 fn portable_spec(box: String, cmd: String, max: u64) -> host.command.Spec {
@@ -1547,6 +1603,7 @@ fn cabinet(env: Env, box: String) -> Result[Machine, Fail] waits {
         #|ps -eLo psr=,stat= | awk '$2~/^R/{print "busy",$1}' | sort -u
         #|for r in "$HOME"/.rustup/toolchains/1.99.*/bin/rustc; do if test -x "$r"; then echo "input rust-1.99"; fi; done
         #|if test "$(taskset -c 0,2,4,6,8,10,12,14 nproc)" = 8; then echo "input eight-cores"; fi
+        #|for r in "$HOME"/.rustup/toolchains/1.98.1-*/bin/rustc; do if test -x "$r"; then echo "input rust-1.98.1"; fi; done
         #|cd "$HOME/.cache/hirsel-bench-peers" || exit 0
         #|for d in * sources/*; do if test -d "$d"; then echo "input $d"; fi; done
     let raw = on_box(env, box, probe, 15)?
@@ -2403,7 +2460,8 @@ type PortableMetric {
     cache_misses: Option[u64],
     samples: u64,
     cycle_rounds: List[f64],
-    instruction_rounds: List[f64]
+    instruction_rounds: List[f64],
+    observations: List[model.coverage.Observation]
 }
 
 type PortableProfileRow {
@@ -2491,6 +2549,71 @@ fn portable_counter[in r](row: std.json.Json in r, field: String, prefix: String
         return None
     }
     result.ok(float.to_int(float.round(value)))
+}
+
+fn portable_named[in r](row: std.json.Json in r, name: String) -> Option[u64] {
+    let Ok(metrics) = std.json.array_field(row, "metrics") else {
+        return None
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(metrics), 0u64) {
+        let metric = std.json.array_get(metrics, i)?
+        if std.json.text_field(metric, "name") == Ok(clone(name)) {
+            return result
+                .ok(float.to_int(float.round(result.ok(std.json.f64_field(metric, "value"))?)))
+        }
+    }
+    None
+}
+
+// A workload whose driver times its own starts, thread scaling or CPU accounting reports them
+// under these names.
+fn portable_observations[in r](row: std.json.Json in r) -> List[model.coverage.Observation] {
+    let mut out: List[model.coverage.Observation] = list.new()
+    let elapsed = portable_named(row, "elapsed_ns")
+    if let (Some(startup), Some(total)) = (portable_named(row, "startup_ns"), elapsed) {
+        list.push(mut out, model.coverage.ColdStartup(startup_ns: startup, elapsed_ns: total))
+    }
+    if let (
+        Some(kernel),
+        Some(off),
+        Some(total),
+    ) = (portable_named(row, "kernel_ns"), portable_named(row, "off_cpu_ns"), elapsed) {
+        list.push(
+            mut out,
+            model.coverage.KernelAndOffCpu(kernel_ns: kernel, off_cpu_ns: off, elapsed_ns: total),
+        )
+    }
+    if let (
+        Some(cores),
+        Some(serial),
+        Some(parallel),
+    ) = (
+        portable_named(row, "scaling_cores"),
+        portable_named(row, "serial_ns"),
+        portable_named(row, "parallel_ns"),
+    ) {
+        list.push(
+            mut out,
+            model.coverage.LockScaling(cores: cores, serial_ns: serial, parallel_ns: parallel),
+        )
+    }
+    take out
+}
+
+pub fn portable_row_observations(
+    json: String,
+) -> Result[List[List[model.coverage.Observation]], String] {
+    region r {
+        let doc = std.json.parse(r, json) ?=> |_| "portable result JSON is invalid"
+        let rows = std.json.array_field(doc, "rows") ?=> |_| "portable result has no rows"
+        let mut out: List[List[model.coverage.Observation]] = []
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+            if let Some(row) = std.json.array_get(rows, i) {
+                list.push(mut out, portable_observations(row))
+            }
+        }
+        Ok(take out)
+    }
 }
 
 fn portable_metric_samples[in r](row: std.json.Json in r) -> u64 {
@@ -2858,6 +2981,7 @@ fn mine_portable_metrics(
                     samples: portable_metric_samples(row),
                     cycle_rounds: portable_metric_rounds(row, "cycles_per_"),
                     instruction_rounds: portable_metric_rounds(row, "instructions_per_"),
+                    observations: portable_observations(row),
                 ),
             )
         }
@@ -3053,6 +3177,11 @@ fn mine_portable_receipt(
         digests_matched: digests_matched,
         reason: "portable runner paired live Hirsel and peer rows",
     ))
+    for measured in candidates {
+        for seen in measured.observations {
+            list.push(mut r.observations, clone(seen))
+        }
+    }
     if let Some(v) = cp.branch_misses {
         list.push(
             mut r.observations,
@@ -3523,10 +3652,12 @@ fn work_case(plan: mine.driver.MineSweepPlan, id: String) -> Result[mine.manifes
 }
 
 fn accepts(m: Machine, w: mine.manifest.Workload) -> bool {
-    // Not every box has Rust 1.99, and some keep half of their performance cores for other work.
+    // Not every box has the Rust release that these peers build with, and some keep half of
+    // their performance cores for other work.
     let needs: List[String] = match w.id {
         "fanin_contention" => ["rust-1.99"],
         "shared_table" => ["rust-1.99", "eight-cores"],
+        "store-peers" => ["rust-1.98.1"],
         _ => list.new(),
     }
     for need in needs {
@@ -3606,8 +3737,11 @@ fn sweep(
             list.push(mut portable_selected, clone(w))
         }
     }
-    let portable_archive_path = if list.is_empty(portable_selected) {
-        ""
+    let (
+        portable_archive_path,
+        unstaged,
+    ): (String, Option[String]) = if list.is_empty(portable_selected) {
+        ("", None)
     } else {
         portable_archive(env, path, portable_selected)?
     }
@@ -3771,7 +3905,10 @@ fn sweep(
                     continue
                 }
                 let w = work_case(plan, run.job.id)?
-                let row = finish_mine(env, d, run, w)
+                let mut row = finish_mine(env, d, run, w)
+                if let (Some(_), Some(why)) = (mine.manifest.sibling_suite(w), clone(unstaged)) {
+                    list.push(mut row.diagnostics, take why)
+                }
                 put(d, "\(row.id).json", model.measurement.json(row))?
                 list.push(mut ids, clone(row.id))
                 list.push(mut rows, take row)

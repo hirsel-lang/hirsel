@@ -55,6 +55,15 @@ is `cold` when no workload lit it and none was lost.
 program by Hirsel, `rustc` and `cc`. Each builds it five times, one job at a time on one
 core, and Hirsel starts each build from an empty cache of its own.
 
+The miner reads the portfolio under its first `--dir` grant, so a checkout elsewhere needs
+its `tools/perf/mine` copied to `$WORKSPACE/tools/perf/mine` when the portfolio changes.
+
+An `entry` of `hirsel-benchmarks/<suite>/workload.json` names a portable workload kept in
+the `hirsel-benchmarks` repository beside this one. The miner stages those suites from
+their committed `main` with one `git archive`, which the `git` profile of `exec.policy`
+has to admit. When staging fails, only the rows of those suites are lost, and each says
+why. `store-peers`, `actor-churn` and `cold-deploy` run this way.
+
 `VEINS.md` ranks named veins. The functions below each app's hottest, and samples no
 function claims, follow under "Everything else" with their split by code and their top
 functions. `mine/whole_stack.md` keeps a row or a reason for every vein baseline. When a
