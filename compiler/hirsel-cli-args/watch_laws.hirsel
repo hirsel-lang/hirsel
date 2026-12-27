@@ -641,7 +641,8 @@ fn daemon_lifecycle(p: Probe, out: Stdout) waits {
     let skipped = run_probe(p, ["check"], guarded, true)
     let cold = invoke(p, ["check"], true)
     assert(string.is_empty(skipped.pid))
-    assert(skipped.status == cold.status && skipped.out == cold.out && skipped.err == cold.err)
+    assert(skipped.status == cold.status && skipped.out == cold.out)
+    assert(replies(skipped.err) == replies(cold.err))
     let mut bypass = launch(p, build, false)
     for i in 0u64 .. list.len(bypass.set) {
         if bypass.set[i].0 == "HIRSEL_NO_RESIDENT" {
@@ -971,62 +972,144 @@ fn resident_exits(p: Probe) waits {
     }
 }
 
-// Making room for another workspace keeps what the resident that goes away only held in memory.
-// Losing it makes the next process check the last edit again beside its own.
-fn resident_evicted(p: Probe) waits {
+// A program of functions that each call themselves, so each keeps code of its own and an edit of
+// `first` or `second` is a small one.
+fn parts(first: u64, second: u64) -> Bytes {
+    let mut calls = ""
+    let mut code = "pub fn value() -> i64 { 1 }\n"
+    for i in 0u64 .. 400 {
+        let answer = match i {
+            0 => first,
+            1 => second,
+            _ => i,
+        }
+        string.push(mut calls, "    sum += part_\(i)(1)\n")
+        string.push(
+            mut code, "fn part_\(i)(n: u64) -> u64 {\n    if n == 0 { return \(answer) }\n    part_\(i)(n - 1)\n}\n",
+        )
+    }
+    string.push(
+        mut code, "pub fn main() -> Result[(), ()] {\n    let mut sum = 0u64\n\(calls)    if sum > 0 { Ok(()) } else { Error(()) }\n}\n",
+    )
+    string.into_bytes(take code)
+}
+
+fn rest(p: Probe, ms: u64) waits {
+    host.sleep_until(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), ms))
+}
+
+fn memory(p: Probe, pid: String) -> u64 waits {
+    let text = result.unwrap(string.from_utf8(contents(p.proc, "\(pid)/status")))
+    let (_, tail) = option.unwrap(string.split_once(text, "VmRSS:"))
+    let (size, _) = option.unwrap(string.split_once(tail, "kB"))
+    result.unwrap(std.int.parse_uint(string.trim(size), 10))
+}
+
+fn signal(p: Probe, name: String, pid: String) waits {
+    let Spawned(
+        take mut child,
+        _,
+        _,
+        _,
+    ) = result
+        .unwrap(exec.host_search(p.run, "kill", launch(p, [clone(name), clone(pid)], true))) else {
+        fail("cannot signal the resident")
+    }
+    let Ok(Exited(0)) = exec.wait(mut child, deadline(p)) else {
+        fail("kill failed")
+    }
+}
+
+type Cut: key = NewerBuild | HalfTyped | Evicted | Killed
+
+// A resident saves an edit's checks and code after its answer, in steps. Whatever comes between
+// two steps, another process then finds one whole build: the newest, or the one before it when the
+// resident was killed or let go of what it held for source that does not parse. A lost save makes
+// that process check more than the edit it was given, and a mixed one makes it write another
+// program.
+fn resident_cut_short(p: Probe, out: Stdout) waits {
     let build: List[String] = ["build", "--release", "--json", "--report-phases", "-o", "app"]
+    let check: List[String] = ["check", "beside"]
     let mut read = clone(build)
     list.push(mut read, "--no-cache-write")
-    let edit = fn(first: u64, second: u64) -> Bytes {
-        // Each function calls itself, so it keeps code of its own and one edit is a small one.
-        let mut calls = ""
-        let mut code = "pub fn value() -> i64 { 1 }\n"
-        for i in 0u64 .. 62 {
-            let answer = match i {
-                0 => first,
-                1 => second,
-                _ => i,
-            }
-            string.push(mut calls, "    sum += part_\(i)(1)\n")
-            string.push(
-                mut code, "fn part_\(i)(n: u64) -> u64 {\n    if n == 0 { return \(answer) }\n    part_\(i)(n - 1)\n}\n",
-            )
-        }
-        string.push(
-            mut code, "pub fn main() -> Result[(), ()] {\n    let mut sum = 0u64\n\(calls)    if sum > 0 { Ok(()) } else { Error(()) }\n}\n",
-        )
-        string.into_bytes(take code)
-    }
     let package =
         b"pkg_v1.Package(name: \"local/beside\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"beside.hirsel\", \"beside\")], dependencies: [])\n"
     result.unwrap(std.dir.create_dir_all(p.root, "beside"))
     result.unwrap(std.file.write(p.root, "beside/hirsel.hdata", package))
     result.unwrap(std.file.write(p.root, "beside/beside.hirsel", b"pub fn one() -> u64 { 1 }\n"))
     let hold = scoped fn(first: u64) -> String waits {
-        result.unwrap(std.file.replace(p.root, "main.hirsel", edit(first, 1)))
-        let held = run_probe(p, build, stored(p, build, false, "evicted"), false)
+        result.unwrap(std.file.replace(p.root, "main.hirsel", parts(first, 1)))
+        let held = run_probe(p, build, stored(p, build, false, "cut"), false)
         assert(held.status == 0 && !string.is_empty(held.pid))
         clone(held.pid)
     }
-    let pid = hold(1)
-    host.sleep_until(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 700))
-    assert(hold(2) == pid)
-    let check: List[String] = ["check", "beside"]
-    let mut only = stored(p, check, false, "evicted")
-    for i in 0u64 .. list.len(only.set) {
-        if only.set[i].0 == "HIRSEL_RESIDENT_MAX" {
-            only.set[i].1 = b"1"
+    let delays: List[u64] = [0, 255, 270, 290]
+    let mut value = 1000u64
+    for (
+        cut,
+        name,
+        most,
+    ) in [
+        (NewerBuild, "a newer build", 1u64),
+        (HalfTyped, "a check of a half-typed edit", 2u64),
+        (Evicted, "eviction", 1u64),
+        (Killed, "a kill", 2u64),
+    ] {
+        for delay in delays {
+            value += 10
+            let pid = hold(value)
+            rest(p, 900)
+            assert(hold(value + 1) == pid)
+            rest(p, delay)
+            let mut last = value + 1
+            match cut {
+                NewerBuild => {
+                    last = value + 2
+                    assert(hold(last) == pid)
+                },
+                HalfTyped => {
+                    let line: List[String] = ["check"]
+                    result.unwrap(std.file.replace(p.root, "main.hirsel", b"pub fn main("))
+                    let asked = run_probe(p, line, stored(p, line, false, "cut"), false)
+                    assert(asked.status == 1 && asked.pid == pid)
+                },
+                Evicted => {
+                    let mut only = stored(p, check, false, "cut")
+                    for i in 0u64 .. list.len(only.set) {
+                        if only.set[i].0 == "HIRSEL_RESIDENT_MAX" {
+                            only.set[i].1 = b"1"
+                        }
+                    }
+                    let other = run_probe(p, check, only, false)
+                    assert(other.status == 0 && !string.is_empty(other.pid) && other.pid != pid)
+                },
+                Killed => signal(p, "-KILL", pid),
+            }
+            rest(p, 900)
+            let gone = result.is_err(host.stat(p.proc, pid))
+            assert(gone == (cut == Evicted || cut == Killed))
+            result.unwrap(std.file.replace(p.root, "main.hirsel", parts(last, 2)))
+            let next = run_probe(p, read, stored(p, read, true, "cut"), true)
+            let clean = run_probe(p, read, bare(p, read), true)
+            assert(next.status == 0 && next.image == clean.image)
+            let checked = report_count(next, "/result/rechecked")
+            if checked == 0 || checked > most {
+                fail("\(name) after \(delay) ms: checked \(checked) bodies for one edit")
+            }
         }
     }
-    let other = run_probe(p, check, only, false)
-    assert(other.status == 0 && !string.is_empty(other.pid) && other.pid != pid)
-    host.sleep_until(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 700))
-    assert(result.is_err(host.stat(p.proc, pid)))
-    result.unwrap(std.file.replace(p.root, "main.hirsel", edit(2, 2)))
-    let next = run_probe(p, read, stored(p, read, true, "evicted"), true)
-    let clean = run_probe(p, read, bare(p, read), true)
-    assert(next.status == 0 && next.image == clean.image)
-    assert(report_count(next, "/result/rechecked") == 1)
+    let pid = hold(1)
+    let mut early = 0u64
+    for i in 1u64 .. 51 {
+        assert(hold(i + 1) == pid)
+        rest(p, 255 + i % 5 * 10)
+        if i == 10 {
+            early = memory(p, pid)
+        }
+    }
+    let late = memory(p, pid)
+    result.unwrap(stdout.write_line(out, "50 cut saves: \(early) kB after 10, \(late) kB after 50"))
+    assert(late <= early + early / 4)
 }
 
 fn flagged_edits(p: Probe, out: Stdout) waits {
@@ -1243,7 +1326,7 @@ pub fn main(
     replay_edits(p)
     switched_profiles(p)
     resident_exits(p)
-    resident_evicted(p)
+    resident_cut_short(p, out)
     result.unwrap(std.dir.remove_all(d, home))
     Ok(())
 }
