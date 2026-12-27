@@ -12,7 +12,7 @@ type LaneMap: plain =
     | ChooseFloat(inclusive: bool, reverse: bool, take_left: bool)
 
 type LaneWork: plain =
-    FoldLanes(op: ir.BinaryOp, ty: ir.Int)
+    FoldLanes(op: ir.BinaryOp, ty: ir.Int, test: Option[ir.CompareOp], signed: bool, limit: u64)
     | CountLanes(test: ir.CompareOp, signed: bool, limit: u64)
     | CountBytePair(first: u64, second: u64)
     | FillLanes(value: u64, second: u64)
@@ -208,10 +208,27 @@ fn lane_fold(
         } else {
             return None
         }
-        let (op, ty, l, r) = lane_math(b, s, u, increment)?
-        if op != ir.Add
-            || ty != ir.U32
-            || !(l == acc && word_is(words_of(s), r, 1) || r == acc && word_is(words_of(s), l, 1)) {
+        let expr = lane_def(b, u, increment)?
+        let (op, ty, l, r) = match expr {
+            ir.Binary(op: op, ty: ty, left: l, right: r, fail: Some(_), ..) => {
+                if !safe_lane_add(b, s, bounds, q, c, expr) {
+                    return None
+                }
+                (op, ty, ir.value_name(l), ir.value_name(r))
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..)
+                | ir.Binary(fail: None, ..) => lane_math(b, s, u, increment)?,
+        }
+        if op != ir.Add || ty != ir.U32 || !(l == acc || r == acc) {
             return None
         }
         for e in q.into {
@@ -247,6 +264,18 @@ fn lane_fold(
         } else {
             comparison
         }
+        if l == read || r == read {
+            return Some(FoldLanes(
+                op: op,
+                ty: ty,
+                test: Some(hit),
+                signed: kind == ir.I32,
+                limit: limit,
+            ))
+        }
+        if l == acc && !word_is(words_of(s), r, 1) || r == acc && !word_is(words_of(s), l, 1) {
+            return None
+        }
         return Some(CountLanes(test: hit, signed: kind == ir.I32, limit: limit))
     }
     let (op, ty, l, r) = lane_math(b, s, u, out)?
@@ -258,7 +287,7 @@ fn lane_fold(
         && !(stream.width == 1 && op == ir.Add && (ty == ir.U32 || ty == ir.U64)) {
         return None
     }
-    Some(FoldLanes(op: op, ty: ty))
+    Some(FoldLanes(op: op, ty: ty, test: None, signed: false, limit: PR_NONE))
 }
 
 fn lane_input(
@@ -397,20 +426,26 @@ fn lane_refusal(
     let ir.Compare(ty: ir.U64, ..) = b.insts[head_test(b, q, u)] else {
         return "unsupported_induction_width"
     }
+    if checked_add_with_reset_arm(b, q, stopped) {
+        return "unproven_failure_check"
+    }
     for t in q.blocks {
-        if let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term && t != q.head {
-            if (!q.inside[lane_target(b, y)] || !q.inside[lane_target(b, n)])
-                && sure_edge(b, u, settled, t) == None {
-                return "early_exit"
-            }
-        }
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let inst = b.insts[i]
             if let ir.Binary(op: ir.Div | ir.Rem, ..) = inst {
                 return "unsupported_body_operation"
             }
+            if checked_add_can_trap(b, u, inst) {
+                return "unproven_failure_check"
+            }
             if ir.fail_of(b, inst) != None && settled[i] == None {
                 return "unproven_failure_check"
+            }
+        }
+        if let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term && t != q.head {
+            if (!q.inside[lane_target(b, y)] || !q.inside[lane_target(b, n)])
+                && sure_edge(b, u, settled, t) == None {
+                return "early_exit"
             }
         }
     }
@@ -422,6 +457,295 @@ fn lane_refusal(
 
 fn lane_target(b: ir.Body, e: ir.EdgeId) -> u64 {
     int.widen(b.edges[int.widen(e.id)].target.id)
+}
+
+fn checked_add_can_trap(b: ir.Body, u: Turned, inst: ir.Inst) -> bool {
+    let ir.Binary(op: ir.Add, fail: Some(_), left: l, right: r, ..) = inst else {
+        return false
+    }
+    for v in [l, r] {
+        let name = ir.value_name(v)
+        if u.def[name] == PR_NONE {
+            continue
+        }
+        if let ir.Const(bits: bits, ..) = b.insts[u.def[name]] {
+            return bits != 1
+        }
+    }
+    true
+}
+
+// A stopped branch body with a zero-valued arm is deliberately kept scalar.
+// The reset changes the carried value range at the join, so the ordinary
+// counted-range proof does not apply.
+fn checked_add_with_reset_arm(
+    b: ir.Body,
+    q: Turning,
+    stopped: u64,
+) -> bool {
+    if stopped == q.head {
+        return false
+    }
+    let mut reset = false
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
+            continue
+        }
+        for target in [lane_target(b, y), lane_target(b, n)] {
+            let ir.Jump(_) = b.blocks[target].term else {
+                continue
+            }
+            for i in int.widen(b.blocks[target].insts.start) .. ir.end(b.blocks[target].insts) {
+                if let ir.Const(bits: 0, ..) = b.insts[i] {
+                    reset = true
+                }
+            }
+        }
+    }
+    reset
+}
+
+fn safe_lane_add(
+    b: ir.Body,
+    s: Sums,
+    bounds: SplitBounds,
+    q: Turning,
+    c: Counted,
+    inst: ir.Inst,
+) -> bool {
+    let pos = 1 - c.at
+    let acc = ir.value_name(ir.param(b, q.head, pos))
+    let ir.Binary(op: ir.Add, ty: ir.U32, left: l, right: r, fail: Some(_), ..) = inst else {
+        return false
+    }
+    let amount = if ir.value_name(l) == acc {
+        ir.value_name(r)
+    } else if ir.value_name(r) == acc {
+        ir.value_name(l)
+    } else {
+        return false
+    }
+    if amount >= list.len(bounds.top) || c.limit >= list.len(bounds.top) {
+        return false
+    }
+    let per_turn = bounds.top[amount]
+    let turns = bounds.top[c.limit]
+    if per_turn > 4294967295 || turns > 4294967295 {
+        return false
+    }
+    let mut initial = 0u64
+    for e in q.into {
+        let first = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + pos])
+        if first >= list.len(bounds.top) || bounds.top[first] > initial {
+            if first >= list.len(bounds.top) {
+                return false
+            }
+            initial = bounds.top[first]
+        }
+    }
+    if initial > 4294967295 || per_turn == 0 {
+        return per_turn == 0 && initial <= 4294967295
+    }
+    turns <= (4294967295 - initial) / per_turn
+}
+
+fn branch_arm(b: ir.Body, edge: ir.EdgeId, acc: u64, pos: u64) -> Option[(u64, u64, bool)] {
+    let incoming = b.edges[int.widen(edge.id)]
+    let target: u64 = int.widen(incoming.target.id)
+    let mut updated = PR_NONE
+    for i in int.widen(b.blocks[target].insts.start) .. ir.end(b.blocks[target].insts) {
+        match b.insts[i] {
+            ir.Const(..) => {}
+            ir.Binary(
+                op: ir.Add,
+                result: r,
+                left: l,
+                right: x,
+                ..,
+            ) if updated == PR_NONE && (ir.value_name(l) == acc || ir.value_name(x) == acc) => {
+                updated = ir.value_name(r)
+            }
+            ir.Literal(..)
+                | ir.Compare(..)
+                | ir.Place(fail: None, ..)
+                | ir.Read(..)
+                | ir.Store(..)
+                | ir.Locate(..)
+                | ir.Call(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Place(fail: Some(_), ..)
+                | ir.Binary(..) => return None,
+        }
+    }
+    if b.blocks[target].params.len != 0 {
+        let edge_pos = if b.blocks[target].params.len == 1 {
+            0u64
+        } else {
+            pos
+        }
+        if int.widen(incoming.args.len) <= edge_pos {
+            return None
+        }
+        let value = ir.value_name(b.pool[int.widen(incoming.args.start) + edge_pos])
+        if updated == PR_NONE && value == acc {
+            return Some((target, value, false))
+        }
+        return None
+    }
+    let ir.Jump(id) = b.blocks[target].term else {
+        return None
+    }
+    let next = b.edges[int.widen(id.id)]
+    let next_target: u64 = int.widen(next.target.id)
+    let next_pos = if b.blocks[next_target].params.len == 1 {
+        0u64
+    } else {
+        pos
+    }
+    if int.widen(next.args.len) <= next_pos {
+        return None
+    }
+    let value = ir.value_name(b.pool[int.widen(next.args.start) + next_pos])
+    if updated != PR_NONE && value == updated {
+        return Some((next_target, value, true))
+    }
+    None
+}
+
+fn branchy_count_work(
+    b: ir.Body,
+    s: Sums,
+    bounds: SplitBounds,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    walked: List[bool],
+    settled: List[Option[bool]],
+    stopped: u64,
+) -> Option[(LaneStream, LaneWork)] {
+    if stopped == q.head || list.len(g.params) != 2 {
+        return None
+    }
+    let mut condition = PR_NONE
+    let mut yes = ir.EdgeId(id: 0)
+    let mut no = ir.EdgeId(id: 0)
+    for t in q.blocks {
+        if t == q.head {
+            continue
+        }
+        let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+            continue
+        }
+        let yt: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+        let nt: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+        if q.inside[yt] && q.inside[nt] {
+            condition = ir.value_name(v)
+            yes = y
+            no = n
+            break
+        }
+    }
+    if condition == PR_NONE {
+        return None
+    }
+    let pos = 1 - c.at
+    let acc = ir.value_name(ir.param(b, q.head, pos))
+    let (yes_join, yes_value, yes_update) = branch_arm(b, yes, acc, pos)?
+    let (no_join, no_value, no_update) = branch_arm(b, no, acc, pos)?
+    if yes_join != no_join || !q.inside[yes_join] || yes_update == no_update {
+        return None
+    }
+    let ir.Compare(op: test, ty: kind, left: l, right: r, ..) = lane_def(b, u, condition)? else {
+        return None
+    }
+    if kind != ir.U32 && kind != ir.I32 {
+        return None
+    }
+    let mut read = PR_NONE
+    let mut stream: Option[LaneStream] = None
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = b.insts[i]
+            if ir.fail_of(b, inst) != None
+                && settled[i] == None
+                && !safe_lane_add(b, s, bounds, q, c, inst) {
+                return None
+            }
+            match inst {
+                ir.Read(result: x, address: a) => {
+                    if g.moved[ir.value_name(x)] != PR_NONE {
+                        continue
+                    }
+                    if read != PR_NONE {
+                        return None
+                    }
+                    read = ir.value_name(x)
+                    stream = lane_stream(b, s, u, c, g, a)
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(fail: None, ..) => {}
+                ir.Store(..)
+                    | ir.Locate(..)
+                    | ir.Call(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Place(fail: Some(_), ..) => return None,
+            }
+        }
+    }
+    let place = stream?
+    if place.width != 4 {
+        return None
+    }
+    let (comparison, limit) = if ir.value_name(l) == read {
+        (test, ir.value_name(r))
+    } else if ir.value_name(r) == read {
+        (mirrored(test), ir.value_name(l))
+    } else {
+        return None
+    }
+    if limit == read || !steady(b, s, u, g, limit, LOOP_DEPTH) {
+        return None
+    }
+    let updated = if yes_update {
+        yes_value
+    } else {
+        no_value
+    }
+    let ir.Binary(
+        op: op,
+        ty: ty,
+        left: a,
+        right: d,
+        fail: trap,
+        ..,
+    ) = lane_def(b, u, updated)? else {
+        return None
+    }
+    if op != ir.Add || ty != ir.U32 || trap == None {
+        return None
+    }
+    let amount = if ir.value_name(a) == acc {
+        ir.value_name(d)
+    } else if ir.value_name(d) == acc {
+        ir.value_name(a)
+    } else {
+        return None
+    }
+    if !word_is(words_of(s), amount, 1) || !safe_lane_add(b, s, bounds, q, c, lane_def(b, u, updated)?) {
+        return None
+    }
+    let hit = if yes_update {
+        comparison
+    } else {
+        ir.opposite(comparison)
+    }
+    Some((place, CountLanes(test: hit, signed: kind == ir.I32, limit: limit)))
 }
 
 fn byte_test(b: ir.Body, u: Turned, t: u64) -> Option[(u64, u64, ir.EdgeId, ir.EdgeId)] {
@@ -443,6 +767,13 @@ fn byte_test(b: ir.Body, u: Turned, t: u64) -> Option[(u64, u64, ir.EdgeId, ir.E
 // The block that joins a count and the count passed to it, directly or through a block that only jumps.
 fn byte_count_arm(b: ir.Body, arm: ir.EdgeId) -> Option[(u64, u64)] {
     let mut e = b.edges[int.widen(arm.id)]
+    let target: u64 = int.widen(e.target.id)
+    if b.blocks[target].params.len != 0 {
+        let ir.Jump(_) = b.blocks[target].term else {
+            return None
+        }
+        return Some((target, PR_NONE))
+    }
     if e.args.len == 0 {
         let ir.Jump(id) = b.blocks[int.widen(e.target.id)].term else {
             return None
@@ -478,7 +809,14 @@ fn byte_pair_work(
         return None
     }
     let (join, inc) = byte_count_arm(b, found)?
-    let (skip, kept) = byte_count_arm(b, missed)?
+    let (skip, mut kept) = byte_count_arm(b, missed)?
+    if kept == PR_NONE {
+        let edge = b.edges[int.widen(missed.id)]
+        if edge.args.len != 1 {
+            return None
+        }
+        kept = ir.value_name(b.pool[int.widen(edge.args.start)])
+    }
     let pos = 1 - c.at
     let acc = ir.value_name(ir.param(b, q.head, pos))
     let back = b.edges[q.back[0]].args
@@ -611,6 +949,20 @@ fn lane_work(
         return None
     }
     if stopped != q.head {
+        if let Some(result) = branchy_count_work(
+            b,
+            s,
+            bounds,
+            q,
+            u,
+            c,
+            g,
+            walked,
+            settled,
+            stopped,
+        ) {
+            return Some(take result)
+        }
         return byte_pair_work(b, s, q, u, c, g, walked, settled, stopped)
     }
     let mut stream: Option[LaneStream] = None
@@ -1094,11 +1446,23 @@ fn vector_prefix(
         front_test(mut w, mut g, apart)
     }
     match work {
-        FoldLanes(op: op, ty: ty) => {
+        FoldLanes(op: op, ty: ty, test: test, signed: signed, limit: v) => {
             fold = op
             kind = ty
             if stream.width == 1 && kind != ir.U8 {
                 factor = lane_op2(mut w, mut g, "zero", [])
+            }
+            match test {
+                Some(test) => {
+                    let mut limit = carry(b, s, u, mut g, mut w, v)
+                    if !signed {
+                        let sign = front_constant(mut w, mut g, 2147483648)
+                        limit = front_word(mut w, mut g, ir.BitXor, limit, sign)
+                        extra = lane_broadcast(mut w, mut g, sign, 4)
+                    }
+                    factor = lane_broadcast(mut w, mut g, limit, 4)
+                }
+                None => {}
             }
         }
         CountLanes(limit: v, signed: signed, ..) => {
@@ -1210,12 +1574,19 @@ fn vector_prefix(
         let x = lane_pair(mut w)
         lane_memory(mut w, mut g, address, off, x, false)
         match work {
-            FoldLanes(..) => {
+            FoldLanes(test: test, signed: signed, ..) => {
                 if stream.width == 1 && kind != ir.U8 {
                     let sum = lane_binary(mut w, mut g, "sad_i8", x, factor)
                     running[i] = lane_binary(mut w, mut g, "add_i64", running[i], sum)
                 } else {
-                    running[i] = lane_binary(mut w, mut g, lane_name(fold, kind), running[i], x)
+                    let value = match test {
+                        Some(test) => {
+                            let mask = lane_mask(mut w, mut g, test, x, factor, extra, signed)
+                            lane_binary(mut w, mut g, "and", x, mask)
+                        }
+                        None => x,
+                    }
+                    running[i] = lane_binary(mut w, mut g, lane_name(fold, kind), running[i], value)
                 }
             }
             CountLanes(test: test, signed: signed, ..) => {
