@@ -20,6 +20,8 @@ type Unit {
     body: admission.publication.DecodedBody,
     targets: List[Hash],
     constants: List[Map[u64, u64]],
+    // For each function, the array lengths its addresses index within.
+    bounds: List[Map[u64, List[u64]]],
 }
 
 type CachedPack {
@@ -169,10 +171,42 @@ fn load_body(
     if pair.pack == 0 {
         return Ok(clone(admission.publication.member(c, 0, pair.body)?))
     }
+    recent_pack(c, pair.pack, packs, mut s, mut d)?
+    let pack = view s.packs[0].pack
+    let at = admission.publication.pack_entry(pack, pair.body.hash)?
+    admission.publication.unpack_body(pack, at, pair.body, mut d)
+}
+
+fn read_annex(
+    c: Candidate,
+    key: Hash,
+    m: admission.publication.Module,
+    packs: List[admission.publication.AdmittedPack],
+    mut s: Source,
+    mut d: Debit,
+) -> Result[admission.publication.Annex, Fault] {
+    let pair = view c.recipe.bodies[lookup(s, key)?]
+    if pair.pack == 0 {
+        return admission.publication.decode_annex(admission.publication.member(c, 1, pair.annex)?, m, mut d)
+    }
+    recent_pack(c, pair.pack, packs, mut s, mut d)?
+    let pack = view s.packs[0].pack
+    let at = admission.publication.pack_entry(pack, pair.body.hash)?
+    admission.publication.decode_annex(admission.publication.packed_annex(pack, at, pair.annex)?, m, mut d)
+}
+
+// Puts the decoded pack `ordinal` first among the recent ones.
+fn recent_pack(
+    c: Candidate,
+    ordinal: u64,
+    packs: List[admission.publication.AdmittedPack],
+    mut s: Source,
+    mut d: Debit,
+) -> Result[(), Fault] {
     // Calls alternate between the same few packs. Keep recent decoded
     // tables charged while resident, evicting cold packs before a miss.
     let mut i = 0u64
-    while i < list.len(s.packs) && s.packs[i].ordinal != pair.pack {
+    while i < list.len(s.packs) && s.packs[i].ordinal != ordinal {
         i += 1
     }
     if i == list.len(s.packs) {
@@ -185,19 +219,17 @@ fn load_body(
             s.retained -= old.cost
         }
         let before = d.decoded
-        let pack = open_pack(c, pair.pack, packs, mut d)?
+        let pack = open_pack(c, ordinal, packs, mut d)?
         let cost = d.decoded - before
         s.retained += cost
         i = list.len(s.packs)
-        list.push(mut s.packs, CachedPack(ordinal: pair.pack, cost, pack: take pack))
+        list.push(mut s.packs, CachedPack(ordinal, cost, pack: take pack))
     }
     while i > 0 {
         list.swap(mut s.packs, i, i - 1)
         i -= 1
     }
-    let pack = view s.packs[0].pack
-    let at = admission.publication.pack_entry(pack, pair.body.hash)?
-    admission.publication.unpack_body(pack, at, pair.body, mut d)
+    Ok(())
 }
 
 fn lookup(s: Source, key: Hash) -> Result[u64, Fault] {
@@ -239,7 +271,48 @@ fn read_unit(
         list.push(mut targets, target)
     }
     place_project.bind_constants(mut body, m.binding.slots, s.values)?
-    Ok(Unit(raw: take raw, body: take body, targets: take targets, constants: []))
+    Ok(Unit(raw: take raw, body: take body, targets: take targets, constants: [], bounds: []))
+}
+
+// A decoded body with its constants laid out and the length of every array it indexes.
+fn bound_unit(
+    take raw: Bytes,
+    take body: admission.publication.DecodedBody,
+    take targets: List[Hash],
+    mut d: Debit,
+) -> Result[Unit, Fault] {
+    let mut constants: List[Map[u64, u64]] = []
+    let mut bounds: List[Map[u64, List[u64]]] = []
+    let mut placements: Option[List[Option[admission.publication.Placement]]] = None
+    for fn_row in body.module.functions {
+        if let Some(b) = view fn_row.body {
+            let values = admission.publication.layout_constants(raw, body.module, b, mut d)?
+            list.push(mut constants, take values)
+            if !indexes_array(raw, b) {
+                list.push(mut bounds, map.new())
+                continue
+            }
+            if option.is_none(placements) {
+                placements = Some(admission.publication.type_placements(raw, body.module, mut d)?)
+            }
+            let Some(placed) = view placements else {
+                return Error(admission.publication.Binding("Describe has no type layouts"))
+            }
+            let lengths = core_direct.element_bounds(raw, body.module, b, placed)
+                ?=> |why| admission.publication.InvalidCoreIr(why)
+            list.push(mut bounds, take lengths)
+        } else {
+            list.push(mut constants, map.new())
+            list.push(mut bounds, map.new())
+        }
+    }
+    Ok(Unit(
+        raw: take raw,
+        body: take body,
+        targets: take targets,
+        constants: take constants,
+        bounds: take bounds,
+    ))
 }
 
 fn load(
@@ -252,28 +325,31 @@ fn load(
     if let Some(i) = map.get(s.loaded, key) {
         return Ok(i)
     }
-    let Unit(
-        raw: take raw,
-        body: take body,
-        targets: take targets,
-        ..,
-    ) = read_unit(c, key, packs, mut s, mut d)?
-    let mut constants: List[Map[u64, u64]] = []
-    for fn_row in body.module.functions {
-        if let Some(b) = view fn_row.body {
-            let values = admission.publication.layout_constants(raw, body.module, b, mut d)?
-            list.push(mut constants, take values)
-        } else {
-            list.push(mut constants, map.new())
-        }
-    }
+    let Unit(raw: take raw, body: take body, targets: take targets, ..) =
+        read_unit(c, key, packs, mut s, mut d)?
+    let u = bound_unit(take raw, take body, take targets, mut d)?
     let id = list.len(s.units)
-    list.push(
-        mut s.units,
-        Unit(raw: take raw, body: take body, targets: take targets, constants: take constants),
-    )
+    list.push(mut s.units, take u)
     map.insert(mut s.loaded, key, id)
     Ok(id)
+}
+
+// Whether an address of `b` indexes an array, by an Element step.
+fn indexes_array(raw: Bytes, b: Body) -> bool {
+    for row in b.addresses {
+        let mut at = row.refs[0].end
+        for _ in 0u64 .. read_index(raw, mut at) {
+            let step = raw[at]
+            at += 1
+            if step == 4 { return true }
+            if step == 6 { at += 1 }
+            else if step != 0 {
+                let _ = read_index(raw, mut at)
+                if step == 2 { let _ = read_index(raw, mut at) }
+            }
+        }
+    }
+    false
 }
 
 type Function: key {

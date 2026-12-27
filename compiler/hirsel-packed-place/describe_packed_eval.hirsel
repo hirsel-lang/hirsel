@@ -35,7 +35,10 @@ type Frame {
     results: List[u64],
 }
 
-type Action = Invoke(Function, List[u64]) | Return(List[u64]) | Adapter(Function)
+// What the last step of a failed program was.
+type FailedAt: key = AtInstruction | AtEnd
+
+type Action = Invoke(Function, List[u64]) | Return(List[u64]) | Adapter(Function) | Failed(String, FailedAt)
 
 fn empty_cell() -> Cell {
     Cell(word: 0, tag: 0, counted: false, sequence: false, map: false, buffer: 0, offset: 0, fields: map.new())
@@ -85,8 +88,9 @@ fn inline_type(u: Unit, at: u64) -> bool {
     u.raw[shape.held_at] == 1 && u.raw[shape.held_at+1] == 7
 }
 
-fn place(u: Unit, b: Body, row: admission.publication.BodyRow, f: Frame, mut vm: Machine) -> Result[(u64, u64), Fault] {
+fn place(u: Unit, b: Body, address: u64, f: Frame, mut vm: Machine) -> Result[Result[(u64, u64), String], Fault] {
     let raw = view u.raw
+    let row = view b.addresses[address]
     let base = view row.refs[0]
     let mut ptr = match base.kind {
         admission.publication.SlotRef => f.slots[id(base)],
@@ -106,6 +110,7 @@ fn place(u: Unit, b: Body, row: admission.publication.BodyRow, f: Frame, mut vm:
     let mut at = base.end
     let count = read_index(raw, mut at)
     let mut width = 1u64
+    let mut arrays = 0u64
     for _ in 0u64 .. count {
         if ptr == 0 || ptr >= list.len(vm.cells) { return Error(unsupported("Describe null address")) }
         let step = raw[at]
@@ -130,6 +135,13 @@ fn place(u: Unit, b: Body, row: admission.publication.BodyRow, f: Frame, mut vm:
             },
             3 | 4 | 5 => {
                 let index = f.values[read_index(raw, mut at)]
+                if step == 4 {
+                    let Some(lengths) = map.get(u.bounds[int.widen(f.function.local)], address) else {
+                        return Error(unsupported("Describe array of unknown length"))
+                    }
+                    if index >= lengths[arrays] { return Ok(Error("Bounds")) }
+                    arrays += 1
+                }
                 if step == 5 && count == 1 && inline_pointer(u, b, base) { ptr = field(mut vm, ptr, 0, 0) }
                 ptr = element(mut vm, ptr, index)?
                 if step == 5 {
@@ -156,7 +168,7 @@ fn place(u: Unit, b: Body, row: admission.publication.BodyRow, f: Frame, mut vm:
     if count == 0 && raw[at] == 0 && !vm.cells[ptr].sequence && !vm.cells[ptr].counted {
         if let Some(inner) = map.get(vm.cells[ptr].fields, (0u64, 0u64)) { ptr = inner }
     }
-    Ok((ptr, width))
+    Ok(Ok((ptr, width)))
 }
 
 // The tag of an enum with no payload is its whole value.
@@ -250,7 +262,11 @@ fn comparison(op: u8, a: u64, b: u64) -> bool {
     }
 }
 
-fn binary(op: u8, a: u64, b: u64, width: u64) -> Result[u64, Fault] {
+fn arithmetic_failure(op: u8, divisor: u64) -> String {
+    if (op == 3 || op == 4) && divisor == 0 { "Division" } else { "Overflow" }
+}
+
+fn binary(op: u8, a: u64, b: u64, width: u64) -> Result[Result[u64, String], Fault] {
     let result = match op {
         0 => int.checked_add(a, b),
         1 => int.checked_sub(a, b),
@@ -271,9 +287,12 @@ fn binary(op: u8, a: u64, b: u64, width: u64) -> Result[u64, Fault] {
         15 if width == 64 => Some(high_product(a, b)),
         _ => None,
     }
-    let Some(v) = result else { return Error(unsupported("Describe arithmetic failure or unsupported operator \(op)")) }
-    if width < 64 && v >= (1u64 << width) { return Error(unsupported("Describe arithmetic overflow")) }
-    Ok(v)
+    let Some(v) = result else {
+        if op > 6 { return Error(unsupported("Describe operator \(op)")) }
+        return Ok(Error(arithmetic_failure(op, b)))
+    }
+    if width < 64 && v >= (1u64 << width) { return Ok(Error("Overflow")) }
+    Ok(Ok(v))
 }
 
 fn width_mask(width: u64) -> u64 { 0xffffffffffffffffu64 >> (64-width) }
@@ -302,11 +321,13 @@ fn signed_exact(op: u8, x: i64, y: i64, width: u64) -> Option[i64] {
     }
 }
 
-fn signed_binary(op: u8, a: u64, b: u64, width: u64) -> Result[u64, Fault] {
+fn signed_binary(op: u8, a: u64, b: u64, width: u64) -> Result[Result[u64, String], Fault] {
     if op == 5 || op >= 7 && op <= 9 || op == 14 {
         let a = a & width_mask(width)
-        let v = binary(op, a, b, width)?
-        return Ok(v & width_mask(width))
+        return Ok(match binary(op, a, b, width)? {
+            Ok(v) => Ok(v & width_mask(width)),
+            Error(take why) => Error(take why),
+        })
     }
     let x = signed_value(a, width)
     let y = signed_value(b, width)
@@ -316,16 +337,19 @@ fn signed_binary(op: u8, a: u64, b: u64, width: u64) -> Result[u64, Fault] {
         11 => Some(if x > y { x } else { y }),
         _ => signed_exact(op, x, y, width),
     }
-    let Some(v) = result else { return Error(unsupported("Describe signed arithmetic failure or unsupported operator \(op)")) }
-    Ok(signed_bits(v, width))
+    let Some(v) = result else {
+        if op > 6 { return Error(unsupported("Describe signed operator \(op)")) }
+        return Ok(Error(arithmetic_failure(op, b & width_mask(width))))
+    }
+    Ok(Ok(signed_bits(v, width)))
 }
 
-fn signed_integer(op: u8, mode: u8, a: u64, b: u64, width: u64) -> Result[(u64, bool), Fault] {
+fn signed_integer(op: u8, mode: u8, a: u64, b: u64, width: u64) -> Result[(u64, bool), String] {
     let x = signed_value(a, width)
     let y = signed_value(b, width)
     if let Some(v) = signed_exact(op, x, y, width) { return Ok((signed_bits(v, width), false)) }
     if op == 3 && y == 0 {
-        return if mode == 2 { Ok((0u64, true)) } else { Error(unsupported("Describe division by zero")) }
+        return if mode == 2 { Ok((0u64, true)) } else { Error("Division") }
     }
     if mode == 1 {
         let low = if op == 2 { (x < 0) != (y < 0) } else { op != 3 && x < 0 }
@@ -338,13 +362,13 @@ fn signed_integer(op: u8, mode: u8, a: u64, b: u64, width: u64) -> Result[(u64, 
     Ok((wrapped & width_mask(width), true))
 }
 
-fn scalar(raw: Bytes, b: Body, t: u8, r: List[Ref], f: Frame) -> Result[u64, Fault] {
+fn scalar(raw: Bytes, b: Body, t: u8, r: List[Ref], f: Frame) -> Result[Result[u64, String], Fault] {
     let at = r[0].end
-    if t == 0 { return Ok(list.word_le(raw, at)) }
+    if t == 0 { return Ok(Ok(list.word_le(raw, at))) }
     let op = raw[at]
     let lane = core_direct.register_lane(b.lanes[id(r[1])])
     let a = f.values[id(r[1])]
-    if t == 4 && op == 1 { return Ok(if a == 0 { 1u64 } else { 0u64 }) }
+    if t == 4 && op == 1 { return Ok(Ok(if a == 0 { 1u64 } else { 0u64 })) }
     let width = match lane {
         0 | 2 | 6 => 8u64,
         3 | 7 => 16u64,
@@ -355,13 +379,13 @@ fn scalar(raw: Bytes, b: Body, t: u8, r: List[Ref], f: Frame) -> Result[u64, Fau
     let signed = lane >= 2 && lane <= 5
     if t == 4 {
         if op == 0 && signed { return signed_binary(1, 0, a, width) }
-        if op == 2 { return Ok((~a) & width_mask(width)) }
+        if op == 2 { return Ok(Ok((~a) & width_mask(width))) }
         return Error(unsupported("Describe unary operation \(op)"))
     }
     let right = f.values[id(r[2])]
     if t == 6 {
         let bias = if signed { 1u64 << (width-1) } else { 0u64 }
-        return Ok(if comparison(op, a ^ bias, right ^ bias) { 1u64 } else { 0u64 })
+        return Ok(Ok(if comparison(op, a ^ bias, right ^ bias) { 1u64 } else { 0u64 }))
     }
     if signed { return signed_binary(op, a, right, width) }
     binary(op, a, right, width)
@@ -381,8 +405,10 @@ fn run(u: Unit, mut f: Frame, mut vm: Machine) -> Result[Action, Fault] {
             let r = view ins.operands.refs
             match t {
                 0 | 4 | 5 | 6 => {
-                    let v = scalar(raw, b, t, r, f)?
-                    f.values[id(r[0])] = v
+                    match scalar(raw, b, t, r, f)? {
+                        Ok(v) => { f.values[id(r[0])] = v },
+                        Error(take why) => return Ok(Failed(take why, AtInstruction)),
+                    }
                 },
                 1 => {
                     f.values[id(r[0])] = static_address(u, f.unit, r[1], mut vm)?
@@ -400,9 +426,13 @@ fn run(u: Unit, mut f: Frame, mut vm: Machine) -> Result[Action, Fault] {
                 },
                 11 => {
                     let a = id(r[0])
-                    let (ptr, width) = place(u, b, b.addresses[a], f, mut vm)?
-                    f.places[a] = ptr
-                    f.widths[a] = width
+                    match place(u, b, a, f, mut vm)? {
+                        Ok((ptr, width)) => {
+                            f.places[a] = ptr
+                            f.widths[a] = width
+                        },
+                        Error(take why) => return Ok(Failed(take why, AtInstruction)),
+                    }
                 },
                 12 => {
                     let ptr = f.places[id(r[1])]
@@ -442,7 +472,12 @@ fn run(u: Unit, mut f: Frame, mut vm: Machine) -> Result[Action, Fault] {
                         7 => (int.widen(int.leading_zeros(arg)) : u64)-(64-width),
                         8 => if arg == 0 { width } else { int.widen(int.trailing_zeros(arg)) },
                         9 => int.widen(int.count_ones(arg)),
-                        6 if lane >= 2 && lane <= 5 => if signed_value(arg, width) < 0 { signed_binary(1, 0, arg, width)? } else { arg },
+                        6 if lane >= 2 && lane <= 5 => if signed_value(arg, width) >= 0 { arg } else {
+                            match signed_binary(1, 0, arg, width)? {
+                                Ok(v) => v,
+                                Error(take why) => return Ok(Failed(take why, AtInstruction)),
+                            }
+                        },
                         10 => int.swap_bytes(arg) >> (64-width),
                         11 => int.reverse_bits(arg) >> (64-width),
                         _ => return Error(unsupported("Describe scalar unary")),
@@ -468,7 +503,9 @@ fn run(u: Unit, mut f: Frame, mut vm: Machine) -> Result[Action, Fault] {
                     } else if t == 33 { vm.cells[ptr].word -= 1 }
                     else { f.values[id(r[0])] = if vm.cells[ptr].word == 1 { 1u64 } else { 0u64 } }
                 },
-                7 | 8 => integer_op(raw, b, ins, mut f)?,
+                7 | 8 => {
+                    if let Some(take why) = integer_op(raw, b, ins, mut f)? { return Ok(Failed(take why, AtInstruction)) }
+                },
                 29 => {
                     let n = f.values[id(r[2])]
                     let available = remaining(vm)
@@ -521,6 +558,14 @@ fn run(u: Unit, mut f: Frame, mut vm: Machine) -> Result[Action, Fault] {
                 n+1
             },
             3 => return Ok(Return(arguments(f, refs, 0, list.len(refs)))),
+            // No failure is caught here, so the first one ends the program. What its cleanup
+            // would release goes with the machine.
+            5 => return Ok(Failed(raised(raw, term.row, f, mut vm)?, AtEnd)),
+            // Checked code leaves both only by a call that never returns or by a cleanup, so
+            // an earlier step here went wrong.
+            4 | 6 => return Error(admission.publication.InvalidCoreIr(
+                "Describe reached \(if term.opcode == 4 { "an unreachable end" } else { "the end of a cleanup" })",
+            )),
             _ => return Error(unsupported("Describe terminator \(term.opcode)")),
         }
         let edge = view b.edges[id(refs[which])].refs
@@ -529,7 +574,22 @@ fn run(u: Unit, mut f: Frame, mut vm: Machine) -> Result[Action, Fault] {
     }
 }
 
-fn integer_op(raw: Bytes, b: Body, ins: admission.publication.Instruction, mut f: Frame) -> Result[(), Fault] {
+// The cause a `Raise` row names, as an uncaught failure prints it. The value an unwrap or a compare would print is left out.
+fn raised(raw: Bytes, row: admission.publication.BodyRow, f: Frame, mut vm: Machine) -> Result[String, Fault] {
+    let refs = view row.refs
+    Ok(match raw[row.start+1] {
+        0 => "Unwrap",
+        1 => "Bounds",
+        2 => {
+            let text = get_bytes(mut vm, f.places[id(refs[0])])?
+            "Fail(\(std.json.quote(std.utf8.lossy(text))))"
+        },
+        3 => "Capacity(requested: \(f.values[id(refs[0])]), available: \(f.values[id(refs[1])]))",
+        _ => "Fail(\"assert\")",
+    })
+}
+
+fn integer_op(raw: Bytes, b: Body, ins: admission.publication.Instruction, mut f: Frame) -> Result[Option[String], Fault] {
     let r = view ins.operands.refs
     let n = ins.results
     let lane = core_direct.register_lane(b.lanes[id(r[0])])
@@ -553,7 +613,7 @@ fn integer_op(raw: Bytes, b: Body, ins: admission.publication.Instruction, mut f
         } else { !negative && a <= mask }
         f.values[id(r[0])] = if lane == 1 && !fits { 0u64 } else { bits & mask }
         if n == 2 { f.values[id(r[1])] = if fits { 1u64 } else { 0u64 } }
-        return Ok(())
+        return Ok(None)
     }
     let at = if n == 2 { r[1].end } else { r[0].end+1 }
     let op = raw[at]
@@ -561,10 +621,13 @@ fn integer_op(raw: Bytes, b: Body, ins: admission.publication.Instruction, mut f
     let rhs = f.values[id(r[n+1])]
     if lane >= 2 && lane <= 5 {
         let width = match lane { 2 => 8u64, 3 => 16u64, 4 => 32u64, _ => 64u64 }
-        let (value, overflow) = signed_integer(op, mode, a, rhs, width)?
+        let (value, overflow) = match signed_integer(op, mode, a, rhs, width) {
+            Ok(item) => item,
+            Error(take why) => return Ok(Some(take why)),
+        }
         f.values[id(r[0])] = value
         if n == 2 { f.values[id(r[1])] = if overflow { 1u64 } else { 0u64 } }
-        return Ok(())
+        return Ok(None)
     }
     let (wrapped, overflow) = match op {
         0 => (int.wrapping_add(a, rhs), a > mask-rhs),
@@ -572,11 +635,11 @@ fn integer_op(raw: Bytes, b: Body, ins: admission.publication.Instruction, mut f
         2 => (int.wrapping_mul(a, rhs), rhs != 0 && a > mask/rhs),
         _ if rhs != 0 => (a/rhs, false),
         _ if mode == 2 => (0u64, true),
-        _ => return Error(unsupported("Describe division by zero")),
+        _ => return Ok(Some("Division")),
     }
     f.values[id(r[0])] = if mode == 1 && overflow { if op == 1 { 0u64 } else { mask } } else { wrapped & mask }
     if n == 2 { f.values[id(r[1])] = if overflow { 1u64 } else { 0u64 } }
-    Ok(())
+    Ok(None)
 }
 
 fn vector_bytes(raw: Bytes, b: Body, t: u8, r: List[Ref], mut f: Frame, mut vm: Machine) -> Result[(), Fault] {
