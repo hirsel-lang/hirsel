@@ -184,7 +184,6 @@
     je .Lboth
     cmp r8, 6
     ja .Lunsupported
-    mov QWORD PTR [rbp-16], 384     # Durable and Direct create with 0600
     or r11d, 0x1000                  # O_DSYNC, including buffered fallback
 .Lwrite:
     or r11d, 0x241

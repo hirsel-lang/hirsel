@@ -1618,7 +1618,6 @@
     b.eq .Ldo_both
     cmp x20, #6
     b.hi .Ldo_unsupported
-    mov x23, #384                   // 0600
 .Ldo_write:
     add w22, w22, #0x601            // O_WRONLY | O_CREAT | O_TRUNC
     b .Ldo_path

@@ -1749,7 +1749,6 @@
     b.eq .Lboth
     cmp x9, #6
     b.hi .Lunsupported
-    mov x12, #384
     orr x11, x11, #0x1000           // O_DSYNC, including buffered fallback
 .Lwrite:
     add x11, x11, #0x241
