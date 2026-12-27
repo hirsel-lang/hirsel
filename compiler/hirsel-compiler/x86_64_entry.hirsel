@@ -166,6 +166,7 @@ pkg fn encode_with_scratch(
         if !list.is_empty(widths) {
             narrow_divisions(b, widths, mut p.blocks[at].ops)
         }
+        signed_power_divisions(mut p.blocks[at].ops)
         if !list.is_empty(shifts) {
             shift_products(b, shifts, mut p.blocks[at].ops)
         }
@@ -796,6 +797,170 @@ pkg fn narrow_divisions(b: ir.Body, bits: List[u64], mut ops: List[machine.Op]) 
                     i += 1
                 }
             }
+        }
+        i += 1
+    }
+}
+
+fn signed_power_shift(bits: u64) -> Option[u8] {
+    if bits == 0 || bits >= 0x8000000000000000 || bits & (bits - 1) != 0 {
+        return None
+    }
+    Some(ir.narrow(int.trailing_zeros(bits)))
+}
+
+fn signed_power_division(ops: List[machine.Op], i: u64) -> Option[(u8, u8, u64)] {
+    let machine.Imm(dst: d, bits: divisor) = ops[i] else {
+        return None
+    }
+    if d != machine.R10 {
+        return None
+    }
+    let mut at = i + 1
+    if let machine.Expect(..) = ops[at] {
+        at += 1
+    }
+    if at >= list.len(ops) {
+        return None
+    }
+    let width = if let machine.Wide(op: machine.SDiv32) = ops[at] {
+        4u8
+    } else if let machine.Wide(op: machine.SDiv) = ops[at] {
+        8u8
+    } else {
+        return None
+    }
+    Some((width, signed_power_shift(divisor)?, at))
+}
+
+fn drop_machine_op(mut ops: List[machine.Op], i: u64) {
+    let n = list.len(ops)
+    for k in i + 1 .. n {
+        ops[k - 1] = ops[k]
+    }
+    list.truncate(mut ops, n - 1)
+}
+
+// Replace signed idiv by a branchless sign-bias and arithmetic-shift sequence.
+// The 32-bit forms are sign-extended first, so this also covers i8 and i16.
+pkg fn signed_power_divisions(mut ops: List[machine.Op]) {
+    let mut i = 0u64
+    while i + 1 < list.len(ops) {
+        if let Some((width, shift, wide_at)) = signed_power_division(ops, i) {
+            let mut rem = false
+            let rem_at = wide_at + 1
+            if rem_at < list.len(ops) {
+                rem = if width == 4 {
+                    if let machine.Extend(
+                        dst: d,
+                        src: s,
+                        width: 4,
+                        signed: true,
+                    ) = ops[rem_at] && d == machine.RAX && s == machine.RDX {
+                        true
+                    } else {
+                        false
+                    }
+                } else if let machine.Move(
+                    dst: machine.Reg(d),
+                    src: machine.Reg(s),
+                ) = ops[rem_at] && d == machine.RAX && s == machine.RDX {
+                    true
+                } else {
+                    false
+                }
+            }
+            drop_machine_op(mut ops, i)
+            if wide_at > i + 1 {
+                drop_machine_op(mut ops, i)
+            }
+            drop_machine_op(mut ops, i)
+            if rem {
+                drop_machine_op(mut ops, i)
+            }
+            let mut generated: List[machine.Op] = []
+            if shift == 0 {
+                if rem {
+                    ir.push(mut generated, machine.Imm(dst: machine.RDX, bits: 0))
+                    if width == 4 {
+                        ir.push(
+                            mut generated,
+                            machine.Extend(
+                                dst: machine.RAX,
+                                src: machine.RDX,
+                                width: 4,
+                                signed: true,
+                            ),
+                        )
+                    } else {
+                        ir.push(
+                            mut generated,
+                            machine.Move(
+                                dst: machine.Reg(machine.RAX),
+                                src: machine.Reg(machine.RDX),
+                            ),
+                        )
+                    }
+                }
+            } else {
+                if width == 4 {
+                    ir.push(
+                        mut generated,
+                        machine.Extend(dst: machine.RAX, src: machine.RAX, width: 4, signed: true),
+                    )
+                }
+                if rem {
+                    ir.push(
+                        mut generated,
+                        machine.Move(dst: machine.Reg(machine.RDX), src: machine.Reg(machine.RAX)),
+                    )
+                }
+                let scratch = if rem {
+                    machine.R10
+                } else {
+                    machine.RDX
+                }
+                ir.push(
+                    mut generated,
+                    machine.Move(dst: machine.Reg(scratch), src: machine.Reg(machine.RAX)),
+                )
+                ir.push(
+                    mut generated,
+                    machine.ShiftImm(op: machine.ShiftArith, dst: scratch, count: 63),
+                )
+                ir.push(
+                    mut generated,
+                    machine.ShiftImm(op: machine.ShiftRight, dst: scratch, count: 64 - shift),
+                )
+                ir.push(
+                    mut generated,
+                    machine.Arith(op: machine.Add, dst: machine.RAX, src: scratch),
+                )
+                ir.push(
+                    mut generated,
+                    machine.ShiftImm(op: machine.ShiftArith, dst: machine.RAX, count: shift),
+                )
+                if rem {
+                    ir.push(
+                        mut generated,
+                        machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RAX, count: shift),
+                    )
+                    ir.push(
+                        mut generated,
+                        machine.Arith(op: machine.Sub, dst: machine.RDX, src: machine.RAX),
+                    )
+                    ir.push(
+                        mut generated,
+                        machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RDX)),
+                    )
+                }
+            }
+            let n = list.len(generated)
+            for k in 0u64 .. n {
+                list.insert(mut ops, i + k, generated[k])
+            }
+            i += n
+            continue
         }
         i += 1
     }
