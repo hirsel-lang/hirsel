@@ -854,7 +854,7 @@ fn open_bucket_request(
     let planned_lanes = match input.kind {
         Bucket(t) => Some(t),
         StreamedBucket(t) if option.is_some(config.stream) => Some(t),
-        _ => None,
+        store.Memory | store.Directory | store.StreamedBucket(..) => None,
     }
     let Some(lanes) = planned_lanes else {
         return Error(Refusal(
@@ -1449,7 +1449,12 @@ fn object_cut_work(
     let seq = history.history_next_id(old.entry.seq)?
     let (activation, delivery) = match view delta {
         ReplaceMain(main, _) => (main.activation, clone(main.activation_horizon)),
-        _ => (None, None),
+        store.NoHolderChange
+            | store.AddHead(..)
+            | store.RemoveHead(..)
+            | store.AddPin(..)
+            | store.RemovePins(..)
+            | store.ReplacePin(..) => (None, None),
     }
     let activation_horizon = if let Some(delivered) = view delivery {
         let Some(ExactActivationCode(code)) = delivered.code else {
@@ -1547,14 +1552,19 @@ fn object_cut_work(
     )
     let damaged: Map[u64, ()] = match take copied {
         Ok(take set) => take set,
-        Error(Full(Allocation(_))) => map.new(),
-        Error(take problem) => return Error(take problem),
+        Error(take problem) => {
+            if let Full(Allocation(_)) = view problem {
+                map.new()
+            } else {
+                return Error(take problem)
+            }
+        },
     }
     // §13.2 "Warm hints": asked before the packs upload, whose best-effort
     // slab write-through may fill the pager's inbox.
     let warm_hint = match object_writer.cache_grant(object_state(db)) {
         Some(grant) if grant.warmup_budget_bytes != 0 => pager.ask_warm_hint(db.pager),
-        _ => None,
+        None | Some(..) => None,
     }
     let permille = disk_state(db).options.compact_permille
     let plan = prepare_page_cut(
@@ -1711,11 +1721,18 @@ fn object_cut_work(
                 now,
             )
             let retention = match take proposed {
-                Error(HistoryMissing(take name, _)) => {
-                    object_writer.probe_paused_writer(mut lane, now)?
-                    return Error(format.disk_fault(name, 0, Absent))
+                Ok(take res) => take res,
+                Error(take problem) => {
+                    if let HistoryMissing(_, _) = view problem {
+                        let HistoryMissing(take name, _) = take problem else {
+                            fail("unreachable")
+                        }
+                        object_writer.probe_paused_writer(mut lane, now)?
+                        return Error(format.disk_fault(name, 0, Absent))
+                    } else {
+                        return Error(take problem)
+                    }
                 },
-                take result => result?,
             }
             let candidate = history.history_checkpoint_candidate(
                 old,
@@ -1846,14 +1863,17 @@ pub fn fresh_snapshot(mut db: Db, deadline_ns: u64) -> Result[Snapshot, Error] w
         }
         match channel.receive(pending) {
             Ok(Ok(())) => (),
-            Ok(
-                Error(Behind(_)),
-            ) => return Error(Behind(Position(
-                store: db.store,
-                branch: 0,
-                version: pages.holder_heads(db.holders)[0].head,
-            ))),
-            Ok(Error(take problem)) => return Error(take problem),
+            Ok(Error(take problem)) => {
+                if let Behind(_) = view problem {
+                    return Error(Behind(Position(
+                        store: db.store,
+                        branch: 0,
+                        version: pages.holder_heads(db.holders)[0].head,
+                    )))
+                } else {
+                    return Error(take problem)
+                }
+            },
             Error(_) => {
                 journal_poll(mut db)?
                 return Error(JournalStopped(HandoffClosed))
@@ -1886,18 +1906,21 @@ fn object_skip_fence(mut db: Db) -> Result[(), Error] waits {
     }
     match channel.receive(pending) {
         Ok(Ok(())) => Ok(()),
-        Ok(Error(Fenced(epoch))) => {
-            edit_disk(
-                mut db.mode,
-                scoped fn(mut state: DiskState) {
-                    if let ObjectJournal(mut obj) = state.backend {
-                        object_writer.latch_failure(mut obj.state, Fenced(epoch))
-                    }
-                },
-            )
-            Error(Fenced(epoch))
+        Ok(Error(take problem)) => {
+            if let Fenced(epoch) = view problem {
+                edit_disk(
+                    mut db.mode,
+                    scoped fn(mut state: DiskState) {
+                        if let ObjectJournal(mut obj) = state.backend {
+                            object_writer.latch_failure(mut obj.state, Fenced(epoch))
+                        }
+                    },
+                )
+                Error(Fenced(epoch))
+            } else {
+                Error(take problem)
+            }
         },
-        Ok(Error(take problem)) => Error(take problem),
         Error(_) => {
             journal_poll(mut db)?
             Error(JournalStopped(HandoffClosed))

@@ -169,7 +169,7 @@ fn image_frame(
         Ok(None) => return Error(Io(NotFound)),
         Error(BackupAlloc(cap)) => return Error(Full(Allocation(cap))),
         Error(BackupIo(io)) => return Error(Io(io)),
-        Error(_) => return Error(Io(NotFound)),
+        Error(manifest.BackupRefused(..) | manifest.BackupMismatch) => return Error(Io(NotFound)),
     }
     manifest.read_tiered_frame(path, owner, target, raw, wanted.offset, next_stamp, mut zstd)
 }
@@ -191,9 +191,17 @@ fn compact_fold(
     }
     let fetched = fold_frame_at(source, target)
     let fault = match take fetched {
-        Error(Corrupt(take fault)) => take fault,
         Ok(take frame) => return Ok(take frame),
-        Error(take problem) => return Error(take problem),
+        Error(take problem) => {
+            if let Corrupt(_) = view problem {
+                let Corrupt(take fault) = take problem else {
+                    fail("unreachable")
+                }
+                take fault
+            } else {
+                return Error(take problem)
+            }
+        },
     }
     if let Absent = fault.why {
         return Error(Corrupt(take fault))
@@ -227,11 +235,15 @@ fn compact_fold(
                 reads.failed = None
                 return Ok(take found)
             },
-            // A copy that fails a check, or an image without the pack,
-            // supplies nothing.
-            Error(Corrupt(_)) => (),
-            Error(Io(_)) => (),
-            Error(take problem) => return Error(take problem),
+            Error(take problem) => {
+                // A copy that fails a check, or an image without the pack,
+                // supplies nothing.
+                if let Corrupt(_) | Io(_) = view problem {
+                    ()
+                } else {
+                    return Error(take problem)
+                }
+            },
         }
     }
     Error(Corrupt(take fault))
@@ -632,8 +644,13 @@ fn compact_index_target(
     }
     let frame = match fold_frame_at(source, target) {
         Ok(take found) => take found,
-        Error(Corrupt(_)) => return Ok(false),
-        Error(take problem) => return Error(take problem),
+        Error(take problem) => {
+            if let Corrupt(_) = view problem {
+                return Ok(false)
+            } else {
+                return Error(take problem)
+            }
+        },
     }
     let page = manifest.fold_page(frame)
     let image = page_layout.image_of(page)
@@ -742,7 +759,7 @@ fn compact_row_reads(
     loop forever {
         let candidate = match matching {
             Some(ids) if hit < list.len(ids) => ids[hit],
-            _ => list.len(index.roots),
+            None | Some(..) => list.len(index.roots),
         }
         let uncertain = if pending < list.len(index.unresolved) {
             index.unresolved[pending]
@@ -846,9 +863,17 @@ fn compact_damaged_row(
     let tried = compact_row(mut work, source, index, seq, row)
     let undo = option.unwrap(replace(mut work.reads.undo, None))
     let fault = match take tried {
-        Error(Corrupt(take fault)) => take fault,
         Ok(done) => return Ok(done),
-        Error(take problem) => return Error(take problem),
+        Error(take problem) => {
+            if let Corrupt(_) = view problem {
+                let Corrupt(take fault) = take problem else {
+                    fail("unreachable")
+                }
+                take fault
+            } else {
+                return Error(take problem)
+            }
+        },
     }
     let Some(_) = work.reads.failed else {
         return Error(Corrupt(take fault))
@@ -957,36 +982,41 @@ pkg fn compact_probes(
         )
         let finished = match take walked {
             Ok(done) => done,
-            Error(Corrupt(take fault)) if repairing && compact_index_fault(fault, seq)? => {
-                // §13.6 "Damaged packs": a PACK_INDEX frame has no pointer,
-                // so no source supplies it. The pack's probe decides nothing
-                // this round, its cursor stays, and every frame it has not
-                // decided counts as unrepaired.
-                let Some((take resumed, take saved)) = replace(mut before, None) else {
-                    return Error(Corrupt(take fault))
+            Error(take problem) => {
+                if let Corrupt(
+                    fault,
+                ) = view problem && repairing && compact_index_fault(fault, seq)? {
+                    // §13.6 "Damaged packs": a PACK_INDEX frame has no pointer,
+                    // so no source supplies it. The pack's probe decides nothing
+                    // this round, its cursor stays, and every frame it has not
+                    // decided counts as unrepaired.
+                    let Some((take resumed, take saved)) = replace(mut before, None) else {
+                        return Error(take problem)
+                    }
+                    let mut kept = take saved
+                    work.roots = replace(mut kept.roots, list.new())
+                    work.next_stamp = kept.next_stamp
+                    work.moved = replace(mut kept.moved, list.new())
+                    work.moved_stamps = replace(mut kept.moved_stamps, map.new())
+                    work.queue = replace(mut kept.queue, map.new())
+                    let _ = map.remove(mut work.reads.passed, seq)
+                    let frames: u64 = match std.omap.get(source.packs, seq) {
+                        Some(listed) => int.widen(listed.inventory.frames),
+                        None => resumed.rows,
+                    }
+                    types.capacity(map.try_reserve(mut unrepaired, 1))?
+                    let _ = map.insert(
+                        mut unrepaired,
+                        seq,
+                        resumed.passed + int.saturating_sub(frames, resumed.rows),
+                    )
+                    types.capacity(map.try_reserve(mut probes, 1))?
+                    map.insert(mut probes, seq, take resumed)
+                    continue
+                } else {
+                    return Error(take problem)
                 }
-                let mut kept = take saved
-                work.roots = replace(mut kept.roots, list.new())
-                work.next_stamp = kept.next_stamp
-                work.moved = replace(mut kept.moved, list.new())
-                work.moved_stamps = replace(mut kept.moved_stamps, map.new())
-                work.queue = replace(mut kept.queue, map.new())
-                let _ = map.remove(mut work.reads.passed, seq)
-                let frames: u64 = match std.omap.get(source.packs, seq) {
-                    Some(listed) => int.widen(listed.inventory.frames),
-                    None => resumed.rows,
-                }
-                types.capacity(map.try_reserve(mut unrepaired, 1))?
-                let _ = map.insert(
-                    mut unrepaired,
-                    seq,
-                    resumed.passed + int.saturating_sub(frames, resumed.rows),
-                )
-                types.capacity(map.try_reserve(mut probes, 1))?
-                map.insert(mut probes, seq, take resumed)
-                continue
             },
-            Error(take problem) => return Error(take problem),
         }
         left = int.saturating_sub(left, walk.rows - rows_before)
         if let Some(passes) = map.remove(mut work.reads.passed, seq) {

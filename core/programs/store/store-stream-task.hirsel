@@ -351,7 +351,8 @@ fn stream_service_control(mut s: StreamService) -> Result[bool, store.Error] wai
                             Error(take problem) => Error(take problem),
                         }
                     },
-                    (take other, _) => take other,
+                    (Ok(take lanes), None) => Ok(take lanes),
+                    (Error(take problem), Some(_) | None) => Error(take problem),
                 }
                 let _ = channel.send(answers, take served)
             },
@@ -604,7 +605,7 @@ fn stream_slot_closed(mut slot: ServiceSlot) -> bool {
             false
         },
         Error(Closed) => true,
-        Error(_) => false,
+        Error(Empty | Capacity(..)) => false,
     }
 }
 
@@ -614,7 +615,18 @@ fn stream_slot_urgent(slot: ServiceSlot) -> bool noalloc {
     }
     match slot.place {
         Some(SlotPlace(phase: Serving(ActivePlace(settle: Some(_), ..)), ..)) => true,
-        _ => false,
+        None
+            | Some(
+                SlotPlace(
+                    store: _,
+                    epoch: _,
+                    phase: host_stream.Serving(
+                        ActivePlace(mode: _, next_poll_ns: _, settle: None | Some(..)),
+                    )
+                        | host_stream.Fenced,
+                    answers: _,
+                ),
+            ) => false,
     }
 }
 
@@ -628,12 +640,20 @@ fn stream_take_settle(
             if let Some(id) = expected {
                 match active.settle {
                     Some(current) if current.id == id => (),
-                    _ => return None,
+                    None | Some(..) => return None,
                 }
             }
             replace(mut active.settle, None)
         },
-        _ => return None,
+        None
+            | Some(
+                SlotPlace(
+                    store: _,
+                    epoch: _,
+                    phase: host_stream.Serving(..) | host_stream.Fenced,
+                    answers: _,
+                ),
+            ) => return None,
     }
     if option.is_some(retired) {
         if let Some(SlotSettle(_, _, _)) = s.slots[slot].unsent {
@@ -837,7 +857,22 @@ fn stream_gather(
                     // lease ends the wake, and a refused wake frees the slot.
                     let served = match s.slots[i].place {
                         Some(SlotPlace(phase: Serving(ActivePlace(mode: Leased, ..)), ..)) => true,
-                        _ => false,
+                        None
+                            | Some(
+                                SlotPlace(
+                                    store: _,
+                                    epoch: _,
+                                    phase: host_stream.Serving(
+                                        ActivePlace(
+                                            mode: host_stream.Leased | host_stream.Admitted(..),
+                                            next_poll_ns: _,
+                                            settle: _,
+                                        ),
+                                    )
+                                        | host_stream.Fenced,
+                                    answers: _,
+                                ),
+                            ) => false,
                     }
                     if admit && served && !stream_is_latched(s.lane) {
                         if let Some(mut place) = s.slots[i].place {
@@ -873,7 +908,21 @@ fn stream_gather(
                                 ..,
                             ),
                         ) => (store, epoch),
-                        Some(_) => fail("stream service: a frame on an unadmitted or fenced slot"),
+                        Some(
+                            SlotPlace(
+                                store: _,
+                                epoch: _,
+                                phase: host_stream.Serving(
+                                    ActivePlace(
+                                        mode: host_stream.Leased | host_stream.Admitted(..),
+                                        next_poll_ns: _,
+                                        settle: _,
+                                    ),
+                                )
+                                    | host_stream.Fenced,
+                                answers: _,
+                            ),
+                        ) => fail("stream service: a frame on an unadmitted or fenced slot"),
                         None => fail("stream service: a frame on a slot with no attachment"),
                     }
                     let at = stream_entry_of(batch, i)
@@ -1010,7 +1059,14 @@ fn stream_take_frame(
         }
         match take received {
             Ok(SlotMore(take piece)) => list.append(mut filling.slice.octets, piece),
-            Ok(_) => fail("stream service: a frame cut short"),
+            Ok(
+                host_stream.SlotAttach(..)
+                    | host_stream.SlotLease(..)
+                    | host_stream.SlotAdmit(..)
+                    | host_stream.SlotFrame(..)
+                    | host_stream.SlotServe(..)
+                    | host_stream.SlotSign(..),
+            ) => fail("stream service: a frame cut short"),
             Error(_) => {
                 list.truncate(mut filling.slice.octets, at)
                 stream_reap_slot(mut s, i)
@@ -1041,7 +1097,8 @@ fn stream_service_batch(
         scoped fn(a: BatchEntry, b: BatchEntry) -> Order {
             match order.compare(a.slice.store.hi, b.slice.store.hi) {
                 Equal => order.compare(a.slice.store.lo, b.slice.store.lo),
-                other => other,
+                Less => Less,
+                Greater => Greater,
             }
         },
     )
@@ -1273,7 +1330,7 @@ fn stream_serve_local(
 fn stream_link_detached(link: LinkPhase) -> bool noalloc {
     match link {
         Detached => true,
-        _ => false,
+        host_stream.LinkOpen(..) | host_stream.Ending(..) | host_stream.AwaitingClose(..) => false,
     }
 }
 
@@ -1289,7 +1346,7 @@ fn stream_sync_link(
             link = LinkOpen(id, false)
             id
         },
-        (Detached, _) => return,
+        (Detached, host_stream.PollLink | host_stream.EndLink) => return,
         (LinkOpen(id, _), EndLink) | (Ending(id), _) => {
             if !s3.end_link(control, id) {
                 link = Ending(id)
@@ -1360,7 +1417,12 @@ pub type ForkLinkGrants: send =
 fn fork_writer_place(f: ForkTransfer) -> Option[u64] noalloc {
     match f {
         ForkActive(ActiveFound(place, ..)) | ForkEnding(EndingFound(place, ..)) => Some(place),
-        _ => None,
+        host_stream.ForkActive(host_stream.ActiveFound(..) | host_stream.ActiveRead(..))
+            | host_stream.ForkEnding(
+                host_stream.EndingFound(..)
+                    | host_stream.EndingRead(..)
+                    | host_stream.EndingOrphan(..),
+            ) => None,
     }
 }
 
@@ -1582,7 +1644,7 @@ fn fork_found_terms(
     let place_terms = s3.LinkTerms(grants: take place_grants, pin_ns: 0)
     match s3.link_terms_bytes(place_terms) {
         Some(total) if total <= FORK_TERMS_BYTES => Ok(take place_terms),
-        _ => Error(ForkTooLarge),
+        None | Some(..) => Error(ForkTooLarge),
     }
 }
 
@@ -1683,11 +1745,11 @@ fn fork_read_terms(
     )
     let charged = match (s3.link_terms_bytes(place_terms), s3.link_terms_bytes(code_terms)) {
         (Some(a), Some(b)) => int.checked_add(a, b),
-        _ => None,
+        (None | Some(..), None | Some(..)) => None,
     }
     match charged {
         Some(total) if total <= FORK_TERMS_BYTES => Ok((take place_terms, take code_terms)),
-        _ => Error(ForkTooLarge),
+        None | Some(..) => Error(ForkTooLarge),
     }
 }
 
@@ -1893,6 +1955,6 @@ fn stream_fork_due(s: StreamService) -> Option[u64] {
     match s.fork {
         Some(ForkActive(ActiveFound(until_ns, ..)))
             | Some(ForkActive(ActiveRead(until_ns, ..))) => Some(until_ns),
-        _ => None,
+        None | Some(host_stream.ForkActive(..) | host_stream.ForkEnding(..)) => None,
     }
 }

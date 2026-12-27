@@ -170,8 +170,13 @@ pkg fn stream_reg_fetch_once(
     raw = take body
     let meta = match take outcome {
         Ok(found) => found,
-        Error(NotFound) => return Error(format.disk_fault("reg", 0, Absent)),
-        Error(take problem) => return Error(Remote(take problem)),
+        Error(take problem) => {
+            if let NotFound = view problem {
+                return Error(format.disk_fault("reg", 0, Absent))
+            } else {
+                return Error(Remote(take problem))
+            }
+        },
     }
     if meta.size != list.len(raw) || meta.etag.len == 0 {
         return Error(format.disk_fault("reg", 0, Truncated))
@@ -208,9 +213,15 @@ pkg fn stream_reg_read(
     lane.compare = take buffer
     let meta = match take outcome {
         Ok(take found) => take found,
-        Error(NotFound) => return Error(format.disk_fault("reg", 0, Absent)),
-        Error(TooLarge) => return Error(format.disk_fault("reg", 0, Malformed)),
-        Error(take problem) => return Error(Remote(take problem)),
+        Error(take problem) => {
+            if let NotFound = view problem {
+                return Error(format.disk_fault("reg", 0, Absent))
+            } else if let TooLarge = view problem {
+                return Error(format.disk_fault("reg", 0, Malformed))
+            } else {
+                return Error(Remote(take problem))
+            }
+        },
     }
     if meta.size != list.len(lane.compare) || meta.etag.len == 0 {
         return Error(Remote(Fatal(Malformed)))
@@ -522,11 +533,15 @@ fn stream_reg_write_if(
                     return Ok(None)
                 }
             },
-            Error(Uncertain(_)) => {
-                uncertain = true
+            Error(take problem) => {
+                if let Uncertain(_) = view problem {
+                    uncertain = true
+                } else if let Retriable(_) = view problem {
+                    ()
+                } else {
+                    return Error(Remote(take problem))
+                }
             },
-            Error(Retriable(_)) => (),
-            Error(take problem) => return Error(Remote(take problem)),
         }
         if attempt + 1 < STREAM_REG_ATTEMPTS {
             s3.pause_retry(mut client, attempt, deadline)
@@ -664,52 +679,63 @@ fn stream_elect_with_check(
     let reg = stream_key(lane.dir, "reg")
     match stream_reg_read(mut lane, mut client, deadline) {
         Ok(()) => (),
-        Error(Corrupt(store.Fault(why: Absent, ..))) => {
-            if collecting {
-                return Ok(ElectionSkipped)
-            }
-            let _ = format.stream_header(
-                mut lane.body,
-                lane.sid,
-                ROLE_PROBE,
-                0,
-                0,
-                lane.authority_kind,
-            )?
-            history.history_create(mut client, probe, mut lane.body, mut lane.compare, deadline)?
-            let first = format.StreamRegister(
-                rev: 1,
-                sid: lane.sid,
-                inc: 0,
-                holder: store.HolderId(hi: 0, lo: 0),
-                collecting: false,
-                low_inc: 0,
-                low_seq: 0,
-                index: None,
-                rows: list.new(),
-            )
-            format.stream_register_encode(mut lane.body, first, lane.authority_kind)?
-            let (
-                take created,
-                take buffer,
-            ) = s3.store_if_retry(
-                mut client,
-                reg,
-                Absent,
-                replace(mut lane.body, list.new()),
-                deadline,
-            )
-            lane.body = take buffer
-            match take created {
-                Ok(Applied(take meta)) if meta.etag.len != 0 => {
-                    lane.reg = take first
-                    lane.tag = meta.etag
-                },
-                Ok(_) => stream_reg_read(mut lane, mut client, deadline)?,
-                Error(take problem) => return Error(Remote(take problem)),
+        Error(take problem) => {
+            if let Corrupt(store.Fault(why: Absent, ..)) = view problem {
+                if collecting {
+                    return Ok(ElectionSkipped)
+                }
+                let _ = format.stream_header(
+                    mut lane.body,
+                    lane.sid,
+                    ROLE_PROBE,
+                    0,
+                    0,
+                    lane.authority_kind,
+                )?
+                history.history_create(
+                    mut client,
+                    probe,
+                    mut lane.body,
+                    mut lane.compare,
+                    deadline,
+                )?
+                let first = format.StreamRegister(
+                    rev: 1,
+                    sid: lane.sid,
+                    inc: 0,
+                    holder: store.HolderId(hi: 0, lo: 0),
+                    collecting: false,
+                    low_inc: 0,
+                    low_seq: 0,
+                    index: None,
+                    rows: list.new(),
+                )
+                format.stream_register_encode(mut lane.body, first, lane.authority_kind)?
+                let (
+                    take created,
+                    take buffer,
+                ) = s3.store_if_retry(
+                    mut client,
+                    reg,
+                    Absent,
+                    replace(mut lane.body, list.new()),
+                    deadline,
+                )
+                lane.body = take buffer
+                match take created {
+                    Ok(Applied(take meta)) if meta.etag.len != 0 => {
+                        lane.reg = take first
+                        lane.tag = meta.etag
+                    },
+                    Ok(
+                        s3.Applied(..) | s3.Mismatch,
+                    ) => stream_reg_read(mut lane, mut client, deadline)?,
+                    Error(take problem) => return Error(Remote(take problem)),
+                }
+            } else {
+                return Error(take problem)
             }
         },
-        Error(take problem) => return Error(take problem),
     }
     if !stream_trigger_holds(trigger, lane.reg) {
         return Ok(ElectionSkipped)
@@ -780,7 +806,7 @@ fn stream_elect_with_check(
     }
     let start = match lane.reg.index {
         Some(x) if x.covers_inc == old_inc => x.covers_seq + 1,
-        _ => if lane.reg.low_inc == old_inc && lane.reg.low_seq > 1 {
+        None | Some(..) => if lane.reg.low_inc == old_inc && lane.reg.low_seq > 1 {
             lane.reg.low_seq
         } else {
             1u64
@@ -866,9 +892,10 @@ pkg fn stream_start_elect(
         let before = stream_fence_bracket(lane)
         let outcome = stream_elect(mut lane, mut client, false, s3.deadline_after_ms(client, op_ms))
         let progressed = stream_fence_progressed(before, stream_fence_bracket(lane))
-        match take outcome {
-            Error(Remote(Retriable(_))) if progressed => (),
-            other => return take other,
+        if let Error(Remote(Retriable(_))) = view outcome && progressed {
+            ()
+        } else {
+            return take outcome
         }
     }
 }
@@ -936,7 +963,7 @@ fn stream_batch_put(
             }
             match manifest.stream_batch_head(key, lane.compare, lane.sid, lane.inc, lane.seq) {
                 Ok(Term(_, _)) => Error(stream_latch(mut lane, Superseded)),
-                _ => {
+                Ok(format.Rows(..) | format.Term(..)) | Error(..) => {
                     lane.latched = Some(Batch)
                     Error(format.disk_fault(key, 0, Malformed))
                 },
@@ -981,11 +1008,12 @@ fn stream_decide(
 ) -> Result[(), store.Error] waits {
     match stream_reg_read(mut lane, mut client, deadline) {
         Ok(()) => (),
-        Error(Corrupt(take fault)) => {
-            lane.latched = Some(Register)
-            return Error(Corrupt(take fault))
+        Error(take problem) => {
+            if let Corrupt(_) = view problem {
+                lane.latched = Some(Register)
+            }
+            return Error(take problem)
         },
-        Error(take problem) => return Error(take problem),
     }
     types.capacity(list.try_reserve(mut decided, list.len(lane.pending)))?
     types.capacity(list.try_reserve(mut lane.stalled, list.len(lane.pending)))?
