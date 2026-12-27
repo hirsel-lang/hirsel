@@ -99,8 +99,11 @@ type Listener {
     id: u64,
     group: launcher.Group,
     asked: String,
-    // The actual address, once host-run has bound it.
+    stream_asked: String,
+    stream_id: Option[u64],
     address: Option[String],
+    stream_address: Option[String],
+    failure: Option[u64],
     watched: bool
 }
 
@@ -1606,7 +1609,7 @@ fn listener_of(l: State, g: launcher.Group) -> Option[u64] noalloc {
 
 fn listener_numbered(l: State, id: u64) -> Option[u64] noalloc {
     for i in 0u64 .. list.len(l.listeners) {
-        if l.listeners[i].id == id {
+        if l.listeners[i].id == id || l.listeners[i].stream_id == Some(id) {
             return Some(i)
         }
     }
@@ -1640,6 +1643,18 @@ fn socket_address(address: Addr) -> Bytes {
     take out
 }
 
+fn complete(row: Listener) -> bool noalloc {
+    option.is_some(row.address) && option.is_some(row.stream_address)
+}
+
+fn bound(row: Listener) -> launcher.Event {
+    Bound(
+        clone(row.group),
+        option.unwrap(clone(row.address)),
+        option.unwrap(clone(row.stream_address)),
+    )
+}
+
 fn bind(
     mut l: State,
     take g: launcher.Group,
@@ -1647,25 +1662,26 @@ fn bind(
     stream: String,
     mut out: List[Action],
 ) {
-    if string.byte_len(stream) != 0 {
-        tell(mut out, BindFailed(take g, "this host has no stream listener"))
-        return
-    }
     for (held, retiring) in l.groups {
         if held.name == g.name && (held.incarnation != g.incarnation || retiring) {
             tell(mut out, BindFailed(take g, "another incarnation holds this group"))
             return
         }
     }
-    if let Some(i) = listener_of(l, g) {
-        if l.listeners[i].asked != address {
+    for row in l.listeners {
+        if row.group.name != g.name {
+            continue
+        }
+        if row.group.incarnation != g.incarnation
+            || row.asked != address
+            || row.stream_asked != stream {
             tell(mut out, BindFailed(take g, "the group already holds another address"))
-        } else if let Some(held) = clone(l.listeners[i].address) {
-            tell(mut out, Bound(take g, held, ""))
+        } else if complete(row) {
+            tell(mut out, bound(row))
         }
         return
     }
-    if string.byte_len(address) == 0 {
+    if address == "" && stream == "" {
         map.insert(mut l.groups, clone(g), false)
         tell(mut out, Bound(take g, "", ""))
         return
@@ -1674,18 +1690,68 @@ fn bind(
         tell(mut out, BindFailed(take g, "the group already holds another address"))
         return
     }
-    let parsed = match std.net.parse_addr(address) {
-        Ok(at) if std.edge_claim.bind_address(at) => at,
-        Ok(..) | Error(..) => {
-            tell(mut out, BindFailed(take g, "the listener needs a literal host address"))
-            return
-        },
+    let http = if address == "" {
+        None
+    } else {
+        match std.net.parse_addr(address) {
+            Ok(at) if std.edge_claim.bind_address(at) => Some(at),
+            Ok(..) | Error(..) => {
+                tell(mut out, BindFailed(take g, "the listener needs a literal host address"))
+                return
+            },
+        }
+    }
+    let raw = if stream == "" {
+        None
+    } else {
+        match std.net.parse_addr(stream) {
+            Ok(at) if std.edge_claim.turn_bind_allowed(at, 1u32) => Some(at),
+            Ok(..) | Error(..) => {
+                tell(
+                    mut out,
+                    BindFailed(take g, "the stream listener needs a literal loopback address"),
+                )
+                return
+            },
+        }
     }
     let id = fresh_op(mut l)
-    list.push(mut out, BindListener(id, socket_address(parsed)))
+    if let Some(at) = http {
+        list.push(mut out, BindListener(id, socket_address(at)))
+    }
+    let stream_id = match raw {
+        None => None,
+        Some(at) => {
+            let number = if address == "" {
+                id
+            } else {
+                fresh_op(mut l)
+            }
+            list.push(mut out, BindListener(number, socket_address(at)))
+            Some(number)
+        },
+    }
     list.push(
         mut l.listeners,
-        Listener(id, group: take g, asked: string.from(address), address: None, watched: false),
+        Listener(
+            id,
+            group: take g,
+            asked: string.from(address),
+            stream_asked: string.from(stream),
+            stream_id,
+            address: if address == "" {
+                Some("")
+            } else {
+                None
+            },
+            stream_address: if stream == "" {
+                Some("")
+            } else {
+                None
+            },
+            failure: None,
+            watched: false,
+        ),
     )
 }
 
@@ -1696,32 +1762,50 @@ fn listener_bound(mut l: State, id: u64, answer: Result[u64, u64], mut out: List
         }
         return
     }
-    let g = clone(l.listeners[i].group)
-    match answer {
+    let stream = l.listeners[i].stream_id == Some(id)
+    let held = match answer {
         Error(errno) => {
-            let _ = list.swap_remove(mut l.listeners, i)
-            tell(mut out, BindFailed(take g, "the address was refused (error \(errno))"))
+            l.listeners[i].failure = Some(errno)
+            ""
         },
         Ok(port) => {
-            let Ok(asked) = std.net.parse_addr(l.listeners[i].asked) else {
-                return
-            }
-            let mut held = ""
+            let asked = result.unwrap(std.net.parse_addr(
+                if stream {
+                    l.listeners[i].stream_asked
+                } else {
+                    l.listeners[i].asked
+                },
+            ))
+            let mut actual = ""
             match asked.ip {
-                V4(..) => std.net.push_ip(mut held, asked.ip),
+                V4(..) => std.net.push_ip(mut actual, asked.ip),
                 V6(..) => {
-                    string.push(mut held, "[")
-                    std.net.push_ip(mut held, asked.ip)
-                    string.push(mut held, "]")
+                    string.push(mut actual, "[")
+                    std.net.push_ip(mut actual, asked.ip)
+                    string.push(mut actual, "]")
                 },
             }
-            string.push(mut held, ":\(port)")
-            l.listeners[i].address = Some(clone(held))
-            map.insert(mut l.groups, clone(g), false)
-            tell(mut out, Bound(clone(g), take held, ""))
-            watch(mut l, g, mut out)
+            string.push(mut actual, ":\(port)")
+            take actual
         },
     }
+    if stream {
+        l.listeners[i].stream_address = Some(take held)
+    } else {
+        l.listeners[i].address = Some(take held)
+    }
+    if !complete(l.listeners[i]) {
+        return
+    }
+    let g = clone(l.listeners[i].group)
+    if let Some(errno) = l.listeners[i].failure {
+        drop_listener(mut l, g, mut out)
+        tell(mut out, BindFailed(take g, "the address was refused (error \(errno))"))
+        return
+    }
+    map.insert(mut l.groups, clone(g), false)
+    tell(mut out, bound(l.listeners[i]))
+    watch(mut l, g, mut out)
 }
 
 fn serving_alive(l: State, g: launcher.Group) -> bool {
@@ -1740,15 +1824,23 @@ fn watch(mut l: State, g: launcher.Group, mut out: List[Action]) {
         return
     }
     if let Some(i) = listener_of(l, g) {
-        if !l.listeners[i].watched && option.is_some(l.listeners[i].address) {
+        if !l.listeners[i].watched && complete(l.listeners[i]) {
             l.listeners[i].watched = true
-            list.push(mut out, WatchListener(l.listeners[i].id))
+            if l.listeners[i].asked != "" {
+                list.push(mut out, WatchListener(l.listeners[i].id))
+            }
+            if let Some(id) = l.listeners[i].stream_id {
+                list.push(mut out, WatchListener(id))
+            }
         }
     }
 }
 
 fn listener_ready(mut l: State, id: u64, mut out: List[Action]) {
     if let Some(i) = listener_numbered(l, id) {
+        if !l.listeners[i].watched {
+            return
+        }
         l.listeners[i].watched = false
         let g = clone(l.listeners[i].group)
         if map.get(l.groups, g) == Some(false) && !serving_alive(l, g) {
@@ -1761,8 +1853,15 @@ fn drop_listener(mut l: State, g: launcher.Group, mut out: List[Action]) {
     if let Some(i) = listener_of(l, g) {
         let gone = list.swap_remove(mut l.listeners, i)
         // An unanswered bind is closed when its answer arrives.
-        if option.is_some(gone.address) {
-            list.push(mut out, CloseListener(gone.id))
+        if let Some(address) = gone.address {
+            if address != "" {
+                list.push(mut out, CloseListener(gone.id))
+            }
+        }
+        if let Some(address) = gone.stream_address {
+            if address != "" {
+                list.push(mut out, CloseListener(option.unwrap(gone.stream_id)))
+            }
         }
     }
 }
@@ -1809,8 +1908,8 @@ fn move_front(mut l: State, g: launcher.Group, mut out: List[Action]) {
         return
     }
     let listener = match listener_of(l, g) {
-        Some(i) => Some(l.listeners[i].id),
-        None => None,
+        Some(i) if l.listeners[i].asked != "" => Some(l.listeners[i].id),
+        None | Some(..) => None,
     }
     let key = if runner.place_key(string.as_bytes(g.name)) {
         clone(g.name)
@@ -2520,7 +2619,7 @@ fn relay_request(
             | launcher.PlacesWithdrawn(..) => None,
     }
     if let Some(i) = binding {
-        if option.is_none(l.listeners[i].address) {
+        if !complete(l.listeners[i]) {
             pending = Some(PendingAdmission(
                 listener: l.listeners[i].id,
                 request: take request,
@@ -2538,33 +2637,14 @@ fn relay_report(
     take report: Report,
     mut consumed: Option[Sender[()]],
 ) -> List[Action] {
-    let resume = match (view report, view pending) {
-        (ListenerBound(id, _), Some(held)) => held.listener == id,
-        (
-            ImageResolved(..)
-                | AssemblyEvent(..)
-                | AssemblyClosed(..)
-                | ProcessStarted(..)
-                | ProcessFailed(..)
-                | ProcessExited(..)
-                | ChildReplied(..)
-                | ChildAnswered(..)
-                | StreamClosed(..)
-                | CommandWritten(..)
-                | CommandUnsent(..)
-                | CallUnsent(..)
-                | IngressNoticed(..)
-                | FrontSent(..)
-                | ListenerBound(..)
-                | ListenerReady(..)
-                | PlacesFrame(..)
-                | PlacesTooLarge(..)
-                | PlacesClosed(..)
-                | JournalOffered(..),
-            None | Some(..)
-        ) => false,
-    }
     let mut actions = reported(mut l, take report)
+    let resume = match view pending {
+        Some(held) => match listener_numbered(l, held.listener) {
+            Some(i) => complete(l.listeners[i]),
+            None => true,
+        },
+        None => false,
+    }
     if resume {
         if let Some(take held) = replace(mut pending, None) {
             let PendingAdmission(request: take request, consumed: take done, ..) = take held
