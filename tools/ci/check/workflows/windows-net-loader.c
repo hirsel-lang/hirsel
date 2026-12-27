@@ -856,53 +856,108 @@ static WIN int fill_random(void *algorithm, unsigned char *to, unsigned n, unsig
     }
     return 0;
 }
-// BCryptHash for BCRYPT_SHA256_ALG_HANDLE, from FIPS 180-4.
-static uint32_t rotated(uint32_t x, int n) { return x >> n | x << (32 - n); }
-static WIN int hash(void *algorithm, void *secret, unsigned secret_size, const unsigned char *in,
-                    unsigned size, unsigned char *out, unsigned room) {
-    static const uint32_t k[64] = {
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+// BCryptHash for the SHA-2 and HMAC-SHA-2 pseudo-handles, from FIPS 180-4 and
+// RFC 2104. The constants of SHA-256 are the high halves of these.
+static void sha2(unsigned room, const unsigned char *in, size_t size, unsigned char *out) {
+    static const uint64_t k[80] = {
+        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+        0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+        0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+        0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+        0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+        0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
     };
-    uint32_t h[8] = {
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    static const uint64_t starts[2][8] = {{
+        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+    }, {
+        0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+        0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+    }};
+    // The two sums and the two schedule functions, whose last count is a shift.
+    static const int turns[2][12] = {
+        {2, 13, 22, 6, 11, 25, 7, 18, 3, 17, 19, 10},
+        {28, 34, 39, 14, 18, 41, 1, 8, 7, 19, 61, 6},
     };
-    CHECK(algorithm == (void *)0x41 && !secret && !secret_size && room == 32);
-    size_t total = ((size_t)size + 9 + 63) / 64 * 64;
-    for (size_t at = 0; at < total; at += 64) {
-        uint32_t w[64], v[8];
+    int wide = room > 32, bits = wide ? 64 : 32, word = bits / 8, rounds = wide ? 80 : 64;
+    const int *t = turns[wide];
+    uint64_t mask = wide ? ~0ull : 0xffffffff, h[8];
+#define TURN(x, n) (((x) >> (n) | (x) << (bits - (n))) & mask)
+    for (int i = 0; i < 8; ++i) h[i] = starts[room == 48][i] >> (64 - bits);
+    size_t block = word * 16, total = (size + 1 + word * 2 + block - 1) / block * block;
+    for (size_t at = 0; at < total; at += block) {
+        uint64_t w[80], v[8];
         for (int i = 0; i < 16; ++i) {
             w[i] = 0;
-            for (int j = 0; j < 4; ++j) {
-                size_t n = at + i * 4 + j;
+            for (int j = 0; j < word; ++j) {
+                size_t n = at + i * word + j;
                 unsigned byte = n < size ? in[n] : n == size ? 0x80
                     : n >= total - 8 ? (uint8_t)((uint64_t)size * 8 >> (total - 1 - n) * 8) : 0;
                 w[i] = w[i] << 8 | byte;
             }
         }
-        for (int i = 16; i < 64; ++i)
-            w[i] = w[i - 16] + w[i - 7]
-                + (rotated(w[i - 15], 7) ^ rotated(w[i - 15], 18) ^ w[i - 15] >> 3)
-                + (rotated(w[i - 2], 17) ^ rotated(w[i - 2], 19) ^ w[i - 2] >> 10);
+        for (int i = 16; i < rounds; ++i)
+            w[i] = (w[i - 16] + w[i - 7]
+                + (TURN(w[i - 15], t[6]) ^ TURN(w[i - 15], t[7]) ^ w[i - 15] >> t[8])
+                + (TURN(w[i - 2], t[9]) ^ TURN(w[i - 2], t[10]) ^ w[i - 2] >> t[11])) & mask;
         memcpy(v, h, sizeof v);
-        for (int i = 0; i < 64; ++i) {
-            uint32_t a = v[7] + k[i] + w[i] + ((v[4] & v[5]) ^ (~v[4] & v[6]))
-                + (rotated(v[4], 6) ^ rotated(v[4], 11) ^ rotated(v[4], 25));
-            uint32_t b = ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]))
-                + (rotated(v[0], 2) ^ rotated(v[0], 13) ^ rotated(v[0], 22));
+        for (int i = 0; i < rounds; ++i) {
+            uint64_t a = v[7] + (k[i] >> (64 - bits)) + w[i] + ((v[4] & v[5]) ^ (~v[4] & v[6]))
+                + (TURN(v[4], t[3]) ^ TURN(v[4], t[4]) ^ TURN(v[4], t[5]));
+            uint64_t b = ((v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]))
+                + (TURN(v[0], t[0]) ^ TURN(v[0], t[1]) ^ TURN(v[0], t[2]));
             memmove(v + 1, v, sizeof v - sizeof *v);
-            v[4] += a;
-            v[0] = a + b;
+            v[4] = (v[4] + a) & mask;
+            v[0] = (a + b) & mask;
         }
-        for (int i = 0; i < 8; ++i) h[i] += v[i];
+        for (int i = 0; i < 8; ++i) h[i] = (h[i] + v[i]) & mask;
     }
-    for (int i = 0; i < 32; ++i) out[i] = h[i / 4] >> (24 - i % 4 * 8);
+#undef TURN
+    for (unsigned i = 0; i < room; ++i) out[i] = h[i / word] >> (bits - 8 - i % word * 8);
+}
+static WIN int hash(void *algorithm, const unsigned char *secret, unsigned secret_size,
+                    const unsigned char *in, unsigned size, unsigned char *out, unsigned room) {
+    static const struct { uintptr_t handle; unsigned room; int keyed; } known[] = {
+        {0x41, 32, 0}, {0x51, 48, 0}, {0x61, 64, 0}, {0xb1, 32, 1}, {0xc1, 48, 1}, {0xd1, 64, 1},
+    };
+    size_t i = 0;
+    while (i < sizeof known / sizeof *known && known[i].handle != (uintptr_t)algorithm) ++i;
+    CHECK(i < sizeof known / sizeof *known && known[i].room == room && out && (in || !size));
+    if (!known[i].keyed) {
+        CHECK(!secret && !secret_size);
+        sha2(room, in, size, out);
+        return 0;
+    }
+    CHECK(secret);
+    unsigned block = room > 32 ? 128 : 64;
+    unsigned char key[128] = {0}, inner[64], outer[192];
+    if (secret_size > block) sha2(room, secret, secret_size, key);
+    else memcpy(key, secret, secret_size);
+    unsigned char *text = malloc((size_t)block + size);
+    CHECK(text);
+    for (unsigned n = 0; n < block; ++n) {
+        text[n] = key[n] ^ 0x36;
+        outer[n] = key[n] ^ 0x5c;
+    }
+    if (size) memcpy(text + block, in, size);
+    sha2(room, text, (size_t)block + size, inner);
+    free(text);
+    memcpy(outer + block, inner, room);
+    sha2(room, outer, (size_t)block + room, out);
     return 0;
 }
 static WIN void provided_finish(unsigned status) {
