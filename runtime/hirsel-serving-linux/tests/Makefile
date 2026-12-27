@@ -114,6 +114,7 @@ packed: serving-layout-guard
 	    wait "$$parent"
 	    test "$$passed" = 1
 	    grep -Fxq 'pack-check: Stdin requires a dedicated process' messages
+	    grep -Fxq 'pack-check: DirView requires a dedicated process' messages
 	    for id in 41 42; do
 	        letter=a
 	        if [[ $$id == 42 ]]; then letter=b; fi

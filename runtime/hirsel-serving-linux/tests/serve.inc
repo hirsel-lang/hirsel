@@ -11,6 +11,8 @@ extern fn hirsel_core_front_session(ctx: u64, entry: u64) -> u64 noalloc
 extern fn hirsel_core_startup_scratch(ctx: u64, entry: u64) -> u64 noalloc
 extern fn hirsel_core_host_io(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8, site: u64) -> Reply noalloc
 extern fn hirsel_core_host_dir_entry(ctx: u64, op: u8, id: u64, name: u64, data: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_host_dir_restrict(ctx: u64, id: u64, bits: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_host_dir_cwd_relative(ctx: u64, id: u64, data: u64, room: u64, site: u64) -> Reply noalloc
 // The fixture binds this name to the address of its nested static rows.
 extern fn hirsel_core_nested_rows() -> u64 noalloc
 extern fn memcpy(dst: u64, src: u64, n: u64) -> u64 noalloc
