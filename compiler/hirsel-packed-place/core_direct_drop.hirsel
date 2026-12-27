@@ -114,18 +114,12 @@ fn cleanup_pointer(
     wrapping(mut b, mut out, hcompiler.ir.Add, p, by)
 }
 
-type CleanHi {
-    open_len: u64,
-    open_small: Inline[u32, 8],
-    open_dense: Option[Bytes],
-    seen_dense: Option[Bytes],
-    seen_gen: u8,
-}
-
+// `depth` counts the inline types around the current one, and `seen` marks the types one
+// search has visited in a table too large for a word.
 type CleanWork {
     depth: u64,
-    open_low: u64,
-    hi: Option[Box[CleanHi]],
+    seen: Option[Bytes],
+    seen_gen: u8,
 }
 
 fn clean_buffer(
@@ -155,22 +149,7 @@ fn clean_buffer(
         return Ok(())
     }
     let cap = load_word(mut b, mut out.raw, p, 16)
-    let recursive = kind == 3 && owned && recursive_list(raw, shapes, elem, ft)
-    let continuation = match out.drain {
-        ElementsResuming(field: field, after: after) if recursive && field == ft => Some(after),
-        LocalCleanup(..)
-            | Worklist
-            | FixedNode(..)
-            | YieldNode(..)
-            | Elements
-            | ElementsOwning(..)
-            | ElementsResuming(..) => None,
-    }
-    let done = if let Some(after) = continuation {
-        after
-    } else {
-        new_block(mut out.raw)
-    }
+    let done = new_block(mut out.raw)
     let heap = split_on(mut b, mut out.raw, c.id, c.params, c.start, hcompiler.ir.Eq, cap, done)
     c = begin(b, heap)
     if kind == 3 && raw[elem] == 0 && raw[elem + 1] == 6 {
@@ -191,69 +170,18 @@ fn clean_buffer(
     let rounded = cleanup_pointer(mut b, mut out.raw, size, 7)
     let mask = constant(mut b, mut out.raw, 0xfffffffffffffff8)
     let charge = wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, rounded, mask)
-    if let Some(progress) = out.progress && owned {
-        yield_storage(progress, data, charge, p, DrainRows(ft), mut b, mut out.raw, mut requests, c)
+    if let Worklist(progress) = out.drain && owned {
+        let recipe = drain_ref(mut b, mut out.raw, mut requests, DrainRows(ft))
+        yield_storage(progress, data, charge, p, recipe, mut b, mut out.raw, c)
         c = begin(b, done)
         return Ok(())
     }
-    if kind == 22 && owned && recursive_columns(raw, shapes, ft) {
+    if owned && field_cycles(raw, shapes, ft, mut work) {
         let recipe = drain_ref(mut b, mut out.raw, mut requests, DrainRows(ft))
-        let site = constant(mut b, mut out.raw, out.site)
-        let failed = fresh(mut out.raw)
-        import_call(
-            mut b,
-            row_of("hirsel_core_release_buffer"),
-            true,
-            false,
-            [data, charge, p, recipe, site],
-            [failed],
-        )
-        merge_failure(mut b, mut out, failed)
-    } else if recursive {
-        let recipe = drain_ref(
-            mut b,
-            mut out.raw,
-            mut requests,
-            DrainBuffer(field: ft, owner: None),
-        )
-        let zero = constant(mut b, mut out.raw, 0)
-        if continuation != None {
-            let cursor = hcompiler.ir.ValueId(id: 2)
-            let next = load_word(mut b, mut out.raw, cursor, 0)
-            // The caller already advanced the cursor. Mark the current
-            // element so its continuation runs before the next element.
-            let marked = cleanup_pointer(mut b, mut out.raw, next, 0x7fffffffffffffff)
-            store_word(mut b, cursor, 0, marked)
-            import_call(
-                mut b,
-                row_of("hirsel_core_release_buffer_enqueue"),
-                false,
-                false,
-                [hcompiler.ir.ValueId(id: 3), data, charge, p, recipe, zero],
-                [],
-            )
-            recipe_return(mut b, mut out.raw, c, 0)
-            c = begin(b, done)
-            return Ok(())
-        }
-        let failed = fresh(mut out.raw)
-        import_call(
-            mut b,
-            row_of("hirsel_core_release_buffer"),
-            true,
-            false,
-            [data, charge, p, recipe, zero],
-            [failed],
-        )
-        merge_failure(mut b, mut out, failed)
+        release_root(data, charge, p, recipe, mut b, mut out)
     } else if !owned {
         import_call(mut b, row_of("hirsel_core_free_value"), true, false, [data, charge], [])
     } else {
-        if let YieldNode(join) = out.drain && join.field == ft {
-            stage_buffer(join, p, data, charge, done, mut b, mut out.raw, mut requests, c)
-            c = begin(b, done)
-            return Ok(())
-        }
         let length = load_word(mut b, mut out.raw, p, 8)
         let zero = constant(mut b, mut out.raw, 0)
         clean_range(
@@ -276,19 +204,6 @@ fn clean_buffer(
     jump(mut b, mut out.raw, c, done)
     c = begin(b, done)
     Ok(())
-}
-
-fn without_handoff(mode: DrainMode) -> DrainMode {
-    match mode {
-        YieldNode(_) | FixedNode(_) => FixedNode(map.new()),
-        Elements | ElementsOwning(_) => Elements,
-        ElementsResuming(
-            field: field,
-            after: after,
-        ) => ElementsResuming(field: field, after: after),
-        LocalCleanup(slot) => LocalCleanup(slot),
-        Worklist => Worklist,
-    }
 }
 
 type CleanColumn {
@@ -334,7 +249,7 @@ fn clean_range(
             return Ok(())
         }
     }
-    clean_elements_walk(
+    clean_elements(
         raw,
         shapes,
         placements,
@@ -352,7 +267,7 @@ fn clean_range(
     )
 }
 
-fn clean_elements_walk(
+fn clean_elements(
     raw: Bytes,
     shapes: Shapes,
     placements: Placements,
@@ -368,9 +283,6 @@ fn clean_elements_walk(
     mut c: Cursor,
     mut work: CleanWork,
 ) -> Result[(), String] {
-    // A child of one item among several can't be handed over: the loop would not go on.
-    let nested = without_handoff(out.drain)
-    let outer = replace(mut out.drain, take nested)
     let stride = match entries {
         Some(e) => e.stride,
         None => element_size(raw, shapes, placements, ft)?
@@ -386,11 +298,11 @@ fn clean_elements_walk(
     let more = compare_words(mut b, mut out.raw, hcompiler.ir.Lt, index, length)
     let end = branch_on(mut b, mut out.raw, head, state, start, more, item)
     c = begin(b, item)
-    let origin = out.progress
-    if let Some(progress) = origin {
+    let origin = out.drain
+    if let Worklist(progress) = origin {
         let delta = wrapping(mut b, mut out.raw, hcompiler.ir.Mul, index, width)
         let at = wrapping(mut b, mut out.raw, hcompiler.ir.Add, progress.position, delta)
-        out.progress = Some(DropProgress(cursor: progress.cursor, position: at))
+        out.drain = Worklist(DropProgress(cursor: progress.cursor, position: at))
     }
     let p = if list.is_empty(columns) {
         let step = wrapping(mut b, mut out.raw, hcompiler.ir.Mul, index, width)
@@ -414,7 +326,7 @@ fn clean_elements_walk(
         )
         c = begin(b, live)
         let key = cleanup_pointer(mut b, mut out.raw, p, entry.offsets[1])
-        clean_field_walk(
+        clean_field(
             raw,
             shapes,
             placements,
@@ -427,7 +339,7 @@ fn clean_elements_walk(
             mut work,
         )?
         let val = cleanup_pointer(mut b, mut out.raw, p, entry.offsets[2])
-        clean_field_walk(
+        clean_field(
             raw,
             shapes,
             placements,
@@ -445,7 +357,7 @@ fn clean_elements_walk(
         for col in columns {
             let step = wrapping(mut b, mut out.raw, hcompiler.ir.Mul, index, col.width)
             let at = wrapping(mut b, mut out.raw, hcompiler.ir.Add, col.data, step)
-            clean_field_walk(
+            clean_field(
                 raw,
                 shapes,
                 placements,
@@ -459,58 +371,17 @@ fn clean_elements_walk(
             )?
         }
     } else {
-        clean_field_walk(
-            raw,
-            shapes,
-            placements,
-            ft,
-            p,
-            mut b,
-            mut out,
-            mut requests,
-            mut c,
-            mut work,
-        )?
+        clean_field(raw, shapes, placements, ft, p, mut b, mut out, mut requests, mut c, mut work)?
     }
     let next = cleanup_pointer(mut b, mut out.raw, index, 1)
     let again = jump_with(mut b, head, [next])
     complete(mut b, mut out.raw, c, again)
     c = begin(b, end)
-    out.progress = origin
-    out.drain = take outer
+    out.drain = origin
     Ok(())
 }
 
 fn clean_counted(
-    raw: Bytes,
-    shapes: Shapes,
-    placements: Placements,
-    t: u32,
-    atomic: bool,
-    node: hcompiler.ir.ValueId,
-    mut b: hcompiler.ir.Body,
-    mut out: CleanupOut,
-    mut requests: List[Request],
-    mut c: Cursor,
-    mut open: List[u32],
-) -> Result[(), String] {
-    let mut work = clean_work_from(open, list.len(shapes))
-    clean_counted_walk(
-        raw,
-        shapes,
-        placements,
-        t,
-        atomic,
-        node,
-        mut b,
-        mut out,
-        mut requests,
-        mut c,
-        mut work,
-    )
-}
-
-fn clean_counted_walk(
     raw: Bytes,
     shapes: Shapes,
     placements: Placements,
@@ -544,37 +415,26 @@ fn clean_counted_walk(
     let release = new_block(mut out.raw)
     let done = branch_on(mut b, mut out.raw, c.id, c.params, c.start, last, release)
     c = begin(b, release)
-    if let Some(progress) = out.progress {
-        let logical = logical_shape(raw, shapes, placements, int.widen(t))?
-        let charge = constant(mut b, mut out.raw, checked_sum(logical, 15)? & ~7u64)
-        let data = cleanup_pointer(mut b, mut out.raw, node, 8)
-        yield_storage(
-            progress,
-            node,
-            charge,
-            data,
-            DrainNode(t),
-            mut b,
-            mut out.raw,
-            mut requests,
-            c,
-        )
-        c = begin(b, done)
-        return Ok(())
-    }
-    let (points, _) = suspension_points(raw, shapes, placements, t)?
-    if !list.is_empty(points) {
-        release_fixed(t, false, node, mut b, mut out, mut requests, c, done)
-        c = begin(b, done)
-        return Ok(())
-    }
     let logical = logical_shape(raw, shapes, placements, int.widen(t))?
     let charge = constant(mut b, mut out.raw, checked_sum(logical, 15)? & ~7u64)
     if plain_fast(raw, shapes, t) {
         import_call(mut b, row_of("hirsel_core_free_value"), true, false, [node, charge], [])
+        jump(mut b, mut out.raw, c, done)
+        c = begin(b, done)
+        return Ok(())
+    }
+    let payload = cleanup_pointer(mut b, mut out.raw, node, 8)
+    if let Worklist(progress) = out.drain {
+        let recipe = drain_ref(mut b, mut out.raw, mut requests, DrainNode(t))
+        yield_storage(progress, node, charge, payload, recipe, mut b, mut out.raw, c)
+        c = begin(b, done)
+        return Ok(())
+    }
+    if shape_cycles(raw, shapes, t, mut work) {
+        let recipe = drain_ref(mut b, mut out.raw, mut requests, DrainNode(t))
+        release_root(node, charge, payload, recipe, mut b, mut out)
     } else {
-        let payload = cleanup_pointer(mut b, mut out.raw, node, 8)
-        clean_pointee(
+        clean_shape(
             raw,
             shapes,
             placements,
@@ -603,25 +463,9 @@ fn clean_field(
     mut out: CleanupOut,
     mut requests: List[Request],
     mut c: Cursor,
-    mut open: List[u32],
-) -> Result[(), String] {
-    let mut work = clean_work_from(open, list.len(shapes))
-    clean_field_walk(raw, shapes, placements, ft, p, mut b, mut out, mut requests, mut c, mut work)
-}
-
-fn clean_field_walk(
-    raw: Bytes,
-    shapes: Shapes,
-    placements: Placements,
-    ft: u64,
-    p: hcompiler.ir.ValueId,
-    mut b: hcompiler.ir.Body,
-    mut out: CleanupOut,
-    mut requests: List[Request],
-    mut c: Cursor,
     mut work: CleanWork,
 ) -> Result[(), String] {
-    if let Some(progress) = out.progress {
+    if let Worklist(progress) = out.drain {
         let size = element_size(raw, shapes, placements, ft)?
         if size == 0 {
             return Ok(())
@@ -631,8 +475,14 @@ fn clean_field_walk(
         let done = new_block(mut out.raw)
         let here = branch_on(mut b, mut out.raw, c.id, c.params, c.start, passed, done)
         c = begin(b, here)
-        if raw[ft] != 1 && raw[ft] != 7 {
-            out.progress = Some(DropProgress(cursor: progress.cursor, position: next))
+        let mut i = ft + 1
+        let inline = match raw[ft] {
+            1 => repr(raw, shapes[leb(raw, mut i)]) != 1,
+            7 => true,
+            _ => false,
+        }
+        if !inline {
+            out.drain = Worklist(DropProgress(cursor: progress.cursor, position: next))
         }
         clean_field_body(
             raw,
@@ -648,7 +498,7 @@ fn clean_field_walk(
         )?
         jump(mut b, mut out.raw, c, done)
         c = begin(b, done)
-        out.progress = Some(DropProgress(cursor: progress.cursor, position: next))
+        out.drain = Worklist(DropProgress(cursor: progress.cursor, position: next))
         return Ok(())
     }
     clean_field_body(raw, shapes, placements, ft, p, mut b, mut out, mut requests, mut c, mut work)
@@ -672,7 +522,7 @@ fn clean_field_body(
         1 => {
             let t = count(leb(raw, mut at))
             if !plain_fast(raw, shapes, t) {
-                clean_shape_walk(
+                clean_shape(
                     raw,
                     shapes,
                     placements,
@@ -689,9 +539,18 @@ fn clean_field_body(
         2 | 35 => {
             let t = count(leb(raw, mut at))
             let block = load_word(mut b, mut out.raw, p, 0)
-            if let Some(progress) = out.progress {
-                let logical = logical_shape(raw, shapes, placements, int.widen(t))?
-                let charge = constant(mut b, mut out.raw, checked_sum(logical, 7)? & ~7u64)
+            let logical = logical_shape(raw, shapes, placements, int.widen(t))?
+            let charge = constant(mut b, mut out.raw, checked_sum(logical, 7)? & ~7u64)
+            if plain_fast(raw, shapes, t) {
+                import_call(
+                    mut b,
+                    row_of("hirsel_core_free_value"),
+                    true,
+                    false,
+                    [block, charge],
+                    [],
+                )
+            } else if let Worklist(progress) = out.drain {
                 let done = new_block(mut out.raw)
                 let live = split_on(
                     mut b,
@@ -704,40 +563,14 @@ fn clean_field_body(
                     done,
                 )
                 c = begin(b, live)
-                yield_storage(
-                    progress,
-                    block,
-                    charge,
-                    block,
-                    DrainNode(t),
-                    mut b,
-                    mut out.raw,
-                    mut requests,
-                    c,
-                )
+                let recipe = drain_ref(mut b, mut out.raw, mut requests, DrainNode(t))
+                yield_storage(progress, block, charge, block, recipe, mut b, mut out.raw, c)
                 c = begin(b, done)
-                return Ok(())
-            }
-            let (points, _) = suspension_points(raw, shapes, placements, t)?
-            if !list.is_empty(points) {
-                let done = new_block(mut out.raw)
-                release_fixed(t, true, block, mut b, mut out, mut requests, c, done)
-                c = begin(b, done)
-                return Ok(())
-            }
-            let logical = logical_shape(raw, shapes, placements, int.widen(t))?
-            let charge = constant(mut b, mut out.raw, checked_sum(logical, 7)? & ~7u64)
-            if plain_fast(raw, shapes, t) {
-                import_call(
-                    mut b,
-                    row_of("hirsel_core_free_value"),
-                    true,
-                    false,
-                    [block, charge],
-                    [],
-                )
+            } else if shape_cycles(raw, shapes, t, mut work) {
+                let recipe = drain_ref(mut b, mut out.raw, mut requests, DrainNode(t))
+                release_root(block, charge, block, recipe, mut b, mut out)
             } else {
-                clean_pointee(
+                clean_shape(
                     raw,
                     shapes,
                     placements,
@@ -755,7 +588,7 @@ fn clean_field_body(
         4 | 5 => {
             let t = count(leb(raw, mut at))
             let node = load_word(mut b, mut out.raw, p, 0)
-            clean_counted_walk(
+            clean_counted(
                 raw,
                 shapes,
                 placements,
@@ -787,7 +620,7 @@ fn clean_field_body(
             let n: u64 = list.word_le(raw, field_end(raw, at))
             let length = constant(mut b, mut out.raw, n)
             let zero = constant(mut b, mut out.raw, 0)
-            clean_elements_walk(
+            clean_elements(
                 raw,
                 shapes,
                 placements,
@@ -901,6 +734,11 @@ fn clean_field_body(
             let charge = held_charge(mut b, mut out.raw, node)
             let data = load_word(mut b, mut out.raw, node, 48)
             let recipe = load_word(mut b, mut out.raw, node, 40)
+            if let Worklist(progress) = out.drain {
+                yield_storage(progress, node, charge, data, recipe, mut b, mut out.raw, c)
+                c = begin(b, new_block(mut out.raw))
+                return Ok(())
+            }
             let zero = constant(mut b, mut out.raw, 0)
             let failed = fresh(mut out.raw)
             import_call(
@@ -933,6 +771,45 @@ fn clean_field_body(
                 _ => return Error("cleanup handle \(raw[at])"),
             }
             let handle = load_word(mut b, mut out.raw, p, 0)
+            if let Worklist(progress) = out.drain {
+                if name == "receiver_drop" {
+                    store_word(mut b, hcompiler.ir.ValueId(id: 2), 0, progress.position)
+                    let zero = constant(mut b, mut out.raw, 0)
+                    import_call(
+                        mut b,
+                        row_of("hirsel_core_receiver_release"),
+                        true,
+                        false,
+                        [handle, hcompiler.ir.ValueId(id: 3), zero],
+                        [fresh(mut out.raw)],
+                    )
+                    recipe_return(mut b, mut out.raw, c, 0)
+                    c = begin(b, new_block(mut out.raw))
+                    return Ok(())
+                }
+                if name == "latest_drop" {
+                    let last = fresh(mut out.raw)
+                    import_call(
+                        mut b,
+                        row_of("hirsel_core_arc_decrement_for_replay"),
+                        false,
+                        false,
+                        [handle],
+                        [last],
+                    )
+                    let one = constant(mut b, mut out.raw, 1)
+                    let gone = wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, last, one)
+                    let release = new_block(mut out.raw)
+                    let done = branch_on(mut b, mut out.raw, c.id, c.params, c.start, gone, release)
+                    let side = begin(b, release)
+                    let charge = constant(mut b, mut out.raw, 32)
+                    let data = cleanup_pointer(mut b, mut out.raw, handle, 16)
+                    let recipe = load_word(mut b, mut out.raw, handle, 24)
+                    yield_storage(progress, handle, charge, data, recipe, mut b, mut out.raw, side)
+                    c = begin(b, done)
+                    return Ok(())
+                }
+            }
             let row = row_of("hirsel_core_\(name)")
             if source.recipe_operations.release_fails(raw[at]) {
                 let failed = fresh(mut out.raw)
@@ -959,7 +836,7 @@ fn clean_field_body(
             let shared = load_word(mut b, mut out.raw, p, 0)
             import_call(mut b, row_of("hirsel_core_shared_release"), true, false, [shared], [])
         },
-        9 | 33 | 34 => clean_closure(p, mut b, mut out, mut c)?,
+        9 | 33 | 34 => clean_closure(p, mut b, mut out, mut c),
         26 | 29 => return Error("cleanup field \(kind)"),
         _ => {},
     }
@@ -977,62 +854,18 @@ fn clean_row(
     mut out: CleanupOut,
     mut requests: List[Request],
     mut c: Cursor,
-    mut open: List[u32],
-) -> Result[(), String] {
-    let mut work = clean_work_from(open, list.len(shapes))
-    clean_row_walk(
-        raw,
-        shapes,
-        placements,
-        t,
-        case_id,
-        p,
-        mut b,
-        mut out,
-        mut requests,
-        mut c,
-        mut work,
-    )
-}
-
-fn clean_row_walk(
-    raw: Bytes,
-    shapes: Shapes,
-    placements: Placements,
-    t: u64,
-    case_id: u64,
-    p: hcompiler.ir.ValueId,
-    mut b: hcompiler.ir.Body,
-    mut out: CleanupOut,
-    mut requests: List[Request],
-    mut c: Cursor,
     mut work: CleanWork,
 ) -> Result[(), String] {
     let row = view shapes[t]
     let Some(place) = view placements[t] else {
         return Error("unplaced cleanup row")
     }
-    let origin = out.progress
+    let origin = out.drain
     let span = row.cases[case_id]
     for i in drop_indices(raw, shapes, t, case_id) {
         let ft = row.field_ranges[i].start
         let field = cleanup_pointer(mut b, mut out.raw, p, place.cases[case_id][i - span.start])
-        let point = match out.drain {
-            FixedNode(joins) if work.depth == 1 => option.copied(map.get(joins, ft)),
-            LocalCleanup(..)
-                | Worklist
-                | FixedNode(..)
-                | YieldNode(..)
-                | Elements
-                | ElementsOwning(..)
-                | ElementsResuming(..) => None,
-        }
-        let outer = if let Some(join) = point {
-            Some(replace(mut out.drain, YieldNode(join)))
-        } else {
-            None
-        }
-        clean_field_walk(
+        clean_field(
             raw,
             shapes,
             placements,
@@ -1044,17 +877,13 @@ fn clean_row_walk(
             mut c,
             mut work,
         )?
-        if let Some(take mode) = outer {
-            out.drain = take mode
-        }
     }
-    out.progress = origin
+    out.drain = origin
     Ok(())
 }
 
 // Emit a nested cleanup once per type instead of expanding a shared
-// subtree into every occurrence. Keep resumable paths in the cursor's own
-// graph so all its suspension labels remain local.
+// subtree into every occurrence.
 fn field_call(
     t: u32,
     p: hcompiler.ir.ValueId,
@@ -1085,43 +914,7 @@ fn field_call(
     Ok(())
 }
 
-// The block is freed after what it holds, so a child in it can't be handed over.
-fn clean_pointee(
-    raw: Bytes,
-    shapes: Shapes,
-    placements: Placements,
-    t: u32,
-    p: hcompiler.ir.ValueId,
-    mut b: hcompiler.ir.Body,
-    mut out: CleanupOut,
-    mut requests: List[Request],
-    mut c: Cursor,
-    mut work: CleanWork,
-) -> Result[(), String] {
-    let nested = without_handoff(out.drain)
-    let outer = replace(mut out.drain, take nested)
-    clean_shape_walk(raw, shapes, placements, t, p, mut b, mut out, mut requests, mut c, mut work)?
-    out.drain = take outer
-    Ok(())
-}
-
 fn clean_shape(
-    raw: Bytes,
-    shapes: Shapes,
-    placements: Placements,
-    t: u32,
-    p: hcompiler.ir.ValueId,
-    mut b: hcompiler.ir.Body,
-    mut out: CleanupOut,
-    mut requests: List[Request],
-    mut c: Cursor,
-    mut open: List[u32],
-) -> Result[(), String] {
-    let mut work = clean_work_from(open, list.len(shapes))
-    clean_shape_walk(raw, shapes, placements, t, p, mut b, mut out, mut requests, mut c, mut work)
-}
-
-fn clean_shape_walk(
     raw: Bytes,
     shapes: Shapes,
     placements: Placements,
@@ -1135,34 +928,29 @@ fn clean_shape_walk(
 ) -> Result[(), String] {
     let id: u64 = int.widen(t)
     let row = view shapes[id]
-    // A cycle the resumable paths do not stage runs its own shared glue.
-    let in_open = if work.depth == 0 {
-        false
-    } else if t < 64 {
-        (work.open_low & (1u64 << id)) != 0
-    } else {
-        clean_work_contains_hi(work, t)
-    }
-    if in_open {
+    if let LocalCleanup(_) = out.drain && work.depth >= 2 {
         return field_call(t, p, mut b, mut out, mut requests, mut c)
-    }
-    if work.depth >= 2 && option.is_none(out.progress) {
-        let shared = match out.drain {
-            LocalCleanup(_) | Worklist => !reaches_any_open(raw, shapes, t, mut work),
-            FixedNode(..)
-                | YieldNode(..)
-                | Elements
-                | ElementsOwning(..)
-                | ElementsResuming(..) => false,
-        }
-        if shared {
-            return field_call(t, p, mut b, mut out, mut requests, mut c)
-        }
     }
     if repr(raw, row) == 1 {
         let object = load_word(mut b, mut out.raw, p, 0)
         let recipe = drain_ref(mut b, mut out.raw, mut requests, DrainResource(t))
         let storage = constant(mut b, mut out.raw, logical_storage(raw, shapes, placements, id)?)
+        if let Worklist(progress) = out.drain {
+            store_word(mut b, hcompiler.ir.ValueId(id: 2), 0, progress.position)
+            let work = hcompiler.ir.ValueId(id: 3)
+            let point = constant(mut b, mut out.raw, 0)
+            import_call(
+                mut b,
+                row_of("hirsel_core_resource_stage"),
+                false,
+                false,
+                [object, recipe, storage, work, point],
+                [],
+            )
+            recipe_return(mut b, mut out.raw, c, 0)
+            c = begin(b, new_block(mut out.raw))
+            return Ok(())
+        }
         let site = constant(mut b, mut out.raw, out.site)
         let failed = fresh(mut out.raw)
         import_call(
@@ -1183,11 +971,6 @@ fn clean_shape_walk(
         return Error("unplaced cleanup \(row.name)")
     }
     work.depth += 1
-    if t < 64 {
-        work.open_low = work.open_low | (1u64 << id)
-    } else {
-        clean_work_push_hi(mut work, t, list.len(shapes))
-    }
     if let Some(tag) = place.tag {
         if tag.offset > 2147483647 {
             return Error("cleanup tag offset")
@@ -1227,7 +1010,7 @@ fn clean_shape_walk(
         )
         for i in 0u64 .. list.len(blocks) {
             c = begin(b, blocks[i])
-            clean_row_walk(
+            clean_row(
                 raw,
                 shapes,
                 placements,
@@ -1244,26 +1027,9 @@ fn clean_shape_walk(
         }
         c = begin(b, done)
     } else {
-        clean_row_walk(
-            raw,
-            shapes,
-            placements,
-            id,
-            0,
-            p,
-            mut b,
-            mut out,
-            mut requests,
-            mut c,
-            mut work,
-        )?
+        clean_row(raw, shapes, placements, id, 0, p, mut b, mut out, mut requests, mut c, mut work)?
     }
     work.depth -= 1
-    if t < 64 {
-        work.open_low = work.open_low & ~(1u64 << id)
-    } else {
-        clean_work_pop_hi(mut work, t)
-    }
     Ok(())
 }
 
@@ -1277,7 +1043,7 @@ fn begin_cleanup(
     take raw: RawOut,
     mut b: hcompiler.ir.Body,
 ) -> Result[CleanupOut, String] {
-    let mut out = CleanupOut(raw: take raw, site: site, drain: LocalCleanup(None), progress: None)
+    let mut out = CleanupOut(raw: take raw, site: site, drain: LocalCleanup(None))
     if needed {
         let slot = temporary(mut b, slots, 8)?
         let flag = slot_ptr(mut b, mut out.raw, slot)
@@ -1321,7 +1087,7 @@ fn glue(
     let mut b = hcompiler.ir.empty()
     let p = hcompiler.ir.ValueId(id: 0)
     let mut c = Cursor(id: 0, start: 0, params: pool_values(mut b, [p]))
-    let mut work = CleanWork(depth: 0, open_low: 0, hi: None)
+    let mut work = clean_work()
     let fails = if list.len(shapes) <= 64 {
         let mut seen = 0u64
         reaches_failure_bits(raw, shapes, t, mut seen)
@@ -1329,18 +1095,7 @@ fn glue(
         reaches_failure_large_entry(raw, shapes, t, mut work)
     }
     let mut clean = begin_cleanup(fails, 0, 0, raw_out(1, 1), mut b)?
-    clean_shape_walk(
-        raw,
-        shapes,
-        placements,
-        t,
-        p,
-        mut b,
-        mut clean,
-        mut requests,
-        mut c,
-        mut work,
-    )?
+    clean_shape(raw, shapes, placements, t, p, mut b, mut clean, mut requests, mut c, mut work)?
     let mut out = finish_cleanup(mut b, take clean, mut c, None)
     complete(mut b, mut out, c, hcompiler.ir.Return(empty_range()))
     finish_blocks(mut b, out)?
@@ -2030,93 +1785,17 @@ type EffectWork {
     send_gen: u8,
 }
 
-fn empty_clean_hi() -> CleanHi {
-    CleanHi(open_len: 0, open_small: [0; 8], open_dense: None, seen_dense: None, seen_gen: 0)
-}
-
-fn clean_work_from(open: List[u32], total: u64) -> CleanWork {
-    let mut work = CleanWork(depth: 0, open_low: 0, hi: None)
-    for x in open {
-        work.depth += 1
-        if x < 64 {
-            work.open_low = work.open_low | (1u64 << int.widen(x))
-        } else {
-            clean_work_push_hi(mut work, x, total)
-        }
-    }
-    take work
-}
-
-fn clean_work_contains_hi(work: CleanWork, t: u32) -> bool {
-    let Some(h) = view work.hi else {
-        return false
-    }
-    if let Some(d) = view h.open_dense {
-        return d[int.widen(t)] != 0
-    }
-    for i in 0u64 .. h.open_len {
-        if h.open_small[i] == t {
-            return true
-        }
-    }
-    false
-}
-
-fn clean_work_contains(work: CleanWork, t: u32) -> bool {
-    if work.depth == 0 {
-        return false
-    }
-    if t < 64 {
-        return (work.open_low & (1u64 << int.widen(t))) != 0
-    }
-    clean_work_contains_hi(work, t)
-}
-
-fn clean_work_push_hi(mut work: CleanWork, t: u32, total: u64) {
-    if let Some(mut h) = work.hi {
-        if let Some(mut d) = h.open_dense {
-            d[int.widen(t)] = 1
-            return
-        }
-        if h.open_len < 8 {
-            h.open_small[h.open_len] = t
-            h.open_len += 1
-            return
-        }
-        let mut d: Bytes = list.with_capacity(total)
-        list.fill(mut d, total, 0u8)
-        for i in 0u64 .. 8u64 {
-            d[int.widen(h.open_small[i])] = 1
-        }
-        d[int.widen(t)] = 1
-        h.open_dense = Some(take d)
-        return
-    }
-    let mut h = empty_clean_hi()
-    h.open_small[0] = t
-    h.open_len = 1
-    work.hi = Some(box.new(take h))
-}
-
-fn clean_work_pop_hi(mut work: CleanWork, t: u32) {
-    if let Some(mut h) = work.hi {
-        if let Some(mut d) = h.open_dense {
-            d[int.widen(t)] = 0
-            return
-        }
-        h.open_len -= 1
-    }
+fn clean_work() -> CleanWork {
+    CleanWork(depth: 0, seen: None, seen_gen: 0)
 }
 
 fn next_seen_gen(mut work: CleanWork) {
-    if let Some(mut h) = work.hi {
-        if let Some(mut d) = h.seen_dense {
-            if h.seen_gen == 255 {
-                list.fill_slice(mut d, 0, list.len(d), 0u8)
-                h.seen_gen = 1
-            } else {
-                h.seen_gen += 1
-            }
+    if let Some(mut d) = work.seen {
+        if work.seen_gen == 255 {
+            list.fill_slice(mut d, 0, list.len(d), 0u8)
+            work.seen_gen = 1
+        } else {
+            work.seen_gen += 1
         }
     }
 }
@@ -2130,15 +1809,13 @@ fn mark_clean_seen(mut work: CleanWork, mut scan: SeenScan, t: u32, total: u64) 
         scan.low = scan.low | bit
         return true
     }
-    if let Some(mut h) = work.hi {
-        if let Some(mut d) = h.seen_dense {
-            let idx: u64 = int.widen(t)
-            if d[idx] == h.seen_gen {
-                return false
-            }
-            d[idx] = h.seen_gen
-            return true
+    if let Some(mut d) = work.seen {
+        let idx: u64 = int.widen(t)
+        if d[idx] == work.seen_gen {
+            return false
         }
+        d[idx] = work.seen_gen
+        return true
     }
     for i in 0u64 .. scan.len {
         if scan.small[i] == t {
@@ -2156,15 +1833,8 @@ fn mark_clean_seen(mut work: CleanWork, mut scan: SeenScan, t: u32, total: u64) 
         d[int.widen(scan.small[i])] = 1
     }
     d[int.widen(t)] = 1
-    if let Some(mut h) = work.hi {
-        h.seen_gen = 1
-        h.seen_dense = Some(take d)
-    } else {
-        let mut h = empty_clean_hi()
-        h.seen_gen = 1
-        h.seen_dense = Some(take d)
-        work.hi = Some(box.new(take h))
-    }
+    work.seen_gen = 1
+    work.seen = Some(take d)
     true
 }
 
@@ -2250,40 +1920,11 @@ fn reaches_failure_large_entry(raw: Bytes, shapes: Shapes, t: u32, mut work: Cle
     reaches_failure_large(raw, shapes, t, mut work, mut scan)
 }
 
-fn depends_open_bits(raw: Bytes, shapes: Shapes, at: u64, open_mask: u64, mut seen: u64) -> bool {
-    let mut i = at + 1
-    match raw[at] {
-        1 | 2 | 4 | 5 | 35 => {
-            let u = count(leb(raw, mut i))
-            (open_mask & (1u64 << int.widen(u))) != 0
-                || reaches_open_bits(raw, shapes, u, open_mask, mut seen)
-        },
-        3 | 7 | 22 => depends_open_bits(raw, shapes, i, open_mask, mut seen),
-        13 => depends_open_bits(raw, shapes, i, open_mask, mut seen)
-            || depends_open_bits(raw, shapes, field_end(raw, i), open_mask, mut seen),
-        _ => false,
-    }
-}
-
-fn reaches_open_bits(raw: Bytes, shapes: Shapes, t: u32, open_mask: u64, mut seen: u64) -> bool {
-    let bit = 1u64 << int.widen(t)
-    if (seen & bit) != 0 {
-        return false
-    }
-    seen = seen | bit
-    let row = view shapes[int.widen(t)]
-    for f in row.field_ranges {
-        if depends_open_bits(raw, shapes, f.start, open_mask, mut seen) {
-            return true
-        }
-    }
-    false
-}
-
-fn depends_open_large(
+fn field_reaches(
     raw: Bytes,
     shapes: Shapes,
     at: u64,
+    target: u32,
     mut work: CleanWork,
     mut scan: SeenScan,
 ) -> bool {
@@ -2291,19 +1932,20 @@ fn depends_open_large(
     match raw[at] {
         1 | 2 | 4 | 5 | 35 => {
             let u = count(leb(raw, mut i))
-            clean_work_contains(work, u) || reaches_open_large(raw, shapes, u, mut work, mut scan)
+            u == target || shape_reaches(raw, shapes, u, target, mut work, mut scan)
         },
-        3 | 7 | 22 => depends_open_large(raw, shapes, i, mut work, mut scan),
-        13 => depends_open_large(raw, shapes, i, mut work, mut scan)
-            || depends_open_large(raw, shapes, field_end(raw, i), mut work, mut scan),
+        3 | 7 | 22 => field_reaches(raw, shapes, i, target, mut work, mut scan),
+        13 => field_reaches(raw, shapes, i, target, mut work, mut scan)
+            || field_reaches(raw, shapes, field_end(raw, i), target, mut work, mut scan),
         _ => false,
     }
 }
 
-fn reaches_open_large(
+fn shape_reaches(
     raw: Bytes,
     shapes: Shapes,
     t: u32,
+    target: u32,
     mut work: CleanWork,
     mut scan: SeenScan,
 ) -> bool {
@@ -2312,19 +1954,29 @@ fn reaches_open_large(
     }
     let row = view shapes[int.widen(t)]
     for f in row.field_ranges {
-        if depends_open_large(raw, shapes, f.start, mut work, mut scan) {
+        if field_reaches(raw, shapes, f.start, target, mut work, mut scan) {
             return true
         }
     }
     false
 }
 
-fn reaches_any_open(raw: Bytes, shapes: Shapes, t: u32, mut work: CleanWork) -> bool {
-    if list.len(shapes) <= 64 {
-        let mut seen = 0u64
-        return reaches_open_bits(raw, shapes, t, work.open_low, mut seen)
-    }
+// Whether a value of type `t` can own another of its own type.
+fn shape_cycles(raw: Bytes, shapes: Shapes, t: u32, mut work: CleanWork) -> bool {
     next_seen_gen(mut work)
     let mut scan = SeenScan(low: 0, len: 0, small: [0; 16])
-    reaches_open_large(raw, shapes, t, mut work, mut scan)
+    shape_reaches(raw, shapes, t, t, mut work, mut scan)
+}
+
+// Whether the first type a field leads to can own another of its own type. Every cycle of
+// owned types passes such a field, so one that is drained there needs no deeper stack.
+fn field_cycles(raw: Bytes, shapes: Shapes, at: u64, mut work: CleanWork) -> bool {
+    let mut i = at + 1
+    match raw[at] {
+        1 | 2 | 4 | 5 | 35 => shape_cycles(raw, shapes, count(leb(raw, mut i)), mut work),
+        3 | 7 | 22 => field_cycles(raw, shapes, i, mut work),
+        13 => field_cycles(raw, shapes, i, mut work)
+            || field_cycles(raw, shapes, field_end(raw, i), mut work),
+        _ => false,
+    }
 }

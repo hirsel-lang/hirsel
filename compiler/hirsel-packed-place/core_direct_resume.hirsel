@@ -4,38 +4,11 @@ type Request: key =
     | SpawnTask(u32, u32, bool, bool)
     | FieldDrop(u32)
 
-type DrainRequest: key =
-    Fixed(ty: u32, env: bool)
-    | BoxResume(u32)
-    | DrainBuffer(field: u64, owner: Option[u32])
-    | DrainRows(u64)
-    | DrainNode(u32)
-    | DrainResource(u32)
-    | DrainClean(u32)
+type DrainRequest: key = Environment(u32) | DrainRows(u64) | DrainNode(u32) | DrainResource(u32)
 
-type Point: key {
-    field: u64,
-    a: u64,
-    b: u64,
-}
+type DrainMode = LocalCleanup(Option[hcompiler.ir.ValueId]) | Worklist(DropProgress)
 
-type Join: plain {
-    owner: u32,
-    field: u64,
-    ordinal: u64,
-    edge: hcompiler.ir.EdgeId,
-}
-
-type DrainMode =
-    LocalCleanup(Option[hcompiler.ir.ValueId])
-    | Worklist
-    | FixedNode(Map[u64, Join])
-    | YieldNode(Join)
-    | Elements
-    | ElementsOwning(u32)
-    | ElementsResuming(field: u64, after: u32)
-
-pkg type RecipeKind: key = Resume(Bytes) | Buffer | Resource | Clean | Task | Transform | Field
+pkg type RecipeKind: key = Resume(Bytes) | Buffer | Resource | Task | Transform | Field
 
 pkg type Recipe {
     graph: hcompiler.ir.Body,
@@ -71,12 +44,10 @@ fn recipe_ref(
     symbol(
         mut b,
         match request {
-            Drain(Fixed(..)) | Drain(BoxResume(_)) => hcompiler.ir.DataBase(id),
-            Drain(DrainBuffer(..))
-                | Drain(DrainRows(_))
+            Drain(Environment(_)) => hcompiler.ir.DataBase(id),
+            Drain(DrainRows(_))
                 | Drain(DrainNode(_))
                 | Drain(DrainResource(_))
-                | Drain(DrainClean(_))
                 | Stage(..)
                 | SpawnTask(..)
                 | FieldDrop(_) => hcompiler.ir.FunctionBase(id),
@@ -86,281 +57,15 @@ fn recipe_ref(
     v
 }
 
-// A buffer cursor advances by one element per yield. Only its last owning
-// field may hand off a child. Earlier fields are finished by the same step.
-// `None` when more of the element is left after a child.
-fn element_child(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> Option[bool] {
-    let mut cursor = at + 1
-    match raw[at] {
-        4 | 5 => Some(owner == count(leb(raw, mut cursor))),
-        1 => {
-            let id = leb(raw, mut cursor)
-            let row = view shapes[id]
-            if repr(raw, row) != 0 {
-                return Some(false)
-            }
-            let mut found = false
-            for k in 0u64 .. list.len(row.cases) {
-                let mut staged = false
-                for j in drop_indices(raw, shapes, id, k) {
-                    let ft = row.field_ranges[j].start
-                    if native_kind(raw, shapes, ft) == 0 {
-                        continue
-                    }
-                    if staged {
-                        return None
-                    }
-                    staged = element_child(raw, shapes, ft, owner)?
-                }
-                found = found || staged
-            }
-            Some(found)
-        },
-        _ => Some(false),
-    }
-}
-
-fn staged_element(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> bool {
-    element_child(raw, shapes, at, owner) == Some(true)
-}
-
-// A Box or counted pointer can be nested under inline options. The
-// suspended field's storage can be reused after its last owning word has
-// been read. Other live fields of the parent must survive the yield.
-// `None` when a field has more than one such pointer or more left after it.
-fn pointer_child(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> Option[bool] {
-    let mut i = at + 1
-    match raw[at] {
-        2 | 4 | 5 => Some(leb(raw, mut i) == int.widen(owner)),
-        1 => {
-            let t = leb(raw, mut i)
-            let row = view shapes[t]
-            if repr(raw, row) != 0 {
-                return Some(false)
-            }
-            let mut found = false
-            for k in 0u64 .. list.len(row.cases) {
-                let fields = drop_indices(raw, shapes, t, k)
-                for j in 0u64 .. list.len(fields) {
-                    if !pointer_child(raw, shapes, row.field_ranges[fields[j]].start, owner)? {
-                        continue
-                    }
-                    if found || j + 1 != list.len(fields) {
-                        return None
-                    }
-                    found = true
-                }
-            }
-            Some(found)
-        },
-        _ => Some(false),
-    }
-}
-
-fn staged_pointer(raw: Bytes, shapes: Shapes, at: u64, owner: u32) -> bool {
-    pointer_child(raw, shapes, at, owner) == Some(true)
-}
-
-// A recursive list nested in an inline element needs a suspension before
-// the rest of that element can be cleaned. Follow only inline shapes,
-// since each owning indirection has its own cursor.
-fn recursive_list(raw: Bytes, shapes: Shapes, at: u64, target: u64) -> bool {
-    if at == target {
-        return true
-    }
-    if raw[at] != 1 {
-        return false
-    }
-    let mut i = at + 1
-    let t = leb(raw, mut i)
-    let row = view shapes[t]
-    if repr(raw, row) != 0 {
-        return false
-    }
-    for k in 0u64 .. list.len(row.cases) {
-        let fields = drop_indices(raw, shapes, t, k)
-        for j in 0u64 .. list.len(fields) {
-            if recursive_list(raw, shapes, row.field_ranges[fields[j]].start, target) {
-                return true
-            }
-        }
-    }
-    false
-}
-
-// The carrier stays live until its buffer has drained. Reuse dead words in
-// the parent for the two worklist links and reserve only missing words.
-fn suspension_points(
-    raw: Bytes,
-    shapes: Shapes,
-    placements: Placements,
-    t: u32,
-) -> Result[(List[Point], u64), String] {
-    let id: u64 = int.widen(t)
-    let row = view shapes[id]
-    let mut points: List[Point] = []
-    // A pointer to a resource leads to its handle, and the kernel releases what is behind that.
-    if repr(raw, row) == 1 {
-        return Ok((take points, 0))
-    }
-    let Some(place) = view placements[id] else {
-        return Error("unplaced suspended cleanup")
-    }
-    let mut spares = 0u64
-    for k in 0u64 .. list.len(row.cases) {
-        let span = row.cases[k]
-        let fields = drop_indices(raw, shapes, id, k)
-        for rank in 0u64 .. list.len(fields) {
-            let j = fields[rank]
-            let ft = row.field_ranges[j].start
-            let buffer = raw[ft] == 3 && staged_element(raw, shapes, ft + 1, t)
-            if !buffer && !staged_pointer(raw, shapes, ft, t) {
-                continue
-            }
-            let live_start = if buffer {
-                rank
-            } else {
-                rank + 1
-            }
-            let mut free: List[u64] = []
-            for word in 0u64 .. place.size / 8 {
-                let at = word * 8
-                if let Some(tag) = place.tag {
-                    if tag.offset < at + 8 && at < tag.offset + tag.width {
-                        continue
-                    }
-                }
-                let mut live = false
-                for slot in live_start .. list.len(fields) {
-                    let n = fields[slot]
-                    let f = row.field_ranges[n].start
-                    if native_kind(raw, shapes, f) == 0 {
-                        continue
-                    }
-                    let offset = place.cases[k][n - span.start]
-                    if offset < at + 8 && at < offset + element_size(raw, shapes, placements, f)? {
-                        live = true
-                    }
-                }
-                if !live {
-                    list.push(mut free, at)
-                }
-                if list.len(free) == 2 {
-                    break
-                }
-            }
-            let need = 2 - list.len(free)
-            if need > spares {
-                spares = need
-            }
-            for n in 0u64 .. need {
-                list.push(mut free, (checked_sum(place.size, 7)? & ~7u64) + n * 8)
-            }
-            list.push(mut points, Point(field: ft, a: free[0], b: free[1]))
-        }
-    }
-    Ok((take points, spares))
-}
-
-fn resume_point(
-    join: Join,
-    done: u32,
-    mut b: hcompiler.ir.Body,
-    mut out: RawOut,
-) -> hcompiler.ir.ValueId {
-    b.edges[int.widen(join.edge.id)].target = hcompiler.ir.BlockId(id: done)
-    let next = constant(mut b, mut out, join.ordinal)
-    store_word(mut b, hcompiler.ir.ValueId(id: 2), 0, next)
-    next
-}
-
-fn stage_buffer(
-    join: Join,
-    p: hcompiler.ir.ValueId,
-    data: hcompiler.ir.ValueId,
-    charge: hcompiler.ir.ValueId,
-    done: u32,
-    mut b: hcompiler.ir.Body,
-    mut out: RawOut,
-    mut requests: List[Request],
-    c: Cursor,
-) {
-    let next = resume_point(join, done, mut b, mut out)
-    let recipe = drain_ref(
-        mut b,
-        mut out,
-        mut requests,
-        DrainBuffer(field: join.field, owner: Some(join.owner)),
-    )
-    import_call(
-        mut b,
-        row_of("hirsel_core_release_buffer_enqueue"),
-        false,
-        false,
-        [hcompiler.ir.ValueId(id: 3), data, charge, p, recipe, next],
-        [],
-    )
-    recipe_return(mut b, mut out, c, 0)
-}
-
 fn recipe_return(mut b: hcompiler.ir.Body, mut out: RawOut, c: Cursor, done: u64) {
     let v = constant(mut b, mut out, done)
     let results = pool_values(mut b, [v])
     complete(mut b, mut out, c, hcompiler.ir.Return(results))
 }
 
-fn release_fixed(
-    t: u32,
-    boxed: bool,
-    node: hcompiler.ir.ValueId,
-    mut b: hcompiler.ir.Body,
-    mut out: CleanupOut,
-    mut requests: List[Request],
-    c: Cursor,
-    done: u32,
-) {
-    let request = if boxed {
-        BoxResume(t)
-    } else {
-        Fixed(ty: t, env: false)
-    }
-    let descriptor = drain_ref(mut b, mut out.raw, mut requests, request)
-    let zero = constant(mut b, mut out.raw, 0)
-    // An element hands over only its counted child: the cursor has already passed it.
-    let handoff = match out.drain {
-        YieldNode(join) if join.owner == t => Some(resume_point(join, done, mut b, mut out.raw)),
-        ElementsOwning(owner) if owner == t && !boxed => Some(zero),
-        LocalCleanup(..)
-            | Worklist
-            | FixedNode(..)
-            | YieldNode(..)
-            | Elements
-            | ElementsOwning(..)
-            | ElementsResuming(..) => None,
-    }
-    if let Some(point) = handoff {
-        let work = hcompiler.ir.ValueId(id: 3)
-        store_word(mut b, work, 8, node)
-        store_word(mut b, work, 16, descriptor)
-        store_word(mut b, work, 24, point)
-        recipe_return(mut b, mut out.raw, c, 0)
-        return
-    }
-    // Any other child has a worklist of its own.
-    let row = row_of("hirsel_core_release")
-    if tracks_failure(out.drain) {
-        let failed = fresh(mut out.raw)
-        import_call(mut b, row, true, false, [node, descriptor, zero], [failed])
-        merge_failure(mut b, mut out, failed)
-    } else {
-        import_call(mut b, row, true, false, [node, descriptor, zero], [])
-    }
-    jump(mut b, mut out.raw, c, done)
-}
-
-// A suspended element may have several children, including children in
-// inline rows and arrays. Number their starts in drop order within the row's
-// byte stride. A frame's cursor then names the first byte still to visit.
+// An owned child waits on the runtime's worklist, so a recipe never releases one by a call.
+// Number the owned fields of a value in drop order, by the bytes before them. The cursor of
+// a suspended recipe then names the first byte still to visit.
 type DropProgress: plain {
     cursor: hcompiler.ir.ValueId,
     position: hcompiler.ir.ValueId,
@@ -371,14 +76,12 @@ fn yield_storage(
     block: hcompiler.ir.ValueId,
     charge: hcompiler.ir.ValueId,
     data: hcompiler.ir.ValueId,
-    request: DrainRequest,
+    recipe: hcompiler.ir.ValueId,
     mut b: hcompiler.ir.Body,
     mut out: RawOut,
-    mut requests: List[Request],
     c: Cursor,
 ) {
     store_word(mut b, hcompiler.ir.ValueId(id: 2), 0, progress.position)
-    let recipe = drain_ref(mut b, mut out, mut requests, request)
     let zero = constant(mut b, mut out, 0)
     import_call(
         mut b,
@@ -389,6 +92,26 @@ fn yield_storage(
         [],
     )
     recipe_return(mut b, mut out, c, 0)
+}
+
+// Release the root of an owned value that may be any number of links deep.
+fn release_root(
+    node: hcompiler.ir.ValueId,
+    charge: hcompiler.ir.ValueId,
+    data: hcompiler.ir.ValueId,
+    recipe: hcompiler.ir.ValueId,
+    mut b: hcompiler.ir.Body,
+    mut out: CleanupOut,
+) {
+    let site = constant(mut b, mut out.raw, out.site)
+    let row = row_of("hirsel_core_release_buffer")
+    if tracks_failure(out.drain) {
+        let failed = fresh(mut out.raw)
+        import_call(mut b, row, true, false, [node, charge, data, recipe, site], [failed])
+        merge_failure(mut b, mut out, failed)
+    } else {
+        import_call(mut b, row, true, false, [node, charge, data, recipe, site], [])
+    }
 }
 
 fn resume(
@@ -420,7 +143,7 @@ fn resume(
         Drain(d) => d,
     }
     let mut b = hcompiler.ir.empty()
-    let mut out = CleanupOut(raw: raw_out(1, 4), site: 0, drain: Worklist, progress: None)
+    let mut raw_blocks = raw_out(1, 4)
     let p = hcompiler.ir.ValueId(id: 1)
     let cursor = hcompiler.ir.ValueId(id: 2)
     let params = pool_values(
@@ -428,70 +151,22 @@ fn resume(
         [hcompiler.ir.ValueId(id: 0), p, cursor, hcompiler.ir.ValueId(id: 3)],
     )
     let entry = Cursor(id: 0, start: 0, params: params)
-    let index = load_word(mut b, mut out.raw, cursor, 0)
-    let mut open: List[u32] = []
+    let index = load_word(mut b, mut raw_blocks, cursor, 0)
+    let zero = constant(mut b, mut raw_blocks, 0)
+    let mut out = CleanupOut(
+        raw: take raw_blocks,
+        site: 0,
+        drain: Worklist(DropProgress(cursor: index, position: zero)),
+    )
+    let mut work = clean_work()
+    let mut c = entry
     let kind = match action {
-        Fixed(ty: t, ..) | BoxResume(t) => {
-            let mut descriptor: Bytes = []
-            let boxed = if let BoxResume(_) = action {
-                true
-            } else {
-                false
-            }
-            let env = if let Fixed(env: e, ..) = action {
-                e
-            } else {
-                false
-            }
+        Environment(t) => {
             let logical = logical_shape(raw, shapes, placements, int.widen(t))?
-            let charge = checked_sum(
-                logical,
-                if env || boxed {
-                    7
-                } else {
-                    15
-                },
-            )?
-                & ~7u64
-            for word in [
-                0u64,
-                charge,
-                if boxed {
-                    0u64
-                } else {
-                    8u64
-                },
-            ] {
+            let mut descriptor: Bytes = []
+            for word in [0u64, checked_sum(logical, 7)? & ~7u64, 8u64] {
                 list.put_word_le(mut descriptor, word)
             }
-            let (points, _) = suspension_points(raw, shapes, placements, t)?
-            let mut joins: Map[u64, Join] = map.new()
-            let first = new_block(mut out.raw)
-            let otherwise = edge_to(mut b, first)
-            let start = list.len(b.arms)
-            for i in 0u64 .. list.len(points) {
-                let point = points[i]
-                let back = list.len(descriptor)
-                for word in [back, i + 1, point.a, point.b, 0xffffffffffffffffu64] {
-                    list.put_word_le(mut descriptor, word)
-                }
-                let edge = edge_to(mut b, first)
-                map.insert(
-                    mut joins,
-                    point.field,
-                    Join(owner: t, field: point.field, ordinal: i + 1, edge: edge),
-                )
-                list.push(mut b.arms, hcompiler.ir.Arm(key: i + 1, edge: edge))
-            }
-            out.drain = FixedNode(take joins)
-            let arms = hcompiler.ir.Range(start: count(start), len: count(list.len(points)))
-            complete(
-                mut b,
-                mut out.raw,
-                entry,
-                hcompiler.ir.Switch(value: index, arms: arms, otherwise: otherwise),
-            )
-            let mut c = begin(b, first)
             clean_shape(
                 raw,
                 shapes,
@@ -502,50 +177,29 @@ fn resume(
                 mut out,
                 mut requests,
                 mut c,
-                mut open,
+                mut work,
             )?
-            recipe_return(mut b, mut out.raw, c, 1)
             Resume(take descriptor)
-        },
-        DrainClean(t) => {
-            let next = cleanup_pointer(mut b, mut out.raw, index, 1)
-            store_word(mut b, cursor, 0, next)
-            let done = new_block(mut out.raw)
-            let first = split_on(
-                mut b,
-                mut out.raw,
-                entry.id,
-                entry.params,
-                entry.start,
-                hcompiler.ir.Ne,
-                index,
-                done,
-            )
-            let mut c = begin(b, first)
-            clean_shape(
-                raw,
-                shapes,
-                placements,
-                t,
-                p,
-                mut b,
-                mut out,
-                mut requests,
-                mut c,
-                mut open,
-            )?
-            jump(mut b, mut out.raw, c, done)
-            let end = begin(b, done)
-            recipe_return(mut b, mut out.raw, end, 1)
-            Clean
         },
         DrainResource(t) => {
             let row = view shapes[int.widen(t)]
             if row.is_variant {
                 return Error("variant resource cleanup")
             }
-            let mut c = entry
             if let Some(f) = row.hooks.drop {
+                // A yield always moves the cursor past a field.
+                let fields = new_block(mut out.raw)
+                let finalize = split_on(
+                    mut b,
+                    mut out.raw,
+                    c.id,
+                    c.params,
+                    c.start,
+                    hcompiler.ir.Ne,
+                    index,
+                    fields,
+                )
+                c = begin(b, finalize)
                 import_call(mut b, row_of("hirsel_core_finalizer_begin"), true, false, [p], [])
                 let failed = new_block(mut out.raw)
                 let settle = new_block(mut out.raw)
@@ -566,8 +220,9 @@ fn resume(
                 jump(mut b, mut out.raw, bad, settle)
                 c = begin(b, settle)
                 import_call(mut b, row_of("hirsel_core_finalizer_end"), true, false, [p], [])
+                jump(mut b, mut out.raw, c, fields)
+                c = begin(b, fields)
             }
-            list.push(mut open, t)
             clean_row(
                 raw,
                 shapes,
@@ -579,15 +234,30 @@ fn resume(
                 mut out,
                 mut requests,
                 mut c,
-                mut open,
+                mut work,
             )?
-            recipe_return(mut b, mut out.raw, c, 1)
             Resource
         },
         DrainNode(t) => {
-            let zero = constant(mut b, mut out.raw, 0)
-            out.progress = Some(DropProgress(cursor: index, position: zero))
-            let mut c = entry
+            if repr(raw, shapes[int.widen(t)]) == 1 {
+                // A handle has no fields to number, so count the handle itself.
+                let one = constant(mut b, mut out.raw, 1)
+                out.drain = Worklist(DropProgress(cursor: index, position: one))
+                let end = new_block(mut out.raw)
+                let first = split_on(
+                    mut b,
+                    mut out.raw,
+                    c.id,
+                    c.params,
+                    c.start,
+                    hcompiler.ir.Ne,
+                    index,
+                    end,
+                )
+                let side = begin(b, end)
+                recipe_return(mut b, mut out.raw, side, 1)
+                c = begin(b, first)
+            }
             clean_shape(
                 raw,
                 shapes,
@@ -598,9 +268,8 @@ fn resume(
                 mut out,
                 mut requests,
                 mut c,
-                mut open,
+                mut work,
             )?
-            recipe_return(mut b, mut out.raw, c, 1)
             Buffer
         },
         DrainRows(ft) => {
@@ -616,10 +285,6 @@ fn resume(
             let first = wrapping(mut b, mut out.raw, hcompiler.ir.Div, index, width)
             let data = load_word(mut b, mut out.raw, p, 0)
             let len = load_word(mut b, mut out.raw, p, 8)
-            let zero = constant(mut b, mut out.raw, 0)
-            out.progress = Some(DropProgress(cursor: index, position: zero))
-            let mut c = entry
-            let mut work = clean_work_from([], list.len(shapes))
             clean_range(
                 raw,
                 shapes,
@@ -635,96 +300,12 @@ fn resume(
                 mut c,
                 mut work,
             )?
-            recipe_return(mut b, mut out.raw, c, 1)
-            Buffer
-        },
-        DrainBuffer(field: ft, owner: owner) => {
-            // A live nonempty element occupies at least one byte, so the
-            // high cursor bit is free under the native address-space bound.
-            let mut resume_at: Option[hcompiler.ir.ValueId] = None
-            // Only an element that queued a child suspends the walk.
-            let head = new_block(mut out.raw)
-            let enter = jump_with(mut b, head, [index])
-            complete(mut b, mut out.raw, entry, enter)
-            let current = fresh(mut out.raw)
-            let state = pool_values(mut b, [current])
-            let walk = Cursor(id: head, start: list.len(b.insts), params: state)
-            let element_index = if recursive_list(raw, shapes, ft + 1, ft) {
-                let mask = constant(mut b, mut out.raw, 0x7fffffffffffffff)
-                let position = wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, current, mask)
-                let returning = compare_words(
-                    mut b,
-                    mut out.raw,
-                    hcompiler.ir.Ne,
-                    position,
-                    current,
-                )
-                resume_at = Some(returning)
-                position
-            } else {
-                current
-            }
-            let n = load_word(mut b, mut out.raw, p, 8)
-            let more = compare_words(mut b, mut out.raw, hcompiler.ir.Lt, element_index, n)
-            let item = new_block(mut out.raw)
-            let done = branch_on(mut b, mut out.raw, walk.id, walk.params, walk.start, more, item)
-            let mut c = begin(b, item)
-            let data = load_word(mut b, mut out.raw, p, 0)
-            let stride = constant(
-                mut b,
-                mut out.raw,
-                element_size(raw, shapes, placements, ft + 1)?,
-            )
-            let offset = wrapping(mut b, mut out.raw, hcompiler.ir.Mul, element_index, stride)
-            let element = wrapping(mut b, mut out.raw, hcompiler.ir.Add, data, offset)
-            let next = cleanup_pointer(mut b, mut out.raw, element_index, 1)
-            store_word(mut b, cursor, 0, next)
-            out.drain = if let Some(back) = resume_at {
-                let after = new_block(mut out.raw)
-                let initial = branch_on(mut b, mut out.raw, c.id, c.params, c.start, back, after)
-                c = begin(b, initial)
-                ElementsResuming(field: ft, after: after)
-            } else if let Some(t) = owner && staged_element(raw, shapes, ft + 1, t) {
-                ElementsOwning(t)
-            } else {
-                Elements
-            }
-            clean_field(
-                raw,
-                shapes,
-                placements,
-                ft + 1,
-                element,
-                mut b,
-                mut out,
-                mut requests,
-                mut c,
-                mut open,
-            )?
-            let again = jump_with(mut b, head, [next])
-            complete(mut b, mut out.raw, c, again)
-            let end = begin(b, done)
-            recipe_return(mut b, mut out.raw, end, 1)
             Buffer
         },
     }
+    recipe_return(mut b, mut out.raw, c, 1)
     finish_blocks(mut b, out.raw)?
     Ok(Recipe(graph: take b, kind: take kind))
-}
-
-// A column field can be behind any number of inline or owning edges.
-// Use the containing shape as the target, so mutually recursive rows and
-// pointers to rows join the same worklist as a direct child.
-fn recursive_columns(raw: Bytes, shapes: Shapes, ft: u64) -> bool {
-    for id in 0u64 .. list.len(shapes) {
-        for field in shapes[id].field_ranges {
-            if field.start <= ft && ft < field.end {
-                let mut seen: List[u32] = []
-                return depends_on(raw, shapes, ft + 1, Some(count(id)), mut seen)
-            }
-        }
-    }
-    false
 }
 
 fn depends_on(raw: Bytes, shapes: Shapes, at: u64, root: Option[u32], mut seen: List[u32]) -> bool {
@@ -772,12 +353,7 @@ fn merge_failure(mut b: hcompiler.ir.Body, mut out: CleanupOut, status: hcompile
     let a = match out.drain {
         LocalCleanup(None) => return,
         LocalCleanup(Some(p)) => memory_at(mut b, p, 0, 8),
-        Worklist
-            | FixedNode(_)
-            | YieldNode(_)
-            | Elements
-            | ElementsOwning(_)
-            | ElementsResuming(..) => memory_at(mut b, hcompiler.ir.ValueId(id: 3), 40, 1),
+        Worklist(_) => memory_at(mut b, hcompiler.ir.ValueId(id: 3), 40, 1),
     }
     let old = fresh(mut out.raw)
     list.push(mut b.insts, hcompiler.ir.Read(result: old, address: a))
@@ -792,24 +368,32 @@ fn clean_closure(
     mut b: hcompiler.ir.Body,
     mut out: CleanupOut,
     mut c: Cursor,
-) -> Result[(), String] {
+) {
     let env = load_word(mut b, mut out.raw, p, 8)
     let done = new_block(mut out.raw)
     let owned = split_on(mut b, mut out.raw, c.id, c.params, c.start, hcompiler.ir.Eq, env, done)
     let start = begin(b, owned)
     let descriptor = load_word(mut b, mut out.raw, env, 0)
-    let site = constant(mut b, mut out.raw, 0)
-    let failed = fresh(mut out.raw)
-    import_call(
-        mut b,
-        row_of("hirsel_core_release"),
-        true,
-        false,
-        [env, descriptor, site],
-        [failed],
-    )
-    merge_failure(mut b, mut out, failed)
-    jump(mut b, mut out.raw, start, done)
+    let zero = constant(mut b, mut out.raw, 0)
+    if let Worklist(progress) = out.drain {
+        store_word(mut b, hcompiler.ir.ValueId(id: 2), 0, progress.position)
+        let work = hcompiler.ir.ValueId(id: 3)
+        store_word(mut b, work, 8, env)
+        store_word(mut b, work, 16, descriptor)
+        store_word(mut b, work, 24, zero)
+        recipe_return(mut b, mut out.raw, start, 0)
+    } else {
+        let failed = fresh(mut out.raw)
+        import_call(
+            mut b,
+            row_of("hirsel_core_release"),
+            true,
+            false,
+            [env, descriptor, zero],
+            [failed],
+        )
+        merge_failure(mut b, mut out, failed)
+        jump(mut b, mut out.raw, start, done)
+    }
     c = begin(b, done)
-    Ok(())
 }
