@@ -173,6 +173,18 @@ fn partial_source(prov: LoanProv, is_partial: Bytes) -> Option[u32] {
 }
 
 fn set_prov(mut slot: LoanProv, incoming: LoanProv, is_partial: Bytes) -> bool {
+    if let Unset = incoming {
+        return false
+    }
+    if let NoneLocal = incoming {
+        if let NoneLocal = slot {
+            return false
+        }
+        if let Unset = slot {
+            slot = NoneLocal
+            return true
+        }
+    }
     let mut next = join_partial_prov(slot, incoming)
     if let Lost(k) = next {
         if is_partial[int.widen(k)] == 0 {
@@ -188,6 +200,25 @@ fn set_prov(mut slot: LoanProv, incoming: LoanProv, is_partial: Bytes) -> bool {
     }
     slot = take next
     true
+}
+
+// Join what `src` holds into `dst`.
+fn pass_prov(mut prov: List[LoanProv], dst: u64, src: u64, is_partial: Bytes) -> bool {
+    let incoming = match view prov[src] {
+        Unset => return false,
+        NoneLocal => NoneLocal,
+        LoanOrigins(..) | Lost(_) => clone(prov[src]),
+    }
+    set_prov(mut prov[dst], incoming, is_partial)
+}
+
+// Whether what an instruction does here can change once it is done.
+fn passes_origins(b: LocalBody, inst: Instruction) -> bool {
+    match inst.opcode {
+        13 | 16 | 17 | 18 | 22 | 23 | 32 | 44 | 54 | 55 | 56 | 57 | 59 => true,
+        12 => b.lanes[int.widen(inst.operands.refs[0].id)] == 12,
+        _ => false
+    }
 }
 
 fn stored_origins(prov: LoanProv) -> List[PartialOrigin] {
@@ -613,6 +644,9 @@ fn check_partial_loans(
     // Propagate provenance, possible write targets and slot-held origins to a fixed point.
     let mut changed = true
     let mut iters = 0u64
+    // 1: some step of the address follows a pointer; 2: none does.
+    let mut stays = filled(na, 0)
+    let mut passing: List[u64] = list.new()
     while changed {
         changed = false
         iters += 1
@@ -626,21 +660,44 @@ fn check_partial_loans(
             let base = view a.refs[0]
             let dst = nv + ai
             let src = local_id(b, base)
-            let base_prov = if base.kind == SlotRef {
-                NoneLocal
-            } else if base.kind == ValueRef || base.kind == AddressRef {
-                clone(prov[src])
-            } else {
+            if base.kind != SlotRef && base.kind != ValueRef && base.kind != AddressRef {
                 continue
             }
-            let (
-                take projected,
-                inline_steps,
-            ) = project_partial_prov(raw, a, p.addresses[ai].walked, base_prov)?
-            if set_prov(mut prov[dst], projected, is_partial) {
+            if stays[ai] == 0 && a.path.members {
+                stays[ai] = 2
+            }
+            let mut projects = stays[ai] == 0
+            if base.kind != SlotRef {
+                if let LoanOrigins(..) = prov[src] {
+                    projects = true
+                }
+            }
+            if projects {
+                let base_prov = if base.kind == SlotRef {
+                    NoneLocal
+                } else {
+                    clone(prov[src])
+                }
+                let (
+                    take projected,
+                    inline_steps,
+                ) = project_partial_prov(raw, a, p.addresses[ai].walked, base_prov)?
+                stays[ai] = if inline_steps {
+                    2u8
+                } else {
+                    1u8
+                }
+                if set_prov(mut prov[dst], projected, is_partial) {
+                    changed = true
+                }
+            } else if base.kind == SlotRef {
+                if set_prov(mut prov[dst], NoneLocal, is_partial) {
+                    changed = true
+                }
+            } else if pass_prov(mut prov, dst, src, is_partial) {
                 changed = true
             }
-            if inline_steps {
+            if stays[ai] == 2 {
                 if base.kind == SlotRef {
                     if add_target(mut sites[dst], SlotWrite(base.id), mut d)? {
                         changed = true
@@ -651,14 +708,27 @@ fn check_partial_loans(
             }
         }
 
-        for inst in b.instructions {
+        let turns = if iters == 1 {
+            list.len(b.instructions)
+        } else {
+            list.len(passing)
+        }
+        for turn in 0u64 .. turns {
+            let i = if iters == 1 {
+                turn
+            } else {
+                passing[turn]
+            }
+            let inst = view b.instructions[i]
+            if iters == 1 && passes_origins(b, inst) {
+                list.push(mut passing, i)
+            }
             let t = inst.opcode
             let r = view inst.operands.refs
             if t == 18 {
                 let dst = local_id(b, r[0])
                 let src = local_id(b, r[1])
-                let incoming = clone(prov[src])
-                if set_prov(mut prov[dst], incoming, is_partial) {
+                if pass_prov(mut prov, dst, src, is_partial) {
                     changed = true
                 }
                 if join_sites(mut sites, dst, src, mut d)? {
@@ -871,8 +941,7 @@ fn check_partial_loans(
             for j in 0u64 .. list.len(params) {
                 let src = local_id(b, er[j + 1])
                 let dst = local_id(b, params[j])
-                let incoming = clone(prov[src])
-                if set_prov(mut prov[dst], incoming, is_partial) {
+                if pass_prov(mut prov, dst, src, is_partial) {
                     changed = true
                 }
                 if join_sites(mut sites, dst, src, mut d)? {
