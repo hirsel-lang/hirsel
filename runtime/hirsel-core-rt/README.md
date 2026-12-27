@@ -113,9 +113,12 @@ before sending. Linux Unix sockets use a pinned root and an exact relative
 path. Unmatched endpoints, unsupported options and deadlines are refused.
 
 [File operations](bare/files.hirsel) use pinned directory descriptors and
-run-owned file designations. Linux opens beneath the grant with
-`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. A conflicting Secret inode is
-refused before truncation, including through a hard link. Read-only slots
+run-owned file designations. The kernel resolves every name beneath the
+grant. A plain open follows a link that stays inside. The other opens follow
+none in the last component, and a regular open follows none at all. Only
+regular files open, so a named pipe is refused without waiting for its peer.
+A conflicting Secret inode is refused before truncation, including through a
+hard link. Read-only slots
 use the native NUL-prefixed `ro:` marker. The stat result carries size,
 modification time, kind and inode.
 

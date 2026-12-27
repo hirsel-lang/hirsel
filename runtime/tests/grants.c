@@ -512,6 +512,17 @@ static byte root(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg, Hir
         assert(io_err(hirsel_core_host_dir_entry(ctx,81,from,&over,NULL,0).error, 5, 36));
     }
     assert(lowest_fd() == lowest && !unlink("scope/through") && !unlink("scope/renamed/inner/tool"));
+    // A plain open follows a last link that stays inside, and ReadDevice reports what it names.
+    assert(!symlink("gone","scope/lost"));
+    HirselCoreBuffer dangling=BUFFER("lost"), leaving=BUFFER("alias");
+    file = hirsel_core_host_op(ctx,0,g[8],&link,0,0).value;
+    assert(file && !hirsel_core_host_op(ctx,3,file,NULL,0,0).error.tag);
+    assert(io_err(hirsel_core_host_op(ctx,0,g[8],&link,7,0).error,5,0x40000001u));
+    for (byte mode = 0; mode <= 7; mode++)
+        assert(hirsel_core_host_op(ctx,0,g[2],&leaving,mode,0).error.tag == (mode == 3 ? 3 : 2));
+    assert(hirsel_core_host_op(ctx,0,g[2],&dangling,0,0).error.tag == 1);
+    assert(hirsel_core_host_op(ctx,0,g[2],&dangling,3,0).error.tag == 3);
+    assert(lowest_fd() == lowest && !unlink("scope/lost"));
     HirselCoreBuffer nested_link=BUFFER("renamed/inner/link");
     assert(!hirsel_core_host_dir_entry(ctx,14,g[2],&link,&nested_link,0).error.tag);
     assert(hirsel_core_host_op(ctx,9,g[8],&renamed,0,0).error.tag);
