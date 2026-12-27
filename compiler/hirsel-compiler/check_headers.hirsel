@@ -313,6 +313,33 @@ fn replayed_item(
     Ok(())
 }
 
+// What the next pass checks again. A copy that waited, or that was given a type that did, is checked
+// once more when that is there, and further only while something before the latest copies waits.
+fn next_repeats(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    headers: HeaderPass,
+    copies: (u64, u64, u64, u64),
+    walked: (u64, u64, u64),
+    stale: bool,
+    loose: bool,
+) -> Repeats {
+    let from = if headers.settled && !stale && !loose {
+        (copies.0, copies.1, copies.2)
+    } else {
+        (0u64, 0u64, 0u64)
+    }
+    let mut next = repeated_items(m, mut c, from)
+    if !headers.settled {
+        keep_handed(headers.handed, mut next)
+    } else if loose {
+        repeat_from(mut next, READ_RECORD, walked.0)
+        repeat_from(mut next, READ_SUM, walked.1)
+        repeat_from(mut next, READ_FUNCTION, walked.2)
+    }
+    next
+}
+
 // One round of checking declarations, signatures and constants, called from `round_headers`.
 fn header_items(
     m: source.syntax.Module,
@@ -334,7 +361,11 @@ fn header_items(
     let mut again = replace(mut headers.again, None)
     // A request from a newly appended header leaves the previous prefix valid.
     let (start_rec, start_sum, start_fn) = if settled {
-        (headers.records, headers.sums, headers.functions)
+        (
+            first_again(again, READ_RECORD, headers.records),
+            first_again(again, READ_SUM, headers.sums),
+            first_again(again, READ_FUNCTION, headers.functions),
+        )
     } else {
         type_names(m, mut c)?
         // The rest reads the source alone, so one pass is enough.
@@ -364,6 +395,26 @@ fn header_items(
         }
         (0u64, 0u64, 0u64)
     }
+    let mut signed: List[Signature] = ir.empty_list()
+    if settled && (start_rec < headers.records || start_sum < headers.sums) {
+        headers.field_ty = ir.dup(c.field_ty)
+        for i in start_rec .. headers.records {
+            forget_types(mut c, m.records[i].fields)
+        }
+        for i in start_sum .. headers.sums {
+            let vs = own_variants(m, schemas, i)
+            for v in low(vs) .. high(vs) {
+                forget_types(mut c, m.variants[v].fields)
+            }
+        }
+    }
+    if settled {
+        for _ in start_fn .. headers.functions {
+            if let Some(take sig) = ir.pop(mut c.signatures) {
+                ir.push(mut signed, take sig)
+            }
+        }
+    }
     let mut sizes: List[Extent] = ir.empty_list()
     let mut doubt: Option[Doubt] = None
     c.item.tracing = true
@@ -371,8 +422,10 @@ fn header_items(
         if i == copies.0 {
             charge(mut c, mut stale, true)
         }
-        if !settled && closed(again, READ_RECORD, i) {
-            replayed_item(m, mut c, schemas, mut headers, READ_RECORD, i)?
+        if closed(again, READ_RECORD, i) && (!settled || i < headers.records) {
+            if !settled {
+                replayed_item(m, mut c, schemas, mut headers, READ_RECORD, i)?
+            }
             keep_record(m, mut c, i, headers.field_ty)
             continue
         }
@@ -380,15 +433,17 @@ fn header_items(
         if let Error(take r) = record_item(m, mut c, i, mut sizes) {
             decline(m, mut c, mut doubt, m.records[i].name, take r)?
         }
-        end_item(mut c, from, READ_RECORD, i, !settled)
+        end_item(mut c, from, READ_RECORD, i, true)
     }
     charge(mut c, mut stale, list.len(m.records) == copies.0)
     for i in start_sum .. list.len(m.sums) {
         if i == copies.1 {
             charge(mut c, mut stale, true)
         }
-        if !settled && closed(again, READ_SUM, i) {
-            replayed_item(m, mut c, schemas, mut headers, READ_SUM, i)?
+        if closed(again, READ_SUM, i) && (!settled || i < headers.sums) {
+            if !settled {
+                replayed_item(m, mut c, schemas, mut headers, READ_SUM, i)?
+            }
             keep_sum(m, mut c, schemas, i, headers.field_ty)
             continue
         }
@@ -396,7 +451,7 @@ fn header_items(
         if let Error(take r) = sum_item(m, mut c, schemas, i, mut sizes) {
             decline(m, mut c, mut doubt, m.sums[i].name, take r)?
         }
-        end_item(mut c, from, READ_SUM, i, !settled)
+        end_item(mut c, from, READ_SUM, i, true)
     }
     charge(mut c, mut stale, list.len(m.sums) == copies.1)
     c.item.tracing = false
@@ -421,6 +476,9 @@ fn header_items(
         }
     }
     c.declaring = false
+    // What waits in the bounds above belongs to no item, so each item of this pass may have.
+    let loose = settled && c.generic.pending
+    let walked = (start_rec, start_sum, start_fn)
     if !settled {
         for i in 0u64 .. list.len(m.aliases) {
             if doubted(m, doubt, m.aliases[i].name) {
@@ -467,9 +525,20 @@ fn header_items(
             && f.unit + 1 == units
             && (f.generics.len == 0 || f.codec_value)
             && spelled(m, f.name, "main")
-        if !settled && closed(again, READ_FUNCTION, i) && !doubted(m, doubt, f.name) {
+        let last = if settled && i < headers.functions {
+            ir.pop(mut signed)
+        } else {
+            None
+        }
+        if closed(again, READ_FUNCTION, i)
+            && (!settled || i < headers.functions)
+            && !doubted(m, doubt, f.name) {
             if main {
                 entry = Some(ir.narrow(i))
+            }
+            if let Some(take sig) = last {
+                ir.push(mut c.signatures, take sig)
+                continue
             }
             replayed_item(m, mut c, schemas, mut headers, READ_FUNCTION, i)?
             ir.push(mut c.signatures, replace(mut headers.signatures[i], no_signature()))
@@ -502,7 +571,7 @@ fn header_items(
                 }
             }
         }
-        end_item(mut c, from, READ_FUNCTION, i, !settled)
+        end_item(mut c, from, READ_FUNCTION, i, true)
         if main {
             entry = Some(ir.narrow(i))
         }
@@ -534,16 +603,8 @@ fn header_items(
     // Inspection only changes a round that recorded an unresolved header or alias. A refused generic
     // body settles nothing that a header reads.
     if list.len(c.item.inspection.refusals) == refused + templates.given
-        && (!requested(c) || !stale) {
-        settle_headers(
-            mut headers,
-            if requested(c) {
-                copies
-            } else {
-                item_counts(m)
-            },
-            entry,
-        )
+        && (settled || !requested(c) || !stale) {
+        settle_headers(mut headers, item_counts(m), entry)
     }
     if headers.prelude_resource == NONE {
         headers.prelude_resource = c.item.prelude_resource
@@ -553,6 +614,11 @@ fn header_items(
     c.item.program_box = headers.program_box
     if let Some(kept) = view headers.constants && !option.is_some(doubt) {
         restore_constants(kept, mut c)
+        if requested(c) && (loose || waited_item(c)) {
+            let mut next = next_repeats(m, mut c, headers, copies, walked, stale, loose)
+            repeat_from(mut next, READ_CONSTANT, 0)
+            headers.again = Some(take next)
+        }
         return Ok((entry, list.len(c.item.local_ty)))
     }
     hear_pass(m, mut c, schemas)
@@ -581,11 +647,7 @@ fn header_items(
         headers.constants = Some(keep_constants(m, c, true))
     }
     if requested(c) {
-        let mut next = repeated_items(m, mut c, !headers.settled)
-        if !headers.settled {
-            keep_handed(headers.handed, mut next)
-        }
-        headers.again = Some(take next)
+        headers.again = Some(next_repeats(m, mut c, headers, copies, walked, stale, loose))
     }
     Ok((entry, list.len(c.item.local_ty)))
 }
