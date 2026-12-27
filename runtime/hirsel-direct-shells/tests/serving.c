@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -22,6 +23,9 @@ extern Outcome hirsel_core_seed_read(Word, Word, Word, Bytes *, Word);
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Bytes *, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
+extern Outcome hirsel_core_host_resolve(Word, Word, Bytes *, Bytes *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_net_split(Word, Word, Word);
+extern Outcome hirsel_core_host_recv_bounded(Word, Word, Bytes *, Word, uint8_t, Word, Word, Word);
 extern void hirsel_core_live_socket_drop(Word, Word);
 extern uint8_t hirsel_core_place_enter(Word, uint8_t *, Word, Word, Word, Word, Word);
 extern uint8_t hirsel_core_place_leave(Word);
@@ -269,21 +273,25 @@ static void frames(Word ctx, Word entry) {
     assert(!hirsel_core_host_io(ctx, 240, handle, 3, 2, 0).value);
 }
 
+static void offer_rights(int fd, void *data, size_t n, int *fds, size_t size) {
+    struct iovec vec = {data, n};
+    union { struct cmsghdr align; unsigned char data[CMSG_SPACE(2 * sizeof(int))]; } rights = {0};
+    struct msghdr msg = {.msg_iov=&vec, .msg_iovlen=1, .msg_control=rights.data, .msg_controllen=CMSG_SPACE(size)};
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(size);
+    memcpy(CMSG_DATA(c), fds, size);
+    assert(sendmsg(fd, &msg, 0) == (ssize_t)n);
+}
+
 static void offer_link(int fd) {
     int pair[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     link_peer = fcntl(pair[1], F_DUPFD, 40);
     assert(link_peer >= 0);
     unsigned char offer[28] = {20, [8]=129, [9]=1, [18]=2};
-    struct iovec vec = {offer, sizeof offer};
-    union { struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof(int))]; } rights = {0};
-    struct msghdr msg = {.msg_iov=&vec, .msg_iovlen=1, .msg_control=rights.data, .msg_controllen=sizeof rights};
-    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-    c->cmsg_level = SOL_SOCKET;
-    c->cmsg_type = SCM_RIGHTS;
-    c->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(c), pair, sizeof(int));
-    assert(sendmsg(fd, &msg, 0) == sizeof offer);
+    offer_rights(fd, offer, sizeof offer, pair, sizeof(int));
     close(pair[0]);
     close(pair[1]);
 }
@@ -336,6 +344,120 @@ static uint8_t leaf(Word ctx, Word cfg, Word ignored) {
 
 static const char *plain[] = {"--hirsel-n-place=321", "--hirsel-generation=7", NULL};
 
+static void lifecycle_byte(Word ctx, Word reader, unsigned char expected) {
+    unsigned char byte;
+    Bytes buf = {&byte, 0, 1};
+    Outcome r = hirsel_core_host_recv_bounded(ctx, reader, &buf, 1, 0, 0, 0, 0);
+    assert(!r.status && !r.error && r.value == 1 && buf.len == 1 && byte == expected);
+}
+
+static uint8_t lookup(Word ctx, Word cfg, Word ignored) {
+    (void)ignored;
+    assert(write(1, "guest", 5) == 5);
+    uint8_t factory;
+    assert(!enter(ctx, &factory) && factory);
+    Word life = hirsel_core_lifecycle_session(ctx, hirsel_core_serving_entry(ctx, 4));
+    Outcome halves = hirsel_core_net_split(ctx, life, 0);
+    assert(!halves.status && !halves.error);
+    Word net = hirsel_core_entry_grant(cfg, 1, 0);
+    lifecycle_byte(ctx, halves.value, 'a');
+    for (unsigned i = 0; i < 2; i++) {
+        uint16_t address[9];
+        Bytes name = {(unsigned char *)"a.test", 6, 0}, ip = {(unsigned char *)address, 0, 1};
+        Outcome r = hirsel_core_host_resolve(ctx, net, &name, &ip, 0, 0, 0, 0);
+        assert(!r.status && !r.error && r.value == 1 && ip.len == 1);
+        assert(!ip.data[0] && !memcmp(ip.data + 2, (uint8_t[]){192, 0, 2, 7 + i}, 4));
+        lifecycle_byte(ctx, halves.value, 'b' + i);
+    }
+    return hirsel_core_place_leave(ctx);
+}
+
+static void answer_lookup(int dns, int life, unsigned i) {
+    unsigned char tag, frame[33];
+    struct iovec vec = {&tag, 1};
+    union { struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof(int))]; } rights;
+    struct msghdr msg = {.msg_iov=&vec, .msg_iovlen=1, .msg_control=rights.data, .msg_controllen=sizeof rights};
+    assert(recvmsg(dns, &msg, 0) == 1 && tag == 1 && !(msg.msg_flags & MSG_CTRUNC));
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    assert(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int)));
+    int reply;
+    memcpy(&reply, CMSG_DATA(c), sizeof reply);
+    assert(recv(dns, frame, sizeof frame, MSG_WAITALL) == sizeof frame);
+    assert(frame[0] == 31 && !frame[1] && frame[26] == 6 && !memcmp(frame + 27, "a.test", 6));
+    for (unsigned j = 0; j < 16; ++j) assert(frame[2 + j] == 17 * j);
+    unsigned char result[] = {0, 4, 192, 0, 2, 7 + i, 0};
+    assert(write(reply, result, 3) == 3);
+    if (!i) assert(write(life, "b", 1) == 1);
+    assert(write(reply, result + 3, 4) == 4);
+    close(reply);
+    if (i) assert(write(life, "c", 1) == 1);
+}
+
+enum Scenario { Combined, BadHandoff, Aliased, BadConfirmation };
+
+static void bootstrap(enum Scenario mode, const char *diagnostic) {
+    FILE *out = tmpfile(), *err = tmpfile();
+    int channel[2], other[2], life[2], dns[2];
+    assert(out && err && !socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+    bool serving = mode != BadConfirmation;
+    assert(!socketpair(AF_UNIX, serving ? SOCK_STREAM : SOCK_DGRAM, 0, other));
+    if (serving) {
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, life) && !socketpair(AF_UNIX, SOCK_STREAM, 0, dns));
+        int streams[] = {life[1], mode == Aliased ? life[1] : dns[1]};
+        unsigned char version = mode == BadHandoff ? 2 : 1;
+        offer_rights(channel[0], &version, 1, streams, sizeof streams);
+        close(life[1]), close(dns[1]);
+        if (mode == Combined) assert(write(life[0], "a", 1) == 1);
+    } else {
+        unsigned char challenge[22] = {1, 2}; // Wrong child PID.
+        assert(write(other[0], challenge, sizeof challenge) == sizeof challenge);
+    }
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        alarm(10);
+        assert(dup2(fileno(out), 1) == 1 && dup2(fileno(err), 2) == 2);
+        fclose(out), fclose(err);
+        close(channel[0]), close(other[0]);
+        int target = serving ? 7 : 3;
+        assert(dup2(channel[1], 4) == 4 && dup2(other[1], target) == target);
+        if (channel[1] != target && channel[1] != 4) close(channel[1]);
+        if (other[1] != target && other[1] != 4) close(other[1]);
+        Word params[] = {1, 0}, rule[11] = {3, [4]=(Word)"a.test", 6};
+        Word input[40] = {1048576, [5]=2, [7]=(Word)params, 1, (Word)rule, 1};
+        Word args[] = {(Word)plain[0], strlen(plain[0]), (Word)plain[1], strlen(plain[1])};
+        if (serving) {
+            close(life[0]), close(dns[0]);
+            assert(!setenv("HIRSEL_CONTROL_FD", "4", 1) && !setenv("HIRSEL_HOST_PID", "1", 1));
+            assert(!setenv("HIRSEL_RESOLVER_INSTANCE", "00112233445566778899aabbccddeeff", 1));
+            input[1] = (Word)args, input[2] = 2, input[28] = 1;
+        } else {
+            char owner[32];
+            snprintf(owner, sizeof owner, "%d:3:4", getppid());
+            assert(!setenv("HIRSEL_INGRESS", owner, 1));
+            rule[0] = 1, rule[2] = 0x7f000001, rule[3] = 32 | (1UL << 16) | (65535UL << 32);
+            rule[4] = rule[5] = 0;
+        }
+        _exit(hirsel_core_os_run(input, 0, lookup));
+    }
+    close(channel[0]), close(channel[1]), close(other[1]);
+    if (mode == Combined) {
+        answer_lookup(dns[0], life[0], 0);
+        answer_lookup(dns[0], life[0], 1);
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status));
+    assert(WEXITSTATUS(status) == (mode == Combined ? 0 : 103));
+    char text[256];
+    rewind(out), rewind(err);
+    assert(fread(text, 1, sizeof text, out) == (mode == Combined ? 5u : 0u));
+    if (mode == Combined) assert(!memcmp(text, "guest", 5));
+    assert(fread(text, 1, sizeof text, err) == strlen(diagnostic) && !memcmp(text, diagnostic, strlen(diagnostic)));
+    fclose(out), fclose(err);
+    if (serving) close(life[0]), close(dns[0]);
+    close(other[0]);
+}
+
 static void launch(Entry entry, const char *fd, const char *host, const char **argv, uint8_t expected) {
     static uint8_t revision[32] = {0x7f, [31] = 0xff};
     int a[2], b[2];
@@ -369,6 +491,10 @@ int main(void) {
     dispatch_word = (Word)dispatch - (Word)&dispatch_word;
     char dir[] = "serving-XXXXXX";
     assert(mkdtemp(dir) && !chdir(dir) && !unsetenv("HIRSEL_RESOLVER_INSTANCE"));
+    bootstrap(Combined, "");
+    bootstrap(BadHandoff, "not started: lifecycle and resolver handoff failed\n");
+    bootstrap(Aliased, "not started: lifecycle and resolver handoff failed\n");
+    bootstrap(BadConfirmation, "not started: launcher confirmation failed\n");
     launch(serve, "4", "1", (const char *[]){"--hirsel-n-place=321", "--hirsel-generation=7", "--hirsel-wake",
         "--hirsel-idle=12", "--hirsel-witness=77", "--hirsel-move-envelope=00fe",
         "--hirsel-store-id=0123456789abcdef0000000000000001", NULL}, 0);

@@ -139,7 +139,17 @@ static uint8_t run(const char *source, const char *policy, Entry entry) {
     Word row[] = {(Word)"aws", 3, (Word)source, strlen(source), (Word)policy, strlen(policy)};
     Word input[40] = {1048576, [5]=4, [7]=(Word)params, [8]=2, [25]=(Word)row, [26]=1};
     mac = strstr(policy, "mac") != NULL;
-    return hirsel_core_os_run(input, (Word)names, entry);
+    off_t start = entry == unreachable ? lseek(2, 0, SEEK_CUR) : 0;
+    uint8_t status = hirsel_core_os_run(input, (Word)names, entry);
+    if (entry == unreachable) {
+        char line[256];
+        ssize_t n = pread(2, line, sizeof line - 1, start);
+        assert(n > 0 && n < (ssize_t)sizeof line - 1 && memchr(line, '\n', n) == line + n - 1);
+        line[n] = 0;
+        assert(strstr(line, "credential") || strstr(line, "resolver"));
+        assert(!strstr(line, source));
+    }
+    return status;
 }
 
 // A launch closes the channel. Keep its number out of later pairs.
@@ -525,10 +535,10 @@ int main(void) {
     static char text[65536];
     rewind(out);
     assert(fread(text, 1, sizeof text - 1, out) < sizeof text - 1);
+    assert(!strstr(text, "fixture-key") && !strstr(text, SESSION) && !strstr(text, "web.identity"));
     fputs(text, stdout);
     fflush(stdout);
     assert(WIFEXITED(status) && !WEXITSTATUS(status));
     assert(strstr(text, "aws"));
-    assert(!strstr(text, "fixture-key") && !strstr(text, SESSION) && !strstr(text, "web.identity"));
     return 0;
 }
