@@ -129,7 +129,18 @@ fn lifecycle_law_check_invariants(service: StreamService, check_marked_synced: b
         let slot = view service.slots[i]
         let has_serving_settle = match view slot.place {
             Some(SlotPlace(phase: Serving(ActivePlace(settle: Some(_), ..)), ..)) => true,
-            _ => false,
+            None
+                | Some(
+                    SlotPlace(
+                        store: _,
+                        epoch: _,
+                        phase: host_stream.Serving(
+                            ActivePlace(mode: _, next_poll_ns: _, settle: None | Some(..)),
+                        )
+                            | host_stream.Fenced,
+                        answers: _,
+                    ),
+                ) => false,
         }
         let expected_urgent = slot.janitor || has_serving_settle
         if stream_slot_urgent(slot) != expected_urgent {
@@ -173,7 +184,18 @@ fn lifecycle_law_check_invariants(service: StreamService, check_marked_synced: b
                         fail("unsent SlotSettle id diverged from active settle")
                     }
                 },
-                _ => fail("stale unsent SlotSettle remained without a matching active settle"),
+                None
+                    | Some(
+                        SlotPlace(
+                            store: _,
+                            epoch: _,
+                            phase: host_stream.Serving(
+                                ActivePlace(mode: _, next_poll_ns: _, settle: None | Some(..)),
+                            )
+                                | host_stream.Fenced,
+                            answers: _,
+                        ),
+                    ) => fail("stale unsent SlotSettle remained without a matching active settle"),
             }
         }
         if let Some(place) = view slot.place {
@@ -201,7 +223,11 @@ fn lifecycle_law_assert_slot_fenced(
                 fail("SlotFenced payload mismatch")
             }
         },
-        _ => fail("expected SlotFenced"),
+        journal.SlotGranted(..)
+            | journal.SlotAcked(..)
+            | journal.SlotPollHead
+            | journal.SlotSettle(..)
+            | journal.SlotLatched(..) => fail("expected SlotFenced"),
     }
 }
 
@@ -297,7 +323,7 @@ fn lifecycle_directed_run(
     }
     match service.slots[0u64].link {
         LinkOpen(_, _) => fail("first ReportFenced did not end the slot link"),
-        _ => (),
+        host_stream.Detached | host_stream.Ending(..) | host_stream.AwaitingClose(..) => (),
     }
     if stream_slot_unused(service.slots[0u64]) {
         fail("fenced slot with place: Some(Fenced) reported unused")
@@ -311,7 +337,10 @@ fn lifecycle_directed_run(
     lifecycle_law_check_invariants(service, true)
     match conn.try_receive(slot_a.answers) {
         Error(Empty) => (),
-        _ => fail("duplicate ReportFenced emitted a second SlotFenced"),
+        Ok(..)
+            | Error(
+                Empty | Closed | Capacity(..),
+            ) => fail("duplicate ReportFenced emitted a second SlotFenced"),
     }
     if service.lane.reg.rev != rev_before + 1 || list.len(service.lane.reg.rows) != 1 {
         fail("duplicate ReportFenced issued a second ClearEpoch CAS")
@@ -331,7 +360,15 @@ fn lifecycle_directed_run(
         stream_service_reports(mut service)?
         match service.slots[1u64].unsent {
             Some(SlotSettle(kept, _, _)) if kept == id => (),
-            _ => fail("stale completion discarded a newer pending settle"),
+            None
+                | Some(
+                    journal.SlotGranted(..)
+                        | journal.SlotAcked(..)
+                        | journal.SlotPollHead
+                        | journal.SlotSettle(..)
+                        | journal.SlotFenced(..)
+                        | journal.SlotLatched(..),
+                ) => fail("stale completion discarded a newer pending settle"),
         }
         lifecycle_law_check_invariants(service, true)
 
@@ -347,7 +384,10 @@ fn lifecycle_directed_run(
         stream_flush_acks(mut service)
         match conn.try_receive(slot_b.answers) {
             Error(Empty) => (),
-            _ => fail("stale SlotSettle flushed after ReportSettled"),
+            Ok(..)
+                | Error(
+                    Empty | Closed | Capacity(..),
+                ) => fail("stale SlotSettle flushed after ReportSettled"),
         }
         lifecycle_law_check_invariants(service, true)
         stale_id = id
@@ -388,7 +428,10 @@ fn lifecycle_directed_run(
 
     match conn.try_receive(slot_a.answers) {
         Error(Empty) => (),
-        _ => fail("stream_service_latched sent on already-fenced slot 0"),
+        Ok(..)
+            | Error(
+                Empty | Closed | Capacity(..),
+            ) => fail("stream_service_latched sent on already-fenced slot 0"),
     }
     match conn.try_receive(slot_c.answers) {
         Error(Closed) | Error(Empty) | Error(Capacity(_)) => (),
@@ -553,7 +596,10 @@ fn lifecycle_model_check(
                             want = true
                         }
                     },
-                    _ => (),
+                    host_stream.MEmpty
+                        | host_stream.MLeased(_, _, None | Some(..))
+                        | host_stream.MAdmitted(_, _, _, None | Some(..))
+                        | host_stream.MFenced(..) => (),
                 }
             }
             if stream_has_active_settle(service, st, ep) != want {
@@ -586,7 +632,12 @@ fn lifecycle_drain_slot_answers(mut handle: LiveSlotHandles, mut m: ModelSlot) {
                     }
                 }
             },
-            Ok(_) => (),
+            Ok(
+                journal.SlotGranted(..)
+                    | journal.SlotAcked(..)
+                    | journal.SlotPollHead
+                    | journal.SlotSettle(..),
+            ) => (),
             Error(Empty) => break,
             Error(Closed) => {
                 handle.answers = None
@@ -860,14 +911,17 @@ fn lifecycle_run_seed_body(
                         }
                         let next_id = service.next_settle_id
                         stream_request_settle(mut service, slot_i, ms, me, list.new())
-                        models[slot_i].phase = match models[slot_i].phase {
-                            MLeased(s0, e0, _) => MLeased(s0, e0, Some(next_id)),
-                            MAdmitted(s0, e0, f0, _) => MAdmitted(s0, e0, f0, Some(next_id)),
-                            other => other,
+                        if let MLeased(s0, e0, _) = models[slot_i].phase {
+                            models[slot_i].phase = MLeased(s0, e0, Some(next_id))
+                        } else if let MAdmitted(s0, e0, f0, _) = models[slot_i].phase {
+                            models[slot_i].phase = MAdmitted(s0, e0, f0, Some(next_id))
                         }
                     }
                 },
-                _ => (),
+                host_stream.MEmpty
+                    | host_stream.MLeased(_, _, None | Some(..))
+                    | host_stream.MAdmitted(_, _, _, None | Some(..))
+                    | host_stream.MFenced(..) => (),
             }
         } else if op == 4 {
             // ReportSettled (matching or stale id, applied or negative).
@@ -954,7 +1008,10 @@ fn lifecycle_run_seed_body(
                         )
                         stream_service_reports(mut service)?
                     },
-                    _ => (),
+                    host_stream.MEmpty
+                        | host_stream.MLeased(_, _, None | Some(..))
+                        | host_stream.MAdmitted(_, _, _, None | Some(..))
+                        | host_stream.MFenced(..) => (),
                 }
             }
         } else if op == 5 {
@@ -1021,7 +1078,10 @@ fn lifecycle_run_seed_body(
                         MLeased(ms, _, _) | MAdmitted(ms, _, _, _) if ms == target_st => {
                             stream_answer(mut service, j, SlotPollHead)
                         },
-                        _ => (),
+                        host_stream.MEmpty
+                            | host_stream.MLeased(..)
+                            | host_stream.MAdmitted(..)
+                            | host_stream.MFenced(..) => (),
                     }
                 }
             }
@@ -1031,7 +1091,10 @@ fn lifecycle_run_seed_body(
                     MLeased(ms, me, _)
                         | MAdmitted(ms, me, _, _)
                         | MFenced(ms, me) if ms == target_st => Some(me),
-                    _ => None,
+                    host_stream.MEmpty
+                        | host_stream.MLeased(..)
+                        | host_stream.MAdmitted(..)
+                        | host_stream.MFenced(..) => None,
                 }
                 if let Some(me) = matched_epoch {
                     handles[j].data = None
@@ -1076,10 +1139,10 @@ fn lifecycle_run_seed_body(
                 service.lane.latched = Some(Batch)
                 stream_service_latched(mut service, Batch)
                 for j in 0 .. list.len(models) {
-                    models[j].phase = match models[j].phase {
-                        MLeased(ms, me, _) => MLeased(ms, me, None),
-                        MAdmitted(ms, me, mfrom, _) => MAdmitted(ms, me, mfrom, None),
-                        other => other,
+                    if let MLeased(ms, me, _) = models[j].phase {
+                        models[j].phase = MLeased(ms, me, None)
+                    } else if let MAdmitted(ms, me, mfrom, _) = models[j].phase {
+                        models[j].phase = MAdmitted(ms, me, mfrom, None)
                     }
                     lifecycle_drain_slot_answers(mut handles[j], mut models[j])
                 }

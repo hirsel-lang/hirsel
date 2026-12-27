@@ -397,7 +397,7 @@ pub fn fence_level(db: Db) -> u32 {
 pub fn is_disk(db: Db) -> bool {
     match view db.mode {
         DiskDb(_) => true,
-        _ => false,
+        MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => false,
     }
 }
 
@@ -486,7 +486,10 @@ fn cut_install_any(
         AddHead(_, _) => true,
         AddPin(_) => true,
         ReplacePin(_, _) => true,
-        _ => false
+        store.NoHolderChange
+            | store.RemoveHead(..)
+            | store.RemovePins(..)
+            | store.ReplaceMain(..) => false
     }
     let live_bytes = memory_cut_account(proposed)?
     if admission {
@@ -520,8 +523,13 @@ pub fn adopt(mut db: Db, b: Branch) -> Result[Ticket, Error] waits {
     // Both a missing branch and one already adopted are Diverged (AA1).
     let i = match branch_index(db, b) {
         Ok(found) => found,
-        Error(Missing(_)) => return Error(Diverged(b.id)),
-        Error(take e) => return Error(take e)
+        Error(take e) => {
+            if let Missing(_) = view e {
+                return Error(Diverged(b.id))
+            } else {
+                return Error(take e)
+            }
+        },
     }
     if i == 0
         || pages.holder_heads(db.holders)[i].parent != 0
@@ -752,21 +760,21 @@ fn finish_served(
             recycle_ran_draft(mut db, take draft)
             Error(Before(take problem, None))
         },
-        CommitOverLimit(Journal(problem)) => {
-            recycle_ran_draft(mut db, take draft)
-            if let Some(_) = pending_run.completion.keyed {
-                return Ok(NoRoom(take pending_run, Journal(problem)))
-            }
-            let pending = if retry {
-                Some(take pending_run)
-            } else {
-                None
-            }
-            Error(Before(Full(Journal(problem)), take pending))
-        },
         CommitOverLimit(problem) => {
             recycle_ran_draft(mut db, take draft)
-            Ok(NoRoom(take pending_run, problem))
+            if let Journal(jproblem) = problem {
+                if let Some(_) = pending_run.completion.keyed {
+                    return Ok(NoRoom(take pending_run, Journal(jproblem)))
+                }
+                let pending = if retry {
+                    Some(take pending_run)
+                } else {
+                    None
+                }
+                Error(Before(Full(Journal(jproblem)), take pending))
+            } else {
+                Ok(NoRoom(take pending_run, problem))
+            }
         },
         CommitReady(take room) => {
             if option.is_some(pending_run.completion.window) {
@@ -802,7 +810,10 @@ fn finish_served(
                 Error(
                     KeptReply(take output),
                 ) => Ok(Kept(Receipt(ticket: committed.ticket, reply: take output))),
-                _ => fail("store: staged reply was lost"),
+                Ok(..)
+                    | Error(
+                        store.KeptReply(..) | store.StoreFailure(..) | store.BodyStop(..),
+                    ) => fail("store: staged reply was lost"),
             }
         },
     }
@@ -960,15 +971,20 @@ fn stage_with[R, A](
                 mut prepared,
             ) {
                 Ok(()) => (),
-                Error(Full(problem)) => return RolledBack(Refused(problem)),
-                Error(take problem) => return DraftFault(take problem),
+                Error(take problem) => {
+                    if let Full(problem) = view problem {
+                        return RolledBack(Refused(problem))
+                    } else {
+                        return DraftFault(take problem)
+                    }
+                },
             }
         }
-        match take staged {
-            Prepared(
-                take value,
-                take prepared,
-            ) => match frame_draft(
+        if let Prepared(_, _) = view staged {
+            let Prepared(take value, take prepared) = take staged else {
+                fail("unreachable")
+            }
+            match frame_draft(
                 db,
                 pages.holder_heads(db.holders)[i].roots.collections,
                 ci,
@@ -977,8 +993,9 @@ fn stage_with[R, A](
             ) {
                 Ok(take framed) => Prepared(take value, take framed),
                 Error(problem) => RolledBack(Refused(Allocation(problem))),
-            },
-            take other => take other,
+            }
+        } else {
+            take staged
         }
     }
     let (take caught, unused) = run_attempt_steps(steps, perform)
@@ -1036,7 +1053,7 @@ pub fn sync_notices(mut db: Db) -> Option[SyncNotices] {
             },
             ObjectJournal(mut obj) => (obj.ops.sync_notices)(mut obj.state),
         },
-        _ => None,
+        MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => None,
     }
 }
 
@@ -1044,7 +1061,7 @@ fn covered(db: Db, mark: Mark) -> bool {
     match mark {
         Journal(n, _, _) => match view db.mode {
             DiskDb(state) => queue_accounting(state).journaled >= n,
-            _ => n == 0,
+            MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => n == 0,
         },
         Cut(n) => db.accounting.checkpointed >= n
     }
@@ -1606,7 +1623,14 @@ fn typed_put(mut db: Db, t: Table[u64, u64], k: u64, v: u64) -> bool waits {
     )
     match take out {
         Ok(Committed(_)) => true,
-        _ => false
+        Ok(
+            store.Committed(..)
+                | store.Aborted(..)
+                | store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..),
+        )
+            | Error(..) => false
     }
 }
 
@@ -1759,24 +1783,23 @@ fn open_funded_with(
 }
 
 fn cut_io_error(mut db: Db, take problem: Error) -> Error {
-    match take problem {
-        Io(e) => {
-            edit_disk(
-                mut db.mode,
-                scoped fn(mut state: DiskState) -> Error {
-                    edit_accounting(
-                        mut state,
-                        scoped fn(mut queue: journal.QueueAccounting) -> Error {
-                            if let None = queue.poison {
-                                queue.poison = Some(e)
-                            }
-                            Poisoned(option.unwrap(queue.poison))
-                        },
-                    )
-                },
-            )
-        },
-        other => take other,
+    if let Io(e) = view problem {
+        edit_disk(
+            mut db.mode,
+            scoped fn(mut state: DiskState) -> Error {
+                edit_accounting(
+                    mut state,
+                    scoped fn(mut queue: journal.QueueAccounting) -> Error {
+                        if let None = queue.poison {
+                            queue.poison = Some(e)
+                        }
+                        Poisoned(option.unwrap(queue.poison))
+                    },
+                )
+            },
+        )
+    } else {
+        take problem
     }
 }
 
@@ -1891,7 +1914,80 @@ pub fn law_call_reserve(c: Clock) -> bool waits {
             ) => if problem.requested != byte_total || problem.available != byte_total - 1u64 {
                 return false
             },
-            _ => return false,
+            Ok(
+                Ok(..)
+                    | Error(
+                        store.Before(
+                            store.Held
+                                | store.NotFound
+                                | store.Corrupt(..)
+                                | store.Unsupported(..)
+                                | store.Io(..)
+                                | store.Poisoned(..)
+                                | store.JournalStopped(..)
+                                | store.Full(
+                                    store.Journal(..)
+                                        | store.Resident(..)
+                                        | store.Allocation(..)
+                                        | store.Cache(..)
+                                        | store.Slots(..)
+                                        | store.Pins(..)
+                                        | store.Register(..)
+                                        | store.OpeningShare(..)
+                                        | store.Workspace(..)
+                                        | store.Lanes(..),
+                                )
+                                | store.Limit(..)
+                                | store.Schema(..)
+                                | store.Stale(..)
+                                | store.Decode(..)
+                                | store.Exists(..)
+                                | store.Missing(..)
+                                | store.Changed(..)
+                                | store.Conflict(..)
+                                | store.Undeclared(..)
+                                | store.NoLevel(..)
+                                | store.Behind(..)
+                                | store.Gone(..)
+                                | store.Unseen(..)
+                                | store.Diverged(..)
+                                | store.Foreign
+                                | store.MigrationFault
+                                | store.BelowFloor
+                                | store.ExportDirectory
+                                | store.Fenced(..)
+                                | store.Lost
+                                | store.Superseded(..)
+                                | store.Undecided
+                                | store.Declared(..)
+                                | store.NotCurrent(..)
+                                | store.Endpoint(..)
+                                | store.HistoryMissing(..)
+                                | store.Reclaimed(..)
+                                | store.Retired
+                                | store.PlaceRemoved
+                                | store.Remote(..)
+                                | store.Missed
+                                | store.Tiered(..)
+                                | store.NotReady(..)
+                                | store.Drift(..)
+                                | store.LimitsDiffer(..)
+                                | store.Attached(..)
+                                | store.Stream(..)
+                                | store.Latched(..)
+                                | store.UnsupportedDescribeVersion(..)
+                                | store.PlanMismatch(..)
+                                | store.ValidationFailed(..)
+                                | store.NewStore(..)
+                                | store.WindowsBacked(..)
+                                | store.WindowOpen(..)
+                                | store.IndexRevision(..),
+                            None | Some(..),
+                        )
+                            | store.After(..),
+                    ),
+            )
+                | Error(..) => return false,
         }
         result.unwrap(release_stream_admit(mut db, stream_name, p))
         let retry = result.unwrap(admit(mut db, stream_name, p, request))
@@ -1919,9 +2015,33 @@ pub fn law_call_reserve(c: Clock) -> bool waits {
                 Ok(Committed(receipt)) => if receipt.reply != types.key_word(2) {
                     return false
                 },
-                _ => return false,
+                Ok(
+                    store.Committed(..)
+                        | store.Kept(..)
+                        | store.Failed(..)
+                        | store.NoRoom(..)
+                        | Parked(..),
+                )
+                    | Error(..) => return false,
             },
-            _ => return false,
+            Ok(
+                Ok(
+                    store.Committed(..)
+                        | store.Kept(..)
+                        | store.Failed(
+                            _,
+                            store.Raised(..)
+                                | store.OutOfSteps(..)
+                                | store.OutOfBytes(..)
+                                | store.Conflict(..)
+                                | store.ReplyMax(..),
+                        )
+                        | store.NoRoom(..)
+                        | Parked(..),
+                )
+                    | Error(..),
+            )
+                | Error(..) => return false,
         }
     }
     let admission = result.unwrap(admit(mut db, stream_name, 2, request))
@@ -1949,7 +2069,21 @@ pub fn law_call_reserve(c: Clock) -> bool waits {
         },
     ) {
         Ok(Failed(_, OutOfBytes(problem))) => problem.requested == 624 && problem.available == 48,
-        _ => false,
+        Ok(
+            store.Committed(..)
+                | store.Kept(..)
+                | store.Failed(
+                    _,
+                    store.Raised(..)
+                        | store.OutOfSteps(..)
+                        | store.OutOfBytes(..)
+                        | store.Conflict(..)
+                        | store.ReplyMax(..),
+                )
+                | store.NoRoom(..)
+                | Parked(..),
+        )
+            | Error(..) => false,
     }
     kept_inside && reserve_settles_pin(c, 10, plan) && reserve_settles_pin(c, 100000, plan)
 }
@@ -2021,7 +2155,8 @@ fn reserve_settles_pin(c: Clock, rows: u64, plan: Plan) -> bool waits {
         ) => receipt.reply == types.key_word(7)
             && settled_by_walk(db)
             && db.accounting.checkpointed == cut,
-        _ => false,
+        Ok(store.Committed(..) | store.Kept(..) | store.Failed(..) | store.NoRoom(..) | Parked(..))
+            | Error(..) => false,
     }
 }
 
