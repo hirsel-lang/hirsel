@@ -138,7 +138,8 @@ type UnitEntry {
 
 type ScopeLists {
     net_scopes: u64,
-    exec_scopes: u64
+    exec_scopes: u64,
+    env_scopes: u64
 }
 
 type NetDenials {
