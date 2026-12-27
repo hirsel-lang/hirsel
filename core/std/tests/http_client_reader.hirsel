@@ -2572,15 +2572,38 @@ fn http_client_keep_alive_zero_alloc_reuse(tasks: Tasks) waits {
     assert(ok)
 }
 
+// When the duplex response is ready: before the upload sends anything, once its
+// last chunk has arrived, or once the first write after its head has failed.
+type DuplexReply: send = Early | AfterUpload | AfterCut
+
 type DuplexConnScript: send {
     recvs: List[Bytes],
-    fail_send_at: u64,
-    ready_after_sends: u64
+    reply: DuplexReply
+}
+
+// The first exchange has no body, so the upload's head ends at the second blank line.
+fn upload_head_arrived(sent: Bytes) -> bool {
+    let mut heads = 0u64
+    for i in 4u64 ..= list.len(sent) {
+        if list.slice(sent, i - 4, i) == b"\r\n\r\n" {
+            heads += 1
+        }
+    }
+    heads >= 2
+}
+
+fn duplex_reply_ready(reply: DuplexReply, sent: Bytes, cut: bool) -> bool {
+    match reply {
+        Early => true,
+        AfterUpload => list.ends_with(sent, b"\r\n0\r\n\r\n"),
+        AfterCut => cut,
+    }
 }
 
 fn serve_duplex_net(take port: Served[NetOp], take conns: List[DuplexConnScript]) waits {
     let mut served = take port
-    let mut send_counts: List[u64] = list.new()
+    let mut sent: List[Bytes] = list.new()
+    let mut cut: List[bool] = list.new()
     let mut seg_idx: List[u64] = list.new()
     let mut seg_at: List[u64] = list.new()
     let mut held_ready: List[Option[Call[NetOp]]] = list.new()
@@ -2591,7 +2614,8 @@ fn serve_duplex_net(take port: Served[NetOp], take conns: List[DuplexConnScript]
             Connect(..) => {
                 let id = next_id
                 next_id += 1
-                list.push(mut send_counts, 0u64)
+                list.push(mut sent, list.new())
+                list.push(mut cut, false)
                 list.push(mut seg_idx, 0u64)
                 list.push(mut seg_at, 0u64)
                 list.push(mut held_ready, None)
@@ -2606,15 +2630,25 @@ fn serve_duplex_net(take port: Served[NetOp], take conns: List[DuplexConnScript]
                 if p + t == 0 {
                     let _ = provide.reply(mut served, take c, provide.net_reply(Count(0)))
                 } else {
-                    let count = send_counts[idx] + 1
-                    let _ = list.set(mut send_counts, idx, count)
-                    let fail_at = conns[idx].fail_send_at
-                    if fail_at != 0 && count >= fail_at {
+                    let failed = match conns[idx].reply {
+                        AfterCut => upload_head_arrived(sent[idx]),
+                        Early | AfterUpload => false,
+                    }
+                    if failed {
+                        cut[idx] = true
                         let _ = provide.reply(mut served, take c, provide.net_reply(Failed(Reset)))
                     } else {
+                        let mut chunk: Bytes = list.with_capacity(p + t)
+                        if p > 0 {
+                            provide.payload(c, 1, mut chunk)
+                        }
+                        if t > 0 {
+                            provide.payload(c, 2, mut chunk)
+                        }
+                        list.append(mut sent[idx], chunk)
                         let _ = provide.reply(mut served, take c, provide.net_reply(Count(p + t)))
                     }
-                    if count >= conns[idx].ready_after_sends {
+                    if duplex_reply_ready(conns[idx].reply, sent[idx], cut[idx]) {
                         let waiting = replace(mut held_ready[idx], None)
                         if let Some(take ready_call) = take waiting {
                             let _ = provide.reply(
@@ -2628,7 +2662,7 @@ fn serve_duplex_net(take port: Served[NetOp], take conns: List[DuplexConnScript]
             },
             Ready(socket: id) => {
                 let idx = id - 1
-                if send_counts[idx] >= conns[idx].ready_after_sends {
+                if duplex_reply_ready(conns[idx].reply, sent[idx], cut[idx]) {
                     let _ = provide.reply(mut served, take c, provide.net_reply(Done))
                 } else {
                     let _ = replace(mut held_ready[idx], Some(take c))
@@ -2947,19 +2981,19 @@ fn http_client_duplex_exchange2_all_fates(tasks: Tasks) waits {
     list.push(mut r0, b"HTTP/1.1 204 No Content\r\n\r\n")
     list.push(mut r0, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nd2ok")
     list.push(mut r0, b"HTTP/1.1 204 No Content\r\n\r\n")
-    list.push(mut conns, DuplexConnScript(recvs: take r0, fail_send_at: 0, ready_after_sends: 5))
+    list.push(mut conns, DuplexConnScript(recvs: take r0, reply: AfterUpload))
     let mut r1: List[Bytes] = list.with_capacity(2)
     list.push(mut r1, b"HTTP/1.1 204 No Content\r\n\r\n")
     list.push(mut r1, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
-    list.push(mut conns, DuplexConnScript(recvs: take r1, fail_send_at: 0, ready_after_sends: 5))
+    list.push(mut conns, DuplexConnScript(recvs: take r1, reply: AfterUpload))
     let mut r2: List[Bytes] = list.with_capacity(2)
     list.push(mut r2, b"HTTP/1.1 204 No Content\r\n\r\n")
     list.push(mut r2, b"HTTP/1.1 413 Too Large\r\nContent-Length: 5\r\n\r\nearly")
-    list.push(mut conns, DuplexConnScript(recvs: take r2, fail_send_at: 0, ready_after_sends: 0))
+    list.push(mut conns, DuplexConnScript(recvs: take r2, reply: Early))
     let mut r3: List[Bytes] = list.with_capacity(2)
     list.push(mut r3, b"HTTP/1.1 204 No Content\r\n\r\n")
     list.push(mut r3, b"HTTP/1.1 413 Too Large\r\n\r\ncut")
-    list.push(mut conns, DuplexConnScript(recvs: take r3, fail_send_at: 3, ready_after_sends: 3))
+    list.push(mut conns, DuplexConnScript(recvs: take r3, reply: AfterCut))
 
     let (take world, c) = std.sim.world.new(1, 0, 0)
     let (n, take port) = provide.net(bytes 65536)
