@@ -120,6 +120,11 @@ fn signed_key_upserts_match_an_ordered_list() {
 }
 
 @test
+fn byte_key_upserts_match_an_ordered_list() {
+    upsert_model_holds("u8", "let n: u8 = int.narrow(i * 37 % 256)\n n")
+}
+
+@test
 fn text_key_upserts_match_an_ordered_list() {
     upsert_model_holds("String", "\"key-\\(i)\"")
 }
@@ -131,6 +136,10 @@ const UPSERT_COUNT: String =
     #|fn put(mut m: Map[u64, u64], key: u64, v: u64) { map.insert(mut m, key, v) }
     #|fn read(m: Map[u64, u64], key: u64) -> u64 { option.unwrap_or(option.copied(map.get(m, key)), 0) }
     #|fn gone(mut m: Map[u64, u64], key: u64) -> bool { option.is_some(map.remove(mut m, key)) }
+    #|fn has(m: Map[u64, u64], key: u64) -> bool { map.contains(m, key) }
+    #|fn change(mut m: Map[u64, u64], key: u64) -> u64 {
+    #|    option.unwrap_or(map.update(mut m, key, scoped fn(mut n: u64) -> u64 { n += 1000; n }), 0)
+    #|}
     #|
 
 // `read` borrows the map, so it takes the word that the cell `m` holds.
@@ -210,10 +219,165 @@ fn an_upsert_never_reuses_a_removed_or_foreign_home_bucket() {
     assert(rn_load(vm, rn_load(vm, m) + 8) == 1)
 }
 
-// Bumping a key that sits in its home bucket must take neither a call of the
-// callback nor the setup of the full walk.
+// Each pair shares its 32 low hash bits, so only a comparison of the keys tells the two apart.
+const UPSERT_TWINS: Inline[u64, 4] = [157408, 232812, 243341, 299525]
+
+// Every operation, on keys that crowd two neighbouring buckets, against the rows that must be
+// there: in the shared empty map, over removed buckets, in a drained map, and past promotion.
 @test
-fn counting_a_present_key_skips_the_walk_and_the_callback_call() {
+fn crowded_keys_are_found_updated_and_removed_like_a_list_of_rows() {
+    let (_, take bodies) = result.unwrap(encode_map_program(UPSERT_COUNT))
+    let mut keys: List[u64] = []
+    for key in UPSERT_TWINS {
+        assert(upsert_hash(key) & 15 == 6)
+        list.push(mut keys, key)
+    }
+    assert(upsert_hash(keys[0]) & 0xFFFFFFFF == upsert_hash(keys[1]) & 0xFFFFFFFF)
+    assert(upsert_hash(keys[2]) & 0xFFFFFFFF == upsert_hash(keys[3]) & 0xFFFFFFFF)
+    let mut n = 0u64
+    while list.len(keys) < 8 {
+        if upsert_hash(n) & 15 == 6 + list.len(keys) % 2 {
+            list.push(mut keys, n)
+        }
+        n += 1
+    }
+    for strong in [false, true] {
+        let mut vm = upsert_vm(200000000)
+        let m = rn_alloc_words(mut vm, [native.EMPTY_MAP])
+        let mut others = 0u64
+        if strong {
+            n = 1000000
+            while others < 200 {
+                if upsert_hash(n) & 1023 == 5 {
+                    assert(rn_body(mut vm, bodies, 1, [m, n, n]) != None)
+                    others += 1
+                }
+                n += 1
+            }
+            assert(rn_load(vm, rn_load(vm, m) + 24) & UPSERT_MODE == 0)
+        }
+        let mut rows: List[Option[u64]] = [None; 8]
+        let mut seed = 5u64
+        for turn in 0u64 .. 240 {
+            for i in 0u64 .. 8 {
+                let held = rn_load(vm, m)
+                let there = if option.is_some(rows[i]) {
+                    1u64
+                } else {
+                    0
+                }
+                assert(rn_body(mut vm, bodies, 4, [held, keys[i]]) == Some([there]))
+                assert(
+                    upsert_read(mut vm, bodies, m, keys[i]) == Some([option.unwrap_or(rows[i], 0)]),
+                )
+            }
+            let i = upsert_step(mut seed) % 8
+            let op = upsert_step(mut seed) % 6
+            // Every other stretch removes more than it adds, so the map runs empty.
+            if op < 1 + turn / 40 % 2 * 3 {
+                let there = if option.is_some(rows[i]) {
+                    1u64
+                } else {
+                    0
+                }
+                assert(rn_body(mut vm, bodies, 3, [m, keys[i]]) == Some([there]))
+                rows[i] = None
+            } else if op == 5 {
+                let want = match rows[i] {
+                    Some(v) => v + 1000,
+                    None => 0,
+                }
+                assert(rn_body(mut vm, bodies, 5, [m, keys[i]]) == Some([want]))
+                if want != 0 {
+                    rows[i] = Some(want)
+                }
+            } else if op == 4 {
+                assert(rn_body(mut vm, bodies, 0, [m, keys[i]]) != None)
+                rows[i] = Some(option.unwrap_or(rows[i], 0) + 1)
+            } else {
+                assert(rn_body(mut vm, bodies, 1, [m, keys[i], turn + 1]) != None)
+                rows[i] = Some(turn + 1)
+            }
+            let mut live = others
+            for row in rows {
+                if option.is_some(row) {
+                    live += 1
+                }
+            }
+            let ptr = rn_load(vm, m)
+            assert(ptr == native.EMPTY_MAP || rn_load(vm, ptr + 8) == live)
+        }
+    }
+}
+
+// A row of `u64` and `String` takes 40 bytes with its hash and 8 for its buckets, so growth to 4, 8
+// and 16 rows asks for 192, 384 and 768 while the smaller table is still held. The refusal must name
+// those amounts, and the machine fails when an item or a row is released twice.
+@test
+fn a_growth_the_budget_refuses_names_its_size_and_releases_every_row() {
+    let code =
+        #|fn fill(limit: u64) -> u64 {
+        #|    let ran = isolate(fn() -> u64 {
+        #|        let mut items: List[String] = []
+        #|        for i in 0u64 .. 12 { list.push(mut items, "item \(i)") }
+        #|        let r = bound bytes limit {
+        #|            let mut m: Map[KEY, String] = map.new()
+        #|            for i in 0u8 .. 12 {
+        #|                let key: KEY = int.widen(i)
+        #|                let item = option.unwrap(list.pop(mut items))
+        #|                map.OP
+        #|            }
+        #|            let mut n = 0u64
+        #|            for (key, item) in m {
+        #|                if item != "item \(11 - key)" { return 1 }
+        #|                n += 1
+        #|            }
+        #|            n
+        #|        }
+        #|        match r { Ok(n) => n, Error(_) => 2 }
+        #|    })
+        #|    let causes = match result.unwrap(take ran) {
+        #|        Ok(n) => return n,
+        #|        Error(take causes) => causes,
+        #|    }
+        #|    for cause in causes {
+        #|        if let Capacity(c) = cause.kind { return c.requested * 10000 + c.available }
+        #|    }
+        #|    3
+        #|}
+        #|fn main() -> u64 { fill(LIMIT) }
+        #|
+    for op in [
+        "insert(mut m, key, take item)",
+        "update_or_insert(mut m, key, take item, fn(mut s: String) { string.push(mut s, \"\") })",
+    ] {
+        for (
+            limit,
+            want,
+        ) in [
+            (191u64, 1920191u64),
+            (192u64, 3840000u64),
+            (575u64, 3840383u64),
+            (576u64, 7680192u64),
+            (1151u64, 7680767u64),
+            (1152u64, 12u64),
+        ] {
+            let program = swap(swap(swap(code, "map.OP", "map.\(op)"), "KEY", "u64"), "KEY", "u64")
+            let ran = rn_run(swap(program, "LIMIT", "\(limit)"))
+            let got = match ran.result {
+                Some(words) => words[0],
+                None => 0,
+            }
+            assert(
+                got == want && ran.leaked == 0, "\(op) in \(limit): \(got), leaked \(ran.leaked)",
+            )
+        }
+    }
+}
+
+// A present key in its home bucket must take neither a call nor the setup of the full walk.
+@test
+fn a_key_in_its_home_bucket_skips_the_walk_and_every_call() {
     let (_, take raws) = result.unwrap(encode_map_program(UPSERT_COUNT))
     let mut bodies: List[ir.Body] = []
     for raw in raws {
@@ -226,14 +390,28 @@ fn counting_a_present_key_skips_the_walk_and_the_callback_call() {
     }
     let mut vm = upsert_vm(1000000)
     let m = rn_alloc_words(mut vm, [native.EMPTY_MAP])
-    assert(rn_body(mut vm, bodies, 0, [m, 7]) != None)
-    let before = vm.fuel
-    assert(rn_body(mut vm, bodies, 0, [m, 7]) != None)
-    let spent = before - vm.fuel
-    assert(upsert_read(mut vm, bodies, m, 7) == Some([2]))
-    if spent > 60 {
-        fail("\(spent) instructions")
+    let key = 7u64
+    for other in key .. key + 3 {
+        assert(rn_body(mut vm, bodies, 1, [m, other, other]) != None)
     }
+    let held = rn_load(vm, m)
+    let calls: List[
+        (String, u64, List[u64], u64),
+    ] = [
+        ("upsert", 0, [m, key], 55),
+        ("insert", 1, [m, key, key], 50),
+        ("get", 2, [held, key], 54),
+        ("contains", 4, [held, key], 52),
+        ("update", 5, [m, key], 60),
+        ("remove", 3, [m, key], 96),
+    ]
+    for (name, body, args, most) in calls {
+        let before = vm.fuel
+        assert(rn_body(mut vm, bodies, body, args) != None)
+        let spent = before - vm.fuel
+        assert(spent <= most, "\(name): \(spent) instructions")
+    }
+    assert(upsert_read(mut vm, bodies, m, key) == Some([0]))
 }
 
 @test
