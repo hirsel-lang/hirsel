@@ -9,8 +9,12 @@ type TlsOp: plain + key =
     | OverPresenting
     | SealedSend
     | ServerName
+    | VerifiedName
     | AlpnOffers
     | Accept
+    | AcceptProfiled
+    | AcceptVerified
+    | AcceptVerifiedProfiled
     | Ticketed
     | EarlySecret
     | BinderKey
@@ -39,6 +43,12 @@ const NET_SPLIT: u16 = 25
 const TLS_SEND_SECRET: u16 = 29
 
 const TLS_ALPN_OFFERS: u16 = 210
+
+const TLS_ACCEPT_VERIFIED: u16 = 214
+
+const TLS_VERIFIED_NAME: u16 = 215
+
+const TLS_ACCEPT_PROFILED: u16 = 315
 
 const TLS_DERIVE: u16 = 229
 
@@ -70,8 +80,12 @@ fn tls_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[Tls
         "connect_over_presenting" => Some(OverPresenting),
         "send_secret" => Some(SealedSend),
         "server_name" => Some(ServerName),
+        "verified_name" => Some(VerifiedName),
         "alpn_offers" => Some(AlpnOffers),
         "accept" => Some(Accept),
+        "accept_profiled" => Some(AcceptProfiled),
+        "accept_verified" => Some(AcceptVerified),
+        "accept_verified_profiled" => Some(AcceptVerifiedProfiled),
         "accept_with_tickets" => Some(Ticketed),
         "early_secret" => Some(EarlySecret),
         "binder_key" => Some(BinderKey),
@@ -90,13 +104,13 @@ fn tls_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[Tls
     }
 }
 
-// A server name or ALPN offer list is a view in its Hello, so whoever reads it never releases it.
+// The Hello or write half owns these views.
 fn lent_name(m: source.syntax.Module, x: source.syntax.ExprId) -> bool {
     let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, x) else {
         return false
     }
     let op = tls_operation(m, f)
-    op == Some(ServerName) || op == Some(AlpnOffers)
+    op == Some(ServerName) || op == Some(VerifiedName) || op == Some(AlpnOffers)
 }
 
 // Keep the text `x` fails with or passes to a provider.
@@ -197,7 +211,7 @@ fn provider_rows(
     }
     if let Some(member) = tls_operation(m, f) {
         match member {
-            ServerName => {
+            ServerName | VerifiedName => {
                 let _ = text_layout(mut ids)
                 return Ok(())
             },
@@ -241,6 +255,9 @@ fn provider_rows(
                 | closed.OverPresenting
                 | closed.SealedSend
                 | closed.Accept
+                | closed.AcceptProfiled
+                | closed.AcceptVerified
+                | closed.AcceptVerifiedProfiled
                 | closed.Ticketed
                 | closed.ProfileCode
                 | closed.Validation
@@ -298,7 +315,8 @@ fn tls_call(
 ) -> Result[u32, Issue] {
     match member {
         SealedSend => sealed_send(m, c, ids, mut w, args, ty, output),
-        ServerName => server_name(m, c, ids, mut w, args),
+        ServerName => peer_name(m, c, ids, mut w, args, TLS_SERVER_NAME),
+        VerifiedName => peer_name(m, c, ids, mut w, args, TLS_VERIFIED_NAME),
         AlpnOffers => alpn_offers(m, c, ids, mut w, args, ty),
         EarlySecret | BinderKey | BinderFinishedKey | TicketPsk | ClientEarlyTraffic => {
             tls_derive_call(m, c, ids, mut w, x, args, ty, output, member)
@@ -365,10 +383,13 @@ fn tls_call(
         },
         closed.Unprofiled
             | closed.Profiled
+            | closed.AcceptProfiled
+            | closed.AcceptVerified
+            | closed.AcceptVerifiedProfiled
             | closed.Over
             | closed.Presenting
             | closed.PresentingProfiled
-            | closed.OverPresenting => tls_connect(m, c, ids, mut w, args, ty, output, member),
+            | closed.OverPresenting => tls_handshake(m, c, ids, mut w, args, ty, output, member),
     }
 }
 
@@ -394,13 +415,13 @@ fn alpn_offers(
     Ok(offers)
 }
 
-// The provider points an empty text at the name that the Hello holds.
-fn server_name(
+fn peer_name(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
     args: source.syntax.Range,
+    host: u16,
 ) -> Result[u32, Issue] {
     let mut row: List[(u64, u32)] = ir.empty_list()
     host_arguments(m, c, ids, mut w, args, mut row)?
@@ -408,7 +429,7 @@ fn server_name(
     ir.map_insert(mut w.homes, at, false)
     let name = empty_sequence(mut w, at, ids.text)
     ir.push(mut row, (HOST_TEXT, name))
-    let _ = host_request(mut w, TLS_SERVER_NAME, row)?
+    let _ = host_request(mut w, host, row)?
     Ok(name)
 }
 
@@ -455,13 +476,14 @@ fn sealed_send(
 
 // The trust choice crosses as its case and the bytes of its roots, which
 // are empty for the system's.
-fn trust_words(
+fn handshake_choice(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
     v: u32,
     ty: u32,
+    buffer: u32,
 ) -> Result[(u32, u32), Issue] {
     let Some(layout) = declared(c, ids, ty) else {
         return Error(Layout(ty))
@@ -469,8 +491,8 @@ fn trust_words(
     let at = declared_place(mut w, 1, v, layout.row)
     let case = selector(mut w, at)?
     let (octet, _) = try_narrow(mut w, case, types.U8)?
-    let none = empty_sequence(mut w, check.NONE, 0)
-    let mut roots = scalar_join(None, pointer(mut w, 0))
+    let none = empty_sequence(mut w, check.NONE, buffer)
+    let mut roots = scalar_join(None, pointer(mut w, buffer))
     let given = block(mut w)
     let system = block(mut w)
     let one = literal(mut w, types.U32, 1)?
@@ -478,7 +500,7 @@ fn trust_words(
     split(mut w, named, given, system)
     start(mut w, given, 0)
     let held = field_place(c, ids, mut w, at, 1, 0, layout_fields(m, c, ty, 1)[0])?
-    let lent = address_of(mut w, held, 0)
+    let lent = address_of(mut w, held, buffer)
     leg(mut w, mut roots, lent)?
     start(mut w, system, 0)
     leg(mut w, mut roots, none)?
@@ -492,7 +514,7 @@ fn receipt_bits(mut w: Writer, word: u32, shift: u64, mask: u64) -> Result[u32, 
     combine(mut w, 7, types.U64, turned, kept)
 }
 
-fn tls_connect(
+fn tls_handshake(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
@@ -505,27 +527,47 @@ fn tls_connect(
     let mark = list.len(w.owned_text)
     let mut inputs: List[HostInput] = ir.empty_list()
     let first = check.low(args)
-    let named: u64 = match member {
-        Profiled => 5,
-        PresentingProfiled => 7,
-        _ => 0,
+    let (host, at, named) = match member {
+        Unprofiled => (TLS_CONNECT, 3u64, 0u64),
+        Profiled => (TLS_CONNECT, 3u64, 5u64),
+        Presenting => (TLS_CONNECT_PRESENTING, 3u64, 0u64),
+        PresentingProfiled => (TLS_CONNECT_PRESENTING, 3u64, 7u64),
+        Over => (TLS_CONNECT_OVER, 4u64, 0u64),
+        OverPresenting => (TLS_CONNECT_OVER_PRESENTING, 4u64, 0u64),
+        AcceptProfiled => (TLS_ACCEPT_PROFILED, 0u64, 4u64),
+        AcceptVerified => (TLS_ACCEPT_VERIFIED, 5u64, 0u64),
+        AcceptVerifiedProfiled => (TLS_ACCEPT_VERIFIED, 5u64, 7u64),
+        Accept
+            | Ticketed
+            | ServerName
+            | VerifiedName
+            | AlpnOffers
+            | SealedSend
+            | EarlySecret
+            | BinderKey
+            | BinderFinishedKey
+            | Binder
+            | VerifyBinder
+            | ResumptionMaster
+            | HandshakePsk
+            | TicketPsk
+            | ClientEarlyTraffic
+            | QuicEarlyKeys
+            | ProfileCode
+            | Validation
+            | CredentialAlgorithms => return Error(Layout(ty)),
     }
     let profiled = named != 0
-    let at: u64 = if member == Over || member == OverPresenting {
-        4
-    } else {
-        3
-    }
-    let trust = c.types[int.widen(m.args[first + at].value.index)]
-    let Some(trust_layout) = declared(c, ids, trust) else {
-        return Error(Layout(trust))
-    }
     for k in first .. check.high(args) {
         let arg = m.args[k]
         ir.push(
             mut inputs,
-            if k == first + at {
-                Fields(lent_operand(m, c, ids, mut w, arg.value, trust_layout.row)?)
+            if at != 0 && k == first + at {
+                let choice = c.types[int.widen(arg.value.index)]
+                let Some(layout) = declared(c, ids, choice) else {
+                    return Error(Layout(choice))
+                }
+                Fields(lent_operand(m, c, ids, mut w, arg.value, layout.row)?)
             } else {
                 host_input(m, c, ids, mut w, arg)?
             },
@@ -537,13 +579,29 @@ fn tls_connect(
     for k in 0u64 .. list.len(inputs) {
         let arg = m.args[first + k]
         let site: u64 = int.widen(arg.value.index)
-        if k == at {
+        if at != 0 && k == at {
             let Fields(v) = inputs[k] else {
-                return Error(Layout(trust))
+                return Error(Layout(c.types[site]))
             }
-            let (octet, roots) = trust_words(m, c, ids, mut w, v, trust)?
+            let identity = host == TLS_ACCEPT_VERIFIED
+            let buffer = if identity {
+                ids.text
+            } else {
+                0u32
+            }
+            let (octet, data) = handshake_choice(m, c, ids, mut w, v, c.types[site], buffer)?
             ir.push(mut row, (HOST_WORD, octet))
-            ir.push(mut row, (HOST_BUFFER, roots))
+            ir.push(
+                mut row,
+                (
+                    if identity {
+                        HOST_TEXT
+                    } else {
+                        HOST_BUFFER
+                    },
+                    data,
+                ),
+            )
         } else if k == named && profiled {
             let Octet(v) = inputs[k] else {
                 return Error(Layout(c.types[site]))
@@ -573,16 +631,7 @@ fn tls_connect(
     }
     let to = address_of(mut w, receipt, ir.dup(place_row))
     ir.push(mut row, (HOST_PLACE, to))
-    let out = host_request(
-        mut w,
-        match member {
-            Over => TLS_CONNECT_OVER,
-            Presenting | PresentingProfiled => TLS_CONNECT_PRESENTING,
-            OverPresenting => TLS_CONNECT_OVER_PRESENTING,
-            _ => TLS_CONNECT,
-        },
-        row,
-    )?
+    let out = host_request(mut w, host, row)?
     release_text(mut w, mark)
     tls_stream(m, c, ids, mut w, ty, output, member, out, receipt, profile)
 }
@@ -625,7 +674,7 @@ fn tls_stream(
     let peer = field_place(c, ids, mut w, stream, 0, 2, peer_ty)?
     if member == Accept || member == Ticketed {
         selected_protocol(c, ids, mut w, peer, out.extra)?
-    } else if member == Profiled || member == PresentingProfiled {
+    } else if profile != check.NONE {
         let word = read(mut w, receipt, types.U64)?
         peer_evidence(m, c, ids, mut w, peer, peer_ty, out, profile, word)?
     } else {
