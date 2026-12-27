@@ -183,3 +183,131 @@ fn recursive_result_cases_match_full_returns_and_keep_refusals() {
     assert(full.result == Some([107u64]) && full.out == "d|d" && full.leaked == 0)
     assert(actual.result == full.result && actual.out == full.out && actual.leaked == 0)
 }
+
+// A generator that may hold others, behind a closure that captured them in a `holder`. Another
+// closure of the same type captured owners of its own, which hold no generator but whose release
+// can fail.
+fn nested_closures(holder: String) -> String {
+    let types =
+        #|type Gen { draw: own fn(u64) -> u64 }
+        #|fn look(q: Receiver[u64]) {}
+        #|fn seen(s: String) {}
+        #|fn hold(take q: Receiver[u64]) -> own fn() { fn() { look(q) } }
+        #|fn queued(item: u64) -> Receiver[u64] {
+        #|    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(1)
+        #|    let _ = channel.try_send(to, item)
+        #|    take from
+        #|}
+        #|fn plain(n: u64) -> Gen { Gen(draw: fn(x: u64) -> u64 { x + n }) }
+        #|fn wrap(take tag: String, take f: own fn(), take q: Receiver[u64], take g: own fn()) -> Gen {
+        #|    Gen(draw: fn(x: u64) -> u64 {
+        #|        f()
+        #|        look(q)
+        #|        g()
+        #|        seen(tag)
+        #|        x
+        #|    })
+        #|}
+        #|
+    "\(types)fn peek(arms: \(holder)) {}\nfn choice(take arms: \(holder)) -> Gen { Gen(draw: fn(x: u64) -> u64 { peek(arms)\n x }) }\n"
+}
+
+fn nested_holders() -> List[(String, String)] {
+    [
+        ("List[Gen]", "[plain(1), made(), choice([made(), plain(2)]), plain(3)]"),
+        ("Option[Box[Gen]]", "Some(box.new(choice(Some(box.new(made())))))"),
+        (
+            "Map[u64, Gen]",
+            "{ let mut m: Map[u64, Gen] = map.new()\n let _ = map.insert(mut m, 1, made())\n let _ = map.insert(mut m, 2, plain(2))\n take m }",
+        ),
+        ("(List[Gen], List[Gen])", "([made()], [plain(1), made()])"),
+    ]
+}
+
+// The walk of a holder must not go through the release of the closure's type, which also ends
+// the generators that hold more of them.
+@test
+fn a_release_walk_ends_other_closures_without_a_way_back_to_itself() -> Result[(), ()] {
+    let made =
+        "fn made() -> Gen { wrap(clone(\"a\"), hold(queued(1)), queued(1), hold(queued(1))) }\n"
+    for (holder, value) in nested_holders() {
+        task_root_lowers(
+            "\(nested_closures(holder))\(made)pub fn main(t: Tasks) -> Result[(), Exit] waits { let _ = choice(\(value))\n Ok(()) }\n",
+        )?
+    }
+    Ok(())
+}
+
+// Whichever of the captures fails to end, all the others end and so does the rest of the holder.
+@test
+fn a_failing_capture_of_another_closure_ends_all_that_a_clean_one_does() {
+    let main =
+        "fn probe(take last: Note, take held: Gen) {}\nfn main(out: Stdout) -> u64 waits { probe(note(out, \"z\"), choice(VALUE))\n 9 }\n"
+    for (holder, value) in nested_holders() {
+        for failing in 0u64 .. 8 {
+            let a = 1 - failing % 2
+            let b = 1 - failing / 2 % 2
+            let d = 1 - failing / 4
+            let made = "fn made() -> Gen { wrap(clone(\"a\"), hold(queued(\(a))), queued(\(b)), hold(queued(\(d)))) }\n"
+            let ran = rn_run(
+                "\(rn_note())\(nested_closures(holder))\(made)\(swap(main, "VALUE", value))",
+            )
+            let expected: Option[List[u64]] = if failing == 0 {
+                Some([9u64])
+            } else {
+                None
+            }
+            if ran.result != expected || ran.out != "z" || ran.leaked != 0 {
+                fail("\(holder), \(failing): wrote \(ran.out), \(ran.leaked) left")
+            }
+        }
+    }
+}
+
+// FAIL-17 still refuses generated code that calls itself through another body without a check.
+@test
+fn a_generated_release_that_leads_back_to_its_caller_is_refused() -> Result[(), ()] {
+    let main =
+        "fn made() -> Gen { wrap(clone(\"a\"), hold(queued(1)), queued(1), hold(queued(1))) }\npub fn main(t: Tasks) -> Result[(), Exit] waits { let _ = choice([made(), plain(1)])\n Ok(()) }\n"
+    let (m, c) = st_check_source("\(nested_closures("List[Gen]"))\(main)")?
+    let mut s = native.session()
+    let mut trace = native.walk()
+    let object = Some((0u64, member.X86_64Linux, true, false))
+    let grants: List[(u32, u64, bool, bool)] = [(types.TASKS, 0u64, false, false)]
+    let (batch, proved) = match native.linked_members(mut s, m, c, object, grants, mut trace) {
+        Ok(take linked) => take linked,
+        Error(why) => fail(why),
+    }
+    let members = clone(direct_check.proved(proved))
+    let mut graph = native.StackGraph(roles: [], callbacks: [], cleaning: [])
+    let bodies = native.stack_graph(m, c, batch.next, members, mut graph)
+    assert(result.is_ok(stack_proof.prove(bodies)))
+    let mut closed = 0u64
+    for i in 0u64 .. list.len(bodies) {
+        // Generated code calls neither the start routine nor a callback by name.
+        let member.Function(_) = members[i].header.origin else {
+            continue
+        }
+        if bodies[i].callback {
+            continue
+        }
+        for callee in bodies[i].calls {
+            if callee == i || bodies[i].checked || bodies[callee].checked {
+                continue
+            }
+            let mut back = clone(members)
+            let mut r = data_ref(member.CallRel32, 0, 0)
+            r.target = members[i].header.origin
+            list.push(mut back[callee].refs, r)
+            let mut again = native.StackGraph(roles: [], callbacks: [], cleaning: [])
+            let around = native.stack_graph(m, c, batch.next, back, mut again)
+            if let Error(stack_proof.Cycle(..)) = stack_proof.prove(around) {
+                closed += 1
+            } else {
+                fail("an unchecked cycle of \(i) and \(callee) was accepted")
+            }
+        }
+    }
+    assert(closed > 0)
+    Ok(())
+}
