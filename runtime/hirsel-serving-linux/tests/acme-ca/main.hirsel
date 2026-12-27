@@ -1,0 +1,372 @@
+// A private ACME CA (RFC 8555) on loopback, for the `certs` suite: `acme-ca PORT HTTP_PORT`.
+// It writes its site root and its issuing root to `ca.pem` and prints one line for each order, validation and
+// certificate. An exact name must answer http-01 on HTTP_PORT. A wildcard order is `ready` at
+// once, as RFC 8555 section 7.1.3 allows for an account the CA already trusts with the name.
+// The file `lifetime` holds the seconds a certificate lasts.
+type Order {
+    name: String,
+    proved: bool,
+    refused: bool,
+    chain: Bytes
+}
+
+type Ca {
+    base: String,
+    issuer: std.x509_build.Issuer,
+    nonce: u64,
+    orders: List[Order]
+}
+
+type Reply {
+    status: String,
+    location: String,
+    body: Bytes
+}
+
+fn between(text: String, open: String, close: String) -> Option[String] {
+    let (_, rest) = std.string.split_once(text, open)?
+    let (found, _) = std.string.split_once(rest, close)?
+    Some(string.from(found))
+}
+
+fn decoded(text: String) -> Bytes {
+    let mut raw: Bytes = []
+    if std.base64.decode_url(mut raw, string.as_bytes(text), false) {
+        raw
+    } else {
+        []
+    }
+}
+
+fn request(mut reader: ReadHalf, until: Until) -> Option[(String, String, Bytes)] waits {
+    let mut input: Bytes = list.with_capacity(std.http1.HEAD_MAX)
+    let mut head = std.http1.head()
+    let mut cursor = std.http1.cursor()
+    loop {
+        let room = std.http1.HEAD_MAX - list.len(input)
+        let Ok(n) = host.recv_bounded(mut reader, mut input, room, until) else {
+            return None
+        }
+        if n == 0 {
+            return None
+        }
+        match std.http1.resume(input, mut head, mut cursor) {
+            Complete => break,
+            Partial => continue,
+            Bad | TooLarge => return None,
+        }
+    }
+    let mut length = 0u64
+    for i in 0u64 .. head.count {
+        let f = head.fields[i]
+        if std.http1.equal_ascii(list.slice(input, f.name.start, f.name.end), b"content-length") {
+            let Ok(n) = int.parse_decimal_span(input, f.value.start, f.value.end, 1048576) else {
+                return None
+            }
+            length = n
+        }
+    }
+    let end = head.end + length
+    if list.len(input) < end {
+        let Ok(_) = std.net.read_exact_to(mut reader, mut input, end, until) else {
+            return None
+        }
+    }
+    let method = string.lossy_utf8_range(input, head.method.start, head.method.end)
+    let path = string.lossy_utf8_range(input, head.target.start, head.target.end)
+    Some((take method, take path, clone(list.slice(input, head.end, end))))
+}
+
+fn ok(body: String) -> Reply {
+    Reply(status: "200 OK", location: "", body: clone(string.as_bytes(body)))
+}
+
+fn problem(kind: String) -> Reply {
+    let mut out = ok("{\"type\":\"urn:ietf:params:acme:error:\(kind)\",\"detail\":\"acme-ca\"}")
+    out.status = "400 Bad Request"
+    out
+}
+
+fn order_text(ca: Ca, n: u64) -> String {
+    let order = ca.orders[n]
+    let status = if !list.is_empty(order.chain) {
+        "valid"
+    } else if order.refused {
+        "invalid"
+    } else if order.proved {
+        "ready"
+    } else {
+        "pending"
+    }
+    let certificate = if status == "valid" {
+        ",\"certificate\":\"\(ca.base)/cert/\(n)\""
+    } else {
+        ""
+    }
+    "{\"status\":\"\(status)\",\"identifiers\":[{\"type\":\"dns\",\"value\":\"\(order.name)\"}],\"authorizations\":[\"\(ca.base)/authz/\(n)\"],\"finalize\":\"\(ca.base)/finalize/\(n)\"\(certificate)}"
+}
+
+fn challenge_text(ca: Ca, n: u64) -> String {
+    let status = if ca.orders[n].proved {
+        "valid"
+    } else if ca.orders[n].refused {
+        "invalid"
+    } else {
+        "pending"
+    }
+    "{\"type\":\"http-01\",\"url\":\"\(ca.base)/chall/\(n)\",\"token\":\"acme-ca-token-\(n)\",\"status\":\"\(status)\"}"
+}
+
+fn authz_text(ca: Ca, n: u64) -> String {
+    let status = if ca.orders[n].proved {
+        "valid"
+    } else if ca.orders[n].refused {
+        "invalid"
+    } else {
+        "pending"
+    }
+    "{\"status\":\"\(status)\",\"identifier\":{\"type\":\"dns\",\"value\":\"\(ca.orders[n].name)\"},\"challenges\":[\(challenge_text(ca, n))]}"
+}
+
+// RFC 8555 section 8.3: the key authorization starts with the token, at the well-known path.
+fn proves(network: Net, name: String, n: u64, port: u16, until: Until) -> bool waits {
+    let Ok(take socket) = host.connect(network, std.net.localhost(port), until) else {
+        return false
+    }
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let head = "GET /.well-known/acme-challenge/acme-ca-token-\(n) HTTP/1.1\r\nHost: \(name)\r\nConnection: close\r\n\r\n"
+    if result.is_err(std.net.send_all(mut writer, string.as_bytes(head), b"", until)) {
+        return false
+    }
+    let mut got: Bytes = []
+    while let Ok(size) = host.recv_bounded(mut reader, mut got, 4096, until) {
+        if size == 0 || list.len(got) > 16384 {
+            break
+        }
+    }
+    let text = string.lossy_utf8_range(got, 0, list.len(got))
+    string.starts_with(text, "HTTP/1.1 200")
+        && option.is_some(std.string.split_once(text, "\r\n\r\nacme-ca-token-\(n)."))
+}
+
+// The P-256 point in the request's SubjectPublicKeyInfo (RFC 5480).
+fn public_point(csr: Bytes) -> Option[Bytes] {
+    let mark = b"\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00"
+    let size = list.len(mark)
+    let mut at = 0u64
+    while at + size + 65 <= list.len(csr) {
+        if list.slice(csr, at, at + size) == mark {
+            return Some(clone(list.slice(csr, at + size, at + size + 65)))
+        }
+        at += 1
+    }
+    None
+}
+
+fn issue(ca: Ca, n: u64, csr: Bytes, seconds: u64, r: Random, clock: Clock) -> Option[Bytes] {
+    let public = public_point(csr)?
+    let now = host.wall_ms(clock) / 1000 * 1000
+    let from = std.time.from_unix_ms(now - 1000)?
+    let until = std.time.from_unix_ms(now + seconds * 1000)?
+    let name = ca.orders[n].name
+    let mut der: Bytes = []
+    if result
+        .is_err(std.x509_build.leaf_p256(
+        mut der,
+        ca.issuer,
+        r,
+        public,
+        n + 100,
+        name,
+        [Dns(clone(name))],
+        from,
+        until,
+    )) {
+        return None
+    }
+    let mut pem: Bytes = []
+    if result.is_err(std.pem.write(mut pem, Certificate, der, 65536)) {
+        return None
+    }
+    Some(take pem)
+}
+
+fn answer(
+    mut ca: Ca,
+    method: String,
+    path: String,
+    body: Bytes,
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    network: Net,
+    out: Stdout,
+    http_port: u16,
+    until: Until,
+) -> Reply waits {
+    let base = clone(ca.base)
+    if path == "/dir" {
+        return ok(
+            "{\"newNonce\":\"\(base)/nonce\",\"newAccount\":\"\(base)/account\",\"newOrder\":\"\(base)/order\"}",
+        )
+    }
+    if path == "/nonce" {
+        return ok("")
+    }
+    let text = string.lossy_utf8_range(body, 0, list.len(body))
+    let raw = decoded(option.unwrap_or(between(text, "\"payload\":\"", "\""), ""))
+    let payload = string.lossy_utf8_range(raw, 0, list.len(raw))
+    if path == "/account" {
+        let mut made = ok("{\"status\":\"valid\"}")
+        made.status = "201 Created"
+        made.location = "\(base)/account/1"
+        return made
+    }
+    if path == "/order" {
+        let Some(take name) = between(payload, "\"value\":\"", "\"") else {
+            return problem("malformed")
+        }
+        let wildcard = string.starts_with(name, "*.")
+        let n = list.len(ca.orders)
+        let _ = stdout.write(out, "order \(n) \(name)\n")
+        list.push(
+            mut ca.orders,
+            Order(name: take name, proved: wildcard, refused: false, chain: []),
+        )
+        let mut made = ok(order_text(ca, n))
+        made.status = "201 Created"
+        made.location = "\(base)/order/\(n)"
+        return made
+    }
+    let Some((_, rest)) = std.string.split_once(path, "/") else {
+        return problem("malformed")
+    }
+    let Some((kind, number)) = std.string.split_once(rest, "/") else {
+        return problem("malformed")
+    }
+    let Ok(n) = int.parse::[u64](number) else {
+        return problem("malformed")
+    }
+    if n >= list.len(ca.orders) {
+        return problem("malformed")
+    }
+    if kind == "order" {
+        return ok(order_text(ca, n))
+    }
+    if kind == "authz" {
+        return ok(authz_text(ca, n))
+    }
+    if kind == "chall" {
+        if payload == "{}" && !ca.orders[n].proved {
+            let name = clone(ca.orders[n].name)
+            let proved = proves(network, name, n, http_port, until)
+            ca.orders[n].proved = proved
+            ca.orders[n].refused = !proved
+            let _ = stdout.write(out, "http-01 \(n) \(name) \(proved)\n")
+        }
+        return ok(challenge_text(ca, n))
+    }
+    if kind == "finalize" {
+        if !ca.orders[n].proved || !list.is_empty(ca.orders[n].chain) {
+            return problem("orderNotReady")
+        }
+        let csr = decoded(option.unwrap_or(between(payload, "\"csr\":\"", "\""), ""))
+        let mut lifetime = 86400u64
+        let mut held: Bytes = []
+        if result.is_ok(std.file.read(d, mut held, "lifetime")) {
+            let written = string.lossy_utf8_range(held, 0, list.len(held))
+            lifetime = result.unwrap_or(int.parse::[u64](std.string.trim(written)), 86400)
+        }
+        let Some(take chain) = issue(ca, n, csr, lifetime, random, clock) else {
+            return problem("badCSR")
+        }
+        ca.orders[n].chain = take chain
+        let _ = stdout.write(out, "issued \(n) \(ca.orders[n].name) \(lifetime)s\n")
+        return ok(order_text(ca, n))
+    }
+    if kind == "cert" && !list.is_empty(ca.orders[n].chain) {
+        return Reply(status: "200 OK", location: "", body: clone(ca.orders[n].chain))
+    }
+    problem("malformed")
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    network: Net,
+) -> Result[(), Exit] waits {
+    let port = result.unwrap(int.parse::[u16](option.unwrap(args.get(argv, 0))))
+    let http_port = result.unwrap(int.parse::[u16](option.unwrap(args.get(argv, 1))))
+    let now = host.wall_ms(clock) / 1000 * 1000
+    let from = option.unwrap(std.time.from_unix_ms(now - 3600000))
+    let to = option.unwrap(std.time.from_unix_ms(now + 86400000))
+    let mut site = result.unwrap(std.https.run_ca(random, "Private test CA site", from, to))
+    let mut public: Bytes = []
+    let key = result.unwrap(secret.sign_key(P256, random, "sign(p256)", mut public))
+    let issuer = std.x509_build.Issuer(
+        key: take key,
+        public: take public,
+        common_name: "Private test CA",
+    )
+    let mut root: Bytes = []
+    result.unwrap(std.x509_build.ca_p256(mut root, issuer, random, 1, from, to))
+    let mut pem: Bytes = []
+    std.https.push_roots(mut pem, site)
+    result.unwrap(std.pem.write(mut pem, Certificate, root, 65536))
+    result.unwrap(std.file.write(d, "ca.pem", pem))
+    let identity = result
+        .unwrap(std.https.issue(
+        mut site,
+        random,
+        "localhost",
+        [Dns("localhost"), Address(V4(127, 0, 0, 1))],
+    ))
+    let server = option.unwrap(std.https.server([take identity]))
+    let mut ca = Ca(base: "https://localhost:\(port)", issuer: take issuer, nonce: 0, orders: [])
+    let (take owned, _) = result.unwrap(host.listen(network, std.net.localhost(port), 16))
+    let mut listener = take owned
+    result.unwrap(stdout.write(out, "ready\n"))
+    loop {
+        let (take socket, _) = result.unwrap(host.accept(mut listener, Never))
+        let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000))
+        let Ok((take r, take w)) = std.https.handshake(take socket, server, until) else {
+            continue
+        }
+        let mut reader = take r
+        let mut writer = take w
+        let Some((method, path, body)) = request(mut reader, until) else {
+            continue
+        }
+        let reply = answer(
+            mut ca,
+            method,
+            path,
+            body,
+            d,
+            clock,
+            random,
+            network,
+            out,
+            http_port,
+            until,
+        )
+        ca.nonce += 1
+        let place = if reply.location == "" {
+            ""
+        } else {
+            "Location: \(reply.location)\r\n"
+        }
+        let head = "HTTP/1.1 \(reply.status)\r\nConnection: close\r\nReplay-Nonce: nonce-\(ca.nonce)\r\nCache-Control: no-store\r\n\(place)Content-Type: application/json\r\nContent-Length: \(list.len(reply.body))\r\n\r\n"
+        let shown: Bytes = if method == "HEAD" {
+            []
+        } else {
+            clone(reply.body)
+        }
+        let _ = std.net.send_all(mut writer, string.as_bytes(head), shown, until)
+    }
+}

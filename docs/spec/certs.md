@@ -406,13 +406,16 @@ vendored root. The catalog host starts, stops and restarts it through the launch
 it does any group's serving child.
 
 - **The group.** A host whose `host.edge.kek` lists a generation holds the group
-  `certs@1` in its catalog from its first start, on the host's own Store under
-  `certs` in the host's state directory. A host with no generation holds no such group
-  and starts nothing. In a Fleet the group is placed by a deploy request and
-  Bucket-backed (FLT-9). No operator request creates it on one host, and none removes
-  it: both are refused `Denied`.
-- **The image.** The group names no deployed assembly. The launcher resolves it to the
-  installed helper, so no code store holds it and no release replaces it.
+  `certs@1` in its catalog from its first start, on the host's own Store in the
+  `certs` directory of the group's directory. A host with no generation holds no such group
+  and starts nothing. Each host of a Fleet holds its own and orders its own
+  certificates until the shared, Bucket-backed form of FLT-9 is built. No operator
+  request creates the group and none removes it: both are refused `Denied`.
+- **The image.** The group names no deployed assembly. The launcher resolves its fixed
+  name to the installed helper, whose bytes it checks against the toolchain's pin at every
+  start, so no code store holds it and no release replaces it. The toolchain assembles the
+  helper from a recipe, as a host assembles a deployed Place, because no other image has
+  the entry that serves.
 - **What the entry receives.** `main` takes no parameter for a key or a credential. An
   entry grant binds one source to one parameter, and the lists below have the length the
   operator's settings give them. The launcher reads the sources on the host at every
@@ -425,13 +428,14 @@ it does any group's serving child.
   | each DNS provider credential | `host.certs.dns` | a secret right named by a label in the grant list: set 2 for a Cloudflare token, set 6 for a Route 53 key pair (key id and secret key) | `Seed.dns`, under the entry name a `dns` row names |
   | each DNS provider entry's name and zone | `host.certs.dns` | a codec-encoded list of named grants with explicit secret-right labels | the same `Seed.dns` entry |
   | ACME directory URL, account contact and terms acceptance | `host.certs.directory`, `host.certs.contact` and `host.certs.terms_agreed` | arguments of the child | `Seed.config` |
-  | a `Net` that covers the CA directory and each provider's API, and the trust roots | the helper's Net grant | the helper's Net grant | the carrier's `Line` |
+  | a `Net` that covers the CA directory and each provider's API, and the trust roots | the helper's Net grant: any address and port, with TLS under the host's own trust roots, because the operator names the CA | the helper's Net grant | the carrier's `Line` |
   | the Store's directory | the helper's Dir grant | the helper's Dir grant | the Place's backing |
 
   A Cloudflare credential is the API token and may only be sent to
   `api.cloudflare.com`. A Route 53 credential is the entry's key id and secret access key,
   held as a `Cred` whose secret may only derive a signing key; no argument names the key
-  id. A KEK source or a configured DNS credential
+  id. Every credential is a sealed name: a settings file that names one from a file or from
+  cloud metadata is refused. A KEK source or a configured DNS credential
   that is missing, unreadable, or malformed refuses the child's start with an explicit
   diagnostic naming the entry and cause; hosts with no `host.certs.dns` entries are
   unaffected.

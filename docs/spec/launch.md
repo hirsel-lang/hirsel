@@ -6285,13 +6285,13 @@ rights of set 1. A running process takes no new generation.
 **The `certs@1` host.** A host whose `host.edge.kek` lists a generation runs the
 installed helper `certs_host` as the serving child of the group `certs@1`
 ([CERT-9](certs.md#cert-9-the-host-starts-certs1)). The launcher resolves that group's
-assembly to the helper instead of a code store, runs it in the host's state directory,
+assembly to the helper instead of a code store, runs it in the group's directory,
 whose `certs` holds its Store, and at each start passes the KEK generations, the credential of each
 `host.certs.dns` entry as a secret right of set 2 (a Cloudflare token) or set 6 (a Route 53
 key pair). A single argument contains a codec-encoded list of provider coordinates (zone
 id or hosted zone, never a key id), entry names and the corresponding secret-right labels.
-The catalog host learns only how many generations there are, which
-decides whether it holds the group.
+The catalog host holds the generation numbers, the provider coordinates and the public
+settings that make up the helper's arguments. No secret passes through it.
 
 ### Certificates
 

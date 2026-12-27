@@ -1548,6 +1548,9 @@ commits.
 
 ## FLT-9: The edge Place (`certs@1`) and the edge KEK
 
+The shared Place this section describes is not built. Until it is, each host runs its own
+`certs@1` on its own Store ([CERT-9](certs.md#cert-9-the-host-starts-certs1)).
+
 Every host's ingress Execution terminates public TLS
 ([Launch H1](launch.md#the-front-terminates-public-tls)). The certificates it serves are
 rows of [`certs@1`](certs.md), an Archetype A durable `Place` registered as `fleet@1` is:

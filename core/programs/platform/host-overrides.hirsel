@@ -2,9 +2,133 @@ fn setting(mut rows: Map[String, u64], name: String) -> Option[u64] {
     map.remove(mut rows, name)
 }
 
+fn split_words(text: String, separator: String) -> List[String] {
+    let mut words: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(text, at, separator) {
+        at = next
+        list.push(mut words, string.from(word))
+    }
+    take words
+}
+
+fn check_generations(name: String, raw: String) -> Result[(), String] {
+    let mut seen: List[u32] = list.new()
+    for word in split_words(raw, ",") {
+        let n: u32 = int.parse(word) ?=> |_| "\(name) expects key generations"
+        if n == 0 || "\(n)" != word || list.contains(seen, n) {
+            return Error("\(name) expects distinct key generations from 1")
+        }
+        list.push(mut seen, n)
+    }
+    Ok(())
+}
+
+// `NAME,cloudflare,ZONE,sealed:X` or `NAME,route53,ZONE,KEY_ID,sealed:X`. The launcher reads the
+// sealed value.
+fn dns_grant(name: String, index: String, raw: String) -> Result[runner.DnsGrantSpec, String] {
+    let refused = "\(name) is not a DNS provider entry"
+    let number: u32 = int.parse(index) ?=> |_| refused
+    let words = split_words(raw, ",")
+    let n = list.len(words)
+    for word in words {
+        if word == "" {
+            return Error(refused)
+        }
+    }
+    if "\(number)" != index || n < 4 || !string.starts_with(words[n - 1], "sealed:") {
+        return Error(refused)
+    }
+    let row: u64 = int.widen(number)
+    if n == 4 && words[1] == "cloudflare" {
+        Ok(runner.DnsGrantSpec(
+            label: (runner.EDGE_DNS_RIGHTS << 32) | row,
+            name: clone(words[0]),
+            provider: Cloudflare(clone(words[2])),
+        ))
+    } else if n == 5 && words[1] == "route53" {
+        Ok(runner.DnsGrantSpec(
+            label: (runner.EDGE_DNS_CRED_RIGHTS << 32) | row,
+            name: clone(words[0]),
+            provider: Route53(clone(words[2])),
+        ))
+    } else {
+        Error(refused)
+    }
+}
+
+type CertsRows {
+    keyed: bool,
+    given: Option[String],
+    directory: Option[String],
+    contact: Option[String],
+    terms_agreed: bool,
+    dns: List[runner.DnsGrantSpec],
+}
+
+fn certs_arguments(rows: CertsRows) -> String {
+    let codec: std.codec.Codec[List[runner.DnsGrantSpec]] = std.codec.of()
+    let mut grants: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut grants, rows.dns))
+    let mut words: List[String] = ["--certs-dns-grants=\(grants:x)"]
+    if let Some(directory) = view rows.directory {
+        list.push(mut words, "--certs-directory=\(directory)")
+    }
+    if let Some(contact) = view rows.contact {
+        list.push(mut words, "--certs-contact=\(contact)")
+    }
+    if rows.terms_agreed {
+        list.push(mut words, "--certs-terms-agreed")
+    }
+    let mut line = ""
+    string.join(mut line, words, ";")
+    take line
+}
+
+// Takes one certificate row. The answer is false for every other name.
+fn certs_row(mut rows: CertsRows, name: String, raw: String) -> Result[bool, String] {
+    if name == "host.edge.kek" {
+        if rows.keyed {
+            return Error("\(name) is set twice")
+        }
+        check_generations(name, raw)?
+        rows.keyed = true
+        return Ok(true)
+    }
+    let Some(field) = string.strip_prefix(name, "host.certs.") else {
+        return Ok(false)
+    }
+    rows.given = Some(clone(name))
+    if field == "directory" {
+        if !string.starts_with(raw, "https://") {
+            return Error("\(name) must be an https:// URL")
+        }
+        rows.directory = Some(clone(raw))
+    } else if field == "contact" {
+        rows.contact = Some(clone(raw))
+    } else if field == "terms_agreed" {
+        rows.terms_agreed = match raw {
+            "true" => true,
+            "false" => false,
+            _ => return Error("\(name) expects true or false"),
+        }
+    } else if let Some(index) = string.strip_prefix(field, "dns.") {
+        let grant = dns_grant(name, index, raw)?
+        for held in rows.dns {
+            if held.name == grant.name || held.label & 0xffffffff == grant.label & 0xffffffff {
+                return Error("\(name) is set twice")
+            }
+        }
+        list.push(mut rows.dns, take grant)
+    } else {
+        return Error("\(name) is not a setting this host reads")
+    }
+    Ok(true)
+}
+
 const FLEET_BUCKET_CREDENTIAL: String = "sealed:fleet_bucket"
 
-/// Read a host's `NAME=NUMBER` settings, separated by `;`. `resolve` checks their ranges.
+/// Read a host's `NAME=VALUE` settings, separated by `;`. `resolve` checks their ranges.
 /// `host.bucket.cred` takes the one credential name that host-run opens.
 pub fn host_settings(
     text: String,
@@ -23,6 +147,14 @@ pub fn host_services(
     let mut operator_listen: Option[Addr] = None
     let mut rows: Map[String, u64] = map.new()
     let mut bucket_credential: Option[String] = None
+    let mut edge = CertsRows(
+        keyed: false,
+        given: None,
+        directory: None,
+        contact: None,
+        terms_agreed: false,
+        dns: list.new(),
+    )
     let mut at = 0u64
     while let Some((row, next)) = string.next_split(text, at, ";") {
         at = next
@@ -31,6 +163,9 @@ pub fn host_services(
         }
         let Some((name, raw)) = string.split_once(row, "=") else {
             return Error("\(row) needs NAME=NUMBER")
+        }
+        if certs_row(mut edge, name, raw)? {
+            continue
         }
         if name == "host.operator_listen" {
             if option.is_some(operator_listen) {
@@ -58,6 +193,11 @@ pub fn host_services(
             return Error("\(name) is set twice")
         }
         map.insert(mut rows, clone(name), value)
+    }
+    if let Some(name) = view edge.given {
+        if !edge.keyed {
+            return Error("\(name) needs host.edge.kek")
+        }
     }
     let funded = option.unwrap_or(setting(mut rows, "host.metadata_bytes"), metadata_bytes)
     let settings = Settings(
@@ -103,7 +243,11 @@ pub fn host_services(
                 hold_ms: setting(mut rows, "host.places.workspace.hold_ms"),
             )),
         )),
-        edge_keks: None,
+        certs: if edge.keyed {
+            Some(certs_arguments(edge))
+        } else {
+            None
+        },
         fleet: Some(FleetSettings(
             region: None,
             listen: clone(listen),
