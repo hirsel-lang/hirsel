@@ -405,7 +405,7 @@ The plan asks the saved host context, or `--context NAME`, and changes nothing. 
 | `install_id`, `operation` | 32 hexadecimal digits each. `--request-id` sets the second. |
 | `root`, `declarations`, `release` | The App's identity, and the signed name and version, or null. |
 | `members` | Each member's group on the host, `app-INSTALL_ID-MEMBER`. |
-| `permissions` | Every reviewed offer: member, key, kind, interface, identity and review text. |
+| `permissions` | Every reviewed offer of the App's own members: member, key, kind, interface, identity and review text. |
 | `publications` | Each App publication's host member, Places class, source member, tree digest, asset generation and reviewed offers. |
 | `sites` | Each host name and path that a member serves, with its `reach`: `public`, `private`, `stream` or `turn`. |
 | `previous` | The last revision the host saved under this name, or null for the first one. It may have been refused or failed. |
