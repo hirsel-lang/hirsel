@@ -169,6 +169,21 @@ add one, add its row there. The stage reads the list from the checkout and refus
 the file, a row without a file, a `prepared_*.hirsel` file without a row, and a use of a `std`
 module that no row brings in.
 
+After changing any of these sources, run this from the checkout's root:
+
+```sh
+hirsel self-host check
+```
+
+It puts the whole program together as a stage does, checks it for this machine and prints the first
+refusal with its file and line. Files of the packages under `compiler/` are named within their
+package. It generates no code and stages no kit, so a fault that only code generation finds still
+needs a stage. As with `hirsel check`, the compiler is that of the kit that runs it, not the
+checkout's.
+
+`hirsel check tools/self-hosting` doesn't cover these sources: it reads
+`tools/self-hosting/hirsel.hdata`, a package of its own with a few of the files.
+
 The pinned seed is older than that list and knows only the files it was built from, so
 `bootstrap_zero_rust.sh --reader` hands it the others. That covers the rows alone: when `hirsel`
 starts to use a new module of a package under `dependencies`, give the module a row as well until

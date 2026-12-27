@@ -158,6 +158,22 @@ fn units_digest(units: List[(String, Bytes)]) -> Bytes {
     sha256_vec(rows)
 }
 
+// The files of the unit `pinned`, joined by newlines. It is one unit because the checker takes
+// `main` only from a last unit that is a module of its own.
+fn pinned_files(distribution: Option[String]) -> List[String] {
+    [
+        "tools/self-hosting/cli_registration.hirsel",
+        "tools/self-hosting/cli_version.hirsel",
+        "tools/self-hosting/cli_version_request.hirsel",
+        "tools/self-hosting/cli_startup.hirsel",
+        "tools/self-hosting/cli_version_dispatch.hirsel",
+        match distribution {
+            Some(name) => "tools/distribution/programs/\(name).hirsel",
+            None => "tools/self-hosting/prepared_cli.hirsel",
+        },
+    ]
+}
+
 // The command-line program's units, and a digest of the sources among them.
 fn build_owner_units(
     d: Dir,
@@ -207,24 +223,12 @@ fn build_owner_units(
     )?
 
     let mut pinned: Bytes = list.new()
-    let pinned_files: List[
-        String,
-    ] = [
-        "tools/self-hosting/cli_registration.hirsel",
-        "tools/self-hosting/cli_version.hirsel",
-        "tools/self-hosting/cli_version_request.hirsel",
-        "tools/self-hosting/cli_startup.hirsel",
-        "tools/self-hosting/cli_version_dispatch.hirsel",
-        match distribution {
-            Some(name) => "tools/distribution/programs/\(name).hirsel",
-            None => "tools/self-hosting/prepared_cli.hirsel",
-        },
-    ]
-    for i in 0u64 .. list.len(pinned_files) {
+    let files = pinned_files(distribution)
+    for i in 0u64 .. list.len(files) {
         if i > 0 {
             list.push(mut pinned, b'\n')
         }
-        let data = read_regular_bounded(d, clone(pinned_files[i]), SOURCE_FILE_LIMIT_BYTES)?
+        let data = read_regular_bounded(d, clone(files[i]), SOURCE_FILE_LIMIT_BYTES)?
         list.append(mut pinned, data)
     }
 
@@ -300,7 +304,15 @@ fn build_owner_units(
                     "prepared_run.hirsel does not open with the declarations that the stage fills in",
                 )
             }
-            data = clone(list.slice(data, list.len(seed), list.len(data)))
+            // Blank lines keep the numbers of those behind the declarations.
+            let mut rest: Bytes = []
+            for b in seed {
+                if b == b'\n' {
+                    list.push(mut rest, b)
+                }
+            }
+            list.append(mut rest, list.slice(data, list.len(seed), list.len(data)))
+            data = take rest
         } else if name == recheck {
             let Some(end) = std.list.find_bytes(data, 0, b"// Bootstrap seed") else {
                 return Error("missing verification bootstrap declaration")
@@ -431,6 +443,18 @@ fn launcher_identity(triple: String, driver_digest: Bytes) -> String {
     }
 }
 
+fn joined_units(owner: List[(String, Bytes)]) -> Bytes {
+    let mut total = 0u64
+    for unit in owner {
+        total += list.len(unit.1)
+    }
+    let mut raw: Bytes = list.with_capacity(total)
+    for unit in owner {
+        list.append(mut raw, unit.1)
+    }
+    take raw
+}
+
 fn unit_ends(owner: List[(String, Bytes)]) -> (List[String], List[u64]) {
     let mut names: List[String] = list.with_capacity(list.len(owner))
     let mut ends: List[u64] = list.with_capacity(list.len(owner))
@@ -441,6 +465,80 @@ fn unit_ends(owner: List[(String, Bytes)]) -> (List[String], List[u64]) {
         list.push(mut ends, end)
     }
     (take names, take ends)
+}
+
+// Checks the program that a stage of this checkout builds, and returns how many units it has. The
+// images and digests that a stage pins are left empty: the program is never linked, and only their
+// types matter to it.
+fn check_program(d: Dir) -> Result[u64, String] waits {
+    let compiler = load_compiler_snapshot(d, "compiler")?
+    let (take diag_data, take rule_links) = emit_diag_and_rule_links(d)?
+    let staged = ToolchainStaged(
+        standard_digest: sha256_vec(frame_capture(capture_std_library(d)?)),
+        schemas_digest: [],
+        lsp_digest: [],
+        lsp_std_digest: [],
+        lsp_hdata_schemas_digest: [],
+        dev_control_digest: [],
+        place_starter_digest: [],
+        secret_tool_digest: [],
+        diag_data: take diag_data,
+        rule_links: take rule_links,
+        lock_witness_data: emit_lock_witness_unit(d)?,
+        settings_data: emit_settings_data_unit(d)?,
+        sdk_protocol_data: emit_sdk_protocol_data_unit(d)?,
+        lsp_hit: false,
+        dev_control_hit: false,
+        place_starter_hit: false,
+        secret_tool_hit: false,
+    )
+    let (
+        owner,
+        _,
+    ) = build_owner_units(d, compiler, [], [], [], [], [], [], [], [], [], [], staged, None)?
+    let (take names, take ends) = unit_ends(owner)
+    if let Error(
+        r,
+    ) = native.check_launcher(names, joined_units(owner), take ends, prepared_run.host_triple()) {
+        return Error(launcher_site(d, owner, r)?)
+    }
+    Ok(list.len(owner))
+}
+
+fn launcher_site(
+    d: Dir,
+    owner: List[(String, Bytes)],
+    r: native.LauncherRefusal,
+) -> Result[String, String] waits {
+    let Some((unit, at)) = r.at else {
+        return Ok(clone(r.message))
+    }
+    if owner[unit].0 == "pinned" {
+        let mut start = 0u64
+        for path in pinned_files(None) {
+            let data = read_regular_bounded(d, clone(path), SOURCE_FILE_LIMIT_BYTES)?
+            let end = start + list.len(data)
+            if at <= end {
+                let (line, column) = source.hdata.line_col(data, at - start)
+                return Ok("\(path):\(line):\(column): \(r.message)")
+            }
+            start = end + 1
+        }
+    }
+    let (line, column) = source.hdata.line_col(owner[unit].1, at)
+    Ok("\(check.unit_name(owner[unit].0)):\(line):\(column): \(r.message)")
+}
+
+fn serve_check(d: Dir, words: List[String]) -> render.Output waits {
+    if list.len(words) != 2 {
+        return sh_err(2, "usage: hirsel self-host check")
+    }
+    match check_program(d) {
+        Ok(
+            units,
+        ) => render.Output(status: 0, out: "checked the \(units) units of hirsel\n", err: ""),
+        Error(why) => sh_err(1, why),
+    }
 }
 
 // This command carries the compiler that `boot` fixes, so it links the launcher itself.
@@ -1093,14 +1191,7 @@ pub fn serve_stage(
         Ok(take o) => take o,
         Error(msg) => return sh_err(1, msg),
     }
-    let mut raw_total = 0u64
-    for u in owner {
-        raw_total += list.len(u.1)
-    }
-    let mut raw: Bytes = list.with_capacity(raw_total)
-    for u in owner {
-        list.append(mut raw, u.1)
-    }
+    let raw = joined_units(owner)
     let raw_sha = sha256_vec(raw)
     let triple = option.unwrap_or(take object_target, prepared_run.host_triple())
     // The Mac's platform linker finishes its launcher.
