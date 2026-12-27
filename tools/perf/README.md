@@ -68,8 +68,16 @@ why. `store-peers`, `actor-churn` and `cold-deploy` run this way.
 A portable row gets its box when it starts: the longest waiting row goes to the emptiest box
 that accepts it. A box carries two rows, one building while the other holds
 `portable-run.lock` for its profile and measurement. A workload with `needs_idle_box` has its
-box to itself among the portable rows. A row may work for 480 s, not counting its wait for
-the lock, and is then recorded as `timed out after 480s` with the phase it was in.
+box to itself among the portable rows. A row may work for twice its `estimated_wall_s`, from
+480 s up to an hour, and is then recorded as `timed out after 1200s` (its own limit) with the
+phase it was in. Its wait for the lock does not count, and may last as long as the longest row
+of the sweep. A classic row's measurement gets twice its estimate too, from 240 s up.
+
+A classic row reads its sources and data from `~/.cache/hirsel-bench-peers` on its box, and no two
+boxes hold the same ones. It goes to the emptiest box that holds all of them. The miner keeps a
+copy of them in `inputs/` beside the receipts, and refreshes it when they change. When every
+holder is reserved or away, the row runs on another box from that copy. When there is no copy
+either, the row's receipt names the inputs that no available box holds.
 
 `VEINS.md` ranks named veins. The functions below each app's hottest, and samples no
 function claims, follow under "Everything else" with their split by code and their top

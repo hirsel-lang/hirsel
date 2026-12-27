@@ -1464,11 +1464,49 @@ fn portable_spec(box: String, cmd: String, max: u64) -> host.command.Spec {
     )
 }
 
-/// How long a portable row may work on its box. Waiting for the timing lock does not count.
-pub const PORTABLE_ROW_TIMEOUT_S: u64 = 480u64
+// No estimate gives a row more than this.
+const ROW_CEILING_S: u64 = 3600u64
 
-// The row's own time, one other row's time under the lock, and the transfers.
-const PORTABLE_REPLY_S: u64 = 2 * PORTABLE_ROW_TIMEOUT_S + 60
+fn twice_estimate(estimated_s: u64, floor_s: u64) -> u64 {
+    order.min(order.max(floor_s, int.saturating_mul(estimated_s, 2u64)), ROW_CEILING_S)
+}
+
+/// How long a portable row may work on its box. Waiting for the timing lock does not count.
+pub fn portable_row_timeout_s(estimated_s: u64) -> u64 {
+    twice_estimate(estimated_s, 480u64)
+}
+
+/// How long a classic row may build and measure on its box.
+pub fn classic_row_timeout_s(estimated_s: u64) -> u64 {
+    twice_estimate(estimated_s, 240u64)
+}
+
+/// The seconds a row may work, and those it may wait for the timing lock of its box.
+pub type RowBudget: key + send {
+    limit_s: u64,
+    lock_wait_s: u64,
+}
+
+/// The budget of a row of a sweep. Any other portable row can hold the lock for its whole limit,
+/// and a classic row takes no lock.
+pub fn row_budget(w: mine.manifest.Workload, sweep: List[mine.manifest.Workload]) -> RowBudget {
+    if !portable_workload(w) {
+        return RowBudget(limit_s: classic_row_timeout_s(w.estimated_wall_s), lock_wait_s: 0)
+    }
+    let limit_s = portable_row_timeout_s(w.estimated_wall_s)
+    let mut lock_wait_s = limit_s
+    for other in sweep {
+        if portable_workload(other) {
+            lock_wait_s = order.max(lock_wait_s, portable_row_timeout_s(other.estimated_wall_s))
+        }
+    }
+    RowBudget(limit_s: limit_s, lock_wait_s: lock_wait_s)
+}
+
+/// How long the miner waits for a portable row: its work, its wait for the lock, the transfers.
+pub fn portable_reply_s(b: RowBudget) -> u64 {
+    b.limit_s + b.lock_wait_s + 60
+}
 
 const ROW_TIMED_OUT: String = "PORTABLE_ROW_TIMED_OUT "
 
@@ -1484,7 +1522,7 @@ pub fn portable_script(
     root: String,
     kit_hint: String,
     row_id: String,
-    limit_s: u64,
+    budget: RowBudget,
 ) -> String {
     let body =
         #|set -eu
@@ -1538,7 +1576,7 @@ pub fn portable_script(
         #|own lock "$h" lock runner/portable --package-store runner/vendor
         #|own prepare "$h" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- "$d" "$PATH" "$HOME" --phase prepare --rows "$row_id"
         #|exec 9>"$HOME/.cache/hirsel-scratch/portable-run.lock"
-        #|if ! flock -w "$limit" 9; then
+        #|if ! flock -w "$lock_wait" 9; then
         #|  printf 'PORTABLE_LOCK_BUSY\n'
         #|  exit 75
         #|fi
@@ -1556,7 +1594,7 @@ pub fn portable_script(
         #|printf 'PORTABLE_RESULT_JSON_BEGIN\n'
         #|cat "$f"
         #|printf '\nPORTABLE_RESULT_JSON_END\n'
-    "path_prefix=\"\(path_prefix)\"\nd=\"\(root)\"\nkit_hint=\(kit_hint)\nrow_id=\(row_id)\nlimit=\(limit_s)\n\(body)"
+    "path_prefix=\"\(path_prefix)\"\nd=\"\(root)\"\nkit_hint=\(kit_hint)\nrow_id=\(row_id)\nlimit=\(budget.limit_s)\nlock_wait=\(budget.lock_wait_s)\n\(body)"
 }
 
 // While a closed shared SSH connection is replaced, new sessions fail for a few seconds.
@@ -1566,7 +1604,7 @@ const RECONNECT_NS: u64 = 10000000000u64
 pub type PortableEnd: key = Finished(String) | Refused(String) | Busy(String) | Dropped(String)
 
 /// Reads what a portable attempt printed. A dropped `ssh` exits with 255.
-pub fn portable_end(text: String, termination: Termination) -> PortableEnd {
+pub fn portable_end(text: String, termination: Termination, budget: RowBudget) -> PortableEnd {
     if string.contains(text, "PORTABLE_RESULT_JSON_BEGIN") {
         return Finished(clone(text))
     }
@@ -1576,10 +1614,10 @@ pub fn portable_end(text: String, termination: Termination) -> PortableEnd {
             Some((line, _)) => string.from(line),
             None => "",
         }
-        return Refused("timed out after \(PORTABLE_ROW_TIMEOUT_S)s in \(phase)")
+        return Refused("timed out after \(budget.limit_s)s in \(phase)")
     }
     if string.contains(text, LOCK_BUSY) {
-        return Busy("another run held the timing lock of its box for \(PORTABLE_ROW_TIMEOUT_S)s")
+        return Busy("another run held the timing lock of its box for \(budget.lock_wait_s)s")
     }
     match termination {
         Exited(255) => Dropped("ssh lost its connection"),
@@ -1590,7 +1628,7 @@ pub fn portable_end(text: String, termination: Termination) -> PortableEnd {
 // A dropped connection leaves the remote script running until its own limit. The second
 // attempt has its own directory, and waits for the first script's lock. Both share a deadline.
 fn portable_run(env: RuntimeEnv, j: MineJob, archive: String) -> PortableEnd waits {
-    let deadline = core.host.mono_ns(env.c) + PORTABLE_REPLY_S * 1000000000u64
+    let deadline = core.host.mono_ns(env.c) + portable_reply_s(j.budget) * 1000000000u64
     let first = match portable_attempt(env, j, archive, j.scratch, deadline) {
         Dropped(take why) => why,
         Finished(take text) => return Finished(take text),
@@ -1621,10 +1659,10 @@ fn portable_attempt(
             if reply.truncated {
                 return Refused("portable runner output exceeded capture limit")
             }
-            portable_end(text, reply.termination)
+            portable_end(text, reply.termination, j.budget)
         },
         Error(_) if core.host.mono_ns(env.c) >= deadline => {
-            Refused("no answer from its box after \(PORTABLE_REPLY_S)s")
+            Refused("no answer from its box after \(portable_reply_s(j.budget))s")
         },
         Error(why) if why == transport.STDIN_CLOSED => Dropped(clone(why)),
         Error(why) => Refused(clone(why))
@@ -1646,7 +1684,7 @@ fn portable_stream(
         portable_path_prefix(), "$HOME/.cache/hirsel-scratch/\(scratch)",
         kit_word(remote_home_path(j.kit)),
         portable_row_id(j.id),
-        PORTABLE_ROW_TIMEOUT_S,
+        j.budget,
     )
     transport.stream(
         env.e,
@@ -1670,8 +1708,9 @@ type Machine {
     busy: List[u64]
 }
 
-fn cabinet(env: RuntimeEnv, box: String) -> Result[Machine, Fail] waits {
-    let probe =
+// `wanted` are the inputs to look for below `PEERS`.
+fn cabinet(env: RuntimeEnv, box: String, wanted: List[String]) -> Result[Machine, Fail] waits {
+    let topology =
         #|set -eu
         #|awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo
         #|awk '/Cpus_allowed_list/{print $2}' /proc/self/status
@@ -1686,8 +1725,7 @@ fn cabinet(env: RuntimeEnv, box: String) -> Result[Machine, Fail] waits {
         #|for r in "$HOME"/.rustup/toolchains/1.99.*/bin/rustc; do if test -x "$r"; then echo "input rust-1.99"; fi; done
         #|if test "$(taskset -c 0,2,4,6,8,10,12,14 nproc)" = 8; then echo "input eight-cores"; fi
         #|for r in "$HOME"/.rustup/toolchains/1.98.1-*/bin/rustc; do if test -x "$r"; then echo "input rust-1.98.1"; fi; done
-        #|cd "$HOME/.cache/hirsel-bench-peers" || exit 0
-        #|for d in * sources/*; do if test -d "$d"; then echo "input $d"; fi; done
+    let probe = "\(topology)\ncd \"\(PEERS)\" || exit 0\nfor n in \(input_words(wanted)); do if ls -d -- $n >/dev/null 2>&1; then echo \"input $n\"; fi; done"
     let raw = on_box(env, box, probe, 15)?
     let xs = split_mine(string.trim(raw), "\n")
     if list.len(xs) < 5 {
@@ -1742,6 +1780,9 @@ fn cabinet(env: RuntimeEnv, box: String) -> Result[Machine, Fail] waits {
     ))
 }
 
+// The benchmark sources and peers of a box.
+const PEERS: String = "$HOME/.cache/hirsel-bench-peers"
+
 type Fixture {
     name: String,
     root: String,
@@ -1765,8 +1806,8 @@ fn fixture(id: String) -> Option[Fixture] {
         ),
         "codecs" => (
             "flate/decompress-deflate-1m",
-            "codecs",
-            "flate-src/hirsel --dir \"$p/codecs/flate-data\" --grant Clock --grant Stdout",
+            "codecs/flate-src",
+            "hirsel --dir \"$p/codecs/flate-data\" --grant Clock --grant Stdout",
             "decode raw dec/deflate-1m.bin 40",
             "decode raw dec/deflate-1m.bin 12000",
             "$p/codecs/peer_libdeflate decode raw $p/codecs/flate-data/dec/deflate-1m.bin 40",
@@ -1792,7 +1833,7 @@ fn fixture(id: String) -> Option[Fixture] {
         ),
         "store_keynote2" => (
             "store/r3 (including setup)",
-            "sources/store-",
+            "sources/store-*",
             "programs/store --package-store vendor --frozen --entry store@1/bench/main --dir . --grant Clock --grant Random --grant Tasks --grant Stdout --set build.root_limit=1073741824",
             "R3",
             "R3",
@@ -1828,8 +1869,8 @@ fn fixture(id: String) -> Option[Fixture] {
         ),
         "parquet" => (
             "taxi/zstd/proj",
-            "parquet",
-            "build/stage/driver --locked --set build.root_limit=25769803776 --set build.workers=1 --dir . --grant Stdout --grant Tasks --grant Clock",
+            "parquet/build/stage",
+            "driver --locked --set build.root_limit=25769803776 --set build.workers=1 --dir . --grant Stdout --grant Tasks --grant Clock",
             "",
             "",
             "$p/parquet/build/bin/pqrs taxi proj zstd 1 0 1 $p/parquet/repo/data/taxi-zstd.parquet /dev/null $p/parquet/repo/datasets/MANIFEST.json",
@@ -1848,28 +1889,146 @@ fn fixture(id: String) -> Option[Fixture] {
     ))
 }
 
-fn has_inputs(inputs: List[String], root: String) -> bool {
-    for s in inputs {
-        if s == root || root == "sources/store-" && string.starts_with(s, root) {
-            return true
-        }
+// What a classic row lays out in its scratch directory before it runs.
+fn set_up(id: String) -> String {
+    match id {
+        "store_keynote2" => "printf xx >gate\n",
+        "parquet" =>
+            "ln \"$p/parquet/repo/data/taxi-zstd.parquet\" taxi.parquet\nprintf 'read zstd 1 0 1 taxi.parquet 131072\\ncols tpep_pickup_datetime trip_distance fare_amount total_amount\\n' >mode.txt\n",
+        _ => "",
     }
-    false
 }
 
-fn has_workload_inputs(inputs: List[String], w: mine.manifest.Workload) -> bool {
+/// The inputs a workload reads from its box, below `PEERS`. They are its source and every `$p/`
+/// path in its commands. The external peer runs only when no two kits are compared.
+pub fn workload_inputs(w: mine.manifest.Workload, compare: bool) -> List[String] {
     let Some(f) = fixture(w.id) else {
-        // Portable workloads are self-contained in the staged archive and do
-        // not depend on the host's benchmark cache.
-        return true
+        // A portable workload is whole in the staged archive.
+        return list.new()
     }
-    if !has_inputs(inputs, f.root) {
-        return false
+    let mut out: List[String] = [clone(f.root)]
+    let peer = if compare {
+        ""
+    } else {
+        clone(f.peer)
     }
-    // The fixture command names the peer binary and its actual cache. Older
-    // manifests use a descriptive cache directory while the staged host uses
-    // the built peer directory, so the source tree is the stable routing key.
-    true
+    let commands = "\(f.build)\n\(set_up(w.id))\n\(peer)\n"
+    let mut at = 0u64
+    while let Some(found) = string.find(commands, at, "$p/") {
+        let from = found + 3
+        let mut end = string.byte_len(commands)
+        for stop in [" ", "\"", "\n"] {
+            if let Some(i) = string.find(commands, from, stop) {
+                end = order.min(end, i)
+            }
+        }
+        let path = string.slice(commands, from, end)
+        if !list.contains(out, path) {
+            list.push(mut out, clone(path))
+        }
+        at = end
+    }
+    out
+}
+
+fn input_words(inputs: List[String]) -> String {
+    let mut words: List[String] = []
+    for n in inputs {
+        list.push(mut words, kit_word(n))
+    }
+    join_mine(words, " ")
+}
+
+// The copies of the inputs of classic rows, beside the receipts. Boxes hold different ones, so a
+// row whose holders are all reserved or away runs elsewhere on its copy.
+fn kept_inputs(env: RuntimeEnv, out: String) -> Result[Dir, Fail] waits {
+    subdir(env.data, "\(data_path(env.data, out)?)/inputs")
+}
+
+fn kept_name(id: String, compare: bool) -> String {
+    if compare {
+        "\(id).kept"
+    } else {
+        "\(id)-peer.kept"
+    }
+}
+
+// A SHA-256 in hexadecimal. A kept copy starts with its stamp and a newline. The tar follows.
+const STAMP_BYTES: u64 = 64
+
+fn kept_stamp(d: Dir, name: String) -> Option[String] waits {
+    let Ok(opened) = std.file.open(d, name, Read) else {
+        return None
+    }
+    let mut f = take opened
+    let mut stamp: Bytes = list.with_capacity(STAMP_BYTES)
+    match std.file.read_into(mut f, mut stamp) {
+        Ok(n) if n == STAMP_BYTES => Some(string.lossy_utf8(stamp)),
+        Ok(_) | Error(_) => None,
+    }
+}
+
+/// Prints the stamp and a tar of a box's inputs, or nothing when `have` is their stamp.
+pub fn keep_script(inputs: List[String], have: String) -> String {
+    let body =
+        #|stamp=$(find -L "$@" -type f -printf '%p %s %T@\n' | sort | sha256sum | cut -d' ' -f1)
+        #|if test "$stamp" != "$have"; then
+        #|  printf '%s\n' "$stamp"
+        #|  tar -chzf - -- "$@"
+        #|fi
+    "set -eu\nexport LC_ALL=C\ncd \"\(PEERS)\"\nhave=\(kit_word(have))\nset --\nfor n in \(input_words(inputs)); do set -- \"$@\" \"$(ls -td -- $n | head -1)\"; done\n\(body)"
+}
+
+// Keeps a copy of what the row's box holds, unless the last one is of the same files.
+fn keep_inputs(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
+    let d = kept_inputs(env, j.out) ?=> |e| fail_text(e)
+    let name = kept_name(j.id, j.compare)
+    let have = option.unwrap_or(kept_stamp(d, name), "")
+    let part = "\(name).part"
+    let received = receive_copy(env, j, keep_script(j.inputs, have), d, part)
+    match received {
+        Ok(true) => core.host.rename(d, part, name) ?=> |e| host.durable.io_text(e),
+        Ok(false) | Error(_) => {
+            std.file.remove(d, part) ?=> |e| host.durable.io_text(e)
+        },
+    }
+    let _ = received?
+    Ok(())
+}
+
+// Whether the box had anything to send.
+fn receive_copy(
+    env: RuntimeEnv,
+    j: MineJob,
+    cmd: String,
+    d: Dir,
+    part: String,
+) -> Result[bool, String] waits {
+    let mut f = std.file.open(d, part, Write) ?=> |e| host.durable.io_text(e)
+    let (
+        termination,
+        printed,
+    ) = transport.receive(
+        env.e,
+        env.c,
+        portable_spec(j.box, cmd, 0),
+        mut f,
+        core.host.mono_ns(env.c) + 180 * 1000000000u64,
+    )?
+    match termination {
+        Exited(0) => (),
+        Exited(..) | Signalled(..) => return Error("the script failed on \(j.box)"),
+    }
+    core.host.sync(mut f) ?=> |e| host.durable.io_text(e)
+    Ok(printed > 0)
+}
+
+// Lays the kept copy out in the row's scratch directory, which goes away with the row.
+fn stage_inputs(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
+    let rel = data_path(env.data, j.out) ?=> |e| fail_text(e)
+    let cmd = "set -eu\ni=\"$HOME/.cache/hirsel-scratch/\(j.scratch)/inputs\"\nmkdir -p \"$i\"\ntail -c +\(STAMP_BYTES + 2) | tar -xzf - -C \"$i\""
+    let _ = stream_source(env, j, "\(rel)/inputs/\(kept_name(j.id, j.compare))", cmd, 180)?
+    Ok(())
 }
 
 fn mine_axis(a: model.vocab.Axis) -> model.vocab.Axis {
@@ -1887,6 +2046,10 @@ type MineJob: send {
     kit: String,
     base: String,
     compare: bool,
+    budget: RowBudget,
+    // What a classic row reads below `PEERS`, or below its scratch directory when `staged`.
+    inputs: List[String],
+    staged: bool,
     rounds: u64,
     mirror: bool,
     portable: bool,
@@ -1895,16 +2058,15 @@ type MineJob: send {
 }
 
 fn job_prefix(j: MineJob, f: Fixture) -> String {
-    let root = if j.id == "store_keynote2" {
-        "$(ls -td \"$p\"/sources/store-* | head -1)"
+    let inputs = if j.staged {
+        "$d/inputs"
     } else {
-        "\"$p/\(f.root)\""
+        PEERS
     }
     let head =
         #|set -eu
         #|export LC_ALL=C HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=4
-        #|p="$HOME/.cache/hirsel-bench-peers"
-    "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\nsrc=\(root)\nh=\(kit_word(remote_home_path(j.kit)))\na=\(kit_word(remote_home_path(j.base)))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n"
+    "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\np=\(inputs)\nsrc=$(ls -td -- \"$p\"/\(f.root) | head -1)\nh=\(kit_word(remote_home_path(j.kit)))\na=\(kit_word(remote_home_path(j.base)))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n"
 }
 
 // `listening` waits for the server on $port, so no request meets a program that is still starting.
@@ -1958,15 +2120,7 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
         }
     }
     string.push(mut s, "cd \"$d\"\n")
-    if j.id == "store_keynote2" {
-        string.push(mut s, "printf xx >gate\n")
-    }
-    if j.id == "parquet" {
-        string.push(
-            mut s,
-            "ln \"$p/parquet/repo/data/taxi-zstd.parquet\" taxi.parquet\nprintf 'read zstd 1 0 1 taxi.parquet 131072\\ncols tpep_pickup_datetime trip_distance fare_amount total_amount\\n' >mode.txt\n",
-        )
-    }
+    string.push(mut s, set_up(j.id))
     if j.id == "http" {
         string.push(mut s, "port=$((31000+$$%8000))\n\(LISTENING)\n")
     }
@@ -3381,16 +3535,19 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
         list.push(mut r.issues, "No staged benchmark command for \(j.id)")
         return take r
     }
-    match on_box(
-        env,
-        j.box,
-        measure_cmd(j, f),
-        if j.compare {
-            80u64
-        } else {
-            180u64
-        },
-    ) {
+    if j.staged {
+        if let Error(why) = stage_inputs(env, j) {
+            list.push(mut r.issues, "inputs: \(why)")
+            return take r
+        }
+        list.push(
+            mut r.issues,
+            "No available box holds its inputs. It ran on the copy that an earlier sweep kept.",
+        )
+    } else if let Error(why) = keep_inputs(env, j) {
+        list.push(mut r.issues, "cannot keep a copy of its inputs: \(why)")
+    }
+    match on_box(env, j.box, measure_cmd(j, f), j.budget.limit_s) {
         Ok(take raw) => {
             r.raw = take raw
         },
@@ -3734,8 +3891,7 @@ fn work_case(plan: mine.driver.MineSweepPlan, id: String) -> Result[mine.manifes
     Error(Invalid("unplanned workload \(id)"))
 }
 
-/// Whether a box with these inputs can run a workload.
-pub fn accepts(inputs: List[String], w: mine.manifest.Workload) -> bool {
+fn has_tools(inputs: List[String], w: mine.manifest.Workload) -> bool {
     // Not every box has the Rust release that these peers build with, and some keep half of
     // their performance cores for other work.
     let needs: List[String] = match w.id {
@@ -3749,7 +3905,84 @@ pub fn accepts(inputs: List[String], w: mine.manifest.Workload) -> bool {
             return false
         }
     }
-    has_workload_inputs(inputs, w)
+    true
+}
+
+/// Whether a box with these inputs can run a workload.
+pub fn accepts(inputs: List[String], w: mine.manifest.Workload, compare: bool) -> bool {
+    if !has_tools(inputs, w) {
+        return false
+    }
+    for need in workload_inputs(w, compare) {
+        if !list.contains(inputs, need) {
+            return false
+        }
+    }
+    true
+}
+
+/// A box that answered, the inputs it holds and the cores that classic rows have on it.
+pub type OpenBox {
+    name: String,
+    inputs: List[String],
+    taken: u64,
+}
+
+/// Where a classic row runs: a box that holds its inputs, one that gets the kept copy, or none.
+pub type Placement: key = Holder(String) | Staged(String) | Nowhere
+
+fn emptiest(
+    boxes: List[OpenBox],
+    first: String,
+    fits: scoped fn(OpenBox) -> bool,
+) -> Option[String] {
+    let mut best: Option[String] = None
+    let mut fewest = int.U64_MAX
+    for b in boxes {
+        let weight = if b.name == first {
+            b.taken
+        } else {
+            b.taken + 1
+        }
+        if fits(b) && weight < fewest {
+            fewest = weight
+            best = Some(clone(b.name))
+        }
+    }
+    best
+}
+
+/// Places a classic row, on the planned box `first` when it is as empty as the others. `kept`
+/// says whether the miner has a copy of the row's inputs.
+pub fn place(
+    w: mine.manifest.Workload,
+    compare: bool,
+    first: String,
+    boxes: List[OpenBox],
+    kept: bool,
+) -> Placement {
+    if let Some(name) = emptiest(
+        boxes,
+        first,
+        scoped fn(b: OpenBox) -> bool {
+            accepts(b.inputs, w, compare)
+        },
+    ) {
+        return Holder(name)
+    }
+    if !kept {
+        return Nowhere
+    }
+    match emptiest(
+        boxes,
+        first,
+        scoped fn(b: OpenBox) -> bool {
+            has_tools(b.inputs, w)
+        },
+    ) {
+        Some(name) => Staged(name),
+        None => Nowhere,
+    }
 }
 
 /// Each portable workload with the boxes that accept it, in the order the boxes were named.
@@ -3757,13 +3990,14 @@ fn portable_rows(
     workloads: List[mine.manifest.Workload],
     hosts: List[String],
     machines: Map[String, Machine],
+    compare: bool,
 ) -> List[mine.fanout.QueuedRow] {
     let mut out: List[mine.fanout.QueuedRow] = []
     for w in workloads {
         let mut open: List[String] = []
         for host in hosts {
             if let Some(m) = map.get(machines, host) {
-                if accepts(m.inputs, w) {
+                if accepts(m.inputs, w, compare) {
                     list.push(mut open, clone(host))
                 }
             }
@@ -3807,8 +4041,16 @@ fn sweep(
     }
     let mut machines: Map[String, Machine] = map.new()
     let mut info = ""
+    let mut wanted: List[String] = []
+    for w in planned.selected_workloads {
+        for need in workload_inputs(w, compare) {
+            if !list.contains(wanted, need) {
+                list.push(mut wanted, clone(need))
+            }
+        }
+    }
     for box in planned.fanout.available_hosts {
-        match cabinet(env, box) {
+        match cabinet(env, box, wanted) {
             Ok(take m) => map.put(mut machines, clone(box), take m),
             Error(e) => string.push(mut info, "\(box) topology unavailable: \(fail_text(e))\n"),
         }
@@ -3833,32 +4075,41 @@ fn sweep(
     } else {
         portable_archive(env, path, portable_selected)?
     }
+    let d = mine_dir(env.data, path, true)?
+    let kept_dir = kept_inputs(env, path)?
+    let mut rows: List[MineReceipt] = []
     for a in planned.fanout.assignments {
         let w = work_case(planned, a.workload_id)?
         if portable_workload(w) {
             continue
         }
-        let mut target = clone(a.host)
-        let mut score = int.U64_MAX
+        let mut boxes: List[OpenBox] = []
         for box in planned.fanout.available_hosts {
-            let Some(m) = map.get(machines, box) else {
+            if let Some(m) = map.get(machines, box) {
+                let taken = match map.get(used, box) {
+                    Some(cpus) => list.len(cpus),
+                    None => 0,
+                }
+                list.push(
+                    mut boxes,
+                    OpenBox(name: clone(box), inputs: clone(m.inputs), taken: taken),
+                )
+            }
+        }
+        let inputs = workload_inputs(w, compare)
+        let kept = option.is_some(kept_stamp(kept_dir, kept_name(w.id, compare)))
+        let (target, staged) = match place(w, compare, a.host, boxes, kept) {
+            Holder(name) => (clone(name), false),
+            Staged(name) => (clone(name), true),
+            Nowhere => {
+                let mut row = empty_receipt(w.id, "", env.now)
+                list.push(
+                    mut row
+                        .diagnostics, "no available box holds \(join_mine(inputs, ", ")), and no earlier sweep kept a copy",
+                )
+                save_row(d, mut rows, take row)?
                 continue
-            }
-            if !accepts(m.inputs, w) {
-                continue
-            }
-            let mut weight = if box == a.host {
-                0u64
-            } else {
-                1u64
-            }
-            if let Some(cpus) = map.get(used, box) {
-                weight += list.len(cpus)
-            }
-            if weight < score {
-                score = weight;
-                target = clone(box)
-            }
+            },
         }
         let Some(m) = map.get(machines, target) else {
             return Error(Unavailable("no topology for \(target)"))
@@ -3907,6 +4158,9 @@ fn sweep(
                 kit: clone(planned.fanout.kit_path),
                 base: clone(planned.fanout.base_kit),
                 compare: compare,
+                budget: row_budget(w, planned.selected_workloads),
+                inputs: inputs,
+                staged: staged,
                 rounds: MIN_INTERLEAVED_ROUNDS,
                 mirror: w.cross_isa_mirror,
                 portable: false,
@@ -3915,7 +4169,6 @@ fn sweep(
             ),
         )
     }
-    let d = mine_dir(env.data, path, true)?
     let mut pending: TaskSet[
         RemoteRun,
     ] = task.set(list.len(planned.selected_workloads))
@@ -3928,8 +4181,12 @@ fn sweep(
     // to the queue, and that box takes no more rows.
     let mut queue = mine
         .fanout
-        .row_queue(portable_rows(portable_selected, planned.fanout.available_hosts, machines))
-    let mut rows: List[MineReceipt] = []
+        .row_queue(portable_rows(
+        portable_selected,
+        planned.fanout.available_hosts,
+        machines,
+        compare,
+    ))
     while list.len(rows) < list.len(planned.selected_workloads) {
         for id in mine.fanout.stranded(mut queue) {
             let mut row = empty_receipt(id, "", env.now)
@@ -3952,6 +4209,9 @@ fn sweep(
                 kit: clone(planned.fanout.kit_path),
                 base: clone(planned.fanout.base_kit),
                 compare: compare,
+                budget: row_budget(work_case(planned, next.row.id)?, planned.selected_workloads),
+                inputs: [],
+                staged: false,
                 rounds: MIN_INTERLEAVED_ROUNDS,
                 mirror: false,
                 portable: true,

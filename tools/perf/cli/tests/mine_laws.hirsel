@@ -120,6 +120,10 @@ fn portable_remote_path_includes_noninteractive_go_locations() {
     assert(string.contains(path, "/usr/local/go/bin"))
 }
 
+fn budget(limit_s: u64, lock_wait_s: u64) -> commands.RowBudget {
+    commands.RowBudget(limit_s: limit_s, lock_wait_s: lock_wait_s)
+}
+
 @test
 fn portable_script_carries_every_value_to_the_shell() {
     let script = commands.portable_script(
@@ -127,17 +131,26 @@ fn portable_script_carries_every_value_to_the_shell() {
         "$HOME/scratch/a",
         "$HOME/kit/hirsel",
         "opus-dsp",
-        480,
+        budget(1200, 3600),
     )
     assert(!string.contains(script, "\\("))
     for value in ["$HOME/bin", "$HOME/scratch/a", "$HOME/kit/hirsel", "opus-dsp"] {
         assert(string.contains(script, value))
     }
+    assert(
+        string.contains(script, "\nlimit=1200\n") && string.contains(script, "\nlock_wait=3600\n"),
+    )
 }
 
 @test
 fn only_the_profile_and_the_measurement_hold_a_box_s_timing_lock() {
-    let script = commands.portable_script("$HOME/bin", "$HOME/s", "$HOME/kit/hirsel", "json", 480)
+    let script = commands.portable_script(
+        "$HOME/bin",
+        "$HOME/s",
+        "$HOME/kit/hirsel",
+        "json",
+        budget(480, 480),
+    )
     let steps: List[
         (String, bool),
     ] = [
@@ -172,26 +185,149 @@ fn only_the_profile_and_the_measurement_hold_a_box_s_timing_lock() {
 @test
 fn a_row_over_its_limit_says_so_and_keeps_its_box() {
     let started = "KIT_SHA dc27f9e7451ae61354742074ebf076b90c92a530\nclickbench: preparing\n"
-    assert(commands.PORTABLE_ROW_TIMEOUT_S == 480)
+    let long = budget(1200, 2400)
     assert(
-        commands.portable_end("\(started)PORTABLE_ROW_TIMED_OUT prepare\n", Exited(124))
-            == commands.Refused("timed out after 480s in prepare"),
+        commands.portable_end("\(started)PORTABLE_ROW_TIMED_OUT prepare\n", Exited(124), long)
+            == commands.Refused("timed out after 1200s in prepare"),
     )
     // A result that was printed counts, however the script then ended.
     let done = "\(started)PORTABLE_RESULT_JSON_BEGIN\n{}\nPORTABLE_RESULT_JSON_END\n"
-    assert(commands.portable_end(done, Exited(0)) == commands.Finished(clone(done)))
+    assert(commands.portable_end(done, Exited(0), long) == commands.Finished(clone(done)))
     // Only a held lock or a lost connection sends a row to another box.
     let commands.Busy(
         _,
-    ) = commands.portable_end("\(started)PORTABLE_LOCK_BUSY\n", Exited(75)) else {
+    ) = commands.portable_end("\(started)PORTABLE_LOCK_BUSY\n", Exited(75), long) else {
         fail("a held lock did not free the row")
     }
-    let commands.Dropped(_) = commands.portable_end(started, Exited(255)) else {
+    let commands.Dropped(_) = commands.portable_end(started, Exited(255), long) else {
         fail("a lost connection was not a drop")
     }
-    let commands.Refused(_) = commands.portable_end(started, Exited(1)) else {
+    let commands.Refused(_) = commands.portable_end(started, Exited(1), long) else {
         fail("a failed runner was not refused")
     }
+}
+
+fn workload(p: mine.manifest.Portfolio, id: String) -> mine.manifest.Workload {
+    let Some(w) = mine.manifest.find_workload(p, id) else {
+        fail("missing workload \(id)")
+    }
+    w
+}
+
+@test
+fn a_row_s_limits_follow_its_estimate(root: Dir) -> Result[(), String] waits {
+    let limits: List[
+        (u64, u64),
+    ] = [(60u64, 480u64), (240, 480), (420, 840), (600, 1200), (int.U64_MAX, 3600)]
+    for (estimated_s, limit_s) in limits {
+        assert(commands.portable_row_timeout_s(estimated_s) == limit_s)
+    }
+    let portfolio = mine.manifest.load_portfolio(root)?
+    let all = view portfolio.workloads
+    // The live sweep lost store_keynote2 at 80 s.
+    assert(commands.row_budget(workload(portfolio, "store_keynote2"), all).limit_s >= 240)
+    let long = workload(portfolio, "gpt2-training")
+    let short = workload(portfolio, "audio_pcm")
+    assert(commands.row_budget(long, [clone(long)]) == budget(1200, 1200))
+    assert(commands.portable_reply_s(budget(1200, 1200)) == 2460)
+    // A short row outwaits a long one that holds the lock of its box.
+    assert(commands.row_budget(short, [clone(short)]) == budget(480, 480))
+    assert(commands.row_budget(short, all) == budget(480, 1200))
+    assert(commands.portable_reply_s(budget(480, 1200)) == 1740)
+    Ok(())
+}
+
+// What each classic row opens below the peer cache: with two kits compared, and what its
+// external peer adds.
+fn classic_inputs() -> List[(String, List[String], List[String])] {
+    [
+        ("json", ["sources/json"], ["json-serde/json-serde-peer"]),
+        (
+            "codecs",
+            ["codecs/flate-src", "codecs/flate-data"],
+            ["codecs/peer_libdeflate", "codecs/flate-data/dec/deflate-1m.bin"],
+        ),
+        ("awfy_langarena", ["sources/awfy"], ["awfy-rust/awfy-rust-harness"]),
+        ("compiler", ["sources/hjq"], []),
+        ("store_keynote2", ["sources/store-*"], ["store-redb/store-redb-peer"]),
+        ("http", ["http-src"], ["http-axum/axum-peer"]),
+        ("physics", ["sources/physics"], []),
+        ("public_crypto", ["sources/public_crypto"], []),
+        (
+            "parquet",
+            ["parquet/build/stage", "parquet/repo/data/taxi-zstd.parquet"],
+            ["parquet/build/bin/pqrs", "parquet/repo/datasets/MANIFEST.json"],
+        ),
+    ]
+}
+
+fn open_box(name: String, inputs: List[String], taken: u64) -> commands.OpenBox {
+    commands.OpenBox(name: clone(name), inputs: clone(inputs), taken: taken)
+}
+
+@test
+fn a_classic_row_only_starts_where_its_inputs_are_or_can_be_staged(
+    root: Dir,
+) -> Result[(), String] waits {
+    let portfolio = mine.manifest.load_portfolio(root)?
+    let mut classic = 0u64
+    for w in portfolio.workloads {
+        if !list.is_empty(commands.workload_inputs(w, false)) {
+            classic += 1
+        }
+    }
+    assert(classic == list.len(classic_inputs()), "a classic row is missing from this corpus")
+    for (id, compared, peer) in classic_inputs() {
+        let w = workload(portfolio, id)
+        for compare in [true, false] {
+            let mut needs = clone(compared)
+            if !compare {
+                for p in peer {
+                    list.push(mut needs, clone(p))
+                }
+            }
+            // One box holds some of the inputs, the other all or none.
+            for mask in 0u64 .. 1u64 << list.len(needs) {
+                let mut some: List[String] = ["unrelated"]
+                for i in 0u64 .. list.len(needs) {
+                    if mask >> i & 1 == 1 {
+                        list.push(mut some, clone(needs[i]))
+                    }
+                }
+                let whole = list.len(some) == list.len(needs) + 1
+                for other in [true, false] {
+                    let boxes: List[
+                        commands.OpenBox,
+                    ] = [
+                        open_box("planned", some, 6),
+                        open_box(
+                            "other",
+                            if other {
+                                clone(needs)
+                            } else {
+                                []
+                            },
+                            9,
+                        ),
+                    ]
+                    for kept in [true, false] {
+                        let expected = if whole {
+                            commands.Holder("planned")
+                        } else if other {
+                            commands.Holder("other")
+                        } else if kept {
+                            commands.Staged("planned")
+                        } else {
+                            commands.Nowhere
+                        }
+                        let placed = commands.place(w, compare, "planned", boxes, kept)
+                        assert(placed == expected, "\(id) with inputs \(mask)")
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 @test
@@ -214,9 +350,9 @@ fn a_box_without_a_workload_s_needs_never_accepts_it(root: Dir) -> Result[(), St
         let Some(w) = mine.manifest.find_workload(portfolio, id) else {
             return Error("missing workload \(id)")
         }
-        assert(commands.accepts(distro, w) == on_distro)
-        assert(commands.accepts(rust, w) == on_rust)
-        assert(commands.accepts(both, w) == on_both)
+        assert(commands.accepts(distro, w, true) == on_distro)
+        assert(commands.accepts(rust, w, true) == on_rust)
+        assert(commands.accepts(both, w, true) == on_both)
     }
     Ok(())
 }
