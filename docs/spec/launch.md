@@ -293,6 +293,11 @@ duplicate registration is `AlreadyRegistered(identity)`. A schema whose
 declaration fails over describe's empty memory store is `Migrate(text)`, the
 store error's text as a start prints it after `migration failed: `. The child
 encodes the error on stdout and exits 2. The error sum has that variant order.
+A release whose closure has no toolchain Runner cannot answer. When its install needs a Describe,
+the host refuses it on the recipe review, before it asks for approval or assembles it. A host that
+needs none, such as one without a Fleet bucket, installs it. A Describe child that exits 0 without an
+answer fails its admission at that exit. One that neither answers nor exits is stopped at the
+helper limit ("Helper limits"). Each refusal names the missing `launch_factory` or `launch_server` call.
 
 Place registration and assembly and encoding of the success response share
 one `bound bytes n_place`. After that bound ends, the parent may encode the
