@@ -24,7 +24,8 @@ type AbiCursor {
     offset: u64,
 }
 
-type LayoutHash = scoped fn(Bytes, Module, u32, mut Debit) -> Result[Inline[u8, 32], AdmissionError]
+// The closure hash of a type under the codec flags of its kind.
+type LayoutHash = scoped fn(Bytes, Module, u32, u8, mut Debit) -> Result[Inline[u8, 32], AdmissionError]
 
 type LayoutRow {
     // One more than the type's row in the pack, or 0 for an unused row.
@@ -37,14 +38,16 @@ type LayoutRow {
 
 const SHARED_LAYOUT: u64 = 0
 
-// What the drop and clone hooks of a type are in the pools of its pack: the
-// instance and the signature of each.
+// What the hooks of a type are in the pools of its pack: the instance and the
+// signature of each.
 type HookRows: key {
     drop: Option[(u32, u32)],
     clone: Option[(u32, u32)],
+    codec: Option[(u32, u32)],
+    key_codec: Option[(u32, u32)],
 }
 
-// Direct mapped by pool row.
+// Direct mapped by pool row and whether the kind has codecs.
 type LayoutMemo {
     rows: List[LayoutRow],
     // For each type of the pack, its hooks in the first body that held it.
@@ -58,18 +61,18 @@ fn layout_memo() -> LayoutMemo {
     layout_memo_for(0)
 }
 
-// A pack repeats its pool types across thousands of members. One row for each
-// type keeps every walk it can share. The ceiling holds the rows under 640 KiB.
+// A pack repeats its pool types across thousands of members. Two rows for each
+// type keep every walk it can share. The ceiling holds the rows under 2 MiB.
 fn layout_memo_for(types: u64) -> LayoutMemo {
     let n = if types < 64 {
         64u64
-    } else if types > 8192 {
-        8192u64
+    } else if types > 16384 {
+        16384u64
     } else {
         types
     }
-    let mut rows: List[LayoutRow] = list.with_capacity(n)
-    for _ in 0u64 .. n {
+    let mut rows: List[LayoutRow] = list.with_capacity(2 * n)
+    for _ in 0u64 .. 2 * n {
         list.push(mut rows, LayoutRow(id: 0, required: 0, hash: (0, 0, 0, 0), owner: 0))
     }
     let mut hooks: List[Option[HookRows]] = list.with_capacity(types)
@@ -80,7 +83,7 @@ fn layout_memo_for(types: u64) -> LayoutMemo {
 }
 
 fn layout_hash(raw: Bytes, m: Module, id: u32, mut memo: LayoutMemo, mut d: Debit) -> Result[Inline[u8, 32], AdmissionError] {
-    member_layout(raw, m, id, unpacked(), mut memo, mut d)
+    member_layout(raw, m, id, 0, unpacked(), mut memo, mut d)
 }
 
 // Stands for a body that is in no pack.
@@ -111,13 +114,17 @@ fn hook_rows(m: Module, b: PackedBody, hook: Option[u32]) -> Option[(u32, u32)] 
 }
 
 // unpack_body writes every pool row a body names with the same bytes, apart
-// from local ids and hooks. Closure numbering erases the ids, and only drop and
-// clone hooks can change a kind-zero layout. So bodies that agree on those
-// hooks for every type agree on every layout.
+// from local ids and hooks. Closure numbering erases the ids. So bodies that
+// agree on the hooks of every type agree on every closure.
 fn layout_owner(m: Module, b: PackedBody, mut memo: LayoutMemo) -> u64 {
     for local in 0u64 .. list.len(b.shapes) {
         let held = view m.tables.shapes[local].hooks
-        let mine = HookRows(drop: hook_rows(m, b, held.drop), clone: hook_rows(m, b, held.clone))
+        let mine = HookRows(
+            drop: hook_rows(m, b, held.drop),
+            clone: hook_rows(m, b, held.clone),
+            codec: hook_rows(m, b, held.codec),
+            key_codec: hook_rows(m, b, held.key_codec),
+        )
         let at: u64 = int.widen(b.shapes[local])
         if let Some(first) = memo.hooks[at] {
             if first != mine {
@@ -134,6 +141,7 @@ fn member_layout(
     raw: Bytes,
     m: Module,
     id: u32,
+    kind: u8,
     packed: PackedBody,
     mut memo: LayoutMemo,
     mut d: Debit,
@@ -149,16 +157,18 @@ fn member_layout(
         }
         memo.owner = Some(owner)
     }
-    let i = root % list.len(memo.rows)
+    let slot = if kind == 0 { 0u64 } else { 1u64 }
+    let i = (2 * root + slot) % list.len(memo.rows)
+    let key = 4 * (root + 1) + int.widen(kind)
     let available = d.limits.decoded_bytes - d.decoded
     {
         let row = view memo.rows[i]
-        if row.id == root + 1 && row.required <= available && row.owner == owner {
+        if row.id == key && row.required <= available && row.owner == owner {
             return Ok(digest_bytes(row.hash))
         }
     }
     let held = d.decoded
-    let c = number_closure(m, id, 0, mut d)?
+    let c = number_closure(m, id, kind, mut d)?
     let h = closure_digest(raw, m, c, mut d)?
     // The walk only releases replaced capacities. Each replacement is
     // at least as large as its predecessor, so even during growth at most
@@ -166,7 +176,7 @@ fn member_layout(
     let retained = d.decoded - held
     d.decoded = held
     memo.rows[i] = LayoutRow(
-        id: root + 1,
+        id: key,
         required: if retained <= available / 2 {
             retained * 2
         } else {
@@ -190,9 +200,10 @@ fn expanded_signature(
         data: Bytes,
         module: Module,
         ty: u32,
+        kind: u8,
         mut debit: Debit,
     ) -> Result[Inline[u8, 32], AdmissionError] {
-        layout_hash(data, module, ty, mut memo, mut debit)
+        member_layout(data, module, ty, kind, unpacked(), mut memo, mut debit)
     }
     signature_with(raw, m, id, factory, layout, mut d)
 }
@@ -239,7 +250,7 @@ fn signature_with(
         reserve_rows(mut d, mut g, 1, 32)?
         list.push(mut stack, AbiCursor(signature: cursor.signature, id: cursor.id, next: cursor.next+1, offset: link.end))
         if link.kind == LayoutRef {
-            let hash = layout(raw, m, link.id, mut d)?
+            let hash = layout(raw, m, link.id, 0, mut d)?
             wide_data(mut out, inline.as_list(hash), mut d)?
         } else if link.kind == PointeeRef || link.kind == SignatureRef {
             reserve_rows(mut d, mut g, 1, 32)?
