@@ -469,6 +469,21 @@ pkg fn row_path(route: u64, slot: u64) -> RowPath noalloc {
     RowPath(slots: (route ^ (1u64 << terminal)) | ((slot + 1) << terminal))
 }
 
+// Bias only the terminal digit. Even a maximum-sized leaf has far fewer
+// than 65,520 slots. The inverse is used only for a recorded member.
+pkg fn run_end(path: RowPath, member: u64) -> RowPath noalloc {
+    if path.slots == 0 {
+        return EMPTY_ROW_PATH
+    }
+    let shift: u64 = int.widen((63 - int.leading_zeros(path.slots)) & 48)
+    RowPath(slots: path.slots + ((15 - member) << shift))
+}
+
+pkg fn run_member(end: RowPath, member: u64) -> RowPath noalloc {
+    let shift: u64 = int.widen((63 - int.leading_zeros(end.slots)) & 48)
+    RowPath(slots: end.slots - ((15 - member) << shift))
+}
+
 pkg fn row_path_empty(path: RowPath) -> bool noalloc {
     path.slots == 0u64
 }
@@ -630,14 +645,79 @@ pkg fn read_row(leaf: Arc[page_layout.Page], slot: u64) -> Option[RowValue] in l
 
 /// Match both parts of a compressed leaf key without constructing the full key.
 pkg fn matches_key(raw: Bytes, slot: u64, key: Bytes) -> bool noalloc {
+    matched_cell(raw, slot, key) != 0
+}
+
+pkg fn matched_fixed_offset(raw: Bytes, slot: u64, key: Bytes, width: u64) -> Option[u64] noalloc {
+    let cell = matched_cell(raw, slot, key)
+    if cell != 0 && raw[cell] == 0 && u16_at(raw, cell + 1) == width {
+        return Some(cell + 3)
+    }
+    None
+}
+
+// A fixed-width leaf's mean entry length predicts the cell before reading
+// the directory. Both the directory and the complete key must still match.
+pkg fn hinted_value(
+    raw: Bytes,
+    heads: u64,
+    slot: u64,
+    key: Bytes,
+) -> Option[View[Bytes]] in raw noalloc {
+    if heads >= 2 && slot < heads && list.len(key) == 4 {
+        let end = list.len(raw) - 2 * heads
+        let stride = (end - page_layout.HEADER) / heads
+        let at = end - (heads - slot) * stride
+        let row: u64 = list.word_le(raw, at)
+        let actual: u16 = list.word_le(raw, end + 2 * slot)
+        let fields: u64 = list.word_le(raw, 0)
+        let prefix = (fields >> 32) & 65535
+        if at == int.widen(actual)
+            && fields & 255 == 0
+            && (fields >> 16) & 65535 == heads
+            && prefix > 0
+            && prefix <= 4 {
+            // A compressed four-byte key leaves room in this word for the
+            // complete suffix, value kind and inline width.
+            let first: u32 = list.word_le(raw, page_layout.HEADER)
+            let needle: u32 = list.word_le(key, 0)
+            let bits = prefix * 8
+            let suffix = 4 - prefix
+            let cell_bits = 16 + suffix * 8
+            let encoded = suffix | ((int.widen(needle) >> bits) << 16)
+            let cell = row >> cell_bits
+            if (int.widen(first ^ needle) & ((1u64 << bits) - 1)) != 0
+                || row & ((1u64 << cell_bits) - 1) != encoded
+                || cell & 255 != 0 {
+                return None
+            }
+            let start = at + 5 + suffix
+            return Some(list.slice(raw, start, start + ((cell >> 8) & 65535)))
+        }
+    }
+    let cell = matched_cell(raw, slot, key)
+    if cell == 0 {
+        return None
+    }
+    page_layout.raw_inline_value(raw, cell)
+}
+
+fn matched_cell(raw: Bytes, slot: u64, key: Bytes) -> u64 noalloc {
     let image_header: u64 = list.word_le(raw, 0)
     let n = (image_header >> 16) & 65535
     if (image_header & 255) != 0 || slot >= n {
-        return false
+        return 0
     }
     let prefix = (image_header >> 32) & 65535
     let at = u16_at(raw, list.len(raw) - 2 * (n - slot))
     let suffix = u16_at(raw, at)
+    if key_parts_match(raw, key, prefix, at, suffix) {
+        return at + 2 + suffix
+    }
+    0
+}
+
+fn key_parts_match(raw: Bytes, key: Bytes, prefix: u64, at: u64, suffix: u64) -> bool noalloc {
     if list.len(key) != prefix + suffix {
         return false
     }

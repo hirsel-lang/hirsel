@@ -2717,7 +2717,7 @@ fn point_index_coherence_and_recycled_draft_law(d: Dir, tasks: Tasks) -> Result[
     }
     let stats_before_warm = option.unwrap(point_index_stats(db))
     assert(stats_before_warm.capacity > 0u64)
-    assert(stats_before_warm.allocated_bytes <= stats_before_warm.capacity * 32u64)
+    assert(stats_before_warm.allocated_bytes <= stats_before_warm.capacity * 16u64)
     let inv_before = stats_before_warm.invalidations
 
     for round in 0u64 .. 40u64 {
@@ -2984,7 +2984,7 @@ fn point_index_coherence_and_recycled_draft_law(d: Dir, tasks: Tasks) -> Result[
     }
     close(take reopened)?
 
-    // Hard memory ceiling & evictions: resident_limit = 524,288 B -> budget = 256 slots (8 KiB).
+    // Hard memory ceiling & evictions: resident_limit = 524,288 B -> budget = 512 slots (8 KiB).
     let (clock_small, _hcs) = provide.clock(30000u64, 30000u64)
     let mut small_db = test_db(clock_small, 524288u64)
     let small_acc = {
@@ -3010,7 +3010,7 @@ fn point_index_coherence_and_recycled_draft_law(d: Dir, tasks: Tasks) -> Result[
                 writes,
                 scoped fn(mut tx: Tx) -> Result[(), Error] {
                     for id in 0u32 .. 700u32 {
-                        put(mut tx, small_acc, id, 500u64 + int.widen(id))?
+                        put(mut tx, small_acc, id * 16u32, 500u64 + int.widen(id))?
                     }
                     Ok(())
                 },
@@ -3030,7 +3030,7 @@ fn point_index_coherence_and_recycled_draft_law(d: Dir, tasks: Tasks) -> Result[
                 writes,
                 scoped fn(mut tx: Tx) -> Result[(), Error] {
                     for id in 0u32 .. 700u32 {
-                        assert(fetch(tx, small_acc, id)? == Some(500u64 + int.widen(id)))
+                        assert(fetch(tx, small_acc, id * 16u32)? == Some(500u64 + int.widen(id)))
                     }
                     Ok(())
                 },
@@ -3040,12 +3040,12 @@ fn point_index_coherence_and_recycled_draft_law(d: Dir, tasks: Tasks) -> Result[
         fail("point-index: small read verify failed")
     }
     let small_stats = option.unwrap(point_index_stats(small_db))
-    assert(small_stats.capacity == 256u64)
-    assert(small_stats.allocated_bytes <= 256u64 * 32u64)
+    assert(small_stats.capacity == 512u64)
+    assert(small_stats.allocated_bytes <= 512u64 * 16u64)
     assert(small_stats.evictions > 0u64)
     // Verify repeated overwrites recycle the single Box[Prepared] cleanly.
     for round in 0u64 .. 10u64 {
-        let k: u32 = int.truncate(round)
+        let k: u32 = int.truncate(round * 16)
         let Committed(
             _,
         ) = run_draft_in_turn(
@@ -3079,6 +3079,212 @@ fn point_index_coherence_and_recycled_draft_law(d: Dir, tasks: Tasks) -> Result[
                 None => false,
             },
         )
+    }
+    Ok(())
+}
+
+fn transfer_index_pass(mut db: Db, accounts: Table[u32, u64]) -> Result[(), Error] waits {
+    for chunk in 0u32 .. 100u32 {
+        let Committed(
+            _,
+        ) = run_draft_in_turn(
+            mut db,
+            None,
+            scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+                apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: Tx) -> Result[(), Error] {
+                        for i in 0u32 .. 1000u32 {
+                            let key = (i * 100u32 + chunk)
+                            assert(fetch(tx, accounts, key)? == Some(1000000u64 + int.widen(key)))
+                        }
+                        Ok(())
+                    },
+                )
+            },
+        )? else {
+            fail("account read failed")
+        }
+    }
+    Ok(())
+}
+
+fn transfer_at(mut tx: Tx, accounts: Table[u32, u64], a: u32, b: u32) -> Result[(), Error] {
+    let from = option.unwrap(fetch(tx, accounts, a)?)
+    let to = option.unwrap(fetch(tx, accounts, b)?)
+    put(mut tx, accounts, a, from - 1)?
+    put(mut tx, accounts, b, to + 1)
+}
+
+fn require_direct_transfer(mut db: Db, take staged: RanDraft) -> Result[(), Error] waits {
+    let mut draft = take staged
+    let mut reserves = empty_inline_reserves()
+    let Some(
+        CommitReady(take room),
+    ) = try_admit_direct_overwrite(mut db, 0, mut draft, mut reserves) else {
+        fail("resident transfer missed direct admission")
+    }
+    let mut publication = NoSnapshot
+    let (
+        take committed,
+        take pending,
+    ) = install_admitted_draft(mut db, 0, mut draft, mut reserves, mut publication, take room)
+    recycle_ran_draft(mut db, take draft)
+    if let Some(index) = committed.window_slot {
+        let Journal(sequence, 0, version) = committed.ticket.mark else {
+            fail("ordered transfer lost journal mark")
+        }
+        if let Some(mut slot) = db.call_streams.slots[index] {
+            txn.stamp_last_reply(mut slot.entry_charges, sequence, version)
+        } else {
+            fail("ordered transfer lost live stream")
+        }
+    }
+    remember_inline_turn(mut db, committed.inline_pages)
+    deliver_commit_handoff(mut db, take pending, HandoffTurnBatch)
+}
+
+@test
+fn point_index_100k_hit_rate_law() -> Result[(), Error] waits {
+    let (clock, _) = provide.clock(1000u64, 1000u64)
+    let mut db = test_db(clock, 268435456u64)
+    let mut decl = declare(db, Migrate)?
+    let balance: std.codec.Codec[u64] = std.codec.of()
+    let table = declare_table_with(mut decl, "accounts", std.codec.key_u32(), balance)?
+    let accounts = finish(mut decl, take table)?
+    let _ = seal(mut db, take decl)?
+    for chunk in 0u32 .. 100u32 {
+        let Committed(
+            _,
+        ) = run_draft_in_turn(
+            mut db,
+            None,
+            scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+                apply_body(
+                    mut draft,
+                    writes,
+                    scoped fn(mut tx: Tx) -> Result[(), Error] {
+                        for i in 0u32 .. 1000u32 {
+                            let id = chunk * 1000u32 + i
+                            put(mut tx, accounts, id, 1000000u64 + int.widen(id))?
+                        }
+                        Ok(())
+                    },
+                )
+            },
+        )? else {
+            fail("account seed failed")
+        }
+    }
+    transfer_index_pass(mut db, accounts)?
+    let warm = option.unwrap(point_index_stats(db))
+    assert(warm.capacity == 262144u64)
+    assert(warm.allocated_bytes == 4194304u64)
+    transfer_index_pass(mut db, accounts)?
+    let stats = option.unwrap(point_index_stats(db))
+    assert(stats.hits - warm.hits == 100000u64)
+    assert(stats.misses == warm.misses)
+    assert(stats.evictions == 0u64)
+    let _ = begin_turn_batch(mut db)?
+    for i in 0u32 .. 256u32 {
+        let a = i * 389u32
+        let b = if i % 2 == 0 {
+            a + 1u32
+        } else {
+            99999u32 - a
+        }
+        let wall = host.wall_ms(db.clock)
+        let Ran(
+            RanCommit(Ok(()), take draft),
+        ) = stage_resident(
+            mut db,
+            0u64,
+            wall,
+            None,
+            scoped fn(mut body: BodyDraft, writes: WriteIndexes) -> Result[(), Error] {
+                apply_body(
+                    mut body,
+                    writes,
+                    scoped fn(mut tx: Tx) -> Result[(), Error] {
+                        transfer_at(mut tx, accounts, a, b)
+                    },
+                )
+            },
+        ) else {
+            fail("transfer draft failed")
+        }
+        require_direct_transfer(mut db, take draft)?
+    }
+    flush_turn_batch(mut db)?
+    let after = option.unwrap(point_index_stats(db))
+    assert(after.hits - stats.hits == 512u64)
+    assert(after.invalidations == stats.invalidations)
+    let name = law_stream_name(b"direct-transfer", keyed_time(db))
+    let binding = queue_binding([1u8; 16], [2u8; 16])
+    let QueueReady(
+        owner,
+        None,
+        None,
+    ) = resume_queue(mut db, name, binding, 1, 1, None, None, true)? else {
+        fail("transfer stream unavailable")
+    }
+    let plan = Plan(n_e: 65536, s_e: 1u64 << 24, reply_max: 64, trace: None)
+    let _ = begin_turn_batch(mut db)?
+    for p in 0u64 .. 40 {
+        let digest = request_digest(b"transfer", types.key_word(p))
+        let QueueRun(take complete) = admit_queue(mut db, owner, p, digest, b"transfer", 64)? else {
+            fail("transfer queue admission failed")
+        }
+        let DraftedCall(
+            stage: take stage,
+            next_id: high,
+            ..,
+        ) = draft_call(
+            db,
+            complete,
+            next_call_info(db),
+            plan,
+            None,
+            map.new(),
+            scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+                result.unwrap(transfer_at(mut tx, accounts, 100u32, 99900u32))
+                Ok(types.key_word(p))
+            },
+        )
+        let Ran(RanCommit(Ok(_), take draft)) = take stage else {
+            fail("ordered transfer draft failed")
+        }
+        pages.set_next_node(mut db.holders, high)
+        assert(txn.streams_deferred(draft.draft.pages))
+        assert(pages.data_row_count(draft.draft.stream_ops) > 0)
+        require_direct_transfer(mut db, take draft)?
+        free_stream_reservation(mut db, complete.stream, p, Some(complete.reservation))
+    }
+    flush_turn_batch(mut db)?
+    for p in 0u64 .. 40 {
+        let digest = request_digest(b"transfer", types.key_word(p))
+        let QueueDuplicate(
+            0u8,
+            raw,
+        ) = admit_queue(mut db, owner, p, digest, b"transfer", 64)? else {
+            fail("transfer replay lost a reply")
+        }
+        assert(raw == types.key_word(p))
+    }
+    let read = reader(db)?
+    let snap = snapshot(db)
+    assert(get(read, snap, accounts, 100u32)? == Some(1000060u64))
+    assert(get(read, snap, accounts, 99900u32)? == Some(1099940u64))
+    for i in 0u32 .. 256u32 {
+        let a = i * 389u32
+        let b = if i % 2 == 0 {
+            a + 1u32
+        } else {
+            99999u32 - a
+        }
+        assert(get(read, snap, accounts, a)? == Some(999999u64 + int.widen(a)))
+        assert(get(read, snap, accounts, b)? == Some(1000001u64 + int.widen(b)))
     }
     Ok(())
 }

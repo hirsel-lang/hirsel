@@ -135,28 +135,26 @@ const POINT_INDEX_KEY_MAX: u64 = 16
 
 const POINT_INDEX_MIN_SLOTS: u64 = 256
 
-const POINT_INDEX_MAX_SLOTS: u64 = 131072
+const POINT_INDEX_MAX_SLOTS: u64 = 262144
+
+const POINT_INDEX_PROBE_LIMIT: u64 = 16
 
 const RECYCLED_KEY_MAX: u64 = 128
 
+// Sixteen adjacent integer keys often share one route and consecutive leaf
+// slots. Only learned keys set a bit. A gap or leaf boundary starts another run.
 type PointIndexEntry: plain {
-    collection: u32,
+    group: u32,
     epoch: u16,
-    key_len: u8,
-    _pad: u8,
-    w0: u64,
-    w1: u64,
-    path: page_inline.RowPath
+    members: u16,
+    end: page_inline.RowPath
 }
 
 const EMPTY_POINT_ENTRY: PointIndexEntry = PointIndexEntry(
-    collection: 0u32,
+    group: 0u32,
     epoch: 0u16,
-    key_len: 0u8,
-    _pad: 0u8,
-    w0: 0u64,
-    w1: 0u64,
-    path: page_inline.EMPTY_ROW_PATH,
+    members: 0u16,
+    end: page_inline.EMPTY_ROW_PATH,
 )
 
 pkg type PointIndexStats: plain {
@@ -171,7 +169,6 @@ pkg type PointIndexStats: plain {
 type PointIndex {
     branch_id: u32,
     epoch: u16,
-    evict_way: u8,
     gen: u64,
     mask: u64,
     slots: List[PointIndexEntry],
@@ -185,7 +182,6 @@ fn empty_point_index() -> PointIndex {
     PointIndex(
         branch_id: 0u32,
         epoch: 1u16,
-        evict_way: 0u8,
         gen: 0u64,
         mask: 0u64,
         slots: list.new(),
@@ -230,7 +226,6 @@ fn allocate_point_index(resident_limit: u64) -> PointIndex {
             return PointIndex(
                 branch_id: 0u32,
                 epoch: 1u16,
-                evict_way: 0u8,
                 gen: 0u64,
                 mask: cap - 1u64,
                 slots: take slots,
@@ -290,7 +285,7 @@ pkg fn sync_point_index(warm: core.Cell[WriterWarm], branch_id: u32, gen: u64) {
                 if local.point.epoch == 65535u16 {
                     let n = list.len(local.point.slots)
                     for i in 0u64 .. n {
-                        local.point.slots[i].epoch = 0u16
+                        local.point.slots[i] = EMPTY_POINT_ENTRY
                     }
                     local.point.epoch = 1u16
                 } else {
@@ -319,41 +314,30 @@ pkg fn point_index_stats(warm: core.Cell[WriterWarm]) -> PointIndexStats {
     )
 }
 
-fn pack_point_key(raw: Bytes) -> Option[(u8, u64, u64)] noalloc {
-    let n = list.len(raw)
-    if n > POINT_INDEX_KEY_MAX {
-        return None
-    }
-    if n == 4u64 {
-        let w: u32 = list.word_le(raw, 0)
-        return Some((4u8, int.widen(w), 0u64))
-    }
-    if n == 8u64 {
-        return Some((8u8, list.word_le(raw, 0), 0u64))
-    }
-    if n == 16u64 {
-        return Some((16u8, list.word_le(raw, 0), list.word_le(raw, 8)))
-    }
-    if n < 8u64 {
-        return Some((int.truncate(n), pack_tail_u64(raw, 0, n), 0u64))
-    }
-    Some((int.truncate(n), list.word_le(raw, 0), pack_tail_u64(raw, 8, n - 8)))
-}
-
-fn point_mix(h: u64, w: u64) -> u64 noalloc {
-    let m = int.wrapping_mul(h ^ w, 0x9e3779b97f4a7c15u64)
-    m ^ (m >> 32)
-}
-
-fn point_hash(collection: u32, key_len: u8, w0: u64, w1: u64) -> u64 noalloc {
-    let tag: u64 = (int.widen(collection) << 8) | int.widen(key_len)
-    let h0 = point_mix(0xcbf29ce484222325u64, tag)
-    let h1 = point_mix(h0, w0)
-    if w1 != 0u64 {
-        point_mix(h1, w1)
+// A tag selects a candidate only. The current root must supply the exact leaf key.
+fn point_hash(collection: u32, key: Bytes) -> u64 noalloc {
+    let n = list.len(key)
+    let salt = int.wrapping_mul((int.widen(collection) << 8) | n, 0x9e3779b97f4a7c15u64)
+    let word: u64 = if n == 4 {
+        let w: u32 = list.word_be(key, 0)
+        int.widen(w)
+    } else if n == 8 {
+        list.word_be(key, 0)
+    } else if n < 8 {
+        pack_tail_u64(key, 0, n)
     } else {
-        h1
+        let tail = if n == 16 {
+            list.word_be(key, 8)
+        } else {
+            pack_tail_u64(key, 8, n - 8)
+        }
+        let first = int.wrapping_mul(list.word_be(key, 0), 0x9e3779b97f4a7c15u64)
+        first ^ (first >> 32) ^ tail
     }
+    let folded = word ^ (word >> 32)
+    let group = (folded >> 4) ^ (folded >> 20)
+    let mixed = int.wrapping_mul(group, 3) ^ salt ^ (salt >> 32)
+    (mixed << 4) | (folded & 15)
 }
 
 fn point_index_probe[Event: inert + shareable + send](
@@ -364,40 +348,35 @@ fn point_index_probe[Event: inert + shareable + send](
     let WriterCache(_, _, warm) = tx.cache else {
         return None
     }
-    if option.is_some(view tx.owned.roots) || option.is_some(tx.shared) {
+    if option.is_some(view tx.owned.roots)
+        || option.is_some(tx.shared)
+        || list.len(inner) > POINT_INDEX_KEY_MAX {
         return None
     }
-    let (key_len, w0, w1) = pack_point_key(inner)?
     cell.with(
         warm,
-        (collection, key_len, w0, w1),
-        fn(mut local: WriterWarm, take q: (u32, u8, u64, u64)) -> Option[page_inline.RowPath] {
-            if local.point.mask == 0u64 {
+        point_hash(collection, inner),
+        fn(mut local: WriterWarm, take hash: u64) -> Option[page_inline.RowPath] {
+            let mask = local.point.mask
+            if mask == 0 {
                 return None
             }
-            let (coll, klen, kw0, kw1) = q
-            let idx = point_hash(coll, klen, kw0, kw1) & local.point.mask
-            let alt = idx ^ 1u64
-            let ep = local.point.epoch
-            let e0 = local.point.slots[idx]
-            if e0.epoch == ep
-                && e0.collection == coll
-                && e0.key_len == klen
-                && e0.w0 == kw0
-                && e0.w1 == kw1 {
-                local.point.hits += 1u64
-                return Some(e0.path)
+            let epoch = local.point.epoch
+            let group: u32 = int.truncate(hash >> 4)
+            let bit: u16 = 1u16 << int.truncate(hash & 15)
+            let mut at = (hash >> 4) & mask
+            for _ in 0u64 .. POINT_INDEX_PROBE_LIMIT {
+                let entry = local.point.slots[at]
+                if entry.epoch != epoch {
+                    break
+                }
+                if entry.group == group && entry.members & bit != 0 {
+                    local.point.hits += 1
+                    return Some(page_inline.run_member(entry.end, hash & 15))
+                }
+                at = (at + 1) & mask
             }
-            let e1 = local.point.slots[alt]
-            if e1.epoch == ep
-                && e1.collection == coll
-                && e1.key_len == klen
-                && e1.w0 == kw0
-                && e1.w1 == kw1 {
-                local.point.hits += 1u64
-                return Some(e1.path)
-            }
-            local.point.misses += 1u64
+            local.point.misses += 1
             None
         },
     )
@@ -412,55 +391,68 @@ fn point_index_store[Event: inert + shareable + send](
     let WriterCache(_, _, warm) = tx.cache else {
         return ()
     }
-    if page_inline.row_path_empty(path)
-        || option.is_some(view tx.owned.roots)
-        || option.is_some(tx.shared) {
-        return ()
-    }
-    let Some((key_len, w0, w1)) = pack_point_key(inner) else {
+    if option.is_some(view tx.owned.roots)
+        || option.is_some(tx.shared)
+        || list.len(inner) > POINT_INDEX_KEY_MAX {
         return ()
     }
     cell.with(
         warm,
-        (collection, key_len, w0, w1, path),
-        fn(mut local: WriterWarm, take item: (u32, u8, u64, u64, page_inline.RowPath)) {
-            if local.point.mask == 0u64 {
+        (point_hash(collection, inner), path),
+        fn(mut local: WriterWarm, take item: (u64, page_inline.RowPath)) {
+            let mask = local.point.mask
+            if mask == 0 {
                 return ()
             }
-            let (coll, klen, kw0, kw1, p) = item
-            let idx = point_hash(coll, klen, kw0, kw1) & local.point.mask
-            let alt = idx ^ 1u64
-            let ep = local.point.epoch
-            let entry = PointIndexEntry(
-                collection: coll,
-                epoch: ep,
-                key_len: klen,
-                _pad: 0u8,
-                w0: kw0,
-                w1: kw1,
-                path: p,
-            )
-            let e0 = local.point.slots[idx]
-            if e0.epoch != ep
-                || (e0.collection == coll && e0.key_len == klen && e0.w0 == kw0 && e0.w1 == kw1) {
-                local.point.slots[idx] = entry
-                return ()
+            let (hash, path) = item
+            let epoch = local.point.epoch
+            let group: u32 = int.truncate(hash >> 4)
+            let bit: u16 = 1u16 << int.truncate(hash & 15)
+            let end = page_inline.run_end(path, hash & 15)
+            let home = (hash >> 4) & mask
+            let mut at = home
+            let mut free: Option[u64] = None
+            let mut merge: Option[u64] = None
+            for _ in 0u64 .. POINT_INDEX_PROBE_LIMIT {
+                let held = local.point.slots[at]
+                if held.epoch != epoch {
+                    free = Some(option.unwrap_or(free, at))
+                    break
+                }
+                let mut members = held.members
+                if held.group == group {
+                    if held.end == end {
+                        merge = Some(at)
+                    }
+                    if members & bit != 0 {
+                        // Only a rejected candidate is refreshed or removed.
+                        local.point.hits -= 1
+                        local.point.misses += 1
+                        members = members ^ bit
+                        local.point.slots[at].members = members
+                    }
+                }
+                if members == 0 && option.is_none(free) {
+                    free = Some(at)
+                }
+                at = (at + 1) & mask
             }
-            let e1 = local.point.slots[alt]
-            if e1.epoch != ep
-                || (e1.collection == coll && e1.key_len == klen && e1.w0 == kw0 && e1.w1 == kw1) {
-                local.point.slots[alt] = entry
-                return ()
+            if !page_inline.row_path_empty(path) {
+                if let Some(slot) = merge {
+                    local.point.slots[slot].members = local.point.slots[slot].members | bit
+                    return ()
+                }
+                let slot = match free {
+                    Some(index) => index,
+                    None => {
+                        local.point.evictions += 1
+                        home
+                    },
+                }
+                local.point.slots[
+                    slot
+                ] = PointIndexEntry(group: group, epoch: epoch, members: bit, end: end)
             }
-            let victim = if local.point.evict_way == 0u8 {
-                local.point.evict_way = 1u8
-                idx
-            } else {
-                local.point.evict_way = 0u8
-                alt
-            }
-            local.point.slots[victim] = entry
-            local.point.evictions += 1u64
         },
     )
 }
@@ -470,41 +462,7 @@ fn point_index_remove[Event: inert + shareable + send](
     collection: u32,
     inner: Bytes,
 ) {
-    let WriterCache(_, _, warm) = tx.cache else {
-        return ()
-    }
-    let Some((key_len, w0, w1)) = pack_point_key(inner) else {
-        return ()
-    }
-    cell.with(
-        warm,
-        (collection, key_len, w0, w1),
-        fn(mut local: WriterWarm, take q: (u32, u8, u64, u64)) {
-            if local.point.mask == 0u64 {
-                return ()
-            }
-            let (coll, klen, kw0, kw1) = q
-            let idx = point_hash(coll, klen, kw0, kw1) & local.point.mask
-            let alt = idx ^ 1u64
-            let ep = local.point.epoch
-            let e0 = local.point.slots[idx]
-            if e0.epoch == ep
-                && e0.collection == coll
-                && e0.key_len == klen
-                && e0.w0 == kw0
-                && e0.w1 == kw1 {
-                local.point.slots[idx].epoch = 0u16
-            }
-            let e1 = local.point.slots[alt]
-            if e1.epoch == ep
-                && e1.collection == coll
-                && e1.key_len == klen
-                && e1.w0 == kw0
-                && e1.w1 == kw1 {
-                local.point.slots[alt].epoch = 0u16
-            }
-        },
-    )
+    point_index_store(tx, collection, inner, page_inline.EMPTY_ROW_PATH)
 }
 
 pkg fn take_recycled_key[Event: inert + shareable + send](
