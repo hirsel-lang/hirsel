@@ -2316,6 +2316,8 @@ revision. A client that repeats a deploy asks by name. While that revision is un
 the same release, the client resubmits its saved plan, whatever predecessor the command names.
 A finished revision gets a successor when the command names it or repeats its release. Any other
 release that does not name the current revision is refused.
+A session of `hirsel dev` always names the current one, so its next publication also replaces what
+`hirsel deploy` or a rollback put on its host.
 It may answer `AlreadyAt` when the current revision has the same ordered roots,
 dependency graph and parallel limit, and each root still selects the release
 recorded by that revision at the submitted input and policy. The answer carries
