@@ -11,6 +11,50 @@ fn reserved(size: u64) -> Result[Bytes, String] {
     Ok(take raw)
 }
 
+type PackedChunk: send = Output(Bytes) | Error(Bytes) | OutputDone | ErrorDone
+
+fn read_packed_stream(
+    take stream: ReadHalf,
+    take to: Sender[PackedChunk],
+    is_error: bool,
+) waits {
+    let mut pipe = take stream
+    let mut data: Bytes = list.with_capacity(65536)
+    while let Ok(n) = host.recv_bounded(mut pipe, mut data, 65536, Never) {
+        if n == 0 {
+            break
+        }
+        let event = if is_error {
+            Error(replace(mut data, []))
+        } else {
+            Output(replace(mut data, []))
+        }
+        if result.is_err(channel.send(to, take event)) {
+            return
+        }
+        list.clear(mut data)
+    }
+    let _ = channel.send(
+        to,
+        if is_error { ErrorDone } else { OutputDone },
+    )
+}
+
+fn owned_text_slice(text: String, lo: u64, hi: u64) -> String {
+    match string.from_utf8(clone(list.slice(string.as_bytes(text), lo, hi))) {
+        Ok(take s) => take s,
+        Error(_) => string.new(),
+    }
+}
+
+fn progress_count(text: String) -> Option[u64] {
+    let Some(rest) = string.strip_prefix(text, "hirsel-progress packed ") else {
+        return None
+    }
+    let end = option.unwrap_or(string.find(rest, 0, "\n"), string.byte_len(rest))
+    result.ok(int.parse(string.slice(rest, 0, end)))
+}
+
 // Encodes a `packed_wire.PackedRequestHeader` with trailing framed `bodies`. The bodies
 // fill a large part of this worker's memory, so each is copied once into a buffer that never grows.
 fn framed_request(
@@ -103,6 +147,7 @@ fn inspect_image(
     digest: Hash,
     image: Bytes,
     describe: bool,
+    attempt: Option[Attempt],
 ) -> Result[Option[Bytes], Failure] waits {
     if let Some(p) = view r.publish {
         if list.len(image) > p.image_bytes {
@@ -112,7 +157,7 @@ fn inspect_image(
         return Ok(None)
     }
     let end = child_deadline(ctx, r.deadline, r.publish)
-    let result = describe_image(ctx, mut seen, r.root, r.packed, digest, image, end, None)
+    let result = describe_image(ctx, mut seen, r.root, r.packed, digest, image, end, None, attempt)
     child_time(ctx, end, r.deadline, r.publish, DescribeChild)?
     Ok(Some((take result) ?=> |why| Unassembled(take why)))
 }
@@ -155,7 +200,16 @@ fn evaluate(
             | platform.launcher.ReaderMode(..) => None,
     }
     let end = int.saturating_add(host.mono_ns(ctx.clock), platform.DEFAULT_ADMISSION_MS * 1000000)
-    let answer = evaluate_record(ctx, mut seen, launch.assembly, end, take preview)
+    let attempt = match view launch.mode {
+        DescribeMode(a) => Some(a),
+        PreviewMode(a, _) => Some(a),
+        platform.launcher.InstallMode(..)
+            | platform.launcher.ServingMode(..)
+            | platform.launcher.PrepareMode(..)
+            | platform.launcher.StoreControlMode(..)
+            | platform.launcher.ReaderMode(..) => None,
+    }
+    let answer = evaluate_record(ctx, mut seen, launch.assembly, end, take preview, attempt)
     if host.mono_ns(ctx.clock) >= end {
         return Refused(take child, Image("the evaluation deadline passed"))
     }
@@ -171,13 +225,14 @@ fn evaluate_record(
     assembly: Bytes,
     end: u64,
     take preview: Option[Bytes],
+    attempt: Option[Attempt],
 ) -> Result[Bytes, String] waits {
     let record = read_record(ctx.root, hash_of(assembly)?)?
     if !record.packed {
         return Error("the assembly is not a packed image")
     }
     let image = get(ctx.root, "images/\(std.digest.to_hex(record.image))", 268435456)?
-    describe_image(ctx, mut seen, record.recipe, true, record.image, image, end, take preview)
+    describe_image(ctx, mut seen, record.recipe, true, record.image, image, end, take preview, attempt)
 }
 
 // A `preview` holds the previous release's entries and its Store's catalog, and the answer is
@@ -191,6 +246,7 @@ fn describe_image(
     image: Bytes,
     end: u64,
     take preview: Option[Bytes],
+    attempt: Option[Attempt],
 ) -> Result[Bytes, String] waits {
     let release = checked(ctx.root, root, mut seen)?
     let n_place = release.candidate.recipe.launch.n_place
@@ -244,7 +300,7 @@ fn describe_image(
         let c: std.codec.Codec[packed.packed_wire.DescribeExecutableRequest] = std.codec.of()
         (packed.packed_wire.DescribeExecutable, request_bytes(c, request)?)
     }
-    let raw = ctx.packed(end, command, take input)?
+    let raw = ctx.packed(end, attempt, command, take input)?
     let reply: packed.packed_wire.DescribeReply = read(raw)?
     match take reply {
         packed.packed_wire.Described(take result) => {
@@ -274,8 +330,10 @@ fn describe_image(
 fn packed_call(
     p: Programs,
     until: u64,
+    attempt: Option[Attempt],
     command: packed.packed_wire.Command,
     take data: Bytes,
+    progress: scoped fn() waits,
 ) -> Result[Bytes, String] waits {
     let Some(base) = std.path.parent(p.cli) else {
         return Error("missing compiler directory")
@@ -293,51 +351,126 @@ fn packed_call(
         cwd: "",
         stdin: Pipe,
         stdout: Pipe,
-        stderr: Null,
+        stderr: Pipe,
         foreground: false,
     )
     let Spawned(
         take proc,
         Some(take pipe),
         Some(take half),
-        _,
+        Some(take errors),
     ) = exec.host_path(p.run, path, launch) ?=> |_| "cannot start packed compiler" else {
         return Error("missing compiler streams")
     }
     let mut child = take proc
     let mut input = take pipe
     let mut output = take half
+    let (to, from): (Sender[PackedChunk], Receiver[PackedChunk]) = channel.new(16u64)
+    let output_reader = task.spawn(
+        p.tasks,
+        bytes 1048576,
+        take output,
+        channel.sender(to),
+        false,
+        read_packed_stream,
+    )
+    let error_reader = task.spawn(
+        p.tasks,
+        bytes 131072,
+        take errors,
+        channel.sender(to),
+        true,
+        read_packed_stream,
+    )
     let end = At(p.clock, until)
     net.send_all(mut input, data, b"", end) ?=> |_| "packed compiler input lost"
     drop(take input)
     drop(take data)
     let mut reply: Bytes = []
-    let mut chunk: Bytes = list.with_capacity(65536)
-    loop {
-        list.clear(mut chunk)
-        let n = host.recv_bounded(mut output, mut chunk, 65536, end)
-            ?=> |_| "packed compiler output lost"
-        if n == 0 {
-            break
+    let mut errors: String = string.new()
+    let mut pending_error: String = string.new()
+    let mut output_done = false
+    let mut error_done = false
+    let mut progress_seen = 0u64
+    let mut progress_reported = 0u64
+    while !output_done || !error_done {
+        match channel.receive_until(from, end) {
+            Ok(Output(take chunk)) => {
+                if list.len(chunk) > 268436480 - list.len(reply) {
+                    return Error("packed compiler reply too large")
+                }
+                list.append(mut reply, chunk)
+            },
+            Ok(Error(take chunk)) => {
+                string.push(mut pending_error, string.lossy_utf8(chunk))
+                if string.byte_len(pending_error) > 8192u64 {
+                    if string.byte_len(errors) < 8192u64 {
+                        let room = 8192u64 - string.byte_len(errors)
+                        string.push(mut errors, string.slice(pending_error, 0, order.min(room, string.byte_len(pending_error))))
+                    }
+                    pending_error = string.new()
+                }
+                while let Some(at) = string.find(pending_error, 0, "\n") {
+                    let whole = replace(mut pending_error, string.new())
+                    let line = owned_text_slice(whole, 0, at)
+                    if let Some(count) = progress_count(line) {
+                        if count > progress_seen {
+                            progress_seen = count
+                            let now = host.mono_ns(p.clock)
+                            if progress_reported == 0u64 || now - progress_reported >= 1000000000u64 {
+                                progress_reported = now
+                                progress()
+                            }
+                        }
+                    } else if string.byte_len(errors) < 8192u64 {
+                        let room = 8192u64 - string.byte_len(errors)
+                        string.push(mut errors, string.slice(line, 0, order.min(room, string.byte_len(line))))
+                    }
+                    let whole_len = string.byte_len(whole)
+                    pending_error = owned_text_slice(whole, at + 1u64, whole_len)
+                }
+            },
+            Ok(OutputDone) => { output_done = true },
+            Ok(ErrorDone) => { error_done = true },
+            Error(Empty) => return Error("packed compiler output timed out"),
+            Error(Closed) => return Error("packed compiler output lost"),
         }
-        if n > 268436480 - list.len(reply) {
-            return Error("packed compiler reply too large")
+    }
+    let _ = task.join(take output_reader)
+    let _ = task.join(take error_reader)
+    if string.byte_len(pending_error) != 0u64 {
+        if string.byte_len(errors) < 8192u64 {
+            let room = 8192u64 - string.byte_len(errors)
+            string.push(mut errors, string.slice(pending_error, 0, order.min(room, string.byte_len(pending_error))))
         }
-        list.append(mut reply, chunk)
+        if let Some(count) = progress_count(pending_error) {
+            if count > progress_seen {
+                progress_seen = count
+                let now = host.mono_ns(p.clock)
+                if progress_reported == 0u64 || now - progress_reported >= 1000000000u64 {
+                    progress_reported = now
+                    progress()
+                }
+            }
+        }
     }
     let Ok(Exited(0)) = exec.wait(mut child, end) else {
-        return Error("packed compiler failed")
+        if errors == "" {
+            return Error("packed compiler failed")
+        }
+        return Error("packed compiler failed: \(errors)")
     }
     Ok(take reply)
 }
 
 fn packed_image(
     ctx: Context,
+    attempt: Attempt,
     r: Ready,
     end: u64,
 ) -> Result[(Hash, Hash, Bytes, Bytes), String] waits {
     let input = packed_request(ctx.root, r, packed_toolchain(ctx), ctx.packed_compiler)?
-    let raw = ctx.packed(end, packed.packed_wire.AssemblePacked(offline_pack7: false), take input)?
+    let raw = ctx.packed(end, Some(attempt), packed.packed_wire.AssemblePacked(offline_pack7: false), take input)?
     let reply: packed.packed_wire.PackedReply = std.codec.decode(std.codec.of(), raw)
         ?=> |_| "invalid packed compiler reply"
     match take reply {
