@@ -230,6 +230,163 @@ fn control_test_state(
     (take db, cell, take hub, take control, take deliveries)
 }
 
+fn wake_idle_founder(c: Clock, at: u64, take wake: Sender[()]) waits {
+    host.sleep_until(c, at)
+    result.unwrap(channel.send(wake, ()))
+}
+
+@test
+fn idle_founder_parks_and_wakes(real: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let (take world, c) = std.sim.world.new(1u64, 1000000000u64, 1700000000000u64)
+    let (
+        network,
+        take server,
+    ) = std.sim.udp.start(
+        tasks,
+        std.sim.udp.defaults(),
+        std.sim.world.plan(1u64),
+        take world,
+        c,
+        list.new(),
+        4194304u64,
+    )
+    let (take base, _, take links, take state, take delivery) = control_test_state(real, c, random)
+    let mut db = take base
+    let mut hub = take links
+    let mut deliveries = take delivery
+    let mut control = result
+        .unwrap(live.control_start(
+        db,
+        0,
+        clone(state.tables),
+        fleet_kernel.move_kernel.Settings(
+            max_outbox: None,
+            max_history: None,
+            barrier_window_ms: None,
+        ),
+        live.FleetBucket(
+            net: network,
+            bucket: s3.Bucket(
+                endpoint: "http://127.0.0.1:8080",
+                aws_region: "us-east-1",
+                bucket: "bucket",
+                prefix: "",
+                style: Virtual,
+            ),
+            access: "fixture",
+            key: result.unwrap(secret.seal(b"fixture", "kdf")),
+            session_token: "",
+        ),
+        tasks,
+        c,
+        random,
+    ))
+    control.founder = state.founder
+    result.unwrap(live.places_open(mut control, deliveries, db))
+    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1u64)
+    live.control_wake(mut control, channel.sender(tx))
+    let (
+        take udp,
+        _,
+    ) = result.unwrap(host.udp_bind(network, std.net.localhost(0u16), net.udp_defaults()))
+    let mut port = host_links.open_port(tasks, c, take udp, channel.sender(tx))
+    let mut incoming: List[host_links.Incoming] = list.new()
+    let start = host.mono_ns(c)
+    let wake_at = start + 120123456789u64
+    let sender = task.spawn(tasks, bytes 65536u64, c, wake_at, take tx, wake_idle_founder)
+    let mut upkeep = control_store_upkeep()
+    arm_control_recovery(mut upkeep, start)
+    let mut link = start + 200000000u64
+    let mut bucket = start + 300000000u64
+    let mut beat = std.clock.deadline_after_ms(start, BEAT_MS)
+    let mut turns = 0u64
+    loop {
+        let now = host.mono_ns(c)
+        turns += 1
+        if turns > 125 {
+            fail("idle founder exceeded its turn budget after \(now - start) ns")
+        }
+        if turns == 2 {
+            assert(now == start + CONTROL_RECOVERY_BASE_NS)
+        }
+        if now >= link {
+            assert(now == link)
+            link = int.U64_MAX
+        }
+        if now >= bucket {
+            assert(now == bucket)
+            bucket = now + BUCKET_CHECK_NS
+        }
+        if now >= beat {
+            assert(now == beat)
+            beat = std.clock.deadline_after_ms(now, BEAT_MS)
+        }
+        if turns > 1 {
+            let _ = result.unwrap(tend_control_store_with(mut db, mut upkeep, now))
+        }
+        result.unwrap(host_links.step_port(mut hub, mut port, c, mut incoming))
+        result.unwrap(live.control_pump(mut control, mut deliveries, mut db, mut hub, c))
+        live.control_settle(mut control, hub)
+        let due = result.unwrap(host_links.flush_port(mut hub, mut port, c))
+        let at = host.mono_ns(c)
+        if wait_for_control(
+            c,
+            rx,
+            at,
+            order.min(link, due),
+            bucket,
+            live.control_next_deadline(control, deliveries, at),
+            Some(beat),
+            control_store_recovery_deadline(upkeep),
+        ) {
+            assert(host.mono_ns(c) == wake_at)
+            assert(beat == std.clock.deadline_after_ms(start, 121 * BEAT_MS))
+            break
+        }
+    }
+    result.unwrap(task.join(take sender))
+    let head = fleet_kernel.move_kernel.HeadView(
+        pair: fleet_kernel.move_kernel.HeadPair(
+            epoch: 1,
+            holder: fleet_kernel.move_kernel.id16_from_u64(1),
+        ),
+        origin: None,
+    )
+    live.test_save_decision(
+        mut control,
+        mut db,
+        fleet_kernel.move_kernel.init_state(1, 1, 0, 5, head),
+    )
+    let Some(Hot(take hot)) = map.remove(mut control.places, 1u64) else {
+        fail("missing new Place")
+    }
+    let mut placed = take hot
+    placed
+        .delivery = Some(live
+        .hot_delivery(live.Delivery(
+        order: live.Order(
+            group: "g1",
+            place: 1,
+            node: 0,
+            incarnation: 5,
+            generation: 1,
+            scope: g1_scope(),
+        ),
+        signature: list.new(),
+        outcome: Some(Taken),
+    )))
+    map.insert(mut control.places, 1u64, Hot(take placed))
+    assert(live.control_next_deadline(control, deliveries, wake_at) > wake_at)
+    live.control_settle(mut control, hub)
+    let work = live.control_next_deadline(control, deliveries, wake_at)
+    assert(work <= wake_at)
+    assert(!wait_for_control(c, rx, wake_at, link, bucket, work, Some(beat), None))
+    assert(host.mono_ns(c) == wake_at)
+    host_links.close_port(take port)
+    let _ = task.cancel_join(take server)
+    Ok(())
+}
+
 @test
 fn control_closes_round_before_non_place_ask(
     network: Net,
