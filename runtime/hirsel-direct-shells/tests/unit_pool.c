@@ -1594,16 +1594,15 @@ static Channel fair_ab, fair_ba, fair_ready;
 static Channel replies[2];
 static atomic_uint reply_order;
 static Channel pre_req, pre_rep;
-static Channel flush_ch;
+static Channel flush_ch[3];
 static atomic_uint fair_fifo_done, fair_ping_rounds, fair_rounds_at_fifo, fair_held;
-static atomic_uint flush_peer_ran, first_sibling_round;
+static atomic_uint flush_started, first_sibling_round;
 
 static uint8_t flush_peer(Word ctx, Word *result, Word *input) {
-    (void)input;
-    Word v = 0;
-    assert(hirsel_core_receive(ctx, flush_ch.receiver, &v, 0).kind == 1 && v == 99);
-    atomic_store(&flush_peer_ran, 1);
-    *result = 99;
+    Word i = *input, v = 0;
+    assert(hirsel_core_receive(ctx, flush_ch[i].receiver, &v, 0).kind == 1 && v == 99 + i);
+    atomic_fetch_add(&flush_started, 1);
+    *result = v;
     return 0;
 }
 
@@ -1799,26 +1798,29 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     assert(!hirsel_core_receiver_drop(ctx, fair_ba.receiver));
     assert(!hirsel_core_receiver_drop(ctx, fair_ready.receiver));
 
-    // Phase 3 (multi-worker): waking a parked peer into a private handoff and
-    // then continuing without parking must flush the peer to an idle worker
-    // after the turn so a busy unit cannot hold a woken peer hostage.
-    if (width > 1) {
-        flush_ch = hirsel_core_channel_new(ctx, 1, words.input, 0);
-        assert(flush_ch.sender && flush_ch.receiver);
-        atomic_store(&flush_peer_ran, 0);
-        Word peer = launch(ctx, flush_peer, 0, 4096);
-        await_park(peer);
-        Word v = 99;
-        assert(hirsel_core_send(ctx, flush_ch.sender, &v, 0).kind == 1);
-        hirsel_core_direct_yield(ctx);
-        Word limit = monotonic() + 2000000000UL;
-        while (!atomic_load(&flush_peer_ran)) {
-            assert(monotonic() < limit);
-            sched_yield();
+    // First exercise a continuing sender across a yield. Then keep it on
+    // its stack until every recipient starts, for both a singleton and a
+    // burst. Only other workers can make progress in those last two waves.
+    for (unsigned wave = 0; width > 1 && wave < 3; ++wave) {
+        Word peers[3], n = wave == 2 ? 3 : 1;
+        atomic_store(&flush_started, 0);
+        for (Word i = 0; i < n; ++i) {
+            flush_ch[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
+            assert(flush_ch[i].sender && flush_ch[i].receiver);
+            peers[i] = launch(ctx, flush_peer, i, 4096);
         }
-        assert(collect(ctx, peer) == 99);
-        hirsel_core_sender_drop(flush_ch.sender);
-        assert(!hirsel_core_receiver_drop(ctx, flush_ch.receiver));
+        for (Word i = 0; i < n; ++i) await_park(peers[i]);
+        for (Word i = 0; i < n; ++i) {
+            Word v = 99 + i;
+            assert(hirsel_core_send(ctx, flush_ch[i].sender, &v, 0).kind == 1);
+        }
+        if (wave == 0) hirsel_core_direct_yield(ctx);
+        while (atomic_load(&flush_started) != n) sched_yield();
+        for (Word i = 0; i < n; ++i) {
+            assert(collect(ctx, peers[i]) == 99 + i);
+            hirsel_core_sender_drop(flush_ch[i].sender);
+            assert(!hirsel_core_receiver_drop(ctx, flush_ch[i].receiver));
+        }
     }
     return 0;
 }

@@ -1,8 +1,7 @@
 // Ready and injected are FIFOs of whole units. The 32-entry inbox
 // spills directly to ready, never dropping a wake.
-// Line 0 holds all shared queue state under `mutex`; Line 1 holds immutable
-// identity fields; Line 2 holds strictly worker-private hot fields so remote
-// posts never false-share with handoff/PRNG/cursor updates.
+// The queue lock on line 0 also protects the handoff FIFO on line 2.
+// Keep ordinary remote posts off the dispatcher's hot line.
 type Worker {
     mutex: u64,
     ready: u64,
@@ -15,7 +14,8 @@ type Worker {
     pool: u64,
     index: u64,
     thread: u64,
-    read_padding: Inline[u64, 5],
+    handoff_check: u64,
+    read_padding: Inline[u64, 4],
     handoffs: u64,
     handoff_tail: u64,
     handoff_depth: u32,
@@ -238,7 +238,8 @@ type Pool {
     idle: u64,
     idle_padding: Inline[u64, 7],
     searching: u64,
-    searching_padding: Inline[u64, 7],
+    handoff_watch: u64,
+    searching_padding: Inline[u64, 6],
     spawn_cursor: u64,
     spawn_padding: Inline[u64, 7],
     clocks: u64,
@@ -562,33 +563,115 @@ fn returning_worker(unit: u64) -> u64 noalloc {
 // Keep a burst of parked wakes in order on the dispatcher that made them
 // ready. Sending the first to a peer on the second wake lets later replies
 // run ahead of it repeatedly. The existing handoff limit bounds both the
-// private FIFO and the number of turns before checking competing work.
+// FIFO and the number of turns before checking competing work.
 @private_kernel
 fn handoff_limit() -> u32 noalloc {
     32u32
 }
 
-// The dispatcher owns the private list and holds its public queue lock.
+// Caller holds the queue lock.
 @private_kernel
 fn publish_handoffs(w: u64) -> u64 noalloc {
     let a = rt.borrow_mut(Worker, w)
     let count = rt.u64(a.handoff_depth)
     while a.handoffs != 0 {
         let task = unlink_head(w + rt.offset_of(Worker, handoffs))
-        post_transit_unit(w, task, false)
+        post_unit(w, task, false)
     }
     a.handoff_depth = 0u32
     count
 }
 
-// A dispatcher continuing with runnable work cannot keep earlier wakes
-// private. Publish them before its next task turn and wake available peers.
+// A dispatcher continuing with runnable work publishes earlier wakes
+// before its next task turn.
 @private_kernel
 fn share_handoffs(w: u64, pool: u64) noalloc {
     spin_lock(w)
     let count = publish_handoffs(w)
     spin_unlock(w)
     wake_pool_n(pool, count)
+}
+
+@private_kernel
+fn singleton_grace() -> u64 noalloc {
+    1500
+}
+
+@private_kernel
+fn search_interval() -> u64 noalloc {
+    25000
+}
+
+// The high bits count dispatchers with recent handoffs. The low bit
+// reserves one sleeper to check them. Only the first wake in a series
+// needs to enter the kernel, even when the FIFO repeatedly empties.
+@private_kernel
+fn needs_handoff_check(pool: u64) -> bool noalloc {
+    let watch = rt.atomic_load64(pool + rt.offset_of(Pool, handoff_watch), SeqCst)
+    watch != 0 && (watch & 1) == 0
+}
+
+// A sender can compute or block within its turn. Give a new handoff
+// the same grace as a singleton steal. Once the owner takes the head,
+// it sets handoff_check to 1 (progress) instead of reading the clock.
+// A sleeper checks again after a search interval. If the owner has
+// stopped taking handoffs, expose the whole FIFO to thieves.
+@private_kernel
+fn check_handoffs(pool: u64, watch: u64) noalloc {
+    let now = host_nanos(1)
+    let count = rt.load64(pool + rt.offset_of(Pool, count))
+    let at = now + search_interval()
+    let mut i = 0
+    let mut ready = 0
+    while i < count {
+        let peer = worker_at(pool, i)
+        let check = peer + rt.offset_of(Worker, handoff_check)
+        let due = rt.atomic_load64(check, Acquire)
+        if due == 1 {
+            rt.atomic_store64(check, at, Release)
+        } else if due != 0 && due <= now {
+            spin_lock(peer)
+            if rt.atomic_load64(check, Acquire) == due {
+                ready = ready + publish_handoffs(peer)
+                rt.atomic_store64(check, 0, Release)
+                let old = rt.atomic_fetch_sub64(watch, 2, SeqCst)
+            }
+            spin_unlock(peer)
+        }
+        i = i + 1
+    }
+    if ready > 1 {
+        wake_pool_n(pool, ready - 1)
+    }
+}
+
+// Keep one sleeper registered across timed checks so an active chain
+// doesn't pay another wake on every check. A public post, earlier timer
+// or stop changes its ticket and returns it to normal dispatch.
+@private_kernel
+fn park_pool(pool: u64, ticket: u64, wake: u64) noalloc {
+    let signal = pool + rt.offset_of(Pool, signal)
+    let watch = pool + rt.offset_of(Pool, handoff_watch)
+    if needs_handoff_check(pool) && (rt.atomic_fetch_or64(watch, 1, SeqCst) & 1) == 0 {
+        let mut waiting = true
+        while waiting && rt.atomic_load32(signal, Acquire) == ticket {
+            check_handoffs(pool, watch)
+            // Even a wide pool that took a whole interval to scan sleeps.
+            let at = host_nanos(1) + search_interval()
+            if rt.atomic_load64(watch, SeqCst) == 1
+                || rt.atomic_load64(ready_map(pool), Acquire) != 0 {
+                waiting = false
+            } else if wake <= at {
+                park_trimming(rt.load64(pool), 0, signal, ticket, wake)
+                waiting = false
+            } else {
+                park_trimming(rt.load64(pool), 0, signal, ticket, at)
+            }
+        }
+        let prior = rt.atomic_fetch_sub64(watch, 1, SeqCst)
+    } else {
+        park_trimming(rt.load64(pool), 0, signal, ticket, wake)
+    }
 }
 
 @private_kernel
@@ -620,18 +703,38 @@ fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
             retry = rt.atomic_load64(claim_slot, Acquire) != claim
         } else if handoff && (claim & (1 << 19)) != 0 {
             let r = rt.borrow_mut(Worker, returning)
-            let next = (claim & 0xfffffffffff00000) | (1 << 16) | (1 << 18) | r.index
+            // As for public work, a racing notification checks the ready
+            // claim under the new owner's lock. Pop takes that same lock
+            // before marking the unit running, even on a sole dispatcher.
+            let next = (claim & 0xfffffffffff00000) | (1 << 16) | r.index
             retry = !claim_parked(pool, task, claim_slot, claim, next)
             if !retry {
+                let shared = rt.load64(pool + rt.offset_of(Pool, count)) > 1
+                // With no thief the owner can still append privately.
+                let locked = shared || r.handoff_depth + 1u32 == handoff_limit()
+                if locked {
+                    spin_lock(returning)
+                }
                 link_unit(returning + rt.offset_of(Worker, handoffs), task)
                 r.handoff_depth = r.handoff_depth + 1u32
-                if r.handoff_depth == handoff_limit() {
-                    spin_lock(returning)
+                let check = returning + rt.offset_of(Worker, handoff_check)
+                if r.handoff_depth == handoff_limit() || (shared && r.queued != 0) {
                     let published = publish_handoffs(returning)
+                    owed = pool
+                } else if shared
+                    && rt.atomic_load64(check, Relaxed) == 0
+                    && rt.atomic_load64(returning + rt.offset_of(Worker, running), Relaxed) != 0 {
+                    // A finishing join goes straight back to dispatch.
+                    // Only a sender still inside a task needs a sleeper.
+                    rt.atomic_store64(check, host_nanos(1) + singleton_grace(), Release)
+                    let slot = pool + rt.offset_of(Pool, handoff_watch)
+                    let old = rt.atomic_fetch_add64(slot, 2, SeqCst)
+                    if old == 0 {
+                        owed = pool
+                    }
+                }
+                if locked {
                     spin_unlock(returning)
-                    owed = pool
-                } else if rt.atomic_load64(returning + rt.offset_of(Worker, queued), Acquire) != 0 {
-                    owed = pool
                 }
             }
         } else {
@@ -999,13 +1102,21 @@ fn pop_handoff(w: u64, pool: u64, timers: u64) -> u64 noalloc {
         a.handoff_budget = 0u32
     }
     if a.handoff_budget < handoff_limit() {
-        a.handoff_budget = a.handoff_budget + 1u32
-        let slot = unlink_head(w + rt.offset_of(Worker, handoffs))
-        a.handoff_depth = a.handoff_depth - 1u32
-        let claim_slot = slot + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
-        let gen = (rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000) + (1 << 20)
-        // SeqCst exchange pairs with notify_claim's Dekker fence on READY_TRANSIT.
-        let prev = rt.atomic_exchange64(claim_slot, gen | (1 << 17) | a.index, SeqCst)
+        spin_lock(w)
+        let mut slot = 0
+        if a.handoffs != 0 {
+            a.handoff_budget = a.handoff_budget + 1u32
+            slot = unlink_head(w + rt.offset_of(Worker, handoffs))
+            a.handoff_depth = a.handoff_depth - 1u32
+            let check = w + rt.offset_of(Worker, handoff_check)
+            if rt.atomic_load64(check, Relaxed) > 1 {
+                rt.atomic_store64(check, 1, Release)
+            }
+            let claim_slot = slot + bytes[Task] + rt.offset_of(PooledUnitTail, claim)
+            let gen = (rt.atomic_load64(claim_slot, Relaxed) & 0xfffffffffff00000) + (1 << 20)
+            rt.atomic_store64(claim_slot, gen | (1 << 17) | a.index, Release)
+        }
+        spin_unlock(w)
         slot
     } else {
         a.handoff_budget = 0u32
