@@ -48,7 +48,8 @@ pub type Action: send =
     | Complain(String)
 
 pub type Report: send =
-    ImageResolved(u64, Bytes, u64)
+// The recipe, its Place allowance, and whether the image is packed.
+    ImageResolved(u64, Bytes, u64, bool)
     | AssemblyEvent(u64, launcher.Event)
     | AssemblyClosed(u64)
     | ProcessStarted(u64)
@@ -77,6 +78,8 @@ pub type Report: send =
 
 type Step =
     Resolving(bool)
+    // The assembly worker evaluates a packed Serve entry, so no process starts.
+    | Evaluating
     | OfferingJournal(Process, Option[u64], bool)
     | Starting(List[Report])
     | Running
@@ -130,6 +133,9 @@ pub opaque type State {
     // but the worker can die first.
     assembled: Map[launcher.Attempt, Bytes],
     sweep: Option[Sweep],
+    // Packed Describe and Preview launches in order. The worker holds one at a time.
+    evaluations: List[u64],
+    evaluating: Option[u64],
     // What a child whose exit nobody confirmed may still read.
     unconfirmed: List[(Bytes, Inline[u8, 32])],
     routes_serial: u64,
@@ -172,6 +178,8 @@ pub fn initial() -> State {
         publishing: map.new(),
         assembled: map.new(),
         sweep: None,
+        evaluations: list.new(),
+        evaluating: None,
         unconfirmed: list.new(),
         routes_serial: 0,
         groups: map.new(),
@@ -626,7 +634,14 @@ fn install_activation(kind: launcher.InstallKind) -> u64 {
     }
 }
 
-fn resolved(mut l: State, op: u64, recipe: Bytes, n_place: u64, mut out: List[Action]) {
+fn resolved(
+    mut l: State,
+    op: u64,
+    recipe: Bytes,
+    n_place: u64,
+    packed: bool,
+    mut out: List[Action],
+) {
     let Some(take held) = take_run(mut l, op) else {
         return
     }
@@ -642,6 +657,13 @@ fn resolved(mut l: State, op: u64, recipe: Bytes, n_place: u64, mut out: List[Ac
             refuse(mut l, op, Image("launch recipe does not match assembly record"), mut out)
             return
         }
+    }
+    if packed && evaluated(run.launch.mode) {
+        run.step = Evaluating
+        put_run(mut l, op, take run)
+        list.push(mut l.evaluations, op)
+        evaluate_next(mut l, mut out)
+        return
     }
     if let ServingMode(_, serve) = run.launch.mode {
         let version = if serve.activation == 0 {
@@ -784,7 +806,7 @@ fn journal_fail_offers(mut l: State, mut out: List[Action]) {
         let stopped = match map.get(l.runs, op) {
             Some(run) => match view run.step {
                 OfferingJournal(_, _, stopped) => stopped,
-                Resolving(..) | Starting(..) | Running | Draining => false,
+                Resolving(..) | Evaluating | Starting(..) | Running | Draining => false,
             },
             None => false,
         }
@@ -967,7 +989,7 @@ fn settle(mut l: State, op: u64, mut out: List[Action]) {
     }
     let status = match run.step {
         Running => observed,
-        Resolving(..) | OfferingJournal(..) | Starting(..) | Draining => {
+        Resolving(..) | Evaluating | OfferingJournal(..) | Starting(..) | Draining => {
             let _ = turn(mut l, SpawnFailed(op))
             Unconfirmed
         },
@@ -1012,7 +1034,7 @@ fn endpoint(l: State, c: launcher.Child) -> Option[u64] {
     match (run.step, run.launch.mode) {
         (Running, ServingMode(..)) if !run.closed => Some(op),
         (
-            Resolving(..) | OfferingJournal(..) | Starting(..) | Running | Draining,
+            Resolving(..) | Evaluating | OfferingJournal(..) | Starting(..) | Running | Draining,
             launcher.InstallMode(..)
                 | launcher.ServingMode(..)
                 | launcher.DescribeMode(..)
@@ -1062,6 +1084,14 @@ fn signal_child(mut l: State, c: launcher.Child, kill: bool, mut out: List[Actio
         Resolving(_) => {
             run.step = Resolving(true)
             let _ = turn(mut l, Signalled(op, signal))
+        },
+        Evaluating => {
+            // The worker finishes the evaluation, and its answer finds no launch.
+            run.step = Evaluating
+            let _ = turn(mut l, Signalled(op, signal))
+            put_run(mut l, op, take run)
+            abandon(mut l, op, mut out)
+            return
         },
         OfferingJournal(take process, None, _) => {
             run.step = OfferingJournal(take process, None, true)
@@ -1317,6 +1347,7 @@ fn assembly_lost(mut l: State, op: u64, why: String, mut out: List[Action]) {
         Some(SweepingCode(_)) => fail_collection(mut l, why, mut out),
         None | Some(Fencing(..) | Fenced(..) | SweepingCode(..) | SweepingAssets(..)) => (),
     }
+    evaluation_done(mut l, Error(Spawn(clone(why))), mut out)
 }
 
 fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: List[Action]) {
@@ -1340,6 +1371,18 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
             code_listed(mut l, a, members, head)
             return
         },
+        Answered(child, answer) => {
+            if evaluates(l, child) {
+                evaluation_done(mut l, Ok(clone(answer)), mut out)
+            }
+            return
+        },
+        Refused(child, why) => {
+            if evaluates(l, child) {
+                evaluation_done(mut l, Error(clone(why)), mut out)
+            }
+            return
+        },
         AdmissionFailed(a, _)
             | Assembled(a, ..)
             | DescribedAssembly(a, ..)
@@ -1351,7 +1394,6 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
         },
         launcher.Inventory(..)
             | launcher.Launched(..)
-            | launcher.Refused(..)
             | launcher.Ended(..)
             | launcher.Arrived(..)
             | launcher.Bound(..)
@@ -1359,7 +1401,6 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
             | launcher.Closed(..)
             | launcher.Retired(..)
             | launcher.Placed(..)
-            | launcher.Answered(..)
             | launcher.CutoverResult(..)
             | launcher.StoreDeleted(..)
             | launcher.PlacesAsked(..)
@@ -1565,7 +1606,12 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
             )
         },
         JournalOffered(op, transfer) => journal_offered(mut l, op, transfer, mut out),
-        ImageResolved(op, take recipe, n_place) => resolved(mut l, op, recipe, n_place, mut out),
+        ImageResolved(
+            op,
+            take recipe,
+            n_place,
+            packed,
+        ) => resolved(mut l, op, recipe, n_place, packed, mut out),
         ProcessStarted(op) => started(mut l, op, mut out),
         ProcessFailed(op, code, errno) => refuse(mut l, op, failure_text(code, errno), mut out),
         ProcessExited(op, status, oom) => exited(mut l, op, status, oom, mut out),
@@ -2070,6 +2116,84 @@ fn assembly_worker(mut l: State, mut out: List[Action]) -> u64 {
     l.assembly = Some(op)
     list.push(mut out, OpenAssembly(op))
     op
+}
+
+fn evaluated(mode: launcher.Mode) -> bool {
+    match mode {
+        DescribeMode(_) | PreviewMode(..) => true,
+        launcher.InstallMode(..)
+            | launcher.ServingMode(..)
+            | launcher.PrepareMode(..)
+            | launcher.StoreControlMode(..)
+            | launcher.ReaderMode(..) => false,
+    }
+}
+
+// The order names the image and the mode only. An evaluated entry gets no grant, seat or
+// argument.
+fn evaluate_next(mut l: State, mut out: List[Action]) {
+    if option.is_some(l.evaluating) {
+        return
+    }
+    while !list.is_empty(l.evaluations) {
+        let op = list.remove(mut l.evaluations, 0)
+        let Some(run) = map.get(l.runs, op) else {
+            continue
+        }
+        let order = launcher.Launch(
+            group: clone(run.launch.group),
+            assembly: clone(run.launch.assembly),
+            args: list.new(),
+            mode: clone(run.launch.mode),
+            recording: None,
+            generation: [0u8; 32],
+            place: None,
+            seat: None,
+            memory: None,
+            net_allowances: None,
+            core_allowances: None,
+            places: None,
+        )
+        l.evaluating = Some(op)
+        let worker = assembly_worker(mut l, mut out)
+        list.push(mut out, SendAssembly(worker, Start(take order)))
+        return
+    }
+}
+
+// Whether the worker answers the evaluation it holds. Its launch can be gone.
+fn evaluates(l: State, child: launcher.Child) -> bool {
+    let Some(op) = l.evaluating else {
+        return false
+    }
+    match map.get(l.runs, op) {
+        Some(run) => run.child == child,
+        None => true,
+    }
+}
+
+// Ends the evaluation the worker held, if its launch still waits for it.
+fn evaluation_done(
+    mut l: State,
+    take outcome: Result[Bytes, launcher.Refusal],
+    mut out: List[Action],
+) {
+    let Some(op) = replace(mut l.evaluating, None) else {
+        return
+    }
+    match take outcome {
+        Ok(take answer) => {
+            started(mut l, op, mut out)
+            if let Some(take held) = take_run(mut l, op) {
+                let mut run = take held
+                run.answer = Some(take answer)
+                put_run(mut l, op, take run)
+            }
+            exited(mut l, op, Code(0), None, mut out)
+        },
+        Error(take why) => refuse(mut l, op, take why, mut out),
+    }
+    evaluate_next(mut l, mut out)
 }
 
 fn fail_collection(mut l: State, why: String, mut out: List[Action]) {
@@ -3004,7 +3128,7 @@ fn custody_frame(kind: u32, op: u64, a: u64, b: u64, body: Bytes) -> Bytes {
 
 pub fn custody_report(kind: u32, op: u64, a: u64, b: u64, take body: Bytes) -> Option[Report] {
     match kind {
-        1 if list.len(body) == 32 => Some(ImageResolved(op, take body, a)),
+        1 if list.len(body) == 32 && b <= 1 => Some(ImageResolved(op, take body, a, b == 1)),
         2 => Some(ProcessStarted(op)),
         3 => Some(ProcessFailed(op, a, b)),
         4 => {

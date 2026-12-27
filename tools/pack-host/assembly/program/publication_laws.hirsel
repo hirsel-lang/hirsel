@@ -1428,7 +1428,11 @@ fn deploys(
         ) -> Result[String, Failure] waits {
             Ok(linked(root, words) ?=> |why| Unassembled(take why))
         },
-        packed: scoped fn(_: u64, _: String, take _: Bytes) -> Result[Bytes, String] waits {
+        packed: scoped fn(
+            _: u64,
+            _: packed.packed_wire.Command,
+            take _: Bytes,
+        ) -> Result[Bytes, String] waits {
             Error("a refused deploy was assembled")
         },
         toolchain: [0; 32],
@@ -1616,8 +1620,31 @@ fn upload_object(c: hcompiler.release.Publication, digest: Bytes) -> Bytes {
     fail("host requested an object outside the publication")
 }
 
-fn packed_answer(root: Hash, verb: String, data: Bytes) -> Result[Bytes, String] {
-    if verb == "assemble-packed" {
+fn packed_answer(
+    root: Hash,
+    command: packed.packed_wire.Command,
+    data: Bytes,
+) -> Result[Bytes, String] {
+    if let packed.packed_wire.DescribePacked(preview: true) = command {
+        let whole: packed.packed_wire.DescribePreviewRequest = read(data)?
+        assert(whole.request.release.root == root)
+        assert(packed.hirsel_mod.digest(whole.request.image) == whole.request.digest)
+        // The entry refuses one input and answers every other with its own bytes.
+        let refused = whole.preview == b"unreadable"
+        let reply: packed.packed_wire.DescribeReply = packed.packed_wire.Described(
+            packed.packed_wire.Evaluated(
+                status: if refused {
+                    1
+                } else {
+                    0
+                },
+                stdout: clone(whole.preview),
+                stderr: b"the entry refused",
+            ),
+        )
+        return Ok(encoded(reply))
+    }
+    if let packed.packed_wire.AssemblePacked(..) = command {
         let (head, _, _) = packed.packed_wire.decode_packed_request_spans(data)?
         let recipe = head.recipe
         let size = head.recipe_len
@@ -1660,14 +1687,14 @@ fn packed_answer(root: Hash, verb: String, data: Bytes) -> Result[Bytes, String]
         )
         return Ok(encoded(reply))
     }
-    let (digest, n_place) = if verb == "describe-packed" {
+    let (digest, n_place) = if let packed.packed_wire.DescribePacked(..) = command {
         let request: packed.packed_wire.DescribePackedRequest = read(data)?
         assert(request.release.root == root && request.release.packed && request.n_place == 64)
         assert(packed.hirsel_mod.read(request.image)?.header.coreir == root)
         assert(packed.hirsel_mod.digest(request.image) == request.digest)
         (request.digest, request.n_place)
     } else {
-        assert(verb == "describe-executable")
+        assert(command == packed.packed_wire.DescribeExecutable)
         let request: packed.packed_wire.DescribeExecutableRequest = read(data)?
         assert(request.release.root == root && !request.release.packed && request.n_place == 64)
         (request.digest, request.n_place)
@@ -1710,8 +1737,12 @@ fn upload_place(tasks: Tasks, dedicated: bool, complete: bool) waits {
             assert(dedicated && words[1] == "--recipe" && words[2] == std.digest.to_hex(c.root))
             Ok(linked_image(root, words, true) ?=> |why| Unassembled(take why))
         },
-        packed: scoped fn(_: u64, verb: String, take data: Bytes) -> Result[Bytes, String] waits {
-            packed_answer(c.root, verb, data)
+        packed: scoped fn(
+            _: u64,
+            command: packed.packed_wire.Command,
+            take data: Bytes,
+        ) -> Result[Bytes, String] waits {
+            packed_answer(c.root, command, data)
         },
         toolchain: [0; 32],
         packed_compiler: [0; 32],
@@ -1915,6 +1946,51 @@ fn upload_place(tasks: Tasks, dedicated: bool, complete: bool) waits {
             let data = result.unwrap(get(root, path, ASSEMBLY_RECORD_V7_BYTES))
             let link = packed.assemble_dedicated.link_closure_digest(ctx.toolchain, [7; 32])
             assert(list.slice(data, 96, 128) == inline.as_list(link))
+        }
+        // An update evaluates the stored image again, long after its admission ended.
+        let group = platform.launcher.Group(name: "place", incarnation: 1)
+        let evaluated = scoped fn(assembly: Bytes, mode: platform.launcher.Mode) -> Event waits {
+            evaluate(
+                ctx,
+                mut seen,
+                platform.launcher.Launch(
+                    group: clone(group),
+                    assembly: clone(assembly),
+                    args: [],
+                    mode: clone(mode),
+                    recording: None,
+                    generation: [0; 32],
+                    place: None,
+                    seat: None,
+                    memory: None,
+                    net_allowances: None,
+                    core_allowances: None,
+                    places: None,
+                ),
+            )
+        }
+        if dedicated {
+            let Refused(_, Image(why)) = evaluated(key, DescribeMode(id)) else {
+                fail("a dedicated image was evaluated as a packed one")
+            }
+            assert(why == "the assembly is not a packed image")
+        } else {
+            let Answered(child, raw) = evaluated(key, DescribeMode(id)) else {
+                fail("a stored packed image was not described")
+            }
+            assert(child.role == platform.launcher.role_of(DescribeMode(id)))
+            assert(result.unwrap(runner.decode_description(raw)).digest == digest)
+            let Answered(_, shown) = evaluated(key, PreviewMode(id, b"previous")) else {
+                fail("a stored packed image was not previewed")
+            }
+            assert(shown == b"previous")
+            let Refused(_, Image(why)) = evaluated(key, PreviewMode(id, b"unreadable")) else {
+                fail("a refused Preview answered")
+            }
+            assert(why == "the entry refused")
+            let Refused(..) = evaluated(raw_hash([9; 32]), DescribeMode(id)) else {
+                fail("a missing assembly was described")
+            }
         }
     } else {
         let AdmissionFailed(owner, Invalid(why)) = view done[0] else {
@@ -2136,9 +2212,13 @@ fn publish_case(tasks: Tasks, mode: TemplateCase) waits {
             }
             Ok(std.digest.to_hex(c.root))
         },
-        packed: scoped fn(_: u64, verb: String, take data: Bytes) -> Result[Bytes, String] waits {
+        packed: scoped fn(
+            _: u64,
+            command: packed.packed_wire.Command,
+            take data: Bytes,
+        ) -> Result[Bytes, String] waits {
             assert(mode != Oversize)
-            packed_answer(c.root, verb, data)
+            packed_answer(c.root, command, data)
         },
         toolchain: [0; 32],
         packed_compiler: [0; 32],

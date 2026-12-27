@@ -112,20 +112,89 @@ fn inspect_image(
         return Ok(None)
     }
     let end = child_deadline(ctx, r.deadline, r.publish)
-    let result = describe_image(ctx, mut seen, r, digest, image, end)
+    let result = describe_image(ctx, mut seen, r.root, r.packed, digest, image, end, None)
     child_time(ctx, end, r.deadline, r.publish, DescribeChild)?
     Ok(Some((take result) ?=> |why| Unassembled(take why)))
 }
 
+fn request_bytes[T](codec: std.codec.Codec[T], request: T) -> Result[Bytes, String] {
+    let size = std.codec.encoded_len(codec, request) ?=> |_| "cannot encode Describe request"
+    let mut raw = reserved(size)?
+    std.codec.encode(codec, mut raw, request) ?=> |_| "cannot encode Describe request"
+    Ok(take raw)
+}
+
+fn evaluated_mode(mode: platform.launcher.Mode) -> bool {
+    match mode {
+        DescribeMode(_) | PreviewMode(..) => true,
+        platform.launcher.InstallMode(..)
+            | platform.launcher.ServingMode(..)
+            | platform.launcher.PrepareMode(..)
+            | platform.launcher.StoreControlMode(..)
+            | platform.launcher.ReaderMode(..) => false,
+    }
+}
+
+// Describe or Preview of an assembled packed image, evaluated without its grants or Store.
+fn evaluate(
+    ctx: Context,
+    mut seen: admission.publication.CheckedBodies,
+    launch: platform.launcher.Launch,
+) -> Event waits {
+    let child = platform.launcher.Child(
+        group: clone(launch.group),
+        role: platform.launcher.role_of(launch.mode),
+    )
+    let preview = match view launch.mode {
+        PreviewMode(_, input) => Some(clone(input)),
+        platform.launcher.DescribeMode(..)
+            | platform.launcher.InstallMode(..)
+            | platform.launcher.ServingMode(..)
+            | platform.launcher.PrepareMode(..)
+            | platform.launcher.StoreControlMode(..)
+            | platform.launcher.ReaderMode(..) => None,
+    }
+    let end = int.saturating_add(host.mono_ns(ctx.clock), platform.DEFAULT_ADMISSION_MS * 1000000)
+    let answer = evaluate_record(ctx, mut seen, launch.assembly, end, take preview)
+    if host.mono_ns(ctx.clock) >= end {
+        return Refused(take child, Image("the evaluation deadline passed"))
+    }
+    match take answer {
+        Ok(take raw) => Answered(take child, take raw),
+        Error(take why) => Refused(take child, Image(take why)),
+    }
+}
+
+fn evaluate_record(
+    ctx: Context,
+    mut seen: admission.publication.CheckedBodies,
+    assembly: Bytes,
+    end: u64,
+    take preview: Option[Bytes],
+) -> Result[Bytes, String] waits {
+    let record = read_record(ctx.root, hash_of(assembly)?)?
+    if !record.packed {
+        return Error("the assembly is not a packed image")
+    }
+    let image = get(ctx.root, "images/\(std.digest.to_hex(record.image))", 268435456)?
+    describe_image(ctx, mut seen, record.recipe, true, record.image, image, end, take preview)
+}
+
+// A `preview` holds the previous release's entries and its Store's catalog, and the answer is
+// that Preview instead of the image's Describe.
 fn describe_image(
     ctx: Context,
     mut seen: admission.publication.CheckedBodies,
-    r: Ready,
+    root: Hash,
+    is_packed: bool,
     digest: Hash,
     image: Bytes,
     end: u64,
+    take preview: Option[Bytes],
 ) -> Result[Bytes, String] waits {
-    let release = checked(ctx.root, r.root, mut seen)?
+    let release = checked(ctx.root, root, mut seen)?
+    let n_place = release.candidate.recipe.launch.n_place
+    let previews = option.is_some(preview)
     let mut verdicts: List[packed.packed_wire.Verdict] = []
     for i in 0u64 .. list.len(release.plan.parameters) {
         let p = view release.plan.parameters[i]
@@ -140,49 +209,54 @@ fn describe_image(
         }
     }
     let serving_req = packed.packed_wire.ServingRequest(
-        frame: bundle(release.candidate, r.root),
-        root: r.root,
+        frame: bundle(release.candidate, root),
+        root,
         limits: packed_limits(),
-        packed: r.packed,
+        packed: is_packed,
         installed: [],
         verdicts: take verdicts,
     )
-    let (take verb, take input) = if r.packed {
+    let (take command, take input) = if is_packed {
         let request = packed.packed_wire.DescribePackedRequest(
             release: take serving_req,
             image: clone(image),
             digest,
-            n_place: r.width,
+            n_place,
         )
-        let c: std.codec.Codec[packed.packed_wire.DescribePackedRequest] = std.codec.of()
-        let size = std.codec.encoded_len(c, request) ?=> |_| "cannot encode Describe request"
-        let mut raw = reserved(size)?
-        std.codec.encode(c, mut raw, request) ?=> |_| "cannot encode Describe request"
-        drop(take request)
-        ("describe-packed", take raw)
+        let command = packed.packed_wire.DescribePacked(preview: previews)
+        if let Some(take input) = take preview {
+            let whole = packed.packed_wire.DescribePreviewRequest(
+                request: take request,
+                preview: take input,
+            )
+            let c: std.codec.Codec[packed.packed_wire.DescribePreviewRequest] = std.codec.of()
+            (take command, request_bytes(c, whole)?)
+        } else {
+            let c: std.codec.Codec[packed.packed_wire.DescribePackedRequest] = std.codec.of()
+            (take command, request_bytes(c, request)?)
+        }
     } else {
         let request = packed.packed_wire.DescribeExecutableRequest(
             release: take serving_req,
             digest,
-            n_place: r.width,
+            n_place,
         )
         let c: std.codec.Codec[packed.packed_wire.DescribeExecutableRequest] = std.codec.of()
-        let size = std.codec.encoded_len(c, request) ?=> |_| "cannot encode Describe request"
-        let mut raw = reserved(size)?
-        std.codec.encode(c, mut raw, request) ?=> |_| "cannot encode Describe request"
-        drop(take request)
-        ("describe-executable", take raw)
+        (packed.packed_wire.DescribeExecutable, request_bytes(c, request)?)
     }
-    let raw = ctx.packed(end, verb, take input)?
+    let raw = ctx.packed(end, command, take input)?
     let reply: packed.packed_wire.DescribeReply = read(raw)?
     match take reply {
         packed.packed_wire.Described(take result) => {
             if result.status != 0 {
                 return Error(std.utf8.lossy(result.stderr))
             }
+            if previews {
+                return Ok(clone(result.stdout))
+            }
             let desc = runner.decode_description(result.stdout) ?=> |_| "invalid Describe"
             if desc.digest != raw_hash(digest)
-                || desc.n_place != r.width
+                || desc.n_place != n_place
                 || desc.target != release.plan.target {
                 return Error("Describe names a different image, allowance or target")
             }
@@ -200,15 +274,19 @@ fn describe_image(
 fn packed_call(
     p: Programs,
     until: u64,
-    verb: String,
+    command: packed.packed_wire.Command,
     take data: Bytes,
 ) -> Result[Bytes, String] waits {
     let Some(base) = std.path.parent(p.cli) else {
         return Error("missing compiler directory")
     }
     let path = "\(base)/toolchain/libexec/hirsel/packed-place"
-    let command = HostCommand(
-        args: [clone(string.as_bytes(verb))],
+    let mut words: List[Bytes] = []
+    for word in packed.packed_wire.command_args(command) {
+        list.push(mut words, clone(string.as_bytes(word)))
+    }
+    let launch = HostCommand(
+        args: take words,
         inherit_env: false,
         set: [],
         remove: [],
@@ -223,7 +301,7 @@ fn packed_call(
         Some(take pipe),
         Some(take half),
         _,
-    ) = exec.host_path(p.run, path, command) ?=> |_| "cannot start packed compiler" else {
+    ) = exec.host_path(p.run, path, launch) ?=> |_| "cannot start packed compiler" else {
         return Error("missing compiler streams")
     }
     let mut child = take proc
@@ -259,7 +337,7 @@ fn packed_image(
     end: u64,
 ) -> Result[(Hash, Hash, Bytes, Bytes), String] waits {
     let input = packed_request(ctx.root, r, packed_toolchain(ctx), ctx.packed_compiler)?
-    let raw = ctx.packed(end, "assemble-packed", take input)?
+    let raw = ctx.packed(end, packed.packed_wire.AssemblePacked(offline_pack7: false), take input)?
     let reply: packed.packed_wire.PackedReply = std.codec.decode(std.codec.of(), raw)
         ?=> |_| "invalid packed compiler reply"
     match take reply {
