@@ -14,7 +14,8 @@ pub type Put {
 // runs, and where each name is defined, as `point` packs it.
 type Ways {
     flow: Flow,
-    // Whether the first block may become a guard outside the frame, which cannot write to it.
+    // Both native encoders can replace block zero before entering the frame. Use the
+    // shape here: rematerialization can still remove a live use that prevents entry_guard.
     guarded: bool,
     up: List[u64],
     weight: List[u64],
@@ -126,38 +127,83 @@ fn enter_between(mut g: Between, i: u64) -> bool {
     true
 }
 
-// Where to write the word of a name defined at `defined` for the calls at `lost`, and what
+fn spill_miss(
+    mut notes: List[lower.DecisionNote],
+    place: u32,
+    reason: String,
+    id: String,
+    kind: lower.ReasonKind,
+    evidence: String,
+    next: String,
+    mechanism: String,
+) {
+    lower.push_decision(
+        mut notes,
+        place,
+        "direct_spill",
+        "missed",
+        "spill",
+        reason,
+        kind,
+        evidence,
+        1,
+        1,
+        0,
+        next,
+        id,
+        mechanism,
+    )
+}
+
+// Where to write the word of `x` for the calls in `losses`, and what
 // that costs. A block that runs less often than those below it writes for them all.
 fn cheapest_puts(
+    b: ir.Body,
     w: Ways,
     mut g: Between,
-    defined: u64,
-    lost: List[u64],
-    from: u64,
-    to: u64,
+    x: u64,
+    losses: Losses,
     mut out: List[u64],
+    mut notes: Option[List[lower.DecisionNote]],
 ) -> u64 {
     ir.clear(mut out)
     ir.clear(mut g.blocks)
     g.stamp += 1
+    let defined = w.defined[x]
     let root = w.flow.at[point_block(defined)]
     let mut total = 0u64
-    for j in from .. to {
-        let i = w.flow.at[point_block(lost[j])]
+    for j in losses.first[x] .. losses.first[x + 1] {
+        let lost = losses.at[j]
+        let i = w.flow.at[point_block(lost)]
         if i == UNSEEN || root == UNSEEN {
-            ir.push(mut out, lost[j])
+            if let Some(mut log) = notes {
+                let t = point_block(lost)
+                let k = int.widen::[u32, u64](b.blocks[t].insts.start) + point_at(lost)
+                let evidence = "{\"name\":\(x),\"definition_block\":\(point_block(defined)),\"call_block\":\(t)}"
+                spill_miss(
+                    mut log,
+                    inst_place(b, k),
+                    "spill_unreached_by_dom_tree",
+                    "spill.unreached_dom",
+                    lower.UnavailableData,
+                    evidence,
+                    "remove unreachable blocks before placing spill stores",
+                    "cheapest_puts",
+                )
+            }
+            ir.push(mut out, lost)
             total += 1
             continue
         }
         let fresh = enter_between(mut g, i)
-        if point_at(lost[j]) < g.here[i] {
-            g.here[i] = point_at(lost[j])
+        if point_at(lost) < g.here[i] {
+            g.here[i] = point_at(lost)
         }
-        let mut b = i
+        let mut ancestor = i
         let mut going = fresh
-        while going && b != root && b != 0 {
-            b = w.up[b]
-            going = enter_between(mut g, b)
+        while going && ancestor != root && ancestor != 0 {
+            ancestor = w.up[ancestor]
+            going = enter_between(mut g, ancestor)
         }
     }
     if list.is_empty(g.blocks) {
@@ -188,6 +234,41 @@ fn cheapest_puts(
             continue
         }
         if g.open[i] {
+            if let Some(mut log) = notes {
+                let t = w.flow.order[i]
+                let own = w.weight[t]
+                let below = g.cost[i]
+                let (reason, id, kind, next) = if w.guarded && i == 0 {
+                    (
+                        "spill_guarded_entry_blocked",
+                        "spill.guarded_entry",
+                        lower.SafetyLimit,
+                        "place the store on the slow path after frame setup",
+                    )
+                } else if own == below {
+                    (
+                        "spill_hoist_no_saving",
+                        "spill.hoist_tie",
+                        lower.Profitability,
+                        "keep the store closer to the call when hoisting saves no writes",
+                    )
+                } else {
+                    (
+                        "spill_hoist_more_expensive",
+                        "spill.hoist_cost",
+                        lower.Profitability,
+                        "keep the store on the less frequent paths to calls",
+                    )
+                }
+                let range = b.blocks[t].insts
+                let place = if range.len == 0 {
+                    0
+                } else {
+                    inst_place(b, ir.end(range) - 1)
+                }
+                let evidence = "{\"name\":\(x),\"block\":\(t),\"store_cost\":\(own),\"below_cost\":\(below)}"
+                spill_miss(mut log, place, reason, id, kind, evidence, next, "cheapest_puts")
+            }
             continue
         }
         // Control can leave the block before its first such call, so a write that serves
@@ -206,7 +287,13 @@ fn cheapest_puts(
 
 // The writes that leave every name of `saves` in its word at each call that needs it, in
 // block then instruction order.
-fn register_puts(b: ir.Body, w: Ways, saves: List[Save], blocks: List[u64]) -> List[Put] {
+fn register_puts(
+    b: ir.Body,
+    w: Ways,
+    saves: List[Save],
+    blocks: List[u64],
+    mut notes: Option[List[lower.DecisionNote]],
+) -> List[Put] {
     let mut out: List[Put] = ir.empty_list()
     if list.is_empty(saves) {
         return take out
@@ -228,15 +315,7 @@ fn register_puts(b: ir.Body, w: Ways, saves: List[Save], blocks: List[u64]) -> L
         if losses.first[x] == losses.first[x + 1] {
             continue
         }
-        let _ = cheapest_puts(
-            w,
-            mut g,
-            w.defined[x],
-            losses.at,
-            losses.first[x],
-            losses.first[x + 1],
-            mut chosen,
-        )
+        let _ = cheapest_puts(b, w, mut g, x, losses, mut chosen, mut notes)
         for p in chosen {
             ir.push(mut keyed, (p, x))
         }
