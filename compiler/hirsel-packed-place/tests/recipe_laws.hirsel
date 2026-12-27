@@ -1171,6 +1171,80 @@ fn recipe_word_scans_select_native_counts_on_both_targets() {
     fail("missing word scans")
 }
 
+// Walks `g` from its entry, failing at instruction `failing`, and returns the owned parameters
+// it releases, in order, and how it ends. Owner flags decide the branches, so a release that a
+// flag skips or repeats shows up here whatever blocks the graph keeps.
+fn owner_releases(
+    g: hcompiler.ir.Body,
+    failing: Option[u64],
+) -> (List[u64], hcompiler.ir.Terminator) {
+    let mut released: List[u64] = list.new()
+    let mut known: Map[hcompiler.ir.ValueId, u64] = map.new()
+    let mut flags: Map[hcompiler.ir.SlotId, u64] = map.new()
+    let mut at = 0u64
+    for _ in 0u64 .. list.len(g.blocks) + 1 {
+        let block = g.blocks[at]
+        let mut failed: Option[hcompiler.ir.BlockId] = None
+        for k in int.widen(block.insts.start) .. hcompiler.ir.end(block.insts) {
+            match g.insts[k] {
+                hcompiler.ir.Const(result: v, bits: n) => map.insert(mut known, v, n),
+                hcompiler.ir.Store(address: a, value: v) => {
+                    if let hcompiler.ir.SlotBase(slot) = g.addresses[int.widen(a.id)].base {
+                        match option.copied(map.get(known, v)) {
+                            Some(n) => map.insert(mut flags, slot, n),
+                            None => fail("unknown owner flag"),
+                        }
+                    }
+                },
+                hcompiler.ir.Read(result: v, address: a) => {
+                    if let hcompiler.ir.SlotBase(slot) = g.addresses[int.widen(a.id)].base {
+                        map.insert(mut known, v, option.unwrap(option.copied(map.get(flags, slot))))
+                    }
+                },
+                hcompiler.ir.Call(call: c) => {
+                    let call = g.calls[int.widen(c.id)]
+                    if call.callee == hcompiler.ir.Direct(2)
+                        || call.callee == hcompiler.ir.Direct(3) {
+                        let hcompiler.ir.ByAddress(a) = g.args[int.widen(call.args.start)] else {
+                            fail("a release takes its owner's address")
+                        }
+                        let hcompiler.ir.ValueBase(owner) = g.addresses[int.widen(a.id)].base else {
+                            fail("a release of something other than a parameter")
+                        }
+                        for i in 0u64 .. int.widen(g.blocks[0].params.len) {
+                            if g.pool[int.widen(g.blocks[0].params.start) + i] == owner {
+                                list.push(mut released, i)
+                            }
+                        }
+                    }
+                },
+                hcompiler.ir.Binary(fail: t, ..)
+                    | hcompiler.ir.Tick(fail: t, ..) if failing == Some(k) => {
+                    failed = t
+                    break
+                },
+                _ => {},
+            }
+        }
+        let next: u64 = match (failed, block.term) {
+            (Some(t), _) => int.widen(t.id),
+            (None, hcompiler.ir.Jump(e)) => int.widen(g.edges[int.widen(e.id)].target.id),
+            (None, hcompiler.ir.Branch(condition: v, yes: yes, no: no)) => {
+                let edge = if option.unwrap(option.copied(map.get(known, v))) != 0 {
+                    yes
+                } else {
+                    no
+                }
+                int.widen(g.edges[int.widen(edge.id)].target.id)
+            },
+            (None, hcompiler.ir.Raise(cleanup: Some(t), ..)) => int.widen(t.id),
+            (None, end) => return (released, end),
+        }
+        at = next
+    }
+    fail("the walk does not end")
+}
+
 @test
 fn inlined_failure_releases_the_taken_buffer_before_the_callers_cleanup() {
     let groups = source_normalized(
@@ -1229,46 +1303,30 @@ fn inlined_failure_releases_the_taken_buffer_before_the_callers_cleanup() {
     for i in first .. continuation {
         let r = g.blocks[i].insts
         for k in int.widen(r.start) .. hcompiler.ir.end(r) {
-            let from = match g.insts[k] {
+            match g.insts[k] {
                 hcompiler.ir.Binary(op: hcompiler.ir.Div, fail: Some(t), ..) => {
                     let hcompiler.ir.Raise(
                         cause: hcompiler.ir.Recorded,
-                        cleanup: Some(local),
+                        cleanup: Some(_),
                     ) = g.blocks[int.widen(t.id)].term else {
                         fail("missing division cause")
                     }
                     assert(g.raises[int.widen(t.id)] == 2 && g.sites[1] == "owned")
                     paths |= 1
-                    local
                 },
-                hcompiler.ir.Tick(stack: None, fail: Some(local)) => {
+                hcompiler.ir.Tick(stack: None, fail: Some(_)) => {
                     assert(g.origins[k].site == 2)
                     paths |= 2
-                    local
                 },
                 hcompiler.ir.Tick(stack: Some(_), ..) => fail("duplicate entry check"),
                 _ => continue,
             }
-            let hcompiler.ir.Branch(yes: drop_edge, ..) = g.blocks[int.widen(from.id)].term else {
-                fail("missing owner guard")
-            }
-            let drop_block = g.blocks[int.widen(g.edges[int.widen(drop_edge.id)].target.id)]
-            let hcompiler.ir.Call(call: c) = g.insts[int.widen(drop_block.insts.start)] else {
-                fail("missing buffer release")
-            }
-            assert(g.calls[int.widen(c.id)].callee == hcompiler.ir.Direct(3))
-            let hcompiler.ir.Jump(done) = drop_block.term else {
-                fail("missing release exit")
-            }
-            let hcompiler.ir.Jump(
-                out,
-            ) = g.blocks[int.widen(g.edges[int.widen(done.id)].target.id)].term else {
-                fail("failure skipped the caller")
-            }
-            assert(g.edges[int.widen(out.id)].target == cleanup)
+            assert(owner_releases(g, Some(k)) == ([1u64, 0], hcompiler.ir.Propagate))
         }
     }
     assert(paths == 3)
+    let (released, _) = owner_releases(g, None)
+    assert(released == [1u64, 0])
     let plan = result.unwrap(hcompiler.direct.select_contained(g, core_direct.step_out_row()))
     assert(hcompiler.direct_check.contained_plan(g, plan) == Ok(()))
 }
