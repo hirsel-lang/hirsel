@@ -1,5 +1,5 @@
 // Operations on the low bytes of a register: extensions, 32-bit forms of word operations
-// whose upper half is dropped, and rotations by a constant.
+// whose upper half is dropped, and word rotations.
 
 fn low_op(
     mut a: Asm,
@@ -491,6 +491,324 @@ fn word_rotate(ops: List[machine.Op], j: u64) -> Option[Turn] {
         wide: from == None,
         dead: spent & ~reg_bit(dst),
     ))
+}
+
+// The register expressions between count preparation and the join. Extension to
+// 32 bits preserves the low six count bits, but matters on the right-shifted word.
+type TurnWord: plain {
+    from: u8,
+    neg: bool,
+    mask: u8,
+    arithmetic: bool,
+    narrow: bool,
+    clear: bool,
+    shift: Option[machine.ShiftOp],
+}
+
+fn turn_word(r: u8) -> TurnWord {
+    TurnWord(
+        from: r,
+        neg: false,
+        mask: 0,
+        arithmetic: false,
+        narrow: false,
+        clear: false,
+        shift: None,
+    )
+}
+
+type VariableTurn {
+    end: u64,
+    src: u8,
+    dst: u8,
+    count: u8,
+    right: bool,
+    wide: bool,
+    signed: bool,
+    prove: bool,
+    xor_count: bool,
+    dead: u64,
+}
+
+// Match only straight-line register operations. Each count is the original word or
+// its negative modulo 64, or explicitly masked modulo 32. The shifts must consume
+// the same word and both halves must reach the OR unchanged.
+fn variable_turn(ops: List[machine.Op], j: u64) -> Option[VariableTurn] {
+    if let machine.Extend(
+        dst: tmp,
+        src: src,
+        width: 4,
+        signed: false,
+    ) = ops[j] && tmp != machine.RCX && shift_gp(tmp) && shift_gp(src) {
+        // A truncated count used by both XOR and ROL can go directly into ECX.
+        let mut at = j + 1
+        let machine.Arith(op: machine.Xor, dst: d, src: r) = ops[next_op(ops, mut at)?] else {
+            return None
+        }
+        if r != tmp || d == tmp || d == machine.RCX {
+            return None
+        }
+        let mut t = turn_pair(ops, next_op(ops, mut at)?)?
+        if t.wide || t.src != d || t.dst != d || t.count != tmp {
+            return None
+        }
+        t.dead = t.dead | reg_bit(tmp)
+        t.count = src
+        t.xor_count = true
+        return Some(t)
+    }
+    turn_pair(ops, j)
+}
+
+fn turn_pair(ops: List[machine.Op], j: u64) -> Option[VariableTurn] {
+    if let machine.Move(dst: machine.Reg(r), src: machine.Reg(_))
+        | machine.Extend(dst: r, ..) = ops[j] {
+        if r != machine.RCX {
+            return None
+        }
+    } else if let machine.Imm(dst: r, bits: 0) = ops[j] {
+        let mut at = j + 1
+        let machine.Arith(op: machine.Sub, dst: d, ..) = ops[next_op(ops, mut at)?] else {
+            return None
+        }
+        if r != d {
+            return None
+        }
+    } else {
+        let machine.ArithImm(op: machine.And, imm: 31 | 63, ..) = ops[j] else {
+            return None
+        }
+    }
+    let mut regs = [turn_word(machine.NO_REG); 16]
+    for i in 0u64 .. 16 {
+        regs[i] = turn_word(ir.narrow(i))
+    }
+    let mut written = 0u64
+    let mut at = j
+    let mut left = turn_word(machine.NO_REG)
+    let mut count = turn_word(machine.NO_REG)
+    let mut right = turn_word(machine.NO_REG)
+    for _ in 0u64 .. 18 {
+        let k = next_op(ops, mut at)?
+        let o = ops[k]
+        let mut d = machine.NO_REG
+        let mut value = turn_word(machine.NO_REG)
+        if let machine.Move(dst: machine.Reg(r), src: machine.Reg(s)) = o && shift_gp(s) {
+            d = r
+            value = regs[int.widen(s)]
+        } else if let machine.Extend(dst: r, src: s, width: 4, signed: sign) = o && shift_gp(s) {
+            d = r
+            value = regs[int.widen(s)]
+            if value.shift != None {
+                return None
+            }
+            value.narrow = true
+            if value.mask == 0 {
+                value.clear = !sign
+            }
+        } else if let machine.Imm(dst: r, bits: 0) = o {
+            d = r
+        } else if let machine.Arith(
+            op: machine.Sub,
+            dst: r,
+            src: s,
+        ) = o && shift_gp(r) && shift_gp(s) && regs[int.widen(r)].from == machine.NO_REG {
+            d = r
+            value = regs[int.widen(s)]
+            if value.shift != None || value.from == machine.NO_REG {
+                return None
+            }
+            value.neg = !value.neg
+            value.arithmetic = true
+            value.clear = false
+        } else if let machine.ArithImm(
+            op: machine.And,
+            dst: r,
+            imm: n,
+        ) = o && (n == 31 || n == 63) && shift_gp(r) {
+            d = r
+            value = regs[int.widen(r)]
+            if value.shift != None || value.mask == 31 && n == 63 {
+                return None
+            }
+            value.mask = int.truncate(n)
+            value.narrow = true
+            value.clear = true
+        } else if let machine.Shift(op: op, dst: r) = o && shift_gp(r) {
+            d = r
+            value = regs[int.widen(r)]
+            let cl = regs[int.widen(machine.RCX)]
+            if cl.mask == 31 && !cl.clear
+                || cl.shift != None
+                || cl.from == machine.NO_REG
+                || value.shift != None
+                || value.arithmetic
+                || value.mask != 0
+                || value.from == machine.NO_REG {
+                return None
+            }
+            if op == machine.ShiftLeft && left.from == machine.NO_REG {
+                left = value
+                count = cl
+            } else if op == machine.ShiftRight
+                && right.from == machine.NO_REG
+                && value.from == left.from
+                && cl.from == count.from
+                && cl.neg != count.neg
+                && (cl.mask == 31) == (count.mask == 31) {
+                right = value
+            } else {
+                return None
+            }
+            value.shift = Some(op)
+        } else if let machine.Arith(
+            op: machine.Or,
+            dst: r,
+            src: s,
+        ) = o && shift_gp(r) && shift_gp(s) {
+            let a = regs[int.widen(r)].shift
+            let b = regs[int.widen(s)].shift
+            if !(
+                (a == Some(machine.ShiftLeft) && b == Some(machine.ShiftRight))
+                    || (b == Some(machine.ShiftLeft) && a == Some(machine.ShiftRight))
+            ) {
+                return None
+            }
+            let mut last = k
+            let mut dst = r
+            let mut signed = false
+            if count.mask == 31 {
+                last = next_op(ops, mut at)?
+                let machine.Extend(dst: out, src: src, width: 4, signed: sign) = ops[last] else {
+                    return None
+                }
+                if src != r || !shift_gp(out) || right.narrow && !right.clear {
+                    return None
+                }
+                dst = out
+                signed = sign
+            } else if left.narrow || right.narrow {
+                return None
+            }
+            if dst == machine.RCX
+                || left.from == machine.RCX && count.from != machine.RCX
+                || !flags_dead(ops, last) {
+                return None
+            }
+            return Some(VariableTurn(
+                end: at,
+                src: left.from,
+                dst: dst,
+                count: count.from,
+                right: count.neg,
+                wide: count.mask != 31,
+                signed: signed,
+                prove: count.mask == 31 && !right.clear,
+                xor_count: false,
+                dead: (written | reg_bit(machine.RCX)) & ~reg_bit(dst),
+            ))
+        } else {
+            return None
+        }
+        if !shift_gp(d) {
+            return None
+        }
+        regs[int.widen(d)] = value
+        written = written | reg_bit(d)
+    }
+    None
+}
+
+// The source mask can already have disappeared. Follow copies and bitwise
+// operations to a zero-extension on every incoming edge, including the back edge.
+// A bounded walk simply declines the fold on cycles without such a definition.
+fn turn_half(
+    p: machine.Plan,
+    scratch: BackendScratch,
+    i: u64,
+    before: u64,
+    r: u8,
+    mut budget: u64,
+) -> bool {
+    if !shift_gp(r) || budget == 0 {
+        return false
+    }
+    budget -= 1
+    let ops = view p.blocks[i].ops
+    let mut at = before
+    while at > 0 {
+        if budget == 0 {
+            return false
+        }
+        budget -= 1
+        at -= 1
+        let o = ops[at]
+        if silent(o) || writes_of(p, ops, at) & reg_bit(r) == 0 {
+            continue
+        }
+        if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = o && d == r {
+            return turn_half(p, scratch, i, at, s, mut budget)
+        }
+        if let machine.Arith(op: machine.Xor | machine.Or, dst: d, src: s) = o && d == r {
+            return turn_half(p, scratch, i, at, s, mut budget)
+                && turn_half(p, scratch, i, at, r, mut budget)
+        }
+        return bits_clear(p, ops, at + 1, r, 0xffff_ffff_0000_0000)
+    }
+    if i == 0 {
+        return false
+    }
+    let mut incoming = false
+    if !departs(p.blocks[i - 1].ops) {
+        incoming = true
+        if !turn_half(p, scratch, i - 1, list.len(p.blocks[i - 1].ops), r, mut budget) {
+            return false
+        }
+    }
+    let mut edge = scratch.links[i].first
+    while edge != int.U64_MAX {
+        let pred = scratch.edges[edge].pred
+        let from = view p.blocks[pred].ops
+        for k in 0u64 .. list.len(from) {
+            if budget == 0 {
+                return false
+            }
+            budget -= 1
+            if let machine.TaskGuard(to: t, ..) = from[k] && t == i {
+                return false
+            }
+            if let machine.Branch(to: t, ..) | machine.Jump(to: t) = from[k] && t == i {
+                incoming = true
+                if !turn_half(p, scratch, pred, k, r, mut budget) {
+                    return false
+                }
+            }
+        }
+        edge = scratch.edges[edge].next
+    }
+    incoming
+}
+
+fn emit_turn(mut a: Asm, t: VariableTurn) -> Result[(), EncodeFault] {
+    if t.count != machine.RCX {
+        low_op(mut a, [0x89], t.count, machine.RCX, false, false)?
+    }
+    if t.src != t.dst {
+        low_op(mut a, [0x89], t.src, t.dst, t.wide, false)?
+    }
+    if t.xor_count {
+        low_op(mut a, [0x31], machine.RCX, t.dst, false, false)?
+    }
+    let group: u8 = if t.right {
+        1
+    } else {
+        0
+    }
+    low_op(mut a, [0xD3], group, t.dst, t.wide, false)?
+    if t.signed {
+        low_op(mut a, [0x63], t.dst, t.dst, true, false)?
+    }
+    Ok(())
 }
 
 // `op rm, reg` between two registers.
