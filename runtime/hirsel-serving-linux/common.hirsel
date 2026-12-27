@@ -1,0 +1,186 @@
+type ServingAddress {
+    family: u16,
+    port_high: u8,
+    port_low: u8,
+    flow: u32,
+    network: Inline[u8, 10],
+    mapped: u16,
+    host: u32,
+    scope: u32,
+}
+
+type ServingBind {
+    address: ServingAddress,
+    reuse: u32,
+}
+
+type ServingHash {
+    first: u64,
+    second: u64,
+    third: u64,
+    fourth: u64,
+}
+
+// "0123456789abcdef"
+const digits: Inline[u64, 3] = [0x3736353433323130, 0x6665646362613938, 0x00]
+
+// Private bootstrap. No dynamic allocation, DNS, shell or inherited
+// environment in any child. File descriptors in the table are u32, indexed
+// by the intended child descriptor number.
+@private_kernel
+fn bad(rc: u64) -> bool noalloc {
+    rc >= 0xfffffffffffff001
+}
+
+@private_kernel
+fn close_fd(fd: u64) noalloc {
+    let ignored = os_close(fd)
+}
+
+@private_kernel
+fn length(s: u64) -> u64 noalloc {
+    let mut i = 0
+    while rt.load8(s + i) != 0 {
+        i = i + 1
+    }
+    i
+}
+
+@private_kernel
+fn equal(a: u64, b: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    while i < n && rt.load8(a + i) == rt.load8(b + i) {
+        i = i + 1
+    }
+    i == n
+}
+
+@private_kernel
+fn find(s: u64, ch: u64) -> u64 noalloc {
+    let mut p = s
+    while rt.load8(p) != 0 && rt.load8(p) != ch {
+        p = p + 1
+    }
+    p
+}
+
+@private_kernel
+fn number(s: u64, end: u64, limit: u64) -> u64 noalloc {
+    let mut i = s
+    let mut n = 0
+    while i < end && n <= limit && rt.load8(i) >= 48 && rt.load8(i) <= 57 {
+        n = n * 10 + rt.load8(i) - 48
+        i = i + 1
+    }
+    if i == end && n <= limit && rt.load8(s) != 48 {
+        n
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn network_port(addr: u64) -> u64 noalloc {
+    rt.u64(rt.borrow(ServingAddress, addr).port_high) * 256
+        + rt.u64(rt.borrow(ServingAddress, addr).port_low)
+}
+
+@private_kernel
+fn bind_public(port: u64, udp: bool, local: bool) -> u64 noalloc {
+    let fd = os_socket(
+        10,
+        if udp {
+            2
+        } else {
+            1
+        },
+    )
+    let addr = rt.stack_alloc(bytes[ServingBind], 8)
+    rt.zero(addr, bytes[ServingBind])
+    rt.store16(addr + rt.offset_of(ServingAddress, family), 10)
+    rt.store8(addr + rt.offset_of(ServingAddress, port_high), port >> 8)
+    rt.store8(addr + rt.offset_of(ServingAddress, port_low), port)
+    if local {
+        // ::ffff:127.0.0.1
+        rt.store16(addr + rt.offset_of(ServingAddress, mapped), 0xffff)
+        rt.store32(addr + rt.offset_of(ServingAddress, host), 0x0100007f)
+    }
+    rt.store32(addr + rt.offset_of(ServingBind, reuse), 1)
+    if bad(fd) {
+        fd
+    } else if os_only_version_6(fd, addr + rt.offset_of(ServingAddress, scope)) == 0
+        && (udp || os_reuse_address(fd, addr + rt.offset_of(ServingBind, reuse)) == 0)
+        && os_bind(fd, addr, bytes[ServingAddress]) == 0
+        && (udp || os_listen(fd, 4096) == 0) {
+        fd
+    } else {
+        close_fd(fd)
+        0 - 1
+    }
+}
+
+@private_kernel
+fn edge_slot(i: u64) -> u64 noalloc {
+    if i == 0 {
+        6
+    } else if i == 1 {
+        5
+    } else {
+        7
+    }
+}
+
+@private_kernel
+fn hash_start(h: u64) noalloc {
+    rt.store64(h + rt.offset_of(ServingHash, first), 0xbb67ae856a09e667)
+    rt.store64(h + rt.offset_of(ServingHash, second), 0xa54ff53a3c6ef372)
+    rt.store64(h + rt.offset_of(ServingHash, third), 0x9b05688c510e527f)
+    rt.store64(h + rt.offset_of(ServingHash, fourth), 0x5be0cd191f83d9ab)
+}
+
+@private_kernel
+fn hash_end(h: u64, tail: u64, n: u64, name: u64) noalloc {
+    let block = rt.stack_alloc(128, 8)
+    let rest = n & 63
+    let size = if rest < 56 {
+        64
+    } else {
+        128
+    }
+    rt.zero(block, size)
+    if rest != 0 {
+        rt.copy(block, tail, rest)
+    }
+    rt.store8(block + rest, 128)
+    let mut j = 0
+    while j < 8 {
+        rt.store8(block + size - 1 - j, (n << 3) >> (j * 8))
+        j = j + 1
+    }
+    c_void.hirsel_core_sha256_blocks(h, block, size >> 6)
+    let mut i = 0
+    while i < 32 {
+        let v = rt.load8(h + (i ^ 3))
+        rt.store8(name + i * 2, rt.load8(rt.global(digits) + (v >> 4)))
+        rt.store8(name + i * 2 + 1, rt.load8(rt.global(digits) + (v & 15)))
+        i = i + 1
+    }
+    rt.store8(name + bytes[Inline[u8, 64]], 0)
+}
+
+// A regular file of root or this user that nobody else can write.
+@private_kernel
+fn worker_trusted(fd: u64) -> bool noalloc {
+    let stat = rt.stack_alloc(bytes[ServingStat], 8)
+    rt.syscall(332, fd, rt.global(one) + 1, 4096, 0x7ff, stat) == 0
+        && (rt.u64(rt.borrow(ServingStat, stat).mode) & 0xf012) == 0x8000
+        && (
+            rt.u64(rt.borrow(ServingStat, stat).uid) == 0
+                || rt.u64(rt.borrow(ServingStat, stat).uid) == rt.syscall(107)
+        )
+}
+
+@private_kernel
+fn worker_nonblocking(fd: u64) -> bool noalloc {
+    rt.syscall(72, fd, 4, 2048) == 0
+}

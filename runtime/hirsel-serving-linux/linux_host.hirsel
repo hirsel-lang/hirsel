@@ -1,0 +1,438 @@
+// What only an installed Linux host has: its start under systemd and cgroups, the
+// confinement of its assembly workers, and how many descriptors it may still open.
+
+// "probe"
+const probe_leaf: Inline[u64, 1] = [0x0065626f7270]
+
+// "host-run STATE PORTS PLATFORM WAITERS TLS SETTINGS [FLEET_LINK LISTEN NODE CATALOG ENROLLMENT PLACE_BATCH]\n"
+const usage: Inline[
+    u64,
+    14,
+] = [
+    0x6e75722d74736f68,
+    0x5020455441545320,
+    0x414c50205354524f,
+    0x4157204d524f4654,
+    0x4c54205352455449,
+    0x4e49545445532053,
+    0x45454c465b205347,
+    0x4c204b4e494c5f54,
+    0x4f4e204e45545349,
+    0x4c41544143204544,
+    0x4c4f524e4520474f,
+    0x4c5020544e454d4c,
+    0x435441425f454341,
+    0x00000000000a5d48,
+]
+
+// "host-run: invalid systemd activation\n"
+const err_activation: Inline[
+    u64,
+    5,
+] = [0x6e75722d74736f68, 0x696c61766e69203a, 0x6d65747379732064, 0x6176697463612064, 0x000a6e6f6974]
+
+// "host-run: delegated cgroup v2 subtree required\n"
+const err_group: Inline[
+    u64,
+    6,
+] = [
+    0x6e75722d74736f68,
+    0x6167656c6564203a,
+    0x6f72676320646574,
+    0x7573203276207075,
+    0x6572206565727462,
+    0x000a646572697571,
+]
+
+// "host-run: stale cgroup recovery failed\n"
+const err_recover: Inline[
+    u64,
+    5,
+] = [
+    0x6e75722d74736f68,
+    0x20656c617473203a,
+    0x722070756f726763,
+    0x20797265766f6365,
+    0x000a64656c696166,
+]
+
+// "host-run: probe exit, cgroup.kill or drain failed\n"
+const err_probe: Inline[
+    u64,
+    7,
+] = [
+    0x6e75722d74736f68,
+    0x2065626f7270203a,
+    0x6763202c74697865,
+    0x6c696b2e70756f72,
+    0x61726420726f206c,
+    0x656c696166206e69,
+    0x000a64,
+]
+
+// "host-run: Fleet link bootstrap failed\n"
+const err_link: Inline[
+    u64,
+    5,
+] = [
+    0x6e75722d74736f68,
+    0x207465656c46203a,
+    0x6f6f62206b6e696c,
+    0x6620706172747374,
+    0x000a64656c6961,
+]
+
+@private_kernel
+fn supervise(stop: u64, front: u64, link: u64, catalog: u64) -> bool noalloc {
+    let fds = rt.stack_alloc(bytes[Inline[ServingPoll, 4]], 8)
+    serving_watch(fds, 0, stop, 1)
+    serving_watch(fds, 1, rt.u64(rt.borrow(ServingChild, front).pidfd), 1)
+    serving_watch(fds, 2, rt.u64(rt.borrow(ServingChild, link).pidfd), 1)
+    serving_watch(fds, 3, rt.u64(rt.borrow(ServingChild, catalog).pidfd), 1)
+    let mut rc = 0 - 4
+    while rc == 0 - 4 {
+        rc = hirsel_core_host_poll(fds, 4, 0xffffffff)
+    }
+    !bad(rc) && (serving_events(fds, 0) & 1) != 0
+}
+
+@private_kernel
+fn run_host(
+    root: u64,
+    stop: u64,
+    args: u64,
+    table: u64,
+    image: u64,
+    link: u64,
+    state: u64,
+    dir: u64,
+    compiler: u64,
+    sources: u64,
+) -> i32 noalloc {
+    let front = rt.stack_alloc(bytes[ServingChild], 8)
+    let worker = rt.stack_alloc(bytes[ServingChild], 8)
+    let receiver = rt.stack_alloc(bytes[IngressReceiver], 8)
+    let catalog = rt.stack_alloc(bytes[ServingChild], 8)
+    rt.zero(catalog, bytes[ServingChild])
+    rt.zero(front, bytes[ServingChild])
+    rt.zero(worker, bytes[ServingChild])
+    let mut error = 0
+    if !start_ingress(root, front, image, args, table, receiver, sources) {
+        error = rt.global(err_ingress)
+    } else if link == 0 {
+        error = host_catalog(
+            state,
+            args,
+            root,
+            image,
+            stop,
+            dir,
+            front,
+            receiver,
+            compiler,
+            sources,
+        )
+    } else if !start_link(root, worker, link, args + bytes[u64] * 4, receiver) {
+        error = rt.global(err_link)
+    } else if !start_catalog(root, catalog, image, args) {
+        error = rt.global(err_clone)
+    } else if !supervise(stop, front, worker, catalog) {
+        error = rt.global(err_exit)
+    }
+    let mut clean = true
+    if rt.borrow(ServingChild, catalog).pid != 0 {
+        clean = retire(catalog, root, false)
+    }
+    if rt.borrow(ServingChild, worker).pid != 0 {
+        clean = retire(worker, root, false) && clean
+    }
+    if rt.borrow(ServingChild, front).pid != 0 {
+        let shutdown = os_shutdown(rt.u64(rt.borrow(IngressReceiver, receiver).control))
+        clean = retire(front, root, false) && clean
+    }
+    if !drained() || !clean {
+        report(rt.global(err_drain))
+    } else if error != 0 {
+        report(error)
+    } else {
+        0i32
+    }
+}
+
+@private_kernel
+fn managed(
+    args: u64,
+    table: u64,
+    ports: u64,
+    activated: u64,
+    image: u64,
+    link: u64,
+    compiler: u64,
+    sources: u64,
+) -> i32 noalloc {
+    let state = rt.stack_alloc(4096, 8)
+    let child = rt.stack_alloc(bytes[ServingChild], 8)
+    // The launcher already entered STATE, so a relative path names the cwd.
+    let dir = directory(
+        0 - 100,
+        if rt.load8(rt.load64(args)) == 47 {
+            rt.load64(args)
+        } else {
+            rt.global(here_dir)
+        },
+    )
+    let stop = signals()
+    if bad(stop)
+        || bad(dir)
+        || os_lock(dir) != 0
+        || os_enter(dir) != 0
+        || bad(os_working_directory(state, 4096)) {
+        report(rt.global(err_state))
+    } else {
+        let root = delegation(state)
+        if bad(root) {
+            report(rt.global(err_group))
+        } else if !recover(root, rt.global(probe_leaf))
+            || !recover(root, rt.global(vault_leaf))
+            || !recover(root, rt.global(ingress))
+            || !recover(root, rt.global(catalog_leaf))
+            || !recover(root, rt.global(link_leaf))
+            || !recover_workloads(root) {
+            report(rt.global(err_recover))
+        } else if !catalog_cleanup(dir) || !remove_socket(dir, rt.global(journal_sock)) {
+            report(rt.global(err_recover))
+        } else if !launch(child, root, rt.global(probe_leaf), 0, 0, 0, 0) {
+            report(rt.global(err_clone))
+        } else if !retire(child, root, true) {
+            report(rt.global(err_probe))
+        } else if activated == 0 && !acquire(ports, table) {
+            report(rt.global(err_bind))
+        } else if !private_store(dir, rt.global(catalog_leaf))
+            || !private_store(dir, rt.global(assets_leaf))
+            || !private_store(dir, rt.global(groups_dir)) {
+            report(rt.global(err_state))
+        } else {
+            run_host(
+                root,
+                stop,
+                args + bytes[u64] * 2,
+                table,
+                image,
+                link,
+                state,
+                dir,
+                compiler,
+                sources,
+            )
+        }
+    }
+}
+
+// How many more descriptors this process may open.
+@private_kernel
+fn descriptor_room() -> u64 noalloc {
+    let limit = rt.stack_alloc(bytes[ServingLimits], 8)
+    let data = rt.stack_alloc(4096, 8)
+    // The process link is not a path `directory` may follow.
+    let only = if rt.linux_arm64() == 1 {
+        0x4000
+    } else {
+        0x10000
+    }
+    let fd = rt.syscall(257, 0 - 100, rt.global(own_descriptors), 0x80000 | only, 0)
+    if bad(fd) {
+        0
+    } else {
+        let mut open = 0
+        let mut ok = rt.syscall(302, 0, 7, 0, limit) == 0
+        let mut more = ok
+        while more {
+            let n = rt.syscall(217, fd, data, 4096)
+            more = n != 0 && !bad(n)
+            ok = !bad(n)
+            let mut at = 0
+            while more && at < n {
+                open = open + 1
+                at = at + rt.load16(data + at + rt.offset_of(ServingDirent, length))
+            }
+        }
+        close_fd(fd)
+        let soft = rt.borrow(ServingLimits, limit).soft
+        let cap = if soft < shelf_size() {
+            soft
+        } else {
+            shelf_size()
+        }
+        if ok && open < cap {
+            cap - open
+        } else {
+            0
+        }
+    }
+}
+
+// "/proc/self/fd"
+const own_descriptors: Inline[u64, 2] = [0x65732f636f72702f, 0x64662f666c]
+
+@private_kernel
+fn hosted_main(argc: i32, argv: u64, env: u64) -> i32 noalloc {
+    let ports = rt.stack_alloc(bytes[ServingPorts], 8)
+    let table = rt.stack_alloc(bytes[ServingDescriptors], 8)
+    rt.zero(table, bytes[ServingDescriptors])
+    // Check the inherited read pipe before any open can reuse slot 7.
+    let stat = rt.stack_alloc(bytes[ServingStat], 8)
+    if (
+        argc == 13i32
+            && (
+                os_stat(7, stat) != 0
+                    || (rt.u64(rt.borrow(ServingStat, stat).mode) & 0xf000) != 0x1000
+                    || (os_file_flags(7) & 3) != 0
+            )
+    )
+        || (argc != 7i32 && argc != 13i32)
+        || rt.load8(rt.load64(argv + bytes[u64] * 1)) == 0
+        || !parse_ports(rt.load64(argv + bytes[u64] * 2), ports)
+        || number(rt.load64(argv + bytes[u64] * 4), find(rt.load64(argv + bytes[u64] * 4), 0), 4096)
+            == 0 {
+        report(rt.global(usage))
+    } else {
+        let vault = if argc == 7i32 {
+            sealed_values()
+        } else {
+            0
+        }
+        if bad(vault) {
+            report(rt.global(err_sealed))
+        } else {
+            let sources = rt.stack_alloc(bytes[ServingSources], 8)
+            rt.store64(sources + rt.offset_of(ServingSources, values), vault)
+            rt.store64(sources + rt.offset_of(ServingSources, reader), vault_reader(env))
+            rt.store64(
+                sources + rt.offset_of(ServingSources, settings),
+                rt.load64(argv + bytes[u64] * 5),
+            )
+            let activated = activation(env, ports, table, 3)
+            let code = if activated == 2 {
+                report(rt.global(err_activation))
+            } else {
+                let pins = image_pins(env)
+                let image = open_image(rt.load64(argv + bytes[u64] * 3), pins)
+                let link = if argc == 13i32 {
+                    open_image(
+                        rt.load64(argv + bytes[u64] * 7),
+                        if pins == 0 {
+                            0
+                        } else {
+                            pins + rt.offset_of(ServingImagePins, programs)
+                        },
+                    )
+                } else {
+                    0
+                }
+                if bad(image) || bad(link) {
+                    report(rt.global(err_image))
+                } else {
+                    managed(
+                        argv + bytes[u64] * 1,
+                        table,
+                        ports,
+                        activated,
+                        image,
+                        link,
+                        pins + rt.offset_of(ServingImagePins, programs),
+                        sources,
+                    )
+                }
+            }
+            forget_sealed(vault)
+            code
+        }
+    }
+}
+
+// "/usr/lib"
+const system_lib: Inline[u64, 2] = [0x62696c2f7273752f, 0x00]
+
+@private_kernel
+fn assembly_rule(rules: u64, fd: u64, mask: u64) -> bool noalloc {
+    let path = [mask, fd]
+    !bad(fd) && rt.syscall(445, rules, 1, rt.ptr(path), 0) == 0
+}
+
+@private_kernel
+fn assembly_readonly(rules: u64, base: u64, name: u64, mask: u64) -> bool noalloc {
+    let fd = opened(base, name, 0x200000)
+    let added = assembly_rule(rules, fd, mask)
+    if !bad(fd) {
+        close_fd(fd)
+    }
+    added
+}
+
+// Only socket pairs for compiler pipes. No new sockets, connects, ptrace,
+// cross-process memory access, pidfd_getfd or io_uring.
+@private_kernel
+fn assembly_filter_program(arm64: bool, code: u64) -> u64 noalloc {
+    let blocked_x86 = [41, 42, 43, 49, 50, 101, 288, 310, 311, 425, 438]
+    let blocked_arm = [198, 203, 202, 200, 201, 117, 242, 270, 271, 425, 438]
+    let blocked = if arm64 {
+        rt.ptr(blocked_arm)
+    } else {
+        rt.ptr(blocked_x86)
+    }
+    let arch = if arm64 {
+        0xc00000b7
+    } else {
+        0xc000003e
+    }
+    rt.store64(code + rt.offset_of(AssemblyFilter, load_arch), 0x400000020)
+    rt.store64(code + rt.offset_of(AssemblyFilter, check_arch), (arch << 32) | 0x10015)
+    rt.store64(code + rt.offset_of(AssemblyFilter, kill), 0x8000000000000006)
+    rt.store64(code + rt.offset_of(AssemblyFilter, load_number), 0x20)
+    rt.store64(code + rt.offset_of(AssemblyFilter, check_x32), 0x4000000001000035)
+    rt.store64(code + rt.offset_of(AssemblyFilter, deny_x32), 0x5002600000006)
+    let mut i = 0
+    while i < 11 {
+        rt.store64(
+            code
+                + rt.offset_of(AssemblyFilter, rules)
+                + i * bytes[AssemblyRule]
+                + rt.offset_of(AssemblyRule, compare),
+            (rt.load64(blocked + i * 8) << 32) | 0x1000015,
+        )
+        rt.store64(
+            code
+                + rt.offset_of(AssemblyFilter, rules)
+                + i * bytes[AssemblyRule]
+                + rt.offset_of(AssemblyRule, deny),
+            0x5000100000006,
+        )
+        i = i + 1
+    }
+    rt.store64(code + rt.offset_of(AssemblyFilter, allow), 0x7fff000000000006)
+    29
+}
+
+@private_kernel
+fn assembly_filter() -> bool noalloc {
+    let code = rt.stack_alloc(bytes[AssemblyFilter], 8)
+    let count = assembly_filter_program(rt.linux_arm64() == 1, code)
+    let program = [count, code]
+    rt.syscall(157, 22, 2, rt.ptr(program), 0, 0) == 0
+}
+
+@private_kernel
+fn assembly_confine(objects: u64, kit: u64) -> bool noalloc {
+    let attr = [0x7fff]
+    let rules = rt.syscall(444, rt.ptr(attr), 8, 0)
+    !bad(rules)
+        && linux_no_new_privileges()
+        && assembly_rule(rules, objects, 0x61be)
+        && assembly_readonly(rules, kit, rt.global(assembly_toolchain), 13)
+        && assembly_readonly(rules, kit, rt.global(assembly_packages), 12)
+        && assembly_readonly(rules, kit, rt.global(installed_cli), 5)
+        && assembly_readonly(rules, 0 - 100, rt.global(system_lib), 13)
+        && assembly_readonly(rules, 0 - 100, rt.global(null_path), 6)
+        && rt.syscall(446, rules, 0) == 0
+        && assembly_filter()
+}
