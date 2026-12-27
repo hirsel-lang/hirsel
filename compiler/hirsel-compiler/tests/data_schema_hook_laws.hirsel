@@ -1118,3 +1118,184 @@ fn witness_checked_omits_shared_arcs_and_matches_direct_witness() -> Result[(), 
     assert(data_schema.envelope(v_lean) == data_schema.envelope(v_full))
     Ok(())
 }
+
+@validate(check_ledger_line)
+type LedgerLine {
+    sku: String,
+    count: u32
+}
+
+fn check_ledger_line(l: LedgerLine, mut c: std.data.Check[LedgerLine]) -> () {
+    if l.count > 8 {
+        std.data.issue(
+            mut c,
+            "line.count", "Over eight of \(l.sku)",
+            std.data.path(l, "count"),
+            Some(std.data.path(l, "sku")),
+        )
+    }
+}
+
+@validate(check_ledger)
+type Ledger {
+    first: LedgerLine,
+    lines: List[LedgerLine],
+    named: Map[String, LedgerLine],
+    limit: u64
+}
+
+fn joined(lines: List[LedgerLine], at: u64) -> String {
+    // The array makes the rule's slots larger than the frame holds, so they lie on the heap.
+    let mut seen: Inline[u64, 300] = [0; 300]
+    seen[at] = at + 1
+    if at == list.len(lines) {
+        return string.new()
+    }
+    let rest = joined(lines, at + 1)
+    "\(lines[at].sku)\(rest)\(seen[at])"
+}
+
+fn check_ledger(o: Ledger, mut c: std.data.Check[Ledger]) -> () {
+    let text = joined(o.lines, 0)
+    if 100 / o.limit > 50 {
+        std.data.issue(mut c, "ledger.limit", text, std.data.path(o, "limit"), None)
+    }
+    for i in 0u64 .. list.len(o.lines) {
+        if o.lines[i].sku == "bad" {
+            std.data.issue(mut c, "ledger.sku", text, std.data.path_at(o, "lines.[]", i), None)
+        }
+    }
+}
+
+const LEDGER_BYTES: u64 = 16777216
+
+fn decode_ledger(raw: Bytes, issues: u64, steps: u64, space: u64) -> String {
+    let limits = std.data.Limits(
+        input_bytes: 4096,
+        depth: 64,
+        nodes: 4096,
+        collection: 4096,
+        decoded_bytes: 65536,
+        comparison_bytes: 65536,
+        diagnostics: issues,
+        validation_steps: steps,
+        validation_bytes: space,
+    )
+    let w: std.data.Witness[Ledger] = std.data.witness("app")
+    match std.data.decode(w, raw, limits) {
+        Ok(_) => "ok",
+        Error(r) => match r.outcome {
+            Invalid => "invalid",
+            Limit(kind) => "limit \(kind)",
+            ValidatorFault(_) => "fault",
+        },
+    }
+}
+
+/// Runs `body` where any byte it leaves charged takes the room of the bound after it.
+fn refunds(what: String, body: scoped fn() -> ()) {
+    let Ok(()) = (
+        bound bytes LEDGER_BYTES {
+            body()
+            let Ok(()) = (
+                bound bytes LEDGER_BYTES {
+                    ()
+                }
+            ) else {
+                fail("\(what) left bytes charged")
+            }
+        }
+    ) else {
+        fail("\(what) has no room")
+    }
+}
+
+/// bug: A native decode keeps a block of its session, of a rule's constants, frames or values, or
+/// of a finding when the rule passes, reports, faults or meets a limit, or when an outer step
+/// bound stops the decode anywhere, or it frees one of them twice.
+/// oracle: the byte account, which is whole again after each decode.
+@test
+fn a_hooked_decode_gives_back_every_byte_however_it_ends() {
+    let docs = [
+        (
+            "ok",
+            b"app.Ledger(first: LedgerLine(sku: \"a\", count: 1), lines: [LedgerLine(sku: \"abcdefgh\", count: 1), LedgerLine(sku: \"x\", count: 2)], named: [(\"k\", LedgerLine(sku: \"y\", count: 3))], limit: 100)",
+        ),
+        (
+            "invalid",
+            b"app.Ledger(first: LedgerLine(sku: \"a\", count: 9), lines: [LedgerLine(sku: \"bad\", count: 1), LedgerLine(sku: \"x\", count: 12)], named: [(\"k\", LedgerLine(sku: \"y\", count: 13))], limit: 1)",
+        ),
+        (
+            "fault",
+            b"app.Ledger(first: LedgerLine(sku: \"a\", count: 1), lines: [LedgerLine(sku: \"b\", count: 1)], named: [], limit: 0)",
+        ),
+    ]
+    for (want, raw) in docs {
+        refunds(
+            want,
+            scoped fn() {
+                assert(decode_ledger(raw, 16, 1048576, 1048576) == want)
+            },
+        )
+        for issues in 0u64 .. 4 {
+            refunds(
+                "\(want) with \(issues) issues",
+                scoped fn() {
+                    let _ = decode_ledger(raw, issues, 1048576, 1048576)
+                },
+            )
+        }
+        let mut limited = 0u64
+        for k in 0u64 .. 400 {
+            refunds(
+                "\(want) with \(k * 7) validation steps",
+                scoped fn() {
+                    if string.starts_with(decode_ledger(raw, 16, k * 7, 1048576), "limit") {
+                        limited += 1
+                    }
+                },
+            )
+            refunds(
+                "\(want) with \(k * 31) validation bytes",
+                scoped fn() {
+                    if string.starts_with(decode_ledger(raw, 16, 1048576, k * 31), "limit") {
+                        limited += 1
+                    }
+                },
+            )
+        }
+        assert(limited > 100)
+        let mut steps = 0u64
+        let mut stops = 0u64
+        loop {
+            let mut ended = false
+            refunds(
+                "\(want) stopped after \(steps) steps",
+                scoped fn() {
+                    let (outcome, _) = runtime.measured_steps(
+                        steps,
+                        scoped fn() -> String {
+                            decode_ledger(raw, 16, 1048576, 1048576)
+                        },
+                    )
+                    match outcome {
+                        Ok(Ok(Ok(take got))) => {
+                            assert(got == want)
+                            ended = true
+                        },
+                        Ok(Ok(Error(_))) => {
+                            stops += 1
+                        },
+                        Ok(Error(_)) => fail("\(want) failed after \(steps) steps"),
+                        Error(_) => fail("\(want) had no room for \(steps) steps"),
+                    }
+                },
+            )
+            if ended {
+                break
+            }
+            steps += 1
+        }
+        assert(stops > 1000)
+    }
+}

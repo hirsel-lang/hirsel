@@ -252,24 +252,14 @@ fn emit_hook_install_arm(
         for i in 0u64 .. ns {
             let mut c = rc_rest(r.src, r.statics[i] + 8)
             let raw_c = rc_blob(r.src, mut c)?
-            let rels = rc_u32(r.src, mut c)?
             let mut buf: Bytes = ir.empty_list()
             for j in raw_c.at .. raw_c.end {
                 ir.push(mut buf, r.src[j])
             }
-            let lit = literal_list(mut l, buf)
-            let src_ptr = read_word(mut l, lit, 0)
-            let n_bytes = raw_c.end - raw_c.at
-            if rels == 0 {
-                hook_store_idx(mut l, arr, i, src_ptr)
-            } else {
-                let sz_v = constant(mut l, n_bytes)
-                let dst = hook_alloc_call(mut l, callee, ctx, sz_v, zero, zero, zero, err_bb)
-                if n_bytes > 0 {
-                    let _ = runtime3(mut l, "move_bytes", dst, src_ptr, sz_v, 0, false)
-                }
-                hook_store_idx(mut l, arr, i, dst)
-            }
+            let sz_v = constant(mut l, list.len(buf))
+            let dst = hook_alloc_call(mut l, callee, ctx, sz_v, zero, zero, zero, err_bb)
+            write_literal(mut l, dst, buf)
+            hook_store_idx(mut l, arr, i, dst)
         }
         for i in 0u64 .. ns {
             let mut c = rc_rest(r.src, r.statics[i] + 8)
@@ -327,13 +317,11 @@ fn emit_hook_install_arm(
                 for j in rev_c.at .. rev_c.end {
                     ir.push(mut rev_b, r.src[j])
                 }
-                let lit = literal_list(mut l, rev_b)
                 let c32 = constant(mut l, 32)
                 store_word(mut l, carrier, 0, c32)
                 let _v1 = constant(mut l, 8)
                 let dst8 = wrap(mut l, ir.Add, carrier, _v1)
-                let _v5 = read_word(mut l, lit, 0)
-                let _ = runtime3(mut l, "move_bytes", dst8, _v5, c32, 0, false)
+                write_literal(mut l, dst8, rev_b)
             }
             let mut ic = rc_rest(r.src, r.statics[identity] + 8)
             let id_blob = rc_blob(r.src, mut ic)?
@@ -1095,6 +1083,8 @@ fn emit_hook_entry_arm(
 ) -> Result[(), String] {
     let err_bb = block(mut l, 1)
     if !list.is_empty(r.statics) || !list.is_empty(r.descriptors) {
+        // Installing allocates, and an allocation takes its request in the argument words.
+        let args = read_words(mut l, ctx, int.widen(CTX_ARG0), 2)
         let _v114 = constant(mut l, HOOK_FN_INSTALL)
         let stop = call_hook_fn(mut l, callee, ctx, _v114)
         let _v113 = constant(mut l, 0)
@@ -1105,6 +1095,7 @@ fn emit_hook_entry_arm(
         l.cur = Some(bad)
         jump1(mut l, err_bb, stop)
         l.cur = Some(cont)
+        store_words(mut l, ctx, int.widen(CTX_ARG0), args)
     }
     let mut sc = rc_rest(r.src, r.signatures[int.widen(signature)])
     let _ = rc_flag(r.src, mut sc)?
@@ -2465,14 +2456,21 @@ fn emit_hook_vec_inst(
     let dst_p = read_word(mut l, vals_ptr, dst)
     let out_vt: u64 = int.widen(hook_vector(f.values[int.widen(dst)])?)
     if let VecShuffle(_, _, _, _, idx_b) = inst {
-        let lit = literal_list(mut l, idx_b)
+        // The callee only reads the lanes, so their list lies in the frame.
+        let n_idx = list.len(idx_b)
+        let lanes = scratch_words(mut l, 3 + (n_idx + 7) / 8)
+        let _v432 = constant(mut l, 24)
+        let lane_data = wrap(mut l, ir.Add, lanes, _v432)
+        let lane_count = constant(mut l, n_idx)
+        store_words(mut l, lanes, 0, [lane_data, lane_count, lane_count])
+        write_literal(mut l, lane_data, idx_b)
         let ov_v = constant(mut l, out_vt)
         let _ = call_data_rt(
             m,
             c,
             mut l,
             "hook_vec_shuffle",
-            [ir.empty_list(), x_ws, y_ws, [ov_v], [lit]],
+            [ir.empty_list(), x_ws, y_ws, [ov_v], [lanes]],
             [Some(dst_p), None, None, None, None],
             0,
         )?
@@ -2640,6 +2638,14 @@ fn emit_hook_fn(
         one(runtime2(mut l, "map_alloc", _v351, zero, 1, true))
     } else {
         stack_slot_mem
+    }
+    let outer_fail = l.fail
+    let slot_unwind = if heap_slots {
+        let id = block(mut l, 0)
+        l.fail = Some(ir.BlockId(id: id))
+        Some(id)
+    } else {
+        None
     }
     if total_slot_bytes > 0 {
         let _v352 = constant(mut l, total_slot_bytes)
@@ -3470,6 +3476,13 @@ fn emit_hook_fn(
         let _ = runtime1(mut l, "free", slot_mem, 0, false)
     }
     emit_ret1(mut l, stop_out)
+    l.fail = outer_fail
+    if let Some(id) = slot_unwind {
+        l.cur = Some(id)
+        let _ = runtime1(mut l, "free", slot_mem, 0, false)
+        let failure = fail_block(mut l)
+        jump0(mut l, failure.id)
+    }
     Ok(())
 }
 
@@ -3788,16 +3801,23 @@ fn emit_free_hook_ctx(mut l: Lower, ctx: ir.ValueId) {
 
     for fld in [CTX_STATICS, CTX_DESCS, CTX_CLEAN_PTR] {
         let p = read_word(mut l, ctx, fld)
-        let nz = compare(mut l, ir.Ne, types.U64, p, zero)
-        let fbb = block(mut l, 0)
-        let dbb = block(mut l, 0)
-        branch(mut l, nz, fbb, dbb)
-        l.cur = Some(fbb)
-        let _ = runtime1(mut l, "free", p, 0, false)
-        jump0(mut l, dbb)
-        l.cur = Some(dbb)
+        emit_free_live(mut l, p)
     }
 }
+
+fn emit_free_live(mut l: Lower, p: ir.ValueId) {
+    let live = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, p, live, done)
+    l.cur = Some(live)
+    let _ = runtime1(mut l, "free", p, 0, false)
+    jump0(mut l, done)
+    l.cur = Some(done)
+}
+
+// The byte lists the decoder can own while a later call can still fail: a finding's code,
+// message and primary selector.
+const HELD_BYTES: u64 = 3
 
 fn data_decode_body(
     m: source.syntax.Module,
@@ -3837,6 +3857,10 @@ fn data_decode_body(
     let rel_opt = plan_option_layout(v.plan, rel_opt_node)?
 
     let mut l = fresh(c, types.U64, replace(mut p, blank()))
+    let Some(begin_fn) = check.data_decoder_fn(m, "begin") else {
+        return Error("missing data_image helper: begin")
+    }
+    let sess_ty = signature_of(c, mut l.program, begin_fn).result
     let start_bb = block(mut l, 5)
     l.cur = Some(start_bb)
     for id in v.validators {
@@ -3854,6 +3878,20 @@ fn data_decode_body(
     let eight = constant(mut l, 8)
     let hdr_v = constant(mut l, HDR_BYTES)
 
+    // A stop or a failure can leave any call below. `unwind_bb` then frees what these words
+    // name, so each word is zero unless this frame owns what it names.
+    let sess_ptr = scratch_words(mut l, 1)
+    let homes_ptr = scratch_words(mut l, 1)
+    let held_ptr = scratch_words(mut l, HELD_BYTES)
+    let ctx = scratch_words(mut l, CTX_WORDS)
+    store_word(mut l, sess_ptr, 0, zero)
+    store_word(mut l, homes_ptr, 0, zero)
+    store_words(mut l, held_ptr, 0, [zero, zero, zero])
+    let ctx_bytes = constant(mut l, CTX_WORDS * 8)
+    emit_zero_mem(mut l, ctx, ctx_bytes)
+    let unwind_bb = block(mut l, 0)
+    l.fail = Some(ir.BlockId(id: unwind_bb))
+
     let limits_words = read_words(mut l, lim_ptr, 0, 9)
     let _v398 = constant(mut l, n_hooks)
     let sess0 = one(
@@ -3867,12 +3905,7 @@ fn data_decode_body(
             1,
         )?,
     )
-    let sess_slot = slots_for(mut l, 1)
-    let sess_ptr = slot_addr(mut l, sess_slot)
     store_word(mut l, sess_ptr, 0, sess0)
-
-    let ctx_slot = slots_for(mut l, CTX_WORDS)
-    let ctx = slot_addr(mut l, ctx_slot)
 
     let loop_bb = block(mut l, 0)
     let run_bb = block(mut l, 0)
@@ -3930,8 +3963,6 @@ fn data_decode_body(
     jump0(mut l, loop_bb)
 
     l.cur = Some(exec_bb)
-    let _v414 = constant(mut l, CTX_WORDS * 8)
-    emit_zero_mem(mut l, ctx, _v414)
     let _v425 = wrap(mut l, ir.Sub, budget, canonical)
     store_word(mut l, ctx, CTX_INST_LIMIT, _v425)
     store_word(mut l, ctx, CTX_BYTES_LIVE, canonical)
@@ -3955,6 +3986,7 @@ fn data_decode_body(
     l.cur = Some(mk_blks)
     let _v434 = binary_op(mut l, ir.Mul, types.U64, nblocks, eight)
     let homes = one(runtime2(mut l, "map_alloc", _v434, zero, 1, true))
+    store_word(mut l, homes_ptr, 0, homes)
     let b_head = block(mut l, 1)
     let b_body = block(mut l, 0)
     let b_done = block(mut l, 0)
@@ -3975,6 +4007,7 @@ fn data_decode_body(
             1,
         )?,
     )
+    store_word(mut l, held_ptr, 0, bytes_v)
     let b_src = read_word(mut l, bytes_v, 0)
     let b_len = read_word(mut l, bytes_v, 1)
     let b_tot = wrap(mut l, ir.Add, b_len, hdr_v)
@@ -4001,6 +4034,7 @@ fn data_decode_body(
     let _ = runtime3(mut l, "move_bytes", bptr, b_src, b_len, 0, false)
     jump0(mut l, bcp_dn)
     l.cur = Some(bcp_dn)
+    store_word(mut l, held_ptr, 0, zero)
     release_buffer(mut l, bytes_v)
     let _v428 = binary_op(mut l, ir.Mul, types.U64, bi, eight)
     let _v429 = wrap(mut l, ir.Add, homes, _v428)
@@ -4025,6 +4059,7 @@ fn data_decode_body(
 
     l.cur = Some(b_done)
     let root_val_p = read_word(mut l, homes, 0)
+    store_word(mut l, homes_ptr, 0, zero)
     let _ = runtime1(mut l, "free", homes, 0, false)
     jump1(mut l, got_val, root_val_p)
 
@@ -4034,6 +4069,7 @@ fn data_decode_body(
     let sb = one(
         call_data_rt(m, c, mut l, "hook_sink_take", [ir.empty_list()], [Some(sess_ptr)], 1)?,
     )
+    store_word(mut l, held_ptr, 0, sb)
     let sb_src = read_word(mut l, sb, 0)
     let sb_len = read_word(mut l, sb, 1)
     let s_tot = wrap(mut l, ir.Add, sb_len, hdr_v)
@@ -4060,6 +4096,7 @@ fn data_decode_body(
     let _ = runtime3(mut l, "move_bytes", sink_ptr, sb_src, sb_len, 0, false)
     jump0(mut l, scp_dn)
     l.cur = Some(scp_dn)
+    store_word(mut l, held_ptr, 0, zero)
     release_buffer(mut l, sb)
 
     store_word(mut l, ctx, CTX_ARG0, val_ptr)
@@ -4154,6 +4191,7 @@ fn data_decode_body(
         wrap(mut l, ir.Add, row_p, _v406)
     }
     let code_b = emit_copy_hook_string(m, c, mut l, code_p)?
+    store_word(mut l, held_ptr, 0, code_b)
     let msg_p = if msg_off == 0 {
         row_p
     } else {
@@ -4161,6 +4199,7 @@ fn data_decode_body(
         wrap(mut l, ir.Add, row_p, _v399)
     }
     let msg_b = emit_copy_hook_string(m, c, mut l, msg_p)?
+    store_word(mut l, held_ptr, 1, msg_b)
     let prim_p = if prim_off == 0 {
         row_p
     } else {
@@ -4174,6 +4213,7 @@ fn data_decode_body(
         wrap(mut l, ir.Add, prim_p, _v400)
     }
     let psel_b = emit_copy_hook_string(m, c, mut l, psel_p)?
+    store_word(mut l, held_ptr, 2, psel_b)
     let p_ord_p = if ord_off == 0 {
         prim_p
     } else {
@@ -4247,6 +4287,8 @@ fn data_decode_body(
     let r_ho_out = params_of(l, r_j)[1]
     let r_ov_out = params_of(l, r_j)[2]
 
+    // `add_finding` takes the strings, also when it fails.
+    store_words(mut l, held_ptr, 0, [zero, zero, zero])
     let add_ok = one(
         call_data_rt(
             m,
@@ -4283,6 +4325,7 @@ fn data_decode_body(
     let final_stop = params_of(l, after_f_bb)[0]
     let final_trunc = params_of(l, after_f_bb)[1]
     emit_free_hook_ctx(mut l, ctx)
+    emit_zero_mem(mut l, ctx, ctx_bytes)
     let _ = call_data_rt(
         m,
         c,
@@ -4296,7 +4339,30 @@ fn data_decode_body(
 
     l.cur = Some(finish_bb)
     let s_end = read_word(mut l, sess_ptr, 0)
+    store_word(mut l, sess_ptr, 0, zero)
     let pieces = one(call_data_rt(m, c, mut l, "finish", [[s_end]], [None], 1)?)
     emit_ret1(mut l, pieces)
+
+    l.fail = None
+    l.cur = Some(unwind_bb)
+    l.cleaning = true
+    for i in 0u32 .. ir.narrow(HELD_BYTES) {
+        let held = read_word(mut l, held_ptr, i)
+        release_buffer(mut l, held)
+    }
+    let homes_left = read_word(mut l, homes_ptr, 0)
+    emit_free_live(mut l, homes_left)
+    emit_free_hook_ctx(mut l, ctx)
+    let s_left = read_word(mut l, sess_ptr, 0)
+    let sess_live = block(mut l, 0)
+    let sess_gone = block(mut l, 0)
+    branch(mut l, s_left, sess_live, sess_gone)
+    l.cur = Some(sess_live)
+    drop_value(m, c, mut l, sess_ty, [s_left])
+    jump0(mut l, sess_gone)
+    l.cur = Some(sess_gone)
+    l.cleaning = false
+    let failure = fail_block(mut l)
+    jump0(mut l, failure.id)
     assemble(take l, mut p)
 }
