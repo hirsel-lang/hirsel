@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -615,7 +616,54 @@ static void opposing_relays(Word ctx) {
     assert(!hirsel_core_receiver_drop(ctx, b.receiver));
 }
 
+#if defined __x86_64__ && !defined __SANITIZE_THREAD__
+static struct { Word ctx, at, steps; Channel c; bool sent; } closing;
+
+// Runs after each instruction of a try. At the chosen one the last client sends its last
+// item and goes, as another core could. With the ring lock held it could not.
+static void close_between(int signal) {
+    (void)signal;
+    if (closing.sent || closing.steps++ < closing.at) return;
+    if (__atomic_load_n((Word *)(closing.c.sender + 64), __ATOMIC_ACQUIRE)) return;
+    closing.sent = true;
+    post(closing.ctx, closing.c, (Word[]){77});
+    hirsel_core_client_drop(closing.ctx, closing.c.sender);
+}
+
+// Closed means that no item is left, wherever the last send and drop fall in the try.
+// ThreadSanitizer cannot be entered again between two instructions of its own.
+static void closed_after_last_item(Word ctx) {
+    struct sigaction step = {.sa_handler = close_between}, old;
+    assert(!sigaction(SIGTRAP, &step, &old));
+    Word at = 0;
+    do {
+        closing.ctx = ctx, closing.at = at++, closing.steps = 0, closing.sent = false;
+        closing.c = hirsel_core_conn_new(ctx, 1, 0, (Word[]){8, 0, 0}, 8, 0);
+        assert(closing.c.sender);
+        Word got = 0;
+        __asm__ volatile("pushfq; orl $256, (%%rsp); popfq" ::: "cc", "memory");
+        Pair r = hirsel_core_conn_receive(ctx, closing.c.receiver, &got, 0, false);
+        __asm__ volatile("pushfq; andl $-257, (%%rsp); popfq" ::: "cc", "memory");
+        if (closing.sent) {
+            assert(r.first == 0 || r.first == 3);
+            if (r.first) receive(ctx, closing.c, &got);
+            assert(got == 77);
+            r = hirsel_core_conn_receive(ctx, closing.c.receiver, &got, 0, false);
+            assert(r.first == 1);
+        } else {
+            assert(r.first == 3);
+            hirsel_core_client_drop(ctx, closing.c.sender);
+        }
+        assert(!hirsel_core_inbox_drop(ctx, closing.c.receiver));
+    } while (closing.sent);
+    assert(at > 8 && !sigaction(SIGTRAP, &old, NULL));
+}
+#endif
+
 static uint8_t channel_wake_and_release_laws(Word ctx, Word config, Word out) {
+#if defined __x86_64__ && !defined __SANITIZE_THREAD__
+    closed_after_last_item(ctx);
+#endif
     (void)config;
     (void)out;
     Word initial = available(ctx);

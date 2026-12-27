@@ -32,7 +32,8 @@ type PlainChannel {
 }
 
 // Connections derive their write slot from (head + depth) % capacity and place
-// `limit` at offset 48 instead of carrying a stale `tail` field.
+// `limit` at offset 48 instead of carrying a stale `tail` field. A send that packs outside
+// the ring lock lowers `capacity` meanwhile, so `slots` keeps the size of the ring.
 type ConnChannel {
     common: ChannelCommon,
     limit: u64,
@@ -42,7 +43,7 @@ type ConnChannel {
     transfer_lock: u64,
     room: u64,
     copy_only: u64,
-    padding: u64,
+    slots: u64,
 }
 
 type RingTicket {
@@ -103,7 +104,7 @@ fn channel_layout_ok() -> bool noalloc {
         && rt.offset_of(ConnChannel, transfer_lock) == 96
         && rt.offset_of(ConnChannel, room) == 104
         && rt.offset_of(ConnChannel, copy_only) == 112
-        && rt.offset_of(ConnChannel, padding) == 120
+        && rt.offset_of(ConnChannel, slots) == 120
         && bytes[RingTicket] == 56
         && rt.offset_of(RingTicket, next) == 0
         && rt.offset_of(RingTicket, ctx) == 8
@@ -302,6 +303,51 @@ fn unlock_connection(p: u64, owed: u64) noalloc {
     }
 }
 
+// True when a try has nothing to take, or no slot to fill, at one instant of this call.
+// False decides nothing: the caller takes the lock. A caller looks at the depth first, only
+// to spare a try that will succeed this call. On a connection it also goes to the lock for
+// a posted refund, which is drained there.
+//
+// Every change to an open channel is made under its ring lock. Reading that word as zero puts
+// this call before the next change or after the last one.
+// - After: the load reads the release store of the unlock, so the change is visible. The
+//   acquire load of the depth pairs with its release store in the same way: an item
+//   published before anything the caller has observed is counted here.
+// - Before: the load comes ahead of the lock's compare-and-swap in the one order of SeqCst
+//   operations. So does all that the caller did under other locks, and whoever makes the
+//   change sees it. A sender may thus publish an item, find the bell of its reader full
+//   and leave: the reader that takes the bell finds the item. Acquire alone would let the
+//   item wait in a store buffer while the full bell is read.
+//
+// A client count above one, read after an empty ring, was above one at the empty ring too,
+// for it never rises from one. A count of one says nothing about the ring: the last client
+// may have sent between the two loads, so only the lock can answer closed. An open ring,
+// read after a full one, was likewise open when it was full.
+@private_kernel
+fn ring_refuses(p: u64, slots: u64, send: bool) -> bool noalloc {
+    if rt.atomic_load64(channel_lock(p), SeqCst) != 0 && !ring_settles(p) {
+        false
+    } else if send {
+        rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Acquire) == slots
+            && rt.atomic_load64(p + rt.offset_of(ChannelCommon, open), Acquire) != 0
+    } else {
+        rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Acquire) == 0
+            && rt.atomic_load64(p + rt.offset_of(ChannelCommon, refs), Acquire) != 1
+    }
+}
+
+// Waits a little for the holder of the ring lock. It never writes, so it does not take the
+// line from the holder.
+@private_kernel
+fn ring_settles(p: u64) -> bool noalloc {
+    let mut spins = 0
+    while spins < 64 && rt.atomic_load64(channel_lock(p), SeqCst) != 0 {
+        rt.spin_hint()
+        spins = spins + 1
+    }
+    spins < 64
+}
+
 @private_kernel
 fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u64) -> u8 noalloc {
     spin_lock(channel_lock(p))
@@ -434,7 +480,13 @@ pub fn hirsel_core_try_send(p: u64, src: u64) -> u8 noalloc {
     if rt.borrow(ChannelCommon, p).rows == 0 && rt.borrow(PlainChannel, p).try_sends != 0 {
         let previous = rt.atomic_fetch_add64(rt.borrow(PlainChannel, p).try_sends, 1, AcqRel)
     }
-    try_send(p, src)
+    let slots = rt.borrow(ChannelCommon, p).capacity
+    if rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed) == slots
+        && ring_refuses(p, slots, true) {
+        1u8
+    } else {
+        try_send(p, src)
+    }
 }
 
 @private_kernel
@@ -549,7 +601,12 @@ fn try_send(p: u64, src: u64) -> u8 noalloc {
 
 @private_kernel
 pub fn hirsel_core_try_receive(p: u64, dest: u64) -> u8 noalloc {
-    try_transfer(p, dest, false)
+    if rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed) == 0
+        && ring_refuses(p, 0, false) {
+        1u8
+    } else {
+        try_transfer(p, dest, false)
+    }
 }
 
 // Afterwards the items belong to the caller, which must release them from the last one on
@@ -562,8 +619,7 @@ pub fn hirsel_core_receiver_close(p: u64) noalloc {
     }
     spin_lock(channel_lock(p))
     let mut owed = 0
-    let state = rt.borrow_mut(ChannelCommon, p)
-    state.open = 0
+    rt.atomic_store64(p + rt.offset_of(ChannelCommon, open), 0, Release)
     if rt.borrow(ChannelCommon, p).rows != 0 {
         let watched = rt.borrow(ConnChannel, p).watch
         unwatch(p)
@@ -716,6 +772,7 @@ pub fn hirsel_core_conn_new(
             let conn = rt.borrow_mut(ConnChannel, r.sender)
             conn.common.rows = rows_for(ctx, cross)
             conn.copy_only = copy_only_rows(conn.common.rows)
+            conn.slots = cap
             conn.room = room
             conn.limit = room
         }
@@ -882,7 +939,14 @@ pub fn hirsel_core_conn_receive(
     site: u64,
     wait: bool,
 ) -> ReceiveOutcome noalloc {
-    receive_item(ctx, p, data, site, wait, false, 0, 0)
+    if !wait
+        && rt.atomic_load64(p + rt.offset_of(ChannelCommon, depth), Relaxed) == 0
+        && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
+        && ring_refuses(p, 0, false) {
+        ReceiveOutcome(kind: 3, available: 0)
+    } else {
+        receive_item(ctx, p, data, site, wait, false, 0, 0)
+    }
 }
 
 @private_kernel
