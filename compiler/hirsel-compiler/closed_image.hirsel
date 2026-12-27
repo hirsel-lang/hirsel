@@ -25,6 +25,12 @@ pub type GuestSource {
     text: Bytes,
 }
 
+// The range omits a function body or a private constant's whole declaration.
+pub type StdBody: plain {
+    name: source.lex.Span,
+    body: source.lex.Span,
+}
+
 pub type GuestSelection {
     unit: u32,
     export: String,
@@ -352,11 +358,115 @@ fn guest_std_modules(request: GuestRequest, std_start: u64) -> Option[Map[String
     Some(take needed)
 }
 
+// Demand by spelling over-approximates resolution. A shadowed or ambiguous name
+// keeps every candidate, including references in unreachable non-std functions.
+type StdDemand {
+    pending: List[(u64, u64)],
+    by_name: Map[Bytes, List[(u64, u64)]],
+}
+
+fn demand_names(mut demand: StdDemand, data: Bytes) -> bool {
+    let Ok(tokens) = source.lex.scan_source(data, list.len(data)) else {
+        return false
+    }
+    for token in tokens {
+        if source.lex.kind_of(token) == source.lex.IDENT {
+            let span = source.lex.span_of(token)
+            let word = list.slice(data, int.widen(span.start), source.lex.end(span))
+            if let Some(rows) = ir.map_remove(mut demand.by_name, word) {
+                for row in rows {
+                    ir.push(mut demand.pending, row)
+                }
+            }
+        }
+    }
+    true
+}
+
+fn unused_bodies(
+    files: List[GuestSource],
+    index: List[List[StdBody]],
+) -> List[List[source.lex.Span]] {
+    let start = trailing_std_start(files)
+    if list.is_empty(index) || list.len(index) != list.len(files) - start {
+        return ir.empty_list()
+    }
+    let mut demand = StdDemand(pending: ir.empty_list(), by_name: map.new())
+    for i in 0u64 .. list.len(index) {
+        let data = view files[start + i].text
+        for j in 0u64 .. list.len(index[i]) {
+            let span = index[i][j].name
+            let word = list.slice(data, int.widen(span.start), source.lex.end(span))
+            let mut rows = option.unwrap_or(
+                ir.map_remove(mut demand.by_name, word),
+                ir.empty_list(),
+            )
+            ir.push(mut rows, (i, j))
+            ir.map_insert(mut demand.by_name, ir.dup(word), take rows)
+        }
+    }
+    if map.len(demand.by_name) == 0 {
+        return ir.empty_list()
+    }
+    for i in 0u64 .. list.len(files) {
+        let data = view files[i].text
+        let mut headers: Bytes = ir.empty_list()
+        if i >= start {
+            let mut at = 0u64
+            for row in index[i - start] {
+                if row.body.start < row.name.start {
+                    ir.extend(mut headers, list.slice(data, at, int.widen(row.body.start)))
+                } else {
+                    ir.extend(mut headers, list.slice(data, at, int.widen(row.name.start)))
+                    ir.push(mut headers, b' ')
+                    ir.extend(
+                        mut headers,
+                        list.slice(data, source.lex.end(row.name), int.widen(row.body.start)),
+                    )
+                }
+                ir.push(mut headers, b'\n')
+                at = source.lex.end(row.body)
+            }
+            ir.extend(mut headers, list.slice(data, at, list.len(data)))
+        }
+        let scanned = if i >= start {
+            demand_names(mut demand, headers)
+        } else {
+            demand_names(mut demand, data)
+        }
+        if !scanned {
+            return ir.empty_list()
+        }
+    }
+    while let Some((i, j)) = ir.pop(mut demand.pending) {
+        let span = index[i][j].body
+        let data = view files[start + i].text
+        let body = list.slice(data, int.widen(span.start), source.lex.end(span))
+        if !demand_names(mut demand, body) {
+            return ir.empty_list()
+        }
+    }
+    let mut out: List[List[source.lex.Span]] = ir.empty_list()
+    for i in 0u64 .. list.len(index) {
+        let mut spans: List[source.lex.Span] = ir.empty_list()
+        let data = view files[start + i].text
+        for row in index[i] {
+            let word = list.slice(data, int.widen(row.name.start), source.lex.end(row.name))
+            if map.contains(demand.by_name, word) {
+                ir.push(mut spans, row.body)
+            }
+        }
+        ir.push(mut out, take spans)
+    }
+    take out
+}
+
 // The request's files as one module. Without its text the adapter is blank and just as long, so
 // every other file keeps its spans.
 fn read_request(
     request: GuestRequest,
     adapted: bool,
+    omit: List[List[source.lex.Span]],
 ) -> Result[source.syntax.Module, source.syntax.Fault] {
     let std_start = trailing_std_start(request.files)
     let guest_std = if adapted || std_start == list.len(request.files) {
@@ -368,6 +478,7 @@ fn read_request(
     let mut names: List[String] = ir.empty_list()
     let mut owners: List[source.syntax.Owner] = ir.empty_list()
     let mut ends: List[u64] = ir.empty_list()
+    let mut signatures: List[bool] = ir.empty_list()
     for i in 0u64 .. list.len(request.files) {
         let f = view request.files[i]
         if i >= std_start {
@@ -379,21 +490,41 @@ fn read_request(
         }
         ir.push(mut names, ir.dup(f.module))
         ir.push(mut owners, ir.dup(f.owner))
-        if adapted || i != int.widen(request.selection.adapter) {
+        let staged = i >= std_start && !list.is_empty(omit) && !list.is_empty(omit[i - std_start])
+        ir.push(mut signatures, staged)
+        if staged {
+            let mut at = 0u64
+            for span in omit[i - std_start] {
+                ir.extend(mut text, list.slice(f.text, at, int.widen(span.start)))
+                ir.push(mut text, b'\n')
+                ir.fill(mut text, int.widen::[u32, u64](span.len) - 1, b' ')
+                at = source.lex.end(span)
+            }
+            ir.extend(mut text, list.slice(f.text, at, list.len(f.text)))
+        } else if adapted || i != int.widen(request.selection.adapter) {
             ir.extend(mut text, f.text)
         } else {
             ir.fill(mut text, list.len(f.text), b' ')
         }
         ir.push(mut ends, list.len(text))
     }
-    check.read_graph(take text, names, owners, ends, ir.dup(request.packages), request.limit)
+    check.read_staged_graph(
+        take text,
+        names,
+        owners,
+        ends,
+        ir.dup(request.packages),
+        request.limit,
+        signatures,
+    )
 }
 
 fn checked_request(
     request: GuestRequest,
     adapted: bool,
+    omit: List[List[source.lex.Span]],
 ) -> Result[(source.syntax.Module, check.Checked), PrepareIssue] {
-    let mut m = match read_request(request, adapted) {
+    let mut m = match read_request(request, adapted, omit) {
         Ok(take module) => take module,
         Error(e) => return Error(Parse(e)),
     }
@@ -433,11 +564,15 @@ fn spells_adapter(request: GuestRequest) -> bool {
 /// One check covers the guest and the adapter. When it refuses, or the guest spells the adapter's
 /// module, the guest is judged without the adapter. What only the adapter's check refuses is then
 /// the export, which no codec carries.
-pub fn compile_guest(request: GuestRequest) -> Result[Bytes, PrepareIssue] {
+pub fn compile_guest(
+    request: GuestRequest,
+    index: List[List[StdBody]],
+) -> Result[Bytes, PrepareIssue] {
     let s = view request.selection
-    let whole = checked_request(request, true)
+    let omit = unused_bodies(request.files, index)
+    let whole = checked_request(request, true, omit)
     if result.is_err(whole) || spells_adapter(request) {
-        let (m, c) = checked_request(request, false)?
+        let (m, c) = checked_request(request, false, omit)?
         let site = match pinned(m, c, s.unit, s.export, s.pin) {
             Ok((_, site)) => site,
             Error(take e) => return Error(Binding(take e)),

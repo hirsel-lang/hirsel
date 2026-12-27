@@ -1,7 +1,7 @@
 // Writes a kit's `hirsel-check-library.toolchain`: a u64 length and that many bytes.
 // The body is u64-length-framed standalone zstd parts (each with its own XXH64 checksum):
 // part 0 is metadata (compiler identity, std module index, precomputed std internal imports,
-// and std capture order); part 1 is non-std-module capture entries; parts 2..2+M-1 are one
+// body ranges and std capture order); part 1 is non-std-module capture entries; parts 2..2+M-1 are one
 // frame per std module; part 2+M is the toolchain .hpkg packages.
 
 fn put_part(mut out: Bytes, part: Bytes) {
@@ -13,7 +13,7 @@ fn put_u32(mut out: Bytes, n: u32) {
     list.put_word_le(mut out, n)
 }
 
-fn put_bytes32(mut out: Bytes, data: Bytes) {
+pub fn put_bytes32(mut out: Bytes, data: Bytes) {
     put_u32(mut out, int.narrow(list.len(data)))
     list.append(mut out, data)
 }
@@ -74,6 +74,59 @@ fn std_manifest_modules(take manifest: Bytes) -> Option[Map[String, String]] {
 fn zstd_part(data: Bytes, level: std.zstd.Level) -> Bytes {
     let mut out: Bytes = []
     std.zstd.encode(mut out, data, level)
+    take out
+}
+
+// Index the original bytes. Derived codecs can call std.codec without a source reference.
+fn body_index(module: String, data: Bytes) -> List[hcompiler.closed.StdBody] {
+    if module == "codec" {
+        return []
+    }
+    let owner = source.syntax.Owner(
+        package: hcompiler.check.STD_PACKAGE,
+        module: hcompiler.check.components(module),
+    )
+    let Ok(
+        m,
+    ) = source.syntax.read_staged_units(
+        clone(data),
+        [clone(module)],
+        [take owner],
+        [list.len(data)],
+        hcompiler.check.toolchain(),
+        list.len(data),
+        [true],
+    ) else {
+        return []
+    }
+    let mut out: List[hcompiler.closed.StdBody] = []
+    for f in m.functions {
+        if f.test || f.body.index == source.syntax.NO_BODY {
+            return []
+        }
+        let name = source.lex.span_of(source.syntax.token(m, f.name))
+        let body = source.syntax.expr_span(m, f.body)
+        list.push(mut out, hcompiler.closed.StdBody(name: name, body: body))
+    }
+    for c in m.constants {
+        if c.value.index == source.syntax.NO_BODY {
+            return []
+        }
+        if c.visibility != source.syntax.MODULE || source.syntax.spelling(m, c.name) == b"_" {
+            continue
+        }
+        let name = source.lex.span_of(source.syntax.token(m, c.name))
+        let value = source.syntax.expr_span(m, c.value)
+        let keyword = source.lex.span_of(source.syntax.token(m, c.name - 1))
+        let body = source.lex.span(int.widen(keyword.start), source.lex.end(value))
+        list.push(mut out, hcompiler.closed.StdBody(name: name, body: body))
+    }
+    list.sort(
+        mut out,
+        scoped fn(a: hcompiler.closed.StdBody, b: hcompiler.closed.StdBody) -> Order {
+            order.compare(a.name.start, b.name.start)
+        },
+    )
     take out
 }
 
@@ -153,6 +206,14 @@ fn pack_std(
         let mut mod_raw: Bytes = []
         for (path, body) in files {
             put_bytes32(mut meta_raw, string.as_bytes(path))
+            let bodies = body_index(module_names[m], body)
+            put_u32(mut meta_raw, int.narrow(list.len(bodies)))
+            for row in bodies {
+                put_u32(mut meta_raw, row.name.start)
+                put_u32(mut meta_raw, row.name.len)
+                put_u32(mut meta_raw, row.body.start)
+                put_u32(mut meta_raw, row.body.len)
+            }
             put_bytes32(mut mod_raw, body)
             hcompiler.check.standard_paths(
                 body,
@@ -191,7 +252,7 @@ fn bound(data: Bytes) -> Result[Bytes, String] {
     bound_with_level(data, option.unwrap(std.zstd.checked_level(19)))
 }
 
-fn bound_with_level(data: Bytes, level: std.zstd.Level) -> Result[Bytes, String] {
+pub fn bound_with_level(data: Bytes, level: std.zstd.Level) -> Result[Bytes, String] {
     let mut parts: List[Bytes] = []
     let mut at = 0u64
     while at < list.len(data) {
