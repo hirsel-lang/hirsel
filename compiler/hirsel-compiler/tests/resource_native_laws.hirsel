@@ -43,7 +43,111 @@ type RnVm {
     refusal: u64,
     status: u64,
     files: Map[u64, (u64, u64)],
-    freed: Option[List[Bytes]]
+    freed: Option[List[Bytes]],
+    lists: Option[RnLists]
+}
+
+// Set, a new list keeps up to RN_INSIDE bytes of elements behind its header, as one block of
+// the native heap does. `detaches` more of them may move apart before memory runs out. A freed
+// header leaves whether it held its elements, its capacity and its charge in `released`, and a
+// sent item its first `width` words in `sent`.
+type RnLists {
+    detaches: u64,
+    width: u64,
+    sent: List[u64],
+    released: List[(bool, u64, u64)]
+}
+
+const RN_INSIDE: u64 = 256
+
+// The charge word of a list whose elements are inside, which only the runtime may write.
+const RN_INSIDE_CHARGE: u64 = 0x5a5a5a5a
+
+fn rn_lists(detaches: u64, width: u64) -> RnVm {
+    let mut vm = rn_vm()
+    vm.lists = Some(RnLists(detaches: detaches, width: width, sent: [], released: []))
+    take vm
+}
+
+fn rn_inside(vm: RnVm, header: u64) -> bool {
+    option.is_some(vm.lists) && rn_load(vm, header) == header + native.LIST_STORAGE
+}
+
+fn rn_one_block(
+    mut vm: RnVm,
+    b: ir.Body,
+    r: ir.Range,
+    args: List[u64],
+) -> Option[Option[List[u64]]] {
+    if option.is_none(vm.lists) {
+        return None
+    }
+    let mut lists = option.unwrap(clone(vm.lists))
+    if ir.spelled(b, r, "list_new") {
+        return Some(Some([rn_alloc(mut vm, native.LIST_STORAGE + RN_INSIDE)]))
+    }
+    if ir.spelled(b, r, "list_reserve")
+        && rn_load(vm, args[0]) == 0
+        && args[2] * args[1] <= RN_INSIDE {
+        let data = args[0] + native.LIST_STORAGE
+        for (i, word) in [(0u64, data), (1u64, args[2]), (2u64, RN_INSIDE / args[1])] {
+            rn_store(mut vm, args[0] + 8 * i, word)
+        }
+        rn_store(mut vm, args[0] + 24, RN_INSIDE_CHARGE)
+        return Some(Some([data]))
+    }
+    if ir.spelled(b, r, "list_detach") {
+        assert(rn_inside(vm, args[0]))
+        if lists.detaches == 0 {
+            return Some(None)
+        }
+        lists.detaches -= 1
+        vm.lists = Some(take lists)
+        let n = rn_load(vm, args[0] + 8)
+        let data = rn_alloc(mut vm, n * args[1])
+        rn_copy(mut vm, data, args[0] + native.LIST_STORAGE, n * args[1])
+        rn_store(mut vm, args[0], data)
+        rn_store(mut vm, args[0] + 16, n)
+        rn_store(mut vm, args[0] + 24, (n * args[2] + 7) / 8 * 8)
+        return Some(Some([]))
+    }
+    if ir.spelled(b, r, "free_list") && args[0] != 0 {
+        let inside = rn_inside(vm, args[0])
+        list.push(
+            mut lists.released,
+            (inside, rn_load(vm, args[0] + 16), rn_load(vm, args[0] + 24)),
+        )
+        vm.lists = Some(take lists)
+        if !inside {
+            cl_free_data(mut vm, args[0])
+        }
+        rn_free(mut vm, args[0])
+        return Some(Some([]))
+    }
+    // The cause owns the storage from here on, and nothing else of the list is left.
+    if ir.spelled(b, r, "task_raise_owned") {
+        list.append(mut vm.out, rn_bytes_from(vm, args[1], args[2]))
+        rn_free(mut vm, args[1])
+        return Some(None)
+    }
+    if ir.spelled(b, r, "task_conn_send") {
+        if args[0] == 0 {
+            return Some(Some([1]))
+        }
+        for i in 0u64 .. lists.width {
+            list.push(mut lists.sent, rn_load(vm, args[1] + 8 * i))
+        }
+        vm.lists = Some(take lists)
+        return Some(Some([0]))
+    }
+    if ir.spelled(b, r, "task_shared_new") {
+        let size = rn_load(vm, args[1])
+        let node = rn_alloc(mut vm, 8 + size)
+        rn_store(mut vm, node, 1)
+        rn_copy(mut vm, node + 8, args[0], size)
+        return Some(Some([node, 0]))
+    }
+    None
 }
 
 fn rn_vm() -> RnVm {
@@ -70,6 +174,7 @@ fn rn_vm() -> RnVm {
         status: 0,
         files: map.new(),
         freed: None,
+        lists: None,
     )
 }
 
@@ -253,6 +358,9 @@ fn rn_step_bound(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Opti
 fn rn_runtime(mut vm: RnVm, b: ir.Body, r: ir.Range, args: List[u64]) -> Option[List[u64]] {
     if let Some(take reply) = rn_step_bound(mut vm, b, r, args) {
         return Some(take reply)
+    }
+    if let Some(take reply) = rn_one_block(mut vm, b, r, args) {
+        return take reply
     }
     if let Some(take reply) = rn_scheduler(mut vm, b, r, args) {
         return Some(take reply)

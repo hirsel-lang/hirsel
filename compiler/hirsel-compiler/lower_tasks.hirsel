@@ -99,6 +99,54 @@ fn task_site(mut l: Lower) -> ir.ValueId {
     constant(mut l, site)
 }
 
+// Whether the elements of the list at `header` follow it in its own block.
+fn one_block(mut l: Lower, header: ir.ValueId) -> ir.ValueId {
+    let data = read_word(mut l, header, 0)
+    let width = constant(mut l, native.LIST_STORAGE)
+    let first = wrap(mut l, ir.Add, header, width)
+    compare(mut l, ir.Eq, types.U64, data, first)
+}
+
+// Gives the elements of an owned list a block of their own, so its header can be freed without
+// them. A refusal raises with the list as it was. Only x86-64 Linux makes one-block lists.
+// `undo` frees a list that nothing else owns when the move is refused.
+fn detach_elements(mut l: Lower, header: ir.ValueId, layout: ListLayout, undo: bool) {
+    if l.program.addressing != FixedRoom(native.STATE) || l.program.component_headers != None {
+        return
+    }
+    let inside = one_block(mut l, header)
+    let shared = block(mut l, 0)
+    let apart = block(mut l, 0)
+    branch(mut l, inside, shared, apart)
+    l.cur = Some(shared)
+    let stride = constant(mut l, layout.stride)
+    let logical = constant(mut l, layout.logical)
+    // The strictest alignment that elements behind a header can have been given.
+    let align = constant(mut l, native.LIST_STORAGE)
+    let outer = l.fail
+    let refused = if undo {
+        Some(block(mut l, 0))
+    } else {
+        None
+    }
+    if let Some(id) = refused {
+        l.fail = Some(ir.BlockId(id: id))
+    }
+    let _ = runtime(mut l, "list_detach", [header, stride, logical, align], 0, true)
+    l.fail = outer
+    jump0(mut l, apart)
+    if let Some(id) = refused {
+        l.cur = Some(id)
+        let cleaning = l.cleaning
+        l.cleaning = true
+        let _ = runtime1(mut l, "free_list", header, 0, false)
+        l.cleaning = cleaning
+        let next = fail_block(mut l)
+        jump0(mut l, next.id)
+    }
+    l.cur = Some(apart)
+}
+
 // A cause outlives the unwinding frame. Give it the backing allocation
 // and its capacity, releasing only the compiler's separate list header.
 fn task_fail_text(mut l: Lower, text: ir.ValueId) {
@@ -109,6 +157,7 @@ fn task_fail_text(mut l: Lower, text: ir.ValueId) {
     l.cur = Some(pinned)
     fail_with(mut l, text)
     l.cur = Some(owned)
+    detach_elements(mut l, text, packed_list(1), true)
     let data = read_word(mut l, text, 0)
     let len = read_word(mut l, text, 1)
     let cap = read_word(mut l, text, 2)
@@ -348,10 +397,18 @@ fn task_body(
     }
     if unit {
         let plan = unit_plan(m, c, l.program.network_run, sig.result, false)?
+        let headers = plan.size > n + 1
+        let end = list.len(plan.rows)
+        if headers {
+            // A refused detach raises while the result still holds its native words.
+            ir.push(mut l.scope, FieldAt(ptr: args[0], offset: 0, ty: sig.result))
+            connection_headers(mut l, plan.rows, 0, end, args[0], [], DetachResult)
+            let _ = pop_hold(m, c, mut l)
+        }
         let packed = constant(mut l, 1)
         store_word(mut l, args[0], ir.narrow(n), packed)
-        if plan.size > n + 1 {
-            connection_headers(mut l, plan.rows, 0, list.len(plan.rows), args[0], [], PackResult)
+        if headers {
+            connection_headers(mut l, plan.rows, 0, end, args[0], [], PackResult)
         }
     }
     let zero = constant(mut l, 0)
@@ -813,7 +870,13 @@ fn connection_descriptor(mut l: Lower, plan: ConnLayout) -> ir.ValueId {
     desc
 }
 
-type ConnStep: key = PackItem | PackResult | ReleaseHeaders | UnpackItem | LinkHeaders
+type ConnStep: key =
+    PackItem
+    | DetachResult
+    | PackResult
+    | ReleaseHeaders
+    | UnpackItem
+    | LinkHeaders
 
 fn connection_headers(
     mut l: Lower,
@@ -842,10 +905,11 @@ fn connection_headers(
             }
             let idle = edge(mut l, done, ir.empty_list())
             let arms = ir.Range(start: first, len: ir.narrow(list.len(live)))
-            let tag = if step == UnpackItem || step == PackResult {
-                read_word(mut l, buf, ir.narrow(row.slot))
-            } else {
-                data[row.slot]
+            let tag = match step {
+                UnpackItem | DetachResult | PackResult => {
+                    read_word(mut l, buf, ir.narrow(row.slot))
+                },
+                PackItem | ReleaseHeaders | LinkHeaders => data[row.slot],
             }
             close(mut l, ir.Switch(value: tag, arms: arms, otherwise: idle))
             for q in 0u64 .. list.len(live) {
@@ -876,12 +940,22 @@ fn connection_headers(
                 emit(mut l, ir.Locate(result: header, address: place))
                 store_word(mut l, buf, slot, header)
             } else {
-                let header = if step == PackResult {
+                let header = if step == DetachResult || step == PackResult {
                     read_word(mut l, buf, slot)
                 } else {
                     data[row.slot]
                 }
                 let fixed = fixed_buffer(mut l, header)
+                if step == PackItem || step == DetachResult {
+                    let owned = block(mut l, 0)
+                    let ready = block(mut l, 0)
+                    branch(mut l, fixed, ready, owned)
+                    l.cur = Some(owned)
+                    let layout = ListLayout(stride: row.physical, logical: row.logical)
+                    detach_elements(mut l, header, layout, false)
+                    jump0(mut l, ready)
+                    l.cur = Some(ready)
+                }
                 if step == PackItem || step == PackResult {
                     let seq = read_words(mut l, header, 0, 3)
                     let cap = select(mut l, fixed, zero, seq[2])
