@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <netinet/tcp.h>
@@ -43,25 +44,52 @@ static uint64_t ticks = 1;
 
 static WIN uint64_t heap(void) { return 1; }
 static WIN char *command_line(void) {
-    return test_guest || key_ops_guest
+    return test_guest
         ? (test_failure_guest
             ? "windows-test-suite-fail.exe suite local/main@0/main/second"
-            : key_ops_guest
-                ? "windows-served-key-ops.exe suite local/main@0/main/main"
-                : "windows-test-suite.exe suite local/main@0/main/main")
+            : "windows-test-suite.exe suite local/main@0/main/main")
         : "windows-probe.exe";
 }
 static WIN int frequency(uint64_t *v) { *v = 1000000000; return 1; }
 static WIN int counter(uint64_t *v) { *v = ticks; return 1; }
+// The credential the key-ops guest seals. It must reach the heap whole, and no
+// block may still hold it when the guest gives the block back.
+static const char credential[] = "alpha host only credential";
+static void *blocks[1024];
+static unsigned sealed;
+static int holds_credential(void *p) {
+    return memmem(p, malloc_usable_size(p), credential, sizeof credential - 1) != NULL;
+}
+static void track(void *from, void *to) {
+    if (!key_ops_guest) return;
+    size_t i = 0;
+    while (i < sizeof blocks / sizeof *blocks && blocks[i] != from) ++i;
+    CHECK(i < sizeof blocks / sizeof *blocks);
+    blocks[i] = to;
+    unsigned copies = 0;
+    for (i = 0; i < sizeof blocks / sizeof *blocks; ++i)
+        if (blocks[i]) copies += holds_credential(blocks[i]);
+    if (copies > sealed) sealed = copies;
+}
 static WIN void *allocate(void *h, int flags, size_t n) {
     if (cores_guest) check_parallel();
     void *p = calloc(1, n);
-    if (p && !test_guest && !key_ops_guest) ++live_blocks;
+    if (p && !test_guest) {
+        ++live_blocks;
+        track(NULL, p);
+    }
     return p;
 }
-static WIN void *resize(void *h, int flags, void *p, size_t n) { return realloc(p, n); }
+static WIN void *resize(void *h, int flags, void *p, size_t n) {
+    CHECK(!key_ops_guest);
+    return realloc(p, n);
+}
 static WIN int release(void *h, int flags, void *p) {
-    if (p && !test_guest && !key_ops_guest) --live_blocks;
+    if (p && !test_guest) {
+        CHECK(!key_ops_guest || !holds_credential(p));
+        --live_blocks;
+        track(p, NULL);
+    }
     free(p);
     return 1;
 }
@@ -929,7 +957,7 @@ static WIN void task_finish(unsigned status) {
 }
 
 static WIN uint64_t std_handle(unsigned id) {
-    CHECK(id == (unsigned)-11 || ((test_guest || key_ops_guest) && id == (unsigned)-12)
+    CHECK(id == (unsigned)-11 || (test_guest && id == (unsigned)-12)
           || (pipe_child && id == (unsigned)-10));
     return (pipe_child && id == (unsigned)-10) ? 2 : 1;
 }
@@ -940,7 +968,7 @@ static WIN int std_read(uint64_t h, char *dst, unsigned len, unsigned *n, void *
     return 1;
 }
 static WIN int std_write(uint64_t h, char *src, unsigned len, unsigned *n, void *over) {
-    if (test_guest || key_ops_guest) {
+    if (test_guest) {
         CHECK(h == 1 && !over && len > 0);
         CHECK(test_report_bytes + len < 65536);
         if (test_report_bytes == 0) CHECK(memmem(src, len, "second", 6) != NULL);
@@ -961,22 +989,24 @@ static WIN int std_write(uint64_t h, char *src, unsigned len, unsigned *n, void 
     return 1;
 }
 static WIN void test_finish(unsigned status) {
-    if (key_ops_guest) {
-        CHECK(status == 0 && test_report_bytes == 0);
-        CHECK(!live_blocks && deleted == fibers);
-        printf("Win64 ServedKeyOps: pass, %u report bytes, %u writes\n",
-               test_report_bytes, test_report_writes);
-    } else if (test_failure_guest) {
+    if (test_failure_guest) {
         CHECK(status == 64 && test_report_bytes > 0 && test_report_writes > 0);
-        CHECK(!live_blocks && fibers == 0);
+        CHECK(fibers == 0);
         printf("Win64 @test suite: exit 64, %u report bytes, %u writes\n",
                test_report_bytes, test_report_writes);
     } else {
         CHECK(status == 0 && test_report_bytes == 0);
-        CHECK(!live_blocks && fibers == 0);
+        CHECK(fibers == 0);
         printf("Win64 @test suite: pass, %u report bytes, %u writes\n",
                test_report_bytes, test_report_writes);
     }
+    exit(0);
+}
+static WIN void key_ops_finish(unsigned status) {
+    if (status) fprintf(stderr, "key-ops guest exit %u\n", status);
+    CHECK(!status && current == &root && fibers == 64 && deleted == fibers && !live_blocks && sealed);
+    printf("Win64 served secrets: %u checks, %u switches, %u/%u fibers deleted, %u sealed, %u live blocks\n",
+           checks, switches, deleted, fibers, sealed, live_blocks);
     exit(0);
 }
 static WIN void direct_finish(unsigned status) {
@@ -1215,7 +1245,8 @@ static void *thunk(const char *name) {
     }
     if (served_clock_cores_guest && !strcmp(name, "GetSystemTimeAsFileTime")) return wall_clock;
     if (served_clock_cores_guest && !strcmp(name, "ExitProcess")) return task_finish;
-    if (test_guest || key_ops_guest) {
+    if (key_ops_guest && !strcmp(name, "ExitProcess")) return key_ops_finish;
+    if (test_guest) {
         if (!strcmp(name, "GetStdHandle")) return std_handle;
         if (!strcmp(name, "WriteFile")) return std_write;
         if (!strcmp(name, "ExitProcess")) return test_finish;

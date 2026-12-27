@@ -449,9 +449,7 @@ fn windows_pe_served_key_ops_lowers_scoped_secret() -> Result[(), String] {
     Ok(())
 }
 
-// These two source fixtures are emitted by windows-smoke.hdata. The test
-// declarations stay in the image alongside the production entry, while the
-// loader exercises the pass and formatted-failure paths separately.
+// windows-smoke.hdata emits these sources. The loader runs the passing and failing suites.
 @test
 fn windows_pe_test_suite_pass() -> Result[(), String] {
     let src =
@@ -460,8 +458,7 @@ fn windows_pe_test_suite_pass() -> Result[(), String] {
         #|@test
         #|fn second() {}
         #|
-    let _ = src
-    Ok(())
+    win_pe_clock_dir_program(src, [])
 }
 
 @test
@@ -478,7 +475,574 @@ fn windows_pe_test_suite_fail() -> Result[(), String] {
         #|    Error(Exit(status: 64))
         #|}
         #|
-    let _ = src
+    win_pe_clock_dir_program(src, [])
+}
+
+// The loader and the Windows job run this image. The loader also fails if a freed block still
+// holds the credential.
+@test
+fn windows_pe_served_key_ops() -> Result[(), String] {
+    let src =
+        #|// Seals a copy it owns, so the runtime must clear that copy too.
+        #|fn credential() -> Secret[Bytes] {
+        #|    let mut raw: Bytes = list.with_capacity(32)
+        #|    for b in b"alpha host only credential" {
+        #|        list.push(mut raw, b)
+        #|    }
+        #|    result.unwrap(secret.seal(take raw, "tls_send(alpha.test)"))
+        #|}
+        #|
+        #|fn send(net: Net, take key: Secret[Bytes]) -> Result[(), NetError] waits {
+        #|    let peer = Addr(ip: V4(127, 0, 0, 1), port: 443)
+        #|    let socket = host.connect(net, peer, Never)?
+        #|    let protocols: List[String] = []
+        #|    let (
+        #|        take reader,
+        #|        take writer,
+        #|        _,
+        #|    ) = tls.connect(net, take socket, "alpha.test", System, protocols, Never)?
+        #|    let mut w = take writer
+        #|    let keys: List[Secret[Bytes]] = [take key]
+        #|    let outcome = tls.send_secret(mut w, b"[]", keys, [1, 0, 0, 0], Never)
+        #|    drop(take reader)
+        #|    drop(take w)
+        #|    if let Error(SendFailure(cause: cause, spent: spent)) = outcome {
+        #|        assert(spent)
+        #|        return Error(cause)
+        #|    }
+        #|    Ok(())
+        #|}
+        #|
+        #|fn send_new(take net: Net) -> Result[(), NetError] waits {
+        #|    send(net, credential())
+        #|}
+        #|
+        #|fn next(mut port: Served[NetOp]) -> Call[NetOp] waits {
+        #|    let Some(take call) = provide.next(mut port) else {
+        #|        fail("the client left")
+        #|    }
+        #|    call
+        #|}
+        #|
+        #|fn answer(mut port: Served[NetOp], take call: Call[NetOp], reply: NetReply) {
+        #|    result.unwrap(provide.reply(mut port, take call, provide.net_reply(reply)))
+        #|}
+        #|
+        #|// Serves a client up to its send, which is left for the caller to answer.
+        #|fn sent(mut port: Served[NetOp]) -> Call[NetOp] waits {
+        #|    let dial = next(mut port)
+        #|    let Connect(addr, ..) = provide.net_op(dial) else {
+        #|        fail("expected a connect")
+        #|    }
+        #|    answer(mut port, take dial, Socket(8, addr))
+        #|    let handshake = next(mut port)
+        #|    let Handshake(socket: 8, name: 10, ..) = provide.net_op(handshake) else {
+        #|        fail("expected a handshake")
+        #|    }
+        #|    let mut name: Bytes = list.with_capacity(16)
+        #|    provide.payload(handshake, 1, mut name)
+        #|    assert(name == b"alpha.test")
+        #|    answer(mut port, take handshake, Secured(Handshake(protocol: None, peer: (0, 0, 0, 0))))
+        #|    let request = next(mut port)
+        #|    let SendSecret(socket: 8, wire: 2, secrets: 1, marks: 4) = provide.net_op(request) else {
+        #|        fail("expected a send")
+        #|    }
+        #|    let mut wire: Bytes = list.with_capacity(16)
+        #|    provide.payload(request, 0, mut wire)
+        #|    assert(list.is_empty(wire))
+        #|    provide.payload(request, 1, mut wire)
+        #|    assert(wire == b"[]")
+        #|    request
+        #|}
+        #|
+        #|fn released(mut port: Served[NetOp]) waits {
+        #|    for _ in 0u64 .. 2 {
+        #|        let part = next(mut port)
+        #|        let Released(id: 8, ..) = provide.net_op(part) else {
+        #|            fail("expected a release")
+        #|        }
+        #|        answer(mut port, take part, Done)
+        #|    }
+        #|}
+        #|
+        #|// The secret outlives the reply and its sender, and keeps its scope.
+        #|fn received(tasks: Tasks) -> Secret[Bytes] waits {
+        #|    let (net, take served) = provide.net(bytes 64)
+        #|    let mut port = take served
+        #|    let client = task.spawn(tasks, bytes 65536, take net, send_new)
+        #|    let request = sent(mut port)
+        #|    let held = provide.secret(request, 0)
+        #|    answer(mut port, take request, Done)
+        #|    released(mut port)
+        #|    result.unwrap(result.unwrap(task.join(take client)))
+        #|    let Error(Invalid) = secret.narrow(held, "tls_send(beta.test)") else {
+        #|        fail("the scope grew")
+        #|    }
+        #|    result.unwrap(secret.narrow(held, "tls_send(alpha.test)"))
+        #|}
+        #|
+        #|fn forward(take input: (Net, Secret[Bytes])) -> Result[(), NetError] waits {
+        #|    let (take net, take key) = take input
+        #|    send(net, take key)
+        #|}
+        #|
+        #|fn forwarded(tasks: Tasks, take key: Secret[Bytes]) waits {
+        #|    let (net, take served) = provide.net(bytes 64)
+        #|    let mut port = take served
+        #|    let client = task.spawn(tasks, bytes 65536, (take net, take key), forward)
+        #|    let request = sent(mut port)
+        #|    let _ = provide.secret(request, 0)
+        #|    answer(mut port, take request, Failed(Refused))
+        #|    released(mut port)
+        #|    let Ok(Error(Refused)) = task.join(take client) else {
+        #|        fail("the refusal was lost")
+        #|    }
+        #|}
+        #|
+        #|fn take_missing(take port: Served[NetOp]) waits {
+        #|    let mut served = take port
+        #|    let request = sent(mut served)
+        #|    let _ = provide.secret(request, 1)
+        #|}
+        #|
+        #|// An index past the last secret ends the server, and its client hears that.
+        #|fn out_of_range(tasks: Tasks) waits {
+        #|    let (net, port) = provide.net(bytes 64)
+        #|    let client = task.spawn(tasks, bytes 65536, take net, send_new)
+        #|    let server = task.spawn(tasks, bytes 65536, take port, take_missing)
+        #|    let Error(Failed(_)) = task.join(take server) else {
+        #|        fail("a missing secret was served")
+        #|    }
+        #|    let Ok(Error(Reset)) = task.join(take client) else {
+        #|        fail("the client did not hear of the end")
+        #|    }
+        #|}
+        #|
+        #|fn take_withdrawn(take input: (Served[NetOp], Sender[u64], Receiver[u64])) waits {
+        #|    let (take port, take ready, take gone) = take input
+        #|    let mut served = take port
+        #|    let request = sent(mut served)
+        #|    result.unwrap(channel.send(ready, 1))
+        #|    result.unwrap(channel.receive(gone))
+        #|    let SendSecret(..) = provide.net_op(request) else {
+        #|        fail("the withdrawn call lost its operation")
+        #|    }
+        #|    let _ = provide.secret(request, 0)
+        #|}
+        #|
+        #|fn left(take client: Task[Result[(), NetError]]) -> Result[Result[(), NetError], JoinError] waits {
+        #|    let mut leaving = take client
+        #|    task.cancel(mut leaving)
+        #|    task.join(take leaving)
+        #|}
+        #|
+        #|// A cancelled client takes its secrets back from the call the server holds.
+        #|fn withdrawn(tasks: Tasks) waits {
+        #|    let (net, port) = provide.net(bytes 64)
+        #|    let (ready, is_ready): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+        #|    let (gone, is_gone): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+        #|    let client = task.spawn(tasks, bytes 65536, take net, send_new)
+        #|    let server = task.spawn(
+        #|        tasks,
+        #|        bytes 65536,
+        #|        (take port, take ready, take is_gone),
+        #|        take_withdrawn,
+        #|    )
+        #|    result.unwrap(channel.receive(is_ready))
+        #|    let Ok(Error(Aborted)) = left(take client) else {
+        #|        fail("the client missed its cancel")
+        #|    }
+        #|    result.unwrap(channel.send(gone, 1))
+        #|    let Error(Failed(_)) = task.join(take server) else {
+        #|        fail("a withdrawn secret was served")
+        #|    }
+        #|    let (other, take open) = provide.net(bytes 64)
+        #|    let mut port = take open
+        #|    let second = task.spawn(tasks, bytes 65536, take other, send_new)
+        #|    let request = sent(mut port)
+        #|    let Ok(Error(Aborted)) = left(take second) else {
+        #|        fail("the client missed its cancel")
+        #|    }
+        #|    let Error(Withdrawn()) = provide.reply(mut port, take request, provide.net_reply(Done)) else {
+        #|        fail("a reply reached a client that had left")
+        #|    }
+        #|}
+        #|
+        #|fn key(scope_beta: bool) -> Secret[Bytes] {
+        #|    if scope_beta {
+        #|        result.unwrap(secret.seal(b"alpha host only credential", "tls_send(beta.test)"))
+        #|    } else {
+        #|        result.unwrap(secret.seal(b"alpha host only credential", "tls_send(alpha.test)"))
+        #|    }
+        #|}
+        #|
+        #|type Probe: send { host: String, offers: List[String], beta: bool, twice: bool, marks: List[u64] }
+        #|
+        #|fn probe(take input: (Net, Probe)) -> Result[Option[u64], NetError] waits {
+        #|    let (take net, take p) = take input
+        #|    let socket = host.connect(net, Addr(ip: V4(127, 0, 0, 1), port: 443), Never)?
+        #|    let (take reader, take writer, picked) = tls.connect(net, take socket, p.host, System, p.offers, Never)?
+        #|    let mut w = take writer
+        #|    let keys: List[Secret[Bytes]] = [key(p.beta)]
+        #|    let first = tls.send_secret(mut w, b"[]", keys, p.marks, Never)
+        #|    if p.twice {
+        #|        let Error(SendFailure(cause: Refused, spent: true)) = first else {
+        #|            fail("an issued failure left the writer usable")
+        #|        }
+        #|        let Error(SendFailure(cause: cause, spent: false)) = tls.send_secret(mut w, b"[]", keys, p.marks, Never) else {
+        #|            fail("a spent writer sent again")
+        #|        }
+        #|        return Error(cause)
+        #|    }
+        #|    if let Error(SendFailure(cause: cause, spent: spent)) = first {
+        #|        assert(!spent)
+        #|        return Error(cause)
+        #|    }
+        #|    let Ok(_) = tls.send_secret(mut w, b"[]", keys, p.marks, Never) else {
+        #|        fail("a good send spent the writer")
+        #|    }
+        #|    drop(take reader)
+        #|    Ok(picked.protocol)
+        #|}
+        #|
+        #|fn serve(take input: (Served[NetOp], String, Bytes, Option[u64], bool)) -> u64 waits {
+        #|    let (take p, take name, take offers, choice, refuse) = take input
+        #|    let mut port = take p
+        #|    let mut sends = 0u64
+        #|    while let Some(take call) = provide.next(mut port) {
+        #|        let op = provide.net_op(call)
+        #|        let mut reply: NetReply = Done
+        #|        if let Connect(addr, ..) = op {
+        #|            reply = Socket(3, addr)
+        #|        }
+        #|        if let Handshake(..) = op {
+        #|            let mut got: Bytes = list.with_capacity(64)
+        #|            provide.payload(call, 1, mut got)
+        #|            assert(got == string.as_bytes(name))
+        #|            let mut wire: Bytes = list.with_capacity(64)
+        #|            provide.payload(call, 2, mut wire)
+        #|            assert(wire == offers)
+        #|            reply = Secured(Handshake(protocol: choice, peer: (1, 2, 3, 4)))
+        #|        }
+        #|        if let SendSecret(..) = op {
+        #|            sends += 1
+        #|            let mut some: Bytes = list.with_capacity(1)
+        #|            assert(provide.payload_prefix(call, 1, 1, mut some) == 1)
+        #|            assert(some == b"[")
+        #|            if refuse {
+        #|                reply = Failed(Refused)
+        #|            }
+        #|        }
+        #|        let _ = provide.reply(mut port, take call, provide.net_reply(reply))
+        #|    }
+        #|    sends
+        #|}
+        #|
+        #|fn run(tasks: Tasks, take p: Probe, name: String, offers: Bytes, choice: Option[u64]) -> (Result[Result[Option[u64], NetError], JoinError], Result[u64, JoinError]) waits {
+        #|    let (net, port) = provide.net(bytes 64)
+        #|    let server = task.spawn(tasks, bytes 65536, (take port, clone(name), clone(offers), choice, p.twice), serve)
+        #|    let client = task.spawn(tasks, bytes 65536, (take net, take p), probe)
+        #|    let got = task.join(take client)
+        #|    (take got, task.join(take server))
+        #|}
+        #|
+        #|fn plain(host: String, offers: List[String]) -> Probe {
+        #|    Probe(host: clone(host), offers: clone(offers), beta: false, twice: false, marks: [1, 0, 0, 0])
+        #|}
+        #|
+        #|// Names, protocols, scopes and marks a send refuses before the port sees it.
+        #|fn checked_first(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    let none: List[String] = []
+        #|    let h2: List[String] = ["h2", "http/1.1"]
+        #|    let wire = b"\x02h2\x08http/1.1"
+        #|    let (Ok(Ok(Some(1))), Ok(2)) = run(tasks, plain("alpha.test", h2), "alpha.test", wire, Some(1)) else {
+        #|        return Error(Exit(status: 20))
+        #|    }
+        #|    let (Ok(Ok(None)), Ok(2)) = run(tasks, plain("ALPHA.test.", h2), "alpha.test", wire, None) else {
+        #|        return Error(Exit(status: 21))
+        #|    }
+        #|    let (Ok(Error(Reset)), Error(Failed(_))) = run(tasks, plain("alpha.test", h2), "alpha.test", wire, Some(2)) else {
+        #|        return Error(Exit(status: 22))
+        #|    }
+        #|    let (Ok(Error(Tls(Alpn))), Ok(0)) = run(tasks, plain("alpha.test", ["h2", "h2"]), "alpha.test", wire, None) else {
+        #|        return Error(Exit(status: 23))
+        #|    }
+        #|    let (Ok(Error(Tls(Alpn))), Ok(0)) = run(tasks, plain("alpha.test", [""]), "alpha.test", wire, None) else {
+        #|        return Error(Exit(status: 24))
+        #|    }
+        #|    let (Ok(Error(Tls(Name))), Ok(0)) = run(tasks, plain("bad name", none), "alpha.test", b"", None) else {
+        #|        return Error(Exit(status: 25))
+        #|    }
+        #|    let (Ok(Error(Denied)), Ok(0)) = run(tasks, plain("127.0.0.1", none), "127.0.0.1", b"", None) else {
+        #|        return Error(Exit(status: 26))
+        #|    }
+        #|    let mut beta = plain("alpha.test", none)
+        #|    beta.beta = true
+        #|    let (Ok(Error(Denied)), Ok(0)) = run(tasks, take beta, "alpha.test", b"", None) else {
+        #|        return Error(Exit(status: 27))
+        #|    }
+        #|    let mut twice = plain("alpha.test", none)
+        #|    twice.twice = true
+        #|    let (Ok(Error(Reset)), Ok(1)) = run(tasks, take twice, "alpha.test", b"", None) else {
+        #|        return Error(Exit(status: 28))
+        #|    }
+        #|    let bad: List[List[u64]] = [
+        #|        [1, 0, 0],
+        #|        [3, 0, 0, 0],
+        #|        [1, 0, 1, 0],
+        #|        [1, 0, 0, 1],
+        #|        [1, 6, 0, 0],
+        #|        [2, 0, 0, 0, 1, 0, 0, 0],
+        #|        [1, 4, 0, 0],
+        #|        [1, 4, 0, 2],
+        #|        [1, 2, 2, 1],
+        #|        [1, 2, 0, 3],
+        #|        [1, 0, 0, 0, 1, 2, 0, 1],
+        #|        [0, 2, 0, 1],
+        #|    ]
+        #|    for i in 0u64 .. list.len(bad) {
+        #|        let mut p = plain("alpha.test", none)
+        #|        p.marks = clone(bad[i])
+        #|        let (Ok(Error(Denied)), Ok(0)) = run(tasks, take p, "alpha.test", b"", None) else {
+        #|            return Error(Exit(status: 100u8 + int.narrow::[u64, u8](i)))
+        #|        }
+        #|    }
+        #|    let good: List[List[u64]] = [[], [1, 4, 0, 1], [0, 2, 1, 2], [1, 5, 0, 0, 2, 0, 0, 0], [2, 3, 0, 1]]
+        #|    for i in 0u64 .. list.len(good) {
+        #|        let mut p = plain("alpha.test", none)
+        #|        p.marks = clone(good[i])
+        #|        let (Ok(Ok(None)), Ok(2)) = run(tasks, take p, "alpha.test", b"", None) else {
+        #|            return Error(Exit(status: 120u8 + int.narrow::[u64, u8](i)))
+        #|        }
+        #|    }
+        #|    Ok(())
+        #|}
+        #|
+        #|fn addr(n: u16) -> Addr {
+        #|    Addr(ip: V4(127, 0, 0, 1), port: n)
+        #|}
+        #|
+        #|fn sockets(take n: Net) -> u64 waits {
+        #|    let a = result.unwrap(host.connect(n, addr(1), Never))
+        #|    let b = result.unwrap(host.connect(n, addr(2), Never))
+        #|    let Error(Exhausted) = host.connect(n, addr(3), Never) else {
+        #|        fail("a third socket fit")
+        #|    }
+        #|    drop(take a)
+        #|    let c = result.unwrap(host.connect(n, addr(4), Never))
+        #|    let (take r, take w) = net.split(take c)
+        #|    let (take r2, take w2) = net.split(take b)
+        #|    let Error(Unjoined(take r3, take w3)) = net.join(take r, take w2) else {
+        #|        fail("two streams joined")
+        #|    }
+        #|    let Ok(take whole) = net.join(take r3, take w) else {
+        #|        fail("one stream stayed apart")
+        #|    }
+        #|    drop(take whole)
+        #|    let Ok(take rest) = net.join(take r2, take w3) else {
+        #|        fail("the other stream stayed apart")
+        #|    }
+        #|    let _ = rest
+        #|    for ip in [V4(0, 0, 0, 0), V6(0, 0, 0, 0, 0, 0xffff, 0x7f00, 1), V6(0xfe80, 0, 0, 0, 0, 0, 0, 1), V6(0, 0, 0, 0, 0, 0, 0, 0)] {
+        #|        let Error(Denied) = host.connect(n, Addr(ip: ip, port: 5), Never) else {
+        #|            fail("a bad address reached the port")
+        #|        }
+        #|    }
+        #|    let Ok(_) = host.connect(n, Addr(ip: V6(0, 0, 0, 0, 0, 0, 0, 1), port: 6), Never) else {
+        #|        fail("a good address was refused")
+        #|    }
+        #|    7
+        #|}
+        #|
+        #|fn count(take p: Served[NetOp]) -> (u64, u64) waits {
+        #|    let mut port = take p
+        #|    let mut dials = 0u64
+        #|    let mut parts = 0u64
+        #|    while let Some(take call) = provide.next(mut port) {
+        #|        let op = provide.net_op(call)
+        #|        let mut reply: NetReply = Done
+        #|        if let Connect(addr: address, ..) = op {
+        #|            dials += 1
+        #|            reply = Socket(dials, address)
+        #|        }
+        #|        if let Released(..) = op {
+        #|            parts += 1
+        #|        }
+        #|        let _ = provide.reply(mut port, take call, provide.net_reply(reply))
+        #|    }
+        #|    (dials, parts)
+        #|}
+        #|
+        #|fn dial(take input: (Net, Clock, u64)) -> Result[(), NetError] waits {
+        #|    let (take n, take c, at) = take input
+        #|    let _ = host.connect(n, addr(9), if at == 0 { Never } else { At(c, at) })?
+        #|    Ok(())
+        #|}
+        #|
+        #|fn announced(take input: (Net, Sender[u64])) -> Result[(), NetError] waits {
+        #|    let (take n, take ready) = take input
+        #|    result.unwrap(channel.send(ready, 1))
+        #|    let _ = host.connect(n, addr(9), Never)?
+        #|    Ok(())
+        #|}
+        #|
+        #|fn rooms_and_ends(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    let (n, port) = provide.net(bytes 64)
+        #|    let server = task.spawn(tasks, bytes 65536, take port, count)
+        #|    let client = task.spawn(tasks, bytes 65536, take n, sockets)
+        #|    let Ok(7) = task.join(take client) else {
+        #|        return Error(Exit(status: 20))
+        #|    }
+        #|    let Ok((5, 4)) = task.join(take server) else {
+        #|        return Error(Exit(status: 21))
+        #|    }
+        #|
+        #|    // A deadline on a provided clock ends a held call, and a late reply is refused.
+        #|    let (c, take h) = provide.clock(100, 0)
+        #|    let mut hand = take h
+        #|    let (n2, take p2) = provide.net(bytes 64)
+        #|    let mut port2 = take p2
+        #|    let timed = task.spawn(tasks, bytes 65536, (take n2, take c, 150), dial)
+        #|    let Some(take held) = provide.next(mut port2) else {
+        #|        return Error(Exit(status: 22))
+        #|    }
+        #|    clock.advance_to(mut hand, 150)
+        #|    let Error(Withdrawn()) = provide.reply(mut port2, take held, provide.net_reply(Socket(1, addr(9)))) else {
+        #|        return Error(Exit(status: 23))
+        #|    }
+        #|    let Ok(Error(TimedOut)) = task.join(take timed) else {
+        #|        return Error(Exit(status: 24))
+        #|    }
+        #|    let None = provide.next(mut port2) else {
+        #|        return Error(Exit(status: 25))
+        #|    }
+        #|
+        #|    // A call cancelled before the server took it is never seen.
+        #|    let (ready, is_ready): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+        #|    let (n3, take p3) = provide.net(bytes 64)
+        #|    let mut port3 = take p3
+        #|    let mut gone = task.spawn(tasks, bytes 65536, (take n3, take ready), announced)
+        #|    let _ = channel.receive(is_ready)
+        #|    task.cancel(mut gone)
+        #|    let _ = task.join(take gone)
+        #|    let None = provide.next(mut port3) else {
+        #|        return Error(Exit(status: 26))
+        #|    }
+        #|
+        #|    // Closing the port ends the calls on it and every later one.
+        #|    let (c4, _) = provide.clock(0, 0)
+        #|    let (n4, take p4) = provide.net(bytes 64)
+        #|    let mut port4 = take p4
+        #|    let refused = task.spawn(tasks, bytes 65536, (take n4, take c4, 0), dial)
+        #|    let Some(take unanswered) = provide.next(mut port4) else {
+        #|        return Error(Exit(status: 27))
+        #|    }
+        #|    drop(take unanswered)
+        #|    let Ok(Error(Reset)) = task.join(take refused) else {
+        #|        return Error(Exit(status: 28))
+        #|    }
+        #|    drop(take port4)
+        #|    Ok(())
+        #|}
+        #|
+        #|pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    let key = received(tasks)
+        #|    forwarded(tasks, take key)
+        #|    out_of_range(tasks)
+        #|    withdrawn(tasks)
+        #|    checked_first(tasks)?
+        #|    rooms_and_ends(tasks)
+        #|}
+        #|
+    win_pe_clock_dir_program(src, [option.unwrap(native.grant("Tasks"))])
+}
+
+// At run time each of these would look like an answer from the server.
+@test
+fn windows_pe_port_gaps_are_refused_by_name() -> Result[(), String] {
+    let tail = "is not yet supported on target x86_64-pc-windows-msvc"
+    let connect =
+        #|fn dial(take n: Net, trust: Trust) -> Result[(), NetError] waits {
+        #|    let socket = host.connect(n, Addr(ip: V4(127, 0, 0, 1), port: 443), Never)?
+        #|    let none: List[String] = []
+        #|    let _ = tls.connect(n, take socket, "alpha.test", trust, none, Never)?
+        #|    Ok(())
+        #|}
+        #|
+    let served =
+        #|pub fn main(tasks: Tasks) -> Result[(), Exit] waits {
+        #|    let (n, port) = provide.net(bytes 64)
+        #|    let client = task.spawn(tasks, bytes 65536, take n, open)
+        #|    drop(take port)
+        #|    let _ = task.join(take client)
+        #|    Ok(())
+        #|}
+        #|
+    let listen =
+        #|fn open(take n: Net) waits {
+        #|    let _ = host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1)
+        #|}
+        #|
+    let chosen =
+        #|fn open(take n: Net) waits {
+        #|    let roots: Bytes = []
+        #|    let _ = dial(take n, Roots(roots))
+        #|}
+        #|
+    let mut seals: List[
+        (String, bool),
+    ] = [
+        ("tls_send(alpha.test)", true),
+        ("tls_send(*.alpha.test)", false),
+        ("tls_send(Alpha.test)", false),
+        ("tls_send(127.0.0.1)", false),
+    ]
+    for (uses, admitted) in seals {
+        let src = "pub fn main(tasks: Tasks) -> Result[(), Exit] waits {\n    let _ = secret.seal(b\"key\", \"\(uses)\")\n    Ok(())\n}\n"
+        let got = win_refusal(src, [option.unwrap(native.grant("Tasks"))])?
+        let want = if admitted {
+            string.from("accepted")
+        } else {
+            "secret use other than a literal `tls_send(host)` \(tail)"
+        }
+        if !string.ends_with(got, want) {
+            return Error("\(uses): \(got)")
+        }
+    }
+    let cores =
+        #|pub fn main(tasks: Tasks, cores: Cores) -> Result[(), Exit] waits {
+        #|    let _ = secret.seal(b"key", "tls_send(alpha.test)")
+        #|    Ok(())
+        #|}
+        #|
+    let live =
+        #|pub fn main(n: Net) -> Result[(), Exit] waits {
+        #|    let _ = dial(n, System)
+        #|    Ok(())
+        #|}
+        #|
+    let cases: List[
+        (String, List[String], String),
+    ] = [
+        ("\(listen)\(served)", ["Tasks"], "`task_host_listen` on a provided Net"),
+        ("\(connect)\(chosen)\(served)", ["Tasks"], "tls.connect with roots other than `System`"),
+        (string.from(cores), ["Tasks", "Cores=2"], "`live_secret_seal` beside Cores"),
+        (
+            "\(connect)\(live)",
+            ["Net=Connect 127.0.0.1/32 1-65535"],
+            "`task_host_tls_connect_live` beside a live Net",
+        ),
+    ]
+    for (src, names, why) in cases {
+        let mut grants: List[native.Grant] = []
+        for name in names {
+            list.push(mut grants, option.unwrap(native.grant(name)))
+        }
+        let got = win_refusal(src, grants)?
+        if !string.contains(got, "\(why) \(tail)") {
+            return Error("\(why): \(got)")
+        }
+    }
     Ok(())
 }
 
@@ -2793,13 +3357,7 @@ fn windows_pe_scoped() -> Result[(), String] {
     )
 }
 
-fn win_dir_refusal(take grant: native.Grant) -> Result[String, String] {
-    let src =
-        #|pub fn main(d: Dir) -> Result[(), Exit] waits {
-        #|    let Ok(_) = host.stat_meta(d, "a") else { return Error(Exit(status: 1)) }
-        #|    Ok(())
-        #|}
-        #|
+fn win_refusal(src: String, grants: List[native.Grant]) -> Result[String, String] {
     let (m, c) = check_windows_program_module(src)?
     let pin = standalone.Pin(
         target: member.X86_64Windows,
@@ -2814,13 +3372,23 @@ fn win_dir_refusal(take grant: native.Grant) -> Result[String, String] {
         mut session,
         m,
         c,
-        [take grant],
+        grants,
         standalone.windows_direct_shell(),
         pin,
     ) {
         Ok(_) => Ok(string.from("accepted")),
         Error(f) => Ok(standalone.fault_text(f)),
     }
+}
+
+fn win_dir_refusal(take grant: native.Grant) -> Result[String, String] {
+    let src =
+        #|pub fn main(d: Dir) -> Result[(), Exit] waits {
+        #|    let Ok(_) = host.stat_meta(d, "a") else { return Error(Exit(status: 1)) }
+        #|    Ok(())
+        #|}
+        #|
+    win_refusal(src, [take grant])
 }
 
 @test
