@@ -76,6 +76,9 @@ grants are refused before opening their sources or touching a recording.
   error.
 - `stdout.is_terminal` and `stdout.size` answer from the recording
   ([terminal bits](#what-a-recording-holds)).
+- A local `provide.stdout` answers terminal queries from its supplied window.
+  Its server receives the writes again on replay and supplies the same replies,
+  including partial failures. Only writes to the entry's Stdout are exported.
 - `provide.random(seed)` is computed by the program, so a replay computes the same words. The
   host's `Random`, `provide.random_tape` and a key made with either kind of `Random` are
   refused.
