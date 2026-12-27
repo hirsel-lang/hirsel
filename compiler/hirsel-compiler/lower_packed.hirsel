@@ -1812,11 +1812,14 @@ fn pk_exit_calls(
     mut w: ir.Body,
     exits: List[PkExit],
     show: List[u8],
+    mags: List[PkMag],
 ) -> List[(u64, ir.Inst, ir.Origin)] {
     let mut calls: List[(u64, ir.Inst, ir.Origin)] = []
     let mut made: Map[(u64, u64), ir.ValueId] = map.new()
     for e in exits {
-        if show[e.value] & e.width != 0 || e.via != PR_NONE && show[e.via] & e.width == 0 {
+        if show[e.value] & e.width != 0
+            || e.via != PR_NONE && show[e.via] & e.width == 0
+            || pk_finite(mags, e.value, e.width == PK_NAN64) {
             continue
         }
         let raw = value_of(e.value)
@@ -1845,6 +1848,641 @@ fn pk_exit_calls(
     take calls
 }
 
+// Upper bounds on a value's bits without the sign, over its even and odd 32-bit lanes and its
+// 64-bit lanes. A float is finite exactly when these are below the bits of infinity, and they
+// order as magnitudes do. Rounding to nearest keeps that order, so the rounded result on two
+// bounds is a bound on the rounded results.
+type PkMag: plain + key {
+    even: u64,
+    odd: u64,
+    wide: u64
+}
+
+const PK_MAG32: u64 = 0x7fffffff
+
+const PK_MAG64: u64 = 0x7fffffffffffffff
+
+const PK_INF32: u64 = 0x7f800000
+
+const PK_INF64: u64 = 0x7ff0000000000000
+
+// The exponent bias of an `f64` past that of an `f32`, in place.
+const PK_REBIAS: u64 = 0x3800000000000000
+
+fn pk_mag_top() -> PkMag {
+    PkMag(even: PK_MAG32, odd: PK_MAG32, wide: PK_MAG64)
+}
+
+fn pk_mag_zero() -> PkMag {
+    PkMag(even: 0, odd: 0, wide: 0)
+}
+
+fn pk_mag_bits(bits: u64) -> PkMag {
+    PkMag(even: bits & PK_MAG32, odd: (bits >> 32) & PK_MAG32, wide: bits & PK_MAG64)
+}
+
+// Words no greater than `most`.
+fn pk_mag_below(most: u64) -> PkMag {
+    let high = most >> 32
+    PkMag(
+        even: if high == 0 {
+            order.min(most, PK_MAG32)
+        } else {
+            PK_MAG32
+        },
+        odd: order.min(high, PK_MAG32),
+        wide: order.min(most, PK_MAG64),
+    )
+}
+
+fn pk_mag_lanes32(m: u64) -> PkMag {
+    PkMag(even: m, odd: m, wide: (m << 32) | 0xffffffff)
+}
+
+fn pk_mag_lanes64(m: u64) -> PkMag {
+    PkMag(even: PK_MAG32, odd: m >> 32, wide: m)
+}
+
+fn pk_mag_word32(m: u64) -> PkMag {
+    PkMag(even: m, odd: 0, wide: 0xffffffff)
+}
+
+fn pk_mag_join(a: PkMag, c: PkMag) -> PkMag {
+    PkMag(
+        even: order.max(a.even, c.even),
+        odd: order.max(a.odd, c.odd),
+        wide: order.max(a.wide, c.wide),
+    )
+}
+
+fn pk_mag_meet(a: PkMag, c: PkMag) -> PkMag {
+    PkMag(
+        even: order.min(a.even, c.even),
+        odd: order.min(a.odd, c.odd),
+        wide: order.min(a.wide, c.wide),
+    )
+}
+
+fn pk_mag_either(a: u64, c: u64) -> u64 {
+    order.min(a + c, pk_mask_for_max(a | c))
+}
+
+// The bound of `a | c` and of `a ^ c`.
+fn pk_mag_or(a: PkMag, c: PkMag) -> PkMag {
+    PkMag(
+        even: pk_mag_either(a.even, c.even),
+        odd: pk_mag_either(a.odd, c.odd),
+        wide: pk_mag_either(a.wide, c.wide),
+    )
+}
+
+fn pk_mag_finite(m: u64, wide: bool) -> bool {
+    wide && m < PK_INF64 || !wide && m < PK_INF32
+}
+
+fn pk_mag_lane(m: PkMag, wide: bool) -> u64 {
+    if wide {
+        m.wide
+    } else {
+        order.max(m.even, m.odd)
+    }
+}
+
+// The bound of `a op c` on finite operands, or None if a result can be infinite.
+fn pk_mag_round(op: u8, wide: bool, a: u64, c: u64) -> Option[u64] {
+    if !pk_mag_finite(a, wide) || !pk_mag_finite(c, wide) {
+        return None
+    }
+    let width = if wide {
+        64u64
+    } else {
+        32u64
+    }
+    let m = check.float_operation(op, width, a, c)
+    if pk_mag_finite(m, wide) {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+fn pk_mag_widen(m: u64) -> Option[u64] {
+    if !pk_mag_finite(m, false) {
+        return None
+    }
+    // A subnormal is below the least normal number.
+    Some((order.max(m, 0x00800000) << 29) + PK_REBIAS)
+}
+
+fn pk_mag_narrow(m: u64) -> Option[u64] {
+    if !pk_mag_finite(m, true) {
+        return None
+    }
+    let least = PK_REBIAS + (0x00800000u64 << 29)
+    let up = (order.max(m, least) - PK_REBIAS + 0x1fffffff) >> 29
+    if pk_mag_finite(up, false) {
+        Some(up)
+    } else {
+        None
+    }
+}
+
+// The least magnitude of a constant's lanes when all are finite and none is zero.
+fn pk_mag_divisor(bits: u64, wide: bool, packed: bool) -> Option[u64] {
+    let m = pk_mag_bits(bits)
+    let (least, most) = if wide {
+        (m.wide, m.wide)
+    } else if packed {
+        (order.min(m.even, m.odd), order.max(m.even, m.odd))
+    } else {
+        (m.even, m.even)
+    }
+    if least == 0 || !pk_mag_finite(most, wide) {
+        None
+    } else {
+        Some(least)
+    }
+}
+
+type PkMags {
+    def: List[u64],
+    consts: List[Option[u64]],
+    masks: PkMasks,
+    at: List[PkMag]
+}
+
+fn pk_mag_divisors(w: ir.Body, f: PkMags, v: u64, wide: bool) -> Option[u64] {
+    let k = f.def[v]
+    if k == PR_NONE {
+        return None
+    }
+    let op = machine.inline_pack(w, k)?
+    let ir.Call(call: c) = w.insts[k] else {
+        return None
+    }
+    let row = w.calls[int.widen(c.id)]
+    if op == machine.PackJoin {
+        let lo = pk_mag_divisor(f.consts[pk_arg(w, row, 0)]?, wide, true)?
+        let hi = pk_mag_divisor(f.consts[pk_arg(w, row, 1)]?, wide, true)?
+        return Some(order.min(lo, hi))
+    }
+    pk_mag_divisor(pk_repeated_bits(w, f.def, f.consts, v)?, wide, true)
+}
+
+// Whether `or` puts the lanes of two values together by one mask, and which lanes stay whole.
+fn pk_mag_blend(w: ir.Body, f: PkMags, x: u64, y: u64) -> Option[(u64, u64, u8)] {
+    let (a, c) = (f.def[x], f.def[y])
+    if a == PR_NONE || c == PR_NONE {
+        return None
+    }
+    let (ir.Call(call: p), ir.Call(call: q)) = (w.insts[a], w.insts[c]) else {
+        return None
+    }
+    let left = machine.inline_pack(w, a)
+    let right = machine.inline_pack(w, c)
+    let (yes, no) = if left == Some(machine.PackAnd) && right == Some(machine.PackAndNot) {
+        (w.calls[int.widen(p.id)], w.calls[int.widen(q.id)])
+    } else if left == Some(machine.PackAndNot) && right == Some(machine.PackAnd) {
+        (w.calls[int.widen(q.id)], w.calls[int.widen(p.id)])
+    } else {
+        return None
+    }
+    let mask = pk_arg(w, no, 0)
+    let taken = if pk_arg(w, yes, 0) == mask {
+        pk_arg(w, yes, 1)
+    } else if pk_arg(w, yes, 1) == mask {
+        pk_arg(w, yes, 0)
+    } else {
+        return None
+    }
+    Some((taken, pk_arg(w, no, 1), f.masks.uniform[mask]))
+}
+
+fn pk_mag_pack(w: ir.Body, f: PkMags, op: machine.PackOp, row: ir.CallRow) -> PkMag {
+    let top = pk_mag_top()
+    let first = if row.args.len > 0 {
+        pk_arg(w, row, 0)
+    } else {
+        PR_NONE
+    }
+    let second = if row.args.len > 1 {
+        pk_arg(w, row, 1)
+    } else {
+        PR_NONE
+    }
+    let a = if first == PR_NONE {
+        top
+    } else {
+        f.at[first]
+    }
+    let c = if second == PR_NONE {
+        top
+    } else {
+        f.at[second]
+    }
+    match op {
+        machine.PackZero => pk_mag_zero(),
+        machine.PackFromI32F32 => pk_mag_lanes32(0x4f000000),
+        machine.PackFromI32F64 => pk_mag_lanes64(0x41e0000000000000),
+        machine.PackAddF32
+            | machine.PackSubF32 => pk_mag_result32(pk_mag_round(
+            source.syntax.ADD,
+            false,
+            pk_mag_lane(a, false),
+            pk_mag_lane(c, false),
+        )),
+        machine.PackAddF64
+            | machine.PackSubF64 => pk_mag_result64(pk_mag_round(
+            source.syntax.ADD,
+            true,
+            a.wide,
+            c.wide,
+        )),
+        machine.PackMulF32 => pk_mag_result32(pk_mag_round(
+            source.syntax.MUL,
+            false,
+            pk_mag_lane(a, false),
+            pk_mag_lane(c, false),
+        )),
+        machine.PackMulF64 => pk_mag_result64(pk_mag_round(
+            source.syntax.MUL,
+            true,
+            a.wide,
+            c.wide,
+        )),
+        machine.PackMulAddF32 => pk_mag_result32(pk_mag_fused(
+            false,
+            pk_mag_lane(a, false),
+            pk_mag_lane(c, false),
+            pk_mag_lane(f.at[pk_arg(w, row, 2)], false),
+        )),
+        machine.PackMulAddF64 => pk_mag_result64(pk_mag_fused(
+            true,
+            a.wide,
+            c.wide,
+            f.at[pk_arg(w, row, 2)].wide,
+        )),
+        machine.PackDivF32 => match pk_mag_divisors(w, f, second, false) {
+            Some(
+                d,
+            ) => pk_mag_result32(pk_mag_round(source.syntax.DIV, false, pk_mag_lane(a, false), d)),
+            None => top,
+        },
+        machine.PackDivF64 => match pk_mag_divisors(w, f, second, true) {
+            Some(d) => pk_mag_result64(pk_mag_round(source.syntax.DIV, true, a.wide, d)),
+            None => top,
+        },
+        machine.PackMinF32
+            | machine.PackMaxF32 => pk_mag_result32(pk_mag_larger(
+            false,
+            pk_mag_lane(a, false),
+            pk_mag_lane(c, false),
+        )),
+        machine.PackMinF64
+            | machine.PackMaxF64 => pk_mag_result64(pk_mag_larger(true, a.wide, c.wide)),
+        machine.PackWidenLowF32
+            | machine.PackWidenHighF32 => pk_mag_result64(pk_mag_widen(pk_mag_lane(a, false))),
+        machine.PackNarrowF64 => pk_mag_result32(pk_mag_narrow(order.max(a.wide, c.wide))),
+        machine.PackCanonicalF32 => if pk_mag_finite(pk_mag_lane(a, false), false) {
+            a
+        } else {
+            top
+        },
+        machine.PackCanonicalF64 => if pk_mag_finite(a.wide, true) {
+            a
+        } else {
+            top
+        },
+        machine.PackAnd => pk_mag_meet(a, c),
+        machine.PackAndNot => c,
+        machine.PackXor => pk_mag_or(a, c),
+        machine.PackOr => {
+            let mixed = pk_mag_or(a, c)
+            let Some((x, y, whole)) = pk_mag_blend(w, f, first, second) else {
+                return mixed
+            }
+            let both = pk_mag_join(f.at[x], f.at[y])
+            if pk_has_mask(whole, PK_MASK_64) {
+                pk_mag_meet(mixed, both)
+            } else if pk_has_mask(whole, PK_MASK_32) {
+                PkMag(
+                    even: order.min(mixed.even, both.even),
+                    odd: order.min(mixed.odd, both.odd),
+                    wide: mixed.wide,
+                )
+            } else {
+                mixed
+            }
+        }
+        machine.PackShrI64 => match pk_const_of(f.consts, second) {
+            Some(s) if s < 64 => pk_mag_below(PK_ONES >> s),
+            Some(_) | None => top,
+        },
+        machine.PackShrI32 => match pk_const_of(f.consts, second) {
+            Some(s) if s < 32 => pk_mag_lanes32(order.min(0xffffffffu64 >> s, PK_MAG32)),
+            Some(_) | None => top,
+        },
+        machine.PackSplatI64 | machine.PackLow | machine.PackHigh => a,
+        machine.PackSplatI32 => pk_mag_lanes32(a.even),
+        machine.PackJoin
+            | machine.PackLowLow
+            | machine.PackHighHigh
+            | machine.PackLowHigh
+            | machine.PackHighLow => pk_mag_join(a, c),
+        machine.PackLowI32
+            | machine.PackHighI32
+            | machine.PackEvenI32
+            | machine.PackOddI32 => pk_mag_lanes32(order.max(
+            pk_mag_lane(a, false),
+            pk_mag_lane(c, false),
+        )),
+        machine.PackOnes
+            | machine.PackAddI8
+            | machine.PackAddI16
+            | machine.PackAddI32
+            | machine.PackAddI64
+            | machine.PackSubI8
+            | machine.PackSubI16
+            | machine.PackSubI32
+            | machine.PackSubI64
+            | machine.PackUaddsI8
+            | machine.PackUaddsI16
+            | machine.PackSaddsI8
+            | machine.PackSaddsI16
+            | machine.PackUsubsI8
+            | machine.PackUsubsI16
+            | machine.PackSsubsI8
+            | machine.PackSsubsI16
+            | machine.PackMulI8
+            | machine.PackMulI16
+            | machine.PackMulhiI16
+            | machine.PackMaddI16
+            | machine.PackMaddsI8
+            | machine.PackMaddI8
+            | machine.PackSadI8
+            | machine.PackMulI32
+            | machine.PackEqI8
+            | machine.PackEqI16
+            | machine.PackEqI32
+            | machine.PackEqI64
+            | machine.PackGtI8
+            | machine.PackGtI16
+            | machine.PackGtI32
+            | machine.PackGtI64
+            | machine.PackPackssI16
+            | machine.PackPackusI16
+            | machine.PackPackssI32
+            | machine.PackPackusI32
+            | machine.PackShlI16
+            | machine.PackShlI32
+            | machine.PackShlI64
+            | machine.PackShrI16
+            | machine.PackSarI16
+            | machine.PackSarI32
+            | machine.PackSignI64
+            | machine.PackSqrtF32
+            | machine.PackSqrtF64
+            | machine.PackEqF32
+            | machine.PackEqF64
+            | machine.PackLtF32
+            | machine.PackLtF64
+            | machine.PackLeF32
+            | machine.PackLeF64
+            | machine.PackSplatI8
+            | machine.PackSplatI16
+            | machine.PackMaskI8
+            | machine.PackMaskI16
+            | machine.PackMaskI32
+            | machine.PackMaskI64
+            | machine.PackLookI8
+            | machine.PackPickI8 => top,
+    }
+}
+
+fn pk_mag_result32(m: Option[u64]) -> PkMag {
+    match m {
+        Some(x) => pk_mag_lanes32(x),
+        None => pk_mag_top(),
+    }
+}
+
+fn pk_mag_result64(m: Option[u64]) -> PkMag {
+    match m {
+        Some(x) => pk_mag_lanes64(x),
+        None => pk_mag_top(),
+    }
+}
+
+fn pk_mag_larger(wide: bool, a: u64, c: u64) -> Option[u64] {
+    let m = order.max(a, c)
+    if pk_mag_finite(m, wide) {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+// The next float past the rounded product is no less than the exact one the sum takes.
+fn pk_mag_fused(wide: bool, a: u64, b: u64, c: u64) -> Option[u64] {
+    let product = pk_mag_round(source.syntax.MUL, wide, a, b)? + 1
+    pk_mag_round(source.syntax.ADD, wide, product, c)
+}
+
+fn pk_mag_scalar(w: ir.Body, f: PkMags, op: machine.FloatOp, wide: bool, row: ir.CallRow) -> PkMag {
+    let a = f.at[pk_arg(w, row, 0)]
+    let c = if row.args.len > 1 {
+        f.at[pk_arg(w, row, 1)]
+    } else {
+        pk_mag_top()
+    }
+    let (x, y) = if wide {
+        (a.wide, c.wide)
+    } else {
+        (a.even, c.even)
+    }
+    let found = match op {
+        machine.FAdd | machine.FSub => pk_mag_round(source.syntax.ADD, wide, x, y),
+        machine.FMul => pk_mag_round(source.syntax.MUL, wide, x, y),
+        machine.FDiv => match pk_const_of(f.consts, pk_arg(w, row, 1)) {
+            Some(bits) => match pk_mag_divisor(bits, wide, false) {
+                Some(d) => pk_mag_round(source.syntax.DIV, wide, x, d),
+                None => None,
+            },
+            None => None,
+        },
+        machine.FCanonical => pk_mag_larger(wide, x, 0),
+        // The bits of 2^63 and 2^64.
+        machine.FFromI64 => Some(
+            if wide {
+                0x43e0000000000000
+            } else {
+                0x5f000000
+            },
+        ),
+        machine.FFromU64 => Some(
+            if wide {
+                0x43f0000000000000
+            } else {
+                0x5f800000
+            },
+        ),
+        machine.FWiden => return pk_mag_result64(pk_mag_widen(a.even)),
+        machine.FNarrow => return pk_mag_word32(option.unwrap_or(pk_mag_narrow(a.wide), PK_MAG32)),
+        machine.FEq | machine.FLt | machine.FLe => return pk_mag_below(1),
+        machine.FSqrt => None,
+    }
+    if wide {
+        pk_mag_result64(found)
+    } else {
+        pk_mag_word32(option.unwrap_or(found, PK_MAG32))
+    }
+}
+
+fn pk_mag_binary(f: PkMags, op: ir.BinaryOp, ty: ir.Int, left: u64, right: u64) -> PkMag {
+    let (a, c) = (f.at[left], f.at[right])
+    match op {
+        ir.BitAnd => pk_mag_meet(a, c),
+        ir.BitOr | ir.BitXor => pk_mag_or(a, c),
+        ir.Shl => if ty == ir.U64 && pk_const_of(f.consts, right) == Some(32) {
+            PkMag(even: 0, odd: a.even, wide: a.even << 32)
+        } else {
+            pk_mag_top()
+        },
+        ir.Shr => match pk_const_of(f.consts, right) {
+            Some(s) if ty == ir.U64 && s < 64 => {
+                let m = pk_mag_below(PK_ONES >> s)
+                if s == 32 {
+                    PkMag(even: a.odd, odd: m.odd, wide: m.wide)
+                } else {
+                    m
+                }
+            }
+            Some(_) | None => pk_mag_top(),
+        },
+        ir.Add | ir.Sub | ir.Mul | ir.Div | ir.Rem | ir.Min | ir.Max => pk_mag_top(),
+    }
+}
+
+fn pk_mag_inst(w: ir.Body, f: PkMags, k: u64) -> Option[(u64, PkMag)] {
+    match w.insts[k] {
+        ir.Const(result: r, bits: bits) => Some((ir.value_name(r), pk_mag_bits(bits))),
+        ir.Binary(
+            op: op,
+            ty: ty,
+            result: r,
+            left: l,
+            right: x,
+            fail: _,
+        ) => Some((ir.value_name(r), pk_mag_binary(f, op, ty, ir.value_name(l), ir.value_name(x)))),
+        ir.Call(call: c) => {
+            let row = w.calls[int.widen(c.id)]
+            if row.results.len != 1 {
+                return None
+            }
+            let found = if let Some(op) = machine.inline_pack(w, k) {
+                pk_mag_pack(w, f, op, row)
+            } else if let Some((op, wide)) = machine.inline_float(w, k) {
+                pk_mag_scalar(w, f, op, wide, row)
+            } else if machine.inline_select(w, k) {
+                pk_mag_join(f.at[pk_arg(w, row, 1)], f.at[pk_arg(w, row, 2)])
+            } else {
+                return None
+            }
+            Some((ir.value_name(w.pool[int.widen(row.results.start)]), found))
+        }
+        ir.Literal(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..) => None,
+    }
+}
+
+// Bounds from above for every value, or none if the flow is unknown. A value starts at zero
+// and rises to what reaches it. A parameter still rising after a few rounds has no bound.
+fn pk_magnitudes(w: ir.Body) -> List[PkMag] {
+    let Some(flow) = pr_flow(pr_exits(w)) else {
+        return []
+    }
+    let n = ir.names(w)
+    let into = pk_incoming_edges(w, flow)
+    let mut def: List[u64] = ir.empty_list()
+    ir.fill(mut def, n, PR_NONE)
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut consts, n, None)
+    for k in 0u64 .. list.len(w.insts) {
+        if let ir.Call(call: c) = w.insts[k] {
+            let results = w.calls[int.widen(c.id)].results
+            if results.len == 1 {
+                def[ir.value_name(w.pool[int.widen(results.start)])] = k
+            }
+        } else if let ir.Const(result: v, bits: bits) = w.insts[k] {
+            consts[ir.value_name(v)] = Some(bits)
+        }
+    }
+    let mut at: List[PkMag] = ir.empty_list()
+    ir.fill(mut at, n, pk_mag_top())
+    for t in flow.order {
+        if t != 0 && !flow.exc[t] && !list.is_empty(into[t]) {
+            for j in 0u64 .. int.widen(w.blocks[t].params.len) {
+                at[ir.value_name(ir.param(w, t, j))] = pk_mag_zero()
+            }
+        }
+    }
+    let masks = pk_masks(w, flow, into, consts)
+    let mut f = PkMags(def: take def, consts: take consts, masks: take masks, at: take at)
+    for t in flow.order {
+        let r = w.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if let Some((name, _)) = pk_mag_inst(w, f, k) {
+                f.at[name] = pk_mag_zero()
+            }
+        }
+    }
+    let mut round = 0u64
+    let mut changed = true
+    while changed {
+        changed = false
+        for t in flow.order {
+            for j in 0u64 .. int.widen(w.blocks[t].params.len) {
+                let name = ir.value_name(ir.param(w, t, j))
+                let old = f.at[name]
+                let mut next = old
+                for e in into[t] {
+                    let from = w.pool[int.widen(w.edges[e].args.start) + j]
+                    next = pk_mag_join(next, f.at[ir.value_name(from)])
+                }
+                if next != old {
+                    f.at[name] = if round < 3 {
+                        next
+                    } else {
+                        pk_mag_top()
+                    }
+                    changed = true
+                }
+            }
+            let r = w.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if let Some((name, next)) = pk_mag_inst(w, f, k) {
+                    if next != f.at[name] {
+                        f.at[name] = next
+                        changed = true
+                    }
+                }
+            }
+        }
+        round += 1
+    }
+    core.replace(mut f.at, [])
+}
+
+fn pk_finite(mags: List[PkMag], v: u64, wide: bool) -> bool {
+    v < list.len(mags) && pk_mag_finite(pk_mag_lane(mags[v], wide), wide)
+}
+
 fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
     let mut math = false
     let mut sites: List[(u64, bool)] = []
@@ -1866,7 +2504,8 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
     }
     let mut exits: List[PkExit] = []
     let show = pk_nan_demand(w, depth, mut exits)
-    let calls = pk_exit_calls(mut w, exits, show)
+    let mags = pk_magnitudes(w)
+    let calls = pk_exit_calls(mut w, exits, show, mags)
     let mut changed = false
     if !list.is_empty(sites) {
         let mut to: List[u64] = []
@@ -1880,7 +2519,9 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
             let row = w.calls[int.widen(c.id)]
             let dst = ir.value_name(w.pool[int.widen(row.results.start)])
             let src = pk_arg(w, row, 0)
-            if show[dst] & pk_nan_width(wide) == 0 && pr_resolve(to, src) != dst {
+            // A scalar `f32` canonical also clears the upper word.
+            let same = (wide || machine.inline_pack(w, k) != None) && pk_finite(mags, src, wide)
+            if (same || show[dst] & pk_nan_width(wide) == 0) && pr_resolve(to, src) != dst {
                 to[dst] = src
                 gone[k] = true
                 changed = true
@@ -1921,7 +2562,8 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
             }
             let at: u64 = int.widen(w.calls[int.widen(c.id)].results.start)
             let result = w.pool[at]
-            if show[ir.value_name(result)] & pk_nan_width(wide) == 0 {
+            let name = ir.value_name(result)
+            if show[name] & pk_nan_width(wide) == 0 || pk_finite(mags, name, wide) {
                 continue
             }
             let raw = fresh_value(mut w)
@@ -2844,6 +3486,12 @@ fn pk_op_is_zero(
         let b = pk_arg(w, row, 1)
         return is_zero[a] || is_zero[b]
     }
+    if op == machine.PackAndNot {
+        return is_zero[pk_arg(w, row, 1)]
+    }
+    if op == machine.PackOr {
+        return is_zero[pk_arg(w, row, 0)] && is_zero[pk_arg(w, row, 1)]
+    }
     false
 }
 
@@ -2860,39 +3508,14 @@ fn pk_incoming_edges(w: ir.Body, flow: PrFlow) -> List[List[u64]] {
     take into
 }
 
-// Drops redundant sign-extension mask ops (`PackSarI32(_, 31)`, `PackSarI16(_, 15)`,
-// `PackSignI64(_)`, `PackGtI8(0, _)`) when their operand is already a uniform full-lane mask.
-fn pk_elide_masks(mut w: ir.Body) {
-    if w.packed.len == 0 {
-        return
-    }
-    let mut candidate = false
-    for k in 0u64 .. list.len(w.insts) {
-        if let Some(op) = machine.inline_pack(w, k) {
-            if op == machine.PackSarI32
-                || op == machine.PackSarI16
-                || op == machine.PackSignI64
-                || op == machine.PackGtI8 {
-                candidate = true
-                break
-            }
-        }
-    }
-    if !candidate {
-        return
-    }
-    let Some(flow) = pr_flow(pr_exits(w)) else {
-        return
-    }
+type PkMasks {
+    uniform: List[u8],
+    // Whether no bit of each value is set.
+    zero: List[bool]
+}
+
+fn pk_masks(w: ir.Body, flow: PrFlow, into: List[List[u64]], consts: List[Option[u64]]) -> PkMasks {
     let nvals: u64 = int.widen(w.values)
-    let mut consts: List[Option[u64]] = ir.empty_list()
-    ir.fill(mut consts, nvals, None)
-    for k in 0u64 .. list.len(w.insts) {
-        if let ir.Const(result: r, bits: bits) = w.insts[k] {
-            consts[ir.value_name(r)] = Some(bits)
-        }
-    }
-    let into = pk_incoming_edges(w, flow)
     let mut masks: List[u8] = ir.empty_list()
     ir.fill(mut masks, nvals, PK_MASK_NONE)
     let mut is_zero: List[bool] = ir.empty_list()
@@ -2967,6 +3590,45 @@ fn pk_elide_masks(mut w: ir.Body) {
             }
         }
     }
+    PkMasks(uniform: take masks, zero: take is_zero)
+}
+
+// Drops redundant sign-extension mask ops (`PackSarI32(_, 31)`, `PackSarI16(_, 15)`,
+// `PackSignI64(_)`, `PackGtI8(0, _)`) when their operand is already a uniform full-lane mask,
+// and `PackOr` when one side has no bits. A select with a zero arm is then one `and` or `andnot`.
+fn pk_elide_masks(mut w: ir.Body) {
+    if w.packed.len == 0 {
+        return
+    }
+    let mut candidate = false
+    for k in 0u64 .. list.len(w.insts) {
+        if let Some(op) = machine.inline_pack(w, k) {
+            if op == machine.PackSarI32
+                || op == machine.PackSarI16
+                || op == machine.PackSignI64
+                || op == machine.PackGtI8
+                || op == machine.PackOr {
+                candidate = true
+                break
+            }
+        }
+    }
+    if !candidate {
+        return
+    }
+    let Some(flow) = pr_flow(pr_exits(w)) else {
+        return
+    }
+    let nvals: u64 = int.widen(w.values)
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut consts, nvals, None)
+    for k in 0u64 .. list.len(w.insts) {
+        if let ir.Const(result: r, bits: bits) = w.insts[k] {
+            consts[ir.value_name(r)] = Some(bits)
+        }
+    }
+    let into = pk_incoming_edges(w, flow)
+    let PkMasks(uniform: take masks, zero: take is_zero) = pk_masks(w, flow, into, consts)
     let mut to: List[u64] = ir.empty_list()
     pr_grow(mut to, nvals)
     let mut gone: List[bool] = ir.empty_list()
@@ -3011,6 +3673,16 @@ fn pk_elide_masks(mut w: ir.Body) {
                 let x = pk_arg(w, row, 1)
                 if is_zero[zero] && pk_has_mask(masks[x], PK_MASK_8) {
                     Some(x)
+                } else {
+                    None
+                }
+            } else if op == machine.PackOr {
+                let x = pk_arg(w, row, 0)
+                let y = pk_arg(w, row, 1)
+                if is_zero[y] {
+                    Some(x)
+                } else if is_zero[x] {
+                    Some(y)
                 } else {
                     None
                 }

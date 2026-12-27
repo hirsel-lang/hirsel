@@ -1387,3 +1387,352 @@ fn straight_line_constant_stores_preserve_neighbors_aliases_and_intervening_read
         assert(float_wide_transfers(b) == (0, 0), graph.print(b))
     }
 }
+
+type LaneVerb: plain =
+    LaneAdd
+    | LaneSub
+    | LaneMul
+    | LaneDiv
+    | LaneCancel
+    | LaneNeg
+    | LaneAbs
+    | LaneMin
+    | LaneMax
+    | LaneAbove
+
+type LaneStep: plain {
+    verb: LaneVerb,
+    bits32: u64,
+    bits64: u64
+}
+
+fn lane_step(verb: LaneVerb, narrow: f32, wide: f64) -> LaneStep {
+    LaneStep(verb: verb, bits32: int.widen(float.to_bits32(narrow)), bits64: float.to_bits64(wide))
+}
+
+fn lane_after(verb: LaneVerb, w: u64, v: u64, c: u64) -> u64 {
+    let sign = 1u64 << (w - 1)
+    match verb {
+        LaneAdd => check.float_operation(source.syntax.ADD, w, v, c),
+        LaneSub => check.float_operation(source.syntax.SUB, w, v, c),
+        LaneMul => check.float_operation(source.syntax.MUL, w, v, c),
+        LaneDiv => check.float_operation(source.syntax.DIV, w, v, c),
+        LaneCancel => check.float_operation(source.syntax.SUB, w, v, v),
+        LaneNeg => check.float_negate(w, v),
+        LaneAbs => v & (sign - 1),
+        LaneMin => if check.float_order(source.syntax.LT, w, c, v) {
+            c
+        } else {
+            v
+        },
+        LaneMax => if check.float_order(source.syntax.LT, w, v, c) {
+            c
+        } else {
+            v
+        },
+        LaneAbove => if check.float_order(source.syntax.LT, w, c, v) {
+            v
+        } else {
+            0
+        },
+    }
+}
+
+// `fn f(a: u64, b: u64)`: four i32 lanes, or two f64 ones, through `steps`, as bits.
+fn lane_chain(wide: bool, steps: List[LaneStep]) -> String {
+    let ty = if wide {
+        "Simd[f64, 2]"
+    } else {
+        "Simd[f32, 4]"
+    }
+    let mut body = ""
+    for s in steps {
+        let c = if wide {
+            "float.from_bits64(\(s.bits64)u64)"
+        } else {
+            "float.from_bits32(\(s.bits32)u32)"
+        }
+        let next = match s.verb {
+            LaneCancel => "simd.sub(v, v)",
+            LaneNeg => "simd.neg(v)",
+            LaneAbs => "simd.abs(v)",
+            LaneAbove => "simd.select(simd.gt(v, simd.splat(\(c))), v, simd.splat(0.0))",
+            LaneAdd => "simd.add(v, simd.splat(\(c)))",
+            LaneSub => "simd.sub(v, simd.splat(\(c)))",
+            LaneMul => "simd.mul(v, simd.splat(\(c)))",
+            LaneDiv => "simd.div(v, simd.splat(\(c)))",
+            LaneMin => "simd.min(v, simd.splat(\(c)))",
+            LaneMax => "simd.max(v, simd.splat(\(c)))",
+        }
+        string.push(mut body, "    v = \(next)\n")
+    }
+    let start = if wide {
+        "    let all: Simd[f64, 4] = simd.from_int(w)\n    let mut v: \(ty) = simd.from([simd.extract(all, 0), simd.extract(all, 1)])\n"
+    } else {
+        "    let mut v: \(ty) = simd.from_int(w)\n"
+    }
+    "fn f(w: Simd[i32, 4]) -> \(ty) noalloc {\n\(start)\(body)    v\n}\n"
+}
+
+fn canonical_packs(b: ir.Body) -> u64 {
+    count_pack_op(b, machine.PackCanonicalF32) + count_pack_op(b, machine.PackCanonicalF64)
+}
+
+// Runs the chain on adversarial lanes against the operations done one lane at a time, and gives
+// whether a lane ended as a NaN.
+fn lane_chain_nan(b: ir.Body, wide: bool, steps: List[LaneStep]) -> bool {
+    let link = lane_image(b)
+    let words: List[
+        u64,
+    ] = [
+        0x7fffffff80000000u64,
+        0xffffffff00000000u64,
+        0x0000000180000001u64,
+        0x00007fffffff8000u64,
+        0x4b7fffffcafebabeu64,
+    ]
+    let mut seen = false
+    for i in 0u64 .. list.len(words) {
+        let input: List[u64] = [words[i], words[(i + 1) % list.len(words)]]
+        let x = returned(execute_with(link.image, input, link.starts[0], [HEAP], 4000))
+        assert(x[1] == 0)
+        for lane in 0u64 .. 4 {
+            if wide && lane > 1 {
+                break
+            }
+            let w = if wide {
+                64u64
+            } else {
+                32u64
+            }
+            let item = (input[lane / 2] >> (32 * (lane % 2))) & 0xffffffff
+            let signed = sext(item, 32)
+            let mut want: u64 = if wide {
+                let v: f64 = float.from_int(signed)
+                float.to_bits64(v)
+            } else {
+                let v: f32 = float.from_int(signed)
+                int.widen(float.to_bits32(v))
+            }
+            for s in steps {
+                want = lane_after(
+                    s.verb,
+                    w,
+                    want,
+                    if wide {
+                        s.bits64
+                    } else {
+                        s.bits32
+                    },
+                )
+            }
+            let gave = if wide {
+                x[2 * lane]
+            } else {
+                (x[2 * (lane / 2)] >> (32 * (lane % 2))) & 0xffffffff
+            }
+            assert(gave == want, "lane \(lane) gave \(gave), not \(want)\n\(graph.print(b))")
+            seen = seen || want == check.canonical_nan(w)
+        }
+    }
+    seen
+}
+
+@test
+fn finite_lane_arithmetic_stores_its_results_as_they_are() {
+    let scale = lane_step(LaneMul, 0.000030517578125, 0.000030517578125)
+    let third = lane_step(LaneDiv, 3.0, 3.0)
+    let half = lane_step(LaneAdd, 0.5, 0.5)
+    let less = lane_step(LaneSub, 1.5, 1.5)
+    let low = lane_step(LaneMax, -1.0, -1.0)
+    let high = lane_step(LaneMin, 1.0, 1.0)
+    let above = lane_step(LaneAbove, 0.25, 0.25)
+    let neg = lane_step(LaneNeg, 0.0, 0.0)
+    let abs = lane_step(LaneAbs, 0.0, 0.0)
+    let cancel = lane_step(LaneCancel, 0.0, 0.0)
+    // Twice 2^31 times this is below the largest `f32`.
+    let large = lane_step(LaneMul, 7e28, 7e28)
+    let chains: List[
+        List[LaneStep],
+    ] = [
+        [scale],
+        [scale, half],
+        [less, third],
+        [scale, low, high],
+        [scale, above, half],
+        [neg, scale, abs, less],
+        [large, cancel],
+    ]
+    for steps in view chains {
+        for wide in [false, true] {
+            let b = compiled_packed_body(lane_chain(wide, steps))
+            assert(canonical_packs(b) == 0, graph.print(b))
+            assert(!lane_chain_nan(b, wide, steps))
+        }
+    }
+}
+
+@test
+fn lanes_that_can_overflow_or_divide_by_zero_keep_canonical_nans() {
+    let inf32 = float.from_bits32(0x7f800000)
+    let cancel = lane_step(LaneCancel, 0.0, 0.0)
+    let zero = lane_step(LaneMul, 0.0, 0.0)
+    let div = lane_step(LaneDiv, 0.0, 0.0)
+    let over32 = lane_step(LaneMul, 1e35, 1e35)
+    let near32 = lane_step(LaneMul, 1.7e29, 1.7e29)
+    let tiny = lane_step(LaneDiv, 1e-35, 1e-35)
+    let over64 = lane_step(LaneMul, inf32, 1e300)
+    let tiny64 = lane_step(LaneDiv, inf32, 1e-300)
+    let chains: List[
+        (bool, List[LaneStep]),
+    ] = [
+        (false, [over32, cancel]),
+        (false, [over32, zero]),
+        (false, [near32, cancel]),
+        (false, [tiny, cancel]),
+        (false, [div]),
+        (true, [div]),
+        (true, [over64, cancel]),
+        (true, [tiny64, zero]),
+    ]
+    for (wide, steps) in view chains {
+        let b = compiled_packed_body(lane_chain(wide, steps))
+        assert(canonical_packs(b) > 0, graph.print(b))
+        assert(lane_chain_nan(b, wide, steps), graph.print(b))
+    }
+}
+
+@test
+fn only_lanes_known_finite_escape_without_canonicalization() {
+    for (
+        ty,
+        n,
+        nan,
+        inf,
+    ) in [
+        ("f32", 4u64, "float.from_bits32(0xffc12345)", "float.from_bits32(0x7f800000)"),
+        (
+            "f64",
+            2u64,
+            "float.from_bits64(0xfff8000000001234)",
+            "float.from_bits64(0x7ff0000000000000)",
+        ),
+    ] {
+        let v = "Simd[\(ty), \(n)]"
+        let ints = "Inline[i32, \(n)]"
+        let from = "let x: \(v) = simd.from_int(w)"
+        for (
+            params,
+            body,
+            keeps,
+        ) in [
+            ("w: \(ints)", "\(from)\n    simd.mul(x, simd.splat(1.5))", false),
+            ("w: \(ints)", "\(from)\n    simd.mul_add(x, simd.splat(1.5), x)", false),
+            ("w: \(ints)", "\(from)\n    simd.mul(x, simd.splat(\(nan)))", true),
+            ("w: \(ints)", "\(from)\n    simd.mul(x, simd.splat(\(inf)))", true),
+            ("w: \(ints), y: \(v)", "\(from)\n    simd.mul(x, y)", true),
+            ("w: \(ints), y: \(v)", "\(from)\n    simd.min(x, y)", true),
+            ("w: \(ints), y: \(v)", "\(from)\n    simd.div(x, y)", true),
+            ("w: \(ints)", "\(from)\n    simd.sqrt(x)", true),
+            ("y: \(v)", "simd.mul(y, simd.splat(1.5))", true),
+            // A value that grows on every turn has no bound, and one chosen again does.
+            (
+                "w: \(ints), n: u64", "\(from)\n    let mut s = x\n    for _ in 0u64 .. n { s = simd.add(s, x) }\n    s",
+                true,
+            ),
+            (
+                "w: \(ints), n: u64", "\(from)\n    let mut s = x\n    for _ in 0u64 .. n { s = simd.select(simd.lt(s, x), s, simd.mul(x, simd.splat(0.5))) }\n    simd.sub(s, x)",
+                false,
+            ),
+        ] {
+            let b = compiled_packed_body("fn f(\(params)) -> \(v) noalloc {\n    \(body)\n}\n")
+            assert((canonical_packs(b) > 0) == keeps, "\(body)\n\(graph.print(b))")
+        }
+    }
+    for item in ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"] {
+        for (ty, n) in [("f32", 4u64), ("f64", 2u64)] {
+            let b = compiled_packed_body(
+                "fn f(w: Inline[\(item), \(n)]) -> Simd[\(ty), \(n)] noalloc {\n    let x: Simd[\(ty), \(n)] = simd.from_int(w)\n    simd.sub(simd.mul(x, simd.splat(0.25)), simd.splat(1.0))\n}\n",
+            )
+            assert(canonical_packs(b) == 0, "\(item)\n\(graph.print(b))")
+        }
+    }
+}
+
+@test
+fn a_select_with_a_zero_arm_is_one_mask_and_keeps_every_other_bit() {
+    for (
+        ty,
+        n,
+        word,
+        negative,
+        lo,
+        hi,
+    ) in [
+        ("f32", 4u64, "u32", "0x80000000u32", 0x800000007fc00000u64, 0x3f800000ff800000u64),
+        ("f64", 2u64, "u64", "0x8000000000000000u64", 0x8000000000000000u64, 0x7ff8000000000000u64),
+    ] {
+        let v = "Simd[\(ty), \(n)]"
+        let lanes = "Simd[\(word), \(n)]"
+        for (
+            arms,
+            and,
+            andnot,
+            or,
+        ) in [
+            ("v, simd.splat(0.0)", 1u64, 0u64, 0u64),
+            ("simd.splat(0.0), v", 0u64, 1u64, 0u64),
+            ("v, minus", 1u64, 1u64, 1u64),
+        ] {
+            let src = "fn f(x: \(lanes), odd: u64) -> \(v) noalloc {\n    let v: \(v) = simd.from_bits(x)\n    let sign: \(lanes) = simd.splat(\(negative))\n    let minus: \(v) = simd.from_bits(sign)\n    let k: Inline[\(word), \(n)] = [int.truncate(odd); \(n)]\n    let m = simd.eq(x, simd.from(k))\n    simd.select(m, \(arms))\n}\n"
+            let b = compiled_packed_body(src)
+            let found = (
+                count_pack_op(b, machine.PackAnd),
+                count_pack_op(b, machine.PackAndNot),
+                count_pack_op(b, machine.PackOr),
+            )
+            assert(
+                found == (and, andnot, or), "\(found.0) \(found.1) \(found.2)\n\(graph.print(b))",
+            )
+            let link = lane_image(b)
+            let width = 128 / n
+            let rest = PK_ALL >> (64 - width)
+            let zero = if or == 1 {
+                1u64 << (width - 1)
+            } else {
+                0u64
+            }
+            for (left, right) in [(lo, hi), (hi, lo)] {
+                for key in [
+                    left & rest,
+                    left >> (64 - width),
+                    right & rest,
+                    right >> (64 - width),
+                ] {
+                    let x = returned(execute_with(
+                        link.image,
+                        [left, right],
+                        link.starts[0],
+                        [HEAP, key],
+                        1000,
+                    ))
+                    assert(x[1] == 0)
+                    for (word_in, word_out) in [(left, x[0]), (right, x[2])] {
+                        for i in 0u64 .. 64 / width {
+                            let item = (word_in >> (i * width)) & rest
+                            let taken = (item == key) != (andnot == 1 && or == 0)
+                            let want = if taken {
+                                item
+                            } else {
+                                zero
+                            }
+                            assert(((word_out >> (i * width)) & rest) == want, graph.print(b))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+const PK_ALL: u64 = 18446744073709551615
