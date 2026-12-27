@@ -1,0 +1,281 @@
+const EVENTS: u64 = 10000000
+
+const SEED: u64 = 4141
+
+type Order {
+    price: u64,
+    qty: u64,
+    prev: u64,
+    next: u64
+}
+
+type Level {
+    head: u64,
+    tail: u64,
+    depth: u64
+}
+
+type Book {
+    orders: List[Order],
+    levels: List[Level],
+    masks: Inline[u64, 2],
+    trades: u64,
+    volume: u64,
+}
+
+fn empty() -> Book {
+    let mut orders: List[Order] = list.with_capacity(65537)
+    list.fill(mut orders, 65537, Order(price: 0, qty: 0, prev: 0, next: 0))
+    let mut levels: List[Level] = list.with_capacity(128)
+    list.fill(mut levels, 128, Level(head: 0, tail: 0, depth: 0))
+    Book(orders: take orders, levels: take levels, masks: [0u64, 0u64], trades: 0, volume: 0)
+}
+
+fn bit(p: u64) -> u64 {
+    1u64 << int.truncate(p & 63)
+}
+
+fn add(mut b: Book, id: u64, p: u64, qty: u64) {
+    let last = b.levels[p].tail
+    if last == 0 {
+        b.levels[p].head = id
+        b.masks[p >> 6] |= bit(p)
+    } else {
+        b.orders[last].next = id
+    }
+    b.levels[p].tail = id
+    b.levels[p].depth += qty
+    b.orders[id] = Order(price: p, qty: qty, prev: last, next: 0)
+}
+
+fn remove(mut b: Book, id: u64) {
+    if id == 0 || id >= list.len(b.orders) {
+        return
+    }
+    let o = b.orders[id]
+    if o.qty == 0 {
+        return
+    }
+    let p = o.price
+    b.levels[p].depth -= o.qty
+    if o.prev == 0 {
+        b.levels[p].head = o.next
+    } else {
+        b.orders[o.prev].next = o.next
+    }
+    if o.next == 0 {
+        b.levels[p].tail = o.prev
+    } else {
+        b.orders[o.next].prev = o.prev
+    }
+    if b.levels[p].head == 0 {
+        b.masks[p >> 6] &= ~bit(p)
+    }
+    b.orders[id] = Order(price: 0, qty: 0, prev: 0, next: 0)
+}
+
+fn sweep(mut b: Book, side: u64, limit: u64, qty: u64) {
+    let mut left = qty
+    while left > 0 && b.masks[side] != 0 {
+        let tick: u64 = int.widen(int.trailing_zeros(b.masks[side]))
+        if tick > limit {
+            break
+        }
+        let p = side * 64 + tick
+        let id = b.levels[p].head
+        let size = b.orders[id].qty
+        b.trades += 1
+        if size <= left {
+            left -= size
+            remove(mut b, id)
+        } else {
+            b.orders[id].qty -= left
+            b.levels[p].depth -= left
+            left = 0
+        }
+    }
+    b.volume += qty - left
+}
+
+fn event(mut b: Book, x: u64) {
+    if x & 7 == 0 {
+        sweep(mut b, (x >> 3) & 1, (x >> 4) & 63, 1 + ((x >> 10) & 255))
+        return
+    }
+    let id = 1 + ((x >> 16) & 65535)
+    let qty = 1 + ((x >> 32) & 127)
+    let a = (x >> 40) & 63
+    let d = (x >> 46) & 63
+    let tick = if a < d {
+        a
+    } else {
+        d
+    }
+    let old = b.orders[id]
+    if old.qty == 0 {
+        add(mut b, id, ((x >> 52) & 64) + tick, qty)
+    } else if x & 8 == 0 {
+        remove(mut b, id)
+    } else {
+        let p = if x & 16 == 0 {
+            old.price
+        } else {
+            (old.price & 64) + tick
+        }
+        if p == old.price && qty <= old.qty {
+            b.levels[p].depth -= old.qty - qty
+            b.orders[id].qty = qty
+        } else {
+            remove(mut b, id)
+            add(mut b, id, p, qty)
+        }
+    }
+}
+
+fn digest(b: Book) -> String {
+    let mut data: Bytes = list.new()
+    let mut count = 0u64
+    for p in 0u64 .. 128u64 {
+        let level = b.levels[p]
+        list.put_word_le(mut data, p)
+        list.put_word_le(mut data, level.depth)
+        let mut id = level.head
+        let mut last = 0u64
+        let mut depth = 0u64
+        while id != 0 {
+            let o = b.orders[id]
+            assert(o.prev == last && o.price == p && o.qty > 0 && count < 65536)
+            list.put_word_le(mut data, id)
+            list.put_word_le(mut data, o.qty)
+            last = id
+            id = o.next
+            depth += o.qty
+            count += 1
+        }
+        assert(depth == level.depth && last == level.tail)
+        assert((depth > 0) == ((b.masks[p >> 6] & bit(p)) != 0))
+        list.put_word_le(mut data, 0u64)
+    }
+    for o in b.orders {
+        if o.qty != 0 {
+            count -= 1
+        }
+    }
+    assert(count == 0)
+    std.sha256.hex(data)
+}
+
+fn count(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let n: u64 = int.parse(word_at(argv, at)) ?=> |_| "argument \(at) is not a number"
+    Ok(n)
+}
+
+fn next(x: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+}
+
+fn replay() -> Book {
+    let mut b = empty()
+    let mut x = SEED
+    for _ in 0u64 .. EVENTS {
+        x = next(x)
+        event(mut b, x ^ (x >> 27))
+    }
+    take b
+}
+
+fn sampled(clock: Clock, mut samples: List[u64]) -> Book {
+    let mut b = empty()
+    let mut x = SEED
+    for _ in 0u64 .. EVENTS {
+        x = next(x)
+        let before = host.mono_ns(clock)
+        event(mut b, x ^ (x >> 27))
+        list.push(mut samples, host.mono_ns(clock) - before)
+    }
+    take b
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    if mode == "check" {
+        let b = replay()
+        stdout.write(out, "\(b.trades) \(b.volume) \(digest(b))\n") ?=> |_| "stdout"
+        return Ok(())
+    }
+    if mode != "stream" && mode != "latency" {
+        return Error("expected check, stream or latency")
+    }
+    let passes = number(argv, 1)?
+    if passes == 0 {
+        return Error("expected at least one pass")
+    }
+    let dir = counted(d, argv, 2)
+    let mut samples: List[u64] = if mode == "latency" {
+        list.with_capacity(EVENTS * passes)
+    } else {
+        list.new()
+    }
+    let mut last = empty()
+    count(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        last = if mode == "latency" {
+            sampled(clock, mut samples)
+        } else {
+            replay()
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    count(d, dir, "disable\n")?
+    let mut text = "{\"events\":\(EVENTS * passes),\"trades\":\(last.trades),\"volume\":\(last.volume),\"digest\":\"\(digest(last))\",\"kernel_ns\":\(ns)"
+    if mode == "latency" {
+        list.sort_ordered(mut samples)
+        let n = list.len(samples)
+        string.push(
+            mut text, ",\"p50_ns\":\(samples[n / 2 - 1]),\"p99_ns\":\(samples[n / 100 * 99 - 1]),\"p9999_ns\":\(samples[n / 10000 * 9999 - 1])",
+        )
+    }
+    stdout.write(out, "\(text)}\n") ?=> |_| "stdout"
+    Ok(())
+}

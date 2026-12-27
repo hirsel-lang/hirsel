@@ -158,6 +158,9 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`dns`](workloads/dns/README.md) | An authoritative DNS server over UDP with `hirsel.ai/dns`, against C |
 | [`proxy-stream`](workloads/proxy-stream/README.md) | A reverse proxy that streams 64 KiB and 1 MiB bodies, against C |
 | [`blake3-streaming`](workloads/blake3-streaming/README.md) | BLAKE3 of whole, chunked and short inputs, and long outputs, against its C implementation |
+| [`clickbench`](workloads/clickbench/README.md) | Ten ClickBench queries over one Parquet file with `hirsel.ai/parquet`, against DuckDB on one thread |
+| [`orderbook`](workloads/orderbook/README.md) | Matching ten million orders by price and time, as a stream and one at a time, against C++ |
+| [`simdjson`](workloads/simdjson/README.md) | Parsing, walking and writing three JSON documents with `std.json`, against simdjson |
 | [`spatial-rtree`](workloads/spatial-rtree/README.md) | Nearest-point and radius searches of `hirsel.ai/spatial_rtree` in two and three dimensions, against nanoflann |
 | [Flex layout](workloads/flex-layout/) | Full layout and root width changes at two nesting depths against Yoga |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |

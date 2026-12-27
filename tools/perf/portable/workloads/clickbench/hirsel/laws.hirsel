@@ -1,0 +1,218 @@
+// Deep conformance & edge-case tests for clickbench suite (Parquet queries Q1..Q21).
+
+fn hits_schema() -> List[parquet.Column] {
+    [
+        parquet.Column(name: "AdvEngineID", kind: Int(16), nullable: false),
+        parquet.Column(name: "ResolutionWidth", kind: Int(16), nullable: false),
+        parquet.Column(name: "UserID", kind: Int(64), nullable: false),
+        parquet.Column(name: "SearchPhrase", kind: Text, nullable: false),
+        parquet.Column(name: "URL", kind: Text, nullable: false),
+    ]
+}
+
+fn push_hit(mut w: parquet.Writer, adv: i64, width: i64, uid: i64, phrase: String, url: String) {
+    parquet.push_i64(mut w, adv)
+    parquet.push_i64(mut w, width)
+    parquet.push_i64(mut w, uid)
+    parquet.push_text(mut w, phrase)
+    parquet.push_text(mut w, url)
+}
+
+fn run_query(root: Dir, name: String, q: u64) -> String waits {
+    let mut fd = result.unwrap(std.file.open(root, name, Read))
+    let out = run(mut fd, q)
+    result.unwrap(std.file.close(take fd))
+    take out
+}
+
+@test
+fn empty_table_zero_rows_all_queries(root: Dir) waits {
+    // 0-row valid Parquet file: every query Q1..Q21 must succeed cleanly with empty/zero results
+    let w = result.unwrap(parquet.writer(hits_schema(), Zstd(1), 16))
+    let raw = parquet.finish(take w)
+    result.unwrap(std.file.write(root, "empty.parquet", raw))
+
+    assert(run_query(root, "empty.parquet", 1) == "0")
+    assert(run_query(root, "empty.parquet", 2) == "0")
+    assert(run_query(root, "empty.parquet", 3) == "0|0|0")
+    assert(run_query(root, "empty.parquet", 5) == "0")
+    assert(run_query(root, "empty.parquet", 6) == "0")
+    assert(run_query(root, "empty.parquet", 8) == "")
+    assert(run_query(root, "empty.parquet", 13) == "")
+    assert(run_query(root, "empty.parquet", 16) == "")
+    assert(run_query(root, "empty.parquet", 20) == "")
+    assert(run_query(root, "empty.parquet", 21) == "0")
+}
+
+@test
+fn empty_filter_matches_on_populated_multi_group_table(root: Dir) waits {
+    // Populated multi-row-group table where Q2/Q8 (AdvEngineID != 0), Q13 (SearchPhrase != ''),
+    // Q20 (UserID == USER), and Q21 (URL LIKE '%google%') all match 0 rows!
+    let mut w = result.unwrap(parquet.writer(hits_schema(), Zstd(1), 3))
+    for i in 0i64 .. 9i64 {
+        push_hit(mut w, 0, 1000 + i * 10, 100 + i % 3, "", "https://example.org/Google/\(i)")
+    }
+    let raw = parquet.finish(take w)
+    result.unwrap(std.file.write(root, "nomatch.parquet", raw))
+
+    assert(run_query(root, "nomatch.parquet", 1) == "9")
+    assert(run_query(root, "nomatch.parquet", 2) == "0")
+    // SUM(AdvEngineID)=0, COUNT=9, SUM(1000+0..1080)=9360
+    assert(run_query(root, "nomatch.parquet", 3) == "0|9|9360")
+    assert(run_query(root, "nomatch.parquet", 5) == "3")
+    // Empty string counts as 1 distinct SearchPhrase in Q6, but is excluded in Q13
+    assert(run_query(root, "nomatch.parquet", 6) == "1")
+    assert(run_query(root, "nomatch.parquet", 8) == "")
+    assert(run_query(root, "nomatch.parquet", 13) == "")
+    // 3 users with 3 rows each -> sorted by count DESC, UserID ASC
+    assert(run_query(root, "nomatch.parquet", 16) == "100|3|101|3|102|3|")
+    assert(run_query(root, "nomatch.parquet", 20) == "")
+    // Case-sensitive 'google' must NOT match 'Google'
+    assert(run_query(root, "nomatch.parquet", 21) == "0")
+}
+
+@test
+fn exact_sql_semantics_negative_ints_utf8_and_row_group_pruning(root: Dir) waits {
+    // Small row_group_size=3 across 4 row groups (11 rows) testing:
+    // - negative Int(16) AdvEngineID (-2) and signed 64-bit UserID (-999, USER)
+    // - Q20 matching USER in group 0 and group 3 while groups 1 & 2 do NOT contain USER
+    // - Q13 hex encoding of UTF-8 ("café") and tie-breaking by byte order
+    // - Q21 URL substring at start, middle, end, and duplicate occurrence in one row
+    let mut w = result.unwrap(parquet.writer(hits_schema(), Zstd(1), 3))
+    // Group 0
+    push_hit(mut w, -2, 800, USER, "café", "google")
+    push_hit(mut w, 0, 640, -999, "", "https://a.google.com/google")
+    push_hit(mut w, 5, 1024, 10, "beta", "https://example.org/x")
+    // Group 1 (no USER)
+    push_hit(mut w, 5, 1024, 10, "alpha", "https://example.org/google")
+    push_hit(mut w, -2, 800, 10, "beta", "https://example.org/y")
+    push_hit(mut w, 3, 1280, -999, "alpha", "https://example.org/z")
+    // Group 2 (no USER)
+    push_hit(mut w, 0, 640, 20, "", "https://example.org/googl")
+    push_hit(mut w, 3, 1280, 20, "café", "https://example.org/oogle")
+    push_hit(mut w, 5, 1024, 30, "gamma", "https://example.org/w")
+    // Group 3 (contains USER twice!)
+    push_hit(mut w, -2, 800, USER, "café", "https://sub.google.org/")
+    push_hit(mut w, 1, 1920, USER, "alpha", "https://example.org/end")
+    let raw = parquet.finish(take w)
+    result.unwrap(std.file.write(root, "exact.parquet", raw))
+
+    // Q1: 11 rows
+    assert(run_query(root, "exact.parquet", 1) == "11")
+    // Q2: AdvEngineID != 0 -> 9 rows (rows 1 and 6 have 0)
+    assert(run_query(root, "exact.parquet", 2) == "9")
+    // Q3: SUM(AdvEngineID) = -2+0+5+5-2+3+0+3+5-2+1 = 16
+    //     SUM(ResolutionWidth) = 800+640+1024+1024+800+1280+640+1280+1024+800+1920 = 11232
+    assert(run_query(root, "exact.parquet", 3) == "16|11|11232")
+    // Q5: distinct UserIDs = {USER, -999, 10, 20, 30} -> 5
+    assert(run_query(root, "exact.parquet", 5) == "5")
+    // Q6: distinct SearchPhrase = {"", "alpha", "beta", "café", "gamma"} -> 5
+    assert(run_query(root, "exact.parquet", 6) == "5")
+    // Q8: AdvEngineID != 0 counts: (-2: 3), (5: 3), (3: 2), (1: 1) -> tie (-2 vs 5) sorted ASC
+    assert(run_query(root, "exact.parquet", 8) == "-2|3|5|3|3|2|1|1|")
+    // Q13: non-empty phrases: alpha(3), café(3), beta(2), gamma(1)
+    //      "alpha"=616C706861, "café"=636166C3A9, "beta"=62657461, "gamma"=67616D6D61
+    assert(
+        run_query(root, "exact.parquet", 13)
+            == "616C706861|3|636166C3A9|3|62657461|2|67616D6D61|1|",
+    )
+    // Q16: UserID counts: (10: 3), (USER: 3), (-999: 2), (20: 2), (30: 1)
+    assert(run_query(root, "exact.parquet", 16) == "10|3|\(USER)|3|-999|2|20|2|30|1|")
+    // Q20: 3 rows with UserID == USER across groups 0 and 3
+    assert(run_query(root, "exact.parquet", 20) == "\(USER)|\(USER)|\(USER)|")
+    // Q21: URLs containing "google": rows 0, 1 (twice -> counts once!), 3, 9 -> 4
+    assert(run_query(root, "exact.parquet", 21) == "4")
+}
+
+@test
+fn top_k_limit_10_vs_unbounded_q8_and_tie_breaking(root: Dir) waits {
+    // 14 distinct non-zero AdvEngineIDs, 14 distinct UserIDs, 14 distinct non-empty SearchPhrases
+    // Verify:
+    // - Q8 has NO limit (returns all 14 engines)
+    // - Q13 and Q16 enforce exact LIMIT 10 with deterministic (count DESC, key ASC) tie-breaking
+    let mut w = result.unwrap(parquet.writer(hits_schema(), Zstd(1), 10))
+    for i in 1i64 .. 15i64 {
+        let copies = if i <= 3 {
+            3u64
+        } else {
+            2u64
+        }
+        let phrase = if i < 10 {
+            "p0\(i)"
+        } else {
+            "p\(i)"
+        }
+        for _ in 0u64 .. copies {
+            push_hit(mut w, i, 100, i * 10, clone(phrase), "https://example.org")
+        }
+    }
+    let raw = parquet.finish(take w)
+    result.unwrap(std.file.write(root, "topk.parquet", raw))
+
+    // Q8: all 14 engines: 1(3), 2(3), 3(3), 4(2)..14(2)
+    assert(
+        run_query(root, "topk.parquet", 8)
+            == "1|3|2|3|3|3|4|2|5|2|6|2|7|2|8|2|9|2|10|2|11|2|12|2|13|2|14|2|",
+    )
+    // Q16: top 10 users only: 10(3), 20(3), 30(3), 40(2)..100(2) (110..140 excluded)
+    assert(
+        run_query(root, "topk.parquet", 16)
+            == "10|3|20|3|30|3|40|2|50|2|60|2|70|2|80|2|90|2|100|2|",
+    )
+    // Q13: top 10 phrases: p01(3), p02(3), p03(3), p04(2)..p09(2), p10(2)
+    let mut expected_q13 = string.new()
+    for i in 1u64 .. 11u64 {
+        let p = if i < 10 {
+            "p0\(i)"
+        } else {
+            "p\(i)"
+        }
+        let c = if i <= 3 {
+            3u64
+        } else {
+            2u64
+        }
+        string.push(mut expected_q13, "\(std.hex.encode_upper(string.as_bytes(p)))|\(c)|")
+    }
+    assert(run_query(root, "topk.parquet", 13) == expected_q13)
+}
+
+@test
+fn corrupt_and_truncated_parquet_rejection() {
+    let mut w = result.unwrap(parquet.writer(hits_schema(), Zstd(1), 8))
+    push_hit(mut w, 1, 1024, 42, "hello", "https://google.com")
+    let valid = parquet.finish(take w)
+    let limits = parquet.limits()
+    assert(result.is_ok(parquet.open(valid, limits)))
+
+    // Bad header magic ("PAR1")
+    let mut bad_head = clone(valid)
+    bad_head[0] = b'X'
+    assert(result.is_err(parquet.open(bad_head, limits)))
+
+    // Bad footer magic
+    let mut bad_tail = clone(valid)
+    let n = list.len(bad_tail)
+    bad_tail[n - 1] = b'X'
+    assert(result.is_err(parquet.open(bad_tail, limits)))
+
+    // Truncated file (smaller than minimal 12-byte header+footer)
+    assert(result.is_err(parquet.open(b"PAR1", limits)))
+    assert(result.is_err(parquet.open(b"", limits)))
+
+    // Corrupted footer length (u32 LE at n - 8..n - 4 exceeding file size)
+    let mut bad_len = clone(valid)
+    bad_len[n - 5] = 0x7fu8
+    assert(result.is_err(parquet.open(bad_len, limits)))
+
+    // Corrupted Thrift FileMetaData struct header bytes
+    let flen: u64 = int.widen(valid[n - 8])
+        + (int.widen(valid[n - 7]) << 8)
+        + (int.widen(valid[n - 6]) << 16)
+        + (int.widen(valid[n - 5]) << 24)
+    let fstart = n - 8 - flen
+    let mut bad_meta = clone(valid)
+    bad_meta[fstart] = 0xffu8
+    bad_meta[fstart + 1] = 0xffu8
+    assert(result.is_err(parquet.open(bad_meta, limits)))
+}

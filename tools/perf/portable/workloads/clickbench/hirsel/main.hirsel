@@ -1,0 +1,407 @@
+const PATH: String = "hits.parquet"
+
+const USER: i64 = 435090932899640449
+
+fn generate() -> Bytes {
+    let schema: List[
+        parquet.Column,
+    ] = [
+        parquet.Column(name: "AdvEngineID", kind: Int(16), nullable: false),
+        parquet.Column(name: "ResolutionWidth", kind: Int(16), nullable: false),
+        parquet.Column(name: "UserID", kind: Int(64), nullable: false),
+        parquet.Column(name: "SearchPhrase", kind: Text, nullable: false),
+        parquet.Column(name: "URL", kind: Text, nullable: false),
+    ]
+    let mut w = result.unwrap(parquet.writer(take schema, Zstd(1), 32768))
+    for i in 0u64 .. 250000 {
+        let v = i * 104729 % 250007
+        parquet.push_i64(
+            mut w,
+            if v % 4 == 0 {
+                0i64
+            } else {
+                int.truncate(1 + v % 17)
+            },
+        )
+        parquet.push_i64(mut w, int.truncate(640 + (v % 13) * 120))
+        let user = if i % 100003 == 0 {
+            USER
+        } else if v % 19 == 0 {
+            int.truncate(1000000000 + (v % 17) * (v % 23))
+        } else {
+            int.truncate(1000000000 + (v * v) % 131071)
+        }
+        parquet.push_i64(mut w, user)
+        if v % 5 == 0 {
+            parquet.push_text(mut w, "")
+        } else if v % 11 == 0 {
+            parquet.push_text(mut w, "search \((v%13)*(v%7))")
+        } else {
+            parquet.push_text(mut w, "search \(v*v%40009)")
+        }
+        let site = if v % 13 == 0 {
+            "google.com"
+        } else {
+            "example.org"
+        }
+        parquet.push_text(mut w, "https://\(site)/path/\(i%39971)?q=\(v)")
+    }
+    parquet.finish(take w)
+}
+
+fn fetch(mut fd: HostFile, ranges: parquet.Spans) -> Bytes waits {
+    let mut payload: Bytes = []
+    for (offset, size) in ranges {
+        let mut part: Bytes = list.with_capacity(size)
+        while list.len(part) < size {
+            let at = offset + list.len(part)
+            if result.unwrap(std.file.read_at(mut fd, at, mut part)) == 0 {
+                fail("unexpected EOF")
+            }
+        }
+        list.truncate(mut part, size)
+        if list.len(ranges) == 1 {
+            return take part
+        }
+        list.append(mut payload, part)
+    }
+    take payload
+}
+
+fn metadata(mut fd: HostFile, limits: parquet.Limits) -> parquet.File waits {
+    let size = result.unwrap(std.file.stat(mut fd)).size
+    let mut spans: parquet.Spans = []
+    loop {
+        let data = fetch(mut fd, spans)
+        match result.unwrap(parquet.open_staged(size, data, spans, limits)) {
+            Ready(take file) => return take file,
+            Need(more) => list.append(mut spans, more),
+        }
+    }
+}
+
+fn projection(q: u64) -> List[String] {
+    match q {
+        2 | 8 => ["AdvEngineID"],
+        3 => ["AdvEngineID", "ResolutionWidth"],
+        5 | 16 | 20 => ["UserID"],
+        6 | 13 => ["SearchPhrase"],
+        21 => ["URL"],
+        _ => fail("unknown query"),
+    }
+}
+
+type Part = Count(u64) | Totals(i64, u64, i64) | Numbers(List[u64]) | Words(List[(Bytes, u64)])
+
+fn bump[K: key](mut counts: Map[K, u64], take key: K, n: u64) {
+    map.update_or_insert(
+        mut counts,
+        take key,
+        0u64,
+        scoped fn(mut total: u64) {
+            total += n
+        },
+    )
+}
+
+fn scan(g: parquet.ColumnGroup, q: u64) -> Part {
+    if q == 2 {
+        return Count(parquet.col_fold_u32(
+            g,
+            0,
+            0u64,
+            scoped fn(n: u64, x: u32) -> u64 {
+                if x == 0 {
+                    n
+                } else {
+                    n + 1
+                }
+            },
+        ))
+    }
+    if q == 3 {
+        let a = parquet.col_agg_i64(g, 0)
+        let b = parquet.col_agg_i64(g, 1)
+        if a.count != b.count || a.count != parquet.group_rows(g) {
+            fail("null metric")
+        }
+        return Totals(a.sum, a.count, b.sum)
+    }
+    if q == 21 {
+        return Count(parquet.col_fold_var(
+            g,
+            0,
+            0u64,
+            scoped fn(n: u64, url: Bytes) -> u64 {
+                if let Some(_) = std.list.find_bytes(url, 0, b"google") {
+                    n + 1
+                } else {
+                    n
+                }
+            },
+        ))
+    }
+    if q == 6 || q == 13 {
+        let mut freq: List[u64] = []
+        let dict = parquet.col_dict_counts(g, 0, mut freq)
+        let size = if dict {
+            list.len(freq)
+        } else {
+            parquet.group_rows(g)
+        }
+        let mut terms: List[(Bytes, u64)] = list.with_capacity(size)
+        for i in 0u64 .. size {
+            let n = if dict {
+                freq[i]
+            } else {
+                1u64
+            }
+            let key = parquet.col_var_bytes(g, 0, i)
+            if n > 0 && (q == 6 || list.len(key) > 0) {
+                list.push(mut terms, (clone(key), n))
+            }
+        }
+        return Words(take terms)
+    }
+    let mut numbers: List[u64] = []
+    let mut valid: Bytes = []
+    if q == 8 {
+        let mut engines: List[u32] = []
+        parquet.col_gather_u32(g, 0, mut engines, mut valid)
+        for id in engines {
+            if id != 0 {
+                let signed: i32 = int.truncate(id)
+                let wide: i64 = int.widen(signed)
+                list.push(mut numbers, int.truncate(wide))
+            }
+        }
+    } else {
+        parquet.col_gather_u64(g, 0, mut numbers, mut valid)
+    }
+    Numbers(take numbers)
+}
+
+fn rank[K: key + shareable](
+    mut rows: List[(K, u64)],
+    key: K,
+    n: u64,
+    cap: u64,
+    less: scoped fn(K, K) -> bool,
+) {
+    let mut i = list.len(rows)
+    while i > 0 {
+        let prev = rows[i - 1]
+        if prev.1 > n || (prev.1 == n && !less(key, prev.0)) {
+            break
+        }
+        i -= 1
+    }
+    if i < cap {
+        std.list.insert(mut rows, i, (clone(key), n))
+        if list.len(rows) > cap {
+            list.truncate(mut rows, cap)
+        }
+    }
+}
+
+fn run(mut fd: HostFile, q: u64) -> String waits {
+    let mut limits = parquet.limits()
+    limits.file_bytes = 1u64 << 38
+    limits.footer_bytes = 1u64 << 27
+    let file = metadata(mut fd, limits)
+    if q == 1 {
+        return "\(file.rows)"
+    }
+    let mut query = parquet.everything()
+    query.columns = Some(projection(q))
+    if q == 20 {
+        query.filter = Some(Eq("UserID", Signed(USER)))
+    }
+    let mut plan = result.unwrap(parquet.plan(file, query))
+    let groups = clone(plan.groups)
+    let mut count = 0u64
+    let mut ads = 0i64
+    let mut widths = 0i64
+    let mut ids: Map[i64, u64] = map.new()
+    let mut words: Map[Bytes, u64] = map.new()
+    if q == 5 || q == 16 {
+        map.reserve(mut ids, order.min(file.rows, 131072))
+    }
+    if q == 6 || q == 13 {
+        map.reserve(mut words, order.min(file.rows, 32768))
+    }
+    let mut output = string.new()
+    for group in groups {
+        plan.groups = [group]
+        let ranges = result.unwrap(parquet.group_ranges(file, plan, 0, limits))
+        let data = fetch(mut fd, ranges)
+        let parts = result
+            .unwrap(parquet.fold_column_groups(file, plan, data, ranges, limits, q, scan))
+        for take part in take parts {
+            match take part {
+                Count(n) => {
+                    count += n
+                },
+                Totals(a, n, w) => {
+                    ads += a
+                    count += n
+                    widths += w
+                },
+                Numbers(values) => {
+                    for v in values {
+                        let id: i64 = int.truncate(v)
+                        if q == 20 {
+                            string.push(mut output, "\(id)|")
+                        } else {
+                            bump(mut ids, id, 1)
+                        }
+                    }
+                },
+                Words(take local) => {
+                    for take entry in take local {
+                        let (take key, n) = take entry
+                        bump(mut words, take key, n)
+                    }
+                },
+            }
+        }
+    }
+    match q {
+        2 | 21 => "\(count)",
+        3 => "\(ads)|\(count)|\(widths)",
+        5 => "\(map.len(ids))",
+        6 => "\(map.len(words))",
+        8 | 16 => {
+            let mut rows: List[(i64, u64)] = []
+            let cap = if q == 8 {
+                map.len(ids)
+            } else {
+                10u64
+            }
+            for (id, n) in ids {
+                rank(
+                    mut rows,
+                    id,
+                    n,
+                    cap,
+                    scoped fn(a: i64, b: i64) -> bool {
+                        a < b
+                    },
+                )
+            }
+            for (id, n) in rows {
+                string.push(mut output, "\(id)|\(n)|")
+            }
+            take output
+        },
+        13 => {
+            let mut rows: List[(Bytes, u64)] = []
+            for (word, n) in words {
+                rank(
+                    mut rows,
+                    word,
+                    n,
+                    10,
+                    scoped fn(a: Bytes, b: Bytes) -> bool {
+                        list.compare_bytes(a, b) == Less
+                    },
+                )
+            }
+            for (word, n) in rows {
+                string.push(mut output, "\(std.hex.encode_upper(word))|\(n)|")
+            }
+            take output
+        },
+        20 => take output,
+        _ => fail("unknown query"),
+    }
+}
+
+fn count(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let n: u64 = int.parse(word_at(argv, at)) ?=> |_| "argument \(at) is not a number"
+    Ok(n)
+}
+
+fn answer(d: Dir, q: u64) -> String waits {
+    let mut fd = result.unwrap(std.file.open(d, PATH, Read))
+    let rows = run(mut fd, q)
+    result.unwrap(std.file.close(take fd))
+    take rows
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    match word_at(argv, 0) {
+        "generate" => {
+            std.file.write(d, PATH, generate()) ?=> |_| "cannot write \(PATH)"
+        },
+        "answers" => {
+            let cases: List[u64] = [1, 2, 3, 5, 6, 8, 13, 16, 20, 21]
+            for q in cases {
+                stdout.write(out, "\(q) \(answer(d, q))\n") ?=> |_| "stdout"
+            }
+        },
+        "time" => {
+            let q = number(argv, 1)?
+            let rounds = number(argv, 2)?
+            let dir = counted(d, argv, 3)
+            let expected = answer(d, q)
+            let mut same = true
+            count(d, dir, "enable\n")?
+            let start = host.mono_ns(clock)
+            for _ in 0u64 .. rounds {
+                same = answer(d, q) == expected && same
+            }
+            let ns = host.mono_ns(clock) - start
+            count(d, dir, "disable\n")?
+            if !same {
+                return Error("answers differ between rounds")
+            }
+            stdout.write(
+                out, "{\"queries\":\(rounds),\"answer\":\"\(expected)\",\"kernel_ns\":\(ns)}\n",
+            )
+                ?=> |_| "stdout"
+        },
+        _ => return Error("expected generate, answers or time"),
+    }
+    Ok(())
+}
