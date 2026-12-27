@@ -64,8 +64,33 @@ fn queue_row(mut pending: List[Work], refs: List[Reference], level: u64, metadat
     }
 }
 
+// Whether walking `kind` `id` again would change nothing but the debit.
+fn walked(p: Plan, kind: RefKind, id: u32, metadata: bool) -> bool {
+    match kind {
+        FunctionRef => visited(
+            if metadata {
+                p.declarations
+            } else {
+                p.functions
+            },
+            id,
+        ),
+        LayoutRef => visited(p.types, id) && (metadata || visited(p.layouts, id)),
+        InstanceRef => visited(p.instances, id),
+        SignatureRef => visited(p.signatures, id),
+        PointeeRef | ResultPtrRef => visited(p.pointees, id),
+        StaticRef => visited(p.statics, id),
+        BlockRef | ValueRef | SlotRef | AddressRef | CallRef | EdgeRef => false,
+    }
+}
+
 fn retain_layout(m: Module, id: u32, mut p: Plan, mut d: Debit) -> Result[(), AdmissionError] {
+    if visited(p.layouts, id) {
+        // What pushing `id` on an empty stack costs.
+        return charge(mut d, 4)
+    }
     let mut pending: List[u32] = list.new()
+    let mut refs: List[(RefKind, u32)] = list.new()
     let mut g = growth()
     push_successor(mut pending, mut g, id, mut d)?
     while let Some(ty) = list.pop(mut pending) {
@@ -78,7 +103,6 @@ fn retain_layout(m: Module, id: u32, mut p: Plan, mut d: Debit) -> Result[(), Ad
         for i in r.layout_costs.start .. r.layout_costs.end {
             charge(mut d, m.tables.layout_costs[i])?
         }
-        let mut refs: List[(RefKind, u32)] = list.new()
         queue_refs(mut refs, links_of(m.tables, r))
         let mut seen: Map[(RefKind, u32), bool] = map.new()
         while let Some((kind, target)) = list.pop(mut refs) {
@@ -108,8 +132,19 @@ fn add_function(mut p: Plan, id: u32, mut d: Debit) -> Result[(), AdmissionError
 
 fn shape_work(m: Module, id: u32, mut pending: List[Work], level: u64, metadata: bool) {
     let r = view m.tables.types[int.widen(id)]
+    let hooked = option.is_some(r.hooks.key_codec)
+        || option.is_some(r.hooks.codec)
+        || option.is_some(r.hooks.clone)
+        || option.is_some(r.hooks.drop)
     // Metadata declarations are numbered only once the live walk finishes.
-    for phase in 0u64 .. 3 {
+    for phase in 0u64
+        .. (
+            if hooked {
+                3u64
+            } else {
+                0u64
+            }
+        ) {
         for hook in [r.hooks.key_codec, r.hooks.codec, r.hooks.clone, r.hooks.drop] {
             if let Some(h) = hook {
                 let f = view m.functions[int.widen(h)]
@@ -220,6 +255,9 @@ type LocalOrder {
     addresses: Numbers,
     calls: Numbers,
     edges: Numbers,
+    // Both are empty between rows.
+    pending: List[Work],
+    global: List[Work],
 }
 
 fn plan_row(
@@ -230,9 +268,33 @@ fn plan_row(
     mut local: LocalOrder,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    let mut pending: List[Work] = list.new()
-    queue_row(mut pending, r.refs, 0, false)
-    while let Some(take work) = list.pop(mut pending) {
+    for link in r.refs {
+        if link.kind == BlockRef || link.kind == ValueRef {
+            continue
+        }
+        if walked(p, link.kind, link.id, false) {
+            if link.kind == LayoutRef {
+                charge(mut d, 4)?
+            }
+            continue
+        }
+        list.push(
+            mut local.pending,
+            Work(kind: clone(link.kind), id: link.id, level: 0, metadata: false),
+        )
+        plan_work(m, b, mut p, mut local, mut d)?
+    }
+    Ok(())
+}
+
+fn plan_work(
+    m: Module,
+    b: LocalBody,
+    mut p: Plan,
+    mut local: LocalOrder,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    while let Some(take work) = list.pop(mut local.pending) {
         let id = work.id
         let idx: u64 = int.widen(id)
         let level = work.level + 1
@@ -240,25 +302,25 @@ fn plan_row(
             SlotRef => {
                 if visit(mut local.slots, id, mut d)? {
                     depth(d, level)?
-                    queue_row(mut pending, b.slots[idx].refs, level, false)
+                    queue_row(mut local.pending, b.slots[idx].refs, level, false)
                 }
             },
             AddressRef => {
                 if visit(mut local.addresses, id, mut d)? {
                     depth(d, level)?
-                    queue_row(mut pending, b.addresses[idx].refs, level, false)
+                    queue_row(mut local.pending, b.addresses[idx].refs, level, false)
                 }
             },
             CallRef => {
                 if visit(mut local.calls, id, mut d)? {
                     depth(d, level)?
-                    queue_row(mut pending, b.calls[idx].row.refs, level, false)
+                    queue_row(mut local.pending, b.calls[idx].row.refs, level, false)
                 }
             },
             EdgeRef => {
                 if visit(mut local.edges, id, mut d)? {
                     depth(d, level)?
-                    queue_row(mut pending, b.edges[idx].refs, level, false)
+                    queue_row(mut local.pending, b.edges[idx].refs, level, false)
                 }
             },
             LayoutRef
@@ -270,9 +332,8 @@ fn plan_row(
                 | FunctionRef
                 | BlockRef
                 | ValueRef => {
-                let mut refs: List[Work] = list.new()
-                list.push(mut refs, take work)
-                global_work(m, mut p, mut refs, mut d)?
+                list.push(mut local.global, take work)
+                global_work(m, mut p, mut local.global, mut d)?
             },
         }
     }
@@ -341,6 +402,8 @@ fn plan_function(m: Module, id: u32, mut p: Plan, mut d: Debit) -> Result[(), Ad
             addresses: numbers(),
             calls: numbers(),
             edges: numbers(),
+            pending: list.new(),
+            global: list.new(),
         )
         for block in b.blocks {
             for i in block.insts.start .. block.insts.end {
