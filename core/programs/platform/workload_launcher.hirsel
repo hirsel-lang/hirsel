@@ -15,7 +15,8 @@ pub type Process: send {
     places: Option[u64],
     seat: Option[launcher.Seat],
     args: List[String],
-    input: Bytes
+    input: Bytes,
+    stream_listener: Option[u64],
 }
 
 pub type Action: send =
@@ -140,6 +141,7 @@ pub opaque type State {
     runs: Map[u64, Run],
     ops: Map[launcher.Child, u64],
     ordered_stops: std.set.Set[launcher.Child],
+    awaiting_selection: Map[launcher.Child, runner.HostCommand],
     // Monotonic nanoseconds, as last told by the clock.
     now: u64,
     wall_ms: u64,
@@ -177,6 +179,7 @@ pub fn initial() -> State {
         runs: map.new(),
         ops: map.new(),
         ordered_stops: std.set.new(),
+        awaiting_selection: map.new(),
         now: 0,
         wall_ms: 0,
         places: map.new(),
@@ -325,6 +328,7 @@ fn start(mut l: State, take launch: launcher.Launch, mut out: List[Action]) {
             | launcher.StoreControlMode(..)
             | launcher.ReaderMode(..) => None,
     }
+    let stream = stream_of(l, child)
     let refusal: Option[launcher.Refusal] = match map.get(l.groups, launch.group) {
         None => Some(UnknownGroup),
         Some(true) => Some(Retiring),
@@ -336,6 +340,8 @@ fn start(mut l: State, take launch: launcher.Launch, mut out: List[Action]) {
             Some(Unbuilt(take why))
         } else if let Some(take why) = invalid_words(launch) {
             Some(Spawn(take why))
+        } else if option.is_some(stream) && serving_alive(l, launch.group) {
+            Some(Held)
         } else if !supervision.claim_store(mut l.supervisor, child, old) {
             Some(Held)
         } else {
@@ -448,6 +454,7 @@ fn put_run(mut l: State, op: u64, take run: Run) {
 }
 
 fn forget(mut l: State, child: launcher.Child) -> bool {
+    let _ = map.remove(mut l.awaiting_selection, child)
     supervision.release_claim(mut l.supervisor, child)
     std.set.remove(mut l.ordered_stops, child)
 }
@@ -605,6 +612,7 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
         },
         args: take words,
         input: take input,
+        stream_listener: None,
     )
 }
 
@@ -642,7 +650,13 @@ fn resolved(mut l: State, op: u64, recipe: Bytes, n_place: u64, mut out: List[Ac
         let expected = supervision.Opening(version, store_id: serve.store_id, n_place)
         let _ = turn(mut l, Open(0, Expect(clone(run.child), expected)))
     }
-    let process = process_of(run.launch, n_place)
+    let mut process = process_of(run.launch, n_place)
+    process.stream_listener = stream_of(l, run.child)
+    if option.is_some(process.stream_listener) && option.is_some(process.pool) {
+        put_run(mut l, op, take run)
+        refuse(mut l, op, Unbuilt("a stream listener requires a dedicated process"), mut out)
+        return
+    }
     run.closed = false
     if option.is_some(process.seat) {
         run.step = OfferingJournal(take process, None, false)
@@ -1012,6 +1026,7 @@ fn note_ordered_stop(mut l: State, c: launcher.Child) {
 }
 
 fn signal_child(mut l: State, c: launcher.Child, kill: bool, mut out: List[Action]) {
+    let _ = map.remove(mut l.awaiting_selection, c)
     let signal: supervision.Signal = if kill {
         Kill
     } else {
@@ -1097,10 +1112,17 @@ fn command(
             }
         },
         HostHistory(..) => refused_command(mut out, c, "history requires a private dev open"),
-        HostStoreAccepted => if let Some(op) = target {
+        HostStoreAccepted | HostStoreAcceptedFront => if let Some(op) = target {
             for effect in turn(mut l, Open(op, CatalogAccepted(clone(c)))) {
                 if let AcceptStore(_, Some(_)) = effect {
-                    list.push(mut out, Write(op, HostStoreAccepted))
+                    if let Serving(gen) = c.role {
+                        if option.is_some(stream_of(l, c))
+                            && supervision.selected_front(l.supervisor, c.group) != Some(gen) {
+                            map.insert(mut l.awaiting_selection, clone(c), clone(command))
+                            return
+                        }
+                    }
+                    list.push(mut out, Write(op, clone(command)))
                 }
             }
         },
@@ -1128,7 +1150,6 @@ fn command(
             | runner.HostSnapshot
             | runner.HostDesk(..)
             | runner.HostDeskAt(..)
-            | runner.HostStoreAcceptedFront
             | runner.HostRows(..)
             | runner.HostHold(..)
             | runner.HostHorizonTime(..)
@@ -1605,6 +1626,16 @@ fn listener_of(l: State, g: launcher.Group) -> Option[u64] noalloc {
         }
     }
     None
+}
+
+fn stream_of(l: State, child: launcher.Child) -> Option[u64] noalloc {
+    let Serving(_) = child.role else {
+        return None
+    }
+    let Some(i) = listener_of(l, child.group) else {
+        return None
+    }
+    l.listeners[i].stream_id
 }
 
 fn listener_numbered(l: State, id: u64) -> Option[u64] noalloc {
@@ -2297,7 +2328,11 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         Command(take c, take sent) => command(mut l, take c, take sent, mut out),
         Acknowledge(take c) => supervision.record(mut l.supervisor, Acknowledged(take c)),
         SelectServing(c, cut) => if map.get(l.groups, c.group) == Some(false) {
-            let _ = supervision.select_front(mut l.supervisor, c, cut)
+            if supervision.select_front(mut l.supervisor, c, cut) {
+                if let Some(take held) = map.remove(mut l.awaiting_selection, c) {
+                    command(mut l, clone(c), take held, mut out)
+                }
+            }
             move_front(mut l, c.group, mut out)
             group_serves(mut l, c.group, mut out)
         },
@@ -3101,7 +3136,7 @@ fn write_child(
             || !launcher.send_frame(mut output, body, Never) {
             return
         }
-        if let HostStoreAccepted = command {
+        if let HostStoreAccepted | HostStoreAcceptedFront = command {
             let _ = channel.send(to, Observed(CommandWritten(op)))
         }
     }
@@ -3231,6 +3266,9 @@ fn push_text(mut body: Bytes, text: String) {
 
 fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
     let mut body: Bytes = list.new()
+    if let Some(id) = process.stream_listener {
+        std.codec.put_u64(mut body, id)
+    }
     push_text(mut body, "\(process.assembly:x)")
     push_text(mut body, process.group)
     push_text(
@@ -3271,6 +3309,9 @@ fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
             1
         },
         AnswerOnly(_) => 2,
+    }
+    if option.is_some(process.stream_listener) {
+        mode |= 16
     }
     if option.is_some(process.assets) {
         push_text(mut body, "HIRSEL_ASSETS=5")
@@ -3653,6 +3694,7 @@ pub fn serve(
                             seat: None,
                             args: list.new(),
                             input: take order,
+                            stream_listener: None,
                         )
                         match open_child(tasks, n, op, process, to) {
                             Opened(take side) => {
