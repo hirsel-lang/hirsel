@@ -1726,7 +1726,8 @@ pkg fn native_typed_body(
     trace = replace(mut w.native_trace, None)
     native_assertion_args(mut w, assertions)
     let rows = native_rows(c, ids)
-    let simplify = native_switches(m, c, rows, mut w)
+    let guarded = native_known_guards(mut w)
+    let simplify = native_switches(m, c, rows, mut w) || guarded
     let built_body = if !simplify {
         built_typed_body(take w, id, true)
     } else {
@@ -2147,6 +2148,130 @@ fn native_known_tags(mut w: Writer) -> bool {
         }
     }
     changed
+}
+
+// The block and the end of its instructions from which control enters each block.
+fn native_entries(w: Writer) -> List[List[(u32, u64)]] {
+    let mut out: List[List[(u32, u64)]] = ir.empty_list()
+    for _ in w.blocks {
+        ir.push(mut out, ir.empty_list())
+    }
+    for i in 0u64 .. list.len(w.blocks) {
+        let from: u32 = ir.narrow(i)
+        let insts = view w.blocks[i].insts
+        for k in 0u64 .. list.len(insts) {
+            if let Some(fail) = native_fail_edge(insts[k]) {
+                ir.push(mut out[int.widen(fail)], (from, k))
+            }
+        }
+        for to in native_targets(w.blocks[i].term) {
+            ir.push(mut out[int.widen(to)], (from, list.len(insts)))
+        }
+    }
+    take out
+}
+
+// What every path to the first `end` instructions of block `at` last stored in `guard`.
+fn native_guard_state(
+    w: Writer,
+    entries: List[List[(u32, u64)]],
+    guard: u32,
+    at: u32,
+    end: u64,
+    mut budget: u64,
+) -> Option[u64] {
+    let mut found: Option[u64] = None
+    let mut entered: Map[u32, bool] = map.new()
+    let mut pending: List[(u32, u64)] = [(at, end)]
+    while let Some((k, last)) = ir.pop(mut pending) {
+        let insts = view w.blocks[int.widen(k)].insts
+        let mut i = last
+        let mut held: Option[u32] = None
+        while i != 0 && held == None {
+            if budget == 0 {
+                return None
+            }
+            budget -= 1
+            i -= 1
+            if let Store(to, value) = insts[i] && to == guard {
+                held = Some(value)
+            }
+        }
+        if let Some(value) = held {
+            if i == 0 {
+                return None
+            }
+            let Const(id, bits) = insts[i - 1] else {
+                return None
+            }
+            if id != value || option.unwrap_or(found, bits) != bits {
+                return None
+            }
+            found = Some(bits)
+            continue
+        }
+        if k == 0 {
+            return None
+        }
+        if ir.map_contains(entered, k) {
+            continue
+        }
+        ir.map_insert(mut entered, k, true)
+        for from in entries[int.widen(k)] {
+            ir.push(mut pending, from)
+        }
+    }
+    found
+}
+
+// A value moved on every path to its release has nothing left to release there, so the test of
+// its guard always goes one way.
+fn native_known_guards(mut w: Writer) -> bool {
+    if map.len(w.move_guards) == 0 {
+        return false
+    }
+    let mut guards: Map[u32, bool] = map.new()
+    for (_, guard) in w.move_guards {
+        if guard != NATIVE_TEMP {
+            ir.map_insert(mut guards, guard, true)
+        }
+    }
+    let mut known: List[(u64, bool)] = ir.empty_list()
+    let entries = native_entries(w)
+    let mut budget = 256 * list.len(w.blocks)
+    for i in 0u64 .. list.len(w.blocks) {
+        let Branch(test, _, _) = w.blocks[i].term else {
+            continue
+        }
+        let insts = view w.blocks[i].insts
+        let mut k = list.len(insts)
+        while k != 0 {
+            k -= 1
+            let Load(value, from, _) = insts[k] else {
+                continue
+            }
+            if value != test {
+                continue
+            }
+            if ir.map_contains(guards, from) {
+                if let Some(bits) = native_guard_state(w, entries, from, ir.narrow(i), k, mut budget) {
+                    ir.push(mut known, (i, bits != 0))
+                }
+            }
+            break
+        }
+    }
+    for (i, held) in known {
+        if let Branch(_, yes, no) = w.blocks[i].term {
+            let to = if held {
+                edge_with(yes.target, ir.dup(yes.args))
+            } else {
+                edge_with(no.target, ir.dup(no.args))
+            }
+            w.blocks[i].term = source.closed_ops.Jump(take to)
+        }
+    }
+    !list.is_empty(known)
 }
 
 fn native_switches(
