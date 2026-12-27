@@ -1,7 +1,7 @@
 # GPT-2 training
 
 Run `bash hirsel-perf/run --rows gpt2-training` in the unpacked bundle. The rows time
-GPT-2 FP32 steps with `hirsel.ai/math`'s `gpt2` module against `train_gpt2.c` from
+GPT-2 FP32 steps with `hirsel.ai/gpt2` (in the math repository) against `train_gpt2.c` from
 [llm.c at f1e2ace](https://github.com/karpathy/llm.c/tree/f1e2ace), vendored in
 `third_party/llm.c` (MIT).
 
