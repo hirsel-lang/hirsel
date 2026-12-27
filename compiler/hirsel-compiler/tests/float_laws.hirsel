@@ -670,12 +670,15 @@ fn native_fma_matches_exact_integer_products_in_every_lane() {
 }
 
 fn compiled_packed_body(src: String) -> ir.Body {
-    let raw = clone(cost_bodies(src)[0])
+    compiled_float_graph(clone(cost_bodies(src)[0]))
+}
+
+fn compiled_float_graph(take raw: ir.Body) -> ir.Body {
     let mut work = lower.no_passes()
     match lower.compiled_body(raw, mut work, still_clock) {
         Ok(Some(take b)) => b,
         Ok(None) => raw,
-        Error(_) => fail("compiled_body failed"),
+        Error(take fault) => fail(ir.diagnostic(take fault)),
     }
 }
 
@@ -1049,6 +1052,128 @@ fn packed_float_loops_only_canonicalize_at_observable_exits() {
     }
 }
 
+fn float_loop_op(b: ir.Body, want: machine.PackOp) -> bool {
+    for t in 0u64 .. list.len(b.blocks) {
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if machine.inline_pack(b, k) != Some(want) {
+                continue
+            }
+            let mut seen: List[bool] = []
+            list.fill(mut seen, list.len(b.blocks), false)
+            let mut next: List[u64] = []
+            ir.successors(b, t, mut next)
+            while let Some(u) = list.pop(mut next) {
+                if u == t {
+                    return true
+                }
+                if !seen[u] {
+                    seen[u] = true
+                    ir.successors(b, u, mut next)
+                }
+            }
+        }
+    }
+    false
+}
+
+@test
+fn scalar_bit_round_trips_only_canonicalize_possible_nans() {
+    for (
+        width,
+        fraction,
+        one,
+        wide,
+    ) in [
+        (32u64, 0x007fffffu64, 0x3f800000u64, false),
+        (64u64, 0x000fffffffffffffu64, 0x3ff0000000000000u64, true),
+    ] {
+        let ty = "u\(width)"
+        for (
+            expr,
+            count,
+        ) in [
+            ("(x & \(fraction)\(ty)) | \(one)\(ty)", 0u64),
+            ("x & \(fraction)\(ty)", 0u64),
+            ("x | \(one)\(ty)", 1u64),
+            ("x", 1u64),
+        ] {
+            let result = if width == 32 {
+                "u64"
+            } else {
+                "u64"
+            }
+            let src = if width == 32 {
+                "fn f(x: u32) -> \(result) noalloc { int.widen(float.to_bits32(float.from_bits32(\(expr)))) }\n"
+            } else {
+                "fn f(x: u64) -> \(result) noalloc { float.to_bits64(float.from_bits64(\(expr))) }\n"
+            }
+            let b = compiled_packed_body(src)
+            assert(count_canonical_calls(b, wide) == count, graph.print(b))
+            let link = lane_image(b)
+            let payload = if wide {
+                0xfff8000000001234u64
+            } else {
+                0xffc12345u64
+            }
+            let input = payload & fraction
+            let want = if count == 1 {
+                if wide {
+                    0x7ff8000000000000u64
+                } else {
+                    0x7fc00000u64
+                }
+            } else if string.contains(expr, "|") {
+                input | one
+            } else {
+                input
+            }
+            let x = returned(execute_with(link.image, [], link.starts[0], [payload], 1000))
+            assert(x[0] == want && x[1] == 0, graph.print(b))
+        }
+    }
+}
+
+@test
+fn packed_accumulators_canonicalize_after_the_last_iteration() {
+    for (
+        ty,
+        n,
+        add,
+        canon,
+    ) in [
+        ("f32", 4u64, machine.PackAddF32, machine.PackCanonicalF32),
+        ("f64", 2u64, machine.PackAddF64, machine.PackCanonicalF64),
+    ] {
+        let v = "Simd[\(ty), \(n)]"
+        let source = "fn f(step: \(v), n: u64) -> \(v) noalloc {\n    let mut total: \(v) = simd.splat(0.0\(ty))\n    for _ in 0u64 .. n { total = simd.add(total, step) }\n    total\n}\n"
+        let b = compiled_packed_body(source)
+        assert(float_loop_op(b, add) && !float_loop_op(b, canon), graph.print(b))
+        assert(count_x86_canon_and_pack(b, canon) == (0, 1), graph.print(b))
+        let link = lane_image(b)
+        let (lo, hi, want) = if n == 4 {
+            (0xffc123457f800001u64, 0xff8000017fcabcdeu64, 0x7fc000007fc00000u64)
+        } else {
+            (0xfff8000000001234u64, 0x7ff0000000000001u64, 0x7ff8000000000000u64)
+        }
+        for trips in [0u64, 1u64, 2u64, 19u64] {
+            let x = returned(execute_with(
+                link.image,
+                [lo, hi],
+                link.starts[0],
+                [HEAP, trips],
+                1000,
+            ))
+            let bits = if trips == 0 {
+                0u64
+            } else {
+                want
+            }
+            assert(x[0] == bits && x[1] == 0 && x[2] == bits, graph.print(b))
+        }
+    }
+}
+
 @test
 fn float_payload_demand_crosses_cycles_and_stops_at_same_width_canonicalization() {
     let graph32 =
@@ -1195,6 +1320,9 @@ fn packed_stack_words_follow_frame_order_and_copy_both_halves() {
         clone(source),
         swap(source, "store a1, v2\n  store a0, v1", "store a0, v1\n  store a1, v2"),
     ] {
+        let escaping = swap(text, "v3 = read a0", "call f0 (&a0, &a1)\n  v3 = read a0")
+        let packed = compiled_float_graph(rv_finish(load(escaping)))
+        assert(float_wide_transfers(packed) == (1, 2), graph.print(packed))
         let b = with_whole_vectors(load(text))
         assert(float_wide_transfers(b) == (1, 2), graph.print(b))
         let link = lane_image(b)
@@ -1236,7 +1364,7 @@ fn straight_line_constant_stores_preserve_neighbors_aliases_and_intervening_read
     let dst = STACK_TOP - 1024
     for (x, y) in [(0u64, 0u64), (17u64, 17u64), (0u64, 42u64), (ALL, 1u64), (1u64, ALL)] {
         let text = swap(swap(source, "111", "\(x)"), "222", "\(y)")
-        let b = with_whole_vectors(load(text))
+        let b = compiled_float_graph(rv_finish(load(text)))
         assert(float_wide_transfers(b) == (0, 1), graph.print(b))
         let link = lane_image(b)
         let mut c = cpu(link.image, [], [], link.starts[0], [dst, dst + 8], 1000, 256)

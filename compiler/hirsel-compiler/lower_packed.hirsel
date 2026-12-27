@@ -83,7 +83,7 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         return pk_scalar_only(b)
     }
     pk_build(b, mut w, p)
-    let _ = pk_canonical(mut w, any_canon)
+    let _ = pk_canonical(mut w, any_canon, p.depth)
     pk_elide_masks(mut w)
     if any_canon {
         let _ = pk_elide_canonical(mut w)
@@ -98,7 +98,7 @@ fn pk_scalar_only(b: ir.Body) -> Option[ir.Body] {
         return None
     }
     let mut w = ir.dup(b)
-    let changed = pk_canonical(mut w, true)
+    let changed = pk_canonical(mut w, true, [])
     if !pk_elide_canonical(mut w) && !changed {
         return None
     }
@@ -122,78 +122,66 @@ fn pk_pair_address(b: ir.Body, a: ir.AddressId) -> bool {
     false
 }
 
-// Without a vector operation the first pair must store two constants or two loaded words.
-fn pk_copy_candidate(b: ir.Body) -> bool {
-    let mut pair = false
-    for blk in b.blocks {
-        let mut stored = false
-        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            match b.insts[k] {
-                ir.Store(address: a, ..) => {
-                    if !pk_pair_address(b, a) {
-                        stored = false
-                        continue
-                    }
-                    if stored {
-                        pair = true
-                        break
-                    }
-                    stored = true
-                }
-                ir.Read(..) | ir.Drop(..) | ir.Tick(..) => {
-                    stored = false
-                }
-                ir.Const(..)
-                    | ir.Literal(..)
-                    | ir.Binary(..)
-                    | ir.Compare(..)
-                    | ir.Place(..)
-                    | ir.Locate(..)
-                    | ir.Call(..) => {}
-            }
-        }
-        if pair {
-            break
-        }
-    }
-    if !pair {
+fn pk_may_pair(b: ir.Body, x: ir.AddressId, y: ir.AddressId) -> bool {
+    if x == y || !pk_pair_address(b, x) || !pk_pair_address(b, y) {
         return false
     }
-    let mut source: List[u8] = ir.empty_list()
-    ir.fill(mut source, int.widen(b.values), 0)
-    for inst in b.insts {
-        match inst {
-            ir.Const(result: v, ..) => {
-                source[ir.value_name(v)] = 1
-            }
-            ir.Read(result: v, address: a) if pk_pair_address(b, a) => {
-                source[ir.value_name(v)] = 2
-            }
-            ir.Literal(..)
-                | ir.Binary(..)
-                | ir.Compare(..)
-                | ir.Place(..)
-                | ir.Read(..)
-                | ir.Locate(..)
-                | ir.Store(..)
-                | ir.Drop(..)
-                | ir.Tick(..)
-                | ir.Call(..) => {}
+    let a = b.addresses[int.widen(x.id)].base
+    let c = b.addresses[int.widen(y.id)].base
+    if let (ir.SlotBase(l), ir.SlotBase(h)) = (a, c) {
+        return int.widen::[u32, u64](l.id) + 1 == int.widen(h.id)
+            || int.widen::[u32, u64](h.id) + 1 == int.widen(l.id)
+    }
+    a == c
+}
+
+fn pk_copy_sources(b: ir.Body) -> List[u64] {
+    let mut source: List[u64] = []
+    ir.fill(mut source, int.widen(b.values), PR_NONE)
+    for inst in view b.insts {
+        if let ir.Const(result: v, ..) = inst {
+            source[ir.value_name(v)] = PR_NONE - 1
+        } else if let ir.Read(result: v, address: a) = inst {
+            source[ir.value_name(v)] = int.widen(a.id)
         }
     }
-    for blk in b.blocks {
-        let mut last = 0u8
+    take source
+}
+
+// Without a vector operation the first pair must store two constants or two loaded words.
+fn pk_copy_candidate(b: ir.Body) -> bool {
+    if list.len(b.addresses) < 2 {
+        return false
+    }
+    let mut sources: Option[List[u64]] = None
+    for blk in view b.blocks {
+        let mut last: Option[(ir.AddressId, ir.ValueId)] = None
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
             match b.insts[k] {
-                ir.Store(value: v, ..) => {
-                    let kind = source[ir.value_name(v)]
-                    if kind != 0 && kind == last {
-                        return true
+                ir.Store(address: a, value: v) => {
+                    if let Some((prev, u)) = last && pk_may_pair(b, prev, a) {
+                        if option.is_none(view sources) {
+                            sources = Some(pk_copy_sources(b))
+                        }
+                        if let Some(table) = view sources {
+                            let x = table[ir.value_name(u)]
+                            let y = table[ir.value_name(v)]
+                            if x == PR_NONE - 1 && y == x
+                                || x < list.len(b.addresses)
+                                    && y < list.len(b.addresses)
+                                    && pk_may_pair(
+                                        b,
+                                        ir.AddressId(id: ir.narrow(x)),
+                                        ir.AddressId(id: ir.narrow(y)),
+                                    ) {
+                                return true
+                            }
+                        }
                     }
-                    last = kind
+                    last = Some((a, v))
                 }
                 ir.Read(..) | ir.Drop(..) | ir.Tick(..) => {
-                    last = 0
+                    last = None
                 }
                 ir.Const(..)
                     | ir.Literal(..)
@@ -1625,7 +1613,87 @@ fn pk_nan_use(
     (0, false)
 }
 
-fn pk_nan_demand(w: ir.Body) -> List[u8] {
+fn pk_seed_width(bits: u64) -> u8 {
+    let mut width = 0u8
+    if check.float_from_bits(64, bits) == bits {
+        width = PK_NAN64
+    }
+    let lo = bits & 0xffffffff
+    let hi = bits >> 32
+    if check.float_from_bits(32, lo) == lo && check.float_from_bits(32, hi) == hi {
+        width = width | PK_NAN32
+    }
+    width
+}
+
+// An exit can also be taken on the first test. Every incoming word must either
+// owe the same normalization or already be unchanged by it.
+fn pk_loop_sources(
+    w: ir.Body,
+    depth: List[u64],
+    def: List[u64],
+    consts: List[Option[u64]],
+) -> List[(u64, u8)] {
+    if !list.contains(depth, 1) {
+        return []
+    }
+    let mut source: List[(u64, u8)] = []
+    ir.fill(mut source, ir.names(w), (0, 0))
+    for t in 0u64 .. list.len(w.blocks) {
+        let r = w.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            let Some(op) = machine.inline_pack(w, k) else {
+                continue
+            }
+            let ir.Call(call: c) = w.insts[k] else {
+                continue
+            }
+            let row = w.calls[int.widen(c.id)]
+            let x = ir.value_name(w.pool[int.widen(row.results.start)])
+            if let Some(wide) = machine.pack_math(op) {
+                source[x] = (depth[t], pk_nan_width(wide))
+            } else if op == machine.PackZero {
+                source[x] = (0, PK_NAN_BOTH)
+            } else if op == machine.PackJoin {
+                if let (Some(a), Some(b)) = (consts[pk_arg(w, row, 0)], consts[pk_arg(w, row, 1)]) {
+                    source[x] = (0, pk_seed_width(a) & pk_seed_width(b))
+                }
+            } else if let Some(bits) = pk_repeated_bits(w, def, consts, x) {
+                source[x] = (0, pk_seed_width(bits))
+            }
+        }
+        for i in int.widen(w.blocks[t].params.start) .. ir.end(w.blocks[t].params) {
+            source[ir.value_name(w.pool[i])] = (0, PK_NAN_BOTH)
+        }
+    }
+    for e in w.edges {
+        let t: u64 = int.widen(e.target.id)
+        for j in 0u64 .. int.widen(e.args.len) {
+            let x = ir.value_name(w.pool[int.widen(e.args.start) + j])
+            let d = ir.value_name(ir.param(w, t, j))
+            if d == x {
+                continue
+            }
+            if def[x] == PR_NONE {
+                source[d] = (0, 0)
+                continue
+            }
+            let (level, width) = source[d]
+            source[d] = (order.max(level, source[x].0), width & source[x].1)
+        }
+    }
+    take source
+}
+
+type PkExit: plain {
+    block: u64,
+    inst: u64,
+    value: u64,
+    width: u8,
+    via: u64
+}
+
+fn pk_nan_demand(w: ir.Body, depth: List[u64], mut exits: List[PkExit]) -> List[u8] {
     let n = ir.names(w)
     let mut def: List[u64] = []
     let mut consts: List[Option[u64]] = []
@@ -1649,18 +1717,42 @@ fn pk_nan_demand(w: ir.Body) -> List[u8] {
     }
     let mut uses: List[u64] = []
     let mut defs: List[u64] = []
-    for k in 0u64 .. list.len(w.insts) {
-        ir.clear(mut uses)
-        ir.clear(mut defs)
-        ir.operands(w, w.insts[k], mut uses, mut defs)
-        if list.is_empty(uses) {
-            continue
-        }
-        let (lanes, carries) = pk_nan_use(w, k, def, consts, uses)
-        for x in uses {
-            show[x] = show[x] | (PK_NAN_BOTH ^ lanes)
-            if carries {
-                ir.push(mut inputs[defs[0]], x)
+    let source = pk_loop_sources(w, depth, def, consts)
+    for t in 0u64 .. list.len(w.blocks) {
+        let r = w.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(w, w.insts[k], mut uses, mut defs)
+            if list.is_empty(uses) {
+                continue
+            }
+            let (lanes, carries) = pk_nan_use(w, k, def, consts, uses)
+            for x in uses {
+                if let ir.Store(..)
+                    | ir.Call(
+                        ..,
+                    ) = w.insts[
+                    k
+                ] && !list.is_empty(source) && source[x].0 > depth[t] && source[x].1 != 0 {
+                    let width = source[x].1
+                    if lanes & width == 0 || carries {
+                        let via = if lanes & width != 0 {
+                            defs[0]
+                        } else {
+                            PR_NONE
+                        }
+                        ir.push(
+                            mut exits,
+                            PkExit(block: t, inst: k, value: x, width: width, via: via),
+                        )
+                    }
+                    continue
+                }
+                show[x] = show[x] | (PK_NAN_BOTH ^ lanes)
+                if carries {
+                    ir.push(mut inputs[defs[0]], x)
+                }
             }
         }
     }
@@ -1706,7 +1798,54 @@ fn pk_nan_demand(w: ir.Body) -> List[u8] {
     take show
 }
 
-fn pk_canonical(mut w: ir.Body, scalar: bool) -> bool {
+fn pk_normalize(mut w: ir.Body, raw: ir.ValueId, result: ir.ValueId, wide: bool) -> ir.Inst {
+    let op = if wide {
+        machine.PackCanonicalF64
+    } else {
+        machine.PackCanonicalF32
+    }
+    let callee = pk_name(mut w, op)
+    pk_call(mut w, callee, [raw], result)
+}
+
+fn pk_exit_calls(
+    mut w: ir.Body,
+    exits: List[PkExit],
+    show: List[u8],
+) -> List[(u64, ir.Inst, ir.Origin)] {
+    let mut calls: List[(u64, ir.Inst, ir.Origin)] = []
+    let mut made: Map[(u64, u64), ir.ValueId] = map.new()
+    for e in exits {
+        if show[e.value] & e.width != 0 || e.via != PR_NONE && show[e.via] & e.width == 0 {
+            continue
+        }
+        let raw = value_of(e.value)
+        let key = (e.block, e.value)
+        let result = if let Some(v) = ir.map_get(made, key) {
+            v
+        } else {
+            let v = fresh_value(mut w)
+            w.packed.len += 1
+            let inst = pk_normalize(mut w, raw, v, e.width == PK_NAN64)
+            ir.push(mut calls, (e.block, inst, w.origins[e.inst]))
+            ir.map_insert(mut made, key, v)
+            v
+        }
+        if let ir.Store(address: a, ..) = w.insts[e.inst] {
+            w.insts[e.inst] = ir.Store(address: a, value: result)
+        } else if let ir.Call(call: c) = w.insts[e.inst] {
+            let args = w.calls[int.widen(c.id)].args
+            for i in int.widen(args.start) .. ir.end(args) {
+                if let ir.ByValue(v) = w.args[i] && v == raw {
+                    w.args[i] = ir.ByValue(result)
+                }
+            }
+        }
+    }
+    take calls
+}
+
+fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
     let mut math = false
     let mut sites: List[(u64, bool)] = []
     for k in 0u64 .. list.len(w.insts) {
@@ -1725,7 +1864,9 @@ fn pk_canonical(mut w: ir.Body, scalar: bool) -> bool {
     if !math && list.is_empty(sites) {
         return false
     }
-    let show = pk_nan_demand(w)
+    let mut exits: List[PkExit] = []
+    let show = pk_nan_demand(w, depth, mut exits)
+    let calls = pk_exit_calls(mut w, exits, show)
     let mut changed = false
     if !list.is_empty(sites) {
         let mut to: List[u64] = []
@@ -1752,12 +1893,21 @@ fn pk_canonical(mut w: ir.Body, scalar: bool) -> bool {
     if !math {
         return changed
     }
+    let mut next = 0u64
     let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts))
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts))
     for t in 0u64 .. list.len(w.blocks) {
         let start = list.len(insts)
         let r = w.blocks[t].insts
+        let first = pk_first(w, t)
         for k in int.widen(r.start) .. ir.end(r) {
+            if k == first {
+                while next < list.len(calls) && calls[next].0 == t {
+                    ir.push(mut insts, calls[next].1)
+                    ir.push(mut origins, calls[next].2)
+                    next += 1
+                }
+            }
             ir.push(mut insts, w.insts[k])
             ir.push(mut origins, w.origins[k])
             let Some(op) = machine.inline_pack(w, k) else {
@@ -1774,17 +1924,10 @@ fn pk_canonical(mut w: ir.Body, scalar: bool) -> bool {
             if show[ir.value_name(result)] & pk_nan_width(wide) == 0 {
                 continue
             }
-            let raw = ir.ValueId(id: w.values)
-            w.values += 1
+            let raw = fresh_value(mut w)
             w.packed.len += 1
             w.pool[at] = raw
-            let op = if wide {
-                machine.PackCanonicalF64
-            } else {
-                machine.PackCanonicalF32
-            }
-            let callee = pk_name(mut w, op)
-            ir.push(mut insts, pk_call(mut w, callee, [raw], result))
+            ir.push(mut insts, pk_normalize(mut w, raw, result, wide))
             ir.push(mut origins, w.origins[k])
         }
         w.blocks[t].insts = pk_range(start, list.len(insts))
