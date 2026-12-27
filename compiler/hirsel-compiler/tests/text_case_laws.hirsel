@@ -144,3 +144,261 @@ fn native_radix_digits_lower_without_interpolation() -> Result[(), ()] {
     assert(rn_gave(alone, 61, ""))
     Ok(())
 }
+
+fn block_has_call(body: ir.Body, idx: u64) -> bool {
+    let blk = view body.blocks[idx]
+    for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+        if let ir.Call(..) = body.insts[k] {
+            return true
+        }
+    }
+    false
+}
+
+fn call_free_cycle(body: ir.Body) -> bool {
+    let n = list.len(body.blocks)
+    let mut state: List[u8] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut state, 0u8)
+    }
+    let mut stack: List[(u64, u64)] = ir.empty_list()
+    for start in 0u64 .. n {
+        if state[start] != 0 || block_has_call(body, start) {
+            continue
+        }
+        state[start] = 1
+        ir.push(mut stack, (start, 0u64))
+        while !list.is_empty(stack) {
+            let top = list.len(stack) - 1
+            let (u, step) = stack[top]
+            let mut next_block: Option[u64] = None
+            match body.blocks[u].term {
+                ir.Jump(e) => if step == 0 {
+                    next_block = Some(int.widen(body.edges[int.widen(e.id)].target.id))
+                },
+                ir.Branch(yes: y, no: no, ..) => if step == 0 {
+                    next_block = Some(int.widen(body.edges[int.widen(y.id)].target.id))
+                } else if step == 1 {
+                    next_block = Some(int.widen(body.edges[int.widen(no.id)].target.id))
+                },
+                ir.Switch(arms: arms, otherwise: ow, ..) => {
+                    let count: u64 = int.widen(arms.len)
+                    if step < count {
+                        let arm = body.arms[int.widen(arms.start) + step]
+                        next_block = Some(int.widen(body.edges[int.widen(arm.edge.id)].target.id))
+                    } else if step == count {
+                        next_block = Some(int.widen(body.edges[int.widen(ow.id)].target.id))
+                    }
+                }
+                ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => {}
+            }
+            if let Some(v) = next_block {
+                stack[top] = (u, step + 1)
+                if !block_has_call(body, v) {
+                    if state[v] == 1 {
+                        return true
+                    }
+                    if state[v] == 0 {
+                        state[v] = 1
+                        ir.push(mut stack, (v, 0u64))
+                    }
+                }
+            } else {
+                state[u] = 2
+                let _ = list.pop(mut stack)
+            }
+        }
+    }
+    false
+}
+
+fn has_variable_or_checked_shr(body: ir.Body) -> bool {
+    let mut is_const: List[bool] = list.with_capacity(list.len(body.insts) + 64)
+    for inst in body.insts {
+        if let ir.Const(result: r, ..) = inst {
+            let id: u64 = int.widen(r.id)
+            while list.len(is_const) <= id {
+                ir.push(mut is_const, false)
+            }
+            is_const[id] = true
+        }
+    }
+    for inst in body.insts {
+        if let ir.Binary(op: ir.Shr, right: r, fail: f, ..) = inst {
+            let id: u64 = int.widen(r.id)
+            if f != None || id >= list.len(is_const) || !is_const[id] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@test
+fn push_char_native_mir_has_inline_fast_path_without_shift_loop() -> Result[(), ()] {
+    let src =
+        #|fn push_loop(n: u64, c: char) -> u64 {
+        #|    let mut s = string.with_capacity(4 * n)
+        #|    for _ in 0u64 .. n {
+        #|        string.push_char(mut s, c)
+        #|    }
+        #|    string.byte_len(s)
+        #|}
+        #|fn main() -> u64 { push_loop(4, 'é') }
+        #|
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(src))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("unread")
+    }
+    let mut m = take parsed
+    let Ok(take c) = check.check(mut m) else {
+        fail("check")
+    }
+    let bodies = native.bodies(m, c, member.X86_64Linux) ?=> |_| ()
+    let mut checked = false
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if check.spelled(m, f.name, "push_loop") {
+            assert(call_free_cycle(bodies[i]))
+            assert(!has_variable_or_checked_shr(bodies[i]))
+            let reserves = count_calls(bodies[i], "list_reserve")
+            assert(reserves >= 1 && reserves <= 3)
+            checked = true
+        }
+    }
+    assert(checked)
+    Ok(())
+}
+
+@test
+fn push_char_utf8_boundaries_and_capacity_edges_native_and_closed() -> Result[(), ()] {
+    let shared_body =
+        #|fn expected_all() -> Bytes {
+        #|    b"\x00\x7f\xc2\x80\xc3\xa9\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf\xee\x80\x80\xef\xbf\xbf\xf0\x90\x80\x80\xf0\x9f\x98\x80\xf4\x8f\xbf\xbf"
+        #|}
+        #|fn check_edge(code: u32, width: u64, expected: Bytes) -> bool {
+        #|    let ch = option.unwrap(char.from_u32(code))
+        #|    let mut exact = string.with_capacity(4 + width)
+        #|    let cap_exact = list.capacity(string.as_bytes(exact))
+        #|    let pad = cap_exact - width
+        #|    for _ in 0u64 .. pad { string.push_char(mut exact, 'x') }
+        #|    string.push_char(mut exact, ch)
+        #|    if list.capacity(string.as_bytes(exact)) != cap_exact { return false }
+        #|    let eb = string.as_bytes(exact)
+        #|    if list.len(eb) != cap_exact { return false }
+        #|    for j in 0u64 .. width {
+        #|        if eb[pad + j] != expected[j] { return false }
+        #|    }
+        #|    if width > 1 {
+        #|        let mut short = string.with_capacity(4 + width)
+        #|        let cap_short = list.capacity(string.as_bytes(short))
+        #|        let fill = cap_short - (width - 1)
+        #|        for _ in 0u64 .. fill { string.push_char(mut short, 'y') }
+        #|        string.push_char(mut short, ch)
+        #|        let sb = string.as_bytes(short)
+        #|        if list.len(sb) != fill + width { return false }
+        #|        if list.capacity(sb) < fill + width { return false }
+        #|        for j in 0u64 .. width {
+        #|            if sb[fill + j] != expected[j] { return false }
+        #|        }
+        #|    }
+        #|    true
+        #|}
+        #|fn check_all_boundaries() -> bool {
+        #|    let codes: List[u32] = [
+        #|        0x00, 0x7F, 0x80, 0xE9, 0x7FF,
+        #|        0x800, 0xD7FF, 0xE000, 0xFFFF,
+        #|        0x10000, 0x1F600, 0x10FFFF,
+        #|    ]
+        #|    let want = expected_all()
+        #|    let mut from_empty = string.new()
+        #|    for code in codes {
+        #|        string.push_char(mut from_empty, option.unwrap(char.from_u32(code)))
+        #|    }
+        #|    if string.as_bytes(from_empty) != want { return false }
+        #|    let mut from_zero = string.with_capacity(0)
+        #|    for code in codes {
+        #|        string.push_char(mut from_zero, option.unwrap(char.from_u32(code)))
+        #|    }
+        #|    if string.as_bytes(from_zero) != want { return false }
+        #|    let mut from_lit = ""
+        #|    for code in codes {
+        #|        string.push_char(mut from_lit, option.unwrap(char.from_u32(code)))
+        #|    }
+        #|    if string.as_bytes(from_lit) != want { return false }
+        #|    let orig = "hello"
+        #|    let mut lit2 = "hello"
+        #|    string.push_char(mut lit2, 'é')
+        #|    if lit2 != "helloé" || orig != "hello" { return false }
+        #|    let mut short_lit = "hello"
+        #|    string.truncate(mut short_lit, 2)
+        #|    string.push_char(mut short_lit, '!')
+        #|    string.push_char(mut short_lit, '😀')
+        #|    if short_lit != "he!😀" || orig != "hello" { return false }
+        #|    if !check_edge(0x7F, 1, b"\x7f") { return false }
+        #|    if !check_edge(0xE9, 2, b"\xc3\xa9") { return false }
+        #|    if !check_edge(0xD7FF, 3, b"\xed\x9f\xbf") { return false }
+        #|    if !check_edge(0x10FFFF, 4, b"\xf4\x8f\xbf\xbf") { return false }
+        #|    true
+        #|}
+        #|
+    let native_src = ir.cat2(
+        shared_body,
+        "fn main() -> u64 { if check_all_boundaries() { 42 } else { 1 } }\n",
+    )
+    assert(rn_gave(native_src, 42, ""))
+    let guest_src = ir.cat2(
+        "pub fn run(_b: Bytes) -> Bytes { if check_all_boundaries() { b\"ok\" } else { b\"bad\" } }\n",
+        shared_body,
+    )
+    let code = match compiled_guest(guest_src) {
+        Ok(take code) => take code,
+        Error(why) => match why {
+            closed.Admission(g) => match g {
+                pack_export.Code(msg) => fail("lower guest Admission(\(msg))"),
+                pack_export.MissingBody(id) => fail("lower guest MissingBody(\(id))"),
+                pack_export.MissingPath(id) => fail("lower guest MissingPath(\(id))"),
+            },
+            closed.Entry(e) => fail("lower guest Entry(\(e))"),
+            closed.Layout(l) => fail("lower guest Layout(\(l))"),
+            closed.Mode(mo) => fail("lower guest Mode(\(mo))"),
+            closed.Expression(x) => fail("lower guest Expression(\(x))"),
+            closed.Unbound(u) => fail("lower guest Unbound(\(u))"),
+            closed.Refused(r) => fail("lower guest Refused(\(r))"),
+            closed.Host(h) => fail("lower guest Host(\(h))"),
+        },
+    }
+    let Ok(g) = evaluator.hook_ops.guest(take code) else {
+        fail("open guest")
+    }
+    let res = evaluator.hook_ops.evaluate(g, b"", 500000, 1048576)
+    assert(res.outcome == Ok(b"ok"))
+    let budget_src =
+        #|pub fn run(b: Bytes) -> Bytes {
+        #|    let mut s = string.with_capacity(8)
+        #|    for i in 0u64 .. list.len(b) {
+        #|        let ch = if b[i] == 0 { 'a' } else if b[i] == 1 { 'é' } else { '😀' }
+        #|        string.push_char(mut s, ch)
+        #|    }
+        #|    string.into_bytes(take s)
+        #|}
+        #|
+    let Ok(take bcode) = compiled_guest(budget_src) else {
+        fail("lower budget")
+    }
+    let Ok(bg) = evaluator.hook_ops.guest(take bcode) else {
+        fail("open budget")
+    }
+    let fits = evaluator.hook_ops.evaluate(bg, b"\x00\x01\x02", 500000, 1048576)
+    let base = evaluator.hook_ops.evaluate(bg, b"\x00\x00\x00", 500000, 1048576)
+    assert(fits.outcome == Ok(b"a\xc3\xa9\xf0\x9f\x98\x80"))
+    assert(base.outcome == Ok(b"aaa"))
+    assert(fits.peak == base.peak)
+    let grows = evaluator.hook_ops.evaluate(bg, b"\x02\x02\x02", 500000, 1048576)
+    assert(grows.outcome == Ok(b"\xf0\x9f\x98\x80\xf0\x9f\x98\x80\xf0\x9f\x98\x80"))
+    assert(grows.peak > base.peak)
+    let refused = evaluator.hook_ops.evaluate(bg, b"\x02\x02\x02", grows.spent, grows.peak - 1)
+    assert(refused.outcome == Error(Capacity))
+    Ok(())
+}
