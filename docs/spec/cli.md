@@ -914,7 +914,7 @@ allowed template.
 
 For a Fleet root, or an App member on a Fleet founder, held at `registration`, run
 `hirsel fleet review --group NAME --registration OP --place P --node N` and keep its
-`request_id`. Choose a free place number: the review refuses one that the node already
+`request_id`. Choose a free place number: the review refuses one that any host already
 serves, because an approved registration cannot be reviewed again. Approve the checked registration with `hirsel op decide OP --approve DIGEST`
 without `--revision`. This admission returns when the group needs its seat. Send it with
 `hirsel fleet place --request-id ID`, then use `hirsel op get OP --wait` to follow the

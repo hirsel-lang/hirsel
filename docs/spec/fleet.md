@@ -1067,6 +1067,9 @@ can request local founder placement, which also verifies its Catalog attestation
   root. The catalog refuses to approve the stage until a review covers the request. Once a
   review covers it, the next decide runs the Store wait and records the admission.
   `hirsel fleet review --group G --registration OP --place P --node N` reads that hold,
+  asks the controller for its members and for Place P, and refuses a node that is no member
+  or is draining and a Place that any host serves. N may be any other member, also one that
+  never had the App. The command
   builds the one-child, one-seat review whose parent is a fresh request ID, saves the seat
   next to the operation receipt and sends the pinned `ReviewPlacementAsk`. The operator
   then approves the registration with `hirsel op decide` and sends the saved seat with
@@ -1074,8 +1077,8 @@ can request local founder placement, which also verifies its Catalog attestation
   The new `PlacementAsk` must be pinned and come from the approving principal. It carries
   `review = Some(control, parent, P0)`, exactly the catalog's stamps and `allowed = [node]`.
   The SHA-256 of its canonical encoding, taken with `review = None`, must equal the seat's
-  command digest. Every child must be admitted, and a remote child or target is refused
-  until admission attestations exist. Moves carry no review.
+  command digest. Every child must be admitted, and a child or target of
+  another Catalog is refused until admission attestations exist. Moves carry no review.
   The controller commits a verdict for the 16-byte request ID. Repeating the same
   command returns that verdict, including a refusal. Reusing the ID with different
   fields returns a conflict. The Placements the controller reads in one turn commit in
