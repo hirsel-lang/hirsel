@@ -1065,7 +1065,7 @@ covering the bound endpoint. HTTP continues to use `deploy.listen`.
 Use `--set deploy.memory_bytes.MEMBER=BYTES` to set the release allowance for an App member or a
 standalone package's full name. Dev uses the same setting and checked declaration. `deploy.target` selects an explicit
 target triple. `deploy.arguments` takes a JSON array of additional host-local arguments.
-Deploy adds `--origin {origin}` to them. At each start the host's launcher replaces an argument that
+Deploy adds `--origin {origin}`<!-- doc-ref: external --> to them. At each start the host's launcher replaces an argument that
 is exactly `{origin}` with `http://` and the address the Place's HTTP listener is bound to.
 
 The host reports either an existing predecessor or an absent group at its last observed incarnation.
@@ -3125,7 +3125,7 @@ so it reuses whatever an earlier attempt published.
 ## Resident workspace checkers
 
 Local `check`, `test`, and compatible `build` requests may reuse a
-`--resident-workspace` checker. Hirsel keeps a per-user registry below the cache
+resident workspace checker. Hirsel keeps a per-user registry below the cache
 directory and evicts the longest-idle workspace checker before exceeding the
 default cap of four. Publisher daemons use a separate key and are never evicted.
 
