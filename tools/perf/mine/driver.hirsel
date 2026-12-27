@@ -5,12 +5,8 @@ pub type MineSweepRequest: codec {
     hosts_override: Option[List[String]],
     max_concurrency: u64,
     target_wall_budget_s: u64,
-    dry_run: bool,
-    plan_only: bool,
     include_cross_isa: bool,
     cross_isa_out_dir: String,
-    min_rounds: u64,
-    max_mad: f64,
 }
 
 pub type MineSweepPlan: codec {
@@ -18,8 +14,6 @@ pub type MineSweepPlan: codec {
     selected_workloads: List[manifest.Workload],
     fanout: fanout.FanoutPlan,
     cross_isa: List[cross_isa.CrossIsaCommand],
-    min_rounds: u64,
-    max_mad: f64,
 }
 
 pub fn default_sweep_request(kit_path: String, base_kit: String) -> MineSweepRequest {
@@ -30,12 +24,8 @@ pub fn default_sweep_request(kit_path: String, base_kit: String) -> MineSweepReq
         hosts_override: None,
         max_concurrency: 4u64,
         target_wall_budget_s: fanout.DEFAULT_WALL_BUDGET_S,
-        dry_run: false,
-        plan_only: false,
         include_cross_isa: true,
         cross_isa_out_dir: "$HOME/.cache/hirsel-scratch/mine-cross-isa",
-        min_rounds: interleave.MIN_INTERLEAVED_ROUNDS,
-        max_mad: interleave.DEFAULT_MAX_MAD,
     )
 }
 
@@ -45,12 +35,6 @@ pub fn plan_sweep(
     reserved_text: String,
     now_epoch: u64,
 ) -> Result[MineSweepPlan, String] {
-    if req.min_rounds < interleave.MIN_INTERLEAVED_ROUNDS {
-        return Error("min_rounds \(req.min_rounds) must be >= \(interleave.MIN_INTERLEAVED_ROUNDS)")
-    }
-    if req.max_mad <= 0.0 || req.max_mad > 0.25 {
-        return Error("max_mad must be in (0.0, 0.25]")
-    }
     let selected = manifest.filter_workloads(portfolio, req.workloads)?
     let f_req = fanout.FanoutRequest(
         kit_path: clone(req.kit_path),
@@ -59,8 +43,6 @@ pub fn plan_sweep(
         hosts_override: clone(req.hosts_override),
         max_concurrency: req.max_concurrency,
         target_wall_budget_s: req.target_wall_budget_s,
-        dry_run: req.dry_run,
-        plan_only: req.plan_only,
     )
     let f_plan = fanout.plan_fanout(f_req, reserved_text, now_epoch)?
     let x_cmds = if req.include_cross_isa {
@@ -73,16 +55,12 @@ pub fn plan_sweep(
         selected_workloads: selected,
         fanout: f_plan,
         cross_isa: x_cmds,
-        min_rounds: req.min_rounds,
-        max_mad: req.max_mad,
     ))
 }
 
 pub fn render_sweep_plan(plan: MineSweepPlan) -> String {
     let mut out = fanout.render_plan_summary(plan.fanout)
-    string.push(
-        mut out, "interleaved: min_rounds=\(plan.min_rounds) max_mad=\(plan.max_mad) cross_isa_tasks=\(list.len(plan.cross_isa))\n",
-    )
+    string.push(mut out, "cross_isa_tasks=\(list.len(plan.cross_isa))\n")
     for c in plan.cross_isa {
         let exec_tag = if c.requires_execution {
             "exec-digest"
@@ -94,51 +72,115 @@ pub fn render_sweep_plan(plan: MineSweepPlan) -> String {
     out
 }
 
-pub fn guard_kit_roll[C](
-    ctx: C,
-    old_kit_sha: String,
-    new_kit_sha: String,
-    commits_old_to_new: List[String],
-    baseline: List[digest_guard.WorkloadObservation],
-    candidate: List[digest_guard.WorkloadObservation],
-    dry_run: bool,
-    probe_commit: fn(C, String, String) -> digest_guard.BisectProbeOutcome,
-    run_revert: fn(C, String, List[String]) -> Result[String, String],
-) -> digest_guard.GuardAction {
-    digest_guard.evaluate_and_guard(
-        ctx,
-        old_kit_sha,
-        new_kit_sha,
-        commits_old_to_new,
-        baseline,
-        candidate,
-        dry_run,
-        probe_commit,
-        run_revert,
-    )
-}
-
 pub fn mine(
+    root: Dir,
     req: MineSweepRequest,
     reserved_text: String,
     now_epoch: u64,
-) -> Result[MineSweepPlan, String] {
-    plan_sweep(manifest.default_portfolio()?, req, reserved_text, now_epoch)
+) -> Result[MineSweepPlan, String] waits {
+    plan_sweep(manifest.load_portfolio(root)?, req, reserved_text, now_epoch)
 }
 
-pub fn mine_veins(
-    ctx: veins.Host,
-    root: Dir,
-    n1: u64,
-    n2: u64,
-) -> Result[veins.Roll, String] waits {
-    veins.run(ctx, root, n1, n2)
+pub type Trial {
+    before: u64,
+    variant: u64,
+    after: u64,
+    control: bool,
 }
 
-pub fn mine_graph_c(
-    ctx: veins.Host,
-    profiles: List[graph_c_sweep.HotFunction],
-    load1_milli: u64,
-) -> Result[graph_c_sweep.Report, String] waits {
-    graph_c_sweep.run(ctx, profiles, load1_milli)
+pub type Evaluation {
+    reading: runners.bracket.Reading,
+    calibration: runners.bracket.Reading,
+    drift: f64,
+    noise: f64,
+    verdict: runners.bracket.Verdict,
+}
+
+pub fn evaluate(samples: List[Trial], figures: u64) -> Result[Evaluation, String] {
+    let mut aa: List[(u64, u64, u64)] = []
+    let mut ab: List[(u64, u64, u64)] = []
+    let mut parents: List[u64] = []
+    for t in samples {
+        if t.before == 0 || t.variant == 0 || t.after == 0 {
+            return Error("missing counters")
+        }
+        let row = (t.before, t.variant, t.after)
+        if t.control {
+            list.push(mut aa, row)
+        } else {
+            list.push(mut ab, row)
+        }
+        list.push(mut parents, t.before)
+        list.push(mut parents, t.after)
+    }
+    let n = list.len(ab)
+    if list.len(aa) != n
+        || n > runners.bracket.ROUNDS_MAX
+        || figures == 0
+        || runners.bracket.rank(n, 0.05 / float.from_int(figures)) == None {
+        return Error("insufficient balanced A/A and A/B rounds")
+    }
+    let calibration = runners.bracket.paired(aa, true, figures)
+    let reading = runners.bracket.paired(ab, false, figures)
+    let half = list.len(parents) / 2
+    let early = option.unwrap(runners.bracket.level(list.slice(parents, 0, half))).p50
+    let late = option.unwrap(runners.bracket.level(list.slice(parents, half, list.len(parents))))
+        .p50
+    let drift = float.abs(std.float.ln(float.from_int(late) / float.from_int(early)))
+    let mut noise = drift
+    for v in [
+        reading.control,
+        calibration.control,
+        float.abs(calibration.low),
+        float.abs(calibration.high),
+    ] {
+        if v > noise {
+            noise = v
+        }
+    }
+    let verdict = if calibration.verdict != runners.bracket.Same {
+        runners.bracket.Inconclusive(runners.bracket.Twins)
+    } else if float.abs(reading.delta) <= drift && drift > 0.0 {
+        runners.bracket.Inconclusive(runners.bracket.Drift)
+    } else if (reading.verdict == runners.bracket.Faster && -reading.high <= noise)
+        || (reading.verdict == runners.bracket.Slower && reading.low <= noise) {
+        runners.bracket.Inconclusive(runners.bracket.ParentNoise)
+    } else {
+        clone(reading.verdict)
+    }
+    Ok(Evaluation(reading, calibration, drift, noise, verdict))
+}
+
+pub fn bracketed[L](
+    layouts: List[L],
+    seed: u64,
+    rounds: u64,
+    figures: u64,
+    measure: scoped fn(L, bool) -> Result[u64, String] waits,
+) -> Result[Evaluation, String] waits {
+    let count = list.len(layouts)
+    if count == 0
+        || count > runners.bracket.ROUNDS_MAX
+        || rounds == 0
+        || rounds > runners.bracket.ROUNDS_MAX / count {
+        return Error("invalid bracket geometry")
+    }
+    let mut samples: List[Trial] = []
+    for layout in layouts {
+        let _ = measure(layout, false)?
+        let _ = measure(layout, true)?
+    }
+    for round in 1u64 .. rounds + 1 {
+        let order = runners.bracket.block(seed, round, 2 * count)
+        for i in 0u64 .. 2 * count {
+            let arm = order[2 * i + 1] - 1
+            let layout = view layouts[arm / 2]
+            let control = arm % 2 == 0
+            let before = measure(layout, false)?
+            let variant = measure(layout, !control)?
+            let after = measure(layout, false)?
+            list.push(mut samples, Trial(before, variant, after, control))
+        }
+    }
+    evaluate(samples, figures)
 }

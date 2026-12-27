@@ -1,59 +1,82 @@
 pub const RETIRE_PPM: u64 = 1080000
 
-pub const REGRESSION_PPM: u64 = 1150000
+pub const REPEATS: u64 = 7
 
 pub const TARGET_NS: u64 = 10000000000
 
-pub type Repro: codec + key + send {
+pub type State: codec + key + send = Open | RetiredToRegressionGuard
+
+pub type TargetCpu: codec + key + send = BaselineX64 | X64V3
+
+pub type Origin: codec + key + send {
+    workload_id: String,
+    workload_entry: String,
+    reproduce: String,
+}
+
+pub type Baseline: codec + key + send {
     id: String,
-    workloads: List[String],
+    origins: List[Origin],
+    compiler_revision: String,
+    peer_compiler: String,
+    target_cpu: TargetCpu,
+    geometry_sha256: String,
+    n1: u64,
+    n2: u64,
+    n3: u64,
+    ordered_stdout: List[String],
+    insn_ratio_ppm: u64,
+    cycle_ratio_ppm: u64,
+    state: State,
+}
+
+pub type Repro: codec + key + send {
+    baseline: Baseline,
     source: String,
     twin: String,
 }
 
-fn attribution(source: String) -> Result[List[String], String] {
-    let Some((line, _)) = string.next_line(string.trim(source), 0) else {
-        return Error("empty source")
-    }
-    let Some(comment) = string.strip_prefix(line, "// ") else {
-        return Error("missing workload comment")
-    }
-    let Some((prefix, detail)) = string.split_once(comment, ".") else {
-        return Error("expected a workload and a compiler observation")
-    }
-    if string.trim(detail) == "" && !string.contains(source, "\n// ") {
-        return Error("missing compiler observation")
-    }
-    if string.starts_with(prefix, "Physics ") {
-        return Ok(["physics"])
-    }
-    let Some(names) = string.strip_prefix(prefix, "Workloads:") else {
-        return Error("missing Workloads attribution")
-    }
-    let mut ids: List[String] = []
-    let mut at = 0u64
-    while let Some((name, next)) = string.next_split(names, at, ",") {
-        at = next
-        let id = string.from(string.trim(name))
-        let mut normalized = string.new()
-        string.push_replaced(mut normalized, id, "-", "_")
-        if normalized == "" || list.contains(ids, normalized) {
-            return Error("empty or duplicate workload")
-        }
-        list.push(mut ids, take normalized)
-    }
-    Ok(ids)
-}
-
-pub fn inspect(id: String, source: String, twin: String) -> Result[Repro, String] {
+pub fn inspect(id: String, source: String, twin: String, b: Baseline) -> Result[Repro, String] {
     if string.trim(source) == ""
         || string.trim(twin) == ""
         || string.piece_count(string.split_lines(source)) > 30
         || string.piece_count(string.split_lines(twin)) > 30 {
-        return Error("\(id): each repro must have 1..30 lines")
+        return Error("each repro must have 1..30 lines")
     }
-    let workloads = attribution(source) ?=> |why| "\(id): \(why)"
-    Ok(Repro(id: clone(id), workloads, source: clone(source), twin: clone(twin)))
+    if b.id != id
+        || list.is_empty(b.origins)
+        || !model.wire.is_commit(b.compiler_revision)
+        || b.peer_compiler != "gcc"
+        || b.insn_ratio_ppm == 0
+        || b.cycle_ratio_ppm == 0 {
+        return Error("invalid baseline identity, compiler or ratios")
+    }
+    let mut ids: List[String] = []
+    for o in b.origins {
+        if string.trim(o.workload_id) == ""
+            || string.trim(o.workload_entry) == ""
+            || string.trim(o.reproduce) == ""
+            || list.contains(ids, o.workload_id) {
+            return Error("missing or duplicate workload reproduction")
+        }
+        list.push(mut ids, clone(o.workload_id))
+    }
+    if b.n1 == 0
+        || b.n1 >= b.n2
+        || b.n2 >= b.n3
+        || b.n2 - b.n1 != b.n3 - b.n2
+        || b.geometry_sha256 != std.sha256.hex(string.as_bytes("\(source)\x00\(twin)")) {
+        return Error("changed geometry or uneven iteration counts")
+    }
+    if list.len(b.ordered_stdout) != 3 {
+        return Error("missing ordered output")
+    }
+    for line in b.ordered_stdout {
+        if string.trim(line) == "" || string.piece_count(string.split_lines(line)) != 1 {
+            return Error("invalid ordered output")
+        }
+    }
+    Ok(Repro(baseline: clone(b), source: clone(source), twin: clone(twin)))
 }
 
 fn read(d: Dir, path: String) -> Result[String, String] waits {
@@ -62,7 +85,21 @@ fn read(d: Dir, path: String) -> Result[String, String] waits {
     Ok(data)
 }
 
-pub fn discover(root: Dir) -> Result[List[Repro], String] waits {
+pub fn load(root: Dir, id: String) -> Result[Repro, String] waits {
+    let raw = read(root, "\(id)/baseline.hdata")?
+    let b = decode_baseline(raw)?
+    inspect(id, read(root, "\(id)/main.hirsel")?, read(root, "\(id)/twin.c")?, b)
+}
+
+fn decode_baseline(raw: String) -> Result[Baseline, String] {
+    let w: std.data.Witness[Baseline] = std.data.witness("vein_v1")
+    Ok(
+        std.data.decode(w, string.as_bytes(raw), manifest.limits(string.byte_len(raw)))
+            ?=> |_| "invalid baseline.hdata",
+    )
+}
+
+pub fn discover(root: Dir) -> Result[List[String], String] waits {
     let mut entries: List[std.dir.Entry] = []
     std.dir.list(root, mut entries, None) ?=> |_| "cannot list veins"
     let mut ids: List[String] = []
@@ -71,22 +108,11 @@ pub fn discover(root: Dir) -> Result[List[Repro], String] waits {
             list.push(mut ids, clone(e.name))
         }
     }
-    list.sort_ordered(mut ids)
-    let mut out: List[Repro] = []
-    for id in ids {
-        let path = "\(id)/main.hirsel"
-        let peer = "\(id)/twin.c"
-        if let Error(NotFound) = std.dir.stat(root, path) {
-            if let Error(NotFound) = std.dir.stat(root, peer) {
-                continue
-            }
-        }
-        list.push(mut out, inspect(id, read(root, path)?, read(root, peer)?)?)
-    }
-    if list.is_empty(out) {
+    if list.is_empty(ids) {
         return Error("no paired repros found")
     }
-    Ok(out)
+    list.sort_ordered(mut ids)
+    Ok(ids)
 }
 
 pub type Reading: codec {
@@ -116,82 +142,195 @@ pub fn verify(pair: Pair) -> Result[(), String] {
     Ok(())
 }
 
-pub type PerIteration: codec {
-    instructions: f64,
-    cycles: f64,
-}
-
-pub type State: codec + key = Open | RetiredToRegressionGuard
-
 pub type Event: codec + key =
-    Retired(remeasure_portfolio: List[String], clean_app_workarounds: List[String])
+    Retired(remeasure_portfolio: List[Origin])
     | RegressionAlert
     | Unchanged
 
 pub type Observation: codec {
     id: String,
-    compiler: String,
-    hirsel: PerIteration,
-    peer: PerIteration,
-    ratio_ppm: u64,
+    insn_ratio_ppm: u64,
+    cycle_ratio_ppm: u64,
     state: State,
     event: Event,
+    baseline: Baseline,
+    points: List[Point],
 }
 
-fn delta(a: Reading, b: Reading, n: u64) -> Result[PerIteration, String] {
-    if b.instructions <= a.instructions || b.cycles <= a.cycles {
+pub type Point: codec {
+    iterations: u64,
+    runs: List[Pair],
+}
+
+fn count(r: Reading, cycles: bool) -> u64 {
+    if cycles {
+        r.cycles
+    } else {
+        r.instructions
+    }
+}
+
+fn step(p: Point, native: bool, cycles: bool) -> u64 {
+    let mut values: List[u64] = []
+    for pair in p.runs {
+        let n = if native {
+            count(pair.hirsel, cycles)
+        } else {
+            count(pair.peer, cycles)
+        }
+        list.push(mut values, n)
+    }
+    option.unwrap(runners.bracket.level(values)).p50
+}
+
+fn slope(points: List[Point], native: bool, cycles: bool) -> Result[(u64, u64), String] {
+    let a = step(points[0], native, cycles)
+    let b = step(points[1], native, cycles)
+    let c = step(points[2], native, cycles)
+    if a >= b || b >= c {
         return Error("nonpositive differential counter")
     }
-    let count: f64 = float.from_int(n)
-    Ok(PerIteration(
-        instructions: float.from_int(b.instructions - a.instructions) / count,
-        cycles: float.from_int(b.cycles - a.cycles) / count,
+    let x = b - a
+    let y = c - b
+    if (float.from_int(order.min(x, y)) : f64) < 0.85 * float.from_int(order.max(x, y)) {
+        return Error("nonlinear three-point slope")
+    }
+    Ok((x, y))
+}
+
+fn ppm(x: u64, y: u64) -> Result[u64, String] {
+    if x > 18446744073709u64 {
+        return Error("counter exceeds ppm range")
+    }
+    Ok((x * 1000000 - 1) / y + 1)
+}
+
+fn ratio(points: List[Point], cycles: bool) -> Result[(u64, u64, u64), String] {
+    let (a, b) = slope(points, true, cycles)?
+    let (x, y) = slope(points, false, cycles)?
+    let left = ppm(a, x)?
+    let right = ppm(b, y)?
+    let mut ratios: List[u64] = []
+    for i in 0u64 .. REPEATS {
+        let start = view points[0].runs[i]
+        let end = view points[2].runs[i]
+        let h = count(start.hirsel, cycles)
+        let c = count(start.peer, cycles)
+        let next_h = count(end.hirsel, cycles)
+        let next_c = count(end.peer, cycles)
+        if next_h <= h || next_c <= c {
+            return Error("nonpositive differential in repeat")
+        }
+        list.push(mut ratios, ppm(next_h - h, next_c - c)?)
+    }
+    let Some(k) = runners.bracket.rank(REPEATS, 0.025) else {
+        return Error("insufficient slope repetitions")
+    }
+    list.sort_ordered(mut ratios)
+    Ok((
+        ppm(a + b, x + y)?,
+        order.min(ratios[k - 1], order.min(left, right)),
+        order.max(ratios[REPEATS - k], order.max(left, right)),
     ))
 }
 
-pub fn evaluate(
-    repro: Repro,
-    compiler: String,
-    prior: State,
-    n1: u64,
-    n2: u64,
-    first: Pair,
-    last: Pair,
-) -> Result[Observation, String] {
-    if n1 == 0 || n2 <= n1 {
-        return Error("need 0 < n1 < n2")
+pub fn evaluate(b: Baseline, points: List[Point]) -> Result[Observation, String] {
+    if list.len(points) != 3
+        || list.len(b.ordered_stdout) != 3
+        || b.n1 == 0
+        || b.n1 >= b.n2
+        || b.n2 >= b.n3
+        || b.n2 - b.n1 != b.n3 - b.n2 {
+        return Error("expected three equally spaced sizes")
     }
-    verify(first)?
-    verify(last)?
-    let h = delta(first.hirsel, last.hirsel, n2 - n1)?
-    let c = delta(first.peer, last.peer, n2 - n1)?
-    let numerator = last.hirsel.instructions - first.hirsel.instructions
-    let denominator = last.peer.instructions - first.peer.instructions
-    if numerator > 18446744073709u64 {
-        return Error("instruction delta too large for ppm")
+    let sizes = [b.n1, b.n2, b.n3]
+    for i in 0u64 .. 3 {
+        if points[i].iterations != sizes[i] || list.len(points[i].runs) != REPEATS {
+            return Error("wrong measurement geometry")
+        }
+        for pair in points[i].runs {
+            verify(pair)?
+            for n in [
+                pair.hirsel.instructions,
+                pair.hirsel.cycles,
+                pair.peer.instructions,
+                pair.peer.cycles,
+            ] {
+                if n > 18446744073709u64 {
+                    return Error("counter exceeds ppm range")
+                }
+            }
+            if pair.hirsel.stdout != b.ordered_stdout[i] {
+                return Error("ordered output differs from baseline")
+            }
+        }
     }
-    let scaled = numerator * 1000000u64
-    let ratio_ppm = (scaled - 1) / denominator + 1
-    let mut state = prior
+    let (insn_ratio_ppm, ilo, ihi) = ratio(points, false)?
+    let (cycle_ratio_ppm, clo, chi) = ratio(points, true)?
+    let mut state = b.state
     let mut event: Event = Unchanged
-    if prior == Open && ratio_ppm <= RETIRE_PPM {
-        state = RetiredToRegressionGuard
-        event = Retired(
-            remeasure_portfolio: clone(repro.workloads),
-            clean_app_workarounds: clone(repro.workloads),
-        )
-    } else if prior == RetiredToRegressionGuard && ratio_ppm > REGRESSION_PPM {
+    if ilo > b.insn_ratio_ppm || clo > b.cycle_ratio_ppm {
         event = RegressionAlert
+    } else if state == Open && ihi <= RETIRE_PPM && chi <= RETIRE_PPM {
+        state = RetiredToRegressionGuard
+        event = Retired(remeasure_portfolio: clone(b.origins))
     }
     Ok(Observation(
-        id: clone(repro.id),
-        compiler: clone(compiler),
-        hirsel: h,
-        peer: c,
-        ratio_ppm,
+        id: clone(b.id),
+        insn_ratio_ppm,
+        cycle_ratio_ppm,
         state,
         event,
+        baseline: clone(b),
+        points: clone(points),
     ))
+}
+
+pub fn record(root: Dir, revision: String, row: Observation) -> Result[(), String] waits {
+    let b = load(root, row.id)?.baseline
+    if !model.wire.is_commit(revision) || b != row.baseline {
+        return Error("stale baseline or invalid kit revision")
+    }
+    let checked = evaluate(b, row.points)?
+    if checked.event == RegressionAlert
+        || checked.insn_ratio_ppm > b.insn_ratio_ppm
+        || checked.cycle_ratio_ppm > b.cycle_ratio_ppm {
+        return Error("cannot ratchet a worsening")
+    }
+    let mut next = clone(b)
+    next.compiler_revision = clone(revision)
+    next.state = checked.state
+    next.insn_ratio_ppm = checked.insn_ratio_ppm
+    next.cycle_ratio_ppm = checked.cycle_ratio_ppm
+    let mut text = string.new()
+    let state = match next.state {
+        Open => "Open",
+        RetiredToRegressionGuard => "RetiredToRegressionGuard"
+    }
+    let raw = read(root, "\(b.id)/baseline.hdata")?
+    let mut at = 0u64
+    while let Some((line, n)) = string.next_line(raw, at) {
+        at = n
+        let field = string.trim(line)
+        if string.starts_with(field, "compiler_revision:") {
+            string.push(mut text, "    compiler_revision: \"\(revision)\",\n")
+        } else if string.starts_with(field, "insn_ratio_ppm:") {
+            string.push(mut text, "    insn_ratio_ppm: \(next.insn_ratio_ppm),\n")
+        } else if string.starts_with(field, "cycle_ratio_ppm:") {
+            string.push(mut text, "    cycle_ratio_ppm: \(next.cycle_ratio_ppm),\n")
+        } else if string.starts_with(field, "state:") {
+            string.push(mut text, "    state: \(state),\n")
+        } else {
+            string.push(mut text, line)
+            string.push(mut text, "\n")
+        }
+    }
+    if decode_baseline(text)? != next {
+        return Error("could not update the baseline without changing its contract")
+    }
+    let d = std.dir.narrow(root, b.id) ?=> |_| "missing vein"
+    std.file.replace(d, "baseline.hdata", string.as_bytes(text)) ?=> |_| "cannot replace baseline"
+    Ok(())
 }
 
 pub type Host {
@@ -209,16 +348,17 @@ pub fn command(
     args: List[String],
     input: String,
 ) -> Result[(String, String), String] waits {
-    execute(host_ctx.tasks, host_ctx.programs, host_ctx.clock, path, program, args, input)
+    execute(host_ctx.tasks, host_ctx.programs, host_ctx.clock, path, program, args, [], input)
 }
 
-fn execute(
+pub fn execute(
     tasks: Tasks,
     programs: Exec,
     clock: Clock,
     path: String,
     program: String,
     args: List[String],
+    env: List[(String, Bytes)],
     input: String,
 ) -> Result[(String, String), String] waits {
     let mut argv: List[Bytes] = []
@@ -228,7 +368,7 @@ fn execute(
     let launch = Launch(
         program: clone(program),
         args: take argv,
-        env: [],
+        env: clone(env),
         dir: "scratch",
         path: clone(path),
         io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
@@ -299,7 +439,7 @@ pub fn counters(stderr_text: String, output: String) -> Result[Reading, String] 
     Ok(Reading(instructions, cycles, stdout: clone(output)))
 }
 
-fn measure(
+pub fn measure(
     ctx: Host,
     path: String,
     binary: String,
@@ -326,37 +466,26 @@ fn measure(
     counters(err, out)
 }
 
-pub fn paired(
-    ctx: Host,
-    path: String,
-    native: String,
-    peer: String,
-    args: List[String],
-) -> Result[Pair, String] waits {
-    if !ctx.core.is_pcore {
-        return Error("requires a selected P-core")
-    }
-    let hirsel = measure(ctx, path, native, args)?
-    let other = measure(ctx, path, peer, args)?
-    let pair = Pair(hirsel, peer: other)
-    verify(pair) ?=> |why| "\(path): \(why)"
-    Ok(pair)
-}
-
 pub type Roll: codec {
     observations: List[Observation],
+    failures: List[(String, String)],
     elapsed_ns: u64,
     within_target: bool,
 }
 
-const GUARDS: String = "retired-veins.json"
-
-fn load_guards(d: Dir) -> Result[List[String], String] waits {
-    if let Error(NotFound) = std.dir.stat(d, GUARDS) {
-        return Ok([])
+pub fn build_flags(cpu: TargetCpu) -> (List[String], List[String]) {
+    let mut h: List[
+        String,
+    ] = ["build", ".", "--release", "--grant", "Args", "--grant", "Stdout", "-o", "vein"]
+    let march = match cpu {
+        BaselineX64 => "-march=x86-64",
+        X64V3 => {
+            list.push(mut h, "--target-cpu")
+            list.push(mut h, "x86-64-v3")
+            "-march=x86-64-v3"
+        },
     }
-    let fmt: std.json.Format[List[String]] = result.unwrap(std.json.typed())
-    Ok(std.json.from_string(fmt, read(d, GUARDS)?, 1048576) ?=> |_| "invalid retired-veins.json")
+    (h, ["-O3", march, "-ffp-contract=off", "twin.c", "-o", "twin"])
 }
 
 fn build(
@@ -364,64 +493,73 @@ fn build(
     programs: Exec,
     clock: Clock,
     scratch: Dir,
+    root: Dir,
     take package: String,
-    take repro: Repro,
-    take compiler: String,
-) -> Result[(), String] waits {
-    let path = view repro.id
+    take id: String,
+) -> Result[Baseline, String] waits {
+    let repro = load(root, id)?
+    let path = view repro.baseline.id
     let d = std.dir.create_dir_all(scratch, path) ?=> |_| "cannot create \(path)"
     std.file.write(d, "hirsel.hdata", string.as_bytes(package)) ?=> |_| "cannot stage manifest"
     std.file.write(d, "main.hirsel", string.as_bytes(repro.source)) ?=> |_| "cannot stage main"
     std.file.write(d, "twin.c", string.as_bytes(repro.twin)) ?=> |_| "cannot stage twin"
-    let _ = execute(
-        tasks,
-        programs,
-        clock,
-        path,
-        "hirsel",
-        ["build", ".", "--release", "--grant", "Args", "--grant", "Stdout", "-o", "vein"],
-        "",
-    )?
-    let _ = execute(
-        tasks,
-        programs,
-        clock,
-        path,
-        compiler,
-        ["-O3", "-ffp-contract=off", "twin.c", "-o", "twin"],
-        "",
-    )?
-    Ok(())
+    let (h, c) = build_flags(repro.baseline.target_cpu)
+    let _ = execute(tasks, programs, clock, path, "hirsel", h, [], "")?
+    let _ = execute(tasks, programs, clock, path, repro.baseline.peer_compiler, c, [], "")?
+    Ok(clone(repro.baseline))
 }
 
-pub fn run(ctx: Host, root: Dir, n1: u64, n2: u64) -> Result[Roll, String] waits {
-    let start = host.mono_ns(ctx.clock)
-    if n1 == 0 || n2 <= n1 || !ctx.core.is_pcore {
-        return Error("need a P-core and 0 < n1 < n2")
+fn sample(ctx: Host, b: Baseline) -> Result[Observation, String] waits {
+    let mut points: List[Point] = []
+    for n in [b.n1, b.n2, b.n3] {
+        list.push(mut points, Point(iterations: n, runs: []))
     }
-    let repros = discover(root)?
-    let package = read(root, "vein.hdata")?
-    let mut guards = load_guards(ctx.scratch)?
-    for id in guards {
-        let mut found = false
-        for r in repros {
-            if r.id == id {
-                found = true
+    for i in 0u64 .. REPEATS {
+        for j in 0u64 .. 3 {
+            let args: List[String] = ["\(points[j].iterations)"]
+            let reverse = i % 2 == 1
+            let a = measure(
+                ctx,
+                b.id,
+                if reverse {
+                    "./twin"
+                } else {
+                    "./vein"
+                },
+                args,
+            )?
+            let z = measure(
+                ctx,
+                b.id,
+                if reverse {
+                    "./vein"
+                } else {
+                    "./twin"
+                },
+                args,
+            )?
+            let pair = if reverse {
+                Pair(hirsel: z, peer: a)
+            } else {
+                Pair(hirsel: a, peer: z)
             }
-        }
-        if !found {
-            return Error("missing regression guard \(id)")
+            list.push(mut points[j].runs, take pair)
         }
     }
-    let compiler = if result.is_ok(command(ctx, "", "clang", ["--version"], "")) {
-        "clang"
-    } else {
-        "gcc"
+    evaluate(b, points)
+}
+
+pub fn run(ctx: Host, root: Dir) -> Result[Roll, String] waits {
+    let start = host.mono_ns(ctx.clock)
+    if !ctx.core.is_pcore {
+        return Error("need a P-core")
     }
-    let _ = std.task.all(
+    let ids = discover(root)?
+    let package = read(root, "vein.hdata")?
+    let builds = std.task.map(
         4,
-        clone(repros),
-        fn(take r) {
+        clone(ids),
+        fn(take id) {
             task.spawn(
                 ctx.tasks,
                 bytes 16777216,
@@ -429,32 +567,25 @@ pub fn run(ctx: Host, root: Dir, n1: u64, n2: u64) -> Result[Roll, String] waits
                 ctx.programs,
                 ctx.clock,
                 ctx.scratch,
+                root,
                 clone(package),
-                take r,
-                clone(compiler),
+                take id,
                 build,
             )
         },
-    )?
+    )
     let mut observations: List[Observation] = []
-    for r in repros {
-        let prior: State = if list.contains(guards, r.id) {
-            RetiredToRegressionGuard
-        } else {
-            Open
+    let mut failures: List[(String, String)] = []
+    for i in 0u64 .. list.len(ids) {
+        let result = match builds[i] {
+            Ok(b) => sample(ctx, b),
+            Error(why) => Error(clone(why)),
         }
-        let first = paired(ctx, r.id, "./vein", "./twin", ["\(n1)"])?
-        let last = paired(ctx, r.id, "./vein", "./twin", ["\(n2)"])?
-        let obs = evaluate(r, compiler, prior, n1, n2, first, last) ?=> |why| "\(r.id): \(why)"
-        if prior == Open && obs.state == RetiredToRegressionGuard {
-            list.push(mut guards, clone(r.id))
+        match take result {
+            Ok(row) => list.push(mut observations, take row),
+            Error(why) => list.push(mut failures, (clone(ids[i]), why)),
         }
-        list.push(mut observations, take obs)
     }
-    let fmt: std.json.Format[List[String]] = result.unwrap(std.json.typed())
-    let mut text = string.new()
-    std.json.push_typed(mut text, fmt, guards) ?=> |_| "cannot encode guards"
-    std.file.replace(ctx.scratch, GUARDS, string.as_bytes(text)) ?=> |_| "cannot persist guards"
     let elapsed_ns = host.mono_ns(ctx.clock) - start
-    Ok(Roll(observations, elapsed_ns, within_target: elapsed_ns < TARGET_NS))
+    Ok(Roll(observations, failures, elapsed_ns, within_target: elapsed_ns < TARGET_NS))
 }

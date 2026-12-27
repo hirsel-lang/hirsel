@@ -1,89 +1,119 @@
 @test
-fn fanout_schedules_full_portfolio_within_90s_and_obeys_host_rules() -> Result[(), String] {
-    let p = manifest.default_portfolio()?
-    let req = driver.default_sweep_request(
-        "/tmp/cand-hirsel",
-        "$HOME/.cache/hirsel/self-host/hirsel",
-    )
-    let reserved = "# expired entry should be ignored\nbazelbox-04 1000 old-run\n"
-    let plan = driver.plan_sweep(p, req, reserved, 2000u64)?
-
-    assert(list.len(plan.selected_workloads) == 18u64)
-    assert(list.len(plan.fanout.available_hosts) == 4u64)
-    assert(list.is_empty(plan.fanout.excluded_reserved_hosts))
-    assert(plan.fanout.within_budget)
-    assert(plan.fanout.estimated_wall_s <= 90u64)
-    assert(plan.fanout.planned_reservations <= fanout.MAX_RESERVED_BOXES)
-
-    for a in plan.fanout.assignments {
-        for arg in a.ssh_argv {
-            assert(!string.contains(arg, "ControlPath=none"))
-            assert(!string.contains(arg, "ControlMaster=no"))
-            assert(!string.contains(arg, "sleep "))
-            assert(!string.contains(arg, "load1"))
+fn critical_path_respects_host_exclusions_and_budget(root: Dir) -> Result[(), String] waits {
+    let p = manifest.load_portfolio(root)?
+    for mask in 0u64 .. 16u64 {
+        let pool = fanout.default_pool_hosts()
+        let mut reserved = string.from("bazelbox-05 100 expired\n")
+        for i in 0u64 .. 4u64 {
+            if (mask >> i) & 1 == 1 {
+                string.push(mut reserved, "\(pool[i]) 9999 in-use\n")
+            }
         }
-        assert(!string.contains(a.remote_cmd, "ControlPath=none"))
-        assert(!string.contains(a.remote_cmd, "sleep "))
-        if a.needs_idle_box {
-            assert(a.reserve_ttl_s > 0u64 && a.reserve_ttl_s <= fanout.MAX_RESERVATION_TTL_S)
-        } else {
-            assert(a.reserve_ttl_s == 0u64)
+        let mut req = driver.default_sweep_request("/candidate", "/base")
+        let planned = driver.plan_sweep(p, req, reserved, 2000)
+        if mask == 15 {
+            assert(result.is_err(planned))
+            continue
         }
+        let plan = planned?
+        let mut max = 0u64
+        for i in 0u64 .. 4u64 {
+            let mut wall = 0u64
+            for a in plan.fanout.assignments {
+                if a.host == pool[i] {
+                    assert((mask >> i) & 1 == 0)
+                    wall += a.estimated_wall_s
+                }
+            }
+            max = order.max(max, wall)
+        }
+        assert(plan.fanout.estimated_wall_s == max)
+        assert(plan.fanout.within_budget == (max <= 90))
+        if mask == 7 {
+            assert(!plan.fanout.within_budget)
+        }
+        req.target_wall_budget_s = max - 1
+        assert(!driver.plan_sweep(p, req, reserved, 2000)?.fanout.within_budget)
+        req.target_wall_budget_s = max
+        assert(driver.plan_sweep(p, req, reserved, 2000)?.fanout.within_budget)
     }
+    Ok(())
+}
 
-    let rendered = driver.render_sweep_plan(plan)
-    assert(string.contains(rendered, "fanout kit=/tmp/cand-hirsel"))
-    assert(string.contains(rendered, "cross_isa_tasks=8"))
+fn serve(take port: Served[ExecOp], take hand: ClockHand) -> bool waits {
+    let mut served = take port
+    let mut timer = take hand
+    let Some(take first) = provide.next(mut served) else {
+        return false
+    }
+    let Some(take second) = provide.next(mut served) else {
+        return false
+    }
+    let Spawn(..) = provide.exec_op(first) else {
+        return false
+    }
+    let Spawn(..) = provide.exec_op(second) else {
+        return false
+    }
+    clock.advance_to(mut timer, 3000000000)
+    let _ = provide.reply(
+        mut served,
+        take first,
+        provide.exec_reply(Started(proc: 1, stdin: 7, stdout: 2, stderr: 3)),
+    )
+    let _ = provide.reply(
+        mut served,
+        take second,
+        provide.exec_reply(Started(proc: 4, stdin: 8, stdout: 5, stderr: 6)),
+    )
+    loop {
+        let Some(take call) = provide.next(mut served) else {
+            return true
+        }
+        let reply: ExecReply = match provide.exec_op(call) {
+            Await(proc: id) => Ended(Exited(
+                if id == 1 {
+                    1u8
+                } else {
+                    0u8
+                },
+            )),
+            Recv(..) => Count(0),
+            Spawn(..) => return false,
+            Signal(..) | Send(..) | Resize(..) | Released(..) => Done,
+        }
+        let _ = provide.reply(mut served, take call, provide.exec_reply(reply))
+    }
+}
+
+@test
+fn both_hosts_spawn_before_either_completes(root: Dir, tasks: Tasks) -> Result[(), String] waits {
+    let mut req = driver.default_sweep_request("/candidate", "/base")
+    req.workloads = ["sat", "jpeg"]
+    req.hosts_override = Some(["host-a", "host-b"])
+    req.target_wall_budget_s = 2
+    let plan = driver.mine(root, req, "", 0)?
+    let (clock, hand) = provide.clock(0, 0)
+    let (programs, port) = provide.exec(bytes 65536)
+    let server = task.spawn(tasks, bytes 1048576, take port, take hand, serve)
+    let report = fanout.dispatch_fanout(tasks, programs, clock, plan.fanout)
+    drop(take programs)
+    assert(result.unwrap(task.join(take server)))
+    assert(list.len(report.hosts) == 2)
+    assert(report.hosts[0].results[0].ok != report.hosts[1].results[0].ok)
+    assert(
+        !report.within_budget
+            && report.critical_path_ns == 3000000000
+            && report.elapsed_ns == 3000000000,
+    )
     Ok(())
 }
 
 @test
-fn fanout_respects_pick_box_reserved_and_two_box_cap() -> Result[(), String] {
-    let p = manifest.default_portfolio()?
-    let active_one = "bazelbox-03 5000 hirsel-bench-coarse\n"
-    let mut req = driver.default_sweep_request("/tmp/cand", "/tmp/base")
-    req.dry_run = true
-    let plan = driver.plan_sweep(p, req, active_one, 2000u64)?
-    assert(list.contains(plan.fanout.excluded_reserved_hosts, "bazelbox-03"))
-    assert(!list.contains(plan.fanout.available_hosts, "bazelbox-03"))
-    assert(plan.fanout.active_reservations == 1u64)
-    assert(plan.fanout.planned_reservations <= 1u64)
-    assert(plan.fanout.active_reservations + plan.fanout.planned_reservations <= 2u64)
-
-    let dis = fanout.dispatch_fanout(
-        (),
-        plan.fanout,
-        fn(_: (), _: fanout.HostAssignment) -> Result[String, String] {
-            Error("dry-run must never execute remote commands")
-        },
-    )
-    assert(list.len(dis) == 18u64)
-    for r in dis {
-        assert(r.ok && string.starts_with(r.output, "DRY-RUN:"))
-    }
-
-    let active_two = "bazelbox-03 5000 lease-a\nbazelbox-04 5000 lease-b\n"
-    let mut idle_req = driver.default_sweep_request("/tmp/cand", "/tmp/base")
-    idle_req.workloads = ["http"]
-    assert(result.is_err(driver.plan_sweep(p, idle_req, active_two, 2000u64)))
-
-    let mut pcore_req = driver.default_sweep_request("/tmp/cand", "/tmp/base")
-    pcore_req.workloads = ["physics", "codecs", "json", "public_crypto"]
-    let pcore_plan = driver.plan_sweep(p, pcore_req, active_two, 2000u64)?
-    assert(pcore_plan.fanout.planned_reservations == 0u64)
-    assert(list.len(pcore_plan.fanout.available_hosts) == 2u64)
-
-    let mut host_override = driver.default_sweep_request("/tmp/cand", "/tmp/base")
-    host_override.workloads = ["physics"]
-    host_override.hosts_override = Some(["bazelbox-05"])
-    let ov_plan = driver.plan_sweep(p, host_override, active_two, 2000u64)?
-    assert(ov_plan.fanout.assignments[0].host == "bazelbox-05")
-    Ok(())
-}
-
-@test
-fn cross_isa_mirror_generates_arm64_static_census_and_wasm32_digest_checks() -> Result[(), String] {
-    let p = manifest.default_portfolio()?
+fn cross_isa_mirror_generates_arm64_static_census_and_wasm32_digest_checks(
+    root: Dir,
+) -> Result[(), String] waits {
+    let p = manifest.load_portfolio(root)?
     let cmds = cross_isa.plan_cross_isa("/kit/hirsel", "/tmp/out", p.workloads)
     assert(list.len(cmds) == 8u64)
     let mut arm_count = 0u64
@@ -123,58 +153,6 @@ fn cross_isa_mirror_generates_arm64_static_census_and_wasm32_digest_checks() -> 
     match cross_isa.verify_wasm_digest("", "sha256:abc") {
         MissingDigest(_) => (),
         _ => fail("empty x86 digest must fail closed"),
-    }
-    Ok(())
-}
-
-@test
-fn fanout_property_never_schedules_on_reserved_hosts_or_exceeds_two_box_cap() -> Result[
-    (),
-    String,
-] {
-    let p = manifest.default_portfolio()?
-    for mask in 0u64 .. 16u64 {
-        let pool = fanout.default_pool_hosts()
-        let mut reserved_lines = string.new()
-        let mut reserved_set: List[String] = list.new()
-        for i in 0u64 .. 4u64 {
-            let bit = (mask >> i) & 1u64
-            if bit == 1u64 {
-                let h = pool[i]
-                list.push(mut reserved_set, clone(h))
-                string.push(mut reserved_lines, "\(h) 9999 other-lane\n")
-            }
-        }
-        let mut req = driver.default_sweep_request("/tmp/cand", "/tmp/base")
-        if list.len(reserved_set) >= 2u64 {
-            req.workloads = ["physics", "codecs", "json", "public_crypto"]
-        }
-        match driver.plan_sweep(p, req, reserved_lines, 2000u64) {
-            Ok(plan) => {
-                if list.len(reserved_set) == 4u64 {
-                    return Error("must not schedule when all 4 pool hosts are reserved")
-                }
-                if plan.fanout.planned_reservations > 0u64
-                    && plan.fanout.active_reservations + plan.fanout.planned_reservations
-                        > fanout.MAX_RESERVED_BOXES {
-                    return Error("exceeded 2-box reservation cap")
-                }
-                if plan.fanout.active_reservations >= fanout.MAX_RESERVED_BOXES
-                    && plan.fanout.planned_reservations > 0u64 {
-                    return Error("planned new reservation when 2+ boxes already reserved")
-                }
-                for a in plan.fanout.assignments {
-                    if list.contains(reserved_set, a.host) {
-                        return Error("assigned workload onto reserved host \(a.host)")
-                    }
-                }
-            },
-            Error(why) => {
-                if list.len(reserved_set) < 4u64 {
-                    return Error("mask \(mask): unexpected plan failure: \(why)")
-                }
-            },
-        }
     }
     Ok(())
 }

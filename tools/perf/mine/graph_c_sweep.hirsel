@@ -1,56 +1,63 @@
 pub const TOP: u64 = 10
 
-pub fn repositories() -> List[String] {
-    [
-        "store",
-        "http",
-        "json",
-        "parquet",
-        "git",
-        "hjq",
-        "regex",
-        "quic",
-        "physics",
-        "codecs",
-        "compiler",
-    ]
+pub type Capture: codec + key {
+    schema: String,
+    symbol: String,
+    build_id: String,
+    executable_sha256: String,
+    graph_sha256: String,
+    entry_signature: String,
+    capture_count: u64,
+    arg_digest: String,
+    expected_output_digest: String,
 }
 
-/// The native replay and its graph digest come from the same uninstrumented build.
-/// Both drivers print one line covering status, work units and the result digest.
 pub type HotFunction: codec {
-    repo: String,
+    workload_id: String,
     symbol: String,
     share: f64,
-    graph: String,
-    native_graph_sha256: String,
+    entry_signature: String,
+    layouts: List[String],
     native_executable: String,
+    peer_executable: String,
     driver_c: String,
-    args: List[String],
-    expected_stdout: String,
+    iterations: u64,
 }
 
-pub type Comparison: codec {
-    repo: String,
+pub type Disable: codec = Flag(String) | Environment(String)
+
+fn passes(d: Disable) -> String {
+    match d {
+        Flag(csv) | Environment(csv) => clone(csv),
+    }
+}
+
+pub type Sweep: codec {
+    seed: u64,
+    rounds: u64,
+    gen_c_v3_reg_ticks: List[String],
+    gen_c_alias: List[String],
+    gen_c_simd: List[String],
+    disable_pass: Option[Disable],
+    rebuild_args: List[String],
+}
+
+pub type Comparison {
+    workload_id: String,
     symbol: String,
     graph_sha256: String,
-    share: f64,
-    measurement: interleave.InterleavedSummary,
+    parent: String,
+    variant: String,
+    measurement: driver.Evaluation,
     realised: f64,
     leverage: f64,
 }
 
-pub type Refusal: codec {
-    repo: String,
-    symbol: String,
-    reason: String,
-}
-
-pub type Report: codec {
+pub type Report {
     ranked: List[Comparison],
     no_gain: List[Comparison],
-    refused: List[Refusal],
-    missing_repos: List[String],
+    refused: List[(String, String, String)],
+    missing_workloads: List[String],
 }
 
 fn hotter(a: HotFunction, b: HotFunction) -> Order {
@@ -63,16 +70,22 @@ fn hotter(a: HotFunction, b: HotFunction) -> Order {
     }
 }
 
-pub fn select(profiles: List[HotFunction]) -> Result[List[HotFunction], String] {
-    let targets = repositories()
+pub fn select(
+    portfolio: manifest.Portfolio,
+    profiles: List[HotFunction],
+) -> Result[List[HotFunction], String] {
+    let mut targets: List[String] = []
+    for w in portfolio.workloads {
+        list.push(mut targets, clone(w.id))
+    }
     if list.is_empty(profiles) {
         return Error("missing graph profiles")
     }
     for p in profiles {
-        if !list.contains(targets, p.repo)
+        if !list.contains(targets, p.workload_id)
             || string.trim(p.symbol) == ""
             || !(p.share > 0.0 && p.share <= 1.0) {
-            return Error("invalid hot function \(p.repo)/\(p.symbol) or profile share")
+            return Error("invalid hot function \(p.workload_id)/\(p.symbol) or profile share")
         }
     }
     let mut selected: List[HotFunction] = []
@@ -80,7 +93,7 @@ pub fn select(profiles: List[HotFunction]) -> Result[List[HotFunction], String] 
         let mut top: List[HotFunction] = []
         let mut seen: Map[String, bool] = map.new()
         for p in profiles {
-            if p.repo != repo {
+            if p.workload_id != repo {
                 continue
             }
             if map.contains(seen, p.symbol) {
@@ -102,158 +115,330 @@ pub fn select(profiles: List[HotFunction]) -> Result[List[HotFunction], String] 
     Ok(selected)
 }
 
-pub fn validate(p: HotFunction) -> Result[(), String] {
-    if !(p.share > 0.0 && p.share <= 1.0) {
-        return Error("invalid profile share")
+pub fn validate(
+    meta: Capture,
+    symbol: String,
+    signature: String,
+    image: Bytes,
+    graph: Bytes,
+    inputs: Bytes,
+    expected: Bytes,
+) -> Result[(), String] {
+    if meta.schema != "hirsel.perf.hot_fn_capture/1"
+        || meta.symbol != symbol
+        || string.trim(symbol) == ""
+        || meta.entry_signature != signature
+        || string.trim(signature) == ""
+        || meta.capture_count == 0 {
+        return Error("wrong hot function capture or signature")
     }
-    if string.trim(p.graph) == ""
-        || std.sha256.hex(string.as_bytes(p.graph)) != p.native_graph_sha256 {
-        return Error("native replay does not match the graph dump")
+    if list.is_empty(graph)
+        || list.is_empty(inputs)
+        || list.is_empty(expected)
+        || std.sha256.hex(graph) != meta.graph_sha256
+        || std.sha256.hex(inputs) != meta.arg_digest
+        || std.sha256.hex(expected) != meta.expected_output_digest
+        || std.sha256.hex(image) != meta.executable_sha256 {
+        return Error("capture digest mismatch")
     }
-    if !string.starts_with(p.native_executable, "/")
-        || string.trim(p.driver_c) == ""
-        || string.trim(p.expected_stdout) == "" {
-        return Error("need absolute native replay path, C driver and expected output")
+    if string.trim(meta.build_id) == ""
+        || runners.census.build_id(image)? != Some(clone(meta.build_id)) {
+        return Error("capture build ID mismatch")
     }
     Ok(())
 }
 
-pub fn compare(
+fn read(d: Dir, name: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, name, 67108864) ?=> |_| "cannot read \(name)"
+    Ok(raw)
+}
+
+fn capture(
+    ctx: veins.Host,
+    path: String,
     p: HotFunction,
-    cpu: u64,
-    load1_milli: u64,
-    pairs: List[veins.Pair],
-) -> Result[Comparison, String] {
-    validate(p)?
-    let mut samples: List[interleave.PairSample] = []
-    for pair in pairs {
-        veins.verify(pair)?
-        if pair.hirsel.stdout != p.expected_stdout {
-            return Error("replay differs from captured result")
+) -> Result[(Capture, String), String] waits {
+    let d = std.dir.narrow(ctx.scratch, path) ?=> |_| "missing capture directory \(path)"
+    let raw = read(d, "meta.json")?
+    let Some(text) = string.view_utf8(raw) else {
+        return Error("invalid meta.json")
+    }
+    let fmt: std.json.Format[Capture] = result.unwrap(std.json.typed())
+    let meta = std.json.from_string(fmt, text, 1048576) ?=> |_| "invalid hot_fn_capture metadata"
+    let graph = read(d, "kernel.graph")?
+    validate(
+        meta,
+        p.symbol,
+        p.entry_signature,
+        read(d, p.native_executable)?,
+        graph,
+        read(d, "inputs.bin")?,
+        read(d, "expected.bin")?,
+    )?
+    let Ok(source) = string.from_utf8(take graph) else {
+        return Error("invalid graph")
+    }
+    Ok((meta, source))
+}
+
+pub fn differential(
+    short: veins.Reading,
+    long: veins.Reading,
+    expected: String,
+) -> Result[u64, String] {
+    if short.stdout != expected || long.stdout != expected || string.trim(expected) == "" {
+        return Error("replay did not reproduce the ordered result")
+    }
+    if short.cycles == 0 || long.cycles <= short.cycles || long.instructions <= short.instructions {
+        return Error("nonpositive differential")
+    }
+    Ok(long.cycles - short.cycles)
+}
+
+fn run_arm(
+    ctx: veins.Host,
+    path: String,
+    binary: String,
+    n: u64,
+    meta: Capture,
+) -> Result[u64, String] waits {
+    let short = veins.measure(ctx, path, "./\(binary)", ["inputs.bin", "1"])?
+    let long = veins.measure(ctx, path, "./\(binary)", ["inputs.bin", "\(n)"])?
+    differential(short, long, "\(meta.expected_output_digest)\n")
+}
+
+pub fn ladder(disable: Option[Disable]) -> List[(String, String)] {
+    let mut edges: List[
+        (String, String),
+    ] = [
+        ("native", "gen_c_v3_reg_ticks"),
+        ("gen_c_v3_reg_ticks", "gen_c_alias"),
+        ("gen_c_alias", "gen_c_simd"),
+        ("gen_c_simd", "peer"),
+    ]
+    if let Some(d) = disable {
+        let csv = passes(d)
+        list.push(mut edges, ("native", "disabled-\(csv)"))
+    }
+    edges
+}
+
+pub fn counterfactual(
+    args: List[String],
+    disable: Disable,
+) -> Result[(List[String], List[(String, Bytes)]), String] {
+    let csv = passes(disable)
+    if string.trim(csv) == ""
+        || string.contains(csv, "/")
+        || string.contains(csv, "..")
+        || string.starts_with(csv, ",")
+        || string.ends_with(csv, ",")
+        || string.contains(csv, ",,") {
+        return Error("invalid pass selection")
+    }
+    let mut argv: List[String] = ["build"]
+    for arg in args {
+        list.push(mut argv, clone(arg))
+    }
+    list.push(mut argv, "--release")
+    let mut env: List[(String, Bytes)] = []
+    match disable {
+        Flag(_) => {
+            list.push(mut argv, "--disable-pass")
+            list.push(mut argv, clone(csv))
+        },
+        Environment(
+            _,
+        ) => list.push(mut env, ("HIRSEL_DISABLE_PASSES", clone(string.as_bytes(csv)))),
+    }
+    list.push(mut argv, "-o")
+    list.push(mut argv, "disabled-\(csv)")
+    Ok((argv, env))
+}
+
+fn prepare(
+    ctx: veins.Host,
+    path: String,
+    p: HotFunction,
+    s: Sweep,
+) -> Result[Capture, String] waits {
+    let (meta, graph) = capture(ctx, path, p)?
+    if s.gen_c_v3_reg_ticks == s.gen_c_alias
+        || s.gen_c_alias == s.gen_c_simd
+        || s.gen_c_simd == s.gen_c_v3_reg_ticks {
+        return Error("need distinct graph-c modes for each generated arm")
+    }
+    let mut units: List[String] = []
+    for (
+        name,
+        flags,
+    ) in [
+        ("gen_c_v3_reg_ticks", clone(s.gen_c_v3_reg_ticks)),
+        ("gen_c_alias", clone(s.gen_c_alias)),
+        ("gen_c_simd", clone(s.gen_c_simd)),
+    ] {
+        let (unit, _) = veins.command(ctx, path, "graph-c", flags, graph)?
+        if string.trim(unit) == "" || list.contains(units, unit) {
+            return Error("empty or duplicate graph-c translation for \(name)")
         }
-        let round = list.len(samples)
+        let args: List[
+            String,
+        ] = [
+            "-std=c11",
+            "-O3",
+            "-march=x86-64-v3",
+            "-ffp-contract=off",
+            "-x",
+            "c",
+            "-",
+            "-lm",
+            "-o",
+            clone(name),
+        ]
+        let _ = veins.command(ctx, path, "clang", args, "\(unit)\n\(p.driver_c)\n")?
+        list.push(mut units, clone(unit))
+    }
+    if let Some(d) = s.disable_pass {
+        let (argv, env) = counterfactual(s.rebuild_args, d)?
+        let _ = veins.execute(ctx.tasks, ctx.programs, ctx.clock, path, "hirsel", argv, env, "")?
+    }
+    Ok(meta)
+}
+
+fn binary(p: HotFunction, name: String) -> String {
+    match name {
+        "native" => clone(p.native_executable),
+        "peer" => clone(p.peer_executable),
+        _ => clone(name),
+    }
+}
+
+fn compare(
+    ctx: veins.Host,
+    p: HotFunction,
+    s: Sweep,
+    figures: u64,
+) -> Result[List[Comparison], String] waits {
+    if list.is_empty(p.layouts)
+        || p.iterations <= 1
+        || string.trim(p.driver_c) == ""
+        || p.native_executable == p.peer_executable {
+        return Error("invalid replay configuration")
+    }
+    for exe in [clone(p.native_executable), clone(p.peer_executable)] {
+        if string.trim(exe) == ""
+            || string.contains(exe, "/")
+            || string.starts_with(exe, "gen_c_")
+            || string.starts_with(exe, "disabled-") {
+            return Error("expected capture-local executable names")
+        }
+    }
+    let mut images: List[String] = []
+    let mut captures: List[Capture] = []
+    for path in p.layouts {
+        let m = prepare(ctx, path, p, s)?
+        if list.contains(images, m.executable_sha256) {
+            return Error("duplicate layout")
+        }
+        if !list.is_empty(captures)
+            && (
+                captures[0].graph_sha256 != m.graph_sha256
+                    || captures[0].capture_count != m.capture_count
+                    || captures[0].arg_digest != m.arg_digest
+                    || captures[0].expected_output_digest != m.expected_output_digest
+            ) {
+            return Error("layouts describe different captures")
+        }
+        list.push(mut images, clone(m.executable_sha256))
+        list.push(mut captures, take m)
+    }
+    let mut rows: List[Comparison] = []
+    for (parent, variant) in ladder(s.disable_pass) {
+        let measurement = driver.bracketed(
+            p.layouts,
+            s.seed,
+            s.rounds,
+            figures,
+            scoped fn(path: String, other: bool) -> Result[u64, String] waits {
+                let name = if other {
+                    clone(variant)
+                } else {
+                    clone(parent)
+                }
+                run_arm(ctx, path, binary(p, name), p.iterations, captures[0])
+            },
+        )?
+        let ratio = std.float.exp(measurement.reading.delta)
+        let leverage = -std.float.ln((1.0 - p.share) + p.share * ratio)
         list.push(
-            mut samples,
-            interleave.PairSample(
-                round,
-                a_cycles: pair.hirsel.cycles,
-                b_cycles: pair.peer.cycles,
-                a_instructions: pair.hirsel.instructions,
-                b_instructions: pair.peer.instructions,
-                a_digest: clone(pair.hirsel.stdout),
-                b_digest: clone(pair.peer.stdout),
+            mut rows,
+            Comparison(
+                workload_id: clone(p.workload_id),
+                symbol: clone(p.symbol),
+                graph_sha256: clone(captures[0].graph_sha256),
+                parent: clone(parent),
+                variant: clone(variant),
+                measurement,
+                realised: 1.0 - ratio,
+                leverage,
             ),
         )
     }
-    let measurement = interleave.evaluate_interleaved_ab(
-        "\(p.repo)/\(p.symbol)",
-        cpu,
-        load1_milli,
-        samples,
-        interleave.DEFAULT_MAX_MAD,
-    )
-    if measurement.cycles_qualification != interleave.Qualified {
-        return Error(clone(measurement.reason))
-    }
-    let realised = 1.0 - measurement.median_cycle_ratio
-    let leverage = -std.float.ln((1.0 - p.share) + p.share * measurement.median_cycle_ratio)
-    Ok(Comparison(
-        repo: clone(p.repo),
-        symbol: clone(p.symbol),
-        graph_sha256: clone(p.native_graph_sha256),
-        share: p.share,
-        measurement,
-        realised,
-        leverage,
-    ))
+    Ok(rows)
 }
 
-fn compile_and_measure(
-    ctx: veins.Host,
-    p: HotFunction,
-    load1_milli: u64,
-) -> Result[Comparison, String] waits {
-    validate(p)?
-    let path = "graph-\(p.native_graph_sha256)"
-    let _ = std.dir.create_dir_all(ctx.scratch, path) ?=> |_| "cannot create \(path)"
-    let (unit, _) = veins.command(ctx, path, "graph-c", [], p.graph)?
-    if string.trim(unit) == "" {
-        return Error("empty graph-c translation")
-    }
-    let args: List[
-        String,
-    ] = ["-std=c11", "-O3", "-ffp-contract=off", "-x", "c", "-", "-lm", "-o", "kernel"]
-    let _ = veins.command(ctx, path, "clang", args, "\(unit)\n\(p.driver_c)\n")?
-    let mut pairs: List[veins.Pair] = []
-    for _ in 0u64 .. interleave.MIN_INTERLEAVED_ROUNDS {
-        let pair = veins.paired(ctx, path, p.native_executable, "./kernel", p.args)?
-        if pair.hirsel.stdout != p.expected_stdout {
-            return Error("replay differs from captured result")
-        }
-        list.push(mut pairs, take pair)
-    }
-    compare(p, ctx.core.cpu_id, load1_milli, pairs)
-}
-
-fn by_leverage(a: Comparison, b: Comparison) -> Order {
-    if a.leverage > b.leverage {
-        Less
-    } else if a.leverage < b.leverage {
-        Greater
-    } else if a.repo != b.repo {
-        order.compare(a.repo, b.repo)
-    } else {
-        order.compare(a.symbol, b.symbol)
-    }
-}
-
-pub fn rank(results: List[Comparison]) -> List[Comparison] {
-    let mut winners: List[Comparison] = []
-    for r in results {
-        if r.realised > 0.0 {
-            list.push(mut winners, clone(r))
-        }
-    }
-    list.sort(mut winners, by_leverage)
-    winners
+pub fn resolved(m: driver.Evaluation) -> bool {
+    m.verdict == runners.bracket.Faster && m.reading.high < -m.noise
 }
 
 pub fn run(
     ctx: veins.Host,
+    portfolio: manifest.Portfolio,
     profiles: List[HotFunction],
-    load1_milli: u64,
+    s: Sweep,
 ) -> Result[Report, String] waits {
     if !ctx.core.is_pcore {
         return Error("graph-c requires a selected P-core")
     }
-    let selected = select(profiles)?
+    let selected = select(portfolio, profiles)?
+    let figures = list.len(selected) * list.len(ladder(s.disable_pass))
     let mut present: List[String] = []
-    let mut results: List[Comparison] = []
+    let mut ranked: List[Comparison] = []
     let mut no_gain: List[Comparison] = []
-    let mut refused: List[Refusal] = []
+    let mut refused: List[(String, String, String)] = []
     for p in selected {
-        list.push(mut present, clone(p.repo))
-        match compile_and_measure(ctx, p, load1_milli) {
-            Ok(row) => {
-                if row.realised > 0.0 {
-                    list.push(mut results, take row)
-                } else {
-                    list.push(mut no_gain, take row)
+        list.push(mut present, clone(p.workload_id))
+        match compare(ctx, p, s, figures) {
+            Ok(rows) => {
+                for row in rows {
+                    if resolved(row.measurement) {
+                        list.push(mut ranked, clone(row))
+                    } else {
+                        list.push(mut no_gain, clone(row))
+                    }
                 }
             },
-            Error(
-                reason,
-            ) => list.push(
-                mut refused,
-                Refusal(repo: clone(p.repo), symbol: clone(p.symbol), reason),
-            ),
+            Error(why) => list.push(mut refused, (clone(p.workload_id), clone(p.symbol), why)),
         }
     }
-    let mut missing_repos: List[String] = []
-    for repo in repositories() {
-        if !list.contains(present, repo) {
-            list.push(mut missing_repos, clone(repo))
+    let mut missing_workloads: List[String] = []
+    for w in portfolio.workloads {
+        if !list.contains(present, w.id) {
+            list.push(mut missing_workloads, clone(w.id))
         }
     }
-    Ok(Report(ranked: rank(results), no_gain, refused, missing_repos))
+    list.sort(
+        mut ranked,
+        fn(a, b) {
+            if a.leverage > b.leverage {
+                Less
+            } else if a.leverage < b.leverage {
+                Greater
+            } else {
+                order.compare(a.symbol, b.symbol)
+            }
+        },
+    )
+    Ok(Report(ranked, no_gain, refused, missing_workloads))
 }

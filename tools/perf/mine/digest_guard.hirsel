@@ -1,314 +1,237 @@
-pub type WorkloadObservation: codec {
-    workload_id: String,
-    digest: Option[String],
-    cycles_ratio: f64,
-    insn_ratio: f64,
+pub type Key: codec + key {
+    workload: String,
+    subcase: String,
+    input: String,
+    target: String,
 }
 
-pub type DigestMismatch: codec + key {
-    workload_id: String,
-    expected_digest: String,
-    actual_digest: String,
+pub type WorkloadObservation {
+    key: Key,
+    digest: String,
+    peer_digest: Option[String],
+    cycles: Option[runners.bracket.Reading],
+    instructions: Option[runners.bracket.Reading],
 }
 
-pub type DigestCheckOutcome: codec + key =
-    AllDigestsMatch
-    | MissingDigestFailure(workload_id: String, side: String)
-    | DigestMismatchFound(List[DigestMismatch])
+pub type Fault: codec + key = Digest(expected: String, actual: String) | Cycles | Instructions
 
-pub type BisectProbeOutcome: codec + key =
-    ProbeMatchesBaseline(digest: String)
-    | ProbeMismatchesBaseline(digest: String)
-    | ProbeMissingDigest
-    | ProbeError(String)
+pub type Action: codec + key = Alert(String) | Reverted(String) | VeinOpened(String)
 
-pub type BisectStepRecord: codec + key {
-    commit_sha: String,
-    workload_id: String,
-    outcome: BisectProbeOutcome,
+pub type Finding: key {
+    key: Key,
+    fault: Fault,
+    edge: Option[runners.change.Pair],
+    action: Action,
 }
 
-pub type RevertAlert: codec + key {
-    culprit_sha: String,
-    parent_sha: String,
-    workload_id: String,
-    expected_digest: String,
-    actual_digest: String,
-    revert_sha: String,
-    recipients: List[String],
-    git_bisect_commands: List[String],
-    git_revert_argv: List[String],
-    steps: List[BisectStepRecord],
+fn index(rows: List[WorkloadObservation]) -> Result[Map[Key, u64], String] {
+    let mut keys: Map[Key, u64] = map.new()
+    for i in 0u64 .. list.len(rows) {
+        let k = view rows[i].key
+        if string.trim(k.workload) == ""
+            || string.trim(k.subcase) == ""
+            || string.trim(k.input) == ""
+            || string.trim(k.target) == ""
+            || string.trim(rows[i].digest) == ""
+            || map.contains(keys, k) {
+            return Error("incomplete or duplicate observation for \(k.workload)/\(k.subcase)")
+        }
+        map.insert(mut keys, clone(k), i)
+    }
+    Ok(keys)
 }
 
-pub type GuardAction: codec + key =
-    NoActionClean
-    | NoActionSlowdownAllowed(max_cycles_ratio_bps: u64)
-    | FailClosedMissingDigest(workload_id: String, side: String)
-    | RevertPlanned(RevertAlert)
-    | RevertExecuted(RevertAlert)
-    | BisectInconclusive(workload_id: String, reason: String)
+fn slower(r: Option[runners.bracket.Reading]) -> bool {
+    if let Some(reading) = r {
+        return reading.verdict == runners.bracket.Slower && reading.low > reading.control
+    }
+    false
+}
 
-fn trim_nonempty(opt: Option[String]) -> Option[String] {
-    match opt {
-        Some(s) => {
-            let t = string.from(string.trim(s))
-            if string.byte_len(t) == 0 {
-                None
-            } else {
-                Some(t)
+fn reproduced(row: WorkloadObservation, fault: Fault, expected: String) -> Result[bool, String] {
+    match fault {
+        Digest(expected: want, actual: bad) => {
+            if row.digest == want {
+                return Ok(false)
             }
+            if row.digest == bad {
+                return Ok(true)
+            }
+            Error("probe returned a different digest")
         },
-        None => None,
-    }
-}
-
-fn find_obs(xs: List[WorkloadObservation], id: String) -> Option[WorkloadObservation] {
-    for x in xs {
-        if x.workload_id == id {
-            return Some(clone(x))
-        }
-    }
-    None
-}
-
-pub fn compare_digests(
-    baseline: List[WorkloadObservation],
-    candidate: List[WorkloadObservation],
-) -> DigestCheckOutcome {
-    if list.is_empty(baseline) {
-        return MissingDigestFailure(workload_id: "<portfolio>", side: "baseline")
-    }
-    let mut mismatches: List[DigestMismatch] = list.new()
-    for b in baseline {
-        let Some(b_dig) = trim_nonempty(b.digest) else {
-            return MissingDigestFailure(workload_id: clone(b.workload_id), side: "baseline")
-        }
-        let Some(c) = find_obs(candidate, b.workload_id) else {
-            return MissingDigestFailure(workload_id: clone(b.workload_id), side: "candidate")
-        }
-        let Some(c_dig) = trim_nonempty(c.digest) else {
-            return MissingDigestFailure(workload_id: clone(b.workload_id), side: "candidate")
-        }
-        if b_dig != c_dig {
-            list.push(
-                mut mismatches,
-                DigestMismatch(
-                    workload_id: clone(b.workload_id),
-                    expected_digest: b_dig,
-                    actual_digest: c_dig,
-                ),
-            )
-        }
-    }
-    if list.is_empty(mismatches) {
-        AllDigestsMatch
-    } else {
-        DigestMismatchFound(mismatches)
-    }
-}
-
-pub fn build_git_bisect_plan(
-    old_kit_sha: String,
-    new_kit_sha: String,
-    workload_id: String,
-    expected_digest: String,
-) -> List[String] {
-    [
-        "git bisect start \(new_kit_sha) \(old_kit_sha)", "git bisect run hirsel-perf mine check-digest --workload \(workload_id) --expect \(expected_digest)",
-        "git bisect reset",
-    ]
-}
-
-pub fn build_git_revert_argv(culprit_sha: String) -> List[String] {
-    ["git", "revert", "--no-edit", clone(culprit_sha)]
-}
-
-fn max_slowdown_bps(candidate: List[WorkloadObservation]) -> u64 {
-    let mut best = 10000u64
-    for c in candidate {
-        if c.cycles_ratio > 1.0 {
-            let scaled = c.cycles_ratio * 10000.0
-            let bps = if scaled >= 1000000000.0 {
-                1000000000u64
+        Cycles | Instructions => {
+            if row.digest != expected {
+                return Error("digest changed during slowdown investigation")
+            }
+            let reading = if fault == Cycles {
+                clone(row.cycles)
             } else {
-                let converted: Result[u64, FloatError] = float.to_int(float.round(scaled))
-                match converted {
-                    Ok(v) => v,
-                    Error(_) => 1000000000u64,
+                clone(row.instructions)
+            }
+            if slower(reading) {
+                return Ok(true)
+            }
+            if let Some(r) = reading {
+                if r.verdict == runners.bracket.Faster || r.verdict == runners.bracket.Same {
+                    return Ok(false)
                 }
             }
-            if bps > best {
-                best = bps
-            }
+            Error("unresolved slowdown probe")
+        },
+    }
+}
+
+pub type Evidence {
+    parent: WorkloadObservation,
+    change: WorkloadObservation,
+}
+
+fn bisect[C](
+    ctx: C,
+    on: List[runners.change.Listed],
+    key: Key,
+    fault: Fault,
+    expected: String,
+    probe: fn(C, runners.change.Pair, Key) -> Result[Evidence, String] waits,
+    git: fn(C, List[String]) -> Result[String, String] waits,
+) -> Result[runners.change.Pair, String] waits {
+    let last = list.len(on) - 1
+    let mut low = clone(on[last].commit)
+    let mut high = clone(on[0])
+    let mut state = runners.change.State(
+        base: clone(low),
+        target: Some(clone(high)),
+        split: None,
+        seen: None,
+        anchor: clone(low),
+        told: [],
+        adds: false,
+        past: [],
+    )
+    loop {
+        state
+            .split = Some(runners.change.Split(
+            low: clone(low),
+            high: clone(high),
+            windows: ["timed-mine"],
+            rows: [(clone(key.workload), clone(key.subcase))],
+        ))
+        let Some(middle) = runners.change.halfway(on, state) else {
+            break
+        }
+        let Some(pair) = runners.change.pair(state, Some(clone(middle))) else {
+            return Error("missing comparison")
+        }
+        let evidence = probe(ctx, pair, key)?
+        if evidence.parent.key != key
+            || evidence.change.key != key
+            || evidence.parent.digest != expected {
+            return Error("wrong probe identity or baseline")
+        }
+        if reproduced(evidence.change, fault, expected)? {
+            high = clone(middle)
+        } else {
+            low = clone(middle.commit)
         }
     }
-    best
+    let edge = runners.change.Pair(parent: low, change: clone(high.commit))
+    let parent = git(ctx, ["rev-parse", "--verify", "\(edge.change)^1"])?
+    if string.trim(parent) != edge.parent {
+        return Error("not a first-parent edge")
+    }
+    let confirm = probe(ctx, edge, key)?
+    if confirm.parent.key != key
+        || confirm.change.key != key
+        || confirm.parent.digest != expected
+        || !reproduced(confirm.change, fault, expected)? {
+        return Error("edge did not reproduce the original failure")
+    }
+    Ok(edge)
 }
 
 pub fn evaluate_and_guard[C](
     ctx: C,
-    old_kit_sha: String,
-    new_kit_sha: String,
-    commits_old_to_new: List[String],
+    commits_newest_first: List[String],
     baseline: List[WorkloadObservation],
     candidate: List[WorkloadObservation],
-    dry_run: bool,
-    probe_commit: fn(C, String, String) -> BisectProbeOutcome,
-    run_revert: fn(C, String, List[String]) -> Result[String, String],
-) -> GuardAction {
-    match compare_digests(baseline, candidate) {
-        MissingDigestFailure(
-            workload_id: wid,
-            side: side,
-        ) => FailClosedMissingDigest(workload_id: wid, side: side),
-        AllDigestsMatch => {
-            let max_bps = max_slowdown_bps(candidate)
-            if max_bps > 10000u64 {
-                NoActionSlowdownAllowed(max_cycles_ratio_bps: max_bps)
-            } else {
-                NoActionClean
-            }
-        },
-        DigestMismatchFound(mismatches) => {
-            let DigestMismatch(
-                workload_id: fail_wid,
-                expected_digest: exp_dig,
-                actual_digest: _,
-            ) = clone(mismatches[0])
-            let n = list.len(commits_old_to_new)
-            if n < 2u64 {
-                return BisectInconclusive(
-                    workload_id: fail_wid,
-                    reason: "commit range requires at least 2 commits (old_kit_sha..new_kit_sha)",
-                )
-            }
-            let mut steps: List[BisectStepRecord] = list.new()
-            let mut lo = 0u64
-            let mut hi = n - 1u64
-            while hi - lo > 1u64 {
-                let mid = lo + (hi - lo) / 2u64
-                let sha = clone(commits_old_to_new[mid])
-                let outcome = probe_commit(ctx, clone(sha), clone(fail_wid))
-                list.push(
-                    mut steps,
-                    BisectStepRecord(
-                        commit_sha: sha,
-                        workload_id: clone(fail_wid),
-                        outcome: clone(outcome),
-                    ),
-                )
-                match outcome {
-                    ProbeMatchesBaseline(digest: _) => {
-                        lo = mid
-                    },
-                    ProbeMismatchesBaseline(digest: _) => {
-                        hi = mid
-                    },
-                    ProbeMissingDigest => {
-                        return BisectInconclusive(
-                            workload_id: fail_wid,
-                            reason: "bisect probe produced missing digest at \(commits_old_to_new[mid])",
-                        )
-                    },
-                    ProbeError(msg) => {
-                        return BisectInconclusive(
-                            workload_id: fail_wid,
-                            reason: "bisect probe failed at \(commits_old_to_new[mid]): \(msg)",
-                        )
-                    },
-                }
-            }
-            let parent_sha = clone(commits_old_to_new[lo])
-            let culprit_sha = clone(commits_old_to_new[hi])
-            let parent_check = probe_commit(ctx, clone(parent_sha), clone(fail_wid))
-            list.push(
-                mut steps,
-                BisectStepRecord(
-                    commit_sha: clone(parent_sha),
-                    workload_id: clone(fail_wid),
-                    outcome: clone(parent_check),
-                ),
-            )
-            let parent_ok = match parent_check {
-                ProbeMatchesBaseline(digest: d) => d == exp_dig,
-                _ => false,
-            }
-            if !parent_ok {
-                return BisectInconclusive(
-                    workload_id: fail_wid,
-                    reason: "parent commit \(parent_sha) did not reproduce expected baseline digest",
-                )
-            }
-            let culprit_check = probe_commit(ctx, clone(culprit_sha), clone(fail_wid))
-            list.push(
-                mut steps,
-                BisectStepRecord(
-                    commit_sha: clone(culprit_sha),
-                    workload_id: clone(fail_wid),
-                    outcome: clone(culprit_check),
-                ),
-            )
-            let culprit_actual = match culprit_check {
-                ProbeMismatchesBaseline(
-                    digest: d,
-                ) => if string.byte_len(string.trim(d)) > 0 && d != exp_dig {
-                    Some(clone(d))
-                } else {
-                    None
-                },
-                _ => None,
-            }
-            let Some(verified_actual) = take culprit_actual else {
-                return BisectInconclusive(
-                    workload_id: fail_wid,
-                    reason: "culprit commit \(culprit_sha) did not reproduce digest mismatch",
-                )
-            }
-            let bisect_cmds = build_git_bisect_plan(
-                old_kit_sha,
-                new_kit_sha,
-                clone(fail_wid),
-                clone(exp_dig),
-            )
-            let revert_argv = build_git_revert_argv(clone(culprit_sha))
-            let recipients: List[String] = ["Compiler Core", "Lead"]
-            if dry_run {
-                return RevertPlanned(RevertAlert(
-                    culprit_sha: culprit_sha,
-                    parent_sha: parent_sha,
-                    workload_id: fail_wid,
-                    expected_digest: exp_dig,
-                    actual_digest: verified_actual,
-                    revert_sha: string.new(),
-                    recipients: recipients,
-                    git_bisect_commands: bisect_cmds,
-                    git_revert_argv: revert_argv,
-                    steps: steps,
-                ))
-            }
-            match run_revert(ctx, clone(culprit_sha), clone(revert_argv)) {
-                Ok(
-                    rev_sha,
-                ) => RevertExecuted(RevertAlert(
-                    culprit_sha: culprit_sha,
-                    parent_sha: parent_sha,
-                    workload_id: fail_wid,
-                    expected_digest: exp_dig,
-                    actual_digest: verified_actual,
-                    revert_sha: rev_sha,
-                    recipients: recipients,
-                    git_bisect_commands: bisect_cmds,
-                    git_revert_argv: revert_argv,
-                    steps: steps,
-                )),
-                Error(
-                    err,
-                ) => BisectInconclusive(
-                    workload_id: fail_wid,
-                    reason: "git revert failed for \(culprit_sha): \(err)",
-                ),
-            }
-        },
+    probe: fn(C, runners.change.Pair, Key) -> Result[Evidence, String] waits,
+    git: fn(C, List[String]) -> Result[String, String] waits,
+    open_vein: fn(C, Key, Fault, Option[runners.change.Pair]) -> Result[String, String] waits,
+) -> Result[List[Finding], String] waits {
+    if list.is_empty(baseline) || list.len(candidate) != list.len(baseline) {
+        return Error("incomplete portfolio")
     }
+    let _ = index(baseline)?
+    let positions = index(candidate)?
+    let mut listed = string.new()
+    for sha in commits_newest_first {
+        if !model.wire.is_commit(sha) {
+            return Error("invalid revision")
+        }
+        string.push(mut listed, "\(sha) timed\n")
+    }
+    let on = runners.change.listed_of(listed)?
+    if list.len(on) < 2 {
+        return Error("need a change and its baseline")
+    }
+    let mut findings: List[Finding] = []
+    let mut safe = true
+    for b in baseline {
+        let Some(i) = map.get(positions, b.key) else {
+            return Error("missing candidate observation")
+        }
+        let c = view candidate[i]
+        let mut faults: List[Fault] = []
+        if b.digest != c.digest {
+            list.push(mut faults, Digest(expected: clone(b.digest), actual: clone(c.digest)))
+            if c.peer_digest != Some(clone(b.digest)) {
+                safe = false
+            }
+        } else {
+            if slower(c.cycles) {
+                list.push(mut faults, Cycles)
+            }
+            if slower(c.instructions) {
+                list.push(mut faults, Instructions)
+            }
+        }
+        for fault in faults {
+            let (edge, action) = match bisect(ctx, on, b.key, fault, b.digest, probe, git) {
+                Ok(pair) => (Some(pair), Alert("external peer did not confirm every baseline")),
+                Error(why) => {
+                    safe = false
+                    (None, Alert(why))
+                },
+            }
+            list.push(mut findings, Finding(key: clone(b.key), fault: clone(fault), edge, action))
+        }
+    }
+    let mut reverted: Map[String, Action] = map.new()
+    for i in 0u64 .. list.len(findings) {
+        let f = clone(findings[i])
+        if let Digest(..) = f.fault {
+            if !safe {
+                continue
+            }
+            let Some(edge) = f.edge else {
+                continue
+            }
+            if let Some(action) = map.get(reverted, edge.change) {
+                findings[i].action = clone(action)
+                continue
+            }
+            let action = match git(ctx, ["revert", "--no-edit", clone(edge.change)]) {
+                Ok(receipt) => Reverted(receipt),
+                Error(why) => Alert(why),
+            }
+            map.insert(mut reverted, clone(edge.change), clone(action))
+            findings[i].action = action
+        } else {
+            findings[i].action = match open_vein(ctx, f.key, f.fault, f.edge) {
+                Ok(id) => VeinOpened(id),
+                Error(why) => Alert(why),
+            }
+        }
+    }
+    Ok(findings)
 }
