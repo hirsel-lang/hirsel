@@ -5178,7 +5178,10 @@ At most one transfer accepts on a group's listener: when the selection moves, or
 the group retires or closes, the launcher orders `Withdraw` and attaches the next
 selected child only after `Withdrawn`, `Refused` or `Ended` for the old transfer. After
 the attachment the launcher closes its copy of the Front end, so the ingress holds the
-only host-side end of that Place stream. A serving child whose attachment is refused,
+only host-side end of that Place stream. On macOS a socket can be lost in transit once its
+sender closes it, so there the host keeps its copy until the ingress answers the transfer.
+After 10 seconds without an answer it closes the copy, logs that, and reports
+`Refused(2, transfer)` to the launcher. A serving child whose attachment is refused,
 or whose group ends while it still accepts, receives SIGTERM. The built-in
 `certs@1` attachment has the lifetime specified below.
 
