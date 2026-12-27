@@ -374,7 +374,10 @@ A workspace manifest declares its members and may supply charge, dependencies an
 
 **Members.** Each member is a directory relative to the root, under the section 1 path
 component rules (a component may also lack the `.hirsel` ending). A member path never climbs
-with `..`. Each member directory holds a manifest with a package record and without a workspace record.
+with `..`. Each member directory holds a manifest with a package record. A member whose manifest is a
+`Workspace` with a root package is that root package. It inherits from its own workspace record
+and not from this root's, its own members do not join this workspace, and its `selections` and
+`toolchain` are refused. A `Workspace` without a root package is refused as a member.
 A root manifest that also has a package record is itself a member, and `.` is never listed. No
 member is listed twice, and no two members share a `name@major`. Members are listed exactly:
 there are no globs, and a directory is never a member because it sits under the root or
