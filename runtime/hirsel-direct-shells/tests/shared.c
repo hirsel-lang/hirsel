@@ -259,6 +259,21 @@ static void unread_socket(Word ctx) {
     close(other);
 }
 
+static void preexisting_ready(Word ctx, Word set) {
+    Outcome halves;
+    int fd;
+    int other = peer(ctx, &halves, &fd);
+    hirsel_core_socket_drop(ctx, halves.written);
+    assert(write(other, "ready", 5) == 5);
+    GOOD(1, halves.value, 52);
+    char data[8] = {0};
+    Buffer buf = {data, 0, sizeof data};
+    pair(IO(6, (Word)&buf), 52, 5);
+    assert(buf.len == 5 && !memcmp(data, "ready", 5));
+    GOOD(4, 52);
+    close(other);
+}
+
 static void blocked_writer(Word ctx, Word set, Channel ch) {
     Outcome halves;
     int fd;
@@ -1617,6 +1632,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     set = ok(IO(0, 77));
     assert(set && EMPTY(25).error == OTHER(22));
     unread_socket(ctx);
+    preexisting_ready(ctx, set);
     parking(ctx);
     blocked_writer(ctx, set, ch);
     channel_kinds_and_layout(ctx, set);
