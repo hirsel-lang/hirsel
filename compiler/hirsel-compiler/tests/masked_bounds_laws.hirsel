@@ -153,7 +153,11 @@ fn a_retested_scan_keeps_the_first_access_and_rejects_a_changed_limit() {
         #|i ^ int.widen(prior)
     compare_index_guards(scan, 2, false)
     compare_index_guards(swap(scan, "if i < n", "if i < k"), 3, false)
-    compare_index_guards(swap(scan, "let v = a[i]", "list.clear(mut a); let v = a[i]"), 3, false)
+    compare_index_guards(
+        swap(scan, "let v = a[i]", "let _ = list.pop(mut a); let v = a[i]"),
+        3,
+        false,
+    )
     let other = swap(scan, "a[i]) == k", "b[i]) == k")
     compare_index_guards(swap(other, "a[i] = 5", ""), 3, false)
 }
@@ -382,5 +386,181 @@ fn completed_traversal_bounds_remainders_only_on_its_normal_exit() {
                 }
             }
         }
+    }
+}
+
+// Branches that can end in a bounds fault, raised here or by the call that reports a range.
+fn range_tests(b: ir.Body) -> u64 {
+    let mut n = bounds_tests(b)
+    for block in b.blocks {
+        let ir.Branch(yes: y, no: z, ..) = block.term else {
+            continue
+        }
+        for e in [y, z] {
+            let to: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+            if b.blocks[to].term == ir.Unreachable {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+// Runs each body against its lowered form. A row that needs no range check must keep none,
+// and the others at least as many as the row names.
+fn compare_tails(b: String, rows: List[(String, u64)]) {
+    for (code, needed) in rows {
+        let src = "fn probe(a: Bytes, \(b), c: u64, n: u64, k: u64) -> Bytes {\nlet mut dst: Bytes = list.new()\n\(code)\ntake dst\n}\nfn shrink(mut xs: Bytes, n: u64) { if n != 0 { list.clear(mut xs) } }\n"
+        let raw = cost_bodies(src)
+        let done = do_rewrite_bodies("cursor tails", raw)
+        let left = range_tests(done[0])
+        assert(
+            left == 0 && needed == 0
+                || needed != 0 && left >= needed, "\(code)\n\(left)\n\(graph.print(done[0]))",
+        )
+        let lengths: List[(u64, u64)] = [(0, 0), (0, 4), (4, 0), (1, 3), (5, 2), (3, 7)]
+        let words: List[
+            (u64, u64, u64),
+        ] = [
+            (0, 0, 0),
+            (1, 2, 1),
+            (2, 9, 3),
+            (4, 3, 2),
+            (9, 1, 0),
+            (RN_NONE - 1, 3, 1),
+            (RN_NONE, RN_NONE, 2),
+        ]
+        for (na, nb) in lengths {
+            for (c, n, k) in words {
+                assert(
+                    tail_run(raw, na, nb, c, n, k)
+                        == tail_run(
+                            done,
+                            na,
+                            nb,
+                            c,
+                            n,
+                            k,
+                        ), "\(code) \(na) \(nb), c \(c), n \(n), k \(k)",
+                )
+            }
+        }
+    }
+}
+
+fn tail_run(
+    bodies: List[ir.Body],
+    na: u64,
+    nb: u64,
+    c: u64,
+    n: u64,
+    k: u64,
+) -> (Option[List[u64]], u64, List[u64]) {
+    let mut vm = rn_vm()
+    let mut xs: List[u8] = []
+    let mut ys: List[u8] = []
+    for i in 0u64 .. na {
+        list.push(mut xs, int.truncate(3 * i + 1))
+    }
+    for i in 0u64 .. nb {
+        list.push(mut ys, int.truncate(2 * i + 2))
+    }
+    let a = rn_make_bytes(mut vm, xs)
+    let b = rn_make_bytes(mut vm, ys)
+    let output = rn_body(mut vm, bodies, 0, [a, b, c, n, k])
+    let mut heap: List[u64] = []
+    for i in 0u64 .. (vm.next - RN_HEAP) / 8 {
+        list.push(mut heap, option.unwrap_or(option.copied(map.get(vm.mem, RN_HEAP + 8 * i)), 0))
+    }
+    (take output, vm.status, take heap)
+}
+
+const MERGE_TAIL: String =
+    #|let na = list.len(a)
+    #|let nb = list.len(b)
+    #|let mut i = 0u64
+    #|let mut j = 0u64
+    #|while i < na && j < nb {
+    #|    if a[i] < b[j] {
+    #|        list.push(mut dst, a[i])
+    #|        i += 1
+    #|    } else {
+    #|        list.push(mut dst, b[j])
+    #|        j += 1
+    #|    }
+    #|}
+    #|list.append(mut dst, list.slice(b, j, nb))
+
+@test
+fn a_cursor_stepped_below_its_limit_leaves_a_tail_in_range() {
+    let keep =
+        #|let end = list.len(a)
+        #|let mut i = 0u64
+        #|let mut j = 0u64
+        #|while i < end {
+        #|    if a[i] > 4 { j += 1 }
+        #|    i += 1
+        #|}
+        #|list.append(mut dst, list.slice(a, j, end))
+    let start = "let mut j = 0u64"
+    compare_tails(
+        "b: Bytes",
+        [
+            (MERGE_TAIL, 0),
+            ("\(MERGE_TAIL)\nlist.append(mut dst, list.slice(a, i, na))", 0),
+            (swap(MERGE_TAIL, start, "if c > nb { return take dst }\nlet mut j = c"), 0),
+            (
+                swap(
+                    MERGE_TAIL,
+                    "let nb = list.len(b)",
+                    "let nb = n\nif nb > list.len(b) { return take dst }",
+                ),
+                0,
+            ),
+            (keep, 0),
+        ],
+    )
+}
+
+@test
+fn a_tail_keeps_its_range_check_when_the_cursor_or_limit_can_break_the_order() {
+    let start = "let mut j = 0u64"
+    let step = "j += 1"
+    let length = "let nb = list.len(b)"
+    let outer =
+        #|let mut nb = list.len(b)
+        #|let mut j = 0u64
+        #|let mut left = k
+        #|while left > 0 {
+        #|    while j < nb { j += 1 }
+        #|    nb = nb / 2
+        #|    left -= 1
+        #|}
+        #|list.append(mut dst, list.slice(b, j, nb))
+    let signed =
+        #|let nb = list.len(b)
+        #|let mut j = c
+        #|while int.truncate::[u64, i64](j) < int.truncate::[u64, i64](nb) {
+        #|    j = int.wrapping_add(j, 1)
+        #|}
+        #|list.append(mut dst, list.slice(b, j, nb))
+    compare_tails(
+        "b: Bytes",
+        [
+            (swap(MERGE_TAIL, step, "j += 2"), 1),
+            (swap(MERGE_TAIL, step, "j += 1\nif i == k { j += 1 }"), 1),
+            (swap(MERGE_TAIL, step, "j = int.wrapping_sub(j, 1)"), 1),
+            (swap(MERGE_TAIL, start, "let mut j = c"), 1),
+            (swap(MERGE_TAIL, "j < nb", "j <= nb"), 1),
+            (swap(MERGE_TAIL, length, "let nb = n"), 2),
+            (outer, 2),
+            (signed, 1),
+        ],
+    )
+    for change in ["list.clear(mut d)", "let _ = list.pop(mut d)", "shrink(mut d, n)"] {
+        let read = swap(swap(MERGE_TAIL, "b[j]", "d[j]"), "b[j]", "d[j]")
+        let body = swap(read, "slice(b,", "slice(d,")
+        let owned = swap(body, length, "\(length)\nlet mut d = take b")
+        compare_tails("take b: Bytes", [(swap(owned, "i += 1", "i += 1\n\(change)"), 2)])
     }
 }

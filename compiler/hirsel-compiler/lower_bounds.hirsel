@@ -2387,6 +2387,179 @@ fn remainder_bounds(mut b: ir.Body, f: PrFlow, defs: List[u64], mut notes: Optio
     changed
 }
 
+// The lists of the caller that a call which never comes back takes.
+fn stopped_lists(b: ir.Body, f: PrFlow) -> List[u64] {
+    let mut lists: List[u64] = ir.empty_list()
+    let given = b.blocks[0].params
+    for t in f.order {
+        let ir.Unreachable = b.blocks[t].term else {
+            continue
+        }
+        let range = b.blocks[t].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            let ir.Call(call: c) = b.insts[i] else {
+                continue
+            }
+            let row = b.calls[int.widen(c.id)]
+            for j in int.widen(row.args.start) .. ir.end(row.args) {
+                let ir.ByValue(v) = b.args[j] else {
+                    continue
+                }
+                let x = ir.value_name(v)
+                for p in int.widen(given.start) .. ir.end(given) {
+                    if ir.value_name(b.pool[p]) == x && !list.contains(lists, x) {
+                        ir.push(mut lists, x)
+                    }
+                }
+            }
+        }
+    }
+    lists
+}
+
+// Whether list `p` keeps its header on every path that no failure has left. Only a call that
+// ends its path may take the list, and nothing may write, move, release or grow it.
+fn length_settled(b: ir.Body, f: PrFlow, s: Sums, used: Used, defs: List[u64], p: u64) -> bool {
+    let Some(info) = view s.aliases else {
+        return false
+    }
+    if !s.given[p] || !s.list[p] || used.tested[p] || used.stored[p] || used.dropped[p] {
+        return false
+    }
+    for t in f.order {
+        let stops = b.blocks[t].term == ir.Unreachable
+        let range = b.blocks[t].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            match b.insts[i] {
+                ir.Store(address: a, value: v) => {
+                    let Some(at) = touched(b, s, a, v) else {
+                        return false
+                    }
+                    if at.root == p || param_of(s, at) == Some(p) {
+                        return false
+                    }
+                }
+                ir.Locate(address: a, ..) => {
+                    let x = address_value(b, a)
+                    if x != PR_NONE && info.base[x] == p {
+                        return false
+                    }
+                }
+                ir.Call(call: c) => {
+                    if s.quiet[int.widen(c.id)] {
+                        continue
+                    }
+                    let row = b.calls[int.widen(c.id)]
+                    if list_reserve_target(b, s, row) == p {
+                        return false
+                    }
+                    for j in int.widen(row.args.start) .. ir.end(row.args) {
+                        let x = match b.args[j] {
+                            ir.ByValue(v) => ir.value_name(v),
+                            ir.ByAddress(a) => address_value(b, a),
+                        }
+                        if !stops && x != PR_NONE && info.base[x] == p {
+                            return false
+                        }
+                    }
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => {}
+            }
+        }
+    }
+    true
+}
+
+// A failed range check hands its list to a call that reports the range and never comes back.
+// That is no reason to read the list's length again on the paths that go on: each such read
+// is the one that dominates it.
+fn settled_lengths(mut b: ir.Body, f: PrFlow, mut notes: Option[Asker]) -> bool {
+    let lists = stopped_lists(b, f)
+    if list.is_empty(lists) {
+        return false
+    }
+    let unwind = unwind_paths(f)
+    let dom = pr_idoms(f, list.len(b.blocks))
+    let mut again: List[(u64, u64, u64, u64)] = []
+    let mut first: List[(u64, u64, u64)] = []
+    for t in f.order {
+        if unwind[t] || b.blocks[t].term == ir.Unreachable {
+            continue
+        }
+        let range = b.blocks[t].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            let ir.Read(address: a, result: r) = b.insts[i] else {
+                continue
+            }
+            let Some(p) = mask_field(b, a, 1) else {
+                continue
+            }
+            if !list.contains(lists, p) {
+                continue
+            }
+            let v = ir.value_name(r)
+            let mut from = PR_NONE
+            for (list, block, length) in first {
+                if list == p && pr_dominates(dom, block, t) {
+                    from = length
+                    break
+                }
+            }
+            if from == PR_NONE {
+                ir.push(mut first, (p, t, v))
+            } else {
+                ir.push(mut again, (p, i, v, from))
+            }
+        }
+    }
+    if list.is_empty(again) {
+        return false
+    }
+    let Some(take defs) = bound_defs(b, f) else {
+        return false
+    }
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let used = uses_of(b, s, defs)
+    let mut to: List[u64] = []
+    pr_grow(mut to, int.widen(b.values))
+    let mut gone: List[bool] = []
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut changed = false
+    for p in lists {
+        if !length_settled(b, f, s, used, defs, p) {
+            note_bounds_ask(
+                mut notes,
+                "settled_lengths",
+                "bounds_length_unsettled",
+                SafetyLimit,
+                "list_may_change_length",
+                "keep the list from being changed, moved or passed on between its bounds checks",
+                "bounds.length_unsettled",
+            )
+            continue
+        }
+        for (list, i, v, from) in again {
+            if list == p {
+                to[v] = from
+                gone[i] = true
+                changed = true
+            }
+        }
+    }
+    if changed {
+        pr_apply(mut b, to, gone)
+    }
+    changed
+}
+
 fn masked_bounds(mut b: ir.Body, mut known: Known) -> bool {
     let mut notes = replace(mut known.notes, None)
     let changed = masked_bounds_noted(mut b, known, mut notes)
@@ -2395,6 +2568,11 @@ fn masked_bounds(mut b: ir.Body, mut known: Known) -> bool {
 }
 
 fn masked_bounds_noted(mut b: ir.Body, known: Known, mut notes: Option[Asker]) -> bool {
+    if let Some(f) = view known.flow {
+        if settled_lengths(mut b, f, mut notes) {
+            return true
+        }
+    }
     if b.source == 0 || list.len(b.origins) != list.len(b.insts) {
         note_bounds_ask(
             mut notes,
