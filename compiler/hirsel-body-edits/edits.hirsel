@@ -1,0 +1,586 @@
+// Edits to an encoded Core IR body, for the laws of the packages that read one. A law
+// says where the rows and row numbers of a body stand and how its reader refuses one;
+// the edits know nothing else about the format.
+
+// `doomed` names a defect that no later edit repairs.
+pub type Mutant {
+    base: String,
+    edits: List[String],
+    raw: Bytes,
+    doomed: Option[String],
+}
+
+pub type Base {
+    name: String,
+    raw: Bytes,
+}
+
+pub type Span {
+    start: u64,
+    end: u64,
+}
+
+// One counted table. Its count is the varint that ends where its first row starts.
+type Table {
+    kind: String,
+    owner: u64,
+    rows: List[Span],
+}
+
+// A row number and the table it reads, by the table's kind.
+pub type Link {
+    kind: String,
+    id: u32,
+    start: u64,
+    end: u64,
+}
+
+type Site {
+    to: Link,
+    owner: u64,
+}
+
+pub type Sites {
+    tables: List[Table],
+    refs: List[Site],
+    functions: List[String],
+}
+
+/// What a law knows of its format. `sites` finds the rows of a body that parses, in any
+/// order. `refusal` is why a parsed body is refused, if it is.
+pub type Reader {
+    sites: own fn(Bytes) -> Option[Sites],
+    refusal: own fn(Bytes) -> Option[String],
+}
+
+// The owner of a table that no one function owns.
+pub const SHARED: u64 = 0xffffffff
+
+fn is_local(kind: String) -> bool {
+    match kind {
+        "block" | "value" | "slot" | "address" | "call" | "edge" => true,
+        _ => false,
+    }
+}
+
+pub fn sites(take functions: List[String]) -> Sites {
+    Sites(tables: [], refs: [], functions: take functions)
+}
+
+/// The rows added next are those of `kind`, in function `owner` or `SHARED`.
+pub fn table(mut s: Sites, kind: String, owner: u64) {
+    list.push(mut s.tables, Table(kind: clone(kind), owner: owner, rows: []))
+}
+
+pub fn row(mut s: Sites, start: u64, end: u64, take refs: List[Link]) {
+    let t = list.len(s.tables) - 1
+    list.push(mut s.tables[t].rows, Span(start: start, end: end))
+    let owner = s.tables[t].owner
+    links(mut s, owner, take refs)
+}
+
+/// Row numbers that stand outside every table's rows.
+pub fn links(mut s: Sites, owner: u64, take refs: List[Link]) {
+    for r in refs {
+        let by = if is_local(r.kind) {
+            owner
+        } else {
+            SHARED
+        }
+        list.push(mut s.refs, Site(to: clone(r), owner: by))
+    }
+}
+
+fn rows_of(s: Sites, r: Site) -> u64 {
+    if r.to.kind == "function" {
+        return list.len(s.functions)
+    }
+    for t in s.tables {
+        if t.kind == r.to.kind && t.owner == r.owner {
+            return list.len(t.rows)
+        }
+    }
+    0
+}
+
+pub fn uleb(n: u64) -> Bytes {
+    let mut out: Bytes = []
+    bytebuf.append_uleb(mut out, n)
+    take out
+}
+
+pub fn splice(raw: Bytes, from: u64, to: u64, put: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    list.append(mut out, list.slice(raw, 0, from))
+    list.append(mut out, put)
+    list.append(mut out, list.slice(raw, to, list.len(raw)))
+    take out
+}
+
+// A row out of place: the place it is due, or none when nothing reaches it.
+type Move {
+    kind: String,
+    owner: u64,
+    row: u64,
+    due: Option[u64],
+}
+
+fn number_after(text: String, mark: String) -> Option[u64] {
+    let (_, rest) = string.split_once(text, mark)?
+    let mut n = 0u64
+    let mut any = false
+    for b in string.as_bytes(rest) {
+        if b < b'0' || b > b'9' {
+            break
+        }
+        n = n * 10 + int.widen(b - b'0')
+        any = true
+    }
+    if any {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+// Tables are numbered in the order a walk of the body reaches their rows. A refusal
+// names the first row out of turn, as `slot 3 is reached where 1 is due`,
+// `slot 3 is never reached` or `v3 is never defined`.
+fn misplaced(s: Sites, why: String) -> Option[Move] {
+    for t in s.tables {
+        if t.owner != SHARED && !string.contains(why, ": \(s.functions[t.owner]): ") {
+            continue
+        }
+        if let Some(id) = number_after(why, ": \(t.kind) ") {
+            if string.ends_with(why, " \(t.kind) \(id) is never reached") {
+                return Some(Move(kind: clone(t.kind), owner: t.owner, row: id, due: None))
+            }
+            if let Some(due) = number_after(why, " \(t.kind) \(id) is reached where ") {
+                return Some(Move(kind: clone(t.kind), owner: t.owner, row: id, due: Some(due)))
+            }
+        }
+        if t.kind == "value" && string.ends_with(why, " is never defined") {
+            return Some(Move(
+                kind: clone(t.kind),
+                owner: t.owner,
+                row: number_after(why, ": v")?,
+                due: None,
+            ))
+        }
+    }
+    None
+}
+
+// Trade a row with the one in its place, or leave out one nothing reaches.
+fn moved(raw: Bytes, s: Sites, move: Move) -> Option[Bytes] {
+    for t in s.tables {
+        if t.kind != move.kind || t.owner != move.owner {
+            continue
+        }
+        let n = list.len(t.rows)
+        let mut order: List[u64] = []
+        for i in 0u64 .. n {
+            match move.due {
+                Some(due) => list.push(
+                    mut order,
+                    if i == due {
+                        move.row
+                    } else if i == move.row {
+                        due
+                    } else {
+                        i
+                    },
+                ),
+                None => if i != move.row {
+                    list.push(mut order, i)
+                },
+            }
+        }
+        let mut put: List[u64] = []
+        list.fill(mut put, n, 0u64)
+        for k in 0u64 .. list.len(order) {
+            put[order[k]] = k
+        }
+        let mut uses: List[Use] = []
+        for r in s.refs {
+            if r.to.kind == move.kind && r.owner == move.owner {
+                list.push(
+                    mut uses,
+                    Use(start: r.to.start, end: r.to.end, id: put[int.widen(r.to.id)]),
+                )
+            }
+        }
+        list.sort_stable(mut uses, use_order)
+        let mut out: Bytes = []
+        let first = t.rows[0].start
+        emit(mut out, raw, 0, first - list.len(uleb(n)), uses)
+        bytebuf.append_uleb(mut out, list.len(order))
+        for k in order {
+            emit(mut out, raw, t.rows[k].start, t.rows[k].end, uses)
+        }
+        emit(mut out, raw, t.rows[n - 1].end, list.len(raw), uses)
+        return Some(take out)
+    }
+    None
+}
+
+type Use {
+    start: u64,
+    end: u64,
+    id: u64,
+}
+
+fn use_order(a: Use, b: Use) -> Order {
+    order.compare(a.start, b.start)
+}
+
+fn emit(mut out: Bytes, raw: Bytes, from: u64, to: u64, uses: List[Use]) {
+    let mut at = from
+    for u in uses {
+        if u.start < from || u.end > to {
+            continue
+        }
+        list.append(mut out, list.slice(raw, at, u.start))
+        bytebuf.append_uleb(mut out, u.id)
+        at = u.end
+    }
+    list.append(mut out, list.slice(raw, at, to))
+}
+
+/// Number the rows of `raw` in the order they are reached, so that an edit gets past the
+/// check of that order.
+pub fn settle(raw: Bytes, r: Reader) -> Bytes {
+    let mut out = clone(raw)
+    for _ in 0u64 .. 256 {
+        let Some(why) = (r.refusal)(out) else {
+            break
+        }
+        let Some(s) = (r.sites)(out) else {
+            break
+        }
+        let Some(move) = misplaced(s, why) else {
+            break
+        }
+        let Some(take next) = moved(out, s, move) else {
+            break
+        }
+        out = take next
+    }
+    take out
+}
+
+/// `raw` with two rows of one of its tables traded and every number that reads them
+/// changed to match, for each pair of neighbours. `settle` undoes each.
+pub fn traded(raw: Bytes, r: Reader) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let Some(s) = (r.sites)(raw) else {
+        return take out
+    }
+    for t in s.tables {
+        if t.kind == "instruction" {
+            continue
+        }
+        // The first block is the entry whatever its number.
+        let first = if t.kind == "block" {
+            2u64
+        } else {
+            1u64
+        }
+        for i in first .. list.len(t.rows) {
+            let move = Move(kind: clone(t.kind), owner: t.owner, row: i, due: Some(i - 1))
+            if let Some(take next) = moved(raw, s, move) {
+                list.push(mut out, take next)
+            }
+        }
+    }
+    take out
+}
+
+/// `raw` with one number that reads a row of `kind` changed to each other row, for every
+/// such number.
+pub fn relinked(raw: Bytes, r: Reader, kind: String) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let Some(s) = (r.sites)(raw) else {
+        return take out
+    }
+    for ref in s.refs {
+        if ref.to.kind != kind {
+            continue
+        }
+        for to in 0u64 .. rows_of(s, ref) {
+            if to != int.widen(ref.to.id) {
+                list.push(mut out, settle(splice(raw, ref.to.start, ref.to.end, uleb(to)), r))
+            }
+        }
+    }
+    take out
+}
+
+/// `raw` with a copy of one instruction at the front of a block, for every block and every
+/// instruction whose first byte is `first`.
+pub fn repeated(raw: Bytes, r: Reader, first: u8) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    let Some(s) = (r.sites)(raw) else {
+        return take out
+    }
+    for from in s.tables {
+        if from.kind != "instruction" {
+            continue
+        }
+        for x in from.rows {
+            if raw[x.start] != first {
+                continue
+            }
+            for to in s.tables {
+                if to.kind != "instruction" || to.owner != from.owner || list.is_empty(to.rows) {
+                    continue
+                }
+                let at = to.rows[0].start
+                let n = list.len(to.rows)
+                let mut put = uleb(n + 1)
+                list.append(mut put, list.slice(raw, x.start, x.end))
+                list.push(mut out, splice(raw, at - list.len(uleb(n)), at, put))
+            }
+        }
+    }
+    take out
+}
+
+pub fn extreme(mut s: std.prop.Source, n: u64) -> u64 {
+    let picks: List[
+        u64,
+    ] = [
+        n,
+        n + 1,
+        0x7f,
+        0x80,
+        0xffff,
+        0x7fffffff,
+        0x80000000,
+        0xffffffff,
+        0x100000000,
+        0x7fffffffffffffff,
+        0x8000000000000000,
+        0xfffffffffffffff8,
+        0xffffffffffffffff,
+    ]
+    picks[std.prop.below(mut s, list.len(picks))]
+}
+
+// The start of a row, for a note.
+fn hex(row: Bytes) -> String {
+    let mut out = ""
+    for i in 0u64 .. std.order.min(list.len(row), 12) {
+        string.push(mut out, "\(row[i]:02x)")
+    }
+    take out
+}
+
+fn pick_row(mut s: std.prop.Source, t: Table) -> Span {
+    clone(t.rows[std.prop.below(mut s, list.len(t.rows))])
+}
+
+fn edit_rows(mut s: std.prop.Source, raw: Bytes, t: Table) -> (String, Bytes) {
+    let n = list.len(t.rows)
+    let first = t.rows[0].start
+    let head = first - list.len(uleb(n))
+    let a = std.prop.below(mut s, n)
+    let row = view t.rows[a]
+    let picked = list.slice(raw, row.start, row.end)
+    match std.prop.below(mut s, 6) {
+        0 => {
+            let b = std.prop.below(mut s, n)
+            let (lo, hi) = if a < b {
+                (a, b)
+            } else {
+                (b, a)
+            }
+            if lo == hi {
+                return ("nothing", clone(raw))
+            }
+            let (x, y) = (view t.rows[lo], view t.rows[hi])
+            let mut out = clone(list.slice(raw, 0, x.start))
+            list.append(mut out, list.slice(raw, y.start, y.end))
+            list.append(mut out, list.slice(raw, x.end, y.start))
+            list.append(mut out, list.slice(raw, x.start, x.end))
+            list.append(mut out, list.slice(raw, y.end, list.len(raw)))
+            (
+                "swap \(t.kind) \(lo) (\(hex(list.slice(raw, x.start, x.end)))) and \(hi) (\(hex(list.slice(raw, y.start, y.end))))",
+                take out,
+            )
+        },
+        1 => {
+            let mut out = clone(list.slice(raw, 0, head))
+            bytebuf.append_uleb(mut out, n - 1)
+            list.append(mut out, list.slice(raw, first, row.start))
+            list.append(mut out, list.slice(raw, row.end, list.len(raw)))
+            ("drop \(t.kind) \(a) (\(hex(picked)))", take out)
+        },
+        2 => {
+            let to = std.prop.below(mut s, n + 1)
+            let at = if to == n {
+                t.rows[n - 1].end
+            } else {
+                t.rows[to].start
+            }
+            let mut out = clone(list.slice(raw, 0, head))
+            bytebuf.append_uleb(mut out, n + 1)
+            list.append(mut out, list.slice(raw, first, at))
+            list.append(mut out, picked)
+            list.append(mut out, list.slice(raw, at, list.len(raw)))
+            ("repeat \(t.kind) \(a) (\(hex(picked))) at \(to)", take out)
+        },
+        3 => {
+            let under = pick_row(mut s, t)
+            (
+                "copy \(t.kind) \(a) (\(hex(picked))) over the one at byte \(under.start)",
+                splice(raw, under.start, under.end, picked),
+            )
+        },
+        4 => {
+            let to = if std.prop.weighted(mut s, 1, 2) {
+                extreme(mut s, n)
+            } else {
+                std.prop.below(mut s, n + 3)
+            }
+            ("count \(n) \(t.kind) rows as \(to)", splice(raw, head, first, uleb(to)))
+        },
+        _ => {
+            let at = row.start + std.prop.below(mut s, row.end - row.start)
+            let to: u8 = int.truncate(std.prop.below(mut s, 256))
+            (
+                "byte \(at - row.start) of \(t.kind) \(a) becomes \(to)",
+                splice(raw, at, at + 1, [to]),
+            )
+        },
+    }
+}
+
+// A byte to change. The frame's name and version are seldom worth it.
+pub fn place(mut s: std.prop.Source, len: u64) -> u64 {
+    if len > 10 && !std.prop.weighted(mut s, 1, 32) {
+        10 + std.prop.below(mut s, len - 10)
+    } else {
+        std.prop.below(mut s, len)
+    }
+}
+
+pub fn edit(mut s: std.prop.Source, mut c: Mutant, r: Reader) {
+    let len = list.len(c.raw)
+    let mode = std.prop.below(mut s, 20)
+    let (note, next) = if mode < 14 {
+        let Some(sites) = (r.sites)(c.raw) else {
+            return
+        }
+        if mode < 6 && !list.is_empty(sites.refs) {
+            let out = std.prop.weighted(mut s, 1, 12)
+            let mut pick = std.prop.below(mut s, list.len(sites.refs))
+            for _ in 0u64 .. 4 {
+                if out || rows_of(sites, sites.refs[pick]) > 1 {
+                    break
+                }
+                pick = std.prop.below(mut s, list.len(sites.refs))
+            }
+            let link = view sites.refs[pick].to
+            let n = rows_of(sites, sites.refs[pick])
+            if n < 2 && !out {
+                return
+            }
+            let to = if out {
+                extreme(mut s, n)
+            } else {
+                (int.widen(link.id) + 1 + std.prop.below(mut s, n - 1)) % n
+            }
+            let what = "\(link.kind) \(link.id) at byte \(link.start) becomes \(to)"
+            if to >= n && option.is_none(c.doomed) {
+                c.doomed = Some(clone(what))
+            }
+            (take what, splice(c.raw, link.start, link.end, uleb(to)))
+        } else {
+            let mut filled: List[u64] = []
+            for t in 0u64 .. list.len(sites.tables) {
+                if !list.is_empty(sites.tables[t].rows) {
+                    list.push(mut filled, t)
+                }
+            }
+            if list.is_empty(filled) {
+                return
+            }
+            let t = filled[std.prop.below(mut s, list.len(filled))]
+            edit_rows(mut s, c.raw, sites.tables[t])
+        }
+    } else if mode < 17 {
+        let at = place(mut s, len)
+        let to: u8 = if std.prop.weighted(mut s, 1, 2) {
+            int.truncate(std.prop.below(mut s, 8))
+        } else {
+            int.truncate(std.prop.below(mut s, 256))
+        }
+        ("byte \(at) becomes \(to)", splice(c.raw, at, at + 1, [to]))
+    } else if mode == 17 {
+        let at = place(mut s, len)
+        let to = extreme(mut s, 0)
+        ("number \(to) at byte \(at)", splice(c.raw, at, at + 1, uleb(to)))
+    } else if mode == 18 {
+        let at = place(mut s, len)
+        let to = extreme(mut s, 0)
+        let mut word: Bytes = []
+        list.put_word_le(mut word, to)
+        ("word \(to) at byte \(at)", splice(c.raw, at, std.order.min(at + 8, len), word))
+    } else if std.prop.weighted(mut s, 1, 2) {
+        let at = std.prop.below(mut s, len)
+        if option.is_some((r.sites)(c.raw)) {
+            c.doomed = Some("end at byte \(at)")
+        }
+        ("end at byte \(at)", clone(list.slice(c.raw, 0, at)))
+    } else {
+        let more = 1 + std.prop.below(mut s, 3)
+        let mut out = clone(c.raw)
+        for _ in 0u64 .. more {
+            list.push(mut out, int.truncate(std.prop.below(mut s, 256)))
+        }
+        if option.is_some((r.sites)(c.raw)) {
+            c.doomed = Some("\(more) bytes after the end")
+        }
+        ("\(more) bytes after the end", take out)
+    }
+    list.push(mut c.edits, take note)
+    c.raw = take next
+}
+
+pub fn draw(mut s: std.prop.Source, corpus: List[Base], r: Reader) -> Mutant {
+    let base = view corpus[std.prop.below(mut s, list.len(corpus))]
+    let mut c = Mutant(base: clone(base.name), edits: [], raw: clone(base.raw), doomed: None)
+    let n = 1 + std.prop.below(mut s, 3)
+    for _ in 0u64 .. n {
+        if list.is_empty(c.raw) || option.is_some(c.doomed) {
+            break
+        }
+        std.prop.span(
+            mut s,
+            0x100000000,
+            fn(mut s: std.prop.Source) {
+                edit(mut s, mut c, r)
+            },
+        )
+    }
+    if option.is_none(c.doomed) && !std.prop.weighted(mut s, 1, 8) {
+        let next = settle(c.raw, r)
+        if next != c.raw {
+            list.push(mut c.edits, "renumber")
+        }
+        c.raw = take next
+    }
+    take c
+}
+
+pub fn show(c: Mutant, mut out: String) {
+    string.push(mut out, "\(c.base):")
+    for e in c.edits {
+        string.push(mut out, " [\(e)]")
+    }
+    string.push(mut out, " = ")
+    for b in c.raw {
+        string.push(mut out, "\(b:02x)")
+    }
+}

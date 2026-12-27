@@ -7,7 +7,6 @@ type Flow {
     access: Bytes,
     loans: List[u32],
     rows: LoanRows,
-    missing: Bytes,
     slots: Bytes,
     // What a place's value was made from, and whether it was left behind
     // by the pointer that names it.
@@ -163,7 +162,6 @@ fn no_flow() -> Flow {
         access: list.new(),
         loans: list.new(),
         rows: no_rows(),
-        missing: list.new(),
         slots: list.new(),
         derived: list.new(),
         active: list.new(),
@@ -188,7 +186,6 @@ fn copy_flow(state: Flow) -> Flow {
         access: clone(state.access),
         loans: clone(state.loans),
         rows: no_rows(),
-        missing: clone(state.missing),
         slots: clone(state.slots),
         derived: clone(state.derived),
         active: clone(state.active),
@@ -248,9 +245,6 @@ fn join_flow(
     settle_rows(mut state.rows, mut d)?
     let mut changed = false
     if let Some(mut acc) = work.incoming[target] {
-        if union_bits(mut acc.missing, state.missing) {
-            changed = true
-        }
         if union_bits(mut acc.slots, state.slots) {
             changed = true
         }
@@ -512,8 +506,39 @@ fn local_id(b: LocalBody, r: Reference) -> u64 {
     id
 }
 
-fn available(b: LocalBody, now: Flow, r: Reference, f: u64, bi: u64) -> Result[(), AdmissionError] {
-    if (r.kind == ValueRef || r.kind == AddressRef) && now.missing[local_id(b, r)] != 0 {
+// What reaches a block: the values and addresses some path to it does not define.
+type Undefined {
+    words: List[Option[List[u64]]],
+    queued: Bytes,
+    cost: u64,
+}
+
+fn leave_undefined(
+    mut u: Undefined,
+    target: u64,
+    state: List[u64],
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    if let Some(mut old) = u.words[target] {
+        if union_words(mut old, state) {
+            u.queued[target] = 1
+        }
+        return Ok(())
+    }
+    charge(mut d, u.cost)?
+    u.words[target] = Some(clone(state))
+    u.queued[target] = 1
+    Ok(())
+}
+
+fn defined(
+    b: LocalBody,
+    state: List[u64],
+    r: Reference,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    if (r.kind == ValueRef || r.kind == AddressRef) && contains_slot(state, 0, local_id(b, r)) {
         let label = if r.kind == ValueRef {
             "v"
         } else {
@@ -523,6 +548,113 @@ fn available(b: LocalBody, now: Flow, r: Reference, f: u64, bi: u64) -> Result[(
             f,
             bi, "\(label)\(r.id) is used on a path that does not define it",
         ))
+    }
+    Ok(())
+}
+
+fn define(mut state: List[u64], id: u64) {
+    state[id / 64] = state[id / 64] & ~(1u64 << (id % 64))
+}
+
+// Every path to a use defines what it reads. A path here is any edge of the body, with the
+// arms a drop flag rules out: native code has a register to read on those too.
+fn defined_uses(b: LocalBody, f: u64, by_index: bool, mut d: Debit) -> Result[(), AdmissionError] {
+    let held = d.decoded
+    let count = list.len(b.blocks)
+    let words = slot_words(1, list.len(b.values) + list.len(b.addresses))
+    let components = block_components(b, by_index, mut d)?
+    let cost = 8 * words + 24
+    charge(mut d, count * 33 + cost)?
+    let mut u = Undefined(words: list.with_capacity(count), queued: filled(count, 0), cost: cost)
+    for _ in 0u64 .. count {
+        list.push(mut u.words, None)
+    }
+    let mut entry: List[u64] = list.with_capacity(words)
+    list.fill(mut entry, words, 0xffffffffffffffffu64)
+    leave_undefined(mut u, 0, entry, mut d)?
+    for g in 0u64 .. list.len(components.groups) {
+        let group = view components.groups[g]
+        let mut again = true
+        while again {
+            again = false
+            for bi in group {
+                if u.queued[bi] == 0 {
+                    continue
+                }
+                u.queued[bi] = 0
+                again = components.loops[g] != 0
+                let Some(mut state) = clone(u.words[bi]) else {
+                    continue
+                }
+                defined_block(b, f, bi, mut state, mut u, mut d)?
+            }
+        }
+        for bi in group {
+            if option.is_some(replace(mut u.words[bi], None)) {
+                d.decoded -= cost
+            }
+        }
+    }
+    d.decoded = held
+    Ok(())
+}
+
+fn defined_block(
+    b: LocalBody,
+    f: u64,
+    bi: u64,
+    mut state: List[u64],
+    mut u: Undefined,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let block = view b.blocks[bi]
+    for p in block.params.refs {
+        define(mut state, int.widen(p.id))
+    }
+    for i in block.insts.start .. block.insts.end {
+        let inst = view b.instructions[i]
+        let refs = view inst.operands.refs
+        let operands = if inst.opcode == 17 {
+            view b.calls[int.widen(refs[0].id)].row.refs
+        } else {
+            refs
+        }
+        let results = result_refs(b, i)
+        for j in 0u64 .. list.len(operands) {
+            let r = view operands[j]
+            if r.kind == BlockRef {
+                leave_undefined(mut u, int.widen(r.id), state, mut d)?
+                continue
+            }
+            let mut made = inst.opcode == 11 && j == 0
+            for v in results {
+                made = made || v.start == r.start
+            }
+            if !made {
+                defined(b, state, r, f, bi)?
+            }
+        }
+        if inst.opcode == 11 {
+            for link in b.addresses[int.widen(refs[0].id)].refs {
+                defined(b, state, link, f, bi)?
+            }
+            define(mut state, local_id(b, refs[0]))
+        }
+        for v in results {
+            define(mut state, int.widen(v.id))
+        }
+    }
+    for r in block.term.row.refs {
+        defined(b, state, r, f, bi)?
+        if r.kind == EdgeRef {
+            let e = view b.edges[int.widen(r.id)].refs
+            for i in 1u64 .. list.len(e) {
+                defined(b, state, e[i], f, bi)?
+            }
+            leave_undefined(mut u, int.widen(e[0].id), state, mut d)?
+        } else if r.kind == BlockRef {
+            leave_undefined(mut u, int.widen(r.id), state, mut d)?
+        }
     }
     Ok(())
 }
@@ -703,21 +835,6 @@ fn local_origins(
         }
     }
     Ok(take o)
-}
-
-fn make_address(
-    b: LocalBody,
-    mut now: Flow,
-    r: Reference,
-    f: u64,
-    bi: u64,
-) -> Result[(), AdmissionError] {
-    let row = view b.addresses[int.widen(r.id)]
-    for link in row.refs {
-        available(b, now, link, f, bi)?
-    }
-    now.missing[local_id(b, r)] = 0
-    Ok(())
 }
 
 fn check_place(
@@ -1269,7 +1386,6 @@ fn step_flow(
         if (j >= first && j < first + list.len(results)) || (t == 11 && j == 0) {
             continue
         }
-        available(b, now, link, f, bi)?
         if link.kind == AddressRef {
             if p.carries {
                 check_carrier_hold(raw, m, b, p, now, inst, j, link.id, f, bi)?
@@ -1361,7 +1477,6 @@ fn step_flow(
     let n = list.len(now.slots)
     for v in results {
         let id: u64 = int.widen(v.id)
-        now.missing[id] = 0
         now.consumed[id] = 0
     }
     access_effect(raw, m, b, p, dg, inst, results, mut now)
@@ -1375,7 +1490,6 @@ fn step_flow(
         }
     }
     if t == 11 {
-        make_address(b, mut now, refs[0], f, bi)?
         check_way(dg, now, local_id(b, refs[0]), refs[0].id, f, bi)?
     } else if t == 14 {
         let k: u64 = int.widen(refs[0].id)
@@ -1579,7 +1693,6 @@ fn terminate_flow(
     let term = view b.blocks[bi].term
     for j in 0u64 .. list.len(term.row.refs) {
         let r = view term.row.refs[j]
-        available(b, now, r, f, bi)?
         if r.kind == AddressRef {
             check_place(dg, b, now, o, r, f, bi, false)?
         } else if r.kind == BlockRef {
@@ -1602,9 +1715,6 @@ fn terminate_flow(
                     send_flow(mut work, target, mut now, mut d)?
                 }
                 continue
-            }
-            for i in 0u64 .. list.len(params) {
-                available(b, now, e[i + 1], f, bi)?
             }
             let mut flag: Option[u32] = None
             if term.opcode == 1 {
@@ -1762,11 +1872,11 @@ fn ordered_flow(
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
     let held = d.decoded
+    defined_uses(b, f, by_index, mut d)?
     let modes = owner_modes(p, raw, m, b, sig, f, mut d)?
     let names = drop_names(raw, m, b, p, modes, sig, recipes, mut d)?
     let dg = build_drop_guards(raw, m, f, b, p, modes, sig, take names, mut d)?
     let count = list.len(b.blocks)
-    let width = list.len(b.values) + list.len(b.addresses)
     let n = list.len(b.slots) + 1
     // Only a body with such a call keeps undecided places.
     let mut asks = 0u64
@@ -1788,15 +1898,12 @@ fn ordered_flow(
         + list.len(dg.binding_slots)
         + list.len(dg.reads)
         + dg.loaded.count
-    // Definedness per value and address, status per slot and the anchor words.
+    // Status per slot and the anchor words.
     // Loan rows are charged per cell once, when the row table stores them.
     let anchor_words = slot_words(n, n)
     let link_words = (list.len(dg.names.tracked) + 63) / 64
     let state_bytes = int.saturating_add(
-        int.saturating_add(
-            width,
-            int.saturating_add(n, int.saturating_mul(anchor_words + link_words, 8)),
-        ),
+        int.saturating_add(n, int.saturating_mul(anchor_words + link_words, 8)),
         int.saturating_add(handle_bytes, guard_bytes),
     )
     let origins = if carried_result(sig) != None {
@@ -1830,7 +1937,6 @@ fn ordered_flow(
         loans: take handles,
         rows: no_rows(),
         consumed: filled(list.len(b.values), 0),
-        missing: filled(width, 1),
         slots: filled(n, 0),
         derived: filled(list.len(dg.names.tracked), 0),
         active: filled(list.len(dg.borrows), 0),
@@ -1904,9 +2010,6 @@ fn ordered_flow(
                 now.rows = replace(mut rows, no_rows())
                 settle_rows(mut now.rows, mut d)?
                 let block = view b.blocks[bi]
-                for p in block.params.refs {
-                    now.missing[int.widen(p.id)] = 0
-                }
                 for i in block.insts.start .. block.insts.end {
                     if let Error(
                         take why,
