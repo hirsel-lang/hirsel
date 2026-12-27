@@ -2,7 +2,7 @@
 
 Run `bash hirsel-perf/run --rows flex-layout` in the portable bundle. Setup needs
 G++ with C++20, GNU Make, cmp and OpenSSL development headers. The engines
-are the retained [UI solver](https://github.com/hirsel-lang/ui/tree/357c12c01cd19a148929330087a855e85dba2c33/ui_core)
+are the retained [UI solver](https://github.com/hirsel-lang/ui/tree/2a0f420193d2fad868815b4c709fa1ba883afd93/ui_core)
 and [Yoga](https://github.com/facebook/yoga/tree/d2023f775376c1e8bf7895983a0f2d34052d22c1)
 ([MIT](third_party/yoga/LICENSE)). The driver calls `YGNodeCalculateLayout`
 with LTR direction and scale 1. Both execute on one x86-64 thread. Hirsel
