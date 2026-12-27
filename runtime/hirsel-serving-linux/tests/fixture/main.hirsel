@@ -6,6 +6,8 @@ const CHILD: String = ", out: Stdout, tasks: Tasks, child: Exec"
 
 const ENVIRONMENT: String = ", out: Stdout, vars: Env"
 
+const VIEW: String = ", out: Stdout, tasks: Tasks, input: Stdin, view_dir: Dir"
+
 const NETWORK: String = ", n: Net"
 
 const HTTP: String = ", out: Stdout, err: Stderr, tasks: Tasks, n: Net"
@@ -63,6 +65,57 @@ const ABANDONED: String =
     #|    assert(result.unwrap(std.http_client.read(mut conn, mut part)) != 0)
     #|    say(out, "abandoned \(std.http_client.status(std.http_client.head(conn))) \(part[1])")
     #|    fail("mid-body")
+    #|}
+    #|
+
+// On a pipe the secret read is refused and leaves the bytes. On a terminal the Place uses its view,
+// which holds no CreateExecutable, DiscoverCwd, ReadRoot or ReadEffectiveUid, then cancels a waiting
+// read and reads a secret: the key of case 2 of RFC 4231.
+const VIEW_PROGRAM: String =
+    #|fn view_code[T](r: Result[T, IoError]) -> u64 {
+    #|    match r { Ok(_) => 0, Error(Denied) => 2, Error(NotFound) | Error(Exists) | Error(Closed) | Error(Other(_)) | Error(NoSpace) => 3 }
+    #|}
+    #|fn view_made(r: Result[HostFile, WriteError]) -> u64 {
+    #|    match r { Ok(_) => 0, Error(e) => match e.error { Denied => 2, NotFound | Exists | Closed | Other(_) | NoSpace => 3 } }
+    #|}
+    #|fn view_name(take b: Bytes) -> host.Component { result.unwrap(host.component(take b)) }
+    #|fn view_waits(input: Stdin, take entered: Sender[u64]) -> bool waits {
+    #|    result.unwrap(channel.send(entered, 1))
+    #|    let Error(Aborted) = stdin.read_secret(input, "mac", Never) else { return false }
+    #|    true
+    #|}
+    #|fn check_view(out: Stdout, tasks: Tasks, input: Stdin, v: Dir) -> Result[(), Exit] waits {
+    #|    let mut b: Bytes = list.with_capacity(16)
+    #|    if !stdin.is_terminal(input) {
+    #|        let Error(NotTerminal) = stdin.read_secret(input, "mac", Never) else { fail("read a pipe") }
+    #|        assert(result.unwrap(stdin.read(input, mut b, Never)) == 5 && b == b"Jefe\n")
+    #|        result.unwrap(stdout.write_line(out, "piped"))
+    #|        return Ok(())
+    #|    }
+    #|    let mut leaf = result.unwrap(host.open(v, "box/leaf", Read))
+    #|    assert(result.unwrap(host.read(mut leaf, mut b)) == 4 && b == b"leaf")
+    #|    result.unwrap(host.create_link(v, view_name(b"way"), b"box/leaf"))
+    #|    list.clear(mut b)
+    #|    assert(result.unwrap(host.read_link(v, view_name(b"way"), mut b)) == 8 && b == b"box/leaf")
+    #|    let mut made = result.unwrap(host.create_mode(v, view_name(b"made"), 0o600))
+    #|    result.unwrap(host.set_mode(mut made, 0o640))
+    #|    assert(view_code(host.set_mode(mut made, 0o740)) == 2)
+    #|    assert(result.unwrap(host.posix_metadata(v, "made")).mode == 0o640)
+    #|    assert(view_code(host.open(v, "../beyond", Read)) == 2 && view_code(host.open_dir(v, "..")) == 2)
+    #|    assert(view_code(host.open(v, "out", Read)) == 2 && view_code(host.open_regular_at(v, b"out")) == 2)
+    #|    assert(view_made(host.create_executable(v, view_name(b"run"))) == 2)
+    #|    assert(view_code(host.effective_uid(v)) == 2)
+    #|    let (entered, inside): (Sender[u64], Receiver[u64]) = channel.new(1)
+    #|    let mut child = task.spawn(tasks, bytes 262144, input, take entered, view_waits)
+    #|    assert(result.is_ok(channel.receive(inside)))
+    #|    task.cancel(mut child)
+    #|    let Ok(true) = task.join(take child) else { fail("read on") }
+    #|    result.unwrap(stdout.write_line(out, "cancelled"))
+    #|    let key = result.unwrap(stdin.read_secret(input, "mac", Never))
+    #|    let tag = b"\x5b\xdc\xc1\x46\xbf\x60\x75\x4e\x6a\x04\x24\x26\x08\x95\x75\xc7\x5a\x00\x3f\x08\x9d\x27\x39\x83\x9d\xec\x58\xb9\x64\xec\x38\x43"
+    #|    let Ok(true) = secret.verify_hmac_sha256(key, b"what do ya want for nothing?", tag) else { fail("tag") }
+    #|    result.unwrap(stdout.write_line(out, "opened"))
+    #|    Ok(())
     #|}
     #|
 
@@ -124,6 +177,8 @@ fn recipe(
         "check_child(out, tasks, child)?\n"
     } else if extra == ENVIRONMENT {
         "check_env(out, vars)?\n"
+    } else if extra == VIEW {
+        "check_view(out, tasks, input, view_dir)?\n"
     } else {
         ""
     }
@@ -150,6 +205,8 @@ fn recipe(
             #|}
             #|
         (clone(dedicated), probe)
+    } else if extra == VIEW {
+        (clone(dedicated), clone(VIEW_PROGRAM))
     } else if path == "" {
         ("", "")
     } else {
@@ -223,6 +280,10 @@ fn recipe(
         dirs: if extra == ", view_dir: Dir" {
             let mut d = directory(".", false, false)
             d.view = Some(64)
+            [take d]
+        } else if extra == VIEW {
+            let mut d = directory("view", false, false)
+            d.view = Some(1 | 2 | 8 | 64 | 256)
             [take d]
         } else if path == "" {
             []
@@ -503,8 +564,9 @@ fn dedicated(
     root: Dir,
     p: hcompiler.release.Publication,
     limits: admission.publication.Limits,
-    child: bool,
+    place: String,
 ) -> Result[(), String] waits {
+    let child = place == "child-place"
     let read = scoped fn(kind: u8, hash: Digest, n: u64) -> Result[Bytes, String] waits {
         for obj in p.objects {
             if obj.digest == hash && obj.kind == kind && list.len(obj.data) == n {
@@ -555,12 +617,7 @@ fn dedicated(
     if !image.linked {
         return Error("missing dedicated runtime")
     }
-    let name = if child {
-        "child-place"
-    } else {
-        "env-place"
-    }
-    std.file.write(root, name, image.image) ?=> |_| "write dedicated Place"
+    std.file.write(root, place, image.image) ?=> |_| "write dedicated Place"
     Ok(())
 }
 
@@ -705,8 +762,13 @@ fn publish(
     }
     let rev = framed(b"hirsel.code-revision.v2", inline.as_list(links[2].address))
     let factory = view projection.place_names[3]
-    if extra == CHILD || extra == ENVIRONMENT {
-        dedicated(root, p, limits, extra == CHILD)?
+    for (
+        grants,
+        place,
+    ) in [(CHILD, "child-place"), (ENVIRONMENT, "env-place"), (VIEW, "view-place")] {
+        if extra == grants {
+            dedicated(root, p, limits, place)?
+        }
     }
     let image = if extra == PROVIDERS {
         assembled(p, c, limits)?
@@ -797,6 +859,7 @@ fn make(root: Dir, standard: Dir, out: Stdout) -> Result[(), String] waits {
     let (providers, _) = publish(root, PROVIDERS, "", "", "", "", "")?
     let (child, _) = publish(root, CHILD, "", "", "", "", "")?
     let (vars, _) = publish(root, ENVIRONMENT, "", "", "", "", "")?
+    let _ = publish(root, VIEW, "", "", "", "", "")?
     let mut sockets = ""
     for rule in ["Resolve alpha.test", "UdpBind 127.0.0.1/32 0-65535", "UnixRoot scratch ."] {
         let (key, _) = publish(root, NETWORK, "", rule, "", "", "")?

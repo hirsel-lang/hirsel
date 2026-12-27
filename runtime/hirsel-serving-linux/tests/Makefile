@@ -53,11 +53,32 @@ packed-tree:
 	(
 	    cd state
 	    ../make-fixture > keys
-	    chmod 500 child-place env-place
+	    chmod 500 child-place env-place view-place
 	    vars=$$(PLACE_LAW_ENV_A=first ./env-place)
 	    child=$$(./child-place '--hirsel-exec=host.hdata tool')
 	    test "$$vars" = environment
 	    test "$$child" = 'exec replies'
+	    mkdir -p view/box
+	    printf leaf > view/box/leaf
+	    printf beyond > beyond
+	    ln -s ../beyond view/out
+	    test "$$(printf 'Jefe\n' | ./view-place)" = piped
+	    coproc VIEW { exec script -qec ./view-place /dev/null; }
+	    viewer=$$VIEW_PID
+	    exec {answers}<&"$${VIEW[0]}" {secret}>&"$${VIEW[1]}"
+	    read -r -t 25 -u "$$answers" line
+	    test "$$line" = $$'cancelled\r'
+	    # The read drops what was typed before it, so offer the line until one is taken.
+	    for _ in {1..40}; do
+	        printf 'Jefe\n' >&"$$secret"
+	        read -r -t 1 -u "$$answers" line || test $$? -gt 128
+	        test "$$line" != $$'opened\r' || break
+	    done
+	    test "$$line" = $$'opened\r'
+	    wait "$$viewer"
+	    exec {answers}<&- {secret}>&-
+	    test "$$(readlink view/way) $$(stat -c %a view/made)" = 'box/leaf 640'
+	    test "$$(cd view && echo *)" = 'box made out way'
 	    $(MAKE) -sf "$(abspath tools/pack-host/Makefile)" launch-laws
 	    mv dedicated "objects/images/$$pin"
 	)
