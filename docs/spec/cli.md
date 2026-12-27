@@ -1003,7 +1003,9 @@ deploys the `app.hirsel` release in `DIR` (the current directory by default), a 
 
 `hirsel deploy FILE.hpkg --as NAME --plan-out PLAN.json` plans a first install or an update for that tenant and name. Use `--set deploy.origin.SLOT=HOST` or `--set 'deploy.suffix.SLOT=*.HOST'` to choose a published site's name. The [installation review](app.md#installing-an-app-archive) gives the saved revision, old and new releases, changes to members, publication trees and asset generations, and permission offers, and the proposed revision. Check both versions of every changed offer. A host or site name already claimed by another App is refused before submission. Removing a member keeps its Store, and removing a site stops serving it.
 
-`hirsel rollback --revision REV --plan-out PLAN.json` plans a return to the named earlier installation revision on this host. Use the 64 hexadecimal digits from `result.revision`. The host keeps the current revision and seven earlier ones. Rollback does not rewind Store data.
+`hirsel rollback --revision REV --plan-out PLAN.json` plans a return to the named earlier deployment revision on this host. This works for Apps deployed from source and from an archive. Use the 64 hexadecimal digits from `result.revision`, which `hirsel status` and deploy output show. The host keeps the current revision and seven earlier ones. A revision outside that window, an unknown revision, or the revision already running is refused with the selectable window in the error. Rollback does not rewind Store data.
+
+Rollback uses the ordinary deployment plan, review, approval, Prepare and switch for both dedicated and packed Places. The older release must provide any Store row migration required to open the current data. If it does not, the plan is refused before a Place changes.
 
 Submit either live plan with `hirsel op decide @PLAN.json [--wait[=DURATION]]`. Waiting applies to submission. A hold still needs its own decision. After a lost reply, repeat the same submission. If a different revision has replaced the one you reviewed, the command exits 75 and submits nothing.
 
