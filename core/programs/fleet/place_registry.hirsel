@@ -19,6 +19,10 @@ pub const END_RIGHT: u64 = 256
 
 const PLACES_RIGHTS: u64 = 391
 
+/// A create payload fits both the Fleet request frame and one Place's existing
+/// metadata reservation. The metadata reservation is the smaller bound.
+pub const PLACE_BIRTH_DATA_BYTES: u64 = fleet_resources.vector.PLACE_METADATA_BYTES
+
 /// The wire form is `platform.operator.PlaceIdentity`. Records keep their own.
 pub type PlaceIdentity: codec + key + send {
     namespace_generation: u64,
@@ -69,11 +73,52 @@ pub type PlaceState: codec + key + send = PlaceLive | PlaceRetired
 pub type PlaceRecord: codec + key + send {
     key: Bytes,
     seed_digest: Inline[u8, 32],
+    seed: Option[Bytes],
+    settings: Option[Bytes],
+    birth_receipt: Option[Bytes],
     room: PlaceRoom,
     grant: u64,
     operation: Inline[u8, 16],
     state: PlaceState,
     place: Option[u64]
+}
+
+type FormerPlaceRecord: codec + send {
+    key: Bytes,
+    seed_digest: Inline[u8, 32],
+    room: PlaceRoom,
+    grant: u64,
+    operation: Inline[u8, 16],
+    state: PlaceState,
+    place: Option[u64]
+}
+
+fn restore_place_record(
+    mut _lookup: store.Lookup,
+    _env: (),
+    take row: FormerPlaceRecord,
+) -> Result[PlaceRecord, ()] {
+    let FormerPlaceRecord(
+        key: take key,
+        seed_digest: seed_digest,
+        room: take room,
+        grant: grant,
+        operation: operation,
+        state: state,
+        place: place,
+    ) = take row
+    Ok(PlaceRecord(
+        key: take key,
+        seed_digest,
+        seed: None,
+        settings: None,
+        birth_receipt: None,
+        room: take room,
+        grant,
+        operation,
+        state,
+        place,
+    ))
 }
 
 pub type PlacesOutcome: codec + key + send = BirthAssigned(Inline[u8, 41]) | GrantAssigned(u64)
@@ -207,6 +252,7 @@ fn by_approval_holder(_request: Bytes, row: (PlacesApproval, u64)) -> Result[u64
 fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
     store.evolve(mut d, "fleet.place_namespaces", store.read_list(0, []), (), restore_namespace)?
     store.evolve(mut d, "fleet.place_approvals", store.read_list(0, []), (), restore_approval)?
+    store.evolve(mut d, "fleet.place_records", store.read_list(0, []), (), restore_place_record)?
     let namespaces: store.TableDecl[
         u64,
         PlaceNamespace,
@@ -568,9 +614,24 @@ fn ensure_in(
     e: (PlaceTables, platform.operator.PlacesAsk, Inline[u8, 41], u64),
 ) -> Result[platform.operator.PlacesResult, store.Error] {
     let (t, ask, birth, tenure) = view e
-    let EnsurePlace(key, room, seed) = view ask.action else {
+    let EnsurePlace(create) = view ask.action else {
         return Ok(PlacesRefused(PlacesMalformed))
     }
+    let seed_digest = std.sha256.hash(create.seed)
+    let receipt_bytes = match view create.birth_receipt {
+        Some(receipt) => list.len(receipt),
+        None => 0u64,
+    }
+    let payload_bytes = int.saturating_add(
+        list.len(create.seed),
+        int.saturating_add(list.len(create.settings), receipt_bytes),
+    )
+    if payload_bytes > PLACE_BIRTH_DATA_BYTES {
+        return Ok(PlacesRefused(PlacesBirthDataFull(PLACE_BIRTH_DATA_BYTES)))
+    }
+    let key = view create.key
+    let room = view create.room
+    let seed = seed_digest
     let generation = ask.namespace_generation
     let (take held, take chain) = match authorized(tx, t, ask, ENSURE_RIGHT, tenure)? {
         LineageHeld(take space, take chain) => (take space, take chain),
@@ -594,15 +655,41 @@ fn ensure_in(
     let kept = recorded_room(room)
     let mut seated: Option[u64] = None
     let known = store.fetch(tx, t.keys, (generation, clone(key)))?
+    // Rows written before S8a have only the digest. The next ensure carries the
+    // missing values and upgrades that row in this same transaction.
     if let Some(live) = known {
         let at = PlaceIdentity(namespace_generation: generation, birth: live)
-        let Some(record) = store.fetch(tx, t.records, at)? else {
+        let Some(mut record) = store.fetch(tx, t.records, at)? else {
             return Error(Conflict("Place key"))
         }
         if record.seed_digest != seed || record.room != kept {
             return Ok(PlacesRefused(PlacesConflict))
         }
+        if let Some(old) = view record.seed {
+            if old != create.seed {
+                return Ok(PlacesRefused(PlacesConflict))
+            }
+        } else {
+            record.seed = Some(clone(create.seed))
+        }
+        if let Some(old) = view record.settings {
+            if old != create.settings {
+                return Ok(PlacesRefused(PlacesConflict))
+            }
+        } else {
+            record.settings = Some(clone(create.settings))
+        }
+        if let Some(receipt) = view create.birth_receipt {
+            if let Some(old) = view record.birth_receipt {
+                if old != receipt {
+                    return Ok(PlacesRefused(PlacesConflict))
+                }
+            } else {
+                record.birth_receipt = Some(clone(receipt))
+            }
+        }
         seated = record.place
+        store.put(mut tx, t.records, at, record)?
     }
     if space.operations >= space.operation_limit {
         return Ok(PlacesRefused(PlacesOperationsFull(space.operation_limit)))
@@ -624,6 +711,9 @@ fn ensure_in(
                 PlaceRecord(
                     key: clone(key),
                     seed_digest: seed,
+                    seed: Some(clone(create.seed)),
+                    settings: Some(clone(create.settings)),
+                    birth_receipt: clone(create.birth_receipt),
                     room: kept,
                     grant: ask.grant,
                     operation: ask.operation,
@@ -668,6 +758,9 @@ fn retire_record(mut tx: store.Tx, t: PlaceTables, at: PlaceIdentity) -> Result[
     space.revision += 1
     store.put(mut tx, t.namespaces, generation, space)?
     let _ = store.delete(mut tx, t.keys, (generation, clone(record.key)))?
+    record.seed = None
+    record.settings = None
+    record.birth_receipt = None
     record.state = PlaceRetired
     store.put(mut tx, t.records, at, record)
 }
@@ -1169,7 +1262,7 @@ fn places_ask_shaped(ask: platform.operator.PlacesAsk) -> bool {
         return false
     }
     match view ask.action {
-        EnsurePlace(key, ..) => list.len(key) != 0 && list.len(key) <= PLACE_KEY_BYTES,
+        EnsurePlace(create) => list.len(create.key) != 0 && list.len(create.key) <= PLACE_KEY_BYTES,
         ListPlaces(prefix, _, limit) => limit != 0 && list.len(prefix) <= PLACE_KEY_BYTES,
         DelegatePlaces(holder, ..) => holder != 0,
         platform.operator.RetirePlace(..)
