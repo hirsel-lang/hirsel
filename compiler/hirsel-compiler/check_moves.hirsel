@@ -756,7 +756,7 @@ fn walk(
                 || reader_borrow(m, c, e) && !types.plain(m, c.tys, c.field_ty, c.item.types[at])
                 || owning_type(m, c, c.item.types[at]) && scoped_part(m, c, e)
         ) {
-        return Error(refuse(m, token_of(m, e), "OWN-8", "cannot move out of a scoped reader"))
+        return Error(reader_kept(m, c, e))
     }
     if !moving {
         note_joined(m, mut w, e)
@@ -780,7 +780,10 @@ fn walk(
         ) if c.item.kind[at] == VARIANT
             || c.item.kind[at] == FUNCTION_VALUE
             || c.item.kind[at] == INTRINSIC_VALUE => true,
-        Field(..) | Index(..) => walk_place_read(m, mut c, mut w, e, moving)?,
+        Field(..) | Index(..) => match walk_place_read(m, mut c, mut w, e, moving) {
+            Ok(reached) => reached,
+            Error(take r) => return Error(part_kept(m, c, w, e, take r)),
+        },
         Unary(operand: x, ..) => walk(m, mut c, mut w, x, false)?,
         Binary(op: op, left: a, right: b, ..) => {
             let joined = source.syntax.is_binary(m, a)
@@ -796,7 +799,7 @@ fn walk(
         }
         Call(callee: f, args: r, ..) => {
             if moving && borrowed(m, c, w, e) && owning_type(m, c, c.item.types[at]) {
-                return Error(refuse(m, token_of(m, e), "OWN-8", "cannot move out of a view"))
+                return Error(view_kept(m, c, w, e))
             }
             if c.item.kind[at] == ASSERT && r.len == 2 {
                 if !walk(m, mut c, mut w, arg(m, r, 0).value, false)? {
@@ -990,7 +993,7 @@ fn walk(
             let gives_view = c.item.kind[at] == UNWRAP_VIEW || view_try(m, c, e)
             let kept = !gives_view && borrowed(m, c, w, x)
             if moving && gives_view && owning_type(m, c, c.item.types[at]) {
-                return Error(refuse(m, token_of(m, e), "OWN-8", "cannot move out of a view"))
+                return Error(view_kept(m, c, w, e))
             }
             // The operand's error stays in the place that the operand lies in.
             let lies = kept || lies_lent(m, c.tys, c.item.types, c.item.kind, c.item.target, x)
@@ -1019,7 +1022,7 @@ fn walk(
         TryMap(value: x, mapper: f, param: p, ..) => {
             let gives_view = view_try(m, c, e)
             if moving && gives_view && owning_type(m, c, c.item.types[at]) {
-                return Error(refuse(m, token_of(m, e), "OWN-8", "cannot move out of a view"))
+                return Error(view_kept(m, c, w, e))
             }
             let lies = lies_lent(m, c.tys, c.item.types, c.item.kind, c.item.target, x)
             if lies && !drops_error(m, c.item.kind, c.item.target, e, f) {
@@ -1345,7 +1348,7 @@ fn walk(
                 viewable(m, c, w, x, t)?
             }
             if moving && md == source.syntax.VIEW && owning_type(m, c, c.item.types[at]) {
-                return Error(refuse(m, token_of(m, e), "OWN-8", "cannot move out of a view"))
+                return Error(view_kept(m, c, w, e))
             }
             let transfer = md == source.syntax.TAKE
                 && c.item.kind[at] != VIEW_BINDING
@@ -1639,12 +1642,262 @@ fn used(
             owning_type(m, c, c.item.local_ty[int.widen(local)])
                 || types.scoped_callable(c.tys, c.item.local_ty[int.widen(local)])
         ) {
-        return Error(refuse(m, n, "OWN-8", "cannot move out of a view"))
+        return Error(view_kept(m, c, w, e))
     }
     if moving && slot_flag(w, k, SLOT_OWNS) {
         take_slot(mut w, k, source.lex.span_of(source.syntax.token(m, n)))
     }
     Ok(())
+}
+
+// The refusal `r`, whose finding goes on to say how to write the move instead.
+fn advised(take r: Refusal, advice: String) -> Refusal {
+    let mut out = take r
+    if advice != "" {
+        out.detail.rows[0].finding.message = ir.cat3(out.message, ": ", advice)
+    }
+    take out
+}
+
+const MOST_QUOTED: u64 = 60
+
+// The source of `e` where a message can quote it: one short line.
+fn quoted(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[String] {
+    let span = source.syntax.expr_span(m, e)
+    let written = source_text(m, int.widen(span.start), source.lex.end(span))
+    if written == "" || string.byte_len(written) > MOST_QUOTED {
+        return None
+    }
+    for b in string.as_bytes(written) {
+        if b == b'\n' {
+            return None
+        }
+    }
+    Some(take written)
+}
+
+// The copy of `e` that could move in its stead, unless its type or a `noalloc` body forbids one.
+fn copy_of(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> Option[String] {
+    if c.body.noalloc || unique_storage(m, c, c.item.types[int.widen(e.index)], true) {
+        return None
+    }
+    Some(ir.cat3("clone(", quoted(m, e)?, ")"))
+}
+
+// The mode of the parameter in slot `k` where its function could declare it otherwise. A
+// closure's parameters follow the type it is passed as, and a `View[T]` is never owned.
+fn lent_mode(m: source.syntax.Module, w: Flow, k: u64) -> Option[u8] {
+    if w.codec || k < w.first || k - w.first >= int.widen(w.params.len) {
+        return None
+    }
+    let p = m.params[low(w.params) + k - w.first]
+    if direct_view(m, p.ty) {
+        return None
+    }
+    for f in m.functions {
+        if f.params == w.params {
+            return Some(p.mode)
+        }
+    }
+    None
+}
+
+// OWN-8: the refusal to move `e`, which its owner keeps, with the ways to own the value.
+fn view_kept(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> Refusal {
+    let mut x = e
+    if let Moved(mode: md, operand: y, ..) = source.syntax.expr(m, e) && md == source.syntax.VIEW {
+        x = y
+    }
+    let mut own = ""
+    if let Name(token: n) = source.syntax.expr(m, x) && c.item.kind[int.widen(x.index)] == LOCAL {
+        let name = token_text(m, n)
+        let k = int.widen(c.item.target[int.widen(x.index)]) - w.base
+        if slot_flag(w, k, SLOT_OWNS) {
+            own = ir.cat3("move it with `take ", name, "`")
+        } else if let Some(mode) = lent_mode(m, w, k) {
+            own = if mode == source.syntax.MUT {
+                ir.cat3("move its value out with `replace(mut ", name, ", ..)`")
+            } else {
+                ir.cat3("declare the parameter as `take ", name, "` to own it")
+            }
+        } else if k >= w.first + int.widen(w.params.len) {
+            own = ir.cat3("bind it as `take ", name, "` from a value you own")
+        }
+    }
+    let mut advice = ""
+    if let Some(text) = copy_of(m, c, x) {
+        ir.put_text3(mut advice, "copy it with `", text, "`")
+        if own != "" {
+            ir.put_text(mut advice, ", or ")
+        }
+    }
+    ir.put_text(mut advice, own)
+    advised(refuse(m, token_of(m, e), "OWN-8", "cannot move out of a view"), advice)
+}
+
+// OWN-8: the refusal to move `e` out of the reader that lends it, with the copy to move instead.
+fn reader_kept(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> Refusal {
+    let mut advice = ""
+    if let Some(text) = copy_of(m, c, e) {
+        advice = ir.cat3("copy it with `", text, "`")
+    }
+    advised(refuse(m, token_of(m, e), "OWN-8", "cannot move out of a scoped reader"), advice)
+}
+
+// The `let` that takes part `e` out of the whole value it lies in, and that value. `None` where
+// the path passes an index, a holder or a type that this module cannot take apart.
+fn taken_apart(
+    m: source.syntax.Module,
+    c: Ctx,
+    e: source.syntax.ExprId,
+) -> Option[(String, source.syntax.ExprId)] {
+    let mut pattern = ""
+    let mut at = e
+    while let Field(base: b, name: n) = source.syntax.expr(m, at) {
+        let t = c.item.types[int.widen(b.index)]
+        if int.widen(t) < types.FIRST_COMPOSITE || sealed_pattern(m, c, t) != None {
+            return None
+        }
+        let part = token_text(m, n)
+        if let types.RecordOf(r) = c.tys[int.widen(t)] {
+            let def = view m.records[int.widen(r)]
+            if def.compact != source.syntax.NO_TOKEN || def.is_scoped {
+                return None
+            }
+            if pattern == "" {
+                pattern = ir.cat2("take ", part)
+            }
+            let head = ir.cat2(variant_prefix(m, c.session.unit, def.unit), token_text(m, def.name))
+            pattern = ir.cat3(ir.cat4(head, "(", part, ": "), pattern, ", ..)")
+        } else if let types.TupleOf(..) = c.tys[int.widen(t)] {
+            if pattern == "" {
+                pattern = "take part"
+            }
+            let mut items = "("
+            for i in 0u64 .. list.len(types.payload(m, c.tys, c.field_ty, t, 0)) {
+                if i > 0 {
+                    ir.put_text(mut items, ", ")
+                }
+                if ir.int_text(i) == part {
+                    ir.put_text(mut items, pattern)
+                } else {
+                    ir.put_text(mut items, "_")
+                }
+            }
+            pattern = ir.cat2(items, ")")
+        } else {
+            return None
+        }
+        at = b
+    }
+    let value = quoted(m, at)?
+    if c.item.kind[int.widen(at.index)] == LOCAL {
+        Some((ir.cat4("let ", pattern, " = take ", value), at))
+    } else if let Call(..) = source.syntax.expr(m, at) {
+        Some((ir.cat4("let ", pattern, " = ", value), at))
+    } else {
+        None
+    }
+}
+
+// OWN-14: the refusal to move part `e` alone, with its copy and `whole`, the destructure that
+// would give it up. `lent` names a parameter that has to own the value first.
+fn part_refusal(
+    m: source.syntax.Module,
+    c: Ctx,
+    e: source.syntax.ExprId,
+    whole: Option[String],
+    lent: Option[String],
+) -> Refusal {
+    let mut apart = ""
+    if let Some(pattern) = whole {
+        apart = ir.cat3("destructure its owner with `", pattern, "`")
+        if let Some(name) = lent {
+            apart = ir.cat4("declare the parameter as `take ", name, "` and ", apart)
+        }
+    }
+    let mut advice = ""
+    if let Some(text) = copy_of(m, c, e) {
+        ir.put_text3(mut advice, "copy it with `", text, "`")
+    }
+    let affine = unique_storage(m, c, c.item.types[int.widen(e.index)], false)
+    if affine || written_take(m, e) != None {
+        if advice != "" && apart != "" {
+            ir.put_text(mut advice, ", or ")
+        }
+        ir.put_text(mut advice, apart)
+        let message = if affine {
+            "only a whole resource slot can move"
+        } else {
+            "only a whole owning slot can move"
+        }
+        return advised(refuse(m, token_of(m, e), "OWN-14", take message), advice)
+    }
+    if advice != "" {
+        ir.put_text(
+            mut advice,
+            if apart == "" {
+                " or "
+            } else {
+                ", "
+            },
+        )
+    }
+    ir.put_text(mut advice, "view it where it is")
+    if apart != "" {
+        ir.put_text2(mut advice, ", or ", apart)
+    }
+    let part = shown(m, e)
+    let mut r = refuse(
+        m,
+        token_of(m, e),
+        "OWN-14", "`\(part)` is part of a slot, and only a whole slot is moved: copy it with `clone(\(part))`, view it where it is, or destructure its owner",
+    )
+    let named = option.unwrap_or(quoted(m, e), take part)
+    r.detail.rows[0]
+        .finding
+        .message = ir.cat4(
+        "`",
+        named,
+        "` is part of a slot, and only a whole slot is moved: ",
+        advice,
+    )
+    take r
+}
+
+// The refusal `r` of a read of `e`. Where it refuses to move part `e`, `w` tells whether this body
+// owns the value that the part lies in, or could.
+fn part_kept(
+    m: source.syntax.Module,
+    c: Ctx,
+    w: Flow,
+    e: source.syntax.ExprId,
+    take r: Refusal,
+) -> Refusal {
+    let Error(own) = moved_place(m, c, e, true) else {
+        return take r
+    }
+    if own.span != r.span || own.message != r.message {
+        return take r
+    }
+    let Some((pattern, root)) = taken_apart(m, c, e) else {
+        return take r
+    }
+    if c.item.kind[int.widen(root.index)] != LOCAL {
+        return if gives_view(m, c, root) {
+            part_refusal(m, c, e, None, None)
+        } else {
+            take r
+        }
+    }
+    let k = int.widen(c.item.target[int.widen(root.index)]) - w.base
+    if slot_flag(w, k, SLOT_OWNS) && k >= w.first {
+        return take r
+    }
+    if lent_mode(m, w, k) == Some(source.syntax.PLAIN) {
+        return part_refusal(m, c, e, Some(clone(pattern)), quoted(m, root))
+    }
+    part_refusal(m, c, e, None, None)
 }
 
 // OWN-14 permits moving only a whole slot. A frozen slot stays borrowed.
@@ -1656,24 +1909,16 @@ fn moved_place(
 ) -> Result[(), Refusal] {
     if moving && owning_type(m, c, c.item.types[int.widen(e.index)]) {
         let at: u64 = int.widen(e.index)
-        if c.item.kind[at] != LOCAL && unique_storage(m, c, c.item.types[at], false) {
-            return Error(refuse(m, token_of(m, e), "OWN-14", "only a whole resource slot can move"))
-        }
-        if c.item.kind[at] != LOCAL && c.item.kind[at] != CONSTANT && c.item.kind[at] != VARIANT {
-            if written_take(m, e) != None {
-                return Error(refuse(
-                    m,
-                    token_of(m, e),
-                    "OWN-14",
-                    "only a whole owning slot can move",
-                ))
+        if c.item.kind[at] != LOCAL
+            && (
+                c.item.kind[at] != CONSTANT && c.item.kind[at] != VARIANT
+                    || unique_storage(m, c, c.item.types[at], false)
+            ) {
+            let whole = match taken_apart(m, c, e) {
+                Some((take pattern, _)) => Some(take pattern),
+                None => None,
             }
-            let part = shown(m, e)
-            return Error(refuse(
-                m,
-                token_of(m, e),
-                "OWN-14", "`\(part)` is part of a slot, and only a whole slot is moved: copy it with `clone(\(part))`, view it where it is, or destructure its owner",
-            ))
+            return Error(part_refusal(m, c, e, whole, None))
         }
     }
     Ok(())
@@ -1997,7 +2242,7 @@ fn moving_call_args(
         )
             && borrowed(m, c, w, a.value)
             && (owning_type(m, c, actual) || c.item.kind[int.widen(a.value.index)] == FUNCTION) {
-            return Error(refuse(m, token_of(m, a.value), "OWN-8", "cannot move out of a view"))
+            return Error(view_kept(m, c, w, a.value))
         }
         if kind == UNWRAP_OR
             && a.mode == source.syntax.PLAIN
@@ -2205,7 +2450,7 @@ fn explicit_mode(
     if mode == source.syntax.TAKE {
         let k = int.widen(c.item.target[at]) - w.base
         if borrowed_parameter(m, w, k) {
-            return Error(refuse(m, n, "OWN-8", "cannot move out of a view"))
+            return Error(view_kept(m, c, w, e))
         }
         if slot_live(w, k) {
             touch(m, mut c, w, e)?
