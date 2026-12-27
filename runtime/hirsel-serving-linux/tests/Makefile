@@ -332,7 +332,7 @@ catalog-run:
 	printf '%s\n' 'pub fn main() -> u8 { "bad result" }' >source/main.hirsel
 	plan_release broken complete
 	if publish_release >broken.log; then exit 1; fi
-	grep -Fq 'expected u8, found core@1/core/String' broken.log
+	grep -Fq 'expected `u8`, found `core@1/core/String`' broken.log
 	mv valid.hirsel source/main.hirsel
 	test ! -e objects/recipes
 	plan_release interrupted complete
