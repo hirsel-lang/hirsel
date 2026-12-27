@@ -1381,26 +1381,39 @@ static void verify_growth_zeroes_unwritten_tail(void) {
     Context *ctx = block_context(1UL << 20);
     hirsel_core_task_bind(ctx);
     uint64_t carrier[3] = {0, 0, 8};
-    Allocation old = hirsel_core_alloc_dirty(ctx, NULL, 64, 8, 64, false, 0);
-    assert(old.pointer);
-    memset(old.pointer, 0x7d, 64);
-    carrier[0] = (uint64_t)old.pointer;
-    HirselCoreGrowth grown = hirsel_core_grow_cold(
-        ctx, carrier, 256, 8, 1, 256, 256, 64, 64, false, 0);
-    assert(grown.pointer == (void *)carrier[0]);
-    unsigned char *data = grown.pointer;
-    for (size_t i = 0; i < 64; ++i) assert(data[i] == 0x7d);
-    for (size_t i = 64; i < 256; ++i) assert(data[i] == 0);
-    hirsel_core_free(data, 256);
+    // Each growth lands in a block that still holds another list's bytes: a
+    // slab slot, a slot with a mapping's header, and pages kept after a free.
+    const struct { size_t moved, capacity; } growths[] = {
+        {64, 256}, {77, 512}, {600, 2048}, {1025, 4096}, {5000, 256 * 1024}, {70001, 1024 * 1024}};
+    for (size_t g = 0; g < sizeof growths / sizeof *growths; ++g) {
+        const size_t moved = growths[g].moved, capacity = growths[g].capacity;
+        unsigned char *stale = hirsel_core_alloc_dirty(ctx, NULL, capacity, 8, 1, false, 0).pointer;
+        Allocation old = hirsel_core_alloc_dirty(ctx, NULL, moved, 8, 1, false, 0);
+        assert(stale && old.pointer);
+        memset(stale, 0xa6, capacity);
+        memset(old.pointer, 0x7d, moved);
+        hirsel_core_free(stale, 1);
+        carrier[0] = (uint64_t)old.pointer;
+        HirselCoreGrowth grown = hirsel_core_grow_cold(
+            ctx, carrier, capacity, 8, 1, 1, capacity, moved, 1, false, 0);
+#ifndef NO_EMITTERS
+        assert(grown.pointer == stale);
+#endif
+        unsigned char *data = grown.pointer;
+        assert(data && data == (void *)carrier[0]);
+        for (size_t i = 0; i < moved; ++i) assert(data[i] == 0x7d);
+        for (size_t i = moved; i < capacity; ++i) assert(data[i] == 0);
+        hirsel_core_free(data, 1);
+    }
 
     carrier[0] = 0;
-    old = hirsel_core_alloc_dirty(ctx, NULL, 32, 8, 32, false, 0);
+    Allocation old = hirsel_core_alloc_dirty(ctx, NULL, 32, 8, 32, false, 0);
     assert(old.pointer);
     memset(old.pointer, 0x6c, 32);
     carrier[0] = (uint64_t)old.pointer;
-    grown = hirsel_core_grow_small_bytes(ctx, carrier, 128, 128, 32, 32);
+    HirselCoreGrowth grown = hirsel_core_grow_small_bytes(ctx, carrier, 128, 128, 32, 32);
     assert(grown.pointer == (void *)carrier[0]);
-    data = grown.pointer;
+    unsigned char *data = grown.pointer;
     for (size_t i = 0; i < 32; ++i) assert(data[i] == 0x6c);
     for (size_t i = 32; i < 128; ++i) assert(data[i] == 0);
     hirsel_core_free(data, 128);
