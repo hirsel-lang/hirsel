@@ -293,7 +293,9 @@ groups kernel-reported lost records by ring CPU and event. A migrating
 thread's ring has a null CPU because the reporting CPU can differ from
 the CPU that lost records. A ring may also carry metadata. Its event
 identifies the stream, not the contents of each missing record.
-`samples_lost` remains the sum. When there is loss, `perf_loss_advice`
+`samples_lost` remains the sum. A window shorter than the run, as `--duration` and
+`--delay` make, counts the losses inside it. It is null if a loss may lie across an edge
+of the window. When there is loss, `perf_loss_advice`
 says what limited the rings and what to change. If nothing did, other work kept
 the profiler off the CPU until a ring filled.
 

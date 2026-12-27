@@ -74,22 +74,55 @@ pub type CostsResult {
     rows: prof_export.Table[CostRow],
 }
 
-type CostKey: key {
-    // Code without a line is told apart by the function that holds it.
-    within: Option[String],
-    file: String,
-    line: u32,
-    col: u32,
-    kind: String,
-    outcome: String,
-    reason: Option[String],
-    fact: Option[image.RemarkFact],
-    cost: image.CostDetails,
+type CostTable {
+    // Rows by position, by a checksum of their texts, and by how many unequal rows share both.
+    // A second copy of each text would take as much memory as the rows.
+    index: Map[(u32, u32, u32, u32), u64],
+    rows: List[CostRow],
 }
 
-type CostTable {
-    index: Map[CostKey, u64],
-    rows: List[CostRow],
+// Code without a line is told apart by the function that holds it.
+fn unplaced(r: CostRow) -> bool noalloc {
+    r.line == 0 && option.is_none(r.cost.body)
+}
+
+fn same_cost(a: CostRow, b: CostRow) -> bool {
+    a.line == b.line
+        && a.col == b.col
+        && a.file == b.file
+        && a.kind == b.kind
+        && a.outcome == b.outcome
+        && a.reason == b.reason
+        && a.fact == b.fact
+        && a.cost == b.cost
+        && (!unplaced(a) || a.sites[0].definition == b.sites[0].definition)
+}
+
+fn add_text(mut sum: u32, text: String) {
+    let raw = string.as_bytes(text)
+    sum = std.crc32.update(sum, raw, 0, list.len(raw))
+}
+
+fn cost_sum(r: CostRow) -> u32 {
+    let mut sum = 0u32
+    add_text(mut sum, r.file)
+    add_text(mut sum, r.kind)
+    if let Some(reason) = r.reason {
+        add_text(mut sum, reason)
+    }
+    if let Some(expression) = r.cost.expression {
+        add_text(mut sum, expression)
+    }
+    if let Some(body) = r.cost.body {
+        add_text(mut sum, body)
+    }
+    if let Some(callee) = r.cost.callee {
+        add_text(mut sum, callee)
+    }
+    if unplaced(r) {
+        add_text(mut sum, r.sites[0].definition)
+    }
+    sum
 }
 
 fn add_cost(
@@ -103,52 +136,51 @@ fn add_cost(
     count: u64,
     take details: image.RemarkDetails,
 ) {
-    let Some(cost) = details.cost else {
+    let image.RemarkDetails(
+        cost: take known,
+        reason: take reason,
+        fact: take fact,
+        inlined_at: take inlined_at,
+        emitted: take emitted,
+        ..,
+    ) = take details
+    let Some(take cost) = take known else {
         return
     }
-    let within = if line == 0 && option.is_none(cost.body) {
-        Some(clone(definition))
-    } else {
-        None
-    }
-    let same = CostKey(
-        within: take within,
+    let row = CostRow(
         file: clone(file),
         line: line,
         col: col,
         kind: clone(kind),
         outcome: clone(outcome),
-        reason: clone(details.reason),
-        fact: clone(details.fact),
-        cost: clone(cost),
+        reason: take reason,
+        fact: take fact,
+        cost: take cost,
+        sites: [
+            CostSiteRow(
+                definition: clone(definition),
+                inlined_at: take inlined_at,
+                emitted: take emitted,
+            ),
+        ],
+        static_count: count,
+        observed: None,
     )
-    let site = CostSiteRow(
-        definition: clone(definition),
-        inlined_at: clone(details.inlined_at),
-        emitted: clone(details.emitted),
-    )
-    if let Some(at) = option.copied(map.get(t.index, same)) {
-        t.rows[at].static_count += count
-        list.push(mut t.rows[at].sites, take site)
-        return
+    let sum = cost_sum(row)
+    let mut turn = 0u32
+    while let Some(at) = option.copied(map.get(t.index, (line, col, sum, turn))) {
+        if same_cost(t.rows[at], row) {
+            let CostRow(sites: take sites, ..) = take row
+            t.rows[at].static_count += count
+            for take site in take sites {
+                list.push(mut t.rows[at].sites, take site)
+            }
+            return
+        }
+        turn += 1
     }
-    map.insert(mut t.index, take same, list.len(t.rows))
-    list.push(
-        mut t.rows,
-        CostRow(
-            file: clone(file),
-            line: line,
-            col: col,
-            kind: clone(kind),
-            outcome: clone(outcome),
-            reason: clone(details.reason),
-            fact: clone(details.fact),
-            cost: clone(cost),
-            sites: [take site],
-            static_count: count,
-            observed: None,
-        ),
-    )
+    map.insert(mut t.index, (line, col, sum, turn), list.len(t.rows))
+    list.push(mut t.rows, take row)
 }
 
 // Work the program could do without first, then what the compiler could not decide,
@@ -867,13 +899,44 @@ fn write_observation(mut doc: std.json.Builder, o: CostObservation) {
 }
 
 pub fn write_costs(mut doc: std.json.Builder, r: CostsResult) {
-    write_cost_report(mut doc, r, true)
+    let mut gaps = no_gaps()
+    write_cost_report(mut doc, r, true, mut gaps)
 }
 
-fn write_cost_report(mut doc: std.json.Builder, r: CostsResult, include_misses: bool) {
+fn write_cost_row(mut doc: std.json.Builder, row: CostRow) {
+    std.json.begin_object(mut doc)
+    write_position(mut doc, row.file, row.line, row.col)
+    std.json.builder_field_str(mut doc, "kind", row.kind)
+    std.json.builder_field_str(mut doc, "outcome", row.outcome)
+    std.json.builder_field_opt_str(mut doc, "reason", row.reason)
+    std.json.builder_key(mut doc, "fact")
+    write_fact(mut doc, row.fact)
+    write_sites(mut doc, row.sites)
+    std.json.builder_key(mut doc, "static")
+    std.json.begin_object(mut doc)
+    std.json.builder_field_str(mut doc, "measurement_basis", "static")
+    std.json.builder_key(mut doc, "count")
+    prof_export.write_count(mut doc, row.static_count)
+    std.json.builder_key(mut doc, "cost")
+    write_cost(mut doc, row.cost)
+    std.json.end_object(mut doc)
+    std.json.builder_key(mut doc, "dynamic")
+    match row.observed {
+        Some(o) => write_observation(mut doc, o),
+        None => std.json.builder_null(mut doc),
+    }
+    std.json.end_object(mut doc)
+}
+
+fn write_cost_report(
+    mut doc: std.json.Builder,
+    r: CostsResult,
+    include_misses: bool,
+    mut gaps: Gaps,
+) {
     std.json.begin_object(mut doc)
     if include_misses {
-        write_misses(mut doc, r.misses, "")
+        write_misses(mut doc, r.misses, "", mut gaps)
     }
     std.json.builder_field_str(
         mut doc,
@@ -916,29 +979,10 @@ fn write_cost_report(mut doc: std.json.Builder, r: CostsResult, include_misses: 
     }
     std.json.end_array(mut doc)
     std.json.builder_field_array(mut doc, "rows")
-    for row in r.rows.rows {
-        std.json.begin_object(mut doc)
-        write_position(mut doc, row.file, row.line, row.col)
-        std.json.builder_field_str(mut doc, "kind", row.kind)
-        std.json.builder_field_str(mut doc, "outcome", row.outcome)
-        std.json.builder_field_opt_str(mut doc, "reason", row.reason)
-        std.json.builder_key(mut doc, "fact")
-        write_fact(mut doc, row.fact)
-        write_sites(mut doc, row.sites)
-        std.json.builder_key(mut doc, "static")
-        std.json.begin_object(mut doc)
-        std.json.builder_field_str(mut doc, "measurement_basis", "static")
-        std.json.builder_key(mut doc, "count")
-        prof_export.write_count(mut doc, row.static_count)
-        std.json.builder_key(mut doc, "cost")
-        write_cost(mut doc, row.cost)
-        std.json.end_object(mut doc)
-        std.json.builder_key(mut doc, "dynamic")
-        match row.observed {
-            Some(o) => write_observation(mut doc, o),
-            None => std.json.builder_null(mut doc),
+    if !leave_gap(mut gaps, doc) {
+        for row in r.rows.rows {
+            write_cost_row(mut doc, row)
         }
-        std.json.end_object(mut doc)
     }
     std.json.end_array(mut doc)
     prof_export.write_table_cap(mut doc, r.rows)
@@ -1618,7 +1662,7 @@ fn write_decision(mut b: std.json.Builder, r: Decision, path: String) {
     std.json.end_object(mut b)
 }
 
-fn write_misses(mut b: std.json.Builder, m: Misses, path: String) {
+fn write_misses(mut b: std.json.Builder, m: Misses, path: String, mut gaps: Gaps) {
     std.json.builder_field_object(mut b, "missed_optimizations")
     if m.available {
         std.json.builder_field_str(mut b, "status", "available")
@@ -1627,8 +1671,10 @@ fn write_misses(mut b: std.json.Builder, m: Misses, path: String) {
         std.json.builder_field_bool(mut b, "measured_cost_deduped", true)
         prof_export.write_table_cap(mut b, m.rows)
         std.json.builder_field_array(mut b, "rows")
-        for r in m.rows.rows {
-            write_decision(mut b, r, path)
+        if !leave_gap(mut gaps, b) {
+            for r in m.rows.rows {
+                write_decision(mut b, r, path)
+            }
         }
         std.json.end_array(mut b)
     } else {

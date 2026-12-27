@@ -726,7 +726,7 @@ pub fn open_saved(raw: Bytes, sub: String, text: bool) -> Result[hprof_format.Hp
     Ok(take p)
 }
 
-pub fn run_query(d: Dir, words: List[String]) -> Result[String, String] waits {
+pub fn run_query(d: Dir, words: List[String]) -> Result[prof_query.Answer, String] waits {
     if list.len(words) < 3 {
         return Error("usage: prof-image query <subcommand> <file.hprof> [args...]")
     }
@@ -745,7 +745,7 @@ fn run_query_at(
     spec: supervisor.QuerySpec,
     leaf: bool,
     cwd: String,
-) -> Result[String, String] waits {
+) -> Result[prof_query.Answer, String] waits {
     let sub = view spec.sub
     let raw = read_file_bytes(d, operand(spec.input, leaf)?)?
     let limit = spec.limit
@@ -771,18 +771,15 @@ fn run_query_at(
         if sub == "costs" {
             let costs = prof_query.filtered_static_costs(remarks, limit, filter)?
             if text {
-                return Ok(prof_query.costs_text(costs))
+                return Ok(prof_query.answer(prof_query.costs_text(costs)))
             }
-            prof_query.write_costs(mut out, costs)
-        } else {
-            prof_query.write_remarks(mut out, prof_query.query_remarks_static(remarks, limit)?)
+            return Ok(prof_query.costs_answer(take out, take costs))
         }
-        std.json.end_object(mut out)
-        let mut answer = std.json.finish_builder(take out)
-        string.push_char(mut answer, '\n')
-        return Ok(take answer)
+        let found = prof_query.query_remarks_static(remarks, limit)?
+        return Ok(prof_query.remarks_answer(take out, take found))
     }
     let mut p = open_saved(raw, sub, text)?
+    let _ = take raw
     if let Some(path) = spec.debug {
         prof_query.resolve_code(
             mut p,
@@ -790,38 +787,44 @@ fn run_query_at(
         )?
     }
     if sub == "causes" || sub == "summary" {
-        return prof_query.report(
-            p,
-            saved_path(cwd, spec.input)?,
-            spec.units,
-            limit,
-            sub == "causes",
-            text,
-        )
+        return Ok(prof_query.answer(
+            prof_query.report(
+                p,
+                saved_path(cwd, spec.input)?,
+                spec.units,
+                limit,
+                sub == "causes",
+                text,
+            )?,
+        ))
     }
     if sub == "diff" {
         let head_name = option.unwrap(clone(spec.target))
         let head_path = string.as_bytes(head_name)
         let head = open_saved(read_file_bytes(other, operand(head_path, leaf)?)?, sub, text)?
-        return prof_query.comparison(
-            p,
-            head,
-            saved_path(cwd, spec.input)?,
-            saved_path(cwd, head_path)?,
-            spec.base_units,
-            spec.head_units,
-            spec.by_inclusive,
-            spec.by_instance,
-            spec.min_delta_x100,
-            limit,
-            text,
-        )
+        return Ok(prof_query.answer(
+            prof_query.comparison(
+                p,
+                head,
+                saved_path(cwd, spec.input)?,
+                saved_path(cwd, head_path)?,
+                spec.base_units,
+                spec.head_units,
+                spec.by_inclusive,
+                spec.by_instance,
+                spec.min_delta_x100,
+                limit,
+                text,
+            )?,
+        ))
     }
     if text && sub == "stages" {
-        return Ok(prof_query_joins.stages_text(prof_query_joins.query_stages_summary(p, limit)?))
+        let stages = prof_query_joins.query_stages_summary(p, limit)?
+        return Ok(prof_query.answer(prof_query_joins.stages_text(stages)))
     }
     if text {
-        return Ok(prof_query.costs_text(prof_query.filtered_costs(p, limit, filter)?))
+        let costs = prof_query.filtered_costs(p, limit, filter)?
+        return Ok(prof_query.answer(prof_query.costs_text(costs)))
     }
     prof_query.query_json(p, spec)
 }
@@ -1051,6 +1054,15 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
                     Error(msg) => write_error(err, msg),
                 }
             }
+            if rpc == Offline || rpc == Archive {
+                if let Ok(Query(spec)) = supervisor.parse(list.slice(words, 1, list.len(words))) {
+                    let from = option.unwrap_or(other, d)
+                    return match offline_query(d, from, rpc == Archive, spec, cwd) {
+                        Ok(a) => send_answer(out, a),
+                        Error(msg) => write_error(err, msg),
+                    }
+                }
+            }
             return match native_command(d, other, rpc, words, err, cwd) {
                 Ok(raw) => {
                     stdout.write_bytes(out, raw) ?=> |_| Exit(status: 74)
@@ -1120,6 +1132,12 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
             Error(msg) => write_error(err, msg),
         }
     }
+    if list.len(words) > 0 && words[0] == "query" {
+        return match run_query(d, words) {
+            Ok(a) => send_answer(out, a),
+            Error(msg) => write_error(err, msg),
+        }
+    }
     let res = if list.len(words) == 0 {
         Error(
             "usage: prof-image <symbolize|symbolize-stdin|frames|unwind|classify|query|timeline|view|export-pprof|export-folded|build-rolling|build-capture|add-sources|obs-mappings|detached-debug|report-capture|self-test> ...",
@@ -1134,8 +1152,6 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
         run_unwind(d, words)
     } else if words[0] == "classify" {
         run_classify(words)
-    } else if words[0] == "query" {
-        run_query(d, words)
     } else if words[0] == "timeline" {
         run_timeline_cmd(d, words, false)
     } else if words[0] == "view" {
@@ -1462,7 +1478,6 @@ fn offline_command(
             }
             prof_rolling.saved_snapshot(p, saved)
         },
-        Query(spec) => offline_query(d, other, leaf, spec, cwd),
         Export(spec) => export_spec(d, spec, leaf),
         Timeline(spec) => {
             let wrap = spec.json && !spec.as_html
@@ -1473,6 +1488,7 @@ fn offline_command(
             Ok(string.into_bytes(take value))
         },
         supervisor.Rings(..)
+            | supervisor.Query(..)
             | supervisor.Capture(..)
             | supervisor.Memory(..) => Error("expected saved profile"),
     }
@@ -1484,12 +1500,22 @@ pub fn offline_query(
     leaf: bool,
     spec: supervisor.QuerySpec,
     cwd: String,
-) -> Result[Bytes, String] waits {
-    let value = run_query_at(d, other, spec, leaf, cwd)?
-    if spec.format == supervisor.JsonEnvelope {
-        return Ok(string.into_bytes("{\"exit_class\":\"ok\",\"result\":\(value)}\n"))
-    }
-    Ok(string.into_bytes(take value))
+) -> Result[prof_query.Answer, String] waits {
+    let mut a = run_query_at(d, other, spec, leaf, cwd)?
+    a.enveloped = spec.format == supervisor.JsonEnvelope
+    Ok(take a)
+}
+
+fn send_answer(out: Stdout, a: prof_query.Answer) -> Result[(), Exit] waits {
+    prof_query.send(
+        a,
+        scoped fn(part: String) -> Result[(), String] waits {
+            stdout.write(out, part) ?=> |_| "cannot write the report"
+            Ok(())
+        },
+    )
+        ?=> |_| Exit(status: 74)
+    Ok(())
 }
 
 fn saved_path(cwd: String, raw: Bytes) -> Result[String, String] {

@@ -730,18 +730,156 @@ fn query_context(p: hprof_format.Hprof) -> Result[QueryContext, String] {
     ))
 }
 
-pub fn query_json(p: hprof_format.Hprof, spec: supervisor.QuerySpec) -> Result[String, String] {
+// Where a document's long tables belong, if they are kept out of it.
+type Gaps {
+    apart: bool,
+    at: List[u64],
+}
+
+fn no_gaps() -> Gaps {
+    Gaps(apart: false, at: [])
+}
+
+// Whether the rows that belong here in `doc` are written later.
+fn leave_gap(mut gaps: Gaps, doc: std.json.Builder) -> bool {
+    if gaps.apart {
+        list.push(mut gaps.at, std.json.builder_len(doc))
+    }
+    gaps.apart
+}
+
+type Rows = Decisions(prof_export.Table[Decision]) | Costs(prof_export.Table[CostRow])
+
+/// The answer to a query. A table with a row per compiler decision can exceed memory as text,
+/// so its rows stay as they are until `send` writes them. `rows[i]` belongs at `at[i]` in `doc`.
+pub type Answer {
+    doc: String,
+    at: List[u64],
+    rows: List[Rows],
+    enveloped: bool,
+}
+
+pub fn answer(take doc: String) -> Answer {
+    Answer(doc: take doc, at: [], rows: [], enveloped: false)
+}
+
+const SEND_BYTES: u64 = 65536
+
+// Adds one row to `out`, and passes `out` on once it is large enough.
+fn send_row(
+    mut out: String,
+    mut first: bool,
+    take row: std.json.Builder,
+    emit: scoped fn(String) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if !first {
+        string.push_char(mut out, ',')
+    }
+    first = false
+    string.push(mut out, std.json.finish_builder(take row))
+    if string.byte_len(out) >= SEND_BYTES {
+        emit(out)?
+        string.clear(mut out)
+    }
+    Ok(())
+}
+
+/// Writes the answer in pieces, holding the text of about one row at a time.
+pub fn send(
+    a: Answer,
+    emit: scoped fn(String) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if a.enveloped {
+        emit("{\"exit_class\":\"ok\",\"result\":")?
+    }
+    let mut from = 0u64
+    let mut out = string.new()
+    for i in 0u64 .. list.len(a.at) {
+        emit(string.slice(a.doc, from, a.at[i]))?
+        from = a.at[i]
+        let mut first = true
+        match a.rows[i] {
+            Decisions(found) => {
+                for r in found.rows {
+                    let mut b = std.json.builder()
+                    write_decision(mut b, r, "")
+                    send_row(mut out, mut first, take b, emit)?
+                }
+            },
+            Costs(found) => {
+                for r in found.rows {
+                    let mut b = std.json.builder()
+                    write_cost_row(mut b, r)
+                    send_row(mut out, mut first, take b, emit)?
+                }
+            },
+        }
+        emit(out)?
+        string.clear(mut out)
+    }
+    emit(string.slice(a.doc, from, string.byte_len(a.doc)))?
+    if a.enveloped {
+        emit("}\n")?
+    }
+    Ok(())
+}
+
+/// Closes the document whose `result` comes next with a costs report.
+pub fn costs_answer(take out: std.json.Builder, take r: CostsResult) -> Answer {
+    let mut gaps = Gaps(apart: true, at: [])
+    write_cost_report(mut out, r, true, mut gaps)
+    let CostsResult(misses: take misses, rows: take costs, ..) = take r
+    let mut rows: List[Rows] = []
+    if misses.available {
+        let Misses(rows: take found, ..) = take misses
+        list.push(mut rows, Decisions(take found))
+    }
+    list.push(mut rows, Costs(take costs))
+    answer_apart(take out, take gaps, take rows)
+}
+
+/// Closes the document whose `result` comes next with a remarks report.
+pub fn remarks_answer(take out: std.json.Builder, take r: RemarksResult) -> Answer {
+    let mut gaps = Gaps(apart: true, at: [])
+    write_remarks_report(mut out, r, mut gaps)
+    let RemarksResult(misses: take misses, ..) = take r
+    let mut rows: List[Rows] = []
+    if misses.available {
+        let Misses(rows: take found, ..) = take misses
+        list.push(mut rows, Decisions(take found))
+    }
+    answer_apart(take out, take gaps, take rows)
+}
+
+fn answer_apart(take out: std.json.Builder, take gaps: Gaps, take rows: List[Rows]) -> Answer {
+    std.json.end_object(mut out)
+    let mut doc = std.json.finish_builder(take out)
+    string.push_char(mut doc, '\n')
+    let Gaps(at: take at, ..) = take gaps
+    assert(list.len(at) == list.len(rows))
+    Answer(doc: take doc, at: take at, rows: take rows, enveloped: false)
+}
+
+pub fn query_json(p: hprof_format.Hprof, spec: supervisor.QuerySpec) -> Result[Answer, String] {
     let mut ctx = query_context(p)?
     let mut out = std.json.builder()
     std.json.begin_object(mut out)
     std.json.builder_key(mut out, "quality")
     write_quality(mut out, ctx.quality)?
     std.json.builder_key(mut out, "result")
+    if spec.sub == "costs" {
+        let costs = costs_for(p, spec.limit, mut ctx, true, spec.filter)?
+        return Ok(costs_answer(take out, take costs))
+    }
+    if spec.sub == "remarks" {
+        let remarks = query_remarks_with(p, spec.limit, mut ctx)?
+        return Ok(remarks_answer(take out, take remarks))
+    }
     write_query_result(mut out, p, spec, mut ctx)?
     std.json.end_object(mut out)
-    let mut answer = std.json.finish_builder(take out)
-    string.push_char(mut answer, '\n')
-    Ok(take answer)
+    let mut doc = std.json.finish_builder(take out)
+    string.push_char(mut doc, '\n')
+    Ok(answer(take doc))
 }
 
 fn write_query_result(
@@ -787,10 +925,6 @@ fn write_query_result(
             None
         }
         write_annotate(mut out, lines, machine)?
-    } else if sub == "remarks" {
-        write_remarks(mut out, query_remarks_with(p, limit, mut ctx)?)
-    } else if sub == "costs" {
-        write_costs(mut out, costs_for(p, limit, mut ctx, true, spec.filter)?)
     } else if sub == "callers" || sub == "callees" {
         let t = option.unwrap(clone(spec.target))
         let rows = query_related_with(p, t, spec.depth, sub == "callers", limit, ctx)?
@@ -3477,8 +3611,9 @@ pub fn report(
     }
     std.json.end_object(mut b)
     std.json.builder_key(mut b, "costs")
-    write_cost_report(mut b, costs, false)
-    write_misses(mut b, costs.misses, path)
+    let mut gaps = no_gaps()
+    write_cost_report(mut b, costs, false, mut gaps)
+    write_misses(mut b, costs.misses, path, mut gaps)
     std.json.builder_key(mut b, "io_sites")
     write_io_sites(mut b, prof_export.capped(take io, lim))
     std.json.builder_key(mut b, "host_sites")
