@@ -10,6 +10,111 @@ scoped type BodyPass {
     read: scoped fn(u64, Bytes, DecodedBody),
     workers: u64,
     across: scoped fn(u64, scoped fn(u64) -> Bytes) -> Option[List[Bytes]],
+    seen: CheckedBodies,
+}
+
+/// Bodies one command has found clean, so that a later recipe with the same
+/// body and annex need not check them again. It holds only what this process
+/// checked. A recipe's own bytes are still hashed, and whatever depends on the
+/// recipe is still checked for each one.
+pub type CheckedBodies {
+    limits: Option[Limits],
+    rows: Map[SharedKey, SharedBody],
+    held: u64,
+}
+
+pub fn checked_bodies() -> CheckedBodies {
+    CheckedBodies(limits: None, rows: map.new(), held: 0)
+}
+
+// Everything the result of a shareable body depends on.
+type SharedKey: key {
+    body: Inline[u8, 32],
+    annex: Inline[u8, 32],
+    runner: bool,
+    places: bool,
+}
+
+type SharedBody {
+    // A CleanBody.
+    row: Bytes,
+    // The check fits in this much of the decode limit.
+    room: u64,
+}
+
+fn shared_key(r: Recipe, i: u64) -> SharedKey {
+    SharedKey(
+        body: r.bodies[i].body.hash,
+        annex: r.bodies[i].annex.hash,
+        runner: trusted_runner(r),
+        places: places(r),
+    )
+}
+
+// A body bound to a foreign function answers for the module of its recipe.
+fn binds_foreign(g: GroupIndex, foreign: ForeignIndex, i: u64) -> bool {
+    if map.is_empty(foreign.addresses) {
+        return false
+    }
+    for loc in g.uses[i] {
+        let (group, item) = view loc
+        for slot in g.groups[group].items[item].slots {
+            if let External(address) = slot && map.contains(foreign.addresses, address) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// An entry answers for the launch, a pack export for the count of grants, a
+// constant for the value objects, and a served body for the export it is.
+fn shareable(r: Recipe, s: BodySummary) -> bool {
+    if s.entry || s.abi.pack_export || s.constants != 0 {
+        return false
+    }
+    for e in r.exports {
+        if serve(e.role) && same_id(s.abi.identity, e.target.identity) {
+            return false
+        }
+    }
+    true
+}
+
+// Rows found under other limits say nothing about these.
+fn fit_limits(mut seen: CheckedBodies, l: Limits) {
+    if let Some(o) = view seen.limits {
+        if o.recipe_bytes == l.recipe_bytes
+            && o.closure_objects == l.closure_objects
+            && o.object_bytes == l.object_bytes
+            && o.decoded_bytes == l.decoded_bytes
+            && o.members == l.members
+            && o.edges == l.edges
+            && o.nesting == l.nesting {
+            return
+        }
+    }
+    seen = checked_bodies()
+    seen.limits = Some(clone(l))
+}
+
+// The hashes of a body and its annex, for one whose check is already known.
+fn same_bytes(
+    c: Candidate,
+    loaded: Option[Pack],
+    i: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let pair = view c.recipe.bodies[i]
+    if let Some(p) = view loaded {
+        let pos = pack_entry(p, pair.body.hash)?
+        let _ = packed_annex(p, pos, pair.annex)?
+        let _ = unpack_body(p, pos, pair.body, mut d)?
+    } else {
+        let _ = held_object(c, 0, pair.body)?
+        let _ = held_object(c, 1, pair.annex)?
+    }
+    Ok(())
 }
 
 fn no_threads(_: u64, _: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
@@ -179,7 +284,7 @@ fn check_ahead(
     pass: BodyPass,
     d: Debit,
 ) -> Option[Ahead] {
-    if pass.workers < 2 {
+    if pass.workers == 0 {
         return None
     }
     let mut held = clone(d)
@@ -197,20 +302,23 @@ fn check_ahead(
     } else {
         pass.workers
     }
-    if workers < 2 {
+    if workers == 0 {
         return None
     }
     let owner = body_owners(c.recipe, rows, workers)
     let starts = budget_starts(c.recipe, rows, owner, workers, held)
-    let parts = (pass.across)(
-        workers,
-        scoped fn(w: u64) -> Bytes {
-            let mut start = clone(held)
-            start.decoded = starts[w]
-            start.slots = 0
-            clean_bodies(c, g, foreign, values, first, packs, rows, owner, w, start)
-        },
-    )?
+    let work = scoped fn(w: u64) -> Bytes {
+        let mut start = clone(held)
+        start.decoded = starts[w]
+        start.slots = 0
+        clean_bodies(c, g, foreign, values, first, packs, rows, owner, w, pass.seen, start)
+    }
+    let mut parts: List[Bytes] = []
+    if workers == 1 {
+        list.push(mut parts, work(0))
+    } else {
+        parts = (pass.across)(workers, work)?
+    }
     if list.len(parts) != workers {
         return None
     }
@@ -230,6 +338,9 @@ fn check_ahead(
     ))
 }
 
+// The length of a row whose CleanBody is already in the shared store.
+const SEEN: u64 = int.U64_MAX
+
 // One row for each body of thread `w`: its length, then a CleanBody. An empty
 // row leaves the body to the joining thread.
 fn clean_bodies(
@@ -242,6 +353,7 @@ fn clean_bodies(
     rows: List[(u64, u64)],
     owner: List[u64],
     w: u64,
+    seen: CheckedBodies,
     start: Debit,
 ) -> Bytes {
     let codec: std.codec.Codec[CleanBody] = std.codec.of()
@@ -258,6 +370,13 @@ fn clean_bodies(
         if ordinal != of {
             memo = pack_layouts(loaded)
             of = ordinal
+        }
+        if map.contains(seen.rows, shared_key(c.recipe, i)) && !binds_foreign(g, foreign, i) {
+            let mut d = clone(start)
+            if result.is_ok(same_bytes(c, loaded, i, mut d)) {
+                std.codec.put_u64(mut out, SEEN)
+                continue
+            }
         }
         list.clear(mut row)
         if let Some(clean) = clean_body(c, g, foreign, values, loaded, i, mut memo, start) {
@@ -333,22 +452,64 @@ fn next_pack(mut a: Ahead, ordinal: u64, mut d: Debit) -> Option[Pack] {
     Some(take pack)
 }
 
-// The next body's result, where checking it here and now would give the same.
-fn next_clean(mut a: Ahead, late: Deferred, d: Debit) -> Option[CleanBody] {
+// The result of body `i`, the next one, where checking it here and now would
+// give the same.
+fn next_clean(
+    mut a: Ahead,
+    c: Candidate,
+    g: GroupIndex,
+    foreign: ForeignIndex,
+    i: u64,
+    mut seen: CheckedBodies,
+    late: Deferred,
+    d: Debit,
+) -> Option[CleanBody] {
     let w = a.owner[a.next]
     a.next += 1
     let part = view a.parts[w]
     let mut at = a.read[w]
     let n = result.ok(std.codec.take_u64(part, mut at))?
-    a.read[w] = at + n
-    if n == 0 {
+    a.read[w] = at
+    if n == 0 || d.decoded > a.starts[w] {
+        a.read[w] = if n == SEEN {
+            at
+        } else {
+            at + n
+        }
         return None
     }
     let codec: std.codec.Codec[CleanBody] = std.codec.of()
-    let body = result.ok(std.codec.decode(codec, list.slice(part, at, at + n)))?
+    let left = d.limits.decoded_bytes - d.decoded
+    let body = if n == SEEN {
+        let known = map.get(seen.rows, shared_key(c.recipe, i))?
+        // The body may have been loose there and in a pack here.
+        if int.saturating_add(known.room, c.recipe.bodies[i].body.len) > left {
+            return None
+        }
+        let body = result.ok(std.codec.decode(codec, known.row))?
+        if !shareable(c.recipe, body.summary) {
+            return None
+        }
+        take body
+    } else {
+        a.read[w] = at + n
+        let row = list.slice(part, at, at + n)
+        let body = result.ok(std.codec.decode(codec, row))?
+        if shareable(c.recipe, body.summary)
+            && !binds_foreign(g, foreign, i)
+            && n <= d.limits.decoded_bytes / 8 - seen.held {
+            seen.held += n
+            let room = d.limits.decoded_bytes - a.starts[w]
+            map.insert(
+                mut seen.rows,
+                shared_key(c.recipe, i),
+                SharedBody(row: clone(row), room: room),
+            )
+        }
+        take body
+    }
     // Once a value is refused, later constants stay unbound.
-    if d.decoded > a.starts[w]
-        || body.slots > d.limits.edges - d.slots
+    if body.slots > d.limits.edges - d.slots
         || (body.summary.constants != 0 && option.is_some(late.value)) {
         return None
     }
