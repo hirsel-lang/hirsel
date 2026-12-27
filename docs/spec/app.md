@@ -334,6 +334,12 @@ A hosted App release uses the App key as the custom revision name. Hosted `Host`
 
 **Entry functions.** `hirsel build` and `hirsel run` enter each member at the function its reference names, or at `main.main` when it names none, with the grants of the package's manifest that the App permits it. The function is part of the program's identity. `run` refuses `--entry` for an App. `hirsel dev` builds each Place at its selected public entry with the same grant restrictions. Changing only that entry publishes a new revision on the existing listener. A missing or private entry leaves the last serving revision in place.
 
+The commands that plan an App refuse a member that they cannot enter, and each cause has its own
+message. Where the member's source does not parse, the message is the first syntax error of
+[`hirsel check`](syntax.md) with the file, line and column of that source. A module that the package
+does not list, a function that its module does not declare and a private function are reported at the
+App file, which names them. `--json` carries the same message and place.
+
 **Local root limits.** `hirsel build` and `hirsel run` bind each member's `app.root_limit` or
 `app.program_root_limit`. An explicit [`build.root_limit`](../launch-settings.md#build-root-limit),
 from `run`'s command line or else the package's manifest, must equal the App's. They refuse a

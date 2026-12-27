@@ -60,6 +60,8 @@ type AppPackage {
     foreign_manifest: Option[(source.hdata.Document, source.hdata.NodeId)],
     default_entry: ProgramEntry,
     entries: Map[String, PkgEntry],
+    // The first of its sources that does not parse, whose functions `entries` lacks.
+    refused: Option[source.app_entry.SourceFault],
     grants: List[String],
     grant_site: app_review_core.AppReviewSite,
     raw_manifest: Bytes,
@@ -629,6 +631,7 @@ fn parse_app_package(
     ]
     let mut source_paths: List[String] = list.new()
     let mut entries: Map[String, PkgEntry] = map.new()
+    let mut refused: Option[source.app_entry.SourceFault] = None
 
     let sources = source_modules(member.sources)
     for (path, module) in sources {
@@ -638,7 +641,10 @@ fn parse_app_package(
             continue
         }
         let raw = read_source_file(input, ws_file_rel, MAX_APP_FILE_BYTES)?
-        collect_source_entries(module, raw, mut entries)
+        let collected = collect_source_entries(ws_file_rel, module, raw, mut entries)
+        if let Error(at) = view collected && option.is_none(refused) {
+            refused = Some(clone(at))
+        }
         list.push(
             mut files,
             CapturedFile(
@@ -668,6 +674,7 @@ fn parse_app_package(
         foreign_manifest: take foreign_manifest,
         default_entry: clone(program.entry),
         entries: take entries,
+        refused: take refused,
         grants: take grants,
         grant_site: grant_site(doc, program.site, manifest_rel),
         raw_manifest: clone(manifest_bytes),
@@ -864,7 +871,64 @@ fn env_allows(grants: List[app_grants.ResolvedGrant], key: String) -> bool {
     false
 }
 
-fn check_pkg_fact(pkg: AppPackage, r: std.app.Fact, func_name: String) -> Result[(), String] {
+// Why a fact does not fit the package that it names.
+type FactError: key = EntryRefused(source.app_entry.EntryError) | InputRefused(String)
+
+fn package_entry(pkg: AppPackage, name: String) -> Result[PkgEntry, source.app_entry.EntryError] {
+    if let Some(entry) = map.get(pkg.entries, name) {
+        if !entry.public {
+            return Error(source.app_entry.FunctionPrivate(clone(name)))
+        }
+        return Ok(clone(entry))
+    }
+    if let Some((module, _)) = string.rsplit_once(name, ".") {
+        let mut listed = false
+        for (_, held) in pkg.sources {
+            if held == module {
+                listed = true
+            }
+        }
+        if !listed {
+            return Error(source.app_entry.ModuleMissing(clone(module)))
+        }
+    }
+    Error(source.app_entry.FunctionMissing(clone(name)))
+}
+
+// A syntax error is reported where it stands, and anything else where the App names the package.
+fn fact_diag(
+    pkg: AppPackage,
+    r: std.app.Fact,
+    why: FactError,
+    workspace: String,
+    named: Option[driver_call.AppSite],
+) -> AppDiag {
+    let error = match view why {
+        InputRefused(text) => return app_diag("APP-INPUT", text, r.key, r.slot, named),
+        EntryRefused(error) => error,
+    }
+    let text = source.app_entry.describe(error, pkg.id)
+    match error {
+        source.app_entry.SourceRefused(at) => {
+            let site = driver_call.AppSite(
+                source: app_join_rel(workspace, at.path),
+                line: at.line,
+                column: at.column,
+                span_start: at.start,
+                span_end: at.end,
+            )
+            app_diag("APP-CHECK", text, r.key, r.slot, Some(take site))
+        },
+        source.app_entry.ModuleMissing(..)
+            | source.app_entry.SourceMissing(..)
+            | source.app_entry.FunctionMissing(..)
+            | source.app_entry.FunctionPrivate(..) => {
+            app_diag("APP-INPUT", text, r.key, r.slot, named)
+        },
+    }
+}
+
+fn check_pkg_fact(pkg: AppPackage, r: std.app.Fact, func_name: String) -> Result[(), FactError] {
     let needs_entry = match r.kind {
         std.app.Entry
             | std.app.LocalProgram
@@ -908,13 +972,11 @@ fn check_pkg_fact(pkg: AppPackage, r: std.app.Fact, func_name: String) -> Result
     } else {
         Function(clone(func_name))
     }
+    if let Some(at) = view pkg.refused && needs_entry {
+        return Error(EntryRefused(source.app_entry.SourceRefused(clone(at))))
+    }
     if let Function(entry_name) = view selected && needs_entry {
-        let Some(entry) = map.get(pkg.entries, entry_name) else {
-            return Error("missing public entry \(entry_name) in \(pkg.id)")
-        }
-        if !entry.public {
-            return Error("missing public entry \(entry_name) in \(pkg.id)")
-        }
+        let entry = package_entry(pkg, entry_name) ?=> |why| EntryRefused(clone(why))
         match r.kind {
             std.app.Assets | std.app.PlaceAssets => {
                 let mut dir_idx = 0u64
@@ -929,10 +991,10 @@ fn check_pkg_fact(pkg: AppPackage, r: std.app.Fact, func_name: String) -> Result
                     }
                 }
                 if !found {
-                    return Error("missing Dir parameter")
+                    return Error(InputRefused("missing Dir parameter"))
                 }
                 if !asset_directory(pkg.resolved, dir_idx) {
-                    return Error("asset needs a read-only Dir grant")
+                    return Error(InputRefused("asset needs a read-only Dir grant"))
                 }
             },
             std.app.Link | std.app.PrivateEnv | std.app.ProgramInput => {
@@ -943,7 +1005,7 @@ fn check_pkg_fact(pkg: AppPackage, r: std.app.Fact, func_name: String) -> Result
                     }
                 }
                 if !has_env {
-                    return Error("missing Env parameter")
+                    return Error(InputRefused("missing Env parameter"))
                 }
             },
             std.app.Bundle => {
@@ -954,7 +1016,7 @@ fn check_pkg_fact(pkg: AppPackage, r: std.app.Fact, func_name: String) -> Result
                     }
                 }
                 if !has_exec {
-                    return Error("missing Exec parameter")
+                    return Error(InputRefused("missing Exec parameter"))
                 }
             },
             std.app.Entry
@@ -992,7 +1054,7 @@ fn check_pkg_fact(pkg: AppPackage, r: std.app.Fact, func_name: String) -> Result
     match r.kind {
         std.app.Link | std.app.PrivateEnv | std.app.ProgramInput => {
             if !env_allows(pkg.resolved, r.slot) {
-                return Error("input outside requested Env grant")
+                return Error(InputRefused("input outside requested Env grant"))
             }
         },
         std.app.Entry
@@ -1030,7 +1092,7 @@ fn check_pkg_fact(pkg: AppPackage, r: std.app.Fact, func_name: String) -> Result
             | std.app.AssetBytes => {},
     }
     if r.kind == std.app.PrivateEnv {
-        return private_endpoint(pkg.resolved, r.address, r.protocol)
+        private_endpoint(pkg.resolved, r.address, r.protocol) ?=> |text| InputRefused(clone(text))
     }
     Ok(())
 }
@@ -1555,7 +1617,7 @@ fn build_app_plan(
             None => "",
         }
         if let Error(why) = check_pkg_fact(owner, r, fn_name) {
-            return Error(app_diag("APP-INPUT", why, clone(r.key), clone(r.slot), span_opt))
+            return Error(fact_diag(owner, r, why, ws_rel, span_opt))
         }
         if (r.kind == std.app.Assets || r.kind == std.app.PlaceAssets)
             && option.is_none(map.get(assets, r.value)) {
