@@ -119,33 +119,46 @@ fn packed_program(plan: hcompiler.release.Prepared, runtime: Bytes) -> Result[By
     publication_image(execution_recipe(plan)?, runtime)
 }
 
-// One `@test` as the generated program calls it.
+// One `@test` as the generated program calls it, with the name and type of each grant it takes.
 type RecipeTest {
     name: String,
-    grants: List[String],
+    grants: List[(String, String)],
     fallible: bool,
 }
 
-// A test package under `core`, whose programs are built from its own manifest.
+// A test package under `core`, whose programs are built from its own manifest. A member of
+// `core/programs` names itself there and carries the manifest rows of its programs: what they
+// depend on, and the fields that change how its code is checked.
 type RecipePackage {
     id: String,
     root: String,
+    member: Option[String],
     lock: String,
     sources: List[(String, String)],
-    limits: List[(String, u64)],
+    runs: List[RecipeSettings],
     grants: List[RecipeGrant],
+    dependencies: String,
+    fields: String,
+}
+
+// What a manifest states for one test alone.
+type RecipeSettings {
+    path: String,
+    limit: Option[u64],
+    grants: Option[List[RecipeGrant]],
 }
 
 const RECIPE_ENTRY: String = "packed_recipe_main"
 
 // One grant of a package's manifest: the type of the parameter that takes it, that parameter's
-// name in a generated program, the grant as the manifest writes it, and the argument that
-// gives a program its secret's file, which must lie outside the directory it is granted.
+// name in a generated program, the grant as the manifest writes it, and the file of a secret. A
+// program holds the grants its tests take, and those `reached` without a parameter of the test.
 type RecipeGrant {
     kind: String,
     parameter: String,
     entry: String,
-    launch: String,
+    secret: Option[String],
+    reached: bool,
 }
 
 fn document_field(
@@ -158,6 +171,9 @@ fn document_field(
     let n = source.hdata.node(doc, value)
     if n.kind == source.hdata.CALL && document_text(doc, value) == "Some" {
         return Some(source.hdata.child(doc, value, 0))
+    }
+    if n.kind == source.hdata.NAME && document_text(doc, value) == "None" {
+        return None
     }
     Some(value)
 }
@@ -172,6 +188,14 @@ fn document_text(doc: source.hdata.Document, at: source.hdata.NodeId) -> String 
         return string.from(string.slice(text, 1, string.byte_len(text) - 1))
     }
     take text
+}
+
+// A value as its document writes it.
+fn document_raw(doc: source.hdata.Document, at: source.hdata.NodeId) -> String {
+    let n = source.hdata.node(doc, at)
+    let start = int.widen::[u32, u64](n.span.start)
+    let raw = clone(list.slice(doc.source, start, start + int.widen(n.span.len)))
+    result.unwrap(string.from_utf8(take raw))
 }
 
 fn document_rows(
@@ -190,40 +214,105 @@ fn document_rows(
 }
 
 fn recipe_grant(doc: source.hdata.Document, at: source.hdata.NodeId) -> RecipeGrant {
-    let n = source.hdata.node(doc, at)
     let name = document_text(doc, at)
-    let start = int.widen::[u32, u64](n.span.start)
-    let raw = clone(list.slice(doc.source, start, start + int.widen(n.span.len)))
     let parameter = if name == "Secret" || name == "Cred" {
         document_text(doc, option.unwrap(document_field(doc, at, "parameter")))
     } else {
         "g_\(name)"
     }
-    let launch = if name == "Secret" {
+    let secret = if name == "Secret" {
         let file = source.hdata.child(doc, option.unwrap(document_field(doc, at, "source")), 0)
-        " --hirsel-secret=\(parameter)=file:../\(document_text(doc, file))"
+        Some(document_text(doc, file))
     } else {
-        ""
+        None
     }
     RecipeGrant(
-        launch: take launch,
+        reached: false,
+        secret: take secret,
         kind: if name == "Secret" {
             "Secret[Bytes]"
+        } else if name == "ReadOnlyDir" {
+            "Dir"
         } else {
             clone(name)
         },
         parameter: take parameter,
-        entry: result.unwrap(string.from_utf8(take raw)),
+        entry: document_raw(doc, at),
     )
 }
 
-fn granted(p: RecipePackage, kind: String) -> Option[String] {
-    for g in p.grants {
-        if g.kind == kind {
-            return Some(clone(g.parameter))
+fn recipe_grants(doc: source.hdata.Document, at: source.hdata.NodeId) -> List[RecipeGrant] {
+    let mut grants: List[RecipeGrant] = []
+    for k in 0u32 .. source.hdata.node(doc, at).count {
+        list.push(mut grants, recipe_grant(doc, source.hdata.child(doc, at, k)))
+    }
+    take grants
+}
+
+// Which of `given` each parameter of `t` takes, or the types that none is left for. A secret goes to
+// the parameter it names, and each directory to the next one.
+fn test_grants(given: List[RecipeGrant], t: RecipeTest) -> Result[List[u64], String] {
+    let mut taken: List[u64] = []
+    let mut missing = ""
+    for (taker, kind) in t.grants {
+        let mut found: Option[u64] = None
+        for i in 0u64 .. list.len(given) {
+            let g = view given[i]
+            if g.kind == kind
+                && (option.is_none(g.secret) || g.parameter == taker)
+                && (kind != "Dir" || !list.contains(taken, i))
+                && option.is_none(found) {
+                found = Some(i)
+            }
+        }
+        if let Some(i) = found {
+            list.push(mut taken, i)
+        } else {
+            string.push(mut missing, " \(kind)")
+        }
+    }
+    if missing != "" {
+        return Error(take missing)
+    }
+    Ok(take taken)
+}
+
+// The grants as a program's manifest writes them after its arguments.
+fn granted_text(grants: List[RecipeGrant]) -> String {
+    let mut text = "Args"
+    for g in grants {
+        string.push(mut text, ", \(g.entry)")
+    }
+    take text
+}
+
+// What the manifest states for the test at `path`, if it names it.
+fn recipe_settings(p: RecipePackage, path: String) -> Option[RecipeSettings] {
+    for run in p.runs {
+        if run.path == path {
+            return Some(clone(run))
         }
     }
     None
+}
+
+// A grant change replaces every grant, only the directories, or all but the directories.
+fn changed_grants(
+    doc: source.hdata.Document,
+    change: source.hdata.NodeId,
+    own: List[RecipeGrant],
+) -> List[RecipeGrant] {
+    let mut grants: List[RecipeGrant] = []
+    let kind = document_text(doc, change)
+    for g in own {
+        if kind == "ReplaceDirs" && g.kind != "Dir" || kind == "ReplaceNonDir" && g.kind == "Dir" {
+            list.push(mut grants, clone(g))
+        }
+    }
+    for take g in recipe_grants(doc, source.hdata.child(doc, change, 0)) {
+        list.push(mut grants, take g)
+    }
+    take grants
 }
 
 fn recipe_package(core: Dir, id: String, root: String) -> RecipePackage waits {
@@ -236,6 +325,7 @@ fn recipe_package(core: Dir, id: String, root: String) -> RecipePackage waits {
     let top = source.hdata.root()
     let tests = option.unwrap(document_field(doc, top, "tests"))
     let mut sources: List[(String, String)] = []
+    let mut dependencies = ""
     for owner in [top, tests] {
         for (
             path,
@@ -243,49 +333,87 @@ fn recipe_package(core: Dir, id: String, root: String) -> RecipePackage waits {
         ) in document_rows(doc, option.unwrap(document_field(doc, owner, "sources"))) {
             list.push(mut sources, (clone(path), document_text(doc, module)))
         }
-    }
-    let mut grants: List[RecipeGrant] = []
-    let listed = option.unwrap(document_field(doc, tests, "grants"))
-    for k in 0u32 .. source.hdata.node(doc, listed).count {
-        list.push(mut grants, recipe_grant(doc, source.hdata.child(doc, listed, k)))
-    }
-    let mut limits: List[(String, u64)] = []
-    for (name, run) in document_rows(doc, option.unwrap(document_field(doc, tests, "runs"))) {
-        if let Some(limit) = document_field(doc, run, "root_limit") {
-            list.push(
-                mut limits,
-                (clone(name), result.unwrap(int.parse::[u64](document_text(doc, limit)))),
-            )
-        }
-        // A run may take a grant that the package's other tests don't.
-        let Some(change) = document_field(doc, run, "grant_change") else {
-            continue
-        }
-        if document_text(doc, change) != "ReplaceAll" {
-            continue
-        }
-        let replaced = source.hdata.child(doc, change, 0)
-        for k in 0u32 .. source.hdata.node(doc, replaced).count {
-            let g = recipe_grant(doc, source.hdata.child(doc, replaced, k))
-            let mut known = false
-            for other in grants {
-                known = known || other.kind == g.kind
-            }
-            if !known {
-                list.push(mut grants, take g)
+        if let Some(rows) = document_field(doc, owner, "dependencies") {
+            for k in 0u32 .. source.hdata.node(doc, rows).count {
+                string.push(
+                    mut dependencies, "\(document_raw(doc, source.hdata.child(doc, rows, k))), ",
+                )
             }
         }
     }
+    let mut fields = ""
+    for name in ["stated_loops", "provider", "provider_operations"] {
+        if let Some(field) = document_field(doc, top, name) {
+            string.push(mut fields, "\(name): Some(\(document_raw(doc, field))), ")
+        }
+    }
+    if let Some(field) = document_field(doc, top, "min_hirsel") {
+        string.push(mut fields, "min_hirsel: \(document_raw(doc, field)), ")
+    }
+    let grants = recipe_grants(doc, option.unwrap(document_field(doc, tests, "grants")))
+    let mut runs: List[RecipeSettings] = []
+    for (path, run) in document_rows(doc, option.unwrap(document_field(doc, tests, "runs"))) {
+        let limit = match document_field(doc, run, "root_limit") {
+            Some(n) => Some(result.unwrap(int.parse::[u64](document_text(doc, n)))),
+            None => None,
+        }
+        let own = match document_field(doc, run, "grant_change") {
+            Some(change) => Some(changed_grants(doc, change, grants)),
+            None => None,
+        }
+        list.push(mut runs, RecipeSettings(path: clone(path), limit, grants: take own))
+    }
+    let member = string.strip_prefix(root, "programs/")
     let mut lock = ""
-    result.unwrap(std.file.read_string(core, mut lock, "\(root)hirsel.lock"))
+    if option.is_some(member) {
+        let mut plain: Bytes = []
+        result.unwrap(std.file.read(core, mut plain, "programs/hirsel.lock"))
+        let mut tested: Bytes = []
+        result.unwrap(std.file.read(core, mut tested, "programs/hirsel.test.lock"))
+        lock = tested_lock(id, plain, tested)
+    } else {
+        result.unwrap(std.file.read_string(core, mut lock, "\(root)hirsel.lock"))
+    }
     RecipePackage(
         id: clone(id),
         root: clone(root),
+        member: match member {
+            Some(dir) => Some(string.from(option.unwrap(string.strip_suffix(dir, "/")))),
+            None => None,
+        },
         lock: take lock,
         sources: take sources,
-        limits: take limits,
+        runs: take runs,
         grants: take grants,
+        dependencies: take dependencies,
+        fields: take fields,
     )
+}
+
+// The workspace's lock when `id` depends on what its tests depend on.
+fn tested_lock(id: String, lock: Bytes, tested: Bytes) -> String {
+    let mut plain: Map[String, source.lock.LockRow] = map.new()
+    for row in result.unwrap(source.lock.read(lock)) {
+        map.insert(mut plain, clone(row.id), clone(row))
+    }
+    let rows = result.unwrap(source.lock.read(tested))
+    let mut own: List[String] = []
+    for row in rows {
+        if row.id == id {
+            own = clone(row.edges)
+        }
+    }
+    let mut kept: List[source.lock.LockRow] = []
+    for row in rows {
+        let known = map.get(plain, row.id)
+        if row.id == id || (option.is_none(known) && list.contains(own, row.id)) {
+            list.push(mut kept, clone(row))
+        } else if let Some(before) = known {
+            list.push(mut kept, clone(before))
+        }
+    }
+    let text = result.unwrap(source.lock.encode(kept, "hirsel.lock"))
+    result.unwrap(string.from_utf8(take text))
 }
 
 fn recipe_test(header: String) -> RecipeTest {
@@ -295,7 +423,7 @@ fn recipe_test(header: String) -> RecipeTest {
     let mut start = 0u64
     let mut at = 0u64
     let raw = string.as_bytes(rest)
-    let mut grants: List[String] = []
+    let mut grants: List[(String, String)] = []
     while depth != 0 {
         let c = raw[at]
         if c == b'(' || c == b'[' {
@@ -305,8 +433,11 @@ fn recipe_test(header: String) -> RecipeTest {
             depth -= 1
         }
         if depth == 0 || (depth == 1 && c == b',') {
-            if let Some((_, grant)) = string.split_once(string.slice(rest, start, at), ":") {
-                list.push(mut grants, string.from(string.trim_ascii(grant)))
+            if let Some((taker, grant)) = string.split_once(string.slice(rest, start, at), ":") {
+                list.push(
+                    mut grants,
+                    (string.from(string.trim_ascii(taker)), string.from(string.trim_ascii(grant))),
+                )
             }
             start = at + 1
         }
@@ -320,7 +451,8 @@ fn recipe_test(header: String) -> RecipeTest {
     )
 }
 
-// A test file as program source: its `@test` lines are blank, so another function may call its tests.
+// A test file as program source: its `@test` lines are blank, so another function may call its tests,
+// and each test says that it waits, as a test may without saying so.
 fn recipe_source(text: String, mut tests: List[RecipeTest]) -> String {
     let mut out = ""
     let mut header: Option[String] = None
@@ -332,13 +464,17 @@ fn recipe_source(text: String, mut tests: List[RecipeTest]) -> String {
             string.push(mut out, "\n")
             continue
         }
-        string.push(mut out, row)
-        string.push(mut out, "\n")
         let Some(take before) = header else {
+            string.push(mut out, "\(row)\n")
             header = None
             continue
         }
         let open = "\(before)\(row)"
+        if string.ends_with(open, "{") && !string.ends_with(open, " waits {") {
+            string.push(mut out, "\(string.slice(row, 0, string.byte_len(row) - 1))waits {\n")
+        } else {
+            string.push(mut out, "\(row)\n")
+        }
         header = if string.ends_with(row, "{") {
             list.push(mut tests, recipe_test(open))
             None
@@ -349,72 +485,128 @@ fn recipe_source(text: String, mut tests: List[RecipeTest]) -> String {
     take out
 }
 
-// A function `name` that runs the one test its first argument names, with every grant its
-// package's tests have, and those grants as the manifest writes them.
-fn recipe_runner(p: RecipePackage, name: String, first: String, tests: List[RecipeTest]) -> String {
-    let mut code = "pub fn \(name)(\(first)\(recipe_parameters(p, true))) -> Result[(), Exit] waits {\n"
-    if first == "argv: Args" {
-        string.push(mut code, "    let chosen = option.unwrap(args.get(argv, 0))\n")
+// The function that runs one of the tests from `low` up to `high`. Each half has its own, so a
+// checked program can be translated in parts.
+fn recipe_entry(name: String, low: u64, high: u64, count: u64) -> String {
+    if high - low == count {
+        return clone(name)
     }
+    "\(name)_\(low)_\(high)"
+}
+
+// How a program calls its tests: what its functions take, the arguments that pass it on, the name
+// of each test with its call, and the grants the program holds.
+type RecipeCalls {
+    parameters: String,
+    arguments: String,
+    calls: List[(String, String)],
+    held: List[RecipeGrant],
+}
+
+// The parameter that takes grant `i`. A secret goes to the one its entry names.
+fn grant_name(g: RecipeGrant, i: u64) -> String {
+    if string.starts_with(g.parameter, "g_") {
+        return "\(g.parameter)_\(i)"
+    }
+    clone(g.parameter)
+}
+
+// The calls of `tests` with the grants of `given` that they take.
+fn recipe_calls(given: List[RecipeGrant], tests: List[RecipeTest]) -> RecipeCalls {
+    let mut names: Map[u64, String] = map.new()
+    for t in tests {
+        for i in result.unwrap(test_grants(given, t)) {
+            map.insert(mut names, i, grant_name(given[i], i))
+        }
+    }
+    let mut parameters = "argv: Args"
+    let mut arguments = "argv"
+    let mut held: List[RecipeGrant] = []
+    for i in 0u64 .. list.len(given) {
+        if given[i].reached && map.get(names, i) == None {
+            map.insert(mut names, i, grant_name(given[i], i))
+        }
+        if let Some(name) = map.get(names, i) {
+            string.push(mut parameters, ", \(name): \(given[i].kind)")
+            string.push(mut arguments, ", \(name)")
+            list.push(mut held, clone(given[i]))
+            continue
+        }
+        // One parameter takes every network entry.
+        let mut shared = false
+        for g in held {
+            shared = shared || g.kind == "Net" && given[i].kind == "Net"
+        }
+        if shared {
+            list.push(mut held, clone(given[i]))
+        }
+    }
+    let mut calls: List[(String, String)] = []
     for t in tests {
         let mut call = "\(t.name)("
-        for i in 0u64 .. list.len(t.grants) {
-            if i > 0 {
-                string.push(mut call, ", ")
-            }
-            string.push(mut call, option.unwrap(granted(p, t.grants[i])))
+        for i in result.unwrap(test_grants(given, t)) {
+            string.push(mut call, "\(option.unwrap(map.get(names, i))), ")
         }
         string.push(mut call, ")")
-        let run = if t.fallible {
-            "if let Error(_) = \(call) { fail(\"returned an error\") }"
-        } else {
-            clone(call)
+        if t.fallible {
+            call = "if let Error(_) = \(call) { fail(\"returned an error\") }"
         }
-        string.push(mut code, "    if chosen == \"\(t.name)\" { \(run); return Ok(()) }\n")
+        list.push(mut calls, (clone(t.name), take call))
     }
-    string.push(mut code, "    fail(\"no such test\")\n}\n")
-    take code
+    RecipeCalls(
+        parameters: take parameters,
+        arguments: take arguments,
+        calls: take calls,
+        held: take held,
+    )
 }
 
-// The parameters that take a package's grants, or the arguments that pass them on.
-fn recipe_parameters(p: RecipePackage, typed: bool) -> String {
-    let mut parameters = ""
-    let mut taken: List[String] = []
-    for g in p.grants {
-        if !list.contains(taken, g.kind) {
-            string.push(mut parameters, ", \(g.parameter)")
-            if typed {
-                string.push(mut parameters, ": \(g.kind)")
-            }
-            list.push(mut taken, clone(g.kind))
-        }
+// A function `name` that runs the one test its arguments name.
+fn recipe_runner(name: String, all: RecipeCalls, low: u64, high: u64, mut code: String) {
+    let count = list.len(all.calls)
+    string.push(
+        mut code, "pub fn \(recipe_entry(name, low, high, count))(\(all.parameters)) -> Result[(), Exit] waits {\n",
+    )
+    if high - low == 1 {
+        let (test, call) = view all.calls[low]
+        string.push(
+            mut code, "    if option.unwrap(args.get(argv, 0)) == \"\(test)\" { \(call); return Ok(()) }\n    fail(\"no such test\")\n}\n",
+        )
+        return
     }
-    take parameters
+    let middle = low + (high - low) / 2
+    string.push(mut code, "    let chosen = option.unwrap(args.get(argv, 0))\n    if false")
+    for i in low .. middle {
+        string.push(mut code, " || chosen == \"\(all.calls[i].0)\"")
+    }
+    string.push(
+        mut code, " { return \(recipe_entry(name, low, middle, count))(\(all.arguments)) }\n    \(recipe_entry(name, middle, high, count))(\(all.arguments))\n}\n",
+    )
+    recipe_runner(name, all, low, middle, mut code)
+    recipe_runner(name, all, middle, high, mut code)
 }
 
-// A program that runs the one test its argument names.
+// A program that runs the one test its argument names, with the grants of `given` that its tests
+// take.
 fn recipe_program(
     p: RecipePackage,
     files: List[RecipeFile],
     module: String,
     tests: List[RecipeTest],
-) -> Bytes {
-    let code = recipe_runner(p, RECIPE_ENTRY, "argv: Args", tests)
-    let mut limit = 67108864u64
-    for t in tests {
-        for (name, larger) in p.limits {
-            if name == "\(p.id)/\(module_path(module))/\(t.name)" && larger > limit {
-                limit = larger
-            }
-        }
-    }
+    given: List[RecipeGrant],
+    limit: u64,
+    core: Dir,
+) -> Bytes waits {
+    let all = recipe_calls(given, tests)
+    let mut code = ""
+    recipe_runner(RECIPE_ENTRY, all, 0, list.len(all.calls), mut code)
     let main = RecipeFile(
         path: "packed_recipe_main.hirsel",
         module: clone(module),
         text: take code,
         tests: [],
     )
-    recipe_capture_of(p, [take main], files, module, limit)
+    recipe_capture_of(p, [take main], files, module, all.held, limit, core)
 }
 
 // The source of a program of `p` whose entry is in `module`.
@@ -423,29 +615,91 @@ fn recipe_capture_of(
     written: List[RecipeFile],
     files: List[RecipeFile],
     module: String,
+    held: List[RecipeGrant],
     limit: u64,
-) -> Bytes {
-    let mut grants = "Args"
-    for g in p.grants {
-        string.push(mut grants, ", \(g.entry)")
-    }
-    let mut capture: Bytes = []
+    core: Dir,
+) -> Bytes waits {
     let mut rows = ""
+    let mut own: List[(String, String)] = []
     for f in written {
         string.push(mut rows, "(\"\(f.path)\", \"\(f.module)\"), ")
-        recipe_file(mut capture, f.path, f.text)
+        list.push(mut own, (clone(f.path), clone(f.text)))
     }
-    recipe_file(mut capture, "hirsel.lock", p.lock)
     for f in files {
         string.push(mut rows, "(\"\(f.path)\", \"\(f.module)\"), ")
-        recipe_file(mut capture, f.path, f.text)
+        list.push(mut own, (clone(f.path), clone(f.text)))
     }
     let (name, _) = option.unwrap(string.split_once(p.id, "@"))
-    recipe_file(
-        mut capture,
-        "hirsel.hdata", "pkg_v1.Package(name: \"\(name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [\(rows)], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], build: Some(Build(root_limit: Some(\(limit)))), program: Some(Program(module: Some(\"\(module)\"), grants: Some([\(grants)]))))\n",
-    )
+    let manifest = "pkg_v1.Package(name: \"\(name)\", version: \"1.0.0\", charge: ChargeV1, \(p.fields)sources: [\(rows)], dependencies: [\(p.dependencies)], build: Some(Build(root_limit: Some(\(limit)))), program: Some(Program(module: Some(\"\(module)\"), grants: Some([\(granted_text(held))]))))\n"
+    let mut capture: Bytes = []
+    if let Some(member) = p.member {
+        workspace_capture(core, mut capture, member, manifest, p.lock, own)
+        return take capture
+    }
+    recipe_file(mut capture, "hirsel.hdata", manifest)
+    recipe_file(mut capture, "hirsel.lock", p.lock)
+    for (path, text) in own {
+        recipe_file(mut capture, path, text)
+    }
     take capture
+}
+
+// Captures what the compiler asks for to build `member` of `core/programs`, whose manifest and
+// sources the caller gives.
+fn workspace_capture(
+    core: Dir,
+    mut capture: Bytes,
+    member: String,
+    manifest: String,
+    lock: String,
+    own: List[(String, String)],
+) waits {
+    let mut root = ""
+    result.unwrap(std.file.read_string(core, mut root, "programs/hirsel.hdata"))
+    recipe_file(mut capture, "hirsel.hdata", root)
+    for sources in [false, true] {
+        let mut issue: Option[hcompiler.check.ManifestIssue] = None
+        let plan = match hcompiler.check.capture_located(
+            capture,
+            member,
+            false,
+            true,
+            true,
+            false,
+            sources,
+            mut issue,
+        ) {
+            Ok(take plan) => take plan,
+            Error(why) => fail("\(member): \(why)"),
+        }
+        assert(list.is_empty(plan.guest_members))
+        for path in plan.paths {
+            let mut raw: Bytes = []
+            if path == "hirsel.lock" {
+                list.append(mut raw, string.as_bytes(lock))
+            } else if path == "\(member)/hirsel.hdata" {
+                list.append(mut raw, string.as_bytes(manifest))
+            } else if let Some(hash) = string.strip_prefix(path, "@store/") {
+                let held = "vendor/\(string.slice(hash, 0, 2))/\(string.slice(hash, 2, 64))"
+                result.unwrap(std.file.read(core, mut raw, held))
+            } else {
+                let mut given = false
+                for (name, text) in own {
+                    if path == "\(member)/\(name)" {
+                        list.append(mut raw, string.as_bytes(text))
+                        given = true
+                    }
+                }
+                if !given {
+                    result.unwrap(std.file.read(core, mut raw, "programs/\(path)"))
+                }
+            }
+            list.put_word_le(mut capture, int.narrow::[u64, u32](string.byte_len(path)))
+            list.append(mut capture, string.as_bytes(path))
+            list.put_word_le(mut capture, int.narrow::[u64, u32](list.len(raw)))
+            list.append(mut capture, raw)
+        }
+    }
 }
 
 // The files of `module` and of every module its text names, in the order the package lists them.
@@ -476,20 +730,88 @@ fn recipe_files(all: List[RecipeFile], module: String) -> List[RecipeFile] {
     take files
 }
 
-type RecipeRefusal = Unchecked(String) | Untranslated(String)
+// Adds what a refused program reached outside its grants, and tells whether that was anything new.
+// A test may use the standard streams and the ends of pipes without a grant, and a program may not.
+fn reach_more(mut given: List[RecipeGrant], why: String) -> bool {
+    let Some((_, reached)) = string.split_once(why, " reaches ") else {
+        return false
+    }
+    let Some((kinds, _)) = string.split_once(reached, " outside its entry grants") else {
+        return false
+    }
+    let mut more = false
+    let mut at = 0u64
+    while let Some((kind, next)) = string.next_split(kinds, at, ", ") {
+        at = next
+        let mut known = false
+        for i in 0u64 .. list.len(given) {
+            if given[i].kind == kind && !known {
+                known = true
+                more = more || !given[i].reached
+                given[i].reached = true
+            }
+        }
+        if !known && list.contains(["Stdin", "Stdout", "Stderr"], kind) {
+            more = true
+            list.push(
+                mut given,
+                RecipeGrant(
+                    reached: true,
+                    secret: None,
+                    kind: clone(kind),
+                    parameter: "g_\(kind)",
+                    entry: clone(kind),
+                ),
+            )
+        }
+    }
+    more
+}
 
-fn recipe_image(
-    capture: Bytes,
-    entry: String,
-    library: Bytes,
+// Translates the part of a checked program that runs the tests from `low` up to `high`, or its
+// halves when it is refused, and tells what became of each test.
+fn translated_tests(
+    work: Dir,
+    out: Stdout,
+    owner: String,
+    mut plan: hcompiler.release.Prepared,
     shell: Bytes,
-) -> Result[Bytes, RecipeRefusal] waits {
-    let mut options = recipe_options()
-    options.entry = Some(clone(entry))
-    let plan = hcompiler.release.prepare(capture, ".", library, options)
-        ?=> |take why| Unchecked(take why)
-    let image = packed_program(plan, shell) ?=> |take why| Untranslated(take why)
-    Ok(take image)
+    tests: List[RecipeTest],
+    image: String,
+    secret: String,
+    low: u64,
+    high: u64,
+) waits {
+    let entry = recipe_entry(RECIPE_ENTRY, low, high, list.len(tests))
+    for i in 0u64 .. list.len(plan.m.functions) {
+        if hcompiler.check.token_text(plan.m, plan.m.functions[i].name) == entry {
+            plan.entry = int.narrow(i)
+        }
+    }
+    match packed_program(plan, shell) {
+        Ok(take data) => {
+            let name = "\(image).\(tests[low].name).packed"
+            result.unwrap(std.file.write(work, name, data))
+            for i in low .. high {
+                say(out, "built \(owner)/\(tests[i].name) \(name)\(secret)")
+            }
+        },
+        Error(why) => {
+            if high - low == 1 {
+                say(out, "untranslated \(owner)/\(tests[low].name) \(one_line(why))")
+                return
+            }
+            let middle = low + (high - low) / 2
+            translated_tests(work, out, owner, mut plan, shell, tests, image, secret, low, middle)
+            translated_tests(work, out, owner, mut plan, shell, tests, image, secret, middle, high)
+        },
+    }
+}
+
+fn one_line(text: String) -> String {
+    let mut line = ""
+    string.push_replaced(mut line, text, "\n", " | ")
+    take line
 }
 
 // The test packages and their directories under `core`.
@@ -498,6 +820,10 @@ fn recipe_packages() -> List[(String, String)] {
         ("local/stdtests@1", "std/tests/"),
         ("local/std_internals@1", ""),
         ("local/coretests@1", "core/tests/"),
+        ("platform@1", "programs/platform/"),
+        ("hirsel.ai/fleet@1", "programs/fleet/"),
+        ("store@1", "programs/store/"),
+        ("runner@1", "programs/runner/"),
     ]
 }
 
@@ -596,7 +922,8 @@ fn module_images(
 ) waits {
     let module = option.unwrap(args.get(argv, 1))
     let owner = "\(p.id)/\(module_path(module))"
-    let mut first: List[RecipeTest] = []
+    // One program gives every test it holds the same memory and grants.
+    let mut batches: List[(List[RecipeGrant], u64, List[RecipeTest])] = []
     for f in files {
         if f.module != module {
             continue
@@ -609,55 +936,78 @@ fn module_images(
             if !chosen {
                 continue
             }
-            let mut missing = ""
-            for g in t.grants {
-                if granted(p, g) == None {
-                    string.push(mut missing, " \(g)")
+            let mut given = clone(p.grants)
+            let mut limit = 67108864u64
+            if let Some(own) = recipe_settings(p, "\(owner)/\(t.name)") {
+                if let Some(changed) = view own.grants {
+                    given = clone(changed)
+                }
+                limit = option.unwrap_or(own.limit, limit)
+            }
+            if let Error(missing) = test_grants(given, t) {
+                say(out, "omitted \(owner)/\(t.name)\(missing)")
+                continue
+            }
+            let mut held = false
+            for i in 0u64 .. list.len(batches) {
+                if granted_text(batches[i].0) == granted_text(given) && batches[i].1 == limit {
+                    list.push(mut batches[i].2, clone(t))
+                    held = true
                 }
             }
-            if missing == "" {
-                list.push(mut first, clone(t))
-            } else {
-                say(out, "omitted \(owner)/\(t.name)\(missing)")
+            if !held {
+                list.push(mut batches, (take given, limit, [clone(t)]))
             }
         }
     }
     let sources = recipe_files(files, module)
+    let core = result.unwrap(std.dir.narrow(checkout, "core"))
     let standard = result.unwrap(std.dir.narrow(checkout, "core/std"))
     let mut library = operation_library(
         result.unwrap(std.dir.narrow(checkout, "core/core")),
         standard,
     )
     decoder_sources(standard, result.unwrap(std.dir.narrow(checkout, "compiler")), mut library)
+    let member = match view p.member {
+        Some(dir) => clone(dir),
+        None => ".",
+    }
     let mut shell: Bytes = []
     result.unwrap(std.file.read(work, mut shell, "shell"))
-    let mut batches: List[List[RecipeTest]] = []
-    if !list.is_empty(first) {
-        list.push(mut batches, take first)
-    }
-    while let Some(take batch) = list.pop(mut batches) {
-        let capture = recipe_program(p, sources, module, batch)
-        match recipe_image(capture, "\(owner)/\(RECIPE_ENTRY)", library, shell) {
-            Ok(take image) => {
-                let name = "\(string.slice(p.id, 6, 9)).\(module).\(batch[0].name).packed"
-                result.unwrap(std.file.write(work, name, image))
-                let mut launch = ""
-                for g in p.grants {
-                    string.push(mut launch, g.launch)
+    while let Some((mut given, limit, take batch)) = list.pop(mut batches) {
+        let capture = recipe_program(p, sources, module, batch, given, limit, core)
+        let mut options = recipe_options()
+        options.entry = Some("\(owner)/\(RECIPE_ENTRY)")
+        match hcompiler.release.prepare(capture, member, library, options) {
+            Ok(take checked) => {
+                let mut plan = take checked
+                // The workspace's Runner is the toolchain's, as in a build of these programs.
+                hcompiler.release.hold_library(mut plan, member, "")
+                if p.id == "runner@1" {
+                    map.insert(mut plan.origin.installed, clone(p.id), true)
                 }
+                let mut image = ""
+                string.push_replaced(mut image, p.id, "/", "-")
+                string.push(mut image, ".\(module)")
+                let mut secret = ""
                 for t in batch {
-                    say(out, "built \(owner)/\(t.name) \(name)\(launch)")
-                }
-            },
-            Error(take why) => {
-                if list.len(batch) == 1 {
-                    let (stage, take text) = match take why {
-                        Unchecked(take text) => ("refused", take text),
-                        Untranslated(take text) => ("untranslated", take text),
+                    for i in result.unwrap(test_grants(given, t)) {
+                        if let Some(file) = view given[i].secret {
+                            secret = " \(given[i].parameter) core/\(p.root)\(file)"
+                        }
                     }
-                    let mut line = ""
-                    string.push_replaced(mut line, text, "\n", " | ")
-                    say(out, "\(stage) \(owner)/\(batch[0].name) \(line)")
+                }
+                let count = list.len(batch)
+                translated_tests(work, out, owner, mut plan, shell, batch, image, secret, 0, count)
+            },
+            Error(why) => {
+                let again = reach_more(mut given, why)
+                if again {
+                    list.push(mut batches, (take given, limit, take batch))
+                    continue
+                }
+                if list.len(batch) == 1 {
+                    say(out, "refused \(owner)/\(batch[0].name) \(one_line(why))")
                     continue
                 }
                 let half = list.len(batch) / 2
@@ -670,8 +1020,8 @@ fn module_images(
                         list.push(mut high, take t)
                     }
                 }
-                list.push(mut batches, take high)
-                list.push(mut batches, take low)
+                list.push(mut batches, (clone(given), limit, take high))
+                list.push(mut batches, (take given, limit, take low))
             },
         }
     }
@@ -1008,6 +1358,10 @@ fn execution_examples() -> List[Example] {
     list.push(mut cases, room_example())
     list.push(mut cases, range_example())
     list.push(mut cases, boxed_part_example())
+    list.push(mut cases, held_payload_example())
+    list.push(mut cases, lent_field_example())
+    list.push(mut cases, own_share_example())
+    list.push(mut cases, written_part_example())
     take cases
 }
 
@@ -1611,6 +1965,186 @@ fn range_example() -> Example {
         #|
         ,
         body: "\"\\(ranges(n)) \\(taken(5)) \\(taken(4))\"",
+    )
+}
+
+// A variant takes a plain record out of the holder it is given, and leaves the holder whole.
+fn held_payload_example() -> Example {
+    Example(
+        name: "held payload",
+        declarations:
+        #|type Near: plain { a: u64, b: u64, c: u64 }
+        #|type Held { near: Arc[Near] }
+        #|type Two: plain = Both(Near, u64, Near) | Neither
+        #|fn total(t: Two) -> u64 {
+        #|    match t {
+        #|        Both(x, n, y) => x.a + x.b * 2 + x.c * 3 + n * 5 + y.a * 7 + y.b * 11 + y.c * 13,
+        #|        Neither => 0,
+        #|    }
+        #|}
+        #|fn pushed(near: Arc[Near], mut out: List[Two]) { list.push(mut out, Both(near, 1, near)) }
+        #|fn made(b: Box[Near]) -> Result[Near, u64] { Ok(b) }
+        #|
+        ,
+        body:
+        #|let m = n % 100
+        #|    let shared = arc.new(Near(a: m, b: 2, c: 3))
+        #|    let own = box.new(Near(a: 4, b: m, c: 6))
+        #|    let deep = arc.new(box.new(Near(a: 7, b: 8, c: m)))
+        #|    let held = Held(near: arc.new(Near(a: 9, b: m, c: 10)))
+        #|    let mut out: List[Two] = []
+        #|    pushed(shared, mut out)
+        #|    list.push(mut out, Both(own, m, held.near))
+        #|    list.push(mut out, Both(deep, 2, box.new(Near(a: 1, b: 1, c: m))))
+        #|    let mut text = ""
+        #|    for t in out { string.push(mut text, "\(total(t)) ") }
+        #|    "\(text)\(result.unwrap(made(own)).b) \(shared.a + own.c + deep.b + held.near.c)"
+        ,
+    )
+}
+
+// A result that borrows one argument may own a share of what another argument holds.
+fn own_share_example() -> Example {
+    Example(
+        name: "own share",
+        declarations:
+        #|type Text: shareable + send { text: String }
+        #|type Shown = Plain(u64) | Shared(Arc[Text], bool)
+        #|type Held { shown: Shown, arc: Arc[Text] }
+        #|type Owner { name: String }
+        #|scoped type Row { of: View[String], shown: Shown, arc: Arc[Text] }
+        #|fn cloned(o: Owner, h: Held) -> Result[Row, u64] in o {
+        #|    if string.is_empty(o.name) { return Error(1) }
+        #|    Ok(Row(of: view o.name, shown: clone(h.shown), arc: clone(h.arc)))
+        #|}
+        #|fn given(o: Owner, take h: Held) -> Row in o {
+        #|    let Held(shown: take shown, arc: take arc) = take h
+        #|    Row(of: view o.name, shown: take shown, arc: take arc)
+        #|}
+        #|fn handed(o: Owner, take a: Arc[Text]) -> Row in o {
+        #|    Row(of: view o.name, shown: Shared(clone(a), false), arc: take a)
+        #|}
+        #|fn held(n: u64) -> Held {
+        #|    let arc = arc.new(Text(text: "t\(n)"))
+        #|    let shown = if n % 2 == 0 { Plain(n) } else { Shared(clone(arc), true) }
+        #|    Held(shown: take shown, arc: take arc)
+        #|}
+        #|fn text(r: Row) -> String {
+        #|    let shown = match r.shown {
+        #|        Plain(n) => "\(n)",
+        #|        Shared(t, own) => "\(t.text) \(own)",
+        #|    }
+        #|    "\(r.of) \(shown) \(r.arc.text)"
+        #|}
+        #|fn after(o: Owner, n: u64) -> Row in o {
+        #|    let h = held(n)
+        #|    match cloned(o, h) {
+        #|        Ok(take r) => r,
+        #|        Error(_) => fail("no name"),
+        #|    }
+        #|}
+        #|
+        ,
+        body:
+        #|let m = n % 100
+        #|    let o = Owner(name: "o\(m)")
+        #|    let one = after(o, m)
+        #|    let two = given(o, held(m + 1))
+        #|    let three = handed(o, arc.new(Text(text: take x)))
+        #|    "\(text(one)), \(text(two)), \(text(three))"
+        ,
+    )
+}
+
+// A slice of one field stays lent while the fields beside it change.
+fn lent_field_example() -> Example {
+    Example(
+        name: "lent field",
+        declarations:
+        #|type Parts { from: Bytes, to: Bytes, count: u64 }
+        #|type Outer { parts: Parts, name: String }
+        #|fn put(mut to: Bytes, part: View[Bytes]) { list.append(mut to, part) }
+        #|fn param(mut p: Parts) {
+        #|    let part = list.slice(p.from, 1, 4)
+        #|    put(mut p.to, part)
+        #|    p.count += list.len(part)
+        #|    put(mut p.to, part)
+        #|}
+        #|fn inner(mut o: Outer) {
+        #|    let part = list.slice(o.parts.from, 0, 2)
+        #|    put(mut o.parts.to, part)
+        #|    o.name = "changed"
+        #|    put(mut o.parts.to, part)
+        #|}
+        #|fn made(n: u64) -> Result[Parts, u64] {
+        #|    if n == 1000 { return Error(n) }
+        #|    Ok(Parts(from: [1, 2, 3, 4, int.truncate(n % 200)], to: [], count: n))
+        #|}
+        #|fn text(p: Parts) -> String {
+        #|    let mut text = "\(p.count):"
+        #|    for b in p.to { string.push(mut text, "\(b),") }
+        #|    take text
+        #|}
+        #|
+        ,
+        body:
+        #|let m = n % 100
+        #|    let mut own = result.unwrap(made(m))
+        #|    let part = list.slice(own.from, 2, 5)
+        #|    put(mut own.to, part)
+        #|    own.count += 1
+        #|    put(mut own.to, part)
+        #|    let mut lent = result.unwrap(made(m))
+        #|    param(mut lent)
+        #|    let mut boxed = box.new(result.unwrap(made(m)))
+        #|    put(mut boxed.to, list.slice(boxed.from, 1, 3))
+        #|    let mut outer = Outer(parts: result.unwrap(made(m)), name: take x)
+        #|    inner(mut outer)
+        #|    "\(text(own)) \(text(lent)) \(text(boxed)) \(text(outer.parts)) \(outer.name)"
+        ,
+    )
+}
+
+// A pattern that binds a part with `mut` writes into the place it names, also behind a box.
+fn written_part_example() -> Example {
+    Example(
+        name: "written part",
+        declarations:
+        #|type Phase: plain = Live | Echo(bool, u64) | Gone(u64)
+        #|type Dot: plain { x: u64, on: bool }
+        #|type Row { phase: Phase, dot: Dot, some: Option[u64], name: String }
+        #|fn row(phase: Phase, m: u64) -> Box[Row] {
+        #|    box.new(Row(phase, dot: Dot(x: m, on: false), some: Some(m), name: "row"))
+        #|}
+        #|fn text(r: Row) -> String {
+        #|    let phase = match r.phase {
+        #|        Live => "live",
+        #|        Echo(on, k) => "echo \(on) \(k)",
+        #|        Gone(k) => "gone \(k)",
+        #|    }
+        #|    let some = if let Some(k) = r.some { k } else { 0 }
+        #|    "\(phase) \(r.dot.x) \(r.dot.on) \(some)"
+        #|}
+        #|fn bump(mut r: Box[Row], by: u64) {
+        #|    if let Echo(_, mut k) | Gone(mut k) = r.phase { k += by }
+        #|    match r.dot { Dot(x: mut x, on: mut on) => { x += by * 2; on = !on } }
+        #|}
+        #|
+        ,
+        body:
+        #|let m = n % 100
+        #|    let mut one = row(Echo(false, m), m)
+        #|    if let Echo(mut on, mut k) = one.phase { on = true; k += 1 }
+        #|    bump(mut one, 3)
+        #|    if let Some(mut k) = one.some { k += 7 }
+        #|    let mut many = [row(Gone(m), 1), row(Live, 2)]
+        #|    for i in 0u64 .. 2 { bump(mut many[i], 5) }
+        #|    while let Some(mut k) = many[1].some {
+        #|        if k >= 6 { break }
+        #|        k += 2
+        #|    }
+        #|    "\(text(one)), \(text(many[0])), \(text(many[1]))"
+        ,
     )
 }
 
@@ -3556,6 +4090,29 @@ fn reference(name: String, n: u64, rounds: u64) -> String {
                 "gone"
             }
             "=\(parsed)\(named) \(either + size) 0=0 1=1 2=2\(last) \(label) \(graded) \(found)"
+        },
+        "held payload" => {
+            let m = n % 100
+            "=\(8 * m + 79) \(18 * m + 215) \(16 * m + 51) \(m) \(m + 24)"
+        },
+        "own share" => {
+            let m = n % 100
+            let own = fn(n: u64) -> String {
+                if n % 2 == 0 {
+                    "\(n)"
+                } else {
+                    "t\(n) true"
+                }
+            }
+            "=o\(m) \(own(m)) t\(m), o\(m) \(own(m + 1)) t\(m + 1), o\(m) \(x) false \(x)"
+        },
+        "lent field" => {
+            let m = n % 100
+            "=\(m + 1):3,4,\(m),3,4,\(m), \(m + 3):2,3,4,2,3,4, \(m):2,3, \(m):1,2,1,2, changed"
+        },
+        "written part" => {
+            let m = n % 100
+            "=echo true \(m + 4) \(m + 6) true \(m + 7), gone \(m + 5) 11 true 1, live 12 true 6"
         },
         "lent unit argument" => "=2 0 \(n % 5) \(x)",
         "code from a field" => if n % 2 == 0 {
