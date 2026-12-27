@@ -12,7 +12,7 @@ through Cargo's cache, a configured vendor directory or the registry. It copies
 the Tokio 1.53.2 project into the bundle's scratch area before building. Missing
 toolchains or fewer than four available CPUs from the mask give `UNMET`.
 For a new host, check that CPUs 0,2,8,10 are distinct physical cores and
-performance cores on a hybrid CPU. If necessary change the mask in the
+performance cores on a hybrid CPU. If necessary change the mask before packing, in the
 prerequisite and all three commands together. The bundle records the change
 in the workload digest.
 
