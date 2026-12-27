@@ -1374,6 +1374,232 @@ fn dense_list_growth_views_and_mutations() {
     assert(list.pop(mut chars) == Some(old_chars[253]))
 }
 
+@test
+fn dense_scalar_tuple_lists_keep_layout_and_read_abi() -> Result[(), ()] {
+    let source =
+        #|fn read_pairs(xs: List[(u16, u16)], i: u64) -> u16 { xs[i].0 }
+        #|type Padded: plain { id: u64, a: u32, b: u16, c: u8 }
+        #|fn read_padded(xs: List[Padded], i: u64) -> u8 { xs[i].c }
+        #|pub fn main() -> i64 {
+        #|    let mut xs: List[(u16, u16)] = [(1u16, 2u16), (3u16, 4u16)]
+        #|    list.push(mut xs, (5u16, 6u16))
+        #|    let replacement = (30u16, 40u16)
+        #|    let old = list.set(mut xs, 1, take replacement)
+        #|    if old != (3u16, 4u16) || xs[1] != (30u16, 40u16) { return 1 }
+        #|    let ys = clone(xs)
+        #|    if ys[2] != (5u16, 6u16) || clone(ys) != ys { return 2 }
+        #|    match list.get(xs, 99) {
+        #|        Some(_) => return 3,
+        #|        None => {},
+        #|    }
+        #|    match list.pop(mut xs) {
+        #|        Some(row) => if row != (5u16, 6u16) { return 4 },
+        #|        None => return 5,
+        #|    }
+        #|    42
+        #|}
+    let Ok(take parsed) = check.read(clone(string.as_bytes(source)), 1048576) else {
+        fail("unread")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("check failed: \(r.message)"),
+    }
+    let pair_list = c.signatures[0].params[0]
+    let Some(pair) = types.element(c.tys, pair_list) else {
+        fail("missing tuple element")
+    }
+    let layout = option.unwrap(data_schema.list_packing(m, c, pair))
+    assert(
+        layout.stride == 4
+            && layout.align == 2
+            && list.len(layout.lanes) == 2
+            && layout.lanes[0].offset == 0
+            && layout.lanes[0].width == 2
+            && layout.lanes[1].offset == 2
+            && layout.lanes[1].width == 2,
+    )
+    let padded_list = c.signatures[1].params[0]
+    let Some(padded) = types.element(c.tys, padded_list) else {
+        fail("missing padded element")
+    }
+    assert(option.is_none(data_schema.list_packing(m, c, padded)))
+    let (_, x86, arm) = ci_check_plan_x86_and_arm(source, "read_pairs")
+    assert(ci_has_narrow_load(x86, 2, false))
+    assert(ci_has_narrow_load_arm(arm, 2, false))
+    let _ = ci_check_plan_x86_and_arm(source, "read_padded")
+    let ran = rn_run_object(source)
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+    Ok(())
+}
+
+// A map keeps each key and value in whole words even when a list packs the same pair.
+@test
+fn map_loops_walk_whole_rows_of_pairs_a_list_packs() {
+    let source =
+        #|type Held { rows: Map[u32, u32] }
+        #|fn field(h: Held) -> u64 {
+        #|    let mut n = 0u64
+        #|    for (k, v) in h.rows { n = n * 100 + int.widen(k) * 10 + int.widen(v) }
+        #|    n
+        #|}
+        #|fn halves(rows: Map[u16, u16]) -> u64 {
+        #|    let mut n = 0u64
+        #|    for (k, v) in rows { n = n * 100 + int.widen(k) * 10 + int.widen(v) }
+        #|    n
+        #|}
+        #|fn taken(take rows: Map[u8, u32]) -> u64 {
+        #|    let mut n = 0u64
+        #|    for (k, v) in take rows { n = n * 100 + int.widen(k) * 10 + int.widen(v) }
+        #|    n
+        #|}
+        #|pub fn main() -> i64 {
+        #|    let mut a: Map[u32, u32] = map.new()
+        #|    let mut b: Map[u16, u16] = map.new()
+        #|    let mut c: Map[u8, u32] = map.new()
+        #|    for (k, v) in [(8u8, 1u8), (5u8, 7u8), (9u8, 9u8), (2u8, 3u8)] {
+        #|        map.insert(mut a, int.widen(k), int.widen(v))
+        #|        map.insert(mut b, int.widen(k), int.widen(v))
+        #|        map.insert(mut c, k, int.widen(v))
+        #|    }
+        #|    let _ = map.remove(mut a, 9)
+        #|    let _ = map.remove(mut b, 9)
+        #|    let _ = map.remove(mut c, 9)
+        #|    if field(Held(rows: take a)) != 815723 { return 1 }
+        #|    if halves(b) != 815723 { return 2 }
+        #|    if taken(take c) != 815723 { return 3 }
+        #|    42
+        #|}
+    let ran = rn_run_object(source)
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+}
+
+fn ci_shown_word(vm: RnVm, at: u64) -> u64 {
+    list.word_le::[u64](rn_bytes_from(vm, at, 8), 0)
+}
+
+// The value at `at` as node `id` of the Show program at `program` describes it, for lists,
+// unlabelled tuples and unsigned scalars.
+fn ci_shown(vm: RnVm, program: u64, id: u64, at: u64) -> String {
+    let mut node = program + 24
+    for _ in 0u64 .. id {
+        node += match rn_byte(vm, node) {
+            0 => 9 + ci_shown_word(vm, node + 1),
+            1 => 2,
+            3 => 17,
+            5 => 9,
+            6 => 17 + 17 * ci_shown_word(vm, node + 9),
+            kind => fail("node \(kind)"),
+        }
+    }
+    match rn_byte(vm, node) {
+        1 => {
+            let width: u64 = match rn_byte(vm, node + 1) {
+                6 => 1,
+                7 => 2,
+                8 => 4,
+                9 => 8,
+                kind => fail("scalar \(kind)"),
+            }
+            let mut value = 0u64
+            for k in 0u64 .. width {
+                value |= rn_byte(vm, at + k) << (8 * k)
+            }
+            "\(value)"
+        },
+        3 => {
+            let mut out = "["
+            for i in 0u64 .. ci_shown_word(vm, at + 8) {
+                if i != 0 {
+                    string.push(mut out, ", ")
+                }
+                let item = ci_shown_word(vm, at) + i * ci_shown_word(vm, node + 9)
+                string.push(mut out, ci_shown(vm, program, ci_shown_word(vm, node + 1), item))
+            }
+            string.push(mut out, "]")
+            out
+        },
+        5 => ci_shown(vm, program, ci_shown_word(vm, node + 1), ci_shown_word(vm, at)),
+        6 => {
+            assert(ci_shown_word(vm, node + 1) == 0)
+            let mut out = "("
+            for i in 0u64 .. ci_shown_word(vm, node + 9) {
+                if i != 0 {
+                    string.push(mut out, ", ")
+                }
+                let part = node + 17 + 17 * i
+                assert(rn_byte(vm, part) == 0)
+                let field = at + ci_shown_word(vm, part + 1)
+                string.push(mut out, ci_shown(vm, program, ci_shown_word(vm, part + 9), field))
+            }
+            string.push(mut out, ")")
+            out
+        },
+        kind => fail("value \(kind)"),
+    }
+}
+
+// The failure text reads the same bytes the list wrote, packed or not.
+@test
+fn unwrap_text_reads_tuples_where_their_list_keeps_them() {
+    for (
+        row,
+        rows,
+        want,
+    ) in [
+        ("(u32, u32)", "[(1, 2), (3, 4), (5, 6)]", "[(1, 2), (3, 4), (5, 6)]"),
+        ("(u8, u32, u16)", "[(1, 2, 3), (4, 5, 6)]", "[(1, 2, 3), (4, 5, 6)]"),
+        ("(u64, u16)", "[(1, 2), (3, 4)]", "[(1, 2), (3, 4)]"),
+    ] {
+        let rest =
+            #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
+            #|    let _ = result.unwrap(failed())
+            #|    Ok(())
+            #|}
+        let make = "fn rows() -> List[\(row)] { \(rows) }\n"
+        let fails = "fn failed() -> Result[(), List[\(row)]] waits { Error(rows()) }\n"
+        let source = "\(make)\(fails)\(rest)"
+        let (_, take lowered) = rn_lowered(source)
+        let mut bodies = take lowered
+        let mut detail: Option[u64] = None
+        for i in 0u64 .. list.len(bodies) {
+            if list.len(bodies[i].calls) == 1 && calls_runtime(bodies[i], "task_raise_unwrap") {
+                detail = Some(i)
+            }
+        }
+        let Some(at) = detail else {
+            fail("no detail helper")
+        }
+        // The VM keeps the arguments of this refusal: the value, then the program.
+        let name = "task_raise_capacity"
+        let range = ir.Range(
+            start: int.narrow(string.byte_len(bodies[at].spelling)),
+            len: int.narrow(string.byte_len(name)),
+        )
+        string.push(mut bodies[at].spelling, name)
+        bodies[at].calls[0].callee = ir.Runtime(range)
+        let mut vm = rn_vm()
+        rn_store(mut vm, native.STACK_FLOOR, vm.sp - 7864320)
+        let Some(held) = rn_body(mut vm, bodies, 0, []) else {
+            fail("no rows")
+        }
+        let value = rn_alloc(mut vm, 8)
+        rn_store(mut vm, value, held[0])
+        assert(rn_body(mut vm, bodies, at, [value, 0]) == None)
+        let (from, program) = (vm.refusal, vm.room)
+        let shown = ci_shown(
+            vm,
+            program,
+            ci_shown_word(vm, program),
+            from + ci_shown_word(vm, program + 8),
+        )
+        if shown != want {
+            fail("\(row) shows \(shown)")
+        }
+    }
+}
+
 fn ci_has_narrow_store(p: machine.Plan) -> bool {
     for blk in view p.blocks {
         for op in view blk.ops {
