@@ -90,7 +90,7 @@ Makes an idle Place eligible for passivation. Pending durable wake obligations s
 
 Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 600000 milliseconds.
 
-Bounds a new admission from its first Begin while source, recipe or confirmation input is arriving. Once input is complete, the deadline is `admission_ms` after the last completed worker step. Each valid completed step report resets it. The launcher and the assembly worker apply the same interval between completed steps of an assembly. A looping or live-but-silent worker does not extend the deadline. Reattachment keeps the recorded deadline. A build that a new launcher session or a host restart stopped gets the whole interval again from that session.
+Bounds a new admission from its first Begin while source, recipe or confirmation input is arriving. Once input is complete, the deadline is `admission_ms` after the last completed worker step. Each valid completed step report resets it. The launcher and the assembly worker apply the same interval between completed steps of an assembly. The launcher also stops a Describe, Preview or Prepare of a deploy that makes no progress for that long; the deploy fails and the old version keeps serving. A looping or live-but-silent worker does not extend the deadline. Reattachment keeps the recorded deadline. A build that a new launcher session or a host restart stopped gets the whole interval again from that session.
 
 <a id="host-operator-cutover-pause-ms"></a>
 

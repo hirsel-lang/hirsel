@@ -42,6 +42,8 @@ pub type Action: send =
     | DrainStream(u64)
     // Read a finished Prepare's report: the group directory, its export and the bound.
     | ReadReport(u64, String, String, u64)
+    // Measure how much a Prepare has written: the group directory and its export.
+    | MeasureExport(u64, String, String)
     // One control record for the ingress, which host-run frames and forwards.
     | OrderIngress(Bytes)
     // Hand the ingress a child's Front with the group's listener, or none.
@@ -71,6 +73,8 @@ pub type Report: send =
     | ChildAnswered(u64, Bytes)
     // The report file of a Prepare that exited, or None when it cannot be read.
     | ReportRead(u64, Option[Bytes])
+    // A number that changes whenever the export does, or None when it cannot be read.
+    | ExportMeasured(u64, Option[u64])
     // False when the child broke the lifecycle protocol.
     | StreamClosed(u64, bool)
     | CommandWritten(u64)
@@ -117,12 +121,22 @@ type Run {
     sockets: Option[u64],
     // The memory for each instance, from the resolved image.
     width: u64,
-    prepare: PrepareStep
+    prepare: PrepareStep,
+    limit: Option[Limit],
+    // Why this launcher stopped the helper.
+    stopped: Option[String]
 }
 
-// The report of a root Prepare is a file of its export, so its exit alone does not end it.
-// `Preparing` holds the time limit.
-type PrepareStep = NotPreparing | Preparing(u64) | Reporting
+// The report of a packed Prepare is a file of its export, so its exit alone does not end it.
+type PrepareStep = NotPreparing | Preparing | Reporting
+
+// When a Describe, Preview or Prepare that shows no progress is stopped. A Prepare shows it by
+// writing its export or by taking the orders of a row migration.
+type Limit {
+    due: u64,
+    written: Option[u64],
+    measuring: bool
+}
 
 type Listener {
     id: u64,
@@ -176,6 +190,8 @@ pub opaque type State {
     // Monotonic nanoseconds, as last told by the clock.
     now: u64,
     wall_ms: u64,
+    // The host's admission_ms, as the last assembly told it.
+    stall_ms: u64,
     places: Map[u64, PlacesSide],
     ask_deadlines: List[(u64, u64, u64)],
     places_serial: u64,
@@ -216,6 +232,7 @@ pub fn initial() -> State {
         awaiting_selection: map.new(),
         now: 0,
         wall_ms: 0,
+        stall_ms: platform.DEFAULT_ADMISSION_MS,
         places: map.new(),
         ask_deadlines: list.new(),
         places_serial: 0,
@@ -435,6 +452,8 @@ fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Ac
                     sockets: None,
                     width: 0,
                     prepare: NotPreparing,
+                    limit: None,
+                    stopped: None,
                 ),
             )
             if stopped {
@@ -691,52 +710,151 @@ fn prepare_in_pool(mut process: Process, launch: launcher.Launch, n_place: u64) 
     }
 }
 
-// A Prepare that shows no progress for this long is stopped.
-const PREPARE_NS: u64 = platform.DEFAULT_ADMISSION_MS * 1000000
-
-fn prepare_limit(l: State) -> u64 noalloc {
-    int.saturating_add(l.now, PREPARE_NS)
+fn limit_due(l: State) -> u64 noalloc {
+    int.saturating_add(l.now, order.min(l.stall_ms, 18446744073709u64) * 1000000)
 }
 
-// Each order of a row migration starts the time limit again.
+fn start_limit(l: State, op: u64, mut run: Run, mut out: List[Action]) {
+    match run.launch.mode {
+        DescribeMode(_) | PreviewMode(..) => {
+            run.limit = Some(Limit(due: limit_due(l), written: None, measuring: false))
+        },
+        PrepareMode(_, export, _) => {
+            run.limit = Some(Limit(due: limit_due(l), written: None, measuring: true))
+            let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
+            list.push(mut out, MeasureExport(op, take leaf, clone(export)))
+        },
+        launcher.InstallMode(..)
+            | launcher.ServingMode(..)
+            | launcher.StoreControlMode(..)
+            | launcher.ReaderMode(..) => (),
+    }
+}
+
+// Each order of a row migration starts the limit again.
 fn prepare_progressed(mut l: State, op: u64) {
-    let limit = prepare_limit(l)
+    let due = limit_due(l)
     if let Some(take held) = take_run(mut l, op) {
         let mut run = take held
-        if let Preparing(_) = run.prepare {
-            run.prepare = Preparing(limit)
+        if let Some(mut limit) = run.limit {
+            limit.due = due
         }
         put_run(mut l, op, take run)
     }
 }
 
-fn prepare_due(run: Run) -> Option[u64] noalloc {
-    match run.prepare {
-        Preparing(due) => Some(due),
-        NotPreparing | Reporting => None,
+// The first measure of an export is what a later one is compared with.
+fn export_measured(mut l: State, op: u64, written: Option[u64], mut out: List[Action]) {
+    let due = limit_due(l)
+    let Some(take held) = take_run(mut l, op) else {
+        return
+    }
+    let mut run = take held
+    let mut late = false
+    if let Some(mut limit) = run.limit {
+        if limit.due > l.now {
+            limit.written = written
+        } else if written != limit.written {
+            limit.written = written
+            limit.due = due
+        } else {
+            late = true
+        }
+        limit.measuring = false
+    }
+    put_run(mut l, op, take run)
+    if late {
+        stop_late(mut l, op, mut out)
     }
 }
 
-// The platform hears of a stopped Prepare by its end, which carries no report.
-fn prepares_passed(mut l: State, mut out: List[Action]) {
-    let mut late: List[launcher.Child] = list.new()
-    for (_, run) in l.runs {
-        if let Some(due) = prepare_due(run) {
+fn limit_of(run: Run) -> Option[u64] noalloc {
+    match run.limit {
+        Some(limit) if !limit.measuring => Some(limit.due),
+        None | Some(_) => None,
+    }
+}
+
+fn limits_passed(mut l: State, mut out: List[Action]) {
+    let mut late: List[u64] = list.new()
+    for (op, run) in l.runs {
+        if let Some(due) = limit_of(run) {
             if due <= l.now {
-                list.push(mut late, clone(run.child))
+                list.push(mut late, op)
             }
         }
     }
-    for child in late {
-        list.push(mut out, Complain("Prepare of \(child.group.name) passed its time limit"))
-        if let Some(op) = op_of(l, child) {
-            if let Some(take held) = take_run(mut l, op) {
-                let mut run = take held
-                run.prepare = NotPreparing
-                put_run(mut l, op, take run)
-            }
+    for op in late {
+        let Some(take held) = take_run(mut l, op) else {
+            continue
         }
+        let mut run = take held
+        let export = if let PrepareMode(_, export, _) = view run.launch.mode {
+            Some(clone(export))
+        } else {
+            None
+        }
+        if let Some(take name) = take export {
+            if let Some(mut limit) = run.limit {
+                limit.measuring = true
+            }
+            let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
+            list.push(mut out, MeasureExport(op, take leaf, take name))
+            put_run(mut l, op, take run)
+        } else {
+            put_run(mut l, op, take run)
+            stop_late(mut l, op, mut out)
+        }
+    }
+}
+
+// The platform hears why once the helper has ended.
+fn stop_late(mut l: State, op: u64, mut out: List[Action]) {
+    let seconds = l.stall_ms / 1000
+    if let Some(take held) = take_run(mut l, op) {
+        let mut run = take held
+        let child = clone(run.child)
+        run.limit = None
+        run.stopped = Some("stopped after \(seconds) s without progress")
+        put_run(mut l, op, take run)
+        list.push(
+            mut out,
+            Complain("a helper of \(child.group.name) made no progress for \(seconds) s"),
+        )
         signal_child(mut l, child, true, mut out)
+    }
+}
+
+fn speaks(run: Run) -> bool noalloc {
+    match run.prepare {
+        Preparing => true,
+        NotPreparing | Reporting => false,
+    }
+}
+
+// Packs, journals and the report are all direct entries of an export.
+fn export_size(groups: Dir, path: String) -> Option[u64] waits {
+    let Ok(take opened) = std.dir.entries(groups, Some(clone(path))) else {
+        return None
+    }
+    let mut entries = take opened
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut sum = 0u64
+    loop {
+        list.clear(mut buf)
+        let Ok(count) = std.dir.next_entries_meta(mut entries, mut buf) else {
+            return None
+        }
+        if count == 0 {
+            return Some(sum)
+        }
+        let mut at = 0u64
+        for _ in 0 .. count {
+            let entry = std.dir.entry_meta(buf, at)
+            let name: u16 = list.word_le(buf, at + 1)
+            sum = int.saturating_add(sum, int.saturating_add(entry.size, 1))
+            at += 43 + int.widen(name)
+        }
     }
 }
 
@@ -793,7 +911,7 @@ fn resolved(
     let mut process = process_of(run.launch, n_place)
     if packed && prepares(run.launch.mode) {
         prepare_in_pool(mut process, run.launch, n_place)
-        run.prepare = Preparing(prepare_limit(l))
+        run.prepare = Preparing
     }
     name_origin(l, run.child.group, mut process.args)
     process.stream_listener = stream_of(l, run.child)
@@ -827,6 +945,7 @@ fn resolved(
         )
     }
     list.push(mut out, Run(op, take process))
+    start_limit(l, op, mut run, mut out)
     put_run(mut l, op, take run)
 }
 
@@ -1143,7 +1262,7 @@ fn settle(mut l: State, op: u64, mut out: List[Action]) {
     }
     if let (
         Running,
-        Preparing(_),
+        Preparing,
         PrepareMode(_, export, _),
         true,
     ) = (view run.step, run.prepare, view run.launch.mode, exited_zero(observed)) {
@@ -1179,6 +1298,9 @@ fn settle(mut l: State, op: u64, mut out: List[Action]) {
     } else {
         None
     }
+    if let Some(why) = view run.stopped {
+        tell(mut out, Refused(clone(run.child), Image(clone(why))))
+    }
     ended(mut l, op, run.child, status, report, oom, mut out)
 }
 
@@ -1191,7 +1313,7 @@ fn endpoint(l: State, c: launcher.Child) -> Option[u64] {
     }
     match (run.step, run.launch.mode) {
         (Running, ServingMode(..)) if !run.closed => Some(op),
-        (Running, PrepareMode(..)) if !run.closed && option.is_some(prepare_due(run)) => Some(op),
+        (Running, PrepareMode(..)) if !run.closed && speaks(run) => Some(op),
         (
             Resolving(..) | Evaluating | OfferingJournal(..) | Starting(..) | Running | Draining,
             launcher.InstallMode(..)
@@ -1455,6 +1577,7 @@ fn exited(mut l: State, op: u64, status: launcher.Status, oom: Option[u64], mut 
     if let Some(take held) = take_run(mut l, op) {
         let mut run = take held
         run.exit = Some((status, oom))
+        run.limit = None
         if !run.closed {
             list.push(mut out, DrainStream(op))
         }
@@ -1770,6 +1893,7 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
             }
             settle(mut l, op, mut out)
         },
+        ExportMeasured(op, written) => export_measured(mut l, op, written, mut out),
         StreamClosed(op, clean) => close_stream(mut l, op, clean, mut out),
         CommandWritten(op) => if let Some(take child) = child_of(l, op) {
             for effect in turn(mut l, Open(op, Delivered(clone(child)))) {
@@ -2699,10 +2823,12 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         AdmitEnd(id) => forward_admission(mut l, id, AdmitEnd(id), mut out),
         Assemble(id, prefix, stall_ms) => {
             let request: launcher.Request = Assemble(id, clone(prefix), stall_ms)
+            l.stall_ms = stall_ms
             assemble(mut l, id, prefix, stall_ms, take request, mut out)
         },
         AssembleDescribe(id, prefix, stall_ms) => {
             let request: launcher.Request = AssembleDescribe(id, clone(prefix), stall_ms)
+            l.stall_ms = stall_ms
             assemble(mut l, id, prefix, stall_ms, take request, mut out)
         },
         HoldAdmission(id) => {
@@ -4171,6 +4297,10 @@ pub fn serve(
                             Error(_) => None,
                         }
                         handle_report(mut l, ReportRead(op, take report), mut next)
+                    },
+                    MeasureExport(op, group, export) => {
+                        let written = export_size(groups, "\(group)/\(export)")
+                        handle_report(mut l, ExportMeasured(op, written), mut next)
                     },
                     DrainStream(op) => {
                         let _ = task.spawn(
