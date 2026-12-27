@@ -11,10 +11,19 @@ type Place {
     packed: u32
 }
 
-// A single scalar return can continue in its own block, without a join parameter.
-type EmbedExit: plain {
+// The body reached through address `at` finds the function `word` names in its word `field`.
+// A borrowed argument keeps its words until the call returns.
+type CallbackFact: plain {
+    at: ir.ValueId,
+    field: u32,
+    word: ir.ValueId
+}
+
+// A single return of a few words can continue in its own block, without join parameters.
+type EmbedExit {
     block: u32,
-    scalar: Option[(u32, ir.ValueId)],
+    callbacks: List[CallbackFact],
+    single: Option[(u32, List[ir.ValueId])],
     result: u32,
     scope: u64,
     loops: u64,
@@ -34,24 +43,26 @@ fn in_exits(exits: List[EmbedExit], target: u64) -> bool {
 // Leave the innermost embedded body with its result `out`.
 fn leave_embedded(m: source.syntax.Module, c: check.Checked, mut l: Lower, out: List[ir.ValueId]) {
     let top = list.len(l.exits) - 1
-    let exit = l.exits[top]
-    drop_above(m, c, mut l, exit.scope)
+    let scope = l.exits[top].scope
+    drop_above(m, c, mut l, scope)
     let Some(from) = l.cur else {
         return
     }
-    if exit.block == check.NONE {
-        if exit.scalar == None && list.len(out) == 1 {
-            let result = real(mut l, out[0])
-            l.exits[top].scalar = Some((from, result))
+    if l.exits[top].block == check.NONE {
+        let single = replace(mut l.exits[top].single, None)
+        let n = list.len(out)
+        if single == None && n > 0 && n < WIDE {
+            let result = reals(mut l, out)
+            l.exits[top].single = Some((from, take result))
             l.cur = None
             return
         }
-        let block = join_block(mut l, words(m, c, exit.result))
+        let width = words(m, c, l.exits[top].result)
+        let block = join_block(mut l, width)
         l.exits[top].block = block
-        if let Some((first, result)) = exit.scalar {
-            l.exits[top].scalar = None
+        if let Some((first, take result)) = single {
             l.cur = Some(first)
-            jump(mut l, block, [result])
+            jump(mut l, block, result)
             l.cur = Some(from)
         }
     }
@@ -954,12 +965,17 @@ fn profitable_inline(
                 return refuse_inline(mut l, "bound_builder_unpriced")
             }
             n
-        } else {
-            let Some(x) = callback_consumer(m, c, mut l, target) else {
-                return refuse_inline(mut l, "non_leaf_not_callback_consumer")
-            }
+        } else if let Some(x) = callback_consumer(m, c, mut l, target) {
             let Some(n) = callback_inline_cost(m, c, mut l, target, x) else {
                 return refuse_inline(mut l, "callback_cost_unpriced")
+            }
+            n
+        } else {
+            let Some(n) = callback_helper(m, c, mut l, target) else {
+                return refuse_inline(mut l, "non_leaf_not_callback_consumer")
+            }
+            if !callbacks_known(m, c, mut l, target, values, indirect) {
+                return refuse_inline(mut l, "callback_record_not_known")
             }
             n
         }
@@ -1737,6 +1753,330 @@ fn bound_builder(m: source.syntax.Module, c: check.Checked, mut l: Lower, target
     true
 }
 
+// A scoped record whose fields are all callbacks that return to their caller.
+fn callback_record(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let row = view m.records[int.widen(r)]
+    if !row.is_scoped || row.is_resource || row.finalizer != None || row.fields.len == 0 {
+        return false
+    }
+    for i in check.low(row.fields) .. check.high(row.fields) {
+        if !callback_word(c, c.field_ty[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn callback_word(c: check.Checked, t: u32) -> bool {
+    types.scoped_callable(c.tys, t) && !types.callable_waits(c.tys, t)
+}
+
+// The price of a helper that is handed a record of callbacks, or of a scoped literal reached
+// from one. A price covers the written body alone, so nested helpers share one budget.
+fn callback_helper(m: source.syntax.Module, c: check.Checked, mut l: Lower, f: u64) -> Option[u64] {
+    if l.program.tasks
+        || l.program.component_headers != None
+        || !map.is_empty(c.coverage)
+        || list.len(l.exits) >= 8
+        || list.len(l.inlined) >= INLINE_ROWS
+        || l.growth >= INLINE_GROWTH {
+        return None
+    }
+    let sig = signature_of(c, mut l.program, f)
+    let lifted = f >= list.len(m.functions)
+    if list.len(sig.params) > machine.ARGS
+        || sig.result != types.UNIT
+            && (!types.plain(m, c.tys, c.field_ty, sig.result) || words(m, c, sig.result) > 16) {
+        return None
+    }
+    let mut carries = false
+    let mut first = 0u64
+    let owner = if lifted {
+        if list.is_empty(l.exits) {
+            return None
+        }
+        let literal = lifted_of(m, c, mut l.program, f - list.len(m.functions))
+        if !callback_word(c, literal.ty) {
+            return None
+        }
+        carries = true
+        first = 1
+        check.literal_owner(m, c, f)?
+    } else {
+        f
+    }
+    for i in first .. list.len(sig.params) {
+        let t = sig.params[i]
+        if sig.modes[i] == source.syntax.PLAIN {
+            if callback_record(m, c, t) {
+                carries = true
+                continue
+            }
+            if callback_word(c, t) {
+                continue
+            }
+            if let types.RecordOf(r) = c.tys[int.widen(t)] {
+                let row = view m.records[int.widen(r)]
+                if !row.is_scoped && !row.is_resource && row.finalizer == None {
+                    continue
+                }
+            }
+        } else if sig.modes[i] != source.syntax.MUT {
+            return None
+        }
+        if !callback_input(m, c, t) {
+            return None
+        }
+    }
+    if !carries
+        || !ordinary_helper(m, owner)
+        || check.inline_unread(m, c, f)
+        || check.runs_check(c, f)
+        || check.runs_check(c, l.law_caller)
+        || on_cycle(mut l.program, f)
+        || on_cycle(mut l.program, l.law_caller)
+        || !numbered(m, c, mut l, f) {
+        return None
+    }
+    let (cost, _) = callback_body_cost(m, c, embedded_body_of(m, c, mut l.program, f), None)?
+    Some(cost)
+}
+
+// Whether every record of callbacks among these arguments names its functions.
+fn callbacks_known(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    f: u64,
+    values: List[List[ir.ValueId]],
+    indirect: List[bool],
+) -> bool {
+    if f >= list.len(m.functions) {
+        return true
+    }
+    let sig = signature_of(c, mut l.program, f)
+    for i in 0u64 .. list.len(values) {
+        if !callback_record(m, c, sig.params[i]) {
+            continue
+        }
+        let n = words(m, c, sig.params[i])
+        let known = if indirect[i] {
+            callbacks_near(c, mut l, n)
+        } else {
+            let none = Place(local: 0, at: None, offset: 0, packed: types.NO_TYPE)
+            list.len(callback_functions(c, mut l, n, values[i], none, false)) * 2 == n
+        }
+        if !known {
+            return false
+        }
+    }
+    true
+}
+
+// Whether a record of callbacks is at hand for the call being priced, whose argument homes are
+// not known yet: an enclosing body borrows one, or its slot was just located in this block.
+fn callbacks_near(c: check.Checked, mut l: Lower, n: u64) -> bool {
+    for e in l.exits {
+        if !list.is_empty(e.callbacks) {
+            return true
+        }
+    }
+    let Some(b) = l.cur else {
+        return false
+    }
+    let mut homes: List[ir.ValueId] = ir.empty_list()
+    let code = view l.drafts[int.widen(b)].insts
+    let mut k = list.len(code)
+    while k > 0 {
+        k -= 1
+        if let ir.Locate(result: r, ..) = code[k] {
+            ir.push(mut homes, r)
+        } else if let ir.Call(..) = code[k] {
+            break
+        }
+    }
+    for at in homes {
+        let p = Place(local: 0, at: Some(at), offset: 0, packed: types.NO_TYPE)
+        if list.len(callback_functions(c, mut l, n, ir.empty_list(), p, true)) * 2 == n {
+            return true
+        }
+    }
+    false
+}
+
+// The words of a callback argument that name their functions, each with its place.
+fn callback_functions(
+    c: check.Checked,
+    mut l: Lower,
+    n: u64,
+    values: List[ir.ValueId],
+    p: Place,
+    indirect: bool,
+) -> List[(u32, ir.ValueId)] {
+    let mut out: List[(u32, ir.ValueId)] = ir.empty_list()
+    let mut k = 0u64
+    while k < n {
+        let held = if !indirect {
+            Some(callback_source(mut l, values[k]))
+        } else if let Some(at) = p.at {
+            callback_at(l, ir.ValueBase(at), p.offset + k, l.cur, None, 4)
+        } else {
+            None
+        }
+        if let Some(word) = held {
+            if known_callee_literal(c, mut l, word) != None {
+                ir.push(mut out, (ir.narrow(k), word))
+            }
+        }
+        k += 2
+    }
+    out
+}
+
+// The value a callback word was read from, where that word cannot have changed since.
+fn callback_source(mut l: Lower, v: ir.ValueId) -> ir.ValueId {
+    let word = real(mut l, v)
+    option.unwrap_or(callback_read(l, word, 4), word)
+}
+
+fn callback_read(l: Lower, v: ir.ValueId, depth: u64) -> Option[ir.ValueId] {
+    let mut budget = CALLBACK_SCAN
+    let mut b = list.len(l.drafts)
+    while b > 0 && budget > 0 {
+        b -= 1
+        let code = view l.drafts[b].insts
+        let mut k = list.len(code)
+        while k > 0 && budget > 0 {
+            k -= 1
+            budget -= 1
+            if let ir.Read(result: r, address: a) = code[k] {
+                if r == v {
+                    let row = l.addresses[int.widen(a.id)]
+                    let field = callback_field(l, row)?
+                    return callback_at(l, row.base, field, Some(ir.narrow(b)), Some(k), depth)
+                }
+            }
+        }
+    }
+    None
+}
+
+fn callback_field(l: Lower, row: ir.AddressRow) -> Option[u64] {
+    if row.steps.len == 0 {
+        return Some(0)
+    }
+    if row.steps.len == 1 {
+        if let ir.Field(k) = l.steps[int.widen(row.steps.start)] {
+            return Some(int.widen(k))
+        }
+    }
+    None
+}
+
+// The callback word `field` words past `base` as instruction `end` of `block` finds it: one an
+// embedded body borrows, or one just stored in a private slot. Any call or other write ends the
+// search for a store, since it may reach the slot.
+fn callback_at(
+    l: Lower,
+    base: ir.AddressBase,
+    field: u64,
+    block: Option[u32],
+    end: Option[u64],
+    depth: u64,
+) -> Option[ir.ValueId] {
+    let mut base = base
+    let mut field = field
+    let mut slot: Option[u32] = None
+    for _ in 0u64 .. 8 {
+        match base {
+            ir.ValueBase(at) => {
+                for e in l.exits {
+                    for f in e.callbacks {
+                        if f.at == at && int.widen(f.field) == field {
+                            return Some(f.word)
+                        }
+                    }
+                }
+                let row = callback_pointer(l, at)?
+                field += callback_field(l, row)?
+                base = row.base
+            }
+            ir.SlotBase(s) => {
+                if field > int.widen(s.id) {
+                    return None
+                }
+                slot = Some(s.id - ir.narrow(field))
+                break
+            }
+            ir.BaseAddress(..)
+                | ir.FunctionBase(..)
+                | ir.DataBase(..)
+                | ir.StackBase
+                | ir.ContextBase => return None,
+        }
+    }
+    let home = slot?
+    let code = view l.drafts[int.widen(block?)].insts
+    let mut k = option.unwrap_or(end, list.len(code))
+    while k > 0 {
+        k -= 1
+        match code[k] {
+            ir.Store(address: a, value: v) => {
+                let row = l.addresses[int.widen(a.id)]
+                let ir.SlotBase(s) = row.base else {
+                    return None
+                }
+                if row.steps.len != 0 {
+                    return None
+                }
+                if s.id == home {
+                    if depth == 0 {
+                        return Some(v)
+                    }
+                    return Some(option.unwrap_or(callback_read(l, v, depth - 1), v))
+                }
+            }
+            ir.Call(..) | ir.Drop(..) | ir.Tick(..) => return None,
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..) => {}
+        }
+    }
+    None
+}
+
+fn callback_pointer(l: Lower, at: ir.ValueId) -> Option[ir.AddressRow] {
+    let mut budget = CALLBACK_SCAN
+    let mut b = list.len(l.drafts)
+    while b > 0 && budget > 0 {
+        b -= 1
+        let code = view l.drafts[b].insts
+        let mut k = list.len(code)
+        while k > 0 && budget > 0 {
+            k -= 1
+            budget -= 1
+            if let ir.Locate(result: r, address: a) = code[k] {
+                if r == at {
+                    return Some(l.addresses[int.widen(a.id)])
+                }
+            }
+        }
+    }
+    None
+}
+
+const CALLBACK_SCAN: u64 = 4096
+
 fn callback_body_cost(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1753,8 +2093,11 @@ fn callback_body_cost(
         let k: u64 = int.widen(id)
         match m.stmts[k] {
             Let(..) => {
-                if c.binds[k] == check.NONE
-                    || !types.plain(m, c.tys, c.field_ty, c.local_ty[int.widen(c.binds[k])]) {
+                if c.binds[k] == check.NONE {
+                    return None
+                }
+                let t = c.local_ty[int.widen(c.binds[k])]
+                if !types.plain(m, c.tys, c.field_ty, t) && !callback_record(m, c, t) {
                     return None
                 }
             }
@@ -1793,6 +2136,7 @@ fn callback_body_cost(
                 ..,
             ) if c.kind[k] == check.CLOSURE && types.scoped_callable(c.tys, c.types[k]) => {}
             Index(..) if types.plain(m, c.tys, c.field_ty, c.types[k]) => {}
+            Elements(items: r, ..) if r.len == 0 => {}
             Call(args: r, ..) => {
                 for j in check.low(r) .. check.high(r) {
                     let arg = m.args[j]
@@ -1818,8 +2162,19 @@ fn callback_body_cost(
                 }
                 if op != check.VARIANT
                     && op != check.FAIL
-                    && !(op == check.RECORD && types.plain(m, c.tys, c.field_ty, c.types[k]))
+                    && !(
+                        op == check.RECORD
+                            && (
+                                types.plain(m, c.tys, c.field_ty, c.types[k])
+                                    || callback_record(m, c, c.types[k])
+                            )
+                    )
                     && op != check.LIST_PUSH
+                    && op != check.LIST_CAPACITY
+                    && op != check.PUT_WORD_LE
+                    && op != check.CODE_CALLABLE
+                    && op != check.TRUNCATE
+                    && op != check.FLOAT_CALL
                     && op != check.LIST_APPEND
                     && op != check.LIST_IS_EMPTY
                     && op != check.LIST_LEN
@@ -1887,6 +2242,7 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         if vector == Ok(())
             || bound_builder(m, c, mut l, target)
             || compact_record_helper(m, c, mut l, target)
+            || callback_helper(m, c, mut l, target) != None
             || !lifted
                 && (
                     pending_receiver(c, l, target) != None
@@ -2077,6 +2433,75 @@ fn embedded_with_env(
     result
 }
 
+// The slot an argument's address was taken from, just before its call.
+fn located_slot(l: Lower, at: ir.ValueId) -> Option[u32] {
+    let code = view l.drafts[int.widen(l.cur?)].insts
+    let end = list.len(code)
+    for k in int.saturating_sub(end, INLINE_GROWTH) .. end {
+        if let ir.Locate(result: r, address: a) = code[k] {
+            let row = l.addresses[int.widen(a.id)]
+            if r == at && row.steps.len == 0 {
+                if let ir.SlotBase(s) = row.base {
+                    return Some(s.id)
+                }
+            }
+        }
+    }
+    None
+}
+
+// An embedded body reaches its arguments through the address of their slots. Name each slot
+// itself, as the written-out body does, so that a packet's halves are never split around a call.
+fn direct_slots(mut l: Lower, block: u64, start: u64, mut known: Map[u32, u32]) {
+    for k in start .. list.len(l.drafts[block].insts) {
+        let found: (ir.AddressId, Option[ir.ValueId]) = match view l.drafts[block].insts[k] {
+            ir.Place(address: a, ..) => (a, None),
+            ir.Locate(result: r, address: a) => (a, Some(r)),
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Read(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => continue,
+        }
+        let (a, pointer) = found
+        let row = l.addresses[int.widen(a.id)]
+        let slot = match row.base {
+            ir.SlotBase(s) if row.steps.len == 0 => s.id,
+            ir.ValueBase(v) if row.steps.len <= 1 => {
+                let Some(first) = map.get(known, v.id) else {
+                    continue
+                }
+                let down = if row.steps.len == 0 {
+                    0u32
+                } else if let ir.Field(j) = l.steps[int.widen(row.steps.start)] {
+                    j
+                } else {
+                    continue
+                }
+                let at = ir.SlotBase(ir.SlotId(id: first - down))
+                l.addresses[
+                    int.widen(a.id)
+                ] = ir.AddressRow(base: at, steps: ir.Range(start: 0, len: 0))
+                first - down
+            }
+            ir.ValueBase(..)
+                | ir.SlotBase(..)
+                | ir.BaseAddress(..)
+                | ir.FunctionBase(..)
+                | ir.DataBase(..)
+                | ir.StackBase
+                | ir.ContextBase => continue,
+        }
+        if let Some(r) = pointer {
+            ir.map_insert(mut known, r.id, slot)
+        }
+    }
+}
+
 fn embed_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2104,12 +2529,39 @@ fn embed_body(
         0
     }
     let mut saved: List[(u64, Local)] = ir.empty_list()
+    let mut known: Map[u32, u32] = map.new()
+    if vector {
+        for p in places {
+            if let Some(at) = p.at {
+                if let Some(slot) = located_slot(l, at) {
+                    ir.map_insert(mut known, at.id, slot)
+                }
+            }
+        }
+    }
+    let mut facts: List[CallbackFact] = ir.empty_list()
+    let drafts = list.len(l.drafts)
+    let entry = l.cur
+    let before = if let Some(b) = entry {
+        list.len(l.drafts[int.widen(b)].insts)
+    } else {
+        0u64
+    }
     for k in skip .. list.len(sig.params) {
         let i = k - skip
         let local_id = base + i
         let mut local = empty_local(local_id)
         let n = words(m, c, sig.params[k])
-        let shared = shared_width(l, n) || shared_partial_parameter(c, sig, target, k)
+        let calls = if sig.modes[k] == source.syntax.PLAIN
+            && l.program.addressing != NamedRoom
+            && (callback_record(m, c, sig.params[k]) || callback_word(c, sig.params[k])) {
+            callback_functions(c, mut l, n, values[i], places[i], indirect[i])
+        } else {
+            ir.empty_list()
+        }
+        let shared = shared_width(l, n)
+            || shared_partial_parameter(c, sig, target, k)
+            || !list.is_empty(calls)
         if !indirect[i] {
             let held = if vector {
                 vector_result(l, values[i])
@@ -2151,6 +2603,11 @@ fn embed_body(
         }
         if sig.modes[k] != source.syntax.MUT && sig.modes[k] != source.syntax.TAKE {
             local.loan = CallerLoan
+        }
+        if let LocalPtr(ptr: at, ..) = local.home {
+            for (field, word) in calls {
+                ir.push(mut facts, CallbackFact(at: at, field: field, word: word))
+            }
         }
         bind_embedded_local(mut l, local_id, take local, mut saved)
     }
@@ -2236,7 +2693,8 @@ fn embed_body(
         mut l.exits,
         EmbedExit(
             block: check.NONE,
-            scalar: None,
+            callbacks: take facts,
+            single: None,
             result: sig.result,
             scope: scope,
             loops: list.len(l.loops),
@@ -2265,7 +2723,7 @@ fn embed_body(
     } else {
         typed_function(m, c, mut l, target)
     }
-    let exit = option.unwrap(ir.pop(mut l.exits))
+    let EmbedExit(block: end_block, single: take single, ..) = option.unwrap(ir.pop(mut l.exits))
     l.result = prev_result
     l.returns = prev_returns
     l.returned = prev_returned
@@ -2286,14 +2744,22 @@ fn embed_body(
         l.locals[pos] = take prev
     }
     res?
+    if vector {
+        if let Some(b) = entry {
+            direct_slots(mut l, int.widen(b), before, mut known)
+        }
+        for b in drafts .. list.len(l.drafts) {
+            direct_slots(mut l, b, 0, mut known)
+        }
+    }
     let mut out: List[ir.ValueId] = ir.empty_list()
-    if let Some((from, result)) = exit.scalar {
+    if let Some((from, take result)) = single {
         l.cur = Some(from)
-        ir.push(mut out, result)
-    } else if exit.block != check.NONE {
-        jump(mut l, exit.block, out)
-        l.cur = Some(exit.block)
-        out = params_of(l, exit.block)
+        out = take result
+    } else if end_block != check.NONE {
+        jump(mut l, end_block, out)
+        l.cur = Some(end_block)
+        out = params_of(l, end_block)
     }
     if started != 0 {
         l.program.inlining = false
