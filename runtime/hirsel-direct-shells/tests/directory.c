@@ -2080,14 +2080,19 @@ static void scoped_metadata(Word ctx, Word root) {
     denied(hirsel_core_host_dir_entry(ctx, 250, dir, &out, NULL, 0));
     denied(hirsel_core_host_dir_entry(ctx, 252, dir, &(Buffer){"out/root", 8, 0}, (Buffer *)single, 0));
     Word listing = ok(hirsel_core_host_dir_entry(ctx, 250, dir, NULL, NULL, 0));
-    char row[1066];
-    Buffer buf = {row, 0, sizeof row};
+    char rows[1066];
+    Buffer buf = {rows, 0, sizeof rows};
     const char *names[] = {"plain", "alias", "empty", "sub", "out", "pipe"};
     Word ids[2][2];
     unsigned seen = 0;
-    while (ok(hirsel_core_host_dir_entry(ctx, 253, listing, &buf, NULL, 0))) {
+    assert(ok(hirsel_core_host_dir_entry(ctx, 253, listing, &buf, NULL, 0)) == 6);
+    Word at = 0;
+    for (unsigned j = 0; j < 6; ++j) {
+        assert(at + 43 <= buf.len);
+        char *row = rows + at;
         unsigned n = (uint8_t)row[1] | (uint8_t)row[2] << 8;
-        assert(n && buf.len == 43 + n);
+        at += 43 + n;
+        assert(n && at <= buf.len);
         Buffer name = {row + 43, n, 0};
         unsigned i = 0;
         while (i < 6 && (strlen(names[i]) != n || memcmp(name.data, names[i], n))) ++i;
@@ -2103,8 +2108,10 @@ static void scoped_metadata(Word ctx, Word root) {
         assert(!memcmp(single, want, sizeof want));
         assert((Word)row[0] == kind && !memcmp(row + 3, want + 1, 5 * sizeof(Word)));
         if (i < 2) memcpy(ids[i], single + 3, sizeof ids[i]);
-        buf.len = 0;
     }
+    assert(at == buf.len);
+    buf.len = 0;
+    assert(!ok(hirsel_core_host_dir_entry(ctx, 253, listing, &buf, NULL, 0)));
     assert(seen == 63 && !memcmp(ids[0], ids[1], sizeof ids[0]));
     hirsel_core_hostfile_drop(ctx, listing);
     hirsel_core_hostfile_drop(ctx, dir);
@@ -2261,22 +2268,25 @@ static void long_name(char *name, unsigned len) {
     name[len] = 0;
 }
 
-static void check_listing(Word ctx, Word listing, unsigned kind, unsigned first,
+static void check_listing(Word ctx, Word listing, uint8_t op, unsigned kind, unsigned first,
                           unsigned count, unsigned width, Word room) {
+    Word header = op == 45 ? 3 : op == 253 ? 43 : 53;
     bool seen[256] = {false};
     char bytes[4096], name[256];
     assert(count <= sizeof seen / sizeof *seen && room <= sizeof bytes);
     unsigned total = 0;
     for (;;) {
         Buffer buf = {bytes, 0, room};
-        Word n = ok(hirsel_core_host_op(ctx, 45, listing, &buf, 0, 0));
+        Word n = ok(op == 45 ? hirsel_core_host_op(ctx, 45, listing, &buf, 0, 0)
+                             : hirsel_core_host_dir_entry(ctx, op, listing, &buf, NULL, 0));
         assert(buf.len <= room);
+        if (total + n < count) assert(n >= room / (header + 255));
         Word pos = 0;
         for (Word i = 0; i < n; ++i) {
-            assert(pos + 3 <= buf.len && (unsigned char)bytes[pos] == kind);
+            assert(pos + header <= buf.len && (unsigned char)bytes[pos] == kind);
             uint16_t len;
             memcpy(&len, bytes + pos + 1, 2);
-            pos += 3;
+            pos += header;
             assert(len && len < sizeof name && pos + len <= buf.len);
             unsigned long id;
             if (width) {
@@ -2298,6 +2308,11 @@ static void check_listing(Word ctx, Word listing, unsigned kind, unsigned first,
         }
         assert(pos == buf.len);
         if (!n) break;
+        if (op != 45 && total < count) {
+            // A refused call between batches must leave the pending entry intact.
+            Buffer short_buf = {bytes, 0, header + 1022};
+            assert(hirsel_core_host_dir_entry(ctx, op, listing, &short_buf, NULL, 0).error == (5 | (22UL << 32)));
+        }
     }
     assert(total == count);
 }
@@ -2325,7 +2340,12 @@ static uint8_t listing_body(Word ctx, Word cfg, Word out) {
         make_empty_file(name);
     }
     Word many = open_listing(ctx, dir, NULL);
-    check_listing(ctx, many, 0, 1, 255, 0, 1026);
+    check_listing(ctx, many, 45, 0, 1, 255, 0, 1026);
+    for (unsigned op = 253; op <= 255; op += 2) {
+        Word listing = open_listing(ctx, dir, NULL);
+        check_listing(ctx, listing, op, 0, 1, 255, 0, op == 253 ? 1066 : 1076);
+        hirsel_core_hostfile_drop(ctx, listing);
+    }
     Word fresh = open_listing(ctx, dir, NULL);
 #ifdef __x86_64__
     refuse(SYS_getdents64, EIO);
@@ -2365,12 +2385,12 @@ static uint8_t fanout_body(Word ctx, Word cfg, Word out) {
         }
     }
     Word root = open_listing(ctx, dir, NULL);
-    check_listing(ctx, root, 1, 0, 256, 2, 4096);
+    check_listing(ctx, root, 45, 1, 0, 256, 2, 4096);
     hirsel_core_hostfile_drop(ctx, root);
     for (unsigned i = 0; i < 256; ++i) {
         snprintf(bucket, sizeof bucket, "%02x", i);
         Word entries = open_listing(ctx, dir, bucket);
-        check_listing(ctx, entries, 0, 16 * i, 16, 38, 4096);
+        check_listing(ctx, entries, 45, 0, 16 * i, 16, 38, 4096);
         hirsel_core_hostfile_drop(ctx, entries);
         for (unsigned j = 0; j < 16; ++j) {
             snprintf(path, sizeof path, "%s/%038x", bucket, 16 * i + j);
@@ -2385,6 +2405,11 @@ static void launch_listing(Entry body) {
     char tmp[] = "listing-XXXXXX";
     assert(mkdtemp(tmp) && !chdir(tmp));
     Word params[] = {0, 0}, dirs[] = {(Word)".", 1};
+    if (body == listing_body) {
+        static const char view[] = "\0view:rw:classify_executable,read_posix_metadata:.";
+        dirs[0] = (Word)view;
+        dirs[1] = sizeof view - 1;
+    }
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 1, [7] = (Word)params, [8] = 1};
 #ifdef __x86_64__
     if (body == listing_body) {

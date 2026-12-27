@@ -2,7 +2,9 @@
 
 struct Branch { above: u64, parent: u64, fd: u64, stream: u64 }
 
-struct Listing { stream: u64, fd_plus_one: u64, rights: u64 }
+// list_read owns the name until its next call. Keep both words of a pending
+// row so the next batch can use any of the three record formats.
+struct Listing { stream: u64, fd_plus_one: u64, rights: u64, pending: u64, kind: u64 }
 
 // Handles are O_PATH on Linux and O_SEARCH on Darwin, which cannot list.
 // Dropping O_PATH or O_EXEC asks for read permission.
@@ -143,27 +145,71 @@ fn change_entry(cfg: u64, dir: u64, op: u8, name: u64) -> Outcome noalloc {
     }
 }
 
+// As on the descriptor path, check the source before opening the destination
+// parent. Even a missing intermediate directory can be below the source.
+@private_kernel
+fn directory_source(cfg: u64, src: u64, leaf: u64, from: u64, to: u64) -> u64 noalloc {
+    let st = rt.stack_alloc(160, 8)
+    let rc = leaf_info(src, leaf, st)
+    let n = rt.load64(from + 8)
+    if rc != 0 {
+        rc
+    } else if stat_kind(st) != 1u8 || protected_leaf(cfg, st) {
+        0 - 13
+    } else if rt.load64(to + 8) > n && rt.load8(rt.load64(to) + n) == 47
+        && same(rt.load64(from), rt.load64(to), n) {
+        0 - 13
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn move_directory(cfg: u64, src: u64, from: u64, dst: u64, to: u64) -> u64 noalloc {
+    let st = rt.stack_alloc(160, 8)
+    let found = leaf_info(dst, to, st)
+    if found == 0 {
+        if stat_kind(st) == 2u8 || protected_leaf(cfg, st) { 0 - 13 } else { 0 - 17 }
+    } else if rt.sys_errno(found) != 2 {
+        found
+    } else {
+        let rc = move_name(src, from, dst, to, true)
+        let err = rt.sys_errno(rc)
+        if err == 20 || err == 22 { 0 - 13 } else { rc }
+    }
+}
+
 @private_kernel
 fn move_entry(cfg: u64, dir: u64, from: u64, to: u64, exclusive: bool) -> Outcome noalloc {
-    let path = rt.stack_alloc(4096, 8)
+    let path = rt.stack_alloc(4097, 8)
     let other = rt.stack_alloc(4096, 8)
     let from_leaf = copy_path_leaf(from, path)
     let src = pin_parent(dir, path, from_leaf, exclusive)
     if rt.sys_errno(src) != 0 {
         directory_error(src)
     } else {
-        let to_leaf = copy_path_leaf(to, other)
-        let dst = pin_parent(dir, other, to_leaf, exclusive)
-        let answer = if rt.sys_errno(dst) != 0 {
-            directory_error(dst)
+        let checked = if exclusive { directory_source(cfg, src, from_leaf, from, to) } else { 0 }
+        let answer = if checked != 0 {
+            file_error(checked)
         } else {
-            let rc = if protected_entry(cfg, src, from_leaf) || protected_entry(cfg, dst, to_leaf) {
-                0 - 13
+            let to_leaf = copy_path_leaf(to, other)
+            let dst = pin_parent(dir, other, to_leaf, exclusive)
+            if rt.sys_errno(dst) != 0 {
+                directory_error(dst)
             } else {
-                move_name(src, from_leaf, dst, to_leaf, exclusive)
+                let rc = if exclusive {
+                    // The slash requires a directory at rename time even if a
+                    // file took the checked source's place.
+                    rt.store16(path + rt.load64(from + 8), 47)
+                    move_directory(cfg, src, from_leaf, dst, to_leaf)
+                } else if protected_entry(cfg, src, from_leaf) || protected_entry(cfg, dst, to_leaf) {
+                    0 - 13
+                } else {
+                    move_name(src, from_leaf, dst, to_leaf, false)
+                }
+                unpin(dir, dst)
+                io_done(rc)
             }
-            unpin(dir, dst)
-            io_done(rc)
         }
         unpin(dir, src)
         answer
@@ -366,8 +412,8 @@ fn local_entries(ctx: u64, id: u64, dir: u64, name: u64, site: u64, strict: bool
                 let closed = c.hirsel_core_host_close(fd)
                 file_error(0 - 12)
             } else {
-                let rights = [below_bits(dir, id)]
-                let answer = record_with_tail(config_of(ctx), stream, 28, fd + 1, rt.ptr(rights), 8)
+                let tail = [below_bits(dir, id), 0, 0]
+                let answer = record_with_tail(config_of(ctx), stream, 28, fd + 1, rt.ptr(tail), 24)
                 if answer.error != 0 {
                     list_close(stream)
                 }
@@ -422,7 +468,7 @@ fn local_next(ctx: u64, listing: u64, buf: u64, site: u64, op: u8) -> Outcome no
     } else if c.hirsel_core_test_io_probe(ctx, 45, site) {
         result(0, 0x500000005, 0)
     } else {
-        let row = rt.stack_alloc(16, 8)
+        let row = listing + rt.offset_of(Listing, pending)
         let room = spare(buf)
         let mut used = 0
         let mut count = 0
@@ -430,20 +476,28 @@ fn local_next(ctx: u64, listing: u64, buf: u64, site: u64, op: u8) -> Outcome no
         let cfg = config_of(ctx)
         let dest = tail_ptr(buf)
         let cursor = rt.borrow_mut(Listing, listing)
-        while rc == 0 && cursor.fd_plus_one != 0 && room - used >= needed {
-            rc = list_read(cursor.stream, row)
-            let name = rt.load64(row)
+        let mut more = cursor.fd_plus_one != 0
+        while rc == 0 && more {
+            if cursor.pending == 0 {
+                rc = list_read(cursor.stream, row)
+            }
+            let name = cursor.pending
+            cursor.pending = 0
             if rc == 0 && name == 0 {
                 cursor.fd_plus_one = 0
+                more = false
             } else if rc == 0 && !dot_name(name) {
-                let n = text_length(name)
-                let kind = rt.load64(row + 8)
+                let n = entry_name_length(name)
                 let out = dest + used
                 if n == 0 || n > 1023 {
                     rc = 0 - 36
+                } else if header + n > room - used {
+                    cursor.pending = name
+                    more = false
                 } else if op != 45u8 {
                     rc = entry_metadata(cfg, cursor.fd_plus_one - 1, name, out, posix)
                 } else {
+                    let kind = cursor.kind
                     rt.store8(
                         out,
                         if kind == 8 {
@@ -457,7 +511,7 @@ fn local_next(ctx: u64, listing: u64, buf: u64, site: u64, op: u8) -> Outcome no
                         },
                     )
                 }
-                if rc == 0 {
+                if rc == 0 && more {
                     rt.store16(out + 1, n)
                     rt.copy(out + header, name, n)
                     used = used + header + n
