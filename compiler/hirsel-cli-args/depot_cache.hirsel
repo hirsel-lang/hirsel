@@ -47,6 +47,14 @@ pub type Program {
     source: Bytes,
 }
 
+/// An entry that `publish` left out because its `size` is over `limit`, the value of `setting`.
+pub type Oversized {
+    entry: String,
+    size: u64,
+    setting: String,
+    limit: u64,
+}
+
 pub type Remote {
     settings: Settings,
     /// `host:<triple>:<compiler>` for native members, `kit:<triple>:<key>` for one staged kit.
@@ -529,7 +537,35 @@ fn refused(what: String, status: u16) -> String {
     "the remote cache refused a \(what) (HTTP \(status))"
 }
 
-// Splits what the builder's own packs lack into packs of at most `blob_bytes` of entries.
+/// The line that tells a user which entry was not uploaded, and the setting that kept it out.
+pub fn oversized_line(o: Oversized) -> String {
+    "hirsel: not uploaded to the remote cache: \(o.entry) is \(o.size) bytes, over \(o.setting)=\(o.limit)\n"
+}
+
+// A build names a program by its package, module and function with a zero byte between them.
+fn program_label(p: Program) -> String {
+    let mut name = clone(p.name)
+    for i in 0u64 .. list.len(name) {
+        if name[i] == 0 {
+            name[i] = b'.'
+        }
+    }
+    string.lossy_utf8(name)
+}
+
+fn oversized_entry(limits: Limits, entry: String, size: u64) -> Option[Oversized] {
+    let (setting, limit) = if size > limits.record_bytes {
+        ("host.remote.record_bytes", limits.record_bytes)
+    } else if size > limits.blob_bytes {
+        ("host.remote.blob_bytes", limits.blob_bytes)
+    } else {
+        return None
+    }
+    Some(Oversized(entry: clone(entry), size, setting: clone(setting), limit))
+}
+
+// Splits what the builder's own packs lack into packs of at most `blob_bytes` of entries. An
+// entry that no pack may hold goes to `oversized` instead.
 fn missing(
     r: Remote,
     shelf: List[Shelved],
@@ -537,19 +573,31 @@ fn missing(
     fingerprints: List[Bytes],
     members: List[Member],
     now_ms: u64,
+    mut oversized: List[Oversized],
 ) -> List[List[depot_pack.Entry]] {
     let mut entries: List[depot_pack.Entry] = []
     for part in members {
         let name = member_name(program, part.fingerprint)
-        if list.len(part.data) <= r.settings.limits.record_bytes
-            && !std.list.any(
-                shelf,
-                scoped fn(pack: Shelved) -> bool {
-                    option.is_some(find(pack, name))
-                },
-            ) {
-            list.push(mut entries, depot_pack.Entry(name: take name, payload: clone(part.data)))
+        if std.list.any(
+            shelf,
+            scoped fn(pack: Shelved) -> bool {
+                option.is_some(find(pack, name))
+            },
+        ) {
+            continue
         }
+        if let Some(
+            take over,
+        ) = oversized_entry(
+            r
+                .settings
+                .limits, "member \(std.hex.encode(part.fingerprint)) of \(program_label(program))",
+            list.len(part.data),
+        ) {
+            list.push(mut oversized, take over)
+            continue
+        }
+        list.push(mut entries, depot_pack.Entry(name: take name, payload: clone(part.data)))
     }
     let mut name = program_name(program)
     let recorded = match newest(shelf, program) {
@@ -560,9 +608,18 @@ fn missing(
     for fingerprint in fingerprints {
         list.append(mut rows, fingerprint)
     }
-    if !recorded && list.len(rows) <= r.settings.limits.record_bytes {
-        list.put_word_be(mut name, now_ms)
-        list.push(mut entries, depot_pack.Entry(name: take name, payload: take rows))
+    if !recorded {
+        if let Some(
+            take over,
+        ) = oversized_entry(
+            r.settings.limits, "the member list of \(program_label(program))",
+            list.len(rows),
+        ) {
+            list.push(mut oversized, take over)
+        } else {
+            list.put_word_be(mut name, now_ms)
+            list.push(mut entries, depot_pack.Entry(name: take name, payload: take rows))
+        }
     }
     let mut packs: List[List[depot_pack.Entry]] = []
     let mut held = 0u64
@@ -570,9 +627,6 @@ fn missing(
         let size = list.len(entry.payload)
         let last = list.len(packs)
         if last == 0 || held + size > r.settings.limits.blob_bytes {
-            if size > r.settings.limits.blob_bytes {
-                continue
-            }
             list.push(mut packs, [take entry])
             held = size
         } else {
@@ -624,7 +678,8 @@ fn store_packs(
 
 /// Writes the members this builder's own catalog lacks as new packs, then the catalog that
 /// lists them, again whenever another writer moved it first. A depot that deleted an old pack
-/// before the catalog listed it gets the packs once more. An error says why it stopped.
+/// before the catalog listed it gets the packs once more. Every entry over a size limit is left
+/// out and added to `oversized`, whether or not the rest is stored. An error says why it stopped.
 pub fn publish(
     r: Remote,
     b: Builder,
@@ -632,6 +687,7 @@ pub fn publish(
     fingerprints: List[Bytes],
     members: List[Member],
     now_ms: u64,
+    mut oversized: List[Oversized],
     late: scoped fn() -> bool,
     ask: scoped fn(Ask) -> Result[Answer, String] waits,
 ) -> Result[(), String] waits {
@@ -639,7 +695,7 @@ pub fn publish(
     let path = catalog_path(r.domain, space, b.public)
     let mut shelf: List[Shelved] = []
     let mut current = shelve(r, true, space, b.public, mut shelf, ask)?
-    let packs = missing(r, shelf, program, fingerprints, members, now_ms)
+    let packs = missing(r, shelf, program, fingerprints, members, now_ms, mut oversized)
     if list.is_empty(packs) {
         return Ok(())
     }

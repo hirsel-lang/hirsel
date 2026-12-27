@@ -1591,3 +1591,164 @@ fn user_config_strict_decode_and_git_auth_table() {
         assert(why == "config.hdata: write \(name) as Some(...) or None")
     }
 }
+
+fn sized_member(byte: u8, size: u64) -> depot_cache.Member {
+    let mut data: Bytes = []
+    list.fill(mut data, size, byte)
+    let fingerprint = result.unwrap(std.hex.decode_string(std.sha256.hex(data)))
+    depot_cache.Member(fingerprint: take fingerprint, data: take data)
+}
+
+fn bounded_remote(d: Dir, trusted: List[Bytes]) -> depot_cache.Remote {
+    let mut keys = ""
+    for key in trusted {
+        keys = "\(keys)\"\(std.hex.encode(key))\","
+    }
+    let text = "user_v1.Config(routes: [], cache: Some(Remote(url: \"file:///depot\", trusted: [\(keys)], settings: Some(RemoteSettings(record_bytes: Some(400), blob_bytes: Some(200), work_bytes: Some(65536))))))"
+    let Ok(Some(take settings)) = depot_cache.configured(string.as_bytes(text), []) else {
+        fail("refused a complete cache")
+    }
+    depot_cache.Remote(settings: take settings, domain: "host:test:0", keep: d)
+}
+
+/// An upload names every entry that a size limit keeps out of the depot, with its size and that
+/// limit, stores all the others, and names none when each one fits or the depot holds it.
+@test
+fn a_depot_upload_names_each_entry_over_a_limit_and_stores_the_rest(
+    root: Dir,
+) -> Result[(), String] waits {
+    let mut temp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut temp))
+    let depot = result.unwrap(std.dir.create_dir_all(d, "depot"))
+    let mut der = clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+    list.fill(mut der, 32, 7)
+    let builder = depot_cache.builder(der, "key")?
+    let writer = bounded_remote(result.unwrap(std.dir.create_dir_all(d, "writer")), [])
+    let reader = bounded_remote(
+        result.unwrap(std.dir.create_dir_all(d, "reader")),
+        [depot_cache.builder_key(builder)],
+    )
+    let ask = scoped fn(want: depot_cache.Ask) -> Result[depot_cache.Answer, String] waits {
+        depot_cache.directory_answer(
+            Some(depot),
+            want,
+            scoped fn(name: String, data: Bytes) -> Result[(), String] waits {
+                let into = std.dir.create_dir_all(depot, option.unwrap(std.path.parent(name)))
+                    ?=> |_| "cannot make a directory"
+                std.file.replace(into, std.path.name(name), data) ?=> |_| "cannot write"
+                Ok(())
+            },
+        )
+    }
+    let upload = scoped fn(
+        name: Bytes,
+        members: List[depot_cache.Member],
+        refuse: bool,
+    ) -> (bool, List[depot_cache.Oversized]) waits {
+        let mut all: List[Bytes] = []
+        for part in members {
+            list.push(mut all, clone(part.fingerprint))
+        }
+        let mut oversized: List[depot_cache.Oversized] = []
+        let sent = depot_cache.publish(
+            writer,
+            builder,
+            depot_cache.Program(base: clone(b"pins"), name: clone(name), source: clone(all[0])),
+            all,
+            members,
+            7,
+            mut oversized,
+            scoped fn() -> bool {
+                false
+            },
+            scoped fn(want: depot_cache.Ask) -> Result[depot_cache.Answer, String] waits {
+                if refuse && option.is_some(want.body) {
+                    return Ok(depot_cache.Answer(status: 403, tag: None, body: []))
+                }
+                ask(want)
+            },
+        )
+        (result.is_ok(sent), take oversized)
+    }
+    let stored = scoped fn(name: Bytes, members: List[depot_cache.Member]) -> List[u64] waits {
+        let program = depot_cache.Program(
+            base: clone(b"pins"),
+            name: clone(name),
+            source: clone(members[0].fingerprint),
+        )
+        let mut sizes: List[u64] = []
+        for part in result.unwrap(depot_cache.receive(
+            reader,
+            program,
+            scoped fn(_: Bytes) -> bool {
+                false
+            },
+            ask,
+        )) {
+            list.push(mut sizes, list.len(part.data))
+        }
+        take sizes
+    }
+
+    // A record may hold 400 bytes and a pack 200, so 201 is the first size over a pack and 401
+    // the first over a record.
+    let mixed: List[
+        depot_cache.Member,
+    ] = [
+        sized_member(1, 40),
+        sized_member(2, 401),
+        sized_member(3, 200),
+        sized_member(4, 201),
+        sized_member(5, 400),
+    ]
+    let over: List[
+        (u64, u64, String, u64),
+    ] = [
+        (1u64, 401u64, "host.remote.record_bytes", 400u64),
+        (3, 201, "host.remote.blob_bytes", 200),
+        (4, 400, "host.remote.blob_bytes", 200),
+    ]
+    for refuse in [true, false] {
+        let (sent, oversized) = upload(b"local/app\0main", mixed, refuse)
+        assert(sent != refuse)
+        assert(list.len(oversized) == list.len(over))
+        for i in 0u64 .. list.len(over) {
+            let (at, size, setting, limit) = over[i]
+            let got = view oversized[i]
+            assert(string.contains(got.entry, std.hex.encode(mixed[at].fingerprint)))
+            assert(string.contains(got.entry, "local/app.main"))
+            assert(got.size == size && got.setting == setting && got.limit == limit)
+        }
+    }
+    assert(stored(b"local/app\0main", mixed) == [40, 200])
+
+    // What fits, or is stored already, is not named.
+    let fitting: List[
+        depot_cache.Member,
+    ] = [sized_member(1, 40), sized_member(3, 200), sized_member(6, 9)]
+    for _ in 0u64 .. 2 {
+        let (sent, oversized) = upload(b"fits", fitting, false)
+        assert(sent && list.is_empty(oversized))
+    }
+    assert(stored(b"fits", fitting) == [40, 200, 9])
+
+    // Fingerprints of 32 bytes: 7 make a member list over a pack and 13 one over a record.
+    for (
+        count,
+        setting,
+        limit,
+    ) in [(7u64, "host.remote.blob_bytes", 200u64), (13u64, "host.remote.record_bytes", 400u64)] {
+        let mut many: List[depot_cache.Member] = []
+        for i in 0u64 .. count {
+            list.push(mut many, sized_member(int.truncate(i + 10), count))
+        }
+        let (sent, oversized) = upload(b"many", many, false)
+        assert(sent && list.len(oversized) == 1)
+        assert(string.contains(oversized[0].entry, "many"))
+        assert(oversized[0].size == count * 32)
+        assert(oversized[0].setting == setting && oversized[0].limit == limit)
+        assert(list.is_empty(stored(b"many", many)))
+    }
+    result.unwrap(std.dir.remove_all(root, temp))
+    Ok(())
+}
