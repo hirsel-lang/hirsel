@@ -527,7 +527,9 @@ window:
   and one write-ahead permit row per outstanding Place move.
   A host mints its own incarnation: each open of its catalog commits one more (RUNNER-SPEC
   §14.12.1), and fleet@1 records the value the host reports under the `NodeId` it enrolled.
-  There is exactly one incarnation per node. A host that lost its disk opens at incarnation 1
+  The node running the controller has two: its roster row counts the controller's starts, and
+  its host's own incarnation is the one its Places and route grants name. Every other node has
+  one, the same in both. A host that lost its disk opens at incarnation 1
   with no enrollment, and fleet@1 enrolls it under a fresh `NodeId`, so `(node, incarnation)`
   never repeats.
 - **Derived state (volatile RAM, zero bucket commits):** heartbeats, capacity scores, route hints,
@@ -1390,8 +1392,9 @@ together before enabling remote legs. There is no protocol fallback.
   burst (`round_bytes`), bounding aggregate NIC and receive work so bulk data cannot starve
   Fleet control.
 - **Admission and authority.** Opening a `PlaceSessionStream` requires actual route authority,
-  a live roster member at the expected incarnation, and the serving host's live durable Place
-  tenure `(epoch, holder)`. A roster pin authenticates the peer host only and never confers a
+  a live roster member at the expected roster incarnation, and the serving host's live durable
+  Place tenure `(epoch, holder)`. Links, sessions and the authorities held for them are bound to
+  roster incarnations. A roster pin authenticates the peer host only and never confers a
   Wire Caller, reader-hold right or owner stamp. A target tenure change or withdrawal resets
   sessions bound to the old tenure, drops every route authority granted under it and signals
   revocation on the control stream. A new tenure admits only authorities granted to it. The
@@ -1401,12 +1404,14 @@ together before enabling remote legs. There is no protocol fallback.
   refuses its reconnection, while sessions under the peer's other authorities continue.
 - **Controller issuance.** The controller issues one route grant per reading peer and Place
   when it admits that peer's reader plan. A grant names the Place, its directory key, the
-  serving node and the peer with their incarnations, the Place tenure `(epoch, holder)` and a
-  route epoch that only rises for that peer and Place. The controller signs the grant with the
+  serving node with its host incarnation, the peer with its roster incarnation, the Place tenure
+  `(epoch, holder)` and a route epoch that only rises for that peer and Place. The controller signs the grant with the
   Fleet key and that signature is the route authority's token. The grant is durable in the
   control Store before it is sent. The controller sends it to the serving host and to the
   peer; each host verifies the Fleet signature and that the order names its own node and
-  incarnation before its link helper applies it.
+  incarnation before its link helper applies it. The peer dials the serving node at that node's
+  roster incarnation. Unless the serving node runs the controller, the peer refuses a grant whose
+  serving incarnation differs from it.
 - **Selective revocation.** The controller revokes a grant, durably and with a signed
   revocation, when the peer leaves the reader plan, when either incarnation changes, or when
   the Place's serving node or tenure changes. It resends unacknowledged orders every second and
