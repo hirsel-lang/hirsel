@@ -117,7 +117,7 @@ fn relay_open(
 ) -> Result[(), Refused] waits {
     if id == 0u64
         || map.contains(h.front_relays, id)
-        || map.len(h.front_relays) >= runner.WAKE_WAITERS {
+        || map.len(h.front_openings) >= runner.WAKE_WAITERS {
         return Error(Denied("the host holds its maximum of openings"))
     }
     let (peer, browser) = observed_front(mut h, id, birth, head)?
@@ -128,6 +128,7 @@ fn relay_open(
     } else {
         front_open_wire(mut h, peer, head, now.wall_ms, deadline)?
     }
+    let counts_opening = option.is_none(browser)
     let (scope, owner) = front_owner(open)
     let (_, admission, challenge) = wire_challenge(open)
     if admission == ChildManaged {
@@ -160,6 +161,9 @@ fn relay_open(
             resume: None,
         ),
     )
+    if counts_opening {
+        map.insert(mut h.front_openings, id, ())
+    }
     Ok(())
 }
 
@@ -487,19 +491,28 @@ fn front_keeps(flight: FrontRelay) -> Option[launcher.Child] {
 }
 
 fn front_kept(h: Host, child: launcher.Child) -> u64 {
-    let mut running = 0u64
-    for (_, flight) in h.front_relays {
-        if front_keeps(flight) == Some(clone(child)) {
-            running += 1u64
-        }
+    option.unwrap_or(option.copied(map.get(h.front_kept, child)), 0u64)
+}
+
+fn front_is_opening(flight: FrontRelay) -> bool {
+    option.is_none(flight.browser) && option.is_some(front_opening_step(flight))
+}
+
+fn front_opening_changed(mut h: Host, id: u64, before: bool, after: bool) {
+    if before == after {
+        return
     }
-    running
+    if after {
+        map.insert(mut h.front_openings, id, ())
+    } else {
+        let _ = map.remove(mut h.front_openings, id)
+    }
 }
 
 // Tells a Place when its first relayed session begins to run and when its last one ends.
 // `before` and `after` are what one connection kept awake around a single step.
 fn front_kept_changed(
-    h: Host,
+    mut h: Host,
     take before: Option[launcher.Child],
     take after: Option[launcher.Child],
     mut out: List[launcher.Request],
@@ -508,12 +521,18 @@ fn front_kept_changed(
         return
     }
     if let Some(take child) = before {
-        if front_kept(h, child) == 0u64 {
+        let held = option.unwrap_or(option.copied(map.get(h.front_kept, child)), 0u64)
+        if held <= 1u64 {
+            let _ = map.remove(mut h.front_kept, child)
             list.push(mut out, Command(take child, HostFrontOpen(false)))
+        } else {
+            map.insert(mut h.front_kept, clone(child), held - 1u64)
         }
     }
     if let Some(take child) = after {
-        if front_kept(h, child) == 1u64 {
+        let held = option.unwrap_or(option.copied(map.get(h.front_kept, child)), 0u64) + 1u64
+        map.insert(mut h.front_kept, clone(child), held)
+        if held == 1u64 {
             list.push(mut out, Command(take child, HostFrontOpen(true)))
         }
     }
@@ -548,6 +567,7 @@ fn cancel_front_owners(
         }
         let mut flight = take held
         let before = front_keeps(flight)
+        let was_opening = front_is_opening(flight)
         let now_ns = h.observed_mono_ns
         let _ = note_flight_end(mut h, flight, "the publication or its Place ended", now_ns)
         cancel_front_wait(mut h, flight, mut out)
@@ -555,7 +575,8 @@ fn cancel_front_owners(
         flight.credential = None
         flight.resume = None
         map.insert(mut h.front_relays, id, take flight)
-        front_kept_changed(h, take before, None, mut out)
+        front_opening_changed(mut h, id, was_opening, false)
+        front_kept_changed(mut h, take before, None, mut out)
     }
 }
 
@@ -572,6 +593,7 @@ fn relay_step(
     }
     let mut flight = take held
     let before = front_keeps(flight)
+    let was_opening = front_is_opening(flight)
     let waited = front_opening_step(flight)
     let from = front_session_step(flight, step)
     let mut expired = false
@@ -605,8 +627,9 @@ fn relay_step(
         list.push(mut out, ReleaseFront(id, close))
     }
     let after = front_keeps(flight)
+    front_opening_changed(mut h, id, was_opening, front_is_opening(flight))
     map.insert(mut h.front_relays, id, take flight)
-    front_kept_changed(h, take before, take after, mut out)
+    front_kept_changed(mut h, take before, take after, mut out)
 }
 
 // A start that waits for room elsewhere can take longer than an opening lives, so the
@@ -619,7 +642,10 @@ fn refuse_front_wakes(
     mut out: List[launcher.Request],
 ) waits {
     let mut waiting: List[u64] = list.new()
-    for (id, flight) in h.front_relays {
+    for (id, _) in h.front_openings {
+        let Some(flight) = map.get(h.front_relays, id) else {
+            continue
+        }
         if let WakingFront = view flight.stage {
             if flight.open.scope.birth == name {
                 list.push(mut waiting, id)
@@ -744,17 +770,20 @@ fn relay_event(
             if let Some(take held) = map.remove(mut h.front_relays, id) {
                 let mut flight = take held
                 let before = front_keeps(flight)
+                let was_opening = front_is_opening(flight)
                 if note_flight_end(mut h, flight, why, now.mono_ns) {
                     cancel_front_wait(mut h, flight, mut out)
                     flight.stage = ClosingFront
                 }
                 let after = front_keeps(flight)
+                front_opening_changed(mut h, id, was_opening, front_is_opening(flight))
                 map.insert(mut h.front_relays, id, take flight)
-                front_kept_changed(h, take before, take after, mut out)
+                front_kept_changed(mut h, take before, take after, mut out)
             }
         },
         FrontReleased(id) => {
             if let Some(take flight) = map.remove(mut h.front_relays, id) {
+                let was_opening = front_is_opening(flight)
                 if let Some(until) = front_opening_step(flight) {
                     note_flight_refusal(
                         mut h,
@@ -762,10 +791,11 @@ fn relay_event(
                         now.mono_ns,
                     )
                 }
-                front_kept_changed(h, front_keeps(flight), None, mut out)
+                front_kept_changed(mut h, front_keeps(flight), None, mut out)
                 cancel_front_wait(mut h, flight, mut out)
                 let FrontRelay(open: take open, ..) = take flight
                 let _ = front_released(mut h, take open)
+                front_opening_changed(mut h, id, was_opening, false)
             }
             list.push(mut out, ReleaseFront(id, None))
         },
