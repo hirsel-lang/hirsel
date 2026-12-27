@@ -9,6 +9,14 @@ const PUBLISH_MS: u64 = 600000
 
 const APPROVE_ROUNDS: u64 = 8
 
+/// How long a finished deployment waits for its running created Places to move.
+const PLACES_MOVE_MS: u64 = 15000
+
+const PLACES_POLL_MS: u64 = 250
+
+/// How many created Places one member's report shows.
+const PLACES_SHOWN: u64 = 8
+
 const HELD: u8 = 75
 
 const UNAVAILABLE: u8 = 75
@@ -2395,6 +2403,225 @@ fn operation_label(catalog: platform.operator.CatalogStore, request: Bytes) -> S
     "host/\(catalog.hi:016x)\(catalog.lo:016x)/\(std.hex.encode(request))"
 }
 
+/// Where the created Places of one member are after its deployment. `not_started` counts those
+/// that have the release and are down. `failed`, `moving` and `stopped` count the others, and the rows show the first of each.
+/// `unread` says why the host could not be asked.
+type PlacesSeen {
+    moved: u64,
+    failed: u64,
+    not_started: u64,
+    moving: u64,
+    stopped: u64,
+    failed_rows: List[String],
+    down_rows: List[String],
+    moving_rows: List[String],
+    stopped_rows: List[String],
+    unread: Option[String],
+}
+
+fn no_places(unread: Option[String]) -> PlacesSeen {
+    PlacesSeen(
+        moved: 0,
+        failed: 0,
+        not_started: 0,
+        moving: 0,
+        stopped: 0,
+        failed_rows: [],
+        down_rows: [],
+        moving_rows: [],
+        stopped_rows: [],
+        unread: clone(unread),
+    )
+}
+
+fn show_place(mut seen: PlacesSeen, param: String, place: platform.operator.LaggingPlace) {
+    let row = lagging_json(param, place)
+    match place.why {
+        LagFailed(_) => show_row(mut seen.failed_rows, take row),
+        LagNotStarted(_) => show_row(mut seen.down_rows, take row),
+        LagMoving => show_row(mut seen.moving_rows, take row),
+        LagStopped(_) => show_row(mut seen.stopped_rows, take row),
+    }
+}
+
+fn show_row(mut rows: List[String], take row: String) {
+    if list.len(rows) < PLACES_SHOWN {
+        list.push(mut rows, take row)
+    }
+}
+
+/// Failed Places come first, so the bound never hides one behind Places that only wait.
+fn places_json(seen: PlacesSeen) -> String {
+    let mut rows: List[String] = []
+    for row in seen.failed_rows {
+        show_row(mut rows, clone(row))
+    }
+    for row in seen.down_rows {
+        show_row(mut rows, clone(row))
+    }
+    for row in seen.moving_rows {
+        show_row(mut rows, clone(row))
+    }
+    for row in seen.stopped_rows {
+        show_row(mut rows, clone(row))
+    }
+    "{\"moved\":\(seen.moved),\"failed\":\(seen.failed),\"not_started\":\(seen.not_started),\"moving\":\(seen.moving),\"stopped\":\(seen.stopped),\"behind\":\(json_list(rows)),\"unread\":\(quoted(seen.unread))}"
+}
+
+/// The exit status that the created Places give a member whose own release is in place. A stopped
+/// Place moves at its next start, so it does not fail the deployment.
+fn places_status(places: Option[PlacesSeen]) -> u8 {
+    match places {
+        None => 0,
+        Some(seen) if seen.failed + seen.not_started != 0 => 1,
+        Some(seen) if seen.moving != 0 => HELD,
+        Some(seen) if option.is_some(seen.unread) => UNAVAILABLE,
+        Some(_) => 0,
+    }
+}
+
+/// The created Places of member `name` that do not run the code of `plan`, or `None` when all do.
+/// Waits a bounded time for the running ones.
+fn created_places(
+    catalog: platform.operator.CatalogStore,
+    plan: platform.operator.DeploymentPlan,
+    name: String,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    patience: platform.operator.Patience,
+) -> Option[PlacesSeen] waits {
+    let mut rounds = match patience {
+        Once(_) => 0u64,
+        WhileWorking(..) => PLACES_MOVE_MS / PLACES_POLL_MS,
+    }
+    loop {
+        let seen = read_places(catalog, plan, name, send)
+        if let WhileWorking(clock, _) = patience {
+            if seen.moving != 0 && rounds != 0 {
+                rounds -= 1
+                std.clock.sleep_ns(clock, PLACES_POLL_MS * 1000000)
+                continue
+            }
+        }
+        return if places_status(Some(clone(seen))) == 0 && seen.stopped == 0 {
+            None
+        } else {
+            Some(take seen)
+        }
+    }
+}
+
+fn read_places(
+    catalog: platform.operator.CatalogStore,
+    plan: platform.operator.DeploymentPlan,
+    name: String,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> PlacesSeen waits {
+    let answer = send(platform.operator.WorkloadAsk(clone(name), None))
+    let Some(platform.operator.WorkloadAnswer(row)) = view answer else {
+        return no_places(Some("the host did not report the created Places"))
+    }
+    if row.group.name != name {
+        return no_places(Some("the host did not report the created Places"))
+    }
+    let mut seen = no_places(None)
+    for class in row.class_rollouts {
+        seen.moved += int.widen(class.moved)
+        seen.failed += int.widen(class.failed)
+        seen.not_started += int.widen(class.not_started)
+        seen.moving += int.widen(class.moving)
+        seen.stopped += int.widen(class.stopped)
+        for place in class.behind {
+            show_place(mut seen, class.param, place)
+        }
+    }
+    if let Some(install) = view plan.installation {
+        for site in install.publications {
+            if site.hub == name {
+                let revision = platform.operator.revision_digest(catalog, plan)
+                read_requested_moves(revision, name, mut seen, send)
+                break
+            }
+        }
+    }
+    take seen
+}
+
+/// Adds the moves the program of `hub` asked for under this revision. A Place counts as moved
+/// once one of its moves is installed.
+fn read_requested_moves(
+    revision: Bytes,
+    hub: String,
+    mut seen: PlacesSeen,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) waits {
+    let mut after: Option[Bytes] = None
+    let mut open: Map[String, (String, platform.operator.LaggingPlace)] = map.new()
+    let mut moved: Map[String, ()] = map.new()
+    loop {
+        let answer = send(platform.operator.DeploymentChildAsk(clone(revision), clone(after)))
+        let Some(platform.operator.DeploymentChildAnswer(child, phase, runs)) = view answer else {
+            seen.unread = Some("the host did not report the moves that \(hub) asked for")
+            break
+        }
+        let Some(row) = view child else {
+            break
+        }
+        after = Some(clone(row.request))
+        // A birth has no move to follow, and a Place that ended has nothing to move.
+        let (Some(at), Some(runs)) = (view phase, view runs) else {
+            continue
+        }
+        if row.hub != hub {
+            continue
+        }
+        let why: platform.operator.PlaceLag = match at {
+            InstalledPhase(..) => {
+                map.insert(mut moved, clone(row.child.name), ())
+                continue
+            },
+            RetiringPhase | RetiredPhase => continue,
+            FailedPhase(_, why, _) => LagFailed(string.from(why)),
+            AwaitInput(_)
+                | AdmittingPhase(_)
+                | AwaitConfirm(_)
+                | AssemblingPhase(_)
+                | PreparingPhase(_)
+                | PendingPhase(..)
+                | UndecidedPhase(..)
+                | AwaitDecision(_)
+                | AwaitStorePhase(_) => LagMoving,
+        }
+        let place = platform.operator.LaggingPlace(
+            key: clone(row.key),
+            group: clone(row.child.name),
+            assembly: clone(runs.assembly),
+            why: take why,
+        )
+        map.insert(mut open, clone(row.child.name), (clone(row.param), take place))
+    }
+    seen.moved += map.len(moved)
+    for (group, (param, place)) in open {
+        if map.contains(moved, group) {
+            continue
+        }
+        match place.why {
+            LagFailed(_) => {
+                seen.failed += 1
+            },
+            LagNotStarted(_) => {
+                seen.not_started += 1
+            },
+            LagMoving => {
+                seen.moving += 1
+            },
+            LagStopped(_) => {
+                seen.stopped += 1
+            },
+        }
+        show_place(mut seen, param, place)
+    }
+}
+
 fn format_outcome(
     name: String,
     state: String,
@@ -2403,6 +2630,7 @@ fn format_outcome(
     catalog: platform.operator.CatalogStore,
     revision: String,
     waiting: Option[Waiting],
+    places: Option[PlacesSeen],
 ) -> String {
     let mut out = "{\"member\":"
     std.json.push_quoted(mut out, name)
@@ -2431,6 +2659,9 @@ fn format_outcome(
         }
         string.push(mut out, "]")
     }
+    if let Some(seen) = view places {
+        string.push(mut out, ",\"places\":\(places_json(seen))")
+    }
     string.push(mut out, "}\n")
     take out
 }
@@ -2441,6 +2672,7 @@ fn outcome_line(
     request: Option[Bytes],
     member: platform.operator.PublishedMember,
     settled: Settled,
+    places: Option[PlacesSeen],
 ) -> (String, u8) {
     let mut waiting: Option[Waiting] = None
     let (state, why, status): (String, Option[String], u8) = match member.outcome {
@@ -2493,7 +2725,12 @@ fn outcome_line(
         Error(Declined) => ("refused", Some("the publication was declined"), 1),
         Error(PlanChanged) => ("refused", Some("the host holds this change on another plan"), 1),
     }
-    (format_outcome(member.name, state, why, request, catalog, revision, waiting), status)
+    let status = if status == 0 {
+        places_status(places)
+    } else {
+        status
+    }
+    (format_outcome(member.name, state, why, request, catalog, revision, waiting, places), status)
 }
 
 fn release_object(release: Release, wanted: platform.launcher.Wanted) -> Option[Bytes] {
@@ -2544,7 +2781,7 @@ fn planned_output(
         if let Some((name, req)) = root_identity(root.begin) {
             string.push(
                 mut out,
-                format_outcome(name, "planned", None, Some(req), catalog, revision, None),
+                format_outcome(name, "planned", None, Some(req), catalog, revision, None, None),
             )
         }
     }
@@ -2584,6 +2821,7 @@ fn unchanged_output(
     catalog: platform.operator.CatalogStore,
     plan: platform.operator.DeploymentPlan,
     send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    patience: platform.operator.Patience,
 ) -> (String, u8) waits {
     let revision = if option.is_some(plan.installation) {
         std.hex.encode(platform.operator.revision_digest(catalog, plan))
@@ -2596,10 +2834,20 @@ fn unchanged_output(
     let mut status = 0u8
     for root in plan.roots {
         if let Some((name, req)) = root_identity(root.begin) {
-            let (state, why, code) = selected_state(name, send)
+            let (state, why, ran) = selected_state(name, send)
+            let places = if state == "unknown" {
+                None
+            } else {
+                created_places(catalog, plan, name, send, patience)
+            }
+            let code = if ran == 0 {
+                places_status(places)
+            } else {
+                ran
+            }
             string.push(
                 mut out,
-                format_outcome(name, state, why, Some(req), catalog, revision, None),
+                format_outcome(name, state, why, Some(req), catalog, revision, None, places),
             )
             if code == 1 || status == 0 {
                 status = code
@@ -2641,7 +2889,9 @@ fn deploy_release(
             ?=> |e| client_refusal(e)
         match view published.saved {
             AlreadySelected(..)
-                | AlreadyInstalled(..) => return Ok(unchanged_output(catalog, plan, send)),
+                | AlreadyInstalled(
+                    ..,
+                ) => return Ok(unchanged_output(catalog, plan, send, patience)),
             Revision(_) => (),
         }
         let mut settled: Settled = Unsettled
@@ -2666,9 +2916,22 @@ fn deploy_release(
         let mut status = 0u8
         for member in published.members {
             let req = member_request(plan, member.name)
-            let (line, code) = outcome_line(catalog, revision_hex, req, member, settled)
+            let places = match member.outcome {
+                Ok(
+                    MemberInstalled(..) | MemberUnchanged(..),
+                ) => created_places(catalog, plan, member.name, send, patience),
+                Ok(
+                    MemberRetired
+                        | MemberHeld(_)
+                        | MemberAwaitPlacement
+                        | MemberNotStarted(_)
+                        | MemberFailed(..),
+                )
+                    | Error(_) => None,
+            }
+            let (line, code) = outcome_line(catalog, revision_hex, req, member, settled, places)
             string.push(mut out, line)
-            if code != 0 {
+            if code != 0 && status != 1 {
                 status = code
             }
         }

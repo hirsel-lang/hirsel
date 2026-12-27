@@ -1049,6 +1049,22 @@ deploys the `app.hirsel` release in `DIR` (the current directory by default), a 
 
 Rollback uses the ordinary deployment plan, review, approval, Prepare and switch for both dedicated and packed Places. The older release must provide any Store row migration required to open the current data. If it does not, the plan is refused before a Place changes.
 
+<a id="created-places-after-a-deploy"></a>
+A deploy, an update and a rollback replace the App's own members. The [Places a member created](launch.md#updating-a-pinned-template) follow in moves of their own. Once a member has its release, the command waits up to 15 seconds for its running created Places. If some do not serve the release, the member's row carries `places`, and the text form prints the same facts below the member. A repeated deploy that changes nothing reports them again.
+
+`places` counts the Places that `moved`, `failed` to take the release, took it and are down (`not_started`), are still `moving` or are `stopped`. `behind` names the first eight that do not serve the release, in the order failed, not started, moving and stopped, each with its `class`, `key`, `group`, `state`, `reason` and the `assembly` it has. `unread` says why the host could not report them. `hirsel status --group NAME` shows their current state. A Place that never started is not listed, since it starts on the new release.
+
+When every member has its release, the created Places decide how the command ends:
+
+| Created Places | Exit | `error.code` |
+|---|---|---|
+| all moved, or some are stopped and move at their next start | 0 | |
+| one could not move, or does not start on the release | 1 | `failed` |
+| none failed, and one is still moving | 75 | `pending` |
+| the host could not report them | 75 | `unavailable` |
+
+`outcome.effect` still says whether the command changed the members: `committed` after a deploy, and `none` when every member was unchanged.
+
 Submit either live plan with `hirsel op decide @PLAN.json [--wait[=DURATION]]`. Waiting applies to submission. A hold still needs its own decision. After a lost reply, repeat the same submission. If a different revision has replaced the one you reviewed, the command exits 75 and submits nothing.
 
 For an `app.hirsel` composition, `--package-store DIR` selects the operator's verified

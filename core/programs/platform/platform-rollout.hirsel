@@ -276,6 +276,52 @@ fn template_failure(
     Ok(None)
 }
 
+/// How many Places a class rollout shows of those it left behind.
+const LAGGING_SHOWN: u64 = 8
+
+/// The most bytes it shows of each reason.
+const LAG_REASON_BYTES: u64 = 240
+
+fn clip_reason(why: String) -> String {
+    if string.byte_len(why) <= LAG_REASON_BYTES {
+        return clone(why)
+    }
+    let head = string.lossy_utf8_range(string.as_bytes(why), 0, LAG_REASON_BYTES)
+    "\(head)..."
+}
+
+fn is_starting(v: Vol) -> bool noalloc {
+    match v.run {
+        Some(run) => match run.phase {
+            platform.Requested | platform.Started => true,
+            platform.Ready(..) => false,
+        },
+        None => false,
+    }
+}
+
+fn show_lagging(
+    mut out: List[operator.LaggingPlace],
+    name: String,
+    g: GroupRow,
+    take why: operator.PlaceLag,
+) {
+    let Some(place) = view g.place else {
+        return
+    }
+    if list.len(out) < LAGGING_SHOWN {
+        list.push(
+            mut out,
+            operator.LaggingPlace(
+                key: clone(place.key),
+                group: string.from(name),
+                assembly: clone(g.assembly),
+                why: take why,
+            ),
+        )
+    }
+}
+
 fn class_rollouts(
     h: Host,
     snap: store.Snapshot,
@@ -318,52 +364,83 @@ fn class_rollouts(
             Included(clone(class)),
             Included(clone(class)),
         ))?
-        if option.is_some(c.pending) || option.is_none(c.image) {
-            let mut pending_count = 0u32
-            while let Some(_) = st(store.next(reader, mut groups))? {
-                pending_count += 1u32
-            }
-            list.push(
-                mut out,
-                operator.ClassRollout(
-                    param: string.from(class.param),
-                    recipe: clone(root),
-                    assembly: None,
-                    moved: 0u32,
-                    pending: pending_count,
-                    failed: 0u32,
-                ),
-            )
-            continue
+        let built = match view c.pending {
+            Some(_) => None,
+            None => clone(c.image),
         }
-        let Some(built) = view c.image else {
-            continue
-        }
-        let mut moved = 0u32
-        let mut failed = 0u32
-        let mut pending = 0u32
-        while let Some((name, g)) = st(store.next(reader, mut groups))? {
-            if g.assembly == built.assembly && g.core_allowances == c.line.ceiling.cores {
-                moved += 1u32
-            } else if option.is_some(
-                class_failure_in(h, reader, snap, name, built.selection.revision)?,
-            ) {
-                failed += 1u32
-            } else {
-                pending += 1u32
-            }
-        }
-        list.push(
-            mut out,
-            operator.ClassRollout(
-                param: string.from(class.param),
-                recipe: clone(root),
-                assembly: Some(clone(built.assembly)),
-                moved: moved,
-                pending: pending,
-                failed: failed,
-            ),
+        let mut seen = operator.ClassRollout(
+            param: string.from(class.param),
+            recipe: clone(root),
+            assembly: match view built {
+                Some(b) => Some(clone(b.assembly)),
+                None => None,
+            },
+            moved: 0u32,
+            pending: 0u32,
+            failed: 0u32,
+            not_started: 0u32,
+            moving: 0u32,
+            stopped: 0u32,
+            behind: [],
         )
+        let mut failed: List[operator.LaggingPlace] = []
+        let mut not_started: List[operator.LaggingPlace] = []
+        let mut moving: List[operator.LaggingPlace] = []
+        let mut stopped: List[operator.LaggingPlace] = []
+        while let Some((name, g)) = st(store.next(reader, mut groups))? {
+            let mut failure: Option[String] = None
+            let v = vol_read(h, name)
+            let woken = match st(store.get(reader, snap, h.t.wake, name))? {
+                Some(w) => Some(w.gen),
+                None => None,
+            }
+            let down = run_failed(v, woken)
+            if let Some(b) = view built {
+                if g.assembly == b.assembly && g.core_allowances == c.line.ceiling.cores {
+                    if down {
+                        seen.not_started += 1u32
+                        show_lagging(mut not_started, name, g, LagNotStarted(clip_reason(v.last)))
+                    } else if is_starting(v) {
+                        seen.pending += 1u32
+                        seen.moving += 1u32
+                        show_lagging(mut moving, name, g, LagMoving)
+                    } else {
+                        seen.moved += 1u32
+                    }
+                    continue
+                }
+                failure = class_failure_in(h, reader, snap, name, b.selection.revision)?
+            }
+            if let Some(why) = take failure {
+                seen.failed += 1u32
+                show_lagging(mut failed, name, g, LagFailed(clip_reason(why)))
+            } else {
+                seen.pending += 1u32
+                if g.activation == 0u64 {
+                    continue
+                }
+                if option.is_some(v.run) || option.is_some(v.class_install) {
+                    seen.moving += 1u32
+                    show_lagging(mut moving, name, g, LagMoving)
+                } else {
+                    seen.stopped += 1u32
+                    let why = if down {
+                        Some(clip_reason(v.last))
+                    } else {
+                        None
+                    }
+                    show_lagging(mut stopped, name, g, LagStopped(take why))
+                }
+            }
+        }
+        for group in [take failed, take not_started, take moving, take stopped] {
+            for place in group {
+                if list.len(seen.behind) < LAGGING_SHOWN {
+                    list.push(mut seen.behind, clone(place))
+                }
+            }
+        }
+        list.push(mut out, take seen)
     }
     Ok(take out)
 }

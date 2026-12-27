@@ -4176,8 +4176,12 @@ submission can change the root and the template under the same operator decision
   approval names recipe and grants. An install that also needs a migration or held-run
   decision reports the refusal for that child.
 - Workload status for the root reports the approved recipe, the assembly once described,
-  and counts of moved, pending and failed children. The child's workload status reports
-  its failure for that approval. These facts survive a host restart.
+  and counts of moved, pending and failed children, and of those that took the release and
+  do not start on it. Pending children are moving, stopped or were never started. For each
+  class it names up to eight children that do not serve the release, with the reason and
+  the assembly they have. `hirsel deploy` and
+  `hirsel rollback` [report the same facts](cli.md#created-places-after-a-deploy). The
+  child's workload status reports its failure for that approval. These facts survive a host restart.
 - **No child ever starts under a recipe or grants that no decision approved for its
   class**, and none starts under a superseded template after it has moved.
 - Managers tolerate children on both templates during a rollout. Wire answers a call to

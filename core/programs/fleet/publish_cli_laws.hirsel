@@ -298,6 +298,7 @@ fn settle_held(
         Some(clone(plan.request)),
         platform.operator.PublishedMember(name: "web", outcome: Ok(MemberHeld(clone(plan.facts)))),
         settled,
+        None,
     )
     (take line, status, take sent)
 }
@@ -588,7 +589,11 @@ fn model_receipt(name: String, stage: Stage) -> platform.operator.DeploymentRece
     )
 }
 
-fn model_workload(name: String, failure: Option[String]) -> platform.operator.Answer {
+fn model_workload(
+    name: String,
+    failure: Option[String],
+    rollouts: List[platform.operator.ClassRollout],
+) -> platform.operator.Answer {
     WorkloadAnswer(platform.operator.Workload(
         group: platform.launcher.Group(name: clone(name), incarnation: 1),
         observed_at: 1,
@@ -600,7 +605,7 @@ fn model_workload(name: String, failure: Option[String]) -> platform.operator.An
         health: platform.operator.UnknownHealth,
         operation: None,
         revision: None,
-        class_rollouts: [],
+        class_rollouts: clone(rollouts),
         template_failure: None,
         failure: match failure {
             Some(
@@ -1101,9 +1106,17 @@ fn a_client_that_comes_back_rejoins_the_open_revision_or_follows_a_finished_one(
                             let answers: List[
                                 (Option[platform.operator.Answer], String, u8),
                             ] = [
-                                (Some(model_workload("web", None)), "unchanged", 0),
-                                (Some(model_workload("web", Some("no port"))), "failed", 1),
+                                (Some(model_workload("web", None, [])), "unchanged", 0),
+                                (Some(model_workload("web", Some("no port"), [])), "failed", 1),
                                 (None, "unknown", 75),
+                                (model_behind(LagStopped(None), None), "unchanged", 0),
+                                (model_behind(LagMoving, None), "unchanged", 75),
+                                (
+                                    model_behind(LagStopped(None), Some("cannot start")),
+                                    "unchanged",
+                                    1,
+                                ),
+                                (model_behind(LagMoving, Some("cannot start")), "unchanged", 1),
                             ]
                             for (answer, state, status) in answers {
                                 let (
@@ -1118,9 +1131,10 @@ fn a_client_that_comes_back_rejoins_the_open_revision_or_follows_a_finished_one(
                                         if let WorkloadAsk("web", None) = ask {
                                             clone(answer)
                                         } else {
-                                            Some(model_workload("api", None))
+                                            Some(model_workload("api", None, []))
                                         }
                                     },
+                                    Once(Never),
                                 )
                                 assert(code == status)
                                 region r {
@@ -1133,6 +1147,7 @@ fn a_client_that_comes_back_rejoins_the_open_revision_or_follows_a_finished_one(
                                         result.unwrap(std.json.text_field(row, "revision"))
                                             == std.hex.encode(digest),
                                     )
+                                    model_behind_shown(row, answer)
                                 }
                             }
                         }
@@ -2028,6 +2043,7 @@ fn a_host_lost_during_a_publication_leaves_its_member_unknown() {
             ))),
         ),
         Unsettled,
+        None,
     )
     region r {
         let row = result.unwrap(std.json.parse(r, line))
@@ -2042,18 +2058,88 @@ fn a_host_lost_during_a_publication_leaves_its_member_unknown() {
     assert(!string.contains(unavailable, "same command resumes"))
 }
 
-@test
-fn an_idle_created_place_is_deferred_and_a_failed_move_is_named() {
-    let (idle, idle_reason) = child_move_state(None)
-    assert(idle == "deferred")
-    assert(!string.contains(idle_reason, "failed"))
-    let (
-        failed,
-        reason,
-    ) = child_move_state(Some(FailedPhase(
-        InvalidClass,
-        "cannot start",
-        platform.operator.no_report(),
-    )))
-    assert(failed == "failed" && reason == "cannot start")
+/// The host moves the Places of a pinned class without a request of the App, so only the
+/// workload answer names one that stayed. The first class fills the report alone.
+fn model_behind(
+    first: platform.operator.PlaceLag,
+    failure: Option[String],
+) -> Option[platform.operator.Answer] {
+    let second = match failure {
+        Some(why) => Some(platform.operator.LagFailed(clone(why))),
+        None => None,
+    }
+    Some(model_workload(
+        "web",
+        None,
+        [model_rollout("first", Some(clone(first)), 8), model_rollout("second", second, 1)],
+    ))
+}
+
+/// A failed Place is named first with the code it has.
+fn model_behind_shown(row: std.json.Json, answer: Option[platform.operator.Answer]) {
+    let Some(platform.operator.WorkloadAnswer(facts)) = view answer else {
+        return
+    }
+    if list.is_empty(facts.class_rollouts) {
+        assert(option.is_none(std.json.field(row, "places")))
+        return
+    }
+    let places = option.unwrap(std.json.field(row, "places"))
+    let shown = result.unwrap(std.json.array_field(places, "behind"))
+    assert(std.json.array_len(shown) == Some(8))
+    if facts.class_rollouts[1].failed != 0 {
+        let top = option.unwrap(std.json.array_get(shown, 0))
+        assert(result.unwrap(std.json.text_field(top, "reason")) == "cannot start")
+        assert(result.unwrap(std.json.text_field(top, "key")) == "second-0")
+        assert(result.unwrap(std.json.text_field(top, "assembly")) == std.hex.encode([8u8; 32]))
+    }
+}
+
+fn model_rollout(
+    param: String,
+    lag: Option[platform.operator.PlaceLag],
+    count: u32,
+) -> platform.operator.ClassRollout {
+    let mut row = platform.operator.ClassRollout(
+        param: clone(param),
+        recipe: [6u8; 32],
+        assembly: Some([5u8; 32]),
+        moved: 0,
+        pending: 0,
+        failed: 0,
+        not_started: 0,
+        moving: 0,
+        stopped: 0,
+        behind: [],
+    )
+    let Some(why) = lag else {
+        row.moved = count
+        return take row
+    }
+    match why {
+        LagFailed(_) => {
+            row.failed = count
+        },
+        LagNotStarted(_) => {
+            row.not_started = count
+        },
+        LagMoving => {
+            row.moving = count
+        },
+        LagStopped(_) => {
+            row.stopped = count
+        },
+    }
+    for i in 0u32 .. count {
+        list.push(
+            mut row.behind,
+            platform.operator.LaggingPlace(
+                key: string.into_bytes("\(param)-\(i)"),
+                group: "place-\(param)-\(i)",
+                assembly: [8u8; 32],
+                why: clone(why),
+            ),
+        )
+    }
+    take row
 }
