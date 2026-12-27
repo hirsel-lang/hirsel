@@ -4112,7 +4112,7 @@ ordinary group of its executor.
 1. One Catalog commit checks the manager's right, the parameter and the key, marks the birth
    retired, frees its key, releases its charges, ends every grant that names it and withdraws
    its route. A new birth under the application key has a different route.
-2. The host drains a live child through `Retire(group, incarnation)`
+2. The host ends a live child through `Retire(group, incarnation)`
    (RUNNER-SPEC §14.5).
 3. The class line sets the Store disposition. With `Keep`, the detached Store stays
    and its pending triggers never run. For a Directory with `Delete`, the host records
@@ -4914,6 +4914,12 @@ read it from the same serving record. Fleet's claim protocol is specified in
   a Directory Store has the same limit until it opens, and makes progress by writing its
   Store. The launcher reports the reason as `PlaceRefused` before its end. The first start of
   a group with a seat has no such limit, because its Store is written in a bucket.
+
+  Ending a group: on `Retire` and on `Close` the launcher ends every child of the group. A child
+  that has opened its Store gets one ordinary stop, so that it finishes its calls and closes the
+  Store. If it is still there after `stall_ms`, the launcher kills it. A child that has not opened
+  a Store, or whose process has not started, may never answer a stop, so the launcher kills it at
+  once.
 
   An install start selects `Genesis` (activation 1 on an empty store) or
   `Standalone(v)` (install exactly at the next store version `v`). The check

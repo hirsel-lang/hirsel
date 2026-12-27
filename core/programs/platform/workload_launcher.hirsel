@@ -131,6 +131,8 @@ type Run {
     width: u64,
     prepare: PrepareStep,
     limit: Option[Limit],
+    // When a child that was told to stop with its group is killed.
+    stop_by: Option[u64],
     // Why this launcher stopped the helper.
     stopped: Option[String]
 }
@@ -519,6 +521,7 @@ fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Ac
                     width: 0,
                     prepare: NotPreparing,
                     limit: None,
+                    stop_by: None,
                     stopped: None,
                 ),
             )
@@ -871,6 +874,7 @@ fn limit_of(run: Run) -> Option[u64] noalloc {
 }
 
 fn limits_passed(mut l: State, mut out: List[Action]) {
+    stops_passed(mut l, mut out)
     let mut late: List[u64] = list.new()
     for (op, run) in l.runs {
         if let Some(due) = limit_of(run) {
@@ -2860,6 +2864,68 @@ fn close_admissions(mut l: State, g: launcher.Group, mut out: List[Action]) {
     }
 }
 
+// Whether a child holds an open Store, so that it runs a Runner which answers a stop.
+fn holds_store(l: State, run: Run) -> bool noalloc {
+    if let (Running, ServingMode(..) | StoreControlMode(..)) = (run.step, run.launch.mode) {
+        !supervision.awaits_open(l.supervisor, run.child)
+    } else {
+        false
+    }
+}
+
+// Ends a child whose group goes. One that has opened its Store closes it, for at most the limit
+// of a helper. Another may hang before it reaches a Runner, so it is killed at once.
+fn end_child(mut l: State, c: launcher.Child, mut out: List[Action]) {
+    let due = limit_due(l)
+    if let Some(op) = op_of(l, c) {
+        if let Some(take held) = take_run(mut l, op) {
+            let mut run = take held
+            let told = option.is_some(run.stop_by)
+            let holds = holds_store(l, run)
+            if holds && !told {
+                run.stop_by = Some(due)
+            }
+            put_run(mut l, op, take run)
+            if holds {
+                if !told {
+                    stop(mut l, c, mut out)
+                }
+                return
+            }
+        }
+    }
+    note_ordered_stop(mut l, c)
+    signal_child(mut l, c, true, mut out)
+}
+
+fn stops_passed(mut l: State, mut out: List[Action]) {
+    let mut late: List[u64] = list.new()
+    for (op, run) in l.runs {
+        if let Some(due) = run.stop_by {
+            if due <= l.now {
+                list.push(mut late, op)
+            }
+        }
+    }
+    for op in late {
+        if let Some(take held) = take_run(mut l, op) {
+            let mut run = take held
+            run.stop_by = None
+            let child = clone(run.child)
+            let gone = option.is_some(run.exit)
+            put_run(mut l, op, take run)
+            if !gone {
+                let seconds = l.stall_ms / 1000
+                list.push(
+                    mut out,
+                    Complain("a process of \(child.group.name) did not stop in \(seconds) s"),
+                )
+                signal_child(mut l, child, true, mut out)
+            }
+        }
+    }
+}
+
 pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
     let mut out: List[Action] = list.new()
     match take request {
@@ -2874,7 +2940,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             let _ = map.remove(mut l.groups, g)
             release_calls(mut l, g, Refuse(STATUS_UNAVAILABLE), mut out)
             for c in group_children(l, g) {
-                stop(mut l, c, mut out)
+                end_child(mut l, c, mut out)
             }
             release_group(mut l, g, mut out)
             tell(mut out, Closed(take g))
@@ -2890,7 +2956,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
                 move_front(mut l, g, mut out)
             }
             for c in children {
-                stop(mut l, c, mut out)
+                end_child(mut l, c, mut out)
             }
             release_group(mut l, g, mut out)
             if list.is_empty(children) {
