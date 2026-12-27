@@ -340,7 +340,9 @@ track's lowest group ID. It also evicts from that track alone to meet
 `per_track_cache_bytes`. For `cache_bytes`, it includes the incoming charge
 when choosing the nonempty track furthest over its equal share, then evicts
 that track's lowest group ID. At insertion, a group at
-`max_objects_per_group` skips the incoming object. These limits govern
+`max_objects_per_group` skips the incoming object. An object never evicts its
+own group or a newer one of its track, and a group at or below the highest
+evicted ID stays out unless it is still held. These limits govern
 caching independently of live forwarding. `RelayEvent.Evicted` reports the
 scope, track, groups and bytes (`cache_bounded_and_fetch_served`).
 The cache excludes unknown and timed-out ranges (§7.1).
@@ -423,8 +425,12 @@ reserves no payload storage (`object_bytes_and_no_preread_reserve`).
 evidence in each session. Pending writes pay for each chunk's retained
 allocation and record, plus one record per queued stream. Partial raw writes
 keep their charge. Complete handoff releases the MoQ charge, and QUIC pays
-for the backing it retains. If a write cannot fit, MoQ resets the stream with
-DELIVERY_TIMEOUT and drops its queue. The FETCH writer reports `Limit`.
+for the backing it retains. A write that needs room first drops queued objects
+past their deadline. A control or request write then drops queued object
+streams, earliest deadline first, so stale bodies can't hold it back
+(`stale_bodies_never_block_control_or_reconnect`). If a write still cannot
+fit, MoQ resets the stream with DELIVERY_TIMEOUT and drops its queue. The
+FETCH writer reports `Limit`.
 MOQ-5 deadlines still apply.
 
 `read_limits` sets `Limits.duplicate` from `place.moq.duplicate_entries`.
