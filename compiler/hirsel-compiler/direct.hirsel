@@ -593,6 +593,175 @@ fn clashes_with_operands(
     }
 }
 
+// How often a register edge between `x` and a name in the word at `slot` runs, when no name
+// there exists beside `x`. One that does leaves the word unusable.
+fn passes_in_place(
+    clash: Clash,
+    hints: Partners,
+    locs: List[machine.Loc],
+    x: u64,
+    slot: u64,
+) -> u64 {
+    let row = x * clash.words
+    let mut columns = clash.columns[x]
+    while columns != 0 {
+        let w: u64 = int.widen(int.trailing_zeros(columns))
+        columns = columns & (columns - 1)
+        let mut bits = clash.rows[row + w]
+        while bits != 0 {
+            let y = (w << 6) | int.widen::[u32, u64](int.trailing_zeros(bits))
+            bits = bits & (bits - 1)
+            if locs[y] == machine.Slot(slot) {
+                return 0
+            }
+        }
+    }
+    let mut often = 0u64
+    for i in hints.first[x] .. hints.first[x + 1] {
+        if locs[hints.names[i]] == machine.Slot(slot) {
+            often = int.saturating_add(often, hints.often[i])
+        }
+    }
+    often
+}
+
+// A register costs a name one access for each edge that passes it to or from a spilled one,
+// and sharing that one's word costs none. A name that is mostly passed along, as a loop
+// passes a value it seldom changes, stays in the word: its other uses cost an access each.
+// Marks in `settled` each name moved and the partners it joined, and returns whether any was.
+fn leave_in_place(
+    clash: Clash,
+    f: frame.Frame,
+    hints: Partners,
+    limits: Limits,
+    spill_base: u64,
+    order: List[u64],
+    fixed: List[machine.Loc],
+    mut colors: Colors,
+    mut settled: List[bool],
+) -> bool {
+    let mut moved = false
+    let mut pending: List[u64] = list.with_capacity(list.len(order))
+    for key in order {
+        list.push(mut pending, key & (MAX_NAMES - 1))
+    }
+    while let Some(x) = list.pop(mut pending) {
+        if hints.first[x] == hints.first[x + 1]
+            || fixed[x] != machine.Slot(NO_SPILL)
+            || f.homes[x] != frame.NO_HOME
+            || clash.spill[x]
+            || can_rebuild(limits, x)
+            || in_range(limits.wides, x) {
+            continue
+        }
+        // What the present home saves over a word of its own.
+        let mut most = match colors.locs[x] {
+            machine.Reg(r) => {
+                if in_bank(limits.bank, r) {
+                    continue
+                }
+                worth_of(limits, x)
+            }
+            machine.Slot(
+                at,
+            ) => int.saturating_mul(passes_in_place(clash, hints, colors.locs, x, at), 2),
+        }
+        let housed = match colors.locs[x] {
+            machine.Reg(_) => true,
+            machine.Slot(_) => false,
+        }
+        let mut best = NO_SPILL
+        for i in hints.first[x] .. hints.first[x + 1] {
+            let machine.Slot(at) = colors.locs[hints.names[i]] else {
+                continue
+            }
+            if at == best || at < spill_base || at >= spill_base + colors.spills * 8 {
+                continue
+            }
+            let saved = int.saturating_mul(passes_in_place(clash, hints, colors.locs, x, at), 2)
+            if saved > most {
+                most = saved
+                best = at
+            }
+        }
+        if best == NO_SPILL {
+            continue
+        }
+        colors.locs[x] = machine.Slot(best)
+        moved = true
+        settled[x] = true
+        if housed {
+            list.push(mut colors.unhoused, (x, unhoused_by(f, limits, false, x)))
+        }
+        for i in hints.first[x] .. hints.first[x + 1] {
+            let y = hints.names[i]
+            settled[y] = settled[y] || colors.locs[y] == machine.Slot(best)
+            list.push(mut pending, y)
+        }
+    }
+    moved
+}
+
+// The registers that `settled` names left go to the names that lose most without one: every
+// other name chooses again, and the choice stands when it costs less.
+fn color_the_rest(
+    clash: Clash,
+    f: frame.Frame,
+    regs: List[u8],
+    hints: Partners,
+    limits: Limits,
+    spill_base: u64,
+    order: List[u64],
+    fixed: List[machine.Loc],
+    settled: List[bool],
+    mut colors: Colors,
+) -> bool {
+    let mut held = clone(fixed)
+    let mut place: List[u64] = []
+    list.fill(mut place, colors.spills, NO_SPILL)
+    let mut kept = 0u64
+    let mut rest: List[u64] = list.with_capacity(list.len(order))
+    let mut lost = 0u64
+    let mut stay = 0u64
+    for key in order {
+        let x = key & (MAX_NAMES - 1)
+        let machine.Slot(at) = colors.locs[x] else {
+            list.push(mut rest, key)
+            continue
+        }
+        if settled[x] {
+            let i = (at - spill_base) / 8
+            if place[i] == NO_SPILL {
+                place[i] = spill_base + 8 * kept
+                kept += 1
+            }
+            held[x] = machine.Slot(place[i])
+            stay += worth_of(limits, x)
+            continue
+        }
+        list.push(mut rest, key)
+        if !clash.spill[x] {
+            lost += worth_of(limits, x)
+        }
+    }
+    if lost == 0 {
+        return false
+    }
+    let mut next = greedy(clash, f, regs, spill_base + 8 * kept, hints, limits, rest, held, lost)
+    if next.lost >= lost {
+        return false
+    }
+    for (x, why) in colors.unhoused {
+        if settled[x] {
+            list.push(mut next.unhoused, (x, why))
+        }
+    }
+    next.spills += kept
+    next.lost += stay
+    colors = take next
+    true
+}
+
 fn allocate_dense(
     b: ir.Body,
     live: liveness.Live,
@@ -653,7 +822,42 @@ fn allocate_dense(
         if roomy.lost < colors.lost {
             colors = take roomy
         }
-    } else if colors.lost != 0 && limits.convention == Contained && option.is_some(view notes) {
+    }
+    if colors.lost != 0
+        && !list.is_empty(hints.first)
+        && (limits.convention == X86Native || limits.convention == ArmNative) {
+        let mut settled: List[bool] = []
+        list.fill(mut settled, names, false)
+        // Each round leaves fewer names to choose for, and few bodies need a second.
+        for _ in 0u64 .. 4 {
+            if !leave_in_place(
+                clash,
+                f,
+                hints,
+                limits,
+                spill_base,
+                order,
+                locs,
+                mut colors,
+                mut settled,
+            )
+                || !color_the_rest(
+                    clash,
+                    f,
+                    regs,
+                    hints,
+                    limits,
+                    spill_base,
+                    order,
+                    locs,
+                    settled,
+                    mut colors,
+                ) {
+                break
+            }
+        }
+    }
+    if colors.lost != 0 && limits.convention == Contained && option.is_some(view notes) {
         lower.note_decision_list(
             mut notes,
             0,

@@ -91,6 +91,7 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     pk_build(b, mut w, p)
     let _ = pk_canonical(mut w, any_canon, p.depth)
     pk_elide_masks(mut w)
+    pk_plain_lookups(mut w)
     if any_canon {
         let _ = pk_elide_canonical(mut w)
     }
@@ -590,6 +591,7 @@ fn pk_name(mut w: ir.Body, op: machine.PackOp) -> ir.Callee {
     let name = match op {
         machine.PackZero => "zero",
         machine.PackOnes => "ones",
+        machine.PackPickI8 => "pick_i8",
         machine.PackSplatI64 => "splat_i64",
         machine.PackLow => "low",
         machine.PackHigh => "high",
@@ -688,8 +690,7 @@ fn pk_name(mut w: ir.Body, op: machine.PackOp) -> ir.Callee {
             | machine.PackHighI32
             | machine.PackEvenI32
             | machine.PackOddI32
-            | machine.PackLookI8
-            | machine.PackPickI8 => "join",
+            | machine.PackLookI8 => "join",
     }
     intrinsic_name(mut w, ir.cat2(machine.PACK_PREFIX, name))
 }
@@ -3811,6 +3812,117 @@ fn pk_elide_masks(mut w: ir.Body) {
     }
     if any {
         pr_remove(mut w, to, gone)
+    }
+}
+
+// The bits the word `v` stays within: a constant's own, or those a constant leaves of another.
+fn pk_word_bits(w: ir.Body, def: List[u64], consts: List[Option[u64]], v: u64) -> u64 {
+    if def[v] != PR_NONE {
+        if let ir.Binary(op: ir.BitAnd, left: x, right: y, ..) = w.insts[def[v]] {
+            return option.unwrap_or(consts[ir.value_name(x)], int.U64_MAX)
+                & option.unwrap_or(consts[ir.value_name(y)], int.U64_MAX)
+        }
+    }
+    option.unwrap_or(consts[v], int.U64_MAX)
+}
+
+// The bits every byte of the vector made by instruction `k` stays within.
+fn pk_byte_bits(w: ir.Body, def: List[u64], consts: List[Option[u64]], k: u64) -> u64 {
+    if k == PR_NONE {
+        return 255
+    }
+    let Some(op) = machine.inline_pack(w, k) else {
+        return 255
+    }
+    let ir.Call(call: c) = w.insts[k] else {
+        return 255
+    }
+    let row = w.calls[int.widen(c.id)]
+    if op == machine.PackZero {
+        return 0
+    }
+    let first = if op == machine.PackJoin
+        || op == machine.PackSplatI8
+        || op == machine.PackSplatI16
+        || op == machine.PackSplatI32
+        || op == machine.PackSplatI64 {
+        pk_word_bits(w, def, consts, pk_arg(w, row, 0))
+    } else {
+        return 255
+    }
+    let word = if op == machine.PackJoin {
+        first | pk_word_bits(w, def, consts, pk_arg(w, row, 1))
+    } else if op == machine.PackSplatI8 {
+        first & 0xff
+    } else if op == machine.PackSplatI16 {
+        first & 0xffff
+    } else if op == machine.PackSplatI32 {
+        first & 0xffffffff
+    } else {
+        first
+    }
+    let mut bits = 0u64
+    for i in 0u64 .. 8 {
+        bits = bits | ((word >> (8 * i)) & 255)
+    }
+    bits
+}
+
+// A lookup whose names a constant keeps below 16, or above 127, needs no clamp. The constant
+// may be made in any block above: its one definition reaches every use.
+fn pk_plain_lookups(mut w: ir.Body) {
+    let mut any = false
+    for k in 0u64 .. list.len(w.insts) {
+        if machine.inline_pack(w, k) == Some(machine.PackLookI8) {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return
+    }
+    let nvals: u64 = int.widen(w.values)
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut consts, nvals, None)
+    let mut def: List[u64] = ir.empty_list()
+    ir.fill(mut def, nvals, PR_NONE)
+    for k in 0u64 .. list.len(w.insts) {
+        if let ir.Const(result: r, bits: bits) = w.insts[k] {
+            consts[ir.value_name(r)] = Some(bits)
+        } else if let ir.Binary(result: r, ..) = w.insts[k] {
+            def[ir.value_name(r)] = k
+        } else if machine.inline_pack(w, k) != None {
+            let ir.Call(call: c) = w.insts[k] else {
+                continue
+            }
+            let row = w.calls[int.widen(c.id)]
+            def[ir.value_name(w.pool[int.widen(row.results.start)])] = k
+        }
+    }
+    for k in 0u64 .. list.len(w.insts) {
+        if machine.inline_pack(w, k) != Some(machine.PackLookI8) {
+            continue
+        }
+        let ir.Call(call: c) = w.insts[k] else {
+            continue
+        }
+        let at = def[pk_arg(w, w.calls[int.widen(c.id)], 1)]
+        if at == PR_NONE {
+            continue
+        }
+        let mut bits = pk_byte_bits(w, def, consts, at)
+        if machine.inline_pack(w, at) == Some(machine.PackAnd) {
+            if let ir.Call(call: masked) = w.insts[at] {
+                let row = w.calls[int.widen(masked.id)]
+                for side in 0u64 .. 2 {
+                    bits = bits & pk_byte_bits(w, def, consts, def[pk_arg(w, row, side)])
+                }
+            }
+        }
+        if bits & 0x70 == 0 {
+            let plain = pk_name(mut w, machine.PackPickI8)
+            w.calls[int.widen(c.id)].callee = plain
+        }
     }
 }
 

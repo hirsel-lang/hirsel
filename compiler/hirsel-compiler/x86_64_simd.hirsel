@@ -1147,6 +1147,219 @@ fn pack_insns_v3(
     vex_rr(mut a, pp | size, 1, false, opcode, d, l, r, imm)
 }
 
+// Operations on whole vectors that one instruction does, up to `end`: `dst` takes the lanes of
+// `left` that `order` names. The registers in `dead` held what came between.
+type LaneOrder {
+    end: u64,
+    dst: u8,
+    left: u8,
+    order: u8,
+    dead: u64,
+}
+
+// The 32-bit lanes `op` takes when both its operands are one vector.
+fn own_lanes(op: machine.PackOp) -> Option[u8] {
+    if op == machine.PackLowI32 {
+        Some(0x50)
+    } else if op == machine.PackHighI32 {
+        Some(0xFA)
+    } else if op == machine.PackEvenI32 {
+        Some(0x88)
+    } else if op == machine.PackOddI32 {
+        Some(0xDD)
+    } else if op == machine.PackLowLow {
+        Some(0x44)
+    } else if op == machine.PackHighHigh {
+        Some(0xEE)
+    } else if op == machine.PackHighLow {
+        Some(0x4E)
+    } else {
+        None
+    }
+}
+
+fn lane_order(ops: List[machine.Op], j: u64) -> Option[LaneOrder] {
+    let machine.Pack(op: op, dst: d, left: x, right: y, ..) = ops[j] else {
+        return None
+    }
+    if x != y || x < 16 || d < 16 {
+        return None
+    }
+    let first = own_lanes(op)?
+    let k = past_meta(ops, j + 1)
+    if k >= list.len(ops) {
+        return None
+    }
+    let machine.Pack(op: then, dst: to, left: l, right: r, ..) = ops[k] else {
+        return None
+    }
+    if l != d || r != d || to < 16 {
+        return None
+    }
+    let second = own_lanes(then)?
+    let mut order = 0u8
+    for i in 0u8 .. 4 {
+        let from = (second >> (2 * i)) & 3
+        order = order | (((first >> (2 * from)) & 3) << (2 * i))
+    }
+    Some(LaneOrder(
+        end: k + 1,
+        dst: to - 16,
+        left: x - 16,
+        order: order,
+        dead: reg_bit(d) & ~reg_bit(to),
+    ))
+}
+
+fn emit_lane_order(mut a: Asm, t: LaneOrder) -> Result[(), EncodeFault] {
+    if a.v3 {
+        return vex_rr(mut a, 1, 1, false, 0x70, t.dst, 0, t.left, Some(t.order))
+    }
+    vector_order(mut a, t.dst, t.left, t.order)
+}
+
+// A comparison that chooses between the two vectors it compared: `dst` is `first` where that is
+// the lesser, or the greater, and `second` everywhere else, NaN and equal zeros included. That
+// is what `minps` and `maxps` answer.
+type LanePick {
+    end: u64,
+    dst: u8,
+    first: u8,
+    second: u8,
+    wide: bool,
+    greater: bool,
+    dead: u64,
+}
+
+fn lane_pick(ops: List[machine.Op], j: u64) -> Option[LanePick] {
+    let machine.Pack(op: op, dst: mask, left: less, right: more, ..) = ops[j] else {
+        return None
+    }
+    if op != machine.PackLtF32 && op != machine.PackLtF64
+        || mask < 16
+        || less < 16
+        || more < 16
+        || less == more {
+        return None
+    }
+    // What still lies in a register: the vectors compared, the mask, and the lanes of each
+    // vector that it chose.
+    let mut low = if mask == less {
+        None
+    } else {
+        Some(less)
+    }
+    let mut high = if mask == more {
+        None
+    } else {
+        Some(more)
+    }
+    let mut held = Some(mask)
+    let mut yes: Option[(u8, bool)] = None
+    let mut no: Option[(u8, bool)] = None
+    let mut wrote = reg_bit(mask)
+    let mut at = j
+    for _ in 0u64 .. 2 {
+        at = past_meta(ops, at + 1)
+        if at >= list.len(ops) {
+            return None
+        }
+        let machine.Pack(op: next, dst: d, left: l, right: r, ..) = ops[at] else {
+            return None
+        }
+        if d < 16 {
+            return None
+        }
+        let part = if (next == machine.PackAnd || next == machine.PackAndNot) && Some(l) == held {
+            r
+        } else if next == machine.PackAnd && Some(r) == held {
+            l
+        } else {
+            return None
+        }
+        let of_high = if Some(part) == high {
+            true
+        } else if Some(part) == low {
+            false
+        } else {
+            return None
+        }
+        if low == Some(d) {
+            low = None
+        }
+        if high == Some(d) {
+            high = None
+        }
+        if held == Some(d) {
+            held = None
+        }
+        if next == machine.PackAnd {
+            if yes != None {
+                return None
+            }
+            yes = Some((d, of_high))
+        } else {
+            if no != None {
+                return None
+            }
+            no = Some((d, of_high))
+        }
+        wrote = wrote | reg_bit(d)
+    }
+    let (chosen, greater) = yes?
+    let (other, rest) = no?
+    if greater == rest || chosen == other {
+        return None
+    }
+    at = past_meta(ops, at + 1)
+    if at >= list.len(ops) {
+        return None
+    }
+    let machine.Pack(op: machine.PackOr, dst: d, left: l, right: r, ..) = ops[at] else {
+        return None
+    }
+    if d < 16 || !(l == chosen && r == other || l == other && r == chosen) {
+        return None
+    }
+    let (first, second) = if greater {
+        (more, less)
+    } else {
+        (less, more)
+    }
+    Some(LanePick(
+        end: at + 1,
+        dst: d - 16,
+        first: first - 16,
+        second: second - 16,
+        wide: op == machine.PackLtF64,
+        greater: greater,
+        dead: wrote & ~reg_bit(d),
+    ))
+}
+
+fn emit_lane_pick(mut a: Asm, t: LanePick) -> Result[(), EncodeFault] {
+    let opcode: u8 = if t.greater {
+        0x5F
+    } else {
+        0x5D
+    }
+    if a.v3 {
+        let prefix: u8 = if t.wide {
+            1
+        } else {
+            0
+        }
+        return vex_rr(mut a, prefix, 1, false, opcode, t.dst, t.first, t.second, None)
+    }
+    let mut second = t.second
+    if t.dst == second {
+        xmm_copy(mut a, 0, second)?
+        second = 0
+    }
+    xmm_copy(mut a, t.dst, t.first)?
+    vector_pair(mut a, t.wide, opcode, t.dst, second, None)
+}
+
 // Pair checked XMM versions between memory writes. A read cannot be delayed
 // across a store, even if its first use comes in a later group.
 type HalfValue =
