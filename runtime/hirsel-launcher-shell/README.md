@@ -526,8 +526,7 @@ state path.
 ### Standalone Linux catalog
 
 Use the existing pinned mode 3 `run_host_helper` path for
-`libexec/hirsel/host-run`, with the private state directory as cwd and no
-joined-worker rights. The argv words after the program name are
+`libexec/hirsel/host-run`, with the private state directory as cwd. The argv words after the program name are
 
 ```text
 STATE PORTS PLATFORM_MAIN WAITERS TLS SETTINGS
@@ -574,21 +573,22 @@ the grants' own policies, and passes it as descriptor 3 with
 `HIRSEL_SECRET_RIGHTS=<host-run pid>:3`. A grant whose name it was not given
 refuses the start.
 
-The launcher can also ask host-run to start `code_publish`, the only helper on its
-list. host-run checks the installed file against its pin and passes the value named
+The launcher can also ask host-run to start `code_publish`. host-run checks the installed file against its pin and passes the value named
 `fleet_bucket` as the set 7 writer record, in the same kind of pipe. Without that
 value the start is refused. The launcher receives neither the value nor a pipe, and
 nor does any other child.
 
-SETTINGS is `NAME=NUMBER` rows separated by `;`, or empty. One row takes text:
-`host.bucket.cred=sealed:fleet_bucket`. host-run passes SETTINGS on unread. The
+SETTINGS is `NAME=VALUE` rows separated by `;`, or empty. For a host joined to a Fleet
+(`hirsel host run --joined`) the CLI adds `host.fleet.listen=IP:PORT` and
+`host.bucket.cred=sealed:fleet_bucket` from the enrollment. host-run passes SETTINGS on unread. The
 Catalog refuses an unknown name, a repeat, or a value out of range, names the
 setting on stderr and exits 64.
 
 Select only the fixed control and operator socket names under STATE. The
 launcher supplies `HIRSEL_SERVING_PINS` from the kit. It concatenates the hex
 digests of platform_main, the compiler, assembly-worker, packed-place,
-code_publish and store_control in that order. The Catalog publishes only as that compiler.
+code_publish, store_control, fleet_janitor, certs_host and fleet_link in that order. A
+digest of zeros stands for one of the last three that the kit lacks. The Catalog publishes only as that compiler.
 
 Under the state lock, host-run checks the pinned executable and starts it with
 an empty environment in STATE as one of
@@ -597,11 +597,6 @@ an empty environment in STATE as one of
 platform_main launcher UID STATE TARGET COMPILER_SHA256 SETTINGS
 platform_main dev-launcher UID STATE TARGET COMPILER_SHA256 SETTINGS
 ```
-
-A host joined to a Fleet (`hirsel host run --joined`) starts it as
-`platform_main catalog UID LISTEN SETTINGS` instead, next to a Fleet link process.
-That form has no `workloads` process and sets no operator bounds, so a deploy through its
-own operator socket ends with "operator bounds are unavailable".
 
 The existing platform_main product grants are
 
@@ -762,22 +757,15 @@ the cases with another user's files.
 On restart the pinned join helper returns a SHA-256 digest of the verified
 receipt before its public projection. The launcher checks the digest on
 reread, the recipient, recovery key and envelope generation. Only the
-worker's `fleet_bucket` grant travels through slot 16 mode 3 to `host-run`
-on fd 7. Plain startup still uses slot 10. Only the pinned `fleet_link`
-inherits the worker pipe. Neither the ingress nor the catalog inherits it.
-The package must authorize UDP sends to the enrolled controller. For the
-bucket endpoint, host-run serves the pinned link image's Resolve rules over
-NET-11 on fd 4. It does not forward the caller's resolver environment.
+worker's `fleet_bucket` value travels through slot 16 mode 3 to `host-run`
+on fd 7, in the form that a host with its own vault uses. Plain startup still
+uses slot 10. host-run gives the value only to `code_publish` and
+`fleet_janitor`. The Fleet link gets no bucket right.
 
-After draining the old children, `host-run` starts ingress, link and catalog
-in separate leaves. The catalog accepts signed enrollment via
-`fleet_ask ready joined`. The link checks the worker identity and both catalog
-requests against the signed seed, then uses the catalog's durable incarnation
-for QUIC and the Journal session. The Journal must pass the bucket purge probe
-and deliver its stream plan before readiness can pass. The worker supervisor
-supports an empty workload inventory and refuses unsupported child operations.
-Joined readiness alone makes no claim about application failover or compute
-admission.
+A joined host then runs as any other host does. Its Catalog asks the launcher
+for the Fleet link under each new incarnation, and host-run starts the pinned
+`fleet_link` with the UDP socket on fd 3 and a stream to the Catalog on fd 6.
+The Catalog accepts the signed enrollment through `fleet_ask ready joined`.
 
 ### Verification status
 

@@ -500,7 +500,7 @@ With `proxy`, credentials cross the network unencrypted if anything but the prox
 
 ## `host.fleet.listen`
 
-Accepts an `IP:PORT` at launcher startup and has no default. Binds only with an operator socket. On an enrolled host the launcher runs the Fleet link helper `fleet_link` on this UDP address; without it the host runs no link endpoint.
+Accepts an `IP:PORT` at launcher startup and has no default. Binds only with an operator socket. The port cannot be 0. On an enrolled host the launcher runs the Fleet link helper `fleet_link` on this UDP address; without it the host runs no link endpoint. `hirsel host run --joined` takes the address from the enrollment and refuses another one.
 
 <a id="host-fleet-region"></a>
 
@@ -512,7 +512,7 @@ Sets the host's optional, case-sensitive Fleet region label for reader placement
 
 ## `host.bucket.cred`
 
-Says that the host holds the Fleet bucket's key. The only value is `sealed:fleet_bucket`: any other value, or a second row, refuses the launch by name. It has no default. The launcher never receives the key: host-run opens the sealed value `fleet_bucket` for each `code_publish` it starts, and without that value the deploy is refused with `CodeMissing`. Without this setting the catalog refuses a bucket-backed order with `NoCredentials` before recording its generation.
+Says that the host holds the Fleet bucket's key. The only value is `sealed:fleet_bucket`: any other value, or a second row, refuses the launch by name. It has no default, but `hirsel host run --joined` sets it. The launcher never receives the key: host-run opens the sealed value `fleet_bucket` for each `code_publish` it starts, and without that value the deploy is refused with `CodeMissing`. Without this setting the catalog refuses a bucket-backed order with `NoCredentials` before recording its generation.
 
 <a id="host-journal"></a>
 
