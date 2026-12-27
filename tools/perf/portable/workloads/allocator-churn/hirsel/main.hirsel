@@ -1,0 +1,233 @@
+// main TRACE CAP TOUCH check OBSERVED
+// main TRACE CAP TOUCH time [DIR]
+type Block {
+    data: Bytes,
+    size: u64
+}
+
+fn toggle(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn size_of(op: u32) -> u64 noalloc {
+    match (op >> 2) & 7 {
+        0 => 0,
+        1 => 1,
+        2 => 7,
+        3 => 16,
+        4 => 64,
+        5 => 256,
+        6 => 4096,
+        _ => 65536,
+    }
+}
+
+fn fill_to(mut data: Bytes, n: u64, i: u64) {
+    if n > list.len(data) {
+        list.fill(mut data, n - list.len(data), int.truncate(1 + i % 255))
+    }
+}
+
+// Keeps the block when at least half of it stays in use, as mi_realloc does.
+fn resize(mut b: Block, size: u64, touch: u64) {
+    let kept = order.min(list.len(b.data), order.min(size, touch))
+    let room = list.capacity(b.data)
+    if size > room {
+        list.reserve(mut b.data, size - list.len(b.data))
+    } else if size < room / 2 || size == 0 {
+        let mut next: Bytes = list.with_capacity(size)
+        list.append(mut next, list.slice(b.data, 0, kept))
+        b.data = take next
+    } else {
+        list.truncate(mut b.data, kept)
+    }
+}
+
+fn apply(mut b: Block, op: u32, i: u64, touch: u64) {
+    if op & 3 == 2 {
+        b = Block(data: list.new(), size: 0)
+        return ()
+    }
+    let size = size_of(op)
+    if op & 3 == 0 {
+        b.data = list.with_capacity(size)
+    } else {
+        resize(mut b, size, touch)
+    }
+    fill_to(mut b.data, order.min(size, touch), i)
+    b.size = size
+}
+
+fn digest(data: Bytes) -> u64 noalloc {
+    let n = list.len(data)
+    let mut h = n
+    let whole = n & ~7u64
+    let mut at = 0u64
+    while at < whole {
+        h = int.wrapping_mul(int.rotate_left(h ^ list.word_le(data, at), 29), 0x9e3779b97f4a7c15)
+        at += 8
+    }
+    if at < n {
+        let mut w = 0u64
+        for j in at .. n {
+            w = w | (int.widen(data[j]) << (8 * (j - at)))
+        }
+        h = int.wrapping_mul(int.rotate_left(h ^ w, 29), 0x9e3779b97f4a7c15)
+    }
+    h
+}
+
+fn load(d: Dir, path: String, cap: u64) -> Result[Bytes, String] waits {
+    let size = (std.dir.stat(d, path) ?=> |_| "trace").size
+    let mut raw: Bytes = list.with_capacity(size + 1)
+    std.file.read(d, mut raw, path) ?=> |_| "trace"
+    for i in 0u64 .. list.len(raw) / 4 {
+        let op: u32 = list.word_le(raw, 4 * i)
+        if int.widen(op >> 5) >= cap || op & 3 == 3 {
+            return Error("operation \(i)")
+        }
+    }
+    Ok(take raw)
+}
+
+fn checked(
+    d: Dir,
+    path: String,
+    trace: Bytes,
+    mut blocks: List[Block],
+    mut held: List[bool],
+    touch: u64,
+) -> Result[(), String] waits {
+    let mut out = std.file.open(d, path, Write) ?=> |_| "observations"
+    let mut row: Bytes = list.with_capacity(1048576)
+    let mut live = 0u32
+    let mut total = 0u64
+    for i in 0u64 .. list.len(trace) / 4 {
+        let op: u32 = list.word_le(trace, 4 * i)
+        let at: u64 = int.widen(op >> 5)
+        let frees = op & 3 == 2
+        if held[at] == (op & 3 == 0) {
+            return Error("slot at \(i)")
+        }
+        let before = blocks[at].size
+        let old = if frees {
+            digest(blocks[at].data)
+        } else {
+            0
+        }
+        apply(mut blocks[at], op, i, touch)
+        let size = blocks[at].size
+        if list.capacity(blocks[at].data) < size {
+            return Error("capacity at \(i)")
+        }
+        total = total - before + size
+        held[at] = !frees
+        if op & 3 == 0 {
+            live += 1
+        } else if frees {
+            live -= 1
+        }
+        list.put_word_le(mut row, total)
+        list.put_word_le(mut row, live)
+        if frees {
+            list.put_word_le(mut row, (int.truncate(before) : u32))
+            list.put_word_le(mut row, old)
+        } else {
+            list.put_word_le(mut row, (int.truncate(size) : u32))
+            list.put_word_le(mut row, digest(blocks[at].data))
+        }
+        if list.len(row) + 24 > 1048576 || 4 * (i + 1) == list.len(trace) {
+            std.file.write_all(mut out, row) ?=> |_| "observations"
+            list.clear(mut row)
+        }
+    }
+    std.file.close(take out) ?=> |_| "observations"
+    Ok(())
+}
+
+fn churn(trace: Bytes, mut blocks: List[Block], touch: u64) {
+    for i in 0u64 .. list.len(trace) / 4 {
+        let op: u32 = list.word_le(trace, 4 * i)
+        apply(mut blocks[int.widen(op >> 5)], op, i, touch)
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let Some(text) = args.get(argv, at) else {
+        return Error("TRACE CAP TOUCH check|time ...")
+    }
+    let n: u64 = int.parse(text) ?=> |_| "number"
+    Ok(n)
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout, err: Stderr) -> Result[(), String] waits {
+    let Some(path) = args.get(argv, 0) else {
+        return Error("TRACE CAP TOUCH check|time ...")
+    }
+    let cap = number(argv, 1)?
+    let touch = number(argv, 2)?
+    let trace = load(d, path, cap)?
+    let mut blocks: List[Block] = list.with_capacity(cap)
+    let mut held: List[bool] = list.with_capacity(cap)
+    for _ in 0u64 .. cap {
+        list.push(mut blocks, Block(data: list.new(), size: 0))
+        list.push(mut held, false)
+    }
+    if args.get(argv, 3) == Some("check") {
+        let Some(to) = args.get(argv, 4) else {
+            return Error("OBSERVED")
+        }
+        checked(d, to, trace, mut blocks, mut held, touch)?
+    } else {
+        for i in 0u64 .. list.len(trace) / 4 {
+            let op: u32 = list.word_le(trace, 4 * i)
+            held[int.widen(op >> 5)] = op & 3 != 2
+        }
+        if let Some(dir) = args.get(argv, 4) {
+            toggle(d, dir, "enable\n")?
+        }
+        let start = host.mono_ns(c)
+        churn(trace, mut blocks, touch)
+        let ns = host.mono_ns(c) - start
+        if let Some(dir) = args.get(argv, 4) {
+            toggle(d, dir, "disable\n")?
+        }
+        stderr.write(err, "ns=\(ns)\n") ?=> |_| "stderr"
+    }
+    let mut live = 0u64
+    let mut total = 0u64
+    let mut all = 0u64
+    for i in 0u64 .. cap {
+        if held[i] {
+            live += 1
+            total += blocks[i].size
+            all = int.wrapping_add(int.wrapping_mul(all ^ digest(blocks[i].data), 0x100000001b3), i)
+        }
+    }
+    stdout.write(out, "ops=\(list.len(trace) / 4) live=\(live) bytes=\(total) digest=\(all)\n")
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, c, out, err) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
