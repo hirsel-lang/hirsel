@@ -259,7 +259,7 @@ fn file_seq(db: Db) -> u64 {
             DirJournal(directory) => journal.segment_seq(directory),
             ObjectJournal(obj) => (obj.ops.segment_seq)(obj.state),
         },
-        _ => 1,
+        MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => 1,
     }
 }
 
@@ -269,7 +269,7 @@ fn file_end(db: Db) -> u64 {
             DirJournal(directory) => journal.segment_end(directory),
             ObjectJournal(obj) => (obj.ops.segment_end)(obj.state),
         },
-        _ => 72,
+        MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => 72,
     }
 }
 
@@ -279,7 +279,7 @@ fn segment_created(db: Db) -> bool {
             DirJournal(directory) => journal.segment_created(directory),
             ObjectJournal(_) => true,
         },
-        _ => true,
+        MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => true,
     }
 }
 
@@ -289,7 +289,7 @@ fn segment_prev_end(db: Db) -> u64 {
             DirJournal(directory) => journal.segment_prev_end(directory),
             ObjectJournal(_) => 0,
         },
-        _ => 0,
+        MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => 0,
     }
 }
 
@@ -370,7 +370,7 @@ fn journal_try_receive_written(state: DiskState) -> Result[journal.WriteNotice, 
         DirJournal(directory) => match journal.try_receive_written(directory) {
             Ok(notice) => Ok(notice),
             Error(Empty) => Error(Empty),
-            Error(_) => Error(Closed),
+            Error(Closed | Capacity(..)) => Error(Closed),
         },
         ObjectJournal(obj) => (obj.ops.try_receive_written)(obj.state),
     }
@@ -400,7 +400,7 @@ fn try_journal_receive(state: DiskState) -> Result[JournalAck, ReceiveError] {
         DirJournal(directory) => match conn.try_receive(journal.dir_acks(directory)) {
             Ok(ack) => Ok(dir_ack(ack)),
             Error(Empty) => Error(Empty),
-            Error(_) => Error(Closed),
+            Error(Closed | Capacity(..)) => Error(Closed),
         },
         ObjectJournal(obj) => (obj.ops.try_receive_ack)(obj.state),
     }
@@ -409,9 +409,10 @@ fn try_journal_receive(state: DiskState) -> Result[JournalAck, ReceiveError] {
 // Under §12.11.10 ("Tickets at the latch"), every outstanding ticket of an
 // attached Db ends `Undecided` when its stream latches (even under Superseded).
 fn durable_latch_error(take e: Error) -> Error {
-    match take e {
-        Latched(_) => Undecided,
-        other => other,
+    if let Latched(_) = view e {
+        Undecided
+    } else {
+        take e
     }
 }
 
@@ -498,7 +499,9 @@ fn handoff(
             DirJournal(directory) => journal.group_sealed(directory),
             ObjectJournal(_) => false,
         },
-        _ => fail("store: a disk store is required"),
+        MemoryDb
+            | store.CheckedMemoryDb(..)
+            | store.OverlayDb(..) => fail("store: a disk store is required"),
     }
     if sealed {
         let sequence = db.frame_seq
@@ -759,7 +762,11 @@ fn journal_ack(mut db: Db, take ack: JournalAck) -> Result[(), Error] {
     let acknowledged = match ack {
         Journaled(n, _) => Some(n),
         ObjectAck(ObjectJournaled(n, _, _)) => Some(n),
-        _ => None,
+        store.Journaled(..)
+            | store.Broken(..)
+            | store.ObjectAck(
+                object_writer.ObjectJournaled(..) | object_writer.ObjectBroken(..),
+            ) => None,
     }
     if let Some(n) = acknowledged {
         record_wait_ack(db, n)
@@ -845,7 +852,7 @@ fn submit_ready_group(mut db: Db) -> Result[(), Error] {
                 },
                 ObjectJournal(_) => None,
             },
-            _ => None,
+            MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => None,
         }
     ) else {
         return Ok(())
@@ -975,7 +982,7 @@ fn note_journal_failure[T](mut db: Db, reply: Result[T, Error]) {
 fn journal_poison(db: Db) -> Option[IoError] {
     match view db.mode {
         DiskDb(state) => queue_accounting(state).poison,
-        _ => None,
+        MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => None,
     }
 }
 
@@ -1079,16 +1086,24 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
     let mut owned = take db
     let mut failure: Option[Error] = None
     let finish = match view owned.tend.flight {
-        Some(CutFlight(work: WorkInstall(..), ..)) => true,
-        Some(held) => held.commit_pin && cut_emitted(held.work),
+        Some(held) => {
+            if let CutFlight(work: WorkInstall(..), ..) = held {
+                true
+            } else {
+                held.commit_pin && cut_emitted(held.work)
+            }
+        },
         None => false,
     }
     if finish && cut_directory && !owned.skip_test_teardown && result.is_ok(healthy(owned)) {
         match finish_closing_cut(mut owned) {
             Ok(()) => (),
-            Error(Full(_)) if result.is_ok(healthy(owned)) => (),
             Error(take problem) => {
-                failure = Some(take problem)
+                if let Full(_) = view problem && (result.is_ok(healthy(owned))) {
+                    ()
+                } else {
+                    failure = Some(take problem)
+                }
             },
         }
     }
@@ -1116,7 +1131,7 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
                     }
                 },
             },
-            _ => CloseNone,
+            MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => CloseNone,
         }
         match action {
             CloseAttached(
@@ -1134,9 +1149,12 @@ fn close_with_disk(take db: Db, parks: bool, cut_directory: bool) -> Result[(), 
                 && result.is_ok(healthy(owned)) {
                 match cut_install(mut owned, NoHolderChange) {
                     Ok(_) => (),
-                    Error(Full(_)) if result.is_ok(healthy(owned)) => (),
                     Error(take e) => {
-                        failure = Some(take e)
+                        if let Full(_) = view e && (result.is_ok(healthy(owned))) {
+                            ()
+                        } else {
+                            failure = Some(take e)
+                        }
                     },
                 }
             },
@@ -1223,7 +1241,7 @@ fn acknowledge_groups(mut db: Db) -> Result[(), Error] {
     loop forever {
         let pending = match db.mode {
             DiskDb(state) => try_journal_receive(state),
-            _ => return Ok(()),
+            MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => return Ok(()),
         }
         match take pending {
             Ok(take ack) => journal_ack(mut db, take ack) ?=> durable_latch_error,

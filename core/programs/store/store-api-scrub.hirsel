@@ -413,8 +413,13 @@ pub fn scrub_step(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error] wa
     let stepped = scrub_attempt(mut tour, budget)
     match stepped {
         Ok(_) => scrub_owed(tour, None),
-        Error(Poisoned(_)) => (),
-        Error(problem) => scrub_owed(tour, Some(types.owed_cause(problem))),
+        Error(problem) => {
+            if let Poisoned(_) = problem {
+                ()
+            } else {
+                scrub_owed(tour, Some(types.owed_cause(problem)))
+            }
+        },
     }
     stepped
 }
@@ -441,27 +446,34 @@ fn scrub_attempt(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error] wai
             }
             match scrub_next(mut tour, mut spent) {
                 Ok(()) => (),
-                Error(Corrupt(take fault)) => {
-                    types.capacity(list.try_reserve(mut faults, 1))?
-                    list.push(mut faults, take fault)
-                    scrub_mark_damaged(tour)
-                    scrub_finish_pack(mut tour)?
+                Error(take problem) => {
+                    if let Corrupt(_) = view problem {
+                        let Corrupt(take fault) = take problem else {
+                            fail("unreachable")
+                        }
+                        types.capacity(list.try_reserve(mut faults, 1))?
+                        list.push(mut faults, take fault)
+                        scrub_mark_damaged(tour)
+                        scrub_finish_pack(mut tour)?
+                    } else if let Unsupported(kind) = view problem {
+                        let path = manifest.paged_pack_path(tour.packs[tour.position].seq)?
+                        types.capacity(list.try_reserve(mut faults, 1))?
+                        list.push(
+                            mut faults,
+                            Fault(file: take path, offset: tour.at, why: Kind(kind)),
+                        )
+                        scrub_mark_damaged(tour)
+                        scrub_finish_pack(mut tour)?
+                    } else if let Remote(NotFound) = view problem {
+                        // The tour's lease keeps a listed pack object from reclaim,
+                        // so a missing one is lost, and its live frames need new
+                        // names as a damaged pack's do.
+                        scrub_mark_damaged(tour)
+                        return Error(Lost)
+                    } else {
+                        return Error(take problem)
+                    }
                 },
-                Error(Unsupported(kind)) => {
-                    let path = manifest.paged_pack_path(tour.packs[tour.position].seq)?
-                    types.capacity(list.try_reserve(mut faults, 1))?
-                    list.push(mut faults, Fault(file: take path, offset: tour.at, why: Kind(kind)))
-                    scrub_mark_damaged(tour)
-                    scrub_finish_pack(mut tour)?
-                },
-                Error(Remote(NotFound)) => {
-                    // The tour's lease keeps a listed pack object from reclaim,
-                    // so a missing one is lost, and its live frames need new
-                    // names as a damaged pack's do.
-                    scrub_mark_damaged(tour)
-                    return Error(Lost)
-                },
-                Error(take problem) => return Error(take problem),
             }
         } else {
             if scrub_covered(tour, list.len(tour.packs) + tour.seg_position) {
@@ -470,24 +482,29 @@ fn scrub_attempt(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error] wai
             }
             match scrub_next_segment(mut tour, mut spent) {
                 Ok(()) => (),
-                Error(Corrupt(take fault)) => {
-                    types.capacity(list.try_reserve(mut faults, 1))?
-                    list.push(mut faults, take fault)
-                    scrub_mark_segment_damaged(tour)
-                    scrub_finish_segment(mut tour)?
+                Error(take problem) => {
+                    if let Corrupt(_) = view problem {
+                        let Corrupt(take fault) = take problem else {
+                            fail("unreachable")
+                        }
+                        types.capacity(list.try_reserve(mut faults, 1))?
+                        list.push(mut faults, take fault)
+                        scrub_mark_segment_damaged(tour)
+                        scrub_finish_segment(mut tour)?
+                    } else if let Unsupported(kind) = view problem {
+                        let seq = tour.segments[tour.seg_position].0
+                        let path = manifest.journal_path(seq, "")?
+                        types.capacity(list.try_reserve(mut faults, 1))?
+                        list.push(
+                            mut faults,
+                            Fault(file: take path, offset: tour.seg_at, why: Kind(kind)),
+                        )
+                        scrub_mark_segment_damaged(tour)
+                        scrub_finish_segment(mut tour)?
+                    } else {
+                        return Error(take problem)
+                    }
                 },
-                Error(Unsupported(kind)) => {
-                    let seq = tour.segments[tour.seg_position].0
-                    let path = manifest.journal_path(seq, "")?
-                    types.capacity(list.try_reserve(mut faults, 1))?
-                    list.push(
-                        mut faults,
-                        Fault(file: take path, offset: tour.seg_at, why: Kind(kind)),
-                    )
-                    scrub_mark_segment_damaged(tour)
-                    scrub_finish_segment(mut tour)?
-                },
-                Error(take problem) => return Error(take problem),
             }
         }
     }
@@ -532,7 +549,7 @@ fn scrub_finish_pack(mut tour: Scrub) -> Result[(), Error] waits {
             scrub_close_io(mut tour, input)
             format.close_scrub_input(take input)?
         },
-        _ => (),
+        store.Closed | store.SegmentInput(..) => (),
     }
     tour.remaining -= 1
     tour.position += 1
@@ -565,11 +582,12 @@ fn scrub_index_units(mut tour: Scrub, dir: Dir) -> Result[(), Error] waits {
             tour.units_read = true
             Ok(())
         },
-        Error(Corrupt(take fault)) => {
-            tour.units_read = true
-            Error(Corrupt(take fault))
+        Error(take problem) => {
+            if let Corrupt(_) = view problem {
+                tour.units_read = true
+            }
+            Error(take problem)
         },
-        Error(take problem) => Error(take problem),
     }
 }
 
@@ -678,11 +696,13 @@ fn scrub_next_index(mut tour: Scrub, mut spent: u64) -> Result[(), Error] waits 
     }
     let width = match unit {
         Some(found) if found.start == at => found.width,
-        _ => order.min(next - at, SCRUB_GAP),
+        None | Some(..) => order.min(next - at, SCRUB_GAP),
     }
     let raw = match tour.input {
         IndexInput(mut input) => manifest.scrub_prefix(mut input, path, at, width, mut spent)?,
-        _ => fail("store: scrub has no open index file"),
+        store.Closed
+            | store.PackInput(..)
+            | store.SegmentInput(..) => fail("store: scrub has no open index file"),
     }
     if let Some(found) = unit {
         if found.start == at {
@@ -815,7 +835,7 @@ fn scrub_next_segment(mut tour: Scrub, mut spent: u64) -> Result[(), Error] wait
     let at = tour.seg_at
     let checked = match tour.input {
         SegmentInput(mut reading) => manifest.scrub_segment_frame(mut reading, at, mut spent),
-        _ => return Error(Lost),
+        store.Closed | store.IndexInput(..) | store.PackInput(..) => return Error(Lost),
     }
     if let Some(end) = checked? {
         tour.seg_at = end
@@ -956,7 +976,7 @@ fn scrub_next(mut tour: Scrub, mut spent: u64) -> Result[(), Error] waits {
         PackInput(
             mut reading,
         ) => manifest.scrub_frame(mut reading, frames, payload_bytes, at, mut spent),
-        _ => return Error(Lost),
+        store.Closed | store.IndexInput(..) | store.SegmentInput(..) => return Error(Lost),
     }
     if let Some(end) = checked? {
         tour.at = end
@@ -985,15 +1005,13 @@ fn scrub_open(
     }
     match host.open(dir, path, ReadDevice) {
         Ok(take file) => Ok((take file, Direct)),
-        Error(
-            Other(code),
-        ) if code
-            == host
-                .DEVICE_READ_UNAVAILABLE => Ok((
-            host.open(dir, path, Read) ?=> Io,
-            BufferedFallback,
-        )),
-        Error(e) => Error(Io(e)),
+        Error(e) => {
+            if let Other(code) = e && (code == host.DEVICE_READ_UNAVAILABLE) {
+                Ok((host.open(dir, path, Read) ?=> Io, BufferedFallback))
+            } else {
+                Error(Io(e))
+            }
+        },
     }
 }
 

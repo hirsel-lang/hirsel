@@ -109,8 +109,13 @@ fn read_scrub_history(d: Dir, id: StoreId) -> Result[Option[ScrubHistory], Error
 fn read_scrub_record(d: Dir, id: StoreId) -> Result[Option[ScrubRecord], Error] waits {
     let mut file = match host.open(d, "SCRUB", Read) {
         Ok(take opened) => take opened,
-        Error(NotFound) => return Ok(None),
-        Error(problem) => return Error(Io(problem)),
+        Error(problem) => {
+            if let NotFound = problem {
+                return Ok(None)
+            } else {
+                return Error(Io(problem))
+            }
+        },
     }
     let size = manifest.disk_io(host.stat_file(mut file))?.size
     if size < 72u64 || size > manifest.SCRUB_HISTORY_FILE_LIMIT {
@@ -242,7 +247,7 @@ fn scrub_save(
         Ok(Some(take existing)) if existing.history.next_round < 18446744073709551615u64 => {
             (clone(existing.history), existing.reads, existing.read_bytes)
         },
-        _ => (empty_scrub_history(), 0u64, 0u64),
+        Ok(None | Some(..)) | Error(..) => (empty_scrub_history(), 0u64, 0u64),
     }
     if !scrub_history_ordered(history, now_ms) {
         history = empty_scrub_history()
@@ -462,7 +467,7 @@ fn new_scrub_pacer(db: Db, now_ms: u64, config: ScrubConfig) -> Result[ScrubPace
 pub fn scrub_pacer_status(pacer: ScrubPacer, now_ms: u64) -> ScrubStatus {
     let (active, checked, estimated_bytes, faults) = match view pacer.phase {
         Running(tour, _) => (true, tour.scrub.checked, tour.estimated_bytes, tour.faults),
-        _ => (false, pacer.last_checked, 0u64, pacer.last_faults),
+        store.Idle(..) | store.Stopped => (false, pacer.last_checked, 0u64, pacer.last_faults),
     }
     let overdue = now_ms < pacer.observed_ms
         || int.saturating_sub(now_ms, pacer.deadline_from) > pacer.config.target_ms
@@ -503,7 +508,7 @@ pub fn scrub_pacer_step(
     }
     let stopped = match view pacer.phase {
         Stopped => true,
-        _ => false,
+        store.Idle(..) | store.Running(..) => false,
     }
     if !stopped && now_ms < pacer.observed_ms {
         pacer.next_due_ms = now_ms
@@ -515,7 +520,9 @@ pub fn scrub_pacer_step(
     }
     let rechecking = match view pacer.phase {
         Idle(RecheckRanges(_)) | Running(_, Some(_)) => true,
-        _ => false,
+        store.Idle(store.FullTour | store.ResumeTour(..) | store.RecheckRanges(..))
+            | store.Running(_, None | Some(..))
+            | store.Stopped => false,
     }
     if rechecking && int.saturating_sub(now_ms, pacer.deadline_from) >= pacer.config.target_ms {
         pacer.phase = Idle(FullTour)
@@ -568,7 +575,7 @@ pub fn scrub_pacer_step(
             pacer.last_generation = Some(started.generation)
             let check = match take start {
                 RecheckRanges(take ranges) => Some(take ranges),
-                _ => None,
+                store.FullTour | store.ResumeTour(..) => None,
             }
             (
                 ActiveTour(
@@ -661,9 +668,15 @@ pub fn scrub_pacer_step(
     let repair = if found != 0 {
         match scrub_repair(mut db) {
             Ok(ticket) => ticket,
-            Error(Poisoned(e)) => return Error(Poisoned(e)),
-            Error(_) if pacer.config.max_rate_bps == 0 => None,
-            Error(take problem) => return Error(take problem),
+            Error(take problem) => {
+                if let Poisoned(e) = view problem {
+                    return Error(Poisoned(e))
+                } else if let _ = view problem && (pacer.config.max_rate_bps == 0) {
+                    None
+                } else {
+                    return Error(take problem)
+                }
+            },
         }
     } else {
         None

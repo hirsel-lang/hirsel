@@ -62,8 +62,13 @@ cold fn retry_inline_stopped(
                     call.attempts -= 1
                     Ok(RetryInlineContinue(take call))
                 },
-                Error(Full(problem)) => Ok(RetryInlineRefused(problem)),
-                Error(take problem) => Error(take problem),
+                Error(take problem) => {
+                    if let Full(problem) = view problem {
+                        Ok(RetryInlineRefused(problem))
+                    } else {
+                        Error(take problem)
+                    }
+                },
             }
         },
         AttemptLatched(AttemptMiss(HydrateCheckpoint)) => {
@@ -90,7 +95,13 @@ cold fn retry_inline_stopped(
                 MissParked(id) => Ok(RetryInlineParked(id)),
             }
         },
-        _ => fail("store: expected a retryable attempt"),
+        pager.AttemptRunning(..)
+            | pager.AttemptLatched(
+                pager.AttemptMiss(..)
+                    | pager.AttemptFold(..)
+                    | pager.AttemptPinLimit(..)
+                    | pager.AttemptAllocation(..),
+            ) => fail("store: expected a retryable attempt"),
     }
 }
 
@@ -160,7 +171,13 @@ fn drive_inline_in_session[R, A](
             AttemptLatched(
                 AttemptAllocation(problem),
             ) => return Ok(InlineDecided(Over(Refused(Allocation(problem))))),
-            _ => (),
+            pager.AttemptRunning(..)
+                | pager.AttemptLatched(
+                    pager.AttemptMiss(..)
+                        | pager.AttemptFold(..)
+                        | pager.AttemptPinLimit(..)
+                        | pager.AttemptAllocation(..),
+                ) => (),
         }
         if let Some(offered) = remaining {
             count_rerun(mut db, offered - unused)
@@ -168,7 +185,17 @@ fn drive_inline_in_session[R, A](
             if unused == 0 {
                 let site = match staged {
                     Over(Stopped(limit)) => limit.site,
-                    _ => core.unknown_site(),
+                    txn.Over(
+                        store.Committed(..)
+                            | store.Aborted(..)
+                            | store.Failed(..)
+                            | store.Refused(..)
+                            | store.Stopped(..),
+                    )
+                        | txn.Ran(..)
+                        | txn.DraftError(..)
+                        | txn.Latched
+                        | txn.DriftStop(..) => core.unknown_site(),
                 }
                 return Ok(InlineDecided(Over(Stopped(OutOfTime(
                     steps: option.unwrap(steps),
@@ -412,31 +439,34 @@ fn stage_resident[R, A](
                     true,
                     body,
                 )
-                match take result {
-                    CheckedDraft(Prepared(take value, take draft)) => {
-                        let mut prepared = take draft
-                        match prepare_writer_pages(
-                            db,
-                            head.roots,
-                            scratch.track,
-                            None,
-                            pins,
-                            mut prepared,
-                        ) {
-                            Ok(()) => (),
-                            Error(
-                                Full(problem),
-                            ) => return CheckedDraft(RolledBack(Refused(problem))),
-                            Error(take problem) => return CheckedDraft(DraftFault(take problem)),
-                        }
-                        match frame_draft(db, head.roots.collections, ci, false, take prepared) {
-                            Ok(take framed) => CheckedDraft(Prepared(take value, take framed)),
-                            Error(
-                                problem,
-                            ) => CheckedDraft(RolledBack(Refused(Allocation(problem)))),
-                        }
-                    },
-                    take other => take other,
+                if let CheckedDraft(Prepared(_, _)) = view result {
+                    let CheckedDraft(Prepared(take value, take draft)) = take result else {
+                        fail("unreachable")
+                    }
+                    let mut prepared = take draft
+                    match prepare_writer_pages(
+                        db,
+                        head.roots,
+                        scratch.track,
+                        None,
+                        pins,
+                        mut prepared,
+                    ) {
+                        Ok(()) => (),
+                        Error(take problem) => {
+                            if let Full(problem) = view problem {
+                                return CheckedDraft(RolledBack(Refused(problem)))
+                            } else {
+                                return CheckedDraft(DraftFault(take problem))
+                            }
+                        },
+                    }
+                    match frame_draft(db, head.roots.collections, ci, false, take prepared) {
+                        Ok(take framed) => CheckedDraft(Prepared(take value, take framed)),
+                        Error(problem) => CheckedDraft(RolledBack(Refused(Allocation(problem)))),
+                    }
+                } else {
+                    take result
                 }
             },
         )
@@ -454,19 +484,25 @@ fn stage_resident[R, A](
             None => Over(Failed(Raised(take cs))),
         },
         Ok(Ok(Untouched(take value))) => Ran(RanSkipped(take value, take seen)),
-        Ok(Ok(CheckedDraft(Prepared(take value, take draft)))) => {
-            let Some(scratch) = view db.writer_scratch.scratch else {
-                fail("store: writer scratch missing")
+        Ok(Ok(CheckedDraft(take other))) => {
+            if let Prepared(_, _) = view other {
+                let Prepared(take value, take draft) = take other else {
+                    fail("unreachable")
+                }
+                let Some(scratch) = view db.writer_scratch.scratch else {
+                    fail("store: writer scratch missing")
+                }
+                Ran(txn.prepared_into_ran(
+                    ci,
+                    take value,
+                    take draft,
+                    Some(take seen),
+                    Some(view scratch.prepared),
+                ))
+            } else {
+                txn.finish_stage(ci, take other, take seen)
             }
-            Ran(txn.prepared_into_ran(
-                ci,
-                take value,
-                take draft,
-                Some(take seen),
-                Some(view scratch.prepared),
-            ))
         },
-        Ok(Ok(CheckedDraft(take other))) => txn.finish_stage(ci, take other, take seen),
     }
 }
 
@@ -775,7 +811,7 @@ fn store_read_cache(db: Db) -> Option[Latest[pages.CheckpointReadCache]] {
             Some(lazy) => Some(latest.handle(lazy.read_cache)),
             None => None,
         },
-        _ => None,
+        MemoryDb | store.CheckedMemoryDb(..) | store.OverlayDb(..) => None,
     }
 }
 
@@ -856,11 +892,11 @@ fn frame_served(
     ci: CallInfo,
     take staged: Finished[Bytes, ServeReply],
 ) -> Finished[Bytes, ServeReply] {
-    match take staged {
-        Prepared(
-            take value,
-            take prepared,
-        ) => match frame_draft(
+    if let Prepared(_, _) = view staged {
+        let Prepared(take value, take prepared) = take staged else {
+            fail("unreachable")
+        }
+        match frame_draft(
             db,
             pages.holder_heads(db.holders)[0].roots.collections,
             ci,
@@ -874,8 +910,9 @@ fn frame_served(
                 value: StoreFailure(Full(Allocation(problem))),
                 ticket: None,
             ))),
-        },
-        take other => take other,
+        }
+    } else {
+        take staged
     }
 }
 
@@ -935,9 +972,10 @@ fn draft_call_with(
                 Ok(())
             }
             if let Error(take failure) = take result {
-                staged = match take failure {
-                    Full(problem) => RolledBack(Refused(problem)),
-                    take problem => DraftFault(take problem),
+                staged = if let Full(problem) = view failure {
+                    RolledBack(Refused(problem))
+                } else {
+                    DraftFault(take failure)
                 }
             }
             CallDraft(finished: take staged, track: take track)
@@ -1147,9 +1185,10 @@ fn run_ordered_in_turn_once(
                     Ok(())
                 }
                 if let Error(take failure) = take result {
-                    staged = match take failure {
-                        Full(problem) => RolledBack(Refused(problem)),
-                        take problem => DraftFault(take problem),
+                    staged = if let Full(problem) = view failure {
+                        RolledBack(Refused(problem))
+                    } else {
+                        DraftFault(take failure)
                     }
                 }
                 (take staged, txn.tx_track_issued(track))
@@ -1266,7 +1305,10 @@ fn run_ordered_in_turn_once(
             if option.is_some(span) {
                 let tag = match view stop {
                     Conflict(_) => Conflict,
-                    _ => Stopped,
+                    store.Raised(..)
+                        | store.OutOfSteps(..)
+                        | store.OutOfBytes(..)
+                        | store.ReplyMax(..) => Stopped,
                 }
                 end_attempt(take span, tag, 0u64)
             }
@@ -1278,7 +1320,27 @@ fn run_ordered_in_turn_once(
             }
             OrderedBefore(take problem)
         },
-        _ => fail("store: missing staged ordered reply"),
+        store.Committed(..)
+            | store.Aborted(
+                Undone(
+                    value: store.KeptReply(..) | store.StoreFailure(..) | store.BodyStop(..),
+                    ticket: _,
+                ),
+            )
+            | store.Failed(store.Raised(..) | store.Conflict(..) | store.Drift(..))
+            | store.Refused(
+                store.Journal(..)
+                    | store.Resident(..)
+                    | store.Allocation(..)
+                    | store.Cache(..)
+                    | store.Slots(..)
+                    | store.Pins(..)
+                    | store.Register(..)
+                    | store.OpeningShare(..)
+                    | store.Workspace(..)
+                    | store.Lanes(..),
+            )
+            | store.Stopped(..) => fail("store: missing staged ordered reply"),
     }
 }
 
@@ -1393,7 +1455,15 @@ fn checkpoint_demand_bytes(state: pager.TieredTouchSet) -> u64 {
             state.touched_bytes,
             16 + format.tiered_frame_id(miss.target).logical,
         ),
-        _ => state.touched_bytes,
+        pager.AttemptRunning(..)
+            | pager.AttemptLatched(
+                pager.AttemptMiss(
+                    pager.PackDemand(..) | pager.CheckpointDemand(..) | pager.HydrateCheckpoint,
+                )
+                    | pager.AttemptFold(..)
+                    | pager.AttemptPinLimit(..)
+                    | pager.AttemptAllocation(..),
+            ) => state.touched_bytes,
     }
 }
 
@@ -1516,7 +1586,7 @@ fn look_with_session[R](
                 if unused == 0 {
                     let site = match looked {
                         Stopped(limit, _) => limit.site,
-                        _ => core.unknown_site(),
+                        Seen(..) | store.Failed(..) | store.Refused(..) => core.unknown_site(),
                     }
                     return Ok(Stopped(OutOfTime(steps: total, site: site), list.new()))
                 }
@@ -2023,11 +2093,15 @@ fn execute_draft[R, A](
                 start.resident,
             )
             match take decision {
-                BodyReady(
-                    Ok(take value),
-                    true,
-                ) if skip_untouched && txn.untouched_body(state) => return Untouched(take value),
                 BodyReady(take value, returned_ok) => {
+                    if returned_ok && skip_untouched && txn.untouched_body(state) {
+                        if let Ok(_) = view value {
+                            let Ok(take ok_value) = take value else {
+                                fail("unreachable")
+                            }
+                            return Untouched(take ok_value)
+                        }
+                    }
                     match txn.seal_prepared(
                         mut state,
                         base,
@@ -2046,8 +2120,13 @@ fn execute_draft[R, A](
                             }
                             Prepared(take value, take prepared)
                         },
-                        Error(Full(problem)) => RolledBack(Refused(problem)),
-                        Error(take problem) => DraftFault(take problem),
+                        Error(take problem) => {
+                            if let Full(problem) = view problem {
+                                RolledBack(Refused(problem))
+                            } else {
+                                DraftFault(take problem)
+                            }
+                        },
                     }
                 },
                 OutOfRoom(problem) => RolledBack(Refused(problem)),
