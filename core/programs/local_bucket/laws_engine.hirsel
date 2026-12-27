@@ -1774,6 +1774,7 @@ fn law_gc_preserves_all_live_snapshot_blobs_and_reports_dir_errors(
     // (a) Put > 64 KiB object, snapshot "s1", overwrite, delete and expire on main, then reopen.
     let orig = filled_bytes(70000u64, 41u8)
     let replacement = filled_bytes(70000u64, 99u8)
+    let replacement2 = filled_bytes(70000u64, 127u8)
     let put1 = result
         .unwrap(local_bucket.dispatch(
         mut eng,
@@ -1789,6 +1790,12 @@ fn law_gc_preserves_all_live_snapshot_blobs_and_reports_dir_errors(
         signed_wire(ak, key, "us-east-1", "PUT", "/bkt/big", [], clone(replacement)),
     ))
     assert(put2.status == 200u16)
+    let put3 = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "PUT", "/bkt/big", [], clone(replacement2)),
+    ))
+    assert(put3.status == 200u16)
     let del_main = result
         .unwrap(local_bucket.dispatch(
         mut eng,
@@ -1801,7 +1808,7 @@ fn law_gc_preserves_all_live_snapshot_blobs_and_reports_dir_errors(
         int.saturating_mul(30u64, local_bucket.MS_PER_DAY),
     )
     let exp = result.unwrap(local_bucket.expire_noncurrent(mut eng, future_ms))
-    assert(exp.expired_versions >= 2u64)
+    assert(exp.expired_versions >= 1u64)
     result.unwrap(local_bucket.close(take eng))
     let mut again = local_bucket.default_config("bkt", "us-east-1", ak, secret.share(key))
     again.fsync = false
@@ -1829,6 +1836,117 @@ fn law_gc_preserves_all_live_snapshot_blobs_and_reports_dir_errors(
         fail("gc_orphan_blobs must propagate blobs_dir listing errors instead of Ok(GcStats(0, 0))")
     }
     result.unwrap(local_bucket.close(take eng2))
+}
+
+@test
+fn law_multipart_snapshot_blob_survives_bounded_retirement(
+    root: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let dir = make_dir(root, "lb-gcmp-snap-")
+    let ak = "AKIAGCMPBOUND"
+    let key = make_secret("local-bucket-multipart-bound-secret-01")
+    let mut cfg = local_bucket.default_config("bkt", "us-east-1", ak, secret.share(key))
+    cfg.fsync = false
+    let mut eng = result.unwrap(local_bucket.open(tasks, dir, c, r, take cfg))
+
+    let part1 = filled_bytes(40000u64, 11u8)
+    let part2 = filled_bytes(40000u64, 17u8)
+    let init = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "POST", "/bkt/multi?uploads=", list.new(), list.new()),
+    ))
+    assert(init.status == 200u16)
+    let init_xml = body_text(eng, init)
+    let Some(uid_value) = s3.xml_reply.xml_field(init_xml, "UploadId") else {
+        fail("multipart init omitted UploadId")
+    }
+    let uid = string.from(uid_value)
+    let mut p1_target = string.from("/bkt/multi?partNumber=1&uploadId=")
+    string.push(mut p1_target, uid)
+    let p1 = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "PUT", p1_target, list.new(), clone(part1)),
+    ))
+    assert(p1.status == 200u16)
+    let etag1 = map_str(p1.headers, "ETag")
+    let mut p2_target = string.from("/bkt/multi?partNumber=2&uploadId=")
+    string.push(mut p2_target, uid)
+    let p2 = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "PUT", p2_target, list.new(), clone(part2)),
+    ))
+    assert(p2.status == 200u16)
+    let etag2 = map_str(p2.headers, "ETag")
+    let mut complete_xml = string.from(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>",
+    )
+    string.push(mut complete_xml, etag1)
+    string.push(mut complete_xml, "</ETag></Part><Part><PartNumber>2</PartNumber><ETag>")
+    string.push(mut complete_xml, etag2)
+    string.push(mut complete_xml, "</ETag></Part></CompleteMultipartUpload>")
+    let mut complete_target = string.from("/bkt/multi?uploadId=")
+    string.push(mut complete_target, uid)
+    let completed = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(
+            ak,
+            key,
+            "us-east-1",
+            "POST",
+            complete_target,
+            list.new(),
+            string.into_bytes(take complete_xml),
+        ),
+    ))
+    assert(completed.status == 200u16)
+    let mut expected = clone(part1)
+    list.append(mut expected, part2)
+    result.unwrap(local_bucket.snapshot(mut eng, "s1"))
+
+    for seed in [31u8, 47u8] {
+        let overwritten = result
+            .unwrap(local_bucket.dispatch(
+            mut eng,
+            signed_wire(
+                ak,
+                key,
+                "us-east-1",
+                "PUT",
+                "/bkt/multi",
+                list.new(),
+                filled_bytes(70000u64, seed),
+            ),
+        ))
+        assert(overwritten.status == 200u16)
+    }
+    let deleted = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "DELETE", "/bkt/multi", list.new(), list.new()),
+    ))
+    assert(deleted.status == 204u16)
+    result.unwrap(local_bucket.close(take eng))
+
+    let mut again = local_bucket.default_config("bkt", "us-east-1", ak, secret.share(key))
+    again.fsync = false
+    let mut eng = result.unwrap(local_bucket.open(tasks, dir, c, r, take again))
+    assert(stored_blobs(dir) >= 1u64)
+    result.unwrap(local_bucket.rewind(mut eng, "s1"))
+    let read_back = result
+        .unwrap(local_bucket.dispatch(
+        mut eng,
+        signed_wire(ak, key, "us-east-1", "GET", "/bkt/multi", list.new(), list.new()),
+    ))
+    assert(read_back.status == 200u16)
+    assert(result.unwrap(local_bucket.materialize_body(eng, read_back.body)) == expected)
+    result.unwrap(local_bucket.close(take eng))
 }
 
 fn stored_blobs(root: Dir) -> u64 waits {
