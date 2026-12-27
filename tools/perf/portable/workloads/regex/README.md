@@ -26,7 +26,7 @@ matches the empty string. All alternatives have leftmost-first semantics.
 | pcre-partitions | A failing nested repetition enumerates partitions before the other branch succeeds |
 | compile-branches | Compile the twelve alternatives repeatedly and search with the final program |
 
-Hirsel uses the public API of [regex](https://github.com/hirsel-lang/regex/tree/e530d4b0e18a9203a9680fc56fc3a90b6a005353).
+Hirsel uses the public API of [regex](https://github.com/hirsel-lang/regex/tree/adbd1515e04bf44da526dd94a53e85271bb354c0).
 The store root in `hirsel/hirsel.hdata` pins the library packed from this
 commit, including its Unicode dependency. To check selection, a separate
 diagnostic build counted entries to `dfa_search` in both directions, cache
