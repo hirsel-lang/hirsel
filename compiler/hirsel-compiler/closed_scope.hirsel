@@ -3,6 +3,15 @@ type CaptureLayout: plain {
     payload: Fixed,
 }
 
+// What one field of a scoped environment points at: a captured local, or the field `index` of
+// one. A body that names only fields of a scoped record leaves the rest of it to its owner.
+type FramePart: plain {
+    key: u32,
+    index: u32,
+    ty: u32,
+    written: bool,
+}
+
 fn owned_callable(c: check.Checked, t: u32) -> bool {
     if let Some(scope) = types.callable_scope(c.tys, t) {
         return types.owning_scope(scope)
@@ -81,6 +90,181 @@ fn field_carrier(ids: Indices, t: u32) -> u32 {
     }
 }
 
+// The local at the root of a place, and the outermost field of it that the place is in.
+fn place_field(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+) -> Option[(u32, u32)] {
+    let mut cur = x
+    let mut index = check.NONE
+    loop {
+        let i: u64 = int.widen(cur.index)
+        if c.kind[i] == check.LOCAL {
+            return Some((c.target[i], index))
+        }
+        let shape = source.syntax.expr(m, cur)
+        if let Index(base: b, ..) = shape {
+            cur = b
+            continue
+        }
+        let Field(base: b, ..) = shape else {
+            return None
+        }
+        if c.kind[i] != check.FIELD && c.kind[i] != check.VIEW_FIELD {
+            return None
+        }
+        index = c.target[i]
+        cur = b
+    }
+}
+
+// The locals and fields a body writes, or matches with a pattern that may.
+fn written_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    nodes: check.BodyNodes,
+) -> Map[(u32, u32), bool] {
+    let mut out: Map[(u32, u32), bool] = map.new()
+    let mut places: List[source.syntax.ExprId] = ir.empty_list()
+    for s in nodes.stmts {
+        if let Assign(target: x, ..) = m.stmts[int.widen(s)] {
+            ir.push(mut places, x)
+        }
+    }
+    for k in nodes.args {
+        let a = m.args[int.widen(k)]
+        if a.mode != source.syntax.PLAIN && a.mode != source.syntax.VIEW {
+            ir.push(mut places, a.value)
+        }
+    }
+    let mut lends = false
+    for p in nodes.pats {
+        if let Bind(
+            mutable: true,
+            ..,
+        ) = source.syntax.pattern_of(m, source.syntax.PatId(index: p)) {
+            lends = true
+        }
+    }
+    for e in nodes.exprs {
+        let shape = source.syntax.expr(m, source.syntax.ExprId(index: e))
+        if let Moved(mode: mode, operand: x, ..) = shape && mode == source.syntax.TAKE {
+            ir.push(mut places, x)
+        } else if let Match(subject: x, ..) | For(iter: x, ..) = shape && lends {
+            ir.push(mut places, x)
+        }
+    }
+    for x in places {
+        if let Some(at) = place_field(m, c, x) {
+            ir.map_insert(mut out, at, true)
+        }
+    }
+    take out
+}
+
+// The fields of the captured scoped record `key` that a body names, or `None` when it uses the
+// record in any other way.
+fn named_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    nodes: check.BodyNodes,
+    written: Map[(u32, u32), bool],
+    key: u32,
+) -> Option[List[FramePart]] {
+    let t = c.local_ty[int.widen(key)]
+    if c.local_binding[int.widen(key)] == check.Immutable || !scoped_record(m, c, t) {
+        return None
+    }
+    let mut parts: List[FramePart] = ir.empty_list()
+    let mut whole = 0u64
+    for e in nodes.exprs {
+        let i: u64 = int.widen(e)
+        if c.kind[i] == check.LOCAL && c.target[i] == key {
+            whole += 1
+        }
+        if c.kind[i] == check.CLOSURE {
+            let inner = view c.lifted[int.widen(c.target[i])]
+            if owned_callable(c, inner.ty) && list.contains(inner.captures, key) {
+                return None
+            }
+        }
+    }
+    for e in nodes.exprs {
+        let i: u64 = int.widen(e)
+        if c.kind[i] != check.FIELD && c.kind[i] != check.VIEW_FIELD {
+            continue
+        }
+        let Field(base: b, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) else {
+            continue
+        }
+        let at: u64 = int.widen(b.index)
+        if c.kind[at] != check.LOCAL || c.target[at] != key {
+            continue
+        }
+        whole -= 1
+        let (index, ty) = (c.target[i], c.types[i])
+        let mut known = empty_type(ty)
+        for p in parts {
+            known = known || p.index == index
+        }
+        if known {
+            continue
+        }
+        let changed = option.is_some(ir.map_get(written, (key, index)))
+        if ty == types.UNIQUE
+            || option.is_some(types.callable_parts(c.tys, ty))
+            || held_payload(c, ty) != types.NO_TYPE
+            || changed && views_by_address(m, c, t, 0, index, ty) {
+            return None
+        }
+        ir.push(mut parts, FramePart(key: key, index: index, ty: ty, written: changed))
+    }
+    if whole != 0 || option.is_some(ir.map_get(written, (key, check.NONE))) {
+        return None
+    }
+    Some(take parts)
+}
+
+// Every field of the environment of a scoped literal, in order.
+fn frame_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    literal: check.Lifted,
+) -> List[FramePart] {
+    let mut out: List[FramePart] = ir.empty_list()
+    let mut split = false
+    for key in literal.captures {
+        split = split
+            || ids.normal
+                && c.local_binding[int.widen(key)] != check.Immutable
+                && scoped_record(m, c, c.local_ty[int.widen(key)])
+    }
+    let nodes = if split {
+        check.written_nodes(m, literal.body)
+    } else {
+        check.bare_nodes(0)
+    }
+    let written = written_fields(m, c, nodes)
+    for key in literal.captures {
+        let t = field_carrier(ids, c.local_ty[int.widen(key)])
+        if empty_type(t) {
+            continue
+        }
+        if split {
+            if let Some(take parts) = named_fields(m, c, ids, nodes, written, key) {
+                ir.extend(mut out, parts)
+                continue
+            }
+        }
+        let changed = list.contains(literal.writes, key)
+        ir.push(mut out, FramePart(key: key, index: check.NONE, ty: t, written: changed))
+    }
+    take out
+}
+
 fn capture_layout(
     m: source.syntax.Module,
     c: check.Checked,
@@ -109,14 +293,10 @@ fn capture_layout(
         ir.map_insert(mut ids.environments, lift, frame)
         return Ok(())
     }
-    let mut carried: List[u32] = ir.empty_list()
-    for key in literal.captures {
-        let t = field_carrier(ids, c.local_ty[int.widen(key)])
-        if empty_type(t) {
-            continue
-        }
+    let parts = frame_parts(m, c, ids, literal)
+    for part in parts {
+        let t = part.ty
         include_type(m, c, mut ids, t)?
-        ir.push(mut carried, t)
         // A normal frame points at a captured plain fn or StaticFn through its code row.
         if ids.normal && types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) {
             scope_signature(c, mut ids, t)?
@@ -129,13 +309,14 @@ fn capture_layout(
             scalar_pointer(m, c, mut ids, t)?
         }
     }
-    let fields = list.len(carried)
+    let fields = list.len(parts)
     if fields == 0 {
+        ir.map_insert(mut ids.frames, lift, take parts)
         return Ok(())
     }
     let layout = scope_record(mut ids, fields * 8, fields * 8, ir.narrow(fields), 4)
     for k in 0u64 .. fields {
-        let t = carried[k]
+        let t = parts[k].ty
         let row = match frame_code(c, ids, t) {
             Some(LayoutRow(r)) => r,
             Some(Synthetic(_)) => 0u32,
@@ -147,6 +328,7 @@ fn capture_layout(
     }
     ir.put_byte(mut ids.tables, 0u8)
     ir.map_insert(mut ids.environments, lift, CaptureLayout(row: layout.row, payload: layout))
+    ir.map_insert(mut ids.frames, lift, take parts)
     Ok(())
 }
 
@@ -234,16 +416,21 @@ fn make_closure(
             env
         } else {
             let home = declared_slot(mut w, frame.row, frame.payload.size)
-            let mut slot_index = 0u64
-            for k in 0u64 .. list.len(literal.captures) {
-                let key = literal.captures[k]
-                let t = field_carrier(ids, c.local_ty[int.widen(key)])
-                if empty_type(t) {
+            let Some(parts) = map.get(ids.frames, lift) else {
+                return Error(Unbound(lift))
+            }
+            for field_index in 0u64 .. list.len(parts) {
+                let FramePart(key: key, index: index, ty: t, ..) = parts[field_index]
+                let from = local(w, key)?
+                if index != check.NONE {
+                    let at = field_place(c, ids, mut w, from, 0, index, t)?
+                    let row = pointee(c, ids, t)?
+                    let ptr = address_of(mut w, at, row)
+                    let field = pointer_field(mut w, 2, home, field_index, row)
+                    write(mut w, field, ptr)
                     continue
                 }
-                let field_index = slot_index
-                slot_index += 1
-                let value = local(w, key)?
+                let value = from
                 // A normal frame holds a captured plain fn value itself.
                 if let Some(row) = frame_code(c, ids, t) {
                     let field = pointer_field_ref(mut w, 2, home, field_index, row)
@@ -483,6 +670,9 @@ fn frame_code(c: check.Checked, ids: Indices, t: u32) -> Option[RowRef] {
     code_row(ids, t)
 }
 
+// Marks a captured record of which the environment holds only fields.
+const FIELDS_HELD: u32 = 0xc0000000
+
 fn open_captures(
     c: check.Checked,
     ids: Indices,
@@ -513,16 +703,20 @@ fn open_captures(
         }
         return Ok(())
     }
-    let mut slot_index = 0u64
-    for k in 0u64 .. list.len(literal.captures) {
-        let key = literal.captures[k]
-        let t = field_carrier(ids, c.local_ty[int.widen(key)])
-        if empty_type(t) {
-            bind_row(mut w.outer, key, check.NONE)
-            continue
+    for key in literal.captures {
+        // A record held by its fields has no place of its own.
+        let whole = if empty_type(c.local_ty[int.widen(key)]) {
+            check.NONE
+        } else {
+            FIELDS_HELD | key
         }
-        let field_index = slot_index
-        slot_index += 1
+        bind_row(mut w.outer, key, whole)
+    }
+    let Some(parts) = map.get(ids.frames, lift) else {
+        return Ok(())
+    }
+    for field_index in 0u64 .. list.len(parts) {
+        let FramePart(key: key, index: index, ty: t, ..) = parts[field_index]
         if let Some(row) = frame_code(c, ids, t) {
             let field = pointer_field_ref(mut w, 1, env, field_index, row)
             let code = pointer_ref(mut w, row)
@@ -536,6 +730,15 @@ fn open_captures(
         emit_inst(mut w, source.closed_ops.Load(base, field, 0))
         // The frame points at this local for as long as the closure lives.
         let _ = ir.map_remove(mut w.pointers, base)
+        if index != check.NONE {
+            let at = if option.is_some(declared(c, ids, t)) {
+                declared_place(mut w, 1, base, row)
+            } else {
+                place(mut w, 1, base, None, t)?
+            }
+            ir.map_insert(mut w.held_fields, (FIELDS_HELD | key, index), at)
+            continue
+        }
         let value = if option.is_some(declared(c, ids, t)) {
             if c.local_binding[int.widen(key)] != check.Immutable {
                 declared_place(mut w, 1, base, row)
