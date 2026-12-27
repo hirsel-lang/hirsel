@@ -81,31 +81,21 @@ pub const CUT_STAGE_STEP_MS: u64 = 250
 
 pub const CUT_STAGE_STEP_OBJECTS: u64 = 16
 
-fn cut_dir_client(mut c: Control, fleet: Bytes, at: CutGeneration) -> Option[s3.Client] waits {
+fn cut_dir_client(mut c: Control, fleet: Bytes, at: CutGeneration) -> Option[PoolClient] {
     let root = clone(c.heads.root)?
     let Ok(dir) = store.cut_pool_base(root.prefix, fleet) else {
         return None
     }
     let base = store.cut_dir_root(dir, at.tenant, at.key, at.generation)
-    let mut client = match replace(mut c.heads.turn, None) {
-        Some(take held) => take held,
-        None => start_root_client(c)?,
-    }
-    let _ = s3.set_prefix(mut client, take base)
-    Some(take client)
+    take_pool_client(mut c, take base)
 }
 
-fn cut_client(mut c: Control, fleet: Bytes) -> Option[s3.Client] waits {
+fn cut_client(mut c: Control, fleet: Bytes) -> Option[PoolClient] {
     let root = clone(c.heads.root)?
     let Ok(base) = store.cut_pool_base(root.prefix, fleet) else {
         return None
     }
-    let mut client = match replace(mut c.heads.turn, None) {
-        Some(take held) => take held,
-        None => start_root_client(c)?,
-    }
-    let _ = s3.set_prefix(mut client, take base)
-    Some(take client)
+    take_pool_client(mut c, take base)
 }
 
 /// Must commit before copying any cut objects; call `cut_pin_flip` once all objects exist.
@@ -231,8 +221,14 @@ pub fn cut_pin_flip(
     let mut client = take held
     let dir = store.cut_dir_root("", staged.tenant, staged.key, staged.generation)
     let listed = cut_list(mut client, dir)
-    return_turn_client(mut c, take client)
-    let found = listed ?=> |_| CutStorage
+    return_pool_client(mut c, take client)
+    let found = match take listed {
+        Ok(take found) => take found,
+        Error(e) => {
+            cut_bucket_failed(mut c, "LIST", e)
+            return Error(CutStorage)
+        },
+    }
     let mut total = 0u64
     for name in names {
         let mut full = clone(dir)
@@ -303,18 +299,22 @@ pub fn cut_pin_flip(
     Ok(())
 }
 
-fn cut_list(mut client: s3.Client, dir: String) -> Result[Map[String, u64], s3.Error] waits {
+fn cut_bucket_failed(mut c: Control, method: String, e: s3.Error) {
+    platform.bucket_failed(mut c.failures, "staged cut \(method) (\(s3.error_text(e)))", 0, None)
+}
+
+fn cut_list(mut client: PoolClient, dir: String) -> Result[Map[String, u64], s3.Error] waits {
     let mut found: Map[String, u64] = map.new()
     let mut after = string.new()
     loop {
         let mut page: List[s3.Entry] = list.new()
         let got = s3.list(
-            mut client,
+            mut client.held,
             mut page,
             dir,
             after,
             1000u32,
-            s3.deadline_after_ms(client, HEAD_OP_MS),
+            s3.deadline_after_ms(client.held, HEAD_OP_MS),
         )?
         for item in page {
             let mut name = string.new()
@@ -395,54 +395,6 @@ fn cut_pin_ended(row: CutPin, deadline_ms: u64, now_ms: u64) -> bool {
     }
 }
 
-fn cut_pins_erase_with(
-    mut client: s3.Client,
-    doomed: List[CutGeneration],
-    budget: u64,
-    mut round: GcRound,
-) -> List[String] waits {
-    let mut kept: List[String] = list.new()
-    for d in doomed {
-        if round.deleted >= budget {
-            break
-        }
-        let dir = store.cut_dir_root("", d.tenant, d.key, d.generation)
-        let found = match cut_list(mut client, dir) {
-            Ok(take found) => take found,
-            Error(e) => {
-                gc_failed(mut round, "LIST", dir, e)
-                continue
-            },
-        }
-        for (name, _) in found {
-            if round.deleted >= budget {
-                break
-            }
-            if !gc_erase(mut client, mut round, name) {
-                list.push(mut kept, clone(name))
-            }
-        }
-    }
-    take kept
-}
-
-pub fn cut_pins_erase(
-    mut c: Control,
-    fleet: Bytes,
-    doomed: List[CutGeneration],
-    budget: u64,
-) -> Result[u64, MoveError] waits {
-    let Some(take held) = cut_client(mut c, fleet) else {
-        return Ok(0u64)
-    }
-    let mut client = take held
-    let mut round = gc_round()
-    let _ = cut_pins_erase_with(mut client, doomed, budget, mut round)
-    return_turn_client(mut c, take client)
-    gc_report(mut c, round)
-    Ok(round.deleted)
-}
-
 pub const PACK_GC_LISTS_PER_S: u64 = 10
 
 const PACK_GC_WORKER_BYTES: u64 = 8388608
@@ -465,10 +417,10 @@ fn gc_round() -> GcRound {
     GcRound(deleted: 0, aborted: 0, frozen: list.new(), failed: 0, failure: None)
 }
 
-fn gc_failed(mut round: GcRound, method: String, key: String, e: s3.Error) {
+fn gc_failed(mut round: GcRound, method: String, key: String, why: String) {
     round.failed += 1
     if option.is_none(round.failure) {
-        round.failure = Some("\(method) \(key) \(s3.error_text(e))")
+        round.failure = Some("\(method) \(key) \(why)")
     }
 }
 
@@ -482,14 +434,14 @@ fn gc_report(mut c: Control, round: GcRound) {
     }
 }
 
-fn gc_erase(mut client: s3.Client, mut round: GcRound, key: String) -> bool waits {
+fn gc_erase(mut client: PoolClient, mut round: GcRound, key: String) -> bool waits {
     round.deleted += 1
-    match s3.erase(mut client, key, s3.deadline_after_ms(client, HEAD_OP_MS)) {
+    match s3.erase(mut client.held, key, s3.deadline_after_ms(client.held, HEAD_OP_MS)) {
         Ok(()) => true,
         Error(e) => if let NotFound = e {
             true
         } else {
-            gc_failed(mut round, "DELETE", key, e)
+            gc_failed(mut round, "DELETE", key, s3.error_text(e))
             false
         },
     }
@@ -579,7 +531,9 @@ fn gc_cut_inventory(
 }
 
 fn gc_marks_with(
-    mut client: s3.Client,
+    mut places: s3.Client,
+    mut pool_client: PoolClient,
+    mut round: GcRound,
     root: s3.Bucket,
     fleet: Bytes,
     pins: Map[(u64, Bytes), GcSource],
@@ -596,25 +550,32 @@ fn gc_marks_with(
         }
         if !marks.frozen {
             let place_bucket = platform.fleet_place_bucket(root, place)
-            let _ = s3.set_prefix(mut client, clone(place_bucket.prefix))
+            let _ = s3.set_prefix(mut places, clone(place_bucket.prefix))
             let reached = match view source {
                 GcServing => match store.pool_reach(
-                    mut client,
-                    s3.deadline_after_ms(client, HEAD_OP_MS),
+                    mut places,
+                    s3.deadline_after_ms(places, HEAD_OP_MS),
                 ) {
                     Ok(Reached(take r)) => Some(take r),
-                    Ok(Tombstoned) | Error(_) => None,
+                    Ok(Tombstoned) | Error(NotFound) | Error(Remote(NotFound)) => None,
+                    Error(e) => {
+                        gc_failed(mut round, "READ", "\(place_bucket.prefix)head", store.refusal_text(e))
+                        None
+                    },
                 },
-                GcRetired(
-                    retired,
-                ) => result
-                    .ok(store.pool_reach_retired(
-                    mut client,
+                GcRetired(retired) => match store.pool_reach_retired(
+                    mut places,
                     retired.pair,
                     retired.receipt_digest,
                     retired.receipt_len,
                     HEAD_OP_MS,
-                )),
+                ) {
+                    Ok(take r) => Some(take r),
+                    Error(_) => {
+                        gc_failed(mut round, "READ", place_bucket.prefix, "retirement history")
+                        None
+                    },
+                },
                 GcUncertain => None,
             }
             match reached {
@@ -647,20 +608,23 @@ fn gc_marks_with(
             marks.frozen = true
             if let Some(id) = store.restore_point_cut(row.point) {
                 let dir = store.cut_dir_root(cut_dir_base, at.tenant, at.key, at.generation)
-                let _ = s3.set_prefix(mut client, take dir)
+                let _ = s3.set_prefix(mut pool_client.held, clone(dir))
                 let reached = store.cut_reach(
-                    mut client,
+                    mut pool_client.held,
                     id,
                     take pool,
                     row.budget_bytes,
                     CUT_STAGE_MAX_OBJECTS,
                     HEAD_OP_MS,
                 )
-                if let Ok(names) = reached {
-                    marks.frozen = false
-                    for (name, _) in names {
-                        map.insert(mut marks.names, clone(name), ())
-                    }
+                match reached {
+                    Ok(names) => {
+                        marks.frozen = false
+                        for (name, _) in names {
+                            map.insert(mut marks.names, clone(name), ())
+                        }
+                    },
+                    Error(_) => gc_failed(mut round, "READ", dir, "staged cut"),
                 }
             }
         }
@@ -733,12 +697,6 @@ fn gc_sighting(kind: u8, key: String) -> Bytes {
     take row
 }
 
-fn gc_retry(mut sweep: GcSweep, take row: Bytes, now_ms: u64, grace_ms: u64) {
-    let due = int.saturating_sub(now_ms, grace_ms)
-    let first = option.unwrap_or(option.copied(map.get(sweep.before, row)), due)
-    map.insert(mut sweep.after, take row, first)
-}
-
 fn gc_note(mut sweep: GcSweep, take row: Bytes, now_ms: u64, grace_ms: u64) {
     if map.contains(sweep.after, row) {
         return
@@ -771,16 +729,16 @@ fn gc_due_batch(mut sweep: GcSweep) -> List[Bytes] {
 }
 
 fn gc_attempt(
-    mut client: s3.Client,
+    mut client: PoolClient,
     mut round: GcRound,
     row: Bytes,
     pack_base: String,
     cut_base: String,
 ) -> Result[bool, MoveError] waits {
     if row[0u64] == b'c' {
-        let _ = s3.set_prefix(mut client, clone(cut_base))
+        let _ = s3.set_prefix(mut client.held, clone(cut_base))
     } else {
-        let _ = s3.set_prefix(mut client, clone(pack_base))
+        let _ = s3.set_prefix(mut client.held, clone(pack_base))
     }
     let body = list.slice(row, 1, list.len(row))
     if row[0u64] == b'm' {
@@ -788,16 +746,16 @@ fn gc_attempt(
         let (key, upload_id) = std.codec.decode(codec, body) ?=> |_| Storage
         round.aborted += 1
         let aborted = s3.abort_multipart_upload(
-            mut client,
+            mut client.held,
             key,
             upload_id,
-            s3.deadline_after_ms(client, HEAD_OP_MS),
+            s3.deadline_after_ms(client.held, HEAD_OP_MS),
         )
         if let Error(e) = aborted {
             if let NotFound = e {
                 return Ok(true)
             }
-            gc_failed(mut round, "ABORT", key, e)
+            gc_failed(mut round, "ABORT", key, s3.error_text(e))
             return Ok(false)
         }
         return Ok(true)
@@ -893,7 +851,6 @@ fn reap_cut_index(c: Control, mut db: store.Db) -> Result[(), MoveError] waits {
 
 type PackGcJob: send {
     fleet: Bytes,
-    doomed: List[CutGeneration],
     pins: Map[(u64, Bytes), GcSource],
     pinned_cuts: List[(CutGeneration, CutPin)],
     owned_cuts: Map[String, ()],
@@ -914,19 +871,21 @@ type PackGcDone: send {
 type PackGcWorker {
     jobs: Sender[PackGcJob],
     results: Receiver[PackGcDone],
-    workers: Option[s3.Workers],
+    workers: (Option[s3.Workers], Option[s3.Workers]),
     task: Task[()],
     busy: bool
 }
 
+type PackGcRequests: send { places: s3.Requests, pools: s3.Requests }
+
 fn pack_gc_s3_work(
-    mut client: s3.Client,
+    mut places: s3.Client,
+    mut client: PoolClient,
     root: s3.Bucket,
     take job: PackGcJob,
 ) -> Result[(GcRound, GcSweep, u64), MoveError] waits {
     let PackGcJob(
         fleet: take fleet,
-        doomed: take doomed,
         pins: take pins,
         pinned_cuts: take pinned_cuts,
         owned_cuts: take owned_cuts,
@@ -941,9 +900,15 @@ fn pack_gc_s3_work(
     let mut tokens = tokens_milli
     let mut round = gc_round()
     let cut_base = store.cut_pool_base(root.prefix, fleet) ?=> |_| Storage
-    let _ = s3.set_prefix(mut client, clone(cut_base))
-    let kept = cut_pins_erase_with(mut client, doomed, max_deletes, mut round)
-    let pools = gc_marks_with(mut client, root, fleet, pins, pinned_cuts)?
+    let pools = gc_marks_with(
+        mut places,
+        mut client,
+        mut round,
+        root,
+        fleet,
+        pins,
+        pinned_cuts,
+    )?
     for (hex, marks) in pools {
         if marks.frozen {
             list.push(mut round.frozen, clone(hex))
@@ -962,19 +927,16 @@ fn pack_gc_s3_work(
         partial: list.new(),
         due: list.new(),
         last_attempted: take last_attempted,
-        budget: int.saturating_sub(max_deletes, round.deleted),
+        budget: max_deletes,
     )
-    for key in kept {
-        gc_retry(mut sweep, gc_sighting(b'c', key), now_ms, grace_ms)
-    }
     let pack_base = store.pack_pool_base(root.prefix, fleet) ?=> |_| Storage
-    let _ = s3.set_prefix(mut client, clone(pack_base))
+    let _ = s3.set_prefix(mut client.held, clone(pack_base))
     if let Error(e) = gc_packs(mut client, pools, mut sweep, now_ms, grace_ms) {
-        gc_failed(mut round, "LIST", "packs", e)
+        gc_failed(mut round, "LIST", "packs", s3.error_text(e))
         list.push(mut sweep.partial, b'p')
     }
     gc_uploads(mut client, pools, mut sweep, mut round, now_ms, grace_ms)
-    let _ = s3.set_prefix(mut client, clone(cut_base))
+    let _ = s3.set_prefix(mut client.held, clone(cut_base))
     gc_rowless_cuts_with(mut client, owned_cuts, mut tokens, mut sweep, mut round, now_ms, grace_ms)
     for row in gc_due_batch(mut sweep) {
         let removed = gc_attempt(mut client, mut round, row, pack_base, cut_base)?
@@ -988,15 +950,17 @@ fn pack_gc_s3_work(
 
 fn pack_gc_worker_task(
     take root: s3.Bucket,
-    take requests: s3.Requests,
+    take requests: PackGcRequests,
     take jobs: Receiver[PackGcJob],
     take results: Sender[PackGcDone],
     take wake: Option[Sender[()]],
 ) waits {
-    let mut client = s3.attach(take requests, None)
+    let PackGcRequests(places: take place_requests, pools: take pool_requests) = take requests
+    let mut places = s3.attach(take place_requests, None)
+    let mut client = PoolClient(held: s3.attach(take pool_requests, None))
     while let Ok(take job) = channel.receive(jobs) {
         let tokens_milli = job.tokens_milli
-        let done = match pack_gc_s3_work(mut client, root, take job) {
+        let done = match pack_gc_s3_work(mut places, mut client, root, take job) {
             Ok(
                 (take round, take sweep, left),
             ) => PackGcDone(ran: Some((take round, take sweep)), tokens_milli: left),
@@ -1036,7 +1000,7 @@ fn pack_gc_prepare(
     now_ms: u64,
     clock: Option[Clock],
 ) -> Result[PackGcJob, MoveError] waits {
-    let doomed = cut_pins_expire(c, mut db, now_ms)?
+    let _ = cut_pins_expire(c, mut db, now_ms)?
     reap_cut_index(c, mut db)?
     let pins = pack_gc_pins(c, db)?
     let (take pinned_cuts, take owned_cuts) = gc_cut_inventory(c, db)?
@@ -1044,7 +1008,6 @@ fn pack_gc_prepare(
     refill(mut c.gc_lists, now_ms)
     Ok(PackGcJob(
         fleet: clone(fleet),
-        doomed: take doomed,
         pins: take pins,
         pinned_cuts: take pinned_cuts,
         owned_cuts: take owned_cuts,
@@ -1066,17 +1029,23 @@ fn pack_gc_run(
     let Some(root) = clone(c.heads.root) else {
         return Ok(gc_round())
     }
-    let mut client = match replace(mut c.heads.turn, None) {
+    let mut places = match replace(mut c.heads.turn, None) {
         Some(take held) => take held,
         None => {
             let Some(take started) = start_root_client(c) else {
-                return Ok(gc_round())
+                return Error(NoHead)
             }
             take started
         },
     }
-    let ran = pack_gc_s3_work(mut client, root, take job)
-    return_turn_client(mut c, take client)
+    let Some(take held) = replace(mut c.heads.pool, None) else {
+        return_turn_client(mut c, take places)
+        return Error(NoHead)
+    }
+    let mut client = take held
+    let ran = pack_gc_s3_work(mut places, mut client, root, take job)
+    return_turn_client(mut c, take places)
+    return_pool_client(mut c, take client)
     let (take round, take sweep, tokens_left) = ran?
     c.gc_lists.tokens_milli = tokens_left
     gc_report(mut c, round)
@@ -1085,7 +1054,7 @@ fn pack_gc_run(
 }
 
 fn gc_packs(
-    mut client: s3.Client,
+    mut client: PoolClient,
     pools: Map[String, PoolMarks],
     mut sweep: GcSweep,
     now_ms: u64,
@@ -1095,13 +1064,13 @@ fn gc_packs(
     loop {
         let mut objects: List[s3.Entry] = list.new()
         let page = s3.list_delimited(
-            mut client,
+            mut client.held,
             mut objects,
             "",
             "/",
             token,
             GC_POOL_PAGE,
-            s3.deadline_after_ms(client, HEAD_OP_MS),
+            s3.deadline_after_ms(client.held, HEAD_OP_MS),
         )?
         for prefix in page.common_prefixes {
             let tag_len = 2 * CUT_TAG_BYTES
@@ -1127,7 +1096,7 @@ fn gc_packs(
 }
 
 fn gc_pool_packs(
-    mut client: s3.Client,
+    mut client: PoolClient,
     prefix: String,
     pools: Map[String, PoolMarks],
     mut sweep: GcSweep,
@@ -1138,12 +1107,12 @@ fn gc_pool_packs(
     loop {
         let mut objects: List[s3.Entry] = list.new()
         let page = s3.list(
-            mut client,
+            mut client.held,
             mut objects,
             prefix,
             after,
             s3.LIST_PAGE_MAX,
-            s3.deadline_after_ms(client, HEAD_OP_MS),
+            s3.deadline_after_ms(client.held, HEAD_OP_MS),
         )?
         for item in objects {
             let mut key = string.new()
@@ -1161,7 +1130,7 @@ fn gc_pool_packs(
 }
 
 fn gc_uploads(
-    mut client: s3.Client,
+    mut client: PoolClient,
     pools: Map[String, PoolMarks],
     mut sweep: GcSweep,
     mut round: GcRound,
@@ -1173,17 +1142,17 @@ fn gc_uploads(
     let codec: std.codec.Codec[(String, String)] = std.codec.of()
     loop {
         let page = match s3.list_multipart_uploads(
-            mut client,
+            mut client.held,
             "",
             None,
             key_marker,
             upload_id_marker,
             16u32,
-            s3.deadline_after_ms(client, HEAD_OP_MS),
+            s3.deadline_after_ms(client.held, HEAD_OP_MS),
         ) {
             Ok(take page) => take page,
             Error(e) => {
-                gc_failed(mut round, "LIST", "uploads", e)
+                gc_failed(mut round, "LIST", "uploads", s3.error_text(e))
                 list.push(mut sweep.partial, b'm')
                 break
             },
@@ -1210,7 +1179,7 @@ fn gc_uploads(
 }
 
 fn gc_rowless_cuts_with(
-    mut client: s3.Client,
+    mut client: PoolClient,
     owned: Map[String, ()],
     mut tokens_milli: u64,
     mut sweep: GcSweep,
@@ -1227,16 +1196,16 @@ fn gc_rowless_cuts_with(
         tokens_milli -= MILLI
         let mut page: List[s3.Entry] = list.new()
         let got = match s3.list(
-            mut client,
+            mut client.held,
             mut page,
             "",
             after,
             1000u32,
-            s3.deadline_after_ms(client, HEAD_OP_MS),
+            s3.deadline_after_ms(client.held, HEAD_OP_MS),
         ) {
             Ok(got) => got,
             Error(e) => {
-                gc_failed(mut round, "LIST", "cuts", e)
+                gc_failed(mut round, "LIST", "cuts", s3.error_text(e))
                 list.push(mut sweep.partial, b'c')
                 return
             },
@@ -1333,6 +1302,10 @@ fn gc_commit(mut c: Control, mut db: store.Db, take sweep: GcSweep) -> Result[()
 
 pub const PACK_GC_PERIOD_MS: u64 = 60000
 
+fn pack_gc_stopped(mut c: Control, why: String) {
+    platform.bucket_failed(mut c.failures, "pack GC did not run (\(why))", 0, None)
+}
+
 pub fn pack_gc_pump(
     mut c: Control,
     d: Deliveries,
@@ -1354,6 +1327,8 @@ pub fn pack_gc_pump(
         if let Some((take round, take sweep)) = take ran {
             gc_report(mut c, round)
             gc_commit(mut c, mut db, take sweep)?
+        } else {
+            pack_gc_stopped(mut c, "the round failed")
         }
     }
     let now_ms = host.wall_ms(clock)
@@ -1363,7 +1338,12 @@ pub fn pack_gc_pump(
     c.pack_gc_due_ms = int.saturating_add(now_ms, PACK_GC_PERIOD_MS)
     if option.is_none(c.heads.wake) || option.is_none(c.heads.tasks) {
         let job = pack_gc_prepare(mut c, mut db, fleet_key(d), now_ms, Some(clock))?
-        let _ = pack_gc_run(mut c, mut db, take job)?
+        if let Error(why) = pack_gc_run(mut c, mut db, take job) {
+            if why != NoHead {
+                return Error(why)
+            }
+            pack_gc_stopped(mut c, "no client for a credential")
+        }
         return Ok(())
     }
     if option.is_none(c.pack_gc_worker) {
@@ -1373,10 +1353,18 @@ pub fn pack_gc_pump(
         let Some(tasks) = c.heads.tasks else {
             return Ok(())
         }
-        let Some(take client) = take_bg_client(mut c) else {
+        let Some(take places) = take_bg_client(mut c) else {
+            pack_gc_stopped(mut c, "no client for the worker credential")
             return Ok(())
         }
-        let (take requests, take workers) = s3.split(take client)
+        let Some(PoolClient(held: take pool)) = replace(mut c.heads.pool_gc, None) else {
+            list.push(mut c.heads.spare, take places)
+            pack_gc_stopped(mut c, "no client for the controller credential")
+            return Ok(())
+        }
+        let (take place_requests, take place_workers) = s3.split(take places)
+        let (take pool_requests, take pool_workers) = s3.split(take pool)
+        let requests = PackGcRequests(places: take place_requests, pools: take pool_requests)
         let (jobs_tx, jobs_rx): (Sender[PackGcJob], Receiver[PackGcJob]) = channel.new(1u64)
         let (res_tx, res_rx): (Sender[PackGcDone], Receiver[PackGcDone]) = channel.new(1u64)
         let wake_tx = match view c.heads.wake {
@@ -1397,16 +1385,21 @@ pub fn pack_gc_pump(
             .pack_gc_worker = Some(PackGcWorker(
             jobs: take jobs_tx,
             results: take res_rx,
-            workers: take workers,
+            workers: (take place_workers, take pool_workers),
             task: take handle,
             busy: false,
         ))
     }
     let job = pack_gc_prepare(mut c, mut db, fleet_key(d), now_ms, Some(clock))?
+    let mut sent = false
     if let Some(mut w) = c.pack_gc_worker {
         if let Ok(()) = channel.try_send(w.jobs, take job) {
             w.busy = true
+            sent = true
         }
+    }
+    if !sent {
+        pack_gc_stopped(mut c, "the worker ended")
     }
     Ok(())
 }

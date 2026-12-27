@@ -1,0 +1,439 @@
+const ROLE_WORKER: String = "AKIAFLEETWORKER1"
+
+const ROLE_CONTROL: String = "AKIAFLEETCONTROL"
+
+const ROLE_HEADLESS: String = "AKIAFLEETNOHEADS"
+
+type RoleBucket {
+    server: local_bucket.ServerHandle,
+    net: Net,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    key: Secret[Bytes]
+}
+
+fn role_grant(prefix: String, rights: String) -> local_bucket.PrefixGrant {
+    local_bucket.PrefixGrant(
+        bucket: "fleet",
+        prefix: string.from(prefix),
+        read: option.is_some(string.find(rights, 0u64, "r")),
+        write: option.is_some(string.find(rights, 0u64, "w")),
+        delete: option.is_some(string.find(rights, 0u64, "d")),
+        list: option.is_some(string.find(rights, 0u64, "l")),
+        delete_version: false,
+        inspect: option.is_some(string.find(rights, 0u64, "i")),
+    )
+}
+
+// The controller and worker principals of docs/spec/fleet.md FLT-3, and a worker refused `place/`.
+fn role_bucket(
+    parent: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    fleet: Bytes,
+) -> RoleBucket waits {
+    let key = result.unwrap(secret.seal(b"fleet-role-bucket-secret-0000000", "kdf"))
+    let packs = result.unwrap(store.pack_pool_base("", fleet))
+    let cuts = result.unwrap(store.cut_pool_base("", fleet))
+    let engine = local_bucket.Config(
+        aws_region: "us-east-1",
+        buckets: ["fleet"],
+        principals: [
+            local_bucket.Principal(
+                access_key_id: ROLE_CONTROL,
+                secret: secret.share(key),
+                authority: Prefixes([
+                    role_grant("control/", "rwdli"), role_grant(packs, "dl"), role_grant(cuts, "rwdl"),
+                ]),
+            ),
+            local_bucket.Principal(
+                access_key_id: ROLE_WORKER,
+                secret: secret.share(key),
+                authority: Prefixes([
+                    role_grant("place/", "rwdl"), role_grant("code/", "rw"), role_grant(packs, "rw"), role_grant(cuts, "r"),
+                ]),
+            ),
+            local_bucket.Principal(
+                access_key_id: ROLE_HEADLESS,
+                secret: secret.share(key),
+                authority: Prefixes([role_grant(packs, "rw"), role_grant(cuts, "r")]),
+            ),
+        ],
+        protection: Protected(7u32),
+        exists_status: 412u16,
+        max_body: 2097152u64,
+        fsync: false,
+        store_share: local_bucket.DEFAULT_STORE_SHARE,
+    )
+    let mut cfg = local_bucket.default_server_config(take engine)
+    cfg.max_connections = 24u64
+    cfg.handler_bytes = 2097152u64
+    let server = result
+        .unwrap(local_bucket.start_server(
+        tasks,
+        net,
+        fork_law_dir(parent),
+        clock,
+        random,
+        take cfg,
+        std.net.localhost(0u16),
+    ))
+    RoleBucket(server: take server, net, tasks, clock, random, key)
+}
+
+fn role_client(b: RoleBucket, access: String, prefix: String) -> s3.Client waits {
+    result
+        .unwrap(s3.start(
+        b.net,
+        b.tasks,
+        s3.Bucket(
+            endpoint: local_bucket.server_endpoint(b.server),
+            aws_region: "us-east-1",
+            bucket: "fleet",
+            prefix: string.from(prefix),
+            style: Path,
+        ),
+        std.cred.from_secret(string.from(access), secret.share(b.key), ""),
+        None,
+        System,
+        b.clock,
+        b.random,
+        s3.LaneConfig(requested_lanes: 1u64, lane_bytes: 1048576u64),
+        s3_role_deadline(b.clock),
+    ))
+}
+
+fn s3_role_deadline(clock: Clock) -> u64 {
+    std.clock.deadline_after_ms(host.mono_ns(clock), 15000u64)
+}
+
+fn role_attach(mut control: live.Control, b: RoleBucket, worker: String) waits {
+    live.control_detach_heads(mut control)
+    let first = role_client(b, worker, "")
+    let root = clone(s3.bucket_config(first))
+    live.control_heads(
+        mut control,
+        root,
+        b.tasks,
+        [take first, role_client(b, worker, ""), role_client(b, worker, "")],
+    )
+    live.control_pools(
+        mut control,
+        live.PoolClient(held: role_client(b, ROLE_CONTROL, "")),
+        live.PoolClient(held: role_client(b, ROLE_CONTROL, "")),
+    )
+}
+
+// Starts the controller as `control_main` does: head clients from the worker's coordinates.
+fn role_start(mut cl: MoveCluster, b: RoleBucket) waits {
+    cl
+        .control = result
+        .unwrap(live.control_start(
+        cl.db,
+        cl.controller,
+        clone(cl.control.tables),
+        fleet_kernel.move_kernel.Settings(
+            max_outbox: None,
+            max_history: None,
+            barrier_window_ms: None,
+        ),
+        live.FleetBucket(
+            net: b.net,
+            bucket: s3.Bucket(
+                endpoint: local_bucket.server_endpoint(b.server),
+                aws_region: "us-east-1",
+                bucket: "fleet",
+                prefix: "",
+                style: Path,
+            ),
+            access: ROLE_WORKER,
+            key: secret.share(b.key),
+            session_token: "",
+        ),
+        live.PoolClient(held: role_client(b, ROLE_CONTROL, "")),
+        live.PoolClient(held: role_client(b, ROLE_CONTROL, "")),
+        b.tasks,
+        b.clock,
+        b.random,
+    ))
+}
+
+type RolePlace {
+    law: JanitorLaw,
+    bucket: RoleBucket,
+    ck: CutLawSigner,
+    tag: Bytes,
+    pool: String,
+    point: store.RestorePoint
+}
+
+// Place 9 with pooled packs, written by the worker role and pinned by a fork hold.
+fn role_place(
+    directory: Dir,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> RolePlace waits {
+    let mut law = janitor_law(
+        fork_law_dir(directory),
+        clock,
+        random,
+        tasks,
+        s3.bucket.spec(9601),
+    )
+    let b = role_bucket(directory, network, clock, random, tasks, gc_fleet())
+    role_attach(mut law.control, b, ROLE_WORKER)
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let tag = result.unwrap(store.pack_pool_tag(cut_law_verify(ck)))
+    let base = result.unwrap(store.pack_pool_base("", gc_fleet()))
+    let pool = result.unwrap(store.pack_pool_root(base, tag))
+    let mut db = cut_law_parent(
+        role_client(b, ROLE_WORKER, "place/9/"),
+        clock,
+        random,
+        tasks,
+        ck,
+        clone(pool),
+    )
+    let items = cut_law_items(mut db)
+    cut_law_put(mut db, items, 1)
+    let ticket = result.unwrap(store.checkpoint(mut db))
+    result.unwrap(store.durable(mut db, ticket))
+    cut_law_put(mut db, items, 2)
+    let version = store.version(store.snapshot(db))
+    result.unwrap(store.close(take db))
+    gc_set_hold(mut law, 9, Some(gc_hold(9, clone(tag))))
+    let point = role_mount(b, ck, pool, version)
+    RolePlace(law: take law, bucket: take b, ck: take ck, tag, pool, point: take point)
+}
+
+// A mount reads every pack the version needs, so it is the oracle for what was rooted.
+fn role_mount(
+    b: RoleBucket,
+    ck: CutLawSigner,
+    pool: String,
+    version: u64,
+) -> store.RestorePoint waits {
+    cut_law_mount_at(
+        role_client(b, ROLE_WORKER, "place/9/"),
+        role_client(b, ROLE_WORKER, "code/"),
+        ck,
+        pool,
+        version,
+    )
+}
+
+fn role_round(mut p: RolePlace, now_ms: u64) -> live.GcRound waits {
+    result.unwrap(live.pack_gc_round(mut p.law.control, mut p.law.db, gc_fleet(), now_ms))
+}
+
+fn role_place_done(take p: RolePlace) waits {
+    let RolePlace(law: take law, bucket: take b, ..) = take p
+    let _ = janitor_report(take law)
+    let RoleBucket(server: take server, ..) = take b
+    result.unwrap(local_bucket.stop_server(take server))
+}
+
+@test
+fn fleet_gc_deletes_only_unrooted_packs_under_its_roles(
+    directory: Dir,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut p = role_place(directory, network, clock, random, tasks)
+    let mut packs = role_client(p.bucket, ROLE_WORKER, p.pool)
+    law_store(mut packs, gc_pack(1), b"unrooted")
+    let now = host.wall_ms(clock)
+    let grace = 900000u64
+    let seen = role_round(mut p, now)
+    assert(seen.failure == None && list.len(seen.frozen) == 0)
+    assert(law_fetch(mut packs, gc_pack(1)) == Some(b"unrooted"))
+    let early = role_round(mut p, now + grace - 1)
+    assert(early.failure == None)
+    assert(law_fetch(mut packs, gc_pack(1)) == Some(b"unrooted"))
+    let swept = role_round(mut p, now + grace)
+    assert(swept.failure == None)
+    assert(law_fetch(mut packs, gc_pack(1)) == None)
+    let again = role_mount(p.bucket, p.ck, p.pool, p.point.version)
+    assert(again.version == p.point.version)
+    drop(take packs)
+    role_place_done(take p)
+    Ok(())
+}
+
+@test
+fn fleet_gc_keeps_the_packs_of_a_refused_head(
+    directory: Dir,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut p = role_place(directory, network, clock, random, tasks)
+    let mut packs = role_client(p.bucket, ROLE_WORKER, p.pool)
+    law_store(mut packs, gc_pack(1), b"unrooted")
+    role_attach(mut p.law.control, p.bucket, ROLE_HEADLESS)
+    let mut listed = role_client(p.bucket, ROLE_CONTROL, p.pool)
+    let before = cut_law_names(mut listed)
+    let now = host.wall_ms(clock)
+    for sighting in 0u64 .. 3 {
+        let round = role_round(mut p, now + sighting * 900000)
+        assert(round.frozen == [std.hex.encode(p.tag)])
+        let Some(why) = round.failure else {
+            fail("a refused head was not reported")
+        }
+        assert(option.is_some(string.find(why, 0u64, "403")))
+    }
+    assert(cut_law_names(mut listed) == before)
+    drop(take listed)
+    drop(take packs)
+    role_place_done(take p)
+    Ok(())
+}
+
+@test
+fn fleet_cut_stage_and_head_reads_share_no_role(
+    directory: Dir,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut p = role_place(directory, network, clock, random, tasks)
+    let t0 = host.wall_ms(clock)
+    let grace = 900000u64
+    let until = t0 + 2 * grace
+    let staged = cut_law_begin(mut p.law, p.tag, p.point, until, t0)
+    let _ = cut_law_finish(mut p.law, staged, clock)
+    let cuts = result.unwrap(store.cut_pool_base("", gc_fleet()))
+    let dir = store.cut_dir_root(cuts, staged.tenant, staged.key, staged.generation)
+    let mut copies = role_client(p.bucket, ROLE_CONTROL, dir)
+    let copied = cut_law_names(mut copies)
+    assert(list.len(copied) > 0)
+    for at in [t0, t0 + grace] {
+        let round = role_round(mut p, at)
+        assert(round.failure == None && list.len(round.frozen) == 0)
+    }
+    assert(cut_law_names(mut copies) == copied)
+    let mut source = role_client(p.bucket, ROLE_WORKER, "place/9/")
+    for name in copied {
+        assert(law_fetch(mut copies, name) == law_fetch(mut source, name))
+    }
+    for at in [until + 1, until + 1 + grace] {
+        let round = role_round(mut p, at)
+        assert(round.failure == None && list.len(round.frozen) == 0)
+    }
+    assert(list.len(cut_law_names(mut copies)) == 0)
+    let _ = role_mount(p.bucket, p.ck, p.pool, p.point.version)
+    drop(take source)
+    drop(take copies)
+    role_place_done(take p)
+    Ok(())
+}
+
+fn role_erase_order(cl: MoveCluster) -> Option[live.EraseDelivery] waits {
+    let reader = result.unwrap(store.reader(cl.db))
+    result
+        .unwrap(store.get(reader, store.snapshot(cl.db), cl.control.tables.erase_orders, 2u64))
+}
+
+fn role_erase_pump(mut cl: MoveCluster, clock: Clock, random: Random) waits {
+    move_step(mut cl, clock, random)
+    cl.control.erases_sent_ns = 0
+    result.unwrap(live.erase_pump(mut cl.control, cl.deliveries, mut cl.db, mut cl.root.hub, clock))
+    std.clock.sleep_ns(clock, 1000000)
+}
+
+@test
+fn fleet_removal_and_sweep_hold_the_worker_role(
+    directory: Dir,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let b = role_bucket(directory, network, clock, random, tasks, live.fleet_key(cl.deliveries))
+    role_start(mut cl, b)
+    let (wake_to, _wake): (Sender[()], Receiver[()]) = channel.new(1)
+    live.control_wake(mut cl.control, take wake_to)
+    cl.control.tombstone_sweep_initial_ms = 1
+    let mut public: Bytes = list.with_capacity(32)
+    let _ = law_attestation(random, mut public)
+    let enrolled = result
+        .unwrap(store.run(
+        mut cl.db,
+        None,
+        (store.copy_env(cl.deliveries.tables.catalog_keys), take public),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0, 1u64, clone(e.1))
+        },
+    ))
+    let Committed(saved) = enrolled else {
+        fail("the erasing host's catalog key did not commit")
+    }
+    result.unwrap(store.durable(mut cl.db, saved.ticket))
+    let Deployed(
+        1u64,
+        6u64,
+    ) = operator_ask(mut cl, PlaceCommand(placement(1, 2, Some(1), "b", false))) else {
+        fail("could not deploy Place 2")
+    }
+    let RemovalRecorded(2u64, ReadyToErase, _) = operator_ask(mut cl, RemovePlace(2)) else {
+        fail("Place 2 did not enter ReadyToErase")
+    }
+    let codec: std.codec.Codec[platform.EraseClaim] = std.codec.of()
+    let ordering = host.mono_ns(clock)
+    while option.is_none(role_erase_order(cl)) {
+        check_time(clock, ordering, "the controller never ordered the erase")
+        role_erase_pump(mut cl, clock, random)
+    }
+    let first = result.unwrap(std.codec.decode(codec, persisted_erase(cl).claim))
+    let host_client = role_client(b, ROLE_WORKER, "place/2/")
+    let req = law_terminal_removal(host_client, None, first.auth, None)
+    let TerminalInstalled(
+        take pair,
+    ) = result
+        .unwrap(store.prepare_place_tombstone(
+        take host_client,
+        random,
+        req,
+        ["fleet"],
+        15000,
+    )) else {
+        fail("the erasing host did not install its tombstone")
+    }
+    let mut place = role_client(b, ROLE_WORKER, "place/2/")
+    law_store(mut place, "late-orphan", b"late")
+    let start = host.mono_ns(clock)
+    let mut finished = false
+    while !finished {
+        role_erase_pump(mut cl, clock, random)
+        let claim = result.unwrap(std.codec.decode(codec, persisted_erase(cl).claim))
+        if claim.step == FinishErase {
+            assert(claim.pinned == Some(clone(pair)))
+            finished = true
+        } else {
+            check_time(clock, start, "the controller never read the tombstone back")
+        }
+    }
+    let sweeping = host.mono_ns(clock)
+    while option.is_some(law_fetch(mut place, "late-orphan")) {
+        check_time(clock, sweeping, "the sweep never deleted a late object")
+        std.clock.sleep_ns(clock, 1000000)
+        cl.control.tombstones_checked_ns = 0
+        let _ = result.unwrap(live.tombstone_sweep_pump(mut cl.control, mut cl.db, clock))
+    }
+    assert(option.is_some(law_fetch(mut place, "head")))
+    drop(take place)
+    let _ = move_done(take cl)
+    let RoleBucket(server: take server, ..) = take b
+    result.unwrap(local_bucket.stop_server(take server))
+    Ok(())
+}

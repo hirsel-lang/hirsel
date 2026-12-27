@@ -14,6 +14,14 @@ fn janitor_client(
     janitor_client_lanes(objects, tasks, random, prefix, 1)
 }
 
+fn law_pools(mut c: live.Control, objects: s3.bucket.Bucket, tasks: Tasks, random: Random) waits {
+    live.control_pools(
+        mut c,
+        live.PoolClient(held: janitor_client(objects, tasks, random, "")),
+        live.PoolClient(held: janitor_client(objects, tasks, random, "")),
+    )
+}
+
 fn janitor_client_lanes(
     objects: s3.bucket.Bucket,
     tasks: Tasks,
@@ -95,6 +103,7 @@ fn janitor_control(
     let mut clients: List[s3.Client] = list.with_capacity(1)
     list.push(mut clients, take client)
     live.control_heads(mut control, root, tasks, take clients)
+    law_pools(mut control, objects, tasks, random)
     take control
 }
 
@@ -760,31 +769,39 @@ fn fleet_gc_cut_delete_spares_a_newer_stage_of_its_key(
     ) else {
         fail("generation 1 did not pin")
     }
-    let doomed = result.unwrap(live.cut_pins_expire(law.control, mut law.db, t0 + 1000))
-    assert(list.len(doomed) == 1 && doomed[0].generation == 1)
+    let grace = law.control.pack_gc.grace_ms
+    gc_round_at(mut law, t0 + 1)
+    gc_round_at(mut law, t0 + 1000)
     assert(option.is_none(cut_row(law, old)))
-    let Ok(new) = cut_stage(mut law, clone(tenant), 9u8, t0 + 9000, t0 + 1000) else {
+    let Ok(new) = cut_stage(mut law, clone(tenant), 9u8, t0 + grace + 9000, t0 + 1000) else {
         fail("a reused cut_key was not staged after its row expired")
     }
     assert(new.generation == 2 && new.key == old.key)
     let mut second = cut_stager(law, tasks, random, new)
     law_store(mut second, "leaf", [2u8])
     law_store(mut second, "manifest", [2u8])
-    let sent = result
-        .unwrap(live.cut_pins_erase(
+    let Ok(
+        (),
+    ) = live.cut_pin_flip(
         mut law.control,
+        mut law.db,
         gc_fleet(),
-        doomed,
-        law.control.pack_gc.max_deletes,
-    ))
-    assert(sent == 2)
+        new,
+        names,
+        b"",
+        0,
+        t0 + 1001,
+    ) else {
+        fail("generation 2 did not pin")
+    }
+    gc_round_at(mut law, t0 + 1000 + grace)
     assert(law_fetch(mut first, "leaf") == None && law_fetch(mut first, "manifest") == None)
     assert(law_fetch(mut second, "leaf") == Some([2u8]))
     assert(law_fetch(mut second, "manifest") == Some([2u8]))
     let Some(row) = cut_row(law, new) else {
         fail("the newer stage lost its row")
     }
-    assert(row.phase == CutStaging && row.generation == 2)
+    assert(row.generation == 2)
     drop(take first)
     drop(take second)
     let _ = janitor_report(take law)
@@ -1236,9 +1253,9 @@ fn fleet_gc_refused_deletes_are_reported_and_retried_without_a_new_grace(
     gc_round_at(mut law, first - 1000)
     law_store(mut all, objects[0], [1u8])
     law_store(mut all, objects[1], [1u8])
-    gc_round_at(mut law, first)
-    let at = cut_pinned(mut law, tasks, random, tenant, 8u8, now - 1, now - 1000)
+    let at = cut_pinned(mut law, tasks, random, tenant, 8u8, first - 1, first - 1000)
     assert(at == ended)
+    gc_round_at(mut law, first)
 
     let (wake, woken): (Sender[()], Receiver[()]) = channel.new(1u64)
     live.control_wake(mut law.control, take wake)
@@ -1250,6 +1267,7 @@ fn fleet_gc_refused_deletes_are_reported_and_retried_without_a_new_grace(
     let seen = gc_seen(law)
     assert(option.copied(map.get(seen, "p\(pack)")) == Some(first))
     assert(option.copied(map.get(seen, "c\(rowless_dir)leaf")) == Some(first))
+    assert(option.copied(map.get(seen, "c\(ended_dir)leaf")) == Some(first))
     let _ = platform.bucket_line(mut law.control.failures, 0)
     let Some(line) = platform.bucket_line(mut law.control.failures, platform.BUCKET_LOG_NS) else {
         fail("four refused deletes were not reported")
@@ -1943,9 +1961,25 @@ fn cut_law_mount(
     pool: String,
     version: u64,
 ) -> store.RestorePoint waits {
+    cut_law_mount_at(
+        janitor_client(objects, tasks, random, "place/9/"),
+        janitor_client(objects, tasks, random, "code/"),
+        ck,
+        pool,
+        version,
+    )
+}
+
+fn cut_law_mount_at(
+    take place: s3.Client,
+    take code: s3.Client,
+    ck: CutLawSigner,
+    pool: String,
+    version: u64,
+) -> store.RestorePoint waits {
     let mut source: store.RestoreSource = Place(store.PlaceSource(
-        place: janitor_client(objects, tasks, random, "place/9/"),
-        code: janitor_client(objects, tasks, random, "code/"),
+        place: take place,
+        code: take code,
         pool: Some(clone(pool)),
         checkpoint: cut_law_verify(ck),
         identity: cut_law_identity(),
