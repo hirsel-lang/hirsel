@@ -1,0 +1,257 @@
+const BUDGET: u64 = 65536
+
+const CORPUS: u64 = 65536
+
+const HEADER: u64 = 16
+
+const SEED: u64 = 17
+
+const USAGE: String = "WRITERS GROUPS LOG check|time [DIR]"
+
+type Entry: send {
+    writer: u64,
+    frame: Bytes
+}
+
+type Recovered {
+    records: u64,
+    bytes: u64,
+    digest: u32
+}
+
+fn advance(x: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+}
+
+fn corpus() -> Bytes {
+    let mut b: Bytes = list.with_capacity(CORPUS)
+    let mut x = SEED
+    for _ in 0u64 .. CORPUS / 8 {
+        x = advance(x)
+        list.put_word_le(mut b, x ^ x >> 29)
+    }
+    take b
+}
+
+// Where a record's payload starts in the corpus, and its length.
+fn cut(writer: u64, seq: u64) -> (u64, u64) {
+    let x = advance(advance(seq * 64 + writer))
+    let size = 64 + (x >> 32) % 961
+    ((x >> 45) % (CORPUS - size), size)
+}
+
+fn encode(mut frame: Bytes, writer: u32, seq: u32, payload: Bytes) {
+    list.clear(mut frame)
+    let size: u32 = int.truncate(list.len(payload))
+    list.put_word_le(mut frame, size)
+    list.put_word_le(mut frame, 0u32)
+    list.put_word_le(mut frame, writer)
+    list.put_word_le(mut frame, seq)
+    list.append(mut frame, payload)
+    list.set_word_le(mut frame, 4, std.crc32.update(0, frame, 8, list.len(frame)))
+}
+
+fn length(writers: u64, groups: u64) -> u64 {
+    let mut total = 0u64
+    for seq in 0u64 .. groups {
+        for writer in 0u64 .. writers {
+            total += HEADER + cut(writer, seq).1
+        }
+    }
+    total
+}
+
+// Every record of every group, whole, in writer order, with nothing after the last.
+fn recover(log: Bytes, writers: u64, groups: u64) -> Result[Recovered, String] {
+    let mut at = 0u64
+    for seq in 0u64 .. groups {
+        for writer in 0u64 .. writers {
+            if list.len(log) - at < HEADER {
+                return Error("the log ends inside a header")
+            }
+            let size: u64 = int.widen(list.word_le::[u32](log, at))
+            if list.len(log) - at - HEADER < size {
+                return Error("the log ends inside a record")
+            }
+            let end = at + HEADER + size
+            if std.crc32.update(0, log, at + 8, end) != list.word_le::[u32](log, at + 4) {
+                return Error("a record has a wrong checksum")
+            }
+            if int.widen(list.word_le::[u32](log, at + 8)) != writer
+                || int.widen(list.word_le::[u32](log, at + 12)) != seq {
+                return Error("a record is out of order")
+            }
+            at = end
+        }
+    }
+    if at != list.len(log) {
+        return Error("the log has bytes after its last record")
+    }
+    Ok(Recovered(records: writers * groups, bytes: at, digest: std.crc32.hash(log)))
+}
+
+// A writer has one record in flight and goes on once that record is durable.
+fn writer(
+    take words: Shared[Bytes],
+    id: u64,
+    groups: u64,
+    take tx: Sender[Entry],
+    take durable: Receiver[Bytes],
+) waits {
+    let mut frame: Bytes = list.with_capacity(HEADER + 1024)
+    for seq in 0u64 .. groups {
+        let (start, size) = cut(id, seq)
+        encode(
+            mut frame,
+            int.truncate(id),
+            int.truncate(seq),
+            list.slice(words, start, start + size),
+        )
+        result.unwrap(channel.send(tx, Entry(writer: id, frame: take frame)))
+        frame = result.unwrap(channel.receive(durable))
+    }
+}
+
+fn commit(
+    mut log: HostFile,
+    t: Tasks,
+    words: Shared[Bytes],
+    writers: u64,
+    groups: u64,
+) -> Result[(), String] waits {
+    let (tx, rx): (Sender[Entry], Receiver[Entry]) = channel.new(writers)
+    let mut jobs: List[Task[()]] = list.with_capacity(writers)
+    let mut durable: List[Sender[Bytes]] = list.with_capacity(writers)
+    let mut group: List[Bytes] = list.with_capacity(writers)
+    for id in 0u64 .. writers {
+        let (done, wait): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+        list.push(mut durable, take done)
+        list.push(mut group, list.new())
+        list.push(
+            mut jobs,
+            task.spawn(
+                t,
+                bytes BUDGET,
+                shared.share(words),
+                id,
+                groups,
+                channel.sender(tx),
+                take wait,
+                writer,
+            ),
+        )
+    }
+    let mut batch: Bytes = list.with_capacity(writers * (HEADER + 1024))
+    let mut at = 0u64
+    for _ in 0u64 .. groups {
+        for _ in 0u64 .. writers {
+            let Entry(writer: id, frame: take frame) = result.unwrap(channel.receive(rx))
+            let _ = list.set(mut group, id, take frame)
+        }
+        list.clear(mut batch)
+        for frame in group {
+            list.append(mut batch, frame)
+        }
+        std.file.write_at(mut log, at, batch) ?=> |_| "cannot write the log"
+        host.sync(mut log) ?=> |_| "cannot sync the log"
+        at += list.len(batch)
+        for id in 0u64 .. writers {
+            result.unwrap(channel.send(durable[id], list.set(mut group, id, list.new())))
+        }
+    }
+    while let Some(take job) = list.pop(mut jobs) {
+        std.task.value(take job)
+    }
+    Ok(())
+}
+
+fn toggle(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let Some(text) = args.get(argv, at) else {
+        return Error(USAGE)
+    }
+    let n: u64 = int.parse(text) ?=> |_| USAGE
+    Ok(n)
+}
+
+fn run(argv: Args, d: Dir, t: Tasks, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let writers = number(argv, 0)?
+    let groups = number(argv, 1)?
+    let (Some(path), Some(mode)) = (args.get(argv, 2), args.get(argv, 3)) else {
+        return Error(USAGE)
+    }
+    if writers == 0 || writers > 64 || groups == 0 || groups > 1048576 {
+        return Error(USAGE)
+    }
+    let mut dir: Option[String] = None
+    if let Some(at) = args.get(argv, 4) {
+        if result.is_ok(std.dir.stat(d, "\(at)/perf.ctl")) {
+            dir = Some(clone(at))
+        }
+    }
+    let mut log = std.file.open(d, path, Write) ?=> |_| "cannot create the log"
+    let size = length(writers, groups)
+    let mut image: Bytes = list.with_capacity(size + 1)
+    list.fill(mut image, size, 0u8)
+    std.file.write_at(mut log, 0, image) ?=> |_| "cannot preallocate the log"
+    host.sync(mut log) ?=> |_| "cannot sync the log"
+    let words = shared.new(corpus())
+    if let Some(at) = dir {
+        toggle(d, at, "enable\n")?
+    }
+    let start = host.mono_ns(c)
+    commit(mut log, t, words, writers, groups)?
+    let ns = host.mono_ns(c) - start
+    if let Some(at) = dir {
+        toggle(d, at, "disable\n")?
+    }
+    std.file.close(take log) ?=> |_| "cannot close the log"
+    list.clear(mut image)
+    std.file.read(d, mut image, path) ?=> |_| "cannot read the log"
+    let r = recover(image, writers, groups)?
+    let shown = if mode == "time" {
+        std.file.remove(d, path) ?=> |_| "cannot remove the log"
+        ns
+    } else {
+        0u64
+    }
+    let counts = "\"records\":\(r.records),\"commits\":\(groups),\"bytes\":\(r.bytes)"
+    stdout.write(
+        out, "{\(counts),\"digest\":\"\(std.crc32.hex_of(r.digest))\",\"kernel_ns\":\(shown)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    t: Tasks,
+    c: Clock,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, t, c, out) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

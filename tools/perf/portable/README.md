@@ -157,6 +157,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`ws-fanout`](workloads/ws-fanout/README.md) | WebSocket messages from one publisher to 50 and 500 subscribers, against C |
 | [`dns`](workloads/dns/README.md) | An authoritative DNS server over UDP with `hirsel.ai/dns`, against C |
 | [`proxy-stream`](workloads/proxy-stream/README.md) | A reverse proxy that streams 64 KiB and 1 MiB bodies, against C |
+| [`wal-commit`](workloads/wal-commit/README.md) | A write-ahead log that syncs one record, or one from each of 16 writers, before it wakes them, against C |
 | [`blake3-streaming`](workloads/blake3-streaming/README.md) | BLAKE3 of whole, chunked and short inputs, and long outputs, against its C implementation |
 | [`clickbench`](workloads/clickbench/README.md) | Ten ClickBench queries over one Parquet file with `hirsel.ai/parquet`, against DuckDB on one thread |
 | [`orderbook`](workloads/orderbook/README.md) | Matching ten million orders by price and time, as a stream and one at a time, against C++ |
