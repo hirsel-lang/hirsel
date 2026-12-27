@@ -65,7 +65,7 @@ grants are refused before opening their sources or touching a recording.
   sealed key or an unsupported helper, as long as the recorded entry never reaches them.
 - A program may link code for a handle that it has no way to get, but not code that makes the
   handle. This covers dropping a `Client`, `Socket` or `Secret[Bytes]`, every operation on a
-  file, directory or directory listing, sending and receiving on a connection, publishing to a posted value and writing telemetry. If a run reached one of these
+  native file, directory or directory listing, sending and receiving on a connection, publishing to a posted value and writing telemetry. If a run reached one of these
   file, connection, publisher, telemetry or secret operations anyway, it would stop with
   status 102 before the operation had any effect, and leave no tape.
 - Each `stdout.write`, `stdout.write_line` and `stdout.write_bytes` is recorded with its
@@ -79,6 +79,9 @@ grants are refused before opening their sources or touching a recording.
 - A local `provide.stdout` answers terminal queries from its supplied window.
   Its server receives the writes again on replay and supplies the same replies,
   including partial failures. Only writes to the entry's Stdout are exported.
+- A local `provide.dir` can serve a simulated filesystem. The client and server
+  repeat the calls and replies on their recorded turns, including payloads and
+  fills. Replay opens no host directory. A Dir grant and `provide.net` stay refused.
 - `provide.random(seed)` is computed by the program, so a replay computes the same words. The
   host's `Random`, `provide.random_tape` and a key made with either kind of `Random` are
   refused.
