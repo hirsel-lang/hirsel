@@ -578,34 +578,6 @@ upload:
 	    fi
 	done
 
-.PHONY: upload-traces
-upload-traces:
-	@test -n "$(OUT)" -a -n "$(TRACES)"
-	trap 'rm -rf -- "$(OUT)"' EXIT
-	$(MAKE) -sf tools/pack-host/Makefile assembly-sources OUT="$(OUT)"
-	cat tools/pack-host/assembly/program/fixture.hirsel $(HERE)/assembly/record.hirsel \
-	    > "$(OUT)/assembly/program/entry.hirsel"
-	"$(HIRSEL)" build "$(OUT)/assembly/program" --frozen --grant Exec=host -o "$(OUT)/capture"
-	mkdir -p "$(TRACES)"
-	dest=$$(realpath "$(TRACES)")
-	cd "$(OUT)"
-	for mode in refused aborted restart; do
-	    mkdir "$$mode"
-	    if [[ $$mode == restart ]]; then
-	        coproc RECORDER { cd restart; exec ../capture crash; }
-	        pid=$$RECORDER_PID
-	        read -r -u "$${RECORDER[0]}" point
-	        test "$$point" = staged
-	        test "$$(ps -o comm= -p "$$pid")" = capture
-	        kill -KILL "$$pid"
-	        rc=0
-	        wait "$$pid" || rc=$$?
-	        test "$$rc" = 137
-	        test -n "$$(find restart -type f -path 'restart/.work-*/*' -size 1c -print -quit)"
-	    fi
-	    (cd "$$mode"; exec ../capture "$$mode") > "$$dest/recipe-upload-$$mode.ndjson"
-	done
-
 # The system manager delegates the memory controller for this actual host.
 SEALED_PORT ?= 21790
 .PHONY: sealed-start
