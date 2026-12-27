@@ -134,7 +134,13 @@ fn object_journal_advance(
     match take advanced {
         Ok(HistoryApplied(_)) => Ok(()),
         Error(take e) => Error(take e),
-        _ => Error(Undecided),
+        Ok(
+            history.HistoryApplied(..)
+                | history.HistoryConflict(..)
+                | history.HistoryRefused(..)
+                | history.HistoryUndecided,
+        )
+            | Error(..) => Error(Undecided),
     }
 }
 
@@ -191,12 +197,20 @@ fn object_journal_stream_send(
         if let None = queued.front {
             if let None = queued.back {
                 match channel.try_receive(input.receive) {
-                    Ok(Frame(take raw, sequence, Some(StreamNode(take node)))) => {
-                        stream_enqueue(mut queued, take node, take raw, sequence)
-                    },
                     Ok(take control) => {
-                        deferred = Some(take control)
-                        break
+                        if let Frame(_, _, Some(StreamNode(_))) = view control {
+                            let Frame(
+                                take raw,
+                                sequence,
+                                Some(StreamNode(take node)),
+                            ) = take control else {
+                                fail("unreachable")
+                            }
+                            stream_enqueue(mut queued, take node, take raw, sequence)
+                        } else {
+                            deferred = Some(take control)
+                            break
+                        }
                     },
                     Error(_) => break,
                 }
@@ -312,7 +326,7 @@ fn journal_dispatch(
                 Some(
                     Buffers(take packet, take compare),
                 ) => Some(swap_entry_room(mut lane, (take packet, take compare))),
-                _ => None,
+                None | Some(object_writer.Buffers(..) | object_writer.StreamNode(..)) => None,
             }
             history.history_packet_header(
                 mut lane.core.buffers.packet,
@@ -326,19 +340,23 @@ fn journal_dispatch(
             let mut last_sequence = sequence
             for _ in 1 .. input.group_commits {
                 match channel.try_receive(input.receive) {
-                    Ok(Frame(take follower_frame, following, None)) => {
-                        let width = list.len(follower_frame)
-                        if group_size + width > input.group_bytes {
-                            state.deferred = Some(Frame(take follower_frame, following, None))
+                    Ok(take control) => {
+                        if let Frame(_, _, None) = view control {
+                            let Frame(take follower_frame, following, None) = take control else {
+                                fail("unreachable")
+                            }
+                            let width = list.len(follower_frame)
+                            if group_size + width > input.group_bytes {
+                                state.deferred = Some(Frame(take follower_frame, following, None))
+                                break
+                            }
+                            object_journal_add(mut lane, ctx, follower_frame)?
+                            group_size += width
+                            last_sequence = following
+                        } else {
+                            state.deferred = Some(take control)
                             break
                         }
-                        object_journal_add(mut lane, ctx, follower_frame)?
-                        group_size += width
-                        last_sequence = following
-                    },
-                    Ok(take control) => {
-                        state.deferred = Some(take control)
-                        break
                     },
                     Error(_) => break,
                 }
@@ -502,7 +520,12 @@ fn journal_dispatch(
                                 state.stream_awaiting_fence = true
                                 paused_report_fenced(mut lane, moved_epoch, cutoff)
                             },
-                            _ => {
+                            Ok(
+                                host_stream.SettleApplied
+                                    | host_stream.SettleFenced(..)
+                                    | host_stream.SettleNotApplied,
+                            )
+                                | Error(..) => {
                                 if let Some(mut link) = lane.core.stream {
                                     let report: host_stream.SlotReport = ReportSettled(
                                         host_stream.slot_number(link),
@@ -568,8 +591,13 @@ fn journal_dispatch(
             let observed = history_probe_writer(mut lane, due, false)
             match take observed {
                 Ok(()) => owe_head_poll(input.owed, None),
-                Error(Fenced(_)) => (),
-                Error(take problem) => owe_head_poll(input.owed, Some(types.owed_cause(problem))),
+                Error(take problem) => {
+                    if let Fenced(_) = view problem {
+                        ()
+                    } else {
+                        owe_head_poll(input.owed, Some(types.owed_cause(problem)))
+                    }
+                },
             }
         },
         ObjectFresh(take destination, deadline) => {
@@ -593,17 +621,21 @@ fn journal_dispatch(
             let mut extra: List[Sender[Result[(), store.Error]]] = list.new()
             for _ in 1u64 .. SKIP_FENCE_COALESCE_MAX {
                 match channel.try_receive(input.receive) {
-                    Ok(ObjectSkipFence(take next)) => {
-                        if let Ok(()) = list.try_reserve(mut extra, list.len(extra) + 1u64) {
-                            list.push(mut extra, take next)
+                    Ok(take control) => {
+                        if let ObjectSkipFence(_) = view control {
+                            let ObjectSkipFence(take next) = take control else {
+                                fail("unreachable")
+                            }
+                            if let Ok(()) = list.try_reserve(mut extra, list.len(extra) + 1u64) {
+                                list.push(mut extra, take next)
+                            } else {
+                                state.deferred = Some(ObjectSkipFence(take next))
+                                break
+                            }
                         } else {
-                            state.deferred = Some(ObjectSkipFence(take next))
+                            state.deferred = Some(take control)
                             break
                         }
-                    },
-                    Ok(take control) => {
-                        state.deferred = Some(take control)
-                        break
                     },
                     Error(_) => break,
                 }
@@ -620,7 +652,62 @@ fn journal_dispatch(
             }
             let terminal = match observed {
                 Error(Fenced(e)) => Some(e),
-                _ => None
+                Ok(..)
+                    | Error(
+                        store.Held
+                            | store.NotFound
+                            | store.Corrupt(..)
+                            | store.Unsupported(..)
+                            | store.Io(..)
+                            | store.Poisoned(..)
+                            | store.JournalStopped(..)
+                            | store.Full(..)
+                            | store.Limit(..)
+                            | store.Schema(..)
+                            | store.Stale(..)
+                            | store.Decode(..)
+                            | store.Exists(..)
+                            | store.Missing(..)
+                            | store.Changed(..)
+                            | store.Conflict(..)
+                            | store.Undeclared(..)
+                            | store.NoLevel(..)
+                            | store.Behind(..)
+                            | store.Gone(..)
+                            | store.Unseen(..)
+                            | store.Diverged(..)
+                            | store.Foreign
+                            | store.MigrationFault
+                            | store.BelowFloor
+                            | store.ExportDirectory
+                            | store.Fenced(..)
+                            | store.Lost
+                            | store.Superseded(..)
+                            | store.Undecided
+                            | store.Declared(..)
+                            | store.NotCurrent(..)
+                            | store.Endpoint(..)
+                            | store.HistoryMissing(..)
+                            | store.Reclaimed(..)
+                            | store.Retired
+                            | store.PlaceRemoved
+                            | store.Remote(..)
+                            | store.Missed
+                            | store.Tiered(..)
+                            | store.NotReady(..)
+                            | store.Drift(..)
+                            | store.LimitsDiffer(..)
+                            | store.Attached(..)
+                            | store.Stream(..)
+                            | store.Latched(..)
+                            | store.UnsupportedDescribeVersion(..)
+                            | store.PlanMismatch(..)
+                            | store.ValidationFailed(..)
+                            | store.NewStore(..)
+                            | store.WindowsBacked(..)
+                            | store.WindowOpen(..)
+                            | store.IndexRevision(..),
+                    ) => None
             }
             // A probe that answers confirms the head (§1.16 O2); its
             // failure is the caller's, so it records nothing.
@@ -664,7 +751,7 @@ fn journal_dispatch(
                 Ok(take restored) => {
                     lane = object_journal_begin(take restored)
                 },
-                _ => return Ok(None),
+                Error(..) => return Ok(None),
             }
         },
         WarmHint(take body) => {
@@ -699,7 +786,59 @@ fn journal_fenced(
     }
     match problem {
         Fenced(_) if state.stream_in_flight != None => (),
-        _ => return Error(take problem),
+        store.Held
+            | store.NotFound
+            | store.Corrupt(..)
+            | store.Unsupported(..)
+            | store.Io(..)
+            | store.Poisoned(..)
+            | store.JournalStopped(..)
+            | store.Full(..)
+            | store.Limit(..)
+            | store.Schema(..)
+            | store.Stale(..)
+            | store.Decode(..)
+            | store.Exists(..)
+            | store.Missing(..)
+            | store.Changed(..)
+            | store.Conflict(..)
+            | store.Undeclared(..)
+            | store.NoLevel(..)
+            | store.Behind(..)
+            | store.Gone(..)
+            | store.Unseen(..)
+            | store.Diverged(..)
+            | store.Foreign
+            | store.MigrationFault
+            | store.BelowFloor
+            | store.ExportDirectory
+            | store.Fenced(..)
+            | store.Lost
+            | store.Superseded(..)
+            | store.Undecided
+            | store.Declared(..)
+            | store.NotCurrent(..)
+            | store.Endpoint(..)
+            | store.HistoryMissing(..)
+            | store.Reclaimed(..)
+            | store.Retired
+            | store.PlaceRemoved
+            | store.Remote(..)
+            | store.Missed
+            | store.Tiered(..)
+            | store.NotReady(..)
+            | store.Drift(..)
+            | store.LimitsDiffer(..)
+            | store.Attached(..)
+            | store.Stream(..)
+            | store.Latched(..)
+            | store.UnsupportedDescribeVersion(..)
+            | store.PlanMismatch(..)
+            | store.ValidationFailed(..)
+            | store.NewStore(..)
+            | store.WindowsBacked(..)
+            | store.WindowOpen(..)
+            | store.IndexRevision(..) => return Error(take problem),
     }
     let (take lane, take polled) = with_object_settle(take session, host_stream.stream_poll_head)
     let Ok(Some((moved_epoch, cutoff))) = polled else {
@@ -806,7 +945,10 @@ fn object_journal_loop(
                         true
                     },
                     ReclaimRunning => false,
-                    _ => fail("reclaim lost its running marker"),
+                    object_writer.ReclaimIdle
+                        | object_writer.ReclaimPending(
+                            ..,
+                        ) => fail("reclaim lost its running marker"),
                 }
                 match take finished {
                     Ok(()) => {
@@ -1069,6 +1211,6 @@ fn store_warm_hint(
         Error(Empty) => {
             pending = Some(take answer)
         },
-        _ => (),
+        Ok(None | Some(..)) | Error(Empty | Closed) => (),
     }
 }
