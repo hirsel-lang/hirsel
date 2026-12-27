@@ -170,6 +170,8 @@ pub type ShapeRow {
     hooks: ShapeHooks,
     grant_at: u64,
     presentation: Option[u64],
+    // What decoding the row charged.
+    cost: u64,
 }
 
 pub type SignatureReturn = Diverges | Returns(values: List[ReturnSpec], dest: Option[u32])
@@ -540,6 +542,31 @@ fn hint(
     Ok(t == 0 && nesting == 0)
 }
 
+fn shape_hooks(raw: Bytes, mut at: u64) -> Result[ShapeHooks, AdmissionError] {
+    let drop = if flag(raw, mut at)? {
+        Some(index(raw, mut at)?)
+    } else {
+        None
+    }
+    let clone_fn = if flag(raw, mut at)? {
+        Some(index(raw, mut at)?)
+    } else {
+        None
+    }
+    let mask = tag(raw, mut at, 3, "invalid codec maker flags")?
+    let codec = if (mask & 1) != 0 {
+        Some(index(raw, mut at)?)
+    } else {
+        None
+    }
+    let key_codec = if (mask & 2) != 0 {
+        Some(index(raw, mut at)?)
+    } else {
+        None
+    }
+    Ok(ShapeHooks(drop: drop, clone: clone_fn, codec: codec, key_codec: key_codec))
+}
+
 fn shape_row(
     raw: Bytes,
     mut at: u64,
@@ -547,6 +574,7 @@ fn shape_row(
     mut r: RowRead,
     keep_details: bool,
 ) -> Result[ShapeRow, AdmissionError] {
+    let held = d.decoded
     let codes = kept_rows(r.encoding)
     let costs = kept_rows(r.layout_costs)
     let name = string.from(table_text(raw, mut at, mut d, mut r)?)
@@ -578,28 +606,7 @@ fn shape_row(
         field_type(raw, mut at, mut d, 2, mut r)?
     }
     let hook_at = at
-    let drop = if flag(raw, mut at)? {
-        Some(index(raw, mut at)?)
-    } else {
-        None
-    }
-    let clone_fn = if flag(raw, mut at)? {
-        Some(index(raw, mut at)?)
-    } else {
-        None
-    }
-    let mask = tag(raw, mut at, 3, "invalid codec maker flags")?
-    let codec = if (mask & 1) != 0 {
-        Some(index(raw, mut at)?)
-    } else {
-        None
-    }
-    let key_codec = if (mask & 2) != 0 {
-        Some(index(raw, mut at)?)
-    } else {
-        None
-    }
-    let hooks = ShapeHooks(drop: drop, clone: clone_fn, codec: codec, key_codec: key_codec)
+    let hooks = shape_hooks(raw, mut at)?
     let grant_at = at
     let _ = word64(raw, mut at)?
     let flags_at = at
@@ -635,7 +642,126 @@ fn shape_row(
         hooks: take hooks,
         grant_at: grant_at,
         presentation: presentation,
+        cost: d.decoded - held,
     ))
+}
+
+// The wire of a body's row that was written from pool row `p`. The two differ
+// only in the ids they name, whose lengths move what follows them, and in what
+// stands from the hooks on.
+type Moved {
+    was: u64,
+    now: u64,
+    link: u64,
+}
+
+fn moved_to(mut m: Moved, was: List[Reference], now: List[Reference], at: u64) -> u64 noalloc {
+    while m.link < list.len(was) && was[m.link].end <= at {
+        m.was = was[m.link].end
+        m.now = now[m.link].end
+        m.link += 1
+    }
+    m.now + (at - m.was)
+}
+
+// The row `shape_row` would read at `at`, from bytes that `unpack_body` wrote
+// from pool row `p`.
+fn pooled_shape_row(
+    raw: Bytes,
+    mut at: u64,
+    mut r: RowRead,
+    pool: Tables,
+    p: ShapeRow,
+) -> Result[ShapeRow, AdmissionError] {
+    let codes = kept_rows(r.encoding)
+    let costs = kept_rows(r.layout_costs)
+    let first = at
+    let mut refs: List[Reference] = list.with_capacity(list.len(p.wire.refs))
+    if let Some(mut enc) = r.encoding {
+        let mut was = p.wire.start
+        for i in p.encoding.start .. p.encoding.end {
+            match view pool.encodings[i] {
+                Variant(pos) => list.push(mut enc, Variant(at + (pos - was))),
+                Length(pos) => list.push(mut enc, Length(at + (pos - was))),
+                IndexAt(slot) => {
+                    let link = view p.wire.refs[slot]
+                    let start = at + (link.start - was)
+                    at = start
+                    let id = index(raw, mut at)?
+                    list.push(
+                        mut refs,
+                        Reference(kind: clone(link.kind), id: id, start: start, end: at),
+                    )
+                    list.push(mut enc, IndexAt(slot))
+                    was = link.end
+                },
+            }
+        }
+    }
+    if let Some(mut kept) = r.layout_costs {
+        list.append(
+            mut kept,
+            list.slice(pool.layout_costs, p.layout_costs.start, p.layout_costs.end),
+        )
+    }
+    let mut m = Moved(was: p.wire.start, now: first, link: 0)
+    let mut field_ranges: List[Span] = list.with_capacity(list.len(p.field_ranges))
+    for f in p.field_ranges {
+        let start = moved_to(mut m, p.wire.refs, refs, f.start)
+        let end = moved_to(mut m, p.wire.refs, refs, f.end)
+        list.push(mut field_ranges, Span(start: start, end: end))
+    }
+    let held_at = moved_to(mut m, p.wire.refs, refs, p.held_at)
+    let hook_at = moved_to(mut m, p.wire.refs, refs, p.hook_at)
+    at = hook_at
+    let hooks = shape_hooks(raw, mut at)?
+    let grant_at = at
+    at += p.wire.end - p.grant_at
+    Ok(ShapeRow(
+        wire: RowWire(start: first, end: at, refs: take refs),
+        encoding: Span(start: codes, end: kept_rows(r.encoding)),
+        layout_costs: Span(start: costs, end: kept_rows(r.layout_costs)),
+        name: clone(p.name),
+        is_variant: p.is_variant,
+        cases: clone(p.cases),
+        field_ranges: take field_ranges,
+        held_at: held_at,
+        hook_at: hook_at,
+        hooks: take hooks,
+        grant_at: grant_at,
+        presentation: None,
+        cost: p.cost,
+    ))
+}
+
+// The shape table of a body that `unpack_body` wrote from pool rows `ids`.
+// Every charge is made as `shape_rows` makes it. A row that could pass the
+// limit while it decodes, or holds a hint, is decoded in full.
+fn pooled_shape_rows(
+    raw: Bytes,
+    mut at: u64,
+    mut d: Debit,
+    mut r: RowRead,
+    pool: Tables,
+    ids: List[u32],
+) -> Result[List[ShapeRow], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[ShapeRow] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let p = view pool.shapes[int.widen(ids[i])]
+        let into = if p.wire.end - p.grant_at == 9
+            && int.saturating_mul(p.cost, 2) <= d.limits.decoded_bytes - d.decoded {
+            d.decoded += p.cost
+            pooled_shape_row(raw, mut at, mut r, pool, p)?
+        } else {
+            next_row(mut r, at)
+            shape_row(raw, mut at, mut d, mut r, true)?
+        }
+        charge(mut d, 184)?
+        row(mut d, i, 8)?
+        list.push(mut out, take into)
+    }
+    Ok(take out)
 }
 
 fn place_loan(
