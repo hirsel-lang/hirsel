@@ -4,6 +4,8 @@ type DrainRequest: key =
     Fixed(ty: u32, env: bool)
     | BoxResume(u32)
     | DrainBuffer(field: u64, owner: Option[u32])
+    | DrainRows(u64)
+    | DrainNode(u32)
     | DrainResource(u32)
     | DrainClean(u32)
 
@@ -67,6 +69,8 @@ fn recipe_ref(
         match request {
             Drain(Fixed(..)) | Drain(BoxResume(_)) => hcompiler.ir.DataBase(id),
             Drain(DrainBuffer(..))
+                | Drain(DrainRows(_))
+                | Drain(DrainNode(_))
                 | Drain(DrainResource(_))
                 | Drain(DrainClean(_))
                 | SpawnTask(..)
@@ -343,6 +347,39 @@ fn release_fixed(
     jump(mut b, mut out.raw, c, done)
 }
 
+// A suspended element may have several children, including children in
+// inline rows and arrays. Number their starts in drop order within the row's
+// byte stride. A frame's cursor then names the first byte still to visit.
+type DropProgress: plain {
+    cursor: hcompiler.ir.ValueId,
+    position: hcompiler.ir.ValueId,
+}
+
+fn yield_storage(
+    progress: DropProgress,
+    block: hcompiler.ir.ValueId,
+    charge: hcompiler.ir.ValueId,
+    data: hcompiler.ir.ValueId,
+    request: DrainRequest,
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    mut requests: List[Request],
+    c: Cursor,
+) {
+    store_word(mut b, hcompiler.ir.ValueId(id: 2), 0, progress.position)
+    let recipe = drain_ref(mut b, mut out, mut requests, request)
+    let zero = constant(mut b, mut out, 0)
+    import_call(
+        mut b,
+        row_of("hirsel_core_release_buffer_enqueue"),
+        false,
+        false,
+        [hcompiler.ir.ValueId(id: 3), block, charge, data, recipe, zero],
+        [],
+    )
+    recipe_return(mut b, mut out, c, 0)
+}
+
 fn resume(
     raw: Bytes,
     shapes: Shapes,
@@ -364,7 +401,7 @@ fn resume(
         Drain(d) => d,
     }
     let mut b = hcompiler.ir.empty()
-    let mut out = CleanupOut(raw: raw_out(1, 4), site: 0, drain: Worklist)
+    let mut out = CleanupOut(raw: raw_out(1, 4), site: 0, drain: Worklist, progress: None)
     let p = hcompiler.ir.ValueId(id: 1)
     let cursor = hcompiler.ir.ValueId(id: 2)
     let params = pool_values(
@@ -528,6 +565,60 @@ fn resume(
             recipe_return(mut b, mut out.raw, c, 1)
             Resource
         },
+        DrainNode(t) => {
+            let zero = constant(mut b, mut out.raw, 0)
+            out.progress = Some(DropProgress(cursor: index, position: zero))
+            let mut c = entry
+            clean_shape(
+                raw,
+                shapes,
+                placements,
+                t,
+                p,
+                mut b,
+                mut out,
+                mut requests,
+                mut c,
+                mut open,
+            )?
+            recipe_return(mut b, mut out.raw, c, 1)
+            Buffer
+        },
+        DrainRows(ft) => {
+            let stride = if raw[ft] == 13 {
+                map_entry(raw, shapes, placements, ft)?.stride
+            } else {
+                element_size(raw, shapes, placements, ft + 1)?
+            }
+            if stride == 0 {
+                return Error("zero stride for an owning row")
+            }
+            let width = constant(mut b, mut out.raw, stride)
+            let first = wrapping(mut b, mut out.raw, hcompiler.ir.Div, index, width)
+            let data = load_word(mut b, mut out.raw, p, 0)
+            let len = load_word(mut b, mut out.raw, p, 8)
+            let zero = constant(mut b, mut out.raw, 0)
+            out.progress = Some(DropProgress(cursor: index, position: zero))
+            let mut c = entry
+            let mut work = clean_work_from([], list.len(shapes))
+            clean_range(
+                raw,
+                shapes,
+                placements,
+                ft,
+                p,
+                data,
+                first,
+                len,
+                mut b,
+                mut out,
+                mut requests,
+                mut c,
+                mut work,
+            )?
+            recipe_return(mut b, mut out.raw, c, 1)
+            Buffer
+        },
         DrainBuffer(field: ft, owner: owner) => {
             // A live nonempty element occupies at least one byte, so the
             // high cursor bit is free under the native address-space bound.
@@ -602,10 +693,25 @@ fn resume(
     Ok(Recipe(graph: take b, kind: take kind))
 }
 
+// A column field can be behind any number of inline or owning edges.
+// Use the containing shape as the target, so mutually recursive rows and
+// pointers to rows join the same worklist as a direct child.
+fn recursive_columns(raw: Bytes, shapes: Shapes, ft: u64) -> bool {
+    for id in 0u64 .. list.len(shapes) {
+        for field in shapes[id].field_ranges {
+            if field.start <= ft && ft < field.end {
+                let mut seen: List[u32] = []
+                return depends_on(raw, shapes, ft + 1, Some(count(id)), mut seen)
+            }
+        }
+    }
+    false
+}
+
 fn depends_on(raw: Bytes, shapes: Shapes, at: u64, root: Option[u32], mut seen: List[u32]) -> bool {
     let mut i = at + 1
     match raw[at] {
-        1 | 2 | 4 | 5 => {
+        1 | 2 | 4 | 5 | 35 => {
             let t = count(leb(raw, mut i))
             Some(t) == root || reaches(raw, shapes, t, root, mut seen)
         },
