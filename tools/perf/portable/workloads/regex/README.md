@@ -22,6 +22,14 @@ matches the empty string. All alternatives have leftmost-first semantics.
 | pike-unicode | Overlapping Greek and Letter classes spanning multiple UTF-8 bytes |
 | meta-boundary | Unicode word boundaries around bounded ASCII runs |
 | meta-classes | Three adjacent classes with variable widths |
+| meta-literal | A plain literal among random letters and digits |
+| meta-short | Repeated literal searches on one 50-byte log entry |
+| meta-prefix | A literal followed by bounded digits, including near misses |
+| meta-tiny | A rejected prefix and a hit on one 27-byte subject |
+| meta-ten | Ten color names of varying lengths |
+| meta-many | Two hundred color and item pairs, including rejected suffixes |
+| meta-folded | Case-insensitive literal with three casings |
+| meta-absent | A rare literal absent from four MiB of text |
 | pcre-reference | Captured words followed by a back-reference, with both hits and misses |
 | pcre-partitions | A failing nested repetition enumerates partitions before the other branch succeeds |
 | compile-branches | Compile the twelve alternatives repeatedly and search with the final program |
@@ -31,7 +39,8 @@ The store root in `hirsel/hirsel.hdata` pins the library packed from this
 commit, including its Unicode dependency. To check selection, a separate
 diagnostic build counted entries to `dfa_search` in both directions, cache
 clears, retries and entries to `pike_run`. The measured builds contain no
-probes. All regular patterns had `NoPrefilter`. Both PCRE patterns had no
+probes. The four DFA, three Pike, boundary and classes patterns had
+`NoPrefilter`. Both PCRE patterns had no
 lead literal, final literal, literal-only path or follow sieve.
 
 - DFA uses `find` with a 256 KiB budget shared by the two tables and scratch.
@@ -43,7 +52,8 @@ lead literal, final literal, literal-only path or follow sieve.
   the general Pike VM. Hirsel also pays for locating the match and trying
   one-pass extraction. Rust runs PikeVM directly with no prefilter.
 - Public search uses `find` with the default cache and Rust's meta engine
-  with its ordinary strategy selection. The compile row uses these same APIs.
+  with its ordinary strategy selection and prefilters enabled. The compile
+  row uses these same APIs.
 - The separate backtracking API uses PCRE syntax with the default step and
   scratch limits. PCRE2 uses UTF mode on validated text, with start
   optimization disabled. Both versions use pcre2_match. Only the context

@@ -91,5 +91,63 @@ int main(void) {
     f = begin("partitions", "^(([a-z]+)+[0-9]|[a-z]+[^a-z])$");
     fill(f, 14, letters);
     fputc('!', f);
+    fclose(f);
+
+    f = begin("literal", "connection");
+    for (int i = 0; i < 2048; ++i) {
+        fill(f, 502, mixed);
+        fputs("connection", f);
+    }
+    fclose(f);
+
+    f = begin("short", "connection");
+    fputs("19:42:58 network: accepting connection from client", f);
+    fclose(f);
+
+    f = begin("prefix", "user-[0-9]{3,8}");
+    for (int i = 0; i < 16384; ++i) {
+        fill(f, 54, mixed);
+        fputs(i % 4 ? "user-1037 " : "user-name ", f);
+    }
+    fclose(f);
+
+    f = begin("tiny", "user-[0-9]{3,8}");
+    fputs("user-name=user-28466 active", f);
+    fclose(f);
+
+    const char *colors[] = {"red", "orange", "yellow", "green", "blue", "purple",
+                             "white", "black", "silver", "gold"};
+    const char *items[] = {"box", "line", "list", "card", "tag", "icon", "page", "link",
+                           "text", "edge", "node", "label", "tab", "bar", "rule", "menu",
+                           "pane", "cell", "button", "badge"};
+    for (int kind = 0; kind < 2; ++kind) {
+        const char *id = kind ? "many" : "ten";
+        int count = kind ? 200 : 10;
+        f = open_file(id, "re");
+        for (int j = 0; j < count; ++j) {
+            if (j) fputc('|', f);
+            fputs(colors[j % 10], f);
+            if (kind) fprintf(f, "-%s", items[j / 10]);
+        }
+        fclose(f);
+        f = open_file(id, "txt");
+        for (int i = 0; i < 4096; ++i) {
+            fill(f, 244, letters);
+            fprintf(f, " %s", colors[lrand48() % 10]);
+            if (kind) fprintf(f, "-%s", i % 4 ? items[lrand48() % 20] : "other");
+            fputc(' ', f);
+        }
+        fclose(f);
+    }
+
+    f = begin("folded", "(?i)warning");
+    for (int i = 0; i < 4096; ++i) {
+        fill(f, 248, mixed);
+        fputs(i % 3 == 0 ? "WARNING " : i % 3 == 1 ? "Warning " : "warning ", f);
+    }
+    fclose(f);
+
+    f = begin("absent", "request-timeout");
+    fill(f, 4194304, "abcdefghijklmnopqrstuvwxyz0123456789 -:");
     return fclose(f) || ferror(stdout);
 }
