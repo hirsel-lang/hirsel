@@ -37,6 +37,12 @@ type ForwardPlan {
     sink: Option[InlineSink]
 }
 
+type ForwardSpan: plain {
+    lo: u64,
+    hi: u64,
+    base: u64
+}
+
 type BodyInfo {
     val_uses: List[u64],
     val_store: List[u64],
@@ -48,8 +54,9 @@ type BodyInfo {
     pred_count: List[u64],
     out_ok: bool,
     out_escaped: bool,
-    has_base_addr: bool,
-    has_located_slot: bool,
+    slot_low: List[u64],
+    derived: List[ForwardSpan],
+    located: List[ForwardSpan],
     max_located_slot: u64
 }
 
@@ -129,20 +136,109 @@ pub fn forward_choices(
     mut remarks: List[ForwardRemark],
 ) -> Result[(), ir.Invalid] {
     let mut ignored: List[(u32, u32)] = ir.empty_list()
-    forward_choices_groups(mut b, out, slot_results, body, control, mut remarks, mut ignored)
+    let mut notes: List[DecisionNote] = []
+    forward_choices_groups(
+        mut b,
+        out,
+        slot_results,
+        body,
+        control,
+        mut remarks,
+        mut notes,
+        mut ignored,
+    )
 }
 
-fn forward_choices_groups(
+type ForwardLog {
+    trace: bool,
+    site: ForwardSite,
+    place: u32,
+    notes: List[DecisionNote]
+}
+
+fn note_forward(mut log: ForwardLog, why: Option[ForwardMiss], reason: String) {
+    if !log.trace {
+        return
+    }
+    let (kind, step) = match why {
+        Some(ShortReload) => (Profitability, "reload the full result in consecutive words"),
+        Some(
+            SharedTemporary | ReusedReload,
+        ) => (SafetyLimit, "keep the temporary and each reload private to the copy"),
+        Some(
+            StoreShape | NoSingleStore,
+        ) => (Unsupported, "store consecutive words at a single destination"),
+        Some(
+            ObservedOutput | ClobberedDestination | UnsafeFailurePath,
+        ) => (SafetyLimit, "keep the destination unobserved until the result is complete"),
+        Some(
+            SlotOverlap | Conflicting,
+        ) => (SafetyLimit, "keep the destination disjoint from other live storage"),
+        Some(Isolated) => (Unsupported, "remove forwarding isolation for this call"),
+        None => (Unsupported, "check the result address and the shape of the transfer"),
+    }
+    let mut evidence = ir.empty_text()
+    ir.put_text(mut evidence, "{\"body\":")
+    ir.put_text(mut evidence, ir.int_text(log.site.body))
+    ir.put_text(mut evidence, ",\"pass\":")
+    ir.put_text(mut evidence, ir.int_text(log.site.pass))
+    if log.site.call != check.NONE {
+        ir.put_text(mut evidence, ",\"call\":")
+        ir.put_text(mut evidence, ir.int_text(log.site.call))
+    }
+    ir.put_text(mut evidence, "}")
+    push_decision(
+        mut log.notes,
+        log.place,
+        "direct_forward",
+        "missed",
+        "forward",
+        reason,
+        kind,
+        evidence,
+        4,
+        0,
+        0,
+        step,
+        ir.cat2("forward.", reason),
+        "forwarding",
+    )
+}
+
+fn refuse_forward(
+    mut log: ForwardLog,
+    why: Option[ForwardMiss],
+    reason: String,
+) -> Result[ForwardPlan, Option[ForwardMiss]] {
+    note_forward(mut log, why, reason)
+    Error(why)
+}
+
+pkg fn forward_choices_groups(
     mut b: ir.Body,
     out: u32,
     slot_results: List[(u32, u64)],
     body: u64,
     control: ForwardControl,
     mut remarks: List[ForwardRemark],
+    mut notes: List[DecisionNote],
     mut slot_groups: List[(u32, u32)],
 ) -> Result[(), ir.Invalid] {
     ir.validate(b, ir.Before)?
-    if !list.is_empty(b.calls) {
+    let mut log = ForwardLog(
+        trace: control.trace,
+        site: ForwardSite(body: body, call: check.NONE, pass: 0),
+        place: 0,
+        notes: replace(mut notes, []),
+    )
+    if list.is_empty(b.calls) {
+        if out != check.NONE
+            && !list.is_empty(slot_groups)
+            && list.len(b.insts) >= 4 * LARGE_ARGUMENT {
+            forward_scalar_returns(mut b, out, slot_groups, mut log)
+            ir.validate(b, ir.After)?
+        }
+    } else {
         let mut widths: List[u64] = ir.empty_list()
         ir.fill(mut widths, list.len(b.calls), 0)
         for (id, n) in slot_results {
@@ -151,12 +247,13 @@ fn forward_choices_groups(
             }
         }
         for pass in 0u64 .. FORWARD_PASS_LIMIT {
-            let site = ForwardSite(body: body, call: 0, pass: pass)
-            if !forward_pass(mut b, out, widths, site, control, mut remarks, mut slot_groups)? {
+            log.site.pass = pass
+            if !forward_pass(mut b, out, widths, mut log, control, mut remarks, mut slot_groups)? {
                 break
             }
         }
     }
+    notes = replace(mut log.notes, [])
     Ok(())
 }
 
@@ -263,7 +360,7 @@ fn count_edge(b: ir.Body, mut info: BodyInfo, e: ir.EdgeId, out: u32) {
     }
 }
 
-fn analyze(b: ir.Body, out: u32) -> BodyInfo {
+fn analyze(b: ir.Body, out: u32, groups: List[(u32, u32)]) -> BodyInfo {
     let nv: u64 = int.widen(b.values)
     let na = list.len(b.addresses)
     let ns = slot_bound(b)
@@ -284,8 +381,9 @@ fn analyze(b: ir.Body, out: u32) -> BodyInfo {
         pred_count: ir.empty_list(),
         out_ok: out_ok,
         out_escaped: false,
-        has_base_addr: false,
-        has_located_slot: false,
+        slot_low: [],
+        derived: [],
+        located: [],
         max_located_slot: 0,
     )
     ir.fill(mut info.val_uses, nv, 0)
@@ -299,11 +397,16 @@ fn analyze(b: ir.Body, out: u32) -> BodyInfo {
     if nb > 0 {
         info.pred_count[0] = 1
     }
-    for i in 0u64 .. na {
-        if let ir.BaseAddress(_) = b.addresses[i].base {
-            info.has_base_addr = true
+    if !list.is_empty(groups) {
+        ir.fill(mut info.slot_low, ns, 0)
+        for (start, width) in groups {
+            let lo: u64 = int.widen(start)
+            for i in lo .. least(ns, lo + int.widen(width)) {
+                info.slot_low[i] = lo
+            }
         }
     }
+    let mut ungrouped: List[(u64, u64)] = []
     for t in 0u64 .. nb {
         let blk = b.blocks[t]
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
@@ -331,6 +434,11 @@ fn analyze(b: ir.Body, out: u32) -> BodyInfo {
                         ir.SlotBase(s) => {
                             let sid: u64 = int.widen(s.id)
                             info.slot_places[sid] = info.slot_places[sid] + 1
+                            if row.steps.len != 0 {
+                                if let Some(span) = forward_span(b, info.slot_low, a, true) {
+                                    ir.push(mut info.derived, span)
+                                }
+                            }
                         }
                         ir.ValueBase(v) => {
                             let is_out = info.out_ok && v.id == out
@@ -342,6 +450,9 @@ fn analyze(b: ir.Body, out: u32) -> BodyInfo {
                         ir.FunctionBase(_) | ir.DataBase(_) | ir.StackBase | ir.ContextBase => {}
                         ir.BaseAddress(x) => {
                             count_addr_use(b, mut info, x, out, false)
+                            if let Some(span) = forward_span(b, info.slot_low, a, true) {
+                                ir.push(mut info.derived, span)
+                            }
                         }
                     }
                     for i in int.widen(row.steps.start) .. ir.end(row.steps) {
@@ -356,14 +467,14 @@ fn analyze(b: ir.Body, out: u32) -> BodyInfo {
                 ir.Read(address: a, ..) => {
                     count_addr_use(b, mut info, a, out, false)
                 }
-                ir.Locate(address: a, ..) => {
+                ir.Locate(address: a, result: v) => {
                     count_addr_use(b, mut info, a, out, false)
-                    if let ir.SlotBase(s) = b.addresses[int.widen(a.id)].base {
-                        let sid: u64 = int.widen(s.id)
-                        if !info.has_located_slot || sid > info.max_located_slot {
-                            info.has_located_slot = true
-                            info.max_located_slot = sid
+                    if let Some(span) = forward_span(b, info.slot_low, a, false) {
+                        if list.is_empty(groups) && addr_slot(b, a) != None {
+                            ir.push(mut ungrouped, (list.len(info.located), ir.value_name(v)))
                         }
+                        ir.push(mut info.located, span)
+                        info.max_located_slot = more(info.max_located_slot, span.hi)
                     }
                 }
                 ir.Store(address: a, value: v) => {
@@ -440,6 +551,11 @@ fn analyze(b: ir.Body, out: u32) -> BodyInfo {
             ir.Unreachable => {}
         }
     }
+    for (i, v) in ungrouped {
+        if info.val_uses[v] == 0 {
+            info.located[i].lo = info.located[i].hi
+        }
+    }
     info
 }
 
@@ -452,28 +568,130 @@ fn is_in_list(xs: List[u64], x: u64) -> bool {
     false
 }
 
+// A field advances towards lower slot numbers. A pointer can reach the rest of
+// its allocation, or the rest of the frame when the caller supplied no groups.
+fn forward_span(b: ir.Body, low: List[u64], a: ir.AddressId, scalar: bool) -> Option[ForwardSpan] {
+    let mut at = a
+    let mut past = 0u64
+    let mut width = 8u64
+    let mut fixed = true
+    for _ in 0u64 .. list.len(b.addresses) {
+        let row = b.addresses[int.widen(at.id)]
+        for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+            match b.steps[i] {
+                ir.Field(f) => {
+                    past += int.widen(f) * 8
+                }
+                ir.Lane(offset: offset, width: w, ..) => {
+                    past += int.widen(offset)
+                    width = int.widen(w)
+                }
+                ir.Index(..) | ir.Element(..) | ir.Byte(..) | ir.Deref => {
+                    fixed = false
+                }
+            }
+        }
+        match row.base {
+            ir.BaseAddress(parent) => {
+                at = parent
+            }
+            ir.SlotBase(s) => {
+                let top: u64 = int.widen(s.id)
+                let bottom = if top < list.len(low) {
+                    low[top]
+                } else {
+                    0u64
+                }
+                if !fixed || !list.is_empty(b.slot_words) && past != 0 {
+                    return Some(ForwardSpan(lo: bottom, hi: top, base: top))
+                }
+                let hi = int.saturating_sub(top, past / 8)
+                let lo = if scalar {
+                    int.saturating_sub(top, (past + width - 1) / 8)
+                } else {
+                    least(bottom, hi)
+                }
+                return Some(ForwardSpan(lo: lo, hi: hi, base: top))
+            }
+            ir.StackBase => return Some(ForwardSpan(lo: 0, hi: NO_INDEX, base: NO_INDEX)),
+            ir.ValueBase(..)
+                | ir.FunctionBase(..)
+                | ir.DataBase(..)
+                | ir.ContextBase => return None,
+        }
+    }
+    Some(ForwardSpan(lo: 0, hi: NO_INDEX, base: NO_INDEX))
+}
+
+fn forward_intersects(spans: List[ForwardSpan], lo: u64, hi: u64) -> bool {
+    for span in spans {
+        if span.lo <= hi && lo <= span.hi {
+            return true
+        }
+    }
+    false
+}
+
+// Removing slots between a base and its field would change the field offset.
+fn crosses_temporary(spans: List[ForwardSpan], lo: u64, hi: u64) -> bool {
+    for span in spans {
+        if span.lo <= hi && lo <= span.base {
+            return true
+        }
+    }
+    false
+}
+
 fn slot_may_touch_range(
     b: ir.Body,
+    info: BodyInfo,
     a: ir.AddressId,
     dst_lo: u64,
     dst_hi: u64,
-    exact_only: bool,
+    scalar: bool,
 ) -> bool {
-    match b.addresses[int.widen(a.id)].base {
-        ir.SlotBase(s) => {
-            let sid: u64 = int.widen(s.id)
-            if exact_only && b.addresses[int.widen(a.id)].steps.len == 0 {
-                sid >= dst_lo && sid <= dst_hi
-            } else {
-                // Slot addresses descend in slot ID as byte offsets increase, so a base pointer
-                // at `sid >= dst_lo` can address any slot `<= sid`.
-                sid >= dst_lo
-            }
-        }
-        ir.BaseAddress(_) => true,
-        ir.FunctionBase(_) | ir.DataBase(_) | ir.StackBase | ir.ContextBase => false,
-        ir.ValueBase(_) => false,
+    let Some(span) = forward_span(b, info.slot_low, a, scalar) else {
+        return false
     }
+    span.lo <= dst_hi && dst_lo <= span.hi
+}
+
+fn private_forward_drop(
+    b: ir.Body,
+    info: BodyInfo,
+    a: ir.AddressId,
+    temporary: ir.AddressId,
+) -> bool {
+    let Some(s) = addr_slot(b, a) else {
+        return false
+    }
+    let id: u64 = int.widen(a.id)
+    let top: u64 = int.widen(s)
+    let lo = if top < list.len(info.slot_low) {
+        info.slot_low[top]
+    } else {
+        top
+    }
+    if info.addr_defs[id] != 1
+        || info.addr_uses[id] != 1
+        || ir.fail_of(b, b.insts[info.addr_def_inst[id]]) != None
+        || forward_intersects(info.derived, lo, top)
+        || forward_intersects(info.located, lo, top) {
+        return false
+    }
+    for arg in b.args {
+        if let ir.ByAddress(
+            x,
+        ) = arg && x != temporary && slot_may_touch_range(b, info, x, lo, top, false) {
+            return false
+        }
+    }
+    for row in b.calls {
+        if let ir.Closure(x) = row.callee && slot_may_touch_range(b, info, x, lo, top, false) {
+            return false
+        }
+    }
+    true
 }
 
 fn inst_touches_dst_out(
@@ -535,24 +753,24 @@ fn inst_touches_dst_out(
     }
 }
 
-fn inst_touches_dst_slot(b: ir.Body, k: u64, dst_lo: u64, dst_hi: u64) -> bool {
+fn inst_touches_dst_slot(b: ir.Body, info: BodyInfo, k: u64, dst_lo: u64, dst_hi: u64) -> bool {
     match b.insts[k] {
         ir.Read(address: a, ..) | ir.Store(address: a, ..) => {
-            slot_may_touch_range(b, a, dst_lo, dst_hi, true)
+            slot_may_touch_range(b, info, a, dst_lo, dst_hi, true)
         }
         ir.Locate(address: a, ..) | ir.Drop(address: a, ..) => {
-            slot_may_touch_range(b, a, dst_lo, dst_hi, false)
+            slot_may_touch_range(b, info, a, dst_lo, dst_hi, false)
         }
         ir.Call(call: c) => {
             let row = b.calls[int.widen(c.id)]
             if let ir.Closure(a) = row.callee {
-                if slot_may_touch_range(b, a, dst_lo, dst_hi, false) {
+                if slot_may_touch_range(b, info, a, dst_lo, dst_hi, false) {
                     return true
                 }
             }
             for i in int.widen(row.args.start) .. ir.end(row.args) {
                 if let ir.ByAddress(a) = b.args[i] {
-                    if slot_may_touch_range(b, a, dst_lo, dst_hi, false) {
+                    if slot_may_touch_range(b, info, a, dst_lo, dst_hi, false) {
                         return true
                     }
                 }
@@ -568,15 +786,15 @@ fn inst_touches_dst_slot(b: ir.Body, k: u64, dst_lo: u64, dst_hi: u64) -> bool {
     }
 }
 
-fn term_touches_dst_slot(b: ir.Body, blk: u64, dst_lo: u64, dst_hi: u64) -> bool {
+fn term_touches_dst_slot(b: ir.Body, info: BodyInfo, blk: u64, dst_lo: u64, dst_hi: u64) -> bool {
     match b.blocks[blk].term {
         ir.Raise(cause: cause, ..) => match cause {
-            ir.Fail(a) => slot_may_touch_range(b, a, dst_lo, dst_hi, false),
-            ir.Unwrap(Some(a)) => slot_may_touch_range(b, a, dst_lo, dst_hi, false),
+            ir.Fail(a) => slot_may_touch_range(b, info, a, dst_lo, dst_hi, false),
+            ir.Unwrap(Some(a)) => slot_may_touch_range(b, info, a, dst_lo, dst_hi, false),
             ir.Assert(text: tx, left: l, right: r, ..) => {
-                slot_may_touch_range(b, tx, dst_lo, dst_hi, false)
-                    || slot_may_touch_range(b, l, dst_lo, dst_hi, false)
-                    || slot_may_touch_range(b, r, dst_lo, dst_hi, false)
+                slot_may_touch_range(b, info, tx, dst_lo, dst_hi, false)
+                    || slot_may_touch_range(b, info, l, dst_lo, dst_hi, false)
+                    || slot_may_touch_range(b, info, r, dst_lo, dst_hi, false)
             }
             ir.Bounds
                 | ir.Unwrap(None | Some(..))
@@ -629,6 +847,7 @@ fn reset_walk(mut walk: ForwardWalk) {
 // observing the forwarded destination, returning normally (for DstOut), or looping back.
 fn fail_paths_safe(
     b: ir.Body,
+    info: BodyInfo,
     out: u32,
     dst: ForwardDst,
     words: u64,
@@ -661,7 +880,7 @@ fn fail_paths_safe(
                 DstOut(offset: offset) => inst_touches_dst_out(b, k, out, offset, words, false),
                 DstSlot(first: first) => {
                     let hi: u64 = int.widen(first)
-                    inst_touches_dst_slot(b, k, hi + 1 - words, hi)
+                    inst_touches_dst_slot(b, info, k, hi + 1 - words, hi)
                 }
             }
             if bad {
@@ -677,7 +896,7 @@ fn fail_paths_safe(
             }
             DstSlot(first: first) => {
                 let hi: u64 = int.widen(first)
-                if term_touches_dst_slot(b, u, hi + 1 - words, hi) {
+                if term_touches_dst_slot(b, info, u, hi + 1 - words, hi) {
                     return false
                 }
             }
@@ -692,6 +911,7 @@ fn fail_paths_safe(
 // their failure edges.
 fn normal_paths_reach_store(
     b: ir.Body,
+    info: BodyInfo,
     out: u32,
     dst: ForwardDst,
     words: u64,
@@ -737,7 +957,7 @@ fn normal_paths_reach_store(
                 DstOut(offset: offset) => inst_touches_dst_out(b, m, out, offset, words, true),
                 DstSlot(first: first) => {
                     let hi: u64 = int.widen(first)
-                    inst_touches_dst_slot(b, m, hi + 1 - words, hi)
+                    inst_touches_dst_slot(b, info, m, hi + 1 - words, hi)
                 }
             }
             if bad {
@@ -747,7 +967,7 @@ fn normal_paths_reach_store(
         }
         if let DstSlot(first: first) = dst {
             let hi: u64 = int.widen(first)
-            if term_touches_dst_slot(b, u, hi + 1 - words, hi) {
+            if term_touches_dst_slot(b, info, u, hi + 1 - words, hi) {
                 return false
             }
         }
@@ -781,7 +1001,7 @@ fn pure_return_sink_match(
     edge: u32,
     vals: List[ir.ValueId],
 ) -> Option[u32] {
-    if !info.out_ok || info.out_escaped || join_blk == 0 {
+    if join_blk == 0 {
         return None
     }
     let blk = b.blocks[join_blk]
@@ -927,30 +1147,37 @@ fn try_candidate(
     call_id: u32,
     width: u64,
     mut walk: ForwardWalk,
+    mut log: ForwardLog,
 ) -> Result[ForwardPlan, Option[ForwardMiss]] {
     let row = b.calls[int.widen(call_id)]
     let ir.Direct(_) = row.callee else {
-        return Error(None)
+        return refuse_forward(mut log, None, "indirect_callee")
     }
-    if row.results.len != 0 || row.args.len == 0 || width == 0 {
-        return Error(None)
+    if row.results.len != 0 {
+        return refuse_forward(mut log, None, "call_has_results")
+    }
+    if row.args.len == 0 {
+        return refuse_forward(mut log, None, "call_no_args")
+    }
+    if width == 0 {
+        return refuse_forward(mut log, None, "unknown_result_width")
     }
     let ir.ByAddress(out_addr) = b.args[int.widen(row.args.start)] else {
-        return Error(None)
+        return refuse_forward(mut log, None, "out_not_by_addr")
     }
     let Some(base_slot) = addr_slot(b, out_addr) else {
-        return Error(None)
+        return refuse_forward(mut log, None, "out_not_slot")
     }
     let out_aid: u64 = int.widen(out_addr.id)
     if info.addr_defs[out_aid] != 1 || info.addr_uses[out_aid] != 1 {
-        return Error(Some(SharedTemporary))
+        return refuse_forward(mut log, Some(SharedTemporary), "tmp_addr_multi_use")
     }
     let place_k = info.addr_def_inst[out_aid]
     if place_k == NO_INDEX || info.inst_block[place_k] != blk_id || place_k >= k {
-        return Error(Some(SharedTemporary))
+        return refuse_forward(mut log, Some(SharedTemporary), "tmp_place_not_before_call")
     }
     let ir.Place(fail: None, ..) = b.insts[place_k] else {
-        return Error(Some(SharedTemporary))
+        return refuse_forward(mut log, Some(SharedTemporary), "tmp_place_can_fail")
     }
     let blk_end = ir.end(b.blocks[blk_id].insts)
     let mut reload = k + 1
@@ -984,24 +1211,15 @@ fn try_candidate(
         ir.push(mut vals, rv)
         n += 1
     }
-    if n < 3 || n < width {
-        return Error(Some(ShortReload))
+    if n < 3 {
+        return refuse_forward(mut log, Some(ShortReload), "reload_too_short")
     }
-    // Temporary buffer `[base_slot - (n - 1) ..= base_slot]` must be completely private to this call+reloads.
-    for j in 0u64 .. n {
-        let sid: u64 = int.widen(base_slot) - j
-        let want: u64 = if j == 0 {
-            2
-        } else {
-            1
-        }
-        if info.slot_places[sid] != want {
-            return Error(Some(SharedTemporary))
-        }
+    if n < width {
+        return refuse_forward(mut log, Some(ShortReload), "reload_partial")
     }
     for j in 0u64 .. n {
         if info.val_uses[ir.value_name(vals[j])] != 1 {
-            return Error(Some(ReusedReload))
+            return refuse_forward(mut log, Some(ReusedReload), "reused_reload")
         }
     }
     let mut cur_blk = blk_id
@@ -1044,38 +1262,30 @@ fn try_candidate(
             let mut places: List[u64] = ir.empty_list()
             let mut stores: List[u64] = ir.empty_list()
             let mut dst: Option[ForwardDst] = None
-            let mut ok = true
             for j in 0u64 .. n {
                 let st = info.val_store[ir.value_name(cur_vals[j])]
                 let ir.Store(address: da, ..) = b.insts[st] else {
-                    ok = false
-                    break
+                    return refuse_forward(mut log, Some(StoreShape), "dst_not_store")
                 }
                 let daid: u64 = int.widen(da.id)
                 if info.addr_defs[daid] != 1 || info.addr_uses[daid] != 1 {
-                    ok = false
-                    break
+                    return refuse_forward(mut log, Some(StoreShape), "dst_addr_multi_use")
                 }
                 let dp = info.addr_def_inst[daid]
                 if dp == NO_INDEX || info.inst_block[dp] != cur_blk || dp >= st {
-                    ok = false
-                    break
+                    return refuse_forward(mut log, Some(StoreShape), "dst_place_misplaced")
                 }
                 if cur_blk == blk_id && dp < reload + 2 * n {
-                    ok = false
-                    break
+                    return refuse_forward(mut log, Some(StoreShape), "dst_place_before_reload")
                 }
                 let ir.Place(fail: None, ..) = b.insts[dp] else {
-                    ok = false
-                    break
+                    return refuse_forward(mut log, Some(StoreShape), "dst_place_can_fail")
                 }
                 if j == 0 {
-                    if info.out_ok && !info.out_escaped {
-                        if let Some(off) = addr_out_field(b, da, out) {
-                            let off_u: u64 = int.widen(off)
-                            if off_u + n <= 4294967295 {
-                                dst = Some(DstOut(offset: off))
-                            }
+                    if let Some(off) = addr_out_field(b, da, out) {
+                        let off_u: u64 = int.widen(off)
+                        if off_u + n <= 4294967295 {
+                            dst = Some(DstOut(offset: off))
                         }
                     }
                     if dst == None {
@@ -1087,8 +1297,7 @@ fn try_candidate(
                         }
                     }
                     if dst == None {
-                        ok = false
-                        break
+                        return refuse_forward(mut log, Some(StoreShape), "dst_not_out_or_slot")
                     }
                 } else {
                     let matched = match dst {
@@ -1099,15 +1308,11 @@ fn try_candidate(
                         None => false,
                     }
                     if !matched {
-                        ok = false
-                        break
+                        return refuse_forward(mut log, Some(StoreShape), "dst_non_contiguous")
                     }
                 }
                 ir.push(mut places, dp)
                 ir.push(mut stores, st)
-            }
-            if !ok {
-                return Error(Some(StoreShape))
             }
             store_places = take places
             store_insts = take stores
@@ -1115,24 +1320,24 @@ fn try_candidate(
             break
         }
         let ir.Jump(edge_id) = b.blocks[cur_blk].term else {
-            return Error(Some(NoSingleStore))
+            return refuse_forward(mut log, Some(NoSingleStore), "chain_not_jump")
         }
         let target: u64 = int.widen(b.edges[int.widen(edge_id.id)].target.id)
         if target == 0 || target == cur_blk || target == blk_id {
-            return Error(Some(NoSingleStore))
+            return refuse_forward(mut log, Some(NoSingleStore), "chain_cycle")
         }
         for h in 0u64 .. list.len(hops) {
             if hops[h].target == target {
-                return Error(Some(NoSingleStore))
+                return refuse_forward(mut log, Some(NoSingleStore), "chain_revisited_hop")
             }
         }
         if info.pred_count[target] == 1 {
             if steps >= FORWARD_CHAIN_LIMIT {
-                return Error(Some(NoSingleStore))
+                return refuse_forward(mut log, Some(NoSingleStore), "chain_depth_cap")
             }
             let er = b.edges[int.widen(edge_id.id)].args
             if er.len != b.blocks[target].params.len {
-                return Error(Some(NoSingleStore))
+                return refuse_forward(mut log, Some(NoSingleStore), "chain_arity_mismatch")
             }
             let mut positions: List[u64] = ir.empty_list()
             let mut next_vals: List[ir.ValueId] = ir.empty_list()
@@ -1141,17 +1346,21 @@ fn try_candidate(
                 for m in 0u64 .. int.widen(er.len) {
                     if b.pool[int.widen(er.start) + m].id == cur_vals[j].id {
                         if pos != NO_INDEX {
-                            return Error(Some(NoSingleStore))
+                            return refuse_forward(
+                                mut log,
+                                Some(NoSingleStore),
+                                "chain_arg_duplicate",
+                            )
                         }
                         pos = m
                     }
                 }
                 if pos == NO_INDEX {
-                    return Error(Some(NoSingleStore))
+                    return refuse_forward(mut log, Some(NoSingleStore), "chain_arg_missing")
                 }
                 let pv = ir.param(b, target, pos)
                 if info.val_uses[ir.value_name(pv)] != 1 {
-                    return Error(Some(NoSingleStore))
+                    return refuse_forward(mut log, Some(NoSingleStore), "chain_param_multi_use")
                 }
                 ir.push(mut positions, pos)
                 ir.push(mut next_vals, pv)
@@ -1163,26 +1372,28 @@ fn try_candidate(
             continue
         }
         let Some(off) = pure_return_sink_match(b, info, out, target, edge_id.id, cur_vals) else {
-            return Error(Some(NoSingleStore))
+            return refuse_forward(mut log, Some(NoSingleStore), "sink_shape_mismatch")
         }
         dst_opt = Some(DstOut(offset: off))
         sink = Some(InlineSink(from_blk: cur_blk, join_blk: target, edge: edge_id.id, offset: off))
         break
     }
     let Some(dst) = dst_opt else {
-        return Error(Some(NoSingleStore))
+        return refuse_forward(mut log, Some(NoSingleStore), "no_destination")
     }
+    let tmp_hi: u64 = int.widen(base_slot)
+    let tmp_lo = tmp_hi + 1 - n
     match dst {
         DstOut(offset: offset) => {
             if !info.out_ok || info.out_escaped {
-                return Error(Some(ObservedOutput))
+                return refuse_forward(mut log, Some(ObservedOutput), "out_escaped")
             }
             if sink == None {
                 let ir.Return(ret_vals) = b.blocks[cur_blk].term else {
-                    return Error(Some(ObservedOutput))
+                    return refuse_forward(mut log, Some(ObservedOutput), "out_not_return")
                 }
                 if ret_vals.len != 0 {
-                    return Error(Some(ObservedOutput))
+                    return refuse_forward(mut log, Some(ObservedOutput), "out_not_void_return")
                 }
                 let mut st_max = 0u64
                 for j in 0u64 .. n {
@@ -1192,12 +1403,34 @@ fn try_candidate(
                 }
                 for m in st_max + 1 .. ir.end(b.blocks[cur_blk].insts) {
                     if ir.fail_of(b, b.insts[m]) != None {
-                        return Error(Some(ObservedOutput))
+                        return refuse_forward(
+                            mut log,
+                            Some(ObservedOutput),
+                            "out_trailing_can_fail",
+                        )
                     }
                     match b.insts[m] {
-                        ir.Call(..)
-                            | ir.Drop(..)
-                            | ir.Tick(..) => return Error(Some(ObservedOutput)),
+                        ir.Call(
+                            ..,
+                        ) => return refuse_forward(
+                            mut log,
+                            Some(ObservedOutput),
+                            "out_trailing_call",
+                        ),
+                        ir.Drop(address: a, ..) => if !private_forward_drop(b, info, a, out_addr) {
+                            return refuse_forward(
+                                mut log,
+                                Some(ObservedOutput),
+                                "out_trailing_drop",
+                            )
+                        },
+                        ir.Tick(
+                            ..,
+                        ) => return refuse_forward(
+                            mut log,
+                            Some(ObservedOutput),
+                            "out_trailing_tick",
+                        ),
                         ir.Const(..)
                             | ir.Literal(..)
                             | ir.Binary(..)
@@ -1208,33 +1441,56 @@ fn try_candidate(
                             | ir.Store(..) => {}
                     }
                     if inst_touches_dst_out(b, m, out, offset, n, true) {
-                        return Error(Some(ObservedOutput))
+                        return refuse_forward(
+                            mut log,
+                            Some(ObservedOutput),
+                            "out_trailing_read_write",
+                        )
                     }
                 }
             }
         }
         DstSlot(first: first) => {
-            if info.has_base_addr {
-                return Error(Some(SlotOverlap))
-            }
             let dst_hi: u64 = int.widen(first)
             let dst_lo = dst_hi + 1 - n
-            let tmp_hi: u64 = int.widen(base_slot)
-            let tmp_lo = tmp_hi + 1 - n
-            if !(dst_hi < tmp_lo || tmp_hi < dst_lo) {
-                return Error(Some(SlotOverlap))
+            if forward_intersects(info.derived, dst_lo, dst_hi) {
+                return refuse_forward(mut log, Some(SlotOverlap), "slot_has_base_addr")
             }
-            if info.has_located_slot && info.max_located_slot >= dst_lo {
-                return Error(Some(SlotOverlap))
+            if !(dst_hi < tmp_lo || tmp_hi < dst_lo) {
+                return refuse_forward(mut log, Some(SlotOverlap), "slot_overlaps_tmp")
+            }
+            if forward_intersects(info.located, dst_lo, dst_hi) {
+                return refuse_forward(mut log, Some(SlotOverlap), "slot_located_alias")
             }
             let arg_start: u64 = int.widen(row.args.start)
             for i in arg_start + 1 .. ir.end(row.args) {
                 if let ir.ByAddress(a) = b.args[i] {
-                    if slot_may_touch_range(b, a, dst_lo, dst_hi, false) {
-                        return Error(Some(SlotOverlap))
+                    if slot_may_touch_range(b, info, a, dst_lo, dst_hi, false) {
+                        return refuse_forward(
+                            mut log,
+                            Some(SlotOverlap),
+                            "slot_aliased_by_call_arg",
+                        )
                     }
                 }
             }
+        }
+    }
+    if crosses_temporary(info.derived, tmp_lo, tmp_hi) {
+        return refuse_forward(mut log, Some(SharedTemporary), "tmp_derived_alias")
+    }
+    if crosses_temporary(info.located, tmp_lo, tmp_hi) {
+        return refuse_forward(mut log, Some(SharedTemporary), "tmp_located_alias")
+    }
+    for j in 0u64 .. n {
+        let sid: u64 = int.widen(base_slot) - j
+        let want: u64 = if j == 0 {
+            2
+        } else {
+            1
+        }
+        if info.slot_places[sid] != want {
+            return refuse_forward(mut log, Some(SharedTemporary), "tmp_slot_aliased")
         }
     }
     reset_walk(mut walk)
@@ -1244,8 +1500,8 @@ fn try_candidate(
         ir.push(mut walk_blks, hops[h].target)
     }
     if let Some(from_blk) = postdom_from {
-        if !normal_paths_reach_store(b, out, dst, n, from_blk, cur_blk, mut walk) {
-            return Error(Some(UnsafeFailurePath))
+        if !normal_paths_reach_store(b, info, out, dst, n, from_blk, cur_blk, mut walk) {
+            return refuse_forward(mut log, Some(UnsafeFailurePath), "store_does_not_postdom")
         }
         ir.push(mut walk_blks, cur_blk)
     }
@@ -1278,17 +1534,17 @@ fn try_candidate(
                 DstOut(offset: offset) => inst_touches_dst_out(b, m, out, offset, n, true),
                 DstSlot(first: first) => {
                     let hi: u64 = int.widen(first)
-                    inst_touches_dst_slot(b, m, hi + 1 - n, hi)
+                    inst_touches_dst_slot(b, info, m, hi + 1 - n, hi)
                 }
             }
             if bad {
-                return Error(Some(ClobberedDestination))
+                return refuse_forward(mut log, Some(ClobberedDestination), "clobbered_destination")
             }
             push_fail(b, m, mut walk.pending)
         }
     }
-    if !fail_paths_safe(b, out, dst, n, walk_blks, mut walk) {
-        return Error(Some(UnsafeFailurePath))
+    if !fail_paths_safe(b, info, out, dst, n, walk_blks, mut walk) {
+        return refuse_forward(mut log, Some(UnsafeFailurePath), "fail_path_observes_dst")
     }
     Ok(ForwardPlan(
         call_blk: blk_id,
@@ -1625,7 +1881,7 @@ fn snapshot_reads(
 }
 
 fn forward_snapshots(mut b: ir.Body, info: BodyInfo, mut groups: List[(u32, u32)]) -> bool {
-    if !info.has_located_slot
+    if list.is_empty(info.located)
         || info.max_located_slot + 1 < WIDE
         || list.is_empty(groups)
         || !list.is_empty(b.slot_words)
@@ -1730,12 +1986,12 @@ fn forward_pass(
     mut b: ir.Body,
     out: u32,
     widths: List[u64],
-    pass: ForwardSite,
+    mut log: ForwardLog,
     control: ForwardControl,
     mut remarks: List[ForwardRemark],
     mut slot_groups: List[(u32, u32)],
 ) -> Result[bool, ir.Invalid] {
-    let info = analyze(b, out)
+    let info = analyze(b, out, slot_groups)
     let ni = list.len(b.insts)
     let ns = list.len(info.slot_places)
     let nb = list.len(b.blocks)
@@ -1762,7 +2018,14 @@ fn forward_pass(
             let ir.Call(call: c) = b.insts[k] else {
                 continue
             }
-            let site = ForwardSite(body: pass.body, call: c.id, pass: pass.pass)
+            if !log.trace && widths[int.widen(c.id)] == 0 {
+                continue
+            }
+            log.site.call = c.id
+            if log.trace {
+                log.place = place_of(b, k)
+            }
+            let site = log.site
             let plan = match try_candidate(
                 b,
                 info,
@@ -1772,6 +2035,7 @@ fn forward_pass(
                 c.id,
                 widths[int.widen(c.id)],
                 mut walk,
+                mut log,
             ) {
                 Ok(take plan) => plan,
                 Error(Some(why)) => {
@@ -1781,6 +2045,7 @@ fn forward_pass(
                 Error(None) => continue,
             }
             let outcome = if is_isolated(control.isolate, site) {
+                note_forward(mut log, Some(Isolated), "isolated")
                 Missed(Isolated)
             } else if plan_conflicts(
                 plan,
@@ -1790,6 +2055,7 @@ fn forward_pass(
                 claimed_join,
                 out_ranges,
             ) {
+                note_forward(mut log, Some(Conflicting), "changed_during_pass")
                 Missed(Conflicting)
             } else {
                 claim_plan(
@@ -1811,7 +2077,7 @@ fn forward_pass(
             ir.validate(b, ir.After)?
             return Ok(true)
         }
-        forward_field_moves(mut b, info, slot_groups)
+        forward_field_moves(mut b, info, slot_groups, mut log)
         return Ok(false)
     }
     apply_plans(mut b, out, info, take plans, mut slot_groups)?

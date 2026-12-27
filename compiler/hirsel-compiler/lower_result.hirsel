@@ -428,8 +428,20 @@ fn private_snapshot(
 
 // Keep the snapshot at its original evaluation point. Only address formation
 // separates it from the field store, so no mutation or failure moves across it.
-fn forward_field_moves(mut b: ir.Body, info: BodyInfo, groups: List[(u32, u32)]) {
-    if list.len(groups) < 2 || !info.has_located_slot {
+fn forward_field_moves(
+    mut b: ir.Body,
+    info: BodyInfo,
+    groups: List[(u32, u32)],
+    mut log: ForwardLog,
+) {
+    log.site.call = check.NONE
+    log.place = 0
+    if list.len(groups) < 2 {
+        note_forward(mut log, None, "field_move_too_few_groups")
+        return
+    }
+    if list.is_empty(info.located) {
+        note_forward(mut log, None, "field_move_no_located_slot")
         return
     }
     let mut copies = 0u64
@@ -439,10 +451,12 @@ fn forward_field_moves(mut b: ir.Body, info: BodyInfo, groups: List[(u32, u32)])
         }
     }
     if copies < 2 {
+        note_forward(mut log, None, "field_move_no_pair")
         return
     }
     for row in b.addresses {
         if let ir.StackBase = row.base {
+            note_forward(mut log, None, "field_move_stack_base")
             return
         }
     }
@@ -455,7 +469,31 @@ fn forward_field_moves(mut b: ir.Body, info: BodyInfo, groups: List[(u32, u32)])
                 ir.Const(..) => continue,
                 ir.Place(address: a, fail: None)
                     | ir.Locate(address: a, ..) if addr_slot(b, a) != None => continue,
-                ir.Call(..) => {},
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    if log.trace {
+                        log.site.call = c.id
+                        log.place = place_of(b, k)
+                    }
+                    let ir.Runtime(r) = row.callee else {
+                        prior = NO_INDEX
+                        continue
+                    }
+                    if !ir.spelled(b, r, "move_bytes") {
+                        prior = NO_INDEX
+                        continue
+                    }
+                    if row.results.len != 0 {
+                        note_forward(mut log, None, "field_move_non_void")
+                        prior = NO_INDEX
+                        continue
+                    }
+                    if row.args.len != 3 {
+                        note_forward(mut log, None, "field_move_out_missing")
+                        prior = NO_INDEX
+                        continue
+                    }
+                }
                 ir.Const(..)
                     | ir.Literal(..)
                     | ir.Binary(..)
@@ -472,27 +510,34 @@ fn forward_field_moves(mut b: ir.Body, info: BodyInfo, groups: List[(u32, u32)])
                 }
             }
             let first = replace(mut prior, k)
-            if first == NO_INDEX
-                || ir.fail_of(b, b.insts[first]) != None
-                || ir.fail_of(b, b.insts[k]) != None {
+            if first == NO_INDEX {
+                continue
+            }
+            if ir.fail_of(b, b.insts[first]) != None || ir.fail_of(b, b.insts[k]) != None {
+                note_forward(mut log, Some(UnsafeFailurePath), "field_move_can_fail")
                 continue
             }
             let Some((to, src, n)) = moved_words(b, defs, first) else {
+                note_forward(mut log, None, "field_move_invalid_source")
                 continue
             }
             let Some((dst, from, count)) = moved_words(b, defs, k) else {
+                note_forward(mut log, None, "field_move_invalid_target")
                 continue
             }
             if count != n
                 || n < WIDE
                 || info.val_uses[ir.value_name(to)] != 1
                 || info.val_uses[ir.value_name(from)] != 1 {
+                note_forward(mut log, None, "field_move_ineligible")
                 continue
             }
             let (Some(a), Some(z)) = (located(b, defs, src), located(b, defs, dst)) else {
+                note_forward(mut log, None, "field_move_address_mismatch")
                 continue
             }
             let Some(slot) = addr_slot(b, z) else {
+                note_forward(mut log, None, "field_move_dst_not_slot")
                 continue
             }
             let apart = match b.addresses[int.widen(a.id)].base {
@@ -515,9 +560,15 @@ fn forward_field_moves(mut b: ir.Body, info: BodyInfo, groups: List[(u32, u32)])
                     | ir.ContextBase => false,
             }
             let (Some(write), Some(read)) = (located(b, defs, to), located(b, defs, from)) else {
+                note_forward(mut log, None, "field_move_snapshot_address")
                 continue
             }
-            if !apart || !private_snapshot(b, info, groups, write, read, n) {
+            if !apart {
+                note_forward(mut log, Some(SlotOverlap), "field_move_overlap")
+                continue
+            }
+            if !private_snapshot(b, info, groups, write, read, n) {
+                note_forward(mut log, Some(SharedTemporary), "field_move_shared_snapshot")
                 continue
             }
             let target = b.addresses[int.widen(z.id)]
@@ -533,6 +584,148 @@ fn forward_field_moves(mut b: ir.Body, info: BodyInfo, groups: List[(u32, u32)])
     if !list.is_empty(gone) {
         pr_apply(mut b, [], gone)
     }
+}
+
+// Scalar returns below the bulk-copy threshold read every word first, then
+// store them in order. Recognize them before share_exit joins the returns.
+fn scalar_return_home(b: ir.Body, info: BodyInfo, out: u32, r: ir.Range) -> Option[ResultHome] {
+    let end = ir.end(r)
+    if int.widen(r.len) < 4 * LARGE_ARGUMENT {
+        return None
+    }
+    let ir.Store(address: last, ..) = b.insts[end - 1] else {
+        return None
+    }
+    let n: u64 = int.widen(addr_out_field(b, last, out)?) + 1
+    if n < LARGE_ARGUMENT || 4 * n > int.widen(r.len) {
+        return None
+    }
+    let first = end - 4 * n
+    let mut high = 0u64
+    for j in 0u64 .. n {
+        let k = first + 2 * j
+        let m = k + 2 * n
+        let ir.Read(result: v, address: a) = b.insts[k + 1] else {
+            return None
+        }
+        let ir.Store(address: z, value: x) = b.insts[m + 1] else {
+            return None
+        }
+        let s: u64 = int.widen(addr_slot(b, a)?)
+        if j == 0 {
+            high = s
+        }
+        if s + j != high
+            || x != v
+            || info.val_uses[ir.value_name(v)] != 1
+            || b.insts[k] != ir.Place(address: a, fail: None)
+            || b.insts[m] != ir.Place(address: z, fail: None)
+            || info.addr_uses[int.widen(a.id)] != 1
+            || info.addr_uses[int.widen(z.id)] != 1
+            || addr_out_field(b, z, out) != Some(ir.narrow(j)) {
+            return None
+        }
+    }
+    Some(ResultHome(low: high + 1 - n, high: high, word: 0))
+}
+
+// Account for every use of a local pointer, including indexed accesses.
+// Neither the pointer nor its offsets may be returned, compared or stored.
+fn local_result_addresses(b: ir.Body, info: BodyInfo, h: ResultHome) -> bool {
+    let mut pointers: List[bool] = []
+    ir.fill(mut pointers, int.widen(b.values), false)
+    let mut left = 0u64
+    for inst in b.insts {
+        match inst {
+            ir.Locate(result: v, address: a) if slot_in(b, a, h) => {
+                pointers[ir.value_name(v)] = true
+                left += info.val_uses[ir.value_name(v)]
+            }
+            ir.Binary(
+                op: ir.Add,
+                ty: ir.I64 | ir.U64,
+                left: x,
+                result: v,
+                fail: None,
+                ..,
+            ) if pointers[ir.value_name(x)] => {
+                left -= 1
+                pointers[ir.value_name(v)] = true
+                left += info.val_uses[ir.value_name(v)]
+            }
+            ir.Place(address: a, ..) => {
+                let base = b.addresses[int.widen(a.id)].base
+                if let ir.BaseAddress(..) | ir.StackBase = base {
+                    return false
+                }
+            }
+            ir.Read(address: a, ..) | ir.Store(address: a, ..) => {
+                let id: u64 = int.widen(a.id)
+                if let ir.ValueBase(v) = b.addresses[id].base && pointers[ir.value_name(v)] {
+                    if info.addr_defs[id] != 1 || info.addr_uses[id] != 1 {
+                        return false
+                    }
+                    left -= 1
+                }
+            }
+            ir.Drop(..) | ir.Tick(..) | ir.Call(..) => return false,
+            ir.Const(..) | ir.Literal(..) | ir.Binary(..) | ir.Compare(..) | ir.Locate(..) => {}
+        }
+    }
+    left == 0
+}
+
+fn forward_scalar_returns(mut b: ir.Body, out: u32, groups: List[(u32, u32)], mut log: ForwardLog) {
+    let info = analyze(b, out, groups)
+    if !info.out_ok || info.out_escaped {
+        note_forward(mut log, Some(ObservedOutput), "scalar_out_escaped")
+        return
+    }
+    let mut home: Option[ResultHome] = None
+    let mut gone: List[bool] = []
+    let mut writes = 0u64
+    for blk in b.blocks {
+        let ir.Return(r) = blk.term else {
+            continue
+        }
+        if r.len != 0 {
+            note_forward(mut log, Some(ObservedOutput), "scalar_non_void")
+            return
+        }
+        let Some(h) = scalar_return_home(b, info, out, blk.insts) else {
+            note_forward(mut log, Some(StoreShape), "scalar_incomplete_copy")
+            return
+        }
+        let n = h.high + 1 - h.low
+        if let Some(old) = home {
+            if old.low != h.low || old.high != h.high {
+                note_forward(mut log, Some(NoSingleStore), "scalar_different_homes")
+                return
+            }
+        } else {
+            if !list.contains(groups, (ir.narrow(h.low), ir.narrow(n))) {
+                note_forward(mut log, Some(SharedTemporary), "scalar_partial_group")
+                return
+            }
+            home = Some(h)
+            ir.fill(mut gone, list.len(b.insts), false)
+        }
+        let end = ir.end(blk.insts)
+        for i in end - 4 * n .. end {
+            gone[i] = true
+        }
+        writes += n
+    }
+    let Some(h) = home else {
+        note_forward(mut log, Some(NoSingleStore), "scalar_no_return")
+        return
+    }
+    if writes != info.val_uses[int.widen(out)] || !local_result_addresses(b, info, h) {
+        note_forward(mut log, Some(ObservedOutput), "scalar_observable_home")
+        return
+    }
+    move_homes(mut b, out, [h])
+    pr_remove(mut b, [], gone)
 }
 
 fn build_in_result(mut b: ir.Body, out: u32, width: u64, groups: List[(u32, u32)]) {

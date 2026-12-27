@@ -2939,3 +2939,131 @@ fn large_record_snapshot_drops_an_owned_field_once_on_both_exits() {
     let ran = rn_run(swap(source, "saved(mut row, 1)", "saved(mut row, 0)"))
     assert(ran.result == None && ran.out == "x" && ran.leaked == 0)
 }
+
+fn wf_slot_copy() -> String {
+    let text = swap(fc_copy(), "v0 field 0", "s5")
+    let next = swap(text, "v0 field 1", "s4")
+    swap(next, "v0 field 2", "s3")
+}
+
+@test
+fn wide_slots_only_conflict_with_intersecting_derived_addresses() {
+    let raw = swap(wf_slot_copy(), "values 4", "values 5")
+    let read = swap(raw, "  address a7\n  drop a7\n", "")
+    let use_at = swap(
+        read,
+        "  address a4\n",
+        "  address a7\n  address a8\n  address a9\n  v4 = read a9\n  address a4\n",
+    )
+    for slot in 0u32 .. 9 {
+        let text = swap(
+            use_at,
+            "b0(v0):", "addr a8 = a7 field 1\naddr a9 = a8 field \(8 - slot)\nb0(v0):",
+        )
+        let mut b = rv_finish(load(text))
+        if slot <= 2 {
+            fc_try(mut b, 3, [], lower.Missed(lower.SharedTemporary), "tmp_derived_alias")
+        } else if slot <= 5 {
+            fc_try(mut b, 3, [], lower.Missed(lower.SlotOverlap), "slot_has_base_addr")
+        } else {
+            fc_try(mut b, 3, [], lower.Applied, "")
+            assert(wf_stats(b) == (7, 1, 0))
+        }
+    }
+}
+
+@test
+fn located_intervals_and_temporary_overlap_report_the_actual_conflict() {
+    let raw = swap(wf_slot_copy(), "values 4", "values 5")
+    let text = swap(raw, "  address a7\n  drop a7\n", "")
+    let call = swap(text, "  address a0\n", "  address a7\n  v4 = locate a7\n  address a0\n")
+    let source = swap(call, "(&a0)", "(&a0, v4)")
+    let mut unused = rv_finish(load(call))
+    fc_try(mut unused, 3, [], lower.Applied, "")
+    let mut unknown = rv_finish(load(source))
+    fc_try(mut unknown, 3, [], lower.Missed(lower.SlotOverlap), "slot_located_alias")
+    for lo in 3u32 .. 10 {
+        let mut b = rv_finish(load(source))
+        let groups: List[(u32, u32)] = [(0, 3), (lo, 10 - lo)]
+        if lo <= 5 {
+            fc_try(mut b, 3, take groups, lower.Missed(lower.SlotOverlap), "slot_located_alias")
+        } else {
+            fc_try(mut b, 3, take groups, lower.Applied, "")
+            assert(wf_stats(b) == (7, 0, 0))
+            wf_verify_direct(b)
+        }
+    }
+    let mut b = rv_finish(load(wf_slot_copy()))
+    for i in 0u64 .. 3 {
+        b.addresses[4 + i].base = ir.SlotBase(ir.SlotId(id: int.narrow(4 - i)))
+    }
+    fc_try(mut b, 3, [], lower.Missed(lower.SlotOverlap), "slot_overlaps_tmp")
+}
+
+@test
+fn only_an_infallible_private_drop_may_follow_a_forwarded_output() {
+    let mut accepted = rv_finish(load(fc_copy()))
+    fc_try(mut accepted, 3, [(0, 3), (9, 1)], lower.Applied, "")
+    assert(wf_stats(accepted) == (7, 0, 0))
+    let ir.Drop(address: a, fail: None) = accepted.insts[3] else {
+        fail("forwarding lost the private drop")
+    }
+    assert(accepted.addresses[int.widen(a.id)].base == ir.SlotBase(ir.SlotId(id: 6)))
+    wf_verify_direct(accepted)
+    for (
+        from,
+        to,
+        reason,
+    ) in [
+        ("drop a7", "drop a7 fail b1", "out_trailing_can_fail"),
+        ("s9", "v0 field 1", "out_escaped"),
+        ("s9", "v0 field 2", "out_escaped"),
+        ("s9", "v0 field 0", "out_escaped"),
+        ("drop a7", "step", "out_trailing_tick"),
+        ("drop a7", "call f1 ()", "out_trailing_call"),
+        ("drop a7", "store a7, v0", "out_escaped"),
+        ("s9", "s9 field 1", "out_trailing_drop"),
+    ] {
+        let mut b = rv_finish(load(swap(fc_copy(), from, to)))
+        fc_try(mut b, 3, [(0, 3), (9, 1)], lower.Missed(lower.ObservedOutput), reason)
+    }
+}
+
+@test
+fn multi_exit_records_build_in_the_result_only_for_a_common_complete_home() {
+    let text =
+        #|type Record { count: u64, values: Inline[u64, 47] }
+        #|fn refresh(previous: Record, delta: u64) -> Record noalloc {
+        #|    let mut m = previous
+        #|    if m.count == 0u64 { return m }
+        #|    for i in 0u64 .. m.count {
+        #|        m.values[i] = int.wrapping_add(m.values[i], delta)
+        #|    }
+        #|    m
+        #|}
+        #|fn main() -> u64 {
+        #|    let previous = Record(count: 47, values: [7; 47])
+        #|    let early = refresh(Record(count: 0, values: [8; 47]), 5)
+        #|    let changed = refresh(previous, 5)
+        #|    previous.values[0] * 10000 + early.values[46] * 100 + changed.values[0] + changed.values[46]
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(text)
+    let b = bodies[wf_fn_index(m, "refresh")]
+    assert(wf_stats(b) == (0, 51, 49), graph.print(b))
+    assert(list.len(b.insts) == 228)
+    wf_verify_direct(b)
+    let ran = rn_start(c, bodies)
+    assert(ran.result == Some([70824]) && ran.leaked == 0)
+    let alternate = swap(text, "return m", "return Record(count: 0, values: [3; 47])")
+    assert(rn_gave(alternate, 70324, ""))
+    let failing = swap(text, "count: 47,", "count: 48,")
+    let failed = rn_run(failing)
+    assert(failed.result == None && failed.leaked == 0)
+    let larger = swap(text, "Inline[u64, 47]", "Inline[u64, 589]")
+    let wide = swap(swap(larger, "[7; 47]", "[7; 589]"), "[8; 47]", "[8; 589]")
+    let (big, checked, lowered) = wf_lower(wide)
+    assert(wf_moves(lowered[wf_fn_index(big, "refresh")], false) == [(0, 0, 4720)])
+    let res = rn_start(checked, lowered)
+    assert(res.result == ran.result && res.leaked == 0)
+}
