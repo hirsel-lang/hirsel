@@ -2004,6 +2004,54 @@ fn room_example() -> Example {
     )
 }
 
+// Small plain entries stay inside a leaf and any other entry is shared. Each map grows past one
+// leaf and shrinks again, and answers how often it was wrong.
+const ORDERED_MAPS: String =
+    #|type Mark: plain + shareable + send {}
+    #|type Slim: plain + shareable + send { word: u64, near: u32 }
+    #|type Owning: shareable + send { word: u64, page: Option[Arc[Bytes]] }
+    #|fn page(v: u64) -> Option[Arc[Bytes]] {
+    #|    if v % 3 == 0 { return None }
+    #|    let b: Bytes = [int.truncate(v)]
+    #|    Some(arc.new(take b))
+    #|}
+    #|fn paged(p: Option[Arc[Bytes]]) -> u64 { match p { Some(b) => int.widen(b[0]), None => 99 } }
+    #|fn kept[K: ordered + shareable + send, V: shareable + send](
+    #|    n: u64, key: fn(u64) -> K, value: fn(u64) -> V, word: fn(V) -> u64,
+    #|) -> u64 {
+    #|    let mut ids = 0u64
+    #|    let mut bad = 0u64
+    #|    let mut m: std.omap.OMap[K, V] = std.omap.new()
+    #|    for i in 0u64 .. n {
+    #|        let k = i * 13 % n
+    #|        let (take next, _) = std.omap.insert(mut ids, m, key(k), value(k))
+    #|        m = take next
+    #|        if std.omap.storage_charge(m, 8, 8) != std.omap.scan_storage_charge(m, 8, 8) { bad += 1 }
+    #|    }
+    #|    for i in 0u64 .. n {
+    #|        match std.omap.get(m, key(i)) {
+    #|            Some(v) => { if word(v) != word(value(i)) { bad += 1 } },
+    #|            None => { bad += 1 },
+    #|        }
+    #|        m = std.omap.remove(mut ids, m, key(i))
+    #|        if std.omap.len(m) != n - 1 - i { bad += 1 }
+    #|    }
+    #|    bad
+    #|}
+    #|fn maps(n: u64) -> String {
+    #|    let same = fn(i: u64) -> u64 { i }
+    #|    let short = fn(i: u64) -> u32 { int.truncate(i) }
+    #|    let text = fn(i: u64) -> String { string.from("k\(i)") }
+    #|    let unit = kept(n, same, fn(_: u64) -> () { () }, fn(_: ()) -> u64 { 1 })
+    #|    let mark = kept(n, short, fn(_: u64) -> Mark { Mark() }, fn(_: Mark) -> u64 { 1 })
+    #|    let slim = kept(n, short, fn(i: u64) -> Slim { Slim(word: i, near: 2) }, fn(s: Slim) -> u64 { s.word })
+    #|    let shared = kept(n, same, page, paged)
+    #|    let own = kept(n, text, fn(i: u64) -> Owning { Owning(word: i, page: page(i)) }, fn(o: Owning) -> u64 { o.word * 256 + paged(o.page) })
+    #|    let named = kept(n, text, same, same)
+    #|    "\(unit) \(mark) \(slim) \(shared) \(own) \(named)"
+    #|}
+    #|
+
 // Copies ranges that are apart, that overlap either way and that are empty at the end of a list.
 // Element `i` holds `make(i)` before the copy, so every answer counts the elements that are wrong.
 fn range_example() -> Example {
@@ -4202,6 +4250,7 @@ fn reference(name: String, n: u64, rounds: u64) -> String {
     match name {
         "simd packed extract" | "simd lane order" | "float edges" => "=0",
         "digest boundaries" => "=true",
+        "ordered maps" => "=0 0 0 0 0 0",
         "values a statement drops" => "=done",
         "list room" => {
             let k = n % 9
@@ -4613,6 +4662,52 @@ fn execution_corpus_admits_packed_programs() -> Result[(), String] {
         assert(entry.definition == "main/main")
     }
     Ok(())
+}
+
+// A slice of elements that take no storage has the room of its length, and an owned list has
+// 2^64 - 1. Their headers are alike, so a recipe refuses to answer where it may read a slice.
+@test
+fn recipes_refuse_the_room_of_a_slice_of_elements_without_storage() -> Result[(), String] {
+    let mut answered = ""
+    for read in [
+        "list.capacity(part(xs).0)",
+        "{ let t = part(xs); list.capacity(t.0) }",
+        "list.capacity(Span(part: list.slice(xs, 0, 2)).part)",
+        "{ let mut s = list.slice(xs, 0, 2); list.capacity(s) }",
+        "lent(list.slice(xs, 0, 2))",
+    ] {
+        let source =
+            #|scoped type Span { part: View[List[()]] }
+            #|fn part(xs: List[()]) -> (View[List[()]], u64) in xs { (view list.slice(xs, 0, 2), 7) }
+            #|fn lent(xs: List[()]) -> u64 { list.capacity(xs) }
+            #|fn room(xs: List[()]) -> u64 { READ }
+            #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+            #|    let _ = stdout.write(out, "\(room([(), (), ()]))\n")
+            #|    Ok(())
+            #|}
+            #|
+        let (before, after) = option.unwrap(string.split_once(source, "READ"))
+        let code = "\(before)\(read)\(after)"
+        let capture = recipe_capture("grants: Some([Stdout])", code)
+        match hcompiler.release.prepare(capture, ".", b"", recipe_options()) {
+            Ok(plan) => match reached_plan(plan) {
+                Ok(_) => string.push(mut answered, "\(read)\n"),
+                Error(why) => expect_unrepresented(read, why)?,
+            },
+            Error(why) => expect_unrepresented(read, why)?,
+        }
+    }
+    if string.is_empty(answered) {
+        return Ok(())
+    }
+    Error("answered:\n\(answered)")
+}
+
+fn expect_unrepresented(read: String, why: String) -> Result[(), String] {
+    if string.contains(why, "a packed program cannot represent") {
+        return Ok(())
+    }
+    Error("\(read): \(why)")
 }
 
 // What Describe answers for `code`: the exit status and the failure it prints.
@@ -8228,6 +8323,7 @@ fn write_pair(
         (codec_capture(program, source), clone(standard))
     } else if e.name == "http exchanges"
         || e.name == "site failures"
+        || e.name == "ordered maps"
         || string.starts_with(e.name, "decoded ") {
         (std_capture(program, source), clone(standard))
     } else if e.name == "release snapshot" {
@@ -8309,6 +8405,10 @@ fn execution_images(work: Dir, checkout: Dir) waits {
     write_image(work, "slots.packed", take slots)
     let mut cases = execution_examples()
     list.push(mut cases, mldsa65_example(work))
+    list.push(
+        mut cases,
+        Example(name: "ordered maps", declarations: ORDERED_MAPS, body: "maps(40 + n % 9)"),
+    )
     list.push(
         mut cases,
         Example(
