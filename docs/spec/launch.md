@@ -47,12 +47,13 @@ considered and left out: it is a separate language feature and is unnecessary
 for launch configuration. There is no compiler rule naming `runner@1/runner` to
 require or extract a constant argument.
 
-- To capture the image on Linux, the native launcher opens `/proc/self/exe`
-  once and maps it read-only. The first digest reader hashes that mapping and
-  releases it. If mapping fails, the launcher hashes the opened file directly.
-  Replacement, rename or deletion of the file after launch leaves the digest
-  stable. Both native backends use the same runtime launch boundary. A closed
-  executable with no digest reader may omit capture on a run that is not recorded.
+- On Linux the first digest reader opens `/proc/self/exe`, hashes a read-only
+  mapping of it and keeps only the digest. The link names the inode that the
+  process runs, so replacement, rename or deletion of the file after launch
+  leaves the digest stable. If the link cannot be opened or mapped, the digest
+  is unavailable. Both native backends use the same runtime launch boundary. A
+  closed executable with no digest reader does not hash its image on a run that
+  is not recorded.
 - Darwin has no name for the running image itself, only the path it was started
   from. A program started directly opens that path once (`_NSGetExecutablePath`)
   and hashes the file at once, before its first statement, and keeps neither the

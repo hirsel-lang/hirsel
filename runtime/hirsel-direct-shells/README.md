@@ -896,7 +896,7 @@ remaining arguments verbatim through `args_len` and `args_get`. An explicit
 the default. Describe sets field 5. Preview also supplies fields 6–8 from
 stdin, bounded by the allowance. Place Store and Prepare paths must match
 the first supplied directory. Unknown fields, out-of-range byte indices
-and absent metadata (including image digest, retention and embedded input)
+and absent metadata (including retention, embedded input and the macOS image digest)
 return zero. No additional import slot is required.
 
 Both entry adapters consume leading `--hirsel-set=KEY=VALUE` arguments. An

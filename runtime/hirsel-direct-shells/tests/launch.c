@@ -1,7 +1,10 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -20,6 +23,7 @@ static unsigned writes, refused, entered;
 static const char **suffix;
 static const char invalid[] = "not started: invalid private launch option\n";
 static const char target[] = "linux";
+static uint8_t image[32];
 static const uint8_t revision[32] = {0x7f, [31] = 0xff};
 static const uint8_t payload[] = {0xff, 0, 'a', 0x80, '\n'};
 
@@ -75,7 +79,8 @@ static uint8_t entry(Word ctx, Word cfg, Word out) {
     if (current == Raw) return 0;
 #define WORD(f, i) request(ctx, f, i, 1)
     assert(!WORD(35, 0) && !WORD(UINTPTR_MAX, UINTPTR_MAX));
-    assert(!WORD(1, 0) && !WORD(2, 0) && !WORD(27, 0) && !WORD(28, 0));
+    assert(WORD(1, 0) == 32 && !WORD(2, 32) && !WORD(27, 0) && !WORD(28, 0));
+    for (Word i = 0; i < 32; i++) assert(WORD(2, i) == image[i]);
     assert(!WORD(29, 0) && !WORD(30, 0) && !WORD(31, 0) && !WORD(32, 0));
     assert(WORD(5, 0) == (current == Describe || current == Preview));
     assert(WORD(16, 0) == (current == Describe || current == Ordinary || current == Preview));
@@ -86,7 +91,7 @@ static uint8_t entry(Word ctx, Word cfg, Word out) {
         emit(ctx);
     } else if (current == Defaults) {
         assert(WORD(0, 0) == 16777216);
-        for (Word f = 1; f <= 34; f++) assert(!WORD(f, 0));
+        for (Word f = 3; f <= 34; f++) assert(!WORD(f, 0));
     } else if (current == Ordinary) {
         assert(WORD(0, 0) == 321);
     } else if (current == Preview) {
@@ -225,7 +230,20 @@ static void preview(enum Case scenario, const char *limit) {
     close(saved);
 }
 
-int main(void) {
+// Another SHA-256 names the image that the launch metadata must describe.
+static void read_image(const char *self) {
+    char command[4200];
+    assert(snprintf(command, sizeof command, "sha256sum '%s'", self) < (int)sizeof command);
+    FILE *sum = popen(command, "r");
+    assert(sum);
+    for (int i = 0; i < 32; i++) assert(fscanf(sum, "%2hhx", &image[i]) == 1);
+    while (fgetc(sum) != EOF) {}
+    assert(!pclose(sum));
+}
+
+int main(int argc, char **argv) {
+    assert(argc > 0);
+    read_image(argv[0]);
     raw_arguments();
     RUN(Describe, 2, "--hirsel-n-place=16777216", "--hirsel-describe");
     RUN(Ordinary, 1, "--hirsel-n-place=+321", "--hirsel-install", "--hirsel-describe",
