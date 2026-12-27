@@ -77,6 +77,8 @@ type Writer {
     opening: bool,
     // Uses whose local gave its value away.
     taken: Map[u32, u32],
+    // `overwritten_uses` of an evaluated body.
+    overwritten: Map[u32, bool],
     // Locals whose ownership has ended, in the order it was written.
     ended: List[u32],
     owned_rows: Map[u32, u32],
@@ -741,6 +743,7 @@ fn writer(base: u32, row_base: u32, vectors: Map[u32, u8]) -> Writer {
         guarding: false,
         opening: false,
         taken: map.new(),
+        overwritten: map.new(),
         ended: ir.empty_list(),
         owned_rows: map.new(),
         byte_locals: map.new(),
@@ -954,6 +957,65 @@ fn body_at(
     finish(take w, number)
 }
 
+// The uses in `body` whose value a later write can reach before its reader ends: a `take` of a
+// local that is assigned again, and an argument whose place a later argument of the call writes.
+fn overwritten_uses(
+    m: source.syntax.Module,
+    c: check.Checked,
+    body: source.syntax.ExprId,
+) -> Map[u32, bool] {
+    let mut uses: Map[u32, bool] = map.new()
+    let nodes = check.written_nodes(m, body)
+    let mut filled: Map[u32, bool] = map.new()
+    let mut writes: List[(u32, source.syntax.ExprId)] = ir.empty_list()
+    for s in nodes.stmts {
+        if let Assign(target: x, ..) = m.stmts[int.widen(s)] {
+            ir.push(mut writes, (native_root(m, c, x), x))
+            if c.kind[int.widen(x.index)] == check.LOCAL {
+                ir.map_insert(mut filled, c.target[int.widen(x.index)], true)
+            }
+        }
+    }
+    for k in nodes.args {
+        let a = m.args[int.widen(k)]
+        if a.mode == source.syntax.MUT {
+            ir.push(mut writes, (native_root(m, c, a.value), a.value))
+        }
+    }
+    if list.is_empty(writes) {
+        return uses
+    }
+    for e in nodes.exprs {
+        let x = source.syntax.ExprId(index: e)
+        if let Moved(operand: v, mode: mode, ..) = source.syntax.expr(m, x) {
+            let i: u64 = int.widen(v.index)
+            if mode == source.syntax.TAKE
+                && c.kind[i] == check.LOCAL
+                && ir.map_contains(filled, c.target[i]) {
+                ir.map_insert(mut uses, v.index, true)
+            }
+        }
+        if let source.syntax.Call(args: args, ..) = source.syntax.expr(m, x) {
+            for k in check.low(args) .. check.high(args) {
+                let a = m.args[k]
+                let root = native_root(m, c, a.value)
+                if a.mode == source.syntax.MUT || root == check.NONE {
+                    continue
+                }
+                for (key, place) in writes {
+                    if key == root
+                        && a.value.index < place.index
+                        && place.index < e
+                        && native_alias(m, c, place, a.value) {
+                        ir.map_insert(mut uses, a.value.index, true)
+                    }
+                }
+            }
+        }
+    }
+    uses
+}
+
 fn lower_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -969,6 +1031,9 @@ fn lower_body(
     let mut w = writer(base, next_row(ids), ids.vectors)
     w.normal = normal
     w.reference = ids.reference
+    if !normal {
+        w.overwritten = overwritten_uses(m, c, body)
+    }
     if !map.is_empty(ids.code_rows) {
         w.code_rows = ir.dup(ids.code_rows)
     }
@@ -1711,6 +1776,28 @@ fn local_value(
     Ok(home)
 }
 
+// An evaluated body reads a declared value where it lies, so one that a later write can reach
+// first gets a place of its own.
+fn kept_value(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    value: u32,
+) -> u32 {
+    let t = c.types[int.widen(x.index)]
+    if map.is_empty(w.overwritten)
+        || !ir.map_contains(w.overwritten, x.index)
+        || value == check.NONE
+        || owned_callable(c, t) {
+        return value
+    }
+    match declared(c, ids, t) {
+        Some(layout) => snapshot(mut w, layout, value),
+        None => value,
+    }
+}
+
 // Read holder `v` as its payload type `t`, into place `output` when there is one.
 fn payload_to(
     m: source.syntax.Module,
@@ -2314,6 +2401,7 @@ fn expression_value(
             return take_local(m, c, ids, mut w, x, output)
         }
         let value = local_value(m, c, ids, mut w, x, output)?
+        let value = kept_value(c, ids, mut w, x, value)
         if output != check.NONE
             && !map.is_empty(ids.lent_locals)
             && ir.map_contains(ids.lent_locals, target) {
@@ -2576,7 +2664,7 @@ fn expression_value(
             if w.normal && reads_owner(w, mark) && types.plain(m, c.tys, c.field_ty, t) {
                 return Ok(detached(c, ids, mut w, t, value, mark))
             }
-            Ok(value)
+            Ok(kept_value(c, ids, mut w, x, value))
         },
         Tuple(..) => construct(m, c, ids, mut w, x, output),
         Block(
@@ -2593,7 +2681,12 @@ fn expression_value(
                 return move_callable(m, c, ids, mut w, v, output)
             }
             if c.kind[int.widen(v.index)] == check.LOCAL && (w.normal || t != types.NEVER) {
-                return take_local(m, c, ids, mut w, v, output)
+                let value = take_local(m, c, ids, mut w, v, output)?
+                // A constant's body has already moved an owner out of its local.
+                if w.reference && owns(m, c, t) {
+                    return Ok(value)
+                }
+                return Ok(kept_value(c, ids, mut w, v, value))
             }
             expression(m, c, ids, mut w, v)
         },
