@@ -334,6 +334,7 @@ natural alignment for atomics, and nonoverlapping ranges for copy.
 | `rt.atomic_fetch_OPW(p, x, order)` | Old word for `add`, `sub`, `and`, `or`, `xor` |
 | `rt.fence(order)` | Void |
 | `rt.spin_hint()` | Void |
+| `rt.prefetch(p)` | Void, a read hint that never faults |
 
 Orders are literal names. Loads accept `Relaxed`, `Acquire`, `SeqCst`.
 Stores accept `Relaxed`, `Release`, `SeqCst`. Read-modify-write accepts
