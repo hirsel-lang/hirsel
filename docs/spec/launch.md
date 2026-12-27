@@ -210,7 +210,9 @@ give the entry parameter the same authority as `host.read_only`.
   directory with the source before it reads the source (`DirSecretOverlap`).
   It opens a named pipe only after that ([TLS-5](tls.md#tls-5-secrets)).
   A replay, a describe launch and a launch whose directories are rebound (the dry
-  run and the prepare launch) create nothing. For `check --against`, the
+  run and the prepare launch) create nothing. In a describe launch, a missing writable
+  directory is closed: `main` starts, and each operation on the directory fails. For
+  `check --against`, the
   `release-snapshot` and `snapshot-dry-run` operations use a private Store
   copy. They, a describe launch and a preview launch leave read-only asset directories
   closed even when a matching child exists. The Store never stands in for an asset directory. On an

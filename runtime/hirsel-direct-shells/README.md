@@ -1674,8 +1674,9 @@ A missing `path` is created under the
 [creation rule](../../docs/spec/launch.md#launcher-resolved-directories). With a
 source in a file that is after the first comparison, and the new root is compared
 too. Otherwise it is after every other grant is accepted. A describe launch, a
-Store operation and a prepare launch create nothing, and the word of a missing
-`path` stays zero. A missing `\0ro:path` refuses. The operations `release-snapshot`
+Store operation and a prepare launch create nothing. For a missing `path`, a
+describe launch holds a closed directory, on which each operation fails with
+`Closed`. In the other two the word stays zero. A missing `\0ro:path` refuses. The operations `release-snapshot`
 and `snapshot-dry-run`, a describe or preview launch and a prepare launch never open a `\0ro:path`, and its word stays zero. Each operation on a
 `Dir` grant with such a path then fails with `Closed`. `\0in:path` starts at the running
 image's directory. That directory must still hold the running image, and no link or
