@@ -2801,6 +2801,14 @@ workspace or the user cache root are written: `check` and `build` refuse any
 other absolute `--store`, and `test` only reads one. `hirsel cache clean` empties
 them. Nothing else under the cache is Hirsel's.
 
+An offline App plan with `--code-store` and bound recipes also keeps one sealed pack there for
+each App directory: the recipe function bodies it found valid. A later offline plan of that App by
+the same toolchain does not check those bodies again. It still hashes every object it reads and
+makes every other check. The pack never holds a refused body, and a body that answers for its recipe,
+such as an entry or an export, is always checked. A pack that is missing, damaged or written by
+another toolchain is a miss, and failing to write one changes nothing. A live deploy or live plan
+never reads it, nor does applying a saved plan: each checks every body itself.
+
 `hirsel cache stats [--json]` reports the files and their bytes in `native-build-cache`
 (under `store`), `packages`, `guest-archives`, `machine-proofs` and the test pass cache (`test-passes`).
 `hirsel cache gc [--max-bytes N | --capacity N]` first removes the files of the saved history
