@@ -98,6 +98,16 @@ fn fit_limits(mut seen: CheckedBodies, l: Limits) {
     seen.limits = Some(clone(l))
 }
 
+fn is_known(
+    c: Candidate,
+    g: GroupIndex,
+    foreign: ForeignIndex,
+    seen: CheckedBodies,
+    i: u64,
+) -> bool {
+    map.contains(seen.rows, shared_key(c.recipe, i)) && !binds_foreign(g, foreign, i)
+}
+
 // The hashes of a body and its annex, for one whose check is already known.
 fn same_bytes(
     c: Candidate,
@@ -178,14 +188,29 @@ fn pack_memo(loaded: Option[Pack]) -> PackMemo {
     PackMemo(digests: layout_memo_for(types), layouts: pool_layouts(types))
 }
 
-// Largest body first, each to the thread with the least work.
-fn body_owners(r: Recipe, rows: List[(u64, u64)], workers: u64) -> List[u64] {
+// About how long a body takes to check. Most of a body is its types, which are
+// quick to check beside its code, and the annex grows with the code. A known
+// body is only unpacked and hashed. The recipe states the lengths, so they can
+// be any number.
+fn body_work(pair: BodyRef, known: bool) -> u64 {
+    let size = pair.body.len
+    if known {
+        return size / 8 + 16
+    }
+    let code = pair.annex.len
+    let flat = int.saturating_add(size, int.saturating_mul(code, 16))
+    let deep = int.saturating_mul(code, code) / 8192
+    int.saturating_add(int.saturating_add(flat, deep), 512)
+}
+
+// Most work first, each to the thread with the least.
+fn body_owners(r: Recipe, rows: List[(u64, u64)], known: List[bool], workers: u64) -> List[u64] {
     let n = list.len(rows)
     let mut rank: List[(u64, u64)] = list.with_capacity(n)
     let mut owner: List[u64] = list.with_capacity(n)
     for k in 0u64 .. n {
         let (_, i) = rows[k]
-        list.push(mut rank, (int.U64_MAX - r.bodies[i].body.len, k))
+        list.push(mut rank, (int.U64_MAX - body_work(r.bodies[i], known[k]), k))
         list.push(mut owner, 0)
     }
     list.sort_ordered(mut rank)
@@ -193,7 +218,7 @@ fn body_owners(r: Recipe, rows: List[(u64, u64)], workers: u64) -> List[u64] {
     for _ in 0u64 .. workers {
         list.push(mut load, 0)
     }
-    for (size, k) in rank {
+    for (rest, k) in rank {
         let mut best = 0u64
         for w in 1u64 .. workers {
             if load[w] < load[best] {
@@ -201,9 +226,7 @@ fn body_owners(r: Recipe, rows: List[(u64, u64)], workers: u64) -> List[u64] {
             }
         }
         owner[k] = best
-        // The recipe states the length, so it can be any number.
-        let work = int.saturating_add(int.U64_MAX - size, 512)
-        load[best] = int.saturating_add(load[best], work)
+        load[best] = int.saturating_add(load[best], int.U64_MAX - rest)
     }
     take owner
 }
@@ -312,13 +335,17 @@ fn check_ahead(
     if workers == 0 {
         return None
     }
-    let owner = body_owners(c.recipe, rows, workers)
+    let mut known: List[bool] = list.with_capacity(n)
+    for (_, i) in rows {
+        list.push(mut known, is_known(c, g, foreign, pass.seen, i))
+    }
+    let owner = body_owners(c.recipe, rows, known, workers)
     let starts = budget_starts(c.recipe, rows, owner, workers, held)
     let work = scoped fn(w: u64) -> Bytes {
         let mut start = clone(held)
         start.decoded = starts[w]
         start.slots = 0
-        clean_bodies(c, g, foreign, values, first, packs, rows, owner, w, pass.seen, start)
+        clean_bodies(c, g, foreign, values, first, packs, rows, known, owner, w, start)
     }
     let mut parts: List[Bytes] = []
     if workers == 1 {
@@ -358,9 +385,9 @@ fn clean_bodies(
     first: u64,
     packs: List[AheadPack],
     rows: List[(u64, u64)],
+    known: List[bool],
     owner: List[u64],
     w: u64,
-    seen: CheckedBodies,
     start: Debit,
 ) -> Bytes {
     let codec: std.codec.Codec[CleanBody] = std.codec.of()
@@ -378,7 +405,7 @@ fn clean_bodies(
             memo = pack_memo(loaded)
             of = ordinal
         }
-        if map.contains(seen.rows, shared_key(c.recipe, i)) && !binds_foreign(g, foreign, i) {
+        if known[k] {
             let mut d = clone(start)
             if result.is_ok(same_bytes(c, loaded, i, mut d)) {
                 std.codec.put_u64(mut out, SEEN)
