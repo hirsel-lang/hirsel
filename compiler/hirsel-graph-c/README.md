@@ -170,6 +170,8 @@ and `graph_c.capture(meta, graph, inputs, expected)`. `capture` refuses before e
 invocations. Each invocation starts with a little-endian payload length that excludes the length word, then a steps word and one little-endian word per entry
 parameter, with a byte length and bytes for each `buffer`. `expected.bin` contains one status word,
 return words, and the complete post-call bytes for each invocation.
+The typed JSON wire format encodes `capture_count` as a decimal JSON string, for example
+`"capture_count":"1"`, like the `u64` metric fields in the replay report.
 
 Replay a capture directory from the process working directory with
 `graph-c --replay <out-dir> > replay.json`. The command exits nonzero after emitting the report if
