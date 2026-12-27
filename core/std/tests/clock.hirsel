@@ -251,3 +251,139 @@ fn clock_aliases_cross_with_ordered_waits(tasks: Tasks) -> Result[(), ()] waits 
         Error(())
     }
 }
+
+// Starts one wait and lets it park, so the calls issue their waits in program order.
+fn park(mut parked: List[Task[()]], take child: Task[()], mut hand: ClockHand) waits {
+    list.push(mut parked, take child)
+    let _ = clock.idle(mut hand)
+}
+
+fn join_all(take parked: List[Task[()]]) waits {
+    let mut left = take parked
+    while let Some(take child) = list.pop(mut left) {
+        result.unwrap(task.join(take child))
+    }
+}
+
+fn expire(c: Clock, at: u64, take to: Sender[u64], label: u64) waits {
+    let (_silent, from): (Sender[u64], Receiver[u64]) = channel.new(1)
+    match channel.receive_until(from, At(c, at)) {
+        Error(Empty) => {
+            let _ = channel.send(to, label)
+        },
+        Ok(..) | Error(Closed) => fail("a deadline ended another way"),
+    }
+}
+
+fn labels(from: Receiver[u64]) -> List[u64] {
+    let mut seen: List[u64] = list.with_capacity(8)
+    let _ = channel.try_receive_many(from, mut seen)
+    take seen
+}
+
+// One advance reaches every deadline. 10, 20 and 30 are each issued twice and out of
+// order, and the second 20 is an `Until`. They end by deadline, then by issue.
+@test
+fn an_advance_ends_waits_by_deadline_then_issue(tasks: Tasks) waits {
+    let (c, take h) = provide.clock(0, 0)
+    let mut hand = take h
+    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let mut parked: List[Task[()]] = []
+    park(mut parked, std.clock.alarm(tasks, c, 30, to, 1), mut hand)
+    park(mut parked, std.clock.alarm(tasks, c, 10, to, 2), mut hand)
+    park(mut parked, std.clock.alarm(tasks, c, 20, to, 3), mut hand)
+    park(mut parked, std.clock.alarm(tasks, c, 10, to, 4), mut hand)
+    park(mut parked, std.clock.alarm(tasks, c, 30, to, 5), mut hand)
+    park(mut parked, task.spawn(tasks, bytes 4096, c, 20, channel.sender(to), 6, expire), mut hand)
+    clock.advance_to(mut hand, 30)
+    join_all(take parked)
+    assert(labels(from) == [2, 4, 3, 6, 1, 5])
+}
+
+// The same law for the wall reading, which only `set_wall` moves.
+@test
+fn a_wall_step_ends_waits_by_reading_then_issue(tasks: Tasks) waits {
+    let (c, take h) = provide.clock(0, 0)
+    let mut hand = take h
+    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let mut parked: List[Task[()]] = []
+    park(mut parked, std.clock.wall_alarm(tasks, c, 30, to, 1), mut hand)
+    park(mut parked, std.clock.wall_alarm(tasks, c, 10, to, 2), mut hand)
+    park(mut parked, std.clock.wall_alarm(tasks, c, 20, to, 3), mut hand)
+    park(mut parked, std.clock.wall_alarm(tasks, c, 10, to, 4), mut hand)
+    clock.set_wall(mut hand, 30)
+    join_all(take parked)
+    assert(labels(from) == [2, 4, 3, 1])
+}
+
+// Each advance ends its own clock's waits before it returns, so the later deadlines on
+// the clock that moves first end before the earlier ones on the other.
+@test
+fn two_clocks_end_waits_in_the_order_they_move(tasks: Tasks) waits {
+    let (near, take near_hand) = provide.clock(0, 0)
+    let (far, take far_hand) = provide.clock(0, 0)
+    let mut first = take far_hand
+    let mut second = take near_hand
+    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let mut parked: List[Task[()]] = []
+    park(mut parked, std.clock.alarm(tasks, near, 20, to, 1), mut second)
+    park(mut parked, std.clock.alarm(tasks, far, 200, to, 2), mut first)
+    park(mut parked, std.clock.alarm(tasks, near, 10, to, 3), mut second)
+    park(mut parked, std.clock.alarm(tasks, far, 100, to, 4), mut first)
+    clock.advance_to(mut first, 200)
+    clock.advance_to(mut second, 20)
+    join_all(take parked)
+    assert(labels(from) == [4, 2, 3, 1])
+}
+
+fn advance_when_parked(take h: ClockHand, last: u64) waits {
+    let mut hand = take h
+    let _ = clock.idle(mut hand)
+    clock.advance_to(mut hand, last)
+}
+
+// The test's own sleep takes its place among its tasks' sleeps.
+@test
+fn a_parent_sleeps_in_order_with_its_tasks(tasks: Tasks) waits {
+    let (c, take h) = provide.clock(0, 0)
+    let mut hand = take h
+    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let mut parked: List[Task[()]] = []
+    park(mut parked, std.clock.alarm(tasks, c, 30, to, 3), mut hand)
+    park(mut parked, std.clock.alarm(tasks, c, 10, to, 1), mut hand)
+    let driver = task.spawn(tasks, bytes 4096, take hand, 30, advance_when_parked)
+    host.sleep_until(c, 20)
+    let _ = channel.send(to, 2)
+    result.unwrap(task.join(take driver))
+    join_all(take parked)
+    assert(labels(from) == [1, 2, 3])
+}
+
+// Provides a clock and ends once all three waits on it are parked, which withdraws it.
+fn withdraw_when_parked(take to: Sender[Clock]) waits {
+    let (c, take h) = provide.clock(0, 0)
+    let mut hand = take h
+    let _ = channel.send(to, c)
+    let mut deadline = clock.idle(mut hand)
+    while deadline != Some(50) {
+        deadline = clock.idle(mut hand)
+    }
+}
+
+// Withdrawal refuses a plain wait on either reading with `Bounds`, and an `Until` on the
+// clock has passed. The dropped hand alone would leave all three parked.
+@test
+fn withdrawal_ends_every_parked_wait(tasks: Tasks) waits {
+    let (offer, offered): (Sender[Clock], Receiver[Clock]) = channel.new(1)
+    let owner = task.spawn(tasks, bytes 65536, take offer, withdraw_when_parked)
+    let c = result.unwrap(channel.receive(offered))
+    let (to, from): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let wall = std.clock.wall_alarm(tasks, c, 40, to, 1)
+    let late = std.clock.alarm(tasks, c, 60, to, 2)
+    let until = task.spawn(tasks, bytes 4096, c, 50, channel.sender(to), 3, expire)
+    result.unwrap(task.join(take owner))
+    assert(support.ended(take wall) == Error("Bounds"))
+    assert(support.ended(take late) == Error("Bounds"))
+    assert(support.ended(take until) == Ok(()))
+    assert(labels(from) == [3])
+}
