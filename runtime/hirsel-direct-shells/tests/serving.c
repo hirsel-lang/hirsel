@@ -141,6 +141,31 @@ static const unsigned char fields[] = {
     0, 0, 0, 0,  8, 0, 0, 0,                          // retention, window
 };
 
+#define GENERATION "3c" "00000000000000000000000000000000000000000000000000000000000000"
+static unsigned char image[32], want[sizeof fields + 64];
+static size_t want_len;
+
+static void read_image(const char *self) {
+    char command[4200];
+    assert(snprintf(command, sizeof command, "sha256sum '%s'", self) < (int)sizeof command);
+    FILE *sum = popen(command, "r");
+    assert(sum);
+    for (int i = 0; i < 32; i++) assert(fscanf(sum, "%2hhx", &image[i]) == 1);
+    while (fgetc(sum) != EOF) {}
+    assert(!pclose(sum));
+}
+
+// The running image, then the asset generation the start names.
+static void want_release(bool assets) {
+    unsigned char digests[68] = {assets ? 2 : 1, [36] = 0x3c};
+    size_t n = assets ? 68 : 36;
+    memcpy(digests + 4, image, 32);
+    memcpy(want, fields, 48);
+    memcpy(want + 48, digests, n);
+    memcpy(want + 48 + n, fields + 52, sizeof fields - 52);
+    want_len = sizeof fields - 4 + n;
+}
+
 static uint8_t serve(Word ctx, Word cfg, Word ignored) {
     (void)cfg, (void)ignored;
     entered++;
@@ -162,7 +187,7 @@ static uint8_t serve(Word ctx, Word cfg, Word ignored) {
     refused(ctx, hirsel_core_installed_bindings(ctx, out, entry + 8, transfer_at, 0, 0, 0, 0), "NoEntry");
 
     assert(!startup(ctx, 114, entry, (Word)&view).status);
-    assert(view.len == sizeof fields && !view.cap && !memcmp(view.data, fields, sizeof fields));
+    assert(view.len == want_len && !view.cap && !memcmp(view.data, want, want_len));
     hirsel_core_serving_fields(ctx, &view, entry);
     assert(!view.data && !view.len);
 
@@ -484,7 +509,9 @@ static void launch(Entry entry, const char *fd, const char *host, const char **a
     close(4), close(7), close(front), close(control);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    assert(argc > 0);
+    read_image(argv[0]);
     fact_word = (Word)fact - (Word)&fact_word;
     release_word = (Word)release - (Word)&release_word;
     transfer_word = (Word)transfer - (Word)&transfer_word;
@@ -495,9 +522,20 @@ int main(void) {
     bootstrap(BadHandoff, "not started: lifecycle and resolver handoff failed\n");
     bootstrap(Aliased, "not started: lifecycle and resolver handoff failed\n");
     bootstrap(BadConfirmation, "not started: launcher confirmation failed\n");
-    launch(serve, "4", "1", (const char *[]){"--hirsel-n-place=321", "--hirsel-generation=7", "--hirsel-wake",
+    const char *full[] = {"--hirsel-n-place=321", "--hirsel-generation=7", "--hirsel-wake",
         "--hirsel-idle=12", "--hirsel-witness=77", "--hirsel-move-envelope=00fe",
-        "--hirsel-store-id=0123456789abcdef0000000000000001", NULL}, 0);
+        "--hirsel-store-id=0123456789abcdef0000000000000001", NULL, NULL};
+    want_release(false);
+    launch(serve, "4", "1", full, 0);
+    assert(!unlink("made"));
+    full[7] = "--hirsel-asset-generation=" GENERATION;
+    launch(serve, "4", "1", full, 103);
+    int tree = open(".", O_RDONLY | O_DIRECTORY);
+    char number[12];
+    assert(tree >= 0 && snprintf(number, sizeof number, "%d", tree) > 0);
+    assert(!setenv("HIRSEL_ASSETS", number, 1));
+    want_release(true);
+    launch(serve, "4", "1", full, 0);
     assert(!unlink("made"));
     assert(released == 1 && dropped == 1);
     launch(untaken, "4", "1", plain, 0);
