@@ -9,10 +9,10 @@ type Partners {
 
 // How the sums that places are based on, and the products that scale an index for one, use
 // their inputs. An access folds a sum it reads alone from any registers. One read again folds
-// only while the index keeps a register of its own.
+// only while the index keeps a register of its own. `index` marks the scaled products.
 type AddressPart: key = Loose | Read | ReadAgain
 
-fn address_parts(b: ir.Body, m: Limits) -> List[AddressPart] {
+fn address_parts(b: ir.Body, m: Limits) -> (List[AddressPart], List[bool]) {
     let names: u64 = int.widen(b.values)
     let mut parts: List[AddressPart] = ir.empty_list()
     ir.fill(mut parts, names, Loose)
@@ -40,22 +40,100 @@ fn address_parts(b: ir.Body, m: Limits) -> List[AddressPart] {
             ir.push(mut scaled, (ir.value_name(x), parts[to]))
         }
     }
+    let mut index: List[bool] = ir.empty_list()
+    ir.fill(mut index, names, false)
     for (x, part) in scaled {
-        if products[x] && parts[x] != ReadAgain {
-            parts[x] = part
+        if products[x] {
+            index[x] = true
+            if parts[x] != ReadAgain {
+                parts[x] = part
+            }
         }
     }
-    take parts
+    (take parts, take index)
+}
+
+const NO_NAME: u64 = int.U64_MAX
+
+// Where names come from and go to through operations that reuse a register: `root` is the name
+// that first held it, `heir` marks the names that needed no copy of their own, and `target` is
+// the block parameter that an edge passes the last of them to, which `last` marks. A block with
+// one way in only renames what it is passed: `ways` counts the edges to each.
+type Chains {
+    ways: List[u64],
+    root: List[u64],
+    heir: List[bool],
+    last: List[bool],
+    target: List[u64],
+}
+
+fn register_chains(b: ir.Body, names: u64, weight: List[u64]) -> Chains {
+    let mut c = Chains(
+        ways: ir.empty_list(),
+        root: ir.empty_list(),
+        heir: ir.empty_list(),
+        last: ir.empty_list(),
+        target: ir.empty_list(),
+    )
+    list.reserve(mut c.root, names)
+    for x in 0u64 .. names {
+        ir.push(mut c.root, x)
+    }
+    ir.fill(mut c.ways, list.len(b.blocks), 0)
+    ir.fill(mut c.heir, names, false)
+    ir.fill(mut c.last, names, false)
+    ir.fill(mut c.target, names, NO_NAME)
+    let mut often: List[u64] = ir.empty_list()
+    ir.fill(mut often, names, 0)
+    let mut edges: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.clear(mut edges)
+        terminator_edges(b, t, mut edges)
+        for e in edges {
+            let edge = b.edges[e]
+            let s: u64 = int.widen(edge.target.id)
+            c.ways[s] += 1
+            for i in 0u64 .. int.widen(edge.args.len) {
+                let from = ir.value_name(b.pool[int.widen(edge.args.start) + i])
+                if weight[s] > often[from] {
+                    c.target[from] = ir.value_name(ir.param(b, s, i))
+                    c.last[from] = true
+                    often[from] = weight[s]
+                }
+            }
+        }
+    }
+    let mut t = list.len(b.blocks)
+    while t > 0 {
+        t -= 1
+        let start: u64 = int.widen(b.blocks[t].insts.start)
+        let mut k = ir.end(b.blocks[t].insts)
+        while k > start {
+            k -= 1
+            if let ir.Binary(result: r, left: l, right: x, ..) = b.insts[k] {
+                for from in [ir.value_name(l), ir.value_name(x)] {
+                    if c.target[from] == NO_NAME {
+                        c.target[from] = c.target[ir.value_name(r)]
+                    }
+                }
+            }
+        }
+    }
+    take c
 }
 
 // The input that dies at instruction `k` and the result that x86 can leave in its register.
-// Division and a word product leave theirs in the accumulator. Of two such inputs the one that
-// needed a copy of its own gives it up at no cost: `heir` marks the names that needed none.
+// Division and a word product leave theirs in the accumulator. Of two such inputs an address
+// takes the index it folds, and with registers to spare a word that a loop carries takes the
+// one in the register it goes back to. Otherwise the one that needed a copy of its own gives
+// it up at no cost.
 fn overwritten(
     b: ir.Body,
     live: liveness.Live,
     remade: List[bool],
-    mut heir: List[bool],
+    index: List[bool],
+    mut c: Chains,
+    short: bool,
     k: u64,
 ) -> Option[(u64, u64)] {
     let ir.Binary(op: op, ty: ty, result: r, left: l, right: x, ..) = b.insts[k] else {
@@ -80,15 +158,30 @@ fn overwritten(
     if !first && !second {
         return None
     }
-    heir[to] = true
-    Some((
-        if first && (!second || !heir[left] || heir[right]) {
+    let from = if !second {
+        left
+    } else if !first {
+        right
+    } else if index[left] != index[right] {
+        if index[left] {
             left
         } else {
             right
-        },
-        to,
-    ))
+        }
+    } else if !short && (c.root[left] == c.target[to]) != (c.root[right] == c.target[to]) {
+        if c.root[left] == c.target[to] {
+            left
+        } else {
+            right
+        }
+    } else if !c.heir[left] || c.heir[right] {
+        left
+    } else {
+        right
+    }
+    c.heir[to] = true
+    c.root[to] = c.root[from]
+    Some((from, to))
 }
 
 // Whether more words live after a block's first instruction than native registers hold.
@@ -101,6 +194,22 @@ fn crowded(b: ir.Body, live: liveness.Live, t: u64) -> bool {
         held += int.widen(int.count_ones(live.rows[w]))
     }
     held > LOCAL_SPAN / 2
+}
+
+// Results between a sum and the access that folds it that keep off the register of its base.
+const FOLD_SPAN: u64 = 16
+
+// The first instruction from `k` on, of the next few, that reads `x`.
+fn reader(o: Operands, x: u64, k: u64, end: u64) -> Option[u64] {
+    for i in k .. end {
+        if i == k + FOLD_SPAN {
+            break
+        }
+        if list.contains(uses_of(o, i), x) {
+            return Some(i)
+        }
+    }
+    None
 }
 
 // A preference never merges live ranges. Each allocator must still find
@@ -132,14 +241,21 @@ fn move_preferences(
     let mut moves: List[(u64, u64, u64)] = ir.empty_list()
     ir.fill(mut p.first, names + 1, 0)
     let mut edges: List[u64] = ir.empty_list()
-    let mut heir: List[bool] = ir.empty_list()
-    if overwrites {
-        ir.fill(mut heir, names, false)
+    let mut chains = if overwrites {
+        register_chains(b, names, weight)
+    } else {
+        Chains(
+            ways: ir.empty_list(),
+            root: ir.empty_list(),
+            heir: ir.empty_list(),
+            last: ir.empty_list(),
+            target: ir.empty_list(),
+        )
     }
-    let parts = if overwrites {
+    let (parts, index) = if overwrites {
         address_parts(b, limits)
     } else {
-        ir.empty_list()
+        (ir.empty_list(), ir.empty_list())
     }
     for t in 0u64 .. list.len(b.blocks) {
         if xmm {
@@ -165,21 +281,29 @@ fn move_preferences(
         }
         ir.clear(mut edges)
         terminator_edges(b, t, mut edges)
-        // Where words outnumber registers, a cold arm leaves them to the hotter code it rejoins.
+        // Where words outnumber registers, a cold arm leaves them to the hotter code it rejoins,
+        // and a loop that packed its own closer would give the room to words it only passes on.
         let mut yielding = false
         for e in edges {
             yielding = yielding || weight[int.widen(b.edges[e].target.id)] > 2 * weight[t]
         }
-        if overwrites && weight[t] > 1 && !(yielding && crowded(b, live, t)) {
+        let short = overwrites && crowded(b, live, t)
+        if overwrites && weight[t] > 1 && !(yielding && short) {
             let range = b.blocks[t].insts
             for k in int.widen(range.start) .. ir.end(range) {
-                let Some((from, to)) = overwritten(b, live, limits.remade, mut heir, k) else {
+                let Some(
+                    (from, to),
+                ) = overwritten(b, live, limits.remade, index, mut chains, short, k) else {
                     continue
                 }
                 // At a tie a value keeps the register an edge passes it in.
                 let often = match parts[to] {
                     Loose => weight[t] - 1,
-                    Read => continue,
+                    Read => if index[from] {
+                        weight[t] - 1
+                    } else {
+                        continue
+                    },
                     ReadAgain => if parts[from] == Loose {
                         0u64
                     } else {
@@ -189,6 +313,48 @@ fn move_preferences(
                 ir.push(mut moves, (from, to, often))
                 p.first[from] += 1
                 p.first[to] += 1
+                let ir.Binary(left: l, right: x, ..) = b.insts[k] else {
+                    continue
+                }
+                let other = if ir.value_name(l) == from {
+                    ir.value_name(x)
+                } else {
+                    ir.value_name(l)
+                }
+                // A link may be placed before its neighbours, so each names the carried word too, at
+                // a weight that saves no move twice. The last link's edge names it already, and a
+                // second pair would read as a word that passes the loop in one slot. The input that
+                // gives up its register keeps off that one.
+                let root = chains.root[to]
+                if !short && parts[to] == Loose && root == chains.target[to] {
+                    if root != from && !chains.last[to] {
+                        ir.push(mut moves, (root, to, 1))
+                        p.first[root] += 1
+                        p.first[to] += 1
+                    }
+                    if other != from {
+                        ir.push(mut moves, (other, to, 0))
+                        p.first[other] += 1
+                        p.first[to] += 1
+                    }
+                }
+                if parts[to] == Read && other != from {
+                    ir.push(mut moves, (other, to, 0))
+                    p.first[other] += 1
+                    p.first[to] += 1
+                    let Some(end) = reader(limits.operands, to, k + 1, ir.end(range)) else {
+                        continue
+                    }
+                    for i in k + 1 .. end {
+                        for y in defs_of(limits.operands, i) {
+                            if y != other && y < names {
+                                ir.push(mut moves, (other, y, 0))
+                                p.first[other] += 1
+                                p.first[y] += 1
+                            }
+                        }
+                    }
+                }
             }
         }
         for e in edges {
@@ -197,6 +363,9 @@ fn move_preferences(
             for i in 0u64 .. int.widen(edge.args.len) {
                 let from = ir.value_name(b.pool[int.widen(edge.args.start) + i])
                 let to = ir.value_name(ir.param(b, s, i))
+                if overwrites && chains.ways[s] == 1 {
+                    chains.root[to] = chains.root[from]
+                }
                 if from != to {
                     let often = if weight[t] < weight[s] {
                         weight[t]
@@ -245,8 +414,11 @@ fn preferred(
     if !list.is_empty(hints.first) {
         for i in hints.first[x] .. hints.first[x + 1] {
             if hints.often[i] == 0 {
-                if let machine.Reg(r) = locs[hints.names[i]] {
+                let y = hints.names[i]
+                if let machine.Reg(r) = locs[y] {
                     avoid = avoid | bit_of(r)
+                } else if !banked && !list.is_empty(limits.arg) && limits.arg[y] < machine.ARGS {
+                    avoid = avoid | bit_of(machine.arg_reg(limits.arg[y]))
                 }
             }
         }
@@ -283,7 +455,12 @@ fn preferred(
     } else if avoid != 0 && (list.is_empty(limits.across) || !limits.across[x]) {
         // Only where the first free register is one to avoid is another named here.
         let mut first = true
-        for r in [machine.RSI, machine.RDI, machine.R8, machine.R9, machine.RCX, machine.R11] {
+        let first_two = if limits.convention == Contained {
+            [machine.RSI, machine.RDI]
+        } else {
+            [machine.RDI, machine.RSI]
+        }
+        for r in [first_two[0], first_two[1], machine.R8, machine.R9, machine.RCX, machine.R11] {
             if taken[0] & bit_of(r) != 0 || !available(limits, x, r) || shuns(limits, x, r, price) {
                 continue
             }
