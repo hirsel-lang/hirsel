@@ -969,85 +969,41 @@ fn safe_intervening(o: machine.Op) -> bool {
     }
 }
 
-fn next_indexed_load(ops: List[machine.Op], at: u64, d: u8, x: machine.Sum, dst: u8) -> bool {
-    if dst == machine.NO_REG || x.index == machine.NO_REG || x.base == machine.NO_REG {
-        return false
+// A view can pass a computed pointer straight to the implicit memory register.
+// Unlike a Field, the move really defines R10, so its other uses must be dead.
+fn access_prefix(o: machine.Op) -> Option[(u8, u32, u64)] {
+    if let machine.Field(base: b, offset: off) = o {
+        return Some((b, off, 0))
     }
-    let inputs = sum_regs(x)
-    if inputs & reg_bit(d) == 0 || inputs & (reg_bit(dst) | reg_bit(machine.R10)) != 0 {
-        return false
+    if let machine.Move(dst: machine.Reg(r), src: machine.Reg(b)) = o && r == machine.R10 {
+        return Some((b, 0, reg_bit(r)))
     }
-    let mut k = at + 1
-    let Some(field) = next_op(ops, mut k) else {
-        return false
+    None
+}
+
+// Scaling a two-register sum needs a third input. Use the already materialized
+// word (or the word just copied) as the index, keeping a window bias foldable.
+fn scale_input(ops: List[machine.Op], j: u64, d: u8, x: machine.Sum) -> machine.Sum {
+    if x.base == machine.NO_REG || x.index == machine.NO_REG {
+        return x
     }
-    let machine.Field(base: b, ..) = ops[field] else {
-        return false
+    let at = if let machine.ArithImm(..) = ops[j] {
+        past(ops, j + 1)
+    } else {
+        j
     }
-    let Some(load) = next_op(ops, mut k) else {
-        return false
+    if at >= list.len(ops) {
+        return x
     }
-    match ops[load] {
-        machine.Load(..) | machine.LoadNarrow(..) => b == d,
-        machine.Enter(..)
-            | machine.Move(..)
-            | machine.Imm(..)
-            | machine.Literal(..)
-            | machine.Status(..)
-            | machine.KeepStatus
-            | machine.Site(..)
-            | machine.TaskSite(..)
-            | machine.Lea(..)
-            | machine.Field(..)
-            | machine.Arith(..)
-            | machine.ArithImm(..)
-            | machine.BitCount(..)
-            | machine.Prefetch(..)
-            | machine.Wide(..)
-            | machine.Shift(..)
-            | machine.ShiftImm(..)
-            | machine.Float(..)
-            | machine.CanonFloat(..)
-            | machine.FloatAt(..)
-            | machine.FloatFlags(..)
-            | machine.Pack(..)
-            | machine.MovePack(..)
-            | machine.LoadPack(..)
-            | machine.StorePack(..)
-            | machine.Cmp(..)
-            | machine.CmpImm(..)
-            | machine.CmpLiteral(..)
-            | machine.TestBit(..)
-            | machine.Select(..)
-            | machine.SetBit(..)
-            | machine.Address(..)
-            | machine.LoadAt(..)
-            | machine.StoreAt(..)
-            | machine.Extend(..)
-            | machine.ArithSlot(..)
-            | machine.CmpSlot(..)
-            | machine.CmpSlotImm(..)
-            | machine.Store(..)
-            | machine.StoreNarrow(..)
-            | machine.Charge
-            | machine.StepOut(..)
-            | machine.TaskGuard(..)
-            | machine.Call(..)
-            | machine.Count(..)
-            | machine.Invoke
-            | machine.SymbolAddress(..)
-            | machine.FrameAddress(..)
-            | machine.TaskEntry(..)
-            | machine.Test(..)
-            | machine.Branch(..)
-            | machine.Jump(..)
-            | machine.Ret
-            | machine.Trap
-            | machine.Origin(..)
-            | machine.Term
-            | machine.Expect(..)
-            | machine.Define(..) => false,
+    if let machine.ShiftImm(op: machine.ShiftLeft, dst: r, ..) = ops[at] && r == d {
+        if let Some(prev) = preceding_op(ops, j) {
+            if let Some((to, from)) = word_move(ops, prev) && to == d {
+                return only(from)
+            }
+        }
+        return only(d)
     }
+    x
 }
 
 // An in-place register address chain beginning at op `j`, its intervening ops and
@@ -1069,12 +1025,13 @@ fn sum_access(
     if !flags_dead(ops, j) {
         return None
     }
-    let (held, mut cur_sum) = sum_after(forms, ops[j])?
-    if held != d {
-        return None
-    }
     let mut cur_forms = forms
-    let mut cur_active = active | reg_bit(d)
+    cur_forms[int.widen(d)] = scale_input(ops, j, d, forms[int.widen(d)])
+    let (_, mut cur_sum) = sum_after(cur_forms, ops[j])?
+    let mut cur_active = active
+    // A copy of the old d must never become a read of the eliminated sum.
+    forget(mut cur_forms, mut cur_active, reg_bit(d))
+    cur_active = cur_active | reg_bit(d)
     cur_forms[int.widen(d)] = cur_sum
     let mut clobbered = reg_bit(machine.R10) | reg_bit(d)
     let mut k = j + 1
@@ -1086,137 +1043,20 @@ fn sum_access(
             k += 1
             continue
         }
-        if let machine.Field(base: b, offset: off) = o {
-            if b != d {
-                return None
-            }
+        if let Some((b, off, copied)) = access_prefix(o) && b == d {
             let at = past(ops, k + 1)
             if at >= n {
                 return None
             }
-            let reads = match ops[at] {
-                machine.Store(src: v) | machine.StoreNarrow(src: v, ..) => v == d,
-                machine.Enter(..)
-                    | machine.Move(..)
-                    | machine.Imm(..)
-                    | machine.Literal(..)
-                    | machine.Status(..)
-                    | machine.KeepStatus
-                    | machine.Site(..)
-                    | machine.TaskSite(..)
-                    | machine.Lea(..)
-                    | machine.Field(..)
-                    | machine.Arith(..)
-                    | machine.ArithImm(..)
-                    | machine.BitCount(..)
-                    | machine.Prefetch(..)
-                    | machine.Wide(..)
-                    | machine.Shift(..)
-                    | machine.ShiftImm(..)
-                    | machine.Float(..)
-                    | machine.CanonFloat(..)
-                    | machine.FloatAt(..)
-                    | machine.FloatFlags(..)
-                    | machine.Pack(..)
-                    | machine.MovePack(..)
-                    | machine.LoadPack(..)
-                    | machine.StorePack(..)
-                    | machine.Cmp(..)
-                    | machine.CmpImm(..)
-                    | machine.CmpLiteral(..)
-                    | machine.TestBit(..)
-                    | machine.Select(..)
-                    | machine.SetBit(..)
-                    | machine.Address(..)
-                    | machine.LoadAt(..)
-                    | machine.StoreAt(..)
-                    | machine.Extend(..)
-                    | machine.ArithSlot(..)
-                    | machine.CmpSlot(..)
-                    | machine.CmpSlotImm(..)
-                    | machine.Load(..)
-                    | machine.LoadNarrow(..)
-                    | machine.Charge
-                    | machine.StepOut(..)
-                    | machine.TaskGuard(..)
-                    | machine.Call(..)
-                    | machine.Count(..)
-                    | machine.Invoke
-                    | machine.SymbolAddress(..)
-                    | machine.FrameAddress(..)
-                    | machine.TaskEntry(..)
-                    | machine.Test(..)
-                    | machine.Branch(..)
-                    | machine.Jump(..)
-                    | machine.Ret
-                    | machine.Trap
-                    | machine.Origin(..)
-                    | machine.Term
-                    | machine.Expect(..)
-                    | machine.Define(..) => false,
+            let sum = shifted(cur_sum, int.widen(off))?
+            let (read_op, _) = read_sources(cur_forms, ops[at])
+            let access = access_at(read_op, sum)?
+            let (_, w) = reg_effect(p, ops, at)
+            let after = live_at(p, ins, mut tail, i, at + 1) & ~w
+            if copied & after != 0 {
+                return None
             }
-            let dst = match ops[at] {
-                machine.Load(dst: v) | machine.LoadNarrow(dst: v, ..) => v,
-                machine.Enter(..)
-                    | machine.Move(..)
-                    | machine.Imm(..)
-                    | machine.Literal(..)
-                    | machine.Status(..)
-                    | machine.KeepStatus
-                    | machine.Site(..)
-                    | machine.TaskSite(..)
-                    | machine.Lea(..)
-                    | machine.Field(..)
-                    | machine.Arith(..)
-                    | machine.ArithImm(..)
-                    | machine.BitCount(..)
-                    | machine.Prefetch(..)
-                    | machine.Wide(..)
-                    | machine.Shift(..)
-                    | machine.ShiftImm(..)
-                    | machine.Float(..)
-                    | machine.CanonFloat(..)
-                    | machine.FloatAt(..)
-                    | machine.FloatFlags(..)
-                    | machine.Pack(..)
-                    | machine.MovePack(..)
-                    | machine.LoadPack(..)
-                    | machine.StorePack(..)
-                    | machine.Cmp(..)
-                    | machine.CmpImm(..)
-                    | machine.CmpLiteral(..)
-                    | machine.TestBit(..)
-                    | machine.Select(..)
-                    | machine.SetBit(..)
-                    | machine.Address(..)
-                    | machine.LoadAt(..)
-                    | machine.StoreAt(..)
-                    | machine.Extend(..)
-                    | machine.ArithSlot(..)
-                    | machine.CmpSlot(..)
-                    | machine.CmpSlotImm(..)
-                    | machine.Store(..)
-                    | machine.StoreNarrow(..)
-                    | machine.Charge
-                    | machine.StepOut(..)
-                    | machine.TaskGuard(..)
-                    | machine.Call(..)
-                    | machine.Count(..)
-                    | machine.Invoke
-                    | machine.SymbolAddress(..)
-                    | machine.FrameAddress(..)
-                    | machine.TaskEntry(..)
-                    | machine.Test(..)
-                    | machine.Branch(..)
-                    | machine.Jump(..)
-                    | machine.Ret
-                    | machine.Trap
-                    | machine.Origin(..)
-                    | machine.Term
-                    | machine.Expect(..)
-                    | machine.Define(..) => machine.NO_REG,
-            }
-            if reads {
+            if let machine.StoreAt(src: v, ..) = access && reg_bit(v) & (reg_bit(d) | copied) != 0 {
                 if option.is_some(view notes) {
                     lower.note_decision_list(
                         mut notes,
@@ -1237,8 +1077,15 @@ fn sum_access(
                 }
                 return None
             }
-            let live = dst != d && live_at(p, ins, mut tail, i, at + 1) & reg_bit(d) != 0
-            if live && !next_indexed_load(ops, at, d, cur_sum, dst) {
+            // Keep scanning tentatively through updates and further accesses.
+            // Every input to a reused sum must survive each intervening write.
+            let live = after & reg_bit(d) != 0
+            if live
+                && (
+                    cur_sum.index == machine.NO_REG
+                        || cur_sum.base == machine.NO_REG
+                        || sum_regs(cur_sum) & (w | reg_bit(machine.R10)) != 0
+                ) {
                 if option.is_some(view notes) {
                     lower.note_decision_list(
                         mut notes,
@@ -1259,18 +1106,15 @@ fn sum_access(
                 }
                 return None
             }
-            let sum = shifted(cur_sum, int.widen(off))?
-            let (read_op, _) = read_sources(cur_forms, ops[at])
-            let access = access_at(read_op, sum)?
             for m in k + 1 .. at {
                 ir.push(mut kept, ops[m])
             }
-            let (_, w) = reg_effect(p, ops, at)
             clobbered = clobbered | w
             if !live {
                 return Some((access, at, clobbered))
             }
             ir.push(mut kept, access)
+            forget(mut cur_forms, mut cur_active, w | copied)
             k = at + 1
             continue
         }
@@ -1340,12 +1184,12 @@ fn start_edit(ops: List[machine.Op], upto: u64, mut out: List[machine.Op], mut e
     }
 }
 
-fn has_sum_access_field(p: machine.Plan) -> bool {
+fn has_sum_access(p: machine.Plan) -> bool {
     for i in 0u64 .. list.len(p.blocks) {
         let mut chained = false
         for o in view p.blocks[i].ops {
             if chained {
-                if let machine.Field(..) = o {
+                if option.is_some(access_prefix(o)) {
                     return true
                 }
             } else if option.is_some(chain_op(o)) {
@@ -1788,7 +1632,7 @@ fn fuse_addresses(
         if worth & ADDRESS_FORM != 0 {
             if !checked_ins {
                 checked_ins = true
-                if has_sum_access_field(p) {
+                if has_sum_access(p) {
                     solve_live(p, mut ins, mut scratch, !list.is_empty(kinds))
                 }
             }
@@ -2416,6 +2260,98 @@ fn packed_offset(
     Some((from, k, machine.StoreAt(src: r, at: guarded_sum(x, d, y)?, width: 16)))
 }
 
+fn pack_sum(o: machine.Op) -> Option[machine.Sum] {
+    if let machine.LoadAt(at: x, width: 16, ..) | machine.StoreAt(at: x, width: 16, ..) = o {
+        return Some(x)
+    }
+    None
+}
+
+// Reuse the dying index for the byte address of overlapping vector windows.
+// Keep the original signed displacements and the exact load/store order.
+fn share_windows(
+    p: machine.Plan,
+    ins: List[u64],
+    mut tail: LiveTail,
+    i: u64,
+) -> Option[List[machine.Op]] {
+    let ops = view p.blocks[i].ops
+    let mut out: List[machine.Op] = []
+    let mut from = 0u64
+    let mut j = 0u64
+    while j < list.len(ops) {
+        let start = j
+        j += 1
+        let Some(x) = pack_sum(ops[start]) else {
+            continue
+        }
+        if x.base == machine.NO_REG || x.shift == 0 || !scratch_reg(x.index) {
+            continue
+        }
+        let mut last = start
+        let mut count = 1u64
+        let mut previous: i64 = int.widen(x.offset)
+        let mut overlap = false
+        while j < list.len(ops) {
+            if let Some(y) = pack_sum(ops[j]) {
+                if y.base != x.base || y.index != x.index || y.shift != x.shift {
+                    break
+                }
+                let here: i64 = int.widen(y.offset)
+                let delta = here - previous
+                overlap = overlap || delta != 0 && delta > -16 && delta < 16
+                previous = here
+                count += 1
+                last = j
+            } else if let machine.MovePack(..) | machine.Pack(..) = ops[j] {
+                let (r, w) = reg_effect(p, ops, j)
+                if r & reg_bit(x.index) != 0 || w & sum_regs(x) != 0 {
+                    break
+                }
+            } else if !silent(ops[j]) {
+                break
+            }
+            j += 1
+        }
+        if count < 3 || !overlap {
+            continue
+        }
+        let live = live_at(p, ins, mut tail, i, last + 1)
+        let mut avoid = live | sum_regs(x)
+        for k in start .. last + 1 {
+            let (reads, writes) = reg_effect(p, ops, k)
+            avoid = avoid | reads | writes
+        }
+        let Some(dst) = free_reg(avoid) else {
+            continue
+        }
+        let mut base = x
+        list.append(mut out, list.slice(ops, from, start))
+        list.push(mut out, machine.Address(dst: dst, at: base))
+        let origin: i64 = int.widen(x.offset)
+        for k in start .. last + 1 {
+            let o = ops[k]
+            if let machine.LoadAt(dst: d, at: y, width: 16, signed: s) = o {
+                let mut at = only(dst)
+                at.offset = int.try_narrow(int.widen(y.offset) - origin)?
+                list.push(mut out, machine.LoadAt(dst: d, at: at, width: 16, signed: s))
+            } else if let machine.StoreAt(src: r, at: y, width: 16) = o {
+                let mut at = only(dst)
+                at.offset = int.try_narrow(int.widen(y.offset) - origin)?
+                list.push(mut out, machine.StoreAt(src: r, at: at, width: 16))
+            } else {
+                list.push(mut out, o)
+            }
+        }
+        from = last + 1
+    }
+    if from == 0 {
+        return None
+    }
+    list.append(mut out, list.slice(ops, from, list.len(ops)))
+    Some(take out)
+}
+
 // When the load overwrites an index, build the updated word in the address register
 // instead. Both accesses can then use the same sum, even across a checked operation.
 fn fold_updates(
@@ -2427,6 +2363,17 @@ fn fold_updates(
     scratch.tail.block = int.U64_MAX
     let mut changed = false
     for i in 0u64 .. list.len(p.blocks) {
+        if kinds[i] & PACK_MEMORY != 0 {
+            if list.is_empty(ins) {
+                solve_live(p, mut ins, mut scratch, true)
+            }
+            if let Some(take ops) = share_windows(p, ins, mut scratch.tail, i) {
+                p.blocks[i].ops = take ops
+                scratch.links[i].dirty = true
+                scratch.tail.block = int.U64_MAX
+                changed = true
+            }
+        }
         if kinds[i] & (ADDRESS_FORM | PACK_OP | NARROW_STORE) == 0 {
             continue
         }
