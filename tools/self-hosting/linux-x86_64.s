@@ -162,7 +162,7 @@
     xor eax, eax
     mov [rbp-16], rax
     mov QWORD PTR [rbp-8], 10        # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
-    mov r11d, 0x80000                # O_CLOEXEC
+    mov r11d, 0x80800                # O_CLOEXEC | O_NONBLOCK
     test r8, r8
     jz .Lpath
     cmp r8, 8
@@ -198,7 +198,7 @@
     or r11d, 0x42
     jmp .Lpath
 .Lregular:
-    or r11d, 0x20800                 # O_NOFOLLOW | O_NONBLOCK
+    or r11d, 0x20000                 # O_NOFOLLOW
     mov QWORD PTR [rbp-8], 12        # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
     jmp .Lpath
 .Ldirectory:
@@ -219,6 +219,16 @@
     je .Lchild
     cmp r8, 7
     je .Lnamed
+    ja .Lopened
+    # Only the open must not wait for the peer of a named pipe.
+    mov rdi, rax
+    mov rdx, [rbp-24]
+    and edx, 0xfffff7ff
+    mov esi, 4                       # F_SETFL
+    mov eax, 72
+    syscall
+    mov rax, rdi
+.Lopened:
     # Bit 32 permits reading, bit 33 writing. Zero is a moved-out handle.
     mov rdx, 0x100000000
     test r8, r8

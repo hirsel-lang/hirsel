@@ -1729,6 +1729,7 @@
     and x10, x0, #0x100000000
     mov w0, w0
     mov x11, #0x80000               // O_CLOEXEC
+    orr x11, x11, #0x800            // O_NONBLOCK
     mov x12, #0
     cbz x9, .Lpath
     cmp x9, #8
@@ -1764,12 +1765,12 @@
     b .Lpath
 .Lregular:
     orr x11, x11, #0x8000           // O_NOFOLLOW
-    orr x11, x11, #0x800            // O_NONBLOCK
     b .Lpath
 .Ldevice:
     mov x11, #0x280000              // O_PATH | O_CLOEXEC
     b .Lpath
 .Ldirectory:
+    mov x11, #0x80000
     orr x11, x11, #0x4000
     orr x11, x11, #0x200000
     orr x11, x11, #0x8000
@@ -1837,6 +1838,15 @@
     b.eq .Lrights
     cmp x9, #7
     b.eq .Lnamed
+    b.hi .Lopen
+    // Only the open must not wait for the peer of a named pipe.
+    mov x13, x0
+    mov x1, #4                      // F_SETFL
+    and x2, x11, #0xfffffffffffff7ff
+    mov x8, #25
+    svc #0
+    mov x0, x13
+.Lopen:
     mov x10, #0x100000000
     cbz x9, .Lrights
     cmp x9, #9

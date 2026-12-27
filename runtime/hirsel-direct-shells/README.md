@@ -168,11 +168,12 @@ unlinks symlinks without following them.
 `host_op` 0 (open) and `host_stat` 46 take nested names under the same rule. Open
 follows a symlink in the last component too, so a dangling one is `NotFound` or
 names the file to create, and `CreateNew` returns `Exists` for any link. Stat
-describes the link itself. Open takes every kind of entry: a named pipe waits
-for its peer, which holds the calling thread, and a directory opens for `Read` but gives
-`Other(21)` when read or opened for writing. `ReadDevice` opens nothing and
+describes the link itself. Open takes every kind of entry. A named pipe never
+waits for its peer to open, and without a reader it gives `Other(6)` when opened only
+for writing. Its later reads and writes hold the calling thread. A directory opens for
+`Read` but gives `Other(21)` when read or opened for writing. `ReadDevice` opens nothing and
 returns `Other(0x40000001)` for an entry that exists. A protected secret file is
-`Denied` before a pipe can wait. `host_dir_entry` 81 (regular open) follows no
+`Denied` before the open, so a pipe there never meets its peer. `host_dir_entry` 81 (regular open) follows no
 symlink and takes only regular files. A read-only view opens files only for
 reading.
 

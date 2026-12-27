@@ -1596,7 +1596,7 @@
     mov w19, w0
     mov x20, x2
     and x21, x0, #0x100000000
-    movz w22, #0x1000               // O_RESOLVE_BENEATH
+    movz w22, #0x1004               // O_RESOLVE_BENEATH | O_NONBLOCK
     movk w22, #0x0100, lsl #16      // O_CLOEXEC
     mov x23, #0
     cbz x20, .Ldo_path
@@ -1686,6 +1686,16 @@
     b.eq .Ldo_rights
     cmp x20, #7
     b.eq .Ldo_named
+    b.hi .Ldo_open
+    // Only the open must not wait for the peer of a named pipe.
+    mov w19, w0
+    and w9, w22, #0xfffffffb
+    mov w1, #4                      // F_SETFL
+    str x9, [sp, #-16]!
+    bl fcntl
+    add sp, sp, #16
+    mov w0, w19
+.Ldo_open:
     mov x21, #0x100000000
     cbz x20, .Ldo_rights
     cmp x20, #9

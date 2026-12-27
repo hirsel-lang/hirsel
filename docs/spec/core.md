@@ -769,7 +769,10 @@ Outcome: success.
   writing, creating the file when absent and emptying it otherwise; `Append` opens for
   writing at the end, creating it when absent; `CreateNew` creates a file for writing and
   returns `Exists` when one is present; `ReadWrite` opens for reading and writing, creating
-  the file when absent and never emptying it. A Unix host gives a new file mode 0666
+  the file when absent and never emptying it. Opening a named pipe (FIFO) never waits for its
+  other end: `Read` succeeds with no writer, and a mode that only writes fails with `Other(6)`
+  when nobody reads. A later read or write of the pipe may wait, and that wait can hold up the
+  program's other tasks and cannot be cancelled. A Unix host gives a new file mode 0666
   less the process umask. `Durable` is `Write` with a
   persistence guarantee for each successful write's byte range and the
   metadata needed to read it back. A crash may keep or lose earlier buffered
