@@ -108,7 +108,9 @@ hirsel deploy . --context "$HIRSEL_CONTEXT" --set "deploy.previous_revision=$PRE
 hirsel deploy . --context "$HIRSEL_CONTEXT" --set "deploy.previous_revision=$PREVIOUS"
 ```
 
-The host holds a later release only when it needs a decision, for example for a new grant. Otherwise the second command installs it and exits 0.
+The host holds a later release only when it needs a decision, for example for a new grant. Otherwise the second command installs it and exits 0. After you approve a hold, run the same command again: it resumes that release until it is installed.
+
+If the host refuses a first release, `hirsel status --group notes` has no revision to show. Take `PREVIOUS` from the `revision` that `hirsel deploy` printed with the refusal, fix the program, and deploy as above.
 
 See the [launch specification](spec/launch.md) for admission, Store preparation and cutovers.
 

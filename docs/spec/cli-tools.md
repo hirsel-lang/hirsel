@@ -158,7 +158,9 @@ monotonic age is at most 5 s, 1 for a known unready state (`Starting`, `Cold` or
 and 75 when evidence is missing or indeterminate (`Unknown`). Both refusals carry the row
 they judged and the code `unready`. The result's `unobserved` list names `archive`, which
 is outside the host's observation coverage. `revision` is the current deployment revision
-of the App that deployed the group, or null when no deployment recorded it.
+of the App that deployed the group, or null when no deployment recorded it. A group whose
+first release was refused does not exist. When a deployment revision has the group's name, the
+`unknown_group` refusal names the operation that holds the reason.
 
 `hirsel logs --group NAME[@INCARNATION] [--follow] [--after CURSOR] [--json]` emits
 bounded NDJSON pages of lifecycle metadata with a cursor scoped to the host and

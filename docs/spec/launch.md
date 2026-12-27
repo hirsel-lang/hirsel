@@ -2301,6 +2301,11 @@ only when declared optional. An invalid plan leaves child requests, routes and S
 untouched. The accepted revision digest binds the catalog identity,
 the previous revision, the ordered root intents, the dependencies and the parallel limit.
 The catalog commits this revision and all child identities before admitting any child.
+`DeploymentStatus` takes a revision digest or a release name, which selects that release's current
+revision. A client that repeats a deploy asks by name. While that revision is unfinished and holds
+the same release, the client resubmits its saved plan, whatever predecessor the command names.
+A finished revision gets a successor when the command names it or repeats its release. Any other
+release that does not name the current revision is refused.
 It may answer `AlreadyAt` when the current revision has the same ordered roots,
 dependency graph and parallel limit, and each root still selects the release
 recorded by that revision at the submitted input and policy. The answer carries
