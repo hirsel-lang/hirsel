@@ -1,0 +1,973 @@
+// The memory of the reference executor: what lives, what each place holds, and the
+// faults of touching what does not.
+
+fn xb_run(script: List[u64]) -> XbRun {
+    XbRun(
+        cells: [],
+        objs: [],
+        roots: [[]],
+        unknowns: [],
+        values: [],
+        slots: [],
+        frames: [],
+        counts: [],
+        twins: [],
+        now: 1,
+        script: clone(script),
+        taken: [],
+        leaks: 0,
+        used: [],
+    )
+}
+
+fn xb_choose(mut s: XbRun, n: u64) -> u64 {
+    let i = list.len(s.taken)
+    let pick = if i < list.len(s.script) {
+        s.script[i]
+    } else {
+        0
+    }
+    list.push(mut s.taken, (pick, n))
+    pick
+}
+
+fn xb_unknown(mut s: XbRun, cases: u64) -> XbVal {
+    list.push(mut s.unknowns, XbUnknown(value: None, cases: cases))
+    XbSym(list.len(s.unknowns) - 1)
+}
+
+fn xb_known(s: XbRun, v: XbVal) -> XbVal {
+    if let XbSym(i) = v {
+        if let Some(n) = s.unknowns[i].value {
+            return XbNum(n)
+        }
+    }
+    v
+}
+
+// The number a value is on this path. An unknown one is now settled to one of `options`.
+fn xb_settle(mut s: XbRun, v: XbVal, options: List[u64]) -> Result[u64, XbEnd] {
+    match xb_known(s, v) {
+        XbNum(n) => Ok(n),
+        XbSym(i) => {
+            let cases = s.unknowns[i].cases
+            let n = if cases > 0 {
+                xb_choose(mut s, cases)
+            } else {
+                let pick = xb_choose(mut s, list.len(options))
+                options[pick]
+            }
+            s.unknowns[i].value = Some(n)
+            Ok(n)
+        },
+        XbAt(_) => Error(XbStop("a pointer used as a number")),
+    }
+}
+
+fn xb_cell(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    ty: XbTy,
+    obj: u64,
+    state: XbState,
+    from: u64,
+) -> Result[u64, XbEnd] {
+    let class = xb_class_of(raw, m, ty)?
+    Ok(xb_cell_as(mut s, ty, class, obj, state, from))
+}
+
+fn xb_starts(class: XbClass, state: XbState) -> XbState {
+    if class.numbers && state == XbUnset {
+        XbFresh
+    } else {
+        state
+    }
+}
+
+fn xb_cell_as(mut s: XbRun, ty: XbTy, class: XbClass, obj: u64, state: XbState, from: u64) -> u64 {
+    list.push(
+        mut s.cells,
+        XbCell(
+            ty: ty,
+            class: class,
+            obj: obj,
+            state: xb_starts(class, state),
+            value: XbNum(0),
+            open: false,
+            tagged: false,
+            dead: false,
+            fixed: false,
+            wrote: s.now,
+            gave: 0,
+            from: from,
+            kids: [],
+        ),
+    )
+    list.len(s.cells) - 1
+}
+
+// Admission counts a place as written once anything uses its address, which is known to be too
+// generous: `v = &s; load v.x` is accepted though nothing filled `s`. A path that meets that ends.
+fn xb_unset(s: XbRun, cell: u64, take why: String) -> XbEnd {
+    if s.objs[s.cells[cell].obj].aimed {
+        XbStop(XB_AIMED)
+    } else {
+        XbFault(why)
+    }
+}
+
+const XB_AIMED: String = "a place filled only through its address, if at all"
+
+fn xb_object(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    kind: XbKindOf,
+    ty: XbTy,
+    state: XbState,
+    from: u64,
+) -> Result[u64, XbEnd] {
+    let id = list.len(s.objs)
+    list.push(
+        mut s.objs,
+        XbObj(
+            kind: kind,
+            alive: true,
+            why: "",
+            root: 0,
+            region: XB_NONE,
+            param: XB_NONE,
+            held: 1,
+            mine: false,
+            frozen: false,
+            shown: false,
+            aimed: false,
+            from: 0,
+        ),
+    )
+    let root = xb_cell(mut s, raw, m, ty, id, state, from)?
+    if kind == XbStatic {
+        s.cells[root].wrote = 0
+    }
+    s.objs[id].root = root
+    Ok(id)
+}
+
+fn xb_from(mut s: XbRun, roots: List[XbRoot]) -> u64 {
+    if list.is_empty(roots) {
+        return 0
+    }
+    // Several arguments may lend one place, and what they lend is lent again at every call.
+    let mut seen: Map[(u64, u64, bool), bool] = map.new()
+    let mut kept: List[XbRoot] = []
+    for r in roots {
+        if option.is_none(map.get(seen, (r.cell, r.since, r.inner))) {
+            map.insert(mut seen, (r.cell, r.since, r.inner), true)
+            list.push(mut kept, r)
+        }
+    }
+    list.push(mut s.roots, take kept)
+    list.len(s.roots) - 1
+}
+
+fn xb_kill(mut s: XbRun, obj: u64, why: String) {
+    if s.objs[obj].alive {
+        s.objs[obj].alive = false
+        s.objs[obj].why = clone(why)
+    }
+}
+
+fn xb_obj_name(s: XbRun, obj: u64) -> String {
+    let what = match s.objs[obj].kind {
+        XbSlot => "a slot",
+        XbHeap => "a block",
+        XbRegion => "a region",
+        XbStatic => "a static",
+        XbPlace => "a caller's place",
+        XbCallers => "a caller's loan",
+        XbWindow => "lent storage",
+    }
+    "\(what) (#\(obj))"
+}
+
+// Why what `cell` stands in is dead, if it is.
+fn xb_dead(s: XbRun, cell: u64) -> Option[String] {
+    if s.cells[cell].dead {
+        return Some("storage that was overwritten")
+    }
+    let obj = s.cells[cell].obj
+    if !s.objs[obj].alive {
+        return Some("\(xb_obj_name(s, obj)) that \(s.objs[obj].why)")
+    }
+    let zone = s.objs[obj].region
+    if zone != XB_NONE && !s.objs[zone].alive {
+        return Some("a block of a region that \(s.objs[zone].why)")
+    }
+    if s.objs[obj].kind != XbWindow {
+        return None
+    }
+    for r in s.roots[s.objs[obj].from] {
+        if let Some(why) = xb_root_dead(s, r) {
+            return Some("storage lent from \(why)")
+        }
+        if r.since > 0 && s.now > r.since && xb_changed(s, r.cell, r.since, 0) {
+            return Some(
+                "storage lent from \(xb_obj_name(s, s.cells[r.cell].obj)) that was written since",
+            )
+        }
+    }
+    None
+}
+
+fn xb_gave(s: XbRun, cell: u64, since: u64, depth: u64) -> bool {
+    let c = view s.cells[cell]
+    if c.gave > since {
+        return true
+    }
+    if depth < 24 {
+        for (_, kid) in c.kids {
+            if xb_gave(s, kid, since, depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn xb_root_dead(s: XbRun, r: XbRoot) -> Option[String] {
+    if r.inner && s.objs[s.cells[r.cell].obj].kind == XbSlot && !s.cells[r.cell].dead {
+        if xb_gave(s, r.cell, r.since, 0) {
+            return Some("a block that \(xb_obj_name(s, s.cells[r.cell].obj)) gave up")
+        }
+        return None
+    }
+    xb_dead(s, r.cell)
+}
+
+// Whether something a view taken at `since` covers has been written after it.
+fn xb_changed(s: XbRun, cell: u64, since: u64, depth: u64) -> bool {
+    let c = view s.cells[cell]
+    if c.wrote > since {
+        return true
+    }
+    if depth > 24 {
+        return false
+    }
+    for (_, kid) in c.kids {
+        if xb_changed(s, kid, since, depth + 1) {
+            return true
+        }
+    }
+    if let XbAt(p) = c.value && c.class.owns && c.state == XbHeld && !c.class.counted {
+        return xb_changed(s, p.cell, since, depth + 1)
+    }
+    false
+}
+
+fn xb_live(s: XbRun, cell: u64, what: String) -> Result[(), XbEnd] {
+    if let Some(why) = xb_dead(s, cell) {
+        return Error(XbFault("\(what) \(why)"))
+    }
+    Ok(())
+}
+
+fn xb_kid(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    cell: u64,
+    key: u64,
+    ty: XbTy,
+) -> Result[u64, XbEnd] {
+    for (k, kid) in s.cells[cell].kids {
+        if k == key {
+            return Ok(kid)
+        }
+    }
+    let class = xb_class_of(raw, m, ty)?
+    Ok(xb_add_kid(mut s, cell, key, ty, class))
+}
+
+fn xb_add_kid(mut s: XbRun, cell: u64, key: u64, ty: XbTy, class: XbClass) -> u64 {
+    let lent = s.cells[cell].class.lent
+    let mut own = class
+    if lent != XbOwned && own.lent != XbViewed {
+        own.lent = lent
+        own.owns = false
+    }
+    let obj = s.cells[cell].obj
+    let state = s.cells[cell].state
+    let from = s.cells[cell].from
+    let fixed = s.cells[cell].fixed
+    let wrote = s.cells[cell].wrote
+    let kid = xb_cell_as(mut s, ty, own, obj, state, from)
+    s.cells[kid].fixed = fixed
+    s.cells[kid].wrote = wrote
+    list.push(mut s.cells[cell].kids, (key, kid))
+    kid
+}
+
+// Give a record its fields and a carrier its words.
+fn xb_open(mut s: XbRun, raw: Bytes, m: Module, cell: u64) -> Result[(), XbEnd] {
+    if s.cells[cell].open {
+        return Ok(())
+    }
+    let class = s.cells[cell].class
+    match class.kind {
+        XbRecord => {
+            for i in 0u64 .. class.n {
+                let at = fields_of(m.tables, m.tables.types[class.shape])[i].start
+                let _ = xb_kid(mut s, raw, m, cell, i, XbField(at))?
+            }
+        },
+        XbCarrier => {
+            let mut data = xb_class(XbPointer, class.to, 0, class.owns)
+            data.lent = class.lent
+            let _ = xb_add_kid(mut s, cell, 0, XbBytes, data)
+            let _ = xb_add_kid(mut s, cell, 1, XbWord, xb_scalar())
+            let _ = xb_add_kid(mut s, cell, 2, XbWord, xb_scalar())
+        },
+        XbVariant | XbArray | XbStorage => {},
+        XbScalar | XbPointer | XbOpaque => return Error(XbStop("a step into a word")),
+    }
+    s.cells[cell].open = true
+    Ok(())
+}
+
+// A record of one field stands for that field.
+fn xb_only(mut s: XbRun, raw: Bytes, m: Module, cell: u64) -> Result[u64, XbEnd] {
+    let mut at = cell
+    while s.cells[at].class.kind == XbRecord && s.cells[at].class.n == 1 {
+        xb_open(mut s, raw, m, at)?
+        let (_, kid) = s.cells[at].kids[0]
+        at = kid
+    }
+    Ok(at)
+}
+
+fn xb_word(mut s: XbRun, raw: Bytes, m: Module, cell: u64, word: u64) -> Result[u64, XbEnd] {
+    xb_open(mut s, raw, m, cell)?
+    let (_, kid) = s.cells[cell].kids[word]
+    Ok(kid)
+}
+
+// Settle what a word nothing here wrote holds.
+fn xb_make(mut s: XbRun, raw: Bytes, m: Module, cell: u64) -> Result[(), XbEnd] {
+    if s.cells[cell].state != XbFresh {
+        return Ok(())
+    }
+    let class = s.cells[cell].class
+    let from = s.cells[cell].from
+    let value = match class.kind {
+        XbScalar | XbOpaque => {
+            let boolean = match s.cells[cell].ty {
+                XbField(at) => raw[at] == 0 && raw[at + 1] == 0,
+                XbLane(at) => raw[at] == 0 && raw[at + 1] == 0,
+                XbShape(_) | XbInner(_) | XbElements(_) | XbWord | XbBytes => false,
+            }
+            xb_unknown(
+                mut s,
+                if boolean {
+                    2
+                } else {
+                    0
+                },
+            )
+        },
+        XbPointer => {
+            let kind = if class.owns {
+                XbHeap
+            } else {
+                XbWindow
+            }
+            let o = xb_object(mut s, raw, m, kind, class.to, XbFresh, from)?
+            let holder = s.cells[cell].obj
+            s.objs[o].param = s.objs[holder].param
+            // It was there before anything looked at it.
+            let made = s.objs[o].root
+            s.cells[made].wrote = s.cells[cell].wrote
+            s.objs[o].from = from
+            s.objs[o]
+                .frozen = !class.owns
+                && class.lent == XbViewed
+                && !xb_is_cell(raw, s.cells[cell].ty)
+            // What a cell holds may be replaced by whoever sees the cell.
+            s.objs[o].shown = !xb_is_cell(raw, s.cells[cell].ty)
+                && if class.owns {
+                    s.objs[holder].shown
+                } else {
+                    s.objs[o].frozen
+                }
+            XbAt(XbPtr(cell: s.objs[o].root, off: 0, since: 0))
+        },
+        XbRecord | XbVariant | XbCarrier | XbArray | XbStorage => {
+            return Error(XbStop("a word read of a compound place"))
+        },
+    }
+    s.cells[cell].value = value
+    s.cells[cell].state = XbHeld
+    Ok(())
+}
+
+fn xb_load(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    place: u64,
+    since: u64,
+    what: String,
+) -> Result[XbVal, XbEnd] {
+    let cell = xb_only(mut s, raw, m, place)?
+    xb_live(s, cell, what)?
+    if since > 0 && s.cells[cell].wrote > since {
+        return Error(XbFault(
+            "\(what) a view of \(xb_obj_name(s, s.cells[cell].obj)) that was written since",
+        ))
+    }
+    if xb_flat(m, s.cells[cell].class) && !s.cells[cell].tagged && s.cells[cell].state == XbFresh {
+        let n = s.cells[cell].class.n
+        let case = xb_unknown(mut s, n)
+        xb_flat_set(mut s, cell, case)
+    }
+    if xb_flat(m, s.cells[cell].class) && s.cells[cell].tagged {
+        return Ok(xb_known(s, s.cells[cell].value))
+    }
+    match s.cells[cell].state {
+        XbUnset => return Error(xb_unset(
+            s,
+            cell, "\(what) a word nothing wrote in \(xb_obj_name(s, s.cells[cell].obj))",
+        )),
+        XbGone => return Error(XbFault(
+            "\(what) a value moved or dropped from \(xb_obj_name(s, s.cells[cell].obj))",
+        )),
+        XbHeld | XbFresh => {},
+    }
+    xb_make(mut s, raw, m, cell)?
+    Ok(xb_known(s, s.cells[cell].value))
+}
+
+// Whether a place is an enum whose cases hold nothing, which is read and written as a word.
+fn xb_flat(m: Module, class: XbClass) -> bool {
+    if class.kind != XbVariant {
+        return false
+    }
+    list.is_empty(fields_of(m.tables, m.tables.types[class.shape]))
+}
+
+fn xb_flat_set(mut s: XbRun, cell: u64, v: XbVal) {
+    s.cells[cell].value = v
+    s.cells[cell].tagged = true
+    s.cells[cell].open = true
+    s.cells[cell].state = XbHeld
+}
+
+fn xb_writable(s: XbRun, cell: u64, since: u64) -> Result[(), XbEnd] {
+    xb_live(s, cell, "writes")?
+    let obj = s.cells[cell].obj
+    if since > 0 || s.objs[obj].frozen || s.cells[cell].fixed {
+        return Error(XbFault("writes \(xb_obj_name(s, obj)) through a view"))
+    }
+    Ok(())
+}
+
+fn xb_viewed(s: XbRun, v: XbVal, class: XbClass) -> XbVal {
+    if let XbAt(p) = v && class.lent == XbViewed && p.since == 0 {
+        return XbAt(XbPtr(cell: p.cell, off: p.off, since: s.now))
+    }
+    v
+}
+
+fn xb_set(mut s: XbRun, cell: u64, v: XbVal) {
+    s.now += 1
+    let kept = xb_viewed(s, v, s.cells[cell].class)
+    s.cells[cell].value = kept
+    s.cells[cell].state = XbHeld
+    s.cells[cell].wrote = s.now
+}
+
+// All of a place now holds nothing, or something nothing here wrote.
+fn xb_clear(mut s: XbRun, cell: u64, state: XbState, from: u64) {
+    s.now += 1
+    xb_clear_all(mut s, cell, state, from)
+}
+
+fn xb_clear_all(mut s: XbRun, cell: u64, state: XbState, from: u64) {
+    s.cells[cell].state = xb_starts(s.cells[cell].class, state)
+    s.cells[cell].from = from
+    s.cells[cell].tagged = false
+    s.cells[cell].wrote = s.now
+    let mut kids: List[u64] = []
+    for (_, kid) in s.cells[cell].kids {
+        list.push(mut kids, kid)
+    }
+    for kid in kids {
+        xb_clear_all(mut s, kid, state, from)
+    }
+}
+
+fn xb_bury(mut s: XbRun, cell: u64) {
+    s.cells[cell].dead = true
+    let mut kids: List[u64] = []
+    for (_, kid) in s.cells[cell].kids {
+        list.push(mut kids, kid)
+    }
+    for kid in kids {
+        xb_bury(mut s, kid)
+    }
+}
+
+fn xb_case(mut s: XbRun, cell: u64) -> Result[u64, XbEnd] {
+    // One case needs no tag.
+    if s.cells[cell].class.n == 1 && s.cells[cell].state != XbGone {
+        return Ok(0)
+    }
+    if !s.cells[cell].tagged {
+        match s.cells[cell].state {
+            XbFresh => {
+                let n = s.cells[cell].class.n
+                let case = xb_unknown(mut s, n)
+                s.cells[cell].value = case
+                s.cells[cell].tagged = true
+                s.cells[cell].open = true
+            },
+            XbGone => return Error(XbFault(
+                "reads the case of a value moved or dropped from \(xb_obj_name(s, s.cells[cell].obj))",
+            )),
+            XbUnset
+                | XbHeld => return Error(xb_unset(
+                s,
+                cell,
+                "reads the case of a place nothing wrote",
+            )),
+        }
+    }
+    let v = s.cells[cell].value
+    let mut options: List[u64] = []
+    for i in 0u64 .. s.cells[cell].class.n {
+        list.push(mut options, i)
+    }
+    xb_settle(mut s, v, options)
+}
+
+fn xb_set_case(mut s: XbRun, cell: u64, case: u64) {
+    s.now += 1
+    let was = if s.cells[cell].tagged {
+        if let XbNum(n) = xb_known(s, s.cells[cell].value) {
+            n
+        } else {
+            XB_NONE
+        }
+    } else {
+        XB_NONE
+    }
+    if was != case || s.cells[cell].state == XbFresh {
+        // The fields of another case go. Those of this one may be written before its tag.
+        let mut kept: List[(u64, u64)] = []
+        let mut gone: List[u64] = []
+        for (key, kid) in s.cells[cell].kids {
+            if key >> 32 == case {
+                list.push(mut kept, (key, kid))
+            } else {
+                list.push(mut gone, kid)
+            }
+        }
+        s.cells[cell].kids = take kept
+        for kid in gone {
+            xb_bury(mut s, kid)
+        }
+        s.cells[cell].state = XbUnset
+    }
+    s.cells[cell].value = XbNum(case)
+    s.cells[cell].tagged = true
+    s.cells[cell].open = true
+    s.cells[cell].wrote = s.now
+}
+
+fn xb_case_field(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    cell: u64,
+    case: u64,
+    field: u64,
+) -> Result[u64, XbEnd] {
+    let class = s.cells[cell].class
+    if class.kind != XbVariant {
+        return Error(XbStop("a case of a place without cases"))
+    }
+    let cases = fixed_of(m.tables, m.tables.types[class.shape]).cases[case]
+    let at = fields_of(m.tables, m.tables.types[class.shape])[cases.start + field].start
+    s.cells[cell].open = true
+    xb_kid(mut s, raw, m, cell, (case << 32) | field, XbField(at))
+}
+
+fn xb_case_fields(m: Module, class: XbClass, case: u64) -> u64 {
+    let cases = fixed_of(m.tables, m.tables.types[class.shape]).cases[case]
+    cases.end - cases.start
+}
+
+// Copy what `from` holds into `to`. A lent copy borrows what the source owns.
+fn xb_put(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    to: u64,
+    from: u64,
+    since: u64,
+) -> Result[(), XbEnd] {
+    let d = xb_only(mut s, raw, m, to)?
+    let c = xb_only(mut s, raw, m, from)?
+    let into = s.cells[d].class
+    let of = s.cells[c].class
+    match of.kind {
+        XbScalar | XbPointer | XbOpaque => {
+            let v = xb_load(mut s, raw, m, c, since, "copies")?
+            if into.kind == XbRecord
+                || into.kind == XbVariant
+                || into.kind == XbCarrier
+                || into.kind == XbArray {
+                return Error(XbStop("a copy between unlike places"))
+            }
+            xb_set(mut s, d, v)
+            Ok(())
+        },
+        XbVariant => {
+            if into.kind != XbVariant || into.n != of.n {
+                return Error(XbStop("a copy between unlike places"))
+            }
+            xb_live(s, c, "copies")?
+            let case = xb_case(mut s, c)?
+            xb_set_case(mut s, d, case)
+            for i in 0u64 .. xb_case_fields(m, of, case) {
+                let a = xb_case_field(mut s, raw, m, d, case, i)?
+                let b = xb_case_field(mut s, raw, m, c, case, i)?
+                xb_put(mut s, raw, m, a, b, since)?
+            }
+            Ok(())
+        },
+        XbRecord | XbCarrier => {
+            if into.kind != of.kind || of.kind == XbRecord && into.n != of.n {
+                return Error(XbStop("a copy between unlike places"))
+            }
+            xb_open(mut s, raw, m, c)?
+            xb_open(mut s, raw, m, d)?
+            for i in 0u64 .. list.len(s.cells[c].kids) {
+                let (_, a) = s.cells[d].kids[i]
+                let (_, b) = s.cells[c].kids[i]
+                xb_put(mut s, raw, m, a, b, since)?
+            }
+            s.cells[d].state = XbHeld
+            Ok(())
+        },
+        XbArray => {
+            if into.kind != XbArray {
+                return Error(XbStop("a copy between unlike places"))
+            }
+            xb_live(s, c, "copies")?
+            xb_whole(s, c, "copies")?
+            let kids = clone(s.cells[c].kids)
+            let (rest, from) = (s.cells[c].state, s.cells[c].from)
+            xb_clear(mut s, d, rest, from)
+            s.cells[d].open = true
+            for (key, kid) in kids {
+                let a = xb_kid(mut s, raw, m, d, key, into.to)?
+                xb_put(mut s, raw, m, a, kid, since)?
+            }
+            Ok(())
+        },
+        XbStorage => Error(XbStop("a copy of a whole buffer")),
+    }
+}
+
+// Every element of an array must hold something before the array is used as one value.
+fn xb_whole(s: XbRun, cell: u64, what: String) -> Result[(), XbEnd] {
+    let c = view s.cells[cell]
+    if list.len(c.kids) >= c.class.n {
+        return Ok(())
+    }
+    match c.state {
+        XbUnset => Error(xb_unset(
+            s,
+            cell, "\(what) an array in \(xb_obj_name(s, c.obj)) with an element nothing wrote",
+        )),
+        XbGone => Error(XbFault(
+            "\(what) an array in \(xb_obj_name(s, c.obj)) that was moved or dropped",
+        )),
+        XbHeld | XbFresh => Ok(()),
+    }
+}
+
+// Whether a value of a class can own anything.
+fn xb_owning(s: XbRun, raw: Bytes, m: Module, class: XbClass, depth: u64) -> Result[bool, XbEnd] {
+    if class.lent != XbOwned {
+        return Ok(false)
+    }
+    match class.kind {
+        XbScalar | XbOpaque => Ok(false),
+        XbPointer | XbCarrier => Ok(class.owns),
+        XbArray | XbStorage => xb_owning(s, raw, m, xb_class_of(raw, m, class.to)?, depth + 1),
+        XbRecord | XbVariant => {
+            if depth > 12 {
+                return Ok(true)
+            }
+            for f in fields_of(m.tables, m.tables.types[class.shape]) {
+                if xb_owning(s, raw, m, xb_class_of(raw, m, XbField(f.start))?, depth + 1)? {
+                    return Ok(true)
+                }
+            }
+            Ok(false)
+        },
+    }
+}
+
+// Whether a value may be used from one place only: it owns something or may change it.
+fn xb_sole(s: XbRun, raw: Bytes, m: Module, class: XbClass, depth: u64) -> Result[bool, XbEnd] {
+    if class.lent != XbOwned || depth > 12 {
+        return Ok(class.lent == XbMutable)
+    }
+    match class.kind {
+        XbScalar | XbOpaque => Ok(false),
+        XbPointer | XbCarrier => Ok(class.owns),
+        XbArray | XbStorage => xb_sole(s, raw, m, xb_class_of(raw, m, class.to)?, depth + 1),
+        XbRecord | XbVariant => {
+            for f in fields_of(m.tables, m.tables.types[class.shape]) {
+                if xb_sole(s, raw, m, xb_class_of(raw, m, XbField(f.start))?, depth + 1)? {
+                    return Ok(true)
+                }
+            }
+            Ok(false)
+        },
+    }
+}
+
+// A move leaves nothing behind, except that a value anyone may copy stays where it was.
+fn xb_moved(mut s: XbRun, raw: Bytes, m: Module, cell: u64, left: XbState) -> Result[(), XbEnd] {
+    let class = s.cells[cell].class
+    if xb_sole(s, raw, m, class, 0)? {
+        xb_clear(mut s, cell, left, 0)
+    }
+    Ok(())
+}
+
+// Whether a value of a class can borrow. The storage of an owned one may still be a region's.
+// Whether a value may name storage it does not own. A viewed owner names the owner's blocks.
+fn xb_lends(raw: Bytes, m: Module, class: XbClass, depth: u64) -> Result[bool, XbEnd] {
+    xb_lends_in(raw, m, class, false, depth)
+}
+
+fn xb_lends_in(
+    raw: Bytes,
+    m: Module,
+    class: XbClass,
+    viewed: bool,
+    depth: u64,
+) -> Result[bool, XbEnd] {
+    if depth > 8 {
+        return Ok(viewed)
+    }
+    let viewed = viewed || class.lent != XbOwned
+    match class.kind {
+        XbScalar => Ok(false),
+        XbOpaque => Ok(viewed),
+        XbPointer | XbCarrier if viewed || !class.owns => Ok(true),
+        XbPointer | XbCarrier | XbArray | XbStorage => {
+            xb_lends_in(raw, m, xb_class_of(raw, m, class.to)?, viewed, depth + 1)
+        },
+        XbRecord | XbVariant => {
+            for f in fields_of(m.tables, m.tables.types[class.shape]) {
+                if xb_lends_in(raw, m, xb_class_of(raw, m, XbField(f.start))?, viewed, depth + 1)? {
+                    return Ok(true)
+                }
+            }
+            Ok(false)
+        },
+    }
+}
+
+type XbPoints: plain + key = XbCopies | XbRuns | XbRaw
+
+// How a value may point into the place another value stands in: by a run of elements it does
+// not own, which only an array there can give, or by a raw pointer. Every other view copies
+// the words of what it shows.
+fn xb_points(
+    raw: Bytes,
+    m: Module,
+    class: XbClass,
+    viewed: bool,
+    depth: u64,
+) -> Result[XbPoints, XbEnd] {
+    if depth > 8 {
+        return Ok(XbRaw)
+    }
+    let viewed = viewed || class.lent != XbOwned
+    match class.kind {
+        XbScalar | XbOpaque => Ok(XbCopies),
+        XbCarrier => Ok(
+            if viewed || !class.owns {
+                XbRuns
+            } else {
+                XbCopies
+            },
+        ),
+        XbPointer => Ok(
+            if viewed || class.owns {
+                XbCopies
+            } else {
+                XbRaw
+            },
+        ),
+        XbArray | XbStorage => {
+            xb_points(raw, m, xb_class_of(raw, m, class.to)?, viewed, depth + 1)
+        },
+        XbRecord | XbVariant => {
+            let mut out = XbCopies
+            for f in fields_of(m.tables, m.tables.types[class.shape]) {
+                match xb_points(
+                    raw,
+                    m,
+                    xb_class_of(raw, m, XbField(f.start))?,
+                    viewed,
+                    depth + 1,
+                )? {
+                    XbRaw => return Ok(XbRaw),
+                    XbRuns => {
+                        out = XbRuns
+                    },
+                    XbCopies => {},
+                }
+            }
+            Ok(out)
+        },
+    }
+}
+
+// Whether a place of this class keeps an array in itself.
+fn xb_arrays(raw: Bytes, m: Module, class: XbClass, depth: u64) -> Result[bool, XbEnd] {
+    match class.kind {
+        XbArray | XbStorage => Ok(true),
+        XbRecord | XbVariant if depth < 8 => {
+            for f in fields_of(m.tables, m.tables.types[class.shape]) {
+                if xb_arrays(raw, m, xb_class_of(raw, m, XbField(f.start))?, depth + 1)? {
+                    return Ok(true)
+                }
+            }
+            Ok(false)
+        },
+        XbRecord | XbVariant => Ok(true),
+        XbScalar | XbOpaque | XbPointer | XbCarrier => Ok(false),
+    }
+}
+
+fn xb_inert(s: XbRun, raw: Bytes, m: Module, class: XbClass) -> Result[bool, XbEnd] {
+    Ok(!xb_owning(s, raw, m, class, 0)? && !xb_lends(raw, m, class, 0)?)
+}
+
+// Give up one count of a node, or the block itself, and what it holds.
+fn xb_release(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    p: XbPtr,
+    counted: bool,
+    depth: u64,
+) -> Result[(), XbEnd] {
+    xb_live(s, p.cell, "releases")?
+    let obj = s.cells[p.cell].obj
+    match s.objs[obj].kind {
+        XbStatic => return Ok(()),
+        XbHeap => {},
+        XbSlot | XbRegion | XbPlace | XbCallers | XbWindow => {
+            return Error(XbFault("releases \(xb_obj_name(s, obj)), which it does not own"))
+        },
+    }
+    if s.objs[obj].region != XB_NONE {
+        return Error(XbFault("releases a block its region owns"))
+    }
+    if counted && s.objs[obj].held > 1 {
+        s.objs[obj].held -= 1
+        return Ok(())
+    }
+    s.objs[obj].held = 0
+    if s.cells[p.cell].class.kind != XbStorage {
+        xb_drop(mut s, raw, m, p.cell, depth + 1)?
+    }
+    xb_kill(mut s, obj, "was released")
+    Ok(())
+}
+
+fn xb_drop(mut s: XbRun, raw: Bytes, m: Module, cell: u64, depth: u64) -> Result[(), XbEnd] {
+    xb_live(s, cell, "drops")?
+    let class = s.cells[cell].class
+    if depth > 40 || !xb_owning(s, raw, m, class, 0)? {
+        return Ok(())
+    }
+    if s.cells[cell].state == XbGone && !s.cells[cell].open {
+        return Error(XbFault(
+            "drops a value already moved or dropped from \(xb_obj_name(s, s.cells[cell].obj))",
+        ))
+    }
+    match class.kind {
+        XbPointer => {
+            let v = xb_load(mut s, raw, m, cell, 0, "drops")?
+            if let XbAt(p) = v {
+                xb_release(mut s, raw, m, p, class.counted, depth)?
+            }
+        },
+        XbRecord => {
+            xb_open(mut s, raw, m, cell)?
+            for i in 0u64 .. class.n {
+                let (_, kid) = s.cells[cell].kids[i]
+                xb_drop(mut s, raw, m, kid, depth + 1)?
+            }
+        },
+        XbVariant => {
+            let case = xb_case(mut s, cell)?
+            for i in 0u64 .. xb_case_fields(m, class, case) {
+                let kid = xb_case_field(mut s, raw, m, cell, case, i)?
+                xb_drop(mut s, raw, m, kid, depth + 1)?
+            }
+        },
+        XbCarrier => xb_drop_carrier(mut s, raw, m, cell, depth)?,
+        XbArray => {
+            for i in 0u64 .. order.min(class.n, 4) {
+                let kid = xb_kid(mut s, raw, m, cell, i, class.to)?
+                xb_drop(mut s, raw, m, kid, depth + 1)?
+            }
+        },
+        XbScalar | XbStorage | XbOpaque => {},
+    }
+    xb_clear(mut s, cell, XbGone, 0)
+    s.cells[cell].gave = s.now
+    Ok(())
+}
+
+fn xb_drop_carrier(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    cell: u64,
+    depth: u64,
+) -> Result[(), XbEnd] {
+    let data = xb_word(mut s, raw, m, cell, 0)?
+    let len = xb_word(mut s, raw, m, cell, 1)?
+    let v = xb_load(mut s, raw, m, data, 0, "drops")?
+    let XbAt(p) = v else {
+        return Ok(())
+    }
+    xb_live(s, p.cell, "drops")?
+    let n = xb_load(mut s, raw, m, len, 0, "drops")?
+    let n = xb_settle(mut s, n, [1, 0, 2])?
+    let items = s.cells[p.cell].class
+    if items.kind == XbStorage && xb_owning(s, raw, m, items, 0)? {
+        for i in 0u64 .. order.min(n, 4) {
+            let kid = xb_kid(mut s, raw, m, p.cell, p.off + i, items.to)?
+            xb_drop(mut s, raw, m, kid, depth + 1)?
+        }
+    }
+    let kind = s.objs[s.cells[p.cell].obj].kind
+    if kind == XbHeap {
+        xb_release(mut s, raw, m, p, false, depth)?
+    }
+    Ok(())
+}

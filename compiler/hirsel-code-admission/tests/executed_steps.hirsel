@@ -1,0 +1,1759 @@
+// The instructions and terminators of the reference executor, and the paths it takes.
+
+fn xb_bits(lane: u8) -> u64 {
+    match lane {
+        0 | 2 | 6 => 8,
+        3 | 7 => 16,
+        1 | 4 | 8 | 10 => 32,
+        _ => 64,
+    }
+}
+
+fn xb_trim_word(n: u64, lane: u8) -> u64 {
+    let bits = xb_bits(lane)
+    if bits == 64 {
+        n
+    } else {
+        n & ((1u64 << bits) - 1)
+    }
+}
+
+// The word whose unsigned order is the order of `n` in `lane`.
+fn xb_ordered(n: u64, lane: u8) -> u64 {
+    if lane >= 2 && lane <= 5 {
+        let bits = xb_bits(lane)
+        xb_trim_word(n, lane) ^ (1u64 << (bits - 1))
+    } else {
+        xb_trim_word(n, lane)
+    }
+}
+
+fn xb_give(mut s: XbRun, id: u32, v: XbVal) {
+    s.values[int.widen(id)] = Some(v)
+}
+
+fn xb_give_block(mut s: XbRun, id: u32, obj: u64) {
+    let root = s.objs[obj].root
+    xb_give(mut s, id, XbAt(XbPtr(cell: root, off: 0, since: 0)))
+}
+
+fn xb_compare(mut s: XbRun, raw: Bytes, b: LocalBody, i: Instruction) -> Result[XbVal, XbEnd] {
+    let r = view i.operands.refs
+    let op = raw[r[0].end]
+    let x = xb_value(s, r[1].id)?
+    let y = xb_value(s, r[2].id)?
+    if let XbAt(p) = x {
+        return Ok(xb_compare_blocks(mut s, op, p, y))
+    }
+    if let XbAt(p) = y {
+        return Ok(xb_compare_blocks(mut s, op, p, x))
+    }
+    let lane = b.lanes[int.widen(r[1].id)]
+    let near: List[u64] = match (x, y) {
+        (XbNum(n), _) | (_, XbNum(n)) => [n, int.wrapping_add(n, 1), int.wrapping_sub(n, 1)],
+        (XbSym(_) | XbAt(_), XbSym(_) | XbAt(_)) => [1, 0, 2],
+    }
+    let x = xb_settle(mut s, x, near)?
+    let y = xb_settle(mut s, y, [x, int.wrapping_add(x, 1), int.wrapping_sub(x, 1)])?
+    let (x, y) = (xb_ordered(x, lane), xb_ordered(y, lane))
+    let yes = match op {
+        0 => x == y,
+        1 => x != y,
+        2 => x < y,
+        3 => x <= y,
+        4 => x > y,
+        _ => x >= y,
+    }
+    Ok(XbNum(
+        if yes {
+            1
+        } else {
+            0
+        },
+    ))
+}
+
+fn xb_compare_blocks(mut s: XbRun, op: u8, p: XbPtr, other: XbVal) -> XbVal {
+    let same = match other {
+        XbAt(q) => p.cell == q.cell && p.off == q.off,
+        XbNum(0) => false,
+        XbNum(_) | XbSym(_) => return xb_unknown(mut s, 2),
+    }
+    if op > 1 {
+        return xb_unknown(mut s, 2)
+    }
+    XbNum(
+        if same == (op == 0) {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+fn xb_binary(mut s: XbRun, raw: Bytes, b: LocalBody, i: Instruction) -> Result[XbVal, XbEnd] {
+    let r = view i.operands.refs
+    let lane = b.lanes[int.widen(r[0].id)]
+    let x = xb_value(s, r[1].id)?
+    let y = xb_value(s, r[2].id)?
+    if lane > 9 {
+        return Ok(xb_unknown(mut s, 0))
+    }
+    let (x, y) = match (x, y) {
+        (XbAt(_), _) | (_, XbAt(_)) => return Ok(xb_unknown(mut s, 0)),
+        (
+            XbNum(_) | XbSym(_),
+            XbNum(_) | XbSym(_)
+        ) => (xb_settle(mut s, x, [1, 0, 2])?, xb_settle(mut s, y, [1, 0, 2])?),
+    }
+    let n = match raw[r[0].end] {
+        0 => int.wrapping_add(x, y),
+        1 => int.wrapping_sub(x, y),
+        2 => int.wrapping_mul(x, y),
+        3 if y != 0 => x / y,
+        4 if y != 0 => x % y,
+        5 if y < 64 => x << y,
+        6 if y < 64 => x >> y,
+        7 => x & y,
+        8 => x | y,
+        9 => x ^ y,
+        10 => order.min(x, y),
+        11 => order.max(x, y),
+        _ => return Ok(xb_unknown(mut s, 0)),
+    }
+    Ok(XbNum(xb_trim_word(n, lane)))
+}
+
+// Whether arithmetic that may fail does, when the path has settled both numbers.
+fn xb_overflows(s: XbRun, raw: Bytes, b: LocalBody, i: Instruction) -> Result[Option[bool], XbEnd] {
+    let r = view i.operands.refs
+    let lane = b.lanes[int.widen(r[0].id)]
+    if r[list.len(r) - 1].kind != BlockRef || lane < 6 || lane > 9 {
+        return Ok(None)
+    }
+    let (x, y) = match (xb_value(s, r[1].id)?, xb_value(s, r[2].id)?) {
+        (XbNum(x), XbNum(y)) => (x, y),
+        (XbNum(_) | XbSym(_) | XbAt(_), XbNum(_) | XbSym(_) | XbAt(_)) => return Ok(None),
+    }
+    Ok(
+        match raw[r[0].end] {
+            0 => {
+                let n = int.wrapping_add(x, y)
+                Some(n < x || xb_trim_word(n, lane) != n)
+            },
+            1 => Some(x < y),
+            2 => {
+                let n = int.wrapping_mul(x, y)
+                Some(x != 0 && n / x != y || xb_trim_word(n, lane) != n)
+            },
+            3 | 4 => Some(y == 0),
+            _ => None,
+        },
+    )
+}
+
+// Integer arithmetic that wraps, stops at the last number, or reports what does not fit.
+fn xb_exact(
+    mut s: XbRun,
+    raw: Bytes,
+    b: LocalBody,
+    i: Instruction,
+) -> Result[(XbVal, XbVal), XbEnd] {
+    let r = view i.operands.refs
+    let lane = b.lanes[int.widen(r[0].id)]
+    let at = r[i.results - 1].end
+    let at = if i.results == 1 {
+        at + 1
+    } else {
+        at
+    }
+    let (op, mode) = (raw[at], raw[at + 1])
+    let x = xb_value(s, r[i.results].id)?
+    let y = xb_value(s, r[i.results + 1].id)?
+    let small = lane == 6 || lane == 7 || lane == 8 || lane == 9
+    let pointers = match (x, y) {
+        (XbAt(_), _) | (_, XbAt(_)) => true,
+        (XbNum(_) | XbSym(_), XbNum(_) | XbSym(_)) => false,
+    }
+    if !small || pointers || op > 2 {
+        return Ok((xb_unknown(mut s, 0), xb_unknown(mut s, 2)))
+    }
+    let x = xb_settle(mut s, x, [1, 0, 2])?
+    let y = xb_settle(mut s, y, [1, 0, 2])?
+    let wide = match op {
+        0 => int.wrapping_add(x, y),
+        1 => int.wrapping_sub(x, y),
+        _ => int.wrapping_mul(x, y),
+    }
+    let n = xb_trim_word(wide, lane)
+    let over = n != wide
+        || match op {
+            0 => wide < x,
+            1 => x < y,
+            _ => x != 0 && wide / x != y,
+        }
+    let n = if mode != 1 || !over {
+        n
+    } else if op == 1 {
+        0
+    } else {
+        xb_trim_word(XB_NONE, lane)
+    }
+    Ok((
+        XbNum(n),
+        XbNum(
+            if over {
+                1
+            } else {
+                0
+            },
+        ),
+    ))
+}
+
+fn xb_allocate(mut s: XbRun, raw: Bytes, m: Module, i: Instruction) -> Result[(), XbEnd] {
+    let r = view i.operands.refs
+    let mut at = r[i.results - 1].end
+    if i.results == 2 {
+        at += 1
+    }
+    let mut zone = XB_NONE
+    let place = i.operands.place_at
+    if raw[place] == 2 {
+        let v = xb_value(s, int.truncate(xb_leb_at(raw, place + 1)))?
+        let p = xb_target(s, v, "allocates")?
+        xb_live(s, p.cell, "allocates in")?
+        zone = s.cells[p.cell].obj
+    }
+    for k in 1u64 .. i.results {
+        let v = xb_unknown(mut s, 0)
+        xb_give(mut s, r[k].id, v)
+    }
+    if xb_choose(mut s, 2) == 1 {
+        xb_give(mut s, r[0].id, XbNum(0))
+        return Ok(())
+    }
+    let ty = match raw[at] {
+        0 => xb_edge(raw, at + 1),
+        1 => XbShape(int.widen(r[i.results].id)),
+        2 => XbBytes,
+        _ => XbInner(int.widen(r[i.results].id)),
+    }
+    let o = xb_object(mut s, raw, m, XbHeap, ty, XbUnset, 0)?
+    s.objs[o].mine = true
+    s.objs[o].region = zone
+    xb_give_block(mut s, r[0].id, o)
+    Ok(())
+}
+
+// Move a buffer to a new block, as growing one does.
+fn xb_regrow(mut s: XbRun, raw: Bytes, m: Module, spot: XbSpot) -> Result[(), XbEnd] {
+    let cell = xb_only(mut s, raw, m, spot.cell)?
+    if s.cells[cell].class.kind != XbCarrier {
+        return Error(XbStop("growth of something other than a carrier"))
+    }
+    let data = xb_word(mut s, raw, m, cell, 0)?
+    xb_writable(s, data, spot.since)?
+    let old = xb_load(mut s, raw, m, data, 0, "grows")?
+    let ty = s.cells[cell].class.to
+    let o = xb_object(mut s, raw, m, XbHeap, ty, XbUnset, 0)?
+    s.objs[o].mine = true
+    let root = s.objs[o].root
+    if let XbAt(p) = old {
+        xb_live(s, p.cell, "grows")?
+        let class = s.cells[p.cell].class
+        s.cells[root].state = s.cells[p.cell].state
+        s.cells[root].from = s.cells[p.cell].from
+        let kids = clone(s.cells[p.cell].kids)
+        for (key, kid) in kids {
+            let k = view s.cells[kid]
+            if k.state == XbGone || k.state == XbUnset && !k.tagged {
+                continue
+            }
+            let to = xb_kid(mut s, raw, m, root, key, class.to)?
+            xb_put(mut s, raw, m, to, kid, 0)?
+        }
+        let obj = s.cells[p.cell].obj
+        if s.objs[obj].kind == XbHeap {
+            xb_kill(mut s, obj, "was grown")
+        }
+    }
+    xb_set(mut s, data, XbAt(XbPtr(cell: root, off: 0, since: 0)))
+    let cap = xb_word(mut s, raw, m, cell, 2)?
+    let v = xb_unknown(mut s, 0)
+    xb_set(mut s, cap, v)
+    Ok(())
+}
+
+// The blocks a place owns.
+fn xb_owned(s: XbRun, cell: u64, depth: u64, mut out: List[u64]) {
+    let c = view s.cells[cell]
+    if depth > 24 {
+        return
+    }
+    for (_, kid) in c.kids {
+        xb_owned(s, kid, depth + 1, mut out)
+    }
+    if c.class.kind == XbPointer && c.class.owns && c.state == XbHeld {
+        if let XbAt(p) = c.value {
+            list.push(mut out, s.cells[p.cell].obj)
+            xb_owned(s, p.cell, depth + 1, mut out)
+        }
+    }
+}
+
+// An owner moved to a place that only views its block leaves the block with no owner. It
+// leaks, so it is not the caller's to release either.
+fn xb_disown(mut s: XbRun, from: u64, to: u64) {
+    let mut had: List[u64] = []
+    let mut has: List[u64] = []
+    xb_owned(s, from, 0, mut had)
+    xb_owned(s, to, 0, mut has)
+    for obj in had {
+        if !list.contains(has, obj) && !s.objs[obj].shown {
+            s.objs[obj].param = XB_NONE
+        }
+    }
+}
+
+// Copy or move one place or a run of elements.
+fn xb_copy(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    i: Instruction,
+    twins: bool,
+) -> Result[(), XbEnd] {
+    let r = view i.operands.refs
+    let to = xb_spot(mut s, raw, m, b, r[0].id)?
+    let from = xb_spot(mut s, raw, m, b, r[1].id)?
+    let len = raw[r[1].end]
+    let transfer = if twins {
+        0u8
+    } else {
+        raw[i.operands.end - 1]
+    }
+    xb_live(s, from.cell, "copies")?
+    if len == 0 {
+        xb_writable(s, to.cell, to.since)?
+        if from.cell == to.cell {
+            return Ok(())
+        }
+        xb_apart(mut s, to.cell)
+        xb_put(mut s, raw, m, to.cell, from.cell, from.since)?
+        if transfer == 1 {
+            xb_rename(mut s, from.cell, to.cell)?
+            xb_disown(mut s, from.cell, to.cell)
+            xb_moved(mut s, raw, m, from.cell, XbGone)?
+        } else if twins && xb_sole(s, raw, m, s.cells[from.cell].class, 0)? {
+            list.push(mut s.twins, (from.cell, to.cell))
+        }
+        return Ok(())
+    }
+    let n = xb_number(mut s, r[2].id, [1, 0, 2])?
+    if n == 0 {
+        return Ok(())
+    }
+    xb_writable(s, to.cell, to.since)?
+    if len == 2 {
+        let class = s.cells[from.cell].class
+        if transfer == 1 && xb_owning(s, raw, m, class, 0)? {
+            return Error(XbStop("a move of owned values by bytes"))
+        }
+        let into = if to.of == XB_NONE {
+            to.cell
+        } else {
+            to.of
+        }
+        let mut roots: List[XbRoot] = []
+        xb_borrows(s, raw, m, from.cell, 0, mut roots)?
+        let kept = xb_from(mut s, roots)
+        xb_clear(mut s, into, XbFresh, kept)
+        return Ok(())
+    }
+    let long = n > 4
+    if long {
+        // The first few stand for the rest when the rest cannot own or borrow.
+        if to.of == XB_NONE || !xb_inert(s, raw, m, s.cells[from.cell].class)? {
+            return Error(XbStop("a long run of elements"))
+        }
+        if s.cells[to.of].state == XbUnset {
+            s.cells[to.of].state = XbFresh
+        }
+    }
+    let n = order.min(n, 4)
+    if s.cells[from.cell].class.kind == XbOpaque || s.cells[to.cell].class.kind == XbOpaque {
+        for k in 0u64 .. n {
+            let kid = if to.of == XB_NONE {
+                to.cell
+            } else {
+                let items = s.cells[to.of].class.to
+                xb_kid(mut s, raw, m, to.of, to.at + k, items)?
+            }
+            xb_clear(mut s, kid, XbFresh, 0)
+        }
+        return Ok(())
+    }
+    if to.of == XB_NONE || from.of == XB_NONE {
+        return if n == 1 && to.of == from.of {
+            xb_put(mut s, raw, m, to.cell, from.cell, from.since)?
+            if transfer == 1 {
+                xb_moved(mut s, raw, m, from.cell, XbGone)?
+            }
+            Ok(())
+        } else {
+            Error(XbStop("a run of elements outside a buffer"))
+        }
+    }
+    let items = s.cells[from.of].class.to
+    let into = s.cells[to.of].class.to
+    let mut held: List[u64] = []
+    for k in 0u64 .. n {
+        let kid = xb_kid(mut s, raw, m, from.of, from.at + k, items)?
+        let o = xb_object(mut s, raw, m, XbSlot, items, XbUnset, 0)?
+        let root = s.objs[o].root
+        xb_put(mut s, raw, m, root, kid, from.since)?
+        if transfer == 1 {
+            xb_moved(mut s, raw, m, kid, XbUnset)?
+        }
+        list.push(mut held, root)
+    }
+    for k in 0u64 .. n {
+        let kid = xb_kid(mut s, raw, m, to.of, to.at + k, into)?
+        xb_put(mut s, raw, m, kid, held[k], 0)?
+    }
+    Ok(())
+}
+
+// A place gives up what it holds, and so does any place that holds the same value.
+fn xb_give_up(mut s: XbRun, cell: u64) -> Result[(), XbEnd] {
+    let mut from: List[u64] = [cell]
+    let mut i = 0u64
+    while i < list.len(from) {
+        let mut rest: List[(u64, u64)] = []
+        for (a, b) in clone(s.twins) {
+            let at = from[i]
+            let (near, far) = if xb_within(s, b, at) || xb_within(s, at, b) {
+                (b, a)
+            } else {
+                (a, b)
+            }
+            if xb_within(s, at, near) {
+                list.push(mut from, far)
+                xb_clear(mut s, far, XbGone, 0)
+            } else if xb_within(s, near, at) {
+                return Error(XbStop("a part of a value two places hold is given up"))
+            } else {
+                list.push(mut rest, (a, b))
+            }
+        }
+        s.twins = take rest
+        i += 1
+    }
+    Ok(())
+}
+
+// A place is written, so it no longer holds what another does.
+fn xb_apart(mut s: XbRun, cell: u64) {
+    let mut rest: List[(u64, u64)] = []
+    for (a, b) in clone(s.twins) {
+        if !xb_within(s, cell, a) && !xb_within(s, cell, b) {
+            list.push(mut rest, (a, b))
+        }
+    }
+    s.twins = take rest
+}
+
+// A value moves, and whatever held it too now shares it with the new place.
+fn xb_rename(mut s: XbRun, from: u64, to: u64) -> Result[(), XbEnd] {
+    for i in 0u64 .. list.len(s.twins) {
+        let (a, b) = s.twins[i]
+        if a == from {
+            s.twins[i] = (to, b)
+        } else if b == from {
+            s.twins[i] = (a, to)
+        } else if xb_within(s, from, a)
+            || xb_within(s, from, b)
+            || xb_within(s, a, from)
+            || xb_within(s, b, from) {
+            return Error(XbStop("a part of a value two places hold is moved"))
+        }
+    }
+    Ok(())
+}
+
+fn xb_window(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    ty: XbTy,
+    take roots: List[XbRoot],
+) -> Result[XbVal, XbEnd] {
+    let from = xb_from(mut s, roots)
+    let o = xb_object(mut s, raw, m, XbWindow, ty, XbFresh, from)?
+    s.objs[o].from = from
+    s.objs[o].frozen = true
+    Ok(XbAt(XbPtr(cell: s.objs[o].root, off: 0, since: 0)))
+}
+
+fn xb_carrier(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    i: Instruction,
+) -> Result[(), XbEnd] {
+    let r = view i.operands.refs
+    let to = xb_spot(mut s, raw, m, b, r[0].id)?
+    xb_writable(s, to.cell, to.since)?
+    let cell = xb_only(mut s, raw, m, to.cell)?
+    let class = s.cells[cell].class
+    let kind = raw[r[0].end]
+    let mut len = xb_unknown(mut s, 0)
+    let mut cap = xb_unknown(mut s, 0)
+    let data = match kind {
+        0 | 9 => {
+            len = XbNum(0)
+            cap = XbNum(0)
+            XbNum(0)
+        },
+        1 => {
+            len = xb_value(s, r[2].id)?
+            cap = xb_value(s, r[3].id)?
+            xb_value(s, r[1].id)?
+        },
+        2 => xb_slice(mut s, raw, m, b, r, mut len)?,
+        3 | 10 | 11 | 12 => {
+            let from = xb_spot(mut s, raw, m, b, r[1].id)?
+            let mut seen: List[(u64, bool)] = []
+            let mut owned: List[u64] = []
+            xb_reach(mut s, raw, m, from.cell, from.since, false, "views", mut seen)?
+            // A locator's window is of the bytes it names, not of the locator.
+            let mut roots: List[XbRoot] = if kind == 12 {
+                []
+            } else {
+                [XbRoot(cell: from.cell, since: xb_older(from.since, s.now), inner: false)]
+            }
+            xb_borrows(s, raw, m, from.cell, 0, mut roots)?
+            xb_window(mut s, raw, m, class.to, take roots)?
+        },
+        8 => {
+            let from = xb_spot(mut s, raw, m, b, r[1].id)?
+            let o = xb_object(mut s, raw, m, XbWindow, class.to, XbUnset, 0)?
+            let roots = xb_from(mut s, [XbRoot(cell: from.cell, since: 0, inner: false)])
+            s.objs[o].from = roots
+            len = xb_value(s, r[2].id)?
+            cap = xb_value(s, r[3].id)?
+            XbAt(XbPtr(cell: s.objs[o].root, off: 0, since: 0))
+        },
+        6 | 7 => xb_window(mut s, raw, m, class.to, [])?,
+        _ => {
+            let o = xb_object(mut s, raw, m, XbStatic, class.to, XbFresh, 0)?
+            XbAt(XbPtr(cell: s.objs[o].root, off: 0, since: 0))
+        },
+    }
+    if class.kind != XbCarrier {
+        if class.kind != XbPointer && class.kind != XbOpaque {
+            return Error(XbStop("a carrier written to an unlike place"))
+        }
+        xb_set(mut s, cell, data)
+        return Ok(())
+    }
+    xb_open(mut s, raw, m, cell)?
+    for (k, v) in [(0u64, data), (1u64, len), (2u64, cap)] {
+        let word = xb_word(mut s, raw, m, cell, k)?
+        xb_set(mut s, word, v)
+    }
+    s.cells[cell].state = XbHeld
+    Ok(())
+}
+
+fn xb_slice(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    r: List[Reference],
+    mut len: XbVal,
+) -> Result[XbVal, XbEnd] {
+    let from = xb_spot(mut s, raw, m, b, r[1].id)?
+    let cell = xb_only(mut s, raw, m, from.cell)?
+    let lo = xb_number(mut s, r[2].id, [0, 1])?
+    let hi = xb_number(mut s, r[3].id, [int.saturating_add(lo, 1), lo])?
+    if hi < lo {
+        return Error(XbStop("a slice that ends before it starts"))
+    }
+    len = XbNum(hi - lo)
+    match s.cells[cell].class.kind {
+        XbCarrier => {
+            let word = xb_word(mut s, raw, m, cell, 0)?
+            match xb_load(mut s, raw, m, word, from.since, "slices")? {
+                XbAt(p) => {
+                    xb_live(s, p.cell, "slices")?
+                    let since = xb_older(xb_older(from.since, p.since), s.now)
+                    Ok(XbAt(XbPtr(cell: p.cell, off: int.saturating_add(p.off, lo), since: since)))
+                },
+                XbNum(n) => Ok(XbNum(n)),
+                XbSym(n) => Ok(XbSym(n)),
+            }
+        },
+        XbArray => {
+            s.cells[cell].open = true
+            Ok(XbAt(XbPtr(cell: cell, off: lo, since: xb_older(from.since, s.now))))
+        },
+        XbScalar | XbRecord | XbVariant | XbPointer | XbStorage | XbOpaque => {
+            Error(XbStop("a slice of something other than a carrier"))
+        },
+    }
+}
+
+// The data and length of a carrier an instruction changes.
+fn xb_buffer(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    spot: XbSpot,
+    options: List[u64],
+) -> Result[(XbPtr, u64, u64), XbEnd] {
+    let cell = xb_only(mut s, raw, m, spot.cell)?
+    if s.cells[cell].class.kind != XbCarrier {
+        return Error(XbStop("a push to something other than a carrier"))
+    }
+    let data = xb_word(mut s, raw, m, cell, 0)?
+    let len = xb_word(mut s, raw, m, cell, 1)?
+    xb_writable(s, len, spot.since)?
+    let v = xb_load(mut s, raw, m, data, 0, "changes")?
+    let XbAt(p) = v else {
+        return Error(XbStop("an element of a buffer without storage"))
+    }
+    xb_live(s, p.cell, "changes")?
+    if s.cells[p.cell].class.kind != XbStorage {
+        return Error(XbStop("a buffer of unknown elements"))
+    }
+    let n = xb_load(mut s, raw, m, len, 0, "changes")?
+    let n = xb_settle(mut s, n, options)?
+    Ok((p, len, n))
+}
+
+fn xb_step(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    i: Instruction,
+) -> Result[Option[u32], XbEnd] {
+    let r = view i.operands.refs
+    match i.opcode {
+        0 => {
+            let id: u64 = int.widen(r[0].id)
+            xb_give(mut s, r[0].id, XbNum(xb_trim_word(list.word_le(raw, r[0].end), b.lanes[id])))
+        },
+        1 | 7 | 9 | 10 | 16 | 39 | 40 | 41 | 51 | 52 | 53 => xb_scalar_step(mut s, raw, m, b, i)?,
+        2 | 3 => {
+            let o = xb_object(mut s, raw, m, XbStatic, XbBytes, XbHeld, 0)?
+            xb_give_block(mut s, r[0].id, o)
+        },
+        4 => {
+            let v = xb_unknown(mut s, 0)
+            let x = xb_value(s, r[1].id)?
+            if raw[r[0].end] == 1 && b.lanes[int.widen(r[0].id)] == 0 {
+                let n = xb_settle(mut s, x, [0, 1])?
+                xb_give(mut s, r[0].id, XbNum(n ^ 1))
+            } else {
+                xb_give(mut s, r[0].id, v)
+            }
+            return xb_may_fail(mut s, r)
+        },
+        8 => {
+            let (v, over) = xb_exact(mut s, raw, b, i)?
+            xb_give(mut s, r[0].id, v)
+            if i.results == 2 {
+                xb_give(mut s, r[1].id, over)
+            }
+        },
+        5 => {
+            let fails = xb_overflows(s, raw, b, i)?
+            let v = xb_binary(mut s, raw, b, i)?
+            xb_give(mut s, r[0].id, v)
+            return match fails {
+                Some(true) => Ok(Some(r[list.len(r) - 1].id)),
+                Some(false) => Ok(None),
+                None => xb_may_fail(mut s, r),
+            }
+        },
+        6 => {
+            let v = xb_compare(mut s, raw, b, i)?
+            xb_give(mut s, r[0].id, v)
+        },
+        11 => {
+            if let Some(b) = xb_may_fail(mut s, r)? {
+                return Ok(Some(b))
+            }
+            xb_name_place(mut s, raw, m, b, r[0].id)?
+        },
+        12 => {
+            let spot = xb_spot(mut s, raw, m, b, r[1].id)?
+            let mode = raw[r[1].end]
+            let class = s.cells[xb_only(mut s, raw, m, spot.cell)?].class
+            let v = if mode > 1 || class.kind == XbOpaque && mode != 1 {
+                xb_live(s, spot.cell, "reads")?
+                xb_unknown(mut s, 0)
+            } else {
+                xb_load(mut s, raw, m, spot.cell, spot.since, "reads")?
+            }
+            if mode == 1 {
+                if xb_sole(s, raw, m, class, 0)? {
+                    xb_writable(s, spot.cell, spot.since)?
+                }
+                xb_moved(mut s, raw, m, spot.cell, XbGone)?
+            }
+            let v = if class.lent == XbViewed || spot.since > 0 {
+                xb_seen(v, spot.since)
+            } else {
+                v
+            }
+            xb_give(mut s, r[0].id, v)
+        },
+        13 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            xb_writable(s, spot.cell, spot.since)?
+            let cell = xb_only(mut s, raw, m, spot.cell)?
+            let v = xb_value(s, r[1].id)?
+            match s.cells[cell].class.kind {
+                XbScalar => {
+                    xb_set(mut s, cell, v)
+                    xb_wide_store(mut s, raw, m, spot, b.lanes[int.widen(r[1].id)])?
+                },
+                XbPointer => xb_set(mut s, cell, v),
+                XbOpaque => {
+                    s.now += 1
+                    s.cells[cell].wrote = s.now
+                    if s.cells[cell].state != XbHeld {
+                        s.cells[cell].state = XbFresh
+                    }
+                },
+                XbVariant if xb_flat(m, s.cells[cell].class) => {
+                    s.now += 1
+                    xb_flat_set(mut s, cell, v)
+                    s.cells[cell].wrote = s.now
+                },
+                XbRecord | XbVariant | XbCarrier | XbArray | XbStorage => {
+                    return Error(XbStop("a word stored in a compound place"))
+                },
+            }
+        },
+        14 => {
+            let slot: u64 = int.widen(r[0].id)
+            let old = s.slots[slot]
+            if old != XB_NONE {
+                xb_kill(mut s, old, "started again")
+                let root = s.objs[old].root
+                xb_apart(mut s, root)
+            }
+            let o = xb_object(
+                mut s,
+                raw,
+                m,
+                XbSlot,
+                xb_place(raw, b.slots[slot].start),
+                XbUnset,
+                0,
+            )?
+            s.slots[slot] = o
+        },
+        15 => {
+            let old = s.slots[int.widen(r[0].id)]
+            if old != XB_NONE {
+                xb_kill(mut s, old, "ended")
+                let root = s.objs[old].root
+                xb_apart(mut s, root)
+            }
+        },
+        17 => return xb_call(mut s, raw, m, b, b.calls[int.widen(r[0].id)]),
+        18 => {
+            let spot = xb_spot(mut s, raw, m, b, r[1].id)?
+            let p = if spot.of != XB_NONE
+                && s.cells[spot.of].class.kind == XbStorage
+                && xb_to_storage(raw, m, b, r[0].id) {
+                XbPtr(cell: spot.of, off: spot.at, since: spot.since)
+            } else {
+                XbPtr(cell: spot.cell, off: 0, since: spot.since)
+            }
+            let obj = s.cells[spot.cell].obj
+            if s.objs[obj].kind != XbHeap && s.used[int.widen(r[0].id)] != 0 {
+                s.objs[obj].aimed = true
+            }
+            xb_give(mut s, r[0].id, XbAt(p))
+        },
+        19 => xb_allocate(mut s, raw, m, i)?,
+        20 => {
+            let v = xb_value(s, r[0].id)?
+            if let XbAt(p) = v {
+                xb_live(s, p.cell, "frees")?
+                let obj = s.cells[p.cell].obj
+                if s.objs[obj].kind != XbHeap
+                    || s.objs[obj].region != XB_NONE
+                    || s.objs[obj].root != p.cell {
+                    return Error(XbFault("frees \(xb_obj_name(s, obj)), which it does not own"))
+                }
+                xb_kill(mut s, obj, "was freed")
+            }
+        },
+        22 => xb_copy(mut s, raw, m, b, i, false)?,
+        44 => xb_copy(mut s, raw, m, b, i, true)?,
+        23 => {
+            let v = xb_unknown(mut s, 0)
+            xb_give(mut s, r[1].id, v)
+            let spot = xb_spot(mut s, raw, m, b, r[2].id)?
+            if xb_choose(mut s, 2) == 1 {
+                xb_give(mut s, r[0].id, XbNum(0))
+            } else {
+                xb_regrow(mut s, raw, m, spot)?
+                xb_give(mut s, r[0].id, XbNum(1))
+            }
+        },
+        24 => {
+            let spot = xb_spot(mut s, raw, m, b, r[1].id)?
+            let cell = xb_only(mut s, raw, m, spot.cell)?
+            if s.cells[cell].class.kind != XbVariant {
+                return Error(XbStop("the case of a place without cases"))
+            }
+            if spot.since > 0 && s.cells[cell].wrote > spot.since {
+                return Error(XbFault("reads the case of a view that was written since"))
+            }
+            let case = xb_case(mut s, cell)?
+            xb_give(mut s, r[0].id, XbNum(case))
+        },
+        25 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            xb_writable(s, spot.cell, spot.since)?
+            xb_apart(mut s, spot.cell)
+            if s.cells[spot.cell].class.kind != XbVariant {
+                return Error(XbStop("the case of a place without cases"))
+            }
+            xb_set_case(mut s, spot.cell, xb_leb_at(raw, r[0].end))
+        },
+        26 => {
+            let o = xb_object(mut s, raw, m, XbRegion, XbBytes, XbHeld, 0)?
+            s.objs[o].mine = true
+            xb_give_block(mut s, r[0].id, o)
+        },
+        27 => {
+            let v = xb_value(s, r[0].id)?
+            let p = xb_target(s, v, "closes a region")?
+            xb_live(s, p.cell, "closes")?
+            let obj = s.cells[p.cell].obj
+            if !s.objs[obj].mine {
+                return Error(XbFault("closes a region the caller owns"))
+            }
+            xb_kill(mut s, obj, "closed")
+        },
+        28 => {
+            for k in 0u64 .. 2 {
+                let v = xb_value(s, r[k].id)?
+                if let XbAt(p) = v {
+                    xb_live(s, p.cell, "trims")?
+                }
+            }
+        },
+        29 => {
+            for k in 0u64 .. 2 {
+                let v = xb_unknown(mut s, 0)
+                xb_give(mut s, r[k].id, v)
+            }
+        },
+        30 | 37 | 43 | 47 | 48 | 49 | 50 => return xb_may_fail(mut s, r),
+        31 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            if spot.since > 0 {
+                return Error(XbFault("drops what it only views"))
+            }
+            xb_drop(mut s, raw, m, spot.cell, 0)?
+            xb_give_up(mut s, spot.cell)?
+            return xb_may_fail(mut s, r)
+        },
+        32 => {
+            let v = xb_value(s, r[1].id)?
+            let p = xb_target(s, v, "shares")?
+            xb_live(s, p.cell, "shares")?
+            let obj = s.cells[p.cell].obj
+            if s.objs[obj].kind == XbHeap {
+                s.objs[obj].held += 1
+                xb_give(mut s, r[0].id, XbAt(XbPtr(cell: p.cell, off: 0, since: 0)))
+            } else {
+                // A count of its own keeps the node after the loan it was found through.
+                let from = s.cells[p.cell].from
+                let ty = s.cells[p.cell].ty
+                let o = xb_object(mut s, raw, m, XbHeap, ty, XbFresh, from)?
+                s.objs[o].mine = true
+                xb_give_block(mut s, r[0].id, o)
+            }
+        },
+        33 => {
+            let v = xb_value(s, r[0].id)?
+            let p = xb_target(s, v, "releases")?
+            xb_release(mut s, raw, m, XbPtr(cell: p.cell, off: 0, since: 0), true, 0)?
+        },
+        34 => {
+            let v = xb_value(s, r[1].id)?
+            let p = xb_target(s, v, "unwraps")?
+            xb_live(s, p.cell, "unwraps")?
+            let one = s.objs[s.cells[p.cell].obj].held == 1
+            let v = if one {
+                xb_unknown(mut s, 2)
+            } else {
+                XbNum(0)
+            }
+            xb_give(mut s, r[0].id, v)
+        },
+        38 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            xb_regrow(mut s, raw, m, spot)?
+        },
+        42 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            xb_writable(s, spot.cell, spot.since)?
+            xb_apart(mut s, spot.cell)
+            xb_clear(mut s, spot.cell, XbFresh, 0)
+        },
+        45 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            let v = XbNum(1 - xb_choose(mut s, 2))
+            xb_give(mut s, r[1].id, v)
+            let free = xb_unknown(mut s, 0)
+            xb_give(mut s, r[2].id, free)
+            list.push(mut s.frames, (spot.cell, v))
+        },
+        46 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            let mut active = XbNum(0)
+            for (cell, v) in s.frames {
+                if cell == spot.cell {
+                    active = v
+                }
+            }
+            xb_give(mut s, r[1].id, active)
+        },
+        54 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            xb_writable(s, spot.cell, spot.since)?
+            let cell = xb_only(mut s, raw, m, spot.cell)?
+            if s.cells[cell].class.kind != XbPointer {
+                return Error(XbStop("a closure written to an unlike place"))
+            }
+            let env = xb_value(s, r[2].id)?
+            xb_set(mut s, cell, env)
+        },
+        55 => xb_carrier(mut s, raw, m, b, i)?,
+        56 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            let item = xb_spot(mut s, raw, m, b, r[1].id)?
+            let (p, len, n) = xb_buffer(mut s, raw, m, spot, [1, 0])?
+            let class = s.cells[p.cell].class
+            let kid = xb_kid(mut s, raw, m, p.cell, p.off + n, class.to)?
+            xb_put(mut s, raw, m, kid, item.cell, item.since)?
+            xb_moved(mut s, raw, m, item.cell, XbGone)?
+            xb_set(mut s, len, XbNum(n + 1))
+        },
+        57 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            let to = xb_spot(mut s, raw, m, b, r[1].id)?
+            let (p, len, n) = xb_buffer(mut s, raw, m, spot, [1, 2])?
+            if n == 0 {
+                return Error(XbStop("a pop of an empty list"))
+            }
+            xb_writable(s, to.cell, to.since)?
+            let class = s.cells[p.cell].class
+            let kid = xb_kid(mut s, raw, m, p.cell, p.off + n - 1, class.to)?
+            xb_put(mut s, raw, m, to.cell, kid, 0)?
+            xb_clear(mut s, kid, XbUnset, 0)
+            xb_set(mut s, len, XbNum(n - 1))
+        },
+        58 => {
+            let spot = xb_spot(mut s, raw, m, b, r[0].id)?
+            let to = xb_number(mut s, r[1].id, [0, 1])?
+            let (p, len, n) = xb_buffer(mut s, raw, m, spot, [to + 1, to])?
+            let class = s.cells[p.cell].class
+            for k in to .. order.min(n, to + 4) {
+                let kid = xb_kid(mut s, raw, m, p.cell, p.off + k, class.to)?
+                xb_drop(mut s, raw, m, kid, 0)?
+                xb_clear(mut s, kid, XbUnset, 0)
+            }
+            if to < n {
+                xb_set(mut s, len, XbNum(to))
+            }
+            return xb_may_fail(mut s, r)
+        },
+        59 => {
+            let x = xb_spot(mut s, raw, m, b, r[0].id)?
+            let y = xb_spot(mut s, raw, m, b, r[1].id)?
+            xb_writable(s, x.cell, x.since)?
+            xb_writable(s, y.cell, y.since)?
+            if x.cell != y.cell {
+                let ty = s.cells[x.cell].ty
+                let o = xb_object(mut s, raw, m, XbSlot, ty, XbUnset, 0)?
+                let spare = s.objs[o].root
+                xb_put(mut s, raw, m, spare, x.cell, 0)?
+                xb_put(mut s, raw, m, x.cell, y.cell, 0)?
+                xb_put(mut s, raw, m, y.cell, spare, 0)?
+            }
+        },
+        t => return Error(XbStop("instruction \(t)")),
+    }
+    Ok(None)
+}
+
+fn xb_seen(v: XbVal, since: u64) -> XbVal {
+    if let XbAt(p) = v {
+        return XbAt(XbPtr(cell: p.cell, off: p.off, since: xb_older(p.since, since)))
+    }
+    v
+}
+
+fn xb_to_storage(raw: Bytes, m: Module, b: LocalBody, v: u32) -> bool {
+    let id: u64 = int.widen(v)
+    if b.lanes[id] != 12 {
+        return false
+    }
+    raw[m.tables.pointees[int.widen(b.values[id].refs[0].id)].wire.start] == 3
+}
+
+fn xb_may_fail(mut s: XbRun, r: List[Reference]) -> Result[Option[u32], XbEnd] {
+    if list.is_empty(r) || r[list.len(r) - 1].kind != BlockRef {
+        return Ok(None)
+    }
+    if xb_choose(mut s, 2) == 1 {
+        return Ok(Some(r[list.len(r) - 1].id))
+    }
+    Ok(None)
+}
+
+fn xb_scalar_step(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    i: Instruction,
+) -> Result[(), XbEnd] {
+    let r = view i.operands.refs
+    let id: u64 = int.widen(r[0].id)
+    for k in 1u64 .. i.results {
+        let v = xb_unknown(mut s, 2)
+        xb_give(mut s, r[k].id, v)
+    }
+    let v = if i.opcode == 7 {
+        let x = xb_value(s, r[i.results].id)?
+        let mode = raw[r[i.results].end]
+        match x {
+            XbNum(n) if mode <= 1 => {
+                let lane = b.lanes[int.widen(r[i.results].id)]
+                let n = if lane >= 2 && lane <= 5 {
+                    let top = 1u64 << (xb_bits(lane) - 1)
+                    int.wrapping_sub(n ^ top, top)
+                } else {
+                    n
+                }
+                XbNum(xb_trim_word(n, b.lanes[id]))
+            },
+            XbSym(_) if mode == 0 || mode == 5 => x,
+            XbAt(_) => x,
+            XbNum(_) if mode == 5 => x,
+            XbNum(_) | XbSym(_) => xb_unknown(mut s, 0),
+        }
+    } else if i.opcode == 1 {
+        let (to, _) = if b.lanes[id] == 12 {
+            xb_pointee(raw, m, int.widen(b.values[id].refs[0].id))
+        } else {
+            (XbBytes, false)
+        }
+        let o = xb_object(mut s, raw, m, XbStatic, to, XbFresh, 0)?
+        XbAt(XbPtr(cell: s.objs[o].root, off: 0, since: 1))
+    } else if i.opcode == 16 {
+        let at = r[1].end
+        let mut end = at
+        let field = xb_leb(raw, mut end)
+        let mask = xb_value(s, r[1].id)?
+        let mask = xb_settle(mut s, mask, [0, 1])?
+        let bit = 1u64 << (field & 63)
+        XbNum(
+            if raw[end] == 1 {
+                mask | bit
+            } else {
+                mask & ~bit
+            },
+        )
+    } else {
+        xb_unknown(
+            mut s,
+            if b.lanes[id] == 0 {
+                2
+            } else {
+                0
+            },
+        )
+    }
+    xb_give(mut s, r[0].id, v)
+    Ok(())
+}
+
+// Give the entry block what a caller may pass.
+fn xb_enter(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    sig: SignatureRow,
+) -> Result[List[u64], XbEnd] {
+    let params = view b.blocks[0].params.refs
+    let mut at = 0u64
+    let mut places: List[u64] = []
+    if let Some(t) = sig_dest(sig) {
+        let o = xb_object(mut s, raw, m, XbPlace, XbShape(int.widen(t)), XbUnset, 0)?
+        xb_give_block(mut s, params[0].id, o)
+        list.push(mut places, s.objs[o].root)
+        at = 1
+    } else {
+        list.push(mut places, XB_NONE)
+    }
+    let mut origins: List[u64] = []
+    for k in 0u64 .. list.len(sig.params) {
+        let callers = xb_object(mut s, raw, m, XbCallers, XbBytes, XbHeld, 0)?
+        s.objs[callers].param = k
+        list.push(mut origins, s.objs[callers].root)
+    }
+    for k in 0u64 .. list.len(sig.params) {
+        let from = xb_from(mut s, [XbRoot(cell: origins[k], since: 0, inner: false)])
+        let id = params[at + k].id
+        let mut place = XB_NONE
+        match sig.params[k] {
+            ParamValue(p) => {
+                if raw[p] == 1 {
+                    let pt = xb_leb_at(raw, p + 1)
+                    let (to, _) = xb_pointee(raw, m, pt)
+                    let start = m.tables.pointees[pt].wire.start
+                    let is_region = raw[start] == 10 && raw[start + 1] == 0
+                    let o = xb_object(
+                        mut s,
+                        raw,
+                        m,
+                        if is_region {
+                            XbRegion
+                        } else {
+                            XbPlace
+                        },
+                        to,
+                        XbFresh,
+                        from,
+                    )?
+                    s.objs[o].param = k
+                    xb_give_block(mut s, id, o)
+                } else {
+                    let v = xb_unknown(
+                        mut s,
+                        if raw[p] == 0 && raw[p + 1] == 0 {
+                            2
+                        } else {
+                            0
+                        },
+                    )
+                    xb_give(mut s, id, v)
+                }
+            },
+            ParamOwn(pt) => {
+                let (to, _) = xb_pointee(raw, m, int.widen(pt))
+                let o = xb_object(mut s, raw, m, XbHeap, to, XbFresh, from)?
+                s.objs[o].param = k
+                xb_give_block(mut s, id, o)
+            },
+            ParamPlace(_, _) | ParamPointer(_, _) => {
+                let (to, viewed) = match sig.params[k] {
+                    ParamPlace(p, loan) => (xb_place(raw, p), loan == PlaceView),
+                    ParamPointer(pt, loan) => {
+                        let (to, _) = xb_pointee(raw, m, int.widen(pt))
+                        (to, loan == PointerView)
+                    },
+                    ParamValue(_) | ParamOwn(_) => (XbBytes, false),
+                }
+                let start = if let ParamPointer(pt, _) = sig.params[k] {
+                    m.tables.pointees[int.widen(pt)].wire.start
+                } else {
+                    0
+                }
+                let is_region = start > 0 && raw[start] == 10 && raw[start + 1] == 0
+                let o = xb_object(
+                    mut s,
+                    raw,
+                    m,
+                    if is_region {
+                        XbRegion
+                    } else {
+                        XbPlace
+                    },
+                    to,
+                    XbFresh,
+                    from,
+                )?
+                s.objs[o].param = k
+                s.objs[o].frozen = viewed && !is_region
+                s.objs[o].shown = viewed && !is_region
+                place = s.objs[o].root
+                if let ParamPlace(_, PlacePartial(access)) = view sig.params[k] {
+                    xb_part(mut s, raw, m, place, access, [])?
+                }
+                xb_give(mut s, id, XbAt(XbPtr(cell: place, off: 0, since: 0)))
+            },
+        }
+        list.push(mut places, place)
+    }
+    // What a place bound to a region holds is the region's.
+    for a in sig.anchors {
+        if a.held != 2 || a.source != 1 {
+            continue
+        }
+        for z in 0u64 .. list.len(s.objs) {
+            if s.objs[z].kind != XbRegion || s.objs[z].param != int.widen(a.param) {
+                continue
+            }
+            let root = s.objs[z].root
+            let from = xb_from(mut s, [XbRoot(cell: root, since: 0, inner: false)])
+            let bound = s.cells[places[1 + int.widen(a.target)]].obj
+            for i in 0u64 .. list.len(s.cells) {
+                if s.cells[i].obj == bound {
+                    s.cells[i].from = from
+                }
+            }
+        }
+    }
+    Ok(take places)
+}
+
+// Leave a partly lent place only what its loan names. The rest may be lent elsewhere.
+fn xb_part(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    cell: u64,
+    access: source.borrow_contract.ParamAccess,
+    path: List[u32],
+) -> Result[(), XbEnd] {
+    let n = list.len(path)
+    let mut below = false
+    let mut reads = false
+    for p in access.writes {
+        if list.len(p) <= n && list.slice(path, 0, list.len(p)) == p {
+            return Ok(())
+        }
+        if list.len(p) > n && list.slice(p, 0, n) == path {
+            below = true
+        }
+    }
+    for p in access.reads {
+        if list.len(p) <= n && list.slice(path, 0, list.len(p)) == p {
+            reads = true
+        }
+        if list.len(p) > n && list.slice(p, 0, n) == path {
+            below = true
+        }
+    }
+    if below && s.cells[cell].class.kind == XbRecord {
+        xb_open(mut s, raw, m, cell)?
+        for i in 0u64 .. s.cells[cell].class.n {
+            let (_, kid) = s.cells[cell].kids[i]
+            let mut inner = clone(path)
+            list.push(mut inner, int.truncate(i))
+            xb_part(mut s, raw, m, kid, access, inner)?
+        }
+        return Ok(())
+    }
+    if reads {
+        s.cells[cell].fixed = true
+    } else if !below {
+        xb_clear_all(mut s, cell, XbGone, 0)
+    }
+    Ok(())
+}
+
+// What stands behind a borrow once the windows it came through are looked past.
+fn xb_behind(s: XbRun, cell: u64, depth: u64, mut out: List[u64]) {
+    let obj = s.cells[cell].obj
+    if s.objs[obj].kind == XbWindow && depth < 24 {
+        for r in s.roots[s.objs[obj].from] {
+            xb_behind(s, r.cell, depth + 1, mut out)
+        }
+        return
+    }
+    list.push(mut out, obj)
+}
+
+fn xb_allowed(s: XbRun, sig: SignatureRow, held: u8, target: u64, obj: u64) -> bool {
+    let k = s.objs[obj].param
+    if k == XB_NONE || held == 1 && k == target {
+        return true
+    }
+    for a in sig.anchors {
+        if int.widen(a.param) != k {
+            continue
+        }
+        let mine = a.held == held && (held == 0 || int.widen(a.target) == target)
+            || held == 1 && a.held == 2 && int.widen(a.target) == target
+        if !mine {
+            continue
+        }
+        let kind = s.objs[obj].kind
+        if a.source == 1 && kind == XbRegion
+            || a.source != 1 && kind == XbCallers
+            || a.source != 1 && a.source != 3 {
+            return true
+        }
+    }
+    false
+}
+
+// The caller releases what it finds in places it owns, so nothing else may own the same block.
+fn xb_copied(s: XbRun, cell: u64) -> bool {
+    for (a, b) in s.twins {
+        if xb_within(s, cell, a) || xb_within(s, cell, b) {
+            return true
+        }
+    }
+    false
+}
+
+fn xb_sole_owner(
+    s: XbRun,
+    cell: u64,
+    depth: u64,
+    what: String,
+    mut owned: List[u64],
+) -> Result[(), XbEnd] {
+    let c = view s.cells[cell]
+    if depth > 24 {
+        return Ok(())
+    }
+    for (_, kid) in c.kids {
+        // What was copied out of a list may be past its end by now, where nothing owns it.
+        if c.class.kind == XbStorage && xb_copied(s, kid) {
+            continue
+        }
+        xb_sole_owner(s, kid, depth + 1, what, mut owned)?
+    }
+    if c.class.kind != XbPointer || !c.class.owns || c.state != XbHeld {
+        return Ok(())
+    }
+    let XbAt(p) = c.value else {
+        return Ok(())
+    }
+    let id = s.cells[p.cell].obj
+    let o = view s.objs[id]
+    if o.kind != XbHeap || o.region != XB_NONE || c.class.counted {
+        return Ok(())
+    }
+    if list.contains(owned, id) {
+        return Error(XbFault("\(what) a block that another place left with the caller owns too"))
+    }
+    list.push(mut owned, id)
+    if o.shown {
+        return Error(XbFault("\(what) as its own a block that parameter \(o.param) owns"))
+    }
+    xb_sole_owner(s, p.cell, depth + 1, what, mut owned)
+}
+
+// What the caller gets must live, hold something, and borrow only what the signature says.
+fn xb_leave(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    sig: SignatureRow,
+    cell: u64,
+    held: u8,
+    target: u64,
+    mut seen: List[(u64, bool)],
+    mut owned: List[u64],
+) -> Result[(), XbEnd] {
+    let what = if held == 0 {
+        "returns"
+    } else {
+        "leaves in parameter \(target)"
+    }
+    if s.cells[cell].class.kind == XbStorage {
+        return xb_live(s, cell, what)
+    }
+    xb_reach(mut s, raw, m, cell, 0, false, what, mut seen)?
+    xb_sole_owner(s, cell, 0, what, mut owned)?
+    let mut borrows: List[XbRoot] = []
+    xb_borrows(s, raw, m, cell, 0, mut borrows)?
+    for r in borrows {
+        if let Some(why) = xb_root_dead(s, r) {
+            return Error(XbFault("\(what) \(why)"))
+        }
+        let mut behind: List[u64] = []
+        xb_behind(s, r.cell, 0, mut behind)
+        for obj in behind {
+            if !xb_allowed(s, sig, held, target, obj) {
+                return Error(XbFault(
+                    "\(what) a borrow of parameter \(s.objs[obj].param) its signature does not name",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn xb_end_slots(mut s: XbRun) {
+    for i in 0u64 .. list.len(s.slots) {
+        let slot = s.slots[i]
+        if slot != XB_NONE {
+            xb_kill(mut s, slot, "ended with the body")
+        }
+    }
+}
+
+fn xb_leave_params(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    sig: SignatureRow,
+    places: List[u64],
+    mut seen: List[(u64, bool)],
+    mut owned: List[u64],
+) -> Result[(), XbEnd] {
+    for k in 0u64 .. list.len(sig.params) {
+        let writes = match view sig.params[k] {
+            ParamPlace(_, PlaceMut) | ParamPointer(_, PointerMut) => true,
+            ParamPlace(_, PlaceView | PlaceTake | PlacePartial(_))
+                | ParamPointer(_, PointerView | PointerTake)
+                | ParamValue(_)
+                | ParamOwn(_) => false,
+        }
+        if writes {
+            xb_leave(mut s, raw, m, sig, places[k + 1], 1, k, mut seen, mut owned)?
+        }
+    }
+    Ok(())
+}
+
+fn xb_return(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    sig: SignatureRow,
+    places: List[u64],
+    r: List[Reference],
+) -> Result[(), XbEnd] {
+    xb_end_slots(mut s)
+    let mut seen: List[(u64, bool)] = []
+    let mut owned: List[u64] = []
+    if places[0] != XB_NONE {
+        xb_leave(mut s, raw, m, sig, places[0], 0, 0, mut seen, mut owned)?
+    }
+    if let Returns(values: values, ..) = view sig.outcome {
+        for i in 0u64 .. list.len(values) {
+            let v = xb_value(s, r[i].id)?
+            let XbAt(p) = v else {
+                continue
+            }
+            xb_live(s, p.cell, "returns")?
+            if let ReturnOwn(_) = values[i] {
+                xb_leave(mut s, raw, m, sig, p.cell, 0, 0, mut seen, mut owned)?
+                continue
+            }
+            let mut behind: List[u64] = []
+            xb_behind(s, p.cell, 0, mut behind)
+            for obj in behind {
+                if !xb_allowed(s, sig, 0, 0, obj) {
+                    return Error(XbFault(
+                        "returns a borrow of parameter \(s.objs[obj].param) its signature does not name",
+                    ))
+                }
+            }
+        }
+    }
+    xb_leave_params(mut s, raw, m, sig, places, mut seen, mut owned)?
+    for i in 0u64 .. list.len(s.objs) {
+        let o = view s.objs[i]
+        if o.alive && o.mine && o.region == XB_NONE && (o.kind == XbHeap || o.kind == XbRegion) {
+            let root = o.root
+            let mut kept = false
+            for (cell, _) in seen {
+                if cell == root {
+                    kept = true
+                }
+            }
+            if !kept {
+                s.leaks += 1
+            }
+        }
+    }
+    Ok(())
+}
+
+type XbNext = XbGo(u32, List[XbVal]) | XbDone
+
+fn xb_edge_to(s: XbRun, b: LocalBody, edge: u32) -> Result[XbNext, XbEnd] {
+    let r = view b.edges[int.widen(edge)].refs
+    let mut values: List[XbVal] = []
+    for i in 1u64 .. list.len(r) {
+        list.push(mut values, xb_value(s, r[i].id)?)
+    }
+    Ok(XbGo(r[0].id, take values))
+}
+
+fn xb_terminate(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    sig: SignatureRow,
+    places: List[u64],
+    t: Terminator,
+) -> Result[XbNext, XbEnd] {
+    let r = view t.row.refs
+    match t.opcode {
+        0 => xb_edge_to(s, b, r[0].id),
+        1 => {
+            let n = xb_number(mut s, r[0].id, [1, 0])?
+            xb_edge_to(
+                s,
+                b,
+                if n != 0 {
+                    r[1].id
+                } else {
+                    r[2].id
+                },
+            )
+        },
+        2 => {
+            let mut options: List[u64] = clone(t.arms)
+            let mut other = 0u64
+            while list.contains(options, other) {
+                other += 1
+            }
+            list.push(mut options, other)
+            let n = xb_number(mut s, r[0].id, options)?
+            for i in 0u64 .. list.len(t.arms) {
+                if t.arms[i] == n {
+                    return xb_edge_to(s, b, r[i + 1].id)
+                }
+            }
+            xb_edge_to(s, b, r[list.len(r) - 1].id)
+        },
+        3 => {
+            xb_return(mut s, raw, m, sig, places, r)?
+            Ok(XbDone)
+        },
+        5 => {
+            for x in r {
+                if x.kind == AddressRef {
+                    let spot = xb_spot(mut s, raw, m, b, x.id)?
+                    let mut seen: List[(u64, bool)] = []
+                    let mut owned: List[u64] = []
+                    xb_reach(mut s, raw, m, spot.cell, spot.since, false, "reports", mut seen)?
+                }
+            }
+            if !list.is_empty(r) && r[list.len(r) - 1].kind == BlockRef {
+                return Ok(XbGo(r[list.len(r) - 1].id, []))
+            }
+            Error(XbStop(XB_FAILED))
+        },
+        6 => Error(XbStop(XB_FAILED)),
+        _ => Ok(XbDone),
+    }
+}
+
+const XB_STEPS: u64 = 400
+
+fn xb_path_of(mut s: XbRun, raw: Bytes, m: Module, f: Function, b: LocalBody) -> Result[(), XbEnd] {
+    let sig = view m.tables.signatures[int.widen(f.signature)]
+    for _ in 0u64 .. list.len(b.values) {
+        list.push(mut s.values, None)
+    }
+    let mut started: List[bool] = []
+    for _ in 0u64 .. list.len(b.slots) {
+        list.push(mut started, false)
+        list.push(mut s.slots, XB_NONE)
+    }
+    for i in b.instructions {
+        if i.opcode == 14 {
+            started[int.widen(i.operands.refs[0].id)] = true
+        }
+    }
+    for i in 0u64 .. list.len(b.slots) {
+        if !started[i] {
+            let o = xb_object(mut s, raw, m, XbSlot, xb_place(raw, b.slots[i].start), XbUnset, 0)?
+            s.slots[i] = o
+        }
+    }
+    let places = xb_enter(mut s, raw, m, b, sig)?
+    let ended = xb_blocks(mut s, raw, m, b, sig, places)
+    if let Error(XbStop(why)) = view ended && why == XB_FAILED {
+        // The caller still holds the places it lent, and drops them.
+        xb_end_slots(mut s)
+        let mut seen: List[(u64, bool)] = []
+        let mut owned: List[u64] = []
+        xb_leave_params(mut s, raw, m, sig, places, mut seen, mut owned)?
+        return Ok(())
+    }
+    take ended
+}
+
+fn xb_blocks(
+    mut s: XbRun,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    sig: SignatureRow,
+    places: List[u64],
+) -> Result[(), XbEnd] {
+    let mut block = 0u64
+    let mut steps = 0u64
+    loop {
+        let at = b.blocks[block].insts
+        let mut next: Option[XbNext] = None
+        for i in at.start .. at.end {
+            steps += 1
+            let item = view b.instructions[i]
+            if let Some(
+                fail,
+            ) = xb_step(mut s, raw, m, b, item)
+                ?=> |e| xb_at(take e, "b\(block) i\(i) op \(item.opcode)") {
+                next = Some(XbGo(fail, []))
+                break
+            }
+        }
+        steps += 1
+        let next = match next {
+            Some(take n) => take n,
+            None => xb_terminate(mut s, raw, m, b, sig, places, b.blocks[block].term)
+                ?=> |e| xb_at(take e, "b\(block) end"),
+        }
+        if steps > XB_STEPS {
+            return Error(XbStop("a path longer than \(XB_STEPS) steps"))
+        }
+        let XbGo(to, values) = view next else {
+            return Ok(())
+        }
+        block = int.widen(to)
+        let params = view b.blocks[block].params.refs
+        for i in 0u64 .. order.min(list.len(params), list.len(values)) {
+            xb_give(mut s, params[i].id, values[i])
+        }
+    }
+}
+
+fn xb_at(take e: XbEnd, site: String) -> XbEnd {
+    match e {
+        XbFault(why) => XbFault("\(site): \(why)"),
+        XbStop(take why) => XbStop(
+            if why == XB_FAILED {
+                take why
+            } else {
+                "\(why) at \(site)"
+            },
+        ),
+    }
+}
+
+// What running every path of a body, fewest turns off the plain one first, came to.
+type XbReport {
+    paths: u64,
+    ended: u64,
+    leaks: u64,
+    fault: Option[String],
+    stops: List[String],
+}
+
+// The values a body names anywhere but where they are made.
+fn xb_used(b: LocalBody) -> Bytes {
+    let mut named: List[u64] = list.filled(list.len(b.values), 0)
+    for inst in b.instructions {
+        xb_name(inst.operands.refs, mut named)
+    }
+    for call in b.calls {
+        xb_name(call.row.refs, mut named)
+    }
+    for row in b.addresses {
+        xb_name(row.refs, mut named)
+    }
+    for row in b.edges {
+        xb_name(row.refs, mut named)
+    }
+    for block in b.blocks {
+        xb_name(block.term.row.refs, mut named)
+    }
+    let mut out: Bytes = []
+    for n in named {
+        list.push(
+            mut out,
+            if n > 1 {
+                1u8
+            } else {
+                0u8
+            },
+        )
+    }
+    out
+}
+
+fn xb_name(refs: List[Reference], mut named: List[u64]) {
+    for r in refs {
+        if r.kind == ValueRef {
+            named[int.widen(r.id)] += 1
+        }
+    }
+}
+
+fn xb_execute(raw: Bytes, m: Module, most: u64) -> XbReport {
+    let mut out = XbReport(paths: 0, ended: 0, leaks: 0, fault: None, stops: [])
+    for f in 0u64 .. list.len(m.functions) {
+        let Some(b) = view m.functions[f].body else {
+            continue
+        }
+        let used = xb_used(b)
+        let mut waiting: List[List[u64]] = [[]]
+        let mut next = 0u64
+        while next < list.len(waiting) && next < most {
+            let mut s = xb_run(waiting[next])
+            s.used = clone(used)
+            let first = list.len(waiting[next])
+            next += 1
+            out.paths += 1
+            match xb_path_of(mut s, raw, m, m.functions[f], b) {
+                Ok(_) => {
+                    out.ended += 1
+                },
+                Error(XbFault(why)) => {
+                    let mut turns = string.new()
+                    for (pick, _) in s.taken {
+                        string.push(mut turns, " \(pick)")
+                    }
+                    out.fault = Some("f\(f) \(why), after the choices\(turns)")
+                    return take out
+                },
+                Error(XbStop(why)) => {
+                    if !list.contains(out.stops, why) {
+                        list.push(mut out.stops, clone(why))
+                    }
+                },
+            }
+            if s.leaks > 0 {
+                out.leaks += 1
+            }
+            for i in first .. list.len(s.taken) {
+                let (_, n) = s.taken[i]
+                for pick in 1u64 .. n {
+                    if list.len(waiting) >= most {
+                        break
+                    }
+                    let mut script: List[u64] = []
+                    for k in 0u64 .. i {
+                        list.push(mut script, s.taken[k].0)
+                    }
+                    list.push(mut script, pick)
+                    list.push(mut waiting, take script)
+                }
+            }
+        }
+    }
+    take out
+}

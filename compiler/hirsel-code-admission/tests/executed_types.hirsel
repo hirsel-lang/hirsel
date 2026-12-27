@@ -1,0 +1,391 @@
+// A reference executor for decoded CoreIR bodies. It runs a body one step at a time and
+// gives every slot, block, region and caller's place its own identity, so that it can say
+// when something dead is used. Its rules come from the CoreIR format and from what the
+// spec promises of an admitted body (launch.md, "What an untrusted author submits"). It
+// uses the decoder and none of the verifier.
+
+const XB_NONE: u64 = 0xffffffffffffffff
+
+// What a place holds: a field type or a lane written at an offset, a declared shape, the
+// record inside a block of a declared shape, elements of a field type, or bytes.
+type XbTy: plain + key =
+    XbField(u64)
+    | XbLane(u64)
+    | XbShape(u64)
+    | XbInner(u64)
+    | XbElements(u64)
+    | XbWord
+    | XbBytes
+
+type XbKind: plain + key =
+    XbScalar
+    | XbRecord
+    | XbVariant
+    | XbPointer
+    | XbCarrier
+    | XbArray
+    | XbStorage
+    | XbOpaque
+
+type XbLent: plain + key = XbOwned | XbViewed | XbMutable
+
+// How a place of a type is made. `to` is what it points at or repeats, `n` its length.
+type XbClass: plain {
+    kind: XbKind,
+    to: XbTy,
+    n: u64,
+    shape: u64,
+    owns: bool,
+    counted: bool,
+    lent: XbLent,
+    // All of it is arrays of numbers, which are zeros until something writes them.
+    numbers: bool,
+}
+
+// `since` is when a view was taken, or zero for a pointer that is not a view.
+type XbPtr: plain {
+    cell: u64,
+    off: u64,
+    since: u64,
+}
+
+type XbVal: plain = XbNum(u64) | XbSym(u64) | XbAt(XbPtr)
+
+type XbState: plain + key = XbUnset | XbHeld | XbGone | XbFresh
+
+// A place. Until it is opened its state says what all of it holds. An open record keeps a
+// cell for each field, and an open variant or buffer for each part that was reached.
+type XbCell {
+    ty: XbTy,
+    class: XbClass,
+    obj: u64,
+    state: XbState,
+    value: XbVal,
+    open: bool,
+    tagged: bool,
+    dead: bool,
+    fixed: bool,
+    wrote: u64,
+    // When what it owned was last given up, by a release or to a callee.
+    gave: u64,
+    from: u64,
+    kids: List[(u64, u64)],
+}
+
+type XbKindOf: plain + key = XbSlot | XbHeap | XbRegion | XbStatic | XbPlace | XbCallers | XbWindow
+
+// A window stands for storage a callee or caller lent: it lives while all it came from does.
+type XbObj {
+    kind: XbKindOf,
+    alive: bool,
+    why: String,
+    root: u64,
+    region: u64,
+    param: u64,
+    held: u64,
+    mine: bool,
+    frozen: bool,
+    // Someone else owns it, and only lent a view of what owns it.
+    shown: bool,
+    // Something uses its address, and admission trusts that to have filled it.
+    aimed: bool,
+    from: u64,
+}
+
+type XbRoot: plain {
+    cell: u64,
+    since: u64,
+    // The loan is of what the place owns, which a slot that ends does not give up.
+    inner: bool,
+}
+
+type XbUnknown: plain {
+    value: Option[u64],
+    cases: u64,
+}
+
+type XbRun {
+    cells: List[XbCell],
+    objs: List[XbObj],
+    roots: List[List[XbRoot]],
+    unknowns: List[XbUnknown],
+    values: List[Option[XbVal]],
+    slots: List[u64],
+    frames: List[(u64, XbVal)],
+    counts: List[(u64, u64)],
+    // Two places that hold one value, until either gives it up.
+    twins: List[(u64, u64)],
+    now: u64,
+    script: List[u64],
+    taken: List[(u64, u64)],
+    leaks: u64,
+    // The values something other than their own instruction names.
+    used: Bytes,
+}
+
+// A fault is a broken promise. A stop ends a path the executor cannot follow further.
+type XbEnd = XbFault(String) | XbStop(String)
+
+type XbSpot: plain {
+    cell: u64,
+    since: u64,
+    of: u64,
+    at: u64,
+}
+
+fn xb_leb(raw: Bytes, mut at: u64) -> u64 {
+    let mut v = 0u64
+    let mut shift = 0u64
+    loop {
+        let x = raw[at]
+        at += 1
+        v = v | (int.widen(x & 127) << shift)
+        if x < 128 {
+            return v
+        }
+        shift += 7
+    }
+}
+
+fn xb_leb_at(raw: Bytes, start: u64) -> u64 {
+    let mut at = start
+    xb_leb(raw, mut at)
+}
+
+fn xb_class(kind: XbKind, to: XbTy, n: u64, owns: bool) -> XbClass {
+    XbClass(
+        kind: kind,
+        to: to,
+        n: n,
+        shape: XB_NONE,
+        owns: owns,
+        counted: false,
+        lent: XbOwned,
+        numbers: false,
+    )
+}
+
+fn xb_scalar() -> XbClass {
+    xb_class(XbScalar, XbWord, 0, false)
+}
+
+fn xb_counted(t: u64) -> XbClass {
+    let mut c = xb_class(XbPointer, XbShape(t), 0, true)
+    c.counted = true
+    c
+}
+
+fn xb_repr(raw: Bytes, m: Module, t: u64) -> u8 {
+    let mut at = m.tables.types[t].wire.start
+    let size = xb_leb(raw, mut at)
+    raw[at + size]
+}
+
+fn xb_inner(m: Module, t: u64) -> XbClass {
+    let row = view m.tables.types[t]
+    let mut c = xb_class(
+        if row.is_variant {
+            XbVariant
+        } else {
+            XbRecord
+        },
+        XbWord,
+        if row.is_variant {
+            list.len(fixed_of(m.tables, row).cases)
+        } else {
+            list.len(fields_of(m.tables, row))
+        },
+        false,
+    )
+    c.shape = t
+    c
+}
+
+// Whether a record, in an array or not, is made of nothing but arrays of numbers.
+fn xb_numbers(raw: Bytes, m: Module, t: u64, repeated: bool, depth: u64) -> bool {
+    let row = view m.tables.types[t]
+    if depth > 8 || row.is_variant || xb_repr(raw, m, t) % 4 != 0 {
+        return false
+    }
+    for f in fields_of(m.tables, row) {
+        if !xb_numeric(raw, m, f.start, repeated, depth) {
+            return false
+        }
+    }
+    true
+}
+
+fn xb_numeric(raw: Bytes, m: Module, start: u64, repeated: bool, depth: u64) -> bool {
+    let mut at = start
+    while raw[at] == 7 {
+        at += 1
+    }
+    let repeated = repeated || at > start
+    match raw[at] {
+        0 => repeated && raw[at + 1] < 12,
+        1 => xb_numbers(raw, m, xb_leb_at(raw, at + 1), repeated, depth + 1),
+        _ => false,
+    }
+}
+
+fn xb_shape(raw: Bytes, m: Module, t: u64) -> XbClass {
+    match xb_repr(raw, m, t) {
+        0 | 4 => {
+            let mut c = xb_inner(m, t)
+            c.numbers = xb_numbers(raw, m, t, false, 0)
+            c
+        },
+        1 | 2 => xb_class(XbPointer, XbInner(t), 0, true),
+        _ => xb_class(XbOpaque, XbBytes, 0, false),
+    }
+}
+
+// What the storage behind an owned edge of the field type at `at` holds.
+fn xb_edge(raw: Bytes, at: u64) -> XbTy {
+    match raw[at] {
+        1 => XbInner(xb_leb_at(raw, at + 1)),
+        2 | 4 | 5 | 21 | 35 => XbShape(xb_leb_at(raw, at + 1)),
+        3 => XbElements(at + 1),
+        _ => XbBytes,
+    }
+}
+
+// What pointee `pt` names, and whether a pointer to it owns it.
+fn xb_pointee(raw: Bytes, m: Module, pt: u64) -> (XbTy, bool) {
+    let row = view m.tables.pointees[pt]
+    let start = row.wire.start
+    match raw[start] {
+        0 => (xb_place(raw, row.place_at), false),
+        1 => (xb_edge(raw, start + 1), true),
+        2 => (XbShape(int.widen(row.wire.refs[0].id)), true),
+        3 => (XbElements(start + 1), false),
+        4 => {
+            let data = view m.statics[int.widen(row.wire.refs[0].id)]
+            match data.kind {
+                StaticAggregate(_) => (XbShape(int.widen(data.wire.refs[0].id)), false),
+                StaticComputed(c) => (XbField(c.field.start), false),
+                StaticBytesLiteral => (XbBytes, false),
+            }
+        },
+        _ => (XbBytes, false),
+    }
+}
+
+// Whether a pointer to pointee `pt` names a block by its header: field 0 counts, field 1 holds.
+fn xb_headed(raw: Bytes, m: Module, pt: u64) -> bool {
+    let start = m.tables.pointees[pt].wire.start
+    raw[start] == 2
+        || raw[start] == 1
+            && match raw[start + 1] {
+                4 | 5 | 21 => true,
+                _ => false,
+            }
+}
+
+fn xb_headed_at(raw: Bytes, m: Module, ty: XbTy) -> bool {
+    match ty {
+        XbLane(at) => raw[at] == 1 && xb_headed(raw, m, xb_leb_at(raw, at + 1)),
+        XbField(start) => {
+            let mut at = start
+            while raw[at] == 11 || raw[at] == 30 {
+                at += 1
+            }
+            (raw[at] == 27 || raw[at] == 31) && xb_headed(raw, m, xb_leb_at(raw, at + 1))
+        },
+        XbShape(_) | XbInner(_) | XbElements(_) | XbWord | XbBytes => false,
+    }
+}
+
+// Whether a field is a cell, whose content may change while others view the cell.
+fn xb_is_cell(raw: Bytes, ty: XbTy) -> bool {
+    match ty {
+        XbField(start) => {
+            let mut at = start
+            while raw[at] == 11 || raw[at] == 30 {
+                at += 1
+            }
+            raw[at] == 35
+        },
+        XbLane(_) | XbShape(_) | XbInner(_) | XbElements(_) | XbWord | XbBytes => false,
+    }
+}
+
+fn xb_place(raw: Bytes, at: u64) -> XbTy {
+    if raw[at] == 0 {
+        XbLane(at + 1)
+    } else {
+        XbShape(xb_leb_at(raw, at + 1))
+    }
+}
+
+fn xb_field(raw: Bytes, m: Module, start: u64) -> Result[XbClass, XbEnd] {
+    let mut at = start
+    let mut lent = XbOwned
+    while raw[at] == 11 || raw[at] == 30 {
+        lent = if raw[at] == 11 || lent == XbViewed {
+            XbViewed
+        } else {
+            XbMutable
+        }
+        at += 1
+    }
+    let item = at + 1
+    let mut c = match raw[at] {
+        0 | 8 | 23 | 26 | 28 | 29 => xb_scalar(),
+        1 => xb_shape(raw, m, xb_leb_at(raw, item)),
+        2 | 35 => xb_class(XbPointer, XbShape(xb_leb_at(raw, item)), 0, true),
+        4 | 5 | 21 => xb_counted(xb_leb_at(raw, item)),
+        3 => xb_class(XbCarrier, XbElements(item), 0, true),
+        13 | 20 | 22 => xb_class(XbCarrier, XbBytes, 0, true),
+        14 => xb_class(XbCarrier, XbBytes, 0, false),
+        15 | 16 | 17 => xb_class(XbCarrier, XbElements(item), 0, false),
+        6 => xb_class(XbPointer, XbShape(xb_leb_at(raw, item)), 0, false),
+        7 => {
+            let end = field_end(raw, item) ?=> |_| XbStop("an array of an unknown field")
+            let mut c = xb_class(XbArray, XbField(item), list.word_le(raw, end), false)
+            c.numbers = xb_numeric(raw, m, at, false, 0)
+            c
+        },
+        9 | 33 | 34 => xb_class(XbPointer, XbBytes, 0, true),
+        12 => if raw[item] == 4 {
+            xb_scalar()
+        } else {
+            xb_class(XbPointer, XbBytes, 0, true)
+        },
+        27 | 31 => {
+            let (to, _) = xb_pointee(raw, m, xb_leb_at(raw, item))
+            xb_class(XbPointer, to, 0, false)
+        },
+        _ => xb_class(XbPointer, XbBytes, 0, false),
+    }
+    // A callback names the places it captured, and only a call of it lends them (OWN-21).
+    if raw[at] >= 14 && raw[at] <= 19 {
+        c.lent = XbViewed
+    }
+    if lent != XbOwned {
+        c.lent = lent
+        c.owns = false
+    }
+    Ok(c)
+}
+
+fn xb_class_of(raw: Bytes, m: Module, ty: XbTy) -> Result[XbClass, XbEnd] {
+    Ok(
+        match ty {
+            XbField(at) => xb_field(raw, m, at)?,
+            XbLane(at) => {
+                if raw[at] == 1 {
+                    let (to, owns) = xb_pointee(raw, m, xb_leb_at(raw, at + 1))
+                    xb_class(XbPointer, to, 0, owns)
+                } else {
+                    xb_scalar()
+                }
+            },
+            XbShape(t) => xb_shape(raw, m, t),
+            XbInner(t) => xb_inner(m, t),
+            XbElements(at) => xb_class(XbStorage, XbField(at), 0, false),
+            XbWord => xb_scalar(),
+            XbBytes => xb_class(XbOpaque, XbBytes, 0, false),
+        },
+    )
+}
