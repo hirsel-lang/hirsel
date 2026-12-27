@@ -1802,7 +1802,9 @@ resolves a package (`check`, `fix`, `build`, `run`, `test`, `inspect`, `lock`, `
   toolchain does not supply, or dependencies that differ from the installed package's.
   The installed copy never answers in its place.
 
-A package supplied this way keeps its toolchain lock row and is not a workspace member.
+A package supplied this way keeps its toolchain lock row and is not a workspace member. A
+workspace member that a build reaches by path from `ROOT/programs/NAME` stays a member, and the
+build's recipe records it as the toolchain package it is.
 
 ### Request settings
 
