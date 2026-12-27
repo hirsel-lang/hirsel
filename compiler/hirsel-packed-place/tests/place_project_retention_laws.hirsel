@@ -577,3 +577,189 @@ fn a_pack_entry_stores_its_scalar_result_in_the_callers_place() {
         }
     }
 }
+
+// A member of a linked graph: one of a few bodies, and up to three references, each a kind and
+// what it names.
+type Linked {
+    body: u8,
+    refs: List[(u64, u64)],
+    kept: bool,
+}
+
+fn draw_linked(mut s: std.prop.Source) -> Linked {
+    let mut refs: List[(u64, u64)] = []
+    for _ in 0u64 .. std.prop.below(mut s, 4) {
+        list.push(mut refs, (std.prop.below(mut s, 5), std.prop.below(mut s, 8)))
+    }
+    let body: u8 = int.narrow(std.prop.below(mut s, 2))
+    Linked(body: body, refs: take refs, kept: std.prop.below(mut s, 6) == 0)
+}
+
+fn linked_identity(i: u64) -> Hash {
+    [int.narrow(i + 1); 32]
+}
+
+fn linked_literal(k: u64) -> Bytes {
+    if k % 2 == 0 {
+        b"one constant"
+    } else {
+        b"two constant"
+    }
+}
+
+const LINKED_CODE: u64 = 48
+
+// Links the graph and follows every reference of every member from where its code starts. Each
+// must arrive at what that member itself names, whichever members share its code.
+fn linked_holds(graph: List[Linked], arm: bool) -> Result[(), String] {
+    let count = list.len(graph)
+    let mut page = Page(text: [], patches: [])
+    let mut reached: List[Reached] = []
+    let mut ids: Map[Hash, u32] = map.new()
+    let mut kept: Map[u32, bool] = map.new()
+    for i in 0u64 .. count {
+        let m = view graph[i]
+        let first = list.len(page.patches)
+        let mut data: List[(u32, Datum)] = []
+        for j in 0u64 .. list.len(m.refs) {
+            let (kind, to) = m.refs[j]
+            let key: u32 = int.narrow(j)
+            let target = match kind {
+                0 => Local(int.narrow(to % count)),
+                1 => Direct(linked_identity(to % count)),
+                2 => Address(linked_identity(to % count)),
+                3 => Slot(int.narrow(1 + to % 2)),
+                _ => {
+                    list.push(mut data, (key, Literal(8, linked_literal(to), [])))
+                    Pool(key)
+                },
+            }
+            list.push(mut page.patches, Patch(field: int.narrow(8 + 12 * j), target: take target))
+        }
+        list.push(
+            mut reached,
+            Reached(
+                name: "m\(i)",
+                identity: linked_identity(i),
+                def: Def(body: 0, function: 0, flags: 0, inline: NoInline),
+                code: Code(
+                    page: 0,
+                    start: list.len(page.text),
+                    length: LINKED_CODE,
+                    first: first,
+                    end: list.len(page.patches),
+                ),
+                data: take data,
+                descriptor: [],
+            ),
+        )
+        list.fill(mut page.text, LINKED_CODE, m.body)
+        map.insert(mut ids, linked_identity(i), int.narrow(i))
+        if m.kept {
+            map.insert(mut kept, int.narrow(i), true)
+        }
+    }
+    let mut pool = Constants(
+        pins: map.new(),
+        native: map.new(),
+        data: list.filled(hirsel_mod.slot_bytes(), 0u8),
+        literals: map.new(),
+        tables: map.new(),
+        descriptors: map.new(),
+        code: [],
+        fixed: map.new(),
+    )
+    let out = packed_text([take page], reached, ids, kept, mut pool, false, arm)?
+    for i in 0u64 .. count {
+        let m = view graph[i]
+        let start: u64 = int.widen(out.starts[i])
+        let code = view list.slice(out.bytes, start, start + LINKED_CODE)
+        for j in 0u64 .. count {
+            if j != i && out.starts[j] == out.starts[i] && (m.kept || graph[j].kept) {
+                return Error("m\(i) and m\(j) start together, and one is an entry point")
+            }
+        }
+        for at in 0u64 .. LINKED_CODE {
+            let field = at >= 8 && (at - 8) / 12 < list.len(m.refs) && (at - 8) % 12 < 4
+            if !field && code[at] != m.body {
+                return Error("m\(i) differs at \(at)")
+            }
+        }
+        for j in 0u64 .. list.len(m.refs) {
+            let (kind, to) = m.refs[j]
+            let site = start + 8 + 12 * j
+            let word: u32 = list.word_le(out.bytes, site)
+            let mut relocated: Option[(bool, u64)] = None
+            match view out.relocs {
+                X86TextRelocs(rows) => for r in rows {
+                    if int.widen(r.site) == site {
+                        relocated = Some((false, r.addend))
+                    }
+                },
+                ArmTextRelocs(rows) => for r in rows {
+                    if int.widen(r.site) == site {
+                        relocated = Some(
+                            match r.target {
+                                ArmDataPair(n) => (false, n),
+                                ArmTextPair(n) => (true, n),
+                            },
+                        )
+                    }
+                },
+            }
+            let fine = if kind < 3 {
+                let want: u64 = int.widen(out.starts[to % count])
+                if arm && kind == 2 {
+                    relocated == Some((true, want))
+                } else if arm {
+                    // `bl` counts words from itself.
+                    let words: u32 = int.truncate(int.wrapping_sub(want, site) / 4)
+                    relocated == None && word == 0x94000000 | (words & 0x3ffffff)
+                } else {
+                    let distance: u32 = int.truncate(int.wrapping_sub(want, site + 4))
+                    relocated == None && word == distance
+                }
+            } else if kind == 3 {
+                relocated == Some((false, 8 * (1 + to % 2)))
+            } else if let Some((false, at)) = relocated {
+                let want = linked_literal(to)
+                at + list.len(want) <= list.len(pool.data)
+                    && list.slice(pool.data, at, at + list.len(want)) == want
+            } else {
+                false
+            }
+            if !fine {
+                return Error("reference \(j) of m\(i) goes elsewhere")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn members_that_share_code_keep_their_own_references() -> Result[(), ()] {
+    let mut c = std.prop.config()
+    c.cases = 4000
+    std.prop.check(
+        c,
+        std.prop.list_of(
+            std.prop.make(
+                draw_linked,
+                fn(m: Linked, mut out: String) {
+                    string.push(mut out, "\(m.body)\(if m.kept { " kept" } else { "" })")
+                    for (kind, to) in m.refs {
+                        string.push(mut out, " \(kind):\(to)")
+                    }
+                },
+            ),
+            1,
+            8,
+        ),
+        fn(graph: List[Linked]) -> Result[(), String] {
+            for arm in [false, true] {
+                linked_holds(graph, arm)?
+            }
+            Ok(())
+        },
+    )
+}
