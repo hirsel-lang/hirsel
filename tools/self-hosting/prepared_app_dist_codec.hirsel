@@ -1628,13 +1628,19 @@ fn inspect_output(plan: AppPlan, json: bool) -> render.Output {
     render.Output(status: 0, out: take out, err: "")
 }
 
+// Check each bound recipe in the code store. Also returns the objects those checks read, so a
+// live deploy sends the bytes that passed and does not read or check them again.
 fn offline_recipes(
     inputs: RecipeInputs,
     deploy: service_commands.Deployment,
     mut plan: AppPlan,
-) -> Result[service_commands.RecipeLookup, (String, String)] waits {
+) -> Result[
+    (service_commands.RecipeLookup, List[release_input.CodeObject]),
+    (String, String),
+] waits {
+    let mut objects: List[release_input.CodeObject] = []
     let Some(path) = view deploy.code_store else {
-        return Ok(service_commands.RecipeLookup(checked: [], absent: []))
+        return Ok((service_commands.RecipeLookup(checked: [], absent: []), take objects))
     }
     let (
         store,
@@ -1644,8 +1650,20 @@ fn offline_recipes(
     let summary = app_review_core
         .parse_checked_plan_summary(string.as_bytes(render_plan_json(plan)))
         ?=> |why| ("", why)
+    let mut seen: Map[(release_input.CodeObjectKind, Inline[u8, 32]), ()] = map.new()
     let read = scoped fn(hash: String) -> Result[Option[Bytes], String] waits {
-        compiler_flags_cli.stored_recipe(store, hash)
+        let Some(
+            (take raw, take closure),
+        ) = compiler_flags_cli.stored_recipe_closure(store, hash)? else {
+            return Ok(None)
+        }
+        for take (kind, digest, take data) in take closure {
+            if !map.contains(seen, (kind, digest)) {
+                map.insert(mut seen, (kind, digest), ())
+                list.push(mut objects, release_input.CodeObject(kind, digest, data: take data))
+            }
+        }
+        Ok(Some(take raw))
     }
     let check = scoped fn(key: String, raw: Bytes) -> Result[(), String] waits {
         let recipe = app_review_core.decode_recipe_summary(raw)?
@@ -1661,7 +1679,7 @@ fn offline_recipes(
     let mut unresolved = clone(plan.checked.unresolved)
     let found = service_commands.resolve_recipes(plan.checked.recipes, mut unresolved, read, check)?
     plan.checked.unresolved = take unresolved
-    Ok(take found)
+    Ok((take found, take objects))
 }
 
 // Every locked package of the workspace must be whole in the operator's own store, whatever
@@ -1743,7 +1761,7 @@ fn checked_recipes(
     t: Dir,
     deploy: service_commands.Deployment,
     mut plan: AppPlan,
-) -> Result[service_commands.RecipeLookup, AppDiag] waits {
+) -> Result[(service_commands.RecipeLookup, List[release_input.CodeObject]), AppDiag] waits {
     service_commands.bind_recipes(deploy, mut plan.checked.recipes, mut plan.checked.unresolved)
         ?=> |why| app_diag("APP-SELECT", why, plan.checked.key, "", None)
     let inputs = if option.is_some(deploy.code_store) && !map.is_empty(deploy.recipes) {
@@ -1756,9 +1774,9 @@ fn checked_recipes(
         }
         map.new()
     }
-    let lookup = offline_recipes(inputs, deploy, mut plan)
+    let found = offline_recipes(inputs, deploy, mut plan)
         ?=> |(key, why)| app_diag("APP-CHECK", why, key, "", None)
-    Ok(take lookup)
+    Ok(take found)
 }
 
 fn plan_offline(
@@ -1774,7 +1792,7 @@ fn plan_offline(
         return Error(app_diag("APP-SELECT", "no app.hirsel at \(deploy.target)", "", "", None))
     }
     let mut plan = check_target(target, t, app_review_core.CMD_DEPLOY, [], false)?
-    let lookup = checked_recipes(target, t, deploy, mut plan)?
+    let (lookup, _) = checked_recipes(target, t, deploy, mut plan)?
     if let Error(take diag) = revalidate_plan(target.dir, plan) {
         return Error(locate_diag(target, take diag))
     }
@@ -2664,39 +2682,6 @@ fn live_desired_json(name: String, desired_digest: String, recipe: Option[String
     "[\"hirsel.deploy.desired.v1\",{\(std.json.quote(name)):{\"desired_state_digest\":\(std.json.quote(desired_digest)),\"recipe\":\(rec)}}]"
 }
 
-fn live_code_objects(
-    deploy: service_commands.Deployment,
-    plan: AppPlan,
-) -> Result[List[release_input.CodeObject], String] waits {
-    let Some(path) = view deploy.code_store else {
-        return Ok([])
-    }
-    let (
-        store,
-        _,
-        _,
-    ) = driver_call.open_readonly_dir(clone(path)) ?=> |_| "cannot open --code-store \(path)"
-    let mut seen: Map[(release_input.CodeObjectKind, Inline[u8, 32]), ()] = map.new()
-    let mut out: List[release_input.CodeObject] = []
-    for (_, bound) in plan.checked.recipes {
-        let Some(hex) = view bound else {
-            continue
-        }
-        let Some(
-            (_, take objs),
-        ) = compiler_flags_cli.stored_recipe_closure(store, clone(hex))? else {
-            continue
-        }
-        for take (kind, digest, take data) in take objs {
-            if !map.contains(seen, (kind, digest)) {
-                map.insert(mut seen, (kind, digest), ())
-                list.push(mut out, release_input.CodeObject(kind, digest, data: take data))
-            }
-        }
-    }
-    Ok(take out)
-}
-
 /// `installed` is the portable App that this release installs, with the packages it carries.
 fn lower_live_release(
     input: AppSource,
@@ -2706,6 +2691,7 @@ fn lower_live_release(
     plan: AppPlan,
     review: service_commands.ReleaseReview,
     deploy: service_commands.Deployment,
+    take code_objects: List[release_input.CodeObject],
     installed: Option[(release_input.Installation, List[(Inline[u8, 32], Bytes)])],
 ) -> Result[Bytes, String] waits {
     let facts = service_commands.release_facts(plan.checked.provenance)
@@ -2799,7 +2785,6 @@ fn lower_live_release(
             ),
         )
     }
-    let mut code_objects = live_code_objects(deploy, plan)?
     let mut name = clone(plan.checked.key)
     let mut installation: Option[release_input.Installation] = None
     if let Some((install, libraries)) = view installed {
@@ -2889,7 +2874,7 @@ fn prepare_live_deploy(
         return Error(app_diag("APP-SELECT", "no app.hirsel at \(deploy.target)", "", "", None))
     }
     let mut plan = check_target(target, t, app_review_core.CMD_DEPLOY, [], false)?
-    let lookup = checked_recipes(target, t, deploy, mut plan)?
+    let (lookup, take code_objects) = checked_recipes(target, t, deploy, mut plan)?
     if let Error(take diag) = revalidate_plan(target.dir, plan) {
         return Error(locate_diag(target, take diag))
     }
@@ -2911,6 +2896,7 @@ fn prepare_live_deploy(
         plan,
         review,
         deploy,
+        take code_objects,
         None,
     )
         ?=> |why| app_diag("APP-CHECK", why, plan.checked.key, "", None)
