@@ -2959,7 +2959,9 @@ serving start at activation 0 on its empty store is its genesis ("Place activati
 first start that opens the Store records D `Installed(activation, assembly, report)` with
 the opened activation. If the wake is refused, or the start ends before opening and is not
 retried at once, D records `Installed(activation, assembly, report)` with pause
-`StartFailed(detail)` instead; the group stays registered and keeps its retries. A registration that
+`StartFailed(detail)` instead; the group stays registered and keeps its retries. A later Begin has
+no Store and no OLD to hand over: retries wait while it is admitted, and its assembly replaces the
+failed one at activation 0 and starts as this first release did. A registration that
 fails (an admission failure, a refused confirmation, a lost deadline, or a listener the
 launcher cannot bind) records D `Failed` and removes the group row and its quota charge in
 the same transaction, then sends `Close` for its listener, so the name can be registered
