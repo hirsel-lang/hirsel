@@ -1602,6 +1602,33 @@ manifest has no grants of its own, when `GRANT` is not what stands at `AT`, or w
 a grant it leaves out. It needs `--emit recipe`. An App narrows its members with
 [`app.grants`](app.md) instead.
 
+### Replay requests
+
+`hirsel build PACKAGE --replay-request-out FILE` builds an executable and writes a replay request for
+it. `hirsel build --replay-request FILE` makes that build again:
+
+```sh
+hirsel build app --release --locked -o app.bin --replay-request-out app.replay
+hirsel build --replay-request app.replay -o again.bin
+```
+
+The request holds every byte that the compile reads: the manifests, `hirsel.lock`, the source of each
+package and the grants. It also states the contract those bytes give: the compiler, target, CPU,
+profile, build options, packages, grants, and the path and SHA-256 of each file. A replay reads no
+workspace file, runs no workspace task and fetches nothing. Later edits to the workspace do not
+change its output.
+
+A replay checks the manifests against the lock, and each package against its pin, as every build
+does. It then works out the contract again from the held bytes and refuses a request that states
+anything else. It also refuses a request that is damaged, lacks a file, has another version or comes
+from another compiler. A request never carries approval: a program that needs
+[approval](#approving-what-an-app-asks-for) needs it for the replay too.
+
+A replay takes only `-o`, `--json`, `--approve`, `--store`, `--local`, `--no-remote-cache`,
+`--no-cache-write`, `--timeout` and `--compile-timeout`. The request decides the rest. A build with
+no `hirsel.lock`, with foreign code, a guest image or an Exec policy file, or with an option that a
+request cannot carry, writes no request.
+
 ### Selected assembly
 
 `hirsel build PACKAGE --release --selection FILE` uses the machine code in a selection from

@@ -1,0 +1,313 @@
+/// A build replay request holds everything one build of a package compiled, and the contract it
+/// was built under. Its first line names the version and the SHA-256 of the rest, its second is
+/// the contract as JSON, and the capture follows. The digest only finds damage: a reader derives
+/// the contract from the capture again and refuses the request when the two differ.
+const FAMILY: String = "hirsel.build.replay.v"
+
+const VERSION: String = "1"
+
+/// The most bytes that a request may have.
+pub const LIMIT: u64 = 1073741824
+
+pub type Package {
+    id: String,
+    version: String,
+    /// Where the lock says that the package comes from.
+    from: String,
+    root: Option[String],
+    dependencies: List[String],
+}
+
+/// One entry of the capture.
+pub type File {
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+/// Where the build found its package, and the options that decide what it makes.
+pub type Asked: key {
+    /// From the directory that the build ran in to the workspace.
+    workspace: String,
+    /// The package as the command line named it.
+    package: String,
+    member: String,
+    options: List[(String, Option[String])],
+}
+
+pub type Contract {
+    /// The digest of the toolchain, which holds the compiler and the standard library.
+    compiler: String,
+    asked: Asked,
+    target: String,
+    target_cpu: String,
+    profile: String,
+    disabled_passes: List[String],
+    packages: List[Package],
+    grants: List[String],
+    lock: String,
+    files: List[File],
+}
+
+pub type Sealed {
+    compiler: String,
+    asked: Asked,
+    contract: String,
+    capture: Bytes,
+}
+
+type Role = Carried(bool) | PerCommand | Placing
+
+// What a request does with an option of `build`, or None when it takes no such build.
+fn role(flag: String) -> Option[Role] {
+    match flag {
+        "--release" | "--prof-markers" | "--no-debug-bundle" => Some(Carried(false)),
+        "--locked" | "--frozen" | "--offline" => Some(Carried(false)),
+        "--target" | "--target-cpu" | "--disable-pass" => Some(Carried(true)),
+        "--entry" | "--set" => Some(Carried(true)),
+        "-o" | "--json" | "--approve" | "--store" => Some(PerCommand),
+        "--local" | "--no-remote-cache" | "--no-cache-write" => Some(PerCommand),
+        "--timeout" | "--compile-timeout" => Some(PerCommand),
+        "--package-store" | "--workspace-root" => Some(Placing),
+        _ => None,
+    }
+}
+
+/// The options that a request carries for the build `request` asks for.
+pub fn carried(
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[List[(String, Option[String])], String] {
+    let mut out: List[(String, Option[String])] = []
+    for given in request.options {
+        let flag = table.option_name(commands[request.command], given.option)
+        if flag == "--replay-request-out" {
+            continue
+        }
+        match role(flag) {
+            Some(Carried(_)) => list.push(mut out, (clone(flag), clone(given.value))),
+            Some(PerCommand | Placing) => {},
+            None => return Error("--replay-request-out cannot be combined with \(flag)"),
+        }
+    }
+    Ok(take out)
+}
+
+/// The build that `asked` describes, with what the replaying command line may add to it.
+pub fn replayed(
+    commands: List[table.Command],
+    request: parse.Request,
+    asked: Asked,
+) -> Result[parse.Request, String] {
+    if let Some(given) = view request.positional {
+        return Error("--replay-request names its own package, so \(given) cannot be given")
+    }
+    let mut flags: List[(String, Option[String])] = []
+    for (flag, value) in asked.options {
+        match role(flag) {
+            Some(Carried(valued)) if valued == option.is_some(view value) => {},
+            None | Some(..) => return Error("the replay request may not carry \(flag)"),
+        }
+        list.push(mut flags, (clone(flag), clone(value)))
+    }
+    for given in request.options {
+        let flag = table.option_name(commands[request.command], given.option)
+        if flag == "--replay-request" {
+            continue
+        }
+        let Some(PerCommand) = role(flag) else {
+            return Error("--replay-request cannot be combined with \(flag)")
+        }
+        list.push(mut flags, (clone(flag), clone(given.value)))
+    }
+    Ok(parse.compose(commands, "build", flags, asked.package))
+}
+
+fn array[T](rows: List[T], text: scoped fn(T) -> String) -> String {
+    let mut out = "["
+    for i in 0u64 .. list.len(rows) {
+        if i != 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, text(rows[i]))
+    }
+    string.push(mut out, "]")
+    out
+}
+
+fn quoted(text: String) -> String {
+    std.json.quote(text)
+}
+
+fn quoted_or_null(text: Option[String]) -> String {
+    match text {
+        Some(found) => std.json.quote(found),
+        None => "null",
+    }
+}
+
+fn fields(c: Contract) -> List[(String, String)] {
+    [
+        ("compiler", quoted(c.compiler)),
+        ("workspace", quoted(c.asked.workspace)),
+        ("package", quoted(c.asked.package)),
+        ("member", quoted(c.asked.member)),
+        (
+            "options",
+            array(
+                c.asked.options,
+                scoped fn(row: (String, Option[String])) -> String {
+                    "[\(quoted(row.0)),\(quoted_or_null(row.1))]"
+                },
+            ),
+        ),
+        ("target", quoted(c.target)),
+        ("target_cpu", quoted(c.target_cpu)),
+        ("profile", quoted(c.profile)),
+        ("disabled_passes", array(c.disabled_passes, quoted)),
+        (
+            "packages",
+            array(
+                c.packages,
+                scoped fn(p: Package) -> String {
+                    "{\"id\":\(quoted(p.id)),\"version\":\(quoted(p.version)),\"from\":\(quoted(p.from)),\"root\":\(quoted_or_null(p.root)),\"dependencies\":\(array(p.dependencies, quoted))}"
+                },
+            ),
+        ),
+        ("grants", array(c.grants, quoted)),
+        ("lock", quoted(c.lock)),
+        (
+            "files",
+            array(
+                c.files,
+                scoped fn(f: File) -> String {
+                    "{\"path\":\(quoted(f.path)),\"bytes\":\(f.size),\"sha256\":\(quoted(f.sha256))}"
+                },
+            ),
+        ),
+    ]
+}
+
+fn contract_text(c: Contract) -> String {
+    let mut out = "{"
+    for (name, value) in fields(c) {
+        if string.byte_len(out) != 1 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\"\(name)\":\(value)")
+    }
+    string.push(mut out, "}")
+    out
+}
+
+/// The first field of the recorded contract that is not what `derived` has there.
+pub fn difference(recorded: String, derived: Contract) -> Option[String] {
+    let mut at = 1u64
+    for (name, value) in fields(derived) {
+        let want = "\"\(name)\":\(value)"
+        let end = at + string.byte_len(want)
+        if end > string.byte_len(recorded)
+            || list.slice(string.as_bytes(recorded), at, end) != string.as_bytes(want) {
+            return Some(clone(name))
+        }
+        at = end + 1
+    }
+    if recorded != contract_text(derived) {
+        return Some("contract")
+    }
+    None
+}
+
+pub fn seal(contract: Contract, capture: Bytes) -> Bytes {
+    let mut body = clone(string.as_bytes(contract_text(contract)))
+    list.push(mut body, b'\n')
+    list.append(mut body, capture)
+    sealed_as(VERSION, body)
+}
+
+fn sealed_as(version: String, body: Bytes) -> Bytes {
+    let mut out = clone(string.as_bytes("\(FAMILY)\(version) \(std.sha256.hex(body))\n"))
+    list.append(mut out, body)
+    out
+}
+
+fn line_end(raw: Bytes, from: u64) -> Option[u64] {
+    std.list.find_byte2(raw, from, list.len(raw), b'\n', b'\n')
+}
+
+/// Reads a request that `seal` wrote.
+pub fn open(raw: Bytes) -> Result[Sealed, String] {
+    let foreign = "it is not a build replay request"
+    let Some(end) = line_end(raw, 0) else {
+        return Error(foreign)
+    }
+    let Some(line) = string.view_utf8(list.slice(raw, 0, end)) else {
+        return Error(foreign)
+    }
+    let Some(named) = string.strip_prefix(line, FAMILY) else {
+        return Error(foreign)
+    }
+    let Some((version, digest)) = string.split_once(named, " ") else {
+        return Error(foreign)
+    }
+    if version != VERSION {
+        return Error("it has version \(version), and this toolchain reads version \(VERSION)")
+    }
+    let body = list.slice(raw, end + 1, list.len(raw))
+    if std.sha256.hex(body) != digest {
+        return Error("it is damaged: its bytes do not have the SHA-256 it names")
+    }
+    let malformed = "its contract is malformed"
+    let Some(split) = line_end(body, 0) else {
+        return Error(malformed)
+    }
+    let Some(contract) = string.view_utf8(list.slice(body, 0, split)) else {
+        return Error(malformed)
+    }
+    let (take compiler, take asked) = read_asked(contract) ?=> |_| clone(malformed)
+    Ok(Sealed(
+        compiler: take compiler,
+        asked: take asked,
+        contract: clone(contract),
+        capture: clone(list.slice(body, split + 1, list.len(body))),
+    ))
+}
+
+fn read_asked(contract: String) -> Result[(String, Asked), ()] {
+    region r {
+        let doc = std.json.parse(r, contract) ?=> |_| ()
+        let text = scoped fn(name: String) -> Result[String, ()] {
+            let found = std.json.text_field(doc, name) ?=> |_| ()
+            Ok(clone(found))
+        }
+        let Some(Arr(rows)) = std.json.field(doc, "options") else {
+            return Error(())
+        }
+        let mut options: List[(String, Option[String])] = []
+        for row in rows {
+            let Arr(pair) = row else {
+                return Error(())
+            }
+            let (Some(first), Some(second)) = (indexed.get(pair, 0), indexed.get(pair, 1)) else {
+                return Error(())
+            }
+            let Some(flag) = std.json.as_text(first) else {
+                return Error(())
+            }
+            let value = match std.json.as_text(second) {
+                Some(found) => Some(clone(found)),
+                None => None,
+            }
+            list.push(mut options, (clone(flag), take value))
+        }
+        Ok((
+            text("compiler")?,
+            Asked(
+                workspace: text("workspace")?,
+                package: text("package")?,
+                member: text("member")?,
+                options: take options,
+            ),
+        ))
+    }
+}

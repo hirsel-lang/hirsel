@@ -1,0 +1,293 @@
+// The oracle of a replay is a plain build of the same files, by the same kit.
+const WORKSPACE: String = "pkg_v1.Workspace(members: [\"app\", \"lib\"])\n"
+
+const MAIN: String =
+    #|pub fn main(out: Stdout) -> Result[(), WriteError] waits {
+    #|    stdout.write(out, "\(leaf.word()) \(lib.word()) \(json.version())\n")
+    #|}
+    #|
+
+fn word(text: String) -> String {
+    "pub fn word() -> String { \"\(text)\" }\n"
+}
+
+fn app(grants: String, dependencies: String) -> String {
+    "pkg_v1.Package(name: \"local/app\", version: \"1.2.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\"), (\"leaf.hirsel\", \"leaf\")], dependencies: [\(dependencies)], program: Some(Program(grants: Some([\(grants)]))))\n"
+}
+
+fn workspace(s: cli.Site) waits {
+    package_files.json_archives(s)
+    cli.put(s, "w/hirsel.hdata", WORKSPACE)
+    let json = package_files.published(
+        "json",
+        "fixture.test/json",
+        package_files.X,
+        "Archive(\"jx.hpkg\")",
+    )
+    let lib = package_files.path("lib", "local/lib", "../lib")
+    cli.put(s, "w/app/hirsel.hdata", app("Stdout", "\(json), \(lib)"))
+    cli.put(s, "w/app/main.hirsel", MAIN)
+    cli.put(s, "w/app/leaf.hirsel", word("leaf"))
+    package_files.duplicate(s, "jx.hpkg", "w/app/jx.hpkg")
+    cli.put(s, "w/lib/hirsel.hdata", package_files.manifest("local/lib", "1.0.0", "lib", ""))
+    cli.put(s, "w/lib/lib.hirsel", word("lib"))
+}
+
+fn accepted(s: cli.Site, profile: String, line: String) waits {
+    let ran = cli.run_as(s, profile, line)
+    if ran.status != 0 {
+        fail("\(line) exited \(ran.status)\n\(ran.out)\(ran.err)")
+    }
+}
+
+fn refused(s: cli.Site, name: String, line: String, want: String) waits {
+    let ran = cli.run_as(s, "alone", "\(line) -o none")
+    if ran.status == 0 {
+        fail("\(name) was accepted")
+    }
+    cli.contains(name, "\(ran.out)\(ran.err)", want)
+    cli.absent(s, "none")
+}
+
+fn identical(label: String, got: Bytes, want: Bytes) {
+    if got != want {
+        fail("\(label): \(list.len(got)) bytes differ from the \(list.len(want)) wanted")
+    }
+}
+
+/// bug: A replay reads a manifest, lock, source or archive of the workspace, needs the builder's
+/// cache, or compiles something else than the build it was recorded from.
+@test
+fn a_replay_makes_the_recorded_build_whatever_became_of_the_workspace(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "replay-request")
+    workspace(s)
+    accepted(s, "hirsel", "build w/app --package-store packages -o plain")
+    let plain = cli.get_bytes(s, "plain")
+    let record = "build w/app --package-store packages --replay-request-out"
+    accepted(s, "hirsel", "\(record) first -o recorded")
+    identical("the recorded build", cli.get_bytes(s, "recorded"), plain)
+    accepted(s, "hirsel", "\(record) second -o recorded")
+    let request = cli.get_bytes(s, "first")
+    identical("a second request", cli.get_bytes(s, "second"), request)
+
+    let empty = cli.site(root, x, "replay-request-empty")
+    cli.put_bytes(empty, "request", request)
+    accepted(empty, "alone", "build --replay-request request -o again")
+    identical("a replay without the workspace", cli.get_bytes(empty, "again"), plain)
+
+    cli.put(s, "w/app/leaf.hirsel", word("edited"))
+    accepted(s, "hirsel", "build w/app --package-store packages -o edited")
+    if cli.get_bytes(s, "edited") == plain {
+        fail("the edit does not change the build")
+    }
+    cli.put(s, "w/lib/hirsel.hdata", "not a manifest")
+    cli.put(s, "w/lib/lib.hirsel", "not a module")
+    for path in ["w/hirsel.hdata", "w/hirsel.lock", "w/app/hirsel.hdata", "w/app/jx.hpkg"] {
+        cli.remove(s, path)
+    }
+    accepted(s, "hirsel", "build --replay-request first -o again")
+    identical("a replay after edits", cli.get_bytes(s, "again"), plain)
+}
+
+type Request {
+    contract: String,
+    capture: Bytes,
+}
+
+fn opened(raw: Bytes) -> Request {
+    let mut ends: List[u64] = []
+    for at in 0u64 .. list.len(raw) {
+        if raw[at] == b'\n' {
+            list.push(mut ends, at)
+            if list.len(ends) == 2 {
+                break
+            }
+        }
+    }
+    let Ok(contract) = string.from_utf8(clone(list.slice(raw, ends[0] + 1, ends[1]))) else {
+        fail("the contract is not UTF-8")
+    }
+    Request(contract: contract, capture: clone(list.slice(raw, ends[1] + 1, list.len(raw))))
+}
+
+// A request with the digest that its bytes have, so only its contract can refuse it.
+fn sealed(r: Request) -> Bytes {
+    let mut body = clone(string.as_bytes("\(r.contract)\n"))
+    list.append(mut body, r.capture)
+    let mut out = clone(string.as_bytes("hirsel.build.replay.v1 \(std.sha256.hex(body))\n"))
+    list.append(mut out, body)
+    out
+}
+
+// Where the data of the capture's entry `path` lies.
+fn entry(capture: Bytes, path: String) -> (u64, u64) {
+    let mut at = 0u64
+    while at < list.len(capture) {
+        let name = at + 4 + int.widen::[u32, u64](list.word_le::[u32](capture, at))
+        let end = name + 4 + int.widen::[u32, u64](list.word_le::[u32](capture, name))
+        if list.slice(capture, at + 4, name) == string.as_bytes(path) {
+            return (name + 4, end)
+        }
+        at = end
+    }
+    fail("the capture has no \(path)")
+}
+
+// Puts `to` in place of `from`, which is as long, in one entry, and that entry's new digest in the
+// contract.
+fn forged(r: Request, path: String, from: Bytes, to: Bytes) -> Request {
+    let (start, end) = entry(r.capture, path)
+    let before = std.sha256.hex(list.slice(r.capture, start, end))
+    let mut capture = clone(r.capture)
+    let n = list.len(from)
+    let mut found = false
+    for at in start .. end - n + 1 {
+        if list.slice(r.capture, at, at + n) == from {
+            for i in 0u64 .. n {
+                capture[at + i] = to[i]
+            }
+            found = true
+            break
+        }
+    }
+    if !found {
+        fail("\(path) does not hold what the law changes")
+    }
+    let after = std.sha256.hex(list.slice(capture, start, end))
+    Request(contract: cli.replace_all(r.contract, before, after), capture)
+}
+
+fn said(r: Request, from: String, to: String) -> Request {
+    cli.contains("the contract", r.contract, from)
+    Request(contract: cli.replace_all(r.contract, from, to), capture: clone(r.capture))
+}
+
+/// Every request here but the damaged one has the digest of its bytes.
+/// bug: A replay trusts its request, and builds from manifests that the lock does not match, from a
+/// package that is not the pinned one, or under grants and settings that the request misstates.
+@test
+fn a_replay_refuses_a_request_whose_contract_its_capture_does_not_keep(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "replay-request-forged")
+    workspace(s)
+    accepted(
+        s,
+        "hirsel",
+        "build w/app --package-store packages --replay-request-out request -o built",
+    )
+    let raw = cli.get_bytes(s, "request")
+    let r = opened(raw)
+    identical("the resealed request", sealed(r), raw)
+
+    let manifest = "app/hirsel.hdata"
+    let archive = "@store/\(string.slice(package_files.X, 7, 71))"
+    let x_root = string.as_bytes(package_files.X)
+    let y_root = string.as_bytes(package_files.Y)
+    let mut extra = clone(r)
+    list.append(mut extra.capture, b"\x01\x00\x00\x00z\x00\x00\x00\x00")
+    let mut cut = clone(r)
+    let (last, _) = entry(r.capture, "lib/lib.hirsel")
+    list.truncate(mut cut.capture, last - 22)
+    let mut damaged = clone(raw)
+    damaged[list.len(raw) - 1] ^= 1
+    let mut later = clone(raw)
+    later[21] = b'2'
+    let rows: List[
+        (String, Bytes, String),
+    ] = [
+        ("damaged", take damaged, "it is damaged"),
+        ("later version", take later, "it has version 2"),
+        ("manifest version", sealed(forged(r, manifest, b"1.2.0", b"1.2.1")), "hirsel.lock"),
+        ("lock version", sealed(forged(r, "hirsel.lock", b"1.2.0", b"1.2.1")), "hirsel.lock"),
+        ("lock pin", sealed(forged(r, "hirsel.lock", x_root, y_root)), "hirsel.lock"),
+        ("manifest pin", sealed(forged(r, manifest, x_root, y_root)), "hirsel.lock"),
+        (
+            "both pins",
+            sealed(forged(forged(r, manifest, x_root, y_root), "hirsel.lock", x_root, y_root)),
+            "@store/",
+        ),
+        (
+            "archived source",
+            sealed(forged(r, archive, b"{ 1u64 }", b"{ 7u64 }")),
+            string.from(string.slice(package_files.X, 7, 71)),
+        ),
+        ("grants", sealed(forged(r, manifest, b"[Stdout]", b"[Stderr]")), "its grants is not"),
+        (
+            "source",
+            sealed(Request(
+                contract: clone(r.contract),
+                capture: clone(forged(r, "lib/lib.hirsel", b"\"lib\"", b"\"bil\"").capture),
+            )),
+            "its files is not",
+        ),
+        (
+            "target cpu",
+            sealed(said(r, "\"target_cpu\":\"baseline\"", "\"target_cpu\":\"x86-64-v3\"")),
+            "its target_cpu is not",
+        ),
+        (
+            "profile",
+            sealed(said(r, "\"options\":[]", "\"options\":[[\"--release\",null]]")),
+            "its ",
+        ),
+        (
+            "authority",
+            sealed(said(r, "\"options\":[]", "\"options\":[[\"--grant\",\"Exec=host\"]]")),
+            "may not carry --grant",
+        ),
+        ("extra entry", sealed(extra), "an entry that its manifests do not name"),
+        ("missing entry", sealed(cut), "the capture lacks lib/lib.hirsel"),
+    ]
+    for (name, forgery, want) in rows {
+        cli.put_bytes(s, "forged", forgery)
+        refused(s, name, "build --replay-request forged", want)
+    }
+    refused(s, "missing", "build --replay-request nowhere", "cannot read nowhere")
+}
+
+/// bug: A request carries the approval of the build it was recorded from, so whoever replays it
+/// starts a program with their full access that they never allowed, or a policy file that the
+/// request does not hold decides what its program may start.
+@test
+fn a_replay_asks_for_the_authority_its_program_declares(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "replay-request-grants")
+    cli.put(s, "app/hirsel.hdata", app("HostExec, Stdout", ""))
+    cli.put(
+        s,
+        "app/main.hirsel",
+        "pub fn main(_h: HostExec, _out: Stdout) -> Result[(), Exit] { Ok(()) }\n",
+    )
+    cli.put(s, "app/leaf.hirsel", word("leaf"))
+    let record = "build app --package-store packages --replay-request-out request"
+    let approval = asked(cli.run_as(s, "hirsel", "\(record) -o built"))
+    cli.absent(s, "request")
+    accepted(s, "hirsel", "\(record) -o built --approve \(approval)")
+
+    let empty = cli.site(root, x, "replay-request-grants-empty")
+    cli.put_bytes(empty, "request", cli.get_bytes(s, "request"))
+    let replay = "build --replay-request request"
+    refused(empty, "unapproved", replay, "--replay-request request")
+    cli.same("what a replay asks", asked(cli.run_as(empty, "alone", replay)), approval)
+    accepted(empty, "alone", "\(replay) -o again --approve \(approval)")
+    identical("the approved replay", cli.get_bytes(empty, "again"), cli.get_bytes(s, "built"))
+
+    cli.put(s, "app/hirsel.hdata", app("Exec(policy: \"p.hdata\", profiles: [\"sh\"]), Stdout", ""))
+    cli.put(
+        s,
+        "app/main.hirsel",
+        "pub fn main(_e: Exec, _out: Stdout) -> Result[(), Exit] { Ok(()) }\n",
+    )
+    cli.put(
+        s,
+        "p.hdata",
+        "exec_v1.Policy(profiles: [(\"sh\", Profile(image: \"/bin/sh\", argv0: \"sh\", args: [[Rest]], env: [], dirs: [(\"work\", \"/tmp\")]))])\n",
+    )
+    let policy = asked(cli.run_as(s, "alone", "\(record) -o none"))
+    refused(s, "Exec policy", "\(record) --approve \(policy)", "Exec policy is a file")
+}
+
+fn asked(ran: cli.Ran) -> String {
+    let Some((_, rest)) = string.rsplit_once(ran.err, " --approve ") else {
+        fail("asked for no approval:\n\(ran.out)\(ran.err)")
+    }
+    string.from(string.slice(rest, 0, 71))
+}

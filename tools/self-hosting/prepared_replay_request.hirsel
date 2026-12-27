@@ -1,0 +1,560 @@
+// `hirsel build --replay-request-out` writes the one capture that the build compiled, and
+// `--replay-request` compiles that capture. Both hold it to the same rules, so a request whose
+// manifests, lock, pins or grants would not build is neither written nor replayed.
+
+/// A build that a replay request describes, checked and not yet approved.
+pub type Replay {
+    request: parse.Request,
+    member: String,
+    /// The manifest of the package, as the request holds it.
+    manifest: Bytes,
+    launcher: prepared_run.Launcher,
+    planned: Planned,
+}
+
+type ReplayPlace {
+    dir: Dir,
+    member: String,
+    // From the working directory to the workspace, empty when they are one.
+    workspace: String,
+}
+
+fn replay_refused(json: bool, message: String) -> render.Output {
+    render.refusal_output(
+        json,
+        "build",
+        "execute",
+        Class(Blocked()),
+        "replay_request",
+        message,
+        None,
+    )
+}
+
+fn replay_reason(o: render.Output) -> String {
+    render.bare_reason(o.err)
+}
+
+fn member_manifest(member: String) -> String {
+    if member == "." {
+        "hirsel.hdata"
+    } else {
+        "\(member)/hirsel.hdata"
+    }
+}
+
+fn captured_bytes(capture: Bytes, path: String) -> Option[Bytes] {
+    let mut at = 0u64
+    while at < list.len(capture) {
+        let (name, from, next) = captured_header(capture, at)?
+        if name == path {
+            return Some(clone(list.slice(capture, from, next)))
+        }
+        at = next
+    }
+    None
+}
+
+/// Refuses a build that no replay request can describe.
+pub fn recordable(
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[(), render.Output] {
+    if !parse.has_option(commands, request, "--replay-request-out") {
+        return Ok(())
+    }
+    let _ = replay_request.carried(commands, request)
+        ?=> |why| compiler_flags_core.invalid_output(
+            "build",
+            "execute",
+            parse.has_option(commands, request, "--json"),
+            Some("request"),
+            why,
+        )
+    Ok(())
+}
+
+// Plans the sealed bytes as `capture_from` planned the workspace. The planner checks the manifests
+// and the lock against each other and names every entry, so an entry it did not ask for, in the
+// order it asked, is refused. A toolchain package must be the installed one.
+fn sealed_plan(
+    launcher: prepared_run.Launcher,
+    member: String,
+    capture: Bytes,
+) -> Result[Planned, String] waits {
+    let release = generation_platform.release()
+    let mut contents: Map[String, Bytes] = map.new()
+    let mut diagnostic: Option[diagnostic.Diagnostic] = None
+    let mut rounds: List[(u64, check.CapturePlan)] = []
+    let mut standard = false
+    let mut at = sealed_entry(capture, 0, "hirsel.hdata")?
+    admitted(clone(list.slice(capture, 0, at)), 0, release) ?=> |o| replay_reason(o)
+    for sources in [false, true] {
+        let from = at
+        let plan = driver_call.plan_paths(
+            member,
+            driver_call.Production,
+            sources,
+            clone(list.slice(capture, 0, from)),
+            mut diagnostic,
+        )
+            ?=> |o| replay_reason(o)
+        if plan.sources != sources {
+            return Error("unexpected capture phase")
+        }
+        if !list.is_empty(plan.guest_members) {
+            return Error("the package ships a guest image, which a replay request cannot hold")
+        }
+        if !sources && list.is_empty(plan.paths) {
+            at = sealed_entry(capture, at, "hirsel.lock")?
+        }
+        for path in plan.paths {
+            if let Some(id) = string.strip_prefix(path, "@toolchain/") {
+                let mut installed: Bytes = []
+                capture_toolchain(
+                    driver_call.open_toolchain_packages(launcher),
+                    clone(id),
+                    release,
+                    mut installed,
+                    mut contents,
+                )
+                    ?=> |o| replay_reason(o)
+                let end = at + list.len(installed)
+                if end > list.len(capture) || list.slice(capture, at, end) != installed {
+                    return Error("toolchain package \(id) is not the one of this toolchain")
+                }
+                at = end
+            }
+        }
+        for path in plan.paths {
+            if !string.starts_with(path, "@toolchain/") && !string.starts_with(path, "@archive/") {
+                at = sealed_entry(capture, at, path)?
+            }
+        }
+        admitted(clone(list.slice(capture, 0, at)), from, release) ?=> |o| replay_reason(o)
+        standard = plan.standard
+        list.push(mut rounds, (from, take plan))
+    }
+    if at != list.len(capture) {
+        return Error("the capture has an entry that its manifests do not name")
+    }
+    Ok(Planned(
+        hashes: map.new(),
+        capture: clone(capture),
+        standard: standard || check.needs_std_source(capture),
+        rounds: take rounds,
+    ))
+}
+
+// The end of the entry at `at`, which must be `path`.
+fn sealed_entry(capture: Bytes, at: u64, path: String) -> Result[u64, String] {
+    if at < list.len(capture) {
+        if let Some((name, _, next)) = captured_header(capture, at) {
+            if name == path {
+                return Ok(next)
+            }
+            return Error("the capture has \(name) where its manifests name \(path)")
+        }
+    }
+    Error("the capture lacks \(path)")
+}
+
+// Derives the contract from the sealed bytes and the build's native plan. Reading the member checks
+// every package against its pin in the lock.
+fn sealed_contract(
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    planned: Planned,
+    asked: replay_request.Asked,
+    native: compiler_flags_core.NativePlan,
+) -> Result[replay_request.Contract, String] waits {
+    let capture = view planned.capture
+    let library = standard(t, planned.standard) ?=> |o| replay_reason(o)
+    let input = check.member_input(capture, asked.member, library)?
+    if !list.is_empty(input.foreign) {
+        return Error("the package uses foreign code, whose objects a replay request cannot hold")
+    }
+    if input.bindings.exec != None {
+        return Error("the program's Exec policy is a file, which a replay request cannot hold")
+    }
+    let resolved = captured_native(capture, asked.member, native, "build", false)
+        ?=> |o| replay_reason(o)
+    let Some(lock) = captured_bytes(capture, "hirsel.lock") else {
+        return Error("the workspace has no lock")
+    }
+    let Some(manifest) = captured_bytes(capture, member_manifest(asked.member)) else {
+        return Error("the capture lacks the manifest of \(asked.member)")
+    }
+    let mut packages: List[replay_request.Package] = []
+    for row in source.lock.read(lock)? {
+        list.push(
+            mut packages,
+            replay_request.Package(
+                id: clone(row.id),
+                version: clone(row.version),
+                from: source.lock.display(row),
+                root: match row.root {
+                    Some(root) => Some(source.lock.root_display(root)),
+                    None => None,
+                },
+                dependencies: clone(row.edges),
+            ),
+        )
+    }
+    let mut files: List[replay_request.File] = []
+    let mut at = 0u64
+    while at < list.len(capture) {
+        let Some((take path, data, next)) = captured_file(capture, at) else {
+            return Error("the capture is malformed")
+        }
+        let size = list.len(data)
+        list.push(
+            mut files,
+            replay_request.File(path: take path, size: size, sha256: std.sha256.hex(data)),
+        )
+        at = next
+    }
+    Ok(replay_request.Contract(
+        compiler: std.hex.encode(prepared_run.compiler_digest(launcher)),
+        asked: clone(asked),
+        target: clone(compiler_flags_core.native_triple(resolved)),
+        target_cpu: match resolved.cpu {
+            Baseline => "baseline",
+            X64V3 => "x86-64-v3",
+        },
+        profile: if compiler_flags_core.native_is_release(resolved) {
+            "release"
+        } else {
+            "dev"
+        },
+        disabled_passes: clone(resolved.disabled_passes),
+        packages: take packages,
+        grants: manifest_grants(manifest)?,
+        lock: std.sha256.hex(lock),
+        files: take files,
+    ))
+}
+
+// The grants of the program that a package's manifest declares, as a review spells them.
+fn manifest_grants(manifest: Bytes) -> Result[List[String], String] {
+    let doc = source.hdata.read(clone(manifest), source.hdata.limits())
+        ?=> |_| "the package's manifest is malformed"
+    let mut node = source.hdata.root()
+    for name in ["root_package", "program", "grants"] {
+        let found = source.hdata.field(doc, node, name)
+            ?=> |_| "the package's manifest is malformed"
+        match found {
+            Some(held) => {
+                node = option.unwrap_or(source.app_manifest.some_value(doc, held), held)
+            },
+            None if name == "root_package" => {},
+            None => return Ok([]),
+        }
+    }
+    let rows = source.hdata.node(doc, node)
+    let mut out: List[String] = []
+    if rows.kind == source.hdata.LIST {
+        for i in 0u32 .. rows.count {
+            list.push(mut out, check.grant_text(doc, source.hdata.child(doc, node, i))?)
+        }
+    }
+    Ok(take out)
+}
+
+fn replay_place(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[ReplayPlace, render.Output] waits {
+    let json = parse.has_option(commands, request, "--json")
+    let given = option.unwrap_or(clone(request.positional), ".")
+    let absent = "\(given) is not a package directory with a hirsel.hdata"
+    let Some(selected) = member(request) else {
+        return Error(replay_refused(json, absent))
+    }
+    let here = is_root(given)
+    let base = if here {
+        ""
+    } else {
+        clone(selected)
+    }
+    let limit = workspace_limit(d, commands, request) ?=> |why| replay_refused(json, why)
+    let dir = open_operand(d, selected) ?=> |_| replay_refused(json, absent)
+    let mut raw: Bytes = []
+    std.file.read_bounded(dir, mut raw, "hirsel.hdata", source.hdata.limits().bytes)
+        ?=> |_| replay_refused(json, absent)
+    match select_workspace(d, dir, base, raw, limit)? {
+        OwnWorkspace(
+            names,
+        ) if !list.contains(
+            names,
+            ".",
+        ) => return Error(workspace_root_refusal("build", "execute", json, selected, names)),
+        PackageIn(Some((root, name, up))) => {
+            let mut workspace = clone(up)
+            if let (
+                Ok(first),
+                Ok(second),
+            ) = (driver_call.stat_dir(d, "."), driver_call.stat_dir(root, ".")) {
+                if first == second {
+                    workspace = ""
+                }
+            }
+            return Ok(ReplayPlace(dir: root, member: clone(name), workspace: take workspace))
+        },
+        OwnWorkspace(_) | PackageIn(None) => {},
+    }
+    Ok(ReplayPlace(dir, member: ".", workspace: take base))
+}
+
+fn replay_launcher(
+    launcher: prepared_run.Launcher,
+    asked: replay_request.Asked,
+) -> prepared_run.Launcher {
+    if string.is_empty(asked.workspace) {
+        return clone(launcher)
+    }
+    let base = if is_root(asked.package) {
+        ""
+    } else {
+        clone(asked.package)
+    }
+    prepared_run.within(launcher, asked.workspace, asked.member, base)
+}
+
+fn replay_goal(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[Goal, render.Output] {
+    let Some(
+        take chosen,
+    ) = goal(
+        d,
+        commands,
+        request,
+        check.ENTRY_CHARGE,
+        prepared_run.host_triple(),
+        scoped fn(spec: String) -> bool {
+            check.test_credential_flag(spec)
+        },
+    ) else {
+        return Error(render.unserved_for("build", parse.has_option(commands, request, "--json")))
+    }
+    if let InvalidGoal(refused) = view chosen {
+        return Error(clone(refused))
+    }
+    Ok(take chosen)
+}
+
+fn compile_sealed(
+    d: Dir,
+    dir: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    located: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    chosen: Goal,
+    member: String,
+    planned: Planned,
+    take remotes: driver_call.Remotes,
+) -> Result[Emission, render.Output] waits {
+    let json = parse.has_option(commands, request, "--json")
+    let store = compiler_flags_core.request_store(commands, request)
+        ?=> |why| compiler_flags_core.invalid_output("build", "execute", json, Some("request"), why)
+    let mut cache = driver_call.NoStore
+    if let Some(path) = view store {
+        let db = prepared_run.request_store(launcher, path)
+            ?=> |why| replay_refused(json, "--store \(path): \(why)")
+        cache = driver_call.PublicationStore(take db, take remotes)
+    } else {
+        let mode = if parse.has_option(commands, request, "--no-cache-write") {
+            prepared_run.ReadSaved
+        } else {
+            prepared_run.SaveResults
+        }
+        match prepared_run.build_store(d, launcher, mode) {
+            prepared_run.StoreOpened(take db) => {
+                cache = driver_call.DefaultStore(take db, take remotes)
+            },
+            prepared_run.StoreAbsent | prepared_run.StoreUnavailable(_) => {},
+            prepared_run.StoreForeign(why) => return Error(replay_refused(json, why)),
+        }
+    }
+    driver_call.claim_forced(cache) ?=> |why| replay_refused(json, why)
+    let mut seen: Option[SeenDiagnostics] = None
+    match compile_planned(dir, t, located, member, chosen, planned, None, mut cache, mut seen) {
+        Emitted(take emission) => Ok(take emission),
+        Shown(take shown) => Error(take shown),
+        Handed(_) => Error(failed("expected an executable build")),
+    }
+}
+
+/// Builds the package that `request` names and seals what it compiled. `original` is the command
+/// line, and `request` is what is left of it once its program is approved.
+pub fn record_build(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    original: parse.Request,
+    request: parse.Request,
+    file: String,
+    mut note: String,
+) -> Result[(Emission, Bytes), render.Output] waits {
+    let json = parse.has_option(commands, request, "--json")
+    let refused = scoped fn(why: String) -> render.Output {
+        replay_refused(json, "cannot write a replay request: \(why)")
+    }
+    let options = replay_request.carried(commands, original) ?=> |why| refused(why)
+    let mut build = clone(request)
+    let mut kept: List[parse.Given] = []
+    for given in request.options {
+        if table.option_name(commands[request.command], given.option) != "--replay-request-out" {
+            list.push(mut kept, clone(given))
+        }
+    }
+    build.options = take kept
+    let chosen = replay_goal(d, commands, build)?
+    let Build(_, _, opts) = view chosen else {
+        return Error(failed("expected an executable build"))
+    }
+    if compiler_flags_core.normalize_rel(opts.output) == compiler_flags_core.normalize_rel(file) {
+        return Error(refused("\(file) is the build's output"))
+    }
+    if let Some(given) = view build.positional && escapes(given) {
+        return Error(refused("package path \(given) escapes the workspace"))
+    }
+    note = commit_lock(d, launcher, commands, build)?
+    let place = replay_place(d, commands, build)?
+    let asked = replay_request.Asked(
+        workspace: clone(place.workspace),
+        package: option.unwrap_or(clone(build.positional), "."),
+        member: clone(place.member),
+        options: take options,
+    )
+    let located = replay_launcher(launcher, asked)
+    let mut diagnostic: Option[diagnostic.Diagnostic] = None
+    let planned = match plan(
+        place.dir,
+        located,
+        place.member,
+        driver_call.Production,
+        opts.packages,
+        None,
+        mut diagnostic,
+    ) {
+        Ok(take found) => take found,
+        Error(take o) => return Error(
+            if json {
+                json_plan_error("build", "execute", take diagnostic, take o)
+            } else {
+                placed(located, o)
+            },
+        ),
+    }
+    let sealed = sealed_plan(launcher, place.member, planned.capture) ?=> |why| refused(why)
+    let contract = sealed_contract(t, launcher, sealed, asked, opts.native) ?=> |why| refused(why)
+    let remotes = driver_call.remotes(launcher, commands, build) ?=> |why| refused(why)
+    let emission = compile_sealed(
+        d,
+        place.dir,
+        t,
+        launcher,
+        located,
+        commands,
+        build,
+        chosen,
+        place.member,
+        planned,
+        take remotes,
+    )?
+    let raw = replay_request.seal(contract, planned.capture)
+    if list.len(raw) > replay_request.LIMIT {
+        return Error(refused("it would have more than \(replay_request.LIMIT) bytes"))
+    }
+    Ok((take emission, take raw))
+}
+
+/// Reads the replay request `file` and holds it to its contract. Nothing of the workspace is read.
+pub fn open_replay(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    file: String,
+) -> Result[Replay, render.Output] waits {
+    let json = parse.has_option(commands, request, "--json")
+    let refused = scoped fn(why: String) -> render.Output {
+        replay_refused(json, "replay request \(file): \(why)")
+    }
+    let invalid = scoped fn(why: String) -> render.Output {
+        compiler_flags_core.invalid_output("build", "execute", json, Some("request"), why)
+    }
+    let raw = compiler_flags_cli.read_any_file(d, file, replay_request.LIMIT)
+        ?=> |why| replay_refused(json, why)
+    let sealed = replay_request.open(raw) ?=> |why| refused(why)
+    let toolchain = std.hex.encode(prepared_run.compiler_digest(launcher))
+    if sealed.compiler != toolchain {
+        return Error(refused(
+            "toolchain \(sealed.compiler) recorded it, and this is toolchain \(toolchain)",
+        ))
+    }
+    let mut build = replay_request.replayed(commands, request, sealed.asked) ?=> |why| invalid(why)
+    if escapes(sealed.asked.package) {
+        return Error(refused("package path \(sealed.asked.package) escapes the workspace"))
+    }
+    let native = driver_call.resolve_build(d, t, commands, build, prepared_run.host_triple())
+        ?=> |why| invalid(why)
+    let planned = sealed_plan(launcher, sealed.asked.member, sealed.capture) ?=> |why| refused(why)
+    let contract = sealed_contract(t, launcher, planned, sealed.asked, native)
+        ?=> |why| refused(why)
+    if let Some(name) = replay_request.difference(sealed.contract, contract) {
+        return Error(refused("its \(name) is not what its capture and options give"))
+    }
+    let Some(
+        take manifest,
+    ) = captured_bytes(sealed.capture, member_manifest(sealed.asked.member)) else {
+        return Error(refused("the capture lacks the package's manifest"))
+    }
+    build.native = Some(take native)
+    Ok(Replay(
+        request: take build,
+        member: clone(sealed.asked.member),
+        manifest: take manifest,
+        launcher: replay_launcher(launcher, sealed.asked),
+        planned: take planned,
+    ))
+}
+
+/// Builds what `replay` holds. `request` is its request with the approval of its program.
+pub fn replay_build(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    replay: Replay,
+    request: parse.Request,
+) -> Result[Emission, render.Output] waits {
+    let chosen = replay_goal(d, commands, request)?
+    compile_sealed(
+        d,
+        d,
+        t,
+        launcher,
+        replay.launcher,
+        commands,
+        request,
+        chosen,
+        replay.member,
+        replay.planned,
+        driver_call.Linked(
+            release: None,
+            depot: None,
+            trust: [],
+            pin: prepared_run.writer_identity(),
+        ),
+    )
+}
