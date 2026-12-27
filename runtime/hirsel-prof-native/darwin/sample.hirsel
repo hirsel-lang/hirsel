@@ -68,11 +68,25 @@ pub fn hirsel_core_prof_now(buf: u64) -> u64 noalloc {
     }
 }
 
+// PROC_PIDREGIONINFO returns the region containing the PC or the next one.
+@private_kernel
+fn prof_mapping(pid: u64, pc: u64) -> u64 noalloc {
+    let info = rt.stack_alloc(96, 8)
+    if hirsel_core_host_proc_pidinfo(pid, 7, pc, info, 96) != 96 {
+        0
+    } else {
+        let start = rt.load64(info + 80)
+        if pc < start { prof_unmapped() }
+        else if pc - start < rt.load64(info + 88) { prof_mapped() }
+        else { 0 }
+    }
+}
+
 // 128-byte records are protected by the ring mutex, including during
 // publication of a snapshot. The caller owns the sampled pthread through
 // close. Only the owner may take a cooperative backtrace.
 @private_kernel
-fn prof_record(r: u64, pcs: u64, depth: u64) -> u64 noalloc {
+fn prof_record(r: u64, pcs: u64, depth: u64, ending: u64) -> u64 noalloc {
     let prof = rt.borrow_mut(DarwinProfRing, r)
     let scratch = rt.stack_alloc(8, 8)
     let mut rc = hirsel_core_host_pthread_mutex_lock(r + rt.offset_of(DarwinProfRing, mutex))
@@ -86,7 +100,9 @@ fn prof_record(r: u64, pcs: u64, depth: u64) -> u64 noalloc {
                 rc = 0 - 5
             } else {
                 rt.store64(p, when)
-                rt.store64(p + 8, depth)
+                rt.store32(p + 8, depth)
+                rt.store8(p + 12, ending)
+                rt.store8(p + 13, prof_mapping(prof.pid, rt.load64(pcs)))
                 rt.copy(p + 16, pcs, depth * 8)
                 if head >= capacity {
                     prof.lost = prof.lost + 1
@@ -104,12 +120,18 @@ fn prof_record(r: u64, pcs: u64, depth: u64) -> u64 noalloc {
 @private_kernel
 pub fn hirsel_core_prof_backtrace(r: u64) -> u64 noalloc {
     let prof = rt.borrow(DarwinProfRing, r)
-    let pcs = rt.stack_alloc(112, 8)
+    let pcs = rt.stack_alloc(120, 8)
     if prof.base == 0 || c.pthread_self() != prof.thread {
         0 - 22
     } else {
-        let n = c.backtrace(pcs, rt.i32(prof.depth))
-        prof_record(r, pcs, rt.u64(n))
+        let n = c.backtrace(pcs, rt.i32(prof.depth + 1))
+        if n <= 0i32 {
+            0 - 5
+        } else if rt.u64(n) > prof.depth {
+            prof_record(r, pcs, prof.depth, prof_truncated())
+        } else {
+            prof_record(r, pcs, rt.u64(n), prof_complete())
+        }
     }
 }
 
@@ -122,6 +144,7 @@ fn prof_unwind_fp(
     stack_top: u64,
     pcs: u64,
     max_depth: u64,
+    ending: u64,
 ) -> u64 noalloc {
     let limit = if max_depth == 0 {
         1
@@ -132,19 +155,27 @@ fn prof_unwind_fp(
     }
     rt.store64(pcs, pc & 0x0000ffffffffffff)
     let mut depth = 1
+    rt.store8(ending, 0)
     if stack_top > stack_low && stack_top - stack_low >= 16 && sp >= stack_low && sp <= stack_top {
         let bound = stack_top - 16
         let mut fp = first_fp
         let mut active = fp >= sp && fp <= bound && (fp & 15) == 0
-        while active && depth < limit {
+        while active {
             let next_fp = rt.load64(fp)
             let saved_lr = rt.load64(fp + 8) & 0x0000ffffffffffff
             if saved_lr == 0 {
+                rt.store8(ending, prof_complete())
+                active = false
+            } else if depth == limit {
+                rt.store8(ending, prof_truncated())
                 active = false
             } else {
                 rt.store64(pcs + depth * 8, saved_lr)
                 depth = depth + 1
-                if next_fp > fp && next_fp <= bound && (next_fp & 15) == 0 {
+                if next_fp == 0 {
+                    rt.store8(ending, prof_complete())
+                    active = false
+                } else if next_fp > fp && next_fp <= bound && (next_fp & 15) == 0 {
                     fp = next_fp
                 } else {
                     active = false
@@ -161,6 +192,7 @@ fn prof_sampler(r: u64) -> u64 noalloc {
     let e = rt.stack_alloc(32, 8)
     let state = rt.stack_alloc(280, 8)
     let pcs = rt.stack_alloc(112, 8)
+    let ending = rt.stack_alloc(8, 8)
     let stack_top = c.pthread_get_stackaddr_np(prof.thread)
     let stack_size = c.pthread_get_stacksize_np(prof.thread)
     let stack_low = if stack_top >= stack_size { stack_top - stack_size } else { 0 }
@@ -184,13 +216,14 @@ fn prof_sampler(r: u64) -> u64 noalloc {
                         stack_top,
                         pcs,
                         prof.depth,
+                        ending,
                     )
                 }
                 let resumed = c.thread_resume(port) == 0i32
                 if !resumed || depth == 0 {
                     rc = 0 - 5
                 } else {
-                    rc = prof_record(r, pcs, depth)
+                    rc = prof_record(r, pcs, depth, rt.load8(ending))
                 }
             }
         } else if n != 1 && n != 0 - 4 {
