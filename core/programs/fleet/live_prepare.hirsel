@@ -152,7 +152,14 @@ pub fn release_record(
 ) -> Result[(), MoveError] waits {
     let next = Release(record, activation)
     let row = match release_row(c, db, place)? {
-        None => ReleaseRow(current: take next, previous: None, attempt: 0, preparing: None, pending: None, refusal: None),
+        None => ReleaseRow(
+            current: take next,
+            previous: None,
+            attempt: 0,
+            preparing: None,
+            pending: None,
+            refusal: None,
+        ),
         Some(
             old,
         ) if old.current.record
@@ -161,8 +168,8 @@ pub fn release_record(
             previous: clone(old.previous),
             attempt: old.attempt,
             preparing: clone(old.preparing),
-                pending: clone(old.pending),
-                refusal: clone(old.refusal),
+            pending: clone(old.pending),
+            refusal: clone(old.refusal),
         ),
         Some(old) => match view old.preparing {
             None => ReleaseRow(
@@ -269,7 +276,10 @@ fn finish_first_pending(
     if incarnation != open.order.incarnation {
         return Ok(())
     }
-    let (take row, take order) = assignment_rows(
+    let (
+        take row,
+        take order,
+    ) = assignment_rows(
         c,
         d,
         db,
@@ -284,31 +294,77 @@ fn finish_first_pending(
         clone(command.core_allowances),
         None,
     )?
-    let env = (store.copy_env(d.tables), take order)
-    let (ticket, _) = commit_place(
+    let next = ReleaseRow(
+        current: clone(release.current),
+        previous: clone(release.previous),
+        attempt: release.attempt,
+        preparing: None,
+        pending: None,
+        refusal: None,
+    )
+    let env = (
+        store.copy_env(d.tables),
+        clone(order),
+        (store.copy_env(c.tables.releases), place, take next),
+    )
+    // One transaction: a controller that restarts must never assign the Place a second time.
+    let (
+        ticket,
+        _,
+    ) = commit_place(
         mut c,
         mut db,
         place,
         Put(clone(row)),
         env,
         fn(mut tx, e) -> Result[(), store.Error] {
-            put_delivery(mut tx, e.0, e.1)
+            put_delivery(mut tx, e.0, e.1)?
+            store.put(mut tx, e.2.0, e.2.1, clone(e.2.2))
         },
     )?
     store.durable(mut db, ticket) ?=> |_| Storage
-    put_hot_row(mut c, place, take row)
-    set_sent_at(mut c, place, 0)
-    let _ = observe(mut c, mut db, place)?
-    let next = ReleaseRow(
-        current: clone(release.current),
-        previous: clone(release.previous),
-        attempt: release.attempt,
-        preparing: clone(release.preparing),
-        pending: None,
-        refusal: None,
+    let _ = map.remove(mut c.prepares, place)
+    put_placed(mut c, mut db, place, take row, take order)
+}
+
+/// Starts the refused first placement of the Place again when its request is sent once more.
+fn retry_first(
+    mut c: Control,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    command: platform.operator.Placement,
+) -> Result[(), MoveError] waits {
+    let Some(release) = release_row(c, db, command.place)? else {
+        return Ok(())
+    }
+    if release.pending != Some(clone(command)) || map.contains(c.prepares, command.place) {
+        return Ok(())
+    }
+    let Some(row) = live_place_row(c, db, command.place)? else {
+        return Ok(())
+    }
+    let _ = prepare_start(mut c, mut db, hub, command.place, row.kernel.incumbent_node)?
+    Ok(())
+}
+
+/// Whether the host serves the Place. The row of a first placement names its host before that
+/// host has the release.
+fn holds_place(
+    c: Control,
+    db: store.Db,
+    place: u64,
+    row: PlaceRow,
+    node: u64,
+) -> Result[bool, MoveError] waits {
+    if row.kernel.incumbent_node != node {
+        return Ok(false)
+    }
+    Ok(
+        match release_row(c, db, place)? {
+            Some(release) => release.pending == None,
+            None => true,
+        },
     )
-    commit_release(mut c, mut db, place, next, None)?
-    prepare_done(mut c, mut db, place)
 }
 
 /// Asks `target` to prepare the Place's current release and returns the attempt. An open Prepare
@@ -338,7 +394,7 @@ pub fn prepare_start(
         return Error(InvalidRequest)
     }
     if let Some(mut held) = live_place_row(c, db, place)? {
-        if held.kernel.incumbent_node == target {
+        if holds_place(c, db, place, held, target)? {
             return Error(Busy)
         }
         let refusals = refusals_of(held)
@@ -645,7 +701,7 @@ fn prepare_step(
     open.sent_ns = std.order.max(now, 1u64)
     map.insert(mut c.prepares, place, clone(open))
     if let Some(row) = live_place_row(c, db, place)? {
-        if row.kernel.incumbent_node == order.node {
+        if holds_place(c, db, place, row, order.node)? {
             return prepare_done(mut c, mut db, place)
         }
         if !permitted_to(row, order.node)
@@ -704,7 +760,7 @@ fn drop_step(
     map.insert(mut c.drops, at, LiveDrop(drop: clone(drop), sent_ns: std.order.max(now, 1u64)))
     let (place, node) = at
     if let Some(row) = live_place_row(c, db, place)? {
-        if row.kernel.incumbent_node == node {
+        if holds_place(c, db, place, row, node)? {
             return forget_drop(mut c, mut db, at)
         }
         if permitted_to(row, node) {

@@ -424,6 +424,241 @@ fn fleet_co_move_waits_for_every_prepared_place(
     move_done(take cl)
 }
 
+/// Places `group` as a reviewed command does, which is what makes a first placement on another
+/// host wait for its release.
+fn place_reviewed(
+    mut cl: MoveCluster,
+    id: u8,
+    place: u64,
+    node: u64,
+    group: String,
+) -> live.OperatorAnswer waits {
+    let mut command = affinity_placement(id, place, Some(node), group, false, Process, None)
+    command
+        .review = Some(platform.operator.PlacementReview(
+        control: platform.operator.CatalogStore(hi: 1, lo: 2),
+        parent: list.new(),
+        digest: release_digest("review"),
+    ))
+    operator_ask(mut cl, PlaceCommand(take command))
+}
+
+fn register_release(mut cl: MoveCluster, version: u64, group: String, text: Option[String]) waits {
+    let admission: Option[Bytes] = match text {
+        Some(words) => {
+            let digest = release_digest(words)
+            Some(clone(bytebuf.view_inline(digest, 0, 32)))
+        },
+        None => None,
+    }
+    let row = platform.operator.RegistrationRow(
+        readers: None,
+        at: GroupRegistration(clone(group)),
+        version,
+        facts: Some(RegisteredGroup(1, None)),
+        admission: take admission,
+    )
+    relay_registration(mut cl, cl.clock, cl.random, row)
+}
+
+fn assigned(cl: MoveCluster, place: u64) -> Option[u64] {
+    for got in cl.orders1 {
+        if got.place == place {
+            return Some(got.order.incarnation)
+        }
+    }
+    None
+}
+
+@test
+fn fleet_first_placement_assigns_only_the_prepared_release(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    register_release(mut cl, 1, "a", None)
+    if let Deployed(..) = place_reviewed(mut cl, 1, 1, 1, "a") {
+        fail("a release without an admission record was placed")
+    }
+    register_release(mut cl, 2, "a", Some("first"))
+    let Deployed(1, 6) = place_reviewed(mut cl, 2, 1, 1, "a") else {
+        fail("the App deployed once more was not placed")
+    }
+    let first = wait_prepare(mut cl, 1)
+    assert(first == order_of(first, release_digest("first"), 6, 1))
+    another_controller(mut cl)
+    cl.deaf1 = true
+    restart_node1(mut cl, clock, random, 9)
+    cl.wires1 = list.new()
+    cl.deaf1 = false
+    let second = wait_prepare(mut cl, 2)
+    assert(second == order_of(first, first.record, 9, 2))
+    idle_until(mut cl, clock, random, 100000000)
+    if assigned(cl, 1) != None {
+        fail("the host got the Place before it had the release")
+    }
+    tell(mut cl, 1, 9, second, PrepareReady)
+    let start = host.mono_ns(clock)
+    while assigned(cl, 1) == None || !map.is_empty(cl.control.prepares) {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "the prepared first placement was not assigned")
+    }
+    assert(assigned(cl, 1) == Some(9))
+    if !map.is_empty(cl.control.drops) {
+        fail("the new holder was told to drop the release it serves")
+    }
+    move_done(take cl)
+}
+
+@test
+fn fleet_refused_first_placement_is_prepared_again_on_the_same_request(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    register_release(mut cl, 1, "a", Some("first"))
+    let Deployed(1, 6) = place_reviewed(mut cl, 1, 1, 1, "a") else {
+        fail("fixture: the App was not placed")
+    }
+    let first = wait_prepare(mut cl, 1)
+    say_prepared(mut cl, first, PrepareRefused(HostRefused("the bucket refused a read")))
+    assert(wait_drop(mut cl) == first)
+    let refused = drain_of(cl, 1).places
+    if list.len(refused) != 1
+        || list.len(refused[0].refusals) != 1
+        || !string.contains(refused[0].refusals[0].why, "the bucket refused a read") {
+        fail("the status does not name why the first placement stopped")
+    }
+    let Deployed(1, 6) = place_reviewed(mut cl, 1, 1, 1, "a") else {
+        fail("the same request was refused")
+    }
+    let second = wait_prepare(mut cl, 2)
+    say_prepared(mut cl, second, PrepareReady)
+    let start = host.mono_ns(clock)
+    while assigned(cl, 1) == None || !map.is_empty(cl.control.drops) {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "the App was not assigned after the second try")
+    }
+    move_done(take cl)
+}
+
+@test
+fn fleet_drain_waits_for_the_controllers_own_host_to_prepare(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = own_cluster(network, clock, random, tasks)
+    let mut own = own_host(mut cl, "a")
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    record_release(mut cl, 1, "first")
+    start_drain(mut cl, 3)
+    start_drain(mut cl, 2)
+    own_wait(mut cl, mut own, 1, (1, 2), "the prepared own host did not take the drained Place")
+    own_done(take cl, take own)
+}
+
+/// A Place that never had a release row, and one whose App was upgraded since its last move,
+/// both move with the release their holder registered. The end of another host's drain stops
+/// neither.
+@test
+fn fleet_drain_prepares_the_release_that_the_holder_registered(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 1)
+    let _ = seed_group_on(mut cl, clock, random, 2, "b", 1)
+    record_release(mut cl, 2, "before the upgrade")
+    register_release(mut cl, 1, "a", Some("first"))
+    register_release(mut cl, 2, "b", Some("upgraded"))
+    start_drain(mut cl, 1)
+    for place in [1u64, 2u64] {
+        let start = host.mono_ns(clock)
+        while !map.contains(cl.control.prepares, place) {
+            move_step(mut cl, clock, random)
+            check_time(clock, start, "the drain asked for no copy of place \(place)")
+        }
+    }
+    end_drain(mut cl, 2)
+    for (place, text) in [(1u64, "first"), (2u64, "upgraded")] {
+        let Some(open) = map.get(cl.control.prepares, place) else {
+            fail("the end of another host's drain stopped the move of place \(place)")
+        }
+        let order = clone(open.order)
+        assert(order.node == 2 && order.record == release_digest(text))
+        tell(mut cl, 2, 7, order, PrepareReady)
+        wait_settled_on(mut cl, clock, random, place, 2)
+    }
+    move_done(take cl)
+}
+
+@test
+fn fleet_drain_moves_a_hard_unit_only_when_every_member_is_prepared(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let room = test_scoped_room("proj-co")
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(1, 1, Some(1), "a", false, clone(room), None)),
+    ) else {
+        fail("fixture: anchor 1 did not deploy")
+    }
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            2,
+            2,
+            None,
+            "b",
+            false,
+            clone(room),
+            Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 1)),
+        )),
+    ) else {
+        fail("fixture: mate 2 did not deploy")
+    }
+    for place in [1u64, 2u64] {
+        genesis_on(mut cl, clock, random, place, 1)
+        wait_bound(mut cl, clock, random, place, 1)
+        record_release(mut cl, place, "first")
+    }
+    start_drain(mut cl, 1)
+    for place in [2u64, 1u64] {
+        let start = host.mono_ns(clock)
+        while !map.contains(cl.control.prepares, place) {
+            move_step(mut cl, clock, random)
+            check_time(clock, start, "the drain did not prepare place \(place) of the unit")
+        }
+        idle_until(mut cl, clock, random, 300000000)
+        if drain_of(cl, 2).incoming_permits != 0 {
+            fail("the unit moved before place \(place) was prepared")
+        }
+        let order = clone(option.unwrap(map.get(cl.control.prepares, place)).order)
+        tell(mut cl, 2, 7, order, PrepareReady)
+    }
+    wait_settled_on(mut cl, clock, random, 1, 2)
+    wait_settled_on(mut cl, clock, random, 2, 2)
+    move_done(take cl)
+}
+
 @test
 fn a_denied_or_busy_order_is_not_a_refusal_to_prepare() -> Result[(), ()] {
     let order = platform.operator.PrepareOrder(

@@ -588,6 +588,17 @@ move.
   attempt again and the host answers its present state. A new incarnation of the target gets a
   new attempt. An answer counts only when it names the open order and comes from that node and
   incarnation.
+- **First placement.** A reviewed placement on a host other than the controller's writes the
+  Place row and the release row and sends no Assign. Until the Prepare ends the row names a
+  host that does not serve the Place. When the host is ready, one transaction writes the
+  Assign and ends the Prepare. A refusal ends the Prepare and stays in the Place's status; the
+  same placement request sent once more starts the next attempt. A group whose Catalog
+  registered no admission record is refused with "deploy this App once more".
+- **Drains.** Before a drain looks for the Place's release it records the admission record
+  that the holder's Catalog registered for the group, so a Place that never moved and one
+  whose App was updated both prepare the release they serve. A hard unit moves only when
+  every member is ready. The end of a node's drain drops the Prepares of the Places that node
+  holds and no others.
 - **Giving up.** `host.operator.admission_ms` of the controller's own host bounds the time
   without progress, never the whole Prepare. Only a higher count is progress. A controller
   restart gives the host the whole time again. When the time is up, or the host refuses, the
@@ -605,8 +616,13 @@ Laws `fleet_permit_waits_for_the_prepared_release`,
 `fleet_prepare_outlives_controller_and_target_restarts`,
 `fleet_prepare_ends_only_without_progress`,
 `fleet_prepare_moves_on_to_the_controllers_own_host`,
-`fleet_retired_place_drops_its_prepared_copy` and
-`fleet_co_move_waits_for_every_prepared_place`.
+`fleet_retired_place_drops_its_prepared_copy`,
+`fleet_co_move_waits_for_every_prepared_place`,
+`fleet_first_placement_assigns_only_the_prepared_release`,
+`fleet_refused_first_placement_is_prepared_again_on_the_same_request`,
+`fleet_drain_waits_for_the_controllers_own_host_to_prepare`,
+`fleet_drain_prepares_the_release_that_the_holder_registered` and
+`fleet_drain_moves_a_hard_unit_only_when_every_member_is_prepared`.
 
 ### The three stale-open races
 
