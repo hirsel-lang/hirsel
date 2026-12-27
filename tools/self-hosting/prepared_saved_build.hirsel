@@ -127,7 +127,6 @@ pub fn component_hit(
         if plan.write_cache {
             let read = (counts.files, counts.source_bytes)
             let artifact: ArtifactInfo = (clone(want), clone(runtime), reach, read, take published)
-            let deferred = defer && store.shared && option.is_some(view hot)
             let background = store.shared && names_program()
             let sent = driver_call.save_build(
                 mut hot,
@@ -147,8 +146,9 @@ pub fn component_hit(
                 mut timed,
             )
             if timed.enabled {
-                saved_mode = build_report.save_mode(result.is_err(view sent), deferred, background)
+                saved_mode = publication_mode(sent)
             }
+            report_save(take sent, mut counts.notes, mut counts.cache)
         }
         native.lap(mut at, mut spans.facts)
         counts.spans = native.span_rows(marks, spans)
@@ -1349,8 +1349,523 @@ type GenerationWire = (
     u64,
 )
 
+pub type SaveState: key + codec =
+    SaveQueued
+    | SaveCommitted
+    | SaveDeferred
+    | SaveSkipped(String)
+    | SaveDropped(String)
+    | SaveFailed(String)
+
+pub type SaveReceipt = (String, SaveState)
+
+fn describe_save(state: SaveState) -> String {
+    match view state {
+        SaveQueued => "queued",
+        SaveCommitted => "committed",
+        SaveDeferred => "deferred until image delivery",
+        SaveSkipped(why) => "skipped: \(why)",
+        SaveDropped(why) => "dropped: \(why)",
+        SaveFailed(why) => "failed: \(why)",
+    }
+}
+
+pub fn publication_mode(sent: Result[SaveReceipt, String]) -> String {
+    let Ok((_, state)) = view sent else {
+        return "failed"
+    }
+    match view state {
+        SaveDropped(_) => "dropped",
+        SaveSkipped(_) => "disabled",
+        SaveFailed(_) => "failed",
+        SaveQueued
+            | SaveCommitted
+            | SaveDeferred => build_report.save_mode(
+            false,
+            state == SaveDeferred,
+            state == SaveQueued,
+        ),
+    }
+}
+
+pub fn report_save(
+    take result: Result[SaveReceipt, String],
+    mut notes: String,
+    mut tiers: List[build_report.Tier],
+) {
+    let (take id, take state) = match take result {
+        Ok(take saved) => take saved,
+        Error(take why) => ("", SaveFailed(take why)),
+    }
+    let status = "\(id)\(describe_save(state))"
+    if let SaveFailed(_) | SaveDropped(_) = view state {
+        string.push(mut notes, "hirsel: not saved for the next build: \(status)\n")
+    }
+    list.push(mut tiers, build_report.unasked("publication", "disk", status))
+}
+
+type RevisionPayload = (Objects, List[layout.Slot])
+
+type RevisionParts = (List[Blob], u64)
+
+type GenerationHead = (GenerationWire, RevisionParts, RevisionParts, List[Blob])
+
+const GENERATION_CHUNK: u64 = 262144
+
+fn split_payload(mut ready: PreparedRevision) -> RevisionPayload {
+    (replace(mut ready.objects, map.new()), replace(mut ready.slots, []))
+}
+
+fn revision_parts(payload: RevisionPayload) -> RevisionParts {
+    let mut blobs: List[Blob] = []
+    for (hash, data) in payload.0 {
+        list.push(mut blobs, (hash, list.len(data)))
+    }
+    (take blobs, list.len(payload.1))
+}
+
+fn send_chunks(data: Bytes, send: scoped fn(Bytes) -> bool waits) -> Result[(), String] waits {
+    if list.len(data) > HISTORY_OBJECT_BYTES {
+        return Error("build generation page exceeds history object limit")
+    }
+    let mut at = 0u64
+    while at < list.len(data) {
+        let end = order.min(at + GENERATION_CHUNK, list.len(data))
+        if !send(list.slice(data, at, end)) {
+            return Error("cannot send build generation page")
+        }
+        at = end
+    }
+    Ok(())
+}
+
+fn receive_bytes(size: u64, receive: scoped fn(u64) -> Option[Bytes] waits) -> Option[Bytes] waits {
+    if size > HISTORY_OBJECT_BYTES {
+        return None
+    }
+    let mut data: Bytes = list.with_capacity(size)
+    while list.len(data) < size {
+        let count = order.min(GENERATION_CHUNK, size - list.len(data))
+        let chunk = receive(count)?
+        if list.len(chunk) != count {
+            return None
+        }
+        list.append(mut data, chunk)
+    }
+    Some(take data)
+}
+
+fn receive_chunks(
+    blob: Blob,
+    mut left: u64,
+    receive: scoped fn(u64) -> Option[Bytes] waits,
+) -> Option[Bytes] waits {
+    if blob.1 > left {
+        return None
+    }
+    left -= blob.1
+    let data = receive_bytes(blob.1, receive)?
+    if std.sha256.hash(data) != blob.0 {
+        return None
+    }
+    Some(take data)
+}
+
+fn send_generation_record[T: codec](
+    value: T,
+    send: scoped fn(Bytes) -> bool waits,
+) -> Result[(), String] waits {
+    let codec: std.codec.Codec[T] = std.codec.of()
+    let size = std.codec.encoded_len(codec, value) ?=> |_| "cannot measure build generation page"
+    if size > HISTORY_OBJECT_BYTES {
+        return Error("build generation page exceeds history object limit")
+    }
+    let mut data: Bytes = list.with_capacity(size)
+    std.codec.encode(codec, mut data, value) ?=> |_| "cannot encode build generation page"
+    let descriptor: std.codec.Codec[Blob] = std.codec.of()
+    let mut head: Bytes = []
+    std.codec.encode(descriptor, mut head, (std.sha256.hash(data), size))
+        ?=> |_| "cannot encode build generation descriptor"
+    if !send(head) {
+        return Error("cannot send build generation descriptor")
+    }
+    send_chunks(data, send)
+}
+
+fn receive_generation_record[T: codec](
+    mut left: u64,
+    receive: scoped fn(u64) -> Option[Bytes] waits,
+) -> Option[T] waits {
+    let descriptor: std.codec.Codec[Blob] = std.codec.of()
+    let head = receive(std.codec.least(descriptor))?
+    let blob = result.ok(std.codec.decode(descriptor, head))?
+    let data = receive_chunks(blob, mut left, receive)?
+    let codec: std.codec.Codec[T] = std.codec.of()
+    result.ok(std.codec.decode(codec, data))
+}
+
+fn send_payload(
+    payload: RevisionPayload,
+    send: scoped fn(Bytes) -> bool waits,
+) -> Result[(), String] waits {
+    for (_, data) in payload.0 {
+        send_chunks(data, send)?
+    }
+    let mut at = 0u64
+    while at < list.len(payload.1) {
+        let end = order.min(at + layout.SLOT_PAGE, list.len(payload.1))
+        send_generation_record(list.slice(payload.1, at, end), send)?
+        at = end
+    }
+    Ok(())
+}
+
+fn receive_payload(
+    mut ready: PreparedRevision,
+    parts: RevisionParts,
+    mut left: u64,
+    receive: scoped fn(u64) -> Option[Bytes] waits,
+) -> Option[()] waits {
+    if !map.is_empty(ready.objects)
+        || !list.is_empty(ready.slots)
+        || list.len(parts.0) > HBIN_MAX_SLOTS {
+        return None
+    }
+    for blob in parts.0 {
+        if map.contains(ready.objects, blob.0) {
+            return None
+        }
+        let data = receive_chunks(blob, mut left, receive)?
+        map.insert(mut ready.objects, blob.0, take data)
+    }
+    while list.len(ready.slots) < parts.1 {
+        let rows: List[layout.Slot] = receive_generation_record(mut left, receive)?
+        if list.len(rows) != order.min(layout.SLOT_PAGE, parts.1 - list.len(ready.slots)) {
+            return None
+        }
+        for take row in rows {
+            list.push(mut ready.slots, take row)
+        }
+    }
+    Some(())
+}
+
+fn send_generation(
+    take wire: GenerationWire,
+    send: scoped fn(Bytes) -> bool waits,
+) -> Result[(), String] waits {
+    let mut frame = take wire
+    let check = if let Some(mut ready) = frame.0 {
+        split_payload(mut ready)
+    } else {
+        (map.new(), [])
+    }
+    let build = split_payload(mut frame.1)
+    let pages = if let Some(mut target) = frame.3 {
+        replace(mut target.6, [])
+    } else {
+        []
+    }
+    let mut uploads: List[Blob] = []
+    for page in pages {
+        list.push(mut uploads, (std.sha256.hash(page), list.len(page)))
+    }
+    let head: GenerationHead = (
+        take frame,
+        revision_parts(check),
+        revision_parts(build),
+        take uploads,
+    )
+    send_generation_record(head, send)?
+    send_payload(check, send)?
+    send_payload(build, send)?
+    for page in pages {
+        send_chunks(page, send)?
+    }
+    Ok(())
+}
+
+fn read_generation(
+    capacity: u64,
+    receive: scoped fn(u64) -> Option[Bytes] waits,
+) -> Option[GenerationWire] waits {
+    let mut left = capacity
+    let head: GenerationHead = receive_generation_record(mut left, receive)?
+    let (mut frame, take check, take build, take uploads) = take head
+    if frame.1.row.writer != writer_identity() || frame.5 > HISTORY_OBJECT_BYTES {
+        return None
+    }
+    if let Some(mut ready) = frame.0 {
+        if ready.row.writer != frame.1.row.writer {
+            return None
+        }
+        receive_payload(mut ready, check, mut left, receive)?
+    } else if !list.is_empty(check.0) || check.1 != 0 {
+        return None
+    }
+    receive_payload(mut frame.1, build, mut left, receive)?
+    if let Some(mut target) = frame.3 {
+        if !list.is_empty(target.6) {
+            return None
+        }
+        for blob in uploads {
+            let page = receive_chunks(blob, mut left, receive)?
+            list.push(mut target.6, take page)
+        }
+    } else if !list.is_empty(uploads) {
+        return None
+    }
+    Some(take frame)
+}
+
+// A locked slot owns at most one temporary stream in this history. Its small
+// receipt remains readable after the stream is removed, until the slot is reused.
+const PUBLICATION_SLOTS: u64 = 8
+
+const QUEUE_NS: u64 = 60000000000
+
+type PublicationTicket = (u64, u64, Blob)
+
+type PublicationRecord = (u64, Bytes, Option[Bytes], SaveState)
+
+type PublicationSlot {
+    number: u64,
+    guard: HostFile,
+    record: PublicationRecord,
+}
+
+fn slot_path(store: self_host.BuildCache, number: u64) -> String {
+    "\(history_rel(store))/.hirsel-tmp-publish-\(number)"
+}
+
+fn generation_id(number: u64, stamp: u64) -> String {
+    "generation \(stamp).\(number) "
+}
+
+fn read_publication_record(mut file: HostFile) -> Option[PublicationRecord] waits {
+    let descriptor: std.codec.Codec[Blob] = std.codec.of()
+    let n = std.codec.least(descriptor)
+    let header = hbin_read(mut file, 0, n)?
+    let (digest, size) = result.ok(std.codec.decode(descriptor, header))?
+    if size > 4096 {
+        return None
+    }
+    let raw = hbin_read(mut file, n, size)?
+    if std.sha256.hash(raw) != digest {
+        return None
+    }
+    let codec: std.codec.Codec[PublicationRecord] = std.codec.of()
+    result.ok(std.codec.decode(codec, raw))
+}
+
+fn write_publication_record(mut slot: PublicationSlot) -> Result[(), String] waits {
+    let codec: std.codec.Codec[PublicationRecord] = std.codec.of()
+    let mut raw: Bytes = []
+    std.codec.encode(codec, mut raw, slot.record) ?=> |_| "cannot encode publication receipt"
+    if list.len(raw) > 4096 {
+        return Error("publication receipt too large")
+    }
+    let descriptor: std.codec.Codec[Blob] = std.codec.of()
+    let mut page: Bytes = []
+    std.codec.encode(descriptor, mut page, (std.sha256.hash(raw), list.len(raw)))
+        ?=> |_| "cannot encode publication receipt header"
+    list.append(mut page, raw)
+    hbin_write(mut slot.guard, 0, page)
+}
+
+fn queue_expired(now: u64, stamp: u64) -> bool {
+    if now < stamp {
+        stamp - now > QUEUE_NS
+    } else {
+        now - stamp >= QUEUE_NS
+    }
+}
+
+fn reserve_publication(
+    store: self_host.BuildCache,
+    now: u64,
+    identity: Bytes,
+    key: Option[Bytes],
+) -> Result[Option[PublicationSlot], String] waits {
+    for i in 0u64 .. PUBLICATION_SLOTS {
+        let number = (now % PUBLICATION_SLOTS + i) % PUBLICATION_SLOTS
+        let path = slot_path(store, number)
+        let mut guard = host.open(store.workspace, "\(path).lock", ReadWrite)
+            ?=> |_| "cannot open publisher reservation"
+        if let Some(record) = read_publication_record(mut guard) {
+            if record.3 == SaveQueued && !queue_expired(now, record.0) {
+                continue
+            }
+        }
+        if !(host.try_lock(mut guard) ?=> |_| "cannot lock publisher reservation") {
+            continue
+        }
+        let mut stamp = now
+        if let Some(record) = read_publication_record(mut guard) {
+            if record.3 == SaveQueued && !queue_expired(now, record.0) {
+                continue
+            }
+            if stamp == record.0 {
+                stamp += 1
+            }
+        }
+        // An interrupted producer or a publisher that exited before taking
+        // the lock can leave only this slot's stream behind.
+        let _ = std.file.remove(store.workspace, path)
+        return Ok(Some(PublicationSlot(
+            number,
+            guard: take guard,
+            record: (stamp, clone(identity), clone(key), SaveQueued),
+        )))
+    }
+    Ok(None)
+}
+
+fn claim_publication(
+    store: self_host.BuildCache,
+    ticket: PublicationTicket,
+) -> Option[PublicationSlot] waits {
+    let (number, stamp, _) = ticket
+    if number >= PUBLICATION_SLOTS {
+        return None
+    }
+    let path = slot_path(store, number)
+    let mut guard = result.ok(host.open(store.workspace, "\(path).lock", ReadWrite))?
+    if !result.ok(host.try_lock(mut guard))? {
+        return None
+    }
+    let record = read_publication_record(mut guard)?
+    if record.0 != stamp || record.3 != SaveQueued {
+        return None
+    }
+    Some(PublicationSlot(number, guard: take guard, record: take record))
+}
+
+fn finish_publication(
+    store: self_host.BuildCache,
+    take held: PublicationSlot,
+    take state: SaveState,
+) waits {
+    let mut slot = take held
+    slot.record.3 = take state
+    let path = slot_path(store, slot.number)
+    let _ = std.file.remove(store.workspace, path)
+    if result.is_err(write_publication_record(mut slot)) {
+        slot.record.3 = SaveFailed("cannot record publication outcome")
+        let _ = write_publication_record(mut slot)
+    }
+}
+
+pub fn previous_publication(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    key: Option[Bytes],
+    now: u64,
+    mut notes: String,
+    mut tiers: List[build_report.Tier],
+) waits {
+    let mut newest = 0u64
+    let mut latest: Option[SaveReceipt] = None
+    for number in 0u64 .. PUBLICATION_SLOTS {
+        let path = slot_path(store, number)
+        let Ok(mut file) = host.open(store.workspace, "\(path).lock", Read) else {
+            continue
+        }
+        let Some((stamp, target, artifact, mut state)) = read_publication_record(mut file) else {
+            continue
+        }
+        if state == SaveQueued && queue_expired(now, stamp) {
+            let ticket: PublicationTicket = (number, stamp, ([0; 32], 0))
+            if let Some(take held) = claim_publication(store, ticket) {
+                state = SaveDropped("publisher did not take ownership")
+                finish_publication(store, take held, clone(state))
+            }
+        }
+        if stamp >= newest && target == identity && artifact == key {
+            newest = stamp
+            latest = Some((generation_id(number, stamp), take state))
+        }
+    }
+    if let Some(take saved) = take latest {
+        report_save(Ok(take saved), mut notes, mut tiers)
+    }
+}
+
+fn stage_publication(
+    store: self_host.BuildCache,
+    slot: PublicationSlot,
+    take frame: GenerationWire,
+    image: Bytes,
+    mut timed: compile_stats.Sections,
+) -> Result[PublicationTicket, String] waits {
+    let path = slot_path(store, slot.number)
+    let mut file = host.open(store.workspace, path, CreateNew)
+        ?=> |_| "cannot create publisher staging file"
+    let limit = store.capacity / STORE_SHARE / PUBLICATION_SLOTS
+    let mut hash = std.sha256.start()
+    let mut total = 0u64
+    let mut full = false
+    let mut counts = 0u64
+    let size = frame.5
+    let append = scoped fn(page: Bytes) -> bool waits {
+        let n = list.len(page)
+        if n > limit - total {
+            full = true
+            return false
+        }
+        if result.is_err(std.file.write_all(mut file, page)) {
+            return false
+        }
+        std.sha256.add(mut hash, page, 0, n)
+        total += n
+        counts += 1
+        true
+    }
+    let mut sent = send_generation(take frame, append)
+    if result.is_ok(sent) && size != 0 {
+        sent = send_chunks(image, append)
+    }
+    compile_stats.handled(mut timed, counts, total)
+    if full {
+        return Error("generation exceeds publisher staging reservation")
+    }
+    sent?
+    host.close(take file) ?=> |_| "cannot close publisher staging file"
+    Ok((slot.number, slot.record.0, (std.sha256.finish(hash), total)))
+}
+
+fn open_publication(
+    store: self_host.BuildCache,
+    ticket: PublicationTicket,
+) -> Option[(GenerationWire, Bytes)] waits {
+    let (number, _, (digest, total)) = ticket
+    let limit = store.capacity / STORE_SHARE / PUBLICATION_SLOTS
+    if total > limit {
+        return None
+    }
+    let path = slot_path(store, number)
+    let mut file = result.ok(host.open(store.workspace, path, Read))?
+    let mut hash = std.sha256.start()
+    let mut offset = 0u64
+    let receive = scoped fn(size: u64) -> Option[Bytes] waits {
+        if size > total - offset || size > GENERATION_CHUNK {
+            return None
+        }
+        let chunk = hbin_read(mut file, offset, size)?
+        std.sha256.add(mut hash, chunk, 0, size)
+        offset += size
+        Some(take chunk)
+    }
+    let frame = read_generation(limit, receive)?
+    let image = receive_bytes(frame.5, receive)?
+    if offset != total || std.sha256.finish(hash) != digest {
+        return None
+    }
+    Some((take frame, take image))
+}
+
 pub fn publisher_key(store: self_host.BuildCache) -> String waits {
-    let mut scope = b"hirsel.build.publisher.v1"
+    let mut scope = b"hirsel.build.publisher.v3"
     list.append(mut scope, writer_identity())
     list.append(mut scope, store.master)
     if let Ok(Some(path)) = generation_platform.working_directory() {
@@ -1372,7 +1887,7 @@ pub fn send_revision(
     mut flight: Option[HostFile],
     mut notes: String,
     mut timed: compile_stats.Sections,
-) -> Result[(), String] waits {
+) -> Result[SaveReceipt, String] waits {
     let ready = prepare_revision(
         identity,
         root,
@@ -1398,31 +1913,74 @@ pub fn send_revision(
         option.is_some(view flight),
         size,
     )
-    let codec: std.codec.Codec[GenerationWire] = std.codec.of()
-    let mut data: Bytes = []
-    std.codec.encode(codec, mut data, frame) ?=> |_| "cannot encode build generation"
-    if list.len(data) > cache_auth.MAX_PACK_BYTES
-        || !generation_platform.resident_endpoint(publisher_key(store), 1) {
-        return Error("cannot start build publisher")
+    if timed.enabled {
+        compile_stats.enter(mut timed)
+        let codec: std.codec.Codec[GenerationWire] = std.codec.of()
+        let wire_size = std.codec.encoded_len(codec, frame)
+            ?=> |_| "cannot measure build generation"
+        compile_stats.handled(mut timed, 1, wire_size)
+        compile_stats.leave(mut timed, "generation_wire")
     }
-    let shared = if let Some(mut lock) = flight {
+    let locked = if let Some(mut lock) = flight {
         result.unwrap_or(host.try_lock_shared(mut lock), false)
     } else {
         true
     }
-    let accepted = shared
-        && generation_platform.resident_send(data)
-        && (size == 0 || generation_platform.send_image(image))
-        && generation_platform.resident_receive(1, 2000) == Some(b"1")
-    generation_platform.resident_disconnect()
-    if accepted {
-        Ok(())
-    } else {
-        Error("build publisher unavailable")
+    if !locked {
+        return Error("cannot share build publication lock")
     }
+    let key = if let Some(info) = view frame.2 {
+        Some(clone(info.0))
+    } else {
+        None
+    }
+    let Some(mut slot) = reserve_publication(store, now_ns(), identity, key)? else {
+        return Ok(("", SaveDropped("publisher queue is full")))
+    }
+    let id = generation_id(slot.number, slot.record.0)
+    compile_stats.enter(mut timed)
+    let staged = stage_publication(store, slot, take frame, image, mut timed)
+    compile_stats.leave(mut timed, "generation_transfer")
+    let ticket = match take staged {
+        Ok(value) => value,
+        Error(take why) => {
+            finish_publication(store, take slot, SaveDropped(clone(why)))
+            return Ok((take id, SaveDropped(take why)))
+        },
+    }
+    let codec: std.codec.Codec[PublicationTicket] = std.codec.of()
+    let mut notice: Bytes = []
+    if result.is_err(std.codec.encode(codec, mut notice, ticket))
+        || result.is_err(write_publication_record(mut slot)) {
+        let why = SaveFailed("cannot record publisher handoff")
+        finish_publication(store, take slot, clone(why))
+        return Ok((take id, take why))
+    }
+    drop(take slot)
+    compile_stats.enter(mut timed)
+    let outcome = if generation_platform.resident_endpoint(publisher_key(store), 1) {
+        let sent = generation_platform.resident_notify(notice)
+        generation_platform.resident_disconnect()
+        if sent {
+            SaveQueued
+        } else {
+            SaveDropped("cannot send publisher handoff")
+        }
+    } else {
+        SaveFailed("cannot start build publisher")
+    }
+    compile_stats.handled(mut timed, 1, list.len(notice))
+    compile_stats.leave(mut timed, "generation_handoff")
+    if outcome != SaveQueued {
+        if let Some(take held) = claim_publication(store, ticket) {
+            finish_publication(store, take held, clone(outcome))
+        }
+    }
+    Ok((take id, take outcome))
 }
 
 type Generation {
+    slot: PublicationSlot,
     check: Option[PreparedRevision],
     build: PreparedRevision,
     artifact: Option[ArtifactInfo],
@@ -1432,46 +1990,23 @@ type Generation {
 }
 
 fn receive_generation(store: self_host.BuildCache) -> Option[Generation] waits {
-    let raw = generation_platform.resident_receive(cache_auth.MAX_PACK_BYTES, 5000)?
-    let codec: std.codec.Codec[GenerationWire] = std.codec.of()
-    let Ok(
-        (take check, take build, take artifact, take upload, locked, size),
-    ) = std.codec.decode(codec, raw) else {
-        return None
-    }
-    if build.row.writer != writer_identity() || size > HISTORY_OBJECT_BYTES {
-        return None
-    }
-    let image = if size == 0 {
-        []
-    } else {
-        generation_platform.receive_image(size)?
-    }
-    if list.len(image) != size {
-        return None
-    }
-    let flight = if locked {
-        let Some(info) = view artifact else {
-            return None
-        }
-        Some(
-            compiler_flags_core.follow_flight(
-                store.workspace,
-                store.cache_rel,
-                build.row.identity,
-                info.0,
-            )?,
-        )
+    let notice = generation_platform.resident_receive(256, 5000)?
+    let codec: std.codec.Codec[PublicationTicket] = std.codec.of()
+    let ticket = result.ok(std.codec.decode(codec, notice))?
+    let slot = claim_publication(store, ticket)?
+    let flight = if let Some(key) = view slot.record.2 {
+        compiler_flags_core.follow_flight(store.workspace, store.cache_rel, slot.record.1, key)
     } else {
         None
     }
-    if !generation_platform.resident_send(b"1") {
-        if let Some(take lock) = take flight {
-            self_host.release_lock(take lock)
-        }
+    let Some(
+        ((take check, take build, take artifact, take upload, _, _), take image),
+    ) = open_publication(store, ticket) else {
+        finish_publication(store, take slot, SaveFailed("incomplete or corrupt publisher stream"))
         return None
     }
     Some(Generation(
+        slot: take slot,
         check: take check,
         build: take build,
         artifact: take artifact,
@@ -1481,13 +2016,43 @@ fn receive_generation(store: self_host.BuildCache) -> Option[Generation] waits {
     ))
 }
 
-fn next_generation(store: self_host.BuildCache, ms: u64) -> Option[Generation] waits {
-    loop {
-        let _ = generation_platform.resident_accept(ms)?
-        let ready = receive_generation(store)
-        generation_platform.resident_disconnect()
-        if option.is_some(view ready) || ms == 0 {
-            return take ready
+fn drain_generations(
+    store: self_host.BuildCache,
+    next: scoped fn() -> Option[Generation] waits,
+    finish: scoped fn(take Result[Option[self_host.BuildUpload], String]) waits,
+) waits {
+    while let Some(
+        Generation(
+            slot: take slot,
+            check: take check,
+            build: take build,
+            artifact: take artifact,
+            image: take image,
+            upload: take upload,
+            flight: take flight,
+        ),
+    ) = next() {
+        let checked = if let Some(take ready) = take check {
+            commit_generation(store, take ready, [], None)
+        } else {
+            Ok(())
+        }
+        let committed = if let Error(take why) = take checked {
+            Error(take why)
+        } else {
+            commit_generation(store, take build, image, take artifact)
+        }
+        let outcome = match view committed {
+            Ok(_) => SaveCommitted,
+            Error(why) => SaveFailed(clone(why)),
+        }
+        finish_publication(store, take slot, take outcome)
+        if let Some(take lock) = take flight {
+            self_host.release_lock(take lock)
+        }
+        match take committed {
+            Ok(()) => finish(Ok(take upload)),
+            Error(take why) => finish(Error(take why)),
         }
     }
 }
@@ -1499,47 +2064,25 @@ pub fn publish_generations(
     idle: u64,
 ) waits {
     let base = generation_platform.directory_scope(d)
-    let mut next = next_generation(store, idle)
-    while let Some(
-        Generation(
-            check: take check,
-            build: take build,
-            artifact: take artifact,
-            image: take image,
-            upload: take upload,
-            flight: take flight,
-        ),
-    ) = replace(mut next, None) {
-        next = next_generation(store, 0)
-        if let Some(take ready) = take check && option.is_none(view next) {
-            let _ = commit_generation(store, take ready, [], None)
-            next = next_generation(store, 0)
-        }
-        let committed = option.is_none(view next)
-            && commit_generation(store, take build, image, take artifact)
-        if let Some(take lock) = take flight {
-            self_host.release_lock(take lock)
-        }
-        if committed {
-            next = next_generation(store, 0)
-            if let Some(take target) = take upload && option.is_none(view next) {
-                self_host.publish_build(
-                    launcher,
-                    take target,
-                    scoped fn() -> bool waits {
-                        if option.is_none(view next) {
-                            next = next_generation(store, 0)
-                        }
-                        option.is_some(view next)
-                    },
-                )
+    drain_generations(
+        store,
+        scoped fn() -> Option[Generation] waits {
+            loop {
+                let _ = generation_platform.resident_accept(idle)?
+                let received = receive_generation(store)
+                generation_platform.resident_disconnect()
+                if let Some(take ready) = take received {
+                    return Some(take ready)
+                }
             }
-        }
-        generation_platform.release_directories(clone(base), d)
-        if option.is_none(view next) {
-            next = next_generation(store, idle)
-        }
-    }
+        },
+        scoped fn(take saved: Result[Option[self_host.BuildUpload], String]) waits {
+            if let Ok(Some(take target)) = take saved {
+                self_host.publish_build(launcher, take target)
+            }
+            generation_platform.release_directories(clone(base), d)
+        },
+    )
 }
 
 pub fn save_revision(
@@ -1573,13 +2116,8 @@ fn commit_generation(
     take wire: PreparedRevision,
     image: Bytes,
     take artifact: Option[ArtifactInfo],
-) -> bool waits {
+) -> Result[(), String] waits {
     let mut ready = take wire
-    for (hash, data) in ready.objects {
-        if std.sha256.hash(data) != hash {
-            return false
-        }
-    }
     if let Some(
         (take key, take runtime, reach, read, take published),
     ) = take artifact && !list.is_empty(image) {
@@ -1596,7 +2134,11 @@ fn commit_generation(
     }
     let mut notes = ""
     let mut timed = compile_stats.sections(false)
-    result.is_ok(commit_revision(store, take ready, image, mut notes, mut timed))
+    commit_revision(store, take ready, image, mut notes, mut timed)?
+    if notes != "" {
+        return Error(take notes)
+    }
+    Ok(())
 }
 
 pub fn save_checked(

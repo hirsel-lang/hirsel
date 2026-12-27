@@ -1106,7 +1106,7 @@ fn a_component_repairs_evicted_and_damaged_pages_before_publication(
     let empty = option.unwrap(history_reader(store))
     assert(empty.index.count == 0)
     let received = result.unwrap(std.codec.decode(codec, wire))
-    assert(commit_generation(store, take received, [], None))
+    commit_generation(store, take received, [], None)?
     assert(save_component_fixture(store, data, n)? == refs)
     drop(take hand)
     let _ = server
@@ -2120,6 +2120,347 @@ fn slot_reuse_matches_the_entire_canonical_encoding() {
     }
     list.push(mut raw, 0)
     assert(!result.unwrap_or(same_slots(raw, rows), false))
+}
+
+fn generation_fixture(data: Bytes) -> Result[GenerationWire, String] waits {
+    let mut notes = ""
+    let mut timed = compile_stats.sections(false)
+    let mut build = prepare_revision(
+        identity("a1"),
+        "main",
+        None,
+        [],
+        (MemberPages(pages: [clone(data)], old: []), UncheckedRevision),
+        None,
+        no_held_check(),
+        None,
+        mut notes,
+        mut timed,
+    )?
+    let mut check = clone(build)
+    check.row.identity = identity("b1")
+    build.row.pages = RegionPages(empty_pages())
+    for i in 0u64 .. layout.SLOT_PAGE + 1 {
+        list.push(mut build.slots, layout_row(i))
+    }
+    let upload: self_host.BuildUpload = (
+        b"base",
+        b"name",
+        b"src",
+        "url",
+        "space",
+        b"key",
+        [clone(data)],
+    )
+    Ok((Some(take check), take build, None, Some(take upload), false, 0))
+}
+
+fn replay_generation(frames: List[Bytes], limit: u64) -> Option[GenerationWire] waits {
+    let mut at = 0u64
+    let wire = read_generation(
+        limit,
+        scoped fn(max: u64) -> Option[Bytes] waits {
+            if at >= list.len(frames) || list.len(frames[at]) > max {
+                return None
+            }
+            at += 1
+            Some(clone(frames[at - 1]))
+        },
+    )?
+    assert(at == list.len(frames))
+    Some(take wire)
+}
+
+@test
+fn publisher_pages_round_trip_around_every_boundary_and_reject_damage(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+    let store = opened(disk, 7)?
+    let codec: std.codec.Codec[GenerationWire] = std.codec.of()
+    let mut timed = compile_stats.sections(false)
+    for n in [
+        GENERATION_CHUNK - 1,
+        GENERATION_CHUNK,
+        GENERATION_CHUNK + 1,
+        2 * GENERATION_CHUNK + 1,
+    ] {
+        let data = mixed(19, n)
+        let wire = generation_fixture(data)?
+        let mut expected: Bytes = []
+        result.unwrap(std.codec.encode(codec, mut expected, wire))
+        let mut frames: List[Bytes] = []
+        send_generation(
+            take wire,
+            scoped fn(page: Bytes) -> bool waits {
+                assert(!list.is_empty(page) && list.len(page) <= GENERATION_CHUNK)
+                list.push(mut frames, clone(page))
+                true
+            },
+        )?
+        let received = option.unwrap(replay_generation(frames, store.capacity))
+        let mut actual: Bytes = []
+        result.unwrap(std.codec.encode(codec, mut actual, received))
+        assert(actual == expected)
+        let (_, take build, _, _, _, _) = take received
+        commit_generation(store, take build, [], None)?
+        let rows = revisions(store, identity("a1"), 0, mut timed)
+        assert(rows[0].members == [(std.sha256.hash(data), n)])
+        let Some(take restored) = read_pages(store, rows[0].members) else {
+            return Error("missing member of \(n) bytes")
+        }
+        assert(restored == data)
+        assert(option.is_none(replay_generation(frames, n)))
+        if n == 2 * GENERATION_CHUNK + 1 {
+            for i in 0u64 .. list.len(frames) {
+                assert(option.is_none(replay_generation(list.slice(frames, 0, i), store.capacity)))
+                let last = list.len(frames[i]) - 1
+                frames[i][last] ^= 1
+                assert(option.is_none(replay_generation(frames, store.capacity)))
+                frames[i][last] ^= 1
+                let b = list.remove(mut frames[i], last)
+                assert(option.is_none(replay_generation(frames, store.capacity)))
+                list.push(mut frames[i], b)
+            }
+        }
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+@test
+fn queued_targets_keep_their_revisions_and_release_only_their_own_flights(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+    let store = opened(disk, 7)?
+    let mut pending: List[Generation] = []
+    let names: List[String] = ["a1", "b1", "c1", "a2"]
+    for name in names {
+        let (
+            Some(mut check),
+            mut build,
+            _,
+            take upload,
+            _,
+            _,
+        ) = generation_fixture(built(name))? else {
+            return Error("missing checks")
+        }
+        check.row.identity = identity("proofs")
+        check.row.root = clone(name)
+        if name == "c1" {
+            let mut required = empty_pages()
+            list.push(mut required.tables[PROOF_INDEX], (std.sha256.hash(b"missing"), 7))
+            check.row.pages = RegionPages(take required)
+        }
+        build.row.identity = identity(name)
+        build.row.root = clone(name)
+        let mut flight = result.unwrap(host.open(disk, clone(name), ReadWrite))
+        assert(result.unwrap(host.try_lock_shared(mut flight)))
+        let slot = option.unwrap(
+            reserve_publication(store, list.len(pending), identity(name), Some(key(name)))?,
+        )
+        list.push(
+            mut pending,
+            Generation(
+                slot: take slot,
+                check: Some(take check),
+                build: take build,
+                artifact: Some((key(name), "runtime", None, (1, 2), None)),
+                image: built(name),
+                upload: take upload,
+                flight: Some(take flight),
+            ),
+        )
+    }
+    let mut done = 0u64
+    drain_generations(
+        store,
+        scoped fn() -> Option[Generation] waits {
+            if list.is_empty(pending) {
+                return None
+            }
+            Some(list.remove(mut pending, 0))
+        },
+        scoped fn(take saved: Result[Option[self_host.BuildUpload], String]) waits {
+            if names[done] == "c1" {
+                assert(result.is_err(saved))
+            } else {
+                assert(option.is_some(result.unwrap(take saved)))
+            }
+            for i in done .. list.len(names) {
+                let mut probe = result.unwrap(host.open(disk, clone(names[i]), ReadWrite))
+                assert(result.unwrap(host.try_lock(mut probe)) == (i == done))
+                result.unwrap(host.close(take probe))
+            }
+            done += 1
+        },
+    )
+    assert(done == list.len(names))
+    let mut timed = compile_stats.sections(false)
+    for name in names {
+        let mut rows = revisions(store, identity(name), 0, mut timed)
+        if name == "c1" {
+            assert(list.is_empty(rows))
+        } else {
+            let saved = option.unwrap(exact_artifact(store, mut rows, key(name), mut timed))
+            assert(saved.5 == built(name))
+        }
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+@test
+fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+    let store = opened(disk, 7)?
+    let mut timed = compile_stats.sections(false)
+    let mut tickets: List[PublicationTicket] = []
+    let mut notes = ""
+    let mut tiers: List[build_report.Tier] = []
+    for i in 0u64 .. PUBLICATION_SLOTS {
+        let name = "target-\(i)"
+        let data = mixed(i + 1, GENERATION_CHUNK + 1)
+        let mut wire = generation_fixture(data)?
+        wire.1.row.identity = key(name)
+        wire.2 = Some((key(name), "runtime", None, (1, 2), None))
+        wire.5 = list.len(data)
+        let mut slot = option.unwrap(reserve_publication(store, i, key(name), Some(key(name)))?)
+        let ticket = stage_publication(store, slot, take wire, data, mut timed)?
+        write_publication_record(mut slot)?
+        list.push(mut tickets, ticket)
+    }
+    assert(option.is_none(reserve_publication(store, 10, key("overflow"), None)?))
+    let first = key("target-0")
+    previous_publication(store, first, Some(clone(first)), 11, mut notes, mut tiers)
+    assert(notes == "" && tiers[0].reason == Some("generation 0.0 queued"))
+    assert(list.is_empty(revisions(store, first, 0, mut timed)))
+    let mut pending: List[Generation] = []
+    for i in 0u64 .. 2 {
+        let ticket = tickets[i]
+        let slot = option.unwrap(claim_publication(store, ticket))
+        assert(option.is_none(claim_publication(store, ticket)))
+        let Some(
+            ((take check, take build, take artifact, take upload, _, _), take image),
+        ) = open_publication(store, ticket) else {
+            return Error("missing stream")
+        }
+        list.push(
+            mut pending,
+            Generation(
+                slot: take slot,
+                check: take check,
+                build: take build,
+                artifact: take artifact,
+                image: take image,
+                upload: take upload,
+                flight: None,
+            ),
+        )
+    }
+    drain_generations(
+        store,
+        scoped fn() -> Option[Generation] waits {
+            if list.is_empty(pending) {
+                return None
+            }
+            Some(list.remove(mut pending, 0))
+        },
+        scoped fn(take saved: Result[Option[self_host.BuildUpload], String]) waits {
+            assert(result.is_ok(saved))
+        },
+    )
+    previous_publication(store, first, Some(clone(first)), 12, mut notes, mut tiers)
+    assert(notes == "" && tiers[1].reason == Some("generation 0.0 committed"))
+    for i in 0u64 .. 2 {
+        let target = key("target-\(i)")
+        let mut rows = revisions(store, target, 0, mut timed)
+        let saved = option.unwrap(exact_artifact(store, mut rows, target, mut timed))
+        assert(saved.5 == mixed(i + 1, GENERATION_CHUNK + 1))
+        assert(result.is_err(host.stat(disk, slot_path(store, i))))
+        assert(option.is_none(claim_publication(store, tickets[i])))
+    }
+    let damaged = tickets[2]
+    let slot = option.unwrap(claim_publication(store, damaged))
+    let mut file = result.unwrap(host.open(disk, slot_path(store, 2), ReadWrite))
+    hbin_write(mut file, damaged.2.1 - 1, [mixed(3, GENERATION_CHUNK + 1)[GENERATION_CHUNK] ^ 1])?
+    result.unwrap(host.close(take file))
+    assert(option.is_none(open_publication(store, damaged)))
+    finish_publication(store, take slot, SaveFailed("invalid stream"))
+    previous_publication(store, key("target-2"), Some(key("target-2")), 13, mut notes, mut tiers)
+    assert(string.contains(notes, "generation 2.2 failed: invalid stream"))
+    assert(list.is_empty(revisions(store, key("target-2"), 0, mut timed)))
+    previous_publication(
+        store,
+        key("target-3"),
+        Some(key("target-3")),
+        QUEUE_NS + 20,
+        mut notes,
+        mut tiers,
+    )
+    assert(string.contains(notes, "generation 3.3 dropped"))
+    for i in 3u64 .. PUBLICATION_SLOTS {
+        assert(result.is_err(host.stat(disk, slot_path(store, i))))
+        assert(option.is_none(claim_publication(store, tickets[i])))
+    }
+    let mut next = option.unwrap(reserve_publication(store, QUEUE_NS + 8, key("next"), None)?)
+    write_publication_record(mut next)?
+    drop(take next)
+    assert(option.is_none(claim_publication(store, tickets[0])))
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+@test
+fn a_failed_publication_explains_the_optional_miss_in_notes_and_metrics() -> Result[
+    (),
+    String,
+] waits {
+    let mut notes = ""
+    let mut tiers: List[build_report.Tier] = []
+    assert(publication_mode(Ok(("", SaveQueued))) == "background")
+    assert(publication_mode(Ok(("", SaveCommitted))) == "synchronous")
+    assert(publication_mode(Ok(("", SaveDropped("full")))) == "dropped")
+    assert(publication_mode(Ok(("", SaveFailed("no endpoint")))) == "failed")
+    assert(publication_mode(Ok(("", SaveSkipped("no output")))) == "disabled")
+    report_save(Ok(("", SaveCommitted)), mut notes, mut tiers)
+    assert(notes == "" && tiers[0].reason == Some("committed"))
+    let mut sent = 0u64
+    let failure = send_generation(
+        generation_fixture(b"member")?,
+        scoped fn(_: Bytes) -> bool waits {
+            sent += 1
+            sent < 3
+        },
+    )
+    let Error(take reason) = take failure else {
+        return Error("unexpected handoff")
+    }
+    report_save(Error(take reason), mut notes, mut tiers)
+    assert(sent == 3 && string.contains(notes, "cannot send build generation page"))
+    let metrics = build_report.cache_json(tiers)
+    assert(string.contains(metrics, "\"cache\":\"publication\""))
+    assert(string.contains(metrics, "\"reason\":\"failed: cannot send build generation page\""))
+    Ok(())
 }
 
 fn save_layout_fixture(
