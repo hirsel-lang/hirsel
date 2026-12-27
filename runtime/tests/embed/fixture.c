@@ -68,6 +68,7 @@ static int respond(void *state, uint64_t id, uint8_t *data, uint64_t n,
         while (holding) assert(!pthread_cond_wait(&changed, &lock));
     }
     assert(!pthread_mutex_unlock(&lock));
+    if (guest_bytes) allocate_guest();
     if (allocate_send) {
         void *copy = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (copy == MAP_FAILED) {

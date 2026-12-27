@@ -315,10 +315,11 @@ leaves the order undefined. Only runtime workers use runtime alternate signal
 stacks. ABI calls leave host threads' signal stacks unchanged. The runtime
 installs no Mach exception port.
 
-**Run stops end the runtime, not the process.** The embed runtime does not do this yet: a run
-stop writes its line to standard error and ends the host process with status 102. By design,
-in the embed slot, every
-[FAIL-15](failure.md#fail-15-run-stops) run stop ends the **runtime generation** (EMB-4).
+**Run stops end the runtime, not the process.** A guest payload or stack
+refusal during startup returns `HIRSEL_REFUSED` with `HostMemory`. After startup,
+the terminal record carries `HIRSEL_END_RUN_STOP`, code zero and the name
+`HostMemory`. Host ABI buffer allocation refusals still return `HIRSEL_HOST_MEMORY`.
+Every [FAIL-15](failure.md#fail-15-run-stops) run stop must end the **runtime generation** (EMB-4).
 Generated code, the runtime and the providers raise a stop the same way as standalone. What
 differs is how it ends:
 

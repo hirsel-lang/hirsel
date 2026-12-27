@@ -173,6 +173,28 @@ static void guest_memory(void) {
         assert_idle();
         guest_bytes = 0;
         assert(!hirsel_embed_v4_start(&cfg, &rt, &report));
+        uint64_t max, seq;
+        uint32_t flags;
+        hirsel_session session;
+        assert(!hirsel_embed_v4_dial(rt, (hirsel_bytes){0}, &max, &session));
+        guest_bytes = sizes[i];
+        assert(hirsel_embed_v4_send(session, text("request")) == HIRSEL_ENDED);
+        assert(!setrlimit(RLIMIT_AS, &original));
+        guest_bytes = 0;
+        assert(hirsel_embed_v4_wait(session, HIRSEL_READY_RECV, 1, 0, &seq, &flags) == HIRSEL_ENDED);
+        assert(seq > 1 && (flags & HIRSEL_READY_END) && !(flags & HIRSEL_READY_SEND));
+        assert(hirsel_embed_v4_send(session, text("retry")) == HIRSEL_ENDED);
+        const uint8_t end[] = {HIRSEL_END_RUN_STOP, 0, 0, 0, 0, 0, 0, 0,
+            'H', 'o', 's', 't', 'M', 'e', 'm', 'o', 'r', 'y'};
+        hirsel_buffer short_end = {reason, sizeof end - 1, 0};
+        assert(hirsel_embed_v4_stop(rt, &short_end) == HIRSEL_TOO_SMALL && short_end.len == sizeof end);
+        assert(hirsel_embed_v4_recv(session, &report) == HIRSEL_ENDED);
+        assert(report.len == sizeof end && !memcmp(reason, end, sizeof end));
+        memset(reason, 0, sizeof reason);
+        assert(!hirsel_embed_v4_stop(rt, &report));
+        assert(report.len == sizeof end && !memcmp(reason, end, sizeof end));
+        assert_idle();
+        assert(!hirsel_embed_v4_start(&cfg, &rt, &report));
         assert(!hirsel_embed_v4_stop(rt, &report));
         assert_idle();
     }
@@ -180,8 +202,8 @@ static void guest_memory(void) {
 }
 
 int main(void) {
-    guest_memory();
     memory();
+    guest_memory();
     directories();
     puts("embed allocation refusal, retry and directory isolation passed");
 }
