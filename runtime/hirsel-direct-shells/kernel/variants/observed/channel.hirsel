@@ -1,6 +1,40 @@
-// The caller holds the ring lock and passes the result to unlock_ring. `unit` is
-// the unit whose running task makes this call, or zero. Its dispatcher looks at
-// every task again after that task's turn, so its own waiters need no notice.
+// Ends the wait of one ticket. `mark` is 1 for leave to look again and 2 for an
+// item that is already in the receiver's frame. `unit` is the unit whose running
+// task makes this call, or zero. Its dispatcher looks at every task again after
+// that task's turn, so its own waiters need no notice.
+@private_kernel
+fn signal_ticket(at: u64, mark: u64, all: bool, unit: u64) -> u64 noalloc {
+    let ctx = rt.borrow(RingTicket, at).ctx
+    trace_wake(ctx, rt.tls_get(), 1)
+    rt.atomic_store64(at + rt.offset_of(RingTicket, word), mark, Release)
+    let mut owed = 0
+    let target = rt.borrow(DirectContext, ctx).unit_root
+    if target != unit {
+        let ttask = rt.borrow(DirectContext, target).task
+        let returning = if !all
+            && unit != 0
+            && ttask != 0
+            && rt.borrow(DirectTask, ttask).cores == 0
+            && (
+                rt.atomic_load64(ttask + bytes[Task] + rt.offset_of(PooledUnitTail, claim), Relaxed)
+                    & (1 << 19)
+            )
+                != 0 {
+            returning_worker(unit)
+        } else {
+            0
+        }
+        owed = notify_ready(ctx, returning)
+    }
+    // Only a sibling can be moved to the front of this unit.
+    // Calls without a current unit leave the TLS check to promote_task.
+    if target == unit || unit == 0 {
+        promote_task(ctx)
+    }
+    owed
+}
+
+// The caller holds the ring lock and passes the result to unlock_ring.
 @private_kernel
 fn channel_wake(p: u64, send: bool, all: bool, unit: u64) -> u64 noalloc {
     let mut owed = 0
@@ -14,56 +48,27 @@ fn channel_wake(p: u64, send: bool, all: bool, unit: u64) -> u64 noalloc {
     while at != 0 {
         let next = rt.borrow(RingTicket, at).next
         if rt.atomic_load64(at + rt.offset_of(RingTicket, word), Acquire) == 0 {
-            let ctx = rt.borrow(RingTicket, at).ctx
-            trace_wake(ctx, rt.tls_get(), 1)
-            rt.atomic_store64(at + rt.offset_of(RingTicket, word), 1, Release)
-            let target = rt.borrow(DirectContext, ctx).unit_root
-            if target != unit {
-                let ttask = rt.borrow(DirectContext, target).task
-                let returning = if !all
-                    && unit != 0
-                    && ttask != 0
-                    && rt.borrow(DirectTask, ttask).cores == 0
-                    && (
-                        rt.atomic_load64(
-                            ttask + bytes[Task] + rt.offset_of(PooledUnitTail, claim),
-                            Relaxed,
-                        )
-                            & (1 << 19)
-                    )
-                        != 0 {
-                    returning_worker(unit)
-                } else {
-                    0
-                }
-                owed = owed | notify_ready(ctx, returning)
-            }
-            // Only a sibling can be moved to the front of this unit.
-            // Calls without a current unit leave the TLS check to promote_task.
-            if target == unit || unit == 0 {
-                promote_task(ctx)
-            }
-            at = if all {
-                next
-            } else {
-                0
-            }
-        } else if all {
-            at = next
+            owed = owed | signal_ticket(at, 1, all, unit)
+        }
+        at = if all {
+            next
         } else {
-            at = 0
+            0
         }
     }
     owed
 }
 
 // The ring lock protects each stack ticket from registration to unlink.
-// A wake grants permission to recheck, never ownership of the item.
+// The result is the ticket's word: 0 without a wake, 1 for leave to look again,
+// both with the ring lock held. A receive that passes `data` can also get 2: the
+// item is in place, the ticket is unlinked and the lock is not held.
 @private_kernel
-fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool noalloc {
+fn park_channel(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u64) -> u64 noalloc {
     let ticket = rt.stack_alloc(bytes[RingTicket], 8)
     rt.zero(ticket, bytes[RingTicket])
     rt.store64(ticket + rt.offset_of(RingTicket, ctx), ctx)
+    rt.store64(ticket + rt.offset_of(RingTicket, data), data)
     let head = if send {
         p + rt.offset_of(PlainChannel, senders)
     } else {
@@ -101,10 +106,20 @@ fn park_channel(ctx: u64, p: u64, send: bool, clock: u64, deadline: u64) -> bool
     }
     // Only the ring lock protects the ticket. The next receive attempt
     // takes the transfer lock, if needed, after checking cancellation.
-    spin_lock(channel_lock(p))
+    // A sender that delivered uses this frame until it releases the lock.
     trace_run(ctx)
-    dlist_unlink(head, ticket, rt.offset_of(RingTicket, prev))
-    rt.atomic_load64(ticket + rt.offset_of(RingTicket, word), Acquire) != 0
+    let word = ticket + rt.offset_of(RingTicket, word)
+    let mut mark = rt.atomic_load64(word, Acquire)
+    if mark != 2 || rt.atomic_load64(channel_lock(p), Acquire) != 0 {
+        spin_lock(channel_lock(p))
+        mark = rt.atomic_load64(word, Acquire)
+        if mark == 2 {
+            spin_unlock(channel_lock(p))
+        } else {
+            dlist_unlink(head, ticket, rt.offset_of(RingTicket, prev))
+        }
+    }
+    mark
 }
 
 @private_kernel

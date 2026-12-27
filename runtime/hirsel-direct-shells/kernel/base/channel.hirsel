@@ -49,7 +49,7 @@ type ConnChannel {
 type RingTicket {
     next: u64,
     ctx: u64,
-    reserved: u64,
+    data: u64,
     word: Inline[u64, 3],
     prev: u64,
 }
@@ -367,7 +367,7 @@ fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u
         let mut result = ring_transfer(p, data, send)
         let mut owed = 0
         if result == 1u8 {
-            let signalled = park_channel(ctx, p, send, clock, deadline)
+            let signalled = park_channel(ctx, p, send, 0, clock, deadline) != 0
             if signalled {
                 if hirsel_core_cancel_visible(ctx) == 0u8 {
                     result = ring_transfer(p, data, send)
@@ -399,7 +399,7 @@ fn channel_finish(
 ) -> u8 noalloc {
     let mut result = 1u8
     let mut owed = 0
-    let signalled = park_channel(ctx, p, send, clock, deadline)
+    let signalled = park_channel(ctx, p, send, 0, clock, deadline) != 0
     if signalled {
         if hirsel_core_cancel_visible(ctx) == 0u8 {
             result = ring_transfer(p, data, send)
@@ -844,6 +844,21 @@ pub fn hirsel_core_conn_send_rec(
     hirsel_core_conn_send(ctx, p, data, site, true)
 }
 
+// Whether a send may put its item straight into this waiting receiver's frame.
+// Tasks of one unit see each other's sends and receives in one order, so there
+// the receiver takes its item when it runs. So does one that was signalled or
+// cancelled, or that has refunds to take first.
+@private_kernel
+fn takes_item(at: u64, unit: u64) -> bool noalloc {
+    let ticket = rt.borrow(RingTicket, at)
+    let ctx = ticket.ctx
+    ticket.data != 0
+        && rt.atomic_load64(at + rt.offset_of(RingTicket, word), Acquire) == 0
+        && rt.borrow(DirectContext, ctx).unit_root != unit
+        && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
+        && hirsel_core_cancel_visible(ctx) == 0u8
+}
+
 // A try on a copy-only connection where nobody waits for room. False decides nothing and
 // changes nothing.
 @private_kernel
@@ -859,16 +874,24 @@ fn send_copy(ctx: u64, p: u64, data: u64) -> bool noalloc {
         && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
     let mut owed = 0
     if ready {
-        let item = connection_slot(p, n)
-        rt.store64(item, 0)
-        copy_item(item + 8, data, conn.common.stride - 8)
-        rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
+        let unit = rt.borrow(DirectContext, ctx).unit_root
+        let front = conn.ring.receivers
         progress(ctx)
-        if conn.ring.receivers != 0 {
-            owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
-        }
-        if conn.watch != 0 {
-            owed = owed | wake_watch(p)
+        if n == 0 && front != 0 && takes_item(front, unit) {
+            copy_item(rt.borrow(RingTicket, front).data, data, conn.common.stride - 8)
+            dlist_unlink(channel_receivers(p), front, rt.offset_of(RingTicket, prev))
+            owed = signal_ticket(front, 2, false, unit)
+        } else {
+            let item = connection_slot(p, n)
+            rt.store64(item, 0)
+            copy_item(item + 8, data, conn.common.stride - 8)
+            rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
+            if front != 0 {
+                owed = channel_wake(p, false, false, unit)
+            }
+            if conn.watch != 0 {
+                owed = owed | wake_watch(p)
+            }
         }
     }
     unlock_ring(p, owed)
@@ -1015,12 +1038,23 @@ fn receive_item(
                 } else {
                     0xffffffffffffffff
                 }
-                let signalled = park_channel(ctx, p, false, mark, at)
-                if signalled && hirsel_core_cancel_visible(ctx) != 0u8 {
-                    owed = owed
-                        | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+                // A timed receive looks at the queue and its clock after each wake.
+                let frame = if timed || rt.borrow(ConnChannel, p).copy_only == 0 {
+                    0
+                } else {
+                    data
                 }
-                unlock_ring(p, owed)
+                let signal = park_channel(ctx, p, false, frame, mark, at)
+                if signal == 2 {
+                    r.kind = 0
+                    waiting = false
+                } else {
+                    if signal != 0 && hirsel_core_cancel_visible(ctx) != 0u8 {
+                        owed = owed
+                            | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
+                    }
+                    unlock_ring(p, owed)
+                }
             } else {
                 unlock_connection(p, owed)
             }

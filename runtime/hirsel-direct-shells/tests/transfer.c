@@ -509,6 +509,62 @@ static uint8_t plain_backpressure(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static uint8_t plain_receiver(Word ctx, Word *out, Word *input) {
+    Word value = 0;
+    __atomic_fetch_add(&cancel_started, 1, __ATOMIC_RELEASE);
+    Pair r = hirsel_core_conn_receive(ctx, input[0], &value, 0, true);
+    if (r.first == 256) hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
+    assert(r.first == 0 || r.first == 1 || r.first == 256);
+    *out = r.first ? 0 : value;
+    return 0;
+}
+
+// An item sent while another unit waits for it goes to that receive or stays in
+// the queue, never both or neither, wherever a cancellation falls. A waiting
+// receive cancelled before the send does not take the item.
+static uint8_t waiting_receives(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    enum { ROUNDS = 64 };
+    static Unit u = {
+        .bridge = plain_receiver,
+        .layout = {{8, 8, 8, 0}, {8, 8, 8, 0}},
+        .input = {8},
+        .output = {8},
+    };
+    Word initial = available(ctx), late = 0;
+    for (Word round = 0; round < ROUNDS; ++round) {
+        Channel c = hirsel_core_conn_new(ctx, 2, 4096, plain_row, 8, 0);
+        assert(c.sender && !c.status);
+        __atomic_store_n(&cancel_started, 0, __ATOMIC_RELAXED);
+        UnitSpawn r[2];
+        Word got[2], left = 0, sent = 0;
+        for (Word i = 0; i < 2; ++i) {
+            r[i] = hirsel_core_spawn_unit(ctx, 10, 4096, &c.receiver, &u, 0);
+            assert(r[i].task && !r[i].status);
+        }
+        while (__atomic_load_n(&cancel_started, __ATOMIC_ACQUIRE) < 2) sched_yield();
+        struct timespec settle = {0, 1000000};
+        nanosleep(&settle, NULL);
+        if (round % 4 == 0) hirsel_core_cancel(ctx, r[0].task);
+        for (Word i = 0; i < 1 + round % 2; ++i, ++sent) post(ctx, c, &(Word){i + 1});
+        if (round % 4 >= 2) hirsel_core_cancel(ctx, r[round / 4 % 2].task);
+        // With one item the other receive waits until the last client goes.
+        hirsel_core_client_drop(ctx, c.sender);
+        for (Word i = 0; i < 2; ++i) join_value(ctx, r[i], &got[i]);
+        if (round % 4 == 0) late += got[0] != 0;
+        Word sum = got[0] + got[1];
+        while (!hirsel_core_conn_receive(ctx, c.receiver, &left, 0, false).first) sum += left;
+        assert(sum == sent * (sent + 1) / 2);
+        assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    }
+    // A receive slower than the settling time may still pass its check first.
+    assert(late < ROUNDS / 8);
+    hirsel_core_refunds_drain(ctx);
+    assert(available(ctx) == initial);
+    return 0;
+}
+
 static uint8_t backpressure_stress(Word ctx, Word config, Word out) {
     (void)config;
     (void)out;
@@ -1238,6 +1294,7 @@ int main(void) {
     input[35] = 4;
     assert(!hirsel_core_os_run(input, 0, backpressure_stress));
     assert(!hirsel_core_os_run(input, 0, plain_backpressure));
+    assert(!hirsel_core_os_run(input, 0, waiting_receives));
     assert(!hirsel_core_os_run(input, 0, channel_wake_and_release_laws));
     assert(!hirsel_core_os_run(input, 0, nonempty_rows_unit_controls));
     Word observed_input[64] = {
