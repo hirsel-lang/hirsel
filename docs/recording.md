@@ -63,10 +63,11 @@ grants are refused before opening their sources or touching a recording.
   in the same order of turns, also where several tasks share one bound.
 - Only code that the program links is judged. Its package may hold functions that use a
   sealed key or an unsupported helper, as long as the recorded entry never reaches them.
-- A program may link code for a handle that it has no way to get, but not code that makes the
-  handle. This covers dropping a `Client`, `Socket` or `Secret[Bytes]`, every operation on a
-  native file, directory or directory listing, publishing to a posted value and writing
-  telemetry. Connections made by deterministic `conn.new` are rebuilt in the same order, so
+- A program may link code for a handle that it has no way to get. An externally supplied
+  `Client`, `Socket` or `Secret[Bytes]` has no maker in the recorded entry. Native file,
+  directory and directory-listing operations, publishing to a posted value and writing
+  telemetry remain unsupported. Connections made by deterministic `conn.new`
+  are rebuilt in the same order, so
   `conn.client`, sending, receiving, timed receiving and endpoint drops replay with the same
   scheduler decisions. If a run reached one of the unsupported file, publisher, telemetry or
   secret operations anyway, it would stop with status 102 before the operation had any effect,
