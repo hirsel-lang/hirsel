@@ -1147,6 +1147,217 @@ fn config_value(
     fail("the schema has no type \(of)")
 }
 
+fn registry_config(prefix: String, origin: String, auth: String) -> String {
+    let pins = result.unwrap(pkg_registry.public_trust())
+    "Route(prefix: \(prefix), url: \"\(origin)\", release_key: \"\(pins.release_key)\", status_key: \"\(pins.status_key)\", legal_key: \"rwdIgW0t0iNMEmbGMP1ITHVmJQVikWfmpSF89kgMimA=\", quorum: Preview\(auth))"
+}
+
+@test
+fn registry_read_auth_selects_only_the_configured_origin() -> Result[(), String] {
+    let host = registry_config(
+        "HostPrefix(\"h.test\")",
+        "https://r.test",
+        ", read_auth: Some(Bearer(Environment(\"REG_TOKEN\")))",
+    )
+    let tenant = registry_config(
+        "Tenant(host: \"h.test\", tenant: \"t\")",
+        "https://t.test",
+        ", read_auth: Some(Bearer(File(\"/run/secrets/reg.token\")))",
+    )
+    let doc = "user_v1.Config(routes: [\(host), \(tenant)])"
+    let configured = pkg_registry.configured_routes(string.as_bytes(doc))?
+    let mut pin = pkg_registry.public_trust()?
+    pin.origin = "https://pinned.test"
+    let routes = pkg_registry.pinned_routes(configured, [("other.test", clone(pin))])?
+    let public = pkg_registry.public_trust()?
+    let digest = pkg_registry.trust_digest(public)
+    assert(
+        pkg_archive_core.hex_of(digest)
+            == "b1b5681fa0b1953a0ec2c1d47c4883887d4faccd8677cc947b10a93384c022e0",
+    )
+    let cases: List[
+        (String, String, Option[depot_cache.Credential]),
+    ] = [
+        ("h.test/t/lib", "https://t.test", Some(FromFile("/run/secrets/reg.token"))),
+        ("h.test/tt/lib", "https://r.test", Some(FromEnvironment("REG_TOKEN"))),
+        ("other.test/lib", "https://pinned.test", None),
+        ("third.test/lib", clone(public.origin), None),
+    ]
+    for (name, origin, auth) in cases {
+        let route = pkg_registry.selected_route(routes, name, None)?
+        assert(route.trust.origin == origin && route.read_auth == auth)
+        assert(pkg_registry.route_for_url(routes, "\(origin)/log/checkpoint")?.read_auth == auth)
+        assert(pkg_registry.trust_digest(route.trust) == digest)
+        let mut anonymous = clone(public)
+        anonymous.origin = clone(origin)
+        assert(
+            pkg_registry.watch_name(route.trust, "h.test")
+                == pkg_registry.watch_name(anonymous, "h.test"),
+        )
+    }
+    let replaced = pkg_registry.pinned_routes(configured, [("h.test", take pin)])?
+    assert(pkg_registry.selected_route(replaced, "h.test/lib", None)?.read_auth == None)
+    assert(result.is_err(pkg_registry.route_for_url(replaced, "https://r.test/log/checkpoint")))
+    assert(result
+        .is_err(pkg_registry.route_for_url(routes, "https://r.test.example/log/checkpoint")))
+    Ok(())
+}
+
+@test
+fn registry_read_auth_must_agree_across_prefixes() -> Result[(), String] {
+    let sources: List[
+        String,
+    ] = [
+        "",
+        ", read_auth: None",
+        ", read_auth: Some(Bearer(Environment(\"REG_TOKEN\")))",
+        ", read_auth: Some(Bearer(Environment(\"OTHER_TOKEN\")))",
+        ", read_auth: Some(Bearer(File(\"/run/secrets/reg.token\")))",
+    ]
+    for a in 0u64 .. list.len(sources) {
+        for b in 0u64 .. list.len(sources) {
+            let host = registry_config("HostPrefix(\"h.test\")", "https://r.test", sources[a])
+            let tenant = registry_config(
+                "Tenant(host: \"h.test\", tenant: \"t\")",
+                "https://r.test",
+                sources[b],
+            )
+            let doc = "user_v1.Config(routes: [\(host), \(tenant)])"
+            let configured = pkg_registry.configured_routes(string.as_bytes(doc))?
+            match pkg_registry.routes(configured) {
+                Ok(_) => assert(a == b || a < 2 && b < 2),
+                Error(why) => {
+                    assert(a != b && (a >= 2 || b >= 2))
+                    assert(why == "contradictory registry trust for https://r.test")
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn registry_read_auth_refuses_invalid_sources_without_echoing_them() {
+    for auth in [
+        "\"sensitive\"",
+        "Bearer(Environment(\"sensitive\"))",
+        "Some(Basic(File(\"/sensitive\")))",
+        "Some(Bearer(Environment(\"\")))",
+        "Some(Bearer(File(\"sensitive\")))",
+        "Some(Bearer(File(\"/sensitive\\u{0}\")))",
+        "Some(Bearer(Environment(\"sensitive\\u{0}\")))",
+        "Some(Bearer(Sealed(\"sensitive\")))",
+        "Some(Bearer(File(\"/sensitive\", \"x\")))",
+    ] {
+        let row = registry_config("Global", "https://r.test", ", read_auth: \(auth)")
+        let whys = config_refusals("user_v1.Config(routes: [\(row)])")
+        assert(list.len(whys) == 2)
+        for why in whys {
+            assert(string.starts_with(why, "config.hdata:"))
+            assert(!string.contains(why, "sensitive"))
+        }
+    }
+    for origin in ["http://r.test", "https://r.test/path", "https://r.test@evil.test"] {
+        let row = registry_config(
+            "Global",
+            origin,
+            ", read_auth: Some(Bearer(Environment(\"REG_TOKEN\")))",
+        )
+        let whys = config_refusals("user_v1.Config(routes: [\(row)])")
+        assert(list.len(whys) == 2)
+        for why in whys {
+            assert(string.contains(why, "HTTPS registry origin"))
+        }
+    }
+}
+
+@test
+fn registry_read_auth_is_lazy_bounded_and_redacted() -> Result[(), String] waits {
+    let mut route = pkg_registry.Route(trust: pkg_registry.public_trust()?, read_auth: None)
+    route.trust.origin = "https://r.test"
+    let url = "https://r.test/status/checkpoint"
+    let absent = scoped fn(_name: String) -> Option[String] waits {
+        None
+    }
+    let missing = scoped fn(_path: String, _limit: u64) -> Result[Bytes, String] waits {
+        Error("private file error /secret")
+    }
+    assert(pkg_registry.read_bearer(route, url, false, absent, missing)? == b"")
+    route.read_auth = Some(FromEnvironment("REG_TOKEN"))
+    assert(
+        pkg_registry.read_bearer(route, url, false, absent, missing)
+            == Error("registry read_auth environment variable is unset or empty"),
+    )
+    let env = scoped fn(name: String) -> Option[String] waits {
+        assert(name == "REG_TOKEN")
+        Some("abc+/==\r\n")
+    }
+    for path in [
+        "log/checkpoint",
+        "log/tile/entries/000",
+        "status/checkpoint",
+        "e/key",
+        "c/frame.zst",
+        "v1/discovery/subject_scopes",
+    ] {
+        assert(
+            pkg_registry.read_bearer(
+                route, "https://r.test/\(path)",
+                path == "v1/discovery/subject_scopes",
+                env,
+                missing,
+            )?
+                == b"abc+/==",
+        )
+    }
+    assert(
+        pkg_registry.read_bearer(route, "https://r.test/v1/submit", true, absent, missing)? == b"",
+    )
+    assert(
+        pkg_registry.read_bearer(
+            route,
+            "https://r.test.evil/log/checkpoint",
+            false,
+            absent,
+            missing,
+        )
+            == Error("registry request outside pinned origin"),
+    )
+    route.read_auth = Some(FromFile("/secret"))
+    assert(
+        pkg_registry.read_bearer(route, url, false, absent, missing)
+            == Error("cannot read registry read_auth file"),
+    )
+    for raw in [
+        b"abc\n",
+        b"",
+        b"\r\n",
+        b"secret\n\n",
+        b"secret\r",
+        b"secret value",
+        b"secret:bad",
+        b"secret\xff",
+        list.filled(4097, b'a'),
+    ] {
+        let got = pkg_registry.read_bearer(
+            route,
+            url,
+            false,
+            absent,
+            scoped fn(path: String, limit: u64) -> Result[Bytes, String] waits {
+                assert(path == "/secret" && limit == 8192)
+                Ok(clone(raw))
+            },
+        )
+        if raw == b"abc\n" {
+            assert(got == Ok(b"abc"))
+        } else {
+            assert(got == Error("invalid registry read_auth token"))
+        }
+    }
+    Ok(())
+}
+
 /// Why each reader of the file refuses one document.
 fn config_refusals(doc: String) -> List[String] {
     let raw = string.as_bytes(doc)
@@ -1310,7 +1521,7 @@ fn user_config_strict_decode_and_git_auth_table() {
     let named =
         "user_v1.Config(routes: [Route(prefix: Tenant(host: \"h.test\", tenant: \"t\"), url: \"https://r.test\", release_key: \"r\", status_key: \"s\", legal_key: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\", quorum: Witnessed(first: \"a\", second: \"b\"))])"
     let trust = result.unwrap(pkg_registry.configured_routes(string.as_bytes(named)))
-    assert(trust[0].0 == "h.test/t" && trust[0].1.witnesses == Some(("a", "b")))
+    assert(trust[0].0 == "h.test/t" && trust[0].1.trust.witnesses == Some(("a", "b")))
     for (
         loose,
         want,

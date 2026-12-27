@@ -1055,11 +1055,26 @@ verified C offline. Retirement alone does not remove the frame.
 
 Trust configuration belongs to the invoking user's `hirsel/config.hdata` under XDG_CONFIG_HOME
 (default `~/.config`). Each `Route` in `user_v1.Config.routes` has `prefix`, `url`,
-`release_key`, `status_key`, `legal_key` and `quorum`. Use `Preview` for quorum 0 or
+`release_key`, `status_key`, `legal_key`, `quorum` and optional `read_auth`. Use `Preview` for quorum 0 or
 `Witnessed(first: ..., second: ...)` for two independent pinned C2SP note-verifier keys.
 Prefix is `Global`, `HostPrefix(HOST)` or `Tenant(host: HOST, tenant: TENANT)`. Match complete
 components of the canonical name and use the longest match.
 Reject duplicate prefixes, malformed trust or contradictory trust for the same origin.
+
+For authenticated reads, set `read_auth: Some(Bearer(Environment("REG_TOKEN")))` or
+`read_auth: Some(Bearer(File("/run/secrets/reg.token")))`. Omit the field or use
+`None` for anonymous reads. All routes to one canonical HTTPS origin must agree on
+the credential source, including whether one is set. A command-line pin replaces
+its route without inheriting a credential. Other routes keep their credentials.
+
+The client reads the variable or absolute file only when making a read request.
+It strips at most one final LF or CRLF and requires a valid Bearer token of 1 to
+4,096 bytes, as for remote cache reads. Missing or invalid credentials fail the
+read. The client sends `Authorization: Bearer <token>` only to the selected origin
+for GETs and the `whoami` subject-scope lookup. Registry requests never follow
+redirects. Signed submissions to `/v1/submit` carry no read token. Credentials and
+their sources stay out of manifests, locks, trust digests and watch cursors.
+
 The toolchain ships a built-in `Global` route: the public origin with the release, status and
 legal keys of its deployed discovery document and that document's quorum, `Preview` until
 witnessed selection is activated. User routes still win by longest prefix, and a user `Global`

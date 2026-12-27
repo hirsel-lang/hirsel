@@ -251,7 +251,15 @@ fn config_fields(kind: String) -> List[String] {
         "user_v1.Config" => ["host", "routes", "cache", "git_auth"],
         "ClientHost" => ["registry"],
         "RegistryClient" => ["min_age_s", "witness_fresh_s", "worker_silence"],
-        "Route" => ["prefix", "url", "release_key", "status_key", "legal_key", "quorum"],
+        "Route" => [
+            "prefix",
+            "url",
+            "release_key",
+            "status_key",
+            "legal_key",
+            "quorum",
+            "read_auth",
+        ],
         "Tenant" => ["host", "tenant"],
         "Witnessed" => ["first", "second"],
         "GitAuth" => ["repository", "credential"],
@@ -393,6 +401,15 @@ pub fn validate_user_config(
         let _ = config_record(doc, path, client, "registry", "RegistryClient")?
     }
     for route in config_records(doc, path, root, "routes", "Route")? {
+        let _ = route_auth(doc, path, route)?
+        if let Ok(Some(value)) = source.hdata.field(doc, route, "url") {
+            let url = route_value(doc, route, "url")?
+            if discovery_cli_core.disc_parse_registry_origin(Some(clone(url))) != Ok(url) {
+                return Error(
+                    "\(config_site(doc, path, value)): expected canonical HTTPS registry origin",
+                )
+            }
+        }
         for (name, kind) in [("prefix", "Tenant"), ("quorum", "Witnessed")] {
             if let Ok(Some(value)) = source.hdata.field(doc, route, name) {
                 if dep_edit_core.dep_cfg_is(doc, value, source.hdata.CALL, kind) {
@@ -420,9 +437,23 @@ pub fn configured_git_auth(data: Bytes, path: String) -> Result[List[GitAuthRout
     validate_user_config(doc, path)
 }
 
+fn route_auth(
+    doc: source.hdata.Document,
+    path: String,
+    row: source.hdata.NodeId,
+) -> Result[Option[depot_cache.Credential], String] {
+    let Ok(Some(value)) = source.hdata.field(doc, row, "read_auth") else {
+        return Ok(None)
+    }
+    Ok(
+        depot_cache.credential(doc, row, "read_auth")
+            ?=> |why| "\(config_site(doc, path, value)): \(why)",
+    )
+}
+
 /// The routes in one user's `hirsel/config.hdata`. An empty prefix is the global route, which
 /// is the public registry under the user's limits where the file names no other.
-pub fn configured_routes(data: Bytes) -> Result[List[(String, Trust)], String] {
+pub fn configured_routes(data: Bytes) -> Result[List[(String, Route)], String] {
     let doc = source.hdata.read(clone(data), source.hdata.limits())
         ?=> |r| source.hdata.format_refusal("config.hdata", data, r)
     let _ = validate_user_config(doc, "config.hdata")?
@@ -430,7 +461,7 @@ pub fn configured_routes(data: Bytes) -> Result[List[(String, Trust)], String] {
     let freshness = registry_seconds(doc, "witness_fresh_s", WITNESS_FRESH_S, 0, any)?
     let min_age = registry_seconds(doc, "min_age_s", MIN_AGE_S, 0, any)?
     let silence = registry_seconds(doc, "worker_silence", SILENCE_S, 1, any / 1000000000)?
-    let mut entries: List[(String, Trust)] = []
+    let mut entries: List[(String, Route)] = []
     let mut public = public_trust()?
     public.freshness = freshness
     public.min_age = min_age
@@ -439,7 +470,7 @@ pub fn configured_routes(data: Bytes) -> Result[List[(String, Trust)], String] {
         rows,
     ) = source.hdata.field(doc, source.hdata.root(), "routes")
         ?=> |_| "config.hdata: duplicate routes" else {
-        return Ok([("", take public)])
+        return Ok([("", Route(trust: take public, read_auth: None))])
     }
     let mut global = false
     let size = source.hdata.node(doc, rows).count
@@ -479,21 +510,24 @@ pub fn configured_routes(data: Bytes) -> Result[List[(String, Trust)], String] {
             mut entries,
             (
                 take scope,
-                Trust(
-                    origin: route_value(doc, row, "url")?,
-                    release_key: route_value(doc, row, "release_key")?,
-                    status_key: route_value(doc, row, "status_key")?,
-                    legal_key: pkg_archive_core.read_digest(legal, mut at)?,
-                    witnesses: take witnesses,
-                    freshness,
-                    min_age,
-                    silence,
+                Route(
+                    read_auth: route_auth(doc, "config.hdata", row)?,
+                    trust: Trust(
+                        origin: route_value(doc, row, "url")?,
+                        release_key: route_value(doc, row, "release_key")?,
+                        status_key: route_value(doc, row, "status_key")?,
+                        legal_key: pkg_archive_core.read_digest(legal, mut at)?,
+                        witnesses: take witnesses,
+                        freshness,
+                        min_age,
+                        silence,
+                    ),
                 ),
             ),
         )
     }
     if !global {
-        list.push(mut entries, ("", take public))
+        list.push(mut entries, ("", Route(trust: take public, read_auth: None)))
     }
     Ok(take entries)
 }
@@ -501,20 +535,21 @@ pub fn configured_routes(data: Bytes) -> Result[List[(String, Trust)], String] {
 /// The user's routes with each command-line pin replacing the route it names, under the limits
 /// the user's config sets for every route.
 pub fn pinned_routes(
-    configured: List[(String, Trust)],
+    configured: List[(String, Route)],
     pins: List[(String, Trust)],
 ) -> Result[Routes, String] {
-    let mut rows: List[(String, Trust)] = []
+    let mut rows: List[(String, Route)] = []
     for (scope, pin) in pins {
         let mut trust = clone(pin)
-        if let Some((_, user)) = list.first(configured) {
+        if let Some((_, route)) = list.first(configured) {
+            let user = view route.trust
             trust.freshness = user.freshness
             trust.min_age = user.min_age
             trust.silence = user.silence
         }
-        list.push(mut rows, (clone(scope), take trust))
+        list.push(mut rows, (clone(scope), Route(trust: take trust, read_auth: None)))
     }
-    for (prefix, trust) in configured {
+    for (prefix, route) in configured {
         let mut replaced = false
         for (scope, _) in pins {
             if scope == prefix {
@@ -522,7 +557,7 @@ pub fn pinned_routes(
             }
         }
         if !replaced {
-            list.push(mut rows, (clone(prefix), clone(trust)))
+            list.push(mut rows, (clone(prefix), clone(route)))
         }
     }
     let mut table = routes(rows)?
@@ -532,12 +567,46 @@ pub fn pinned_routes(
     Ok(take table)
 }
 
-/// The seconds a registry on these routes may send nothing before its request fails.
-pub fn route_silence(table: Routes) -> u64 {
-    match map.get(table.pins, "") {
-        Some(trust) => trust.silence,
-        None => SILENCE_S,
+/// Every prefix for an origin must agree on both log trust and read credentials.
+pub fn route_for_url(table: Routes, url: String) -> Result[Route, String] {
+    for (_, route) in table.pins {
+        if string.starts_with(url, "\(route.trust.origin)/") {
+            return Ok(clone(route))
+        }
     }
+    Error("registry request outside configured origins")
+}
+
+pub fn read_bearer(
+    route: Route,
+    url: String,
+    post: bool,
+    env: scoped fn(String) -> Option[String] waits,
+    file: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[Bytes, String] waits {
+    if !string.starts_with(url, "\(route.trust.origin)/") {
+        return Error("registry request outside pinned origin")
+    }
+    if post && url != "\(route.trust.origin)/v1/discovery/subject_scopes" {
+        return Ok(b"")
+    }
+    let text = match view route.read_auth {
+        None => return Ok(b""),
+        Some(FromEnvironment(name)) => {
+            let Some(take value) = env(name) else {
+                return Error("registry read_auth environment variable is unset or empty")
+            }
+            take value
+        },
+        Some(FromFile(path)) => {
+            let raw = file(path, 8192) ?=> |_| "cannot read registry read_auth file"
+            string.from_utf8(take raw) ?=> |_| "invalid registry read_auth token"
+        },
+    }
+    let Some(take token) = depot_cache.bearer(text) else {
+        return Error("invalid registry read_auth token")
+    }
+    Ok(string.into_bytes(take token))
 }
 
 /// The route that receives a scope's bindings and grants.
@@ -550,7 +619,8 @@ pub fn route_for_scope(table: Routes, scope: String) -> Result[Trust, String] {
 pub fn route_trusts(table: Routes) -> List[Trust] {
     let mut origins: List[String] = []
     let mut found: Map[String, Trust] = map.new()
-    for (_, trust) in table.pins {
+    for (_, route) in table.pins {
+        let trust = view route.trust
         let asked = list.is_empty(table.named) || list.contains(table.named, trust.origin)
         if asked && !map.contains(found, trust.origin) {
             list.push(mut origins, clone(trust.origin))
