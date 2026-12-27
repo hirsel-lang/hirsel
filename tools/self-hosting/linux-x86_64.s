@@ -4,6 +4,7 @@
 .equ STATE, 0x3ff000
 .equ EPOCH, 40
 .equ WORKER_CHUNKS, 56
+.equ WORKER_MAPS, 2120
 .equ CAUSE_CHAIN, 2208
 .equ FAIL_TEXT, 2240
 .equ STACK_FLOOR, 2256
@@ -4685,6 +4686,18 @@
     syscall
     jmp .Ldisp_chunk_loop
 .Ldisp_chunk_done:
+    # What the worker still had in mappings of its own, linked by native_heap.s.
+    mov r13, [r8 + WORKER_MAPS]
+.Ldisp_map_loop:
+    test r13, r13
+    jz .Ldisp_map_done
+    mov rdi, r13
+    mov rsi, [r13]
+    mov r13, [r13 + rsi - 16]
+    mov eax, 11
+    syscall
+    jmp .Ldisp_map_loop
+.Ldisp_map_done:
     add r12, 1
     xor eax, eax
     jmp .Ldisp_clean_loop
@@ -4903,6 +4916,49 @@
     mov r15, [rax + 8]
     test r15, r15
     jz .Lbridge_empty
+    # A mapping that this worker alone holds changes hands. Anything else is copied, and the join
+    # frees what the worker had.
+    mov ecx, 0x400000
+    cmp r14, rcx
+    jb .Lbridge_copy
+    movzx ecx, byte ptr [r14 - 16]
+    cmp ecx, 255
+    jne .Lbridge_copy
+    movzx ecx, byte ptr [r14 - 9]
+    cmp ecx, 192
+    jb .Lbridge_copy
+    mov rax, [r14 - 24]
+    cmp rax, 1
+    jne .Lbridge_copy
+    lea rdi, [r14 - 32]
+    add rdi, [rdi]
+    mov rdx, [rdi - 16]
+    mov r8, [rdi - 8]
+    xor eax, eax
+    mov [rdi - 16], rax
+    mov [rdi - 8], rax
+    test rdx, rdx
+    jz .Lbridge_last
+    mov rax, [rdx]
+    mov [rdx + rax - 8], r8
+.Lbridge_last:
+    test r8, r8
+    jz .Lbridge_first
+    mov rax, [r8]
+    mov [r8 + rax - 16], rdx
+    jmp .Lbridge_give
+.Lbridge_first:
+    mov ecx, STATE
+    mov rcx, [rcx + 8*r12 + WORKER_STATES]
+    mov [rcx + WORKER_MAPS], rdx
+.Lbridge_give:
+    xor eax, eax
+    mov qword ptr [r14 - 16], 255
+    mov [r14 - 8], rax
+    mov [r13], r14
+    mov [r13 + 8], r15
+    jmp .Lbridge_free_ret
+.Lbridge_copy:
     mov rsi, r15
     add rsi, 4127
     and rsi, -4096
@@ -4916,7 +4972,7 @@
     syscall
     movabs rcx, -4096
     cmp rax, rcx
-    ja .Lbridge_fail_free
+    ja .Lbridge_fail
     mov [rax], rbx
     xor edx, edx
     # The caller of the dispatch is the one owner of what a worker hands back.
@@ -4954,27 +5010,9 @@
 .Lbridge_free_ret:
     xor ebx, ebx
     jmp .Lbridge_cleanup
-.Lbridge_fail_free:
-    mov ebx, 1
-    jmp .Lbridge_cleanup
 .Lbridge_fail:
-    xor r14, r14
     mov ebx, 1
 .Lbridge_cleanup:
-    mov ecx, 0x400000
-    cmp r14, rcx
-    jb .Lbridge_unreg
-    mov rax, [r14 - 16]
-    mov r8d, 255
-    and rax, r8
-    cmp rax, r8
-    jne .Lbridge_unreg
-    mov rdi, r14
-    sub rdi, 32
-    mov rsi, [rdi]
-    mov eax, 11
-    syscall
-.Lbridge_unreg:
     mov r12, [rbp - 64]
     mov ecx, STATE
     xor eax, eax

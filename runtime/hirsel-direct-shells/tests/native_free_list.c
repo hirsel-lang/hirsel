@@ -27,8 +27,8 @@
  * 4. Multi-threaded fallback (boot-owned block skipped, worker-owned block freed to worker heap).
  * 5. Tracing enabled (both buffer and header trace records emitted on fd 198).
  *
- * Then the mappings the boot thread keeps and the pages it returns, that it can free what the
- * compiler's parallel dispatch copied out of a worker, how a worker's page is found,
+ * Then the mappings the boot thread keeps and the pages it returns, that the
+ * compiler's parallel dispatch keeps only what its workers hand back, how a worker's page is found,
  * 4 and 8 workers at once on a boot heap they cannot write, and each misuse that must trap. Assembled with HIRSEL_DEBUG_HEAP the heap also traps
  * on a double free and on a write to a free block. */
 __asm__(".section .text.observer,\"ax\"\n"
@@ -67,6 +67,8 @@ enum {
     OBSERVE_W = 2304 / 8,
     MT_FLAG_W = 2312 / 8,
     BOOT_TID_W = 2320 / 8,
+    PAR_CPUS_W = 2328 / 8,
+    PAR_HOOK_W = 2336 / 8,
     WORKERS_W = 2344 / 8,
     WORKER_TIDS_W = 2368 / 8,
     WORKER_STATES_W = 2624 / 8,
@@ -81,6 +83,7 @@ enum {
     FREED_W = 2080 / 8,
     WHEN_W = 2096 / 8,
     AWAY_W = 2104 / 8,
+    MAPS_W = 2120 / 8,
     HINTS_W = 3072 / 8,
     HINTS = 128,
 };
@@ -660,30 +663,151 @@ static struct Out worker_list(Word *closure, Word worker) {
     return (struct Out){(Word)header, 0};
 }
 
-/* The dispatch's last routine runs one worker and copies its list to a mapping. Its only call has
- * no target until the compiler links it. */
-static void dispatched_list(void) {
+/* The dispatch's last routine runs one worker and hands back its list. Its only call has no target
+ * until the compiler links it. */
+typedef Word (*Bridge)(Word, Word *, Word *);
+
+static Bridge linked_bridge(struct Out (*work)(Word *, Word)) {
     extern unsigned char dispatch[], dispatch_end[];
-    unsigned char *entry = 0, *call = 0;
-    for (unsigned char *p = dispatch; p + 5 <= dispatch_end; p++) {
+    static unsigned char *entry, *call;
+    for (unsigned char *p = dispatch; !call && p + 5 <= dispatch_end; p++) {
         if (!memcmp(p, "\x55\x48\x89\xe5", 4)) entry = p;
-        if (!memcmp(p, "\xe8\0\0\0\0", 5)) {
-            assert(!call);
-            call = p;
-        }
+        if (!memcmp(p, "\xe8\0\0\0\0", 5)) call = p;
     }
     assert(entry && call > entry);
     Word page = (Word)call & -4096;
     assert(!mprotect((void *)page, 8192, PROT_READ | PROT_WRITE | PROT_EXEC));
-    int32_t target = (int32_t)((Word)worker_list - (Word)(call + 5));
+    int32_t target = (int32_t)((Word)work - (Word)(call + 5));
     memcpy(call + 1, &target, 4);
+    return (Bridge)entry;
+}
+
+static void dispatched_list(void) {
+    Bridge bridge = linked_bridge(worker_list);
     reset_state(state);
     Word got[3] = {0}, request[3] = {3, 11, 0};
-    Word failed = ((Word(*)(Word, Word *, Word *))entry)(0, got, request);
+    Word failed = bridge(0, got, request);
     assert(!failed && got[1] == 8192);
     for (Word i = 0; i < 1024; i++) assert(((Word *)got[0])[i] == 0x5a5a5a5a5a5a5a5aULL);
     assert(!heap_free((void *)got[0]).status);
     assert(state[CACHE_W] == 16 && state[CACHE_W + 2] == got[0] - 32);
+    empty_boot();
+}
+
+enum { LARGE = 24 };
+static struct Object large[MOST][LARGE], answer[MOST], lent;
+static Word left[MOST][LARGE];
+
+/* Frees and grows large mappings in every position, then leaves with most of them still held. */
+static struct Out leaving(Word *closure, Word worker) {
+    assert(closure[0] == 11);
+    struct Object *o = large[worker];
+    Word seed = 0x9e3779b97f4a7c15ULL * (worker + 1);
+    for (Word i = 0; i < LARGE; i++) {
+        if (i % 2) {
+            o[i] = take(SLAB_LIMIT + 4096 * i + 1, 0, i << 32 | 1);
+        } else {
+            o[i] = take_list(8, 8, i << 32 | 1);
+            push(o + i, SLAB_LIMIT / 8 + 512 * i);
+        }
+    }
+    for (Word step = 0; step < 400; step++) {
+        const Word i = next_random(&seed) % LARGE;
+        if (i % 2) {
+            drop(o + i);
+            o[i] = take(SLAB_LIMIT + 1 + next_random(&seed) % (1 << 20), 0, step << 32 | 1);
+        } else if (o[i].items < 1 << 18) {
+            push(o + i, o[i].at[2] - o[i].items + 1);
+        } else {
+            drop(o + i);
+            o[i] = take_list(8, 8, step << 32 | 1);
+            push(o + i, SLAB_LIMIT / 8 + 1);
+        }
+    }
+    for (Word i = 0; i < LARGE; i++) {
+        check(o + i);
+        left[worker][i] = i % 2 ? (Word)o[i].at : o[i].at[0];
+    }
+    /* What it hands back is its own mapping, a list too small for one, or the caller's. */
+    struct Object *a = answer + worker;
+    if (worker == 2) {
+        *a = take_list(8, 8, 7);
+        a->at[0] = lent.at[0];
+        a->items = lent.items;
+        a->first = lent.first;
+    } else {
+        *a = take_list(8, 8, worker << 40 | 1);
+        push(a, worker == 1 ? 100 : 40000);
+    }
+    /* The dispatch returns lists of bytes. */
+    a->at[1] = a->at[2] = 8 * a->items;
+    return (struct Out){(Word)a->at, 0};
+}
+
+struct Hand {
+    Bridge bridge;
+    Word *result, request[3], failed;
+};
+
+static void *handing(void *raw) {
+    struct Hand *h = raw;
+    h->failed = h->bridge(0, h->result, h->request);
+    return 0;
+}
+
+/* Stands in for the hook that runs the workers on threads. */
+static Word on_threads(Word stack, Word workers, Word root, Word *request) {
+    pthread_t threads[MOST];
+    struct Hand hands[MOST];
+    const Bridge bridge = linked_bridge(leaving);
+    assert(stack && root && request[0] == workers && workers <= MOST);
+    for (Word i = 0; i < workers; i++) {
+        hands[i] = (struct Hand){bridge, (Word *)request[3] + 2 * i,
+                                 {i, request[1], request[2]}, 1};
+        assert(!pthread_create(threads + i, 0, handing, hands + i));
+    }
+    for (Word i = 0; i < workers; i++) {
+        assert(!pthread_join(threads[i], 0));
+        assert(!hands[i].failed);
+    }
+    return 0;
+}
+
+/* After the join nothing is left of a worker but the lists it handed back, which the caller can
+ * read, grow and free. */
+static void dispatched_mappings(void) {
+    enum { WORKERS = 4 };
+    extern unsigned char dispatch[];
+    reset_state(state);
+    state[EPOCH_W] = 0x100;
+    state[PAR_CPUS_W] = MOST;
+    state[PAR_HOOK_W] = (Word)on_threads;
+    lent = take_list(8, 8, 99);
+    push(&lent, 50000);
+    struct Object got[WORKERS];
+    Word rows[WORKERS], header[3] = {(Word)rows, WORKERS, WORKERS}, out = (Word)header, closure[2] = {11, 0};
+    for (Word i = 0; i < WORKERS; i++) {
+        got[i] = take_list(8, 8, 0);
+        rows[i] = (Word)got[i].at;
+    }
+    const Word charged = state[LIMIT_W];
+    struct Out run = ((struct Out(*)(Word *, Word *, Word))dispatch)(&out, closure, WORKERS);
+    assert(!run.value && !state[MT_FLAG_W] && state[LIMIT_W] == charged);
+    for (Word i = 0; i < WORKERS; i++) {
+        for (Word j = 0; j < LARGE; j++) unmapped(left[i][j] - 32);
+        assert(got[i].at[1] == 8 * answer[i].items);
+        got[i].at[1] = got[i].at[2] = got[i].items = answer[i].items;
+        got[i].first = answer[i].first;
+        check(got + i);
+    }
+    check(&lent);
+    assert(got[2].at[0] != lent.at[0]);
+    for (Word i = 0; i < WORKERS; i++) {
+        push(got + i, 70000);
+        drop(got + i);
+    }
+    drop(&lent);
+    assert(!state[LIMIT_W]);
     empty_boot();
 }
 
@@ -1550,6 +1674,7 @@ int main(void) {
     open_workers();
     kept_mappings();
     dispatched_list();
+    dispatched_mappings();
     growth_charges();
     shared_growth();
     refuse_syscall(SYS_mmap);

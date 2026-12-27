@@ -56,6 +56,9 @@
 .equ AWAY, 2104
 # Bytes of heap mappings, without the unused ends of the ones before the current.
 .equ MAPPED, 2112
+# The direct mappings of a worker, newest first. The last 16 bytes of each hold the next one and
+# the one before, so the dispatch that joins the worker can unmap those it still has.
+.equ WORKER_MAPS, 2120
 
 # The empty shell has no kernel imports. Enter once with the text base in
 # rdi and the decimal rate (or null) in rsi. Only a profiling launch maps a
@@ -742,8 +745,9 @@
     mov [rdi], r10
     jmp .Lcommit\@
 .Ldirect\@:
+    # Its header takes 32 bytes and a worker's links 16.
     mov r8, rsi
-    add r8, 4127
+    add r8, 4143
     jc \denied
     and r8, -4096
     cmp r8, CACHE_LIMIT
@@ -845,6 +849,10 @@
     cmp rax, rcx
     ja .Lrefused\@
     mov [rax], rsi
+    cmp rdi, STATE
+    je .Lmapped\@
+    hold_map rax, rsi, rdi, rcx
+.Lmapped\@:
     mov rsi, [rdi + 16]
     mov qword ptr [rax + 8], 1
     add rax, 16
@@ -1030,6 +1038,38 @@
 .Lrefunded\@:
 .endm
 
+# Puts the mapping of \size bytes at \base first among those of worker \state. Clobbers \link.
+.macro hold_map base, size, state, link
+    mov \link, [\state + WORKER_MAPS]
+    mov [\base + \size - 16], \link
+    mov qword ptr [\base + \size - 8], 0
+    mov [\state + WORKER_MAPS], \base
+    test \link, \link
+    je .Lheld\@
+    add \link, [\link]
+    mov [\link - 8], \base
+.Lheld\@:
+.endm
+
+.macro leave_map base, size, state, next, before
+    mov \next, [\base + \size - 16]
+    mov \before, [\base + \size - 8]
+    test \next, \next
+    je .Llast\@
+    add \next, [\next]
+    mov [\next - 8], \before
+    mov \next, [\base + \size - 16]
+.Llast\@:
+    test \before, \before
+    je .Lfirst\@
+    add \before, [\before]
+    mov [\before - 16], \next
+    jmp .Lleft\@
+.Lfirst\@:
+    mov [\state + WORKER_MAPS], \next
+.Lleft\@:
+.endm
+
 # Called on final release or when the logical backing has reached the borrowed size.
 .macro end_loan base, length, state
     mov \length, [\base]
@@ -1145,7 +1185,10 @@
     end_loan rdi, rsi, r11
     mov eax, STATE
     cmp r11, rax
-    jne .Lreturn\@
+    je .Lboot\@
+    leave_map rdi, rsi, r11, rax, rcx
+    jmp .Lreturn\@
+.Lboot\@:
     mov r8, r11
 .Lkeep\@:
     cache_room r8, rax, rcx
@@ -1327,10 +1370,28 @@
     mov rdi, rax
     push rsi
     mov rsi, rdx
+    cmp r9, STATE
+    je .Lunheld\@
+    leave_map rdi, rsi, r9, rcx, r10
+    # The items may grow over these words.
+    xor ecx, ecx
+    mov [rdi + rsi - 16], rcx
+    mov [rdi + rsi - 8], rcx
+.Lunheld\@:
     mov rdx, r8
     mov r10d, MREMAP_MAYMOVE
     mov eax, SYS_mremap
     syscall
+    cmp r9, STATE
+    je .Lreheld\@
+    movabs rcx, -4096
+    cmp rax, rcx
+    ja .Lunmoved\@
+    mov rdi, rax
+    mov rsi, rdx
+.Lunmoved\@:
+    hold_map rdi, rsi, r9, rcx
+.Lreheld\@:
     pop rsi
     mov rdi, r9
     mov r11, [rdi + 24]
