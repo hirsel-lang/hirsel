@@ -629,9 +629,30 @@ Custody frames in both directions have a 32-byte little-endian header:
 |---|---|
 | 1 resolved | Body is the recipe digest. `a` is the Place width. |
 | 2 started | |
-| 3 failed | `a` is 1 record, 2 kind, 3 image, 4 directory, 5 stream or assembly worker already open, 6 process, 8 release files, 9 a missing sealed value, 10 packed check, 11 wrong executor or 12 unavailable assembly worker. `b` is the errno for 6. |
+| 3 failed | `a` is 1 record, 2 kind, 3 image, 4 directory, 5 stream or assembly worker already open, 6 process, 8 release files, 9 a missing sealed value, 10 the pool cannot take the Place, 11 wrong executor or 12 unavailable assembly worker. `b` is the errno for 6. For 10 its low byte is the check below and the rest is a value. |
 | 4 exited | `a` is 0 for an exit code, 1 for a signal, 2 when unconfirmed. `b` is the value and, in the high half, the OOM kill count, all ones when unknown. |
 | 5 ingress notice | Body is one ingress control record. |
+
+Failure 10 names one check. host-run makes 1 to 7 and the pool worker makes the others.
+
+| Check | What refused the Place |
+|---|---|
+| 1 | The start names no pool or has no argument. |
+| 2 | `pack-check` or its output cannot be opened. |
+| 3 | `pack-check` did not start. |
+| 4 | `pack-check` used 5 seconds of processor time or took 30 seconds. The value is the milliseconds of processor time. |
+| 5 | host-run has no memory or descriptors for the Place. |
+| 6 | The pool worker did not start. The value is the errno. |
+| 7 | The pool worker stopped, or did not answer for 5 seconds, while it took the image. |
+| 8 | The pool worker has no memory for the image, or part of the image is missing. |
+| 9 | The pool worker has no descriptors or threads left. |
+| 10 | The launch arguments are not valid. |
+| 11 | A grant cannot be bound. The value is its number in the program, from 1. |
+| 12 | The digest of the release files is not valid. |
+| 13 | The Store seat or its journal streams are not valid. |
+| 14 | The memory for each instance differs. The value is what the image needs, in bytes. |
+| 15 | The run ended before it confirmed the start. |
+| 16 | A root Prepare cannot open its export or read its arguments. |
 
 A start with a stream first opens another `custody.sock` connection and
 writes the 8-byte operation number. Host-run checks its peer the same way.

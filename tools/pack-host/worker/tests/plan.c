@@ -1,5 +1,6 @@
 /* The worker maps each plan or refuses it with 11 before any write outside the image.
-   The launch words are empty, so a mapped plan is refused later with 10.
+   The launch words are empty, so a mapped plan is refused later with 10, whose next byte
+   is the check: 10 for launch words that are not valid.
    ROWS is the number of rows in the compiler's function table. */
 #define _GNU_SOURCE
 #include <assert.h>
@@ -15,7 +16,7 @@
 #include <unistd.h>
 
 enum { SLOTS = ROWS*8, TEXT = 4096, DATA = SLOTS+64, HEAD = 152 };
-enum { MAPPED = 10, REFUSED = 11 };
+enum { MAPPED = 10 | 10 << 8, REFUSED = 11 };
 enum { GRANTS = 2, NT, ND, NI, NF, BIND, START, FACT = 11, RELEASE, PREPARE, BINDINGS = 18 };
 static int pool;
 

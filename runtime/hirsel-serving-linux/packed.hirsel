@@ -31,11 +31,45 @@ fn packed_image(name: u64) -> u64 noalloc {
     image
 }
 
+// Failure 10 as this program holds it: the code, the check that refused in the next byte,
+// and a value above them. The report carries the last two as its `b`. The README lists the
+// checks, which the pool worker numbers from 8.
 @private_kernel
-fn packed_check_status(ready: bool, accepted: bool, load: bool) -> u64 noalloc {
-    if !ready {
-        10
-    } else if accepted {
+fn pool_refused(check: u64, value: u64) -> u64 noalloc {
+    10 | (check << 8) | (value << 16)
+}
+
+// The processor time a child has used, in milliseconds.
+@private_kernel
+fn child_cpu(child: u64) -> u64 noalloc {
+    let ts = rt.stack_alloc(bytes[ServingClock], 8)
+    rt.zero(ts, bytes[ServingClock])
+    // The kernel's clock of one process, which counts all its threads.
+    let clock = ((0 - 1 - rt.borrow(ServingChild, child).pid) << 3) | 2
+    let rc = rt.syscall(228, clock, ts)
+    rt.borrow(ServingClock, ts).seconds * 1000
+        + ((rt.borrow(ServingClock, ts).nanos >> 6) * 0x431bde8 >> 40)
+}
+
+// Waits for the image check. A loaded machine gives a sound check little processor time, so
+// that time is what has a limit. A check that is stuck uses none, so the wait has one too.
+@private_kernel
+fn check_finished(child: u64, limit: u64, wait: u64, spent: u64) -> bool noalloc {
+    let pidfd = rt.u64(rt.borrow(ServingChild, child).pidfd)
+    let deadline = now_custody() + wait
+    let mut done = wait_event(pidfd, 1, 200)
+    let mut used = child_cpu(child)
+    while !done && used < limit && remaining(deadline) != 0 {
+        done = wait_event(pidfd, 1, 200)
+        used = child_cpu(child)
+    }
+    rt.store64(spent, used)
+    done
+}
+
+@private_kernel
+fn packed_check_status(accepted: bool, load: bool) -> u64 noalloc {
+    if accepted {
         0
     } else if load {
         11
@@ -56,8 +90,9 @@ fn packed_check(s: u64, record: u64, out: u64, load: bool) -> u64 noalloc {
     rt.store16(leaf + bytes[Inline[u64, 2]], 103)
     let image = packed_image(rt.global(pack_check))
     let fd = hirsel_core_host_memfd(rt.global(pack_check))
-    let mut code = 10
+    let mut code = pool_refused(2, 0)
     if !bad(image) && !bad(fd) {
+        code = pool_refused(3, 0)
         hex_text(names, record + rt.offset_of(AssemblyRecord, recipe), 32)
         hex_text(
             names + rt.offset_of(PackedNames, image),
@@ -94,9 +129,21 @@ fn packed_check(s: u64, record: u64, out: u64, load: bool) -> u64 noalloc {
             table + rt.offset_of(ServingDescriptors, stderr),
             table,
         ) {
-            let ready = wait_event(rt.u64(rt.borrow(ServingChild, child).pidfd), 1, 5000)
-            let clean = retire(child, root, true)
-            code = packed_check_status(ready, ready && clean && seal_plan(fd, out, load), load)
+            let spent = rt.stack_alloc(8, 8)
+            if check_finished(child, 5000, 30000, spent) {
+                let clean = retire(child, root, true)
+                code = packed_check_status(clean && seal_plan(fd, out, load), load)
+            } else {
+                let killed = rt.syscall(
+                    424,
+                    rt.u64(rt.borrow(ServingChild, child).pidfd),
+                    9,
+                    0,
+                    0,
+                )
+                let clean = retire(child, root, true)
+                code = pool_refused(4, rt.load64(spent))
+            }
         }
     }
     if !bad(fd) && (!load || code != 0) {
@@ -287,17 +334,21 @@ fn find_pool(s: u64, key: u64) -> u64 noalloc {
     found
 }
 
-// `refusal` keeps its value unless the pool's memory limit cannot be set.
+// `refusal` receives why no pool started.
 @private_kernel
 fn new_pool(s: u64, key: u64, limit: u64, refusal: u64) -> u64 noalloc {
     let session = rt.borrow(ServingSession, s)
     let n = length(key)
     let mut found = 0
+    rt.store64(refusal, pool_refused(5, 0))
     if grow_nodes(s) {
         let image = packed_image(rt.global(pack_worker))
         let pair = rt.stack_alloc(bytes[ServingPair], 8)
         let table = rt.stack_alloc(bytes[ServingDescriptors], 8)
         let args = [rt.global(pack_worker), 0]
+        if bad(image) {
+            rt.store64(refusal, pool_refused(6, 2))
+        }
         if !bad(image) && rt.syscall(53, 1, 0x80005, 0, pair) == 0 {
             let pool = mapped(bytes[PackedPool] + n)
             if !bad(pool) {
@@ -326,9 +377,14 @@ fn new_pool(s: u64, key: u64, limit: u64, refusal: u64) -> u64 noalloc {
                     table,
                     0,
                 )
-                if err == no_memory_limit() {
-                    rt.store64(refusal, start_code(err))
-                }
+                rt.store64(
+                    refusal,
+                    if err == no_memory_limit() {
+                        start_code(err)
+                    } else {
+                        pool_refused(6, err)
+                    },
+                )
                 if session.count != before {
                     let node = node_at(s, before)
                     if err == 0 && rt.borrow(CustodyNode, node).started {
@@ -383,7 +439,7 @@ fn packed_start(
     }
     let cached = existing != 0 && equal(existing + rt.offset_of(PackedPool, identity), identity, 64)
     let mut code = if key == args - 1 || (counts & 0xffffffff) == 0 {
-        10
+        pool_refused(1, 0)
     } else if cached {
         rt.copy(block, existing + rt.offset_of(PackedPool, plan), bytes[CheckedPlan])
         0
@@ -397,16 +453,16 @@ fn packed_start(
         let buf = rt.stack_alloc(bytes[ServingMessage], 8)
         let checked = rt.borrow(CheckedPlan, block)
         let size = checked.size
-        code = 10
+        code = pool_refused(5, 0)
         if !bad(slot) && rt.syscall(53, 1, 0x80001, 0, front) == 0 {
             if rt.syscall(53, 1, 0x80001, 0, transport) == 0 {
                 if node == 0 {
                     let refusal = rt.stack_alloc(8, 8)
-                    rt.store64(refusal, code)
                     node = new_pool(s, key, limit, refusal)
                     code = rt.load64(refusal)
                 }
                 if node != 0 {
+                    code = pool_refused(7, 0)
                     let pool = node_pool(node)
                     let flags = (
                         if places != 0 {
@@ -485,7 +541,7 @@ fn packed_start(
                         code = rt.load64(ack)
                         // The factory may run only after both sides agree on this slot.
                         if code == 0 && !send_all(channel, ack, 8) {
-                            code = 10
+                            code = pool_refused(7, 0)
                         }
                         if code == 0 {
                             rt.store64(

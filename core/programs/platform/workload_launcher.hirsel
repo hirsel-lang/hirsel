@@ -105,12 +105,14 @@ type Run {
     closed: bool,
     // The Front sockets of an accepted Store whose Front host-run still holds.
     sockets: Option[u64],
+    // The memory for each instance, from the resolved image.
+    width: u64,
     prepare: PrepareStep
 }
 
 // The report of a root Prepare is a file of its export, so its exit alone does not end it.
-// `Preparing` holds the Place allowance and the time limit.
-type PrepareStep = NotPreparing | Preparing(u64, u64) | Reporting
+// `Preparing` holds the time limit.
+type PrepareStep = NotPreparing | Preparing(u64) | Reporting
 
 type Listener {
     id: u64,
@@ -421,6 +423,7 @@ fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Ac
                     exit: None,
                     closed: true,
                     sockets: None,
+                    width: 0,
                     prepare: NotPreparing,
                 ),
             )
@@ -676,8 +679,8 @@ fn prepare_progressed(mut l: State, op: u64) {
     let limit = prepare_limit(l)
     if let Some(take held) = take_run(mut l, op) {
         let mut run = take held
-        if let Preparing(n_place, _) = run.prepare {
-            run.prepare = Preparing(n_place, limit)
+        if let Preparing(_) = run.prepare {
+            run.prepare = Preparing(limit)
         }
         put_run(mut l, op, take run)
     }
@@ -685,7 +688,7 @@ fn prepare_progressed(mut l: State, op: u64) {
 
 fn prepare_due(run: Run) -> Option[u64] noalloc {
     match run.prepare {
-        Preparing(_, due) => Some(due),
+        Preparing(due) => Some(due),
         NotPreparing | Reporting => None,
     }
 }
@@ -733,6 +736,7 @@ fn resolved(
         return
     }
     let mut run = take held
+    run.width = n_place
     if let Resolving(true) = view run.step {
         put_run(mut l, op, take run)
         abandon(mut l, op, mut out)
@@ -764,7 +768,7 @@ fn resolved(
     let mut process = process_of(run.launch, n_place)
     if packed && prepares(run.launch.mode) {
         prepare_in_pool(mut process, run.launch, n_place)
-        run.prepare = Preparing(n_place, prepare_limit(l))
+        run.prepare = Preparing(prepare_limit(l))
     }
     name_origin(l, run.child.group, mut process.args)
     process.stream_listener = stream_of(l, run.child)
@@ -962,7 +966,34 @@ fn no_memory_limit(work: String) -> String {
     "this host's cgroup has no memory controller, so the memory limit of \(work) cannot be set; start the host in a delegated cgroup that carries the user.delegate mark"
 }
 
-fn failure_text(code: u64, errno: u64) -> launcher.Refusal {
+// What host-run or the pool worker checked when it answered failure 10. The low byte of
+// `detail` is the check and the rest a value. `width` is the memory for each instance that
+// the launch gave.
+fn pool_refusal(detail: u64, width: u64) -> String {
+    let value = detail >> 8
+    let why = match detail & 255 {
+        1 => "the start names no pool or no program",
+        2 => "the image checker of this kit cannot be opened",
+        3 => "the image checker did not start",
+        4 => "the image check did not finish; it was stopped after \(value) ms of processor time",
+        5 => "this host has no memory or descriptors left for it",
+        6 => "the pool worker did not start (error \(value))",
+        7 => "the pool worker stopped, or did not answer for 5 seconds, while it took the image",
+        8 => "the pool worker has no memory for the image or did not receive all of it",
+        9 => "the pool worker has no descriptors or threads left",
+        10 => "the launch arguments are not valid",
+        11 => "grant \(value) of its program cannot be bound; a folder it names may be missing",
+        12 => "the digest of its release files is not valid",
+        13 => "its Store seat is not valid",
+        14 => "its image needs \(value) bytes of memory for each instance and the launch gave \(width)",
+        15 => "its run ended before it started",
+        16 => "the export it prepares cannot be opened",
+        check => "check \(check) refused it",
+    }
+    "the pool worker cannot take this Place: \(why)"
+}
+
+fn failure_text(code: u64, errno: u64, width: u64) -> launcher.Refusal {
     match code {
         1 => Image("the assembly record is missing or invalid"),
         2 => Image("the assembly is not an ordinary process image"),
@@ -971,7 +1002,7 @@ fn failure_text(code: u64, errno: u64) -> launcher.Refusal {
         5 => Spawn("the child stream was not accepted"),
         8 => Spawn("the release files are not stored on this host"),
         9 => Spawn("a sealed value this Place's grants name was not given to this host"),
-        10 => Spawn("the pool worker cannot take this Place"),
+        10 => Spawn(pool_refusal(errno, width)),
         11 => Image("the assembly is not a packed image"),
         7 => Spawn("the launcher has no room for the child's stream"),
         14 => Spawn(no_memory_limit("this Place")),
@@ -1083,12 +1114,12 @@ fn settle(mut l: State, op: u64, mut out: List[Action]) {
     }
     if let (
         Running,
-        Preparing(n_place, _),
+        Preparing(_),
         PrepareMode(_, export, _),
         true,
     ) = (view run.step, run.prepare, view run.launch.mode, exited_zero(observed)) {
         let leaf = option.unwrap(launcher.group_leaf(run.launch.group.name))
-        list.push(mut out, ReadReport(op, take leaf, clone(export), n_place))
+        list.push(mut out, ReadReport(op, take leaf, clone(export), run.width))
         run.prepare = Reporting
         put_run(mut l, op, take run)
         return
@@ -1684,7 +1715,13 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
             packed,
         ) => resolved(mut l, op, recipe, n_place, packed, mut out),
         ProcessStarted(op) => started(mut l, op, mut out),
-        ProcessFailed(op, code, errno) => refuse(mut l, op, failure_text(code, errno), mut out),
+        ProcessFailed(op, code, errno) => {
+            let width = match map.get(l.runs, op) {
+                Some(run) => run.width,
+                None => 0,
+            }
+            refuse(mut l, op, failure_text(code, errno, width), mut out)
+        },
         ProcessExited(op, status, oom) => exited(mut l, op, status, oom, mut out),
         ChildReplied(op, take reply) => replied(mut l, op, take reply, mut out),
         ChildAnswered(op, take answer) => if let Some(take held) = take_run(mut l, op) {
