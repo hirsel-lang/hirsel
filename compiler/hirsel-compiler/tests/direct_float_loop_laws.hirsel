@@ -64,3 +64,216 @@ fn a_loaded_word_survives_a_float_loop_that_takes_no_turn() {
         }
     }
 }
+
+// Runs the bytes that move a float between bank registers and make its NaN canonical.
+fn exact_run(wide: bool, dst: u8, src: u8, regs: List[u64]) -> List[u64] {
+    let code = x86_64.canon_code(wide, dst, src)
+    let mut out = clone(regs)
+    let mut unordered = false
+    let mut pc = 0u64
+    while pc < list.len(code) {
+        let prefixed = xf_byte(code, pc) == 0x66
+        if prefixed {
+            pc += 1
+        }
+        let mut rex = 0u64
+        if xf_byte(code, pc) & 0xF0 == 0x40 {
+            rex = xf_byte(code, pc)
+            pc += 1
+        }
+        if xf_byte(code, pc) == 0x7B {
+            pc += 2
+                + if unordered {
+                    0
+                } else {
+                    xf_byte(code, pc + 1)
+                }
+            continue
+        }
+        assert(xf_byte(code, pc) == 0x0F)
+        let op = xf_byte(code, pc + 1)
+        let m = xf_byte(code, pc + 2)
+        assert(m >= 0xC0)
+        let x = 16 + ((m >> 3) & 7) + (rex & 4) * 2
+        let y = 16 + (m & 7) + (rex & 1) * 8
+        pc += 3
+        if op == 0x28 && !prefixed {
+            out[x] = out[y]
+        } else if op == 0x2E {
+            assert(x == y)
+            unordered = fp_nan(prefixed, out[x])
+        } else if op == 0x76 && prefixed {
+            assert(x == y)
+            out[x] = ~0u64
+        } else if op == 0x73 && prefixed {
+            let way = (m >> 3) & 7
+            assert(way == 2 || way == 6)
+            let count = xf_byte(code, pc)
+            pc += 1
+            out[y] = if way == 2 {
+                out[y] >> count
+            } else {
+                out[y] << count
+            }
+        } else {
+            fail("unmodelled 0F \(op)")
+        }
+    }
+    assert(pc == list.len(code))
+    out
+}
+
+@test
+fn a_bank_register_takes_the_canonical_word_and_disturbs_no_other() {
+    let targets: List[u8] = [18, 23, 24, 31]
+    let sources: List[u8] = [16, 18, 23, 24, 31]
+    for wide in [true, false] {
+        let words: List[u64] = if wide {
+            [0x7FF0000000000001, 0xFFF8000000000000, 0x8000000000000000, 0xFFF0000000000000, 1]
+        } else {
+            [
+                0xDEADBEEF7F800001,
+                0x7FF80000FFC00000,
+                0xFFFFFFFF80000000,
+                0x00000001FF800000,
+                0x8000000000000001,
+            ]
+        }
+        for x in words {
+            let want = if wide {
+                host_unary64(6, x)
+            } else {
+                host_unary32(6, x & LOW32)
+            }
+            for d in targets {
+                for s in sources {
+                    let mut regs: List[u64] = []
+                    for r in 0u64 .. 32 {
+                        list.push(mut regs, 0xDEAD + r)
+                    }
+                    regs[int.widen(s)] = x
+                    let out = exact_run(wide, d, s, regs)
+                    regs[int.widen(d)] = want
+                    assert(out == regs, "\(wide) \(x) \(d) \(s)")
+                }
+            }
+        }
+    }
+}
+
+// `count` words, each `v1` with its own low bits, go round the loop. Every even one is
+// computed from the word before it in turn order and every odd one is only moved, so words
+// change places. `counted` also reads the first as a word on each turn. Only `result` is stored.
+fn word_ring_graph(width: String, count: u64, counted: bool, result: u64) -> ir.Body {
+    let param = 10 + 2 * count
+    let math = param + count + 4
+    let mut first = ""
+    let mut start = "v4"
+    let mut params = "v5"
+    let mut turn = ""
+    let mut next = "v7"
+    for i in 0u64 .. count {
+        let word = 10 + 2 * i
+        first = "\(first)  v\(word) = const \(i)\n  v\(word + 1) = bitxor v1, v\(word)\n"
+        start = "\(start), v\(word + 1)"
+        params = "\(params), v\(param + i)"
+        let from = param + (i + 1) % count
+        if i % 2 == 0 {
+            let at = math + 2 * i
+            turn = "\(turn)  v\(at) = call rt.\(width)_mul (v\(from), v2)\n  v\(at + 1) = call rt.\(width)_add (v\(at), v2)\n"
+            next = "\(next), v\(at + 1)"
+        } else {
+            next = "\(next), v\(from)"
+        }
+    }
+    let seen = param + count
+    let (values, extra) = if counted {
+        start = "\(start), v4"
+        params = "\(params), v\(seen)"
+        next = "\(next), v\(seen + 1)"
+        (math + 2 * count, "  v\(seen + 1) = bitxor v\(seen), v\(param)\n")
+    } else {
+        (math + 2 * count, "")
+    }
+    load(
+        "graph v1\nvalues \(values)\naddr a0 = v0 field 0\nb0(v0, v1, v2, v3):\n  address a0\n  v4 = const 0\n\(first)  jump b1(\(start))\nb1(\(params)):\n  v8 = lt u64 v5, v3\n  branch v8, b2, b3\nb2:\n  v6 = const 1\n  v7 = add v5, v6\n\(turn)\(extra)  jump b1(\(next))\nb3:\n  store a0, v\(param + result)\n  return v\(param + result)\n",
+    )
+}
+
+// The two backends keep such words differently, so they agree only on the right bits. Twenty
+// words are more than the bank holds.
+@test
+fn words_that_change_places_in_a_float_loop_agree_across_targets() {
+    let rings: List[(u64, bool)] = [(2, false), (2, true), (4, true), (20, false)]
+    for (count, counted) in rings {
+        for wide in [true, false] {
+            let (width, inputs, k): (String, List[u64], u64) = if wide {
+                (
+                    "f64",
+                    [
+                        0x7FF0000000000001,
+                        0xFFF800000000ABCD,
+                        0x8000000000000000,
+                        0x3FF8000000000000,
+                    ],
+                    0x3FE0000000000000,
+                )
+            } else {
+                ("f32", [0x7F800001, 0xFFC0ABCD, 0x80000000, 0x3FC00000], 0x3F000000)
+            }
+            let results = if counted {
+                count + 1
+            } else {
+                order.min(count, 3)
+            }
+            for result in 0u64 .. results {
+                let b = word_ring_graph(width, count, counted, result)
+                let (plan, _) = native_test_plan(b)
+                let _ = encoded(plan, 0, 0)
+                let link = checked_arm_loop(b)
+                for x in inputs {
+                    for n in 0u64 .. 4 {
+                        let at = STACK_TOP - 4096
+                        let mut c = cpu(
+                            link.image,
+                            [],
+                            [],
+                            link.starts[0],
+                            [at, x, k, n],
+                            4000,
+                            1024,
+                        )
+                        let want = returned(execute_cpu(mut c))[0]
+                        let got = x86_run(plan, [X86_RBP - 4096, x, k, n]).0
+                        assert(got == want, "\(width) \(count) \(counted) \(result) \(x) \(n)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn a_loop_of_float_math_on_a_stored_word_stays_in_the_bank() {
+    for b in [loop_word_graph("f64"), loop_word_graph("f32")] {
+        let (plan, _) = native_test_plan(b)
+        for block in view plan.blocks {
+            let hot = match block.kind {
+                machine.Body(block: t) => t == 1 || t == 2,
+                machine.Edge(edge: e) => e != 0 && b.edges[e].target.id == 1,
+                machine.Entry | machine.Fail(..) | machine.Search(..) | machine.Exit => false,
+            }
+            if !hot {
+                continue
+            }
+            for o in block.ops {
+                if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = o {
+                    assert((d < 16) == (s < 16), "a word crosses banks in the loop")
+                }
+                if let machine.CanonFloat(dst: d, ..) = o {
+                    assert(d >= 16, "a NaN is made canonical outside the bank in the loop")
+                }
+            }
+        }
+    }
+}

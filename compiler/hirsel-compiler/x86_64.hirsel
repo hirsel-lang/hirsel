@@ -1211,7 +1211,11 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.Prefetch(..) => 6,
         machine.Float(..) => 48,
         machine.FloatAt(..) => 36,
-        machine.CanonFloat(..) => 20,
+        machine.CanonFloat(dst: d, ..) => if d < 16 {
+            20
+        } else {
+            45
+        },
         machine.FloatFlags(..) => 20,
         machine.Cmp(..) | machine.Test(..) => 3,
         machine.ShiftImm(..) | machine.TestBit(..) => 4,
@@ -1703,6 +1707,52 @@ fn patch_stub(mut a: Asm, at: At, field: u64, row: u32) -> Result[(), EncodeFaul
     Ok(())
 }
 
+fn canonical_nan(mut a: Asm, wide: bool, d: u8) -> Result[(), EncodeFault] {
+    if d < 16 {
+        return mov_imm(
+            mut a,
+            wide,
+            d,
+            if wide {
+                0x7ff8000000000000
+            } else {
+                0x7fc00000
+            },
+        )
+    }
+    // An edge has no general register to spare: shift the bits out of all ones.
+    let (right, left): (u64, u64) = if wide {
+        (52, 51)
+    } else {
+        (55, 22)
+    }
+    vector_pair(mut a, true, 0x76, d - 16, d - 16, None)?
+    vector_shift(mut a, 64, 2, d - 16, right)?
+    vector_shift(mut a, 64, 6, d - 16, left)
+}
+
+// Moves the whole word a float stands for: single math leaves old bits above its result.
+fn canon_move(mut a: Asm, wide: bool, dst: u8, src: u8) -> Result[(), EncodeFault] {
+    if dst < 16 {
+        return xmm_move(mut a, 0x7E, wide, src - 16, dst)
+    }
+    xmm_copy(mut a, dst - 16, src - 16)?
+    if !wide {
+        vector_shift(mut a, 64, 6, dst - 16, 32)?
+        vector_shift(mut a, 64, 2, dst - 16, 32)?
+    }
+    Ok(())
+}
+
+fn canon_insns(mut a: Asm, wide: bool, dst: u8, src: u8) -> Result[(), EncodeFault] {
+    canon_move(mut a, wide, dst, src)?
+    ucomis(mut a, wide, src - 16, src - 16)?
+    let ordered = skip(mut a, 0x7B)?
+    canonical_nan(mut a, wide, dst)?
+    land(mut a, ordered)
+    Ok(())
+}
+
 fn open_nan_reg(
     mut a: Asm,
     at: At,
@@ -1729,18 +1779,7 @@ fn open_nan_reg(
 fn close_nan_stub(mut a: Asm, s: NanStub) -> Result[(), EncodeFault] {
     patch_stub(mut a, s.at, s.field, s.row)?
     match s.kind {
-        NanReg(wide: wide, dst: d) => {
-            mov_imm(
-                mut a,
-                wide,
-                d,
-                if wide {
-                    0x7ff8000000000000
-                } else {
-                    0x7fc00000
-                },
-            )?
-        }
+        NanReg(wide: wide, dst: d) => canonical_nan(mut a, wide, d)?,
         NanXmmStore(dst: d, xmm: z) => {
             mov_imm(mut a, true, d, 0x7ff8000000000000)?
             xmm_move(mut a, 0x6E, true, z, d)?
@@ -1782,9 +1821,8 @@ fn emit_canon_float(
     src: u8,
     mut nans: List[NanStub],
 ) -> Result[(), EncodeFault] {
-    let z = src - 16
-    xmm_move(mut a, 0x7E, wide, z, dst)?
-    open_nan_reg(mut a, at, wide, dst, z, mut nans)
+    canon_move(mut a, wide, dst, src)?
+    open_nan_reg(mut a, at, wide, dst, src - 16, mut nans)
 }
 
 fn emit_float_stubbed(
@@ -1892,6 +1930,13 @@ fn emit_float_at_stubbed(
 // The bytes of one float operation and its instruction starts.
 pkg fn float_code(op: machine.FloatOp, wide: bool, d: u8, l: u8, r: u8) -> (Bytes, List[u64]) {
     float_target_code(op, wide, d, l, r, false)
+}
+
+// The bytes that move a float and make a NaN canonical.
+pkg fn canon_code(wide: bool, dst: u8, src: u8) -> Bytes {
+    let mut a = assembler(0, Cached, false)
+    let _ = canon_insns(mut a, wide, dst, src)
+    clone(a.bytes)
 }
 
 pkg fn float_target_code(
@@ -3491,23 +3536,7 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
                 land(mut a, ordered)
             }
         }
-        machine.CanonFloat(wide: w, dst: d, src: s) => {
-            let z = s - 16
-            xmm_move(mut a, 0x7E, w, z, d)?
-            ucomis(mut a, w, z, z)?
-            let ordered = skip(mut a, 0x7B)?
-            mov_imm(
-                mut a,
-                w,
-                d,
-                if w {
-                    0x7ff8000000000000
-                } else {
-                    0x7fc00000
-                },
-            )?
-            land(mut a, ordered)
-        }
+        machine.CanonFloat(wide: w, dst: d, src: s) => canon_insns(mut a, w, d, s)?,
         machine.FloatFlags(wide: w, left: l, right: r, ..) => float_flags(mut a, w, l, r)?,
         machine.Field(..) => return Error(Shape(block: at.block, op: at.op)),
         machine.Cmp(left: l, right: r) => reg_op(mut a, 0x39, r, l)?,
