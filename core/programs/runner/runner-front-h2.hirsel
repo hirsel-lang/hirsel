@@ -154,21 +154,24 @@ type H2StreamState =
 fn h2_active(state: H2StreamState) -> bool noalloc {
     match view state {
         StreamActive(..) => true,
-        _ => false
+        runner.StreamResolving(..)
+            | runner.StreamDraining(..)
+            | runner.StreamAborted
+            | runner.StreamDirect => false
     }
 }
 
 fn h2_uploading(state: H2StreamState) -> bool noalloc {
     match view state {
         StreamActive(..) | StreamResolving(..) => true,
-        _ => false
+        runner.StreamDraining(..) | runner.StreamAborted | runner.StreamDirect => false
     }
 }
 
 fn h2_finished(state: H2StreamState) -> bool noalloc {
     match view state {
         StreamDraining(_) | StreamDirect => true,
-        _ => false
+        runner.StreamResolving(..) | runner.StreamActive(..) | runner.StreamAborted => false
     }
 }
 
@@ -176,7 +179,7 @@ fn h2_take_req(mut s: H2Stream) -> Option[Box[H2StreamReq]] {
     match s.state {
         StreamResolving(_, _, _, mut req) => replace(mut req, None),
         StreamActive(_, mut req) => replace(mut req, None),
-        _ => None,
+        runner.StreamDraining(..) | runner.StreamAborted | runner.StreamDirect => None,
     }
 }
 
@@ -188,7 +191,7 @@ fn h2_put_req(mut s: H2Stream, take r: Box[H2StreamReq]) {
         StreamActive(_, mut req) => {
             let _ = replace(mut req, Some(take r))
         },
-        _ => {},
+        runner.StreamDraining(..) | runner.StreamAborted | runner.StreamDirect => {},
     }
 }
 
@@ -594,7 +597,8 @@ fn h2_flush_req_bytes(
                 ViaLink(
                     mut site,
                 ) if leg.own_target => forward_front_part(mut group, mut site, session, take part),
-                _ => mux_send_part(mut group.lanes, leg, session, take part),
+                runner.ThroughLanes
+                    | runner.ViaLink(..) => mux_send_part(mut group.lanes, leg, session, take part),
             }
             if !delivered {
                 return false
@@ -664,7 +668,11 @@ fn h2_resume_leg(
                     }
                 },
                 StreamAborted if closed => h2_drop_stream(mut conn, mut h2p.pool, take s),
-                _ => map.insert(mut conn.streams, sid, take s),
+                runner.StreamResolving(..)
+                    | runner.StreamActive(..)
+                    | runner.StreamDraining(..)
+                    | runner.StreamAborted
+                    | runner.StreamDirect => map.insert(mut conn.streams, sid, take s),
             }
         }
         h2_mark_ready(mut h2p, mut conn)
@@ -1099,7 +1107,13 @@ fn h2_on_engine_event(
                 let _ = mux_finish_due(mut conn.stop_phase, FRONT_NEVER_NS)
             }
         },
-        _ => {},
+        h2.engine.NeedMore
+            | h2.engine.Ignored
+            | h2.engine.Informational(..)
+            | h2.engine.PeerPing
+            | h2.engine.GoAway(..)
+            | h2.engine.Unprocessed(..)
+            | h2.engine.PriorityUpdate(..) => {},
     }
 }
 
@@ -1114,12 +1128,23 @@ fn h2_feed_chunk(
     let mut at = 0u64
     loop {
         match h2.engine.receive(mut conn.c, mut pool, chunk, mut at, mut scratch, mut conn.out) {
-            Ok(NeedMore) => return true,
             Ok(ev) => {
-                if h2.engine.head_state(conn.c) == NoHead {
-                    conn.head_deadline = FRONT_NEVER_NS
+                if let NeedMore = ev {
+                    return true
+                } else {
+                    if h2.engine.head_state(conn.c) == NoHead {
+                        conn.head_deadline = FRONT_NEVER_NS
+                    }
+                    h2_on_engine_event(
+                        mut conn,
+                        mut pool,
+                        mut scratch,
+                        mut group,
+                        mut dest,
+                        ev,
+                        chunk,
+                    )
                 }
-                h2_on_engine_event(mut conn, mut pool, mut scratch, mut group, mut dest, ev, chunk)
             },
             Error(_) => return false,
         }
@@ -1140,7 +1165,11 @@ fn h2_consume_place_response(
                 Some(p) => Some(clone(p.response)),
                 None => None,
             },
-            _ => None,
+            runner.StreamResolving(..)
+                | runner.StreamActive(_, None | Some(..))
+                | runner.StreamDraining(..)
+                | runner.StreamAborted
+                | runner.StreamDirect => None,
         }
     } else {
         None
@@ -1155,7 +1184,11 @@ fn h2_consume_place_response(
     }
     let coding = match view s.state {
         StreamActive(_, Some(r)) => clone(r.coding),
-        _ => front_coding(std.http1.dynamic_request(), false),
+        runner.StreamResolving(..)
+            | runner.StreamActive(_, None | Some(..))
+            | runner.StreamDraining(..)
+            | runner.StreamAborted
+            | runner.StreamDirect => front_coding(std.http1.dynamic_request(), false),
     }
     let before_sent = front_mux_headers_sent(s.resp)
     let sid = s.id
@@ -1167,7 +1200,10 @@ fn h2_consume_place_response(
         resp_policy,
         match view s.state {
             StreamActive(leg, _) => leg.inert,
-            _ => false
+            runner.StreamResolving(..)
+                | runner.StreamDraining(..)
+                | runner.StreamAborted
+                | runner.StreamDirect => false
         },
         mut o.resp_buf,
         mut o.gzip,
@@ -1280,7 +1316,10 @@ fn h2_emit_committed_receipts(
             ViaLink(mut site) if r.own_target => {
                 let _ = front_send(mut group, mut site, Written(r.session, r.count))
             },
-            _ => mux_send_written(mut group.lanes, r.leg, r.port, r.session, r.count),
+            runner.ThroughLanes
+                | runner.ViaLink(
+                    ..,
+                ) => mux_send_written(mut group.lanes, r.leg, r.port, r.session, r.count),
         }
     }
     if let Some(owed) = conn.receipts {
@@ -1454,7 +1493,11 @@ fn h2_body_deadline(s: H2Stream) -> u64 noalloc {
                     }
                 }
             },
-            _ => {},
+            runner.StreamResolving(_, _, _, None | Some(..))
+                | runner.StreamActive(_, None | Some(..))
+                | runner.StreamDraining(..)
+                | runner.StreamAborted
+                | runner.StreamDirect => {},
         }
     }
     FRONT_NEVER_NS
@@ -1464,7 +1507,7 @@ fn h2_stream_wake(s: H2Stream) -> u64 noalloc {
     match view s.state {
         StreamResolving(_, at, ..) => order.min(at, h2_body_deadline(s)),
         StreamDraining(at) => at,
-        _ => h2_body_deadline(s),
+        runner.StreamActive(..) | runner.StreamAborted | runner.StreamDirect => h2_body_deadline(s),
     }
 }
 
@@ -1472,7 +1515,7 @@ fn h2_settled(conn: H2FrontConn) -> bool {
     let draining = match conn.stop_phase {
         FlushingGoaway(_) => return true,
         DrainingPhase2(..) => true,
-        _ => false,
+        runner.NotStopping | runner.DrainingPhase1(..) => false,
     }
     draining
         && h2.engine.quiescent(conn.c)
@@ -1527,9 +1570,10 @@ fn h2_conn_next_wake(conn: H2FrontConn, now: u64) -> u64 noalloc {
         w = conn.settings_at
     }
     w = order.min(w, order.min(conn.head_deadline, conn.idle_at))
-    let stop = match conn.stop_phase {
-        DrainingPhase2(hard, _) if now >= hard => int.saturating_add(hard, 100000000u64),
-        phase => mux_stop_wake(phase),
+    let stop = if let DrainingPhase2(hard, _) = conn.stop_phase && now >= hard {
+        int.saturating_add(hard, 100000000u64)
+    } else {
+        mux_stop_wake(conn.stop_phase)
     }
     order.min(w, stop)
 }
@@ -1590,15 +1634,17 @@ fn h2_flush_conn(
                 } else {
                     match host.shared_commit(mut shared, key, piece, b"") {
                         Ok(()) => Ok(n),
-                        Error(Other(_)) => {
-                            conn.plain_writer = true
-                            continue
+                        Error(e) => {
+                            if let Other(_) = e {
+                                conn.plain_writer = true
+                                continue
+                            } else if let Oversize(max) = e && (max > 0u32 && int.widen(max) < n) {
+                                n = int.widen(max)
+                                continue
+                            } else {
+                                Error(e)
+                            }
                         },
-                        Error(Oversize(max)) if max > 0u32 && int.widen(max) < n => {
-                            n = int.widen(max)
-                            continue
-                        },
-                        Error(e) => Error(e),
                     }
                 },
                 None => Error(Denied),
@@ -1610,7 +1656,20 @@ fn h2_flush_conn(
                 Ok(wrote) => {
                     h2_advance_output(mut conn, wrote)
                 },
-                Error(_) => {
+                Error(
+                    Denied
+                        | Refused
+                        | Unreachable
+                        | InUse
+                        | Reset
+                        | Aborted
+                        | Other(..)
+                        | Tls(..)
+                        | BoundNotListening(..)
+                        | Oversize(..)
+                        | Exhausted
+                        | NoSpace,
+                ) => {
                     alive = false
                 },
             }
@@ -1653,7 +1712,11 @@ fn h2_group_pump(mut group: EdgeTransportLoop, mut dest: FrontDestination) {
         h2_check_stop(mut conn, group.clock)
         let more_data = match conn.stop_phase {
             FlushingGoaway(_) => false,
-            _ => h2_pump_conn(mut conn, mut h2p.pool, h2p.cfg.out_max),
+            runner.NotStopping
+                | runner.DrainingPhase1(..)
+                | runner.DrainingPhase2(
+                    ..,
+                ) => h2_pump_conn(mut conn, mut h2p.pool, h2p.cfg.out_max),
         }
         if h2_refresh_idle(mut conn, now, group.cfg.idle_ms) {
             h2p.next_deadline = order.min(h2p.next_deadline, conn.idle_at)
@@ -1668,7 +1731,9 @@ fn h2_group_pump(mut group: EdgeTransportLoop, mut dest: FrontDestination) {
                 h2_settled(conn)
                     || match conn.stop_phase {
                         DrainingPhase2(hard, _) => host.mono_ns(group.clock) >= hard,
-                        _ => false,
+                        runner.NotStopping
+                            | runner.DrainingPhase1(..)
+                            | runner.FlushingGoaway(..) => false,
                     }
             )
         if should_close {
@@ -1799,26 +1864,26 @@ fn h2_finish_lookup(
     }
     let mut s = take held
     let previous = replace(mut s.state, StreamDirect)
-    match take previous {
-        StreamResolving(take head, _, inert, take req) => {
-            let id: LegId = (origin, conn.connection_id, int.widen(sid))
-            let writes = H2Write(conn.connection_id, sid, channel.sender(events))
-            let opening = box.unbox(take head)
-            match mux_open_leg(id, take answer, take opening, take writes, false, inert) {
-                Ok(take leg) => {
-                    s.state = StreamActive(take leg, take req)
-                },
-                Error(end) => {
-                    h2_release_request(mut conn, mut h2p.pool, sid, take req)
-                    map.insert(mut conn.streams, sid, take s)
-                    h2_send_leg_answer(mut conn, mut h2p.pool, mut h2p.scratch, sid, end)
-                    return
-                },
-            }
-        },
-        take state => {
-            s.state = take state
-        },
+    if let StreamResolving(..) = view previous {
+        let StreamResolving(take head, _, inert, take req) = take previous else {
+            fail("unreachable")
+        }
+        let id: LegId = (origin, conn.connection_id, int.widen(sid))
+        let writes = H2Write(conn.connection_id, sid, channel.sender(events))
+        let opening = box.unbox(take head)
+        match mux_open_leg(id, take answer, take opening, take writes, false, inert) {
+            Ok(take leg) => {
+                s.state = StreamActive(take leg, take req)
+            },
+            Error(end) => {
+                h2_release_request(mut conn, mut h2p.pool, sid, take req)
+                map.insert(mut conn.streams, sid, take s)
+                h2_send_leg_answer(mut conn, mut h2p.pool, mut h2p.scratch, sid, end)
+                return
+            },
+        }
+    } else {
+        s.state = take previous
     }
     map.insert(mut conn.streams, sid, take s)
 }
@@ -1961,12 +2026,22 @@ fn h2_on_cmd(
                         finish = Some((sid, MuxLegDone))
                     }
                 },
-                take last => {
-                    let end = match last {
-                        LegDone => MuxLegDone,
-                        _ => MuxLegLost,
-                    }
-                    finish = Some((sid, end))
+                LegDone => {
+                    finish = Some((sid, MuxLegDone))
+                },
+                runner.RefuseHead(..)
+                    | runner.RefuseLeg(..)
+                    | runner.CloseFrame(..)
+                    | runner.WriteUnit(..)
+                    | runner.AnswerClose(..)
+                    | runner.StartHttp1(..)
+                    | runner.FinishHttp1
+                    | runner.LegSwitched
+                    | runner.LegAborted
+                    | runner.LegStopped
+                    | runner.LegRefuseStatus(..)
+                    | runner.Drain => {
+                    finish = Some((sid, MuxLegLost))
                 },
             }
         },
@@ -2072,7 +2147,10 @@ fn h2_deadlines(mut group: EdgeTransportLoop, mut dest: FrontDestination) -> u64
                             MuxLegStopped,
                         )
                     },
-                    _ => h2_refuse_body(
+                    runner.StreamResolving(..)
+                        | runner.StreamActive(..)
+                        | runner.StreamAborted
+                        | runner.StreamDirect => h2_refuse_body(
                         mut conn,
                         mut h2p.pool,
                         mut h2p.scratch,
@@ -2104,7 +2182,7 @@ fn h2_deadlines(mut group: EdgeTransportLoop, mut dest: FrontDestination) -> u64
             let until = match conn.stop_phase {
                 DrainingPhase1(_, hard) => order.min(hard, flush_until),
                 DrainingPhase2(hard, _) => order.min(hard, flush_until),
-                _ => flush_until,
+                runner.NotStopping | runner.FlushingGoaway(..) => flush_until,
             }
             if head_expired {
                 let _ = h2.engine.fail(mut conn.c, Protocol, b"", mut conn.out)

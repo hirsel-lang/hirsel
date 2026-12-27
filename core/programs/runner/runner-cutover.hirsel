@@ -46,7 +46,17 @@ fn cutover_store[G: send, H: shareable + inert + send](
             store.release_export(mut db, request.attempt);
             return Error(Store(Full(Allocation(c))))
         },
-        Error(_) => {
+        Error(
+            runner.GrantFull(..)
+                | runner.AlreadyRegistered(..)
+                | runner.Bounds
+                | runner.EventLimit(..)
+                | RoomBounds
+                | runner.InvalidBinding(..)
+                | runner.Unservable(..)
+                | runner.Unfunded(..)
+                | runner.UnknownSlot(..),
+        ) => {
             store.release_export(mut db, request.attempt);
             return Error(Drift)
         },
@@ -97,12 +107,12 @@ fn head_next(inbox: Receiver[HeadInput], waiting: bool) -> Option[HeadInput] wai
     if waiting {
         match channel.receive(inbox) {
             Ok(take req) => Some(take req),
-            _ => None
+            Error(..) => None
         }
     } else {
         match channel.try_receive(inbox) {
             Ok(take req) => Some(take req),
-            _ => None
+            Error(..) => None
         }
     }
 }
@@ -210,7 +220,7 @@ fn pause_progress[G: send, H: shareable + inert + send](
 ) -> Result[bool, store.Error] waits {
     let deadline = match pause {
         Some(active) if option.is_some(active.work) => active.deadline,
-        _ => return Ok(false),
+        None | Some(..) => return Ok(false),
     }
     let settled = match store.cutover_settled(mut head.db) {
         Ok(done) => done,
@@ -266,32 +276,30 @@ fn pause_progress[G: send, H: shareable + inert + send](
             let _ = channel.try_send(host_result, Ok((version, waiting)))
             Ok(true)
         },
-        Error(Drift) => {
-            latest.publish(control.cut.root, arc.share(control.cut.stopped))
-            let row_build = active.rows
-            pause = Some(take active)
-            if row_build {
-                end_write_pause(mut head.db, mut pause, control, Drift)
-            }
-            // try_send-drop-ok: requester-owned reply; failure means it gave up
-            let _ = channel.try_send(host_result, Error(Drift))
-            Ok(false)
-        },
-        Error(Store(Poisoned(e))) => {
-            latest.publish(control.cut.root, arc.share(control.cut.stopped))
-            pause = Some(take active)
-            end_write_pause(mut head.db, mut pause, control, AttemptBusy)
-            // try_send-drop-ok: requester-owned reply; failure means it gave up
-            let _ = channel.try_send(host_result, Error(Store(Poisoned(e))))
-            Error(Poisoned(e))
-        },
         Error(take why) => {
             latest.publish(control.cut.root, arc.share(control.cut.stopped))
-            pause = Some(take active)
-            // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-            let _ = channel.try_send(host_result, Error(take why))
-            end_write_pause(mut head.db, mut pause, control, AttemptBusy)
-            Ok(false)
+            if let Drift = view why {
+                let row_build = active.rows
+                pause = Some(take active)
+                if row_build {
+                    end_write_pause(mut head.db, mut pause, control, Drift)
+                }
+                // try_send-drop-ok: requester-owned reply; failure means it gave up
+                let _ = channel.try_send(host_result, Error(Drift))
+                Ok(false)
+            } else if let Store(Poisoned(e)) = view why {
+                pause = Some(take active)
+                end_write_pause(mut head.db, mut pause, control, AttemptBusy)
+                // try_send-drop-ok: requester-owned reply; failure means it gave up
+                let _ = channel.try_send(host_result, Error(Store(Poisoned(e))))
+                Error(Poisoned(e))
+            } else {
+                pause = Some(take active)
+                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
+                let _ = channel.try_send(host_result, Error(take why))
+                end_write_pause(mut head.db, mut pause, control, AttemptBusy)
+                Ok(false)
+            }
         },
     }
 }
@@ -325,7 +333,7 @@ fn cutover_bound_store(
     }
     match release_record(db, version) {
         Ok(Some(row)) if row.binding == binding => (),
-        Ok(_) => {
+        Ok(None | Some(..)) => {
             store.release_export(mut db, request.attempt);
             return Error(Drift)
         },
@@ -417,7 +425,7 @@ type ControlHead {
 fn control_row_paused(pause: Option[ControlPause]) -> bool noalloc {
     match pause {
         Some(RowPause(_, _)) => true,
-        _ => false,
+        None | Some(runner.CutPause(..) | runner.RowPause(..)) => false,
     }
 }
 
@@ -570,7 +578,15 @@ fn control_rows(
                 head.pause = None
                 Ok(row_reply(RowsReset))
             },
-            _ => Error(ImportMalformed),
+            None
+                | Some(
+                    runner.AdvanceRows(..)
+                        | runner.EvaluateRows(..)
+                        | runner.ApplyRows
+                        | runner.ResumeRows
+                        | runner.ResetRows
+                        | runner.EndRows,
+                ) => Error(ImportMalformed),
         },
         StagingImported(mut found, (image, approved), _) => match take command {
             Some(AdvanceRows(ms)) if option.is_none(head.pause) => {
@@ -605,7 +621,15 @@ fn control_rows(
                 head.pause = None
                 Ok(row_reply(RowsReset))
             },
-            _ => Error(ImportMalformed),
+            None
+                | Some(
+                    runner.AdvanceRows(..)
+                        | runner.EvaluateRows(..)
+                        | runner.ApplyRows
+                        | runner.ResumeRows
+                        | runner.ResetRows
+                        | runner.EndRows,
+                ) => Error(ImportMalformed),
         },
         StagingIdle | StagingCutting(_, _) => Error(ExportMismatch),
     }
@@ -623,7 +647,7 @@ fn control_cut(
         Some(RowPause(active, original)) if retry && active == attempt => (original, true),
         Some(CutPause(active, original)) if retry && active == attempt => (original, false),
         None if !retry => (deadline, false),
-        _ => return Error(ExportMismatch),
+        None | Some(runner.CutPause(..) | runner.RowPause(..)) => return Error(ExportMismatch),
     }
     let Some(take request) = host_cut_request(attempt, digest, until) else {
         return Error(ExportMismatch)
@@ -684,7 +708,58 @@ fn refused_open_reply(problem: store.Error) -> HostReply {
                 None => None,
             },
         ),
-        _ => PlaceRefused(host_refusal(Store(clone(problem)))),
+        store.Held
+            | store.NotFound
+            | store.Corrupt(..)
+            | store.Unsupported(..)
+            | store.Io(..)
+            | store.Poisoned(..)
+            | store.JournalStopped(..)
+            | store.Full(..)
+            | store.Limit(..)
+            | store.Schema(..)
+            | store.Stale(..)
+            | store.Decode(..)
+            | store.Exists(..)
+            | store.Missing(..)
+            | store.Changed(..)
+            | store.Conflict(..)
+            | store.Undeclared(..)
+            | store.NoLevel(..)
+            | store.Behind(..)
+            | store.Gone(..)
+            | store.Unseen(..)
+            | store.Diverged(..)
+            | store.Foreign
+            | store.MigrationFault
+            | store.BelowFloor
+            | store.ExportDirectory
+            | store.Fenced(..)
+            | store.Lost
+            | store.Undecided
+            | store.Declared(..)
+            | store.NotCurrent(..)
+            | store.Endpoint(..)
+            | store.HistoryMissing(..)
+            | store.Reclaimed(..)
+            | store.Retired
+            | store.PlaceRemoved
+            | store.Remote(..)
+            | store.Missed
+            | store.Tiered(..)
+            | store.NotReady(..)
+            | store.Drift(..)
+            | store.LimitsDiffer(..)
+            | store.Attached(..)
+            | store.Stream(..)
+            | store.Latched(..)
+            | store.UnsupportedDescribeVersion(..)
+            | store.PlanMismatch(..)
+            | store.ValidationFailed(..)
+            | store.NewStore(..)
+            | store.WindowsBacked(..)
+            | store.WindowOpen(..)
+            | store.IndexRevision(..) => PlaceRefused(host_refusal(Store(clone(problem)))),
     }
 }
 
@@ -769,12 +844,12 @@ pub fn open_group_store(
         Ok((take db, _)) => Ok(take db),
         Error(
             BucketOpen(
-                store.Refusal(error: NotCurrent(version), authority: take authority),
+                store.Refusal(error: take problem, authority: take authority),
                 op_ms,
                 take slot_guard,
                 on_not_current,
             ),
-        ) => {
+        ) => if let NotCurrent(version) = view problem {
             let read = match on_not_current(
                 take authority,
                 opening,
@@ -786,18 +861,42 @@ pub fn open_group_store(
                 op_ms,
             ) {
                 NotCurrent(Active(_, _, take raw)) => take raw,
-                _ => list.new(),
+                runner.Store(..)
+                    | runner.Place(..)
+                    | runner.Migrate(..)
+                    | runner.NotCurrent(runner.Empty | runner.Active(..))
+                    | runner.IdentityUnknown
+                    | runner.StoreMismatch(..)
+                    | runner.PublisherStopped
+                    | runner.MailboxModeMismatch
+                    | runner.InstallVersion(..)
+                    | runner.PredecessorChanged(..)
+                    | runner.InstallUncertain(..)
+                    | runner.KeyedOpDropped(..)
+                    | runner.KeyedOpQuotaChanged(..)
+                    | runner.KeyedOpChanged(..)
+                    | runner.KeyedNoGrant(..)
+                    | runner.ReplyBoundOwed(..)
+                    | runner.BindNoGrant
+                    | runner.TriggerNoGrant(..)
+                    | runner.SessionCleanup(..)
+                    | runner.CallNotGranted(..)
+                    | runner.Unsettled(..)
+                    | runner.Operator(..)
+                    | runner.Refused(..)
+                    | runner.NewStore(..) => list.new(),
             }
             let _ = take slot_guard
             Error((PlaceCurrent(version, take read), NotCurrent(version)))
-        },
-        Error(BucketOpen(store.Refusal(error: take problem, ..), _, _, _)) => {
+        } else {
             Error((refused_open_reply(problem), take problem))
         },
-        Error(Start(Open(Store(take problem)))) => {
-            Error((refused_open_reply(problem), take problem))
-        },
-        Error(Start(take problem)) => {
+        Error(Start(take problem)) => if let Open(Store(_)) = view problem {
+            let Open(Store(take store_problem)) = take problem else {
+                fail("unreachable")
+            }
+            Error((refused_open_reply(store_problem), take store_problem))
+        } else {
             let text = start_text(problem)
             Error((PlaceRefused(clone(text)), Missing(take text)))
         },
@@ -926,7 +1025,30 @@ pub fn serve_store_control(
                         PlaceRefused("ExportMismatch")
                     }
                 },
-                _ => PlaceRefused("Store control command required"),
+                runner.HostStoreAccepted
+                    | runner.HostBackup(..)
+                    | runner.HostStage(..)
+                    | runner.HostPublished
+                    | runner.HostDesk(..)
+                    | runner.HostHistory(..)
+                    | runner.HostDeskAt(..)
+                    | runner.HostDrain
+                    | runner.HostStoreAcceptedFront
+                    | runner.HostHold(..)
+                    | runner.HostHorizonTime(..)
+                    | runner.HostSettleForFork(..)
+                    | runner.HostCaptureForkDirectory(..)
+                    | runner.HostCallCancel(..)
+                    | runner.HostFenceForkCapture(..)
+                    | runner.HostEventMeta(..)
+                    | runner.HostExecutionReceipt(..)
+                    | runner.HostExecutionPin(..)
+                    | runner.HostFrontCall(..)
+                    | runner.HostFrontDelivery(..)
+                    | runner.HostFrontPolicy(..)
+                    | runner.HostAppDelivery(..)
+                    | runner.HostPlaceCall(..)
+                    | runner.HostPlaceCancel(..) => PlaceRefused("Store control command required"),
             }
             match reply {
                 PlaceCutover(_, CutInstalled(_, _)) => {
@@ -947,7 +1069,52 @@ pub fn serve_store_control(
                     let _ = send(reply)
                     return Ok(())
                 },
-                _ => if !send(reply) {
+                runner.PlaceOpened(..)
+                    | runner.PlaceCurrent(..)
+                    | runner.PlaceRefused(..)
+                    | runner.PlaceExported(..)
+                    | runner.PlaceImported(..)
+                    | runner.PlaceInstalled(..)
+                    | runner.PlaceDrift
+                    | runner.PlaceAborted
+                    | runner.PlaceUncertain
+                    | runner.PlaceWriteAck(..)
+                    | runner.PlaceStoreMismatch(..)
+                    | runner.PlaceInstallRefused(..)
+                    | runner.PlaceBackedUp(..)
+                    | runner.PlaceDeposed(..)
+                    | runner.WakeReport(..)
+                    | runner.PlaceSnapshot(..)
+                    | runner.PlaceDesk(..)
+                    | runner.PlaceStaged(..)
+                    | runner.PlaceRows(..)
+                    | runner.PlaceFlight(..)
+                    | runner.PlaceCutover(
+                        _,
+                        runner.CutInstalled(..)
+                            | runner.CutDrift
+                            | runner.CutRefused(..)
+                            | runner.CutUncertain,
+                    )
+                    | runner.PlaceDrained
+                    | runner.PlacePublished
+                    | runner.PlaceHeld(..)
+                    | runner.PlaceOwed(..)
+                    | runner.PlaceAwake(..)
+                    | runner.PlaceHorizonTimeAsk(..)
+                    | runner.PlaceForkSettled(..)
+                    | runner.PlaceCallAnswer(..)
+                    | runner.PlaceMailboxDepth(..)
+                    | runner.PlaceForkCaptured(..)
+                    | runner.PlaceForkRefused(..)
+                    | runner.PlaceForkFenced(..)
+                    | runner.PlaceEventMeta(..)
+                    | runner.PlaceHistory(..)
+                    | runner.PlaceStageDeclined(..)
+                    | runner.PlaceExecutionAsk(..)
+                    | runner.PlaceCalled(..)
+                    | runner.PlacePermissionFrame(..)
+                    | runner.PlaceEnded(..) => if !send(reply) {
                     break
                 },
             }

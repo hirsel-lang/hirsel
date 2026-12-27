@@ -582,25 +582,28 @@ fn cut_resolve_position(
     loop {
         match resolve_cut(parent_key, Version(version), EvaluateOnly) {
             Ok(take id) => return CutResolved(take id),
-            Error(Target(_)) => {
-                let now = host.mono_ns(c)
-                if now >= resolve_end_ns {
-                    return CutResolveTimedOut
-                }
-                if retry_ms > 0u64 {
-                    let wake = std.order.min(
-                        resolve_end_ns,
-                        std.clock.deadline_after_ms(now, retry_ms),
-                    )
-                    let _ = host.wait_until(c, wake)
-                } else {
-                    attempts += 1u64
-                    if attempts >= CUT_GROUP_ZERO_RETRY_CAP {
+            Error(take refusal) => {
+                if let Target(_) = view refusal {
+                    let now = host.mono_ns(c)
+                    if now >= resolve_end_ns {
                         return CutResolveTimedOut
                     }
+                    if retry_ms > 0u64 {
+                        let wake = std.order.min(
+                            resolve_end_ns,
+                            std.clock.deadline_after_ms(now, retry_ms),
+                        )
+                        let _ = host.wait_until(c, wake)
+                    } else {
+                        attempts += 1u64
+                        if attempts >= CUT_GROUP_ZERO_RETRY_CAP {
+                            return CutResolveTimedOut
+                        }
+                    }
+                } else {
+                    return CutResolveRefused(take refusal)
                 }
             },
-            Error(take refusal) => return CutResolveRefused(take refusal),
         }
     }
 }
@@ -703,7 +706,32 @@ fn cut_member_refused(
         Error(Denied) => Uninstrumented(clone(member)),
         Error(Unavailable) => Member(clone(member), Unavailable),
         Error(Busy) => Busy,
-        _ => Abandoned(epoch),
+        Ok(
+            runner.SlotLeaf(..)
+                | runner.SlotSubHub(..)
+                | runner.SlotPending
+                | runner.SlotAbandoned
+                | runner.SlotAbandonAck
+                | runner.SlotRefused(
+                    runner.RefuseBusy
+                        | runner.RefuseWatermarksFull
+                        | runner.RefuseInflightFull
+                        | runner.RefuseUninstrumented
+                        | runner.RefuseMalformed
+                        | runner.RefuseUnavailable,
+                ),
+        )
+            | Error(
+                Denied
+                    | Gone
+                    | Busy
+                    | Deadline
+                    | TooLarge
+                    | Malformed
+                    | Unavailable
+                    | Failed
+                    | InDoubt,
+            ) => Abandoned(epoch),
     }
 }
 
@@ -774,34 +802,38 @@ pub fn cut_group_with(
                 std.order.max(1u64, (rem_ns + 999999u64) / 1000000u64),
             )
             let req = CutRequest(epoch, roster_digest, deadline_ms: rem_ms)
-            match member_op(CutMemberCall(clone(member), req, rem_ms)) {
-                Ok(SlotLeaf(take shard)) => {
-                    if shard.key != member {
-                        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                        return Error(Abandoned(epoch))
-                    }
-                    got[i] = Some(take shard)
-                    remaining -= 1u64
-                },
-                Ok(SlotSubHub(take shard, take sub)) => {
-                    if shard.key != member || !cut_multicut_one_epoch(sub, epoch) {
-                        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                        return Error(Abandoned(epoch))
-                    }
-                    if config.depth + 1u64 + cut_multicut_depth(sub) > CUT_GROUP_MAX_DEPTH {
-                        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                        return Error(TooMany)
-                    }
-                    got[i] = Some(take shard)
-                    subs[i] = Some(take sub)
-                    remaining -= 1u64
-                },
-                Ok(SlotPending) => {},
-                other => {
-                    let refused = cut_member_refused(member, epoch, other)
+            let call_res = member_op(CutMemberCall(clone(member), req, rem_ms))
+            if let Ok(SlotLeaf(_)) = view call_res {
+                let Ok(SlotLeaf(take shard)) = take call_res else {
+                    fail("unreachable")
+                }
+                if shard.key != member {
                     cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                    return Error(take refused)
-                },
+                    return Error(Abandoned(epoch))
+                }
+                got[i] = Some(take shard)
+                remaining -= 1u64
+            } else if let Ok(SlotSubHub(..)) = view call_res {
+                let Ok(SlotSubHub(take shard, take sub)) = take call_res else {
+                    fail("unreachable")
+                }
+                if shard.key != member || !cut_multicut_one_epoch(sub, epoch) {
+                    cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                    return Error(Abandoned(epoch))
+                }
+                if config.depth + 1u64 + cut_multicut_depth(sub) > CUT_GROUP_MAX_DEPTH {
+                    cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                    return Error(TooMany)
+                }
+                got[i] = Some(take shard)
+                subs[i] = Some(take sub)
+                remaining -= 1u64
+            } else if let Ok(SlotPending) = view call_res {
+                {}
+            } else {
+                let refused = cut_member_refused(member, epoch, call_res)
+                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                return Error(take refused)
             }
         }
         if remaining == 0u64 {
