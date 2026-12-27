@@ -4683,6 +4683,7 @@ applies the [grant isolation rules](../../core/core/launch_grant.hirsel) to the
 verified Serve entry and its launch plan to select the artifact. Admission reports that decision to the deploy preview, including
 the reason for a dedicated process. A recorded execution uses a dedicated process.
 A packed Place uses the Front for TCP listening and holds only per-execution grants.
+On Linux, the running Places of one worker that have the same text map one sealed copy of it.
 For every group, admission refuses a directory grant exposing launcher state or the
 operator listener, and a Unix grant naming a private state endpoint or that listener.
 Relative paths resolve in the assigned work directory. Startup checks the opened

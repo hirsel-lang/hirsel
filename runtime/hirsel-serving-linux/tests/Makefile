@@ -150,6 +150,8 @@ packed: serving-layout-guard
 	            kill -KILL "$$pid" ;;
 	        K[0-9]*)
 	            place_keys "$${line:1}" before
+	            # Two Places of one image run now. Both map one file as their text.
+	            test "$$(awk '$$2 == "r-xs" { n++; seen[$$5] = 1 } END { print n + 0, length(seen) }' "/proc/$${line:1}/maps")" = '2 1'
 	            touch state/keys-read ;;
 	        P5)
 	            passed=1
