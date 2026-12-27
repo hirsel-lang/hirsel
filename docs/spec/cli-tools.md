@@ -308,9 +308,10 @@ This needs [Doppio](https://github.com/leanprover/doppio), the proof checker, in
 to stage one with it. `hirsel update` keeps the proof
 [with the selection](#machine-code-with-a-lean-proof).
 
-A proof that Doppio rejects, or that is about something else, exits 1. If Doppio is missing, declines
-the proof, runs out of memory or is stopped, nobody knows whether the proof holds. That exits 3, names
-the proof, and uses neither the edited code nor the compiler's own.
+A proof that Doppio rejects, or that is about something else, exits 1. If a part of the proof is
+missing or damaged, or Doppio is missing, declines the proof, runs out of memory or is stopped,
+nobody knows whether the proof holds. That exits 3, names the proof, and uses neither the edited
+code nor the compiler's own.
 
 #### The files of a proof
 
@@ -1696,8 +1697,8 @@ A `--proof` that no selection rests on ends the trial. Acceptance removes a proo
 any more, with its own parts. An edited proof or part is refused, and a deleted one has to be given
 again.
 
-If Doppio gives no verdict on a proof, or a shared part is missing, the trial or acceptance ends with
-status 3 and names the proof. It writes nothing, and the selection stays as it is.
+If Doppio gives no verdict on a proof, or a part is missing or damaged, the trial or acceptance ends
+with status 3 and names the proof. It writes nothing, and the selection stays as it is.
 
 #### Comparing two source files
 

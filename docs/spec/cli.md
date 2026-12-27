@@ -1559,9 +1559,10 @@ and keeps no verdict, so it proves everything again each time, and a later build
   callers
 - the check finds an input for which the code does something else, or can't decide
 - two selections replace the same function
-- a proof or a part of it is missing or damaged, or a proof belongs to no selection, is rejected
-  by Doppio, or is about other code or another computation
-- Doppio gives no verdict on a proof. The build then exits 3, and the selection may still be good
+- a proof belongs to no selection, is rejected by Doppio, or is about other code or another
+  computation
+- a proof or a part of it is missing or damaged, or Doppio gives no verdict on it. The build then
+  exits 3, and the selection may still be good
 
 `--selection` needs a `--release` build of a package for x86-64 Linux, or a
 [recipe](#selected-assembly-for-a-recipe). It goes with none of `--emit`, `--remote`,

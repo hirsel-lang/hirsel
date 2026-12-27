@@ -87,6 +87,14 @@ The server opens its packages beside its own image. macOS starts every
 other helper from a private copy under `/private/tmp`, but starts the
 server from its installed path after those checks.
 
+## Sealed program
+
+Slot 16 (`issue_piped`) with the two identity words `[dev, ino]` of an image from slot 0
+(`seal_run`), which on Linux takes a static or a position-independent ELF program, starts it with
+the workspace or the given directory as cwd, stdin of at most 512 MiB, and captured stdout and
+stderr. The input is a sealed file in memory, so a program that takes a path can read it as
+`/dev/stdin`, and nothing stays on disk when either process stops.
+
 ## Review writer
 
 Slot 16 (`issue_piped`) mode 13 starts the running CLI again with the given
