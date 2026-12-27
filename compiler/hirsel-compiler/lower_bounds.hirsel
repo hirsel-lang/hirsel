@@ -4,6 +4,72 @@ const BELOW_END: u32 = 2
 
 const BOTH_BOUNDS: u32 = 3
 
+// A two-word result carries its successful tag. An untagged result has one word.
+const BOUND_OK: u64 = 0
+
+const BOUND_SOME: u64 = 1
+
+const BOUND_PLAIN: u64 = 2
+
+fn note_bounds_refusal(
+    mut notes: Option[List[DecisionNote]],
+    reason: String,
+    reason_kind: ReasonKind,
+    detail: String,
+    next_step: String,
+    decision_id: String,
+) {
+    if option.is_none(view notes) {
+        return
+    }
+    note_decision_list(
+        mut notes,
+        0,
+        "direct_check",
+        "missed",
+        "bounds",
+        reason,
+        reason_kind,
+        evidence_detail(detail),
+        2,
+        0,
+        0,
+        next_step,
+        decision_id,
+        "return_bounds",
+    )
+}
+
+fn note_bounds_ask(
+    mut notes: Option[Asker],
+    mechanism: String,
+    reason: String,
+    reason_kind: ReasonKind,
+    detail: String,
+    next_step: String,
+    decision_id: String,
+) {
+    if option.is_none(view notes) {
+        return
+    }
+    note_decision(
+        mut notes,
+        0,
+        "direct_check",
+        "missed",
+        "bounds",
+        reason,
+        reason_kind,
+        evidence_detail(detail),
+        2,
+        0,
+        0,
+        next_step,
+        decision_id,
+        mechanism,
+    )
+}
+
 type BoundWord: plain + key {
     top: u64,
     nonzero: bool,
@@ -143,23 +209,31 @@ fn bound_binary(
     let mut w = unconstrained()
     let x = s.words[l]
     let y = s.words[r]
+    let unsigned = !rw_signed(ty)
     if op == ir.Rem
         && y.nonzero
         && y.top > 0
-        && (ty == ir.U64 || ty == ir.I64 && more(x.top, y.top) <= 9223372036854775807) {
+        && (unsigned || ty == ir.I64 && more(x.top, y.top) <= 9223372036854775807) {
         w.top = fewer(x.top, y.top - 1)
         return w
     }
-    if ty != ir.U64 && !(ty == ir.I64 && !checked) {
+    if !unsigned && !(ty == ir.I64 && !checked) {
         return w
     }
+    let max = pk_int_mask(ty)
     if op == ir.BitAnd {
-        w.top = fewer(x.top, y.top)
+        w.top = fewer(max, fewer(x.top, y.top))
     }
     if op == ir.Sub && l == g.end && r == g.start && (s.ordered || checked) {
         w.length = true
     }
     if op == ir.Add {
+        let sum = added(x.top, y.top)
+        w.top = fewer(sum, max)
+        // A narrow wrap can move the result below start even when it fits in u64.
+        if !checked && sum > max {
+            return w
+        }
         if l == g.start || r == g.start {
             let other = if l == g.start {
                 y
@@ -182,7 +256,6 @@ fn bound_binary(
         if (ya & START_LE != 0) && (checked || (ya & BELOW_END != 0 && x.top <= 1)) {
             w.answers = w.answers | START_LE
         }
-        w.top = added(x.top, y.top)
         let room_x = offset_room(s, x)
         if room_x > y.top {
             w.room = room_x - y.top
@@ -225,26 +298,42 @@ fn bound_step(b: ir.Body, g: BoundGraph, mut s: BoundState, k: u64) {
             if w.length {
                 s.ordered = true
             }
-            if op == ir.Shr && ty == ir.U64 && g.defs[y] != PR_NONE {
-                if let ir.Const(bits: shift, ..) = b.insts[g.defs[y]] && shift < 64 {
-                    w.top = s.words[x].top >> shift
+            if op == ir.Shr && !rw_signed(ty) && g.defs[y] != PR_NONE {
+                if let ir.Const(bits: shift, ..) = b.insts[g.defs[y]] && shift < rw_width(ty) {
+                    w.top = fewer(pk_int_mask(ty), s.words[x].top) >> shift
                 }
             }
             s.words[ir.value_name(v)] = w
         }
         ir.Call(call: id) => {
             let row = b.calls[int.widen(id.id)]
-            if let ir.Runtime(
-                name,
-            ) = row
-                .callee && ir.spelled(b, name, "u64_trailing_zeros")
-                && row.args.len == 1
-                && row.results.len == 1 {
+            if let ir.Runtime(name) = row.callee && row.args.len == 1 && row.results.len == 1 {
                 if let ir.ByValue(x) = b.args[int.widen(row.args.start)] {
-                    w.top = if s.words[ir.value_name(x)].nonzero {
-                        63
-                    } else {
-                        64
+                    let v = ir.value_name(x)
+                    let leading = ir.spelled(b, name, "u64_leading_zeros")
+                    if leading || ir.spelled(b, name, "u64_trailing_zeros") {
+                        w.top = if s.words[v].nonzero {
+                            63
+                        } else {
+                            64
+                        }
+                        // Narrow counts lower to a word with a sentinel bit.
+                        if let Some(
+                            ir.Binary(op: ir.BitOr, left: l, right: r, ..),
+                        ) = mask_inst(b, g.defs, x) {
+                            for bit in [l, r] {
+                                if let Some(n) = bits_made(b, g.defs, ir.value_name(bit)) {
+                                    let stop = if leading {
+                                        int.leading_zeros(n)
+                                    } else {
+                                        int.trailing_zeros(n)
+                                    }
+                                    w.top = fewer(w.top, int.widen(stop))
+                                }
+                            }
+                        }
+                    } else if ir.spelled(b, name, "u64_count_ones") {
+                        w.top = 64 - int.widen::[u32, u64](int.leading_zeros(s.words[v].top))
                     }
                 }
             }
@@ -311,36 +400,68 @@ fn bound_test(b: ir.Body, g: BoundGraph, mut s: BoundState, t: u64, e: u64) {
     if k == PR_NONE {
         return
     }
-    let ir.Compare(op: op, ty: ir.U64, left: a, right: c, ..) = b.insts[k] else {
+    let ir.Compare(op: op, ty: ty, left: a, right: c, ..) = b.insts[k] else {
+        return
+    }
+    if rw_signed(ty) {
         return
     }
     let x = ir.value_name(a)
     let y = ir.value_name(c)
     let taken = int.widen(yes.id) == e
-    if (op == ir.Ne || op == ir.Eq) && s.words[y].top == 0 {
-        if taken == (op == ir.Ne) {
-            s.words[x].nonzero = true
-            if s.words[x].length {
+    if op == ir.Eq || op == ir.Ne {
+        let other = if s.words[y].top == 0 {
+            x
+        } else if s.words[x].top == 0 {
+            y
+        } else {
+            PR_NONE
+        }
+        let equal = taken == (op == ir.Eq)
+        if equal {
+            let left = s.words[x]
+            let right = s.words[y]
+            let shared = BoundWord(
+                top: fewer(left.top, right.top),
+                nonzero: left.nonzero || right.nonzero,
+                length: left.length || right.length,
+                is_start: left.is_start || right.is_start,
+                room: more(left.room, right.room),
+                answers: left.answers | right.answers,
+            )
+            s.words[x] = shared
+            s.words[y] = shared
+        }
+        if other == PR_NONE {
+            return
+        }
+        if !equal {
+            s.words[other].nonzero = true
+            if s.words[other].length {
                 s.minimum = more(s.minimum, 1)
             }
-        } else {
-            s.words[x].top = 0
-            let parent = g.dom[t]
-            if parent != PR_NONE && parent != t {
-                let range = b.blocks[parent].insts
-                for j in int.widen(range.start) .. ir.end(range) {
-                    if let ir.Binary(
-                        op: ir.BitOr,
-                        result: z,
-                        left: l,
-                        right: r,
-                        ..,
-                    ) = b.insts[j] && l == a && s.words[ir.value_name(z)].nonzero {
+            return
+        }
+        let parent = g.dom[t]
+        if parent != PR_NONE && parent != t {
+            let range = b.blocks[parent].insts
+            for j in int.widen(range.start) .. ir.end(range) {
+                if let ir.Binary(
+                    op: ir.BitOr,
+                    result: z,
+                    left: l,
+                    right: r,
+                    ..,
+                ) = b.insts[j] && s.words[ir.value_name(z)].nonzero {
+                    if ir.value_name(l) == other {
                         s.words[ir.value_name(r)].nonzero = true
+                    } else if ir.value_name(r) == other {
+                        s.words[ir.value_name(l)].nonzero = true
                     }
                 }
             }
         }
+        return
     }
     let eff = if taken {
         op
@@ -392,7 +513,7 @@ fn bound_test(b: ir.Body, g: BoundGraph, mut s: BoundState, t: u64, e: u64) {
                 if g.defs[hi] != PR_NONE {
                     if let ir.Binary(
                         op: ir.Sub,
-                        ty: ir.U64,
+                        ty: ir.U64 | ir.U32 | ir.U16 | ir.U8,
                         left: l,
                         right: r,
                         fail: fail_to,
@@ -509,19 +630,19 @@ fn admits_bounds(expected: BoundState, actual: BoundState) -> bool {
     true
 }
 
-fn bound_return(b: ir.Body, g: BoundGraph, s: BoundState, r: ir.Range) -> u32 {
-    if r.len != 2 {
+fn bound_return(b: ir.Body, s: BoundState, r: ir.Range, success: u64) -> u32 {
+    let at: u64 = int.widen(r.start)
+    if success == BOUND_PLAIN && r.len == 1 {
+        return bound_word_answers(s, s.words[ir.value_name(b.pool[at])])
+    }
+    if r.len != 2 || success == BOUND_PLAIN {
         return 0
     }
-    let at: u64 = int.widen(r.start)
-    if s.words[ir.value_name(b.pool[at])].top == 0 {
+    let tag = s.words[ir.value_name(b.pool[at])]
+    if success == BOUND_SOME && tag.top == 0 || success == BOUND_OK && tag.nonzero {
         return BOTH_BOUNDS
     }
-    let x = ir.value_name(b.pool[at + 1])
-    if x == g.start && s.ordered && s.minimum > 0 {
-        return BOTH_BOUNDS
-    }
-    bound_word_answers(s, s.words[x])
+    bound_word_answers(s, s.words[ir.value_name(b.pool[at + 1])])
 }
 
 // Failure edges do not carry the normal block's final state. A cleanup
@@ -550,27 +671,18 @@ fn check_bounds_noted(
     g: BoundGraph,
     f: PrFlow,
     proof: List[BoundState],
+    success: u64,
     mut notes: Option[List[DecisionNote]],
 ) -> u32 {
     if !admits_bounds(proof[0], bound_entry(b, g)) {
-        if option.is_some(view notes) {
-            note_decision_list(
-                mut notes,
-                0,
-                "direct_check",
-                "missed",
-                "bounds",
-                "bounds_edge_rejected",
-                UnavailableData,
-                evidence_detail("entry_not_admitted"),
-                2,
-                0,
-                0,
-                "preserve slice index and length ordering at function entry",
-                "bounds.edge_rejected",
-                "return_bounds",
-            )
-        }
+        note_bounds_refusal(
+            mut notes,
+            "bounds_entry_not_admitted",
+            UnavailableData,
+            "entry_not_admitted",
+            "preserve slice index and length ordering at function entry",
+            "bounds.entry_rejected",
+        )
         return 0
     }
     let mut answer = BOTH_BOUNDS
@@ -605,30 +717,20 @@ fn check_bounds_noted(
             continue
         }
         if list.is_empty(proof[t].words) {
-            if option.is_some(view notes) {
-                note_decision_list(
-                    mut notes,
-                    0,
-                    "direct_check",
-                    "missed",
-                    "bounds",
-                    "bounds_edge_rejected",
-                    UnavailableData,
-                    evidence_detail("empty_proof_state"),
-                    2,
-                    0,
-                    0,
-                    "ensure reachable block carries return-bounds proof state",
-                    "bounds.edge_rejected",
-                    "return_bounds",
-                )
-            }
+            note_bounds_refusal(
+                mut notes,
+                "bounds_empty_proof_state",
+                UnavailableData,
+                "empty_proof_state",
+                "ensure reachable block carries return-bounds proof state",
+                "bounds.empty_proof_state",
+            )
             return 0
         }
         let mut s = ir.dup(proof[t])
         bound_block(b, g, mut s, t)
         if let ir.Return(r) = b.blocks[t].term && t == 0 {
-            answer = answer & bound_return(b, g, s, r)
+            answer = answer & bound_return(b, s, r, success)
             returned = true
         }
         let mut edges: List[u64] = []
@@ -637,44 +739,53 @@ fn check_bounds_noted(
             let to: u64 = int.widen(b.edges[e].target.id)
             let mut next = bound_edge(b, g, s, t, e)
             if !admits_bounds(proof[to], next) {
-                if option.is_some(view notes) {
-                    note_decision_list(
-                        mut notes,
-                        0,
-                        "direct_check",
-                        "missed",
-                        "bounds",
-                        "bounds_edge_rejected",
-                        UnavailableData,
-                        evidence_detail("edge_not_admitted"),
-                        2,
-                        0,
-                        0,
-                        "preserve slice bounds facts across branch edge",
-                        "bounds.edge_rejected",
-                        "return_bounds",
-                    )
-                }
+                note_bounds_refusal(
+                    mut notes,
+                    "bounds_edge_rejected",
+                    UnavailableData,
+                    "edge_not_admitted",
+                    "preserve slice bounds facts across branch edge",
+                    "bounds.edge_rejected",
+                )
                 return 0
             }
             if let ir.Return(r) = b.blocks[to].term {
                 bound_block(b, g, mut next, to)
-                answer = answer & bound_return(b, g, next, r)
+                answer = answer & bound_return(b, next, r, success)
                 returned = true
             }
         }
     }
     if returned {
+        if answer == 0 {
+            note_bounds_refusal(
+                mut notes,
+                "bounds_return_unproven",
+                UnavailableData,
+                "no_common_return_bound",
+                "prove the same bound on every successful return",
+                "bounds.return_unproven",
+            )
+        }
         answer
     } else {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_no_return",
+            UnavailableData,
+            "no_reachable_return",
+            "keep a reachable normal return in the bounds helper",
+            "bounds.no_return",
+        )
         0
     }
 }
 
-fn checked_bounds_for(
+pkg fn checked_bounds_for(
     b: ir.Body,
     start_slot: u64,
     end_slot: u64,
+    success: u64,
     mut notes: Option[List[DecisionNote]],
 ) -> u32 {
     if list.len(b.blocks) > 160 {
@@ -745,52 +856,108 @@ fn checked_bounds_for(
     } else {
         int.widen(b.blocks[0].params.len)
     }
-    if params < 2
-        || params > 8
-        || start_slot >= params
-        || end_slot >= params
-        || start_slot == end_slot {
-        if option.is_some(view notes) {
-            note_decision_list(
-                mut notes,
-                0,
-                "direct_check",
-                "missed",
-                "bounds",
-                "bounds_param_shape",
-                Unsupported,
-                evidence_cap("params", params, 8),
-                2,
-                0,
-                0,
-                "pass an adjacent (start, end) pair within 2..=8 parameters",
-                "bounds.param_shape",
-                "return_bounds",
-            )
-        }
+    if params < 2 || params > 8 {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_param_shape",
+            Unsupported,
+            "parameter_count_outside_2_to_8",
+            "pass an adjacent (start, end) pair within 2..=8 parameters",
+            "bounds.param_shape",
+        )
         return 0
     }
-    if list.len(b.slot_words) > 256 || b.packed.len != 0 {
+    if start_slot >= params || end_slot >= params || start_slot == end_slot {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_slot_indices_invalid",
+            Unsupported,
+            "start_end_slots_invalid",
+            "pass distinct start and end parameter slots",
+            "bounds.slot_indices",
+        )
+        return 0
+    }
+    if list.len(b.slot_words) > 256 {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_slot_words_cap",
+            Profitability,
+            "slot_words_cap",
+            "reduce slot-word state below the return-bounds cap",
+            "bounds.slot_words_cap",
+        )
+        return 0
+    }
+    if b.packed.len != 0 {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_has_packed_ops",
+            Unsupported,
+            "packed_ops_present",
+            "use an unpacked helper for return-bounds analysis",
+            "bounds.has_packed_ops",
+        )
         return 0
     }
     if let Error(_) = ir.validate(b, ir.Before) {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_invalid_ir",
+            UnavailableData,
+            "invalid_ir",
+            "repair the body before return-bounds analysis",
+            "bounds.invalid_ir",
+        )
         return 0
     }
     if pr_slots(b) > 256 {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_slot_cap",
+            Profitability,
+            "slot_cap",
+            "reduce private slots below the return-bounds cap",
+            "bounds.slot_cap",
+        )
         return 0
     }
     let Some(take f) = pr_flow(pr_exits(b)) else {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_no_flow",
+            UnavailableData,
+            "flow_unavailable",
+            "preserve a valid control-flow graph for return-bounds analysis",
+            "bounds.no_flow",
+        )
         return 0
     }
     if !list.is_empty(f.preds[0]) {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_entry_has_pred",
+            Unsupported,
+            "entry_has_predecessor",
+            "keep the entry block predecessor-free",
+            "bounds.entry_has_pred",
+        )
         return 0
     }
     let Some(take defs) = bound_defs(b, f) else {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_defs_failed",
+            UnavailableData,
+            "definition_flow_unavailable",
+            "preserve unique dominating definitions for bounds analysis",
+            "bounds.defs_failed",
+        )
         return 0
     }
     let g = bound_graph(b, take defs, f, start_slot, end_slot)
     let proof = derive_bounds(b, g, f)
-    check_bounds_noted(b, g, f, proof, mut notes)
+    check_bounds_noted(b, g, f, proof, success, mut notes)
 }
 
 pkg fn checked_bounds(b: ir.Body) -> u32 {
@@ -799,19 +966,26 @@ pkg fn checked_bounds(b: ir.Body) -> u32 {
 }
 
 pkg fn checked_bounds_noted(b: ir.Body, mut notes: Option[List[DecisionNote]]) -> u32 {
+    let mut success = BOUND_SOME
+    for block in view b.blocks {
+        if let ir.Return(r) = block.term && r.len == 1 {
+            success = BOUND_PLAIN
+            break
+        }
+    }
     let params: u64 = if list.is_empty(b.blocks) {
         0
     } else {
         int.widen(b.blocks[0].params.len)
     }
     if params < 2 || params > 8 {
-        return checked_bounds_for(b, 1, 2, mut notes)
+        return checked_bounds_for(b, 1, 2, success, mut notes)
     }
     if params == 2 {
-        return checked_bounds_for(b, 0, 1, mut notes)
+        return checked_bounds_for(b, 0, 1, success, mut notes)
     }
     let mut none: Option[List[DecisionNote]] = None
-    let first = checked_bounds_for(b, 1, 2, mut none)
+    let first = checked_bounds_for(b, 1, 2, success, mut none)
     if first != 0 {
         return first
     }
@@ -819,13 +993,13 @@ pkg fn checked_bounds_noted(b: ir.Body, mut notes: Option[List[DecisionNote]]) -
         if j == 1 {
             continue
         }
-        let got = checked_bounds_for(b, j, j + 1, mut none)
+        let got = checked_bounds_for(b, j, j + 1, success, mut none)
         if got != 0 {
             return got
         }
     }
     if option.is_some(view notes) {
-        return checked_bounds_for(b, 1, 2, mut notes)
+        return checked_bounds_for(b, 1, 2, success, mut notes)
     }
     0
 }
@@ -868,8 +1042,8 @@ pkg fn worker_bounds(rows: ReturnBounds, shared: bool) -> ReturnBounds {
     }
 }
 
-fn pack_bound_shape(ir_params: u64, start_slot: u64, end_slot: u64) -> u64 {
-    (ir_params << 16) | (start_slot << 8) | end_slot
+fn pack_bound_shape(ir_params: u64, start_slot: u64, end_slot: u64, success: u64) -> u64 {
+    (success << 24) | (ir_params << 16) | (start_slot << 8) | end_slot
 }
 
 fn is_slice_param(c: check.Checked, ty: u32) -> bool {
@@ -927,19 +1101,92 @@ fn bound_signature(
     c: check.Checked,
     mut p: Program,
     i: u64,
-) -> Option[(u64, u64, u64)] {
+    mut notes: Option[List[DecisionNote]],
+) -> Option[(u64, u64, u64, u64)] {
     let sig = view c.signatures[i]
     let n = list.len(sig.params)
-    if n < 2
-        || n > 8
-        || c.tys[int.widen(sig.result)] != types.OptionOf(types.U64)
-        || header_count(mut p, i) != 0
-        || !list.is_empty(left_words(mut p, i))
-        || is_view_ptr(mut p, i) {
+    if n < 2 || n > 8 {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_sig_param_count",
+            Unsupported,
+            "source_parameter_count_outside_2_to_8",
+            "pass a bounds helper with 2..=8 source parameters",
+            "bounds.sig_param_count",
+        )
+        return None
+    }
+    let success = if sig.result == types.U64 {
+        BOUND_PLAIN
+    } else if c.tys[int.widen(sig.result)] == types.OptionOf(types.U64) {
+        BOUND_SOME
+    } else if let Some((ok, _)) = result_parts(c, sig.result) && ok == types.U64 {
+        if words(m, c, sig.result) != 2 {
+            note_bounds_refusal(
+                mut notes,
+                "bounds_sig_wide_result",
+                Unsupported,
+                "indirect_result",
+                "use a Result error payload of at most one word",
+                "bounds.sig_wide_result",
+            )
+            return None
+        }
+        BOUND_OK
+    } else {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_sig_result_type",
+            Unsupported,
+            "result_is_not_u64_option_or_result",
+            "return u64, Option[u64], or Result[u64, E] from the bounds helper",
+            "bounds.sig_result_type",
+        )
+        return None
+    }
+    if header_count(mut p, i) != 0 {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_sig_header_bindings",
+            Unsupported,
+            "header_bindings_present",
+            "remove header bindings from the bounds helper",
+            "bounds.sig_header_bindings",
+        )
+        return None
+    }
+    if !list.is_empty(left_words(mut p, i)) {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_sig_left_words",
+            Unsupported,
+            "left_words_present",
+            "remove left-word lowering from the bounds helper",
+            "bounds.sig_left_words",
+        )
+        return None
+    }
+    if is_view_ptr(mut p, i) {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_sig_non_local",
+            Unsupported,
+            "view_pointer_helper",
+            "use a local bounds helper without a view-pointer convention",
+            "bounds.sig_non_local",
+        )
         return None
     }
     for mode in sig.modes {
-        if mode != source.syntax.PLAIN {
+        if mode != source.syntax.PLAIN && mode != source.syntax.MUT {
+            note_bounds_refusal(
+                mut notes,
+                "bounds_sig_param_mode",
+                Unsupported,
+                "parameter_mode_not_plain_or_mut",
+                "use plain or mut parameters in the bounds helper",
+                "bounds.sig_param_mode",
+            )
             return None
         }
     }
@@ -954,6 +1201,14 @@ fn bound_signature(
     }
     let ir_params = fixed + value_words
     if ir_params < 2 || ir_params > machine.ARGS || ir_params > 8 {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_sig_ir_param_count",
+            Unsupported,
+            "lowered_parameter_count_outside_supported_range",
+            "keep lowered bounds-helper parameters within the call ABI",
+            "bounds.sig_ir_param_count",
+        )
         return None
     }
     let mut slots: List[u64] = []
@@ -966,13 +1221,13 @@ fn bound_signature(
             word += words(m, c, sig.params[k])
         }
     }
-    let mut fallback: Option[(u64, u64, u64)] = None
+    let mut fallback: Option[(u64, u64, u64, u64)] = None
     for k in 0u64 .. n - 1 {
         if sig.params[k] == types.U64
             && sig.params[k + 1] == types.U64
             && slots[k] != PR_NONE
             && slots[k + 1] != PR_NONE {
-            let pair = (slots[k], slots[k + 1], ir_params)
+            let pair = (slots[k], slots[k + 1], ir_params, success)
             if k > 0 && is_slice_param(c, sig.params[k - 1]) {
                 return Some(pair)
             }
@@ -981,7 +1236,19 @@ fn bound_signature(
             }
         }
     }
-    fallback
+    if let Some(pair) = fallback {
+        Some(pair)
+    } else {
+        note_bounds_refusal(
+            mut notes,
+            "bounds_sig_no_slice_pair",
+            Unsupported,
+            "no_adjacent_u64_start_end_pair",
+            "place adjacent u64 start and end parameters after the slice",
+            "bounds.sig_no_slice_pair",
+        )
+        None
+    }
 }
 
 pkg fn prepare_bounds(
@@ -997,10 +1264,20 @@ pkg fn prepare_bounds(
             || !list.is_empty(p.known[i]) {
             continue
         }
-        let Some((start_ir, end_ir, ir_params)) = bound_signature(m, c, mut p, i) else {
+        let id: u32 = ir.narrow(i)
+        let mut sig_notes: Option[List[DecisionNote]] = if p.forward.trace {
+            Some(ir.empty_list())
+        } else {
+            None
+        }
+        let Some(
+            (start_ir, end_ir, ir_params, success),
+        ) = bound_signature(m, c, mut p, i, mut sig_notes) else {
+            if let Some(take list_notes) = take sig_notes && !list.is_empty(list_notes) {
+                ir.map_insert(mut p.bounds_decisions, id, take list_notes)
+            }
             continue
         }
-        let id: u32 = ir.narrow(i)
         let first = list.len(p.helpers)
         p.indexed = false
         ir.clear(mut p.outside)
@@ -1012,19 +1289,16 @@ pkg fn prepare_bounds(
         let lowered = function(m, c, i, mut p)
         p.bodies = bodies
         let body = (take lowered)?
-        let bits = if p.forward.trace {
-            let mut bnotes: Option[List[DecisionNote]] = Some(ir.empty_list())
-            let got = checked_bounds_for(body, start_ir, end_ir, mut bnotes)
-            if let Some(take list_notes) = take bnotes && !list.is_empty(list_notes) {
-                ir.map_insert(mut p.bounds_decisions, id, take list_notes)
-            }
-            got
-        } else {
-            let mut none: Option[List[DecisionNote]] = None
-            checked_bounds_for(body, start_ir, end_ir, mut none)
+        let bits = checked_bounds_for(body, start_ir, end_ir, success, mut sig_notes)
+        if let Some(take list_notes) = take sig_notes && !list.is_empty(list_notes) {
+            ir.map_insert(mut p.bounds_decisions, id, take list_notes)
         }
         ir.map_insert(mut p.bounds.answers, id, bits)
-        ir.map_insert(mut p.bounds.shapes, id, pack_bound_shape(ir_params, start_ir, end_ir))
+        ir.map_insert(
+            mut p.bounds.shapes,
+            id,
+            pack_bound_shape(ir_params, start_ir, end_ir, success),
+        )
         if list.len(p.helpers) == first && !p.indexed {
             ir.map_insert(mut p.bounds.bodies, id, take body)
             let saved_outside = normalize_outside(ir.dup(p.outside))
@@ -1058,30 +1332,49 @@ pkg fn bounds_current(p: Program, edges: List[u32], queries: List[u32]) -> premi
     premises.Match
 }
 
-fn success_block(b: ir.Body, f: PrFlow, defs: List[u64], t: u64, tag: ir.ValueId) -> Option[u64] {
+fn success_block(
+    b: ir.Body,
+    f: PrFlow,
+    defs: List[u64],
+    t: u64,
+    tag: ir.ValueId,
+    success: u64,
+) -> Option[u64] {
     let mut out: Option[ir.EdgeId] = None
     match b.blocks[t].term {
         ir.Switch(value: v, arms: arms, ..) if v == tag => {
             for j in int.widen(arms.start) .. ir.end(arms) {
-                if b.arms[j].key == 1 {
+                if b.arms[j].key == success {
                     out = Some(b.arms[j].edge)
                     break
                 }
             }
         }
         ir.Branch(condition: v, yes: yes, no: no) => {
-            let k = defs[ir.value_name(v)]
-            if k == PR_NONE {
-                return None
-            }
-            if let ir.Compare(op: op, left: l, right: r, ..) = b.insts[k] && l == tag {
-                let one = defs[ir.value_name(r)]
-                if one != PR_NONE && b.insts[one] == ir.Const(result: r, bits: 1) {
-                    if op == ir.Eq {
-                        out = Some(yes)
-                    } else if op == ir.Ne {
-                        out = Some(no)
-                    }
+            if v == tag {
+                out = Some(
+                    if success == 1 {
+                        yes
+                    } else {
+                        no
+                    },
+                )
+            } else if let Some(
+                ir.Compare(op: op, left: l, right: r, ..),
+            ) = mask_inst(b, defs, v) && (op == ir.Eq || op == ir.Ne) && (l == tag || r == tag) {
+                let other = if l == tag {
+                    r
+                } else {
+                    l
+                }
+                if let Some(n) = bits_made(b, defs, ir.value_name(other)) && n <= 1 {
+                    out = Some(
+                        if (op == ir.Eq) == (n == success) {
+                            yes
+                        } else {
+                            no
+                        },
+                    )
                 }
             }
         }
@@ -1130,15 +1423,20 @@ fn holds_payload(
         return false
     }
     let mut held = false
-    let before = b.blocks[t].insts
-    for j in int.widen(before.start) .. ir.end(before) {
-        if let ir.Store(address: dst, value: x) = b.insts[j] && slots[int.widen(dst.id)] == slot {
-            held = x == payload
+    if t != to {
+        let before = b.blocks[t].insts
+        for j in int.widen(before.start) .. ir.end(before) {
+            if let ir.Store(
+                address: dst,
+                value: x,
+            ) = b.insts[j] && slots[int.widen(dst.id)] == slot {
+                held = x == payload
+            }
         }
     }
     for j in int.widen(range.start) .. k {
-        if let ir.Store(address: dst, ..) = b.insts[j] && slots[int.widen(dst.id)] == slot {
-            return false
+        if let ir.Store(address: dst, value: x) = b.insts[j] && slots[int.widen(dst.id)] == slot {
+            held = x == payload
         }
     }
     held
@@ -1154,20 +1452,30 @@ fn bound_uses(
     shape: u64,
     mut proposals: List[(u32, Rewrite)],
 ) {
-    let expected_args = shape >> 16
+    let success = shape >> 24
+    let expected_args = (shape >> 16) & 255
     let start_slot = (shape >> 8) & 255
     let end_slot = shape & 255
-    if row.results.len != 2
+    let results = if success == BOUND_PLAIN {
+        1u32
+    } else {
+        2u32
+    }
+    if row.results.len != results
         || int.widen(row.args.len) != expected_args
         || start_slot >= expected_args
         || end_slot >= expected_args {
         return
     }
     let at: u64 = int.widen(row.results.start)
-    let Some(to) = success_block(b, f, defs, t, b.pool[at]) else {
-        return
+    let (to, payload) = if row.results.len == 1 {
+        (t, b.pool[at])
+    } else {
+        let Some(dest) = success_block(b, f, defs, t, b.pool[at], success) else {
+            return
+        }
+        (dest, b.pool[at + 1])
     }
-    let payload = b.pool[at + 1]
     let ir.ByValue(start) = b.args[int.widen(row.args.start) + start_slot] else {
         return
     }
@@ -1175,7 +1483,12 @@ fn bound_uses(
         return
     }
     let range = b.blocks[to].insts
-    for j in int.widen(range.start) .. ir.end(range) {
+    let first = if t == to {
+        defs[ir.value_name(payload)] + 1
+    } else {
+        int.widen(range.start)
+    }
+    for j in first .. ir.end(range) {
         if let ir.Binary(
             op: ir.Add,
             ty: ir.U64,
@@ -1269,7 +1582,7 @@ fn use_bounds(mut core: Core, p: Program) -> Result[(), ir.Invalid] {
                                 }
                                 let shape = option.unwrap_or(
                                     ir.map_get(p.bounds.shapes, id),
-                                    pack_bound_shape(4, 1, 2),
+                                    pack_bound_shape(4, 1, 2, BOUND_SOME),
                                 )
                                 let mut proposals: List[(u32, Rewrite)] = []
                                 bound_uses(b, f, defs, slots, t, row, shape, mut proposals)
@@ -1996,7 +2309,7 @@ fn completed_bounds(
     }
 }
 
-fn remainder_bounds(mut b: ir.Body, f: PrFlow, defs: List[u64]) -> bool {
+fn remainder_bounds(mut b: ir.Body, f: PrFlow, defs: List[u64], mut notes: Option[Asker]) -> bool {
     let mut probes: List[(u64, u64, u64)] = []
     for t in f.order {
         let Some((i, n, _)) = index_check(b, defs, t) else {
@@ -2016,6 +2329,15 @@ fn remainder_bounds(mut b: ir.Body, f: PrFlow, defs: List[u64]) -> bool {
         }
     }
     if list.is_empty(probes) {
+        note_bounds_ask(
+            mut notes,
+            "remainder_bounds",
+            "bounds_rem_no_probes",
+            UnavailableData,
+            "no_remainder_probes",
+            "retain a remainder probe over a counted loop",
+            "bounds.rem_no_probes",
+        )
         return false
     }
     let mut s = plain_sums(b)
@@ -2025,6 +2347,15 @@ fn remainder_bounds(mut b: ir.Body, f: PrFlow, defs: List[u64]) -> bool {
         completed_bounds(b, f, defs, s, q, mut bounds)
     }
     if list.is_empty(bounds) {
+        note_bounds_ask(
+            mut notes,
+            "remainder_bounds",
+            "bounds_rem_no_proof",
+            UnavailableData,
+            "no_completed_loop_bounds",
+            "retain a completed loop with proved remainder bounds",
+            "bounds.rem_no_proof",
+        )
         return false
     }
     let used = uses_of(b, s, defs)
@@ -2042,14 +2373,50 @@ fn remainder_bounds(mut b: ir.Body, f: PrFlow, defs: List[u64]) -> bool {
             }
         }
     }
+    if !changed {
+        note_bounds_ask(
+            mut notes,
+            "remainder_bounds",
+            "bounds_rem_no_match",
+            SafetyLimit,
+            "no_stable_dominating_traversal",
+            "match the divisor to a completed traversal of the same stable list",
+            "bounds.rem_no_match",
+        )
+    }
     changed
 }
 
-fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
+fn masked_bounds(mut b: ir.Body, mut known: Known) -> bool {
+    let mut notes = replace(mut known.notes, None)
+    let changed = masked_bounds_noted(mut b, known, mut notes)
+    known.notes = take notes
+    changed
+}
+
+fn masked_bounds_noted(mut b: ir.Body, known: Known, mut notes: Option[Asker]) -> bool {
     if b.source == 0 || list.len(b.origins) != list.len(b.insts) {
+        note_bounds_ask(
+            mut notes,
+            "masked_bounds",
+            "bounds_masked_no_origins",
+            UnavailableData,
+            "origins_missing_or_misaligned",
+            "retain instruction origins for masked-bounds analysis",
+            "bounds.masked_no_origins",
+        )
         return false
     }
     let Some(f) = view known.flow else {
+        note_bounds_ask(
+            mut notes,
+            "masked_bounds",
+            "bounds_masked_no_flow",
+            UnavailableData,
+            "flow_unavailable",
+            "preserve a valid flow graph for masked-bounds analysis",
+            "bounds.masked_no_flow",
+        )
         return false
     }
     let mut end = PR_NONE
@@ -2119,18 +2486,57 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
         }
     }
     if !remainder && (!checked || !masked) && list.is_empty(tests) {
+        note_bounds_ask(
+            mut notes,
+            "masked_bounds",
+            "bounds_masked_no_candidates",
+            UnavailableData,
+            "no_mask_or_remainder_candidate",
+            "retain a checked extent, mask, or literal test for masked-bounds analysis",
+            "bounds.masked_no_candidates",
+        )
         return false
     }
     let Some(take defs) = bound_defs(b, f) else {
+        note_bounds_ask(
+            mut notes,
+            "masked_bounds",
+            "bounds_masked_defs_failed",
+            UnavailableData,
+            "definition_flow_unavailable",
+            "preserve unique dominating definitions for masked-bounds analysis",
+            "bounds.masked_defs_failed",
+        )
         return false
     }
-    if remainder && remainder_bounds(mut b, f, defs) {
+    if remainder && remainder_bounds(mut b, f, defs, mut notes) {
         return true
     }
     if !list.is_empty(tests) && advance_bounds(mut b, f, defs, tests) {
         return true
     }
-    if !checked || !masked {
+    if !checked {
+        note_bounds_ask(
+            mut notes,
+            "masked_bounds",
+            "bounds_masked_no_extent",
+            Unsupported,
+            "checked_extent_missing",
+            "guard the masked access with a checked extent",
+            "bounds.masked_no_extent",
+        )
+        return false
+    }
+    if !masked {
+        note_bounds_ask(
+            mut notes,
+            "masked_bounds",
+            "bounds_masked_no_mask",
+            Unsupported,
+            "mask_missing",
+            "retain both the checked extent and mask needed for the rewrite",
+            "bounds.masked_no_mask",
+        )
         return false
     }
     let mut bounds: List[MaskBound] = []
@@ -2140,6 +2546,15 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
         }
     }
     if list.is_empty(bounds) {
+        note_bounds_ask(
+            mut notes,
+            "masked_bounds",
+            "bounds_masked_no_proof",
+            UnavailableData,
+            "no_proved_mask_bounds",
+            "retain a stable proved mask bound before rewriting accesses",
+            "bounds.masked_no_proof",
+        )
         return false
     }
     let mut s = plain_sums(b)
@@ -2200,6 +2615,15 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
         }
     }
     if !changed {
+        note_bounds_ask(
+            mut notes,
+            "masked_bounds",
+            "bounds_masked_no_match",
+            SafetyLimit,
+            "no_stable_dominated_access",
+            "keep the indexed list stable after the checked extent",
+            "bounds.masked_no_match",
+        )
         return false
     }
     let mut insts: List[ir.Inst] = []
@@ -2230,7 +2654,7 @@ fn masked_bounds(mut b: ir.Body, known: Known) -> bool {
     true
 }
 
-// Consecutive vector reads often alternate between two independent spans.
+// Consecutive vector reads can alternate between independent spans.
 // Test the furthest offset in each. On a miss, replay the comparisons in
 // source order so the first failing read keeps its own site and cleanup.
 type SpanTest: plain {
@@ -2423,30 +2847,100 @@ fn span_branch(
 }
 
 fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    if b.packed.len != 0 || list.len(b.blocks) < 8 {
+    let mut notes = replace(mut known.notes, None)
+    let out = grouped_bounds_noted(b, mut known, mut notes)
+    known.notes = take notes
+    take out
+}
+
+fn grouped_bounds_noted(b: ir.Body, mut known: Known, mut notes: Option[Asker]) -> Option[ir.Body] {
+    if list.len(b.blocks) < 8 {
+        note_bounds_ask(
+            mut notes,
+            "grouped_bounds",
+            "bounds_group_too_small",
+            Profitability,
+            "body_has_fewer_than_eight_blocks",
+            "keep enough loop body blocks for grouped bounds hoisting",
+            "bounds.group_too_small",
+        )
         return None
     }
-    let mut vectors = false
+    if list.len(b.origins) != list.len(b.insts) {
+        note_bounds_ask(
+            mut notes,
+            "grouped_bounds",
+            "bounds_group_no_origins",
+            UnavailableData,
+            "instruction_origins_missing",
+            "retain the original fault locations during span grouping",
+            "bounds.group_no_origins",
+        )
+        return None
+    }
+    let mut vectors = b.packed.len != 0
     for row in view b.calls {
         if let ir.Runtime(r) = row.callee && machine.pack_spelled(b, r) != None {
             vectors = true
             break
         }
     }
-    if !vectors || !know_flow(b, mut known) {
+    if !vectors {
+        note_bounds_ask(
+            mut notes,
+            "grouped_bounds",
+            "bounds_group_no_vectors",
+            Unsupported,
+            "no_packable_vector_call",
+            "retain a packable vector operation in the grouped loop",
+            "bounds.group_no_vectors",
+        )
         return None
     }
+    let _ = know_flow(b, mut known)
     let Some(f) = view known.flow else {
+        note_bounds_ask(
+            mut notes,
+            "grouped_bounds",
+            "bounds_group_no_flow",
+            UnavailableData,
+            "flow_unavailable",
+            "preserve a valid flow graph for grouped bounds",
+            "bounds.group_no_flow",
+        )
         return None
     }
     if list.is_empty(f.headers) {
+        note_bounds_ask(
+            mut notes,
+            "grouped_bounds",
+            "bounds_group_no_loops",
+            Unsupported,
+            "no_loop_headers",
+            "retain a counted loop header for grouped bounds",
+            "bounds.group_no_loops",
+        )
         return None
     }
-    let defs = bound_defs(b, f)?
+    let Some(defs) = bound_defs(b, f) else {
+        note_bounds_ask(
+            mut notes,
+            "grouped_bounds",
+            "bounds_group_defs_failed",
+            UnavailableData,
+            "definition_flow_unavailable",
+            "preserve unique dominating definitions for grouped bounds",
+            "bounds.group_defs_failed",
+        )
+        return None
+    }
+    let mut spans = false
+    let mut missing_room = false
     for t in f.order {
         let Some(first) = span_test(b, defs, t) else {
             continue
         }
+        spans = true
         let mut tests: List[SpanTest] = [first]
         let mut furthest: List[SpanTest] = [first]
         let mut edge = first.pass
@@ -2465,9 +2959,6 @@ fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                 }
             }
             if !found {
-                if list.len(furthest) == 2 {
-                    break
-                }
                 ir.push(mut furthest, next)
             }
             ir.push(mut tests, next)
@@ -2483,6 +2974,7 @@ fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
         if list.len(rooms) != list.len(furthest) {
+            missing_room = true
             continue
         }
         let uses = pr_uses(b)
@@ -2510,9 +3002,27 @@ fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             let test = tests[i]
             let at: u64 = int.widen(b.blocks[test.block].insts.start)
             let ir.Compare(result: v, ..) = b.insts[at] else {
+                note_bounds_ask(
+                    mut notes,
+                    "grouped_bounds",
+                    "bounds_group_compare_shape",
+                    UnavailableData,
+                    "grouped_compare_shape_changed",
+                    "retain compare instructions at grouped span sites",
+                    "bounds.group_compare_shape",
+                )
                 return None
             }
             if uses[ir.value_name(v)] != 1 {
+                note_bounds_ask(
+                    mut notes,
+                    "grouped_bounds",
+                    "bounds_group_cmp_multi_use",
+                    Unsupported,
+                    "grouped_compare_has_multiple_uses",
+                    "keep grouped span compare values single-use",
+                    "bounds.group_cmp_multi_use",
+                )
                 return None
             }
             let to = if i + 1 == list.len(tests) {
@@ -2529,8 +3039,62 @@ fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         w.blocks[t].term = ir.Jump(enter)
         // The inputs must be available before the reads and no cleanup may
         // need a result of a skipped read.
-        let _ = bound_defs(w, pr_flow(pr_exits(w))?)?
+        let Some(flow) = pr_flow(pr_exits(w)) else {
+            note_bounds_ask(
+                mut notes,
+                "grouped_bounds",
+                "bounds_group_replay_flow",
+                UnavailableData,
+                "invalid_replay_flow",
+                "preserve unique edges in the replay path",
+                "bounds.group_replay_flow",
+            )
+            return None
+        }
+        if option.is_none(bound_defs(w, flow)) {
+            note_bounds_ask(
+                mut notes,
+                "grouped_bounds",
+                "bounds_group_replay_defs",
+                SafetyLimit,
+                "replay_uses_unavailable_value",
+                "keep replay inputs and cleanup values available before the reads",
+                "bounds.group_replay_defs",
+            )
+            return None
+        }
         return Some(take w)
+    }
+    if missing_room {
+        note_bounds_ask(
+            mut notes,
+            "grouped_bounds",
+            "bounds_group_no_room",
+            SafetyLimit,
+            "missing_dominating_span_guard",
+            "prove that each span has room or that its largest offset cannot wrap",
+            "bounds.group_no_room",
+        )
+    } else if spans {
+        note_bounds_ask(
+            mut notes,
+            "grouped_bounds",
+            "bounds_group_array_count",
+            Profitability,
+            "too_few_tests_per_span",
+            "group at least three checks per distinct span on average",
+            "bounds.group_array_count",
+        )
+    } else {
+        note_bounds_ask(
+            mut notes,
+            "grouped_bounds",
+            "bounds_group_no_spans",
+            Unsupported,
+            "no_vector_span_checks",
+            "check constant offsets against a common limit",
+            "bounds.group_no_spans",
+        )
     }
     None
 }

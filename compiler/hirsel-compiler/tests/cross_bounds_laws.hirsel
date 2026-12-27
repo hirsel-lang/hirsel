@@ -31,6 +31,305 @@ fn return_bounds_ignore_drops_only_on_nonreturning_cleanup_paths() {
     }
     assert(ir.validate(returns, ir.Before) == Ok(()))
     assert(lower.checked_bounds(returns) == 0)
+    refused_bounds(returns, 0, 1, "bounds.exc_block", "bounds_exc_block_returns")
+}
+
+@test
+fn return_bounds_need_the_narrow_offsets_and_both_operand_orders() {
+    for ty in ["u8", "u16", "u32"] {
+        let template =
+            #|fn find(x: T, lo: u64, hi: u64, r: T) -> Option[u64] {
+            #|    if hi - lo < 7 { return None }
+            #|    let d = (x & 3) + 4
+            #|    if 0 != (d | r) {
+            #|        if 0 == r {
+            #|            let offset: u64 = int.widen(x % d)
+            #|            return Some(lo + offset)
+            #|        }
+            #|    }
+            #|    None
+            #|}
+        let source = swap(swap(template, ": T", ": \(ty)"), ": T", ": \(ty)")
+        for order in [clone(source), swap(swap(source, "d | r", "r | d"), "0 == r", "r == 0")] {
+            let body = lowered_first_body(order)
+            assert(lower.checked_bounds(body) == 3, graph.print(body))
+            let short = lowered_first_body(swap(order, "lo < 7", "lo < 6"))
+            assert(lower.checked_bounds(short) & 2 == 0, graph.print(short))
+        }
+        let bounded = "fn f(lo: \(ty), hi: \(ty)) -> Option[u64] { if hi > lo { return Some(int.widen(lo)) }; None }\n"
+        assert(lower.checked_bounds(lowered_first_body(bounded)) == 3)
+        assert(lower.checked_bounds(lowered_first_body(swap(bounded, "hi > lo", "hi >= lo"))) == 1)
+    }
+}
+
+@test
+fn return_bounds_follow_the_payload_only_for_the_successful_tag() {
+    let source =
+        #|fn first(mut seen: u64, lo: u64, hi: u64) -> Result[u64, u64] {
+        #|    seen = hi
+        #|    if lo < hi { return Ok(lo) }
+        #|    Error(18446744073709551615)
+        #|}
+        #|fn use_result(mut seen: u64, lo: u64, hi: u64) -> u64 {
+        #|    let Ok(i) = first(mut seen, lo, hi) else { return 0 }
+        #|    i + 1
+        #|}
+        #|fn use_error(mut seen: u64, lo: u64, hi: u64) -> u64 {
+        #|    let Error(i) = first(mut seen, lo, hi) else { return 0 }
+        #|    i + 1
+        #|}
+        #|fn plain(xs: Bytes, lo: u64, hi: u64) -> u64 {
+        #|    let b = list.slice(xs, lo, hi)
+        #|    let _ = b[0]
+        #|    lo
+        #|}
+        #|fn use_plain(xs: Bytes, lo: u64, hi: u64) -> u64 {
+        #|    plain(xs, lo, hi) + 1
+        #|}
+    for safe in [true, false] {
+        let text = if safe {
+            clone(source)
+        } else {
+            swap(source, "Ok(lo)", "Ok(hi)")
+        }
+        let Ok((take m, take c)) = st_check_source(text) else {
+            fail(text)
+        }
+        // Keep the direct calls so we exercise each return convention.
+        let mut c = take c
+        c.observe_laws = true
+        let mut p = lower.program(m, c)
+        let _ = result.unwrap(lower.prepare_bounds(m, c, mut p))
+        let mut bodies: List[ir.Body] = []
+        for i in 0u32 .. 5 {
+            let core = result.unwrap(lower.core(m, c, i, mut p))
+            if i == 1 || i == 4 {
+                let proved = i == 4 || safe
+                assert(
+                    core.queries
+                        == [
+                            if proved {
+                                10u32
+                            } else {
+                                8u32
+                            },
+                        ],
+                    graph.print(core.body),
+                )
+                assert((add_checks(core.body) == 0) == proved, graph.print(core.body))
+            }
+            if i == 2 {
+                assert(
+                    list.is_empty(core.queries) && add_checks(core.body) == 1,
+                    graph.print(core.body),
+                )
+            }
+            list.push(mut bodies, clone(core.body))
+        }
+        let mut vm = rn_vm()
+        let ptr = rn_alloc(mut vm, 8)
+        let output = rn_body(mut vm, bodies, 1, [ptr, 4, int.U64_MAX])
+        if safe {
+            assert(output == Some([5u64]) && vm.status == 0)
+        } else {
+            assert(output == None && vm.status == 1)
+        }
+        assert(rn_load(vm, ptr) == int.U64_MAX)
+        let mut fault = rn_vm()
+        let out = rn_alloc(mut fault, 8)
+        assert(rn_body(mut fault, bodies, 2, [out, 4, 4]) == None && fault.status == 1)
+    }
+}
+
+// Track the scalar guards only. The packed accumulator never feeds a branch.
+fn three_span_path(b: ir.Body, x: u64, y: u64, z: u64, start: u64) -> (u64, u64) {
+    let mut vm = rn_vm()
+    let data = rn_alloc(mut vm, 256)
+    let mut args: List[
+        u64,
+    ] = [
+        loop_list(mut vm, data, x),
+        loop_list(mut vm, data, y),
+        loop_list(mut vm, data, z),
+        start,
+        32,
+    ]
+    let mut names: List[u64] = []
+    list.fill(mut names, 2 * ir.names(b), 0)
+    let mut tests = 0u64
+    let mut t = 0u64
+    for _ in 0u64 .. 160 {
+        let block = b.blocks[t]
+        for j in 0u64 .. list.len(args) {
+            names[ir.value_name(ir.param(b, t, j))] = args[j]
+        }
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if machine.pack_call(b, i) == None
+                && rn_inst(mut vm, [], b, mut names, RN_STACK - 8, i) != RN_NONE {
+                return (int.U64_MAX, tests)
+            }
+        }
+        let edge = match block.term {
+            ir.Jump(e) => e,
+            ir.Branch(condition: v, yes: yes, no: no) => {
+                tests += 1
+                if names[ir.value_name(v)] == 0 {
+                    no
+                } else {
+                    yes
+                }
+            }
+            ir.Raise(cause: ir.Bounds, ..) => return (t, tests),
+            ir.Return(_) => return (0, tests),
+            ir.Switch(..)
+                | ir.Raise(..)
+                | ir.Propagate
+                | ir.Unreachable => fail("unexpected span control"),
+        }
+        let (next, incoming) = rn_edge(b, names, edge)
+        t = next
+        args = take incoming
+    }
+    fail("span loop did not exit")
+}
+
+@test
+fn grouped_bounds_replay_three_arrays_before_and_after_packing() {
+    let mut src =
+        "fn f(x: List[i16], y: List[i16], z: List[i16], start: u64, end: u64) -> i32 {\n    let mut acc: Simd[i32, 4] = simd.splat(0i32)\n    let mut j = start\n    while j + 32 <= end {\n"
+    for k in [0u64, 8u64, 16u64, 24u64] {
+        string.push(
+            mut src, "        let a\(k): Simd[i16, 8] = list.lanes(x, j + \(k))\n        let b\(k): Simd[i16, 8] = list.lanes(y, j + \(k))\n        let c\(k): Simd[i16, 8] = list.lanes(z, j + \(k))\n        acc = simd.wrapping_add(acc, simd.madd_i16(a\(k), simd.wrapping_add(b\(k), c\(k))))\n",
+        )
+    }
+    string.push(
+        mut src,
+        "        j += 32\n    }\n    let mut lanes: Inline[i32, 4] = [0; 4]\n    inline.set_lanes(mut lanes, 0, acc)\n    lanes[0]\n}\n",
+    )
+    let raw = lowered_first_body(src)
+    let lower.Simplified(body: take opt, ..) = result.unwrap(lower.simplify(raw))
+    let base = option.unwrap(take opt)
+    let packed = with_whole_vectors(clone(base))
+    assert(base.packed.len == 0 && packed.packed.len != 0)
+    for before in [take base, take packed] {
+        let mut known = lower.nothing_known()
+        let Some(take after) = lower.tested_loops(before, mut known) else {
+            fail("did not group \(before.packed.len) packed values")
+        }
+        assert(ir.validate(after, ir.After) == Ok(()) && after.packed == before.packed)
+        let sizes = [7u64, 15u64, 23u64, 31u64, 32u64]
+        for x in sizes {
+            for y in sizes {
+                for z in sizes {
+                    let (old, n) = three_span_path(before, x, y, z, 0)
+                    let (new, m) = three_span_path(after, x, y, z, 0)
+                    assert(old == new && (new == 0) == (x >= 32 && y >= 32 && z >= 32))
+                    if new == 0 {
+                        assert(m + 6 <= n, "guards \(n) -> \(m)")
+                    }
+                }
+            }
+        }
+        assert(three_span_path(after, 32, 32, 32, int.U64_MAX).0 == int.U64_MAX)
+    }
+}
+
+fn single_bounds_refusal(rows: List[lower.DecisionNote], id: String, reason: String) {
+    assert(list.len(rows) == 1, "expected one \(id) refusal")
+    let d = view rows[0]
+    assert(
+        d.pass == "bounds"
+            && d.kind == "direct_check"
+            && d.outcome == "missed"
+            && d.decision_id == id
+            && d.reason == reason, "expected \(id), got \(d.decision_id) \(d.reason)",
+    )
+}
+
+fn refused_bounds(b: ir.Body, start: u64, end: u64, id: String, reason: String) {
+    let mut notes: Option[List[lower.DecisionNote]] = Some([])
+    assert(lower.checked_bounds_for(b, start, end, 1, mut notes) == 0)
+    single_bounds_refusal(option.unwrap(take notes), id, reason)
+}
+
+@test
+fn return_bounds_refusals_separate_caps_slots_and_proof_outcomes() {
+    let one = lowered_first_body("fn f(x: u64) -> u64 { x + 1 }\n")
+    refused_bounds(one, 0, 1, "bounds.param_shape", "bounds_param_shape")
+    let mut b = lowered_first_body("fn f(lo: u64, hi: u64) -> Option[u64] { Some(hi) }\n")
+    for end in [0u64, 2u64] {
+        refused_bounds(b, 0, end, "bounds.slot_indices", "bounds_slot_indices_invalid")
+    }
+    refused_bounds(b, 0, 1, "bounds.return_unproven", "bounds_return_unproven")
+    b.blocks[0].term = ir.Unreachable
+    refused_bounds(b, 0, 1, "bounds.no_return", "bounds_no_return")
+    b.values = 0
+    refused_bounds(b, 0, 1, "bounds.invalid_ir", "bounds_invalid_ir")
+    b.packed.len = 1
+    refused_bounds(b, 0, 1, "bounds.has_packed_ops", "bounds_has_packed_ops")
+    list.fill(mut b.slot_words, 257, 1)
+    refused_bounds(b, 0, 1, "bounds.slot_words_cap", "bounds_slot_words_cap")
+    b.values = 1025
+    refused_bounds(b, 0, 1, "bounds.value_cap", "bounds_value_cap")
+}
+
+@test
+fn bounds_signature_and_loop_refusals_reach_the_decision_report() {
+    let cases: List[
+        (String, String),
+    ] = [
+        ("fn f(x: u64) -> u64 { x }\nfn main() -> u64 { f(0) }", "sig_param_count"),
+        (
+            "fn f(lo: u64, hi: u64) -> bool { lo < hi }\nfn main() -> bool { f(0, 1) }",
+            "sig_result_type",
+        ),
+        (
+            "fn f(mut x: u64, hi: u64) -> u64 { x = hi; hi }\nfn main() -> u64 { let mut x = 0u64; f(mut x, 1) }",
+            "sig_no_slice_pair",
+        ),
+        (
+            "fn f(take x: Bytes, lo: u64, hi: u64) -> u64 { hi }\nfn main() -> u64 { let x = b\"x\"; f(take x, 0, 1) }",
+            "sig_param_mode",
+        ),
+    ]
+    for (source, id) in cases {
+        let Ok((take m, take c)) = st_check_source(source) else {
+            fail(source)
+        }
+        let mut p = lower.program(m, c)
+        p.forward.trace = true
+        let _ = result.unwrap(lower.prepare_bounds(m, c, mut p))
+        let Some(rows) = map.get(p.bounds_decisions, 0) else {
+            fail(id)
+        }
+        single_bounds_refusal(rows, "bounds.\(id)", "bounds_\(id)")
+    }
+
+    let probe =
+        #|fn probe(mut a: Bytes, hash: u64) -> u64 {
+        #|    let mut i = 0u64
+        #|    while i < 7 { a[i] = 77; i += 1 }
+        #|    a[hash % 8] = 55
+        #|    list.len(a)
+        #|}
+    for (text, id) in [(clone(probe), "masked_no_candidates")] {
+        let Ok((take bm, take bc)) = st_check_source(text) else {
+            fail(text)
+        }
+        let mut bp = lower.program(bm, bc)
+        bp.source_base = 1
+        let lower.Core(body: take body, ..) = result.unwrap(lower.core(bm, bc, 0, mut bp))
+        let (_, take notes) = result.unwrap(lower.noted_body(body))
+        let mut found = false
+        for d in notes.decisions {
+            if d.decision_id == "bounds.\(id)" {
+                assert(d.kind == "direct_check" && d.reason == "bounds_\(id)")
+                found = true
+            }
+        }
+        assert(found, "expected \(id)")
+    }
+
 }
 
 @test
