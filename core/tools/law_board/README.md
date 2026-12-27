@@ -76,6 +76,11 @@ ledger `core/front/cases.txt`. This is the manual command; Linux CI runs it as `
 
 `--width N` limits concurrent corpus launches and defaults to 8.
 
+Every corpus child reports its process-group peak RSS through `std.process.wait_with_usage`. The
+board refuses a corpus result above the 12 GiB ceiling with the program path and measured bytes,
+MiB and GiB before the runner can reach its 16 GiB memory limit. The current
+`core/front/runtime/straight-line-calls-10000.hirsel` baseline is about 8.6 GiB.
+
 Any difference is red as `law:local/front_cases@1:inventory` and is printed with its case. The run
 writes the ledger it saw to `cases.txt` in the log directory.
 [The corpus README](../../front/README.md) describes the ledger.
