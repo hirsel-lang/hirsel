@@ -124,9 +124,9 @@ fn refuse_bad_argument(
     l.cur = Some(done)
 }
 
-// Env is a copyable capability. Only the entry owns the snapshots, including
-// successful narrowings made in callees. Use the singleton Handle header for
-// [snapshot, previous, owner] so publishing a result cannot fail or charge more.
+// Env is a copyable capability, so the entry owns every snapshot, including those that callees
+// narrow. A live snapshot's capacities are dead, so its handle keeps the tagged owner there and
+// its rows keep the snapshot linked before it. Publishing one cannot fail or charge more.
 type EnvScope {
     owner: ir.ValueId,
     finish: u32,
@@ -134,26 +134,31 @@ type EnvScope {
     outer: Option[ir.BlockId]
 }
 
+// No other handle has this bit: a singleton's capacity is one, and Windows keeps an aligned
+// parent address or zero there.
+const ENV_OWNED: u64 = 2
+
 fn env_begin(mut l: Lower) -> EnvScope {
     let owner = scratch_words(mut l, 2)
     let unit = constant(mut l, 1)
     let zero = constant(mut l, 0)
     store_words(mut l, owner, 0, [unit, zero])
-    let finish = block(mut l, 3)
+    let finish = block(mut l, 2)
     let unwind = block(mut l, 0)
     let outer = l.fail
     l.fail = Some(ir.BlockId(id: unwind))
     EnvScope(owner: owner, finish: finish, unwind: unwind, outer: outer)
 }
 
-fn env_link(mut l: Lower, owner: ir.ValueId, handle: ir.ValueId) -> ir.ValueId {
+fn env_link(mut l: Lower, owner: ir.ValueId, handle: ir.ValueId) {
     let previous = read_word(mut l, owner, 1)
-    let capacity = read_word(mut l, handle, 2)
-    let node = scratch_words(mut l, 3)
-    store_words(mut l, node, 0, [handle, previous, capacity])
-    store_word(mut l, owner, 1, node)
-    store_word(mut l, handle, 2, owner)
-    handle
+    let snapshot = read_word(mut l, handle, 0)
+    let rows = read_word(mut l, snapshot, 1)
+    store_word(mut l, rows, 2, previous)
+    let tag = constant(mut l, ENV_OWNED)
+    let owned = wrap(mut l, ir.Add, owner, tag)
+    store_word(mut l, handle, 2, owned)
+    store_word(mut l, owner, 1, handle)
 }
 
 fn env_grant(
@@ -188,10 +193,10 @@ fn env_grant(
     l.cur = Some(invalid)
     let error = constant(mut l, 1)
     let status = constant(mut l, 103)
-    let zero = constant(mut l, 0)
-    jump(mut l, scope.finish, [zero, error, status])
+    jump(mut l, scope.finish, [error, status])
     l.cur = Some(valid)
     env_link(mut l, scope.owner, snapshot[1])
+    snapshot[1]
 }
 
 // native.env_source stores Rules { String, Index { List[u64], List[u64] } }
@@ -243,49 +248,47 @@ fn entry_return(
     result: List[ir.ValueId],
 ) {
     if let Some(s) = scope {
-        let zero = constant(mut l, 0)
-        jump(mut l, s.finish, [zero, result[0], result[1]])
+        jump(mut l, s.finish, result)
     } else {
         ret(m, c, mut l, result)
     }
 }
 
+fn env_release(mut l: Lower, owner: ir.ValueId) {
+    let first = read_word(mut l, owner, 1)
+    let head = block(mut l, 1)
+    let body = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump1(mut l, head, first)
+    l.cur = Some(head)
+    let handle = one(params_of(l, head))
+    branch(mut l, handle, body, done)
+    l.cur = Some(body)
+    let snapshot = read_word(mut l, handle, 0)
+    let rules = read_word(mut l, snapshot, 0)
+    let rows = read_word(mut l, snapshot, 1)
+    let previous = read_word(mut l, rows, 2)
+    env_free_items(mut l, rules, true)
+    env_free_items(mut l, rows, false)
+    let _ = runtime1(mut l, "free_list", handle, 0, false)
+    jump1(mut l, head, previous)
+    l.cur = Some(done)
+}
+
+// A failure keeps its recorded status only on a path that no return joins, so each has its walk.
 fn env_end(m: source.syntax.Module, c: check.Checked, mut l: Lower, scope: Option[EnvScope]) {
     let Some(s) = scope else {
         return
     }
     l.fail = s.outer
     l.cur = Some(s.unwind)
-    let unit = constant(mut l, 1)
-    jump(mut l, s.finish, [unit, unit, unit])
-    l.cur = Some(s.finish)
-    let result = params_of(l, s.finish)
-    let first = read_word(mut l, s.owner, 1)
-    let head = block(mut l, 1)
-    let body = block(mut l, 0)
-    let done = block(mut l, 0)
-    jump1(mut l, head, first)
-    l.cur = Some(head)
-    let node = one(params_of(l, head))
-    branch(mut l, node, body, done)
-    l.cur = Some(body)
-    let handle = read_word(mut l, node, 0)
-    let previous = read_word(mut l, node, 1)
-    let capacity = read_word(mut l, node, 2)
-    let snapshot = read_word(mut l, handle, 0)
-    let rules = read_word(mut l, snapshot, 0)
-    let rows = read_word(mut l, snapshot, 1)
-    env_free_items(mut l, rules, true)
-    env_free_items(mut l, rows, false)
-    store_word(mut l, handle, 2, capacity)
-    let _ = runtime1(mut l, "free_list", handle, 0, false)
-    jump1(mut l, head, previous)
-    l.cur = Some(done)
-    let normal = block(mut l, 0)
+    env_release(mut l, s.owner)
     let failure = fail_block(mut l)
-    branch(mut l, result[0], failure.id, normal)
-    l.cur = Some(normal)
-    ret(m, c, mut l, [result[1], result[2]])
+    jump0(mut l, failure.id)
+    l.cur = Some(s.finish)
+    env_release(mut l, s.owner)
+    let result = params_of(l, s.finish)
+    ret(m, c, mut l, result)
 }
 
 // A routine that returns a view takes the caller's storage for its header last, as
@@ -296,14 +299,7 @@ fn view_call(mut l: Lower, name: String, take vs: List[ir.ValueId]) -> List[ir.V
     runtime(mut l, name, take args, 2, false)
 }
 
-fn env_call(mut l: Lower, values: List[ir.ValueId], op: u32) -> List[ir.ValueId] {
-    // Ordinary host entries use the native snapshot handle directly.
-    let mut vs = ir.dup(values)
-    let unit = constant(mut l, 1)
-    let handle = values[0]
-    let zero = constant(mut l, 0)
-    let owner_word = read_word(mut l, handle, 2)
-    let managed = compare(mut l, ir.Ne, types.U64, owner_word, zero)
+fn env_call(mut l: Lower, vs: List[ir.ValueId], op: u32) -> List[ir.ValueId] {
     if op == check.ENV_LEN {
         return runtime1(mut l, "env_len", vs[0], 1, false)
     }
@@ -311,39 +307,7 @@ fn env_call(mut l: Lower, values: List[ir.ValueId], op: u32) -> List[ir.ValueId]
         return view_call(mut l, "env_name", ir.dup(vs))
     }
     if op == check.ENV_NARROW {
-        let result = runtime(mut l, "env_narrow", take vs, 2, true)
-        let skip = block(mut l, 0)
-        let add = block(mut l, 0)
-        let done = block(mut l, 1)
-        let zero = constant(mut l, 0)
-        let ok = compare(mut l, ir.Eq, types.U64, result[0], zero)
-        branch(mut l, ok, add, skip)
-        l.cur = Some(skip)
-        jump1(mut l, done, result[1])
-        l.cur = Some(add)
-        let owner = read_word(mut l, handle, 2)
-        if l.program.tasks {
-            // Env is sendable. Only the atomic decrement observing one wins.
-            // No call that can allocate, park or unwind occurs while publishing.
-            let retry = block(mut l, 0)
-            let claim = block(mut l, 0)
-            let publish = block(mut l, 0)
-            jump0(mut l, retry)
-            l.cur = Some(retry)
-            let open = one(runtime1(mut l, "task_try_unwrap", owner, 1, false))
-            branch(mut l, open, claim, retry)
-            l.cur = Some(claim)
-            let won = one(runtime1(mut l, "task_arc_decrement_for_replay", owner, 1, false))
-            branch(mut l, won, publish, retry)
-            l.cur = Some(publish)
-        }
-        let child = env_link(mut l, owner, result[1])
-        if l.program.tasks {
-            let _ = runtime1(mut l, "task_counted_init", owner, 0, false)
-        }
-        jump1(mut l, done, child)
-        l.cur = Some(done)
-        return [result[0], one(params_of(l, done))]
+        return env_narrow(mut l, vs)
     }
     let zero = constant(mut l, 0)
     let tag = constant(mut l, 1)
@@ -364,4 +328,37 @@ fn env_call(mut l: Lower, values: List[ir.ValueId], op: u32) -> List[ir.ValueId]
     jump(mut l, join, [bad, tag, text])
     l.cur = Some(join)
     params_of(l, join)
+}
+
+fn env_narrow(mut l: Lower, vs: List[ir.ValueId]) -> List[ir.ValueId] {
+    let result = runtime(mut l, "env_narrow", ir.dup(vs), 2, true)
+    let narrowed = block(mut l, 0)
+    let owned = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, result[0], done, narrowed)
+    l.cur = Some(narrowed)
+    let word = read_word(mut l, vs[0], 2)
+    let tag = constant(mut l, ENV_OWNED)
+    let tagged = wrap(mut l, ir.BitAnd, word, tag)
+    branch(mut l, tagged, owned, done)
+    l.cur = Some(owned)
+    let owner = wrap(mut l, ir.Sub, word, tag)
+    if l.program.tasks {
+        // Tasks share the grant. Only the decrement that sees one may link, and nothing before
+        // the release allocates, parks or fails.
+        let claim = block(mut l, 0)
+        let publish = block(mut l, 0)
+        jump0(mut l, claim)
+        l.cur = Some(claim)
+        let won = one(runtime1(mut l, "task_arc_decrement_for_replay", owner, 1, false))
+        branch(mut l, won, publish, claim)
+        l.cur = Some(publish)
+    }
+    env_link(mut l, owner, result[1])
+    if l.program.tasks {
+        let _ = runtime1(mut l, "task_counted_init", owner, 0, false)
+    }
+    jump0(mut l, done)
+    l.cur = Some(done)
+    result
 }
