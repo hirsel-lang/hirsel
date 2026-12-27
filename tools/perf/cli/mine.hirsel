@@ -24,6 +24,11 @@ pub const MIN_INTERLEAVED_ROUNDS: u64 = 5u64
 // process admission budget while leaving room for every workload report.
 pub const PORTABLE_OUTPUT_MAX: u64 = 8388608u64
 
+// Profiler JSON and ELF evidence are substantially larger than a portable row
+// receipt. Keep the two transport budgets separate so a large costs.json does
+// not get reported as a missing file.
+pub const EVIDENCE_OUTPUT_MAX: u64 = 67108864u64
+
 pub const DEFAULT_MAX_MAD: f64 = 0.02
 
 pub type Arm: codec + key = BaseA | CandidateB
@@ -483,7 +488,12 @@ fn publish_mine(
 ) -> Result[Report, Fail] waits {
     let (md, json, n) = mine_markdown(rows)
     put(d, "veins.json", json)?
-    put(d, "VEINS.md", md)?
+    let old_md = match need_text(d, "VEINS.md", 67108864u64) {
+        Ok(text) => text,
+        Error(_) => "",
+    }
+    let md_good = n > 0u64 || !snapshot_is_populated(old_md, "veins")
+    put(d, "VEINS.md", preserve_snapshot(old_md, md, "veins"))?
     let mut inputs: List[model.coverage.Workload] = []
     let mut findings: List[model.mine.JoinedFinding] = []
     let mut kit = ""
@@ -497,7 +507,7 @@ fn publish_mine(
                     mut inputs,
                     model.coverage.Workload(
                         receipt: clone(receipt),
-                        observations: clone(row.observations),
+                        observations: coverage_observations(row),
                     ),
                 )
             }
@@ -506,16 +516,34 @@ fn publish_mine(
             list.push(mut findings, clone(finding))
         }
     }
-    if kit != "" {
+    if kit != "" && !list.is_empty(inputs) {
         let matrix = model.coverage.derive_matrix(kit, "\(env.now)", inputs, findings)
-        put(d, "coverage.json", model.coverage.encode_coverage_json(matrix))?
+        if matrix.active_workloads > 0u64 {
+            put(d, "coverage.json", model.coverage.encode_coverage_json(matrix))?
+        }
+    } else {
+        let _ = snapshot_is_populated(
+            match need_text(d, "coverage.json", EVIDENCE_OUTPUT_MAX) {
+                Ok(text) => text,
+                Error(_) => "",
+            },
+            "coverage",
+        )
     }
     if path == args.MINE_DIR {
         let parent = mine_dir(env.data, "/workspace/notes/hirsel-perf-snapshots", true)?
-        put(parent, "VEINS.md", md)?
-        if kit != "" {
+        let old_parent_md = match need_text(parent, "VEINS.md", 67108864u64) {
+            Ok(text) => text,
+            Error(_) => "",
+        }
+        if md_good || !snapshot_is_populated(old_parent_md, "veins") {
+            put(parent, "VEINS.md", preserve_snapshot(old_parent_md, md, "veins"))?
+        }
+        if kit != "" && !list.is_empty(inputs) {
             let matrix = model.coverage.derive_matrix(kit, "\(env.now)", inputs, findings)
-            put(parent, "coverage.json", model.coverage.encode_coverage_json(matrix))?
+            if matrix.active_workloads > 0u64 {
+                put(parent, "coverage.json", model.coverage.encode_coverage_json(matrix))?
+            }
         }
     }
     let mut s = "mine · \(list.len(rows)) receipts, \(n) ranked veins under \(path)\n"
@@ -532,6 +560,42 @@ fn publish_mine(
         report.refused = Some(Unavailable("no digest-verified findings reached the sample floor"))
     }
     Ok(take report)
+}
+
+// A failed sweep may still produce syntactically valid but empty reports. Keep
+// the last useful snapshot in that case and surface the tick diagnostics in the
+// receipt report instead.
+pub fn snapshot_is_populated(text: String, kind: String) -> bool {
+    if string.byte_len(string.trim(text)) == 0u64 {
+        return false
+    }
+    if kind == "coverage" {
+        return string.contains(text, "\"active_workloads\":")
+            && !string.contains(text, "\"active_workloads\":0")
+            && !string.contains(text, "\"active_workloads\": 0")
+    }
+    string.contains(text, "# Optimization veins")
+        && (
+            string.contains(text, "\n| diagnosed")
+                || string.contains(text, "\n| unexplained")
+                || string.contains(text, "\n| omitted")
+                || string.contains(text, "\n| undersampled")
+        )
+}
+
+pub fn preserve_snapshot(previous: String, next: String, kind: String) -> String {
+    if snapshot_is_populated(next, kind) || !snapshot_is_populated(previous, kind) {
+        return clone(next)
+    }
+    clone(previous)
+}
+
+fn coverage_observations(row: MineReceipt) -> List[model.coverage.Observation] {
+    let mut observed = clone(row.observations)
+    if let Some(census) = row.census {
+        list.push(mut observed, model.coverage.StaticCensus(census: census))
+    }
+    take observed
 }
 
 fn split_mine(s: String, sep: String) -> List[String] {
@@ -609,6 +673,16 @@ fn portable_archive(
     let abs_source = "/workspace/\(source)"
     let abs_archive = "/workspace/\(archive)"
     let d = subdir(env.data, rel)?
+    // env.now is also the retry key. Remove an interrupted stage before
+    // recreating it so a retry never observes half-renamed runner directories.
+    let _ = exec(
+        env,
+        "rm",
+        ["-rf", clone(abs_stage), clone(abs_archive), clone(abs_source)],
+        "",
+        1200u64,
+    )?
+    let _ = subdir(env.data, rel)?
     let _ = subdir(env.data, "\(stage)/runner")?
     let _ = exec(
         env,
@@ -627,14 +701,18 @@ fn portable_archive(
         1200u64,
     )?
     let _ = exec(env, TAR, ["-xf", clone(abs_source), "-C", clone(abs_stage)], "", 1200u64)?
-    core.host.rename_dir(env.data, "\(stage)/tools/perf/portable", "\(stage)/runner/portable")
-        ?=> |e| Unavailable("stage portable runner: \(host.durable.io_text(e))")
-    core.host.rename_dir(env.data, "\(stage)/tools/perf/model", "\(stage)/runner/model")
-        ?=> |e| Unavailable("stage portable model: \(host.durable.io_text(e))")
-    core.host.rename_dir(env.data, "\(stage)/tools/perf/host", "\(stage)/runner/host")
-        ?=> |e| Unavailable("stage portable host: \(host.durable.io_text(e))")
-    core.host.rename_dir(env.data, "\(stage)/core/vendor", "\(stage)/runner/vendor")
-        ?=> |e| Unavailable("stage portable vendor: \(host.durable.io_text(e))")
+    // Copy into the stable runner layout instead of renaming into an existing
+    // directory. This makes staging idempotent and preserves the source tree
+    // for a second workload on the same host.
+    let _ = exec(
+        env,
+        "sh",
+        [
+            "-c", "set -eu; mkdir -p '\(abs_stage)/runner'; cp -a '\(abs_stage)/tools/perf/portable' '\(abs_stage)/runner/portable'; cp -a '\(abs_stage)/tools/perf/model' '\(abs_stage)/runner/model'; cp -a '\(abs_stage)/tools/perf/host' '\(abs_stage)/runner/host'; cp -a '\(abs_stage)/core/vendor' '\(abs_stage)/runner/vendor'",
+        ],
+        "",
+        1200u64,
+    )?
     let runner = subdir(env.data, "\(stage)/runner")?
     put(runner, "hirsel.hdata", "pkg_v1.Workspace(members: [\"portable\", \"model\", \"host\"])\n")?
     let commit = option.unwrap_or(clone(env.head), "0000000000000000000000000000000000000000")
@@ -667,7 +745,7 @@ fn portable_run(env: Env, j: MineJob, archive: String) -> Result[String, String]
     let mut body = std.file.open(env.data, archive, Read)
         ?=> |e| "cannot open portable archive: \(host.durable.io_text(e))"
     let root = "$HOME/.cache/hirsel-scratch/\(j.scratch)"
-    let cmd = "set -eu; d=\(root); rm -rf -- \"$d\"; mkdir -p \"$d/toolchain\"; tar -xzf - -C \"$d\"; ln -s \"$HOME/.cache/hirsel/self-host/hirsel\" \"$d/toolchain/hirsel\"; ln -s \"$HOME/.cache/hirsel/self-host/toolchain\" \"$d/toolchain/toolchain\"; cd \"$d\"; h=\"$HOME/.cache/hirsel/self-host/hirsel\"; printf 'KIT_SHA %s\\n' \"$(basename \"$(dirname \"$(readlink -f \"$h\")\")\")\"; \"$h\" lock runner/portable --offline --package-store runner/vendor; \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase prepare --rows \(j.id); \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase measure --rows \(j.id); for f in $(find \"$d/results\" -type f); do case \"$f\" in */report.md|*/result.json) cat \"$f\";; esac; done"
+    let cmd = "set -eu; d=\(root); rm -rf -- \"$d\"; mkdir -p \"$d/toolchain\"; tar -xzf - -C \"$d\"; ln -sf \"$HOME/.cache/hirsel/self-host/hirsel\" \"$d/toolchain/hirsel\"; ln -sfn \"$HOME/.cache/hirsel/self-host/toolchain\" \"$d/toolchain/toolchain\"; cd \"$d\"; h=\"$HOME/.cache/hirsel/self-host/hirsel\"; printf 'KIT_SHA %s\\n' \"$(basename \"$(dirname \"$(readlink -f \"$h\")\")\")\"; \"$h\" lock runner/portable --offline --package-store runner/vendor; \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase prepare --rows \(j.id); \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase measure --rows \(j.id); f=$(find \"$d/results\" -type f -name result.json | sort | tail -1); test -n \"$f\"; printf 'PORTABLE_RESULT_JSON_BEGIN\\n'; cat \"$f\"; printf '\\nPORTABLE_RESULT_JSON_END\\n';"
     let deadline = core.host.mono_ns(env.c) + 3600u64 * 1000000000u64
     let reply = transport.stream(
         env.e,
@@ -1337,11 +1415,11 @@ fn cross_cmd(j: MineJob, f: Fixture, wasm: bool) -> String {
     if wasm {
         let pkg = split_mine(f.build, " ")
         string.push(
-            mut s, "\"$h\" build \(pkg[0]) --release --emit wasm --target \(mine.cross_isa.TARGET_WASM32) -o \"$d/app.wasm\" >&2\ncd \"$d\"\nwasmtime app.wasm \(f.timed)\n",
+            mut s, "\"$h\" build \(pkg[0]) --emit wasm --target \(mine.cross_isa.TARGET_WASM32) -o \"$d/app.wasm\" >&2\ncd \"$d\"\nwasmtime app.wasm \(f.timed)\n",
         )
     } else {
         string.push(
-            mut s, "\"$h\" build \(f.build) --release --target \(mine.cross_isa.TARGET_ARM64) -o \"$d/arm\" >&2\n",
+            mut s, "\"$h\" build \(f.build) --release --target \(mine.cross_isa.TARGET_ARM64) --runtime \"$HOME/.cache/hirsel/self-host/toolchain/targets/aarch64-unknown-linux-gnu/shell\" -o \"$d/arm\" >&2\n",
         )
     }
     take s
@@ -1379,9 +1457,19 @@ fn mine_portable_kit(raw: String) -> Option[String] {
 }
 
 fn mine_portable_result_json(raw: String) -> Option[String] {
+    if let Some((_, body)) = string.split_once(raw, "PORTABLE_RESULT_JSON_BEGIN\n") {
+        if let Some((json, _)) = string.split_once(body, "\nPORTABLE_RESULT_JSON_END") {
+            let trimmed = string.trim(json)
+            if string.starts_with(trimmed, "{")
+                && string.contains(trimmed, "hirsel.perf.result/3") {
+                return Some(string.from(trimmed))
+            }
+        }
+    }
     for line in split_mine(raw, "\n") {
-        if string.starts_with(string.trim(line), "{\"schema\":\"hirsel.perf.result/3\"") {
-            return Some(string.from(string.trim(line)))
+        let trimmed = string.trim(line)
+        if string.starts_with(trimmed, "{\"schema\":\"hirsel.perf.result/3\"") {
+            return Some(string.from(trimmed))
         }
     }
     None
@@ -1733,7 +1821,7 @@ fn remote_run(take env: Env, take j: MineJob) -> RemoteRun waits {
 
 fn image_bytes(env: Env, j: MineJob, path: String) -> Result[Bytes, String] waits {
     let cmd = "cd $HOME/.cache/hirsel-scratch/\(j.scratch) && cat \(path)"
-    let run = spawn_bounded(env, SSH, ssh_args(j.box, cmd), "", 45, PORTABLE_OUTPUT_MAX)
+    let run = spawn_bounded(env, SSH, ssh_args(j.box, cmd), "", 45, EVIDENCE_OUTPUT_MAX)
         ?=> |e| fail_text(e)
     if !host.command.clean(run) || list.is_empty(run.stdout.data) {
         return Error("missing or oversized \(path) from \(j.box)")
@@ -1810,7 +1898,31 @@ fn analyze_mine(
     let Some(peer) = r.reference else {
         return Error("missing reference receipt")
     }
-    let comparison = model.mine.compare_peer(b, peer)
+    let mut comparison = model.mine.compare_peer(b, peer)
+    if let Some(timing) = clone(r.timing) {
+        if timing.cycles_qualification == Qualified && timing.rounds > 0u64 {
+            let spread = timing.relative_mad
+            let raw_low = timing.median_cycle_ratio * (1.0 - spread)
+            let low = if raw_low < 0.000001 {
+                0.000001
+            } else {
+                raw_low
+            }
+            let high = timing.median_cycle_ratio * (1.0 + spread)
+            comparison = model.mine.compare_paired(
+                b,
+                peer,
+                model.mine.PairedEstimate(
+                    rounds: timing.rounds,
+                    instructions_ratio: timing.median_insn_ratio,
+                    cycles_ratio: timing.median_cycle_ratio,
+                    cycles_low: low,
+                    cycles_high: high,
+                ),
+            )
+                ?=> |e| "paired timing: \(e)"
+        }
+    }
     let joined = runners.mine_census.join_costs(plain, debug, Some(clone(marked)), costs, Some(top))
         ?=> |e| runners.mine_census.error_text(e)
     let findings = runners.mine_census.findings(joined, comparison) ?=> |e| e
