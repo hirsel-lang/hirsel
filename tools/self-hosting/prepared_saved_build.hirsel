@@ -15,6 +15,7 @@ pub fn component_hit(
     mut saved_mode: String,
     tools: Dir,
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     identity: Bytes,
     history: List[Revision],
     cache: driver_call.WatchCheckCache,
@@ -48,7 +49,7 @@ pub fn component_hit(
         let mut at = native.clock_ns()
         let mut discover = 0u64
         compile_stats.enter(mut timed)
-        let data = read_pages(store, row.component)?
+        let data = history_pages(store, mut reader, row.component)?
         compile_stats.handled(mut timed, list.len(row.component), list.len(data))
         compile_stats.leave(mut timed, "code_read")
         let codec: std.codec.Codec[standalone.ComponentState] = std.codec.of()
@@ -134,7 +135,9 @@ pub fn component_hit(
                 defer && store.shared,
                 background,
                 None,
+                None,
                 store,
+                mut reader,
                 identity,
                 root,
                 Some(take artifact),
@@ -693,8 +696,10 @@ fn clean_temporaries(dir: Dir) waits {
         return
     }
     for entry in some_entries(dir, None, SHARDS * 2) {
+        // A slot's lock and receipt outlive its stream, which the next owner of the slot removes.
         if entry.file
             && string.starts_with(entry.name, ".")
+            && !string.starts_with(entry.name, PUBLICATION_NAME)
             && option.unwrap_or(modified(dir, clone(entry.name)), now) < now - STRAY_AGE_NS {
             let _ = std.file.remove(dir, entry.name)
         }
@@ -1243,6 +1248,29 @@ fn is_kept(index: HbinIndex, objects: Objects, blob: Blob) -> bool {
     hbin_address(index, blob) != None
 }
 
+// The pages that `row` names and that another build has dropped since this one read the history.
+fn evicted(
+    index: HbinIndex,
+    objects: Objects,
+    row: Revision,
+    image: Bytes,
+) -> Map[Inline[u8, 32], bool] {
+    let mut named: HbinLive = map.new()
+    let _ = charge_revision(mut named, row)
+    let mut lost: Map[Inline[u8, 32], bool] = map.new()
+    for (hash, size) in named {
+        if !is_kept(index, objects, (hash, size)) {
+            map.insert(mut lost, hash, true)
+        }
+    }
+    if let Some((_, _, _, _, _, linked)) = view row.output && !list.is_empty(image) {
+        for chunk in linked.1 {
+            let _ = map.remove(mut lost, chunk.0)
+        }
+    }
+    take lost
+}
+
 fn is_check(row: Revision) -> bool {
     let RegionPages(pages) = view row.pages else {
         return false
@@ -1336,14 +1364,12 @@ fn write_revision(
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> Result[Option[u64], String] waits {
-    let PreparedRevision(
-        row: mut row,
-        objects: mut objects,
-        component: take component,
-        slots: take slots,
-    ) = take ready
+    let mut ready = take ready
     compile_stats.enter(mut timed)
     let mut arena = hbin_held(take held)
+    for blob in ready.repairs {
+        hbin_forget(mut arena.index, blob)
+    }
     let saved_parses = read_parse_index(store, mut timed)
     let (shard, take candidates) = hbin_revisions(store, arena.index, false, mut timed)
     compile_stats.leave(mut timed, "history_read")
@@ -1365,52 +1391,27 @@ fn write_revision(
     let capacity = history_capacity(store)
     let mut total = 0u64
     let mut others: List[TestProgram] = []
-    let mut prior: List[Blob] = []
     for other in view candidates {
-        if !list.is_empty(slots)
-            && list.is_empty(prior)
-            && other.identity == row.identity
-            && other.writer == row.writer {
-            if let RegionPages(index) = view other.pages {
-                prior = clone(index.tables[IMAGE_SLOTS])
+        if same_revision(ready.row, other) {
+            if ready.late {
+                compile_stats.leave(mut timed, "history_write")
+                return Ok(None)
             }
-        }
-        if same_revision(row, other) {
             if let TestPrograms(found) = view other.pages {
                 others = clone(found)
             }
             break
         }
     }
-    if !list.is_empty(component) {
-        compile_stats.leave(mut timed, "history_write")
-        compile_stats.enter(mut timed)
-        let mut previous: List[Blob] = []
-        for other in view candidates {
-            if other.identity == row.identity
-                && other.writer == row.writer
-                && !list.is_empty(other.component) {
-                previous = clone(other.component)
-                break
-            }
-        }
-        row.component = add_pages(mut arena, mut objects, component, previous, mut timed)
-        compile_stats.leave(mut timed, "history_encode")
-        compile_stats.enter(mut timed)
-    }
-    if !list.is_empty(slots) {
-        let RegionPages(mut index) = replace(mut row.pages, NoPages) else {
-            return Error("missing image layout")
-        }
-        let carried = hbin_save_rows(
-            mut arena,
-            mut objects,
-            mut index.tables[IMAGE_SLOTS],
-            slots,
-            prior,
-        )?
-        timed.carried_pages += carried
-        row.pages = RegionPages(take index)
+    compile_stats.leave(mut timed, "history_write")
+    compile_stats.enter(mut timed)
+    page_parts(mut arena, mut ready, candidates, mut timed)?
+    compile_stats.leave(mut timed, "history_encode")
+    compile_stats.enter(mut timed)
+    let PreparedRevision(row: mut row, objects: take objects, ..) = take ready
+    let lost = evicted(arena.index, objects, row, image)
+    if !map.is_empty(lost) && !spare_revision(mut row, lost) {
+        return Error("a retained page was evicted")
     }
     join_programs(arena.index, objects, mut row, take others)
     list.insert(mut candidates, 0, take row)
@@ -1501,6 +1502,20 @@ pub fn no_held_check() -> HeldCheck {
     )
 }
 
+/// Exchanges the open history that `held` reads from with `reader`.
+pub fn swap_reader(mut held: HeldCheck, mut reader: Option[Hbin]) {
+    let own = replace(mut held.reader, None)
+    held.reader = replace(mut reader, None)
+    reader = take own
+}
+
+/// Forgets the check and keeps the open history.
+pub fn drop_check(mut held: HeldCheck) {
+    let mut reader = replace(mut held.reader, None)
+    held = no_held_check()
+    swap_reader(mut held, mut reader)
+}
+
 // Compare before lowering so the old proof rows and headers can be released.
 pub fn retain_check(mut held: HeldCheck, take prior: check.Checkpoint, made: check.Checkpoint) {
     if list.is_empty(held.pages.tables[OUTLINE])
@@ -1531,7 +1546,7 @@ pub fn retain_check(mut held: HeldCheck, take prior: check.Checkpoint, made: che
     held.files = take files
 }
 
-type GenerationWire = (Option[PreparedRevision], PreparedRevision, Option[ArtifactInfo], bool, u64)
+type GenerationWire = (Option[PreparedRevision], PreparedRevision)
 
 pub type SaveState: key + codec =
     SaveQueued
@@ -1758,7 +1773,7 @@ fn read_generation(
     let mut left = capacity
     let head: GenerationHead = receive_generation_record(mut left, receive)?
     let (mut frame, take check, take build) = take head
-    if frame.1.row.writer != writer_identity() || frame.4 > HISTORY_OBJECT_BYTES {
+    if frame.1.row.writer != writer_identity() {
         return None
     }
     if let Some(mut ready) = frame.0 {
@@ -1779,18 +1794,20 @@ const PUBLICATION_SLOTS: u64 = 8
 
 const QUEUE_NS: u64 = 60000000000
 
+const PUBLICATION_NAME: String = ".hirsel-tmp-publish-"
+
 type PublicationTicket = (u64, u64, Blob)
 
 type PublicationRecord = (u64, Bytes, Option[Bytes], SaveState)
 
-type PublicationSlot {
+pub opaque type PublicationSlot {
     number: u64,
     guard: HostFile,
     record: PublicationRecord,
 }
 
 fn slot_path(store: self_host.BuildCache, number: u64) -> String {
-    "\(history_rel(store))/.hirsel-tmp-publish-\(number)"
+    "\(history_rel(store))/\(PUBLICATION_NAME)\(number)"
 }
 
 fn generation_id(number: u64, stamp: u64) -> String {
@@ -1836,6 +1853,29 @@ fn queue_expired(now: u64, stamp: u64) -> bool {
     }
 }
 
+fn slot_record(store: self_host.BuildCache, number: u64) -> Option[PublicationRecord] waits {
+    let path = slot_path(store, number)
+    let mut file = result.ok(host.open(store.workspace, "\(path).lock", Read))?
+    read_publication_record(mut file)
+}
+
+// The lock of a slot, or None while another command holds it. A lock on a file that has lost its
+// name would exclude nobody.
+fn lock_slot(store: self_host.BuildCache, number: u64) -> Result[Option[HostFile], String] waits {
+    let path = "\(slot_path(store, number)).lock"
+    loop {
+        let mut guard = host.open(store.workspace, path, ReadWrite)
+            ?=> |_| "cannot open publisher reservation"
+        if !(host.try_lock(mut guard) ?=> |_| "cannot lock publisher reservation") {
+            return Ok(None)
+        }
+        let here = host.stat_file(mut guard) ?=> |_| "cannot lock publisher reservation"
+        if let Ok(named) = host.stat(store.workspace, path) && named.inode == here.inode {
+            return Ok(Some(take guard))
+        }
+    }
+}
+
 fn reserve_publication(
     store: self_host.BuildCache,
     now: u64,
@@ -1844,15 +1884,12 @@ fn reserve_publication(
 ) -> Result[Option[PublicationSlot], String] waits {
     for i in 0u64 .. PUBLICATION_SLOTS {
         let number = (now % PUBLICATION_SLOTS + i) % PUBLICATION_SLOTS
-        let path = slot_path(store, number)
-        let mut guard = host.open(store.workspace, "\(path).lock", ReadWrite)
-            ?=> |_| "cannot open publisher reservation"
-        if let Some(record) = read_publication_record(mut guard) {
+        if let Some(record) = slot_record(store, number) {
             if record.3 == SaveQueued && !queue_expired(now, record.0) {
                 continue
             }
         }
-        if !(host.try_lock(mut guard) ?=> |_| "cannot lock publisher reservation") {
+        let Some(take mut guard) = lock_slot(store, number)? else {
             continue
         }
         let mut stamp = now
@@ -1866,7 +1903,7 @@ fn reserve_publication(
         }
         // An interrupted producer or a publisher that exited before taking
         // the lock can leave only this slot's stream behind.
-        let _ = std.file.remove(store.workspace, path)
+        let _ = std.file.remove(store.workspace, slot_path(store, number))
         return Ok(Some(PublicationSlot(
             number,
             guard: take guard,
@@ -1884,16 +1921,32 @@ fn claim_publication(
     if number >= PUBLICATION_SLOTS {
         return None
     }
-    let path = slot_path(store, number)
-    let mut guard = result.ok(host.open(store.workspace, "\(path).lock", ReadWrite))?
-    if !result.ok(host.try_lock(mut guard))? {
-        return None
-    }
+    let found = result.ok(lock_slot(store, number))?
+    let mut guard = found?
     let record = read_publication_record(mut guard)?
     if record.0 != stamp || record.3 != SaveQueued {
         return None
     }
     Some(PublicationSlot(number, guard: take guard, record: take record))
+}
+
+fn is_queued(store: self_host.BuildCache, ticket: PublicationTicket) -> bool waits {
+    let Some(record) = slot_record(store, ticket.0 % PUBLICATION_SLOTS) else {
+        return false
+    }
+    record.0 == ticket.1 && record.3 == SaveQueued
+}
+
+// Whether a build of the same target that started after this one is saved already.
+fn is_overtaken(store: self_host.BuildCache, own: PublicationRecord) -> bool waits {
+    for number in 0u64 .. PUBLICATION_SLOTS {
+        if let Some(record) = slot_record(store, number) {
+            if record.0 > own.0 && record.1 == own.1 && record.3 == SaveCommitted {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn finish_publication(
@@ -1922,11 +1975,7 @@ pub fn previous_publication(
     let mut newest = 0u64
     let mut latest: Option[SaveReceipt] = None
     for number in 0u64 .. PUBLICATION_SLOTS {
-        let path = slot_path(store, number)
-        let Ok(mut file) = host.open(store.workspace, "\(path).lock", Read) else {
-            continue
-        }
-        let Some((stamp, target, artifact, mut state)) = read_publication_record(mut file) else {
+        let Some((stamp, target, artifact, mut state)) = slot_record(store, number) else {
             continue
         }
         if state == SaveQueued && queue_expired(now, stamp) {
@@ -1950,7 +1999,6 @@ fn stage_publication(
     store: self_host.BuildCache,
     slot: PublicationSlot,
     take frame: GenerationWire,
-    image: Bytes,
     mut timed: compile_stats.Sections,
 ) -> Result[PublicationTicket, String] waits {
     let path = slot_path(store, slot.number)
@@ -1961,7 +2009,6 @@ fn stage_publication(
     let mut total = 0u64
     let mut full = false
     let mut counts = 0u64
-    let size = frame.4
     let append = scoped fn(page: Bytes) -> bool waits {
         let n = list.len(page)
         if n > limit - total {
@@ -1976,10 +2023,7 @@ fn stage_publication(
         counts += 1
         true
     }
-    let mut sent = send_generation(take frame, append)
-    if result.is_ok(sent) && size != 0 {
-        sent = send_chunks(image, append)
-    }
+    let sent = send_generation(take frame, append)
     compile_stats.handled(mut timed, counts, total)
     if full {
         return Error("generation exceeds publisher staging reservation")
@@ -1992,7 +2036,7 @@ fn stage_publication(
 fn open_publication(
     store: self_host.BuildCache,
     ticket: PublicationTicket,
-) -> Option[(GenerationWire, Bytes)] waits {
+) -> Option[GenerationWire] waits {
     let (number, _, (digest, total)) = ticket
     let limit = store.capacity / STORE_SHARE / PUBLICATION_SLOTS
     if total > limit {
@@ -2012,129 +2056,374 @@ fn open_publication(
         Some(take chunk)
     }
     let frame = read_generation(limit, receive)?
-    let image = receive_bytes(frame.4, receive)?
     if offset != total || std.sha256.finish(hash) != digest {
         return None
     }
-    Some((take frame, take image))
+    Some(take frame)
 }
 
+// The newest component and image rows that builds of the same target left.
+fn prior_parts(rows: List[Revision], row: Revision) -> (List[Blob], List[Blob]) {
+    let mut component: List[Blob] = []
+    let mut slots: List[Blob] = []
+    for other in rows {
+        if other.identity != row.identity || other.writer != row.writer {
+            continue
+        }
+        if list.is_empty(component) {
+            component = clone(other.component)
+        }
+        if list.is_empty(slots) {
+            if let RegionPages(index) = view other.pages {
+                slots = clone(index.tables[IMAGE_SLOTS])
+            }
+        }
+    }
+    (take component, take slots)
+}
+
+// Divides the component and the image rows of `ready` into pages, and reuses those in `arena`.
+fn page_parts(
+    mut arena: Hbin,
+    mut ready: PreparedRevision,
+    rows: List[Revision],
+    mut timed: compile_stats.Sections,
+) -> Result[(), String] waits {
+    let (component, slots) = prior_parts(rows, ready.row)
+    if !list.is_empty(ready.component) {
+        let data = replace(mut ready.component, [])
+        ready.row.component = add_pages(mut arena, mut ready.objects, data, component, mut timed)
+    }
+    if !list.is_empty(ready.slots) {
+        let RegionPages(mut index) = replace(mut ready.row.pages, NoPages) else {
+            return Error("missing image layout")
+        }
+        let made = replace(mut ready.slots, [])
+        timed
+            .carried_pages += hbin_save_rows(
+            mut arena,
+            mut ready.objects,
+            mut index.tables[IMAGE_SLOTS],
+            made,
+            slots,
+        )?
+        ready.row.pages = RegionPages(take index)
+    }
+    Ok(())
+}
+
+// Leaves in `ready` only the pages that the history in `reader` lacks, with those of `image`.
+fn leave_saved(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    mut ready: PreparedRevision,
+    image: Bytes,
+    mut timed: compile_stats.Sections,
+) -> Result[(), String] waits {
+    let rows = if list.is_empty(ready.component) && list.is_empty(ready.slots) {
+        []
+    } else {
+        history_revisions(store, reader, ready.row.identity, 0, mut timed)
+    }
+    compile_stats.enter(mut timed)
+    let mut chunks: List[Blob] = []
+    if let Some((_, _, _, _, _, linked)) = view ready.row.output {
+        chunks = clone(linked.1)
+    }
+    if let Some(mut arena) = reader {
+        page_parts(mut arena, mut ready, rows, mut timed)?
+        let mut saved: List[Inline[u8, 32]] = []
+        for (hash, data) in ready.objects {
+            let blob = (hash, list.len(data))
+            if hbin_address(arena.index, blob) != None {
+                list.push(mut saved, hash)
+            } else if map.contains(arena.index.forgotten, hash) {
+                list.push(mut ready.repairs, blob)
+            }
+        }
+        for hash in saved {
+            let _ = map.remove(mut ready.objects, hash)
+        }
+    }
+    let mut at = 0u64
+    for blob in chunks {
+        let start = at
+        at += blob.1
+        let mut lacks = !map.contains(ready.objects, blob.0)
+        if let Some(arena) = view reader && lacks {
+            lacks = hbin_address(arena.index, blob) == None
+            if lacks && map.contains(arena.index.forgotten, blob.0) {
+                list.push(mut ready.repairs, blob)
+            }
+        }
+        if lacks {
+            let part = list.slice(image, start, at)
+            compile_stats.handled(mut timed, 1, blob.1)
+            map.insert(mut ready.objects, blob.0, clone(part))
+        }
+    }
+    compile_stats.leave(mut timed, "generation_dedup")
+    Ok(())
+}
+
+/// One publisher serves a store, whichever directory its builds start in.
 pub fn publisher_key(store: self_host.BuildCache) -> String waits {
-    let mut scope = b"hirsel.build.publisher.v3"
+    let mut scope = clone(b"hirsel.build.publisher.v4")
     list.append(mut scope, writer_identity())
     list.append(mut scope, store.master)
-    if let Ok(Some(path)) = generation_platform.working_directory() {
-        list.append(mut scope, string.as_bytes(path))
+    if let Ok(found) = host.stat(store.workspace, store.cache_rel) {
+        list.put_word_le(mut scope, found.inode)
     }
     std.sha256.hex(scope)
+}
+
+const UNCLAIMED_MS: u64 = 500
+
+const CLAIMED_MS: u64 = 5000
+
+const CLAIM_PAUSE_MS: u64 = 5
+
+// Whether some command holds the slot's lock.
+fn is_held(store: self_host.BuildCache, number: u64) -> bool waits {
+    let Ok(mut file) = host.open(store.workspace, "\(slot_path(store, number)).lock", Read) else {
+        return false
+    }
+    !result.unwrap_or(host.try_lock_shared(mut file), true)
+}
+
+/// Waits until the publisher has saved what a build of this same executable handed to it. The
+/// builder's flight ends at the handoff, before the history can answer. A publisher that is not
+/// there, or is slow, only costs a build.
+pub fn await_publication(store: self_host.BuildCache, identity: Bytes, key: Bytes) waits {
+    for number in 0u64 .. PUBLICATION_SLOTS {
+        let mut waited = 0u64
+        while let Some(record) = slot_record(store, number) {
+            if record.3 != SaveQueued
+                || queue_expired(now_ns(), record.0)
+                || record.1 != identity
+                || record.2 != Some(clone(key)) {
+                break
+            }
+            let limit = if is_held(store, number) {
+                CLAIMED_MS
+            } else {
+                UNCLAIMED_MS
+            }
+            if waited >= limit {
+                break
+            }
+            pause_ms(int.narrow(CLAIM_PAUSE_MS))
+            waited += CLAIM_PAUSE_MS
+        }
+    }
 }
 
 // Two edits share the pages of their common code when no page is much larger than this.
 const SETTLED_PAGE_BYTES: u64 = 8388608
 
-/// Saves the checks and the code of a build whose executable `send_revision` saved. The row has
-/// no output, so it stands beside the one that has.
-pub fn settle_build(
+pub type Reservation = Result[Option[PublicationSlot], String]
+
+const QUEUE_FULL: String = "publisher queue is full"
+
+/// Claims a place for a build before anything is encoded for it. Its time orders the saves.
+pub fn reserve_build(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    artifact: Option[ArtifactInfo],
+) -> Reservation waits {
+    let key = if let Some(info) = view artifact {
+        Some(clone(info.0))
+    } else {
+        None
+    }
+    reserve_publication(store, now_ns(), identity, key)
+}
+
+pub fn has_place(slot: Option[Reservation]) -> bool {
+    if let Some(Ok(Some(_))) = view slot {
+        true
+    } else {
+        false
+    }
+}
+
+/// A save of the checks and the code of a build whose executable `send_revision` saved, made in
+/// steps so that a request waits for one of them at most. Nothing is on disk before the last
+/// step, so dropping it discards it. The row has no output, so it stands beside the one that has.
+pub opaque type Settlement {
+    store: self_host.BuildCache,
+    identity: Bytes,
+    root: String,
+    slot: Option[Reservation],
+    reader: Option[Hbin],
+    checks: Option[(Bytes, check.Checkpoint)],
+    staged: Option[PreparedRevision],
+    facts: RevisionFacts,
+    members: MemberPages,
+    page: u64,
+    stage: SettleStage,
+    timed: compile_stats.Sections,
+}
+
+type SettleStage = SettleChecks | SettlePages | SettleRow | SettleSend(PreparedRevision)
+
+pub fn begin_settlement(
     store: self_host.BuildCache,
     identity: Bytes,
     root: String,
     guard: Inline[u32, 8],
     take checks: Option[(Bytes, check.Checkpoint)],
     take lowering: native.Lowering,
-    held: List[Bytes],
-    mut notes: String,
-) -> Result[SaveReceipt, String] waits {
-    let mut timed = compile_stats.sections(false)
-    let reader = history_reader(store)
-    let mut staged: Option[PreparedRevision] = None
-    let facts = if let Some((take key, take made)) = take checks {
-        keep_build_check(
-            store,
-            key,
-            take made,
-            no_held_check(),
-            take lowering,
-            1,
-            store.shared,
-            mut staged,
-            mut notes,
-            mut timed,
-        )
+) -> Settlement waits {
+    let slot = if store.shared {
+        Some(reserve_build(store, identity, None))
     } else {
-        LoweredRevision(guard, take lowering)
+        None
     }
-    if let Some(snapshot) = view reader {
-        if let Some(mut ready) = staged {
-            let mut kept: List[Inline[u8, 32]] = []
-            for (hash, data) in ready.objects {
-                if hbin_address(snapshot.index, (hash, list.len(data))) != None {
-                    list.push(mut kept, hash)
-                }
-            }
-            for hash in kept {
-                let _ = map.remove(mut ready.objects, hash)
-            }
-        }
-    }
-    let mut members = no_pages()
-    for page in held {
-        for take part in native.divided_page(page, SETTLED_PAGE_BYTES) {
-            let blob = (std.sha256.hash(part), list.len(part))
-            if let Some(snapshot) = view reader && hbin_address(snapshot.index, blob) != None {
-                list.push(mut members.old, (blob, 0))
-            } else if blob.1 + 1024 <= HISTORY_OBJECT_BYTES {
-                list.push(mut members.pages, take part)
-            }
-        }
-    }
-    if store.shared {
-        let mut flight: Option[HostFile] = None
-        return send_revision(
-            store,
-            identity,
-            root,
-            None,
-            [],
-            (take members, take facts),
-            None,
-            take staged,
-            mut flight,
-            mut notes,
-            mut timed,
-        )
-    }
-    save_revision(
-        store,
-        identity,
-        root,
-        None,
-        [],
-        (take members, take facts),
-        None,
-        mut notes,
-        mut timed,
-    )?
-    Ok(("", SaveCommitted))
+    Settlement(
+        store: clone(store),
+        identity: clone(identity),
+        root: clone(root),
+        slot: take slot,
+        reader: history_reader(store),
+        checks: take checks,
+        staged: None,
+        facts: LoweredRevision(guard, take lowering),
+        members: no_pages(),
+        page: 0,
+        stage: SettleChecks,
+        timed: compile_stats.sections(false),
+    )
 }
 
-pub fn send_revision(
+/// Does the next part of `save`, whose code is in the pages `held`. Answers None until the last.
+pub fn settle_step(
+    mut save: Settlement,
+    held: List[Bytes],
+    mut notes: String,
+) -> Option[Result[SaveReceipt, String]] waits {
+    if save.store.shared && !has_place(save.slot) {
+        if let Some(Error(why)) = view save.slot {
+            return Some(Error(clone(why)))
+        }
+        return Some(Ok(("", SaveDropped(QUEUE_FULL))))
+    }
+    match replace(mut save.stage, SettleChecks) {
+        SettleChecks => {
+            save.stage = SettlePages
+            if let Some((take key, take made)) = replace(mut save.checks, None) {
+                let LoweredRevision(
+                    _,
+                    take lowering,
+                ) = replace(mut save.facts, UncheckedRevision) else {
+                    return Some(Error("missing code to save"))
+                }
+                save
+                    .facts = keep_checks(
+                    save.store,
+                    mut save.reader,
+                    key,
+                    take made,
+                    no_held_check(),
+                    take lowering,
+                    1,
+                    save.store.shared,
+                    mut save.staged,
+                    mut notes,
+                    mut save.timed,
+                )
+            }
+            None
+        }
+        SettlePages => {
+            let mut size = 0u64
+            while save.page < list.len(held) && size < SETTLED_PAGE_BYTES {
+                let page = view held[save.page]
+                size += list.len(page)
+                for take part in native.divided_page(page, SETTLED_PAGE_BYTES) {
+                    let blob = (std.sha256.hash(part), list.len(part))
+                    if let Some(
+                        snapshot,
+                    ) = view save.reader && hbin_address(snapshot.index, blob) != None {
+                        list.push(mut save.members.old, (blob, 0))
+                    } else if blob.1 + 1024 <= HISTORY_OBJECT_BYTES {
+                        list.push(mut save.members.pages, take part)
+                    }
+                }
+                save.page += 1
+            }
+            save.stage = if save.page < list.len(held) {
+                SettlePages
+            } else {
+                SettleRow
+            }
+            None
+        }
+        SettleRow => {
+            let made = prepare_sent(
+                save.store,
+                mut save.reader,
+                mut save.staged,
+                save.identity,
+                save.root,
+                None,
+                [],
+                (replace(mut save.members, no_pages()), replace(mut save.facts, UncheckedRevision)),
+                None,
+                mut notes,
+                mut save.timed,
+            )
+            match take made {
+                Ok(take ready) => {
+                    save.stage = SettleSend(take ready)
+                    None
+                },
+                Error(take why) => Some(Error(take why)),
+            }
+        }
+        SettleSend(take ready) => {
+            if let Some(Ok(Some(take slot))) = replace(mut save.slot, None) {
+                let mut flight: Option[HostFile] = None
+                return Some(publish(
+                    save.store,
+                    take slot,
+                    replace(mut save.staged, None),
+                    take ready,
+                    mut flight,
+                    mut save.timed,
+                ))
+            }
+            if let Error(
+                take why,
+            ) = commit_revision(save.store, take ready, [], mut notes, mut save.timed) {
+                return Some(Error(take why))
+            }
+            tidy_history(save.store)
+            Some(Ok(("", SaveCommitted)))
+        }
+    }
+}
+
+// Encodes a build and its `checks`, and leaves out what the history in `reader` has when a
+// publisher commits them.
+fn prepare_sent(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    mut checks: Option[PreparedRevision],
     identity: Bytes,
     root: String,
     take artifact: Option[ArtifactInfo],
     image: Bytes,
     take saved: (MemberPages, RevisionFacts),
     take component: Option[standalone.ComponentState],
-    take checks: Option[PreparedRevision],
-    mut flight: Option[HostFile],
     mut notes: String,
     mut timed: compile_stats.Sections,
-) -> Result[SaveReceipt, String] waits {
-    let ready = prepare_revision(
+) -> Result[PreparedRevision, String] waits {
+    let mut ready = prepare_revision(
         identity,
         root,
-        None,
-        [],
+        take artifact,
+        image,
         take saved,
         take component,
         no_held_check(),
@@ -2142,18 +2431,67 @@ pub fn send_revision(
         mut notes,
         mut timed,
     )?
-    let size = if option.is_some(view artifact) && image_fits(image, mut notes) {
-        list.len(image)
-    } else {
-        0u64
+    if store.shared {
+        if let Some(mut proofs) = checks {
+            leave_saved(store, mut reader, mut proofs, [], mut timed)?
+        }
+        leave_saved(store, mut reader, mut ready, image, mut timed)?
     }
-    let frame: GenerationWire = (
-        take checks,
-        take ready,
+    Ok(take ready)
+}
+
+/// Hands a build to the store's publisher. `reader` is the history as this build read it, and
+/// `slot` its place in the queue when the caller has reserved one.
+pub fn send_revision(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    identity: Bytes,
+    root: String,
+    take artifact: Option[ArtifactInfo],
+    image: Bytes,
+    take saved: (MemberPages, RevisionFacts),
+    take component: Option[standalone.ComponentState],
+    take checks: Option[PreparedRevision],
+    take slot: Option[Reservation],
+    mut flight: Option[HostFile],
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> Result[SaveReceipt, String] waits {
+    let reserved = match take slot {
+        Some(take held) => take held,
+        None => reserve_build(store, identity, artifact),
+    }
+    let place = reserved?
+    let Some(take held) = take place else {
+        return Ok(("", SaveDropped(QUEUE_FULL)))
+    }
+    let mut checks = take checks
+    let ready = prepare_sent(
+        store,
+        mut reader,
+        mut checks,
+        identity,
+        root,
         take artifact,
-        option.is_some(view flight),
-        size,
-    )
+        image,
+        take saved,
+        take component,
+        mut notes,
+        mut timed,
+    )?
+    publish(store, take held, take checks, take ready, mut flight, mut timed)
+}
+
+fn publish(
+    store: self_host.BuildCache,
+    take held: PublicationSlot,
+    take checks: Option[PreparedRevision],
+    take ready: PreparedRevision,
+    mut flight: Option[HostFile],
+    mut timed: compile_stats.Sections,
+) -> Result[SaveReceipt, String] waits {
+    let mut slot = take held
+    let frame: GenerationWire = (take checks, take ready)
     if timed.enabled {
         compile_stats.enter(mut timed)
         let codec: std.codec.Codec[GenerationWire] = std.codec.of()
@@ -2170,17 +2508,9 @@ pub fn send_revision(
     if !locked {
         return Error("cannot share build publication lock")
     }
-    let key = if let Some(info) = view frame.2 {
-        Some(clone(info.0))
-    } else {
-        None
-    }
-    let Some(mut slot) = reserve_publication(store, now_ns(), identity, key)? else {
-        return Ok(("", SaveDropped("publisher queue is full")))
-    }
     let id = generation_id(slot.number, slot.record.0)
     compile_stats.enter(mut timed)
-    let staged = stage_publication(store, slot, take frame, image, mut timed)
+    let staged = stage_publication(store, slot, take frame, mut timed)
     compile_stats.leave(mut timed, "generation_transfer")
     let ticket = match take staged {
         Ok(value) => value,
@@ -2224,8 +2554,6 @@ type Generation {
     slot: PublicationSlot,
     check: Option[PreparedRevision],
     build: PreparedRevision,
-    artifact: Option[ArtifactInfo],
-    image: Bytes,
     flight: Option[HostFile],
 }
 
@@ -2233,26 +2561,25 @@ fn receive_generation(store: self_host.BuildCache) -> Option[Generation] waits {
     let notice = generation_platform.resident_receive(256, 5000)?
     let codec: std.codec.Codec[PublicationTicket] = std.codec.of()
     let ticket = result.ok(std.codec.decode(codec, notice))?
-    let slot = claim_publication(store, ticket)?
+    // Another producer that looks for a place may hold the lock for a moment.
+    let mut claimed = claim_publication(store, ticket)
+    let mut waited = 0u64
+    while option.is_none(view claimed) && waited < CLAIMED_MS && is_queued(store, ticket) {
+        pause_ms(int.narrow(CLAIM_PAUSE_MS))
+        waited += CLAIM_PAUSE_MS
+        claimed = claim_publication(store, ticket)
+    }
+    let slot = claimed?
     let flight = if let Some(key) = view slot.record.2 {
         compiler_flags_core.follow_flight(store.workspace, store.cache_rel, slot.record.1, key)
     } else {
         None
     }
-    let Some(
-        ((take check, take build, take artifact, _, _), take image),
-    ) = open_publication(store, ticket) else {
+    let Some((take check, take build)) = open_publication(store, ticket) else {
         finish_publication(store, take slot, SaveFailed("incomplete or corrupt publisher stream"))
         return None
     }
-    Some(Generation(
-        slot: take slot,
-        check: take check,
-        build: take build,
-        artifact: take artifact,
-        image: take image,
-        flight: take flight,
-    ))
+    Some(Generation(slot: take slot, check: take check, build: take build, flight: take flight))
 }
 
 fn drain_generations(
@@ -2260,25 +2587,23 @@ fn drain_generations(
     next: scoped fn() -> Option[Generation] waits,
     finish: scoped fn(Result[(), String]) waits,
 ) waits {
+    // When the build that last changed each target's rows started.
+    let mut newest: Map[Bytes, u64] = map.new()
     while let Some(
-        Generation(
-            slot: take slot,
-            check: take check,
-            build: take build,
-            artifact: take artifact,
-            image: take image,
-            flight: take flight,
-        ),
+        Generation(slot: take slot, check: take check, build: take build, flight: take flight),
     ) = next() {
+        let stamp = slot.record.0
+        let late = is_overtaken(store, slot.record)
         let checked = if let Some(take ready) = take check {
-            commit_generation(store, take ready, [], None)
+            commit_generation(store, take ready, stamp, late, mut newest)
         } else {
             Ok(())
         }
-        let committed = if let Error(take why) = take checked {
-            Error(take why)
+        let built = commit_generation(store, take build, stamp, late, mut newest)
+        let committed = if result.is_err(checked) {
+            take checked
         } else {
-            commit_generation(store, take build, image, take artifact)
+            take built
         }
         let outcome = match view committed {
             Ok(_) => SaveCommitted,
@@ -2339,32 +2664,28 @@ pub fn save_revision(
     )
 }
 
+// Commits what a publisher received. A build that started before the one that last changed the
+// same rows may only add to them.
 fn commit_generation(
     store: self_host.BuildCache,
     take wire: PreparedRevision,
-    image: Bytes,
-    take artifact: Option[ArtifactInfo],
+    stamp: u64,
+    late: bool,
+    mut newest: Map[Bytes, u64],
 ) -> Result[(), String] waits {
     let mut ready = take wire
-    if let Some(
-        (take key, take runtime, reach, read, take published),
-    ) = take artifact && !list.is_empty(image) {
-        ready
-            .row
-            .output = Some((
-            take key,
-            take runtime,
-            reach,
-            read,
-            take published,
-            add_image(None, image),
-        ))
-    }
+    let identity = clone(ready.row.identity)
+    let last = option.unwrap_or(option.copied(map.get(newest, identity)), 0)
+    ready.late = late || stamp < last
+    let behind = ready.late
     let mut notes = ""
     let mut timed = compile_stats.sections(false)
-    commit_revision(store, take ready, image, mut notes, mut timed)?
+    commit_revision(store, take ready, [], mut notes, mut timed)?
     if notes != "" {
         return Error(take notes)
+    }
+    if !behind {
+        map.insert(mut newest, take identity, stamp)
     }
     Ok(())
 }
@@ -2441,6 +2762,10 @@ pub opaque type PreparedRevision: codec {
     objects: Objects,
     component: Bytes,
     slots: List[layout.Slot],
+    // Pages in `objects` that the history has, but damaged.
+    repairs: List[Blob],
+    // Whether a later build may have saved the same rows.
+    late: bool,
 }
 
 fn prepare_revision(
@@ -2559,6 +2884,8 @@ fn prepare_revision(
         objects: take objects,
         component: take raw,
         slots: replace(mut pending.rows, []),
+        repairs: [],
+        late: false,
     ))
 }
 
@@ -2612,8 +2939,18 @@ fn load_check(
     }
     saved.loaded = true
     if let Some((store, identity)) = view saved.store {
-        let rows = revisions(store, identity, driver_call.OTHER_CHECKS, mut stats.sections)
-        let (_, take facts) = prior_check_revision(store, rows, "", next, false, mut stats)
+        let mut reader = open_history(store, "test check", mut stats.sections)
+        let rows = history_revisions(
+            store,
+            reader,
+            identity,
+            driver_call.OTHER_CHECKS,
+            mut stats.sections,
+        )
+        let (
+            _,
+            take facts,
+        ) = prior_check_revision(store, mut reader, rows, "", next, false, mut stats)
         if let CheckpointRevision(take proofs, _, _) = take facts {
             saved.proofs = take proofs
         }
@@ -2697,7 +3034,14 @@ fn keep_addresses(take kept: KeptCheck, take found: check.SealedFact, mut notes:
     }
     pages.tables[CONTRIBUTIONS] = take facts_pages
     row.pages = RegionPages(take pages)
-    let ready = PreparedRevision(row: take row, objects: take objects, component: [], slots: [])
+    let ready = PreparedRevision(
+        row: take row,
+        objects: take objects,
+        component: [],
+        slots: [],
+        repairs: [],
+        late: false,
+    )
     let mut timed = compile_stats.sections(false)
     let _ = commit_revision(store, take ready, [], mut notes, mut timed)
 }
@@ -2939,6 +3283,7 @@ fn limit_check(launcher: Launcher, request: Request, programs: u64) waits {
 /// a build reads beside the builds in `own`.
 pub fn prior_revision(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     own: List[Revision],
     checks: Option[Bytes],
     checking: bool,
@@ -2947,9 +3292,9 @@ pub fn prior_revision(
     mut stats: compile_stats.CheckStats,
 ) -> (Option[u64], RevisionFacts) waits {
     if let Some(identity) = view checks && !checking {
-        prior_build_revision(store, own, identity, root, next, mut stats)
+        prior_build_revision(store, mut reader, own, identity, root, next, mut stats)
     } else {
-        prior_check_revision(store, own, root, next, checking, mut stats)
+        prior_check_revision(store, mut reader, own, root, next, checking, mut stats)
     }
 }
 
@@ -3002,7 +3347,10 @@ pub fn read_build(
 ) -> (native.Members, RevisionFacts) waits {
     let mut reader = history_reader(from.store)
     let own = history_revisions(from.store, reader, identity, 0, mut stats.sections)
-    let (chosen, take facts) = prior_revision(from.store, own, checks, false, root, next, mut stats)
+    let (
+        chosen,
+        take facts,
+    ) = prior_revision(from.store, mut reader, own, checks, false, root, next, mut stats)
     let (
         take members,
         _,
@@ -3016,10 +3364,12 @@ pub fn last_build_check(
     mut held: HeldCheck,
     mut stats: compile_stats.CheckStats,
 ) -> Option[check.Checkpoint] waits {
-    let mut reader = history_reader(store)
+    if option.is_none(view held.reader) {
+        held.reader = open_history(store, "check", mut stats.sections)
+    }
     let rows = history_revisions(
         store,
-        reader,
+        held.reader,
         checks,
         driver_call.OTHER_CHECKS,
         mut stats.sections,
@@ -3031,15 +3381,14 @@ pub fn last_build_check(
         return None
     }
     compile_stats.enter(mut stats.sections)
-    let keys = history_keys(store, mut reader, pages.tables[INPUT_KEYS], mut stats.sections)
+    let keys = history_keys(store, mut held.reader, pages.tables[INPUT_KEYS], mut stats.sections)
     let loaded = if let Some(take bodies) = take keys {
-        load_checkpoint(store, mut reader, pages, take bodies, true, mut stats.sections)
+        load_checkpoint(store, mut held.reader, pages, take bodies, true, mut stats.sections)
     } else {
         None
     }
     compile_stats.leave(mut stats.sections, "checkpoint_read")
     if option.is_some(view loaded) {
-        held.reader = take reader
         held.pages = clone(pages)
     }
     take loaded
@@ -3047,17 +3396,13 @@ pub fn last_build_check(
 
 pub fn prior_code(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     own: List[Revision],
     root: String,
     next: check.Checkpoint,
     mut timed: compile_stats.Sections,
 ) -> (u64, native.Lowering) waits {
     compile_stats.enter(mut timed)
-    let mut reader = if store.lent || list.len(own) > 1 {
-        history_reader(store)
-    } else {
-        None
-    }
     let at = nearest(store, mut reader, own, root, next, mut timed)
     compile_stats.leave(mut timed, "body_hash_read")
     let lowering = if store.lent {
@@ -3072,6 +3417,7 @@ pub fn prior_code(
 /// member's saved check that shares the most bodies with it, whichever command made that check.
 fn prior_build_revision(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     own: List[Revision],
     checks: Bytes,
     root: String,
@@ -3081,12 +3427,18 @@ fn prior_build_revision(
     let mut chosen: Option[u64] = None
     let mut lowering = native.no_lowering()
     if !list.is_empty(own) {
-        let (at, take saved) = prior_code(store, own, root, next, mut stats.sections)
+        let (at, take saved) = prior_code(store, mut reader, own, root, next, mut stats.sections)
         chosen = Some(at)
         lowering = take saved
     }
-    let rows = revisions(store, checks, driver_call.OTHER_CHECKS, mut stats.sections)
-    let (_, take facts) = prior_check_revision(store, rows, "", next, false, mut stats)
+    let rows = history_revisions(
+        store,
+        reader,
+        checks,
+        driver_call.OTHER_CHECKS,
+        mut stats.sections,
+    )
+    let (_, take facts) = prior_check_revision(store, mut reader, rows, "", next, false, mut stats)
     let mut proofs = check.no_checkpoint()
     if let CheckpointRevision(take saved, _, _) = take facts {
         proofs = take saved
@@ -3111,13 +3463,48 @@ pub fn keep_build_check(
     mut notes: String,
     mut timed: compile_stats.Sections,
 ) -> RevisionFacts waits {
+    let mut held = take held
+    let mut reader: Option[Hbin] = None
+    swap_reader(mut held, mut reader)
+    keep_checks(
+        store,
+        mut reader,
+        checks,
+        take made,
+        take held,
+        take lowering,
+        rechecked,
+        background,
+        mut staged,
+        mut notes,
+        mut timed,
+    )
+}
+
+/// `keep_build_check` with the open history, which the caller goes on reading.
+pub fn keep_checks(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    checks: Bytes,
+    take made: check.Checkpoint,
+    take held: HeldCheck,
+    take lowering: native.Lowering,
+    rechecked: u64,
+    background: bool,
+    mut staged: Option[PreparedRevision],
+    mut notes: String,
+    mut timed: compile_stats.Sections,
+) -> RevisionFacts waits {
     let guard = made.guard
     if rechecked == 0 {
         return LoweredRevision(guard, take lowering)
     }
     let mut proofs = take made
     let mut reuse = take held
-    if !prepare_save(store, mut proofs, mut reuse, lowering, mut timed) {
+    swap_reader(mut reuse, mut reader)
+    let whole = prepare_save(store, mut proofs, mut reuse, lowering, mut timed)
+    swap_reader(mut reuse, mut reader)
+    if !whole {
         return LoweredRevision(guard, take lowering)
     }
     let facts = CheckpointRevision(take proofs, native.no_lowering(), [])
@@ -3267,7 +3654,7 @@ pub fn ready_proofs(
     )
         && read_names(store, mut held.reader, held.pages.tables[DECLARATIONS], mut cp, mut timed)
         && read_cold(store, mut held.reader, held.pages.tables[BODY_VALUES], mut cp, [], mut timed)
-    held = no_held_check()
+    drop_check(mut held)
     ok
 }
 
@@ -3314,7 +3701,7 @@ pub fn whole_check(
     if !read_cold(store, mut held.reader, held.pages.tables[BODY_VALUES], mut cp, [], mut timed) {
         return false
     }
-    held = no_held_check()
+    drop_check(mut held)
     true
 }
 
@@ -3331,7 +3718,7 @@ fn prepare_save(
     if !whole_check(store, mut reuse, mut cp, mut timed) {
         return false
     }
-    reuse = no_held_check()
+    drop_check(mut reuse)
     let mut none = check.no_checkpoint()
     check.trim_proofs(mut cp, mut none)
     if cp.build != None {

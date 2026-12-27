@@ -158,7 +158,7 @@ them yet, so those actions are the contract for that writer. The rest names code
 | History `Lock`, `Write` | `hbin_hold`, which looks at the file's name again under its lock, and `hbin_commit` with `hbin_flip`: pages, then the table, then the slot of the next generation |
 | History `Empty` | `hbin_commit` with nothing to name, which publishes a new file |
 | History `Stage`, `Relock`, `Rename` | `hbin_stage` and `hbin_swap` |
-| History drop of a bad page | `hbin_reject`, once it follows the rule below |
+| History drop of a bad page | `hbin_reject` |
 | Publish slots, guards and receipts | `reserve_publication`, `stage_publication`, `claim_publication`, `finish_publication`; a receipt expires after `QUEUE_NS` |
 | Publish flight | the shared lock on `tmp/direct-*.lock` that a build hands to its publisher, `follow_flight` |
 | Shared `over` | the request loop in `prepared_cli.hirsel`. Only recorded runs go on after a failure, and they share no check |
@@ -198,13 +198,13 @@ The trace does not cover the image (`Lower` after the words are fixed), nor the 
   leave its own module there (`Continue`, which needs four programs).
 - A compacted history was renamed into place before its pages were on disk, so a power cut could
   leave no history at all. The copy is now synced first (`Unsynced`).
-- `hbin_reject` empties the history for every target when one page is bad (`Wipe`). The model has the
-  rule that its fix must follow: drop that page's target alone, after a second look under the lock
-  (`Blind`).
+- `hbin_reject` emptied the history for every target when one page was bad (`Wipe`). It now looks at
+  the page again under the lock (`Blind`) and drops only what names it.
 - Saves are not synced, so a power cut can take the history if two of them were made since the disk
   last caught up (`Forgotten`). The next build then starts from nothing.
 - Between a build that ends and the publisher that takes over its flight, another build can find no
-  flight and do the work again (`Repeated`). It costs time only.
+  flight and do the work again (`Repeated`). It costs time only. A build now waits a short while for
+  a queued save of the same executable, so this is left to a publisher that is slow or gone.
 
 ## Not modelled
 

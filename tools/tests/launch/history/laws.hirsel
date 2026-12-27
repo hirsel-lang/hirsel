@@ -37,6 +37,21 @@ fn parsed(name: String) -> List[Bytes] {
     [lines("the parsed library", 10), lines("parsed \(name)", 10)]
 }
 
+fn read_pages(store: self_host.BuildCache, pages: List[Blob]) -> Option[Bytes] waits {
+    let mut reader = history_reader(store)
+    history_pages(store, mut reader, pages)
+}
+
+fn read_artifact(
+    store: self_host.BuildCache,
+    mut rows: List[Revision],
+    key: Bytes,
+    mut timed: compile_stats.Sections,
+) -> Option[Artifact] waits {
+    let mut reader = history_reader(store)
+    exact_artifact(store, mut reader, mut rows, key, mut timed)
+}
+
 fn scope() -> Bytes {
     key("the results of commands")
 }
@@ -254,7 +269,7 @@ fn large_outputs_reuse_clean_chunks_and_round_trip_after_an_edit(
     }
     assert(hbin_address(updated.index, first.1[1]) != hbin_address(updated.index, second.1[1]))
     drop(take updated)
-    match exact_artifact(store, mut rows, key("large-1"), mut timed) {
+    match read_artifact(store, mut rows, key("large-1"), mut timed) {
         Some((_, _, _, _, _, found)) => assert(found[IMAGE_CHUNK_BYTES + 9] == 8),
         None => return Error("edited image was not readable"),
     }
@@ -311,11 +326,17 @@ fn sparse_images_ignore_superseded_bytes_and_reject_damage_in_every_run(
         let start = good * IMAGE_CHUNK_BYTES
         let part = option.unwrap(history_object(store, mut reader, second.1[good]))
         assert(part == list.slice(image, start, start + second.1[good].1))
+        let left = option.unwrap(history_reader(store))
+        assert(hbin_address(left.index, second.1[bad]) == None)
+        // Only the image that shares no damaged chunk is still there, until its own is read.
+        assert((hbin_address(left.index, second.1[good]) != None) == (bad == 3))
+        let mut again = history_reader(store)
+        assert(read_image_with(store, mut again, first) == None)
         assert(option.unwrap(history_reader(store)).index.count == 0)
     }
     save_image(store, "repaired", image)?
     let mut rows = revisions(store, identity("large-image"), 0, mut timed)
-    let found = option.unwrap(exact_artifact(store, mut rows, key("repaired"), mut timed))
+    let found = option.unwrap(read_artifact(store, mut rows, key("repaired"), mut timed))
     assert(found.5 == image)
     drop(take dir)
     drop(take disk)
@@ -400,7 +421,7 @@ fn an_intact_root_cannot_serve_a_torn_object_and_a_rebuild_repairs_it(
         hbin_write(mut arena.file, off + within, [built("c1")[at] ^ 1])?
         drop(take arena)
         assert(read_pages(store, [blob]) == None)
-        assert(exact_artifact(store, mut rows, key("c1"), mut timed) == None)
+        assert(read_artifact(store, mut rows, key("c1"), mut timed) == None)
         save(store, "c1")?
         assert(answered(store, "c1")?)
     }
@@ -416,22 +437,30 @@ fn answered(store: self_host.BuildCache, name: String) -> Result[bool, String] w
     let mut timed = compile_stats.sections(false)
     let mut rows = revisions(store, identity(name), 0, mut timed)
     for row in rows {
-        let Some((own, _, _, _, _, _)) = view row.output else {
-            return Error("a row of \(name) lost its executable")
-        }
-        let mut owner: Option[String] = None
+        // Damage takes the executable or a page out of a row and leaves the row's other pages.
+        let mut owners: List[String] = []
         for other in NAMES {
-            if key(other) == own && identity(other) == identity(name) {
-                owner = Some(clone(other))
+            let own = if let Some((saved, _, _, _, _, _)) = view row.output {
+                saved == key(other)
+            } else {
+                true
+            }
+            if own && identity(other) == identity(name) {
+                list.push(mut owners, clone(other))
             }
         }
-        let Some(owner) = owner else {
+        if list.is_empty(owners) {
             return Error("\(name) was given another member's row")
         }
-        let want = pages(owner)
-        for i in 0u64 .. list.len(row.members) {
-            if let Some(page) = read_pages(store, [row.members[i]]) && page != want[i] {
-                return Error("a page of \(owner) changed")
+        for member in row.members {
+            if let Some(page) = read_pages(store, [member]) {
+                let mut known = false
+                for owner in owners {
+                    known = known || list.contains(pages(owner), page)
+                }
+                if !known {
+                    return Error("a page of \(name) changed")
+                }
             }
         }
     }
@@ -448,7 +477,7 @@ fn answered(store: self_host.BuildCache, name: String) -> Result[bool, String] w
     if let Some((body, _)) = view found && body != result_of(name) {
         return Error("the result of \(name) changed")
     }
-    match exact_artifact(store, mut rows, key(name), mut timed) {
+    match read_artifact(store, mut rows, key(name), mut timed) {
         Some((_, _, _, _, _, image)) => if image == built(name) {
             let ready = !tests_are_run(name) || tested(store, name, functions(name), false)? == 0
             Ok(option.is_some(found) && ready)
@@ -492,6 +521,85 @@ type Build: send {
     capacity: Option[u64],
     names: List[String],
     asks: List[String],
+    sends: bool,
+}
+
+// One build handed to the publisher and committed, as two processes do it.
+fn hand_over(
+    store: self_host.BuildCache,
+    name: String,
+    stamp: u64,
+    image: Bytes,
+    members: List[Bytes],
+) -> Result[(), String] waits {
+    let mut reader = history_reader(store)
+    let mut sent = prepared_beside(store, mut reader, name, image, members)?
+    publish_ready(store, name, stamp, take sent)
+}
+
+fn prepared_beside(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    name: String,
+    image: Bytes,
+    members: List[Bytes],
+) -> Result[PreparedRevision, String] waits {
+    let mut notes = ""
+    let mut timed = compile_stats.sections(false)
+    let mut ready = prepare_revision(
+        identity(name),
+        "main",
+        Some((key(name), "shell", None, (0, 0), None)),
+        image,
+        (MemberPages(pages: clone(members), old: []), UncheckedRevision),
+        None,
+        no_held_check(),
+        None,
+        mut notes,
+        mut timed,
+    )?
+    leave_saved(store, mut reader, mut ready, image, mut timed)?
+    Ok(take ready)
+}
+
+fn publish_ready(
+    store: self_host.BuildCache,
+    name: String,
+    stamp: u64,
+    take ready: PreparedRevision,
+) -> Result[(), String] waits {
+    let mut timed = compile_stats.sections(false)
+    let Some(
+        take mut slot,
+    ) = reserve_publication(store, stamp, identity(name), Some(key(name)))? else {
+        return Error("no free slot")
+    }
+    let ticket = stage_publication(store, slot, (None, take ready), mut timed)?
+    write_publication_record(mut slot)?
+    drop(take slot)
+    let Some(take claimed) = claim_publication(store, ticket) else {
+        // Another producer looked at the slot at this moment. A publisher asks again.
+        return Ok(())
+    }
+    let Some((take check, take build)) = open_publication(store, ticket) else {
+        return Error("the stream of \(name) was lost")
+    }
+    let mut pending: List[Generation] = []
+    list.push(
+        mut pending,
+        Generation(slot: take claimed, check: take check, build: take build, flight: None),
+    )
+    let mut outcome: Result[(), String] = Error("nothing was committed")
+    drain_generations(
+        store,
+        scoped fn() -> Option[Generation] waits {
+            list.pop(mut pending)
+        },
+        scoped fn(saved: Result[(), String]) waits {
+            outcome = clone(saved)
+        },
+    )
+    take outcome
 }
 
 fn builds(take job: Build) -> Result[(), String] waits {
@@ -500,7 +608,17 @@ fn builds(take job: Build) -> Result[(), String] waits {
         store.capacity = capacity
     }
     for i in 0u64 .. list.len(job.names) {
-        save(store, job.names[i])?
+        if job.sends {
+            hand_over(
+                store,
+                job.names[i],
+                job.seed * 10 + i,
+                built(job.names[i]),
+                pages(job.names[i]),
+            )?
+        } else {
+            save(store, job.names[i])?
+        }
         let _ = answered(store, job.asks[i])?
     }
     Ok(())
@@ -614,13 +732,27 @@ fn stopped_saves(tasks: Tasks, cuts: bool) -> Result[(), String] waits {
         let left = task.spawn(
             tasks,
             bytes 16777216,
-            Build(disk, seed: 1, capacity: None, names: ["a1", "b1"], asks: ["b1", "a1"]),
+            Build(
+                disk,
+                seed: 1,
+                capacity: None,
+                names: ["a1", "b1"],
+                asks: ["b1", "a1"],
+                sends: false,
+            ),
             returned,
         )
         let right = task.spawn(
             tasks,
             bytes 16777216,
-            Build(disk, seed: 2, capacity: None, names: ["b1", "a2"], asks: ["a1", "a2"]),
+            Build(
+                disk,
+                seed: 2,
+                capacity: None,
+                names: ["b1", "a2"],
+                asks: ["a1", "a2"],
+                sends: false,
+            ),
             returned,
         )
         let (mut kept, first) = task.join(take left) ?=> |_| "a build crashed"
@@ -675,6 +807,299 @@ fn a_power_cut_leaves_a_cache_that_answers_as_an_empty_one(
     stopped_saves(tasks, true)
 }
 
+// Breaks one byte of the executable of `name`.
+fn break_image(store: self_host.BuildCache, name: String) -> Result[Blob, String] waits {
+    let mut timed = compile_stats.sections(false)
+    let rows = revisions(store, identity(name), 0, mut timed)
+    for row in rows {
+        if let Some((own, _, _, _, _, image)) = view row.output && own == key(name) {
+            let dir = host.open_dir(store.workspace, history_rel(store))
+                ?=> |_| "cannot open test store"
+            let mut arena = hbin_lock(dir)?
+            let off = option.unwrap(hbin_address(arena.index, image.1[0]))
+            hbin_write(mut arena.file, off + 5, [built(name)[5] ^ 1])?
+            return Ok(image.1[0])
+        }
+    }
+    Error("\(name) is not saved")
+}
+
+// Two worktrees hand builds over at once, and one of them meets a damaged executable. Both are
+// killed before each of their writes. What an earlier build saved must answer at every point.
+fn killed_publications(tasks: Tasks, cuts: bool) -> Result[(), String] waits {
+    let mut after = 0u64
+    let mut stopped = true
+    while stopped {
+        assert(after < 1000)
+        let (time, take hand) = provide.clock(0, 0)
+        let (
+            before,
+            take first,
+        ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+        let store = opened(before, 1)?
+        save(store, "c1")?
+        save(store, "a2")?
+        let _ = break_image(store, "a2")?
+        drop(take store)
+        drop(take before)
+        let start = task.join(take first) ?=> |_| "the disk crashed"
+        let (disk, port) = provide.dir(bytes 262144)
+        let (
+            gate,
+            gates,
+        ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+        let (
+            tap,
+            receipts,
+        ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+        let (fired, heard): (Sender[bool], Receiver[bool]) = channel.new(1)
+        let server = task.spawn(
+            tasks,
+            bytes 16777216,
+            Served(image: take start, time, port: take port, gates: take gates, tap: take tap),
+            serves,
+        )
+        result
+            .unwrap(channel.send(
+            gate,
+            ArmStop(after: after, scope: WriteOrBarrier, fired: take fired),
+        ))
+        let mut running: List[Task[Result[(), String]]] = []
+        for seed in 1u64 .. 3 {
+            let names: List[String] = if seed == 1 {
+                ["a1", "b1"]
+            } else {
+                ["b1", "a1"]
+            }
+            let asks: List[String] = ["a2", "c1"]
+            let job = Build(disk, seed, capacity: None, names, asks, sends: true)
+            list.push(mut running, task.spawn(tasks, bytes 16777216, take job, builds))
+        }
+        let mut ended: List[Result[(), String]] = []
+        while let Some(take build) = list.pop(mut running) {
+            list.push(mut ended, task.join(take build) ?=> |_| "a build crashed")
+        }
+        drop(take disk)
+        let mut image = task.join(take server) ?=> |_| "the disk crashed"
+        let at = std.sim.fs.stopped_at(image)
+        stopped = option.is_some(at)
+        if !stopped {
+            for end in ended {
+                clone(end)?
+            }
+        }
+        if cuts {
+            let mut cut = std.sim.world.plan(after)
+            std.sim.fs.crash(mut image, mut cut)
+        }
+        let (again, take server) = std.sim.fs.mount(tasks, time, take image, 262144, bytes 16777216)
+        let store = opened(again, 3)?
+        if !cuts && !answered(store, "c1")? {
+            return Error("stopped at \(after): an earlier build was lost\(named(at))")
+        }
+        drop(take store)
+        if let Error(why) = recovers(again) {
+            return Error("stopped at \(after), power cut \(cuts): \(why)\(named(at))")
+        }
+        drop(take again)
+        let _ = task.join(take server) ?=> |_| "the disk crashed"
+        drop(take hand)
+        after += 1
+    }
+    Ok(())
+}
+
+@test
+fn killed_publications_keep_what_was_saved_before(tasks: Tasks) -> Result[(), String] waits {
+    killed_publications(tasks, false)
+}
+
+@test
+fn a_power_cut_in_a_publication_leaves_no_wrong_answer(tasks: Tasks) -> Result[(), String] waits {
+    killed_publications(tasks, true)
+}
+
+@test
+fn a_damaged_page_costs_only_the_builds_that_name_it(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 67108864)
+    for name in NAMES {
+        let store = opened(disk, 5)?
+        for saved in NAMES {
+            save(store, saved)?
+        }
+        let bad = break_image(store, name)?
+        assert(!answered(store, name)?)
+        for other in NAMES {
+            assert(answered(store, other)? == (other != name))
+        }
+        assert(read_pages(store, [bad]) == None)
+        save(store, name)?
+        assert(answered(store, name)?)
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+// The proofs of a target are one row, whichever build made them. A build that started first and
+// was held up must not put its own back: neither when the newer one's slot has another owner by
+// then, nor when another publisher commits the older one.
+@test
+fn an_older_build_that_ends_last_keeps_the_newer_proofs(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    for restarted in [false, true] {
+        let (
+            disk,
+            take server,
+        ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+        let store = opened(disk, 7)?
+        let mut pending: List[Generation] = []
+        for (name, stamp) in [("a2", 9u64), ("a1", 2u64)] {
+            let (Some(mut check), mut build) = generation_fixture(built(name))? else {
+                return Error("missing checks")
+            }
+            check.row.identity = identity("proofs")
+            check.row.root = SHARED_PROOFS
+            build.row.identity = identity(name)
+            build.row.root = clone(name)
+            give_output(store, mut build, key(name), built(name))?
+            let slot = option.unwrap(
+                reserve_publication(store, stamp, identity(name), Some(key(name)))?,
+            )
+            list.push(
+                mut pending,
+                Generation(
+                    slot: take slot,
+                    check: Some(take check),
+                    build: take build,
+                    flight: None,
+                ),
+            )
+        }
+        while !list.is_empty(pending) {
+            let mut one = restarted
+            drain_generations(
+                store,
+                scoped fn() -> Option[Generation] waits {
+                    if list.is_empty(pending) || restarted && !one {
+                        return None
+                    }
+                    one = false
+                    if !restarted {
+                        for number in 0u64 .. PUBLICATION_SLOTS {
+                            let _ = std.file.remove(disk, "\(slot_path(store, number)).lock")
+                        }
+                    }
+                    Some(list.remove(mut pending, 0))
+                },
+                scoped fn(saved: Result[(), String]) waits {
+                    assert(result.is_ok(saved))
+                },
+            )
+        }
+        let mut timed = compile_stats.sections(false)
+        let proofs = revisions(store, identity("proofs"), 0, mut timed)
+        assert(list.len(proofs) == 1)
+        assert(read_pages(store, proofs[0].members) == Some(built("a2")))
+        for name in ["a1", "a2"] {
+            let mut rows = revisions(store, identity(name), 0, mut timed)
+            let saved = option.unwrap(read_artifact(store, mut rows, key(name), mut timed))
+            assert(saved.5 == built(name))
+        }
+        let _ = server
+    }
+    drop(take hand)
+    Ok(())
+}
+
+// A build sends only the pages that the history lacks, and the history then gives the same bytes
+// as one that was sent everything. It may lose a page between the two, or hold a damaged one.
+@test
+fn a_build_sends_only_new_pages_and_reads_back_whole(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 67108864)
+    let store = opened(disk, 7)?
+    let mut image = mixed(3, IMAGE_CHUNK_BYTES * 3 + 17)
+    let same = mixed(5, 40000)
+    hand_over(store, "a1", 1, image, [clone(same), mixed(6, 5000)])?
+    image[IMAGE_CHUNK_BYTES + 9] ^= 1
+    let edited = mixed(7, 5000)
+    let members: List[Bytes] = [clone(same), clone(edited)]
+    let mut reader = history_reader(store)
+    let mut ready = prepared_beside(store, mut reader, "a2", image, members)?
+    let chunk = list.slice(image, IMAGE_CHUNK_BYTES, IMAGE_CHUNK_BYTES * 2)
+    assert(map.len(ready.objects) == 2)
+    let new: List[Bytes] = [take edited, clone(chunk)]
+    for part in new {
+        let Some(sent) = map.get(ready.objects, std.sha256.hash(part)) else {
+            return Error("a new page was not sent")
+        }
+        assert(sent == part)
+    }
+    publish_ready(store, "a2", 2, take ready)?
+    let mut timed = compile_stats.sections(false)
+    let mut rows = revisions(store, identity("a2"), 0, mut timed)
+    assert(rows[0].members == [(std.sha256.hash(same), 40000), (std.sha256.hash(new[0]), 5000)])
+    let warm = option.unwrap(read_artifact(store, mut rows, key("a2"), mut timed))
+    assert(warm.5 == image)
+    // The reader knows of the damage and cannot say so in the file, as when a store is lent.
+    let mut damaged = option.unwrap(history_reader(store))
+    let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
+    let mut writer = hbin_lock(dir)?
+    let page = rows[0].members[0]
+    let off = option.unwrap(hbin_address(writer.index, page))
+    hbin_write(mut writer.file, off, [same[0] ^ 1])?
+    drop(take writer)
+    hbin_forget(mut damaged.index, page)
+    let mut knows = Some(take damaged)
+    ready = prepared_beside(store, mut knows, "a2", image, members)?
+    publish_ready(store, "a2", 3, take ready)?
+    assert(read_pages(store, [page]) == Some(clone(same)))
+    // Another command empties the history after this build has read it.
+    reader = history_reader(store)
+    ready = prepared_beside(store, mut reader, "a2", image, members)?
+    assert(map.is_empty(ready.objects))
+    arena_save(dir, [], store.capacity)?
+    assert(result.is_err(publish_ready(store, "a2", 4, take ready)))
+    rows = revisions(store, identity("a2"), 0, mut timed)
+    assert(read_artifact(store, mut rows, key("a2"), mut timed) == None)
+    hand_over(store, "a2", 5, image, members)?
+    rows = revisions(store, identity("a2"), 0, mut timed)
+    assert(option.unwrap(read_artifact(store, mut rows, key("a2"), mut timed)).5 == image)
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+// Cleaning may not take the name of a lock that a slow build holds, or the next one gets its slot.
+@test
+fn a_slow_build_keeps_its_slot_through_a_cleaning(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take mut hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+    let store = opened(disk, 7)?
+    let slow = option.unwrap(reserve_publication(store, 8, key("slow"), None)?)
+    clock.advance_to(mut hand, 7_200_000_000_000)
+    save(store, "a1")?
+    save(store, "b1")?
+    let dir = host.open_dir(disk, history_rel(store)) ?=> |_| "cannot open test store"
+    clean_temporaries(dir)
+    let next = option.unwrap(reserve_publication(store, 16, key("next"), None)?)
+    assert(next.number != slow.number)
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
 fn tests(take job: Build) -> Result[(), String] waits {
     let store = opened(job.disk, job.seed)?
     for name in job.names {
@@ -695,7 +1120,14 @@ fn test_programs_saved_at_once_serve_each_other(tasks: Tasks) -> Result[(), Stri
     ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 67108864)
     let mut running: List[Task[Result[(), String]]] = []
     for i in 0u64 .. 2 {
-        let job = Build(disk, seed: i + 1, capacity: None, names: [clone(PROGRAMS[i])], asks: [])
+        let job = Build(
+            disk,
+            seed: i + 1,
+            capacity: None,
+            names: [clone(PROGRAMS[i])],
+            asks: [],
+            sends: false,
+        )
         list.push(mut running, task.spawn(tasks, bytes 16777216, take job, tests))
     }
     while let Some(take build) = list.pop(mut running) {
@@ -857,6 +1289,7 @@ fn saves_at_once_keep_every_file_their_index_names(tasks: Tasks) -> Result[(), S
             capacity: Some(capacity),
             names: take names,
             asks: take asks,
+            sends: false,
         )
         list.push(mut running, task.spawn(tasks, bytes 16777216, take job, builds))
     }
@@ -1140,7 +1573,8 @@ fn a_component_repairs_evicted_and_damaged_pages_before_publication(
     let empty = option.unwrap(history_reader(store))
     assert(empty.index.count == 0)
     let received = result.unwrap(std.codec.decode(codec, wire))
-    commit_generation(store, take received, [], None)?
+    let mut newest: Map[Bytes, u64] = map.new()
+    commit_generation(store, take received, 0, false, mut newest)?
     assert(save_component_fixture(store, data, n)? == refs)
     drop(take hand)
     let _ = server
@@ -1607,6 +2041,18 @@ fn batch_fixture(
     Ok(take refs)
 }
 
+// A command that starts now finds every page but `bad`.
+fn only_lost(store: self_host.BuildCache, pages: List[Blob], parts: List[Bytes], bad: u64) waits {
+    for i in 0u64 .. list.len(pages) {
+        let found = read_pages(store, [pages[i]])
+        if i == bad {
+            assert(found == None)
+        } else {
+            assert(found == Some(clone(parts[i])))
+        }
+    }
+}
+
 @test
 fn a_table_requires_every_page_and_keeps_its_reader_after_a_miss(
     tasks: Tasks,
@@ -1639,9 +2085,9 @@ fn a_table_requires_every_page_and_keeps_its_reader_after_a_miss(
         let pages = batch_fixture(store, parts, Some(bad))?
         reader = history_reader(store)
         assert(history_pages(store, mut reader, pages) == None)
-        assert(option.unwrap(history_reader(store)).index.count == 0)
         let good = (bad + 1) % list.len(parts)
         assert(option.unwrap(history_pages(store, mut reader, [pages[good]])) == parts[good])
+        only_lost(store, pages, parts, bad)
     }
     drop(take hand)
     let _ = server
@@ -1674,8 +2120,8 @@ fn code_skips_only_damaged_pages_in_request_order(tasks: Tasks) -> Result[(), St
         }
         let (members, loaded) = read_code(store, mut reader, wanted, mut timed)
         assert(loaded == expected && members.pages == bytes_saved)
-        assert(option.unwrap(history_reader(store)).index.count == 0)
         assert(option.unwrap(history_object(store, mut reader, loaded[0].0)) == bytes_saved[0])
+        only_lost(store, pages, parts, bad)
     }
     drop(take hand)
     let _ = server
@@ -2224,7 +2670,20 @@ fn generation_fixture(data: Bytes) -> Result[GenerationWire, String] waits {
     for i in 0u64 .. layout.SLOT_PAGE + 1 {
         list.push(mut build.slots, layout_row(i))
     }
-    Ok((Some(take check), take build, None, false, 0))
+    Ok((Some(take check), take build))
+}
+
+// Gives `ready` the executable `image`, whose chunks it holds.
+fn give_output(
+    store: self_host.BuildCache,
+    mut ready: PreparedRevision,
+    name: Bytes,
+    image: Bytes,
+) -> Result[(), String] waits {
+    let mut timed = compile_stats.sections(false)
+    let mut nothing: Option[Hbin] = None
+    ready.row.output = Some((clone(name), "runtime", None, (1, 2), None, add_image(None, image)))
+    leave_saved(store, mut nothing, mut ready, image, mut timed)
 }
 
 fn replay_generation(frames: List[Bytes], limit: u64) -> Option[GenerationWire] waits {
@@ -2278,8 +2737,9 @@ fn publisher_pages_round_trip_around_every_boundary_and_reject_damage(
         let mut actual: Bytes = []
         result.unwrap(std.codec.encode(codec, mut actual, received))
         assert(actual == expected)
-        let (_, take build, _, _, _) = take received
-        commit_generation(store, take build, [], None)?
+        let (_, take build) = take received
+        let mut newest: Map[Bytes, u64] = map.new()
+        commit_generation(store, take build, 0, false, mut newest)?
         let rows = revisions(store, identity("a1"), 0, mut timed)
         assert(rows[0].members == [(std.sha256.hash(data), n)])
         let Some(take restored) = read_pages(store, rows[0].members) else {
@@ -2318,7 +2778,7 @@ fn queued_targets_keep_their_revisions_and_release_only_their_own_flights(
     let mut pending: List[Generation] = []
     let names: List[String] = ["a1", "b1", "c1", "a2"]
     for name in names {
-        let (Some(mut check), mut build, _, _, _) = generation_fixture(built(name))? else {
+        let (Some(mut check), mut build) = generation_fixture(built(name))? else {
             return Error("missing checks")
         }
         check.row.identity = identity("proofs")
@@ -2330,6 +2790,7 @@ fn queued_targets_keep_their_revisions_and_release_only_their_own_flights(
         }
         build.row.identity = identity(name)
         build.row.root = clone(name)
+        give_output(store, mut build, key(name), built(name))?
         let mut flight = result.unwrap(host.open(disk, clone(name), ReadWrite))
         assert(result.unwrap(host.try_lock_shared(mut flight)))
         let slot = option.unwrap(
@@ -2341,8 +2802,6 @@ fn queued_targets_keep_their_revisions_and_release_only_their_own_flights(
                 slot: take slot,
                 check: Some(take check),
                 build: take build,
-                artifact: Some((key(name), "runtime", None, (1, 2), None)),
-                image: built(name),
                 flight: Some(take flight),
             ),
         )
@@ -2370,12 +2829,8 @@ fn queued_targets_keep_their_revisions_and_release_only_their_own_flights(
     let mut timed = compile_stats.sections(false)
     for name in names {
         let mut rows = revisions(store, identity(name), 0, mut timed)
-        if name == "c1" {
-            assert(list.is_empty(rows))
-        } else {
-            let saved = option.unwrap(exact_artifact(store, mut rows, key(name), mut timed))
-            assert(saved.5 == built(name))
-        }
+        let saved = option.unwrap(read_artifact(store, mut rows, key(name), mut timed))
+        assert(saved.5 == built(name))
     }
     drop(take hand)
     let _ = server
@@ -2401,10 +2856,9 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
         let data = mixed(i + 1, GENERATION_CHUNK + 1)
         let mut wire = generation_fixture(data)?
         wire.1.row.identity = key(name)
-        wire.2 = Some((key(name), "runtime", None, (1, 2), None))
-        wire.4 = list.len(data)
+        give_output(store, mut wire.1, key(name), data)?
         let mut slot = option.unwrap(reserve_publication(store, i, key(name), Some(key(name)))?)
-        let ticket = stage_publication(store, slot, take wire, data, mut timed)?
+        let ticket = stage_publication(store, slot, take wire, mut timed)?
         write_publication_record(mut slot)?
         list.push(mut tickets, ticket)
     }
@@ -2418,21 +2872,12 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
         let ticket = tickets[i]
         let slot = option.unwrap(claim_publication(store, ticket))
         assert(option.is_none(claim_publication(store, ticket)))
-        let Some(
-            ((take check, take build, take artifact, _, _), take image),
-        ) = open_publication(store, ticket) else {
+        let Some((take check, take build)) = open_publication(store, ticket) else {
             return Error("missing stream")
         }
         list.push(
             mut pending,
-            Generation(
-                slot: take slot,
-                check: take check,
-                build: take build,
-                artifact: take artifact,
-                image: take image,
-                flight: None,
-            ),
+            Generation(slot: take slot, check: take check, build: take build, flight: None),
         )
     }
     drain_generations(
@@ -2452,7 +2897,7 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
     for i in 0u64 .. 2 {
         let target = key("target-\(i)")
         let mut rows = revisions(store, target, 0, mut timed)
-        let saved = option.unwrap(exact_artifact(store, mut rows, target, mut timed))
+        let saved = option.unwrap(read_artifact(store, mut rows, target, mut timed))
         assert(saved.5 == mixed(i + 1, GENERATION_CHUNK + 1))
         assert(result.is_err(host.stat(disk, slot_path(store, i))))
         assert(option.is_none(claim_publication(store, tickets[i])))
@@ -2544,6 +2989,8 @@ fn save_layout_fixture(
         objects: map.new(),
         component: [],
         slots: clone(rows),
+        repairs: [],
+        late: false,
     )
     commit_revision(store, take ready, [], mut notes, mut timed)?
     assert(notes == "" && timed.carried_pages == carried)
@@ -2641,6 +3088,8 @@ fn editing_one_layout_row_preserves_its_neighbours_in_the_published_arena(
         objects: map.new(),
         component: [],
         slots: clone(packed),
+        repairs: [],
+        late: false,
     )
     commit_revision(store, take ready, [], mut notes, mut timed)?
     assert(notes == "" && timed.carried_pages == 3)

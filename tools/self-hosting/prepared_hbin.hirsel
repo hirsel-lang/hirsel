@@ -184,6 +184,22 @@ pub fn history_reader(store: self_host.BuildCache) -> Option[Hbin] waits {
     hbin_open(store.workspace, "\(history_rel(store))/\(HBIN)")
 }
 
+/// `history_reader` for the part `site` of a request. Its section counts the open and what it read.
+pub fn open_history(
+    store: self_host.BuildCache,
+    site: String,
+    mut timed: compile_stats.Sections,
+) -> Option[Hbin] waits {
+    compile_stats.enter(mut timed)
+    let reader = history_reader(store)
+    if let Some(found) = view reader {
+        let index = list.len(found.index.table) + hbin_manifest_len(found.index.manifest)
+        compile_stats.handled(mut timed, 1, HBIN_START + index)
+    }
+    compile_stats.leave(mut timed, "history_open(\(site))")
+    take reader
+}
+
 fn hbin_probe(table: Bytes, hash: Inline[u8, 32]) -> Option[u64] {
     let cap = list.len(table) / HBIN_STRIDE
     if cap == 0 {
@@ -480,45 +496,50 @@ fn hbin_slot_at(mut table: Bytes, at: u64, hash: Inline[u8, 32], off: u64, n: u6
     list.set_word_le(mut table, at + 40, n)
 }
 
-// Keep new chunks in image order. Only the locked index can decide which ones to reuse.
+// Keep new chunks in image order. Only the locked index can decide which ones to reuse. Without the
+// whole `image`, `objects` has every chunk that the index lacks.
 fn hbin_image(
     mut arena: Hbin,
     mut table: Bytes,
     chunks: List[Blob],
+    objects: Objects,
     image: Bytes,
     mut timed: compile_stats.Sections,
 ) -> Result[u64, String] waits {
+    let whole = !list.is_empty(image)
     let mut tail = arena.index.end
-    let mut start = 0u64
     let mut pos = 0u64
     for blob in chunks {
-        let at = option.unwrap(hbin_probe(table, blob.0))
-        if blob.1 > list.len(image) - pos {
+        if whole && blob.1 > list.len(image) - pos {
             return Error("invalid image chunk")
         }
-        if list.word_le(table, at + 32) == 0u64 {
-            if let Some(off) = hbin_address(arena.index, blob) {
-                hbin_slot_at(mut table, at, blob.0, off, blob.1)
-            } else {
-                hbin_slot_at(mut table, at, blob.0, tail + (pos - start), blob.1)
-                compile_stats.handled(mut timed, 1, blob.1)
-                pos += blob.1
-                continue
-            }
-        }
-        if start < pos {
-            hbin_write(mut arena.file, tail, list.slice(image, start, pos))?
-            tail += pos - start
-        }
+        let start = pos
         pos += blob.1
-        start = pos
+        let at = option.unwrap(hbin_probe(table, blob.0))
+        if list.word_le(table, at + 32) != 0u64 {
+            continue
+        }
+        if let Some(off) = hbin_address(arena.index, blob) {
+            hbin_slot_at(mut table, at, blob.0, off, blob.1)
+            continue
+        }
+        if whole {
+            hbin_write(mut arena.file, tail, list.slice(image, start, pos))?
+        } else {
+            let Some(data) = map.get(objects, blob.0) else {
+                return Error("a retained page was evicted")
+            }
+            if list.len(data) != blob.1 {
+                return Error("invalid image chunk")
+            }
+            hbin_write(mut arena.file, tail, data)?
+        }
+        hbin_slot_at(mut table, at, blob.0, tail, blob.1)
+        compile_stats.handled(mut timed, 1, blob.1)
+        tail += blob.1
     }
-    if pos != list.len(image) {
+    if whole && pos != list.len(image) {
         return Error("invalid image size")
-    }
-    if start < pos {
-        hbin_write(mut arena.file, tail, list.slice(image, start, pos))?
-        tail += pos - start
     }
     Ok(tail)
 }
@@ -560,7 +581,7 @@ fn hbin_commit(
     }
     let mut table = hbin_table(map.len(live))?
     let mut tail = if let Some(saved) = view output {
-        hbin_image(mut arena, mut table, saved.5.1, image, mut timed)?
+        hbin_image(mut arena, mut table, saved.5.1, objects, image, mut timed)?
     } else {
         arena.index.end
     }
@@ -628,7 +649,92 @@ fn hbin_unseal(store: self_host.BuildCache, index: HbinIndex) -> Option[Bytes] {
     }
 }
 
-fn hbin_reject(store: self_host.BuildCache, generation: u64, blob: Blob) waits {
+fn loses(blobs: List[Blob], lost: Map[Inline[u8, 32], bool]) -> bool {
+    for blob in blobs {
+        if map.contains(lost, blob.0) {
+            return true
+        }
+    }
+    false
+}
+
+// Takes out of `row` what needs a page of `lost`. Answers whether anything is left to serve.
+fn spare_revision(mut row: Revision, lost: Map[Inline[u8, 32], bool]) -> bool {
+    if loses(row.component, lost) {
+        row.component = []
+    }
+    let mut members: List[Blob] = []
+    for page in row.members {
+        if !map.contains(lost, page.0) {
+            list.push(mut members, page)
+        }
+    }
+    row.members = take members
+    let torn = if let Some((_, _, _, _, _, image)) = view row.output {
+        loses(image.1, lost)
+    } else {
+        false
+    }
+    if torn {
+        row.output = None
+    }
+    match replace(mut row.pages, NoPages) {
+        NoPages => {},
+        RegionPages(take pages) => {
+            let mut whole = true
+            for table in view pages.tables {
+                whole = whole && !loses(table, lost)
+            }
+            if whole {
+                row.pages = RegionPages(take pages)
+            } else {
+                row.members = []
+            }
+        },
+        TestPrograms(take programs) => {
+            let mut kept: List[TestProgram] = []
+            for take found in programs {
+                let mut program = take found
+                if loses(program.base, lost) {
+                    continue
+                }
+                if let Some((table, image)) = program.image {
+                    if loses([table, image], lost) {
+                        program.image = None
+                    }
+                }
+                let mut pages: List[CodePage] = []
+                for page in program.pages {
+                    if !map.contains(lost, page.0.0) {
+                        list.push(mut pages, page)
+                    }
+                }
+                program.pages = take pages
+                list.push(mut kept, take program)
+            }
+            if !list.is_empty(kept) {
+                row.pages = TestPrograms(take kept)
+            }
+        },
+    }
+    let paged = if let NoPages = view row.pages {
+        false
+    } else {
+        true
+    }
+    paged
+        || option.is_some(view row.output)
+        || option.is_some(view row.accepted)
+        || !list.is_empty(row.component)
+        || !list.is_empty(row.members)
+}
+
+// Takes the damaged pages `bad` out of the history, with only what needs them. Another command may
+// have saved them again since `snapshot` was opened, so the writer's lock decides which still are.
+fn hbin_reject(store: self_host.BuildCache, mut snapshot: Hbin, bad: List[Blob]) waits {
+    for blob in bad {
+        hbin_forget(mut snapshot.index, blob)
+    }
     if store.lent {
         return
     }
@@ -638,19 +744,60 @@ fn hbin_reject(store: self_host.BuildCache, generation: u64, blob: Blob) waits {
     let Ok(mut writer) = hbin_lock(dir) else {
         return
     }
-    if writer.index.generation != generation || hbin_address(writer.index, blob) == None {
+    let mut lost: Map[Inline[u8, 32], bool] = map.new()
+    for blob in bad {
+        if hbin_address(writer.index, blob) != None && option.is_none(hbin_get(mut writer, blob)) {
+            map.insert(mut lost, blob.0, true)
+        }
+    }
+    if map.is_empty(lost) {
         return
     }
     let mut timed = compile_stats.sections(false)
+    let mut live: HbinLive = map.new()
+    let mut encoded: Bytes = []
+    if let Sealed(_) = view writer.index.manifest {
+        let (shard, take saved) = hbin_revisions(store, writer.index, false, mut timed)
+        let mut rows: List[Revision] = []
+        let mut used = 0u64
+        for take found in saved {
+            let mut row = take found
+            if spare_revision(mut row, lost) {
+                used = int.saturating_add(used, charge_revision(mut live, row))
+                list.push(mut rows, take row)
+            }
+        }
+        if !list.is_empty(rows) {
+            let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
+            let index = (used, shard, take rows)
+            if result.is_err(std.codec.encode(codec, mut encoded, index)) {
+                return
+            }
+        }
+    } else {
+        for i in 0u64 .. list.len(writer.index.table) / HBIN_STRIDE {
+            let at = i * HBIN_STRIDE
+            if list.word_le(writer.index.table, at + 32) == 0u64 {
+                continue
+            }
+            let hash: Option[
+                Inline[u8, 32],
+            ] = inline.from_bytes(list.slice(writer.index.table, at, at + 32))
+            let page = option.unwrap(hash)
+            if !map.contains(lost, page) {
+                map.insert(mut live, page, list.word_le(writer.index.table, at + 40))
+            }
+        }
+    }
     let _ = hbin_commit(
         dir,
         store.master,
         mut writer,
-        map.new(),
+        live,
         map.new(),
         None,
         [],
-        [],
+        encoded,
         mut timed,
     )
 }

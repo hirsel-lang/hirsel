@@ -743,6 +743,7 @@ pub opaque type ResidentCompiler {
     retired: List[(SourceRequest, check.Checked, native.Session)],
     edits: u64,
     unsaved: Option[UnsavedBuild],
+    settling: Option[prepared_run.Settlement],
 }
 
 // A build whose executable is saved and whose checks and code are only in this process.
@@ -801,6 +802,7 @@ pub fn resident_compiler() -> ResidentCompiler {
         retired: [],
         edits: 0,
         unsaved: None,
+        settling: None,
     )
 }
 
@@ -812,6 +814,7 @@ pub fn invalidate(mut hot: ResidentCompiler) {
     hot.retired = []
     hot.edits = 0
     hot.unsaved = None
+    hot.settling = None
 }
 
 fn rotate(mut hot: ResidentCompiler) {
@@ -841,7 +844,9 @@ pub fn save_build(
     defer: bool,
     background: bool,
     take checks: Option[prepared_run.PreparedRevision],
+    take slot: Option[prepared_run.Reservation],
     store: self_host.BuildCache,
+    mut reader: Option[prepared_run.Hbin],
     identity: Bytes,
     root: String,
     take artifact: Option[prepared_run.ArtifactInfo],
@@ -886,6 +891,7 @@ pub fn save_build(
     } else if background {
         prepared_run.send_revision(
             store,
+            mut reader,
             identity,
             root,
             take artifact,
@@ -893,6 +899,7 @@ pub fn save_build(
             take saved,
             take component,
             take checks,
+            take slot,
             mut flight,
             mut notes,
             mut timed,
@@ -976,7 +983,7 @@ pub fn unsettled(hot: ResidentCompiler) -> Option[u64] {
         return None
     }
     Some(
-        if due.large {
+        if due.large || option.is_some(view hot.settling) {
             0
         } else {
             QUIET_MS
@@ -993,39 +1000,61 @@ pub fn unsettled_directory(hot: ResidentCompiler) -> Option[Dir] {
 /// Saves what the last build left only in memory, so that a build in another process goes on
 /// from it.
 pub fn settle_resident(mut hot: ResidentCompiler, mut notes: String) waits {
-    let Some(take unsaved) = replace(mut hot.unsaved, None) else {
-        return
+    while settle_resident_step(mut hot, mut notes) {}
+}
+
+/// Does one part of `settle_resident`, and answers whether another is left. A request may come
+/// between two parts. The next build discards what is not saved by then.
+pub fn settle_resident_step(mut hot: ResidentCompiler, mut notes: String) -> bool waits {
+    let ours = if let (Some(due), Some(held)) = (view hot.unsaved, view hot.images.build) {
+        held.identity == due.identity
+    } else {
+        false
     }
-    let mut due = take unsaved
-    let Some(held) = view hot.images.build else {
-        return
+    if !ours {
+        hot.unsaved = None
+        hot.settling = None
+        return false
     }
-    if held.identity != due.identity {
-        return
+    let Some(take going) = replace(mut hot.settling, None) else {
+        hot.settling = begin_settling(hot)
+        return option.is_some(view hot.settling)
     }
-    let last = view hot.program.checkpoint
-    let checks = if let Some(
-        take key,
-    ) = replace(
-        mut due.checks,
-        None,
-    ) && due.rechecked && last.build == due.build && !list.is_empty(last.proofs) {
-        Some((take key, clone(last)))
+    let mut save = take going
+    let sent = if let Some(held) = view hot.images.build {
+        prepared_run.settle_step(mut save, held.members.pages, mut notes)
     } else {
         None
     }
-    let sent = prepared_run.settle_build(
+    let Some(take done) = take sent else {
+        hot.settling = Some(take save)
+        return true
+    }
+    hot.unsaved = None
+    let mut tiers: List[build_report.Tier] = []
+    prepared_run.report_save(take done, mut notes, mut tiers)
+    false
+}
+
+fn begin_settling(hot: ResidentCompiler) -> Option[prepared_run.Settlement] waits {
+    let due = view hot.unsaved?
+    let held = view hot.images.build?
+    let last = view hot.program.checkpoint
+    let checks = if let Some(
+        key,
+    ) = view due.checks && due.rechecked && last.build == due.build && !list.is_empty(last.proofs) {
+        Some((clone(key), clone(last)))
+    } else {
+        None
+    }
+    Some(prepared_run.begin_settlement(
         due.store,
         due.identity,
         due.root,
         due.guard,
         take checks,
         clone(held.lowering),
-        held.members.pages,
-        mut notes,
-    )
-    let mut tiers: List[build_report.Tier] = []
-    prepared_run.report_save(take sent, mut notes, mut tiers)
+    ))
 }
 
 fn flush_image(
@@ -1048,14 +1077,17 @@ fn flush_image(
         upload_pages(take upload, mut notes, mut traffic)
     }
     let mut timed = compile_stats.sections(false)
+    let mut reader = prepared_run.history_reader(store)
     prepared_run.send_revision(
         store,
+        mut reader,
         identity,
         root,
         take artifact,
         image,
         take saved,
         take component,
+        None,
         None,
         mut flight,
         mut notes,
@@ -1720,6 +1752,8 @@ fn compile_input(
         return Failed(65, "hirsel: --code-store: cannot establish a trusted revision key")
     }
     let mut history: List[prepared_run.Revision] = []
+    // The one history that this request reads and names pages of.
+    let mut snapshot: Option[prepared_run.Hbin] = None
     let mut sections = replace(mut shared.sections, compile_stats.sections(observe))
     let proofs = if instance_limit == None
         && (checking || !tests && option.is_some(view revision)) {
@@ -1770,7 +1804,8 @@ fn compile_input(
             // anything there has a key to compare.
             let leaves = write_cache || retains
             if !leaves {
-                history = prepared_run.revisions(store, identity, 0, mut sections)
+                snapshot = prepared_run.open_history(store, "request", mut sections)
+                history = prepared_run.history_revisions(store, snapshot, identity, 0, mut sections)
             }
             if leaves || !list.is_empty(history) || asks_release(cache) {
                 let artifact = prepared_run.artifact_key(
@@ -1829,6 +1864,9 @@ fn compile_input(
                 }
             }
             if store.shared && write_cache {
+                if let Some(want) = view exact && option.is_none(view retained) {
+                    prepared_run.await_publication(store, identity, want)
+                }
                 prepared_run.previous_publication(
                     store,
                     identity,
@@ -1839,14 +1877,21 @@ fn compile_input(
                 )
             }
             if leaves && option.is_none(view retained) {
-                history = prepared_run.revisions(store, identity, 0, mut sections)
+                snapshot = prepared_run.open_history(store, "request", mut sections)
+                history = prepared_run.history_revisions(store, snapshot, identity, 0, mut sections)
             }
             if let Some(want) = view exact {
                 let kept = list.len(history)
                 let cached = if option.is_some(view retained) {
                     replace(mut retained, None)
                 } else {
-                    prepared_run.exact_artifact(store, mut history, want, mut sections)
+                    prepared_run.exact_artifact(
+                        store,
+                        mut snapshot,
+                        mut history,
+                        want,
+                        mut sections,
+                    )
                 }
                 let found = option.is_some(view cached)
                 let mut local_hit = false
@@ -1994,6 +2039,7 @@ fn compile_input(
                             mut saved,
                             tools,
                             store,
+                            mut snapshot,
                             identity,
                             history,
                             cache,
@@ -2190,14 +2236,25 @@ fn compile_input(
             ) = replace(mut held.images.build, None) && saved.identity == identity {
                 prior = Some(take saved)
             }
+            held.settling = None
         }
     }
     let retained = !list.is_empty(last.proofs)
-    if let (
-        Some(store),
-        Some(identity),
-    ) = (view storage, view proofs) && checking && !retained && !shared.loaded {
-        history = prepared_run.revisions(store, identity, OTHER_CHECKS, mut stats.sections)
+    let reads_checks = checking && !retained && !shared.loaded
+    if let (Some(store), Some(identity)) = (view storage, view proofs) {
+        if option.is_none(view snapshot)
+            && (reads_checks || !checking && option.is_none(view prior)) {
+            snapshot = prepared_run.open_history(store, "checks", mut stats.sections)
+        }
+        if reads_checks {
+            history = prepared_run.history_revisions(
+                store,
+                snapshot,
+                identity,
+                OTHER_CHECKS,
+                mut stats.sections,
+            )
+        }
     }
     // The store loads body pages for the requested outline. A production read cannot
     // supply the pages for a saved test closure.
@@ -2213,11 +2270,13 @@ fn compile_input(
         view storage,
         view proofs,
     ) && !resume && list.is_empty(last.proofs) && build != None && list.is_empty(m.faults) {
+        prepared_run.swap_reader(mut held_check, mut snapshot)
         if let Some(
             take cp,
         ) = prepared_run.last_build_check(store, identity, mut held_check, mut stats) {
             last = take cp
         }
+        prepared_run.swap_reader(mut held_check, mut snapshot)
         compile_stats.lap(mut stats, compile_stats.PROOF_READ, 0)
     }
     let mut proving = if !provable || !list.is_empty(m.faults) {
@@ -2229,7 +2288,7 @@ fn compile_input(
         || option.is_some(view remote)
         || !list.is_empty(history)
         || !list.is_empty(last.proofs)
-        || saved_checks(storage, proofs, mut stats.sections) {
+        || saved_checks(storage, snapshot, proofs, mut stats.sections) {
         KeyedProofs
     } else {
         NoProofs
@@ -2260,13 +2319,29 @@ fn compile_input(
             let (
                 pos,
                 take code,
-            ) = prepared_run.prior_code(store, history, root_hex, next, mut stats.sections)
+            ) = prepared_run.prior_code(
+                store,
+                mut snapshot,
+                history,
+                root_hex,
+                next,
+                mut stats.sections,
+            )
             chosen = Some(pos)
             saved = take code
         }
         (chosen, prepared_run.CheckpointRevision(take last, take saved, []))
     } else if let Some(store) = view storage {
-        prepared_run.prior_revision(store, history, proofs, checking, root_hex, next, mut stats)
+        prepared_run.prior_revision(
+            store,
+            mut snapshot,
+            history,
+            proofs,
+            checking,
+            root_hex,
+            next,
+            mut stats,
+        )
     } else if let (Some(from), Some((_, identity))) = (lent, view revision) {
         let (
             take members,
@@ -2370,10 +2445,11 @@ fn compile_input(
     let deferred = if checking && incremental {
         list.filled(list.len(checkpoint.proofs), true)
     } else if let Some(store) = view storage && !resume && !checking {
-        prepared_run.deferred_index(store, history, chosen_rev, guard)
+        prepared_run.deferred_index(store, mut snapshot, history, chosen_rev, guard)
     } else {
         native.deferred_bodies(lowering)
     }
+    prepared_run.swap_reader(mut held_check, mut snapshot)
     if let Some(store) = view storage && !resume && !checking {
         if !prepared_run.ready_proofs(
             store,
@@ -2384,7 +2460,7 @@ fn compile_input(
             mut stats.sections,
         ) {
             checkpoint = check.no_checkpoint()
-            held_check = prepared_run.no_held_check()
+            prepared_run.drop_check(mut held_check)
         }
         compile_stats.lap(mut stats, compile_stats.PROOF_READ, 0)
     }
@@ -2430,7 +2506,7 @@ fn compile_input(
                         mut stats.sections,
                     ) {
                         checkpoint = check.no_checkpoint()
-                        held_check = prepared_run.no_held_check()
+                        prepared_run.drop_check(mut held_check)
                     }
                 }
                 compile_stats.lap(mut stats, compile_stats.PROOF_READ, 0)
@@ -2680,17 +2756,13 @@ fn compile_input(
     if revision != None {
         at = native.clock_ns()
     }
-    let mut build_reader = if let Some(store) = view storage && !resume && !list.is_empty(history) {
-        prepared_run.history_reader(store)
-    } else {
-        None
-    }
+    prepared_run.swap_reader(mut held_check, mut snapshot)
     if revision != None {
         if let Some(store) = view storage && !resume {
             let mut timed = replace(mut checked.stats.sections, compile_stats.sections(false))
             lowering = prepared_run.saved_lowering_with(
                 store,
-                mut build_reader,
+                mut snapshot,
                 history,
                 chosen_rev,
                 guard,
@@ -2699,13 +2771,7 @@ fn compile_input(
             let (
                 take members,
                 take pages,
-            ) = prepared_run.prior_members_with(
-                store,
-                mut build_reader,
-                history,
-                chosen_rev,
-                mut timed,
-            )
+            ) = prepared_run.prior_members_with(store, mut snapshot, history, chosen_rev, mut timed)
             previous = take members
             loaded = take pages
             // A resident writer may have published only the executable. That row
@@ -2741,7 +2807,13 @@ fn compile_input(
         } else if let Some(store) = view storage {
             native
                 .Unverified(option.unwrap_or(
-                prepared_run.previous_image(store, mut build_reader, history, lowering),
+                prepared_run.previous_image(
+                    store,
+                    mut snapshot,
+                    history,
+                    lowering,
+                    mut checked.stats.sections,
+                ),
                 [],
             ))
         } else {
@@ -2750,7 +2822,7 @@ fn compile_input(
     } else {
         native.Unverified([])
     }
-    drop(take build_reader)
+    prepared_run.swap_reader(mut held_check, mut snapshot)
     drop(take history)
     if let Some(
         plan,
@@ -3209,6 +3281,12 @@ fn compile_input(
                     native.lap(mut at, mut facts_ns)
                     let background = store.shared && may_defer
                     let defer_save = retain && background
+                    prepared_run.swap_reader(mut held_check, mut snapshot)
+                    let slot = if background && !defer_save {
+                        Some(prepared_run.reserve_build(store, identity, artifact))
+                    } else {
+                        None
+                    }
                     let mut publication: Option[PendingPublication] = None
                     if let Some((take depot, take program)) = take remote {
                         let pages = if retain {
@@ -3216,7 +3294,7 @@ fn compile_input(
                         } else if background {
                             clone(members.pages)
                         } else {
-                            prepared_run.whole_pages(store, members)
+                            prepared_run.whole_pages(store, mut snapshot, members)
                         }
                         if background {
                             let made = PendingPublication(
@@ -3294,13 +3372,18 @@ fn compile_input(
                     let facts = if retain {
                         prepared_run.UncheckedRevision
                     } else if let Some(checks) = view proofs && !list.is_empty(checkpoint.proofs) {
-                        prepared_run.keep_build_check(
+                        prepared_run.keep_checks(
                             store,
+                            mut snapshot,
                             checks,
                             replace(mut checkpoint, check.no_checkpoint()),
                             take held_check,
                             take saved_lowering,
-                            counts.rechecked,
+                            if !background || prepared_run.has_place(slot) {
+                                counts.rechecked
+                            } else {
+                                0
+                            },
                             background,
                             mut staged,
                             mut counts.notes,
@@ -3322,7 +3405,9 @@ fn compile_input(
                         defer_save,
                         background,
                         take staged,
+                        take slot,
                         store,
+                        mut snapshot,
                         identity,
                         root_hex,
                         take artifact,
@@ -3497,13 +3582,14 @@ fn hold_build(
 // Whether a check of this member, or of another that could serve it, saved its proofs.
 fn saved_checks(
     storage: Option[self_host.BuildCache],
+    reader: Option[prepared_run.Hbin],
     proofs: Option[Bytes],
     mut timed: compile_stats.Sections,
 ) -> bool waits {
     let (Some(store), Some(identity)) = (view storage, view proofs) else {
         return false
     }
-    !list.is_empty(prepared_run.revisions(store, identity, OTHER_CHECKS, mut timed))
+    !list.is_empty(prepared_run.history_revisions(store, reader, identity, OTHER_CHECKS, mut timed))
 }
 
 // A frame past the ceiling is the program's to change, so it is a refusal and not a failure of the

@@ -1845,9 +1845,12 @@ pub fn member_pages(code: native.Session, loaded: List[CodePage]) -> MemberPages
 }
 
 /// The bytes of all of `pages` that can be read.
-pub fn whole_pages(store: self_host.BuildCache, pages: MemberPages) -> List[Bytes] waits {
+pub fn whole_pages(
+    store: self_host.BuildCache,
+    mut reader: Option[Hbin],
+    pages: MemberPages,
+) -> List[Bytes] waits {
     let mut out = clone(pages.pages)
-    let mut reader = history_reader(store)
     for page in pages.old {
         if let Some(take raw) = history_object(store, mut reader, page.0) {
             list.push(mut out, take raw)
@@ -1915,7 +1918,7 @@ fn history_object(
     }
     let data = hbin_get(mut snapshot, ref)
     if option.is_none(view data) && hbin_address(snapshot.index, ref) != None {
-        hbin_reject(store, snapshot.index.generation, ref)
+        hbin_reject(store, mut snapshot, [ref])
     }
     reader = Some(take snapshot)
     take data
@@ -2280,11 +2283,6 @@ fn verify_image(data: Bytes, sums: List[u32]) -> u64 {
     bad_chunk(data, sums, 0, 1)
 }
 
-fn read_image(store: self_host.BuildCache, image: ImageRef) -> Option[Bytes] waits {
-    let mut reader = history_reader(store)
-    read_image_with(store, mut reader, image)
-}
-
 fn read_image_with(
     store: self_host.BuildCache,
     mut reader: Option[Hbin],
@@ -2303,9 +2301,15 @@ fn read_image_with(
     if let Some(mut snapshot) = reader {
         let runs = image_runs(snapshot.index, chunks)?
         let data = read_runs(mut snapshot, runs, total)?
-        let bad = verify_image(data, checksums)
-        if bad < list.len(chunks) {
-            hbin_reject(store, snapshot.index.generation, chunks[bad])
+        let mut at = verify_image(data, checksums)
+        if at < list.len(chunks) {
+            // Images share chunks, so one that stayed would be named again by the next save.
+            let mut bad: List[Blob] = []
+            while at < list.len(chunks) {
+                list.push(mut bad, chunks[at])
+                at = bad_chunk(data, checksums, at + 1, 1)
+            }
+            hbin_reject(store, mut snapshot, bad)
             return None
         }
         return Some(take data)
@@ -2353,11 +2357,6 @@ fn add_image(full: Option[Blob], image: Bytes) -> ImageRef {
     }
     let root = image_root(chunks)
     (full, take chunks, root, take checksums)
-}
-
-fn read_pages(store: self_host.BuildCache, pages: List[Blob]) -> Option[Bytes] waits {
-    let mut reader = history_reader(store)
-    history_pages(store, mut reader, pages)
 }
 
 type PageRead {
@@ -2458,7 +2457,7 @@ fn read_table_pages(
         let (end, size) = page_run(reads, first)
         let base = reads[first].off
         let Some(take run) = hbin_read(mut snapshot.file, base, size) else {
-            hbin_reject(store, snapshot.index.generation, pages[reads[first].index])
+            hbin_reject(store, mut snapshot, [pages[reads[first].index]])
             return None
         }
         for i in first .. end {
@@ -2487,7 +2486,11 @@ fn read_table_pages(
         },
     )
     if !list.is_empty(bad) {
-        hbin_reject(store, snapshot.index.generation, pages[bad[0]])
+        let mut damaged: List[Blob] = []
+        for i in bad {
+            list.push(mut damaged, pages[i])
+        }
+        hbin_reject(store, mut snapshot, damaged)
         return None
     }
     Some(take data)
@@ -2654,7 +2657,8 @@ pub fn revisions(
     history_revisions(store, reader, identity, others, mut timed)
 }
 
-fn history_revisions(
+/// `revisions` of a history that is open already.
+pub fn history_revisions(
     store: self_host.BuildCache,
     reader: Option[Hbin],
     identity: Bytes,
@@ -2680,26 +2684,44 @@ pub fn previous_image(
     mut reader: Option[Hbin],
     history: List[Revision],
     facts: native.Lowering,
+    mut timed: compile_stats.Sections,
 ) -> Option[Bytes] waits {
     let digest = native.previous_digest(facts)?
-    for row in history {
-        if let Some((_, _, _, _, _, image)) = view row.output {
+    compile_stats.enter(mut timed)
+    let mut found: Option[Bytes] = None
+    for named in [true, false] {
+        for row in history {
+            let Some((_, _, _, _, _, image)) = view row.output else {
+                continue
+            }
+            // A name spares the reads of the images that nobody named.
             if let Some(full) = image.0 {
-                if cache_auth.inline32_to_bytes(full.0) == digest {
-                    return read_image_with(store, mut reader, image)
+                if !named || cache_auth.inline32_to_bytes(full.0) != digest {
+                    continue
                 }
-            } else if let Some(take raw) = read_image_with(store, mut reader, image) {
-                if cache_auth.inline32_to_bytes(std.sha256.hash(raw)) == digest {
-                    return Some(take raw)
-                }
+            } else if named {
+                continue
+            }
+            let Some(take raw) = read_image_with(store, mut reader, image) else {
+                continue
+            }
+            compile_stats.handled(mut timed, 1, list.len(raw))
+            if named || cache_auth.inline32_to_bytes(std.sha256.hash(raw)) == digest {
+                found = Some(take raw)
+                break
             }
         }
+        if option.is_some(view found) {
+            break
+        }
     }
-    None
+    compile_stats.leave(mut timed, "image_read")
+    take found
 }
 
 pub fn exact_artifact(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     mut rows: List[Revision],
     key: Bytes,
     mut timed: compile_stats.Sections,
@@ -2709,7 +2731,7 @@ pub fn exact_artifact(
             (saved, runtime, reach, read, objects, image),
         ) = view rows[i].output && saved == key {
             compile_stats.enter(mut timed)
-            let found = read_image(store, image)
+            let found = read_image_with(store, mut reader, image)
             if let Some(binary) = view found {
                 compile_stats.handled(mut timed, 1, list.len(binary))
             }
@@ -3096,6 +3118,7 @@ pub fn saved_lowering_with(
 
 pub fn prior_check_revision(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     rows: List[Revision],
     root: String,
     next: check.Checkpoint,
@@ -3106,7 +3129,6 @@ pub fn prior_check_revision(
         return (None, UncheckedRevision)
     }
     compile_stats.enter(mut stats.sections)
-    let mut reader = history_reader(store)
     let chosen = nearest(store, mut reader, rows, root, next, mut stats.sections)
     compile_stats.leave(mut stats.sections, "body_hash_read")
     let row = view rows[chosen]
@@ -3243,10 +3265,14 @@ fn code_parts(
             std.sha256.hash(raw) == wanted[index].0.0
         },
     )
-    for i in bad {
-        let index = reads[i].index
-        hbin_reject(store, snapshot.index.generation, wanted[index].0)
-        parts[index] = None
+    if !list.is_empty(bad) {
+        let mut damaged: List[Blob] = []
+        for i in bad {
+            let index = reads[i].index
+            list.push(mut damaged, wanted[index].0)
+            parts[index] = None
+        }
+        hbin_reject(store, mut snapshot, damaged)
     }
     take parts
 }
@@ -3609,6 +3635,7 @@ fn add_lowering(
 // and layout are demanded by code generation after the check has succeeded.
 pub fn deferred_index(
     store: self_host.BuildCache,
+    mut reader: Option[Hbin],
     rows: List[Revision],
     chosen: Option[u64],
     guard: Inline[u32, 8],
@@ -3620,7 +3647,7 @@ pub fn deferred_index(
         pages,
     ) = view rows[i].pages && pages.guard == guard && !list.is_empty(pages.tables[DEFERRED]) {
         let bitmap: std.codec.Codec[List[bool]] = std.codec.of()
-        let Some(take bits) = read_pages(store, pages.tables[DEFERRED]) else {
+        let Some(take bits) = history_pages(store, mut reader, pages.tables[DEFERRED]) else {
             return []
         }
         if let Ok(take flags) = std.codec.decode(bitmap, bits) {
