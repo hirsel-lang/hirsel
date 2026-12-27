@@ -119,14 +119,15 @@ type Env {
 
 /// What one launch does: everything, only the part that must not hold a machine's timing lock,
 /// or only the timed part.
-type Phase: key = Whole | Prepare | Measure
+type Phase: key = Whole | Prepare | Measure | Profile
 
 type Options {
     phase: Phase,
     bundle: String,
     external: List[String],
     rows: List[String],
-    baseline: Option[String]
+    baseline: Option[String],
+    profile_bin: Option[String]
 }
 
 /// A workload, the directory that holds its files, and their digest once it is selected.
@@ -149,6 +150,7 @@ fn options(argv: List[String]) -> Result[Options, String] {
     let mut external: List[String] = list.new()
     let mut rows: List[String] = list.new()
     let mut baseline: Option[String] = None
+    let mut profile_bin: Option[String] = None
     let mut phase: Phase = Whole
     let mut i = 3u64
     while i < list.len(argv) {
@@ -166,8 +168,11 @@ fn options(argv: List[String]) -> Result[Options, String] {
             phase = match v {
                 "prepare" => Prepare,
                 "measure" => Measure,
+                "profile" => Profile,
                 _ => return Error("unknown phase \(v)"),
             }
+        } else if argv[i] == "--profile-bin" {
+            profile_bin = Some(v)
         } else {
             return Error("unknown option \(argv[i])")
         }
@@ -179,6 +184,7 @@ fn options(argv: List[String]) -> Result[Options, String] {
         external: external,
         rows: rows,
         baseline: baseline,
+        profile_bin: profile_bin,
     ))
 }
 
@@ -865,6 +871,128 @@ fn measure(
     out
 }
 
+fn profile_target(argv: List[String]) -> Option[(String, List[String])] {
+    let mut at = 0u64
+    if list.len(argv) >= 3u64 && argv[0] == "taskset" && argv[1] == "-c" {
+        at = 3u64
+    }
+    if at >= list.len(argv) {
+        return None
+    }
+    Some((clone(argv[at]), list.slice(argv, at + 1u64, list.len(argv))))
+}
+
+fn profile_row(
+    env: Env,
+    o: Options,
+    row: workload.Row,
+    work: String,
+    vars: List[(String, String)],
+) -> Result[String, String] waits {
+    let Some(profile_bin) = o.profile_bin else {
+        return Error("profile bin was not supplied")
+    }
+    for arm in row.arms {
+        if arm.engine != "hirsel" {
+            continue
+        }
+        let argv = workload.fill(arm.argv, vars)
+        let pinned_cpu = if list.len(argv) >= 3u64 && argv[0] == "taskset" && argv[1] == "-c" {
+            Some(clone(argv[2]))
+        } else {
+            None
+        }
+        let Some((binary, args)) = profile_target(argv) else {
+            return Error("Hirsel engine has no profileable executable")
+        }
+        let profile = "\(work)/\(row.id).hprof"
+        let mut command: List[String] = match pinned_cpu {
+            Some(cpu) => ["taskset", "-c", cpu, clone(profile_bin)],
+            None => [clone(profile_bin)],
+        }
+        for arg in [
+            "prof",
+            "exec",
+            binary,
+            "--duration",
+            "3",
+            "--out",
+            clone(profile),
+            "--pmu",
+            "cycles,instructions",
+            "--",
+        ] {
+            list.push(mut command, clone(arg))
+        }
+        let mut skip = 0u64
+        for arg in args {
+            if skip > 0u64 {
+                skip -= 1u64
+                continue
+            }
+            if arg == "--perf-fifo" {
+                skip = 2u64
+                continue
+            }
+            list.push(mut command, clone(arg))
+        }
+        let _ = launch(env, work, "\(work)/.runner", unwatched(), None, command, 0u64, 30u64)
+            ?=> |why| "hirsel prof exec: \(why)"
+        let top: List[
+            String,
+        ] = [
+            clone(profile_bin),
+            "prof",
+            "top",
+            clone(profile),
+            "--by",
+            "self",
+            "--limit",
+            "100000",
+            "--json",
+        ]
+        let (
+            json,
+            _,
+        ) = launch(env, work, "\(work)/.runner", unwatched(), None, top, 0u64, 30u64)
+            ?=> |why| "hirsel prof top: \(why)"
+        return Ok(json)
+    }
+    Error("workload has no Hirsel engine")
+}
+
+fn profile_run(
+    env: Env,
+    o: Options,
+    found: List[Found],
+    runs: String,
+) -> Result[Option[judge.Report], String] waits {
+    for f in found {
+        for row in selected(o, f) {
+            let work = "\(runs)/\(f.w.id)"
+            let mut vars = variables(o, f, work)
+            if let Ok(status) = read(env, "/proc/self/status", 65536u64) {
+                if let Some(allowed) = proc_field(status, "Cpus_allowed_list") {
+                    let group = option.unwrap_or(
+                        string.find(allowed, 0, ","),
+                        string.byte_len(allowed),
+                    )
+                    let range = option.unwrap_or(string.find(allowed, 0, "-"), group)
+                    list.push(
+                        mut vars,
+                        ("cpu", string.from(string.slice(allowed, 0, std.order.min(group, range)))),
+                    )
+                }
+            }
+            match profile_row(env, clone(o), row, work, vars) {
+                Ok(json) => save(env, work, "profile.json", json)?,
+                Error(why) => note(env, "\(f.w.id)/\(row.id): profile unavailable: \(why)"),
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Removes a finished sample's files. What stays is cleared before the next run.
 fn cleared(env: Env, path: String) waits {
     if let Error(e) = std.dir.remove_all(env.root, below(path)) {
@@ -1158,7 +1286,7 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
         return Error("no row matches \(line(o.rows))")
     }
     let runs = "\(o.bundle)/work/runs"
-    if o.phase == Measure {
+    if o.phase == Measure || o.phase == Profile {
         if let Some(why) = unprepared(env, o, b, found, runs) {
             return Error("\(why); run the same selection with --prepare first")
         }
@@ -1178,6 +1306,9 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
         } else {
             Error("a selected row is not ready to measure")
         }
+    }
+    if o.phase == Profile {
+        return profile_run(env, o, found, runs)
     }
     let host_is = machine(env)?
     let here = judge.setting(host_is)
