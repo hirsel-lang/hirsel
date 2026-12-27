@@ -598,6 +598,7 @@ static uint8_t op21_policy_check(Word ctx, Word cfg, Word out_unused) {
     // Op 1 and 16..20 reject tags 7, 8, 9, 11, 12; op 6 accepts 11 (field), 12 (text), 25.
     assert(!hirsel_core_place_reply(1, "\x07", 1) && !hirsel_core_place_reply(1, "\x0c", 1));
     assert(!hirsel_core_place_reply(16, "\x07", 1) && !hirsel_core_place_reply(20, "\x0b", 1));
+    assert(hirsel_core_place_reply(16, "\x1a", 1) && !hirsel_core_place_reply(18, "\x1a", 1));
     assert(hirsel_core_place_reply(6, "\x00\x01", 2) && hirsel_core_place_reply(6, "\x19", 1));
     assert(!hirsel_core_place_reply(6, "\x07", 1) && !hirsel_core_place_reply(6, "\x08", 1));
     // resolve_cut (op 7) takes every fork refusal: 13 to 26, but no tag above them.

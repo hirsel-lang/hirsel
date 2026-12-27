@@ -491,16 +491,19 @@ of the manager. It receives each connection's `runner.FrontConsult` and
 answers with a `runner.WireDecision`. Its `instance` and `rights` must match a
 `places.grant` on the open publication, or the host closes the connection. A
 new publication needs a new grant. The host asks again after it has started a
-sleeping Place, with the same credential, and again while the connection stays
-open, with `credential: None`. Recognise the later requests by
+sleeping Place, with the same credential, and again while the connection
+stays open, with `credential: None`. Recognise the later requests by
 `challenge.peer.connection` and `challenge.owner`. Refusing one closes the
-connection. Use
-`places.endpoint(p, generation, birth)` on the owning manager to check the current
-binding. `Private` means there is no open service. `Unavailable` means
-the binding could not be verified. Only
-`Bound(origin, publication, activation, surface)` identifies a usable
-site. Check the activation and surface before use and resolve again after
-a restart or cutover. A WireOnly surface cannot serve browser assets.
+connection. The manager also registers `runner.on_front_policy`, because
+`places.end` completes only after that handler has committed the end in the
+manager's Store. The host answers `places.expose` with `NoFrontPolicy` when
+the manager's release has no such handler. Use `places.endpoint(p,
+generation, birth)` on the owning manager to check the current binding.
+`Private` means there is no open service. `Unavailable` means the binding
+could not be verified. Only `Bound(origin, publication, activation,
+surface)` identifies a usable site. Check the activation and surface before
+use and resolve again after a restart or cutover.
+A WireOnly surface cannot serve browser assets.
 
 For a bound BrowserAssets surface, the installation owner uses a
 key-authenticated operator connection and a live session with consent

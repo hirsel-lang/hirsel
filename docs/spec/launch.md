@@ -4539,7 +4539,12 @@ return channel. It never signals a Place, stops a pool or shuts down a shared
 carrier for this purpose. The origin answers only after abort. The launcher
 retains issued receipts for redelivery until reconciled. Catalog can record
 one stopped owner after every side for that owner has acknowledged. Completion
-also requires the durable policy commit. Withdrawal, a process exit, an empty
+also requires the durable policy commit. That is the success answer of the
+issuer's `runner.on_front_policy` handler to this operation. A refusal, a
+malformed answer or an answer from another Place is no commit. The next end
+or status request for the operation sends the command again once the previous
+one has expired or the host has restarted. Removing the Place
+ends its writers and its publication without waiting for the end. Withdrawal, a process exit, an empty
 inventory after restart, local expiry and an application reply provide no such
 evidence. Missing receipts stay pending across restart. Missing or corrupt
 durable state refuses the query.
