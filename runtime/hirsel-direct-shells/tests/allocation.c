@@ -795,6 +795,7 @@ static void verify_extended_bins_and_slabs(void) {
             Allocation a = hirsel_core_alloc(ctx, NULL, n, 16, n, false, 0);
             assert(a.pointer && !((uintptr_t)a.pointer & 15));
             ((unsigned char *)a.pointer)[0] = 0x5a;
+            ((unsigned char *)a.pointer)[5000] = 0x5a;
             ((unsigned char *)a.pointer)[n - 1] = 0x5a;
             ptrs[i] = a.pointer;
         }
@@ -812,6 +813,7 @@ static void verify_extended_bins_and_slabs(void) {
             }
             assert(n > LARGEST_KEPT || matched);
             assert(((unsigned char *)a.pointer)[0] == 0);
+            assert(((unsigned char *)a.pointer)[5000] == 0);
             assert(((unsigned char *)a.pointer)[n - 1] == 0);
             reused[i] = a.pointer;
         }
