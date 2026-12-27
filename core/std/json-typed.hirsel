@@ -2682,12 +2682,11 @@ fn next_piece(
             return Ok(None)
         }
         let top = cursor.top - 1
-        let mut frame = cursor.frames[top]
         let action = step_write_frame(
             plan,
             binary,
             TYPED_DEPTH,
-            mut frame,
+            mut cursor.frames[top],
             mut cursor.state,
             mut piece,
             mut depth_at,
@@ -2696,7 +2695,6 @@ fn next_piece(
             cursor.top -= 1
             return Ok(Some(piece))
         }
-        cursor.frames[top] = frame
         if action == WRITE_STEP_EMIT {
             return Ok(Some(piece))
         }
@@ -2721,6 +2719,12 @@ fn measure_wire_value(
     binary: Bytes,
     mut offset: u64,
 ) -> Result[u64, TypedWriteError] noalloc {
+    if let Atom(op) = plan.shapes[plan.facts[root].form] {
+        let mut pos = offset
+        let n = piece_size(plan, binary, mut pos, Scalar(op))?
+        offset = pos
+        return Ok(n)
+    }
     let mut cursor = write_cursor(root)
     cursor.state.pos = offset
     let mut length: u64 = 0
@@ -2751,17 +2755,16 @@ fn piece_size(
         ),
         Scalar(op) => {
             if text_atom(op) {
-                let (lo, hi) = wire_text(binary, mut pos, true)?
-                json.glyphs.quoted_size(list.slice(binary, lo, hi), 0)
+                wire_quoted_size(binary, mut pos, 0)
             } else {
                 Ok(json.glyphs.scalar(plan.profile, op, binary, mut pos)?.len)
             }
         },
         TextBytes(lo, hi) => Ok(((hi - lo + 2) / 3) * 4 + 2),
         InteropKey(comma) => {
-            let (lo, hi) = wire_text(binary, mut pos, true)?
-            json.glyphs.quoted_size(
-                list.slice(binary, lo, hi),
+            wire_quoted_size(
+                binary,
+                mut pos,
                 if comma {
                     2
                 } else {
@@ -2953,16 +2956,44 @@ fn wire_text(
     mut pos: u64,
     validate: bool,
 ) -> Result[(u64, u64), TypedWriteError] noalloc {
+    let (lo, hi, _) = wire_quoted(binary, mut pos, validate)?
+    Ok((lo, hi))
+}
+
+fn wire_quoted(
+    binary: Bytes,
+    mut pos: u64,
+    validate: bool,
+) -> Result[(u64, u64, bool), TypedWriteError] noalloc {
     let n: u64 = int.widen(binary_read(codec.take_u32(binary, mut pos))?)
     let lo = pos
     binary_read(codec.need(binary, lo, n))?
-    if validate {
-        if let Error(e) = utf8.validate(list.slice(binary, lo, lo + n)) {
-            return Error(Binary(Utf8(lo + e.valid_up_to)))
+    let mut plain = n == 0
+    if validate && n != 0 {
+        let text = list.slice(binary, lo, lo + n)
+        let (ascii, clean) = json_scan.quoted_ascii(text)
+        if !ascii {
+            if let Error(e) = utf8.validate(text) {
+                return Error(Binary(Utf8(lo + e.valid_up_to)))
+            }
         }
+        plain = clean
     }
     pos += n
-    Ok((lo, pos))
+    Ok((lo, pos, plain))
+}
+
+fn wire_quoted_size(
+    binary: Bytes,
+    mut pos: u64,
+    punctuation: u64,
+) -> Result[u64, TypedWriteError] noalloc {
+    let (lo, hi, plain) = wire_quoted(binary, mut pos, true)?
+    if plain {
+        Ok(hi - lo + 2 + punctuation)
+    } else {
+        json.glyphs.quoted_size(list.slice(binary, lo, hi), punctuation)
+    }
 }
 
 fn stream_piece(
@@ -2976,16 +3007,16 @@ fn stream_piece(
     match piece {
         TextBytes(lo, hi) => Ok(stream_base64(list.slice(binary, lo, hi), mut chunk, flush)),
         Scalar(13u8) => {
-            let (lo, hi) = wire_text(binary, mut pos, true)?
-            Ok(stream_quoted(list.slice(binary, lo, hi), mut chunk, flush))
+            let (lo, hi, plain) = wire_quoted(binary, mut pos, true)?
+            Ok(stream_quoted(list.slice(binary, lo, hi), plain, mut chunk, flush))
         },
         InteropKey(comma) => {
-            let (lo, hi) = wire_text(binary, mut pos, true)?
+            let (lo, hi, plain) = wire_quoted(binary, mut pos, true)?
             if comma && !stream_byte(b',', mut chunk, flush) {
                 return Ok(false)
             }
             Ok(
-                stream_quoted(list.slice(binary, lo, hi), mut chunk, flush)
+                stream_quoted(list.slice(binary, lo, hi), plain, mut chunk, flush)
                     && stream_byte(b':', mut chunk, flush),
             )
         },
@@ -2997,7 +3028,7 @@ fn stream_piece(
                 return Ok(false)
             }
             Ok(
-                stream_quoted(string.as_bytes(fields[field].name), mut chunk, flush)
+                stream_quoted(string.as_bytes(fields[field].name), false, mut chunk, flush)
                     && stream_byte(b':', mut chunk, flush),
             )
         },
@@ -3008,7 +3039,7 @@ fn stream_piece(
             if count != 0 && !stream_byte(b'{', mut chunk, flush) {
                 return Ok(false)
             }
-            if !stream_quoted(string.as_bytes(variants[tag].name), mut chunk, flush) {
+            if !stream_quoted(string.as_bytes(variants[tag].name), false, mut chunk, flush) {
                 return Ok(false)
             }
             if count != 0 && !stream_byte(b':', mut chunk, flush) {
@@ -3016,26 +3047,21 @@ fn stream_piece(
             }
             Ok(count <= 1 || stream_byte(b'[', mut chunk, flush))
         },
-        One(..) | Two(..) | NullPiece | OutcomeKey(..) | Scalar(..) => {
-            // Only scalars and punctuation reach this arm. Even the longest
-            // finite f64 spelling fits in 25 bytes.
-            let mut glyphs: Inline[u8, 25] = [0; 25]
-            let mut n = 0u64
-            let mut measured = 0u64
-            let writer = TypedWriter(
-                emit: scoped fn(part: Output) {
-                    output_octets(
-                        part,
-                        scoped fn(x: u8) {
-                            glyphs[n] = x
-                            n += 1
-                        },
-                    )
-                },
-                pass: WriteMeasured,
-            )
-            render_piece(plan, binary, mut pos, piece, writer, mut measured)?
-            Ok(stream_run(bytebuf.view_inline(glyphs, 0, n), mut chunk, flush))
+        One(c) => Ok(stream_byte(c, mut chunk, flush)),
+        Two(a, b) => Ok(stream_byte(a, mut chunk, flush) && stream_byte(b, mut chunk, flush)),
+        NullPiece => Ok(stream_run(b"null", mut chunk, flush)),
+        OutcomeKey(ok) => Ok(stream_run(
+            if ok {
+                b"{\"ok\":"
+            } else {
+                b"{\"error\":"
+            },
+            mut chunk,
+            flush,
+        )),
+        Scalar(op) => {
+            let g = json.glyphs.scalar(plan.profile, op, binary, mut pos)?
+            Ok(stream_run(bytebuf.view_inline(g.data, 0, g.len), mut chunk, flush))
         },
     }
 }
@@ -3053,6 +3079,10 @@ fn stream_byte(byte: u8, mut chunk: Bytes, flush: scoped fn(Bytes) -> bool waits
 
 // Flushes exactly where a stream_byte per byte would.
 fn stream_run(run: Bytes, mut chunk: Bytes, flush: scoped fn(Bytes) -> bool waits) -> bool waits {
+    if list.len(run) <= list.capacity(chunk) - list.len(chunk) {
+        list.append(mut chunk, run)
+        return true
+    }
     let mut i = 0u64
     while i < list.len(run) {
         if list.len(chunk) == list.capacity(chunk) {
@@ -3071,18 +3101,32 @@ fn stream_run(run: Bytes, mut chunk: Bytes, flush: scoped fn(Bytes) -> bool wait
 
 fn stream_quoted(
     text: Bytes,
+    plain: bool,
     mut chunk: Bytes,
     flush: scoped fn(Bytes) -> bool waits,
 ) -> bool waits {
-    if !stream_byte(b'"', mut chunk, flush) {
+    let n = list.len(text)
+    let first = if plain {
+        n
+    } else {
+        json_scan.next_quote_escape(text, 0, n)
+    }
+    if first == n && n + 2 <= list.capacity(chunk) - list.len(chunk) {
+        list.push(mut chunk, b'"')
+        list.append(mut chunk, text)
+        list.push(mut chunk, b'"')
+        return true
+    }
+    if !stream_byte(b'"', mut chunk, flush)
+        || (first != 0 && !stream_run(list.slice(text, 0, first), mut chunk, flush)) {
         return false
     }
-    let mut i = 0u64
-    while i < list.len(text) {
+    let mut i = first
+    while i < n {
         let from = i
         let (stop, escape) = json_scan.quoted_run(json_scan.HEX_ESCAPES, text, mut i)
-        if !stream_run(list.slice(text, from, stop), mut chunk, flush)
-            || !stream_run(string.as_bytes(escape), mut chunk, flush) {
+        if (from != stop && !stream_run(list.slice(text, from, stop), mut chunk, flush))
+            || (stop != n && !stream_run(string.as_bytes(escape), mut chunk, flush)) {
             return false
         }
     }
