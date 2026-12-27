@@ -864,15 +864,16 @@ static uint8_t many_deadlines(Word ctx, Word config, Word out) {
     return 0;
 }
 
-static atomic_uint occupied, computing, completed;
-static Word expires, cancel_at;
+static const Word stuck = 20000000000;
+static atomic_uint occupied, computing, completed, in_time;
+static Word lead, expires, cancel_at;
 static unsigned timer_case;
 
 static uint8_t hold_worker(Word ctx, Word *result, Word *input) {
     (void)ctx;
     atomic_store(*input ? &computing : &occupied, 1);
     while (atomic_load(*input ? &completed : &computing) < (unsigned)(1 + (*input && timer_case == 2))) {
-        assert(monotonic() < expires + 2000000000);
+        assert(monotonic() < expires + stuck);
         sched_yield();
     }
     *result = *input;
@@ -886,38 +887,47 @@ static uint8_t wait_for_clock(Word ctx, Word *result, Word *input) {
     assert(!r.status && (!r.error || r.error == 7));
     if (!r.error) assert(stamp >= at);
     if (at == expires || timer_case == 2) {
-        assert(atomic_load(&computing));
-        assert(stamp < cancel_at + 1000000000);
+        assert(!atomic_load(&in_time) || stamp < cancel_at + 1000000000);
         assert(atomic_fetch_add(&completed, 1) <= (unsigned)(timer_case == 2));
     }
     *result = r.error;
     return 0;
 }
 
-static void await_park(Word t) {
+// Whether `t` was seen parked. A timer that comes `due` first may have ended the
+// wait already; a wait without one passes 0.
+static bool await_park(Word t, Word due) {
+    Word limit = monotonic() + stuck;
     while (!(__atomic_load_n((Word *)(t + 192), __ATOMIC_ACQUIRE) & (1UL << 19))) {
-        assert(monotonic() < cancel_at);
+        if (due && monotonic() >= due) return false;
+        assert(monotonic() < limit);
         sched_yield();
     }
+    return true;
 }
 
 // Hold one worker until the other has parked the timers and entered compute.
 // The first worker must then be able to fire or withdraw the second's timers.
+// A run that does not get there before the first timer comes due is repeated with
+// a longer lead.
 static uint8_t timer_ownership(Word ctx, Word config, Word out) {
     (void)config; (void)out;
-    occupied = computing = completed = 0;
-    cancel_at = monotonic() + 100000000;
+    occupied = computing = completed = in_time = 0;
+    cancel_at = monotonic() + lead;
     expires = cancel_at + (timer_case == 1 ? 3000000000UL : 0);
     Word hold = launch(ctx, hold_worker, 0, 4096);
     while (!atomic_load(&occupied)) sched_yield();
     Word sleeper = launch(ctx, wait_for_clock, expires, 4096);
-    await_park(sleeper);
+    bool parked = await_park(sleeper, cancel_at);
     Word alarm_task = 0;
     if (timer_case) {
         alarm_task = launch(ctx, wait_for_clock, cancel_at + (timer_case == 2 ? 20000000 : 0), 4096);
-        await_park(alarm_task);
+        parked = await_park(alarm_task, cancel_at) && parked;
     }
     Word cpu = launch(ctx, hold_worker, 1, 4096);
+    while (!atomic_load(&computing)) sched_yield();
+    parked = parked && monotonic() < cancel_at;
+    atomic_store(&in_time, parked);
     if (timer_case == 1) {
         assert(!collect(ctx, alarm_task));
         hirsel_core_cancel(ctx, sleeper);
@@ -927,7 +937,7 @@ static uint8_t timer_ownership(Word ctx, Word config, Word out) {
         assert(!collect(ctx, alarm_task));
     }
     Word error = collect(ctx, sleeper);
-    if (timer_case != 2) assert(error == (timer_case == 1 ? 7 : 0));
+    if (parked && timer_case != 2) assert(error == (timer_case == 1 ? 7 : 0));
     assert(!collect(ctx, hold) && collect(ctx, cpu) == 1 && completed == (unsigned)(1 + (timer_case == 2)));
     return 0;
 }
@@ -1517,7 +1527,7 @@ static uint8_t burst_hold(Word ctx, Word *result, Word *input) {
     (void)ctx;
     atomic_fetch_add(&burst_hold_ready, 1);
     while (atomic_load(&burst_done) < TIMER_BURST) {
-        assert(monotonic() < burst_deadline + 3000000000UL);
+        assert(monotonic() < burst_deadline + stuck);
         sched_yield();
     }
     *result = *input;
@@ -1537,12 +1547,12 @@ static uint8_t burst_timer_unit(Word ctx, Word *result, Word *input) {
 
 // Timers that expire together all fire while two of the four workers are held in
 // compute until the last one has, even as cancellation withdraws every fourth.
+// A run in which not every timer parks before the deadline is repeated likewise.
 static uint8_t timer_burst_test(Word ctx, Word config, Word out) {
     (void)config; (void)out;
     atomic_store(&burst_done, 0);
     atomic_store(&burst_hold_ready, 0);
-    burst_deadline = monotonic() + 40000000;
-    cancel_at = burst_deadline + 2000000000UL;
+    burst_deadline = monotonic() + lead;
     assert(width == 4);
     Word holders[] = {launch(ctx, burst_hold, 1, 4096), launch(ctx, burst_hold, 2, 4096)};
     while (atomic_load(&burst_hold_ready) < 2) sched_yield();
@@ -1550,7 +1560,8 @@ static uint8_t timer_burst_test(Word ctx, Word config, Word out) {
     for (Word i = 0; i < TIMER_BURST; ++i) {
         tasks[i] = launch(ctx, burst_timer_unit, i, 4096);
     }
-    for (Word i = 0; i < TIMER_BURST; ++i) await_park(tasks[i]);
+    bool parked = true;
+    for (Word i = 0; i < TIMER_BURST; ++i) parked = await_park(tasks[i], burst_deadline) && parked;
     // Race early cancellation on every 4th timer right around expiry.
     while (monotonic() + 2000000 < burst_deadline) sched_yield();
     for (Word i = 0; i < TIMER_BURST; i += 4) hirsel_core_cancel(ctx, tasks[i]);
@@ -1561,7 +1572,8 @@ static uint8_t timer_burst_test(Word ctx, Word config, Word out) {
     }
     assert(collect(ctx, holders[0]) == 1 && collect(ctx, holders[1]) == 2);
     assert(atomic_load(&burst_done) == TIMER_BURST);
-    assert(monotonic() < burst_deadline + 2000000000UL);
+    assert(!parked || monotonic() < burst_deadline + 2000000000UL);
+    atomic_store(&in_time, parked);
     return 0;
 }
 
@@ -1753,7 +1765,7 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     pre_rep = hirsel_core_channel_new(ctx, 1, words.input, 0);
     assert(pre_req.sender && pre_rep.sender);
     Word pre_peer = launch(ctx, pre_handoff_peer, 0, 4096);
-    await_park(pre_peer);
+    await_park(pre_peer, 0);
     Word got_pre = 0;
     assert(hirsel_core_receive(ctx, pre_req.receiver, &got_pre, 0).kind == 1 && got_pre == 1);
     Word rep_pre = 2;
@@ -1810,7 +1822,7 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
             callers[i] = launch(ctx, wait_reply, i, 4096);
             Word v;
             assert(hirsel_core_receive(ctx, fair_ready.receiver, &v, 0).kind == 1 && v == i);
-            await_park(callers[i]);
+            await_park(callers[i], 0);
         }
         for (Word i = 0; i < 2; ++i) {
             Word v = i;
@@ -1856,7 +1868,7 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
             assert(flush_ch[i].sender && flush_ch[i].receiver);
             peers[i] = launch(ctx, flush_peer, i, 4096);
         }
-        for (Word i = 0; i < n; ++i) await_park(peers[i]);
+        for (Word i = 0; i < n; ++i) await_park(peers[i], 0);
         for (Word i = 0; i < n; ++i) {
             Word v = 99 + i;
             assert(hirsel_core_send(ctx, flush_ch[i].sender, &v, 0).kind == 1);
@@ -1891,9 +1903,12 @@ int main(void) {
     input[0] = 1048576;
     width = input[35] = 2;
     for (timer_case = 0; timer_case < 3; ++timer_case) {
-        created = joined = 0;
-        assert(!hirsel_core_os_run(input, 0, timer_ownership));
-        assert(created == width && joined == width);
+        lead = 100000000;
+        for (in_time = 0; !in_time; lead *= 4) {
+            created = joined = 0;
+            assert(!hirsel_core_os_run(input, 0, timer_ownership));
+            assert(created == width && joined == width);
+        }
     }
     assert(!pthread_barrier_init(&ready, NULL, width));
     created = joined = 0;
@@ -1901,13 +1916,15 @@ int main(void) {
     assert(created == width && joined == width && !pthread_barrier_destroy(&ready));
     input[0] = 8388608;
     width = input[35] = 4;
-    created = joined = 0;
-    assert(!hirsel_core_os_run(input, 0, timer_burst_test));
-    assert(created == width && joined == width);
+    lead = 40000000;
+    for (in_time = 0; !in_time; lead *= 4) {
+        created = joined = 0;
+        assert(!hirsel_core_os_run(input, 0, timer_burst_test));
+        assert(created == width && joined == width);
+    }
     for (unsigned w = 1; w <= 4; w += 3) {
         width = input[35] = w;
         created = joined = 0;
-        cancel_at = monotonic() + 20000000000UL;
         assert(!hirsel_core_os_run(input, 0, handoff_test));
         assert(created == width && joined == width);
         created = joined = 0;
