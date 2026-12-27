@@ -6,10 +6,13 @@ pkg type FunctionSites {
     insts: List[u64],
     terms: List[u64],
     workers: Map[u32, u64],
+    // The value description of each terminator whose failure prints a value, or None when the
+    // body came without its annex.
+    shown: Option[Map[u32, Bytes]],
 }
 
 pkg fn empty_sites() -> FunctionSites {
-    FunctionSites(insts: [], terms: [], workers: map.new())
+    FunctionSites(insts: [], terms: [], workers: map.new(), shown: None)
 }
 
 const CAUSE_OVERFLOW: u64 = 0
@@ -25,17 +28,12 @@ fn record_builtin(mut b: hcompiler.ir.Body, mut out: BodyOut, kind: hcompiler.ir
     import_call(mut b, row_of("hirsel_core_raise_builtin"), true, false, [kind, site], [])
 }
 
-// Records the text at `a`. Owned text moves into the cause; lent assert text passes
-// capacity 1 so the runtime copies it and leaves the caller's cleanup to free it.
-fn record_text(mut b: hcompiler.ir.Body, mut out: BodyOut, a: hcompiler.ir.AddressId, lent: bool) {
+// Records the text at `a`, which moves into the cause.
+fn record_text(mut b: hcompiler.ir.Body, mut out: BodyOut, a: hcompiler.ir.AddressId) {
     let text = locate(mut b, mut out.raw, a)
     let data = load_word(mut b, mut out.raw, text, 0)
     let length = load_word(mut b, mut out.raw, text, 8)
-    let cap = if lent {
-        constant(mut b, mut out.raw, 1)
-    } else {
-        load_word(mut b, mut out.raw, text, 16)
-    }
+    let cap = load_word(mut b, mut out.raw, text, 16)
     let site = constant(mut b, mut out.raw, out.site)
     import_call(
         mut b,
@@ -52,18 +50,124 @@ fn record_bounds(mut b: hcompiler.ir.Body, mut out: BodyOut) {
     record_builtin(mut b, mut out, kind)
 }
 
+// Records an unwrap whose value prints nothing: the annex did not come with the body.
+fn record_unwrap(mut b: hcompiler.ir.Body, mut out: BodyOut) {
+    let kind = constant(mut b, mut out.raw, CAUSE_UNWRAP)
+    record_builtin(mut b, mut out, kind)
+}
+
+// Whether a comparison shows values described by `row`: scalars, strings and lists of either.
+fn compares(row: Bytes) -> bool {
+    let tag = if row[4] == 3 {
+        row[5]
+    } else {
+        row[4]
+    }
+    tag == 1 || tag == 2
+}
+
+// Records the value the failure at terminator `index` prints, by the Show program of its
+// value description, or both operands of the failed comparison `op`.
+fn record_shown(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    index: u32,
+    refs: List[Reference],
+    op: Option[u8],
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+) -> Result[(), String] {
+    let compare = option.is_some(op)
+    let shown = match out.shown {
+        None => None,
+        Some(rows) => {
+            let Some(row) = map.get(rows, index) else {
+                return Error("a failing unwrap or compare has no value description")
+            }
+            let left = out.held[int.widen(refs[0].id)]
+            let program = shown_program(raw, shapes, placements, left, row, false)?
+            if compare {
+                if !compares(row) {
+                    return Error("a failing compare does not show such a value")
+                }
+                let right = out.held[int.widen(refs[1].id)]
+                if shown_program(raw, shapes, placements, right, row, false)? != program {
+                    return Error("the operands of a compare have different layouts")
+                }
+            }
+            Some(take program)
+        },
+    }
+    let site = constant(mut b, mut out.raw, out.site)
+    let Some(take program) = shown else {
+        if compare {
+            let zero = constant(mut b, mut out.raw, 0)
+            import_call(
+                mut b,
+                row_of("hirsel_core_raise_assert"),
+                true,
+                false,
+                [site, zero, zero, zero, zero],
+                [],
+            )
+        } else {
+            record_unwrap(mut b, mut out)
+        }
+        return Ok(())
+    }
+    let size = list.len(program)
+    let mut k: u64 = 0
+    while k < list.len(out.programs) && out.programs[k] != program {
+        k += 1
+    }
+    if k == list.len(out.programs) {
+        list.push(mut out.programs, take program)
+    }
+    let code = fresh(mut out.raw)
+    symbol(mut b, hcompiler.ir.DataBase(hcompiler.lower.SHARED_DATA + count(k)), code)
+    let left = locate(mut b, mut out.raw, address(refs[0]))
+    if let Some(op) = op {
+        let right = locate(mut b, mut out.raw, address(refs[1]))
+        let shape = constant(mut b, mut out.raw, size * 8 + int.widen(op))
+        import_call(
+            mut b,
+            row_of("hirsel_core_raise_assert"),
+            true,
+            false,
+            [site, left, right, code, shape],
+            [],
+        )
+        return Ok(())
+    }
+    let n = constant(mut b, mut out.raw, size)
+    import_call(
+        mut b,
+        row_of("hirsel_core_raise_unwrap"),
+        true,
+        false,
+        [site, left, code, n],
+        [],
+    )
+    Ok(())
+}
+
 // Records the cause a `Raise` row names, in the block being built.
 fn record_raise(
     raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    index: u32,
     row: admission.publication.BodyRow,
     mut b: hcompiler.ir.Body,
     mut out: BodyOut,
-) {
+) -> Result[(), String] {
     let refs = view row.refs
     match raw[row.start + 1] {
-        0 => {
-            let kind = constant(mut b, mut out.raw, CAUSE_UNWRAP)
-            record_builtin(mut b, mut out, kind)
+        0 => if raw[row.start + 2] == 0 {
+            record_unwrap(mut b, mut out)
+        } else {
+            record_shown(raw, shapes, placements, index, refs, None, mut b, mut out)?
         },
         1 => record_bounds(mut b, mut out),
         3 => {
@@ -77,51 +181,31 @@ fn record_raise(
                 [],
             )
         },
-        2 => record_text(mut b, mut out, address(refs[0]), false),
-        // Assert lends its formatted detail text so cleanup still frees it.
-        _ => record_text(mut b, mut out, address(refs[0]), true),
+        2 => record_text(mut b, mut out, address(refs[0])),
+        _ => {
+            let op = raw[refs[1].end]
+            record_shown(raw, shapes, placements, index, refs, Some(op), mut b, mut out)?
+        },
     }
+    Ok(())
 }
 
+// The cause a freestanding body carries in its `Raise` row, for lack of a run context.
 fn cause(raw: Bytes, row: admission.publication.BodyRow) -> Result[hcompiler.ir.Cause, String] {
     let refs = view row.refs
     match raw[row.start + 1] {
-        0 => {
-            let held = list.len(refs) > 0 && !is_block(refs[0])
-            Ok(hcompiler.ir.Unwrap(
-                if held {
-                    Some(address(refs[0]))
-                } else {
-                    None
-                },
-            ))
-        },
+        0 => Ok(hcompiler.ir.Unwrap(
+            if raw[row.start + 2] == 1 {
+                Some(address(refs[0]))
+            } else {
+                None
+            },
+        )),
         1 => Ok(hcompiler.ir.Bounds),
         2 => Ok(hcompiler.ir.Fail(address(refs[0]))),
         3 => Ok(hcompiler.ir.Capacity(requested: value(refs[0]), available: value(refs[1]))),
-        _ => Ok(hcompiler.ir.Assert(
-            op: compare_op(raw[refs[2].end]),
-            text: address(refs[0]),
-            left: address(refs[1]),
-            right: address(refs[2]),
-        )),
+        _ => Error("a failing compare needs a run context"),
     }
-}
-
-// The cause of a `Raise` row: recorded in the run context, or carried by the row where a
-// freestanding body has none.
-fn raise_cause(
-    raw: Bytes,
-    row: admission.publication.BodyRow,
-    contained: bool,
-    mut b: hcompiler.ir.Body,
-    mut out: BodyOut,
-) -> Result[hcompiler.ir.Cause, String] {
-    if !contained {
-        return cause(raw, row)
-    }
-    record_raise(raw, row, mut b, mut out)
-    Ok(hcompiler.ir.Recorded)
 }
 
 // Checked arithmetic reports only a status, so each failure block it names gets a block in

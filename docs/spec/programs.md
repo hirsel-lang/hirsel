@@ -712,7 +712,7 @@ constant numbered at its first reference, in number order.
 
 Every enumeration is written with a tag from a fixed, append-only table, and every count and
 index as unsigned LEB128. The body starts with the seven ASCII bytes `HIRBODY`, a zero byte
-and its normal-form version as a 16-bit little-endian number. Version 21 bodies hold
+and its normal-form version as a 16-bit little-endian number. Version 23 bodies hold
 retained code ([PROG-6](#prog-6-one-meaning)), constant slots, typed unwrap operands, the
 signature each callable row states and the pointee each pointer states. A handle and a grant
 are values of their own kind, never an integer: a field, a parameter and a result each state the
@@ -723,7 +723,7 @@ an operation the table does not hold. A deadline is the clock grant it reads and
 call that hands a Place its installed bindings names an exported function of the same program,
 whose signature takes that Place's binding table. Admission and assembly refuse a recipe that
 carries the Runner's binding description or handler adapters, so no recipe can hold a Runner
-Place yet. Native builds are unaffected. A reader accepts version 21 only.
+Place yet. Native builds are unaffected. A reader accepts version 23 only.
 Each value has exactly one encoding: a reader refuses a LEB128 number with a redundant byte,
 an unknown tag, a list out of its required order or with a repeat, or bytes left over at the
 end. Decoding and re-encoding a body gives the same bytes. Its
@@ -734,12 +734,18 @@ malformed. Each terminator's entry also says whether it is a source decision
 ([tripwire reach](../laws.md#tripwire-reach)); only an anchored branch or switch can be one. A program
 entry's annex in a recipe also carries the entry's checked parameter types and their names for
 startup diagnostics. A `places.Ref` parameter carries its full argument and result value schemas.
-When the entry's error type differs from `Exit`, the annex also carries the description used for its PROG-3 line;
-no other annex carries either. A Place factory’s declaration records its checked PACK-15 signature, waits effect and parameter capabilities. The 32-bit capability mask includes Loader. A site in an annex names its file, line and column, never its
+An annex has one table of **value descriptions**, in order of first use and without repeats. A
+description names the fields and cases of a type, and writes a type that
+[prints as fixed text](#prog-3-entry) as that text. Each `unwrap` or compared
+`assert` that prints a value names its description, and so does an entry whose error type
+differs from `Exit`, for its PROG-3 line. A reader refuses a description nothing names, a failure
+that prints a value and names none, and a description that does not fit the value's layout or
+opens a secret. A body holds no description, so how a failure prints a value is in no address;
+a type's field and case names are, through its shape. A Place factory’s declaration records its checked PACK-15 signature, waits effect and parameter capabilities. The 32-bit capability mask includes Loader. A site in an annex names its file, line and column, never its
 file's digest: the recipe holds one source row per file with that digest
 ([launch](launch.md#release-recipe-and-host-assembly)), so an edit that keeps every position
-keeps every annex. The annex starts with `HIRANNEX`, a zero byte and its version 13 as a 16-bit
-little-endian number, is hashed under `hirsel.code-annex.v13` and never enters an address. A
+keeps every annex. The annex starts with `HIRANNEX`, a zero byte and its version 14 as a 16-bit
+little-endian number, is hashed under `hirsel.code-annex.v14` and never enters an address. A
 reader refuses any other version.
 
 **Groups.** Addresses are computed for each build from the whole reach of its program, after
@@ -854,7 +860,7 @@ The current code domains are:
 
 | input | domain |
 |---|---|
-| annex | `hirsel.code-annex.v13` |
+| annex | `hirsel.code-annex.v14` |
 | body | `hirsel.code-body.v13` |
 | group | `hirsel.code-group.v2` |
 | address | `hirsel.code-address.v1` |

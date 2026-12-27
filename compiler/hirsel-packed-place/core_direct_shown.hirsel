@@ -1,6 +1,6 @@
-// The Show program of an entry's error value (PROG-3). The entry's annex names the fields
-// and cases of the error type, and the admitted shapes say where a value keeps them.
-// Admission has checked that the annex is well formed, not that it fits the shapes.
+// The Show program of a value that a failure prints. A value description in the annex names
+// the fields and cases of its type, and the admitted shapes say where the value keeps them.
+// Admission has checked that the description is well formed, not that it fits the shapes.
 
 type Shown {
     nodes: List[Bytes],
@@ -8,10 +8,19 @@ type Shown {
     defs: List[u64],
     // The node of each shape shown by a definition, which may hold itself in a box.
     named: Map[(u32, u64), u64],
+    // Whether a float prints as source writes it, not as its bits.
+    exact: bool,
 }
 
-// A value is a field, by the start of its type's encoding, or a whole shape.
-type Held: key = InField(u64) | InShape(u32)
+// What names the type of a value: a field or a place, each by the start of its encoding, or a
+// shape. Nothing in the body says what an untyped place holds, and a sealed one is inside a
+// value that only prints as fixed text.
+type Held: key = InField(u64) | InShape(u32) | InPlace(u64) | Untyped | Sealed
+
+// Whether native prints every value of the shape `name` as the same text.
+fn fixed_text(name: String) -> bool {
+    string.starts_with(name, "core@1/core/Secret[") || name == "core@1/core/Cred"
+}
 
 fn shown_count(annex: Bytes, mut at: u64) -> u64 {
     let n: u32 = list.word_le(annex, at)
@@ -62,31 +71,32 @@ fn shown_node(mut s: Shown, take row: Bytes) -> u64 {
 }
 
 fn shown_mismatch() -> String {
-    "entry error description differs from its layout"
+    "value description differs from the layout of its value"
 }
 
-// The process ends without cleaning its error up, so a cleanup of its own would be lost.
-fn shown_row(shapes: Shapes, t: u32) -> Result[(), String] {
-    let row = view shapes[int.widen(t)]
-    if row.hooks.drop != None {
-        return Error("entry error \(row.name) has a cleanup of its own")
+// The shape that `held` is a value of.
+fn shape_of(raw: Bytes, held: Held) -> Option[u32] {
+    let at = match held {
+        InShape(t) => return Some(t),
+        InField(at) | InPlace(at) => at,
+        Untyped | Sealed => return None,
     }
-    Ok(())
+    if raw[at] != 1 {
+        return None
+    }
+    let mut i = at + 1
+    Some(int.narrow(leb(raw, mut i)))
 }
 
 fn shown_shape(raw: Bytes, shapes: Shapes, held: Held) -> Result[u32, String] {
-    let t = match held {
-        InShape(t) => t,
-        InField(ft) => {
-            if raw[ft] != 1 {
-                return Error(shown_mismatch())
-            }
-            let mut at = ft + 1
-            int.narrow(leb(raw, mut at))
-        },
+    let Some(t) = shape_of(raw, held) else {
+        return Error(shown_mismatch())
     }
-    shown_row(shapes, t)?
-    if repr(raw, shapes[int.widen(t)]) != 0 {
+    let row = view shapes[int.widen(t)]
+    if fixed_text(row.name) {
+        return Error("value description opens a \(row.name)")
+    }
+    if repr(raw, row) != 0 {
         return Error(shown_mismatch())
     }
     Ok(t)
@@ -126,12 +136,6 @@ fn shown_value(
     at += 1
     let mut out: Bytes = [tag]
     if tag == 0 {
-        if let InShape(t) = held {
-            shown_row(shapes, t)?
-        } else if let InField(ft) = held && raw[ft] == 1 {
-            let mut i = ft + 1
-            shown_row(shapes, int.narrow(leb(raw, mut i)))?
-        }
         shown_text(annex, mut at, mut out)
         return Ok(shown_node(mut s, take out))
     }
@@ -151,19 +155,33 @@ fn shown_value(
         shown_parts(raw, shapes, placements, annex, mut at, t, 0, n, false, mut out, mut s)?
         return Ok(shown_node(mut s, take out))
     }
-    let ft = shown_field(raw, shapes, placements, held)?
-    match tag {
-        1 => {
-            let kind = annex[at]
-            at += 1
-            if raw[ft] != 0 || raw[ft + 1] != kind {
+    if tag == 1 {
+        let kind = annex[at]
+        at += 1
+        let held_kind = if let InPlace(p) = held && raw[p] == 0 && raw[p + 1] == 0 {
+            raw[p + 2]
+        } else {
+            let ft = shown_field(raw, shapes, placements, held)?
+            if raw[ft] != 0 {
                 return Error(shown_mismatch())
             }
-            if kind == 10 || kind == 11 {
-                return Error("entry error holds a float, which the runtime cannot write as text")
-            }
-            list.push(mut out, kind)
-        },
+            raw[ft + 1]
+        }
+        if held_kind != kind {
+            return Error(shown_mismatch())
+        }
+        list.push(
+            mut out,
+            if s.exact && (kind == 10 || kind == 11) {
+                kind + 2
+            } else {
+                kind
+            },
+        )
+        return Ok(shown_node(mut s, take out))
+    }
+    let ft = shown_field(raw, shapes, placements, held)?
+    match tag {
         2 => if raw[ft] != 3 || raw[ft + 1] != 0 || raw[ft + 2] != 6 {
             return Error(shown_mismatch())
         },
@@ -324,7 +342,24 @@ pkg fn shown_error(
     result: u32,
     annex: Bytes,
 ) -> Result[Bytes, String] {
-    let mut s = Shown(nodes: [], defs: [], named: map.new())
+    let row = view shapes[int.widen(result)]
+    if !row.is_variant || list.len(row.cases) != 2 || row.cases[1].end != row.cases[1].start + 1 {
+        return Error(shown_mismatch())
+    }
+    let held = InField(row.field_ranges[row.cases[1].start].start)
+    shown_program(raw, shapes, placements, held, annex, true)
+}
+
+// The Show program that prints `held` as `annex` describes it.
+fn shown_program(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    held: Held,
+    annex: Bytes,
+    exact: bool,
+) -> Result[Bytes, String] {
+    let mut s = Shown(nodes: [], defs: [], named: map.new(), exact: exact)
     let mut at = 0u64
     for _ in 0u64 .. shown_count(annex, mut at) {
         list.push(mut s.defs, at)
@@ -346,11 +381,6 @@ pkg fn shown_error(
             }
         }
     }
-    let row = view shapes[int.widen(result)]
-    if !row.is_variant || list.len(row.cases) != 2 || row.cases[1].end != row.cases[1].start + 1 {
-        return Error(shown_mismatch())
-    }
-    let held = InField(row.field_ranges[row.cases[1].start].start)
     let root = shown_value(raw, shapes, placements, annex, mut at, held, mut s)?
     let mut out: Bytes = []
     for x in [root, 0u64, list.len(s.nodes)] {

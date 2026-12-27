@@ -11,6 +11,8 @@ pub type Locations {
     cold_calls: List[bool],
     cold_edges: List[bool],
     callable: List[u32],
+    // The terminators whose failure prints a value, each with the row of `Annex.shown` for it.
+    shown: List[(u32, u32)],
 }
 
 pub type Parameter {
@@ -29,9 +31,11 @@ pub type Declaration: codec {
 
 pub type Annex {
     files: List[String],
+    // Descriptions of the values that failures print, numbered at their first use.
+    shown: List[Bytes],
     functions: List[Option[Locations]],
     parameters: Option[List[Parameter]],
-    error: Option[Bytes],
+    error: Option[u32],
     export: Option[Declaration],
 }
 
@@ -152,13 +156,65 @@ fn declaration(raw: Bytes, mut at: u64) -> Result[Option[Declaration], Admission
     })
 }
 
+fn shown_rows(raw: Bytes, mut at: u64, mut d: Debit) -> Result[List[Bytes], AdmissionError] {
+    let n = vector(raw, mut at, d, 2)?
+    let mut out: List[Bytes] = list.new()
+    let mut seen: std.set.Set[Bytes] = std.set.new()
+    for i in 0u64 .. n {
+        let len = count(raw, mut at)?
+        let from = span(raw, mut at, len)?
+        charge(mut d, len * 2)?
+        row(mut d, i, 32)?
+        let item = clone(list.slice(raw, from, at))
+        if !std.set.insert(mut seen, clone(item)) {
+            return Error(Malformed("repeated value description"))
+        }
+        list.push(mut out, take item)
+    }
+    Ok(take out)
+}
+
+// A row is numbered at its first use, so an index passes the highest one so far by one at most.
+fn shown_index(raw: Bytes, mut at: u64, rows: u64, mut next: u64) -> Result[u32, AdmissionError] {
+    let id = index(raw, mut at)?
+    if int.widen(id) >= rows {
+        return Error(Malformed("invalid annex value description index"))
+    }
+    if int.widen(id) > next {
+        return Error(Malformed("value descriptions out of order"))
+    }
+    if int.widen(id) == next {
+        next += 1
+    }
+    Ok(id)
+}
+
+fn shown_uses(
+    raw: Bytes,
+    mut at: u64,
+    mut d: Debit,
+    rows: u64,
+    mut next: u64,
+) -> Result[List[(u32, u32)], AdmissionError] {
+    let n = vector(raw, mut at, d, 3)?
+    let mut out: List[(u32, u32)] = list.new()
+    for i in 0u64 .. n {
+        let terminator = index(raw, mut at)?
+        row(mut d, i, 8)?
+        list.push(mut out, (terminator, shown_index(raw, mut at, rows, mut next)?))
+    }
+    Ok(take out)
+}
+
 fn mismatch() -> AdmissionError {
     Malformed("annex does not match body")
 }
 
 pub fn annex_frame(raw: Bytes, expected: u64, mut d: Debit) -> Result[Annex, AdmissionError] {
-    let mut at = header(raw, b"HIRANNEX\x00\x0d\x00", d)?
+    let mut at = header(raw, b"HIRANNEX\x00\x0e\x00", d)?
     let files = file_names(raw, mut at, mut d)?
+    let shown = shown_rows(raw, mut at, mut d)?
+    let mut next = 0u64
     let n = count(raw, mut at)?
     if n != expected {
         return Error(mismatch())
@@ -169,7 +225,8 @@ pub fn annex_frame(raw: Bytes, expected: u64, mut d: Debit) -> Result[Annex, Adm
         let item = if flag(raw, mut at)? {
             let instructions = sites(raw, mut at, mut d, list.len(files))?
             let terms = sites(raw, mut at, mut d, list.len(files))?
-            Some(Locations(instructions: take instructions, terminators: take terms,
+            let uses = shown_uses(raw, mut at, mut d, list.len(shown), mut next)?
+            Some(Locations(instructions: take instructions, terminators: take terms, shown: take uses,
                 decisions: list.new(), cold_calls: list.new(), cold_edges: list.new(), callable: list.new()))
         } else {
             None
@@ -189,23 +246,24 @@ pub fn annex_frame(raw: Bytes, expected: u64, mut d: Debit) -> Result[Annex, Adm
     }
     let params = if flag(raw, mut at)? { Some(parameters(raw, mut at, mut d)?) } else { None }
     let error = if flag(raw, mut at)? {
-        let len = count(raw, mut at)?
-        charge(mut d, len)?
-        let start = span(raw, mut at, len)?
-        Some(clone(list.slice(raw, start, at)))
+        Some(shown_index(raw, mut at, list.len(shown), mut next)?)
     } else {
         None
     }
     let export = declaration(raw, mut at)?
     finish(raw, at)?
-    Ok(Annex(files: take files, functions: take functions, parameters: take params, error: take error, export: take export))
+    if next != list.len(shown) {
+        return Error(Malformed("unused value description"))
+    }
+    Ok(Annex(files: take files, shown: take shown, functions: take functions, parameters: take params, error: error, export: take export))
 }
 
-// The five fields are projections of a decoded function. A declaration has
+// The six fields are projections of a decoded function. A declaration has
 // no body. A decision requires a site and a branch or switch terminator.
 pub type FunctionShape {
     instructions: u64,
     can_decide: List[bool],
+    shows: List[bool],
     calls: u64,
     edges: u64,
     pointer_parameters: List[u32],
@@ -259,6 +317,27 @@ fn locations_match(locs: Locations, shape: FunctionShape) -> bool {
     true
 }
 
+fn shown_match(uses: List[(u32, u32)], shows: List[bool]) -> Result[(), AdmissionError] {
+    let mut at = 0u64
+    for i in 0u64 .. list.len(shows) {
+        let used = at < list.len(uses) && int.widen(uses[at].0) == i
+        if used != shows[i] {
+            return Error(Malformed(if used {
+                "a value description where no failure prints a value"
+            } else {
+                "a failing unwrap or compare has no value description"
+            }))
+        }
+        if used {
+            at += 1
+        }
+    }
+    if at != list.len(uses) {
+        return Error(mismatch())
+    }
+    Ok(())
+}
+
 pub fn match_annex(a: Annex, argc: u64, shapes: List[Option[FunctionShape]]) -> Result[(), AdmissionError] {
     if list.len(a.functions) != list.len(shapes) {
         return Error(mismatch())
@@ -267,7 +346,7 @@ pub fn match_annex(a: Annex, argc: u64, shapes: List[Option[FunctionShape]]) -> 
         if list.is_empty(shapes) || list.len(params) != argc {
             return Error(mismatch())
         }
-    } else if let Some(_) = view a.error {
+    } else if option.is_some(a.error) {
         return Error(mismatch())
     }
     if let Some(export) = view a.export {
@@ -281,6 +360,7 @@ pub fn match_annex(a: Annex, argc: u64, shapes: List[Option[FunctionShape]]) -> 
             if !locations_match(f, shape) {
                 return Error(mismatch())
             }
+            shown_match(f.shown, shape.shows)?
         } else if let Some(_) = view shapes[i] {
             return Error(mismatch())
         }
