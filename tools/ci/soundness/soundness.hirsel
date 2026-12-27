@@ -200,6 +200,7 @@ fn is_infra_text(raw: String) -> bool {
         "runner unavailable",
         "HTTP 503",
         "wrong request identity",
+        "missing --grant",
         "remote release refused",
         "remote pool unavailable",
         "remote transport failed",
@@ -728,28 +729,45 @@ fn selected(h: Host, pkg: String) -> Result[List[String], String] waits {
     Ok(take names)
 }
 
-fn tests_once(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] waits {
+fn tests_once(
+    h: Host,
+    pkg: String,
+    ids: List[String],
+    remote: bool,
+) -> Result[Report, String] waits {
     let mut args: List[
         String,
     ] = [
         "test",
         clone(pkg),
         "--all",
-        "--remote",
         "--rerun",
         "--test-timeout",
         "60",
         "-j",
-        "4",
+        if remote {
+            "4"
+        } else {
+            "2"
+        },
         "--json",
     ]
+    if remote {
+        list.push(mut args, "--remote")
+    }
     if pkg == STDTESTS {
-        // Fs is not a safe remote grant. Keep only grants accepted by the
-        // remote executor so requests are not deterministically refused.
-        for grant in ["Tasks", "Clock", "Random"] {
+        let grants: List[String] = if remote {
+            ["Tasks", "Clock", "Random"]
+        } else {
+            ["Fs", "Tasks", "Clock", "Random"]
+        }
+        for grant in grants {
             list.push(mut args, "--grant");
             list.push(mut args, clone(grant))
         }
+    } else if !remote {
+        list.push(mut args, "--grant");
+        list.push(mut args, "Fs")
     }
     for id in ids {
         list.push(mut args, "--exact")
@@ -760,18 +778,29 @@ fn tests_once(h: Host, pkg: String, ids: List[String]) -> Result[Report, String]
 }
 
 fn tests_batch(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] waits {
-    let first = tests_once(h, pkg, ids)
+    let first = tests_once(h, pkg, ids, true)
     let attempted = if let Error(e) = view first {
         if is_infra_error(e) {
             log(
                 h, "retrying \(pkg) batch (\(list.len(ids)) laws) after transient infra error: \(e)",
             )
-            tests_once(h, pkg, ids)
+            tests_once(h, pkg, ids, true)
         } else {
             take first
         }
     } else {
         take first
+    }
+    let attempted = match take attempted {
+        Ok(report) => {
+            if report_needs_fs(report) {
+                log(h, "rerunning \(pkg) batch (\(list.len(ids)) laws) locally with Fs")
+                tests_once(h, pkg, ids, false)
+            } else {
+                Ok(report)
+            }
+        },
+        Error(e) => Error(e),
     }
     match take attempted {
         Error(e) if is_infra_error(e) && list.len(ids) > 1 => {
@@ -786,24 +815,42 @@ fn tests_batch(h: Host, pkg: String, ids: List[String]) -> Result[Report, String
     }
 }
 
+fn report_needs_fs(report: Report) -> bool {
+    for (_, detail) in report.errors {
+        if string.contains(detail, "missing --grant Fs") {
+            return true
+        }
+    }
+    false
+}
+
 fn tests(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] waits {
     let batches = chunk_ids(ids, MAX_REMOTE_BATCH)
     let mut total = Report(ran: 0, errors: [])
+    let mut fault = string.new()
     for batch in batches {
         let part = match tests_batch(h, pkg, batch) {
             Ok(report) => report,
             Error(e) => {
-                if is_infra_error(e) {
-                    return Error(infra_fault(pkg, list.len(ids), total.ran, e))
+                if fault == "" {
+                    fault = if is_infra_error(e) {
+                        infra_fault(pkg, list.len(ids), total.ran, e)
+                    } else {
+                        e
+                    }
                 }
-                return Error(e)
+                Report(ran: 0, errors: [])
             },
         }
-        if merge_report(mut total, part) {
-            break
-        }
+        let _ = merge_report(mut total, part)
     }
     log(h, "\(pkg) executed \(total.ran)/\(list.len(ids)), failures \(list.len(total.errors))")
+    if fault != "" {
+        return Error(clone(fault))
+    }
+    if total.ran != list.len(ids) {
+        return Error(infra_fault(pkg, list.len(ids), total.ran, "incomplete batch execution"))
+    }
     Ok(take total)
 }
 
