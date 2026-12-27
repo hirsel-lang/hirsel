@@ -78,6 +78,43 @@ static size_t decode(unsigned char *input, size_t length, unsigned char **answer
     return size;
 }
 
+static size_t encode(unsigned char *rgba, int width, int height, int quality,
+                     int sampling, unsigned char **answer)
+{
+    struct jpeg_compress_struct c;
+    struct jpeg_error_mgr errors;
+    unsigned char *jpeg = NULL;
+    unsigned long bytes = 0;
+    c.err = jpeg_std_error(&errors);
+    jpeg_create_compress(&c);
+    jpeg_mem_dest(&c, &jpeg, &bytes);
+    c.image_width = width;
+    c.image_height = height;
+    c.input_components = 4;
+    c.in_color_space = JCS_EXT_RGBA;
+    jpeg_set_defaults(&c);
+    if (!sampling)
+        jpeg_set_colorspace(&c, JCS_GRAYSCALE);
+    else {
+        c.comp_info[0].h_samp_factor = sampling;
+        c.comp_info[0].v_samp_factor = sampling;
+    }
+    jpeg_set_quality(&c, quality, TRUE);
+    c.dct_method = JDCT_ISLOW;
+    c.optimize_coding = FALSE;
+    jpeg_start_compress(&c, TRUE);
+    while (c.next_scanline < c.image_height) {
+        JSAMPROW row = rgba + (size_t)c.next_scanline * width * 4;
+        if (jpeg_write_scanlines(&c, &row, 1) != 1) exit(1);
+    }
+    jpeg_finish_compress(&c);
+    if (errors.num_warnings) exit(1);
+    jpeg_destroy_compress(&c);
+    free(*answer);
+    *answer = jpeg;
+    return bytes;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3 && argc != 5) return 2;
@@ -90,23 +127,46 @@ int main(int argc, char **argv)
     unsigned char *input = malloc(size), *answer = NULL;
     if (!input || fread(input, 1, size, f) != (size_t)size || fclose(f)) return 1;
 
+    const char *suffix = strrchr(argv[1], '.');
+    int raw = suffix && !strcmp(suffix, ".rgba");
+    int width = 0, height = 0;
+    if (raw) {
+        if (size < 6) return 1;
+        width = input[0] + 256 * input[1];
+        height = input[2] + 256 * input[3];
+        if (!width || !height || !input[4] || input[4] > 100 || input[5] > 2 ||
+            (size_t)width * height * 4 != (size_t)size - 6) return 1;
+    }
     int fifo = argc == 5 && perf_fifo_ready(argv[3], argv[4]);
     size_t bytes = 0;
     if (fifo && perf_toggle(argv[3], argv[4], "enable\n")) return 1;
     uint64_t start = now();
-    for (int i = 0; i < passes; i++)
-        bytes = decode(input, size, &answer);
+    if (raw) {
+        for (int i = 0; i < passes; i++)
+            bytes = encode(input + 6, width, height, input[4], input[5], &answer);
+    } else {
+        for (int i = 0; i < passes; i++)
+            bytes = decode(input, size, &answer);
+    }
     uint64_t ns = now() - start;
     if (fifo && perf_toggle(argv[3], argv[4], "disable\n")) return 1;
 
     unsigned char hash[SHA256_DIGEST_LENGTH];
     if (!SHA256(answer, bytes, hash)) return 1;
     free(input);
-    free(answer);
     if (passes > 1) printf("{\"sha256\":\"");
     for (size_t i = 0; i < sizeof(hash); i++) printf("%02x", hash[i]);
+    if (raw && passes == 1) {
+        unsigned char *rgba = NULL;
+        size_t n = decode(answer, bytes, &rgba);
+        if (n != (size_t)width * height * 4 || !SHA256(rgba, n, hash)) return 1;
+        putchar(' ');
+        for (size_t i = 0; i < sizeof(hash); i++) printf("%02x", hash[i]);
+        free(rgba);
+    }
+    free(answer);
     if (passes > 1) {
-        size_t pixels = passes * (bytes / 4);
+        size_t pixels = passes * (raw ? (size_t)width * height : bytes / 4);
         printf("\",\"pixels\":%zu,\"kernel_ns\":%lu,\"mp_s\":%.9f}",
                pixels, (unsigned long)ns, pixels * 1000.0 / ns);
     }

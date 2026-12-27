@@ -5,7 +5,7 @@ flags := -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DENABLE_SHARED=OFF -
 .PHONY: all simd scalar
 all: simd scalar
 	./corpus
-	@set -e; for image in *.jpg; do \
+	@set -e; for image in *.jpg *.rgba; do \
 		want=$$(./turbo "$$image" 1); \
 		for engine in turbo-nosimd hirsel; do \
 			got=$$(./$$engine "$$image" 1); \
