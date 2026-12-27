@@ -445,6 +445,9 @@ const READY_POLLS: u64 = 1500
 
 const POLL_MS: i64 = 40
 
+// The host gives each of its programs some seconds to end.
+const HOST_END_MS: i64 = 30000
+
 // Every this many polls the watch reads file contents, not only their metadata.
 const FULL_CHECK: u64 = 25
 
@@ -948,6 +951,16 @@ fn classify_dev_outcome(
     }
 }
 
+fn all_serving(places: List[app_cli.DevPlace], rows: List[release_input.Outcome]) -> bool {
+    for place in places {
+        match classify_dev_outcome(place.key, rows, "") {
+            DevServing => {},
+            DevFailed(..) => return false,
+        }
+    }
+    true
+}
+
 /// Reports each Place, and announces the address of one that serves for the first time. The answer
 /// is why the first Place that does not run the release was left out. The host's rows end at the
 /// first Place that did not take the release, so a Place without a row was never reached.
@@ -1021,19 +1034,49 @@ fn step(mut child: List[Proc], ms: i64) -> Step waits {
     }
 }
 
+/// Waits until the host answers, for at most `ms`. The answer is false once the host has ended:
+/// `ready` alone would go on asking it for a minute.
+fn host_answers(session: Session, host_child: List[Proc], ms: i64) -> bool waits {
+    let Ok((_, dev, ino)) = prepared_run.readonly_dir(session.state) else {
+        return false
+    }
+    let words: List[String] = ["fleet_ask", "ready", "operator"]
+    let Ok(
+        take started,
+    ) = prepared_run.spawn_bound(
+        session.launcher,
+        "fleet_ask",
+        session.state,
+        words,
+        [dev, ino],
+        b"",
+        5,
+    ) else {
+        return false
+    }
+    let (take child, _out, _err) = take started
+    let mut asked: List[Proc] = [take child]
+    let mut waited: i64 = 0
+    while waited < ms && !prepared_run.ended_within(host_child, 0) {
+        if prepared_run.ended_within(asked, POLL_MS) {
+            return match exec.wait(mut asked[0], Never) {
+                Ok(Exited(code)) => code == 0,
+                Ok(Signalled(_)) | Error(_) => false,
+            }
+        }
+        waited += POLL_MS
+    }
+    let _ = exec.signal(mut asked[0], SigKill)
+    let _ = exec.wait(mut asked[0], Never)
+    false
+}
+
 fn wait_ready(session: Session, mut child: List[Proc]) -> Step waits {
     for _ in 0u64 .. READY_POLLS {
         if let Ended(take code) = step(mut child, POLL_MS) {
             return Ended(take code)
         }
-        if let Ok(
-            (0, _, _),
-        ) = prepared_run.run_fleet_helper(
-            session.launcher,
-            "fleet_ask",
-            session.state,
-            ["ready", "operator"],
-        ) {
+        if host_answers(session, child, HOST_END_MS) {
             return Continue()
         }
     }
@@ -1740,9 +1783,22 @@ fn follow_app(
         }
         let mut snap = watch_cli.build_snapshot(d, files, watch_dirs(files), seen)
         let snap_digest = watch_cli.snapshot_digest(clone(snap))
-        // A stop during the publish also ends the publish.
+        let unserved = match view published {
+            Some(Ok(rows)) => !all_serving(app.places, rows),
+            Some(Error(_)) => true,
+            None => false,
+        }
+        // A stop during the publish also ends the publish, before the host has ended.
+        if unserved && !list.is_empty(child) {
+            let _ = host_answers(session, child, HOST_END_MS)
+        }
+        let mut lost: Option[Result[Option[Termination], String]] = None
         if let Ended(take over) = tick(session, mut child, mut program, 0)? {
-            return Ok(take over)
+            // The host exits with 0 only when it was asked to stop.
+            if !unserved || result.is_ok(over) {
+                return Ok(take over)
+            }
+            lost = Some(take over)
         }
         let mut failure: Option[String] = None
         match take published {
@@ -1758,6 +1814,9 @@ fn follow_app(
                 placed = false
             },
             None => {},
+        }
+        if let Some(take over) = take lost {
+            return Ok(take over)
         }
         if let Some(entry) = view app.entry {
             match take prepared {
