@@ -104,11 +104,11 @@ grants are refused before opening their sources or touching a recording.
   check and position without printing payloads.
 
 The [schedule](../core/front/fixtures/recording/schedule.hirsel) witness
-uses `--grant Clock --grant Tasks`. The
-[cores](../core/front/fixtures/recording/cores.hirsel) witness uses
-`--grant Tasks --grant Cores=1`. Its exit status distinguishes which
-of two helpers the busy parent collected first (0 or 42). Both witnesses
-check their cleanup before returning. The
+uses `--grant Clock --grant Tasks` and checks its cleanup before returning. The
+[cores](../core/front/fixtures/recording/cores.hirsel) program uses
+`--grant Tasks --grant Cores=1`, and its exit status distinguishes which
+of two helpers the busy parent collected first (0 or 42). It cannot be
+recorded, because it uses `isolate` in a program with helper units. The
 [stdout](../core/front/fixtures/recording/stdout.hirsel) witness adds
 `--grant Stdout` and exits 3 or 4 when the host accepted none or part of its last write. Replay compares the recorded status
 and exits 0 on a match. The rest of this chapter also describes the broader
