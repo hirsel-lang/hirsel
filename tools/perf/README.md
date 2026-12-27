@@ -59,11 +59,17 @@ core, and Hirsel starts each build from an empty cache of its own.
 The miner reads the portfolio under its first `--dir` grant, so a checkout elsewhere needs
 its `tools/perf/mine` copied to `$WORKSPACE/tools/perf/mine` when the portfolio changes.
 
-An `entry` of `hirsel-benchmarks/<suite>/workload.json` names a portable workload kept in
-the `hirsel-benchmarks` repository beside this one. The miner stages those suites from
+An `entry` of `hirsel-public-benchmarks/<suite>/workload.json` names a portable workload kept in
+the `hirsel-public-benchmarks` repository beside this one. The miner stages those suites from
 their committed `main` with one `git archive`, which the `git` profile of `exec.policy`
 has to admit. When staging fails, only the rows of those suites are lost, and each says
 why. `store-peers`, `actor-churn` and `cold-deploy` run this way.
+
+A portable row gets its box when it starts: the longest waiting row goes to the emptiest box
+that accepts it. A box carries two rows, one building while the other holds
+`portable-run.lock` for its profile and measurement. A workload with `needs_idle_box` has its
+box to itself among the portable rows. A row may work for 480 s, not counting its wait for
+the lock, and is then recorded as `timed out after 480s` with the phase it was in.
 
 `VEINS.md` ranks named veins. The functions below each app's hottest, and samples no
 function claims, follow under "Everything else" with their split by code and their top

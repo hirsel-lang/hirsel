@@ -1,6 +1,6 @@
 # AWFY document pools
 
-Run the two document-lifetime cases from [Are We Fast Yet](https://github.com/smarr/are-we-fast-yet/tree/f35aed0a61171594804a44efe9d75f1f35360700) on Linux. Use the paired `pools` entries in `hirsel-benchmarks/bench/awfy`. Both sides build and verify one document per inner iteration, then discard its descriptor lists and one-based links. Storage reserves child slots before descending. Json keeps input spans, decoded bytes and the object hash index for that document. Original Json and Storage belong in separate experiments.
+Run the two document-lifetime cases from [Are We Fast Yet](https://github.com/smarr/are-we-fast-yet/tree/f35aed0a61171594804a44efe9d75f1f35360700) on Linux. Use the paired `pools` entries in `hirsel-public-benchmarks/bench/awfy`. Both sides build and verify one document per inner iteration, then discard its descriptor lists and one-based links. Storage reserves child slots before descending. Json keeps input spans, decoded bytes and the object hash index for that document. Original Json and Storage belong in separate experiments.
 
 | Case | One outer iteration | Pinned input | Exact line per process |
 | --- | ---: | --- | --- |
@@ -9,7 +9,7 @@ Run the two document-lifetime cases from [Are We Fast Yet](https://github.com/sm
 
 ## Prepare
 
-Build the standalone runner from this directory. Set `AWFY` to the absolute AWFY package directory in hirsel-benchmarks (tested at `57a82b1869940dc169b831fba3b0cb85497ac95d`). Set `UPSTREAM` to the upstream checkout at `f35aed0a61171594804a44efe9d75f1f35360700`, `GOOSE` to the release compiler at `d5ae5bbda990923fa4129f969c7f853c20d4d1e6`, and `RUN` to a new absolute scratch directory. The entry selection affects only the manifest in the copy.
+Build the standalone runner from this directory. Set `AWFY` to the absolute AWFY package directory in hirsel-public-benchmarks (as of `17a04a3fae863f972c4642686cf33f980812afd4`). Set `UPSTREAM` to the upstream checkout at `f35aed0a61171594804a44efe9d75f1f35360700`, `GOOSE` to the release compiler at `d5ae5bbda990923fa4129f969c7f853c20d4d1e6`, and `RUN` to a new absolute scratch directory. The entry selection affects only the manifest in the copy.
 
 ```sh
 mkdir -p "$RUN"

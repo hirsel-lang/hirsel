@@ -40,6 +40,146 @@ fn critical_path_respects_host_exclusions_and_budget(root: Dir) -> Result[(), St
     Ok(())
 }
 
+fn queued(id: String, wall: u64, alone: bool, hosts: List[String]) -> fanout.QueuedRow {
+    fanout.QueuedRow(id: clone(id), estimated_wall_s: wall, alone, hosts: clone(hosts))
+}
+
+type Ran {
+    row: fanout.QueuedRow,
+    host: String,
+    ends: u64
+}
+
+fn crowd(running: List[Ran], host: String) -> (u64, bool) {
+    let mut n = 0u64
+    let mut alone = false
+    for r in running {
+        if r.host == host {
+            n += 1
+            alone = alone || r.row.alone
+        }
+    }
+    (n, alone)
+}
+
+/// Runs a queue on a virtual clock and returns each row's box and end, in the order they ended.
+/// Box `lost` is reserved as soon as a row that started on it at or after `at` looks.
+fn swept(rows: List[fanout.QueuedRow], lost: String, at: u64) -> (List[Ran], List[String]) {
+    let mut q = fanout.row_queue(rows)
+    let mut running: List[Ran] = []
+    let mut ended: List[Ran] = []
+    let mut dropped: List[String] = []
+    let mut now = 0u64
+    let mut left = false
+    loop {
+        for id in fanout.stranded(mut q) {
+            list.push(mut dropped, clone(id))
+        }
+        while let Some(s) = fanout.start_next(mut q) {
+            assert(list.contains(s.row.hosts, s.host))
+            if s.host == lost && now >= at {
+                assert(!left, "\(s.row.id) was offered a lost box")
+                left = true
+                if !fanout.leave_box(mut q, s.row.id) {
+                    list.push(mut dropped, clone(s.row.id))
+                }
+                for id in fanout.stranded(mut q) {
+                    list.push(mut dropped, clone(id))
+                }
+                continue
+            }
+            let (n, alone) = crowd(running, s.host)
+            assert(n < 2 && !alone && (!s.row.alone || n == 0))
+            list.push(
+                mut running,
+                Ran(row: clone(s.row), host: clone(s.host), ends: now + s.row.estimated_wall_s),
+            )
+        }
+        // No box with room sits beside a waiting row that it accepts.
+        for w in q.waiting {
+            for host in w.hosts {
+                let (n, alone) = crowd(running, host)
+                assert(n == 2 || alone || w.alone && n > 0)
+            }
+        }
+        if list.is_empty(running) {
+            assert(list.is_empty(q.waiting))
+            return (ended, dropped)
+        }
+        let mut first = 0u64
+        for i in 0u64 .. list.len(running) {
+            if running[i].ends < running[first].ends {
+                first = i
+            }
+        }
+        let done = list.remove(mut running, first)
+        now = done.ends
+        assert(option.is_some(fanout.end_row(mut q, done.row.id)))
+        list.push(mut ended, take done)
+    }
+}
+
+@test
+fn a_slow_row_holds_only_its_own_place() {
+    let both: List[String] = ["a", "b"]
+    let mut rows: List[
+        fanout.QueuedRow,
+    ] = [queued("slow", 400, false, both), queued("only-b", 10, false, ["b"])]
+    for i in 0u64 .. 12u64 {
+        list.push(mut rows, queued("r\(i)", 20, false, both))
+    }
+    let (ended, dropped) = swept(rows, "", 0)
+    assert(list.is_empty(dropped) && list.len(ended) == 14)
+    // 250 s of other work on the three free places ends long before the slow row.
+    let last = view ended[13]
+    assert(last.row.id == "slow" && last.ends == 400)
+    assert(ended[12].ends <= 90)
+}
+
+@test
+fn the_longest_waiting_row_starts_first_on_the_emptiest_box() {
+    let both: List[String] = ["a", "b"]
+    let mut q = fanout
+        .row_queue([
+        queued("short", 5, false, both),
+        queued("long", 60, false, both),
+        queued("middle", 30, false, both),
+        queued("idle", 20, true, both),
+    ])
+    let mut got: List[(String, String)] = []
+    while let Some(s) = fanout.start_next(mut q) {
+        list.push(mut got, (clone(s.row.id), clone(s.host)))
+    }
+    assert(got == [("long", "a"), ("middle", "b"), ("short", "a")])
+}
+
+@test
+fn a_box_reserved_during_a_sweep_passes_its_rows_on() {
+    let both: List[String] = ["a", "b"]
+    for at in [0u64, 20u64] {
+        let mut rows: List[
+            fanout.QueuedRow,
+        ] = [queued("only-a", 1, false, ["a"]), queued("idle", 7, true, both)]
+        for i in 0u64 .. 9u64 {
+            list.push(mut rows, queued("r\(i)", 20, false, both))
+        }
+        let (ended, dropped) = swept(rows, "a", at)
+        assert(dropped == ["only-a"])
+        assert(list.len(ended) == 10)
+        for r in ended {
+            assert(r.host == "b" || r.ends - r.row.estimated_wall_s < at)
+        }
+    }
+    // A row already running elsewhere does not come back to it either.
+    let all: List[String] = ["a", "b", "c"]
+    let mut q = fanout.row_queue([queued("x", 9, true, all), queued("y", 8, true, all)])
+    assert(option.unwrap(fanout.start_next(mut q)).host == "a")
+    assert(option.unwrap(fanout.start_next(mut q)).host == "b")
+    assert(fanout.leave_box(mut q, "x") && fanout.leave_box(mut q, "y"))
+    assert(option.unwrap(fanout.start_next(mut q)).host == "c")
+    assert(fanout.start_next(mut q) == None)
+}
+
 fn serve(take port: Served[ExecOp], take hand: ClockHand) -> bool waits {
     let mut served = take port
     let mut timer = take hand

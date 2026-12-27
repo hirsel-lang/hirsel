@@ -5,7 +5,7 @@ Run it alongside the coarse collectors. Rendering needs neither this command
 nor a network connection.
 
 Build from the Hirsel checkout with the shared kit. Set `BENCH` to the
-absolute path of the `bench` directory in the hirsel-benchmarks checkout
+absolute path of the `bench` directory in the hirsel-public-benchmarks checkout
 and `SNAPSHOTS` to the snapshots directory. The build binds the read-only
 `tree` and `bench` inputs so they stay fixed when you change directories.
 If the CLI asks for approval, review the printed paths and GitHub grants

@@ -4,7 +4,7 @@
 
 ## Build on Linux
 
-Set `U` to the absolute path of `hirsel-benchmarks/bench/units` and `R` to a new absolute scratch directory. Start in this workspace. The commands read the benchmark checkout without writing to it.
+Set `U` to the absolute path of `hirsel-public-benchmarks/bench/units` and `R` to a new absolute scratch directory. Start in this workspace. The commands read the benchmark checkout without writing to it.
 
 ```sh
 set -eu
