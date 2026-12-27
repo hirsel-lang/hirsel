@@ -892,6 +892,17 @@ Outcome: success.
   with `Bounds`. It returns the record count, zero at EOF. Errors preserve buffer length
   but can advance the cursor. These scoped and extended metadata operations are live-only.
   Served handles give `Denied` and no new operation uses a tape record.
+  `PosixMetadata` reports kind, size, signed modification and inode change nanoseconds,
+  owner and group IDs (`uid`, `gid` as `u32`), permission and special bits (`mode` as `u16`),
+  inode and device (`inode`, `dev` as `u64`) from one stat. `host.posix_metadata_in(d: HostDir,
+  name: Component)` describes one component without following a final link.
+  `host.next_entries_posix_meta(mut h: HostEntries, mut buf: Bytes)` appends whole
+  [POSIX records](../../core/std/api/dir.md#posix-entry-metadata) with the same cursor,
+  count, EOF and error rules as `host.next_entries_meta`, requiring
+  `host.ENTRY_POSIX_META_RECORD_BYTES` (1076) spare bytes.
+  Both require live local handles opened with `ReadPosixMetadata` and `ClassifyExecutable`.
+  Either missing right gives `Denied`. A listing opened from a `Dir` or `HostDir` keeps
+  its effective rights, including restrictions, even after its parent closes.
   `host.entries(d, at: Option[String])` opens a `HostEntries` listing of `d`'s root for `None`, or
   of the directory at `p` for `Some(p)`, with `host.open_dir`'s confinement and refusals.
   The listing is a mechanical resource whose finalizer closes its descriptor. `host.next_entries(mut h, mut buf)` appends whole records

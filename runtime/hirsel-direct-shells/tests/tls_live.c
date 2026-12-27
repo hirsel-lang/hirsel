@@ -1191,7 +1191,7 @@ static void assert_hardlink_blocked(Word ctx, Word dir, const char *path, bool s
     if (symlink_leaf) return;
     StatOutcome st = hirsel_core_host_stat(ctx, 46, dir, &name, 0, 0);
     assert(!st.outcome.status && st.outcome.error == 2 && !st.inode);
-    Word words[4] = {0};
+    Word words[7] = {0};
     Outcome pst = hirsel_core_host_dir_entry(ctx, 87, dir, &name, words, 0);
     assert(!pst.status && pst.error == 2 && !words[0] && !words[1]);
     Outcome rm = hirsel_core_host_op(ctx, 8, dir, &name, 0, 0);
@@ -1228,7 +1228,7 @@ static uint8_t hardlink_denied(Word ctx, Word cfg, Word out) {
     assert(!sreg.status && !sreg.value && sreg.error == 2);
     StatOutcome sst = hirsel_core_host_stat(ctx, 46, sub, &nested, 0, 0);
     assert(!sst.outcome.status && sst.outcome.error == 2 && !sst.inode);
-    Word swords[4] = {0};
+    Word swords[7] = {0};
     Outcome spst = hirsel_core_host_dir_entry(ctx, 87, sub, &nested, swords, 0);
     assert(!spst.status && spst.error == 2 && !swords[0] && !swords[1]);
     assert(hirsel_core_host_op(ctx, 8, sub, &nested, 0, 0).error == 2);
@@ -1249,7 +1249,7 @@ static uint8_t hardlink_denied(Word ctx, Word cfg, Word out) {
     Buffer plain = text("plain.key"), plain2 = text("plain2.key");
     StatOutcome pst = hirsel_core_host_stat(ctx, 46, dir, &plain, 0, 0);
     assert(!pst.outcome.status && !pst.outcome.error && pst.outcome.value == 13 && pst.inode);
-    Word words[4] = {0};
+    Word words[7] = {0};
     ok(hirsel_core_host_dir_entry(ctx, 87, dir, &plain, words, 0));
     assert(words[1] == 13);
     Word rf = ok(hirsel_core_host_op(ctx, 0, dir, &plain, 0, 0));

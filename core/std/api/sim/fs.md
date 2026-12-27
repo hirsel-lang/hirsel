@@ -123,8 +123,9 @@ A served `Dir` from `provide.dir` or `mount` starts with no public rights.
 image between two servers. Every simulated inode tracks its owner `uid: u32`
 (default `1000`), permission bits `mode: u16` (`0..=0o777`, masked by the
 image's `umask`, default `0o022`, on creation), and a deterministic monotonic
-`changed_ns` driven by the simulated clock and mutation counter. Between
-servers, `set_effective_uid(mut fs, uid)` configures the `euid` reported by
+`changed_ns` driven by the simulated clock and mutation counter. POSIX metadata
+returns the same inode as `stat`, device 1 and group 1000. Between servers,
+`set_effective_uid(mut fs, uid)` configures the `euid` reported by
 `dir.effective_uid` and assigned to new entries, `set_umask(mut fs, mask)`
 configures the creation umask, and `set_metadata(mut fs, path, uid, mode)` sets
 an existing entry's owner and permission bits (using `""` or `"."` for the root).

@@ -87,15 +87,18 @@ grant. Only a [`DirView`](../../../docs/spec/capabilities.md) that lists `ReadRo
 right. `Denied` answers a call on any other directory, on one opened below it and in a test. The text gives no access: a program still opens everything
 through `d`.
 
-`PosixMetadata` holds `kind`, `size`, `modified_ns`, `changed_ns`, `uid` and `mode`, all from
-one look at the entry. `changed_ns` is the time its inode last changed, which a program can't
+`PosixMetadata` holds `kind`, `size`, `modified_ns`, `changed_ns`, `uid`, `mode`, `inode`,
+`dev` and `gid` from one look at the entry. The pair `(dev, inode)` identifies the file
+even when another file has the same size and times. `uid` and `gid` identify its owner and
+group. `changed_ns` is the time its inode last changed, which a program can't
 set, so it moves even when a rewrite keeps the size and puts the modification time back. It
 is not the creation time. `mode` holds the permission bits with setuid, setgid and sticky, and
 no file type. A symbolic link is described itself, also when it points nowhere. A link earlier in the path is followed
 while it stays below `d`, as in `dir.stat`. Without both rights the answer is `Denied`, never a
 mode with bits left out. A simulated root from `provide.dir` or `sim.fs.mount` holds no rights and
 answers `Denied`; `provide.dir_with_rights` and `sim.fs.mount_with_rights` grant the selected rights
-with deterministic `uid`, `mode` and `changed_ns` ([simulator](sim/fs.md)). `dir.stat` needs no
+with deterministic metadata ([simulator](sim/fs.md)). The simulator uses device 1, group
+1000 and the same inode as `stat`. `dir.stat` needs no
 right and has none of the owner, mode or change time. [`file.posix_metadata`](file.md) gives
 the same record for an open file.
 
@@ -287,6 +290,38 @@ and advance by 43 plus the name length. Pass only complete records to the decode
 Less than `host.ENTRY_META_RECORD_BYTES` (1066) spare bytes fails with `Bounds`
 before issue. A read or stat error leaves the buffer length unchanged. The listing
 may have advanced, for instance if a name vanished during the batch.
+
+## POSIX entry metadata
+
+```
+pub fn dir.posix_metadata_in(d: HostDir, name: Component) -> Result[PosixMetadata, IoError] waits
+pub fn dir.next_entries_posix_meta(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
+pub fn dir.entry_posix_meta(buf: Bytes, at: u64) -> PosixMetadata noalloc
+```
+
+The two host calls need both `ReadPosixMetadata` and `ClassifyExecutable` on the
+directory when the handle or listing was opened. Otherwise they return `Denied`.
+A child or a listing opened from a restricted directory keeps its restrictions.
+Both calls describe a final symlink itself. These operations require a live local handle.
+
+`next_entries_posix_meta` shares the listing cursor with `next_entries` and
+`next_entries_meta`. It appends whole records in host order and returns their count,
+zero at EOF. Less than `host.ENTRY_POSIX_META_RECORD_BYTES` (1076) spare bytes
+fails with `Bounds` before issue. Errors leave the buffer length unchanged but can
+advance the cursor. Every multibyte field is little-endian.
+
+| Offset | Field | Encoding |
+| --- | --- | --- |
+| 0 | kind | u8 as in [Listing](#listing) |
+| 1 | name length | u16 |
+| 3, 11, 19 | size, inode, dev | u64 |
+| 27, 35 | modified_ns, changed_ns | i64 |
+| 43, 47 | uid, gid | u32 |
+| 51 | mode | u16 |
+| 53 | name | Raw bytes without a terminator |
+
+Decode each complete record at the previous buffer length with `dir.entry_posix_meta(buf, at)`.
+Advance by 53 plus the name length.
 
 ## Metadata
 

@@ -2,7 +2,7 @@
 
 struct Branch { above: u64, parent: u64, fd: u64, stream: u64 }
 
-struct Listing { stream: u64, fd_plus_one: u64 }
+struct Listing { stream: u64, fd_plus_one: u64, rights: u64 }
 
 // Handles are O_PATH on Linux and O_SEARCH on Darwin, which cannot list.
 // Dropping O_PATH or O_EXEC asks for read permission.
@@ -284,10 +284,14 @@ fn scoped_operation(
     data: u64,
     site: u64,
 ) -> Outcome noalloc {
-    if op == 253u8 && data == 0 {
-        local_next(ctx, dir, name, site, true)
+    if (op == 253u8 || op == 255u8) && data == 0 {
+        local_next(ctx, dir, name, site, op)
+    } else if op == 254u8 && data != 0 && can_inspect(dir_bits(dir, id), read_posix() | 2) {
+        let st = rt.stack_alloc(160, 8)
+        let rc = named_info(ctx, 254, rt.load64(dir), name, st, site)
+        posix_words(rc, st, data)
     } else if op == 250u8 && data == 0 {
-        local_entries(ctx, dir, name, site, true)
+        local_entries(ctx, id, dir, name, site, true)
     } else if (op == 251u8 || op == 252u8) && data != 0 {
         let st = rt.stack_alloc(160, 8)
         let rc = named_info(ctx, rt.u64(op), rt.load64(dir), name, st, site)
@@ -321,23 +325,21 @@ fn scoped_operation(
 }
 
 @private_kernel
+fn stat_device(st: u64) -> u64 noalloc {
+    if apple() { rt.load32(st) } else { rt.load64(st) }
+}
+
+@private_kernel
 fn metadata_fields(st: u64, out: u64) noalloc {
     rt.store64(out, stat_size(st))
     rt.store64(out + 8, stat_blocks(st))
     rt.store64(out + 16, rt.load64(st + 8))
-    rt.store64(
-        out + 24,
-        if apple() {
-            rt.load32(st)
-        } else {
-            rt.load64(st)
-        },
-    )
+    rt.store64(out + 24, stat_device(st))
     rt.store64(out + 32, stat_modified(st))
 }
 
 @private_kernel
-fn local_entries(ctx: u64, dir: u64, name: u64, site: u64, strict: bool) -> Outcome noalloc {
+fn local_entries(ctx: u64, id: u64, dir: u64, name: u64, site: u64, strict: bool) -> Outcome noalloc {
     let path = rt.stack_alloc(4096, 8)
     if name != 0 && !nested_name(name) {
         result(0, 2, 0)
@@ -364,7 +366,8 @@ fn local_entries(ctx: u64, dir: u64, name: u64, site: u64, strict: bool) -> Outc
                 let closed = c.hirsel_core_host_close(fd)
                 file_error(0 - 12)
             } else {
-                let answer = registry_record(config_of(ctx), stream, 28, fd + 1)
+                let rights = [below_bits(dir, id)]
+                let answer = record_with_tail(config_of(ctx), stream, 28, fd + 1, rt.ptr(rights), 8)
                 if answer.error != 0 {
                     list_close(stream)
                 }
@@ -375,7 +378,7 @@ fn local_entries(ctx: u64, dir: u64, name: u64, site: u64, strict: bool) -> Outc
 }
 
 @private_kernel
-fn entry_metadata(cfg: u64, fd: u64, name: u64, out: u64) -> u64 noalloc {
+fn entry_metadata(cfg: u64, fd: u64, name: u64, out: u64, posix: bool) -> u64 noalloc {
     let st = rt.stack_alloc(160, 8)
     let rc = leaf_info(fd, name, st)
     if rc != 0 {
@@ -384,21 +387,35 @@ fn entry_metadata(cfg: u64, fd: u64, name: u64, out: u64) -> u64 noalloc {
         0 - 13
     } else {
         rt.store8(out, stat_kind(st))
-        metadata_fields(st, out + 3)
+        if posix {
+            rt.store64(out + 3, stat_size(st))
+            rt.store64(out + 11, rt.load64(st + 8))
+            rt.store64(out + 19, stat_device(st))
+            rt.store64(out + 27, stat_modified(st))
+            rt.store64(out + 35, stat_changed(st))
+            rt.store32(out + 43, stat_owner(st))
+            rt.store32(out + 47, stat_group(st))
+            rt.store16(out + 51, stat_mode(st) & 0xfff)
+        } else {
+            metadata_fields(st, out + 3)
+        }
         0
     }
 }
 
 // A zero fd_plus_one remembers EOF. list_close owns the descriptor even after EOF.
 @private_kernel
-fn local_next(ctx: u64, listing: u64, buf: u64, site: u64, meta: bool) -> Outcome noalloc {
-    let header = if meta {
+fn local_next(ctx: u64, listing: u64, buf: u64, site: u64, op: u8) -> Outcome noalloc {
+    let posix = op == 255u8
+    let header = if posix {
+        53
+    } else if op == 253u8 {
         43
     } else {
         3
     }
     let needed = header + 1023
-    if buf == 0 {
+    if buf == 0 || (posix && !can_inspect(rt.borrow(Listing, listing).rights, read_posix() | 2)) {
         result(0, 2, 0)
     } else if spare(buf) < needed {
         file_error(0 - 22)
@@ -424,8 +441,8 @@ fn local_next(ctx: u64, listing: u64, buf: u64, site: u64, meta: bool) -> Outcom
                 let out = dest + used
                 if n == 0 || n > 1023 {
                     rc = 0 - 36
-                } else if meta {
-                    rc = entry_metadata(cfg, cursor.fd_plus_one - 1, name, out)
+                } else if op != 45u8 {
+                    rc = entry_metadata(cfg, cursor.fd_plus_one - 1, name, out, posix)
                 } else {
                     rt.store8(
                         out,
