@@ -2,7 +2,7 @@
 
 Run `bash hirsel-perf/run --rows roaring` in the unpacked x86-64 Linux bundle.
 GCC, GNU Make and coreutils are required. The driver uses
-[collections](https://github.com/hirsel-lang/collections/tree/f9d90508f4133fcd8cd0ed63f2dda26576b13bc9)
+[collections](https://github.com/hirsel-lang/collections/tree/9dc26b8be4178117aaecf5387166d2f09cb2e6b9)
 at the root in its manifest. The peer builds the required C sources from
 [CRoaring](https://github.com/RoaringBitmap/CRoaring/tree/2c11e65facb5841e1e879e8f561076ba0eda238c)
 with GCC `-O3 -DNDEBUG` and upstream runtime SIMD selection. Run
