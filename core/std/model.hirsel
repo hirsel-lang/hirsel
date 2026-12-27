@@ -670,6 +670,7 @@ type LivenessGraph {
     vertices: List[LivenessVertex],
     edges: List[LivenessEdge],
     strong_classes: u64,
+    classes: u64,
     limit: Option[Limit]
 }
 
@@ -690,6 +691,7 @@ fn liveness_graph[S: key, A, C: key](
         vertices: list.new(),
         edges: list.new(),
         strong_classes: map.index_len(classes),
+        classes: 0,
         limit: None,
     )
     for i in 0 .. list.len(m.init) {
@@ -774,6 +776,7 @@ fn liveness_graph[S: key, A, C: key](
         )
         from += 1
     }
+    graph.classes = map.index_len(classes)
     Ok(take graph)
 }
 
@@ -785,9 +788,10 @@ type Visit: plain {
     via: u64
 }
 
-type FairnessWitness {
+type FairnessWitness: plain {
+    component: u64,
     enabled_prefix: u64,
-    edge: Option[u64]
+    edge: u64
 }
 
 fn internal_edge(visits: List[Visit], to: u64, component: u64) -> bool noalloc {
@@ -796,62 +800,59 @@ fn internal_edge(visits: List[Visit], to: u64, component: u64) -> bool noalloc {
 
 type CycleVisit = StateWitness(u64) | EdgeWitness(u64)
 
+// `witnesses` is indexed by class. A record left by another component is absent.
 fn fair_cycle(
     graph: LivenessGraph,
     visits: List[Visit],
     members: List[u64],
     component: u64,
+    mut witnesses: List[FairnessWitness],
 ) -> Option[List[CycleVisit]] {
-    let mut classes: Map[u64, FairnessWitness] = map.new()
-    let mut first_edge: Option[u64] = None
+    let no_edge = list.len(graph.edges)
+    let mut first_edge = no_edge
     for i in 0 .. list.len(members) {
         let vertex = view graph.vertices[members[i]]
         for j in vertex.first .. vertex.end {
             let edge = view graph.edges[j]
             let inside = internal_edge(visits, edge.to, component)
-            if first_edge == None && inside {
-                first_edge = Some(j)
+            if first_edge == no_edge && inside {
+                first_edge = j
             }
             if edge.class == 0 {
                 continue
             }
             // A class absent at the entry is already disabled on every witness walk.
-            let updated = map.update(
-                mut classes,
-                edge.class,
-                scoped fn(mut witness: FairnessWitness) {
-                    if witness.enabled_prefix == i {
-                        witness.enabled_prefix += 1
-                    }
-                    if witness.edge == None && inside {
-                        witness.edge = Some(j)
-                    }
-                },
-            )
-            if i == 0 && updated == None {
-                map.insert(
-                    mut classes,
-                    edge.class,
-                    FairnessWitness(
-                        enabled_prefix: 1,
-                        edge: if inside {
-                            Some(j)
-                        } else {
-                            None
-                        },
-                    ),
-                )
+            let mut witness = witnesses[edge.class]
+            if witness.component != component {
+                if i != 0 {
+                    continue
+                }
+                witness = FairnessWitness(component, enabled_prefix: 0, edge: no_edge)
             }
+            if witness.enabled_prefix == i {
+                witness.enabled_prefix += 1
+            }
+            if witness.edge == no_edge && inside {
+                witness.edge = j
+            }
+            witnesses[edge.class] = witness
         }
     }
-    let Some(first) = first_edge else {
+    if first_edge == no_edge {
         return None
     }
     let mut walk: List[CycleVisit] = list.new()
     let mut has_edge = false
-    for (_, witness) in classes {
-        if let Some(edge) = witness.edge {
-            list.push(mut walk, EdgeWitness(edge))
+    let entry = view graph.vertices[members[0]]
+    for j in entry.first .. entry.end {
+        let class = graph.edges[j].class
+        let witness = witnesses[class]
+        if class == 0 || witness.component != component {
+            continue
+        }
+        witnesses[class].component = 0
+        if witness.edge != no_edge {
+            list.push(mut walk, EdgeWitness(witness.edge))
             has_edge = true
         } else if witness.enabled_prefix < list.len(members) {
             // The first missing member is a concrete witness of disablement.
@@ -861,50 +862,46 @@ fn fair_cycle(
         }
     }
     if !has_edge {
-        list.push(mut walk, EdgeWitness(first))
+        list.push(mut walk, EdgeWitness(first_edge))
     }
     Some(take walk)
 }
 
+// The edge each member takes on its shortest way back to the entry.
 fn return_edges(
     graph: LivenessGraph,
     visits: List[Visit],
     members: List[u64],
     component: u64,
-) -> Map[u64, u64] {
-    let mut incoming: Map[u64, List[u64]] = map.new()
-    for from in members {
-        let vertex = view graph.vertices[from]
-        for i in vertex.first .. vertex.end {
+) -> List[u64] {
+    let no_edge = list.len(graph.edges)
+    // Incoming internal edges, chained per target in reverse so that each chain reads forward.
+    let mut first: List[u64] = list.filled(list.len(graph.vertices), no_edge)
+    let mut next: List[u64] = list.filled(no_edge, no_edge)
+    for k in 0 .. list.len(members) {
+        let vertex = view graph.vertices[members[list.len(members) - 1 - k]]
+        for j in 0 .. vertex.end - vertex.first {
+            let i = vertex.end - 1 - j
             let to = graph.edges[i].to
             if internal_edge(visits, to, component) {
-                let updated = map.update(
-                    mut incoming,
-                    to,
-                    scoped fn(mut edges: List[u64]) {
-                        list.push(mut edges, i)
-                    },
-                )
-                if updated == None {
-                    map.insert(mut incoming, to, [i])
-                }
+                next[i] = first[to]
+                first[to] = i
             }
         }
     }
     let entry = members[0]
-    let mut back: Map[u64, u64] = map.new()
+    let mut back: List[u64] = list.filled(list.len(graph.vertices), no_edge)
     let mut queue: List[u64] = [entry]
-    map.insert(mut back, entry, list.len(graph.edges))
     let mut cursor: u64 = 0
     while cursor < list.len(queue) {
-        if let Some(edges) = map.get(incoming, queue[cursor]) {
-            for i in edges {
-                let from = graph.edges[i].from
-                if !map.contains(back, from) {
-                    map.insert(mut back, from, i)
-                    list.push(mut queue, from)
-                }
+        let mut i = first[queue[cursor]]
+        while i != no_edge {
+            let from = graph.edges[i].from
+            if from != entry && back[from] == no_edge {
+                back[from] = i
+                list.push(mut queue, from)
             }
+            i = next[i]
         }
         cursor += 1
     }
@@ -942,7 +939,7 @@ fn cycle_edges(
             at = graph.edges[i].to
         }
         while at != entry {
-            let i = option.unwrap(map.get(back, at))
+            let i = back[at]
             list.push(mut cycle, i)
             at = graph.edges[i].to
         }
@@ -977,144 +974,136 @@ fn liveness_trace(
     LivenessTrace(initial, prefix: take prefix, trigger, cycle: take cycle)
 }
 
-type StrongNode: key {
-    vertex: u64,
-    strong_pending: List[u64],
-    weak_pending: List[u64]
+// Labels name disjoint vertex sets, and 0 names none. Labels, DFS orders and stamps in
+// `served` come from one counter, so nothing needs clearing between components.
+type Regions {
+    labels: List[u64],
+    order: List[u64],
+    low: List[u64],
+    served: List[u64],
+    // One past the pending bit of each class: strong classes always, weak ones per search.
+    slots: List[u64],
+    next: u64
 }
 
-type StrongVisit {
-    node: StrongNode,
-    parent: u64,
-    via: u64
+fn no_regions() -> Regions {
+    Regions(
+        labels: list.new(),
+        order: list.new(),
+        low: list.new(),
+        served: list.new(),
+        slots: list.new(),
+        next: 1,
+    )
 }
 
-type StrongCycle {
-    entry: u64,
-    edges: List[u64]
-}
-
-fn strong_enabled(graph: LivenessGraph, at: u64) -> List[u64] {
-    let mut out: List[u64] = list.new()
-    let vertex = view graph.vertices[at]
-    for i in vertex.first .. vertex.end {
-        let class = graph.edges[i].class
-        if class != 0 && class <= graph.strong_classes && !list.contains(out, class) {
-            list.push(mut out, class)
-        }
-    }
-    take out
-}
-
-fn strong_next(
+// Strong classes stay pending until served. Weak ones also stop at a vertex that disables them.
+fn pending_after(
     graph: LivenessGraph,
-    strong_pending: List[u64],
-    weak_pending: List[u64],
+    slots: List[u64],
+    pending: List[u64],
     edge: LivenessEdge,
-) -> (List[u64], List[u64]) {
-    let mut strong = clone(strong_pending)
-    for class in strong_enabled(graph, edge.to) {
-        if !list.contains(strong, class) {
-            list.push(mut strong, class)
+    mut after: List[u64],
+) noalloc {
+    for word in 0 .. list.len(after) {
+        after[word] = 0
+    }
+    add_enabled(graph, slots, edge.to, mut after)
+    for word in 0 .. list.len(after) {
+        let strong = strong_word(graph.strong_classes, word)
+        after[word] = (pending[word] & strong) | (after[word] & (pending[word] | strong))
+    }
+    let slot = slots[edge.class]
+    if slot != 0 {
+        let bit = 1u64 << ((slot - 1) % 64)
+        after[(slot - 1) / 64] = (after[(slot - 1) / 64] | bit) ^ bit
+    }
+}
+
+fn nothing_pending(set: List[u64]) -> bool noalloc {
+    for word in set {
+        if word != 0 {
+            return false
         }
     }
-    if edge.class != 0 && edge.class <= graph.strong_classes {
-        if let Some(i) = list.position(
-            strong,
-            scoped fn(class: u64) -> bool {
-                class == edge.class
-            },
-        ) {
-            let _ = list.swap_remove(mut strong, i)
-        }
-    }
-    let mut weak = clone(weak_pending)
-    let enabled = view graph.vertices[edge.to]
-    for i in 0 .. list.len(weak) {
-        let class = weak[i]
-        let mut present = false
-        for j in enabled.first .. enabled.end {
-            if graph.edges[j].class == class {
-                present = true
-                break
+    true
+}
+
+// The first closed walk from `start`, by length and then edge order, that leaves no class
+// pending. Vertices pair with interned pending sets.
+fn fair_return(graph: LivenessGraph, r: Regions, start: u64, words: u64) -> Option[List[u64]] {
+    let label = r.labels[start]
+    let mut after: List[u64] = list.filled(words, 0)
+    add_enabled(graph, r.slots, start, mut after)
+    let no_sets: List[List[u64]] = list.new()
+    let mut sets = map.index_set(no_sets)
+    let _ = map.include_owned(mut sets, clone(after))
+    let no_nodes: List[(u64, u64)] = list.new()
+    let mut nodes = map.index_set(no_nodes)
+    let _ = map.include_owned(mut nodes, (start, 0u64))
+    let mut arrivals: List[(u64, u64)] = [(0, 0)]
+    let mut cursor: u64 = 0
+    while cursor < list.len(arrivals) {
+        let (at, set) = option.unwrap(map.key_at(nodes, cursor))
+        let vertex = view graph.vertices[at]
+        for i in vertex.first .. vertex.end {
+            let edge = view graph.edges[i]
+            if !inside(r, edge.to, label) {
+                continue
+            }
+            pending_after(graph, r.slots, option.unwrap(map.key_at(sets, set)), edge, mut after)
+            if edge.to == start && nothing_pending(after) {
+                let mut reverse: List[u64] = [i]
+                let mut back = cursor
+                while back != 0 {
+                    list.push(mut reverse, arrivals[back].1)
+                    back = arrivals[back].0
+                }
+                list.reverse(mut reverse)
+                return Some(take reverse)
+            }
+            let next_set = match map.index_of(sets, after) {
+                Some(known) => known,
+                None => map.include_owned(mut sets, clone(after)),
+            }
+            if map.include_owned(mut nodes, (edge.to, next_set)) == list.len(arrivals) {
+                list.push(mut arrivals, (cursor, i))
             }
         }
-        if !present || edge.class == class {
-            weak[i] = 0
-        }
+        cursor += 1
     }
-    list.retain(
-        mut weak,
-        scoped fn(class: u64) -> bool {
-            class != 0
-        },
-    )
-    (take strong, take weak)
+    None
 }
 
 fn strong_cycle(
     graph: LivenessGraph,
-    visits: List[Visit],
     members: List[u64],
-    component: u64,
+    mut r: Regions,
+    mut witnesses: List[FairnessWitness],
 ) -> Option[StrongCycle] {
+    if !keep_fair_regions(graph, members, mut r, mut witnesses) {
+        return None
+    }
+    let mut weak: List[u64] = list.new()
     for start in members {
-        let mut weak: List[u64] = list.new()
-        let start_vertex = view graph.vertices[start]
-        for i in start_vertex.first .. start_vertex.end {
+        if r.labels[start] == 0 {
+            continue
+        }
+        let vertex = view graph.vertices[start]
+        for i in vertex.first .. vertex.end {
             let class = graph.edges[i].class
-            if class > graph.strong_classes && class != 0 && !list.contains(weak, class) {
+            if class != 0 && r.slots[class] == 0 {
                 list.push(mut weak, class)
+                r.slots[class] = graph.strong_classes + list.len(weak)
             }
         }
-        let initial = StrongNode(
-            vertex: start,
-            strong_pending: strong_enabled(graph, start),
-            weak_pending: take weak,
-        )
-        let seen_initial = clone(initial)
-        let mut nodes: List[StrongVisit] = list.new()
-        list.push(mut nodes, StrongVisit(node: initial, parent: 0, via: 0))
-        let mut seen: Map[StrongNode, u64] = map.new()
-        map.insert(mut seen, take seen_initial, 0)
-        let mut cursor: u64 = 0
-        while cursor < list.len(nodes) {
-            let current = clone(nodes[cursor])
-            let vertex = view graph.vertices[current.node.vertex]
-            for i in vertex.first .. vertex.end {
-                let edge = view graph.edges[i]
-                if !internal_edge(visits, edge.to, component) {
-                    continue
-                }
-                let (
-                    strong_pending,
-                    weak_pending,
-                ) = strong_next(graph, current.node.strong_pending, current.node.weak_pending, edge)
-                if edge.to == start
-                    && list.is_empty(strong_pending)
-                    && list.is_empty(weak_pending) {
-                    let mut reverse: List[u64] = [i]
-                    let mut at = cursor
-                    while at != 0 {
-                        list.push(mut reverse, nodes[at].via)
-                        at = nodes[at].parent
-                    }
-                    list.reverse(mut reverse)
-                    return Some(StrongCycle(entry: start, edges: take reverse))
-                }
-                let node = StrongNode(
-                    vertex: edge.to,
-                    strong_pending: take strong_pending,
-                    weak_pending: take weak_pending,
-                )
-                if !map.contains(seen, node) {
-                    let index = list.len(nodes)
-                    let seen_node = clone(node)
-                    map.insert(mut seen, take seen_node, index)
-                    list.push(mut nodes, StrongVisit(node: node, parent: cursor, via: i))
-                }
-            }
-            cursor += 1
+        let words = (graph.strong_classes + list.len(weak) + 63) / 64
+        let cycle = fair_return(graph, r, start, words)
+        while let Some(class) = list.pop(mut weak) {
+            r.slots[class] = 0
+        }
+        if let Some(take edges) = take cycle {
+            return Some(StrongCycle(entry: start, edges: take edges))
         }
     }
     None
@@ -1130,6 +1119,15 @@ fn liveness_counterexample(graph: LivenessGraph) -> Option[LivenessTrace[u64]] {
     let mut frames: List[(u64, u64)] = list.new()
     let mut active: List[u64] = list.new()
     let mut members: List[u64] = list.new()
+    let mut witnesses = list.filled(
+        graph.classes + 1,
+        FairnessWitness(component: 0, enabled_prefix: 0, edge: no_edge),
+    )
+    let mut parts = if graph.strong_classes == 0 {
+        no_regions()
+    } else {
+        regions(graph)
+    }
     for root in 0 .. list.len(graph.vertices) {
         if !graph.vertices[root].premise || visits[root].order != 0 {
             continue
@@ -1176,11 +1174,13 @@ fn liveness_counterexample(graph: LivenessGraph) -> Option[LivenessTrace[u64]] {
                 }
                 list.reverse(mut members)
                 if graph.strong_classes != 0 {
-                    if let Some(cycle) = strong_cycle(graph, visits, members, component) {
+                    if let Some(cycle) = strong_cycle(graph, members, mut parts, mut witnesses) {
                         let StrongCycle(entry, take edges) = take cycle
                         return Some(liveness_trace(graph, visits, entry, take edges))
                     }
-                } else if let Some(walk) = fair_cycle(graph, visits, members, component) {
+                } else if let Some(
+                    walk,
+                ) = fair_cycle(graph, visits, members, component, mut witnesses) {
                     let cycle = cycle_edges(graph, visits, members, walk)
                     return Some(liveness_trace(graph, visits, at, take cycle))
                 }
@@ -2055,5 +2055,209 @@ pub fn conforms_check[S: key, A, L: key, O: key](
             }
             fail(take out)
         },
+    }
+}
+
+fn regions(graph: LivenessGraph) -> Regions {
+    let vertices = list.len(graph.vertices)
+    let mut slots: List[u64] = list.filled(graph.classes + 1, 0)
+    for class in 1 .. graph.strong_classes + 1 {
+        slots[class] = class
+    }
+    Regions(
+        labels: list.filled(vertices, 0),
+        order: list.filled(vertices, 0),
+        low: list.filled(vertices, 0),
+        served: list.filled(graph.classes + 1, 0),
+        slots: take slots,
+        next: 1,
+    )
+}
+
+fn fresh(mut r: Regions) -> u64 noalloc {
+    let label = r.next
+    r.next += 1
+    label
+}
+
+fn inside(r: Regions, to: u64, label: u64) -> bool noalloc {
+    to < list.len(r.labels) && r.labels[to] == label
+}
+
+fn mark_served(graph: LivenessGraph, mut r: Regions, part: List[u64], label: u64) -> bool {
+    let mut has_edge = false
+    for at in part {
+        let vertex = view graph.vertices[at]
+        for i in vertex.first .. vertex.end {
+            if inside(r, graph.edges[i].to, label) {
+                has_edge = true
+                r.served[graph.edges[i].class] = label
+            }
+        }
+    }
+    has_edge
+}
+
+fn drop_unserved(graph: LivenessGraph, mut r: Regions, part: List[u64], label: u64) -> bool {
+    let mut dropped = false
+    for at in part {
+        let vertex = view graph.vertices[at]
+        for i in vertex.first .. vertex.end {
+            let class = graph.edges[i].class
+            if class != 0 && class <= graph.strong_classes && r.served[class] != label {
+                r.labels[at] = 0
+                dropped = true
+                break
+            }
+        }
+    }
+    dropped
+}
+
+fn starves_weak(
+    graph: LivenessGraph,
+    r: Regions,
+    part: List[u64],
+    label: u64,
+    mut witnesses: List[FairnessWitness],
+) -> bool {
+    for i in 0 .. list.len(part) {
+        let vertex = view graph.vertices[part[i]]
+        for j in vertex.first .. vertex.end {
+            let class = graph.edges[j].class
+            if class <= graph.strong_classes || r.served[class] == label {
+                continue
+            }
+            if i == 0 {
+                witnesses[class] = FairnessWitness(component: label, enabled_prefix: 1, edge: 0)
+            } else if witnesses[class].component == label && witnesses[class].enabled_prefix == i {
+                witnesses[class].enabled_prefix += 1
+            }
+        }
+    }
+    let first = view graph.vertices[part[0]]
+    for j in first.first .. first.end {
+        let witness = witnesses[graph.edges[j].class]
+        if witness.component == label && witness.enabled_prefix == list.len(part) {
+            return true
+        }
+    }
+    false
+}
+
+// Give each strongly connected part of what is left of `part` its own label.
+fn split_region(
+    graph: LivenessGraph,
+    mut r: Regions,
+    part: List[u64],
+    label: u64,
+    mut parts: List[List[u64]],
+) {
+    let base = r.next
+    let mut frames: List[(u64, u64)] = list.new()
+    let mut active: List[u64] = list.new()
+    for root in part {
+        if r.labels[root] != label {
+            continue
+        }
+        list.push(mut frames, (root, graph.vertices[root].first))
+        while list.len(frames) != 0 {
+            let frame = list.len(frames) - 1
+            let (at, next_edge) = frames[frame]
+            if r.order[at] < base {
+                let order = fresh(mut r)
+                r.order[at] = order
+                r.low[at] = order
+                list.push(mut active, at)
+            }
+            if next_edge < graph.vertices[at].end {
+                frames[frame].1 += 1
+                let to = graph.edges[next_edge].to
+                if !inside(r, to, label) {
+                    continue
+                }
+                if r.order[to] < base {
+                    list.push(mut frames, (to, graph.vertices[to].first))
+                } else {
+                    r.low[at] = order.min(r.low[at], r.order[to])
+                }
+                continue
+            }
+            if r.low[at] == r.order[at] {
+                let part_label = fresh(mut r)
+                let mut piece: List[u64] = list.new()
+                while let Some(member) = list.pop(mut active) {
+                    r.labels[member] = part_label
+                    list.push(mut piece, member)
+                    if member == at {
+                        break
+                    }
+                }
+                list.push(mut parts, take piece)
+            }
+            let _ = list.pop(mut frames)
+            if frame != 0 {
+                let parent = frames[frame - 1].0
+                r.low[parent] = order.min(r.low[parent], r.low[at])
+            }
+        }
+    }
+}
+
+// Label the parts of a component that can hold a fair closed walk, and only those. Such a walk
+// is strongly connected and serves every strong class it enables, so it avoids the vertices
+// that enable one its part never serves. It also serves each weak class it never disables, so
+// it cannot lie in a part that enables a weak class throughout and never serves it.
+fn keep_fair_regions(
+    graph: LivenessGraph,
+    members: List[u64],
+    mut r: Regions,
+    mut witnesses: List[FairnessWitness],
+) -> bool {
+    let whole = fresh(mut r)
+    for at in members {
+        r.labels[at] = whole
+    }
+    let mut parts: List[List[u64]] = [clone(members)]
+    let mut kept = false
+    while let Some(take part) = list.pop(mut parts) {
+        let label = r.labels[part[0]]
+        let has_edge = mark_served(graph, mut r, part, label)
+        if has_edge && drop_unserved(graph, mut r, part, label) {
+            split_region(graph, mut r, part, label, mut parts)
+        } else if has_edge && !starves_weak(graph, r, part, label, mut witnesses) {
+            kept = true
+        } else {
+            for at in part {
+                r.labels[at] = 0
+            }
+        }
+    }
+    kept
+}
+
+type StrongCycle {
+    entry: u64,
+    edges: List[u64]
+}
+
+fn strong_word(strong_classes: u64, word: u64) -> u64 noalloc {
+    let below = word * 64
+    if strong_classes <= below {
+        0
+    } else if strong_classes - below >= 64 {
+        18446744073709551615
+    } else {
+        (1u64 << (strong_classes - below)) - 1
+    }
+}
+
+fn add_enabled(graph: LivenessGraph, slots: List[u64], at: u64, mut set: List[u64]) noalloc {
+    let vertex = view graph.vertices[at]
+    for i in vertex.first .. vertex.end {
+        let slot = slots[graph.edges[i].class]
+        if slot != 0 {
+            set[(slot - 1) / 64] |= 1u64 << ((slot - 1) % 64)
+        }
     }
 }
