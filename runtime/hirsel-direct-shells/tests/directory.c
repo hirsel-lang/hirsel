@@ -526,7 +526,7 @@ static uint8_t close_or_drop(Word ctx, Word *result, Word *input) {
         } else {
             Outcome r = hirsel_core_host_op(ctx, 3, file, NULL, 0, 0);
             if (r.status) gone(ctx, r);
-            else assert(i % 4 == 2 && (!r.error || r.error == 4));
+            else assert(i % 4 == 2 && !r.error);
         }
         meet(race);
         gone(ctx, hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0).outcome);
