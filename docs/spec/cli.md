@@ -1,20 +1,5 @@
 # Command-line interface
 
-## Resident workspace checkers
-
-Local `check`, `test`, and compatible `build` requests may reuse a
-`--resident-workspace` checker. Hirsel keeps a per-user registry below the cache
-directory and evicts the longest-idle workspace checker before exceeding the
-default cap of four. Publisher daemons use a separate key and are never evicted.
-
-`HIRSEL_RESIDENT_MAX` sets the cap, and `HIRSEL_MAX_RESIDENTS` is accepted as an
-equivalent name. Values are clamped to 16. A value of `0` disables new resident
-checkers. `HIRSEL_RESIDENT_MIN_AVAIL_MB` sets the minimum Linux `MemAvailable`
-floor before a new checker may spawn. The default is 4096 MiB, and the 15%
-`MemAvailable` to `MemTotal` floor also applies. Existing checkers remain
-reusable when the floor blocks a new process. Hosts without `/proc/meminfo`
-continue without this guard.
-
 Run `hirsel help` for the command catalog. Use `hirsel help <command>` for
 the options accepted by a command.
 
@@ -3117,11 +3102,26 @@ or answer exits 2. The client never retries an attempt and never compiles a
 missing partition locally. Running the request again reads the Depot first,
 so it reuses whatever an earlier attempt published.
 
-## Resident compiler
+## Resident workspace checkers
 
-Every `check`, `build`, `run` and `test` compiles in the process you start. No command
-contacts, starts or waits for another compiler, and no environment variable makes one do so.
-Work is shared between commands through the caches on disk.
+Local `check`, `test`, and compatible `build` requests may reuse a
+`--resident-workspace` checker. Hirsel keeps a per-user registry below the cache
+directory and evicts the longest-idle workspace checker before exceeding the
+default cap of four. Publisher daemons use a separate key and are never evicted.
+
+`HIRSEL_NO_RESIDENT=1` disables resident workspace checkers. `HIRSEL_RESIDENT_MAX`
+sets the cap, and `HIRSEL_MAX_RESIDENTS` is accepted as an equivalent name. Values
+are clamped to 16. A value of `0` disables new resident checkers. The cap applies
+per user and newly admitted workspaces evict the longest-idle entry when needed.
+
+`HIRSEL_RESIDENT_IDLE_MS` sets the idle timeout in milliseconds for a resident
+workspace checker. The default is 300000 ms and values are capped at 600000 ms.
+An empty, malformed, or zero value uses the default. `HIRSEL_RESIDENT_MIN_AVAIL_MB`
+sets the minimum Linux `MemAvailable` floor before a new checker may spawn. The
+default is 4096 MiB, and the 15% `MemAvailable` to `MemTotal` floor also applies.
+A value of `0` sets the absolute floor to zero while retaining the 15% floor.
+Existing checkers remain reusable when the floor blocks a new process. Hosts
+without `/proc/meminfo` continue without this guard.
 
 A resident compiler is an explicit session. `hirsel serve` answers one session on standard
 input and output and exits 0 when its input ends. The input is the line `session v1`, then
