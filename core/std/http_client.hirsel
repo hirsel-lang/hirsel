@@ -298,78 +298,57 @@ fn empty_head(take raw: Bytes) -> ResponseHead noalloc {
     ResponseHead(raw: take buf, parsed: http1.head(), advertised_length: None, persistent: false)
 }
 
-fn recycle_head(take h: ResponseHead) -> Bytes noalloc {
-    let ResponseHead(raw: take raw, ..) = take h
-    let mut buf = take raw
-    list.clear(mut buf)
-    take buf
+/// The last final response head with its trailers, and the scan for the next head. An
+/// `http1.Head` is over two kilobytes, so both stay in place from one exchange to the next.
+type Heads: send {
+    // Status 0 until a final head arrives.
+    last: ResponseHead,
+    trailers: http.TrailerRead,
+    pending: http1.Head,
+    cursor: http1.Cursor
 }
 
-type ResponseSlot: send = Blank(ResponseHead) | Last(ResponseHead, http.TrailerRead)
-
-fn slot_head(slot: ResponseSlot) -> View[ResponseHead] in slot noalloc {
-    match slot {
-        Blank(h) => view h,
-        Last(h, _) => view h,
-    }
+fn new_heads(take raw: Bytes) -> Heads noalloc {
+    Heads(
+        last: empty_head(take raw),
+        trailers: Unwatched,
+        pending: http1.head(),
+        cursor: http1.response_cursor(),
+    )
 }
 
-fn slot_into_head(take slot: ResponseSlot) -> ResponseHead noalloc {
-    match take slot {
-        Blank(_) => empty_head(list.new()),
-        Last(take h, _) => take h,
-    }
+fn restart_scan(mut h: Heads) noalloc {
+    http1.reset_head(mut h.pending)
+    h.cursor = http1.response_cursor()
 }
 
-fn recycle_slot(take slot: ResponseSlot) -> Bytes noalloc {
-    match take slot {
-        Blank(take h) => recycle_head(take h),
-        Last(take h, _) => recycle_head(take h),
-    }
+fn forget_response(mut h: Heads) noalloc {
+    list.clear(mut h.last.raw)
+    http1.reset_head(mut h.last.parsed)
+    h.last.advertised_length = None
+    h.last.persistent = false
+    h.trailers = Unwatched
+    restart_scan(mut h)
 }
 
-fn slot_watch_trailers(slot: ResponseSlot) -> Result[(), http.TrailerError] noalloc {
-    if let Last(_, NoTrailers) = slot {
+fn late_watch(h: Heads) -> Result[(), http.TrailerError] noalloc {
+    if let NoTrailers = h.trailers {
         Error(NotChunked)
     } else {
         Error(TooLate)
     }
 }
 
-fn slot_take_trailers(mut slot: ResponseSlot) -> Result[http.Trailers, http.TrailerError] noalloc {
-    match slot {
-        Blank(_) => Error(TooLate),
-        Last(_, mut trailers) => http.take_trailer_result(mut trailers),
-    }
-}
-
-type HeadScan: send {
-    blank: ResponseHead,
-    pending: http1.Head,
-    cursor: http1.Cursor
-}
-
-fn start_scan(take raw: Bytes) -> HeadScan noalloc {
-    HeadScan(blank: empty_head(take raw), pending: http1.head(), cursor: http1.response_cursor())
-}
-
-type ReaderScan: send {
-    last: ResponseSlot,
-    pending: http1.Head,
-    cursor: http1.Cursor
-}
-
 type ReaderBody: send {
-    head: ResponseHead,
     decoder: http.Decoder,
-    trailers: http.TrailerRead,
     truncated: bool
 }
 
-type ReaderPhase: send = Scanning(ReaderScan) | Reading(ReaderBody)
+type ReaderPhase: send = Scanning | Reading(ReaderBody)
 
 pub opaque type Reader: send {
     wire: WireBuffer,
+    heads: Heads,
     phase: ReaderPhase
 }
 
@@ -383,32 +362,7 @@ pub fn reader() -> Result[Reader, Error] {
 fn reader_with_input(input_bytes: u64) -> Reader {
     let wire = wire_buffer(input_bytes)
     let raw: Bytes = list.with_capacity(http1.HEAD_MAX)
-    Reader(
-        wire: take wire,
-        phase: Scanning(ReaderScan(
-            last: Blank(empty_head(take raw)),
-            pending: http1.head(),
-            cursor: http1.response_cursor(),
-        )),
-    )
-}
-
-fn dummy_reader_scan() -> ReaderPhase noalloc {
-    Scanning(ReaderScan(
-        last: Blank(empty_head(list.new())),
-        pending: http1.head(),
-        cursor: http1.response_cursor(),
-    ))
-}
-
-fn take_reader_scan(mut r: Reader) -> Result[ReaderScan, Error] noalloc {
-    let Scanning(_) = r.phase else {
-        return Error(State)
-    }
-    match replace(mut r.phase, dummy_reader_scan()) {
-        Scanning(take s) => Ok(take s),
-        Reading(..) => Error(State),
-    }
+    Reader(wire: take wire, heads: new_heads(take raw), phase: Scanning)
 }
 
 /// Attaches a prepaid capture after the final head and before body processing.
@@ -419,17 +373,19 @@ pub fn reader_watch_trailers(
     match r.phase {
         Reading(
             mut b,
-        ) => http.attach_trailers(mut b.decoder, b.head.raw, b.head.parsed, take capture),
-        Scanning(s) => slot_watch_trailers(s.last),
+        ) => http.attach_trailers(
+            mut b.decoder,
+            r.heads.last.raw,
+            r.heads.last.parsed,
+            take capture,
+        ),
+        Scanning => late_watch(r.heads),
     }
 }
 
 /// Takes the result once, after `read_buffered` reports the framed end.
 pub fn reader_take_trailers(mut r: Reader) -> Result[http.Trailers, http.TrailerError] noalloc {
-    match r.phase {
-        Reading(mut b) => http.take_trailer_result(mut b.trailers),
-        Scanning(mut s) => slot_take_trailers(mut s.last),
-    }
+    http.take_trailer_result(mut r.heads.trailers)
 }
 
 /// Appends the prefix that fits. Pass an unaccepted suffix again after parsing.
@@ -448,10 +404,7 @@ pub fn end_input(mut r: Reader) noalloc {
 }
 
 pub fn response_head(r: Reader) -> View[ResponseHead] in r noalloc {
-    match r.phase {
-        Scanning(s) => slot_head(s.last),
-        Reading(b) => view b.head,
-    }
+    view r.heads.last
 }
 
 fn framing_error(e: http.BodyError) -> Error noalloc {
@@ -473,15 +426,14 @@ type HeadStep: key = NoHead | GotContinue | GotFinal(ParsedFinal)
 
 fn scan_head(
     mut wire: WireBuffer,
-    mut pending: http1.Head,
-    mut cursor: http1.Cursor,
+    mut heads: Heads,
     head_request: bool,
     body_max: u64,
     at_continue: bool,
 ) -> Result[HeadStep, Error] {
     loop {
         let slice = list.slice(wire.input, wire.at, list.len(wire.input))
-        match http1.resume(slice, mut pending, mut cursor) {
+        match http1.resume(slice, mut heads.pending, mut heads.cursor) {
             Partial => return if wire.eof {
                 Error(MalformedHead)
             } else {
@@ -491,18 +443,17 @@ fn scan_head(
             TooLarge => return Error(TooLarge),
             Complete => {},
         }
-        let status = pending.status
+        let status = heads.pending.status
         if status < 100 || status > 599 {
             return Error(MalformedHead)
         }
         if status == 101 {
             return Error(UnsupportedSwitch)
         }
-        let head_end = pending.end
+        let head_end = heads.pending.end
         if status < 200 {
             wire.at += head_end
-            http1.reset_head(mut pending)
-            cursor = http1.response_cursor()
+            restart_scan(mut heads)
             if at_continue && status == 100 {
                 return Ok(GotContinue)
             }
@@ -514,7 +465,7 @@ fn scan_head(
             keep,
         ) = match http_connection_fields.response_metadata(
             slice,
-            view pending,
+            view heads.pending,
             head_request,
             body_max,
         ) {
@@ -527,69 +478,39 @@ fn scan_head(
 
 fn commit_final(
     mut wire: WireBuffer,
-    take raw: Bytes,
-    pending: http1.Head,
+    mut heads: Heads,
     final_head: ParsedFinal,
     body_max: u64,
-) -> (ResponseHead, http.Decoder, http.TrailerRead) {
-    let mut buf = take raw
-    list.clear(mut buf)
-    let _ = list.append(mut buf, list.slice(wire.input, wire.at, wire.at + final_head.head_end))
-    wire.at += final_head.head_end
-    let head = ResponseHead(
-        raw: take buf,
-        parsed: pending,
-        advertised_length: final_head.length,
-        persistent: final_head.frame != CloseDelimited && final_head.keep,
+) -> http.Decoder {
+    list.clear(mut heads.last.raw)
+    let _ = list.append(
+        mut heads.last.raw,
+        list.slice(wire.input, wire.at, wire.at + final_head.head_end),
     )
-    let decoder = http.decoder(final_head.frame, pending, body_max, http1.HEAD_MAX)
-    let trailers: http.TrailerRead = if final_head.frame == Chunked {
+    wire.at += final_head.head_end
+    http1.copy_head(mut heads.last.parsed, view heads.pending)
+    heads.last.advertised_length = final_head.length
+    heads.last.persistent = final_head.frame != CloseDelimited && final_head.keep
+    heads.trailers = if final_head.frame == Chunked {
         Pending
     } else {
         NoTrailers
     }
-    (take head, take decoder, take trailers)
-}
-
-fn commit_scan(
-    mut wire: WireBuffer,
-    take scan: HeadScan,
-    final_head: ParsedFinal,
-    body_max: u64,
-) -> (ResponseHead, http.Decoder, http.TrailerRead) {
-    let HeadScan(blank: take blank, pending, ..) = take scan
-    commit_final(mut wire, recycle_head(take blank), pending, final_head, body_max)
+    http.decoder(final_head.frame, view heads.pending, body_max, http1.HEAD_MAX)
 }
 
 /// Parses past interim heads. True prepares a body read and exposes a final head.
 pub fn parse_head(mut r: Reader, head_request: bool, body_max: u64) -> Result[bool, Error] {
-    let mut s = take_reader_scan(mut r)?
-    let step = scan_head(mut r.wire, mut s.pending, mut s.cursor, head_request, body_max, false)
-    match step {
-        Ok(GotFinal(info)) => {
-            let ReaderScan(last: take last, pending, ..) = take s
-            let (
-                take head,
-                take decoder,
-                take trailers,
-            ) = commit_final(mut r.wire, recycle_slot(take last), pending, info, body_max)
-            r
-                .phase = Reading(ReaderBody(
-                head: take head,
-                decoder: take decoder,
-                trailers: take trailers,
-                truncated: false,
-            ))
+    let Scanning = r.phase else {
+        return Error(State)
+    }
+    match scan_head(mut r.wire, mut r.heads, head_request, body_max, false)? {
+        GotFinal(info) => {
+            let decoder = commit_final(mut r.wire, mut r.heads, info, body_max)
+            r.phase = Reading(ReaderBody(decoder: take decoder, truncated: false))
             Ok(true)
         },
-        Ok(NoHead) | Ok(GotContinue) => {
-            r.phase = Scanning(take s)
-            Ok(false)
-        },
-        Error(e) => {
-            r.phase = Scanning(take s)
-            Error(e)
-        },
+        NoHead | GotContinue => Ok(false),
     }
 }
 
@@ -643,60 +564,48 @@ pub fn read_buffered(mut r: Reader, mut into: Bytes) -> Result[BodyRead, Error] 
     if room == 0 {
         return Error(NoSpace)
     }
-    let mut b = match replace(mut r.phase, dummy_reader_scan()) {
-        Reading(take body) => take body,
-        Scanning(take s) => {
-            let done = match s.last {
-                Blank(_) => false,
-                Last(_, _) => true,
+    let progress = match r.phase {
+        Scanning => return if r.heads.last.parsed.status != 0 {
+            Ok(End)
+        } else {
+            Error(State)
+        },
+        Reading(mut b) => {
+            let step = read_staged(
+                r.wire.input,
+                mut r.wire.at,
+                r.wire.eof,
+                mut b.truncated,
+                mut b.decoder,
+                mut into,
+                room,
+            )
+            match step {
+                Ok(End) => {
+                    r.heads.trailers = http.complete_trailers(mut b.decoder)
+                },
+                Error(_) => {
+                    if let Pending = r.heads.trailers {
+                        if let Some(e) = http.body_error(b.decoder) {
+                            r.heads.trailers = Refused(e)
+                        }
+                    }
+                },
+                Ok(NeedInput | Data(..)) => {},
             }
-            r.phase = Scanning(take s)
-            return if done {
-                Ok(End)
-            } else {
-                Error(State)
-            }
+            step
         },
     }
-    let progress = read_staged(
-        r.wire.input,
-        mut r.wire.at,
-        r.wire.eof,
-        mut b.truncated,
-        mut b.decoder,
-        mut into,
-        room,
-    )
-    match progress {
-        Ok(End) => {
-            let trailers = http.complete_trailers(mut b.decoder)
-            let ReaderBody(head: take head, ..) = take b
-            r
-                .phase = Scanning(ReaderScan(
-                last: Last(take head, take trailers),
-                pending: http1.head(),
-                cursor: http1.response_cursor(),
-            ))
-        },
-        Error(_) => {
-            if let Pending = b.trailers {
-                if let Some(e) = http.body_error(b.decoder) {
-                    b.trailers = Refused(e)
-                }
-            }
-            r.phase = Reading(take b)
-        },
-        Ok(NeedInput | Data(..) | End) | Error(..) => {
-            r.phase = Reading(take b)
-        },
+    if let Ok(End) = progress {
+        restart_scan(mut r.heads)
+        r.phase = Scanning
     }
     progress
 }
 
 type IdleState: send {
     writer: WriteHalf,
-    accepts_trailers: bool,
-    last: ResponseSlot
+    accepts_trailers: bool
 }
 
 type UploadBody: send = UploadFixed(u64) | UploadChunked(Option[http.TrailerSink]) | SentWhole
@@ -705,14 +614,12 @@ type UploadState: send {
     writer: WriteHalf,
     body: UploadBody,
     head_request: bool,
-    close_after: bool,
-    scan: HeadScan
+    close_after: bool
 }
 
 type CutState: send {
     head_request: bool,
-    cause: Error,
-    scan: HeadScan
+    cause: Error
 }
 
 type DownloadWriter: send =
@@ -722,9 +629,7 @@ type DownloadWriter: send =
     | WriteFailed
 
 type DownloadState: send {
-    head: ResponseHead,
     decoder: http.Decoder,
-    trailers: http.TrailerRead,
     writer: DownloadWriter,
     head_request: bool
 }
@@ -734,57 +639,31 @@ type Phase: send =
     | Upload(UploadState)
     | Cut(CutState)
     | Download(DownloadState)
-    | Closed(ResponseSlot)
-
-fn closed_empty() -> Phase noalloc {
-    Closed(Blank(empty_head(list.new())))
-}
-
-fn close_connection(mut c: Connection) noalloc {
-    let prev = replace(mut c.state, closed_empty())
-    c.state = match take prev {
-        Idle(take idle) => {
-            let IdleState(last: take last, ..) = take idle
-            Closed(take last)
-        },
-        Download(take d) => {
-            let DownloadState(head: take head, trailers: take trailers, ..) = take d
-            Closed(Last(take head, take trailers))
-        },
-        Closed(take last) => Closed(take last),
-        Upload(_) | Cut(_) => closed_empty(),
-    }
-}
+    | Closed
 
 fn take_upload(mut c: Connection) -> Result[UploadState, Error] noalloc {
     let Upload(_) = c.state else {
         return Error(State)
     }
-    match replace(mut c.state, closed_empty()) {
+    match replace(mut c.state, Closed) {
         Upload(take u) => Ok(take u),
-        Idle(..) | Cut(..) | Download(..) | Closed(..) => Error(State),
+        Idle(..) | Cut(..) | Download(..) | Closed => Error(State),
     }
 }
 
 fn complete_download(
     mut c: Connection,
-    take head: ResponseHead,
     take trailers: http.TrailerRead,
     take writer: DownloadWriter,
 ) noalloc {
-    let persistent = head.persistent
-    if persistent {
+    c.heads.trailers = take trailers
+    if c.heads.last.persistent {
         if let KeepAlive(take output) = take writer {
-            c
-                .state = Idle(IdleState(
-                writer: take output,
-                accepts_trailers: false,
-                last: Last(take head, take trailers),
-            ))
+            c.state = Idle(IdleState(writer: take output, accepts_trailers: false))
             return
         }
     }
-    c.state = Closed(Last(take head, take trailers))
+    c.state = Closed
 }
 
 /// What the request's body still takes: plain bytes, chunks, or nothing
@@ -819,6 +698,7 @@ pub opaque type Connection: send {
     clock: Clock,
     deadline: u64,
     silence_ns: Option[u64],
+    heads: Heads,
     state: Phase,
     head_committed: bool,
     response_committed: bool,
@@ -966,7 +846,7 @@ fn send_head[G](
 
 fn check_deadline(mut c: Connection) -> Result[(), Error] noalloc {
     if host.mono_ns(c.clock) >= c.deadline {
-        close_connection(mut c)
+        c.state = Closed
         Error(Deadline)
     } else {
         Ok(())
@@ -1161,11 +1041,8 @@ fn buffered_connection(
         clock,
         deadline: deadline_ns,
         silence_ns: None,
-        state: Idle(IdleState(
-            writer: take output,
-            accepts_trailers: false,
-            last: Blank(empty_head(take raw)),
-        )),
+        heads: new_heads(take raw),
+        state: Idle(IdleState(writer: take output, accepts_trailers: false)),
         head_committed: false,
         response_committed: false,
         authenticated_end,
@@ -1233,14 +1110,7 @@ pub fn await_continue(mut c: Connection, wait_ns: u64) -> Result[Continue, Error
     let until = order.min(int.saturating_add(host.mono_ns(c.clock), wait_ns), c.deadline)
     loop {
         check_deadline(mut c)?
-        match scan_head(
-            mut c.wire,
-            mut u.scan.pending,
-            mut u.scan.cursor,
-            u.head_request,
-            0xffffffffffffffff,
-            true,
-        )? {
+        match scan_head(mut c.wire, mut c.heads, u.head_request, 0xffffffffffffffff, true)? {
             GotContinue => {
                 // An interim head is not the response: a failure after it is still
                 // uncertain (HTTP-18).
@@ -1249,19 +1119,12 @@ pub fn await_continue(mut c: Connection, wait_ns: u64) -> Result[Continue, Error
                 return Ok(Continued)
             },
             GotFinal(info) => {
-                let UploadState(head_request, scan: take scan, ..) = take u
-                let (
-                    take head,
-                    take decoder,
-                    take trailers,
-                ) = commit_scan(mut c.wire, take scan, info, 0xffffffffffffffff)
+                let decoder = commit_final(mut c.wire, mut c.heads, info, 0xffffffffffffffff)
                 c
                     .state = Download(DownloadState(
-                    head: take head,
                     decoder: take decoder,
-                    trailers: take trailers,
                     writer: RetireEarly,
-                    head_request,
+                    head_request: u.head_request,
                 ))
                 return Ok(FinalHead)
             },
@@ -1391,23 +1254,19 @@ fn start_parts[G](
     } else {
         None
     }
-    let Idle(take idle) = replace(mut c.state, closed_empty()) else {
+    let Idle(take idle) = replace(mut c.state, Closed) else {
         return Error(State)
     }
-    let IdleState(writer: take idle_writer, last: take idle_last, ..) = take idle
+    let IdleState(writer: take idle_writer, ..) = take idle
     let mut secrets: List[Secret[Bytes]] = list.new()
     if encoded.secrets != 0 {
         http_request.secret_list(mut secrets, headers, body, encoded.secrets)
     }
     let Some(take guard) = acquire() else {
-        c
-            .state = Idle(IdleState(
-            writer: take idle_writer,
-            accepts_trailers: false,
-            last: take idle_last,
-        ))
+        c.state = Idle(IdleState(writer: take idle_writer, accepts_trailers: false))
         return Error(Write(Denied))
     }
+    forget_response(mut c.heads)
     let mut writer = take idle_writer
     send_head(mut c, secrets, body, encoded, marks, mut writer, take guard)?
     check_deadline(mut c)?
@@ -1416,13 +1275,11 @@ fn start_parts[G](
         Chunks => UploadChunked(take paid),
         Whole => SentWhole,
     }
-    let scan = start_scan(recycle_slot(take idle_last))
     let uploading = UploadState(
         writer: take writer,
         body: take upload_body,
         head_request: method == "HEAD",
         close_after: encoded.close,
-        scan: take scan,
     )
     c.state = Upload(take uploading)
     Ok(())
@@ -1460,8 +1317,7 @@ pub fn write(mut c: Connection, data: Bytes) -> Result[(), Error] waits {
                 | Deadline
                 | Cancelled
                 | PrematureEof => {
-                let UploadState(head_request, scan: take scan, ..) = take u
-                c.state = Cut(CutState(head_request, cause: e, scan: take scan))
+                c.state = Cut(CutState(head_request: u.head_request, cause: e))
             },
         },
     }
@@ -1562,8 +1418,7 @@ pub fn write_segments(mut c: Connection, segments: List[Segment]) -> Result[(), 
             )
                 | Deadline
                 | Cancelled => {
-                let UploadState(head_request, scan: take scan, ..) = take u
-                c.state = Cut(CutState(head_request, cause: e, scan: take scan))
+                c.state = Cut(CutState(head_request: u.head_request, cause: e))
             },
             InvalidRequest
                 | State
@@ -1732,7 +1587,7 @@ pub fn finish_request_trailers(
     let mut sink = take paid
     for (name, value) in fields {
         if let Error(e) = http.terminal(mut sink, name, value) {
-            c.state = closed_empty()
+            c.state = Closed
             return Error(
                 if let Limits = e {
                     FieldsTooLarge
@@ -1745,7 +1600,7 @@ pub fn finish_request_trailers(
     let block = match http.finish_terminal(take sink) {
         Ok(take b) => take b,
         Error(_) => {
-            c.state = closed_empty()
+            c.state = Closed
             return Error(InvalidRequest)
         },
     }
@@ -1754,20 +1609,12 @@ pub fn finish_request_trailers(
 
 // Reads the final head sent before or after the upload's write failed.
 fn answer_after(mut c: Connection, body_max: u64) -> Result[(), Error] waits {
-    let Cut(take cut) = replace(mut c.state, closed_empty()) else {
+    let Cut(take cut) = replace(mut c.state, Closed) else {
         return Error(State)
     }
-    let CutState(head_request, cause, scan: take cut_scan) = take cut
-    let mut scan = take cut_scan
+    let CutState(head_request, cause) = take cut
     let info = loop {
-        match scan_head(
-            mut c.wire,
-            mut scan.pending,
-            mut scan.cursor,
-            head_request,
-            body_max,
-            false,
-        ) {
+        match scan_head(mut c.wire, mut c.heads, head_request, body_max, false) {
             Ok(GotFinal(parsed)) => break parsed,
             Ok(NoHead) | Ok(GotContinue) => {},
             Error(_) => return Error(cause),
@@ -1780,20 +1627,9 @@ fn answer_after(mut c: Connection, body_max: u64) -> Result[(), Error] waits {
     if let Error(_) = check_deadline(mut c) {
         return Error(cause)
     }
-    let (
-        take head,
-        take decoder,
-        take trailers,
-    ) = commit_scan(mut c.wire, take scan, info, body_max)
+    let decoder = commit_final(mut c.wire, mut c.heads, info, body_max)
     c.response_committed = true
-    c
-        .state = Download(DownloadState(
-        head: take head,
-        decoder: take decoder,
-        trailers: take trailers,
-        writer: WriteFailed,
-        head_request,
-    ))
+    c.state = Download(DownloadState(decoder: take decoder, writer: WriteFailed, head_request))
     Ok(())
 }
 
@@ -1818,8 +1654,7 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
                 None,
             ))
             if let Error(e) = written {
-                let UploadState(head_request, scan: take scan, ..) = take u
-                c.state = Cut(CutState(head_request, cause: e, scan: take scan))
+                c.state = Cut(CutState(head_request: u.head_request, cause: e))
                 return answer_after(mut c, body_max)
             }
         },
@@ -1827,14 +1662,7 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
     }
     let info = loop {
         check_deadline(mut c)?
-        match scan_head(
-            mut c.wire,
-            mut u.scan.pending,
-            mut u.scan.cursor,
-            u.head_request,
-            body_max,
-            false,
-        )? {
+        match scan_head(mut c.wire, mut c.heads, u.head_request, body_max, false)? {
             GotFinal(parsed) => {
                 check_deadline(mut c)?
                 break parsed
@@ -1843,12 +1671,8 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
         }
         receive_staged(mut c, http1.HEAD_MAX)?
     }
-    let UploadState(writer: take writer, head_request, close_after, scan: take scan, ..) = take u
-    let (
-        take head,
-        take decoder,
-        take trailers,
-    ) = commit_scan(mut c.wire, take scan, info, body_max)
+    let UploadState(writer: take writer, head_request, close_after, ..) = take u
+    let decoder = commit_final(mut c.wire, mut c.heads, info, body_max)
     let download_writer: DownloadWriter = if close_after {
         HoldUntilEof(take writer)
     } else {
@@ -1856,9 +1680,7 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
     }
     c
         .state = Download(DownloadState(
-        head: take head,
         decoder: take decoder,
-        trailers: take trailers,
         writer: take download_writer,
         head_request,
     ))
@@ -1867,13 +1689,7 @@ fn finish_upload(mut c: Connection, terminals: Bytes, body_max: u64) -> Result[(
 
 /// Borrows the response head through the connection's next mutation.
 pub fn head(c: Connection) -> View[ResponseHead] in c noalloc {
-    match c.state {
-        Idle(idle) => slot_head(idle.last),
-        Upload(u) => view u.scan.blank,
-        Cut(cut) => view cut.scan.blank,
-        Download(d) => view d.head,
-        Closed(last) => slot_head(last),
-    }
+    view c.heads.last
 }
 
 /// Attaches a prepaid response capture before the first body read.
@@ -1884,27 +1700,24 @@ pub fn watch_trailers(
     match c.state {
         Download(
             mut d,
-        ) => http.attach_trailers(mut d.decoder, d.head.raw, d.head.parsed, take capture),
-        Idle(idle) => slot_watch_trailers(idle.last),
-        Closed(last) => slot_watch_trailers(last),
-        Upload(_) | Cut(_) => Error(TooLate),
+        ) => http.attach_trailers(
+            mut d.decoder,
+            c.heads.last.raw,
+            c.heads.last.parsed,
+            take capture,
+        ),
+        Idle(_) | Upload(_) | Cut(_) | Closed => late_watch(c.heads),
     }
 }
 
 /// Takes the available result without reading or waiting on the connection.
 pub fn take_trailers(mut c: Connection) -> Result[http.Trailers, http.TrailerError] noalloc {
-    match c.state {
-        Download(mut d) => http.take_trailer_result(mut d.trailers),
-        Idle(mut idle) => slot_take_trailers(mut idle.last),
-        Closed(mut last) => slot_take_trailers(mut last),
-        Upload(_) | Cut(_) => Error(TooLate),
-    }
+    http.take_trailer_result(mut c.heads.trailers)
 }
 
-fn fail_download(mut c: Connection, take d: DownloadState, e: Error) -> Error noalloc {
-    let DownloadState(head: take head, decoder: take decoder, trailers: take trailers, ..) = take d
-    let next_trailers: http.TrailerRead = if let Pending = trailers {
-        let fault = if let Some(error) = http.body_error(decoder) {
+fn fail_download(mut c: Connection, d: DownloadState, e: Error) -> Error noalloc {
+    if let Pending = c.heads.trailers {
+        let fault = if let Some(error) = http.body_error(d.decoder) {
             error
         } else {
             http.BodyError(
@@ -1916,11 +1729,9 @@ fn fail_download(mut c: Connection, take d: DownloadState, e: Error) -> Error no
                 close: true,
             )
         }
-        Refused(fault)
-    } else {
-        take trailers
+        c.heads.trailers = Refused(fault)
     }
-    c.state = Closed(Last(take head, take next_trailers))
+    c.state = Closed
     e
 }
 
@@ -1934,14 +1745,14 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] waits {
     if room == 0 {
         return Error(NoSpace)
     }
-    let Download(take response) = replace(mut c.state, closed_empty()) else {
+    let Download(take response) = replace(mut c.state, Closed) else {
         return Error(State)
     }
     let mut d = take response
     let mut truncated = false
     loop {
         if let Error(e) = check_deadline(mut c) {
-            return Error(fail_download(mut c, take d, e))
+            return Error(fail_download(mut c, d, e))
         }
         let unproven_end = if let WriteFailed = d.writer {
             !c.authenticated_end && http.until_eof(d.decoder)
@@ -1965,15 +1776,15 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] waits {
                 // A failed send can take the socket's reset error, after which a cut
                 // stream reads as ended.
                 if unproven_end {
-                    return Error(fail_download(mut c, take d, PrematureEof))
+                    return Error(fail_download(mut c, d, PrematureEof))
                 }
                 let trailers = http.complete_trailers(mut d.decoder)
-                let DownloadState(head: take head, writer: take writer, ..) = take d
-                complete_download(mut c, take head, take trailers, take writer)
+                let DownloadState(writer: take writer, ..) = take d
+                complete_download(mut c, take trailers, take writer)
                 return Ok(0)
             },
             Ok(NeedInput) => {},
-            Error(e) => return Error(fail_download(mut c, take d, e)),
+            Error(e) => return Error(fail_download(mut c, d, e)),
         }
         let allowance = match http.body_payload(d.decoder) {
             Some(window) => {
@@ -1989,12 +1800,12 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] waits {
                         Ok(n) => n,
                         Error(e) => {
                             list.truncate(mut into, original_len)
-                            return Error(fail_download(mut c, take d, e))
+                            return Error(fail_download(mut c, d, e))
                         },
                     }
                     if let Error(e) = check_deadline(mut c) {
                         list.truncate(mut into, original_len)
-                        return Error(fail_download(mut c, take d, e))
+                        return Error(fail_download(mut c, d, e))
                     }
                     if n == 0 {
                         c.wire.eof = true
@@ -2011,7 +1822,7 @@ pub fn read(mut c: Connection, mut into: Bytes) -> Result[u64, Error] waits {
             None => 4096u64,
         }
         if let Error(e) = receive_staged(mut c, allowance) {
-            return Error(fail_download(mut c, take d, e))
+            return Error(fail_download(mut c, d, e))
         }
     }
 }
@@ -2028,15 +1839,12 @@ pub fn reusable(c: Connection) -> bool noalloc {
 /// ends: neither side asked to close and the body is not delimited by close.
 pub fn keeps_alive(c: Connection) -> bool noalloc {
     match c.state {
-        Idle(idle) => match idle.last {
-            Blank(_) => false,
-            Last(h, _) => h.persistent,
-        },
+        Idle(_) => c.heads.last.persistent,
         Download(d) => match d.writer {
-            KeepAlive(_) => d.head.persistent,
+            KeepAlive(_) => c.heads.last.persistent,
             HoldUntilEof(_) | RetireEarly | WriteFailed => false,
         },
-        Upload(_) | Cut(_) | Closed(_) => false,
+        Upload(_) | Cut(_) | Closed => false,
     }
 }
 
@@ -2069,7 +1877,7 @@ pub fn checkout_idle(mut c: Connection) -> bool waits {
             return true
         }
     }
-    close_connection(mut c)
+    c.state = Closed
     false
 }
 
@@ -2079,20 +1887,20 @@ pub fn end_empty(mut c: Connection) -> bool noalloc {
     let Download(_) = c.state else {
         return false
     }
-    match replace(mut c.state, closed_empty()) {
+    match replace(mut c.state, Closed) {
         Download(take response) => {
             let mut d = take response
             if http.body_finished(d.decoder) {
                 let trailers = http.complete_trailers(mut d.decoder)
-                let DownloadState(head: take head, writer: take writer, ..) = take d
-                complete_download(mut c, take head, take trailers, take writer)
+                let DownloadState(writer: take writer, ..) = take d
+                complete_download(mut c, take trailers, take writer)
                 true
             } else {
                 c.state = Download(take d)
                 false
             }
         },
-        Idle(..) | Upload(..) | Cut(..) | Closed(..) => false,
+        Idle(..) | Upload(..) | Cut(..) | Closed => false,
     }
 }
 
@@ -2119,8 +1927,8 @@ pub fn limit_response(mut c: Connection, max: u64) -> Result[http.Framing, Error
         if !http.body_fresh(d.decoder) {
             return Error(State)
         }
-        let h = d.head.parsed
-        let frame = match http.response_framing(d.head.raw, view h, d.head_request, max) {
+        let h = view c.heads.last
+        let frame = match http.response_framing(h.raw, view h.parsed, d.head_request, max) {
             Ok(value) => value,
             Error(e) => return Error(framing_error(e)),
         }
@@ -2192,19 +2000,9 @@ pub fn transform_fixed[C](
 
 /// Closes the socket, retaining its response head.
 pub fn close_response(take c: Connection) -> ResponseHead noalloc {
-    let Connection(state: take state, ..) = take c
-    match take state {
-        Idle(take idle) => {
-            let IdleState(last: take last, ..) = take idle
-            slot_into_head(take last)
-        },
-        Upload(_) | Cut(_) => empty_head(list.new()),
-        Download(take d) => {
-            let DownloadState(head: take head, ..) = take d
-            take head
-        },
-        Closed(take last) => slot_into_head(take last),
-    }
+    let Connection(heads: take heads, ..) = take c
+    let Heads(last: take last, ..) = take heads
+    take last
 }
 
 /// Whether the connection holds a final response head and none of its body
@@ -2259,7 +2057,7 @@ pkg fn relay_length(c: Connection) -> Option[u64] noalloc {
     }
     if http.body_finished(d.decoder) {
         if d.head_request {
-            d.head.advertised_length
+            c.heads.last.advertised_length
         } else {
             Some(0u64)
         }
@@ -2272,34 +2070,20 @@ pkg fn relay_bytes(c: Connection, span: http1.Span) -> View[Bytes] in c noalloc 
     list.slice(c.wire.input, span.start, span.end)
 }
 
-/// Whether the CRLF that ends a chunk was received right after `span`.
-pkg fn relay_closed(c: Connection, span: http1.Span) -> bool noalloc {
-    let input = view c.wire.input
-    list.len(input) - span.end >= 2 && input[span.end] == b'\r' && input[span.end + 1] == b'\n'
+/// Payload of a relayed body in the wire buffer, and whether the body ended cleanly after it.
+pkg type RelayBlock: key {
+    payload: http1.Span,
+    last: bool
 }
 
-pkg fn relay_prefix(mut c: Connection) -> http1.Span noalloc {
-    let start = c.wire.at
-    if let Download(mut d) = c.state {
-        if let Some(left) = http.fixed_remaining(d.decoder) {
-            let n = order.min(left, list.len(c.wire.input) - start)
-            if n > 0 {
-                http.advance_body_payload(mut d.decoder, n)
-                c.wire.at += n
-            }
-        }
-    }
-    http1.Span(start, end: c.wire.at)
-}
-
-pkg fn relay_next(
-    mut c: Connection,
-    idle_ms: u64,
-    end: u64,
-) -> Result[Option[http1.Span], Error] waits {
+/// Takes what was received of the body as one block, possibly empty. Each payload moves down to
+/// the one before it, over the chunk framing between them. A framing error after some payload
+/// waits for the next call.
+pkg fn relay_ready(mut c: Connection) -> Result[RelayBlock, Error] noalloc {
+    let mut payload = http1.Span(start: c.wire.at, end: c.wire.at)
     loop {
-        let start = c.wire.at
-        let input = list.slice(c.wire.input, start, list.len(c.wire.input))
+        let from = c.wire.at
+        let input = list.slice(c.wire.input, from, list.len(c.wire.input))
         let step = if let Download(mut d) = c.state {
             let progress = http.decode(mut d.decoder, input)
             c.wire.at += d.decoder.used
@@ -2308,18 +2092,78 @@ pkg fn relay_next(
             return Error(State)
         }
         match step {
-            Data(
-                span,
-            ) => return Ok(Some(http1.Span(start: start + span.start, end: start + span.end))),
-            Done => return Ok(None),
-            Failed(e) => return Error(framing_error(e)),
-            More => {},
+            Data(span) => {
+                let start = from + span.start
+                let size = span.end - span.start
+                if payload.start == payload.end {
+                    payload = http1.Span(start, end: start + size)
+                } else {
+                    list.copy_within(mut c.wire.input, start, payload.end, size)
+                    payload.end += size
+                }
+            },
+            Done => return Ok(RelayBlock(payload, last: true)),
+            More => return Ok(RelayBlock(payload, last: false)),
+            Failed(e) => return if payload.start == payload.end {
+                Error(framing_error(e))
+            } else {
+                Ok(RelayBlock(payload, last: false))
+            },
+        }
+    }
+}
+
+/// Ends the chunk that a non-empty `block` becomes with its CRLF, and a finished body with the
+/// last chunk too. Returns the payload with that ending.
+pkg fn relay_frame(mut c: Connection, block: RelayBlock) -> http1.Span {
+    let ending = string.as_bytes(
+        if block.last {
+            "\r\n0\r\n\r\n"
+        } else {
+            "\r\n"
+        },
+    )
+    let mut payload = block.payload
+    let mut end = payload.end + list.len(ending)
+    if end <= c.wire.at {
+        list.copy_from_slice(mut c.wire.input, payload.end, ending)
+        return http1.Span(start: payload.start, end)
+    }
+    // The payload reaches the end of what was received. `relay_next` leaves room after it. A
+    // block that came with the head has the head's bytes before it.
+    let over = int.saturating_sub(end, list.capacity(c.wire.input))
+    if over != 0 {
+        list.copy_within(
+            mut c.wire.input,
+            payload.start,
+            payload.start - over,
+            payload.end - payload.start,
+        )
+        payload = http1.Span(start: payload.start - over, end: payload.end - over)
+        end -= over
+    }
+    list.truncate(mut c.wire.input, payload.end)
+    list.append(mut c.wire.input, ending)
+    c.wire.at = end
+    http1.Span(start: payload.start, end)
+}
+
+/// Waits for the next block of a relayed reply's body, each receive for at most `idle_ms` and
+/// until the relay lifetime `end`. Only the block that ends the body can be empty.
+pkg fn relay_next(mut c: Connection, idle_ms: u64, end: u64) -> Result[RelayBlock, Error] waits {
+    loop {
+        let block = relay_ready(mut c)?
+        if block.last || block.payload.start != block.payload.end {
+            return Ok(block)
         }
         if c.wire.eof {
             return Error(PrematureEof)
         }
+        compact_wire(mut c.wire)
+        list.reserve(mut c.wire.input, 3)
+        let room = order.min(http1.HEAD_MAX, list.capacity(c.wire.input))
         c.deadline = order.min(end, clock.deadline_after_ms(host.mono_ns(c.clock), idle_ms))
-        receive_staged(mut c, http1.HEAD_MAX)?
+        receive_staged(mut c, room - 2)?
     }
 }
 

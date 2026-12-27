@@ -448,7 +448,7 @@ fn exchange_ending(n: Net, c: Clock, addr: Addr, ms: u64) -> (Bytes, ReplyEnd) w
     let mut output = take w
     let until = At(c, after_ms(host.mono_ns(c), ms))
     let _ = std.net.send_all(mut output, b"GET /relay HTTP/1.1\r\nHost: a\r\n\r\n", b"", until)
-    let mut wire: Bytes = list.with_capacity(16384)
+    let mut wire: Bytes = list.with_capacity(65536)
     let ending = read_reply(mut input, mut wire, 0, false, until)
     (take wire, ending)
 }
@@ -536,7 +536,8 @@ type PoolProbe: send {
     n: Net,
     c: Clock,
     origin: Addr,
-    returned: Sender[Box[std.http_client.Connection]]
+    returned: Sender[Box[std.http_client.Connection]],
+    approvals: Sender[std.stream_watch.Probe]
 }
 
 fn pooled_route(
@@ -545,6 +546,28 @@ fn pooled_route(
     mut _out: std.http.Responder,
     s: PoolProbe,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    Ok(Reply(pooled_reply(s)?))
+}
+
+fn guarded_route(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    s: PoolProbe,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let mut reply = pooled_reply(s)?
+    let guard = std.stream_watch.release_guard(s.approvals, std.http.copy_bytes(b"key"))
+    std.http.guard_read(mut reply, Some(guard), None)
+    Ok(Reply(take reply))
+}
+
+fn approve(take asked: Receiver[std.stream_watch.Probe]) waits {
+    while let Ok(Probe(key: _, reply)) = channel.receive(asked) {
+        let _ = channel.try_send(reply, true)
+    }
+}
+
+fn pooled_reply(s: PoolProbe) -> Result[std.http.Response, std.http.HandlerError] waits {
     let end = after_ms(host.mono_ns(s.c), 500)
     let mut up = result.unwrap(std.http_client.open_relay(s.n, s.origin, "up.test", s.c, end))
     let ask = std.http_client.Request(
@@ -554,7 +577,7 @@ fn pooled_route(
         body: Fixed(0),
     )
     result.unwrap(std.http_client.start(mut up, ask, end))
-    result.unwrap(std.http_client.finish_request(mut up, 8192))
+    result.unwrap(std.http_client.finish_request(mut up, 65536))
     let mut reply = std.http.response_pooled(
         200,
         box.new(take up),
@@ -562,7 +585,7 @@ fn pooled_route(
         channel.sender(s.returned),
     )?
     std.http.limit_relay(mut reply, end)?
-    Ok(Reply(take reply))
+    Ok(take reply)
 }
 
 fn made_route(
@@ -586,6 +609,7 @@ fn pooled_server(take listener: Listener, tasks: Tasks, take s: PoolProbe) waits
     cfg.handler_bytes = 131072
     let mut routes: std.router.Builder[PoolProbe] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/relay", std.router.raw(pooled_route)))
+    result.unwrap(std.router.add(mut routes, "GET", "/guarded", std.router.raw(guarded_route)))
     result.unwrap(std.router.add(mut routes, "GET", "/made", std.router.raw(made_route)))
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
@@ -600,10 +624,75 @@ fn pooled_server(take listener: Listener, tasks: Tasks, take s: PoolProbe) waits
         result.unwrap(std.router.build(take routes)),
         1024,
         fn() -> PoolProbe {
-            PoolProbe(n: s.n, c: s.c, origin: s.origin, returned: channel.sender(s.returned))
+            PoolProbe(
+                n: s.n,
+                c: s.c,
+                origin: s.origin,
+                returned: channel.sender(s.returned),
+                approvals: channel.sender(s.approvals),
+            )
         },
         None,
     ))
+}
+
+type Pooled {
+    proxy: Addr,
+    server: Task[()],
+    upstream: Task[()],
+    approver: Task[()],
+    leases: Receiver[Box[std.http_client.Connection]]
+}
+
+fn pooled_harness(n: Net, c: Clock, tasks: Tasks, take scripts: List[List[Step]]) -> Pooled waits {
+    let local = std.net.localhost(0)
+    let (backend, origin) = result.unwrap(host.listen(n, local, 2))
+    let (listener, proxy) = result.unwrap(host.listen(n, local, 2))
+    let (tx, _rx): (Sender[RelayReport], Receiver[RelayReport]) = channel.new(1)
+    let up = task.spawn(tasks, bytes 262144, take backend, c, take scripts, take tx, upstream)
+    let (
+        returned,
+        leases,
+    ): (
+        Sender[Box[std.http_client.Connection]],
+        Receiver[Box[std.http_client.Connection]],
+    ) = channel.new(1)
+    let (
+        approvals,
+        asked,
+    ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(1)
+    let approver = task.spawn(tasks, bytes 65536, take asked, approve)
+    let s = PoolProbe(n, c, origin, returned: take returned, approvals: take approvals)
+    Pooled(
+        proxy,
+        server: task.spawn(tasks, bytes 2097152, take listener, tasks, take s, pooled_server),
+        upstream: take up,
+        approver: take approver,
+        leases: take leases,
+    )
+}
+
+// Joins the upstream, so every script has run to its end.
+fn finish_pooled(take h: Pooled) waits {
+    let Pooled(
+        proxy: _,
+        server: take server,
+        upstream: take up,
+        approver: take approver,
+        leases,
+    ) = take h
+    let _ = std.task.cancel_join(take server)
+    result.unwrap(task.join(take up))
+    let _ = task.join(take approver)
+    assert(channel.depth(leases) == 0)
+}
+
+// True when the exchange gave its connection back, reusable and with nothing left in it.
+fn leased(h: Pooled, c: Clock) -> bool waits {
+    match channel.receive_until(h.leases, At(c, after_ms(host.mono_ns(c), 100))) {
+        Ok(lease) => std.http_client.drained(lease) && std.http_client.keeps_alive(lease),
+        Error(..) => false,
+    }
 }
 
 fn pooled_framing(n: Net, c: Clock, tasks: Tasks) -> bool waits {
@@ -621,22 +710,8 @@ fn pooled_framing(n: Net, c: Clock, tasks: Tasks) -> bool waits {
         ),
         (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\nz\r\n", true, false),
     ] {
-        let local = std.net.localhost(0)
-        let (backend, origin) = result.unwrap(host.listen(n, local, 2))
-        let (listener, addr) = result.unwrap(host.listen(n, local, 2))
-        let (tx, _rx): (Sender[RelayReport], Receiver[RelayReport]) = channel.new(1)
-        let script = one_script(send_steps(wire))
-        let up = task.spawn(tasks, bytes 65536, take backend, c, take script, take tx, upstream)
-        let (
-            returned,
-            leases,
-        ): (
-            Sender[Box[std.http_client.Connection]],
-            Receiver[Box[std.http_client.Connection]],
-        ) = channel.new(1)
-        let s = PoolProbe(n, c, origin, returned: take returned)
-        let serving = task.spawn(tasks, bytes 2097152, take listener, tasks, take s, pooled_server)
-        let (take reply, ending) = exchange_ending(n, c, addr, 750)
+        let h = pooled_harness(n, c, tasks, one_script(send_steps(wire)))
+        let (take reply, ending) = exchange_ending(n, c, h.proxy, 750)
         if whole {
             assert(ending == Whole)
             if chunked {
@@ -646,16 +721,99 @@ fn pooled_framing(n: Net, c: Clock, tasks: Tasks) -> bool waits {
                 assert(std.http1.response(reply, mut h) == Complete && h.status == 200)
                 assert(list.slice(reply, h.end, list.len(reply)) == b"test")
             }
-            let lease = result
-                .unwrap(channel.receive_until(leases, At(c, after_ms(host.mono_ns(c), 100))))
-            assert(std.http_client.drained(lease) && std.http_client.keeps_alive(lease))
+            assert(leased(h, c))
         } else {
             assert(ending == Eof)
         }
-        let _ = std.task.cancel_join(take serving)
-        result.unwrap(task.join(take up))
-        assert(channel.depth(leases) == 0)
+        finish_pooled(take h)
     }
+    true
+}
+
+fn chunked_reply(coded: Bytes) -> Bytes {
+    let mut wire: Bytes = list.with_capacity(list.len(coded) + 64)
+    list.append(mut wire, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+    list.append(mut wire, coded)
+    take wire
+}
+
+// RFC 9112 §7.1: how the chunked coding is split across receives means nothing. Cut in two at
+// any byte, the body reaches the client whole and once, without upstream's extension or trailer.
+// An upstream that closes at that byte instead never gives the client a complete reply, and
+// what did arrive is the start of the body.
+fn pooled_cuts(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let coded = b"5;a=b\r\nfirst\r\n6\r\nsecond\r\n0;c\r\nX-T: v\r\n\r\n"
+    let mut scripts: List[List[Step]] = list.new()
+    for cut in 0 .. list.len(coded) {
+        let opening = chunked_reply(list.slice(coded, 0, cut))
+        list.push(mut scripts, send_steps(opening))
+        let mut split = send_steps(opening)
+        list.push(mut split, Pause(1))
+        list.push(mut split, Send(std.http.copy_bytes(list.slice(coded, cut, list.len(coded)))))
+        list.push(mut scripts, take split)
+    }
+    let h = pooled_harness(n, c, tasks, take scripts)
+    for _ in 0 .. list.len(coded) {
+        let (short, cut_end) = exchange_ending(n, c, h.proxy, 750)
+        let mut head = std.http1.head()
+        let mut body: Bytes = list.with_capacity(64)
+        assert(cut_end == Eof && std.http1.response(short, mut head) == Complete)
+        assert(chunked_end(short, head.end, mut body) == None)
+        assert(list.starts_with(b"firstsecond", body))
+        let (reply, ending) = exchange_ending(n, c, h.proxy, 750)
+        assert(ending == Whole && kept_chunked(reply, b"firstsecond") && leased(h, c))
+    }
+    finish_pooled(take h)
+    true
+}
+
+// A chunk longer than the receive buffer arrives with its head, so the first receive fills the
+// buffer to its last byte. Every byte still reaches the client once and in order.
+fn pooled_full_buffer(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut body: Bytes = list.with_capacity(40000)
+    for i in 0u64 .. 40000 {
+        list.push(mut body, int.truncate(i * 31 + i / 256))
+    }
+    let mut coded = std.http.copy_bytes(b"9c40\r\n")
+    list.append(mut coded, body)
+    list.append(mut coded, b"\r\n0\r\n\r\n")
+    let h = pooled_harness(n, c, tasks, one_script(send_steps(chunked_reply(coded))))
+    let (reply, ending) = exchange_ending(n, c, h.proxy, 750)
+    assert(ending == Whole && kept_chunked(reply, body))
+    assert(leased(h, c))
+    finish_pooled(take h)
+    true
+}
+
+// A guarded reply asks its guard between the sends of a chunk. The client gets one complete body
+// and one last chunk, whether the body came with its head or after it: a second last chunk would
+// open the connection's next reply.
+fn pooled_guarded(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let coded = b"5\r\nfirst\r\n6\r\nsecond\r\n0\r\n\r\n"
+    let mut later = send_steps(chunked_reply(b""))
+    list.push(mut later, Pause(1))
+    list.push(mut later, Send(std.http.copy_bytes(coded)))
+    let h = pooled_harness(
+        n,
+        c,
+        tasks,
+        [clone(later), send_steps(chunked_reply(coded)), take later],
+    )
+    let (r, w) = net.split(result.unwrap(host.connect(n, h.proxy, Never)))
+    let mut input = take r
+    let mut output = take w
+    let until = At(c, after_ms(host.mono_ns(c), 750))
+    for _ in 0u64 .. 3 {
+        let ask = b"GET /guarded HTTP/1.1\r\nHost: a\r\n\r\n"
+        result.unwrap(std.net.send_all(mut output, ask, b"", until))
+        let mut wire: Bytes = list.with_capacity(1024)
+        let ending = read_reply(mut input, mut wire, 0, false, until)
+        assert(ending == Whole && kept_chunked(wire, b"firstsecond"))
+        assert(leased(h, c))
+    }
+    drop(take output)
+    drop(take input)
+    finish_pooled(take h)
     true
 }
 
@@ -700,25 +858,16 @@ fn small_chunks_arrive_whole(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let relay = b"GET /relay HTTP/1.1\r\nHost: a\r\n\r\n"
     let whole_dialled = receives_whole_chunks(n, c, dialled.proxy, relay)
     finish(take dialled)
-    let local = std.net.localhost(0)
-    let (backend, origin) = result.unwrap(host.listen(n, local, 2))
-    let (listener, addr) = result.unwrap(host.listen(n, local, 2))
-    let (tx, _rx): (Sender[RelayReport], Receiver[RelayReport]) = channel.new(1)
-    let script = one_script(take steps)
-    let up = task.spawn(tasks, bytes 65536, take backend, c, take script, take tx, upstream)
-    let (
-        returned,
-        _leases,
-    ): (
-        Sender[Box[std.http_client.Connection]],
-        Receiver[Box[std.http_client.Connection]],
-    ) = channel.new(1)
-    let s = PoolProbe(n, c, origin, returned: take returned)
-    let serving = task.spawn(tasks, bytes 2097152, take listener, tasks, take s, pooled_server)
-    let whole_pooled = receives_whole_chunks(n, c, addr, relay)
-    let whole_made = receives_whole_chunks(n, c, addr, b"GET /made HTTP/1.1\r\nHost: a\r\n\r\n")
-    let _ = std.task.cancel_join(take serving)
-    result.unwrap(task.join(take up))
+    let pooled = pooled_harness(n, c, tasks, one_script(take steps))
+    let whole_pooled = receives_whole_chunks(n, c, pooled.proxy, relay)
+    let whole_made = receives_whole_chunks(
+        n,
+        c,
+        pooled.proxy,
+        b"GET /made HTTP/1.1\r\nHost: a\r\n\r\n",
+    )
+    let _ = leased(pooled, c)
+    finish_pooled(take pooled)
     assert((whole_dialled, whole_pooled, whole_made) == (true, true, true))
     true
 }

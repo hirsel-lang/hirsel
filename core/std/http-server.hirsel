@@ -1121,7 +1121,7 @@ pub fn response_pooled(
     )
 }
 
-// HTTP-10. A pooled relay can pair the head with buffered fixed-length payload.
+// HTTP-10. A pooled relay sends all that one receive delivered in one call, the first with the head.
 // Each read has its own idle bound and each delivered byte renews `write_ms`.
 // The relay lifetime caps both. Only a clean end earns the last chunk. A pooled
 // connection can return to its owner once the final write succeeds.
@@ -1166,10 +1166,22 @@ fn send_relayed(
         return EndedReply(sent, TimedOut)
     }
     let payload = !suppress && http_writer.has_body(r.status)
-    let first = if payload && option.is_some(recycle) {
-        http_client.relay_prefix(mut upstream)
-    } else {
-        http1.Span(start: 0, end: 0)
+    let chunked = payload && version == 1 && length == None
+    let mut block = http_client.RelayBlock(payload: http1.Span(start: 0, end: 0), last: false)
+    // A guard is checked again before a chunk's CRLF, so a guarded chunk stays apart.
+    let whole = !stream_watch.guarded(checks.auth_guard)
+    let room = list.capacity(out) - list.len(out) >= http_writer.CHUNK_PREFIX_BYTES
+    if payload && option.is_some(recycle) && (!chunked || whole && room) {
+        // The decoder keeps an error, and the loop below reports it after the head.
+        if let Ok(ready) = http_client.relay_ready(mut upstream) {
+            block = ready
+        }
+    }
+    let mut size = block.payload.end - block.payload.start
+    let mut body = block.payload
+    if chunked && size != 0 {
+        http_writer.append_chunk_prefix(mut out, size)
+        body = http_client.relay_frame(mut upstream, block)
     }
     let mut started = false
     if let Error(
@@ -1177,7 +1189,7 @@ fn send_relayed(
     ) = http_writer.write_guarded_progress(
         mut b.writer,
         out,
-        http_client.relay_bytes(upstream, first),
+        http_client.relay_bytes(upstream, body),
         b.clock,
         order.min(write_end, end),
         b.stop,
@@ -1189,18 +1201,20 @@ fn send_relayed(
         }
         return EndedReply(false, relay_cause(b, checks, e))
     }
-    b.exchange.output = Committed(status: r.status, written: first.end - first.start)
-    let chunked = payload && version == 1 && length == None
+    b.exchange.output = Committed(status: r.status, written: size)
+    let mut framed = chunked && size != 0 && block.last
     let mut prefix: Bytes = if chunked {
         list.with_capacity(http_writer.CHUNK_PREFIX_BYTES)
     } else {
         list.new()
     }
-    while payload {
-        let span = if option.is_some(recycle) {
+    while payload && !block.last {
+        let mut ending = 0u64
+        if option.is_some(recycle) {
             match http_client.relay_next(mut upstream, idle_ms, end) {
-                Ok(Some(piece)) => Some(piece),
-                Ok(None) => break,
+                Ok(next) => {
+                    block = next
+                },
                 Error(Deadline) => {
                     fail_committed(mut b.exchange.output)
                     return EndedReply(false, relay_cause(b, checks, TimedOut))
@@ -1229,7 +1243,7 @@ fn send_relayed(
             list.clear(mut out)
             match http_client.relay_read(mut upstream, mut out, idle_ms, end) {
                 Ok(0) => break,
-                Ok(_) => None,
+                Ok(_) => {},
                 Error(Deadline) => {
                     fail_committed(mut b.exchange.output)
                     return EndedReply(false, relay_cause(b, checks, TimedOut))
@@ -1255,33 +1269,35 @@ fn send_relayed(
                 },
             }
         }
-        let size = match span {
-            Some(piece) => piece.end - piece.start,
-            None => list.len(out),
-        }
-        let closed = chunked
-            && match span {
-                Some(piece) => http_client.relay_closed(upstream, piece),
-                None => http_writer.close_chunk(mut out),
+        let data = if option.is_some(recycle) {
+            size = block.payload.end - block.payload.start
+            if size == 0 {
+                break
             }
-        let block = match span {
-            Some(piece) => http_client.relay_bytes(
-                upstream,
-                if closed {
-                    http1.Span(start: piece.start, end: piece.end + 2)
-                } else {
-                    piece
-                },
-            ),
-            None => view out,
+            body = block.payload
+            if chunked {
+                framed = block.last && whole
+                body = http_client.relay_frame(
+                    mut upstream,
+                    http_client.RelayBlock(payload: block.payload, last: framed),
+                )
+                ending = body.end - body.start - size
+            }
+            http_client.relay_bytes(upstream, body)
+        } else {
+            size = list.len(out)
+            if chunked {
+                ending = http_writer.close_chunk(mut out)
+            }
+            view out
         }
         if let Error(
             e,
         ) = http_writer.write_piece(
             mut b.writer,
             mut prefix,
-            block,
-            closed,
+            data,
+            ending,
             chunked,
             b.clock,
             end,
@@ -1297,7 +1313,14 @@ fn send_relayed(
         }
     }
     let last = order.min(end, clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms))
-    if !http_writer.end_blocks(mut b.writer, chunked, b.clock, last, b.stop, checks.auth_guard) {
+    if !http_writer.end_blocks(
+        mut b.writer,
+        chunked && !framed,
+        b.clock,
+        last,
+        b.stop,
+        checks.auth_guard,
+    ) {
         let failed: NetError = if host.mono_ns(b.clock) >= last {
             TimedOut
         } else {
@@ -2008,12 +2031,16 @@ fn write_worker_body(
                 let mut block = take piece
                 let size = list.len(block)
                 if ok && size != 0 {
-                    let closed = chunked && http_writer.close_chunk(mut block)
+                    let ending = if chunked {
+                        http_writer.close_chunk(mut block)
+                    } else {
+                        0
+                    }
                     ok = write_succeeded(http_writer.write_block(
                         mut b.writer,
                         mut prefix,
                         block,
-                        closed,
+                        ending,
                         chunked,
                         b.clock,
                         deadline,
