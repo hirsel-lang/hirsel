@@ -497,34 +497,58 @@ type PoolMarks {
     guards: List[(String, u64)]
 }
 
-pub fn pack_gc_pins(c: Control, db: store.Db) -> Result[Map[u64, Bytes], MoveError] waits {
+type GcSource: send = GcServing | GcRetired(RetiredSource) | GcUncertain
+
+fn pack_gc_pins(c: Control, db: store.Db) -> Result[Map[(u64, Bytes), GcSource], MoveError] waits {
     let reader = store.reader(db) ?=> |_| Storage
     let snap = store.snapshot(db)
-    let mut pins: Map[u64, Bytes] = map.new()
+    let mut pins: Map[(u64, Bytes), GcSource] = map.new()
     let mut places = store.scan(reader, snap, c.tables.places, Unbounded, Unbounded) ?=> |_| Storage
     while let Some((place, row)) = store.next(reader, mut places) ?=> |_| Storage {
-        gc_pin(mut pins, clone(row.pool), place)
-    }
-    let mut removals = store.scan(reader, snap, c.tables.removals, Unbounded, Unbounded)
-        ?=> |_| Storage
-    while let Some((place, row)) = store.next(reader, mut removals) ?=> |_| Storage {
-        gc_pin(mut pins, clone(row.pool), place)
+        gc_pin(mut pins, clone(row.pool), place, GcServing)?
     }
     let mut holds = store.scan(reader, snap, c.tables.fork_holds, Unbounded, Unbounded)
         ?=> |_| Storage
     while let Some((place, q)) = store.next(reader, mut holds) ?=> |_| Storage {
-        gc_pin(mut pins, Some(clone(q.reservation.pool)), place)
+        gc_pin(mut pins, Some(clone(q.reservation.pool)), place, GcServing)?
+    }
+    let mut removals = store.scan(reader, snap, c.tables.removals, Unbounded, Unbounded)
+        ?=> |_| Storage
+    while let Some((place, row)) = store.next(reader, mut removals) ?=> |_| Storage {
+        let source = match retired_source(row) {
+            Ok(take retired) => GcRetired(take retired),
+            Error(NotRetained(Removed)) => {
+                if let Some(tag) = view row.pool {
+                    let _ = map.remove(mut pins, (place, clone(tag)))
+                }
+                continue
+            },
+            Error(
+                NotRetained(ReadyToErase | Erasing | Retained(..))
+                    | NotPlaced
+                    | Unbound
+                    | SourceStorage,
+            ) => GcUncertain,
+        }
+        gc_pin(mut pins, clone(row.pool), place, take source)?
     }
     Ok(take pins)
 }
 
-fn gc_pin(mut pins: Map[u64, Bytes], pool: Option[Bytes], place: u64) {
-    let Some(tag) = pool else {
-        return
+fn gc_pin(
+    mut pins: Map[(u64, Bytes), GcSource],
+    pool: Option[Bytes],
+    place: u64,
+    take source: GcSource,
+) -> Result[(), MoveError] {
+    if let Some(tag) = pool {
+        if list.len(tag) == CUT_TAG_BYTES {
+            map.insert(mut pins, (place, clone(tag)), take source)
+        } else if list.len(tag) != 0 {
+            return Error(Storage)
+        }
     }
-    if list.len(tag) == CUT_TAG_BYTES {
-        map.insert(mut pins, place, clone(tag))
-    }
+    Ok(())
 }
 
 fn gc_cut_inventory(
@@ -554,12 +578,12 @@ fn gc_marks_with(
     mut client: s3.Client,
     root: s3.Bucket,
     fleet: Bytes,
-    pins: Map[u64, Bytes],
+    pins: Map[(u64, Bytes), GcSource],
     pinned_cuts: List[(CutGeneration, CutPin)],
 ) -> Result[Map[String, PoolMarks], MoveError] waits {
     let mut pools: Map[String, PoolMarks] = map.new()
     let base = store.pack_pool_base(root.prefix, fleet) ?=> |_| Storage
-    for (place, tag) in pins {
+    for ((place, tag), source) in pins {
         let hex = std.hex.encode(tag)
         let pinned = store.pack_pool_root(base, tag) ?=> |_| Storage
         let mut marks = match map.remove(mut pools, hex) {
@@ -569,16 +593,38 @@ fn gc_marks_with(
         if !marks.frozen {
             let place_bucket = platform.fleet_place_bucket(root, place)
             let _ = s3.set_prefix(mut client, clone(place_bucket.prefix))
-            let reached = store.pool_reach(mut client, s3.deadline_after_ms(client, HEAD_OP_MS))
-            match take reached {
-                Ok(Reached(take r)) => if r.home == Some(clone(pinned)) {
+            let reached = match view source {
+                GcServing => match store.pool_reach(
+                    mut client,
+                    s3.deadline_after_ms(client, HEAD_OP_MS),
+                ) {
+                    Ok(Reached(take r)) => Some(take r),
+                    Ok(Tombstoned) | Error(_) => None,
+                },
+                GcRetired(
+                    retired,
+                ) => result
+                    .ok(store.pool_reach_retired(
+                    mut client,
+                    retired.pair,
+                    retired.receipt_digest,
+                    retired.receipt_len,
+                    HEAD_OP_MS,
+                )),
+                GcUncertain => None,
+            }
+            match reached {
+                Some(r) => if r.home == Some(clone(pinned)) {
                     for (name, _) in r.names {
                         map.insert(mut marks.names, clone(name), ())
                     }
                     list.push(mut marks.guards, (clone(r.writer), r.next_pack))
+                } else if option.is_some(r.home) {
+                    marks.frozen = true
+                } else if let GcRetired(_) = view source {
+                    marks.frozen = true
                 },
-                Ok(Tombstoned) => (),
-                Error(_) => {
+                None => {
                     marks.frozen = true
                 },
             }
@@ -784,7 +830,7 @@ fn reap_cut_index(c: Control, mut db: store.Db) -> Result[(), MoveError] waits {
 type PackGcJob: send {
     fleet: Bytes,
     doomed: List[CutGeneration],
-    pins: Map[u64, Bytes],
+    pins: Map[(u64, Bytes), GcSource],
     pinned_cuts: List[(CutGeneration, CutPin)],
     owned_cuts: Map[String, ()],
     before: Map[Bytes, u64],
@@ -812,7 +858,7 @@ fn pack_gc_s3_work(
     root: s3.Bucket,
     fleet: Bytes,
     doomed: List[CutGeneration],
-    pins: Map[u64, Bytes],
+    pins: Map[(u64, Bytes), GcSource],
     pinned_cuts: List[(CutGeneration, CutPin)],
     owned_cuts: Map[String, ()],
     take before: Map[Bytes, u64],

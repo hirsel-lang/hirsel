@@ -109,6 +109,7 @@ fn retained_genesis(
         false,
         ("b", law_scope()),
         0,
+        None,
     )
 }
 
@@ -121,6 +122,7 @@ fn retained_genesis_with_prior(
     capture_prior: bool,
     names: (String, Bytes),
     pins: u64,
+    pooled: Option[(CutLawSigner, Bytes, String)],
 ) -> Option[Bytes] waits {
     let written = result
         .unwrap(store.run(
@@ -166,15 +168,30 @@ fn retained_genesis_with_prior(
     if pins != 0 {
         opening.settings.limits = Some(store.StoreLimits(frame: 69712, value: 4096, meta: 4194304))
     }
+    let authority = match view pooled {
+        None => store.object_authority(take client, "bucket", at.op_ms),
+        Some((ck, tag, root)) => {
+            let ran = result
+                .unwrap(store.run(
+                mut cl.db,
+                None,
+                (store.copy_env(cl.control.tables.places), clone(tag)),
+                fn(mut tx, e) -> Result[(), store.Error] {
+                    let mut row = option.unwrap(store.fetch(tx, e.0, 2u64)?)
+                    row.pool = Some(clone(e.1))
+                    store.put(mut tx, e.0, 2u64, row)
+                },
+            ))
+            let Committed(done) = ran else {
+                fail("the pooled Place was not pinned")
+            }
+            result.unwrap(store.durable(mut cl.db, done.ticket))
+            cut_law_authority(take client, ck, root)
+        },
+    }
     let Ok(
         take created,
-    ) = store.open_authority(
-        cl.tasks,
-        store.object_authority(take client, "bucket", at.op_ms),
-        clock,
-        random,
-        opening,
-    ) else {
+    ) = store.open_authority(cl.tasks, take authority, clock, random, opening) else {
         fail("fixture: the Place's Store was not created")
     }
     let mut db = take created
@@ -463,6 +480,50 @@ fn retained_erase(
     law_finish_erase(mut client, req, clone(job.claim))
 }
 
+fn settle_retained(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    job: live.EraseDelivery,
+    catalog: Secret[Bytes],
+) -> (live.GenesisRecipient, platform.Assignment) waits {
+    let who = live.GenesisRecipient(
+        place: job.order.place,
+        node: job.order.node,
+        incarnation: job.order.incarnation,
+    )
+    let assignment = platform.Assignment(
+        group: clone(job.order.group),
+        place: who.place,
+        node: who.node,
+        incarnation: who.incarnation,
+        generation: job.order.generation,
+        scope: clone(job.order.scope),
+    )
+    let wire = law_deleted_message(
+        who,
+        job.order.generation,
+        platform.remove_receipt_message(assignment, job.claim),
+        catalog,
+        random,
+    )
+    let sent = host.mono_ns(clock)
+    loop {
+        if who.node == 1 {
+            let _ = host_links.rpc(mut cl.b.hub, 0, 0, clone(wire))
+        } else {
+            let _ = host_links.rpc(mut cl.c.hub, 0, 0, clone(wire))
+        }
+        cl.control.erases_sent_ns = 0
+        move_step(mut cl, clock, random)
+        if removal_phase(mut cl) == Removed {
+            break
+        }
+        check_time(clock, sent, "the terminal receipt did not settle removal")
+    }
+    (take who, take assignment)
+}
+
 fn window_case(
     network: Net,
     clock: Clock,
@@ -520,40 +581,7 @@ fn window_case(
         designated_at(mut cl, clock, random, t0 + end_ms)
     }
     retained_erase(cl, clock, random, detach, pair, job)
-    let who = live.GenesisRecipient(
-        place: job.order.place,
-        node: job.order.node,
-        incarnation: job.order.incarnation,
-    )
-    let assignment = platform.Assignment(
-        group: clone(job.order.group),
-        place: who.place,
-        node: who.node,
-        incarnation: who.incarnation,
-        generation: job.order.generation,
-        scope: clone(job.order.scope),
-    )
-    let wire = law_deleted_message(
-        who,
-        job.order.generation,
-        platform.remove_receipt_message(assignment, job.claim),
-        catalog,
-        random,
-    )
-    let sent = host.mono_ns(clock)
-    loop {
-        if who.node == 1 {
-            let _ = host_links.rpc(mut cl.b.hub, 0, 0, clone(wire))
-        } else {
-            let _ = host_links.rpc(mut cl.c.hub, 0, 0, clone(wire))
-        }
-        cl.control.erases_sent_ns = 0
-        move_step(mut cl, clock, random)
-        if removal_phase(mut cl) == Removed {
-            break
-        }
-        check_time(clock, sent, "the terminal receipt did not settle removal")
-    }
+    let (who, assignment) = settle_retained(mut cl, clock, random, job, catalog)
     let done = removal_phase(mut cl)
     assert(done == Removed)
     let IdentityRecorded(
@@ -658,6 +686,126 @@ fn fleet_retained_place_is_erased_only_after_both_ends(
     Ok(())
 }
 
+@test
+fn fleet_gc_keeps_retired_packs_through_restore(
+    directory: Dir,
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let t0 = option.unwrap(live.wall_now_opt(clock))
+    let signed = law_decide(mut cl, t0, LawRevision(days: 1, at_ms: days(10)), 1)
+    let fleet = live.fleet_key(cl.deliveries)
+    let ck = cut_law_signer(b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    let verify = cut_law_verify(ck)
+    let tag = result.unwrap(store.pack_pool_tag(verify))
+    let base = result.unwrap(store.pack_pool_base("", fleet))
+    let pool = result.unwrap(store.pack_pool_root(base, tag))
+    let mut public: Bytes = list.with_capacity(32)
+    let catalog = law_attestation(random, mut public)
+    let _ = retained_genesis_with_prior(
+        mut cl,
+        clock,
+        random,
+        take public,
+        signed,
+        false,
+        ("b", law_scope()),
+        0,
+        Some((take ck, clone(tag), clone(pool))),
+    )
+    let mut packs = result
+        .unwrap(live.place_client(fleet_bucket(network, cl.port, cl.key), tasks, clock, random))
+    let _ = s3.set_prefix(mut packs, clone(pool))
+    let held = cut_law_names(mut packs)
+    assert(list.len(held) > 0)
+    let (_, detach) = retained_detach(mut cl, clock, random, t0, days(99))
+    assert(detach.pool == Some(clone(pool)))
+    let start = t0 + days(100)
+    cl.fleet_ms = Some(start)
+    let pair = retained_install(cl, clock, random, detach, clone(detach.retirement))
+    let pending = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, start))
+    assert(pending.frozen == [std.hex.encode(tag)])
+    let end = await_retained(mut cl, clock, random)
+    let grace = cl.control.pack_gc.grace_ms
+    assert(start + 3 * grace < end)
+    law_store(mut packs, gc_pack(1), b"orphan")
+    for now in [start, start + 2 * grace] {
+        let round = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, now))
+        assert(list.len(round.frozen) == 0)
+    }
+    assert(law_fetch(mut packs, gc_pack(1)) == None)
+    let RestoreSourceRecord(source) = restore_of(mut cl, 2) else {
+        fail("the retained Place cannot be restored")
+    }
+    let retired = option.unwrap(clone(source.retired))
+    let place = result
+        .unwrap(live.place_client(place_bucket(network, cl.port, cl.key, 2), tasks, clock, random))
+    let mut code = result
+        .unwrap(live.place_client(fleet_bucket(network, cl.port, cl.key), tasks, clock, random))
+    let _ = s3.set_prefix(mut code, clone(source.code_prefix))
+    let mut from: store.RestoreSource = RetiredPlace(store.RetiredPlaceSource(
+        place: take place,
+        code: take code,
+        pool: clone(source.pool),
+        pair: clone(retired.pair),
+        receipt_digest: retired.receipt_digest,
+        receipt_len: retired.receipt_len,
+        checkpoint: take verify,
+        identity: store.HorizonIdentity(fleet: clone(fleet), scope: law_scope()),
+        op_ms: 15000,
+    ))
+    let mut opening = store.writer_opening(Directory, 2147483648, store.default_settings())
+    opening.settings.create = Some(true)
+    let child = result
+        .unwrap(store.restore_from_source(
+        tasks,
+        mut from,
+        directory,
+        clock,
+        random,
+        opening,
+        Latest,
+        [7; 16],
+    ))
+    drop(take from)
+    opening.settings.create = Some(false)
+    opening.expect = Some(child.child)
+    let mut db = result.unwrap(store.open(tasks, directory, clock, random, opening))
+    let rows = result.unwrap(store.table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64()))
+    let reader = result.unwrap(store.reader(db))
+    for k in 1u64 .. 9 {
+        assert(result.unwrap(store.get(reader, store.snapshot(db), rows, k)) == Some(k * 10u64))
+    }
+    drop(take reader)
+    result.unwrap(store.close(take db))
+    let mut raw = result
+        .unwrap(live.place_client(place_bucket(network, cl.port, cl.key, 2), tasks, clock, random))
+    let saved = option.unwrap(law_fetch(mut raw, retired.receipt))
+    result.unwrap(s3.erase(mut raw, retired.receipt, s3.deadline_after_ms(raw, 15000)))
+    let frozen = result
+        .unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, start + 3 * grace))
+    assert(frozen.frozen == [std.hex.encode(tag)])
+    law_store(mut raw, retired.receipt, take saved)
+    let (job, _) = designated_at(mut cl, clock, random, end)
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, end + grace))
+    assert(cut_law_names(mut packs) == held)
+    retained_erase(cl, clock, random, detach, pair, job)
+    let _ = settle_retained(mut cl, clock, random, job, catalog)
+    let NoRestoreSource(NotRetained(Removed)) = restore_of(mut cl, 2) else {
+        fail("the completed removal still offered a restore")
+    }
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, end + 2 * grace))
+    assert(cut_law_names(mut packs) == held)
+    let _ = result.unwrap(live.pack_gc_round(mut cl.control, mut cl.db, fleet, end + 3 * grace))
+    assert(list.len(cut_law_names(mut packs)) == 0)
+    drop(take raw)
+    drop(take packs)
+    move_done(take cl)
+}
+
 fn one_day_window(
     mut cl: MoveCluster,
     clock: Clock,
@@ -751,6 +899,7 @@ fn competing_receipts(
         true,
         ("b", law_scope()),
         0,
+        None,
     ))
     let (_, detach) = retained_detach(mut cl, clock, random, t0, days(99))
     cl.fleet_ms = Some(t0 + days(100))
@@ -1147,6 +1296,7 @@ fn fleet_delivers_a_fragmented_erase_order(
         false,
         (clone(group), clone(scope)),
         0,
+        None,
     )
     let slots = result
         .unwrap(store.run(
@@ -1343,6 +1493,7 @@ fn fleet_removal_completes_past_a_manifest_larger_than_its_worker(
         false,
         ("b", law_scope()),
         700,
+        None,
     )
     let mut raw = result
         .unwrap(live.place_client(
