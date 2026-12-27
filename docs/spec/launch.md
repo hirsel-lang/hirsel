@@ -3927,6 +3927,14 @@ At most one Pong waits behind the output before it: a later Ping replaces its da
 §5.5.3 permits. The host ignores a Pong. Neither frame reaches the Place, renews the permission
 or counts as an operation.
 
+**An open session keeps its Place awake.** A session on a published origin counts for the idle
+stop of its Place as a session on the Place's own listener does (RUNNER-SPEC §14.4). It counts
+from the moment the Place has granted its slots until it ends: a Close, a lost connection, or a
+permission that expired or was withdrawn. An opening does not count. The host tells the serving
+Place `HostFrontOpen(true)` when the first of its sessions begins and `HostFrontOpen(false)` when
+the last one ends, and its own timer ends a session whose permission expires while nothing
+arrives. The Place then stops after its usual idle interval.
+
 Front traffic remains subject to the application's `Caller` policy. A Place can
 instead call an entry of another birth through a `Ref`, which does not use `Reach.base` or
 `Net`.

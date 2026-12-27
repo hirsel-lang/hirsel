@@ -473,6 +473,48 @@ fn cancel_front_wait(mut h: Host, flight: FrontRelay, mut out: List[launcher.Req
 
 // End already removed these owners from the synced Catalog. Drop any
 // retained batch, renewal and view before another child answer can resume it.
+// The Place that a running session keeps awake.
+fn front_keeps(flight: FrontRelay) -> Option[launcher.Child] {
+    if front_session_runs(flight) {
+        Some(front_holder(flight.open))
+    } else {
+        None
+    }
+}
+
+fn front_kept(h: Host, child: launcher.Child) -> u64 {
+    let mut running = 0u64
+    for (_, flight) in h.front_relays {
+        if front_keeps(flight) == Some(clone(child)) {
+            running += 1u64
+        }
+    }
+    running
+}
+
+// Tells a Place when its first relayed session begins to run and when its last one ends.
+// `before` and `after` are what one connection kept awake around a single step.
+fn front_kept_changed(
+    h: Host,
+    take before: Option[launcher.Child],
+    take after: Option[launcher.Child],
+    mut out: List[launcher.Request],
+) {
+    if before == after {
+        return
+    }
+    if let Some(take child) = before {
+        if front_kept(h, child) == 0u64 {
+            list.push(mut out, Command(take child, HostFrontOpen(false)))
+        }
+    }
+    if let Some(take child) = after {
+        if front_kept(h, child) == 1u64 {
+            list.push(mut out, Command(take child, HostFrontOpen(true)))
+        }
+    }
+}
+
 fn cancel_front_owners(
     mut h: Host,
     order: launcher.Request,
@@ -501,6 +543,7 @@ fn cancel_front_owners(
             continue
         }
         let mut flight = take held
+        let before = front_keeps(flight)
         let now_ns = h.observed_mono_ns
         let _ = note_flight_end(mut h, flight, "the publication or its Place ended", now_ns)
         cancel_front_wait(mut h, flight, mut out)
@@ -508,6 +551,7 @@ fn cancel_front_owners(
         flight.credential = None
         flight.resume = None
         map.insert(mut h.front_relays, id, take flight)
+        front_kept_changed(h, take before, None, mut out)
     }
 }
 
@@ -523,6 +567,7 @@ fn relay_step(
         return
     }
     let mut flight = take held
+    let before = front_keeps(flight)
     let waited = front_opening_step(flight)
     let from = front_session_step(flight, step)
     let mut expired = false
@@ -550,7 +595,28 @@ fn relay_step(
         flight.resume = None
         list.push(mut out, ReleaseFront(id, close))
     }
+    let after = front_keeps(flight)
     map.insert(mut h.front_relays, id, take flight)
+    front_kept_changed(h, take before, take after, mut out)
+}
+
+fn front_expiry(open: FrontOpen) -> u64 {
+    match front_proof(open) {
+        Some(proof) => proof.expires_ms,
+        None => open.challenge.deadline_ms,
+    }
+}
+
+// When the next opening or session ends by itself.
+fn front_timer(h: Host) -> Option[u64] {
+    let mut next: Option[u64] = None
+    for (_, flight) in h.front_relays {
+        if let ClosingFront = view flight.stage {
+            continue
+        }
+        next = min_mono(next, Some(front_expiry(flight.open)))
+    }
+    next
 }
 
 fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
@@ -564,11 +630,7 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
             list.push(mut check_browser, (id, clone(read.access)))
             continue
         }
-        let expires = match front_proof(flight.open) {
-            Some(proof) => proof.expires_ms,
-            None => flight.open.challenge.deadline_ms,
-        }
-        if expires <= h.observed_ms {
+        if front_expiry(flight.open) <= h.observed_ms {
             list.push(mut due, (id, false))
         } else if let WakingFront = view flight.stage {
             if option.is_some(serving_ready(h, flight.open.scope.birth)) {
@@ -582,11 +644,7 @@ fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
             continue
         }
         if let Some(flight) = map.get(h.front_relays, id) {
-            let expires = match front_proof(flight.open) {
-                Some(proof) => proof.expires_ms,
-                None => flight.open.challenge.deadline_ms,
-            }
-            if expires <= h.observed_ms {
+            if front_expiry(flight.open) <= h.observed_ms {
                 list.push(mut due, (id, false))
             } else if let WakingFront = view flight.stage {
                 if option.is_some(serving_ready(h, flight.open.scope.birth)) {
@@ -650,11 +708,14 @@ fn relay_event(
         FrontDropped(id, why) => {
             if let Some(take held) = map.remove(mut h.front_relays, id) {
                 let mut flight = take held
+                let before = front_keeps(flight)
                 if note_flight_end(mut h, flight, why, now.mono_ns) {
                     cancel_front_wait(mut h, flight, mut out)
                     flight.stage = ClosingFront
                 }
+                let after = front_keeps(flight)
                 map.insert(mut h.front_relays, id, take flight)
+                front_kept_changed(h, take before, take after, mut out)
             }
         },
         FrontReleased(id) => {
@@ -666,6 +727,7 @@ fn relay_event(
                         now.mono_ns,
                     )
                 }
+                front_kept_changed(h, front_keeps(flight), None, mut out)
                 cancel_front_wait(mut h, flight, mut out)
                 let FrontRelay(open: take open, ..) = take flight
                 let _ = front_released(mut h, take open)
