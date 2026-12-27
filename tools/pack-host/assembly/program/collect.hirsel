@@ -9,6 +9,7 @@ type Shelved {
     dir: Dir,
     path: String,
     entries: List[Stored],
+    temporaries: List[String],
 }
 
 // Names that no publisher writes are left alone.
@@ -19,6 +20,54 @@ fn stored_name(name: String) -> Option[Hash] {
     } else {
         None
     }
+}
+
+fn publisher_temp(name: String) -> bool {
+    let Some(suffix) = string.strip_prefix(name, ".hirsel-tmp-0") else {
+        return false
+    }
+    if string.byte_len(suffix) != 32 {
+        return false
+    }
+    for b in string.as_bytes(suffix) {
+        if !int.is_ascii_hex(b) || int.to_ascii_lower(b) != b {
+            return false
+        }
+    }
+    true
+}
+
+fn reclaim_temp(shelf: Shelved, name: String, cutoff: i64) -> Result[u64, String] waits {
+    let Ok(before) = host.stat(shelf.dir, name) else {
+        return Ok(0)
+    }
+    let File = before.kind else {
+        return Ok(0)
+    }
+    if before.modified_ns >= cutoff {
+        return Ok(0)
+    }
+    let Ok(take mut f) = host.open(shelf.dir, name, Read) else {
+        return Ok(0)
+    }
+    let Ok(true) = host.try_lock(mut f) else {
+        return Ok(0)
+    }
+    let Ok(opened) = host.stat_file(mut f) else {
+        return Ok(0)
+    }
+    let Ok(named) = host.stat(shelf.dir, name) else {
+        return Ok(0)
+    }
+    let File = named.kind else {
+        return Ok(0)
+    }
+    if before.inode != opened.inode || named.inode != opened.inode || named.modified_ns >= cutoff {
+        return Ok(0)
+    }
+    host.remove(shelf.dir, name) ?=> |_| "cannot remove \(shelf.path)/\(name)"
+    drop(take f)
+    Ok(1)
 }
 
 fn shelved(root: Dir, path: String, cutoff: i64) -> Result[Option[Shelved], String] waits {
@@ -32,7 +81,12 @@ fn shelved(root: Dir, path: String, cutoff: i64) -> Result[Option[Shelved], Stri
     let mut names: List[std.dir.Entry] = []
     std.dir.list(dir, mut names, None) ?=> |_| "cannot list \(path)"
     let mut entries: List[Stored] = []
+    let mut temporaries: List[String] = []
     for entry in names {
+        if publisher_temp(entry.name) {
+            list.push(mut temporaries, clone(entry.name))
+            continue
+        }
         let Some(hash) = stored_name(entry.name) else {
             continue
         }
@@ -50,7 +104,7 @@ fn shelved(root: Dir, path: String, cutoff: i64) -> Result[Option[Shelved], Stri
             ),
         )
     }
-    Ok(Some(Shelved(dir, path: clone(path), entries: take entries)))
+    Ok(Some(Shelved(dir, path: clone(path), entries: take entries, temporaries: take temporaries)))
 }
 
 fn regular(shelf: Shelved, e: Stored) -> Result[(), String] {
@@ -66,6 +120,7 @@ fn sweep(
     root: Dir,
     roots: List[Bytes],
     held: Map[Hash, ()],
+    idle: bool,
     now_ms: u64,
     grace_s: u64,
 ) -> Result[u64, String] waits {
@@ -145,6 +200,11 @@ fn sweep(
             host.remove(shelf.dir, e.name) ?=> |_| "cannot remove \(shelf.path)/\(e.name)"
             removed += 1
         }
+        if idle {
+            for name in shelf.temporaries {
+                removed += reclaim_temp(shelf, name, cutoff)?
+            }
+        }
         host.sync_dir(shelf.dir) ?=> |_| "cannot sync \(shelf.path)"
     }
     Ok(removed)
@@ -158,13 +218,14 @@ fn collect_code(
     roots: List[Bytes],
     grace_s: u64,
 ) -> Event waits {
+    let idle = map.is_empty(s.reservations)
     collect(
         mut s,
         roots,
         [],
         [],
         scoped fn(kept: Keep) -> Result[u64, String] waits {
-            let swept = sweep(root, roots, kept.objects, host.wall_ms(clock), grace_s)
+            let swept = sweep(root, roots, kept.objects, idle, host.wall_ms(clock), grace_s)
             if let Error(why) = view swept {
                 log("code collection failed: \(why)")
             }
