@@ -20,7 +20,7 @@ cp -R "$src/kit_manifest" "$work/"
 mkdir -p target
 "$work/hirsel" build tools/ci/check --frozen -o target/ci-check
 check=$PWD/target/ci-check
-slots=$PWD/compiler/hirsel-compiler/native_launcher.hirsel
+slots=$PWD/compiler/hirsel-source/launcher_abi.hirsel
 mapfile -t targets <"$inputs/targets"
 extra=
 [[ " ${targets[*]} " != *" linux-arm64 "* ]] || extra=linux-arm64
