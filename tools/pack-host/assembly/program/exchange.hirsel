@@ -12,6 +12,8 @@ type Transfer {
     header: Bytes,
     current: Option[(ObjectKey, u64, u64)],
     ended: bool,
+    // The source build that waits for these packages. None when the objects are a release's own.
+    waiting: Option[WorkOrder],
 }
 
 type Transfers {
@@ -181,9 +183,143 @@ fn start_transfer(
         header: [],
         current: None,
         ended: false,
+        waiting: None,
     )
     map.insert(mut uploads.rows, id.serial, take upload)
     Ok(needs(id.attempt, keys, 65536))
+}
+
+const PACKAGE_BYTES: u64 = 67108864
+
+// Where the compiler that this worker runs keeps the packages it was given.
+fn package_path(digest: Hash) -> String {
+    let hex = std.digest.to_hex(digest)
+    "cache/packages/\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
+}
+
+/// The approved packages that the compiler stopped for, because it has no copy of them.
+fn lacking(why: Failure, approval: Approvals) -> List[Bytes] {
+    let mut roots: List[Bytes] = []
+    if let Uncompiled(text) = view why {
+        for root in approval.packages {
+            if string.contains(text, "missing package store entry sha256:\(std.hex.encode(root))") {
+                list.push(mut roots, clone(root))
+            }
+        }
+    }
+    roots
+}
+
+/// The name that the tree's lock gives the package with this root.
+fn package_name(tree: platform.launcher.Tree, root: String) -> Option[String] {
+    for f in tree.files {
+        if f.path == "hirsel.lock" {
+            if let Ok(pins) = std.lock.publication_pins(f.content, limits().source.lock) {
+                for pin in pins {
+                    if pin.root == root {
+                        return Some(clone(pin.identity))
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The compiler names a package in its store by digest only.
+fn with_package_name(
+    take why: Failure,
+    tree: platform.launcher.Tree,
+    approval: Approvals,
+) -> Failure {
+    let Uncompiled(text) = view why else {
+        return why
+    }
+    if string.contains(text, "package store entry") {
+        for raw in approval.packages {
+            let root = std.hex.encode(raw)
+            if string.contains(text, root) {
+                if let Some(name) = package_name(tree, root) {
+                    return Uncompiled("package \(name): \(text)")
+                }
+            }
+        }
+    }
+    why
+}
+
+fn package_refusal(order: WorkOrder, digest: Hash, why: String) -> Failure {
+    let root = std.digest.to_hex(digest)
+    let name = if let VerifyRelease(Compile(source), ..) = view order {
+        option.unwrap_or(package_name(source.tree, root), "")
+    } else {
+        ""
+    }
+    Invalid("package \(name) sha256:\(root) \(why)")
+}
+
+/// Asks the publisher for the packages in `roots` and keeps `order` until they arrive. No events
+/// when the compiler was given them all before.
+fn start_package_transfer(
+    ctx: Context,
+    mut uploads: Transfers,
+    id: WorkerId,
+    take order: WorkOrder,
+    approval: Approvals,
+    roots: List[Bytes],
+    deadline: u64,
+) -> Result[List[Event], Failure] waits {
+    let mut keys: List[ObjectKey] = []
+    let mut missing: Map[ObjectKey, u64] = map.new()
+    for raw in roots {
+        let digest = hash_of(raw) ?=> |why| Invalid(take why)
+        match host.stat(ctx.root, package_path(digest)) {
+            Ok(_) => (),
+            Error(NotFound) => {
+                let key = admission.publication.Key(kind: 4, digest)
+                list.push(mut keys, key)
+                map.insert(mut missing, key, PACKAGE_BYTES)
+            },
+            Error(
+                Denied | Exists | Closed | Other(..) | NoSpace,
+            ) => return Error(Invalid("cannot inspect the package store")),
+        }
+    }
+    if list.is_empty(keys) {
+        return Ok([])
+    }
+    let upload = Transfer(
+        id,
+        root: [0; 32],
+        recipe: [],
+        approval: clone(approval),
+        deadline,
+        scratch: work_dir(ctx.root)?,
+        missing: take missing,
+        reserved: 0,
+        header: [],
+        current: None,
+        ended: false,
+        waiting: Some(take order),
+    )
+    map.insert(mut uploads.rows, id.serial, take upload)
+    Ok(needs(id.attempt, keys, 65536))
+}
+
+/// Gives the compiler the packages that arrived.
+fn keep_packages(ctx: Context, t: Transfer, order: WorkOrder) -> Result[(), Failure] waits {
+    whole_upload(t)?
+    for (k, _) in t.missing {
+        return Error(package_refusal(order, k.digest, "was not sent"))
+    }
+    for raw in t.approval.packages {
+        let digest = hash_of(raw) ?=> |why| Invalid(take why)
+        let from = "\(t.scratch)/\(staged(admission.publication.Key(kind: 4, digest)))"
+        if result.is_ok(host.stat(ctx.root, from)) {
+            publish_staged(ctx.root, from, package_path(digest)) ?=> |why| Unassembled(take why)
+        }
+    }
+    Ok(())
 }
 
 fn frame_key(header: Bytes) -> Result[ObjectKey, Failure] {
@@ -235,11 +371,16 @@ fn append_objects(ctx: Context, mut t: Transfer, chunk: Bytes) -> Result[(), Fai
             if length > size {
                 return Error(Invalid("Limit(ObjectBytes)"))
             }
-            if length != size {
+            if option.is_some(t.waiting) {
+                if length > publication_limits().object_bytes - t.reserved {
+                    return Error(Invalid("Limit(StagingBytes)"))
+                }
+                t.reserved += length
+            } else if length != size {
                 return Error(Invalid("Malformed(object length)"))
             }
             list.clear(mut t.header)
-            t.current = Some((take k, size, 0))
+            t.current = Some((take k, length, 0))
             if at == list.len(chunk) && size > 0 {
                 break
             }
@@ -262,6 +403,12 @@ fn append_objects(ctx: Context, mut t: Transfer, chunk: Bytes) -> Result[(), Fai
             t.current = Some((take key, size, total))
         } else {
             let raw = get(dir, path, size) ?=> |why| Invalid(take why)
+            if let Some(order) = view t.waiting {
+                if std.digest.domain_hash(b"hirsel.library-root.v1", raw) != key.digest {
+                    return Error(package_refusal(order, key.digest, "arrived damaged"))
+                }
+                continue
+            }
             let digest = admission.publication.object_hash(key.kind, raw)
                 ?=> |e| Invalid(admission.publication.publication_error(e))
             if list.len(raw) != size || digest != key.digest {
@@ -272,17 +419,22 @@ fn append_objects(ctx: Context, mut t: Transfer, chunk: Bytes) -> Result[(), Fai
     Ok(())
 }
 
-fn uploaded(
-    ctx: Context,
-    t: Transfer,
-    mut seen: Seen,
-) -> Result[packed.admit_serving.Release, Failure] waits {
+fn whole_upload(t: Transfer) -> Result[(), Failure] {
     if !list.is_empty(t.header) || option.is_some(t.current) {
         return Error(Invalid("Malformed(truncated object)"))
     }
     if !t.ended {
         return Error(Invalid("Malformed(missing end tag)"))
     }
+    Ok(())
+}
+
+fn uploaded(
+    ctx: Context,
+    t: Transfer,
+    mut seen: Seen,
+) -> Result[packed.admit_serving.Release, Failure] waits {
+    whole_upload(t)?
     for (k, _) in t.missing {
         return Error(Invalid("Missing(\(std.digest.to_hex(k.digest)))"))
     }

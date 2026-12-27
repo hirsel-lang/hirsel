@@ -2771,7 +2771,26 @@ fn live_desired_json(name: String, desired_digest: String, recipe: Option[String
     "[\"hirsel.deploy.desired.v1\",{\(std.json.quote(name)):{\"desired_state_digest\":\(std.json.quote(desired_digest)),\"recipe\":\(rec)}}]"
 }
 
-/// `installed` is the portable App that this release installs, with the packages it carries.
+fn has_archive(objects: List[release_input.CodeObject], digest: Inline[u8, 32]) -> bool {
+    list.any(
+        objects,
+        scoped fn(object: release_input.CodeObject) -> bool {
+            object.kind == release_input.ArchiveObject && object.digest == digest
+        },
+    )
+}
+
+fn add_archive(mut objects: List[release_input.CodeObject], digest: Inline[u8, 32], data: Bytes) {
+    if !has_archive(objects, digest) {
+        list.push(
+            mut objects,
+            release_input.CodeObject(kind: release_input.ArchiveObject, digest, data: clone(data)),
+        )
+    }
+}
+
+/// `installed` is the portable App that this release installs, with the packages it carries. Any
+/// other package comes from `store`, or from the copies that `tools` vendors.
 fn lower_live_release(
     input: AppSource,
     workspace: scoped fn(
@@ -2782,6 +2801,8 @@ fn lower_live_release(
     deploy: service_commands.Deployment,
     take code_objects: List[release_input.CodeObject],
     installed: Option[(release_input.Installation, List[(Inline[u8, 32], Bytes)])],
+    tools: Result[Dir, String],
+    store: Option[Dir],
 ) -> Result[Bytes, String] waits {
     let facts = service_commands.release_facts(plan.checked.provenance)
     let group = scoped fn(key: String) -> String {
@@ -2791,6 +2812,7 @@ fn lower_live_release(
         }
     }
     let mut members: List[release_input.Member] = []
+    let mut locked: Map[Inline[u8, 32], String] = map.new()
     for m in review.members {
         let Some(pkg_sel) = live_member_package(plan, m.key) else {
             return Error("missing package for hosted member \(m.key)")
@@ -2811,6 +2833,13 @@ fn lower_live_release(
             map.insert(mut files, clone(mp), clone(mb))
         }
         let packages = release_input.package_roots(files) ?=> |why| "\(m.key) hirsel.lock: \(why)"
+        if let Some(lock) = map.get(files, "hirsel.lock") {
+            for row in source.lock.read(clone(lock)) ?=> |why| "\(m.key) hirsel.lock: \(why)" {
+                if let Some(root) = row.root {
+                    map.insert(mut locked, root, clone(row.id))
+                }
+            }
+        }
         let withheld = app_review_core.left_out_grants(plan.checked, m.key)?
         let fronts = member_fronts(m)?
         let mut deps: List[release_input.Dependency] = []
@@ -2878,22 +2907,18 @@ fn lower_live_release(
     let mut installation: Option[release_input.Installation] = None
     if let Some((install, libraries)) = view installed {
         for (digest, data) in libraries {
-            let known = scoped fn(object: release_input.CodeObject) -> bool {
-                object.kind == release_input.ArchiveObject && object.digest == digest
-            }
-            if !list.any(code_objects, known) {
-                list.push(
-                    mut code_objects,
-                    release_input.CodeObject(
-                        kind: release_input.ArchiveObject,
-                        digest,
-                        data: clone(data),
-                    ),
-                )
-            }
+            add_archive(mut code_objects, digest, data)
         }
         name = "app-\(std.hex.encode(install.install_id))"
         installation = Some(clone(install))
+    }
+    // The host compiles the sources and asks for the packages that it lacks.
+    for (root, id) in locked {
+        if !has_archive(code_objects, root) {
+            let content = dep_edit_cli.stored_library(tools, store, root)
+                ?=> |why| "package \(id): \(why)"
+            add_archive(mut code_objects, root, content.raw)
+        }
     }
     let previous: List[String] = match service_commands.previous_revision(deploy.settings) {
         Some(hex) => [take hex],
@@ -2975,6 +3000,8 @@ fn prepare_live_deploy(
         packages: compiler_flags_core.stored(deploy.package_store),
         assembly: None,
     )
+    let store = dist_open_store_ro(deploy.package_store)
+        ?=> |why| app_diag("APP-SELECT", why, plan.checked.key, "", None)
     let payload = lower_live_release(
         DiskSource(target.dir, clone(plan.checked.workspace)),
         scoped fn(
@@ -2987,6 +3014,8 @@ fn prepare_live_deploy(
         deploy,
         take code_objects,
         None,
+        prepared_run.toolchain_packages(launcher),
+        store,
     )
         ?=> |why| app_diag("APP-CHECK", why, plan.checked.key, "", None)
     if let (AdoptGroup(adopt), Some(receipt)) = (view plan_cmd.operation, view restored) {
