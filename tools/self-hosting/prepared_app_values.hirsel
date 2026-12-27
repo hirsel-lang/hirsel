@@ -4,7 +4,112 @@
 type PkgEntry {
     name: String,
     public: bool,
+    // Each name with the type's path, which is empty where the text does not settle it.
     params: List[(String, String)],
+    modes: List[u8],
+    // The function that a public one names to `runner.launch_factory`.
+    serve: Option[String],
+}
+
+fn dotted_path(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[String] {
+    let row = source.syntax.expr(m, e)
+    if let source.syntax.Name(token: n) = row {
+        return Some(check.token_text(m, n))
+    }
+    if let source.syntax.Field(base: b, name: n) = row {
+        let base = dotted_path(m, b)?
+        return Some("\(base).\(check.token_text(m, n))")
+    }
+    None
+}
+
+// The serving factory that a body names in its own `runner.launch_factory` call.
+fn named_factory(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[String] {
+    let row = source.syntax.expr(m, e)
+    if let source.syntax.Block(stmts: stmts, tail: tail, ..) = row {
+        for i in stmts.start .. stmts.start + stmts.len {
+            let inner = match m.stmts[int.widen(i)] {
+                source.syntax.Let(value: v, ..) => v,
+                source.syntax.Eval(v) => v,
+                source.syntax.Assign(value: v, ..) => v,
+            }
+            if let Some(take name) = named_factory(m, inner) {
+                return Some(take name)
+            }
+        }
+        return named_factory(m, tail?)
+    }
+    if let source.syntax.Match(subject: v, ..) = row {
+        return named_factory(m, v)
+    }
+    if let source.syntax.Try(value: v, ..) = row {
+        return named_factory(m, v)
+    }
+    let source.syntax.Call(callee: callee, args: args, ..) = row else {
+        return None
+    }
+    if args.len != 5 || dotted_path(m, callee)? != "runner.launch_factory" {
+        return None
+    }
+    let last = m.args[int.widen(args.start + 4)].value
+    let source.syntax.Call(callee: describe, args: named, ..) = source.syntax.expr(m, last) else {
+        return None
+    }
+    if named.len != 1 || dotted_path(m, describe)? != "code.describe" {
+        return None
+    }
+    dotted_path(m, m.args[int.widen(named.start)].value)
+}
+
+// The type's name without its module, where its text settles which type it is.
+fn settled_type(pkg: AppPackage, path: String) -> Option[String] {
+    let Some((module, name)) = string.rsplit_once(path, ".") else {
+        return if string.is_empty(path) {
+            None
+        } else {
+            Some(clone(path))
+        }
+    }
+    for (_, held) in pkg.sources {
+        if held == module {
+            return None
+        }
+    }
+    Some(clone(name))
+}
+
+// Refuses only what the text alone proves wrong. The build checks the resolved types.
+fn check_serving_factory(
+    pkg: AppPackage,
+    entry: PkgEntry,
+) -> Result[(), source.app_entry.EntryError] {
+    let Some(name) = view entry.serve else {
+        return Ok(())
+    }
+    let Some(serve) = map.get(pkg.entries, name) else {
+        return Ok(())
+    }
+    let n = list.len(entry.params)
+    let mut fits = list.len(serve.params) == n + 1 && serve.modes[n] == source.syntax.PLAIN
+    for i in 0u64 .. list.len(serve.params) {
+        if !fits {
+            break
+        }
+        let Some(given) = settled_type(pkg, serve.params[i].1) else {
+            continue
+        }
+        fits = if i == n {
+            given == "ServingEntry"
+        } else {
+            serve.modes[i] == entry.modes[i]
+                && option.unwrap_or(settled_type(pkg, entry.params[i].1), clone(given)) == given
+        }
+    }
+    if fits {
+        Ok(())
+    } else {
+        Error(source.app_entry.ServingFactory(serve: clone(name), entry: clone(entry.name)))
+    }
 }
 
 // Adds the functions of the source file `path`, which holds `src_bytes` of module `mod_prefix`.
@@ -26,6 +131,10 @@ fn collect_source_entries(
         [foreign],
     )
         ?=> |fault| source.app_entry.source_fault(path, src_bytes, fault)
+    let mut aliases: List[String] = []
+    for a in m.aliases {
+        list.push(mut aliases, check.token_text(m, a.name))
+    }
     for f in m.functions {
         let fname = check.token_text(m, f.name)
         let full = if string.is_empty(mod_prefix) {
@@ -35,40 +144,59 @@ fn collect_source_entries(
         }
         let is_pub = f.visibility == source.syntax.PUBLIC
         let mut params: List[(String, String)] = list.new()
-        if is_pub {
-            let p_start: u64 = int.widen(f.params.start)
-            let p_end: u64 = int.widen(f.params.start + f.params.len)
-            for pi in p_start .. p_end {
-                let p = view m.params[pi]
-                let pname = check.token_text(m, p.name)
-                let pty_text = match m.types[int.widen(p.ty.index)] {
-                    source.syntax.Named(name: nt, args: _) => check.token_text(m, nt),
-                    source.syntax.Qualified(module: mt, name: nt, args: _) => {
-                        let mspan = source.lex.span_of(source.syntax.token(m, mt))
-                        let nspan = source.lex.span_of(source.syntax.token(m, nt))
-                        let slice = list.slice(
-                            m.source,
-                            int.widen(mspan.start),
-                            source.lex.end(nspan),
-                        )
-                        match string.view_utf8(slice) {
-                            Some(s) => clone(s),
-                            None => "",
-                        }
-                    },
-                    source.syntax.UnitType(..)
-                        | source.syntax.Inferred(..)
-                        | source.syntax.TupleType(..)
-                        | source.syntax.BoundTerms(..)
-                        | source.syntax.FnType(..) => "",
+        let mut modes: List[u8] = []
+        let p_start: u64 = int.widen(f.params.start)
+        let p_end: u64 = int.widen(f.params.start + f.params.len)
+        for pi in p_start .. p_end {
+            let p = view m.params[pi]
+            list.push(mut modes, p.mode)
+            let pname = check.token_text(m, p.name)
+            let pty_text = match m.types[int.widen(p.ty.index)] {
+                source.syntax.Named(name: nt, args: _) => {
+                    let text = check.token_text(m, nt)
+                    if list.contains(aliases, text) {
+                        ""
+                    } else {
+                        take text
+                    }
+                },
+                source.syntax.Qualified(module: mt, name: nt, args: _) => {
+                    let mspan = source.lex.span_of(source.syntax.token(m, mt))
+                    let nspan = source.lex.span_of(source.syntax.token(m, nt))
+                    let slice = list.slice(m.source, int.widen(mspan.start), source.lex.end(nspan))
+                    match string.view_utf8(slice) {
+                        Some(s) => clone(s),
+                        None => "",
+                    }
+                },
+                source.syntax.UnitType(..)
+                    | source.syntax.Inferred(..)
+                    | source.syntax.TupleType(..)
+                    | source.syntax.BoundTerms(..)
+                    | source.syntax.FnType(..) => "",
+            }
+            list.push(mut params, (take pname, take pty_text))
+        }
+        let mut serve: Option[String] = None
+        if is_pub && !foreign {
+            if let Some(take named) = named_factory(m, f.body) {
+                serve = if string.is_empty(mod_prefix) || string.contains(named, ".") {
+                    Some(take named)
+                } else {
+                    Some("\(mod_prefix).\(named)")
                 }
-                list.push(mut params, (take pname, take pty_text))
             }
         }
         map.insert(
             mut entries,
             clone(full),
-            PkgEntry(name: take full, public: is_pub, params: take params),
+            PkgEntry(
+                name: take full,
+                public: is_pub,
+                params: take params,
+                modes: take modes,
+                serve: take serve,
+            ),
         )
     }
     Ok(())
