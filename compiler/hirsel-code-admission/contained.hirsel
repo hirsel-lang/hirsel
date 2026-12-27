@@ -471,9 +471,17 @@ fn compile_contained(
 
 pub type ReleaseCall {
     symbol: String,
-    args: Bytes,
-    result: Option[u8],
+    args: List[ReleaseArg],
+    result: ReleaseResult,
 }
+
+pub type ReleaseArg = Scalar(u8) | Loan(u8, bool) | Handle(String, bool)
+
+pub type ReleaseResult =
+    Unit
+    | Scalar(u8)
+    | Bytes(source.content.WasmByteLayout, u32)
+    | NewHandle(String)
 
 pub fn release_calls(leaf: ForeignLeaf, mut d: Debit) -> Result[List[ReleaseCall], AdmissionError] {
     let Wasm(imports: table, ..) = view leaf.code else {
@@ -484,25 +492,33 @@ pub fn release_calls(leaf: ForeignLeaf, mut d: Debit) -> Result[List[ReleaseCall
     }
     let mut calls: List[ReleaseCall] = []
     for (id, header) in leaf.functions {
+        let call = parse_wasm_header(header, table, mut d)?
         let WasmCall(
-            invocation: WasmInvoke(instance: false, state: None, args, reply: GuestReply(reply)),
+            invocation: WasmInvoke(instance: false, state: None, args, reply),
             ..,
-        ) = parse_wasm_header(header, table, mut d)? else {
-            return Error(Unsupported("contained release requires a scalar call"))
+        ) = call else {
+            return Error(Unsupported("contained release requires a task-local call"))
         }
-        let mut params: Bytes = []
+        let mut params: List[ReleaseArg] = []
         for arg in args {
-            let ScalarArg(tag) = arg else {
-                return Error(Unsupported("contained release requires scalar arguments"))
+            match arg {
+                ScalarArg(tag) => list.push(mut params, Scalar(tag)),
+                ListArg(tag, mutable) => list.push(mut params, Loan(tag, mutable)),
+                HandleArg(kind, release) => list.push(mut params, Handle(clone(kind), release)),
             }
-            list.push(mut params, tag)
-        }
-        let result = match reply {
-            UnitReply => None,
-            ScalarReply(tag) => Some(tag),
-            NewReply(..) => return Error(Unsupported("contained release cannot return a handle")),
         }
         let name = foreign_name(id.definition)?
+        let result = match reply {
+            BytesReply => {
+                let Some((layout, cap)) = source.content.guest_bytes(table.binding, name) else {
+                    return Error(Unsupported("contained byte result lacks its binding"))
+                }
+                Bytes(layout, cap)
+            },
+            GuestReply(UnitReply) => Unit,
+            GuestReply(ScalarReply(tag)) => Scalar(tag),
+            GuestReply(NewReply(kind)) => NewHandle(clone(kind)),
+        }
         let symbol = source.content.guest_symbol(table.binding, leaf.symbols, name)
         list.push(mut calls, ReleaseCall(symbol: take symbol, args: take params, result))
     }
@@ -643,15 +659,20 @@ pub fn release_call(
     for i in 0u64 .. list.len(args) {
         let v = args[i]
         let word = match call.args[i] {
-            2 => wasm_unsigned(wasm_signed(v, 8), 32),
-            3 => wasm_unsigned(wasm_signed(v, 16), 32),
-            4 | 8 => v & 0xffffffff,
-            6 => v & 255,
-            7 => v & 65535,
-            5 | 9 => v,
-            10 => wasm_canon_f32(v),
-            11 => wasm_canon_f64(v),
-            _ => return Error(Binding("invalid guest lane")),
+            Scalar(tag) => match tag {
+                2 => wasm_unsigned(wasm_signed(v, 8), 32),
+                3 => wasm_unsigned(wasm_signed(v, 16), 32),
+                4 | 8 => v & 0xffffffff,
+                6 => v & 255,
+                7 => v & 65535,
+                5 | 9 => v,
+                10 => wasm_canon_f32(v),
+                11 => wasm_canon_f64(v),
+                _ => return Error(Binding("invalid guest lane")),
+            },
+            Loan(..) | Handle(..) => {
+                return Error(Unsupported("Describe cannot marshal contained loans or handles"))
+            },
         }
         list.push(mut words, word)
     }
@@ -659,9 +680,12 @@ pub fn release_call(
     let outcome = release_invoke(mut guest.machine, index, words, mut room)?
     guest.resident += available - room
     match (outcome, call.result) {
-        (Ok(v), Some(10)) => Ok(Ok(wasm_canon_f32(v))),
-        (Ok(v), Some(11)) => Ok(Ok(wasm_canon_f64(v))),
-        (Ok(v), Some(_) | None) => Ok(Ok(v)),
-        (Error(stop), Some(_) | None) => Ok(Error(stop)),
+        (Ok(v), Scalar(10)) => Ok(Ok(wasm_canon_f32(v))),
+        (Ok(v), Scalar(11)) => Ok(Ok(wasm_canon_f64(v))),
+        (Ok(v), Unit | Scalar(..)) => Ok(Ok(v)),
+        (Ok(_), Bytes(..) | NewHandle(..)) => {
+            Error(Unsupported("Describe cannot marshal contained byte or handle results"))
+        },
+        (Error(stop), Unit | Scalar(..) | Bytes(..) | NewHandle(..)) => Ok(Error(stop)),
     }
 }
