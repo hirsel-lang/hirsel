@@ -1158,7 +1158,8 @@ fn default_journal_bounds_with_custom_checkpoint_and_frame() {
         extra,
     ) in [
         (65536u64, 65536u64),
-        (8 * history.MIB, 2 * history.MIB),
+        (8 * history.MIB, 8 * history.MIB),
+        (24 * history.MIB, 8 * history.MIB),
         (maximum - limits.frame - 1, 1u64),
     ] {
         let mut settings = default_settings()
@@ -1754,6 +1755,73 @@ fn disk_test_head_cut_workers_keep_the_pinned_prefix(
         close(take reopened)?
     }
     Ok(())
+}
+
+// A worker that never reports done must not hold a Head commit past the finish
+// line. High water still bounds the journal.
+@test
+fn disk_test_head_commits_pass_a_stalled_cut_worker(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let path = disk_test_directory(d)
+    let options = win2_open_options()
+    let mut db = open_funded(tasks, path, c, r, clone(options))?
+    let rows = win2_bind_table(mut db)?
+    begin_head_maintenance(mut db)
+    let generation = db.accounting.checkpointed
+    let mut oracle: Map[u64, Bytes] = map.new()
+    let mut step = 0u64
+    while !has_tend_flight(db) limit 512 {
+        let ticket = win2_apply_step(mut db, rows, mut oracle, step, 128)?
+        durable(mut db, ticket)?
+        step += 1
+    }
+    let (held, stalled): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut signal = Some(take stalled)
+    loop limit 256 {
+        if let Some(mut flight) = db.tend.flight {
+            if let WorkBgEmit(mut done, ..) = flight.work {
+                if let Some(take never) = replace(mut signal, None) {
+                    done = take never
+                }
+                break
+            }
+        }
+        let _ = tend_cut(mut db, 64)?
+    }
+    let (finish, high) = {
+        let state = disk_state(db)
+        (cut_finish_of(state, db.limits.frame), journal_high_water_of(state, db.limits.frame))
+    }
+    let mut passed = 0u64
+    while db.accounting.checkpointed == generation limit 512 {
+        let ticket = win2_apply_step(mut db, rows, mut oracle, step, 128)?
+        durable(mut db, ticket)?
+        step += 1
+        let uncovered = accounts(db).journal
+        if uncovered >= high {
+            fail("a Head commit left \(uncovered) uncovered bytes at high water \(high)")
+        }
+        if uncovered >= finish {
+            let Some(CutFlight(work: WorkBgEmit(..), ..)) = view db.tend.flight else {
+                fail("a Head commit joined a busy worker at \(uncovered) of \(high) bytes")
+            }
+            passed += 1
+        }
+    }
+    if passed == 0 {
+        fail("no commit passed the finish line with the worker busy")
+    }
+    drop(take held)
+    drain_head_maintenance(mut db)?
+    close_without_cut(take db)?
+    let mut reopened = open_funded(tasks, path, c, r, take options with { create: false })?
+    let bound = table(mut reopened, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+    win2_verify_oracle(reopened, bound, oracle, 128, "commits past a stalled worker")?
+    close(take reopened)
 }
 
 @test

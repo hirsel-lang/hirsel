@@ -288,6 +288,24 @@ type PublishedCut: send {
     manifest_bytes: u64
 }
 
+type PublishAttempt: send = CutPublished(PublishedCut) | PublishRefused(Error)
+
+type PublishJob: send {
+    d: Dir,
+    raw: Bytes,
+    forks: Map[u32, manifest.LineageFork],
+    clock: Option[Clock],
+}
+
+type PackCheckJob: send {
+    d: Dir,
+    id: StoreId,
+    raw: Bytes,
+    target: Option[manifest.TargetLimits],
+    below: u64,
+    locations: manifest.PageLocations,
+}
+
 type BgEmitJob: send {
     d: Dir,
     id: StoreId,
@@ -380,12 +398,17 @@ type CutWork =
         layout: manifest.PagedCutLayout,
         record: Bytes,
     )
-    | WorkPublish(plan: CutBasis, prepared: PreparedDiskCut)
+    | WorkPublish(
+        plan: CutBasis,
+        prepared: PreparedDiskCut,
+        // Holds the MANIFEST bytes while the new packs are reread.
+        checking: Option[CutWorker[Bytes]],
+    )
     | WorkInstall(
         plan: CutBasis,
         prepared: PreparedDiskCut,
         settlement: CutSettlement,
-        publishing: Option[CutWorker[PublishedCut]],
+        publishing: Option[CutWorker[PublishAttempt]],
         releasing: Option[manifest.LocationRelease],
     )
 
@@ -573,18 +596,43 @@ fn cut_time(clock: Option[Clock]) -> u64 {
     }
 }
 
-fn publish_worker(take job: (Dir, Bytes, Option[Clock])) -> Result[PublishedCut, Error] waits {
-    let (d, take raw, clock) = take job
+// Rereads the cut's new packs while the previous checkpoint is recoverable.
+fn pack_check_worker(take job: PackCheckJob) -> Result[Bytes, Error] waits {
+    let PackCheckJob(d, id, raw: take raw, target, below, locations: take locations) = take job
+    let settled = manifest.SettledPacks(below, locations: view locations)
+    match target {
+        Some(wanted) => validate_new_page_manifest(d, id, raw, wanted, settled)?,
+        None => validate_written_packs(d, id, raw, settled)?,
+    }
+    Ok(take raw)
+}
+
+fn check_publication(raw: Bytes, forks: Map[u32, manifest.LineageFork]) -> Result[(), Error] {
+    manifest.disk_allocation(
+        scoped fn() -> Result[(), Error] {
+            let (_, take record) = disk_read_page_manifest("MANIFEST.tmp", raw)?
+            manifest.validate_lineage_forks("MANIFEST.tmp", record, forks)
+        },
+    )
+}
+
+// A refusal precedes the first barrier, so it publishes nothing. Any later
+// failure leaves the slots unknown and the writer poisoned.
+fn publish_worker(take job: PublishJob) -> Result[PublishAttempt, Error] waits {
+    let PublishJob(d, raw: take raw, forks: take forks, clock) = take job
+    if let Error(take problem) = check_publication(raw, forks) {
+        return Ok(PublishRefused(take problem))
+    }
     let pack_start = cut_time(clock)
     manifest.sync_pack_directory(d, raw)?
     let manifest_start = cut_time(clock)
     manifest.publish_manifest_slots(d, raw)?
-    Ok(PublishedCut(
+    Ok(CutPublished(PublishedCut(
         pack_start,
         manifest_start,
         finished: cut_time(clock),
         manifest_bytes: list.len(raw),
-    ))
+    )))
 }
 
 fn bg_cut_emit_worker(take job: BgEmitJob) -> Result[BgEmitOut, Error] waits {
@@ -631,6 +679,7 @@ fn cut_signal(work: CutWork) -> Option[View[Receiver[()]]] in work {
         WorkAccount(pending: Some(running), ..) => Some(view running.done),
         WorkBgLayout(pending, ..) => Some(view pending.done),
         WorkBgEmit(done, ..) => Some(view done),
+        WorkPublish(checking: Some(running), ..) => Some(view running.done),
         WorkInstall(publishing: Some(running), ..) => Some(view running.done),
         WorkHydrate(..)
             | WorkRelease(..)
@@ -647,7 +696,7 @@ fn cut_signal(work: CutWork) -> Option[View[Receiver[()]]] in work {
             | WorkEmit(..)
             | WorkIndex(..)
             | WorkRetire(..)
-            | WorkPublish(..)
+            | WorkPublish(checking: None, ..)
             | WorkInstall(publishing: None, ..) => None,
     }
 }
@@ -673,8 +722,8 @@ pub fn begin_head_maintenance(mut db: Db) {
     remember_lazy_inventory(mut db)
 }
 
-/// A busy worker leaves ready calls runnable until the finish line is
-/// within one observed gap or dirty images require an immediate cut.
+/// A busy worker leaves ready calls runnable until high water is within one
+/// observed gap or dirty images require an immediate cut.
 pub fn head_cut_waiting(db: Db) -> bool {
     let Some(flight) = view db.tend.flight else {
         return false
@@ -686,7 +735,7 @@ pub fn head_cut_waiting(db: Db) -> bool {
         return false
     }
     let room = int.saturating_sub(
-        cut_finish_of(state, db.limits.frame),
+        journal_high_water_of(state, db.limits.frame),
         queue_accounting(state).uncovered,
     )
     room > db.tend.largest_gap && !dirty_images_full_of(state)
@@ -741,6 +790,9 @@ fn abort_cut_flight(mut db: Db) waits {
         WorkBgEmit(worker: take worker, ..) => {
             let _ = std.task.cancel_join(take worker)
         },
+        WorkPublish(checking: Some(CutWorker(worker: take worker, ..)), ..) => {
+            let _ = std.task.cancel_join(take worker)
+        },
         WorkInstall(publishing: Some(CutWorker(worker: take worker, ..)), ..) => {
             let _ = task.join(take worker)
         },
@@ -759,7 +811,7 @@ fn abort_cut_flight(mut db: Db) waits {
             | WorkEmit(..)
             | WorkIndex(..)
             | WorkRetire(..)
-            | WorkPublish(..)
+            | WorkPublish(checking: None, ..)
             | WorkInstall(publishing: None, ..) => (),
     }
 }
@@ -1669,7 +1721,7 @@ fn plan_quantum(
                 )
             }
             if flight.background {
-                return Ok(WorkPublish(plan: take plan, prepared: take prepared))
+                return Ok(WorkPublish(plan: take plan, prepared: take prepared, checking: None))
             }
             let sync_t0 = if cut_trace_active(db) {
                 host.mono_ns(db.clock)
@@ -1691,9 +1743,52 @@ fn plan_quantum(
             if let Error(take problem) = take synced {
                 return Error(cut_io_error(mut db, take problem))
             }
-            Ok(WorkPublish(plan: take plan, prepared: take prepared))
+            Ok(WorkPublish(plan: take plan, prepared: take prepared, checking: None))
         },
-        WorkPublish(plan: take plan, prepared: take prepared) => {
+        WorkPublish(plan: take plan, prepared: take reserved, checking: take checking) => {
+            let mut prepared = take reserved
+            let d = log_directory(db)?
+            if let Some(CutWorker(worker: take worker, ..)) = take checking {
+                prepared.manifest = join_cut_worker(take worker)?
+            } else if option.is_some(flight.target) || transfer.leased(disk_state(db).transfer) {
+                if flight.background {
+                    let packs = view disk_state(db).packs
+                    let job = PackCheckJob(
+                        d,
+                        id: db.store,
+                        raw: replace(mut prepared.manifest, list.new()),
+                        target: flight.target,
+                        below: manifest.pack_next(packs),
+                        locations: manifest.share_page_locations(manifest.pack_locations(packs)),
+                    )
+                    let wanted = cut_worker_bytes(checkpoint_frame_count(db, false))
+                    match start_cut_worker(
+                        disk_state(db).tasks,
+                        wanted,
+                        take job,
+                        pack_check_worker,
+                    ) {
+                        Ok(
+                            take running,
+                        ) => return Ok(WorkPublish(
+                            plan: take plan,
+                            prepared: take prepared,
+                            checking: Some(take running),
+                        )),
+                        Error(PackCheckJob(raw: take raw, ..)) => {
+                            prepared.manifest = take raw
+                        },
+                    }
+                }
+                validate_cut_pages(
+                    d,
+                    db.store,
+                    prepared.manifest,
+                    flight.target,
+                    true,
+                    disk_state(db).packs,
+                )?
+            }
             let prep_t0 = if cut_trace_active(db) {
                 host.mono_ns(db.clock)
             } else {
@@ -1737,20 +1832,6 @@ fn plan_quantum(
             // participants and the two list roots, so their running charge is
             // the AP15 report.
             let resident_pages = manifest.resident_location_charge(prepared.pages.locations)
-            let d = log_directory(db)?
-            {
-                let (_, take record) = disk_read_page_manifest("MANIFEST.tmp", prepared.manifest)?
-                manifest.validate_lineage_forks("MANIFEST.tmp", record, basis.lineage_rows.forks)?
-                let verify_packs = transfer.leased(disk_state(db).transfer)
-                validate_cut_pages(
-                    d,
-                    db.store,
-                    prepared.manifest,
-                    flight.target,
-                    verify_packs,
-                    disk_state(db).packs,
-                )?
-            }
             let releasing = manifest.release_locations(
                 manifest.pack_locations(disk_state(db).packs),
                 basis.base.locations,
@@ -1767,7 +1848,8 @@ fn plan_quantum(
                     0u64,
                 )
             }
-            // Publication is authorized only after all fallible install preparation.
+            // The worker checks the record and authorizes publication only after
+            // all fallible install preparation.
             // No other cut can start until this flight joins both slot barriers.
             let mut ready = take prepared
             let manifest_bytes = list.len(ready.manifest)
@@ -1777,12 +1859,18 @@ fn plan_quantum(
                 } else {
                     None
                 }
-                let job = (d, replace(mut ready.manifest, list.new()), clock)
+                let job = PublishJob(
+                    d,
+                    raw: replace(mut ready.manifest, list.new()),
+                    forks: replace(mut basis.lineage_rows.forks, map.new()),
+                    clock,
+                )
                 let wanted = int.saturating_add(manifest_bytes, 1048576u64)
                 match start_cut_worker(disk_state(db).tasks, wanted, take job, publish_worker) {
                     Ok(take running) => Some(take running),
-                    Error((_, take raw, _)) => {
+                    Error(PublishJob(raw: take raw, forks: take forks, ..)) => {
                         ready.manifest = take raw
+                        check_publication(ready.manifest, forks)?
                         if let Error(
                             take problem,
                         ) = manifest.sync_pack_directory(d, ready.manifest) {
@@ -1792,6 +1880,7 @@ fn plan_quantum(
                     },
                 }
             } else {
+                check_publication(ready.manifest, basis.lineage_rows.forks)?
                 None
             }
             if option.is_none(publishing) {
@@ -2205,7 +2294,8 @@ fn install_cut(
     }
     let manifest_bytes = if let Some(CutWorker(worker: take worker, ..)) = take publishing {
         let published = match task.join(take worker) {
-            Ok(Ok(times)) => times,
+            Ok(Ok(CutPublished(times))) => times,
+            Ok(Ok(PublishRefused(take problem))) => return Error(take problem),
             Ok(Error(take problem)) => return Error(cut_io_error(mut db, take problem)),
             Error(Failed(_))
                 | Error(Cancelled(_)) => return Error(cut_io_error(mut db, Io(Closed))),

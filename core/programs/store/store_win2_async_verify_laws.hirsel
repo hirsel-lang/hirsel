@@ -184,9 +184,9 @@ fn win2_assert_no_tmp_below_next_pack(
 
 // Law 1A: Background worker (`WorkBgEmit`) builds immutable packs + index from
 // the pinned cut off-thread while concurrent foreground commits proceed, while
-// the writer alone executes `WorkRetire` (`sync_pack_directory`), `WorkPublish`
-// (generation validation + `publish_manifest_slots`), and `WorkInstall`
-// (reclaim floor advance).
+// the writer alone orders `WorkRetire`, `WorkPublish` (whose workers validate the
+// generation, sync the pack directory and publish the MANIFEST slots) and
+// `WorkInstall` (reclaim floor advance).
 @test
 fn win2_async_cut_background_and_concurrent_commits(
     tasks: Tasks,
@@ -799,6 +799,84 @@ fn win2_held_reader_and_refusal_across_async_cuts(
     let rows2 = table(mut reopened, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
     win2_verify_oracle(reopened, rows2, oracle, key_space, "reopened-after-L92-L28")?
     close(take reopened)
+}
+
+// Law 1D: A Head cut under an export lease rereads its new packs in a worker
+// while commits proceed. A damaged new pack refuses the cut before any slot
+// changes, and the next cut recovers.
+@test
+fn win2_leased_head_cut_checks_new_packs_off_the_writer(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    for damaged in [false, true] {
+        let dir = disk_test_directory(d)
+        let scratch = disk_test_directory(d)
+        let options = win2_open_options()
+        let mut db = open_funded(tasks, dir, c, r, clone(options))?
+        let rows = win2_bind_table(mut db)?
+        begin_head_maintenance(mut db)
+        let attempt: Bytes = list.filled(16u64, 7u8)
+        let copying = begin_export_copy(mut db, scratch, clone(attempt), 1) ?=> |_| Foreign
+        let mut oracle: Map[u64, Bytes] = map.new()
+        let mut step = 0u64
+        while !has_tend_flight(db) limit 512 {
+            let ticket = win2_apply_step(mut db, rows, mut oracle, step, 128)?
+            durable(mut db, ticket)?
+            step += 1
+        }
+        let generation = db.accounting.checkpointed
+        let (_, before) = read_page_manifest_file(dir)?
+        loop limit 256 {
+            let Some(flight) = view db.tend.flight else {
+                fail("win2 lease: the cut installed before its publish stage")
+            }
+            if let WorkPublish(checking, ..) = view flight.work {
+                if option.is_some(checking) {
+                    break
+                }
+                if damaged {
+                    let name = manifest.paged_pack_path(before.next_pack)?
+                    let meta = manifest.disk_io(host.stat(dir, name))?
+                    l66_flip_byte(dir, name, meta.size / 2)?
+                }
+            }
+            let _ = tend_cut(mut db, 64)?
+        }
+        let ticket = win2_apply_step(mut db, rows, mut oracle, step, 128)?
+        durable(mut db, ticket)?
+        step += 1
+        match drain_head_maintenance(mut db) {
+            Ok(_) => if damaged || db.accounting.checkpointed != generation + 1 {
+                fail("win2 lease: damaged=\(damaged) published the wrong generation")
+            },
+            Error(take problem) => {
+                if !damaged {
+                    return Error(take problem)
+                }
+                let (_, after) = read_page_manifest_file(dir)?
+                if has_tend_flight(db)
+                    || db.accounting.checkpointed != generation
+                    || after.generation != before.generation
+                    || after.next_pack != before.next_pack {
+                    fail("win2 lease: a refused pack check changed the published generation")
+                }
+            },
+        }
+        drop(take copying)
+        release_export(mut db, attempt)
+        let _ = win2_apply_step(mut db, rows, mut oracle, step, 128)?
+        let _ = checkpoint(mut db)?
+        close(take db)?
+        let _ = scrub_directory(dir, c)?
+        let mut reopened = open_funded(tasks, dir, c, r, take options with { create: false })?
+        let bound = table(mut reopened, "win2_rows", std.codec.key_u64(), std.codec.of_bytes())?
+        win2_verify_oracle(reopened, bound, oracle, 128, "leased head cut")?
+        close(take reopened)?
+    }
+    Ok(())
 }
 
 // Sum total on-disk bytes of all pack files (p-*) and checkpoint index files (c-*).
