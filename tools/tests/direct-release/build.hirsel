@@ -18,13 +18,12 @@ type Image {
     bytes: Bytes,
 }
 
-fn invoke(
+fn started(
     x: Exec,
     profile: String,
     work: String,
     take args: List[Bytes],
-    expected: u8,
-) -> Result[String, String] waits {
+) -> (Proc, ReadHalf) waits {
     let launch = Launch(
         program: clone(profile),
         args: take args,
@@ -36,6 +35,17 @@ fn invoke(
     let Ok(Spawned(take child, _, Some(take output), _)) = exec.spawn(x, launch) else {
         fail("cannot launch \(profile) in \(work)")
     }
+    (take child, take output)
+}
+
+fn invoke(
+    x: Exec,
+    profile: String,
+    work: String,
+    take args: List[Bytes],
+    expected: u8,
+) -> Result[String, String] waits {
+    let (take child, take output) = started(x, profile, work, take args)
     finish(take child, take output, profile, work, expected)
 }
 
@@ -172,6 +182,101 @@ fn build_member(
 ) -> Result[Image, String] waits {
     clear_image(d, output)?
     let reply = invoke(x, profile, work, take args, 0)?
+    examined(x, d, work, expected, step, output, reply)
+}
+
+const PIPE_BYTES: u64 = 65536
+
+/// Builds with the default cache of `profile`, and returns once what the build saves is there.
+///
+/// A build leaves the save to a process that outlives it, which EXEC-6 kills once the build has
+/// ended. A build cannot end while its report is longer than a pipe holds and nobody reads it.
+fn settled(
+    x: Exec,
+    root: Dir,
+    d: Dir,
+    work: String,
+    profile: String,
+    expected: u8,
+    step: String,
+) -> Result[Image, String] waits {
+    clear_image(d, "image")?
+    let (take child, take output) = started(x, profile, work, arguments(".", "", "image", []))
+    let mut pipe = take output
+    let mut head: Bytes = list.with_capacity(1)
+    let Ok(1) = host.recv_bounded(mut pipe, mut head, 1, Never) else {
+        fail("\(profile) in \(work) reported nothing")
+    }
+    let mut image: Bytes = []
+    std.file.read(d, mut image, "image") ?=> |_| "missing executable"
+    let packs = "cache/\(profile)/native-build-cache/packs"
+    // The save starts only after the report, and its stream goes last.
+    while !stored(root, packs, image)? || saving(root, packs)? {}
+    let rest = finish(take child, take pipe, profile, work, 0)?
+    assert(string.byte_len(rest) > PIPE_BYTES, "the report fits in a pipe")
+    let first = string.from_utf8(take head) ?=> |_| "invalid build output"
+    examined(x, d, work, expected, step, "image", "\(first)\(rest)")
+}
+
+fn pack_files(d: Dir, packs: String) -> Result[List[String], String] waits {
+    let mut files: List[String] = []
+    let mut w = std.dir.walk(d, Some(clone(packs)))
+    while let Some(e) = std.dir.next(mut w) ?=> |_| "cannot list packs" {
+        if let File = e.kind {
+            list.push(mut files, clone(e.name))
+        }
+    }
+    Ok(take files)
+}
+
+fn is_stream(name: String) -> bool {
+    string.contains(name, "/.hirsel-tmp-")
+}
+
+// Whether a save handed to the publisher of this cache is still unfinished.
+fn saving(root: Dir, packs: String) -> Result[bool, String] waits {
+    for name in pack_files(root, packs)? {
+        if is_stream(name) && !string.ends_with(name, ".lock") {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+// An image is saved as pages of this many bytes, and a page is saved as it is.
+const PAGE_BYTES: u64 = 65536
+
+// Whether one file of the store, other than a save under way, holds every page of `image`.
+fn stored(root: Dir, packs: String, image: Bytes) -> Result[bool, String] waits {
+    for name in pack_files(root, packs)? {
+        let mut raw: Bytes = []
+        if is_stream(name) || result.is_err(std.file.read(root, mut raw, clone(name))) {
+            continue
+        }
+        let mut from = 0u64
+        while from < list.len(image) {
+            let end = order.min(from + PAGE_BYTES, list.len(image))
+            if list.find_bytes(raw, 0, list.slice(image, from, end)) == None {
+                break
+            }
+            from = end
+        }
+        if from >= list.len(image) {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+fn examined(
+    x: Exec,
+    d: Dir,
+    work: String,
+    expected: u8,
+    step: String,
+    output: String,
+    reply: String,
+) -> Result[Image, String] waits {
     std.file.write(d, "\(step).json", string.as_bytes(reply)) ?=> |_| "cannot save build output"
     let stdout = invoke(x, "run", work, [b"--", clone(string.as_bytes("./\(output)"))], expected)?
     let mut image: Bytes = []

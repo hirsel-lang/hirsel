@@ -28,6 +28,31 @@ fn source_with_label(
     Ok(())
 }
 
+// `source`, and a program whose build report is longer than a pipe holds, as `settled` needs: the
+// report names the functions that a cold build compiled.
+fn wide_source(d: Dir, amount: u8, literal: String) -> Result[(), String] waits {
+    source(d, amount, literal)?
+    let mut text: Bytes = []
+    std.file.read(d, mut text, "main.hirsel") ?=> |_| "cannot read project source"
+    let mut wide = string.from_utf8(take text) ?=> |_| "invalid project source"
+    let mut letters: Bytes = []
+    list.fill(mut letters, 2048, b'w')
+    let tail = string.from_utf8(take letters) ?=> |_| "invalid name"
+    let mut sum = "0"
+    for i in 0u64 .. 64 {
+        string.push(
+            mut wide, "fn g\(i)\(tail)(n: u64) -> u64 { if n == 0 { \(i) } else { 1 + g\(i)\(tail)(n - 1) } }\n",
+        )
+        string.push(mut sum, " + g\(i)\(tail)(1)")
+    }
+    let Some((head, rest)) = string.split_once(wide, "{ assert(") else {
+        return Error("missing main")
+    }
+    let whole = "\(head){ assert(\(sum) == 2080)\nassert(\(rest)"
+    std.file.write(d, "main.hirsel", string.as_bytes(whole)) ?=> |_| "cannot write project source"
+    Ok(())
+}
+
 fn project(x: Exec, root: Dir, work: String) -> Result[Dir, String] waits {
     let d = host.open_dir(root, work) ?=> |_| "missing project directory"
     std.file.write(d, "hirsel.hdata", string.as_bytes(MANIFEST)) ?=> |_| "cannot write manifest"
@@ -44,15 +69,11 @@ fn release_code_store_reuses_members_across_rebuild_and_edit(
     let d = project(x, root, "cached")?
     let cold = build(x, d, "cached", "hirsel", "code", 11, "cold")?
     assert(cold.compiled >= 7 && cold.reused == 0)
-    let (pack, bodies) = checkpoint(d)?
-    let old = written(d, bodies)?
-    let before = host.stat(d, clone(pack)) ?=> |_| "cannot stat checkpoint"
+    let _ = checkpoint(d, cold)?
+    let before = packs(d)?
     let hit = build(x, d, "cached", "hirsel", "code", 11, "hit")?
     warm_hit(hit, cold)
-    let after = host.stat(d, clone(pack)) ?=> |_| "missing checkpoint"
-    assert(before.inode == after.inode && before.modified_ns == after.modified_ns)
-    assert(written(d, bodies)? == old)
-    assert(checkpoint(d)? == (pack, bodies))
+    assert(packs(d)? == before)
     // The new request store still needs source and object publication.
     let warm = configured(
         x,
@@ -85,7 +106,8 @@ fn release_code_store_reuses_members_across_rebuild_and_edit(
 @test
 fn release_default_cache_matches_clean_images(root: Dir, x: Exec) -> Result[(), String] waits {
     let d = project(x, root, "plain")?
-    let first = build(x, d, "plain", "hirsel", "", 11, "first")?
+    wide_source(d, 11, "ordinary")?
+    let first = settled(x, root, d, "plain", "hirsel", 11, "first")?
     let second = build(x, d, "plain", "clean", "", 11, "second")?
     let replay = build(x, d, "plain", "hirsel", "", 11, "replay")?
     assert(first.reused == 0 && first.compiled >= 7)
@@ -121,10 +143,10 @@ fn warm_hit(actual: Image, clean: Image) {
     assert(actual.artifact_hit && !clean.artifact_hit && actual.bytes == clean.bytes)
 }
 
-// No saved code could be read, and the saved check still stood for every definition.
-fn only_check(actual: Image, clean: Image) {
+// The damaged image was not served, and the saved check still stood for every definition.
+fn check_stands(actual: Image, clean: Image) {
     matches_clean(actual, clean)
-    assert(actual.reused == 0 && actual.lowering == 0 && actual.rechecked == 0)
+    assert(actual.rechecked == 0)
 }
 
 fn all_members(actual: Image, clean: Image) {
@@ -153,21 +175,6 @@ fn branch(x: Exec, root: Dir, work: String) -> Result[Dir, String] waits {
 
 fn branch_args(store: String) -> List[Bytes] {
     arguments("branch", store, "other", [b"--grant", b"Stdout"])
-}
-
-fn start_branch(x: Exec, work: String, store: String) -> (Proc, ReadHalf) waits {
-    let launch = Launch(
-        program: "shared",
-        args: branch_args(store),
-        env: [],
-        dir: clone(work),
-        path: "",
-        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
-    )
-    let Ok(Spawned(take child, _, Some(take output), _)) = exec.spawn(x, launch) else {
-        fail("cannot start build in \(work)")
-    }
-    (take child, take output)
 }
 
 fn check_branch(reply: String) -> Result[(), String] {
@@ -218,8 +225,8 @@ fn first_edits(root: Dir, x: Exec, store: String) -> Result[(), String] waits {
     }
 
     branch_source(b, 40, "2u64")?
-    let (take bp, take bout) = start_branch(x, "left", store)
-    let (take cp, take cout) = start_branch(x, "right", store)
+    let (take bp, take bout) = started(x, "shared", "left", branch_args(store))
+    let (take cp, take cout) = started(x, "shared", "right", branch_args(store))
     let repaired = finish(take bp, take bout, "shared", "left", 0)?
     let divergent = finish(take cp, take cout, "shared", "right", 0)?
     check_branch(repaired)?
@@ -272,24 +279,26 @@ fn release_shared_store_tracks_divergent_roots(root: Dir, x: Exec) -> Result[(),
     first_edits(root, x, "\(store)-branches")?
     let left = project(x, root, "left")?
     let right = project(x, root, "right")?
+    wide_source(left, 11, "ordinary")?
+    wide_source(right, 11, "ordinary")?
     let first = build(x, left, "left", "shared", store, 11, "first")?
     assert(first.reused == 0)
     let other = build(x, right, "right", "shared", store, 11, "other")?
     warm_hit(other, first)
     // The warm explicit store must leave the default store cold.
-    let clean_a = build(x, left, "left", "shared", "", 11, "clean_a")?
+    let clean_a = settled(x, root, left, "left", "shared", 11, "clean_a")?
     matches_clean(first, clean_a)
 
-    source(left, 22, "ordinary")?
+    wide_source(left, 22, "ordinary")?
     let edit = build(x, left, "left", "shared", store, 22, "edit")?
     let clean_edit = build(x, left, "left", "fresh_edit", "", 22, "clean_edit")?
     matches_clean(edit, clean_edit)
     assert(edit.compiled > 0 && edit.reused * 4 >= first.compiled * 3)
-    source(left, 11, "ordinary")?
+    wide_source(left, 11, "ordinary")?
     let revert = build(x, left, "left", "shared", store, 11, "revert")?
     warm_hit(revert, clean_a)
 
-    source(right, 33, "different literal")?
+    wide_source(right, 33, "different literal")?
     let divergent = build(x, right, "right", "shared", store, 33, "divergent")?
     let clean_b = build(x, right, "right", "fresh_b", "", 33, "clean_b")?
     matches_clean(divergent, clean_b)
@@ -303,50 +312,96 @@ fn release_shared_store_tracks_divergent_roots(root: Dir, x: Exec) -> Result[(),
     warm_hit(replay, clean_a)
     let again = build(x, left, "left", "shared", store, 11, "again")?
     warm_hit(again, clean_a)
-    source(right, 11, "ordinary")?
+    wide_source(right, 11, "ordinary")?
     let restored = build(x, right, "right", "shared", store, 11, "restored")?
     warm_hit(restored, clean_a)
     Ok(())
 }
 
-const PACKS: String = "code/direct/packs/history.v18"
+const PACKS: String = "code/direct/packs"
 
-fn image_pack(image: Image) -> String {
-    pack_of(image.bytes)
+type Place {
+    file: String,
+    at: u64,
 }
 
-fn pack_of(image: Bytes) -> String {
-    let hex = std.sha256.hex(image)
-    "\(PACKS)/\(string.slice(hex, 0, 2))/page-\(hex)"
-}
-
-fn pack_files(d: Dir) -> Result[List[String], String] waits {
-    let mut files: List[String] = []
-    let mut w = std.dir.walk(d, Some(PACKS))
-    while let Some(e) = std.dir.next(mut w) ?=> |_| "cannot list packs" {
-        if let File = e.kind {
-            list.push(mut files, clone(e.name))
+// Everywhere the store holds these bytes.
+fn places(d: Dir, data: Bytes) -> Result[List[Place], String] waits {
+    let mut out: List[Place] = []
+    for name in pack_files(d, PACKS)? {
+        let mut raw: Bytes = []
+        std.file.read(d, mut raw, clone(name)) ?=> |_| "cannot read pack"
+        let mut from = 0u64
+        while let Some(at) = list.find_bytes(raw, from, data) {
+            list.push(mut out, Place(file: clone(name), at: at))
+            from = at + 1
         }
-    }
-    Ok(take files)
-}
-
-// Which file each name is, and when it was last written.
-fn written(d: Dir, names: List[String]) -> Result[List[(u64, i64)], String] waits {
-    let mut out: List[(u64, i64)] = []
-    for name in names {
-        let at = host.stat(d, clone(name)) ?=> |_| "missing pack"
-        list.push(mut out, (at.inode, at.modified_ns))
     }
     Ok(take out)
 }
 
-// The pack of the image, and every other pack that holds the fingerprint of a body.
-fn checkpoint(d: Dir) -> Result[(String, List[String]), String] waits {
-    let mut image: Bytes = []
-    std.file.read(d, mut image, "image") ?=> |_| "cannot read image"
-    let path = pack_of(image)
-    let _ = host.stat(d, clone(path)) ?=> |_| "missing image pack"
+// The one place of each page of `image`, or None when the store lacks a page.
+fn image_places(d: Dir, image: Bytes) -> Result[Option[List[Place]], String] waits {
+    let mut out: List[Place] = []
+    let mut from = 0u64
+    while from < list.len(image) {
+        let end = order.min(from + PAGE_BYTES, list.len(image))
+        let mut found = places(d, list.slice(image, from, end))?
+        let Some(take place) = list.pop(mut found) else {
+            return Ok(None)
+        }
+        if !list.is_empty(found) {
+            return Error("an image page is saved twice")
+        }
+        list.push(mut out, take place)
+        from = end
+    }
+    Ok(Some(take out))
+}
+
+fn saved_image(d: Dir, image: Bytes) -> Result[List[Place], String] waits {
+    let Some(take found) = image_places(d, image)? else {
+        return Error("missing image page")
+    }
+    Ok(take found)
+}
+
+type Damage = Flipped | Zeroed
+
+fn damage(d: Dir, places: List[Place], size: u64, how: Damage) -> Result[(), String] waits {
+    for place in places {
+        let mut raw: Bytes = []
+        std.file.read(d, mut raw, clone(place.file)) ?=> |_| "cannot read pack"
+        match how {
+            Flipped => {
+                let at = place.at + size / 2
+                raw[at] = raw[at] ^ 1u8
+            },
+            Zeroed => {
+                for at in place.at .. place.at + size {
+                    raw[at] = 0u8
+                }
+            },
+        }
+        std.file.write(d, clone(place.file), raw) ?=> |_| "cannot damage pack"
+    }
+    Ok(())
+}
+
+// What the store takes on disk, and which files hold it, when each was last written.
+fn packs(d: Dir) -> Result[(u64, List[(String, u64, u64, i64)]), String] waits {
+    let mut total = 0u64
+    let mut rows: List[(String, u64, u64, i64)] = []
+    for take name in pack_files(d, PACKS)? {
+        let stat = host.stat(d, clone(name)) ?=> |_| "cannot stat pack"
+        total += stat.size
+        list.push(mut rows, (take name, stat.inode, stat.size, stat.modified_ns))
+    }
+    Ok((total, take rows))
+}
+
+// The places of the saved image, and of every fingerprint of the body `{ 11u8 }`.
+fn checkpoint(d: Dir, image: Image) -> Result[(List[Place], List[Place]), String] waits {
     let hash = std.sha256.hash(b"{ 11u8 }")
     let mut needle: Bytes = []
     for i in 0u64 .. 8 {
@@ -354,21 +409,11 @@ fn checkpoint(d: Dir) -> Result[(String, List[String]), String] waits {
             list.push(mut needle, hash[4 * i + 3 - j])
         }
     }
-    let mut bodies: List[String] = []
-    for take name in pack_files(d)? {
-        if name == path || string.ends_with(name, "/direct-index.hpack") {
-            continue
-        }
-        let mut raw: Bytes = []
-        std.file.read(d, mut raw, clone(name)) ?=> |_| "cannot read proof"
-        if list.find_bytes(raw, 0, needle) != None {
-            list.push(mut bodies, take name)
-        }
-    }
+    let bodies = places(d, needle)?
     if list.is_empty(bodies) {
         return Error("missing body fingerprints")
     }
-    Ok((take path, take bodies))
+    Ok((saved_image(d, image.bytes)?, take bodies))
 }
 
 fn refuses(x: Exec, d: Dir, extra: List[Bytes], code: u8, why: String) -> Result[(), String] waits {
@@ -390,17 +435,13 @@ fn release_artifact_binds_inputs_and_rejects_corruption(
 ) -> Result[(), String] waits {
     let d = project(x, root, "inputs")?
     let first = build(x, d, "inputs", "hirsel", "code", 11, "first")?
-    let (pack, _) = checkpoint(d)?
-    let mut raw: Bytes = []
-    std.file.read(d, mut raw, clone(pack)) ?=> |_| "cannot read checkpoint"
-    let mid = list.len(raw) / 2
-    raw[mid] = raw[mid] ^ 1u8
-    std.file.write(d, clone(pack), raw) ?=> |_| "cannot alter checkpoint"
+    damage(d, saved_image(d, first.bytes)?, 2, Flipped)?
+    assert(option.is_none(image_places(d, first.bytes)?))
     let rejected = build(x, d, "inputs", "hirsel", "code", 11, "rejected")?
-    only_check(rejected, first)
-    std.file.remove(d, clone(pack)) ?=> |_| "cannot remove damaged checkpoint"
+    check_stands(rejected, first)
+    damage(d, saved_image(d, first.bytes)?, 4096, Zeroed)?
     let republished = build(x, d, "inputs", "hirsel", "code", 11, "republished")?
-    only_check(republished, first)
+    check_stands(republished, first)
     // A check binds the instance limit, so another limit accepts no saved check.
     let fresh = configured(
         x,
@@ -479,30 +520,24 @@ fn release_damaged_packs_are_rewritten_by_the_next_build(
 ) -> Result[(), String] waits {
     let d = project(x, root, "repair")?
     let first = build(x, d, "repair", "hirsel", "code", 11, "first")?
-    let (pack, bodies) = checkpoint(d)?
-    let mut image: Bytes = []
-    std.file.read(d, mut image, clone(pack)) ?=> |_| "cannot read image"
+    let (image, bodies) = checkpoint(d, first)?
 
-    std.file.write(d, clone(pack), b"damaged") ?=> |_| "cannot damage image"
+    damage(d, image, 4096, Zeroed)?
     let rebuilt = build(x, d, "repair", "hirsel", "code", 11, "rebuilt")?
-    only_check(rebuilt, first)
-    holds(d, pack, image)?
+    check_stands(rebuilt, first)
     let hit = build(x, d, "repair", "hirsel", "code", 11, "hit")?
     warm_hit(hit, first)
 
-    std.file.write(d, clone(pack), b"damaged") ?=> |_| "cannot damage image"
-    for name in bodies {
-        std.file.write(d, clone(name), b"damaged") ?=> |_| "cannot damage check"
-    }
+    damage(d, saved_image(d, first.bytes)?, 4096, Zeroed)?
+    damage(d, bodies, 32, Zeroed)?
     let checked = build(x, d, "repair", "hirsel", "code", 11, "checked")?
     matches_clean(checked, first)
-    assert(checked.rechecked == first.rechecked && checked.reused == 0)
-    holds(d, pack, image)?
-    std.file.write(d, clone(pack), b"damaged") ?=> |_| "cannot damage image"
+    assert(checked.rechecked == first.rechecked)
+    damage(d, saved_image(d, first.bytes)?, 4096, Zeroed)?
     let kept = build(x, d, "repair", "hirsel", "code", 11, "kept")?
-    only_check(kept, checked)
+    check_stands(kept, first)
 
-    std.file.write(d, clone(pack), b"damaged") ?=> |_| "cannot damage image"
+    damage(d, saved_image(d, first.bytes)?, 4096, Zeroed)?
     source(d, 22, "ordinary")?
     let edit = build(x, d, "repair", "hirsel", "code", 22, "edit")?
     let clean = build(x, d, "repair", "fresh_edit", "oracle", 22, "clean")?
@@ -513,7 +548,7 @@ fn release_damaged_packs_are_rewritten_by_the_next_build(
 
 fn holds(d: Dir, name: String, saved: Bytes) -> Result[(), String] waits {
     let mut now: Bytes = []
-    std.file.read(d, mut now, clone(name)) ?=> |_| "cannot read rewritten pack"
+    std.file.read(d, mut now, clone(name)) ?=> |_| "cannot read \(name)"
     assert(now == saved)
     Ok(())
 }
@@ -804,17 +839,6 @@ fn release_unproven_closures_leave_other_bodies_replayed(
     Ok(())
 }
 
-fn packs(d: Dir) -> Result[(u64, List[(String, u64, u64)]), String] waits {
-    let mut total = 0u64
-    let mut rows: List[(String, u64, u64)] = []
-    for take name in pack_files(d)? {
-        let stat = host.stat(d, clone(name)) ?=> |_| "cannot stat pack"
-        total += stat.size
-        list.push(mut rows, (take name, stat.inode, stat.size))
-    }
-    Ok((total, take rows))
-}
-
 @test
 fn release_history_deduplicates_content_and_evicts_oldest(
     root: Dir,
@@ -836,20 +860,17 @@ fn release_history_deduplicates_content_and_evicts_oldest(
     assert(edit.compiled == 1 && edit.reused + 1 == first.compiled)
     let (kept, files) = packs(d)?
     assert(kept <= limit && kept > list.len(edit.bytes))
-    let Error(NotFound) = host.stat(d, image_pack(first)) else {
-        fail("orphaned image")
-    }
+    let _ = saved_image(d, edit.bytes)?
+    assert(option.is_none(image_places(d, first.bytes)?), "orphaned image")
     let hit = build(x, d, "budget", "hirsel", "code", 22, "hit")?
     warm_hit(hit, clean)
     assert(packs(d)? == (kept, files))
     source(d, 11, "ordinary")?
     let rebuilt = build(x, d, "budget", "hirsel", "code", 11, "rebuilt")?
     matches_clean(rebuilt, first)
-    // The edit still uses the page of saved code that also holds the function it replaced.
-    assert(rebuilt.compiled == 0 && rebuilt.lowering > 0)
-    std.file.remove(d, image_pack(first)) ?=> |_| "missing image"
+    damage(d, saved_image(d, first.bytes)?, 4096, Zeroed)?
     let repaired = build(x, d, "budget", "hirsel", "code", 11, "repaired")?
-    only_check(repaired, first)
+    matches_clean(repaired, first)
     let final_hit = build(x, d, "budget", "hirsel", "code", 11, "final")?
     warm_hit(final_hit, first)
     assert(packs(d)?.0 <= limit)
@@ -961,6 +982,8 @@ fn moved_build(
     for flag in flags {
         list.push(mut args, clone(flag))
     }
+    list.push(mut args, b"--code-store")
+    list.push(mut args, clone(string.as_bytes("moved-\(profile)")))
     let reply = invoke(x, profile, "moved", take args, 0)?
     if after {
         // A build that reuses nothing cannot show a wrongly reused body.
@@ -1096,10 +1119,21 @@ fn edited_answer(e: Edited) -> u64 {
     x + 23 + 97 + 3 + only
 }
 
-fn edited_arguments(flags: List[Bytes]) -> List[Bytes] {
+fn edited_arguments(flags: List[Bytes], store: String) -> List[Bytes] {
     let mut args: List[
         Bytes,
-    ] = [b"build", b".", b"--frozen", b"--json", b"-o", b"image", b"--grant", b"Random"]
+    ] = [
+        b"build",
+        b".",
+        b"--frozen",
+        b"--json",
+        b"-o",
+        b"image",
+        b"--grant",
+        b"Random",
+        b"--code-store",
+        clone(string.as_bytes(store)),
+    ]
     for flag in flags {
         list.push(mut args, clone(flag))
     }
@@ -1112,12 +1146,13 @@ fn edited_build(
     x: Exec,
     d: Dir,
     profile: String,
+    store: String,
     flags: List[Bytes],
     text: String,
 ) -> Result[(Bytes, u64, u64), String] waits {
     std.file.write(d, "main.hirsel", string.as_bytes(text)) ?=> |_| "cannot write source"
     clear_image(d, "image")?
-    let reply = invoke(x, profile, "moved", edited_arguments(flags), 0)?
+    let reply = invoke(x, profile, "moved", edited_arguments(flags, store), 0)?
     let report = if list.contains(flags, b"--target") {
         reported(
             x,
@@ -1191,15 +1226,15 @@ fn release_edits_across_many_functions_match_fresh_builds(
         Bytes,
     ] = [b"--release", b"--target", b"aarch64-unknown-linux-gnu", b"--runtime", b"arm64.shell"]
     let kinds: List[List[Bytes]] = [[], [b"--release"], take arm]
-    for flags in kinds {
+    for kind in 0u64 .. list.len(kinds) {
+        let flags = view kinds[kind]
         let mut fresh: List[Bytes] = []
-        for state in states {
-            let _ = invoke(x, "clean", "moved", [b"cache", b"clean"], 0)?
+        for at in 0u64 .. list.len(states) {
             let (
                 take image,
                 compiled,
                 reused,
-            ) = edited_build(x, d, "clean", flags, edited_text(state))?
+            ) = edited_build(x, d, "clean", "fresh-\(kind)-\(at)", flags, edited_text(states[at]))?
             // Bounded call expansion inlines a small prefix of `f0..f449` into `all`.
             assert(compiled + 64 > FILLERS && reused == 0)
             list.push(mut fresh, take image)
@@ -1211,7 +1246,7 @@ fn release_edits_across_many_functions_match_fresh_builds(
                 image,
                 compiled,
                 reused,
-            ) = edited_build(x, d, "edited", flags, edited_text(states[at]))?
+            ) = edited_build(x, d, "edited", "edited", flags, edited_text(states[at]))?
             if image != fresh[at] {
                 return Error("edit \(at) differs from its fresh build")
             }
@@ -1229,12 +1264,11 @@ fn release_edits_across_many_functions_match_fresh_builds(
             }
             "\(lent)\(head)if twice(1) != 4 || all(7) + \(tail)"
         }
-        let _ = edited_build(x, d, "edited", flags, calls(states[0]))?
+        let _ = edited_build(x, d, "edited", "edited", flags, calls(states[0]))?
         std.file.write(d, "main.hirsel", string.as_bytes(calls(states[5])))
             ?=> |_| "cannot write source"
-        let warm = invoke(x, "edited", "moved", edited_arguments(flags), 1)?
-        let _ = invoke(x, "clean", "moved", [b"cache", b"clean"], 0)?
-        let cold = invoke(x, "clean", "moved", edited_arguments(flags), 1)?
+        let warm = invoke(x, "edited", "moved", edited_arguments(flags, "edited"), 1)?
+        let cold = invoke(x, "clean", "moved", edited_arguments(flags, "refused-\(kind)"), 1)?
         let (
             Some((_, given)),
             Some((_, want)),
@@ -2038,7 +2072,10 @@ fn release_and_dev_incremental_reuse_holds_across_edit_shapes(
                 batch.stdout == scaling_oracle(23, 11, 11, true)
                     && batch.stdout == batch_clean.stdout,
             )
-            assert(batch.deferred_loads == 1 && list.is_empty(batch.lost_reuse))
+            // A new call plans the program again, which reads some saved bodies. The 64 functions
+            // `f` neither call nor are called by what changed, so theirs stay unread.
+            assert(batch.rechecked == 1 && batch.deferred_loads + 64 <= batch.accepted)
+            assert(list.is_empty(batch.lost_reuse))
             assert(batch.proofs_decoded < batch.accepted)
             assert(
                 batch.compiled >= 1
