@@ -3452,42 +3452,235 @@ fn project_typed(
     Ok(take values)
 }
 
+fn typed_identity(m: source.syntax.Module, c: check.Checked, i: u64) -> (String, u32) {
+    if i < list.len(m.functions) {
+        let f = view m.functions[i]
+        let mut name = check.shown_definition(m, f.unit, f.name)
+        if let Some(args) = map.get(c.function_args, ir.narrow(i)) {
+            string.push(mut name, "::[")
+            for k in 0u64 .. list.len(args) {
+                if k != 0 {
+                    string.push(mut name, ", ")
+                }
+                string.push(mut name, check.checked_text(m, c, args[k]))
+            }
+            string.push(mut name, "]")
+        }
+        return (take name, f.name)
+    }
+    let n = list.len(c.signatures)
+    if i >= n {
+        let record = view m.records[i - n]
+        let name = check.shown_definition(m, record.unit, record.name)
+        return ("\(name)::finalizer", option.unwrap(record.finalizer).name)
+    }
+    let k = i - list.len(m.functions)
+    let home = match check.literal_home(m, c, k) {
+        check.InFunction(f) => {
+            let (take name, _) = typed_identity(m, c, int.widen(f))
+            take name
+        },
+        check.InFinalizer(r) => {
+            let (take name, _) = typed_identity(m, c, n + int.widen(r))
+            take name
+        },
+        check.InConstant(j) => {
+            let item = view m.constants[int.widen(j)]
+            check.shown_definition(m, item.unit, item.name)
+        },
+        check.Homeless => "<anonymous>",
+    }
+    ("\(home)::closure#\(k)", c.lifted[k].token)
+}
+
+fn typed_expression(
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u32,
+    mut lines: List[check.FileLines],
+) -> String {
+    let at: u64 = int.widen(i)
+    if at >= list.len(c.kind) {
+        return "expression #\(i)"
+    }
+    let x = source.syntax.ExprId(index: i)
+    let site = check.source_site(m, mut lines, source.syntax.expr_span(m, x).start)
+    let t = c.types[at]
+    let ty = if int.widen(t) < list.len(c.tys) {
+        check.checked_text(m, c, t)
+    } else {
+        "type #\(t)"
+    }
+    let call = callee_text(m, x)
+    if !string.is_empty(call) {
+        return "\(site) \(call)\(ty)"
+    }
+    let token = check.token_text(m, check.token_of(m, x))
+    "\(site) '\(token)' of type \(ty)"
+}
+
+fn typed_issue(
+    m: source.syntax.Module,
+    c: check.Checked,
+    why: closed.Issue,
+    mut lines: List[check.FileLines],
+) -> String {
+    match why {
+        closed.Expression(i) => "unsupported expression \(typed_expression(m, c, i, mut lines))",
+        closed.Refused(i) => "refused expression \(typed_expression(m, c, i, mut lines))",
+        closed.Unbound(id) => "unbound CoreIR reference \(id)",
+        _ => closed.normal_issue(m, c, why),
+    }
+}
+
+fn typed_refusal(
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    why: closed.NativeRefusal,
+    mut lines: List[check.FileLines],
+) -> String {
+    let (name, token) = typed_identity(m, c, i)
+    let place = check.source_site(
+        m,
+        mut lines,
+        source.lex.span_of(source.syntax.token(m, token)).start,
+    )
+    let detail = match why {
+        closed.MissingSource(reason) => clone(reason),
+        closed.ViewPath(x, reason) | closed.BindingProblem(x, reason) => {
+            "\(reason) at \(typed_expression(m, c, x, mut lines))"
+        },
+        closed.UnsupportedOperation(x, kind) => {
+            "unsupported operation (kind \(kind)) at \(typed_expression(m, c, x, mut lines))"
+        },
+        closed.SignatureIssue(e) => "signature: \(typed_issue(m, c, e, mut lines))",
+        closed.BindingIssue(x, e) | closed.PatternIssue(x, e) | closed.CalleeIssue(x, e) => {
+            let part = match why {
+                closed.PatternIssue(..) => "pattern",
+                closed.CalleeIssue(..) => "callee signature",
+                _ => "binding",
+            }
+            let at = typed_expression(m, c, x, mut lines)
+            "\(part) at \(at): \(typed_issue(m, c, e, mut lines))"
+        },
+        closed.WriterIssue(scalar: scalar, owned: owned) => {
+            let problem = typed_issue(m, c, owned, mut lines)
+            if let Some(first) = view scalar {
+                "owned: \(problem) (scalar: \(typed_issue(m, c, first, mut lines)))"
+            } else {
+                "owned: \(problem)"
+            }
+        },
+        closed.FinishIssue(failure) => {
+            let closed.Failure(block: block, site: site, reason: reason) = failure
+            let place = if site == check.NONE {
+                "unknown source"
+            } else {
+                check.source_site(m, mut lines, site)
+            }
+            "incomplete typed block \(block) at \(place): \(reason)"
+        },
+    }
+    "not lowered: \(name) [body \(i)] at \(place): \(detail)"
+}
+
+pub type TypedAudit {
+    checked: u64,
+    refused: u64,
+    text: String,
+}
+
+pub fn audit_typed_bodies(m: source.syntax.Module, c: check.Checked) -> Result[TypedAudit, String] {
+    if check.any_unread(c) {
+        return Error("the typed body audit requires a complete check")
+    }
+    let start = plan_program(m, c, None, FixedRoom(native.STATE), false, false)
+    let mut current = probes()
+    let (take base, _) = plan_results(m, c, take start, probes(), mut current, false)
+    let mut p = take base
+    if let Error(why) = view p.admission {
+        return Error(clone(why))
+    }
+    let mut report = TypedAudit(checked: 0, refused: 0, text: "")
+    let n = list.len(c.signatures)
+    for i in 0u64 .. n + list.len(m.records) {
+        if i < list.len(m.functions) {
+            let f = view m.functions[i]
+            if f.generics.len != 0
+                || check.signature_only(f)
+                || data_marker(m, i)
+                || f.secret_fn && check.bound_kernels(m, int.widen(f.unit))
+                || hex_chunk_body(m, i, mut p) {
+                continue
+            }
+        } else if i >= n {
+            let record = view m.records[i - n]
+            if record.generics.len != 0 || record.finalizer == None {
+                continue
+            }
+        }
+        report.checked += 1
+        let mut trace: Option[closed.NativeTrace] = None
+        let view_ptr = i < n && is_view_ptr(mut p, i)
+        if let Error(why) = typed_input(m, c, mut p, i, view_ptr, mut trace) {
+            report.refused += 1
+            let detail = typed_refusal(m, c, i, why, mut p.lines)
+            ir.put_text2(mut report.text, detail, "\n")
+        }
+    }
+    let summary = "typed bodies: checked=\(report.checked) refused=\(report.refused)\n"
+    ir.put_text(mut report.text, summary)
+    Ok(take report)
+}
+
+fn typed_input(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    index: u64,
+    view_ptr: bool,
+    mut trace: Option[closed.NativeTrace],
+) -> Result[(closed.NativeBody, closed.NativeSource), closed.NativeRefusal] {
+    let nf = list.len(m.functions)
+    let steps = if index >= nf {
+        check.BodySteps(entry: false, caller: false, turns: p.tasks, probe: false)
+    } else if p.tasks {
+        declared_steps(m, mut p, index)
+    } else {
+        check.BodySteps(entry: false, caller: false, turns: false, probe: false)
+    }
+    closed.native_typed_body(
+        m,
+        c,
+        index,
+        take steps,
+        view_ptr,
+        p.view_ptrs,
+        p.has_isolate,
+        p.tasks,
+        mut trace,
+    )
+}
+
 fn typed_function(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     index: u64,
 ) -> Result[(), String] {
-    let nf = list.len(m.functions)
-    let steps = if index >= nf {
-        check.BodySteps(entry: false, caller: false, turns: l.program.tasks, probe: false)
-    } else if l.program.tasks {
-        declared_steps(m, mut l.program, index)
-    } else {
-        check.BodySteps(entry: false, caller: false, turns: false, probe: false)
-    }
     let mut trace = if let Some(q) = view l.ownership {
         Some(closed.NativeTrace(point: q.point, names: map.new(), events: []))
     } else {
         None
     }
-    let Some(
+    let view_ptr = l.view_ptr && list.is_empty(l.exits)
+    let (
         take native,
-    ) = closed.native_typed_body(
-        m,
-        c,
-        index,
-        take steps,
-        l.view_ptr && list.is_empty(l.exits),
-        l.program.view_ptrs,
-        l.program.has_isolate,
-        l.program.tasks,
-        mut trace,
-    ) else {
-        return Error(ir.cat3("not lowered: ", body_name(m, index), ": no typed body"))
-    }
-    let Some(from) = closed.native_source(m, c, index) else {
-        return Error("a function literal has no owner")
+        take from,
+    ) = match typed_input(m, c, mut l.program, index, view_ptr, mut trace) {
+        Ok(take pair) => take pair,
+        Error(why) => return Error(typed_refusal(m, c, index, why, mut l.program.lines)),
     }
     for target in native.functions {
         note(mut l.program, SIGNATURE, int.widen(target))

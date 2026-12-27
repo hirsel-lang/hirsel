@@ -3,12 +3,15 @@ fn native_pattern_types(
     c: check.Checked,
     mut ids: Indices,
     p: source.syntax.PatId,
-) -> bool {
+) -> Result[(), Issue] {
     let at: u64 = int.widen(p.index)
     let k = c.pat_kind[at]
     let ty = c.pat_ty[at]
     if k == patterns.P_WILD {
-        return ty == types.NO_TYPE || native_type(m, c, mut ids, ty)
+        if ty == types.NO_TYPE {
+            return Ok(())
+        }
+        return native_type(m, c, mut ids, ty)
     }
     if let Ctor(rest: true, ..) = source.syntax.pattern_of(m, p) {
         let arm = if k == patterns.P_TAG {
@@ -17,35 +20,32 @@ fn native_pattern_types(
             0u32
         }
         for item in types.payload(m, c.tys, c.field_ty, ty, arm) {
-            if types.owns(m, c.tys, c.field_ty, item, 0) && !native_type(m, c, mut ids, item) {
-                return false
+            if types.owns(m, c.tys, c.field_ty, item, 0) {
+                native_type(m, c, mut ids, item)?
             }
         }
     }
-    if !native_type(m, c, mut ids, ty)
-        || k == patterns.P_VALUE && ty != types.STRING && !octets(c, ty) && !result.is_ok(tag(ty)) {
-        return false
+    native_type(m, c, mut ids, ty)?
+    if k == patterns.P_VALUE && ty != types.STRING && !octets(c, ty) {
+        let _ = tag(ty)?
     }
     if k == patterns.P_BIND
         && c.local_binding[int.widen(c.pat_target[at])] != check.Immutable
         && !empty_type(ty)
-        && option.is_none(declared(c, ids, ty))
-        && result.is_err(scalar_pointer(m, c, mut ids, ty)) {
-        return false
+        && option.is_none(declared(c, ids, ty)) {
+        scalar_pointer(m, c, mut ids, ty)?
     }
     let fields = match source.syntax.pattern_of(m, p) {
         Ctor(fields: fs, ..) | TuplePattern(items: fs, ..) | Alt(items: fs) => fs,
         source.syntax.Wild(..)
             | source.syntax.Bind(..)
             | source.syntax.Scalar(..)
-            | source.syntax.ScalarRange(..) => return true,
+            | source.syntax.ScalarRange(..) => return Ok(()),
     }
     for i in check.low(fields) .. check.high(fields) {
-        if !native_pattern_types(m, c, mut ids, m.pat_fields[i].pattern) {
-            return false
-        }
+        native_pattern_types(m, c, mut ids, m.pat_fields[i].pattern)?
     }
-    true
+    Ok(())
 }
 
 fn native_home(mut w: Writer, id: u32, row: u32) -> u32 {
@@ -870,23 +870,24 @@ fn native_view_path(
     c: check.Checked,
     mut ids: Indices,
     x: source.syntax.ExprId,
-) -> bool {
+) -> Result[(), NativeRefusal] {
     let i: u64 = int.widen(x.index)
     ir.map_insert(mut ids.given_views, x.index, true)
     if c.types[i] == types.NEVER {
-        return true
+        return Ok(())
     }
     if c.kind[i] == check.VARIANT {
         if let Call(args: args, ..) = source.syntax.expr(m, x) {
-            return args.len == 1 && native_view_path(m, c, mut ids, m.args[check.low(args)].value)
+            if args.len != 1 {
+                return Error(ViewPath(x.index, "expected a single view payload"))
+            }
+            return native_view_path(m, c, mut ids, m.args[check.low(args)].value)
         }
-        return true
+        return Ok(())
     }
     match source.syntax.expr(m, x) {
         Block(stmts: stmts, tail: Some(v), ..) => {
-            if !native_view_path(m, c, mut ids, v) {
-                return false
-            }
+            native_view_path(m, c, mut ids, v)?
             let mut k = check.high(stmts)
             while k > check.low(stmts) {
                 k -= 1
@@ -900,34 +901,44 @@ fn native_view_path(
                     }
                 }
             }
-            true
+            Ok(())
         },
         Moved(operand: v, ..) | Ascribe(value: v, ..) => native_view_path(m, c, mut ids, v),
-        If(
-            yes: a,
-            no: Some(b),
-            ..,
-        ) => native_view_path(m, c, mut ids, a) && native_view_path(m, c, mut ids, b),
+        If(yes: a, no: Some(b), ..) => {
+            native_view_path(m, c, mut ids, a)?
+            native_view_path(m, c, mut ids, b)
+        },
         Match(arms: arms, ..) => {
             for j in check.low(arms) .. check.high(arms) {
-                if !native_view_path(m, c, mut ids, m.arms[j].body) {
-                    return false
-                }
+                native_view_path(m, c, mut ids, m.arms[j].body)?
             }
-            true
+            Ok(())
         },
-        Call(..) if c.kind[i] == check.FUNCTION => lends_result(m, c, ids, c.target[i]),
-        Call(..) if c.kind[i] == check.LIST_GET => lower.typed_list_loan(m, c, x),
+        Call(..) if c.kind[i] == check.FUNCTION => {
+            if !lends_result(m, c, ids, c.target[i]) {
+                return Error(ViewPath(x.index, "callee does not return a borrowed address"))
+            }
+            Ok(())
+        },
+        Call(..) if c.kind[i] == check.LIST_GET => {
+            if !lower.typed_list_loan(m, c, x) {
+                return Error(ViewPath(x.index, "list access cannot lend this element"))
+            }
+            Ok(())
+        },
         Name(..) | Field(..) | Index(..) => {
             if let types.OptionViewOf(..) = c.tys[int.widen(c.types[i])] {
-                return false
+                return Error(ViewPath(x.index, "optional view has no direct address"))
             }
             let root = native_root(m, c, x)
-            if root == check.NONE || native_packed(m, c, x) {
-                return false
+            if root == check.NONE {
+                return Error(ViewPath(x.index, "view has no local root"))
+            }
+            if native_packed(m, c, x) {
+                return Error(ViewPath(x.index, "packed element has no independent address"))
             }
             ir.map_insert(mut ids.lent_locals, root, true)
-            true
+            Ok(())
         },
         source.syntax.Literal(..)
             | source.syntax.Name(..)
@@ -963,7 +974,9 @@ fn native_view_path(
             | source.syntax.SizeOf(..)
             | source.syntax.Unset(..)
             | source.syntax.Entered(..)
-            | source.syntax.Update(..) => false,
+            | source.syntax.Update(
+                ..,
+            ) => Error(ViewPath(x.index, "cannot return this expression by address")),
     }
 }
 
