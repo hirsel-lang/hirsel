@@ -47,16 +47,43 @@ type EnvRun {
     leaked: u64
 }
 
+// The bodies of a program and of the snapshot library, lowered apart as the linker finds them,
+// and where each operation of the host and the library is.
+fn env_linked(m: source.syntax.Module, c: check.Checked) -> (List[ir.Body], List[(String, u32)]) {
+    let mut bodies = result.unwrap(native.bodies(m, c, member.X86_64Linux))
+    let first: u32 = int.narrow(list.len(bodies))
+    let (library, checked_library) = result.unwrap(st_check_source(native.env_source()))
+    let routines = result.unwrap(native.bodies(library, checked_library, member.X86_64Linux))
+    for routine in routines {
+        let mut b = clone(routine)
+        for i in 0u64 .. list.len(b.calls) {
+            if let ir.Direct(f) = b.calls[i].callee {
+                b.calls[i].callee = ir.Direct(first + f)
+            }
+        }
+        list.push(mut bodies, take b)
+    }
+    let mut names: List[(String, u32)] = []
+    for name in ["env_raw", "env_release_raw"] {
+        list.push(mut names, (clone(name), env_function(m, name)))
+    }
+    for name in ["env_snapshot", "env_narrow", "env_covers", "env_len", "env_name", "env_value"] {
+        list.push(mut names, (clone(name), first + env_function(library, name)))
+    }
+    for i in 0u64 .. list.len(bodies) {
+        env_bind(mut bodies[i], names)
+    }
+    (take bodies, take names)
+}
+
 // Runs the lowered process entry against the real snapshot library. The evaluator never reuses a
 // block, so a stale link, a double free or a dangling frame read stops the test.
 fn env_run(program: String, patterns: String) -> EnvRun {
-    let Ok((m, c)) = st_check_source("\(native.env_source())\n\(ENV_HOST)\(program)") else {
+    let Ok((m, c)) = st_check_source("\(ENV_HOST)\(program)") else {
         fail("env program")
     }
-    let mut bodies = match native.bodies(m, c, member.X86_64Linux) {
-        Ok(take bs) => bs,
-        Error(why) => fail("not lowered: \(why)"),
-    }
+    let (linked, names) = env_linked(m, c)
+    let mut bodies = clone(linked)
     let text = RN_CONTEXT + 1024
     let entry = option.unwrap(c.entry)
     let mut grants: List[(u32, u64, bool, bool)] = []
@@ -68,14 +95,12 @@ fn env_run(program: String, patterns: String) -> EnvRun {
             list.push(mut grants, (ty, 0, false, false))
         }
     }
-    let host = match lower.host_entry(m, c, entry, grants, member.X86_64Linux, false) {
+    let mut host = match lower.host_entry(m, c, entry, grants, member.X86_64Linux, false) {
         Ok(take body) => body,
         Error(why) => fail("no entry: \(why)"),
     }
+    env_bind(mut host, names)
     list.push(mut bodies, take host)
-    for i in 0u64 .. list.len(bodies) {
-        env_bind(mut bodies[i], m)
-    }
     let mut vm = rn_vm()
     vm.fuel = 50000000
     let floor = vm.sp - 7864320
@@ -105,25 +130,16 @@ fn narrowing_an_unowned_env_handle_leaves_it_as_it_was() {
         #|    if env.len(result.unwrap(env.narrow(e, "A"))) == 1 { Ok(()) } else { Error(Exit(status: 1)) }
         #|}
         #|
-    let (m, c) = result.unwrap(st_check_source("\(native.env_source())\n\(ENV_HOST)\(program)"))
-    let mut bodies = result.unwrap(native.bodies(m, c, member.X86_64Linux))
-    for i in 0u64 .. list.len(bodies) {
-        env_bind(mut bodies[i], m)
-    }
+    let (m, c) = result.unwrap(st_check_source("\(ENV_HOST)\(program)"))
+    let (bodies, names) = env_linked(m, c)
     for parent in [0u64, 1u64, RN_CONTEXT] {
         let mut vm = rn_vm()
         rn_store(mut vm, native.STACK_FLOOR, vm.sp - 7864320)
         rn_store(mut vm, native.STACK_FLOOR + 8, vm.sp - 8126464)
         rn_statics(mut vm, c)
         let text = rn_make_bytes(mut vm, clone(string.as_bytes("A*")))
-        let raw = option.unwrap(rn_body(mut vm, bodies, int.widen(env_function(m, "env_raw")), [0]))
-        let made = option
-            .unwrap(rn_body(
-            mut vm,
-            bodies,
-            int.widen(env_function(m, "env_snapshot")),
-            [raw[0], text],
-        ))
+        let raw = option.unwrap(rn_body(mut vm, bodies, int.widen(names[0].1), [0]))
+        let made = option.unwrap(rn_body(mut vm, bodies, int.widen(names[2].1), [raw[0], text]))
         rn_store(mut vm, made[1] + 16, parent)
         let entry: u64 = int.widen(option.unwrap(c.entry))
         assert(rn_body(mut vm, bodies, entry, [made[1]]) == Some([0u64, 0u64]))
@@ -133,7 +149,7 @@ fn narrowing_an_unowned_env_handle_leaves_it_as_it_was() {
 
 // The linker resolves these names to the library's functions. One evaluator runs both atomic and
 // plain counts.
-fn env_bind(mut b: ir.Body, m: source.syntax.Module) {
+fn env_bind(mut b: ir.Body, names: List[(String, u32)]) {
     let plain = int.narrow::[u64, u32](string.byte_len(b.spelling))
     string.push(mut b.spelling, "arc_decrementarc_init")
     for i in 0u64 .. list.len(b.calls) {
@@ -146,20 +162,11 @@ fn env_bind(mut b: ir.Body, m: source.syntax.Module) {
         if ir.spelled(b, r, "task_counted_init") {
             b.calls[i].callee = ir.Runtime(ir.Range(start: plain + 13, len: 8))
         }
-        for name in [
-            "env_raw",
-            "env_release_raw",
-            "env_snapshot",
-            "env_narrow",
-            "env_covers",
-            "env_len",
-            "env_name",
-            "env_value",
-        ] {
+        for (name, f) in names {
             if !ir.spelled(b, r, name) {
                 continue
             }
-            b.calls[i].callee = ir.Direct(env_function(m, name))
+            b.calls[i].callee = ir.Direct(f)
         }
     }
 }
@@ -247,6 +254,27 @@ fn an_entry_frees_each_env_snapshot_once_however_it_ends() -> Result[(), ()] {
         }
     }
     Ok(())
+}
+
+// The library has no entry, so it cannot see that its caller contains a refused allocation.
+@test
+fn a_narrow_that_a_memory_bound_refuses_leaves_nothing_behind() {
+    let program =
+        #|pub fn main(e: Env) -> Result[(), Exit] {
+        #|    let mut refused = 0u64
+        #|    for i in 0u64 .. 256 {
+        #|        let tried = isolate(fn() -> bool { result.is_ok(bound bytes i * 3 + 1 { env.narrow(e, "A*,C") }) })
+        #|        match tried {
+        #|            Ok(Ok(true)) => {},
+        #|            Ok(Error(_)) => { refused = i + 1 }
+        #|            _ => return Error(Exit(status: 1)),
+        #|        }
+        #|    }
+        #|    if refused < 134 || refused == 256 { Error(Exit(status: 2)) } else { Ok(()) }
+        #|}
+        #|
+    let ran = env_run(program, "A*,B")
+    assert(ran.result == Some([0u64, 0u64]) && ran.leaked == 0)
 }
 
 // A return path that joins the failure path loses the recorded status, which the plan check of
