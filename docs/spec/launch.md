@@ -4832,14 +4832,14 @@ read it from the same serving record. Fleet's claim protocol is specified in
      then fails (`AdmissionFailed`) until it is published again.
      The launcher decides the whole sweep before it unlinks anything. A root that names no
      assembly record here, or a stored record or kept recipe that it cannot read, removes
-     no object and answers `CollectFailed`. Records go first and the objects they name last.
+     no object and answers `CollectFailed(why)`. Records go first and the objects they name last.
   4. A `Bind` immediately after an active `Collect` may answer with its group-keyed
      `Bound` or `BindFailed` during the sweep. An intervening request keeps `Bind` in
      order. Start, Stage and other object-dependent requests still wait for the sweep.
      Admission publication waits for sweep completion, and `Collected(n)` follows
      the end of the fence and application of the deferred releases. A sweep that fails on
      I/O (reading, unlinking or syncing the object directories) ends the fence the same way
-     and answers `CollectFailed`, never `Collected`; the launcher writes the error to its
+     and answers `CollectFailed(why)`, never `Collected`; the launcher writes `why` to its
      standard error, and the host's next interval starts a fresh collection.
 
   The same collection removes generations of immutable release files: each staged release asset
@@ -4867,7 +4867,7 @@ read it from the same serving record. Fleet's claim protocol is specified in
   temporary (`.part-*`) no pending staging writes: one left there was left by a launcher
   that stopped. Whatever kind of entry holds a removed name goes with it, and every delete
   is relative to the open `generations/` or `blobs/` directory and follows no link. A
-  failure removing any of them answers `CollectFailed`, as for objects.
+  failure removing any of them answers `CollectFailed(why)`, as for objects.
 
   An object synced under a reservation is therefore either named by a pending row that was
   durable before the host's snapshot, or still reserved when the launcher unlinks. The
