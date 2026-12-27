@@ -81,7 +81,7 @@ extern fn hirsel_core_frame_refund(ctx: u64, n: u64) noalloc
 extern fn hirsel_core_channel_sender(p: u64) -> u64 noalloc
 extern fn hirsel_core_channel_kind(p: u64) -> u8 noalloc
 extern fn hirsel_core_sender_drop(p: u64) noalloc
-extern fn hirsel_core_shared_note(ctx: u64, channel: u64, note: u64) -> bool noalloc
+extern fn hirsel_core_shared_note(channel: u64, note: u64) -> bool noalloc
 extern fn hirsel_core_shared_local(ctx: u64, op: u64, p: u64, room: u64) -> u64 noalloc
 extern fn hirsel_core_reactor_tcp_info(fd: u64, data: u64) -> u64 noalloc
 extern fn hirsel_core_shared_take(ctx: u64, head: u64) -> u64 noalloc
