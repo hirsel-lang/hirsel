@@ -1424,6 +1424,252 @@ fn constant_division_shares_one_quotient_in_both_orders() {
     assert(fp_run(both, [int.U64_MAX, int.U64_MAX]) == (int.U64_MAX - 1, 1))
 }
 
+fn low_half(d: u8, s: u8) -> machine.Op {
+    machine.Extend(dst: d, src: s, width: 4, signed: false)
+}
+
+fn cell(offset: u32) -> machine.Op {
+    machine.Field(base: machine.RDI, offset: offset)
+}
+
+// What a function's own bytes leave in rax and rdx, by the checker's reading of them.
+fn bytes_leave(code: List[u8], args: List[u64]) -> (u64, u64) {
+    let insns = result.unwrap(x86_model.decode(code))
+    let mut t = bdd.table()
+    let data = x86_model.placed(mut t, list.len(code), 0)
+    let mut entry = x86_model.unbound(mut t)
+    for r in 0u64 .. 16 {
+        if r != 4 && r != 5 {
+            entry.registers[r] = bdd.constant(0xDEAD + r)
+        }
+    }
+    for i in 0u64 .. list.len(args) {
+        entry.registers[int.widen(machine.arg_reg(i))] = bdd.constant(args[i])
+    }
+    let left = result.unwrap(x86_model.run(mut t, insns, data, take entry))
+    (bdd.value(t, left.registers[0], []), bdd.value(t, left.registers[2], []))
+}
+
+@test
+fn a_constant_product_and_its_flags_are_the_multiply_s() {
+    let ax = machine.Reg(machine.RAX)
+    let di = machine.Reg(machine.RDI)
+    let low = machine.Extend(dst: machine.RAX, src: machine.RAX, width: 4, signed: false)
+    let factors: List[i32] = [6, 7, 15, 17, 31, 33, 62, 65, 127, 1073741825, 2147483647, -1, -31]
+    for n in factors {
+        let plans: List[
+            machine.Plan,
+        ] = [
+            word_sequence([
+                machine.ArithImm(op: machine.Mul, dst: machine.RDI, imm: n),
+                machine.Move(dst: ax, src: di),
+            ]),
+            word_sequence([
+                machine.Move(dst: ax, src: di),
+                machine.ArithImm(op: machine.Mul, dst: machine.RAX, imm: n),
+            ]),
+            word_sequence([
+                machine.Move(dst: ax, src: di),
+                machine.ArithImm(op: machine.Mul, dst: machine.RAX, imm: n),
+                low,
+            ]),
+            word_sequence([
+                machine.Imm(dst: machine.RAX, bits: 0),
+                machine.ArithImm(op: machine.Mul, dst: machine.RDI, imm: n),
+                machine.SetBit(cond: machine.Overflow, dst: machine.RAX),
+            ]),
+            // Every register a shift could borrow is still read.
+            word_sequence([
+                machine.ArithImm(op: machine.Mul, dst: machine.RDI, imm: n),
+                machine.Move(dst: ax, src: di),
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RCX),
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RSI),
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.R8),
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.R9),
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.R11),
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RDX),
+            ]),
+        ]
+        for k in 0u64 .. list.len(plans) {
+            let code = code_of(result.unwrap(x86_64.encode(plans[k], 0, 0)))
+            for x in edge_words() {
+                assert(bytes_leave(code, [x]) == x86_run(plans[k], [x]), "\(n) \(k) \(x)")
+            }
+        }
+    }
+}
+
+@test
+fn a_division_is_narrow_only_when_both_words_are() {
+    let words: List[
+        u64,
+    ] = [
+        0,
+        1,
+        2,
+        3,
+        7,
+        0x7FFFFFFF,
+        0x80000000,
+        0xFFFFFFFE,
+        0xFFFFFFFF,
+        0x100000000,
+        0x1FFFFFFFF,
+        0x8000000000000000,
+        int.U64_MAX,
+    ]
+    for op in ["div", "rem"] {
+        for ty in ["", " u64"] {
+            for (
+                left,
+                right,
+            ) in [
+                (0xFFFFFFFFu64, 0xFFFFFFFFu64),
+                (0x1FFFFFFFFu64, 0xFFFFFFFFu64),
+                (0xFFFFFFFFu64, 0x1FFFFFFFFu64),
+                (int.U64_MAX, 0xFFFFFFFFu64),
+                (0xFFFFFFFFu64, int.U64_MAX),
+            ] {
+                let text = "graph v1\nvalues 7\nb0(v0, v1):\n  v2 = const \(left)\n  v3 = const \(right)\n  v4 = bitand v0, v2\n  v5 = bitand v1, v3\n  v6 = \(op)\(ty) v4, v5 fail b1\n  return v6\nb1:\n  propagate\n"
+                let b = rv_finish(load(text))
+                let (take p, _, _) = result.unwrap(direct.native_selection(b))
+                let mut slim = clone(p)
+                let mut narrow = false
+                for at in p.body {
+                    x86_64.compact_guards(b, direct.positive_divisors(b), mut slim.blocks[at].ops)
+                    x86_64.narrow_divisions(b, x86_64.division_bits(b), mut slim.blocks[at].ops)
+                    for o in slim.blocks[at].ops {
+                        if let machine.Wide(op: machine.UDiv32) = o {
+                            narrow = true
+                        }
+                    }
+                }
+                if left > 0xFFFFFFFF || right > 0xFFFFFFFF {
+                    assert(!narrow, text)
+                }
+                for x in words {
+                    for y in words {
+                        let want = wide_reference(
+                            if op == "div" {
+                                3
+                            } else {
+                                4
+                            },
+                            if ty == "" {
+                                3
+                            } else {
+                                7
+                            },
+                            x & left,
+                            y & right,
+                        )
+                        let got = x86_run(slim, [x, y])
+                        assert(
+                            got.1 == want.1 && (want.1 != 0 || got.0 == want.0), "\(text)\(x) \(y)",
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn a_division_of_a_signed_narrow_result_keeps_its_sign() {
+    for bits in [0xFFFFFFFFu64, 0x80000000u64, int.U64_MAX, 0xFFFFFFFF80000000u64, 7u64] {
+        for op in ["add", "sub", "mul", "div", "rem"] {
+            let text = "graph v1\nvalues 9\nb0(v0, v1):\n  v2 = const 3\n  v3 = const \(bits)\n  v4 = bitand v0, v2\n  v5 = bitand v1, v2\n  v6 = \(op) i32 v3, v4 fail b1\n  v7 = div v6, v5 fail b1\n  return v7\nb1:\n  propagate\n"
+            let b = rv_finish(load(text))
+            let (take p, _, _) = result.unwrap(direct.native_selection(b))
+            let mut slim = clone(p)
+            for at in p.body {
+                x86_64.narrow_divisions(b, x86_64.division_bits(b), mut slim.blocks[at].ops)
+            }
+            for x in 0u64 .. 4 {
+                for y in 0u64 .. 4 {
+                    let want = x86_run(p, [x, y])
+                    let got = x86_run(slim, [x, y])
+                    assert(got.1 == want.1 && (want.1 != 0 || got.0 == want.0), "\(text)\(x) \(y)")
+                }
+            }
+        }
+    }
+}
+
+@test
+fn a_division_of_a_word_that_grows_around_a_loop_is_not_narrow() {
+    // Doubles 1 v0 times, then divides by three.
+    let b = rv_finish(load(
+        "graph v1\nvalues 10\nb0(v0):\n  v1 = const 1\n  v2 = const 0\n  v3 = const 3\n  jump b1(v1, v2)\nb1(v4, v5):\n  v6 = add v4, v4\n  v7 = add v5, v1\n  v8 = lt u64 v7, v0\n  branch v8, b1(v6, v7), b2\nb2:\n  v9 = div u64 v6, v3 fail b3\n  return v9\nb3:\n  propagate\n",
+    ))
+    let (take p, _, _) = result.unwrap(direct.native_selection(b))
+    let mut slim = clone(p)
+    for at in p.body {
+        x86_64.narrow_divisions(b, x86_64.division_bits(b), mut slim.blocks[at].ops)
+    }
+    for n in [1u64, 30u64, 31u64, 32u64, 33u64, 40u64, 62u64] {
+        assert(x86_run(slim, [n]) == ((1u64 << ir.narrow(n)) / 3, 0), "\(n)")
+    }
+}
+
+@test
+fn a_low_half_operation_reads_the_word_its_extension_came_from() {
+    let ax = machine.Reg(machine.RAX)
+    let r9 = machine.Reg(machine.R9)
+    for op in [machine.Add, machine.Sub, machine.Mul, machine.And, machine.Or, machine.Xor] {
+        let run = machine.Arith(op: op, dst: machine.RAX, src: machine.R9)
+        let start = machine.Move(dst: ax, src: machine.Reg(machine.RDI))
+        let reread = machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.R9)
+        let plans: List[
+            machine.Plan,
+        ] = [
+            word_sequence([
+                start,
+                low_half(machine.R9, machine.RSI),
+                run,
+                low_half(machine.RAX, machine.RAX),
+            ]),
+            // The extended word is read again, whole.
+            word_sequence([
+                start,
+                low_half(machine.R9, machine.RSI),
+                run,
+                low_half(machine.RAX, machine.RAX),
+                reread,
+            ]),
+            // The source changes before the operation.
+            word_sequence([
+                start,
+                low_half(machine.R9, machine.RSI),
+                machine.ArithImm(op: machine.Add, dst: machine.RSI, imm: 5),
+                run,
+                low_half(machine.RAX, machine.RAX),
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RSI),
+            ]),
+            // The whole result is kept.
+            word_sequence([start, low_half(machine.R9, machine.RSI), run]),
+            // A constant lies between the copy and its extension.
+            word_sequence([
+                start,
+                machine.Move(dst: r9, src: machine.Reg(machine.RSI)),
+                machine.Imm(dst: machine.R8, bits: 3),
+                low_half(machine.R9, machine.R9),
+                machine.Arith(op: op, dst: machine.RAX, src: machine.R9),
+                machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.R8),
+            ]),
+        ]
+        for k in 0u64 .. list.len(plans) {
+            let mut tight = clone(plans[k])
+            x86_64.tighten(mut tight)
+            for x in edge_words() {
+                for y in [0u64, 1u64, 0x80000000u64, 0xFFFFFFFFu64, 0x100000001u64, int.U64_MAX] {
+                    assert(x86_run(tight, [x, y]) == x86_run(plans[k], [x, y]), "\(k) \(x) \(y)")
+                }
+            }
+        }
+    }
+}
+
 // The code of a function that only opens a frame, without opening it: it starts after the
 // stack grows and returns where the frame closes.
 fn frameless(code: List[u8]) -> List[u8] {

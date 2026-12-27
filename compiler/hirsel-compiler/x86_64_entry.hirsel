@@ -156,10 +156,14 @@ pkg fn encode_with_scratch(
     let guard = early_return(b, live, plan)
     let mut p = take plan
     let positive = direct.positive_divisors(b)
+    let widths = division_bits(b)
     for i in 0u64 .. list.len(b.blocks) {
         let at = p.body[i]
         if !list.is_empty(positive) {
             compact_guards(b, positive, mut p.blocks[at].ops)
+        }
+        if !list.is_empty(widths) {
+            narrow_divisions(b, widths, mut p.blocks[at].ops)
         }
         let r = b.blocks[i].insts
         for k in int.widen(r.start) .. ir.end(r) {
@@ -578,6 +582,217 @@ pkg fn compact_guards(b: ir.Body, positive: List[bool], mut ops: List[machine.Op
         i += 1
     }
     list.truncate(mut ops, out)
+}
+
+const WIDTH_ROUNDS: u64 = 8
+
+fn bits_of(x: u64) -> u64 {
+    64 - int.widen(int.leading_zeros(x))
+}
+
+fn wider(a: u64, c: u64) -> u64 {
+    if a < c {
+        c
+    } else {
+        a
+    }
+}
+
+fn narrower(a: u64, c: u64) -> u64 {
+    if a < c {
+        a
+    } else {
+        c
+    }
+}
+
+fn result_bits(b: ir.Body, bits: List[u64], inst: ir.Inst) -> u64 {
+    match inst {
+        ir.Const(bits: x, ..) => bits_of(x),
+        ir.Compare(..) => 1,
+        ir.Read(address: a, ..) => {
+            let (width, sign) = direct.access(b, a)
+            if sign {
+                64
+            } else {
+                int.widen(width) * 8
+            }
+        }
+        ir.Binary(op: op, ty: ty, left: l, right: r, fail: f, ..) => {
+            let x = bits[ir.value_name(l)]
+            let y = bits[ir.value_name(r)]
+            let sign = direct.signed(ty)
+            let wide = wider(x, y)
+            // A signed word with its type's top bit clear is not negative.
+            if sign && wide >= direct.width_of(ty) && op != ir.BitAnd {
+                return 64
+            }
+            let whole = match op {
+                ir.Add => narrower(wide + 1, 64),
+                ir.Mul => narrower(x + y, 64),
+                ir.BitAnd => narrower(x, y),
+                ir.BitOr | ir.BitXor | ir.Max => wide,
+                ir.Min => if sign {
+                    wide
+                } else {
+                    narrower(x, y)
+                },
+                ir.Div | ir.Shr => x,
+                ir.Rem => narrower(x, y),
+                ir.Sub | ir.Shl => 64,
+            }
+            let checked = f != None && (op == ir.Add || op == ir.Sub || op == ir.Mul)
+            if !sign && (checked || op == ir.Div || op == ir.Rem) {
+                narrower(whole, direct.width_of(ty))
+            } else {
+                whole
+            }
+        }
+        ir.Literal(..)
+            | ir.Place(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => 64,
+    }
+}
+
+// An upper bound on the significant bits of each value, or nothing when no 64-bit
+// division could use one. A parameter that keeps growing around a loop takes the whole word.
+pkg fn division_bits(b: ir.Body) -> List[u64] {
+    let mut needed = false
+    for inst in view b.insts {
+        if let ir.Binary(op: ir.Div | ir.Rem, ty: ir.I64 | ir.U64, ..) = inst {
+            needed = true
+            break
+        }
+    }
+    if !needed {
+        return []
+    }
+    let n: u64 = int.widen(b.values)
+    let mut bits: List[u64] = []
+    ir.fill(mut bits, n, 0)
+    let mut entered: List[bool] = []
+    ir.fill(mut entered, list.len(b.blocks), false)
+    for edge in b.edges {
+        let t: u64 = int.widen(edge.target.id)
+        if edge.args.len == b.blocks[t].params.len {
+            entered[t] = true
+        }
+    }
+    for edge in b.edges {
+        let t: u64 = int.widen(edge.target.id)
+        if edge.args.len != b.blocks[t].params.len {
+            entered[t] = false
+        }
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        if t == 0 || !entered[t] {
+            for i in 0u64 .. int.widen(b.blocks[t].params.len) {
+                bits[ir.value_name(ir.param(b, t, i))] = 64
+            }
+        }
+    }
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    for inst in view b.insts {
+        if let ir.Call(..) = inst {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, inst, mut uses, mut defs)
+            for d in defs {
+                if d < n {
+                    bits[d] = 64
+                }
+            }
+        }
+    }
+    for round in 0u64 .. WIDTH_ROUNDS {
+        let mut changed = false
+        for inst in view b.insts {
+            if let ir.Const(result: d, ..)
+                | ir.Literal(result: d, ..)
+                | ir.Binary(result: d, ..)
+                | ir.Compare(result: d, ..)
+                | ir.Read(result: d, ..)
+                | ir.Locate(result: d, ..) = inst {
+                let had = bits[ir.value_name(d)]
+                let now = wider(had, result_bits(b, bits, inst))
+                if now != had {
+                    bits[ir.value_name(d)] = now
+                    changed = true
+                }
+            }
+        }
+        for edge in b.edges {
+            let t: u64 = int.widen(edge.target.id)
+            if t == 0 || !entered[t] {
+                continue
+            }
+            for i in 0u64 .. int.widen(edge.args.len) {
+                let from = bits[ir.value_name(b.pool[int.widen(edge.args.start) + i])]
+                let to = ir.value_name(ir.param(b, t, i))
+                if from > bits[to] {
+                    bits[to] = if round < 2 {
+                        from
+                    } else {
+                        64
+                    }
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            return take bits
+        }
+    }
+    []
+}
+
+// A 64-bit division whose operands both fit 32 bits divides 32 bits by 32, which gives the
+// same words and costs an older or wider divider far less.
+pkg fn narrow_divisions(b: ir.Body, bits: List[u64], mut ops: List[machine.Op]) {
+    let mut small = false
+    let mut i = 0u64
+    while i < list.len(ops) {
+        if let machine.Origin(inst: k) = ops[i] {
+            small = if let ir.Binary(
+                op: ir.Div | ir.Rem,
+                ty: ir.I64 | ir.U64,
+                left: x,
+                right: y,
+                ..,
+            ) = b.insts[k] {
+                bits[ir.value_name(x)] <= 32 && bits[ir.value_name(y)] <= 32
+            } else {
+                false
+            }
+        }
+        if small {
+            if let machine.Wide(op: machine.UDiv) = ops[i] {
+                ops[i] = machine.Wide(op: machine.UDiv32)
+            }
+            if let machine.Wide(op: machine.SDiv) = ops[i] {
+                if i == 0 || !guards_minus_one(ops, i) {
+                    ops[i] = machine.Wide(op: machine.UDiv32)
+                    list.insert(mut ops, i, machine.Imm(dst: machine.RDX, bits: 0))
+                    i += 1
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+// Whether the signed division at `i` still has the choice that replaces a divisor of -1.
+fn guards_minus_one(ops: List[machine.Op], i: u64) -> bool {
+    if let machine.Select(..) = ops[i - 1] {
+        true
+    } else {
+        false
+    }
 }
 
 // A comparison bit times a word is a selection between zero and the word.

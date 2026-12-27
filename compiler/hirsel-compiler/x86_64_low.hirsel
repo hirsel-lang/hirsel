@@ -178,6 +178,22 @@ fn mul_stride(imm: i32) -> Option[(u8, u8)] {
     }
 }
 
+// A factor one below or above a power of two is a shift and a `sub` (0x29) or `add` (0x01),
+// a cycle less than the multiply that a chain of such products waits for.
+fn near_power(imm: i32) -> Option[(u8, u8)] {
+    if imm < 7 {
+        return None
+    }
+    let n: i64 = int.widen(imm)
+    if n & (n + 1) == 0 {
+        return Some((int.truncate(int.trailing_zeros(n + 1)), 0x29))
+    }
+    if n & (n - 1) != 0 && (n - 1) & (n - 2) == 0 {
+        return Some((int.truncate(int.trailing_zeros(n - 1)), 0x01))
+    }
+    None
+}
+
 fn mul_imm_op(
     mut a: Asm,
     p: machine.Plan,
@@ -188,7 +204,31 @@ fn mul_imm_op(
 ) -> Result[u64, EncodeFault] {
     let ops = view p.blocks[i].ops
     let stride = mul_stride(m.imm)
-    if stride == None || m.src == machine.RSP || m.wide && !flags_dead(ops, m.end - 1) {
+    let settled = !m.wide || flags_dead(ops, m.end - 1)
+    if stride == None && settled {
+        if let Some((count, group)) = near_power(m.imm) {
+            let mut other = m.src
+            if m.src == m.dst {
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                }
+                let live = live_at(p, ins, mut scratch.tail, i, m.end)
+                let Some(spare) = free_reg(live | reg_bit(m.dst) | reg_bit(machine.R10)) else {
+                    imul(mut a, m.dst, m.src, m.imm, m.wide)?
+                    return Ok(m.end)
+                }
+                other = spare
+                low_op(mut a, [0x89], m.src, spare, m.wide, false)?
+            } else {
+                low_op(mut a, [0x89], m.src, m.dst, m.wide, false)?
+            }
+            low_op(mut a, [0xC1], 4, m.dst, m.wide, false)?
+            byte(mut a, count)?
+            low_op(mut a, [group], other, m.dst, m.wide, false)?
+            return Ok(m.end)
+        }
+    }
+    if stride == None || m.src == machine.RSP || !settled {
         imul(mut a, m.dst, m.src, m.imm, m.wide)?
         return Ok(m.end)
     }
@@ -2333,6 +2373,7 @@ fn elide_tests(
             }
             saved = None
             tested = match o {
+                machine.Test(r) | machine.CmpImm(left: r, imm: 0) => reg_bit(r),
                 machine.Arith(op: op, dst: d, ..)
                     | machine.ArithImm(op: op, dst: d, ..)
                     | machine.ArithSlot(op: op, dst: d, ..) if op != machine.Mul => reg_bit(d),
@@ -2565,6 +2606,92 @@ fn elide_shift_mask(
             scratch.tail.block = int.U64_MAX
         }
     }
+}
+
+// An operation that keeps only its low half reads only the low halves of its operands, so
+// it takes the word an extension starts from. The old operand must have no other reader.
+fn elide_low_extend(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    kinds: List[u64],
+) {
+    for i in 0u64 .. list.len(p.blocks) {
+        if kinds[i] & LOW_EXTEND == 0 {
+            continue
+        }
+        let mut changed = false
+        for j in 1u64 .. list.len(p.blocks[i].ops) {
+            let machine.Arith(op: op, dst: d, src: s) = p.blocks[i].ops[j] else {
+                continue
+            }
+            if d == s || low_result(p.blocks[i].ops, j) == None {
+                continue
+            }
+            let Some((k, from)) = low_source(p, p.blocks[i].ops, j, s) else {
+                continue
+            }
+            if from == d {
+                continue
+            }
+            if list.is_empty(ins) {
+                solve_live(p, mut ins, mut scratch, true)
+            }
+            if live_at(p, ins, mut scratch.tail, i, j + 1) & reg_bit(s) != 0 {
+                continue
+            }
+            p.blocks[i].ops[j] = machine.Arith(op: op, dst: d, src: from)
+            p.blocks[i].ops[k] = machine.Term
+            changed = true
+            scratch.tail.block = int.U64_MAX
+        }
+        if changed {
+            scratch.links[i].dirty = true
+            remove_terms(mut p.blocks[i].ops)
+            scratch.tail.block = int.U64_MAX
+        }
+    }
+}
+
+// The extension of a low half that `s` holds at `j`, and the register it reads, which still
+// holds the same word there. Nothing in between reads `s` or leaves the block.
+fn low_source(p: machine.Plan, ops: List[machine.Op], j: u64, s: u8) -> Option[(u64, u8)] {
+    let mut written = 0u64
+    let mut k = j
+    while k > 0 && j - k < 24 {
+        k -= 1
+        let o = ops[k]
+        if silent(o) {
+            continue
+        }
+        if let machine.Extend(dst: d, src: from, width: 4, ..) = o && d == s {
+            if from >= 16 || written & reg_bit(from) != 0 {
+                return None
+            }
+            if from == s {
+                // The operation that made the word extends it at no cost.
+                if let Some(before) = preceding_op(ops, k) {
+                    if low_result(ops, before) != None {
+                        return None
+                    }
+                }
+            }
+            return Some((k, from))
+        }
+        if let machine.Branch(..)
+            | machine.Jump(..)
+            | machine.TaskGuard(..)
+            | machine.Call(..) = o {
+            return None
+        }
+        let (used, _) = reg_effect(p, ops, k)
+        let defs = writes_of(p, ops, k)
+        if (used | defs) & reg_bit(s) != 0 {
+            return None
+        }
+        written = written | defs
+    }
+    None
 }
 
 // Narrow stores read only their low bytes, so store the word an `Extend` or a covering `and`
