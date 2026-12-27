@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 #include <iconv.h>
 #include <uchar.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,13 +55,30 @@ static WIN char *command_line(void) {
 }
 static WIN int frequency(uint64_t *v) { *v = 1000000000; return 1; }
 static WIN int counter(uint64_t *v) { *v = ticks; return 1; }
-// The credential the key-ops guest seals. It must reach the heap whole, and no
-// block may still hold it when the guest gives the block back.
-static const char credential[] = "alpha host only credential";
+// What the key-ops guest must clear. The credential is its own. The two ticket
+// PSKs reach it only encrypted, under the key that the first random draw makes.
+// The last is the start of the first Argon2id block, from RFC 9106 sections 3.2
+// and 3.3 in Python, which a pass of one leaves in place. No block may still
+// hold any of these when the guest gives the block back.
+static unsigned char ticket_key[32];
+static struct { const void *bytes; size_t size; unsigned seen; } held[] = {
+    {"alpha host only credential", 26},
+    {"the first ticket PSK is 32 bytes", 32},
+    {"the second ticket PSK is 48 bytes, for SHA-384..", 48},
+    {ticket_key, 0},
+    {"\x1e\xab\x84\x0b\x61\xef\xf8\x71\x87\x83\x69\x05\x25\xdc\xfb\x04\x01\x21\x7d\x20\xac\xfe\x86\xa5\x54\x74\x31\x84\xc9\xc9\x17\xfe", 32},
+};
+#define HELD (sizeof held / sizeof *held)
+// The start of the plaintext that AES-GCM wrote before it refused a tag. The
+// guest must clear it before it next asks for a block or a key.
+static struct { const void *at; size_t size; unsigned char bytes[16]; } unproved;
+static void unproved_gone(void) {
+    CHECK(!unproved.at || memcmp(unproved.at, unproved.bytes, unproved.size));
+    unproved.at = NULL;
+}
 static void *blocks[1024];
-static unsigned sealed;
-static int holds_credential(void *p) {
-    return memmem(p, malloc_usable_size(p), credential, sizeof credential - 1) != NULL;
+static int holds(void *p, size_t i) {
+    return held[i].size && memmem(p, malloc_usable_size(p), held[i].bytes, held[i].size) != NULL;
 }
 static void track(void *from, void *to) {
     if (!key_ops_guest) return;
@@ -67,13 +86,16 @@ static void track(void *from, void *to) {
     while (i < sizeof blocks / sizeof *blocks && blocks[i] != from) ++i;
     CHECK(i < sizeof blocks / sizeof *blocks);
     blocks[i] = to;
-    unsigned copies = 0;
-    for (i = 0; i < sizeof blocks / sizeof *blocks; ++i)
-        if (blocks[i]) copies += holds_credential(blocks[i]);
-    if (copies > sealed) sealed = copies;
+    for (size_t n = 0; n < HELD; ++n) {
+        unsigned copies = 0;
+        for (i = 0; i < sizeof blocks / sizeof *blocks; ++i)
+            if (blocks[i]) copies += holds(blocks[i], n);
+        if (copies > held[n].seen) held[n].seen = copies;
+    }
 }
 static WIN void *allocate(void *h, int flags, size_t n) {
     if (cores_guest) check_parallel();
+    unproved_gone();
     void *p = calloc(1, n);
     if (p && !test_guest) {
         ++live_blocks;
@@ -86,8 +108,9 @@ static WIN void *resize(void *h, int flags, void *p, size_t n) {
     return realloc(p, n);
 }
 static WIN int release(void *h, int flags, void *p) {
+    unproved_gone();
     if (p && !test_guest) {
-        CHECK(!key_ops_guest || !holds_credential(p));
+        for (size_t n = 0; key_ops_guest && n < HELD; ++n) CHECK(!holds(p, n));
         --live_blocks;
         track(p, NULL);
     }
@@ -848,16 +871,19 @@ static WIN int fill_random(void *algorithm, unsigned char *to, unsigned n, unsig
     static uint64_t state = 88172645463325252;
     CHECK(!algorithm && flags == 2);
     ++entropy_draws;
-    while (n--) {
+    for (unsigned i = 0; i < n; ++i) {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
-        *to++ = state;
+        to[i] = state;
+    }
+    if (key_ops_guest && !held[3].size) {
+        CHECK(n == sizeof ticket_key);
+        memcpy(ticket_key, to, held[3].size = n);
     }
     return 0;
 }
-// BCryptHash for the SHA-2 and HMAC-SHA-2 pseudo-handles, from FIPS 180-4 and
-// RFC 2104. The constants of SHA-256 are the high halves of these.
+// BCryptHash for its hash and HMAC pseudo-handles, from FIPS 180-4 and RFC 2104. The constants of SHA-256 are the high halves of these.
 static void sha2(unsigned room, const unsigned char *in, size_t size, unsigned char *out) {
     static const uint64_t k[80] = {
         0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
@@ -929,23 +955,72 @@ static void sha2(unsigned room, const unsigned char *in, size_t size, unsigned c
 #undef TURN
     for (unsigned i = 0; i < room; ++i) out[i] = h[i / word] >> (bits - 8 - i % word * 8);
 }
+// MD5 from RFC 1321 and SHA-1 from FIPS 180-4, which pad alike and differ in
+// byte order.
+static void old_hash(int sha, const unsigned char *in, size_t size, unsigned char *out) {
+    static const uint32_t k[64] = {
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    };
+    static const int turns[4][4] = {{7, 12, 17, 22}, {5, 9, 14, 20}, {4, 11, 16, 23}, {6, 10, 15, 21}};
+    uint32_t h[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0};
+#define LEFT(x, n) ((x) << (n) | (x) >> (32 - (n)))
+    for (size_t at = 0, total = (size + 72) / 64 * 64; at < total; at += 64) {
+        uint32_t w[80] = {0}, a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 64; ++i) {
+            size_t n = at + i;
+            uint32_t byte = n < size ? in[n] : n == size ? 0x80
+                : n >= total - 8 ? (uint8_t)((uint64_t)size * 8 >> (sha ? total - 1 - n : n + 8 - total) * 8) : 0;
+            w[i / 4] |= byte << (sha ? 24 - i % 4 * 8 : i % 4 * 8);
+        }
+        for (int i = 16; sha && i < 80; ++i) w[i] = LEFT(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        for (int i = 0; i < (sha ? 80 : 64); ++i) {
+            if (sha) {
+                uint32_t f = i < 20 ? ((b & c) | (~b & d)) + 0x5a827999 : i < 40 ? (b ^ c ^ d) + 0x6ed9eba1
+                    : i < 60 ? ((b & c) | (b & d) | (c & d)) + 0x8f1bbcdc : (b ^ c ^ d) + 0xca62c1d6;
+                f += LEFT(a, 5) + e + w[i];
+                e = d; d = c; c = LEFT(b, 30); b = a; a = f;
+            } else {
+                int r = i / 16, g = r == 0 ? i : r == 1 ? 5 * i + 1 : r == 2 ? 3 * i + 5 : 7 * i;
+                uint32_t f = r == 0 ? (b & c) | (~b & d) : r == 1 ? (d & b) | (~d & c) : r == 2 ? b ^ c ^ d : c ^ (b | ~d);
+                f += a + k[i] + w[g % 16];
+                a = d; d = c; c = b; b += LEFT(f, turns[r][i % 4]);
+            }
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        if (sha) h[4] += e;
+    }
+#undef LEFT
+    for (int i = 0; i < (sha ? 20 : 16); ++i) out[i] = h[i / 4] >> (sha ? 24 - i % 4 * 8 : i % 4 * 8);
+}
+static void digest(unsigned room, const unsigned char *in, size_t size, unsigned char *out) {
+    if (room < 32) old_hash(room == 20, in, size, out);
+    else sha2(room, in, size, out);
+}
 static WIN int hash(void *algorithm, const unsigned char *secret, unsigned secret_size,
                     const unsigned char *in, unsigned size, unsigned char *out, unsigned room) {
     static const struct { uintptr_t handle; unsigned room; int keyed; } known[] = {
-        {0x41, 32, 0}, {0x51, 48, 0}, {0x61, 64, 0}, {0xb1, 32, 1}, {0xc1, 48, 1}, {0xd1, 64, 1},
+        {0x21, 16, 0}, {0x41, 32, 0}, {0x51, 48, 0}, {0x61, 64, 0},
+        {0xa1, 20, 1}, {0xb1, 32, 1}, {0xc1, 48, 1}, {0xd1, 64, 1},
     };
     size_t i = 0;
     while (i < sizeof known / sizeof *known && known[i].handle != (uintptr_t)algorithm) ++i;
     CHECK(i < sizeof known / sizeof *known && known[i].room == room && out && (in || !size));
     if (!known[i].keyed) {
         CHECK(!secret && !secret_size);
-        sha2(room, in, size, out);
+        digest(room, in, size, out);
         return 0;
     }
     CHECK(secret);
     unsigned block = room > 32 ? 128 : 64;
     unsigned char key[128] = {0}, inner[64], outer[192];
-    if (secret_size > block) sha2(room, secret, secret_size, key);
+    if (secret_size > block) digest(room, secret, secret_size, key);
     else memcpy(key, secret, secret_size);
     unsigned char *text = malloc((size_t)block + size);
     CHECK(text);
@@ -954,11 +1029,142 @@ static WIN int hash(void *algorithm, const unsigned char *secret, unsigned secre
         outer[n] = key[n] ^ 0x5c;
     }
     if (size) memcpy(text + block, in, size);
-    sha2(room, text, (size_t)block + size, inner);
+    digest(room, text, (size_t)block + size, inner);
     free(text);
     memcpy(outer + block, inner, room);
-    sha2(room, outer, (size_t)block + room, out);
+    digest(room, outer, (size_t)block + room, out);
     return 0;
+}
+// AES-GCM from FIPS 197 and SP 800-38D behind the bcrypt.h calls, for 96-bit
+// nonces and whole tags. As CNG may, a refused opening leaves its text behind.
+struct gcm { unsigned rounds; unsigned char round[15][16]; };
+static unsigned keys_made, keys_gone;
+static unsigned char gf_double(unsigned char x) { return x << 1 ^ (x >> 7) * 0x1b; }
+static unsigned char aes_box(unsigned char x) {
+    static unsigned char box[256];
+    if (!box[0]) {
+        unsigned char p = 1, q = 1;
+        do {
+            p ^= gf_double(p);
+            q ^= q << 1; q ^= q << 2; q ^= q << 4; q ^= (q >> 7) * 0x09;
+            box[p] = q ^ (q << 1 | q >> 7) ^ (q << 2 | q >> 6) ^ (q << 3 | q >> 5) ^ (q << 4 | q >> 4) ^ 0x63;
+        } while (p != 1);
+        box[0] = 0x63;
+    }
+    return box[x];
+}
+static void aes(const struct gcm *k, const unsigned char *in, unsigned char *out) {
+    unsigned char s[16], t[16];
+    for (int i = 0; i < 16; ++i) s[i] = in[i] ^ k->round[0][i];
+    for (unsigned r = 1; r <= k->rounds; ++r) {
+        for (int i = 0; i < 16; ++i) t[i] = aes_box(s[(i + i % 4 * 4) % 16]);
+        for (int i = 0; i < 16; ++i) {
+            const unsigned char *c = t + i / 4 * 4;
+            s[i] = k->round[r][i] ^ (r == k->rounds ? t[i]
+                : gf_double(c[i % 4] ^ c[(i + 1) % 4]) ^ c[(i + 1) % 4] ^ c[(i + 2) % 4] ^ c[(i + 3) % 4]);
+        }
+    }
+    memcpy(out, s, 16);
+}
+static void ghash(const unsigned char *h, unsigned char *y, const unsigned char *in, size_t size) {
+    for (size_t at = 0; at < size; at += 16) {
+        unsigned char v[16], z[16] = {0};
+        memcpy(v, h, 16);
+        for (size_t i = 0; i < 16 && at + i < size; ++i) y[i] ^= in[at + i];
+        for (int i = 0; i < 128; ++i) {
+            int low = v[15] & 1;
+            for (int j = 0; j < 16; ++j) if (y[i / 8] >> (7 - i % 8) & 1) z[j] ^= v[j];
+            for (int j = 15; j > 0; --j) v[j] = v[j] >> 1 | v[j - 1] << 7;
+            v[0] = v[0] >> 1 ^ low * 0xe1;
+        }
+        memcpy(y, z, 16);
+    }
+}
+static WIN int gcm_key(void *algorithm, struct gcm **out, void *object, unsigned object_size,
+                       const unsigned char *secret, unsigned size, unsigned flags) {
+    CHECK(algorithm == (void *)0x1e1 && out && !object && !object_size && !flags);
+    CHECK(secret && (size == 16 || size == 32));
+    unproved_gone();
+    struct gcm *k = calloc(1, sizeof *k);
+    CHECK(k);
+    k->rounds = size / 4 + 6;
+    unsigned char *w = k->round[0], turn = 1;
+    memcpy(w, secret, size);
+    for (unsigned i = size; i < (k->rounds + 1) * 16; ++i) {
+        // The four bytes of a word follow from the whole word before it.
+        unsigned char from = i % size < 4 ? w[i - 4 + (i % 4 == 3 ? -3 : 1)] : w[i - 4];
+        if (i % size < 4 || (size == 32 && i % size / 4 == 4)) from = aes_box(from);
+        if (i % size == 0) { from ^= turn; turn = gf_double(turn); }
+        w[i] = w[i - size] ^ from;
+    }
+    ++keys_made;
+    *out = k;
+    return 0;
+}
+static WIN int gcm_key_done(struct gcm *k) {
+    CHECK(k && k->rounds);
+    explicit_bzero(k, sizeof *k);
+    free(k);
+    ++keys_gone;
+    return 0;
+}
+struct gcm_info {
+    unsigned size, version;
+    const unsigned char *nonce; unsigned nonce_size;
+    const unsigned char *more; unsigned more_size;
+    unsigned char *tag; unsigned tag_size;
+    void *chain; unsigned chain_size;
+    unsigned chained_more;
+    uint64_t chained;
+    unsigned flags;
+};
+_Static_assert(sizeof(struct gcm_info) == 88 && offsetof(struct gcm_info, tag) == 40
+    && offsetof(struct gcm_info, chain_size) == 64 && offsetof(struct gcm_info, chained) == 72, "bcrypt.h");
+static int gcm(int opening, const struct gcm *k, const unsigned char *in, unsigned size, struct gcm_info *info,
+               unsigned char *iv, unsigned iv_size, unsigned char *out, unsigned room, unsigned *made, unsigned flags) {
+    CHECK(k && k->rounds && in && out && made && room >= size && !iv && !iv_size && !flags);
+    CHECK(info && info->size == sizeof *info && info->version == 1 && info->nonce && info->nonce_size == 12);
+    CHECK((info->more || !info->more_size) && info->tag && info->tag_size == 16);
+    CHECK(!info->chain && !info->chain_size && !info->chained_more && !info->chained && !info->flags);
+    unsigned char h[16] = {0}, y[16] = {0}, count[16] = {0}, pad[16], first[16], lengths[16] = {0};
+    aes(k, h, h);
+    memcpy(count, info->nonce, 12);
+    count[15] = 1;
+    aes(k, count, first);
+    ghash(h, y, info->more, info->more_size);
+    if (opening) ghash(h, y, in, size);
+    for (unsigned at = 0; at < size; ++at) {
+        if (at % 16 == 0) {
+            uint32_t next = htonl(at / 16 + 2);
+            memcpy(count + 12, &next, 4);
+            aes(k, count, pad);
+        }
+        out[at] = in[at] ^ pad[at % 16];
+    }
+    if (!opening) ghash(h, y, out, size);
+    uint64_t bits[2] = {htobe64((uint64_t)info->more_size * 8), htobe64((uint64_t)size * 8)};
+    memcpy(lengths, bits, 16);
+    ghash(h, y, lengths, 16);
+    for (int i = 0; i < 16; ++i) y[i] ^= first[i];
+    *made = size;
+    if (opening && memcmp(info->tag, y, 16)) {
+        if (size >= sizeof unproved.bytes) {
+            unproved.at = out;
+            memcpy(unproved.bytes, out, unproved.size = sizeof unproved.bytes);
+        }
+        return (int)0xc000a002;
+    }
+    if (opening) return 0;
+    memcpy(info->tag, y, 16);
+    return 0;
+}
+static WIN int gcm_seal(struct gcm *k, unsigned char *in, unsigned size, struct gcm_info *info, unsigned char *iv,
+                        unsigned iv_size, unsigned char *out, unsigned room, unsigned *made, unsigned flags) {
+    return gcm(0, k, in, size, info, iv, iv_size, out, room, made, flags);
+}
+static WIN int gcm_open(struct gcm *k, unsigned char *in, unsigned size, struct gcm_info *info, unsigned char *iv,
+                        unsigned iv_size, unsigned char *out, unsigned room, unsigned *made, unsigned flags) {
+    return gcm(1, k, in, size, info, iv, iv_size, out, room, made, flags);
 }
 static WIN void provided_finish(unsigned status) {
     static const struct { const char *name; unsigned fibers, draws; int sleeps; } expected[] = {
@@ -1122,9 +1328,15 @@ static WIN void test_finish(unsigned status) {
 }
 static WIN void key_ops_finish(unsigned status) {
     if (status) fprintf(stderr, "key-ops guest exit %u\n", status);
-    CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks && sealed);
-    printf("Win64 served secrets: %u checks, %u switches, %u/%u fibers deleted, %u sealed, %u live blocks\n",
-           checks, switches, deleted, fibers, sealed, live_blocks);
+    CHECK(!status && current == &root && fibers && deleted == fibers && !live_blocks);
+    // Two copies of a PSK show that its ticket opened, was sealed again and
+    // gave the same PSK back.
+    for (size_t n = 0; n < 4; ++n) CHECK(held[n].seen > (n == 1 || n == 2));
+    CHECK(keys_made && keys_gone == keys_made);
+    printf("Win64 served secrets: %u checks, %u switches, %u/%u fibers deleted, %u sealed, %u PSKs opened, "
+           "%u/%u CNG keys destroyed, %u entropy draws, %u live blocks\n",
+           checks, switches, deleted, fibers, held[0].seen, !!held[1].seen + !!held[2].seen, keys_gone, keys_made,
+           entropy_draws, live_blocks);
     exit(0);
 }
 static WIN void direct_finish(unsigned status) {
@@ -1363,7 +1575,10 @@ static void *thunk(const char *name) {
     }
     if (served_clock_cores_guest && !strcmp(name, "GetSystemTimeAsFileTime")) return wall_clock;
     if (served_clock_cores_guest && !strcmp(name, "ExitProcess")) return task_finish;
-    if (key_ops_guest && !strcmp(name, "ExitProcess")) return key_ops_finish;
+    if (key_ops_guest) {
+        if (!strcmp(name, "BCryptGenRandom")) return fill_random;
+        if (!strcmp(name, "ExitProcess")) return key_ops_finish;
+    }
     if (test_guest) {
         if (!strcmp(name, "GetStdHandle")) return std_handle;
         if (!strcmp(name, "WriteFile")) return std_write;
@@ -1417,7 +1632,8 @@ static void *thunk(const char *name) {
         {"getsockopt", get_option}, {"bind", bind_socket}, {"getsockname", socket_name},
         {"listen", listen_socket}, {"connect", connect_socket}, {"accept", accept_socket},
         {"send", send_bytes}, {"select", wait_socket}, {"closesocket", close_socket},
-        {"BCryptHash", hash},
+        {"BCryptHash", hash}, {"BCryptGenerateSymmetricKey", gcm_key}, {"BCryptDestroyKey", gcm_key_done},
+        {"BCryptEncrypt", gcm_seal}, {"BCryptDecrypt", gcm_open},
         {"ExitProcess", finish},
     };
     for (size_t i = 0; i < sizeof(imports) / sizeof(*imports); ++i)
