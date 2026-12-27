@@ -343,13 +343,14 @@ pub type PackedRecipe {
     packs: List[(Inline[u8, 32], Bytes)],
     // Bodies that share no rows, which the recipe still names as objects.
     loose: List[BodyRef],
+    // The packs that were not held, by their keys.
+    made: List[(Inline[u8, 32], PackPart)],
 }
 
 type OpenPack {
     pools: RowPools,
     entries: Bytes,
     members: u64,
-    held: u64,
 }
 
 fn open() -> OpenPack {
@@ -362,7 +363,6 @@ fn open() -> OpenPack {
         ),
         entries: list.new(),
         members: 0,
-        held: 0,
     )
 }
 
@@ -384,26 +384,40 @@ fn put_object(mut out: Bytes, obj: ObjectRef) {
     bytebuf.append_uleb(mut out, obj.len)
 }
 
-// The pack that takes bodies from one on: the body after its last, those it
-// leaves loose, and its frame unless it left all of them loose.
-type PackPart: codec {
-    end: u64,
+/// One finished pack: the places of the bodies it left loose, counted from the first body of its
+/// range, and its frame unless it left all of them loose.
+pub type PackPart: codec {
     loose: List[u64],
     pack: Option[(Inline[u8, 32], Bytes)],
 }
 
+type PackRange {
+    start: u64,
+    end: u64,
+}
+
+/// A recipe that names only loose bodies, and the packs its bodies go to.
+pub type PackPlan {
+    raw: Bytes,
+    recipe: Recipe,
+    // Where the pack and body lists begin and end in `raw`.
+    start: u64,
+    end: u64,
+    ranges: List[PackRange],
+    /// What each pack is made from. Packs with one key are the same pack.
+    keys: List[Inline[u8, 32]],
+}
+
 fn pack_part(
     rows: List[BodyRef],
-    start: u64,
+    range: PackRange,
     body_of: Map[Inline[u8, 32], Bytes],
     annex_of: Map[Inline[u8, 32], Bytes],
-    pack_bytes: u64,
     limits: Limits,
 ) -> Result[PackPart, AdmissionError] {
     let mut current = open()
     let mut loose: List[u64] = list.new()
-    let mut i = start
-    while i < list.len(rows) {
+    for i in range.start .. range.end {
         let pair = view rows[i]
         let Some(body) = map.get(body_of, pair.body.hash) else {
             return Error(Missing(digest_key(pair.body.hash)))
@@ -421,15 +435,10 @@ fn pack_part(
             i + 1,
             mut scratch,
         )?
-        i += 1
-        if !packed {
-            list.push(mut loose, i - 1)
-            continue
-        }
-        current.members += 1
-        current.held += list.len(body)
-        if current.held >= pack_bytes {
-            break
+        if packed {
+            current.members += 1
+        } else {
+            list.push(mut loose, i - range.start)
         }
     }
     let pack = if current.members == 0 {
@@ -437,41 +446,98 @@ fn pack_part(
     } else {
         Some(seal(take current)?)
     }
-    Ok(PackPart(end: i, loose: take loose, pack: take pack))
+    Ok(PackPart(loose: take loose, pack: take pack))
 }
 
-// Where each pack from body `start` on begins, if none of them leaves a body loose.
-fn pack_starts(rows: List[BodyRef], start: u64, pack_bytes: u64) -> List[u64] {
-    let mut out: List[u64] = list.new()
-    let mut left = 0u64
-    for i in start .. list.len(rows) {
-        if left == 0 {
-            list.push(mut out, i)
-            left = pack_bytes
+fn leading_bits(hash: Inline[u8, 32], bits: u64) -> u64 {
+    (int.widen(hash[0]) << 8 | int.widen(hash[1])) >> 16 - bits
+}
+
+fn pack_ranges(rows: List[BodyRef], pack_bytes: u64) -> List[PackRange] {
+    let mut total = 0u64
+    for pair in rows {
+        total = int.saturating_add(total, pair.body.len)
+    }
+    let mut bits = 0u64
+    while bits < 16 && total >> bits > pack_bytes {
+        bits += 1
+    }
+    let mut out: List[PackRange] = list.new()
+    let mut start = 0u64
+    for i in 1 .. list.len(rows) + 1 {
+        if i == list.len(rows)
+            || leading_bits(rows[i].body.hash, bits) != leading_bits(rows[start].body.hash, bits) {
+            list.push(mut out, PackRange(start: start, end: i))
+            start = i
         }
-        left = int.saturating_sub(left, rows[i].body.len)
     }
     take out
 }
 
-// The packs that thread `w` of `threads` makes, each after its length. A pack
+fn pack_key(rows: List[BodyRef], range: PackRange) -> Inline[u8, 32] {
+    let mut names: Bytes = list.new()
+    for i in range.start .. range.end {
+        put_object(mut names, rows[i].body)
+        put_object(mut names, rows[i].annex)
+    }
+    hash_parts("hirsel.pack-parts.v1", b"", names)
+}
+
+/// Which pack each body of `raw` goes to. A pack takes the bodies whose hashes begin with the same
+/// bits, as many bits as keep the average pack within `pack_bytes`. So a changed body changes the
+/// pack it leaves and the pack it joins, and no other.
+pub fn plan_packs(
+    take raw: Bytes,
+    pack_bytes: u64,
+    limits: Limits,
+) -> Result[PackPlan, AdmissionError] {
+    let mut d = debit(limits, [0; 32])
+    let recipe = decode_recipe(raw, mut d)?
+    if !list.is_empty(recipe.packs) {
+        return Error(Malformed("recipe already has packs"))
+    }
+    // Only the pack and body lists change. Walk to them, past the form number.
+    let mut walk = debit(limits, [0; 32])
+    let mut start = header(raw, b"HIRRECIP\x00\x11\x00", walk)? + 2
+    let _ = exports(raw, mut start, mut walk)?
+    let groups = refs(raw, mut start, mut walk, "unordered group references")?
+    let _ = inline_groups(raw, mut start, mut walk, groups)?
+    let mut end = start
+    let _ = refs(raw, mut end, mut walk, "unordered pack references")?
+    let _ = bodies(raw, mut end, mut walk, 0)?
+    let ranges = pack_ranges(recipe.bodies, pack_bytes)
+    let mut keys: List[Inline[u8, 32]] = list.new()
+    for range in ranges {
+        list.push(mut keys, pack_key(recipe.bodies, range))
+    }
+    Ok(PackPlan(
+        raw: take raw,
+        recipe: take recipe,
+        start: start,
+        end: end,
+        ranges: take ranges,
+        keys: take keys,
+    ))
+}
+
+// The packs of `missing` that thread `w` of `threads` makes, each after its length. A pack
 // that failed has no bytes, and the joining thread makes it again.
 fn pack_parts(
-    rows: List[BodyRef],
-    starts: List[u64],
+    plan: PackPlan,
+    missing: List[u64],
     w: u64,
     threads: u64,
     body_of: Map[Inline[u8, 32], Bytes],
     annex_of: Map[Inline[u8, 32], Bytes],
-    pack_bytes: u64,
     limits: Limits,
 ) -> Bytes {
     let codec: std.codec.Codec[PackPart] = std.codec.of()
     let mut out: Bytes = list.new()
     let mut k = w
-    while k < list.len(starts) {
+    while k < list.len(missing) {
         let mut row: Bytes = list.new()
-        if let Ok(take part) = pack_part(rows, starts[k], body_of, annex_of, pack_bytes, limits) {
+        let range = view plan.ranges[missing[k]]
+        if let Ok(take part) = pack_part(plan.recipe.bodies, range, body_of, annex_of, limits) {
             if let Error(_) = std.codec.encode(codec, mut row, part) {
                 list.clear(mut row)
             }
@@ -491,75 +557,72 @@ fn next_part(made: Bytes, mut at: u64) -> Option[PackPart] {
     result.ok(std.codec.decode(codec, list.slice(made, start, at)))
 }
 
-/// Move the bodies of a recipe that names only loose bodies into packs, whose
-/// bodies share one copy of each type row. A pack takes bodies in hash order until
-/// they reach `pack_bytes`, so a reader needs one open pack at a time. Every body
-/// keeps its hash; the recipe gets a new root.
+/// Move the bodies of a recipe into the packs of `plan`, whose bodies share one copy of each
+/// type row. A reader needs one open pack at a time. Every body keeps its hash; the recipe
+/// gets a new root. `held` has the packs that are already made, in the order of `plan.keys`.
 /// `across` makes up to `workers` packs at once, as in `reached_program_across`.
-/// The result does not depend on how many.
+/// The result depends neither on how many nor on what is held.
 pub fn pack_recipe(
-    raw: Bytes,
+    plan: PackPlan,
+    take held: List[Option[PackPart]],
     body_of: Map[Inline[u8, 32], Bytes],
     annex_of: Map[Inline[u8, 32], Bytes],
-    pack_bytes: u64,
     limits: Limits,
     workers: u64,
     across: scoped fn(u64, scoped fn(u64) -> Bytes) -> Option[List[Bytes]],
 ) -> Result[PackedRecipe, AdmissionError] {
-    let mut d = debit(limits, [0; 32])
-    let recipe = decode_recipe(raw, mut d)?
-    if !list.is_empty(recipe.packs) {
-        return Error(Malformed("recipe already has packs"))
+    let recipe = view plan.recipe
+    let mut parts = take held
+    let mut missing: List[u64] = list.new()
+    for k in 0u64 .. list.len(plan.ranges) {
+        if k == list.len(parts) {
+            list.push(mut parts, None)
+        }
+        if option.is_none(parts[k]) {
+            list.push(mut missing, k)
+        }
     }
-    // Only the pack and body lists change. Walk to them, past the form number.
-    let mut walk = debit(limits, [0; 32])
-    let mut start = header(raw, b"HIRRECIP\x00\x11\x00", walk)? + 2
-    let _ = exports(raw, mut start, mut walk)?
-    let groups = refs(raw, mut start, mut walk, "unordered group references")?
-    let _ = inline_groups(raw, mut start, mut walk, groups)?
-    let mut end = start
-    let _ = refs(raw, mut end, mut walk, "unordered pack references")?
-    let _ = bodies(raw, mut end, mut walk, 0)?
-    let mut sealed: List[(Inline[u8, 32], Bytes)] = list.new()
-    let mut owner = list.filled(list.len(recipe.bodies), 0u64)
-    let mut loose: List[BodyRef] = list.new()
-    let mut at = 0u64
-    while at < list.len(recipe.bodies) {
-        // A body left loose moves the start of every later pack, so a pack made
-        // from a wrong start is dropped and made again.
-        let starts = pack_starts(recipe.bodies, at, pack_bytes)
-        let threads = std.order.max(std.order.min(workers, list.len(starts)), 1)
-        let made = across(
+    let mut made: List[u64] = list.new()
+    if !list.is_empty(missing) {
+        let threads = std.order.max(std.order.min(workers, list.len(missing)), 1)
+        let done = across(
             threads,
             scoped fn(w: u64) -> Bytes {
-                pack_parts(recipe.bodies, starts, w, threads, body_of, annex_of, pack_bytes, limits)
+                pack_parts(plan, missing, w, threads, body_of, annex_of, limits)
             },
         )
         let mut read = list.filled(threads, 0u64)
-        for k in 0u64 .. list.len(starts) {
-            if starts[k] != at {
-                break
-            }
-            let given = match view made {
-                Some(parts) => next_part(parts[k % threads], mut read[k % threads]),
+        for j in 0u64 .. list.len(missing) {
+            let given = match view done {
+                Some(rows) => next_part(rows[j % threads], mut read[j % threads]),
                 None => None,
             }
+            let k = missing[j]
             let part = match take given {
                 Some(take part) => take part,
-                None => pack_part(recipe.bodies, at, body_of, annex_of, pack_bytes, limits)?,
+                None => pack_part(recipe.bodies, plan.ranges[k], body_of, annex_of, limits)?,
             }
-            let PackPart(end: end, loose: take left, pack: take pack) = take part
-            if let Some(take pack) = pack {
-                list.push(mut sealed, take pack)
-                for i in at .. end {
-                    owner[i] = list.len(sealed)
-                }
+            parts[k] = Some(take part)
+            list.push(mut made, k)
+        }
+    }
+    let mut sealed: List[(Inline[u8, 32], Bytes)] = list.new()
+    let mut owner = list.filled(list.len(recipe.bodies), 0u64)
+    let mut loose: List[BodyRef] = list.new()
+    for k in 0u64 .. list.len(plan.ranges) {
+        let range = view plan.ranges[k]
+        let Some(part) = view parts[k] else {
+            return Error(Malformed("pack is missing"))
+        }
+        if let Some((hash, frame)) = view part.pack {
+            list.push(mut sealed, (hash, clone(frame)))
+            for i in range.start .. range.end {
+                owner[i] = list.len(sealed)
             }
-            for i in left {
-                owner[i] = 0
-                list.push(mut loose, clone(recipe.bodies[i]))
-            }
-            at = end
+        }
+        for i in part.loose {
+            owner[range.start + i] = 0
+            list.push(mut loose, clone(recipe.bodies[range.start + i]))
         }
     }
     // The recipe lists packs by hash, and a body names its pack by position.
@@ -574,7 +637,7 @@ pub fn pack_recipe(
         },
     )
     let mut place = list.filled(list.len(sealed) + 1, 0u64)
-    let mut out = clone(list.slice(raw, 0, start))
+    let mut out = clone(list.slice(plan.raw, 0, plan.start))
     bytebuf.append_uleb(mut out, list.len(order))
     for i in 0u64 .. list.len(order) {
         let (hash, frame) = view sealed[order[i]]
@@ -587,7 +650,19 @@ pub fn pack_recipe(
         put_object(mut out, recipe.bodies[i].annex)
         bytebuf.append_uleb(mut out, place[owner[i]])
     }
-    list.append(mut out, list.slice(raw, end, list.len(raw)))
+    list.append(mut out, list.slice(plan.raw, plan.end, list.len(plan.raw)))
     let root = hash_parts("hirsel.release-recipe.v17", b"", out)
-    Ok(PackedRecipe(recipe: take out, root: root, packs: take sealed, loose: take loose))
+    let mut fresh: List[(Inline[u8, 32], PackPart)] = list.new()
+    for k in made {
+        if let Some(take part) = replace(mut parts[k], None) {
+            list.push(mut fresh, (plan.keys[k], take part))
+        }
+    }
+    Ok(PackedRecipe(
+        recipe: take out,
+        root: root,
+        packs: take sealed,
+        loose: take loose,
+        made: take fresh,
+    ))
 }

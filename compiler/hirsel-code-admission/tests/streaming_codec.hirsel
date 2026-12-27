@@ -1231,8 +1231,9 @@ fn pack_recipe_keeps_shape_pool_frames_valid() -> Result[(), String] {
         map.insert(mut annex_of, item.annex.hash, clone(item.annex_bytes))
     }
     let raw = sc_encode_recipe(clone(fixture.recipe))
-    let packed = result
-        .unwrap(pack_recipe(raw, body_of, annex_of, 1, sc_control_limits(), 1, no_threads))
+    let limits = sc_control_limits()
+    let plan = result.unwrap(plan_packs(take raw, 1, limits))
+    let packed = result.unwrap(pack_recipe(plan, [], body_of, annex_of, limits, 1, no_threads))
     assert(list.is_empty(packed.loose) && list.len(packed.packs) == list.len(fixture.items))
     for item in packed.packs {
         let mut d = debit(sc_control_limits(), [0; 32])
@@ -1265,8 +1266,6 @@ fn sc_loose_body(raw: Bytes) -> Bytes {
     fail("shape row holds no name")
 }
 
-// Packs are cut by the bodies they hold, so neither the number of threads nor a
-// body left loose among them may move a cut from where one reader would put it.
 fn in_turn(n: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
     let mut out: List[Bytes] = []
     for w in 0u64 .. n {
@@ -1275,8 +1274,55 @@ fn in_turn(n: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
     Some(take out)
 }
 
+fn sc_leading_bits(hash: Inline[u8, 32], bits: u64) -> String {
+    let mut text = ""
+    for i in 0u64 .. bits {
+        let shift: u8 = int.narrow(7 - i % 8)
+        string.push(
+            mut text,
+            if hash[i / 8] >> shift & 1 == 1 {
+                "1"
+            } else {
+                "0"
+            },
+        )
+    }
+    take text
+}
+
+// `next` packed with the packs of `held` it can use, which must be what it packs to alone.
+// Returns how many it could use.
+fn sc_repacked(
+    held: PackedRecipe,
+    next: PackPlan,
+    bodies: Map[Inline[u8, 32], Bytes],
+    annexes: Map[Inline[u8, 32], Bytes],
+    limits: Limits,
+) -> u64 {
+    let alone = result.unwrap(pack_recipe(next, [], bodies, annexes, limits, 1, no_threads))
+    let mut had: List[Option[PackPart]] = []
+    let mut used = 0u64
+    for key in next.keys {
+        let mut found: Option[PackPart] = None
+        for (at, part) in held.made {
+            if at == key {
+                found = Some(clone(part))
+                used += 1
+            }
+        }
+        list.push(mut had, take found)
+    }
+    let again = result.unwrap(pack_recipe(next, take had, bodies, annexes, limits, 4, in_turn))
+    assert(again.root == alone.root && again.recipe == alone.recipe)
+    assert(again.packs == alone.packs && list.len(again.loose) == list.len(alone.loose))
+    assert(list.len(again.made) == list.len(next.keys) - used)
+    used
+}
+
+// Packs are cut by the leading bits of the hashes they hold, so neither the number of threads,
+// a body left loose among them, nor a changed body may move a cut.
 @test
-fn packs_are_the_same_on_any_number_of_threads() -> Result[(), String] {
+fn a_changed_body_changes_only_the_packs_that_hold_it() -> Result[(), String] {
     let fixture = sc_chain_fixture(1)
     let raw = sc_encode_recipe(clone(fixture.recipe))
     let rows = view fixture.recipe.bodies
@@ -1288,43 +1334,59 @@ fn packs_are_the_same_on_any_number_of_threads() -> Result[(), String] {
     let left_out: List[List[u64]] = [[], [0], [5, 6, 20], [39]]
     for loose in left_out {
         let mut bodies: Map[Inline[u8, 32], Bytes] = map.new()
+        let mut total = 0u64
         for item in fixture.items {
             map.insert(mut bodies, item.body.hash, clone(item.body_bytes))
+            total += item.body.len
         }
         for i in loose {
             let hash = rows[i].body.hash
             let body = sc_loose_body(option.unwrap(map.get(bodies, hash)))
             map.insert(mut bodies, hash, take body)
         }
-        for size in [1u64, 4 * rows[0].body.len, 9 * rows[0].body.len + 1, limits.object_bytes] {
-            let one = result.unwrap(pack_recipe(raw, bodies, annexes, size, limits, 1, no_threads))
+        for bits in [0u64, 2u64, 3u64] {
+            let plan = result.unwrap(plan_packs(clone(raw), total >> bits, limits))
+            let one = result.unwrap(pack_recipe(plan, [], bodies, annexes, limits, 1, no_threads))
             for workers in [1u64, 4u64, 16u64] {
                 let many = result
-                    .unwrap(pack_recipe(raw, bodies, annexes, size, limits, workers, in_turn))
+                    .unwrap(pack_recipe(plan, [], bodies, annexes, limits, workers, in_turn))
                 assert(many.root == one.root && many.recipe == one.recipe)
                 assert(many.packs == one.packs && list.len(many.loose) == list.len(loose))
             }
             let mut d = debit(limits, one.root)
             let packed = result.unwrap(decode_recipe(one.recipe, mut d))
-            let mut held = 0u64
-            let mut pack = 0u64
-            let mut packs = 0u64
+            let mut of: Map[String, u64] = map.new()
             for i in 0u64 .. list.len(rows) {
-                let of = packed.bodies[i].pack
-                assert((of == 0) == list.contains(loose, i))
-                if of == 0 {
-                    continue
+                let pack = packed.bodies[i].pack
+                assert((pack == 0) == list.contains(loose, i))
+                if pack != 0 {
+                    let range = sc_leading_bits(rows[i].body.hash, bits)
+                    match map.get(of, range) {
+                        Some(held) => assert(held == pack),
+                        None => (),
+                    }
+                    map.insert(mut of, take range, pack)
                 }
-                if of != pack {
-                    assert(packs == 0 || held >= size)
-                    held = 0
-                    pack = of
-                    packs += 1
-                }
-                assert(held < size)
-                held += rows[i].body.len
             }
-            assert(packs == list.len(one.packs))
+            assert(map.len(of) == list.len(one.packs))
+            for k in [0u64, 11u64, 39u64] {
+                let mut recipe = clone(fixture.recipe)
+                let mut hash = rows[k].body.hash
+                let body = clone(option.unwrap(map.get(bodies, hash)))
+                hash[0] = hash[0] ^ 255
+                recipe.bodies[k].body.hash = hash
+                list.sort_stable(
+                    mut recipe.bodies,
+                    fn(a: BodyRef, b: BodyRef) -> Order {
+                        hash_order(a.body.hash, b.body.hash)
+                    },
+                )
+                map.insert(mut bodies, hash, take body)
+                let next = result
+                    .unwrap(plan_packs(sc_encode_recipe(recipe), total >> bits, limits))
+                let used = sc_repacked(one, next, bodies, annexes, limits)
+                assert(used + 2 >= list.len(next.keys))
+            }
         }
     }
     Ok(())
