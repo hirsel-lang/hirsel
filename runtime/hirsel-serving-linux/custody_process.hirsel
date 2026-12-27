@@ -1,6 +1,3 @@
-// "memory.max"
-const memory_max: Inline[u64, 2] = [0x6d2e79726f6d656d, 0x7861]
-
 // "memory.events"
 const memory_events: Inline[u64, 2] = [0x652e79726f6d656d, 0x73746e6576]
 
@@ -14,7 +11,7 @@ fn oom_count(group: u64) -> u64 noalloc {
     let mut count = 0xffffffff
     if !bad(fd) {
         rt.zero(data, 1024)
-        let n = rt.syscall(17, fd, data, 1023, 0)
+        let n = os_read_at(fd, data, 1023, 0)
         close_fd(fd)
         let mut p = data
         while !bad(n) && p < data + n {
@@ -35,15 +32,14 @@ fn end_node(s: u64, node: u64, out: u64) -> bool noalloc {
     let info = rt.stack_alloc(bytes[ServingSignal], 8)
     let root = rt.borrow(ServingSession, s).root
     let group = rt.borrow(ServingChild, node).group
-    let mut ok = true
+    let mut ok = child_group_stop(node, root)
     let mut oom = 0xffffffff
     if root != 0 {
-        ok = linux_group_stop(group)
         oom = oom_count(group)
     }
     ok = ok
         && wait_event(rt.u64(rt.borrow(ServingChild, node).pidfd), 1, 1000)
-        && hirsel_core_host_reap(rt.u64(rt.borrow(ServingChild, node).pidfd), info, 1) == 0
+        && child_reap(node, info, 1) == 0
         && rt.u64(rt.borrow(ServingSignal, info).pid) == rt.borrow(ServingChild, node).pid
     close_fd(rt.u64(rt.borrow(ServingChild, node).pidfd))
     if rt.borrow(CustodyNode, node).front != 0 {
@@ -52,7 +48,7 @@ fn end_node(s: u64, node: u64, out: u64) -> bool noalloc {
     channel_free(node_channel(node))
     if root != 0 {
         close_fd(group)
-        ok = ok && rt.syscall(263, root, node + rt.offset_of(CustodyNode, leaf), 512) == 0
+        ok = ok && os_remove_directory(root, node + rt.offset_of(CustodyNode, leaf)) == 0
     }
     rt.store64(
         out + rt.offset_of(CustodyExit, reason),
@@ -73,10 +69,8 @@ fn end_node(s: u64, node: u64, out: u64) -> bool noalloc {
 
 @private_kernel
 fn kill_node(s: u64, node: u64) noalloc {
-    if rt.borrow(ServingSession, s).root != 0 {
-        let killed = linux_group_kill(rt.borrow(ServingChild, node).group)
-    }
-    let sent = rt.syscall(424, rt.u64(rt.borrow(ServingChild, node).pidfd), 9, 0, 0)
+    let killed = child_group_kill(node, rt.borrow(ServingSession, s).root)
+    let sent = child_signal(node, 9)
 }
 
 // Orphans of a workload reparent here. Leave our own children to their pidfds.
@@ -87,7 +81,7 @@ fn reap_orphans(s: u64) noalloc {
     let mut more = true
     while more {
         rt.zero(info, bytes[ServingSignal])
-        let rc = rt.syscall(247, 0, 0, info, 0x1000005, 0)
+        let rc = child_ended(info)
         let pid = rt.u64(rt.borrow(ServingSignal, info).pid)
         more = rc == 0
             && pid != 0
@@ -100,7 +94,7 @@ fn reap_orphans(s: u64) noalloc {
             i = i + 1
         }
         if more {
-            more = rt.syscall(61, pid, 0, 1, 0) == pid
+            more = child_take(pid) == pid
         }
     }
 }
@@ -113,10 +107,10 @@ fn exec_result(node: u64, pipe: u64) -> u64 noalloc {
     rt.store64(word, 0)
     if !wait_event(pipe, 17, 5000) {
         110
-    } else if rt.syscall(0, pipe, word, 8) != 0 {
+    } else if os_read(pipe, word, 8) != 0 {
         rt.load64(word)
     } else {
-        let rc = hirsel_core_host_reap(rt.u64(rt.borrow(ServingChild, node).pidfd), info, 0x1000001)
+        let rc = child_reap(node, info, 0x1000001)
         let entry = rt.borrow_mut(CustodyNode, node)
         entry
             .started = rc == 0
@@ -145,19 +139,6 @@ fn start_code(error: u64) -> u64 noalloc {
     }
 }
 
-// A kernel that does not account for swap has no such file, and no group on it can be limited.
-@private_kernel
-fn refuse_swap(group: u64) -> bool noalloc {
-    let fd = opened(group, rt.global(worker_swap_max), 1)
-    if bad(fd) {
-        fd == 0 - 2
-    } else {
-        let ok = rt.syscall(1, fd, rt.global(worker_none), 1) == 1
-        close_fd(fd)
-        ok
-    }
-}
-
 @private_kernel
 fn spawn_node(
     s: u64,
@@ -174,8 +155,6 @@ fn spawn_node(
     let node = node_at(s, session.count)
     let raw = rt.stack_alloc(8, 8)
     let pair = rt.stack_alloc(bytes[ServingPair], 8)
-    let error = rt.stack_alloc(8, 8)
-    let parent = rt.syscall(39)
     let root = session.root
     let leaf_id = session.next_leaf_id + 1
     session.next_leaf_id = leaf_id
@@ -193,35 +172,18 @@ fn spawn_node(
     entry.started = false
     entry.front = 0
     entry.handover = 0
-    if rt.syscall(293, pair, 0x80000) != 0 {
+    if os_pipe(pair) != 0 {
         24
     } else {
-        let sink = rt.syscall(
-            72,
+        let sink = os_duplicate(
             rt.u64(rt.borrow(ServingPair, pair).second),
-            1030,
             bytes[ServingDescriptors] / bytes[u32],
         )
         close_fd(rt.u64(rt.borrow(ServingPair, pair).second))
         let pid = if bad(sink) {
             0 - 1
         } else {
-            clone_leaf(node, root, leaf, 0)
-        }
-        if pid == 0 {
-            let detached = rt.syscall(112)
-            rt.store64(
-                error,
-                if assembly_kit != 0 && !assembly_confine(cwd, assembly_kit) {
-                    13
-                } else if rt.syscall(81, cwd) != 0 {
-                    2
-                } else {
-                    exec_child(parent, image, argv, env, table)
-                },
-            )
-            let told = rt.syscall(1, sink, error, 8)
-            let done = rt.syscall(231, 127)
+            node_start(node, root, leaf, sink, assembly_kit, image, cwd, argv, env, table)
         }
         if !bad(sink) {
             close_fd(sink)
@@ -229,17 +191,7 @@ fn spawn_node(
         let mut result = 11
         if !bad(pid) {
             session.count = session.count + 1
-            result = if root != 0
-                && rt.load8(limit) != 0
-                && !(
-                    write_control(
-                        rt.borrow(ServingChild, node).group,
-                        rt.global(memory_max),
-                        limit,
-                        length(limit),
-                    )
-                        && (assembly_kit == 0 || refuse_swap(rt.borrow(ServingChild, node).group))
-                ) {
+            result = if !child_limit(node, root, limit, assembly_kit != 0) {
                 no_memory_limit()
             } else {
                 exec_result(node, rt.u64(rt.borrow(ServingPair, pair).first))
@@ -248,33 +200,4 @@ fn spawn_node(
         close_fd(rt.u64(rt.borrow(ServingPair, pair).first))
         result
     }
-}
-
-// Remove workload groups left by a killed host-run. Other names are not ours.
-@private_kernel
-fn recover_workloads(root: u64) -> bool noalloc {
-    let data = rt.stack_alloc(4096, 8)
-    let fd = directory(root, rt.global(here_dir))
-    let mut ok = !bad(fd)
-    let mut more = ok
-    while more {
-        let n = rt.syscall(217, fd, data, 4096)
-        more = n != 0
-        if n > 4096 {
-            ok = false
-            more = false
-        }
-        let mut at = 0
-        while more && at < n {
-            let name = data + at + bytes[ServingDirent]
-            if rt.load8(name) == 119 && length(name) == 17 {
-                ok = recover(root, name) && ok
-            }
-            at = at + rt.load16(data + at + rt.offset_of(ServingDirent, length))
-        }
-    }
-    if !bad(fd) {
-        close_fd(fd)
-    }
-    ok && recover(root, rt.global(workloads_leaf))
 }
