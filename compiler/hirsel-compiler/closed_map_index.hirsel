@@ -1,0 +1,771 @@
+// The lookup index of a recipe's map: hashing, probing, placing and erasing,
+// as docs/implementation/map-index.md states them. A recipe's map hashes with
+// the run's strong key from its first entry, so its probe needs no cap.
+const MAP_FIND: u32 = 4
+
+const MAP_ADMIT: u32 = 5
+
+const MAP_ERASE: u32 = 6
+
+const MAP_HASH: u32 = 7
+
+const PROBE_WALK: u32 = 8
+
+const LIVE_BIT: u64 = 0x0100000000000000
+
+const HIGH_BITS: u64 = 0x8080808080808080
+
+const LOW_BITS: u64 = 0x7f7f7f7f7f7f7f7f
+
+const NO_ENTRY: u64 = 18446744073709551615
+
+type MapGroups: plain {
+    shown: u32,
+    len: u32,
+    stride: u32,
+    wide: u32,
+    mask: u32,
+}
+
+// Words of a key not yet hashed. `word` holds `bits` of the next one.
+type KeyStream: plain {
+    total: u32,
+    word: u32,
+    bits: u64,
+}
+
+fn map_members(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    mut names: List[String],
+) -> Result[(), String] {
+    let Some(unit) = map_unit(m) else {
+        return Ok(())
+    }
+    for i in types.FIRST_COMPOSITE .. list.len(c.tys) {
+        let t: u32 = ir.narrow(i)
+        let Some(ml) = ir.map_get(ids.map_entries, t) else {
+            continue
+        }
+        let hashed = hashed_member(c, ml.key_ty)
+        for (
+            walk,
+            name,
+        ) in [
+            (MAP_FIND, "$find"),
+            (MAP_ADMIT, "$admit"),
+            (MAP_ERASE, "$erase"),
+            (MAP_HASH, "$hash"),
+        ] {
+            if walk == MAP_HASH && !hashed {
+                continue
+            }
+            let row = (walk, t)
+            ir.map_insert(mut ids.walks, row, ir.narrow(list.len(names)))
+            ir.push(mut ids.walked, row)
+            ir.push(mut names, check.unit_definition(m, unit, name)?)
+        }
+    }
+    Ok(())
+}
+
+fn map_unit(m: source.syntax.Module) -> Option[u32] {
+    for i in 0u64 .. list.len(m.units) {
+        let unit = view m.units[i]
+        if unit.package == check.CORE_PACKAGE
+            && list.len(unit.module) == 1
+            && (unit.module[0] == "map" || unit.module[0] == "<map>") {
+            return Some(ir.narrow(i))
+        }
+    }
+    None
+}
+
+fn map_walk(walk: u32) -> bool {
+    walk >= MAP_FIND && walk <= MAP_HASH
+}
+
+fn hashed_member(c: check.Checked, key_ty: u32) -> bool {
+    !empty_type(key_ty)
+        && !types.is_integer(key_ty)
+        && key_ty != types.BOOL
+        && key_ty != types.CHAR
+        && key_ty != types.UNIQUE
+        && key_ty != types.STRING
+        && !octets(c, key_ty)
+}
+
+fn map_signature(c: check.Checked, walk: u32, t: u32) -> check.Signature {
+    let key_ty = if let types.MapOf(k: k, v: _) = c.tys[int.widen(t)] {
+        k
+    } else {
+        types.UNIT
+    }
+    let plain = source.syntax.PLAIN
+    let edited = source.syntax.MUT
+    if walk == MAP_FIND {
+        return check.Signature(
+            params: [t, key_ty, types.U64],
+            modes: [plain, plain, plain],
+            result: types.U64,
+        )
+    }
+    if walk == MAP_ADMIT {
+        return check.Signature(params: [t, types.U64], modes: [edited, plain], result: types.UNIT)
+    }
+    if walk == MAP_ERASE {
+        return check.Signature(
+            params: [t, types.U64, types.U64],
+            modes: [edited, plain, plain],
+            result: types.UNIT,
+        )
+    }
+    check.Signature(params: [key_ty], modes: [plain], result: types.U64)
+}
+
+// The body of a map member. Its caller took the operation's step.
+fn map_member_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    walk: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    let Some(ml) = ir.map_get(ids.map_entries, t) else {
+        return Error(Layout(t))
+    }
+    if walk == MAP_HASH {
+        return key_hash(m, c, ids, mut w, ml.key_ty, w.locals[0])
+    }
+    let base = declared_place(mut w, 1, w.locals[0], ml.row)
+    if walk == MAP_FIND {
+        let key_place = key_place_of(c, ids, mut w, ml.key_ty, w.locals[1])?
+        return probe_entry(m, c, ids, mut w, ml, base, key_place, w.locals[2])
+    }
+    if walk == MAP_ADMIT {
+        admit_entry(m, c, ids, mut w, t, base, ml, w.locals[1])?
+    } else {
+        erase_entry(mut w, base, w.locals[1], w.locals[2])?
+    }
+    Ok(check.NONE)
+}
+
+fn map_member(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    walk: u32,
+    t: u32,
+    values: List[u32],
+) -> Result[Option[u32], Issue] {
+    let Some(n) = ir.map_get(ids.walks, (walk, t)) else {
+        return Ok(None)
+    }
+    let member = ir.dup(n)
+    let sig = map_signature(c, walk, t)
+    let at = emit_call(c, ids, mut w, 0, member, member, sig, values, check.NONE, check.NONE)?
+    Ok(Some(at))
+}
+
+// The hash of the key an operation was given.
+fn map_hash(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    map_ty: u32,
+    ml: MapLayout,
+    key: u32,
+) -> Result[u32, Issue] {
+    if let Some(p) = map_member(c, ids, mut w, MAP_HASH, map_ty, [key])? {
+        return Ok(p)
+    }
+    key_hash(m, c, ids, mut w, ml.key_ty, key)
+}
+
+// The entry that holds the key, or NO_ENTRY.
+fn map_find(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    map_ty: u32,
+    ml: MapLayout,
+    base: u32,
+    key: u32,
+    key_place: u32,
+    p: u32,
+) -> Result[u32, Issue] {
+    let at = address_of(mut w, base, ml.row)
+    if let Some(found) = map_member(c, ids, mut w, MAP_FIND, map_ty, [at, key, p])? {
+        return Ok(found)
+    }
+    probe_entry(m, c, ids, mut w, ml, base, key_place, p)
+}
+
+// Make room for one entry and index it at the current length, where the
+// caller pushes it next. Everything that can fail runs before the first change.
+fn map_admit(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    map_ty: u32,
+    ml: MapLayout,
+    base: u32,
+    p: u32,
+) -> Result[(), Issue] {
+    let at = address_of(mut w, base, ml.row)
+    if option.is_some(map_member(c, ids, mut w, MAP_ADMIT, map_ty, [at, p])?) {
+        return Ok(())
+    }
+    admit_entry(m, c, ids, mut w, map_ty, base, ml, p)
+}
+
+fn map_erase(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    map_ty: u32,
+    ml: MapLayout,
+    base: u32,
+    meta: u32,
+    idx: u32,
+) -> Result[(), Issue] {
+    let at = address_of(mut w, base, ml.row)
+    if option.is_some(map_member(c, ids, mut w, MAP_ERASE, map_ty, [at, meta, idx])?) {
+        return Ok(())
+    }
+    erase_entry(mut w, base, meta, idx)
+}
+
+fn live_meta(mut w: Writer, p: u32) -> Result[u32, Issue] {
+    let bit = literal(mut w, types.U64, LIVE_BIT)?
+    binary(mut w, source.syntax.BIT_OR, types.U64, p, bit)
+}
+
+fn strong_word(ids: Indices, mut w: Writer, word: u32) -> Result[u32, Issue] {
+    let out = register(mut w, types.U64)?
+    if ids.normal {
+        word_op(mut w, 62, [word], [out])
+    } else {
+        emit_primitive(mut w, 19, signature_id(w, ids, ids.release + 1), [word], [out], None)
+    }
+    Ok(out)
+}
+
+fn strong_bytes(ids: Indices, mut w: Writer, at: u32) -> Result[u32, Issue] {
+    let data = map_data_pointer(mut w, at, ids.storage, false)
+    let len = header_word(mut w, at, 1)?
+    let out = register(mut w, types.U64)?
+    if ids.normal {
+        ptr_runtime_call(mut w, 63, ids.storage, 0, 0, [data, len], [out])
+        return Ok(out)
+    }
+    let number = digest_place(ids, 63, ids.storage, 0, 0)
+    if number == list.len(ids.digests) {
+        return Error(Layout(ids.storage))
+    }
+    let row = ids.static_string + ir.narrow::[u64, u32](list.len(ids.raw_text) + number)
+    emit_primitive(mut w, 20, signature_id(w, ids, row), [data, len], [out], None)
+    Ok(out)
+}
+
+fn key_hash(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    key: u32,
+) -> Result[u32, Issue] {
+    if empty_type(t) {
+        let zero = literal(mut w, types.U64, 0)?
+        return strong_word(ids, mut w, zero)
+    }
+    if types.is_integer(t) || t == types.BOOL || t == types.CHAR || t == types.UNIQUE {
+        let word = hash_scalar_u64(mut w, t, key)?
+        return strong_word(ids, mut w, word)
+    }
+    let a = key_place_of(c, ids, mut w, t, key)?
+    if t == types.STRING || octets(c, t) {
+        return strong_bytes(ids, mut w, a)
+    }
+    stream_hash(m, c, ids, mut w, t, a)
+}
+
+fn stream_hash(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    a: u32,
+) -> Result[u32, Issue] {
+    let total = slot(mut w, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    write(mut w, total, zero)
+    let mut s = KeyStream(total: total, word: check.NONE, bits: 0)
+    walk_hash(m, c, ids, mut w, t, a, mut s)?
+    flush_word(ids, mut w, mut s)?
+    read(mut w, total, types.U64)
+}
+
+// Narrow parts share a word while the next one fits. Which parts share is the
+// type's own shape, so two keys of one type never line up differently.
+fn hash_part(
+    ids: Indices,
+    mut w: Writer,
+    mut s: KeyStream,
+    word: u32,
+    bits: u64,
+) -> Result[(), Issue] {
+    if s.word != check.NONE && s.bits + bits <= 64 {
+        let by = literal(mut w, types.U64, s.bits)?
+        let moved = binary(mut w, source.syntax.SHL, types.U64, word, by)?
+        s.word = binary(mut w, source.syntax.BIT_OR, types.U64, s.word, moved)?
+        s.bits += bits
+        return Ok(())
+    }
+    flush_word(ids, mut w, mut s)?
+    s.word = word
+    s.bits = bits
+    Ok(())
+}
+
+fn flush_word(ids: Indices, mut w: Writer, mut s: KeyStream) -> Result[(), Issue] {
+    if s.word == check.NONE {
+        return Ok(())
+    }
+    let cur = read(mut w, s.total, types.U64)?
+    let mixed = binary(mut w, source.syntax.BIT_XOR, types.U64, cur, s.word)?
+    let next = strong_word(ids, mut w, mixed)?
+    write(mut w, s.total, next)
+    s.word = check.NONE
+    s.bits = 0
+    Ok(())
+}
+
+// A map that holds storage has at least one group, and a group is 16 times 5 or
+// 9 bytes, so the length of the groups alone gives their number and width.
+fn map_groups(mut w: Writer, base: u32) -> Result[MapGroups, Issue] {
+    let shown = declared_slot(mut w, 0, 24)
+    emit_inst(mut w, source.closed_ops.CarrierInit(shown, source.closed_ops.CarrierMapGroups(base)))
+    let len = header_word(mut w, shown, 1)?
+    let four = literal(mut w, types.U64, 4)?
+    let units = binary(mut w, source.syntax.SHR, types.U64, len, four)?
+    let zero = literal(mut w, types.U64, 0)?
+    let (negated, _) = arithmetic(mut w, 1, zero, units, false)?
+    let count = binary(mut w, source.syntax.BIT_AND, types.U64, units, negated)?
+    let one = literal(mut w, types.U64, 1)?
+    let (mask, _) = arithmetic(mut w, 1, count, one, false)?
+    let eighty = literal(mut w, types.U64, 80)?
+    let (narrow, _) = arithmetic(mut w, 2, count, eighty, false)?
+    let wide = binary(mut w, source.syntax.NE, types.U64, narrow, len)?
+    let stride = slot(mut w, types.U64)?
+    write(mut w, stride, eighty)
+    let widened = block(mut w)
+    let ready = block(mut w)
+    split(mut w, wide, widened, ready)
+    start(mut w, widened, 0)
+    let larger = literal(mut w, types.U64, 144)?
+    write(mut w, stride, larger)
+    jump_to(mut w, ready)
+    let step = read(mut w, stride, types.U64)?
+    Ok(MapGroups(shown: shown, len: len, stride: step, wide: wide, mask: mask))
+}
+
+// Where group `g` starts, and its 16 control bytes as two words.
+fn group_words(mut w: Writer, v: MapGroups, g: u32) -> Result[(u32, u32, u32), Issue] {
+    let (at, _) = arithmetic(mut w, 2, g, v.stride, false)?
+    let sixteen = literal(mut w, types.U64, 16)?
+    let _ = held_end(mut w, at, sixteen, v.len)?
+    let first = word_at(mut w, v.shown, at, types.U64)?
+    let lo = read(mut w, first, types.U64)?
+    let eight = literal(mut w, types.U64, 8)?
+    let half = binary(mut w, source.syntax.ADD, types.U64, at, eight)?
+    let second = word_at(mut w, v.shown, half, types.U64)?
+    let hi = read(mut w, second, types.U64)?
+    Ok((at, lo, hi))
+}
+
+// The high bit of every byte of `word` that equals the pattern's byte.
+fn equal_bytes(mut w: Writer, word: u32, pattern: u32) -> Result[u32, Issue] {
+    let x = binary(mut w, source.syntax.BIT_XOR, types.U64, word, pattern)?
+    let low = literal(mut w, types.U64, LOW_BITS)?
+    let kept = binary(mut w, source.syntax.BIT_AND, types.U64, x, low)?
+    let (carried, _) = arithmetic(mut w, 0, kept, low, false)?
+    let any = binary(mut w, source.syntax.BIT_OR, types.U64, carried, x)?
+    let high = literal(mut w, types.U64, HIGH_BITS)?
+    let set = binary(mut w, source.syntax.BIT_AND, types.U64, any, high)?
+    binary(mut w, source.syntax.BIT_XOR, types.U64, set, high)
+}
+
+// EMPTY is the one control byte with both of its top bits set.
+fn has_empty(mut w: Writer, lo: u32, hi: u32) -> Result[u32, Issue] {
+    let a = empty_bytes(mut w, lo)?
+    let b = empty_bytes(mut w, hi)?
+    let both = binary(mut w, source.syntax.BIT_OR, types.U64, a, b)?
+    let zero = literal(mut w, types.U64, 0)?
+    binary(mut w, source.syntax.NE, types.U64, both, zero)
+}
+
+fn empty_bytes(mut w: Writer, word: u32) -> Result[u32, Issue] {
+    let one = literal(mut w, types.U64, 1)?
+    let moved = binary(mut w, source.syntax.SHL, types.U64, word, one)?
+    let both = binary(mut w, source.syntax.BIT_AND, types.U64, word, moved)?
+    let high = literal(mut w, types.U64, HIGH_BITS)?
+    binary(mut w, source.syntax.BIT_AND, types.U64, both, high)
+}
+
+// One word for a group's 16 buckets: bit 0 of byte `b` for bucket `b`, and bit 1 for `b + 8`.
+fn bucket_set(mut w: Writer, lo: u32, hi: u32) -> Result[u32, Issue] {
+    let seven = literal(mut w, types.U64, 7)?
+    let six = literal(mut w, types.U64, 6)?
+    let a = binary(mut w, source.syntax.SHR, types.U64, lo, seven)?
+    let b = binary(mut w, source.syntax.SHR, types.U64, hi, six)?
+    binary(mut w, source.syntax.BIT_OR, types.U64, a, b)
+}
+
+fn first_bucket(mut w: Writer, set: u32) -> Result[u32, Issue] {
+    let bit = register(mut w, types.U64)?
+    emit_inst(mut w, source.closed_ops.ScalarUnary(bit, 8, set))
+    let three = literal(mut w, types.U64, 3)?
+    let one = literal(mut w, types.U64, 1)?
+    let byte = binary(mut w, source.syntax.SHR, types.U64, bit, three)?
+    let half = binary(mut w, source.syntax.BIT_AND, types.U64, bit, one)?
+    let above = binary(mut w, source.syntax.SHL, types.U64, half, three)?
+    binary(mut w, source.syntax.BIT_OR, types.U64, byte, above)
+}
+
+// Read or, given `idx`, write the entry number of bucket `b` in the group at `at`.
+fn bucket_entry(
+    mut w: Writer,
+    v: MapGroups,
+    at: u32,
+    b: u32,
+    idx: Option[u32],
+) -> Result[u32, Issue] {
+    let out = slot(mut w, types.U64)?
+    let narrow = block(mut w)
+    let wide = block(mut w)
+    let done = block(mut w)
+    split(mut w, v.wide, wide, narrow)
+    for (
+        here,
+        lane,
+        shift,
+        width,
+    ) in [(narrow, types.U32, 2u64, 4u64), (wide, types.U64, 3u64, 8u64)] {
+        start(mut w, here, 0)
+        let by = literal(mut w, types.U64, shift)?
+        let offset = binary(mut w, source.syntax.SHL, types.U64, b, by)?
+        let sixteen = literal(mut w, types.U64, 16)?
+        let (from, _) = arithmetic(mut w, 0, at, sixteen, false)?
+        let (place_of, _) = arithmetic(mut w, 0, from, offset, false)?
+        let size = literal(mut w, types.U64, width)?
+        let _ = held_end(mut w, place_of, size, v.len)?
+        let cell = word_at(mut w, v.shown, place_of, lane)?
+        if let Some(value) = idx {
+            let held = if lane == types.U64 {
+                value
+            } else {
+                let cut = register(mut w, types.U32)?
+                emit_inst(mut w, source.closed_ops.Convert(cut, None, value, 1))
+                cut
+            }
+            write(mut w, cell, held)
+        } else {
+            let held = read(mut w, cell, lane)?
+            let word = widen_unsigned(mut w, held, lane, types.U64)?
+            write(mut w, out, word)
+        }
+        jump(mut w, done)
+    }
+    start(mut w, done, 0)
+    if option.is_some(idx) {
+        return Ok(check.NONE)
+    }
+    read(mut w, out, types.U64)
+}
+
+fn write_control(mut w: Writer, v: MapGroups, at: u32, b: u32, value: u32) -> Result[(), Issue] {
+    let (place_of, _) = arithmetic(mut w, 0, at, b, false)?
+    let one = literal(mut w, types.U64, 1)?
+    let _ = held_end(mut w, place_of, one, v.len)?
+    let cell = word_at(mut w, v.shown, place_of, types.U8)?
+    write(mut w, cell, value)
+    Ok(())
+}
+
+fn hash_tag(mut w: Writer, p: u32) -> Result[u32, Issue] {
+    let by = literal(mut w, types.U64, 57)?
+    binary(mut w, source.syntax.SHR, types.U64, p, by)
+}
+
+fn tag_pattern(mut w: Writer, tag: u32) -> Result[u32, Issue] {
+    let ones = literal(mut w, types.U64, 0x0101010101010101)?
+    let (pattern, _) = arithmetic(mut w, 2, tag, ones, false)?
+    Ok(pattern)
+}
+
+// The next group of a probe sequence: g(i+1) = g(i) + i + 1.
+fn next_group(mut w: Writer, v: MapGroups, group: u32, turn: u32) -> Result[(), Issue] {
+    let i = read(mut w, turn, types.U64)?
+    let one = literal(mut w, types.U64, 1)?
+    let (next, _) = arithmetic(mut w, 0, i, one, false)?
+    write(mut w, turn, next)
+    let g = read(mut w, group, types.U64)?
+    let (sum, _) = arithmetic(mut w, 0, g, next, false)?
+    let to = binary(mut w, source.syntax.BIT_AND, types.U64, sum, v.mask)?
+    write(mut w, group, to)
+    Ok(())
+}
+
+fn first_group(mut w: Writer, v: MapGroups, p: u32) -> Result[(u32, u32), Issue] {
+    let group = slot(mut w, types.U64)?
+    let home = binary(mut w, source.syntax.BIT_AND, types.U64, p, v.mask)?
+    write(mut w, group, home)
+    let turn = slot(mut w, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    write(mut w, turn, zero)
+    Ok((group, turn))
+}
+
+fn stores_entries(mut w: Writer, base: u32) -> Result[u32, Issue] {
+    let cap = header_word(mut w, base, 2)?
+    let zero = literal(mut w, types.U64, 0)?
+    binary(mut w, source.syntax.NE, types.U64, cap, zero)
+}
+
+fn probe_entry(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ml: MapLayout,
+    base: u32,
+    key_place: u32,
+    p: u32,
+) -> Result[u32, Issue] {
+    let metered = w.metered
+    let probing = w.probing
+    w.metered = false
+    w.probing = true
+    let found = slot(mut w, types.U64)?
+    let none = literal(mut w, types.U64, NO_ENTRY)?
+    write(mut w, found, none)
+    let stored = stores_entries(mut w, base)?
+    let begin = block(mut w)
+    let head = block(mut w)
+    let scan = block(mut w)
+    let pick = block(mut w)
+    let known = block(mut w)
+    let compare = block(mut w)
+    let hit = block(mut w)
+    let spent = block(mut w)
+    let onward = block(mut w)
+    let done = block(mut w)
+    split(mut w, stored, begin, done)
+    start(mut w, begin, 0)
+    let v = map_groups(mut w, base)?
+    let slots = header_word(mut w, base, 1)?
+    let tag = hash_tag(mut w, p)?
+    let pattern = tag_pattern(mut w, tag)?
+    let wanted = live_meta(mut w, p)?
+    let (group, turn) = first_group(mut w, v, p)?
+    let left = slot(mut w, types.U64)?
+    jump_to(mut w, head)
+    let g = read(mut w, group, types.U64)?
+    let (at, lo, hi) = group_words(mut w, v, g)?
+    let same_lo = equal_bytes(mut w, lo, pattern)?
+    let same_hi = equal_bytes(mut w, hi, pattern)?
+    let hits = bucket_set(mut w, same_lo, same_hi)?
+    write(mut w, left, hits)
+    jump_to(mut w, scan)
+    let set = read(mut w, left, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    let some = binary(mut w, source.syntax.NE, types.U64, set, zero)?
+    split(mut w, some, pick, spent)
+    start(mut w, pick, 0)
+    let one = literal(mut w, types.U64, 1)?
+    let (below, _) = arithmetic(mut w, 1, set, one, false)?
+    let rest = binary(mut w, source.syntax.BIT_AND, types.U64, set, below)?
+    write(mut w, left, rest)
+    let b = first_bucket(mut w, set)?
+    let idx = bucket_entry(mut w, v, at, b, None)?
+    let inside = binary(mut w, source.syntax.LT, types.U64, idx, slots)?
+    split(mut w, inside, known, scan)
+    start(mut w, known, 0)
+    let entry = map_entry_place(mut w, base, idx, ml.entry_row)
+    let meta_at = field_place(c, ids, mut w, entry, 0, 0, types.U64)?
+    let meta = read(mut w, meta_at, types.U64)?
+    let alike = binary(mut w, source.syntax.EQ, types.U64, meta, wanted)?
+    split(mut w, alike, compare, scan)
+    start(mut w, compare, 0)
+    let entry_key = field_place(c, ids, mut w, entry, 0, 1, ml.key_ty)?
+    let matched = keys_equal(m, c, ids, mut w, ml.key_ty, entry_key, key_place)?
+    split(mut w, matched, hit, scan)
+    start(mut w, hit, 0)
+    write(mut w, found, idx)
+    jump(mut w, done)
+    start(mut w, spent, 0)
+    let ends = has_empty(mut w, lo, hi)?
+    split(mut w, ends, done, onward)
+    start(mut w, onward, 0)
+    next_group(mut w, v, group, turn)?
+    jump(mut w, head)
+    start(mut w, done, 0)
+    w.metered = metered
+    w.probing = probing
+    read(mut w, found, types.U64)
+}
+
+fn admit_entry(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    map_ty: u32,
+    base: u32,
+    ml: MapLayout,
+    p: u32,
+) -> Result[(), Issue] {
+    let slots = header_word(mut w, base, 1)?
+    let cap = header_word(mut w, base, 2)?
+    let full = binary(mut w, source.syntax.EQ, types.U64, slots, cap)?
+    let grow = block(mut w)
+    let ready = block(mut w)
+    split(mut w, full, grow, ready)
+    start(mut w, grow, 0)
+    let one = literal(mut w, types.U64, 1)?
+    let at = source.syntax.ExprId(index: check.NONE)
+    map_make_room(m, c, ids, mut w, at, map_ty, base, ml, slots, cap, one, check.NONE)?
+    jump_to(mut w, ready)
+    let next = header_word(mut w, base, 1)?
+    place_entry(mut w, base, p, next)
+}
+
+// Index entry `idx` under `p`. The map holds storage, and never as many buckets
+// in use as it has.
+fn place_entry(mut w: Writer, base: u32, p: u32, idx: u32) -> Result[(), Issue] {
+    let v = map_groups(mut w, base)?
+    let (group, turn) = first_group(mut w, v, p)?
+    let head = block(mut w)
+    let vacant = block(mut w)
+    let onward = block(mut w)
+    jump_to(mut w, head)
+    let g = read(mut w, group, types.U64)?
+    let (at, lo, hi) = group_words(mut w, v, g)?
+    let high = literal(mut w, types.U64, HIGH_BITS)?
+    let open_lo = binary(mut w, source.syntax.BIT_AND, types.U64, lo, high)?
+    let open_hi = binary(mut w, source.syntax.BIT_AND, types.U64, hi, high)?
+    let open = bucket_set(mut w, open_lo, open_hi)?
+    let zero = literal(mut w, types.U64, 0)?
+    let some = binary(mut w, source.syntax.NE, types.U64, open, zero)?
+    split(mut w, some, vacant, onward)
+    start(mut w, onward, 0)
+    next_group(mut w, v, group, turn)?
+    jump(mut w, head)
+    start(mut w, vacant, 0)
+    let b = first_bucket(mut w, open)?
+    let tag = hash_tag(mut w, p)?
+    let byte = register(mut w, types.U8)?
+    emit_inst(mut w, source.closed_ops.Convert(byte, None, tag, 1))
+    write_control(mut w, v, at, b, byte)?
+    let _ = bucket_entry(mut w, v, at, b, Some(idx))?
+    Ok(())
+}
+
+// Forget the bucket of entry `idx`, whose live meta word is `meta`. The bit
+// that marks it live is above every group number and below the tag.
+fn erase_entry(mut w: Writer, base: u32, meta: u32, idx: u32) -> Result[(), Issue] {
+    let stored = stores_entries(mut w, base)?
+    let begin = block(mut w)
+    let head = block(mut w)
+    let scan = block(mut w)
+    let pick = block(mut w)
+    let hit = block(mut w)
+    let spent = block(mut w)
+    let onward = block(mut w)
+    let done = block(mut w)
+    split(mut w, stored, begin, done)
+    start(mut w, begin, 0)
+    let v = map_groups(mut w, base)?
+    let tag = hash_tag(mut w, meta)?
+    let pattern = tag_pattern(mut w, tag)?
+    let (group, turn) = first_group(mut w, v, meta)?
+    let left = slot(mut w, types.U64)?
+    jump_to(mut w, head)
+    let g = read(mut w, group, types.U64)?
+    let (at, lo, hi) = group_words(mut w, v, g)?
+    let same_lo = equal_bytes(mut w, lo, pattern)?
+    let same_hi = equal_bytes(mut w, hi, pattern)?
+    let hits = bucket_set(mut w, same_lo, same_hi)?
+    write(mut w, left, hits)
+    jump_to(mut w, scan)
+    let set = read(mut w, left, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    let some = binary(mut w, source.syntax.NE, types.U64, set, zero)?
+    split(mut w, some, pick, spent)
+    start(mut w, pick, 0)
+    let one = literal(mut w, types.U64, 1)?
+    let (below, _) = arithmetic(mut w, 1, set, one, false)?
+    let rest = binary(mut w, source.syntax.BIT_AND, types.U64, set, below)?
+    write(mut w, left, rest)
+    let b = first_bucket(mut w, set)?
+    let held = bucket_entry(mut w, v, at, b, None)?
+    let same = binary(mut w, source.syntax.EQ, types.U64, held, idx)?
+    split(mut w, same, hit, scan)
+    start(mut w, hit, 0)
+    let ended = has_empty(mut w, lo, hi)?
+    let empty = block(mut w)
+    let deleted = block(mut w)
+    split(mut w, ended, empty, deleted)
+    for (here, control) in [(empty, 0xffu64), (deleted, 0x80u64)] {
+        start(mut w, here, 0)
+        let byte = literal(mut w, types.U8, control)?
+        write_control(mut w, v, at, b, byte)?
+        jump(mut w, done)
+    }
+    start(mut w, spent, 0)
+    let ends = has_empty(mut w, lo, hi)?
+    split(mut w, ends, done, onward)
+    start(mut w, onward, 0)
+    next_group(mut w, v, group, turn)?
+    jump(mut w, head)
+    start(mut w, done, 0)
+    Ok(())
+}
+
+// Mark every bucket of the storage at `base` EMPTY.
+fn clear_index(mut w: Writer, base: u32) -> Result[(), Issue] {
+    let v = map_groups(mut w, base)?
+    let cursor = slot(mut w, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    write(mut w, cursor, zero)
+    let empty = literal(mut w, types.U64, NO_ENTRY)?
+    let head = block(mut w)
+    let body = block(mut w)
+    let done = block(mut w)
+    jump_to(mut w, head)
+    let at = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, at, v.len)?
+    split(mut w, more, body, done)
+    start(mut w, body, 0)
+    let sixteen = literal(mut w, types.U64, 16)?
+    let _ = held_end(mut w, at, sixteen, v.len)?
+    let first = word_at(mut w, v.shown, at, types.U64)?
+    write(mut w, first, empty)
+    let eight = literal(mut w, types.U64, 8)?
+    let half = binary(mut w, source.syntax.ADD, types.U64, at, eight)?
+    let second = word_at(mut w, v.shown, half, types.U64)?
+    write(mut w, second, empty)
+    let (next, _) = arithmetic(mut w, 0, at, v.stride, false)?
+    write(mut w, cursor, next)
+    jump(mut w, head)
+    start(mut w, done, 0)
+    Ok(())
+}

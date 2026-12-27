@@ -98,6 +98,29 @@ strong from its first index, and its code is specialized straight to strong plac
 fast operation and no mode test. A Map of a word-class or byte-class key type gets a fast first
 index unless it is strong-empty.
 
+**Packed recipes** ([PROG-10](../spec/programs.md#prog-10-code-addresses)). The code a recipe
+carries for a Map is strong for every key type, from the first index. It has no fast operation, no
+mode test, no promotion and no strong-empty mark, so `data` is 0 in every Map with `cap` 0. It
+uses `MapStrongWord` (62) and `MapStrongBytes` (63) and no other hash operation. A Map never
+passes between this code and code with fast placement, so the two agree only on the block's
+layout:
+
+- It neither reads nor writes the header's mask and mode. The length of the groups gives both,
+  because G is a power of two and a stride is 16 × 5 or 16 × 9: G is the lowest set bit of
+  length / 16, and entry indices are `u64` when 80 × G is not the length.
+- p of a word-class key is `MapStrongWord` of x, and p of a byte-class key is `MapStrongBytes` of
+  its bytes. A composite key folds its parts instead of feeding one hash state: from t = 0, each
+  word w of the key gives t = `MapStrongWord`(t ^ w), and p is the last t. An enum gives its tag
+  and then its fields, a list its length and then its items, and a run of bytes its length and
+  then its `MapStrongBytes`. Neighbouring parts narrower than 64 bits share a word while they
+  fit. Which ones share follows from the type and the tags alone.
+- A lookup skips a bucket whose entry number is not below `used`, and one whose entry's whole meta
+  is not p | 2^56, before it compares keys. The first check is what lets admission accept the
+  read: no address comes from the bytes of an index alone.
+- A placement takes a bucket of the first group that has an EMPTY or DELETED one.
+
+An index holds words made under the run's key, so no recipe and no constant holds one.
+
 **Placement word.** Each key has a 64-bit placement word p under the Map's mode. Its tag is
 p >> 57, and its home group is p & (G − 1). A live entry's meta is p | 2^56, which is never 0. A
 rebuild takes each entry's tag and home group from its meta. Two placement words are compared
@@ -314,9 +337,9 @@ use this one operand.
   index to EMPTY, and rebuild under the Map's mode. A refusal raises or returns `Capacity` with
   `requested` = charge(c') and the limit's `available`, and leaves the old block, its contents,
   its charge and its owner unchanged.
-- **`reserve(n)` and `try_reserve(n)`.** If live + n > cap, grow to
-  max(live + n, 2 × cap, 4), subject to the capacity bound. Otherwise, if `used` + n > cap,
-  compact. That holds even when more than half the entries are live. Otherwise do nothing.
+- **`reserve(n)` and `try_reserve(n)`.** If `used` + n ≤ cap, do nothing. Otherwise, if
+  live + n ≤ cap and at least half of the cap slots are dead, compact. Otherwise grow to
+  max(live + n, 2 × cap, 4), subject to the capacity bound.
 - **Nothing shrinks** on removal.
 
 Worked charges for `Map[u64, u64]`, where charge(c) = c × 32:
