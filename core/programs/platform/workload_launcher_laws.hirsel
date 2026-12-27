@@ -3610,3 +3610,170 @@ fn a_child_stream_carries_frames_past_its_own_room(n: Net, tasks: Tasks, c: Cloc
     close_child(take side)
     let _ = task.cancel_join(take writer)
 }
+
+// Starts one Place per entry, true for one with a Places stream, as a restarted host does: every
+// image resolves before host-run reads the first start.
+fn restarted(mut l: State, mut o: Orders, places: List[bool]) {
+    for i in 0 .. list.len(places) {
+        let mut launch = serving(1, 0, None)
+        launch.group.name = "place-\(i)"
+        if places[i] {
+            launch.places = Some(7)
+        }
+        let _ = asked(mut l, Bind(clone(launch.group), "", ""))
+        order_all(mut o, asked(mut l, Start(take launch)), None)
+    }
+}
+
+// host-run's side of the custody socket. Linux refuses a connect once more connections than the
+// listen backlog of 16 wait, and host-run takes a start's streams when it reads that start.
+fn restart_reaches_every_place(draws: List[u64]) -> Result[(), String] {
+    let mut l = initial()
+    let mut o = orders()
+    let mut places: List[bool] = list.new()
+    for draw in draws {
+        list.push(mut places, draw % 4 != 0)
+    }
+    restarted(mut l, mut o, places)
+    let mut unread: List[(u64, u64)] = list.new()
+    let mut started: Map[u64, ()] = map.new()
+    let mut read = 0u64
+    let mut waiting = 0u64
+    let mut signalled = 0u64
+    for step in 0 .. 2 * list.len(places) + 1 {
+        while let Some((take action, _)) = next_order(mut o) {
+            match action {
+                Resolve(op, _) => {
+                    order_all(
+                        mut o,
+                        reported(mut l, ImageResolved(op, digest(7u8), 5, false, 0)),
+                        None,
+                    )
+                    order_all(mut o, [SignalProcess(op, false)], None)
+                },
+                Run(op, process) => {
+                    let mut streams = 1u64
+                    if option.is_some(process.places) {
+                        streams = 2
+                    }
+                    for _ in 0 .. streams {
+                        if waiting > 16 {
+                            return Error("start \(list.len(unread)) found the custody queue full")
+                        }
+                        waiting += 1
+                    }
+                    assert(!map.contains(started, op))
+                    map.insert(mut started, op, ())
+                    list.push(mut unread, (op, streams))
+                },
+                SignalProcess(op, _) => {
+                    assert(map.contains(started, op))
+                    signalled += 1
+                },
+                Tell(_)
+                    | OpenAssembly(_)
+                    | SendAssembly(..)
+                    | CloseAssembly(_)
+                    | RunHelper(..)
+                    | StartJournal(..)
+                    | StartLink(..)
+                    | OfferJournal(_)
+                    | DropJournal(_)
+                    | Write(..)
+                    | DrainStream(_)
+                    | ReadReport(..)
+                    | MeasureWritten(..)
+                    | OrderIngress(_)
+                    | AttachFront(..)
+                    | BindListener(..)
+                    | WatchListener(_)
+                    | CloseListener(_)
+                    | AnswerPlaces(..)
+                    | ClosePlaces(_)
+                    | SweepAssets(_)
+                    | HandoverSend(..)
+                    | HandoverDrop(_)
+                    | HandoverClose(_)
+                    | Complain(_) => (),
+            }
+        }
+        if read == list.len(unread) {
+            break
+        }
+        let reads = 1 + draws[step % list.len(draws)] % 5
+        for _ in 0 .. reads {
+            if read < list.len(unread) {
+                let (op, streams) = unread[read]
+                read += 1
+                waiting -= streams
+                let answer = match (op + draws[0]) % 3 {
+                    0 => ProcessStarted(op),
+                    1 => ProcessFailed(op, 7, 0),
+                    _ => ProcessExited(op, Code(0), None),
+                }
+                let ended = if let ProcessExited(..) = view answer {
+                    true
+                } else {
+                    false
+                }
+                start_answered(mut o, answer)
+                order_all(mut o, reported(mut l, take answer), None)
+                if ended {
+                    order_all(mut o, reported(mut l, StreamClosed(op, true)), None)
+                }
+            }
+        }
+    }
+    let (starts, wanted) = (list.len(unread), list.len(places))
+    if starts != wanted || signalled < wanted {
+        return Error("\(starts) of \(wanted) starts and \(signalled) signals reached host-run")
+    }
+    Ok(())
+}
+
+@test
+fn a_restart_with_many_live_places_never_fills_the_custody_queue() -> Result[(), ()] {
+    let mut cfg = std.prop.config()
+    cfg.cases = 60
+    cfg.case_bytes = 16777216
+    std.prop.check(
+        cfg,
+        std.prop.list_of(std.prop.u64_in(0, 99), 1, 120),
+        restart_reaches_every_place,
+    )
+}
+
+// The ops of the starts that may go now.
+fn runs_now(mut l: State, mut o: Orders) -> List[u64] {
+    let mut runs: List[u64] = list.new()
+    while let Some((take action, _)) = next_order(mut o) {
+        if let Resolve(op, _) = action {
+            order_all(mut o, reported(mut l, ImageResolved(op, digest(7u8), 5, false, 0)), None)
+        }
+        if let Run(op, _) = action {
+            list.push(mut runs, op)
+        }
+    }
+    take runs
+}
+
+@test
+fn a_start_waits_for_exactly_its_streams() {
+    let mut l = initial()
+    let mut o = orders()
+    // 15 streams, then a start of two that must wait although one place is free.
+    restarted(mut l, mut o, [true, true, true, true, true, true, true, false, true, false, true])
+    let first = runs_now(mut l, mut o)
+    assert(list.len(first) == 8)
+    start_answered(mut o, ProcessStarted(first[7] + 1000))
+    assert(list.len(runs_now(mut l, mut o)) == 0)
+    // One stream back makes room for exactly 16.
+    start_answered(mut o, ProcessStarted(first[7]))
+    assert(list.len(runs_now(mut l, mut o)) == 1)
+    start_answered(mut o, ProcessStarted(first[0]))
+    // A second answer about the same start frees nothing more.
+    start_answered(mut o, ProcessExited(first[0], Code(0), None))
+    assert(list.len(runs_now(mut l, mut o)) == 1)
+    start_answered(mut o, ProcessFailed(first[1], 7, 0))
+    assert(list.len(runs_now(mut l, mut o)) == 1)
+}

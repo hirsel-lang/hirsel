@@ -2593,6 +2593,13 @@ starts it with working directory S and the program-visible argv
 `platform_main launcher|dev-launcher UID STATE TARGET COMPILER_SHA256 SETTINGS`, where SETTINGS holds the
 resolved host settings. An argv that matches no form the image serves exits 64 before it opens a Store
 or a socket. The host's grants are compiled into the image.
+A host starts again with any number of live Places. The launcher orders a start only while the
+queue of host-run's custody socket has room for that child's streams. Later orders wait behind it
+in their order, and the launcher keeps reading host-run's answers meanwhile.
+Whatever stops the host is named on standard error. The Catalog, the launcher and the ingress each
+print one line that starts with `hirsel catalog: stopped:`, `hirsel launcher: stopped:` or
+`hirsel ingress: stopped:` and names the socket, setting or Store refusal. host-run then prints
+which child ended, with its exit status or signal, before it exits 78.
 Its `Dir` is `/proc/self/cwd/catalog` on Linux and `./catalog` on macOS. Its Net root `ctl`
 is `/proc/self/cwd` on Linux and `.` on macOS, with `UnixConnect ctl launcher.sock` and
 `UnixListen ctl operator.sock` and `UnixListen ctl fleet-link.sock`, beside Clock, Random

@@ -1,0 +1,132 @@
+// host-run takes a child's streams from the queue of its custody socket, and only when it reads
+// that child's start. The kernel refuses a connection once this many wait, so a host that
+// restarts with many live Places must hold back the starts that would not fit.
+const CUSTODY_STREAMS: u64 = 16
+
+// Actions in the order the launcher decided them. A start waits at the front until host-run has
+// answered enough earlier ones, and everything behind it waits too: a signal or a command for a
+// child must not overtake its start. Reports are still read meanwhile.
+type Orders {
+    waiting: Deque[(Action, Option[Sender[()]])],
+    // The streams of each start that host-run has not answered.
+    unanswered: Map[u64, u64],
+    streams: u64,
+}
+
+fn orders() -> Orders {
+    Orders(waiting: deque.new(), unanswered: map.new(), streams: 0)
+}
+
+// The acknowledgement goes with the action that passes it on, or else with the last one.
+fn order_all(mut o: Orders, take actions: List[Action], take consumed: Option[Sender[()]]) {
+    let mut done = take consumed
+    let mut left = list.len(actions)
+    for take action in take actions {
+        left -= 1
+        let passes = if let SendAssembly(..) = view action {
+            true
+        } else {
+            left == 0
+        }
+        let ack = if passes {
+            replace(mut done, None)
+        } else {
+            None
+        }
+        deque.push_back(mut o.waiting, (take action, take ack))
+    }
+}
+
+fn start_streams(action: Action) -> Option[(u64, u64)] {
+    match view action {
+        Run(op, process) => Some((
+            op,
+            if option.is_some(process.places) {
+                2
+            } else {
+                1
+            },
+        )),
+        RunHelper(op, _) | OpenAssembly(op) => Some((op, 1)),
+        Tell(_)
+            | SendAssembly(..)
+            | CloseAssembly(_)
+            | Resolve(..)
+            | StartJournal(..)
+            | StartLink(..)
+            | OfferJournal(_)
+            | DropJournal(_)
+            | SignalProcess(..)
+            | Write(..)
+            | DrainStream(_)
+            | ReadReport(..)
+            | MeasureWritten(..)
+            | OrderIngress(_)
+            | AttachFront(..)
+            | BindListener(..)
+            | WatchListener(_)
+            | CloseListener(_)
+            | AnswerPlaces(..)
+            | ClosePlaces(_)
+            | SweepAssets(_)
+            | HandoverSend(..)
+            | HandoverDrop(_)
+            | HandoverClose(_)
+            | Complain(_) => None,
+    }
+}
+
+fn next_order(mut o: Orders) -> Option[(Action, Option[Sender[()]])] {
+    let start = match deque.front(o.waiting) {
+        Some(first) => start_streams(first.0),
+        None => return None,
+    }
+    if let Some((op, streams)) = start {
+        if o.streams + streams > CUSTODY_STREAMS {
+            return None
+        }
+        o.streams += streams
+        map.insert(mut o.unanswered, op, streams)
+    }
+    deque.pop_front(mut o.waiting)
+}
+
+// host-run answered this start, or no start reached it.
+fn start_settled(mut o: Orders, op: u64) {
+    if let Some(streams) = map.remove(mut o.unanswered, op) {
+        o.streams -= streams
+    }
+}
+
+fn start_answered(mut o: Orders, report: Report) {
+    if let ProcessStarted(op) | ProcessFailed(op, ..) | ProcessExited(op, ..) = view report {
+        start_settled(mut o, op)
+    }
+}
+
+pub fn net_why(e: NetError) -> String {
+    match e {
+        Denied => "the operating system denied it",
+        Refused => "nothing listens there",
+        Unreachable => "it is unreachable",
+        InUse => "it is already in use",
+        Reset => "the other side closed it",
+        TimedOut => "it timed out",
+        Aborted => "it was aborted",
+        // Linux EAGAIN on a Unix connect.
+        Other(11) => "its connection queue is full",
+        Other(code) => "operating system error \(code)",
+        Tls(_) => "TLS failed",
+        BoundNotListening(code) => "it is bound but cannot listen, error \(code)",
+        Oversize(max) => "it is over the limit of \(max) bytes",
+        Exhausted => "this process is out of memory or descriptors",
+        NoSpace => "the operating system has no space for it",
+    }
+}
+
+fn send_why(e: net.SendError) -> String {
+    match e.cause {
+        Network(cause) => net_why(cause),
+        ShortWrite => "only \(e.written) bytes were taken",
+    }
+}

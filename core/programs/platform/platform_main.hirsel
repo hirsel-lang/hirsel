@@ -338,6 +338,20 @@ fn launcher_writer(
     )
 }
 
+fn stopped(err: Stderr, part: String, why: String) waits {
+    let _ = stderr.write(err, "hirsel \(part): stopped: \(why)\n")
+}
+
+fn listen_private(n: Net, err: Stderr, name: String) -> Result[UnixListener, Exit] waits {
+    match host.listen_unix(n, CATALOG_NET, name, 16) {
+        Ok(take listener) => Ok(take listener),
+        Error(e) => {
+            stopped(err, "catalog", "cannot listen on \(name): \(workload_launcher.net_why(e))")
+            Error(Exit(status: 74))
+        },
+    }
+}
+
 fn queue_launcher(to: Sender[launcher.Request], take r: launcher.Request) -> bool waits {
     result.is_ok(channel.send(to, take r))
 }
@@ -662,7 +676,10 @@ pub fn catalog(
         }
         return match runner.serve_ingress(tasks, c, n, r, waiters, tls) {
             Ok(_) => Ok(()),
-            Error(_) => Error(Exit(status: 75u8)),
+            Error(problem) => {
+                stopped(err, "ingress", runner.start_text(problem))
+                Error(Exit(status: 75u8))
+            },
         }
     }
     let dev = root == "dev-launcher"
@@ -773,13 +790,15 @@ fn serve_catalog(
     if journal {
         platform.enable_fleet_journal(mut h)
     }
-    let Ok(take socket) = host.connect_unix(n, CATALOG_NET, "launcher.sock", Never) else {
-        return Error(Exit(status: 75))
+    let socket = match host.connect_unix(n, CATALOG_NET, "launcher.sock", Never) {
+        Ok(take socket) => take socket,
+        Error(e) => {
+            let why = workload_launcher.net_why(e)
+            stopped(err, "catalog", "host-run does not answer at launcher.sock: \(why)")
+            return Error(Exit(status: 75))
+        },
     }
-    let listener = match host.listen_unix(n, CATALOG_NET, "operator.sock", 16u16) {
-        Ok(take l) => take l,
-        Error(_) => return Error(Exit(status: 74u8))
-    }
+    let listener = listen_private(n, err, "operator.sock")?
     let (take input, take output) = net.split(take socket)
     let (to, from): (Sender[platform.Input], Receiver[platform.Input]) = channel.new(64u64)
     let (
@@ -788,15 +807,9 @@ fn serve_catalog(
     ): (Sender[launcher.Request], Receiver[launcher.Request]) = channel.new(512u64)
     let writing_launcher = launcher_writer(tasks, take output, take launcher_rx, channel.sender(to))
     let reading = task.spawn(tasks, bytes 33554432u64, take input, channel.sender(to), read_events)
-    let link_listener = match host.listen_unix(n, CATALOG_NET, LINK_SOCKET, 16u16) {
-        Ok(take l) => take l,
-        Error(_) => return Error(Exit(status: 74u8))
-    }
+    let link_listener = listen_private(n, err, LINK_SOCKET)?
     let journal_accepting: Option[Task[()]] = if journal {
-        let journal_listener = match host.listen_unix(n, CATALOG_NET, JOURNAL_SOCKET, 16u16) {
-            Ok(take l) => take l,
-            Error(_) => return Error(Exit(status: 74u8))
-        }
+        let journal_listener = listen_private(n, err, JOURNAL_SOCKET)?
         Some(task.spawn(
             tasks,
             bytes 1048576u64,
@@ -846,7 +859,7 @@ fn serve_catalog(
     let serving = match operator_listen {
         Some(
             addr,
-        ) => Some(start_operator_listener(h, addr, n, random, c, tasks, channel.sender(to))?),
+        ) => Some(start_operator_listener(h, addr, n, random, c, tasks, err, channel.sender(to))?),
         None => None,
     }
     let mut driving = platform.driver(tasks, c, take to)
@@ -860,6 +873,7 @@ fn serve_catalog(
             break
         }
         if let Lost = view received {
+            sent = false
             break
         } else if let MalformedEvent(tag) = view received {
             let line = match tag {
@@ -1302,6 +1316,11 @@ fn serve_catalog(
         if platform.sync_failed(h) {
             break
         }
+    }
+    if let Some(why) = platform.stop_reason(h) {
+        stopped(err, "catalog", why)
+    } else if !sent {
+        stopped(err, "catalog", "the workload launcher closed its stream at launcher.sock")
     }
     if let Some(take active) = take journal_active {
         let _ = task.cancel_join(take active)
