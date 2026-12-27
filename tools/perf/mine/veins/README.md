@@ -9,14 +9,19 @@ workload with its peer. Each has a directory named after the problem, such as
   Hirsel source lacks. A difference in checks is part of the vein only when the name says so.
 
 Both take the number of iterations as their only argument and print one line that depends on every
-iteration. The lines must be equal. Because the work grows with the argument, the instructions per
-iteration of each side are the difference between two runs of different length, without startup.
+iteration. The lines must be equal. Fold every byte of the final state in order, as in
+`sum = sum * 31 + byte`: a plain sum, a mask of sign bits or `a + b` can agree when lanes are swapped,
+and so can lanes that start out equal.
+
+Buffer sizes and branch patterns are the same for every argument; only the number of iterations
+changes. The instructions per iteration of each side are then the difference between two runs of
+different length, without startup.
 
 The first comment in `main.hirsel` names the workloads where the problem was found and says what a
 native compiler does instead. It has no measurements, since they change with each toolchain.
 
 `vein.hdata` is the manifest of every vein. To build one, copy it as `hirsel.hdata` beside a copy of
 `main.hirsel` and run `hirsel build . --release --grant Args --grant Stdout -o vein`. Build the twin
-with `-O3`.
+with `-O3 -ffp-contract=off`, and check that a twin with one lane or operand swapped prints another line.
 
 One problem has one vein. When another workload meets it, add the workload's name to the comment.

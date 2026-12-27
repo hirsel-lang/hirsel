@@ -17,9 +17,10 @@ int main(int argc, char **argv) {
         a = lo + step;
         b = hi + .0625f;
     }
-    Lane d = a + b;
-    float x = d[0] + d[1] + d[2] + d[3];
-    uint32_t bits;
-    memcpy(&bits, &x, sizeof bits);
-    printf("%u\n", bits);
+    uint8_t lanes[32];
+    memcpy(lanes, &a, 16);
+    memcpy(lanes + 16, &b, 16);
+    uint64_t sum = 0;
+    for (int i = 0; i < 32; i++) sum = sum * 31 + lanes[i];
+    printf("%lu\n", (unsigned long)sum);
 }

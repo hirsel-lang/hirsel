@@ -16,6 +16,6 @@ int main(int argc, char **argv) {
         _mm_storeu_si128((__m128i *)(dst + at + 16), _mm_unpackhi_epi64(a, b));
     }
     uint64_t x = 0;
-    for (int i = 0; i < 128; i++) x += dst[i];
+    for (int i = 0; i < 128; i++) x = x * 31 + dst[i];
     printf("%lu\n", (unsigned long)x);
 }
