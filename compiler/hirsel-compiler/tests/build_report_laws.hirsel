@@ -1788,48 +1788,102 @@ fn a_seed_visits_every_job_once_in_an_order_of_its_own() {
     assert(first != second && first == native.visits(600, Some(1)))
 }
 
-@test
-fn incremental_trivia_refreshes_failure_sites_to_match_a_cold_build() -> Result[(), ()] {
-    let source =
-        #|fn spare() -> i64 { 0 }
-        #|fn f() -> i64 { assert(false); 0 }
-        #|fn main() -> i64 { f() }
-        #|
-    let shifted = "\n// comment\n\n\(source)"
-    let mut resident = main.resident_session()
-    let before = standalone_revision(mut resident, source)
-    let warm = standalone_revision(mut resident, shifted)
-    let mut cold = main.resident_session()
-    let clean = standalone_revision(mut cold, shifted)
-    if before.status != 0 || warm.status != 0 || clean.status != 0 {
-        fail(
-            "statuses \(before.status)/\(warm.status)/\(clean.status) warm=\(warm.meta) clean=\(clean.meta)",
-        )
+// Files 0 and 1 are both parts of the module `shape`, and file 2 is the program.
+fn saved_release(files: List[String], previous: Bytes) -> (Bytes, Bytes) {
+    let packages: List[
+        source.syntax.Package,
+    ] = [scope_package("shape@1", "shape", []), scope_package("app@1", "app", [("shape", 2)])]
+    let Ok(
+        take mut m,
+    ) = scope_read(
+        packages,
+        ["std.string", "shape/one.hirsel", "shape/two.hirsel", "app/main.hirsel"],
+        [
+            (check.STD_PACKAGE, ["string"], ""),
+            (2, ["shape"], clone(files[0])),
+            (2, ["shape"], clone(files[1])),
+            (3, ["main"], clone(files[2])),
+        ],
+    ) else {
+        fail("read")
     }
-    assert(warm.body != before.body && warm.body == clean.body)
-    Ok(())
+    let codec: std.codec.Codec[(check.Checkpoint, native.Members, native.Lowering)] = std.codec.of()
+    let (take rows, take members, take facts) = release_rows(previous)
+    let mut cp = take rows
+    let mut count = 0u64
+    let Ok(c) = check.check_checkpoint_counted(mut cp, mut m, None, mut count) else {
+        fail("check")
+    }
+    let mut s = native.incremental(code.describe(revision_fingerprint), take members)
+    native.resume_lowering(mut s, c, take facts)
+    let shell = sd_noted_shell(member.X86_64Linux)
+    let Ok(read) = standalone.read_shell(member.X86_64Linux, shell) else {
+        fail("shell")
+    }
+    let pin = st_pin_for(read, None, 67108864)
+    let Ok(take image) = standalone.compile_standalone(mut s, m, c, [], shell, pin) else {
+        fail("compile")
+    }
+    // Without a replayed body the comparison with a cold build would hold for any saved proof.
+    assert(list.is_empty(previous) || s.inputs.replayed > 0)
+    let mut record: Bytes = []
+    let next = native.checkpoint(s)
+    let Ok(
+        (),
+    ) = std.codec.encode(
+        codec,
+        mut record,
+        (take cp, take next, native.take_lowering(mut s)),
+    ) else {
+        fail("save")
+    }
+    (take image, take record)
 }
 
+fn edit_matches_cold(before: List[String], after: List[String]) {
+    let (first, saved) = saved_release(before, [])
+    let (warm, _) = saved_release(after, saved)
+    let (clean, _) = saved_release(after, [])
+    assert(first != clean)
+    assert(warm == clean)
+}
+
+// Swapping the names of two equal bodies in files of one module leaves every body text in
+// place, so only the files themselves say that the inlined sites now lie in the other one.
 @test
-fn incremental_arc_payload_changes_match_a_cold_build() -> Result[(), ()] {
-    let source =
-        #|type Payload: shareable + send { value: u64 }
-        #|fn read(p: Arc[Payload]) -> u64 { p.value }
-        #|fn main() -> i64 { int.narrow(read(arc.new(Payload(value: 7)))) }
+fn incremental_trivia_refreshes_failure_sites_to_match_a_cold_build() {
+    let f = "pub fn f(n: u64) -> u64 { n * 31 + 7 }\n"
+    let g = "pub fn g(n: u64) -> u64 { n * 31 + 7 }\n"
+    let program =
+        #|fn deep(n: u64) -> u64 { if n < 2 { return n }; deep(n - 1) + deep(n - 2) }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(shape.f(deep(6)) ^ shape.g(deep(5)) != 1)
+        #|    Ok(())
+        #|}
         #|
-    let changed = "type Extra: shareable + send { tag: u64 }\n\(source)"
-    let mut resident = main.resident_session()
-    let before = standalone_revision(mut resident, source)
-    let warm = standalone_revision(mut resident, changed)
-    let mut cold = main.resident_session()
-    let clean = standalone_revision(mut cold, changed)
-    if before.status != 0 || warm.status != 0 || clean.status != 0 {
-        fail(
-            "statuses \(before.status)/\(warm.status)/\(clean.status) warm=\(warm.meta) clean=\(clean.meta)",
-        )
-    }
-    assert(warm.body == clean.body)
-    Ok(())
+    let before: List[String] = [clone(f), clone(g), clone(program)]
+    edit_matches_cold(before, [clone(g), clone(f), clone(program)])
+    edit_matches_cold(before, ["\n// moved\n\n\(f)", clone(g), "// moved\n\(program)"])
+}
+
+// Dropping a `Latest[Row]` releases it only in a program that also has an `Arc[Row]`.
+@test
+fn incremental_arc_payload_changes_match_a_cold_build() {
+    let program =
+        #|type Row: shareable + send { n: u64 }
+        #|type Other: shareable + send { k: u64, n: u64 }
+        #|fn clean(n: u64) -> u64 {
+        #|    if n < 2 { return n }
+        #|    let mut rows: List[Option[Latest[Row]]] = []
+        #|    for i in 0u64 .. n { list.push(mut rows, None) }
+        #|    clean(n - 1) + clean(n - 2) + list.len(rows)
+        #|}
+        #|fn other() -> u64 { let a = arc.new(Other(k: 1, n: 7)); a.n }
+        #|fn seen() -> u64 { 7 }
+        #|pub fn main() -> Result[(), Exit] { assert(other() + seen() + clean(5) > 0); Ok(()) }
+        #|
+    let changed = swap(program, "{ 7 }", "{ let a = arc.new(Row(n: 7)); a.n }")
+    edit_matches_cold(["", "", clone(program)], ["", "", take changed])
 }
 
 @test
