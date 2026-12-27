@@ -75,7 +75,7 @@ enforces language bounds checks and image resource limits.
 ## Engines
 
 - `hirsel` builds the pure Hirsel `image_core.image.decode_jpeg` from
-  [codecs](https://github.com/hirsel-lang/codecs/tree/cf0d4f5d42fed4d48e3fb1ef7301841f756b3c04/image_core)
+  [codecs](https://github.com/hirsel-lang/codecs/tree/d84cab9d0b3b6ff3156c82b9ae574148111598f2/image_core)
   in release mode. The driver binds its content root in `hirsel/hirsel.hdata`.
 - `turbo` and `turbo-nosimd` link the static libjpeg API from
   [libjpeg-turbo](https://github.com/libjpeg-turbo/libjpeg-turbo/tree/a09e1684e478f24a7d37b2413e4e4367b0157541).
