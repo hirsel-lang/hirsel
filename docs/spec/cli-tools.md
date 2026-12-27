@@ -75,10 +75,19 @@ names `hirsel op decide` for the registration and then `hirsel fleet place`.
 [operator Placement](fleet.md#flt-4-scoped-takeover-barrier-membership-routing-and-drain)
 that `fleet review` saved under HEX, carrying its review digest, to the controlling catalog.
 `PlacementAccepted` exits 0 with the node and incarnation under `result`, and `next`
-names `hirsel status --group NAME --ready`. A refusal exits nonzero with the controller's
+names `hirsel status --group NAME --ready`. `creates_places` says whether the release
+creates Places, or is null when the host could not say. Unless it is false, `next` also names
+`hirsel fleet places-approve`. A refusal exits nonzero with the controller's
 reason, and it is the committed verdict for that seat. A `busy` answer, a lost connection
 or an unrecognised reply carries no verdict and leaves the effect `possible`: `next` is
 the same command, and resending it is safe.
+
+`hirsel fleet places-approve --group NAME --tenant-limit N --operation-limit N --sponsor NAME --steward NAME [--approve DIGEST] [--context NAME|/FILE] [--json]`
+prints the [terms](fleet.md#place-identity-and-the-registry) on which the group may create
+Places, and `next` is the same command with `--approve` and their digest. That command
+approves the terms and answers `PlacesApproved` with the namespace number under `result`. If
+the terms have changed since, it exits 1 and approves nothing. `places-limit`,
+`places-list`, `place-inspect` and `place-retire` take that number as `--namespace`.
 
 Execution approval uses the operator's private controller directory and its
 `fleet.sock`. Keep the enrollment and admission record outside the restore set.
@@ -148,7 +157,8 @@ Plain status exits 0 for a readable group. Readiness exits 0 for serving evidenc
 monotonic age is at most 5 s, 1 for a known unready state (`Starting`, `Cold` or `Failed`)
 and 75 when evidence is missing or indeterminate (`Unknown`). Both refusals carry the row
 they judged and the code `unready`. The result's `unobserved` list names `archive`, which
-is outside the host's observation coverage.
+is outside the host's observation coverage. `revision` is the current deployment revision
+of the App that deployed the group, or null when no deployment recorded it.
 
 `hirsel logs --group NAME[@INCARNATION] [--follow] [--after CURSOR] [--json]` emits
 bounded NDJSON pages of lifecycle metadata with a cursor scoped to the host and

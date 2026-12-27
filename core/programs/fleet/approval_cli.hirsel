@@ -1,0 +1,284 @@
+/// What one approval grants, all but the amounts and names read from the running release.
+type PlacesTerms {
+    group: String,
+    approval: live.PlacesApproval,
+}
+
+fn release_spec(
+    plan: platform.operator.DeploymentPlan,
+    group: String,
+) -> Option[platform.operator.Registration] {
+    for root in plan.roots {
+        let ask = platform.operator.decode_ask(root.begin)
+        if let Some(BeginAsk(_, _, _, _, _, spec, _))
+            | Some(RegisterAsk(_, spec, ..))
+            | Some(OriginBeginAsk(_, _, _, _, _, spec, ..))
+            | Some(OriginRegisterAsk(_, spec, ..)) = view ask {
+            if spec.name == group {
+                return Some(clone(spec))
+            }
+        }
+    }
+    None
+}
+
+fn terms_digest(approval: live.PlacesApproval) -> Bytes {
+    let codec: std.codec.Codec[(String, live.PlacesApproval)] = std.codec.of()
+    let mut unnamed = clone(approval)
+    unnamed.request = [0u8; 16]
+    let mut raw: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut raw, ("hirsel.fleet.places.approval.v1", unnamed)))
+    let digest = std.sha256.hash(raw)
+    clone(bytebuf.view_inline(digest, 0, 32))
+}
+
+// The request ID comes from the terms, so approving the same terms again after a lost
+// reply returns the namespace the first approval made.
+fn release_terms(
+    group: String,
+    revision: Bytes,
+    spec: platform.operator.Registration,
+    place: u64,
+    tenant_limit: u64,
+    operation_limit: u64,
+    sponsor: String,
+    steward: String,
+) -> Result[PlacesTerms, (u8, String)] {
+    if list.is_empty(spec.classes) {
+        return Error((1, "group \(group) creates no Places and needs no approval"))
+    }
+    if list.len(revision) != 32 {
+        return Error((65, "the host reported an invalid release revision"))
+    }
+    let mut process = false
+    let mut packed = false
+    let mut limit = 0u64
+    for line in spec.classes {
+        if platform.operator.class_packed(line) {
+            packed = true
+        } else {
+            process = true
+        }
+        limit = int.saturating_add(limit, line.children)
+    }
+    let rooms: live.AllowedRooms = if process && packed {
+        ProcessAndPacked
+    } else if process {
+        ProcessOnly
+    } else {
+        PackedOnly
+    }
+    let tenant = if spec.tenant == "" {
+        "default"
+    } else {
+        clone(spec.tenant)
+    }
+    let mut configuration: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32 {
+        configuration[i] = revision[i]
+    }
+    let mut approval = live.PlacesApproval(
+        request: [0u8; 16],
+        configuration,
+        tenant: string.into_bytes(take tenant),
+        tenant_limit,
+        sponsor: clone(sponsor),
+        steward: clone(steward),
+        rooms,
+        limit,
+        operation_limit,
+        holder: place,
+    )
+    let digest = terms_digest(approval)
+    for i in 0u64 .. 16 {
+        approval.request[i] = digest[i]
+    }
+    Ok(PlacesTerms(group: clone(group), approval: take approval))
+}
+
+fn terms_line(terms: PlacesTerms, approved: Option[(u64, u64)]) -> String {
+    let a = view terms.approval
+    let rooms = match a.rooms {
+        ProcessOnly => "process",
+        PackedOnly => "packed",
+        ProcessAndPacked => "both",
+    }
+    let mut line = string.new()
+    std.json.write(
+        mut line,
+        false,
+        scoped fn(w, mut root) {
+            std.json.object(
+                w,
+                mut root,
+                0,
+                scoped fn(w, mut out, mut items) {
+                    std.json.field_string(w, mut out, mut items, "group", terms.group)
+                    std.json.field_string(w, mut out, mut items, "place", "\(a.holder)")
+                    std.json.field_string(w, mut out, mut items, "revision", "\(a.configuration:x)")
+                    std.json.field_string(
+                        w,
+                        mut out,
+                        mut items,
+                        "tenant",
+                        string.lossy_utf8(a.tenant),
+                    )
+                    std.json.field_string(
+                        w,
+                        mut out,
+                        mut items,
+                        "tenant_limit", "\(a.tenant_limit)",
+                    )
+                    std.json.field_string(w, mut out, mut items, "rooms", rooms)
+                    std.json.field_string(w, mut out, mut items, "limit", "\(a.limit)")
+                    std.json.field_string(
+                        w,
+                        mut out,
+                        mut items,
+                        "operation_limit", "\(a.operation_limit)",
+                    )
+                    std.json.field_string(w, mut out, mut items, "sponsor", a.sponsor)
+                    std.json.field_string(w, mut out, mut items, "steward", a.steward)
+                    std.json.field_string(
+                        w,
+                        mut out,
+                        mut items,
+                        "digest",
+                        std.hex.encode(terms_digest(a)),
+                    )
+                    if let Some((namespace, fence)) = approved {
+                        std.json.field_string(w, mut out, mut items, "namespace", "\(namespace)")
+                        std.json.field_string(w, mut out, mut items, "grant", "1")
+                        std.json.field_string(w, mut out, mut items, "fence", "\(fence)")
+                    }
+                },
+            )
+        },
+    )
+    line
+}
+
+/// Whether the latest release of `group` creates Places, or `None` when the host cannot say.
+fn release_makes_places(
+    client: platform.operator.OperatorClient,
+    c: Clock,
+    group: String,
+) -> Option[bool] waits {
+    let row = result.ok(platform.operator.workload_status(client, group, None, within(c, ASK_MS)))?
+    let revision = clone(row.revision)?
+    let plan = result.ok(platform.operator.revision_plan(client, revision, within(c, ASK_MS)))?
+    let spec = release_spec(plan, group)?
+    Some(!list.is_empty(spec.classes))
+}
+
+/// The release that `group` runs now, or why its terms cannot be read yet.
+fn running_release(
+    client: platform.operator.OperatorClient,
+    c: Clock,
+    group: String,
+) -> Result[(Bytes, platform.operator.Registration), (u8, String)] waits {
+    let row = platform.operator.workload_status(client, group, None, within(c, ASK_MS))
+        ?=> |why| operation_refusal(why)
+    let Some(revision) = view row.revision else {
+        return Error((1, "group \(group) has no recorded release; deploy it with hirsel deploy"))
+    }
+    let status = platform.operator.revision_status(client, revision, within(c, ASK_MS))
+        ?=> |why| operation_refusal(why)
+    let mut runs: Option[bool] = None
+    for member in status.members {
+        if member.name == group {
+            runs = Some(
+                if let (Some(now), Some(next)) = (view member.selected, view member.candidate) {
+                    now.incarnation == next.incarnation
+                        && now.activation == next.activation
+                        && now.assembly == next.assembly
+                } else {
+                    false
+                },
+            )
+        }
+    }
+    let Some(installed) = runs else {
+        return Error((1, "the latest release no longer contains group \(group)"))
+    }
+    if !status.current || !installed {
+        return Error((
+            1, "group \(group) does not run its latest release yet; finish hirsel op decide and hirsel fleet place first",
+        ))
+    }
+    let plan = platform.operator.revision_plan(client, revision, within(c, ASK_MS))
+        ?=> |why| operation_refusal(why)
+    let spec = release_spec(plan, group)
+        ?=> |_| (65u8, "the host returned a release without group \(group)")
+    Ok((clone(revision), take spec))
+}
+
+// places-approve json HI LO GROUP TENANT_LIMIT OPERATION_LIMIT SPONSOR STEWARD [DIGEST]
+fn approve_command(n: Net, c: Clock, argv: Args) -> Result[String, (u8, String)] waits {
+    let invalid = (64u8, "invalid Places approval arguments")
+    if args.len(argv) != 9 && args.len(argv) != 10 {
+        return Error(take invalid)
+    }
+    let hi = zeroable_count_arg(argv, 2, int.U64_MAX) ?=> |_| clone(invalid)
+    let lo = zeroable_count_arg(argv, 3, int.U64_MAX) ?=> |_| clone(invalid)
+    let group = argument(argv, 4) ?=> |_| clone(invalid)
+    let tenant_limit = count_arg(argv, 5, int.U64_MAX) ?=> |_| clone(invalid)
+    let operation_limit = count_arg(argv, 6, int.U64_MAX) ?=> |_| clone(invalid)
+    let sponsor = argument(argv, 7) ?=> |_| clone(invalid)
+    let steward = argument(argv, 8) ?=> |_| clone(invalid)
+    let client = platform.operator.unix_client(
+        n,
+        "fleet",
+        platform.operator.CatalogStore(hi, lo),
+        platform.operator.MAX_FRAME,
+    )
+    let (revision, spec) = running_release(client, c, group)?
+    let host = platform.operator.node_status(client, within(c, ASK_MS))
+        ?=> |why| operation_refusal(why)
+    let mut place: Option[u64] = None
+    for seat in host.assignments {
+        if seat.group == group {
+            place = Some(seat.place)
+        }
+    }
+    let Some(holder) = place else {
+        return Error((1, "group \(group) has no Place yet; seat it with hirsel fleet place first"))
+    }
+    let terms = release_terms(
+        group,
+        revision,
+        spec,
+        holder,
+        tenant_limit,
+        operation_limit,
+        sponsor,
+        steward,
+    )?
+    let Some(agreed) = args.get(argv, 9) else {
+        return Ok("\(terms_line(terms, None))\n")
+    }
+    if agreed != std.hex.encode(terms_digest(terms.approval)) {
+        return Error((
+            1,
+            "the terms are not the ones with this digest; run the command without --approve to read them again",
+        ))
+    }
+    let answer = exchange(n, c, ApprovePlaces(clone(terms.approval)))
+        ?=> |_| (74u8, "no controller answered; the same command is safe to repeat")
+    if let PlacesApproved(namespace, fence) = answer {
+        return Ok("\(terms_line(terms, Some((namespace, fence))))\n")
+    }
+    if let PlacesNotRecorded = answer {
+        return Error((
+            1, "Place \(holder) already holds a namespace approved on other terms; hirsel fleet places-limit changes its limits",
+        ))
+    }
+    Error((1, refusal(answer)))
+}
+
+fn ask_approval(n: Net, c: Clock, argv: Args, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let line = approve_command(n, c, argv)
+        ?=> |why| cli_support.refuse(err, "hirsel fleet", why.1, why.0)
+    stdout.write(out, line) ?=> |_| Exit(status: 74)
+    Ok(())
+}

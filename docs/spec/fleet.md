@@ -1703,7 +1703,7 @@ and nothing in either names a process, a host or an application.
 
 | Table | Row |
 | --- | --- |
-| `fleet.place_namespaces[generation]` | configuration digest, tenant, sponsor, steward, admitted rooms, open, limit, held, operation limit and count, grant count, withdrawal count, revision |
+| `fleet.place_namespaces[generation]` | configuration (the approved deployment revision), tenant, sponsor, steward, admitted rooms, open, limit, held, operation limit and count, grant count, withdrawal count, revision |
 | `fleet.place_tenants[tenant]` | limit and held, over every namespace the tenant funds |
 | `fleet.place_grants[(generation, grant)]` | holder Place, rights, limit, held, parent grant, ended |
 | `fleet.place_records[(generation, birth)]` | key, seed digest, room, paying grant, creating operation, `Live` or `Retired`, seated Place number |
@@ -1771,18 +1771,32 @@ and nothing in either names a process, a host or an application.
   registry's live record in the transaction that issues the seat. A copied or restored
   Place Store carries none of these rows and cannot make a retired birth live.
 
-An administrator uses the controller's local socket:
+An administrator manages namespaces on the founder, through the local context:
 
 ```text
-places-approve REQUEST_HEX CONFIGURATION_HEX TENANT_HEX TENANT_LIMIT SPONSOR STEWARD process|packed|both LIMIT OPERATION_LIMIT HOLDER_PLACE
-places-limit NAMESPACE TENANT_LIMIT LIMIT OPERATION_LIMIT open|closed
-places-list NAMESPACE LIMIT [AFTER_KEY_HEX]
-place-inspect NAMESPACE BIRTH
-place-retire NAMESPACE BIRTH
+hirsel fleet places-approve --group NAME --tenant-limit N --operation-limit N --sponsor NAME --steward NAME [--approve DIGEST]
+hirsel fleet places-limit --namespace N --tenant-limit N --limit N --operation-limit N --new-places open|closed
+hirsel fleet places-list --namespace N [--limit N] [--after KEY]
+hirsel fleet place-inspect --namespace N --birth BIRTH
+hirsel fleet place-retire --namespace N --birth BIRTH
 ```
 
-`places-approve` creates the namespace with grant 1, held by `HOLDER_PLACE`, and answers
-the same generation when the same request repeats.
+Approval is its own step after `hirsel fleet place`, which never grants it. When the
+release creates Places, `fleet place` names `places-approve` as a next step.
+
+`places-approve` reads what it can from the release the root group runs. The
+**configuration** is that release's deployment revision, the one the administrator
+reviewed. The namespace keeps it as a record of what was approved, and a later release
+does not change it. The rooms come from the release's Place classes, and the namespace
+limit is the sum of their child limits. The holder is the group's Place. The tenant is the
+release's, or `default` when it names none, as for an installed App. The administrator
+chooses the tenant limit, the operation limit, the sponsor and the steward.
+
+Without `--approve` the command prints these terms and their digest and changes nothing.
+With `--approve DIGEST` it reads them again and approves them only if the digest still
+matches. It refuses a group whose latest release is not installed or creates no Places. The
+request ID is the first 16 bytes of the digest, so repeating an approval answers the same
+namespace. The namespace starts with grant 1, held by the group's Place.
 
 ### A Place asks for its number
 
