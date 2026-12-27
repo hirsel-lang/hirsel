@@ -1,0 +1,403 @@
+// Limb carries stay in the carry flag, wide products take their factors where they are, and
+// a bit test finds its count behind the ops that stand between them.
+
+fn carry_edges() -> List[u64] {
+    [0, 1, 0x7fffffffffffffff, 1u64 << 63, int.U64_MAX]
+}
+
+// What a limb and its carry or borrow are, with the carry worked out in halves.
+fn limb_of(sub: bool, x: u64, y: u64, bit: u64) -> (u64, u64) {
+    if sub {
+        // x - y - bit is x + !y + (1 - bit), which carries exactly when nothing is borrowed.
+        let up = 1 - bit
+        let turned = y ^ int.U64_MAX
+        (int.wrapping_add(int.wrapping_add(x, turned), up), 1 - high_of_sum(x, turned, up))
+    } else {
+        (int.wrapping_add(int.wrapping_add(x, y), bit), high_of_sum(x, y, bit))
+    }
+}
+
+type CarryUse: plain {
+    adds: u64,
+    sets: u64,
+    raises: u64
+}
+
+// How emitted code moves its carries: by adc or sbb, out to a register, or in by a negation.
+fn carry_use(code: List[u8]) -> CarryUse {
+    let mut seen = CarryUse(adds: 0, sets: 0, raises: 0)
+    for insn in decoded(code) {
+        let mut form = insn.at
+        while code[form] >= 0x40 && code[form] < 0x50 {
+            form += 1
+        }
+        let extension = (code[insn.at + insn.len - 1] >> 3) & 7
+        match insn.opcode {
+            0x11 | 0x13 | 0x19 | 0x1B => {
+                seen.adds += 1
+            }
+            0x81 | 0x83 => {
+                let digit = (code[form + 1] >> 3) & 7
+                if digit == 2 || digit == 3 {
+                    seen.adds += 1
+                }
+            }
+            0xF7 => {
+                if extension == 3 {
+                    seen.raises += 1
+                }
+            }
+            op => {
+                if op >= 0x0F90 && op <= 0x0F9F {
+                    seen.sets += 1
+                }
+            }
+        }
+    }
+    seen
+}
+
+// The code between the frame's making and its leaving, which must not use the frame.
+fn inside_frame(code: List[u8]) -> List[u8] {
+    let insns = decoded(code)
+    let n = list.len(insns)
+    assert(insns[0].opcode == 0x55 && insns[2].opcode == 0x81 && insns[n - 2].opcode == 0xC9)
+    let mut out: List[u8] = []
+    for k in insns[3].at .. insns[n - 2].at {
+        list.push(mut out, code[k])
+    }
+    list.push(mut out, 0xC3)
+    out
+}
+
+@test
+fn x86_a_word_carry_opens_the_chain_of_its_limbs() {
+    for sub in [false, true] {
+        for left in ["p", "q", "k", "p ^ int.rotate_left(q, 7) ^ c", "q ^ c", "k ^ c"] {
+            let op = if sub {
+                "sub_borrow"
+            } else {
+                "add_carry"
+            }
+            let src = "fn f(x: u64, y: u64, z: u64, c: u64) -> u64 {\n let (p, i) = int.\(op)(x, z, c != 0)\n let (q, j) = int.\(op)(y, x, i)\n let k = int.add_carry(0, 0, j).0\n \(left)\n}\n"
+            let p = built_plan(src)
+            let code = inside_frame(code_of(encoded(p, 0, 0)))
+            let seen = carry_use(code)
+            assert(
+                seen.raises == 1
+                    && seen.adds >= 1
+                    && seen.sets <= 1, "\(src) \(seen.raises) \(seen.adds) \(seen.sets)",
+            )
+            for c in [0u64, 1u64, 2u64, 1u64 << 63, int.U64_MAX] {
+                let bit = if c == 0 {
+                    0u64
+                } else {
+                    1
+                }
+                for x in carry_edges() {
+                    for z in carry_edges() {
+                        for y in carry_edges() {
+                            let (p, i) = limb_of(sub, x, z, bit)
+                            let (q, k) = limb_of(sub, y, x, i)
+                            let want = match left {
+                                "p" => p,
+                                "q" => q,
+                                "k" => k,
+                                "q ^ c" => q ^ c,
+                                "k ^ c" => k ^ c,
+                                _ => p ^ int.rotate_left(q, 7) ^ c,
+                            }
+                            assert(
+                                bytes_leave(code, [x, y, z, c]).0
+                                    == want, "\(src) \(x) \(y) \(z) \(c)",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn x86_a_loop_hands_its_word_carry_from_limb_to_limb() {
+    let src =
+        #|fn f(a: u64, b: u64, c: u64, d: u64, n: u64) -> u64 {
+        #|    let (mut x, mut y, mut z, mut w) = (a, b, c, d)
+        #|    let mut carry = 0u64
+        #|    for _ in 0u64 .. n {
+        #|        let (p, i) = int.add_carry(x, z, carry != 0)
+        #|        let (q, j) = int.add_carry(y, w, i)
+        #|        carry = int.add_carry(0, 0, j).0
+        #|        x = z
+        #|        y = w
+        #|        z = p
+        #|        w = q
+        #|    }
+        #|    x ^ y ^ z ^ w ^ carry
+        #|}
+    let p = built_plan(src)
+    let seen = carry_use(code_of(encoded(p, 0, 0)))
+    assert(
+        seen.raises == 1
+            && seen.adds == 2
+            && seen.sets == 1, "\(seen.raises) \(seen.adds) \(seen.sets)",
+    )
+    for a in carry_edges() {
+        for b in carry_edges() {
+            for c in carry_edges() {
+                for n in [0u64, 1u64, 2u64, 5u64] {
+                    let (mut x, mut y, mut z, mut w) = (a, b, c, int.U64_MAX)
+                    let mut carry = 0u64
+                    for _ in 0u64 .. n {
+                        let (p, i) = limb_of(false, x, z, carry)
+                        let (q, j) = limb_of(false, y, w, i)
+                        carry = j
+                        x = z
+                        y = w
+                        z = p
+                        w = q
+                    }
+                    assert(x86_run(p, [a, b, c, int.U64_MAX, n]).0 == x ^ y ^ z ^ w ^ carry)
+                }
+            }
+        }
+    }
+}
+
+// The product of two words by the products of their halves.
+fn product_in_halves(x: u64, y: u64) -> (u64, u64) {
+    let half = 0xffffffffu64
+    let low = (x & half) * (y & half)
+    let mid = (x >> 32) * (y & half) + (low >> 32)
+    let across = (x & half) * (y >> 32) + (mid & half)
+    ((x >> 32) * (y >> 32) + (mid >> 32) + (across >> 32), (across << 32) | (low & half))
+}
+
+// The code with its one load, of the word 8 bytes past rdi, reading r9 instead.
+fn loading_from_r9(code: List[u8]) -> List[u8] {
+    let mut out: List[u8] = []
+    let mut loads = 0u64
+    for insn in decoded(code) {
+        let end = insn.at + insn.len
+        let form = code[end - 2]
+        if insn.opcode == 0x8B && insn.len == 4 && form & 0xC7 == 0x47 {
+            assert(code[insn.at] & 0xFB == 0x48 && code[end - 1] == 8)
+            loads += 1
+            list.push(mut out, code[insn.at] | 1)
+            list.push(mut out, 0x8B)
+            list.push(mut out, 0xC1 | (form & 0x38))
+        } else {
+            for k in insn.at .. end {
+                list.push(mut out, code[k])
+            }
+        }
+    }
+    assert(loads == 1)
+    out
+}
+
+@test
+fn x86_a_wide_product_loads_its_factor_where_it_multiplies() {
+    let word = machine.R8
+    let other = machine.RSI
+    for (left, right) in [(word, other), (other, word), (word, word)] {
+        for live in [false, true] {
+            for high in [false, true] {
+                let mut ops: List[
+                    machine.Op,
+                ] = [
+                    machine.LoadAt(
+                        dst: word,
+                        at: machine.Sum(
+                            base: machine.RDI,
+                            index: machine.NO_REG,
+                            shift: 0,
+                            offset: 8,
+                        ),
+                        width: 8,
+                        signed: false,
+                    ),
+                    br_move(machine.RAX, left),
+                    br_move(machine.R10, right),
+                    machine.Wide(op: machine.UMul),
+                ]
+                if high {
+                    list.push(mut ops, br_move(machine.RAX, machine.RDX))
+                }
+                if live {
+                    list.push(mut ops, machine.Arith(op: machine.Xor, dst: machine.RAX, src: word))
+                }
+                let code = code_of(encoded(word_sequence(take ops), 0, 0))
+                if !live {
+                    assert(decoded(code)[1].opcode == 0xF7, "a copy stands before the product")
+                }
+                let run = loading_from_r9(code)
+                for x in edge_words() {
+                    for y in carry_edges() {
+                        let by = if left == right {
+                            x
+                        } else {
+                            y
+                        }
+                        let (hi, lo) = product_in_halves(x, by)
+                        let half = if high {
+                            hi
+                        } else {
+                            lo
+                        }
+                        let kept = if live {
+                            x
+                        } else {
+                            0
+                        }
+                        assert(bytes_leave(run, [0, y, 0, 0, 0, x]).0 == half ^ kept)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn x86_a_loop_of_wide_products_copies_no_word_between_registers() {
+    let src =
+        #|fn f(a: List[u64], b: u64, n: u64) -> u64 {
+        #|    let (mut x, mut y, mut z) = (1u64, 2u64, 3u64)
+        #|    for i in 0u64 .. n {
+        #|        let k = b ^ i
+        #|        let (high, low) = int.mul_wide(a[i], a[k])
+        #|        let s = int.wrapping_add(x, low)
+        #|        let (t, c) = int.add_carry(y, high, s < low)
+        #|        z = int.add_carry(z, 0, c).0
+        #|        x = s
+        #|        y = t
+        #|    }
+        #|    x ^ y ^ z
+        #|}
+    let code = code_of(encoded(built_plan(src), 0, 0))
+    let insns = decoded(code)
+    let mut products = 0u64
+    for j in 1u64 .. list.len(insns) {
+        if insns[j].opcode != 0xF7 {
+            continue
+        }
+        products += 1
+        let load = insns[j - 1]
+        assert(load.opcode == 0x8B && code[load.at + 2] < 0xC0)
+        let mut k = j + 1
+        while insns[k].rel == None {
+            assert(insns[k].opcode != 0x89 && insns[k].opcode != 0x8B)
+            k += 1
+        }
+    }
+    assert(products > 0)
+}
+
+// Ops that emit nothing.
+fn silence(mut ops: List[machine.Op], n: u64) {
+    for _ in 0u64 .. n {
+        list.push(mut ops, machine.Term)
+        list.push(mut ops, machine.Expect(loc: machine.Reg(machine.RDI), name: 0))
+    }
+}
+
+@test
+fn x86_bit_tests_name_their_count_past_silent_ops_and_constants() {
+    for silent in [0u64, 1u64, 9u64] {
+        for late in [false, true] {
+            for moved in [false, true] {
+                let mut ops: List[machine.Op] = [machine.Imm(dst: machine.R8, bits: 0)]
+                if !late {
+                    list.push(mut ops, machine.Imm(dst: machine.RDX, bits: 1))
+                }
+                list.push(mut ops, br_move(machine.RCX, machine.RSI))
+                silence(mut ops, silent)
+                if moved {
+                    // The count is the word before this step.
+                    list.push(mut ops, machine.ArithImm(op: machine.Add, dst: machine.RSI, imm: 1))
+                }
+                if late {
+                    list.push(mut ops, machine.Imm(dst: machine.RDX, bits: 1))
+                }
+                silence(mut ops, silent)
+                list.push(mut ops, machine.Shift(op: machine.ShiftLeft, dst: machine.RDX))
+                silence(mut ops, silent)
+                list.push(
+                    mut ops,
+                    machine.Arith(op: machine.And, dst: machine.RDX, src: machine.RDI),
+                )
+                list.push(mut ops, machine.Test(machine.RDX))
+                list.push(mut ops, machine.SetBit(cond: machine.NonZero, dst: machine.R8))
+                list.push(mut ops, br_move(machine.RAX, machine.R8))
+                if moved {
+                    list.push(
+                        mut ops,
+                        machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RSI),
+                    )
+                }
+                let mut p = word_sequence(take ops)
+                x86_64.tighten(mut p)
+                let code = scalar_code(p)
+                let mut by: Option[x86_model.Operand] = None
+                for insn in result.unwrap(x86_model.decode(code)) {
+                    if let x86_model.Bit(op: 0, index: index, ..) = insn.op {
+                        by = Some(index)
+                    }
+                }
+                let count = if moved {
+                    machine.RCX
+                } else {
+                    machine.RSI
+                }
+                assert(by == Some(x86_model.Register(count)), "\(silent) \(late) \(moved)")
+                for x in [1u64, 0x8000000080000001u64, 0x924930a5b74c8d31u64, int.U64_MAX] {
+                    for n in [0u64, 1u64, 31u64, 32u64, 63u64, 64u64, int.U64_MAX] {
+                        let bit = int.rotate_right(x, int.narrow(n & 63)) & 1
+                        let want = if moved {
+                            bit ^ int.wrapping_add(n, 1)
+                        } else {
+                            bit
+                        }
+                        assert(word_result(code, x, n) == want)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn x86_bit_probe_loops_keep_their_own_test_behind_many_silent_ops() {
+    let src =
+        #|fn f(bits: u64, from: u32) -> u64 {
+        #|    let mut x = from
+        #|    let mut sum = 0u64
+        #|    for i in 0u32 .. 5 {
+        #|        x = int.wrapping_add(x, i)
+        #|        while bits & (1u64 << int.widen(x & 63)) == 0 {
+        #|            x = int.wrapping_add(x, 1)
+        #|        }
+        #|        sum = int.wrapping_add(int.wrapping_mul(sum, 67), int.widen(x))
+        #|    }
+        #|    sum
+        #|}
+    let bodies = do_rewrite_bodies(src, [clone(cost_bodies(src)[0])])
+    let (mut p, _) = native_test_plan(bodies[0])
+    for b in 1u64 .. list.len(p.blocks) {
+        let mut ops: List[machine.Op] = []
+        for _ in 0u64 .. 12 {
+            list.push(mut ops, machine.Expect(loc: machine.Reg(machine.RDI), name: 0))
+        }
+        list.extend(mut ops, clone(p.blocks[b].ops))
+        p.blocks[b].ops = take ops
+    }
+    x86_64.tighten(mut p)
+    let mut probes = 0u64
+    for insn in decoded(code_of(encoded(p, 0, 0))) {
+        if insn.opcode == 0x0FA3 {
+            probes += 1
+        }
+    }
+    assert(probes == 2, "\(probes)")
+}

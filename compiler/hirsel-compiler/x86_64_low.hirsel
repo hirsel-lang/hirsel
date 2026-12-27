@@ -1199,6 +1199,8 @@ type ChainStep =
     | Limb(sub: bool, from: CarryFrom, dst: u8, x: Operand, y: Operand)
     // The carry of `x` less `y`.
     | Ask(x: Operand, y: Operand)
+    // Whether `src` holds anything but zero, asked by negating it in `by`.
+    | Raise(src: u8, by: u8)
     | Flag(dst: u8)
 
 type ChainFlags = NotAsked | Compared(u64, u64) | Carries(u64)
@@ -1354,6 +1356,25 @@ fn chain_whole(mut w: ChainWalk, a: u64, b: u64) -> Option[u64] {
     None
 }
 
+// A register that holds the word whose borrow from zero is the carry `v`.
+fn raised_from(w: ChainWalk, v: u64) -> Option[u8] {
+    let CarryOf(t) = w.nodes[v] else {
+        return None
+    }
+    let Total(sub: true, x: zero, y: word) = w.nodes[t] else {
+        return None
+    }
+    if w.nodes[zero] != Number(0) {
+        return None
+    }
+    for r in 0u64 .. 16 {
+        if w.have[r] == word {
+            return Some(ir.narrow(r))
+        }
+    }
+    None
+}
+
 // The plan writes `x` plus or minus `y` to `d`, leaving its flags when `sets`.
 fn chain_sum(mut w: ChainWalk, d: u8, sub: bool, x: u64, y: u64, sets: bool, late: bool) -> bool {
     if !sub {
@@ -1384,6 +1405,7 @@ fn chain_sum(mut w: ChainWalk, d: u8, sub: bool, x: u64, y: u64, sets: bool, lat
         w.flag = Some(own)
         return true
     }
+    let mut raised: Option[u8] = None
     let (rest, from) = if w.flag == Some(y) {
         (x, FlagIn)
     } else if !sub && w.flag == Some(x) {
@@ -1392,12 +1414,21 @@ fn chain_sum(mut w: ChainWalk, d: u8, sub: bool, x: u64, y: u64, sets: bool, lat
         (x, OneIn)
     } else if !sub && w.nodes[x] == Number(1) {
         (y, OneIn)
+    } else if let Some(r) = raised_from(w, y) {
+        raised = Some(r)
+        (x, FlagIn)
+    } else if let Some(r) = raised_from(w, x) && !sub {
+        raised = Some(r)
+        (y, FlagIn)
     } else {
         return true
     }
     if let Some(l) = chain_place(w, rest, d) {
         if from == OneIn {
             return true
+        }
+        if let Some(r) = raised {
+            list.push(mut w.steps, Raise(src: r, by: r))
         }
         list.push(mut w.steps, Limb(sub: sub, from: from, dst: d, x: l, y: AsNumber(0)))
         w.flag = Some(own)
@@ -1410,6 +1441,9 @@ fn chain_sum(mut w: ChainWalk, d: u8, sub: bool, x: u64, y: u64, sets: bool, lat
         }
         let (Some(l), Some(r)) = (chain_place(w, p, d), chain_place(w, q, d)) else {
             return true
+        }
+        if let Some(s) = raised {
+            list.push(mut w.steps, Raise(src: s, by: s))
         }
         list.push(mut w.steps, Limb(sub: sub, from: from, dst: d, x: l, y: r))
         let whole = chain_node(mut w, WholeOf(v))
@@ -1534,6 +1568,11 @@ fn follow_chain(
         }
         return true
     }
+    if let machine.Test(l) = ops[j] && w.opened {
+        let y = chain_number(mut w, 0)
+        w.asked = Compared(w.want[int.widen(l)], y)
+        return true
+    }
     if let machine.CmpImm(left: l, imm: n) = ops[j] && w.opened {
         let y = chain_number(mut w, n)
         w.asked = Compared(w.want[int.widen(l)], y)
@@ -1545,6 +1584,8 @@ fn follow_chain(
             Compared(l, r) => if c == machine.Below {
                 chain_below(mut w, l, r)
             } else if c == machine.Above {
+                chain_below(mut w, r, l)
+            } else if c == machine.NonZero && w.nodes[r] == Number(0) {
                 chain_below(mut w, r, l)
             } else {
                 return false
@@ -1602,9 +1643,99 @@ fn opens_chain(o: machine.Op) -> bool {
     steps_word(o) != None
 }
 
+// Whether `o` asks if a word is zero.
+fn asks_zero(o: machine.Op) -> bool {
+    if let machine.Test(r) | machine.CmpImm(left: r, imm: 0) = o {
+        r < 16
+    } else {
+        false
+    }
+}
+
+// Whether the answer op `j` writes to `d` is soon added to a word or taken from one.
+fn answer_joins(ops: List[machine.Op], j: u64, d: u8, limit: u64) -> bool {
+    let mut held = reg_bit(d)
+    let mut at = j
+    for _ in 0u64 .. 8 {
+        at = past(ops, at + 1)
+        if at >= limit {
+            return false
+        }
+        if let machine.Extend(dst: to, src: s, width: 1, signed: false) = ops[at] && to < 16 {
+            if held & reg_bit(s) == 0 {
+                return false
+            }
+            held = held | reg_bit(to)
+            continue
+        }
+        if let Some((to, s)) = word_move(ops, at) {
+            held = if held & reg_bit(s) != 0 {
+                held | reg_bit(to)
+            } else {
+                held & ~reg_bit(to)
+            }
+            continue
+        }
+        if let machine.Move(dst: machine.Reg(to), ..) | machine.Imm(dst: to, ..) = ops[at] {
+            held = held & ~reg_bit(to)
+            continue
+        }
+        if let machine.Address(dst: to, at: sum) = ops[at] && to < 16 && sum.shift == 0 {
+            if sum.base < 16 && held & reg_bit(sum.base) != 0
+                || sum.index < 16 && held & reg_bit(sum.index) != 0 {
+                return true
+            }
+            held = held & ~reg_bit(to)
+            continue
+        }
+        if let machine.Arith(
+            op: ao,
+            dst: to,
+            src: s,
+        ) = ops[at] && to < 16 && s < 16 && (ao == machine.Add || ao == machine.Sub) {
+            if held & reg_bit(s) != 0 || ao == machine.Add && held & reg_bit(to) != 0 {
+                return true
+            }
+            continue
+        }
+        if steps_word(ops[at]) == None {
+            return false
+        }
+    }
+    false
+}
+
+// Whether op `j` starts to ask if a word is zero, for an answer that a sum takes as its carry.
+// The answer's register may be cleared first.
+fn word_question(ops: List[machine.Op], j: u64, limit: u64) -> bool {
+    if let machine.Imm(bits: 0, ..) = ops[j] {} else if !asks_zero(ops[j]) {
+        return false
+    }
+    let mut asked = false
+    let mut at = j
+    for _ in 0u64 .. 6 {
+        if at >= limit {
+            return false
+        }
+        if let machine.SetBit(cond: machine.NonZero, dst: d) = ops[at] {
+            return asked && d < 16 && answer_joins(ops, at, d, limit)
+        }
+        if asks_zero(ops[at]) && !asked {
+            asked = true
+        } else if let machine.Imm(..) = ops[at] {} else {
+            return false
+        }
+        at = past(ops, at + 1)
+    }
+    false
+}
+
 // The question a carry chain that begins at op `j` first asks: a sum, the copy of a word that
 // starts one, or a comparison, with an answer that is a carry soon after it.
 fn chain_question(ops: List[machine.Op], j: u64, limit: u64) -> Option[machine.Cond] {
+    if word_question(ops, j, limit) {
+        return Some(machine.NonZero)
+    }
     let copied = if let machine.Move(dst: machine.Reg(d), src: _) = ops[j] {
         let at = past(ops, j + 1)
         d < 16 && at < limit && steps_word(ops[at]) == Some(d)
@@ -1625,6 +1756,9 @@ fn chain_question(ops: List[machine.Op], j: u64, limit: u64) -> Option[machine.C
                 return Some(c)
             }
             return None
+        }
+        if word_question(ops, at, limit) {
+            return Some(machine.NonZero)
         }
         if let machine.Move(..) | machine.Imm(..) = ops[at] {
             continue
@@ -1650,6 +1784,7 @@ fn step_effect(s: ChainStep) -> (u64, u64) {
         Keep(src: r, ..) => (reg_bit(r), 0),
         Limb(dst: d, x: x, y: y, ..) => (operand_bit(x) | operand_bit(y), reg_bit(d)),
         Ask(x: x, y: y) => (operand_bit(x) | operand_bit(y), 0),
+        Raise(src: r, ..) => (reg_bit(r), 0),
         Flag(dst: d) => (0, reg_bit(d)),
     }
 }
@@ -1725,7 +1860,7 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
                 }
                 Limb(sub: sub, from: from, dst: d, x: x, y: y)
             }
-            Keep(..) | Ask(..) => continue,
+            Keep(..) | Ask(..) | Raise(..) => continue,
         }
         steps[first] = first_step
         for k in first + 1 .. at {
@@ -1747,6 +1882,14 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
                     y: y,
                 ) => Limb(sub: sub, from: from, dst: to, x: renamed(x, s, d), y: renamed(y, s, d)),
                 Ask(x: x, y: y) => Ask(x: renamed(x, s, d), y: renamed(y, s, d)),
+                Raise(src: r, ..) => {
+                    let from = if r == s {
+                        d
+                    } else {
+                        r
+                    }
+                    Raise(src: from, by: from)
+                }
                 Flag(dst: to) => Flag(dst: to),
             }
         }
@@ -1757,6 +1900,30 @@ fn land_steps(mut steps: List[ChainStep], live: u64) {
         list.truncate(mut steps, rest)
         c = at
     }
+}
+
+// Negate a word read again later in a copy, for which the limb after it must have room.
+fn settle_raises(mut steps: List[ChainStep], live: u64) -> bool {
+    let mut need = live
+    let mut k = list.len(steps)
+    while k > 0 {
+        k -= 1
+        if let Raise(src: s, ..) = steps[k] && need & reg_bit(s) != 0 {
+            if k + 1 == list.len(steps) {
+                return false
+            }
+            let Limb(dst: d, x: x, y: y, ..) = steps[k + 1] else {
+                return false
+            }
+            if (operand_bit(x) | operand_bit(y) | reg_bit(s)) & reg_bit(d) != 0 {
+                return false
+            }
+            steps[k] = Raise(src: s, by: d)
+        }
+        let (reads, writes) = step_effect(steps[k])
+        need = (need & ~writes) | reads
+    }
+    true
 }
 
 // The operands of a limb in the order that keeps its destination's old word, if one does.
@@ -1800,6 +1967,13 @@ fn step_cost(s: ChainStep) -> Option[(u64, u64)] {
         Ask(x: AsNumber(_), ..) | Ask(x: InFrame(_), y: InFrame(_) | AsNumber(_)) => None,
         Ask(x: InFrame(_), y: InRegister(_)) => Some((1, 8)),
         Ask(x: InRegister(_), y: y) => Some((1, operand_bytes(y))),
+        Raise(src: s, by: r) => Some(
+            if s == r {
+                (1, 3)
+            } else {
+                (2, 6)
+            },
+        ),
         Limb(sub: sub, from: from, dst: d, x: x, y: y) => {
             let (l, r) = limb_sides(sub, d, x, y)?
             let mut insns = 1u64
@@ -1845,6 +2019,10 @@ fn carry_chain(
 ) -> Option[Chain] {
     let ops = view p.blocks[at.block].ops
     for late in [false, true] {
+        // A carry that starts out in a word goes to the flag right before the first limb.
+        if asked == machine.NonZero && !late {
+            continue
+        }
         let mut w = ChainWalk(
             nodes: [],
             want: [0; 16],
@@ -1894,6 +2072,9 @@ fn carry_chain(
                     continue
                 }
             }
+            if asked == machine.NonZero && asks_zero(ops[j]) {
+                w.opened = true
+            }
             if !follow_chain(mut w, p, ops, j, late) {
                 break
             }
@@ -1918,6 +2099,7 @@ fn carry_chain(
         let live = live_at(p, ins, mut tail, at.block, end)
         let mut steps = needed_steps(w.steps, count, live)
         land_steps(mut steps, live)
+        let mut fits = settle_raises(mut steps, live)
         let mut plan_insns = 0u64
         let mut plan_bytes = 0u64
         for k in at.op .. end {
@@ -1928,7 +2110,6 @@ fn carry_chain(
         }
         let mut insns = 0u64
         let mut room = 0u64
-        let mut fits = true
         for s in view steps {
             if let Some((n, size)) = step_cost(s) {
                 insns += n
@@ -2016,6 +2197,10 @@ fn emit_chain(mut a: Asm, at: At, steps: List[ChainStep]) -> Result[(), EncodeFa
             Ask(x: InFrame(slot), y: InRegister(r)) => frame_op(mut a, at, 0x39, r, slot)?,
             Ask(x: InFrame(_), y: InFrame(_) | AsNumber(_)) | Ask(x: AsNumber(_), ..) => {
                 return Error(Shape(block: at.block, op: at.op))
+            }
+            Raise(src: r, by: d) => {
+                put_operand(mut a, at, d, InRegister(r))?
+                low_op(mut a, [0xF7], 3, d, true, false)?
             }
             Limb(sub: sub, from: from, dst: d, x: x, y: y) => {
                 let Some((l, r)) = limb_sides(sub, d, x, y) else {
@@ -2401,6 +2586,44 @@ fn join_trailing_sums(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64])
     }
 }
 
+// A loop that carries words around ends in its own step and then copies of what it made. Put the
+// copies first, where the chain that made the words can leave them in place.
+fn copies_before_step(p: machine.Plan, mut ops: List[machine.Op]) {
+    let mut end = list.len(ops)
+    while end > 0 {
+        if let machine.Jump(..) = ops[end - 1] {} else if !silent(ops[end - 1]) {
+            break
+        }
+        end -= 1
+    }
+    let mut step = end
+    loop {
+        let Some(before) = preceding_op(ops, step) else {
+            return
+        }
+        step = before
+        if let machine.Move(..) = ops[step] {} else {
+            break
+        }
+    }
+    let machine.ArithImm(op: machine.Add | machine.Sub, dst: d, ..) = ops[step] else {
+        return
+    }
+    let mut k = step + 1
+    while k < end {
+        let (reads, writes) = reg_effect(p, ops, k)
+        if (reads | writes) & reg_bit(d) != 0 {
+            break
+        }
+        k += 1
+    }
+    let moved = ops[step]
+    for at in step + 1 .. k {
+        ops[at - 1] = ops[at]
+    }
+    ops[k - 1] = moved
+}
+
 fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) {
     join_trailing_sums(mut p, mut ins, kinds)
     for i in 0u64 .. list.len(p.blocks) {
@@ -2408,6 +2631,7 @@ fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) 
             continue
         }
         let mut ops = replace(mut p.blocks[i].ops, [])
+        copies_before_step(p, mut ops)
         let mut dropped = settle_carries(p, mut ops)
         for j in 0u64 .. list.len(ops) {
             let machine.SetBit(cond: cond, dst: d) = ops[j] else {
@@ -2610,6 +2834,28 @@ fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) 
     }
 }
 
+// The register that rcx was copied from for the shift at op `shift` and that still holds the
+// count there, or rcx itself.
+fn count_source(p: machine.Plan, ops: List[machine.Op], shift: u64) -> u8 {
+    let mut changed = 0u64
+    let mut k = shift
+    for _ in 0u64 .. 8 {
+        let Some(before) = preceding_op(ops, k) else {
+            break
+        }
+        k = before
+        let writes = writes_of(p, ops, k)
+        if writes & reg_bit(machine.RCX) != 0 {
+            if let Some((_, src)) = word_move(ops, k) && changed & reg_bit(src) == 0 {
+                return src
+            }
+            break
+        }
+        changed = changed | writes
+    }
+    machine.RCX
+}
+
 fn mask_test(
     mut p: machine.Plan,
     mut ins: List[u64],
@@ -2648,15 +2894,7 @@ fn mask_test(
     if r != init {
         return false
     }
-    let mut count = machine.RCX
-    if let Some(before) = preceding_op(ops, shift) {
-        if let machine.Move(
-            dst: machine.Reg(dst),
-            src: machine.Reg(src),
-        ) = ops[before] && dst == machine.RCX && src < 16 {
-            count = src
-        }
-    }
+    let count = count_source(p, ops, shift)
     if list.is_empty(ins) {
         solve_live(p, mut ins, mut scratch, true)
     }
@@ -3036,7 +3274,10 @@ fn copy_bit_probes(mut p: machine.Plan, mut ins: List[u64], mut scratch: Backend
         let ops = view p.blocks[t].ops
         // Words the test replaced may still stand before it.
         let mut test = past(ops, 0)
-        while test < list.len(ops) && test < 8 {
+        for _ in 0u64 .. 8 {
+            if test >= list.len(ops) {
+                break
+            }
             if let machine.Imm(..) = ops[test] {} else if word_move(ops, test) == None {
                 break
             }
@@ -3854,6 +4095,37 @@ fn dead_word(
     live_at(p, ins, mut scratch.tail, i, at) & reg_bit(r) == 0
 }
 
+// The other factor of a wide product that takes the word loaded into `r` right before op `k`,
+// and the op after the product.
+fn loaded_factor(ops: List[machine.Op], k: u64, r: u8) -> Option[(u8, u64)] {
+    let (first, left) = word_move(ops, k)?
+    let second = past(ops, k + 1)
+    let (next, right) = word_move(ops, second)?
+    if first != machine.RAX || next != machine.R10 || left == machine.RAX || r == machine.RAX {
+        return None
+    }
+    let at = past(ops, second + 1)
+    if at >= list.len(ops) {
+        return None
+    }
+    let machine.Wide(op: machine.UMul) = ops[at] else {
+        return None
+    }
+    if left == r {
+        // The square of the word finds it in rax.
+        let other = if right == r {
+            machine.RAX
+        } else {
+            right
+        }
+        return Some((other, at + 1))
+    }
+    if right == r {
+        return Some((left, at + 1))
+    }
+    None
+}
+
 fn scalar_operand(
     mut a: Asm,
     p: machine.Plan,
@@ -3862,6 +4134,7 @@ fn scalar_operand(
     i: u64,
     j: u64,
     limit: u64,
+    v3: bool,
 ) -> Result[Option[u64], EncodeFault] {
     let ops = view p.blocks[i].ops
     let mut at = j + 1
@@ -3871,7 +4144,20 @@ fn scalar_operand(
     if k >= limit {
         return Ok(None)
     }
-    if let machine.LoadAt(dst: r, at: x, width: width, ..) = ops[j] {
+    if let machine.LoadAt(dst: r, at: x, width: width, signed: signed) = ops[j] {
+        // The product with BMI2 names both of its results instead.
+        if !v3 && r < 16 {
+            if let Some((other, end)) = loaded_factor(ops, k, r) {
+                if end <= limit
+                    && (r == machine.RDX || dead_word(p, mut ins, mut scratch, i, end, r))
+                    && dead_word(p, mut ins, mut scratch, i, end, machine.R10) {
+                    let load = machine.LoadAt(dst: machine.RAX, at: x, width: width, signed: signed)
+                    op(mut a, p, At(block: i, op: j), load)?
+                    low_op(mut a, [0xF7], 4, other, true, false)?
+                    return Ok(Some(end))
+                }
+            }
+        }
         let machine.Arith(op: machine.Mul, dst: d, src: s) = ops[k] else {
             return Ok(None)
         }
