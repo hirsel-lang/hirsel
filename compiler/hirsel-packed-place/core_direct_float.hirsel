@@ -293,12 +293,7 @@ pkg fn float_minmax(
     (take insts, next)
 }
 
-fn shift_right_128_sticky(
-    mut e: Emit,
-    hi: WordId,
-    lo: WordId,
-    d: WordId,
-) -> (WordId, WordId) {
+fn shift_right_128_sticky(mut e: Emit, hi: WordId, lo: WordId, d: WordId) -> (WordId, WordId) {
     let zero = word(mut e, 0)
     let one = word(mut e, 1)
     let c64 = word(mut e, 64)
@@ -482,4 +477,131 @@ pkg fn float_mul_add(
     let r3 = choose(mut e, ab_inf, inf_val, r2, None)
     let _ = choose(mut e, make_nan, quiet, r3, Some(dst))
     done(take e)
+}
+
+fn float_step(
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+    name: String,
+    x: WordId,
+    y: WordId,
+) -> WordId {
+    let v = fresh(mut out.raw)
+    machine_call(mut b, mut out, name, [x, y], v)
+    v
+}
+
+// `yes` where `test` is one and `no` where it is zero.
+fn picked(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    test: WordId,
+    yes: WordId,
+    no: WordId,
+) -> WordId {
+    let kept = masked(mut b, mut out, test, no, true)
+    let taken = masked(mut b, mut out, test, yes, false)
+    wrapping(mut b, mut out, hcompiler.ir.BitOr, kept, taken)
+}
+
+// `x` where `test` is one, or where it is zero when `inverse`, and zero otherwise.
+fn masked(
+    mut b: hcompiler.ir.Body,
+    mut out: RawOut,
+    test: WordId,
+    x: WordId,
+    inverse: bool,
+) -> WordId {
+    let mask = if inverse {
+        let one = constant(mut b, mut out, 1)
+        wrapping(mut b, mut out, hcompiler.ir.Sub, test, one)
+    } else {
+        let zero = constant(mut b, mut out, 0)
+        wrapping(mut b, mut out, hcompiler.ir.Sub, zero, test)
+    }
+    wrapping(mut b, mut out, hcompiler.ir.BitAnd, x, mask)
+}
+
+// A square root, or a whole number near `x`. Adding and then subtracting 2^p rounds a smaller
+// magnitude to nearest even, and the other directions correct that by one.
+fn float_unary(
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+    kind: u8,
+    lane: u8,
+    x: WordId,
+    dst: WordId,
+) -> Result[(), String] {
+    let ty = if lane == 10 {
+        "f32"
+    } else {
+        "f64"
+    }
+    if kind == 0 {
+        machine_call(mut b, mut out, "\(ty)_sqrt", [x], dst)
+        return Ok(())
+    }
+    if kind > 5 {
+        return Error("floating ScalarUnary \(kind)")
+    }
+    let (p, bias, top) = float_format(lane)
+    let less = "\(ty)_lt"
+    let add = "\(ty)_add"
+    let sub = "\(ty)_sub"
+    let mask = constant(mut b, mut out.raw, (1u64 << top) - 1)
+    let size = wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, x, mask)
+    let sign = wrapping(mut b, mut out.raw, hcompiler.ir.BitXor, x, size)
+    let big = constant(mut b, mut out.raw, (bias + p) << p)
+    let one = constant(mut b, mut out.raw, bias << p)
+    let sum = float_step(mut b, mut out, add, size, big)
+    let mut whole = float_step(mut b, mut out, sub, sum, big)
+    if kind != 5 {
+        let over = float_step(mut b, mut out, less, size, whole)
+        let excess = masked(mut b, mut out.raw, over, one, false)
+        whole = float_step(mut b, mut out, sub, whole, excess)
+    }
+    if kind == 4 {
+        let half = constant(mut b, mut out.raw, (bias - 1) << p)
+        let rest = float_step(mut b, mut out, sub, size, whole)
+        let up = float_step(mut b, mut out, "\(ty)_le", half, rest)
+        let more = masked(mut b, mut out.raw, up, one, false)
+        whole = float_step(mut b, mut out, add, whole, more)
+    }
+    if kind == 1 || kind == 2 {
+        let none = constant(mut b, mut out.raw, 0)
+        let away = compare_words(
+            mut b,
+            mut out.raw,
+            if kind == 1 {
+                hcompiler.ir.Ne
+            } else {
+                hcompiler.ir.Eq
+            },
+            sign,
+            none,
+        )
+        let below = float_step(mut b, mut out, less, whole, size)
+        let up = wrapping(mut b, mut out.raw, hcompiler.ir.BitAnd, below, away)
+        let more = masked(mut b, mut out.raw, up, one, false)
+        whole = float_step(mut b, mut out, add, whole, more)
+    }
+    let near = wrapping(mut b, mut out.raw, hcompiler.ir.BitOr, whole, sign)
+    let inf = constant(mut b, mut out.raw, (2 * bias + 1) << p)
+    let quiet = constant(mut b, mut out.raw, ((2 * bias + 1) << p) | (1u64 << (p - 1)))
+    let nan = compare_words(mut b, mut out.raw, hcompiler.ir.Gt, size, inf)
+    let far = picked(mut b, mut out.raw, nan, quiet, x)
+    let small = compare_words(mut b, mut out.raw, hcompiler.ir.Lt, size, big)
+    let found = picked(mut b, mut out.raw, small, near, far)
+    list.push(
+        mut b.insts,
+        hcompiler.ir.Binary(
+            op: hcompiler.ir.BitOr,
+            ty: hcompiler.ir.U64,
+            result: dst,
+            left: found,
+            right: found,
+            fail: None,
+        ),
+    )
+    Ok(())
 }
