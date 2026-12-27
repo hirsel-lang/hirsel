@@ -446,6 +446,9 @@ fn rn_inst(
                 }
             } else {
                 rn_store(mut vm, at, names[ir.value_name(v)])
+                if width == 16 {
+                    rn_store(mut vm, at + 8, names[ir.names(b) + ir.value_name(v)])
+                }
             }
         }
         ir.Tick(..) => {}
@@ -455,7 +458,7 @@ fn rn_inst(
             let mut args: List[u64] = list.new()
             for i in int.widen(row.args.start) .. ir.end(row.args) {
                 match b.args[i] {
-                    ir.ByValue(v) => list.push(mut args, names[ir.value_name(v)]),
+                    ir.ByValue(v) => rn_push(b, names, v, mut args),
                     ir.ByAddress(a) => list.push(mut args, names[ir.address_name(b, a)]),
                 }
             }
@@ -486,15 +489,51 @@ fn rn_inst(
                 }
                 return rn_fails(row.fail)
             }
-            if list.len(results) != int.widen(row.results.len) {
-                fail("a call gave \(list.len(results)) results for \(row.results.len)")
-            }
-            for j in 0u64 .. list.len(results) {
-                names[ir.value_name(b.pool[int.widen(row.results.start) + j])] = results[j]
+            if !rn_bind(b, mut names, row.results, results) {
+                fail("a call gave \(list.len(results)) words for \(row.results.len) results")
             }
         }
     }
     RN_NONE
+}
+
+// A whole vector passes as its low word and then its high word, as `packed_call` takes it.
+fn rn_push(b: ir.Body, names: List[u64], v: ir.ValueId, mut words: List[u64]) {
+    list.push(mut words, names[ir.value_name(v)])
+    if machine.is_wide(b, v) {
+        list.push(mut words, names[ir.names(b) + ir.value_name(v)])
+    }
+}
+
+fn rn_words(b: ir.Body, names: List[u64], values: ir.Range) -> List[u64] {
+    let mut words: List[u64] = list.new()
+    for i in int.widen(values.start) .. ir.end(values) {
+        rn_push(b, names, b.pool[i], mut words)
+    }
+    words
+}
+
+// Whether `words` were exactly the words of `values`, which then hold them.
+fn rn_bind(b: ir.Body, mut names: List[u64], values: ir.Range, words: List[u64]) -> bool {
+    let mut at = 0u64
+    for i in int.widen(values.start) .. ir.end(values) {
+        let v = b.pool[i]
+        let wide = machine.is_wide(b, v)
+        let next = if wide {
+            at + 2
+        } else {
+            at + 1
+        }
+        if next > list.len(words) {
+            return false
+        }
+        names[ir.value_name(v)] = words[at]
+        if wide {
+            names[ir.names(b) + ir.value_name(v)] = words[at + 1]
+        }
+        at = next
+    }
+    at == list.len(words)
 }
 
 fn rn_edge(b: ir.Body, names: List[u64], e: ir.EdgeId) -> (u64, List[u64]) {
@@ -522,11 +561,8 @@ fn rn_exec(mut vm: RnVm, bodies: List[ir.Body], b: ir.Body, args: List[u64]) -> 
     let mut saved_status = 0u64
     loop {
         let blk = b.blocks[at]
-        if int.widen(blk.params.len) != list.len(incoming) {
-            fail("block \(at) takes \(blk.params.len) values, given \(list.len(incoming))")
-        }
-        for j in 0u64 .. list.len(incoming) {
-            names[ir.value_name(ir.param(b, at, j))] = incoming[j]
+        if !rn_bind(b, mut names, blk.params, incoming) {
+            fail("block \(at) takes \(blk.params.len) values, given \(list.len(incoming)) words")
         }
         let mut failed = RN_NONE
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
@@ -544,12 +580,12 @@ fn rn_exec(mut vm: RnVm, bodies: List[ir.Body], b: ir.Body, args: List[u64]) -> 
             incoming = list.new()
             continue
         }
-        let (next, given) = match blk.term {
-            ir.Jump(e) => rn_edge(b, names, e),
+        let taken = match blk.term {
+            ir.Jump(e) => e,
             ir.Branch(condition: x, yes: y, no: n) => if names[ir.value_name(x)] != 0 {
-                rn_edge(b, names, y)
+                y
             } else {
-                rn_edge(b, names, n)
+                n
             },
             ir.Switch(value: x, arms: arms, otherwise: o) => {
                 let key = names[ir.value_name(x)]
@@ -559,12 +595,14 @@ fn rn_exec(mut vm: RnVm, bodies: List[ir.Body], b: ir.Body, args: List[u64]) -> 
                         edge = b.arms[i].edge
                     }
                 }
-                rn_edge(b, names, edge)
+                edge
             }
             ir.Raise(cause: why, cleanup: Some(c)) => {
                 vm.status = int.widen(direct.cause_code(why));
                 saved_status = vm.status
-                (int.widen(c.id), list.new())
+                at = int.widen(c.id)
+                incoming = list.new()
+                continue
             }
             ir.Raise(cause: why, cleanup: None) => {
                 vm.status = int.widen(direct.cause_code(why));
@@ -578,17 +616,14 @@ fn rn_exec(mut vm: RnVm, bodies: List[ir.Body], b: ir.Body, args: List[u64]) -> 
             }
             ir.Return(r) => {
                 vm.status = 0
-                let mut out: List[u64] = list.new()
-                for i in int.widen(r.start) .. ir.end(r) {
-                    list.push(mut out, names[ir.value_name(b.pool[i])])
-                }
                 vm.sp = caller
-                return Some(out)
+                return Some(rn_words(b, names, r))
             }
             ir.Unreachable => fail("reached an unreachable terminator"),
         }
-        at = next
-        incoming = given
+        let edge = b.edges[int.widen(taken.id)]
+        at = int.widen(edge.target.id)
+        incoming = rn_words(b, names, edge.args)
     }
 }
 
@@ -5164,11 +5199,50 @@ fn packet_result_oracle(src: String, args: List[u64], expected: u64) {
     let b = lowered_first_body(src)
     let mut vm = rn_vm()
     assert(rn_exec(mut vm, [], b, args) == Some([expected]), src)
+    let compiled = compiled_packed_body(src)
+    let mut whole = rn_vm()
+    assert(rn_exec(mut whole, [], compiled, args) == Some([expected]), graph.print(compiled))
     let link = source_link(src)
     let got = returned(execute_with(link.image, [], link.starts[1], args, 1600))
     assert(got[1] == 0 && got[0] == expected, src)
     let m = result.unwrap(native.compile_release_member(0, b))
     assert(direct_check.references([take m], 0) == Ok(()), src)
+}
+
+@test
+fn vectors_cross_loop_edges_with_both_words() {
+    let src =
+        #|fn f(x: u64, y: u64, n: u64) -> u64 noalloc {
+        #|    let mut a: Simd[u64, 2] = simd.from([x, y])
+        #|    let mut b: Simd[u64, 2] = simd.from([y, x])
+        #|    for _ in 0u64 .. n {
+        #|        let next = simd.wrapping_add(a, b)
+        #|        a = b
+        #|        b = next
+        #|    }
+        #|    int.wrapping_add(simd.extract(b, 0), int.wrapping_mul(simd.extract(b, 1), 31))
+        #|}
+        #|
+    let compiled = compiled_packed_body(src)
+    let mut carried = 0u64
+    for blk in compiled.blocks {
+        for i in int.widen(blk.params.start) .. ir.end(blk.params) {
+            if machine.is_wide(compiled, compiled.pool[i]) {
+                carried += 1
+            }
+        }
+    }
+    assert(carried >= 2, graph.print(compiled))
+    let (x, y) = (0x9e3779b97f4a7c15u64, 0x0123456789abcdefu64)
+    for n in [0u64, 1u64, 2u64, 7u64] {
+        let mut low = (x, y)
+        let mut high = (y, x)
+        for _ in 0u64 .. n {
+            low = (low.1, int.wrapping_add(low.0, low.1))
+            high = (high.1, int.wrapping_add(high.0, high.1))
+        }
+        packet_result_oracle(src, [x, y, n], int.wrapping_add(low.1, int.wrapping_mul(high.1, 31)))
+    }
 }
 
 @test
