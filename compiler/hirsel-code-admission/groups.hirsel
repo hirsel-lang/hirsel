@@ -231,8 +231,10 @@ fn summarize_pair(
     shapes: List[u32],
     hooks: List[Hook],
     mut memo: LayoutMemo,
-    mut values: ValueIndex,
+    values: ValueIndex,
+    mut used: Bytes,
     checked: scoped fn(u64, Bytes, DecodedBody),
+    mut engine: Option[AdmissionError],
     mut late: Deferred,
     mut d: Debit,
 ) -> Result[BodySummary, AdmissionError] {
@@ -248,7 +250,7 @@ fn summarize_pair(
         member_layout(data, module, ty, ordinal, shapes, mask, mut memo, mut debit)
     }
     let mut body = decode_body_with(raw, layout, mut d)?
-    let mut summary = summarize(r, raw, annex, body, layout, mut late, mut d)?
+    let mut summary = summarize(r, raw, annex, body, layout, mut engine, mut late, mut d)?
     for loc in g.uses[ordinal] {
         if list.is_empty(body.constants) || option.is_some(late.value) {
             break
@@ -257,7 +259,7 @@ fn summarize_pair(
         let scratch = d.decoded
         if let Error(
             take problem,
-        ) = bind_values(raw, mut body, g.groups[i].items[j], mut values, mut d) {
+        ) = bind_values(raw, mut body, g.groups[i].items[j], values, mut used, mut d) {
             late.value = Some(take problem)
         } else if let Error(take failure) = check_core(raw, body.module, mut d) {
             let InvalidCoreIr(why) = view failure else {
@@ -273,10 +275,7 @@ fn summarize_pair(
     summary.bad_foreign = take bad
     // The caller reads the checked body before it is dropped. After a
     // deferred error the candidate is refused, so later bodies are not shown.
-    if option.is_none(late.engine)
-        && option.is_none(late.wf)
-        && option.is_none(late.bound_wf)
-        && option.is_none(late.value) {
+    if is_clean(late) {
         checked(ordinal, raw, body)
     }
     d.decoded = held
@@ -322,17 +321,102 @@ pub type PackHandoff {
     rows: List[AdmittedPack],
 }
 
+// Everything one body must pass, in the order a refusal names it.
+fn check_body(
+    c: Candidate,
+    g: GroupIndex,
+    foreign: ForeignIndex,
+    libs: List[PreparedIndex],
+    loaded: Option[Pack],
+    i: u64,
+    mut memo: LayoutMemo,
+    values: ValueIndex,
+    mut used: Bytes,
+    checked: scoped fn(u64, Bytes, DecodedBody),
+    mut engine: Option[AdmissionError],
+    mut late: Deferred,
+    mut d: Debit,
+) -> Result[BodySummary, AdmissionError] {
+    let r = view c.recipe
+    let pair = view r.bodies[i]
+    let mut own: Option[AdmissionError] = None
+    let summary = if let Some(p) = view loaded {
+        let pos = pack_entry(p, pair.body.hash)?
+        let annex = packed_annex(p, pos, pair.annex)?
+        if let Some(
+            take hit,
+        ) = reusable_summary(r, g, libs, i, values, mut used, mut engine, mut d)? {
+            take hit
+        } else {
+            let raw = unpack_body(p, pos, pair.body, mut d)?
+            let item = view p.bodies[pos]
+            let result = summarize_pair(
+                r,
+                g,
+                foreign,
+                i,
+                raw,
+                annex,
+                pair,
+                item.shapes,
+                item.hooks,
+                mut memo,
+                values,
+                mut used,
+                checked,
+                mut own,
+                mut late,
+                mut d,
+            )?
+            d.decoded -= list.len(raw)
+            take result
+        }
+    } else {
+        let raw = held_object(c, 0, pair.body)?
+        let annex = held_object(c, 1, pair.annex)?
+        if let Some(
+            take hit,
+        ) = reusable_summary(r, g, libs, i, values, mut used, mut engine, mut d)? {
+            take hit
+        } else {
+            summarize_pair(
+                r,
+                g,
+                foreign,
+                i,
+                raw,
+                annex,
+                pair,
+                [],
+                [],
+                mut memo,
+                values,
+                mut used,
+                checked,
+                mut own,
+                mut late,
+                mut d,
+            )?
+        }
+    }
+    if option.is_none(engine) {
+        engine = take own
+    }
+    Ok(take summary)
+}
+
 fn summaries(
     c: Candidate,
     g: GroupIndex,
     foreign: ForeignIndex,
     libs: List[PreparedIndex],
-    checked: scoped fn(u64, Bytes, DecodedBody),
+    pass: BodyPass,
     mut reuse: PackHandoff,
     mut late: Deferred,
     mut d: Debit,
 ) -> Result[List[BodySummary], AdmissionError] {
-    let mut values = value_index(c, mut d)?
+    let values = value_index(c, mut d)?
+    let mut used = filled(list.len(values.objects), 0)
     // Visit loose bodies first, then each pack once, even when body
     // hashes from several packs interleave. Restore recipe order for
     // address lookup only after recording the first engine and WF errors.
@@ -347,85 +431,63 @@ fn summaries(
     for i in 0u64 .. n {
         list.push(mut by_pack[pairs[i].pack], i)
     }
+    let mut ahead: Option[Ahead] = None
     for current in 0u64 .. count {
         let before = d.decoded
+        let done = if let Some(a) = view ahead {
+            current >= a.end
+        } else {
+            true
+        }
+        if done && list.is_empty(libs) {
+            ahead = check_ahead(c, g, foreign, values, by_pack, current, pass, d)
+        }
         let mut loaded: Option[Pack] = None
         if current != 0 {
-            let obj = view c.recipe.packs[current - 1]
-            let encoded = held_object(c, 0, obj)?
-            let raw = inflate_pack(encoded, obj.hash, mut d)?
-            loaded = Some(decode_pack(take raw, mut d)?)
+            if let Some(mut a) = ahead {
+                loaded = next_pack(mut a, current, mut d)
+            }
+            if option.is_none(loaded) {
+                loaded = Some(load_pack(c, current, mut d)?)
+            }
         }
         let pack_cost = d.decoded - before
-        let types = if let Some(p) = view loaded {
-            list.len(p.tables.shapes)
-        } else {
-            0u64
-        }
-        let mut memo = layout_memo_for(types)
+        let mut memo = pack_layouts(loaded)
         for i in by_pack[current] {
-            let pair = view pairs[i]
-            let mut required: Option[AdmissionError] = None
-            let mut summary = if let Some(p) = view loaded {
-                let pos = pack_entry(p, pair.body.hash)?
-                let annex = packed_annex(p, pos, pair.annex)?
-                if let Some(
-                    take hit,
-                ) = reusable_summary(c.recipe, g, libs, i, mut values, mut required, mut d)? {
-                    take hit
-                } else {
-                    let raw = unpack_body(p, pos, pair.body, mut d)?
-                    let item = view p.bodies[pos]
-                    let result = summarize_pair(
-                        c.recipe,
-                        g,
-                        foreign,
-                        i,
-                        raw,
-                        annex,
-                        pair,
-                        item.shapes,
-                        item.hooks,
-                        mut memo,
-                        mut values,
-                        checked,
-                        mut late,
-                        mut d,
-                    )?
-                    d.decoded -= list.len(raw)
-                    take result
-                }
+            let clean = if let Some(mut a) = ahead {
+                next_clean(mut a, late, d)
             } else {
-                let raw = held_object(c, 0, pair.body)?
-                let annex = held_object(c, 1, pair.annex)?
-                if let Some(
-                    take hit,
-                ) = reusable_summary(c.recipe, g, libs, i, mut values, mut required, mut d)? {
-                    take hit
-                } else {
-                    summarize_pair(
-                        c.recipe,
-                        g,
-                        foreign,
-                        i,
-                        raw,
-                        annex,
-                        pair,
-                        [],
-                        [],
-                        mut memo,
-                        mut values,
-                        checked,
-                        mut late,
-                        mut d,
-                    )?
-                }
+                None
             }
-            if option.is_some(required) {
-                summary.engine = take required
+            let mut engine: Option[AdmissionError] = None
+            let summary = if let Some(take body) = take clean {
+                d.decoded += body.decoded
+                d.slots += body.slots
+                d.object = None
+                for at in body.values {
+                    used[at] = 1
+                }
+                let CleanBody(summary: take summary, ..) = take body
+                take summary
+            } else {
+                check_body(
+                    c,
+                    g,
+                    foreign,
+                    libs,
+                    loaded,
+                    i,
+                    mut memo,
+                    values,
+                    mut used,
+                    pass.read,
+                    mut engine,
+                    mut late,
+                    mut d,
+                )?
             }
             if !option.is_some(late.engine) {
-                late.engine = replace(mut summary.engine, None)
+                late.engine = take engine
             }
             list.push(mut positions, i)
             list.push(mut rows, take summary)
@@ -471,8 +533,8 @@ fn summaries(
         }
     }
     d.decoded -= scratch
-    for i in 0u64 .. list.len(values.used) {
-        if values.used[i] == 0 {
+    for i in 0u64 .. list.len(used) {
+        if used[i] == 0 {
             late.surplus = Some(c.recipe.values[i].hash)
             break
         }

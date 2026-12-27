@@ -1,0 +1,356 @@
+// Each body of a recipe is checked on its own. Several threads can check the
+// bodies of a pack ahead of the visit that joins the results, and that visit
+// still decides everything: it takes only a clean result, and checks any other
+// body again itself. So the first error, and what it reports, never depend on
+// how many threads there were.
+
+/// How the caller lets a recipe's bodies be checked.
+scoped type BodyPass {
+    // Sees each body the joining thread checks.
+    read: scoped fn(u64, Bytes, DecodedBody),
+    workers: u64,
+    across: scoped fn(u64, scoped fn(u64) -> Bytes) -> Option[List[Bytes]],
+}
+
+fn no_threads(_: u64, _: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
+    None
+}
+
+// A body that passed every check with nothing deferred, and what it cost.
+type CleanBody: codec {
+    summary: BodySummary,
+    decoded: u64,
+    slots: u64,
+    // The value objects its constants bind.
+    values: List[u64],
+}
+
+// A pack decoded before its visit, or None for the loose bodies.
+type AheadPack {
+    pack: Option[Pack],
+    start: u64,
+    cost: u64,
+    object: Option[Key],
+}
+
+// The bodies of packs `first` up to `end`, checked before their visit. Pack 0
+// stands for the loose bodies.
+type Ahead {
+    first: u64,
+    end: u64,
+    packs: List[AheadPack],
+    parts: List[Bytes],
+    read: List[u64],
+    owner: List[u64],
+    next: u64,
+    // For each thread, the most a body's budget may already hold for its
+    // result to stand.
+    starts: List[u64],
+}
+
+fn nothing_deferred() -> Deferred {
+    Deferred(engine: None, wf: None, bound_wf: None, value: None, surplus: None)
+}
+
+fn is_clean(late: Deferred) -> bool {
+    option.is_none(late.engine)
+        && option.is_none(late.wf)
+        && option.is_none(late.bound_wf)
+        && option.is_none(late.value)
+}
+
+fn pack_layouts(loaded: Option[Pack]) -> LayoutMemo {
+    let Some(p) = view loaded else {
+        return layout_memo()
+    }
+    layout_memo_for(list.len(p.tables.shapes))
+}
+
+// Largest body first, each to the thread with the least work.
+fn body_owners(r: Recipe, rows: List[(u64, u64)], workers: u64) -> List[u64] {
+    let n = list.len(rows)
+    let mut rank: List[(u64, u64)] = list.with_capacity(n)
+    let mut owner: List[u64] = list.with_capacity(n)
+    for k in 0u64 .. n {
+        let (_, i) = rows[k]
+        list.push(mut rank, (int.U64_MAX - r.bodies[i].body.len, k))
+        list.push(mut owner, 0)
+    }
+    list.sort_ordered(mut rank)
+    let mut load: List[u64] = list.with_capacity(workers)
+    for _ in 0u64 .. workers {
+        list.push(mut load, 0)
+    }
+    for (size, k) in rank {
+        let mut best = 0u64
+        for w in 1u64 .. workers {
+            if load[w] < load[best] {
+                best = w
+            }
+        }
+        owner[k] = best
+        // The recipe states the length, so it can be any number.
+        let work = int.saturating_add(int.U64_MAX - size, 512)
+        load[best] = int.saturating_add(load[best], work)
+    }
+    take owner
+}
+
+// Where each thread's budget starts. A check only asks whether what it holds
+// fits below a ceiling, so a body that passes from a higher start also passes
+// from any lower one. The room above the starts adds up to less than the
+// recipe has left: half in equal shares, half by each thread's largest body.
+fn budget_starts(
+    r: Recipe,
+    rows: List[(u64, u64)],
+    owner: List[u64],
+    workers: u64,
+    d: Debit,
+) -> List[u64] {
+    let mut largest: List[u64] = list.with_capacity(workers)
+    for _ in 0u64 .. workers {
+        list.push(mut largest, 0)
+    }
+    for k in 0u64 .. list.len(rows) {
+        let (_, i) = rows[k]
+        let size = r.bodies[i].body.len
+        if size > largest[owner[k]] {
+            largest[owner[k]] = size
+        }
+    }
+    let mut total = 1u64
+    for size in largest {
+        total = int.saturating_add(total, size)
+    }
+    let half = (d.limits.decoded_bytes - d.decoded) / 2
+    let mut starts: List[u64] = list.with_capacity(workers)
+    for size in largest {
+        let part = half / 1024 * (size / (total / 1024 + 1))
+        list.push(mut starts, d.limits.decoded_bytes - half / (workers + 1) - part)
+    }
+    take starts
+}
+
+fn load_pack(c: Candidate, ordinal: u64, mut d: Debit) -> Result[Pack, AdmissionError] {
+    let obj = view c.recipe.packs[ordinal - 1]
+    let raw = inflate_pack(held_object(c, 0, obj)?, obj.hash, mut d)?
+    decode_pack(take raw, mut d)
+}
+
+// The packs from `first` on, while they fit a sixteenth of the room left. A pack
+// that cannot be decoded ends the run: its own visit says why.
+fn packs_ahead(c: Candidate, first: u64, mut d: Debit) -> List[AheadPack] {
+    let most = (d.limits.decoded_bytes - d.decoded) / 16
+    let base = d.decoded
+    let mut out: List[AheadPack] = []
+    for ordinal in first .. list.len(c.recipe.packs) + 1 {
+        if ordinal == 0 {
+            list.push(mut out, AheadPack(pack: None, start: d.decoded, cost: 0, object: None))
+            continue
+        }
+        let start = d.decoded
+        if start - base > most {
+            break
+        }
+        let Ok(take pack) = load_pack(c, ordinal, mut d) else {
+            d.decoded = start
+            break
+        }
+        list.push(
+            mut out,
+            AheadPack(
+                pack: Some(take pack),
+                start: start,
+                cost: d.decoded - start,
+                object: clone(d.object),
+            ),
+        )
+    }
+    take out
+}
+
+fn check_ahead(
+    c: Candidate,
+    g: GroupIndex,
+    foreign: ForeignIndex,
+    values: ValueIndex,
+    by_pack: List[List[u64]],
+    first: u64,
+    pass: BodyPass,
+    d: Debit,
+) -> Option[Ahead] {
+    if pass.workers < 2 {
+        return None
+    }
+    let mut held = clone(d)
+    let packs = packs_ahead(c, first, mut held)
+    let end = first + list.len(packs)
+    let mut rows: List[(u64, u64)] = []
+    for ordinal in first .. end {
+        for i in by_pack[ordinal] {
+            list.push(mut rows, (ordinal, i))
+        }
+    }
+    let n = list.len(rows)
+    let workers = if pass.workers > n {
+        n
+    } else {
+        pass.workers
+    }
+    if workers < 2 {
+        return None
+    }
+    let owner = body_owners(c.recipe, rows, workers)
+    let starts = budget_starts(c.recipe, rows, owner, workers, held)
+    let parts = (pass.across)(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut start = clone(held)
+            start.decoded = starts[w]
+            start.slots = 0
+            clean_bodies(c, g, foreign, values, first, packs, rows, owner, w, start)
+        },
+    )?
+    if list.len(parts) != workers {
+        return None
+    }
+    let mut read: List[u64] = list.with_capacity(workers)
+    for _ in 0u64 .. workers {
+        list.push(mut read, 0)
+    }
+    Some(Ahead(
+        first: first,
+        end: end,
+        packs: take packs,
+        parts: take parts,
+        read: take read,
+        owner: take owner,
+        next: 0,
+        starts: take starts,
+    ))
+}
+
+// One row for each body of thread `w`: its length, then a CleanBody. An empty
+// row leaves the body to the joining thread.
+fn clean_bodies(
+    c: Candidate,
+    g: GroupIndex,
+    foreign: ForeignIndex,
+    values: ValueIndex,
+    first: u64,
+    packs: List[AheadPack],
+    rows: List[(u64, u64)],
+    owner: List[u64],
+    w: u64,
+    start: Debit,
+) -> Bytes {
+    let codec: std.codec.Codec[CleanBody] = std.codec.of()
+    let mut memo = layout_memo()
+    let mut of = int.U64_MAX
+    let mut out: Bytes = []
+    let mut row: Bytes = []
+    for k in 0u64 .. list.len(rows) {
+        if owner[k] != w {
+            continue
+        }
+        let (ordinal, i) = rows[k]
+        let loaded = view packs[ordinal - first].pack
+        if ordinal != of {
+            memo = pack_layouts(loaded)
+            of = ordinal
+        }
+        list.clear(mut row)
+        if let Some(clean) = clean_body(c, g, foreign, values, loaded, i, mut memo, start) {
+            if let Error(_) = std.codec.encode(codec, mut row, clean) {
+                list.clear(mut row)
+            }
+        }
+        std.codec.put_u64(mut out, list.len(row))
+        list.append(mut out, row)
+    }
+    take out
+}
+
+fn clean_body(
+    c: Candidate,
+    g: GroupIndex,
+    foreign: ForeignIndex,
+    values: ValueIndex,
+    loaded: Option[Pack],
+    i: u64,
+    mut memo: LayoutMemo,
+    start: Debit,
+) -> Option[CleanBody] {
+    let mut d = clone(start)
+    let mut late = nothing_deferred()
+    let mut engine: Option[AdmissionError] = None
+    let mut used = filled(list.len(values.objects), 0)
+    let Ok(
+        take summary,
+    ) = check_body(
+        c,
+        g,
+        foreign,
+        [],
+        loaded,
+        i,
+        mut memo,
+        values,
+        mut used,
+        unread,
+        mut engine,
+        mut late,
+        mut d,
+    ) else {
+        return None
+    }
+    if !is_clean(late) || option.is_some(engine) {
+        return None
+    }
+    let mut bound: List[u64] = []
+    for at in 0u64 .. list.len(used) {
+        if used[at] != 0 {
+            list.push(mut bound, at)
+        }
+    }
+    Some(CleanBody(
+        summary: take summary,
+        decoded: d.decoded - start.decoded,
+        slots: d.slots,
+        values: take bound,
+    ))
+}
+
+// Pack `ordinal` where decoding it here and now would also pass.
+fn next_pack(mut a: Ahead, ordinal: u64, mut d: Debit) -> Option[Pack] {
+    let at = ordinal - a.first
+    if d.decoded > a.packs[at].start {
+        return None
+    }
+    let pack = replace(mut a.packs[at].pack, None)?
+    d.decoded += a.packs[at].cost
+    d.object = clone(a.packs[at].object)
+    Some(take pack)
+}
+
+// The next body's result, where checking it here and now would give the same.
+fn next_clean(mut a: Ahead, late: Deferred, d: Debit) -> Option[CleanBody] {
+    let w = a.owner[a.next]
+    a.next += 1
+    let part = view a.parts[w]
+    let mut at = a.read[w]
+    let n = result.ok(std.codec.take_u64(part, mut at))?
+    a.read[w] = at + n
+    if n == 0 {
+        return None
+    }
+    let codec: std.codec.Codec[CleanBody] = std.codec.of()
+    let body = result.ok(std.codec.decode(codec, list.slice(part, at, at + n)))?
+    // Once a value is refused, later constants stay unbound.
+    if d.decoded > a.starts[w]
+        || body.slots > d.limits.edges - d.slots
+        || (body.summary.constants != 0 && option.is_some(late.value)) {
+        return None
+    }
+    Some(take body)
+}

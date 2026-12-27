@@ -207,6 +207,9 @@ type MrSent {
     frame: Bytes,
     limits: Limits,
     sealed: bool,
+    workers: u64,
+    // Whether to look for the limits where the answer changes.
+    edges: bool,
 }
 
 // A module of a recipe that calls `run` in it.
@@ -256,7 +259,40 @@ fn mr_calls() -> ChainFixture {
     take f
 }
 
-// The same with its groups in the recipe and its bodies in packs.
+// `entry` calls `one`, which reads the current byte grant. Only the toolchain
+// Runner may.
+fn mr_grant_calls() -> ChainFixture {
+    let mut code: Bytes = []
+    cp_push_header(mut code)
+    list.append(mut code, b"\x00\x02\x00\x00\x00\x00\x00") // no shapes, g0 = () -> ()
+    list.append(mut code, b"\x00\x02\x00\x00\x09\x00\x00\x09\x00\x00\x00") // g1 = () -> (u64, u64)
+    list.append(mut code, b"\x00\x00\x01") // pointees, statics
+    cp_push_instance(mut code, "app@1/main/one")
+    list.append(mut code, b"\x01\x00\x00\x00\x01")
+    list.append(mut code, b"\x01\x00\x01\x11\x00\x03\x00") // b0: call c0, return
+    list.append(mut code, b"\x00\x02\x00\x09\x00\x09\x00\x00") // roots, values, slots, addresses
+    list.append(mut code, b"\x01\x02\x6f\x01\x01\x00\x02\x00\x01\x00") // c0: v0, v1 = the grant
+    list.push(mut code, 0u8) // edges
+    // One instruction and one terminator without sites, one decision, one call.
+    let sites =
+        b"HIRANNEX\x00\x0d\x00\x00\x01\x01\x01\x00\x01\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00"
+    let mut f = sc_leaf_fixture()
+    f.objects = map.new()
+    f.recipe.groups = []
+    f.recipe.bodies = []
+    let body = sc_put_object(mut f.objects, 0, code)
+    let annex = sc_put_object(mut f.objects, 1, sites)
+    let group = sc_encode_group([GroupMember(body: body.hash, slots: [])])
+    let obj = sc_put_object(mut f.objects, 2, group)
+    let one = member_address(obj.hash, 0)
+    list.push(mut f.recipe.bodies, BodyRef(body: take body, annex: take annex, pack: 0))
+    list.push(mut f.recipe.groups, take obj)
+    let entry = recipe_group(mut f, "entry", true, Some("one"), [External(one)])
+    f.recipe.exports[0].target.address = entry
+    take f
+}
+
+// The same calls with their groups in the recipe and their bodies in packs.
 fn mr_packed_calls() -> ChainFixture {
     let loose = mr_calls()
     let mut f = clone(loose)
@@ -435,6 +471,7 @@ fn mr_recipes() -> List[MrRecipe] {
         mr_part("one body", sc_leaf_fixture()),
         mr_part("three bodies", mr_calls()),
         mr_part("three packed bodies", mr_packed_calls()),
+        mr_part("a grant", mr_grant_calls()),
         mr_part("an archive", mr_foreign_calls()),
         mr_part("every row", mr_every_row()),
         mr_part("a value", mr_value_calls()),
@@ -876,25 +913,50 @@ fn mr_send(
     let mut rows: List[(u8, Inline[u8, 32], Bytes)] = []
     mr_order(mut c.recipe)
     if !list.is_empty(c.items) {
+        let count = if list.len(c.items) > 1 {
+            std.prop.below(mut s, 2) + 1
+        } else {
+            1
+        }
+        let mut packed: Map[Inline[u8, 32], Inline[u8, 32]] = map.new()
         c.recipe.packs = []
-        let mut raw = sc_build_pack_raw(clone(c.items))
-        if late == 0 {
-            let (note, next) = mr_blur(mut s, raw)
-            raw = take next
-            list.push(mut notes, "\(note) the pack")
+        for p in 0u64 .. count {
+            let mut items: List[PackItem] = []
+            for k in 0u64 .. list.len(c.items) {
+                if k % count == p {
+                    list.push(mut items, clone(c.items[k]))
+                }
+            }
+            let mut raw = sc_build_pack_raw(clone(items))
+            if late == 0 && p == 0 {
+                let (note, next) = mr_blur(mut s, raw)
+                raw = take next
+                list.push(mut notes, "\(note) the pack")
+            }
+            let mut frame = sc_compress_pack(raw)
+            if late == 1 && p == 0 {
+                let (note, next) = mr_blur(mut s, frame)
+                frame = take next
+                list.push(mut notes, "\(note) the compressed pack")
+            }
+            let pin = mr_pin(0, frame)
+            for item in items {
+                map.insert(mut packed, item.body.hash, pin)
+            }
+            list.push(mut c.recipe.packs, ObjectRef(hash: pin, len: list.len(frame)))
+            list.push(mut rows, (0, pin, take frame))
         }
-        let mut frame = sc_compress_pack(raw)
-        if late == 1 {
-            let (note, next) = mr_blur(mut s, frame)
-            frame = take next
-            list.push(mut notes, "\(note) the compressed pack")
-        }
-        let pin = mr_pin(0, frame)
-        list.push(mut c.recipe.packs, ObjectRef(hash: pin, len: list.len(frame)))
-        list.push(mut rows, (0, pin, take frame))
+        list.sort_stable(mut c.recipe.packs, sc_obj_ref_order)
         for k in 0u64 .. list.len(c.recipe.bodies) {
             if c.recipe.bodies[k].pack == 0 {
                 c.recipe.bodies[k].pack = 1
+                if let Some(pin) = map.get(packed, c.recipe.bodies[k].body.hash) {
+                    for p in 0u64 .. count {
+                        if c.recipe.packs[p].hash == pin {
+                            c.recipe.bodies[k].pack = p + 1
+                        }
+                    }
+                }
             }
         }
     }
@@ -955,6 +1017,8 @@ fn mr_send(
         frame: take frame,
         limits: take limits,
         sealed: sealed,
+        workers: std.prop.below(mut s, 4) + 2,
+        edges: std.prop.weighted(mut s, 1, 100),
     )
 }
 
@@ -970,7 +1034,7 @@ fn mr_draw_recipe(mut s: std.prop.Source, bases: List[MrRecipe]) -> MrSent {
     let n = if c.name == "every row" {
         0
     } else {
-        std.prop.below(mut s, 3)
+        std.prop.below(mut s, 4)
     }
     for _ in 0u64 .. n {
         std.prop.span(
@@ -1007,6 +1071,110 @@ fn mr_show_sent(c: MrSent, mut out: String) {
     }
 }
 
+// Checking the bodies ahead of their visit changes neither the answer nor what
+// it cost.
+fn mr_same_answer(
+    c: Candidate,
+    workers: u64,
+    start: Debit,
+    plain: Result[List[List[u64]], AdmissionError],
+    spent: Debit,
+) -> Result[(), String] {
+    if !list.is_empty(c.recipe.prepared) {
+        return Ok(())
+    }
+    let mut d = clone(start)
+    let mut reuse = PackHandoff(room: 0, rows: [])
+    let in_turn = scoped fn(n: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
+        let mut out: List[Bytes] = []
+        for w in 0u64 .. n {
+            list.push(mut out, work(w))
+        }
+        Some(take out)
+    }
+    let checked = project_with_packs(
+        c,
+        [],
+        BodyPass(read: unread, workers: workers, across: in_turn),
+        mut reuse,
+        mut d,
+    )
+    let ahead = match take checked {
+        Ok(take p) => {
+            let Projections(exports: take walks, ..) = take p
+            Ok(take walks)
+        },
+        Error(take e) => Error(take e),
+    }
+    let (one, many) = (mr_words(plain), mr_words(ahead))
+    if one != many {
+        return Error("\(workers) threads answer \(many), one answers \(one)")
+    }
+    if let Ok(a) = plain {
+        if let Ok(b) = ahead {
+            if a != b {
+                return Error("\(workers) threads reach other groups")
+            }
+        }
+    }
+    if d.decoded != spent.decoded || d.members != spent.members || d.slots != spent.slots {
+        return Error("\(workers) threads count another cost")
+    }
+    Ok(())
+}
+
+// The same on both sides of each limit where the answer stops depending on it.
+fn mr_same_edges(c: MrSent, candidate: Candidate, start: Debit) -> Result[(), String] {
+    if !c.edges {
+        return Ok(())
+    }
+    let mut d = clone(start)
+    let roomy = mr_words(export_groups(candidate, mut d))
+    for which in 0u64 .. 4 {
+        let (mut low, mut high) = match which {
+            0 => (start.decoded, start.limits.decoded_bytes),
+            1 => (start.members, start.limits.members),
+            2 => (start.slots, start.limits.edges),
+            _ => (0, start.limits.nesting),
+        }
+        while low < high {
+            let to = low + (high - low) / 2
+            let mut from = clone(start)
+            match which {
+                0 => {
+                    from.limits.decoded_bytes = to
+                },
+                1 => {
+                    from.limits.members = to
+                },
+                2 => {
+                    from.limits.edges = to
+                },
+                _ => {
+                    from.limits.nesting = to
+                },
+            }
+            let mut d = clone(from)
+            let answer = export_groups(candidate, mut d)
+            mr_same_answer(candidate, c.workers, from, answer, d)
+                ?=> |why| "\(why), limit \(which) at \(to)"
+            if mr_words(answer) == roomy {
+                high = to
+            } else {
+                low = to + 1
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mr_words(answer: Result[List[List[u64]], AdmissionError]) -> String {
+    match answer {
+        Ok(_) => "admitted",
+        Error(e) => publication_error(e),
+    }
+}
+
 fn mr_recipe_law(c: MrSent) -> Result[Option[AdmissionError], String] {
     let mut d = debit(c.limits, c.root)
     let candidate = match decode_recipe_bundle(clone(c.frame), mut d) {
@@ -1020,7 +1188,11 @@ fn mr_recipe_law(c: MrSent) -> Result[Option[AdmissionError], String] {
     if let Error(take e) = exact_listing(candidate, mut d) {
         return Ok(Some(take e))
     }
-    if let Error(take e) = export_groups(candidate, mut d) {
+    mr_same_edges(c, candidate, d)?
+    let start = clone(d)
+    let answer = export_groups(candidate, mut d)
+    mr_same_answer(candidate, c.workers, start, answer, d)?
+    if let Error(take e) = answer {
         return Ok(Some(take e))
     }
     if d.decoded > c.limits.decoded_bytes {
@@ -1228,7 +1400,27 @@ fn mr_wasm_law(c: MrWasm) -> Result[Option[AdmissionError], String] {
 @test
 fn mutated_recipes_are_admitted_or_refused() -> Result[(), ()] {
     let bases = mr_recipes()
+    let plain = clone(bases)
     let mut c = std.prop.config()
+    c.cases = 60
+    c.case_bytes = 8388608
+    c.case_steps = 10000000000
+    std.prop.check(
+        c,
+        std.prop.make(
+            fn(mut s: std.prop.Source) -> MrSent {
+                let base = std.prop.below(mut s, list.len(plain))
+                let mut sent = mr_send(mut s, clone(plain[base]), [], false)
+                sent.edges = true
+                take sent
+            },
+            mr_show_sent,
+        ),
+        fn(c: MrSent) -> Result[(), String] {
+            let _ = mr_recipe_law(c)?
+            Ok(())
+        },
+    )?
     c.cases = 20000
     c.case_bytes = 8388608
     c.case_steps = 1000000000
