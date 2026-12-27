@@ -1018,7 +1018,7 @@ The operator admits an attested publisher with `--set deploy.trusted=true` or `-
 A release deploy uses a whole-host context. It saves the complete revision, then submits
 the roots and jobs whose dependencies the catalog has satisfied. The reply includes
 each child operation ID and the names of any dependencies still blocking submission.
-Resume with the same arguments and `--request-id` after a dependency becomes ready.
+Run the same deploy again after a dependency becomes ready.
 The deployment revision is named by the release key. A replacement supplies the last deployment revision
 digest as `deploy.previous_revision`. Decisions use the individual child operation IDs.
 The desired catalog digest in `desired_digest` covers the checked rows of the whole declaration.
@@ -1080,6 +1080,8 @@ See [App hosted releases](app.md#app-8-hosted-release-and-durable-identity) and 
 A deploy can change a Place's memory and arguments. The plan shows each as `+ memory: N bytes` or `+ args: [...]` with the old value on a `-` line, holds for a decision, and [restarts the Place](launch.md#the-launcher) on its existing Store. A changed listener or other fixed setting is refused by name.
 
 The plan of a deploy that adds or changes a class shows its class line, with the child's whole grant set and its executor, and holds for a decision. The plan's text form prints the grant diff line by line, `+` for a line added and `-` for one dropped, so a class line shows the multi-line preview of [The class line](launch.md#the-class-line). A deploy that drops a class, and a retirement of a group that holds one, hold for a decision that states the class and its count of registered children.
+
+**Not available in this version:** the operation record below. `hirsel deploy` saves nothing on the client and refuses `--request-id` unless `--plan --offline` is given. The request ID follows from the release and the revision it replaces, so running the same deploy again rejoins its operation.
 
 Before submission the client saves the request identity, original precondition, input digest and local input coordinates in a private file under `$XDG_STATE_HOME/hirsel/operations` (default `~/.local/state/hirsel/operations`). It flushes the qualified operation ID on stderr. Resubmission takes the original bytes and request ID.
 
