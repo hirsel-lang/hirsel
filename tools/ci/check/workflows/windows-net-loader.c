@@ -1,6 +1,8 @@
-// Linux x86-64 consumer of the Windows Net law. Map the just-built PE away
+// Linux x86-64 consumer of the Windows Net and Exec laws. Map the just-built PE away
 // from its preferred base and bind its named imports to Microsoft ABI thunks.
 #include <arpa/inet.h>
+#include <iconv.h>
+#include <uchar.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -224,8 +226,189 @@ static WIN void finish(unsigned status) {
     exit(0);
 }
 
+// Process tests share the PE mapper, heap and deterministic clock with Net.
+// Handles have distinct read/write ends. Child ends stay inheritable and the
+// parent ends must be cleared before CreateProcessW, even on a failed launch.
+static int exec_guest, smoke;
+enum kind { READ_END, WRITE_END, NUL_IN, NUL_OUT, PROCESS, THREAD };
+struct handle {
+    enum kind kind;
+    int live, inherit;
+    unsigned code;
+};
+static struct handle table[128];
+static unsigned issued, retired, pipes, clears, attempts, kills, exits, reads, writes;
+static uint64_t parent[3], process;
+static char echo[4];
+static unsigned written, consumed;
+
+static uint64_t issue(enum kind kind) {
+    CHECK(++issued < sizeof table / sizeof *table);
+    table[issued] = (struct handle){kind, 1, 1, 0};
+    return issued;
+}
+static struct handle *live(uint64_t h) {
+    CHECK(h && h <= issued && table[h].live);
+    return &table[h];
+}
+static WIN int exec_close(uint64_t h) {
+    live(h)->live = 0;
+    ++retired;
+    return 1;
+}
+static WIN int attributes(const char *path, int level, unsigned *out) {
+    CHECK(level == 0 && (!strcmp(path, ".") || !strcmp(path, ".\\sub")));
+    *out = 16;
+    return 1;
+}
+static WIN int wide(unsigned cp, unsigned flags, char *src, int len, char *dst, int room) {
+    CHECK(cp == 65001 && flags == 8 && len > 0 && src[len - 1] == 0);
+    iconv_t conv = iconv_open("UTF-16LE", "UTF-8");
+    CHECK(conv != (iconv_t)-1);
+    size_t left = len, avail = 2 * room;
+    size_t rc = iconv(conv, &src, &left, &dst, &avail);
+    iconv_close(conv);
+    return rc == (size_t)-1 ? 0 : room - avail / 2;
+}
+static void security(const uint64_t *attr) {
+    CHECK(attr && attr[0] == 24 && attr[1] == 0 && attr[2] == 1);
+}
+static WIN uint64_t nul(const char *path, unsigned access, unsigned share, uint64_t *attr,
+                        unsigned disposition, unsigned flags, uint64_t tpl) {
+    security(attr);
+    CHECK(!strcmp(path, "NUL") && share == 3 && disposition == 3 && !flags && !tpl);
+    CHECK(access == 0x80000000 || access == 0x40000000);
+    return issue(access == 0x80000000 ? NUL_IN : NUL_OUT);
+}
+static WIN int create_pipe(uint64_t *r, uint64_t *w, uint64_t *attr, unsigned size) {
+    security(attr);
+    CHECK(size == 0 && r != w);
+    *r = issue(READ_END);
+    *w = issue(WRITE_END);
+    ++pipes;
+    return 1;
+}
+static WIN int clear_inherit(uint64_t h, int mask, int flags) {
+    CHECK(mask == 1 && flags == 0 && live(h)->inherit);
+    if (++clears == 2 && !smoke) { last_error = 5; return 0; }
+    table[h].inherit = 0;
+    return 1;
+}
+static WIN int launch_process(const char16_t *image, char16_t *cmd, void *pa, void *ta,
+                              int inherit, int flags, const char16_t *env, const char16_t *cwd,
+                              uint64_t *si, uint64_t *pi) {
+    static const char16_t image_name[] = u"target/é child.exe";
+    static const char16_t line[] = u"\"target/é child.exe\" \"go\" \"a b\" \"\" \"end\\\\\" \"x\\\\\\\"y\" \"é\"";
+    static const char16_t block[] = u"FIXED=yes\0USER=value\0";
+    CHECK(!pa && !ta && inherit == 1 && flags == 0x400 && image != cmd);
+    CHECK(si[0] == 104 && si[7] == (UINT64_C(0x100) << 32));
+    if (smoke) {
+        CHECK(!memcmp(image, u"target/windows-smoke.exe", sizeof u"target/windows-smoke.exe"));
+        CHECK(!memcmp(cmd, u"\"target/windows-smoke.exe\"", sizeof u"\"target/windows-smoke.exe\""));
+        CHECK(!env[0] && !env[1] && !memcmp(cwd, u".", sizeof u"."));
+    } else {
+        CHECK(!memcmp(image, image_name, sizeof image_name));
+        CHECK(!memcmp(cmd, line, sizeof line));
+        CHECK(!memcmp(env, block, sizeof block) && !memcmp(cwd, u".\\sub", sizeof u".\\sub"));
+    }
+    cmd[0] = 0;  // the command line must be writable and separate from the image
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t h = si[10 + i];
+        struct handle *child = live(h);
+        CHECK(child->inherit);
+        if (smoke ? i == 1 : attempts < 2) {
+            CHECK(child->kind == (i ? WRITE_END : READ_END));
+            parent[i] = i ? h - 1 : h + 1;
+            CHECK(!live(parent[i])->inherit);
+        } else {
+            CHECK(child->kind == (i ? NUL_OUT : NUL_IN));
+        }
+    }
+    if (++attempts == 1 && !smoke) { last_error = 2; return 0; }
+    pi[0] = process = issue(PROCESS);
+    pi[1] = issue(THREAD);
+    table[process].code = smoke ? 0 : 0x12a;
+    return 1;
+}
+static WIN int write_pipe(uint64_t h, const char *src, unsigned len, unsigned *n, void *over) {
+    CHECK(!over && live(h)->kind == WRITE_END && h == parent[0]);
+    CHECK(len == 2 && written + len <= sizeof echo);
+    memcpy(echo + written, src, len);
+    written += *n = len;
+    ++writes;
+    return 1;
+}
+static WIN int peek_pipe(uint64_t h, void *buf, unsigned len, unsigned *n, unsigned *avail, void *left) {
+    CHECK((h == parent[1] || h == parent[2]) && !len && !buf && !n && !left);
+    if (h == parent[1] && written == consumed) { last_error = 109; return 0; }
+    *avail = h == parent[1] ? written - consumed : 3;
+    return 1;
+}
+static WIN int read_pipe(uint64_t h, char *dst, unsigned len, unsigned *n, void *over) {
+    CHECK(!over && live(h)->kind == READ_END);
+    ++reads;
+    if (h == parent[2]) {
+        CHECK(len == 3);
+        memcpy(dst, "err", *n = 3);
+        return 1;
+    }
+    CHECK(h == parent[1] && !table[h + 1].live);
+    const char *src = smoke ? "hirsel windows smoke\r\n" : echo;
+    unsigned size = smoke ? strlen(src) : written;
+    if (size == consumed) { last_error = 109; return 0; }
+    CHECK(smoke || (!table[parent[0]].live && written == 4 && len == (consumed ? 20 : 2)));
+    *n = len < size - consumed ? len : size - consumed;
+    memcpy(dst, src + consumed, *n);
+    consumed += *n;
+    return 1;
+}
+static WIN int wait_process(uint64_t h, unsigned ms) {
+    static const unsigned expected[] = {0, 2, 0xfffffffe};
+    CHECK(h == process && live(h)->kind == PROCESS);
+    if (!smoke && waits < 3) { CHECK(ms == expected[waits++]); return 258; }
+    CHECK(ms == 0xffffffff);
+    ++waits;
+    return 0;
+}
+static WIN int exit_code(uint64_t h, unsigned *code) {
+    CHECK(h == process && live(h)->kind == PROCESS);
+    *code = table[h].code;
+    ++exits;
+    return 1;
+}
+static WIN int terminate(uint64_t h, unsigned code) {
+    CHECK(h == process && live(h)->kind == PROCESS);
+    CHECK(code == (kills++ ? 137 : 143));
+    table[h].code = code;
+    return 1;
+}
+static WIN void exec_finish(unsigned status) {
+    if (status) { fprintf(stderr, "Exec guest exit %u (%u launches, %u handles open)\n",
+                          status, attempts, issued - retired); exit(1); }
+    CHECK(issued == retired && clears == pipes);
+    if (smoke) {
+        CHECK(attempts == 1 && pipes == 1 && waits == 1 && exits == 1 && reads == 2);
+    } else {
+        CHECK(attempts == 5 && pipes == 8 && kills == 3 && exits == 3);
+        CHECK(writes == 2 && reads == 4 && waits == 6 && !memcmp(echo, "abcd", 4));
+    }
+    printf("Win64 Exec %s: %u checks, %u launches, %u waits, %u/%u handles closed\n",
+           smoke ? "smoke" : "probe", checks, attempts, waits, retired, issued);
+    exit(0);
+}
 static WIN void unexpected(void) { fputs("unexpected PE import\n", stderr); exit(1); }
 static void *thunk(const char *name) {
+    static const struct { const char *name; void *fn; } exec_imports[] = {
+        {"GetFileAttributesExA", attributes}, {"MultiByteToWideChar", wide},
+        {"CreateFileA", nul}, {"CreatePipe", create_pipe}, {"SetHandleInformation", clear_inherit},
+        {"CreateProcessW", launch_process}, {"ReadFile", read_pipe}, {"WriteFile", write_pipe},
+        {"PeekNamedPipe", peek_pipe}, {"GetLastError", error}, {"CloseHandle", exec_close},
+        {"WaitForSingleObject", wait_process}, {"GetExitCodeProcess", exit_code},
+        {"TerminateProcess", terminate}, {"ExitProcess", exec_finish},
+    };
+    if (exec_guest)
+        for (size_t i = 0; i < sizeof exec_imports / sizeof *exec_imports; ++i)
+            if (!strcmp(name, exec_imports[i].name)) return exec_imports[i].fn;
     static const struct { const char *name; void *fn; } imports[] = {
         {"GetProcessHeap", heap}, {"GetCommandLineA", command_line},
         {"QueryPerformanceFrequency", frequency}, {"QueryPerformanceCounter", counter},
@@ -251,7 +434,11 @@ static uint32_t word(const unsigned char *p) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) return 2;
+    if (argc == 3 && (!strcmp(argv[1], "--exec") || !strcmp(argv[1], "--smoke"))) {
+        exec_guest = 1;
+        smoke = !strcmp(argv[1], "--smoke");
+        argv++;
+    } else if (argc != 2) return 2;
     FILE *f = fopen(argv[1], "rb");
     unsigned char header[1024];
     CHECK(f && fread(header, 1, sizeof(header), f) == sizeof(header));
