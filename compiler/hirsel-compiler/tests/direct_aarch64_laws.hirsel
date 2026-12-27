@@ -2737,6 +2737,114 @@ fn x86_sum(regs: List[u64], x: machine.Sum) -> u64 {
     int.wrapping_add(int.wrapping_add(base, index), sign_extended(x.offset))
 }
 
+// The high word of each vector register, beside the low word it was written with. `regs` holds
+// the low words, so an entry whose low word has since changed is stale. Reading a high word
+// that no vector operation left there fails.
+fn x86_high_words() -> List[Option[(u64, u64)]] {
+    let mut out: List[Option[(u64, u64)]] = []
+    for _ in 0u64 .. 16 {
+        list.push(mut out, None)
+    }
+    out
+}
+
+fn x86_vector(regs: List[u64], high: List[Option[(u64, u64)]], r: u8) -> (u64, u64) {
+    let at: u64 = int.widen(r)
+    let Some((low, top)) = high[at - 16] else {
+        fail("read the high word of xmm\(at - 16), which no vector operation wrote")
+    }
+    assert(low == regs[at])
+    (low, top)
+}
+
+fn x86_set_vector(
+    mut regs: List[u64],
+    mut high: List[Option[(u64, u64)]],
+    r: u8,
+    low: u64,
+    top: u64,
+) {
+    let at: u64 = int.widen(r)
+    regs[at] = low
+    high[at - 16] = Some((low, top))
+}
+
+// The vector operations the plan evaluators model.
+fn x86_models(op: machine.PackOp) -> bool {
+    op == machine.PackJoin || op == machine.PackSplatI64 || op == machine.PackZero
+}
+
+fn x86_pack(
+    op: machine.PackOp,
+    d: u8,
+    left: u8,
+    right: u8,
+    mut regs: List[u64],
+    mut high: List[Option[(u64, u64)]],
+) {
+    if !x86_models(op) {
+        fail("vector operation outside the plan model")
+    }
+    let (low, top) = if op == machine.PackZero {
+        (0u64, 0u64)
+    } else if op == machine.PackSplatI64 {
+        (regs[int.widen(left)], regs[int.widen(left)])
+    } else {
+        (regs[int.widen(left)], regs[int.widen(right)])
+    }
+    // Any of them may use the two scratch vector registers.
+    for r in 0u64 .. 2 {
+        regs[16 + r] = 0xBAD0000 + r
+        high[r] = None
+    }
+    x86_set_vector(mut regs, mut high, d, low, top)
+}
+
+// Copies a vector. The slots `frame` counts from hold its low word at `off` and its high word
+// in the word below, which is the next address.
+fn x86_move_pack(
+    d: machine.Loc,
+    s: machine.Loc,
+    frame: u64,
+    mut regs: List[u64],
+    mut high: List[Option[(u64, u64)]],
+    mut mem: Map[u64, u64],
+) {
+    let (low, top) = match s {
+        machine.Reg(r) => x86_vector(regs, high, r),
+        machine.Slot(off) => (slot_word(mem, frame + off), slot_word(mem, frame + off - 8)),
+    }
+    match d {
+        machine.Reg(r) => x86_set_vector(mut regs, mut high, r, low, top),
+        machine.Slot(off) => {
+            ir.map_insert(mut mem, frame + off, low)
+            ir.map_insert(mut mem, frame + off - 8, top)
+        }
+    }
+}
+
+// A word written to a vector register says nothing about its high word.
+fn x86_forget_high(o: machine.Op, mut high: List[Option[(u64, u64)]]) {
+    if let machine.Move(dst: machine.Reg(d), ..)
+        | machine.Imm(dst: d, ..)
+        | machine.Load(dst: d)
+        | machine.LoadNarrow(dst: d, ..)
+        | machine.LoadAt(dst: d, ..)
+        | machine.Select(dst: d, ..)
+        | machine.Float(dst: d, ..)
+        | machine.CanonFloat(dst: d, ..)
+        | machine.FloatAt(dst: d, ..) = o {
+        if d >= 16 {
+            high[int.widen(d) - 16] = None
+        }
+    }
+    if let machine.Call(..) = o {
+        for r in 0u64 .. 16 {
+            high[r] = None
+        }
+    }
+}
+
 fn x86_run(p: machine.Plan, args: List[u64]) -> (u64, u64) {
     let mut regs: List[u64] = []
     for r in 0u64 .. 32 {
@@ -2748,6 +2856,7 @@ fn x86_run(p: machine.Plan, args: List[u64]) -> (u64, u64) {
     regs[int.widen(machine.R14)] = 1000
     let mut mem: Map[u64, u64] = map.new()
     let mut f = x86_flags(1, false, false)
+    let mut high = x86_high_words()
     let mut known = false
     let mut place: Option[u64] = None
     let mut at = 0u64
@@ -2760,6 +2869,7 @@ fn x86_run(p: machine.Plan, args: List[u64]) -> (u64, u64) {
         for o in view p.blocks[at].ops {
             steps += 1
             assert(steps < 10000)
+            x86_forget_high(o, mut high)
             match o {
                 machine.Enter(..)
                     | machine.Origin(..)
@@ -3100,14 +3210,30 @@ fn x86_run(p: machine.Plan, args: List[u64]) -> (u64, u64) {
                     f = X86Flags(zf: ran.zf, sf: ran.sf, of: false, cf: ran.cf)
                     known = true
                 }
+                machine.Pack(op: op, dst: d, left: l, right: r, ..) => {
+                    x86_pack(op, d, l, r, mut regs, mut high)
+                    known = false
+                }
+                machine.MovePack(dst: d, src: s) => {
+                    x86_move_pack(d, s, 0, mut regs, mut high, mut mem)
+                }
+                machine.LoadPack(dst: d) => {
+                    let at = option.unwrap_or(place, regs[int.widen(machine.R10)])
+                    let low = x86_load(mem, at, 8, false)
+                    x86_set_vector(mut regs, mut high, d, low, x86_load(mem, at + 8, 8, false))
+                    place = None
+                }
+                machine.StorePack(src: s) => {
+                    let at = option.unwrap_or(place, regs[int.widen(machine.R10)])
+                    let (low, top) = x86_vector(regs, high, s)
+                    x86_store(mut mem, at, 8, low)
+                    x86_store(mut mem, at + 8, 8, top)
+                    place = None
+                }
                 machine.Literal(..)
                     | machine.Site(..)
                     | machine.TaskSite(..)
                     | machine.Prefetch(..)
-                    | machine.Pack(..)
-                    | machine.MovePack(..)
-                    | machine.LoadPack(..)
-                    | machine.StorePack(..)
                     | machine.CmpLiteral(..)
                     | machine.StepOut(..)
                     | machine.TaskGuard(..)
