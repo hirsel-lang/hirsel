@@ -979,7 +979,7 @@ folder above them must belong to that user or to root and must not be writable b
 or others, so a home folder with mode 0750 or 0755 works. No part of either path may be
 a symbolic link. Login replaces only the
 `local` context, in one step, and keeps every other saved context. When it
-refuses, it leaves the saved contexts unchanged. Local login works on Linux only. `hirsel host pair FILE [--context local]` requires the local host state/socket (not an arbitrary remote context) and creates a new,
+refuses, it leaves the saved contexts unchanged. Local login works on Linux and macOS. On macOS the host is always [the one `hirsel dev` runs](launch.md#the-dev-loop). `hirsel host pair FILE [--context local]` requires the local host state/socket (not an arbitrary remote context) and creates a new,
 operator-owned mode-0600 file carrying the issuing Catalog StoreId, founder ML-DSA-65 key, host Ed25519 transport pin, and invitation secret. Transfer it privately over an authenticated
 out-of-band channel. Keep the file under a private directory on the workstation, owned by
 the signing-in user with mode 0600, without symbolic links. On Linux, `hirsel login HOST:PORT --invitation FILE`
