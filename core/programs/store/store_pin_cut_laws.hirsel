@@ -150,6 +150,35 @@ fn pin_cut_commits_on_and_publish_waits(
 
 const PIN_CUT_SEEDED: u64 = 3
 
+// Two commits per END sync, so a flusher settles END beside the commits.
+fn pin_cut_staged_options() -> OpenPlan {
+    let mut options = pin_cut_law_options()
+    options.group_commits = 2
+    take options
+}
+
+// Six groups that take a segment past 16 KiB (§3.3a's floor for a small
+// segment) and to its second END sync, where the worker stages its successor.
+fn pin_cut_law_pad(mut db: Db) -> Result[(), Error] waits {
+    let pads = table(mut db, "pads", std.codec.key_u64(), std.codec.of_bytes())?
+    for key in 0u64 .. 6 {
+        let Committed(
+            done,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(pads), key),
+            fn(mut tx, env) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, write_amp_incompressible(env.1, 3500))
+            },
+        )? else {
+            fail("a padding row was refused")
+        }
+        durable(mut db, done.ticket)?
+    }
+    Ok(())
+}
+
 type PinCutRun {
     acked: u64,
     issued: u64
@@ -192,12 +221,15 @@ fn pin_cut_law_acks(mut db: Db, tickets: List[Ticket], mut seen: PinCutRun) -> R
 // Two online cuts. Each pins over an unacknowledged commit and takes two more
 // into the successor before it runs to its install and removals. A Snapshot
 // from before them reads the same rows after every quantum.
-fn pin_cut_law_cuts(mut db: Db, mut seen: PinCutRun) -> Result[(), Error] waits {
+fn pin_cut_law_cuts(mut db: Db, mut seen: PinCutRun, staged: bool) -> Result[(), Error] waits {
     let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
     let mut tickets: List[Ticket] = list.new()
     let held = snapshot(db)
     begin_head_maintenance(mut db)
     for _ in 0u64 .. 2 {
+        if staged {
+            pin_cut_law_pad(mut db)?
+        }
         for position in 0u64 .. 3 {
             let key = seen.issued
             // A cut commit can still reach the disk.
@@ -231,6 +263,44 @@ fn pin_cut_law_powered_off(take problem: Error) -> Result[(), Error] {
     Error(take problem)
 }
 
+type RotationLeft: key = LeftSettled | LeftStaged | LeftOldEnd
+
+// What a power cut left of a rotation, read from the newest segment's raw
+// bytes: a successor staged with no HEADER, or one whose HEADER names more of
+// its predecessor (`prev_end`, file offset 64: a 16-byte frame head and HEADER
+// offset 48) than that END file does (`d`, file offset 88: 72 bytes of HEADER
+// and a 16-byte frame head).
+fn pin_cut_rotation_left(d: Dir) -> Result[RotationLeft, String] waits {
+    let files = ss_files(d)?
+    let mut newest: Option[u64] = None
+    for f in files {
+        if csim_journal_segment(f.name) {
+            let digits = string.slice(f.name, 2, string.byte_len(f.name))
+            let seq = result.unwrap(int.parse_uint(digits, 10))
+            if option.unwrap_or(newest, 0) <= seq {
+                newest = Some(seq)
+            }
+        }
+    }
+    let Some(seq) = newest else {
+        return Ok(LeftSettled)
+    }
+    let head = option.unwrap(ss_get(files, "j-\(seq)"))
+    if list.len(head) == 0 {
+        return Ok(LeftStaged)
+    }
+    if list.len(head) < 72 || seq == 0 {
+        return Ok(LeftSettled)
+    }
+    let Some(old) = ss_get(files, "j-\(seq - 1).end") else {
+        return Ok(LeftSettled)
+    }
+    if list.len(old) < 96 || format.read_le(old, 88, 8) < format.read_le(head, 64, 8) {
+        return Ok(LeftOldEnd)
+    }
+    Ok(LeftSettled)
+}
+
 // Power is cut before every write and barrier the two cuts issue, through the
 // rotation, the wait at retirement, the publish and the removals. The Log Unit and
 // the cut worker run beside each other, so a cut's index names no fixed
@@ -238,13 +308,38 @@ fn pin_cut_law_powered_off(take problem: Error) -> Result[(), Error] {
 // the seeded rows and reads exactly them after every recovery.
 @test
 fn pin_cut_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] waits {
+    pin_cut_power_sweep(tasks, false)
+}
+
+// The same sweep over a rotation onto a staged successor. It must cut power
+// with the successor staged and empty, and with the old END behind the HEADER
+// that replaces it.
+@test
+fn pin_cut_staged_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] waits {
+    pin_cut_power_sweep(tasks, true)
+}
+
+fn pin_cut_power_sweep(tasks: Tasks, staged: bool) -> Result[(), Error] waits {
     let (c, _) = provide.clock(0, 0)
-    let options = pin_cut_law_options()
+    let options = if staged {
+        pin_cut_staged_options()
+    } else {
+        pin_cut_law_options()
+    }
     let (d, server) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), W2_ROOM)
     let mut db = open_funded(tasks, d, c, provide.random(W2_SEED), clone(options))?
-    let seeding = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
-    durable(mut db, seeding)?
-    let seeded = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let (
+        seeded,
+        _,
+    ) = law_pair(
+        mut db,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+        "pads",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    )?
     for key in 0 .. PIN_CUT_SEEDED {
         let _ = journal_put_ticket(mut db, seeded, key)?
     }
@@ -256,6 +351,8 @@ fn pin_cut_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] wait
     let again_options = take options with { create: false }
     let mut cut_rotation = false
     let mut cut_publish = false
+    let mut staged_empty = false
+    let mut old_end_late = false
     let mut k = 0u64
     loop forever {
         let W2Gate(
@@ -270,7 +367,7 @@ fn pin_cut_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] wait
         match open_funded(tasks, root, c, provide.random(W2_SEED), clone(again_options)) {
             Ok(take opened) => {
                 let mut live = take opened
-                let cuts = pin_cut_law_cuts(mut live, mut seen)
+                let cuts = pin_cut_law_cuts(mut live, mut seen, staged)
                 let ran = w2_unverified(mut live, take cuts)
                 finished = result.is_ok(ran)
                 if let Error(take problem) = ran {
@@ -294,6 +391,9 @@ fn pin_cut_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] wait
                 again,
                 served,
             ) = sim_disk_mount(tasks, c, csim_persist(image, keep), std.sim.world.plan(2), W2_ROOM)
+            let left = result.unwrap(pin_cut_rotation_left(again))
+            staged_empty = staged_empty || left == LeftStaged
+            old_end_late = old_end_late || left == LeftOldEnd
             let mut reopened = open_funded(
                 tasks,
                 again,
@@ -319,8 +419,315 @@ fn pin_cut_recovers_from_every_power_cut(tasks: Tasks) -> Result[(), Error] wait
         }
         if option.is_none(stop) {
             assert(finished && seen.acked == PIN_CUT_SEEDED + 6 && cut_rotation && cut_publish)
+            assert(!staged || (staged_empty && old_end_late))
             return Ok(())
         }
         k += 1
     }
+}
+
+type EndHold: send {
+    armed: bool,
+    refuse: bool,
+    names: Map[u64, String],
+    segment: String,
+    old_end: Option[String],
+    held: Option[Call[DirOp]],
+    deferred: Option[Call[DirOp]],
+    early: bool
+}
+
+fn end_hold_path(call: Call[DirOp], part: u64, len: u64) -> String {
+    let mut raw: Bytes = list.with_capacity(len)
+    provide.payload(call, part, mut raw)
+    result.unwrap(string.from_utf8(take raw))
+}
+
+// Once armed, holds the first sync of a segment's END that arrives after its
+// successor's HEADER write, and records a MANIFEST or journal name that changes
+// while it is held.
+fn end_hold_next(
+    mut s: core.Served[DirOp],
+    mut files: Map[u64, HostFile],
+    next_id: u64,
+    mut gate: EndHold,
+) -> Option[Call[DirOp]] waits {
+    loop forever {
+        let next = match replace(mut gate.deferred, None) {
+            Some(take prior) => Some(take prior),
+            None => provide.next(mut s),
+        }
+        let Some(take call) = take next else {
+            return None
+        }
+        match provide.dir_op(call) {
+            Open(path: n, ..) => {
+                let name = end_hold_path(call, 1, n)
+                if name == "law-ARM" {
+                    gate.armed = true
+                    fd_proxy_reply(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                if name == "law-HELD" {
+                    let held = option.is_some(gate.held)
+                    fd_proxy_reply(
+                        mut s,
+                        take call,
+                        Failed(
+                            if held {
+                                NotFound
+                            } else {
+                                Other(11)
+                            },
+                        ),
+                    )
+                    continue
+                }
+                if name == "law-RELEASE" {
+                    let sync = option.unwrap(replace(mut gate.held, None))
+                    gate.armed = false
+                    if gate.refuse {
+                        fd_proxy_reply(mut s, take sync, Failed(Other(5)))
+                    } else {
+                        gate.deferred = Some(take sync)
+                    }
+                    fd_proxy_reply(mut s, take call, Failed(NotFound))
+                    continue
+                }
+                let _ = map.insert(mut gate.names, next_id, take name)
+            },
+            WriteAt(file: id, at: at, ..) => if at == 0 {
+                let name = clone(option.unwrap(map.get(gate.names, id)))
+                if csim_journal_segment(name) {
+                    if gate.armed && option.is_none(gate.old_end) {
+                        gate.old_end = Some("\(gate.segment).end")
+                    }
+                    gate.segment = take name
+                }
+            },
+            Sync(file: id) => {
+                if gate.armed && option.is_none(gate.held) {
+                    if let Some(old) = view gate.old_end {
+                        if option.unwrap(map.get(gate.names, id)) == old {
+                            gate.held = Some(take call)
+                            continue
+                        }
+                    }
+                }
+            },
+            Rename(to: n, ..) => {
+                let to = end_hold_path(call, 2, n)
+                gate
+                    .early = gate.early
+                    || (option.is_some(gate.held) && string.starts_with(to, "MANIFEST"))
+            },
+            Remove(path: n, ..) => {
+                let name = end_hold_path(call, 1, n)
+                gate
+                    .early = gate.early
+                    || (option.is_some(gate.held) && string.starts_with(name, "j-"))
+            },
+            OpenDir(..)
+                | Mkdtemp(..)
+                | Stat(..)
+                | Mkdir(..)
+                | RemoveTree(..)
+                | SyncDir(..)
+                | Entries(..)
+                | Read(..)
+                | ReadAt(..)
+                | Write(..)
+                | StatFile(..)
+                | TryLock(..)
+                | Unlock(..)
+                | Close(..)
+                | NextEntries(..)
+                | Released(..)
+                | Mkstemp(..)
+                | ZeroExtension(..)
+                | TryLockShared(..)
+                | ZeroAt(..)
+                | RenameDir(..)
+                | DirWindowsBacked(..)
+                | OpenRegular(..)
+                | ClassifyExecutable(..)
+                | ReadLink(..)
+                | CreateExecutable(..)
+                | CreateLink(..)
+                | SyncDirAt(..)
+                | PosixMetadata(..)
+                | FilePosixMetadata(..)
+                | EffectiveUid(..)
+                | CreateMode(..)
+                | SetMode(..) => (),
+        }
+        return Some(take call)
+    }
+}
+
+fn end_hold_run(take proxy: FdCountProxy, refuse: bool) -> bool waits {
+    let mut gate = EndHold(
+        armed: false,
+        refuse,
+        names: map.new(),
+        segment: string.new(),
+        old_end: None,
+        held: None,
+        deferred: None,
+        early: false,
+    )
+    serve_fd_proxy_with(take proxy, false, mut gate, end_hold_next)
+    gate.early
+}
+
+type OldEndFate: key = EndLands | EndFails | PowerFails
+
+type OldEndRelease: send {
+    d: Dir,
+    before: Bytes,
+    stop: Option[Sender[std.sim.fs.ServeGate]]
+}
+
+// Every read is a disk round trip, so a publish that did not wait lands here.
+fn old_end_release(take job: OldEndRelease) -> bool waits {
+    let mut same = true
+    for _ in 0u64 .. 64 {
+        same = same && result.unwrap(manifest.read_page_manifest_bytes(job.d)) == job.before
+    }
+    if let Some(arm) = view job.stop {
+        let _ = w2_arm(arm, 0, WriteOrBarrier)
+    }
+    assert(result.is_err(host.open(job.d, "law-RELEASE", Read)))
+    same
+}
+
+// Two commits land durably in the successor while the old segment's END sync is
+// outstanding; the cut waits for that sync, then installs. When the sync fails,
+// or power does, the cut never installs and every acknowledged row recovers.
+@test
+fn pin_cut_publish_waits_for_the_old_end(tasks: Tasks, seeds: Env) -> Result[(), Error] waits {
+    let seed = option.unwrap_or(std.sim.world.test_seed(seeds), W2_SEED)
+    for fate in [EndLands, EndFails, PowerFails] {
+        let (c, _) = provide.clock(0, 0)
+        let options = pin_cut_staged_options()
+        let mut again_options = pin_cut_staged_options()
+        again_options.create = false
+        let W2Gate(
+            root: take root,
+            server: take server,
+            arm: take arm,
+            counts: _,
+        ) = w2_gate(tasks, c, std.sim.fs.new(), W2_ROOM)
+        let (d, port) = provide.dir(bytes SIM_DISK_PORT_BYTES)
+        let proxy = task.spawn(
+            tasks,
+            bytes 2097152,
+            FdCountProxy(backing: root, port: take port, counts: latest.new(arc.new((0u64, 0u64)))),
+            fate == EndFails,
+            end_hold_run,
+        )
+        let mut db = open_funded(tasks, d, c, provide.random(seed), clone(options))?
+        let (
+            rows,
+            _,
+        ) = law_pair(
+            mut db,
+            "rows",
+            std.codec.key_u64(),
+            std.codec.of_u64(),
+            "pads",
+            std.codec.key_u64(),
+            std.codec.of_bytes(),
+        )?
+        begin_head_maintenance(mut db)
+        pin_cut_law_pad(mut db)?
+        for key in 0u64 .. 3 {
+            let done = journal_put_ticket(mut db, rows, key)?
+            durable(mut db, done)?
+        }
+        let before = manifest.read_page_manifest_bytes(d)?
+        assert(result.is_err(host.open(d, "law-ARM", Read)))
+        let pinned = journal_put_ticket(mut db, rows, 3)?
+        tend2_pin(mut db)?
+        for key in 4u64 .. 6 {
+            let done = journal_put_ticket(mut db, rows, key)?
+            durable(mut db, done)?
+        }
+        assert(ticket_acknowledged(db, pinned)?)
+        let mut held = false
+        for _ in 0u64 .. 4096 {
+            if let Error(NotFound) = host.open(d, "law-HELD", Read) {
+                held = true
+                break
+            }
+        }
+        if !held {
+            fail("no successor took commits before its predecessor's END sync")
+        }
+        let releaser = task.spawn(
+            tasks,
+            bytes 1048576,
+            OldEndRelease(
+                d,
+                before: clone(before),
+                stop: if fate == PowerFails {
+                    Some(take arm)
+                } else {
+                    None
+                },
+            ),
+            old_end_release,
+        )
+        let mut installed = false
+        let ran = old_end_finish(mut db)
+        let settled = w2_unverified(mut db, take ran)
+        assert(result.unwrap(task.join(take releaser)))
+        if let Error(take problem) = settled {
+            pin_cut_law_powered_off(take problem)?
+            abort_cut_flight(mut db)
+            drop(take db)
+        } else {
+            installed = manifest.read_page_manifest_bytes(d)? != before
+            close_without_cut(take db)?
+        }
+        assert(installed == (fate == EndLands))
+        drop(take d)
+        assert(!result.unwrap(task.join(take proxy)))
+        let image = sim_disk_unmount(take root, take server)
+        for keep in [false, true] {
+            let (
+                again,
+                served,
+            ) = sim_disk_mount(tasks, c, csim_persist(image, keep), std.sim.world.plan(2), W2_ROOM)
+            if !installed {
+                assert(manifest.read_page_manifest_bytes(again)? == before)
+            }
+            let mut reopened = open_funded(
+                tasks,
+                again,
+                c,
+                provide.random(seed),
+                clone(again_options),
+            )?
+            let _ = pin_cut_law_prefix(mut reopened, 6, 6, "old END, landed writes kept \(keep)")?
+            close(take reopened)?
+            let _ = scrub_directory(again, c)?
+            let _ = sim_disk_unmount(take again, take served)
+        }
+    }
+    Ok(())
+}
+
+fn old_end_finish(mut db: Db) -> Result[(), Error] waits {
+    let mut quanta = 0u64
+    while has_tend_flight(db) || removals_owed(db) != 0 limit 4096 {
+        if has_tend_flight(db) {
+            let _ = tend_cut(mut db, db.limits.frame)?
+        } else {
+            let _ = remove_quantum(mut db, db.limits.frame)?
+        }
+        quanta += 1
+    }
+    assert(quanta < 4096)
+    Ok(())
 }

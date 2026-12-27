@@ -45,7 +45,7 @@ implementation lane starts.
 | `StoreHorizon.tla` | The reclaim horizon of a Bucket Place (§12.6 "The reclaim horizon", §12.3 "Retiring a Place with a window", §15.3 "A retired Place as a source"): policy revisions installed r + 1 over r, scoped Fleet time, the run and its selection, residuals of a shortened window, the base index trimmed by whole chunk, reclaim after the publish only, a claim, late DELETEs, and removal with a receipt before the terminal CAS and an erase gated on the end of every window. See "The reclaim horizon" below. |
 | `StoreSequence.tla` | A collection rebuilt under a new id beside its writers: the cut that installs it keeps every live row, loses no issued sequence number, revives no erased row, and refuses writes through the old handle. |
 | `StoreForkJournal.tla` | A live-head fork's journal durability, apart from checkpoint publication (`store-fork.hirsel` `fork_live`): prepare, send, sync, install and return, a crash between any two (a lost acknowledgement), reopen from the MANIFEST and the journal's durable prefix, cuts and `delete_branch`. See "Fork journal durability" below. |
-| `StoreCommitPath.tla` | An acknowledged Directory write (§3.1 to §3.6, §11.12a TEND-5): commits beside the journal worker and a tended cut, segment creation, the chain of checkpoint index files, both MANIFEST slots, removal, and recovery step by step, with a process death or a power cut between any two steps and one damaged frame or slot. See "Commit path" below. |
+| `StoreCommitPath.tla` | An acknowledged Directory write (§3.1 to §3.6, §11.12a TEND-5): commits beside the journal worker and a tended cut, segment creation and staging, the rotation's END syncs, the chain of checkpoint index files, both MANIFEST slots, removal, and recovery step by step, with a process death or a power cut between any two steps and one damaged frame or slot. See "Commit path" below. |
 | `StoreHeadClaim.tla` | A standalone Bucket Place's head (§12.3): genesis, claim and advance as conditional PUTs that can be lost, land late or be sent twice, with opens that can die at any step. See "Bucket head claims" below. |
 | `StorePurge.tla` | Directory reclamation (§15.6): cuts that move live values out of partly live packs and tables out of older index files, removal under pins and reader leases, and what `PurgeVerified` and `PurgeBlocked` promise about the bytes on disk, with a process death or a power cut between any two steps. See "Directory purge" below. |
 | `StoreCapture.tla` | An online backup (§15.1, §15.2) from a Directory or a Bucket: the copy runs file by file, a Directory's index files included, while the writer commits and cuts, with a crash of either side. For a Bucket also a takeover, a retired Place and a restore that reads it with no lease. See "Backup and restore" below. |
@@ -121,7 +121,7 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 | `UniqueHeads` | §1.9; §11.13 | No two heads share a name or a branch id, and the next branch id is past every id a head or a replayable journal frame holds. |
 | `AckedSurvives` (`StoreCommitPath`) | §3.6; L3 | A commit that was acknowledged, or that an earlier open served, is in every later open, also when one MANIFEST slot is lost. |
 | `PrefixOnly` | §3.3 | An open serves a prefix of what the crashed writer had committed. |
-| `CutCovered` | AP16 step 4; §3.5 | A cut publishes only over acknowledged commits and a following segment whose HEADER, END and names are durable. |
+| `CutCovered` | AP16 step 4; §3.5 | A cut publishes only over acknowledged commits, a covered segment whose END is durable, and a following segment whose HEADER, END and names are durable. |
 | `AnswerSurvives` | §3.2; §11.12 | A call that returned with a cut's generation finds that generation, or a later one, after a crash. |
 | `NoFalseCorrupt` | §3.4 | No crash makes an open refuse. Only a damaged frame may; one lost slot may not. At every step each index file that either MANIFEST slot or the running writer names has a durable name. |
 | `DamageRefused` | §3.4, the residual | After a process death, an acknowledged frame that has gone bad is refused, never dropped as a torn tail. |
@@ -174,7 +174,7 @@ The row marked † was run once by hand, before `Cut`'s drain could take the row
 | `StoreRetention` v2164, tail base on (`retention_tail`) | no error; 270,388 distinct states, depth 22, about 6 min on 2 workers |
 | `StoreRetention` count3157 (3157's rejected rule) | no error; 610,802 distinct states, depth 22, about 34 min on 2 workers |
 | `StoreForkJournal` (`fork_journal`: two names, ids up to 3, two crashes, stepped cuts) | no error; 2,475 distinct states, under 1 s on 8 workers |
-| `StoreCommitPath` (`commit_path`: four commits, groups of two, END synced after every group, four segments, two generations, two crashes, one damaged frame or slot) | no error; 9,606,757 distinct states, depth 67, 3 min 34 s on 8 workers. Its 10 witnesses are reached and its 21 mutants caught |
+| `StoreCommitPath` (`commit_path`: four commits, groups of two, END synced after every group, four segments, two generations, two crashes, one damaged frame or slot) | no error; 22,282,334 distinct states, depth 69, 5 min 37 s on 6 workers. Its 12 witnesses are reached and its 24 mutants caught |
 | `StoreHeadClaim` (`head_claim`: three opens, each writing only its CLAIM entry) | no error; 752,311 distinct states, depth 30, 15 s on 2 workers |
 | `StoreHeadClaim` (`head_claim_writes`: two opens, three more writes) | no error; 63,975 distinct states, depth 37, 2 s on 2 workers. The module's 9 mutants are caught and its 6 witnesses reached, each in under 3 s |
 | `StorePurge` (`purge`: two values, one pin, one lease, seven files, one crash) | no error; 17,237,086 distinct states, depth 54, 8 min 15 s on 2 workers. Its witnesses are reached. All 10 mutants were caught with the index chain enabled |
@@ -515,11 +515,19 @@ settled frame or one MANIFEST slot may then go bad.
 
 Between groups the worker may also write zeros past the last frame, and later groups land on them.
 
-A pin only orders the rotation. Commits go on, and the worker creates the next segment once the
+A pin only orders the rotation. Commits go on, and the worker starts the next segment once the
 pinned commits are acknowledged. The cut writes its index file meanwhile and publishes only after
 both. `CutCovered` states that rule directly, and four mutants break it: a publish that waits for
 neither or for the acknowledgements alone, a rotation that starts beside a group in flight, and a
 later frame that overtakes the rotation.
+
+The worker may stage the next segment: `Stage` creates its two empty files and `SyncStaged` makes
+their names durable. A rotation onto them writes the HEADER and END and lets groups go on, while
+`Settle` syncs the old END and then the new one. The cut hears of the rotation only after both. Three
+mutants break this: a publish before the old END is settled (`publish_before_settled`, caught by
+`CutCovered`), groups in a staged segment whose names are not durable (`rotate_onto_unsynced`,
+`AckedSurvives`), and a second successor staged beyond an empty one (`stages_two_ahead`,
+`NoFalseCorrupt`).
 
 The checkpoint index is a chain of files. The run starts with two of them, from earlier checkpoints.
 A cut writes a third and moves any choice of the older tables into it, so either old file, both or
