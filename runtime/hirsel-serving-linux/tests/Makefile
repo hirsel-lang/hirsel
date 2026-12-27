@@ -531,7 +531,7 @@ upload:
 	pin=$$(printf '%064d' 0)
 	mkdir store
 	for mode in disconnect crash retry; do
-	    coproc WORKER { cd store; exec ../assembly-worker unused "$$pin" unused "$$pin"; }
+	    coproc WORKER { cd store; exec ../assembly-worker unused "$$pin" unused "$$pin" "$$pin"; }
 	    pid=$$WORKER_PID
 	    input=$${WORKER[0]}
 	    output=$${WORKER[1]}
@@ -561,7 +561,7 @@ upload:
 	    ln -s "../../outside/$$pin" "store/bodies/$$pin"
 	    if [[ $$mode == refused-sweep ]]; then ln -s ../outside store/images; fi
 	    before=$$(find store | sort)
-	    coproc WORKER { cd store; exec ../assembly-worker unused "$$pin" unused "$$pin"; }
+	    coproc WORKER { cd store; exec ../assembly-worker unused "$$pin" unused "$$pin" "$$pin"; }
 	    pid=$$WORKER_PID
 	    input=$${WORKER[0]}
 	    output=$${WORKER[1]}

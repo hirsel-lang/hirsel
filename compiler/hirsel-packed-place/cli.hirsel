@@ -29,11 +29,32 @@ pub type Stop = packed_wire.Stop
 
 pub type DescribeStop = packed_wire.DescribeStop
 
-pub type DescribePackedRequest = packed_wire.DescribePackedRequest
+// What the sender found when it admitted the release `root` itself. Describe does not admit it
+// again, but hashes what it reads of it.
+pub type Admitted: codec {
+    root: Hash,
+    projection: admission.publication.ServingProjection,
+}
 
-pub type DescribePreviewRequest = packed_wire.DescribePreviewRequest
+// The sender has checked that `digest` is the image it assembled from the release.
+pub type DescribePackedRequest: codec {
+    release: packed_wire.ServingRequest,
+    admitted: Admitted,
+    digest: Hash,
+    n_place: u64,
+}
 
-pub type DescribeExecutableRequest = packed_wire.DescribeExecutableRequest
+pub type DescribePreviewRequest: codec {
+    request: DescribePackedRequest,
+    preview: Bytes,
+}
+
+pub type DescribeExecutableRequest: codec {
+    release: packed_wire.ServingRequest,
+    admitted: Admitted,
+    digest: Hash,
+    n_place: u64,
+}
 
 pub type DescribeReply = packed_wire.DescribeReply
 
@@ -332,7 +353,7 @@ fn admit_decoded(
     take c: admission.publication.Candidate,
     r: packed_wire.ServingRequest,
     runtime: bool,
-    known: Option[Bytes],
+    take admitted: Option[admission.publication.ServingProjection],
     mut reuse: admission.publication.PackHandoff,
     mut d: admission.publication.Debit,
 ) -> Result[admit_serving.Release, packed_wire.DescribeStop] waits {
@@ -370,7 +391,7 @@ fn admit_decoded(
         validate,
         r.packed,
         runtime,
-        known,
+        take admitted,
         mut reuse,
         mut d,
     )
@@ -399,25 +420,19 @@ fn admit_decoded(
     }
 }
 
-// The release the request admits for Describe, without P3 link checks.
+// The release the request's sender has admitted, without P3 link checks.
 fn released(
     mut r: packed_wire.ServingRequest,
-    checked: Option[packed_wire.CheckedRows],
-    mut reuse: admission.publication.PackHandoff,
+    admitted: Admitted,
 ) -> Result[admit_serving.Release, packed_wire.DescribeStop] waits {
+    if admitted.root != r.root {
+        return Error(packed_wire.DescribeRefused("the sender admitted another release"))
+    }
     let mut d = admission.publication.debit(limits(r.limits), r.root)
     let c = admission.publication.decode_recipe_bundle(replace(mut r.frame, []), mut d)
         ?=> |f| packed_wire.DescribeRefused(admit_serving.fault_text(f))
-    // Rows that arrived otherwise than they were sent count for nothing.
-    let known = match view checked {
-        Some(sent) => if std.sha256.hash(sent.rows) == sent.digest {
-            Some(clone(sent.rows))
-        } else {
-            None
-        },
-        None => None,
-    }
-    admit_decoded(take c, r, false, known, mut reuse, mut d)
+    let mut unused = admission.publication.PackHandoff(room: 0, rows: [])
+    admit_decoded(take c, r, false, Some(clone(admitted.projection)), mut unused, mut d)
 }
 
 // The release the request admits under host serving policy, which may ask for a P3 proof.
@@ -440,34 +455,28 @@ fn checked_release(
 
 // The Describe output of the request's packed release, run from its installed assembly.
 pub fn describe_packed_release(
-    r: packed_wire.DescribePackedRequest,
+    r: DescribePackedRequest,
     take preview: Option[Bytes],
 ) -> packed_wire.DescribeReply waits {
     describe_packed_release_with(clone(r), take preview, scoped fn() waits {})
 }
 
 fn describe_packed_release_with(
-    take request: packed_wire.DescribePackedRequest,
+    take request: DescribePackedRequest,
     take preview: Option[Bytes],
     progress: Progress,
 ) -> packed_wire.DescribeReply waits {
     let mut r = take request
-    let mut reuse = admission.publication.PackHandoff(
-        room: r.release.limits.decoded_bytes / 8,
-        rows: [],
-    )
-    let release = match released(mut r.release, r.checked, mut reuse) {
+    let release = match released(mut r.release, r.admitted) {
         Ok(take release) => take release,
         Error(take stop) => return packed_wire.Undescribed(take stop),
     }
     progress()
-    let evaluated = describe_packed.describe_with_packs(
+    let evaluated = describe_packed.describe_or_preview(
         release,
-        replace(mut r.image, []),
         r.digest,
         r.n_place,
         limits(r.release.limits),
-        reuse.rows,
         take preview,
     )
     progress()
@@ -481,21 +490,17 @@ fn describe_packed_release_with(
 
 // The Describe output of a dedicated executable release (carries no packed image).
 pub fn describe_executable_release(
-    r: packed_wire.DescribeExecutableRequest,
+    r: DescribeExecutableRequest,
 ) -> packed_wire.DescribeReply waits {
     describe_executable_release_with(clone(r), scoped fn() waits {})
 }
 
 fn describe_executable_release_with(
-    take request: packed_wire.DescribeExecutableRequest,
+    take request: DescribeExecutableRequest,
     progress: Progress,
 ) -> packed_wire.DescribeReply waits {
     let mut r = take request
-    let mut reuse = admission.publication.PackHandoff(
-        room: r.release.limits.decoded_bytes / 8,
-        rows: [],
-    )
-    let release = match released(mut r.release, r.checked, mut reuse) {
+    let release = match released(mut r.release, r.admitted) {
         Ok(take release) => take release,
         Error(take stop) => return packed_wire.Undescribed(take stop),
     }
@@ -505,7 +510,6 @@ fn describe_executable_release_with(
         r.digest,
         r.n_place,
         limits(r.release.limits),
-        reuse.rows,
     )
     progress()
     match take evaluated {
@@ -567,7 +571,7 @@ fn reply_parts_with_progress(
         },
         packed_wire.AdmitServing => return Ok([admit_wire(request)?]),
         packed_wire.DescribePacked(preview: false) => {
-            let c: std.codec.Codec[packed_wire.DescribePackedRequest] = std.codec.of()
+            let c: std.codec.Codec[DescribePackedRequest] = std.codec.of()
             let r = std.codec.decode(c, request) ?=> |_| "malformed describe-packed request"
             drop(take request)
             let o: std.codec.Codec[packed_wire.DescribeReply] = std.codec.of()
@@ -576,8 +580,8 @@ fn reply_parts_with_progress(
             progress()
         },
         packed_wire.DescribePacked(preview: true) => {
-            let c: std.codec.Codec[packed_wire.DescribePreviewRequest] = std.codec.of()
-            let packed_wire.DescribePreviewRequest(
+            let c: std.codec.Codec[DescribePreviewRequest] = std.codec.of()
+            let DescribePreviewRequest(
                 request: take req,
                 preview: take preview,
             ) = std.codec.decode(c, request) ?=> |_| "malformed describe-packed request"
@@ -592,7 +596,7 @@ fn reply_parts_with_progress(
             progress()
         },
         packed_wire.DescribeExecutable => {
-            let c: std.codec.Codec[packed_wire.DescribeExecutableRequest] = std.codec.of()
+            let c: std.codec.Codec[DescribeExecutableRequest] = std.codec.of()
             let r = std.codec.decode(c, request) ?=> |_| "malformed describe-executable request"
             drop(take request)
             let o: std.codec.Codec[packed_wire.DescribeReply] = std.codec.of()
