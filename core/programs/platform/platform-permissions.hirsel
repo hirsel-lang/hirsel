@@ -132,118 +132,164 @@ fn permission_open(binding: Option[Binding], ready: runner.PlaceReady) -> bool {
         && read.store_lo == ready.store_lo
 }
 
-fn app_active_in(
+/// The row that decides whether calls to one member are answered, and the revision whose
+/// plan approved them.
+type ServingMember {
+    revision: Bytes,
+    request: Bytes,
+    row: DeploymentMemberRow,
+}
+
+fn member_failed(h: Host, name: String) -> Result[bool, DeploymentError] waits {
+    let Some(g) = group_row(h, name) ?=> |e| DeploymentStore(take e) else {
+        return Ok(false)
+    }
+    Ok(run_failed(vol_read(h, name), deployment_selection(h, name, g)?.generation))
+}
+
+/// Until the update of a member is installed, the release it replaces decides, unless that
+/// release failed.
+fn serving_member(
     h: Host,
-    rd: store.Reader,
-    snap: store.Snapshot,
+    revision: Bytes,
+    request: Bytes,
+    row: DeploymentMemberRow,
+) -> Result[ServingMember, DeploymentError] waits {
+    if !row.job && !row.already_at && !deployment_member_serves(h, request, row)? {
+        if let Some(prior) = view row.replaces {
+            let old = deployment_member(h, prior.request)?
+            let failed = member_failed(h, row.name)?
+            if !failed && deployment_member_serves(h, prior.request, old)? {
+                return Ok(ServingMember(
+                    revision: clone(prior.revision),
+                    request: clone(prior.request),
+                    row: take old,
+                ))
+            }
+        }
+    }
+    Ok(ServingMember(revision: clone(revision), request: clone(request), row: clone(row)))
+}
+
+fn revision_member(
+    h: Host,
+    revision: DeploymentRevision,
+    name: String,
+) -> Result[Option[(Bytes, DeploymentMemberRow)], DeploymentError] waits {
+    for id in revision.requests {
+        let row = deployment_member(h, id)?
+        if row.name == name {
+            return Ok(Some((clone(id), take row)))
+        }
+    }
+    Ok(None)
+}
+
+/// The members that must serve before `root` can, with `root` last. `None` when the
+/// installation does not hold all of them.
+fn needed_members(
+    h: Host,
+    head: Bytes,
     revision: DeploymentRevision,
     root: String,
-) -> Result[bool, DeploymentError] waits {
-    let mut members: List[DeploymentMemberRow] = list.with_capacity(list.len(revision.requests))
-    let mut by_name: Map[String, u64] = map.new()
+) -> Result[Option[List[ServingMember]], DeploymentError] waits {
+    let mut current: Map[String, (Bytes, DeploymentMemberRow)] = map.new()
     for id in revision.requests {
-        let Some(
-            row,
-        ) = st(store.get(rd, snap, h.t.deployment_members, id))
-            ?=> |e| DeploymentStore(take e) else {
-            return Error(DeploymentStore(Missing("deployment revision member")))
-        }
-        let at = list.len(members)
-        map.insert(mut by_name, clone(row.name), at)
-        list.push(mut members, take row)
+        let row = deployment_member(h, id)?
+        map.insert(mut current, clone(row.name), (clone(id), take row))
     }
-    let mut needed: Map[String, ()] = map.new()
-    let mut work: List[String] = [clone(root)]
-    map.insert(mut needed, clone(root), ())
-    let mut head_idx = 0u64
-    while head_idx < list.len(work) {
-        let name = clone(work[head_idx])
-        head_idx += 1u64
-        if let Some(at) = map.get(by_name, name) {
-            for edge in members[at].dependencies {
-                if !map.contains(needed, edge.group) {
-                    map.insert(mut needed, clone(edge.group), ())
-                    list.push(mut work, clone(edge.group))
+    let Some((id, row)) = map.get(current, root) else {
+        return Ok(None)
+    }
+    let mut seen: Map[String, ()] = map.new()
+    map.insert(mut seen, clone(root), ())
+    let mut found: List[ServingMember] = [serving_member(h, head, id, row)?]
+    let mut next = 0u64
+    while next < list.len(found) {
+        let by = clone(found[next].revision)
+        let edges = clone(found[next].row.dependencies)
+        next += 1u64
+        for edge in edges {
+            if map.contains(seen, edge.group) {
+                continue
+            }
+            map.insert(mut seen, clone(edge.group), ())
+            if let Some((id, row)) = map.get(current, edge.group) {
+                // A finished job belongs to the revision that names it.
+                if by == head || !row.job {
+                    list.push(mut found, serving_member(h, head, id, row)?)
+                    continue
                 }
             }
+            if by == head {
+                return Ok(None)
+            }
+            let old = deployment_get(h, h.t.deployment_revisions, by)? ?=> |_| DeploymentUnknown
+            let Some((id, row)) = revision_member(h, old, edge.group)? else {
+                return Ok(None)
+            }
+            list.push(
+                mut found,
+                ServingMember(revision: clone(by), request: take id, row: take row),
+            )
         }
     }
-    for i in 0 .. list.len(members) {
-        let member = view members[i]
-        if !map.contains(needed, member.name) {
-            continue
-        }
-        let _ = map.remove(mut needed, member.name)
-        if option.is_some(member.dispatch_failure) {
-            return Ok(false)
-        }
-        if !member.already_at {
-            let id = view revision.requests[i]
-            let Some(
-                row,
-            ) = st(store.get(rd, snap, h.t.requests, id)) ?=> |e| DeploymentStore(take e) else {
+    list.reverse(mut found)
+    Ok(Some(take found))
+}
+
+fn members_serve(h: Host, members: List[ServingMember]) -> Result[bool, DeploymentError] waits {
+    for member in members {
+        let row = view member.row
+        if row.job {
+            let Some(done) = view row.job_result else {
                 return Ok(false)
             }
-            let InstalledPhase(..) = phase_of(h, id, row) else {
-                return Ok(false)
-            }
-        }
-        if member.job {
-            let Some(result) = view member.job_result else {
-                return Ok(false)
-            }
-            if !result.succeeded {
+            if !done.succeeded {
                 return Ok(false)
             }
             continue
         }
-        let Some(candidate) = view member.candidate.selection else {
+        if option.is_some(row.dispatch_failure)
+            || !deployment_member_serves(h, member.request, row)? {
             return Ok(false)
         }
-        let Some(
-            g,
-        ) = st(store.get(rd, snap, h.t.groups, member.name)) ?=> |e| DeploymentStore(take e) else {
+        let Some(g) = group_row(h, row.name) ?=> |e| DeploymentStore(take e) else {
             return Ok(false)
         }
-        let wake_state = st(store.get(rd, snap, h.t.wake, member.name))
-            ?=> |e| DeploymentStore(take e)
-        let generation = if let Some(WakeRow(wake: Dirty(gen), ..)) = wake_state {
-            Some(gen)
-        } else {
-            None
-        }
-        let live = operator.DeploymentSelection(
-            incarnation: g.incarnation,
-            activation: g.activation,
-            assembly: clone(g.assembly),
-            generation,
-        )
-        let v = vol_read(h, member.name)
-        if !deployment_same_release(live, candidate)
-            || option.is_some(g.retiring)
-            || option.is_some(g.recovery)
+        let v = vol_read(h, row.name)
+        if option.is_some(g.recovery)
             || option.is_none(g.store_id)
             || option.is_some(v.cut)
-            || option.is_some(v.prep)
             || option.is_some(v.deposed)
             || option.is_some(v.claim)
             || v.reprobe {
             return Ok(false)
         }
-        let MemberReady = deployment_live(h, member.name, live, false) else {
+        let live = deployment_selection(h, row.name, g)?
+        let MemberReady = deployment_live(h, row.name, live, false) else {
             return Ok(false)
         }
     }
-    Ok(map.len(needed) == 0)
+    Ok(true)
 }
 
+/// Whether `root` and all it needs serve `revision`, with no update of them open.
 fn app_active(
     h: Host,
     revision: DeploymentRevision,
     root: String,
 ) -> Result[bool, DeploymentError] waits {
-    let rd = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
-    app_active_in(h, rd, store.snapshot(h.db), revision, root)
+    let head = deployment_get(h, h.t.deployment_heads, revision.name)? ?=> |_| DeploymentUnknown
+    let Some(needed) = needed_members(h, head, revision, root)? else {
+        return Ok(false)
+    }
+    for member in needed {
+        if member.revision != head || option.is_some(vol_read(h, member.row.name).prep) {
+            return Ok(false)
+        }
+    }
+    members_serve(h, needed)
 }
 
 fn app_permissions(
@@ -294,7 +340,6 @@ fn group_hold(
     }
     if option.is_some(g.recovery)
         || option.is_some(v.cut)
-        || option.is_some(v.prep)
         || option.is_some(v.deposed)
         || option.is_some(v.claim)
         || option.is_some(v.control)
@@ -334,11 +379,8 @@ fn phase_hold(phase: operator.Phase) -> Option[AppHold] {
     }
 }
 
-fn member_hold(
-    h: Host,
-    id: Bytes,
-    member: DeploymentMemberRow,
-) -> Result[AppHold, DeploymentError] waits {
+fn member_hold(h: Host, serving: ServingMember) -> Result[AppHold, DeploymentError] waits {
+    let member = view serving.row
     if option.is_some(member.parked) {
         return Ok(StoppedHold(ParkedStop))
     }
@@ -346,10 +388,10 @@ fn member_hold(
         return Ok(StoppedHold(FailedStop(clone(failure.detail))))
     }
     if !member.already_at {
-        let Some(row) = deployment_request(h, id)? else {
+        let Some(row) = deployment_request(h, serving.request)? else {
             return Ok(StoppedHold(UnfinishedStop))
         }
-        if let Some(take held) = phase_hold(phase_of(h, id, row)) {
+        if let Some(take held) = phase_hold(phase_of(h, serving.request, row)) {
             return Ok(take held)
         }
     }
@@ -366,45 +408,6 @@ fn member_hold(
         return Ok(StoppedHold(UnfinishedStop))
     }
     group_hold(h, member.name, member.candidate.selection)
-}
-
-/// The members of `revision` that must serve before `root` can, in the order
-/// they were reviewed. `None` when the revision does not hold all of them.
-fn needed_members(
-    h: Host,
-    revision: DeploymentRevision,
-    root: String,
-) -> Result[Option[List[(Bytes, DeploymentMemberRow)]], DeploymentError] waits {
-    let mut needed: Map[String, ()] = map.new()
-    map.insert(mut needed, clone(root), ())
-    let mut rows: List[DeploymentMemberRow] = list.new()
-    let mut by_name: Map[String, u64] = map.new()
-    for id in revision.requests {
-        let row = deployment_member(h, id)?
-        map.insert(mut by_name, clone(row.name), list.len(rows))
-        list.push(mut rows, take row)
-    }
-    let mut work: List[String] = [clone(root)]
-    let mut next = 0u64
-    while next < list.len(work) {
-        let Some(at) = map.get(by_name, work[next]) else {
-            return Ok(None)
-        }
-        next += 1u64
-        for edge in rows[at].dependencies {
-            if !map.contains(needed, edge.group) {
-                map.insert(mut needed, clone(edge.group), ())
-                list.push(mut work, clone(edge.group))
-            }
-        }
-    }
-    let mut found: List[(Bytes, DeploymentMemberRow)] = list.new()
-    for i in 0 .. list.len(rows) {
-        if map.contains(needed, rows[i].name) {
-            list.push(mut found, (clone(revision.requests[i]), clone(rows[i])))
-        }
-    }
-    Ok(Some(take found))
 }
 
 fn published_member(
@@ -473,20 +476,21 @@ fn app_member(
         }
     }
     if let Some(name) = view root {
-        let Some(needed) = needed_members(h, owner, name)? else {
+        let by = deployment_get(h, h.t.deployment_heads, owner.name)? ?=> |_| DeploymentUnknown
+        let Some(needed) = needed_members(h, by, owner, name)? else {
             return Ok(AppStopped(
                 clone(name),
                 RefusedStop("the installation does not hold every member it depends on"),
             ))
         }
-        for (id, member) in needed {
-            match member_hold(h, id, member)? {
+        for member in needed {
+            match member_hold(h, member)? {
                 ReadyHold => (),
                 MovingHold => {
                     moving = true
                 },
-                ColdHold => list.push(mut cold, clone(member.name)),
-                StoppedHold(take why) => return Ok(AppStopped(clone(member.name), take why)),
+                ColdHold => list.push(mut cold, clone(member.row.name)),
+                StoppedHold(take why) => return Ok(AppStopped(clone(member.row.name), take why)),
             }
         }
     }
@@ -613,56 +617,6 @@ fn app_published_target(
     Ok(Some((take name, take selected, clone(projection.digest))))
 }
 
-fn app_serving_revision(
-    h: Host,
-    rd: store.Reader,
-    snap: store.Snapshot,
-    head: Bytes,
-    member: String,
-    selected: operator.DeploymentSelection,
-) -> Result[Option[(Bytes, operator.InstallPlan)], DeploymentError] waits {
-    let mut next: Option[Bytes] = Some(clone(head))
-    while let Some(take digest) = replace(mut next, None) {
-        let Some(
-            revision,
-        ) = st(store.get(rd, snap, h.t.deployment_revisions, digest))
-            ?=> |e| DeploymentStore(take e) else {
-            return Error(DeploymentStore(Missing("deployment revision")))
-        }
-        if let Some(state) = view revision.installation {
-            let plan = view state.plan
-            if list.contains(plan.members, member) {
-                for id in revision.requests {
-                    let Some(
-                        row,
-                    ) = st(store.get(rd, snap, h.t.deployment_members, id))
-                        ?=> |e| DeploymentStore(take e) else {
-                        return Error(DeploymentStore(Missing("deployment revision member")))
-                    }
-                    let matches = match view row.candidate.selection {
-                        Some(candidate) => deployment_same_release(candidate, selected),
-                        None => false,
-                    }
-                    let pending = match (
-                        view row.candidate.selection,
-                        view row.predecessor.selection,
-                    ) {
-                        (Some(candidate), Some(predecessor)) => {
-                            deployment_same_release(candidate, predecessor)
-                        },
-                        (Some(_), None) | (None, _) => false,
-                    }
-                    if row.name == member && matches && !pending {
-                        return Ok(Some((take digest, clone(plan))))
-                    }
-                }
-            }
-        }
-        next = clone(revision.previous)
-    }
-    Ok(None)
-}
-
 fn app_target(
     h: Host,
     tenant: String,
@@ -676,7 +630,7 @@ fn app_target(
     let rd = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
     let snap = store.snapshot(h.db)
     let Some(
-        head,
+        mut head,
     ) = st(store.get(rd, snap, h.t.installations, install_key(tenant, alias)))
         ?=> |e| DeploymentStore(take e) else {
         return Ok(None)
@@ -698,38 +652,32 @@ fn app_target(
             return Ok(None)
         }
     }
-    if plan.tenant != tenant
-        || plan.alias != alias
-        || (
-            option.is_some(install_child_open_in(h, rd, snap, head, true)?)
-                && !list.contains(plan.members, member)
-        ) {
+    if plan.tenant != tenant || plan.alias != alias {
         return Ok(None)
     }
     let mut name = "\(revision.name)-\(member)"
+    let mut approved = clone(plan)
     let mut published: Option[(operator.DeploymentSelection, Bytes)] = None
-    let mut serving: Option[(Bytes, operator.InstallPlan)] = None
     if list.contains(plan.members, member) {
-        let Some(group) = group_row(h, name) ?=> |e| DeploymentStore(take e) else {
+        let Some(needed) = needed_members(h, head, revision, name)? else {
             return Ok(None)
         }
-        let desired = deployment_selection(h, name, group)?
-        let selected = if let Some(RetainedRelease(assembly, activation, ..)) = view group.retained {
-            if !install_settled(h, revision)? {
-                operator.DeploymentSelection(
-                    incarnation: group.incarnation,
-                    activation: option.unwrap_or(activation, desired.activation),
-                    assembly: clone(assembly),
-                    generation: None,
-                )
-            } else {
-                desired
-            }
-        } else {
-            desired
+        if !members_serve(h, needed)? {
+            return Ok(None)
         }
-        serving = app_serving_revision(h, rd, snap, head, member, selected)?
+        let by = view needed[list.len(needed) - 1].revision
+        if by != head {
+            let old = deployment_get(h, h.t.deployment_revisions, by)? ?=> |_| DeploymentUnknown
+            let Some(state) = view old.installation else {
+                return Error(DeploymentStore(Missing("installation")))
+            }
+            approved = clone(state.plan)
+            head = clone(by)
+        }
     } else {
+        if option.is_some(install_child_open_in(h, rd, snap, head, true)?) {
+            return Ok(None)
+        }
         let Some(
             (child, selected, digest),
         ) = app_published_target(h, revision, head, member)? else {
@@ -750,48 +698,23 @@ fn app_target(
     if verified.member.member != member {
         return Ok(None)
     }
-    if let Some((take serving_head, serving_plan)) = take serving {
-        if plan_bytes(verified.offers) != plan_bytes(member_offers(serving_plan, member)) {
-            return Ok(None)
-        }
-        let generation = run_gen(h, name) ?=> |_| DeploymentUnknown
-        let scope = operator.AppScope(
-            tenant: clone(tenant),
-            alias: clone(alias),
-            install_id: clone(serving_plan.install_id),
-            revision: take serving_head,
-            root: clone(serving_plan.root),
-            release: clone(serving_plan.release),
-            member: clone(member),
-            birth: g.incarnation,
-            activation: g.activation,
-            generation,
-            digest: clone(verified.digest),
-        )
-        let page = operator.AppPermissions(
-            version: 1u32,
-            scope: take scope,
-            projection: clone(verified),
-        )
-        return Ok(Some((take page, take name)))
-    }
     if let Some((selected, digest)) = view published {
         if verified.digest != digest
             || g.incarnation != selected.incarnation
             || g.activation != selected.activation {
             return Ok(None)
         }
-    } else if plan_bytes(verified.offers) != plan_bytes(member_offers(plan, member)) {
+    } else if plan_bytes(verified.offers) != plan_bytes(member_offers(approved, member)) {
         return Ok(None)
     }
     let generation = run_gen(h, name) ?=> |_| DeploymentUnknown
     let scope = operator.AppScope(
         tenant: clone(tenant),
         alias: clone(alias),
-        install_id: clone(plan.install_id),
+        install_id: clone(approved.install_id),
         revision: take head,
-        root: clone(plan.root),
-        release: clone(plan.release),
+        root: clone(approved.root),
+        release: clone(approved.release),
         member: clone(member),
         birth: g.incarnation,
         activation: g.activation,

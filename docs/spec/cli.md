@@ -350,7 +350,7 @@ different pinned host. Add `--json` for the whole page:
 | `root`, `declarations`, `release` | The installed App. `release` is null for an unsigned archive. |
 | `settled` | Whether every member of this revision serves. |
 | `state` | What the host says about the member now. See below. |
-| `active` | The member's `birth`, `activation`, `generation` and `offers` digest, or null before it serves. |
+| `active` | The member's `birth`, `activation`, `generation` and `offers` digest, and the `revision` that it serves, or null before it serves. |
 | `permissions` | Each reviewed offer: `key`, `interface`, `identity`, `kind`, `recovery`, `review` and `selection`. |
 
 `state` has a `tag`:
@@ -362,6 +362,10 @@ different pinned host. Add `--json` for the whole page:
 
 `selection` is null unless the member serves. An unknown installation or member exits 1, and
 an installation that changed during the read exits 75.
+During an update, a member keeps serving its earlier revision, with the permissions approved
+for that revision, until its own update takes over. `active.revision` then differs from
+`revision`. If the update of a member fails, its earlier revision goes on serving. A member
+whose code the update does not change belongs to the new revision as soon as it is saved.
 Listing opens no session. If the selected member is `Cold`, listing asks the
 host to wake it, with the members it depends on. The host answers when the
 state changes, so a member that cannot start is reported at once and stays
