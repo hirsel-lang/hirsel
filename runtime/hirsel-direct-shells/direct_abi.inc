@@ -209,6 +209,9 @@ type LiveConfig {
     tape_run: u64,
     secret_files: u64,
     secret_files_len: u64,
+    file_chunks: Inline[u64, 18],
+    file_count: u64,
+    free_file: u64,
     live_launch: bool
 }
 

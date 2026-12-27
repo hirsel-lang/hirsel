@@ -1,0 +1,240 @@
+// Directories, files, listings and scoped directories. A slot never moves and
+// is freed only when the run ends, so a designation of any age can be checked
+// against it without the run lock. The slot's state is, from the top, a 32-bit
+// generation, a live bit, two bits for the kind and a count of the calls that
+// hold the record.
+//
+// A directory root (kind 15) is never closed, so a lookup only reads. Every
+// other kind can close: a call adds itself to the count in the same exchange
+// that checks the generation and the live bit, and closing clears that bit.
+// Whoever then leaves the count at zero closes the descriptor. A slot has a
+// cache line of its own, so holding one file does not disturb other lookups.
+type FileSlot {
+    state: u64,
+    record: u64,
+    next: u64,
+    index: u64,
+    rest: Inline[u64, 4]
+}
+
+@private_kernel
+fn file_live() -> u64 noalloc {
+    0x80000000
+}
+
+@private_kernel
+fn file_holds() -> u64 noalloc {
+    0x1fffffff
+}
+
+@private_kernel
+fn kind_bits(kind: u64) -> u64 noalloc {
+    if kind == 15 {
+        0
+    } else if kind == 16 {
+        0x20000000
+    } else if kind == 28 {
+        0x40000000
+    } else {
+        0x60000000
+    }
+}
+
+// Below the 24 bits that a key has for the index, and at the end of chunk 17.
+@private_kernel
+fn file_limit() -> u64 noalloc {
+    0xffffc0
+}
+
+// Chunk k has 64 << k slots, as in the socket table. The address is 0 when the
+// index has no slot.
+@private_kernel
+fn file_slot_at(cfg: u64, index: u64) -> u64 noalloc {
+    if index >= file_limit() {
+        0
+    } else {
+        let k = socket_chunk(index)
+        let chunk = rt.atomic_load64(cfg + rt.offset_of(LiveConfig, file_chunks) + 8 * k, Acquire)
+        if chunk == 0 {
+            0
+        } else {
+            ((chunk + 63) & 0xffffffffffffffc0) + bytes[FileSlot] * (index + 64 - (64 << k))
+        }
+    }
+}
+
+// Needs the run lock.
+@private_kernel
+fn new_file_slot(cfg: u64) -> u64 noalloc {
+    let live = rt.borrow_mut(LiveConfig, cfg)
+    let index = live.file_count
+    if index < file_limit() && file_slot_at(cfg, index) == 0 {
+        let k = socket_chunk(index)
+        rt.atomic_store64(
+            cfg + rt.offset_of(LiveConfig, file_chunks) + 8 * k,
+            c.calloc(1, (bytes[FileSlot] * 64 << k) + 63),
+            Release,
+        )
+    }
+    let slot = file_slot_at(cfg, index)
+    if slot != 0 {
+        live.file_count = index + 1
+        let row = rt.borrow_mut(FileSlot, slot)
+        row.index = index
+    }
+    slot
+}
+
+// Publishes a record and returns its key, or 0 without memory for a slot.
+@private_kernel
+fn insert_file(cfg: u64, p: u64) -> u64 noalloc {
+    let live = rt.borrow_mut(LiveConfig, cfg)
+    acquire(cfg)
+    let mut slot = live.free_file
+    if slot != 0 {
+        live.free_file = rt.borrow(FileSlot, slot).next
+    } else {
+        slot = new_file_slot(cfg)
+    }
+    release(cfg)
+    if slot == 0 {
+        0
+    } else {
+        let generation = (rt.atomic_load64(slot, Relaxed) >> 32) + 1
+        let id = generation << 26 | rt.borrow(FileSlot, slot).index << 2
+        rt.store64(p, slot)
+        rt.store64(p + 8, id)
+        rt.store64(slot + rt.offset_of(FileSlot, record), p)
+        rt.atomic_store64(
+            slot,
+            generation << 32 | file_live() | kind_bits(rt.load64(p + 16)),
+            Release,
+        )
+        id
+    }
+}
+
+@private_kernel
+fn file_slot(cfg: u64, key: u64) -> u64 noalloc {
+    if key == 0 || (key & 3) != 0 || key >> 58 != 0 {
+        0
+    } else {
+        file_slot_at(cfg, (key >> 2) & 0xffffff)
+    }
+}
+
+// A root directory lives as long as the run, so nothing has to hold it.
+@private_kernel
+fn dir_ref(cfg: u64, id: u64) -> u64 noalloc {
+    let key = file_key(id, 15)
+    let slot = file_slot(cfg, key)
+    if slot != 0 && rt.atomic_load64(slot, Acquire) == (key >> 26 << 32 | file_live()) {
+        rt.load64(slot + rt.offset_of(FileSlot, record)) + 56
+    } else {
+        0
+    }
+}
+
+// Keeps a file, listing or scoped directory open until drop_file.
+@private_kernel
+fn hold_file(cfg: u64, id: u64, kind: u64) -> u64 noalloc {
+    let key = file_key(id, kind)
+    let slot = file_slot(cfg, key)
+    let mut file = 0
+    if slot != 0 {
+        let open = key >> 26 << 32 | file_live() | kind_bits(kind)
+        let mut state = rt.atomic_load64(slot, Relaxed)
+        while file == 0 && state - open < file_holds() {
+            let seen = rt.atomic_cas64(slot, state, state + 1, Acquire)
+            if seen == state {
+                file = rt.load64(slot + rt.offset_of(FileSlot, record)) + 56
+            }
+            state = seen
+        }
+    }
+    file
+}
+
+@private_kernel
+fn drop_file(cfg: u64, file: u64) noalloc {
+    let slot = rt.load64(file - 56)
+    let state = rt.atomic_fetch_sub64(slot, 1, AcqRel)
+    if (state & (file_live() | file_holds())) == 1 {
+        retire_file(cfg, slot)
+    }
+}
+
+// The designation ends at once. A call that still holds the record closes it.
+@private_kernel
+fn close_local(cfg: u64, id: u64) -> bool noalloc {
+    let key = file_key(id, 16)
+    let slot = file_slot(cfg, key)
+    let mut closed = false
+    if slot != 0 {
+        let open = key >> 26 << 1 | 1
+        let mut state = rt.atomic_load64(slot, Relaxed)
+        while !closed && state >> 31 == open && (state & kind_bits(30)) != 0 {
+            let seen = rt.atomic_cas64(slot, state, state - file_live(), AcqRel)
+            closed = seen == state
+            state = seen
+        }
+        if closed && (state & file_holds()) == 0 {
+            retire_file(cfg, slot)
+        }
+    }
+    closed
+}
+
+@private_kernel
+fn retire_file(cfg: u64, slot: u64) noalloc {
+    let row = rt.borrow_mut(FileSlot, slot)
+    let record = row.record
+    row.record = 0
+    destroy(record)
+    // A slot whose generations are used up stays out of use.
+    if rt.atomic_load64(slot, Relaxed) >> 32 != 0xffffffff {
+        let live = rt.borrow_mut(LiveConfig, cfg)
+        acquire(cfg)
+        row.next = live.free_file
+        live.free_file = slot
+        release(cfg)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_live_files(cfg: u64) -> u64 noalloc {
+    let mut count = 0
+    let mut i = 0
+    acquire(cfg)
+    while i < rt.borrow(LiveConfig, cfg).file_count {
+        if (rt.atomic_load64(file_slot_at(cfg, i), Relaxed) & file_live()) != 0 {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    release(cfg)
+    count
+}
+
+// Nothing of the run is left to hold a record.
+@private_kernel
+fn clear_files(cfg: u64) noalloc {
+    let live = rt.borrow_mut(LiveConfig, cfg)
+    let mut i = 0
+    while i < live.file_count {
+        let record = rt.load64(file_slot_at(cfg, i) + rt.offset_of(FileSlot, record))
+        if record != 0 {
+            destroy(record)
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < 18 {
+        let chunk = cfg + rt.offset_of(LiveConfig, file_chunks) + 8 * i
+        c_void.free(rt.load64(chunk))
+        rt.store64(chunk, 0)
+        i = i + 1
+    }
+    live.file_count = 0
+    live.free_file = 0
+}

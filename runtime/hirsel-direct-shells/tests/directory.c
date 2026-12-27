@@ -2474,6 +2474,76 @@ static void launch_listing(Entry body) {
     assert(!chdir("..") && !rmdir(tmp));
 }
 
+enum { ScopeRounds = 20000 };
+static struct { Word id, inode; } scopes[ScopeRounds];
+static Word scopes_opened, scope_calls;
+
+static Outcome in_scope(Word ctx, Word dir, Word out[6]) {
+    return hirsel_core_host_dir_entry(ctx, 252, dir, &(Buffer){"x", 1, 0}, (Buffer *)out, 0);
+}
+
+static uint8_t scope_client(Word ctx, Word *result, Word *input) {
+    (void)input;
+    Word answers = 0, words[6];
+    for (Word n; (n = __atomic_load_n(&scopes_opened, __ATOMIC_ACQUIRE)) <= ScopeRounds;) {
+        __atomic_fetch_add(&scope_calls, 1, __ATOMIC_RELEASE);
+        if (!n) continue;
+        Outcome r = in_scope(ctx, scopes[n - 1].id, words);
+        if (r.error) denied(r);
+        else assert(!r.status && words[3] == scopes[n - 1].inode && ++answers);
+    }
+    *result = answers;
+    return 0;
+}
+
+// One unit asks for metadata in a scoped directory while another closes it and
+// opens the next, which takes the same slot and descriptor number. A call gets
+// the entry of the directory it named or a refusal, never another directory's.
+static uint8_t raced_scopes(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word root = hirsel_core_entry_grant(cfg, 0, 0), words[6], answers = 0;
+    struct stat st[2];
+    assert(!lstat("a/x", &st[0]) && !lstat("b/x", &st[1]));
+    unsigned before = count_open_fds();
+    Buffer names[] = {{"a", 1, 0}, {"b", 1, 0}};
+    Word forged = ok(hirsel_core_host_dir_entry(ctx, 247, root, names, NULL, 0));
+    ok(in_scope(ctx, forged, words));
+    for (unsigned bit = 0; bit < 64; ++bit) {
+        if (bit != 62) denied(in_scope(ctx, forged ^ 1UL << bit, words));
+    }
+    denied(in_scope(ctx, root ^ 1UL << 58, words));
+    hirsel_core_hostfile_drop(ctx, forged);
+    denied(in_scope(ctx, forged, words));
+
+    Word task = helper(ctx, 0, scope_client);
+    for (Word i = 0; i < ScopeRounds; ++i) {
+        Word dir = ok(hirsel_core_host_dir_entry(ctx, 247, root, &names[i & 1], NULL, 0));
+        scopes[i].id = dir;
+        scopes[i].inode = st[i & 1].st_ino;
+        Word calls = __atomic_load_n(&scope_calls, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&scopes_opened, i + 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&scope_calls, __ATOMIC_ACQUIRE) < calls + 2);
+        hirsel_core_hostfile_drop(ctx, dir);
+    }
+    __atomic_store_n(&scopes_opened, ScopeRounds + 1, __ATOMIC_RELEASE);
+    Join j = hirsel_core_join(ctx, task, &answers, 1);
+    assert(!j.status && !j.kind && answers);
+    assert(count_open_fds() == before);
+    return 0;
+}
+
+static void launch_raced_scopes(void) {
+    char tmp[] = "raced-scopes-XXXXXX";
+    static const char view[] = "\0view:rw:classify_executable,read_posix_metadata:.";
+    assert(mkdtemp(tmp) && !chdir(tmp) && !mkdir("a", 0700) && !mkdir("b", 0700));
+    make_empty_file("a/x");
+    make_empty_file("b/x");
+    Word params[] = {0, 0}, dirs[] = {(Word)view, sizeof view - 1};
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 1, [5] = 1UL << 9, [7] = (Word)params, [8] = 1};
+    assert(!hirsel_core_os_run(input, 0, raced_scopes));
+    assert(!unlink("a/x") && !unlink("b/x") && !rmdir("a") && !rmdir("b") && !chdir("..") && !rmdir(tmp));
+}
+
 int main(int argc, char **argv) {
     umask(0002);
     launch_listing(fanout_body);
@@ -2488,6 +2558,7 @@ int main(int argc, char **argv) {
     launch_cwd_relative();
     launch_read_root();
     launch_posix_metadata();
+    launch_raced_scopes();
     launch_chosen_modes();
 #ifdef __x86_64__
     launch_without_openat2();

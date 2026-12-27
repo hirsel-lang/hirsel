@@ -150,22 +150,21 @@ fn record_with_tail(
         result(0, 0xc00000005, 0)
     } else {
         rt.store64(p + 16, kind)
-        if kind == 16 {
-            rt.store64(p + 32, 1)
-        }
         rt.store64(p + 56, held)
         rt.store64(p + 64, rights)
         if n != 0 {
             rt.store64(p + 48, 16 + n)
             rt.copy(p + 72, tail, n)
         }
-        let id = insert(cfg, p)
-        let tag = if kind == 15 {
-            0
+        let id = insert_file(cfg, p)
+        if id == 0 {
+            release_record(p, kind)
+            result(0, 0xc00000005, 0)
+        } else if kind == 15 {
+            result(id, 0, 0)
         } else {
-            file_tag()
+            result(id | file_tag(), 0, 0)
         }
-        result(id | tag, 0, 0)
     }
 }
 
@@ -224,57 +223,6 @@ fn file_right(p: u64, n: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn file_ref(cfg: u64, id: u64, kind: u64) -> u64 noalloc {
-    acquire(cfg)
-    let p = lookup(cfg, file_key(id, kind), kind)
-    release(cfg)
-    p
-}
-
-// The registry and every operation which can park own a reference. A close
-// removes the designation immediately, but the last holder retires the fd.
-@private_kernel
-fn hold_local_file(cfg: u64, id: u64) -> u64 noalloc {
-    acquire(cfg)
-    let file = lookup(cfg, file_key(id, 16), 16)
-    if file != 0 {
-        let old = rt.atomic_fetch_add64(file - 24, 1, Relaxed)
-    }
-    release(cfg)
-    file
-}
-
-@private_kernel
-fn release_local_file(file: u64) noalloc {
-    if rt.atomic_fetch_sub64(file - 24, 1, AcqRel) == 1 {
-        destroy(file - 56)
-    }
-}
-
-@private_kernel
-fn close_local(cfg: u64, id: u64) -> bool noalloc {
-    let key = file_key(id, 16)
-    let mut p = 0
-    if key != 0 {
-        p = detach(cfg, key, 16)
-        if p == 0 {
-            p = detach(cfg, key, 28)
-        }
-        if p == 0 {
-            p = detach(cfg, key, 30)
-        }
-    }
-    if p != 0 {
-        if rt.load64(p + 16) == 16 {
-            release_local_file(p + 56)
-        } else {
-            destroy(p)
-        }
-    }
-    p != 0
-}
-
-@private_kernel
 fn dir_bits(dir: u64, id: u64) -> u64 noalloc {
     let bits = rt.load64(dir + 8)
     if (id & 0x4000000000000000) != 0 {
@@ -306,7 +254,7 @@ fn root_size(dir: u64) -> u64 noalloc {
 // The symbol marks a shell that has the operation.
 @private_kernel
 pub fn hirsel_core_dir_root_io(ctx: u64, id: u64, operand: u64, site: u64) -> Outcome noalloc {
-    dir_path_io(ctx, id, file_ref(config_of(ctx), id, 15), operand, site, false)
+    dir_path_io(ctx, id, dir_ref(config_of(ctx), id), operand, site, false)
 }
 
 @private_kernel
@@ -352,7 +300,7 @@ fn dir_path_io(
 @private_kernel
 pub fn hirsel_core_host_dir_restrict(ctx: u64, id: u64, bits: u64, site: u64) -> Outcome noalloc {
     let cfg = config_of(ctx)
-    let p = file_ref(cfg, id, 15)
+    let p = dir_ref(cfg, id)
     if p == 0 {
         c.hirsel_core_served_restrict(ctx, id, bits, site)
     } else if bits >= 512 || (dir_bits(p, id) & bits) != bits {
@@ -381,7 +329,7 @@ pub fn hirsel_core_host_dir_restrict(ctx: u64, id: u64, bits: u64, site: u64) ->
 @private_kernel
 pub fn hirsel_core_host_dir_fd(ctx: u64, form: u64, id: u64, out: u64) -> bool noalloc {
     let dir = if form == 1 {
-        file_ref(config_of(ctx), id, 15)
+        dir_ref(config_of(ctx), id)
     } else {
         0
     }
@@ -693,7 +641,11 @@ pub fn hirsel_core_host_dir_entry(
     } else {
         15
     }
-    let dir = file_ref(cfg, id, kind)
+    let dir = if kind == 15 {
+        dir_ref(cfg, id)
+    } else {
+        hold_file(cfg, id, kind)
+    }
     let mut answer = result(0, 2, 0)
     if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
         answer = cancelled()
@@ -729,16 +681,19 @@ pub fn hirsel_core_host_dir_entry(
             dir_request(ctx, op, id, name, data, 0u8, site)
         }
     } else if op == 82u8 && name == 0 && data == 0 {
-        let file = file_ref(cfg, id, 16)
+        let file = hold_file(cfg, id, 16)
         if file == 0 {
             answer = dir_request(ctx, op, id, 0, 0, 0u8, site)
-        } else if can_inspect(rt.load64(file + 8), 2) && file_mode(file) == 0 {
-            let rc = c.hirsel_core_host_fstat(rt.load64(file), buf)
-            if rc != 0 {
-                answer = file_error(rc)
-            } else {
-                answer = result((stat_mode(buf) >> 6) & 1, 0, 0)
+        } else {
+            if can_inspect(rt.load64(file + 8), 2) && file_mode(file) == 0 {
+                let rc = c.hirsel_core_host_fstat(rt.load64(file), buf)
+                if rc != 0 {
+                    answer = file_error(rc)
+                } else {
+                    answer = result((stat_mode(buf) >> 6) & 1, 0, 0)
+                }
             }
+            drop_file(cfg, file)
         }
     } else if op == 86u8 && data == 0 {
         if name != 0 && sync_path(name) {
@@ -760,17 +715,20 @@ pub fn hirsel_core_host_dir_entry(
         }
     } else if op == 88u8 {
         // The record keeps the rights that its directory held at the open.
-        let file = file_ref(cfg, id, 16)
         if name == 0 && data != 0 {
+            let file = hold_file(cfg, id, 16)
             if file == 0 {
                 answer = dir_request(ctx, op, id, 0, data, 0u8, site)
-            } else if can_inspect(rt.load64(file + 8), read_posix() | 2) {
-                let rc = if c.hirsel_core_test_io_probe(ctx, 88, site) {
-                    0 - 5
-                } else {
-                    c.hirsel_core_host_fstat(rt.load64(file), buf)
+            } else {
+                if can_inspect(rt.load64(file + 8), read_posix() | 2) {
+                    let rc = if c.hirsel_core_test_io_probe(ctx, 88, site) {
+                        0 - 5
+                    } else {
+                        c.hirsel_core_host_fstat(rt.load64(file), buf)
+                    }
+                    answer = posix_words(rc, buf, data)
                 }
-                answer = posix_words(rc, buf, data)
+                drop_file(cfg, file)
             }
         }
     } else if op == 89u8 {
@@ -791,14 +749,17 @@ pub fn hirsel_core_host_dir_entry(
             answer = regular(ctx, id, dir, name, 3u8, data, op, site)
         }
     } else if op == 91u8 {
-        let file = file_ref(cfg, id, 16)
         if name == 0 {
+            let file = hold_file(cfg, id, 16)
             if file == 0 {
                 if data <= 511 {
                     answer = dir_request(ctx, op, id, 0, data, 0u8, site)
                 }
-            } else if may_set_mode(rt.load64(file + 8), data) {
-                answer = set_mode(ctx, rt.load64(file), data, buf, site)
+            } else {
+                if may_set_mode(rt.load64(file + 8), data) {
+                    answer = set_mode(ctx, rt.load64(file), data, buf, site)
+                }
+                drop_file(cfg, file)
             }
         }
     } else if dir == 0 && component_name(name, 0) {
@@ -833,6 +794,9 @@ pub fn hirsel_core_host_dir_entry(
             }
         }
     }
+    if kind != 15 && dir != 0 {
+        drop_file(cfg, dir)
+    }
     answer
 }
 
@@ -856,10 +820,10 @@ pub fn hirsel_core_host_at(
 
 @private_kernel
 fn positioned(ctx: u64, op: u8, id: u64, at: u64, data: u64, site: u64) -> Outcome noalloc {
-    let file = hold_local_file(config_of(ctx), id)
+    let file = hold_file(config_of(ctx), id, 16)
     let answer = positioned_file(ctx, op, id, file, at, data, site)
     if file != 0 {
-        release_local_file(file)
+        drop_file(config_of(ctx), file)
     }
     answer
 }
@@ -1076,22 +1040,23 @@ pub fn hirsel_core_host_stat(
     mode: u8,
     site: u64,
 ) -> StatOutcome noalloc {
-    let record = file_ref(
-        config_of(ctx),
-        id,
-        if op == 47u8 {
-            16
-        } else {
-            15
-        },
-    )
-    if record == 0 && (op == 46u8 || (op == 47u8 && name == 0)) {
+    let cfg = config_of(ctx)
+    let record = if op == 47u8 {
+        hold_file(cfg, id, 16)
+    } else {
+        dir_ref(cfg, id)
+    }
+    let answer = if record == 0 && (op == 46u8 || (op == 47u8 && name == 0)) {
         dir_operation(ctx, op, id, name, 0, mode, site)
     } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
         StatOutcome(outcome: cancelled(), inode: 0)
     } else {
         local_stat(ctx, op, record, name, site)
     }
+    if op == 47u8 && record != 0 {
+        drop_file(cfg, record)
+    }
+    answer
 }
 
 @private_kernel
@@ -1307,12 +1272,12 @@ fn registry_op(ctx: u64, op: u8, id: u64, buf: u64, mode: u8, site: u64) -> Outc
     let change = op == 6u8 || op == 8u8 || op == 9u8
     let temporary = op == 7u8 || op == 119u8
     let dir = if op == 0u8 || op == 43u8 || op == 17u8 || op == 44u8 || change || temporary {
-        file_ref(config_of(ctx), id, 15)
+        dir_ref(config_of(ctx), id)
     } else {
         0
     }
     let file = if op == 1u8 || op == 2u8 || op == 4u8 || op == 5u8 || op == 16u8 || op == 172u8 {
-        hold_local_file(config_of(ctx), id)
+        hold_file(config_of(ctx), id, 16)
     } else {
         0
     }
@@ -1322,7 +1287,7 @@ fn registry_op(ctx: u64, op: u8, id: u64, buf: u64, mode: u8, site: u64) -> Outc
         } else {
             file_operation(ctx, op, file, buf, site)
         }
-        release_local_file(file)
+        drop_file(config_of(ctx), file)
         answer
     } else if dir != 0 && op == 0u8 && c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
         cancelled()
@@ -1347,11 +1312,13 @@ fn registry_op(ctx: u64, op: u8, id: u64, buf: u64, mode: u8, site: u64) -> Outc
         } else if op == 44u8 {
             local_entries(ctx, id, dir, buf, site, false)
         } else {
-            let listing = file_ref(config_of(ctx), id, 28)
+            let listing = hold_file(config_of(ctx), id, 28)
             if listing == 0 {
                 result(0, 4, 0)
             } else {
-                local_next(ctx, listing, buf, site, 45u8)
+                let answer = local_next(ctx, listing, buf, site, 45u8)
+                drop_file(config_of(ctx), listing)
+                answer
             }
         }
     } else if op == 3u8 && id >> 63 == 0 {
