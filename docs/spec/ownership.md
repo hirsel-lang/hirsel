@@ -115,8 +115,8 @@ fn twice(p: Point) -> (Point, Point) { let q = p; (p, q) }    // both copies are
 type Tree { label: String, kids: List[Tree] }                 // through List: no cycle
 ```
 ```hirsel
-type A { b: B }
-type B { a: A }                                          // refused: OWN-2, at A's field b
+type A { b: B }                                           // refused: OWN-2, at A's field b
+type B { a: A }
 ```
 
 ### OWN-3: Kinds
@@ -383,7 +383,7 @@ fn eat(take xs: List[u64]) {}
 fn f(take xs: List[u64]) { eat(xs) }                      // refused: OWN-7, needs take xs
 ```
 ```hirsel
-fn f(s: String) -> String { s }                           // refused: OWN-7, at s: a view
+fn f(s: String) -> String { s }                           // refused: OWN-8, at s: a view
 ```
 ```hirsel
 fn g(bytes n: u64) -> u64 { n }
@@ -394,7 +394,7 @@ type Size = Exact(u64) | Unknown
 fn f() -> Size { Exact(bytes 3) }                         // refused: OWN-7, a payload is not bytes
 ```
 ```hirsel
-fn f(mut x: u64) { let y = mut x }                        // refused: OWN-7, mut outside an argument
+fn f(mut x: u64) { let y = mut x }                        // refused: LANG-11, mut outside an argument
 ```
 
 ### OWN-8: Views
@@ -635,8 +635,7 @@ fn f(take o: Option[String]) -> u64 {
 }
 ```
 ```hirsel
-fn f() -> u64 { let n = string.byte_len({ let s = string.new(); view s }); n }
-                                                // refused: OWN-10, at the inner block's }
+fn f() -> u64 { let n = string.byte_len({ let s = string.new(); view s }); n } // refused: OWN-10, at the inner block's }
 ```
 
 ### OWN-11: Call arguments
@@ -678,7 +677,7 @@ fn put(mut out: Option[View[String]], t: String) {
 ```
 ```hirsel
 fn replace_cb(mut dst: scoped fn(u64) -> u64, take next: scoped fn(u64) -> u64) {
-  dst = take next                                           // refused: OWN-11, next is not an anchor of dst
+  dst = take next                                           // refused: OWN-12, next is not an anchor of dst
 }
 ```
 ```hirsel
@@ -868,7 +867,7 @@ fn k(take b: Box[Option[String]]) -> String {
 ```
 ```hirsel
 fn f(take o: Option[String]) -> String {
-  match o { Some(s) if string.byte_len(s) > 0 => take s, Some(_) | None => string.new() }  // refused: OWN-15
+  match o { Some(s) if string.byte_len(s) > 0 => take s, Some(_) | None => string.new() }  // refused: OWN-8
 }
 ```
 ```hirsel
@@ -884,7 +883,7 @@ fn first_text(mut xs: List[Source]) {
 type Source = Text(String) | Count(u64)
 fn long(src: Source) -> bool { match src { Text(s) => string.byte_len(s) > 3, Count(_) => false } }
 fn bump_long(mut src: Source) {
-  match src { Text(mut s) if long(src) && string.byte_len(s) > 3 => string.push(mut s, "!"), Count(_) => {} }
+  match src { Text(mut s) if long(src) && string.byte_len(s) > 3 => string.push(mut s, "!"), Text(_) | Count(_) => {} }
 }
 ```
 ```hirsel
@@ -919,13 +918,13 @@ fn retag(mut l: Lines) {
 ```hirsel
 type Source = Text(String) | Count(u64)
 fn grow_list(mut xs: List[Source]) {
-  match xs[0] { Text(mut s) => list.push(mut xs, Count(0)), Count(_) => {} }   // refused: OWN-9
+  match xs[0] { Text(mut s) => list.push(mut xs, Count(0)), Count(_) => {} }   // refused: OWN-10
 }
 ```
 ```hirsel
 type Source = Text(String) | Count(u64)
 fn steal(mut src: Source) -> String {
-  match src { Text(mut s) => take s, Count(_) => string.new() }   // refused: OWN-11
+  match src { Text(mut s) => take s, Count(_) => string.new() }   // refused: OWN-8
 }
 ```
 ```hirsel
@@ -1303,16 +1302,16 @@ fn grab(xs: List[String]) -> u64 {
 }
 ```
 ```hirsel
-fn zero(xs: List[u64]) -> (scoped fn() -> u64) in xs { fn() -> u64 { 0 } }
+fn zero(xs: List[u64]) -> (scoped fn() -> u64) { fn() -> u64 { 0 } }
 ```
 ```hirsel
-fn make(a: u64) -> (scoped fn() -> u64) in a { scoped fn() -> u64 { a } }
+fn make(a: u64) -> (scoped fn() -> u64) in a { scoped fn() -> u64 { a } } // refused: OWN-20, a does not outlive the callback
                                                           // refused: OWN-21, a does not outlive the callback
 ```
 ```hirsel
 fn read_in(m: List[u64]) -> u64 {
   let mut p: (scoped fn(u64) -> u64) in m = fn(x: u64) -> u64 { x }
-  let change = scoped fn() { p = scoped fn(x: u64) -> u64 { list.len(m) + x } }
+  let change = scoped fn() { p = scoped fn(x: u64) -> u64 { list.len(m) + x } } // refused: OWN-21, the captured slot has no written anchor
   change()
   p(1)
 }

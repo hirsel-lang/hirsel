@@ -101,7 +101,7 @@ In CI, fetch the pull request's base and use it in the audit, for example `hirse
 Ask the agent to run `hirsel fix --dry-run --json` before editing. For example, `hirsel explain OWN-7` explains why this call needs a mode at the call site.
 
 ```hirsel
-pub fn edit(mut xs: List[u64]) { list.clear(xs) }
+pub fn edit(mut xs: List[u64]) { list.clear(xs) } // refused: OWN-7
 ```
 
 The plan and the editor's quick fix both insert `mut ` immediately before the argument. Check that the caller intends to clear the list, then accept the quick fix or run `hirsel fix`.
@@ -113,7 +113,7 @@ pub fn edit(mut xs: List[u64]) { list.clear(mut xs) }
 Run `hirsel check` and preview again. This time there should be no edit. For contrast, consider this incomplete match (`LANG-17`).
 
 ```hirsel
-pub fn missing(b: bool) -> u64 { match b { true => 1u64 } }
+pub fn missing(b: bool) -> u64 { match b { true => 1u64 } } // refused: LANG-17
 ```
 
 The editor can suggest a placeholder for the missing arm. The default plan skips it. Tell the agent what `false` should return and test that case.

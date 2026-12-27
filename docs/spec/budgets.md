@@ -374,7 +374,7 @@ const SLOT: u64 = bytes[Option[Pair]]                        // 20: 8 + 12
 fn item[T](n: u64) -> u64 { n * bytes[T] }
 ```
 ```hirsel
-const BAD: u64 = bytes[List]                                 // refused: LANG-12, List takes a type argument
+const BAD: u64 = bytes[List]                                 // refused: LANG-11, List takes a type argument
 ```
 
 **`plain[T]`** is the same form for `T`'s kind: an expression of type `bool`, `true` when `T` is
@@ -732,7 +732,7 @@ fn tries(n: u64) -> Result[u64, OutOfTime] {
 ```
 ```hirsel
 fn bump(mut n: u64) -> Result[(), OutOfTime] {
-  bound steps 10 { n = n + 1 }         // refused: MEM-30, n is declared outside the scope
+  bound steps 10 { n = n + 1 }         // refused: OWN-4, n is declared outside the scope
 }
 ```
 ```hirsel

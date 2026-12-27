@@ -1064,7 +1064,7 @@ fn simd_and_step_budget() -> Result[(), ()] {
   }
   match bounded_count(sample, 1000) {
     Ok(17) => {},
-    Ok(_) | Error(OutOfTime(_)) => fail("expected bounded count to finish"),
+    Ok(_) | Error(OutOfTime(..)) => fail("expected bounded count to finish"),
   }
   match bounded_count(sample, 2) {
     Error(OutOfTime(..)) => Ok(()),
@@ -1311,7 +1311,7 @@ fn rename(mut tx: store.Tx, t: store.Table[u64, u64]) -> Result[(), store.Error]
 ```hirsel
 type Read = Read()
 type Edit = Edit()
-scoped type OnDoc[Op] { id: u64 }
+scoped type OnDoc[Op] { id: u64 } // refused: OWN-22
 fn put(g: OnDoc[Edit]) -> u64 { g.id }
 fn upgrade(g: OnDoc[Read]) -> u64 { put(g) }           // refused: LANG-11, Read is not Edit
 ```
