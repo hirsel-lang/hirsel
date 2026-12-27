@@ -112,6 +112,19 @@ fn json_list(items: List[String]) -> String {
     take out
 }
 
+fn failure_json(catalog: String, failure: Option[platform.operator.WorkloadFailure]) -> String {
+    let Some(f) = failure else {
+        return "null"
+    }
+    let mut out = "{\"step\":\(std.json.quote(f.step)),\"reason\":\(std.json.quote(f.reason)),\"observed_at\":\"\(f.observed_at)\",\"operation\":"
+    match f.operation {
+        Some(request) => std.json.push_quoted(mut out, "host/\(catalog)/\(std.hex.encode(request))"),
+        None => string.push(mut out, "null"),
+    }
+    string.push(mut out, "}")
+    take out
+}
+
 fn owed_json(owed: List[platform.operator.Owing]) -> String {
     let mut items: List[String] = []
     for entry in owed {
@@ -193,7 +206,7 @@ fn workload_json(catalog: String, row: platform.operator.Workload) -> String {
         )
     }
     string.push(mut out, ",\"class_rollouts\":\(json_list(classes))")
-    string.push(mut out, ",\"template_failure\":\(quoted(row.template_failure)),\"rss\":")
+    string.push(mut out, ",\"template_failure\":\(quoted(row.template_failure)),\"failure\":\(failure_json(catalog, row.failure)),\"rss\":")
     match row.rss {
         Some(
             sample,
@@ -259,6 +272,13 @@ fn workload_text(catalog: String, row: platform.operator.Workload) -> String {
     if let Some(why) = row.template_failure {
         string.push(mut out, "template failure: \(std.json.quote(why))\n")
     }
+    if let Some(failure) = row.failure {
+        string.push(mut out, "failure: \(failure.step): \(std.json.quote(failure.reason)) at \(failure.observed_at)")
+        if let Some(request) = failure.operation {
+            string.push(mut out, ", operation host/\(catalog)/\(std.hex.encode(request))")
+        }
+        string.push(mut out, "\n")
+    }
     match row.rss {
         Some(sample) => string.push(mut out, "resident memory: \(sample.bytes) bytes\n"),
         None => string.push(mut out, "resident memory: unknown\n"),
@@ -296,8 +316,12 @@ fn page_observed(
             "unknown"
         }
         string.push(
-            mut text, "\(row.group.name)@\(row.group.incarnation)  \(health_label(row))  activation \(row.activation)  observed \(row.age_ms) ms ago  owed \(owed)\n",
+            mut text, "\(row.group.name)@\(row.group.incarnation)  \(health_label(row))  activation \(row.activation)  observed \(row.age_ms) ms ago  owed \(owed)",
         )
+        if let Some(failure) = row.failure {
+            string.push(mut text, "  failure \(failure.step): \(failure.reason)")
+        }
+        string.push(mut text, "\n")
     }
     match next {
         Some(name) => string.push(mut text, "more groups follow: add --after \(name)\n"),
@@ -382,6 +406,67 @@ fn node_observed(catalog: String, node: platform.operator.Node) -> Observed {
     Observed(text: take text, json: take json, exit: 0)
 }
 
+fn lifecycle_kind(kind: platform.operator.Lifecycle) -> String {
+    match kind {
+        ReadyLifecycle => "ready",
+        StoppedLifecycle => "stopped",
+        StartFailedLifecycle => "start_failed",
+        InstalledLifecycle => "installed",
+        OperationLifecycle(phase) => "operation_\(observed_phase_label(phase))",
+        DeskLifecycle(_) => "desk",
+    }
+}
+
+fn lifecycle_cursor(page: platform.operator.EventPage) -> String {
+    let mut raw: Bytes = list.with_capacity(40)
+    list.put_word_be(mut raw, page.stream)
+    list.put_word_be(mut raw, page.through)
+    while list.len(raw) < 40u64 {
+        list.push(mut raw, 0u8)
+    }
+    std.hex.encode(raw)
+}
+
+fn lifecycle_observed(catalog: String, page: platform.operator.EventPage) -> Observed {
+    let mut text = ""
+    let mut items: List[String] = []
+    for event in page.events {
+        let kind = lifecycle_kind(event.kind)
+        let cursor = lifecycle_cursor(platform.operator.EventPage(
+            stream: page.stream,
+            observed_at: page.observed_at,
+            oldest: page.oldest,
+            through: event.sequence,
+            latest: page.latest,
+            gap: page.gap,
+            events: [],
+        ))
+        string.push(mut text, "\(kind) at \(event.observed_at) sequence \(event.sequence) cursor \(cursor)\n")
+        let mut item = "{\"event\":\(std.json.quote(kind)),\"sequence\":\"\(event.sequence)\",\"observed_at\":\"\(event.observed_at)\",\"cursor\":\(std.json.quote(cursor))"
+        match event.generation {
+            Some(generation) => string.push(mut item, ",\"generation\":\"\(generation)\""),
+            None => (),
+        }
+        match event.activation {
+            Some(activation) => string.push(mut item, ",\"activation\":\"\(activation)\""),
+            None => (),
+        }
+        string.push(mut item, "}")
+        list.push(mut items, take item)
+    }
+    if page.gap {
+        string.push(mut text, "gap: request a fresh snapshot\n")
+    }
+    let end = "{\"end\":true,\"stream\":\"\(page.stream)\",\"through\":\"\(page.through)\",\"latest\":\"\(page.latest)\",\"oldest\":\"\(page.oldest)\",\"gap\":\(page.gap),\"cursor\":\(std.json.quote(lifecycle_cursor(page)))}"
+    list.push(mut items, take end)
+    let mut json = ""
+    for item in items {
+        string.push(mut json, item)
+        string.push(mut json, "\n")
+    }
+    Observed(text: take text, json: take json, exit: 0)
+}
+
 fn observation_refusal(why: platform.operator.ClientError) -> (u8, String) {
     match why {
         Refusal(
@@ -440,6 +525,7 @@ fn observe(
     kind: String,
     name: Option[String],
     incarnation: Option[u64],
+    after: Option[String],
     until: Until,
 ) -> Result[Observed, platform.operator.ClientError] waits {
     if kind == "node" {
@@ -448,6 +534,34 @@ fn observe(
     let (Some(group), true) = (name, kind != "page") else {
         let (rows, next) = platform.operator.workload_page(client, name, until)?
         return Ok(page_observed(catalog, rows, next))
+    }
+    if kind == "logs" {
+        let position = match after {
+            Some(cursor) => {
+                let mut raw: Bytes = []
+                if !std.hex.decode(mut raw, string.as_bytes(cursor)) || list.len(raw) < 16u64 {
+                    return Error(platform.operator.Exchange(Malformed))
+                }
+                Some(platform.operator.EventPosition(
+                    stream: list.word_be::[u64](raw, 0),
+                    sequence: list.word_be::[u64](raw, 8),
+                ))
+            },
+            None => None,
+        }
+        let page = platform.operator.lifecycle_page(
+            client,
+            platform.launcher.Group(
+                name: clone(group),
+                incarnation: match incarnation {
+                    Some(value) => value,
+                    None => platform.operator.workload_status(client, clone(group), None, until)?.group.incarnation,
+                },
+            ),
+            position,
+            until,
+        )?
+        return Ok(lifecycle_observed(catalog, page))
     }
     let row = platform.operator.workload_status(client, group, incarnation, until)?
     if kind == "row" {
@@ -476,7 +590,24 @@ fn ask_observation(
     let count = args.len(argv)
     let kind = option.unwrap_or(argument(argv, 4), "")
     let name = argument(argv, 5)
-    let incarnation = zeroable_count_arg(argv, 6, int.U64_MAX)
+    let incarnation = if kind == "logs" && count == 8 {
+        zeroable_count_arg(argv, 6, int.U64_MAX)
+    } else if kind == "logs" {
+        None
+    } else {
+        zeroable_count_arg(argv, 6, int.U64_MAX)
+    }
+    let after = if kind == "logs" {
+        if count == 8 {
+            argument(argv, 7)
+        } else if count == 7 {
+            argument(argv, 6)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
     let shaped = match kind {
         "node" => count == 5,
         "page" => count == 5 || (count == 6 && option.is_some(name)),
@@ -484,6 +615,8 @@ fn ask_observation(
             | "status"
             | "ready" => option.is_some(name)
             && (count == 6 || (count == 7 && option.is_some(incarnation))),
+        "logs" => option.is_some(name)
+            && (count == 6 || (count == 7 && option.is_some(after)) || (count == 8 && option.is_some(incarnation) && option.is_some(after))),
         _ => false,
     }
     let (
@@ -502,7 +635,7 @@ fn ask_observation(
     let id = platform.operator.CatalogStore(hi, lo)
     let catalog = catalog_text(id)
     let client = operator_for(take route, id, err)?
-    match observe(client, catalog, kind, name, incarnation, within(c, ASK_MS)) {
+    match observe(client, catalog, kind, name, incarnation, after, within(c, ASK_MS)) {
         Ok(seen) => {
             let shown = if format == "json" {
                 clone(seen.json)
