@@ -1,22 +1,277 @@
-type FaultCase: send =
-    BeforeDeliver
-    | AfterApplyBeforeAck
-    | StaleEpoch
-    | BusyDeadline
-    | InflightOverflow
-    | PinGc
-
-type FaultResult: send {
+type Verdict: send {
     name: String,
-    real_disk_restart: bool,
-    accepted: bool,
+    ok: bool,
     detail: String,
 }
 
-pub fn cases() -> List[FaultCase] {
-    [BeforeDeliver, AfterApplyBeforeAck, StaleEpoch, BusyDeadline, InflightOverflow, PinGc]
+type Resolver: codec + key = Resolves | BusyTwice | AlwaysBusy
+
+type Trio {
+    a: Shard,
+    b: Shard,
+    c: Shard,
 }
 
-pub fn result(take name: String, real: bool, accepted: bool, take detail: String) -> FaultResult {
-    FaultResult(name, real, accepted, detail)
+fn verdict(name: String, ok: bool, detail: String) -> Verdict {
+    Verdict(name: clone(name), ok, detail: clone(detail))
+}
+
+// A and B both feed C, so C has a cut wave open while one of its two channels is marked.
+fn open_trio(env: CutEnv, name: String) -> Result[Trio, String] waits {
+    let base = "multicut-run/fault-\(name)"
+    Ok(Trio(
+        a: open_shard(
+            env, "\(base)/a",
+            b"a",
+            OPENING_BALANCE,
+            list.new(),
+            [runner.cut_ordered(b"c")],
+        )?,
+        b: open_shard(
+            env, "\(base)/b",
+            b"b",
+            OPENING_BALANCE,
+            list.new(),
+            [runner.cut_ordered(b"c")],
+        )?,
+        c: open_shard(
+            env, "\(base)/c",
+            b"c",
+            OPENING_BALANCE,
+            [runner.cut_ordered(b"a"), runner.cut_ordered(b"b")],
+            list.new(),
+        )?,
+    ))
+}
+
+fn close_trio(take owner: store.Db, take trio: Trio) -> Result[(), String] waits {
+    let Trio(a: take a, b: take b, c: take c) = take trio
+    close_shard(take a)?
+    close_shard(take b)?
+    close_shard(take c)?
+    store.close(take owner) ?=> |_| "cannot close owner"
+    Ok(())
+}
+
+type TrioCut: send {
+    outcome: Result[runner.MultiCut, runner.CutGroupRefused],
+    resolves: u64,
+    elapsed_ns: u64,
+}
+
+// `early` is on the wire from A before any marker, so C must record it.
+fn cut_trio(
+    env: CutEnv,
+    mut owner: store.Db,
+    mut trio: Trio,
+    resolver: Resolver,
+    resolution_deadline_ms: u64,
+    take early: List[runner.Epoched[Bytes]],
+) -> TrioCut waits {
+    let mut config = cut_config()
+    config.resolution_deadline_ms = resolution_deadline_ms
+    let mut wire = take early
+    let mut resolves = 0u64
+    let begun = host.mono_ns(env.c)
+    let outcome = runner.cut_group_with(
+        mut owner,
+        env.c,
+        config,
+        [b"c", b"a", b"b"],
+        5000u64,
+        scoped fn(op: runner.CutMemberOp) -> Result[runner.CutSlotAnswer, places.CallError] waits {
+            let (key, slot) = match view op {
+                CutMemberCall(key, request, _) => (key, runner.SlotCut(request)),
+                CutMemberAbandon(key, epoch) => (key, runner.SlotAbandon(epoch)),
+            }
+            let mut markers: List[runner.CutMarker] = list.new()
+            if key == b"c" {
+                return Ok(ask(mut trio.c, slot, mut markers))
+            }
+            let answer = if key == b"a" {
+                ask(mut trio.a, slot, mut markers)
+            } else {
+                ask(mut trio.b, slot, mut markers)
+            }
+            let mut ignored: List[runner.CutMarker] = list.new()
+            if key == b"a" {
+                for take message in replace(mut wire, list.new()) {
+                    let _ = receive(mut trio.c, b"a", take message, mut ignored) ?=> |_| Failed
+                }
+            }
+            for take marker in take markers {
+                mark(mut trio.c, take marker, mut ignored) ?=> |_| Failed
+            }
+            Ok(take answer)
+        },
+        scoped fn(
+            key: Bytes,
+            at: places.ForkAt,
+            mode: places.CutMode,
+        ) -> Result[places.CutId, places.ForkRefused] waits {
+            resolves += 1u64
+            match resolver {
+                Resolves => stub_cut_id(key, at, mode),
+                BusyTwice => if resolves <= 2u64 {
+                    Error(Busy)
+                } else {
+                    stub_cut_id(key, at, mode)
+                },
+                AlwaysBusy => Error(Busy),
+            }
+        },
+    )
+    TrioCut(outcome: take outcome, resolves, elapsed_ns: host.mono_ns(env.c) - begun)
+}
+
+fn outcome_name(outcome: Result[runner.MultiCut, runner.CutGroupRefused]) -> String {
+    match view outcome {
+        Ok(_) => "Installed",
+        Error(refused) => refusal_name(refused),
+    }
+}
+
+fn owner_idle(mut owner: store.Db) -> Result[bool, String] waits {
+    let row = runner.cut_owner_row(mut owner) ?=> |_| "cannot read owner row"
+    Ok(
+        match view row {
+            Some(held) => option.is_none(held.open),
+            None => false,
+        },
+    )
+}
+
+fn stale_epoch(env: CutEnv) -> Result[Verdict, String] waits {
+    let mut owner = open_owner(env, "multicut-run/fault-stale-epoch/owner")?
+    let mut trio = open_trio(env, "stale-epoch")?
+    let first = cut_trio(env, mut owner, mut trio, Resolves, 1000u64, list.new())
+    let second = cut_trio(env, mut owner, mut trio, Resolves, 1000u64, list.new())
+    let (Ok(old), Ok(new)) = (view first.outcome, view second.outcome) else {
+        return Error("stale-epoch: a cut was refused")
+    }
+    let mut markers: List[runner.CutMarker] = list.new()
+    let request = runner.CutRequest(
+        epoch: old.epoch,
+        roster_digest: old.roster_digest,
+        deadline_ms: 1000u64,
+    )
+    let refused = match ask(mut trio.c, runner.SlotCut(request), mut markers) {
+        SlotAbandoned => true,
+        SlotLeaf(_) | SlotSubHub(_, _) | SlotPending | SlotAbandonAck | SlotRefused(_) => false,
+    }
+    mark(
+        mut trio.c,
+        runner.CutMarker(from: b"a", epoch: old.epoch, roster_digest: old.roster_digest),
+        mut markers,
+    )?
+    let row = runner.cut_member_row(trio.c.member) ?=> |_| "cannot read member row"
+    let quiet = match view row {
+        Some(held) => option.is_none(held.open) && held.stamp == Some(new.epoch),
+        None => false,
+    }
+    let ok = refused && quiet && list.len(markers) == 0u64
+    let detail = "old request fenced=\(refused), member kept the newer epoch=\(quiet)"
+    close_trio(take owner, take trio)?
+    Ok(verdict("stale-epoch", ok, detail))
+}
+
+fn busy_retry(env: CutEnv) -> Result[Verdict, String] waits {
+    let mut owner = open_owner(env, "multicut-run/fault-busy-retry/owner")?
+    let mut trio = open_trio(env, "busy-retry")?
+    let cut = cut_trio(env, mut owner, mut trio, BusyTwice, 1000u64, list.new())
+    let ok = result.is_ok(cut.outcome) && cut.resolves == 6u64
+    let detail = "\(outcome_name(cut.outcome)) after \(cut.resolves) resolves, expected 6"
+    close_trio(take owner, take trio)?
+    Ok(verdict("busy-retry", ok, detail))
+}
+
+fn busy_deadline(env: CutEnv) -> Result[Verdict, String] waits {
+    let mut owner = open_owner(env, "multicut-run/fault-busy-deadline/owner")?
+    let mut trio = open_trio(env, "busy-deadline")?
+    let cut = cut_trio(env, mut owner, mut trio, AlwaysBusy, 40u64, list.new())
+    let abandoned = outcome_name(cut.outcome) == "Abandoned"
+    let waited = cut.elapsed_ns >= 40000000u64
+    let idle = owner_idle(mut owner)?
+    let next = cut_trio(env, mut owner, mut trio, Resolves, 1000u64, list.new())
+    let ok = abandoned && waited && idle && result.is_ok(next.outcome)
+    let detail = "\(outcome_name(cut.outcome)) after \(cut.resolves) resolves and \(cut.elapsed_ns) ns, owner idle=\(idle), next cut \(outcome_name(next.outcome))"
+    close_trio(take owner, take trio)?
+    Ok(verdict("busy-deadline", ok, detail))
+}
+
+fn inflight_overflow(env: CutEnv) -> Result[Verdict, String] waits {
+    let mut owner = open_owner(env, "multicut-run/fault-inflight-overflow/owner")?
+    let mut trio = open_trio(env, "inflight-overflow")?
+    let mut early: List[runner.Epoched[Bytes]] = list.new()
+    for id in 1u64 .. 4u64 {
+        list.push(
+            mut early,
+            send_transfer(mut trio.a, Transfer(id, from: 0u64, to: 2u64, amount: 10u64), 30000u64)?,
+        )
+    }
+    let cut = cut_trio(env, mut owner, mut trio, Resolves, 1000u64, take early)
+    let full = outcome_name(cut.outcome) == "InflightFull"
+    let state = shard_state(trio.c)?
+    let kept = state.balance == OPENING_BALANCE + 30u64 && list.len(state.credits) == 3u64
+    let next = cut_trio(env, mut owner, mut trio, Resolves, 1000u64, list.new())
+    let ok = full && kept && result.is_ok(next.outcome)
+    let detail = "\(outcome_name(cut.outcome)), all 3 credits applied=\(kept), next cut \(outcome_name(next.outcome))"
+    close_trio(take owner, take trio)?
+    Ok(verdict("inflight-overflow", ok, detail))
+}
+
+// A marked, B still unmarked: A's next message is after the cut, so C must apply it.
+fn marked_channel(env: CutEnv) -> Result[Verdict, String] waits {
+    let mut owner = open_owner(env, "multicut-run/fault-marked-channel/owner")?
+    let mut trio = open_trio(env, "marked-channel")?
+    let mut outcome: Delivery = Withheld
+    let cut = runner.cut_group_with(
+        mut owner,
+        env.c,
+        cut_config(),
+        [b"c", b"a", b"b"],
+        5000u64,
+        scoped fn(op: runner.CutMemberOp) -> Result[runner.CutSlotAnswer, places.CallError] waits {
+            let (key, slot) = match view op {
+                CutMemberCall(key, request, _) => (key, runner.SlotCut(request)),
+                CutMemberAbandon(key, epoch) => (key, runner.SlotAbandon(epoch)),
+            }
+            let mut markers: List[runner.CutMarker] = list.new()
+            if key == b"c" {
+                return Ok(ask(mut trio.c, slot, mut markers))
+            }
+            let from_a = key == b"a"
+            let answer = if from_a {
+                ask(mut trio.a, slot, mut markers)
+            } else {
+                ask(mut trio.b, slot, mut markers)
+            }
+            let mut ignored: List[runner.CutMarker] = list.new()
+            for take marker in take markers {
+                mark(mut trio.c, take marker, mut ignored) ?=> |_| Failed
+            }
+            if from_a {
+                let t = Transfer(id: 1u64, from: 0u64, to: 2u64, amount: 7u64)
+                let message = send_transfer(mut trio.a, t, 0u64) ?=> |_| Failed
+                outcome = receive(mut trio.c, b"a", take message, mut ignored) ?=> |_| Failed
+            }
+            Ok(take answer)
+        },
+        stub_cut_id,
+    )
+    let state = shard_state(trio.c)?
+    let applied = state.balance == OPENING_BALANCE + 7u64 && has_row(state.credits, 1u64, 7u64)
+    let excluded = match view cut {
+        Ok(
+            done,
+        ) => cut_state(trio.c, done.epoch)?.balance == OPENING_BALANCE && inflight(done)?.0 == 0u64,
+        Error(_) => false,
+    }
+    let withheld = match outcome {
+        Withheld => true,
+        Delivered(_) => false,
+    }
+    let detail = "\(outcome_name(cut)), receive returned Ok, delivery skipped=\(withheld), credit applied=\(applied), cut excludes it=\(excluded)"
+    close_trio(take owner, take trio)?
+    Ok(verdict("post-cut-message-on-marked-channel", applied && excluded, detail))
 }

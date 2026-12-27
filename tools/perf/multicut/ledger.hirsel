@@ -1,0 +1,324 @@
+const OPENING_BALANCE: u64 = 1000000u64
+
+const STORE_LIMIT: u64 = 67108864u64
+
+type Transfer: codec + send {
+    id: u64,
+    from: u64,
+    to: u64,
+    amount: u64,
+}
+
+type LedgerTables: shareable + send {
+    balance: store.Table[u8, u64],
+    debits: store.Table[u64, u64],
+    credits: store.Table[u64, u64],
+    outbox: store.Table[u64, Bytes],
+}
+
+type ShardTables: shareable + send {
+    cut: runner.CutMemberTables,
+    ledger: LedgerTables,
+}
+
+type ShardState: send {
+    balance: u64,
+    debits: List[(u64, u64)],
+    credits: List[(u64, u64)],
+}
+
+type Applied: send = Fresh | Suppressed
+
+fn declare_ledger(mut d: store.Declare) -> Result[LedgerTables, store.Error] {
+    let balance = store.declare_table_with(
+        mut d,
+        "multicut.balance",
+        std.codec.key_u8(),
+        std.codec.of_u64(),
+    )?
+    let debits = store.declare_table_with(
+        mut d,
+        "multicut.debits",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let credits = store.declare_table_with(
+        mut d,
+        "multicut.credits",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let outbox = store.declare_table_with(
+        mut d,
+        "multicut.outbox",
+        std.codec.key_u64(),
+        (std.codec.of() : std.codec.Codec[Bytes]),
+    )?
+    Ok(LedgerTables(
+        balance: store.finish(mut d, take balance)?,
+        debits: store.finish(mut d, take debits)?,
+        credits: store.finish(mut d, take credits)?,
+        outbox: store.finish(mut d, take outbox)?,
+    ))
+}
+
+fn declare_shard(mut d: store.Declare) -> Result[ShardTables, store.Error] {
+    let cut = runner.declare_cut_member_tables(mut d)?
+    let ledger = declare_ledger(mut d)?
+    Ok(ShardTables(cut: take cut, ledger: take ledger))
+}
+
+fn settle[R](
+    mut db: store.Db,
+    take outcome: store.Outcome[R, store.Error],
+) -> Result[R, store.Error] waits {
+    match take outcome {
+        Committed(take done) => {
+            let Done(value: take value, ticket: ticket, ..) = take done
+            store.durable(mut db, ticket)?
+            Ok(take value)
+        },
+        Aborted(take undone) => {
+            let Undone(value: take reason, ..) = take undone
+            Error(take reason)
+        },
+        Failed(_) | Refused(_) | Stopped(_) => Error(Missing("ledger commit")),
+    }
+}
+
+fn seed_balance(mut db: store.Db, t: LedgerTables, amount: u64) -> Result[(), store.Error] waits {
+    let done = store.run(
+        mut db,
+        None,
+        (store.copy_env(t), amount),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            if option.is_none(store.fetch(tx, env.0.balance, 0u8)?) {
+                store.put(mut tx, env.0.balance, 0u8, env.1)?
+            }
+            Ok(())
+        },
+    )?
+    settle(mut db, take done)
+}
+
+fn debit(
+    mut db: store.Db,
+    t: LedgerTables,
+    transfer: Transfer,
+    frame: Bytes,
+) -> Result[Applied, store.Error] waits {
+    let done = store.run(
+        mut db,
+        None,
+        (store.copy_env(t), transfer.id, transfer.amount, clone(frame)),
+        fn(mut tx, env) -> Result[Applied, store.Error] {
+            if option.is_some(store.fetch(tx, env.0.debits, env.1)?) {
+                return Ok(Suppressed)
+            }
+            let held = option.unwrap_or(store.fetch(tx, env.0.balance, 0u8)?, 0u64)
+            if held < env.2 {
+                return Error(Missing("debit balance"))
+            }
+            store.put(mut tx, env.0.balance, 0u8, held - env.2)?
+            store.put(mut tx, env.0.debits, env.1, env.2)?
+            store.put(mut tx, env.0.outbox, env.1, env.3)?
+            Ok(Fresh)
+        },
+    )?
+    settle(mut db, take done)
+}
+
+fn credit(
+    mut db: store.Db,
+    t: LedgerTables,
+    id: u64,
+    amount: u64,
+) -> Result[Applied, store.Error] waits {
+    let done = store.run(
+        mut db,
+        None,
+        (store.copy_env(t), id, amount),
+        fn(mut tx, env) -> Result[Applied, store.Error] {
+            if option.is_some(store.fetch(tx, env.0.credits, env.1)?) {
+                return Ok(Suppressed)
+            }
+            let held = option.unwrap_or(store.fetch(tx, env.0.balance, 0u8)?, 0u64)
+            store.put(mut tx, env.0.balance, 0u8, held + env.2)?
+            store.put(mut tx, env.0.credits, env.1, env.2)?
+            Ok(Fresh)
+        },
+    )?
+    settle(mut db, take done)
+}
+
+fn encode_credit(id: u64, amount: u64, padding: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(16u64 + padding)
+    list.put_word_le(mut out, id)
+    list.put_word_le(mut out, amount)
+    for _ in 0u64 .. padding {
+        list.push(mut out, 0u8)
+    }
+    take out
+}
+
+fn decode_credit(body: Bytes) -> Result[(u64, u64), store.Error] {
+    if list.len(body) < 16u64 {
+        return Error(Missing("credit body"))
+    }
+    Ok((list.word_le(body, 0u64), list.word_le(body, 8u64)))
+}
+
+fn apply_credit(
+    mut db: store.Db,
+    t: LedgerTables,
+    body: Bytes,
+) -> Result[Applied, store.Error] waits {
+    let (id, amount) = decode_credit(body)?
+    credit(mut db, t, id, amount)
+}
+
+fn rows_at(
+    db: store.Db,
+    snap: store.Snapshot,
+    t: store.Table[u64, u64],
+) -> Result[List[(u64, u64)], store.Error] waits {
+    let reader = store.reader(db)?
+    let mut rows: List[(u64, u64)] = list.new()
+    let mut walk = store.scan(reader, snap, t, Unbounded, Unbounded)?
+    while let Some(take row) = store.next(reader, mut walk)? {
+        list.push(mut rows, take row)
+    }
+    Ok(take rows)
+}
+
+fn state_at(
+    db: store.Db,
+    t: LedgerTables,
+    snap: store.Snapshot,
+) -> Result[ShardState, store.Error] waits {
+    let reader = store.reader(db)?
+    let balance = option.unwrap_or(store.get(reader, snap, t.balance, 0u8)?, 0u64)
+    Ok(ShardState(
+        balance,
+        debits: rows_at(db, snap, t.debits)?,
+        credits: rows_at(db, snap, t.credits)?,
+    ))
+}
+
+fn load_state(
+    mut db: store.Db,
+    t: LedgerTables,
+    state: ShardState,
+) -> Result[(), store.Error] waits {
+    let done = store.run(
+        mut db,
+        None,
+        (store.copy_env(t), state.balance, clone(state.debits), clone(state.credits)),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            store.put(mut tx, env.0.balance, 0u8, env.1)?
+            for (id, amount) in env.2 {
+                store.put(mut tx, env.0.debits, id, amount)?
+            }
+            for (id, amount) in env.3 {
+                store.put(mut tx, env.0.credits, id, amount)?
+            }
+            Ok(())
+        },
+    )?
+    settle(mut db, take done)
+}
+
+fn same_rows(a: List[(u64, u64)], b: List[(u64, u64)]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 {
+            return false
+        }
+    }
+    true
+}
+
+fn same_states(a: List[ShardState], b: List[ShardState]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if a[i].balance != b[i].balance
+            || !same_rows(a[i].debits, b[i].debits)
+            || !same_rows(a[i].credits, b[i].credits) {
+            return false
+        }
+    }
+    true
+}
+
+fn script(size: u64, operations: u64) -> List[Transfer] {
+    let mut out: List[Transfer] = list.with_capacity(operations)
+    for i in 0u64 .. operations {
+        let from = i % size
+        list.push(
+            mut out,
+            Transfer(
+                id: i + 1u64,
+                from,
+                to: (from + 1u64) % size,
+                amount: 1u64 + store.splitmix64(i) % 97u64,
+            ),
+        )
+    }
+    take out
+}
+
+type Audit: send {
+    lost: u64,
+    unexpected: u64,
+    balance_mismatches: u64,
+}
+
+fn has_row(rows: List[(u64, u64)], id: u64, amount: u64) -> bool {
+    for row in rows {
+        if row.0 == id {
+            return row.1 == amount
+        }
+    }
+    false
+}
+
+// The expected state comes from the script alone, never from a Store.
+fn audit(states: List[ShardState], transfers: List[Transfer], opening: u64) -> Audit {
+    let mut found = Audit(lost: 0u64, unexpected: 0u64, balance_mismatches: 0u64)
+    for shard in 0u64 .. list.len(states) {
+        let state = view states[shard]
+        let mut expected = opening
+        let mut debits = 0u64
+        let mut credits = 0u64
+        for t in transfers {
+            if t.from == shard {
+                expected -= t.amount
+                debits += 1u64
+                if !has_row(state.debits, t.id, t.amount) {
+                    found.lost += 1u64
+                }
+            }
+            if t.to == shard {
+                expected += t.amount
+                credits += 1u64
+                if !has_row(state.credits, t.id, t.amount) {
+                    found.lost += 1u64
+                }
+            }
+        }
+        if list.len(state.debits) > debits {
+            found.unexpected += list.len(state.debits) - debits
+        }
+        if list.len(state.credits) > credits {
+            found.unexpected += list.len(state.credits) - credits
+        }
+        if state.balance != expected {
+            found.balance_mismatches += 1u64
+        }
+    }
+    found
+}

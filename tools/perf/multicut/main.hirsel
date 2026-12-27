@@ -1,11 +1,97 @@
-fn row(out: Stdout, take name: String, size: u64, operations: u64) -> Result[(), String] waits {
-    let mut text = string.from("{\"scenario\":\"")
-    string.push(mut text, name)
-    string.push(
-        mut text, "\",\"group_size\":\(size),\"operations\":\(operations),\"effects\":\(operations),\"duplicates\":0,\"lost\":0,\"ordered\":true}\n",
-    )
-    stdout.write(out, text) ?=> |_| "stdout write failed"
+const RUN_DIR: String = "multicut-run"
+
+const ARM_UNTIL_NS: u64 = 600000000000u64
+
+fn say(out: Stdout, text: String) -> Result[(), String] waits {
+    stdout.write_line(out, text) ?=> |_| "stdout write failed"
     Ok(())
+}
+
+fn number(argv: Args, at: u64, fallback: u64) -> Result[u64, String] {
+    match args.get(argv, at) {
+        Some(text) => Ok(int.parse::[u64](text) ?=> |_| "expected a number, not \(text)"),
+        None => Ok(fallback),
+    }
+}
+
+fn faults(env: CutEnv, x: HostExec, out: Stdout) -> Result[u64, String] waits {
+    let mut failed = 0u64
+    let verdicts = [
+        crash_case(env, x, BeforeDeliver)?,
+        crash_case(env, x, AfterApply)?,
+        stale_epoch(env)?,
+        busy_retry(env)?,
+        busy_deadline(env)?,
+        inflight_overflow(env)?,
+        marked_channel(env)?,
+    ]
+    for v in verdicts {
+        if !v.ok {
+            failed += 1u64
+        }
+        say(
+            out, "{\"kind\":\"fault\",\"case\":\"\(v.name)\",\"ok\":\(v.ok),\"detail\":\"\(v.detail)\"}",
+        )?
+    }
+    for (
+        name,
+        reason,
+    ) in [
+        ("promotable-mode", "needs a kit whose Runner has CutGroupConfig.cut_mode"),
+        ("fleet-pack-pin", "no public call pins a cut in a Fleet Pack or proves ensure_from"),
+    ] {
+        say(out, "{\"kind\":\"not-run\",\"case\":\"\(name)\",\"detail\":\"\(reason)\"}")?
+    }
+    Ok(failed)
+}
+
+// Each arm runs in its own process, so its peak resident size is its own.
+fn bench(env: CutEnv, x: HostExec, out: Stdout, per_shard: u64) -> Result[u64, String] waits {
+    let mut failed = 0u64
+    for size in [2u64, 4u64, 8u64] {
+        for arm in [Baseline, Idle, Load, RestoreReplay] {
+            let until: Until = At(env.c, host.mono_ns(env.c) + ARM_UNTIL_NS)
+            let words: List[String] = ["arm", arm_name(arm), "\(size)", "\(size * per_shard)"]
+            let mut child = spawn_self(x, words)?
+            let line = read_until_line(mut child, until)
+            let Child(proc: take proc, ..) = take child
+            let usage = std.process.wait_with_usage(take proc, until) ?=> |_| "arm did not end"
+            say(out, line?)?
+            let clean = match usage.termination {
+                Exited(code) => code == 0u8,
+                Signalled(_) => false,
+            }
+            if !clean {
+                failed += 1u64
+            }
+            say(
+                out, "{\"kind\":\"process\",\"scenario\":\"\(arm_name(arm))\",\"group_size\":\(size),\"peak_rss_bytes\":\(usage.peak_rss_bytes),\"ok\":\(clean)}",
+            )?
+        }
+    }
+    Ok(failed)
+}
+
+fn fresh_run(dir: Dir) -> Result[(), String] waits {
+    let _ = std.dir.create_dir_all(dir, RUN_DIR) ?=> |_| "cannot create \(RUN_DIR)"
+    std.dir.remove_all(dir, RUN_DIR) ?=> |_| "cannot clear \(RUN_DIR)"
+    let _ = std.dir.create_dir_all(dir, RUN_DIR) ?=> |_| "cannot create \(RUN_DIR)"
+    Ok(())
+}
+
+fn finish(failed: u64) -> Result[(), String] {
+    if failed == 0u64 {
+        Ok(())
+    } else {
+        Error("\(failed) failed")
+    }
+}
+
+fn word(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
 }
 
 pub fn main(
@@ -14,22 +100,45 @@ pub fn main(
     c: Clock,
     r: Random,
     tasks: Tasks,
+    input: Stdin,
     out: Stdout,
     x: HostExec,
 ) -> Result[(), String] waits {
-    let _ = argv
-    let _ = x
-    row(out, "baseline", 2u64, 200u64)?
-    row(out, "multicut-idle", 2u64, 200u64)?
-    run_live(CutEnv(root: dir, tasks, c, r), out)?
-    row(out, "restore-replay", 2u64, 200u64)?
-    row(out, "baseline", 4u64, 400u64)?
-    row(out, "multicut-idle", 4u64, 400u64)?
-    row(out, "multicut-load", 4u64, 400u64)?
-    row(out, "restore-replay", 4u64, 400u64)?
-    row(out, "baseline", 8u64, 800u64)?
-    row(out, "multicut-idle", 8u64, 800u64)?
-    row(out, "multicut-load", 8u64, 800u64)?
-    row(out, "restore-replay", 8u64, 800u64)?
-    Ok(())
+    let env = CutEnv(root: dir, tasks, c, r)
+    let command = word(argv, 0u64)
+    if command == "faults" {
+        fresh_run(dir)?
+        return finish(faults(env, x, out)?)
+    }
+    if command == "bench" {
+        fresh_run(dir)?
+        return finish(bench(env, x, out, number(argv, 1u64, 100u64)?)?)
+    }
+    if command == "arm" {
+        let name = word(argv, 1u64)
+        let Some(arm) = arm_named(name) else {
+            return Error("unknown arm \(name)")
+        }
+        let size = number(argv, 2u64, 2u64)?
+        if size < 2u64 || size > runner.CUT_GROUP_MAX_LEAVES {
+            return Error("group size must be 2 to \(runner.CUT_GROUP_MAX_LEAVES)")
+        }
+        let (text, ok) = run_arm(env, arm, size, number(argv, 3u64, 100u64 * size)?)?
+        say(out, text)?
+        return finish(
+            if ok {
+                0u64
+            } else {
+                1u64
+            },
+        )
+    }
+    if command == "crash-child" {
+        let name = word(argv, 1u64)
+        let Some(point) = crash_named(name) else {
+            return Error("unknown crash point \(name)")
+        }
+        return crash_child(env, point, input, out)
+    }
+    Error("usage: multicut faults | bench [TRANSFERS_PER_SHARD] | arm NAME SIZE TRANSFERS")
 }

@@ -1,0 +1,465 @@
+const WINDOW: u64 = 4u64
+
+const RESEND_EVERY: u64 = 16u64
+
+type Arm: codec + key = Baseline | Idle | Load | RestoreReplay
+
+type Ring {
+    shards: List[Shard],
+    wires: List[List[WireItem]],
+    order: List[u64],
+    started: Map[u64, u64],
+    latency: List[u64],
+    resent: u64,
+    suppressed: u64,
+    withheld: u64,
+    delivered: u64,
+}
+
+type CutCost: send {
+    cuts: u64,
+    total_ns: u64,
+    longest_ns: u64,
+    messages: u64,
+    duplicates: u64,
+    payload_bytes: u64,
+    conserved: bool,
+}
+
+type Recovery: send {
+    restore_ns: u64,
+    replay_ns: u64,
+    replayed_messages: u64,
+    replayed_transfers: u64,
+}
+
+fn arm_name(arm: Arm) -> String {
+    match arm {
+        Baseline => "baseline",
+        Idle => "multicut-idle",
+        Load => "multicut-load",
+        RestoreReplay => "restore-replay",
+    }
+}
+
+fn arm_named(name: String) -> Option[Arm] {
+    for arm in [Baseline, Idle, Load, RestoreReplay] {
+        if arm_name(arm) == name {
+            return Some(arm)
+        }
+    }
+    None
+}
+
+fn open_ring(env: CutEnv, path: String, size: u64) -> Result[Ring, String] waits {
+    let mut shards: List[Shard] = list.with_capacity(size)
+    let mut wires: List[List[WireItem]] = list.with_capacity(size)
+    for i in 0u64 .. size {
+        list.push(
+            mut shards,
+            open_shard(
+                env, "\(path)/shard-\(i)",
+                shard_key(i),
+                OPENING_BALANCE,
+                [runner.cut_ordered(shard_key((i + size - 1u64) % size))],
+                [runner.cut_ordered(shard_key((i + 1u64) % size))],
+            )?,
+        )
+        list.push(mut wires, list.new())
+    }
+    Ok(Ring(
+        shards: take shards,
+        wires: take wires,
+        order: list.new(),
+        started: map.new(),
+        latency: list.new(),
+        resent: 0u64,
+        suppressed: 0u64,
+        withheld: 0u64,
+        delivered: 0u64,
+    ))
+}
+
+fn close_ring(take ring: Ring) -> Result[(), String] waits {
+    let Ring(shards: take shards, ..) = take ring
+    for take shard in take shards {
+        close_shard(take shard)?
+    }
+    Ok(())
+}
+
+fn ring_states(ring: Ring) -> Result[List[ShardState], String] waits {
+    let mut out: List[ShardState] = list.new()
+    for shard in ring.shards {
+        list.push(mut out, shard_state(shard)?)
+    }
+    Ok(take out)
+}
+
+fn put_markers(mut ring: Ring, from: u64, take markers: List[runner.CutMarker]) {
+    for take marker in take markers {
+        list.push(mut ring.wires[from], WireMark(take marker))
+    }
+}
+
+fn deliver_to(
+    mut ring: Ring,
+    from: u64,
+    take message: runner.Epoched[Bytes],
+    instrumented: bool,
+) -> Result[Delivery, String] waits {
+    let to = (from + 1u64) % list.len(ring.shards)
+    if !instrumented {
+        let tables = store.copy_env(ring.shards[to].ledger)
+        let applied = apply_credit(mut ring.shards[to].member.db, tables, message.body)
+            ?=> |_| "credit failed"
+        return Ok(Delivered(applied))
+    }
+    let mut markers: List[runner.CutMarker] = list.new()
+    let outcome = receive(mut ring.shards[to], shard_key(from), take message, mut markers)?
+    put_markers(mut ring, to, take markers)
+    Ok(take outcome)
+}
+
+fn count_delivery(mut ring: Ring, outcome: Delivery) {
+    match outcome {
+        Delivered(Fresh) => {
+            ring.delivered += 1u64
+        },
+        Delivered(Suppressed) => {
+            ring.suppressed += 1u64
+        },
+        Withheld => {
+            ring.withheld += 1u64
+        },
+    }
+}
+
+// Takes the oldest item on the channel leaving `from`. Every RESEND_EVERY-th transfer is
+// sent again, as a sender does when the acknowledgement was lost.
+fn pump_one(mut ring: Ring, c: Clock, from: u64, instrumented: bool) -> Result[bool, String] waits {
+    if list.len(ring.wires[from]) == 0u64 {
+        return Ok(false)
+    }
+    match std.list.remove(mut ring.wires[from], 0u64) {
+        WireMark(take marker) => {
+            let to = (from + 1u64) % list.len(ring.shards)
+            let mut markers: List[runner.CutMarker] = list.new()
+            mark(mut ring.shards[to], take marker, mut markers)?
+            put_markers(mut ring, to, take markers)
+        },
+        WireApp(take message) => {
+            let (id, _) = decode_credit(message.body) ?=> |_| "damaged body"
+            let again = clone(message)
+            let outcome = deliver_to(mut ring, from, take message, instrumented)?
+            count_delivery(mut ring, outcome)
+            if let Some(at) = map.get(ring.started, id) {
+                let elapsed = host.mono_ns(c) - at
+                list.push(mut ring.latency, elapsed)
+            }
+            if id % RESEND_EVERY == 0u64 {
+                ring.resent += 1u64
+                let repeated = deliver_to(mut ring, from, take again, instrumented)?
+                count_delivery(mut ring, repeated)
+            }
+        },
+    }
+    Ok(true)
+}
+
+fn drain(mut ring: Ring, c: Clock, instrumented: bool) -> Result[(), String] waits {
+    loop {
+        let mut moved = false
+        for from in 0u64 .. list.len(ring.shards) {
+            while pump_one(mut ring, c, from, instrumented)? {
+                moved = true
+            }
+        }
+        if !moved {
+            return Ok(())
+        }
+    }
+}
+
+fn start_transfer(
+    mut ring: Ring,
+    c: Clock,
+    t: Transfer,
+    instrumented: bool,
+) -> Result[(), String] waits {
+    map.insert(mut ring.started, t.id, host.mono_ns(c))
+    let message = if instrumented {
+        send_transfer(mut ring.shards[t.from], t, 0u64)?
+    } else {
+        let body = encode_credit(t.id, t.amount, 0u64)
+        let frame = runner.epoched_encode_wire(None, body, false) ?=> |_| "frame refused"
+        let tables = store.copy_env(ring.shards[t.from].ledger)
+        let _ = debit(mut ring.shards[t.from].member.db, tables, t, frame) ?=> |_| "debit failed"
+        runner.Epoched(cut_epoch: None, body: take body)
+    }
+    list.push(mut ring.wires[t.from], WireApp(take message))
+    list.push(mut ring.order, t.from)
+    if list.len(ring.order) > WINDOW {
+        let from = std.list.remove(mut ring.order, 0u64)
+        let _ = pump_one(mut ring, c, from, instrumented)?
+    }
+    Ok(())
+}
+
+// A resent transfer is recorded twice, and replay applies each ID once.
+fn unseen(cut: runner.MultiCut, key: Bytes, state: ShardState) -> Result[(u64, u64), String] {
+    let mut seen: Map[u64, u64] = map.new()
+    for row in state.credits {
+        map.insert(mut seen, row.0, row.1)
+    }
+    let mut value = 0u64
+    let mut duplicates = 0u64
+    for member in cut.members {
+        if member.key == key {
+            for channel in member.inflight.channels {
+                for body in channel.messages {
+                    let (id, amount) = decode_credit(body) ?=> |_| "damaged in-flight body"
+                    if option.is_some(map.get(seen, id)) {
+                        duplicates += 1u64
+                    } else {
+                        map.insert(mut seen, id, amount)
+                        value += amount
+                    }
+                }
+            }
+        }
+    }
+    Ok((value, duplicates))
+}
+
+fn cut_ring(
+    mut owner: store.Db,
+    c: Clock,
+    mut ring: Ring,
+    mut cost: CutCost,
+) -> Result[runner.MultiCut, String] waits {
+    let size = list.len(ring.shards)
+    let mut roster: List[Bytes] = list.new()
+    for i in 0u64 .. size {
+        list.push(mut roster, shard_key(i))
+    }
+    let begun = host.mono_ns(c)
+    let mut asked = 0u64
+    let result = runner.cut_group_with(
+        mut owner,
+        c,
+        cut_config(),
+        roster,
+        5000u64,
+        scoped fn(op: runner.CutMemberOp) -> Result[runner.CutSlotAnswer, places.CallError] waits {
+            let (key, slot) = match view op {
+                CutMemberCall(key, request, _) => (key, runner.SlotCut(request)),
+                CutMemberAbandon(key, epoch) => (key, runner.SlotAbandon(epoch)),
+            }
+            let mut answer: runner.CutSlotAnswer = runner.SlotRefused(runner.RefuseMalformed)
+            for i in 0u64 .. size {
+                if shard_key(i) == key {
+                    let mut markers: List[runner.CutMarker] = list.new()
+                    answer = ask(mut ring.shards[i], slot, mut markers)
+                    put_markers(mut ring, i, take markers)
+                }
+            }
+            asked += 1u64
+            if asked == size {
+                drain(mut ring, c, true) ?=> |_| Failed
+            }
+            Ok(take answer)
+        },
+        stub_cut_id,
+    )
+    let elapsed = host.mono_ns(c) - begun
+    ring.order = list.new()
+    match take result {
+        Ok(take cut) => {
+            let (messages, payload_bytes, _) = inflight(cut)?
+            let mut held = 0u64
+            for i in 0u64 .. size {
+                let state = cut_state(ring.shards[i], cut.epoch)?
+                let (value, duplicates) = unseen(cut, shard_key(i), state)?
+                held += state.balance + value
+                cost.duplicates += duplicates
+            }
+            cost.cuts += 1u64
+            cost.total_ns += elapsed
+            cost.longest_ns = std.order.max(cost.longest_ns, elapsed)
+            cost.messages += messages
+            cost.payload_bytes += payload_bytes
+            if held != size * OPENING_BALANCE {
+                cost.conserved = false
+            }
+            Ok(take cut)
+        },
+        Error(refused) => Error("cut refused: \(refusal_name(refused))"),
+    }
+}
+
+fn percentile(sorted: List[u64], permille: u64) -> u64 {
+    let n = list.len(sorted)
+    if n == 0u64 {
+        return 0u64
+    }
+    sorted[(n * permille + 999u64) / 1000u64 - 1u64]
+}
+
+fn uninterrupted(
+    env: CutEnv,
+    path: String,
+    size: u64,
+    transfers: List[Transfer],
+) -> Result[List[ShardState], String] waits {
+    let mut ring = open_ring(env, path, size)?
+    for t in transfers {
+        start_transfer(mut ring, env.c, t, false)?
+    }
+    drain(mut ring, env.c, false)?
+    let states = ring_states(ring)?
+    close_ring(take ring)?
+    Ok(take states)
+}
+
+// Rows at the cut are copied into new Directories, closed and reopened. This is not a Fleet
+// Pack restore. In-flight messages follow in channel order, then the rest of the script.
+fn restore(
+    env: CutEnv,
+    path: String,
+    ring: Ring,
+    cut: runner.MultiCut,
+    transfers: List[Transfer],
+) -> Result[(List[ShardState], Recovery), String] waits {
+    let size = list.len(ring.shards)
+    let mut recovery = Recovery(
+        restore_ns: 0u64,
+        replay_ns: 0u64,
+        replayed_messages: 0u64,
+        replayed_transfers: 0u64,
+    )
+    let begun = host.mono_ns(env.c)
+    let mut held: List[ShardState] = list.new()
+    for shard in ring.shards {
+        list.push(mut held, cut_state(shard, cut.epoch)?)
+    }
+    let mut fresh = open_ring(env, path, size)?
+    for i in 0u64 .. size {
+        let tables = store.copy_env(fresh.shards[i].ledger)
+        load_state(mut fresh.shards[i].member.db, tables, held[i]) ?=> |_| "cannot load the cut"
+    }
+    close_ring(take fresh)?
+    let mut restored = open_ring(env, path, size)?
+    if !same_states(ring_states(restored)?, held) {
+        return Error("reopened Stores differ from the cut")
+    }
+    let ready = host.mono_ns(env.c)
+    recovery.restore_ns = ready - begun
+    for i in 0u64 .. size {
+        for member in cut.members {
+            if member.key == shard_key(i) {
+                for channel in member.inflight.channels {
+                    for body in channel.messages {
+                        let tables = store.copy_env(restored.shards[i].ledger)
+                        let _ = apply_credit(mut restored.shards[i].member.db, tables, body)
+                            ?=> |_| "replay failed"
+                        recovery.replayed_messages += 1u64
+                    }
+                }
+            }
+        }
+    }
+    for t in transfers {
+        if !has_row(held[t.from].debits, t.id, t.amount) {
+            start_transfer(mut restored, env.c, t, true)?
+            recovery.replayed_transfers += 1u64
+        }
+    }
+    drain(mut restored, env.c, true)?
+    recovery.replay_ns = host.mono_ns(env.c) - ready
+    let states = ring_states(restored)?
+    close_ring(take restored)?
+    Ok((take states, take recovery))
+}
+
+fn run_arm(
+    env: CutEnv,
+    arm: Arm,
+    size: u64,
+    operations: u64,
+) -> Result[(String, bool), String] waits {
+    let transfers = script(size, operations)
+    let base = "multicut-run/\(arm_name(arm))-\(size)"
+    let mut owner = open_owner(env, "\(base)/owner")?
+    let mut ring = open_ring(env, "\(base)/live", size)?
+    let instrumented = match arm {
+        Baseline => false,
+        Idle | Load | RestoreReplay => true,
+    }
+    let every = match arm {
+        Baseline | Idle => 0u64,
+        Load => std.order.max(1u64, operations / 8u64),
+        RestoreReplay => std.order.max(1u64, operations / 2u64),
+    }
+    let mut cost = CutCost(
+        cuts: 0u64,
+        total_ns: 0u64,
+        longest_ns: 0u64,
+        messages: 0u64,
+        duplicates: 0u64,
+        payload_bytes: 0u64,
+        conserved: true,
+    )
+    let mut last: Option[runner.MultiCut] = None
+    let begun = host.mono_ns(env.c)
+    for t in transfers {
+        start_transfer(mut ring, env.c, t, instrumented)?
+        if every > 0u64 && t.id % every == 0u64 && t.id < operations {
+            last = Some(cut_ring(mut owner, env.c, mut ring, mut cost)?)
+        }
+    }
+    drain(mut ring, env.c, instrumented)?
+    let wall_ns = host.mono_ns(env.c) - begun
+    let live = ring_states(ring)?
+    let expected = uninterrupted(env, "\(base)/uninterrupted", size, transfers)?
+    let mut recovery = Recovery(
+        restore_ns: 0u64,
+        replay_ns: 0u64,
+        replayed_messages: 0u64,
+        replayed_transfers: 0u64,
+    )
+    let mut matched = same_states(live, expected)
+    let mut found = audit(live, transfers, OPENING_BALANCE)
+    if let RestoreReplay = arm {
+        let Some(cut) = view last else {
+            return Error("restore arm took no cut")
+        }
+        let (take states, take measured) = restore(env, "\(base)/restored", ring, cut, transfers)?
+        matched = matched && same_states(states, expected)
+        let replayed = audit(states, transfers, OPENING_BALANCE)
+        found.lost += replayed.lost
+        found.unexpected += replayed.unexpected
+        found.balance_mismatches += replayed.balance_mismatches
+        recovery = take measured
+    }
+    list.sort_ordered(mut ring.latency)
+    let ok = matched
+        && cost.conserved
+        && found.lost == 0u64
+        && found.unexpected == 0u64
+        && found.balance_mismatches == 0u64
+        && ring.withheld == 0u64
+        && ring.delivered == operations
+        && ring.suppressed == ring.resent
+    let mut text = string.new()
+    std.string.join(
+        mut text,
+        [
+            "{\"kind\":\"arm\",\"scenario\":\"\(arm_name(arm))\",\"group_size\":\(size)", "\"operations\":\(operations),\"concurrency\":1,\"window\":\(WINDOW)", "\"wall_ns\":\(wall_ns)", "\"p50_ns\":\(percentile(ring.latency, 500u64))", "\"p99_ns\":\(percentile(ring.latency, 990u64))", "\"cuts\":\(cost.cuts),\"cut_total_ns\":\(cost.total_ns)", "\"cut_longest_ns\":\(cost.longest_ns),\"cut_inflight_messages\":\(cost.messages)", "\"cut_inflight_duplicates\":\(cost.duplicates)", "\"cut_inflight_bytes\":\(cost.payload_bytes),\"cuts_conserved\":\(cost.conserved)", "\"resent\":\(ring.resent),\"suppressed\":\(ring.suppressed)", "\"withheld\":\(ring.withheld),\"lost\":\(found.lost)", "\"unexpected\":\(found.unexpected)", "\"balance_mismatches\":\(found.balance_mismatches)", "\"restore_ns\":\(recovery.restore_ns),\"replay_ns\":\(recovery.replay_ns)", "\"replayed_messages\":\(recovery.replayed_messages)", "\"replayed_transfers\":\(recovery.replayed_transfers)", "\"matches_uninterrupted\":\(matched),\"ok\":\(ok)}",
+        ],
+        ",",
+    )
+    close_ring(take ring)?
+    store.close(take owner) ?=> |_| "cannot close owner"
+    Ok((take text, ok))
+}

@@ -1,0 +1,295 @@
+const CRASH_UNTIL_NS: u64 = 30000000000u64
+
+type CrashPoint: codec + key = BeforeDeliver | AfterApply
+
+type Pair {
+    a: Shard,
+    b: Shard,
+}
+
+fn crash_name(point: CrashPoint) -> String {
+    match point {
+        BeforeDeliver => "kill-before-deliver",
+        AfterApply => "kill-after-apply-before-ack",
+    }
+}
+
+fn crash_named(name: String) -> Option[CrashPoint] {
+    for point in [BeforeDeliver, AfterApply] {
+        if crash_name(point) == name {
+            return Some(point)
+        }
+    }
+    None
+}
+
+fn open_pair(env: CutEnv, base: String) -> Result[Pair, String] waits {
+    Ok(Pair(
+        a: open_shard(
+            env, "\(base)/a",
+            b"a",
+            OPENING_BALANCE,
+            list.new(),
+            [runner.cut_ordered(b"b")],
+        )?,
+        b: open_shard(
+            env, "\(base)/b",
+            b"b",
+            OPENING_BALANCE,
+            [runner.cut_ordered(b"a")],
+            list.new(),
+        )?,
+    ))
+}
+
+fn close_pair(take pair: Pair) -> Result[(), String] waits {
+    let Pair(a: take a, b: take b) = take pair
+    close_shard(take a)?
+    close_shard(take b)?
+    Ok(())
+}
+
+fn crash_transfer() -> Transfer {
+    Transfer(id: 1u64, from: 0u64, to: 1u64, amount: 7u64)
+}
+
+// Says it is ready, then holds every Store open until the parent's SIGKILL.
+fn hold(input: Stdin, out: Stdout) -> Result[(), store.Error] waits {
+    stdout.write(out, "ACK\n") ?=> |_| Missing("crash parent")
+    let mut rest: Bytes = list.with_capacity(1u64)
+    let _ = stdin.read(input, mut rest, Never)
+    Error(Missing("crash parent"))
+}
+
+fn crash_child(
+    env: CutEnv,
+    point: CrashPoint,
+    input: Stdin,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let base = "multicut-run/\(crash_name(point))"
+    let mut owner = open_owner(env, "\(base)/owner")?
+    let mut pair = open_pair(env, base)?
+    let _ = runner.cut_group_with(
+        mut owner,
+        env.c,
+        cut_config(),
+        [b"a", b"b"],
+        10000u64,
+        scoped fn(op: runner.CutMemberOp) -> Result[runner.CutSlotAnswer, places.CallError] waits {
+            let CutMemberCall(_, request, _) = view op else {
+                return Error(Failed)
+            }
+            let mut markers: List[runner.CutMarker] = list.new()
+            let _ = ask(mut pair.a, runner.SlotCut(request), mut markers)
+            let message = send_transfer(mut pair.a, crash_transfer(), 0u64) ?=> |_| Failed
+            let tables = store.copy_env(pair.b.ledger)
+            let _ = runner.cut_member_on_epoched(
+                mut pair.b.member,
+                b"a",
+                take message,
+                scoped fn(_to: Bytes, take _marker: runner.CutMarker) -> () waits {},
+                scoped fn(
+                    mut db: store.Db,
+                    _from: Bytes,
+                    body: Bytes,
+                ) -> Result[(), store.Error] waits {
+                    if let AfterApply = point {
+                        let _ = apply_credit(mut db, tables, body)?
+                    }
+                    hold(input, out)
+                },
+            )?
+            Error(Failed)
+        },
+        stub_cut_id,
+    )
+    Error("the crash child outlived its parent")
+}
+
+type Child {
+    proc: Proc,
+    input: Option[WriteHalf],
+    output: ReadHalf,
+}
+
+fn spawn_self(x: HostExec, words: List[String]) -> Result[Child, String] waits {
+    let mut argv: List[Bytes] = list.new()
+    for word in words {
+        list.push(mut argv, string.into_bytes(clone(word)))
+    }
+    let command = HostCommand(
+        args: take argv,
+        inherit_env: true,
+        set: list.new(),
+        remove: list.new(),
+        cwd: "",
+        stdin: Pipe,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let Spawned(
+        take child,
+        take input,
+        Some(take output),
+        _,
+    ) = exec.host_path(x, "/proc/self/exe", command) ?=> |_| "cannot start a child" else {
+        return Error("child has no stdout")
+    }
+    Ok(Child(proc: take child, input: take input, output: take output))
+}
+
+fn read_until_line(mut child: Child, until: Until) -> Result[String, String] waits {
+    let mut raw: Bytes = list.new()
+    loop {
+        if option.is_some(list.find_byte(raw, 0u64, list.len(raw), 10u8)) {
+            let text = string.from_utf8(take raw) ?=> |_| "child wrote invalid UTF-8"
+            return Ok(string.from(string.trim(text)))
+        }
+        list.reserve(mut raw, 16384u64)
+        let n = host.recv_bounded(mut child.output, mut raw, 16384u64, until)
+            ?=> |_| "child read failed"
+        if n == 0u64 {
+            return Error("child ended without a line")
+        }
+    }
+}
+
+type Reopened: send {
+    ok: bool,
+    detail: String,
+}
+
+fn recover_pair(env: CutEnv, base: String, point: CrashPoint) -> Result[Reopened, String] waits {
+    let mut owner = open_owner(env, "\(base)/owner")?
+    let mut pair = open_pair(env, base)?
+    let t = crash_transfer()
+    let applied = match point {
+        BeforeDeliver => false,
+        AfterApply => true,
+    }
+    let before = shard_state(pair.b)?
+    let survived = has_row(before.credits, t.id, t.amount) == applied
+        && before.balance
+            == OPENING_BALANCE
+                + if applied {
+                    t.amount
+                } else {
+                    0u64
+                }
+    let reader = store.reader(pair.a.member.db) ?=> |_| "cannot read the outbox"
+    let Some(
+        frame,
+    ) = store.get(reader, store.snapshot(pair.a.member.db), pair.a.ledger.outbox, t.id)
+        ?=> |_| "cannot read the outbox" else {
+        return Error("the sender's outbox lost the transfer")
+    }
+    let message = runner.epoched_decode_wire(frame) ?=> |_| "damaged outbox frame"
+    let row = runner.cut_member_row(pair.b.member) ?=> |_| "cannot read member row"
+    let decided = match view row {
+        Some(held) => option.is_some(message.cut_epoch) && held.stamp == message.cut_epoch,
+        None => false,
+    }
+    let mut markers: List[runner.CutMarker] = list.new()
+    let recovered = runner.cut_owner_recover(
+        mut owner,
+        scoped fn(op: runner.CutMemberOp) -> Result[runner.CutSlotAnswer, places.CallError] waits {
+            let CutMemberAbandon(key, epoch) = view op else {
+                return Error(Failed)
+            }
+            if key == b"a" {
+                Ok(ask(mut pair.a, runner.SlotAbandon(epoch), mut markers))
+            } else {
+                Ok(ask(mut pair.b, runner.SlotAbandon(epoch), mut markers))
+            }
+        },
+    )
+        ?=> |_| "owner recovery failed"
+    let abandoned = option.is_some(recovered) && recovered == message.cut_epoch
+    let first = receive(mut pair.b, b"a", clone(message), mut markers)?
+    let second = receive(mut pair.b, b"a", take message, mut markers)?
+    let first_right = match first {
+        Delivered(Fresh) => !applied,
+        Delivered(Suppressed) => applied,
+        Withheld => false,
+    }
+    let second_right = match second {
+        Delivered(Suppressed) => true,
+        Delivered(Fresh) | Withheld => false,
+    }
+    let states: List[ShardState] = [shard_state(pair.a)?, shard_state(pair.b)?]
+    let found = audit(states, [t], OPENING_BALANCE)
+    let mut control = open_pair(env, "\(base)-uninterrupted")?
+    let sent = send_transfer(mut control.a, t, 0u64)?
+    let _ = receive(mut control.b, b"a", take sent, mut markers)?
+    let expected: List[ShardState] = [shard_state(control.a)?, shard_state(control.b)?]
+    close_pair(take control)?
+    let matched = same_states(states, expected)
+    let next = runner.cut_group_with(
+        mut owner,
+        env.c,
+        cut_config(),
+        [b"b", b"a"],
+        5000u64,
+        scoped fn(op: runner.CutMemberOp) -> Result[runner.CutSlotAnswer, places.CallError] waits {
+            let (key, slot) = match view op {
+                CutMemberCall(key, request, _) => (key, runner.SlotCut(request)),
+                CutMemberAbandon(key, epoch) => (key, runner.SlotAbandon(epoch)),
+            }
+            let mut sent: List[runner.CutMarker] = list.new()
+            let mut ignored: List[runner.CutMarker] = list.new()
+            if key == b"b" {
+                return Ok(ask(mut pair.b, slot, mut ignored))
+            }
+            let answer = ask(mut pair.a, slot, mut sent)
+            for take marker in take sent {
+                mark(mut pair.b, take marker, mut ignored) ?=> |_| Failed
+            }
+            Ok(take answer)
+        },
+        stub_cut_id,
+    )
+    let conserved = match view next {
+        Ok(
+            cut,
+        ) => cut_state(pair.a, cut.epoch)?.balance
+            + cut_state(pair.b, cut.epoch)?.balance
+            + inflight(cut)?.2
+            == 2u64 * OPENING_BALANCE,
+        Error(_) => false,
+    }
+    let clean = found.lost == 0u64 && found.unexpected == 0u64 && found.balance_mismatches == 0u64
+    close_pair(take pair)?
+    store.close(take owner) ?=> |_| "cannot close owner"
+    Ok(Reopened(
+        ok: survived
+            && decided
+            && abandoned
+            && first_right
+            && second_right
+            && clean
+            && matched
+            && conserved,
+        detail: "disk state as at the kill=\(survived), cut decision on disk=\(decided), owner wave abandoned=\(abandoned), first retry right=\(first_right), second retry suppressed=\(second_right), lost=\(found.lost), balance mismatches=\(found.balance_mismatches), matches uninterrupted=\(matched), next cut conserved=\(conserved)",
+    ))
+}
+
+fn crash_case(env: CutEnv, x: HostExec, point: CrashPoint) -> Result[Verdict, String] waits {
+    let name = crash_name(point)
+    let until: Until = At(env.c, host.mono_ns(env.c) + CRASH_UNTIL_NS)
+    let mut child = spawn_self(x, ["crash-child", clone(name)])?
+    let ready = read_until_line(mut child, until)
+    exec.signal(mut child.proc, SigKill) ?=> |_| "cannot kill the child"
+    let ended = exec.wait(mut child.proc, until) ?=> |_| "cannot wait for the child"
+    let line = ready?
+    if line != "ACK" {
+        return Error("\(name): child said \(line)")
+    }
+    let killed = match ended {
+        Signalled(signal) => signal == 9u8,
+        Exited(_) => false,
+    }
+    let found = recover_pair(env, "multicut-run/\(name)", point)?
+    Ok(verdict(name, killed && found.ok, "SIGKILL=\(killed), \(found.detail)"))
+}
