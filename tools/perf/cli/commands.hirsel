@@ -119,7 +119,13 @@ fn read_text(d: Dir, name: String, max: u64) -> Result[Option[String], Fail] wai
         Ok(()) => (),
         Error(ReadError(Io(NotFound))) => return Ok(None),
         Error(TooLarge(_)) => return Error(Invalid("\(name) is larger than \(max) bytes")),
-        Error(_) => return Error(Unavailable("cannot read \(name)")),
+        Error(
+            std.file.ReadError(
+                std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
+                    | std.file.NotUtf8,
+            )
+                | std.file.TooLarge(..),
+        ) => return Error(Unavailable("cannot read \(name)")),
     }
     match string.from_utf8(take raw) {
         Ok(s) => Ok(Some(s)),
@@ -209,7 +215,7 @@ fn exec(
         }
         let how = match r.termination {
             Exited(status) => "exited \(status)",
-            _ => string.from("was killed"),
+            Signalled(..) => string.from("was killed"),
         }
         return Error(Producer("\(profile) \(args[0u64]) \(how): \(why)"))
     }
@@ -223,7 +229,7 @@ fn census(env: Env, args: List[String]) -> Result[(bool, String), Fail] waits {
     match r.termination {
         Exited(0) => Ok((false, out)),
         Exited(1) => Ok((true, out)),
-        _ => {
+        Exited(..) | Signalled(..) => {
             let raw = text_of(r.stderr.data, "elf-census stderr")?
             let why = string.trim(raw)
             Error(Invalid("elf-census \(args[0u64]): \(why)"))
@@ -236,7 +242,17 @@ fn census(env: Env, args: List[String]) -> Result[(bool, String), Fail] waits {
 fn index_fail(e: ledger.index.IndexError) -> Fail {
     match e {
         Locked => Unavailable(string.from("another writer holds the ledger lock")),
-        _ => Invalid("ledger: \(ledger.index.error_text(e))"),
+        ledger.index.LockFailed(..)
+            | ledger.index.Io(..)
+            | ledger.index.BadHead
+            | ledger.index.Chain(..)
+            | ledger.index.Object(..)
+            | ledger.index.Replay(..)
+            | ledger.index.Moved(..)
+            | ledger.index.Unsettled
+            | ledger.index.Kept(..)
+            | ledger.index.Indeterminate(..)
+            | ledger.index.Oversize(..) => Invalid("ledger: \(ledger.index.error_text(e))"),
     }
 }
 
@@ -474,8 +490,10 @@ fn live(env: Env, s: ledger.fold.State, dry: bool) -> Result[List[String], Fail]
         }
         match exec(env, SYSTEMCTL, ["--user", "is-active", worker_unit(id)], "", 10u64) {
             Ok(_) => list.push(mut out, clone(id)),
-            Error(Producer(_)) => (),
-            Error(f) => return Error(f),
+            Error(f) => match f {
+                Producer(_) => (),
+                Invalid(..) | Unavailable(..) | Regression(..) => return Error(f),
+            },
         }
     }
     Ok(take out)
@@ -640,8 +658,12 @@ fn run_phase(env: Env, q: ledger.fold.Selection) -> (String, String) waits {
         }
         return match ran {
             Ok(text) => (string.from("ok"), clone(text)),
-            Error(Unavailable(why)) => (string.from(control.queue.INFRASTRUCTURE), clone(why)),
-            Error(f) => (string.from("failed"), fail_text(f)),
+            Error(f) => match f {
+                Unavailable(why) => (string.from(control.queue.INFRASTRUCTURE), clone(why)),
+                Invalid(..) | Producer(..) | Regression(..) => {
+                    (string.from("failed"), fail_text(f))
+                },
+            },
         }
     }
     match ensure_kit(env, q.suite, q.sha) {
@@ -916,7 +938,12 @@ fn night(
             for dl in deltas {
                 match dl.standing {
                     Regressed | Crept(_) | Missed(_) => string.push(mut text, delta_line(dl)),
-                    _ => (),
+                    control.series.Held
+                        | control.series.Met
+                        | control.series.Improved
+                        | control.series.Noisy(..)
+                        | control.series.Ungated(..)
+                        | control.series.Unscored(..) => (),
                 }
             }
             Error(Regression(text))
@@ -1864,8 +1891,10 @@ fn service(
         for u in units() {
             let failed = match exec(env, SYSTEMCTL, ["--user", "is-failed", clone(u)], "", 10u64) {
                 Ok(_) => Some(string.from("failed")),
-                Error(Producer(_)) => None,
-                Error(f) => Some(fail_text(f)),
+                Error(f) => match f {
+                    Producer(_) => None,
+                    Invalid(..) | Unavailable(..) | Regression(..) => Some(fail_text(f)),
+                },
             }
             list.push(mut us, board.health.Unit(name: clone(u), failed: failed))
         }
@@ -2443,8 +2472,12 @@ fn put_bytes(d: Dir, name: String, data: Bytes) -> Result[(), Fail] waits {
 fn absent(r: Result[(), IoError], what: String) -> Result[(), Fail] {
     match r {
         Ok(()) => Ok(()),
-        Error(NotFound) => Ok(()),
-        Error(e) => Error(Unavailable("\(what): \(host.durable.io_text(e))")),
+        Error(e) => match e {
+            NotFound => Ok(()),
+            Denied | Exists | Closed | Other(..) | NoSpace => {
+                Error(Unavailable("\(what): \(host.durable.io_text(e))"))
+            },
+        },
     }
 }
 
@@ -2470,8 +2503,10 @@ pub fn budget(env: Env, base: String, head: String) -> Result[Report, Fail] wait
                 failed = failed || over
                 string.push(mut text, "== \(en.name)\n\(report)")
             },
-            Error(Invalid(_)) => continue,
-            Error(f) => return Error(f),
+            Error(f) => match f {
+                Invalid(_) => continue,
+                Unavailable(..) | Producer(..) | Regression(..) => return Error(f),
+            },
         }
     }
     if compared == 0u64 {
@@ -3130,7 +3165,8 @@ fn number_text(n: model.wire.Number) -> String {
 fn text_in(doc: std.json.Json, k: String) -> Result[String, String] {
     match std.json.opt_text_field(doc, k) {
         Ok(Some(s)) => Ok(string.from(s)),
-        _ => Error("build response field \(k) is missing or not text"),
+        Ok(None | Some(..))
+            | Error(..) => Error("build response field \(k) is missing or not text"),
     }
 }
 
@@ -3662,7 +3698,7 @@ fn parse_positive_u64(text: String, what: String) -> Result[u64, String] {
     let trimmed = string.trim(text)
     match int.parse_uint(trimmed, 10) {
         Ok(n) if n > 0u64 => Ok(n),
-        _ => Error("\(what) must be a positive integer"),
+        Ok(..) | Error(..) => Error("\(what) must be a positive integer"),
     }
 }
 
@@ -5273,7 +5309,13 @@ fn read_bytes(d: Dir, name: String, max: u64) -> Result[Bytes, Fail] waits {
         Ok(()) => Ok(take raw),
         Error(ReadError(Io(NotFound))) => Error(Invalid("\(name) does not exist")),
         Error(TooLarge(_)) => Error(Invalid("\(name) is larger than \(max) bytes")),
-        Error(_) => Error(Unavailable("cannot read \(name)")),
+        Error(
+            std.file.ReadError(
+                std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
+                    | std.file.NotUtf8,
+            )
+                | std.file.TooLarge(..),
+        ) => Error(Unavailable("cannot read \(name)")),
     }
 }
 

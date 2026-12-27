@@ -39,14 +39,16 @@ fn hold_lock(env: Env, name: String, wait_s: u64) -> Result[std.file.Lock, Fail]
     loop {
         match host.durable.lock(root) {
             Ok(take l) => return Ok(take l),
-            Error(Busy) => if core.host.mono_ns(env.c) >= deadline {
-                return Error(Unavailable(
-                    "another hirsel-perf process held the \(name) lock for \(wait_s) s; let it finish or stop it, then run this again",
-                ))
+            Error(e) => match e {
+                Busy => if core.host.mono_ns(env.c) >= deadline {
+                    return Error(Unavailable(
+                        "another hirsel-perf process held the \(name) lock for \(wait_s) s; let it finish or stop it, then run this again",
+                    ))
+                },
+                LockIo(..) => {
+                    return Error(Unavailable("\(name) lock: \(host.durable.lock_fail_text(e))"))
+                },
             },
-            Error(
-                e,
-            ) => return Error(Unavailable("\(name) lock: \(host.durable.lock_fail_text(e))")),
         }
         std.clock.sleep_ns(env.c, LOCK_RETRY_S * 1000000000u64)
     }
@@ -92,7 +94,10 @@ fn sweep_old_kits(env: Env) -> Result[(), Fail] waits {
     match std.dir.list(env.data, mut entries, Some("kits")) {
         Ok(()) => (),
         Error(Io(NotFound)) => return Ok(()),
-        Error(_) => return Error(Unavailable("cannot list kits")),
+        Error(
+            std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
+                | std.file.NotUtf8,
+        ) => return Error(Unavailable("cannot list kits")),
     }
     let mut found: List[(i64, String)] = list.new()
     for en in entries {
@@ -241,8 +246,12 @@ fn unusable(
     let fam = registry.family_name(k.family)
     let dir = match std.dir.narrow(env.data, at) {
         Ok(d) => d,
-        Error(NotFound) => return Some(string.from("missing")),
-        Error(e) => return Some("unreadable: \(host.durable.io_text(e))"),
+        Error(e) => match e {
+            NotFound => return Some(string.from("missing")),
+            Denied | Exists | Closed | Other(..) | NoSpace => {
+                return Some("unreadable: \(host.durable.io_text(e))")
+            },
+        },
     }
     let manifest = match read_text(dir, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX) {
         Ok(Some(t)) => t,
@@ -256,7 +265,7 @@ fn unusable(
     match read_text(env.data, "\(at).inputs", 4096u64) {
         Ok(Some(r)) => match recorded(env, "kits/\(sha)/toolchain.inputs", sha, seed) {
             Ok(Some(c)) if r == kit_receipt(k, sha, c, digest) => None,
-            Ok(_) => Some(string.from("stale: built from other inputs")),
+            Ok(None | Some(..)) => Some(string.from("stale: built from other inputs")),
             Error(f) => Some("corrupt: \(fail_text(f))"),
         },
         Ok(None) => Some(string.from("partial: no input receipt")),
@@ -425,7 +434,7 @@ fn fetch_kit(
         ?=> |why| Unavailable("\(id): \(why)")
     let whole = match r.termination {
         Exited(0) => !r.truncated,
-        _ => false,
+        Exited(..) | Signalled(..) => false,
     }
     if !whole {
         let why = match string.from_utf8(clone(r.stdout)) {
@@ -542,7 +551,10 @@ pub fn kit_manifest(
                 host.bundle.Entry(path: clone(f.path), size: size, sha256: clone(digest)),
             ),
             DirNode => (),
-            _ => return Error(Producer("\(f.path) in the \(family) kit is not a regular file")),
+            host.bundle.LinkNode
+                | host.bundle.OtherNode => return Error(Producer(
+                "\(f.path) in the \(family) kit is not a regular file",
+            )),
         }
     }
     if list.is_empty(files) {
@@ -590,8 +602,12 @@ fn toolchain(env: Env, sha: String, seed: String) -> Result[Compiler, Fail] wait
     absent(std.dir.remove_all(env.data, "toolchain.old"), "remove toolchain.old")?
     match core.host.rename_dir(env.data, "toolchain", "toolchain.old") {
         Ok(()) => (),
-        Error(NotFound) => (),
-        Error(e) => return Error(Unavailable("retire toolchain: \(host.durable.io_text(e))")),
+        Error(e) => match e {
+            NotFound => (),
+            Denied | Exists | Closed | Other(..) | NoSpace => {
+                return Error(Unavailable("retire toolchain: \(host.durable.io_text(e))"))
+            },
+        },
     }
     core.host.rename_dir(env.data, staged, "toolchain")
         ?=> |e| Unavailable("install toolchain: \(host.durable.io_text(e))")
@@ -775,20 +791,27 @@ fn build_kit(env: Env, k: registry.Kit, sha: String, work: String) -> Result[(),
                             to,
                         )
                         match exec(env, TOOLCHAIN, words, "", 2700u64) {
-                            Error(Producer(why)) => match approving(words, why) {
-                                Some(again) => exec(env, TOOLCHAIN, again, "", 2700u64),
-                                None => Error(Producer(why)),
+                            Ok(got) => Ok(got),
+                            Error(f) => match f {
+                                Producer(why) => match approving(words, why) {
+                                    Some(again) => exec(env, TOOLCHAIN, again, "", 2700u64),
+                                    None => Error(f),
+                                },
+                                Invalid(..) | Unavailable(..) | Regression(..) => Error(f),
                             },
-                            got => got,
                         }
                     },
                 }
                 match made {
-                    Error(Producer(why)) => put(dir, "\(img.image).failed", why)?,
-                    Error(why) => if isolated_leaf_failure(img.package) {
-                        put(dir, "\(img.image).failed", fail_text(clone(why)))?
-                    } else {
-                        return Error(clone(why))
+                    Error(why) => match why {
+                        Producer(msg) => put(dir, "\(img.image).failed", clone(msg))?,
+                        Invalid(..) | Unavailable(..) | Regression(..) => {
+                            if isolated_leaf_failure(img.package) {
+                                put(dir, "\(img.image).failed", fail_text(clone(why)))?
+                            } else {
+                                return Error(clone(why))
+                            }
+                        },
                     },
                     Ok(_) => (),
                 }
@@ -832,7 +855,7 @@ fn compiler_head(d: Dir, root: String, limit: u64) -> Result[String, Fail] waits
                 File => if string.ends_with(en.name, ".hirsel") {
                     list.push(mut names, clone(en.name))
                 },
-                _ => (),
+                Symlink | Other => (),
             }
         }
         list.sort_ordered(mut names)
@@ -1007,11 +1030,14 @@ fn pkg_registry_kit(env: Env, out: String, work: String) -> Result[(), Fail] wai
     let _ = exec(env, TOOLCHAIN, registry.pkg_registry_reg_lock(), reg, 300u64)?
     let build_words = registry.pkg_registry_reg_build("../../\(CHECKOUT)/core", None)
     let _ = match exec(env, TOOLCHAIN, clone(build_words), reg, 2700u64) {
-        Error(Producer(why)) => match approving(build_words, why) {
-            Some(again) => exec(env, TOOLCHAIN, again, reg, 2700u64)?,
-            None => return Error(Producer(why)),
+        Ok(got) => got,
+        Error(f) => match f {
+            Producer(why) => match approving(build_words, why) {
+                Some(again) => exec(env, TOOLCHAIN, again, reg, 2700u64)?,
+                None => return Error(f),
+            },
+            Invalid(..) | Unavailable(..) | Regression(..) => return Error(f),
         },
-        got => got?,
     }
     for bin in [registry.PKG_REGISTRY_FRONT, registry.PKG_REGISTRY_WRITER] {
         core.host.rename(env.data, "\(reg)/.bench-build-out/\(bin)/\(bin)", "\(out)/\(bin)")
