@@ -13,7 +13,8 @@ GPT-2 FP32 steps with `hirsel.ai/gpt2` (in the math repository) against `train_g
 
 Each process loads the checkpoint and tokens, runs the untimed step, then times each step
 with the monotonic clock. Loading, the untimed step, checks and output are outside the timer.
-`ns_per_step` is the timed total over the timed steps.
+`ns_per_step` is the timed total over the timed steps. The counters
+cover the whole process, checkpoint load included, on every thread.
 
 | Engine | Build |
 |---|---|

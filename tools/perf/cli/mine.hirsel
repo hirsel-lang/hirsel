@@ -906,9 +906,6 @@ fn portable_archive(
     workloads: List[mine.manifest.Workload],
 ) -> Result[String, Fail] waits {
     let rel = data_path(env.data, path)?
-    // Keep retries isolated. A failed extraction can leave some of the source
-    // directories renamed below `runner`, and the directory capability does
-    // not provide a recursive remove operation for cleanup.
     let stage = "\(rel)/portable-stage-\(env.now)"
     let source = "\(rel)/portable-source.tar.gz"
     let archive = "\(rel)/portable.tar.gz"
@@ -920,8 +917,6 @@ fn portable_archive(
     // env.now is also the retry key. Remove an interrupted stage before
     // recreating it so a retry never observes half-renamed runner directories.
     let _ = std.dir.remove_all(env.data, stage)
-    let _ = std.dir.remove_all(env.data, source)
-    let _ = std.dir.remove_all(env.data, archive)
     let _ = subdir(env.data, rel)?
     let _ = subdir(env.data, "\(stage)/runner")?
     let _ = exec(
@@ -1838,7 +1833,7 @@ fn arm64_shell(env: Env, j: MineJob, f: Fixture) -> Result[(), String] waits {
         Ok(_) => arm64_shell_build(env, j, f, rel),
         Error(e) => Error(fail_text(e)),
     }
-    if let Error(e) = std.dir.remove_all(env.data, rel) {
+    if let Error(e) = std.file.remove(env.data, rel) {
         built?
         return Error("cannot remove \(rel): \(host.durable.io_text(e))")
     }
@@ -2067,7 +2062,7 @@ fn parse_portable_profile(raw: String) -> Result[PortableProfile, String] {
                 )
             }
         }
-        if samples == 0u64 || list.is_empty(out) {
+        if samples == 0u64 {
             return Error("portable profile has no PMU samples")
         }
         Ok(PortableProfile(samples: samples, rows: take out))
@@ -2121,12 +2116,16 @@ fn mine_portable_metrics(
             let engine = std.json.text_field(row, "engine") ?=> |_| "portable row has no engine"
             let digest = std.json.text_field(row, "workload_sha256")
                 ?=> |_| "portable row has no source digest"
-            // Counter events are optional. Missing instructions and cycles stay
-            // missing instead of being inferred from wall time or another PMU.
-            let instructions = portable_counter(row, "raw_instructions", "instructions_per_")
-                ?=> |_| "portable row is missing instructions:u"
-            let cycles = portable_counter(row, "raw_cycles", "cycles_per_")
-                ?=> |_| "portable row is missing cycles:u"
+            // Counter events are optional. A row without them is not a measurement here, and
+            // they are never inferred from wall time or another PMU.
+            let Some(
+                instructions,
+            ) = portable_counter(row, "raw_instructions", "instructions_per_") else {
+                continue
+            }
+            let Some(cycles) = portable_counter(row, "raw_cycles", "cycles_per_") else {
+                continue
+            }
             if instructions == 0u64 || cycles == 0u64 {
                 continue
             }
@@ -2392,7 +2391,14 @@ fn mine_portable_receipt(
                         total: profile.samples,
                     ),
                 )
-                list.push(mut r.diagnostics, "portable runner completed PMU profile")
+                list.push(
+                    mut r.diagnostics,
+                    if list.is_empty(profile.rows) {
+                        "portable PMU profile ranks no functions: \(profile.samples) samples are too few"
+                    } else {
+                        "portable runner completed PMU profile"
+                    },
+                )
             },
             Error(why) => list.push(mut r.diagnostics, "portable profile: \(why)"),
         }
@@ -2811,7 +2817,18 @@ fn sweep(
     let mut pending: TaskSet[
         RemoteRun,
     ] = task.set(list.len(jobs)) ?=> |_| Unavailable("cannot schedule mining jobs")
+    // Portable jobs on one box take turns. A waiting job starts only after its box's reservation
+    // is read again.
+    let mut waiting: List[MineJob] = []
+    let mut taken: List[String] = []
     for j in jobs {
+        if j.portable && list.contains(taken, j.box) {
+            list.push(mut waiting, clone(j))
+            continue
+        }
+        if j.portable {
+            list.push(mut taken, clone(j.box))
+        }
         let _ = task.add(
             mut pending,
             task.spawn(env.tasks, bytes 33554432, clone(env), clone(j), remote_run),
@@ -2822,6 +2839,26 @@ fn sweep(
     for _ in jobs {
         match task.next(mut pending, Never) {
             Done(_, Ok(take run)) => {
+                if run.job.portable {
+                    let next = list.position(
+                        waiting,
+                        fn(x: MineJob) -> bool {
+                            x.box == run.job.box
+                        },
+                    )
+                    if let Some(i) = next {
+                        let _ = task.add(
+                            mut pending,
+                            task.spawn(
+                                env.tasks,
+                                bytes 33554432,
+                                clone(env),
+                                list.remove(mut waiting, i),
+                                remote_run,
+                            ),
+                        )
+                    }
+                }
                 let w = work_case(plan, run.job.id)?
                 let row = finish_mine(env, d, run, w)
                 put(d, "\(row.id).json", model.measurement.json(row))?

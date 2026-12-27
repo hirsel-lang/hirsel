@@ -107,6 +107,9 @@ pub fn unwatched() -> Watch {
 /// The P-cores of a hybrid machine, whose E-cores count events on another unit.
 const PERFORMANCE_CPUS: String = "/sys/devices/cpu_core/cpus"
 
+/// The most samples per second the kernel lets one event take. It lowers this under load.
+const SAMPLE_RATE_MAX: String = "/proc/sys/kernel/perf_event_max_sample_rate"
+
 type Env {
     root: Dir,
     tasks: Tasks,
@@ -646,11 +649,10 @@ fn watch_of(env: Env, row: workload.Row) -> Watch waits {
         }
     }
     if !list.is_empty(w.events) {
-        if !list.contains(w.events, "branch-misses") {
-            list.push(mut w.events, "branch-misses")
-        }
-        if !list.contains(w.events, "cache-misses") {
-            list.push(mut w.events, "cache-misses")
+        for e in ["instructions:u", "cycles:u", "branch-misses", "cache-misses"] {
+            if !list.contains(w.events, e) {
+                list.push(mut w.events, clone(e))
+            }
         }
         w.cpus = kernel_line(env, PERFORMANCE_CPUS, "")
         w.fifo = row.perf_window
@@ -921,6 +923,7 @@ fn profile_row(
             return Error("Hirsel engine has no profileable executable")
         }
         let profile = "\(work)/\(row.id).hprof"
+        let rate = "host.prof.cpu_hz=\(profile_rate(kernel_line(env, SAMPLE_RATE_MAX, "")))"
         let mut command: List[String] = match pinned_cpu {
             Some(cpu) => ["taskset", "-c", clone(cpu), clone(profile_bin)],
             None => [clone(profile_bin)],
@@ -935,6 +938,8 @@ fn profile_row(
             clone(profile),
             "--pmu",
             "cycles,instructions",
+            "--set",
+            clone(rate),
             "--",
         ] {
             list.push(mut command, clone(arg))
@@ -947,6 +952,9 @@ fn profile_row(
             }
             if arg == "--perf-fifo" {
                 skip = 2u64
+                continue
+            }
+            if arg == "--perf" {
                 continue
             }
             list.push(mut command, clone(arg))
@@ -976,24 +984,44 @@ fn profile_row(
     Error("workload has no Hirsel engine")
 }
 
-/// How many samples a profile ranks functions from. The profiler withholds the ranking of a
-/// run too short to trust, and such a profile must not replace one that names functions.
-pub fn profile_depth(json: String) -> u64 {
+/// The sampling rate: three quarters of what the kernel allows, at most 3000 Hz. Many rows run
+/// for a few milliseconds, which the profiler's default rate samples once or not at all.
+fn profile_rate(allowed: String) -> u64 {
+    let max = result.unwrap_or(int.parse_uint(allowed, 10), 1000u64)
+    std.order.max(1u64, std.order.min(3000u64, max / 4u64 * 3u64))
+}
+
+/// How much a profile tells. The profiler withholds the ranking of a run too short to trust.
+pub type ProfileDepth: shareable + send {
+    ranked: bool,
+    samples: u64
+}
+
+pub fn profile_depth(json: String) -> ProfileDepth {
+    let none = ProfileDepth(ranked: false, samples: 0u64)
     region r {
         let Ok(doc) = std.json.parse(r, json) else {
-            return 0u64
+            return none
         }
         let Some(rows) = std.json.pointer(doc, "/result/result/rows") else {
-            return 0u64
-        }
-        if option.unwrap_or(std.json.array_len(rows), 0u64) == 0u64 {
-            return 0u64
+            return none
         }
         let Some(quality) = std.json.pointer(doc, "/result/quality") else {
-            return 0u64
+            return none
         }
-        result.unwrap_or(std.json.u64_field(quality, "samples_total"), 0u64)
+        ProfileDepth(
+            ranked: option.unwrap_or(std.json.array_len(rows), 0u64) > 0u64,
+            samples: result.unwrap_or(std.json.u64_field(quality, "samples_total"), 0u64),
+        )
     }
+}
+
+/// Whether profile `a` is the one to keep. One that names functions beats any that does not.
+pub fn deeper(a: ProfileDepth, b: ProfileDepth) -> bool {
+    if a.ranked != b.ranked {
+        return a.ranked
+    }
+    a.samples > b.samples
 }
 
 fn profile_run(
@@ -1003,7 +1031,7 @@ fn profile_run(
     runs: String,
 ) -> Result[Option[judge.Report], String] waits {
     for f in found {
-        let mut best = 0u64
+        let mut best = ProfileDepth(ranked: false, samples: 0u64)
         for row in selected(o, f) {
             let work = "\(runs)/\(f.w.id)"
             let mut vars = variables(o, f, work)
@@ -1024,11 +1052,14 @@ fn profile_run(
             match profile_row(env, clone(o), row, work, vars) {
                 Ok(json) => {
                     let depth = profile_depth(json)
-                    if depth > best {
+                    if !depth.ranked {
+                        note(
+                            env, "\(f.w.id)/\(row.id): \(depth.samples) samples, too few to rank functions",
+                        )
+                    }
+                    if deeper(depth, best) {
                         best = depth
                         save(env, work, "profile.json", json)?
-                    } else if depth == 0u64 {
-                        note(env, "\(f.w.id)/\(row.id): too few samples to rank functions")
                     }
                 },
                 Error(why) => note(env, "\(f.w.id)/\(row.id): profile unavailable: \(why)"),
