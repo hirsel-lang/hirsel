@@ -546,10 +546,15 @@ window:
 An external Fleet starts on its bucket. Before starting the founder, set
 [`fleet.bucket.*`](../operator-settings.md#fleet-bucket-endpoint) and install the
 `fleet_control_write` and `fleet_bucket` credentials in the host's sealed vault.
-Give the controller its own S3 principal for `PREFIX/control/*`. The worker writes under `PREFIX/place/*`, and reads and creates objects under
+Give the controller its own S3 principal for `PREFIX/control/*`. The worker reads, writes,
+deletes and lists objects under `PREFIX/place/*`, and reads and creates objects under
 `PREFIX/code/*` and `PREFIX/packs/<fleet_tag>/*` (FLT-6). On `PREFIX/cuts/<fleet_tag>/*`
 its sole permission is `s3:GetObject`. The journal helper uses it to read staged objects
 for a cut plan. The worker has no Put, Delete or List permission under this prefix.
+The controller process holds both credentials. Everything it does under `PREFIX/place/*`
+uses the worker's: head reads, erase reads, the tombstone sweep, and the source reads of cut
+staging and pack GC, along with their reads of a Place's pinned pool. The controller's own
+credential has no permission under `PREFIX/place/*`.
 The controller's pack-pool GC also needs `PREFIX/packs/<fleet_tag>/*` and
 `PREFIX/cuts/<fleet_tag>/*` for listing, deleting and aborting uploads, and its cut stager
 reads and creates objects under `PREFIX/cuts/<fleet_tag>/*`: it copies a pinned cut there byte
@@ -559,7 +564,10 @@ what every `Pinned` cut's staged copy reaches inside its tenant's pool. It delet
 unrooted pack, pending upload or rowless cut generation only after two sightings at least
 `900_000` ms apart, and sends at most `32` DELETEs and aborts per
 round (fixed constants in `core/programs/fleet/live_pack_gc.hirsel`, alongside the `60_000` ms
-staging deadline and `1 GiB` cut quota; not currently exposed as operator settings). A head it cannot read freezes that Place's pool and no other.
+staging deadline and `1 GiB` cut quota; not currently exposed as operator settings). An expired
+or abandoned cut loses its row first and is then deleted as a rowless generation, under the same
+grace and budget. A head it cannot read freezes that Place's pool and no other. A round that a
+refused request or a missing credential stops or cuts short is reported as a bucket failure.
 The launcher persists a fresh control prefix in `STATE/store` before the first open
 and pins the StoreId before opening operator sockets. Every later controller open uses
 that StoreId and disables creation.
