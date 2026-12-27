@@ -113,12 +113,11 @@ fn recipe_limits() -> admission.publication.Limits {
 
 /// Read and check the recipe `root` in `store`, returning the recipe bytes and every reachable
 /// code-store object keyed with `release_input.CodeObjectKind`. `None` when the store does not
-/// hold the recipe. A body in `seen` is not checked again, and one found clean is added to it. A
-/// recipe that `seen` has whole gets only its hashes checked.
+/// hold the recipe. A recipe that `admitted` has a record of gets only its hashes checked.
 pub fn stored_recipe_closure(
     store: Dir,
     root: String,
-    mut seen: admission.publication.CheckedBodies,
+    admitted: Option[AdmittedRecipes],
 ) -> Result[
     Option[(Bytes, List[(release_input.CodeObjectKind, Inline[u8, 32], Bytes)])],
     String,
@@ -159,16 +158,19 @@ pub fn stored_recipe_closure(
     let mut debit = admission.publication.debit(recipe_limits(), digest)
     let candidate = admission.publication.read_loose_recipe(clone(raw), read, mut debit)
         ?=> |e| admission.publication.publication_error(e)
-    let known = admission.publication.recalled_recipe(candidate, digest, recipe_limits(), mut seen)
-        ?=> |e| packed.assemble_dedicated.stored_refusal(e)
-    if !known {
+    if was_admitted(admitted, root) {
+        // The root fixes everything else about the recipe.
+        admission.publication.check_objects(candidate)
+            ?=> |e| packed.assemble_dedicated.stored_refusal(e)
+    } else {
+        let mut seen = admission.publication.checked_bodies()
         let _ = packed.assemble_dedicated.admit_recipe(
             candidate,
             packed.assemble_dedicated.stored_refusal,
             mut seen,
             mut debit,
         )?
-        admission.publication.keep_recipe(mut seen, digest)
+        note_admitted(admitted, root)
     }
     Ok(Some((take raw, take collected)))
 }
@@ -378,7 +380,16 @@ pub fn write_recipe(
     if let Some(given) = view path {
         hold_library(mut plan, sources.1, given, build)
     }
-    let output = publication(d, plan, compiler_flags_core.native_triple(build.native), admits)?
+    let output = publication(d, plan, compiler_flags_core.native_triple(build.native))?
+    // The assembly worker admits a recipe itself, and only it can see that one.
+    if admits == compiler_flags_core.ByCompiler {
+        let admitted = if build.native.write_cache {
+            admitted_recipes(d, launcher)
+        } else {
+            None
+        }
+        admit_publication(admitted, release.saved_name(sources.0, sources.1, options), output)?
+    }
     write_publication(store.0, store.1, output)
 }
 
@@ -515,7 +526,6 @@ fn publication(
     d: Dir,
     plan: release.Prepared,
     target: String,
-    admits: compiler_flags_core.RecipeAdmission,
 ) -> Result[release.Publication, String] waits {
     let policy = if let Some(exec) = view plan.policy {
         read_any_file(d, exec.path, source.hdata.limits().bytes)?
@@ -531,21 +541,32 @@ fn publication(
     let mut debit = admission.publication.debit(recipe_limits(), output.root)
     let candidate = admission.publication.decode_recipe_bundle(release.closure(output), mut debit)
         ?=> |e| admission.publication.publication_error(e)
-    // Apply the same admission used at replay before making the recipe visible. The assembly
-    // worker does that itself, to a recipe only it can see.
-    if admits == compiler_flags_core.ByCompiler {
-        let mut seen = admission.publication.checked_bodies()
-        let _ = packed.assemble_dedicated.admit_recipe(
-            candidate,
-            packed.assemble_dedicated.admission_error_text,
-            mut seen,
-            mut debit,
-        )?
-    }
     if candidate.recipe.launch.target != target {
         return Error("recipe target changed during publication")
     }
     Ok(take output)
+}
+
+// Applies the admission used at replay before the recipe is visible.
+fn admit_publication(
+    admitted: Option[AdmittedRecipes],
+    build: String,
+    output: release.Publication,
+) -> Result[(), String] waits {
+    let mut debit = admission.publication.debit(recipe_limits(), output.root)
+    let candidate = admission.publication.decode_recipe_bundle(release.closure(output), mut debit)
+        ?=> |e| admission.publication.publication_error(e)
+    let mut seen = recall_bodies(admitted, build)
+    let done = packed.assemble_dedicated.admit_recipe(
+        candidate,
+        packed.assemble_dedicated.admission_error_text,
+        mut seen,
+        mut debit,
+    )
+    keep_bodies(admitted, build, seen)
+    let _ = (take done)?
+    note_admitted(admitted, std.digest.to_hex(output.root))
+    Ok(())
 }
 
 pub type ReleaseSource {
@@ -587,12 +608,8 @@ pub fn release_source(
         },
         None => None,
     }
-    let output = publication(
-        d,
-        plan,
-        compiler_flags_core.native_triple(build.native),
-        compiler_flags_core.ByCompiler,
-    )?
+    let output = publication(d, plan, compiler_flags_core.native_triple(build.native))?
+    admit_publication(None, "", output)?
     let mut recipe: Bytes = list.with_capacity(32)
     for i in 0u64 .. 32 {
         list.push(mut recipe, output.root[i])
