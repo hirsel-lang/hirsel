@@ -43,7 +43,7 @@ static int cores_guest, process_guest, console_guest, dirs_guest, scoped_guest, 
 static int served_clock_cores_guest;
 static int served_net_guest;
 static int test_guest, test_failure_guest;
-static int key_ops_guest;
+static int key_ops_guest, ml_dsa_guest;
 static unsigned test_report_bytes, test_report_writes;
 static void check_parallel(void);
 static uint64_t ticks = 1;
@@ -81,9 +81,14 @@ static struct { const void *bytes; size_t size; unsigned seen; } held[] = {
 };
 #define HELD (sizeof held / sizeof *held)
 // Every key that the system drew once the guest had a NIST key, as a ticket has
-// a public draw of the same size. Also every raw NIST secret in both byte orders.
-static struct private { unsigned char bytes[48]; size_t size; int seen, raw; } private[1024];
+// a public draw of the same size. Also every raw NIST secret in both byte orders,
+// what SHA-512 makes of an Ed25519 key, whose first part is clamped at its ends,
+// and the primes of an RSA key with the low byte first, as only the runtime
+// holds them.
+static struct private { unsigned char bytes[48]; size_t size; int raw; } private[4096];
 static size_t privates;
+// Whether a drawn key and a raw secret of each size was in a block at some time.
+static int in_block[2][2];
 static unsigned points_made;
 static void make_private(const unsigned char *bytes, size_t size, int raw) {
     CHECK(privates < sizeof private / sizeof *private && size <= sizeof private->bytes);
@@ -128,35 +133,45 @@ static void track(void *from, void *to) {
     CHECK(i < sizeof blocks / sizeof *blocks);
     blocks[i] = to;
     for (size_t n = 0; n < HELD; ++n) {
+        if (n && held[n].seen > 1) continue;
         unsigned copies = 0;
         for (i = 0; i < sizeof blocks / sizeof *blocks; ++i)
             if (blocks[i]) copies += holds(blocks[i], n);
         if (copies > held[n].seen) held[n].seen = copies;
     }
-    for (size_t n = 0; n < privates; ++n)
-        for (i = 0; !private[n].seen && i < sizeof blocks / sizeof *blocks; ++i)
-            private[n].seen = blocks[i] && memmem(blocks[i], malloc_usable_size(blocks[i]), private[n].bytes, private[n].size);
+    for (size_t n = 0; n < privates; ++n) {
+        int *seen = &in_block[private[n].raw][private[n].size == 48];
+        for (i = 0; !*seen && i < sizeof blocks / sizeof *blocks; ++i)
+            *seen = blocks[i] && memmem(blocks[i], malloc_usable_size(blocks[i]), private[n].bytes, private[n].size);
+    }
+}
+// The guest computes with keys on its stack. No word of a key that is not of the
+// first or last 8 bytes, which it may clamp, may be below its frames, in either
+// byte order, when it next hashes, asks for a block or gives one back. This looks
+// for the last keys only.
+static __attribute__((noinline)) void unstacked(void) {
+    const uint64_t *top = __builtin_frame_address(0);
+    unsigned left = 0;
+    for (size_t n = privates > 32 ? privates - 32 : 0; n < privates; ++n) {
+        if (private[n].raw) continue;
+        uint64_t word;
+        memcpy(&word, private[n].bytes + (private[n].size == 30 ? 7 : 8), 8);
+        uint64_t turned = __builtin_bswap64(word);
+        for (size_t at = 1; at < 512; ++at) left += top[-(ptrdiff_t)at] == word || top[-(ptrdiff_t)at] == turned;
+    }
+    CHECK(!left);
 }
 static WIN void *allocate(void *h, int flags, size_t n) {
     if (cores_guest) check_parallel();
     unproved_gone();
     lifted();
+    unstacked();
     void *p = calloc(1, n);
     if (p && !test_guest) {
         ++live_blocks;
         track(NULL, p);
     }
     return p;
-}
-// The guest computes with an X25519 key on its stack. No word of a key that is
-// not of the first or last 8 bytes, which it may clamp, may be below its frames.
-static __attribute__((noinline)) void unstacked(void) {
-    const uint64_t *top = __builtin_frame_address(0);
-    unsigned left = 0;
-    for (size_t n = 0; n < privates; ++n)
-        for (size_t at = 1; !private[n].raw && at < 512; ++at)
-            left += !memcmp(top - at, private[n].bytes + 8, 8);
-    CHECK(!left);
 }
 static WIN int release(void *h, int flags, void *p) {
     unproved_gone();
@@ -1067,8 +1082,9 @@ static void digest(unsigned room, const unsigned char *in, size_t size, unsigned
     if (room < 32) old_hash(room == 20, in, size, out);
     else sha2(room, in, size, out);
 }
-static WIN int hash(void *algorithm, const unsigned char *secret, unsigned secret_size,
-                    const unsigned char *in, unsigned size, unsigned char *out, unsigned room) {
+static unsigned expanded;
+static __attribute__((noinline)) int hashed(void *algorithm, const unsigned char *secret, unsigned secret_size,
+                                            const unsigned char *in, unsigned size, unsigned char *out, unsigned room) {
     static const struct { uintptr_t handle; unsigned room; int keyed; } known[] = {
         {0x21, 16, 0}, {0x41, 32, 0}, {0x51, 48, 0}, {0x61, 64, 0},
         {0xa1, 20, 1}, {0xb1, 32, 1}, {0xc1, 48, 1}, {0xd1, 64, 1},
@@ -1080,6 +1096,11 @@ static WIN int hash(void *algorithm, const unsigned char *secret, unsigned secre
         CHECK(!secret && !secret_size);
         digest(room, in, size, out);
         lay(in, size);
+        if (points_made && room == 64 && size == 32) {
+            make_private(out + 1, 30, 0);
+            make_private(out + 32, 32, 0);
+            ++expanded;
+        }
         return 0;
     }
     CHECK(secret);
@@ -1101,6 +1122,18 @@ static WIN int hash(void *algorithm, const unsigned char *secret, unsigned secre
     lay(secret, secret_size);
     lay(out, room);
     return 0;
+}
+// What the hash above leaves on the stack is not the guest's.
+static __attribute__((noinline)) void unhashed(void) {
+    volatile uint64_t words[576];
+    for (size_t n = 0; n < sizeof words / sizeof *words; ++n) words[n] = 0;
+}
+static WIN int hash(void *algorithm, const unsigned char *secret, unsigned secret_size,
+                    const unsigned char *in, unsigned size, unsigned char *out, unsigned room) {
+    unstacked();
+    int status = hashed(algorithm, secret, secret_size, in, size, out, room);
+    unhashed();
+    return status;
 }
 // AES-GCM from FIPS 197 and SP 800-38D behind the bcrypt.h calls, for 96-bit
 // nonces and whole tags. As CNG may, a refused opening leaves its text behind.
@@ -1170,7 +1203,7 @@ static WIN int gcm_key(void *algorithm, struct gcm **out, void *object, unsigned
 }
 // ECDH behind the bcrypt.h calls, on libcrypto's curves. The number of rounds
 // is zero, which tells a curve's key from an AES key.
-struct ecc { unsigned rounds, size; int own; unsigned char d[48], point[97]; };
+struct ecc { unsigned rounds, size; int own, signs; unsigned char d[48], point[97]; BIGNUM *n, *power; };
 struct agreed { unsigned size; unsigned char z[48]; };
 static unsigned secrets_made, secrets_gone;
 static int wide_is(const uint16_t *name, const char *want) {
@@ -1183,15 +1216,49 @@ static EC_GROUP *curve(unsigned size) {
     CHECK(g);
     return g;
 }
+static void backwards(const unsigned char *from, unsigned size) {
+    unsigned char low[48];
+    CHECK(size >= sizeof low);
+    for (size_t i = 0; i < sizeof low; ++i) low[i] = from[size - 1 - i];
+    make_private(low, sizeof low, 1);
+}
+static int rsa_key(const uint16_t *type, struct ecc **out, const unsigned char *blob, unsigned blob_size) {
+    struct { unsigned magic, bits, e, n, p, q; } head;
+    CHECK(wide_is(type, "RSAPRIVATEBLOB") && blob_size > sizeof head);
+    memcpy(&head, blob, sizeof head);
+    CHECK(head.magic == 0x32415352 && blob_size == sizeof head + head.e + head.n + head.p + head.q);
+    const unsigned char *at = blob + sizeof head;
+    struct ecc *k = calloc(1, sizeof *k);
+    BN_CTX *work = BN_CTX_new();
+    BIGNUM *e = BN_bin2bn(at, head.e, NULL), *n = BN_bin2bn(at += head.e, head.n, NULL);
+    BIGNUM *p = BN_bin2bn(at += head.n, head.p, NULL), *q = BN_bin2bn(at += head.p, head.q, NULL);
+    BIGNUM *product = BN_new(), *order = BN_new();
+    CHECK(k && work && e && n && p && q && product && order);
+    CHECK(BN_mul(product, p, q, work) && !BN_cmp(product, n) && BN_num_bits(n) == head.bits && BN_num_bytes(n) == head.n);
+    CHECK(BN_sub_word(p, 1) && BN_sub_word(q, 1) && BN_mul(order, p, q, work));
+    backwards(at - head.p, head.p);
+    backwards(at, head.q);
+    k->size = head.n;
+    k->own = k->signs = 1;
+    k->n = n;
+    CHECK(k->power = BN_mod_inverse(NULL, e, order, work));
+    BN_free(e); BN_clear_free(p); BN_clear_free(q); BN_free(product); BN_clear_free(order); BN_CTX_free(work);
+    ++keys_made;
+    *out = k;
+    return 0;
+}
 static WIN int ecc_key(uintptr_t algorithm, void *wrapper, const uint16_t *type, struct ecc **out,
                        const unsigned char *blob, unsigned blob_size, unsigned flags) {
-    CHECK((algorithm == 0x2a1 || algorithm == 0x2b1) && !wrapper && out && blob && !flags);
-    unsigned size = algorithm == 0x2a1 ? 32 : 48, magic, field;
+    CHECK(!wrapper && out && blob && !flags);
+    if (algorithm == 0xe1) return rsa_key(type, out, blob, blob_size);
+    CHECK(algorithm == 0x2a1 || algorithm == 0x2b1 || algorithm == 0x2e1);
+    unsigned size = algorithm == 0x2b1 ? 48 : 32, magic, field;
     int own = wide_is(type, "ECCPRIVATEBLOB");
     CHECK(own || wide_is(type, "ECCPUBLICBLOB"));
     memcpy(&magic, blob, 4);
     memcpy(&field, blob + 4, 4);
-    CHECK(magic == (size == 32 ? own ? 0x324b4345 : 0x314b4345 : own ? 0x344b4345 : 0x334b4345));
+    CHECK(magic == (algorithm == 0x2e1 ? own ? 0x32534345 : 0x31534345
+        : size == 32 ? own ? 0x324b4345 : 0x314b4345 : own ? 0x344b4345 : 0x334b4345));
     CHECK(field == size && blob_size == 8 + size * (2 + own));
     struct ecc *k = calloc(1, sizeof *k);
     EC_GROUP *g = curve(size);
@@ -1200,6 +1267,7 @@ static WIN int ecc_key(uintptr_t algorithm, void *wrapper, const uint16_t *type,
     CHECK(k && p && x && y && d);
     k->size = size;
     k->own = own;
+    k->signs = algorithm == 0x2e1;
     int good = 1;
     if (own) {
         memcpy(k->d, blob + 8 + 2 * size, size);
@@ -1231,7 +1299,7 @@ static WIN int ecc_public(struct ecc *k, void *wrapper, const uint16_t *type, un
     return 0;
 }
 static WIN int ecc_agree(struct ecc *mine, struct ecc *theirs, struct agreed **out, unsigned flags) {
-    CHECK(mine && !mine->rounds && mine->own && theirs && !theirs->rounds && mine->size == theirs->size && out && !flags);
+    CHECK(mine && !mine->rounds && mine->own && !mine->signs && !theirs->signs && theirs && !theirs->rounds && mine->size == theirs->size && out && !flags);
     EC_GROUP *g = curve(mine->size);
     EC_POINT *p = EC_POINT_new(g);
     BIGNUM *d = BN_bin2bn(mine->d, mine->size, NULL);
@@ -1256,6 +1324,50 @@ static WIN int raw_secret(struct agreed *z, const uint16_t *kdf, void *parameter
     make_private(out, z->size, 1);
     return 0;
 }
+// ECDSA from FIPS 186-5, and RSASSA-PKCS1-v1_5 from RFC 8017 with the DigestInfo
+// of SHA-256.
+static unsigned ec_signed, rsa_signed;
+static WIN int sign_hash(struct ecc *k, const uint16_t *const *padding, const unsigned char *in, unsigned size,
+                         unsigned char *out, unsigned room, unsigned *made, unsigned flags) {
+    CHECK(k && !k->rounds && k->signs && k->own && in && size == 32 && out && made);
+    BN_CTX *work = BN_CTX_new();
+    CHECK(work);
+    if (k->n) {
+        static const unsigned char info[] = "\x30\x31\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\x04";
+        CHECK(flags == 2 && padding && wide_is(*padding, "SHA256") && room == k->size);
+        unsigned char *text = malloc(room);
+        CHECK(text);
+        memset(text, 0xff, room);
+        text[0] = 0; text[1] = 1; text[room - 52] = 0;
+        memcpy(text + room - 51, info, 18);
+        text[room - 33] = 32;
+        memcpy(text + room - 32, in, 32);
+        BIGNUM *m = BN_bin2bn(text, room, NULL);
+        CHECK(m && BN_mod_exp(m, m, k->power, k->n, work) && BN_bn2binpad(m, out, room) == (int)room);
+        BN_free(m);
+        free(text);
+        ++rsa_signed;
+    } else {
+        CHECK(!flags && !padding && room == 64);
+        EC_GROUP *g = curve(32);
+        const BIGNUM *n = EC_GROUP_get0_order(g);
+        EC_POINT *p = EC_POINT_new(g);
+        BIGNUM *d = BN_bin2bn(k->d, 32, NULL), *z = BN_bin2bn(in, 32, NULL), *once = BN_new(), *r = BN_new(), *s = BN_new();
+        CHECK(p && d && z && once && r && s);
+        do {
+            CHECK(BN_rand_range(once, n) && EC_POINT_mul(g, p, once, NULL, NULL, work));
+        } while (BN_is_zero(once));
+        CHECK(EC_POINT_get_affine_coordinates(g, p, r, NULL, work) && BN_nnmod(r, r, n, work));
+        CHECK(BN_mod_mul(s, r, d, n, work) && BN_mod_add(s, s, z, n, work));
+        CHECK(BN_mod_inverse(once, once, n, work) && BN_mod_mul(s, s, once, n, work) && !BN_is_zero(r) && !BN_is_zero(s));
+        CHECK(BN_bn2binpad(r, out, 32) == 32 && BN_bn2binpad(s, out + 32, 32) == 32);
+        BN_clear_free(d); BN_free(z); BN_clear_free(once); BN_free(r); BN_free(s); EC_POINT_free(p); EC_GROUP_free(g);
+        ++ec_signed;
+    }
+    BN_CTX_free(work);
+    *made = room;
+    return 0;
+}
 static WIN int secret_done(struct agreed *z) {
     CHECK(z && z->size);
     explicit_bzero(z, sizeof *z);
@@ -1268,6 +1380,8 @@ static WIN int key_done(void *k) {
     if (((struct gcm *)k)->rounds) explicit_bzero(k, sizeof(struct gcm));
     else {
         CHECK(((struct ecc *)k)->size);
+        BN_free(((struct ecc *)k)->n);
+        BN_clear_free(((struct ecc *)k)->power);
         explicit_bzero(k, sizeof(struct ecc));
     }
     free(k);
@@ -1501,16 +1615,16 @@ static WIN void key_ops_finish(unsigned status) {
     for (size_t n = 5; n < HELD; ++n) CHECK(held[n].seen);
     CHECK(keys_made && points_made && keys_gone == keys_made);
     CHECK(secrets_made && secrets_gone == secrets_made);
-    // Each drawn key and raw secret size was in a block at some time.
-    unsigned drawn[2] = {0}, raw[2] = {0};
-    for (size_t n = 0; n < privates; ++n)
-        if (private[n].seen) ++(private[n].raw ? raw : drawn)[private[n].size == 48];
-    CHECK(drawn[0] && drawn[1] && raw[0] && raw[1]);
+    CHECK(in_block[0][0] && in_block[0][1] && in_block[1][0] && in_block[1][1]);
+    unsigned raw = 0;
+    for (size_t n = 0; n < privates; ++n) raw += private[n].raw;
+    CHECK(expanded && ec_signed && rsa_signed);
     printf("Win64 served secrets: %u checks, %u switches, %u/%u fibers deleted, %u sealed, %u PSKs opened, "
-           "%u/%u CNG keys and %u/%u CNG secrets destroyed, %u private keys and %u raw secrets cleared, "
+           "%u/%u CNG keys and %u/%u CNG secrets destroyed, %u ECDSA and %u RSA signatures, "
+           "%u private keys and %u raw secrets cleared, "
            "%u entropy draws, %u live blocks\n",
            checks, switches, deleted, fibers, held[0].seen, !!held[1].seen + !!held[2].seen, keys_gone, keys_made,
-           secrets_gone, secrets_made, drawn[0] + drawn[1], raw[0] + raw[1], entropy_draws, live_blocks);
+           secrets_gone, secrets_made, ec_signed, rsa_signed, (unsigned)privates - raw, raw, entropy_draws, live_blocks);
     exit(0);
 }
 static WIN void direct_finish(unsigned status) {
@@ -1715,6 +1829,22 @@ static WIN void dir_finish(unsigned status) {
     exit(0);
 }
 
+static WIN uint64_t trap_handle(unsigned id) {
+    CHECK(id == (unsigned)-12);
+    return 1;
+}
+static WIN int trap_write(uint64_t h, char *src, unsigned len, unsigned *n, void *over) {
+    static const char expected[] = "ML-DSA-65 is not yet supported on target x86_64-pc-windows-msvc\n";
+    CHECK(h == 1 && !over && !writes++);
+    CHECK(len == sizeof expected - 1 && !memcmp(src, expected, len));
+    *n = len;
+    return 1;
+}
+static WIN void trap_finish(unsigned status) {
+    CHECK(status == 101 && writes == 1);
+    printf("Win64 ML-DSA-65: refused by name, exit 101\n");
+    exit(0);
+}
 static WIN uint64_t unused_import(void) { return 0; }
 static void *thunk(const char *name) {
     static const struct { const char *name; void *fn; } pool_imports[] = {
@@ -1752,6 +1882,12 @@ static void *thunk(const char *name) {
     if (key_ops_guest) {
         if (!strcmp(name, "BCryptGenRandom")) return fill_random;
         if (!strcmp(name, "ExitProcess")) return key_ops_finish;
+    }
+    if (ml_dsa_guest) {
+        if (!strcmp(name, "BCryptGenRandom")) return fill_random;
+        if (!strcmp(name, "GetStdHandle")) return trap_handle;
+        if (!strcmp(name, "WriteFile")) return trap_write;
+        if (!strcmp(name, "ExitProcess")) return trap_finish;
     }
     if (test_guest) {
         if (!strcmp(name, "GetStdHandle")) return std_handle;
@@ -1809,7 +1945,7 @@ static void *thunk(const char *name) {
         {"BCryptHash", hash}, {"BCryptGenerateSymmetricKey", gcm_key}, {"BCryptDestroyKey", key_done},
         {"BCryptImportKeyPair", ecc_key}, {"BCryptExportKey", ecc_public}, {"BCryptSecretAgreement", ecc_agree},
         {"BCryptDeriveKey", raw_secret}, {"BCryptDestroySecret", secret_done},
-        {"BCryptEncrypt", gcm_seal}, {"BCryptDecrypt", gcm_open},
+        {"BCryptEncrypt", gcm_seal}, {"BCryptDecrypt", gcm_open}, {"BCryptSignHash", sign_hash},
         {"ExitProcess", finish},
     };
     for (size_t i = 0; i < sizeof(imports) / sizeof(*imports); ++i)
@@ -1836,6 +1972,9 @@ int main(int argc, char **argv) {
     } else if (argc == 3 && !strcmp(argv[1], "--served-key-ops")) {
         key_ops_guest = 1;
         task_guest = 1;
+        argv++;
+    } else if (argc == 3 && !strcmp(argv[1], "--ml-dsa")) {
+        task_guest = ml_dsa_guest = 1;
         argv++;
     } else if (argc == 3 && !strcmp(argv[1], "--served-net-ops")) {
         served_net_guest = 1;
