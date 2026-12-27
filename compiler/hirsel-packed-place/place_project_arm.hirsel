@@ -131,18 +131,12 @@ fn arm_float_input(
     Ok(temp)
 }
 
-// One where a comparison holds. `fails` also holds where a side is NaN.
-fn arm_float_test(
+fn arm_float_flags(
     mut a: hcompiler.aarch64.Asm,
-    fails: hcompiler.aarch64.Cond,
     wide: bool,
-    dst: u8,
     left: u8,
     right: u8,
 ) -> Result[(), hcompiler.aarch64.Placed] {
-    if dst >= 16 {
-        return Error(hcompiler.aarch64.Placed(at: list.len(a.words), fault: hcompiler.aarch64.Form))
-    }
     let x = arm_float_input(mut a, left, 2)?
     let y = arm_float_input(mut a, right, 3)?
     hcompiler.aarch64.emit(
@@ -156,7 +150,59 @@ fn arm_float_test(
             rn: x,
             rm: y,
         ),
+    )
+}
+
+// Writes the float in vector register `v` to general register `r`, every NaN as one.
+fn arm_canonical(
+    mut a: hcompiler.aarch64.Asm,
+    wide: bool,
+    r: u8,
+    v: u8,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    let (width, p, nan) = if wide {
+        (hcompiler.aarch64.X64, hcompiler.aarch64.F64, 0x7ff8000000000000u64)
+    } else {
+        (hcompiler.aarch64.W32, hcompiler.aarch64.F32, 0x7fc00000u64)
+    }
+    hcompiler.aarch64.emit(
+        mut a,
+        hcompiler.aarch64.FInt(
+            op: hcompiler.aarch64.FmovToGen,
+            width: width,
+            prec: p,
+            rd: r,
+            rn: v,
+        ),
     )?
+    arm_const(mut a, 16, nan)?
+    hcompiler.aarch64.emit(mut a, hcompiler.aarch64.FCompare(prec: p, rn: v, rm: v))?
+    hcompiler.aarch64.emit(
+        mut a,
+        hcompiler.aarch64.Select(
+            op: hcompiler.aarch64.Csel,
+            width: hcompiler.aarch64.X64,
+            cond: hcompiler.aarch64.Vs,
+            rd: r,
+            rn: 16,
+            rm: r,
+        ),
+    )
+}
+
+// One where a comparison holds. `fails` also holds where a side is NaN.
+fn arm_float_test(
+    mut a: hcompiler.aarch64.Asm,
+    fails: hcompiler.aarch64.Cond,
+    wide: bool,
+    dst: u8,
+    left: u8,
+    right: u8,
+) -> Result[(), hcompiler.aarch64.Placed] {
+    if dst >= 16 {
+        return Error(hcompiler.aarch64.Placed(at: list.len(a.words), fault: hcompiler.aarch64.Form))
+    }
+    arm_float_flags(mut a, wide, left, right)?
     hcompiler.aarch64.emit(
         mut a,
         hcompiler.aarch64.Select(
@@ -257,42 +303,7 @@ fn arm_float(
     if dst >= 16 {
         return Ok(())
     }
-    let r = arm_reg(dst)
-    hcompiler.aarch64.emit(
-        mut a,
-        hcompiler.aarch64.FInt(
-            op: hcompiler.aarch64.FmovToGen,
-            width: if double {
-                hcompiler.aarch64.X64
-            } else {
-                hcompiler.aarch64.W32
-            },
-            prec: p,
-            rd: r,
-            rn: d,
-        ),
-    )?
-    arm_const(
-        mut a,
-        16,
-        if double {
-            0x7ff8000000000000
-        } else {
-            0x7fc00000
-        },
-    )?
-    hcompiler.aarch64.emit(mut a, hcompiler.aarch64.FCompare(prec: p, rn: d, rm: d))?
-    hcompiler.aarch64.emit(
-        mut a,
-        hcompiler.aarch64.Select(
-            op: hcompiler.aarch64.Csel,
-            width: hcompiler.aarch64.X64,
-            cond: hcompiler.aarch64.Vs,
-            rd: r,
-            rn: 16,
-            rm: r,
-        ),
-    )
+    arm_canonical(mut a, double, arm_reg(dst), d)
 }
 
 fn arm_pack(
@@ -402,9 +413,27 @@ fn arm_pack(
     }
 }
 
-type ArmFlags = Compare | Sum | Product
+type ArmFlags = Compare | Sum | Product | Floats
 
 fn arm_condition(c: hcompiler.machine.Cond, flags: ArmFlags) -> hcompiler.aarch64.Cond {
+    if let Floats = flags {
+        // Above and AboveEq hold when the comparison does, which a NaN never lets it.
+        match c {
+            hcompiler.machine.Above => return hcompiler.aarch64.Mi,
+            hcompiler.machine.BelowEq => return hcompiler.aarch64.Pl,
+            hcompiler.machine.AboveEq => return hcompiler.aarch64.Ls,
+            hcompiler.machine.Below => return hcompiler.aarch64.Hi,
+            hcompiler.machine.Overflow
+                | hcompiler.machine.NonZero
+                | hcompiler.machine.Equal
+                | hcompiler.machine.Less
+                | hcompiler.machine.LessEq
+                | hcompiler.machine.Greater
+                | hcompiler.machine.GreaterEq
+                | hcompiler.machine.Negative
+                | hcompiler.machine.NotNegative => {},
+        }
+    }
     match c {
         hcompiler.machine.Overflow => if let Product = flags {
             hcompiler.aarch64.Ne
@@ -589,9 +618,8 @@ fn arm_arguments(
         }
     }
     if n > 6 {
-        let Some(symbol) = rows.symbol_of(slot) else {
-            return Error(bad)
-        }
+        // The slot past the table calls a pinned guest.
+        let symbol = option.unwrap_or(rows.symbol_of(slot), "")
         match symbol {
             "hirsel_core_channel_new" => {
                 if n != 10 || !indirect {
@@ -905,7 +933,9 @@ fn arm_block(
                     hcompiler.aarch64.emit(mut a, i)?
                 }
             },
-            hcompiler.machine.Wide(op: x) => {
+            hcompiler.machine.Wide(
+                op: x,
+            ) if x != hcompiler.machine.F32ToInt && x != hcompiler.machine.F64ToInt => {
                 hcompiler.aarch64.emit(
                     mut a,
                     hcompiler.aarch64.Divide(
@@ -1122,6 +1152,22 @@ fn arm_block(
                 left: l,
                 right: r,
             ) => arm_float(mut a, f, w, d, l, r)?,
+            hcompiler.machine.FloatFlags(wide: w, left: l, right: r, ..) => {
+                arm_float_flags(mut a, w, l, r)?
+                flags = Floats
+            },
+            hcompiler.machine.CanonFloat(wide: w, dst: d, src: from) => {
+                let v = arm_float_input(mut a, from, 2)?
+                let to = if d < 16 {
+                    arm_reg(d)
+                } else {
+                    17u8
+                }
+                arm_canonical(mut a, w, to, v)?
+                if d >= 16 {
+                    arm_vector_word(mut a, true, to, d)?
+                }
+            },
             hcompiler.machine.Pack(..)
                 | hcompiler.machine.MovePack(..)
                 | hcompiler.machine.LoadPack(..)
