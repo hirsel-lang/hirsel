@@ -1,0 +1,174 @@
+// Sessions of one Place land on several Serve workers. A worker is told only the releases that
+// concern it, so whatever a session asks for next must still come out at the current version.
+@test
+fn a_passed_over_worker_serves_the_current_version(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut session = runner.wire_defaults(65536u64, std.http_origin.native_origin())
+    session.n_pool = 134217728u64
+    let socket = clone(session.socket)
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(1048576u64)
+    let grants: runner.Grants[
+        (),
+        W31Hd,
+        (),
+    ] = runner.Grants(
+        attempt: None,
+        call: None,
+        claim: None,
+        bind: Some(runner.Mint(
+            seed: (),
+            mint: w3_1_fixed_unit,
+            mint_bytes: 4096u64,
+            mint_steps: runner.DEFAULT_STEPS,
+        )),
+    )
+    let config: runner.PlaceConfig[
+        (),
+        W31Hd,
+        (),
+        (),
+    ] = runner.PlaceConfig(
+        backing: runner.memory_backing(),
+        sizes: take sizes,
+        selection: Current(0u64),
+        place: code.describe(w3_1_place),
+        n_place: 262144u64,
+        schema: code.describe(w3_1_schema),
+        session: take session,
+        max_sessions: 8u64,
+        proxies: list.new(),
+        publisher_bytes: Some(4194304u64),
+        listen: Network(std.net.localhost(0u16)),
+        net,
+        tasks,
+        clock,
+        random,
+        telemetry: trace_sink,
+        stop: runner.Stop(lag_ms: 0u64, grace_ms: 5000u64),
+        wire: Some(runner.wire(w3_1_fixed_bind, 4096u64, 65536u64)),
+        grants: Some(take grants),
+        triggers: None,
+        idle: None,
+        http: None,
+        members: None,
+    )
+    let running = match fixture.start(take config, 5000u64) {
+        Ok(take started) => take started,
+        Error(Start(take why)) => return Error(runner.start_text(why)),
+        Error(Deadline(_)) => return Error("the Place was not ready in time"),
+        Error(Full(_)) => return Error("the Place had no room"),
+    }
+    let status = fixture.status(running)
+    let address = option.unwrap(status.addr)
+    let (hi, lo) = option.unwrap(clone(status.activated)).store_id
+    let store_id = store.StoreId(hi, lo)
+    let dial = scoped fn(who: u8) -> Result[wire_client.Conn, String] waits {
+        Ok(
+            wire_client.connect(
+                tasks,
+                client.worker_cost(SocketWorkers),
+                net,
+                address,
+                clock,
+                random,
+                w3_1_keys(),
+                Some(fixture.token([who])),
+                socket,
+            )
+                ?=> |_| "worker did not welcome a session",
+        )
+    }
+    let put = wire_client.slot(w3_1_keys(), w3_1_put_key())
+    let get = wire_client.slot(w3_1_keys(), w3_1_get_key())
+    let watch = wire_client.slot(w3_1_keys(), w3_1_watch_key())
+    let writer = dial(1u8)?
+    let mut p = 0u64
+    let mut write = scoped fn(key: u64, value: u64) -> Result[(), String] waits {
+        assert(w3_1_call_sync(writer, p, put, w3_1_kv_arg(key, value))? == value)
+        p += 1u64
+        Ok(())
+    }
+    write(7u64, 700u64)?
+    let mut readers: List[wire_client.Conn] = list.new()
+    for _ in 0u64 .. 4u64 {
+        let reader = dial(2u8)?
+        wire_client.send_frame(reader, Subscribe(1u32, watch, w3_1_u64_arg(7u64), None, None, None))
+        w3_1_await_sub_row(reader, 1u32, true, 700u64)?
+        list.push(mut readers, take reader)
+    }
+
+    for i in 1u64 .. 33u64 {
+        write(8u64, 800u64 + i)?
+    }
+    for reader in readers {
+        wire_client.send_frame(reader, Subscribe(2u32, watch, w3_1_u64_arg(8u64), None, None, None))
+        w3_1_await_sub_row(reader, 2u32, true, 832u64)?
+    }
+    write(7u64, 701u64)?
+    for reader in readers {
+        w3_1_await_sub_row(reader, 1u32, false, 701u64)?
+    }
+
+    // The queue changes connection four times, with a burst before each claim and each call.
+    let stream = wire_client.mint_stream(random, host.wall_ms(clock))
+    let binding = store.queue_binding([61u8; 16], [62u8; 16])
+    let mut owner = dial(3u8)?
+    for turn in 0u64 .. 4u64 {
+        if turn != 0u64 {
+            let _ = wire_client.close(replace(mut owner, dial(3u8)?))
+        }
+        for i in 0u64 .. 16u64 {
+            write(9u64, 900u64 + 100u64 * turn + i)?
+        }
+        let settled = if turn == 0u64 {
+            None
+        } else {
+            Some(turn - 1u64)
+        }
+        let handle = w3_1_claim_queue(
+            owner,
+            store_id,
+            stream,
+            binding,
+            turn + 1u64,
+            settled,
+            settled,
+            turn == 0u64,
+        )?
+        for i in 16u64 .. 32u64 {
+            write(9u64, 900u64 + 100u64 * turn + i)?
+        }
+        w3_1_send_ordered(
+            owner,
+            handle,
+            turn + 1u64,
+            w3_1_put_key(),
+            turn,
+            put,
+            w3_1_kv_arg(8u64, 850u64 + turn),
+            list.new(),
+        )
+        assert(w3_1_await_ordered(owner, turn)? == 850u64 + turn)
+        for reader in readers {
+            w3_1_await_sub_row(reader, 2u32, false, 850u64 + turn)?
+        }
+        assert(w3_1_call_sync(owner, 0u64, get, w3_1_u64_arg(9u64))? == 931u64 + 100u64 * turn)
+        assert(option.is_none(wire_client.shut_code(owner)))
+    }
+
+    for take reader in take readers {
+        let _ = wire_client.close(take reader)
+    }
+    let _ = wire_client.close(take owner)
+    let _ = wire_client.close(take writer)
+    let Ok(Stopped(_)) = fixture.end(take running, 10000u64) else {
+        return Error("session workers did not drain")
+    }
+    Ok(())
+}

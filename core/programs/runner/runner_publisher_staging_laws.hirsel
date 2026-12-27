@@ -200,15 +200,7 @@ fn launch_view_publisher[H: shareable + inert + send](
     place: StaticFn[fn(mut Registry[(), H]) -> Result[(), RegisterError]],
 ) -> ViewPublisher waits {
     let reg = result.unwrap(placed(place, 1048576u64))
-    let key = {
-        let entry = view reg.t.exported[0u64]
-        entry_key(
-            entry.described.identity,
-            entry.args_fp,
-            entry.result_fp,
-            entry.described.recovery,
-        )
-    }
+    let key = view_key(reg, 0u64)
     let mail = result.unwrap(mailbox(8u64, RowsOnly))
     let round = latest.handle(mail.rounds.round)
     let (
@@ -337,6 +329,404 @@ fn distinct_publisher_clients(
         return Error("cancellation did not fence exactly one publisher")
     }
     halt_view(take weighted, version)
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
+fn keyed_read(tx: store.Tx, tables: Qh, take key: u32) -> Result[Answer[u64], Capacity] {
+    let n = option.unwrap(result.unwrap(store.fetch(tx, tables.t, int.widen(key))))
+    Ok(Answer(value: n / 8u64, covers: covers()))
+}
+
+fn gate_read(_tx: store.Tx, _tables: Qh, take _arg: u32) -> Result[Answer[Grant], Capacity] {
+    Ok(Answer(value: Join, covers: covers()))
+}
+
+fn keyed_views(mut reg: Registry[(), Qh]) -> Result[(), RegisterError] {
+    query(mut reg, keyed_read, slots(), 65536u64, DEFAULT_STEPS)?
+    query(mut reg, gate_read, slots(), 65536u64, DEFAULT_STEPS)
+}
+
+const GATE_SUB: u32 = 9u32
+
+fn view_key[H: shareable + inert + send](reg: Registry[(), H], at: u64) -> Bytes {
+    let entry = view reg.t.exported[at]
+    entry_key(entry.described.identity, entry.args_fp, entry.result_fp, entry.described.recovery)
+}
+
+// A Serve worker as its listener keeps it: one session row, the round the worker was last
+// told, and the row's fence. A row writes an image only when both let its version through.
+type RoutedWorker {
+    inbox: Inbox[HeadToServe],
+    who: u64,
+    round: u64,
+    fence: Fence,
+    shown: Map[u32, u64],
+    granted: List[u32],
+    tickets: List[u64],
+}
+
+type RouteStep: shareable =
+    CallFirst
+    | WriteOne
+    | WriteOneUnseen
+    | WriteTwo
+    | RewatchTwo
+    | CallSecondWritingOne
+
+fn keyed_input(key: Bytes, arg: u32) -> SubscriptionInput {
+    let mut encoded: Bytes = list.new()
+    let codec: std.codec.Codec[u32] = std.codec.of()
+    result.unwrap(std.codec.encode(codec, mut encoded, arg))
+    SubscriptionInput(
+        required: None,
+        grants: None,
+        room: None,
+        key: arc.new(clone(key)),
+        arg: take encoded,
+        caller: arc.new(law_caller(1u64)),
+    )
+}
+
+// Applies everything the Publisher has sent this worker, and says whether a release was in it.
+fn take_routed(mut worker: RoutedWorker, to: PublisherPost, row: u64, version: u64) -> bool waits {
+    let mut released = false
+    let mut updates = 0u64
+    while let Ok(take message) = conn.try_receive(worker.inbox) {
+        if let CrossPubAdmit(admitted, who, at) = view message {
+            assert(admitted == row && who != 0u64 && at == version)
+            worker.who = who
+            worker.round = order.max(worker.round, at)
+            continue
+        }
+        let ReleasedBatch(_, round, _, take fences, take body) = take message else {
+            fail("a release sent something else")
+        }
+        released = true
+        for (fenced, at) in fences {
+            assert(fenced == row)
+            worker.fence = std.http.ReleaseFence(prior: worker.fence.latest, latest: at)
+        }
+        if let Some(at) = round {
+            assert(at >= worker.round && at <= version)
+            worker.round = at
+        }
+        if let ReleasedPublication(tickets) | ReleasedPublicationGroup(tickets, _) = view body {
+            for ticket in tickets {
+                let Confirmed(id) = ticket else {
+                    fail("a ticket changed kind")
+                }
+                list.push(mut worker.tickets, id)
+            }
+        }
+        let Some(
+            CrossReleasedPayload(
+                room_grants: take grants,
+                deliveries: take deliveries,
+                blobs: take blobs,
+                ..,
+            ),
+        ) = decode_cross_released_payload(body) else {
+            continue
+        }
+        for update in grants {
+            assert(update.row_id == row && update.round <= worker.round)
+            worker.granted = list.new()
+            for slot in update.slots {
+                if let Some(entry) = slot {
+                    list.push(mut worker.granted, entry.sub)
+                }
+            }
+        }
+        let mut pool: List[Arc[Bytes]] = list.new()
+        for take blob in blobs {
+            list.push(mut pool, arc.new(take blob))
+        }
+        for take delivery in deliveries {
+            assert(delivery.row_id == row)
+            updates += 1u64
+            let update = decode_cross_owner_delivery(take delivery, pool)
+            if worker.round < update.version
+                || !std.http.release_passes(worker.round, worker.fence, update.version) {
+                fail("the worker's round refuses the image it was sent")
+            }
+            let Some(Owe(body: Content(content), ..)) = view update.content else {
+                fail("a delivery lost its content")
+            }
+            for group in content.groups {
+                if group.sub == GATE_SUB {
+                    continue
+                }
+                let value = result
+                    .unwrap(std.codec.decode(std.codec.of_u64(), law_group_payload(group).value))
+                map.insert(mut worker.shown, group.sub, value)
+            }
+        }
+    }
+    if updates != 0u64 {
+        result.unwrap(send_input(to, CrossProgress(worker.who, true, updates)))
+    }
+    released
+}
+
+fn publisher_idle(to: PublisherPost) waits {
+    let (measured, done): (Sender[(u64, u64, u64)], Receiver[(u64, u64, u64)]) = channel.new(1u64)
+    result.unwrap(send_input(to, MeasurePublisher(take measured)))
+    let _ = result.unwrap(channel.receive(done))
+}
+
+fn release_ticket(to: PublisherPost, db: store.Db, ticket: Option[(u64, u64)]) waits {
+    let mut owed = no_owed()
+    if let Some((worker, id)) = ticket {
+        list.push(mut owed.progress, PublishRoute(worker, Confirmed(id)))
+    }
+    result.unwrap(send_input(to, Released(durable_release(RowsAt(store.snapshot(db)), take owed))))
+}
+
+// Worker 0 only answers calls, 1 and 2 watch the keys written, 3 watches a quiet key and 4 has
+// no session. Every run of three steps comes up, each against the state the runs before it left.
+@test
+fn releases_reach_only_the_workers_they_concern(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    let tables = result.unwrap(install_subs_data(mut db))
+    let mut values: List[u64] = list.new()
+    for key in 0u64 .. 5u64 {
+        set(mut db, tables.t, key, key * 8u64)
+        list.push(mut values, key)
+    }
+    let reg = result.unwrap(placed(keyed_views, 1048576u64))
+    let keyed = view_key(reg, 0u64)
+    let gate = view_key(reg, 1u64)
+    let (
+        take to,
+        take running,
+    ) = result
+        .unwrap(start_publisher_with_staging(
+        db,
+        true,
+        take reg,
+        arc.new(clone(tables)),
+        result.unwrap(mailbox(8u64, RowsOnly)),
+        tasks,
+        4194304u64,
+        None,
+        None,
+        None,
+    ))
+    let mut clients: List[core.Client[HeadToServe]] = list.new()
+    let mut workers: List[RoutedWorker] = list.new()
+    for _ in 0u64 .. 5u64 {
+        let (
+            client,
+            take inbox,
+        ): (
+            core.Client[HeadToServe],
+            Inbox[HeadToServe],
+        ) = result.unwrap(conn.new(16u64, bytes 262144u64))
+        list.push(mut clients, take client)
+        list.push(
+            mut workers,
+            RoutedWorker(
+                inbox: take inbox,
+                who: 0u64,
+                round: 0u64,
+                fence: std.http.ReleaseFence(prior: 0u64, latest: 0u64),
+                shown: map.new(),
+                granted: list.new(),
+                tickets: list.new(),
+            ),
+        )
+    }
+    result.unwrap(send_input(to, SetCrossServe(ReplyRoutes(workers: take clients))))
+    for worker in 1u64 .. 4u64 {
+        result
+            .unwrap(send_input(
+            to,
+            AttachCrossRow(
+                10u64 + worker,
+                worker,
+                Some(JoinSubscribe(
+                    sub: 1u32,
+                    generation: 1u64,
+                    input: keyed_input(keyed, int.narrow(worker)),
+                    plan: None,
+                )),
+            ),
+        ))
+    }
+    publisher_idle(to)
+    let mut version = store.version(store.snapshot(db))
+    for i in 0u64 .. 5u64 {
+        let _ = take_routed(mut workers[i], to, 10u64 + i, version)
+        if i >= 1u64 && i < 4u64 {
+            assert(option.copied(map.get(workers[i].shown, 1u32)) == Some(i))
+        }
+    }
+
+    let steps: List[
+        RouteStep,
+    ] = [CallFirst, WriteOne, WriteOneUnseen, WriteTwo, RewatchTwo, CallSecondWritingOne]
+    let mut watching = false
+    let mut generation = 1u64
+    let mut calls: List[List[u64]] = [list.new(), list.new(), list.new(), list.new(), list.new()]
+    let mut stamp = 100u64
+    for a in steps {
+        for b in steps {
+            for c in steps {
+                for step in [a, b, c] {
+                    stamp += 1u64
+                    let mut fenced: List[u64] = list.new()
+                    let mut concerned = [false, false, false, false, false]
+                    match step {
+                        CallFirst => {
+                            set(mut db, tables.t, 0u64, stamp * 8u64)
+                            list.push(mut calls[0u64], stamp)
+                            release_ticket(to, db, Some((0u64, stamp)))
+                            concerned[0u64] = true
+                        },
+                        WriteOne => {
+                            set(mut db, tables.t, 1u64, stamp * 8u64)
+                            values[1u64] = stamp
+                            fenced = [1u64]
+                            release_ticket(to, db, None)
+                            concerned[1u64] = true
+                        },
+                        WriteOneUnseen => {
+                            set(mut db, tables.t, 1u64, values[1u64] * 8u64 + 1u64 + stamp % 7u64)
+                            release_ticket(to, db, None)
+                            fenced = [1u64]
+                            concerned[1u64] = true
+                        },
+                        WriteTwo => {
+                            set(mut db, tables.t, 2u64, stamp * 8u64)
+                            values[2u64] = stamp
+                            fenced = if watching {
+                                [1u64, 2u64]
+                            } else {
+                                [2u64]
+                            }
+                            release_ticket(to, db, None)
+                            concerned[1u64] = watching
+                            concerned[2u64] = true
+                        },
+                        RewatchTwo => {
+                            watching = !watching
+                            if watching {
+                                generation += 1u64
+                                result
+                                    .unwrap(send_input(
+                                    to,
+                                    WireSubscribed(
+                                        workers[1u64].who,
+                                        2u32,
+                                        generation,
+                                        keyed_input(keyed, 2u32),
+                                    ),
+                                ))
+                                concerned[1u64] = true
+                            } else {
+                                result.unwrap(send_input(to, Unsubscribed(workers[1u64].who, 2u32)))
+                                let _ = map.remove(mut workers[1u64].shown, 2u32)
+                            }
+                        },
+                        CallSecondWritingOne => {
+                            set(mut db, tables.t, 1u64, stamp * 8u64)
+                            values[1u64] = stamp
+                            fenced = [1u64]
+                            list.push(mut calls[2u64], stamp)
+                            release_ticket(to, db, Some((2u64, stamp)))
+                            concerned[1u64] = true
+                            concerned[2u64] = true
+                        },
+                    }
+                    publisher_idle(to)
+                    version = store.version(store.snapshot(db))
+                    for i in 0u64 .. 5u64 {
+                        if take_routed(mut workers[i], to, 10u64 + i, version) != concerned[i] {
+                            return Error("worker \(i) got the wrong releases at step \(stamp)")
+                        }
+                    }
+                    // Nothing read before the write may leave the worker any more.
+                    for i in fenced {
+                        assert(
+                            !std.http.release_passes(
+                                workers[i].round,
+                                workers[i].fence,
+                                version - 1u64,
+                            ),
+                        )
+                    }
+                    assert(option.copied(map.get(workers[1u64].shown, 1u32)) == Some(values[1u64]))
+                    assert(option.copied(map.get(workers[2u64].shown, 1u32)) == Some(values[2u64]))
+                    if watching {
+                        assert(
+                            option.copied(map.get(workers[1u64].shown, 2u32)) == Some(values[2u64]),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64 .. 5u64 {
+        assert(workers[i].tickets == calls[i])
+    }
+
+    // The two workers passed over all along take up at the current round.
+    set(mut db, tables.t, 3u64, stamp * 8u64)
+    release_ticket(to, db, None)
+    publisher_idle(to)
+    version = store.version(store.snapshot(db))
+    assert(take_routed(mut workers[3u64], to, 13u64, version))
+    assert(workers[3u64].round == version)
+    assert(option.copied(map.get(workers[3u64].shown, 1u32)) == Some(stamp))
+    result
+        .unwrap(send_input(
+        to,
+        AttachCrossRow(
+            14u64,
+            4u64,
+            Some(JoinSubscribe(
+                sub: 1u32,
+                generation: 1u64,
+                input: keyed_input(keyed, 4u32),
+                plan: None,
+            )),
+        ),
+    ))
+    publisher_idle(to)
+    assert(take_routed(mut workers[4u64], to, 14u64, version))
+    assert(option.copied(map.get(workers[4u64].shown, 1u32)) == Some(4u64))
+
+    // Leaving a room is no release and sends no image, but the worker must lose the grant.
+    let mut gated = keyed_input(gate, 0u32)
+    gated
+        .grants = Some(RoomGrants(
+        remote: None,
+        members: 4u64,
+        root: latest.new(arc.new(empty_room_grants(4u64))),
+        hooks: room_hooks,
+    ))
+    let who = workers[4u64].who
+    result.unwrap(send_input(to, WireSubscribed(who, GATE_SUB, 1u64, take gated)))
+    publisher_idle(to)
+    assert(take_routed(mut workers[4u64], to, 14u64, version))
+    assert(workers[4u64].granted == [GATE_SUB])
+    result.unwrap(send_input(to, Unsubscribed(who, GATE_SUB)))
+    publisher_idle(to)
+    assert(take_routed(mut workers[4u64], to, 14u64, version))
+    assert(list.is_empty(workers[4u64].granted))
+
+    result.unwrap(send_input(to, Halt))
+    result.unwrap(task.join(take running))
     result.unwrap(store.close(take db))
     Ok(())
 }
