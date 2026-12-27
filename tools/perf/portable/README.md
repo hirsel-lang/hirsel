@@ -151,6 +151,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [Flex layout](workloads/flex-layout/) | Full layout and root width changes at two nesting depths against Yoga |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
 | `join-index` | Out-of-L3 (>170 MiB RSS) hash join (`Map` and 16-lane SWAR/SIMD SwissTable), mutable ordered B-tree index, and multi-level LSM-BTree with tombstones and k-way compaction against canonical native Rust and C peers |
+| [`bigint`](workloads/bigint/README.md) | Integer arithmetic, modular powers and decimal text of `hirsel.ai/bigint` from 64 to 4,096 bits against libtommath |
 | [`joint-palette`](workloads/joint-palette/README.md) | Model matrices from skeleton local poses, for one rig, crowds and a large hierarchy, against ozz-animation |
 | [`masked-occlusion`](workloads/masked-occlusion/README.md) | Occluder triangles drawn into a masked depth buffer and rectangles tested against it, against Intel's Masked Occlusion Culling |
 | `regex` | Lazy DFA, capture, backtracking and public regex searches against regex-automata and PCRE2 |
