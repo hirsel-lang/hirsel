@@ -1250,6 +1250,7 @@ A standalone executable holds one policy record, which states the rules it was b
 The compiler writes the record and the startup configuration from the same checked grants.
 The runtime does not read the record. A reader describes a binary with it, without running
 the binary or resolving any resource. The record makes no claim that a binary is genuine.
+A program assembled from a recipe that has no grants and needs no runtime carries no record.
 
 **Placement.** A Linux executable has one non-allocated `SHT_NOTE` section named
 `.note.hirsel.policy` with 4-byte alignment. It holds one note of owner `Hirsel` (name size 7
@@ -1273,7 +1274,8 @@ without padding.
 | grants | for each grant: origin, name, scope |
 | digest | the 32-byte SHA-256 of every preceding byte |
 
-A grant's *origin* is 1 for a build option and 2 for a declaration of the application root.
+A grant's *origin* is 1 for a build option, 2 for a declaration of the application root and 3
+for a grant that a recipe publishes. A recipe does not say which of the first two it was.
 Its *name* and *scope* are strings, the canonical grant text on each side of `=`. The scope is
 empty for a grant without one. Environment rules, directory roots, network rules and resolver
 rules are the scopes of the `Env`, `Dir`, `Net` and `Resolve` grants. Grants ascend by the
@@ -1293,6 +1295,9 @@ Some scopes differ from the text of the grant:
   [whoever starts the program](tls.md#tls-5-secrets) can give it one.
 - The `Resolve` rules of a `Net` grant are the patterns of a `Resolve` row, joined by `;`.
 - `DirView` is the rights, joined by `,`, then a space and the path.
+- A recipe does not publish parameter names, so an executable assembled from one names its
+  `Secret:NAME` and `Cred:NAME` grants `Secret` and `Cred`. A foreign interface is `Foreign`
+  with the interface as its scope.
 
 A disclosure rule ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is a row with the name
 `Disclose`, origin 1 and the rule's text as its scope. Its origin is the build because only the

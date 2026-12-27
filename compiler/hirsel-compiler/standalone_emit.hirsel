@@ -729,13 +729,7 @@ fn fill_shell(
         None => None,
     }
     let need_unwind = !list.is_empty(prog.unwind) || option.is_some(prior)
-    let need_ro = need_rela || need_unwind || option.is_some(debug)
-    let appended_loads: u64 = if need_ro {
-        2
-    } else {
-        1
-    }
-    let new_phnum = list.len(elf.programs) + appended_loads
+    let new_phnum = list.len(elf.programs) + int.widen(APPENDED_LOADS)
     let table_len = new_phnum * PHENT
     if table_len > MAX_PHDR_BYTES {
         return Error(GeometryOverflow)
@@ -782,11 +776,16 @@ fn fill_shell(
     // Keep .symtab and its strings in the pinned shell prefix. Only the
     // section names grow, followed by the eight-byte-aligned section table.
     let shstr_old = elf.sections[elf.shstrndx]
-    let trailer = shstr_old.size
+    let mut trailer = shstr_old.size
         + string.byte_len(".text.hirsel")
         + 1
         + 7
         + (list.len(elf.sections) + 1) * SHENT
+        + page
+        + build_note_room(elf, shell_bytes)
+    for i in 0u64 .. list.len(prog.notes) {
+        trailer += note_room(list.len(prog.notes[i].bytes), prog.notes[i].name)
+    }
     // The unwind and debug tables come after the code. A list that grows for them would hold the
     // image twice, so they get as much room again; what is never written takes no memory.
     let tables = if option.is_some(debug) || !list.is_empty(prog.unwind) {
@@ -1119,109 +1118,100 @@ fn fill_shell(
         None => [],
     }
     let mut tail: Bytes = []
-    let mut base = debug_end
     let mut rela_moved: Option[ByteRange] = None
     let mut unwind_data: Option[ByteRange] = None
     let mut unwind_hdr: Option[ByteRange] = None
     let mut checked: Option[WrittenFrames] = None
-    let mut note: Option[BuildNote] = None
-    let mut ro_start = 0u64
-    let mut meta_end = 0u64
-    if need_ro {
-        let Some(aligned) = page_ceil(debug_end, page) else {
-            return Error(GeometryOverflow)
+    let Some(ro_start) = page_ceil(debug_end, page) else {
+        return Error(GeometryOverflow)
+    }
+    let mut base = ro_start
+    if need_rela {
+        pad_zero(mut tail, 8)
+        let rela_sec = elf.sections[elf.rela_index]
+        let rela_start = base + list.len(tail)
+        let relative = target_relative(arch)
+        let old_count = rela_sec.size / RELA_SIZE
+        let mut lead = 0u64
+        while lead < old_count
+            && u64_le(shell_bytes, rela_sec.offset + lead * RELA_SIZE + 8) == relative {
+            lead += 1
         }
-        base = aligned
-        ro_start = base
-        if need_rela {
-            pad_zero(mut tail, 8)
-            let rela_sec = elf.sections[elf.rela_index]
-            let rela_start = base + list.len(tail)
-            let relative = target_relative(arch)
-            let old_count = rela_sec.size / RELA_SIZE
-            let mut lead = 0u64
-            while lead < old_count
-                && u64_le(shell_bytes, rela_sec.offset + lead * RELA_SIZE + 8) == relative {
-                lead += 1
+        ir.put_bytes(
+            mut tail,
+            ir.slice_list(shell_bytes, rela_sec.offset, rela_sec.offset + lead * RELA_SIZE),
+        )
+        for i in 0u64 .. list.len(added_sites) {
+            let Some(addend) = added_addends[i] else {
+                continue
             }
-            ir.put_bytes(
+            ir.put_word_le(mut tail, added_sites[i].start)
+            ir.put_word_le(mut tail, relative)
+            ir.put_word_le(mut tail, addend)
+        }
+        ir.put_bytes(
+            mut tail,
+            ir.slice_list(
+                shell_bytes,
+                rela_sec.offset + lead * RELA_SIZE,
+                rela_sec.offset + rela_sec.size,
+            ),
+        )
+        let rela_len = base + list.len(tail) - rela_start
+        set_u64_le(mut out, elf.rela_at, rela_start)
+        set_u64_le(mut out, elf.rela_size_at, rela_len)
+        rela_moved = Some(ByteRange(start: rela_start, len: rela_len))
+    }
+    if need_unwind {
+        let mut dirty: List[(u64, u64, u64)] = []
+        pad_zero(mut tail, 8)
+        let (
+            ud,
+            uh,
+        ) = if let Some(
+            kept,
+        ) = prior && kept.exact
+            && kept.text == t
+            && kept.data.start == base + list.len(tail)
+            && option.is_some(pages)
+            && kept.header.start + kept.header.len <= list.len(out) {
+            // Both sections already occupy their final bytes. Resume
+            // the tail at an aligned base so its relative pads agree.
+            patch_bytes(mut out, mut edits, base, tail)
+            let end = kept.header.start + kept.header.len
+            base = end - end % 8
+            tail = ir.dup(ir.slice_list(out, base, end))
+            (kept.data, kept.header)
+        } else {
+            write_unwind(
+                arch,
+                elf,
+                shell_bytes,
                 mut tail,
-                ir.slice_list(shell_bytes, rela_sec.offset, rela_sec.offset + lead * RELA_SIZE),
-            )
-            for i in 0u64 .. list.len(added_sites) {
-                let Some(addend) = added_addends[i] else {
-                    continue
-                }
-                ir.put_word_le(mut tail, added_sites[i].start)
-                ir.put_word_le(mut tail, relative)
-                ir.put_word_le(mut tail, addend)
-            }
-            ir.put_bytes(
-                mut tail,
-                ir.slice_list(
-                    shell_bytes,
-                    rela_sec.offset + lead * RELA_SIZE,
-                    rela_sec.offset + rela_sec.size,
-                ),
-            )
-            let rela_len = base + list.len(tail) - rela_start
-            set_u64_le(mut out, elf.rela_at, rela_start)
-            set_u64_le(mut out, elf.rela_size_at, rela_len)
-            rela_moved = Some(ByteRange(start: rela_start, len: rela_len))
+                base,
+                t,
+                text_len,
+                prog.unwind,
+                prior,
+                mut dirty,
+            )?
         }
-        if need_unwind {
-            let mut dirty: List[(u64, u64, u64)] = []
-            pad_zero(mut tail, 8)
-            let (
-                ud,
-                uh,
-            ) = if let Some(
-                kept,
-            ) = prior && kept.exact
-                && kept.text == t
-                && kept.data.start == base + list.len(tail)
-                && option.is_some(pages)
-                && kept.header.start + kept.header.len <= list.len(out) {
-                // Both sections already occupy their final bytes. Resume
-                // the tail at an aligned base so its relative pads agree.
-                patch_bytes(mut out, mut edits, base, tail)
-                let end = kept.header.start + kept.header.len
-                base = end - end % 8
-                tail = ir.dup(ir.slice_list(out, base, end))
-                (kept.data, kept.header)
-            } else {
-                write_unwind(
-                    arch,
-                    elf,
-                    shell_bytes,
-                    mut tail,
-                    base,
-                    t,
-                    text_len,
-                    prog.unwind,
-                    prior,
-                    mut dirty,
-                )?
-            }
-            if option.is_some(prior) {
-                checked = Some(WrittenFrames(
-                    text: t,
-                    text_len: text_len,
-                    data: ud,
-                    header: uh,
-                    dirty: take dirty,
-                ))
-            }
-            unwind_data = Some(ud)
-            unwind_hdr = Some(uh)
+        if option.is_some(prior) {
+            checked = Some(WrittenFrames(
+                text: t,
+                text_len: text_len,
+                data: ud,
+                header: uh,
+                dirty: take dirty,
+            ))
         }
-        if option.is_some(debug) {
-            note = Some(put_build_note(elf, shell_bytes, base, mut tail))
-        }
-        meta_end = base + list.len(tail)
-        if meta_end > reach {
-            return Error(GeometryOverflow)
-        }
+        unwind_data = Some(ud)
+        unwind_hdr = Some(uh)
+    }
+    let note = put_build_note(elf, shell_bytes, base, mut tail)
+    let meta_end = base + list.len(tail)
+    if meta_end > reach {
+        return Error(GeometryOverflow)
     }
 
     let mut dynamic: Option[ByteRange] = None
@@ -1272,15 +1262,13 @@ fn fill_shell(
                 p.memory_size = uh.len
                 programs[i] = p
             }
-        } else if let Some(bn) = view note {
-            if bn.program == Some(i) {
-                p.offset = bn.region.start
-                p.address = bn.region.start
-                p.physical = bn.region.start
-                p.file_size = bn.region.len
-                p.memory_size = bn.region.len
-                programs[i] = p
-            }
+        } else if note.program == Some(i) {
+            p.offset = note.region.start
+            p.address = note.region.start
+            p.physical = note.region.start
+            p.file_size = note.region.len
+            p.memory_size = note.region.len
+            programs[i] = p
         }
     }
     ir.push(
@@ -1296,21 +1284,19 @@ fn fill_shell(
             align: page,
         ),
     )
-    if need_ro {
-        ir.push(
-            mut programs,
-            ProgramHeader(
-                kind: PT_LOAD,
-                flags: PF_R,
-                offset: ro_start,
-                address: ro_start,
-                physical: ro_start,
-                file_size: meta_end - ro_start,
-                memory_size: meta_end - ro_start,
-                align: page,
-            ),
-        )
-    }
+    ir.push(
+        mut programs,
+        ProgramHeader(
+            kind: PT_LOAD,
+            flags: PF_R,
+            offset: ro_start,
+            address: ro_start,
+            physical: ro_start,
+            file_size: meta_end - ro_start,
+            memory_size: meta_end - ro_start,
+            align: page,
+        ),
+    )
     for i in 0u64 .. list.len(programs) {
         ph_write(mut out, start + i * PHENT, programs[i])
     }
@@ -1450,11 +1436,6 @@ fn fill_shell(
         }
     }
 
-    if !need_ro {
-        let rem = debug_end % 8
-        base -= rem
-        ir.put_bytes(mut tail, ir.slice_list(out, base, debug_end))
-    }
     for i in 0u64 .. list.len(prog.notes) {
         pad_zero(mut tail, 4)
         let note_at = base + list.len(tail)
@@ -1478,9 +1459,7 @@ fn fill_shell(
         )
     }
 
-    if option.is_some(view debug) {
-        append_debug(mut shstr, mut sections, debug_spans, note)?
-    }
+    append_debug(mut shstr, mut sections, debug_spans, Some(note))?
 
     if !list.is_empty(functions) {
         let Some(code): Option[u16] = int.try_narrow(code_index) else {
@@ -1522,9 +1501,7 @@ fn fill_shell(
         sh_push(mut tail, sections[i])
     }
 
-    if ro_start > debug_end {
-        patch_zeros(mut out, mut edits, debug_end, ro_start)
-    }
+    patch_zeros(mut out, mut edits, debug_end, ro_start)
     patch_bytes(mut out, mut edits, base, tail)
     ir.truncate(mut out, base + list.len(tail))
 
@@ -1542,17 +1519,11 @@ fn fill_shell(
     if list.len(out) > pin.output_limit {
         return Error(OutputLimit)
     }
-    let next = if let Some(bn) = view note {
-        Some(stamp_build_id(mut out, bn.id_at, pages, edits))
+    let next = stamp_build_id(mut out, note.id_at, pages, edits)
+    let digest = if saving {
+        ir.dup(next.root)
     } else {
-        None
-    }
-    let digest = if !saving {
         []
-    } else if let Some(cur) = view next {
-        ir.dup(cur.root)
-    } else {
-        sha256_bytes(out)
     }
     verify_image(
         shell_bytes,
@@ -1578,7 +1549,7 @@ fn fill_shell(
         data: native.Region(off: data_file, len: prefix_data, vaddr: d),
         spans: take spans,
     )
-    Ok((take out, take digest, take next, take placed))
+    Ok((take out, take digest, Some(take next), take placed))
 }
 
 fn in_ranges(rs: List[ByteRange], at: u64) -> bool {
