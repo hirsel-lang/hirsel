@@ -490,6 +490,59 @@ fn field_bool(obj: std.json.Json, key: String) -> Option[bool] {
     std.json.as_bool(v)
 }
 
+fn field_is_null(obj: std.json.Json, key: String) -> bool {
+    match std.json.field(obj, key) {
+        Some(Null) => true,
+        _ => false,
+    }
+}
+
+fn row_refusal_marker(row: std.json.Json) -> bool {
+    let source = option.unwrap_or(field_text(row, "source"), string.new())
+    if source == "refused" || source == "checked" {
+        return true
+    }
+    if field_bool(row, "refusal") == Some(true) || field_bool(row, "not_run") == Some(true) {
+        return true
+    }
+    let Some(failure) = std.json.field(row, "failure") else {
+        return false
+    }
+    field_text(failure, "kind") == Some("prepare_refused")
+}
+
+fn row_failure_reason(row: std.json.Json, fallback: String) -> String {
+    if let Some(failure) = std.json.field(row, "failure") {
+        let kind = field_text(failure, "kind")
+        let detail = field_text(failure, "detail")
+        match (kind, detail) {
+            (Some(k), Some(d)) => return "\(k): \(d)",
+            (Some(k), None) => return k,
+            (None, Some(d)) => return d,
+            _ => {},
+        }
+    }
+    for key in ["error", "reason", "message", "outcome", "state", "diagnostics", "stderr"] {
+        let Some(value) = std.json.field(row, key) else {
+            continue
+        }
+        if let Some(text) = std.json.as_text(value) {
+            if text != "" {
+                return string.from(text)
+            }
+        }
+        if key == "error" {
+            if let Some(message) = field_text(value, "message") {
+                return message
+            }
+            if let Some(code) = field_text(value, "code") {
+                return code
+            }
+        }
+    }
+    clone(fallback)
+}
+
 fn report_error_detail(doc: std.json.Json) -> Option[String] {
     let err_obj = std.json.field(doc, "error")?
     if let Some(msg) = field_text(err_obj, "message") {
@@ -980,11 +1033,25 @@ pub fn extract_replays_from_report_json(
             let Some(def) = field_text(row, "definition") else {
                 return Error("test entry missing definition")
             }
-            let timed_out = option.unwrap_or(field_bool(row, "timed_out"), false)
+            let source = option.unwrap_or(field_text(row, "source"), string.from("executed"))
+            if source == "cached" {
+                continue
+            }
+            let refusal = row_refusal_marker(row)
             let status_opt = field_u64(row, "status")
+            if !refusal && option.is_none(status_opt) {
+                return Error("test entry \(def) missing integer status")
+            }
+            if refusal
+                && option.is_some(std.json.field(row, "status"))
+                && !field_is_null(row, "status")
+                && option.is_none(status_opt) {
+                return Error("test entry \(def) has non-integer status")
+            }
+            let timed_out = option.unwrap_or(field_bool(row, "timed_out"), false)
             let passed = match field_bool(row, "passed") {
                 Some(p) => p,
-                None => !timed_out && status_opt == Some(0u64),
+                None => !refusal && !timed_out && status_opt == Some(0u64),
             }
             let failed_row = !passed
                 || timed_out
@@ -997,7 +1064,9 @@ pub fn extract_replays_from_report_json(
                 Some(sim_obj) => field_text(sim_obj, "replay"),
                 None => None,
             }
-            let reason = if timed_out {
+            let reason = if refusal {
+                row_failure_reason(row, string.from("test refused"))
+            } else if timed_out {
                 string.from("execution timed out")
             } else if let Some(stderr_s) = field_text(row, "stderr") {
                 let first = string.from(string.trim(stderr_s))
@@ -1016,18 +1085,26 @@ pub fn extract_replays_from_report_json(
                     None => None,
                 },
             }
-            let cmd = build_replay_command(def, seed, default_package, default_grants, eff_corpus)
-            push_unique_replay(
-                mut out,
-                ReplayReceipt(
-                    law: clone(def),
-                    seed: seed,
-                    timed_out: timed_out,
-                    command: take cmd,
-                    replay_token: take token,
-                    reason: take reason,
-                ),
-            )
+            if option.is_some(field_u64(row, "seed")) {
+                let cmd = build_replay_command(
+                    def,
+                    seed,
+                    default_package,
+                    default_grants,
+                    eff_corpus,
+                )
+                push_unique_replay(
+                    mut out,
+                    ReplayReceipt(
+                        law: clone(def),
+                        seed: seed,
+                        timed_out: timed_out,
+                        command: take cmd,
+                        replay_token: take token,
+                        reason: take reason,
+                    ),
+                )
+            }
         }
     }
     Ok(out)
@@ -1094,34 +1171,49 @@ pub fn convert_reports(commit: String, reports: List[String]) -> Result[Converte
                 let Some(def) = field_text(row, "definition") else {
                     return Error("test entry missing definition")
                 }
-                let Some(seed_v) = std.json.field(row, "seed") else {
-                    return Error("test entry \(def) missing seed")
+                let refusal = row_refusal_marker(row)
+                let seed_opt = field_u64(row, "seed")
+                let seed = option.unwrap_or(seed_opt, 0u64)
+                if !refusal && option.is_none(seed_opt) {
+                    return Error("test entry \(def) missing integer seed")
                 }
-                let Some(seed) = std.json.as_u64(seed_v) else {
-                    return Error("test entry \(def) has non-integer seed")
+                let status_opt = field_u64(row, "status")
+                if !refusal && option.is_none(status_opt) {
+                    return Error("test entry \(def) missing integer status")
                 }
-                let Some(status_v) = std.json.field(row, "status") else {
-                    return Error("test entry \(def) missing status")
-                }
-                let Some(status) = std.json.as_u64(status_v) else {
+                if refusal
+                    && option.is_some(std.json.field(row, "status"))
+                    && !field_is_null(row, "status")
+                    && option.is_none(status_opt) {
                     return Error("test entry \(def) has non-integer status")
                 }
+                let status = option.unwrap_or(status_opt, 1u64)
                 let stdout_s = option.unwrap_or(field_text(row, "stdout"), string.new())
                 let stderr_s = option.unwrap_or(field_text(row, "stderr"), string.new())
+                let stderr_json = if refusal && string.is_empty(string.trim(stderr_s)) {
+                    row_failure_reason(row, string.from("test refused"))
+                } else {
+                    clone(stderr_s)
+                }
                 let timed_out = match std.json.field(row, "timed_out") {
                     Some(v) => option.unwrap_or(std.json.as_bool(v), false),
                     None => false,
                 }
                 let passed = match field_bool(row, "passed") {
                     Some(p) => p,
-                    None => !timed_out && status == 0u64,
+                    None => !refusal && !timed_out && status == 0u64,
                 }
                 if option.is_some(field_text(row, "property_corpus")) {
                     prop_cases = prop_cases + 1u64
                 }
                 executed = executed + 1u64
-                seeds_run = seeds_run + 1u64
-                let expected_canary_red = def == CANARY && (seed % 2u64 == 1u64) && !timed_out
+                if option.is_some(seed_opt) {
+                    seeds_run = seeds_run + 1u64
+                }
+                let expected_canary_red = def == CANARY
+                    && (seed % 2u64 == 1u64)
+                    && !timed_out
+                    && !refusal
                 if timed_out {
                     timed_out_n = timed_out_n + 1u64
                 } else if !passed || status != 0u64 {
@@ -1137,24 +1229,28 @@ pub fn convert_reports(commit: String, reports: List[String]) -> Result[Converte
                         None => None,
                     }
                     let cmd = build_replay_command(def, seed, None, list.new(), None)
-                    let reason = if timed_out {
+                    let reason = if refusal {
+                        row_failure_reason(row, string.from("test refused"))
+                    } else if timed_out {
                         string.from("execution timed out")
                     } else if !string.is_empty(string.trim(stderr_s)) {
                         string.from(string.trim(stderr_s))
                     } else {
                         "exit status \(status)"
                     }
-                    push_unique_replay(
-                        mut replays,
-                        ReplayReceipt(
-                            law: clone(def),
-                            seed: seed,
-                            timed_out: timed_out,
-                            command: take cmd,
-                            replay_token: take token,
-                            reason: take reason,
-                        ),
-                    )
+                    if option.is_some(seed_opt) {
+                        push_unique_replay(
+                            mut replays,
+                            ReplayReceipt(
+                                law: clone(def),
+                                seed: seed,
+                                timed_out: timed_out,
+                                command: take cmd,
+                                replay_token: take token,
+                                reason: take reason,
+                            ),
+                        )
+                    }
                 }
                 if !list.contains(laws, def) {
                     list.push(mut laws, clone(def))
@@ -1166,7 +1262,7 @@ pub fn convert_reports(commit: String, reports: List[String]) -> Result[Converte
                 string.push(mut jsonl, ",\"seed\":\(seed),\"status\":\(status),\"stdout\":")
                 push_json_string(mut jsonl, stdout_s)
                 string.push(mut jsonl, ",\"stderr\":")
-                push_json_string(mut jsonl, stderr_s)
+                push_json_string(mut jsonl, stderr_json)
                 if timed_out {
                     string.push(mut jsonl, ",\"timed_out\":true")
                 }
@@ -1335,21 +1431,33 @@ pub fn build_shard_receipt(
                     continue
                 }
                 let source = option.unwrap_or(field_text(row, "source"), string.from("executed"))
-                let timed_out = option.unwrap_or(field_bool(row, "timed_out"), false)
+                if source == "cached" {
+                    continue
+                }
+                let refusal = row_refusal_marker(row)
                 let status_opt = field_u64(row, "status")
+                if !refusal && option.is_none(status_opt) {
+                    build_failed = true
+                    if option.is_none(build_error) {
+                        build_error = Some("test entry \(def) missing integer status")
+                    }
+                    continue
+                }
+                if refusal
+                    && option.is_some(std.json.field(row, "status"))
+                    && !field_is_null(row, "status")
+                    && option.is_none(status_opt) {
+                    build_failed = true
+                    if option.is_none(build_error) {
+                        build_error = Some("test entry \(def) has non-integer status")
+                    }
+                    continue
+                }
+                let timed_out = option.unwrap_or(field_bool(row, "timed_out"), false)
                 let seed_opt = field_u64(row, "seed")
                 let passed = match field_bool(row, "passed") {
                     Some(p) => p,
-                    None => !timed_out && status_opt == Some(0u64) && source != "refused",
-                }
-                if source == "refused" {
-                    build_failed = true
-                    if option.is_none(build_error) {
-                        build_error = Some("test refused: \(def)")
-                    }
-                }
-                if source == "cached" {
-                    continue
+                    None => !timed_out && status_opt == Some(0u64) && !refusal,
                 }
                 executed = executed + 1u64
                 if option.is_some(seed_opt) {
@@ -1359,7 +1467,10 @@ pub fn build_shard_receipt(
                     prop_cases = prop_cases + 1u64
                 }
                 let seed = option.unwrap_or(seed_opt, option.unwrap_or(valid_cfg.seed, 0u64))
-                let expected_canary_red = def == CANARY && (seed % 2u64 == 1u64) && !timed_out
+                let expected_canary_red = def == CANARY
+                    && (seed % 2u64 == 1u64)
+                    && !timed_out
+                    && !refusal
                 if timed_out {
                     timed_out_n = timed_out_n + 1u64
                 } else if !passed || (option.is_some(status_opt) && status_opt != Some(0u64)) {
@@ -1380,7 +1491,9 @@ pub fn build_shard_receipt(
                         None => None,
                     }
                     let stderr_s = option.unwrap_or(field_text(row, "stderr"), string.new())
-                    let reason = if timed_out {
+                    let reason = if refusal {
+                        row_failure_reason(row, string.from("test refused"))
+                    } else if timed_out {
                         string.from("execution timed out")
                     } else if !string.is_empty(string.trim(stderr_s)) {
                         string.from(string.trim(stderr_s))
@@ -1389,24 +1502,26 @@ pub fn build_shard_receipt(
                     } else {
                         string.from("failed")
                     }
-                    let cmd = build_replay_command(
-                        def,
-                        seed,
-                        default_package,
-                        default_grants,
-                        valid_cfg.property_corpus,
-                    )
-                    push_unique_replay(
-                        mut replays,
-                        ReplayReceipt(
-                            law: clone(def),
-                            seed: seed,
-                            timed_out: timed_out,
-                            command: take cmd,
-                            replay_token: take token,
-                            reason: take reason,
-                        ),
-                    )
+                    {
+                        let cmd = build_replay_command(
+                            def,
+                            seed,
+                            default_package,
+                            default_grants,
+                            valid_cfg.property_corpus,
+                        )
+                        push_unique_replay(
+                            mut replays,
+                            ReplayReceipt(
+                                law: clone(def),
+                                seed: seed,
+                                timed_out: timed_out,
+                                command: take cmd,
+                                replay_token: take token,
+                                reason: take reason,
+                            ),
+                        )
+                    }
                 }
             }
         }
