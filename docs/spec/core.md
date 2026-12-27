@@ -823,14 +823,22 @@ Outcome: success.
   which that name is not a valid path of one component (it holds a `/` or a NUL) gives
   `Denied`. On an error it creates nothing and appends nothing. `host.remove_tree(d, name)` removes such a directory without
   following symbolic links; on an error it may have removed part of the tree, and nothing
-  removed is restored. `host.rename(d, from, to)` gives the regular file `from` the name
-  `to`, both in the one `Dir` `d`, replacing a regular file at `to`. The final component of
-  either path is not followed as a symbolic link. It returns `NotFound` when `from` is
-  absent, and `Denied` when `from` is not a regular file or `to` names anything other than
-  a regular file; on an error it renames nothing. When both name the same file it succeeds
-  and changes nothing. Its atomicity is visibility only: an `open` of `to` finds the old
-  file or the new one, never neither, and `rename` makes nothing durable, so after a host
-  crash either name may hold the file unless a later `host.sync_dir(d)` returned `Ok(())`.
+  removed is restored. `host.rename(d, from, to)` gives the regular file or symbolic link
+  `from` the name `to`, both in the one `Dir` `d`, replacing an absent name, regular file or
+  symbolic link at `to`. The link itself is moved or replaced, and its target is never
+  followed, opened or changed. A directory or any other kind of entry at either final
+  component is `Denied`. The final component of either path is not followed as a symbolic
+  link. It returns `NotFound` when `from` is absent, and `Denied` when `from` is a directory
+  or other kind, or `to` names a directory or other kind. On an error it renames nothing.
+  When both names identify the same file or symbolic link it succeeds and changes nothing.
+  Native hosts inspect the final kinds before `renameat`; if a concurrent change wins that
+  check, the underlying descriptor-relative rename still never follows a final link or
+  leaves `d`, and POSIX rename semantics decide the changed entry's result. Its atomicity is
+  visibility only: an `open` of `to` finds the old entry or the new one, never neither, and
+  `rename` makes nothing durable, so after a host crash either name may hold the entry unless
+  a later `host.sync_dir(d)` returned `Ok(())`. The Windows runtime refuses a symlink or
+  reparse point at either final component because its confined adapter cannot provide this
+  link-moving contract.
   `host.rename_dir(d, from, to)` atomically moves the directory `from` to the absent name
   `to`, both strictly beneath the one `Dir` `d` (`renameat2` with `RENAME_NOREPLACE` on Linux,
   `renameatx_np` with `RENAME_EXCL` on Darwin), keeping its subtree intact. It never overwrites

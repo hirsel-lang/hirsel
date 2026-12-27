@@ -180,8 +180,8 @@ crash with them is an unknown outcome (core.md, sync barriers). The caller may c
 passes through from the host primitive that failed:
 
 - `NotReplaced(Denied)` when `d` is read-only (`host.read_only`) or when `name` exists and is
-  not a regular file. `host.rename` refuses a directory or a symbolic link at `to`, so a
-  symbolic link at `name` is refused, never replaced and never followed.
+  not a regular file or symbolic link. `host.rename` moves or replaces the final link itself,
+  never its target. A directory or other kind at either final component is refused.
 - `NotReplaced(NotFound)` cannot come from `name` itself, because replace creates it when
   it is absent.
 - `NotReplaced(Other(errno))` for, for example, `ENOSPC` or `EDQUOT` from the write or the

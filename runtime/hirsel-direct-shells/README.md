@@ -159,9 +159,11 @@ A local `Dir` also serves `host_op` 6 (mkdir), 7 (temporary directory), 8
 and 119 (temporary file), and `host_dir_entry` 14 (rename) and 214 (rename
 without replacing). Names may be nested. A symlink before the last component
 is followed while it stays below the `Dir` and is `Denied` when it leaves,
-which the kernel decides. Op 214 and the path form of 17 refuse every
-symlink. Listing and sync work on every view. The others return `Denied` on
-a read-only one. Removing a tree unlinks symlinks without following them.
+which the kernel decides. Op 14 moves or replaces a final regular file or
+symlink itself, with `CreateLink` required when its source is a symlink.
+Op 214 and the path form of 17 refuse every symlink. Listing and sync work on
+every view. The others return `Denied` on a read-only one. Removing a tree
+unlinks symlinks without following them.
 
 `host_op` 0 (open) and `host_stat` 46 take nested names under the same rule. Open also refuses a symlink as the last component, while stat describes
 the link itself. A read-only view opens files only for reading.

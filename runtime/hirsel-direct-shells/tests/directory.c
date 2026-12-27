@@ -1436,6 +1436,51 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     assert(buf.len == 10 && !memcmp(bytes, "../outside", 10));
     denied(hirsel_core_host_dir_entry(ctx, 83, links, &link, &buf, 0));
 
+    // Rename moves the link entry and never follows its target. A plain view may replace
+    // a destination link, while moving a source link still requires CreateLink.
+    Buffer target = {"rename-target", 13, 0}, source_link = {"source-link", 11, 0};
+    Buffer moved_link = {"moved-link", 10, 0}, file_over = {"file-over", 9, 0};
+    Buffer dest_link = {"dest-link", 9, 0}, source_file = {"source-file", 11, 0};
+    Buffer dest_file = {"dest-file", 9, 0}, source_two = {"source-two", 10, 0};
+    Buffer dest_two = {"dest-two", 8, 0}, dangling = {"dangling-link", 13, 0};
+    Buffer folder = {"link-folder", 11, 0}, folder_link = {"folder-link", 11, 0};
+    Buffer same_link = {"same-link", 9, 0}, unchanged = {"unchanged", 9, 0};
+    Buffer target_bytes = {"target-bytes", 12, 0};
+    Word target_file = ok(hirsel_core_host_op(ctx, 0, dir, &target, 4, 0));
+    ok(hirsel_core_host_op(ctx, 2, target_file, &target_bytes, 0, 0));
+    ok(hirsel_core_host_op(ctx, 3, target_file, NULL, 0, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 85, links, &source_link, &target, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 14, links, &source_link, &moved_link, 0));
+    assert(!entry_mode("source-link") && (entry_mode("moved-link") & S_IFMT) == S_IFLNK);
+    ok(hirsel_core_host_dir_entry(ctx, 85, links, &dest_link, &target, 0));
+    Word regular = ok(hirsel_core_host_op(ctx, 0, plain, &file_over, 4, 0));
+    ok(hirsel_core_host_op(ctx, 3, regular, NULL, 0, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 14, plain, &file_over, &dest_link, 0));
+    assert(!entry_mode("file-over") && (entry_mode("dest-link") & S_IFMT) == S_IFREG);
+    regular = ok(hirsel_core_host_op(ctx, 0, plain, &dest_file, 4, 0));
+    ok(hirsel_core_host_op(ctx, 3, regular, NULL, 0, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 85, links, &source_file, &target, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 14, links, &source_file, &dest_file, 0));
+    assert((entry_mode("dest-file") & S_IFMT) == S_IFLNK);
+    ok(hirsel_core_host_dir_entry(ctx, 85, links, &source_two, &target, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 85, links, &dest_two, &unchanged, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 14, links, &source_two, &dest_two, 0));
+    assert((entry_mode("dest-two") & S_IFMT) == S_IFLNK && !entry_mode("source-two"));
+    ok(hirsel_core_host_dir_entry(ctx, 85, links, &dangling, &unchanged, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 14, links, &dangling, &same_link, 0));
+    assert((entry_mode("same-link") & S_IFMT) == S_IFLNK && !entry_mode("dangling-link"));
+    ok(hirsel_core_host_op(ctx, 6, dir, &folder, 0, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 85, links, &folder_link, &folder, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 14, links, &folder_link, &source_link, 0));
+    assert((entry_mode("source-link") & S_IFMT) == S_IFLNK && entry_mode("link-folder") == (S_IFDIR | 0775));
+    ok(hirsel_core_host_dir_entry(ctx, 14, links, &source_link, &source_link, 0));
+    assert((entry_mode("source-link") & S_IFMT) == S_IFLNK);
+    denied(hirsel_core_host_dir_entry(ctx, 14, plain, &source_link, &moved_link, 0));
+    Word check = ok(hirsel_core_host_op(ctx, 0, dir, &target, 0, 0));
+    buf.len = 0;
+    assert(ok(hirsel_core_host_op(ctx, 1, check, &buf, 0, 0)) == 12 && !memcmp(bytes, "target-bytes", 12));
+    ok(hirsel_core_host_op(ctx, 3, check, NULL, 0, 0));
+
     ok(hirsel_core_host_op(ctx, 6, plain, &sub, 0, 0));
     ok(hirsel_core_host_op(ctx, 6, dir, &deep, 0, 0));
     assert(entry_mode("sub/deep") == (S_IFDIR | 0775));
@@ -1537,6 +1582,9 @@ static void launch_writable_views(void) {
         assert(!unlink(rel));
     }
     assert(!rmdir("many") && !unlink("door") && !unlink("link") && !unlink("kept"));
+    assert(!unlink("target") && !unlink("moved-link") && !unlink("dest-link") &&
+           !unlink("dest-file") && !unlink("dest-two") && !unlink("same-link") &&
+           !unlink("source-link") && !rmdir("folder"));
     assert(!rmdir("sub/moved") && !rmdir("sub") && !chdir("..") && !rmdir("root"));
     assert(!unlink("outside/safe") && !rmdir("outside") && !chdir("..") && !rmdir(tmp));
 }
