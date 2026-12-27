@@ -38,9 +38,11 @@ fn clear_payload(p: u64, n: u64) noalloc {
 }
 
 @private_kernel
-fn slab_block(ctx: u64, n: u64) -> u64 noalloc {
+fn slab_block(ctx: u64, n: u64, zero: bool) -> u64 noalloc {
     let slot = take_slot(ctx, n)
-    clear_payload(slot + bytes[BlockHeader], n)
+    if zero {
+        clear_payload(slot + bytes[BlockHeader], n)
+    }
     rt.store64(slot + rt.offset_of(BlockHeader, flags), 0)
     slot + bytes[BlockHeader]
 }
@@ -48,8 +50,8 @@ fn slab_block(ctx: u64, n: u64) -> u64 noalloc {
 // These carry the same header as a mapping of their own, so a crossing can
 // adopt them. Mappings start on a page. This base sits 16 bytes into a slot.
 @private_kernel
-fn medium_block(ctx: u64, n: u64, a: u64, obs: u64) -> u64 noalloc {
-    let base = slab_block(ctx, n + bytes[BlockHeader]) - rt.offset_of(ExtendedBlockHeader, block)
+fn medium_block(ctx: u64, n: u64, a: u64, obs: u64, zero: bool) -> u64 noalloc {
+    let base = slab_block(ctx, n + bytes[BlockHeader], zero) - rt.offset_of(ExtendedBlockHeader, block)
     describe_block(base, base + bytes[ExtendedBlockHeader], n, a, obs)
     base + bytes[ExtendedBlockHeader]
 }
@@ -64,12 +66,12 @@ fn describe_block(base: u64, p: u64, n: u64, a: u64, obs: u64) noalloc {
 }
 
 @private_kernel
-fn large_block(n: u64, a: u64, obs: u64) -> u64 noalloc {
+fn large_block(n: u64, a: u64, obs: u64, zero: bool) -> u64 noalloc {
     if a == 0 || a > 0x4000000000000000 || n > 0x7fffffffffffffcf - a {
         stop_memory()
     }
     let size = n + a + bytes[ExtendedBlockHeader]
-    let base = acquire_pages(bound_root(), size)
+    let base = acquire_pages(bound_root(), size, zero)
     if obs != 0 {
         retain_extent(obs, page_extent(size))
     }
@@ -80,7 +82,7 @@ fn large_block(n: u64, a: u64, obs: u64) -> u64 noalloc {
 
 @private_kernel
 fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
-    block_fp(ctx, payer, n, a, charge, rt.frame_pointer())
+    block_fp(ctx, payer, n, a, charge, rt.frame_pointer(), true)
 }
 
 // The classes over 224 bytes. Over 512, a slot holds a mapping's header too.
@@ -92,6 +94,7 @@ fn alloc_wide(
     charge: u64,
     overflow: bool,
     fp: u64,
+    zero: bool,
 ) -> Allocation noalloc {
     let p = if n > 224 && n <= 4096 && a != 0 && a <= 32 && !overflow {
         take_charge(ctx, charge)
@@ -120,17 +123,19 @@ fn alloc_wide(
         header.charge = charge
         header.payer = p
         trace_block(ctx, ptr, n)
-        clear_payload(ptr, n)
+        if zero {
+            clear_payload(ptr, n)
+        }
         Allocation(ptr: ptr, requested: 0, available: 0)
     } else {
-        alloc_fp(ctx, n, a, charge, overflow, fp)
+        alloc_fp(ctx, n, a, charge, overflow, fp, zero)
     }
 }
 
 // A miss leaves both the active slab and the payer unchanged. Keep the
 // local list on CL0 and the x86-64 leaf helpers within the inliner budget.
 @private_kernel
-pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
+fn alloc_small_mode(ctx: u64, n: u64, charge: u64, zero: bool) -> u64 noalloc {
     let p = rt.load64(ctx + rt.offset_of(DirectContext, payer))
     let mut slot = 0
     if n <= 512
@@ -187,26 +192,33 @@ pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
         }
         slot = slot + bytes[BlockHeader]
         trace_block(ctx, slot, n)
-        if n <= 32 {
-            rt.zero(slot, 32)
-        } else if n <= 64 {
-            rt.zero(slot, 64)
-        } else {
-            let mut at = 0
-            while at + 96 < n {
-                rt.zero(slot + at, 128)
-                at = at + 128
-            }
-            if at + 32 < n {
-                rt.zero(slot + at, 64)
-                at = at + 64
-            }
-            if at < n {
-                rt.zero(slot + at, 32)
+        if zero {
+            if n <= 32 {
+                rt.zero(slot, 32)
+            } else if n <= 64 {
+                rt.zero(slot, 64)
+            } else {
+                let mut at = 0
+                while at + 96 < n {
+                    rt.zero(slot + at, 128)
+                    at = at + 128
+                }
+                if at + 32 < n {
+                    rt.zero(slot + at, 64)
+                    at = at + 64
+                }
+                if at < n {
+                    rt.zero(slot + at, 32)
+                }
             }
         }
     }
     slot
+}
+
+@private_kernel
+pub fn hirsel_core_alloc_small(ctx: u64, n: u64, charge: u64) -> u64 noalloc {
+    alloc_small_mode(ctx, n, charge, true)
 }
 
 @private_kernel
@@ -220,22 +232,22 @@ pub fn hirsel_core_alloc(
     kind: u8,
 ) -> Allocation noalloc {
     let ptr = if n <= 512 && a <= 32 && !overflow && (a != 0 || n <= 224) {
-        hirsel_core_alloc_small(ctx, n, charge)
+        alloc_small_mode(ctx, n, charge, true)
     } else {
         0
     }
     if ptr != 0 {
         Allocation(ptr: ptr, requested: 0, available: 0)
     } else {
-        alloc_wide(ctx, n, a, charge, overflow, rt.frame_pointer())
+        alloc_wide(ctx, n, a, charge, overflow, rt.frame_pointer(), true)
     }
 }
 
 @private_kernel
-fn alloc_fp(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, fp: u64) -> Allocation noalloc {
+fn alloc_fp(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, fp: u64, zero: bool) -> Allocation noalloc {
     let p = rt.borrow(DirectContext, ctx).payer
     if admit_charge(ctx, p, charge, overflow, 0) {
-        Allocation(ptr: block_fp(ctx, p, n, a, charge, fp), requested: 0, available: 0)
+        Allocation(ptr: block_fp(ctx, p, n, a, charge, fp, zero), requested: 0, available: 0)
     } else {
         Allocation(
             ptr: 0,
@@ -259,7 +271,29 @@ fn unwatched(ctx: u64) -> bool noalloc {
 
 @private_kernel
 pub fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, a: u64, kind: u8) -> u64 noalloc {
-    block_fp(ctx, payer, n, a, 0, rt.frame_pointer())
+    block_fp(ctx, payer, n, a, 0, rt.frame_pointer(), true)
+}
+
+@private_kernel
+pub fn hirsel_core_alloc_dirty(
+    ctx: u64,
+    reserved: u64,
+    n: u64,
+    a: u64,
+    charge: u64,
+    overflow: bool,
+    kind: u8,
+) -> Allocation noalloc {
+    let ptr = if n <= 512 && a <= 32 && !overflow && (a != 0 || n <= 224) {
+        alloc_small_mode(ctx, n, charge, false)
+    } else {
+        0
+    }
+    if ptr != 0 {
+        Allocation(ptr: ptr, requested: 0, available: 0)
+    } else {
+        alloc_wide(ctx, n, a, charge, overflow, rt.frame_pointer(), false)
+    }
 }
 
 @private_kernel
