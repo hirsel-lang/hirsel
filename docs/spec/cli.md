@@ -385,6 +385,8 @@ listing and review. Installed calls do not take a URL or Place credential.
 ENTRY must be the entry that the selection approves, and its flags are those of
 `hirsel call --url`. Opening the session wakes a `Cold` member the same way
 `--list` does. A selection from before the member's latest start is refused.
+The App decides each call with the check that it registers by `runner.on_permission`.
+Without that check, or when it returns false, the App refuses the call and runs nothing.
 
 A query sends no recorded request and runs again each time. For every other
 entry the call prints its 16-byte operation ID on stderr and saves the exact
