@@ -1,0 +1,318 @@
+// A watch answers for the files its paths name now, however they came to be there, and for no
+// others. The program prints one value, and each change gives it a value that no state before it
+// had, so an answer from older files is always a different answer.
+
+const MANIFEST: String =
+    "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\"), (\"lib/value.hirsel\", \"value\")], dependencies: [], tests: Some(Tests(sources: [(\"laws.hirsel\", \"laws\")], grants: [], runs: [])))\n"
+
+// With an option that a resident does not serve, such as `--rerun`, a watch plans every look anew
+// and keeps nothing that could go stale.
+const TEST: String = "test app --all --json --offline --package-store packages"
+
+fn value(n: u64) -> String {
+    "pub fn value() -> u64 { \(n) }\n"
+}
+
+fn broken(n: u64) -> String {
+    "pub fn value() -> u64 { gone_\(n) }\n"
+}
+
+fn program(s: cli.Site, n: u64) waits {
+    cli.put(s, "app/hirsel.hdata", MANIFEST)
+    cli.put(
+        s,
+        "app/main.hirsel",
+        "pub fn main() -> Result[(), Exit] {\n    assert(value.value() > 0)\n    Ok(())\n}\n",
+    )
+    cli.put(
+        s,
+        "app/laws.hirsel",
+        "@test\nfn shown() {\n    fail(\"value \\(value.value()).\")\n}\n",
+    )
+    cli.put(s, "app/lib/value.hirsel", value(n))
+    let _ = cli.pass(s, "lock app")
+}
+
+fn shell(s: cli.Site, script: String) -> cli.Ran waits {
+    let words: List[Bytes] = [clone(b"-c"), clone(string.as_bytes(script))]
+    cli.finish(script, cli.start_words(s, "shell", take words))
+}
+
+fn sh(s: cli.Site, script: String) waits {
+    let ran = shell(s, "set -e\n\(script)")
+    if ran.status != 0 {
+        fail("\(script)\n\(ran.out)\(ran.err)")
+    }
+}
+
+// What an answer says of the program: all but its times and the command that repeats it. A JSON
+// refusal names a file from the package when a start from nothing gives it, and from the working
+// directory when a resident does, so both are read as from the package.
+fn said(answer: String) -> String {
+    let Some((_, rest)) = string.split_once(answer, "\"diagnostics\":") else {
+        fail("no diagnostics in \(answer)")
+    }
+    let text = string.trim(rest)
+    let mut out = ""
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(text, at, "app/lib/value.hirsel:") {
+        if at > 0 {
+            string.push(mut out, "lib/value.hirsel:")
+        }
+        string.push(mut out, part)
+        at = next
+    }
+    take out
+}
+
+// What a test run that starts from nothing says of the files as they are.
+fn fresh(s: cli.Site, root: Dir) -> String waits {
+    let run = shell(s, "HIRSEL_NO_RESIDENT=1 \"\(cli.image_path(root))\" \(TEST)")
+    assert(run.status == 1, "\(run.out)\(run.err)")
+    said(run.out)
+}
+
+type Watch {
+    child: Proc,
+    out: ReadHalf,
+    held: Bytes
+}
+
+fn watch(s: cli.Site) -> Watch waits {
+    let Spawned(
+        take child,
+        _,
+        Some(take out),
+        Some(_errors),
+    ) = cli.start(s, "hirsel", "\(TEST) --watch") else {
+        fail("missing pipes")
+    }
+    Watch(child: take child, out: take out, held: [])
+}
+
+fn stop(take w: Watch) waits {
+    let Watch(child: take child, ..) = take w
+    let mut p = take child
+    let _ = exec.signal(mut p, SigInt)
+    if let Ok(Exited(130)) = exec.wait(mut p, Never) {} else {
+        fail("the watch did not end with 130")
+    }
+}
+
+// The next answer of the watch, or None when it gives none for `ms`.
+fn answer(mut w: Watch, c: Clock, ms: u64) -> Option[String] waits {
+    let by = std.clock.deadline_after_ms(host.mono_ns(c), ms)
+    loop {
+        for i in 0u64 .. list.len(w.held) {
+            if w.held[i] == b'\n' {
+                let Ok(line) = string.from_utf8(clone(list.slice(w.held, 0, i))) else {
+                    fail("an answer is not UTF-8")
+                }
+                w.held = clone(list.slice(w.held, i + 1, list.len(w.held)))
+                return Some(line)
+            }
+        }
+        let mut chunk: Bytes = list.with_capacity(65536)
+        match host.recv_bounded(mut w.out, mut chunk, 65536, At(c, by)) {
+            Ok(n) if n > 0 => list.append(mut w.held, chunk),
+            Ok(_) => fail("the watch ended"),
+            Error(_) => return None,
+        }
+    }
+}
+
+// Reads answers until one holds `want`. A path that is replaced in two steps, or a file written
+// in place, may be seen between them, so answers before that one are passed over.
+fn reaches(mut w: Watch, c: Clock, step: String, want: String) -> String waits {
+    let mut last = "no answer"
+    loop {
+        match answer(mut w, c, 20000) {
+            Some(line) => {
+                if string.contains(line, want) {
+                    return said(line)
+                }
+                last = clone(line)
+            },
+            None => fail("\(step): the watch stays without `\(want)` after \(last)"),
+        }
+    }
+}
+
+// Waits until the watch is quiet and its files are over a second old. It then trusts what it knows
+// of them and no longer reads them, so only the names on the way to a file can show a change.
+fn rests(mut w: Watch, c: Clock) waits {
+    while let Some(_) = answer(mut w, c, 1300) {}
+}
+
+// The watch, a resident that serves one command and a start from nothing all say the same.
+fn agrees(mut w: Watch, s: cli.Site, root: Dir, c: Clock, step: String, want: String) waits {
+    let got = reaches(mut w, c, step, want)
+    let clean = fresh(s, root)
+    cli.contains("\(step), from nothing", clean, want)
+    cli.same("\(step), watched", got, clean)
+    let served = shell(s, "HIRSEL_RESIDENT_IDLE_MS=10000 \"\(cli.image_path(root))\" \(TEST)")
+    cli.same("\(step), served", said(served.out), clean)
+}
+
+// Ways for `app/lib/value.hirsel` to come to hold the text in `next`. `n` names what they make.
+fn change(kind: u64, n: u64) -> String {
+    match kind {
+        // An editor's atomic save.
+        0 => "mv -T next app/lib/value.hirsel",
+        // The same, with the time of the file it replaces.
+        1 => "touch -r app/lib/value.hirsel next; mv -T next app/lib/value.hirsel",
+        // In place, through any link, with the size the file had.
+        2 => "cat next > app/lib/value.hirsel",
+        // Another directory takes the name of this one.
+        3 => "mkdir app/next; mv next app/next/value.hirsel; mv -T app/lib app/was\(n); mv -T app/next app/lib",
+        // The directory's name becomes a link, or a link that names another directory.
+        4 => "mkdir app/dir\(n); mv next app/dir\(n)/value.hirsel; ln -s dir\(n) app/link; test -L app/lib || mv -T app/lib app/was\(n); mv -T app/link app/lib",
+        // The file's name becomes a link, or a link that names another file.
+        5 => "mv next app/file\(n); ln -s ../file\(n) app/lib/link; mv -T app/lib/link app/lib/value.hirsel",
+        // Many saves, faster than a build, and some of them refused.
+        6 =>
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo \"pub fn value() -> u64 { 9$i }\" > save; mv -T save app/lib/value.hirsel; echo \"pub fn value() -> u64 { lost_$i }\" > app/lib/value.hirsel; done; mv -T next app/lib/value.hirsel",
+        // The file goes and comes back.
+        7 => "rm app/lib/value.hirsel; mv -T next app/lib/value.hirsel",
+        _ => fail("no such change"),
+    }
+}
+
+const CHANGES: u64 = 8
+
+// Files beside the program that no part of it names.
+fn siblings() -> List[String] {
+    [
+        "echo 'pub fn other() -> u64 { 1 }' > app/lib/other.hirsel",
+        "echo 'pub fn other() -> u64 { oops }' > app/lib/other.hirsel",
+        "mv app/lib/other.hirsel app/lib/moved.hirsel",
+        "mv app/lib/moved.hirsel app/moved.hirsel",
+        "cp -r app/lib app/spare",
+        "echo 'pub fn value() -> u64 { oops }' > app/spare/value.hirsel",
+        "mv app/spare app/spare2",
+        "rm -r app/spare2 app/moved.hirsel",
+    ]
+}
+
+@test
+fn a_watch_follows_every_way_a_path_comes_to_name_another_file(root: Dir, x: Exec, c: Clock) waits {
+    let s = cli.site(root, x, "watch-paths")
+    program(s, 100)
+    let mut w = watch(s)
+    let _ = reaches(mut w, c, "start", "value 100.")
+    let mut n = 100u64
+    // Each change follows itself, and then a link that it has to replace or write through.
+    for kind in 0u64 .. CHANGES {
+        for rested in [false, true] {
+            if rested {
+                rests(mut w, c)
+            }
+            n += 1
+            cli.put(s, "next", value(n))
+            sh(s, change(kind, n))
+            let _ = reaches(mut w, c, "change \(kind), rested \(rested), value \(n)", "value \(n).")
+        }
+        for before in [4u64, 5u64] {
+            for one in [before, kind] {
+                n += 1
+                cli.put(s, "next", value(n))
+                sh(s, change(one, n))
+                let _ = reaches(mut w, c, "change \(one) of \(kind), value \(n)", "value \(n).")
+            }
+        }
+        refuses_and_repairs(mut w, s, root, c, kind, mut n)
+    }
+    stop(take w)
+}
+
+// A refused save by the same way, and the save that repairs it.
+fn refuses_and_repairs(
+    mut w: Watch,
+    s: cli.Site,
+    root: Dir,
+    c: Clock,
+    kind: u64,
+    mut n: u64,
+) waits {
+    n += 1
+    cli.put(s, "next", broken(n))
+    sh(s, change(kind, n))
+    agrees(mut w, s, root, c, "refused change \(kind)", "gone_\(n)`")
+    n += 1
+    cli.put(s, "next", value(n))
+    sh(s, change(kind, n))
+    agrees(mut w, s, root, c, "repair \(kind)", "value \(n).")
+}
+
+@test
+fn a_watch_gives_no_answer_for_files_its_program_does_not_name(root: Dir, x: Exec, c: Clock) waits {
+    let s = cli.site(root, x, "watch-siblings")
+    program(s, 100)
+    let mut w = watch(s)
+    let _ = reaches(mut w, c, "start", "value 100.")
+    let mut n = 100u64
+    let mut extra = ""
+    for line in siblings() {
+        sh(s, line)
+        // A watch looks every 10 ms.
+        while let Some(_) = answer(mut w, c, 250) {
+            string.push(mut extra, "\n\(line)")
+        }
+        n += 1
+        cli.put(s, "next", value(n))
+        sh(s, change(0, n))
+        // The watch still runs, and the save is the only thing it answers.
+        match answer(mut w, c, 20000) {
+            Some(next) => cli.contains("the save after `\(line)`", next, "value \(n)."),
+            None => fail("no answer to the save after `\(line)`"),
+        }
+    }
+    stop(take w)
+    if !string.is_empty(extra) {
+        fail("answers for unnamed files: \(extra)")
+    }
+}
+
+@test
+fn mixed_changes_leave_a_watch_with_the_answer_of_a_fresh_start(
+    root: Dir,
+    x: Exec,
+    c: Clock,
+) waits {
+    for seed in 1u64 .. 5 {
+        let s = cli.site(root, x, "watch-mixed-\(seed)")
+        program(s, 100)
+        let mut w = watch(s)
+        let _ = reaches(mut w, c, "start", "value 100.")
+        let mut trail = "seed \(seed):"
+        for i in 0u64 .. 12 {
+            let n = 101 + i
+            let drawn = std.prop.world_seed(seed, i)
+            let bad = drawn / 64 % 4 == 0
+            let kind = drawn % CHANGES
+            // Up to two changes that the watch may never see, then the one it has to end at.
+            for early in 0u64 .. drawn / 256 % 3 {
+                cli.put(s, "next", value(500 + i * 4 + early))
+                sh(s, change((kind + early * 3 + 1) % CHANGES, 500 + i * 4 + early))
+            }
+            cli.put(
+                s,
+                "next",
+                if bad {
+                    broken(n)
+                } else {
+                    value(n)
+                },
+            )
+            sh(s, change(kind, n))
+            string.push(mut trail, " \(kind)")
+            let want = if bad {
+                "gone_\(n)`"
+            } else {
+                "value \(n)."
+            }
+            agrees(mut w, s, root, c, trail, want)
+        }
+        stop(take w)
+    }
+}
