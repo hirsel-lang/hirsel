@@ -1752,6 +1752,151 @@ static uint8_t fair_sibling(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+enum { PAIR_ROUNDS = 1000, HANDOFF_CAPACITY = 256 };
+static Channel pair_ch[4], pair_go[4], third_ch;
+static atomic_uint pair_turns, third_waits, third_most, third_served;
+
+static void settle(Word ctx, Word task) {
+    while (!await_park(task, 1)) hirsel_core_direct_yield(ctx);
+}
+
+// Each channel starts with one item, so every send waits for the other side.
+static uint8_t pair_unit(Word ctx, Word *result, Word *input) {
+    Word u = *input, v = 0;
+    assert(hirsel_core_receive(ctx, pair_go[u].receiver, &v, 0).kind == 1);
+    for (Word r = 1; r <= PAIR_ROUNDS; ++r) {
+        atomic_fetch_add(&pair_turns, 1);
+        for (Word step = 0; step < 2; ++step) {
+            if ((step ^ u) & 1) {
+                assert(hirsel_core_receive(ctx, pair_ch[u ^ 1].receiver, &v, 0).kind == 1 && v == r - 1);
+                continue;
+            }
+            assert(hirsel_core_send(ctx, pair_ch[u].sender, &r, 0).kind == 1);
+            if (u == 0 && atomic_exchange(&third_waits, 0)) {
+                v = atomic_load(&pair_turns);
+                assert(hirsel_core_send(ctx, third_ch.sender, &v, 0).kind == 1);
+            }
+        }
+    }
+    v = UINT64_MAX;
+    if (u == 0) assert(hirsel_core_send(ctx, third_ch.sender, &v, 0).kind == 1);
+    *result = u;
+    return 0;
+}
+
+static uint8_t third_unit(Word ctx, Word *result, Word *input) {
+    for (;;) {
+        Word v = 0;
+        atomic_store(&third_waits, 1);
+        assert(hirsel_core_receive(ctx, third_ch.receiver, &v, 0).kind == 1);
+        if (v == UINT64_MAX) break;
+        unsigned waited = atomic_load(&pair_turns) - (unsigned)v;
+        if (waited > atomic_load(&third_most)) atomic_store(&third_most, waited);
+        atomic_fetch_add(&third_served, 1);
+    }
+    *result = *input;
+    return 0;
+}
+
+// Two pairs whose senders always run the unit they woke last next. A third unit
+// has at most the 3 others ahead of it, so 3 turns in order and 3 + 1 turns out
+// of order pass it, after the turn that woke it.
+static void handoff_bound(Word ctx) {
+    Word tasks[5];
+    atomic_store(&pair_turns, 0);
+    atomic_store(&third_most, 0);
+    atomic_store(&third_served, 0);
+    third_ch = hirsel_core_channel_new(ctx, 1, words.input, 0);
+    for (Word i = 0; i < 4; ++i) {
+        Word v = 0;
+        pair_ch[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
+        pair_go[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
+        assert(hirsel_core_send(ctx, pair_ch[i].sender, &v, 0).kind == 1);
+    }
+    tasks[4] = launch(ctx, third_unit, 4, 4096);
+    for (Word i = 0; i < 4; ++i) tasks[i] = launch(ctx, pair_unit, i, 8192);
+    for (Word i = 0; i < 5; ++i) settle(ctx, tasks[i]);
+    // Start them all in one turn. A worker with queued units makes no handoffs.
+    for (Word i = 0; i < 4; ++i) assert(hirsel_core_send(ctx, pair_go[i].sender, &i, 0).kind == 1);
+    for (Word i = 0; i < 5; ++i) assert(collect(ctx, tasks[i]) == i);
+    assert(atomic_load(&third_served) > 1 && atomic_load(&third_most) <= 1 + 3 + 3 + 1);
+    hirsel_core_sender_drop(third_ch.sender);
+    assert(!hirsel_core_receiver_drop(ctx, third_ch.receiver));
+    for (Word i = 0; i < 4; ++i) {
+        hirsel_core_sender_drop(pair_ch[i].sender);
+        hirsel_core_sender_drop(pair_go[i].sender);
+        assert(!hirsel_core_receiver_drop(ctx, pair_ch[i].receiver));
+        assert(!hirsel_core_receiver_drop(ctx, pair_go[i].receiver));
+    }
+}
+
+static Channel order_ch[HANDOFF_CAPACITY], order_full;
+static atomic_uint order_held, order_go, order_started, order_at[HANDOFF_CAPACITY];
+
+static uint8_t order_hold(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    atomic_fetch_add(&order_held, 1);
+    while (atomic_load(&order_go) < *input) sched_yield();
+    *result = *input;
+    return 0;
+}
+
+static uint8_t order_peer(Word ctx, Word *result, Word *input) {
+    Word v = 0;
+    assert(hirsel_core_receive(ctx, order_ch[*input].receiver, &v, 0).kind == 1);
+    atomic_store(&order_at[*input], atomic_fetch_add(&order_started, 1));
+    *result = v;
+    return 0;
+}
+
+static uint8_t order_rest(Word ctx, Word *result, Word *input) {
+    Word v = 0;
+    for (Word i = *input; i < HANDOFF_CAPACITY; ++i) assert(hirsel_core_send(ctx, order_ch[i].sender, &i, 0).kind == 1);
+    atomic_store(&order_go, 1);
+    while (width > 1 && atomic_load(&order_started) != HANDOFF_CAPACITY) sched_yield();
+    assert(hirsel_core_receive(ctx, order_full.receiver, &v, 0).kind == 1);
+    *result = *input;
+    return 0;
+}
+
+// The caller wakes n units and waits for room, so the last of them is to run
+// next, unless the wakes filled the FIFO. Its unit then keeps the worker with a
+// second task, which wakes the rest. The FIFO is published either way, at one
+// worker because it is full. The oldest unit must then start before the last.
+static void handoff_order(Word ctx, Word n) {
+    Word holders[4], peers[HANDOFF_CAPACITY];
+    atomic_store(&order_held, 0);
+    atomic_store(&order_go, 0);
+    atomic_store(&order_started, 0);
+    order_full = hirsel_core_channel_new(ctx, 1, words.input, 0);
+    for (Word i = 0; i < HANDOFF_CAPACITY; ++i) {
+        order_ch[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
+        assert(order_ch[i].sender);
+        peers[i] = launch(ctx, order_peer, i, 4096);
+    }
+    for (Word i = 0; i < HANDOFF_CAPACITY; ++i) settle(ctx, peers[i]);
+    for (Word i = 1; i < width; ++i) holders[i - 1] = launch(ctx, order_hold, i, 4096);
+    while (atomic_load(&order_held) + 1 < width) sched_yield();
+    Spawn rest = hirsel_core_spawn(ctx, 10, 8192, &n, order_rest, words, 0);
+    assert(rest.task && !rest.status);
+    Word v = 0;
+    assert(hirsel_core_send(ctx, order_full.sender, &v, 0).kind == 1);
+    for (Word i = 0; i < n; ++i) assert(hirsel_core_send(ctx, order_ch[i].sender, &i, 0).kind == 1);
+    assert(hirsel_core_send(ctx, order_full.sender, &v, 0).kind == 1);
+    assert(collect(ctx, rest.task) == n);
+    for (Word i = 0; i < HANDOFF_CAPACITY; ++i) assert(collect(ctx, peers[i]) == i);
+    assert(atomic_load(&order_at[0]) < atomic_load(&order_at[n - 1]));
+    atomic_store(&order_go, width);
+    for (Word i = 1; i < width; ++i) assert(collect(ctx, holders[i - 1]) == i);
+    assert(hirsel_core_receive(ctx, order_full.receiver, &v, 0).kind == 1);
+    hirsel_core_sender_drop(order_full.sender);
+    assert(!hirsel_core_receiver_drop(ctx, order_full.receiver));
+    for (Word i = 0; i < HANDOFF_CAPACITY; ++i) {
+        hirsel_core_sender_drop(order_ch[i].sender);
+        assert(!hirsel_core_receiver_drop(ctx, order_ch[i].receiver));
+    }
+}
+
 // Channel handoffs lose no wake, and a pair that keeps waking each other cannot
 // starve ready units. Every other worker is held while the pair runs, so one
 // worker must also reach the units queued on its peers. The round count then
@@ -1834,6 +1979,7 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
             assert(!hirsel_core_receiver_drop(ctx, replies[i].receiver));
         }
     }
+    handoff_bound(ctx);
     Word pong = launch(ctx, fair_pong, 0, 8192);
     Word ping = launch(ctx, fair_ping, 0, 8192);
     Word go = 0;
@@ -1856,6 +2002,9 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     assert(!hirsel_core_receiver_drop(ctx, fair_ab.receiver));
     assert(!hirsel_core_receiver_drop(ctx, fair_ba.receiver));
     assert(!hirsel_core_receiver_drop(ctx, fair_ready.receiver));
+
+    handoff_order(ctx, HANDOFF_CAPACITY - 1);
+    handoff_order(ctx, HANDOFF_CAPACITY);
 
     // First exercise a continuing sender across a yield. Then keep it on
     // its stack until every recipient starts, for both a singleton and a

@@ -23,7 +23,8 @@ type Worker {
     rng: u64,
     spawn_cursor: u64,
     running: u64,
-    turns: u64,
+    turns: u32,
+    handoff_moved: u32,
     ext: WorkerExt,
     registry: TaskShard,
     registry_padding: Inline[u64, 5],
@@ -576,11 +577,65 @@ fn handoff_limit() -> u32 noalloc {
     32u32
 }
 
+@private_kernel
+fn handoff_last_slot() -> u64 noalloc {
+    rt.offset_of(Worker, ext) + rt.offset_of(WorkerExt, handoff_last)
+}
+
+// A sender that waits for room in a full channel runs the unit it woke last
+// next, because only the receiver can make room. Other wakes keep their order.
+// The unit moved ahead can't do this in its own turn, so the oldest waiting unit
+// runs after it. A unit with n others ahead of it is therefore passed at most
+// n + 1 times, and n is less than handoff_capacity.
+// `handoff_last` is the unit ahead of the one that this turn woke last.
+// `handoff_moved` is 2 while the unit moved ahead waits and 1 while it runs.
+@private_kernel
+fn run_woken_next(ctx: u64) noalloc {
+    let unit = rt.borrow(DirectContext, ctx).unit_root
+    let ucx = rt.borrow(DirectContext, unit)
+    let pool = rt.atomic_load64(unit + rt.offset_of(DirectContext, pool), Acquire)
+    if pool != 0
+        && rt.atomic_load64(worker_at(pool, ucx.worker_index) + handoff_last_slot(), Relaxed) != 0 {
+        let w = returning_worker(unit)
+        if w != 0 {
+            move_last_ahead(w)
+        }
+    }
+}
+
+@private_kernel
+fn move_last_ahead(w: u64) noalloc {
+    let a = rt.borrow_mut(Worker, w)
+    spin_lock(w)
+    let last = a.ext.handoff_last
+    if last != 0 && a.handoff_moved == 0u32 {
+        let t = a.handoff_tail
+        let before = rt.borrow_mut(DirectTask, last)
+        before.waiter = 0
+        a.handoff_tail = last
+        let tv = rt.borrow_mut(DirectTask, t)
+        tv.waiter = a.handoffs
+        rt.atomic_store64(w + rt.offset_of(Worker, handoffs), t, Release)
+        rt.atomic_store64(w + handoff_last_slot(), 0, Relaxed)
+        a.handoff_moved = 2u32
+    }
+    spin_unlock(w)
+}
+
+// Publish the unit that was moved ahead last, so a thief takes the oldest first.
 // Caller holds the queue lock.
 @private_kernel
 fn publish_handoffs(w: u64) -> u64 noalloc {
     let a = rt.borrow_mut(Worker, w)
     let count = rt.u64(a.handoff_depth)
+    if a.handoff_moved == 2u32 {
+        link_unit(
+            w + rt.offset_of(Worker, handoffs),
+            unlink_head(w + rt.offset_of(Worker, handoffs)),
+        )
+        a.handoff_moved = 0u32
+    }
+    rt.atomic_store64(w + handoff_last_slot(), 0, Relaxed)
     while a.handoffs != 0 {
         let task = unlink_head(w + rt.offset_of(Worker, handoffs))
         post_unit(w, task, false)
@@ -724,6 +779,7 @@ fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
                 if locked {
                     spin_lock(returning)
                 }
+                rt.atomic_store64(returning + handoff_last_slot(), r.handoff_tail, Relaxed)
                 link_unit(returning + rt.offset_of(Worker, handoffs), task)
                 r.handoff_depth = r.handoff_depth + 1u32
                 let check = returning + rt.offset_of(Worker, handoff_check)
@@ -1026,13 +1082,13 @@ fn steal_unit(w: u64, pool: u64, index: u64) -> u64 noalloc {
 fn find_unit(w: u64, pool: u64, index: u64) -> u64 noalloc {
     let timers = pool_timers(pool)
     let a = rt.borrow_mut(Worker, w)
-    a.turns = a.turns + 1
+    a.turns = a.turns + 1u32
     let mut t = if first_timer(timers) != 0 {
         pop_expired_timers(pool, w, index)
     } else {
         0
     }
-    if t == 0 && (a.turns & 255) == 0 {
+    if t == 0 && (a.turns & 255u32) == 0u32 {
         t = steal_unit(w, pool, index)
     }
     if t == 0 {
@@ -1122,6 +1178,10 @@ fn pop_handoff(w: u64, pool: u64, timers: u64) -> u64 noalloc {
         if a.handoffs != 0 {
             a.handoff_budget = a.handoff_budget + 1u32
             slot = unlink_head(w + rt.offset_of(Worker, handoffs))
+            rt.atomic_store64(w + handoff_last_slot(), 0, Relaxed)
+            if a.handoff_moved != 0u32 {
+                a.handoff_moved = a.handoff_moved - 1u32
+            }
             a.handoff_depth = a.handoff_depth - 1u32
             let check = w + rt.offset_of(Worker, handoff_check)
             if (a.handoff_depth < handoff_limit() || a.handoff_budget & 7u32 == 0u32)
