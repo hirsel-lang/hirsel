@@ -1,0 +1,992 @@
+// The JSON and argument forms of a Place entry's values, and the MCP view of its entries. `hirsel call`
+// and `hirsel mcp` use this for a Place at a URL and for an installed App.
+
+type Entry = evaluator.mcp_schema.PlaceEntry
+
+type Codec = evaluator.mcp_schema.Codec
+
+/// The JSON text of `x`.
+pub fn raw_json(x: std.json.Json) -> String {
+    let mut out = ""
+    std.json.push_json(mut out, x)
+    take out
+}
+
+fn schema_node(mut raw: Bytes, c: Codec, index: u64) {
+    let node = view c.nodes[index]
+    list.push(mut raw, int.narrow(node.op))
+    if node.op == 19 {
+        std.codec.put_u32(mut raw, int.narrow(node.kids[0]))
+        return
+    }
+    if node.op == 18 {
+        std.codec.put_u32(mut raw, int.narrow(list.len(node.kids)))
+    }
+    for k in node.kids {
+        schema_node(mut raw, c, k)
+    }
+}
+
+/// The codec schema that `c` describes, as its Place publishes it.
+pub fn schema_bytes(c: Codec) -> Result[Bytes, String] {
+    let mut raw: Bytes = [
+        if c.key {
+            4u8
+        } else {
+            3u8
+        },
+    ]
+    std.codec.put_u32(mut raw, int.narrow(list.len(c.defs)))
+    for d in c.defs {
+        std.codec.put_string(mut raw, d.name) ?=> |_| "invalid type name"
+        std.codec.put_u32(mut raw, int.narrow(list.len(d.arguments)))
+        for a in d.arguments {
+            schema_node(mut raw, c, a)
+        }
+        list.push(mut raw, int.narrow(d.kind))
+        if d.kind == 2 {
+            schema_node(mut raw, c, d.via)
+        } else {
+            std.codec.put_u32(mut raw, int.narrow(list.len(d.members)))
+            for m in d.members {
+                list.push(
+                    mut raw,
+                    if m.removed {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                )
+                std.codec.put_string(mut raw, m.name) ?=> |_| "invalid member name"
+                if d.kind == 1 {
+                    std.codec.put_u32(mut raw, int.narrow(list.len(m.types)))
+                }
+                for k in m.types {
+                    schema_node(mut raw, c, k)
+                }
+            }
+        }
+    }
+    schema_node(mut raw, c, c.root)
+    Ok(take raw)
+}
+
+fn schema(c: Codec) -> Result[std.codec.Schema, String] {
+    Ok(std.codec.restore_schema(schema_bytes(c)?, []) ?=> |_| "invalid Place codec")
+}
+
+/// The argument or result `text`, in the SDK's JSON shape, as `c` puts it on the wire.
+pub fn encode(c: Codec, text: String) -> Result[Bytes, String] {
+    let plan = std.json.prepare_schema(schema(c)?, Strict) ?=> |_| "unsupported argument schema"
+    let mut raw: Bytes = []
+    std.json.wire_bytes(mut raw, plan, translate(c, clone(text), ToCodec)?)
+        ?=> |_| "arguments do not match Place schema"
+    Ok(take raw)
+}
+
+/// The value `raw` of `c`, in the SDK's JSON shape.
+pub fn decode(c: Codec, raw: Bytes) -> Result[String, String] {
+    let mut json: Bytes = []
+    std.json.write_walked(schema(c)?, raw, mut json) ?=> |_| "invalid Place value"
+    translate(c, string.from_utf8(take json) ?=> |_| "invalid Place text", ToSdk)
+}
+
+fn flag_text(c: Codec, index: u64, value: String) -> Result[String, String] {
+    let node = view c.nodes[representation(c, index)?]
+    let op = node.op
+    if op == 13
+        || op == 2
+        || (op == 14 && c.nodes[node.kids[0]].op == 3)
+        || ((op == 11 || op == 12) && list.contains(["inf", "-inf", "NaN"], value)) {
+        return Ok(std.json.quote(value))
+    }
+    let _ = std.json.size(value) ?=> |_| INVALID
+    Ok(clone(value))
+}
+
+/// The argument of `e` that the words `--FLAG VALUE ...` or `--arg VALUE` name.
+pub fn flags(e: Entry, args: List[String]) -> Result[Bytes, String] {
+    let c = view e.args
+    let node = view c.nodes[c.root]
+    let n = list.len(args)
+    if node.op == 0 && n == 0 {
+        return Ok([])
+    }
+    if node.op == 19 && c.defs[node.kids[0]].kind == 0 {
+        let mut obj = "{"
+        let mut consumed = 0u64
+        for member in c.defs[node.kids[0]].members {
+            if member.removed {
+                continue
+            }
+            if string.byte_len(obj) > 1 {
+                string.push(mut obj, ",")
+            }
+            string.push(mut obj, "\(std.json.quote(member.name)):")
+            let at = member.types[0]
+            if c.nodes[at].op == 0 {
+                string.push(mut obj, "null")
+                continue
+            }
+            let mut found = false
+            let mut i = 0u64
+            while i + 1 < n {
+                if args[i] == "--\(member.name)" {
+                    string.push(mut obj, flag_text(c, at, args[i + 1])?)
+                    found = true
+                    consumed += 2
+                    break
+                }
+                i += 2
+            }
+            if !found {
+                return Error("missing --\(member.name) VALUE")
+            }
+        }
+        if consumed != n {
+            let mut seen: List[String] = []
+            let mut i = 0u64
+            while i < n {
+                let known = list.any(
+                    c.defs[node.kids[0]].members,
+                    scoped fn(m) -> bool {
+                        !m.removed && c.nodes[m.types[0]].op != 0 && args[i] == "--\(m.name)"
+                    },
+                )
+                if !known {
+                    return Error("the entry has no flag \(args[i])")
+                }
+                if list.contains(seen, args[i]) {
+                    return Error("\(args[i]) is given twice")
+                }
+                if i + 1 == n {
+                    return Error("\(args[i]) needs a value")
+                }
+                list.push(mut seen, clone(args[i]))
+                i += 2
+            }
+            return Error("unknown or repeated entry flag")
+        }
+        string.push(mut obj, "}")
+        return encode(c, obj)
+    }
+    if n != 2 || args[0] != "--arg" {
+        return Error("expected --arg VALUE")
+    }
+    encode(c, flag_text(c, c.root, args[1])?)
+}
+
+fn bound(key: Option[Bytes]) -> String {
+    match key {
+        Some(k) => std.json.quote(std.hex.encode(k)),
+        None => "null",
+    }
+}
+
+/// One changed row of the slot at `slot`. `None` means the row left the image.
+pub type ImageRow {
+    slot: u64,
+    key: Bytes,
+    value: Option[Bytes],
+}
+
+/// What the image covers of the slot at `slot`: the spans of its keys and the tail limit, or `None`
+/// when the slot does not say.
+pub type ImageCover {
+    slot: u64,
+    spans: Option[(List[(Option[Bytes], Option[Bytes])], Option[u64])],
+}
+
+/// One query image or change of `e`, as `hirsel call` prints it.
+pub fn image(
+    e: Entry,
+    version: u64,
+    complete: bool,
+    value: Option[Bytes],
+    rows: List[ImageRow],
+    covers: List[ImageCover],
+) -> Result[String, String] {
+    let mut text = "{\"tag\":\"Cut\",\"version\":\(version),\"complete\":\(evaluator.mcp_schema.bool_text(complete))"
+    if let Some(raw) = value {
+        string.push(mut text, ",\"value\":\(decode(e.result, raw)?)")
+    } else if complete {
+        return Error("missing complete query value")
+    }
+    string.push(mut text, ",\"rows\":[")
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        let index = row.slot
+        if index >= list.len(e.slots) || list.len(row.key) < 4 {
+            return Error("invalid query row")
+        }
+        let slot = view e.slots[index]
+        if i > 0 {
+            string.push(mut text, ",")
+        }
+        let key = std.hex.encode(list.slice(row.key, 4, list.len(row.key)))
+        string.push(
+            mut text, "{\"slot\":\(std.json.quote(slot.name)),\"key\":\"\(key)\",\"value\":",
+        )
+        if let Some(b) = row.value {
+            string.push(mut text, "{\"tag\":\"Some\",\"value\":\(decode(slot.value,b)?)}")
+        } else {
+            string.push(mut text, "{\"tag\":\"None\"}")
+        }
+        string.push(mut text, "}")
+    }
+    string.push(mut text, "],\"coverage\":[")
+    let mut seen: List[u64] = []
+    for item in covers {
+        let at = item.slot
+        if at >= list.len(e.slots) || list.contains(seen, item.slot) {
+            return Error("invalid query coverage")
+        }
+        if !list.is_empty(seen) {
+            string.push(mut text, ",")
+        }
+        list.push(mut seen, item.slot)
+        let slot = view e.slots[at]
+        string.push(mut text, "{\"slot\":\(std.json.quote(slot.name)),\"tag\":")
+        match view item.spans {
+            None => string.push(mut text, "\"Opaque\"}"),
+            Some((spans, tail)) => {
+                if slot.disclosure == "opaque" {
+                    return Error("coverage on opaque slot")
+                }
+                string.push(mut text, "\"Covered\",\"spans\":[")
+                for i in 0u64 .. list.len(spans) {
+                    if i != 0 {
+                        string.push(mut text, ",")
+                    }
+                    let (lo, hi) = view spans[i]
+                    string.push(mut text, "{\"lo\":\(bound(lo)),\"hi\":\(bound(hi))}")
+                }
+                let limit = match tail {
+                    Some(n) => "\(n)",
+                    None => "null"
+                }
+                string.push(mut text, "],\"tail\":\(limit)}")
+            },
+        }
+    }
+    // A complete image sets every slot, so a slot it does not list is opaque. A delta keeps the
+    // boundary of a slot it does not list.
+    if complete {
+        for at in 0u64 .. list.len(e.slots) {
+            if list.contains(seen, at) {
+                continue
+            }
+            if !list.is_empty(seen) {
+                string.push(mut text, ",")
+            }
+            list.push(mut seen, at)
+            let name = std.json.quote(e.slots[at].name)
+            string.push(mut text, "{\"slot\":\(name),\"tag\":\"Opaque\"}")
+        }
+    }
+    string.push(mut text, "]}")
+    Ok(take text)
+}
+
+type Direction: key = ToCodec | ToSdk
+
+const INVALID: String = "value does not match Place schema"
+
+/// The type node that `index` stands for once every `via` is followed.
+pub fn representation(c: Codec, index: u64) -> Result[u64, String] {
+    let mut at = index
+    for _ in 0u64 .. list.len(c.defs) + 1 {
+        let node = view c.nodes[at]
+        if node.op != 19 {
+            return Ok(at)
+        }
+        let d = view c.defs[node.kids[0]]
+        if d.kind != 2 {
+            return Ok(at)
+        }
+        at = d.via
+    }
+    Error("cyclic via representation")
+}
+
+fn tuple_json(
+    c: Codec,
+    types: List[u64],
+    x: std.json.Json,
+    dir: Direction,
+) -> Result[String, String] {
+    let Arr(items) = x else {
+        return Error(INVALID)
+    }
+    if seq.len(items) != list.len(types) {
+        return Error(INVALID)
+    }
+    let mut text = "["
+    for i in 0u64 .. list.len(types) {
+        if i != 0 {
+            string.push(mut text, ",")
+        }
+        let Some(value) = indexed.get(items, i) else {
+            return Error(INVALID)
+        }
+        string.push(mut text, mapped(c, types[i], value, dir)?)
+    }
+    string.push(mut text, "]")
+    Ok(take text)
+}
+
+fn variant(
+    c: Codec,
+    node: evaluator.mcp_schema.TyNode,
+    x: std.json.Json,
+    dir: Direction,
+) -> Result[String, String] {
+    let mut tag = ""
+    if dir == ToCodec {
+        tag = field_text(x, "tag")
+    } else if node.op == 16 {
+        if let Null = x {
+            return Ok("{\"tag\":\"None\"}")
+        }
+        return Ok("{\"tag\":\"Some\",\"value\":\(mapped(c, node.kids[0], x, dir)?)}")
+    } else if let Some(name) = std.json.as_text(x) {
+        tag = clone(name)
+    } else {
+        let Obj(fields) = x else {
+            return Error(INVALID)
+        }
+        let Some(f) = indexed.get(fields, 0) else {
+            return Error(INVALID)
+        }
+        tag = string.from(text.as_string(f.key))
+        if node.op == 17 {
+            tag = if tag == "ok" {
+                "Ok"
+            } else {
+                "Error"
+            }
+        }
+    }
+    let mut types: List[u64] = []
+    let mut key = clone(tag)
+    if node.op == 16 {
+        if tag == "Some" {
+            list.push(mut types, node.kids[0])
+        } else if tag != "None" {
+            return Error(INVALID)
+        }
+    } else if node.op == 17 {
+        if tag == "Ok" {
+            key = "ok"
+            list.push(mut types, node.kids[0])
+        } else if tag == "Error" {
+            key = "error"
+            list.push(mut types, node.kids[1])
+        } else {
+            return Error(INVALID)
+        }
+    } else {
+        let mut found = false
+        for arm in c.defs[node.kids[0]].members {
+            if !arm.removed && arm.name == tag {
+                types = clone(arm.types)
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Error(INVALID)
+        }
+    }
+    let count = list.len(types)
+    if dir == ToCodec {
+        let Obj(fields) = x else {
+            return Error(INVALID)
+        }
+        if seq.len(fields)
+            != (
+                if count == 0 {
+                    1u64
+                } else {
+                    2u64
+                }
+            ) {
+            return Error(INVALID)
+        }
+    }
+    if count == 0 {
+        if dir == ToSdk {
+            return Ok("{\"tag\":\(std.json.quote(tag))}")
+        }
+        return Ok(
+            if node.op == 16 {
+                "null"
+            } else {
+                std.json.quote(tag)
+            },
+        )
+    }
+    let field = if count == 1 {
+        "value"
+    } else {
+        "values"
+    }
+    let Some(value) = member(
+        x,
+        if dir == ToCodec {
+            clone(field)
+        } else {
+            clone(key)
+        },
+    ) else {
+        return Error(INVALID)
+    }
+    let body = if count == 1 {
+        mapped(c, types[0], value, dir)?
+    } else {
+        tuple_json(c, types, value, dir)?
+    }
+    if dir == ToSdk {
+        return Ok("{\"tag\":\(std.json.quote(tag)),\"\(field)\":\(body)}")
+    }
+    if node.op == 16 {
+        return Ok(take body)
+    }
+    Ok("{\(std.json.quote(key)):\(body)}")
+}
+
+fn mapped(c: Codec, at: u64, x: std.json.Json, dir: Direction) -> Result[String, String] {
+    let node = view c.nodes[representation(c, at)?]
+    let op = node.op
+    if op == 6 || op == 10 {
+        if dir == ToCodec {
+            let Num(_) = x else {
+                return Error(INVALID)
+            }
+            return Ok(std.json.quote(raw_json(x)))
+        }
+        let Some(n) = std.json.as_text(x) else {
+            return Error(INVALID)
+        }
+        return Ok(clone(n))
+    }
+    if op == 11 || op == 12 {
+        if let Some(s) = std.json.as_text(x) {
+            return match (dir, s) {
+                (ToCodec, "inf") => Ok("\"Infinity\""),
+                (ToCodec, "-inf") => Ok("\"-Infinity\""),
+                (ToSdk, "Infinity") => Ok("\"inf\""),
+                (ToSdk, "-Infinity") => Ok("\"-inf\""),
+                (ToCodec | ToSdk, "NaN") => Ok("\"NaN\""),
+                (ToCodec | ToSdk, _) => Error(INVALID),
+            }
+        }
+    }
+    if op == 14 && c.nodes[node.kids[0]].op == 3 {
+        let Some(s) = std.json.as_text(x) else {
+            return Error(INVALID)
+        }
+        let mut data: Bytes = []
+        if dir == ToCodec {
+            if !std.hex.decode(mut data, string.as_bytes(s)) {
+                return Error(INVALID)
+            }
+            return Ok(std.json.quote(std.base64.encode_string(data)))
+        }
+        if !std.base64.decode(mut data, string.as_bytes(s)) {
+            return Error(INVALID)
+        }
+        return Ok(std.json.quote(std.hex.encode(data)))
+    }
+    if op == 14 || op == 15 {
+        let Arr(items) = x else {
+            return Error(INVALID)
+        }
+        let mut out = "["
+        for item in items {
+            if string.byte_len(out) > 1 {
+                string.push(mut out, ",")
+            }
+            let value = if op == 14 {
+                mapped(c, node.kids[0], item, dir)?
+            } else {
+                tuple_json(c, node.kids, item, dir)?
+            }
+            string.push(mut out, value)
+        }
+        string.push(mut out, "]")
+        return Ok(take out)
+    }
+    if op == 18 {
+        return tuple_json(c, node.kids, x, dir)
+    }
+    if op == 19 && c.defs[node.kids[0]].kind == 0 {
+        let Obj(fields) = x else {
+            return Error(INVALID)
+        }
+        let mut out = "{"
+        let mut seen = 0u64
+        for f in c.defs[node.kids[0]].members {
+            if f.removed {
+                continue
+            }
+            let Some(v) = member(x, f.name) else {
+                return Error(INVALID)
+            }
+            if seen != 0 {
+                string.push(mut out, ",")
+            }
+            string.push(mut out, "\(std.json.quote(f.name)):\(mapped(c, f.types[0], v, dir)?)")
+            seen += 1
+        }
+        if seen != seq.len(fields) {
+            return Error(INVALID)
+        }
+        string.push(mut out, "}")
+        return Ok(take out)
+    }
+    if op == 16 || op == 17 || op == 19 {
+        return variant(c, node, x, dir)
+    }
+    Ok(raw_json(x))
+}
+
+fn translate(c: Codec, take value: String, dir: Direction) -> Result[String, String] {
+    region r {
+        let x = std.json.parse(r, value) ?=> |_| INVALID
+        mapped(c, c.root, x, dir)
+    }
+}
+
+/// The value of the member `name` of the object `x`.
+pub fn member(x: std.json.Json, name: String) -> Option[View[std.json.Json]] in x {
+    let Obj(ms) = x else {
+        return None
+    }
+    std.json.find(ms, name)
+}
+
+/// The text of the member `name` of `x`, or an empty text.
+pub fn field_text(x: std.json.Json, name: String) -> String {
+    if let Some(v) = member(x, name) {
+        if let Some(s) = std.json.as_text(v) {
+            return clone(s)
+        }
+    }
+    ""
+}
+
+fn tool_name(e: Entry) -> String {
+    let mut name = ""
+    std.string.push_replaced(mut name, e.path, "/", ".")
+    take name
+}
+
+/// Whether one request and one answer can run `e`.
+pub fn callable(e: Entry) -> bool {
+    e.kind == "query" || e.kind == "compute" || e.kind == "transact" || e.kind == "granted"
+}
+
+/// The positions of `entries` when an agent may use each of them, which needs one tool or resource
+/// name per entry.
+pub fn selected(entries: List[Entry]) -> Result[List[u64], String] {
+    let mut names: List[String] = []
+    let mut indices: List[u64] = []
+    for i in 0u64 .. list.len(entries) {
+        let e = view entries[i]
+        if !callable(e) {
+            return Error("\(e.path) is a \(e.kind) entry, which MCP cannot serve")
+        }
+        let name = tool_name(e)
+        if list.contains(names, name) {
+            return Error("two selections name \(name); allow at most one selection per entry")
+        }
+        list.push(mut names, take name)
+        list.push(mut indices, i)
+    }
+    Ok(take indices)
+}
+
+/// The entries an agent may use: every query and compute entry, and each entry that `allows` names.
+pub fn exposed(entries: List[Entry], allows: List[String]) -> Result[List[u64], String] {
+    for name in allows {
+        let Some(i) = list.position(
+            entries,
+            scoped fn(e: Entry) -> bool {
+                e.path == name
+            },
+        ) else {
+            return Error("unknown --allow entry")
+        }
+        if entries[i].kind != "transact" && entries[i].kind != "granted" {
+            return Error("--allow requires a transact or granted entry")
+        }
+    }
+    let mut indices: List[u64] = []
+    let mut tools: List[String] = []
+    for i in 0u64 .. list.len(entries) {
+        let e = view entries[i]
+        if e.kind == "query" || e.kind == "compute" || list.contains(allows, e.path) {
+            if e.kind != "query" {
+                let name = tool_name(e)
+                if list.contains(tools, name) {
+                    return Error("ambiguous MCP tool name")
+                }
+                list.push(mut tools, take name)
+            }
+            list.push(mut indices, i)
+        }
+    }
+    Ok(take indices)
+}
+
+fn listing(entries: List[Entry], indices: List[u64], method: String) -> Result[String, String] {
+    let templates = method == "resources/templates/list"
+    let tools = method == "tools/list"
+    let key = if tools {
+        "tools"
+    } else if templates {
+        "resourceTemplates"
+    } else {
+        "resources"
+    }
+    let mut body = "{\"\(key)\":["
+    let mut first = true
+    for i in indices {
+        let e = view entries[i]
+        let query = e.kind == "query"
+        if tools == query || (query && templates != (e.args.nodes[e.args.root].op != 0)) {
+            continue
+        }
+        if !first {
+            string.push(mut body, ",")
+        }
+        first = false
+        if tools {
+            let (desc, shape) = project_tool(tool_schema(e, None))?
+            string.push(
+                mut body, "{\"name\":\(std.json.quote(tool_name(e))),\"description\":\(std.json.quote(desc)),\"inputSchema\":\(shape)}",
+            )
+        } else {
+            let key_uri = if templates {
+                "uriTemplate"
+            } else {
+                "uri"
+            }
+            let suffix = if templates {
+                "{?args}"
+            } else {
+                ""
+            }
+            let uri = "hirsel://place/\(e.path)\(suffix)"
+            string.push(
+                mut body, "{\"name\":\(std.json.quote(e.path)),\"\(key_uri)\":\(std.json.quote(uri)),\"mimeType\":\"application/json\"}",
+            )
+        }
+    }
+    string.push(mut body, "]}")
+    Ok(take body)
+}
+
+/// One tool result that carries `json` as structured content and as text.
+pub fn tool_result(json: String, ok: bool) -> String {
+    "{\"content\":[{\"type\":\"text\",\"text\":\(std.json.quote(json))}],\"structuredContent\":\(json),\"isError\":\(evaluator.mcp_schema.bool_text(!ok))}"
+}
+
+fn tool_arg(e: Entry, params: std.json.Json) -> Result[Bytes, String] {
+    let args = match member(params, "arguments") {
+        Some(x) => raw_json(x),
+        None => "{}"
+    }
+    let doc = tool_schema(e, Some(take args))
+    encode(e.args, unwrap_arguments(doc)?)
+}
+
+fn parse_resource(uri: String) -> Result[(String, String), String] {
+    let Some(rest) = string.strip_prefix(uri, "hirsel://place/") else {
+        return Error("invalid resource URI")
+    }
+    if let Some((path, encoded)) = string.split_once(rest, "?args=") {
+        let mut text = ""
+        std.uri.decode_text(
+            string.as_bytes(encoded),
+            std.http1.Span(start: 0, end: string.byte_len(encoded)),
+            mut text,
+        )
+            ?=> |_| "invalid resource argument"
+        return Ok((clone(path), take text))
+    }
+    Ok((clone(rest), "null"))
+}
+
+/// How one call ended. `Detail` carries the kind and the JSON of a failure or a refusal.
+pub type Fate = Value(Bytes) | Detail(String, String) | Doubt | Dropped
+
+/// One call's outcome as `hirsel call` prints it, and whether the entry returned a value.
+pub fn fate_text(e: Entry, fate: Fate, version: Option[u64]) -> Result[(String, bool), String] {
+    let suffix = match version {
+        Some(v) => ",\"deliveryVersion\":\(v)",
+        None => "",
+    }
+    match fate {
+        Value(
+            raw,
+        ) => Ok(("{\"tag\":\"Returned\",\"value\":\(decode(e.result, raw)?)\(suffix)}", true)),
+        Doubt => Ok((
+            "{\"tag\":\"InDoubt\",\"guidance\":\"Read the Place before calling again.\"\(suffix)}",
+            false,
+        )),
+        Dropped => Ok(("{\"tag\":\"Abandoned\"\(suffix)}", false)),
+        Detail(kind, json) => Ok(("{\"tag\":\"\(kind)\",\"value\":\(json)\(suffix)}", false)),
+    }
+}
+
+// A reader of canonical schema bytes, the reverse of `schema_bytes`.
+type SchemaReader {
+    raw: Bytes,
+    at: u64,
+    nodes: List[evaluator.mcp_schema.TyNode],
+}
+
+const BAD_SCHEMA: String = "invalid entry schema"
+
+fn read_mark(mut r: SchemaReader) -> Result[u64, String] {
+    if r.at >= list.len(r.raw) {
+        return Error(BAD_SCHEMA)
+    }
+    let mark: u64 = int.widen(r.raw[r.at])
+    r.at += 1
+    Ok(mark)
+}
+
+fn read_count(mut r: SchemaReader) -> Result[u64, String] {
+    if list.len(r.raw) - r.at < 4 {
+        return Error(BAD_SCHEMA)
+    }
+    let n = std.codec.schema_word(r.raw, r.at)
+    r.at += 4
+    // Every counted thing takes at least one byte, so no count can exceed the bytes.
+    if n > list.len(r.raw) {
+        return Error(BAD_SCHEMA)
+    }
+    Ok(n)
+}
+
+fn read_name(mut r: SchemaReader) -> Result[String, String] {
+    let n = read_count(mut r)?
+    if list.len(r.raw) - r.at < n {
+        return Error(BAD_SCHEMA)
+    }
+    let text = string.from_utf8(clone(list.slice(r.raw, r.at, r.at + n))) ?=> |_| BAD_SCHEMA
+    r.at += n
+    Ok(take text)
+}
+
+fn read_types(mut r: SchemaReader, count: u64, depth: u64) -> Result[List[u64], String] {
+    let mut kids: List[u64] = []
+    for _ in 0 .. count {
+        let kid = read_type(mut r, depth)?
+        list.push(mut kids, kid)
+    }
+    Ok(take kids)
+}
+
+fn read_type(mut r: SchemaReader, depth: u64) -> Result[u64, String] {
+    if depth > 256 {
+        return Error("the entry schema nests too deeply")
+    }
+    let op = read_mark(mut r)?
+    let kids = if op == 14 || op == 16 || op == 21 {
+        read_types(mut r, 1, depth + 1)?
+    } else if op == 15 || op == 17 {
+        read_types(mut r, 2, depth + 1)?
+    } else if op == 18 {
+        let count = read_count(mut r)?
+        read_types(mut r, count, depth + 1)?
+    } else if op == 19 {
+        [read_count(mut r)?]
+    } else if op <= 13 || op == 20 {
+        []
+    } else {
+        return Error(BAD_SCHEMA)
+    }
+    list.push(mut r.nodes, evaluator.mcp_schema.TyNode(op, kids: take kids))
+    Ok(list.len(r.nodes) - 1)
+}
+
+/// The codec that the canonical schema bytes `raw` describe.
+pub fn schema_codec(raw: Bytes) -> Result[Codec, String] {
+    let mut r = SchemaReader(raw: clone(raw), at: 0, nodes: [])
+    let mark = read_mark(mut r)?
+    if mark != 3 && mark != 4 {
+        return Error(BAD_SCHEMA)
+    }
+    let count = read_count(mut r)?
+    let mut defs: List[evaluator.mcp_schema.CodecDef] = []
+    for _ in 0 .. count {
+        let name = read_name(mut r)?
+        let args = read_count(mut r)?
+        let arguments = read_types(mut r, args, 0)?
+        let kind = read_mark(mut r)?
+        let mut members: List[evaluator.mcp_schema.CodecMember] = []
+        let mut via = 0u64
+        if kind == 2 {
+            via = read_type(mut r, 0)?
+        } else if kind > 2 {
+            return Error(BAD_SCHEMA)
+        } else {
+            let entries = read_count(mut r)?
+            for _ in 0 .. entries {
+                // Bit 0 marks a removed member, and bit 1 a variant that names its fields.
+                let marks = read_mark(mut r)?
+                let member = read_name(mut r)?
+                let fields = if kind == 0 {
+                    1
+                } else {
+                    read_count(mut r)?
+                }
+                let mut labels: List[String] = []
+                let mut types: List[u64] = []
+                for _ in 0 .. fields {
+                    if marks > 1 {
+                        list.push(mut labels, read_name(mut r)?)
+                    }
+                    list.push(mut types, read_type(mut r, 0)?)
+                }
+                list.push(
+                    mut members,
+                    evaluator.mcp_schema.CodecMember(
+                        name: take member,
+                        removed: marks & 1 == 1,
+                        labels: take labels,
+                        types: take types,
+                    ),
+                )
+            }
+        }
+        list.push(
+            mut defs,
+            evaluator.mcp_schema.CodecDef(
+                name: take name,
+                kind,
+                arguments: take arguments,
+                members: take members,
+                via,
+            ),
+        )
+    }
+    let root = read_type(mut r, 0)?
+    if r.at != list.len(r.raw) {
+        return Error(BAD_SCHEMA)
+    }
+    for node in r.nodes {
+        if node.op == 19 && node.kids[0] >= list.len(defs) {
+            return Error(BAD_SCHEMA)
+        }
+    }
+    Ok(evaluator.mcp_schema.Codec(key: mark == 4, root, defs: take defs, nodes: clone(r.nodes)))
+}
+
+fn mcp_answer(
+    entries: List[Entry],
+    indices: List[u64],
+    request: std.json.Json,
+    call: scoped fn(u64, Bytes) -> Result[(String, bool), String] waits,
+    read: scoped fn(u64, Bytes) -> Result[String, String] waits,
+) -> Result[String, String] waits {
+    let method = field_text(request, "method")
+    if method == "initialize" {
+        return Ok(
+            "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"hirsel\",\"version\":\"1\"}}",
+        )
+    }
+    if method == "ping" {
+        return Ok("{}")
+    }
+    if method == "tools/list"
+        || method == "resources/list"
+        || method == "resources/templates/list" {
+        return listing(entries, indices, method)
+    }
+    let Some(params) = member(request, "params") else {
+        return Error("missing params")
+    }
+    if method == "tools/call" {
+        let name = field_text(params, "name")
+        for slot in 0u64 .. list.len(indices) {
+            let e = view entries[indices[slot]]
+            if e.kind == "query" || tool_name(e) != name {
+                continue
+            }
+            let Ok(arg) = tool_arg(e, params) else {
+                return Ok(tool_result("{\"tag\":\"Invalid\"}", false))
+            }
+            return Ok(
+                match call(slot, arg) {
+                    Ok((json, ok)) => tool_result(json, ok),
+                    Error(_) => tool_result("{\"tag\":\"NotSent\"}", false),
+                },
+            )
+        }
+        return Error("unknown tool")
+    }
+    if method == "resources/read" {
+        let uri = field_text(params, "uri")
+        let (path, body) = parse_resource(uri)?
+        for slot in 0u64 .. list.len(indices) {
+            let e = view entries[indices[slot]]
+            if e.kind != "query" || e.path != path {
+                continue
+            }
+            let answer = read(slot, encode(e.args, body)?)?
+            return Ok(
+                "{\"contents\":[{\"uri\":\(std.json.quote(uri)),\"mimeType\":\"application/json\",\"text\":\(std.json.quote(answer))}]}",
+            )
+        }
+        return Error("unknown resource")
+    }
+    Error("method not found")
+}
+
+/// Answers the MCP requests that `next` reads until it has no more. `indices` are the exposed `entries`. `call`
+/// and `read` run the entry at a position of `indices` with its encoded argument.
+pub fn mcp_serve(
+    entries: List[Entry],
+    indices: List[u64],
+    next: scoped fn() -> Result[Option[String], String] waits,
+    emit: scoped fn(String) -> bool waits,
+    call: scoped fn(u64, Bytes) -> Result[(String, bool), String] waits,
+    read: scoped fn(u64, Bytes) -> Result[String, String] waits,
+) -> Result[(), String] waits {
+    let reply = scoped fn(line: String) -> Option[String] waits {
+        region r {
+            let Ok(request) = std.json.parse(r, clone(line)) else {
+                return Some(
+                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n",
+                )
+            }
+            let Some(id) = member(request, "id") else {
+                return None
+            }
+            let prefix = "{\"jsonrpc\":\"2.0\",\"id\":\(raw_json(id))"
+            Some(
+                match mcp_answer(entries, indices, request, call, read) {
+                    Ok(body) => "\(prefix),\"result\":\(body)}\n",
+                    Error(
+                        why,
+                    ) => "\(prefix),\"error\":{\"code\":-32602,\"message\":\(std.json.quote(why))}}\n",
+                },
+            )
+        }
+    }
+    loop {
+        match next()? {
+            None => return Ok(()),
+            Some(line) => if let Some(text) = reply(line) {
+                if !emit(text) {
+                    return Error("could not write MCP response")
+                }
+            },
+        }
+    }
+}

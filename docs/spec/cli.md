@@ -349,18 +349,25 @@ different pinned host. Add `--json` for the whole page:
 | `revision`, `install_id`, `operation`, `decision` | The saved installation revision and its identities, in hexadecimal. |
 | `root`, `declarations`, `release` | The installed App. `release` is null for an unsigned archive. |
 | `settled` | Whether every member of this revision serves. |
+| `state` | What the host says about the member now. See below. |
 | `active` | The member's `birth`, `activation`, `generation` and `offers` digest, or null before it serves. |
 | `permissions` | Each reviewed offer: `key`, `interface`, `identity`, `kind`, `recovery`, `review` and `selection`. |
 
-`selection` is null until the member is active. An unknown installation or member exits 1, and
+`state` has a `tag`:
+
+| `tag` | Meaning |
+|---|---|
+| `Serving` | The member runs. `active` and every `selection` are set. |
+| `Stopped` | The host does not start it. `workload` names what holds it back, `detail` says why, and `reason` is `Parked`, `Retiring`, `Unfinished`, `Failed` or `Refused`. |
+
+`selection` is null unless the member serves. An unknown installation or member exits 1, and
 an installation that changed during the read exits 75.
 Listing opens no session. If the selected member is `Cold`, listing asks the
-host to wake it through the ordinary cold-wake path and waits for the existing
-call timeout. Parked, stopped and failed members stay stopped and are reported
-as inactive with their saved state. A timeout exits 75. Select the complete
-`selection` string for one reviewed offer. A permission key alone can name
-multiple operations. `hirsel mcp --instance` remains unavailable until its
-session transport is implemented.
+host to wake it, with the members it depends on. The host answers when the
+state changes, so a member that cannot start is reported at once and stays
+stopped. A member that is still starting after 30 seconds exits 75. `hirsel status`
+wakes nothing. Select the complete `selection` string for one reviewed offer. A
+permission key alone can name multiple operations.
 
 ```sh
 hirsel call --instance work --tenant test --member api --allow "$SELECTION" -- main/double --arg 7
@@ -375,13 +382,24 @@ Repeat `--allow` for distinct entries. Installed queries return one complete
 image without subscriptions. A new activation or generation needs a fresh
 listing and review. Installed calls do not take a URL or Place credential.
 
-The direct call prints its 16-byte operation ID on stderr and records the
-exact intent privately before issuance. If the reply is lost, use the same
-`--request-id HEX` with the original selection and arguments while the
-session remains authorized. Only Platform issues the request. A changed
-intent or expired grant refuses. The direct call ends its session after a
-reply. MCP ends its session on exit. Both expire after five minutes and do
-not renew approval automatically.
+ENTRY must be the entry that the selection approves, and its flags are those of
+`hirsel call --url`. Opening the session wakes a `Cold` member the same way
+`--list` does. A selection from before the member's latest start is refused.
+
+A query sends no recorded request and runs again each time. For every other
+entry the call prints its 16-byte operation ID on stderr and saves the exact
+intent privately before it is sent. If the reply is lost, repeat the command
+with `--request-id HEX` while its session lasts. The host then returns the
+outcome of a recovered transaction and does not apply it again. An entry without
+recovery is not sent a second time. A call that was given `--request-id` also
+saves its answer, and repeating it prints that answer. A changed intent or
+an expired session refuses. The direct call ends its session after a reply.
+
+`hirsel mcp --instance` opens one session when it starts and ends it when its input ends.
+Each transaction is a new request. Tool names, input schemas and results are those of
+`hirsel mcp --url`, and queries are resources. A refused call is a tool error whose
+`reason` says why. Both sessions expire after five minutes and do not renew approval
+automatically.
 
 ## Driving a Place from an agent
 

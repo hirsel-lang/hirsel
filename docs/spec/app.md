@@ -645,8 +645,9 @@ callable identity. Another key for the same entry can have different
 application limits. Sharing a key across entries or members grants no
 additional access. MCP accepts at most one selection per entry.
 A changed installation, birth, activation or offer requires a fresh selection.
-So does each new start of the Place, after a restart or a wake. While the Place is not
-running, `--list` reports each permission with a null `selection`.
+So does each new start of the Place, after a restart or a wake. `--list` and opening a session
+wake a `Cold` Place. A Place that is parked, retired or failed stays stopped, and `--list`
+then reports the reason and a null `selection` for each permission.
 
 For a hosted Place, `AppHostedCaller.install_id` names the installation
 that owns the **caller** (A). Supply its physical Place name and current
@@ -692,8 +693,8 @@ Removing and later approving the selection again does not revive that request.
 
 The host opens the caller's session with `AppHostedSessionAsk` and approves the
 selection with a consent edit. The standalone CLI lists an installed member's offers with
-`call --instance --list` and invokes entries through the same operator session,
-consent and dispatch requests. It still reports `unavailable` for `mcp --instance`.
+`call --instance --list`. `call --instance` and `mcp --instance` invoke entries through the
+same operator session, consent and dispatch requests.
 
 A serving class child can use its own `places.Seed` in a Process or Packed
 execution. It needs no `Places` grant or child class of its own. Approve the

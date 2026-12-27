@@ -39,14 +39,62 @@ fn app_selection(scope: platform.operator.AppScope, offer: runner.PermissionOffe
     std.hex.encode(raw)
 }
 
+/// Why the host does not start a member that is stopped, as a name and its detail.
+fn stop_words(why: platform.operator.AppStop) -> (String, String) {
+    match why {
+        ParkedStop => ("Parked", "its request waits in a parked release"),
+        RetiringStop => ("Retiring", "it is retired or being retired"),
+        UnfinishedStop => ("Unfinished", "its installation did not finish"),
+        FailedStop(detail) => ("Failed", clone(detail)),
+        RefusedStop(detail) => ("Refused", clone(detail)),
+    }
+}
+
+/// The reason a stopped member gives, naming the workload that holds it back.
+fn stop_reason(workload: String, why: platform.operator.AppStop) -> String {
+    let (name, detail) = stop_words(why)
+    "the App member does not start: \(workload) is \(name) (\(detail))"
+}
+
+fn member_state(mut out: String, state: platform.operator.AppMember) {
+    string.push(mut out, ",\"state\":{\"tag\":")
+    match state {
+        AppServing(_) => string.push(mut out, "\"Serving\"}"),
+        AppStarting => string.push(mut out, "\"Starting\"}"),
+        AppStopped(workload, why) => {
+            let (name, detail) = stop_words(why)
+            string.push(mut out, "\"Stopped\"")
+            field(mut out, "workload", workload)
+            field(mut out, "reason", name)
+            field(mut out, "detail", detail)
+            string.push(mut out, "}")
+        },
+        AppUnknownInstallation | AppUnknownMember(_) => string.push(mut out, "\"Unknown\"}"),
+    }
+}
+
 /// One JSON line for `member`. The offers come from the running activation when there is one, and
 /// from the reviewed plan otherwise. Only a running activation has selections.
 fn installation_page(
     receipt: platform.operator.InstallationReceipt,
     member: String,
-    live: Option[platform.operator.AppPermissions],
+    state: platform.operator.AppMember,
 ) -> Result[String, (u8, String)] {
     let plan = view receipt.plan
+    let live = match view state {
+        AppServing(page) => Some(page),
+        AppStarting | AppStopped(..) => None,
+        AppUnknownInstallation => return Error((
+            1, "tenant \(plan.tenant) has no installation named \(plan.alias) on this host",
+        )),
+        AppUnknownMember(known) => {
+            let mut members = ""
+            string.join(mut members, known, ", ")
+            return Error((
+                1, "installation \(plan.alias) has no member \(member); its members are \(members)",
+            ))
+        },
+    }
     if let Some(page) = view live {
         let scope = view page.scope
         if scope.revision != receipt.revision
@@ -54,12 +102,6 @@ fn installation_page(
             || scope.member != member {
             return Error((75, "the installation changed while it was read; run the command again"))
         }
-    } else if !list.contains(plan.members, member) {
-        let mut members = ""
-        string.join(mut members, plan.members, ", ")
-        return Error((
-            1, "installation \(plan.alias) has no member \(member); its members are \(members)",
-        ))
     }
     let mut out = "{\"tenant\":"
     std.json.push_quoted(mut out, plan.tenant)
@@ -73,12 +115,11 @@ fn installation_page(
     field(mut out, "declarations", "sha256:\(std.hex.encode(plan.declarations))")
     field(mut out, "decision", std.hex.encode(plan.decision))
     installed_release(mut out, plan.release)
-    string.push(mut out, ",\"settled\":\(receipt.settled),\"active\":")
+    string.push(mut out, ",\"settled\":\(receipt.settled)")
+    member_state(mut out, state)
+    string.push(mut out, ",\"active\":")
     match view live {
-        None => string.push(
-            mut out,
-            "null,\"inactive\":\"parked, stopped and Failed members stay stopped\"",
-        ),
+        None => string.push(mut out, "null"),
         Some(page) => {
             let scope = view page.scope
             string.push(
@@ -134,307 +175,469 @@ fn installed_selection(raw: String) -> Result[platform.operator.AppSelection, (u
         ?=> |_| (64u8, "--allow is not a valid App selection")
 }
 
-fn installed_scope_bytes(scope: platform.operator.AppScope) -> Bytes {
-    let mut raw: Bytes = []
-    result.unwrap(std.codec.encode(std.codec.of(), mut raw, scope))
-    take raw
-}
+/// How long a command waits for a Cold member to serve. The host holds each question until the
+/// state changes, so this asks again only when the host's own wait ends first.
+const INSTALLED_WAKE_MS: u64 = 30000
 
-fn installed_operation(r: Random, requested: Option[String]) -> Result[Bytes, (u8, String)] {
-    match requested {
-        None | Some("-") => {
-            let mut raw: Bytes = list.with_capacity(16u64)
-            host.random(r, mut raw)
-            Ok(take raw)
-        },
-        Some(text) => {
-            let value = std.hex.decode_string(text)
-                ?=> |_| (64u8, "--request-id expects hexadecimal operation id")
-            if list.len(value) != 16u64 {
-                return Error((64u8, "--request-id expects 16 bytes"))
-            }
-            Ok(take value)
-        },
+/// The host answers a held question or a delivery within ten seconds.
+const INSTALLED_REPLY_MS: u64 = 15000
+
+/// A consent session lasts five minutes and is not renewed.
+const INSTALLED_SESSION_MS: u64 = 300000
+
+const INSTALLED_REPLY: String = "the host's reply does not describe this App call"
+
+fn installed_exchange(
+    client: platform.operator.OperatorClient,
+    hi: u64,
+    lo: u64,
+    body: platform.operator.Ask,
+    until: Until,
+) -> Result[platform.operator.Answer, (u8, String)] waits {
+    let pinned = platform.operator.PinnedAsk(hi, lo, platform.operator.ask_bytes(body))
+    let Some(take answer) = platform.operator.exchange_client(client, pinned, until) else {
+        return Error((
+            75,
+            "no complete answer came from STATE/operator.sock; check that the host is running, then run the command again",
+        ))
+    }
+    if let ErrorAnswer(class, why) = view answer {
+        Error(operation_refusal(
+            if let ConflictClass = class {
+                Conflict(clone(why))
+            } else {
+                Refusal(class, clone(why))
+            },
+        ))
+    } else {
+        Ok(take answer)
     }
 }
 
-fn installed_arguments(schema: Bytes, words: List[String]) -> Result[Bytes, (u8, String)] {
-    let restored = std.codec.restore_schema(schema, [])
-        ?=> |_| (65u8, "the host returned an invalid entry schema")
-    let plan = std.json.prepare_schema(clone(restored), Strict)
-        ?=> |_| (64u8, "the entry schema cannot be used by hirsel call")
-    if list.len(words) == 0u64 {
-        let mut raw: Bytes = []
-        std.json.wire_bytes(mut raw, plan, "null") ?=> |_| (64u8, "the entry requires an argument")
-        return Ok(take raw)
-    }
-    let root = clone(std.codec.schema_root(restored))
-    if root[0] == 19u8 {
-        let mut definition: Bytes = []
-        for byte in std.codec.schema_definition(restored, std.codec.schema_word(root, 1u64)) {
-            list.push(mut definition, byte)
-        }
-        if definition[0] == 0u8 {
-            let count = std.codec.schema_word(definition, 1u64)
-            let mut object = "{"
-            let mut at = 5u64
-            let mut consumed = 0u64
-            for _ in 0 .. count {
-                let removed = definition[at]
-                at += 1u64
-                let n = std.codec.schema_word(definition, at)
-                at += 4u64
-                let mut name_bytes: Bytes = []
-                for j in at .. at + n {
-                    list.push(mut name_bytes, definition[j])
-                }
-                let name = string.from_utf8(take name_bytes)
-                    ?=> |_| (65u8, "the entry schema has an invalid field name")
-                at += n
-                let field_at = at
-                at = std.codec.schema_next(definition, at)
-                if removed != 0u8 {
-                    continue
-                }
-                if string.byte_len(object) > 1u64 {
-                    string.push(mut object, ",")
-                }
-                string.push(mut object, "\(std.json.quote(name)):")
-                if definition[field_at] == 0u8 {
-                    string.push(mut object, "null")
-                    continue
-                }
-                let mut found = false
-                let mut i = 0u64
-                while i + 1u64 < list.len(words) {
-                    if words[i] == "--\(name)" {
-                        string.push(
-                            mut object,
-                            installed_json_value(definition, field_at, words[i + 1u64]),
-                        )
-                        consumed += 2u64
-                        found = true
-                        break
-                    }
-                    i += 2u64
-                }
-                if !found {
-                    return Error((64u8, "arguments do not match the entry schema"))
-                }
-            }
-            if consumed != list.len(words) {
-                return Error((64u8, "arguments do not match the entry schema"))
-            }
-            string.push(mut object, "}")
-            let mut raw: Bytes = []
-            std.json.wire_bytes(mut raw, plan, object)
-                ?=> |_| (64u8, "arguments do not match the entry schema")
-            return Ok(take raw)
-        }
-    }
-    if list.len(words) != 2u64 || words[0] != "--arg" {
-        return Error((64u8, "installed App entries expect --arg VALUE"))
-    }
-    let mut raw: Bytes = []
-    std.json.wire_bytes(mut raw, plan, words[1])
-        ?=> |_| (64u8, "arguments do not match the entry schema")
-    Ok(take raw)
-}
-
-fn installed_result(schema: Bytes, raw: Bytes) -> Result[String, (u8, String)] {
-    let restored = std.codec.restore_schema(schema, [])
-        ?=> |_| (65u8, "the host returned an invalid result schema")
-    let mut json: Bytes = []
-    std.json.write_walked(restored, raw, mut json)
-        ?=> |_| (65u8, "the App returned an invalid result")
-    Ok(string.from_utf8(take json) ?=> |_| (65u8, "the App returned a non-UTF-8 result"))
-}
-
-const INSTALLED_WAKE_MS: u64 = 30000u64
-
-const INSTALLED_WAKE_POLL_NS: u64 = 200000000u64
-
-fn installed_json_value(schema: Bytes, at: u64, text: String) -> String {
-    let op = schema[at]
-    if op == 2u8 || op == 13u8 {
-        return std.json.quote(text)
-    }
-    if op == 14u8 && schema[at + 1u64] == 3u8 {
-        return std.json.quote(text)
-    }
-    if (op == 11u8 || op == 12u8) && list.contains(["inf", "-inf", "NaN"], text) {
-        return std.json.quote(text)
-    }
-    clone(text)
-}
-
-fn installed_permissions_wait(
+/// Asks the host to wake `member` and answers with its state once it serves or cannot start.
+fn installed_state(
     tenant: String,
     alias: String,
     member: String,
     c: Clock,
     ask: scoped fn(platform.operator.Ask) -> Result[platform.operator.Answer, (u8, String)] waits,
-) -> Result[Option[platform.operator.AppPermissions], (u8, String)] waits {
-    let deadline = host.mono_ns(c) + INSTALLED_WAKE_MS * 1000000u64
-    let saved_answer = match ask(InstallationAsk(clone(tenant), clone(alias))) {
-        Ok(take answer) => take answer,
-        Error(why) => return Error(why),
-    }
-    let InstallationAnswer(saved) = saved_answer else {
-        return Error((65u8, "the host's reply does not describe this installation"))
-    }
-    let Some(receipt) = saved else {
-        return Error((1u8, "the installation is unknown on this host"))
-    }
-    if !list.contains(receipt.plan.members, member) {
-        return Error((1u8, "the installation has no member \(member)"))
-    }
+) -> Result[platform.operator.AppMember, (u8, String)] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), INSTALLED_WAKE_MS)
     loop {
-        let answer = match ask(AppPermissionsAsk(clone(tenant), clone(alias), clone(member))) {
-            Ok(take answer) => take answer,
-            Error(why) => return Error(why),
+        let AppPermissionsAnswer(
+            take state,
+        ) = ask(AppPermissionsAsk(clone(tenant), clone(alias), clone(member)))? else {
+            return Error((65, "the host's reply does not describe this App member"))
         }
-        let AppPermissionsAnswer(take live) = take answer else {
-            return Error((65u8, "the host's reply does not describe this App member"))
+        if let AppStarting = view state {
+            if host.mono_ns(c) >= deadline {
+                return Error((
+                    75,
+                    "the App member is still starting; run the command again to wait longer",
+                ))
+            }
+            continue
         }
-        if let Some(page) = live {
-            return Ok(Some(clone(page)))
+        return Ok(take state)
+    }
+}
+
+fn push_hex(mut out: String, name: String, raw: Bytes) {
+    field(mut out, name, std.hex.encode(raw))
+}
+
+/// The authenticated schemas of one selected offer, as one JSON object.
+fn installed_entry(
+    selection: String,
+    found: platform.operator.AppSchema,
+) -> Result[String, (u8, String)] {
+    let offer = view found.offer
+    if std.codec.fingerprint_of(found.args) != offer.args_fp
+        || std.codec.fingerprint_of(found.result) != offer.result_fp {
+        return Error((65, INSTALLED_REPLY))
+    }
+    let mut out = "{\"selection\":"
+    std.json.push_quoted(mut out, selection)
+    field(mut out, "key", offer.key)
+    push_hex(mut out, "identity", offer.identity)
+    field(mut out, "kind", offer_kind(offer.kind))
+    string.push(mut out, ",\"recovered\":\(offer.recovery == Some(Recovered))")
+    string.push(mut out, ",\"args_max\":\(offer.args_max)")
+    push_hex(mut out, "args", found.args)
+    let mut slots: List[runner.SlotSchema] = []
+    if offer.kind == Query {
+        let codec: std.codec.Codec[(Bytes, List[runner.SlotSchema])] = std.codec.of()
+        let (
+            value,
+            take named,
+        ) = std.codec.decode(codec, found.result) ?=> |_| (65, INSTALLED_REPLY)
+        push_hex(mut out, "result", value)
+        slots = take named
+    } else {
+        push_hex(mut out, "result", found.result)
+    }
+    string.push(mut out, ",\"slots\":[")
+    for i in 0u64 .. list.len(slots) {
+        if i != 0 {
+            string.push(mut out, ",")
         }
-        if host.mono_ns(c) >= deadline {
+        string.push(mut out, "{\"name\":")
+        std.json.push_quoted(mut out, slots[i].name)
+        string.push(mut out, ",\"disclosed\":\(slots[i].disclosed)")
+        push_hex(mut out, "value", slots[i].value)
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]}")
+    Ok(take out)
+}
+
+/// Opens a session for exactly `allows` and prints its grant and the selected entries.
+fn open_installed(
+    tenant: String,
+    alias: String,
+    member: String,
+    allows: List[String],
+    c: Clock,
+    r: Random,
+    ask: scoped fn(platform.operator.Ask) -> Result[platform.operator.Answer, (u8, String)] waits,
+) -> Result[String, (u8, String)] waits {
+    let mut selections: List[platform.operator.AppSelection] = []
+    for raw in allows {
+        let selection = installed_selection(raw)?
+        let scope = view selection.scope
+        if scope.tenant != tenant || scope.alias != alias || scope.member != member {
             return Error((
-                75u8,
-                "the App member did not become active before the call timeout; parked, stopped and Failed members stay stopped",
+                1, "the selection names \(scope.tenant)/\(scope.alias)/\(scope.member), not this member",
             ))
         }
-        std.clock.sleep_ns(c, INSTALLED_WAKE_POLL_NS)
+        list.push(mut selections, take selection)
     }
-}
-
-fn installed_words(argv: Args, start: u64) -> List[String] {
-    let mut words: List[String] = list.new()
-    let mut i = start
-    while i < args.len(argv) {
-        if let Some(word) = args.get(argv, i) {
-            list.push(mut words, clone(word))
+    let page = match installed_state(tenant, alias, member, c, ask)? {
+        AppServing(take page) => take page,
+        AppStopped(workload, why) => return Error((1, stop_reason(workload, why))),
+        AppUnknownInstallation => return Error((
+            1, "tenant \(tenant) has no installation named \(alias) on this host",
+        )),
+        AppUnknownMember(known) => {
+            let mut members = ""
+            string.join(mut members, known, ", ")
+            return Error((
+                1, "installation \(alias) has no member \(member); its members are \(members)",
+            ))
+        },
+        AppStarting => return Error((75, "the App member is still starting")),
+    }
+    for i in 0u64 .. list.len(selections) {
+        let current = list.any(
+            page.projection.offers,
+            scoped fn(offer: runner.PermissionOffer) -> bool {
+                offer.member == member && app_selection(page.scope, offer) == allows[i]
+            },
+        )
+        if !current {
+            return Error((
+                1,
+                "the member started again or its offer changed since this selection was listed; run --list again and review the new selection",
+            ))
         }
-        i += 1u64
     }
-    take words
+    let AppGrantAnswer(grant) = ask(AppSessionAsk(host.wall_ms(c) + INSTALLED_SESSION_MS))? else {
+        return Error((65, INSTALLED_REPLY))
+    }
+    let approve = scoped fn() -> Result[String, (u8, String)] waits {
+        let fresh = scoped fn() -> Bytes waits {
+            let mut raw: Bytes = list.with_capacity(16)
+            host.random(r, mut raw)
+            take raw
+        }
+        let edit = platform.operator.AppConsentEdit(
+            edit: fresh(),
+            expected: 0,
+            set: fresh(),
+            selections: clone(selections),
+        )
+        let _ = ask(AppConsentEditAsk(clone(grant), take edit))?
+        let mut raw: Bytes = []
+        result.unwrap(std.codec.encode(std.codec.of(), mut raw, grant))
+        let mut out = "{\"grant\":\"\(std.hex.encode(raw))\",\"entries\":["
+        for i in 0u64 .. list.len(selections) {
+            let AppSchemaAnswer(
+                found,
+            ) = ask(AppSchemaAsk(clone(grant), clone(selections[i])))? else {
+                return Error((65, INSTALLED_REPLY))
+            }
+            if i != 0 {
+                string.push(mut out, ",")
+            }
+            string.push(mut out, installed_entry(allows[i], found)?)
+        }
+        string.push(mut out, "]}\n")
+        Ok(take out)
+    }
+    let opened = approve()
+    if result.is_err(opened) {
+        let _ = ask(AppEndAsk(clone(grant)))
+    }
+    take opened
 }
 
-fn ask_installed_call(
+fn cover_json(mut out: String, item: runner.SlotCover) {
+    string.push(mut out, "{\"slot\":\(item.slot),\"spans\":")
+    match view item.cover {
+        Opaque => string.push(mut out, "null,\"tail\":null}"),
+        Covered(spans, tail) => {
+            let bound = scoped fn(key: Option[Bytes]) -> String {
+                match key {
+                    Some(raw) => "\"\(std.hex.encode(raw))\"",
+                    None => "null",
+                }
+            }
+            string.push(mut out, "[")
+            for i in 0u64 .. list.len(spans) {
+                if i != 0 {
+                    string.push(mut out, ",")
+                }
+                string.push(mut out, "[\(bound(spans[i].lo)),\(bound(spans[i].hi))]")
+            }
+            let limit = match tail {
+                Some(n) => "\(n)",
+                None => "null",
+            }
+            string.push(mut out, "],\"tail\":\(limit)}")
+        },
+    }
+}
+
+fn outcome_json(value: runner.Outcome, version: u64) -> Option[String] {
+    let kind = match value {
+        Returned(
+            raw,
+        ) => return Some(
+            "{\"tag\":\"Returned\",\"version\":\(version),\"raw\":\"\(std.hex.encode(raw))\"}\n",
+        ),
+        InDoubt => return Some("{\"tag\":\"InDoubt\",\"version\":\(version)}\n"),
+        Abandoned => return Some("{\"tag\":\"Abandoned\",\"version\":\(version)}\n"),
+        Failed(_) => "Failed",
+        Refused(_) => "Refused",
+    }
+    let json = result.ok(std.json.text(value))?
+    region r {
+        let Ok(doc) = std.json.parse(r, json) else {
+            return None
+        }
+        let Some(detail) = std.json.field(doc, kind) else {
+            return None
+        }
+        let mut out = "{\"tag\":\"\(kind)\",\"version\":\(version),\"detail\":"
+        std.json.push_json(mut out, detail)
+        string.push(mut out, "}\n")
+        Some(take out)
+    }
+}
+
+/// The one outcome or query image that the reply to `request` carries, as one JSON line. `None`
+/// means the reply is not the answer to this request.
+fn installed_outcome(raw: Bytes, request: Bytes) -> Option[String] {
+    if list.len(raw) < 2 || raw[0] != 0 {
+        return None
+    }
+    let codec: std.codec.Codec[runner.FrontResult] = std.codec.of()
+    let Ok(Answer(take frame)) = std.codec.decode_at(codec, raw, 1) else {
+        return None
+    }
+    let Batch(version, Holder, 0, groups, done, local, queued, None, None) = view frame else {
+        return None
+    }
+    if !list.is_empty(queued) || list.len(groups) + list.len(done) + list.len(local) != 1 {
+        return None
+    }
+    if !list.is_empty(done) {
+        let ids: std.codec.Codec[runner.StreamId] = std.codec.of()
+        let stream = result.ok(std.codec.decode(ids, request))?
+        if done[0].stream != stream || done[0].p != 0 {
+            return None
+        }
+        return outcome_json(done[0].outcome, version)
+    }
+    if !list.is_empty(local) {
+        if local[0].id != 1 {
+            return None
+        }
+        return outcome_json(local[0].outcome, version)
+    }
+    let Complete(1, value, rows, covers) = view groups[0] else {
+        return None
+    }
+    let mut out = "{\"tag\":\"Cut\",\"version\":\(version),\"raw\":\"\(std.hex.encode(value))\",\"rows\":["
+    for i in 0u64 .. list.len(rows) {
+        if i != 0 {
+            string.push(mut out, ",")
+        }
+        let row = view rows[i]
+        string.push(
+            mut out, "{\"slot\":\(row.slot),\"key\":\"\(std.hex.encode(row.key))\",\"value\":",
+        )
+        match view row.value {
+            Some(cell) => string.push(mut out, "\"\(std.hex.encode(cell))\"}"),
+            None => string.push(mut out, "null}"),
+        }
+    }
+    string.push(mut out, "],\"coverage\":[")
+    for i in 0u64 .. list.len(covers) {
+        if i != 0 {
+            string.push(mut out, ",")
+        }
+        cover_json(mut out, covers[i])
+    }
+    string.push(mut out, "]}\n")
+    Some(take out)
+}
+
+fn installed_grant(raw: String) -> Result[platform.operator.AppGrant, (u8, String)] {
+    let invalid = "the saved App session is not valid"
+    let Ok(packed) = std.hex.decode_string(raw) else {
+        return Error((64, invalid))
+    }
+    let codec: std.codec.Codec[platform.operator.AppGrant] = std.codec.of()
+    match std.codec.decode(codec, packed) {
+        Ok(take grant) => Ok(take grant),
+        Error(_) => Error((64, invalid)),
+    }
+}
+
+/// Issues and delivers the call in `fields`: the grant, operation, selection and encoded argument,
+/// each in hexadecimal. The session ends unless `keep` is set or the call's outcome is unknown,
+/// because the same fields then recover it.
+fn send_installed(
+    fields: List[String],
+    keep: bool,
+    ask: scoped fn(platform.operator.Ask) -> Result[platform.operator.Answer, (u8, String)] waits,
+) -> Result[String, (u8, String)] waits {
+    let grant = installed_grant(fields[0])?
+    let operation = std.hex.decode_string(fields[1]) ?=> |_| (64, "the operation id is not valid")
+    let selection = installed_selection(fields[2])?
+    let argument = std.hex.decode_string(fields[3]) ?=> |_| (64, "the argument is not valid")
+    let run = scoped fn() -> Result[String, (u8, String)] waits {
+        let AppRequestAnswer(
+            request,
+        ) = ask(AppIssueAsk(
+            clone(grant),
+            clone(operation),
+            clone(selection),
+            clone(argument),
+        ))? else {
+            return Error((65, INSTALLED_REPLY))
+        }
+        let AppResultAnswer(
+            raw,
+        ) = ask(AppDispatchAsk(
+            clone(grant),
+            clone(selection),
+            clone(request),
+            clone(argument),
+        ))? else {
+            return Error((75, INSTALLED_REPLY))
+        }
+        if raw == [4u8] {
+            return Error((77, "the App refused this caller"))
+        }
+        match installed_outcome(raw, request) {
+            Some(take text) => Ok(take text),
+            None => Error((
+                75,
+                "the App gave no complete answer, so the call's outcome is unknown",
+            )),
+        }
+    }
+    let sent = run()
+    if let Error((75, _)) = view sent {
+        return take sent
+    }
+    if keep {
+        return take sent
+    }
+    let _ = ask(AppEndAsk(clone(grant)))
+    take sent
+}
+
+/// The step on standard input and its fields, a JSON array of text.
+fn session_fields(input: Stdin) -> Option[List[String]] waits {
+    let mut source = std.io.lines(Stdin(input), 4194304)
+    let mut line = ""
+    let Ok(true) = std.io.read_line(mut source, mut line) else {
+        return None
+    }
+    let mut fields: List[String] = []
+    region r {
+        let Ok(row) = std.json.parse(r, line) else {
+            return None
+        }
+        for i in 0u64 .. std.json.array_len(row)? {
+            list.push(mut fields, clone(std.json.as_text(std.json.array_get(row, i)?)?))
+        }
+    }
+    if list.is_empty(fields) {
+        return None
+    }
+    Some(take fields)
+}
+
+fn ask_installed_session(
     take route: OperatorRoute,
     c: Clock,
     r: Random,
     argv: Args,
-    format: String,
+    input: Stdin,
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {
+    let command = "hirsel call --instance"
     let (
         Some(hi),
         Some(lo),
-        Some(tenant),
-        Some(alias),
-        Some(member),
-        Some(allow),
-        requested,
-    ) = (
-        zeroable_count_arg(argv, 2, int.U64_MAX),
-        zeroable_count_arg(argv, 3, int.U64_MAX),
-        argument(argv, 4),
-        argument(argv, 5),
-        argument(argv, 6),
-        argument(argv, 7),
-        argument(argv, 8),
-    ) else {
-        return Error(refuse(
-            err,
-            "installation",
-            "expected a pinned catalog, tenant, alias, member, selection and request id",
-            64u8,
-        ))
+    ) = (zeroable_count_arg(argv, 1, int.U64_MAX), zeroable_count_arg(argv, 2, int.U64_MAX)) else {
+        return Error(cli_support.refuse(err, command, "expected a pinned catalog", 64))
     }
-    let selection = installed_selection(allow) ?=> |why| refuse(err, "installation", why.1, why.0)
-    let operation = installed_operation(r, requested)
-        ?=> |why| refuse(err, "installation", why.1, why.0)
+    let Some(fields) = session_fields(input) else {
+        return Error(cli_support.refuse(err, command, "expected an App session step", 64))
+    }
     let client = operator_for(take route, platform.operator.CatalogStore(hi, lo), err)?
-    let until_ms = host.wall_ms(c) + 300000u64
-    let until = within(c, 300000u64)
     let ask = scoped fn(
         body: platform.operator.Ask,
     ) -> Result[platform.operator.Answer, (u8, String)] waits {
-        let pinned = platform.operator.PinnedAsk(hi, lo, platform.operator.ask_bytes(body))
-        let Some(take answer) = platform.operator.exchange_client(client, pinned, until) else {
-            return Error((
-                75u8,
-                "no complete answer came from STATE/operator.sock; run the command again with the same --request-id",
-            ))
+        installed_exchange(client, hi, lo, body, within(c, INSTALLED_REPLY_MS))
+    }
+    let count = list.len(fields)
+    let done = if fields[0] == "open" && count >= 5 {
+        open_installed(
+            fields[1],
+            fields[2],
+            fields[3],
+            clone(list.slice(fields, 4, count)),
+            c,
+            r,
+            ask,
+        )
+    } else if (fields[0] == "send" || fields[0] == "send-end") && count == 5 {
+        send_installed(clone(list.slice(fields, 1, count)), fields[0] == "send", ask)
+    } else if fields[0] == "end" && count == 2 {
+        match installed_grant(fields[1]) {
+            Ok(grant) => match ask(AppEndAsk(clone(grant))) {
+                Ok(_) => Ok(""),
+                Error(why) => Error(clone(why)),
+            },
+            Error(why) => Error(clone(why)),
         }
-        if let ErrorAnswer(class, why) = view answer {
-            Error(operation_refusal(
-                if let ConflictClass = class {
-                    Conflict(clone(why))
-                } else {
-                    Refusal(class, clone(why))
-                },
-            ))
-        } else {
-            Ok(take answer)
-        }
+    } else {
+        Error((64, "expected an App session step"))
     }
-    let Some(
-        page,
-    ) = installed_permissions_wait(clone(tenant), clone(alias), clone(member), c, ask)
-        ?=> |why| refuse(err, "installation", why.1, why.0) else {
-        return Error(refuse(
-            err,
-            "installation",
-            "the App member is inactive; parked, stopped and Failed members stay stopped",
-            75u8,
-        ))
+    match done {
+        Ok(text) => {
+            stdout.write(out, text) ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error((status, why)) => Error(cli_support.refuse(err, command, why, status)),
     }
-    if installed_scope_bytes(selection.scope) != installed_scope_bytes(page.scope) {
-        return Error(refuse(err, "installation", "the selection is out of date; list again", 1u8))
-    }
-    let AppGrantAnswer(
-        grant,
-    ) = ask(AppSessionAsk(until_ms)) ?=> |why| refuse(err, "installation", why.1, why.0) else {
-        return Error(refuse(err, "installation", "the host returned no App session", 65u8))
-    }
-    let edit = platform.operator.AppConsentEdit(
-        edit: clone(operation),
-        expected: 0u64,
-        set: clone(operation),
-        selections: [clone(selection)],
-    )
-    let _ = ask(AppConsentEditAsk(clone(grant), edit))
-        ?=> |why| refuse(err, "installation", why.1, why.0)
-    let AppSchemaAnswer(
-        schema,
-    ) = ask(AppSchemaAsk(clone(grant), clone(selection)))
-        ?=> |why| refuse(err, "installation", why.1, why.0) else {
-        return Error(refuse(err, "installation", "the host returned no entry schema", 65u8))
-    }
-    let encoded_args = installed_arguments(schema.args, installed_words(argv, 9u64))
-        ?=> |why| refuse(err, "installation", why.1, why.0)
-    let AppRequestAnswer(
-        request,
-    ) = ask(AppIssueAsk(clone(grant), clone(operation), clone(selection), clone(encoded_args)))
-        ?=> |why| refuse(err, "installation", why.1, why.0) else {
-        return Error(refuse(err, "installation", "the host returned no App request", 65u8))
-    }
-    let AppResultAnswer(
-        result,
-    ) = ask(AppDispatchAsk(clone(grant), clone(selection), request, encoded_args))
-        ?=> |why| refuse(err, "installation", why.1, why.0) else {
-        return Error(refuse(err, "installation", "the host returned no App result", 65u8))
-    }
-    let _ = ask(AppEndAsk(clone(grant)))
-    let body = installed_result(schema.result, result)
-        ?=> |why| refuse(err, "installation", why.1, why.0)
-    stdout.write(out, "\(std.hex.encode(operation))\n\(body)\n") ?=> |_| Exit(status: 74)
-    Ok(())
 }
 
 fn ask_installation(
@@ -479,28 +682,10 @@ fn ask_installation(
     }
     let command = "hirsel call --instance"
     let client = operator_for(take route, platform.operator.CatalogStore(hi, lo), err)?
-    let until = within(c, ASK_MS)
     let ask = scoped fn(
         body: platform.operator.Ask,
     ) -> Result[platform.operator.Answer, (u8, String)] waits {
-        let pinned = platform.operator.PinnedAsk(hi, lo, platform.operator.ask_bytes(body))
-        let Some(take answer) = platform.operator.exchange_client(client, pinned, until) else {
-            return Error((
-                75,
-                "no complete answer came from STATE/operator.sock; check that the host is running, then run the command again",
-            ))
-        }
-        if let ErrorAnswer(class, why) = view answer {
-            Error(operation_refusal(
-                if let ConflictClass = class {
-                    Conflict(clone(why))
-                } else {
-                    Refusal(class, clone(why))
-                },
-            ))
-        } else {
-            Ok(take answer)
-        }
+        installed_exchange(client, hi, lo, body, within(c, INSTALLED_REPLY_MS))
     }
     let read = scoped fn() -> Result[String, (u8, String)] waits {
         let other = "the host's reply does not describe this installation"
@@ -519,14 +704,14 @@ fn ask_installation(
                 None => Ok("-"),
             }
         }
-        let live = installed_permissions_wait(clone(tenant), clone(alias), clone(member), c, ask)?;
+        let state = installed_state(tenant, alias, member, c, ask)?
         let InstallationAnswer(saved) = ask(InstallationAsk(clone(tenant), clone(alias)))? else {
             return Error((65, other))
         }
         let Some(receipt) = saved else {
             return Error((1, "tenant \(tenant) has no installation named \(alias) on this host"))
         }
-        installation_page(receipt, member, live)
+        installation_page(receipt, member, state)
     }
     match read() {
         Ok(page) => {

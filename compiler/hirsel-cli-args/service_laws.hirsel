@@ -3378,3 +3378,152 @@ fn an_installation_plan_submits_the_same_app_ids_and_revision(d: Dir) waits {
     assert(sent.ids.operation == ids.operation && sent.ids.previous == Some(clone(base)))
     assert(sent.install.deploy.target == other)
 }
+
+type InstalledNote: codec {
+    title: String,
+    count: u64,
+    pinned: bool,
+}
+
+type InstalledShape: codec = Dot | Line(u64, i32) | Named(Map[String, List[InstalledNote]])
+
+fn wire_schema[T](c: std.codec.Codec[T]) -> Bytes {
+    let mut raw: Bytes = []
+    result.unwrap(std.codec.schema(c, mut raw))
+    take raw
+}
+
+@test
+fn a_schema_from_the_host_reads_back_as_the_same_type() {
+    let shape: std.codec.Codec[(InstalledShape, Option[InstalledNote])] = std.codec.of()
+    let raw = wire_schema(shape)
+    let read = result.unwrap(place_description.schema_codec(raw))
+    assert(result.unwrap(place_description.schema_bytes(read)) == raw)
+}
+
+fn payload_step(payload: Bytes) -> String {
+    region r {
+        let row = result.unwrap(std.json.parse(r, string.lossy_utf8(payload)))
+        clone(option.unwrap(std.json.as_text(option.unwrap(std.json.array_get(row, 0)))))
+    }
+}
+
+@test
+fn an_installed_call_is_sent_once_for_each_request_id() waits {
+    let notes: std.codec.Codec[InstalledNote] = std.codec.of()
+    let texts: std.codec.Codec[String] = std.codec.of()
+    let hex = scoped fn(raw: Bytes) -> String {
+        std.hex.encode(raw)
+    }
+    let mut identity: Bytes = [3u8]
+    list.extend(mut identity, b"app/main/note(")
+    let opened = "{\"grant\":\"a0\",\"entries\":[{\"selection\":\"b0\",\"key\":\"note\",\"identity\":\"\(hex(identity))\",\"kind\":\"transact\",\"recovered\":true,\"args_max\":4096,\"args\":\"\(hex(wire_schema(notes)))\",\"result\":\"\(hex(wire_schema(texts)))\",\"slots\":[]}]}\n"
+    let mut done: Bytes = []
+    result.unwrap(std.codec.encode(texts, mut done, "saved"))
+    let answer = "{\"tag\":\"Returned\",\"version\":4,\"raw\":\"\(hex(done))\"}\n"
+    let mut wanted: Bytes = []
+    result
+        .unwrap(std.codec.encode(
+        notes,
+        mut wanted,
+        InstalledNote(title: "a b", count: 7, pinned: true),
+    ))
+
+    let mut kept: Map[String, Bytes] = map.new()
+    let mut steps: List[String] = []
+    let mut sent: List[String] = []
+    let mut run = scoped fn(id: String, entry: String, count: String) -> render.Output waits {
+        service_commands.installed_call(
+            service_commands.InstalledCall(
+                tenant: "t",
+                alias: "site",
+                member: "web",
+                context: None,
+                allow: "b0",
+                request_id: Some(clone(id)),
+                arguments: [
+                    clone(entry),
+                    "--title",
+                    "a b",
+                    "--count",
+                    clone(count),
+                    "--pinned",
+                    "true",
+                ],
+            ),
+            scoped fn(_c: Option[String]) -> Result[service_commands.LocalCatalog, String] waits {
+                Ok(service_commands.LocalCatalog(state: "/state", hi: 11, lo: 37))
+            },
+            scoped fn(
+                _state: String,
+                argv: List[String],
+                payload: Bytes,
+            ) -> Result[(u8, Bytes, Bytes), String] waits {
+                // The launcher shell starts the operator client with a payload only in this shape.
+                assert(list.len(argv) == 3 && !list.is_empty(payload))
+                let step = payload_step(payload)
+                list.push(mut steps, clone(step))
+                match step {
+                    "open" => Ok((0, string.into_bytes(clone(opened)), b"")),
+                    "send-end" => {
+                        list.push(mut sent, string.lossy_utf8(payload))
+                        // The first answer is lost after the host took the call.
+                        if list.len(sent) == 1 {
+                            Ok((75, b"", b"hirsel call --instance: no complete answer came"))
+                        } else {
+                            Ok((0, string.into_bytes(clone(answer)), b""))
+                        }
+                    },
+                    _ => Ok((0, b"", b"")),
+                }
+            },
+            scoped fn(
+                name: String,
+                change: service_commands.RequestChange,
+            ) -> service_commands.RequestAnswer waits {
+                match change {
+                    LookRequest => match map.get(kept, name) {
+                        Some(raw) => RequestStored(clone(raw)),
+                        None => RequestMissing,
+                    },
+                    SaveRequest(raw) => {
+                        if map.contains(kept, name) {
+                            return RequestTaken
+                        }
+                        map.insert(mut kept, clone(name), clone(raw))
+                        RequestStored(clone(raw))
+                    },
+                    ForgetRequest(raw) => {
+                        let _ = map.remove(mut kept, name)
+                        RequestStored(clone(raw))
+                    },
+                }
+            },
+            scoped fn() -> Bytes waits {
+                fail("the command line gives the request ID")
+            },
+            scoped fn(_text: String) -> () waits {},
+        )
+    }
+    let id = "000102030405060708090a0b0c0d0e0f"
+    let lost = run(id, "main/note", "7")
+    assert(lost.status == 75)
+    assert(sent == ["[\"send-end\",\"a0\",\"\(id)\",\"b0\",\"\(hex(wanted))\"]\n"])
+
+    // The repeat sends the same request in the same session, and a third run sends nothing.
+    let found = run(id, "main/note", "7")
+    assert(found.status == 0 && string.contains(found.out, "\"saved\""))
+    assert(list.len(sent) == 2 && sent[1] == sent[0])
+    let again = run(id, "main/note", "7")
+    assert(again.status == 0 && again.out == found.out)
+    let changed = run(id, "main/note", "8")
+    assert(
+        changed.status != 0 && string.contains(changed.err, "another selection or other arguments"),
+    )
+    assert(steps == ["open", "send-end", "send-end"])
+
+    // A selection approves its own entry only, and the unused session ends.
+    let other = run("100102030405060708090a0b0c0d0e0f", "main/other", "7")
+    assert(other.status != 0 && string.contains(other.err, "approves main/note"))
+    assert(steps == ["open", "send-end", "send-end", "open", "end"])
+}
