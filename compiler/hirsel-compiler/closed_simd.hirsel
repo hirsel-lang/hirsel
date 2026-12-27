@@ -37,9 +37,10 @@ fn value_register(c: check.Checked, mut w: Writer, ty: u32) -> Result[u32, Issue
     register(mut w, ty)
 }
 
-fn vec_slot(c: check.Checked, mut w: Writer, ty: u32) -> Result[u32, Issue] {
+// A slot that holds a `ty` in a register's form, a vector or a scalar.
+fn home_slot(c: check.Checked, mut w: Writer, ty: u32) -> Result[u32, Issue] {
     let Some(vt) = vector_tag(c, ty) else {
-        return Error(Layout(ty))
+        return slot(mut w, ty)
     }
     let held = source.closed_ops.ValueSlot(source.closed_ops.VectorVal(vt))
     let n = add_slot(mut w, held, vector_bytes(vt))
@@ -47,10 +48,32 @@ fn vec_slot(c: check.Checked, mut w: Writer, ty: u32) -> Result[u32, Issue] {
     Ok(dst)
 }
 
+// The place of the `ty` that `root` leads to, a vector or a scalar.
+fn value_place(
+    c: check.Checked,
+    mut w: Writer,
+    base: u8,
+    root: u32,
+    ty: u32,
+) -> Result[u32, Issue] {
+    let Some(vt) = vector_tag(c, ty) else {
+        return place(mut w, base, root, None, ty)
+    }
+    let held = source.closed_ops.ValueSlot(source.closed_ops.VectorVal(vt))
+    Ok(locate(mut w, base, root, ir.empty_list(), held))
+}
+
 fn vec_read(c: check.Checked, mut w: Writer, at: u32, ty: u32) -> Result[u32, Issue] {
     let dst = vec_register(c, mut w, ty)?
     emit_inst(mut w, source.closed_ops.Load(dst, at, 0))
     Ok(dst)
+}
+
+fn value_read(c: check.Checked, mut w: Writer, at: u32, ty: u32) -> Result[u32, Issue] {
+    if option.is_some(vector_tag(c, ty)) {
+        return vec_read(c, mut w, at, ty)
+    }
+    read(mut w, at, ty)
 }
 
 fn simd_op(mut w: Writer, dst: u32, code: u8, first: u32, second: Option[u32]) {
@@ -121,8 +144,8 @@ fn lanes_call(
     if (w.normal || ids.guest) && op_name == "set_lanes" && (option.is_some(array) || seq) {
         return set_lanes(m, c, ids, mut w, args, base_ty, array)
     }
-    if w.normal && op_name == "put_lanes" && octets(c, base_ty) {
-        return put_lanes(m, c, ids, mut w, args)
+    if w.normal && op_name == "put_lanes" && (octets(c, base_ty) || seq) {
+        return put_lanes(m, c, ids, mut w, args, base_ty)
     }
     if w.normal && (op_name != "lanes" || option.is_none(array) && !seq) {
         return intrinsic_call(m, c, ids, mut w, x, callee, args, check.NONE)
@@ -294,6 +317,302 @@ fn vector_tag_for(lane: u32, count: u64) -> Option[u8] {
     )
 }
 
+// The AES S-box, sixteen entries to a row (FIPS 197, table 4).
+fn aes_box() -> List[Bytes] {
+    [
+        b"\x63\x7c\x77\x7b\xf2\x6b\x6f\xc5\x30\x01\x67\x2b\xfe\xd7\xab\x76",
+        b"\xca\x82\xc9\x7d\xfa\x59\x47\xf0\xad\xd4\xa2\xaf\x9c\xa4\x72\xc0",
+        b"\xb7\xfd\x93\x26\x36\x3f\xf7\xcc\x34\xa5\xe5\xf1\x71\xd8\x31\x15",
+        b"\x04\xc7\x23\xc3\x18\x96\x05\x9a\x07\x12\x80\xe2\xeb\x27\xb2\x75",
+        b"\x09\x83\x2c\x1a\x1b\x6e\x5a\xa0\x52\x3b\xd6\xb3\x29\xe3\x2f\x84",
+        b"\x53\xd1\x00\xed\x20\xfc\xb1\x5b\x6a\xcb\xbe\x39\x4a\x4c\x58\xcf",
+        b"\xd0\xef\xaa\xfb\x43\x4d\x33\x85\x45\xf9\x02\x7f\x50\x3c\x9f\xa8",
+        b"\x51\xa3\x40\x8f\x92\x9d\x38\xf5\xbc\xb6\xda\x21\x10\xff\xf3\xd2",
+        b"\xcd\x0c\x13\xec\x5f\x97\x44\x17\xc4\xa7\x7e\x3d\x64\x5d\x19\x73",
+        b"\x60\x81\x4f\xdc\x22\x2a\x90\x88\x46\xee\xb8\x14\xde\x5e\x0b\xdb",
+        b"\xe0\x32\x3a\x0a\x49\x06\x24\x5c\xc2\xd3\xac\x62\x91\x95\xe4\x79",
+        b"\xe7\xc8\x37\x6d\x8d\xd5\x4e\xa9\x6c\x56\xf4\xea\x65\x7a\xae\x08",
+        b"\xba\x78\x25\x2e\x1c\xa6\xb4\xc6\xe8\xdd\x74\x1f\x4b\xbd\x8b\x8a",
+        b"\x70\x3e\xb5\x66\x48\x03\xf6\x0e\x61\x35\x57\xb9\x86\xc1\x1d\x9e",
+        b"\xe1\xf8\x98\x11\x69\xd9\x8e\x94\x9b\x1e\x87\xe9\xce\x55\x28\xdf",
+        b"\x8c\xa1\x89\x0d\xbf\xe6\x42\x68\x41\x99\x2d\x0f\xb0\x54\xbb\x16",
+    ]
+}
+
+// `aes_round` reads each row of the S-box as a table for `swizzle`.
+fn aes_rows(mut ids: Indices, j: u64) {
+    let box = aes_box()
+    for r in 0u64 .. 16 {
+        let raw = raw_static(mut ids, box[r])
+        ir.map_insert(mut ids.literals, (ir.narrow(j), r), raw)
+    }
+}
+
+const U8X16: u8 = 4
+
+const U64X2: u8 = 7
+
+fn vector_step(mut w: Writer, vt: u8, code: u8, first: u32, second: Option[u32]) -> u32 {
+    let dst = add_value(mut w, source.closed_ops.VectorVal(vt))
+    simd_op(mut w, dst, code, first, second)
+    dst
+}
+
+fn picked(mut w: Writer, vt: u8, a: u32, b: u32, width: u8, lanes: Bytes) -> u32 {
+    let dst = add_value(mut w, source.closed_ops.VectorVal(vt))
+    emit_inst(mut w, source.closed_ops.VecShuffle(dst, a, b, width, ir.dup(lanes)))
+    dst
+}
+
+fn every_byte(mut w: Writer, bits: u64) -> Result[u32, Issue] {
+    let lane = literal(mut w, types.U8, bits)?
+    Ok(vector_step(mut w, U8X16, 6, lane, None))
+}
+
+// Whether a unit enum passed by address holds its first case.
+fn first_case(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ptr: u32,
+    ty: u32,
+) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let at = payload_place(mut w, ptr, layout.row)
+    let arm = selector(mut w, at)?
+    let zero = literal(mut w, types.U32, 0)?
+    binary(mut w, source.syntax.EQ, types.U32, arm, zero)
+}
+
+// One forward round in software. Every table row is read for every byte, so neither the
+// instructions nor the addresses depend on the state or the key.
+fn aes_round(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    state: u32,
+    key: u32,
+    mode: u32,
+    mode_ty: u32,
+) -> Result[u32, Issue] {
+    let mut s = check.NONE
+    for r in 0u64 .. 16 {
+        let Some(number) = ir.map_get(ids.literals, (x.index, r)) else {
+            return Error(Expression(x.index))
+        }
+        let table = pointer(mut w, ids.raw_text[int.widen(number)])
+        emit_inst(mut w, source.closed_ops.Static(table, number))
+        let entries = vector_step(mut w, U8X16, 18, table, None)
+        let high = every_byte(mut w, r << 4)?
+        let names = vector_step(mut w, U8X16, 14, state, Some(high))
+        let found = vector_step(mut w, U8X16, 8, entries, Some(names))
+        s = if r == 0 {
+            found
+        } else {
+            vector_step(mut w, U8X16, 13, s, Some(found))
+        }
+    }
+    let row = picked(
+        mut w,
+        U8X16,
+        s,
+        s,
+        3,
+        b"\x00\x05\x0a\x0f\x04\x09\x0e\x03\x08\x0d\x02\x07\x0c\x01\x06\x0b",
+    )
+    let mut j = scalar_join(
+        Some(block(mut w)),
+        add_value(mut w, source.closed_ops.VectorVal(U8X16)),
+    )
+    let mix = block(mut w)
+    let last = block(mut w)
+    let mixes = first_case(c, ids, mut w, mode, mode_ty)?
+    split(mut w, mixes, mix, last)
+    start(mut w, last, 0)
+    leg(mut w, mut j, row)?
+    start(mut w, mix, 0)
+    let next = picked(
+        mut w,
+        U8X16,
+        row,
+        row,
+        3,
+        b"\x01\x02\x03\x00\x05\x06\x07\x04\x09\x0a\x0b\x08\x0d\x0e\x0f\x0c",
+    )
+    let pair = vector_step(mut w, U8X16, 14, row, Some(next))
+    let other = picked(
+        mut w,
+        U8X16,
+        pair,
+        pair,
+        3,
+        b"\x02\x03\x00\x01\x06\x07\x04\x05\x0a\x0b\x08\x09\x0e\x0f\x0c\x0d",
+    )
+    let seven = literal(mut w, types.U8, 7)?
+    let top = vector_step(mut w, U8X16, 17, pair, Some(seven))
+    let zero = every_byte(mut w, 0)?
+    let carried = vector_step(mut w, U8X16, 1, zero, Some(top))
+    let reduce = every_byte(mut w, 0x1b)?
+    let reduced = vector_step(mut w, U8X16, 12, carried, Some(reduce))
+    let double = vector_step(mut w, U8X16, 0, pair, Some(pair))
+    let mut sum = vector_step(mut w, U8X16, 14, row, Some(pair))
+    for term in [other, double, reduced] {
+        sum = vector_step(mut w, U8X16, 14, sum, Some(term))
+    }
+    leg(mut w, mut j, sum)?
+    let mixed = resume(mut w, j)
+    Ok(vector_step(mut w, U8X16, 14, mixed, Some(key)))
+}
+
+// The low 64 bits of a product over GF(2). Each factor is split into words that keep every
+// fourth bit, so the carries of their integer products stay out of the bits a mask keeps.
+fn carryless_low(mut w: Writer, x: u32, y: u32) -> Result[u32, Issue] {
+    let mut masks: List[u32] = []
+    let mut xs: List[u32] = []
+    let mut ys: List[u32] = []
+    for i in 0u64 .. 4 {
+        let mask = literal(mut w, types.U64, 0x1111111111111111 << i)?
+        ir.push(mut masks, mask)
+        ir.push(mut xs, combine(mut w, 7, types.U64, x, mask)?)
+        ir.push(mut ys, combine(mut w, 7, types.U64, y, mask)?)
+    }
+    let mut out = check.NONE
+    for i in 0u64 .. 4 {
+        let mut sum = check.NONE
+        for j in 0u64 .. 4 {
+            let (part, _) = arithmetic(mut w, 2, xs[j], ys[(i + 4 - j) % 4], false)?
+            sum = if j == 0 {
+                part
+            } else {
+                combine(mut w, 9, types.U64, sum, part)?
+            }
+        }
+        let kept = combine(mut w, 7, types.U64, sum, masks[i])?
+        out = if i == 0 {
+            kept
+        } else {
+            combine(mut w, 8, types.U64, out, kept)?
+        }
+    }
+    Ok(out)
+}
+
+fn reversed_bits(mut w: Writer, x: u32) -> Result[u32, Issue] {
+    let mut v = x
+    for (
+        by,
+        mask,
+    ) in [
+        (1u64, 0x5555555555555555u64),
+        (2u64, 0x3333333333333333u64),
+        (4u64, 0x0f0f0f0f0f0f0f0fu64),
+        (8u64, 0x00ff00ff00ff00ffu64),
+        (16u64, 0x0000ffff0000ffffu64),
+        (32u64, 0x00000000ffffffffu64),
+    ] {
+        let low_mask = literal(mut w, types.U64, mask)?
+        let high_mask = literal(mut w, types.U64, mask << by)?
+        let up = literal(mut w, types.U64, by)?
+        let down = literal(mut w, types.U64, 64 - by)?
+        let low = combine(mut w, 7, types.U64, v, low_mask)?
+        let high = combine(mut w, 7, types.U64, v, high_mask)?
+        let raised = combine(mut w, 14, types.U64, low, up)?
+        let lowered = combine(mut w, 14, types.U64, high, down)?
+        v = combine(mut w, 8, types.U64, raised, lowered)?
+    }
+    Ok(v)
+}
+
+// The high half of a product is the low half of the product of the reversed factors, itself
+// reversed and moved down one bit.
+fn carryless_product(mut w: Writer, x: u32, y: u32) -> Result[u32, Issue] {
+    let low = carryless_low(mut w, x, y)?
+    let x_back = reversed_bits(mut w, x)?
+    let y_back = reversed_bits(mut w, y)?
+    let back = carryless_low(mut w, x_back, y_back)?
+    let above = reversed_bits(mut w, back)?
+    let by = literal(mut w, types.U64, 63)?
+    let turned = combine(mut w, 14, types.U64, above, by)?
+    let mask = literal(mut w, types.U64, 0x7fffffffffffffff)?
+    let high = combine(mut w, 7, types.U64, turned, mask)?
+    let lows = vector_step(mut w, U64X2, 6, low, None)
+    let highs = vector_step(mut w, U64X2, 6, high, None)
+    Ok(picked(mut w, U64X2, lows, highs, 0, b"\x00\x02"))
+}
+
+fn product_lane(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    v: u32,
+    lane: u32,
+    lane_ty: u32,
+) -> Result[u32, Issue] {
+    let low = register(mut w, types.U64)?
+    emit_inst(mut w, source.closed_ops.VecGetLane(low, v, 0))
+    let high = register(mut w, types.U64)?
+    emit_inst(mut w, source.closed_ops.VecGetLane(high, v, 1))
+    let first = first_case(c, ids, mut w, lane, lane_ty)?
+    choose(mut w, first, types.U64, low, high)
+}
+
+// Each lane as an integer, or the error of the first lane that has none.
+fn float_integers(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    v: u32,
+    from: u32,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let types.ResultOf(ok: array, ..) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let Some((number, count)) = types.inline_parts(c.tys, array) else {
+        return Error(Layout(array))
+    }
+    let Some(held) = declared(c, ids, array) else {
+        return Error(Layout(array))
+    }
+    let (dst, row) = result_slot(c, ids, mut w, ty, output)?
+    let mut failed = scalar_join(Some(block(mut w)), register(mut w, types.U8)?)
+    let zero = literal(mut w, types.U8, 0)?
+    let mut values: List[u32] = []
+    for i in 0u64 .. count {
+        let lane = register(mut w, from)?
+        emit_inst(mut w, source.closed_ops.VecGetLane(lane, v, ir.narrow(i)))
+        let value = register(mut w, number)?
+        let status = register(mut w, types.U8)?
+        emit_inst(mut w, source.closed_ops.Convert(value, Some(status), lane, 3))
+        let fits = binary(mut w, source.syntax.EQ, types.U8, status, zero)?
+        let next = block(mut w)
+        let stop = block(mut w)
+        split(mut w, fits, next, stop)
+        start(mut w, stop, 0)
+        leg(mut w, mut failed, status)?
+        start(mut w, next, 0)
+        ir.push(mut values, value)
+    }
+    let done = block(mut w)
+    set_case(mut w, dst, 0)
+    let payload = field_place(c, ids, mut w, dst, 0, 0, array)?
+    let base = address_of(mut w, payload, held.row)
+    for i in 0u64 .. count {
+        let offset = literal(mut w, types.U64, i * types.width(number) / 8)?
+        let at = raw_byte(mut w, base, offset, number)?
+        write(mut w, at, values[i])
+    }
+    jump(mut w, done)
+    let status = resume(mut w, failed)
+    conversion_error(c, ids, mut w, dst, ty, status, done)?
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, row))
+}
+
 fn simd_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -302,6 +621,7 @@ fn simd_call(
     x: source.syntax.ExprId,
     callee: source.syntax.ExprId,
     args: source.syntax.Range,
+    output: u32,
 ) -> Result[u32, Issue] {
     let source.syntax.Field(name: n, ..) = source.syntax.expr(m, callee) else {
         return Error(Expression(x.index))
@@ -309,7 +629,7 @@ fn simd_call(
     let op_name = check.token_text(m, n)
     let t = c.types[int.widen(x.index)]
     let lowered = check.listed(
-        " wrapping_add wrapping_sub saturating_add saturating_sub eq lt splat cast from_bits to_bits swizzle from wrapping_mul madd_i16 madd_saturating_u8_i8 sad_u8 mulhi_i16 pack_saturating extract bitmask any neg abs sqrt is_nan is_finite sum reduce_min reduce_max widen widen_low widen_high narrow narrow_pair from_int add sub mul div min max ne le gt ge dot mul_add select ",
+        " wrapping_add wrapping_sub saturating_add saturating_sub eq lt splat cast from_bits to_bits swizzle from wrapping_mul madd_i16 madd_saturating_u8_i8 sad_u8 mulhi_i16 pack_saturating extract bitmask any neg abs sqrt is_nan is_finite sum reduce_min reduce_max widen widen_low widen_high narrow narrow_pair from_int add sub mul div min max ne le gt ge dot mul_add select aes_round clmul to_int ",
         op_name,
     )
     if w.normal && op_name == "shuffle" {
@@ -330,6 +650,25 @@ fn simd_call(
         let dst = register(mut w, t)?
         emit_inst(mut w, source.closed_ops.VecGetLane(dst, a, ir.narrow::[u64, u8](c.bits[idx_i])))
         return Ok(dst)
+    }
+    if op_name == "to_int" {
+        let Some((from, _)) = types.simd_parts(c.tys, c.types[int.widen(a_expr.index)]) else {
+            return Error(Layout(t))
+        }
+        return float_integers(c, ids, mut w, a, from, t, output)
+    }
+    if op_name == "aes_round" || op_name == "clmul" {
+        let b = expression(m, c, ids, mut w, m.args[k + 1].value)?
+        let third = m.args[k + 2].value
+        let third_ty = c.types[int.widen(third.index)]
+        let mode = expression(m, c, ids, mut w, third)?
+        if op_name == "aes_round" {
+            return aes_round(c, ids, mut w, x, a, b, mode, third_ty)
+        }
+        let right = expression(m, c, ids, mut w, m.args[k + 3].value)?
+        let p = product_lane(c, ids, mut w, a, mode, third_ty)?
+        let q = product_lane(c, ids, mut w, b, right, third_ty)?
+        return carryless_product(mut w, p, q)
     }
     if op_name == "mul_add" || op_name == "select" {
         let b = expression(m, c, ids, mut w, m.args[k + 1].value)?
