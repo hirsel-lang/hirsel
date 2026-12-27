@@ -67,7 +67,16 @@ fn ordered_check_pending(wire: WireOrdered) -> bool noalloc {
 fn ordered_check_count(wire: WireOrdered) -> u64 noalloc {
     match view wire.transport {
         CrossOrdered(CrossOrderedState(queued_check: Some((_, items)), ..)) => list.len(items),
-        _ => 0u64,
+        runner.LocalOrdered(..)
+            | runner.CrossOrdered(
+                CrossOrderedState(
+                    credits: _,
+                    pre: _,
+                    pending_check: _,
+                    queued_check: None | Some(..),
+                    next_check_id: _,
+                ),
+            ) => 0u64,
     }
 }
 
@@ -576,13 +585,18 @@ fn ordered_wire_reply(wire: WireOrdered, row: QueueStaged) -> Result[QueueReply,
     let result: QueueResult = match view row.position {
         AlreadySettled(_, _, c) => Settled(c),
         InvalidQueueSend => return Error(1011u16),
-        _ => {
+        runner.Numbered(..)
+            | runner.CrossNumbered(..)
+            | runner.Unnumbered(..)
+            | runner.QueueStatus(..) => {
             let codec: std.codec.Codec[Outcome] = std.codec.of()
             let answer = std.codec.decode(codec, row.payload) ?=> |_| 1011u16
             match row.position {
                 Numbered(_) | CrossNumbered(..) => Decided(take answer),
                 Unnumbered(_, _) => OnceDecided(take answer),
-                _ => RetryNumbered(take answer),
+                runner.QueueStatus(..)
+                    | runner.AlreadySettled(..)
+                    | runner.InvalidQueueSend => RetryNumbered(take answer),
             }
         },
     }
@@ -593,7 +607,11 @@ fn ordered_value_bytes(row: QueueStaged) -> u64 noalloc {
     QUEUE_REPLY_HEADER_BYTES
         + match row.position {
             AlreadySettled(..) => bytes[u64],
-            _ => list.len(row.payload),
+            runner.Numbered(..)
+                | runner.CrossNumbered(..)
+                | runner.Unnumbered(..)
+                | runner.QueueStatus(..)
+                | runner.InvalidQueueSend => list.len(row.payload),
         }
 }
 
@@ -604,7 +622,10 @@ fn check_ordered_value(port: QueueSendPort, row: QueueStaged) -> Result[(), u16]
     match row.position {
         AlreadySettled(..) => return Ok(()),
         InvalidQueueSend => return Error(1011u16),
-        _ => (),
+        runner.Numbered(..)
+            | runner.CrossNumbered(..)
+            | runner.Unnumbered(..)
+            | runner.QueueStatus(..) => (),
     }
     // Returned is tag zero followed by one byte string. Check its exact
     // boundary without allocating a second copy of the stored result.
@@ -652,7 +673,9 @@ fn ordered_wire_batch(
                 }
                 list.push(mut writing, QueueValue(take row))
             },
-            WriteQueueUnit(take retired) => deque.push_back(mut wire.revoked, take retired),
+            WriteQueueUnit(
+                QueueRevoked(send_id, take credit),
+            ) => deque.push_back(mut wire.revoked, QueueRevoked(send_id, take credit)),
             AwaitQueuePrefix(take row) => list.push(mut awaiting, take row),
             BeginQueueReset => return Error(1011u16),
         }
@@ -905,9 +928,13 @@ fn wire_next_publication[G: send](
     let Some(take selected) = wire_ordered_output(s, room - extra, base, mut work)? else {
         return Ok(None)
     }
-    let (version, take replies) = match take selected {
-        Batch(v, _, _, _, _, _, take answers, _, _) => (v, take answers),
-        take other => return Ok(Some(take other)),
+    let (version, take replies) = if let Batch(..) = view selected {
+        let Batch(v, _, _, _, _, _, take answers, _, _) = take selected else {
+            fail("unreachable")
+        }
+        (v, take answers)
+    } else {
+        return Ok(Some(take selected))
     }
     s.seat.last = order.max(s.seat.last, version)
     let mut queued = take replies
@@ -1035,14 +1062,19 @@ fn wire_cross_queue_reply_into(
         let qpos: QueueOutputPosition = match pos {
             CrossPosNumbered => CrossNumbered(queue_id, position),
             CrossPosInvalid => InvalidQueueSend,
-            other => match map.get(queue_handles, handle) {
-                Some(qh) => match other {
-                    CrossPosUnnumbered(_) => Unnumbered(clone(qh.owner), position),
-                    CrossPosStatus => QueueStatus(clone(qh.owner), position),
-                    CrossPosSettled(cursor) => AlreadySettled(clone(qh.owner), position, cursor),
-                    _ => InvalidQueueSend,
-                },
-                None => InvalidQueueSend,
+            runner.CrossPosUnnumbered(..) | runner.CrossPosStatus | runner.CrossPosSettled(..) => {
+                let other = pos;
+                match map.get(queue_handles, handle) {
+                    Some(qh) => match other {
+                        CrossPosUnnumbered(_) => Unnumbered(clone(qh.owner), position),
+                        CrossPosStatus => QueueStatus(clone(qh.owner), position),
+                        CrossPosSettled(
+                            cursor,
+                        ) => AlreadySettled(clone(qh.owner), position, cursor),
+                        runner.CrossPosNumbered | runner.CrossPosInvalid => InvalidQueueSend,
+                    },
+                    None => InvalidQueueSend,
+                }
             },
         }
         map.insert(
@@ -1147,8 +1179,8 @@ fn wire_cross_queue_checked(
                         deque.push_front(mut wire.staged, take row)
                     },
                     WriteQueueUnit(
-                        take revoked,
-                    ) => deque.push_front(mut wire.revoked, take revoked),
+                        QueueRevoked(send_id, take credit),
+                    ) => deque.push_front(mut wire.revoked, QueueRevoked(send_id, take credit)),
                     AwaitQueuePrefix(take row) => deque.push_front(mut wire.staged, take row),
                     BeginQueueReset => return Error(1011u16),
                 }
@@ -1292,7 +1324,17 @@ fn wire_ordered_handoff_core(
                     && wm.owner_fence_epoch == fence_ep
                     && cross_queue_handle_active(work.state.retained, handle, qid) => 1u8,
                 Some((_, CrossPreRevoked, _, _)) => 2u8,
-                _ => 0u8,
+                None
+                    | Some(
+                        (
+                            _,
+                            runner.CrossPreIssued
+                                | runner.CrossPreRevoked
+                                | runner.CrossPreAwaitPrefix,
+                            _,
+                            _,
+                        ),
+                    ) => 0u8,
             }
             let fast = cross_fast_gate(mut held, handle, raw)
             if fast == 1u8 {
@@ -1372,7 +1414,7 @@ fn wire_ordered_handoff_core(
                 }
                 return Ok(None)
             },
-            Error(_) => return Error(1013u16),
+            Error(Closed) => return Error(1013u16),
             Ok(take checked) => {
                 let ready = ordered_wire_batch(
                     mut wire,
@@ -1449,7 +1491,66 @@ fn wire_ordered_handoff_core(
                 deque.push_front(mut wire.staged, take row)
             }
         },
-        _ => return Error(1013u16),
+        Ok(..)
+            | Error(
+                Full(
+                    runner.RunRequests(..)
+                        | runner.OwnerLeft(..)
+                        | runner.RetireCaller(..)
+                        | runner.HeadWake
+                        | runner.HintFront(..)
+                        | runner.HoldReaderCapture(..)
+                        | runner.TriggerWake(..)
+                        | runner.TriggerMessage(..)
+                        | runner.TriggerDone(..)
+                        | runner.StartCutover(..)
+                        | runner.AbortCutover(..)
+                        | runner.HoldDeploy(..)
+                        | runner.PauseDeadline(..)
+                        | ExportCommand(..)
+                        | ReserveImport(..)
+                        | KeepImport(..)
+                        | runner.AdvanceRowExport(..)
+                        | runner.ApplyRowRound(..)
+                        | runner.ResumeRowWrites(..)
+                        | runner.CheckHeadIdle
+                        | runner.SyncWake
+                        | runner.ParkWake
+                        | runner.RecoveryTick
+                        | runner.StoreUnhealthy
+                        | runner.InboxEnded
+                        | runner.CrossHeadAnonymousHello(..)
+                        | runner.ReadStreamTime(..)
+                        | runner.ReadStreamLatest(..)
+                        | runner.CheckQueueWrite(..)
+                        | runner.ClaimOrderedQueue(..)
+                        | runner.QueueCursor(..)
+                        | runner.RunTurn(..)
+                        | runner.CrossHeadClaimQueue(..)
+                        | runner.CrossHeadCheckQueueWrite(..)
+                        | runner.CrossHeadOwnerLeft(..)
+                        | BackupCommand(..)
+                        | runner.ForkCaptureFence(..)
+                        | runner.SettleForkCommand(..)
+                        | runner.ReleaseExport(..)
+                        | runner.OpenSession(..)
+                        | runner.CloseSession(..)
+                        | runner.StageGeneration
+                        | runner.ClockWake(..)
+                        | runner.SnapshotCommand(..)
+                        | runner.DeskCommand(..)
+                        | runner.HistoryCommand(..)
+                        | runner.DevInspectCommand(..)
+                        | runner.HistoryConnectCommand(..)
+                        | runner.EventMetaCommand(..)
+                        | runner.LiveWriterCommand(..)
+                        | runner.CallPermission(..)
+                        | runner.CallPrepare(..)
+                        | runner.FrontPrepare(..)
+                        | runner.FrontPolicyCommit(..),
+                )
+                    | Closed(..),
+            ) => return Error(1013u16),
     }
     Ok(None)
 }
@@ -1679,11 +1780,21 @@ fn wire_install_cross_queue(
     let watch = placement_watch(work.state.retained.queue_handles, stream, epoch)
     let settled_c: Option[u64] = match view claim {
         QueueReady(_, c, _) => c,
-        _ => None,
+        store.QueueFenced
+            | store.QueueUnavailable
+            | store.QueueBadCursor
+            | store.QueueCapacity(..)
+            | store.QueueFull
+            | store.QueueTooEarly(..) => None,
     }
     let was_ready = match view claim {
         QueueReady(..) => true,
-        _ => false,
+        store.QueueFenced
+            | store.QueueUnavailable
+            | store.QueueBadCursor
+            | store.QueueCapacity(..)
+            | store.QueueFull
+            | store.QueueTooEarly(..) => false,
     }
     wire_install_queue(mut work, stream, epoch, take watch, take claim)
     if was_ready {
@@ -1735,7 +1846,7 @@ fn wire_report_cursors_core(
             }
             match wire_cross_emitted(work.state.retained.claims, cursor.handle) {
                 Some(emitted) if through <= emitted => (),
-                _ => return Error(1008u16),
+                None | Some(..) => return Error(1008u16),
             }
             {
                 let Some(queue) = map.get(work.state.retained.queue_handles, cursor.handle) else {

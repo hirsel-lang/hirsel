@@ -187,7 +187,14 @@ fn worker_life(
     while let Ok(take msg) = conn.receive(inbox) {
         let ended = match msg {
             LifeServeEnded(_) => true,
-            _ => false,
+            runner.LifePrepared(..)
+                | runner.LifeIdle(..)
+                | runner.LifeIdleChecked(..)
+                | runner.LifeHistoryReady(..)
+                | runner.LifeFrontTaken
+                | runner.LifeWorkersStopped
+                | runner.LifeFirstWrite(..)
+                | runner.LifeMeasureServe(..) => false,
         }
         if let Error(_) = conn.send(events, WorkerLife(id, take msg)) {
             return
@@ -347,7 +354,11 @@ fn relay_worker_control(workers: List[SessionWorker], take control: ServeControl
                 }
                 CtrlHistoryOpen(open, worker_capacity(room, count, id), take to)
             },
-            _ => {
+            runner.CtrlLease(..)
+                | runner.CtrlCheckIdle
+                | runner.CtrlReplacementFront(..)
+                | runner.CtrlMeasureServe
+                | runner.CtrlAppRoutes(..) => {
                 let _ = conn.send(workers[0].control, take control)
                 return
             },
@@ -513,7 +524,13 @@ fn supervise_workers[G: send, H: shareable + inert + send](
                     CtrlStopWorkers => {
                         draining = true
                     },
-                    _ => (),
+                    runner.CtrlWake
+                        | runner.CtrlLease(..)
+                        | runner.CtrlCheckIdle
+                        | runner.CtrlResumeAccept
+                        | runner.CtrlReplacementFront(..)
+                        | runner.CtrlMeasureServe
+                        | runner.CtrlAppRoutes(..) => (),
                 }
                 relay_worker_control(workers, take ctrl)
             },
@@ -536,12 +553,14 @@ fn supervise_workers[G: send, H: shareable + inert + send](
                 let mut drained = 1u64
                 while drained < WORKER_DEMAND_BATCH_LIMIT {
                     match conn.try_receive(inbox) {
-                        Ok(WorkerDemand(next_id, take next_request)) => {
+                        Ok(take arrived) => if let WorkerDemand(..) = view arrived {
+                            let WorkerDemand(next_id, take next_request) = take arrived else {
+                                fail("unreachable")
+                            }
                             apply_lease_command(mut leases, next_id, take next_request, mut touched)
                             drained += 1u64
-                        },
-                        Ok(take other) => {
-                            stashed = Some(take other)
+                        } else {
+                            stashed = Some(take arrived)
                             break
                         },
                         Error(_) => break,
@@ -552,34 +571,38 @@ fn supervise_workers[G: send, H: shareable + inert + send](
                     let _ = conn.send(workers[worker].control, CtrlLease(grant))
                 }
             },
-            WorkerLife(id, LifePrepared(_)) => if id == 0u64 {
-                let _ = conn.send(c.to_root, LifePrepared(Some(bound)))
-            },
-            WorkerLife(_, LifeWorkersStopped) => {
-                stopped += 1u64
-                if stopped == list.len(workers) {
-                    stopped = 0u64
-                    let _ = conn.send(c.to_root, LifeWorkersStopped)
+            WorkerLife(id, take life) => {
+                if let LifePrepared(_) = view life {
+                    if id == 0u64 {
+                        let _ = conn.send(c.to_root, LifePrepared(Some(bound)))
+                    }
+                } else if let LifeWorkersStopped = view life {
+                    stopped += 1u64
+                    if stopped == list.len(workers) {
+                        stopped = 0u64
+                        let _ = conn.send(c.to_root, LifeWorkersStopped)
+                    }
+                } else if let LifeHistoryReady(open, ok) = view life {
+                    history -= 1u64
+                    accepted = accepted && ok
+                    if history == 0u64 {
+                        let _ = conn.send(c.to_root, LifeHistoryReady(open, accepted))
+                    }
+                } else if let LifeServeEnded(ServeUnitOk(lost)) = view life {
+                    draining = true
+                    abandoned += lost
+                    ended += 1u64
+                    if ended == list.len(workers) {
+                        break ServeUnitOk(abandoned)
+                    }
+                } else if let LifeServeEnded(_) = view life {
+                    let LifeServeEnded(take problem) = take life else {
+                        fail("unreachable")
+                    }
+                    break take problem
+                } else {
+                    let _ = conn.send(c.to_root, take life)
                 }
-            },
-            WorkerLife(_, LifeHistoryReady(open, ok)) => {
-                history -= 1u64
-                accepted = accepted && ok
-                if history == 0u64 {
-                    let _ = conn.send(c.to_root, LifeHistoryReady(open, accepted))
-                }
-            },
-            WorkerLife(_, LifeServeEnded(ServeUnitOk(lost))) => {
-                draining = true
-                abandoned += lost
-                ended += 1u64
-                if ended == list.len(workers) {
-                    break ServeUnitOk(abandoned)
-                }
-            },
-            WorkerLife(_, LifeServeEnded(take problem)) => break take problem,
-            WorkerLife(_, take other) => {
-                let _ = conn.send(c.to_root, take other)
             },
             WorkerLost => break ServeUnitMissing("session relay"),
         }

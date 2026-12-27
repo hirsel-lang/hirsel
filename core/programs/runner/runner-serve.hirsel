@@ -183,7 +183,7 @@ fn begin_serving(
             Some(take proof) => Some(SupervisedExecution(evidence: take proof, opened: None)),
             None => None,
         },
-        _ => None,
+        runner.LocalStartup(..) | runner.InstalledStartup(..) => None,
     }
     let assets = arc.new(serving_assets(fields))
     current.digest = serving_executable(fields)
@@ -426,30 +426,31 @@ fn await_serve_ready(
     take handle: ServeHandle,
     ready: Inbox[ServeReady],
 ) -> Result[(ServeHandle, ReplyRoutes, core.Client[ServeControl], Option[Addr]), StartError] waits {
-    match conn.receive(ready) {
-        Ok(
-            ServeStarted(take workers, take ctrl, addr),
-        ) => Ok((take handle, ReplyRoutes(workers: [take workers]), take ctrl, addr)),
-        take failed => {
-            let unit = if let UnitServe(_) = handle {
-                true
+    let arrived = conn.receive(ready)
+    if let Ok(ServeStarted(..)) = view arrived {
+        let Ok(ServeStarted(take workers, take ctrl, addr)) = take arrived else {
+            fail("unreachable")
+        }
+        Ok((take handle, ReplyRoutes(workers: [take workers]), take ctrl, addr))
+    } else {
+        let unit = if let UnitServe(_) = handle {
+            true
+        } else {
+            false
+        }
+        join_serve_handle(take handle)
+        match take arrived {
+            Ok(ServeStartListenError(err)) => Error(Listen(err)),
+            Ok(
+                ServeStartCapacity(req, avail),
+            ) => Error(hosting_shortage(Capacity(requested: req, available: avail))),
+            Ok(ServeStartMissing(take label)) => Error(Missing(take label)),
+            Ok(ServeStarted(..)) | Error(..) => if unit {
+                Error(Missing("Serve Unit"))
             } else {
-                false
-            }
-            join_serve_handle(take handle)
-            match take failed {
-                Ok(ServeStartListenError(err)) => Error(Listen(err)),
-                Ok(
-                    ServeStartCapacity(req, avail),
-                ) => Error(hosting_shortage(Capacity(requested: req, available: avail))),
-                Ok(ServeStartMissing(take label)) => Error(Missing(take label)),
-                _ => if unit {
-                    Error(Missing("Serve Unit"))
-                } else {
-                    Error(Missing("Serve"))
-                },
-            }
-        },
+                Error(Missing("Serve"))
+            },
+        }
     }
 }
 
@@ -566,7 +567,8 @@ fn choose_session_topology(
     listen: PlaceListen,
 ) -> SessionTopology {
     match (view startup, view sockets, view listen) {
-        (_, ProvidedSockets, _) | (_, _, Embedded(_, _)) => EmbeddedPlacement,
+        (runner.LocalStartup(..) | runner.InstalledStartup(..), ProvidedSockets, _)
+            | (_, _, Embedded(_, _)) => EmbeddedPlacement,
         (_, _, Attached) | (InstalledStartup(_), HostSockets, _) => HostedPlacement,
         (_, _, Configured(Network(_), _)) | (_, _, Configured(Local(_), _)) => StandalonePlacement,
         _ => SimulatedPlacement,
@@ -579,7 +581,7 @@ fn choose_session_execution(
 ) -> SessionExecution {
     match view topology {
         EmbeddedPlacement | SimulatedPlacement => SessionRoot,
-        _ => if has_root_callbacks {
+        runner.StandalonePlacement | runner.HostedPlacement => if has_root_callbacks {
             SessionRoot
         } else {
             SessionWorker
@@ -730,7 +732,10 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             selected.publisher_bytes,
             (routes.settings.services.app.ops.server_bytes)(selected) ?=> hosting_shortage,
         ),
-        _ => (wire_publisher_allowance(settings, p.publisher_bytes)?, 0u64),
+        (
+            None | Some(..),
+            None | Some(..)
+        ) => (wire_publisher_allowance(settings, p.publisher_bytes)?, 0u64),
     }
     let PlaceRun(
         changes: take changes,
@@ -921,7 +926,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             )
             (Some((take for_head, link)), Some((take for_serving, link)), Some(take stopping_app),)
         },
-        _ => (None, None, None),
+        (None | Some(..), None | Some(..)) => (None, None, None),
     }
     let shared_routes = match split_http {
         Some(_) => take app_limits,
@@ -988,7 +993,9 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         fields: take fields,
         hosted: match view placement.topology {
             HostedPlacement => true,
-            _ => false,
+            runner.StandalonePlacement
+                | runner.EmbeddedPlacement
+                | runner.SimulatedPlacement => false,
         },
         generations: Some(Generations(
             staged: take staged_from,
@@ -1083,7 +1090,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
                 && direct_wire(true, rooms, admission)
                 && match view attach {
                     ServeLocalFront(..) => true,
-                    _ => false,
+                    runner.ServeConnected(..) | runner.ServeBindNetwork(..) => false,
                 }
         ) {
             let ServeLocalFront(take source, start) = take attach else {
@@ -1152,19 +1159,16 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             Some(b) => option.is_some(b.probes),
             None => false,
         }
-        let attach = match take attach {
-            ServeBindNetwork(
-                network,
-                addr,
-                _,
-            ) if session_is_standalone(view placement.topology)
+        let attach = if let ServeBindNetwork(network, addr, _) = view attach {
+            if session_is_standalone(view placement.topology)
                 && !session_runs_in_root(view placement.execution)
-                && !replace_front => ServeBindNetwork(
-                network,
-                addr,
-                code.describe(start_standalone_front),
-            ),
-            take other => take other,
+                && !replace_front {
+                ServeBindNetwork(network, addr, code.describe(start_standalone_front))
+            } else {
+                take attach
+            }
+        } else {
+            take attach
         }
         let unit_start = ServeUnitStart(
             place: place_fn,
@@ -1676,6 +1680,15 @@ fn dial_serve[G: send, H: shareable + inert + send](
         Ok(count) => Ok(count),
         Error(Allocation(cap)) => Error(hosting_shortage(cap)),
         Error(Network(problem)) => Error(Listen(problem)),
-        _ => Error(Missing("socket")),
+        Ok(..)
+            | Error(
+                std.wsock.Allocation(..)
+                    | std.wsock.Network(..)
+                    | std.wsock.Http(..)
+                    | std.wsock.Protocol(..)
+                    | std.wsock.Eof
+                    | std.wsock.Configuration
+                    | std.wsock.Busy,
+            ) => Error(Missing("socket")),
     }
 }

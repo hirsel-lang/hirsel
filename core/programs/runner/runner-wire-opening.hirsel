@@ -221,29 +221,32 @@ fn opening_verified(
     }
     let codec: std.codec.Codec[CrossBindAnswerPayload] = std.codec.of()
     let verified = match std.codec.decode(codec, payload) {
-        Ok(
-            CrossBindOk(
-                take caller,
-                end,
-                Some(CrossBindDetails(origin: Some(take origin), watch_key: take key)),
-                _,
-            ),
-        ) if origin == observed => {
-            if std.stream.auth_lapsed(clock, end) {
-                return opening_refuse(mut opening, 401u16, port, maximum)
+        Ok(CrossBindOk(take caller, end, take details, _)) => {
+            if let Some(
+                CrossBindDetails(origin: Some(take origin), watch_key: take key),
+            ) = take details {
+                if origin == observed {
+                    if std.stream.auth_lapsed(clock, end) {
+                        return opening_refuse(mut opening, 401u16, port, maximum)
+                    }
+                    VerifiedUpgrade(
+                        origin: take origin,
+                        caller: take caller,
+                        expires_at_ms: end,
+                        watch_key: take key,
+                    )
+                } else {
+                    return opening_refuse(mut opening, 403u16, port, maximum)
+                }
+            } else {
+                return opening_refuse(mut opening, 403u16, port, maximum)
             }
-            VerifiedUpgrade(
-                origin: take origin,
-                caller: take caller,
-                expires_at_ms: end,
-                watch_key: take key,
-            )
         },
-        Ok(CrossBindOk(..)) => return opening_refuse(mut opening, 403u16, port, maximum),
-        Ok(CrossBindErr(Unavailable))
-            | Ok(CrossBindErr(Underfunded(_)))
+        Ok(CrossBindErr(Unavailable | Underfunded(_)))
             | Error(_) => return opening_refuse(mut opening, 503u16, port, maximum),
-        Ok(CrossBindErr(_)) => return opening_refuse(mut opening, 401u16, port, maximum),
+        Ok(
+            CrossBindErr(Rejected | SubjectTooLong(..) | ReservedIssuer),
+        ) => return opening_refuse(mut opening, 401u16, port, maximum),
     }
     opening.verified = Some(box.new(take verified))
     opening_write(mut opening, take reply, current, port, maximum)
@@ -537,14 +540,13 @@ fn start_socket_refusal(
 
 fn wire_open_after_flush[G: send](mut s: WireSession[G]) noalloc {
     if let Flushing(..) = s.seat.handshake {
-        let prior = replace(mut s.seat.handshake, AwaitHello(None))
-        s.seat.handshake = match take prior {
-            Flushing(
-                caller: take caller,
-                entries: take entries,
-            ) => Open(caller: take caller, entries: take entries),
-            take other => take other,
+        let Flushing(
+            caller: take caller,
+            entries: take entries,
+        ) = replace(mut s.seat.handshake, AwaitHello(None)) else {
+            fail("unreachable")
         }
+        s.seat.handshake = Open(caller: take caller, entries: take entries)
     }
 }
 
@@ -552,93 +554,85 @@ fn wire_place_frame[G: send](
     mut s: WireSession[G],
     mut work: WireWork,
 ) -> Result[Option[Frame], u16] {
-    let prior = replace(mut s.seat.handshake, AwaitHello(None))
-    match take prior {
-        Placing(caller: take caller, entries: take entries, next: next) => {
-            if next == 0u64 {
-                let for_welcome: Caller = clone(caller)
-                if list.len(entries) == 0u64 {
-                    s.seat.handshake = Flushing(caller: take caller, entries: take entries)
-                } else {
-                    s
-                        .seat
-                        .handshake = Placing(caller: take caller, entries: take entries, next: 1u64)
-                }
-                let Some(take sampled) = replace(mut work.state.opening.stream_time, None) else {
-                    return Error(1011u16)
-                }
-                let sample = box.unbox(take sampled)
-                let current = match work.state.retained.window {
-                    Some(window) => latest.read(window),
-                    None => return Error(1011u16),
-                }
-                work
-                    .state
-                    .retained
-                    .announced = if option.is_none(current.refusal)
-                    && option.is_none(current.restore) {
-                    Some(arc.share(current))
-                } else {
-                    Some(arc
-                        .new(CreditUpdate(
-                        sequence: 0u64,
-                        epoch: current.epoch,
-                        grant: current.grant,
-                        refusal: None,
-                        observed: current.observed,
-                        reclaim_head: current.reclaim_head,
-                        restore: None,
-                    )))
-                }
-                if let Some(bookmark) = replace(mut work.state.opening.hello_bookmark, None) {
-                    s.seat.last = order.max(s.seat.last, bookmark.version)
-                }
-                work.state.retained.history = Some((sample.position.store, sample.position.branch))
-                return Ok(Some(Welcome(
-                    take for_welcome,
-                    current.epoch,
-                    current.grant,
-                    int.narrow(s.origin.frame_max),
-                    s.budget,
-                    clone(s.seat.launch.release),
-                    clone(s.seat.launch.target),
-                    s.seat.n_place,
-                    sample.now_ms,
-                    sample.retention_ms,
-                    sample.position.store,
-                    sample.position.branch,
-                    QueueLimits(
-                        item_bytes: int.narrow(work.state.retained.item_max),
-                        positions: int.narrow(order.min(sample.queue_limits.0, QUEUE_PENDING_MAX)),
-                        retained_bytes: sample.queue_limits.1,
-                    ),
-                )))
-            }
-            let index = next - 1u64
-            let wire_slot: u32 = int.narrow(index)
-            let answer: Entry = if known_is_registered(entries[index].1) {
-                Ready(wire_slot)
-            } else {
-                Gone
-            }
-            if index + 1u64 == list.len(entries) {
-                s.seat.handshake = Flushing(caller: take caller, entries: take entries)
-            } else {
-                s
-                    .seat
-                    .handshake = Placing(
-                    caller: take caller,
-                    entries: take entries,
-                    next: next + 1u64,
-                )
-            }
-            Ok(Some(Placed(take answer)))
-        },
-        take other => {
-            s.seat.handshake = take other
-            wire_take_output(s, mut work)
-        },
+    if let Placing(..) = s.seat.handshake {} else {
+        return wire_take_output(s, mut work)
     }
+    let Placing(
+        caller: take caller,
+        entries: take entries,
+        next: next,
+    ) = replace(mut s.seat.handshake, AwaitHello(None)) else {
+        fail("unreachable")
+    }
+    if next == 0u64 {
+        let for_welcome: Caller = clone(caller)
+        if list.len(entries) == 0u64 {
+            s.seat.handshake = Flushing(caller: take caller, entries: take entries)
+        } else {
+            s.seat.handshake = Placing(caller: take caller, entries: take entries, next: 1u64)
+        }
+        let Some(take sampled) = replace(mut work.state.opening.stream_time, None) else {
+            return Error(1011u16)
+        }
+        let sample = box.unbox(take sampled)
+        let current = match work.state.retained.window {
+            Some(window) => latest.read(window),
+            None => return Error(1011u16),
+        }
+        work
+            .state
+            .retained
+            .announced = if option.is_none(current.refusal) && option.is_none(current.restore) {
+            Some(arc.share(current))
+        } else {
+            Some(arc
+                .new(CreditUpdate(
+                sequence: 0u64,
+                epoch: current.epoch,
+                grant: current.grant,
+                refusal: None,
+                observed: current.observed,
+                reclaim_head: current.reclaim_head,
+                restore: None,
+            )))
+        }
+        if let Some(bookmark) = replace(mut work.state.opening.hello_bookmark, None) {
+            s.seat.last = order.max(s.seat.last, bookmark.version)
+        }
+        work.state.retained.history = Some((sample.position.store, sample.position.branch))
+        return Ok(Some(Welcome(
+            take for_welcome,
+            current.epoch,
+            current.grant,
+            int.narrow(s.origin.frame_max),
+            s.budget,
+            clone(s.seat.launch.release),
+            clone(s.seat.launch.target),
+            s.seat.n_place,
+            sample.now_ms,
+            sample.retention_ms,
+            sample.position.store,
+            sample.position.branch,
+            QueueLimits(
+                item_bytes: int.narrow(work.state.retained.item_max),
+                positions: int.narrow(order.min(sample.queue_limits.0, QUEUE_PENDING_MAX)),
+                retained_bytes: sample.queue_limits.1,
+            ),
+        )))
+    }
+    let index = next - 1u64
+    let wire_slot: u32 = int.narrow(index)
+    let answer: Entry = if known_is_registered(entries[index].1) {
+        Ready(wire_slot)
+    } else {
+        Gone
+    }
+    if index + 1u64 == list.len(entries) {
+        s.seat.handshake = Flushing(caller: take caller, entries: take entries)
+    } else {
+        s.seat.handshake = Placing(caller: take caller, entries: take entries, next: next + 1u64)
+    }
+    Ok(Some(Placed(take answer)))
 }
 
 pub type WirePath: codec + key + send =
@@ -797,7 +791,33 @@ pub fn wire_input_allowed(rights: places.Permission, frame: Frame) -> bool {
                     && option.is_none(claim.allocated)
                     && list.len(claim.pending) == 0u64
             ),
-        _ => false,
+        runner.Hello(..)
+            | runner.Call(..)
+            | runner.Subscribe(_, _, _, None | Some(..), _, _)
+            | runner.Unsubscribe(..)
+            | runner.Welcome(..)
+            | runner.Placed(..)
+            | runner.Batch(..)
+            | runner.Ended(..)
+            | runner.Reset(..)
+            | runner.Set(..)
+            | Send(..)
+            | runner.Live(..)
+            | runner.Window(..)
+            | runner.Credit(..)
+            | runner.WindowRefused(..)
+            | runner.SubjectTooLong(..)
+            | runner.SendCredit(..)
+            | runner.Ping(..)
+            | runner.Pong(..)
+            | runner.Latest(..)
+            | runner.LatestPosition(..)
+            | runner.RefusedOpen(..)
+            | runner.QueueResume(..)
+            | runner.QueueReady(..)
+            | runner.CallPiece(..)
+            | runner.Revoked(..)
+            | runner.Piece(..) => false,
     }
 }
 

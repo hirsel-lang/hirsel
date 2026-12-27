@@ -89,7 +89,7 @@ fn serve_next(
         match channel.receive_until(inbox, At(clock, at)) {
             Ok(take received) => return Some(take received),
             Error(Empty) => {},
-            Error(_) => return None,
+            Error(Closed) => return None,
         }
     }
     deadline_remove(mut due, id)
@@ -135,7 +135,7 @@ type ServeDrain {
 fn serve_closing(lifecycle: Option[ServeDrain], clock: Clock) -> bool {
     match lifecycle {
         Some(control) => closing_at(control.window, clock),
-        _ => false
+        None => false
     }
 }
 
@@ -302,17 +302,31 @@ cold fn await_serve_start(
             return false
         }
         match channel.receive(inbox) {
-            Ok(ServeWake) => (),
-            Ok(ServeRetire) => return false,
-            Ok(CrossControlMsg(take ctrl)) => match box.unbox(take ctrl) {
-                CtrlWake => (),
-                CtrlStatusSnapshot(take img) => if let Some(cx) = view cross_state {
-                    latest.publish(cx.local_status, arc.new(status_of_image(img)))
-                },
-                take other => deque.push_back(mut early, CrossControlMsg(box.new(take other))),
+            Ok(take msg) => {
+                if let ServeWake = view msg {} else if let ServeRetire = view msg {
+                    return false
+                } else if let CrossControlMsg(..) = view msg {
+                    let CrossControlMsg(take ctrl) = take msg else {
+                        fail("unreachable")
+                    }
+                    let unboxed = box.unbox(take ctrl)
+                    if let CtrlWake = view unboxed {} else if let CtrlStatusSnapshot(
+                        ..,
+                    ) = view unboxed {
+                        let CtrlStatusSnapshot(take img) = take unboxed else {
+                            fail("unreachable")
+                        }
+                        if let Some(cx) = view cross_state {
+                            latest.publish(cx.local_status, arc.new(status_of_image(img)))
+                        }
+                    } else {
+                        deque.push_back(mut early, CrossControlMsg(box.new(take unboxed)))
+                    }
+                } else {
+                    // The head can send before the Place orders this start; the serving loop answers it.
+                    deque.push_back(mut early, take msg)
+                }
             },
-            // The head can send before the Place orders this start; the serving loop answers it.
-            Ok(take other) => deque.push_back(mut early, take other),
             Error(_) => return false,
         }
     }
@@ -520,7 +534,7 @@ cold fn admit_serve_link(
     }
     let wire_slot = match std.wsock.acquire(pool) {
         Ok(Some(take slot)) => take slot,
-        _ => {
+        Ok(None | Some(..)) | Error(..) => {
             if let (Some(_), Some(tracked)) = (view reservation, view session_owners) {
                 note_admission_refusal(tracked.telemetry, LocalDial, None)
             }
@@ -634,7 +648,7 @@ cold fn admit_serve_arrival(
                 ?=> |_| Network(Reset)
             conn.receive(assigned) ?=> |_| Network(Reset)
         },
-        _ => {
+        None | Some(..) => {
             let next = serial
             serial += 1u64
             next
@@ -669,14 +683,14 @@ cold fn admit_serve_arrival(
                 return Ok(())
             },
         },
-        _ => None,
+        None | Some(..) => None,
     }
     let pending: Option[std.wsock.Pending] = if count_now >= limit {
         None
     } else {
         match std.wsock.acquire(pool) {
             Ok(take wire_slot) => take wire_slot,
-            _ => None
+            Error(..) => None
         }
     }
     let wire_slot = match take pending {
@@ -828,32 +842,36 @@ fn serve_rows_head_message(
                     )
                 }
             }
-            let payload = match take payload {
-                ReleasedPublication(take ids) => {
-                    let Some(at) = round else {
-                        return Error(Protocol(1011u16))
-                    }
-                    if option.is_some(cx.pending.visible) {
-                        return Error(Protocol(1011u16))
-                    }
-                    let visible = publication_ids(mut cx.pending, take ids, cx.cached_watermark)
-                        ?=> |code| Protocol(code)
-                    cx.pending.visible = Some((at, take visible))
-                    ReleaseOnly
-                },
-                ReleasedPublicationGroup(take ids, take raw) => {
-                    let Some(at) = round else {
-                        return Error(Protocol(1011u16))
-                    }
-                    if option.is_some(cx.pending.visible) {
-                        return Error(Protocol(1011u16))
-                    }
-                    let visible = publication_ids(mut cx.pending, take ids, cx.cached_watermark)
-                        ?=> |code| Protocol(code)
-                    cx.pending.visible = Some((at, take visible))
-                    ReleasedGroup(take raw)
-                },
-                take other => take other,
+            let payload = if let ReleasedPublication(..) = view payload {
+                let ReleasedPublication(take ids) = take payload else {
+                    fail("unreachable")
+                }
+                let Some(at) = round else {
+                    return Error(Protocol(1011u16))
+                }
+                if option.is_some(cx.pending.visible) {
+                    return Error(Protocol(1011u16))
+                }
+                let visible = publication_ids(mut cx.pending, take ids, cx.cached_watermark)
+                    ?=> |code| Protocol(code)
+                cx.pending.visible = Some((at, take visible))
+                ReleaseOnly
+            } else if let ReleasedPublicationGroup(..) = view payload {
+                let ReleasedPublicationGroup(take ids, take raw) = take payload else {
+                    fail("unreachable")
+                }
+                let Some(at) = round else {
+                    return Error(Protocol(1011u16))
+                }
+                if option.is_some(cx.pending.visible) {
+                    return Error(Protocol(1011u16))
+                }
+                let visible = publication_ids(mut cx.pending, take ids, cx.cached_watermark)
+                    ?=> |code| Protocol(code)
+                cx.pending.visible = Some((at, take visible))
+                ReleasedGroup(take raw)
+            } else {
+                take payload
             }
             let CompletedPublication(
                 room_grants: take rgs,
@@ -1884,14 +1902,15 @@ fn serve_rows_loop(
                                 take op: ServeRowOp,
                                 mut q: ServeRowQueues,
                             ) -> Result[ServeRowReply, std.wsock.Error] waits {
-                                let next = match take op {
-                                    FrontMessage(
-                                        id,
-                                        take whole,
-                                        take digest,
-                                    ) => HistoryMessage(id, take whole, take digest),
-                                    StepReadyRows => HistoryReadyRows,
-                                    take other => take other,
+                                let next = if let FrontMessage(..) = view op {
+                                    let FrontMessage(id, take whole, take digest) = take op else {
+                                        fail("unreachable")
+                                    }
+                                    HistoryMessage(id, take whole, take digest)
+                                } else if let StepReadyRows = view op {
+                                    HistoryReadyRows
+                                } else {
+                                    take op
                                 }
                                 step_ops(fence, take next, mut q)
                             }

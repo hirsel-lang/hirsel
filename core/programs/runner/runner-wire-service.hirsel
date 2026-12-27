@@ -258,7 +258,7 @@ fn wire_cut_at(drain: Option[Latest[Option[DrainWindow]]], clock: Clock) -> bool
 fn wire_admission_closed(work: WireWork, clock: Clock) -> bool {
     match work.state.retained.drain {
         Some(root) => closing_at(root, clock),
-        _ => false
+        None => false
     }
 }
 
@@ -499,14 +499,14 @@ type SeatWait: send = Settled | Joining(Box[WireJoinWait]) | AwaitingShare(Box[W
 fn seat_settled(seat: WireServiceSeat) -> bool noalloc {
     match seat.waiting {
         Settled => true,
-        _ => false,
+        runner.Joining(..) | runner.AwaitingShare(..) => false,
     }
 }
 
 fn seat_joining(seat: WireServiceSeat) -> bool noalloc {
     match seat.waiting {
         Joining(_) => true,
-        _ => false,
+        runner.Settled | runner.AwaitingShare(..) => false,
     }
 }
 
@@ -516,7 +516,7 @@ fn seat_take_join(mut seat: WireServiceSeat) -> Option[Box[WireJoinWait]] {
     }
     match replace(mut seat.waiting, Settled) {
         Joining(take pending) => Some(take pending),
-        _ => None,
+        runner.Settled | runner.AwaitingShare(..) => None,
     }
 }
 
@@ -526,7 +526,7 @@ fn seat_take_share_wait(mut seat: WireServiceSeat) -> Option[Box[WireSubscribeWa
     }
     match replace(mut seat.waiting, Settled) {
         AwaitingShare(take waiting) => Some(take waiting),
-        _ => None,
+        runner.Settled | runner.Joining(..) => None,
     }
 }
 
@@ -605,7 +605,7 @@ fn wire_can_read[G: send](s: WireSession[G]) -> bool noalloc {
         match s.seat.handshake {
             AwaitHello(_) => true,
             Open(..) => true,
-            _ => false
+            runner.Binding(..) | runner.Placing(..) | runner.Flushing(..) => false
         }
     )
         && list.len(s.calls.pending) == 0u64
@@ -809,7 +809,9 @@ fn wire_plan_call_at[G: send, H: shareable + inert + send](
     let backing: Bytes = list.with_capacity(maximum)
     let run = match ordinal_recovery(r, ordinal) {
         Some(Recovered) => Durable,
-        Some(_) => return Ok(PlanRefusal(stream, p, Malformed(Bad(kind: 6u32, at: 0u64)))),
+        Some(
+            runner.Unrecovered | runner.Participating,
+        ) => return Ok(PlanRefusal(stream, p, Malformed(Bad(kind: 6u32, at: 0u64)))),
         None => match ordinal_adapter(r, ordinal) {
             Some(Compute(_)) => Computed(call(r, sent.key, sent.arg)),
             Some(Granted(launch)) => match s.head {
@@ -825,11 +827,19 @@ fn wire_plan_call_at[G: send, H: shareable + inert + send](
                         deque.push_back(mut s.calls.launches, launch());
                         Launched
                     },
-                    _ => Uncallable,
+                    None | Some(..) => Uncallable,
                 },
             },
             None => Durable,
-            _ => Uncallable,
+            None
+                | Some(
+                    runner.Compute(..)
+                        | runner.Granted(..)
+                        | runner.Transact(..)
+                        | runner.Query(..)
+                        | Fenced(..)
+                        | runner.SessionQuery(..),
+                ) => Uncallable,
         },
     }
     Ok(PlannedCall(take sent, stream, take backing, take run, at))
@@ -1116,7 +1126,7 @@ fn wire_apply_plan_at[G: send](
     let seed = if !forwarded {
         let made = match work.state.retained.head {
             PostedHead(lease) => owner_seed(lease),
-            _ => fail("runner: missing head lease")
+            runner.NoHead | runner.JoinIdentity(..) => fail("runner: missing head lease")
         }
         match take made {
             Ok(take x) => take x,
@@ -1150,7 +1160,7 @@ fn wire_apply_plan_at[G: send](
             PostedHead(
                 lease,
             ) => prepared_request(lease, take seed, take sent, Wire(take head_credit), dispatch_ns),
-            _ => fail("runner: missing head lease"),
+            runner.NoHead | runner.JoinIdentity(..) => fail("runner: missing head lease"),
         }
         let mut sends: List[WireOwed] = list.new()
         list.push(mut sends, take owed)
@@ -1209,7 +1219,7 @@ fn wire_start_granted[G: send](
     ) = take sent
     let cross_port: Option[CrossHeadPort] = match view s.head {
         CrossHead(port) => Some(copy_cross_head_port(port)),
-        _ => None,
+        runner.LifecycleHead(..) | runner.ReaderHead(..) => None,
     }
     if let Some(take port) = take cross_port {
         if host.mono_ns(s.origin.clock) >= deadline {
@@ -1545,13 +1555,11 @@ fn wire_accept_hello[G: send, H: shareable + inert + send](
     r: Registry[G, H],
     take caller: Caller,
 ) -> Result[List[u64], u16] {
-    let prior = replace(mut s.seat.handshake, AwaitHello(None))
-    let wanted = match take prior {
-        Binding(take wanted) => take wanted,
-        take other => {
-            s.seat.handshake = take other
-            return Error(1008u16)
-        },
+    if let Binding(..) = s.seat.handshake {} else {
+        return Error(1008u16)
+    }
+    let Binding(take wanted) = replace(mut s.seat.handshake, AwaitHello(None)) else {
+        fail("unreachable")
     }
     let mut entries: List[(Arc[Bytes], Known)] = list.with_capacity(list.len(wanted))
     let mut reply_bounds: List[u64] = list.with_capacity(list.len(wanted))
@@ -1680,7 +1688,7 @@ fn wire_step_input[G: send](
             } else {
                 match work.state.retained.head {
                     NoHead => (),
-                    _ => {
+                    runner.JoinIdentity(..) | runner.PostedHead(..) => {
                         let _ = try_input(wire_publisher(s), Drained)
                     },
                 }
@@ -1779,7 +1787,21 @@ fn wire_step_input[G: send](
             }
             return Ok(())
         },
-        _ => wire_owned_input(mut s, mut work, replace(mut input, WDrained))?,
+        runner.WAttach(..)
+            | runner.WClient(..)
+            | runner.WRunner(..)
+            | runner.WGrantedDone(..)
+            | runner.WPrepared(..)
+            | runner.WArgumentEnded(..)
+            | runner.WReaderReadDecided(..)
+            | runner.WReaderVersionReached(..)
+            | runner.WReaderLegFrame(..)
+            | runner.WReaderLegLost(..)
+            | runner.WReaderLegFailed(..)
+            | runner.WReaderResetNow
+            | runner.WCrossAdmit(
+                ..,
+            ) => wire_owned_input(mut s, mut work, replace(mut input, WDrained))?,
     }
     let version = s.seat.last
     let staged = wire_transfer_bytes(work.state.writes)
@@ -1820,7 +1842,9 @@ fn wire_owned_input[G: send](
                 match s.seat.handshake {
                     Flushing(..) => (),
                     Open(..) => (),
-                    _ => return Error(1008u16),
+                    runner.AwaitHello(..)
+                        | runner.Binding(..)
+                        | runner.Placing(..) => return Error(1008u16),
                 }
                 work.state.writes.pong = Some(nonce)
             },
@@ -1828,13 +1852,11 @@ fn wire_owned_input[G: send](
                 if list.len(wanted) > WIRE_WANTS_MAX || !valid_window_want(want) {
                     return Error(1008u16)
                 }
-                let prior = replace(mut s.seat.handshake, AwaitHello(None))
-                let token = match take prior {
-                    AwaitHello(take offered) => take offered,
-                    take other => {
-                        s.seat.handshake = take other
-                        return Error(1008u16)
-                    },
+                if let AwaitHello(..) = s.seat.handshake {} else {
+                    return Error(1008u16)
+                }
+                let AwaitHello(take token) = replace(mut s.seat.handshake, AwaitHello(None)) else {
+                    fail("unreachable")
                 }
                 s.seat.handshake = Binding(take wanted)
                 s.seat.record_limit = wire_session_record_limit(offer, s.budget)
@@ -1985,7 +2007,23 @@ fn wire_owned_input[G: send](
             } else {
                 wire_room_message(s, mut work, sub, to, payload)?
             },
-            _ => return Error(1007u16),
+            runner.Welcome(..)
+                | runner.Placed(..)
+                | runner.Batch(..)
+                | runner.Ended(..)
+                | runner.Reset(..)
+                | runner.Live(..)
+                | runner.Credit(..)
+                | runner.WindowRefused(..)
+                | runner.SubjectTooLong(..)
+                | runner.SendCredit(..)
+                | runner.Pong(..)
+                | runner.LatestPosition(..)
+                | runner.RefusedOpen(..)
+                | runner.QueueReady(..)
+                | runner.CallPiece(..)
+                | runner.Revoked(..)
+                | runner.Piece(..) => return Error(1007u16),
         },
         WGrantedDone(
             take tick,
@@ -2043,7 +2081,15 @@ fn wire_owned_input[G: send](
                 _ => {},
             }
         },
-        _ => fail("runner: expected an owning service input"),
+        runner.WDrained
+            | runner.WCrossSlots
+            | runner.WSent
+            | runner.WDropped
+            | runner.WEventPrefix(..)
+            | runner.WPoll(..)
+            | runner.WClose(..)
+            | runner.WForce
+            | runner.WRenew(..) => fail("runner: expected an owning service input"),
     }
     Ok(())
 }
@@ -2051,20 +2097,20 @@ fn wire_owned_input[G: send](
 fn wire_me[G: send](s: WireSession[G]) -> WirePort {
     match s.me {
         Some(to) => copy_port(to),
-        _ => fail("runner: detached wire service")
+        None => fail("runner: detached wire service")
     }
 }
 
 fn wire_publisher[G: send](s: WireSession[G]) -> PublisherPost {
     match s.publisher {
         Some(to) => share_post(to),
-        _ => fail("runner: detached wire service")
+        None => fail("runner: detached wire service")
     }
 }
 
 fn wire_finish[G: send](mut s: WireSession[G]) -> Option[PubIn] noalloc {
     match s.seat.joined {
         Some(who) => Some(Left(who)),
-        _ => None
+        None => None
     }
 }
