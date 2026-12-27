@@ -6137,8 +6137,9 @@ registers and clears challenge routes to match.
 keeps serving its last proven row. The ingress records the refusal with the name, the
 answer's snapshot version and the reason, and reports the whole refused set to the launcher
 whenever it changes (control frame 7). The launcher logs each new refusal on stderr, sends
-the set to the catalog host as `EdgeRowsRefused` (again after `Inventory`, and as an empty
-set when the ingress ends), and the host's status lists it. A later answer that carries the
+the set to the catalog host as `EdgeRowsRefused` (and again after `Inventory` while it holds
+a row), and the host's status lists it. The host stops when its ingress ends, so a new ingress
+starts with an empty set. A later answer that carries the
 same bytes keeps the refusal's first version. `Unproven` can pass on a retry: the unwrap
 admission can be refused for a full byte allowance (`KeyError.Capacity`), which the proof
 reports as `Refused("unwrap")`. The ingress therefore installs each `Unproven` row again from
