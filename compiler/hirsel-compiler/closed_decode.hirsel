@@ -110,6 +110,8 @@ fn decode_writer(
         return Error(Layout(sig.result))
     }
     let pieces = decoded_pieces(m, c, ids, mut w, sig, glue)?
+    // The value comes out of its pieces as a copy, which takes a clone's rows.
+    w.metered = true
     let list_ty = c.signatures[glue].result
     let types.ListOf(piece_ty) = c.tys[int.widen(list_ty)] else {
         return Error(Layout(list_ty))
@@ -276,6 +278,12 @@ fn read_into(
     if octets(c, t) || t == types.STRING {
         return read_bytes(ids, mut w, c, image, t == types.STRING, to)
     }
+    if let Some(_) = ir.map_get(ids.walks, (READ_WALK, t)) {
+        if !w.unfolding {
+            return read_member(m, c, ids, mut w, image, t, from, to)
+        }
+        w.unfolding = false
+    }
     for held in image.open {
         if held == t {
             return Error(Layout(t))
@@ -291,6 +299,120 @@ fn read_into(
     }
     let _ = list.pop(mut image.open)
     Ok(())
+}
+
+// Read a value of a type that holds itself by calling the type's member.
+fn read_member(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    image: Image,
+    t: u32,
+    from: Spot,
+    to: u32,
+) -> Result[(), Issue] {
+    let Some(n) = ir.map_get(ids.walks, (READ_WALK, t)) else {
+        return Error(Layout(t))
+    }
+    let member = ir.dup(n)
+    let Some(word) = row_for(ids.pointers, types.U64) else {
+        return Error(Layout(types.U64))
+    }
+    let mut base = literal(mut w, types.U64, from.at)?
+    if from.base != check.NONE {
+        base = binary(mut w, source.syntax.ADD, types.U64, from.base, base)?
+    }
+    let next = address_of(mut w, image.next, ir.dup(word))
+    let sig = walk_signature(c, ids, READ_WALK, t)
+    let _ = emit_call(
+        m,
+        c,
+        ids,
+        mut w,
+        0,
+        member,
+        member,
+        sig,
+        [image.pieces, next, from.piece, base],
+        check.NONE,
+        to,
+    )?
+    Ok(())
+}
+
+// The body of that member: its pieces, the number of the next one, and where its value stands.
+fn read_member_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    to: u32,
+) -> Result[(), Issue] {
+    let Some((take nodes, root)) = data_schema.decode_nodes(m, c, t) else {
+        return Error(Layout(t))
+    }
+    let (list_ty, bytes_ty) = ids.piece_types
+    let types.ListOf(piece_ty) = c.tys[int.widen(list_ty)] else {
+        return Error(Layout(list_ty))
+    }
+    let Some(list_layout) = declared(c, ids, list_ty) else {
+        return Error(Layout(list_ty))
+    }
+    let mut image = Image(
+        nodes: take nodes,
+        pieces: w.locals[0],
+        list_row: list_layout.row,
+        piece_ty: ir.dup(piece_ty),
+        bytes_ty: bytes_ty,
+        next: place(mut w, 1, w.locals[1], None, types.U64)?,
+        open: ir.empty_list(),
+    )
+    let from = Spot(piece: w.locals[2], base: w.locals[3], at: 0)
+    read_into(m, c, ids, mut w, mut image, t, root, from, to)
+}
+
+// The type of the pieces that the program's decoder answers, and of the bytes in one.
+fn piece_types(m: source.syntax.Module, c: check.Checked) -> (u32, u32) {
+    if let Some(glue) = check.data_decoder(m) {
+        let list_ty = c.signatures[glue].result
+        if let types.ListOf(piece_ty) = c.tys[int.widen(list_ty)] {
+            return (list_ty, layout_fields(m, c, piece_ty, 0)[0])
+        }
+    }
+    (check.NONE, check.NONE)
+}
+
+// Each record or sum that holds itself and that a decode answers.
+fn read_walks(
+    m: source.syntax.Module,
+    c: check.Checked,
+    endless: List[bool],
+    mut out: List[(u32, u32)],
+) {
+    let mut todo: List[u32] = ir.empty_list()
+    for i in 0u64 .. list.len(m.functions) {
+        if decode_member(m, i) {
+            ir.push(mut todo, c.signatures[i].result)
+        }
+    }
+    let mut seen: Map[u32, bool] = map.new()
+    while let Some(t) = list.pop(mut todo) {
+        if int.widen(t) < types.FIRST_COMPOSITE || option.is_some(ir.map_get(seen, t)) {
+            continue
+        }
+        ir.map_insert(mut seen, t, true)
+        if endless[int.widen(t)] && types.recursive(m, c.tys, c.field_ty, t, true) {
+            ir.push(mut out, (READ_WALK, t))
+        }
+        if let types.MapOf(k: k, v: v) = c.tys[int.widen(t)] {
+            ir.push(mut todo, k)
+            ir.push(mut todo, v)
+        } else {
+            types.key_children(m, c.tys, c.field_ty, t, mut todo)
+        }
+    }
 }
 
 // Text and bytes: a header piece, then their content when there is any.
@@ -377,6 +499,7 @@ fn read_list(
     let (n, some, done) = open_sequence(c, ids, mut w, image, to)?
     start(mut w, some, 0)
     let content = next_piece(c, ids, mut w, image)?
+    copied_elements(m, c, ids, mut w, item, n)?
     let _ = with_sequence_capacity(mut w, ids, n, to, layout.row, storage, 8)?
     let made = address_of(mut w, to, layout.row)
     let mark = list.len(w.owned_text)

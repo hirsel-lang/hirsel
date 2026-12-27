@@ -327,6 +327,23 @@ fn split_static(mut l: Lower, h: ir.ValueId, borrowed: u32, owned: u32) {
     branch(mut l, len, borrowed, owned)
 }
 
+// A writable copy of the static text at `h`. A growth takes no steps (MEM-30), so neither does this.
+fn detached_text(mut l: Lower, h: ir.ValueId, extra: Option[ir.ValueId]) -> ir.ValueId {
+    let n = read_word(mut l, h, 1)
+    let ptr = one(runtime0(mut l, "list_new", 1, true))
+    let (room, floor) = if let Some(more) = extra {
+        (saturating(mut l, source.syntax.ADD, types.U64, n, more), LIST_MIN)
+    } else {
+        (n, 0u64)
+    }
+    let _ = extend_new(mut l, ptr, packed_list(1), room, floor, 8)
+    let zero = constant(mut l, 0)
+    store_word(mut l, ptr, 1, zero)
+    append(mut l, ptr, h, packed_list(1))
+    release_buffer(mut l, h)
+    ptr
+}
+
 // A moved heap string already owns a byte list. A literal needs a
 // writable header and buffer, including when its length is zero.
 fn into_bytes(mut l: Lower, h: ir.ValueId) -> ir.ValueId {
@@ -335,10 +352,7 @@ fn into_bytes(mut l: Lower, h: ir.ValueId) -> ir.ValueId {
     let done = block(mut l, 1)
     split_static(mut l, h, shared, owned)
     l.cur = Some(shared)
-    let n = read_word(mut l, h, 1)
-    let ptr = with_capacity(mut l, packed_list(1), n)
-    append(mut l, ptr, h, packed_list(1))
-    release_buffer(mut l, h)
+    let ptr = detached_text(mut l, h, None)
     jump1(mut l, done, ptr)
     l.cur = Some(owned)
     jump1(mut l, done, h)
@@ -346,38 +360,25 @@ fn into_bytes(mut l: Lower, h: ir.ValueId) -> ir.ValueId {
     params_of(l, done)[0]
 }
 
-// Detach static text before changing its header or bytes.
-fn writable_text(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    p: Place,
-) -> Result[ir.ValueId, String] {
+// Detach static text before changing its header or bytes, with room for `extra` more bytes
+// at once, so that memory admits the text and what follows it together.
+fn writable_text(mut l: Lower, p: Place, extra: Option[ir.ValueId]) -> ir.ValueId {
     let a = spot(mut l, p, 0)
     let h = load(mut l, a)
     let shared = block(mut l, 0)
     let done = block(mut l, 0)
     split_static(mut l, h, shared, done)
     l.cur = Some(shared)
-    let Some(x) = clone_value(m, c, mut l, types.STRING, [h]) else {
-        return Error("a copy of static text")
-    }
-    release_buffer(mut l, h)
+    let own = detached_text(mut l, h, extra)
     let back = spot(mut l, p, 0)
-    emit(mut l, ir.Store(address: back, value: x[0]))
+    emit(mut l, ir.Store(address: back, value: own))
     jump0(mut l, done)
     l.cur = Some(done)
     let at = spot(mut l, p, 0)
-    Ok(load(mut l, at))
+    load(mut l, at)
 }
 
-fn make_ascii_case(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    p: Place,
-    letter: u32,
-) -> Result[(), String] {
+fn make_ascii_case(mut l: Lower, p: Place, letter: u32) {
     let at = spot(mut l, p, 0)
     let text = load(mut l, at)
     let len = read_word(mut l, text, 1)
@@ -391,7 +392,7 @@ fn make_ascii_case(
     let detach = block(mut l, 0)
     branch(mut l, empty, done, detach)
     l.cur = Some(detach)
-    let ptr = writable_text(m, c, mut l, p)?
+    let ptr = writable_text(mut l, p, None)
     let data = read_word(mut l, ptr, 0)
     let one_byte = constant(mut l, 1)
     let first = constant(mut l, int.widen(letter))
@@ -452,11 +453,9 @@ fn make_ascii_case(
     let next = wrap(mut l, ir.Add, i, one_byte)
     jump1(mut l, head, next)
     l.cur = Some(done)
-    Ok(())
 }
 
 fn grow_from(
-    m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     p: Place,
@@ -473,20 +472,26 @@ fn grow_from(
         branch(mut l, empty, finish, grow)
         l.cur = Some(grow)
     }
+    let extra = if room {
+        from[0]
+    } else if source_type == types.CHAR {
+        scalar_length(mut l, from[0])
+    } else {
+        read_word(mut l, from[0], 1)
+    }
     if !room && metered(l) && source_type != types.CHAR {
-        let n = read_word(mut l, from[0], 1)
-        task_work(mut l, n, 12, 1)
+        task_work(mut l, extra, 12, 1)
     }
     let (known, disjoint) = if !room && source_type != types.CHAR {
         slice_source_info(c, l, from[0], types.U8)
     } else {
         (None, false)
     }
-    let own = writable_text(m, c, mut l, p)?
+    let own = writable_text(mut l, p, Some(extra))
     if room {
         let _ = reserve_room(mut l, own, packed_list(1), from[0])
     } else if source_type == types.CHAR {
-        push_scalar(mut l, own, from[0])
+        push_scalar(mut l, own, from[0], extra)
     } else {
         append_sized(mut l, own, from[0], packed_list(1), known, disjoint)
     }
@@ -546,10 +551,14 @@ fn truncate_at(
 }
 
 // Reserving a whole word would grow even when the scalar fits.
-fn push_scalar(mut l: Lower, ptr: ir.ValueId, v: ir.ValueId) {
+fn scalar_length(mut l: Lower, v: ir.ValueId) -> ir.ValueId {
     let Ok(n) = typed_intrinsic(mut l, check.UTF8_LEN, types.U64, 0, [v]) else {
         fail("invalid scalar length body")
     }
+    n
+}
+
+fn push_scalar(mut l: Lower, ptr: ir.ValueId, v: ir.ValueId, n: ir.ValueId) {
     let dst = reserve(mut l, ptr, packed_list(1), n)
     let zero = constant(mut l, 0)
     let one_byte = constant(mut l, 1)

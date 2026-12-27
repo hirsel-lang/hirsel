@@ -483,6 +483,7 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   | `columns.fill` | elements times (row bytes plus one) | 64 | 0 |
   | `std.data.decode`, compiler witness | witness bytes | 32 | 1 |
   | `std.data.decode`, source | input bytes if within `input_bytes`, otherwise zero | 1 | 0 |
+  | `std.data.decode`, the value it returns | the rows of a clone for each sequence and box in it | 4096 or 4, as for the clone | 0 |
   | `int.parse` | input bytes | 16 | 0 |
   | `string.from_utf8`, `view_utf8`, `is_utf8`, `validate_utf8` and the repairs (`append_utf8_lossy_bytes`, `append_utf8_lossy`, `lossy_utf8`, `lossy_utf8_range`), the ASCII prefix | input bytes | 256 | 0 |
   | the same functions, past the prefix | input bytes | 8 | 0 |
