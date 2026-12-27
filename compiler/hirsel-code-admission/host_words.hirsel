@@ -12,6 +12,7 @@ fn host_word(word: source.recipe_operations.HostWord) -> RuntimeWord {
         Slot => PlaceOutput(9),
         ByteLists => ByteList,
         BytePairs => PairList,
+        NetRules => NetRuleList,
         PlainRows => PlainList,
         SizedPlainRows(size) => SizedPlainList(size),
         HandleRows(kind) => HandleList(kind),
@@ -40,7 +41,6 @@ fn host_words(raw: Bytes, call: Call) -> Result[RuntimeWords, AdmissionError] {
 fn withheld_name(op: u16) -> Option[String] {
     let name = match op/32 {
         0 => match op {
-            24 => "NetNarrow",
             28 => "NetNarrowTls",
             _ => return None,
         },
@@ -147,7 +147,6 @@ fn withheld_name(op: u16) -> Option[String] {
             234 => "ExecResize",
             241 => "CompilerLibraryPipe",
             242 => "CompilerCheckLibraryInput",
-            243 => "NetPermitsConnect",
             245 => "Hse1Recipient",
             246 => "Hse1Open",
             247 => "Hse1OpenChunk",
@@ -207,6 +206,12 @@ fn host_list(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], id: u32, k
     let mut at = elem.start+1
     let target: u64 = int.widen(index(raw, mut at)?)
     let item = view m.tables.shapes[target]
+    if kind == NetRuleList {
+        let Some(layout) = layouts[target] else { return Ok(false) }
+        return Ok(row_repr(raw, row)? == 0 && raw[row.held_at] == 1 &&
+            row.name == "core@1/core/List[core@1/core/Rule]" &&
+            layout.size == 64 && net_rule_row(raw, m, item)?)
+    }
     if item.is_variant || list.is_empty(item.field_ranges) { return Ok(false) }
     if kind == TicketList {
         return Ok(list.len(item.field_ranges) == 2 &&
@@ -226,4 +231,108 @@ fn host_list(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], id: u32, k
         }
     }
     Ok(true)
+}
+
+fn net_scalars(raw: Bytes, row: ShapeRow, start: u64, end: u64, lane: u8) -> bool {
+    for i in start .. end {
+        let f = row.field_ranges[i]
+        if raw[f.start] != 0 || raw[f.start + 1] != lane {
+            return false
+        }
+    }
+    true
+}
+
+fn net_rule_part(raw: Bytes, m: Module, field: Span, part: String) -> Result[bool, AdmissionError] {
+    if raw[field.start] != 1 {
+        return Ok(false)
+    }
+    let mut at = field.start + 1
+    let row = view m.tables.shapes[int.widen(index(raw, mut at)?)]
+    let n = list.len(row.field_ranges)
+    if !plain_row(
+        raw,
+        row,
+        if n == 0 {
+            1
+        } else {
+            0
+        },
+    )? {
+        return Ok(false)
+    }
+    if part == "ports" {
+        return Ok(!row.is_variant && n == 2 && net_scalars(raw, row, 0, 2, 7))
+    }
+    if row.name != "core@1/core/\(part)" {
+        return Ok(false)
+    }
+    match part {
+        "Ip" => Ok(
+            case_names(raw, row, ["V4", "V6"])?
+                && n == 12
+                && row.cases[0].end == 4
+                && net_scalars(raw, row, 0, 4, 6)
+                && net_scalars(raw, row, 4, 12, 7),
+        ),
+        "TlsPin" => {
+            if !case_names(raw, row, ["SystemPin", "Sha256"])? || n != 1 || row.cases[0].end != 0 {
+                return Ok(false)
+            }
+            let f = row.field_ranges[0]
+            Ok(list.slice(raw, f.start, f.end) == b"\x03\x00\x06")
+        },
+        "NetDirection" => Ok(
+            n == 0 && case_names(raw, row, ["Connect", "Listen", "UdpBind", "UdpSend"])?,
+        ),
+        "UnixDirection" => Ok(
+            n == 0 && case_names(raw, row, ["UnixConnect", "UnixListen", "UnixBind", "UnixSend"])?,
+        ),
+        "Reach" => Ok(n == 0 && case_names(raw, row, ["Any", "Public"])?),
+        _ => Ok(false),
+    }
+}
+
+// The compact rule adapter reads only this inline representation. A row of
+// the same size may have different tag locations, widths or buffer fields.
+fn net_rule_row(raw: Bytes, m: Module, row: ShapeRow) -> Result[bool, AdmissionError] {
+    if row.name != "core@1/core/Rule"
+        || !plain_row(raw, row, 0)?
+        || !case_names(
+            raw,
+            row,
+            ["Rule", "Tls", "Resolve", "Unix", "TlsClient", "SocketCeiling"],
+        )? {
+        return Ok(false)
+    }
+    let ends: Inline[u64, 6] = [5, 8, 9, 12, 15, 23]
+    for i in 0u64 .. list.len(row.cases) {
+        if row.cases[i].end != ends[i] {
+            return Ok(false)
+        }
+    }
+    let fields = view row.field_ranges
+    for i in [5u64, 8u64, 10u64, 11u64, 12u64, 14u64] {
+        let f = fields[i]
+        if list.slice(raw, f.start, f.end) != b"\x03\x00\x06" {
+            return Ok(false)
+        }
+    }
+    for i in [3u64, 6u64, 13u64] {
+        if !net_rule_part(raw, m, fields[i], "ports")? {
+            return Ok(false)
+        }
+    }
+    Ok(
+        net_rule_part(raw, m, fields[0], "NetDirection")?
+            && net_rule_part(raw, m, fields[1], "Ip")?
+            && net_scalars(raw, row, 2, 3, 6)
+            && net_rule_part(raw, m, fields[4], "Reach")?
+            && net_rule_part(raw, m, fields[7], "TlsPin")?
+            && net_rule_part(raw, m, fields[9], "UnixDirection")?
+            && net_scalars(raw, row, 15, 18, 8)
+            && net_scalars(raw, row, 18, 21, 0)
+            && net_scalars(raw, row, 21, 22, 9)
+            && net_scalars(raw, row, 22, 23, 0),
+    )
 }
