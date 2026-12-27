@@ -135,6 +135,7 @@ fn pair_code(op: machine.PackOp) -> Option[(bool, u8, Option[u8])] {
             | machine.PackWidenHighF32
             | machine.PackNarrowF64
             | machine.PackFromI32F32
+            | machine.PackToI32F32
             | machine.PackFromI32F64
             | machine.PackCanonicalF32
             | machine.PackCanonicalF64
@@ -196,6 +197,77 @@ fn canonical_lanes(mut a: Asm, wide: bool, d: u8, s: u8) -> Result[(), EncodeFau
     vector_pair(mut a, true, 0xEB, d, 1, None)
 }
 
+// Clear the lanes that are NaN out of line. `r` is 0 after either way.
+fn canonical_branch(
+    mut a: Asm,
+    at: At,
+    wide: bool,
+    d: u8,
+    s: u8,
+    r: u8,
+) -> Result[(), EncodeFault] {
+    if a.v3 {
+        let pp: u8 = if wide {
+            1
+        } else {
+            0
+        }
+        if d != s {
+            vex_rr(mut a, 0, 1, false, 0x28, d, 0, s, None)?
+        }
+        vex_rr(mut a, pp, 1, false, 0xC2, 1, d, d, Some(3))?
+        vex_rr(mut a, pp, 1, false, 0x50, r, 0, 1, None)?
+    } else {
+        xmm_copy(mut a, d, s)?
+        xmm_copy(mut a, 1, d)?
+        vector_pair(mut a, wide, 0xC2, 1, d, Some(3))?
+        vector_pair(mut a, wide, 0x50, r, 1, None)?
+    }
+    zero_or_test(mut a, 0x85, r)?
+    start(mut a)
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x85)?
+    let field = list.len(a.bytes)
+    le32(mut a, 0)?
+    let y = r
+        | if wide {
+            CANONICAL_F64
+        } else {
+            CANONICAL_F32
+        }
+    let row = a.rows[list.len(a.rows) - 1].at
+    ir.push(mut a.lookups, LookupStub(at: at, x: d, y: y, row: row, field: field, back: field + 4))
+    Ok(())
+}
+
+// What `LookupStub.y` holds, over a general register, for a stub that clears NaN lanes.
+const CANONICAL_F32: u8 = 64
+
+const CANONICAL_F64: u8 = 128
+
+fn close_lookup(mut a: Asm, s: LookupStub) -> Result[(), EncodeFault] {
+    if s.y < CANONICAL_F32 {
+        return scalar_lookup(mut a, s.x, s.y)
+    }
+    let wide = s.y >= CANONICAL_F64
+    if a.v3 {
+        canonical_lanes_v3(mut a, wide, 0, s.x, s.x)?
+    } else {
+        canonical_lanes(mut a, wide, s.x, s.x)?
+    }
+    zero_or_test(mut a, 0x31, s.y & 15)
+}
+
+// `xor r, r` or `test r, r` on the low half.
+fn zero_or_test(mut a: Asm, opcode: u8, r: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    if r >= 8 {
+        byte(mut a, rex(false, r, r))?
+    }
+    byte(mut a, opcode)?
+    byte(mut a, modrm(3, r, r))
+}
+
 // xmm1 = the bytes of `x`, the top bit set in each of 16 or more: `x` plus 0x70 bytes, held
 // at 255.
 fn past_table(mut a: Asm, x: u8) -> Result[(), EncodeFault] {
@@ -217,6 +289,16 @@ fn pack_insns(
 ) -> Result[(), EncodeFault] {
     if left == right && left >= 16 && dst >= 16 && (op == machine.PackOr || op == machine.PackAnd) {
         return xmm_copy(mut a, dst - 16, left - 16)
+    }
+    if let Some(n) = count && (op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64) {
+        return canonical_branch(
+            mut a,
+            at,
+            op == machine.PackCanonicalF64,
+            dst - 16,
+            left - 16,
+            int.truncate(n),
+        )
     }
     if let Some(n) = count && op == machine.PackPickI8 {
         if n == 32 || n == 33 {
@@ -365,6 +447,7 @@ fn pack_insns(
             | machine.PackWidenHighF32
             | machine.PackNarrowF64
             | machine.PackFromI32F32
+            | machine.PackToI32F32
             | machine.PackFromI32F64
             | machine.PackEqF32
             | machine.PackEqF64
@@ -491,6 +574,7 @@ fn pack_insns(
             | machine.PackWidenHighF32
             | machine.PackNarrowF64
             | machine.PackFromI32F32
+            | machine.PackToI32F32
             | machine.PackFromI32F64
             | machine.PackEqF32
             | machine.PackEqF64
@@ -587,6 +671,7 @@ fn pack_insns(
                 | machine.PackWidenHighF32
                 | machine.PackNarrowF64
                 | machine.PackFromI32F32
+                | machine.PackToI32F32
                 | machine.PackFromI32F64
                 | machine.PackEqF32
                 | machine.PackEqF64
@@ -1832,6 +1917,7 @@ fn pack_reads_xmm0_safe(op: machine.PackOp, count: Option[u64]) -> bool {
             | machine.PackWidenLowF32
             | machine.PackWidenHighF32
             | machine.PackFromI32F32
+            | machine.PackToI32F32
             | machine.PackFromI32F64 => true,
         machine.PackZero
             | machine.PackOnes
@@ -2433,6 +2519,64 @@ fn register_reductions(mut p: machine.Plan, mut scratch: BackendScratch) {
             }
             list.clear(mut ins)
             break
+        }
+    }
+    branch_on_nans(mut p, mut ins, mut scratch)
+}
+
+// Name in `count` a register that each canonical operation may leave 0, where one is free
+// and nothing reads the flags past it. The encoder then clears NaN lanes out of line. Such a
+// register is neither named in the block nor live into it, so no later choice can hold a
+// word there. r10 and r11 carry addresses and moves between operations.
+fn branch_on_nans(mut p: machine.Plan, mut ins: List[u64], mut scratch: BackendScratch) {
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut found: Option[u64] = None
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let machine.Pack(
+                op: machine.PackCanonicalF32 | machine.PackCanonicalF64,
+                ..,
+            ) = p.blocks[i].ops[j] else {
+                continue
+            }
+            found = Some(j)
+            break
+        }
+        let Some(first) = found else {
+            continue
+        }
+        if list.is_empty(ins) {
+            find_live_ins(p, mut ins, mut scratch)
+        }
+        let n = list.len(p.blocks[i].ops)
+        let mut tail = no_live_tail()
+        let mut avoid = live_at(p, ins, mut tail, i, 0)
+        for k in 0u64 .. n {
+            let (reads, writes) = reg_effect(p, p.blocks[i].ops, k)
+            avoid = avoid | reads | writes
+        }
+        let mut free: Option[u64] = None
+        for r in [machine.RDX, machine.RCX, machine.RSI, machine.RDI, machine.R8, machine.R9] {
+            if avoid & reg_bit(r) == 0 {
+                free = Some(int.widen(r))
+                break
+            }
+        }
+        if free == None {
+            continue
+        }
+        for j in first .. n {
+            if let machine.Pack(
+                op: op,
+                dst: d,
+                left: l,
+                right: r,
+                ..,
+            ) = p.blocks[i].ops[
+                j
+            ] && (op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64)
+                && flags_dead(p.blocks[i].ops, j) {
+                p.blocks[i].ops[j] = machine.Pack(op: op, count: free, dst: d, left: l, right: r)
+            }
         }
     }
 }

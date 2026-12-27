@@ -1049,7 +1049,80 @@ fn packet_lane(
     None
 }
 
+fn unpacked_words(l: Lower, xs: List[ir.ValueId]) -> Option[List[ir.ValueId]] {
+    let insts = view l.drafts[int.widen(l.cur?)].insts
+    let n = list.len(insts)
+    let recent = list.slice(insts, int.saturating_sub(n, 6 * list.len(xs)), n)
+    let mut words: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(xs) / 2 {
+        let low = conversion_word(l, recent, xs[2 * i], false)?
+        if conversion_word(l, recent, xs[2 * i + 1], true)? != low {
+            return None
+        }
+        ir.push(mut words, low.1)
+    }
+    Some(take words)
+}
+
+// One vector truncation, whose lanes are exact while they fit in `to`. Any other lane sends
+// the packet through the scalar conversions, which tell an `i32` minimum from a failure.
 fn packet_to_int(mut l: Lower, from: u32, to: u32, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    let count = list.len(xs)
+    if from != types.F32 || types.width(to) > 32 || count % 4 != 0 {
+        return lanes_to_int(mut l, from, to, xs)
+    }
+    let Some(take words) = unpacked_words(l, xs) else {
+        return lanes_to_int(mut l, from, to, xs)
+    }
+    let shape = types.vector_layout(types.I32, count)
+    let whole = vector1(mut l, "to_i32_f32", words)
+    let odd = if to == types.U32 {
+        ir.dup(whole)
+    } else if to == types.I32 {
+        let least = vector_each(mut l, shape, 0x80000000)
+        vector2(mut l, "eq_i32", whole, least)
+    } else {
+        let bits = types.width(to)
+        let biased = if types.is_signed(to) {
+            let half = vector_each(mut l, shape, 1u64 << (bits - 1))
+            vector2(mut l, "add_i32", whole, half)
+        } else {
+            ir.dup(whole)
+        }
+        let past = vector_each(mut l, shape, 0x100000000 - (1u64 << bits))
+        let high = vector2(mut l, "and", biased, past)
+        let zero = vector_each(mut l, shape, 0)
+        let fits = vector2(mut l, "eq_i32", high, zero)
+        vector_not(mut l, fits)
+    }
+    let mut some = slice(odd, 0, 2)
+    for i in 1u64 .. list.len(odd) / 2 {
+        some = vector2(mut l, "or", some, slice(odd, 2 * i, 2))
+    }
+    let mask = one(vector_call(mut l, "mask_i32", take some, 1))
+    let hot = block(mut l, 0)
+    let join = block(mut l, 1 + types.inline_words_count(to, count))
+    let cold = block(mut l, 0)
+    branch(mut l, mask, cold, hot)
+    l.cur = Some(cold)
+    let same = vector1(mut l, "canonical_f32", words)
+    let lanes = unpack_lanes(mut l, types.vector_layout(from, count), same)
+    let slow = lanes_to_int(mut l, from, to, lanes)
+    jump(mut l, join, slow)
+    l.cur = Some(hot)
+    let mut fast: List[ir.ValueId] = [constant(mut l, 0)]
+    if types.width(to) == 32 {
+        ir.extend(mut fast, whole)
+    } else {
+        let ints = unpack_lanes(mut l, shape, whole)
+        ir.extend(mut fast, pack_inline(mut l, to, ints))
+    }
+    jump(mut l, join, fast)
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+fn lanes_to_int(mut l: Lower, from: u32, to: u32, xs: List[ir.ValueId]) -> List[ir.ValueId] {
     let mut out: List[ir.ValueId] = ir.empty_list()
     let mut failed = constant(mut l, 0)
     let mut error = failed

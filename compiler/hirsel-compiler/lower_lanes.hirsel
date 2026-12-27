@@ -554,6 +554,128 @@ fn gather_lanes(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -
     )
 }
 
+// What defines `v`, looking back over a bounded stretch of the code written so far. A value in
+// reach is defined on every way here, and so are its operands.
+fn recent_definition(l: Lower, v: ir.ValueId) -> Option[ir.Inst] {
+    let mut budget = 256u64
+    let mut t: u64 = int.widen(l.cur?) + 1
+    while t != 0 {
+        t -= 1
+        let insts = view l.drafts[t].insts
+        let mut i = list.len(insts)
+        while i != 0 {
+            if budget == 0 {
+                return None
+            }
+            budget -= 1
+            i -= 1
+            match insts[i] {
+                ir.Binary(result: r, ..) if r == v => return Some(insts[i]),
+                ir.Call(call: id) => {
+                    let row = l.calls[int.widen(id.id)]
+                    if row.results.len == 1 && l.pool[int.widen(row.results.start)] == v {
+                        return Some(insts[i])
+                    }
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Locate(..)
+                    | ir.Read(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => {}
+            }
+        }
+    }
+    None
+}
+
+fn negated_lane(l: Lower, v: ir.ValueId) -> Option[ir.ValueId] {
+    let ir.Call(call: id) = recent_definition(l, v)? else {
+        return None
+    }
+    let row = l.calls[int.widen(id.id)]
+    let ir.Runtime(r) = row.callee else {
+        return None
+    }
+    if row.args.len != 1
+        || ir.slice_text(l.spelling, int.widen(r.start), ir.end(r)) != "f32_canonical" {
+        return None
+    }
+    let ir.ByValue(flipped) = l.args[int.widen(row.args.start)] else {
+        return None
+    }
+    let ir.Binary(op: ir.BitXor, left: x, right: mask, ..) = recent_definition(l, flipped)? else {
+        return None
+    }
+    if const_value(l, mask) != Some(sign_mask(types.F32)) {
+        return None
+    }
+    Some(x)
+}
+
+fn joined_floats(l: Lower, word: ir.ValueId) -> Option[(ir.ValueId, ir.ValueId)] {
+    let ir.Binary(op: ir.BitOr, left: low, right: part, ..) = recent_definition(l, word)? else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Shl,
+        ty: ir.U64,
+        left: high,
+        right: by,
+        ..,
+    ) = recent_definition(l, part)? else {
+        return None
+    }
+    if const_value(l, by) != Some(32) {
+        return None
+    }
+    Some((low, high))
+}
+
+// `f32` lanes that arrive two to a word are put together in vector registers, and one mask
+// flips the signs of the negated ones.
+fn float_packet(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    if shape.lane != types.F32
+        || shape.count % 4 != 0
+        || l.program.addressing == NamedRoom
+        || !string.is_empty(l.receiver) {
+        return ir.dup(xs)
+    }
+    let mut lanes: List[ir.ValueId] = ir.empty_list()
+    let mut signs: List[u64] = ir.empty_list()
+    let mut flips = false
+    for x in xs {
+        let Some((low, high)) = joined_floats(l, x) else {
+            return ir.dup(xs)
+        }
+        let mut sign = 0u64
+        for (lane, bit) in [(low, 0x80000000u64), (high, 0x8000000000000000u64)] {
+            if let Some(whole) = negated_lane(l, lane) {
+                ir.push(mut lanes, whole)
+                sign = sign | bit
+                flips = true
+            } else {
+                ir.push(mut lanes, lane)
+            }
+        }
+        ir.push(mut signs, sign)
+    }
+    let packed = gather_lanes(mut l, shape, lanes)
+    if !flips {
+        return packed
+    }
+    let mut mask: List[ir.ValueId] = ir.empty_list()
+    for sign in signs {
+        ir.push(mut mask, constant(mut l, sign))
+    }
+    let flipped = vector2(mut l, "xor", packed, mask)
+    vector1(mut l, "canonical_f32", flipped)
+}
+
 fn spread_dwords(
     mut l: Lower,
     shape: types.VectorLayout,
