@@ -964,6 +964,13 @@ objects it lacks.
    own deadline before it succeeds. Native object and release-image emission verify every
    final CoreIR module before handing it to Cranelift or LLVM.
 
+   A release is admitted again, by the rules of the assembler in use then, when it is deployed
+   or redeployed, rolled back to, captured, registered on another host, or named by a class
+   template that a Place is created from. A recipe that an earlier compiler wrote may be
+   refused there: the refusal names the body and says to build the release again and deploy it,
+   a running Place keeps its release, and the attempt is not retried. Restarting a host or a
+   Place starts an image already assembled and admits nothing.
+
 A refusal, a disconnect or a host restart
 releases the attempt's reservations and discards its staging. Publication of outside source and
 assembly run under the same kind of limits on time, memory and output. How an optimised build keeps its peak memory
