@@ -1528,11 +1528,10 @@ A Place package with the regular files `.dev-issuer.jwk` and `web/dist/index.htm
 `web/dist/sdk/client` up to date, so the Place serves the SDK of its own interface. An SDK follows
 the manifest its Place serves at `/hirsel/manifest.json`: when there is no SDK yet, or an edit that
 now serves changed the exported interface, dev writes the SDK and publishes once more before it
-reports the start or the edit. A Place that declares typed HTTP routes, which the manifest leaves
-out, is built and described before the publish instead. Dev writes only files whose content differs,
-and none when the edit leaves the exported interface alone. A Place that does not build or describe
-itself fails the edit, and the SDK and the serving version stay. When a starter Place first
-serves, dev prints a loopback sign-in link after its address line, on stderr beside a
+reports the start or the edit. The interface includes typed HTTP routes, whichever package declares
+them. Dev writes only files whose content differs, and none when the edit leaves the exported
+interface alone. A Place that does not build fails the edit, and the SDK and the serving version
+stay. When a starter Place first serves, dev prints a loopback sign-in link after its address line, on stderr beside a
 foreground program and not at all with `--json`.
 
 Dev holds the public listener while it rebuilds and replays each client's Hello and

@@ -807,7 +807,9 @@ allowance cannot answer for that allowance, so the command admits the release
 itself, as it does when no session serves the package.
 
 The manifest is a compact UTF-8 JSON object with lexicographically sorted
-object keys and a final newline. The writer omits the optional hooks field when the Place has no session hooks.
+object keys and a final newline. The writer omits the optional
+`hooks` field when the Place has no hooks, and the optional `http` field when it has no typed HTTP
+routes.
 
 | Field | Contents |
 | --- | --- |
@@ -815,7 +817,12 @@ object keys and a final newline. The writer omits the optional hooks field when 
 | `launch` | `digest`, `target`, `n_place`, and `revision` from Describe. A serving Place whose release ships assets adds the byte array `deployment`. |
 | `tables` | Declared collections in Describe order. Each has `name`, `id`, `owner`, and `kind` (`table`, `index`, `cell`, `log`, `blobs`, or `seqtable`). |
 | `entries` | Exported entries in registration order. |
-| `hooks` (optional) | Registered session hooks in role order, connect then disconnect when both exist. Each has `role` (`connect` or `disconnect`), byte-array `identity` and `revision`, and decimal-string u64 `byte_limit` and `step_limit`. |
+| `hooks` (optional) | Registered hooks in role order: connect, disconnect, front policy. Each has `role` (`connect`, `disconnect` or `front_policy`), byte-array `identity` and `revision`, and decimal-string u64 `byte_limit` and `step_limit`. |
+| `http` (optional) | [Typed HTTP routes](http.md#b-3-httpbinding-values) in registration order. Each has `op`, `method`, `path`, `mode` (`read`, `subscribe`, `stream` or `keyed`), `ok_status`, `error_status`, and `entry`, the index of its entry in `entries`. `fields` lists each argument field's `name` and `source` (`path`, `query`, `body` or `form`). `defaults` lists the argument fields a request may leave out, each as `definition`, its index in the `definitions` of the entry's `args`, and `field`. |
+
+`http` holds what a client needs to call a typed route. It leaves out default values and the
+route's limits. It is not the Place's whole route table: raw `PlaceHttp` routes and managed handlers
+are not in it.
 
 Each entry has `module` (an array of decoded module path components) and
 `name` (the decoded function name). Together they give the export key from section 4. `identity` retains the full PROG-9 entry identity,
