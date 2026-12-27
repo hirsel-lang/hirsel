@@ -53,7 +53,7 @@ fn bundle(c: admission.publication.Candidate, root: Hash) -> Bytes {
 fn checked(
     d: Dir,
     root: Hash,
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
 ) -> Result[packed.admit_serving.Release, String] waits {
     verify_candidate(candidate(d, root)?, root, mut seen)
 }
@@ -61,7 +61,7 @@ fn checked(
 fn verify_candidate(
     c: admission.publication.Candidate,
     root: Hash,
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
 ) -> Result[packed.admit_serving.Release, String] waits {
     Ok(
         admit_candidate(c, root, mut seen)
@@ -76,7 +76,7 @@ fn verify_candidate(
 fn admit_compiled(
     d: Dir,
     root: Hash,
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
 ) -> Result[packed.admit_serving.Release, Failure] waits {
     let c = candidate(d, root) ?=> |why| Invalid(take why)
     Ok(
@@ -93,7 +93,7 @@ fn admit_compiled(
 fn admit_candidate(
     c: admission.publication.Candidate,
     root: Hash,
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
 ) -> Result[packed.admit_serving.Release, packed.admit_serving.LocalRefusal] waits {
     let frame = bundle(c, root)
     let installed = scoped fn(
@@ -142,8 +142,22 @@ fn admit_candidate(
         publication_limits(),
         installed,
         policy,
-        mut seen,
+        mut seen.bodies,
     )
+}
+
+/// Leaves the verified release `root` in `seen.held`.
+fn hold_release(d: Dir, root: Hash, mut seen: Seen) -> Result[(), String] waits {
+    if let Some(release) = view seen.held {
+        if release.root == root {
+            return Ok(())
+        }
+    }
+    seen.held = None
+    admission.publication.next_release(mut seen.bodies)
+    let release = checked(d, root, mut seen)?
+    seen.held = Some(take release)
+    Ok(())
 }
 
 fn shows_parameter(p: packed.admit_serving.Parameter) -> bool {
@@ -394,15 +408,22 @@ fn read_record(d: Dir, key: Hash) -> Result[Record, String] waits {
 fn previous(
     ctx: Context,
     old: Option[Bytes],
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
 ) -> Result[Option[Previous], String] waits {
     let Some(raw) = view old else {
         return Ok(None)
     }
     let key = hash_of(raw)?
+    if let Some(told) = map.get(seen.served, key) {
+        return Ok(Some(clone(told)))
+    }
     let release = checked(ctx.root, read_record(ctx.root, key)?.recipe, mut seen)?
+    Ok(Some(lets(key, release)))
+}
+
+fn lets(key: Hash, release: packed.admit_serving.Release) -> Previous {
     let f = facts_of(release)
-    Ok(Some(Previous(identity: key, root_limit: f.root_limit, grants: clone(f.grants))))
+    Previous(identity: key, root_limit: f.root_limit, grants: clone(f.grants))
 }
 
 fn admit_job(
@@ -410,7 +431,7 @@ fn admit_job(
     mut s: Session,
     mut a: Admissions,
     mut ready: Map[u64, Ready],
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
     uploads: Transfers,
     id: WorkerId,
     input: WorkInput,
@@ -438,6 +459,7 @@ fn admit_job(
         rows = approved_pins(submitted)?
     }
     let mut compiled: Option[Reuse] = None
+    admission.publication.next_release(mut seen.bodies)
     let release = match view input {
         Compile(tree) | Template(tree, ..) => {
             if option.is_some(tree.gate) {
@@ -445,8 +467,11 @@ fn admit_job(
             }
             let words = grant_words(tree.tree)?
             let end = child_deadline(ctx, until, publish)
-            write_source(ctx, scratch, tree.tree, end)?
+            let written = write_source(ctx, scratch, tree.tree, end)
+            child_time(ctx, end, until, publish, BuildChild)?
+            (take written)?
             let key = source_key(ctx, end, tree.tree, words)
+            seen.held = None
             let release = if let Some(take release) = kept_release(ctx, key, mut seen) {
                 take release
             } else {
@@ -499,6 +524,7 @@ fn admit_job(
     if let Some(key) = compiled {
         remember(ctx, key, release.root, [])
     }
+    seen.held = Some(take release)
     Ok(take event)
 }
 
@@ -507,7 +533,7 @@ fn accept(
     mut s: Session,
     mut a: Admissions,
     mut ready: Map[u64, Ready],
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
     uploads: Transfers,
     id: WorkerId,
     release: packed.admit_serving.Release,
@@ -669,11 +695,12 @@ type Built {
 
 fn built_packed(
     ctx: Context,
+    mut seen: Seen,
     id: WorkerId,
     r: Ready,
     mut w: Window,
 ) -> Result[Built, Failure] waits {
-    let made = packed_image(ctx, id.attempt, r, mut w)
+    let made = packed_image(ctx, mut seen, id.attempt, r, mut w)
     step_ended(ctx, id.attempt, mut w, r.publish, BuildChild)?
     let (key, digest, record, image) = (take made) ?=> |why| Unassembled(take why)
     Ok(Built(key, digest, image: take image, record: take record, staged: None))
@@ -735,7 +762,7 @@ fn built_dedicated(
 fn assemble(
     ctx: Context,
     mut s: Session,
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
     id: WorkerId,
     r: Ready,
     scratch: String,
@@ -750,8 +777,9 @@ fn assemble(
     let built = if let Some(take found) = take old {
         take found
     } else if r.packed {
-        built_packed(ctx, id, r, mut w)?
+        built_packed(ctx, mut seen, id, r, mut w)?
     } else {
+        seen.held = None
         built_dedicated(ctx, id, r, scratch, mut w)?
     }
     let Built(key, digest, image: take image, record: take record, staged: take staged) = take built
@@ -765,6 +793,15 @@ fn assemble(
         id.attempt,
         mut w,
     )?
+    if let Some(release) = view seen.held {
+        if release.root == r.root {
+            let told = lets(key, release)
+            if map.len(seen.served) >= 256 {
+                seen.served = map.new()
+            }
+            map.insert(mut seen.served, key, take told)
+        }
+    }
     reserve_objects(mut s, id.attempt, [key, digest])
     if fresh {
         publish_assembly(
@@ -823,7 +860,7 @@ fn run_job(
     mut s: Session,
     mut a: Admissions,
     mut ready: Map[u64, Ready],
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
     mut uploads: Transfers,
     mut events: List[Event],
     take job: Job,
@@ -898,7 +935,7 @@ fn run_local(
     mut s: Session,
     mut a: Admissions,
     mut ready: Map[u64, Ready],
-    mut seen: admission.publication.CheckedBodies,
+    mut seen: Seen,
     uploads: Transfers,
     mut events: List[Event],
     take job: Job,
