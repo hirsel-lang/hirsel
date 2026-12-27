@@ -1,6 +1,6 @@
 # Legal chess trees and CDCL search
 
-Run `make check CPU=25` with Linux taskset, Bash, GNU Make, Git, GCC/G++, zlib headers and Hirsel. Set `HIRSEL` to the compiler path if needed. The first build checks out [MiniSat](https://github.com/niklasso/minisat/tree/37dc6c67e2af26379d88ce349eb9c4c6160e8543) into the ignored target directory. Use `make measure` for subsequent paired samples. The C and C++ peers build with `-O3 -march=native`. Hirsel builds in release mode.
+Run `make check CPU=25` with Linux taskset, Bash, GNU Make, Git, GCC/G++, zlib headers and Hirsel. Set `HIRSEL` to the compiler path if needed. The first build checks out [MiniSat](https://github.com/niklasso/minisat/tree/37dc6c67e2af26379d88ce349eb9c4c6160e8543) into the ignored target directory. Use `make measure` for subsequent paired samples. The C and C++ peers build with `-O3 -march=x86-64-v3`. Hirsel builds in release mode for `x86-64-v3`.
 
 The tables give medians of [three paired runs](samples.txt) on logical CPU 25 of a shared Intel Core i9-13900, Linux x86-64, GCC 15.2 and Hirsel compiler `2a3f174d6bf33b96a2ee733429ddafd13c84a020f83772cd1b199ce1eb3287e1`. Each pair runs Hirsel then its peer. Elapsed times use monotonic clocks. Host contention varied substantially, especially in the first round. Small differences are inconclusive.
 
