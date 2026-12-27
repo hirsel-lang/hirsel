@@ -156,3 +156,366 @@ fn check_caller_count(tree: pages.PageTree, prefix: Bytes) -> Result[(), store.E
     }
     Ok(())
 }
+
+// One queue stream during raw replay. `base` is its header in the streams tree
+// and `now` its header after the last accepted frame. `kept` holds the entries
+// past `base.latest` that `now` retains, in position order.
+type ReplayWindow {
+    stream: Bytes,
+    base: format.QueueWindow,
+    now: format.QueueWindow,
+    changed: bool,
+    kept: Deque[Bytes],
+    draft: WindowDraft
+}
+
+// What the frame numbered `frame` does to a window.
+type WindowDraft {
+    frame: u64,
+    header: format.QueueWindow,
+    trimmed: Option[u64],
+    debit: u64,
+    added: Option[(u64, u64)]
+}
+
+/// The queue windows a raw replay run has changed and not yet written to the
+/// streams tree. Entries added and trimmed inside the run never reach the tree.
+pkg type WindowOverlay {
+    slots: Map[Bytes, u64],
+    windows: List[ReplayWindow],
+    touched: List[u64],
+    frame: u64,
+    counted: bool
+}
+
+pkg fn window_overlay() -> WindowOverlay {
+    WindowOverlay(
+        slots: map.new(),
+        windows: list.new(),
+        touched: list.new(),
+        frame: 0,
+        counted: false,
+    )
+}
+
+fn overlay_slot(mut overlay: WindowOverlay, streams: pages.PageTree, stream: Bytes) -> Option[u64] {
+    if let Some(slot) = map.get(overlay.slots, stream) {
+        return Some(slot)
+    }
+    if option.is_none(format.parse_stream_key(stream)) {
+        return None
+    }
+    let base = match owned_header(pages.get_page_row(streams, stream)) {
+        Ok(Some(header)) => header,
+        Ok(None) | Error(_) => return None,
+    }
+    if result.is_err(pages.validate_stream_window(streams, stream)) {
+        return None
+    }
+    let slot = list.len(overlay.windows)
+    list.push(
+        mut overlay.windows,
+        ReplayWindow(
+            stream: clone(stream),
+            base,
+            now: base,
+            changed: false,
+            kept: deque.new(),
+            draft: WindowDraft(frame: 0, header: base, trimmed: None, debit: 0, added: None),
+        ),
+    )
+    map.insert(mut overlay.slots, clone(stream), slot)
+    Some(slot)
+}
+
+// The bytes of a retained entry, or None when it has more than one part.
+fn retained_entry_size(
+    window: ReplayWindow,
+    streams: pages.PageTree,
+    key: Bytes,
+    p: u64,
+) -> Option[u64] {
+    let raw = if prefix_below(latest_position(window.base), Some(p)) {
+        let newest = latest_position(window.now)?
+        deque.get(window.kept, int.checked_sub(deque.len(window.kept), newest - p + 1)?)?
+    } else {
+        pages.get_page_row(streams, key)?
+    }
+    if entry_parts(format.read_le(raw, 45, 4)) != 1 {
+        return None
+    }
+    Some(list.len(raw))
+}
+
+/// Drafts the stream section of one COMMIT over `overlay`. True means
+/// check_window_edits accepts the frame; false leaves every accepted window as
+/// it was and the frame to the decoded path, which also names any fault.
+/// Only existing queues that advance, append single-part replies and trim them
+/// in position order are drafted.
+fn draft_window_frame(
+    file: String,
+    raw: Bytes,
+    start: u64,
+    count: u64,
+    streams: pages.PageTree,
+    mut overlay: WindowOverlay,
+) -> bool {
+    if !overlay.counted {
+        if result.is_err(recorded_count(streams)) {
+            return false
+        }
+        overlay.counted = true
+    }
+    overlay.frame += 1
+    list.clear(mut overlay.touched)
+    // Headers first: an entry needs its owner's new header in the same frame.
+    for headers in [true, false] {
+        let mut at = start
+        for _ in 0 .. count {
+            let Ok(kind) = format.disk_number(file, raw, mut at, 1) else {
+                return false
+            }
+            if kind != 1 && kind != 2 {
+                return false
+            }
+            let Ok((key_lo, key_hi)) = format.skip_disk_blob(file, raw, mut at, 4096) else {
+                return false
+            }
+            let mut value: Option[(u64, u64)] = None
+            if kind == 1 {
+                let Ok(span) = format.skip_disk_blob(file, raw, mut at, 1048576) else {
+                    return false
+                }
+                value = Some(span)
+            }
+            let key = list.slice(raw, key_lo, key_hi)
+            let drafted = if format.stream_entry_index(key) {
+                headers || draft_window_entry(raw, key, value, streams, mut overlay)
+            } else {
+                !headers || draft_window_header(raw, key, value, streams, mut overlay)
+            }
+            if !drafted {
+                return false
+            }
+        }
+        if at != list.len(raw) {
+            return false
+        }
+    }
+    let mut calls = 0u64
+    for slot in overlay.touched {
+        let window = view overlay.windows[slot]
+        let draft = view window.draft
+        let appended = draft.header.latest != window.now.latest
+        if draft.trimmed != draft.header.cursor || appended != option.is_some(draft.added) {
+            return false
+        }
+        let mut credit = 0u64
+        if let Some((lo, hi)) = draft.added {
+            calls += 1
+            credit = capture.stored_row_charge(list.len(window.stream) + 14, hi - lo)
+        }
+        let Some(left) = int.checked_sub(window.now.retained_bytes, draft.debit) else {
+            return false
+        }
+        if int.checked_add(left, credit) != Some(draft.header.retained_bytes) {
+            return false
+        }
+    }
+    calls <= 1
+}
+
+fn draft_window_header(
+    raw: Bytes,
+    key: Bytes,
+    value: Option[(u64, u64)],
+    streams: pages.PageTree,
+    mut overlay: WindowOverlay,
+) -> bool {
+    let Some((lo, hi)) = value else {
+        return false
+    }
+    let Ok(header) = format.read_queue_window(list.slice(raw, lo, hi)) else {
+        return false
+    }
+    let Some(slot) = overlay_slot(mut overlay, streams, key) else {
+        return false
+    }
+    let frame = overlay.frame
+    let now = overlay.windows[slot].now
+    if overlay.windows[slot].draft.frame == frame
+        || header.binding != now.binding
+        || header.epoch < now.epoch
+        || prefix_below(latest_position(now), header.cursor) {
+        return false
+    }
+    if header.latest != now.latest
+        && (
+            header.epoch != now.epoch
+                || next_position(latest_position(now)) != latest_position(header)
+        ) {
+        return false
+    }
+    overlay.windows[slot]
+        .draft = WindowDraft(frame, header, trimmed: now.cursor, debit: 0, added: None)
+    list.push(mut overlay.touched, slot)
+    true
+}
+
+fn draft_window_entry(
+    raw: Bytes,
+    key: Bytes,
+    value: Option[(u64, u64)],
+    streams: pages.PageTree,
+    mut overlay: WindowOverlay,
+) -> bool {
+    let Some(slot) = map.get(overlay.slots, list.slice(key, 2, list.len(key) - 12)) else {
+        return false
+    }
+    if overlay.windows[slot].draft.frame != overlay.frame || format.stream_entry_part(key) != 0 {
+        return false
+    }
+    let p: u64 = list.word_be(key, list.len(key) - 12)
+    let header = overlay.windows[slot].draft.header
+    if let Some((lo, hi)) = value {
+        let entry = list.slice(raw, lo, hi)
+        let Some((latest, digest)) = header.latest else {
+            return false
+        }
+        if p != latest
+            || option.is_some(overlay.windows[slot].draft.added)
+            || !format.valid_window_entry(entry)
+            || entry_parts(format.read_le(entry, 45, 4)) != 1
+            || list.slice(entry, 1, 33) != bytebuf.view_inline(digest, 0, 32) {
+            return false
+        }
+        overlay.windows[slot].draft.added = Some((lo, hi))
+        return true
+    }
+    if next_position(overlay.windows[slot].draft.trimmed) != Some(p)
+        || prefix_below(header.cursor, Some(p)) {
+        return false
+    }
+    let Some(size) = retained_entry_size(overlay.windows[slot], streams, key, p) else {
+        return false
+    }
+    overlay.windows[slot].draft.trimmed = Some(p)
+    overlay.windows[slot].draft.debit += capture.stored_row_charge(list.len(key), size)
+    true
+}
+
+/// Accepts the drafted frame.
+fn accept_window_frame(raw: Bytes, mut overlay: WindowOverlay) {
+    for i in 0 .. list.len(overlay.touched) {
+        let slot = overlay.touched[i]
+        let header = overlay.windows[slot].draft.header
+        overlay.windows[slot].now = header
+        overlay.windows[slot].changed = true
+        if let Some((lo, hi)) = overlay.windows[slot].draft.added {
+            deque.push_back(mut overlay.windows[slot].kept, clone(list.slice(raw, lo, hi)))
+        }
+        let held = added_positions(overlay.windows[slot].base, header)
+        while deque.len(overlay.windows[slot].kept) > held forever {
+            let _ = deque.pop_front(mut overlay.windows[slot].kept)
+        }
+    }
+}
+
+// How many positions `now` retains past the latest position of `base`.
+fn added_positions(base: format.QueueWindow, now: format.QueueWindow) -> u64 {
+    let below = if prefix_below(latest_position(base), now.cursor) {
+        now.cursor
+    } else {
+        latest_position(base)
+    }
+    match (below, latest_position(now)) {
+        (Some(low), Some(high)) => high - low,
+        (None, Some(high)) => high + 1,
+        (_, None) => 0u64,
+    }
+}
+
+pkg fn overlay_changed(overlay: WindowOverlay) -> bool {
+    for window in overlay.windows {
+        if window.changed {
+            return true
+        }
+    }
+    false
+}
+
+/// Writes every changed window to `streams` and empties `overlay`.
+pkg fn flush_window_overlay(
+    mut overlay: WindowOverlay,
+    mut streams: pages.PageTree,
+    mut next_node: u64,
+) -> Result[(), store.Error] {
+    let mut windows = replace(mut overlay, window_overlay()).windows
+    list.sort_stable(
+        mut windows,
+        scoped fn(a: ReplayWindow, b: ReplayWindow) -> Order {
+            list.compare_bytes(a.stream, b.stream)
+        },
+    )
+    // Entry keys follow every header, in stream order.
+    let mut edits: List[page_layout.BatchEdit] = list.new()
+    for window in windows {
+        if window.changed {
+            list.push(
+                mut edits,
+                page_layout.BatchEdit(
+                    key: clone(window.stream),
+                    value: Some(BatchBytes(format.queue_window_bytes(window.now)?)),
+                    prior: None,
+                ),
+            )
+        }
+    }
+    if list.is_empty(edits) {
+        return Ok(())
+    }
+    for i in 0 .. list.len(windows) {
+        let base = windows[i].base
+        let now = windows[i].now
+        let last = latest_position(base)
+        let through = if prefix_below(last, now.cursor) {
+            last
+        } else {
+            now.cursor
+        }
+        let mut gone = base.cursor
+        while prefix_below(gone, through) forever {
+            gone = next_position(gone)
+            list.push(
+                mut edits,
+                page_layout.BatchEdit(
+                    key: format.stream_entry_key(windows[i].stream, option.unwrap(gone), 0),
+                    value: None,
+                    prior: None,
+                ),
+            )
+        }
+        while let Some(take entry) = deque.pop_front(mut windows[i].kept) forever {
+            let left = deque.len(windows[i].kept)
+            let p = option.unwrap(latest_position(now)) - left
+            list.push(
+                mut edits,
+                page_layout.BatchEdit(
+                    key: format.stream_entry_key(windows[i].stream, p, 0),
+                    value: Some(BatchBytes(take entry)),
+                    prior: None,
+                ),
+            )
+        }
+    }
+    let mut stamp = catalog.stamp_after(next_node)?
+    pages
+        .page_result(page_layout.apply_sorted_batch(
+        mut streams.root,
+        edits,
+        streams.inline,
+        mut stamp,
+    ))?
+    next_node = stamp - 1
+    Ok(())
+}

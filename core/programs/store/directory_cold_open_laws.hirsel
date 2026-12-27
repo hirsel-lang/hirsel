@@ -3412,3 +3412,853 @@ fn directory_checkpoint_pin_session_faults_and_hits(
     manifest.finish_checkpoint_pin_session(take second)?
     close(take db)
 }
+
+// Raw chunk replay against the decoded reference. Every frame is encoded here
+// by hand, so a case can hold any COMMIT the format can express.
+const RAW_CASE_QUEUES: u64 = 4
+
+// One COMMIT. Queue 3 does not exist until a frame creates it.
+type RawFrameShape {
+    puts: u64,
+    trims: List[u64],
+    append: u64,
+    reply: u64,
+    raise_epoch: bool,
+    create: bool,
+    headers_last: bool
+}
+
+type RawReplayCase {
+    frames: List[RawFrameShape],
+    // The frame that breaks one rule, and the rule.
+    broken: Option[(u64, u64)],
+    cuts: List[u64],
+    // Whether windows outlive a chunk, as recovery keeps them.
+    held: bool
+}
+
+type RawModelQueue {
+    stream: Bytes,
+    window: format.QueueWindow,
+    // The reply widths of the retained positions.
+    replies: List[u64],
+    live: bool
+}
+
+type RawModel {
+    queues: List[RawModelQueue],
+    rows: List[bool],
+    draws: u64
+}
+
+type RawEdit {
+    key: Bytes,
+    value: Option[Bytes]
+}
+
+fn draw_raw_case(mut s: std.prop.Source) -> RawReplayCase {
+    let count = 2 + std.prop.below(mut s, 40)
+    let mut frames: List[RawFrameShape] = list.new()
+    for _ in 0 .. count {
+        let mut trims: List[u64] = list.new()
+        for _ in 0 .. RAW_CASE_QUEUES {
+            list.push(
+                mut trims,
+                if std.prop.weighted(mut s, 1, 3) {
+                    1 + std.prop.below(mut s, 4)
+                } else {
+                    0u64
+                },
+            )
+        }
+        list.push(
+            mut frames,
+            RawFrameShape(
+                puts: std.prop.below(mut s, 4),
+                trims: take trims,
+                append: std.prop.below(mut s, RAW_CASE_QUEUES + 1),
+                reply: if std.prop.weighted(mut s, 1, 60) {
+                    65530 + std.prop.below(mut s, 20)
+                } else {
+                    std.prop.below(mut s, 40)
+                },
+                raise_epoch: std.prop.weighted(mut s, 1, 12),
+                create: std.prop.weighted(mut s, 1, 20),
+                headers_last: std.prop.weighted(mut s, 1, 2),
+            ),
+        )
+    }
+    let broken = if std.prop.weighted(mut s, 3, 4) {
+        Some((std.prop.below(mut s, count), std.prop.below(mut s, 18)))
+    } else {
+        None
+    }
+    let mut cuts: List[u64] = list.new()
+    for _ in 0 .. std.prop.below(mut s, 12) {
+        list.push(mut cuts, std.prop.below(mut s, 8000))
+    }
+    RawReplayCase(
+        frames: take frames,
+        broken,
+        cuts: take cuts,
+        held: std.prop.weighted(mut s, 3, 4),
+    )
+}
+
+fn show_raw_case(c: RawReplayCase, mut out: String) {
+    string.push(mut out, "held=\(c.held) broken=\(option.is_some(c.broken))")
+    if let Some((at, rule)) = c.broken {
+        string.push(mut out, " frame=\(at) rule=\(rule)")
+    }
+    for f in c.frames {
+        string.push(
+            mut out, "\n puts=\(f.puts) trims=\(f.trims[0]),\(f.trims[1]),\(f.trims[2]),\(f.trims[3])",
+        )
+        string.push(
+            mut out, " append=\(f.append) reply=\(f.reply) epoch=\(f.raise_epoch) create=\(f.create)",
+        )
+        string.push(mut out, " last=\(f.headers_last)")
+    }
+}
+
+fn raw_case_queue(q: u64) -> RawModelQueue {
+    // Caller issuer 1, a four-byte subject, then the stream id.
+    let mut stream: Bytes = list.with_capacity(22)
+    for byte in [1u8, 4u8, 113u8, 0u8, 0u8] {
+        list.push(mut stream, byte)
+    }
+    list.push(mut stream, int.truncate(q))
+    list.put_word_be(mut stream, 77u64)
+    list.put_word_be(mut stream, q)
+    RawModelQueue(
+        stream: take stream,
+        window: format.QueueWindow(
+            binding: queue_binding([7u8; 16], [9u8; 16]),
+            epoch: 1,
+            cursor: None,
+            latest: None,
+            retained_bytes: 0,
+        ),
+        replies: list.new(),
+        live: false,
+    )
+}
+
+// 62 bytes a row, plus the key and the value each rounded up to eight.
+fn raw_case_charge(key: u64, value: u64) -> u64 {
+    62 + (key + 7) / 8 * 8 + (value + 7) / 8 * 8
+}
+
+fn raw_case_entry_charge(reply: u64) -> u64 {
+    let first = order.min(reply, 65536)
+    let head = raw_case_charge(36, 49 + 3 + first)
+    if reply > first {
+        head + raw_case_charge(36, reply - first)
+    } else {
+        head
+    }
+}
+
+fn raw_case_entry(digest: u8, reply: u64) -> Bytes {
+    let first = order.min(reply, 65536)
+    let mut raw: Bytes = list.new()
+    list.push(mut raw, 0u8)
+    list.fill(mut raw, 32, digest)
+    list.put_word_le(mut raw, 100000u64)
+    list.put_word_le(mut raw, 3u32)
+    list.put_word_le(mut raw, (int.truncate(reply) : u32))
+    list.append(mut raw, b"key")
+    list.fill(mut raw, first, 65u8)
+    take raw
+}
+
+fn raw_case_first(queue: RawModelQueue) -> u64 {
+    match queue.window.cursor {
+        Some(p) => p + 1,
+        None => 0u64,
+    }
+}
+
+fn raw_case_push(mut edits: List[RawEdit], take key: Bytes, take value: Option[Bytes]) {
+    list.push(mut edits, RawEdit(key: take key, value: take value))
+}
+
+fn raw_case_blob(mut out: Bytes, raw: Bytes) {
+    list.put_word_le(mut out, (int.truncate(list.len(raw)) : u32))
+    list.append(mut out, raw)
+}
+
+fn raw_case_live(model: RawModel) -> u64 {
+    let mut live = 0u64
+    for queue in model.queues {
+        if queue.live {
+            live += 1
+        }
+    }
+    live
+}
+
+// The payload of one frame, whether raw replay must take it without help, and
+// whether it breaks a rule.
+fn raw_case_payload(
+    mut model: RawModel,
+    shape: RawFrameShape,
+    version: u64,
+    rule: Option[u64],
+) -> (Bytes, bool, bool) {
+    let mut fast = true
+    let mut broken = false
+    let mut entries: List[RawEdit] = list.new()
+    let mut headers: List[RawEdit] = list.new()
+    let mut created = version == 1
+    if version == 1 {
+        for q in 0u64 .. 3 {
+            model.queues[q].live = true
+        }
+    } else if shape.create && !model.queues[3].live {
+        model.queues[3].live = true
+        created = true
+    }
+    if created {
+        fast = false
+        for q in 0 .. RAW_CASE_QUEUES {
+            if model.queues[q].live && (version == 1 || q == 3) {
+                let mut owned: Bytes = list.new()
+                list.put_word_le(mut owned, 1u64)
+                list.push(mut owned, 0u8)
+                raw_case_push(
+                    mut headers,
+                    clone(list.slice(model.queues[q].stream, 0, 6)),
+                    Some(take owned),
+                )
+                raw_case_push(
+                    mut headers,
+                    clone(model.queues[q].stream),
+                    Some(result.unwrap(format.queue_window_bytes(model.queues[q].window))),
+                )
+            }
+        }
+    } else {
+        for q in 0 .. RAW_CASE_QUEUES {
+            if !model.queues[q].live {
+                continue
+            }
+            let trim = order.min(shape.trims[q], list.len(model.queues[q].replies))
+            let raised = shape.raise_epoch && q == 0 && shape.append != 0
+            if trim == 0 && shape.append != q && !raised {
+                continue
+            }
+            let before = model.queues[q].window
+            let first = raw_case_first(model.queues[q])
+            for i in 0 .. trim {
+                let reply = list.remove(mut model.queues[q].replies, 0)
+                model.queues[q].window.retained_bytes -= raw_case_entry_charge(reply)
+                if rule == Some(8) && !broken {
+                    broken = true
+                } else {
+                    raw_case_push(
+                        mut entries,
+                        format.stream_entry_key(model.queues[q].stream, first + i, 0),
+                        None,
+                    )
+                }
+                if reply > 65536 {
+                    fast = false
+                    raw_case_push(
+                        mut entries,
+                        format.stream_entry_key(model.queues[q].stream, first + i, 1),
+                        None,
+                    )
+                }
+                model.queues[q].window.cursor = Some(first + i)
+            }
+            if raised {
+                model.queues[q].window.epoch += 1
+            }
+            if shape.append == q {
+                model.draws += 1
+                let digest: u8 = int.truncate(model.draws)
+                let mut p = match before.latest {
+                    Some((last, _)) => last + 1,
+                    None => 0u64,
+                }
+                if rule == Some(1) {
+                    broken = true
+                    p += 1
+                }
+                let mut entry = raw_case_entry(digest, shape.reply)
+                if rule == Some(14) {
+                    broken = true
+                    let _ = list.pop(mut entry)
+                }
+                raw_case_push(
+                    mut entries,
+                    format.stream_entry_key(model.queues[q].stream, p, 0),
+                    Some(take entry),
+                )
+                if shape.reply > 65536 {
+                    fast = false
+                    let mut rest: Bytes = list.new()
+                    list.fill(mut rest, shape.reply - 65536, 65u8)
+                    raw_case_push(
+                        mut entries,
+                        format.stream_entry_key(model.queues[q].stream, p, 1),
+                        Some(take rest),
+                    )
+                }
+                list.push(mut model.queues[q].replies, shape.reply)
+                model.queues[q].window.retained_bytes += raw_case_entry_charge(shape.reply)
+                model.queues[q].window.latest = Some((p, [digest; 32]))
+            }
+            let mut header = model.queues[q].window
+            if !broken {
+                match rule {
+                    Some(2) if option.is_some(before.cursor) => {
+                        header.cursor = None
+                        broken = true
+                    },
+                    Some(3) => {
+                        header.binding = queue_binding([7u8; 16], [8u8; 16])
+                        broken = true
+                    },
+                    Some(6) => {
+                        header.retained_bytes += 8
+                        broken = true
+                    },
+                    Some(7) if shape.append == q => {
+                        header.latest = Some((raw_case_first(model.queues[q]), [0xfeu8; 32]))
+                        broken = true
+                    },
+                    Some(11) => {
+                        header.epoch = before.epoch - 1
+                        broken = true
+                    },
+                    Some(17) => {
+                        header.cursor = Some(raw_case_first(model.queues[q]) + 60)
+                        broken = true
+                    },
+                    None | Some(..) => (),
+                }
+            }
+            if rule == Some(4) && !broken {
+                // The entries of this frame lose their owner.
+                broken = !list.is_empty(entries)
+                if broken {
+                    continue
+                }
+            }
+            raw_case_push(
+                mut headers,
+                clone(model.queues[q].stream),
+                Some(result.unwrap(format.queue_window_bytes(header))),
+            )
+            let retained = list.len(model.queues[q].replies)
+            match rule {
+                Some(0) if !broken => {
+                    raw_case_push(
+                        mut headers,
+                        clone(model.queues[q].stream),
+                        Some(result.unwrap(format.queue_window_bytes(header))),
+                    )
+                    broken = true
+                },
+                Some(5) if !broken => {
+                    raw_case_push(
+                        mut entries,
+                        format.stream_entry_key(model.queues[q].stream, first + 90, 0),
+                        None,
+                    )
+                    broken = true
+                },
+                Some(9) if !broken && shape.append != q && retained != 0 => {
+                    raw_case_push(
+                        mut entries,
+                        format.stream_entry_key(
+                            model.queues[q].stream,
+                            raw_case_first(model.queues[q]),
+                            0,
+                        ),
+                        Some(raw_case_entry(1, model.queues[q].replies[0])),
+                    )
+                    broken = true
+                },
+                Some(10) if !broken && shape.append != q => {
+                    let p = match header.latest {
+                        Some((last, _)) => last + 1,
+                        None => 0u64,
+                    }
+                    let mut second = header
+                    second.latest = Some((p, [1u8; 32]))
+                    second.retained_bytes += raw_case_entry_charge(5)
+                    let _ = list.pop(mut headers)
+                    raw_case_push(
+                        mut headers,
+                        clone(model.queues[q].stream),
+                        Some(result.unwrap(format.queue_window_bytes(second))),
+                    )
+                    raw_case_push(
+                        mut entries,
+                        format.stream_entry_key(model.queues[q].stream, p, 0),
+                        Some(raw_case_entry(1, 5)),
+                    )
+                    // One call may start on a queue. Two in a frame may not.
+                    broken = shape.append < RAW_CASE_QUEUES && model.queues[shape.append].live
+                    if !broken {
+                        model.queues[q].window = second
+                        list.push(mut model.queues[q].replies, 5)
+                    }
+                },
+                None | Some(..) => (),
+            }
+        }
+    }
+    let mut out: Bytes = list.new()
+    list.put_word_le(mut out, 0u32)
+    list.put_word_le(mut out, version)
+    list.put_word_le(mut out, 1000 + version)
+    let streamed = !list.is_empty(headers) || !list.is_empty(entries)
+    // A COMMIT names at least one section.
+    let puts = if streamed || created {
+        shape.puts
+    } else {
+        order.max(shape.puts, 1)
+    }
+    let mut sections = 0u8
+    if puts != 0 {
+        sections += 1
+    }
+    if streamed {
+        sections += 1
+    }
+    if created {
+        sections += 1
+    }
+    list.push(mut out, sections)
+    if puts != 0 {
+        list.push(mut out, 0u8)
+        list.put_word_le(mut out, (int.truncate(puts) : u32))
+        for i in 0 .. puts {
+            let row = (version * 3 + i) % list.len(model.rows)
+            let present = model.rows[row]
+            // A row every fifth version is deleted, if it is there.
+            let drop_row = present && version % 5 == 0
+            list.push(
+                mut out,
+                if drop_row {
+                    2u8
+                } else {
+                    1u8
+                },
+            )
+            raw_case_blob(mut out, result.unwrap(catalog.logical_key(1, types.key_word(row))))
+            let mut prior: u32 = if present {
+                9
+            } else {
+                0
+            }
+            if rule == Some(12) && !broken {
+                prior += 1
+                broken = true
+            }
+            list.put_word_le(mut out, prior)
+            if !drop_row {
+                raw_case_blob(mut out, types.key_word(version * 10 + i))
+            }
+            model.rows[row] = !drop_row
+        }
+    }
+    if streamed {
+        list.push(mut out, 1u8)
+        list.put_word_le(mut out, (int.truncate(list.len(headers) + list.len(entries)) : u32))
+        let tag_at = list.len(out)
+        for pass in [shape.headers_last, !shape.headers_last] {
+            for edit in if pass {
+                view entries
+            } else {
+                view headers
+            } {
+                list.push(
+                    mut out,
+                    if option.is_some(edit.value) {
+                        1u8
+                    } else {
+                        2u8
+                    },
+                )
+                raw_case_blob(mut out, edit.key)
+                if let Some(value) = view edit.value {
+                    raw_case_blob(mut out, value)
+                }
+            }
+        }
+        if rule == Some(13) && !broken {
+            out[tag_at] = 3u8
+            broken = true
+        }
+    }
+    if created {
+        list.push(mut out, 2u8)
+        list.put_word_le(mut out, 1u32)
+        list.push(mut out, 1u8)
+        list.put_word_le(mut out, 0u32)
+        let mut control: Bytes = list.new()
+        list.put_word_le(mut control, 100u64)
+        list.put_word_le(mut control, raw_case_live(model))
+        list.push(mut control, 0u8)
+        raw_case_blob(mut out, control)
+    }
+    if (rule == Some(15) || rule == Some(16)) && !broken {
+        list.push(
+            mut out,
+            if rule == Some(15) {
+                0u8
+            } else {
+                1u8
+            },
+        )
+        broken = true
+    }
+    (take out, fast && !broken, broken)
+}
+
+fn raw_case_initial() -> pager.JournalReplay {
+    let mut replay = journal_initial()
+    result
+        .unwrap(catalog.define_store_collection(
+        mut replay.state.tips[0].roots.collections,
+        1,
+        1,
+        mut replay.next_node,
+    ))
+    take replay
+}
+
+fn raw_case_same(fast: pager.JournalReplay, reference: pager.JournalReplay) -> bool {
+    let a = view fast.state.tips[0]
+    let b = view reference.state.tips[0]
+    a.head == b.head
+        && a.at == b.at
+        && replay_law_same_rows(a.roots.collections.root, b.roots.collections.root, true)
+        && replay_law_same_rows(a.roots.streams.root, b.roots.streams.root, false)
+        && page_layout.totals(a.roots.streams.root) == page_layout.totals(b.roots.streams.root)
+        && result.is_ok(pages.check_window_inventory(a.roots.streams))
+}
+
+fn raw_case_reference(mut replay: pager.JournalReplay, payload: Bytes) -> Result[(), Error] {
+    let Commit(take commit) = journal_decode("j-1", 0x0011, payload)? else {
+        fail("a COMMIT payload decoded as another event")
+    }
+    txn.journal_apply_commit("j-1", mut replay, commit)
+}
+
+fn check_raw_case(c: RawReplayCase) -> Result[(), String] {
+    let mut model = RawModel(queues: list.new(), rows: [false; 16], draws: 0)
+    for q in 0 .. RAW_CASE_QUEUES {
+        list.push(mut model.queues, raw_case_queue(q))
+    }
+    let ctx = format.DiskContext(store: StoreId(hi: 3, lo: 5), role: 2, seq: 1)
+    let mut image: Bytes = list.new()
+    list.fill(mut image, 72, 0u8)
+    let mut payloads: List[Bytes] = list.new()
+    let mut ends: List[u64] = list.new()
+    let mut quick: List[bool] = list.new()
+    let mut stop_at: Option[u64] = None
+    for i in 0 .. list.len(c.frames) {
+        let rule: Option[u64] = match c.broken {
+            Some((at, found)) if at == i && i != 0 => Some(found),
+            None | Some(..) => None,
+        }
+        let (take payload, fast, broken) = raw_case_payload(mut model, c.frames[i], i + 1, rule)
+        let sealed = result.unwrap(format.disk_seal(ctx, list.len(image), 0x0011, 0, payload))
+        list.append(mut image, sealed)
+        list.push(mut payloads, take payload)
+        list.push(mut ends, list.len(image))
+        list.push(mut quick, fast)
+        if broken {
+            stop_at = Some(i)
+            break
+        }
+    }
+    let size = list.len(image)
+    let mut fast = raw_case_initial()
+    let mut reference = raw_case_initial()
+    let mut applied = 0u64
+    let roots: core.Cell[Option[pages.Roots]] = cell.new(None)
+    let binding: core.Cell[
+        Option[Bytes],
+    ] = cell.new(Some(result.unwrap(format.new_check_scratch())))
+    let zstd: core.Cell[Option[manifest.JournalZstdScratch]] = cell.new(None)
+    let held: core.Cell[Option[txn.WindowOverlay]] = cell.new(None)
+    let mut at = 72u64
+    let mut accepted = 0u64
+    let mut frames = 0u64
+    let mut op_cursor = 0u64
+    let mut byte_cursor = 0u64
+    let mut turn = 0u64
+    while at < size limit 4 * (list.len(ends) + 1) {
+        let mut hi = order.max(at + 16, ends[frames])
+        if turn < list.len(c.cuts) {
+            hi += c.cuts[turn]
+        } else {
+            hi = size
+        }
+        turn += 1
+        let stop = txn.journal_apply_raw_chunk_over(
+            "j-1",
+            ctx,
+            list.slice(image, at, order.min(hi, size)),
+            at,
+            size,
+            72,
+            size,
+            true,
+            true,
+            mut fast,
+            mut at,
+            mut accepted,
+            mut frames,
+            mut op_cursor,
+            mut byte_cursor,
+            roots,
+            binding,
+            zstd,
+            held,
+            scoped fn(
+                _ptr: page_layout.PagePtr,
+            ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+                Error(MalformedPage)
+            },
+        )
+        let Ok(take kind) = take stop else {
+            return Error(string.from("raw replay failed outside a frame"))
+        }
+        while applied < frames forever {
+            if stop_at == Some(applied) {
+                return Error(string.from("raw replay accepted a broken frame"))
+            }
+            if result.is_err(raw_case_reference(mut reference, payloads[applied])) {
+                return Error(string.from("raw replay accepted a frame the reference refuses"))
+            }
+            applied += 1
+        }
+        let done = if let ChunkDone = kind {
+            true
+        } else {
+            false
+        }
+        if done && c.held && at < size {
+            continue
+        }
+        if result.is_err(txn.flush_raw_windows(mut fast, roots, held)) {
+            return Error(string.from("the accepted windows did not flush"))
+        }
+        if op_cursor == 0 && !raw_case_same(fast, reference) {
+            return Error(string.from("state diverged after frame \(frames)"))
+        }
+        if done {
+            continue
+        }
+        if quick[frames] {
+            return Error(string.from("raw replay left frame \(frames) to the decoded path"))
+        }
+        let slow = raw_case_reference(mut reference, payloads[frames])
+        if result.is_err(slow) != (stop_at == Some(frames)) {
+            return Error(string.from("the reference misjudged frame \(frames)"))
+        }
+        let resumed = match journal_decode("j-1", 0x0011, payloads[frames]) {
+            Ok(
+                Commit(take commit),
+            ) => txn.journal_apply_commit_in_place(
+                "j-1",
+                mut fast,
+                commit,
+                true,
+                mut op_cursor,
+                roots,
+                scoped fn(
+                    _ptr: page_layout.PagePtr,
+                ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+                    Error(MalformedPage)
+                },
+            ),
+            Ok(Fork(..) | Activation(..)) => {
+                return Error(string.from("a COMMIT payload decoded as another event"))
+            },
+            Error(take problem) => Error(take problem),
+        }
+        if result.is_ok(resumed) != result.is_ok(slow) {
+            return Error(string.from("fallback and reference disagree on frame \(frames)"))
+        }
+        if result.is_err(slow) {
+            return Ok(())
+        }
+        at = ends[frames]
+        frames += 1
+        applied += 1
+        op_cursor = 0
+        byte_cursor = 0
+        if !raw_case_same(fast, reference) {
+            return Error(string.from("state diverged after the decoded frame \(frames)"))
+        }
+    }
+    if at != size {
+        return Error(string.from("raw replay stopped at \(at) of \(size)"))
+    }
+    Ok(())
+}
+
+@test
+fn raw_chunk_replay_equals_decoded_replay() -> Result[(), Error] {
+    let gen = std.prop.make(draw_raw_case, show_raw_case)
+    let mut config = std.prop.config()
+    config.seed = 20261227
+    config.cases = 600
+    config.case_steps = 400000000
+    config.case_bytes = 16777216
+    if let Error(_) = std.prop.check(config, gen, check_raw_case) {
+        fail("raw chunk replay diverged from decoded replay")
+    }
+    Ok(())
+}
+
+// Commits `count` calls over `queues` ordered queues, `turn` to a turn batch.
+// Each call replaces `puts` rows across all of `rows` and trims its queue to
+// `depth` replies.
+fn queue_tail(
+    mut db: Db,
+    rows: Table[u64, Bytes],
+    row_count: u64,
+    queues: u64,
+    depth: u64,
+    puts: u64,
+    count: u64,
+    turn: u64,
+) -> Result[(), Error] waits {
+    let _ = manage_journal_groups(mut db)
+    let birth = keyed_time(db)
+    let mut owners: List[QueueOwner] = list.new()
+    for q in 0 .. queues {
+        let QueueReady(
+            owner,
+            ..,
+        ) = resume_queue(
+            mut db,
+            law_stream_name(types.key_word(q), birth),
+            queue_binding([7u8; 16], [9u8; 16]),
+            1,
+            q + 1,
+            None,
+            None,
+            true,
+        )? else {
+            fail("queue tail fixture did not open its queue")
+        }
+        list.push(mut owners, take owner)
+    }
+    let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
+    let mut issued = 0u64
+    let mut step = 0u64
+    while step < count forever {
+        let _ = begin_turn_batch(mut db)?
+        let end = order.min(count, step + turn)
+        while step < end forever {
+            let q = step % queues
+            let p = step / queues
+            if p > depth && p - depth <= issued {
+                assert(queue_cursor(mut db, owners[q], Some(p - depth - 1))?)
+            }
+            let word = types.key_word(step)
+            let at = step
+            let served = serve_ordered_in_turn(
+                mut db,
+                owners[q],
+                p,
+                request_digest(b"queue tail", word),
+                b"queue tail",
+                64,
+                plan,
+                scoped fn(mut draft: BodyDraft, writes: WriteIndexes) -> Result[Bytes, Bytes] {
+                    apply_body(
+                        mut draft,
+                        writes,
+                        scoped fn(mut tx: Tx) -> Result[Bytes, Bytes] {
+                            for i in 0 .. puts {
+                                let key = (at * 7919 + i * 104729) % row_count
+                                if let Error(
+                                    _,
+                                ) = put(mut tx, rows, key, queue_tail_value(key, at)) {
+                                    return Error(b"put")
+                                }
+                            }
+                            Ok(clone(word))
+                        },
+                    )
+                },
+            )
+            let Ok(TurnCommitted(..)) = served else {
+                fail("queue tail fixture refused call \(step)")
+            }
+            step += 1
+        }
+        flush_turn_batch(mut db)?
+        let _ = submit_journal_group(mut db, true)?
+        let journal = current_journal(db)
+        durable(mut db, journal)?
+        for q in 0 .. queues {
+            let reached = (step + queues - 1 - q) / queues
+            for p in issued .. reached {
+                let issue = queue_issue(db, owners[q], p)?
+                assert(queue_issued(mut db, issue)?)
+            }
+        }
+        issued = step / queues
+    }
+    Ok(())
+}
+
+fn queue_tail_value(key: u64, step: u64) -> Bytes {
+    let mut value: Bytes = list.new()
+    list.put_word_le(mut value, key)
+    list.put_word_le(mut value, step * 2654435761)
+    list.put_word_le(mut value, step ^ 0x5bd1e995)
+    take value
+}
+
+// The rows are cold when the tail replays, so a commit stops partway through
+// its data rows for a page and must resume there, once.
+@test
+fn queue_tail_over_cold_rows_replays_once(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.pack_bytes = 262144
+    options.checkpoint_bytes = 8388608
+    options.journal_limit = 16777216
+    options.resident_limit = 67108864
+    options.group_commits = 64
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let rows = cold_open_fixture(mut db, 2048)?
+    queue_tail(mut db, rows, 2048, 5, 3, 4, 600, 16)?
+    let live = logical_waist_state(mut db)?
+    let head = version(snapshot(db))
+    let streams = pages.share_page_tree(pages.holder_heads(db.holders)[0].roots.streams)
+    close_without_cut(take db)?
+    options.create = false
+    let mut reopened = open_funded(tasks, dir, c, r, options)?
+    if !has_lazy_checkpoint(reopened) {
+        fail("the queue tail did not reopen over cold rows")
+    }
+    let replayed = view pages.holder_heads(reopened.holders)[0].roots.streams
+    if version(snapshot(reopened)) != head
+        || !replay_law_same_rows(streams.root, replayed.root, false) {
+        fail("the reopened queues lost a call")
+    }
+    if logical_waist_state(mut reopened)?.digest != live.digest {
+        fail("the reopened rows are not the committed rows")
+    }
+    close(take reopened)
+}

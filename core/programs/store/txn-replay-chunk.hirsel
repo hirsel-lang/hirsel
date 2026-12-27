@@ -16,12 +16,11 @@ type RawCommit {
     end: u64,
     version: u64,
     wall: u64,
-    count: u64,
     data_count: u64,
-    data_start: u64,
-    stream_count: u64,
-    stream_start: u64,
-    section: u8,
+    data_end: u64,
+    // The count and offset of the stream section's rows.
+    streams: Option[(u64, u64)],
+    // Where the next data op starts.
     start: u64
 }
 
@@ -113,25 +112,13 @@ fn next_raw_commit(
             Ok(n) => n,
             Error(take problem) => return Error(ChunkFault(take problem)),
         }
-        let mut data_count = if section == 0u8 {
-            count
-        } else {
-            0u64
-        }
-        let mut data_start = if section == 0u8 {
-            op_at
-        } else {
-            0u64
-        }
-        let mut stream_count = if section == 1u8 {
-            count
-        } else {
-            0u64
-        }
-        let mut stream_start = if section == 1u8 {
-            op_at
-        } else {
-            0u64
+        let mut data_count = count
+        let mut data_end = list.len(raw)
+        let mut streams: Option[(u64, u64)] = None
+        if section == 1u8 {
+            data_count = 0
+            data_end = op_at
+            streams = Some((count, op_at))
         }
         if section_count == 2u8 {
             if section != 0u8 {
@@ -184,60 +171,28 @@ fn next_raw_commit(
             if scan >= list.len(raw) || raw[scan] != 1u8 {
                 return Error(NeedFallback)
             }
+            data_end = scan
             scan += 1
-            stream_count = match format.disk_count(file, raw, mut scan, 5) {
+            let stream_count = match format.disk_count(file, raw, mut scan, 5) {
                 Ok(n) => n,
                 Error(take problem) => return Error(ChunkFault(take problem)),
             }
-            if stream_count > 8 {
-                return Error(NeedFallback)
-            }
-            stream_start = scan
+            streams = Some((stream_count, scan))
         }
-        if count > 8 {
-            return Error(NeedFallback)
-        }
-        let frame = RawCommit(
+        return Ok(RawCommit(
             payload,
             end,
             version: commit_version,
             wall,
-            count: if section_count == 2u8 {
-                stream_count
-            } else {
-                count
-            },
             data_count,
-            data_start,
-            stream_count,
-            stream_start,
-            section: if section_count == 2u8 {
-                2u8
-            } else {
-                section
-            },
+            data_end,
+            streams,
             start: if p.op_cursor == 0 {
-                if section_count == 2u8 || section == 1u8 {
-                    stream_start
-                } else {
-                    data_start
-                }
+                op_at
             } else {
                 p.byte_cursor
             },
-        )
-        if frame.count != 0 || frame.data_count != 0 {
-            return Ok(frame)
-        }
-        let frame_end = if section_count == 2u8 {
-            stream_start
-        } else {
-            op_at
-        }
-        if frame_end != list.len(raw) {
-            return Error(ChunkFault(format.disk_fault(file, frame_end, Malformed)))
-        }
-        accept_raw_commit(mut p, frame)
+        ))
     }
     Error(ChunkDone)
 }
@@ -291,7 +246,7 @@ fn apply_raw_table_run(
             ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
             ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
         }
-        let op_count = frame.count
+        let op_count = frame.data_count
         let mut cur_at = frame.start
         let mut cur_op = p.op_cursor
         let mut switched = false
@@ -446,169 +401,19 @@ fn apply_raw_table_run(
                 break
             },
         }
-    }
-    Ok(())
-}
-
-/// Applies consecutive single-section stream-row COMMIT frames directly to
-/// the resolved streams tree while retaining the existing window checks.
-fn apply_raw_stream_run(
-    file: String,
-    context: format.DiskContext,
-    chunk: Bytes,
-    chunk_base: u64,
-    file_size: u64,
-    durable_end: u64,
-    stop: u64,
-    verify_checksum: bool,
-    mut binding: Bytes,
-    mut zstd: manifest.JournalZstdScratch,
-    first: RawCommit,
-    active_br: u32,
-    txn_limit: u64,
-    mut next_stamp: u64,
-    mut streams_tree: pages.PageTree,
-    mut p: RawChunkProgress,
-    mut stop_kind: RawChunkStop,
-    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
-) -> Result[(), store.Error] {
-    let mut frame = first
-    while p.at < stop limit stop {
-        let raw = match frame.payload {
-            ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
-            ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
-        }
-        let op_count = frame.count
-        let mut cur_at = frame.start
-        let mut cur_op = p.op_cursor
-        let before = pages.share_page_tree(streams_tree)
-        let mut edits: List[format.JournalStream] = list.new()
-        while cur_op < op_count limit op_count {
-            let op_at = cur_at
-            let kind = match format.disk_number(file, raw, mut cur_at, 1) {
-                Ok(v) => v,
-                Error(take problem) => {
-                    stop_kind = ChunkFault(take problem)
-                    break
-                },
-            }
-            if kind != 1 && kind != 2 {
-                stop_kind = ChunkFault(format.disk_fault(file, op_at, Malformed))
-                break
-            }
-            let (key_lo, key_hi) = match format.skip_disk_blob(file, raw, mut cur_at, 4096) {
-                Ok(pair) => pair,
-                Error(take problem) => {
-                    stop_kind = ChunkFault(take problem)
-                    break
-                },
-            }
-            if key_hi == key_lo {
-                stop_kind = ChunkFault(format.disk_fault(file, op_at, Malformed))
-                break
-            }
-            let value: Option[Bytes] = if kind == 1 {
-                let (val_lo, val_hi) = match format.skip_disk_blob(file, raw, mut cur_at, 1048576) {
-                    Ok(pair) => pair,
-                    Error(take problem) => {
-                        stop_kind = ChunkFault(take problem)
-                        break
-                    },
-                }
-                let stored = list.slice(raw, val_lo, val_hi)
-                if !format.valid_journal_stream_value(list.slice(raw, key_lo, key_hi), stored) {
-                    stop_kind = ChunkFault(format.disk_fault(file, op_at, Malformed))
-                    break
-                }
-                Some(clone(stored))
-            } else {
-                None
-            }
-            let key = clone(list.slice(raw, key_lo, key_hi))
-            let edit: format.JournalValue = match view value {
-                Some(stored) => JournalPut(clone(stored)),
-                None => JournalDelete,
-            }
-            list.push(mut edits, format.JournalStream(key: clone(key), edit: clone(edit)))
-            let applied = match view edit {
-                JournalPut(
-                    stored,
-                ) => pages.put_page_row_resolved(
-                    mut streams_tree,
-                    list.slice(raw, key_lo, key_hi),
-                    stored,
-                    0,
-                    mut next_stamp,
-                    load,
-                ),
-                JournalDelete => {
-                    let _ = pages.remove_page_row_resolved(
-                        mut streams_tree,
-                        list.slice(raw, key_lo, key_hi),
-                        0,
-                        mut next_stamp,
-                        load,
-                    )?
-                    Ok(())
-                },
-            }
-            if let Error(take problem) = take applied {
-                cur_at = op_at
-                stop_kind = ChunkFault(problem)
-                break
-            }
-            cur_op += 1
-            p.next_node = next_stamp - 1
-        }
-        p.op_cursor = cur_op
-        p.byte_cursor = cur_at
-        match view stop_kind {
-            ChunkDone => (),
-            NeedFallback | ChunkFault(_) => break,
-        }
-        if cur_at != list.len(raw) {
-            stop_kind = ChunkFault(format.disk_fault(file, cur_at, Malformed))
-            break
-        }
-        if let Error(take problem) = check_window_edits(before, streams_tree, edits) {
-            stop_kind = ChunkFault(take problem)
-            break
-        }
-        accept_raw_commit(mut p, frame)
-        frame = match next_raw_commit(
-            file,
-            context,
-            chunk,
-            chunk_base,
-            file_size,
-            durable_end,
-            stop,
-            verify_checksum,
-            mut binding,
-            mut zstd,
-            active_br,
-            txn_limit,
-            mut p,
-        ) {
-            Ok(next) => next,
-            Error(take reason) => {
-                stop_kind = take reason
-                break
-            },
-        }
-        if frame.section != 1u8 {
-            stop_kind = NeedFallback
+        if option.is_some(frame.streams) {
             break
         }
     }
     Ok(())
 }
 
-/// Applies complete single-section data or stream COMMIT frames resident in
-/// `chunk` inside one `disk_allocation` isolate. A stream run retains the
-/// decoded window edits only for the existing transition check, then leaves
-/// the same lazy roots and progress cursors for fallback frames.
-pkg fn journal_apply_raw_chunk_in_place(
+/// Applies the complete COMMIT frames resident in `chunk` inside one
+/// `disk_allocation` isolate. Data rows reach the collections tree at once.
+/// Queue window edits stay in `overlay_slot`, which spans chunks, and reach the
+/// streams tree through flush_raw_windows. Until then the streams tree is
+/// behind the accepted frames. `op_cursor` and `byte_cursor` count data ops only.
+pkg fn journal_apply_raw_chunk_over(
     file: String,
     context: format.DiskContext,
     chunk: Bytes,
@@ -627,6 +432,7 @@ pkg fn journal_apply_raw_chunk_in_place(
     roots_slot: core.Cell[Option[pages.Roots]],
     binding_slot: core.Cell[Option[Bytes]],
     zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]],
+    overlay_slot: core.Cell[Option[WindowOverlay]],
     load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[RawChunkStop, store.Error] {
     if replay.immutable || list.len(replay.state.tips) == 0 {
@@ -666,6 +472,10 @@ pkg fn journal_apply_raw_chunk_in_place(
                 Some(take z) => take z,
                 None => manifest.journal_zstd_scratch(),
             }
+            let mut overlay = match cell.replace(overlay_slot, None) {
+                Some(take held) => take held,
+                None => window_overlay(),
+            }
             let mut p = cell.get(progress_cell)
             let mut stop_kind = ChunkDone
             let is_coll_map = pages.tree_domain(owned_roots.collections) == CollectionMap
@@ -696,7 +506,7 @@ pkg fn journal_apply_raw_chunk_in_place(
                     ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
                     ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
                 }
-                let plain_target_cid = if is_coll_map && frame.section == 0u8 {
+                let plain_target_cid = if is_coll_map && option.is_none(frame.streams) {
                     raw_table_target(owned_roots.collections, raw, frame.start)
                 } else {
                     None
@@ -780,109 +590,51 @@ pkg fn journal_apply_raw_chunk_in_place(
                         },
                     }
                 }
-                if frame.section == 2u8 && frame.data_count != 0u64 {
-                    let data_raw = list.slice(raw, 0, frame.stream_start - 5)
-                    let mut data_at = frame.data_start
-                    let mut data_op = 0u64
-                    let mut data_node = p.next_node
-                    let mut data_fallback = false
+                if let Some((count, start)) = frame.streams {
+                    if !draft_window_frame(
+                        file,
+                        raw,
+                        start,
+                        count,
+                        owned_roots.streams,
+                        mut overlay,
+                    ) {
+                        stop_kind = NeedFallback
+                        break
+                    }
+                }
+                if frame.data_count != 0 || option.is_none(frame.streams) {
+                    let mut cur_at = frame.start
+                    let mut cur_op = p.op_cursor
+                    let mut next_node = p.next_node
+                    let mut fell_back = false
                     let res = apply_raw_data_ops(
                         file,
-                        data_raw,
+                        list.slice(raw, 0, frame.data_end),
                         frame.data_count,
                         value_limit,
                         defer_canonical,
                         mut owned_roots.collections,
-                        mut data_node,
-                        mut data_op,
-                        mut data_at,
-                        mut data_fallback,
+                        mut next_node,
+                        mut cur_op,
+                        mut cur_at,
+                        mut fell_back,
                         load,
                     )
-                    p.next_node = data_node
+                    p.next_node = next_node
+                    p.op_cursor = cur_op
+                    p.byte_cursor = cur_at
                     if let Error(take problem) = take res {
                         stop_kind = ChunkFault(take problem)
                         break
                     }
-                    if data_fallback {
+                    if fell_back {
                         stop_kind = NeedFallback
                         break
                     }
-                    if data_at != list.len(data_raw) {
-                        stop_kind = ChunkFault(format.disk_fault(file, data_at, Malformed))
-                        break
-                    }
                 }
-                if frame.stream_count != 0u64 || frame.section == 2u8 {
-                    let mut stream_stop = ChunkDone
-                    let mut stream_stamp = match catalog.stamp_after(p.next_node) {
-                        Ok(s) => s,
-                        Error(take problem) => {
-                            stop_kind = ChunkFault(take problem)
-                            break
-                        },
-                    }
-                    let edited = apply_raw_stream_run(
-                        file,
-                        context,
-                        chunk,
-                        chunk_base,
-                        file_size,
-                        durable_end,
-                        stop,
-                        verify_checksum,
-                        mut binding,
-                        mut zstd,
-                        frame,
-                        active_br,
-                        txn_limit,
-                        mut stream_stamp,
-                        mut owned_roots.streams,
-                        mut p,
-                        mut stream_stop,
-                        load,
-                    )
-                    match edited {
-                        Ok(()) => {
-                            stop_kind = stream_stop
-                            if let ChunkDone = view stop_kind {
-                                continue
-                            }
-                            break
-                        },
-                        Error(take problem) => {
-                            stop_kind = ChunkFault(take problem)
-                            break
-                        },
-                    }
-                }
-                let mut cur_at = frame.start
-                let mut cur_op = p.op_cursor
-                let mut next_node = p.next_node
-                let mut fell_back = false
-                let res = apply_raw_data_ops(
-                    file,
-                    raw,
-                    frame.count,
-                    value_limit,
-                    defer_canonical,
-                    mut owned_roots.collections,
-                    mut next_node,
-                    mut cur_op,
-                    mut cur_at,
-                    mut fell_back,
-                    load,
-                )
-                p.next_node = next_node
-                p.op_cursor = cur_op
-                p.byte_cursor = cur_at
-                if let Error(take problem) = take res {
-                    stop_kind = ChunkFault(take problem)
-                    break
-                }
-                if fell_back {
-                    stop_kind = NeedFallback
-                    break
+                if option.is_some(frame.streams) {
+                    accept_window_frame(raw, mut overlay)
                 }
                 accept_raw_commit(mut p, frame)
             }
@@ -891,6 +643,7 @@ pkg fn journal_apply_raw_chunk_in_place(
                 let _ = cell.replace(binding_slot, Some(take binding))
             }
             let _ = cell.replace(zstd_slot, Some(take zstd))
+            let _ = cell.replace(overlay_slot, Some(take overlay))
             cell.set(progress_cell, p)
             Ok(take stop_kind)
         },
@@ -907,5 +660,88 @@ pkg fn journal_apply_raw_chunk_in_place(
     frames = final_p.frames
     op_cursor = final_p.op_cursor
     byte_cursor = final_p.byte_cursor
+    applied
+}
+
+/// Writes the queue windows held in `overlay_slot` to the first tip's streams tree.
+pkg fn flush_raw_windows(
+    mut replay: pager.JournalReplay,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    overlay_slot: core.Cell[Option[WindowOverlay]],
+) -> Result[(), store.Error] {
+    let Some(take pending) = cell.replace(overlay_slot, None) else {
+        return Ok(())
+    }
+    if !overlay_changed(pending) {
+        return Ok(())
+    }
+    let _ = cell.replace(overlay_slot, Some(take pending))
+    let taken = replace(mut replay.state.tips[0].roots, pages.empty_roots())
+    let _ = cell.replace(roots_slot, Some(take taken))
+    let stamps = cell.new(replay.next_node)
+    let flushed = manifest.disk_allocation(
+        scoped fn() -> Result[(), store.Error] {
+            let mut roots = option.unwrap(cell.replace(roots_slot, None))
+            let mut overlay = option.unwrap(cell.replace(overlay_slot, None))
+            let mut next_node = cell.get(stamps)
+            let done = flush_window_overlay(mut overlay, mut roots.streams, mut next_node)
+            let _ = cell.replace(roots_slot, Some(take roots))
+            cell.set(stamps, next_node)
+            done
+        },
+    )
+    if let Some(take restored) = cell.replace(roots_slot, None) {
+        replay.state.tips[0].roots = take restored
+    }
+    replay.next_node = cell.get(stamps)
+    flushed
+}
+
+/// journal_apply_raw_chunk_over for one chunk, with its windows flushed.
+pkg fn journal_apply_raw_chunk_in_place(
+    file: String,
+    context: format.DiskContext,
+    chunk: Bytes,
+    chunk_base: u64,
+    file_size: u64,
+    durable_end: u64,
+    stop: u64,
+    verify_checksum: bool,
+    defer_canonical: bool,
+    mut replay: pager.JournalReplay,
+    mut at: u64,
+    mut accepted: u64,
+    mut frames: u64,
+    mut op_cursor: u64,
+    mut byte_cursor: u64,
+    roots_slot: core.Cell[Option[pages.Roots]],
+    binding_slot: core.Cell[Option[Bytes]],
+    zstd_slot: core.Cell[Option[manifest.JournalZstdScratch]],
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[RawChunkStop, store.Error] {
+    let overlay_slot: core.Cell[Option[WindowOverlay]] = cell.new(None)
+    let applied = journal_apply_raw_chunk_over(
+        file,
+        context,
+        chunk,
+        chunk_base,
+        file_size,
+        durable_end,
+        stop,
+        verify_checksum,
+        defer_canonical,
+        mut replay,
+        mut at,
+        mut accepted,
+        mut frames,
+        mut op_cursor,
+        mut byte_cursor,
+        roots_slot,
+        binding_slot,
+        zstd_slot,
+        overlay_slot,
+        load,
+    )
+    flush_raw_windows(mut replay, roots_slot, overlay_slot)?
     applied
 }
