@@ -3412,8 +3412,7 @@ of either layout. An existing `.gitignore` or `AGENTS.md` is kept.
 dependents' references do too. Diagnostics name the new paths. These stay in place:
 
 - a source already under `src/` or `tests/`
-- `app.hirsel`, which the App commands read at the package root
-- assets, and every file the manifest does not list
+- assets, and every file the manifest does not list, such as an App's root `app.hirsel`
 
 It refuses, with exit 2 and before writing anything, if a destination exists, a listed file
 is missing or is not a regular file, a listed path leaves the package or uses `\`, or an
