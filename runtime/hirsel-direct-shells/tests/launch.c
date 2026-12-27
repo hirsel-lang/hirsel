@@ -24,6 +24,7 @@ static const char **suffix;
 static const char invalid[] = "not started: invalid private launch option\n";
 static const char target[] = "linux";
 static uint8_t image[32];
+static Word params[6], granted;
 static const uint8_t revision[32] = {0x7f, [31] = 0xff};
 static const uint8_t payload[] = {0xff, 0, 'a', 0x80, '\n'};
 
@@ -139,7 +140,8 @@ static void launch(enum Case scenario, Word skip, const char **argv, Word *dirs,
         views[2 * count] = (Word)argv[count];
         views[2 * count + 1] = strlen(argv[count]);
     }
-    Word input[40] = {[0]=67108864, [1]=(Word)views, [2]=count, [3]=(Word)dirs, [4]=n, [28]=1};
+    Word input[40] = {[0]=67108864, [1]=(Word)views, [2]=count, [3]=(Word)dirs, [4]=n,
+        [5]=granted ? 1 << 17 | 1 << 18 | 1 << 21 : 0, [7]=(Word)params, [8]=granted, [28]=1};
     if (scenario == Describe) {
         input[11] = (Word)target;
         input[12] = strlen(target);
@@ -193,8 +195,21 @@ static void run(enum Case scenario, Word skip, const char **argv) {
     launch(scenario, skip, argv, dir, 1);
 }
 
+#define RUN(s, skip, ...) run(s, skip, (const char *[]){__VA_ARGS__, NULL})
 #define ID "0123456789abcdef0000000000000001"
 #define DIGEST "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// A Place's host serves its Places calls only while it serves.
+static void unserved(void) {
+    params[0] = 17;
+    params[2] = 18;
+    params[4] = 21;
+    granted = 3;
+    RUN(Prepare, 0, "--hirsel-prepare", "/granted", ID, DIGEST, "ff00");
+    RUN(Child, 3, "--hirsel-store-id=" ID, "--hirsel-install-predecessor=" DIGEST,
+        "--hirsel-install-child=42", "--hirsel-describe");
+    granted = 0;
+}
 
 static void cwd_grants(void) {
     assert(!mkdir("launch-store", 0700) && !chdir("launch-store"));
@@ -226,8 +241,6 @@ static void cwd_grants(void) {
     launch(Refuse, 0, prepare, dirs, 2);
     assert(!chdir("..") && !rmdir("launch-store"));
 }
-
-#define RUN(s, skip, ...) run(s, skip, (const char *[]){__VA_ARGS__, NULL})
 
 static void preview(enum Case scenario, const char *limit) {
     int fds[2], saved = dup(0);
@@ -264,6 +277,7 @@ int main(int argc, char **argv) {
     RUN(Child, 3, "--hirsel-store-id=" ID, "--hirsel-install-predecessor=" DIGEST,
         "--hirsel-install-child=42", "--hirsel-describe");
     RUN(Prepare, 0, "--hirsel-prepare", "/granted", ID, DIGEST, "ff00");
+    unserved();
     RUN(Verify, 0, "--hirsel-store-verify", "/granted");
     RUN(Refuse, 0, "--hirsel-store-verify", "/other");
     cwd_grants();
