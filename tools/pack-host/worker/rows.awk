@@ -2,7 +2,12 @@
 BEGIN { FS = "\"" }
 NR == FNR {
     if (/^fn unserved\(/) reading = 1
-    if (/^}/) reading = 0
+    if (sub(/^fn data_offset\(/, "@private_kernel\npub fn hirsel_core_pack_data_offset(")) {
+        sub(/-> u64 {/, "-> u64 noalloc {")
+        copying = 1
+    }
+    if (copying) offset = offset $0 "\n"
+    if (/^}/) reading = copying = 0
     if (reading && NF == 3) unserved[$2] = 1
     next
 }
@@ -22,11 +27,12 @@ NR == FNR {
     rows[n++] = name
 }
 END {
-    if (!n || n != count) exit 1
+    if (!n || n != count || offset == "") exit 1
     for (name in unserved) {
         print "unknown pool row: " name > "/dev/stderr"
         exit 1
     }
+    printf "%s", offset
     print "const pack_rows: Inline[u64, " n "] = ["
     for (i = 0; i < n; i++) print rows[i] ","
     print "]\n@private_kernel\npub fn hirsel_core_pack_rows() -> u64 noalloc { rt.global(pack_rows) }"
