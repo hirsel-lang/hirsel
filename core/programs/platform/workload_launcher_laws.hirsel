@@ -120,6 +120,8 @@ fn seen(actions: List[Action]) -> String {
                 PlaceSought(key) => "sought-\(key)",
                 Inventory(rows, ..) => "inventory-\(list.len(rows))",
                 PlacesAsked(_, n, _, _) => "asked-\(n)",
+                AdmissionPublished(id, key, None) => "recorded-\(id.lo)-\(key[0])",
+                AdmissionPublished(id, key, Some(why)) => "unrecorded-\(id.lo)-\(key[0])-\(why)",
                 Fenced => "fenced",
                 Collected(n) => "collected-\(n)",
                 CollectFailed(_) => "collect-failed",
@@ -415,6 +417,7 @@ fn seen(actions: List[Action]) -> String {
                     | launcher.CheckSite(..)
                     | launcher.ReadFrontAsset(..)
                     | launcher.BrowserReply(..)
+                    | launcher.PublishAdmission(..)
                     | launcher.PlacesWithdrawn(..),
             ) => "send-\(op)",
             SweepAssets(held) => "sweep-\(fills(held))",
@@ -1310,6 +1313,7 @@ fn staged(events: List[launcher.Event]) -> String {
                 | launcher.CaptureFailed(..)
                 | launcher.WorkloadsSampled(..)
                 | launcher.EdgeRowsRefused(..)
+                | launcher.AdmissionPublished(..)
                 | launcher.CollectFailed(..)
                 | launcher.PlaceDropped(..)
                 | launcher.ForkRan(..)
@@ -1407,7 +1411,7 @@ fn release_files_are_stored_whole_or_not_at_all(d: Dir) -> Result[(), String] wa
     same(staged(asset_request(mut s, StageAssetsData(one, b"ta!"))), "")?
     same(staged(asset_request(mut s, StageAssetsEnd(one))), whole)?
 
-    let tree = "\(generation_path(digest))/tree/web"
+    let tree = "\(platform.asset_tree_path(digest))/tree/web"
     let mut body: Bytes = list.new()
     result.unwrap(std.file.read(root, mut body, "\(tree)/again.txt"))
     result.unwrap(std.file.read(root, mut body, "\(tree)/empty"))
@@ -2450,6 +2454,7 @@ fn bucket() -> Option[launcher.CodePrefix] {
             prefix: "p/code/",
         ),
         prior: [],
+        files: None,
     ))
 }
 
@@ -2689,6 +2694,55 @@ fn an_ended_upload_keeps_its_code_until_the_helper_is_gone() -> Result[(), Strin
     Ok(())
 }
 
+fn record_upload(mut l: State, a: launcher.Attempt, record: Bytes) -> Result[u64, String] {
+    let seat = option.unwrap(bucket()).seat
+    let actions = asked(mut l, PublishAdmission(a, clone(seat), clone(record), 100))
+    let op = helped(actions)?
+    let RunHelper(_, order) = actions[0] else {
+        return Error("no upload")
+    }
+    let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
+    let Ok(PublishRecord(job)) = std.codec.decode(codec, order) else {
+        return Error("the helper was not ordered to publish a record")
+    }
+    assert(job.record == record && job.seat.prefix == seat.prefix && job.deadline_ms == 100)
+    expect(reported(mut l, ProcessStarted(op)), "")?
+    Ok(op)
+}
+
+// No group, worker or attempt stands behind these uploads.
+@test
+fn a_record_upload_answers_once_and_names_its_record() -> Result[(), String] {
+    let mut l = initial()
+    let (a, b) = (launcher.Attempt(hi: 0, lo: 1), launcher.Attempt(hi: 0, lo: 2))
+    // SHA-256 of "abc" starts with ba (186) and of the empty string with e3 (227): FIPS 180-4.
+    let first = record_upload(mut l, a, b"abc")?
+    let second = record_upload(mut l, b, b"")?
+    assert(next_due(l) == Some(100000000))
+    expect(reported(mut l, ChildAnswered(first, b"PutObject: 503\n")), "")?
+    expect(helper_left(mut l, second, Code(0))?, "recorded-2-227")?
+    expect(helper_left(mut l, first, Code(1))?, "unrecorded-1-186-PutObject: 503")?
+    assert(next_due(l) == None)
+
+    let late = record_upload(mut l, a, b"abc")?
+    expect(passed(mut l, 99999999), "")?
+    let mut killed: List[u64] = list.new()
+    for action in passed(mut l, 100000000) {
+        if let SignalProcess(op, true) = action {
+            list.push(mut killed, op)
+        }
+    }
+    assert(killed == [late])
+    expect(passed(mut l, 200000000), "")?
+    let said = helper_left(mut l, late, Signal(9))?
+    expect(said, "unrecorded-1-186-the deadline passed while code_publish ran")?
+
+    // A new Catalog did not ask for the upload of the last one.
+    let left = record_upload(mut l, a, b"abc")?
+    let _ = asked(mut l, Hello)
+    expect(helper_left(mut l, left, Signal(9))?, "")
+}
+
 @test
 fn a_sweep_needs_the_worker_that_began_it() -> Result[(), String] {
     let mut l = hosted()
@@ -2853,8 +2907,8 @@ fn a_file_sweep_cut_short_leaves_whole_generations(tasks: Tasks) waits {
             let kept = stage_one(mut s, 1, [clone(shared), ("web/f", b"live")])?
             let dead = stage_one(mut s, 2, [clone(shared), ("web/f", b"dead")])?
             list.push(mut roots, clone(bytebuf.view_inline(kept, 0, 32)))
-            live = generation_path(kept)
-            gone = generation_path(dead)
+            live = platform.asset_tree_path(kept)
+            gone = platform.asset_tree_path(dead)
             Ok(())
         },
     )
@@ -2956,7 +3010,7 @@ fn file_sweep(root: Dir) -> Result[(), String] waits {
     same("\(fills(sort_roots(root, roots)?))", "4.")?
 
     let before = (names(root, "blobs")?, names(root, "generations")?)
-    let manifest = "\(generation_path(live))/manifest"
+    let manifest = "\(platform.asset_tree_path(live))/manifest"
     let mut kept: Bytes = []
     result.unwrap(std.file.read(root, mut kept, manifest))
     result.unwrap(std.file.write(root, manifest, b"damaged"))
@@ -2984,7 +3038,7 @@ fn file_sweep(root: Dir) -> Result[(), String] waits {
     same(names(root, "generations")?, sorted([sha256.hex_of(live), sha256.hex_of(recent)]))?
     let mut body: Bytes = []
     result.unwrap(std.file.read(root, mut body, "outside"))
-    result.unwrap(std.file.read(root, mut body, "\(generation_path(live))/tree/web/s"))
+    result.unwrap(std.file.read(root, mut body, "\(platform.asset_tree_path(live))/tree/web/s"))
     same("\(body:x)", "\(b"outsideshared":x)")?
     assert(removed == 5 && dead != live)
     same("\(sweep_files(s, roots)?)", "0")

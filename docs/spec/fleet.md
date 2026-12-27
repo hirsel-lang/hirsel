@@ -1254,6 +1254,25 @@ post-send stall.
   `CodeMissing`, and no release is recorded. Hosts fetch missing objects by digest from the
   bucket and pass them through the launcher's `Admit`, `Need`, `AdmitData`, `AdmitEnd`
   exchange (RUNNER-SPEC §14.12.4). The launcher hashes each object it receives.
+- **Site files and admission records.** In the same helper run, after the recipe, the helper
+  writes each file of the release's asset generation to `PREFIX/code/objects/asset/<sha256>`.
+  It takes the file list from the generation's manifest, which must hash to the generation the
+  Catalog names, and refuses a file whose bytes do not have the manifest's length and hash. It
+  reads each file in 64 KiB pieces, once to check it and once to send it, so a file's size does
+  not decide how much memory the helper needs. The Catalog of an enrolled bucket host then signs one
+  **admission record** for the release and the launcher writes it to
+  `PREFIX/code/objects/admission/<sha256>`. The record names the App's group, the approved
+  registration (with its asset manifest and grants), the recipe, the assembly and Describe
+  digests, the approved Place templates, and the serial number and digest of the installed
+  release's record. It is signed with the Catalog's
+  Ed25519 key over `hirsel.admission.record\0` and the record's bytes, and a reader checks its
+  digest, key and signature. An upgrade uploads its record while the release prepares and
+  starts the cutover only when the bucket holds it; a first install waits for it before it
+  waits for its Store. If the upload fails or does not answer within `admission_ms` and
+  5 seconds, the deploy fails and the installed release keeps serving. The Catalog keeps the
+  record's serial and digest with the installed release. A record whose release was not
+  installed stays in the bucket and no later record names it. Place releases and recovered
+  releases have no record.
 - For a standalone seat on the launcher's local bucket, the provider checks version
   protection and issues a process-specific Store credential confined to the assigned
   `place/<P>/`. The launcher revokes it on process exit. If the provider cannot confirm

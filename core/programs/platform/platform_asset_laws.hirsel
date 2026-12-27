@@ -141,6 +141,7 @@ fn deploy_assets_stage_before_release_admission(c: Clock, rnd: Random) -> Result
                 | launcher.CheckSite(..)
                 | launcher.ReadFrontAsset(..)
                 | launcher.BrowserReply(..)
+                | launcher.PublishAdmission(..)
                 | launcher.PlacesWithdrawn(..) => (),
         }
     }
@@ -297,21 +298,7 @@ fn staged_cut(
 ) -> (Rig, launcher.Child) waits {
     let mut r = rig(c, rnd, 4u64)
     add(mut r, "g", "t")
-    let made = {
-        let t = view r.h.t
-        let seeded: Bytes = clone(old_staged)
-        store.run(
-            mut r.h.db,
-            None,
-            (store.copy_env(t), take seeded),
-            fn(mut tx, call_env) -> Result[(), Refused] {
-                let mut g = option.unwrap(st(store.fetch(tx, call_env.0.groups, "g"))?)
-                g.assets = Some(clone(call_env.1))
-                st(store.put(mut tx, call_env.0.groups, "g", g))
-            },
-        )
-    }
-    must(decided(mut r.h, take made), "VC-04: seed OLD's generation")
+    seed_installed(mut r, old_staged, None)
     op_wake(mut r, "g")
     answer_opened(mut r, "g", 1u64)
     let old = last(r, "g")
@@ -319,6 +306,33 @@ fn staged_cut(
         serves(last_serving_assets(r), old_staged),
         "VC-04: OLD's start does not serve OLD's generation",
     )
+    staged_release(mut r, old, staged)
+    expect(
+        serves(last_serving_assets(r), staged),
+        "VC-04: NEW's candidate does not serve the staged generation",
+    )
+    (take r, old)
+}
+
+fn seed_installed(mut r: Rig, assets: Bytes, head: Option[AdmissionHead]) waits {
+    let made = {
+        let t = view r.h.t
+        store.run(
+            mut r.h.db,
+            None,
+            (store.copy_env(t), clone(assets), clone(head)),
+            fn(mut tx, call_env) -> Result[(), Refused] {
+                let mut g = option.unwrap(st(store.fetch(tx, call_env.0.groups, "g"))?)
+                g.assets = Some(clone(call_env.1))
+                g.admission = clone(call_env.2)
+                st(store.put(mut tx, call_env.0.groups, "g", g))
+            },
+        )
+    }
+    must(decided(mut r.h, take made), "VC-04: seed OLD's generation")
+}
+
+fn staged_release(mut r: Rig, old: launcher.Child, staged: Bytes) waits {
     r.conns += 1u64
     let conn = r.conns
     let d = request_id(conn)
@@ -392,11 +406,6 @@ fn staged_cut(
         )),
     )
     pump(mut r, take go)
-    expect(
-        serves(last_serving_assets(r), staged),
-        "VC-04: NEW's candidate does not serve the staged generation",
-    )
-    (take r, old)
 }
 
 fn one_asset() -> operator.AssetManifest {
@@ -407,12 +416,16 @@ fn one_asset() -> operator.AssetManifest {
 }
 
 fn staging_attempt(r: Rig) -> launcher.Attempt {
+    let mut found: Option[launcher.Attempt] = None
     for req in r.asked {
         if let StageAssets(_, a, ..) = req {
-            return a
+            found = Some(a)
         }
     }
-    fail("VC-04: StageAssets was not emitted")
+    match found {
+        Some(a) => a,
+        None => fail("VC-04: StageAssets was not emitted"),
+    }
 }
 
 fn last_serving_assets(r: Rig) -> Option[Bytes] {
@@ -1825,5 +1838,179 @@ fn class_uploads_are_private_to_the_issuing_birth(c: Clock, rnd: Random) -> Resu
     }
     expect(catalog_version(r) == before, "staging changed the published release")
     unplug(mut r)
+    Ok(())
+}
+
+fn record_rig(c: Clock, rnd: Random) -> Rig waits {
+    let mut r = bucket_rig(c, rnd)
+    stream_host(mut r)
+    launcher.hold_records(mut r.f)
+    r
+}
+
+/// The last record handed to the launcher, as another host reads it from the bucket.
+fn asked_record(r: Rig) -> (launcher.Attempt, Bytes, AdmissionRecord) {
+    let mut found: Option[(launcher.Attempt, Bytes)] = None
+    for asked in r.asked {
+        if let launcher.PublishAdmission(a, seat, raw, _) = asked {
+            expect(seat.prefix == "f/code/", "the record left the Fleet's code prefix")
+            found = Some((a, clone(raw)))
+        }
+    }
+    let Some((a, take raw)) = take found else {
+        fail("the release asked for no admission record")
+    }
+    let digest = digest_of(raw)
+    let key = must(catalog_public_key(r.h), "the Catalog's public key")
+    match check_admission(raw, digest, key) {
+        Ok(take record) => (a, take digest, take record),
+        Error(_) => fail("another host cannot verify the record"),
+    }
+}
+
+fn record_answer(mut r: Rig, a: launcher.Attempt, digest: Bytes, take why: Option[String]) waits {
+    feed(mut r, [launcher.AdmissionPublished(a, clone(digest), take why)])
+}
+
+fn installed_head(r: Rig, name: String) -> Option[(u64, Bytes)] waits {
+    let g = option.unwrap(must(group_row(r.h, name), "group row"))
+    let head = g.admission?
+    Some((head.serial, clone(head.digest)))
+}
+
+fn record_names_release(record: AdmissionRecord, name: String, request: Bytes) -> bool {
+    record.group.name == name
+        && record.node == 7u64
+        && record.request == request
+        && record.assembly == image_two()
+        && record.recipe == image_two()
+}
+
+// Decides that no stream keeps history, which a Bucket release asks before its cut.
+fn decide_no_horizon(mut r: Rig) waits {
+    let Some(release) = horizon_release_need(r.h) else {
+        fail("the release did not ask for its horizon policies")
+    }
+    let mut unsent: List[launcher.Request] = list.new()
+    let _ = must(
+        horizon_release_reply(
+            mut r.h,
+            release.request,
+            HorizonReleaseDecided(law_policy_bytes(list.new())),
+            mut unsent,
+        ),
+        "decide the release's horizon policies",
+    )
+    pump(mut r, take unsent)
+}
+
+fn cut_waits(r: Rig, name: String) -> bool waits {
+    launcher.forwards(r.f) == 0u64
+        && rooted_at(r, image(), 1u64)
+        && option.is_none(cut_of(r.h, name))
+}
+
+@test
+fn an_upgrade_waits_for_its_admission_record(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let mut r = record_rig(c, rnd)
+    add(mut r, "g", "t")
+    must(enroll(mut r.h, 7u64, join_seed()), "enroll Bucket host")
+    let staged = bytes_of(32u64, 7u8)
+    let installed = bytes_of(32u64, 0x21u8)
+    let before = AdmissionHead(serial: 4u64, digest: clone(installed))
+    seed_installed(mut r, bytes_of(32u64, 5u8), Some(clone(before)))
+    let seated = order_place(mut r, rnd, "g", 99u64)
+    expect(option.is_none(error_on(r, seated)), "seat the App")
+    let old = last(r, "g")
+    old_says(mut r, old, seat_opened_reply(1u64, 3u64, law_holder(0x11u8), None))
+
+    staged_release(mut r, old, staged)
+    let (refused, digest, record) = asked_record(r)
+    expect(
+        record_names_release(record, "g", r.req)
+            && option.unwrap(clone(record.app.assets)).files[0u64].digest == digest_of(b"x")
+            && record.serial == 5u64
+            && record.previous == Some(clone(installed))
+            && option.is_some(record.identity),
+        "the record does not name the release that was approved",
+    )
+    expect(cut_waits(r, "g"), "a cut started before the bucket held the record")
+    record_answer(mut r, refused, digest, Some("denied"))
+    old_says(mut r, old, PlaceAborted)
+    let request = clone(r.req)
+    expect(
+        cut_waits(r, "g")
+            && is_failed(status_of(mut r, request), StoreClass)
+            && installed_head(r, "g") == Some((4u64, clone(installed))),
+        "a refused record did not leave OLD serving",
+    )
+
+    staged_release(mut r, old, staged)
+    decide_no_horizon(mut r)
+    let (cut, cut_digest, _) = asked_record(r)
+    record_answer(mut r, refused, cut_digest, None)
+    record_answer(mut r, cut, digest, None)
+    expect(cut_waits(r, "g"), "another upload's answer started the cut")
+    record_answer(mut r, cut, cut_digest, None)
+    expect(launcher.forwards(r.f) == 1u64, "the published record did not start the cut")
+    answer(mut r, old, CutRefused("refused by OLD"))
+    expect(
+        rooted_at(r, image(), 1u64) && installed_head(r, "g") == Some((4u64, clone(installed))),
+        "a refused cut left its record at the head of the App's chain",
+    )
+
+    staged_release(mut r, old, staged)
+    let (last_cut, last_digest, again) = asked_record(r)
+    expect(
+        again.serial == 5u64 && again.previous == Some(clone(installed)),
+        "a release after a refused cut does not follow the installed release's record",
+    )
+    record_answer(mut r, last_cut, last_digest, None)
+    decide_no_horizon(mut r)
+    expect(
+        launcher.forwards(r.f) == 2u64,
+        "a record published before the policies did not start the cut",
+    )
+    answer(mut r, old, CutInstalled(2u64, true))
+    expect(
+        rooted_at(r, image_two(), 2u64)
+            && installed_head(r, "g") == Some((5u64, clone(last_digest))),
+        "the installed release does not name its record",
+    )
+    unplug(mut r)
+    Ok(())
+}
+
+@test
+fn a_first_install_waits_for_its_admission_record(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let refusals: List[Option[String]] = [None, Some("denied")]
+    for refusal in refusals {
+        let mut r = record_rig(c, rnd)
+        must(enroll(mut r.h, 7u64, join_seed()), "enroll Bucket host")
+        let request = request_id(612u64)
+        let edge = reviewed_edge(mut r)
+        expect(
+            option.is_none(approve_first(mut r, 16u64, request, edge)),
+            "a first release went on before the bucket held its record",
+        )
+        let (published, digest, record) = asked_record(r)
+        expect(
+            record_names_release(record, "edge", request)
+                && record.serial == 1u64
+                && option.is_none(record.previous),
+            "the first record does not name the release that was approved",
+        )
+        record_answer(mut r, published, digest, clone(refusal))
+        let phase = request_phase(r, request)
+        if option.is_none(refusal) {
+            expect(
+                store_waiting(phase) && installed_head(r, "edge") == Some((1u64, clone(digest))),
+                "a first release does not name the record that let it go on",
+            )
+        } else {
+            expect(is_failed(phase, StoreClass), "a first release without a record did not fail")
+        }
+        unplug(mut r)
+    }
     Ok(())
 }

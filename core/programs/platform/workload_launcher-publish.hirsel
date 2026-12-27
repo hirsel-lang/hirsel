@@ -18,11 +18,23 @@ type Helper {
     closed: bool
 }
 
+// A record's upload. It needs no attempt, because it reads nothing the host could collect.
+type RecordUpload {
+    attempt: launcher.Attempt,
+    digest: Bytes,
+    due: u64,
+    helper: Helper,
+    end: RecordEnd
+}
+
+type RecordEnd = Answered | Late | Dropped
+
 type Verdict = Wanted | Forgotten | Failed(launcher.Failure)
 
 type Publication {
     admission: Admission,
     seat: launcher.Seat,
+    files: Option[launcher.SiteFiles],
     members: List[launcher.CodeMember],
     head: Option[launcher.CodeHead],
     stage: Stage,
@@ -34,6 +46,8 @@ type Publication {
 const CODE_PUBLISH_HELPER: u64 = 1
 
 const HELPER_ANSWER_BYTES: u64 = 4096
+
+const PUBLICATION_LATE: String = "the deadline passed while code_publish ran"
 
 // A program refuses a malformed right before its main starts.
 const HELPER_REFUSED_RIGHT: i32 = 103
@@ -50,6 +64,12 @@ fn renew_admission(l: State, mut admission: Admission) {
     admission.due = int.saturating_add(l.now, ms * 1000000)
 }
 
+// The least a bucket must do for a release's files: 1 MiB and five files each second.
+fn renew_for_files(mut admission: Admission, files: launcher.SiteFiles) {
+    let ms = int.saturating_add(files.len / 1049, int.saturating_mul(files.files, 200))
+    admission.due = int.saturating_add(admission.due, order.min(ms, 18446744073709u64) * 1000000)
+}
+
 fn missing(p: Publication, why: String) -> launcher.Failure {
     CodeMissing(clone(p.admission.recipe), clone(why))
 }
@@ -60,15 +80,22 @@ fn run_helper(
     order: launcher.CodeOrder,
     mut out: List[Action],
 ) -> bool {
+    let Some(take helper) = start_helper(mut l, order, mut out) else {
+        return false
+    }
+    p.helper = Some(take helper)
+    true
+}
+
+fn start_helper(mut l: State, order: launcher.CodeOrder, mut out: List[Action]) -> Option[Helper] {
     let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
     let mut input: Bytes = list.new()
     if result.is_err(std.codec.encode(codec, mut input, order)) {
-        return false
+        return None
     }
     let op = fresh_op(mut l)
-    p.helper = Some(Helper(op, said: "", exit: None, closed: false))
     list.push(mut out, RunHelper(op, take input))
-    true
+    Some(Helper(op, said: "", exit: None, closed: false))
 }
 
 fn assemble(
@@ -95,6 +122,7 @@ fn assemble(
     let mut p = Publication(
         admission: take admission,
         seat: clone(at.seat),
+        files: clone(at.files),
         members: list.new(),
         head: None,
         stage: Opening(take request),
@@ -141,6 +169,9 @@ fn upload(
     }
     let mut p = take held
     renew_admission(l, mut p.admission)
+    if let Some(files) = view p.files {
+        renew_for_files(mut p.admission, files)
+    }
     let left = int.saturating_sub(p.admission.due, l.now) / 1000000
     let mut started = false
     if let Some(take head) = replace(mut p.head, None) {
@@ -148,6 +179,7 @@ fn upload(
             seat: clone(p.seat),
             head: take head,
             members: replace(mut p.members, list.new()),
+            files: clone(p.files),
             deadline_ms: left,
         )
         started = run_helper(mut l, mut p, Publish(take job), mut out)
@@ -234,11 +266,34 @@ fn helper_report(mut l: State, report: Report, mut out: List[Action]) -> bool {
     } else {
         return false
     }
-    let Some(id) = publication_of(l, op) else {
+    if let Some(id) = publication_of(l, op) {
+        let mut p = option.unwrap(map.remove(mut l.publishing, id))
+        let mut helper = option.unwrap(replace(mut p.helper, None))
+        let over = helper_said(mut helper, report, mut out)
+        p.helper = Some(take helper)
+        map.insert(mut l.publishing, id, take p)
+        if let Some(status) = over {
+            helper_ended(mut l, id, status, mut out)
+        }
+        return true
+    }
+    let Some(take held) = map.remove(mut l.records, op) else {
         return false
     }
-    let mut p = option.unwrap(map.remove(mut l.publishing, id))
-    let mut helper = option.unwrap(replace(mut p.helper, None))
+    let mut upload = take held
+    match helper_said(mut upload.helper, report, mut out) {
+        Some(status) => record_ended(mut l, take upload, status, mut out),
+        None => map.insert(mut l.records, op, take upload),
+    }
+    true
+}
+
+// The helper's exit, once both it and its stream have ended.
+fn helper_said(
+    mut helper: Helper,
+    report: Report,
+    mut out: List[Action],
+) -> Option[launcher.Status] {
     match report {
         ProcessFailed(_, code, errno) => {
             helper.said = helper_failure(code, errno)
@@ -248,7 +303,7 @@ fn helper_report(mut l: State, report: Report, mut out: List[Action]) -> bool {
         ProcessExited(_, status, _) => {
             helper.exit = Some(status)
             if !helper.closed {
-                list.push(mut out, DrainStream(op))
+                list.push(mut out, DrainStream(helper.op))
             }
         },
         ChildAnswered(_, raw) => if let Ok(take text) = string.from_utf8(clone(raw)) {
@@ -279,17 +334,11 @@ fn helper_report(mut l: State, report: Report, mut out: List[Action]) -> bool {
             | workload_launcher.HandoverSent(..)
             | workload_launcher.HandoverClosed(..) => (),
     }
-    let over = if helper.closed {
+    if helper.closed {
         helper.exit
     } else {
         None
     }
-    p.helper = Some(take helper)
-    map.insert(mut l.publishing, id, take p)
-    if let Some(status) = over {
-        helper_ended(mut l, id, status, mut out)
-    }
-    true
 }
 
 fn helper_ended(
@@ -329,22 +378,67 @@ fn helper_ended(
                 Assembling => (),
             }
         } else {
-            let why = if helper.said != "" {
-                clone(helper.said)
-            } else {
-                match status {
-                    Code(n) if n == HELPER_REFUSED_RIGHT => {
-                        "code_publish cannot start with the key that host.bucket.cred names"
-                    },
-                    Code(n) => "code_publish exited with \(n)",
-                    Signal(n) => "code_publish ended by signal \(n)",
-                    Unconfirmed => "",
-                }
-            }
-            tell(mut out, AdmissionFailed(id, missing(p, why)))
+            tell(mut out, AdmissionFailed(id, missing(p, helper_refusal(helper, status))))
             let_go(mut l, id, mut out)
         },
     }
+}
+
+fn helper_refusal(helper: Helper, status: launcher.Status) -> String {
+    if helper.said != "" {
+        return clone(helper.said)
+    }
+    match status {
+        Code(n) if n == HELPER_REFUSED_RIGHT => {
+            "code_publish cannot start with the key that host.bucket.cred names"
+        },
+        Code(n) => "code_publish exited with \(n)",
+        Signal(n) => "code_publish ended by signal \(n)",
+        Unconfirmed => "nobody saw code_publish leave",
+    }
+}
+
+fn publish_admission(
+    mut l: State,
+    attempt: launcher.Attempt,
+    seat: launcher.Seat,
+    take record: Bytes,
+    allowed_ms: u64,
+    mut out: List[Action],
+) {
+    let digest = platform.record_digest(record)
+    let deadline_ms = order.min(allowed_ms, 18446744073709u64)
+    let job = launcher.RecordJob(seat: clone(seat), record: take record, deadline_ms)
+    let Some(take helper) = start_helper(mut l, PublishRecord(take job), mut out) else {
+        tell(mut out, AdmissionPublished(attempt, take digest, Some("the record does not encode")))
+        return
+    }
+    let op = helper.op
+    let due = int.saturating_add(l.now, deadline_ms * 1000000)
+    map.insert(
+        mut l.records,
+        op,
+        RecordUpload(attempt, digest: take digest, due, helper: take helper, end: Answered),
+    )
+}
+
+fn record_ended(
+    mut l: State,
+    take upload: RecordUpload,
+    status: launcher.Status,
+    mut out: List[Action],
+) {
+    let RecordUpload(attempt, digest: take digest, helper: take helper, end, ..) = take upload
+    let refused: Option[String] = match end {
+        Dropped => return,
+        Late => Some(PUBLICATION_LATE),
+        Answered => if let Code(0) = status {
+            None
+        } else {
+            Some(helper_refusal(helper, status))
+        },
+    }
+    tell(mut out, AdmissionPublished(attempt, take digest, take refused))
 }
 
 fn due_publication(p: Publication) -> Option[u64] {
@@ -365,11 +459,30 @@ fn publications_passed(mut l: State, mut out: List[Action]) {
         }
     }
     for id in late {
-        let why = missing(
-            option.unwrap(map.get(l.publishing, id)),
-            "the deadline passed while code_publish ran",
-        )
+        let why = missing(option.unwrap(map.get(l.publishing, id)), PUBLICATION_LATE)
         let _ = stop_publication(mut l, id, Failed(take why), mut out)
+    }
+    let mut ops: List[u64] = list.new()
+    for (op, upload) in l.records {
+        if let Answered = upload.end {
+            if upload.due <= l.now {
+                list.push(mut ops, op)
+            }
+        }
+    }
+    for op in ops {
+        stop_record(mut l, op, Late, mut out)
+    }
+}
+
+fn stop_record(mut l: State, op: u64, end: RecordEnd, mut out: List[Action]) {
+    if let Some(take held) = map.remove(mut l.records, op) {
+        let mut upload = take held
+        if let Answered = upload.end {
+            list.push(mut out, SignalProcess(op, true))
+        }
+        upload.end = end
+        map.insert(mut l.records, op, take upload)
     }
 }
 
@@ -383,6 +496,13 @@ fn forget_publications(mut l: State, mut out: List[Action]) {
         let _ = stop_publication(mut l, id, Forgotten, mut out)
         let _ = map.remove(mut l.attempts, id)
     }
+    let mut ops: List[u64] = list.new()
+    for (op, _) in l.records {
+        list.push(mut ops, op)
+    }
+    for op in ops {
+        stop_record(mut l, op, Dropped, mut out)
+    }
 }
 
 fn next_deadline(l: State) -> Option[u64] {
@@ -390,6 +510,11 @@ fn next_deadline(l: State) -> Option[u64] {
     for (_, p) in l.publishing {
         if let Some(due) = due_publication(p) {
             next = Some(order.min(due, option.unwrap_or(next, due)))
+        }
+    }
+    for (_, upload) in l.records {
+        if let Answered = upload.end {
+            next = Some(order.min(upload.due, option.unwrap_or(next, upload.due)))
         }
     }
     next

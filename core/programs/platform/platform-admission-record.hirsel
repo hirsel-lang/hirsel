@@ -1,0 +1,478 @@
+const ADMISSION_FORMAT: u32 = 1u32
+
+// How long the Catalog waits beyond the launcher's own deadline for an upload's answer.
+const RECORD_ANSWER_MS: u64 = 5000u64
+
+const ADMISSION_DOMAIN: String = "hirsel.admission.record\x00"
+
+/// The last admission record of the installed release: its number in the App's chain and its digest.
+pub type AdmissionHead: codec + send {
+    serial: u64,
+    digest: Bytes
+}
+
+/// A Place template that the App's release was approved with.
+pub type RecordedTemplate: codec + send {
+    param: String,
+    assembly: Bytes,
+    digest: Bytes,
+    executor: Executor
+}
+
+/// What was approved for one release of an App, so that another host can build and run it.
+pub type AdmissionRecord: codec + send {
+    format: u32,
+    catalog: (u64, u64),
+    node: u64,
+    group: launcher.Group,
+    serial: u64,
+    previous: Option[Bytes],
+    request: Bytes,
+    approved_by: RequestPrincipal,
+    app: operator.Registration,
+    foreign: List[String],
+    exec: List[String],
+    recipe: Bytes,
+    assembly: Bytes,
+    identity: Option[Bytes],
+    deployment: Bytes,
+    toolchain: Bytes,
+    approved: launcher.Grants,
+    entries: Option[List[operator.EntryLine]],
+    fates: Option[places.Fates],
+    gate: Option[launcher.Green],
+    readers: Option[operator.Readers],
+    room: Option[runner.ResolvedRoom],
+    templates: List[RecordedTemplate]
+}
+
+type SignedAdmission: codec + send {
+    record: Bytes,
+    key: Bytes,
+    signature: Bytes
+}
+
+pub type RecordFault = WrongDigest | WrongKey | WrongSignature | UnknownFormat
+
+pub fn record_digest(raw: Bytes) -> Bytes {
+    clone(bytebuf.view_inline(std.sha256.hash(raw), 0, 32))
+}
+
+fn admission_message(record: Bytes) -> Bytes {
+    let mut message = clone(string.as_bytes(ADMISSION_DOMAIN))
+    list.append(mut message, record)
+    message
+}
+
+fn sign_admission(h: Host, record: AdmissionRecord) -> Result[Bytes, Refused] {
+    let codec: std.codec.Codec[AdmissionRecord] = std.codec.of()
+    let mut body: Bytes = list.new()
+    std.codec.encode(codec, mut body, record) ?=> |_| Denied("the admission record is too large")
+    let mut key: Bytes = list.with_capacity(32)
+    let secret_key = catalog_signing_key(h, mut key)?
+    let mut signature: Bytes = list.with_capacity(64)
+    let width = secret.sign(secret_key, Ed25519, h.random, admission_message(body), mut signature)
+        ?=> |_| Missing("catalog signature")
+    if width != 64u64 {
+        return Error(Missing("catalog signature"))
+    }
+    let signed: std.codec.Codec[SignedAdmission] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    std.codec.encode(
+        signed,
+        mut raw,
+        SignedAdmission(record: take body, key: take key, signature: take signature),
+    )
+        ?=> |_| Denied("the admission record is too large")
+    if list.len(raw) + 4096u64 > launcher.MAX_FRAME {
+        return Error(Denied("the admission record exceeds \(launcher.MAX_FRAME) bytes"))
+    }
+    Ok(take raw)
+}
+
+/// Reads a record that must have this digest and be signed by this Catalog key.
+pub fn check_admission(
+    raw: Bytes,
+    digest: Bytes,
+    key: Bytes,
+) -> Result[AdmissionRecord, RecordFault] {
+    if record_digest(raw) != digest {
+        return Error(WrongDigest)
+    }
+    let signed: std.codec.Codec[SignedAdmission] = std.codec.of()
+    let said = std.codec.decode(signed, raw) ?=> |_| UnknownFormat
+    if said.key != key {
+        return Error(WrongKey)
+    }
+    if !ed25519.verify(key, admission_message(said.record), said.signature) {
+        return Error(WrongSignature)
+    }
+    let codec: std.codec.Codec[AdmissionRecord] = std.codec.of()
+    let record = std.codec.decode(codec, said.record) ?=> |_| UnknownFormat
+    if record.format != ADMISSION_FORMAT {
+        return Error(UnknownFormat)
+    }
+    Ok(record)
+}
+
+/// Only an App of a Fleet host with a bucket has records. Recovered input was approved elsewhere.
+fn admission_due(h: Host, g: GroupRow, row: RequestRow) -> bool {
+    if let RecoveredInput(_) = row.input {
+        return false
+    }
+    option.is_some(fleet_bucket(h)) && !group_is_place(g)
+}
+
+fn site_files(row: RequestRow) -> Option[launcher.SiteFiles] {
+    let generation = inline_hash(row.assets?)?
+    let manifest = request_assets(row.begin)?
+    let mut len = 0u64
+    for f in manifest.files {
+        len = int.saturating_add(len, f.len)
+    }
+    Some(launcher.SiteFiles(generation, files: list.len(manifest.files), len))
+}
+
+fn recorded_templates(h: Host, name: String) -> Result[List[RecordedTemplate], Refused] waits {
+    let mut out: List[RecordedTemplate] = list.new()
+    for (param, row) in live_classes(h, name)? {
+        if let Some(image) = view row.image {
+            list.push(
+                mut out,
+                RecordedTemplate(
+                    param: string.from(param),
+                    assembly: clone(image.assembly),
+                    digest: clone(image.digest),
+                    executor: clone(image.executor),
+                ),
+            )
+        }
+    }
+    Ok(take out)
+}
+
+/// Signs the record of the release that `request` asks for on group `g`.
+fn draft_admission(
+    h: Host,
+    name: String,
+    g: GroupRow,
+    request: Bytes,
+    row: RequestRow,
+    assembly: Bytes,
+    identity: Option[Bytes],
+    deployment: Bytes,
+) -> Result[(AdmissionHead, Bytes), Refused] waits {
+    let (
+        spec,
+        foreign,
+        exec,
+    ) = if let Some(BeginAsk(_, _, _, foreign, exec, spec, _))
+        | Some(RegisterAsk(_, spec, _, foreign, exec, _, _)) = decode_deploy(row.begin) {
+        (clone(spec), clone(foreign), clone(exec))
+    } else {
+        return Error(Missing("deploy request"))
+    }
+    let mut next = requested_row(row.begin, g)
+    select_room(mut next, row)
+    let mut app = take spec
+    app.tenant = string.from(g.tenant)
+    app.trusted = if let Trusted = g.author {
+        true
+    } else {
+        false
+    }
+    app.listen = string.from(g.listen)
+    app.record = clone(g.record)
+    app.affinity = clone(g.affinity)
+    app.net_allowances = clone(g.net_allowances)
+    app.stream_listen = string.from(g.stream_listen)
+    let (serial, previous) = match view g.admission {
+        Some(last) => (last.serial + 1u64, Some(clone(last.digest))),
+        None => (1u64, None),
+    }
+    let node = match h.node.enrolled {
+        Some(enrolled) => enrolled.node,
+        None => return Error(Missing("node")),
+    }
+    let (catalog, _) = store.table_identity(h.t.requests)
+    let raw = sign_admission(
+        h,
+        AdmissionRecord(
+            format: ADMISSION_FORMAT,
+            catalog: (catalog.hi, catalog.lo),
+            node,
+            group: group_of(name, g.incarnation),
+            serial,
+            previous: take previous,
+            request: clone(request),
+            approved_by: clone(row.principal),
+            app: take app,
+            foreign: take foreign,
+            exec: take exec,
+            recipe: installed_recipe_of(row),
+            assembly: clone(assembly),
+            identity: clone(identity),
+            deployment: clone(deployment),
+            toolchain: clone(h.toolchain),
+            approved: clone(row.approved),
+            entries: clone(row.approved_entries),
+            fates: clone(row.fates),
+            gate: clone(row.gate),
+            readers: clone(g.readers),
+            room: clone(next.room),
+            templates: recorded_templates(h, name)?,
+        ),
+    )?
+    Ok((AdmissionHead(serial, digest: record_digest(raw)), raw))
+}
+
+fn publish_draft(
+    h: Host,
+    a: launcher.Attempt,
+    raw: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] {
+    let prefix = code_prefix(h, list.new(), None) ?=> |_| Missing("bucket")
+    list.push(mut out, PublishAdmission(a, clone(prefix.seat), clone(raw), h.policy.admission_ms))
+    Ok(())
+}
+
+/// Starts the upload of the release's record while the release prepares.
+fn record_upgrade(
+    mut h: Host,
+    name: String,
+    mut p: Prep,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    let deploying = class_deploy_row(h, name)? ?=> |_| Missing("deploy")
+    let Some(request) = view deploying.request else {
+        p.admission = NotRecorded
+        return Ok(())
+    }
+    let row = request_row(h, request)? ?=> |_| Missing("deploy request")
+    let g = group_row(h, name)? ?=> |_| Unknown
+    if !admission_due(h, g, row) {
+        return Ok(())
+    }
+    let description = runner.decode_description(p.describe)
+        ?=> |_| Denied("invalid candidate Describe")
+    let identity = runner.identity_digest(description) ?=> |_| Denied("invalid release identity")
+    let assets = option.unwrap_or(clone(p.assets), list.new())
+    let (
+        head,
+        raw,
+    ) = draft_admission(
+        h,
+        name,
+        g,
+        request,
+        row,
+        p.assembly,
+        Some(identity),
+        runner.deployment_digest(description.digest, assets),
+    )?
+    publish_draft(h, p.attempt, raw, mut out)?
+    p.admission = Recording(take head)
+    Ok(())
+}
+
+fn keep_admission(mut h: Host, request: Bytes, head: AdmissionHead) -> Result[(), Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(request), store.copy_env(head), store.copy_env(t)),
+            fn(mut tx, env) -> Result[(), Refused] {
+                let found = st(store.fetch(tx, env.2.requests, env.0))? ?=> |_| Unknown
+                let mut row = found
+                row.admission = Some(clone(env.1))
+                st(store.put(mut tx, env.2.requests, env.0, row))
+            },
+        )
+    }
+    decided(mut h, take made)
+}
+
+fn keep_upgrade(mut h: Host, name: String, head: AdmissionHead) -> Result[(), Refused] waits {
+    let deploying = class_deploy_row(h, name)? ?=> |_| Missing("deploy")
+    let request = clone(deploying.request) ?=> |_| Missing("deploy request")
+    keep_admission(mut h, request, head)
+}
+
+fn record_failure(why: String) -> String {
+    "the admission record was not published: \(why)"
+}
+
+fn admission_published(
+    mut h: Host,
+    a: launcher.Attempt,
+    digest: Bytes,
+    why: Option[String],
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    if let Some(name) = admitting_group(h, a) {
+        first_recorded(mut h, name, digest, why, now, mut out)
+        return
+    }
+    let mut preparing: Option[String] = None
+    for (name, v) in h.vol {
+        if let Some(p) = view v.prep {
+            if let Recording(head) = view p.admission {
+                if same_attempt(p.attempt, a) && head.digest == digest {
+                    preparing = Some(string.from(name))
+                }
+            }
+        }
+    }
+    let Some(name) = preparing else {
+        return
+    }
+    let Some(take p) = prep_of(h, name) else {
+        return
+    }
+    let Recording(take head) = clone(p.admission) else {
+        return
+    }
+    let mut q = take p
+    if let Some(why) = why {
+        prep_fail_as(mut h, name, take q, record_failure(why), StoreClass, true, mut out)
+        return
+    }
+    if let Error(e) = keep_upgrade(mut h, name, head) {
+        prep_fail_as(mut h, name, take q, refused_text(e), class_of(e), true, mut out)
+        return
+    }
+    q.admission = Recorded
+    if let WaitingRecord(at, cut) = clone(q.stage) {
+        prep_pending(mut h, name, take q, at, cut, true, mut out)
+    } else {
+        set_prep(mut h, name, Some(take q))
+    }
+}
+
+fn is_recording(p: Prep) -> bool noalloc {
+    if let WaitingRecord(..) = p.stage {
+        true
+    } else {
+        false
+    }
+}
+
+/// A launcher that ended with the upload never answers for it.
+fn record_expired(mut h: Host, name: String, mut out: List[launcher.Request]) waits {
+    let Some(take p) = prep_of(h, name) else {
+        return
+    }
+    prep_fail_as(
+        mut h,
+        name,
+        take p,
+        record_failure("the upload did not answer in time"),
+        StoreClass,
+        true,
+        mut out,
+    )
+}
+
+/// Uploads the first release's record. `false` when this release needs none.
+fn record_first(
+    mut h: Host,
+    name: String,
+    request: Bytes,
+    a: launcher.Attempt,
+    incarnation: u64,
+    first: FirstInstall,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[bool, Refused] waits {
+    let row = request_row(h, request)? ?=> |_| Missing("deploy request")
+    let g = group_row(h, name)? ?=> |_| Unknown
+    if !admission_due(h, g, row) {
+        return Ok(false)
+    }
+    let deadline_ms = admission_deadline(h, now)
+        ?=> |_| Invalid("host.operator.admission_ms exceeds the clock")
+    let identity = match view first.selected {
+        Some(binding) => Some(clone(binding.identity)),
+        None => None,
+    }
+    let assets = option.unwrap_or(clone(row.assets), list.new())
+    let (
+        head,
+        raw,
+    ) = draft_admission(
+        h,
+        name,
+        g,
+        request,
+        row,
+        first.key,
+        identity,
+        runner.deployment_digest(first.digest, assets),
+    )?
+    publish_draft(h, a, raw, mut out)?
+    let mut v = vol_read(h, name)
+    v
+        .admit = Some(Admitting(
+        request: clone(request),
+        attempt: a,
+        incarnation,
+        deadline_ms: int.saturating_add(deadline_ms, RECORD_ANSWER_MS),
+        approved: clone(row.approved),
+        genesis: true,
+        stage: RecordingFirst(clone(first), take head),
+    ))
+    vol_put(mut h, name, take v)
+    Ok(true)
+}
+
+fn first_recorded(
+    mut h: Host,
+    name: String,
+    digest: Bytes,
+    why: Option[String],
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let mut v = vol_read(h, name)
+    let Some(Admitting(stage: RecordingFirst(_, waited), ..)) = view v.admit else {
+        return
+    }
+    if waited.digest != digest {
+        return
+    }
+    let Some(take adm) = replace(mut v.admit, None) else {
+        return
+    }
+    vol_put(mut h, name, take v)
+    let RecordingFirst(take first, take head) = clone(adm.stage) else {
+        return
+    }
+    let refused: Option[(operator.Class, String)] = match why {
+        Some(why) => Some((StoreClass, record_failure(why))),
+        None => match keep_admission(mut h, adm.request, head) {
+            Ok(()) => None,
+            Error(e) => Some((class_of(e), refused_text(e))),
+        },
+    }
+    if let Some((class, text)) = refused {
+        list.push(mut out, Release(adm.attempt))
+        fail_request(mut h, adm.request, class, text)
+        retry_queue(mut h, now, mut out)
+        return
+    }
+    commit_first(
+        mut h,
+        name,
+        clone(adm.request),
+        adm.attempt,
+        adm.incarnation,
+        take first,
+        None,
+        now,
+        mut out,
+    )
+    retry_queue(mut h, now, mut out)
+}

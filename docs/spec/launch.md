@@ -1019,7 +1019,7 @@ build cache, where a power cut may turn a write into a miss, is never used for t
 4. On a Fleet bucket host, host-run starts `code_publish` with the bucket key when the launcher
    asks. It puts the recipe's missing closure objects and then the recipe object under
    `<prefix>code/objects/`, create-only, before the launcher answers the assembly ([Fleet](fleet.md)
-   FLT-6). A failure or deadline timeout ends the attempt as `CodeMissing`, with no pending record.
+   FLT-6). The same helper then writes the files of the release's staged asset generation. A failure or deadline timeout ends the attempt as `CodeMissing`, with no pending record.
 5. The host writes, syncs and renames the attempt's **pending record**, naming the attempt and
    its assembly record, and syncs its directory. The reservations become the pending record's
    roots. Nothing after this point, preview included, runs before this sync.

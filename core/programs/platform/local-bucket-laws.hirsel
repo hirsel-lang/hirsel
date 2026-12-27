@@ -1043,6 +1043,7 @@ type CodeFixture {
     job: launcher.CodeJob,
     objects: List[(String, Bytes)],
     recipe_key: String,
+    admission: Option[(String, Bytes)],
 }
 
 fn code_law_hash(kind: String, b: Bytes) -> Bytes {
@@ -1142,11 +1143,58 @@ fn code_fixture(code: Dir, prior: List[Bytes], covered: List[List[u64]]) -> Code
                 prior: clone(prior),
             ),
             members: take members,
+            files: None,
             deadline_ms: 5000u64,
         ),
         objects: take objects,
         recipe_key: take recipe_key,
+        admission: None,
     )
+}
+
+/// Stages a site beside the fixture's code: a file of two pieces, one of a single piece, an
+/// empty one, and a second path to the first.
+fn code_fixture_site(assets: Dir, take f: CodeFixture) -> CodeFixture waits {
+    let large = code_law_bytes("site", 100000u64)
+    let mut tree = platform.AssetTree(roots: ["static"], files: list.new())
+    let mut staged: List[(String, Bytes)] = list.new()
+    for row in [
+        ("static/app.js", clone(large)),
+        ("static/copy.js", clone(large)),
+        ("static/empty.txt", b""),
+        ("static/index.html", b"<p>site</p>"),
+    ] {
+        let (path, data) = clone(row)
+        let digest = code_law_hash("asset", data)
+        list.push(
+            mut tree.files,
+            launcher.ManifestFile(path: clone(path), digest: clone(digest), len: list.len(data)),
+        )
+        list.push(mut staged, (path, data))
+    }
+    let manifest = result.unwrap(platform.encode_asset_tree(tree))
+    let generation = std.sha256.hash(manifest)
+    let home = platform.asset_tree_path(generation)
+    for d in ["generations", clone(home), "\(home)/tree", "\(home)/tree/static"] {
+        result.unwrap(std.dir.create_dir(assets, d))
+    }
+    result.unwrap(std.file.write(assets, "\(home)/manifest", manifest))
+    let mut g = take f
+    let mut len = 0u64
+    for (path, data) in staged {
+        result.unwrap(std.file.write(assets, "\(home)/tree/\(path)", data))
+        len += list.len(data)
+        let key = code_law_key("asset", code_law_hash("asset", data))
+        if option.is_none(listed_bytes(g.objects, key)) {
+            list.push(mut g.objects, (key, clone(data)))
+        }
+    }
+    g.job.files = Some(launcher.SiteFiles(generation, files: list.len(staged), len))
+    let record = code_law_bytes("record", 300u64)
+    let key = code_law_key("admission", code_law_hash("admission", record))
+    list.push(mut g.objects, (clone(key), clone(record)))
+    g.admission = Some((take key, take record))
+    g
 }
 
 fn code_law_bucket(tasks: Tasks, c: Clock, after: u64, apply: bool) -> s3.bucket.Bucket waits {
@@ -1194,10 +1242,12 @@ fn code_law_publish(
     b: s3.bucket.Bucket,
     tasks: Tasks,
     code: Dir,
+    assets: Dir,
     host_name: String,
-    job: launcher.CodeJob,
+    f: CodeFixture,
     seed: u64,
 ) -> Result[(), platform.PublishFailed] waits {
+    let job = view f.job
     let mut client = code_law_client(
         b,
         tasks,
@@ -1207,7 +1257,13 @@ fn code_law_publish(
         seed,
     )
     let due = std.clock.deadline_after_ms(host.mono_ns(b.time), job.deadline_ms)
-    let done = platform.publish_closure(mut client, code, job, due)
+    let done = match platform.publish_release(mut client, tasks, code, assets, job, due) {
+        Ok(()) => match view f.admission {
+            Some((_, record)) => platform.publish_admission(mut client, record, due),
+            None => Ok(()),
+        },
+        Error(e) => Error(e),
+    }
     let _ = take client
     take done
 }
@@ -1287,12 +1343,22 @@ fn closure_violation(f: CodeFixture, found: List[(String, Bytes)]) -> Option[Str
             return Some("an object's bytes do not hash to its name: \(k)")
         }
     }
-    let Some(_) = listed_bytes(found, f.recipe_key) else {
-        return None
+    let recipe = option.is_some(listed_bytes(found, f.recipe_key))
+    let record = if let Some((key, _)) = view f.admission {
+        option.is_some(listed_bytes(found, key))
+    } else {
+        false
     }
     for item in f.objects {
         let (k, _) = clone(item)
-        if let None = listed_bytes(found, k) {
+        if option.is_some(listed_bytes(found, k)) {
+            continue
+        }
+        if record {
+            return Some("the admission record is present without \(k)")
+        }
+        let kind = key_kind(k)
+        if recipe && kind != "asset" && kind != "admission" {
             return Some("the recipe is present without the member \(k)")
         }
     }
@@ -1330,9 +1396,11 @@ fn release_is_recorded_only_over_a_complete_closure(
 ) -> Result[(), String] waits {
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let code = fresh_code_dir(parent, mut name)
-    let f = code_fixture(code, list.new(), list.new())
+    let mut site_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let assets = fresh_code_dir(parent, mut site_name)
+    let f = code_fixture_site(assets, code_fixture(code, list.new(), list.new()))
     let whole = code_law_bucket(tasks, clock, 0xffffffffffffffffu64, false)
-    if let Error(_) = code_law_publish(whole, tasks, code, "s3.test", f.job, 11u64) {
+    if let Error(_) = code_law_publish(whole, tasks, code, assets, "s3.test", f, 11u64) {
         return Error("8a: an uncut publish failed")
     }
     let full = code_law_listing(whole, tasks)
@@ -1349,7 +1417,7 @@ fn release_is_recorded_only_over_a_complete_closure(
     for after in 0 .. total {
         for apply in [false, true] {
             let b = code_law_bucket(tasks, clock, after, apply)
-            if let Ok(()) = code_law_publish(b, tasks, code, "s3.test", f.job, 12u64 + after) {
+            if let Ok(()) = code_law_publish(b, tasks, code, assets, "s3.test", f, 12u64 + after) {
                 let _ = s3.bucket.finish(take b)
                 return Error("8a: a publish cut after \(after) requests reported success")
             }
@@ -1358,7 +1426,9 @@ fn release_is_recorded_only_over_a_complete_closure(
                 let _ = s3.bucket.finish(take b)
                 return Error("8a: stopped after \(after) (apply \(apply)): \(why)")
             }
-            if let Error(_) = code_law_publish(b, tasks, code, "spare.test", f.job, 40u64 + after) {
+            if let Error(
+                _,
+            ) = code_law_publish(b, tasks, code, assets, "spare.test", f, 40u64 + after) {
                 let _ = s3.bucket.finish(take b)
                 return Error("8a: the run after a stop at \(after) failed")
             }
@@ -1400,6 +1470,7 @@ fn release_is_recorded_only_over_a_complete_closure(
         return Error("8a: the walk passed a recipe written before its members")
     }
     let _ = std.dir.remove_all(parent, name)
+    let _ = std.dir.remove_all(parent, site_name)
     let prior_code = fresh_code_dir(parent, mut name)
     let p_recipe = code_law_hash("recipe", b"prior-p")
     let q_recipe = code_law_hash("recipe", b"prior-q")
@@ -1429,8 +1500,8 @@ fn release_is_recorded_only_over_a_complete_closure(
         let _ = result.unwrap(take put)
     }
     let _ = take seed_client
-    let published = code_law_publish(b, tasks, prior_code, "s3.test", pf.job, 92u64)
-    let again = code_law_publish(b, tasks, prior_code, "s3.test", pf.job, 93u64)
+    let published = code_law_publish(b, tasks, prior_code, prior_code, "s3.test", pf, 92u64)
+    let again = code_law_publish(b, tasks, prior_code, prior_code, "s3.test", pf, 93u64)
     let after_prior = code_law_listing(b, tasks)
     let report = s3.bucket.finish(take b)
     let _ = std.dir.remove_all(parent, name)
@@ -1507,7 +1578,7 @@ fn publish_puts_no_object_whose_bytes_miss_its_name(
     let f = code_fixture(code, list.new(), list.new())
     code_law_corrupt(code, f, 2u64)
     let b = code_law_bucket(tasks, clock, 0xffffffffffffffffu64, false)
-    let Error(body_error) = code_law_publish(b, tasks, code, "s3.test", f.job, 61u64) else {
+    let Error(body_error) = code_law_publish(b, tasks, code, code, "s3.test", f, 61u64) else {
         let _ = s3.bucket.finish(take b)
         return Error("a publish with a member whose bytes miss its name succeeded")
     }
@@ -1530,7 +1601,7 @@ fn publish_puts_no_object_whose_bytes_miss_its_name(
         return Error("the fixture is not deterministic")
     }
     code_law_corrupt(fixed, g, list.len(g.objects) - 1u64)
-    let Error(recipe_error) = code_law_publish(b, tasks, fixed, "s3.test", g.job, 62u64) else {
+    let Error(recipe_error) = code_law_publish(b, tasks, fixed, fixed, "s3.test", g, 62u64) else {
         let _ = s3.bucket.finish(take b)
         return Error("a publish with a recipe whose bytes miss its name succeeded")
     }
@@ -1547,7 +1618,7 @@ fn publish_puts_no_object_whose_bytes_miss_its_name(
     let _ = std.dir.remove_all(parent, name)
     let whole = fresh_code_dir(parent, mut name)
     let h = code_fixture(whole, list.new(), list.new())
-    let published = code_law_publish(b, tasks, whole, "s3.test", h.job, 63u64)
+    let published = code_law_publish(b, tasks, whole, whole, "s3.test", h, 63u64)
     let done = code_law_listing(b, tasks)
     let _ = s3.bucket.finish(take b)
     let _ = std.dir.remove_all(parent, name)
@@ -1621,7 +1692,7 @@ fn publish_through_head_denied_puts_create_only(
         let _ = result.unwrap(take put)
     }
     let _ = take seed_client
-    let published = code_law_publish(b, tasks, code, "s3.test", pf.job, 96u64)
+    let published = code_law_publish(b, tasks, code, code, "s3.test", pf, 96u64)
     let found = code_law_listing(b, tasks)
     let report = s3.bucket.finish(take b)
     let _ = std.dir.remove_all(parent, name)

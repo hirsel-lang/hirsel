@@ -1,10 +1,6 @@
 // Release files of the dedicated workloads. A generation is an immutable tree
 // named by the digest of its manifest. Uploads land in blobs/, which is only a
 // cache: every byte is hashed again on its way into a generation.
-type Manifest {
-    roots: List[String],
-    files: List[launcher.ManifestFile]
-}
 
 type Part {
     name: String,
@@ -14,7 +10,7 @@ type Part {
 }
 
 type Upload {
-    manifest: Manifest,
+    manifest: platform.AssetTree,
     missing: List[launcher.ManifestFile],
     next: u64,
     part: Option[Part],
@@ -38,7 +34,7 @@ type AssetOrder: send =
 type AssetReadOrder: send = ReadFront(u64, Bytes, String, String) | InvalidateAssets
 
 type AssetReadCache {
-    manifests: Map[Inline[u8, 32], Manifest],
+    manifests: Map[Inline[u8, 32], platform.AssetTree],
     files: Map[(Inline[u8, 32], String), Bytes],
     file_bytes: u64,
 }
@@ -61,8 +57,6 @@ const ASSET_REPLY_BYTES: u64 = 262144
 
 const COPY_BYTES: u64 = 262144
 
-const GENERATION_DOMAIN: String = "hirsel.assets.generation\x00"
-
 fn disk_error(what: String, e: IoError) -> String {
     let why = match e {
         NotFound => "not found",
@@ -73,54 +67,6 @@ fn disk_error(what: String, e: IoError) -> String {
         Other(code) => "os error \(code)",
     }
     "\(what): \(why)"
-}
-
-fn encode_manifest(m: Manifest) -> Result[Bytes, String] {
-    let mut out = clone(string.as_bytes(GENERATION_DOMAIN))
-    std.codec.put_u32(mut out, int.narrow(list.len(m.roots)))
-    for root in m.roots {
-        std.codec.put_string(mut out, root) ?=> |_| "an asset directory name is too long"
-    }
-    std.codec.put_u32(mut out, int.narrow(list.len(m.files)))
-    for f in m.files {
-        std.codec.put_string(mut out, f.path) ?=> |_| "an asset file name is too long"
-        list.append(mut out, f.digest)
-        std.codec.put_u64(mut out, f.len)
-    }
-    Ok(take out)
-}
-
-fn decode_manifest(raw: Bytes) -> Option[Manifest] {
-    let mut at = string.byte_len(GENERATION_DOMAIN)
-    let mut m = Manifest(roots: list.new(), files: list.new())
-    for _ in 0u32 .. result.ok(std.codec.take_u32(raw, mut at))? {
-        list.push(mut m.roots, result.ok(std.codec.take_string(raw, mut at))?)
-    }
-    for _ in 0u32 .. result.ok(std.codec.take_u32(raw, mut at))? {
-        let path = result.ok(std.codec.take_string(raw, mut at))?
-        if list.len(raw) - at < 32 {
-            return None
-        }
-        let digest = clone(list.slice(raw, at, at + 32))
-        at += 32
-        let len = result.ok(std.codec.take_u64(raw, mut at))?
-        list.push(mut m.files, launcher.ManifestFile(path: take path, digest: take digest, len))
-    }
-    Some(take m)
-}
-
-fn generation_path(digest: Inline[u8, 32]) -> String {
-    "generations/\(sha256.hex_of(digest))"
-}
-
-fn read_manifest(root: Dir, digest: Inline[u8, 32]) -> Option[Manifest] waits {
-    let mut raw: Bytes = list.new()
-    let path = "\(generation_path(digest))/manifest"
-    if result.is_err(std.file.read_bounded(root, mut raw, path, launcher.MAX_FRAME))
-        || sha256.hash(raw) != digest {
-        return None
-    }
-    decode_manifest(raw)
 }
 
 fn same_digest(digest: Inline[u8, 32], raw: Bytes) -> bool noalloc {
@@ -157,10 +103,10 @@ fn copy_checked(
 }
 
 fn whole(root: Dir, digest: Inline[u8, 32], mut buffer: Bytes) -> bool waits {
-    let Some(m) = read_manifest(root, digest) else {
+    let Some(m) = platform.read_asset_tree(root, digest) else {
         return false
     }
-    let gen_dir = generation_path(digest)
+    let gen_dir = platform.asset_tree_path(digest)
     let sealed = if let Ok(Stat(kind: File, ..)) = host.stat(root, "\(gen_dir)/.sealed") {
         true
     } else {
@@ -191,7 +137,7 @@ fn whole(root: Dir, digest: Inline[u8, 32], mut buffer: Bytes) -> bool waits {
 }
 
 // Every directory the tree needs, parents first.
-fn directories(m: Manifest) -> List[String] {
+fn directories(m: platform.AssetTree) -> List[String] {
     let mut seen: std.set.Set[String] = std.set.new()
     let mut dirs: List[String] = ["tree"]
     let note = scoped fn(path: String) {
@@ -232,7 +178,7 @@ fn flush_synced_files(mut pending: List[(HostFile, String)]) -> Result[(), Strin
 fn build_tree(
     root: Dir,
     stage: String,
-    m: Manifest,
+    m: platform.AssetTree,
     raw: Bytes,
     mut buffer: Bytes,
 ) -> Result[(), String] waits {
@@ -308,11 +254,11 @@ fn build_tree(
 fn publish_generation(
     root: Dir,
     a: launcher.Attempt,
-    m: Manifest,
+    m: platform.AssetTree,
 ) -> Result[Inline[u8, 32], String] waits {
-    let raw = encode_manifest(m)?
+    let raw = platform.encode_asset_tree(m)?
     let digest = sha256.hash(raw)
-    let path = generation_path(digest)
+    let path = platform.asset_tree_path(digest)
     let mut buffer: Bytes = list.with_capacity(COPY_BYTES)
     if result.is_ok(host.stat(root, path)) {
         if whole(root, digest, mut buffer) {
@@ -354,7 +300,7 @@ fn visible_blobs(
 ) -> Result[std.set.Set[Bytes], String] waits {
     let mut seen: std.set.Set[Bytes] = std.set.new()
     for digest in reuse.generations {
-        let Some(m) = read_manifest(root, digest) else {
+        let Some(m) = platform.read_asset_tree(root, digest) else {
             return Error("held generation unavailable")
         }
         for f in m.files {
@@ -421,7 +367,7 @@ fn missing_files(
 fn begin_upload(
     mut s: Assets,
     a: launcher.Attempt,
-    take m: Manifest,
+    take m: platform.AssetTree,
     reuse: Option[launcher.ClassAssetReuse],
     mut out: List[launcher.Event],
 ) -> Result[(), String] waits {
@@ -549,7 +495,7 @@ fn front_asset(root: Dir, generation: Bytes, declared: String, path: String) -> 
     for i in 0 .. 32u64 {
         digest[i] = generation[i]
     }
-    let Some(m) = read_manifest(root, digest) else {
+    let Some(m) = platform.read_asset_tree(root, digest) else {
         return take body
     }
     if !list.contains(m.roots, declared) {
@@ -558,7 +504,7 @@ fn front_asset(root: Dir, generation: Bytes, declared: String, path: String) -> 
     let name = "\(declared)/\(path)"
     for f in m.files {
         if f.path == name {
-            let held = "\(generation_path(digest))/tree/\(name)"
+            let held = "\(platform.asset_tree_path(digest))/tree/\(name)"
             if f.len > ASSET_REPLY_BYTES
                 || result.is_err(std.file.read_bounded(root, mut body, held, f.len))
                 || !same_digest(sha256.hash(body), f.digest) {
@@ -614,7 +560,13 @@ fn asset_request(mut s: Assets, take request: launcher.Request) -> List[launcher
             reuse,
         ) => (
             a,
-            begin_upload(mut s, a, Manifest(roots: take roots, files: take files), reuse, mut out),
+            begin_upload(
+                mut s,
+                a,
+                platform.AssetTree(roots: take roots, files: take files),
+                reuse,
+                mut out,
+            ),
         ),
         StageAssetsData(a, chunk) => (a, upload_data(mut s, a, chunk, mut out)),
         StageAssetsEnd(a) => (a, end_upload(mut s, a, mut out)),
@@ -687,6 +639,7 @@ fn asset_request(mut s: Assets, take request: launcher.Request) -> List[launcher
             | launcher.OutputFront(..)
             | launcher.CheckSite(..)
             | launcher.BrowserReply(..)
+            | launcher.PublishAdmission(..)
             | launcher.PlacesWithdrawn(..) => return take out,
     }
     if let Error(take why) = outcome {
@@ -733,14 +686,14 @@ fn sort_roots(root: Dir, roots: List[Bytes]) -> Result[List[Bytes], String] wait
         let Some(digest) = digest_of(raw) else {
             return Error("a collection root is not a digest")
         }
-        match host.stat(root, generation_path(digest)) {
-            Ok(_) => if option.is_none(read_manifest(root, digest)) {
-                return Error("cannot read the manifest of `\(generation_path(digest))`")
+        match host.stat(root, platform.asset_tree_path(digest)) {
+            Ok(_) => if option.is_none(platform.read_asset_tree(root, digest)) {
+                return Error("cannot read the manifest of `\(platform.asset_tree_path(digest))`")
             },
             Error(e) => if let NotFound = e {
                 list.push(mut rest, clone(raw))
             } else {
-                return Error(disk_error("inspect `\(generation_path(digest))`", e))
+                return Error(disk_error("inspect `\(platform.asset_tree_path(digest))`", e))
             },
         }
     }
@@ -789,7 +742,7 @@ fn sweep_files(s: Assets, kept: List[Bytes]) -> Result[u64, String] waits {
             list.push(mut trees, clone(entry.name))
             continue
         }
-        let Some(m) = read_manifest(s.root, digest) else {
+        let Some(m) = platform.read_asset_tree(s.root, digest) else {
             return Error("cannot read the manifest of `generations/\(entry.name)`")
         }
         for f in m.files {
@@ -864,7 +817,7 @@ fn front_asset_cached(
     let m = match map.get(cache.manifests, digest) {
         Some(found) => clone(found),
         None => {
-            let Some(take loaded) = read_manifest(root, digest) else {
+            let Some(take loaded) = platform.read_asset_tree(root, digest) else {
                 return take body
             }
             if map.len(cache.manifests) >= ASSET_MANIFEST_CACHE_MAX {
@@ -879,7 +832,7 @@ fn front_asset_cached(
     }
     for f in m.files {
         if f.path == name {
-            let held = "\(generation_path(digest))/tree/\(name)"
+            let held = "\(platform.asset_tree_path(digest))/tree/\(name)"
             if f.len > ASSET_REPLY_BYTES
                 || result.is_err(std.file.read_bounded(root, mut body, held, f.len))
                 || !same_digest(sha256.hash(body), f.digest) {

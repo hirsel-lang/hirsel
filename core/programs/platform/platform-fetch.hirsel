@@ -56,6 +56,8 @@ pub type PublishFailed: send =
     | Unreadable(launcher.Wanted)
     | Mismatched(launcher.Wanted)
     | Bucket(launcher.Wanted, s3.Error)
+    | NoSiteFiles
+    | RecordRefused(s3.Error)
 
 fn store_directory(w: launcher.Wanted) -> Option[String] {
     match w {
@@ -70,14 +72,28 @@ fn store_directory(w: launcher.Wanted) -> Option[String] {
     }
 }
 
-pub fn code_recipe_key(hash: Bytes) -> Option[String] {
+fn named_object_key(kind: String, hash: Bytes) -> Option[String] {
     if list.len(hash) != 32u64 {
         return None
     }
-    let mut k = string.with_capacity(80u64)
-    string.push(mut k, "objects/recipe/")
+    let mut k = string.with_capacity(88u64)
+    string.push(mut k, "objects/\(kind)/")
     std.hex.encode_to(mut k, hash)
     Some(k)
+}
+
+pub fn code_recipe_key(hash: Bytes) -> Option[String] {
+    named_object_key("recipe", hash)
+}
+
+/// The key of a site file, named by the SHA-256 of its bytes.
+pub fn site_file_key(hash: Bytes) -> Option[String] {
+    named_object_key("asset", hash)
+}
+
+/// The key of a signed admission record, named by the SHA-256 of its bytes.
+pub fn admission_record_key(hash: Bytes) -> Option[String] {
+    named_object_key("admission", hash)
 }
 
 fn object_hash(w: launcher.Wanted) -> Bytes {
@@ -209,4 +225,148 @@ pub fn publish_closure(
         }
     }
     put_object(mut c, code, recipe, job.head.recipe_len, recipe_key, deadline_ns)
+}
+
+const SITE_READER_BYTES: u64 = 262144
+
+type SiteReader: send {
+    file: HostFile,
+    reads: Receiver[s3.PutRead],
+}
+
+fn serve_site_file(take job: SiteReader) waits {
+    let SiteReader(file: take opened, reads: take reads) = take job
+    let mut file = take opened
+    while let Ok(take asked) = channel.receive(reads) {
+        let s3.PutRead(offset, length, reply: take reply) = take asked
+        let mut block: Bytes = list.with_capacity(order.min(length, s3.PUT_READ_BYTES))
+        let answer: Result[Bytes, ()] = match host.read_at(mut file, offset, mut block) {
+            Ok(_) => {
+                list.truncate(mut block, length)
+                Ok(take block)
+            },
+            Error(_) => Error(()),
+        }
+        if let Error(_) = channel.try_send(reply, take answer) {
+            break
+        }
+    }
+}
+
+// The client reads the file again while it sends, and refuses a body that differs from this sum.
+fn site_file_sum(mut file: HostFile, f: launcher.ManifestFile) -> Result[u32, PublishFailed] waits {
+    let mut hash = std.sha256.start()
+    let mut crc = 0u32
+    let mut at = 0u64
+    let mut block: Bytes = list.with_capacity(s3.PUT_READ_BYTES)
+    loop {
+        list.clear(mut block)
+        let n = host.read_at(mut file, at, mut block)
+            ?=> |_| Unreadable(AssetBlobKey(clone(f.digest)))
+        if n == 0 {
+            break
+        }
+        at += n
+        std.sha256.add(mut hash, block, 0, n)
+        crc = crc32c.update(crc, block)
+    }
+    if at != f.len || bytebuf.view_inline(std.sha256.finish(hash), 0, 32) != f.digest {
+        return Error(Mismatched(AssetBlobKey(clone(f.digest))))
+    }
+    Ok(crc)
+}
+
+fn put_site_file(
+    mut c: s3.Client,
+    tasks: Tasks,
+    assets: Dir,
+    path: String,
+    f: launcher.ManifestFile,
+    key: String,
+    deadline_ns: u64,
+) -> Result[(), PublishFailed] waits {
+    let mut file = host.open(assets, path, Read) ?=> |_| Unreadable(AssetBlobKey(clone(f.digest)))
+    let crc = site_file_sum(mut file, f)?
+    let (to, from): (Sender[s3.PutRead], Receiver[s3.PutRead]) = channel.new(1)
+    let reader = task.spawn(
+        tasks,
+        bytes SITE_READER_BYTES,
+        SiteReader(file: take file, reads: take from),
+        serve_site_file,
+    )
+    let source = s3.PutSource(length: f.len, crc32c: crc, reads: take to)
+    let put = s3.store_no_clobber_source(mut c, key, take source, deadline_ns)
+    let _ = task.join(take reader)
+    match put {
+        Ok(_) => Ok(()),
+        Error(e) => Error(Bucket(AssetBlobKey(clone(f.digest)), clone(e))),
+    }
+}
+
+/// Copies the files of a staged asset generation that the bucket does not hold yet, in pieces.
+pub fn publish_site(
+    mut c: s3.Client,
+    tasks: Tasks,
+    assets: Dir,
+    files: launcher.SiteFiles,
+    deadline_ns: u64,
+) -> Result[(), PublishFailed] waits {
+    let Some(tree) = read_asset_tree(assets, files.generation) else {
+        return Error(NoSiteFiles)
+    }
+    let mut done: std.set.Set[Bytes] = std.set.new()
+    for f in tree.files {
+        if !std.set.insert(mut done, clone(f.digest)) {
+            continue
+        }
+        let wanted: launcher.Wanted = AssetBlobKey(clone(f.digest))
+        let Some(key) = site_file_key(f.digest) else {
+            return Error(Unpublishable(take wanted))
+        }
+        if !present(c, wanted, key, deadline_ns)? {
+            let path = "\(asset_tree_path(files.generation))/tree/\(f.path)"
+            put_site_file(mut c, tasks, assets, path, f, key, deadline_ns)?
+        }
+    }
+    Ok(())
+}
+
+/// Publishes the release's code and then its site files.
+pub fn publish_release(
+    mut c: s3.Client,
+    tasks: Tasks,
+    code: Dir,
+    assets: Dir,
+    job: launcher.CodeJob,
+    deadline_ns: u64,
+) -> Result[(), PublishFailed] waits {
+    publish_closure(mut c, code, job, deadline_ns)?
+    match job.files {
+        Some(files) => publish_site(mut c, tasks, assets, files, deadline_ns),
+        None => Ok(()),
+    }
+}
+
+pub fn record_publish_lanes(record: Bytes) -> s3.LaneConfig {
+    s3.LaneConfig(requested_lanes: 1u64, lane_bytes: 1048576u64 + list.len(record))
+}
+
+pub fn publish_admission(
+    mut c: s3.Client,
+    record: Bytes,
+    deadline_ns: u64,
+) -> Result[(), PublishFailed] waits {
+    let key = option
+        .unwrap(admission_record_key(bytebuf.view_inline(std.sha256.hash(record), 0, 32)))
+    match s3.stat(s3.opener(c), key, Latest, deadline_ns) {
+        Ok(_) => return Ok(()),
+        Error(e) => if let NotFound | Fatal(Status(403u16, _)) = e {} else {
+            return Error(RecordRefused(clone(e)))
+        },
+    }
+    let (put, _) = s3.store_no_clobber(mut c, key, clone(record), deadline_ns)
+    match put {
+        Ok(_) => Ok(()),
+        Error(e) => Error(RecordRefused(clone(e))),
+    }
 }
