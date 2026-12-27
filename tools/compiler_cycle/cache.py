@@ -365,19 +365,23 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
     if guess is not None:
         try:
             _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
+            shells = link_shells(cli, root)
         except Refused as exc:
-            if "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
+            # Either the seed refuses these shells, or it takes them and the CLI it stages refuses its own.
+            if not any(why in str(exc) for why in ("invalid --tasks-shell: standalone.read_shell refused",
+                                                   "invalid Tasks shell")):
                 raise
             # These shells have another ABI. A CLI staged without shells cannot build the linker's driver, which
             # needs a Tasks shell; the seed has its own.
             shutil.rmtree(dest, ignore_errors=True)
             guess = link_shells(seed, root)
             _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
-    if guess is None:
+            shells = link_shells(cli, root)
+    else:
         shutil.rmtree(dest, ignore_errors=True)
         _stage_from_seed(dest, root=root, seed=seed)
+        shells = link_shells(cli, root)
     first = sha256_bytes(cli.read_bytes())
-    shells = link_shells(cli, root)
     stage_hirsel(dest, root=root, seed=cli, **shells, **remote)
     if (shells != guess or sha256_bytes(cli.read_bytes()) != first) and link_shells(cli, root) != shells:
         raise Refused("the staged compiler does not link the shells it was staged with")
