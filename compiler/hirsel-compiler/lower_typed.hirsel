@@ -3486,6 +3486,178 @@ fn typed_input(
     )
 }
 
+// Whether the storage at address `id` is outside this body's frame: caller memory a parameter in
+// `kept` points at, or memory behind an owner or a sequence. Storage a read may copy is not.
+fn typed_outside_frame(
+    m: source.syntax.Module,
+    c: check.Checked,
+    native: closed.NativeBody,
+    kept: List[u32],
+    id: u32,
+) -> bool {
+    let f = view native.body
+    let addr = view f.addresses[int.widen(id)]
+    let root: u64 = int.widen(addr.base_id)
+    let mut outside = false
+    let mut t = types.NO_TYPE
+    if addr.base_kind == 2 {
+        outside = typed_outside_frame(m, c, native, kept, addr.base_id)
+        t = typed_type(native.rows, f.addresses[root].ty)
+    } else if addr.base_kind == 1 {
+        let PointerVal(row) = f.values[root] else {
+            return false
+        }
+        t = native.rows[int.widen(row)]
+        outside = list.contains(kept, addr.base_id)
+        if !outside {
+            if let Some(from) = typed_address_of(f, addr.base_id) {
+                outside = typed_outside_frame(m, c, native, kept, from)
+            }
+        }
+    } else {
+        t = typed_type(native.rows, f.slots[root])
+    }
+    let mut through = false
+    for step in addr.steps {
+        if t == types.NO_TYPE || compact(c, t) {
+            return false
+        }
+        match step {
+            FieldStep(_) | VariantFieldStep(..) => {
+                let (arm, index) = match step {
+                    FieldStep(index) => (0u32, index),
+                    VariantFieldStep(arm, index) => (arm, index),
+                    source.closed_ops.DerefStep
+                        | source.closed_ops.IndexStep(..)
+                        | source.closed_ops.ElemStep(..)
+                        | source.closed_ops.OffsetStep(..)
+                        | source.closed_ops.HeaderStep(..) => return false,
+                }
+                while types.held(c.tys, t) != types.NO_TYPE {
+                    t = types.held(c.tys, t)
+                    outside = true
+                }
+                if compact(c, t)
+                    || t == types.EXIT
+                    || types.inline_parts(c.tys, t) != None
+                    || resource_of(m, c, t) != None {
+                    return false
+                }
+                let fields = types.payload(m, c.tys, c.field_ty, t, arm)
+                if int.widen(index) >= list.len(fields) {
+                    return false
+                }
+                t = fields[int.widen(index)]
+            },
+            DerefStep => {
+                if types.held(c.tys, t) == types.NO_TYPE {
+                    through = true
+                } else {
+                    while types.held(c.tys, t) != types.NO_TYPE {
+                        t = types.held(c.tys, t)
+                    }
+                    outside = true
+                }
+            },
+            IndexStep(_) | ElemStep(_) => {
+                if through {
+                    let Some(el) = list_element(c, t) else {
+                        return false
+                    }
+                    if index_packed(m, c, t, el) {
+                        return false
+                    }
+                    t = el
+                    outside = true
+                    through = false
+                } else {
+                    let Some((el, _)) = types.inline_parts(c.tys, t) else {
+                        return false
+                    }
+                    t = el
+                }
+            },
+            OffsetStep(_) | HeaderStep(_) => return false,
+        }
+    }
+    outside && !through
+}
+
+fn typed_address_of(f: source.closed_ops.TypedBody, value: u32) -> Option[u32] {
+    for b in f.blocks {
+        for inst in b.insts {
+            if let Address(dst, id) = inst && dst == value {
+                return Some(id)
+            }
+        }
+    }
+    None
+}
+
+// Whether a view this body returns can point into its frame. An inline array lent where the
+// caller or an owner keeps it needs no copy, but a callee's view may name an argument made here.
+// `native.functions` always lists `index`, the body itself, so only a call to it counts.
+fn typed_lends_frame(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+    native: closed.NativeBody,
+    index: u64,
+    kept: List[u32],
+) -> bool {
+    for target in native.functions {
+        let at: u64 = int.widen(target)
+        if at != index && !list.is_empty(lent_arrays(mut p, at)) {
+            return true
+        }
+    }
+    for b in native.body.blocks {
+        for inst in b.insts {
+            let Call(callee, site, args, _, _) = inst else {
+                continue
+            }
+            match callee {
+                DirectCall(row) => {
+                    if int.widen(native.functions[int.widen(row)]) == index {
+                        return true
+                    }
+                },
+                IndirectCall(_) | ClosureCall(_) => return true,
+                PrimitiveCall(code, _) => {
+                    if code == closed.NATIVE_APPLY {
+                        return true
+                    }
+                    if code != closed.NATIVE_MEMBER {
+                        continue
+                    }
+                    let kind = c.kind[int.widen(site)]
+                    if kind == check.CALL_VALUE
+                        || kind == check.FUNCTION && int.widen(c.target[int.widen(site)]) == index {
+                        return true
+                    }
+                    if kind != check.INLINE_VIEW && kind != check.INLINE_AS_LIST {
+                        continue
+                    }
+                    if list.is_empty(args) || !args[0].is_place {
+                        return true
+                    }
+                    let t = typed_type(native.rows, native.body.addresses[int.widen(args[0].id)].ty)
+                    let Some((el, _)) = types.inline_parts(c.tys, t) else {
+                        return true
+                    }
+                    // A short array is passed by its words, and a list of wider elements is repacked.
+                    if words(m, c, t) <= 1
+                        || inline_stride(m, c, el) != element_size(m, c, el)
+                        || !typed_outside_frame(m, c, native, kept, args[0].id) {
+                        return true
+                    }
+                },
+            }
+        }
+    }
+    false
+}
+
 fn typed_function(
     m: source.syntax.Module,
     c: check.Checked,
@@ -3518,6 +3690,8 @@ fn typed_function(
     }
     let mut inputs: List[ir.ValueId] = ir.empty_list()
     let mut headers: Map[u32, ir.ValueId] = map.new()
+    let own = list.len(sig.params) - list.len(from.captures)
+    let mut kept: List[u32] = ir.empty_list()
     let mut output: Option[ir.ValueId] = None
     if list.len(params) > arity {
         let ptr = if l.view_ptr && list.is_empty(l.exits) {
@@ -3554,6 +3728,9 @@ fn typed_function(
             one(local_words(mut l, id, 0, 1))
         } else if let PointerVal(_) = native.body.values[int.widen(param)] {
             if let Some(ptr) = backing_addr(binding(l, id)) {
+                if sig.modes[k] != source.syntax.TAKE && k < own {
+                    ir.push(mut kept, param)
+                }
                 ptr
             } else if let Some(slot) = local_slot(l, id) {
                 slot_addr(mut l, slot)
@@ -3576,6 +3753,11 @@ fn typed_function(
             one(local_words(mut l, id, 0, 1))
         }
         ir.push(mut inputs, word)
+    }
+    if list.is_empty(l.exits)
+        && !list.is_empty(l.inline_loans)
+        && !typed_lends_frame(m, c, mut l.program, native, index, kept) {
+        l.inline_loans = ir.empty_list()
     }
     let mut transferred: List[(u64, u64)] = ir.empty_list()
     let mut outside = list.len(l.scope)
