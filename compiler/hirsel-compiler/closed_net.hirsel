@@ -13,6 +13,9 @@ type NetResult: plain + key =
     | Unparked
     | Due
     | Addressed
+    | EffectiveOptions
+    | SocketInfo
+    | DenialCounts
 
 const TLS_FAILURE: u32 = 8
 
@@ -20,6 +23,15 @@ fn net_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[(u1
     let (q, n) = check.intrinsic_member(m, f)?
     match (check.token_text(m, q), check.token_text(m, n)) {
         ("host", "connect") => Some((19, Opened)),
+        ("host", "connect_with") => Some((86, Opened)),
+        ("host", "tcp_set_option") => Some((88, Opened)),
+        ("host", "tcp_quick_ack") => Some((89, Opened)),
+        ("net", "tcp_options") => Some((90, EffectiveOptions)),
+        ("net", "info") => Some((91, SocketInfo)),
+        ("net", "read_info") => Some((92, SocketInfo)),
+        ("net", "write_info") => Some((93, SocketInfo)),
+        ("net", "denials") => Some((173, DenialCounts)),
+        ("net", "listener_addr") => Some((316, Addressed)),
         ("host", "listen") => Some((20, Accepted)),
         ("host", "accept") => Some((21, Accepted)),
         ("host", "recv_bounded") => Some((22, Opened)),
@@ -29,6 +41,7 @@ fn net_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[(u1
         ("net", "permits_connect") => Some((243, Permitted)),
         ("host", "resolve") => Some((40, Opened)),
         ("host", "connect_unix") => Some((106, Opened)),
+        ("host", "listen_unix") | ("host", "listen_unix_raw") => Some((107, Opened)),
         ("host", "accept_unix") => Some((108, Opened)),
         ("host", "accept_unix_raw") => Some((108, Opened)),
         ("host", "recv_ready") => Some((117, Opened)),
@@ -531,9 +544,34 @@ fn store_endpoint(
     ty: u32,
     out: HostOutcome,
 ) -> Result[(), Issue] {
-    let ip = field_place(c, ids, mut w, at, 0, 0, layout_fields(m, c, ty, 0)[0])?
     // The provider answers the family, both words and the port last.
-    let (family, hi, lo, port) = (out.extra + 1, out.extra + 2, out.extra + 3, out.extra + 4)
+    endpoint_reply(
+        m,
+        c,
+        ids,
+        mut w,
+        at,
+        ty,
+        out.extra + 1,
+        out.extra + 2,
+        out.extra + 3,
+        out.extra + 4,
+    )
+}
+
+fn endpoint_reply(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    family: u32,
+    hi: u32,
+    lo: u32,
+    port: u32,
+) -> Result[(), Issue] {
+    let ip = field_place(c, ids, mut w, at, 0, 0, layout_fields(m, c, ty, 0)[0])?
     let short = block(mut w)
     let wide = block(mut w)
     let done = block(mut w)
@@ -663,6 +701,263 @@ fn store_halves(
     Ok(())
 }
 
+// The TCP update selector splits Keepalive into disabled and enabled.
+// Read only the active payload. Unused provider words must be zero.
+fn tcp_update_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    mut row: List[(u64, u32)],
+) -> Result[(), Issue] {
+    let first = check.low(args)
+    let socket = m.args[first]
+    let input = host_input(m, c, ids, mut w, socket)?
+    let update = m.args[first + 1].value
+    let ty = operand_type(c, ids, update)
+    let at = operand(m, c, ids, mut w, update)?
+    metered_step(mut w)
+    host_words(m, c, ids, mut w, input, operand_type(c, ids, socket.value), mut row)?
+    let tag = selector(mut w, at)?
+    let zero = literal(mut w, types.U64, 0)?
+    let mut words: List[u32] = ir.empty_list()
+    let mut arms: List[(u32, u32)] = ir.empty_list()
+    for arm in 0u32 .. 5 {
+        ir.push(mut arms, (arm, block(mut w)))
+        if arm < 4 {
+            let word = slot(mut w, types.U64)?
+            write(mut w, word, zero)
+            ir.push(mut words, word)
+        }
+    }
+    let done = block(mut w)
+    switch_to(mut w, tag, ir.slice_list(arms, 0, 4), arms[4].1)
+    for (arm, target) in arms {
+        start(mut w, target, 0)
+        let code = if arm > 2 {
+            arm + 1
+        } else {
+            arm
+        }
+        let op = literal(mut w, types.U64, int.widen(code))?
+        write(mut w, words[0], op)
+        if arm == 0 {
+            let field = field_place(c, ids, mut w, at, arm, 0, types.BOOL)?
+            let enabled = read(mut w, field, types.BOOL)?
+            flag_bit(mut w, words[1], enabled, 1)?
+        } else if arm == 2 {
+            let opt = layout_fields(m, c, ty, arm)[0]
+            let types.OptionOf(ka) = c.tys[int.widen(opt)] else {
+                return Error(Layout(opt))
+            }
+            let field = field_place(c, ids, mut w, at, arm, 0, opt)?
+            let present = selector(mut w, field)?
+            let one = literal(mut w, types.U32, 1)?
+            let enabled = binary(mut w, source.syntax.EQ, types.U32, present, one)?
+            let yes = block(mut w)
+            split(mut w, enabled, yes, done)
+            start(mut w, yes, 0)
+            let on = literal(mut w, types.U64, 3)?
+            write(mut w, words[0], on)
+            let payload = field_place(c, ids, mut w, field, 1, 0, ka)?
+            for k in 0u32 .. 3 {
+                let part = field_place(c, ids, mut w, payload, 0, k, types.U32)?
+                let value = read(mut w, part, types.U32)?
+                let word = widen_unsigned(mut w, value, types.U32, types.U64)?
+                write(mut w, words[int.widen(k) + 1], word)
+            }
+        } else if arm > 2 {
+            let field = field_place(c, ids, mut w, at, arm, 0, types.U32)?
+            let value = read(mut w, field, types.U32)?
+            let word = widen_unsigned(mut w, value, types.U32, types.U64)?
+            write(mut w, words[1], word)
+        }
+        jump(mut w, done)
+    }
+    start(mut w, done, 0)
+    for word in words {
+        ir.push(mut row, (HOST_WORD, read(mut w, word, types.U64)?))
+    }
+    Ok(())
+}
+
+// The socket readback blocks carry only integers, booleans and fieldless
+// cases. In particular a returned timestamp configuration contains no Clock.
+fn net_scalar(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    word: u32,
+) -> Result[(), Issue] {
+    if ty == types.U64 {
+        write(mut w, at, word)
+    } else if ty == types.BOOL {
+        let zero = literal(mut w, types.U64, 0)?
+        let yes = binary(mut w, source.syntax.NE, types.U64, word, zero)?
+        write(mut w, at, yes)
+    } else if ty == types.U32 {
+        let (v, _) = try_narrow(mut w, word, ty)?
+        write(mut w, at, v)
+    } else if let types.SumOf(_) = c.tys[int.widen(ty)] {
+        let (tag, _) = try_narrow(mut w, word, types.U32)?
+        set_word_case(mut w, at, tag, case_count(m, c, ty))
+    } else {
+        return Error(Layout(ty))
+    }
+    Ok(())
+}
+
+fn net_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    from: u32,
+    words: List[u32],
+) -> Result[(), Issue] {
+    let fields = layout_fields(m, c, ty, 0)
+    for k in 0u64 .. list.len(words) {
+        let part = fields[int.widen(from) + k]
+        let field = field_place(c, ids, mut w, at, 0, from + ir.narrow(k), part)?
+        net_scalar(m, c, mut w, field, part, words[k])?
+    }
+    Ok(())
+}
+
+// Begin the Some arm and return its payload place, type and join block.
+fn net_optional(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    index: u32,
+    present: u32,
+) -> Result[(u32, u32, u32), Issue] {
+    let opt = layout_fields(m, c, ty, 0)[int.widen(index)]
+    let types.OptionOf(part) = c.tys[int.widen(opt)] else {
+        return Error(Layout(opt))
+    }
+    let field = field_place(c, ids, mut w, at, 0, index, opt)?
+    let zero = literal(mut w, types.U64, 0)?
+    let has = binary(mut w, source.syntax.NE, types.U64, present, zero)?
+    let some = block(mut w)
+    let none = block(mut w)
+    let done = block(mut w)
+    split(mut w, has, some, none)
+    start(mut w, none, 0)
+    set_case(mut w, field, 0)
+    jump(mut w, done)
+    start(mut w, some, 0)
+    set_case(mut w, field, 1)
+    let value = field_place(c, ids, mut w, field, 1, 0, part)?
+    Ok((value, part, done))
+}
+
+fn effective_options_reply(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    base: u32,
+) -> Result[(), Issue] {
+    let mut flags: List[u32] = ir.empty_list()
+    for bit in 0u64 .. 10 {
+        ir.push(mut flags, receipt_bits(mut w, base, bit, 1)?)
+    }
+    net_fields(m, c, ids, mut w, at, ty, 0, [flags[0], flags[1]])?
+    // Timeout and low-water mark precede both requested/actual buffer pairs.
+    let mut values: List[u32] = ir.empty_list()
+    for i in [3u32, 1u32, 2u32, 4u32, 5u32] {
+        for shift in [0u64, 32u64] {
+            ir.push(mut values, receipt_bits(mut w, base + i, shift, 0xffffffff)?)
+        }
+    }
+    net_fields(m, c, ids, mut w, at, ty, 3, ir.slice_list(values, 0, 7))?
+    let (ka, ka_ty, after_ka) = net_optional(m, c, ids, mut w, at, ty, 2, flags[2])?
+    net_fields(m, c, ids, mut w, ka, ka_ty, 0, ir.slice_list(values, 7, 10))?
+    jump_to(mut w, after_ka)
+    let (stamp, stamp_ty, done) = net_optional(m, c, ids, mut w, at, ty, 10, flags[3])?
+    net_fields(m, c, ids, mut w, stamp, stamp_ty, 0, [flags[4]])?
+    let mask_ty = layout_fields(m, c, stamp_ty, 0)[1]
+    let mask = field_place(c, ids, mut w, stamp, 0, 1, mask_ty)?
+    net_fields(m, c, ids, mut w, mask, mask_ty, 0, ir.slice_list(flags, 5, 10))?
+    jump_to(mut w, done)
+    Ok(())
+}
+
+// TcpInfoAbi has a state byte followed by presence bits. Bit 18 is the
+// application-limited value itself, whose presence is bit 17.
+fn tcp_info_reply(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    base: u32,
+) -> Result[(), Issue] {
+    let state = receipt_bits(mut w, base, 0, 255)?
+    let mut values: List[u32] = [state]
+    for i in 1u32 ..= 12 {
+        if i == 12 {
+            ir.push(mut values, receipt_bits(mut w, base, 18, 1)?)
+        }
+        if i <= 3 || i == 5 || i == 12 {
+            for shift in [0u64, 32u64] {
+                ir.push(mut values, receipt_bits(mut w, base + i, shift, 0xffffffff)?)
+            }
+        } else {
+            ir.push(mut values, base + i)
+        }
+    }
+    net_fields(m, c, ids, mut w, at, ty, 0, ir.slice_list(values, 0, 3))?
+    net_fields(m, c, ids, mut w, at, ty, 4, ir.slice_list(values, 4, 8))?
+    let optional: List[u32] = [3, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+    for k in 0u64 .. list.len(optional) {
+        let i = optional[k]
+        let bit = if i >= 17 {
+            k + 9
+        } else {
+            k + 8
+        }
+        let present = receipt_bits(mut w, base, bit, 1)?
+        let (field, part, done) = net_optional(m, c, ids, mut w, at, ty, i, present)?
+        net_scalar(m, c, mut w, field, part, values[int.widen(i)])?
+        jump_to(mut w, done)
+    }
+    Ok(())
+}
+
+fn denial_counts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    base: u32,
+) -> Result[(), Issue] {
+    net_fields(m, c, ids, mut w, at, ty, 0, [base, base + 1, base + 2])?
+    let (miss, miss_ty, done) = net_optional(m, c, ids, mut w, at, ty, 3, base + 3)?
+    net_fields(m, c, ids, mut w, miss, miss_ty, 0, [base + 4])?
+    let addr_ty = layout_fields(m, c, miss_ty, 0)[1]
+    let addr = field_place(c, ids, mut w, miss, 0, 1, addr_ty)?
+    let (family, _) = try_narrow(mut w, base + 5, types.U8)?
+    let (port, _) = try_narrow(mut w, base + 8, types.U16)?
+    endpoint_reply(m, c, ids, mut w, addr, addr_ty, family, base + 6, base + 7, port)?
+    jump_to(mut w, done)
+    Ok(())
+}
+
 fn net_call(
     m: source.syntax.Module,
     c: check.Checked,
@@ -676,7 +971,11 @@ fn net_call(
 ) -> Result[u32, Issue] {
     let mark = list.len(w.owned_text)
     let mut row: List[(u64, u32)] = ir.empty_list()
-    host_arguments(m, c, ids, mut w, args, mut row)?
+    if host == 88 {
+        tcp_update_words(m, c, ids, mut w, args, mut row)?
+    } else {
+        host_arguments(m, c, ids, mut w, args, mut row)?
+    }
     let out = host_request(mut w, host, row)?
     release_text(mut w, mark)
     if shape == Due {
@@ -687,6 +986,18 @@ fn net_call(
         return binary(mut w, source.syntax.NE, types.U64, out.value, zero)
     }
     let (dst, layout_row) = result_slot(c, ids, mut w, ty, output)?
+    if shape == DenialCounts {
+        let ok = block(mut w)
+        let bad = block(mut w)
+        let zero = literal(mut w, types.U8, 0)?
+        let success = binary(mut w, source.syntax.EQ, types.U8, out.status, zero)?
+        split(mut w, success, ok, bad)
+        start(mut w, bad, 0)
+        raise(mut w, source.closed_ops.RaiseUnwrap(None))
+        start(mut w, ok, 0)
+        denial_counts(m, c, ids, mut w, dst, ty, out.extra + 1)?
+        return Ok(address_of(mut w, dst, layout_row))
+    }
     if shape == Halves {
         store_halves(m, c, ids, mut w, dst, ty, (out.value, out.extra))?
         return Ok(address_of(mut w, dst, layout_row))
@@ -726,6 +1037,13 @@ fn net_call(
     set_case(mut w, dst, 0)
     if shape == Accepted {
         accepted_socket(m, c, ids, mut w, dst, ok, out)?
+    } else if shape == SocketInfo || shape == EffectiveOptions {
+        let at = field_place(c, ids, mut w, dst, 0, 0, ok)?
+        if shape == SocketInfo {
+            tcp_info_reply(m, c, ids, mut w, at, ok, out.extra + 1)?
+        } else {
+            effective_options_reply(m, c, ids, mut w, at, ok, out.extra + 1)?
+        }
     } else if shape == Addressed {
         if !endpoint_type(m, c, ok) {
             return Error(Layout(ok))
