@@ -3,7 +3,7 @@
 Run `bash hirsel-perf/run --rows masked-occlusion` in a Linux x86-64 bundle with G++, GNU Make,
 AVX2 and FMA. Select one row with e.g. `--rows masked-occlusion/boxes-frame`. Each runs on one
 thread. The driver uses the `occlusion` module of
-[hirsel.ai/math3d](https://github.com/hirsel-lang/math3d/tree/404f01b9dcab5cc8722ccef0b3add0e45407a3c6)
+[hirsel.ai/math3d](https://github.com/hirsel-lang/math3d/tree/56fa8c6ed04e2020954e87d76961873510684d6a)
 at the content root in [its manifest](hirsel/hirsel.hdata).
 
 Each frame clears a 1920 × 1080 depth buffer, draws occluder triangles into it, and asks whether
