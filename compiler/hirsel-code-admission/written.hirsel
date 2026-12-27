@@ -334,7 +334,8 @@ fn partial_slots(
 }
 
 // The places a body must write before it reads them: those of its slots, which
-// `Places` names, and those of the result it builds in place, named here after them.
+// `Places` names, and those of the result it builds in place or reaches through a
+// pointer that it took to one of them, named here after them.
 // A place's bit says that all of it is written that no place below it names, so a
 // place is written once every bit in its `below` is set. A record whose every field
 // has its own name holds nothing else, and is `ready`.
@@ -342,9 +343,15 @@ type Unwritten {
     slots: u64,
     first: u64,
     paths: List[SlotNode],
+    roots: List[u64],
     ids: PathIndex[SlotNode],
-    // What each address names of the result, or nothing where the body has none.
+    // Those below a place that `Places` names.
+    under: Map[SlotNode, u64],
+    // What each address names through the result or such a pointer, or nothing where
+    // the body has neither.
     addresses: List[SlotPath],
+    // The place, plus one, that each value points to, or nothing where none does.
+    points: List[u32],
     shapes: List[u32],
     // A place with none below it has an empty row.
     below: List[List[PathBits]],
@@ -381,37 +388,110 @@ fn node_root(p: Places, u: Unwritten, k: u64) -> u64 {
     if k < u.first {
         p.roots[k]
     } else {
-        u.first
+        u.roots[k - u.first]
     }
 }
 
-// Names the places of the result that this body addresses.
-fn result_places(
+fn part_place(p: Places, mut u: Unwritten, parent: u64, step: PathStep) -> u64 {
+    let next = SlotAt(parent: parent, step: step)
+    let known = if parent < u.first {
+        let named = child_at(p.ids, p.paths, parent, next)
+        if option.is_some(named) {
+            named
+        } else if let Some(k) = map.get(u.under, next) {
+            Some(k)
+        } else {
+            None
+        }
+    } else if let Some(k) = child_at(u.ids, u.paths, parent - u.first, next) {
+        Some(u.first + k)
+    } else {
+        None
+    }
+    if let Some(k) = known {
+        return k
+    }
+    let k = list.len(u.paths)
+    let root = node_root(p, u, parent)
+    list.push(mut u.roots, root)
+    list.push(mut u.paths, next)
+    if parent < u.first {
+        map.insert(mut u.under, next, u.first + k)
+    } else {
+        add_child(mut u.ids, parent - u.first, next, k)
+    }
+    u.first + k
+}
+
+fn place_named(p: Places, u: Unwritten, address: u64) -> SlotPath {
+    let a = p.addresses[address].slot
+    if option.is_none(a.target) && option.is_none(a.deref) && !list.is_empty(u.addresses) {
+        return u.addresses[address]
+    }
+    a
+}
+
+// Names the places that this body addresses through the storage of its result, `to`,
+// or through a pointer that it took to one of its own places.
+fn pointed_places(
     raw: Bytes,
     b: LocalBody,
     p: Places,
+    to: Option[u32],
     mut u: Unwritten,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    let to = b.blocks[0].params.refs[0].id
-    charge(mut d, 40 * list.len(b.addresses) + 40)?
-    list.push(mut u.paths, SlotRoot(u.first))
+    let mut any = option.is_some(to)
+    if any {
+        list.push(mut u.roots, u.first)
+        list.push(mut u.paths, SlotRoot(u.first))
+    }
+    for inst in b.instructions {
+        if any {
+            break
+        }
+        any = inst.opcode == 18
+            && option.is_some(p.addresses[int.widen(inst.operands.refs[1].id)].slot.target)
+    }
+    if !any {
+        return Ok(())
+    }
+    let values = list.len(b.values)
+    charge(mut d, 40 * list.len(b.addresses) + 8 * values + 80)?
+    // The address, plus one, that each pointer was taken of.
+    let mut taken: List[u32] = list.with_capacity(values)
+    list.fill(mut taken, values, 0u32)
+    for inst in b.instructions {
+        if inst.opcode == 18 {
+            let r = view inst.operands.refs
+            taken[int.widen(r[0].id)] = r[1].id + 1
+        }
+    }
     for i in 0u64 .. list.len(b.addresses) {
         let base = view b.addresses[i].refs[0]
-        let mut node: Option[u64] = None
-        let mut deref: Option[u64] = None
-        let mut indexed = false
-        if base.kind == ValueRef && base.id == to {
-            node = Some(u.first)
-        } else if base.kind == AddressRef {
-            let prior = view u.addresses[int.widen(base.id)]
-            if let Some(target) = prior.target {
-                node = Some(target.node)
+        let mut from = SlotPath(target: None, deref: None, indexed: false)
+        if base.kind == AddressRef {
+            from = u.addresses[int.widen(base.id)]
+        } else if base.kind == ValueRef {
+            let v: u64 = int.widen(base.id)
+            if Some(base.id) == to {
+                from.target = Some(SlotTarget(node: u.first, empty: false, flag: false))
+            } else if taken[v] != 0 {
+                let at: u64 = int.widen(taken[v]) - 1
+                if at < i {
+                    let place = place_named(p, u, at)
+                    from.target = place.target
+                    from.indexed = place.indexed
+                } else {
+                    taken[v] = 0
+                }
             }
-            deref = prior.deref
-            indexed = prior.indexed
         }
-        if option.is_some(node) {
+        let mut node: Option[u64] = None
+        let mut deref = from.deref
+        let mut indexed = from.indexed
+        if let Some(target) = from.target {
+            node = Some(target.node)
             let mut at = base.end
             for _ in 0u64 .. number(raw, mut at)? {
                 let step = decode_path_step(raw, mut at)?
@@ -426,22 +506,9 @@ fn result_places(
                         indexed = true
                     },
                     StepField(_) | StepCase(_, _) | StepSeqWord(_) => {
-                        let Some(parent) = node else {
-                            continue
-                        }
-                        if indexed {
-                            continue
-                        }
-                        let next = SlotAt(parent: parent, step: step)
-                        let known = child_at(u.ids, u.paths, parent - u.first, next)
-                        node = if let Some(k) = known {
-                            Some(u.first + k)
-                        } else {
-                            let k = list.len(u.paths)
-                            charge(mut d, 64)?
-                            list.push(mut u.paths, next)
-                            add_child(mut u.ids, parent - u.first, next, k)
-                            Some(u.first + k)
+                        if let Some(parent) = node && !indexed {
+                            charge(mut d, 72)?
+                            node = Some(part_place(p, mut u, parent, step))
                         }
                     },
                 }
@@ -458,6 +525,15 @@ fn result_places(
             None
         }
         list.push(mut u.addresses, SlotPath(target: target, deref: deref, indexed: indexed))
+    }
+    for v in 0u64 .. values {
+        let mut node = 0u32
+        if taken[v] != 0 {
+            if let Some(target) = place_named(p, u, int.widen(taken[v]) - 1).target {
+                node = int.truncate(target.node + 1)
+            }
+        }
+        list.push(mut u.points, node)
     }
     Ok(())
 }
@@ -499,6 +575,34 @@ fn field_shape(raw: Bytes, p: Places, field: Span) -> Result[(u32, bool), Admiss
     Ok((0, false))
 }
 
+// A handle, a counted node or an inline array is a field of its own type, whose
+// storage is addressed as the record of that handle, node or array.
+fn addressed_shapes(
+    raw: Bytes,
+    b: LocalBody,
+    p: Places,
+    u: Unwritten,
+    count: u64,
+    mut seen: List[u32],
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    charge(mut d, 4 * count)?
+    list.fill(mut seen, count, 0u32)
+    for i in 0u64 .. list.len(b.addresses) {
+        let place = place_named(p, u, i)
+        if place.indexed {
+            continue
+        }
+        let Some(target) = place.target else {
+            continue
+        }
+        if let Declared(t) = storage_type(raw, b.addresses[i].place_at)? {
+            seen[target.node] = t + 1
+        }
+    }
+    Ok(())
+}
+
 fn full_fields(
     raw: Bytes,
     m: Module,
@@ -529,20 +633,28 @@ fn unwritten_places(
         slots: list.len(b.slots),
         first: first,
         paths: list.new(),
+        roots: list.new(),
         ids: path_index(),
+        under: map.new(),
         addresses: list.new(),
+        points: list.new(),
         shapes: list.new(),
         below: list.new(),
         ready: list.new(),
     )
-    if option.is_some(sig_dest(sig)) {
-        result_places(raw, b, p, mut u, mut d)?
+    let to = if option.is_some(sig_dest(sig)) {
+        Some(b.blocks[0].params.refs[0].id)
+    } else {
+        None
     }
+    pointed_places(raw, b, p, to, mut u, mut d)?
     let count = first + list.len(u.paths)
     charge(mut d, count * 32 + count / 8 + 8)?
     u.shapes = list.with_capacity(count)
     u.below = list.with_capacity(count)
     u.ready = zeros((count + 63) / 64)
+    // The record that each place is addressed as, plus one, found when a field needs it.
+    let mut seen: List[u32] = list.new()
     let mut named: List[u32] = list.with_capacity(count)
     list.fill(mut named, count, 0u32)
     for k in 0u64 .. count {
@@ -581,6 +693,12 @@ fn unwritten_places(
                         let (inside, none) = field_shape(raw, p, fields[int.widen(field)])?
                         shape = inside
                         empty = none
+                        if inside == 0 && raw[fields[int.widen(field)].start] != 0 {
+                            if list.is_empty(seen) {
+                                addressed_shapes(raw, b, p, u, count, mut seen, mut d)?
+                            }
+                            shape = seen[k]
+                        }
                         if !none && option.is_none(case) {
                             named[parent] += 1
                         }
@@ -646,7 +764,9 @@ fn case_fields(
                 if up == node {
                     if let StepCase(c, _) = step && c == case {
                         add_bit(mut open, k, mut d)?
-                        if at == k && ((u.ready[k / 64] >> (k % 64)) & 1) == 0 {
+                        let empty = ((u.ready[k / 64] >> (k % 64)) & 1) == 1
+                            && list.is_empty(u.below[k])
+                        if at == k && !empty {
                             named += 1
                         }
                     }
@@ -674,6 +794,8 @@ fn case_fields(
 type Touched {
     reads: List[u64],
     writes: List[u64],
+    // The places that a pointer handed on may change out of sight from then on.
+    lent: List[u64],
 }
 
 // What one instruction touches: its first read and write in the lists of the
@@ -681,6 +803,7 @@ type Touched {
 type Touch {
     reads: u64,
     writes: u64,
+    lent: u64,
     reset: Option[u64],
     // A set case, as its row in the list of what each leaves to write.
     case: Option[u64],
@@ -698,11 +821,7 @@ fn touch_place(
     whole: bool,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    let id: u64 = int.widen(r.id)
-    let mut a = view p.addresses[id].slot
-    if option.is_none(a.target) && option.is_none(a.deref) && !list.is_empty(u.addresses) {
-        a = view u.addresses[id]
-    }
+    let a = place_named(p, u, int.widen(r.id))
     if let Some(node) = a.deref {
         charge(mut d, 32)?
         list.push(mut t.reads, node)
@@ -724,6 +843,38 @@ fn touch_place(
                 target.node
             },
         )
+    }
+    Ok(())
+}
+
+fn pointed_at(u: Unwritten, v: u32) -> Option[u64] {
+    if list.is_empty(u.points) || u.points[int.widen(v)] == 0 {
+        return None
+    }
+    Some(int.widen(u.points[int.widen(v)]) - 1)
+}
+
+// Whoever else is given a pointer may read what it points to.
+fn touch_pointers(
+    b: LocalBody,
+    u: Unwritten,
+    refs: List[Reference],
+    mut t: Touched,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    if list.is_empty(u.points) {
+        return Ok(())
+    }
+    for r in refs {
+        if r.kind == ValueRef {
+            if let Some(node) = pointed_at(u, r.id) {
+                charge(mut d, 64)?
+                list.push(mut t.reads, node)
+                list.push(mut t.lent, node)
+            }
+        } else if r.kind == EdgeRef {
+            touch_pointers(b, u, b.edges[int.widen(r.id)].refs, mut t, mut d)?
+        }
     }
     Ok(())
 }
@@ -751,6 +902,21 @@ fn touch_partial(
         list.push(mut t.writes, node)
     }
     Ok(())
+}
+
+// Whether a flow operation takes only the type of its argument `k`. The host then gets
+// the size and identity of the item and no pointer to it.
+fn only_typed(raw: Bytes, call: Call, k: u64) -> bool {
+    if runtime_tag(raw, call) != 22 {
+        return false
+    }
+    let op: u16 = list.word_le(raw, call.row.start + 2)
+    match op {
+        451 => k == 1,
+        452 => k == 6 || k == 7,
+        453 => k == 3,
+        _ => false,
+    }
 }
 
 fn touches(
@@ -792,12 +958,42 @@ fn touches(
             if closure {
                 touch_place(p, u, call.row.refs[0], mut t, true, false, false, mut d)?
             }
+            touch_pointers(b, u, list.slice(call.row.refs, 0, call.args), mut t, mut d)?
+            touch_pointers(
+                b,
+                u,
+                list.slice(call.row.refs, call.results.end, list.len(call.row.refs)),
+                mut t,
+                mut d,
+            )?
             for i in call.args .. call.results.start {
                 let arg = view call.row.refs[i]
+                let index = i - call.args
+                if arg.kind == ValueRef && index >= dest {
+                    let Some(node) = pointed_at(u, arg.id) else {
+                        continue
+                    }
+                    if only_typed(raw, call, index - dest) {
+                        continue
+                    }
+                    // A runtime operation writes the plain storage that it is given a
+                    // pointer to, and what a call's answer may keep is handed on.
+                    let changes = mut_loan(sig.params[index - dest + skip])
+                    charge(mut d, 96)?
+                    if !changes || raw[call.row.start] != 2 {
+                        list.push(mut t.reads, node)
+                    }
+                    if changes {
+                        list.push(mut t.writes, node)
+                    }
+                    if !list.is_empty(sig.anchors) {
+                        list.push(mut t.lent, node)
+                    }
+                    continue
+                }
                 if arg.kind != AddressRef {
                     continue
                 }
-                let index = i - call.args
                 if index < dest {
                     touch_place(p, u, arg, mut t, false, true, false, mut d)?
                     continue
@@ -832,7 +1028,12 @@ fn touches(
                 }
             }
         },
-        18 => touch_place(p, u, r[1], mut t, false, true, true, mut d)?,
+        18 => {
+            // What it points to is read and written where the pointer is used.
+            let known = option.is_some(pointed_at(u, r[0].id))
+            touch_place(p, u, r[1], mut t, !known, false, false, mut d)?
+            return Ok(None)
+        },
         22 | 44 => {
             touch_place(p, u, r[1], mut t, true, false, false, mut d)?
             touch_place(p, u, r[0], mut t, false, true, false, mut d)?
@@ -858,6 +1059,9 @@ fn touches(
         },
         _ => {},
     }
+    if op != 17 {
+        touch_pointers(b, u, r, mut t, mut d)?
+    }
     Ok(reset)
 }
 
@@ -865,6 +1069,13 @@ type Writes {
     touched: Touched,
     insts: List[Touch],
     cases: List[List[PathBits]],
+    // The row of each case that is set, by its place and its number, and the rows of
+    // the places at and below each place, or nothing where the body sets none.
+    case_rows: Map[(u64, u32), u64],
+    cases_below: List[List[PathBits]],
+    // The places that pointers reach which the end of each block hands on.
+    ends: List[u64],
+    end_from: List[u64],
     constants: Bytes,
     // The flag, plus one, that each value was read from where no later step of its
     // block writes that flag before the end.
@@ -882,8 +1093,13 @@ type Writes {
 // The state at a point: a word per 64 places, then for every flag that a branch reads
 // what is written whenever that flag is true. Its last word is all ones while the flag
 // cannot be true, and then no other word of it matters. The words after those have a
-// bit per asked row whose storage stands as its call left it.
+// bit per asked row whose storage stands as its call left it, then one per set case
+// that its place still holds, and one per set case that nothing out of sight changes.
 fn state_words(w: Writes) -> u64 {
+    case_words(w) + 2 * ((list.len(w.cases) + 63) / 64)
+}
+
+fn case_words(w: Writes) -> u64 {
     asked_words(w) + (list.len(w.asked) + 63) / 64
 }
 
@@ -898,6 +1114,7 @@ fn written_on_zero(raw: Bytes, c: Call) -> Option[bool] {
         return None
     }
     match runtime_tag(raw, c) {
+        22 => Some(true),
         8 | 100 => Some(false),
         1 | 9 | 54 | 55 | 84 | 106 | 130 | 207 | 208 | 209 => Some(true),
         _ => None,
@@ -967,9 +1184,17 @@ fn write_facts(
     let count = list.len(b.instructions)
     charge(mut d, slots * 4 + values * 9 + count * 104)?
     let mut w = Writes(
-        touched: Touched(reads: list.with_capacity(count), writes: list.with_capacity(count)),
+        touched: Touched(
+            reads: list.with_capacity(count),
+            writes: list.with_capacity(count),
+            lent: list.new(),
+        ),
         insts: list.with_capacity(count + 1),
         cases: list.new(),
+        case_rows: map.new(),
+        cases_below: list.new(),
+        ends: list.new(),
+        end_from: list.new(),
         constants: filled(values, 0),
         flags: list.with_capacity(values),
         guards: list.new(),
@@ -992,6 +1217,7 @@ fn write_facts(
         }
         let reads = list.len(w.touched.reads)
         let writes = list.len(w.touched.writes)
+        let lent = list.len(w.touched.lent)
         let reset = touches(raw, m, b, p, u, effects, inst, mut w.touched, mut d)?
         let mut asks: Option[u64] = None
         if inst.opcode == 6 || inst.opcode == 7 {
@@ -1004,8 +1230,15 @@ fn write_facts(
                 asks = Some(k)
                 list.push(mut w.asked, w.touched.writes[writes])
                 list.truncate(mut w.touched.writes, writes)
+                // A host operation answers a word before its status.
+                let at = call.results.start
+                    + if runtime_tag(raw, call) == 22 {
+                        1
+                    } else {
+                        0
+                    }
                 w.answers[
-                    int.widen(call.row.refs[call.results.start].id)
+                    int.widen(call.row.refs[at].id)
                 ] = int.narrow::[u64, u32](2 * k + 1)
                     + if zero {
                         1
@@ -1017,24 +1250,24 @@ fn write_facts(
         let mut case: Option[u64] = None
         if inst.opcode == 25 && list.len(w.touched.writes) != writes {
             let mut at = r[0].end
-            let open = case_fields(
-                raw,
-                m,
-                p,
-                u,
-                w.touched.writes[writes],
-                index(raw, mut at)?,
-                mut d,
-            )?
-            if !list.is_empty(open) {
-                charge(mut d, 24)?
-                case = Some(list.len(w.cases))
-                list.push(mut w.cases, take open)
+            let node = w.touched.writes[writes]
+            let number = index(raw, mut at)?
+            if let Some(k) = map.get(w.case_rows, (node, number)) {
+                case = Some(k)
+            } else {
+                let open = case_fields(raw, m, p, u, node, number, mut d)?
+                if !list.is_empty(open) {
+                    charge(mut d, 72)?
+                    let k = list.len(w.cases)
+                    case = Some(k)
+                    list.push(mut w.cases, take open)
+                    map.insert(mut w.case_rows, (node, number), k)
+                }
             }
         }
         list.push(
             mut w.insts,
-            Touch(reads: reads, writes: writes, reset: reset, case: case, asks: asks),
+            Touch(reads: reads, writes: writes, lent: lent, reset: reset, case: case, asks: asks),
         )
     }
     list.push(
@@ -1042,11 +1275,51 @@ fn write_facts(
         Touch(
             reads: list.len(w.touched.reads),
             writes: list.len(w.touched.writes),
+            lent: list.len(w.touched.lent),
             reset: None,
             case: None,
             asks: None,
         ),
     )
+    if !list.is_empty(w.cases) {
+        charge(mut d, 24 * (u.first + list.len(u.paths)))?
+        for _ in 0u64 .. u.first + list.len(u.paths) {
+            list.push(mut w.cases_below, list.new())
+        }
+        let mut nodes = zeros(list.len(w.cases))
+        for ((node, _), k) in w.case_rows {
+            nodes[k] = node
+        }
+        for k in 0u64 .. list.len(nodes) {
+            let mut at = nodes[k]
+            loop {
+                add_bit(mut w.cases_below[at], k, mut d)?
+                let SlotAt(parent: up, ..) = node_at(p, u, at) else {
+                    break
+                }
+                at = up
+            }
+        }
+    }
+    if !list.is_empty(u.points) {
+        charge(mut d, 8 * (list.len(b.blocks) + 1))?
+        let mut t = Touched(reads: list.new(), writes: list.new(), lent: list.new())
+        for block in b.blocks {
+            list.push(mut w.end_from, list.len(t.lent))
+            touch_pointers(b, u, block.term.row.refs, mut t, mut d)?
+        }
+        list.push(mut w.end_from, list.len(t.lent))
+        let Touched(lent: take ends, ..) = take t
+        w.ends = take ends
+    }
+    // A flag that something may change through a pointer says nothing.
+    let mut pointed: List[u32] = list.new()
+    for v in u.points {
+        if v != 0 && v <= int.narrow::[u64, u32](u.slots) {
+            charge(mut d, 4)?
+            list.push(mut pointed, v - 1)
+        }
+    }
     for block in b.blocks {
         if block.term.opcode != 1 {
             continue
@@ -1062,7 +1335,9 @@ fn write_facts(
             let Some(target) = p.addresses[int.widen(inst.operands.refs[1].id)].slot.target else {
                 break
             }
-            if !target.flag || rewritten(w, target.node, i + 1, block.insts.end) {
+            if !target.flag
+                || list.contains(pointed, int.narrow::[u64, u32](target.node))
+                || rewritten(w, target.node, i + 1, block.insts.end) {
                 break
             }
             if w.guard_of[target.node] == 0 {
@@ -1113,8 +1388,56 @@ fn set_places(u: Unwritten, k: u64, on: bool, mut now: List[u64], from: u64) {
     }
 }
 
+// Marks the set cases at and below a place as held or not, or as changed out of sight.
+fn mark_cases(w: Writes, node: u64, sight: bool, on: bool, mut now: List[u64]) {
+    if list.is_empty(w.cases_below) {
+        return
+    }
+    let base = case_words(w)
+        + if sight {
+            (list.len(w.cases) + 63) / 64
+        } else {
+            0
+        }
+    for part in w.cases_below[node] {
+        now[base + part.word] = if on {
+            now[base + part.word] | part.bits
+        } else {
+            now[base + part.word] & ~part.bits
+        }
+    }
+}
+
+fn hand_on(w: Writes, node: u64, mut now: List[u64]) {
+    mark_cases(w, node, false, false, mut now)
+    mark_cases(w, node, true, false, mut now)
+}
+
+fn hand_on_at_end(w: Writes, bi: u64, mut now: List[u64]) {
+    if list.is_empty(w.end_from) {
+        return
+    }
+    for k in w.end_from[bi] .. w.end_from[bi + 1] {
+        hand_on(w, w.ends[k], mut now)
+    }
+}
+
+fn case_bit(w: Writes, k: u64, sight: bool, now: List[u64]) -> bool {
+    let base = case_words(w)
+        + if sight {
+            (list.len(w.cases) + 63) / 64
+        } else {
+            0
+        }
+    (now[base + k / 64] >> (k % 64)) & 1 == 1
+}
+
 fn apply_writes(w: Writes, p: Places, u: Unwritten, b: LocalBody, i: u64, mut now: List[u64]) {
     let touch = view w.insts[i]
+    // Setting the case that a place holds leaves its fields as they are.
+    if let Some(k) = touch.case && case_bit(w, k, false, now) {
+        return
+    }
     for j in 0u64 .. list.len(w.guards) + 1 {
         let from = if j == 0 {
             0u64
@@ -1135,6 +1458,17 @@ fn apply_writes(w: Writes, p: Places, u: Unwritten, b: LocalBody, i: u64, mut no
                 now[from + part.word] = now[from + part.word] & ~part.bits
             }
         }
+    }
+    if let Some(slot) = touch.reset {
+        mark_cases(w, slot, false, false, mut now)
+        mark_cases(w, slot, true, true, mut now)
+    }
+    for k in touch.writes .. w.insts[i + 1].writes {
+        mark_cases(w, w.touched.writes[k], false, false, mut now)
+    }
+    if let Some(k) = touch.case && case_bit(w, k, true, now) {
+        let at = case_words(w) + k / 64
+        now[at] = now[at] | (1u64 << (k % 64))
     }
     let base = asked_words(w)
     let mut stale = touch.reset
@@ -1230,7 +1564,42 @@ fn write_edge(
     Ok(())
 }
 
+// Where a jump enters a counted loop. A loop that starts at zero and runs while its
+// count is below a constant other than zero takes its first turn on every path, so the
+// jump leads into its body and not to its exit.
+fn first_turn(raw: Bytes, w: Writes, b: LocalBody, r: Reference) -> u64 {
+    let head = successor(b, r)
+    let block = view b.blocks[head]
+    if r.kind != EdgeRef || block.term.opcode != 1 || block.insts.end != block.insts.start + 1 {
+        return head
+    }
+    let inst = view b.instructions[block.insts.start]
+    if inst.opcode != 6 {
+        return head
+    }
+    let test = view inst.operands.refs
+    let turns = view block.term.row.refs
+    // The comparison is an unsigned "less than" and decides the branch.
+    if raw[test[0].end] != 2
+        || turns[0].id != test[0].id
+        || b.lanes[int.widen(test[1].id)] != 9
+        || w.constants[int.widen(test[2].id)] != 2 {
+        return head
+    }
+    if !list.is_empty(w.end_from) && w.end_from[head] != w.end_from[head + 1] {
+        return head
+    }
+    let given = view b.edges[int.widen(r.id)].refs
+    for k in 0u64 .. list.len(block.params.refs) {
+        if block.params.refs[k].id == test[1].id && w.constants[int.widen(given[k + 1].id)] == 1 {
+            return successor(b, turns[1])
+        }
+    }
+    head
+}
+
 fn solve_writes(
+    raw: Bytes,
     w: Writes,
     p: Places,
     u: Unwritten,
@@ -1245,6 +1614,9 @@ fn solve_writes(
     for s in w.guards {
         flag_set(w, s, 1, mut entry)
     }
+    for k in case_words(w) + (list.len(w.cases) + 63) / 64 .. size {
+        entry[k] = 0xffffffffffffffffu64
+    }
     pass.start[0] = take entry
     pass.visited[0] = 1
     pass.queued[0] = 1
@@ -1253,11 +1625,15 @@ fn solve_writes(
         let mut now = clone(pass.start[bi])
         let block = view b.blocks[bi]
         for i in block.insts.start .. block.insts.end {
+            for k in w.insts[i].lent .. w.insts[i + 1].lent {
+                hand_on(w, w.touched.lent[k], mut now)
+            }
             if let Some(target) = fail_target(b, b.instructions[i]) {
                 write_edge(mut pass, target, now, mut d)?
             }
             apply_writes(w, p, u, b, i, mut now)
         }
+        hand_on_at_end(w, bi, mut now)
         let term = view block.term
         if term.opcode == 1 {
             let r = view term.row.refs
@@ -1281,6 +1657,8 @@ fn solve_writes(
                 write_edge(mut pass, successor(b, r[k + 1]), arm, mut d)?
             }
             write_edge(mut pass, successor(b, r[list.len(term.arms) + 1]), now, mut d)?
+        } else if term.opcode == 0 {
+            write_edge(mut pass, first_turn(raw, w, b, term.row.refs[0]), now, mut d)?
         } else {
             for r in term.row.refs {
                 if r.kind == EdgeRef || r.kind == BlockRef {
@@ -1319,8 +1697,11 @@ fn check_reads(
         if is_written(u, now, node) {
             continue
         }
+        let root = node_root(p, u, node)
         let name = if node < u.first {
             show_place(p, node)
+        } else if root < u.first {
+            show_place(p, root)
         } else {
             "the result"
         }
@@ -1346,7 +1727,7 @@ fn written(
     let held = d.decoded
     let u = unwritten_places(raw, m, b, sig, p, mut d)?
     let w = write_facts(raw, m, b, p, u, effects, mut d)?
-    let pass = solve_writes(w, p, u, b, mut d)?
+    let pass = solve_writes(raw, w, p, u, b, mut d)?
     for bi in 0u64 .. list.len(b.blocks) {
         if pass.visited[bi] == 0 {
             continue
@@ -1355,20 +1736,25 @@ fn written(
         let block = view b.blocks[bi]
         for i in block.insts.start .. block.insts.end {
             check_reads(p, u, now, w.touched.reads, w.insts[i].reads, w.insts[i + 1].reads, f, bi)?
+            for k in w.insts[i].lent .. w.insts[i + 1].lent {
+                hand_on(w, w.touched.lent[k], mut now)
+            }
             apply_writes(w, p, u, b, i, mut now)
         }
         if block.term.opcode == 3 && builds && !is_written(u, now, u.first) {
             return Error(invalid_block(f, bi, "returns without writing all of its result"))
         }
+        if !list.is_empty(w.end_from) {
+            check_reads(p, u, now, w.ends, w.end_from[bi], w.end_from[bi + 1], f, bi)?
+        }
         if block.term.opcode == 5 {
+            let mut t = Touched(reads: list.new(), writes: list.new(), lent: list.new())
             for r in block.term.row.refs {
-                if r.kind != AddressRef {
-                    continue
+                if r.kind == AddressRef {
+                    touch_place(p, u, r, mut t, true, false, false, mut d)?
                 }
-                let mut t = Touched(reads: list.new(), writes: list.new())
-                touch_place(p, u, r, mut t, true, false, false, mut d)?
-                check_reads(p, u, now, t.reads, 0, list.len(t.reads), f, bi)?
             }
+            check_reads(p, u, now, t.reads, 0, list.len(t.reads), f, bi)?
         }
     }
     d.decoded = held
