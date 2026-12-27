@@ -66,12 +66,7 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         if !any_canon {
             return None
         }
-        let mut w = ir.dup(b)
-        if !pk_elide_canonical(mut w) {
-            return None
-        }
-        pk_unused(mut w)
-        return Some(w)
+        return pk_scalar_only(b)
     }
     let mut p = pk_facts(b, mut known)?
     if any {
@@ -85,15 +80,10 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         if !any_canon {
             return None
         }
-        let mut w2 = ir.dup(b)
-        if !pk_elide_canonical(mut w2) {
-            return None
-        }
-        pk_unused(mut w2)
-        return Some(w2)
+        return pk_scalar_only(b)
     }
     pk_build(b, mut w, p)
-    pk_canonical(mut w)
+    let _ = pk_canonical(mut w, any_canon)
     pk_elide_masks(mut w)
     if any_canon {
         let _ = pk_elide_canonical(mut w)
@@ -103,8 +93,24 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     Some(w)
 }
 
+fn pk_scalar_only(b: ir.Body) -> Option[ir.Body] {
+    if !single_words(b) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let changed = pk_canonical(mut w, true)
+    if !pk_elide_canonical(mut w) && !changed {
+        return None
+    }
+    pk_unused(mut w)
+    Some(take w)
+}
+
 fn pk_pair_address(b: ir.Body, a: ir.AddressId) -> bool {
     let row = view b.addresses[int.widen(a.id)]
+    if let ir.SlotBase(_) = row.base {
+        return row.steps.len == 0
+    }
     if let ir.ValueBase(_) = row.base {
         return true
     }
@@ -116,7 +122,7 @@ fn pk_pair_address(b: ir.Body, a: ir.AddressId) -> bool {
     false
 }
 
-// Without a vector operation the first pair must store two zeros or two loaded words.
+// Without a vector operation the first pair must store two constants or two loaded words.
 fn pk_copy_candidate(b: ir.Body) -> bool {
     let mut pair = false
     for blk in b.blocks {
@@ -157,14 +163,13 @@ fn pk_copy_candidate(b: ir.Body) -> bool {
     ir.fill(mut source, int.widen(b.values), 0)
     for inst in b.insts {
         match inst {
-            ir.Const(result: v, bits: 0) => {
+            ir.Const(result: v, ..) => {
                 source[ir.value_name(v)] = 1
             }
             ir.Read(result: v, address: a) if pk_pair_address(b, a) => {
                 source[ir.value_name(v)] = 2
             }
-            ir.Const(..)
-                | ir.Literal(..)
+            ir.Literal(..)
                 | ir.Binary(..)
                 | ir.Compare(..)
                 | ir.Place(..)
@@ -913,6 +918,17 @@ fn pk_holds_pair(mut p: Pk, x: u64, lo: u64, hi: u64) {
 
 // Whether `y` is the word after `x`.
 fn pk_beside(b: ir.Body, p: Pk, x: ir.AddressId, y: ir.AddressId) -> bool {
+    let (a, c) = (b.addresses[int.widen(x.id)], b.addresses[int.widen(y.id)])
+    if let (ir.SlotBase(lo), ir.SlotBase(hi)) = (a.base, c.base) {
+        // Frame slots grow downwards. Each single-word home is fixed for the entire call.
+        let l: u64 = int.widen(lo.id)
+        let h: u64 = int.widen(hi.id)
+        return a.steps.len == 0
+            && c.steps.len == 0
+            && l == h + 1
+            && (l >= list.len(b.slot_words) || b.slot_words[l] <= 1)
+            && (h >= list.len(b.slot_words) || b.slot_words[h] <= 1)
+    }
     if let (
         Some(lower),
         Some(upper),
@@ -923,7 +939,6 @@ fn pk_beside(b: ir.Body, p: Pk, x: ir.AddressId, y: ir.AddressId) -> bool {
             && upper.width == 8
             && int.wrapping_sub(upper.offset, lower.offset) == 8
     }
-    let (a, c) = (b.addresses[int.widen(x.id)], b.addresses[int.widen(y.id)])
     if a.base != c.base || a.steps.len != c.steps.len || a.steps.len == 0 {
         return false
     }
@@ -1008,8 +1023,7 @@ fn pk_swap(b: ir.Body, mut w: ir.Body, mut p: Pk, v: ir.ValueId, t: u64) -> ir.V
     pk_value(pk_use(b, mut w, mut p, ir.value_name(v), t), false)
 }
 
-// Two neighbouring words copied directly into a neighbouring store pair without a vector op,
-// or two zero words stored into a ValueBase buffer inside a loop.
+// The destination is already known to be a pair of neighbouring words.
 fn pk_copy_load(
     b: ir.Body,
     mut w: ir.Body,
@@ -1018,16 +1032,9 @@ fn pk_copy_load(
     hi: u64,
     t: u64,
     k0: u64,
-    base: ir.AddressId,
 ) -> Option[u64] {
-    if p.depth[t] > 0
-        && lo < list.len(p.consts)
-        && hi < list.len(p.consts)
-        && p.consts[lo] == Some(0)
-        && p.consts[hi] == Some(0) {
-        if let ir.ValueBase(_) = b.addresses[int.widen(base.id)].base {
-            return Some(pk_bits(b, mut w, mut p, 0, 0, t))
-        }
+    if let (Some(x), Some(y)) = (pk_const_of(p.consts, lo), pk_const_of(p.consts, hi)) {
+        return Some(pk_bits(b, mut w, mut p, x, y, t))
     }
     if lo == hi
         || lo >= list.len(p.uses)
@@ -1117,7 +1124,7 @@ fn pk_block(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64) {
                     }
                     let wide = match ir.map_get(p.pairs, pair) {
                         Some(x) => Some(x),
-                        None => pk_copy_load(b, mut w, mut p, pair.0, pair.1, t, k0, base),
+                        None => pk_copy_load(b, mut w, mut p, pair.0, pair.1, t, k0),
                     }
                     if let Some(x) = wide {
                         let at = pk_address(b, mut w, mut p, base, t, (t, k))
@@ -1437,98 +1444,313 @@ fn pk_final(v: ir.ValueId, words: u32) -> ir.ValueId {
     }
 }
 
-// Arithmetic leaves a NaN as the processor made it. The bits show unless only arithmetic and
-// comparisons on the same lanes read the vector, or the words taken out of it.
-fn pk_canonical(mut w: ir.Body) {
-    let first: u64 = int.widen(w.packed.start)
-    let n: u64 = int.widen(w.values)
-    let mut shown: Inline[List[bool], 2] = [ir.empty_list(), ir.empty_list()]
-    let mut lane: List[Option[bool]] = ir.empty_list()
-    ir.fill(mut lane, list.len(w.insts), None)
-    let mut any = false
+const PK_NAN32: u8 = 1
+
+const PK_NAN64: u8 = 2
+
+const PK_NAN_BOTH: u8 = 3
+
+fn pk_nan_width(wide: bool) -> u8 {
+    if wide {
+        PK_NAN64
+    } else {
+        PK_NAN32
+    }
+}
+
+fn pk_sign_bits(bits: u64, flip: bool, packed: bool) -> u8 {
+    if flip && bits == 0x8000000000000000 || !flip && bits == 0x7fffffffffffffff {
+        return PK_NAN64
+    }
+    let sign = if packed {
+        0x8000000080000000u64
+    } else {
+        0x80000000u64
+    }
+    let magnitude = if packed {
+        0x7fffffff7fffffffu64
+    } else {
+        0x7fffffffu64
+    }
+    if flip && bits == sign || !flip && (bits == magnitude || !packed && bits == 0xffffffff) {
+        return PK_NAN32
+    }
+    0
+}
+
+fn pk_repeated_bits(w: ir.Body, def: List[u64], consts: List[Option[u64]], v: u64) -> Option[u64] {
+    let k = def[v]
+    if k == PR_NONE {
+        return None
+    }
+    let op = machine.inline_pack(w, k)?
+    let ir.Call(call: c) = w.insts[k] else {
+        return None
+    }
+    let row = w.calls[int.widen(c.id)]
+    if op == machine.PackSplatI64 {
+        return consts[pk_arg(w, row, 0)]
+    }
+    if op == machine.PackSplatI32 {
+        let bits = consts[pk_arg(w, row, 0)]? & 0xffffffff
+        return Some(bits | (bits << 32))
+    }
+    if op == machine.PackJoin {
+        let lo = consts[pk_arg(w, row, 0)]
+        if lo == consts[pk_arg(w, row, 1)] {
+            return lo
+        }
+    }
+    None
+}
+
+// A select copies entire lanes only for complementary arms of the same full-lane mask.
+fn pk_select_width(w: ir.Body, def: List[u64], consts: List[Option[u64]], mask: u64) -> u8 {
+    let k = def[mask]
+    if k != PR_NONE {
+        if let Some(op) = machine.inline_pack(w, k) {
+            if op == machine.PackSignI64 {
+                return PK_NAN64
+            }
+            if let ir.Call(
+                call: c,
+            ) = w.insts[
+                k
+            ] && op == machine.PackSarI32
+                && consts[pk_arg(w, w.calls[int.widen(c.id)], 1)] == Some(31) {
+                return PK_NAN32
+            }
+        }
+    }
+    0
+}
+
+fn pk_pack_carries(
+    w: ir.Body,
+    op: machine.PackOp,
+    def: List[u64],
+    consts: List[Option[u64]],
+    uses: List[u64],
+) -> u8 {
+    if op == machine.PackLow
+        || op == machine.PackHigh
+        || op == machine.PackLowLow
+        || op == machine.PackHighLow
+        || op == machine.PackLowHigh
+        || op == machine.PackHighHigh {
+        return PK_NAN_BOTH
+    }
+    if op == machine.PackLowI32
+        || op == machine.PackHighI32
+        || op == machine.PackEvenI32
+        || op == machine.PackOddI32
+        || op == machine.PackSplatI32 {
+        return PK_NAN32
+    }
+    // A scalar f32 canonical also clears the upper word. A 64-bit join consumes that word.
+    if op == machine.PackJoin || op == machine.PackSplatI64 {
+        return PK_NAN64
+    }
+    if op == machine.PackAnd || op == machine.PackXor {
+        for v in uses {
+            if let Some(bits) = pk_repeated_bits(w, def, consts, v) {
+                let lanes = pk_sign_bits(bits, op == machine.PackXor, true)
+                if lanes != 0 {
+                    return lanes
+                }
+            }
+        }
+    }
+    if op == machine.PackAnd || op == machine.PackAndNot {
+        return pk_select_width(w, def, consts, uses[0])
+    }
+    if op == machine.PackOr {
+        let (a, b) = (def[uses[0]], def[uses[1]])
+        if a == PR_NONE || b == PR_NONE {
+            return 0
+        }
+        if let (
+            ir.Call(call: x),
+            ir.Call(call: y),
+        ) = (
+            w.insts[a],
+            w.insts[b],
+        ) && machine.inline_pack(w, a) == Some(machine.PackAnd)
+            && machine.inline_pack(w, b) == Some(machine.PackAndNot) {
+            let mask = pk_arg(w, w.calls[int.widen(x.id)], 0)
+            if mask == pk_arg(w, w.calls[int.widen(y.id)], 0) {
+                return pk_select_width(w, def, consts, mask)
+            }
+        }
+    }
+    0
+}
+
+// Bits set in the first component are widths at which this use tolerates arbitrary NaNs.
+// The second component means the result must tolerate them too.
+fn pk_nan_use(
+    w: ir.Body,
+    k: u64,
+    def: List[u64],
+    consts: List[Option[u64]],
+    uses: List[u64],
+) -> (u8, bool) {
+    if let Some(op) = machine.inline_pack(w, k) {
+        if let Some(wide) = machine.pack_reads(op) {
+            return (pk_nan_width(wide), false)
+        }
+        let lanes = pk_pack_carries(w, op, def, consts, uses)
+        return (lanes, lanes != 0)
+    }
+    if let Some((op, wide)) = machine.inline_float(w, k) {
+        if op != machine.FFromI64 && op != machine.FFromU64 {
+            return (pk_nan_width(wide), false)
+        }
+    }
+    if let ir.Binary(
+        op: op,
+        ty: ir.U64,
+        fail: None,
+        ..,
+    ) = w.insts[k] && (op == ir.BitAnd || op == ir.BitXor) {
+        for v in uses {
+            if let Some(bits) = consts[v] {
+                let lanes = pk_sign_bits(bits, op == ir.BitXor, false)
+                if lanes != 0 {
+                    return (lanes, true)
+                }
+            }
+        }
+    }
+    (0, false)
+}
+
+fn pk_nan_demand(w: ir.Body) -> List[u8] {
+    let n = ir.names(w)
+    let mut def: List[u64] = []
+    let mut consts: List[Option[u64]] = []
+    ir.fill(mut def, n, PR_NONE)
+    ir.fill(mut consts, n, None)
+    for k in 0u64 .. list.len(w.insts) {
+        if let ir.Call(call: c) = w.insts[k] {
+            let results = w.calls[int.widen(c.id)].results
+            if results.len == 1 {
+                def[ir.value_name(w.pool[int.widen(results.start)])] = k
+            }
+        } else if let ir.Const(result: v, bits: bits) = w.insts[k] {
+            consts[ir.value_name(v)] = Some(bits)
+        }
+    }
+    let mut show: List[u8] = []
+    ir.fill(mut show, n, 0)
+    let mut inputs: List[List[u64]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut inputs, [])
+    }
+    let mut uses: List[u64] = []
+    let mut defs: List[u64] = []
+    for k in 0u64 .. list.len(w.insts) {
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        ir.operands(w, w.insts[k], mut uses, mut defs)
+        if list.is_empty(uses) {
+            continue
+        }
+        let (lanes, carries) = pk_nan_use(w, k, def, consts, uses)
+        for x in uses {
+            show[x] = show[x] | (PK_NAN_BOTH ^ lanes)
+            if carries {
+                ir.push(mut inputs[defs[0]], x)
+            }
+        }
+    }
+    ir.clear(mut uses)
+    for t in 0u64 .. list.len(w.blocks) {
+        match w.blocks[t].term {
+            ir.Jump(..) => {}
+            ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) => {
+                show[ir.value_name(v)] = PK_NAN_BOTH
+            }
+            ir.Raise(..)
+                | ir.Return(..)
+                | ir.Propagate
+                | ir.Unreachable => ir.terminator_uses(w, t, mut uses),
+        }
+    }
+    for x in uses {
+        show[x] = PK_NAN_BOTH
+    }
+    for e in w.edges {
+        let t: u64 = int.widen(e.target.id)
+        for j in 0u64 .. int.widen(e.args.len) {
+            let from = ir.value_name(w.pool[int.widen(e.args.start) + j])
+            ir.push(mut inputs[ir.value_name(ir.param(w, t, j))], from)
+        }
+    }
+    // Each width reaches each name at most once, including around loop back edges.
+    let mut pending: List[u64] = []
+    for i in 0u64 .. n {
+        if show[i] != 0 && !list.is_empty(inputs[i]) {
+            ir.push(mut pending, i)
+        }
+    }
+    while let Some(d) = list.pop(mut pending) {
+        for x in inputs[d] {
+            let next = show[x] | show[d]
+            if next != show[x] {
+                show[x] = next
+                ir.push(mut pending, x)
+            }
+        }
+    }
+    take show
+}
+
+fn pk_canonical(mut w: ir.Body, scalar: bool) -> bool {
+    let mut math = false
+    let mut sites: List[(u64, bool)] = []
     for k in 0u64 .. list.len(w.insts) {
         if let Some(op) = machine.inline_pack(w, k) {
-            lane[k] = machine.pack_math(op)
-            any = any || lane[k] != None
+            math = math || machine.pack_math(op) != None
+            if op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64 {
+                ir.push(mut sites, (k, op == machine.PackCanonicalF64))
+            }
+        } else if scalar {
+            let Some((machine.FCanonical, wide)) = machine.inline_float(w, k) else {
+                continue
+            }
+            ir.push(mut sites, (k, wide))
         }
     }
-    if !any {
-        return
+    if !math && list.is_empty(sites) {
+        return false
     }
-    for wide in [false, true] {
-        let mut show: List[bool] = ir.empty_list()
-        ir.fill(mut show, ir.names(w), false)
-        let mut half: List[(u64, u64)] = ir.empty_list()
-        let mut uses: List[u64] = ir.empty_list()
-        let mut defs: List[u64] = ir.empty_list()
-        for k in 0u64 .. list.len(w.insts) {
-            ir.clear(mut uses)
-            ir.clear(mut defs)
-            ir.operands(w, w.insts[k], mut uses, mut defs)
-            let reads = match machine.inline_pack(w, k) {
-                Some(op) => {
-                    if wide && (op == machine.PackLow || op == machine.PackHigh) {
-                        ir.push(mut half, (defs[0], uses[0]))
-                        continue
-                    }
-                    machine.pack_reads(op) == Some(wide)
-                }
-                None => match machine.inline_float(w, k) {
-                    Some(
-                        (op, double),
-                    ) => double == wide && op != machine.FFromI64 && op != machine.FFromU64,
-                    None => false,
-                },
+    let show = pk_nan_demand(w)
+    let mut changed = false
+    if !list.is_empty(sites) {
+        let mut to: List[u64] = []
+        pr_grow(mut to, int.widen(w.values))
+        let mut gone: List[bool] = []
+        ir.fill(mut gone, list.len(w.insts), false)
+        for (k, wide) in sites {
+            let ir.Call(call: c) = w.insts[k] else {
+                continue
             }
-            if !reads {
-                for x in uses {
-                    show[x] = true
-                }
+            let row = w.calls[int.widen(c.id)]
+            let dst = ir.value_name(w.pool[int.widen(row.results.start)])
+            let src = pk_arg(w, row, 0)
+            if show[dst] & pk_nan_width(wide) == 0 && pr_resolve(to, src) != dst {
+                to[dst] = src
+                gone[k] = true
+                changed = true
             }
         }
-        ir.clear(mut uses)
-        for t in 0u64 .. list.len(w.blocks) {
-            match w.blocks[t].term {
-                ir.Jump(..) => {}
-                ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) => {
-                    show[ir.value_name(v)] = true
-                }
-                ir.Raise(..)
-                    | ir.Return(..)
-                    | ir.Propagate
-                    | ir.Unreachable => ir.terminator_uses(w, t, mut uses),
-            }
+        if changed {
+            pr_remove(mut w, to, gone)
         }
-        for x in uses {
-            show[x] = true
-        }
-        let mut changed = true
-        while changed {
-            changed = false
-            for each in half {
-                if show[each.0] && !show[each.1] {
-                    show[each.1] = true
-                    changed = true
-                }
-            }
-            for e in w.edges {
-                let t: u64 = int.widen(e.target.id)
-                for j in 0u64 .. int.widen(e.args.len) {
-                    let from = ir.value_name(w.pool[int.widen(e.args.start) + j])
-                    if !show[from] && show[ir.value_name(ir.param(w, t, j))] {
-                        show[from] = true
-                        changed = true
-                    }
-                }
-            }
-        }
-        shown[
-            if wide {
-                1
-            } else {
-                0
-            }
-        ] = take show
+    }
+    if !math {
+        return changed
     }
     let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts))
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts))
@@ -1538,7 +1760,10 @@ fn pk_canonical(mut w: ir.Body) {
         for k in int.widen(r.start) .. ir.end(r) {
             ir.push(mut insts, w.insts[k])
             ir.push(mut origins, w.origins[k])
-            let Some(wide) = lane[k] else {
+            let Some(op) = machine.inline_pack(w, k) else {
+                continue
+            }
+            let Some(wide) = machine.pack_math(op) else {
                 continue
             }
             let ir.Call(call: c) = w.insts[k] else {
@@ -1546,14 +1771,7 @@ fn pk_canonical(mut w: ir.Body) {
             }
             let at: u64 = int.widen(w.calls[int.widen(c.id)].results.start)
             let result = w.pool[at]
-            let show = view shown[
-                if wide {
-                    1
-                } else {
-                    0
-                }
-            ]
-            if !show[ir.value_name(result)] {
+            if show[ir.value_name(result)] & pk_nan_width(wide) == 0 {
                 continue
             }
             let raw = ir.ValueId(id: w.values)
@@ -1573,6 +1791,7 @@ fn pk_canonical(mut w: ir.Body) {
     }
     w.insts = take insts
     w.origins = take origins
+    true
 }
 
 // Removes what computes values nothing reads.

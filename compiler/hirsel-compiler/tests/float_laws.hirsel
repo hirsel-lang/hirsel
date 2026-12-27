@@ -1001,3 +1001,261 @@ fn proven_non_nan_from_bits_elides_canonicalization_and_preserves_nans() {
         "2143289344|2143289344|2143289344|2143289344|9221120237041090560|9221120237041090560",
     ))
 }
+
+@test
+fn packed_float_loops_only_canonicalize_at_observable_exits() {
+    for (
+        ty,
+        n,
+        canon,
+        sub,
+    ) in [
+        ("f32", 4u64, machine.PackCanonicalF32, machine.PackSubF32),
+        ("f32", 8u64, machine.PackCanonicalF32, machine.PackSubF32),
+        ("f64", 2u64, machine.PackCanonicalF64, machine.PackSubF64),
+    ] {
+        let v = "Simd[\(ty), \(n)]"
+        let loop_src =
+            #|fn f(seed: V, step: W, n: u64) -> u64 noalloc {
+            #|    let mut v = seed
+            #|    for _ in 0u64 .. n {
+            #|        let x = simd.abs(simd.sub(v, step))
+            #|        let y = simd.neg(simd.add(x, step))
+            #|        v = simd.select(simd.lt(x, y), x, y)
+            #|    }
+            #|    simd.bitmask(simd.is_finite(v))
+            #|}
+            #|
+        let src = swap(swap(loop_src, "V", v), "W", v)
+        let b = compiled_packed_body(src)
+        assert(count_pack_op(b, sub) > 0 && count_pack_op(b, machine.PackXor) > 0, graph.print(b))
+        assert(count_pack_op(b, canon) == 0, graph.print(b))
+        assert(count_x86_canon_and_pack(b, canon) == (0, 0), graph.print(b))
+        let reduction = swap(
+            swap(src, "-> u64", "-> \(ty)"),
+            "simd.bitmask(simd.is_finite(v))",
+            "simd.sum(v)",
+        )
+        let sum = compiled_packed_body(reduction)
+        assert(count_pack_op(sum, canon) == 1, graph.print(sum))
+        let escape = swap(swap(src, "-> u64", "-> \(v)"), "simd.bitmask(simd.is_finite(v))", "v")
+        let raw = compiled_packed_body(escape)
+        let halves = if n == 8 {
+            2u64
+        } else {
+            1u64
+        }
+        assert(count_pack_op(raw, canon) == 2 * halves, graph.print(raw))
+    }
+}
+
+@test
+fn float_payload_demand_crosses_cycles_and_stops_at_same_width_canonicalization() {
+    let graph32 =
+        #|graph v1
+        #|values 12
+        #|b0(v0, v1, v2):
+        #|  v3, v4 = call rt.v128_add_f32 (v0, v1, v0, v1)
+        #|  jump b1(v3, v4)
+        #|b1(v5, v6):
+        #|  v7 = const 9223372034707292159
+        #|  v8, v9 = call rt.v128_and (v5, v6, v7, v7)
+        #|  branch v2, b1(v8, v9), b2
+        #|b2:
+        #|  v10, v11 = call rt.v128_eq_f32 (v5, v6, v5, v6)
+        #|  return v10, v11
+        #|
+    let safe = with_whole_vectors(load(graph32))
+    assert(count_pack_op(safe, machine.PackCanonicalF32) == 0, graph.print(safe))
+    for src in [
+        swap(graph32, "return v10, v11", "return v8, v9"),
+        swap(graph32, "eq_f32", "eq_f64"),
+        swap(graph32, "9223372034707292159", "9223372034707292158"),
+        swap(graph32, "v128_eq_f32", "v128_eq_i32"),
+        swap(graph32, "rt.v128_eq_f32", "f0"),
+    ] {
+        let b = with_whole_vectors(load(src))
+        assert(count_pack_op(b, machine.PackCanonicalF32) == 1, graph.print(b))
+    }
+    for ty in ["f32", "f64"] {
+        let body = "graph v1\nvalues 4\nb0(v0):\n  v1 = call rt.\(ty)_canonical (v0)\n  v2 = call rt.\(ty)_canonical (v1)\n  v3 = call rt.\(ty)_eq (v2, v2)\n  return v3\n"
+        for (result, expected) in [("v3", 0u64), ("v2", 1u64), ("v1, v2", 2u64)] {
+            let b = with_whole_vectors(load(swap(body, "return v3", "return \(result)")))
+            assert(count_canonical_calls(b, ty == "f64") == expected, graph.print(b))
+        }
+    }
+}
+
+@test
+fn escaping_float_lanes_have_exact_sem2_bits_after_sign_changes() {
+    for (
+        ty,
+        n,
+        word,
+        canon,
+        lo,
+        hi,
+        want,
+    ) in [
+        (
+            "f32",
+            4u64,
+            "u32",
+            machine.PackCanonicalF32,
+            0xffc123457f800001u64,
+            0xff8000017fcabcdeu64,
+            0x7fc000007fc00000u64,
+        ),
+        (
+            "f64",
+            2u64,
+            "u64",
+            machine.PackCanonicalF64,
+            0xfff8000000001234u64,
+            0x7ff0000000000001u64,
+            0x7ff8000000000000u64,
+        ),
+    ] {
+        let v = "Simd[\(ty), \(n)]"
+        for op in ["abs", "neg"] {
+            let expr = "simd.\(op)(simd.add(x, x))"
+            for (
+                result,
+                value,
+            ) in [(clone(v), clone(expr)), ("Simd[\(word), \(n)]", "simd.to_bits(\(expr))")] {
+                let b = compiled_packed_body("fn f(x: \(v)) -> \(result) noalloc { \(value) }\n")
+                assert(count_pack_op(b, canon) == 1, graph.print(b))
+                let link = lane_image(b)
+                for (left, right) in [(lo, hi), (hi, lo)] {
+                    let x = returned(execute_with(
+                        link.image,
+                        [left, right],
+                        link.starts[0],
+                        [HEAP],
+                        1000,
+                    ))
+                    assert(x[1] == 0 && x[0] == want && x[2] == want, graph.print(b))
+                }
+            }
+        }
+        let mask = if n == 4 {
+            0x7fffffff7fffffffu64
+        } else {
+            0x7fffffffffffffffu64
+        }
+        let store = "graph v1\nvalues 8\naddr a0 = v2 field 0\naddr a1 = v2 field 1\nb0(v0, v1, v2):\n  v3, v4 = call rt.v128_add_\(ty) (v0, v1, v0, v1)\n  v5 = const \(mask)\n  v6, v7 = call rt.v128_and (v3, v4, v5, v5)\n  address a0\n  store a0, v6\n  address a1\n  store a1, v7\n  return v5\n"
+        let b = with_whole_vectors(load(store))
+        assert(count_pack_op(b, canon) == 1, graph.print(b))
+        let link = lane_image(b)
+        let dst = STACK_TOP - 1024
+        let mut c = cpu(link.image, [], [], link.starts[0], [lo, hi, dst], 1000, 256)
+        assert(returned(execute_cpu(mut c))[1] == 0)
+        assert(load_at(c, dst, 8) == want && load_at(c, dst + 8, 8) == want)
+    }
+}
+
+fn float_wide_transfers(b: ir.Body) -> (u64, u64) {
+    let mut reads = 0u64
+    let mut stores = 0u64
+    for inst in b.insts {
+        if let ir.Read(result: r, ..) = inst && machine.is_wide(b, r) {
+            reads += 1
+        } else if let ir.Store(value: v, ..) = inst && machine.is_wide(b, v) {
+            stores += 1
+        }
+    }
+    (reads, stores)
+}
+
+@test
+fn packed_stack_words_follow_frame_order_and_copy_both_halves() {
+    let source =
+        #|graph v1
+        #|values 5
+        #|addr a0 = s1
+        #|addr a1 = s0
+        #|addr a2 = v0 field 0
+        #|addr a3 = v0 field 1
+        #|b0(v0):
+        #|  v1 = const 123456789012345
+        #|  v2 = const 98765432109876
+        #|  address a0
+        #|  address a1
+        #|  store a1, v2
+        #|  store a0, v1
+        #|  v3 = read a0
+        #|  v4 = read a1
+        #|  address a2
+        #|  address a3
+        #|  store a2, v3
+        #|  store a3, v4
+        #|  return v1
+        #|
+    for text in [
+        clone(source),
+        swap(source, "store a1, v2\n  store a0, v1", "store a0, v1\n  store a1, v2"),
+    ] {
+        let b = with_whole_vectors(load(text))
+        assert(float_wide_transfers(b) == (1, 2), graph.print(b))
+        let link = lane_image(b)
+        let dst = STACK_TOP - 1032
+        let mut c = cpu(link.image, [], [], link.starts[0], [dst], 1000, 256)
+        assert(returned(execute_cpu(mut c))[1] == 0)
+        assert(load_at(c, dst, 8) == 123456789012345 && load_at(c, dst + 8, 8) == 98765432109876)
+    }
+    for text in [
+        swap(source, "s1", "s0"),
+        swap(source, "s1", "s2"),
+        swap(source, "addr a0", "slot s0 words 1\nslot s1 words 2\naddr a0"),
+        swap(source, "addr a0 = s1\naddr a1 = s0", "addr a0 = s0\naddr a1 = s1"),
+    ] {
+        let b = with_whole_vectors(load(text))
+        assert(float_wide_transfers(b).0 == 0, graph.print(b))
+    }
+}
+
+@test
+fn straight_line_constant_stores_preserve_neighbors_aliases_and_intervening_reads() {
+    let source =
+        #|graph v1
+        #|values 5
+        #|addr a0 = v0 field 0
+        #|addr a1 = v0 field 1
+        #|addr a2 = v1 field 0
+        #|b0(v0, v1):
+        #|  v2 = const 111
+        #|  v3 = const 222
+        #|  address a0
+        #|  address a1
+        #|  address a2
+        #|  store a0, v2
+        #|  store a1, v3
+        #|  v4 = read a2
+        #|  return v4
+        #|
+    let dst = STACK_TOP - 1024
+    for (x, y) in [(0u64, 0u64), (17u64, 17u64), (0u64, 42u64), (ALL, 1u64), (1u64, ALL)] {
+        let text = swap(swap(source, "111", "\(x)"), "222", "\(y)")
+        let b = with_whole_vectors(load(text))
+        assert(float_wide_transfers(b) == (0, 1), graph.print(b))
+        let link = lane_image(b)
+        let mut c = cpu(link.image, [], [], link.starts[0], [dst, dst + 8], 1000, 256)
+        let r = returned(execute_cpu(mut c))
+        assert(r[1] == 0 && r[0] == y)
+        assert(load_at(c, dst, 8) == x && load_at(c, dst + 8, 8) == y)
+        assert(
+            load_at(c, dst - 8, 8) == 0xa5a5a5a5a5a5a5a5
+                && load_at(c, dst + 16, 8) == 0xa5a5a5a5a5a5a5a5,
+        )
+    }
+    for text in [
+        swap(source, "field 1", "field 0"),
+        swap(source, "field 1", "lane 4 8 0"),
+        swap(source, "field 1", "lane 8 4 0"),
+        swap(source, "v0 field 1", "v1 field 1"),
+        swap(source, "store a1, v3\n  v4 = read a2", "v4 = read a2\n  store a1, v3"),
+    ] {
+        let b = with_whole_vectors(load(text))
+        assert(float_wide_transfers(b) == (0, 0), graph.print(b))
+    }
+}
