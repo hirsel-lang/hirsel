@@ -2397,6 +2397,12 @@ wakeable. It does not mean 10,000 processes. At most `host.metadata_bytes / 4096
 (RUNNER-SPEC §14.2). A group that is not live costs a catalog row, a wake row and one
 listening socket that the launcher holds.
 
+The launcher reads two streams of each live child and writes its commands. A child that sends
+only small frames holds less than 1 MiB of the launcher's memory for this, however large a
+frame it may send. Room for a larger frame is taken when the frame arrives and returned once
+it is handled. When the launcher has no room for the streams of one more child, it refuses
+that start and names its memory limit.
+
 **Routing.** Each group has one TCP listener, created by the launcher when the group is
 added and held by it for the group's whole life. The host-side Front accepts HTTP and
 SSE and dispatches through the serving Place's router in either executor. The group's
@@ -3893,7 +3899,9 @@ wake rules apply to authorized routes that permit wake:
 1. **A request for a registered cold child is a wake cause.** The Front asks the host to
    wake the child and serves the request once the child serves, under the wake rules of
    RUNNER-SPEC §14.3. A cold child is never answered 404, and never 503 for being cold.
-   It answers 503 only when the wake itself is refused or fails.
+   It answers 503 only when the wake itself is refused or fails. When the launcher refuses
+   the start because a limit leaves it no room, every opening that waits for that start is
+   answered at once, and the platform host logs which limit it was.
 2. **The Front resolves a class child's key by asking the host.** It keeps route state
    only for live children. A registered cold child costs the Front no memory, so the
    number of registered children is bounded by catalog storage and not by the Front.
@@ -3914,12 +3922,12 @@ the host ends a session that already began, it sends one of these codes:
 | 1008 | The session's permission does not cover the client's operation |
 | 1011 | The Place's answer does not fit the session |
 | 1012 | The Place or its publication stopped |
-| 1013 | The host has no room for the client's next frame |
+| 1013 | The host has no room for the client's next frame. Before the 101, no room to start the Place: the answer is then HTTP 503 with `Retry-After` |
 | 4401 | The permission expired, was withdrawn or was not renewed. The client opens again with its credential, and the Hub decides anew |
 
 The Close replaces output that has not started. The connection closes without a Close frame
 when a frame is half written, when the client does not read until the write deadline, or when
-the session has not begun. The platform host logs the cause of each session it ended and of
+the session has not begun and no 503 is due. The platform host logs the cause of each session it ended and of
 each opening it refused, at most one line for each cause in 10 seconds. A session that the
 client closed is not logged.
 

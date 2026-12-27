@@ -1251,7 +1251,7 @@ fn failure_text(code: u64, errno: u64, width: u64) -> launcher.Refusal {
         9 => Spawn("a sealed value this Place's grants name was not given to this host"),
         10 => Spawn(pool_refusal(errno, width)),
         11 => Image("the assembly is not a packed image"),
-        7 => Spawn("the launcher has no room for the child's stream"),
+        7 => StreamCapacity,
         14 => Spawn(no_memory_limit("this Place")),
         15 => Spawn("the export to prepare cannot be opened"),
         _ => Spawn("the process did not start (error \(errno))"),
@@ -3130,6 +3130,10 @@ type Feed: send =
     | Collecting(List[Bytes], u64, Sender[List[Bytes]])
     | AssetsSwept(Result[u64, String])
     | Observed(Report)
+    // One whole frame from a child, in the room the loop gives back or lent for it.
+    | FrameRead(u64, ChildLane, Bytes, bool)
+    // A frame of this size waits for room.
+    | RoomAsked(u64, ChildLane, u64)
     | Staged(launcher.Event)
     | AssetsLost(String)
     | SessionLost
@@ -3356,7 +3360,8 @@ fn open_assembly(tasks: Tasks, n: Net, op: u64, to: Sender[Feed]) -> Option[Asse
 }
 
 type ChildSide {
-    commands: Option[Sender[runner.HostCommand]],
+    commands: Option[Sender[SentCommand]],
+    rooms: Rooms,
     reading: Task[()],
     writing: Task[()],
     places: Option[PlacesStream]
@@ -3364,8 +3369,83 @@ type ChildSide {
 
 type PlacesStream {
     answers: Sender[Bytes],
+    rooms: Rooms,
     reading: Task[()],
     writing: Task[()]
+}
+
+type ChildLane: send = LifecycleLane | PlacesLane
+
+// An encoded command, and whether the launcher acts once it is written.
+type SentCommand: send = (Bytes, bool)
+
+/// The largest frame a child's reader holds in its own room: one call and its header.
+const CHILD_ROOM_BYTES: u64 = 65536 + 2048
+
+/// One frame is read while the loop still handles the one before.
+const CHILD_ROOMS: u64 = 2
+
+/// What a stream's task needs besides its rooms.
+const CHILD_TASK_BYTES: u64 = 65536
+
+const CHILD_READER_BYTES: u64 = CHILD_ROOMS * CHILD_ROOM_BYTES + CHILD_TASK_BYTES
+
+/// The loop's ends of a reader's room. `own` gives a room back, and `lent` carries the
+/// loop's own memory for a frame that no room holds.
+type Rooms {
+    own: Sender[Bytes],
+    lent: Sender[Bytes]
+}
+
+type ReaderRooms: send {
+    own: Receiver[Bytes],
+    lent: Receiver[Bytes]
+}
+
+fn new_rooms() -> (Rooms, ReaderRooms) {
+    let (back, take own): (Sender[Bytes], Receiver[Bytes]) = channel.new(CHILD_ROOMS)
+    let (give, take lent): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    (Rooms(own: take back, lent: take give), ReaderRooms(own: take own, lent: take lent))
+}
+
+// Reads `size` bytes behind `head` and hands the frame to the loop. The reader waits while
+// the loop holds all its rooms, so a child cannot fill the launcher with unread frames.
+fn hand_over(
+    mut input: ReadHalf,
+    rooms: ReaderRooms,
+    mut made: u64,
+    to: Sender[Feed],
+    op: u64,
+    lane: ChildLane,
+    head: Bytes,
+    size: u64,
+) -> bool waits {
+    let whole = list.len(head) + size
+    let lent = whole > CHILD_ROOM_BYTES
+    let mut room: Bytes = if lent {
+        if result.is_err(channel.send(to, RoomAsked(op, lane, whole))) {
+            return false
+        }
+        let Ok(take given) = channel.receive(rooms.lent) else {
+            return false
+        }
+        take given
+    } else if made < CHILD_ROOMS {
+        made += 1
+        list.with_capacity(CHILD_ROOM_BYTES)
+    } else {
+        let Ok(take back) = channel.receive(rooms.own) else {
+            return false
+        }
+        take back
+    }
+    list.append(mut room, head)
+    if size != 0 {
+        let Ok(true) = net.read_exact(mut input, mut room, size, Never) else {
+            return false
+        }
+    }
+    result.is_ok(channel.send(to, FrameRead(op, lane, take room, lent)))
 }
 
 const CUSTODY_FRAME_BYTES: u64 = 32
@@ -3586,6 +3666,7 @@ type ChildReader: send {
     op: u64,
     input: Receiver[ReadHalf],
     stream: ChildStream,
+    rooms: ReaderRooms,
     to: Sender[Feed]
 }
 
@@ -3604,7 +3685,7 @@ fn append_answer_tail(mut raw: Bytes, chunk: Bytes, bound: u64) -> Bytes {
 }
 
 fn read_child(take seed: ChildReader) -> () waits {
-    let ChildReader(op, input: take opened, stream, to: take to) = take seed
+    let ChildReader(op, input: take opened, stream, rooms: take rooms, to: take to) = take seed
     let Ok(take half) = channel.receive(opened) else {
         return
     }
@@ -3632,14 +3713,17 @@ fn read_child(take seed: ChildReader) -> () waits {
             }
         },
         Lifecycle | Exporting | Exchange => {
-            let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
-            while let Some(take body) = launcher.read_frame(mut input, Never) {
-                let Ok(take reply) = std.codec.decode(codec, body) else {
-                    clean = false
+            let mut made: u64 = 0
+            loop {
+                let mut head: Bytes = list.with_capacity(4)
+                let Ok(true) = net.read_exact(mut input, mut head, 4, Never) else {
                     break
                 }
-                if let Error(_) = channel.send(to, Observed(ChildReplied(op, take reply))) {
-                    return
+                let width: u32 = list.word_le(head, 0)
+                let size: u64 = int.widen(width)
+                if size > launcher.MAX_FRAME
+                    || !hand_over(mut input, rooms, mut made, to, op, LifecycleLane, b"", size) {
+                    break
                 }
             }
         },
@@ -3651,7 +3735,7 @@ fn write_child(
     op: u64,
     take opened: Receiver[WriteHalf],
     take first: Bytes,
-    take commands: Receiver[runner.HostCommand],
+    take commands: Receiver[SentCommand],
     take to: Sender[Feed],
 ) -> () waits {
     let Ok(take half) = channel.receive(opened) else {
@@ -3661,16 +3745,54 @@ fn write_child(
     if list.len(first) != 0 && result.is_err(net.send_all(mut output, first, b"", Never)) {
         return
     }
-    let codec: std.codec.Codec[runner.HostCommand] = std.codec.of()
-    while let Ok(take command) = channel.receive(commands) {
-        let mut body: Bytes = list.new()
-        if result.is_err(std.codec.encode(codec, mut body, command))
-            || !launcher.send_frame(mut output, body, Never) {
+    while let Ok((take body, accepts)) = channel.receive(commands) {
+        if !launcher.send_frame(mut output, body, Never) {
             return
         }
-        if let HostStoreAccepted | HostStoreAcceptedFront = command {
+        if accepts {
             let _ = channel.send(to, Observed(CommandWritten(op)))
         }
+    }
+}
+
+// The loop pays for the encoded command, so a stream's writer needs no memory for it.
+fn encoded_command(command: runner.HostCommand) -> Option[SentCommand] {
+    let codec: std.codec.Codec[runner.HostCommand] = std.codec.of()
+    let mut body: Bytes = list.new()
+    if result.is_err(std.codec.encode(codec, mut body, command)) {
+        return None
+    }
+    let accepts = if let HostStoreAccepted | HostStoreAcceptedFront = command {
+        true
+    } else {
+        false
+    }
+    Some((take body, accepts))
+}
+
+fn rooms_of(side: ChildSide, lane: ChildLane) -> Option[View[Rooms]] in side {
+    match lane {
+        LifecycleLane => Some(view side.rooms),
+        PlacesLane => match view side.places {
+            Some(stream) => Some(view stream.rooms),
+            None => None,
+        },
+    }
+}
+
+// False when the launcher has no memory for the frame. The stream then ends.
+fn lend_room(rooms: Rooms, size: u64) -> bool {
+    let mut room: Bytes = list.new()
+    result.is_ok(list.try_reserve(mut room, size))
+        && result.is_ok(channel.try_send(rooms.lent, take room))
+}
+
+fn give_back(rooms: Rooms, take room: Bytes, lent: bool) {
+    if !lent {
+        list.clear(mut room)
+        // wake-only: a reader never has more rooms than the channel holds, and a closed
+        // channel means it ended.
+        let _ = channel.try_send(rooms.own, take room)
     }
 }
 
@@ -3679,6 +3801,7 @@ type PlacesReader: send {
     input: Receiver[ReadHalf],
     // Held while a management request waits for its answer.
     managing: Receiver[()],
+    rooms: ReaderRooms,
     to: Sender[Feed]
 }
 
@@ -3702,11 +3825,18 @@ fn skip(mut input: ReadHalf, count: u64) -> bool waits {
 // The child sends one management request at a time, so its largest frame is in
 // memory at most once.
 fn read_places(take seed: PlacesReader) -> () waits {
-    let PlacesReader(op, input: take opened, managing: take managing, to: take to) = take seed
+    let PlacesReader(
+        op,
+        input: take opened,
+        managing: take managing,
+        rooms: take rooms,
+        to: take to,
+    ) = take seed
     let Ok(take half) = channel.receive(opened) else {
         return
     }
     let mut input = take half
+    let mut made: u64 = 0
     loop {
         let mut head: Bytes = list.with_capacity(9)
         let Ok(true) = net.read_exact(mut input, mut head, 9, Never) else {
@@ -3734,15 +3864,8 @@ fn read_places(take seed: PlacesReader) -> () waits {
             }
             continue
         }
-        let mut frame: Bytes = list.with_capacity(size)
-        list.push(mut frame, opcode)
-        if size != 1 {
-            let Ok(true) = net.read_exact(mut input, mut frame, size - 1, Never) else {
-                break
-            }
-        }
-        if let Error(_) = channel.send(to, Observed(PlacesFrame(op, take frame))) {
-            return
+        if !hand_over(mut input, rooms, mut made, to, op, PlacesLane, [opcode], size - 1) {
+            break
         }
     }
     let _ = channel.send(to, Observed(PlacesClosed(op)))
@@ -3886,58 +4009,10 @@ type Opening = Opened(ChildSide) | NoRoom | NoCustody
 
 // host-run accepts the child's stream while it handles the start request, so
 // the stream must be connected and named first. A stream that no start follows
-// would be taken for the next child's, so both tasks are funded before it opens.
+// would be taken for the next child's, so its tasks are funded before it opens.
 fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed]) -> Opening waits {
-    let (give_input, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
-    let (give_output, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
-    let (
-        commands,
-        take received,
-    ): (Sender[runner.HostCommand], Receiver[runner.HostCommand]) = channel.new(64)
-    let Ok(
-        take reading,
-    ) = task.try_spawn(
-        tasks,
-        bytes 33554432,
-        ChildReader(op, input: take input, stream: clone(process.stream), to: channel.sender(to)),
-        read_child,
-    ) else {
+    let Some((take side, take streams)) = fund_child(tasks, op, process, to) else {
         return NoRoom
-    }
-    let Ok(
-        take writing,
-    ) = task.try_spawn(
-        tasks,
-        bytes 33554432,
-        op,
-        take output,
-        clone(process.input),
-        take received,
-        channel.sender(to),
-        write_child,
-    ) else {
-        let _ = task.cancel_join(take reading)
-        return NoRoom
-    }
-    let open = match process.stream {
-        Lifecycle | Exporting | Exchange => Some(take commands),
-        AnswerOnly(_) => None,
-    }
-    let mut side = ChildSide(
-        commands: take open,
-        reading: take reading,
-        writing: take writing,
-        places: None,
-    )
-    let mut streams: List[Halves] = list.new()
-    list.push(mut streams, (take give_input, take give_output))
-    if option.is_some(process.places) {
-        let Some((take places, take halves)) = open_places(tasks, op, to) else {
-            close_child(take side)
-            return NoRoom
-        }
-        side.places = Some(take places)
-        list.push(mut streams, take halves)
     }
     // host-run takes the lifecycle stream first and the Places stream second.
     for (reads, writes) in streams {
@@ -3947,6 +4022,76 @@ fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed])
         }
     }
     Opened(take side)
+}
+
+fn fund_child(
+    tasks: Tasks,
+    op: u64,
+    process: Process,
+    to: Sender[Feed],
+) -> Option[(ChildSide, List[Halves])] waits {
+    let (give_input, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
+    let (give_output, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
+    let (commands, take received): (Sender[SentCommand], Receiver[SentCommand]) = channel.new(64)
+    let (take rooms, take reader_rooms) = new_rooms()
+    let reader_bytes = match process.stream {
+        Lifecycle | Exporting | Exchange => CHILD_READER_BYTES,
+        // The tail that is kept, its copy and the list that grows between them.
+        AnswerOnly(bound) => int.saturating_add(int.saturating_mul(bound, 4), CHILD_TASK_BYTES),
+    }
+    let Ok(
+        take reading,
+    ) = task.try_spawn(
+        tasks,
+        bytes reader_bytes,
+        ChildReader(
+            op,
+            input: take input,
+            stream: clone(process.stream),
+            rooms: take reader_rooms,
+            to: channel.sender(to),
+        ),
+        read_child,
+    ) else {
+        return None
+    }
+    let Ok(
+        take writing,
+    ) = task.try_spawn(
+        tasks,
+        bytes CHILD_TASK_BYTES,
+        op,
+        take output,
+        clone(process.input),
+        take received,
+        channel.sender(to),
+        write_child,
+    ) else {
+        let _ = task.cancel_join(take reading)
+        return None
+    }
+    let open = match process.stream {
+        Lifecycle | Exporting | Exchange => Some(take commands),
+        AnswerOnly(_) => None,
+    }
+    let mut side = ChildSide(
+        commands: take open,
+        rooms: take rooms,
+        reading: take reading,
+        writing: take writing,
+        places: None,
+    )
+    let mut streams: List[Halves] = list.new()
+    list.push(mut streams, (take give_input, take give_output))
+    if option.is_some(process.places) {
+        let Some((take places, take halves)) = open_places(tasks, op, to) else {
+            close_child(take side)
+            return None
+        }
+        side.places = Some(take places)
+        list.push(mut streams, take halves)
+    }
+    Some((take side, take streams))
 }
 
 fn connect_child(
@@ -3976,12 +4121,19 @@ fn open_places(tasks: Tasks, op: u64, to: Sender[Feed]) -> Option[(PlacesStream,
     let (idle, take managing): (Sender[()], Receiver[()]) = channel.new(1)
     // try_send-drop-ok: the new channel holds one item and its receiver is still held here.
     let _ = channel.try_send(idle, ())
+    let (take rooms, take reader_rooms) = new_rooms()
     let Ok(
         take reading,
     ) = task.try_spawn(
         tasks,
-        bytes 33554432,
-        PlacesReader(op, input: take input, managing: take managing, to: channel.sender(to)),
+        bytes CHILD_READER_BYTES,
+        PlacesReader(
+            op,
+            input: take input,
+            managing: take managing,
+            rooms: take reader_rooms,
+            to: channel.sender(to),
+        ),
         read_places,
     ) else {
         return None
@@ -3990,7 +4142,7 @@ fn open_places(tasks: Tasks, op: u64, to: Sender[Feed]) -> Option[(PlacesStream,
         take writing,
     ) = task.try_spawn(
         tasks,
-        bytes 33554432,
+        bytes CHILD_TASK_BYTES,
         take output,
         take queued,
         take idle,
@@ -3999,7 +4151,12 @@ fn open_places(tasks: Tasks, op: u64, to: Sender[Feed]) -> Option[(PlacesStream,
         let _ = task.cancel_join(take reading)
         return None
     }
-    let stream = PlacesStream(answers: take answers, reading: take reading, writing: take writing)
+    let stream = PlacesStream(
+        answers: take answers,
+        rooms: take rooms,
+        reading: take reading,
+        writing: take writing,
+    )
     Some((take stream, (take give_input, take give_output)))
 }
 
@@ -4106,6 +4263,61 @@ pub fn serve(
                         settled = Some(op)
                     }
                     relay_report(mut l, mut pending, take report, mut consumed)
+                },
+                FrameRead(op, lane, take body, lent) => {
+                    let mut room = take body
+                    let report = match lane {
+                        LifecycleLane => {
+                            let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
+                            match std.codec.decode(codec, room) {
+                                Ok(take reply) => ChildReplied(op, take reply),
+                                Error(_) => {
+                                    settled = Some(op)
+                                    StreamClosed(op, false)
+                                },
+                            }
+                        },
+                        PlacesLane => PlacesFrame(
+                            op,
+                            if lent {
+                                replace(mut room, list.new())
+                            } else {
+                                clone(room)
+                            },
+                        ),
+                    }
+                    if let Some(side) = map.get(sides, op) {
+                        if let Some(rooms) = rooms_of(side, lane) {
+                            give_back(rooms, take room, lent)
+                        }
+                        relay_report(mut l, mut pending, take report, mut consumed)
+                    } else {
+                        list.new()
+                    }
+                },
+                RoomAsked(op, lane, size) => {
+                    let held = match map.get(sides, op) {
+                        Some(side) => match rooms_of(side, lane) {
+                            Some(rooms) => lend_room(rooms, size),
+                            None => true,
+                        },
+                        None => true,
+                    }
+                    if held {
+                        list.new()
+                    } else {
+                        let _ = stderr.write(
+                            err, "hirsel launcher: no memory for a frame of \(size) bytes from a child, so its stream ends\n",
+                        )
+                        let report = match lane {
+                            LifecycleLane => {
+                                settled = Some(op)
+                                StreamClosed(op, false)
+                            },
+                            PlacesLane => PlacesClosed(op),
+                        }
+                        relay_report(mut l, mut pending, take report, mut consumed)
+                    }
                 },
                 Staged(take event) => [Tell(take event)],
                 Collecting(take roots, grace_s, take reply) => {
@@ -4371,7 +4583,13 @@ pub fn serve(
                                     | runner.HostFrontOpen(..)
                                     | runner.HostAppDelivery(..) => Some(CommandUnsent(op)),
                             }
-                            if result.is_err(channel.try_send(commands, take sent)) {
+                            let queued = match encoded_command(sent) {
+                                Some(
+                                    take encoded,
+                                ) => result.is_ok(channel.try_send(commands, take encoded)),
+                                None => false,
+                            }
+                            if !queued {
                                 if let Some(take report) = take unsent {
                                     for take more in reported(mut l, take report) {
                                         list.push(mut next, take more)
