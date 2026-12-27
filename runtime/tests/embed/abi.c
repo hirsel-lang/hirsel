@@ -2,6 +2,7 @@
 #include "hirsel_embed.h"
 #include "fixture.h"
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -322,6 +323,19 @@ static void die_by(struct sigaction action) {
     assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
 }
 
+static void exec_grant(void) {
+    const char grant[] = "# Exec=/a b\n Exec=/policy tool", why[] = "TargetCapabilityUnsupported(Exec)";
+    cfg.exec_helper = (hirsel_bytes){(const uint8_t *)"/usr/bin/yes", 12};
+    stop(start());
+    cfg.grants = (hirsel_bytes){(const uint8_t *)grant, sizeof grant - 1};
+    unsigned before = launches;
+    reject(&cfg, HIRSEL_REFUSED);
+    assert(report.len == sizeof why - 1 && !memcmp(reason, why, sizeof why - 1) && launches == before);
+    assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+    cfg.grants = cfg.exec_helper = (hirsel_bytes){0};
+    assert_idle();
+}
+
 static void replaced_handler(void) {
     struct sigaction host = {.sa_handler = count}, ours, live;
     assert(!raise(SIGSEGV) && forwarded == 1);
@@ -354,6 +368,7 @@ int main(void) {
     independent_sessions();
     stop_race(0);
     stop_race(1);
+    exec_grant();
     replaced_handler();
     assert(!memcmp(manifest.ptr, expected, manifest.len));
     puts("embed v4 ABI, retained frames and cooperative stop passed");

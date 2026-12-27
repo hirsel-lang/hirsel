@@ -165,7 +165,10 @@ any workers and pollers already created. On stop, the runtime drains admitted ho
 joins its workers and helpers, and releases their pollers and cached stack mappings before
 a subsequent generation starts. An issued foreign `waits` call still has to return.
 
-**Exec in an embedded launch.** On Linux and macOS an embedded launch may hold `Exec` grants
+**Exec in an embedded launch.** Not built. The runtime archive has no helper client and no child
+operations, so today `start` refuses every `Exec` grant with
+`TargetCapabilityUnsupported(Exec)` and starts no process. The rest of this section, its laws and
+the `ExecHelper(..)` and `ExecSupervisor` reasons are the design. On Linux and macOS an embedded launch may hold `Exec` grants
 ([exec](exec.md)); on iOS EMB-7 refuses them. A standalone Linux run supervises its children in its
 own process (EXEC-6, EXEC-7), and to do so it changes that process's state: it becomes a child
 subreaper, makes itself non-dumpable, resets an ignored `SIGCHLD`, and kills and reaps
