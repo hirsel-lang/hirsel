@@ -1,0 +1,202 @@
+/// What a host tells the controller of the web names of its Places. The link loses, repeats and
+/// reorders datagrams, so each step names the set it starts from and the set it ends in, and the
+/// controller answers with the set it holds. A host sends what changed, and everything again to
+/// a controller that holds another set.
+pub type Mark: codec + key + send {
+    hi: u64,
+    lo: u64
+}
+
+pub type Step: codec + key + send {
+    base: Mark,
+    after: Mark,
+    rows: List[platform.operator.WebName],
+    gone: List[(u64, String)]
+}
+
+pub type Told {
+    mark: Mark,
+    rows: Map[(u64, String), platform.operator.WebName],
+}
+
+/// The host's side: what the controller is known to hold, and the step it has not answered.
+pub type Teller {
+    held: Told,
+    flight: Option[Step],
+}
+
+/// The controller's side: each host's incarnation and what it told.
+pub type Heard {
+    nodes: Map[u64, (u64, Told)],
+}
+
+const EMPTY: Mark = Mark(hi: 0, lo: 0)
+
+// A step fits one datagram beside its two marks. The longest row, 253 bytes of name and 160 of
+// reason, fits twice.
+const STEP_BYTES: u64 = 900
+
+const ROW_BYTES: u64 = 32
+
+fn nothing() -> Told {
+    Told(mark: EMPTY, rows: map.new())
+}
+
+pub fn teller() -> Teller {
+    Teller(held: nothing(), flight: None)
+}
+
+pub fn heard() -> Heard {
+    Heard(nodes: map.new())
+}
+
+/// The mark of a set is the exclusive or of its rows' digests, so a step costs its own rows.
+fn toggled(mark: Mark, row: platform.operator.WebName) -> Mark {
+    let co: std.codec.Codec[platform.operator.WebName] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(co, mut raw, row))
+    let digest = std.sha256.hash(raw)
+    let cells = bytebuf.view_inline(digest, 0, 32)
+    let mut at = 0u64
+    let hi = result.unwrap(std.codec.take_u64(cells, mut at))
+    let lo = result.unwrap(std.codec.take_u64(cells, mut at))
+    Mark(hi: mark.hi ^ hi, lo: mark.lo ^ lo)
+}
+
+fn put(mut told: Told, row: platform.operator.WebName) {
+    drop_row(mut told, (row.place, clone(row.name)))
+    told.mark = toggled(told.mark, row)
+    map.insert(mut told.rows, (row.place, clone(row.name)), clone(row))
+}
+
+fn drop_row(mut told: Told, key: (u64, String)) {
+    if let Some(old) = map.remove(mut told.rows, key) {
+        told.mark = toggled(told.mark, old)
+    }
+}
+
+fn applied(mut told: Told, step: Step) {
+    for key in step.gone {
+        drop_row(mut told, key)
+    }
+    for row in step.rows {
+        put(mut told, row)
+    }
+}
+
+pub fn told_of(rows: List[platform.operator.WebName]) -> Told {
+    let mut told = nothing()
+    for row in rows {
+        put(mut told, row)
+    }
+    take told
+}
+
+fn row_bytes(row: platform.operator.WebName) -> u64 {
+    let reason = match view row.certificate {
+        RefusedRow(why) => string.byte_len(why),
+        Proxied | Installed(_) | Ordering | NeedsAddress | NoIssuer => 0,
+    }
+    ROW_BYTES + string.byte_len(row.name) + reason
+}
+
+/// The step to send now: the one still unanswered, or the next part of what changed. With no
+/// change it is empty, and lets a new controller say that it holds nothing.
+pub fn step(mut t: Teller, wanted: Told) -> Step {
+    if let Some(flight) = view t.flight {
+        return clone(flight)
+    }
+    let mut next = Step(base: t.held.mark, after: t.held.mark, rows: list.new(), gone: list.new())
+    let mut room = STEP_BYTES
+    for (key, _) in t.held.rows {
+        let size = ROW_BYTES + string.byte_len(key.1)
+        if !map.contains(wanted.rows, key) && size <= room {
+            room -= size
+            list.push(mut next.gone, clone(key))
+        }
+    }
+    for (key, row) in wanted.rows {
+        let size = row_bytes(row)
+        let same = match map.get(t.held.rows, key) {
+            Some(old) => old == row,
+            None => false,
+        }
+        if !same && size <= room {
+            room -= size
+            list.push(mut next.rows, clone(row))
+        }
+    }
+    for key in next.gone {
+        if let Some(old) = map.get(t.held.rows, key) {
+            next.after = toggled(next.after, old)
+        }
+    }
+    for row in next.rows {
+        if let Some(old) = map.get(t.held.rows, (row.place, clone(row.name))) {
+            next.after = toggled(next.after, old)
+        }
+        next.after = toggled(next.after, row)
+    }
+    if next.after != next.base {
+        t.flight = Some(clone(next))
+    }
+    take next
+}
+
+/// Takes the controller's answer. True when the next step may go out at once.
+pub fn answered(mut t: Teller, mark: Mark) -> bool {
+    if let Some(take flight) = replace(mut t.flight, None) {
+        if flight.after == mark {
+            applied(mut t.held, flight)
+            return true
+        }
+        t.flight = Some(take flight)
+    }
+    if t.held.mark == mark {
+        return false
+    }
+    t.held = nothing()
+    t.flight = None
+    true
+}
+
+/// Takes a host's step and returns the mark of what the controller now holds.
+pub fn hear(mut h: Heard, node: u64, incarnation: u64, step: Step) -> Mark {
+    let mut told = match map.remove(mut h.nodes, node) {
+        Some((at, take known)) if at == incarnation => take known,
+        None | Some(..) => nothing(),
+    }
+    if told.mark != step.after && (told.mark == step.base || step.base == EMPTY) {
+        if told.mark != step.base {
+            told = nothing()
+        }
+        applied(mut told, step)
+        if told.mark != step.after {
+            told = nothing()
+        }
+    }
+    let mark = told.mark
+    map.insert(mut h.nodes, node, (incarnation, take told))
+    mark
+}
+
+/// What the controller's own host says, which it asks without a link.
+pub fn set(mut h: Heard, node: u64, incarnation: u64, rows: List[platform.operator.WebName]) {
+    let _ = map.remove(mut h.nodes, node)
+    map.insert(mut h.nodes, node, (incarnation, told_of(rows)))
+}
+
+/// The names that `node` told of `place` in this incarnation.
+pub fn names(h: Heard, node: u64, incarnation: u64, place: u64) -> List[platform.operator.WebName] {
+    let mut out: List[platform.operator.WebName] = list.new()
+    if let Some((at, told)) = map.get(h.nodes, node) {
+        if at == incarnation {
+            for (key, row) in told.rows {
+                if key.0 == place {
+                    list.push(mut out, clone(row))
+                }
+            }
+        }
+    }
+    take out
+}

@@ -1120,6 +1120,23 @@ can request local founder placement, which also verifies its Catalog attestation
   reads both from the host's node view and sends them in `MoveReport`. Status uses the
   current incarnation's latest report; until that report the count is zero. The count
   affects neither health nor placement.
+  Each host also tells the controller the public names of the Places it holds, one `WebName`
+  per name: the Place, the name, whether the Place serves, and what its certificate on this host
+  waits for. A Place serves when its run is ready, or when it stopped clean and starts at the next
+  request. A failing Place, and one that another holder deposed, does not. The certificate is
+  `Proxied` (the host's proxy ends TLS), `Installed(end)`, `RefusedRow(reason)`, `Ordering`
+  (DNS-01, which does not depend on where the name points), `NeedsAddress` (HTTP-01 and
+  TLS-ALPN-01, which need the name to point at this host) or `NoIssuer`. The name's own
+  certificate or its parent's wildcard counts until it ends.
+  The link sends these names as changes, `WebNames { base, after, rows, gone }`, each in one
+  datagram. `base` and `after` mark the sets before and after the change; a mark is the exclusive
+  or of the first 16 bytes of each row's SHA-256. The controller applies a step to the set
+  `base`, or from nothing when `base` is the empty set, and answers `WebNamesHeld(mark)` with
+  what it then holds. The host repeats an unanswered step with every `MoveReport`, sends the next
+  one on the answer, and sends an empty step when nothing changed. A controller that holds
+  another set, because it restarted or a step came late, gets every name again. The controller keeps the
+  names in memory per host incarnation. It takes the names of its own host from the `NodeAsk` it
+  already makes once a second.
   The Catalog, the controller, the journal helper and the launcher each log bucket failures as one
   line per `BUCKET_LOG_NS` (10 s), with counts by error class and at most three example
   Place numbers, and log one line when a whole window passes with none after a failure.

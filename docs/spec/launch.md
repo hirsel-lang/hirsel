@@ -6153,6 +6153,14 @@ its record, 250 ms after the refusal and then doubling to 8 s, until it applies 
 answer replaces it. `Expired` bytes are never installed again; only new bytes for that name
 clear it.
 
+**Certified names.** The ingress also reports each name whose installed certificate changes, one
+control frame 14 per name: the certificate's end in wall milliseconds as a `u64`, then the name.
+End 0 means that the name lost its certificate. An end of all ones means that the certificate was
+given at start and no answer replaces it. The empty name with that end means that the host's proxy ends
+TLS for every name. Changes go out before the refused set of the same answer. The launcher keeps
+the current names, sends each change to the catalog host as `EdgeCertified(name, end)`, and sends
+all of them again after `Inventory`.
+
 **Recovery.** Each leg recovers by sending its whole state again, and neither waits for
 the other.
 
