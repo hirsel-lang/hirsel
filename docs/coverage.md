@@ -194,12 +194,17 @@ seeds and keep their coverage.
 
 | Command | Does |
 |---|---|
-| `hirsel coverage merge FILE... [-o FILE]` | adds the profiles together and prints the report |
+| `hirsel coverage merge INPUT... [-o FILE]` | adds the profiles together and prints the report |
 | `hirsel coverage diff BASE NEW` | compares two profiles, as `--coverage-base` does |
 | `hirsel coverage diff PROFILE --test DEFINITION` | compares one test with all the others. `+` marks a site that only the others reached, and `-` one that only this test reached |
 
 All three take `--json`. `merge` also takes `--base FILE` and `--targets FILE`, which work like
 `--coverage-base` and `--coverage-targets`.
+
+Each merge input can be a file, a directory or `@LIST`. A directory contributes its regular
+files in name order, without descending into subdirectories. LIST is a UTF-8 file with one
+profile path per line. Relative paths start at the working directory. Blank lines are skipped.
+A refused profile is named in the error.
 
 `merge` refuses profiles that:
 

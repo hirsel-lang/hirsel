@@ -645,7 +645,7 @@ records (R28).
 | `--coverage-base FILE` | adds a diff against an earlier profile |
 | `--coverage-targets FILE` | restricts the list of unreached sites to the source ranges in FILE |
 | `--coverage-runs` | keeps one row per run in the profile |
-| `hirsel coverage merge FILE... [--base FILE] [--targets FILE] [--json] [-o FILE]` | merges profiles and reports; runs nothing |
+| `hirsel coverage merge INPUT... [--base FILE] [--targets FILE] [--json] [-o FILE]` | merges profile files, directories and `@LIST` files (one path per line) and reports the result without running tests |
 | `hirsel coverage diff BASE NEW [--json]` | lists the sites reached in one profile and not the other |
 | `hirsel coverage diff PROFILE --test DEFINITION [--json]` | lists the sites only the profile's other tests reached, and only that test reached |
 
