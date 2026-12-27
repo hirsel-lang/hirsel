@@ -49,6 +49,12 @@ A stage run by the compiler it stages links the launcher in its own process. Wit
 `--fresh`, and when the compiler moved, a sealed builder made by the new fixed point
 links it instead. Both must produce the same bytes.
 
+C2 builds the helpers, the workers and that builder at once, while C3 is still being
+built. `HIRSEL_MAX_JOBS` bounds how many run at a time. A stage reports nothing and
+stores no launcher or fixed point until C2 and C3 are the same bytes. Each image is cached under
+its compiler, its shell and its sources. With `--fresh` a stage builds every image, and one that
+differs from the cached image fails it.
+
 ## Self-rebuild checks
 
 `seed-build.yml` runs both on every push to main and in the nightly run. Each build

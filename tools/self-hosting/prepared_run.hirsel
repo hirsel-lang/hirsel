@@ -2450,6 +2450,16 @@ fn run_sealed_bounded_err(
     stderr_limit: u64,
     live_err: Option[Stderr],
 ) -> Result[(u8, bool, Bytes, Bytes), ExecError] waits {
+    let started = issue_sealed(workspace, image, arguments, stdin_data)?
+    collect_with_err(take started, timeout_ms, stdout_limit, stderr_limit, live_err)
+}
+
+fn issue_sealed(
+    workspace: Dir,
+    image: Bytes,
+    arguments: List[String],
+    stdin_data: Bytes,
+) -> Result[(Proc, HostFile, HostFile), ExecError] waits {
     if list.is_empty(arguments) {
         return Error(Denied)
     }
@@ -2461,7 +2471,136 @@ fn run_sealed_bounded_err(
     let identity: List[u64] = [dev, ino]
     let started = issue_piped(fd, workspace, argv, stdin_data, identity)
     let _ = host.close(take fd)
-    collect_with_err((take started)?, timeout_ms, stdout_limit, stderr_limit, live_err)
+    take started
+}
+
+type SealedRun {
+    id: u64,
+    deadline_ns: u64,
+    out: HostFile,
+    err: HostFile,
+}
+
+/// Sealed programs that run side by side, at most as many as the host's job limit. Each writes to
+/// files of its own, so one that has ended holds up no other until `pool_collect` asks for it.
+/// Dropping the pool kills those still running.
+pub type SealedPool {
+    limit: u64,
+    next: u64,
+    // The process of `runs[i]` is `procs[i]`.
+    procs: List[Proc],
+    runs: List[SealedRun],
+    ended: List[(u64, (u8, bool, Bytes, Bytes))],
+}
+
+pub fn sealed_pool() -> SealedPool waits {
+    let width = test_parallelism()
+    SealedPool(
+        limit: if width == 0 {
+            1
+        } else {
+            width
+        },
+        next: 0,
+        procs: list.new(),
+        runs: list.new(),
+        ended: list.new(),
+    )
+}
+
+/// Starts a program as soon as the pool has room, and returns what `pool_collect` takes.
+pub fn pool_start(
+    mut pool: SealedPool,
+    workspace: Dir,
+    image: Bytes,
+    arguments: List[String],
+    stdin_data: Bytes,
+    timeout_ms: i64,
+) -> Result[u64, ExecError] waits {
+    while list.len(pool.procs) >= pool.limit {
+        pool_reap(mut pool)?
+    }
+    let (take child, take out, take err) = issue_sealed(workspace, image, arguments, stdin_data)?
+    let id = pool.next
+    pool.next += 1
+    let deadline_ns = sample_time() + int.narrow(timeout_ms) * 1000000
+    list.push(mut pool.procs, take child)
+    list.push(mut pool.runs, SealedRun(id, deadline_ns, out: take out, err: take err))
+    Ok(id)
+}
+
+/// Waits for one program, as `run_sealed_piped` does.
+pub fn pool_collect(
+    mut pool: SealedPool,
+    id: u64,
+) -> Result[(u8, bool, Bytes, Bytes), ExecError] waits {
+    loop {
+        for i in 0u64 .. list.len(pool.ended) {
+            if pool.ended[i].0 == id {
+                let last = list.len(pool.ended) - 1
+                list.swap(mut pool.ended, i, last)
+                let Some((_, take done)) = list.pop(mut pool.ended) else {
+                    return Error(Other(5))
+                }
+                return Ok(take done)
+            }
+        }
+        if list.is_empty(pool.procs) {
+            return Error(Denied)
+        }
+        pool_reap(mut pool)?
+    }
+}
+
+// Waits until one running program ends or passes its deadline.
+fn pool_reap(mut pool: SealedPool) -> Result[(), ExecError] waits {
+    let mut first = 0u64
+    for i in 1u64 .. list.len(pool.runs) {
+        if pool.runs[i].deadline_ns < pool.runs[first].deadline_ns {
+            first = i
+        }
+    }
+    let now = sample_time()
+    let deadline = pool.runs[first].deadline_ns
+    let wait_ms: i64 = if now >= deadline {
+        0
+    } else {
+        int.narrow((deadline - now + 999999) / 1000000)
+    }
+    let ready = poll_ready(pool.procs, wait_ms)?
+    let timed_out = ready >= list.len(pool.procs)
+    let at = if timed_out {
+        first
+    } else {
+        ready
+    }
+    let last = list.len(pool.procs) - 1
+    list.swap(mut pool.procs, at, last)
+    list.swap(mut pool.runs, at, last)
+    let (
+        Some(take proc),
+        Some(take run),
+    ) = (list.pop(mut pool.procs), list.pop(mut pool.runs)) else {
+        return Error(Other(5))
+    }
+    let SealedRun(id, deadline_ns: _, out: take out, err: take err) = take run
+    if timed_out {
+        // Dropping `proc` kills its process group.
+        let _ = take proc
+        let _ = host.close(take out)
+        let _ = host.close(take err)
+        list.push(mut pool.ended, (id, (124u8, true, b"", b"")))
+        return Ok(())
+    }
+    let mut child = take proc
+    let status = match exec.wait(mut child, Never)? {
+        Exited(code) => code,
+        Signalled(sig) => 128u8 + sig,
+    }
+    let out_bytes = captured(take out)?
+    let err_bytes = captured(take err)?
+    list.push(mut pool.ended, (id, (status, false, take out_bytes, take err_bytes)))
+    Ok(())
 }
 
 fn collect(

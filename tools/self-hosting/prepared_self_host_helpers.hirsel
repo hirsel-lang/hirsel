@@ -72,37 +72,96 @@ fn helper_key(
     Ok(take key)
 }
 
-fn cached_helper(
-    on: HelperTarget,
-    cache: BuildCache,
+// One image of the kit: held by the cache, or being built by a sealed compiler.
+type Component {
     label: String,
     key: (Bytes, Bytes),
     limit: u64,
-) -> Result[Option[(Bytes, Bytes, bool)], String] waits {
-    let Some((take cached, _)) = cache_lookup(cache, key.0, key.1)? else {
-        return Ok(None)
-    }
-    if !matches_shell(on.shell, cached, limit) {
-        return Error("cached \(label) image is invalid")
-    }
-    let digest = sha256_vec(cached)
-    Ok(Some((take cached, take digest, true)))
+    held: Option[Bytes],
+    run: Option[u64],
 }
 
-// Runs the compiler for a helper, links its output on a Mac and stores the image.
-fn built_helper(
+// Starts the build of a component unless the cache holds it. `request` gives the compiler's
+// arguments and input. A fresh build runs either way, and must equal what the cache holds.
+fn start_component(
     d: Dir,
-    on: HelperTarget,
+    mut pool: prepared_run.SealedPool,
     cache: BuildCache,
-    driver_c3: Bytes,
+    shell: Bytes,
+    compiler: Bytes,
     label: String,
+    take key: (Bytes, Bytes),
+    limit: u64,
+    fresh: bool,
+    request: scoped fn() -> Result[(List[String], Bytes), String] waits,
+) -> Result[Component, String] waits {
+    let mut held: Option[Bytes] = None
+    if let Some((take cached, _)) = cache_lookup(cache, key.0, key.1)? {
+        if !matches_shell(shell, cached, limit) {
+            return Error("cached \(label) image is invalid")
+        }
+        held = Some(take cached)
+    }
+    let mut run: Option[u64] = None
+    if fresh || held == None {
+        let (argv, payload) = request()?
+        run = Some(start_sealed(d, mut pool, label, compiler, argv, payload)?)
+    }
+    Ok(Component(label: clone(label), key: take key, limit, held: take held, run))
+}
+
+fn start_sealed(
+    d: Dir,
+    mut pool: prepared_run.SealedPool,
+    label: String,
+    image: Bytes,
     argv: List[String],
     payload: Bytes,
-    key: (Bytes, Bytes),
-    limit: u64,
+) -> Result[u64, String] waits {
+    let run = prepared_run.pool_start(mut pool, d, image, argv, payload, STAGE_TIMEOUT_MS)
+        ?=> |_| "\(label) sealed execution failed"
+    Ok(run)
+}
+
+fn finish_sealed(
+    mut pool: prepared_run.SealedPool,
+    label: String,
+    run: u64,
+) -> Result[Bytes, String] waits {
+    let (
+        status,
+        timed_out,
+        take out,
+        take err,
+    ) = prepared_run.pool_collect(mut pool, run) ?=> |_| "\(label) sealed execution failed"
+    if timed_out {
+        return Error("\(label) timed out")
+    }
+    if status != 0 || !list.is_empty(err) {
+        return Error("\(label) failed (rc \(status)): \(string.lossy_utf8(err))")
+    }
+    Ok(take out)
+}
+
+// The image of a component, its digest and whether the cache supplied it. A Mac helper is linked
+// here, and a new image is stored.
+fn finish_component(
+    mut pool: prepared_run.SealedPool,
+    cache: BuildCache,
+    shell: Bytes,
+    link: Option[(Dir, List[(String, String)])],
+    take c: Component,
 ) -> Result[(Bytes, Bytes, bool), String] waits {
-    let mut image = sealed_compile(d, label, driver_c3, argv, payload)?
-    if let Some((tools, pins)) = view on.link {
+    let Component(label, key, limit, held: take held, run) = take c
+    let Some(ticket) = run else {
+        let Some(take image) = take held else {
+            return Error("\(label) was neither held nor built")
+        }
+        let digest = sha256_vec(image)
+        return Ok((take image, take digest, true))
+    }
+    let mut image = finish_sealed(mut pool, label, ticket)?
+    if let Some((tools, pins)) = view link {
         let (
             take linked,
             _,
@@ -111,12 +170,29 @@ fn built_helper(
             ?=> |why| "\(label): \(why)"
         image = take linked
     }
-    if !matches_shell(on.shell, image, limit) {
+    if !matches_shell(shell, image, limit) {
         return Error("\(label) output does not run on its target (\(list.len(image)) bytes)")
     }
-    let _ = cache_store(cache, key.0, key.1, image)?
+    store_built(cache, label, key, held, image)?
     let digest = sha256_vec(image)
     Ok((take image, take digest, false))
+}
+
+fn store_built(
+    cache: BuildCache,
+    label: String,
+    key: (Bytes, Bytes),
+    held: Option[Bytes],
+    built: Bytes,
+) -> Result[(), String] waits {
+    if let Some(prior) = view held {
+        if prior != built {
+            return Error("cached \(label) differs from a fresh build")
+        }
+        return Ok(())
+    }
+    let _ = cache_store(cache, key.0, key.1, built)?
+    Ok(())
 }
 
 pub fn write_staged_rel(d: Dir, rel: String, data: Bytes, mode: u64) -> Result[(), String] waits {
@@ -368,24 +444,34 @@ fn compile_via_driver(
     Ok(take out_bytes)
 }
 
-fn compiled_helper(
+fn start_helper(
     d: Dir,
+    mut pool: prepared_run.SealedPool,
     on: HelperTarget,
     cache: BuildCache,
-    driver_c3: Bytes,
-    driver_digest: Bytes,
+    boot: DriverBoot,
     label: String,
     grants: List[String],
     units: List[(String, Bytes)],
     extras: List[(String, Bytes)],
     limit: u64,
-) -> Result[(Bytes, Bytes, bool), String] waits {
-    let key = helper_key(on, driver_digest, label, grants, units, extras)?
-    if let Some(take held) = cached_helper(on, cache, label, key, limit)? {
-        return Ok(take held)
-    }
-    let (argv, payload) = driver_words(on.shell, hex_encode(on.descriptor), grants, units)
-    built_helper(d, on, cache, driver_c3, label, argv, payload, key, limit)
+    fresh: bool,
+) -> Result[Component, String] waits {
+    let key = helper_key(on, boot.digest, label, grants, units, extras)?
+    start_component(
+        d,
+        mut pool,
+        cache,
+        on.shell,
+        boot.image,
+        label,
+        take key,
+        limit,
+        fresh,
+        scoped fn() -> Result[(List[String], Bytes), String] waits {
+            Ok(driver_words(on.shell, hex_encode(on.descriptor), grants, units))
+        },
+    )
 }
 
 /// The units secret-tool is compiled from. `hirsel self-host check` checks the same ones.
@@ -440,26 +526,28 @@ pub fn secret_tool_units(d: Dir) -> Result[List[(String, Bytes)], String] waits 
     Ok(take units)
 }
 
-pub fn build_secret_tool(
+fn start_secret_tool(
     d: Dir,
+    mut pool: prepared_run.SealedPool,
     cache: BuildCache,
-    driver_c3: Bytes,
-    driver_digest: Bytes,
+    boot: DriverBoot,
     on: HelperTarget,
-) -> Result[(Bytes, Bytes, bool), String] waits {
+    fresh: bool,
+) -> Result[Component, String] waits {
     let units = secret_tool_units(d)?
     let grants: List[String] = ["--grant", "Random"]
-    compiled_helper(
+    start_helper(
         d,
+        mut pool,
         on,
         cache,
-        driver_c3,
-        driver_digest,
+        boot,
         "secret-tool",
         grants,
         units,
         [("grants", sha256_vec(b"Random\n"))],
         PRODUCER_LIMIT_BYTES,
+        fresh,
     )
 }
 
@@ -545,26 +633,28 @@ pub fn place_starter_units(d: Dir) -> Result[List[(String, Bytes)], String] wait
     Ok(take units)
 }
 
-pub fn build_place_starter(
+fn start_place_starter(
     d: Dir,
+    mut pool: prepared_run.SealedPool,
     cache: BuildCache,
-    driver_c3: Bytes,
-    driver_digest: Bytes,
+    boot: DriverBoot,
     on: HelperTarget,
-) -> Result[(Bytes, Bytes, bool), String] waits {
+    fresh: bool,
+) -> Result[Component, String] waits {
     let units = place_starter_units(d)?
     let grants: List[String] = ["--dir", ".", "--grant", "Random"]
-    compiled_helper(
+    start_helper(
         d,
+        mut pool,
         on,
         cache,
-        driver_c3,
-        driver_digest,
+        boot,
         "place-starter",
         grants,
         units,
         [("grants", sha256_vec(b"Dir=.\nRandom\n"))],
         PRODUCER_LIMIT_BYTES,
+        fresh,
     )
 }
 
@@ -595,28 +685,30 @@ pub fn dev_control_units(d: Dir) -> Result[List[(String, Bytes)], String] waits 
     Ok(take units)
 }
 
-pub fn build_dev_control(
+fn start_dev_control(
     d: Dir,
+    mut pool: prepared_run.SealedPool,
     cache: BuildCache,
-    driver_c3: Bytes,
-    driver_digest: Bytes,
+    boot: DriverBoot,
     on: HelperTarget,
-) -> Result[(Bytes, Bytes, bool), String] waits {
+    fresh: bool,
+) -> Result[Component, String] waits {
     let units = dev_control_units(d)?
     let grants: List[
         String,
     ] = ["--grant", "ReadOnlyDir=.", "--grant", "UnixClient=/proc/self/fd/8", "--grant", "Clock"]
-    compiled_helper(
+    start_helper(
         d,
+        mut pool,
         on,
         cache,
-        driver_c3,
-        driver_digest,
+        boot,
         "dev-control",
         grants,
         units,
         [],
         DEV_CONTROL_LIMIT_BYTES,
+        fresh,
     )
 }
 
@@ -731,50 +823,74 @@ pub fn hirsel_lsp_units(
     Ok(take files)
 }
 
-pub fn build_hirsel_lsp(
+fn start_hirsel_lsp(
     d: Dir,
+    mut pool: prepared_run.SealedPool,
     cache: BuildCache,
-    driver_c3: Bytes,
-    driver_digest: Bytes,
+    boot: DriverBoot,
     on: HelperTarget,
     std_kit: Bytes,
     diag_data: Bytes,
     rule_links: Bytes,
     lock_witness_data: Bytes,
     settings_data: Bytes,
-) -> Result[(Bytes, Bytes, bool), String] waits {
+    fresh: bool,
+) -> Result[Component, String] waits {
     let files = hirsel_lsp_units(d, diag_data, rule_links, lock_witness_data, settings_data)?
     let std_sha = sha256_vec(std_kit)
-    let key = helper_key(on, driver_digest, "hirsel-lsp", [], files, [("std", clone(std_sha))])?
-    if let Some(take held) = cached_helper(on, cache, "hirsel-lsp", key, LSP_LIMIT_BYTES)? {
-        return Ok(take held)
-    }
-
-    let raw_capture = frame_capture(files)
-    let cap_sha_hex = hex_encode(sha256_vec(raw_capture))
-    let std_sha_hex = hex_encode(std_sha)
-    let desc_hex = hex_encode(on.descriptor)
-    let mut payload: Bytes = list.with_capacity(
-        list.len(on.shell) + list.len(std_kit) + list.len(raw_capture),
+    let key = helper_key(on, boot.digest, "hirsel-lsp", [], files, [("std", clone(std_sha))])?
+    start_component(
+        d,
+        mut pool,
+        cache,
+        on.shell,
+        boot.image,
+        "hirsel-lsp",
+        take key,
+        LSP_LIMIT_BYTES,
+        fresh,
+        scoped fn() -> Result[(List[String], Bytes), String] waits {
+            Ok(package_words(
+                "hirsel-lsp",
+                frame_capture(files),
+                Some(clone(std_kit)),
+                on.shell,
+                on.descriptor,
+            ))
+        },
     )
-    list.append(mut payload, on.shell)
-    list.append(mut payload, std_kit)
-    list.append(mut payload, raw_capture)
-    let argv: List[
+}
+
+// The compiler's arguments and input for a program of a captured workspace.
+fn package_words(
+    member: String,
+    capture: Bytes,
+    std_capture: Option[Bytes],
+    shell: Bytes,
+    descriptor: Bytes,
+) -> (List[String], Bytes) {
+    let mut argv: List[
         String,
     ] = [
         "hirsel-compiler",
         "standalone",
         "--package",
-        "hirsel-lsp",
-        take cap_sha_hex,
-        "--std", "\(list.len(std_kit))",
-        take std_sha_hex,
-        "--shell", "\(list.len(on.shell))",
-        "--descriptor",
-        take desc_hex,
+        clone(member),
+        hex_encode(sha256_vec(capture)),
     ]
-    built_helper(d, on, cache, driver_c3, "hirsel-lsp", argv, payload, key, LSP_LIMIT_BYTES)
+    let mut payload = clone(shell)
+    if let Some(standard) = view std_capture {
+        list.push(mut argv, "--std")
+        list.push(mut argv, "\(list.len(standard))")
+        list.push(mut argv, hex_encode(sha256_vec(standard)))
+        list.append(mut payload, standard)
+    }
+    list.push(mut argv, "--shell")
+    list.push(mut argv, "\(list.len(shell))")
+    list.push(mut argv, "--descriptor")
+    list.push(mut argv, hex_encode(descriptor))
+    list.append(mut payload, capture)
+    (take argv, take payload)
 }
 
 // Where byte `at` of `text` is, as `unit:line:column`, and why it is refused.
@@ -996,15 +1112,33 @@ fn check_captured_decoder(standard: Bytes) -> Result[(), String] {
     Ok(())
 }
 
-pub fn stage_toolchain(
+// The helpers of a toolchain directory while they are built, and what the stage read for them.
+type ToolchainRun {
+    on: HelperTarget,
+    diag_data: Bytes,
+    rule_links: Bytes,
+    lock_witness_data: Bytes,
+    settings_data: Bytes,
+    sdk_protocol_data: Bytes,
+    std_entries: List[(String, Bytes)],
+    std_kit: Bytes,
+    schemas_kit: Bytes,
+    hdata_schemas: List[(String, Bytes)],
+    lsp: Component,
+    dev_control: Component,
+    place_starter: Component,
+    secret_tool: Component,
+}
+
+fn start_toolchain(
     d: Dir,
+    mut pool: prepared_run.SealedPool,
     cache: BuildCache,
     boot: DriverBoot,
     foreign: Option[(Bytes, Bytes)],
     out_rel: String,
-) -> Result[ToolchainStaged, String] waits {
-    let driver_c3 = view boot.image
-    let driver_digest = view boot.digest
+    fresh: bool,
+) -> Result[ToolchainRun, String] waits {
     // A Linux machine has one Direct shell, which also serves as its empty shell.
     let (shell, descriptor) = match foreign {
         Some(other) => (view other.0, view other.1),
@@ -1028,40 +1162,87 @@ pub fn stage_toolchain(
     let schemas_kit = capture_builtin_schemas(d)?
     let hdata_schemas = capture_hdata_schemas(d)?
 
-    let standard_digest = sha256_vec(std_kit)
-    let schemas_digest = sha256_vec(schemas_kit)
-
-    let (
-        take lsp_bytes,
-        take lsp_digest,
-        lsp_hit,
-    ) = build_hirsel_lsp(
+    let lsp = start_hirsel_lsp(
         d,
+        mut pool,
         cache,
-        driver_c3,
-        driver_digest,
+        boot,
         on,
         std_kit,
         diag_data,
         rule_links,
         lock_witness_data,
         settings_data,
+        fresh,
     )?
+    let place_starter = start_place_starter(d, mut pool, cache, boot, on, fresh)?
+    let dev_control = start_dev_control(d, mut pool, cache, boot, on, fresh)?
+    let secret_tool = start_secret_tool(d, mut pool, cache, boot, on, fresh)?
+    Ok(ToolchainRun(
+        on: take on,
+        diag_data: take diag_data,
+        rule_links: take rule_links,
+        lock_witness_data: take lock_witness_data,
+        settings_data: take settings_data,
+        sdk_protocol_data: take sdk_protocol_data,
+        std_entries: take std_entries,
+        std_kit: take std_kit,
+        schemas_kit: take schemas_kit,
+        hdata_schemas: take hdata_schemas,
+        lsp: take lsp,
+        dev_control: take dev_control,
+        place_starter: take place_starter,
+        secret_tool: take secret_tool,
+    ))
+}
+
+fn finish_toolchain(
+    d: Dir,
+    mut pool: prepared_run.SealedPool,
+    cache: BuildCache,
+    take run: ToolchainRun,
+    out_rel: String,
+) -> Result[ToolchainStaged, String] waits {
+    let ToolchainRun(
+        on,
+        diag_data: take diag_data,
+        rule_links: take rule_links,
+        lock_witness_data: take lock_witness_data,
+        settings_data: take settings_data,
+        sdk_protocol_data: take sdk_protocol_data,
+        std_entries,
+        std_kit,
+        schemas_kit,
+        hdata_schemas,
+        lsp: take lsp,
+        dev_control: take dev_control,
+        place_starter: take place_starter,
+        secret_tool: take secret_tool,
+    ) = take run
+    let shell = view on.shell
+    let descriptor = view on.descriptor
+    let standard_digest = sha256_vec(std_kit)
+    let schemas_digest = sha256_vec(schemas_kit)
     let (
-        take dev_ctrl_bytes,
+        lsp_bytes,
+        take lsp_digest,
+        lsp_hit,
+    ) = finish_component(mut pool, cache, shell, on.link, take lsp)?
+    let (
+        dev_ctrl_bytes,
         take dev_control_digest,
         dev_control_hit,
-    ) = build_dev_control(d, cache, driver_c3, driver_digest, on)?
+    ) = finish_component(mut pool, cache, shell, on.link, take dev_control)?
     let (
-        take starter_bytes,
+        starter_bytes,
         take place_starter_digest,
         place_starter_hit,
-    ) = build_place_starter(d, cache, driver_c3, driver_digest, on)?
+    ) = finish_component(mut pool, cache, shell, on.link, take place_starter)?
     let (
-        take secret_bytes,
+        secret_bytes,
         take secret_tool_digest,
         secret_tool_hit,
-    ) = build_secret_tool(d, cache, driver_c3, driver_digest, on)?
+    ) = finish_component(mut pool, cache, shell, on.link, take secret_tool)?
 
     let tools_rel = "\(out_rel)/toolchain"
     write_staged_rel(d, "\(tools_rel)/shell", shell, MODE_STAGE_DATA)?

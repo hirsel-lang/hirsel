@@ -404,29 +404,6 @@ fn build_owner_units(
     Ok((take owner, source))
 }
 
-fn emit_owner_metadata(owner: List[(String, Bytes)], raw_sha256: Bytes) -> Bytes {
-    let mut out: Bytes = list.with_capacity(8192)
-    push_str(mut out, "fn unit_names() -> List[String] { [")
-    for i in 0u64 .. list.len(owner) {
-        if i > 0 {
-            push_str(mut out, ", ")
-        }
-        push_str(mut out, "\"\(owner[i].0)\"")
-    }
-    push_str(mut out, "] }\nfn unit_ends() -> List[u64] { [")
-    let mut acc = 0u64
-    for i in 0u64 .. list.len(owner) {
-        acc += list.len(owner[i].1)
-        if i > 0 {
-            push_str(mut out, ", ")
-        }
-        push_str(mut out, "\(acc)")
-    }
-    push_str(mut out, "] }\n")
-    list.append(mut out, emit_constant("source_pin", raw_sha256))
-    take out
-}
-
 fn write_if_changed(d: Dir, rel: String, data: Bytes) -> Result[(), String] waits {
     match read_regular_bounded(d, clone(rel), SOURCE_FILE_LIMIT_BYTES) {
         Ok(existing) if existing == data => return Ok(()),
@@ -602,54 +579,29 @@ fn named_launcher(
 }
 
 // The compiler moved, so a builder compiled by its fixed point links the launcher.
-fn sealed_launcher(
+fn start_sealed_launcher(
     d: Dir,
-    cache: BuildCache,
+    mut pool: prepared_run.SealedPool,
     boot: DriverBoot,
-    compiler_units: List[(String, Bytes)],
+    builder: Bytes,
     owner: List[(String, Bytes)],
-    take raw: Bytes,
+    raw: Bytes,
+    raw_sha: Bytes,
     triple: String,
-) -> Result[Bytes, String] waits {
-    let meta = emit_owner_metadata(owner, sha256_vec(raw))
-    let (
-        builder,
-        _,
-        _,
-    ) = build_launcher_builder(
-        d,
-        cache,
-        boot.image,
-        boot.digest,
-        boot.shell,
-        boot.descriptor,
-        compiler_units,
-        meta,
-    )?
-    let mut argv: List[String] = ["launcher-builder"]
-    let identity = launcher_identity(triple, boot.digest)
-    if !string.is_empty(identity) {
-        list.push(mut argv, clone(triple))
-        list.push(mut argv, take identity)
+) -> Result[u64, String] waits {
+    let mut argv: List[
+        String,
+    ] = ["launcher-builder", clone(triple), launcher_identity(triple, boot.digest)]
+    for (name, data) in owner {
+        list.push(mut argv, "\(name):\(list.len(data))")
     }
-    let (
-        status,
-        timed_out,
-        take obj,
-        take err_bytes,
-    ) = prepared_run.run_sealed_piped(d, builder, argv, raw, STAGE_TIMEOUT_MS)
-        ?=> |_| "launcher-builder sealed execution failed"
-    if timed_out {
-        return Error("launcher-builder timed out")
-    }
-    if status != 0u8 || !list.is_empty(err_bytes) {
-        return Error("launcher-builder failed (rc \(status)): \(string.lossy_utf8(err_bytes))")
-    }
-    Ok(take obj)
+    let mut payload = clone(raw_sha)
+    list.append(mut payload, raw)
+    start_sealed(d, mut pool, "launcher", builder, argv, payload)
 }
 
-fn driver_fixpoint(boot: DriverBoot) -> String {
-    match boot.evidence {
+fn driver_fixpoint(evidence: BootEvidence) -> String {
+    match evidence {
         Reused => "reused",
         Compared(..) => "compared",
     }
@@ -747,12 +699,24 @@ fn serve_stage_toolchain(
         Ok(take c) => take c,
         Error(msg) => return sh_err(1, msg),
     }
-    let boot = match bootstrap_driver(d, t, launcher, cache, compiler_rel, false) {
+    let mut pool = prepared_run.sealed_pool()
+    let (
+        boot,
+        take proof,
+    ) = match start_driver(d, mut pool, t, launcher, cache, clone(compiler_rel), false) {
         Ok(take b) => take b,
         Error(msg) => return sh_err(1, msg),
     }
-    let staged = match stage_toolchain(d, cache, boot, None, clone(out_rel)) {
+    let started = match start_toolchain(d, mut pool, cache, boot, None, clone(out_rel), false) {
         Ok(take s) => take s,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let staged = match finish_toolchain(d, mut pool, cache, take started, clone(out_rel)) {
+        Ok(take s) => take s,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let (_, evidence) = match prove_driver(d, mut pool, cache, boot, compiler_rel, take proof) {
+        Ok(take proven) => take proven,
         Error(msg) => return sh_err(1, msg),
     }
 
@@ -762,7 +726,7 @@ fn serve_stage_toolchain(
     string.push(mut out, ",\"driver_digest\":")
     std.json.push_quoted(mut out, hex_encode(boot.digest))
     string.push(mut out, ",\"driver_fixpoint\":")
-    std.json.push_quoted(mut out, driver_fixpoint(boot))
+    std.json.push_quoted(mut out, driver_fixpoint(evidence))
     string.push(mut out, ",\"lsp_digest\":")
     std.json.push_quoted(mut out, hex_encode(staged.lsp_digest))
     string.push(mut out, ",\"lsp_hit\":")
@@ -1076,7 +1040,11 @@ pub fn serve_stage(
             Error(msg) => return sh_err(1, msg),
         }
     }
-    let boot = match bootstrap_driver(d, t, launcher, cache, clone(compiler_rel), fresh) {
+    let mut pool = prepared_run.sealed_pool()
+    let (
+        boot,
+        take proof,
+    ) = match start_driver(d, mut pool, t, launcher, cache, clone(compiler_rel), fresh) {
         Ok(take b) => take b,
         Error(msg) => return sh_err(1, msg),
     }
@@ -1091,7 +1059,44 @@ pub fn serve_stage(
         program,
         program_descriptor,
     ) = option.unwrap_or(take supplied_program, (clone(boot.shell), clone(boot.descriptor)))
-    let staged = match stage_toolchain(d, cache, boot, foreign, clone(out_rel)) {
+    // Everything the new compiler builds starts here. The launcher pins the helpers, so it alone
+    // waits for others.
+    let toolchain = match start_toolchain(
+        d,
+        mut pool,
+        cache,
+        boot,
+        foreign,
+        clone(out_rel),
+        fresh,
+    ) {
+        Ok(take run) => take run,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let mut builder: Option[Component] = None
+    if !own {
+        builder = match start_launcher_builder(d, mut pool, cache, boot, snap1.units, fresh) {
+            Ok(take run) => Some(take run),
+            Error(msg) => return sh_err(1, msg),
+        }
+    }
+    let workers = if cross || option.is_some(distribution) {
+        []
+    } else {
+        match start_compiler_workers(
+            d,
+            mut pool,
+            cache,
+            boot,
+            snap1.manifest_digest,
+            clone(compiler_rel),
+            fresh,
+        ) {
+            Ok(take runs) => take runs,
+            Error(msg) => return sh_err(1, msg),
+        }
+    }
+    let staged = match finish_toolchain(d, mut pool, cache, take toolchain, clone(out_rel)) {
         Ok(take s) => take s,
         Error(msg) => return sh_err(1, msg),
     }
@@ -1236,38 +1241,84 @@ pub fn serve_stage(
         return sh_err(1, "failed to derive private-launcher cache key")
     }
 
-    let found = if debug_info {
-        Ok(None)
-    } else {
-        cache_lookup(cache, l_scope, l_key)
+    let mut held: Option[Bytes] = None
+    if !debug_info {
+        held = match cache_lookup(cache, l_scope, l_key) {
+            Ok(Some((take cached, _))) => Some(take cached),
+            Ok(None) => None,
+            Error(msg) => return sh_err(1, msg),
+        }
     }
-    let (take launcher_elf, launcher_hit) = match take found {
-        Ok(Some((take cached, _))) => {
-            (take cached, true)
-        },
-        Ok(None) => {
+    let launcher_hit = !fresh && option.is_some(held)
+    let mut linking: Option[u64] = None
+    let mut object: Bytes = []
+    if !launcher_hit {
+        if let Some(take run) = take builder {
+            let image = match finish_component(mut pool, cache, boot.shell, None, take run) {
+                Ok((take image, _, _)) => take image,
+                Error(msg) => return sh_err(1, msg),
+            }
+            linking = match start_sealed_launcher(
+                d,
+                mut pool,
+                boot,
+                image,
+                owner,
+                raw,
+                raw_sha,
+                triple,
+            ) {
+                Ok(run) => Some(run),
+                Error(msg) => return sh_err(1, msg),
+            }
+        } else {
             let linked = if debug_info {
                 named_launcher(owner, take raw, launcher_shell, boot.digest)
-            } else if own {
-                own_launcher(owner, take raw, triple, boot.digest)
             } else {
-                sealed_launcher(d, cache, boot, snap1.units, owner, take raw, triple)
+                own_launcher(owner, take raw, triple, boot.digest)
             }
-            let obj = match linked {
+            object = match linked {
                 Ok(take obj) => take obj,
                 Error(msg) => return sh_err(1, msg),
             }
-            let bound = if object_only || debug_info {
-                take obj
-            } else {
-                match bind_launcher_elf(launcher_shell, obj, boot.digest) {
-                    Ok(take elf) => take elf,
-                    Error(msg) => return sh_err(1, msg),
-                }
-            }
-            (take bound, false)
-        },
+        }
+    }
+    // Nothing is stored for the launcher or reported before the driver is a fixed point.
+    let (
+        _,
+        evidence,
+    ) = match prove_driver(d, mut pool, cache, boot, clone(compiler_rel), take proof) {
+        Ok(take proven) => take proven,
         Error(msg) => return sh_err(1, msg),
+    }
+    let worker_rows = match finish_compiler_workers(
+        d,
+        mut pool,
+        cache,
+        boot,
+        take workers,
+        libraries,
+        out_rel,
+        fresh,
+    ) {
+        Ok(take rows) => take rows,
+        Error(msg) => return sh_err(1, msg),
+    }
+    if let Some(run) = linking {
+        object = match finish_sealed(mut pool, "launcher", run) {
+            Ok(take obj) => take obj,
+            Error(msg) => return sh_err(1, msg),
+        }
+    }
+    let launcher_elf = if launcher_hit {
+        option.unwrap_or(clone(held), [])
+    } else if object_only || debug_info {
+        take object
+    } else {
+        match bind_launcher_elf(launcher_shell, object, boot.digest) {
+            Ok(take elf) => take elf,
+            Error(msg) => return sh_err(1, msg),
+        }
     }
 
     let snap2 = match load_compiler_snapshot(d, clone(compiler_rel)) {
@@ -1282,7 +1333,9 @@ pub fn serve_stage(
         return sh_err(1, "invalid launcher image or size for \(triple)")
     }
     if !launcher_hit && !debug_info {
-        if let Error(msg) = cache_store(cache, l_scope, l_key, launcher_elf) {
+        if let Error(
+            msg,
+        ) = store_built(cache, "launcher", (clone(l_scope), clone(l_key)), held, launcher_elf) {
             return sh_err(1, msg)
         }
     }
@@ -1313,18 +1366,6 @@ pub fn serve_stage(
             out: "built \(name) (\(list.len(launcher_elf)) bytes)\n",
             err: "",
         )
-    }
-    let workers = match stage_compiler_workers(
-        d,
-        cache,
-        boot,
-        snap1.manifest_digest,
-        compiler_rel,
-        libraries,
-        out_rel,
-    ) {
-        Ok(take digests) => take digests,
-        Error(msg) => return sh_err(1, msg),
     }
     if let Error(msg) = write_staged_rel(d, "\(out_rel)/hirsel", launcher_elf, MODE_STAGE_EXEC) {
         return sh_err(1, msg)
@@ -1362,7 +1403,7 @@ pub fn serve_stage(
     }
 
     let launcher_digest = sha256_vec(launcher_elf)
-    let mut rec = "{\"compiler_worker_digests\":{\(workers)},\"dev_control_digest\":"
+    let mut rec = "{\"compiler_worker_digests\":{\(worker_rows)},\"dev_control_digest\":"
     std.json.push_quoted(mut rec, hex_encode(staged.dev_control_digest))
     push_digest(mut rec, "diag_data_sha256", sha256_vec(staged.diag_data))
     push_digest(mut rec, "digest", launcher_digest)
@@ -1408,7 +1449,7 @@ pub fn serve_stage(
     string.push(mut out, ",\"driver_digest\":")
     std.json.push_quoted(mut out, hex_encode(boot.digest))
     string.push(mut out, ",\"driver_fixpoint\":")
-    std.json.push_quoted(mut out, driver_fixpoint(boot))
+    std.json.push_quoted(mut out, driver_fixpoint(evidence))
     string.push(mut out, ",\"launcher_hit\":")
     string.push(
         mut out,
