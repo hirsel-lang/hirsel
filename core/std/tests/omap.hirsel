@@ -1533,43 +1533,407 @@ fn remove_missing_preserves_root_and_ids() {
     }
 }
 
-// Consuming deletes agree with persistent deletes and never mutate a snapshot.
-@test
-fn remove_owned_matches_remove_and_keeps_snapshot() {
-    let mut ids: u64 = 0
-    let mut keys: List[u64] = list.with_capacity(420)
-    let mut values: List[u64] = list.with_capacity(420)
-    let mut expected: List[(u64, u64)] = list.with_capacity(420)
-    let mut original: List[(u64, u64)] = list.with_capacity(420)
-    for i in 0u64 .. 420 {
-        list.push(mut keys, i * 2 + 10)
-        list.push(mut values, i + 99)
-        list.push(mut expected, (i * 2 + 10, i + 99))
-        list.push(mut original, (i * 2 + 10, i + 99))
+// Key number i carries the value i * REVISIONS + r, so a value names its key.
+const REVISIONS: u64 = 1000000
+
+fn same_key[K: ordered](a: K, b: K) -> bool {
+    a <= b && b <= a
+}
+
+// Equal ids, shape, separators, keys and values.
+fn same_tree[K: ordered + shareable + send](
+    a: Arc[std.omap.Node[K, u64]],
+    b: Arc[std.omap.Node[K, u64]],
+) -> bool {
+    let count = std.omap.node_count(a)
+    if std.omap.node_id(a) != std.omap.node_id(b)
+        || std.omap.node_level(a) != std.omap.node_level(b)
+        || std.omap.node_len(a) != std.omap.node_len(b)
+        || std.omap.node_count(b) != count {
+        return false
     }
-    let base = std.omap.from_sorted(mut ids, keys, values)
-    let snap = std.omap.snapshot(base)
-    let mut owned = std.omap.snapshot(base)
-    for i in 0u64 .. 160 {
-        let k = i * 4 + 10
-        let persistent = std.omap.remove(mut ids, std.omap.snapshot(owned), k)
-        owned = std.omap.remove_owned(mut ids, take owned, k)
-        let mut filtered: List[(u64, u64)] = list.with_capacity(list.len(expected))
-        for pair in expected {
-            if pair.0 != k {
-                list.push(mut filtered, pair)
+    for i in 0 .. count {
+        if !same_key(
+            option.unwrap(std.omap.node_key(a, i)),
+            option.unwrap(std.omap.node_key(b, i)),
+        ) {
+            return false
+        }
+        if std.omap.node_level(a) == 0 {
+            if option.unwrap(std.omap.node_value(a, i))
+                != option.unwrap(std.omap.node_value(b, i)) {
+                return false
+            }
+        } else if !same_tree(
+            option.unwrap(std.omap.node_child(a, i)),
+            option.unwrap(std.omap.node_child(b, i)),
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_map[K: ordered + shareable + send](
+    a: std.omap.OMap[K, u64],
+    b: std.omap.OMap[K, u64],
+) -> bool {
+    match (std.omap.root(a), std.omap.root(b)) {
+        (Some(x), Some(y)) => same_tree(x, y),
+        (None, None) => true,
+        _ => false
+    }
+}
+
+// Folds every id, count and value below n, after checking each key against its value.
+fn tree_digest[K: ordered + shareable + send](
+    n: Arc[std.omap.Node[K, u64]],
+    make: fn(u64) -> K,
+) -> u64 {
+    let mut h = std.omap.node_id(n) ^ (std.omap.node_len(n) << 32)
+    for i in 0 .. std.omap.node_count(n) {
+        let low = option.unwrap(std.omap.node_key(n, i))
+        let part = if std.omap.node_level(n) == 0 {
+            let v = option.unwrap(std.omap.node_value(n, i))
+            assert(same_key(low, make(v / REVISIONS)))
+            clone(v)
+        } else {
+            let c = option.unwrap(std.omap.node_child(n, i))
+            assert(same_key(low, option.unwrap(std.omap.node_key(c, 0))))
+            tree_digest(c, make)
+        }
+        h = int.wrapping_mul(int.rotate_left(h, 7) ^ part, 11400714819323198485u64)
+    }
+    h
+}
+
+type HeldNode[K: ordered + shareable + send] {
+    node: Arc[std.omap.Node[K, u64]],
+    digest: u64
+}
+
+fn hold_node[K: ordered + shareable + send](
+    take node: Arc[std.omap.Node[K, u64]],
+    make: fn(u64) -> K,
+) -> HeldNode[K] {
+    let digest = tree_digest(node, make)
+    HeldNode(node: take node, digest)
+}
+
+type OwnedStroke = (u64, u64, u64)
+
+fn owned_strokes() -> std.prop.Gen[List[OwnedStroke]] {
+    std.prop.list_of(
+        std.prop.triple(std.prop.u64_in(0, 9), std.prop.u64_in(0, 1499), std.prop.u64_in(1, 60)),
+        60,
+        120,
+    )
+}
+
+// The same operations through remove_owned and insert_owned on one map, and through
+// remove and insert on another. Values are searched by every present and absent key.
+fn owned_agrees[K: ordered + shareable + send](
+    strokes: List[OwnedStroke],
+    make: fn(u64) -> K,
+) -> Result[(), String] {
+    let mut present: List[Option[u64]] = list.with_capacity(1500)
+    let mut keys: List[K] = list.with_capacity(1500)
+    let mut values: List[u64] = list.with_capacity(1500)
+    for i in 0u64 .. 1500 {
+        if i % 8 == 7 {
+            list.push(mut present, None)
+        } else {
+            list.push(mut keys, make(i))
+            list.push(mut values, i * REVISIONS)
+            list.push(mut present, Some(i * REVISIONS))
+        }
+    }
+    let mut ids = 0u64
+    let mut owned_ids = 0u64
+    let mut kept = std.omap.from_sorted(mut ids, keys, values)
+    let mut owned = std.omap.from_sorted(mut owned_ids, keys, values)
+    let mut held: List[HeldNode[K]] = list.new()
+    let drain = list.len(strokes)
+    for turn in 0 .. drain + 25 {
+        // The last 25 strokes empty the map from the side the first stroke names.
+        let (kind, at, span) = if turn < drain {
+            strokes[turn]
+        } else if strokes[0].1 % 2 == 0 {
+            (0u64, (turn - drain) * 60, 60u64)
+        } else {
+            (0u64, 1440 - (turn - drain) * 60, 60u64)
+        }
+        if kind == 7 {
+            if let Some(take top) = std.omap.root(owned) {
+                let mut node = take top
+                let mut path = at
+                for _ in 0 .. span % (std.omap.node_level(node) + 1) {
+                    let child = option
+                        .unwrap(std.omap.node_child(node, path % std.omap.node_count(node)))
+                    path /= 7
+                    node = take child
+                }
+                list.push(mut held, hold_node(take node, make))
+            }
+        } else if kind == 8 {
+            for h in held {
+                assert(tree_digest(h.node, make) == h.digest)
+            }
+            held = list.new()
+        } else {
+            for j in 0 .. span {
+                let i = (
+                    at
+                        + if kind == 5 {
+                            j * 3
+                        } else {
+                            j
+                        }
+                )
+                    % 1500
+                if kind == 6 || kind == 9 {
+                    let v = i * REVISIONS + turn + 1
+                    let (take a, _) = std.omap.insert(mut ids, kept, make(i), v)
+                    let (take b, _) = std.omap.insert_owned(mut owned_ids, take owned, make(i), v)
+                    kept = take a
+                    owned = take b
+                    present[i] = Some(v)
+                } else {
+                    kept = std.omap.remove(mut ids, kept, make(i))
+                    owned = std.omap.remove_owned(mut owned_ids, take owned, make(i))
+                    present[i] = None
+                }
+                if ids != owned_ids || std.omap.len(kept) != std.omap.len(owned) {
+                    return Error("ids or length differ")
+                }
             }
         }
-        expected = take filtered
-        if !equal(owned, expected) || !equal(persistent, expected) || !equal(snap, original) {
-            fail("remove_owned changed contents")
+        if !same_map(kept, owned) {
+            return Error("trees differ")
+        }
+        if !charge_ok(owned, 8, 8) {
+            return Error("storage charge differs from its scan")
+        }
+        for i in 0u64 .. 1500 {
+            let same = match (std.omap.get(owned, make(i)), present[i]) {
+                (Some(v), Some(w)) => v == w,
+                (None, None) => true,
+                _ => false
+            }
+            if !same {
+                return Error("search differs")
+            }
         }
     }
-    let missing_ids = ids
-    owned = std.omap.remove_owned(mut ids, take owned, 999999)
-    if ids != missing_ids || !equal(owned, expected) {
-        fail("missing remove_owned changed the map")
+    for h in held {
+        assert(tree_digest(h.node, make) == h.digest)
     }
+    if std.omap.len(owned) != 0 {
+        return Error("drained map keeps entries")
+    }
+    Ok(())
+}
+
+fn owned_config() -> std.prop.Config {
+    let mut c = std.prop.config()
+    c.cases = 12
+    c.max_shrinks = 200
+    c.case_bytes = 33554432
+    c.case_steps = 100000000000
+    c
+}
+
+fn whole_key(i: u64) -> u64 {
+    i * 2 + 1
+}
+
+fn text_key(i: u64) -> String {
+    string.from("key-\(i + 100000)")
+}
+
+fn boxed_key(i: u64) -> Box[List[u64]] {
+    let mut words: List[u64] = list.with_capacity(1)
+    list.push(mut words, i)
+    box.new(take words)
+}
+
+// Bands in key order. A boxed key allocates when copied, so a node that holds one keeps
+// no flat keys while a sibling from a whole band does.
+type BandKey: ordered + shareable + send =
+    A(u64)
+    | B(Box[List[u64]])
+    | C(u64)
+    | D(Box[List[u64]])
+    | E(u64)
+    | F(Box[List[u64]])
+
+fn band_key(i: u64) -> BandKey {
+    match i / 250 {
+        0 => A(i),
+        1 => B(boxed_key(i)),
+        2 => C(i),
+        3 => D(boxed_key(i)),
+        4 => E(i),
+        _ => F(boxed_key(i))
+    }
+}
+
+fn held_ok(r: Result[(), ()]) -> bool {
+    match r {
+        Ok(()) => true,
+        Error(()) => false
+    }
+}
+
+// remove_owned issues the ids and builds the tree that remove does, whatever nodes a
+// version, an interior holder or a sibling's holder shares, and changes no held node.
+@test
+fn owned_agrees_on_flat_keys() {
+    let law = fn(s: List[OwnedStroke]) -> Result[(), String] {
+        owned_agrees(s, whole_key)
+    }
+    assert(held_ok(std.prop.check(owned_config(), owned_strokes(), law)))
+}
+
+@test
+fn owned_agrees_on_text_keys() {
+    let law = fn(s: List[OwnedStroke]) -> Result[(), String] {
+        owned_agrees(s, text_key)
+    }
+    assert(held_ok(std.prop.check(owned_config(), owned_strokes(), law)))
+}
+
+@test
+fn owned_agrees_on_boxed_keys() {
+    let law = fn(s: List[OwnedStroke]) -> Result[(), String] {
+        owned_agrees(s, boxed_key)
+    }
+    assert(held_ok(std.prop.check(owned_config(), owned_strokes(), law)))
+}
+
+@test
+fn owned_agrees_across_flat_and_heap_keys() {
+    let law = fn(s: List[OwnedStroke]) -> Result[(), String] {
+        owned_agrees(s, band_key)
+    }
+    assert(bytes[BandKey] <= 16)
+    assert(held_ok(std.prop.check(owned_config(), owned_strokes(), law)))
+}
+
+// Two leaves or two branches under the root, short on either side, beside siblings
+// that join (34, 1050) or share (62, 1900), with either child held by someone else.
+@test
+fn owned_levels_beside_held_siblings() {
+    let sizes: Inline[u64, 4] = [34, 62, 1050, 1900]
+    for size in sizes {
+        let mut keys: List[u64] = list.with_capacity(size)
+        let mut values: List[u64] = list.with_capacity(size)
+        for i in 0 .. size {
+            list.push(mut keys, whole_key(i))
+            list.push(mut values, i * REVISIONS)
+        }
+        for sides in 0u64 .. 8 {
+            let mut ids = 0u64
+            let mut owned_ids = 0u64
+            let mut kept = std.omap.from_sorted(mut ids, keys, values)
+            let mut owned = std.omap.from_sorted(mut owned_ids, keys, values)
+            for step in 0 .. size {
+                let mut held: List[HeldNode[u64]] = list.with_capacity(2)
+                let top = option.unwrap(std.omap.root(owned))
+                if std.omap.node_level(top) > 0 {
+                    if sides & 1 != 0 {
+                        let first = option.unwrap(std.omap.node_child(top, 0))
+                        list.push(mut held, hold_node(take first, whole_key))
+                    }
+                    if sides & 2 != 0 {
+                        let last = std.omap.node_count(top) - 1
+                        let child = option.unwrap(std.omap.node_child(top, last))
+                        list.push(mut held, hold_node(take child, whole_key))
+                    }
+                }
+                let _ = take top
+                let i = if sides & 4 == 0 {
+                    step
+                } else {
+                    size - 1 - step
+                }
+                kept = std.omap.remove(mut ids, kept, whole_key(i))
+                owned = std.omap.remove_owned(mut owned_ids, take owned, whole_key(i))
+                assert(ids == owned_ids)
+                assert(same_map(kept, owned))
+                for h in held {
+                    assert(tree_digest(h.node, whole_key) == h.digest)
+                }
+            }
+            assert(std.omap.len(owned) == 0)
+        }
+    }
+}
+
+// Decoded leaves may hold one row, so a delete empties a child whose separator block
+// the overwritten map still shares.
+@test
+fn owned_drops_an_emptied_child_beside_shared_separators() {
+    let mut lows: List[u64] = list.with_capacity(20)
+    let mut leaves: List[Arc[std.omap.Node[u64, u64]]] = list.with_capacity(20)
+    for i in 0u64 .. 20 {
+        list.push(mut lows, whole_key(i))
+        list.push(mut leaves, std.omap.leaf(i + 1, [whole_key(i)], [i * REVISIONS]))
+    }
+    let decoded = std.omap.from_root(Some(std.omap.branch(21, lows, leaves)))
+    let before = tree_digest(option.unwrap(std.omap.root(decoded)), whole_key)
+    for start in 0u64 .. 20 {
+        let mut ids = 21u64
+        let mut owned_ids = 21u64
+        let (take a, _) = std.omap.insert(mut ids, decoded, whole_key(3), 3 * REVISIONS + 1)
+        let (take b, _) = std.omap.insert(mut owned_ids, decoded, whole_key(3), 3 * REVISIONS + 1)
+        let mut kept = take a
+        let mut owned = take b
+        for j in 0u64 .. 20 {
+            let k = whole_key((start + j * 7) % 20)
+            kept = std.omap.remove(mut ids, kept, k)
+            owned = std.omap.remove_owned(mut owned_ids, take owned, k)
+            assert(ids == owned_ids)
+            assert(same_map(kept, owned))
+            assert(charge_ok(owned, 8, 8))
+            assert(tree_digest(option.unwrap(std.omap.root(decoded)), whole_key) == before)
+        }
+        assert(std.omap.len(owned) == 0)
+    }
+}
+
+fn owned_drain_allocates_nothing[K: ordered + shareable + send](make: fn(u64) -> K) {
+    let mut ids = 0u64
+    let mut m: std.omap.OMap[K, u64] = std.omap.new()
+    for i in 0u64 .. 420 {
+        let (take next_map, _) = std.omap.insert_owned(mut ids, take m, make(i * 263 % 420), i)
+        m = take next_map
+    }
+    assert(std.omap.node_level(option.unwrap(std.omap.root(m))) == 1)
+    for i in 0u64 .. 420 {
+        let gone = make(i * 101 % 420)
+        for expected in [419 - i, 419 - i] {
+            let draft = take m
+            let edited = bound bytes 0 {
+                std.omap.remove_owned(mut ids, take draft, gone)
+            }
+            match take edited {
+                Ok(take next_map) => {
+                    m = take next_map
+                },
+                Error(_) => fail("an owned delete allocated")
+            }
+            assert(std.omap.len(m) == expected)
+        }
+    }
+}
+
+// A unique map of two levels drains with no new byte: every leaf edit, share, join and
+// root collapse reuses its nodes, and so does asking again for the removed key.
+@test
+fn owned_remove_reuses_nodes() {
+    owned_drain_allocates_nothing(whole_key)
+    owned_drain_allocates_nothing(boxed_key)
 }
 
 // Verify leaf_find and upper_child across every leaf size 1..32 and branch fanout 2..32

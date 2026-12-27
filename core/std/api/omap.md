@@ -49,13 +49,14 @@ separator block while boundaries stay unchanged and rebuild it when they change.
 Capacity consumes the draft m. Keep an independent snapshot for rollback.
 Every held version and its node ids stay unchanged.
 
-`remove_owned(mut ids,take m,k)` is the consuming delete form. It edits unique
-nodes on the search path and during local rebalancing through `arc.with_unique`,
-including their rows, flat keys, separators, children, sizes and stamps. A
-shared node or sibling falls back to the persistent path-copy delete, so a
-snapshot made before the call remains unchanged. Missing keys and an empty map
-return the original empty or shared root without issuing an id. Keep a snapshot
-for rollback because a Capacity refusal consumes the draft map.
+`remove_owned(mut ids,take m,k)` is the consuming delete. It issues the ids and
+builds the shape `remove` does. Unique nodes on the search path are edited in
+place through `arc.with_unique`, and a short node trades or joins entries in
+place with a unique sibling. When every node it touches is unique, only a list
+that must grow or a shared separator block allocates. A shared node is path
+copied, and a short node beside a shared sibling is rebuilt with it, so every
+held version stays unchanged. A missing key issues no id. Capacity consumes the
+draft m. Keep an independent snapshot for rollback.
 
 Both insert forms return `(map, Option[Replaced[K,V]])`. New keys return
 `None`. Replacements return the value that was stored before the update, from
@@ -69,7 +70,7 @@ uninterested in the entry can drop the second tuple field.
 |---|---|---|---|---|
 | insert | borrowed | new map, optional old value holder | input map remains valid | persistent update while retaining a version |
 | insert_owned | taken | new map, optional old value holder | draft consumed | in-place edits through arc.with_unique |
-| remove_owned | taken | new map | draft consumed | in-place delete and rebalance when ownership permits |
+| remove_owned | taken | new map | draft consumed | in-place edits through arc.with_unique |
 
 `range(m, lower, take upper)` accepts `Unbounded`, `Included(k)` or
 `Excluded(k)` endpoints and returns an owned, sendable `Cursor`. It reserves one
