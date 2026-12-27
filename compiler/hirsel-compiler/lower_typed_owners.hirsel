@@ -1112,7 +1112,12 @@ fn native_block(
                 let borrow = !mutable
                     && !ir.map_contains(ids.moved_locals, key)
                     && (viewed || !native_has_try(m, x))
-                let input = native_value(m, c, ids, mut w, x, borrow)?
+                let wanted = if key == check.NONE {
+                    c.types[int.widen(x.index)]
+                } else {
+                    c.local_ty[int.widen(key)]
+                }
+                let input = native_wanted(m, c, ids, mut w, x, wanted, borrow, None)?
                 if w.terminated {
                     break
                 }
@@ -1122,10 +1127,14 @@ fn native_block(
                 }
                 if key != check.NONE
                     && (input.guard == check.NONE || !check.spelled(m, name, "_")) {
-                    let t = c.local_ty[int.widen(key)]
-                    let actual = c.types[int.widen(x.index)]
+                    let t = wanted
+                    let actual = native_fitted(c, x, t)
                     let v = if actual == t {
-                        if fresh {
+                        if input.guard != check.NONE
+                            && c.types[int.widen(x.index)] != t
+                            && !types.owns(m, c.tys, c.field_ty, t, 0) {
+                            native_read(input.id)
+                        } else if fresh {
                             input
                         } else {
                             native_taken(c, ids, mut w, t, input)?
@@ -1386,7 +1395,7 @@ fn native_block(
                         }
                         check.NONE
                     } else {
-                        let v = native_eval(m, c, ids, mut w, y)?
+                        let v = native_wanted(m, c, ids, mut w, y, t, false, None)?
                         if w.terminated {
                             break
                         }
@@ -1809,7 +1818,13 @@ fn native_apply(
     for k in 0u64 .. list.len(params) {
         let arg = m.args[check.low(args) + k]
         let ty = params[k]
-        let actual = c.types[int.widen(arg.value.index)]
+        // A body that names the wanted callable only in the type of the callee declares no row for
+        // it. The call then takes the pair of the plain function as it is.
+        let actual = if becomes_pair(c, arg.value, ty) && option.is_some(declared(c, ids, ty)) {
+            ty
+        } else {
+            c.types[int.widen(arg.value.index)]
+        }
         // Values of one shape from any live region fit a parameter that names no region.
         let held = !types.same_runtime_type(c.tys, actual, ty)
             && !types.fits_callable_runtime(c.tys, actual, ty)
@@ -1836,7 +1851,7 @@ fn native_apply(
             }
             ir.push(mut operands, place_arg(at))
         } else {
-            let v = native_eval(m, c, ids, mut w, arg.value)?
+            let v = native_wanted(m, c, ids, mut w, arg.value, actual, false, None)?
             if w.terminated {
                 return Ok(native_read(check.NONE))
             }
@@ -2145,7 +2160,11 @@ fn native_invoke(
         }
         let a = m.args[j]
         let u: u64 = int.widen(a.value.index)
-        let ty = c.types[u]
+        let ty = if kind == check.UNWRAP_OR && k == 1 {
+            native_fitted(c, a.value, t)
+        } else {
+            c.types[u]
+        }
         if kind == check.FUNCTION && !direct && c.kind[u] == check.FUNCTION_VALUE {
             continue
         }
@@ -2300,7 +2319,7 @@ fn native_invoke(
                 native_eval(m, c, ids, mut w, a.value)?
             }
         } else {
-            native_eval(m, c, ids, mut w, a.value)?
+            native_wanted(m, c, ids, mut w, a.value, ty, false, None)?
         }
         if w.terminated {
             return Ok(native_read(check.NONE))
@@ -2758,6 +2777,59 @@ fn native_invoke(
     Ok(result)
 }
 
+// The type that `x` has once it stands where a `want` is expected. Every callable is a closure
+// pair here, so one that fits `want` serves as it.
+fn native_fitted(c: check.Checked, x: source.syntax.ExprId, want: u32) -> u32 {
+    let t = c.types[int.widen(x.index)]
+    if types.fits_callable_runtime(c.tys, t, want) {
+        want
+    } else {
+        t
+    }
+}
+
+// The value of `x`, with a plain function restated as the callable that `want` holds.
+fn native_wanted(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    want: u32,
+    borrow: bool,
+    lend: Option[u64],
+) -> Result[NativeValue, Issue] {
+    let v = native_use(m, c, ids, mut w, x, borrow, lend)?
+    if w.terminated || !becomes_pair(c, x, want) {
+        return Ok(v)
+    }
+    native_callable(m, c, ids, mut w, c.types[int.widen(x.index)], want, v)
+}
+
+// The plain function `v` of type `actual` as a callable of type `want`.
+fn native_callable(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    actual: u32,
+    want: u32,
+    v: NativeValue,
+) -> Result[NativeValue, Issue] {
+    let Some(from) = declared(c, ids, actual) else {
+        return Error(Layout(actual))
+    }
+    let Some(to) = declared(c, ids, want) else {
+        return Error(Layout(want))
+    }
+    let at = copy_pair(mut w, from, to, v.id, check.NONE)
+    let ptr = address_of(mut w, at, to.row)
+    if types.owns(m, c.tys, c.field_ty, want, 0) {
+        return native_held(mut w, ptr, at, to.row)
+    }
+    Ok(native_read(ptr))
+}
+
 fn native_as(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2767,8 +2839,8 @@ fn native_as(
     expected: u32,
     lend: Option[u64],
 ) -> Result[NativeValue, Issue] {
-    let v = native_use(m, c, ids, mut w, x, false, lend)?
-    let actual = c.types[int.widen(x.index)]
+    let v = native_wanted(m, c, ids, mut w, x, expected, false, lend)?
+    let actual = native_fitted(c, x, expected)
     if w.terminated
         || actual == expected
         || types.held(c.tys, actual) == types.NO_TYPE
@@ -2914,9 +2986,16 @@ fn native_use(
         }
     }
     let mark = list.len(w.owned_text)
-    let out = native_eval_at(m, c, ids, mut w, x, borrow, lend)
+    let mut t = c.types[int.widen(x.index)]
+    let mut out = native_eval_at(m, c, ids, mut w, x, borrow, lend)
+    if let Some(want) = ir.map_get(ids.updated_callables, x.index) && !w.terminated {
+        if let Ok(v) = out {
+            out = native_callable(m, c, ids, mut w, t, want, v)
+            t = want
+        }
+    }
     if let Ok(v) = out {
-        native_settle(m, c, mut w, c.types[int.widen(x.index)], v, mark)
+        native_settle(m, c, mut w, t, v, mark)
     }
     w.site = site
     out
@@ -3339,7 +3418,7 @@ fn native_eval_at(
         Repeat(value: a, ..) => {
             if let types.ListOf(el) = c.tys[int.widen(t)] {
                 let storage = native_op(c, ids, mut w, NATIVE_LIST, x.index, t, [], true)?
-                let v = native_eval(m, c, ids, mut w, a)?
+                let v = native_wanted(m, c, ids, mut w, a, el, false, None)?
                 if !w.terminated {
                     let head = native_arg(c, ids, mut w, t, storage.id)
                     let operand = native_arg(c, ids, mut w, el, v.id)
@@ -3359,7 +3438,7 @@ fn native_eval_at(
             let Some((el, _)) = types.inline_parts(c.tys, t) else {
                 return Error(Layout(t))
             }
-            let v = native_eval(m, c, ids, mut w, a)?
+            let v = native_wanted(m, c, ids, mut w, a, el, false, None)?
             if w.terminated {
                 return Ok(native_read(check.NONE))
             }
@@ -3521,7 +3600,7 @@ fn native_eval_at(
             ..,
         ) if types.held(c.tys, c.types[int.widen(a.index)]) != types.NO_TYPE
             && c.types[int.widen(a.index)] != t => native_as(m, c, ids, mut w, a, t, lend),
-        Ascribe(value: a, ..) => native_use(m, c, ids, mut w, a, borrow, lend),
+        Ascribe(value: a, ..) => native_wanted(m, c, ids, mut w, a, t, borrow, lend),
         Entered(body: a, ..) => {
             let Some(frame) = w.iteration else {
                 return Error(Expression(x.index))
@@ -4244,7 +4323,8 @@ fn native_eval_at(
                 return Error(Expression(x.index))
             }
             let val_mark = list.len(w.owned_text)
-            let value = native_eval(m, c, ids, mut w, a)?
+            let wanted = c.types[int.widen(w.yields[k].site)]
+            let value = native_wanted(m, c, ids, mut w, a, wanted, false, None)?
             if w.terminated {
                 return Ok(native_read(check.NONE))
             }
@@ -4378,7 +4458,7 @@ fn native_eval_at(
             let result = native_op(c, ids, mut w, NATIVE_LIST, x.index, t, [], true)?
             for k in check.low(items) .. check.high(items) {
                 let a = m.args[k].value
-                if c.types[int.widen(a.index)] != el {
+                if native_fitted(c, a, el) != el {
                     return Error(Layout(el))
                 }
                 let mark = list.len(w.owned_text)
@@ -4391,7 +4471,7 @@ fn native_eval_at(
                 let v = if fixed {
                     native_op(c, ids, mut w, NATIVE_LITERAL, a.index, el, [], false)?
                 } else {
-                    native_eval(m, c, ids, mut w, a)?
+                    native_wanted(m, c, ids, mut w, a, el, false, None)?
                 }
                 if w.terminated {
                     return Ok(native_read(check.NONE))
