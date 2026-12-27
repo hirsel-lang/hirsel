@@ -9,8 +9,9 @@ __attribute__((noinline)) static uint64_t run(uint64_t *xs, uint64_t len, uint64
     for (uint64_t i = 0; i < n; i++) {
         uint64_t at = x & 15;
         if (at < len) {
-            x = xs[at] + (x ^ i);
-            xs[at] = x;
+            uint64_t y = xs[at];
+            xs[at] = x ^ i;
+            x += y;
         } else {
             missed++;
         }
