@@ -3,7 +3,7 @@
 Run `bash hirsel-perf/run --rows mesh-fetch` in the unpacked x86-64 Linux bundle.
 G++, GNU Make and coreutils are required, and the processor needs AVX2 for the
 peer. The driver uses
-[gfx](https://github.com/hirsel-lang/gfx/tree/9d40bde7d52cb77b8a4eb799c4565db62c79dd1d)
+[gfx](https://github.com/hirsel-lang/gfx/tree/e16bcefdb24773b4f43935b2a0952b933caed686)
 at the root in its manifest. The peer is
 [meshoptimizer](https://github.com/zeux/meshoptimizer/tree/67a14bf4845963b35b67f857234ab3baf62260d9)
 under its [license](third_party/meshoptimizer/LICENSE.md), built with G++
