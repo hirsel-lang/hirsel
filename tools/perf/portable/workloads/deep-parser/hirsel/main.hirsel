@@ -1,0 +1,333 @@
+type Change {
+    document: u64,
+    edit: hgrep.syntax.Edit,
+    after: Bytes,
+}
+
+type Region {
+    text: Bytes,
+    first: List[hgrep.syntax.Range],
+    second: List[hgrep.syntax.Range],
+    change: Change,
+}
+
+type Reader {
+    data: Bytes,
+    at: u64,
+}
+
+type Visit {
+    node: hgrep.syntax.Node,
+    depth: u32,
+}
+
+type Sink {
+    text: String,
+    hash: std.sha256.Sha256,
+}
+
+const BLOCK: u64 = 1048576
+
+fn load(root: Dir, name: String) -> Result[Reader, String] waits {
+    let mut data: Bytes = list.new()
+    std.file.read_bounded(root, mut data, name, 67108864) ?=> |_| "cannot read \(name)"
+    Ok(Reader(data: take data, at: 0))
+}
+
+fn done(r: Reader) -> bool {
+    r.at >= list.len(r.data)
+}
+
+fn word(mut r: Reader, expected: String) -> Result[(), String] {
+    for b in string.as_bytes(expected) {
+        if r.data[r.at] != b {
+            return Error("malformed input file")
+        }
+        r.at += 1
+    }
+    r.at += 1
+    Ok(())
+}
+
+fn number(mut r: Reader) -> u32 {
+    let mut value = 0u32
+    while r.data[r.at] >= 48 && r.data[r.at] <= 57 {
+        value = value * 10 + int.widen(r.data[r.at] - 48)
+        r.at += 1
+    }
+    r.at += 1
+    value
+}
+
+fn payload(mut r: Reader) -> Bytes {
+    let size: u64 = int.widen(number(mut r))
+    let mut out: Bytes = list.with_capacity(size)
+    list.append(mut out, list.slice(r.data, r.at, r.at + size))
+    r.at += size + 1
+    out
+}
+
+fn point_at(text: Bytes, at: u32) -> hgrep.syntax.Point {
+    let mut row = 0u32
+    let mut column = 0u32
+    for b in list.slice(text, 0, int.widen(at)) {
+        if b == 10 {
+            row += 1
+            column = 0
+        } else {
+            column += 1
+        }
+    }
+    hgrep.syntax.Point(row: row, column: column)
+}
+
+fn read_document(mut r: Reader) -> Result[u64, String] {
+    word(mut r, "edit")?
+    Ok(int.widen(number(mut r)))
+}
+
+fn read_change(mut r: Reader, document: u64, before: Bytes) -> Change {
+    let at = number(mut r)
+    let drop_count = number(mut r)
+    let inserted = payload(mut r)
+    let size: u32 = int.narrow(list.len(inserted))
+    let old_end = at + drop_count
+    let mut after: Bytes = list.new()
+    list.append(mut after, list.slice(before, 0, int.widen(at)))
+    list.append(mut after, inserted)
+    list.append(mut after, list.slice(before, int.widen(old_end), list.len(before)))
+    let e = hgrep.syntax.Edit(
+        start_byte: at,
+        old_end_byte: old_end,
+        new_end_byte: at + size,
+        start: point_at(before, at),
+        old_end: point_at(before, old_end),
+        new_end: point_at(after, at + size),
+    )
+    Change(document: document, edit: e, after: take after)
+}
+
+fn read_ranges(mut r: Reader, text: Bytes) -> Result[List[hgrep.syntax.Range], String] {
+    word(mut r, "ranges")?
+    let mut out: List[hgrep.syntax.Range] = list.new()
+    let count = number(mut r)
+    for _ in 0u32 .. count {
+        let start = number(mut r)
+        let end = number(mut r)
+        list.push(
+            mut out,
+            hgrep.syntax.Range(
+                start: point_at(text, start),
+                end: point_at(text, end),
+                start_byte: start,
+                end_byte: end,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn flush(mut s: Sink) {
+    let raw = string.as_bytes(s.text)
+    std.sha256.add(mut s.hash, raw, 0, list.len(raw))
+    string.clear(mut s.text)
+}
+
+fn digit(on: bool) -> String {
+    if on {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+fn dump(
+    p: hgrep.syntax.Parser,
+    mut s: Sink,
+    mut pending: List[Visit],
+    mut below: List[hgrep.syntax.Node],
+) -> u64 {
+    let mut count = 0u64
+    if let Some(top) = hgrep.syntax.root(p) {
+        list.push(mut pending, Visit(node: top, depth: 0))
+    }
+    while let Some(v) = list.pop(mut pending) {
+        let r = hgrep.syntax.range(p, v.node)
+        list.clear(mut below)
+        hgrep.syntax.children(p, v.node, mut below)
+        let named = digit(hgrep.syntax.is_named(p, v.node))
+        let extra = digit(hgrep.syntax.is_extra(p, v.node))
+        let missing = digit(hgrep.syntax.is_missing(p, v.node))
+        let skipped = digit(hgrep.syntax.is_skipped(p, v.node))
+        let broken = digit(hgrep.syntax.has_error(p, v.node))
+        string.push(mut s.text, "\(v.depth) ")
+        string.push(mut s.text, hgrep.syntax.kind(p, v.node))
+        string.push(mut s.text, " \(named)\(extra)\(missing)\(skipped)\(broken)")
+        string.push(mut s.text, " \(r.start_byte) \(r.end_byte)")
+        string.push(mut s.text, " \(r.start.row):\(r.start.column)")
+        string.push(mut s.text, " \(r.end.row):\(r.end.column) \(list.len(below))\n")
+        if string.byte_len(s.text) > BLOCK {
+            flush(mut s)
+        }
+        while let Some(n) = list.pop(mut below) {
+            list.push(mut pending, Visit(node: n, depth: v.depth + 1))
+        }
+        count += 1
+    }
+    count
+}
+
+fn dump_changes(mut text: String, changes: List[hgrep.syntax.Range]) {
+    string.push(mut text, "changes \(list.len(changes))\n")
+    for r in changes {
+        string.push(mut text, "change \(r.start_byte) \(r.end_byte)")
+        string.push(mut text, " \(r.start.row):\(r.start.column)")
+        string.push(mut text, " \(r.end.row):\(r.end.column)\n")
+    }
+}
+
+/// Hashes the trees that `mode` names: `full` after each first parse, `reparse` after each edit,
+/// and `all` both, followed by the included-range cases.
+fn observe(
+    mode: String,
+    texts: List[Bytes],
+    changes: List[Change],
+    regions: List[Region],
+) -> Result[(u64, u64, String), String] {
+    let mut p = hgrep.syntax.parser(hgrep.exprcfg.grammar())
+    let mut s = Sink(text: string.new(), hash: std.sha256.start())
+    let mut pending: List[Visit] = list.new()
+    let mut below: List[hgrep.syntax.Node] = list.new()
+    let mut found: List[hgrep.syntax.Range] = list.new()
+    let mut at = 0u64
+    let mut trees = 0u64
+    let mut nodes = 0u64
+    for i in 0u64 .. list.len(texts) {
+        hgrep.syntax.parse(mut p, texts[i])
+        if mode != "reparse" {
+            string.push(mut s.text, "document \(i)\n")
+            nodes += dump(p, mut s, mut pending, mut below)
+            trees += 1
+        }
+        while mode != "full" && at < list.len(changes) && changes[at].document == i {
+            string.push(mut s.text, "reparse \(at)\n")
+            hgrep.syntax.edit(mut p, changes[at].edit)
+            hgrep.syntax.reparse(mut p, changes[at].after, mut found)
+            dump_changes(mut s.text, found)
+            nodes += dump(p, mut s, mut pending, mut below)
+            trees += 1
+            at += 1
+        }
+    }
+    if mode == "all" {
+        for i in 0u64 .. list.len(regions) {
+            let c = view regions[i]
+            string.push(mut s.text, "region \(i)\n")
+            if !hgrep.syntax.set_ranges(mut p, c.first) {
+                return Error("bad ranges")
+            }
+            hgrep.syntax.parse(mut p, c.text)
+            nodes += dump(p, mut s, mut pending, mut below)
+            if !hgrep.syntax.set_ranges(mut p, c.second) {
+                return Error("bad ranges")
+            }
+            string.push(mut s.text, "reparse region \(i)\n")
+            hgrep.syntax.edit(mut p, c.change.edit)
+            hgrep.syntax.reparse(mut p, c.change.after, mut found)
+            dump_changes(mut s.text, found)
+            nodes += dump(p, mut s, mut pending, mut below)
+            trees += 2
+        }
+    }
+    flush(mut s)
+    Ok((trees, nodes, std.sha256.hex_of(std.sha256.finish(s.hash))))
+}
+
+fn time_full(clock: Clock, texts: List[Bytes], rounds: u64) -> u64 {
+    let mut p = hgrep.syntax.parser(hgrep.exprcfg.grammar())
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for text in texts {
+            hgrep.syntax.parse(mut p, text)
+            hgrep.syntax.clear(mut p)
+        }
+    }
+    host.mono_ns(clock) - start
+}
+
+fn time_reparse(clock: Clock, texts: List[Bytes], changes: List[Change], rounds: u64) -> u64 {
+    let mut p = hgrep.syntax.parser(hgrep.exprcfg.grammar())
+    let mut found: List[hgrep.syntax.Range] = list.new()
+    let mut spent = 0u64
+    for _ in 0u64 .. rounds {
+        let mut at = 0u64
+        for i in 0u64 .. list.len(texts) {
+            hgrep.syntax.parse(mut p, texts[i])
+            let start = host.mono_ns(clock)
+            while at < list.len(changes) && changes[at].document == i {
+                hgrep.syntax.edit(mut p, changes[at].edit)
+                hgrep.syntax.reparse(mut p, changes[at].after, mut found)
+                at += 1
+            }
+            spent += host.mono_ns(clock) - start
+            hgrep.syntax.clear(mut p)
+        }
+    }
+    spent
+}
+
+pub fn main(root: Dir, argv: Args, out: Stdout, clock: Clock) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("usage: deep-parser full|reparse|all [ROUNDS]")
+    }
+    if mode != "full" && mode != "reparse" && mode != "all" {
+        return Error("usage: deep-parser full|reparse|all [ROUNDS]")
+    }
+    let rounds: u64 = match args.get(argv, 1) {
+        Some(text) => int.parse(text) ?=> |_| "invalid round count",
+        None => 0u64,
+    }
+    let mut texts: List[Bytes] = list.new()
+    let mut corpus = load(root, "corpus.txt")?
+    while !done(corpus) {
+        word(mut corpus, "text")?
+        let _ = number(mut corpus)
+        list.push(mut texts, payload(mut corpus))
+    }
+    let mut changes: List[Change] = list.new()
+    let mut edits = load(root, "edits.txt")?
+    while !done(edits) {
+        let count = list.len(changes)
+        let document = read_document(mut edits)?
+        let change = if count > 0 && changes[count - 1].document == document {
+            read_change(mut edits, document, changes[count - 1].after)
+        } else {
+            read_change(mut edits, document, texts[document])
+        }
+        list.push(mut changes, take change)
+    }
+    let mut regions: List[Region] = list.new()
+    let mut cases = load(root, "regions.txt")?
+    while !done(cases) {
+        word(mut cases, "text")?
+        let _ = number(mut cases)
+        let text = payload(mut cases)
+        let first = read_ranges(mut cases, text)?
+        let document = read_document(mut cases)?
+        let change = read_change(mut cases, document, text)
+        let second = read_ranges(mut cases, change.after)?
+        list.push(
+            mut regions,
+            Region(text: take text, first: take first, second: take second, change: take change),
+        )
+    }
+    let (parses, ns) = match mode {
+        "full" => (rounds * list.len(texts), time_full(clock, texts, rounds)),
+        "reparse" => (rounds * list.len(changes), time_reparse(clock, texts, changes, rounds)),
+        _ => (0u64, 0u64),
+    }
+    let (trees, nodes, digest) = observe(mode, texts, changes, regions)?
+    let counts = "\"parses\":\(parses),\"parse_ns\":\(ns),\"trees\":\(trees),\"nodes\":\(nodes)"
+    stdout.write_line(out, "{\(counts),\"digest\":\"\(digest)\"}") ?=> |_| "write"
+    Ok(())
+}
