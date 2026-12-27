@@ -1,0 +1,344 @@
+fn flow_data(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ty: u32,
+    input: Option[u32],
+    mut args: List[(u64, u32)],
+) -> Result[u32, Issue] {
+    let row = task_argument(m, c, ids, ty)?
+    let at = if let Some(layout) = declared(c, ids, ty) {
+        if let Some(value) = input {
+            declared_place(mut w, 1, value, layout.row)
+        } else {
+            declared_slot(mut w, layout.row, layout.size)
+        }
+    } else {
+        let home = declared_slot_ref(mut w, row, 8)
+        if let Some(value) = input && !empty_type(ty) {
+            let item = task_address(mut w, 2, home, 0, ty)?
+            write(mut w, item, value)
+        }
+        home
+    }
+    let raw = intern_row(mut w, row)
+    let ptr = address_of_ref(mut w, at, row)
+    ir.push(mut args, (HOST_ROW | int.widen(raw) << 4, ptr))
+    Ok(at)
+}
+
+fn flow_item(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ty: u32,
+    at: u32,
+    data: u32,
+) -> Result[(), Issue] {
+    if !empty_type(ty) {
+        if option.is_some(declared(c, ids, ty)) {
+            duplicate(mut w, at, data)
+        } else {
+            let source_at = task_address(mut w, 2, data, 0, ty)?
+            let value = read(mut w, source_at, ty)?
+            write(mut w, at, value)
+        }
+    }
+    Ok(())
+}
+
+fn flow_wire(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ty: u32,
+    dst: u32,
+    arm: u32,
+    result: HostOutcome,
+    pair: bool,
+) -> Result[(), Issue] {
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    if arm == 0 {
+        set_case(mut w, dst, 0)
+        let at = field_place(c, ids, mut w, dst, 0, 0, ok)?
+        if pair {
+            let parts = layout_fields(m, c, ok, 0)
+            for k in 0u32 .. 2 {
+                let item = field_place(c, ids, mut w, at, 0, k, parts[int.widen(k)])?
+                let id = field_place(c, ids, mut w, item, 0, 0, types.U64)?
+                write(mut w, id, result.code)
+            }
+        } else {
+            let id = field_place(c, ids, mut w, at, 0, 0, types.U64)?
+            write(mut w, id, result.code)
+        }
+    } else {
+        set_case(mut w, dst, 1)
+        let at = field_place(c, ids, mut w, dst, 1, 0, err)?
+        set_case(mut w, at, arm - 1)
+    }
+    Ok(())
+}
+
+fn flow_payload(c: check.Checked, t: u32) -> Result[u32, Issue] {
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let Some(params) = map.get(c.record_args, r) else {
+        return Error(Layout(t))
+    }
+    Ok(params[0])
+}
+
+fn flow_item_type(
+    m: source.syntax.Module,
+    c: check.Checked,
+    args: source.syntax.Range,
+    ty: u32,
+    op: u16,
+) -> Result[u32, Issue] {
+    if op != 451 {
+        let x = check.arg(m, args, 1).value
+        return flow_payload(c, c.types[int.widen(x.index)])
+    }
+    let types.ResultOf(ok: pair, ..) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    flow_payload(c, layout_fields(m, c, pair, 0)[0])
+}
+
+fn flow_input_type(c: check.Checked, ty: u32) -> Result[u32, Issue] {
+    let types.ResultOf(ok: inlet, ..) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    flow_payload(c, inlet)
+}
+
+// A sink, inlet or port names its item type without holding an item.
+fn include_flow_types(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    args: source.syntax.Range,
+    ty: u32,
+    name: String,
+) -> Result[(), Issue] {
+    let op = flow_op(name, ty)?
+    if op >= 451 && op <= 454 || op == 457 {
+        include_type(m, c, mut ids, flow_item_type(m, c, args, ty, op)?)?
+    }
+    if op == 452 {
+        include_type(m, c, mut ids, flow_input_type(c, ty)?)?
+    }
+    Ok(())
+}
+
+fn flow_op(name: String, ty: u32) -> Result[u16, Issue] {
+    Ok(
+        match name {
+            "new" => 450,
+            "sink" => 451,
+            "stage" => 452,
+            "port" => 453,
+            "push" => 454,
+            "advance" => 455,
+            "end" => 456,
+            "next" => 457,
+            "finish" => 458,
+            _ => return Error(Layout(ty)),
+        },
+    )
+}
+
+fn flow_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    name: String,
+) -> Result[u32, Issue] {
+    let op = flow_op(name, ty)?
+    let mark = list.len(w.owned_text)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    let mut data = check.NONE
+    let mut item = types.NO_TYPE
+    if op == 450 || op == 458 {
+        host_arguments(m, c, ids, mut w, args, mut row)?
+    } else {
+        let first = check.arg(m, args, 0)
+        let graph = host_input(m, c, ids, mut w, first)?
+        host_words(m, c, ids, mut w, graph, types.FLOW, mut row)?
+        if op == 451 {
+            item = flow_item_type(m, c, args, ty, op)?
+            let _ = flow_data(m, c, ids, mut w, item, None, mut row)?
+        } else {
+            let x = check.arg(m, args, 1).value
+            if op != 455 && op != 456 {
+                item = flow_item_type(m, c, args, ty, op)?
+            }
+            let target = operand(m, c, ids, mut w, x)?
+            let field = field_place(c, ids, mut w, target, 0, 0, types.U64)?
+            let id = read(mut w, field, types.U64)?
+            ir.push(mut row, (HOST_WORD, id))
+            if args.len > 2 {
+                let v = expression(m, c, ids, mut w, check.arg(m, args, 2).value)?
+                ir.push(mut row, (HOST_WORD, v))
+            }
+            if op == 452 {
+                for j in 3u64 .. 5 {
+                    let v = expression(m, c, ids, mut w, check.arg(m, args, j).value)?
+                    ir.push(mut row, (HOST_WORD, v))
+                }
+                let state = check.arg(m, args, 5).value
+                let xt = c.types[int.widen(state.index)]
+                let value = expression(m, c, ids, mut w, state)?
+                let _ = flow_data(m, c, ids, mut w, xt, Some(value), mut row)?
+            }
+            if op == 453 || op == 457 || op == 452 {
+                data = flow_data(m, c, ids, mut w, item, None, mut row)?
+            }
+            if op == 452 {
+                let input = flow_input_type(c, ty)?
+                let _ = flow_data(m, c, ids, mut w, input, None, mut row)?
+                let body = check.arg(m, args, 6).value
+                let callback = if let source.syntax.Call(
+                    args: described,
+                    ..,
+                ) = source.syntax.expr(m, body) {
+                    check.arg(m, described, 0).value
+                } else {
+                    body
+                }
+                let ft = c.types[int.widen(callback.index)]
+                let Some(code) = code_row(ids, ft) else {
+                    return Error(Layout(ft))
+                }
+                let fn_ptr = expression(m, c, ids, mut w, callback)?
+                let raw = intern_row(mut w, code)
+                ir.push(mut row, (HOST_ROW | int.widen(raw) << 4, fn_ptr))
+            } else if op == 454 {
+                let value = expression(m, c, ids, mut w, check.arg(m, args, 3).value)?
+                data = flow_data(m, c, ids, mut w, item, Some(value), mut row)?
+            }
+        }
+        metered_step(mut w)
+    }
+    let result = host_request(mut w, op, row)?
+    let zero = literal(mut w, types.U8, 0)?
+    let valid = binary(mut w, source.syntax.EQ, types.U8, result.status, zero)?
+    require_in_bounds(mut w, valid)
+    if op == 455 || op == 456 {
+        release_text(mut w, mark)
+        return Ok(check.NONE)
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    if op == 450 {
+        let at = field_place(c, ids, mut w, dst, 0, 0, handle_lane(source.recipe_operations.FLOW))?
+        write(mut w, at, result.value)
+        return Ok(address_of(mut w, dst, layout.row))
+    }
+    let done = block(mut w)
+    let count = if op == 458 {
+        2u32
+    } else if op == 457 {
+        4u32
+    } else {
+        5u32
+    }
+    for arm in 0u32 .. count {
+        if arm + 1 < count {
+            let tag = literal(mut w, types.U64, int.widen(arm))?
+            let equal = binary(mut w, source.syntax.EQ, types.U64, result.value, tag)?
+            let yes = block(mut w)
+            let next = block(mut w)
+            split(mut w, equal, yes, next)
+            start(mut w, yes, 0)
+            flow_answer(m, c, ids, mut w, op, ty, dst, arm, item, data, result)?
+            jump(mut w, done)
+            start(mut w, next, 0)
+        } else {
+            flow_answer(m, c, ids, mut w, op, ty, dst, arm, item, data, result)?
+        }
+    }
+    if !w.terminated {
+        jump(mut w, done)
+    }
+    start(mut w, done, 0)
+    release_text(mut w, mark)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn flow_answer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    op: u16,
+    ty: u32,
+    dst: u32,
+    arm: u32,
+    item: u32,
+    data: u32,
+    result: HostOutcome,
+) -> Result[(), Issue] {
+    if op <= 453 {
+        if arm == 4 {
+            raise(mut w, source.closed_ops.RaiseCapacity(result.code, result.extra))
+            return Ok(())
+        }
+        return flow_wire(m, c, ids, mut w, ty, dst, arm, result, op == 451)
+    }
+    set_case(mut w, dst, arm)
+    if op == 454 && arm != 0 {
+        let at = field_place(c, ids, mut w, dst, arm, 0, item)?
+        flow_item(c, ids, mut w, item, at, data)?
+    } else if op == 457 && arm < 2 {
+        let key = field_place(c, ids, mut w, dst, arm, arm, types.U64)?
+        write(mut w, key, result.code)
+        let from = field_place(c, ids, mut w, dst, arm, 1 - arm, types.U32)?
+        let id = narrow_integer(mut w, result.extra, types.U32)?
+        write(mut w, from, id)
+        if arm == 0 {
+            let at = field_place(c, ids, mut w, dst, 0, 2, item)?
+            flow_item(c, ids, mut w, item, at, data)?
+        }
+    } else if op == 458 && arm == 1 {
+        let types.ResultOf(err: err, ..) = c.tys[int.widen(ty)] else {
+            return Error(Layout(ty))
+        }
+        let report = field_place(c, ids, mut w, dst, arm, 0, err)?
+        let stage = field_place(c, ids, mut w, report, 0, 0, types.U32)?
+        let id = narrow_integer(mut w, result.code, types.U32)?
+        write(mut w, stage, id)
+        let key = field_place(c, ids, mut w, report, 0, 1, types.U64)?
+        write(mut w, key, result.extra)
+        let reason = field_place(c, ids, mut w, report, 0, 2, layout_fields(m, c, err, 0)[2])?
+        let zero = literal(mut w, types.U64, 0)?
+        let timeout = binary(mut w, source.syntax.EQ, types.U64, result.value + 4, zero)?
+        let yes = block(mut w)
+        let no = block(mut w)
+        let done = block(mut w)
+        split(mut w, timeout, yes, no)
+        start(mut w, yes, 0)
+        set_case(mut w, reason, 0)
+        jump(mut w, done)
+        start(mut w, no, 0)
+        set_case(mut w, reason, 1)
+        jump_to(mut w, done)
+    }
+    Ok(())
+}

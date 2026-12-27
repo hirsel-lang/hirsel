@@ -132,6 +132,14 @@ handover frames, and compares a recorded trace and scripted replay.
 
 ### Concurrent workers
 
+Packed Flow calls select typed endpoints with a non-null creation argument.
+Native callers pass null. The [command blocks](../include/hirsel_core_rt.h)
+pair the physical byte width with the complete item ABI digest, independent
+of a body's local type numbers. A sink records that pair. Ports and stage
+outputs must agree with their target. A stage also records its own input
+pair. Push and next check the pair before pumping the graph or copying data.
+Status 1 leaves the graph available for cleanup. Charges use logical sizes.
+
 [Worker groups](../hirsel-rt-sim/bare/workers.hirsel) use a Tasks grant and
 the launch worker count. Each thread enters a separate kernel context.
 The parent reserves all worker byte grants before launch and releases them

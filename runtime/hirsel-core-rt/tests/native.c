@@ -193,6 +193,50 @@ static byte transform(word *ctx, word *code, word *state, word key, word *in, wo
     return key == 4;
 }
 
+static void typed_flow(HirselCoreContext *ctx) {
+    hirsel_core_refunds_drain(ctx);
+    word before = hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available;
+    for (unsigned change = 0; change < 5; ++change) {
+        word out[4], mode = 1, code = 200, state = 10, result = 0, item = 11;
+        assert(!hirsel_core_flow(ctx, NULL, 0, &mode, &out, 1));
+        void *g = (void *)out[1];
+        word sink[] = {8, 1, 2, 3, 4};
+        assert(!hirsel_core_flow(ctx, g, 1, sink, &out, 1) && !out[0]);
+        word reader = out[1];
+        word op[] = {reader, 1, 4096, 50, (word)&state, 8, 8, 8, 8, (word)&code,
+                     (word)transform, 1, 2, 3, 4, 8, 5, 6, 7, 8};
+        word port[] = {reader, 1, 8, 8, 1, 2, 3, 4};
+        port[3 + change] ^= 12;
+        assert(hirsel_core_flow(ctx, g, 3, port, &out, 1) == 1);
+        unsigned output = change ? 10 + change : 7;
+        op[output] ^= 12;
+        assert(hirsel_core_flow(ctx, g, 2, op, &out, 9) == 1);
+        op[output] ^= 12;
+        assert(!hirsel_core_flow(ctx, g, 2, op, &out, 9) && !out[0]);
+        word input[] = {out[1], 1, 8, 8, 5, 6, 7, 8};
+        input[3 + change] ^= 12;
+        assert(hirsel_core_flow(ctx, g, 3, input, &out, 1) == 1);
+        input[3 + change] ^= 12;
+        assert(!hirsel_core_flow(ctx, g, 3, input, &out, 1) && !out[0]);
+        word push[] = {out[1], 2, (word)&item, 8, 5, 6, 7, 8};
+        word pull[] = {reader, (word)&result, 8, 1, 2, 3, 4};
+        transformed = 0;
+        push[3 + change] ^= 12;
+        assert(hirsel_core_flow(ctx, g, 4, push, &out, 1) == 1);
+        push[3 + change] ^= 12;
+        assert(!hirsel_core_flow(ctx, g, 4, push, &out, 1) && !out[0]);
+        pull[2 + change] ^= 12;
+        assert(hirsel_core_flow(ctx, g, 7, pull, &out, 1) == 1);
+        assert(!result && !transformed);
+        pull[2 + change] ^= 12;
+        assert(!hirsel_core_flow(ctx, g, 7, pull, &out, 1) && !out[0]);
+        assert(out[1] == 2 && result == 21 && transformed == 1);
+        hirsel_core_flow_drop(g);
+        hirsel_core_refunds_drain(ctx);
+        assert(hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available == before);
+    }
+}
+
 static void stage(HirselCoreContext *ctx) {
     word out[4], code = 200, state = 10, result = 0;
     transformed = 0;
@@ -309,6 +353,7 @@ static byte exercise(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg,
     assert(!hirsel_core_flow(ctx,scoped,8,NULL,&nested,1) && nested[0] == 0);
     flow(ctx);
     flow_merge_order(ctx);
+    typed_flow(ctx);
     stage(ctx);
     repeated_stages(ctx);
     decode(ctx);

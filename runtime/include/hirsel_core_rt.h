@@ -208,7 +208,12 @@ int8_t hirsel_core_compare_bytes(const uint8_t *a, uint64_t a_len, const uint8_t
                                  uint64_t b_len);
 HirselCoreContext *hirsel_core_context_new(uint64_t bytes);
 void hirsel_core_context_free(HirselCoreContext *);
-/* A compiler-generated flow call. The four result words are command-specific. */
+/* A compiler-generated flow call. The four result words are command-specific.
+ * A non-null command 0 argument selects typed endpoints for this graph.
+ * Additional u64 words (width in bytes, four words of item ABI identity):
+ * 1 sink [0..4], 3 port and 4 push [3..7], 7 next [2..6]. For 2 stage
+ * the output width stays at [7], output identity is [11..14] and the input
+ * is [15..19]. A mismatch returns status 1 before wiring or moving data. */
 uint8_t hirsel_core_flow(HirselCoreContext *, void *, uint8_t,
     const uint64_t *, uint64_t (*)[4], uint64_t site);
 void hirsel_core_flow_drop(void *);

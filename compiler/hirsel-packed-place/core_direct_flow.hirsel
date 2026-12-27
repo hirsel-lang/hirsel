@@ -1,0 +1,259 @@
+fn flow_type(
+    raw: Bytes,
+    m: admission.publication.Module,
+    lb: Admission,
+    ref: Reference,
+) -> Result[u32, String] {
+    let v = view lb.values[int.widen(ref.id)]
+    let Declared(t) = pointee_kind(raw, m, v.refs[0].id) else {
+        return Error("flow payload layout")
+    }
+    Ok(t)
+}
+
+// The callback's own signature decides whether a tag-sized value arrives as its word or its place.
+fn stage_word(
+    raw: Bytes,
+    m: admission.publication.Module,
+    p: admission.publication.ParamSpec,
+    item: u32,
+) -> TaskWord {
+    let word = task_word(raw, m.tables.shapes[int.widen(item)])
+    match p {
+        admission.publication.ParamPlace(..) if word != Absent => Address,
+        admission.publication.ParamPlace(..)
+            | admission.publication.ParamValue(..)
+            | admission.publication.ParamOwn(..)
+            | admission.publication.ParamPointer(..) => word,
+    }
+}
+
+fn flow_request(
+    raw: Bytes,
+    m: admission.publication.Module,
+    placements: Placements,
+    lb: Admission,
+    c: admission.publication.Call,
+    op: u16,
+    args: List[hcompiler.ir.ValueId],
+    mut b: hcompiler.ir.Body,
+    mut out: BodyOut,
+) -> Result[(), String] {
+    let refs = view c.row.refs
+    let shapes = view m.tables.shapes
+    let slots = list.len(lb.slots)
+    let zero = constant(mut b, mut out.raw, 0)
+    let graph = if op == 450 {
+        zero
+    } else {
+        args[0]
+    }
+    let cmd = constant(mut b, mut out.raw, int.widen(op - 450))
+    let site = constant(mut b, mut out.raw, out.site)
+    let slot = temporary(mut b, slots, 32)?
+    let reply = slot_ptr(mut b, mut out.raw, slot)
+    let mut words: List[hcompiler.ir.ValueId] = []
+    if op == 450 {
+        words = [constant(mut b, mut out.raw, 1)]
+    } else if op == 455 {
+        words = [args[1], args[2]]
+    } else if op == 456 {
+        words = [args[1]]
+    } else if op != 458 {
+        let j = match op {
+            451 => 1u64,
+            452 => 6,
+            457 => 2,
+            _ => 3
+        }
+        let item = flow_type(raw, m, lb, refs[c.args + j])?
+        let (size, _) = task_layout(raw, shapes, placements, item)?
+        let width = constant(mut b, mut out.raw, size)
+        let identity = identity_words(runtime_abi(raw, m, item)?, mut b, mut out.raw)
+        if op == 451 {
+            words = [width]
+        } else if op == 457 {
+            words = [args[1], args[2], width]
+        } else if op == 454 {
+            words = [args[1], args[2], args[3], width]
+        } else {
+            let price = constant(
+                mut b,
+                mut out.raw,
+                logical_shape(raw, shapes, placements, int.widen(item))?,
+            )
+            if op == 453 {
+                words = [args[1], args[2], price, width]
+            } else {
+                let x = flow_type(raw, m, lb, refs[c.args + 5])?
+                let (length, _) = task_layout(raw, shapes, placements, x)?
+                let n = constant(mut b, mut out.raw, length)
+                let cost = constant(
+                    mut b,
+                    mut out.raw,
+                    logical_shape(raw, shapes, placements, int.widen(x))?,
+                )
+                let id = lb.values[int.widen(refs[c.args + 8].id)].refs[0].id
+                let pt = view m.tables.pointees[int.widen(id)]
+                let sig = view m.tables.signatures[int.widen(pt.wire.refs[0].id)]
+                let Some(pair) = admission.publication.sig_dest(sig) else {
+                    return Error("stage result")
+                }
+                let pair_row = view shapes[int.widen(pair)]
+                if list.len(pair_row.field_ranges) != 2 {
+                    return Error("stage result arity")
+                }
+                let Some(
+                    option_row,
+                ) = layout_at(pair_row, pair_row.field_ranges[1].start + 1) else {
+                    return Error("stage result option")
+                }
+                let input = flow_type(raw, m, lb, refs[c.args + 7])?
+                let adapter = recipe_ref(
+                    mut b,
+                    mut out.raw,
+                    mut out.requests,
+                    Stage(
+                        x,
+                        stage_word(raw, m, sig.params[1], x),
+                        stage_word(raw, m, sig.params[list.len(sig.params) - 1], input),
+                        pair,
+                        option_row,
+                        item,
+                    ),
+                )
+                words = [
+                    args[1],
+                    args[2],
+                    args[3],
+                    args[4],
+                    args[5],
+                    n,
+                    cost,
+                    width,
+                    price,
+                    args[8],
+                    adapter,
+                ]
+            }
+        }
+        list.append(mut words, identity)
+        if op == 452 {
+            let input = flow_type(raw, m, lb, refs[c.args + 7])?
+            let (length, _) = task_layout(raw, shapes, placements, input)?
+            list.push(mut words, constant(mut b, mut out.raw, length))
+            let typed = identity_words(runtime_abi(raw, m, input)?, mut b, mut out.raw)
+            list.append(mut words, typed)
+        }
+    }
+    let input = if list.is_empty(words) {
+        zero
+    } else {
+        pack_words(words, 0, list.len(words), 8 * list.len(words), slots, mut b, mut out.raw)?
+    }
+    let i = c.results.start
+    let status = value(refs[i + 1])
+    import_call(
+        mut b,
+        row_of("hirsel_core_flow"),
+        true,
+        false,
+        [graph, cmd, input, reply, site],
+        [status],
+    )
+    let first = value(refs[i])
+    if op == 450 {
+        let a = memory_at(mut b, reply, 8, 8)
+        list.push(mut b.insts, hcompiler.ir.Read(result: first, address: a))
+    } else {
+        let mut results: List[hcompiler.ir.ValueId] = [first]
+        for j in i + 2 .. c.results.end {
+            list.push(mut results, value(refs[j]))
+        }
+        reload(mut b, reply, results)
+    }
+    Ok(())
+}
+
+fn stage_entry(
+    raw: Bytes,
+    shapes: Shapes,
+    placements: Placements,
+    x: u32,
+    held: TaskWord,
+    input: TaskWord,
+    pair: u32,
+    opt: u32,
+    item: u32,
+) -> Result[Recipe, String] {
+    let Some(result) = view placements[int.widen(pair)] else {
+        return Error("stage result layout")
+    }
+    let Some(choice) = view placements[int.widen(opt)] else {
+        return Error("stage option layout")
+    }
+    let Some(tag) = choice.tag else {
+        return Error("stage option tag")
+    }
+    let mut b = hcompiler.ir.empty()
+    let mut out = raw_out(1, 6)
+    let entry = entry_params(mut b, 6)
+    let code = hcompiler.ir.ValueId(id: 1)
+    let state = hcompiler.ir.ValueId(id: 2)
+    let key = hcompiler.ir.ValueId(id: 3)
+    let data = hcompiler.ir.ValueId(id: 4)
+    let dest = hcompiler.ir.ValueId(id: 5)
+    let sp = fresh(mut out)
+    symbol(mut b, hcompiler.ir.StackBase, sp)
+    let present = load_word(mut b, mut out, sp, 0)
+    let slot = temporary(mut b, 0, result.size)?
+    let ptr = slot_ptr(mut b, mut out, slot)
+    let env = constant(mut b, mut out, 0)
+    list.push(mut b.args, hcompiler.ir.ByValue(ptr))
+    list.push(mut b.args, hcompiler.ir.ByValue(env))
+    task_operand(mut b, mut out, state, 0, held)?
+    list.push(mut b.args, hcompiler.ir.ByValue(key))
+    task_operand(mut b, mut out, data, 0, input)?
+    let args = hcompiler.ir.Range(start: 0, len: count(list.len(b.args)))
+    let failed = new_block(mut out)
+    emit_call(
+        mut b,
+        hcompiler.ir.Indirect(code),
+        args,
+        empty_range(),
+        Some(hcompiler.ir.BlockId(id: failed)),
+    )
+    let (state_size, _) = task_layout(raw, shapes, placements, x)?
+    if state_size > 0 {
+        let from = cleanup_pointer(mut b, mut out, ptr, result.cases[0][0])
+        let size = constant(mut b, mut out, state_size)
+        import_call(mut b, row_of("memmove"), false, false, [state, from, size], [])
+    }
+    let opt_ptr = cleanup_pointer(mut b, mut out, ptr, result.cases[0][1])
+    let some = entry_error(mut b, mut out, opt_ptr, tag)
+    let a = memory_at(mut b, present, 0, 1)
+    list.push(mut b.insts, hcompiler.ir.Store(address: a, value: some))
+    let (value_size, _) = task_layout(raw, shapes, placements, item)?
+    let mut cursor = entry
+    if value_size > 0 {
+        let done = new_block(mut out)
+        let copying = split_on(
+            mut b,
+            mut out,
+            entry.id,
+            entry.params,
+            entry.start,
+            hcompiler.ir.Eq,
+            some,
+            done,
+        )
+        cursor = begin(b, copying)
+        let from = cleanup_pointer(mut b, mut out, opt_ptr, choice.cases[1][0])
+        let size = constant(mut b, mut out, value_size)
+        import_call(mut b, row_of("memmove"), false, false, [dest, from, size], [])
+        jump(mut b, mut out, cursor, done)
+        cursor = begin(b, done)
+    }
+    finish_entry(mut b, mut out, cursor, failed)?
+    Ok(Recipe(graph: take b, kind: Transform))
+}
