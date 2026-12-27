@@ -6,6 +6,7 @@ LIB := $(OUT)/libhirsel_rt_linux_x86_64.a
 DIR := $(OUT)/embed
 FLAGS := -std=c11 -pedantic -Wall -Wextra -Werror -pthread -no-pie -Wl,-z,noexecstack -I$(DIR) -Iruntime/include
 SAN := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+HOST_MEMORY := -Wl,--wrap=calloc,--wrap=free
 FIXTURE := $(SRC)/fixture.c $(SRC)/fixture.h $(DIR)/hirsel_embed.h $(LIB)
 ABI_OK := embed v4 ABI, retained frames and cooperative stop passed
 OOM_OK := embed allocation refusal, retry and directory isolation passed
@@ -49,13 +50,13 @@ bookkeeping: $(DIR)/bookkeeping
 	printf "run stop: HostMemory\n" | diff -u - "$<.err"
 
 $(DIR)/abi: $(SRC)/abi.c $(FIXTURE)
-	$(CC) $(FLAGS) -O2 $< $(SRC)/fixture.c $(LIB) -o "$@"
+	$(CC) $(FLAGS) -O2 $< $(SRC)/fixture.c $(LIB) $(HOST_MEMORY) -o "$@"
 
 $(DIR)/asan: $(SRC)/abi.c $(FIXTURE)
-	$(CC) $(FLAGS) $(SAN) $< $(SRC)/fixture.c $(LIB) -o "$@"
+	$(CC) $(FLAGS) $(SAN) $< $(SRC)/fixture.c $(LIB) $(HOST_MEMORY) -o "$@"
 
 $(DIR)/oom: $(SRC)/oom.c $(FIXTURE)
-	$(CC) $(FLAGS) -O2 $< $(SRC)/fixture.c $(LIB) -o "$@"
+	$(CC) $(FLAGS) -O2 $< $(SRC)/fixture.c $(LIB) $(HOST_MEMORY) -o "$@"
 
 $(DIR)/bookkeeping: $(SRC)/bookkeeping.c $(LIB) | $(DIR)
 	$(CC) $(FLAGS) -O2 $< $(LIB) -o "$@"

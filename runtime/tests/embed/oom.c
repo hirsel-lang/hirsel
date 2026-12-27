@@ -8,8 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static uint8_t reason[128], fp[32];
@@ -37,38 +39,41 @@ static void memory(void) {
     inputs.argv = &view;
     inputs.argc = 1;
 
-    // Leave space for fingerprint validation and small binding tables, but
-    // deny the runtime's 1 MiB provider mapping, including raw mmap syscalls.
+    host_limit = 1 << 20;
+    refuse(HIRSEL_HOST_MEMORY);
+    host_limit = UINT64_MAX;
+
+    // Leave space for every block, but none for the program's stack.
     FILE *statm = fopen("/proc/self/statm", "r");
     unsigned long pages;
     assert(statm && fscanf(statm, "%lu", &pages) == 1 && !fclose(statm));
     struct rlimit original;
     assert(!getrlimit(RLIMIT_AS, &original));
     struct rlimit cap = original;
-    cap.rlim_cur = pages * sysconf(_SC_PAGESIZE) + 131072;
+    cap.rlim_cur = pages * sysconf(_SC_PAGESIZE) + (4 << 20);
     assert(cap.rlim_cur < original.rlim_cur && !setrlimit(RLIMIT_AS, &cap));
-    refuse(HIRSEL_HOST_MEMORY);
+    refuse(HIRSEL_REFUSED);
+    assert(report.len == 10 && !memcmp(reason, "HostMemory", 10));
     assert(!setrlimit(RLIMIT_AS, &original));
     hirsel_runtime rt;
     assert(!hirsel_embed_v4_start(&cfg, &rt, &report));
     memset(arg, 0, sizeof arg);
-    cap.rlim_cur = 0;
-    assert(!setrlimit(RLIMIT_AS, &cap));
+    host_limit = 0;
     hirsel_session s = {1, 1};
     uint64_t max = 1;
     assert(hirsel_embed_v4_dial(rt, (hirsel_bytes){0}, &max, &s) == HIRSEL_HOST_MEMORY);
     assert(!max && !s.generation && !s.session && !opens);
-    assert(!setrlimit(RLIMIT_AS, &original));
+    host_limit = UINT64_MAX;
     assert(!hirsel_embed_v4_dial(rt, (hirsel_bytes){0}, &max, &s) && max == FRAME);
     uint8_t payload[4083], copy[sizeof payload];
     memset(payload, 0xab, sizeof payload);
     hirsel_buffer out = {copy, sizeof copy, 0};
     allocate_send = 1;
-    assert(!setrlimit(RLIMIT_AS, &cap));
+    host_limit = 0;
     assert(hirsel_embed_v4_send(s, (hirsel_bytes){payload, sizeof payload}) == HIRSEL_HOST_MEMORY);
     assert(last_sequence == 1 && send_attempts == 1);
     assert(hirsel_embed_v4_recv(s, &out) == HIRSEL_AGAIN && !out.len);
-    assert(!setrlimit(RLIMIT_AS, &original));
+    host_limit = UINT64_MAX;
     assert(!hirsel_embed_v4_send(s, (hirsel_bytes){payload, sizeof payload}));
     assert(last_sequence == 1 && send_attempts == 2);
     out.cap--;
@@ -161,14 +166,12 @@ static void directories(void) {
 static void guest_memory(void) {
     install_image(ECHO, fp);
     cfg.inputs = NULL;
-    struct rlimit original;
-    assert(!getrlimit(RLIMIT_AS, &original));
     const size_t sizes[] = {224, 225, 4096, 16384};
     for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
         guest_bytes = sizes[i];
         hirsel_runtime rt = {99};
         assert(hirsel_embed_v4_start(&cfg, &rt, &report) == HIRSEL_REFUSED);
-        assert(!setrlimit(RLIMIT_AS, &original));
+        host_limit = UINT64_MAX;
         assert(!rt.generation && report.len == 10 && !memcmp(reason, "HostMemory", 10));
         assert_idle();
         guest_bytes = 0;
@@ -179,7 +182,7 @@ static void guest_memory(void) {
         assert(!hirsel_embed_v4_dial(rt, (hirsel_bytes){0}, &max, &session));
         guest_bytes = sizes[i];
         assert(hirsel_embed_v4_send(session, text("request")) == HIRSEL_ENDED);
-        assert(!setrlimit(RLIMIT_AS, &original));
+        host_limit = UINT64_MAX;
         guest_bytes = 0;
         assert(hirsel_embed_v4_wait(session, HIRSEL_READY_RECV, 1, 0, &seq, &flags) == HIRSEL_ENDED);
         assert(seq > 1 && (flags & HIRSEL_READY_END) && !(flags & HIRSEL_READY_SEND));
@@ -201,7 +204,81 @@ static void guest_memory(void) {
     cfg.inputs = &inputs;
 }
 
+static void cycle(void) {
+    hirsel_runtime rt;
+    assert(!hirsel_embed_v4_start(&cfg, &rt, &report));
+    assert(!hirsel_embed_v4_stop(rt, &report));
+    assert_idle();
+}
+
+enum { UNREFUSED, CONTAINED, ENDED = 102 };
+
+// Refuses allocation `at` of a process's first start. The runtime's blocks
+// that outlive a generation must be the same ones a clean process keeps.
+static int refuse_at(uint64_t at, uint64_t *kept) {
+    int fds[2], status;
+    assert(!pipe(fds));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        alarm(20);
+        assert(dup2(fds[1], STDERR_FILENO) == STDERR_FILENO);
+        host_refuse_at = at;
+        hirsel_runtime rt = {99};
+        hirsel_status started = hirsel_embed_v4_start(&cfg, &rt, &report);
+        int refused = at && !host_refuse_at;
+        host_refuse_at = 0;
+        if (refused) {
+            assert(started == HIRSEL_HOST_MEMORY || (started == HIRSEL_REFUSED
+                && report.len == 10 && !memcmp(reason, "HostMemory", 10)));
+            assert(!rt.generation);
+            assert_idle();
+            cycle();
+        } else {
+            assert(!started && !hirsel_embed_v4_stop(rt, &report));
+        }
+        if (!at) *kept = host_blocks;
+        assert(host_blocks == *kept);
+        cycle();
+        assert(host_blocks == *kept);
+        _exit(refused ? CONTAINED : UNREFUSED);
+    }
+    assert(!close(fds[1]));
+    char text[512] = {0};
+    size_t n = 0;
+    for (ssize_t rc; (rc = read(fds[0], text + n, sizeof text - 1 - n)) > 0;) n += rc;
+    assert(!close(fds[0]) && waitpid(child, &status, 0) == child);
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (code == ENDED ? strcmp(text, "run stop: HostMemory\n") : n || (code != CONTAINED && code != UNREFUSED)) {
+        fprintf(stderr, "refused allocation %llu: exit %d, %s", (unsigned long long)at, code, text);
+        abort();
+    }
+    return code;
+}
+
+static void every_refusal(void) {
+    install_image(ARGS, fp);
+    uint8_t arg[4097];
+    memset(arg, 'x', sizeof arg);
+    hirsel_bytes view = {arg, sizeof arg};
+    inputs.argv = &view;
+    inputs.argc = 1;
+    uint64_t *kept = mmap(NULL, sizeof *kept, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(kept != MAP_FAILED && refuse_at(0, kept) == UNREFUSED);
+    unsigned contained = 0, ended = 0;
+    for (uint64_t at = 1;; ++at) {
+        int code = refuse_at(at, kept);
+        if (code == UNREFUSED) break;
+        if (code == CONTAINED) ++contained;
+        else ++ended;
+    }
+    assert(contained && ended && !munmap(kept, sizeof *kept));
+    inputs.argv = NULL;
+    inputs.argc = 0;
+}
+
 int main(void) {
+    every_refusal();
     memory();
     guest_memory();
     directories();

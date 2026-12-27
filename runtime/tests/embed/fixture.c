@@ -2,22 +2,38 @@
 #include "hirsel_rt.h"
 #include "fixture.h"
 #include <assert.h>
-#include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/resource.h>
 
 unsigned launches, stops, opens, closes, send_attempts;
 int refuse_launch, allocate_send;
 uint64_t last_sequence, guest_bytes;
+_Atomic uint64_t host_blocks, host_limit = UINT64_MAX, host_refuse_at;
 static HirselCoreContext *root;
 
+void *__real_calloc(size_t count, size_t size);
+void __real_free(void *p);
+void *__wrap_calloc(size_t count, size_t size);
+void __wrap_free(void *p);
+
+void *__wrap_calloc(size_t count, size_t size) {
+    uint64_t left = host_refuse_at;
+    while (left && !atomic_compare_exchange_weak(&host_refuse_at, &left, left - 1)) {}
+    if (left == 1 || count * size >= host_limit) return NULL;
+    void *p = __real_calloc(count, size);
+    if (p) ++host_blocks;
+    return p;
+}
+
+void __wrap_free(void *p) {
+    if (p) assert(host_blocks--);
+    __real_free(p);
+}
+
 static void allocate_guest(void) {
-    struct rlimit denied;
-    assert(!getrlimit(RLIMIT_AS, &denied));
-    denied.rlim_cur = 0;
-    assert(!setrlimit(RLIMIT_AS, &denied));
+    host_limit = 0;
     (void)hirsel_core_alloc(root, NULL, guest_bytes, 8, guest_bytes, false, 0);
     assert(!"refused guest allocation returned");
 }
@@ -70,14 +86,11 @@ static int respond(void *state, uint64_t id, uint8_t *data, uint64_t n,
     assert(!pthread_mutex_unlock(&lock));
     if (guest_bytes) allocate_guest();
     if (allocate_send) {
-        void *copy = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (copy == MAP_FAILED) {
-            assert(errno == ENOMEM);
-            return 11;
-        }
+        void *copy = calloc(1, n);
+        if (!copy) return 11;
         memcpy(copy, data, n);
         memcpy(out->data, copy, n);
-        assert(!munmap(copy, n));
+        free(copy);
     } else if (n) {
         memcpy(out->data, data, n);
     }
