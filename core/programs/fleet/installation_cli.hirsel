@@ -351,10 +351,16 @@ fn publication_same(
 fn publication_changes(
     before: List[platform.operator.InstallPublication],
     after: List[platform.operator.InstallPublication],
-) -> (List[platform.operator.InstallPublication], List[platform.operator.InstallPublication], List[(platform.operator.InstallPublication, platform.operator.InstallPublication)]) {
+) -> (
+    List[platform.operator.InstallPublication],
+    List[platform.operator.InstallPublication],
+    List[(platform.operator.InstallPublication, platform.operator.InstallPublication)],
+) {
     let mut added: List[platform.operator.InstallPublication] = []
     let mut removed: List[platform.operator.InstallPublication] = []
-    let mut changed: List[(platform.operator.InstallPublication, platform.operator.InstallPublication)] = []
+    let mut changed: List[
+        (platform.operator.InstallPublication, platform.operator.InstallPublication),
+    ] = []
     let key = scoped fn(p: platform.operator.InstallPublication) -> String {
         "\(p.hub)/\(p.param)/\(p.member_key)"
     }
@@ -387,6 +393,105 @@ fn publication_changes(
     (take added, take removed, take changed)
 }
 
+type SiteReach: codec + key {
+    member: String,
+    name: String,
+    path: String,
+    reach: String,
+}
+
+type SiteChanges: codec {
+    added: List[SiteReach],
+    removed: List[SiteReach],
+}
+
+fn site_reach(plan: platform.operator.DeploymentPlan) -> Option[List[SiteReach]] {
+    let install = view plan.installation?
+    let mut rows: List[SiteReach] = []
+    for i in 0 .. list.len(install.members) {
+        if i >= list.len(plan.roots) {
+            return None
+        }
+        let ask = platform.operator.decode_ask(plan.roots[i].begin)?
+        let fronts = if let RegisterAsk(_, spec, ..) = view ask {
+            clone(spec.fronts)
+        } else if let BeginAsk(_, _, _, _, _, spec, _) = view ask {
+            clone(spec.fronts)
+        } else {
+            return None
+        }
+        for front in fronts {
+            for host in front.names {
+                let mut put = scoped fn(path: String, reach: String) {
+                    list.push(
+                        mut rows,
+                        SiteReach(
+                            member: clone(install.members[i]),
+                            name: clone(host.name),
+                            path: clone(path),
+                            reach: clone(reach),
+                        ),
+                    )
+                }
+                match view front.forward {
+                    Http(policies) => for policy in policies {
+                        let path = option.unwrap_or(clone(policy.prefix), "/")
+                        match policy.exposure {
+                            Public => put(path, "public"),
+                            Private => put(path, "private"),
+                        }
+                    },
+                    Stream => put("", "stream"),
+                    Turn(_) => put("", "turn"),
+                }
+            }
+        }
+    }
+    Some(take rows)
+}
+
+fn reach_changes(before: List[SiteReach], after: List[SiteReach]) -> SiteChanges {
+    let without = scoped fn(rows: List[SiteReach], others: List[SiteReach]) -> List[SiteReach] {
+        let mut out: List[SiteReach] = []
+        for row in rows {
+            let same = scoped fn(other: SiteReach) -> bool {
+                other == row
+            }
+            if option.is_none(list.position(others, same)) {
+                list.push(mut out, clone(row))
+            }
+        }
+        take out
+    }
+    SiteChanges(added: without(after, before), removed: without(before, after))
+}
+
+fn publication_json(row: platform.operator.InstallPublication) -> Option[String] {
+    let mut out = "{\"hub\":\(std.json.quote(row.hub))"
+    field(mut out, "param", row.param)
+    field(mut out, "member", row.member_key)
+    field(mut out, "tree", "sha256:\(row.tree:x)")
+    match view row.assets {
+        Some(digest) => field(mut out, "assets", "sha256:\(digest:x)"),
+        None => string.push(mut out, ",\"assets\":null"),
+    }
+    let offers = result.ok(std.json.text(row.permissions))?
+    string.push(mut out, ",\"permissions\":\(offers)}")
+    Some(take out)
+}
+
+fn publications_json(rows: List[platform.operator.InstallPublication]) -> Option[String] {
+    let mut out = "["
+    for i in 0 .. list.len(rows) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, publication_json(rows[i])?)
+    }
+    string.push(mut out, "]")
+    Some(take out)
+}
+
 fn install_review(
     revision: String,
     base: Option[platform.operator.DeploymentPlan],
@@ -400,6 +505,7 @@ fn install_review(
     let mut edits = MemberChanges(added: [], removed: [], changed: [])
     let mut previous: List[runner.PermissionOffer] = []
     let mut previous_publications: List[platform.operator.InstallPublication] = []
+    let mut previous_reach: List[SiteReach] = []
     let mut before = "null"
     let mut summary = ""
     if let Some(prior) = view base {
@@ -412,6 +518,7 @@ fn install_review(
         string.push(mut summary, "from \(std.json.quote(release_label(old)))\n")
         previous = clone(old.permissions)
         previous_publications = clone(old.publications)
+        previous_reach = site_reach(prior) ?=> |_| invalid
         for key in old.members {
             if !list.contains(next.members, key) {
                 list.push(mut edits.removed, clone(key))
@@ -442,10 +549,11 @@ fn install_review(
         edits.added = clone(next.members)
     }
     let offers = offer_changes(previous, next.permissions)
-    let (publications_added, publications_removed, publications_changed) = publication_changes(
-        previous_publications,
-        next.publications,
-    )
+    let (
+        publications_added,
+        publications_removed,
+        publications_changed,
+    ) = publication_changes(previous_publications, next.publications)
     string.push(mut summary, "to \(std.json.quote(release_label(next)))\n")
     for key in edits.added {
         string.push(mut summary, "  add member \(std.json.quote(key))\n")
@@ -471,12 +579,25 @@ fn install_review(
         string.push(mut summary, "  add site \(show_publication(publication))\n")
     }
     for publication in publications_removed {
-        string.push(mut summary, "  remove site \(show_publication(publication)), stop serving it\n")
+        string.push(
+            mut summary, "  remove site \(show_publication(publication)), stop serving it\n",
+        )
     }
     for pair in publications_changed {
         string.push(
-            mut summary,
-            "  change site \(show_publication(pair.0))\n    to \(show_publication(pair.1))\n",
+            mut summary, "  change site \(show_publication(pair.0))\n    to \(show_publication(pair.1))\n",
+        )
+    }
+    let reach = site_reach(desired) ?=> |_| invalid
+    let sites = reach_changes(previous_reach, reach)
+    for row in sites.added {
+        string.push(
+            mut summary, "  add \(row.reach) site \(row.name)\(row.path) for member \(std.json.quote(row.member))\n",
+        )
+    }
+    for row in sites.removed {
+        string.push(
+            mut summary, "  remove \(row.reach) site \(row.name)\(row.path) for member \(std.json.quote(row.member))\n",
         )
     }
     if option.is_some(next.rollback) {
@@ -506,11 +627,27 @@ fn install_review(
     let members = std.json.text(edits) ?=> |_| invalid
     let permissions = std.json.text(offers) ?=> |_| invalid
     let all = std.json.text(next.permissions) ?=> |_| invalid
+    let publications = publications_json(next.publications) ?=> |_| invalid
+    let site_rows = std.json.text(reach) ?=> |_| invalid
+    let site_edits = std.json.text(sites) ?=> |_| invalid
+    let mut pairs = "["
+    for i in 0 .. list.len(publications_changed) {
+        let (was, now) = view publications_changed[i]
+        let from = publication_json(was) ?=> |_| invalid
+        let to = publication_json(now) ?=> |_| invalid
+        if i > 0 {
+            string.push(mut pairs, ",")
+        }
+        string.push(mut pairs, "{\"before\":\(from),\"after\":\(to)}")
+    }
+    string.push(mut pairs, "]")
+    let added_rows = publications_json(publications_added) ?=> |_| invalid
+    let removed_rows = publications_json(publications_removed) ?=> |_| invalid
     let mut after = "{\"root\":\"sha256:\(next.root:x)\""
     installed_release(mut after, next.release)
     string.push(mut after, "}")
     string.push(
-        mut out, "},\"permissions\":\(all),\"changes\":{\"old\":\(before),\"new\":\(after),\"members\":\(members),\"permissions\":\(permissions),\"rewinds_store\":false}}}\n",
+        mut out, "},\"permissions\":\(all),\"publications\":\(publications),\"sites\":\(site_rows),\"changes\":{\"old\":\(before),\"new\":\(after),\"members\":\(members),\"permissions\":\(permissions),\"publications\":{\"added\":\(added_rows),\"removed\":\(removed_rows),\"changed\":\(pairs)},\"sites\":\(site_edits),\"rewinds_store\":false}}}\n",
     )
     Ok(take out)
 }
