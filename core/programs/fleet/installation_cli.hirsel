@@ -927,6 +927,73 @@ type SiteReach: codec + key {
     challenge: String,
 }
 
+type Setting: codec + key {
+    name: String,
+    value: String,
+}
+
+type SettingChange: codec + key {
+    name: String,
+    before: String,
+    after: String,
+}
+
+type SettingChanges: codec + key {
+    added: List[Setting],
+    removed: List[Setting],
+    changed: List[SettingChange],
+}
+
+/// The `--set` values that an install plan records.
+fn plan_settings(bindings: Bytes) -> Option[List[Setting]] {
+    let mut c = std.cursor.new(bindings)
+    let count = result.ok(std.cursor.uleb(mut c))?
+    let mut out: List[Setting] = []
+    for _ in 0 .. count {
+        let Ok(text) = std.cursor.take_text(mut c, Uleb, int.U64_MAX) else {
+            return None
+        }
+        let (name, value) = string.split_once(text, "=")?
+        list.push(mut out, Setting(name: string.from(name), value: string.from(value)))
+    }
+    result.ok(std.cursor.end(c))?
+    Some(take out)
+}
+
+fn setting_changes(before: List[Setting], after: List[Setting]) -> SettingChanges {
+    let mut added: List[Setting] = []
+    for new in after {
+        if !list.contains(before, new) {
+            list.push(mut added, clone(new))
+        }
+    }
+    let mut removed: List[Setting] = []
+    let mut changed: List[SettingChange] = []
+    for old in before {
+        if list.contains(after, old) {
+            continue
+        }
+        let same = scoped fn(row: Setting) -> bool {
+            row.name == old.name
+        }
+        match list.position(added, same) {
+            Some(i) => {
+                let new = list.remove(mut added, i)
+                list.push(
+                    mut changed,
+                    SettingChange(
+                        name: clone(old.name),
+                        before: clone(old.value),
+                        after: clone(new.value),
+                    ),
+                )
+            },
+            None => list.push(mut removed, clone(old)),
+        }
+    }
+    SettingChanges(added: take added, removed: take removed, changed: take changed)
+}
+
 type SiteChanges: codec {
     added: List[SiteReach],
     removed: List[SiteReach],
@@ -1116,6 +1183,7 @@ fn installed_base(
     let mut base: Option[platform.operator.DeploymentPlan] = None
     let mut behind: List[(String, String)] = []
     let mut sites: Option[List[platform.operator.InstallPublication]] = None
+    let mut settings: Option[Bytes] = None
     let mut next = clone(plan.previous)
     while let Some(digest) = replace(mut next, None) {
         let InstallationIntentAnswer(revision) = ask(InstallationIntentAsk(clone(digest)))? else {
@@ -1191,6 +1259,7 @@ fn installed_base(
         if let Some(install) = view revision.installation {
             if option.is_none(sites) && whole && children_landed(digest, install, ask)? {
                 sites = Some(clone(install.publications))
+                settings = Some(clone(install.bindings))
             }
         } else {
             sites = Some([])
@@ -1206,6 +1275,9 @@ fn installed_base(
     let mut whole = take held
     if let Some(take install) = replace(mut whole.installation, None) {
         let mut shown = take install
+        if let Some(bindings) = take settings {
+            shown.bindings = take bindings
+        }
         for row in option.unwrap_or(take sites, []) {
             if list.contains(shown.members, row.hub) {
                 list.push(mut shown.publications, clone(row))
@@ -1456,6 +1528,7 @@ fn install_review(
     let mut previous: List[runner.PermissionOffer] = []
     let mut previous_publications: List[platform.operator.InstallPublication] = []
     let mut previous_reach: List[SiteReach] = []
+    let mut previous_settings: List[Setting] = []
     let mut before = "null"
     let mut summary = ""
     if let Some(prior) = view base {
@@ -1474,6 +1547,7 @@ fn install_review(
         previous = clone(old.permissions)
         previous_publications = clone(old.publications)
         previous_reach = site_reach(prior) ?=> |_| invalid
+        previous_settings = plan_settings(old.bindings) ?=> |_| invalid
         for key in old.members {
             if !list.contains(next.members, key) {
                 list.push(mut edits.removed, clone(key))
@@ -1528,6 +1602,18 @@ fn install_review(
         publications_changed,
     ) = publication_changes(previous_publications, next.publications)
     string.push(mut summary, "to \(std.json.quote(release_label(next)))\n")
+    let settings = setting_changes(previous_settings, plan_settings(next.bindings) ?=> |_| invalid)
+    for row in settings.added {
+        string.push(mut summary, "  add setting \(std.json.quote("\(row.name)=\(row.value)"))\n")
+    }
+    for row in settings.removed {
+        string.push(mut summary, "  remove setting \(std.json.quote("\(row.name)=\(row.value)"))\n")
+    }
+    for row in settings.changed {
+        string.push(
+            mut summary, "  change setting \(std.json.quote("\(row.name)=\(row.before)"))\n    to \(std.json.quote("\(row.name)=\(row.after)"))\n",
+        )
+    }
     for key in edits.added {
         string.push(mut summary, "  add member \(std.json.quote(key))\n")
     }
@@ -1603,6 +1689,7 @@ fn install_review(
     let publications = publications_json(next.publications) ?=> |_| invalid
     let site_rows = std.json.text(reach) ?=> |_| invalid
     let site_edits = std.json.text(sites) ?=> |_| invalid
+    let setting_edits = std.json.text(settings) ?=> |_| invalid
     let mut pairs = "["
     for i in 0 .. list.len(publications_changed) {
         let (was, now) = view publications_changed[i]
@@ -1620,7 +1707,7 @@ fn install_review(
     installed_release(mut after, next.release)
     string.push(mut after, "}")
     string.push(
-        mut out, "},\"permissions\":\(all),\"publications\":\(publications),\"sites\":\(site_rows),\"changes\":{\"old\":\(before),\"new\":\(after),\"members\":\(members),\"permissions\":\(permissions),\"publications\":{\"added\":\(added_rows),\"removed\":\(removed_rows),\"changed\":\(pairs)},\"sites\":\(site_edits),\"rewinds_store\":false}}}\n",
+        mut out, "},\"permissions\":\(all),\"publications\":\(publications),\"sites\":\(site_rows),\"changes\":{\"old\":\(before),\"new\":\(after),\"settings\":\(setting_edits),\"members\":\(members),\"permissions\":\(permissions),\"publications\":{\"added\":\(added_rows),\"removed\":\(removed_rows),\"changed\":\(pairs)},\"sites\":\(site_edits),\"rewinds_store\":false}}}\n",
     )
     Ok(take out)
 }
@@ -1733,9 +1820,17 @@ fn check_install_update(
     if old.plan.install_id != next.install_id {
         return Error((75, "the installation identity changed"))
     }
+    let repeated = old.settled && old.plan.bindings == next.bindings
+    let already = (
+        65u8,
+        "this release is already installed with these settings; change a --set value or give another package",
+    )
     let Some(floor) = view old.floor else {
-        if option.is_some(next.release) || (next.root == old.plan.root && old.settled) {
-            return Error((65, "a pinned installation requires a different pinned root"))
+        if option.is_some(next.release) {
+            return Error((65, "an installation pinned by its root cannot take a signed release"))
+        }
+        if repeated && next.root == old.plan.root {
+            return Error(already)
         }
         return Ok(())
     }
@@ -1751,8 +1846,14 @@ fn check_install_update(
         ?=> |_| (65u8, "invalid release version")
     match list.compare_bytes(after, before) {
         Greater => Ok(()),
-        Equal if option.is_some(old.plan.rollback) && release.mapping == floor.mapping => Ok(()),
-        Less | Equal => Error((65, "update must exceed the installation floor \(floor.version)")),
+        Equal if release.mapping
+            != floor
+                .mapping => Error((
+            65, "version \(floor.version) was installed with other content; give a later version",
+        )),
+        Equal if repeated && option.is_none(old.plan.rollback) => Error(already),
+        Equal => Ok(()),
+        Less => Error((65, "the release is older than \(floor.version), which was installed")),
     }
 }
 

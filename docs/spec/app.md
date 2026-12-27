@@ -409,12 +409,12 @@ The plan asks the saved host context, or `--context NAME`, and changes nothing. 
 | `publications` | Each App publication's host member, Places class, source member, tree digest, asset generation and reviewed offers. |
 | `sites` | Each host name and path that a member serves, with its `reach`: `public`, `private`, `stream` or `turn`. |
 | `previous` | The last revision the host saved under this name, or null for the first one. It may have been refused or failed. |
-| `changes` | What differs from the App as it is installed when the plan is made: the old and new roots and releases, and the members, permission offers and publications added, removed or changed. Each member is compared with the release it runs, whichever revision installed it. The sites and publications are those of the last revision that took effect as a whole. After a refused first install nothing is installed, so everything is added. When a failed update left a member at another release than the rest, the printed plan names that release. A changed offer or publication gives both versions. `sites` lists the rows added and removed, so a path that becomes public appears in both. |
+| `changes` | What differs from the App as it is installed when the plan is made: the old and new roots and releases, the settings, and the members, permission offers and publications added, removed or changed. Each member is compared with the release it runs, whichever revision installed it. The settings, sites and publications are those of the last revision that took effect as a whole. `settings` names each `--set` value that is new, left out or different, with its old and new value. After a refused first install nothing is installed, so everything is added. When a failed update left a member at another release than the rest, the printed plan names that release. A changed offer or publication gives both versions. `sites` lists the rows added and removed, so a path that becomes public appears in both. |
 | `inputs` | The archive with its digest, settings, recipes and stores, or the retained revision for a rollback. Both record the context. |
 
 `result.revision` is the whole installation as the host would save it. The settings are those of an ordinary deployment. Every member has one tenant: `deploy.tenant`, or `default` without it. Bind a locally built recipe with `--recipe MEMBER=HASH` and `--code-store DIR`. An archive may publish a site through its reviewed `app.publication` rows. Bind every operator site slot with `--set deploy.origin.NAME=HOST` or `--set 'deploy.suffix.NAME=*.HOST'` during the install plan. The archive never claims that name by itself. A site publication moves with the installation revision, and removing one stops serving it. The plan reports its tree and asset generation and any public reach change for review.
 
-Plan another archive under the same tenant and name to update the installation. Keep the revision from the first plan if you might need it again.
+Plan another archive, or the same one with other settings, under the same tenant and name to update the installation. Keep the revision from the first plan if you might need it again.
 
 ```sh
 hirsel deploy notes-v2.hpkg --as personal --plan-out update.json --json
@@ -423,7 +423,18 @@ hirsel rollback --revision "$FIRST_REVISION" --plan-out undo.json --json
 hirsel op decide @undo.json --wait
 ```
 
-A signed release keeps its publisher lineage and name. Its version must advance the highest installed version. After rollback, the exact release at that floor is also eligible. For an unsigned installation, only its owner can replace the pin. Verify the new archive independently and give its different root with `--root sha256:HEX`. A pin cannot replace a signed release.
+A signed release keeps its publisher lineage and name. Its version must advance the highest installed version, or be exactly the release of that version. For an unsigned installation, only its owner can replace the pin. Verify a new archive independently and give its root with `--root sha256:HEX`. A pin cannot replace a signed release.
+
+The release that is installed can take other settings, for example to move the App to another domain:
+
+```sh
+hirsel deploy notes.hpkg --as personal --set deploy.origin.web=new.example --plan-out move.json
+hirsel op decide @move.json --wait
+```
+
+This is an update like any other: it has its own revision, its own approval and a rollback, which restores the old settings. Each plan states all the settings. One that you leave out goes back to its default, and the plan lists it as removed. A setting that is fixed for an installed member, such as `deploy.trusted` or `deploy.listen`, still refuses the plan. A member whose own configuration stays the same keeps running. Release jobs run again.
+
+The same release with the same settings is refused as already installed. After a failed update it is a new attempt. Settings are kept in the plan and shown in it, so do not put a secret in one.
 
 Removing a member retires its group and keeps its Store. Its name stays with the installation. An update can add, remove and change the sites of an installed member. The old sites serve until the member's new release is installed. A failed update keeps them, and a rollback restores those of its release. A name that another App uses refuses the whole update before anything changes. To move a site between two members, remove it in one update and add it in a later one. Rollback uses an earlier installed revision in the host's retention window. It restores the release and its reviewed offers, keeps completed job results and never rewinds Store data. Store compatibility checks still apply. Neither an update nor a rollback restores session consent.
 
