@@ -13,7 +13,9 @@ pub type ReleaseRow: codec + key + send {
     current: Release,
     previous: Option[Release],
     attempt: u64,
-    preparing: Option[platform.operator.PrepareOrder]
+    preparing: Option[platform.operator.PrepareOrder],
+    pending: Option[platform.operator.Placement] = None,
+    refusal: Option[String] = None,
 }
 
 /// A copy that a host may still hold and that no move will use.
@@ -150,7 +152,7 @@ pub fn release_record(
 ) -> Result[(), MoveError] waits {
     let next = Release(record, activation)
     let row = match release_row(c, db, place)? {
-        None => ReleaseRow(current: take next, previous: None, attempt: 0, preparing: None),
+        None => ReleaseRow(current: take next, previous: None, attempt: 0, preparing: None, pending: None, refusal: None),
         Some(
             old,
         ) if old.current.record
@@ -159,6 +161,8 @@ pub fn release_record(
             previous: clone(old.previous),
             attempt: old.attempt,
             preparing: clone(old.preparing),
+                pending: clone(old.pending),
+                refusal: clone(old.refusal),
         ),
         Some(old) => match view old.preparing {
             None => ReleaseRow(
@@ -166,6 +170,8 @@ pub fn release_record(
                 previous: Some(clone(old.current)),
                 attempt: old.attempt,
                 preparing: None,
+                pending: clone(old.pending),
+                refusal: clone(old.refusal),
             ),
             Some(
                 order,
@@ -180,10 +186,129 @@ pub fn release_record(
                     record,
                     attempt: old.attempt + 1,
                 )),
+                pending: clone(old.pending),
+                refusal: None,
             ),
         },
     }
     commit_release(mut c, mut db, place, row, None)
+}
+
+/// Records a first placement's command before asking the target to build it. The command stays
+/// in the release row so a controller restart can sign the first Assign only after Prepared.
+pub fn prepare_first(
+    mut c: Control,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    place: u64,
+    record: Inline[u8, 32],
+    command: platform.operator.Placement,
+    target: u64,
+) -> Result[u64, MoveError] waits {
+    release_record(mut c, mut db, place, record, None)?
+    let Some(old) = release_row(c, db, place)? else {
+        return Error(UnknownPlace)
+    }
+    let next = ReleaseRow(
+        current: clone(old.current),
+        previous: clone(old.previous),
+        attempt: old.attempt,
+        preparing: clone(old.preparing),
+        pending: Some(clone(command)),
+        refusal: None,
+    )
+    commit_release(mut c, mut db, place, next, None)?
+    prepare_start(mut c, mut db, hub, place, target)
+}
+
+fn remember_prepare_refusal(
+    mut c: Control,
+    mut db: store.Db,
+    place: u64,
+    why: String,
+) -> Result[(), MoveError] waits {
+    let Some(old) = release_row(c, db, place)? else {
+        return Ok(())
+    }
+    let next = ReleaseRow(
+        current: clone(old.current),
+        previous: clone(old.previous),
+        attempt: old.attempt,
+        preparing: clone(old.preparing),
+        pending: clone(old.pending),
+        refusal: Some(clone(why)),
+    )
+    commit_release(mut c, mut db, place, next, None)
+}
+
+fn finish_first_pending(
+    mut c: Control,
+    mut d: Deliveries,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    place: u64,
+) -> Result[(), MoveError] waits {
+    let Some(open) = map.get(c.prepares, place) else {
+        return Ok(())
+    }
+    if open.state != Some(PrepareReady) {
+        return Ok(())
+    }
+    let Some(release) = release_row(c, db, place)? else {
+        return Ok(())
+    }
+    let Some(command) = view release.pending else {
+        return Ok(())
+    }
+    let Some(member) = host_links.member(hub, open.order.node) else {
+        return Ok(())
+    }
+    let Some(incarnation) = host_incarnation(c, member) else {
+        return Ok(())
+    }
+    if incarnation != open.order.incarnation {
+        return Ok(())
+    }
+    let (take row, take order) = assignment_rows(
+        c,
+        d,
+        db,
+        place,
+        clone(command.group),
+        open.order.node,
+        open.order.incarnation,
+        clone(command.scope),
+        clone(command.room),
+        clone(command.affinity),
+        clone(command.net_allowances),
+        clone(command.core_allowances),
+        None,
+    )?
+    let env = (store.copy_env(d.tables), take order)
+    let (ticket, _) = commit_place(
+        mut c,
+        mut db,
+        place,
+        Put(clone(row)),
+        env,
+        fn(mut tx, e) -> Result[(), store.Error] {
+            put_delivery(mut tx, e.0, e.1)
+        },
+    )?
+    store.durable(mut db, ticket) ?=> |_| Storage
+    put_hot_row(mut c, place, take row)
+    set_sent_at(mut c, place, 0)
+    let _ = observe(mut c, mut db, place)?
+    let next = ReleaseRow(
+        current: clone(release.current),
+        previous: clone(release.previous),
+        attempt: release.attempt,
+        preparing: clone(release.preparing),
+        pending: None,
+        refusal: None,
+    )
+    commit_release(mut c, mut db, place, next, None)?
+    prepare_done(mut c, mut db, place)
 }
 
 /// Asks `target` to prepare the Place's current release and returns the attempt. An open Prepare
@@ -244,6 +369,8 @@ pub fn prepare_start(
             record: row.current.record,
             attempt,
         )),
+        pending: clone(row.pending),
+        refusal: None,
     )
     commit_release(mut c, mut db, place, next, dropped)?
     Ok(attempt)
@@ -291,6 +418,8 @@ fn prepare_end(
         previous: clone(row.previous),
         attempt: row.attempt,
         preparing: None,
+        pending: clone(row.pending),
+        refusal: clone(row.refusal),
     )
     commit_release(mut c, mut db, place, next, dropped)
 }
@@ -313,6 +442,7 @@ fn prepare_refused(
     order: platform.operator.PrepareOrder,
     take why: String,
 ) -> Result[(), MoveError] waits {
+    remember_prepare_refusal(mut c, mut db, order.place, clone(why))?
     if let Some(row) = live_place_row(c, db, order.place)? {
         keep_refusal(
             mut c,
@@ -456,7 +586,7 @@ fn permitted_to(row: PlaceRow, node: u64) -> bool {
 
 pub fn prepare_pump(
     mut c: Control,
-    d: Deliveries,
+    mut d: Deliveries,
     mut db: store.Db,
     mut hub: host_links.HostLinks,
     clock: Clock,
@@ -468,7 +598,7 @@ pub fn prepare_pump(
     }
     std.list.sort_ordered(mut places)
     for place in places {
-        prepare_step(mut c, d, mut db, mut hub, clock, now, place)?
+        prepare_step(mut c, mut d, mut db, mut hub, clock, now, place)?
     }
     let mut drops: List[(u64, u64)] = list.new()
     for (at, _) in c.drops {
@@ -483,7 +613,7 @@ pub fn prepare_pump(
 
 fn prepare_step(
     mut c: Control,
-    d: Deliveries,
+    mut d: Deliveries,
     mut db: store.Db,
     mut hub: host_links.HostLinks,
     clock: Clock,
@@ -501,6 +631,9 @@ fn prepare_step(
         map.insert(mut c.prepares, place, clone(open))
     }
     let ready = open.state == Some(PrepareReady)
+    if ready {
+        finish_first_pending(mut c, mut d, mut db, hub, place)?
+    }
     let limit = int.saturating_mul(c.admission_ms, 1000000)
     if !ready && int.saturating_sub(now, open.progress_ns) >= limit {
         let why = "it made no progress on preparing for \(c.admission_ms) ms"
@@ -536,9 +669,6 @@ fn prepare_step(
     }
     if incarnation != order.incarnation {
         let _ = prepare_start(mut c, mut db, hub, place, order.node)?
-        return Ok(())
-    }
-    if ready {
         return Ok(())
     }
     let Some(take sig) = sign_bytes(d.signer, platform.operator.prepare_message(order)) else {
