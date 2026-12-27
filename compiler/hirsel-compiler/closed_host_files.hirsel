@@ -1,15 +1,19 @@
 // Directory, file, entropy and process operations. A failure carries one past its
 // IoError arm, the provider's code and, for a write, the bytes committed.
-type FileResult: plain + key = Answered | Written | Described | Filled | Returned
+type FileResult: plain + key = Answered | Written | Created | Described | Filled | Returned
 
 // An adjoining entry record and a temporary name need this much room.
 const ENTRY_ROOM: u64 = 1026
 
 const ENTRY_META_ROOM: u64 = 1066
 
+const ENTRY_POSIX_META_ROOM: u64 = 1076
+
 const NAME_ROOM: u64 = 32
 
 const DIR_READ_ONLY: u16 = 272
+
+const DIR_RESTRICT_ROW: u16 = 412
 
 fn file_operation(op: u32) -> Option[(u16, FileResult)] {
     let answered: List[
@@ -45,6 +49,15 @@ fn file_operation(op: u32) -> Option[(u16, FileResult)] {
         (check.DIR_WINDOWS_BACKED, 240),
         (check.ZERO_EXTENSION, 131),
         (check.ZERO_AT, 177),
+        (check.OPEN_REGULAR, 400),
+        (check.READ_LINK, 401),
+        (check.CREATE_LINK, 403),
+        (check.SYNC_DIR_AT, 404),
+        (check.DIR_EFFECTIVE_UID, 407),
+        (check.FILE_SET_MODE, 409),
+        (check.NEXT_ENTRIES_POSIX_META, 411),
+        (check.DIR_CWD_RELATIVE, 413),
+        (check.DIR_ROOT, 414),
     ]
     for (code, host) in answered {
         if code == op {
@@ -58,6 +71,11 @@ fn file_operation(op: u32) -> Option[(u16, FileResult)] {
         (check.STAT_FILE, 47, Described),
         (check.STAT_META, 311, Described),
         (check.STAT_IN, 312, Described),
+        (check.DIR_POSIX_METADATA, 405, Described),
+        (check.FILE_POSIX_METADATA, 406, Described),
+        (check.POSIX_METADATA_IN, 410, Described),
+        (check.CREATE_EXECUTABLE, 402, Created),
+        (check.FILE_CREATE_MODE, 408, Created),
         (check.WRITE, 2, Written),
         (check.WRITE_AT, 38, Written),
         (check.RANDOM, 18, Filled),
@@ -147,6 +165,11 @@ fn answer_word(
         write(mut w, at, yes)
         return Ok(())
     }
+    if ty == types.U32 {
+        let (short, _) = try_narrow(mut w, word, ty)?
+        write(mut w, at, short)
+        return Ok(())
+    }
     if !is_lane(part) && option.is_some(declared(c, ids, part)) {
         return Error(Layout(ty))
     }
@@ -194,6 +217,8 @@ fn file_call(
         ENTRY_ROOM
     } else if op == check.NEXT_ENTRIES_META {
         ENTRY_META_ROOM
+    } else if op == check.NEXT_ENTRIES_POSIX_META {
+        ENTRY_POSIX_META_ROOM
     } else if op == check.MKSTEMP || op == check.MKDTEMP {
         NAME_ROOM
     } else {
@@ -216,13 +241,28 @@ fn file_call(
     let Some(layout) = declared(c, ids, ty) else {
         return Error(Layout(ty))
     }
-    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
-        return Error(Layout(ty))
-    }
     let dst = if output == check.NONE {
         declared_slot(mut w, layout.row, layout.size)
     } else {
         output
+    }
+    file_answer(m, c, ids, mut w, dst, ty, op, shape, out)?
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn file_answer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    ty: u32,
+    op: u32,
+    shape: FileResult,
+    out: HostOutcome,
+) -> Result[(), Issue] {
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
     }
     let good = block(mut w)
     let bad = block(mut w)
@@ -233,7 +273,7 @@ fn file_call(
     start(mut w, bad, 0)
     set_case(mut w, dst, 1)
     let error = field_place(c, ids, mut w, dst, 1, 0, err)?
-    if shape == Written {
+    if shape == Written || shape == Created {
         let count = field_place(c, ids, mut w, error, 0, 0, types.U64)?
         write(mut w, count, out.extra)
         let cause = layout_fields(m, c, err, 0)[1]
@@ -258,6 +298,19 @@ fn file_call(
                 (4u32, types.U64, out.value + 7),
                 (5u32, types.I64, out.extra),
             ]
+        } else if op == check.DIR_POSIX_METADATA
+            || op == check.FILE_POSIX_METADATA
+            || op == check.POSIX_METADATA_IN {
+            [
+                (1u32, types.U64, out.value),
+                (2u32, types.I64, out.extra),
+                (3u32, types.I64, out.value + 5),
+                (4u32, types.U32, out.value + 8),
+                (5u32, types.U16, out.value + 10),
+                (6u32, types.U64, out.value + 6),
+                (7u32, types.U64, out.value + 7),
+                (8u32, types.U32, out.value + 9),
+            ]
         } else {
             [
                 (1u32, types.U64, out.value),
@@ -272,6 +325,99 @@ fn file_call(
     } else {
         answer_word(c, ids, mut w, dst, 0, ok, out.value)?
     }
+    jump(mut w, done)
+    start(mut w, done, 0)
+    Ok(())
+}
+
+// The rights become one word before the provider runs. A right named twice is a refusal.
+fn restrict_dir(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let types.ResultOf(err: err, ..) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let mark = list.len(w.owned_text)
+    let given = check.arg(m, args, 0)
+    let Word(dir) = host_input(m, c, ids, mut w, given)? else {
+        return Error(Expression(given.value.index))
+    }
+    let named = check.arg(m, args, 1)
+    let rights = operand_type(c, ids, named.value)
+    let types.ListOf(right) = c.tys[int.widen(rights)] else {
+        return Error(Layout(rights))
+    }
+    let Some(rows) = declared(c, ids, rights) else {
+        return Error(Layout(rights))
+    }
+    let Rows(held) = host_input(m, c, ids, mut w, named)? else {
+        return Error(Expression(named.value.index))
+    }
+    metered_step(mut w)
+    let base = declared_place(mut w, 1, held, rows.row)
+    let count = header_word(mut w, base, 1)?
+    let zero = literal(mut w, types.U64, 0)?
+    let one = literal(mut w, types.U64, 1)?
+    let cursor = slot(mut w, types.U64)?
+    let subset = slot(mut w, types.U64)?
+    let repeated = slot(mut w, types.U64)?
+    for at in [cursor, subset, repeated] {
+        write(mut w, at, zero)
+    }
+    let head = block(mut w)
+    let body = block(mut w)
+    let ready = block(mut w)
+    jump(mut w, head)
+    start(mut w, head, 0)
+    let index = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, index, count)?
+    split(mut w, more, body, ready)
+    start(mut w, body, 0)
+    let item = sequence_place(c, ids, mut w, base, index, right)?
+    let named_right = selector(mut w, item)?
+    let tag = widen_unsigned(mut w, named_right, types.U32, types.U64)?
+    let bit = binary(mut w, source.syntax.SHL, types.U64, one, tag)?
+    let prior = read(mut w, subset, types.U64)?
+    let again = binary(mut w, source.syntax.BIT_AND, types.U64, prior, bit)?
+    let before = read(mut w, repeated, types.U64)?
+    let seen = binary(mut w, source.syntax.BIT_OR, types.U64, before, again)?
+    write(mut w, repeated, seen)
+    let joined = binary(mut w, source.syntax.BIT_OR, types.U64, prior, bit)?
+    write(mut w, subset, joined)
+    let (next, _) = arithmetic(mut w, 0, index, one, false)?
+    write(mut w, cursor, next)
+    jump(mut w, head)
+    start(mut w, ready, 0)
+    release_text(mut w, mark)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let ask = block(mut w)
+    let refuse = block(mut w)
+    let done = block(mut w)
+    let twice = read(mut w, repeated, types.U64)?
+    let single = binary(mut w, source.syntax.EQ, types.U64, twice, zero)?
+    split(mut w, single, ask, refuse)
+    start(mut w, refuse, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+    set_case(mut w, error, 1)
+    jump(mut w, done)
+    start(mut w, ask, 0)
+    let bits = read(mut w, subset, types.U64)?
+    let out = host_request(mut w, DIR_RESTRICT_ROW, [(HOST_WORD, dir), (HOST_WORD, bits)])?
+    file_answer(m, c, ids, mut w, dst, ty, check.DIR_RESTRICT, Answered, out)?
     jump(mut w, done)
     start(mut w, done, 0)
     Ok(address_of(mut w, dst, layout.row))
