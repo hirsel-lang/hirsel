@@ -1,10 +1,10 @@
 # Target shells
 
 On both Linux architectures, Network and Sim use the same bare Hirsel runtime. The
-[startup table](shell-abi.txt) selects 206 or 288 entries.
+[startup table](shell-abi.txt) selects 206 or 289 entries.
 
 For a host or installed Exec grant, the [compiler](../../compiler/hirsel-compiler/standalone.hirsel)
-checks the same 288 functions as Sim and an additional Exec binding.
+checks the same 289 functions as Sim and an additional Exec binding.
 A separate read-only pointer immediately after the function table
 binds `hirsel_core_os_exec_ops` to the [host loader](../hirsel-exec-loader/layout.hirsel).
 The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinary
@@ -661,11 +661,11 @@ It runs the same checks as `darwin-link` in the output directory.
 ```
 
 The compiler emits one Mach-O branch and relocation per slot. Network has
-206 slots. Sim and Exec share 288 ordered names. Exec uses the ABI header
+206 slots. Sim and Exec share 289 ordered names. Exec uses the ABI header
 `hirsel-direct-exec-v1 darwin-lp64 live` so its pool has a distinct pin.
 Only the Exec archive includes the loader and `__hirsel_atom_exec_binding`,
 an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
-link into `__DATA_CONST,__const` outside the 288 slot exports.
+link into `__DATA_CONST,__const` outside the 289 slot exports.
 
 The cross-link checks the complete slot export list of each library and
 libSystem-only imports for each library and scoped HKDF executable.
@@ -818,7 +818,7 @@ closes the newly opened descriptor, leaving an existing listener usable.
 The ELF markers `hirsel_core_net_tcp_io` (246) and
 `hirsel_core_net_datagram_io` (247) use `hirsel_core_host_io` at zero-based
 slot 49 on Network and 75 on Sim and Exec. The export counts are
-206/288/288. Each non-null operand points to 8-byte-aligned little-endian
+206/289/289. Each non-null operand points to 8-byte-aligned little-endian
 u64 words. Brackets give word counts. Pass `[0, 0, 0]` for Never and
 `[1, clock, deadline_ns]` for At. Caller-owned output buffers and result
 blocks stay unchanged on refusal.
@@ -992,6 +992,8 @@ native startup through `hirsel_core_place_serving_bind(ctx, reader, intake)`.
 `4` and `HIRSEL_HOST_PID` is set. It binds one entry and admits the lifecycle stream
 on fd 4, the Front stream on fd 7 and the working directory as scratch.
 Each is taken once with that entry, and an untaken one closes with the run.
+A Prepare holds only the lifecycle stream and binds no entry. It takes the stream once
+through `hirsel_core_prepare_session(ctx)`, which returns 0 when it has none.
 Ordinary Places grants cannot accept. Open takes a manager Places grant,
 a target containing the 41-byte birth and one policy byte, and a base
 covered by Net. The launcher checks the designation and base over

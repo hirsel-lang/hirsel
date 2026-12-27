@@ -471,7 +471,10 @@ the export's stamp holds them. `<fates>` is the lowercase hex of the deploy's `F
 the request's `held` field. The export directory is the child's working directory, and
 the launcher gives its physical path. The Place's `Dir(".")` therefore opens the export.
 Its read-only directories stay closed, and any other writable directory refuses the start.
-The child receives no listener or private endpoint, and what it prints is dropped. The place
+The child receives no listener, Front stream or resolver, and what it prints is dropped. A
+launcher that serves the group also leaves the private lifecycle stream on descriptor 4.
+A migration that rebuilds rows reads OLD's rows over it, with the same commands as a Packed
+Prepare. The Place takes the stream once. Without it such a migration is refused. The place
 passes the scratch directory to `runner.prepare_deploy`. It verifies the image
 key, stages the migration, validates both handle sets, and
 syncs `PREPARED` before exiting.
@@ -5358,7 +5361,7 @@ host start. Every default is policy.
 | cold class install (Packed) | the Serve entry's Store setup and class activation | the group's existing Store, Directory or seated | none | the helper's bounded Install answer |
 | describe | `place` | none | none | its answer on stdout |
 | preview | `place` | none | none | its answer on stdout |
-| prepare | `place`, `migrate`, `handles` | the export directory | none | none |
+| prepare | `place`, `migrate`, `handles` | the export directory | none | its private lifecycle endpoint (4) when a launcher serves the group |
 | serving | the place | the group's store | declared Stream or Turn listener (19) only, none for HTTP/SSE | its private lifecycle endpoint (4) and Front stream (7) |
 | Store control | the installed Runner helper | the group's existing Store, Directory or seated | none | its lifecycle stream (0 and 1), Store (8) and scratch (9); on a streamed seat its journal data (10), control (11) and object link (14) |
 

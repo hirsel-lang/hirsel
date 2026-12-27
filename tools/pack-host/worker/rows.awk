@@ -14,7 +14,7 @@ NR == FNR {
         rows[n++] = "0"
         next
     }
-    if (name ~ /^hirsel_core_(host_io|host_op|telemetry_emit|telemetry_open|telemetry_close|telemetry_add)$/)
+    if (name ~ /^hirsel_core_(host_io|host_op|telemetry_emit|telemetry_open|telemetry_close|telemetry_add|prepare_session)$/)
         sub(/^hirsel_core_/, "hirsel_core_pack_", name)
     if (name ~ /^(bzero|memmove|memcpy|memset|memcmp|bcmp)$/)
         name = "hirsel_core_pack_" name

@@ -3,9 +3,9 @@
 // this side reaches it only through the custody stream.
 pub type ChildStream: send =
     Lifecycle
+    // The lifecycle stream of a dedicated Prepare, which runs inside its export.
+    | Exporting
     | AnswerOnly(u64)
-    // The answer is a file the child leaves, named from the groups directory. Its output is dropped.
-    | AnswerFile(String, u64)
 
 pub type Process: send {
     group: String,
@@ -127,7 +127,7 @@ type Run {
     stopped: Option[String]
 }
 
-// The report of a packed Prepare is a file of its export, so its exit alone does not end it.
+// The report of a Prepare is a file of its export, so its exit alone does not end it.
 type PrepareStep = NotPreparing | Preparing | Reporting
 
 // When a Describe, Preview or Prepare that shows no progress is stopped. A Prepare shows it by
@@ -645,8 +645,7 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
             list.push(mut words, std.hex.encode(launcher.attempt_bytes(attempt)))
             list.push(mut words, "")
             list.push(mut words, "\(fates:x)")
-            let leaf = option.unwrap(launcher.group_leaf(launch.group.name))
-            stream = AnswerFile("\(leaf)/\(export)/TRIGGERS", n_place)
+            stream = Exporting
         },
         launcher.DescribeMode(..) | launcher.StoreControlMode(..) | launcher.ReaderMode(..) => {
             list.push(mut words, take places)
@@ -691,9 +690,7 @@ fn prepares(mode: launcher.Mode) -> bool noalloc {
     }
 }
 
-// A packed Prepare speaks the lifecycle stream to its pool worker, and leaves its report in
-// the export. The pool is the launch's own, so its worker holds one Prepare under this
-// memory limit.
+// The pool is the launch's own, so its worker holds one Prepare under this memory limit.
 fn prepare_in_pool(mut process: Process, launch: launcher.Launch, n_place: u64) {
     if let PrepareMode(attempt, export, fates) = launch.mode {
         let id = std.hex.encode(launcher.attempt_bytes(attempt))
@@ -909,8 +906,10 @@ fn resolved(
         let _ = turn(mut l, Open(0, Expect(clone(run.child), expected)))
     }
     let mut process = process_of(run.launch, n_place)
-    if packed && prepares(run.launch.mode) {
-        prepare_in_pool(mut process, run.launch, n_place)
+    if prepares(run.launch.mode) {
+        if packed {
+            prepare_in_pool(mut process, run.launch, n_place)
+        }
         run.prepare = Preparing
     }
     name_origin(l, run.child.group, mut process.args)
@@ -3455,21 +3454,8 @@ fn read_custody(take half: ReadHalf, take to: Sender[Feed]) -> () waits {
 type ChildReader: send {
     op: u64,
     input: Receiver[ReadHalf],
-    groups: Dir,
     stream: ChildStream,
     to: Sender[Feed]
-}
-
-fn drain(mut input: ReadHalf) -> bool waits {
-    let mut chunk: Bytes = list.with_capacity(4096)
-    loop {
-        list.clear(mut chunk)
-        match host.recv_bounded(mut input, mut chunk, 4096, Never) {
-            Ok(0) => return true,
-            Ok(_) => (),
-            Error(_) => return false,
-        }
-    }
 }
 
 /// Keeps the most useful part of a bounded helper answer. Helpers commonly put the
@@ -3487,21 +3473,13 @@ fn append_answer_tail(mut raw: Bytes, chunk: Bytes, bound: u64) -> Bytes {
 }
 
 fn read_child(take seed: ChildReader) -> () waits {
-    let ChildReader(op, input: take opened, groups, stream, to: take to) = take seed
+    let ChildReader(op, input: take opened, stream, to: take to) = take seed
     let Ok(take half) = channel.receive(opened) else {
         return
     }
     let mut input = take half
     let mut clean = true
     match stream {
-        AnswerFile(path, bound) => {
-            // The output ends when the child exits, after it has synced the file.
-            clean = drain(mut input)
-            let mut raw: Bytes = list.new()
-            if clean && result.is_ok(std.file.read_bounded(groups, mut raw, path, bound)) {
-                let _ = channel.send(to, Observed(ChildAnswered(op, take raw)))
-            }
-        },
         AnswerOnly(bound) => {
             let mut raw: Bytes = list.new()
             loop {
@@ -3522,7 +3500,7 @@ fn read_child(take seed: ChildReader) -> () waits {
                 let _ = channel.send(to, Observed(ChildAnswered(op, take raw)))
             }
         },
-        Lifecycle => {
+        Lifecycle | Exporting => {
             let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
             while let Some(take body) = launcher.read_frame(mut input, Never) {
                 let Ok(take reply) = std.codec.decode(codec, body) else {
@@ -3733,13 +3711,13 @@ fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
     }
     let mut environment = 0u64
     let mut mode: u64 = match process.stream {
-        Lifecycle => {
-            push_text(mut body, "HIRSEL_CONTROL_FD=4")
-            environment = 1
-            1
-        },
+        Lifecycle => 1,
+        Exporting => 129,
         AnswerOnly(_) => 2,
-        AnswerFile(..) => 130,
+    }
+    if mode & 1 != 0 {
+        push_text(mut body, "HIRSEL_CONTROL_FD=4")
+        environment = 1
     }
     if option.is_some(process.stream_listener) {
         mode |= 16
@@ -3778,14 +3756,7 @@ type Opening = Opened(ChildSide) | NoRoom | NoCustody
 // host-run accepts the child's stream while it handles the start request, so
 // the stream must be connected and named first. A stream that no start follows
 // would be taken for the next child's, so both tasks are funded before it opens.
-fn open_child(
-    groups: Dir,
-    tasks: Tasks,
-    n: Net,
-    op: u64,
-    process: Process,
-    to: Sender[Feed],
-) -> Opening waits {
+fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed]) -> Opening waits {
     let (give_input, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
     let (give_output, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
     let (
@@ -3797,13 +3768,7 @@ fn open_child(
     ) = task.try_spawn(
         tasks,
         bytes 33554432,
-        ChildReader(
-            op,
-            input: take input,
-            groups,
-            stream: clone(process.stream),
-            to: channel.sender(to),
-        ),
+        ChildReader(op, input: take input, stream: clone(process.stream), to: channel.sender(to)),
         read_child,
     ) else {
         return NoRoom
@@ -3824,8 +3789,8 @@ fn open_child(
         return NoRoom
     }
     let open = match process.stream {
-        Lifecycle => Some(take commands),
-        AnswerOnly(_) | AnswerFile(..) => None,
+        Lifecycle | Exporting => Some(take commands),
+        AnswerOnly(_) => None,
     }
     let mut side = ChildSide(
         commands: take open,
@@ -4119,7 +4084,7 @@ pub fn serve(
                                 continue
                             },
                         }
-                        match open_child(groups, tasks, n, op, process, to) {
+                        match open_child(tasks, n, op, process, to) {
                             Opened(take side) => {
                                 map.insert(mut sides, op, take side)
                                 running = running
@@ -4161,7 +4126,7 @@ pub fn serve(
                             stream_listener: None,
                             handover: None,
                         )
-                        match open_child(groups, tasks, n, op, process, to) {
+                        match open_child(tasks, n, op, process, to) {
                             Opened(take side) => {
                                 map.insert(mut sides, op, take side)
                                 let frame = custody_frame(11, op, CODE_PUBLISH_HELPER, 0, [])

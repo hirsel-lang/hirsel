@@ -34,6 +34,7 @@ extern void hirsel_core_serving_fields(Word, Bytes *, Word);
 extern Word hirsel_core_front_session(Word, Word);
 extern Word hirsel_core_lifecycle_session(Word, Word);
 extern Word hirsel_core_startup_scratch(Word, Word);
+extern Word hirsel_core_prepare_session(Word);
 extern uint8_t hirsel_core_installed_bindings(Word, Word *, Word, Word, Word, Word, Word, Word);
 extern Word hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word);
@@ -383,6 +384,19 @@ static void lifecycle_byte(Word ctx, Word reader, unsigned char expected) {
     assert(!r.status && !r.error && r.value == 1 && buf.len == 1 && byte == expected);
 }
 
+// A Prepare gets the lifecycle stream once, and takes no serving entry.
+static uint8_t prepares(Word ctx, Word cfg, Word ignored) {
+    (void)cfg, (void)ignored;
+    entered++;
+    assert(!hirsel_core_serving_entry(ctx, 4));
+    Word session = hirsel_core_prepare_session(ctx);
+    assert(session && !hirsel_core_prepare_session(ctx));
+    Outcome halves = hirsel_core_net_split(ctx, session, 0);
+    assert(!halves.status && !halves.error && write(control, "p", 1) == 1);
+    lifecycle_byte(ctx, halves.value, 'p');
+    return 0;
+}
+
 static uint8_t lookup(Word ctx, Word cfg, Word ignored) {
     (void)ignored;
     assert(write(1, "guest", 5) == 5);
@@ -509,6 +523,8 @@ static void launch(Entry entry, const char *fd, const char *host, const char **a
     }
     Word input[40] = {1048576, (Word)views, count, [11] = (Word)"linux", 5, [27] = (Word)revision, 1};
     Word params[] = {18, 0};
+    Word dirs[] = {(Word)".", 1};
+    if (entry == prepares) input[3] = (Word)dirs, input[4] = 1;
     if (entry == leaf) input[7] = (Word)params, input[8] = 1;
     entered = released = dropped = 0;
     assert(hirsel_core_os_run(input, 0, entry) == expected && entered == (expected != 103));
@@ -561,6 +577,10 @@ int main(int argc, char **argv) {
     assert(released == 1 && dropped == 1);
     refusal = 0;
     launch(ordinary, NULL, NULL, plain, 0);
+    char cwd[4096];
+    assert(getcwd(cwd, sizeof cwd));
+    launch(prepares, "4", "1", (const char *[]){"--hirsel-n-place=321", "--hirsel-prepare", cwd,
+        "0123456789abcdef0000000000000001", GENERATION, "ff00", NULL}, 0);
     launch(links, "4", "1", plain, 0);
     int places[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, places));
