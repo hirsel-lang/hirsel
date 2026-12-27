@@ -117,7 +117,7 @@ packed: serving-layout-guard
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) runtime/hirsel-rt-host/tests/filter.hirsel $(HERE)/laws.hirsel > $(OUT)/laws.o
 	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_serving_tests $(OUT)/laws.o > $(OUT)/laws
 	chmod 500 $(OUT)/laws
-	cc -O1 -Wall -Wextra -Werror tools/pack-host/worker/tests/plan.c -o $(OUT)/plan
+	cc -O1 -Wall -Wextra -Werror -DROWS=$$(sed -n 's/^pub const COUNT: u64 = //p' compiler/hirsel-packed-place/rows.hirsel) tools/pack-host/worker/tests/plan.c -o $(OUT)/plan
 	(
 	    cd $(OUT)
 	    ./laws

@@ -30,4 +30,5 @@ END {
     print "const pack_rows: Inline[u64, " n "] = ["
     for (i = 0; i < n; i++) print rows[i] ","
     print "]\n@private_kernel\npub fn hirsel_core_pack_rows() -> u64 noalloc { rt.global(pack_rows) }"
+    print "@private_kernel\npub fn hirsel_core_pack_row_count() -> u64 noalloc { " n " }"
 }
