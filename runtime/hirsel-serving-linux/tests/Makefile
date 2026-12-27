@@ -180,8 +180,9 @@ packed: serving-layout-guard
 	        prefix="packed[00000000000000$$id]"
 	        grep -Fxq "$$prefix stdout: $$letter" messages
 	        grep -Fxq "$$prefix stderr: $$letter" messages
-	        grep -Fxq "$$prefix trace:0 0000000000000009 0000000000000000 $$letter" messages
+	        test "$$(grep -Fxc "$$prefix stdout: after-64k" messages)" = 2
 	    done
+	    ! grep -Fq ' trace:' messages
 	)
 	echo 'Dedicated and packed custody laws passed'
 
