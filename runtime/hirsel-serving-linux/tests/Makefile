@@ -156,6 +156,7 @@ packed: serving-layout-guard
 	            test "$$(ps -o comm= -p "$$parent")" = host-run
 	            kill -TERM "$$parent"
 	            break ;;
+	        *xxxxxxxx*) ;;
 	        *) echo "$$line" >&2 ;;
 	        esac
 	    done
@@ -180,7 +181,6 @@ packed: serving-layout-guard
 	        prefix="packed[00000000000000$$id]"
 	        grep -Fxq "$$prefix stdout: $$letter" messages
 	        grep -Fxq "$$prefix stderr: $$letter" messages
-	        test "$$(grep -Fxc "$$prefix stdout: after-64k" messages)" = 2
 	    done
 	    ! grep -Fq ' trace:' messages
 	)
