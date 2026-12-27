@@ -4680,9 +4680,11 @@ OLD leaves the worker idle, and it is ended when NEW asks for another limit.
 Place of an empty pool starts at once. For any other, the launcher asks host-run for the pool's
 limit and use, and the start goes ahead when `use + allowances + asked` is at most the limit.
 `asked` is the Place's memory allowance (`n_place`), and `allowances` is that of the pool's starts
-which have not reported `PlaceOpened`. `use` is what the kernel can't take back: `memory.current`
-without the file pages of `memory.stat`. Held starts go in the order they arrived. The launcher asks
-again when a Place of the pool opens or ends or another start arrives, never on a timer. A held start
+which have not reported `PlaceOpened`. `use` is what the kernel can't take back, `memory.current`
+without the file pages of `memory.stat`, and the size of one image. A worker reads the whole image of
+a start before it shares the code with the pool's other Places. It reads one at a time, so one image
+covers every start. Held starts go in the order they arrived. The launcher asks again when a Place of
+the pool opens or ends or another start arrives, never on a timer. A held start
 stays `Starting`: its callers wait until their own deadline, as for any start in the launcher's
 queue. The launcher writes one line that names the pool and `Memory(limit, use, asked)`.
 
