@@ -140,7 +140,7 @@ app.new("sites", [
 | `app.manage` giving a created Place `Grant`, `End`, `Status`, `Control` or `Refer` | `host cannot give a created Place the Places right NAME` |
 | `app.rooms` absent or naming both rooms | `host cannot let a birth select its room` |
 | A creation chain with more than two `app.create` steps | `host cannot nest creation capabilities below a created Place` |
-| `app.surface` serving `app.Assets` | `host cannot serve browser assets from a created Place` |
+| `app.surface` serving `app.Assets` on a configuration without `app.publish` | `host cannot serve browser assets from a created Place without app.publish` |
 | Two `app.surface` declarations on one configuration | `host serves one surface of a created Place` |
 | `app.host(place, app.Packed)` | `host requires the Process room for a hosted Place` |
 
@@ -305,7 +305,7 @@ Movable bundles extend [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) wi
 - **Edits and per-output SDK state.** A failed compile or schema migration leaves the last serving instance, Store, and matching client description active while independent members may advance. Each SDK output derives from the active Describe, publishes atomically, tracks its own successful identity, and surfaces failures until reconciled. If an edit from A to B writes one output and fails another, returning to A restores every output to A.
 - **Programs that read generated SDKs.** A selected foreground or local Program depends on each selected Place SDK whose output directory overlaps a `Dir` or `ReadOnlyDir` in the Program's manifest. Paths match by directory component, including equality and containment in either direction. Resolve Program grants from the invocation working directory and SDK outputs from the App workspace. For example, declare `app.sdk(api, "ts", "public/sdk")` and a Program named `site` that takes `ReadOnlyDir("public")` and indexes filenames with `assets.from_dir`. Run `hirsel dev app.hirsel --member api --member site` from the workspace root. Keep the output separate from any `app.place_assets` source. A directory grant alone does not select a Place. The Program waits for successful publication of its inputs for the active releases. Existing files cannot satisfy the wait. Publication failure refuses dependent startup. A later successful generation reports `restart_needed` for the running consumer without rerunning it.
 - **Sealed bindings.** [Provision the dev Catalog](cli.md#host-sealed-secrets) with `hirsel secret init|set|status|rotate --app PATH` before first boot or while stopped. The canonical workspace and exact App key select one private Catalog independent of member selection. Each holds an exclusive `flock` on the App's private state directory, so provisioning refuses while the App is served. Under that lock, provisioning and boot check its ownership record against that workspace, key and directory identity. A missing or mismatched record on an existing Catalog refuses access. A fresh session discards the seal and values with the Catalog.
-- **Dynamic classes.** A selected member's `app.create` declarations lower to the same class lines a release registers, and the session's Catalog runs their created Places. `hirsel dev` refuses a selected configuration without a publisher: its code is a pinned recipe, which only a release carries (`hirsel deploy --recipe`). The review shows the grant ceiling, and the approval digest covers it. A wider ceiling requires a new approval.
+- **Dynamic classes.** A selected member's `app.create` declarations lower to the same class lines a release registers, and the session's Catalog runs their created Places. `hirsel dev` refuses a selected configuration without a publisher: its code is a pinned recipe, which only a release carries (`hirsel deploy --recipe`). It also refuses an App whose created Places serve browser files (`app.surface` with `app.Assets`), because their sign-in needs an installed App. Install such an App with `hirsel fleet place` to open them. The review shows the grant ceiling, and the approval digest covers it. A wider ceiling requires a new approval.
 - **Preparing an App.** Add `--prepare` to the same `hirsel dev app.hirsel` command to compile the selected Hubs and admit, assemble, publish code and check Describe for every selected pinned class. The command exits before any App Place, program, tool or child starts. The review and all template bindings are the same as for launch. [Approve](cli.md#approving-what-an-app-asks-for) what the App asks for in the same way. The digest covers all selected class lines beside the App's other rows. The approval, Hub compiler cache and reusable native assemblies persist. For bounded work, `--prepare-class HUB_KEY/CLASS_PARAMETER` prepares just the named pin without compiling the Hub. This requires all selected bindings and refuses unknown, ambiguous and Published targets. The two preparation options are mutually exclusive and neither accepts `--fresh`.
 - **Launching after preparation.** Keep the workspace, App key, selected members, compiler, compiler cache, code store and Catalog state together. Run the same command without a preparation option. Launch rechecks the Hub build, current review, bindings, grants and Describe, rebuilding absent assemblies as needed. A preparation receipt grants no launch authority. The first launch runs pinned admission alongside the Hub build. It binds the results to the built Hub’s exact Places slots only if the selected lines and approvals still match. The Hub cannot serve until both finish. Publishing a new source tree to an open class remains a separate request.
 - **Child addresses.** A fixed nonzero dev port gives a Hub a persistent, separate loopback listener for its class origins. Restarting with the same App state and fixed port rebinds that listener or fails if it is occupied. Follow the complete `Reach.base` the Hub issues. Each birth has its own hostname and retiring a child invalidates that address.
@@ -529,8 +529,9 @@ For a bound BrowserAssets surface, the installation owner uses a
 key-authenticated operator connection and a live session with consent
 for the exact child selection. `AppSiteAsk(grant, selection)` answers
 `Private` when the class has no BrowserAssets front, `Unavailable` when
-no reviewed site is live, and `Bound(publication, origins)` with the live
-service publication number and the reviewed initiating Origins. It asks
+no site is live, and `Bound(publication, origins)` with the live
+service publication number and the approved initiating Origins, which are the
+ones the App's `app.surface` lists. It asks
 the Front nothing and issues no handoff. `AppHandoffAsk(grant, selection,
 publication, origin)` takes that publication number and one of those
 Origins. Keep the one-use answer in memory for the
@@ -544,17 +545,16 @@ authenticating the recipient, the installation owner sends
 `AppGuestHandoffAsk(selection, publication, origin, recipient, until_ms)`
 over its key-authenticated operator connection. Use the complete
 `AppSelection` from the current permission projection, the publication
-from the manager's bound endpoint and one reviewed initiating HTTPS Origin.
+from the manager's bound endpoint and one approved initiating HTTPS Origin.
 `AppRecipient(authority, subject)` names the authenticated recipient in
 the issuer's invitation system. Each field takes 1–256 bytes. The issuer
 owns invitation redemption, recovery and delivery to that recipient.
 
 The host checks the owner, installation, revision, member, birth,
 activation, serving generation, projection, offer key, interface and
-callable identity. It probes the live Front and checks the binding again
-before returning `AppGuestHandoffAnswer(guest, url, code)`. The requested
+callable identity before it returns `AppGuestHandoffAnswer(guest, url, code)`. The requested
 exclusive Unix millisecond expiry must be in the next five minutes.
-`guest.until_ms` is the earlier of that expiry and the review deadline.
+`guest.until_ms` is that expiry.
 The host also enforces elapsed time on its monotonic clock.
 
 Use `platform.browser.guest_handoff(selection, publication, origin,
@@ -602,9 +602,9 @@ one-shot `operator.exchange` closes after a single reply.
 The host sends Runner a Query-only `SubscribePermission` under the same
 guest subject and exact selection. It matches each `PlacePermissionFrame`
 to its child and ticket and rechecks the owner key, approval, installation,
-birth, activation, generation, offer and any site review before forwarding.
-The stream ends at the earlier of grant or review expiry, bounded by the
-original monotonic deadline. A lost binding or withdrawn grant cancels the
+birth, activation, generation and offer before forwarding.
+The stream ends when the grant expires, bounded by the original monotonic
+deadline. A lost binding or withdrawn grant cancels the
 ticket and discards late frames. Clear the image on terminal `ErrorAnswer`
 or disconnect. A new subscription starts with a fresh image.
 

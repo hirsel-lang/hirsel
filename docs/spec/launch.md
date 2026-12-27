@@ -3891,14 +3891,15 @@ child by its birth label, even through the loopback listener. Front returns an e
 
 An operator whose host has only an HTTP port behind a TLS proxy says so with
 [`host.edge.tls`](../launch-settings.md#host-edge-tls)`=proxy`. The plain listener then
-treats a direct Wire opening for `<birth>.<suffix>` like one that arrived over TLS. The
+treats a direct Wire opening, a browser asset request or a handoff for
+`<birth>.<suffix>` like one that arrived over TLS. The
 public Origin of the birth is still `https://<birth>.<suffix>`, so the proxy must pass
 `Host` and `Origin` unchanged. Every other check on the path stays: `Host`,
 `Origin`, credential, release and method policy, the Hub's admission, and the `404` of a
 retired birth. Front never infers the proxy from a request header, because a client can
 send that header itself. Credentials cross the network unencrypted if the port can be
-reached without the proxy. Browser assets and the handoff stay refused on the plain
-listener, because a site review pins the issuer of the certificate this host serves.
+reached without the proxy. The site cookie is `Secure` and host-only there too, so a
+browser sends it only through the proxy's HTTPS name.
 
 The root's program can query `places.endpoint` for the birth. A `Private` result
 leaves the child accessible through its approved private calls or links.

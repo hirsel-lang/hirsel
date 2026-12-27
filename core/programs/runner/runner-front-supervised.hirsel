@@ -361,33 +361,6 @@ fn accept_edge_candidate(
     Some((take table, take routes))
 }
 
-type EdgeReview: shareable + send {
-    issuer: Bytes,
-    until_ms: u64,
-    generation: u64,
-}
-
-type EdgeReviews = Latest[Map[String, EdgeReview]]
-
-type EdgeServed: send {
-    certs: std.https.Server,
-    reviews: EdgeReviews,
-    generation: u64,
-    evidence: std.https.ServedEvidence,
-}
-
-fn edge_review_current(site: EdgeServed, clock: Clock) -> bool waits {
-    let policies = latest.read(site.reviews)
-    let Some(policy) = map.get(policies, site.evidence.sni) else {
-        return false
-    }
-    policy.generation == site.generation
-        && policy.issuer == site.evidence.issuer_spki_sha256
-        && host.wall_ms(clock) < policy.until_ms
-        && result.is_ok(std.https.recheck_served(site.certs, site.evidence, clock))
-        && host.wall_ms(clock) < policy.until_ms
-}
-
 fn retired_birth(routes: List[EdgeRoute], name: String) -> bool {
     if !names_birth(name) {
         return false
@@ -402,24 +375,14 @@ fn retired_birth(routes: List[EdgeRoute], name: String) -> bool {
     }
 }
 
-fn edge_arrival_current(e: Edge, lease: EdgeLease, clock: Clock) -> bool waits {
+fn edge_arrival_current(e: Edge, lease: EdgeLease) -> bool {
     // TLS may have finished against the table preceding a withdrawal.
     if let Some(name) = edge_security_name(lease.binding.security) {
         if retired_birth(edge_routes_snapshot(e).items, name) {
             return false
         }
     }
-    match view lease.wake {
-        ServedWake(_, site) => edge_review_current(site, clock),
-        HttpsWake(_) => match edge_security_name(lease.binding.security) {
-            Some(name) => {
-                let policies = latest.read(e.reviews)
-                !map.contains(policies, name)
-            },
-            None => true,
-        },
-        PlainWake(_) => true,
-    }
+    true
 }
 
 // A proxy may send requests for several hosts over one connection. The one that opens a
@@ -441,7 +404,7 @@ fn name_proxied_connection(mut group: EdgeTransportLoop, id: u64, name: String) 
     map.insert(mut group.clients.connections, id, take client)
 }
 
-const INGRESS_SITE_MAX: u64 = 10u64 + 80u64 + 253u64
+const INGRESS_SITE_MAX: u64 = 10u64
 
 fn ingress_cut_sites(mut group: EdgeTransportLoop, withdrawn: scoped fn(String) -> bool) waits {
     let mut stale: List[u64] = list.new()
@@ -470,86 +433,32 @@ fn ingress_cut_sites(mut group: EdgeTransportLoop, withdrawn: scoped fn(String) 
     }
 }
 
-fn ingress_review(e: Edge, mut h2: Option[IngressH2], name: String, pin: Bytes, end: u64) waits {
-    let current = latest.read(e.reviews)
-    let generation = match map.get(current, name) {
-        Some(old) if old.issuer == pin && old.until_ms == end => return,
-        Some(old) => old.generation + 1u64,
-        None => 1u64,
-    }
-    let mut next: Map[String, EdgeReview] = clone(current)
-    map.insert(
-        mut next,
-        string.from(name),
-        EdgeReview(issuer: clone(pin), until_ms: end, generation),
-    )
-    latest.publish(e.reviews, arc.new(take next))
-    if let Some(mut transport) = h2 {
-        ingress_cut_sites(
-            mut transport.group,
-            scoped fn(sni: String) -> bool {
-                sni == name
-            },
-        )
-    }
-}
-
-fn ingress_site(
-    e: Edge,
-    mut h2: Option[IngressH2],
-    check: IngressSiteCheck,
-    raw: Bytes,
-    clock: Clock,
-) -> Bytes waits {
+// Whether this Front answers for a birth's name: it serves a certificate that covers the
+// name, or the declared proxy ends TLS in front of it.
+fn ingress_site(e: Edge, h2: Option[IngressH2], raw: Bytes) -> bool {
     let Some(authority) = front_authority(raw) else {
-        return b"\x00"
+        return false
     }
     if string.as_bytes(authority.name) != raw
         || !std.edge_claim.name_valid(authority.name)
-        || !names_birth(authority.name) {
-        return b"\x00"
-    }
-    match check {
-        SiteWithdraw => {
-            // Keep a denied entry so withdrawal cannot restore unreviewed delivery.
-            ingress_review(e, mut h2, authority.name, b"", 0u64)
-            return b"\x00"
-        },
-        SiteBrowser(pin, end) => ingress_review(e, mut h2, authority.name, pin, end),
-        SiteWire => (),
+        || !names_birth(authority.name)
+        || option.is_none(h2) {
+        return false
     }
     let routes = edge_routes_snapshot(e)
     let BirthOrigin(_, _) = edge_birth_host(routes.items, authority, None) else {
-        return b"\x00"
+        return false
     }
-    if option.is_none(h2) {
-        return b"\x00"
+    if e.tls == Proxy {
+        return true
     }
-    let SiteBrowser(pin, end) = check else {
-        if e.tls == Proxy {
-            return b"\x01"
+    for name in std.https.serving_names(e.certs) {
+        if std.http1.equal_ascii(string.as_bytes(name), raw)
+            || std.https.wildcard_covers(name, authority.name) {
+            return true
         }
-        for name in std.https.serving_names(e.certs) {
-            if std.http1.equal_ascii(string.as_bytes(name), raw)
-                || std.https.wildcard_covers(name, authority.name) {
-                return b"\x01"
-            }
-        }
-        return b"\x00"
     }
-    let Ok(bound) = std.https.check_site(e.certs, authority.name, pin, clock) else {
-        return b"\x00"
-    }
-    if host.wall_ms(clock) >= end {
-        return b"\x00"
-    }
-    let mut body: Bytes = b"\x02"
-    list.append(mut body, bound.issuer_spki_sha256)
-    std.codec.put_u64(mut body, bound.not_after)
-    std.codec.put_u64(mut body, bound.version)
-    list.append(mut body, bound.chain_sha256)
-    list.append(mut body, string.as_bytes(bound.sni))
-    take body
+    false
 }
 
 type IngressEvent: send =
@@ -1256,11 +1165,18 @@ fn publish_ingress_routes(
     }
 }
 
-fn send_site_status(mut output: WriteHalf, named: u64, status: Bytes) -> bool waits {
+fn send_site_status(mut output: WriteHalf, named: u64, ready: bool) -> bool waits {
     let mut answer: Bytes = list.new()
     std.codec.put_u8(mut answer, INGRESS_SITE)
     std.codec.put_u64(mut answer, named)
-    list.append(mut answer, status)
+    std.codec.put_u8(
+        mut answer,
+        if ready {
+            1u8
+        } else {
+            0u8
+        },
+    )
     send_frame(mut output, answer, INGRESS_SITE_MAX, Never)
 }
 
@@ -1276,7 +1192,7 @@ fn refuse_ingress_command(mut output: WriteHalf, raw: Bytes) -> bool waits {
         return false
     }
     if tag == INGRESS_CHECK_SITE {
-        return send_site_status(mut output, named, b"\x00")
+        return send_site_status(mut output, named, false)
     }
     if tag == INGRESS_ATTACH || tag == INGRESS_FLEET_STREAM {
         return ingress_notice(mut output, INGRESS_REFUSED, named)
@@ -1339,15 +1255,14 @@ fn apply_ingress_command(
             }
             return ingress_notice(mut output, kind, named)
         },
-        CheckIngressSite(take check, take name) => {
-            let status = match view state.edge {
+        CheckIngressSite(take name) => {
+            let ready = match view state.edge {
                 Some(
                     e,
-                ) if state.tls_configured
-                    || e.tls == Proxy => ingress_site(e, mut state.h2, check, name, clock),
-                None | Some(..) => b"\x00",
+                ) if state.tls_configured || e.tls == Proxy => ingress_site(e, state.h2, name),
+                None | Some(..) => false,
             }
-            return send_site_status(mut output, named, status)
+            return send_site_status(mut output, named, ready)
         },
         AbortProtected(serial, close) => if let Some(mut h2) = state.h2 {
             match close {
@@ -1740,7 +1655,7 @@ fn supervise_ingress_loop(
                 let Some(e) = view state.edge else {
                     continue
                 }
-                if !edge_arrival_current(e, arrival.lease, clock) {
+                if !edge_arrival_current(e, arrival.lease) {
                     continue
                 }
                 if let Some(mut h2) = state.h2 {
