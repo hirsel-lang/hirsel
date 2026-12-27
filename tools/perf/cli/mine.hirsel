@@ -33,6 +33,8 @@ pub const CLASSIC_SAMPLE_FLOOR: u64 = 1000u64
 
 pub const DEFAULT_MAX_MAD: f64 = 0.02
 
+pub const DEFAULT_MAX_LOAD_MILLI: u64 = 1000u64
+
 pub type Arm: codec + key = BaseA | CandidateB
 
 pub type InterleavedCommand: codec + key {
@@ -57,6 +59,11 @@ pub type CycleQualification: codec + key =
     | TooFewRounds
     | ZeroBaseline
     | DigestMismatch
+    | LoadContaminated
+    | UnpairedRounds
+    | SignVarying
+    | InsufficientEvidence
+    | NonMonotonic
 
 pub type InterleavedSummary: codec {
     workload_id: String,
@@ -138,25 +145,33 @@ pub fn pin_command(pcore_cpu: u64, inner_argv: List[String]) -> InterleavedComma
 pub fn schedule_arms(rounds: u64) -> List[(u64, Arm)] {
     let mut plan: List[(u64, Arm)] = list.new()
     for r in 0u64 .. rounds {
-        list.push(mut plan, (r, BaseA))
-        list.push(mut plan, (r, CandidateB))
+        if r % 2u64 == 0u64 {
+            list.push(mut plan, (r, BaseA))
+            list.push(mut plan, (r, CandidateB))
+        } else {
+            list.push(mut plan, (r, CandidateB))
+            list.push(mut plan, (r, BaseA))
+        }
     }
     plan
 }
 
-pub fn evaluate_interleaved_ab(
+pub fn evaluate_interleaved_window(
     workload_id: String,
     pcore_cpu: u64,
-    load1_milli: u64,
+    load1_before_milli: u64,
+    load1_after_milli: Option[u64],
     samples: List[PairSample],
     max_mad: f64,
+    max_load_milli: u64,
 ) -> InterleavedSummary {
+    let peak_load = order.max(load1_before_milli, option.unwrap_or(load1_after_milli, 0u64))
     let n = list.len(samples)
     if n == 0u64 {
         return InterleavedSummary(
             workload_id: clone(workload_id),
             pcore_cpu: pcore_cpu,
-            load1_milli: load1_milli,
+            load1_milli: peak_load,
             rounds: 0u64,
             median_cycle_ratio: 0.0,
             relative_mad: 0.0,
@@ -171,15 +186,36 @@ pub fn evaluate_interleaved_ab(
     let mut cycle_ratios: List[f64] = list.new()
     let mut insn_ratios: List[f64] = list.new()
     let mut bracket_rows: List[(u64, u64, u64)] = list.new()
+    let mut min_ratio: f64 = 0.0
+    let mut max_ratio: f64 = 0.0
+    let mut faster_rounds = 0u64
+    let mut slower_rounds = 0u64
     let mut digests_matched = false
-    for s in samples {
+    for idx in 0u64 .. n {
+        let s = view samples[idx]
+        if s.round != idx {
+            return InterleavedSummary(
+                workload_id: clone(workload_id),
+                pcore_cpu: pcore_cpu,
+                load1_milli: peak_load,
+                rounds: n,
+                median_cycle_ratio: 0.0,
+                relative_mad: 0.0,
+                max_mad: max_mad,
+                median_insn_ratio: 0.0,
+                insns_admitted: false,
+                cycles_qualification: UnpairedRounds,
+                digests_matched: false,
+                reason: "unpaired or out-of-order round index: expected \(idx), got \(s.round)",
+            )
+        }
         let a_dig = string.from(string.trim(s.a_digest))
         let b_dig = string.from(string.trim(s.b_digest))
         if string.byte_len(a_dig) == 0 || string.byte_len(b_dig) == 0 || a_dig != b_dig {
             return InterleavedSummary(
                 workload_id: clone(workload_id),
                 pcore_cpu: pcore_cpu,
-                load1_milli: load1_milli,
+                load1_milli: peak_load,
                 rounds: n,
                 median_cycle_ratio: 0.0,
                 relative_mad: 0.0,
@@ -191,11 +227,14 @@ pub fn evaluate_interleaved_ab(
                 reason: "round \(s.round) digest mismatch or missing (a='\(a_dig)', b='\(b_dig)')",
             )
         }
-        if s.a_cycles == 0u64 || s.a_instructions == 0u64 {
+        if s.a_cycles == 0u64
+            || s.a_instructions == 0u64
+            || s.b_cycles == 0u64
+            || s.b_instructions == 0u64 {
             return InterleavedSummary(
                 workload_id: clone(workload_id),
                 pcore_cpu: pcore_cpu,
-                load1_milli: load1_milli,
+                load1_milli: peak_load,
                 rounds: n,
                 median_cycle_ratio: 0.0,
                 relative_mad: 0.0,
@@ -204,7 +243,7 @@ pub fn evaluate_interleaved_ab(
                 insns_admitted: false,
                 cycles_qualification: ZeroBaseline,
                 digests_matched: digests_matched,
-                reason: "round \(s.round) reported zero baseline cycles or instructions",
+                reason: "round \(s.round) reported zero baseline or candidate cycles or instructions",
             )
         }
         let bc: f64 = float.from_int(s.b_cycles)
@@ -213,6 +252,17 @@ pub fn evaluate_interleaved_ab(
         let ai: f64 = float.from_int(s.a_instructions)
         let cr = bc / ac
         let ir = bi / ai
+        if idx == 0u64 || cr < min_ratio {
+            min_ratio = cr
+        }
+        if idx == 0u64 || cr > max_ratio {
+            max_ratio = cr
+        }
+        if s.b_cycles < s.a_cycles {
+            faster_rounds += 1u64
+        } else if s.b_cycles > s.a_cycles {
+            slower_rounds += 1u64
+        }
         list.push(mut bracket_rows, (s.a_cycles, s.b_cycles, s.a_cycles))
         list.push(mut cycle_ratios, cr)
         list.push(mut insn_ratios, ir)
@@ -223,7 +273,7 @@ pub fn evaluate_interleaved_ab(
         return InterleavedSummary(
             workload_id: clone(workload_id),
             pcore_cpu: pcore_cpu,
-            load1_milli: load1_milli,
+            load1_milli: peak_load,
             rounds: n,
             median_cycle_ratio: 0.0,
             relative_mad: 0.0,
@@ -239,7 +289,7 @@ pub fn evaluate_interleaved_ab(
         return InterleavedSummary(
             workload_id: clone(workload_id),
             pcore_cpu: pcore_cpu,
-            load1_milli: load1_milli,
+            load1_milli: peak_load,
             rounds: n,
             median_cycle_ratio: 0.0,
             relative_mad: 0.0,
@@ -251,11 +301,31 @@ pub fn evaluate_interleaved_ab(
             reason: "zero median cycle ratio; instructions:u still admitted",
         )
     }
+    if peak_load > max_load_milli {
+        let after_text = match load1_after_milli {
+            Some(v) => ", after=\(v)",
+            None => "",
+        }
+        return InterleavedSummary(
+            workload_id: clone(workload_id),
+            pcore_cpu: pcore_cpu,
+            load1_milli: peak_load,
+            rounds: n,
+            median_cycle_ratio: med_cyc,
+            relative_mad: rel_mad,
+            max_mad: max_mad,
+            median_insn_ratio: med_insn,
+            insns_admitted: true,
+            cycles_qualification: LoadContaminated,
+            digests_matched: digests_matched,
+            reason: "load1 window exceeded ceiling \(max_load_milli) milli (before=\(load1_before_milli)\(after_text)); cycles rejected while instructions:u remains admitted",
+        )
+    }
     if n < MIN_INTERLEAVED_ROUNDS {
         return InterleavedSummary(
             workload_id: clone(workload_id),
             pcore_cpu: pcore_cpu,
-            load1_milli: load1_milli,
+            load1_milli: peak_load,
             rounds: n,
             median_cycle_ratio: med_cyc,
             relative_mad: rel_mad,
@@ -267,27 +337,27 @@ pub fn evaluate_interleaved_ab(
             reason: "collected \(n) rounds (< \(MIN_INTERLEAVED_ROUNDS)); instructions:u admitted, cycles need more rounds",
         )
     }
-    if rel_mad <= max_mad
-        && bracket_reading.verdict != runners.bracket.Inconclusive(runners.bracket.Unresolved) {
-        InterleavedSummary(
+    if faster_rounds > 0u64 && slower_rounds > 0u64 {
+        return InterleavedSummary(
             workload_id: clone(workload_id),
             pcore_cpu: pcore_cpu,
-            load1_milli: load1_milli,
+            load1_milli: peak_load,
             rounds: n,
             median_cycle_ratio: med_cyc,
             relative_mad: rel_mad,
             max_mad: max_mad,
             median_insn_ratio: med_insn,
             insns_admitted: true,
-            cycles_qualification: Qualified,
+            cycles_qualification: SignVarying,
             digests_matched: digests_matched,
-            reason: "qualified on pinned P-core \(pcore_cpu) across \(n) interleaved pairs (MAD <= threshold, load1 metadata only)",
+            reason: "sign-varying paired ratios (\(faster_rounds) faster, \(slower_rounds) slower, range [\(min_ratio), \(max_ratio)]); cycles cannot pass as a clean win/regression",
         )
-    } else {
-        InterleavedSummary(
+    }
+    if rel_mad > max_mad {
+        return InterleavedSummary(
             workload_id: clone(workload_id),
             pcore_cpu: pcore_cpu,
-            load1_milli: load1_milli,
+            load1_milli: peak_load,
             rounds: n,
             median_cycle_ratio: med_cyc,
             relative_mad: rel_mad,
@@ -296,9 +366,57 @@ pub fn evaluate_interleaved_ab(
             insns_admitted: true,
             cycles_qualification: NoisyMadExceeded,
             digests_matched: digests_matched,
-            reason: "paired-ratio MAD exceeded threshold; cycles rejected as noisy while instructions:u remains admitted",
+            reason: "paired-ratio MAD exceeded threshold (range [\(min_ratio), \(max_ratio)]); cycles rejected as noisy while instructions:u remains admitted",
         )
     }
+    if bracket_reading.verdict == runners.bracket.Inconclusive(runners.bracket.Unresolved) {
+        return InterleavedSummary(
+            workload_id: clone(workload_id),
+            pcore_cpu: pcore_cpu,
+            load1_milli: peak_load,
+            rounds: n,
+            median_cycle_ratio: med_cyc,
+            relative_mad: rel_mad,
+            max_mad: max_mad,
+            median_insn_ratio: med_insn,
+            insns_admitted: true,
+            cycles_qualification: InsufficientEvidence,
+            digests_matched: digests_matched,
+            reason: "insufficient evidence: paired rank interval includes parity (range [\(min_ratio), \(max_ratio)])",
+        )
+    }
+    InterleavedSummary(
+        workload_id: clone(workload_id),
+        pcore_cpu: pcore_cpu,
+        load1_milli: peak_load,
+        rounds: n,
+        median_cycle_ratio: med_cyc,
+        relative_mad: rel_mad,
+        max_mad: max_mad,
+        median_insn_ratio: med_insn,
+        insns_admitted: true,
+        cycles_qualification: Qualified,
+        digests_matched: digests_matched,
+        reason: "qualified on pinned P-core \(pcore_cpu) across \(n) ABBA interleaved pairs (range [\(min_ratio), \(max_ratio)], MAD <= threshold, load1 <= \(max_load_milli) milli)",
+    )
+}
+
+pub fn evaluate_interleaved_ab(
+    workload_id: String,
+    pcore_cpu: u64,
+    load1_milli: u64,
+    samples: List[PairSample],
+    max_mad: f64,
+) -> InterleavedSummary {
+    evaluate_interleaved_window(
+        workload_id,
+        pcore_cpu,
+        load1_milli,
+        None,
+        samples,
+        max_mad,
+        DEFAULT_MAX_LOAD_MILLI,
+    )
 }
 
 pub type MineReceipt: codec {
@@ -2112,10 +2230,13 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
             },
         )
     }
-    let perf = "\(pin) perf stat --no-big-num -x ';' -o counts -e \(join_mine(events,",")) --"
+    let perf = "\(pin) perf stat --no-big-num -x ';' -o counts -e \"$ev\" --"
     let mut s = job_prefix(j, f)
     string.push(
         mut s,
+        #|mkdir -p "$HOME/.cache/hirsel-scratch"
+        #|exec 9>"$HOME/.cache/hirsel-scratch/portable-run.lock"
+        #|flock 9
         #|mkdir -p "$d"/plain "$d"/marked "$d"/base
         #|cd "$src"
         #|test -x "$h" || { echo "missing kit $h" >&2; exit 1; }
@@ -2124,7 +2245,13 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
         #|find . -type f \( -name '*.hirsel' -o -name hirsel.hdata -o -name hirsel.lock \) -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
         ,
     )
-    string.push(mut s, "\n")
+    string.push(mut s, "\nev=\"\(join_mine(events,","))\"\n")
+    if j.hybrid {
+        string.push(
+            mut s,
+            "if test -r /sys/devices/cpu_atom/cpus; then ev=\"$ev,cpu_atom/instructions/u\"; fi\n",
+        )
+    }
     let use_base = j.compare || f.peer == ""
     if j.id != "compiler" {
         string.push(mut s, "\"$h\" build \(f.build) --release -o \"$d/plain/app\" >&2\n")
@@ -2141,6 +2268,10 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
     if j.id == "http" {
         string.push(mut s, "port=$((31000+$$%8000))\n\(LISTENING)\n")
     }
+    string.push(
+        mut s,
+        "printf '\\n@load_before\\n'\nawk '{printf \"%.0f\\n\",$1*1000}' /proc/loadavg\n",
+    )
     for (_, arm) in schedule_arms(j.rounds) {
         let b = arm == CandidateB
         let image = if b {
@@ -2161,7 +2292,7 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
                 "$a"
             }
             string.push(
-                mut s, "(cd \"$src\" && \(pin) perf stat --no-big-num -x ';' -o \"$d/counts\" -e \(join_mine(events,",")) -- \"\(compiler)\" build \(f.build) --release -o \"$d/\(image)\" >&2)\n\(image) -nc '[1.5,2.5,-1.5,-2.5,1.2] | map(round)' >answer\n",
+                mut s, "(cd \"$src\" && \(pin) perf stat --no-big-num -x ';' -o \"$d/counts\" -e \"$ev\" -- \"\(compiler)\" build \(f.build) --release -o \"$d/\(image)\" >&2)\n\(image) -nc '[1.5,2.5,-1.5,-2.5,1.2] | map(round)' >answer\n",
             )
         } else if j.id == "http" {
             string.push(
@@ -2170,8 +2301,12 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
         } else {
             string.push(mut s, "\(perf) \(target) >answer\n")
         }
-        string.push(mut s, "tail -c 8192 answer\nprintf '\\n@counts\\n'\ncat counts\n")
+        string.push(mut s, "tail -c 8192 answer\nprintf '\\n@counts\\n'\ncat counts\nprintf '\\n@ts\\n'\nawk '{printf \"%.0f\\n\",$1*100}' /proc/uptime\n")
     }
+    string.push(
+        mut s,
+        "printf '\\n@load_after\\n'\nawk '{printf \"%.0f\\n\",$1*1000}' /proc/loadavg\n",
+    )
     // The compiler's launch would drop the shared kit from the page cache, and the server never
     // ends by itself.
     if j.id != "compiler" && j.id != "http" {
@@ -2303,12 +2438,21 @@ type Trial {
     cycles: u64,
     insns: u64,
     misses: u64,
-    digest: String
+    digest: String,
+    ts: Option[u64]
 }
 
 fn trial(id: String, raw: String) -> Result[Trial, String] {
-    let Some((answer, counts)) = string.split_once(raw, "\n@counts\n") else {
+    let Some((answer, rest)) = string.split_once(raw, "\n@counts\n") else {
         return Error("missing perf counters")
+    }
+    let (counts, ts) = match string.split_once(rest, "\n@ts\n") {
+        Some((c, ts_raw)) => {
+            let parsed = int.parse_uint(string.trim(ts_raw), 10)
+                ?=> |_| "invalid monotonic sample timestamp: \(ts_raw)"
+            (string.from(c), Some(parsed))
+        },
+        None => (string.from(rest), None),
     }
     let digest = mine_digest(id, answer)?
     let xs = host.counters.parse_either(counts, required_events())
@@ -2316,7 +2460,13 @@ fn trial(id: String, raw: String) -> Result[Trial, String] {
     if xs[0].value == 0 || xs[1].value == 0 {
         return Error("empty perf window")
     }
-    Ok(Trial(cycles: xs[0].value, insns: xs[1].value, misses: xs[2].value, digest: take digest))
+    Ok(Trial(
+        cycles: xs[0].value,
+        insns: xs[1].value,
+        misses: xs[2].value,
+        digest: take digest,
+        ts: ts,
+    ))
 }
 
 fn median_mad(xs: List[u64]) -> (u64, u64) {
@@ -2386,34 +2536,72 @@ fn arm_receipt(
     )
 }
 
-fn timed_receipt(
-    j: MineJob,
-    w: mine.manifest.Workload,
-    f: Fixture,
+fn parse_load_milli(raw: String, what: String) -> Result[u64, String] {
+    let n = int.parse_uint(string.trim(raw), 10) ?=> |_| "invalid \(what) load1 reading: \(raw)"
+    Ok(n)
+}
+
+fn parse_timed_parts(
+    id: String,
     raw: String,
-    now: u64,
-) -> Result[MineReceipt, String] {
-    let (timed, probe) = match string.split_once(raw, "\n@launch\n") {
+    rounds: u64,
+    pcore_cpu: u64,
+    fallback_load_milli: u64,
+) -> Result[(List[String], List[Trial], List[Trial], List[PairSample], InterleavedSummary, String), String] {
+    let (without_launch, probe) = match string.split_once(raw, "\n@launch\n") {
         Some((timed, probe)) => (string.from(timed), string.from(string.trim(probe))),
         None => (clone(raw), ""),
     }
+    let (timed, load_after) = match string.split_once(without_launch, "\n@load_after\n") {
+        Some((head, tail)) => (string.from(head), Some(parse_load_milli(tail, "post-run")?)),
+        None => (take without_launch, None),
+    }
     let blocks = split_mine(timed, "\n@sample\n")
-    if list.len(blocks) != 1 + j.rounds * 2 {
+    if list.len(blocks) != 1 + rounds * 2 {
         return Error("incomplete interleaved run")
     }
-    let ids = split_mine(string.trim(blocks[0]), "\n")
+    let (header, load_before) = match string.split_once(blocks[0], "\n@load_before\n") {
+        Some((head, tail)) => (string.from(head), parse_load_milli(tail, "pre-run")?),
+        None => (clone(blocks[0]), fallback_load_milli),
+    }
+    let ids = split_mine(string.trim(header), "\n")
     if list.len(ids) != 3 {
         return Error("missing source or kit identity")
     }
     let mut a: List[Trial] = []
     let mut b: List[Trial] = []
-    let mut r = empty_receipt(j.id, j.box, now)
-    r.case_name = clone(f.name)
-    for i in 0u64 .. j.rounds {
-        let x = trial(j.id, blocks[1 + 2 * i])?
-        let y = trial(j.id, blocks[2 + 2 * i])?
+    let mut pairs: List[PairSample] = []
+    let mut prev_ts: Option[u64] = None
+    for i in 0u64 .. rounds {
+        let first = trial(id, blocks[1 + 2 * i])?
+        if let Some(cur) = first.ts {
+            if let Some(prev) = prev_ts {
+                if cur < prev {
+                    return Error(
+                        "non-monotonic sample timestamp in round \(i) first arm (\(cur) < \(prev))",
+                    )
+                }
+            }
+            prev_ts = Some(cur)
+        }
+        let second = trial(id, blocks[2 + 2 * i])?
+        if let Some(cur) = second.ts {
+            if let Some(prev) = prev_ts {
+                if cur < prev {
+                    return Error(
+                        "non-monotonic sample timestamp in round \(i) second arm (\(cur) < \(prev))",
+                    )
+                }
+            }
+            prev_ts = Some(cur)
+        }
+        let (x, y) = if i % 2u64 == 0u64 {
+            (take first, take second)
+        } else {
+            (take second, take first)
+        }
         list.push(
-            mut r.rounds,
+            mut pairs,
             PairSample(
                 round: i,
                 a_cycles: x.cycles,
@@ -2427,7 +2615,46 @@ fn timed_receipt(
         list.push(mut a, take x)
         list.push(mut b, take y)
     }
-    let t = evaluate_interleaved_ab(j.id, j.cpu, j.load, r.rounds, DEFAULT_MAX_MAD)
+    let t = evaluate_interleaved_window(
+        id,
+        pcore_cpu,
+        load_before,
+        load_after,
+        pairs,
+        DEFAULT_MAX_MAD,
+        DEFAULT_MAX_LOAD_MILLI,
+    )
+    Ok((take ids, take a, take b, take pairs, take t, take probe))
+}
+
+pub fn evaluate_timed_transcript(
+    id: String,
+    raw: String,
+    rounds: u64,
+    pcore_cpu: u64,
+    fallback_load_milli: u64,
+) -> Result[(List[PairSample], InterleavedSummary), String] {
+    let (_, _, _, pairs, summary, _) = parse_timed_parts(
+        id,
+        raw,
+        rounds,
+        pcore_cpu,
+        fallback_load_milli,
+    )?
+    Ok((take pairs, take summary))
+}
+
+fn timed_receipt(
+    j: MineJob,
+    w: mine.manifest.Workload,
+    f: Fixture,
+    raw: String,
+    now: u64,
+) -> Result[MineReceipt, String] {
+    let (ids, a, b, pairs, t, probe) = parse_timed_parts(j.id, raw, j.rounds, j.cpu, j.load)?
+    let mut r = empty_receipt(j.id, j.box, now)
+    r.case_name = clone(f.name)
+    r.rounds = take pairs
     let external = !j.compare && f.peer != ""
     let label = if j.compare {
         model.mine.BASE_KIT
@@ -3517,44 +3744,23 @@ fn mine_portable_receipt(
     r.status = "measured"
     r.candidate = Some(take candidate_receipt)
     r.reference = Some(take reference_receipt)
-    let mut cycle_ratios: List[f64] = list.new()
-    let mut insn_ratios: List[f64] = list.new()
-    for sample in rounds {
-        list.push(
-            mut cycle_ratios,
-            float.from_int(sample.b_cycles) / float.from_int(sample.a_cycles),
-        )
-        list.push(
-            mut insn_ratios,
-            float.from_int(sample.b_instructions) / float.from_int(sample.a_instructions),
-        )
-    }
-    let Some((cycle_ratio, relative_mad)) = paired_ratio_mad(cycle_ratios) else {
+    let timing = evaluate_interleaved_window(
+        j.id,
+        j.cpu,
+        j.load,
+        None,
+        rounds,
+        DEFAULT_MAX_MAD,
+        DEFAULT_MAX_LOAD_MILLI,
+    )
+    if timing.cycles_qualification == ZeroBaseline {
         return Error("portable rows have no positive cycle ratio")
     }
-    let Some(insn_ratio) = median_f64(insn_ratios) else {
-        return Error("portable rows have no positive instruction ratio")
+    if timing.cycles_qualification != Qualified {
+        list.push(mut r.diagnostics, clone(timing.reason))
     }
     r.rounds = take rounds
-    r
-        .timing = Some(InterleavedSummary(
-        workload_id: clone(j.id),
-        pcore_cpu: j.cpu,
-        load1_milli: j.load,
-        rounds: list.len(r.rounds),
-        median_cycle_ratio: cycle_ratio,
-        relative_mad: relative_mad,
-        max_mad: DEFAULT_MAX_MAD,
-        median_insn_ratio: insn_ratio,
-        insns_admitted: true,
-        cycles_qualification: if list.len(r.rounds) >= MIN_INTERLEAVED_ROUNDS {
-            Qualified
-        } else {
-            TooFewRounds
-        },
-        digests_matched: digests_matched,
-        reason: "portable runner paired live Hirsel and peer rows",
-    ))
+    r.timing = Some(take timing)
     for measured in candidates {
         for seen in measured.observations {
             list.push(mut r.observations, clone(seen))
