@@ -149,6 +149,9 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `json.tools` | Reading and writing typed JSON: 4,096 records with `Option` fields, and with `Presence` fields that tell a missing key from `null` |
 | `jpeg` | Baseline and progressive JPEG to RGBA against libjpeg-turbo with and without SIMD |
 | [`deep-parser`](workloads/deep-parser/README.md) | Full parses and reparses after an edit with the packed-table parser of `hirsel.ai/hgrep` against tree-sitter |
+| [`allocator-churn`](workloads/allocator-churn/README.md) | Allocating, growing and freeing owned buffers with up to 256, 4,096 and 65,536 of them alive, against mimalloc |
+| [`blake3-streaming`](workloads/blake3-streaming/README.md) | BLAKE3 of whole, chunked and short inputs, and long outputs, against its C implementation |
+| [`spatial-rtree`](workloads/spatial-rtree/README.md) | Nearest-point and radius searches of `hirsel.ai/spatial_rtree` in two and three dimensions, against nanoflann |
 | [Flex layout](workloads/flex-layout/) | Full layout and root width changes at two nesting depths against Yoga |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
 | `join-index` | Out-of-L3 (>170 MiB RSS) hash join (`Map` and 16-lane SWAR/SIMD SwissTable), mutable ordered B-tree index, and multi-level LSM-BTree with tombstones and k-way compaction against canonical native Rust and C peers |

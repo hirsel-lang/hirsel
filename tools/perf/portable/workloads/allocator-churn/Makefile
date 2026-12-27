@@ -1,27 +1,23 @@
 root := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
-OUT ?= $(HOME)/.cache/hirsel-scratch/allocator-churn
-MIMALLOC ?= /tmp/ref-mimalloc
-HIRSEL ?= $(HOME)/.cache/hirsel/self-host/hirsel
-CAPS := 256 4096 65536
+mimalloc := $(root)third_party/mimalloc
+caps := 256 4096 65536
+operations := 2000000
 
-.PHONY: all traces
-all: $(OUT)/model $(OUT)/peer $(OUT)/churn traces
+.PHONY: check
+check: churn peer model
+	for cap in $(caps); do ./model trace $$cap trace-$$cap || exit 1; done
+	sha256sum -c $(root)trace.sha256
+	@set -e; for cap in $(caps); do \
+		truncate -s $$((4 * $(operations))) trace-$$cap; \
+		./model expect trace-$$cap $$cap 65536 model.seen; \
+		./peer trace-$$cap $$cap malloc 65536 check peer.seen; \
+		cmp model.seen peer.seen; \
+		./churn trace-$$cap $$cap 65536 check churn.seen; \
+		cmp model.seen churn.seen; \
+	done; rm -f *.seen
 
-$(OUT):
-	mkdir -p $@
+model: $(root)model.c
+	gcc -O3 -march=x86-64-v3 $< -o $@
 
-$(OUT)/model: $(root)model.c | $(OUT)
-	cc -O3 -march=x86-64-v3 $< -o $@
-
-$(OUT)/peer: $(root)peer.c | $(OUT)
-	test "$$(git -C $(MIMALLOC) rev-parse HEAD)" = dfa50c37d951128b1e77167dd9291081aa88eea4
-	cc -O3 -DNDEBUG -march=x86-64-v3 -DMI_OPTIMIZE=3 -DMI_BUILD_TESTS=OFF -I$(MIMALLOC)/include $< $(MIMALLOC)/src/static.c -o $@ -lpthread
-
-$(OUT)/churn: $(wildcard $(root)hirsel/*) | $(OUT)
-	rm -rf $(OUT)/source
-	cp -r $(root)hirsel $(OUT)/source
-	cd $(OUT) && $(HIRSEL) build source --release --target-cpu x86-64-v3 --grant Args --grant Clock --grant Stdout --grant Stderr --dir . -o churn
-
-traces: $(OUT)/model
-	cd $(OUT) && for cap in $(CAPS); do ./model trace $$cap trace-$$cap; done
-	cd $(OUT) && sha256sum -c $(root)trace.sha256
+peer: $(root)peer.c $(wildcard $(mimalloc)/src/*.[ch])
+	gcc -O3 -DNDEBUG -march=x86-64-v3 -DMI_OPTIMIZE=3 -DMI_BUILD_TESTS=OFF -I$(mimalloc)/include $< $(mimalloc)/src/static.c -o $@ -lpthread

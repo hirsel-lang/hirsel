@@ -11,7 +11,7 @@ at the content root in [its manifest](hirsel/hirsel.hdata).
 | `reparse` | 2,048 edits, each with its reparse and changed ranges | 3 |
 
 A unit is one parse. Reading the input, applying the edits to the text, the first parse of each
-document in `reparse`, walking the trees and startup are outside the clock.
+document in `reparse`, walking the trees and startup are outside the clock and the counters.
 
 This directory is a workspace of its own. The package binds another root of `hirsel.ai/regex@2`
 than the `regex` workload, and one lock cannot hold both.

@@ -922,12 +922,10 @@ pub fn portable_member(w: mine.manifest.Workload) -> Option[String] {
     // A few workloads keep a workspace manifest at the workload root. They
     // are independently discoverable from their nested package, so do not add
     // either workspace root or package below the staged parent workspace.
-    if w.id == "joint-palette" || w.id == "masked-occlusion" || w.id == "flex_layout" {
-        None
-    } else if w.id == "fanin_contention" {
-        Some(direct)
-    } else {
-        Some(nested)
+    match w.id {
+        "joint-palette" | "masked-occlusion" | "flex_layout" | "deep_parser" => None,
+        "fanin_contention" => Some(direct),
+        _ => Some(nested),
     }
 }
 
@@ -942,24 +940,62 @@ fn data_root(path: String) -> String {
     }
 }
 
+const STAGE: String = "portable-stage-"
+
+// A killed sweep leaves its stage behind. One this old belongs to no running sweep.
+const STAGE_MAX_AGE_S: u64 = 7200
+
+pub fn stale_stage(name: String, now: u64) -> bool {
+    let Some(made) = string.strip_prefix(name, STAGE) else {
+        return false
+    }
+    let at: u64 = result.unwrap_or(int.parse(made), now)
+    at < now && now - at > STAGE_MAX_AGE_S
+}
+
+fn clear_stage(env: Env, stage: String) -> Result[(), Fail] waits {
+    match std.dir.remove_all(env.data, stage) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(Denied | Exists | Closed | Other(_) | NoSpace) => {
+            Error(Unavailable("cannot remove \(stage)"))
+        },
+    }
+}
+
 fn portable_archive(
     env: Env,
     path: String,
     workloads: List[mine.manifest.Workload],
 ) -> Result[String, Fail] waits {
     let rel = data_path(env.data, path)?
-    let stage = "\(rel)/portable-stage-\(env.now)"
+    let stage = "\(rel)/\(STAGE)\(env.now)"
+    let mut held: List[std.dir.Entry] = list.new()
+    let _ = std.dir.list(env.data, mut held, Some(clone(rel)))
+    for e in held {
+        if stale_stage(e.name, env.now) {
+            clear_stage(env, "\(rel)/\(e.name)")?
+        }
+    }
+    let made = stage_archive(env, rel, data_root(path), stage, workloads)
+    clear_stage(env, stage)?
+    made
+}
+
+fn stage_archive(
+    env: Env,
+    rel: String,
+    root_prefix: String,
+    stage: String,
+    workloads: List[mine.manifest.Workload],
+) -> Result[String, Fail] waits {
     let source = "\(rel)/portable-source.tar.gz"
     let archive = "\(rel)/portable.tar.gz"
-    let root_prefix = data_root(path)
     let abs_stage = "\(root_prefix)\(stage)"
     let abs_source = "\(root_prefix)\(source)"
     let abs_archive = "\(root_prefix)\(archive)"
-    let d = subdir(env.data, rel)?
     // env.now is also the retry key. Remove an interrupted stage before
     // recreating it so a retry never observes half-renamed runner directories.
-    let _ = std.dir.remove_all(env.data, stage)
-    let _ = subdir(env.data, rel)?
+    clear_stage(env, stage)?
     let _ = subdir(env.data, "\(stage)/runner")?
     let _ = exec(
         env,
@@ -1012,7 +1048,6 @@ fn portable_archive(
         "bundle.json", "{\"commit\":\"\(commit)\",\"landed_at\":\(env.now),\"toolchain\":\"shared-kit\"}\n",
     )?
     let _ = exec(env, TAR, ["-czf", clone(abs_archive), "-C", clone(abs_stage), "."], "", 1200u64)?
-    let _ = std.dir.remove_all(env.data, stage)
     Ok(archive)
 }
 
@@ -1406,6 +1441,19 @@ fn job_prefix(j: MineJob, f: Fixture) -> String {
     "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\nsrc=\(root)\nh=\(kit_word(remote_home_path(j.kit)))\na=\(kit_word(remote_home_path(j.base)))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n"
 }
 
+// `listening` waits for the server on $port, so no request meets a program that is still starting.
+const LISTENING: String =
+    #|test -p nap || mkfifo nap
+    #|exec 8<>nap
+    #|listening() {
+    #|  for _ in {1..500}; do
+    #|    if (: 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then return 0; fi
+    #|    read -rt 0.02 -u 8 || true
+    #|  done
+    #|  echo "no server listened on port $port" >&2
+    #|  return 1
+    #|}
+
 fn measure_cmd(j: MineJob, f: Fixture) -> String {
     let pin = join_mine(pin_command(j.cpu, []).argv, " ")
     let mut events: List[String] = []
@@ -1454,7 +1502,7 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
         )
     }
     if j.id == "http" {
-        string.push(mut s, "port=$((31000+$$%8000))\n")
+        string.push(mut s, "port=$((31000+$$%8000))\n\(LISTENING)\n")
     }
     for (_, arm) in schedule_arms(j.rounds) {
         let b = arm == CandidateB
@@ -1480,12 +1528,19 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
             )
         } else if j.id == "http" {
             string.push(
-                mut s, "port=$((port+1))\n\(perf) timeout 2 \(target) >/dev/null & srv=$!\ncurl -fsS --retry 1 --retry-connrefused --max-time 1 \"http://localhost:$port/plaintext?[1-16]\" >answer\nwait \"$srv\" || test $? = 124\n",
+                mut s, "port=$((port+1))\n\(perf) sh -c 'echo $$ >\"$0\"; exec \"$@\"' pid \(target) >/dev/null & srv=$!\nlistening\ncurl -fsS --max-time 10 \"http://localhost:$port/plaintext?[1-16]\" >answer\nkill \"$(cat pid)\"\nwait \"$srv\" || true\n",
             )
         } else {
             string.push(mut s, "\(perf) \(target) >answer\n")
         }
         string.push(mut s, "tail -c 8192 answer\nprintf '\\n@counts\\n'\ncat counts\n")
+    }
+    // The compiler's launch would drop the shared kit from the page cache, and the server never
+    // ends by itself.
+    if j.id != "compiler" && j.id != "http" {
+        string.push(
+            mut s, "printf '\\n@launch\\n'\n\(host.launch.line(j.cpu, "plain/app \(f.timed)")) || true\n",
+        )
     }
     take s
 }
@@ -1701,7 +1756,11 @@ fn timed_receipt(
     raw: String,
     now: u64,
 ) -> Result[MineReceipt, String] {
-    let blocks = split_mine(raw, "\n@sample\n")
+    let (timed, probe) = match string.split_once(raw, "\n@launch\n") {
+        Some((timed, probe)) => (string.from(timed), string.from(string.trim(probe))),
+        None => (clone(raw), ""),
+    }
+    let blocks = split_mine(timed, "\n@sample\n")
     if list.len(blocks) != 1 + j.rounds * 2 {
         return Error("incomplete interleaved run")
     }
@@ -1775,6 +1834,14 @@ fn timed_receipt(
     r.reference = Some(take reference)
     r.candidate = Some(clone(checked.receipt))
     r.timing = Some(take t)
+    if probe != "" {
+        region g {
+            let doc = std.json.parse(g, probe) ?=> |_| "the launch probe printed no JSON"
+            for seen in host.launch.observations(doc) {
+                list.push(mut r.observations, clone(seen))
+            }
+        }
+    }
     Ok(take r)
 }
 
@@ -1809,7 +1876,7 @@ fn profile_cmd(j: MineJob, f: Fixture) -> String {
     }
     if j.id == "http" {
         string.push(
-            mut s, "port=$((41000+$$%8000))\n\(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --duration 3 --out run.hprof --set host.prof.cpu_hz=$hz -- $port 512 60000 >&2 & profiler=$!\ncurl -fsS --retry 1 --retry-connrefused --max-time 1 \"http://localhost:$port/plaintext?[1-1000]\" >/dev/null\nwait \"$profiler\" || test -s run.hprof\n\"$h\" prof costs run.hprof --limit 100000 --json > costs.json\n\"$h\" prof top run.hprof --by self --limit 100000 --json > top.json\n",
+            mut s, "port=$((41000+$$%8000))\n\(LISTENING)\n\(pin) \"$h\" prof exec ./plain/app --debug marked --source-root \"$src\" --out run.hprof --set host.prof.cpu_hz=$hz -- $port 512 60000 >&2 & profiler=$!\nlistening\nsrv=$(ss -Hltnp \"sport = :$port\" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)\ntest \"$(readlink \"/proc/$srv/exe\")\" = \"$(realpath plain/app)\"\ncurl -fsS --max-time 10 \"http://localhost:$port/plaintext?[1-320000]\" >/dev/null\nkill \"$srv\"\nwait \"$profiler\" || test -s run.hprof\n\"$h\" prof costs run.hprof --limit 100000 --json > costs.json\n\"$h\" prof top run.hprof --by self --limit 100000 --json > top.json\n",
         )
     } else {
         string.push(
@@ -1995,7 +2062,8 @@ type PortableProfile {
     row: String,
     samples: u64,
     cycles: PortableRanking,
-    instructions: Option[PortableRanking]
+    instructions: Option[PortableRanking],
+    launch: List[model.coverage.Observation]
 }
 
 pub fn portable_path_prefix() -> String {
@@ -2210,11 +2278,16 @@ fn parse_portable_profile(raw: String) -> Result[PortableProfile, String] {
             Some(held) => result.ok(portable_ranking(held)),
             None => None,
         }
+        let launch = match std.json.field(doc, "launch") {
+            Some(held) => host.launch.observations(held),
+            None => list.new(),
+        }
         Ok(PortableProfile(
             row: row,
             samples: samples,
             cycles: portable_ranking(cycles)?,
             instructions: take instructions,
+            launch: take launch,
         ))
     }
 }
@@ -2610,6 +2683,9 @@ fn mine_portable_receipt(
         match parse_portable_profile(profile_raw) {
             Ok(profile) => {
                 r.profile_samples = profile.samples
+                for seen in profile.launch {
+                    list.push(mut r.observations, clone(seen))
+                }
                 let Some(candidate) = clone(r.candidate) else {
                     return Error("portable candidate receipt disappeared")
                 }
@@ -2903,6 +2979,16 @@ fn analyze_mine(
     for finding in findings {
         r.profile_samples = order.max(r.profile_samples, finding.samples)
         list.push(mut r.findings, clone(finding))
+    }
+    if r.profile_samples > 0u64 {
+        list.push(
+            mut r.observations,
+            model.coverage.ExecutedSamples(
+                axis: b.axis,
+                samples: r.profile_samples,
+                total: r.profile_samples,
+            ),
+        )
     }
     if r.profile_samples < model.mine.SAMPLE_TARGET {
         list.push(mut r.diagnostics, "No function reached \(model.mine.SAMPLE_TARGET) samples.")

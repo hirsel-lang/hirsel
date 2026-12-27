@@ -243,8 +243,38 @@ fn observe(
     Ok((trees, nodes, std.sha256.hex_of(std.sha256.finish(s.hash))))
 }
 
-fn time_full(clock: Clock, texts: List[Bytes], rounds: u64) -> u64 {
+// Asks `perf stat`, which waits on the FIFOs of `dir`, to start or stop counting.
+fn count(root: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(root, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(root, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn time_full(
+    root: Dir,
+    dir: Option[String],
+    clock: Clock,
+    texts: List[Bytes],
+    rounds: u64,
+) -> Result[u64, String] waits {
     let mut p = hgrep.syntax.parser(hgrep.exprcfg.grammar())
+    count(root, dir, "enable\n")?
     let start = host.mono_ns(clock)
     for _ in 0u64 .. rounds {
         for text in texts {
@@ -252,10 +282,19 @@ fn time_full(clock: Clock, texts: List[Bytes], rounds: u64) -> u64 {
             hgrep.syntax.clear(mut p)
         }
     }
-    host.mono_ns(clock) - start
+    let spent = host.mono_ns(clock) - start
+    count(root, dir, "disable\n")?
+    Ok(spent)
 }
 
-fn time_reparse(clock: Clock, texts: List[Bytes], changes: List[Change], rounds: u64) -> u64 {
+fn time_reparse(
+    root: Dir,
+    dir: Option[String],
+    clock: Clock,
+    texts: List[Bytes],
+    changes: List[Change],
+    rounds: u64,
+) -> Result[u64, String] waits {
     let mut p = hgrep.syntax.parser(hgrep.exprcfg.grammar())
     let mut found: List[hgrep.syntax.Range] = list.new()
     let mut spent = 0u64
@@ -263,6 +302,7 @@ fn time_reparse(clock: Clock, texts: List[Bytes], changes: List[Change], rounds:
         let mut at = 0u64
         for i in 0u64 .. list.len(texts) {
             hgrep.syntax.parse(mut p, texts[i])
+            count(root, dir, "enable\n")?
             let start = host.mono_ns(clock)
             while at < list.len(changes) && changes[at].document == i {
                 hgrep.syntax.edit(mut p, changes[at].edit)
@@ -270,15 +310,16 @@ fn time_reparse(clock: Clock, texts: List[Bytes], changes: List[Change], rounds:
                 at += 1
             }
             spent += host.mono_ns(clock) - start
+            count(root, dir, "disable\n")?
             hgrep.syntax.clear(mut p)
         }
     }
-    spent
+    Ok(spent)
 }
 
 pub fn main(root: Dir, argv: Args, out: Stdout, clock: Clock) -> Result[(), String] waits {
     let Some(mode) = args.get(argv, 0) else {
-        return Error("usage: deep-parser full|reparse|all [ROUNDS]")
+        return Error("usage: deep-parser full|reparse|all [ROUNDS [DIR]]")
     }
     if mode != "full" && mode != "reparse" && mode != "all" {
         return Error("usage: deep-parser full|reparse|all [ROUNDS]")
@@ -321,9 +362,18 @@ pub fn main(root: Dir, argv: Args, out: Stdout, clock: Clock) -> Result[(), Stri
             Region(text: take text, first: take first, second: take second, change: take change),
         )
     }
+    let mut dir: Option[String] = None
+    if let Some(at) = args.get(argv, 2) {
+        if result.is_ok(std.dir.stat(root, "\(at)/perf.ctl")) {
+            dir = Some(clone(at))
+        }
+    }
     let (parses, ns) = match mode {
-        "full" => (rounds * list.len(texts), time_full(clock, texts, rounds)),
-        "reparse" => (rounds * list.len(changes), time_reparse(clock, texts, changes, rounds)),
+        "full" => (rounds * list.len(texts), time_full(root, dir, clock, texts, rounds)?),
+        "reparse" => (
+            rounds * list.len(changes),
+            time_reparse(root, dir, clock, texts, changes, rounds)?,
+        ),
         _ => (0u64, 0u64),
     }
     let (trees, nodes, digest) = observe(mode, texts, changes, regions)?

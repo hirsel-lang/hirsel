@@ -1,0 +1,305 @@
+// The frozen point clouds and queries of peer.cpp, searched with spatial_rtree.
+//   inputs CLOUD                     every coordinate and then every query, as little-endian f64
+//   answers CLOUD                    every ranked answer: a count, then each id and distance
+//   time CLOUD SEARCH PASSES [DIR]   passes over the queries after one that warms up
+const QUERIES: u64 = 4096
+
+const UNIT: f64 = float.from_bits64(0x3ca0_0000_0000_0000u64)
+
+type Cloud {
+    axes: u64,
+    count: u64,
+    radii: Inline[f64, 2],
+}
+
+type Input {
+    xs: List[f64],
+    ys: List[f64],
+    zs: List[f64],
+    queries: List[spatial_rtree.Point],
+}
+
+type Search: key = Nearest(u64) | Within(u64)
+
+fn clouds() -> List[Cloud] {
+    [
+        Cloud(axes: 2, count: 1024, radii: [0.0025, 0.02]),
+        Cloud(axes: 2, count: 16384, radii: [0.00015625, 0.00125]),
+        Cloud(axes: 2, count: 262144, radii: [0.000009765625, 0.000078125]),
+        Cloud(axes: 3, count: 1024, radii: [0.015625, 0.0625]),
+        Cloud(axes: 3, count: 16384, radii: [0.0025, 0.01]),
+        Cloud(axes: 3, count: 262144, radii: [0.0004, 0.0016]),
+    ]
+}
+
+fn searches() -> List[Search] {
+    [Nearest(1), Nearest(4), Nearest(16), Nearest(64), Within(0), Within(1)]
+}
+
+// SplitMix64.
+fn next(mut state: u64) -> u64 noalloc {
+    state = int.wrapping_add(state, 0x9e37_79b9_7f4a_7c15)
+    let mut z = state
+    z = int.wrapping_mul(z ^ z >> 30, 0xbf58_476d_1ce4_e5b9)
+    z = int.wrapping_mul(z ^ z >> 27, 0x94d0_49bb_1331_11eb)
+    z ^ z >> 31
+}
+
+fn unit(mut state: u64) -> f64 noalloc {
+    let n: f64 = float.from_int(next(mut state) >> 11)
+    n * UNIT
+}
+
+fn snap(v: f64) -> f64 noalloc {
+    float.floor(v * 64.0) / 64.0
+}
+
+fn edge(i: u64) -> f64 noalloc {
+    match i % 4 {
+        0 => 0.0f64,
+        1 => -0.0f64,
+        2 => 1.0f64,
+        _ => float.from_bits64(0x3fef_ffff_ffff_ffffu64),
+    }
+}
+
+fn make(cloud: Cloud) -> Input {
+    let mut state: u64 = 0xa5a5_a5a5
+    let mut points: List[Inline[f64, 3]] = list.new()
+    for i in 0u64 .. cloud.count {
+        let mut p = [0.0f64; 3]
+        for axis in 0u64 .. cloud.axes {
+            p[axis] = unit(mut state)
+        }
+        if i % 16 == 7 {
+            p = points[next(mut state) % i]
+        } else if i % 16 == 11 {
+            p = [snap(p[0]), snap(p[1]), snap(p[2])]
+        } else if i % 16 == 13 {
+            let r = next(mut state)
+            p[r % cloud.axes] = edge(r >> 8)
+        }
+        list.push(mut points, p)
+    }
+    let mut places: List[Inline[f64, 3]] = list.new()
+    for i in 0u64 .. QUERIES {
+        let mut p = [0.0f64; 3]
+        for axis in 0u64 .. cloud.axes {
+            let v = unit(mut state)
+            p[axis] = if i % 4 == 1 {
+                snap(v)
+            } else {
+                v * 1.25 - 0.125
+            }
+        }
+        if i % 4 == 0 {
+            p = points[next(mut state) % cloud.count]
+        }
+        list.push(mut places, p)
+    }
+    list.sort_stable(
+        mut places,
+        scoped fn(a: Inline[f64, 3], b: Inline[f64, 3]) -> Order {
+            for axis in 0u64 .. 3 {
+                if float.lt(a[axis], b[axis]) {
+                    return Less
+                }
+                if float.gt(a[axis], b[axis]) {
+                    return Greater
+                }
+            }
+            Equal
+        },
+    )
+    let mut input = Input(xs: list.new(), ys: list.new(), zs: list.new(), queries: list.new())
+    for p in points {
+        list.push(mut input.xs, p[0])
+        list.push(mut input.ys, p[1])
+        list.push(mut input.zs, p[2])
+    }
+    for p in places {
+        list.push(mut input.queries, spatial_rtree.xyz(p[0], p[1], p[2]))
+    }
+    input
+}
+
+fn build(cloud: Cloud, input: Input) -> spatial_rtree.Index {
+    option.unwrap(
+        if cloud.axes == 2 {
+            spatial_rtree.plane(input.xs, input.ys)
+        } else {
+            spatial_rtree.space(input.xs, input.ys, input.zs)
+        },
+    )
+}
+
+fn put(mut out: Bytes, v: f64) {
+    list.put_word_le(mut out, float.to_bits64(v))
+}
+
+fn inputs(cloud: Cloud) -> Bytes {
+    let input = make(cloud)
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. cloud.count {
+        put(mut out, input.xs[i])
+        put(mut out, input.ys[i])
+        put(mut out, input.zs[i])
+    }
+    for q in input.queries {
+        put(mut out, q.x)
+        put(mut out, q.y)
+        put(mut out, q.z)
+    }
+    out
+}
+
+fn answers(cloud: Cloud) -> Bytes {
+    let input = make(cloud)
+    let index = build(cloud, input)
+    let mut out: Bytes = list.new()
+    let mut hits: List[spatial_rtree.Hit] = list.new()
+    for s in searches() {
+        for q in input.queries {
+            match s {
+                Nearest(k) => spatial_rtree.nearest(index, q, k, mut hits),
+                Within(r) => {
+                    spatial_rtree.within(index, q, cloud.radii[r], mut hits)
+                    spatial_rtree.sort(mut hits)
+                },
+            }
+            list.put_word_le(mut out, list.len(hits))
+            for h in hits {
+                let id: u64 = int.widen(h.id)
+                list.put_word_le(mut out, id)
+                put(mut out, h.distance)
+            }
+        }
+    }
+    out
+}
+
+// One pass over the queries, and a sum over its answers that does not depend on their order.
+fn pass(
+    index: spatial_rtree.Index,
+    queries: List[spatial_rtree.Point],
+    cloud: Cloud,
+    s: Search,
+    mut hits: List[spatial_rtree.Hit],
+) -> u64 {
+    let mut sum: u64 = 0
+    match s {
+        Nearest(k) => {
+            for q in queries {
+                spatial_rtree.nearest(index, q, k, mut hits)
+                sum = int.wrapping_add(sum, int.widen(hits[list.len(hits) - 1].id))
+            }
+        },
+        Within(r) => {
+            for q in queries {
+                spatial_rtree.within(index, q, cloud.radii[r], mut hits)
+                sum = int.wrapping_add(sum, list.len(hits))
+            }
+        },
+    }
+    sum
+}
+
+// Asks `perf stat`, which waits on the FIFOs of `dir`, to start or stop counting.
+fn count(d: Dir, dir: Option[String], command: String) -> Result[(), Exit] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| Exit(status: 3)
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| Exit(status: 3)
+    std.file.close(take ctl) ?=> |_| Exit(status: 3)
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| Exit(status: 3)
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| Exit(status: 3)
+        if n == 0 {
+            return Error(Exit(status: 3))
+        }
+    }
+    std.file.close(take ack) ?=> |_| Exit(status: 3)
+    if got == b"ack\n\x00" {
+        Ok(())
+    } else {
+        Error(Exit(status: 3))
+    }
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word(argv: Args, at: u64) -> String {
+    let Some(text) = args.get(argv, at) else {
+        return ""
+    }
+    clone(text)
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, Exit] {
+    let Some(text) = args.get(argv, at) else {
+        return Error(Exit(status: 2))
+    }
+    let n: u64 = int.parse(text) ?=> |_| Exit(status: 2)
+    Ok(n)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let at = number(argv, 1)?
+    let every = clouds()
+    let Some(cloud) = list.get(every, at) else {
+        return Error(Exit(status: 2))
+    }
+    match word(argv, 0) {
+        "inputs" => {
+            stdout.write_bytes(out, inputs(cloud)) ?=> |_| Exit(status: 1)
+            return Ok(())
+        },
+        "answers" => {
+            stdout.write_bytes(out, answers(cloud)) ?=> |_| Exit(status: 1)
+            return Ok(())
+        },
+        "time" => (),
+        _ => return Error(Exit(status: 2)),
+    }
+    let name = word(argv, 2)
+    let mut chosen: Option[Search] = None
+    for s in searches() {
+        let known = match s {
+            Nearest(k) => "nearest-\(k)",
+            Within(r) => "within-\(r)",
+        }
+        if known == name {
+            chosen = Some(s)
+        }
+    }
+    let Some(search) = chosen else {
+        return Error(Exit(status: 2))
+    }
+    let passes = number(argv, 3)?
+    let dir = counted(d, argv, 4)
+    let input = make(cloud)
+    let index = build(cloud, input)
+    let mut hits: List[spatial_rtree.Hit] = list.with_capacity(cloud.count)
+    let expected = pass(index, input.queries, cloud, search, mut hits)
+    count(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        assert(pass(index, input.queries, cloud, search, mut hits) == expected)
+    }
+    let ns = host.mono_ns(clock) - start
+    count(d, dir, "disable\n")?
+    stdout.write(out, "{\"queries\":\(QUERIES * passes),\"sum\":\(expected),\"kernel_ns\":\(ns)}\n")
+        ?=> |_| Exit(status: 1)
+    Ok(())
+}

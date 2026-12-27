@@ -87,8 +87,7 @@ int main(int argc, char **argv) {
     }
     memset(blocks, 0, cap * sizeof *blocks);
     for (uint64_t i = 0; i < ops; i++) require(trace[i] >> 5 < cap && (trace[i] & 3) < 3, "op");
-    struct timespec a, b;
-    clock_gettime(CLOCK_MONOTONIC, &a);
+    struct timespec a = {0}, b = {0};
     if (check) {
         require(argc == 7, "OBSERVED");
         FILE *out = fopen(argv[6], "wb");
@@ -112,12 +111,14 @@ int main(int argc, char **argv) {
         }
         require(!fclose(out), "write");
     } else {
-        if (argc == 8) toggle(argv[6], argv[7], "enable\n");
+        int counted = argc == 8 && !access(argv[6], F_OK);
+        if (counted) toggle(argv[6], argv[7], "enable\n");
+        clock_gettime(CLOCK_MONOTONIC, &a);
         for (uint64_t i = 0; i < ops; i++)
             apply(&blocks[trace[i] >> 5], trace[i], i, zeroed, touch);
-        if (argc == 8) toggle(argv[6], argv[7], "disable\n");
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        if (counted) toggle(argv[6], argv[7], "disable\n");
     }
-    clock_gettime(CLOCK_MONOTONIC, &b);
     uint64_t all = 0;
     held = bytes = 0;
     for (uint64_t i = 0; i < cap; i++) {
@@ -126,6 +127,6 @@ int main(int argc, char **argv) {
         bytes += blocks[i].size;
         all = (all ^ digest(&blocks[i], touch)) * 0x100000001b3 + i;
     }
-    printf("ops=%lu live=%lu bytes=%lu digest=%lu\n", ops, held, bytes, all);
-    fprintf(stderr, "ns=%lu\n", (b.tv_sec - a.tv_sec) * 1000000000 + b.tv_nsec - a.tv_nsec);
+    printf("{\"ops\":%lu,\"live\":%lu,\"bytes\":%lu,\"digest\":\"%lu\",\"kernel_ns\":%lu}\n", ops, held,
+           bytes, all, (b.tv_sec - a.tv_sec) * 1000000000 + b.tv_nsec - a.tv_nsec);
 }

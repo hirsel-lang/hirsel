@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 199309L
 
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -7,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "tree_sitter/api.h"
 
@@ -228,6 +230,23 @@ static TSTree *reparse(TSParser *parser, TSTree *old, const Edit *e, TSRange **c
   return tree;
 }
 
+// Asks `perf stat`, which waits on two FIFOs, to start or stop counting.
+static const char *ctl, *ack;
+
+static void count(const char *command) {
+  if (!ctl) return;
+  char got[5];
+  int out = open(ctl, O_WRONLY), in = open(ack, O_RDONLY);
+  ssize_t n = (ssize_t)strlen(command);
+  if (out < 0 || in < 0 || write(out, command, (size_t)n) != n) die("perf.ctl");
+  for (size_t at = 0; at < 5; at += (size_t)n) {
+    if ((n = read(in, got + at, 5 - at)) <= 0) die("perf.ack");
+  }
+  if (memcmp(got, "ack\n", 5)) die("perf.ack");
+  close(out);
+  close(in);
+}
+
 static uint64_t now(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -235,9 +254,13 @@ static uint64_t now(void) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 3) die("usage: peer full|reparse|all DIRECTORY [ROUNDS]");
+  if (argc < 3) die("usage: peer full|reparse|all DIRECTORY [ROUNDS [CTL ACK]]");
   const char *mode = argv[1];
   uint32_t rounds = argc > 3 ? (uint32_t)atoi(argv[3]) : 0;
+  if (argc > 5 && !access(argv[4], F_OK)) {
+    ctl = argv[4];
+    ack = argv[5];
+  }
   Reader corpus = open_file(argv[2], "corpus.txt");
   Reader edit_file = open_file(argv[2], "edits.txt");
   Reader region_file = open_file(argv[2], "regions.txt");
@@ -282,6 +305,7 @@ int main(int argc, char **argv) {
   if (!full && !edit && !all) die("unknown mode");
   uint64_t parses = 0, spent = 0;
   if (full) {
+    count("enable\n");
     uint64_t start = now();
     for (uint32_t round = 0; round < rounds; round++) {
       for (uint32_t i = 0; i < documents; i++) {
@@ -289,12 +313,14 @@ int main(int argc, char **argv) {
       }
     }
     spent = now() - start;
+    count("disable\n");
     parses = (uint64_t)rounds * documents;
   } else if (edit) {
     for (uint32_t round = 0; round < rounds; round++) {
       uint32_t at = 0;
       for (uint32_t i = 0; i < documents; i++) {
         TSTree *tree = ts_parser_parse_string(parser, NULL, texts[i].data, texts[i].size);
+        count("enable\n");
         uint64_t start = now();
         for (; at < edits && changes[at].document == i; at++) {
           TSRange *ranges;
@@ -303,6 +329,7 @@ int main(int argc, char **argv) {
           free(ranges);
         }
         spent += now() - start;
+        count("disable\n");
         ts_tree_delete(tree);
       }
     }

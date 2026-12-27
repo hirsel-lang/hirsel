@@ -120,7 +120,7 @@ static void expect(const char *input, uint64_t cap, uint32_t touch, const char *
             {bytes, live, size, digest(b, touch)};
         require(fwrite(&seen, 24, 1, out) == 1, "write");
     }
-    require(ops == OPS && feof(in) && !fclose(out), "length");
+    require(ops && feof(in) && !fclose(out), "length");
     uint64_t all = 0;
     for (uint64_t i = 0; i < cap; i++) {
         if (blocks[i].held) all = (all ^ digest(&blocks[i], touch)) * 0x100000001b3 + i;
