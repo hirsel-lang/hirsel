@@ -545,6 +545,57 @@ fn named(at: Option[std.sim.fs.GateStop]) -> String {
     }
 }
 
+type Stopping {
+    disk: Dir,
+    server: Task[std.sim.fs.Fs],
+    gate: Sender[std.sim.fs.ServeGate],
+    heard: Receiver[bool],
+    receipts: Receiver[std.sim.world.Receipt],
+}
+
+// A disk that stops for good before its write number `after`.
+fn stopping(tasks: Tasks, time: Clock, take image: std.sim.fs.Fs, after: u64) -> Stopping waits {
+    let (disk, port) = provide.dir(bytes 262144)
+    let (
+        gate,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let (
+        tap,
+        receipts,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+    let (fired, heard): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 16777216,
+        Served(image: take image, time, port: take port, gates: take gates, tap: take tap),
+        serves,
+    )
+    result
+        .unwrap(channel.send(gate, ArmStop(after: after, scope: WriteOrBarrier, fired: take fired)))
+    Stopping(disk, server: take server, gate: take gate, heard: take heard, receipts: take receipts)
+}
+
+// The names whose saves returned, and why the next one did not.
+fn returned(take job: Build) -> (List[String], Result[(), String]) waits {
+    let mut kept: List[String] = []
+    match opened(job.disk, job.seed) {
+        Ok(store) => {
+            for i in 0u64 .. list.len(job.names) {
+                if let Error(take why) = save(store, job.names[i]) {
+                    return (take kept, Error(take why))
+                }
+                list.push(mut kept, clone(job.names[i]))
+                if let Error(take why) = answered(store, job.asks[i]) {
+                    return (take kept, Error(take why))
+                }
+            }
+            (take kept, Ok(()))
+        },
+        Error(take why) => (take kept, Error(take why)),
+    }
+}
+
 // Two builds at once where no cache exists yet, stopped together before each of their writes, with
 // the power cut if `cuts`, which keeps only some of what no sync has made durable.
 fn stopped_saves(tasks: Tasks, cuts: bool) -> Result[(), String] waits {
@@ -553,47 +604,30 @@ fn stopped_saves(tasks: Tasks, cuts: bool) -> Result[(), String] waits {
     while stopped {
         assert(after < 1000)
         let (time, take hand) = provide.clock(0, 0)
-        let (disk, port) = provide.dir(bytes 262144)
-        let (
+        let Stopping(
+            disk: take disk,
+            server: take server,
             gate,
-            gates,
-        ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
-        let (
-            tap,
+            heard,
             receipts,
-        ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
-        let (fired, heard): (Sender[bool], Receiver[bool]) = channel.new(1)
-        let server = task.spawn(
-            tasks,
-            bytes 16777216,
-            Served(
-                image: std.sim.fs.new(),
-                time,
-                port: take port,
-                gates: take gates,
-                tap: take tap,
-            ),
-            serves,
-        )
-        result
-            .unwrap(channel.send(
-            gate,
-            ArmStop(after: after, scope: WriteOrBarrier, fired: take fired),
-        ))
+        ) = stopping(tasks, time, std.sim.fs.new(), after)
         let left = task.spawn(
             tasks,
             bytes 16777216,
-            Build(disk, seed: 1, capacity: None, names: ["a1", "a2"], asks: ["b1", "a1"]),
-            builds,
+            Build(disk, seed: 1, capacity: None, names: ["a1", "b1"], asks: ["b1", "a1"]),
+            returned,
         )
         let right = task.spawn(
             tasks,
             bytes 16777216,
-            Build(disk, seed: 2, capacity: None, names: ["b1", "c1"], asks: ["a1", "a2"]),
-            builds,
+            Build(disk, seed: 2, capacity: None, names: ["b1", "a2"], asks: ["a1", "a2"]),
+            returned,
         )
-        let first = task.join(take left) ?=> |_| "a build crashed"
-        let second = task.join(take right) ?=> |_| "a build crashed"
+        let (mut kept, first) = task.join(take left) ?=> |_| "a build crashed"
+        let (others, second) = task.join(take right) ?=> |_| "a build crashed"
+        for name in others {
+            list.push(mut kept, clone(name))
+        }
         drop(take disk)
         let mut image = task.join(take server) ?=> |_| "the disk crashed"
         let at = std.sim.fs.stopped_at(image)
@@ -607,6 +641,15 @@ fn stopped_saves(tasks: Tasks, cuts: bool) -> Result[(), String] waits {
             std.sim.fs.crash(mut image, mut cut)
         }
         let (again, take server) = std.sim.fs.mount(tasks, time, take image, 262144, bytes 16777216)
+        if !cuts {
+            let store = opened(again, 0)?
+            for name in kept {
+                if !answered(store, name)? {
+                    return Error("stopped at \(after): \(name) was saved and is gone\(named(at))")
+                }
+            }
+        }
+        let _ = (gate, heard, receipts)
         if let Error(why) = recovers(again) {
             return Error("stopped at \(after), power cut \(cuts): \(why)\(named(at))")
         }
@@ -2796,6 +2839,293 @@ fn a_full_history_is_rewritten_once_in_many_saves(tasks: Tasks) -> Result[(), St
         inode = now.inode
     }
     assert(rewritten > 0 && rewritten <= 20)
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+type HistoryStep: send = SaveOver | Compact | EmptyOut
+
+const STEPS: Inline[HistoryStep, 3] = [SaveOver, Compact, EmptyOut]
+
+fn history_step(disk: Dir, step: HistoryStep, after: List[Bytes]) -> Result[(), String] waits {
+    match step {
+        SaveOver | EmptyOut => commit_objects(disk, objects_of(after), []),
+        Compact => hbin_compact(disk, 1048576),
+    }
+}
+
+// The root on `disk` is the one before the step, or the finished one after it, and serves every page
+// it names. After a power cut a page that only the unsynced save wrote may be gone, never changed.
+fn whole_root(
+    disk: Dir,
+    generation: u64,
+    before: List[Bytes],
+    after: List[Bytes],
+    done: bool,
+    cut: bool,
+) -> Result[u64, String] waits {
+    let Some(mut arena) = hbin_open(disk, HBIN) else {
+        return Error("no root is left")
+    }
+    let now = arena.index.generation
+    if now < generation || now > generation + 1 || done && now != generation + 1 {
+        return Error("generation \(now) after \(generation), finished \(done)")
+    }
+    let want = if now == generation {
+        before
+    } else {
+        after
+    }
+    if arena.index.count != list.len(want) {
+        return Error("generation \(now) names \(arena.index.count) pages")
+    }
+    for page in want {
+        match hbin_get(mut arena, (std.sha256.hash(page), list.len(page))) {
+            Some(got) => assert(got == page),
+            None => if !cut || list.contains(before, page) {
+                return Error("generation \(now) lost a page of \(list.len(page)) bytes")
+            },
+        }
+    }
+    Ok(now)
+}
+
+// Writes on after a step, so that a power cut often comes after the whole of it.
+fn written_after(
+    tasks: Tasks,
+    time: Clock,
+    take image: std.sim.fs.Fs,
+) -> Result[std.sim.fs.Fs, String] waits {
+    let (disk, take server) = std.sim.fs.mount(tasks, time, take image, 262144, bytes 16777216)
+    for i in 0u64 .. 30 {
+        std.file.write(disk, "other", mixed(i, 600)) ?=> |_| "cannot write another file"
+    }
+    drop(take disk)
+    let image = task.join(take server) ?=> |_| "the disk crashed"
+    Ok(take image)
+}
+
+// Saves, compacts and empties a history whose last save is on disk, stopped before each write. `cuts`
+// also cuts the power, with several draws of what the disk kept of the writes since.
+fn stopped_steps(tasks: Tasks, step: HistoryStep, cuts: u64) -> Result[(), String] waits {
+    let old: List[Bytes] = [mixed(1, 9000), mixed(2, 700)]
+    let before: List[Bytes] = [mixed(2, 700), mixed(3, 800)]
+    let (after, rises): (List[Bytes], u64) = match step {
+        SaveOver => ([mixed(3, 800), mixed(4, 900)], 1),
+        Compact => (clone(before), 0),
+        EmptyOut => ([], 1),
+    }
+    let mut writes = 0u64
+    let mut stopped = true
+    while stopped {
+        assert(writes < 100)
+        for draw in 0u64 .. order.max(cuts, 1) {
+            let (time, take hand) = provide.clock(0, 0)
+            let (
+                disk,
+                take server,
+            ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+            commit_objects(disk, objects_of(old), [])?
+            commit_objects(disk, objects_of(before), [])?
+            let mut file = host.open(disk, HBIN, ReadWrite) ?=> |_| "cannot open the history"
+            host.sync(mut file) ?=> |_| "cannot sync the history"
+            let _ = host.close(take file)
+            host.sync_dir(disk) ?=> |_| "cannot sync the directory"
+            // Another command's file, so that the disk may put the history's writes after a rename.
+            std.file.write(disk, "other", mixed(6, 600)) ?=> |_| "cannot write another file"
+            drop(take disk)
+            let image = task.join(take server) ?=> |_| "the disk crashed"
+            let Stopping(
+                disk: take disk,
+                server: take server,
+                gate,
+                heard,
+                receipts,
+            ) = stopping(tasks, time, take image, writes)
+            let done = result.is_ok(history_step(disk, step, after))
+            drop(take disk)
+            let mut image = task.join(take server) ?=> |_| "the disk crashed"
+            let _ = (gate, heard, receipts)
+            let at = std.sim.fs.stopped_at(image)
+            stopped = option.is_some(at)
+            assert(stopped || done)
+            if cuts > 0 {
+                if done {
+                    image = written_after(tasks, time, take image)?
+                }
+                let mut plan = std.sim.world.plan(writes * 1000 + draw)
+                std.sim.fs.crash(mut image, mut plan)
+            }
+            let (
+                again,
+                take server,
+            ) = std.sim.fs.mount(tasks, time, take image, 262144, bytes 16777216)
+            let must = done && rises == 1 && cuts == 0
+            match whole_root(again, 2, before, after, must, cuts > 0) {
+                Ok(now) => {
+                    let next: List[Bytes] = [mixed(5, 1000)]
+                    commit_objects(again, objects_of(next), [])?
+                    arena_recovered(again, now + 1, next)?
+                },
+                Error(why) => {
+                    return Error(
+                        "write \(writes), power cut \(cuts > 0) \(draw): \(why)\(named(at))",
+                    )
+                },
+            }
+            drop(take again)
+            let _ = task.join(take server) ?=> |_| "the disk crashed"
+            drop(take hand)
+        }
+        writes += 1
+    }
+    assert(writes > 2)
+    Ok(())
+}
+
+@test
+fn a_stop_before_any_write_keeps_the_last_finished_root(tasks: Tasks) -> Result[(), String] waits {
+    for step in STEPS {
+        stopped_steps(tasks, step, 0)?
+    }
+    Ok(())
+}
+
+@test
+fn a_power_cut_takes_no_more_than_the_save_it_interrupts(tasks: Tasks) -> Result[(), String] waits {
+    stopped_steps(tasks, SaveOver, 40)
+}
+
+@test
+fn a_power_cut_after_a_compaction_leaves_its_root(tasks: Tasks) -> Result[(), String] waits {
+    stopped_steps(tasks, Compact, 40)
+}
+
+type Stager: send {
+    disk: Dir,
+    seed: u64,
+    send: Sender[PublicationTicket],
+}
+
+type Claimer: send {
+    disk: Dir,
+    seed: u64,
+    receive: Receiver[PublicationTicket],
+}
+
+const SLOT_ROUNDS: u64 = 12
+
+// A build that stages a stream in each round and sends its ticket. Some die while they stage. Each
+// round is a queue's lifetime after the last, so tickets still on their way have run out.
+fn stages_in_turn(take job: Stager) -> Result[u64, String] waits {
+    let store = opened(job.disk, job.seed)?
+    let mut sent = 0u64
+    for round in 0u64 .. SLOT_ROUNDS {
+        let now = (round + 1) * QUEUE_NS + job.seed * 1000
+        let Some(mut slot) = reserve_publication(store, now, key("\(job.seed)"), None)? else {
+            continue
+        }
+        let data = mixed(job.seed * 100 + round, 900)
+        let mut file = host.open(store.workspace, slot_path(store, slot.number), CreateNew)
+            ?=> |_| "slot \(slot.number) was not empty"
+        std.file.write_all(mut file, list.slice(data, 0, 400)) ?=> |_| "cannot stage"
+        if (round + job.seed) % 4 == 0 {
+            continue
+        }
+        prepared_run.pause(job.disk, 1)
+        std.file.write_all(mut file, list.slice(data, 400, 900)) ?=> |_| "cannot stage"
+        host.close(take file) ?=> |_| "cannot close a stream"
+        write_publication_record(mut slot)?
+        let ticket: PublicationTicket = (slot.number, slot.record.0, (std.sha256.hash(data), 900))
+        drop(take slot)
+        if result.is_err(channel.send(job.send, ticket)) {
+            break
+        }
+        sent += 1
+    }
+    Ok(sent)
+}
+
+fn staged_bytes(store: self_host.BuildCache, number: u64) -> Option[Bytes] waits {
+    result.ok(self_host.read_regular_bounded(store.workspace, slot_path(store, number), 4096))
+}
+
+// A publisher whose slots must not change while it holds them. A build that took an expired slot and
+// died before its receipt leaves the old ticket a stream that its digest refuses. Some publishers
+// die with the slot in hand.
+fn claims_in_turn(take job: Claimer) -> Result[u64, String] waits {
+    let store = opened(job.disk, job.seed)?
+    let mut claimed = 0u64
+    while let Ok(ticket) = channel.receive(job.receive) {
+        prepared_run.pause(job.disk, 2)
+        let Some(take slot) = claim_publication(store, ticket) else {
+            continue
+        }
+        let first = staged_bytes(store, slot.number)
+        for _ in 0u64 .. 3 {
+            prepared_run.pause(job.disk, 1)
+            if staged_bytes(store, slot.number) != first {
+                return Error("the stream of slot \(slot.number) changed while it was held")
+            }
+        }
+        let Some(data) = first else {
+            continue
+        }
+        if (std.sha256.hash(data), list.len(data)) != ticket.2 {
+            continue
+        }
+        claimed += 1
+        if claimed % 3 != 0 {
+            finish_publication(store, take slot, SaveCommitted)
+        }
+    }
+    Ok(claimed)
+}
+
+@test
+fn a_slot_in_use_is_never_taken_and_a_dead_owner_frees_it(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+    let store = opened(disk, 9)?
+    let mut builds: List[Task[Result[u64, String]]] = []
+    let mut publishers: List[Task[Result[u64, String]]] = []
+    for i in 0u64 .. 8 {
+        let (
+            send,
+            receive,
+        ): (Sender[PublicationTicket], Receiver[PublicationTicket]) = channel.new(2)
+        let build = Stager(disk, seed: i + 1, send: take send)
+        list.push(mut builds, task.spawn(tasks, bytes 4194304, take build, stages_in_turn))
+        let publisher = Claimer(disk, seed: i + 20, receive: take receive)
+        list.push(mut publishers, task.spawn(tasks, bytes 4194304, take publisher, claims_in_turn))
+    }
+    let mut sent = 0u64
+    while let Some(take one) = list.pop(mut builds) {
+        let done = task.join(take one) ?=> |_| "a build crashed"
+        sent += done?
+    }
+    let mut claimed = 0u64
+    while let Some(take one) = list.pop(mut publishers) {
+        let done = task.join(take one) ?=> |_| "a publisher crashed"
+        claimed += done?
+    }
+    assert(claimed > 0 && claimed <= sent)
+    let mut held: List[PublicationSlot] = []
+    for i in 0u64 .. PUBLICATION_SLOTS {
+        let late = (SLOT_ROUNDS + 9) * QUEUE_NS + i
+        let Some(take slot) = reserve_publication(store, late, key("last"), None)? else {
+            return Error("\(PUBLICATION_SLOTS - i) slots never came free")
+        }
+        assert(result.is_err(host.stat(store.workspace, slot_path(store, slot.number))))
+        list.push(mut held, take slot)
+    }
+    drop(take held)
     drop(take hand)
     let _ = server
     Ok(())

@@ -1,6 +1,6 @@
 # Compiler reuse models
 
-Five TLA+ models of when the compiler may use a saved result instead of making it again. The rule
+Seven TLA+ models of when the compiler may use a saved result instead of making it again. The rule
 they share: a reused result is the one a fresh build of the same inputs gives. The
 [checker](../gate/check/README.md) runs them as `compiler-reuse`, and the
 [Lean proofs](../checked-ir/README.md) state the same rule for any program and any number of
@@ -13,6 +13,8 @@ inputs, without the interleavings.
 | `CompilerPlan` | Which result words each function leaves out, when declarations, callers and cycles change. |
 | `CompilerOutput` | Saved fragments, the placed image, the evidence beside it and a claim about both. |
 | `CompilerShared` | Several test programs of one run that go on from one check of all their tests. |
+| `CompilerHistory` | The saved history file, `state.hbin`: commands that save, read, drop a bad page and compact it, killed at any step, and power cuts. |
+| `CompilerPublish` | The publisher slots that carry a build to that file, their guards and receipts, and the handoff of a build's flight lock. |
 
 ## What a build may say about its sources
 
@@ -32,8 +34,8 @@ something this build saw, and a build opens only what a fresh one would.
 
 ## Worlds
 
-Each world is searched whole. All use two builders, except `CompilerSnapshot`, `CompilerPlan` and
-`CompilerShared`, which follow one build, one sequence of builds and one run.
+Each world is searched whole. All use two builders or commands, except `CompilerSnapshot`,
+`CompilerPlan` and `CompilerShared`, which follow one build, one sequence of builds and one run.
 
 | Config | Bounds |
 | --- | --- |
@@ -52,6 +54,15 @@ Each world is searched whole. All use two builders, except `CompilerSnapshot`, `
 | `CompilerShared` | three programs, each test with at most two features, one edit |
 | `CompilerSharedPair` | two programs with any two tests, one edit |
 | `CompilerSharedLong` | four programs, each test with at most one feature, one edit |
+| `CompilerHistory` | two targets, three saves, two stops |
+| `CompilerHistoryDamage` | two targets, three saves, one damaged page and the drops it causes, one stop |
+| `CompilerHistorySwap` | two targets, three saves, one compaction, one stop |
+| `CompilerHistoryCut` | two targets, two saves, one compaction, one power cut |
+| `CompilerHistoryProgress` | two saves, one stop, one damaged page |
+| `CompilerPublish` | three builds of two keys, two slots |
+| `CompilerPublishCrash` | the same with one build or publisher killed |
+| `CompilerPublishDamage` | two builds, two slots, one kill, one damaged stream |
+| `CompilerPublishProgress` | two builds, one slot, one kill |
 
 The builders are interchangeable, and the worlds that check only invariants use that symmetry.
 
@@ -84,6 +95,16 @@ A `Negative` config removes one rule and must break exactly the law named here.
 | `RefusedAlone`: a refused program is refused by itself | `Blamed`: refuse a program because the joint check was refused |
 | `OneCapture`: the programs of a run are built from one capture | `Reread`: read the sources again for each program |
 | `HeldFits`: the held module is the one the held state is about | `Continue`: build the next program after one was refused |
+| `RootStays`: the history opens at the last save that finished | `SameSlot`: write the slot in use. `Unsealed`: open a slot without its digest. `Newest`: do not fall back to the other slot |
+| `TargetsStay`: what was saved stays named until its target is saved again or its own page is damaged | `Unlocked`: save without the lock. `Renamed`: save to a file that lost its name. `Wipe`: empty the history for one bad page. `Blind`: drop a page without a second look under the lock. `Stale`: compact without the saves made meanwhile. `SwapUnlocked`: swap without the lock |
+| `PagesStay`: no save writes over a page the history names | `InPlace`: write a page where an old one is |
+| `ReadsAreWhole`: a reader gets the page its index names, or nothing | `Unverified`: do not check the page's digest |
+| `GenerationsRise`: each finished save has a greater generation | `Restart`: count an emptied history from one again |
+| `CutsKeepTheRoot`: a power cut takes at most the one save that the disk had not caught up with | `Unsynced`: rename a compacted copy before it is on disk |
+| `HeldSlotsStay`: nobody takes a slot in use | `Unguarded`: take a slot without its guard. `Peeked`: do not read the receipt again under the guard |
+| `SavedIsWhole`: only a whole stream is saved | `Undigested`: do not check the stream's digest |
+| `ReceiptsAreTrue`: a receipt that says saved is about a finished save | `Early`: write the receipt first |
+| `OwnReceipt`: a build reads the outcome of its own ticket | `Unstamped`: find a receipt by its slot alone |
 
 `OneRowEach`, `EachWasThere` and the plan's own `ImageIsFresh` are checked in every world too, but
 no fault is aimed at them.
@@ -91,13 +112,19 @@ no fault is aimed at them.
 When a builder dies, its lock goes with it (`LockComesFree`), a caller that asks again is answered
 (`Answered`), and what it staged is swept (`Swept`). `CompilerReuseHeldLock` keeps the lock and
 `CompilerReuseAbandoned` has nobody ask again; both must break `Answered`. Each `Unfair` config lets
-a build stop for ever and must break the model's own progress law.
+a build stop for ever and must break the model's own progress law. A command that saves ends
+(`Ends`), which `CompilerHistoryHeldLock` must break by keeping a dead command's lock. A build that
+waits for a flight is answered (`Answered`) and a dead party's slot comes free (`SlotsComeFree`);
+`CompilerPublishHeldFlight` and `CompilerPublishForever` must break them.
 
 Each `Witness` config must reach the state its `Never` invariant denies: a carried, matched, raced,
 dropped, healed or orphaned row; a replayed, woken or discarded plan; a refused fragment, a torn
 image and evidence pair, two bundles for one image; programs that all go on from one check, a
 program checked apart between two that share, a refused joint check whose programs all pass, a
-refused program after an accepted one, an edit before a program goes on.
+refused program after an accepted one, an edit before a program goes on; a torn slot, a target
+spared by another's bad page, a page saved again before it is dropped, a save that finds the file
+renamed, a save that lands during a compaction, two unsynced saves lost to one power cut; full
+slots, a late ticket, a leftover stream, a slot taken over, a build repeated in the handoff.
 
 ## What each action stands for
 
@@ -128,6 +155,12 @@ them yet, so those actions are the contract for that writer. The rest names code
 | Shared `Apart` | `selected_check`: the narrow check of a program whose check is known to pass, or the last program |
 | Shared `GoOn`, `Finish` | `shared_finish` in `prepared_account.hirsel`, with `finish_shared` |
 | Shared `Leave` | `leave_module` |
+| History `Lock`, `Write` | `hbin_hold`, which looks at the file's name again under its lock, and `hbin_commit` with `hbin_flip`: pages, then the table, then the slot of the next generation |
+| History `Empty` | `hbin_commit` with nothing to name, which publishes a new file |
+| History `Stage`, `Relock`, `Rename` | `hbin_stage` and `hbin_swap` |
+| History drop of a bad page | `hbin_reject`, once it follows the rule below |
+| Publish slots, guards and receipts | `reserve_publication`, `stage_publication`, `claim_publication`, `finish_publication`; a receipt expires after `QUEUE_NS` |
+| Publish flight | the shared lock on `tmp/direct-*.lock` that a build hands to its publisher, `follow_flight` |
 | Shared `over` | the request loop in `prepared_cli.hirsel`. Only recorded runs go on after a failure, and they share no check |
 
 ## Plans the compiler made
@@ -163,6 +196,15 @@ The trace does not cover the image (`Lower` after the words are fixed), nor the 
   trace showed it: the compiler replayed a first visit for which the model had no row that fits.
 - A held state is about one module. If the run went on after a refused program, a later one could
   leave its own module there (`Continue`, which needs four programs).
+- A compacted history was renamed into place before its pages were on disk, so a power cut could
+  leave no history at all. The copy is now synced first (`Unsynced`).
+- `hbin_reject` empties the history for every target when one page is bad (`Wipe`). The model has the
+  rule that its fix must follow: drop that page's target alone, after a second look under the lock
+  (`Blind`).
+- Saves are not synced, so a power cut can take the history if two of them were made since the disk
+  last caught up (`Forgotten`). The next build then starts from nothing.
+- Between a build that ends and the publisher that takes over its flight, another build can find no
+  flight and do the work again (`Repeated`). It costs time only.
 
 ## Not modelled
 
