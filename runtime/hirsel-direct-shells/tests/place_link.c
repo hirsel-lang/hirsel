@@ -158,11 +158,11 @@ static void exchange(Word ctx, Word a, Word b) {
 
 static int left[2];
 
-static Word arrive(Word ctx, Word entry, int *peer) {
+static Word arrive_with(Word ctx, Word entry, Word room, int *peer) {
     static Word offers = 100;
     int fds[2];
     Bytes out = {0};
-    Word args[] = {16, (Word)&out};
+    Word args[] = {room, (Word)&out};
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
     offer(++offers, fds[0]);
     assert(!io(ctx, entry, (Word)args, 3));
@@ -171,6 +171,8 @@ static Word arrive(Word ctx, Word entry, int *peer) {
     *peer = fds[1];
     return id;
 }
+
+static Word arrive(Word ctx, Word entry, int *peer) { return arrive_with(ctx, entry, 16, peer); }
 
 // Opens and closes links until one has the ordinal `id`.
 static void arrive_as(Word ctx, Word entry, Word id, int *peer) {
@@ -240,6 +242,68 @@ static void neighbours(Word ctx, Word entry) {
     Word between = arrive(ctx, entry, &gone);
     arrive(ctx, entry, &left[1]);
     assert(!io(ctx, between, 3, 2) && !close(gone));
+}
+
+static Word nanoseconds(clockid_t clock) {
+    struct timespec t;
+    assert(!clock_gettime(clock, &t));
+    return (Word)t.tv_sec * 1000000000 + (Word)t.tv_nsec;
+}
+
+// Longer than what goes through the socket, so it holds the link's room until it is read.
+static Bytes sealed(void) {
+    static unsigned char data[65537];
+    return (Bytes){data,sizeof data,0};
+}
+
+static uint8_t held_send(Word ctx, Word *result, Word *input) {
+    Bytes record = sealed();
+    Outcome r = hirsel_core_host_io(ctx, 240, *input, (Word)&record, 0, 11);
+    if (r.status) {
+        assert(r.status == 1);
+        return r.status;
+    }
+    assert(!r.value);
+    *result = nanoseconds(CLOCK_MONOTONIC);
+    return 0;
+}
+
+static Word hold(Word ctx, Word *id) {
+    Value w = {8,8,8,0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, id, held_send, (Layout){w,w}, 0);
+    assert(s.task && !s.status && hirsel_core_direct_yield(ctx));
+    return s.task;
+}
+
+static void *late_read(void *peer) {
+    unsigned char got[8];
+    assert(!usleep(300000));
+    assert(recv(*(int *)peer, got, 8, MSG_WAITALL) == 8);
+    return (void *)nanoseconds(CLOCK_MONOTONIC);
+}
+
+// A peer that stops reading can hold the link's room while its socket stays writable.
+// The sender that waits for room costs no processor time, goes on soon after the
+// peer reads and ends when it is cancelled.
+static void held_room(Word ctx, Word entry) {
+    int peer;
+    Word id = arrive_with(ctx, entry, 100000, &peer), sent;
+    Bytes record = sealed();
+    assert(!io(ctx, id, (Word)&record, 0));
+    Word busy = nanoseconds(CLOCK_PROCESS_CPUTIME_ID);
+    pthread_t reader;
+    assert(!pthread_create(&reader, NULL, late_read, &peer));
+    Join j = hirsel_core_join(ctx, hold(ctx, &id), &sent, 0);
+    void *read;
+    assert(!j.kind && !j.status && !pthread_join(reader, &read));
+    assert(nanoseconds(CLOCK_PROCESS_CPUTIME_ID) - busy < 100000000);
+    assert(sent < (Word)read + 200000000);
+    Word task = hold(ctx, &id);
+    hirsel_core_cancel(ctx, task);
+    j = hirsel_core_join(ctx, task, &sent, 0);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    assert(!io(ctx, id, 3, 2) && !close(peer));
 }
 
 static uint8_t exercise(Word ctx, Word cfg, Word ignored) {
@@ -349,6 +413,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word ignored) {
     assert(!close(sockets[1]));
     assert(!io(ctx, stream, 3, 2));
     neighbours(ctx, entry);
+    held_room(ctx, entry);
     int pair[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     birth[41] = 1;
@@ -493,14 +558,12 @@ static void *late_answer(void *id) {
 // gone idle, so waiting must cost no processor time and must not miss it.
 static void idle_call(Word ctx, Word handle, Word id) {
     Bytes out = {0};
-    struct timespec from, to;
     pthread_t peer;
-    assert(!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &from));
+    Word busy = nanoseconds(CLOCK_PROCESS_CPUTIME_ID);
     assert(!pthread_create(&peer, NULL, late_answer, &id));
     Word code = tag(call(ctx, handle, 0, 5000, &out));
-    assert(!pthread_join(peer, NULL) && !clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &to));
-    assert(!code && out.len == 1 && out.data[0] == 'b');
-    assert((to.tv_sec - from.tv_sec) * 1000000000L + to.tv_nsec - from.tv_nsec < 100000000L);
+    assert(!pthread_join(peer, NULL) && !code && out.len == 1 && out.data[0] == 'b');
+    assert(nanoseconds(CLOCK_PROCESS_CPUTIME_ID) - busy < 100000000);
     clear(&out);
 }
 
