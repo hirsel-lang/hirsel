@@ -1,9 +1,8 @@
 //! Binary wire protocol for `hirsel-packed-place <verb>`.
 //!
-//! Every CLI verb has `: codec` request and reply types defined here. Large
-//! `bodies` on `assemble-packed` requests and `hmod` on `Assembled` replies
-//! travel as framed trailing bulk payloads so callers stream them without
-//! extra copies.
+//! Every CLI verb has `: codec` request and reply types defined here. `kept`
+//! and `hmod` on `Assembled` replies come last so that the program writes
+//! them without extra copies.
 
 pub type Hash = Inline[u8, 32]
 
@@ -77,12 +76,13 @@ pub type Root: codec + key {
     role: u32,
 }
 
-pub type PackedSource: codec + key = ExplicitRoots(List[Root]) | ClosureBundle(Bytes)
+// `kept` is what the reply to an earlier request of the same toolchain left for this one, or
+// nothing.
+pub type PackedSource: codec + key =
+    ExplicitRoots(roots: List[Root], bodies: List[Bytes])
+    | ClosureBundle(frame: Bytes, kept: Bytes)
 
-// Header for `assemble-packed [--offline-pack7]`.
-// Followed on the wire by a framed trailing bulk payload of `bodies`:
-// `u32 count` + `count` length-prefixed `Bytes` (identical to `std.codec` `List[Bytes]`).
-pub type PackedRequestHeader: codec + key {
+pub type PackedRequest: codec + key {
     recipe: Hash,
     recipe_len: u64,
     decoded_bytes: u64,
@@ -95,8 +95,8 @@ pub type PackedRequestHeader: codec + key {
 }
 
 // Header for `assemble-packed [--offline-pack7]` replies.
-// On `AssembledHeader`, followed by a framed trailing bulk payload `hmod`
-// (`u32 len` + bytes), making the full stream byte-for-byte identical to `PackedReply`.
+// On `AssembledHeader`, followed by `kept` and `hmod` (each `u32 len` + bytes), making the full
+// stream byte-for-byte identical to `PackedReply`.
 pub type PackedReplyHeader: codec + key =
     AssembledHeader(toolchain: Hash, key: Hash, module: Hash, record: Bytes, record_identity: Hash)
     | UnassembledHeader(toolchain: Hash, why: String)
@@ -109,84 +109,33 @@ pub type PackedReply: codec + key =
         module: Hash,
         record: Bytes,
         record_identity: Hash,
+        // For the next request. Empty when its `kept` still serves.
+        kept: Bytes,
         hmod: Bytes,
     )
     | Unassembled(toolchain: Hash, why: String)
     | Proved(toolchain: Hash)
 
-pub fn encode_packed_request_streamed(
-    header: PackedRequestHeader,
-    sizes: List[u64],
-    body: scoped fn(u64) -> Result[Bytes, String],
-) -> Result[Bytes, String] {
-    let c: std.codec.Codec[PackedRequestHeader] = std.codec.of()
-    let mut size = std.codec.encoded_len(c, header) ?=> |_| "cannot encode packed request"
-    let Some(count): Option[u32] = int.try_narrow(list.len(sizes)) else {
-        return Error("cannot encode packed request")
-    }
-    size = int.saturating_add(size, 4)
-    for n in sizes {
-        size = int.saturating_add(size, int.saturating_add(n, 4))
-    }
+pub fn encode_packed_request(r: PackedRequest) -> Result[Bytes, String] {
+    let c: std.codec.Codec[PackedRequest] = std.codec.of()
+    let why = "cannot encode packed request"
     let mut raw: Bytes = []
+    let size = std.codec.encoded_len(c, r) ?=> |_| why
     list.try_reserve(mut raw, size) ?=> |_| "packed request exceeds the worker's memory"
-    std.codec.encode(c, mut raw, header) ?=> |_| "cannot encode packed request"
-    std.codec.put_u32(mut raw, count)
-    for i in 0u64 .. list.len(sizes) {
-        let data = body(i)?
-        if list.len(data) != sizes[i] {
-            return Error("a body differs from its recipe length")
-        }
-        std.codec.put_bytes(mut raw, data) ?=> |_| "cannot encode packed request"
-    }
+    std.codec.encode(c, mut raw, r) ?=> |_| why
     Ok(take raw)
 }
 
-pub fn encode_packed_request(
-    header: PackedRequestHeader,
-    bodies: List[Bytes],
-) -> Result[Bytes, String] {
-    let mut sizes: List[u64] = list.with_capacity(list.len(bodies))
-    for b in bodies {
-        list.push(mut sizes, list.len(b))
-    }
-    encode_packed_request_streamed(
-        header,
-        sizes,
-        scoped fn(i: u64) -> Result[Bytes, String] {
-            Ok(clone(bodies[i]))
-        },
-    )
-}
-
-pub fn decode_packed_request_spans(
-    request: Bytes,
-) -> Result[(PackedRequestHeader, List[(u64, u64)], u64), String] {
-    let c: std.codec.Codec[PackedRequestHeader] = std.codec.of()
-    let why = "malformed assemble-packed request"
-    let mut at = 0u64
-    let header = std.codec.take_with(request, mut at, c) ?=> |_| why
-    let count = std.codec.take_count(request, mut at, 4) ?=> |_| why
-    let mut rows: List[(u64, u64)] = list.with_capacity(count)
-    let mut live = 0u64
-    for _ in 0u64 .. count {
-        let b = std.codec.take_bytes_view(request, mut at) ?=> |_| why
-        let n = list.len(b)
-        list.push(mut rows, (at - n, at))
-        live += n
-    }
-    if at != list.len(request) {
-        return Error("trailing assemble-packed bytes")
-    }
-    Ok((take header, take rows, live))
-}
-
-pub fn encode_packed_reply_parts(take result: PackedReply) -> Result[(Bytes, Bytes), String] {
+// The reply as pieces that follow each other.
+pub fn encode_packed_reply_parts(take result: PackedReply) -> Result[List[Bytes], String] {
     let mut out: Bytes = []
     let why = "unencodable assemble-packed reply"
     match result {
-        Assembled(toolchain, key, module, take record, record_identity, take hmod) => {
-            let Some(n): Option[u32] = int.try_narrow(list.len(hmod)) else {
+        Assembled(toolchain, key, module, take record, record_identity, take kept, take hmod) => {
+            let Some(n): Option[u32] = int.try_narrow(list.len(kept)) else {
+                return Error(why)
+            }
+            let Some(m): Option[u32] = int.try_narrow(list.len(hmod)) else {
                 return Error(why)
             }
             let c: std.codec.Codec[PackedReplyHeader] = std.codec.of()
@@ -197,12 +146,14 @@ pub fn encode_packed_reply_parts(take result: PackedReply) -> Result[(Bytes, Byt
             )
                 ?=> |_| why
             std.codec.put_u32(mut out, n)
-            Ok((take out, take hmod))
+            let mut size: Bytes = []
+            std.codec.put_u32(mut size, m)
+            Ok([take out, take kept, take size, take hmod])
         },
         Unassembled(..) | Proved(..) => {
             let c: std.codec.Codec[PackedReply] = std.codec.of()
             std.codec.encode(c, mut out, result) ?=> |_| why
-            Ok((take out, []))
+            Ok([take out])
         },
     }
 }

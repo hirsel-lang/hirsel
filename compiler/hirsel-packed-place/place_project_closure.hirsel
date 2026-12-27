@@ -20,6 +20,10 @@ type Index {
     constants: List[List[String]],
     values: Map[Hash, admission.publication.ValueObject],
     debit: Option[Debit],
+    // Only for a pack that keeps its results: each function, and what each body's code is
+    // compiled from.
+    origins: Map[Hash, Origin],
+    contents: List[Option[Hash]],
 }
 
 fn empty_index() -> Index {
@@ -31,6 +35,8 @@ fn empty_index() -> Index {
         constants: [],
         values: map.new(),
         debit: None,
+        origins: map.new(),
+        contents: [],
     )
 }
 
@@ -39,7 +45,8 @@ pkg type Closure {
     addresses: Map[Hash, Hash],
     builtins: Map[String, u32],
     descriptors: List[(String, Hash, Bytes)],
-    revision_sources: Map[u64, admission.publication.Identity],
+    // The function whose revision another one has, by body and ordinal.
+    sources: Map[(u64, u64), admission.publication.Identity],
     users: Map[Hash, List[Hash]],
     adapters: List[u64],
 }
@@ -131,21 +138,23 @@ fn insert_binding(
     Ok(())
 }
 
-type Defined {
+type Defined: codec {
     name: String,
     identity: Hash,
     function: u64,
     flags: u8,
     inline: InlineKind,
+    // Each member it calls or names, once.
+    calls: List[Hash],
+    // The function its revision is that of, when that is another one.
+    source: Option[admission.publication.Identity],
 }
 
 // What binding a recipe reads from one decoded body. It doesn't depend on
 // the body's slots, so admission can supply it while it holds the body.
-pkg type BodyFacts {
+pkg type BodyFacts: codec {
     identity: admission.publication.Identity,
     functions: List[Defined],
-    // Each called or named member, with the member that uses it.
-    calls: List[(Hash, Hash)],
     descriptors: List[(String, Hash, Bytes)],
     adapter: bool,
     external: u64,
@@ -214,15 +223,29 @@ pkg fn body_facts(
         } else {
             NoInline
         }
+        let mut source: Option[admission.publication.Identity] = None
+        if string.contains(name, "%24") {
+            let found = module_revision(raw, m, f) ?=> |why| admission.publication.Binding(take why)
+            if member(found) != key {
+                source = Some(take found)
+            }
+        }
         list.push(
             mut functions,
-            Defined(name: take name, identity: key, function: f, flags: flags, inline: inline),
+            Defined(
+                name: take name,
+                identity: key,
+                function: f,
+                flags: flags,
+                inline: inline,
+                calls: callees_of(raw, m, lb) ?=> |why| admission.publication.Binding(take why),
+                source: take source,
+            ),
         )
     }
     Ok(BodyFacts(
         identity: take id,
         functions: take functions,
-        calls: callers(raw, m) ?=> |why| admission.publication.Binding(take why),
         descriptors: descriptors(raw, m, placements)
             ?=> |why| admission.publication.Binding(take why),
         adapter: adapter,
@@ -234,18 +257,19 @@ pkg fn body_facts(
 
 // The launcher sends admitted bodies in recipe order. The frame supplies the
 // checked group addresses and computed values missing from a bare body.
-// `facts` holds what admission read from this candidate's bodies, by ordinal.
-// A body without facts is decoded here.
+// `kept` holds what earlier packs read from the same bodies.
 pkg fn bind_closure(
     c: Bundle,
     raw: Bodies,
     len: u64,
-    take given: List[Option[BodyFacts]],
+    mut kept: Option[Kept],
     mut d: Debit,
 ) -> Result[Closure, Fault] {
-    bind(c, raw, len, take given, None, mut d)
+    bind(c, raw, len, [], None, mut kept, mut d)
 }
 
+// `given` holds what admission read from this candidate's bodies, by ordinal.
+// A body without facts is decoded here.
 pkg fn bind_loaded(
     held: assemble_dedicated.Checked,
     raw: Bodies,
@@ -253,7 +277,16 @@ pkg fn bind_loaded(
     take given: List[Option[BodyFacts]],
     mut d: Debit,
 ) -> Result[Closure, Fault] {
-    bind(assemble_dedicated.checked_candidate(held), raw, len, take given, Some(held), mut d)
+    let mut kept: Option[Kept] = None
+    bind(
+        assemble_dedicated.checked_candidate(held),
+        raw,
+        len,
+        take given,
+        Some(held),
+        mut kept,
+        mut d,
+    )
 }
 
 fn bind(
@@ -262,6 +295,7 @@ fn bind(
     len: u64,
     take given: List[Option[BodyFacts]],
     checked: Option[assemble_dedicated.Checked],
+    mut kept: Option[Kept],
     mut d: Debit,
 ) -> Result[Closure, Fault] {
     let mut facts = take given
@@ -295,18 +329,21 @@ fn bind(
         insert_binding(mut bindings, pin, 0, row)?
     }
     let mut values: Map[Hash, admission.publication.ValueObject] = map.new()
+    let mut objects: Map[Hash, Hash] = map.new()
     for obj in r.values {
         let data = admission.publication.member(c, 5, obj)?
         let v = admission.publication.decode_value(data, mut d)?
         let claim = v.claim
+        map.insert(mut objects, claim, obj.hash)
         map.insert(mut values, claim, take v)
     }
+    let keeping = option.is_some(kept)
     let mut result = Closure(
         index: empty_index(),
         addresses: map.new(),
         builtins: map.new(),
         descriptors: [],
-        revision_sources: map.new(),
+        sources: map.new(),
         users: map.new(),
         adapters: [],
     )
@@ -314,7 +351,8 @@ fn bind(
     for i in 0u64 .. list.len(raw.rows) {
         let pair = view r.bodies[i]
         let hash = pair.body.hash
-        if let None = view checked {
+        // A body still in its pack is checked when it is read.
+        if option.is_none(checked) && !map.contains(raw.packed, i) {
             let data = body_bytes(raw, i)
             if list.len(data) != pair.body.len
                 || assemble_dedicated.body_object_hash(data) != hash {
@@ -332,6 +370,9 @@ fn bind(
         if i < list.len(facts) {
             known = replace(mut facts[i], None)
         }
+        if let Some(mut results) = kept {
+            known = known_facts(mut results, hash)
+        }
         let row = if let Some(take f) = known {
             take f
         } else {
@@ -339,12 +380,8 @@ fn bind(
             let data = read_body(raw, i, mut d)?
             let body = admission.publication.decode_body(data, mut d)?
             let f = body_facts(data, body, mut d)?
-            if list.is_empty(f.constants) && string.contains(f.identity.definition, "%24") {
-                if let Ok(take source) = module_revision(data, body.module, 0) {
-                    if source.definition != f.identity.definition {
-                        map.insert(mut result.revision_sources, i, take source)
-                    }
-                }
+            if let Some(mut results) = kept {
+                keep_facts(mut results, hash, f)
             }
             // Only the decoded table storage dies here. Member and edge charges
             // continue accumulating over the complete recipe.
@@ -354,7 +391,6 @@ fn bind(
         let BodyFacts(
             identity: take id,
             functions: take functions,
-            calls: take calls,
             descriptors: take found,
             adapter,
             external,
@@ -365,8 +401,15 @@ fn bind(
         if start + list.len(constants) != list.len(binding.slots) {
             return Error(admission.publication.Unsupported("slot count"))
         }
+        let mut bound: List[Hash] = []
         for k in start .. list.len(binding.slots) {
-            let _ = constant_value(binding.slots[k], values)?
+            let value = constant_value(binding.slots[k], values)?
+            if let Some(object) = option.copied(map.get(objects, value.claim)) {
+                list.push(mut bound, object)
+            }
+        }
+        if keeping {
+            list.push(mut result.index.contents, body_content(raw, i, hash, bound))
         }
         let key = if !list.is_empty(functions) && functions[0].function == 0 {
             functions[0].identity
@@ -383,7 +426,14 @@ fn bind(
             }
             map.insert(mut result.builtins, clone(builtins[j]), n)
         }
-        for f in functions {
+        for take one in functions {
+            let mut f = take one
+            for target in f.calls {
+                add_caller(target, f.identity, mut result.users)
+            }
+            if let Some(take source) = replace(mut f.source, None) {
+                map.insert(mut result.sources, (i, f.function), take source)
+            }
             add_definition(
                 f.name,
                 f.identity,
@@ -399,9 +449,13 @@ fn bind(
                 ),
                 mut result.index,
             )
-        }
-        for (target, caller) in calls {
-            add_caller(target, caller, mut result.users)
+            if keeping && !map.contains(result.index.origins, f.identity) {
+                map.insert(
+                    mut result.index.origins,
+                    f.identity,
+                    Origin(name: clone(f.name), calls: replace(mut f.calls, [])),
+                )
+            }
         }
         for take row in found {
             list.push(mut result.descriptors, take row)
@@ -536,17 +590,22 @@ pkg fn descriptor_pins(raw: Bodies, c: Closure) -> Result[Map[Hash, Pinned], Str
             continue
         }
         let def = defined(c.index.defs, name, key)?
-        let source = if let Some(id) = map.get(c.revision_sources, def.body) && def.function == 0 {
-            clone(id)
-        } else {
-            revision_source(load(raw, [], c.index, def.body)?, def.function)?
+        let source = map.get(c.sources, (def.body, def.function))
+        let own = match source {
+            Some(id) => member(id),
+            None => key,
         }
-        let revision = if let Some(address) = map.get(c.addresses, member(source)) {
+        let revision = if let Some(address) = map.get(c.addresses, own) {
             code_revision(address)
-        } else if let Some(version) = map.get(c.builtins, source.definition) {
-            builtin_revision(source, version)
         } else {
-            return Error("unbound revision \(source.definition) for \(name)")
+            let id = match source {
+                Some(id) => clone(id),
+                None => revision_source(load(raw, [], c.index, def.body)?, def.function)?,
+            }
+            let Some(version) = map.get(c.builtins, id.definition) else {
+                return Error("unbound revision \(id.definition) for \(name)")
+            }
+            builtin_revision(id, version)
         }
         map.insert(mut pins, key, Pinned(identity: clone(identity), revision: revision))
     }

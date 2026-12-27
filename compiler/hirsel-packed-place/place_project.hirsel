@@ -45,7 +45,7 @@ const ALIGN: u32 = 64
 
 type Hash = Inline[u8, 32]
 
-type InlineKind: key = NoInline | LeafBody | Wrapper
+type InlineKind: key + codec = NoInline | LeafBody | Wrapper
 
 type Def {
     body: u64,
@@ -56,7 +56,7 @@ type Def {
 
 // x86 emits symbolic references. Keep the checked code and only the
 // information needed to resolve its symbols once member order is known.
-type Datum =
+type Datum: codec =
     Literal(u32, Bytes, List[core_direct.Pointee])
     | Descriptor(Hash, Bytes)
     | GuestOffset(u32)
@@ -311,6 +311,7 @@ type Walk {
     leaves: Leaves,
     store: Option[Map[Hash, StoreCalls]],
     launches: bool,
+    kept: Option[Kept],
 }
 
 // The functions `roots` name and every function they reach, sorted by definition path,
@@ -326,7 +327,7 @@ fn reach(
     track_store: bool,
     mut picks: Option[hcompiler.native.RecipeCode],
 ) -> Result[(List[Reached], Uses), String] {
-    let mut walk = walk_from(mut pages, raw, bodies, index, roots, target, track_store)?
+    let mut walk = walk_from(mut pages, raw, bodies, index, roots, target, track_store, None)?
     while !list.is_empty(walk.work) {
         walk_on(mut walk, mut pages, mut raw, bodies, index, refused, target, mut picks)?
     }
@@ -341,6 +342,7 @@ fn walk_from(
     roots: List[(String, Hash)],
     target: Target,
     track_store: bool,
+    take kept: Option[Kept],
 ) -> Result[Walk, String] {
     let store: Option[Map[Hash, StoreCalls]] = if track_store {
         store_code(index)
@@ -387,9 +389,10 @@ fn walk_from(
         seen: take seen,
         out: take out,
         remaining: take remaining,
-        leaves: Leaves(known: map.new(), nested: map.new(), programs: [], ids: map.new()),
+        leaves: Leaves(known: map.new(), nested: map.new()),
         store: take store,
         launches: false,
+        kept: take kept,
     ))
 }
 
@@ -417,6 +420,18 @@ fn walk_on(
         map.insert(mut walk.seen, id, true)
         let waiting = list.len(walk.work)
         let d = defined(index.defs, name, id)?
+        let mut key: Option[Hash] = None
+        let mut again: Option[Again] = None
+        if let Some(mut kept) = walk.kept {
+            key = compiled_key(mut kept, index, refused, id)
+            if let Some(k) = key {
+                again = found_again(mut kept, index, k)
+            }
+        }
+        if let Some(take found) = again {
+            replay(mut walk, mut pages, d, take found)
+            continue
+        }
         let a = load(raw, bodies, index, d.body)?
         if d.body < list.len(raw.rows) {
             walk.remaining[d.body] -= 1
@@ -431,27 +446,13 @@ fn walk_on(
             let g = core_direct.refuse_factory(list.len(b.blocks[0].params.refs), list.len(msg))
             list.push(
                 mut walk.out,
-                encoded(
-                    mut pages,
-                    target,
-                    walk.leaves.programs,
-                    a,
-                    name,
-                    id,
-                    d,
-                    g,
-                    [],
-                    [],
-                    msg,
-                    false,
-                    None,
-                )?,
+                encoded(mut pages, target, [], a, name, id, d, g, [], [], msg, false, None)?,
             )
             continue
         }
         let allow = option.is_none(picks) && d.flags == 0
         let (
-            core_direct.Unit(graph: g, drops: generated, recipes: callbacks, ..),
+            core_direct.Unit(graph: g, drops: generated, recipes: callbacks, programs),
             take prepared,
             take forwarded,
         ) = projected_body(a, name, id, d, raw, index, refused, target, allow, mut walk.leaves)?
@@ -505,7 +506,7 @@ fn walk_on(
                 encoded(
                     mut pages,
                     target,
-                    walk.leaves.programs,
+                    [],
                     a,
                     generated_name(family, key),
                     key,
@@ -518,6 +519,7 @@ fn walk_on(
                     None,
                 )?,
             )
+            keep_generated(mut walk.kept, pages, walk.out[list.len(walk.out) - 1])
         }
         let mut drops: List[(String, Hash)] = []
         for (_, graph) in generated {
@@ -539,7 +541,7 @@ fn walk_on(
                 encoded(
                     mut pages,
                     target,
-                    walk.leaves.programs,
+                    [],
                     a,
                     symbol,
                     key,
@@ -552,7 +554,9 @@ fn walk_on(
                     None,
                 )?,
             )
+            keep_generated(mut walk.kept, pages, walk.out[list.len(walk.out) - 1])
         }
+        let made = list.len(drops)
         for target in forwarded {
             list.push(mut drops, clone(target))
         }
@@ -603,7 +607,7 @@ fn walk_on(
         let row = encoded(
             mut pages,
             target,
-            walk.leaves.programs,
+            programs,
             a,
             name,
             id,
@@ -616,6 +620,24 @@ fn walk_on(
             take prepared,
         )?
         offer_reached(mut picks, pages, a, d, g, row)?
+        if let Some(mut kept) = walk.kept {
+            for (_, own) in list.slice(drops, 0, made) {
+                list.push(mut recipes, own)
+            }
+            if let Some(k) = key {
+                keep_function(
+                    mut kept,
+                    walk.work,
+                    walk.seen,
+                    pages,
+                    index,
+                    k,
+                    row,
+                    recipes,
+                    waiting,
+                )
+            }
+        }
         list.push(mut walk.out, take row)
     }
     Ok(())
@@ -1219,22 +1241,33 @@ fn root_ids(index: Index, roots: List[Root]) -> Result[List[(String, Hash)], Str
     Ok(take ids)
 }
 
-// As `project_with`, and calls `worked` after every few functions it compiles.
+// As `project_with`, and calls `worked` after every few functions it compiles. `kept` holds what
+// earlier packs compiled; with the image comes what the next pack can use.
 fn project_reporting(
     take source: Bodies,
     bodies: List[Admitted],
     index: Index,
     roots: List[Root],
     take mode: ProjectionMode,
+    take kept: Option[Kept],
     worked: scoped fn() waits,
-) -> Result[hirsel_mod.Image, String] waits {
+) -> Result[(hirsel_mod.Image, Bytes), String] waits {
     let rooted_ids = root_ids(index, roots)?
     let starts = projection_starts(rooted_ids, mode)
     let target = projection_target(mode)
     let mut raw = take source
     let mut pages: List[Page] = []
     let mut picks: Option[hcompiler.native.RecipeCode] = None
-    let mut walk = walk_from(mut pages, raw, bodies, index, starts, target, tracks_store(mode))?
+    let mut walk = walk_from(
+        mut pages,
+        raw,
+        bodies,
+        index,
+        starts,
+        target,
+        tracks_store(mode),
+        take kept,
+    )?
     while !list.is_empty(walk.work) {
         walk_on(
             mut walk,
@@ -1247,6 +1280,10 @@ fn project_reporting(
             mut picks,
         )?
         worked()
+    }
+    let next = match replace(mut walk.kept, None) {
+        Some(take results) => kept_bytes(take results),
+        None => [],
     }
     let (take reached, uses) = walked(take walk)
     let PackedImage(
@@ -1265,7 +1302,7 @@ fn project_reporting(
     )? else {
         return Error("expected packed module image")
     }
-    Ok(take image)
+    Ok((take image, take next))
 }
 
 fn project_link(
@@ -1579,6 +1616,8 @@ type Leaf {
     body: hcompiler.ir.Body,
     first: u64,
     drops: List[(u32, hcompiler.ir.Body)],
+    // The Show programs of its failures, which `body` reads as a unit's graph reads its own.
+    programs: List[Bytes],
 }
 
 // Which callees a body absorbs. A wrapper absorbs less than the caller it is prepared for, so
@@ -1590,44 +1629,31 @@ type Leaves {
     known: Map[Hash, Option[Leaf]],
     // Wrappers that have absorbed other wrappers.
     nested: Map[Hash, Option[Leaf]],
-    // The Show programs of failures, each once.
-    programs: List[Bytes],
-    ids: Map[Bytes, u32],
 }
 
-// Function `d` of `a` as a native graph that reads its Show programs by their number in
-// `leaves`, as every body that a leaf is spliced into does.
-fn translated(
-    a: Admitted,
-    d: Def,
-    sites: core_direct.FunctionSites,
-    mut leaves: Leaves,
-) -> Result[core_direct.Unit, String] {
-    let mut unit = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
+// The graph of `leaf` with its Show programs numbered among `programs`, which gains those it lacks.
+fn renumbered(leaf: Leaf, mut programs: List[Bytes]) -> hcompiler.ir.Body {
     let mut ids: List[u32] = []
-    for take program in replace(mut unit.programs, []) {
-        let id = if let Some(id) = map.get(leaves.ids, program) {
-            id
-        } else {
-            let id: u32 = int.narrow(list.len(leaves.programs))
-            map.insert(mut leaves.ids, clone(program), id)
-            list.push(mut leaves.programs, take program)
-            id
+    for program in leaf.programs {
+        let mut at = 0u64
+        while at < list.len(programs) && programs[at] != program {
+            at += 1
         }
-        list.push(mut ids, id)
+        if at == list.len(programs) {
+            list.push(mut programs, clone(program))
+        }
+        list.push(mut ids, int.narrow(at))
     }
-    if !list.is_empty(ids) {
-        for i in 0u64 .. list.len(unit.graph.addresses) {
-            let hcompiler.ir.DataBase(k) = unit.graph.addresses[i].base else {
-                continue
-            }
-            if let Some(local) = program_index(k, list.len(ids)) {
-                let shared = hcompiler.lower.SHARED_DATA + ids[local]
-                unit.graph.addresses[i].base = hcompiler.ir.DataBase(shared)
-            }
+    let mut g = clone(leaf.body)
+    for i in 0u64 .. list.len(g.addresses) {
+        let hcompiler.ir.DataBase(k) = g.addresses[i].base else {
+            continue
+        }
+        if let Some(own) = program_index(k, list.len(ids)) {
+            g.addresses[i].base = hcompiler.ir.DataBase(hcompiler.lower.SHARED_DATA + ids[own])
         }
     }
-    Ok(take unit)
+    g
 }
 
 // The Show program that data reference `k` names, of `n`.
@@ -1649,11 +1675,18 @@ fn wrapper_leaf(
     a: Admitted,
     g: hcompiler.ir.Body,
     drops: List[(u32, hcompiler.ir.Body)],
+    programs: List[Bytes],
     extra: List[(String, Hash)],
 ) -> Option[Leaf] {
     let first = list.len(a.module.functions)
     if hcompiler.lower.recipe_leaf(g, first, list.len(drops)) {
-        return Some(Leaf(forward: [], body: clone(g), first: first, drops: clone(drops)))
+        return Some(Leaf(
+            forward: [],
+            body: clone(g),
+            first: first,
+            drops: clone(drops),
+            programs: clone(programs),
+        ))
     }
     // All direct rows have to name members here. The other leaf form
     // accepts only generated cleanup indices, never a mixture of the two.
@@ -1674,7 +1707,7 @@ fn wrapper_leaf(
         }
         list.push(mut next, (k, take name, id))
     }
-    Some(Leaf(forward: take next, body: clone(g), first: 0, drops: []))
+    Some(Leaf(forward: take next, body: clone(g), first: 0, drops: [], programs: clone(programs)))
 }
 
 // reach releases the raw body once its last definition is visited. Cache
@@ -1685,7 +1718,13 @@ fn remember_leaf(mut leaves: Leaves, id: Hash, first: u64, unit: core_direct.Uni
     }
     let leaf = if list.is_empty(unit.recipes)
         && hcompiler.lower.recipe_leaf(unit.graph, first, list.len(unit.drops)) {
-        Some(Leaf(forward: [], body: clone(unit.graph), first: first, drops: clone(unit.drops)))
+        Some(Leaf(
+            forward: [],
+            body: clone(unit.graph),
+            first: first,
+            drops: clone(unit.drops),
+            programs: clone(unit.programs),
+        ))
     } else {
         None
     }
@@ -1703,7 +1742,7 @@ fn remember_wrapper(
         return
     }
     let leaf = if list.is_empty(unit.recipes) {
-        wrapper_leaf(a, unit.graph, unit.drops, extra)
+        wrapper_leaf(a, unit.graph, unit.drops, unit.programs, extra)
     } else {
         None
     }
@@ -1727,7 +1766,7 @@ fn projected_body(
         map.insert(mut leaves.known, id, take leaf)
     }
     let sites = caller_sites(a, raw, index.defs, d)?
-    let mut unit = translated(a, d, sites, mut leaves)?
+    let mut unit = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
     let mut extra: List[(String, Hash)] = []
     if allow
         && d.inline != LeafBody
@@ -1739,6 +1778,7 @@ fn projected_body(
             refused,
             mut leaves,
             mut unit.drops,
+            mut unit.programs,
             if d.inline == Wrapper {
                 Wrappers
             } else {
@@ -1758,9 +1798,11 @@ fn projected_body(
                     return Ok((take unit, Some(take code), take extra))
                 }
             }
+        } else if d.inline == Wrapper && !map.contains(leaves.nested, id) {
+            map.insert(mut leaves.nested, id, None)
         }
         // An expanded frame or graph may exceed a limit the original caller met.
-        unit = translated(a, d, sites, mut leaves)?
+        unit = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
     }
     let written = replace(mut unit.graph, hcompiler.ir.empty())
     unit.graph = passed(name, take written)?
@@ -1788,13 +1830,14 @@ fn small_leaf(
         graph: take g,
         drops: take drops,
         recipes,
-        ..,
-    ) = translated(a, d, sites, mut leaves)?
+        programs: take shown,
+    ) = core_direct.unit_with_sites(a.raw, a.module, a.placements, d.function, sites)?
     if !list.is_empty(recipes) {
         return Ok(None)
     }
     let mut body = take g
     let mut generated = take drops
+    let mut programs = take shown
     if d.inline == Wrapper {
         let mut extra: List[(String, Hash)] = []
         if !splice_calls(
@@ -1805,23 +1848,30 @@ fn small_leaf(
             refused,
             mut leaves,
             mut generated,
+            mut programs,
             absorb,
             mut extra,
         )? {
             let g = passed(name, take body)?
-            return Ok(wrapper_leaf(a, g, generated, []))
+            return Ok(wrapper_leaf(a, g, generated, programs, []))
         }
         let Ok(take settled) = hcompiler.lower.settle_recipe(take body, true) else {
             return Ok(None)
         }
-        return Ok(wrapper_leaf(a, settled, generated, extra))
+        return Ok(wrapper_leaf(a, settled, generated, programs, extra))
     }
     let leaf = passed(name, take body)?
     let first = list.len(a.module.functions)
     if !hcompiler.lower.recipe_leaf(leaf, first, list.len(generated)) {
         return Ok(None)
     }
-    Ok(Some(Leaf(forward: [], body: take leaf, first: first, drops: take generated)))
+    Ok(Some(Leaf(
+        forward: [],
+        body: take leaf,
+        first: first,
+        drops: take generated,
+        programs: take programs,
+    )))
 }
 
 fn splice_calls(
@@ -1832,6 +1882,7 @@ fn splice_calls(
     refused: Map[Hash, Bytes],
     mut leaves: Leaves,
     mut generated: List[(u32, hcompiler.ir.Body)],
+    mut programs: List[Bytes],
     absorb: Absorb,
     mut extra: List[(String, Hash)],
 ) -> Result[bool, String] {
@@ -1932,9 +1983,13 @@ fn splice_calls(
             }
             let drops = list.len(a.module.functions) + list.len(generated)
             let at = list.len(b.calls)
-            if let Some(
-                after,
-            ) = hcompiler.lower.splice_leaf(mut b, block, k, g, leaf.first, drops) {
+            let spliced = if list.is_empty(leaf.programs) {
+                hcompiler.lower.splice_leaf(mut b, block, k, g, leaf.first, drops)
+            } else {
+                let own = renumbered(leaf, mut programs)
+                hcompiler.lower.splice_leaf(mut b, block, k, own, leaf.first, drops)
+            }
+            if let Some(after) = spliced {
                 for (offset, name, key) in leaf.forward {
                     list.push(mut pending, at + offset)
                     list.push(mut extra, (clone(name), key))

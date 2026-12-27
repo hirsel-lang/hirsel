@@ -80,6 +80,9 @@ fn progress_count(line: String) -> Option[u64] {
 
 const PACKED_ERROR_BYTES: u64 = 8192
 
+// An image, the compiled functions for the next one, and the record that names them.
+const PACKED_REPLY_BYTES: u64 = 268436480 + packed.place_project.KEPT_LIMIT
+
 // What the packed compiler says on its error stream: reports of completed work, and the text
 // that explains a failure.
 type PackedErrors {
@@ -143,7 +146,7 @@ fn packed_output(
         }
         match channel.receive_until(from, At(clock, wake)) {
             Ok(Output(take chunk)) => {
-                if list.len(chunk) > 268436480 - list.len(reply) {
+                if list.len(chunk) > PACKED_REPLY_BYTES - list.len(reply) {
                     return Error("packed compiler reply too large")
                 }
                 list.append(mut reply, chunk)
@@ -178,29 +181,16 @@ fn packed_output(
     Ok((take reply, take text))
 }
 
-// Encodes a `packed_wire.PackedRequestHeader` with trailing framed `bodies`. The bodies
-// fill a large part of this worker's memory, so each is copied once into a buffer that never grows.
-fn framed_request(
-    header: packed.packed_wire.PackedRequestHeader,
-    sizes: List[u64],
-    body: scoped fn(u64) -> Result[Bytes, String],
-) -> Result[Bytes, String] {
-    packed.packed_wire.encode_packed_request_streamed(header, sizes, body)
-}
-
 fn packed_request(
     c: admission.publication.Candidate,
     r: Ready,
     toolchain: Hash,
     compiler: Hash,
-) -> Result[Bytes, String] waits {
-    let mut d = admission.publication.debit(publication_limits(), r.root)
-    let mut unpacked: Option[(u64, admission.publication.Pack)] = None
-    let mut sizes: List[u64] = []
-    for pair in c.recipe.bodies {
-        list.push(mut sizes, pair.body.len)
-    }
-    let header = packed.packed_wire.PackedRequestHeader(
+    take kept: Bytes,
+) -> Result[Bytes, String] {
+    packed
+        .packed_wire
+        .encode_packed_request(packed.packed_wire.PackedRequest(
         recipe: r.root,
         recipe_len: r.size,
         decoded_bytes: DECODED,
@@ -209,44 +199,8 @@ fn packed_request(
         compiler,
         coreir: r.root,
         limits: packed_limits(),
-        source: packed.packed_wire.ClosureBundle(bundle(c, r.root)),
-    )
-    framed_request(
-        header,
-        sizes,
-        scoped fn(i: u64) -> Result[Bytes, String] {
-            let pair = view c.recipe.bodies[i]
-            if pair.pack == 0 {
-                let raw = admission.publication.member(c, 0, pair.body)
-                    ?=> |e| admission.publication.publication_error(e)
-                return Ok(clone(raw))
-            }
-            let current = match view unpacked {
-                Some((id, _)) => id,
-                None => 0u64
-            }
-            if current != pair.pack {
-                unpacked = None
-                let obj = view c.recipe.packs[pair.pack - 1]
-                let data = admission.publication.member(c, 0, obj)
-                    ?=> |e| admission.publication.publication_error(e)
-                let raw = admission.publication.inflate_pack(data, obj.hash, mut d)
-                    ?=> |e| admission.publication.publication_error(e)
-                let pack = admission.publication.decode_pack(take raw, mut d)
-                    ?=> |e| admission.publication.publication_error(e)
-                unpacked = Some((pair.pack, take pack))
-            }
-            let Some((_, pack)) = view unpacked else {
-                return Error("missing recipe pack")
-            }
-            let at = admission.publication.pack_entry(pack, pair.body.hash)
-                ?=> |e| admission.publication.publication_error(e)
-            Ok(
-                admission.publication.unpack_body(pack, at, pair.body, mut d)
-                    ?=> |e| admission.publication.publication_error(e),
-            )
-        },
-    )
+        source: packed.packed_wire.ClosureBundle(frame: bundle(c, r.root), kept: take kept),
+    ))
 }
 
 fn packed_limits() -> packed.packed_wire.Limits {
@@ -561,7 +515,13 @@ fn packed_image(
     let Some(release) = view seen.held else {
         return Error("the release is gone")
     }
-    let input = packed_request(release.candidate, r, packed_toolchain(ctx), ctx.packed_compiler)?
+    let input = packed_request(
+        release.candidate,
+        r,
+        packed_toolchain(ctx),
+        ctx.packed_compiler,
+        kept_functions(ctx.root),
+    )?
     let raw = ctx.packed(
         mut w,
         Some(attempt),
@@ -577,6 +537,7 @@ fn packed_image(
             module,
             record: take record,
             record_identity,
+            kept: take functions,
             hmod: take hmod,
         ) => {
             let expected = packed.hirsel_mod.packed_record(
@@ -602,6 +563,9 @@ fn packed_image(
                 || image.header.target != packed.hirsel_mod.X86_64Linux
                 || !packed.hirsel_mod.is_packed(image.header.codegen) {
                 return Error("packed image has the wrong serving ABI")
+            }
+            if !list.is_empty(functions) {
+                keep_functions(ctx, functions)
             }
             Ok((record_identity, module, take record, take hmod))
         },

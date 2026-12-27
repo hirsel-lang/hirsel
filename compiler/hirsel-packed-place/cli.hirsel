@@ -13,7 +13,7 @@ pub type Limits = packed_wire.Limits
 
 pub type Root = packed_wire.Root
 
-pub type PackedRequestHeader = packed_wire.PackedRequestHeader
+pub type PackedRequest = packed_wire.PackedRequest
 
 pub type PackedReply = packed_wire.PackedReply
 
@@ -84,11 +84,11 @@ fn admitted(
 }
 
 fn framed_projection(
-    r: packed_wire.PackedRequestHeader,
+    r: packed_wire.PackedRequest,
     take data: Bytes,
-    take bodies: place_project.Bodies,
+    take kept: Bytes,
     progress: Progress,
-) -> Result[hirsel_mod.Image, String] waits {
+) -> Result[(hirsel_mod.Image, Bytes), String] waits {
     let t = place_project.Toolchain(policy: r.policy, compiler: r.compiler, coreir: r.coreir)
     if r.decoded_bytes > r.limits.decoded_bytes {
         return Error("admitted debit exceeds decode limit")
@@ -96,27 +96,28 @@ fn framed_projection(
     let mut d = admission.publication.debit(limits(r.limits), r.recipe)
     let candidate = admission.publication.decode_recipe_bundle(take data, mut d)
         ?=> |f| admit_serving.fault_text(f)
-    let closure = place_project.bind_closure(candidate, bodies, r.recipe_len, [], mut d)
-        ?=> |f| admit_serving.fault_text(f)
-    progress()
-    let mut bodies = take bodies
-    assemble_dedicated.bundle_annexes(candidate, mut bodies, progress, mut d)
+    let bodies = assemble_dedicated.bundle_bodies(candidate, progress, mut d)
         ?=> |e| assemble_dedicated.error_text(e)
     progress()
-    let image = place_project.from_closure(
+    let mut results = Some(place_project.open_kept(r.toolchain, take kept))
+    let closure = place_project.bind_closure(candidate, bodies, r.recipe_len, mut results, mut d)
+        ?=> |f| admit_serving.fault_text(f)
+    progress()
+    let done = place_project.from_closure(
         take candidate,
         take bodies,
         take closure,
         t,
+        take results,
         progress,
         mut d,
     )?
     progress()
-    Ok(take image)
+    Ok(take done)
 }
 
 fn projected(
-    r: packed_wire.PackedRequestHeader,
+    r: packed_wire.PackedRequest,
     bodies: List[Bytes],
     roots_in: List[packed_wire.Root],
     progress: Progress,
@@ -142,10 +143,10 @@ fn projected(
 }
 
 fn assembled(
-    r: packed_wire.PackedRequestHeader,
-    take projection: Result[hirsel_mod.Image, String],
+    r: packed_wire.PackedRequest,
+    take projection: Result[(hirsel_mod.Image, Bytes), String],
 ) -> Result[packed_wire.PackedReply, String] {
-    let image = (take projection)?
+    let (take image, take kept) = (take projection)?
     let hirsel_mod.Written(raw: take raw, digest) = hirsel_mod.encode_owned(take image)?
     let record = hirsel_mod.packed_record(
         r.recipe,
@@ -160,43 +161,43 @@ fn assembled(
         module: digest,
         record: clone(record.raw),
         record_identity: record.identity,
+        kept: take kept,
         hmod: take raw,
     ))
 }
 
-// The packed module of the request's explicit roots, or why it is not assembled;
-// offline, only whether it is.
+// The packed module the request asks for, or why it is not assembled; offline, only whether it is.
 pub fn assemble_packed(
-    r: packed_wire.PackedRequestHeader,
-    bodies: List[Bytes],
+    take r: packed_wire.PackedRequest,
     offline: bool,
 ) -> packed_wire.PackedReply waits {
-    assemble_packed_with(r, bodies, offline, scoped fn() waits {})
+    assemble_packed_with(take r, offline, scoped fn() waits {})
 }
 
 fn assemble_packed_with(
-    r: packed_wire.PackedRequestHeader,
-    bodies: List[Bytes],
+    take request: packed_wire.PackedRequest,
     offline: bool,
     progress: Progress,
 ) -> packed_wire.PackedReply waits {
-    let projection = match view r.source {
-        packed_wire.ExplicitRoots(roots) => projected(r, bodies, clone(roots), progress),
-        packed_wire.ClosureBundle(frame) => {
-            let mut indexed = place_project.empty_bodies()
-            for b in bodies {
-                place_project.add_body(mut indexed, b)
-            }
-            framed_projection(r, clone(frame), take indexed, progress)
+    let mut r = take request
+    let source = replace(mut r.source, packed_wire.ClosureBundle(frame: [], kept: []))
+    let projection = match take source {
+        packed_wire.ExplicitRoots(roots, bodies) => match projected(r, bodies, roots, progress) {
+            Ok(take image) => Ok((take image, [])),
+            Error(take why) => Error(take why),
         },
+        packed_wire.ClosureBundle(
+            take frame,
+            take kept,
+        ) => framed_projection(r, take frame, take kept, progress),
     }
     packed_reply(r, offline, take projection)
 }
 
 fn packed_reply(
-    r: packed_wire.PackedRequestHeader,
+    r: packed_wire.PackedRequest,
     offline: bool,
-    take projection: Result[hirsel_mod.Image, String],
+    take projection: Result[(hirsel_mod.Image, Bytes), String],
 ) -> packed_wire.PackedReply {
     match assembled(r, take projection) {
         Ok(_) if offline => packed_wire.Proved(toolchain: r.toolchain),
@@ -548,54 +549,23 @@ fn refuse(err: Stderr, why: String) -> Result[(), Exit] waits {
     Error(Exit(status: 2))
 }
 
-type DecodedPackedInput =
-    Explicit(List[Bytes], List[packed_wire.Root])
-    | Framed(Bytes, place_project.Bodies)
-
-// Index the encoded bodies in place. A framed request transfers its backing
-// directly to the projection without copying the bodies.
-fn packed_input(
-    take request: Bytes,
-) -> Result[(packed_wire.PackedRequestHeader, DecodedPackedInput), String] {
-    let (take header, take rows, live) = packed_wire.decode_packed_request_spans(request)?
-    match view header.source {
-        packed_wire.ExplicitRoots(roots) => {
-            let mut bodies: List[Bytes] = list.with_capacity(list.len(rows))
-            for (lo, hi) in rows {
-                list.push(mut bodies, clone(list.slice(request, lo, hi)))
-            }
-            let roots_copy = clone(roots)
-            Ok((take header, Explicit(take bodies, take roots_copy)))
-        },
-        packed_wire.ClosureBundle(frame) => {
-            let frame_copy = clone(frame)
-            let bodies = place_project.resident_bodies(take request, take rows, live)
-            Ok((take header, Framed(take frame_copy, take bodies)))
-        },
-    }
-}
-
 fn reply_parts_with_progress(
     command: packed_wire.Command,
     take request: Bytes,
     progress: Progress,
-) -> Result[(Bytes, Bytes), String] waits {
+) -> Result[List[Bytes], String] waits {
     let mut out: Bytes = list.new()
     match command {
-        packed_wire.LateLoad => return Ok((late_load_wire(request)?, [])),
-        packed_wire.LinkClosure => return Ok((link_closure_wire(request)?, [])),
+        packed_wire.LateLoad => return Ok([late_load_wire(request)?]),
+        packed_wire.LinkClosure => return Ok([link_closure_wire(request)?]),
         packed_wire.AssemblePacked(offline_pack7: offline) => {
-            let (r, take decoded) = packed_input(take request)?
-            let projection = match take decoded {
-                Framed(
-                    take data,
-                    take bodies,
-                ) => framed_projection(r, take data, take bodies, progress),
-                Explicit(take bodies, take roots) => projected(r, bodies, roots, progress),
-            }
-            return packed_wire.encode_packed_reply_parts(packed_reply(r, offline, take projection))
+            let c: std.codec.Codec[packed_wire.PackedRequest] = std.codec.of()
+            let r = std.codec.decode(c, request) ?=> |_| "malformed assemble-packed request"
+            drop(take request)
+            return packed_wire
+                .encode_packed_reply_parts(assemble_packed_with(take r, offline, progress))
         },
-        packed_wire.AdmitServing => return Ok((admit_wire(request)?, [])),
+        packed_wire.AdmitServing => return Ok([admit_wire(request)?]),
         packed_wire.DescribePacked(preview: false) => {
             let c: std.codec.Codec[packed_wire.DescribePackedRequest] = std.codec.of()
             let r = std.codec.decode(c, request) ?=> |_| "malformed describe-packed request"
@@ -638,13 +608,13 @@ fn reply_parts_with_progress(
                 ?=> |_| "unencodable assemble-dedicated reply"
         },
     }
-    Ok((take out, []))
+    Ok([take out])
 }
 
 fn reply_parts(
     command: packed_wire.Command,
     take request: Bytes,
-) -> Result[(Bytes, Bytes), String] waits {
+) -> Result[List[Bytes], String] waits {
     reply_parts_with_progress(command, take request, scoped fn() waits {})
 }
 
@@ -667,17 +637,14 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Ex
         let _ = stderr.write(err, "hirsel-progress packed \(worked)\n")
     }
     match reply_parts_with_progress(command, take request, progress) {
-        Ok((header, payload)) => {
-            stdout.write_bytes(out, header) ?=> |_| Exit(status: 2)
-            let mut at = 0u64
-            while at < list.len(payload) {
-                let end = if list.len(payload) - at > 65536 {
-                    at + 65536
-                } else {
-                    list.len(payload)
+        Ok(parts) => {
+            for part in parts {
+                let mut at = 0u64
+                while at < list.len(part) {
+                    let end = order.min(at + 65536, list.len(part))
+                    stdout.write_bytes(out, list.slice(part, at, end)) ?=> |_| Exit(status: 2)
+                    at = end
                 }
-                stdout.write_bytes(out, list.slice(payload, at, end)) ?=> |_| Exit(status: 2)
-                at = end
             }
             Ok(())
         },

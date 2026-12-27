@@ -1,0 +1,470 @@
+// What one pack leaves for the next: the facts binding read from each body, and the code each
+// function compiled to. Every record is found by a digest of all that its content depends on,
+// so using one gives the bytes that compiling again would. The store counts for nothing under
+// another toolchain, or when any byte of it changed.
+const KEPT_HEAD: u64 = 64
+
+pub const KEPT_LIMIT: u64 = 134217728
+
+const KEPT_FACTS: u8 = 0
+
+const KEPT_CODE: u8 = 1
+
+const KEPT_GENERATED: u8 = 2
+
+type KeptKey = (u8, Hash)
+
+pkg type Kept {
+    toolchain: Hash,
+    old: Bytes,
+    spans: Map[KeptKey, (u64, u64)],
+    out: Bytes,
+    written: Map[KeptKey, bool],
+    fresh: bool,
+    // The record of each generated function the walk has met.
+    generated: Map[Hash, Hash],
+    keys: Map[(Hash, Absorb), Option[Hash]],
+}
+
+type KeptRow: codec {
+    name: String,
+    identity: Hash,
+    text: Bytes,
+    patches: List[Patch],
+    data: List[(u32, Datum)],
+    descriptor: Bytes,
+}
+
+type KeptCode: codec {
+    row: KeptRow,
+    // The callbacks and cleanups made with it, each with its record.
+    generated: List[(Hash, Hash)],
+    // The functions it leads the walk to, in order.
+    next: List[Hash],
+}
+
+// What the code of a function was compiled from, besides its body.
+type Origin {
+    name: String,
+    calls: List[Hash],
+}
+
+pkg fn open_kept(toolchain: Hash, take old: Bytes) -> Kept {
+    let mut spans: Map[KeptKey, (u64, u64)] = map.new()
+    let mut data = take old
+    if list.len(data) < KEPT_HEAD
+        || list.slice(data, 0, 32) != wide(toolchain)
+        || list.slice(data, 32, KEPT_HEAD)
+            != wide(std.sha256.hash(list.slice(data, KEPT_HEAD, list.len(data)))) {
+        data = []
+    }
+    let mut at = KEPT_HEAD
+    while let Some((key, from, to)) = kept_record(data, at) {
+        map.insert(mut spans, key, (from, to))
+        at = to
+    }
+    let mut out: Bytes = list.with_capacity(list.len(data))
+    list.fill(mut out, KEPT_HEAD, 0u8)
+    Kept(
+        toolchain: toolchain,
+        old: take data,
+        spans: take spans,
+        out: take out,
+        written: map.new(),
+        fresh: false,
+        generated: map.new(),
+        keys: map.new(),
+    )
+}
+
+// The key of the record at `at`, and where its content is.
+fn kept_record(data: Bytes, at: u64) -> Option[(KeptKey, u64, u64)] {
+    if at + 37 > list.len(data) {
+        return None
+    }
+    let mut key: Hash = [0; 32]
+    for i in 0u64 .. 32 {
+        key[i] = data[at + 1 + i]
+    }
+    let len: u32 = list.word_le(data, at + 33)
+    let from = at + 37
+    let to = from + int.widen(len)
+    if to > list.len(data) {
+        return None
+    }
+    Some(((data[at], key), from, to))
+}
+
+// The store for the next pack: what this one used, then what else fits. Empty when the store
+// it was opened from holds everything already.
+fn kept_bytes(take results: Kept) -> Bytes {
+    let mut kept = take results
+    if !kept.fresh {
+        return []
+    }
+    let old = replace(mut kept.old, [])
+    let mut at = KEPT_HEAD
+    while let Some((key, from, to)) = kept_record(old, at) {
+        if !map.contains(kept.written, key) {
+            kept_append(mut kept, key, list.slice(old, from, to))
+        }
+        at = to
+    }
+    let digest = std.sha256.hash(list.slice(kept.out, KEPT_HEAD, list.len(kept.out)))
+    list.copy_from_slice(mut kept.out, 0, wide(kept.toolchain))
+    list.copy_from_slice(mut kept.out, 32, wide(digest))
+    replace(mut kept.out, [])
+}
+
+fn kept_append(mut kept: Kept, key: KeptKey, content: Bytes) {
+    if list.len(kept.out) + list.len(content) + 37 > KEPT_LIMIT {
+        return
+    }
+    let Some(len): Option[u32] = int.try_narrow(list.len(content)) else {
+        return
+    }
+    map.insert(mut kept.written, key, true)
+    list.push(mut kept.out, key.0)
+    list.append(mut kept.out, wide(key.1))
+    list.put_word_le(mut kept.out, len)
+    list.append(mut kept.out, content)
+}
+
+fn kept_value[T](kept: Kept, key: KeptKey, c: std.codec.Codec[T]) -> Option[T] {
+    let Some((from, to)) = option.copied(map.get(kept.spans, key)) else {
+        return None
+    }
+    match std.codec.decode(c, list.slice(kept.old, from, to)) {
+        Ok(take value) => Some(take value),
+        Error(_) => None,
+    }
+}
+
+// Takes a record of the old store into the new one.
+fn kept_again(mut kept: Kept, key: KeptKey) {
+    if map.contains(kept.written, key) {
+        return
+    }
+    let Some((from, to)) = option.copied(map.get(kept.spans, key)) else {
+        return
+    }
+    let content = clone(list.slice(kept.old, from, to))
+    kept_append(mut kept, key, content)
+}
+
+fn keep_new(mut kept: Kept, key: KeptKey, content: Bytes) {
+    if map.contains(kept.written, key) {
+        return
+    }
+    if map.contains(kept.spans, key) {
+        kept_again(mut kept, key)
+        return
+    }
+    kept.fresh = true
+    kept_append(mut kept, key, content)
+}
+
+fn known_facts(mut kept: Kept, body: Hash) -> Option[BodyFacts] {
+    let facts: Option[BodyFacts] = kept_value(kept, (KEPT_FACTS, body), std.codec.of())
+    if option.is_some(facts) {
+        kept_again(mut kept, (KEPT_FACTS, body))
+    }
+    facts
+}
+
+fn keep_facts(mut kept: Kept, body: Hash, facts: BodyFacts) {
+    let mut content: Bytes = []
+    if result.is_ok(std.codec.encode(std.codec.of(), mut content, facts)) {
+        keep_new(mut kept, (KEPT_FACTS, body), content)
+    }
+}
+
+// What the code of a body's functions is compiled from: its bytes, the values its constants are
+// bound to, and what its failures print. None when that can't be told.
+fn body_content(raw: Bodies, i: u64, body: Hash, values: List[Hash]) -> Option[Hash] {
+    if raw.sites.count != 0 || i >= list.len(raw.annex_rows) {
+        return None
+    }
+    let shown = shown_digest(annex_bytes(raw, i))?
+    let mut state = hirsel_mod.framed(b"hirsel.packed.body.v1")
+    add_part(mut state, wide(body))
+    add_part(mut state, wide(shown))
+    for value in values {
+        add_part(mut state, wide(value))
+    }
+    Some(std.sha256.finish(state))
+}
+
+// Where the functions of an annex are in its source is not in the code of a pack, so an edit
+// that only moves them leaves this alone.
+fn shown_digest(ann: Bytes) -> Option[Hash] {
+    let mut at = 0u64
+    let _ = read_annex_files(ann, mut at, "")?
+    if at >= list.len(ann) {
+        return None
+    }
+    let mut data: Bytes = []
+    let rows = at
+    let _ = shown_spans(ann, mut at)
+    list.append(mut data, list.slice(ann, rows, at))
+    let count = at
+    let functions = core_direct.leb(ann, mut at)
+    list.append(mut data, list.slice(ann, count, at))
+    for _ in 0u64 .. functions {
+        if at >= list.len(ann) {
+            return None
+        }
+        let has = ann[at]
+        at += 1
+        list.push(mut data, has)
+        if has == 0 {
+            continue
+        }
+        for _ in 0u64 .. 2 {
+            let from = at
+            let mut end = at
+            if from >= list.len(ann) {
+                return None
+            }
+            let _ = core_direct.leb(ann, mut end)
+            list.append(mut data, list.slice(ann, from, end))
+            if !skip_site_vec(ann, mut at) {
+                return None
+            }
+        }
+        if at >= list.len(ann) {
+            return None
+        }
+        let uses = at
+        let _ = shown_uses(ann, mut at)
+        list.append(mut data, list.slice(ann, uses, at))
+    }
+    Some(std.sha256.hash(data))
+}
+
+// The key of the code of function `id`, or None when it is always compiled.
+fn compiled_key(mut kept: Kept, index: Index, refused: Map[Hash, Bytes], id: Hash) -> Option[Hash] {
+    let absorb = match map.get(index.defs, id)?.inline {
+        LeafBody => Plain,
+        Wrapper => Wrappers,
+        NoInline => Nested,
+    }
+    absorbed_key(mut kept, index, refused, id, absorb)
+}
+
+// `splice_calls` puts the bodies of small callees in their caller, so the key of a function
+// covers each callee it may absorb, to the depth that one is absorbed.
+fn absorbed_key(
+    mut kept: Kept,
+    index: Index,
+    refused: Map[Hash, Bytes],
+    id: Hash,
+    absorb: Absorb,
+) -> Option[Hash] {
+    if let Some(found) = option.copied(map.get(kept.keys, (id, absorb))) {
+        return found
+    }
+    let key = new_absorbed_key(mut kept, index, refused, id, absorb)
+    map.insert(mut kept.keys, (id, absorb), key)
+    key
+}
+
+fn new_absorbed_key(
+    mut kept: Kept,
+    index: Index,
+    refused: Map[Hash, Bytes],
+    id: Hash,
+    absorb: Absorb,
+) -> Option[Hash] {
+    if map.contains(refused, id) {
+        return None
+    }
+    let d = map.get(index.defs, id)?
+    let origin = map.get(index.origins, id)?
+    if d.body >= list.len(index.contents) {
+        return None
+    }
+    let content = index.contents[d.body]?
+    let mut state = hirsel_mod.framed(b"hirsel.packed.function.v1")
+    add_part(
+        mut state,
+        match absorb {
+            Plain => b"plain",
+            Wrappers => b"wrappers",
+            Nested => b"nested",
+        },
+    )
+    add_part(mut state, wide(content))
+    let mut ordinal: Bytes = []
+    list.put_word_le(mut ordinal, d.function)
+    add_part(mut state, ordinal)
+    for callee in origin.calls {
+        let Some(c) = map.get(index.defs, callee) else {
+            continue
+        }
+        if c.inline == NoInline
+            || (absorb == Plain && c.inline == Wrapper)
+            || map.contains(refused, callee) {
+            continue
+        }
+        let named = map.get(index.named, map.get(index.origins, callee)?.name)?
+        if list.len(named) != 1 {
+            continue
+        }
+        let depth = if absorb == Nested && c.inline == Wrapper {
+            Wrappers
+        } else {
+            Plain
+        }
+        let part = absorbed_key(mut kept, index, refused, callee, depth)?
+        add_part(mut state, wide(callee))
+        add_part(mut state, wide(part))
+    }
+    Some(std.sha256.finish(state))
+}
+
+fn kept_row(pages: List[Page], r: Reached) -> KeptRow {
+    let page = view pages[r.code.page]
+    KeptRow(
+        name: clone(r.name),
+        identity: r.identity,
+        text: clone(list.slice(page.text, r.code.start, r.code.start + r.code.length)),
+        patches: clone(list.slice(page.patches, r.code.first, r.code.end)),
+        data: clone(r.data),
+        descriptor: clone(r.descriptor),
+    )
+}
+
+fn placed_row(mut pages: List[Page], take row: KeptRow, d: Def) -> Reached {
+    let KeptRow(
+        name: take name,
+        identity,
+        text: take text,
+        patches: take patches,
+        data: take data,
+        descriptor: take descriptor,
+    ) = take row
+    let len = list.len(text)
+    let page = page_for(mut pages, len)
+    let start = list.len(pages[page].text)
+    let first = list.len(pages[page].patches)
+    list.append(mut pages[page].text, text)
+    list.append(mut pages[page].patches, patches)
+    Reached(
+        name: take name,
+        identity: identity,
+        def: clone(d),
+        code: Code(
+            page: page,
+            start: start,
+            length: len,
+            first: first,
+            end: list.len(pages[page].patches),
+        ),
+        data: take data,
+        descriptor: take descriptor,
+    )
+}
+
+// Records a generated function the walk compiled.
+fn keep_generated(mut kept: Option[Kept], pages: List[Page], made: Reached) {
+    if let Some(mut results) = kept {
+        keep_row(mut results, kept_row(pages, made))
+    }
+}
+
+fn keep_row(mut kept: Kept, row: KeptRow) {
+    let mut content: Bytes = []
+    if result.is_err(std.codec.encode(std.codec.of(), mut content, row)) {
+        return
+    }
+    let digest = std.sha256.hash(content)
+    map.insert(mut kept.generated, row.identity, digest)
+    keep_new(mut kept, (KEPT_GENERATED, digest), content)
+}
+
+// Records function `row`, which was compiled with the functions `made` and leads the walk to
+// what follows `waiting` in `walk`.
+fn keep_function(
+    mut kept: Kept,
+    walk: List[(String, Hash)],
+    seen: Map[Hash, bool],
+    pages: List[Page],
+    index: Index,
+    key: Hash,
+    row: Reached,
+    made: List[Hash],
+    waiting: u64,
+) {
+    let mut next: List[Hash] = []
+    for i in waiting .. list.len(walk) {
+        let id = walk[i].1
+        if map.contains(index.origins, id) {
+            list.push(mut next, id)
+        } else if !map.contains(seen, id) {
+            return
+        }
+    }
+    let mut generated: List[(Hash, Hash)] = []
+    for id in made {
+        let Some(digest) = option.copied(map.get(kept.generated, id)) else {
+            return
+        }
+        list.push(mut generated, (id, digest))
+    }
+    let code = KeptCode(row: kept_row(pages, row), generated: take generated, next: take next)
+    let mut content: Bytes = []
+    if result.is_ok(std.codec.encode(std.codec.of(), mut content, code)) {
+        keep_new(mut kept, (KEPT_CODE, key), content)
+    }
+}
+
+// What compiling a function did when its record was made: the rows, then the work.
+type Again {
+    made: List[KeptRow],
+    row: KeptRow,
+    work: List[(String, Hash)],
+}
+
+fn found_again(mut kept: Kept, index: Index, key: Hash) -> Option[Again] {
+    let found: Option[KeptCode] = kept_value(kept, (KEPT_CODE, key), std.codec.of())
+    let Some(KeptCode(row: take row, generated: take generated, next: take next)) = found else {
+        return None
+    }
+    let mut made: List[KeptRow] = []
+    for (id, digest) in generated {
+        let one: Option[KeptRow] = kept_value(kept, (KEPT_GENERATED, digest), std.codec.of())
+        let Some(take other) = one else {
+            return None
+        }
+        if other.identity != id {
+            return None
+        }
+        list.push(mut made, take other)
+    }
+    let mut work: List[(String, Hash)] = []
+    for id in next {
+        list.push(mut work, (clone(map.get(index.origins, id)?.name), id))
+    }
+    kept_again(mut kept, (KEPT_CODE, key))
+    for (id, digest) in generated {
+        kept_again(mut kept, (KEPT_GENERATED, digest))
+        map.insert(mut kept.generated, id, digest)
+    }
+    Some(Again(made: take made, row: take row, work: take work))
+}
+
+fn replay(mut walk: Walk, mut pages: List[Page], d: Def, take found: Again) {
+    let Again(made: take made, row: take row, work: take work) = take found
+    for take other in made {
+        if map.contains(walk.seen, other.identity) {
+            continue
+        }
+        map.insert(mut walk.seen, other.identity, true)
+        list.push(mut walk.out, placed_row(mut pages, take other, d))
+    }
+    list.push(mut walk.out, placed_row(mut pages, take row, d))
+    for take one in work {
+        list.push(mut walk.work, take one)
+    }
+}

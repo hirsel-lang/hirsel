@@ -60,8 +60,9 @@ reply = subprocess.check_output(["./packed-place", "assemble-packed"], input=req
 assert reply[:4] == bytes(4), reply[40:440]
 image = reply[68:100].hex()
 size = struct.unpack_from("<I", reply, 100)[0]
-module = reply[140+size:]
-assert len(module) == struct.unpack_from("<I", reply, 136+size)[0]
+at = 140 + size + struct.unpack_from("<I", reply, 136+size)[0]
+module = reply[at+4:]
+assert len(module) == struct.unpack_from("<I", reply, at)[0]
 (store / "images").mkdir(exist_ok=True)
 (store / "images" / image).write_bytes(module)
 bounds = struct.pack("<QQ", (store / "recipes" / root).stat().st_size, 2147483648)
