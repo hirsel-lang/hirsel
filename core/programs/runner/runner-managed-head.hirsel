@@ -274,11 +274,19 @@ pub fn backing_kind(backing: Backing) -> store.Kind {
         SelectedStream(seated, ..) => StreamedBucket(Relayed(seated)),
         Seat(
             tuning,
-            Inherited(_, journal, _, _),
-        ) if option.is_some(journal.frames)
+            seat_source,
+        ) => if let Inherited(
+            _,
+            journal,
+            _,
+            _,
+        ) = seat_source && option.is_some(journal.frames)
             && option.is_some(journal.control)
-            && option.is_some(journal.object) => StreamedBucket(Relayed(true)),
-        Seat(tuning, ..) => Bucket(Lanes(tuning.lanes)),
+            && option.is_some(journal.object) {
+            StreamedBucket(Relayed(true))
+        } else {
+            Bucket(Lanes(tuning.lanes))
+        },
         Sim(_, _, kind, _, _) => kind,
     }
 }
@@ -752,15 +760,21 @@ type BackingOpenError =
 
 fn backing_start_error(take failure: BackingOpenError) -> StartError {
     match take failure {
-        Start(Open(Store(Full(Allocation(cap))))) => hosting_shortage(cap),
+        Start(take problem) => if let Open(Store(Full(Allocation(cap)))) = view problem {
+            hosting_shortage(cap)
+        } else {
+            take problem
+        },
         BucketOpen(
-            store.Refusal(error: Full(Allocation(cap)), ..),
+            store.Refusal(error: take problem, ..),
             _,
             _,
             _,
-        ) => hosting_shortage(cap),
-        Start(take problem) => take problem,
-        BucketOpen(store.Refusal(error: take problem, ..), _, _, _) => Open(Store(take problem)),
+        ) => if let Full(Allocation(cap)) = view problem {
+            hosting_shortage(cap)
+        } else {
+            Open(Store(take problem))
+        },
     }
 }
 
@@ -797,32 +811,37 @@ fn open_registered[H](
 ) -> OpenedBacking waits {
     let checked = match selection {
         Reopen | Current(_) | ClassInstall(_) => true,
-        _ => false,
+        runner.Install(..)
+            | runner.PlannedInstall(..)
+            | runner.InstallAt(..)
+            | runner.InstallFrom(..) => false,
     }
     let Backing(source: take source, ..) = take backing
-    match take source {
-        Disk(dir, take source, _) if checked => {
-            let trace = match take source {
-                OpenDisk(..) => None,
-                TraceDisk(take output, _) => Some(take output),
-            }
-            let (
-                take db,
-                take bound,
-            ) = store.open_activated(
-                tasks,
-                dir,
-                clock,
-                random,
-                opening,
-                take trace,
-                code.callable(schema),
-            )
-                ?=> backing_store_error
-            handles = take bound
-            Ok((take db, None))
-        },
-        take other => open_source(take other, opening, tasks, clock, random, managed_auth),
+    if let Disk(..) = view source && checked {
+        let Disk(dir, take disk_source, _) = take source else {
+            fail("unreachable")
+        }
+        let trace = match take disk_source {
+            OpenDisk(..) => None,
+            TraceDisk(take output, _) => Some(take output),
+        }
+        let (
+            take db,
+            take bound,
+        ) = store.open_activated(
+            tasks,
+            dir,
+            clock,
+            random,
+            opening,
+            take trace,
+            code.callable(schema),
+        )
+            ?=> backing_store_error
+        handles = take bound
+        Ok((take db, None))
+    } else {
+        open_source(take source, opening, tasks, clock, random, managed_auth)
     }
 }
 
@@ -930,9 +949,10 @@ type ServingHead[G: send, H: shareable + inert + send, A: send] {
 }
 
 fn managed_head_error(take problem: OpenError) -> StartError {
-    match take problem {
-        Store(Full(Allocation(cap))) => hosting_shortage(cap),
-        take other => Open(take other),
+    if let Store(Full(Allocation(cap))) = view problem {
+        hosting_shortage(cap)
+    } else {
+        Open(take problem)
     }
 }
 
@@ -960,18 +980,24 @@ fn plan_managed_store(
     sample_ppm: u64,
     activate: scoped fn() -> Result[(Bytes, ReleaseRecord), RegisterError],
 ) -> Result[ManagedOpening, StartError] {
-    match backing.source {
-        Seat(..) | SelectedStream(true, ..) if !serving_seated(fields) => return Error(NoSeat),
-        Seat(..) | SelectedStream(true, ..) => (),
-        _ if serving_seated(fields) => return Error(Seated),
-        _ => (),
+    let seated = match backing.source {
+        Seat(..) | SelectedStream(true, ..) => true,
+        runner.Memory(..)
+            | runner.Disk(..)
+            | runner.Temp(..)
+            | runner.Bucket(..)
+            | runner.StreamedBucket(..)
+            | runner.SelectedStream(..)
+            | Sim(..) => false,
+    }
+    if seated && !serving_seated(fields) {
+        return Error(NoSeat)
+    }
+    if !seated && serving_seated(fields) {
+        return Error(Seated)
     }
     let mut tel = place_telemetry(telemetry, random, sample_ppm)
     let wake = open_wake(mut tel, serving_wake(fields))
-    let seated = match backing.source {
-        Seat(..) | SelectedStream(true, ..) => true,
-        _ => false,
-    }
     let at_genesis = if let Current(0u64) = requested {
         true
     } else {
@@ -1026,13 +1052,21 @@ fn recover_managed_store(
     let (take opened, take temporary) = match open(take backing) {
         Ok(take opened) => take opened,
         Error(
-            BucketOpen(
-                store.Refusal(error: NotCurrent(version), authority: take authority),
-                op_ms,
+            take problem,
+        ) => if let BucketOpen(
+            store.Refusal(error: NotCurrent(version), ..),
+            op_ms,
+            _,
+            _,
+        ) = view problem {
+            let BucketOpen(
+                store.Refusal(authority: take authority, ..),
+                _,
                 take slot_guard,
                 on_not_current,
-            ),
-        ) => {
+            ) = take problem else {
+                fail("unreachable")
+            }
             discard_registration()
             let reported = on_not_current(
                 take authority,
@@ -1046,11 +1080,14 @@ fn recover_managed_store(
             )
             let _ = take slot_guard
             return Error(Open(take reported))
+        } else if let BucketOpen(
+            store.Refusal(error: NotFound, ..),
+            ..,
+        ) = view problem && opening.activation != None {
+            return Error(Open(NotCurrent(Empty)))
+        } else {
+            return Error(backing_start_error(take problem))
         },
-        Error(
-            BucketOpen(store.Refusal(error: NotFound, ..), _, _, _),
-        ) if opening.activation != None => return Error(Open(NotCurrent(Empty))),
-        Error(take problem) => return Error(backing_start_error(take problem)),
     }
     let mut db = take opened
     if let Some(expected) = fields.store_id {
@@ -1083,7 +1120,10 @@ fn recover_managed_store(
 fn opening_release(fields: ServingFields, contract: Bytes) -> OpeningRelease {
     let deployment = match fields.images {
         NoImages => clone(contract),
-        _ => deployment_digest(serving_executable(fields), serving_assets(fields)),
+        runner.Executable(..)
+            | runner.ExecutableAndAssets(
+                ..,
+            ) => deployment_digest(serving_executable(fields), serving_assets(fields)),
     }
     OpeningRelease(contract: clone(contract), deployment: take deployment)
 }
@@ -1794,12 +1834,18 @@ fn finish_started_head[G: send, H: shareable + inert + send](
         failed_cleanup: take failed_cleanup,
     ) = take exit
     let finished = finish_head(take hd, take publisher_task, take served, take tables, parks)
-    match (failed_cleanup, take finished) {
-        (
-            Some((id, cause)),
-            Error(Store(take problem)),
-        ) => Error(SessionCleanup(id, cause, take problem)),
-        (_, take result) => take result,
+    match take finished {
+        Ok(v) => Ok(v),
+        Error(
+            take open_err,
+        ) => if let (Some((id, cause)), Store(_)) = (failed_cleanup, view open_err) {
+            let Store(take problem) = take open_err else {
+                fail("unreachable")
+            }
+            Error(SessionCleanup(id, cause, take problem))
+        } else {
+            Error(take open_err)
+        },
     }
 }
 
@@ -1868,13 +1914,16 @@ fn finish_head_store(
     let mut posted_w = take watermark
     match take served {
         Ok(_) => (),
-        Error(Io(Closed)) if cut => (),
         Error(take problem) => {
-            if let Some(mut w) = posted_w {
-                watermark_halt(mut w)
+            if let Io(Closed) = view problem && (cut) {
+                ()
+            } else {
+                if let Some(mut w) = posted_w {
+                    watermark_halt(mut w)
+                }
+                let _ = close_store(take kept);
+                return Error(Store(take problem))
             }
-            let _ = close_store(take kept);
-            return Error(Store(take problem))
         },
     }
     if stopped {
@@ -1895,7 +1944,7 @@ fn finish_head_store(
                 return Error(Store(take problem))
             },
         },
-        _ => None,
+        (None | Some(..), None | Some(..)) => None,
     }
     if let Some(take w) = replace(mut posted_w, None) {
         watermark_disarm(take w)
@@ -2157,7 +2206,14 @@ fn select_place_stream[G: send, H: shareable + inert + send, S: send, A: send](
             _,
             select,
         ) => select(take streamed, input, p.tasks, p.clock, p.random, serving_wake(fields)),
-        _ => return Error(NoSeat),
+        runner.Memory(..)
+            | runner.Disk(..)
+            | runner.Temp(..)
+            | runner.Bucket(..)
+            | runner.StreamedBucket(..)
+            | runner.SelectedStream(..)
+            | runner.Seat(_, runner.Inherited(..) | runner.SimulatedSeat(..))
+            | Sim(..) => return Error(NoSeat),
     }
         ?=> backing_start_error
     p.backing.source = SelectedStream(seated, take prepared, open)

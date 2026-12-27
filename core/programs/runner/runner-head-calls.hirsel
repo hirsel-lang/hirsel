@@ -111,7 +111,18 @@ fn rerun_parked[G: send, H: shareable + inert + send](
                 ))
             },
             Some(WriterOwned(Emitting(..))) => Emits(take parked_call),
-            _ => fail("runner: a parked call's entry is registered"),
+            None
+                | Some(
+                    runner.Checked(
+                        runner.Compute(..)
+                            | runner.Granted(..)
+                            | runner.Transact(..)
+                            | runner.Query(..)
+                            | Fenced(..)
+                            | runner.SessionQuery(..),
+                    )
+                        | runner.WriterOwned(runner.Participating(..) | runner.Emitting(..)),
+                ) => fail("runner: a parked call's entry is registered"),
         }
         match take run {
             Ran(
@@ -153,7 +164,7 @@ fn execute_with_ordinal[G: send, H: shareable + inert + send](
             incoming.digest,
             incoming.key,
         )?,
-        _ => true,
+        Wire(..) | runner.FrontTicket(..) | runner.Hooked(..) | runner.Relayed(..) => true,
     }
     if !current {
         return commitless(mut hd, take incoming, Refused(Overloaded))
@@ -198,7 +209,18 @@ fn execute_with_ordinal[G: send, H: shareable + inert + send](
             ))
         },
         Some(WriterOwned(Emitting(..))) => Emits(take complete),
-        _ => Unlisted(store.untried(take complete)),
+        None
+            | Some(
+                runner.Checked(
+                    runner.Compute(..)
+                        | runner.Granted(..)
+                        | runner.Transact(..)
+                        | runner.Query(..)
+                        | Fenced(..)
+                        | runner.SessionQuery(..),
+                )
+                    | runner.WriterOwned(runner.Participating(..) | runner.Emitting(..)),
+            ) => Unlisted(store.untried(take complete)),
     }
     match take run {
         Ran(take ran) => settle_served(mut hd, take q, take ran, take span, facts),
@@ -256,13 +278,14 @@ fn settle_served[G: send, H: shareable + inert + send](
                 ),
             )
         },
-        Error(Before(Full(_), _)) => {
+        Error(Before(take problem, _)) => if let Full(_) = view problem {
             refuse_admitted(mut hd, take q, Overloaded)?
             if option.is_some(hd.tel.t) {
                 end_call(hd.tel.t, take span, facts, Refused, 2, 0)
             }
+        } else {
+            return Error(take problem)
         },
-        Error(Before(take problem, _)) => return Error(take problem),
         Error(After(take problem)) => return Error(take problem),
     }
     Ok(())
@@ -380,8 +403,13 @@ fn begin_checked[G: send, H: shareable + inert + send](
         maximum,
     ) {
         Ok(take x) => take x,
-        Error(Full(_)) => return commitless(mut hd, take q, Refused(Overloaded)),
-        Error(e) => return Error(e),
+        Error(e) => {
+            if let Full(_) = e {
+                return commitless(mut hd, take q, Refused(Overloaded))
+            } else {
+                return Error(e)
+            }
+        },
     }
     match take a {
         Admitted(take complete) => execute_with_ordinal(mut hd, take q, take complete, ordinal),
@@ -519,7 +547,7 @@ fn execute_local[G: send, H: shareable + inert + send](
     stamp_waker(mut request.origin, owner)
     let preflight = match view request.origin {
         Ordered(route) => clone(route.refusal),
-        _ => None
+        Wire(..) | runner.FrontTicket(..) | runner.Hooked(..) | runner.Relayed(..) => None
     }
     let ordinal = resolved_ordinal(hd.r, request.key, request.ordinal)
     let recovery = ordinal_recovery(hd.r, ordinal)
@@ -535,7 +563,7 @@ fn execute_local[G: send, H: shareable + inert + send](
                     || recovery == Some(Participating)
                     || option.is_none(ordinal)
             ),
-        _ => true,
+        Wire(..) | runner.FrontTicket(..) | runner.Hooked(..) | runner.Relayed(..) => true,
     }
     if !ordered_ok {
         if let Ordered(mut route) = request.origin {
@@ -644,23 +672,37 @@ fn execute_local[G: send, H: shareable + inert + send](
                 }
                 unpack_event_local(take ran, take before, mut emitted)
             },
-            _ => return Error(Missing("unrecovered transaction")),
+            runner.Checked(
+                runner.Compute(..)
+                    | runner.Granted(..)
+                    | runner.Transact(..)
+                    | runner.Query(..)
+                    | Fenced(..)
+                    | runner.SessionQuery(..),
+            )
+                | runner.WriterOwned(..) => return Error(Missing("unrecovered transaction")),
         }
         match take ran {
             // A call that wrote nothing returns the last write's ticket and produces no
             // sync notice. Once that write is durable, or a held group waits for it, the
             // answer only needs its place behind any outstanding publication.
-            Committed(
-                store.Done(value: take value, ticket: ticket, info: None, ..),
-            ) if store.ticket_acknowledged(hd.db, ticket)?
-                || held_group_covers(hd, ticket) => (take value, None),
-            Aborted(
-                store.Undone(value: take value, ticket: Some(ticket)),
-            ) if held_group_covers(hd, ticket) => (take value, None),
-            Committed(
-                store.Done(value: take value, ticket: ticket, ..),
-            ) => (take value, Some(ticket)),
-            Aborted(store.Undone(value: take value, ticket: ticket)) => (take value, ticket),
+            Committed(store.Done(value: take value, ticket: ticket, info: info, ..)) => {
+                if option.is_none(info)
+                    && (
+                        store.ticket_acknowledged(hd.db, ticket)? || held_group_covers(hd, ticket)
+                    ) {
+                    (take value, None)
+                } else {
+                    (take value, Some(ticket))
+                }
+            },
+            Aborted(store.Undone(value: take value, ticket: ticket)) => {
+                if let Some(t) = ticket && held_group_covers(hd, t) {
+                    (take value, None)
+                } else {
+                    (take value, ticket)
+                }
+            },
             Failed(Raised(causes)) => (Failed(Raised(raised(causes))), None),
             Failed(Conflict(take name)) => (Failed(Conflict(take name)), None),
             Failed(Drift(take reason)) => return Error(Drift(take reason)),
@@ -1193,9 +1235,12 @@ fn same_worker_route(left: Origin, right: Origin) -> bool {
     match view left {
         Ordered(a) => match view right {
             Ordered(b) => !a.local && !b.local && same_queue_owner(a, b),
-            _ => false,
+            Wire(..) | runner.FrontTicket(..) | runner.Hooked(..) | runner.Relayed(..) => false,
         },
-        _ => !is_queue_origin(right),
+        Wire(..)
+            | runner.FrontTicket(..)
+            | runner.Hooked(..)
+            | runner.Relayed(..) => !is_queue_origin(right),
     }
 }
 
@@ -1220,7 +1265,7 @@ fn begin_ordered[G: send, H: shareable + inert + send](
     let mut q = take incoming
     let preflight = match view q.origin {
         Ordered(route) => clone(route.refusal),
-        _ => None,
+        Wire(..) | runner.FrontTicket(..) | runner.Hooked(..) | runner.Relayed(..) => None,
     }
     if option.is_none(preflight)
         && option.is_some(ordinal)
@@ -1229,7 +1274,10 @@ fn begin_ordered[G: send, H: shareable + inert + send](
     }
     let bound: u64 = match view q.origin {
         Ordered(route) => int.widen(route.reply_max),
-        _ => fail("runner: ordered admission without a queue"),
+        Wire(..)
+            | runner.FrontTicket(..)
+            | runner.Hooked(..)
+            | runner.Relayed(..) => fail("runner: ordered admission without a queue"),
     }
     if maximum + DONE_POSITION_BYTES > bound {
         return commitless(mut hd, take q, Refused(Overloaded))
@@ -1245,7 +1293,10 @@ fn begin_ordered[G: send, H: shareable + inert + send](
             q.key,
             maximum,
         )?,
-        _ => fail("runner: ordered admission without a queue"),
+        Wire(..)
+            | runner.FrontTicket(..)
+            | runner.Hooked(..)
+            | runner.Relayed(..) => fail("runner: ordered admission without a queue"),
     }
     match take admission {
         QueueRun(take complete) => {
@@ -1262,7 +1313,16 @@ fn begin_ordered[G: send, H: shareable + inert + send](
                         store.untried(take complete),
                         Refused(take why),
                     ),
-                    _ => return commitless(mut hd, take q, Refused(take why)),
+                    runner.Overloaded
+                        | runner.Deadline
+                        | runner.Budget(..)
+                        | runner.RequestMismatch
+                        | runner.HistoryUnavailable
+                        | runner.StreamFuture(..)
+                        | runner.Behind(..)
+                        | runner.RoomMembershipQuota(
+                            ..,
+                        ) => return commitless(mut hd, take q, Refused(take why)),
                 }
             }
             execute_with_ordinal(mut hd, take q, take complete, ordinal)
@@ -1391,7 +1451,7 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
                     && ordered_route_current(hd.db, item)?
                     && activation_serves(hd.r, item.activation)
                     && same_queue_owner(last, route),
-                _ => false,
+                Wire(..) | runner.FrontTicket(..) | runner.Hooked(..) | runner.Relayed(..) => false,
             }
         }
         if !join {
@@ -1448,7 +1508,7 @@ fn queue_park_live(db: store.Db, q: Request, parked: store.Parked) -> Result[boo
             q.digest,
             q.key,
         ),
-        _ => Ok(true),
+        Wire(..) | runner.FrontTicket(..) | runner.Hooked(..) | runner.Relayed(..) => Ok(true),
     }
 }
 
@@ -1602,7 +1662,7 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
                         || option.is_none(ordinal),
                 }
             ),
-        _ => true,
+        Wire(..) | runner.FrontTicket(..) | runner.Hooked(..) | runner.Relayed(..) => true,
     }
     if !ordered_ok {
         if let Ordered(mut route) = request.origin {
@@ -1665,23 +1725,37 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
                     },
                 )?
             },
-            _ => return Error(Missing("unrecovered transaction")),
+            runner.Checked(
+                runner.Compute(..)
+                    | runner.Granted(..)
+                    | runner.Transact(..)
+                    | runner.Query(..)
+                    | Fenced(..)
+                    | runner.SessionQuery(..),
+            )
+                | runner.WriterOwned(..) => return Error(Missing("unrecovered transaction")),
         }
         if !store.turn_batch_active(hd.db) {
             turn_now = None
         }
         match take ran {
-            Committed(
-                store.Done(value: take value, ticket: ticket, info: None, ..),
-            ) if store.ticket_acknowledged(hd.db, ticket)?
-                || held_group_covers(hd, ticket) => (take value, None),
-            Aborted(
-                store.Undone(value: take value, ticket: Some(ticket)),
-            ) if held_group_covers(hd, ticket) => (take value, None),
-            Committed(
-                store.Done(value: take value, ticket: ticket, ..),
-            ) => (take value, Some(ticket)),
-            Aborted(store.Undone(value: take value, ticket: ticket)) => (take value, ticket),
+            Committed(store.Done(value: take value, ticket: ticket, info: info, ..)) => {
+                if option.is_none(info)
+                    && (
+                        store.ticket_acknowledged(hd.db, ticket)? || held_group_covers(hd, ticket)
+                    ) {
+                    (take value, None)
+                } else {
+                    (take value, Some(ticket))
+                }
+            },
+            Aborted(store.Undone(value: take value, ticket: ticket)) => {
+                if let Some(t) = ticket && held_group_covers(hd, t) {
+                    (take value, None)
+                } else {
+                    (take value, ticket)
+                }
+            },
             Failed(Raised(causes)) => (Failed(Raised(raised(causes))), None),
             Failed(Conflict(take name)) => (Failed(Conflict(take name)), None),
             Failed(Drift(take reason)) => {
@@ -1872,7 +1946,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     let mut q = take incoming
     let has_preflight = match view q.origin {
         Ordered(route) => option.is_some(route.refusal),
-        _ => false,
+        Wire(..) | runner.FrontTicket(..) | runner.Hooked(..) | runner.Relayed(..) => false,
     }
     if !has_preflight && option.is_some(ordinal) && entry.recovery != Some(Recovered) {
         flush_queued_batch(mut hd, mut queued_batch)
@@ -1881,7 +1955,10 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     }
     let bound: u64 = match view q.origin {
         Ordered(route) => int.widen(route.reply_max),
-        _ => fail("runner: ordered admission without a queue"),
+        Wire(..)
+            | runner.FrontTicket(..)
+            | runner.Hooked(..)
+            | runner.Relayed(..) => fail("runner: ordered admission without a queue"),
     }
     if maximum + DONE_POSITION_BYTES > bound {
         flush_queued_batch(mut hd, mut queued_batch)
@@ -1910,7 +1987,10 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
         // `TurnGap`).
         let current_owner = match view q.origin {
             Ordered(route) => option.unwrap(recipient_owner(route)),
-            _ => fail("runner: ordered admission without a queue"),
+            Wire(..)
+                | runner.FrontTicket(..)
+                | runner.Hooked(..)
+                | runner.Relayed(..) => fail("runner: ordered admission without a queue"),
         }
         let fresh = match store.admit_queue(
             mut hd.db,
@@ -1924,7 +2004,17 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
                 drop(take complete)
                 true
             },
-            _ => false,
+            Ok(
+                store.QueueRun(..)
+                    | store.QueueDuplicate(..)
+                    | store.QueueMismatch
+                    | store.QueueSettled(..)
+                    | store.QueueGap(..)
+                    | store.QueueJoined
+                    | store.QueueBusy
+                    | store.QueueLost,
+            )
+                | Error(..) => false,
         }
         if fresh {
             flush_queued_batch(mut hd, mut queued_batch)
@@ -1946,7 +2036,7 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
             facts = CallFacts(
                 entry: match ordinal {
                     Some(i) if i < 0xFFFFFFFF => int.narrow(i),
-                    _ => 0xFFFFFFFFu32
+                    None | Some(..) => 0xFFFFFFFFu32
                 },
                 arg_bytes: list.len(q.arg),
                 deadline: q.deadline,
@@ -2103,21 +2193,20 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
                 end_call(hd.tel.t, take span, facts, Refused, 0, 0)
             }
         },
-        Error(Before(Full(_), _)) => {
-            flush_queued_batch(mut hd, mut queued_batch)
-            store.flush_turn_batch(mut hd.db)?
-            commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
-            if has_sink {
-                end_call(hd.tel.t, take span, facts, Refused, 2, 0)
-            }
-        },
         Error(Before(take problem, _)) => {
             flush_queued_batch(mut hd, mut queued_batch)
             store.flush_turn_batch(mut hd.db)?
-            if has_sink {
-                end_call(hd.tel.t, take span, facts, Raised, 0, 0)
+            if let Full(_) = view problem {
+                commitless(mut hd, retain_turn_request(take q), Refused(Overloaded))?
+                if has_sink {
+                    end_call(hd.tel.t, take span, facts, Refused, 2, 0)
+                }
+            } else {
+                if has_sink {
+                    end_call(hd.tel.t, take span, facts, Raised, 0, 0)
+                }
+                return Error(take problem)
             }
-            return Error(take problem)
         },
         Error(After(take problem)) => {
             flush_queued_batch(mut hd, mut queued_batch)

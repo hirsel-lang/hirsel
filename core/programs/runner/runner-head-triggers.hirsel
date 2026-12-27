@@ -315,7 +315,7 @@ fn trigger_matches(p: triggers.Pending, entry: Described) -> bool {
     let matches_kind = match entry.kind {
         Granted => triggers.is_granted(p),
         Transact => !triggers.is_granted(p),
-        _ => false,
+        runner.Compute | runner.Query | Room | runner.Event => false,
     }
     matches_kind && triggers.matches(p, entry.identity, entry.args)
 }
@@ -353,7 +353,14 @@ fn trigger_store_error(take problem: triggers.Error) -> store.Error {
     match take problem {
         Store(take underlying) => take underlying,
         AttemptLimit => Limit(Transaction),
-        _ => Missing("trigger"),
+        triggers.StaleAttempt
+            | triggers.MissingEntry
+            | triggers.AlreadyTriggerable
+            | triggers.IndexLimit
+            | triggers.NotHeld
+            | triggers.CancelRequested
+            | triggers.NotDue
+            | triggers.WrongDiscipline => Missing("trigger"),
     }
 }
 
@@ -367,7 +374,14 @@ fn trigger_commit[R](
         ) => Error(trigger_store_error(take problem)),
         Ok(Refused(cap)) => Error(Full(cap)),
         Error(take problem) => Error(take problem),
-        _ => Error(Missing("trigger commit")),
+        Ok(
+            store.Committed(..)
+                | store.Aborted(..)
+                | store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..),
+        )
+            | Error(..) => Error(Missing("trigger commit")),
     }
 }
 
@@ -383,7 +397,30 @@ fn trigger_terminal(take outcome: Outcome) -> triggers.Terminal {
         Failed(OutOfBytes(cap)) => OutOfBytes(cap.requested, cap.available),
         Refused(Budget(cap)) => OutOfBytes(cap.requested, cap.available),
         Failed(ReplyMax(over)) => ReplyMax(over.reply_max, over.size),
-        _ => Gone,
+        runner.Returned(..)
+            | runner.Failed(
+                runner.Raised(..)
+                    | runner.OutOfBytes(..)
+                    | runner.OutOfTime(..)
+                    | runner.Gone
+                    | runner.Conflict(..)
+                    | runner.ReplyMax(..),
+            )
+            | runner.Refused(
+                runner.NoEntry
+                    | runner.Malformed(..)
+                    | runner.Overloaded
+                    | runner.Deadline
+                    | runner.Budget(..)
+                    | runner.NotAllowed
+                    | runner.RequestMismatch
+                    | runner.HistoryUnavailable
+                    | runner.StreamFuture(..)
+                    | runner.Behind(..)
+                    | runner.RoomMembershipQuota(..),
+            )
+            | runner.Abandoned
+            | runner.InDoubt => Gone,
     }
 }
 
@@ -397,7 +434,7 @@ fn run_trigger_transaction[G: send, H: shareable + inert + send](
     let (fire, _) = open_fire(mut hd.tel, facts)
     let admission = match key {
         Some(entry) if !triggers.is_alarm(p) => reserve_event_turn(mut hd, entry),
-        _ => Ok(()),
+        None | Some(..) => Ok(()),
     }
     let attempt = match take admission {
         Ok(
@@ -416,9 +453,15 @@ fn run_trigger_transaction[G: send, H: shareable + inert + send](
     }
     let completed = match take attempt {
         Ok(take result) => take result,
-        Error(Full(_)) => TriggerRetry,
-        Error(Limit(_)) => TriggerRetry,
-        Error(take problem) => return Error(take problem),
+        Error(take problem) => {
+            if let Full(_) = view problem {
+                TriggerRetry
+            } else if let Limit(_) = view problem {
+                TriggerRetry
+            } else {
+                return Error(take problem)
+            }
+        },
     }
     match take completed {
         TriggerPublished(ticket, take before, take tail) => {
@@ -471,7 +514,7 @@ fn body_tag(outcome: Outcome) -> FireTag {
     match outcome {
         Returned(_) => Settled,
         Refused(_) => Refused,
-        _ => Failed,
+        runner.Failed(..) | runner.Abandoned | runner.InDoubt => Failed,
     }
 }
 
@@ -527,7 +570,18 @@ fn invoke_trigger_transaction[G: send, H: shareable + inert + send](
                 let result = (go.trigger)(mut db, writer_directory(go), h, author, tables, p)?
                 Ok(unpack_event_local(take result, take before, mut emitted))
             },
-            _ => store.run(
+            None
+                | Some(
+                    runner.Checked(
+                        runner.Compute(..)
+                            | runner.Granted(..)
+                            | runner.Transact(..)
+                            | runner.Query(..)
+                            | Fenced(..)
+                            | runner.SessionQuery(..),
+                    )
+                        | runner.WriterOwned(runner.Participating(..) | runner.Emitting(..)),
+                ) => store.run(
                 mut db,
                 None,
                 (store.copy_env(tables), store.copy_env(p)),
@@ -548,17 +602,19 @@ fn invoke_trigger_transaction[G: send, H: shareable + inert + send](
             ) => Ok(TriggerPublished(committed.ticket, take before, take tail)),
             None => Ok(TriggerApplied(committed.ticket, committed.value)),
         },
-        Ok(Aborted(store.Undone(value: Retry, ..))) => Ok(TriggerRetry),
-        // A registered alarm may fail to admit its successor. Unlike an entry
-        // missing at selection, no part of that settlement has committed.
-        Ok(Aborted(store.Undone(value: Store(MissingEntry), ..))) => Ok(TriggerRetry),
-        Ok(Aborted(store.Undone(value: Store(Store(Limit(_))), ..))) => Ok(TriggerRetry),
-        Ok(Aborted(store.Undone(value: Store(Store(Full(_))), ..))) => Ok(TriggerRetry),
-        Ok(Aborted(store.Undone(value: Store(NotDue), ..))) => Ok(TriggerNotDue),
-        Ok(Aborted(store.Undone(value: NotDue, ..))) => Ok(TriggerNotDue),
-        Ok(
-            Aborted(store.Undone(value: Store(take problem), ..)),
-        ) => return Error(trigger_store_error(take problem)),
+        Ok(Aborted(store.Undone(value: take value, ..))) => match take value {
+            Retry => Ok(TriggerRetry),
+            NotDue => Ok(TriggerNotDue),
+            Store(
+                take problem,
+            ) => if let MissingEntry | Store(Limit(_)) | Store(Full(_)) = view problem {
+                Ok(TriggerRetry)
+            } else if let NotDue = view problem {
+                Ok(TriggerNotDue)
+            } else {
+                return Error(trigger_store_error(take problem))
+            },
+        },
         Ok(Failed(Raised(_))) => Ok(TriggerRetry),
         Ok(Failed(Conflict(take name))) => Error(Conflict(take name)),
         Ok(Failed(Drift(take name))) => Error(Drift(take name)),
@@ -597,9 +653,10 @@ fn requeue_trigger(
             triggers.requeue(mut tx, call_env.0, call_env.1)
         },
     )
-    match take moved {
-        Ok(Aborted(store.Undone(value: NotDue, ..))) => Ok(None),
-        other => Ok(Some(trigger_commit(take other)?.ticket)),
+    if let Ok(Aborted(store.Undone(value: NotDue, ..))) = view moved {
+        Ok(None)
+    } else {
+        Ok(Some(trigger_commit(take moved)?.ticket))
     }
 }
 
@@ -838,7 +895,60 @@ fn run_due_granted[G: send, H: shareable + inert + send](
         match channel.receive(inbox) {
             Ok(TriggerMessage(take message)) => trigger_message(mut hd, take message, false)?,
             Ok(TriggerDone(a, take outcome)) => trigger_done(mut hd, a, take outcome, false)?,
-            Ok(_) => (),
+            Ok(
+                runner.RunRequests(..)
+                    | runner.OwnerLeft(..)
+                    | runner.RetireCaller(..)
+                    | runner.HeadWake
+                    | runner.HintFront(..)
+                    | runner.HoldReaderCapture(..)
+                    | runner.TriggerWake(..)
+                    | runner.StartCutover(..)
+                    | runner.AbortCutover(..)
+                    | runner.HoldDeploy(..)
+                    | runner.PauseDeadline(..)
+                    | ExportCommand(..)
+                    | ReserveImport(..)
+                    | KeepImport(..)
+                    | runner.AdvanceRowExport(..)
+                    | runner.ApplyRowRound(..)
+                    | runner.ResumeRowWrites(..)
+                    | runner.CheckHeadIdle
+                    | runner.SyncWake
+                    | runner.ParkWake
+                    | runner.RecoveryTick
+                    | runner.StoreUnhealthy
+                    | runner.InboxEnded
+                    | runner.CrossHeadAnonymousHello(..)
+                    | runner.ReadStreamTime(..)
+                    | runner.ReadStreamLatest(..)
+                    | runner.CheckQueueWrite(..)
+                    | runner.ClaimOrderedQueue(..)
+                    | runner.QueueCursor(..)
+                    | runner.RunTurn(..)
+                    | runner.CrossHeadClaimQueue(..)
+                    | runner.CrossHeadCheckQueueWrite(..)
+                    | runner.CrossHeadOwnerLeft(..)
+                    | BackupCommand(..)
+                    | runner.ForkCaptureFence(..)
+                    | runner.SettleForkCommand(..)
+                    | runner.ReleaseExport(..)
+                    | runner.OpenSession(..)
+                    | runner.CloseSession(..)
+                    | runner.StageGeneration
+                    | runner.ClockWake(..)
+                    | runner.SnapshotCommand(..)
+                    | runner.DeskCommand(..)
+                    | runner.HistoryCommand(..)
+                    | runner.DevInspectCommand(..)
+                    | runner.HistoryConnectCommand(..)
+                    | runner.EventMetaCommand(..)
+                    | runner.LiveWriterCommand(..)
+                    | runner.CallPermission(..)
+                    | runner.CallPrepare(..)
+                    | runner.FrontPrepare(..)
+                    | runner.FrontPolicyCommit(..),
+            ) => (),
             Error(_) => return Error(Missing("trigger inbox")),
         }
     }
@@ -1008,7 +1118,23 @@ fn finish_trigger[G: send, H: shareable + inert + send](
     }
     let launch_refused = match outcome {
         Refused(Budget(_)) => true,
-        _ => false,
+        runner.Returned(..)
+            | runner.Failed(..)
+            | runner.Refused(
+                runner.NoEntry
+                    | runner.Malformed(..)
+                    | runner.Overloaded
+                    | runner.Deadline
+                    | runner.Budget(..)
+                    | runner.NotAllowed
+                    | runner.RequestMismatch
+                    | runner.HistoryUnavailable
+                    | runner.StreamFuture(..)
+                    | runner.Behind(..)
+                    | runner.RoomMembershipQuota(..),
+            )
+            | runner.Abandoned
+            | runner.InDoubt => false,
     }
     let terminal = trigger_terminal(take outcome)
     let settled = store.run(
@@ -1030,12 +1156,11 @@ fn finish_trigger[G: send, H: shareable + inert + send](
             triggers.finish(mut tx, call_env.1, call_env.0, call_env.2)
         },
     )
-    match take settled {
-        Ok(Aborted(store.Undone(value: StaleAttempt, ..))) => Ok(()),
-        other => {
-            let committed = trigger_commit(take other)?
-            publish_trigger(mut hd, committed.ticket)
-        },
+    if let Ok(Aborted(store.Undone(value: StaleAttempt, ..))) = view settled {
+        Ok(())
+    } else {
+        let committed = trigger_commit(take settled)?
+        publish_trigger(mut hd, committed.ticket)
     }
 }
 
@@ -1154,7 +1279,12 @@ fn advance_trigger[G: send, H: shareable + inert + send](
                                 Some(wanted_row),
                             ) => match classify_granted_trigger(hd.r, drive, row, wanted_row) {
                                 Some(TriggerImpossible(_)) => true,
-                                _ => false,
+                                None
+                                    | Some(
+                                        runner.TriggerFits(..)
+                                            | runner.TriggerBusy
+                                            | runner.TriggerImpossible(..),
+                                    ) => false,
                             },
                             Ok(None) => true,
                             Error(_) => false,
@@ -1233,7 +1363,9 @@ fn start_granted[G: send, H: shareable + inert + send](
     let fit = match view key {
         Some(wanted) => match classify_granted_trigger(hd.r, drive, p, wanted) {
             Some(TriggerBusy) => return Ok(GrantedBusy),
-            other => other,
+            Some(TriggerFits(n)) => Some(TriggerFits(n)),
+            Some(TriggerImpossible(r)) => Some(TriggerImpossible(r)),
+            None => None,
         },
         None => None,
     }
@@ -1248,13 +1380,12 @@ fn start_granted[G: send, H: shareable + inert + send](
                 triggers.start_or_gone(mut tx, call_env.0, call_env.1, call_env.2)
             },
         )
-        let committed = match take ran {
-            Ok(Aborted(store.Undone(value: NotDue, ..))) => {
-                end_fire(take fire, NotDue, 0)
-                arm_trigger_timer(mut drive, due)?
-                return Ok(GrantedNotDue)
-            },
-            other => trigger_commit(take other)?,
+        let committed = if let Ok(Aborted(store.Undone(value: NotDue, ..))) = view ran {
+            end_fire(take fire, NotDue, 0)
+            arm_trigger_timer(mut drive, due)?
+            return Ok(GrantedNotDue)
+        } else {
+            trigger_commit(take ran)?
         }
         publish_trigger(mut hd, committed.ticket)?
         if hd.cut {
@@ -1279,13 +1410,12 @@ fn start_granted[G: send, H: shareable + inert + send](
             triggers.start(mut tx, call_env.0, call_env.1, call_env.2)
         },
     )
-    let committed = match take ran {
-        Ok(Aborted(store.Undone(value: NotDue, ..))) => {
-            end_fire(take fire, NotDue, 0)
-            arm_trigger_timer(mut drive, due)?
-            return Ok(GrantedNotDue)
-        },
-        other => trigger_commit(take other)?,
+    let committed = if let Ok(Aborted(store.Undone(value: NotDue, ..))) = view ran {
+        end_fire(take fire, NotDue, 0)
+        arm_trigger_timer(mut drive, due)?
+        return Ok(GrantedNotDue)
+    } else {
+        trigger_commit(take ran)?
     }
     publish_trigger(mut hd, committed.ticket)?
     if hd.cut {
@@ -1304,7 +1434,10 @@ fn start_granted[G: send, H: shareable + inert + send](
             }
             let charged = match fit {
                 Some(TriggerFits(n)) => n,
-                _ => 0u64,
+                None
+                    | Some(
+                        runner.TriggerFits(..) | runner.TriggerBusy | runner.TriggerImpossible(..),
+                    ) => 0u64,
             }
             recover_trigger_room(mut hd, drive, charged)?
             if let Error(
@@ -1417,7 +1550,17 @@ fn checked_boundary(take seen: Result[bool, triggers.Error]) -> Result[(), Trigg
         Ok(false) => Ok(()),
         Ok(true) => Error(Cancelled),
         Error(Store(take problem)) => Error(Store(take problem)),
-        Error(_) => Error(StaleAttempt),
+        Error(
+            triggers.StaleAttempt
+                | triggers.MissingEntry
+                | triggers.AlreadyTriggerable
+                | triggers.AttemptLimit
+                | triggers.IndexLimit
+                | triggers.NotHeld
+                | triggers.CancelRequested
+                | triggers.NotDue
+                | triggers.WrongDiscipline,
+        ) => Error(StaleAttempt),
     }
 }
 
@@ -1443,7 +1586,7 @@ fn answer_trigger[G: send, H: shareable + inert + send](
         && !closed
         && match action {
             Invoke(..) | InvokeFinish(..) => true,
-            _ => false,
+            runner.Boundary(..) | runner.MarkHold(..) | runner.Snap(..) => false,
         }
     if !join && unreleased(hd) {
         gate(mut hd)?
@@ -1621,7 +1764,16 @@ fn mark_trigger_hold[G: send, H: shareable + inert + send](
                 Ok(()) => Ok(()),
                 Error(Store(take problem)) => Error(Store(take problem)),
                 Error(CancelRequested) => Error(Cancelled),
-                Error(_) => Error(StaleAttempt),
+                Error(
+                    triggers.StaleAttempt
+                        | triggers.MissingEntry
+                        | triggers.AlreadyTriggerable
+                        | triggers.AttemptLimit
+                        | triggers.IndexLimit
+                        | triggers.NotHeld
+                        | triggers.NotDue
+                        | triggers.WrongDiscipline,
+                ) => Error(StaleAttempt),
             }
         },
     )
@@ -1633,7 +1785,14 @@ fn mark_trigger_hold[G: send, H: shareable + inert + send](
         Ok(Aborted(store.Undone(value: take problem, ..))) => Ok(Error(take problem)),
         Ok(Refused(cap)) => Ok(Error(Capacity(store_capacity(cap)))),
         Error(take problem) => Error(take problem),
-        _ => Error(Missing("trigger hold")),
+        Ok(
+            store.Committed(..)
+                | store.Aborted(..)
+                | store.Failed(..)
+                | store.Refused(..)
+                | store.Stopped(..),
+        )
+            | Error(..) => Error(Missing("trigger hold")),
     }
 }
 
@@ -1646,7 +1805,17 @@ fn finish_attempt_in_tx(
     match triggers.finish_if_open(mut tx, tables, a, terminal) {
         Ok(()) => Ok(()),
         Error(Store(take problem)) => Error(Refusal(Store(take problem))),
-        Error(_) => Error(Refusal(StaleAttempt)),
+        Error(
+            triggers.StaleAttempt
+                | triggers.MissingEntry
+                | triggers.AlreadyTriggerable
+                | triggers.AttemptLimit
+                | triggers.IndexLimit
+                | triggers.NotHeld
+                | triggers.CancelRequested
+                | triggers.NotDue
+                | triggers.WrongDiscipline,
+        ) => Error(Refusal(StaleAttempt)),
     }
 }
 
@@ -1720,7 +1889,10 @@ fn trigger_effect_with_finish[G: send, H: shareable + inert + send](
                 Error(take why) => Error(take why),
             }
         },
-        _ => apply_attempt_with_finish(
+        None
+            | Some(
+                runner.Participating(..) | runner.Emitting(..),
+            ) => apply_attempt_with_finish(
             mut hd.db,
             hd.r,
             hd.h,
@@ -1837,7 +2009,15 @@ pub fn apply_attempt_with_finish[G: send, H: shareable + inert + send](
     let entry = registered_adapter(registered, key)
     let steps = match entry {
         Some(Transact(_, s, ..)) | Some(Fenced(_, s, _)) => Some(s),
-        _ => None,
+        None
+            | Some(
+                runner.Compute(..)
+                    | runner.Granted(..)
+                    | runner.Transact(..)
+                    | runner.Query(..)
+                    | Fenced(..)
+                    | runner.SessionQuery(..),
+            ) => None,
     }
     // Both adapters borrow the same main-branch draft. Taking CallInfo just
     // to identify its owner would force a journal frame for a read-only body.
@@ -1864,7 +2044,15 @@ pub fn apply_attempt_with_finish[G: send, H: shareable + inert + send](
                     Transact(_, _, _, go),
                 ) => (go.attempt)(mut draft, writes, h, author, trigger_tables, a, arg)?,
                 Some(Fenced(_, _, go)) => go(mut draft, writes, h, trigger_tables, a, arg)?,
-                _ => return Error(BodyOutcome(Refused(NoEntry))),
+                None
+                    | Some(
+                        runner.Compute(..)
+                            | runner.Granted(..)
+                            | runner.Transact(..)
+                            | runner.Query(..)
+                            | Fenced(..)
+                            | runner.SessionQuery(..),
+                    ) => return Error(BodyOutcome(Refused(NoEntry))),
             }
             if let Some(terminal) = view finish {
                 store.apply_body(
