@@ -1825,22 +1825,96 @@ fn pr_arrived(came: PrArrived, base: u64, mut to: List[u64]) -> bool {
     changed
 }
 
-fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
+// A mark of each slot's accesses in block order, and zero for a slot without any. Over one flow
+// it covers all that decides whether `pr_promote` refuses the slot: the block and kind of each
+// access, the word a store leaves, and which failures come before it.
+fn pr_marks(w: ir.Body, slot_of: List[u64], n: u64) -> List[u64] {
+    let mut marks: List[u64] = ir.empty_list()
+    ir.fill(mut marks, n, 0)
+    for t in 0u64 .. list.len(w.blocks) {
+        let mut fails = 0u64
+        for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            if ir.fail_of(w, w.insts[k]) != None {
+                fails += 1
+            }
+            let s = pr_slot(w, slot_of, w.insts[k])
+            if s == PR_NONE {
+                continue
+            }
+            let word = if let ir.Store(value: v, ..) = w.insts[k] {
+                ir.value_name(v) + 2
+            } else if let ir.Read(..) = w.insts[k] {
+                1
+            } else {
+                0
+            }
+            let mut mark = marks[s]
+            for part in [t, fails, word] {
+                mark = int.wrapping_mul(mark ^ part, 1099511628211) ^ mark >> 29
+                mark = int.wrapping_add(mark, 11400714819323198485)
+            }
+            marks[s] = order.max(mark, 1)
+        }
+    }
+    marks
+}
+
+// Whether some slot needs no frame word, and whether that changed an access. `refused` has the
+// mark of each slot an earlier run over the same flow kept in the frame. Slots do not decide
+// about each other, so one with that mark still is refused again.
+fn pr_promote(mut w: ir.Body, f: PrFlow, mut refused: List[u64]) -> (bool, bool) {
     let mut slot_of: List[u64] = ir.empty_list()
     let mut good = pr_candidates(w, mut slot_of)
+    if !list.contains(good, true) {
+        return (false, false)
+    }
+    let marks = pr_marks(w, slot_of, list.len(good))
+    let mut unused = false
     let mut cand: List[u64] = ir.empty_list()
     ir.fill(mut cand, list.len(good), PR_NONE)
     let mut slots: List[u64] = ir.empty_list()
     for s in 0u64 .. list.len(good) {
-        if good[s] {
+        if !good[s] {
+            continue
+        }
+        if marks[s] == 0 {
+            unused = true
+        } else if s >= list.len(refused) || refused[s] != marks[s] {
             cand[s] = list.len(slots)
             list.push(mut slots, s)
         }
     }
-    let mut m = list.len(slots)
-    if m == 0 {
-        return false
+    let moved = !list.is_empty(slots)
+        && pr_promote_slots(mut w, f, slot_of, mut good, mut cand, clone(slots))
+    if list.len(refused) < list.len(good) {
+        let more = list.len(good) - list.len(refused)
+        ir.fill(mut refused, more, 0)
     }
+    for s in slots {
+        if !good[s] {
+            refused[s] = marks[s]
+        }
+    }
+    if unused && !moved {
+        // A run that takes no word out still leaves the blocks in order.
+        let mut gone: List[bool] = ir.empty_list()
+        ir.fill(mut gone, list.len(w.insts), false)
+        pr_apply(mut w, ir.empty_list(), gone)
+    }
+    (moved || unused, moved)
+}
+
+// Turns the slots of `slots` that have a value wherever they are read into parameters, and
+// clears `good` for the others.
+fn pr_promote_slots(
+    mut w: ir.Body,
+    f: PrFlow,
+    slot_of: List[u64],
+    mut good: List[bool],
+    mut cand: List[u64],
+    take slots: List[u64],
+) -> bool {
+    let mut m = list.len(slots)
     let n = list.len(w.blocks)
     for t in 0u64 .. n {
         if f.reach[t] {
@@ -1981,7 +2055,7 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
     }
     let old = replace(mut slots, take order)
     // Assign the reaching value of every read and edge, dropping any slot whose value is
-    // missing somewhere, until every remaining slot has one everywhere.
+    // missing somewhere. Slots do not decide about each other, so a second time drops none.
     let base: u64 = int.widen(w.values)
     // Parameter IDs follow the live slots in reverse postorder. Keep just
     // those slots at each join instead of a second blocks-by-slots table.
@@ -2110,9 +2184,6 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
                 }
             }
         }
-        if !settled {
-            continue
-        }
         // A parameter every edge passes one other value to is that value.
         let mut trivial = true
         while trivial {
@@ -2125,7 +2196,7 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
                 for j in start .. end {
                     let c = param[j]
                     let p = base + j
-                    if pr_resolve(to, p) != p {
+                    if !good[slots[c]] || pr_resolve(to, p) != p {
                         continue
                     }
                     let mut one = PR_NONE
@@ -2158,7 +2229,7 @@ fn pr_promote(mut w: ir.Body, f: PrFlow) -> bool {
             let (start, end) = joins[t]
             for j in start .. end {
                 let v = pr_resolve(to, base + j)
-                if v >= base || !fixed[v] {
+                if good[slots[param[j]]] && (v >= base || !fixed[v]) {
                     good[slots[param[j]]] = false
                     settled = false
                 }
@@ -2677,21 +2748,23 @@ fn pr_first(seen: (u64, u64, bool)) -> u64 {
 const SLOT_ROUNDS: u64 = 8
 
 fn pr_slot_rounds(mut w: ir.Body, f: PrFlow, exits: List[u64]) -> (bool, bool, bool) {
+    let mut refused: List[u64] = ir.empty_list()
     let mut direct = pr_direct(mut w, f, exits)
-    let mut promoted = pr_promote(mut w, f)
+    let (mut promoted, _) = pr_promote(mut w, f, mut refused)
     let mut forwarded = pr_local_slots(mut w)
     let mut more = direct || promoted || forwarded
     let mut round = 1u64
     while more && round < SLOT_ROUNDS && pr_locates(w) {
         let mut uses: List[u64] = ir.empty_list()
-        let _ = pr_trim_into(mut w, mut uses, false, exits)
+        let (trimmed, _) = pr_trim_into(mut w, mut uses, false, exits)
         let named = pr_direct(mut w, f, exits)
-        let kept = pr_promote(mut w, f)
+        let (kept, moved) = pr_promote(mut w, f, mut refused)
         let copied = pr_local_slots(mut w)
         direct = direct || named
         promoted = promoted || kept
         forwarded = forwarded || copied
-        more = named || kept || copied
+        // An unused slot alone asks for another round only while there was something to trim.
+        more = named || moved || copied || kept && trimmed
         round += 1
     }
     (direct, promoted, forwarded)
@@ -3972,7 +4045,11 @@ fn pr_split(b: ir.Body, mut k: Known) -> Option[ir.Body] {
     }
     let _ = know_flow(w, mut k)
     let taken = match view k.flow {
-        Some(f) => pr_promote(mut w, f),
+        Some(f) => {
+            let mut refused: List[u64] = ir.empty_list()
+            let (kept, _) = pr_promote(mut w, f, mut refused)
+            kept
+        }
         None => false,
     }
     let mut left = !taken
