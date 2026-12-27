@@ -31,13 +31,27 @@ type LayoutRow {
     id: u64,
     required: u64,
     hash: DigestKey,
+    // The turn of the one body it answers for, or SHARED_LAYOUT.
     owner: u64,
-    dependencies: u64,
+}
+
+const SHARED_LAYOUT: u64 = 0
+
+// What the drop and clone hooks of a type are in the pools of its pack: the
+// instance and the signature of each.
+type HookRows: key {
+    drop: Option[(u32, u32)],
+    clone: Option[(u32, u32)],
 }
 
 // Direct mapped by pool row.
 type LayoutMemo {
     rows: List[LayoutRow],
+    // For each type of the pack, its hooks in the first body that held it.
+    hooks: List[Option[HookRows]],
+    turn: u64,
+    // The owner of what this turn computes, once known.
+    owner: Option[u64],
 }
 
 fn layout_memo() -> LayoutMemo {
@@ -45,7 +59,7 @@ fn layout_memo() -> LayoutMemo {
 }
 
 // A pack repeats its pool types across thousands of members. One row for each
-// type keeps every walk it can share. The ceiling holds a memo under 640 KiB.
+// type keeps every walk it can share. The ceiling holds the rows under 640 KiB.
 fn layout_memo_for(types: u64) -> LayoutMemo {
     let n = if types < 64 {
         64u64
@@ -56,71 +70,96 @@ fn layout_memo_for(types: u64) -> LayoutMemo {
     }
     let mut rows: List[LayoutRow] = list.with_capacity(n)
     for _ in 0u64 .. n {
-        list.push(mut rows, LayoutRow(id: 0, required: 0, hash: (0, 0, 0, 0), owner: 0, dependencies: 0))
+        list.push(mut rows, LayoutRow(id: 0, required: 0, hash: (0, 0, 0, 0), owner: 0))
     }
-    LayoutMemo(rows: take rows)
+    let mut hooks: List[Option[HookRows]] = list.with_capacity(types)
+    for _ in 0u64 .. types {
+        list.push(mut hooks, None)
+    }
+    LayoutMemo(rows: take rows, hooks: take hooks, turn: 0, owner: None)
 }
 
 fn layout_hash(raw: Bytes, m: Module, id: u32, mut memo: LayoutMemo, mut d: Debit) -> Result[Inline[u8, 32], AdmissionError] {
-    member_layout(raw, m, id, 0, [], 0, mut memo, mut d)
+    member_layout(raw, m, id, unpacked(), mut memo, mut d)
 }
 
-fn layout_bit(pool: u32) -> u64 {
-    let id: u64 = int.widen(pool)
-    1u64 << (id % 64)
+// Stands for a body that is in no pack.
+fn unpacked() -> PackedBody {
+    let none = Span(start: 0, end: 0)
+    PackedBody(
+        hash: [0; 32],
+        shapes: [],
+        hooks: [],
+        signatures: [],
+        pointees: [],
+        instances: [],
+        statics: clone(none),
+        functions: clone(none),
+        annex: none,
+    )
 }
 
-fn layout_hooks(shapes: List[u32], hooks: List[Hook]) -> u64 {
-    let mut mask = 0u64
-    for hook in hooks {
-        if option.is_some(hook.functions.drop) || option.is_some(hook.functions.clone) {
-            mask = mask | layout_bit(shapes[int.widen(hook.local)])
+// Each body takes a turn.
+fn next_layout_turn(mut memo: LayoutMemo) {
+    memo.turn += 1
+    memo.owner = None
+}
+
+fn hook_rows(m: Module, b: PackedBody, hook: Option[u32]) -> Option[(u32, u32)] {
+    let f = view m.functions[int.widen(hook?)]
+    Some((b.instances[int.widen(f.instance)], b.signatures[int.widen(f.signature)]))
+}
+
+// unpack_body writes every pool row a body names with the same bytes, apart
+// from local ids and hooks. Closure numbering erases the ids, and only drop and
+// clone hooks can change a kind-zero layout. So bodies that agree on those
+// hooks for every type agree on every layout.
+fn layout_owner(m: Module, b: PackedBody, mut memo: LayoutMemo) -> u64 {
+    for local in 0u64 .. list.len(b.shapes) {
+        let held = view m.tables.shapes[local].hooks
+        let mine = HookRows(drop: hook_rows(m, b, held.drop), clone: hook_rows(m, b, held.clone))
+        let at: u64 = int.widen(b.shapes[local])
+        if let Some(first) = memo.hooks[at] {
+            if first != mine {
+                return memo.turn
+            }
+        } else {
+            memo.hooks[at] = Some(mine)
         }
     }
-    mask
+    SHARED_LAYOUT
 }
 
-// unpack_body maps every pool reference to the same local row throughout
-// a member. Closure numbering erases those local ids. Only drop and clone
-// hooks can change a kind-zero layout within a pack. A mask collision
-// conservatively forces another walk, as does a tight decode budget.
 fn member_layout(
     raw: Bytes,
     m: Module,
     id: u32,
-    owner: u64,
-    shapes: List[u32],
-    hooks: u64,
+    packed: PackedBody,
     mut memo: LayoutMemo,
     mut d: Debit,
 ) -> Result[Inline[u8, 32], AdmissionError] {
-    let root: u64 = if list.is_empty(shapes) {
-        int.widen(id)
-    } else {
-        int.widen(shapes[int.widen(id)])
+    let mut root: u64 = int.widen(id)
+    let mut owner = memo.turn
+    if !list.is_empty(packed.shapes) {
+        root = int.widen(packed.shapes[root])
+        owner = if let Some(known) = memo.owner {
+            known
+        } else {
+            layout_owner(m, packed, mut memo)
+        }
+        memo.owner = Some(owner)
     }
     let i = root % list.len(memo.rows)
     let available = d.limits.decoded_bytes - d.decoded
     {
         let row = view memo.rows[i]
-        if row.id == root + 1
-            && row.required <= available
-            && (row.owner == owner || (row.dependencies != 0 && (row.dependencies & hooks) == 0)) {
+        if row.id == root + 1 && row.required <= available && row.owner == owner {
             return Ok(digest_bytes(row.hash))
         }
     }
     let held = d.decoded
     let c = number_closure(m, id, 0, mut d)?
     let h = closure_digest(raw, m, c, mut d)?
-    let mut dependencies = 0u64
-    if !list.is_empty(shapes) {
-        for local in c.shapes.ids {
-            dependencies = dependencies | layout_bit(shapes[int.widen(local)])
-        }
-        if (dependencies & hooks) != 0 {
-            dependencies = 0
-        }
-    }
     // The walk only releases replaced capacities. Each replacement is
     // at least as large as its predecessor, so even during growth at most
     // twice the retained bytes were simultaneously charged.
@@ -135,7 +174,6 @@ fn member_layout(
         },
         hash: digest_key(h),
         owner: owner,
-        dependencies: dependencies,
     )
     Ok(h)
 }
@@ -257,6 +295,8 @@ fn summarize(
     raw: Bytes,
     annex: Bytes,
     body: DecodedBody,
+    shapes: List[u32],
+    mut known: PoolLayouts,
     layout: LayoutHash,
     mut engine: Option[AdmissionError],
     mut late: Deferred,
@@ -265,7 +305,7 @@ fn summarize(
     let m = view body.module
     let a = decode_annex(annex, m, mut d)?
     if list.is_empty(body.constants) {
-        if let Error(take failure) = check_core(raw, m, mut d) {
+        if let Error(take failure) = check_pooled_core(raw, m, shapes, mut known, mut d) {
             let InvalidCoreIr(why) = view failure else { return Error(take failure) }
             if option.is_none(late.wf) {
                 let name = function_identity(raw, m, 0)?.definition

@@ -2,11 +2,36 @@
 // compiler/hirsel-code-admission, exercising streaming_chain.check_inventory_data,
 // Native Tasks + channels, bound-bytes isolation, and canonical admission.
 
-fn sc_layout_changes(raw: Bytes, shapes: List[u32], warm: LayoutMemo) -> Result[(), String] {
+// Reusing the layouts of other bodies answers, charges and refuses as a fresh
+// walk does.
+fn sc_same_layouts(raw: Bytes, m: Module, shapes: List[u32], mut known: PoolLayouts, d: Debit) {
+    let mut whole = clone(d)
+    let (layouts, states) = result.unwrap(fixed_recipes(raw, m, mut whole))
+    let cost = whole.decoded - d.decoded
+    for room in [cost, cost - 1, cost / 2, cost] {
+        let mut a = clone(d)
+        a.limits.decoded_bytes = d.decoded + room
+        let mut b = clone(a)
+        match pooled_recipes(raw, m, shapes, mut known, mut b) {
+            Ok((got, drops)) => assert(room == cost && got == layouts && drops == states),
+            Error(hit) => {
+                let Error(cold) = fixed_recipes(raw, m, mut a) else {
+                    fail("only the warm walk was refused")
+                }
+                assert(publication_error(cold) == publication_error(hit))
+            },
+        }
+        assert(room != cost || b.decoded == whole.decoded)
+    }
+}
+
+fn sc_layout_changes(raw: Bytes, packed: PackedBody, warm: LayoutMemo) -> Result[(), String] {
     let mut d = debit(sc_control_limits(), [0; 32])
     let mut body = result.unwrap(decode_body(raw, mut d))
     let plain = result.unwrap(abi_type_closure(raw, body.module, 0, mut d))
     let mut memo = clone(warm)
+    let mut known = pool_layouts(48)
+    sc_same_layouts(raw, body.module, packed.shapes, mut known, d)
     for local in [0u64, 1u64, 23u64, 47u64] {
         for drop in [false, true] {
             let mut hooks = empty_hooks()
@@ -15,18 +40,22 @@ fn sc_layout_changes(raw: Bytes, shapes: List[u32], warm: LayoutMemo) -> Result[
             } else {
                 hooks.clone = Some(0)
             }
-            body.module.tables.shapes[local].hooks = clone(hooks)
-            let changes: List[Hook] = [Hook(local: int.truncate(local), functions: take hooks)]
-            let mask = layout_hooks(shapes, changes)
+            body.module.tables.shapes[local].hooks = take hooks
             let want = result.unwrap(abi_type_closure(raw, body.module, 0, mut d))
+            next_layout_turn(mut memo)
             let got = result
-                .unwrap(member_layout(raw, body.module, 0, 100, shapes, mask, mut memo, mut d))
+                .unwrap(member_layout(raw, body.module, 0, packed, mut memo, mut d))
             assert(got == want && got != plain)
+            let mut hooked = pool_layouts(48)
+            sc_same_layouts(raw, body.module, packed.shapes, mut hooked, d)
+            sc_same_layouts(raw, body.module, packed.shapes, mut known, d)
             body.module.tables.shapes[local].hooks = empty_hooks()
+            next_layout_turn(mut memo)
             assert(
-                result.unwrap(member_layout(raw, body.module, 0, 101, shapes, 0, mut memo, mut d))
+                result.unwrap(member_layout(raw, body.module, 0, packed, mut memo, mut d))
                     == plain,
             )
+            sc_same_layouts(raw, body.module, packed.shapes, mut hooked, d)
         }
     }
     for room in [0u64, 127u64, 128u64, 256u64, 1024u64, 2048u64] {
@@ -36,11 +65,13 @@ fn sc_layout_changes(raw: Bytes, shapes: List[u32], warm: LayoutMemo) -> Result[
         let Error(cold) = abi_type_closure(raw, body.module, 0, mut a) else {
             return Error("cold limit")
         }
-        let Error(hit) = member_layout(raw, body.module, 0, 102, shapes, 0, mut memo, mut b) else {
+        next_layout_turn(mut memo)
+        let Error(hit) = member_layout(raw, body.module, 0, packed, mut memo, mut b) else {
             return Error("warm limit")
         }
         assert(publication_error(cold) == publication_error(hit) && a.decoded == b.decoded)
     }
+    next_layout_turn(mut memo)
     let mut changed = clone(raw)
     let last = body.module.tables.instances[0].wire.refs[0].start - 2
     changed[last] = changed[last] ^ 1
@@ -50,7 +81,7 @@ fn sc_layout_changes(raw: Bytes, shapes: List[u32], warm: LayoutMemo) -> Result[
         id: u32,
         mut budget: Debit,
     ) -> Result[Inline[u8, 32], AdmissionError] {
-        member_layout(data, m, id, 103, shapes, 0, mut memo, mut budget)
+        member_layout(data, m, id, packed, mut memo, mut budget)
     }
     let mut other = clone(d)
     let Error(Malformed(cold)) = decode_body(changed, mut d) else {
@@ -92,7 +123,7 @@ fn packed_members_share_only_unchanged_layout_walks() -> Result[(), String] {
     let values = result.unwrap(value_index(c, mut d))
     let mut used: Bytes = []
     let p = view reuse.rows[0].pack
-    let mut memo = layout_memo()
+    let mut memo = pack_memo(Some(clone(p)))
     let mut late = nothing_deferred()
     let mut engine: Option[AdmissionError] = None
     for i in 0u64 .. seen {
@@ -103,7 +134,7 @@ fn packed_members_share_only_unchanged_layout_walks() -> Result[(), String] {
             return Error("annex")
         }
         let mut other = clone(d)
-        let mut fresh = layout_memo()
+        let mut fresh = pack_memo(None)
         let cold = result
             .unwrap(summarize_pair(
             c.recipe,
@@ -113,9 +144,9 @@ fn packed_members_share_only_unchanged_layout_walks() -> Result[(), String] {
             raw,
             annex,
             pair,
-            [],
-            [],
-            mut fresh,
+            unpacked(),
+            mut fresh.digests,
+            mut fresh.layouts,
             values,
             mut used,
             unread,
@@ -132,9 +163,9 @@ fn packed_members_share_only_unchanged_layout_walks() -> Result[(), String] {
             raw,
             annex,
             pair,
-            item.shapes,
-            item.hooks,
-            mut memo,
+            item,
+            mut memo.digests,
+            mut memo.layouts,
             values,
             mut used,
             unread,
@@ -148,11 +179,10 @@ fn packed_members_share_only_unchanged_layout_walks() -> Result[(), String] {
         )
         assert(other.decoded == d.decoded && other.slots == d.slots && other.members == d.members)
         let pool: u64 = int.widen(item.shapes[0])
-        assert(fresh.rows[0].id == 1 && fresh.rows[0].owner == i)
-        let row = view memo.rows[pool % list.len(memo.rows)]
-        assert(row.id == pool + 1 && row.owner == 0)
+        let row = view memo.digests.rows[pool % list.len(memo.digests.rows)]
+        assert(row.id == pool + 1 && row.owner == SHARED_LAYOUT)
         if i == 1 {
-            sc_layout_changes(raw, item.shapes, memo)?
+            sc_layout_changes(raw, item, memo.digests)?
         }
         d.decoded -= list.len(raw)
     }
