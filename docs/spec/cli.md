@@ -8,7 +8,7 @@ the options accepted by a command.
 A finite command that supports JSON writes exactly one newline-terminated
 `Envelope<R>` to stdout, on success or refusal. The envelope has `v: 2`,
 `command`, `contract`, `exit`, `exit_class`, `outcome`, `result`, `diagnostics`,
-`error`, and `next`; `target` and `operation` are optional. `contract` is `read`,
+`error`, and `next`; `target`, `operation` and, on a plan, `digests` are optional. `contract` is `read`,
 `plan`, `submit`, `execute`, or `wait`. `exit` matches the process status.
 Read command-specific data under `result`. `next` contains typed follow-up
 commands with their arguments. `config export --json` and `sdk json` wrap their
@@ -760,9 +760,21 @@ without `--wait`. Ctrl-C exits 130, leaves the operation unchanged and prints th
 `op get` command that reads it later.
 
 `hirsel op get @PLAN.json` reads the operation that a [saved plan](#submitting-a-release) names, with
-the same options and the same answer. A file that is not one whole plan exits 2 and names
-the field at fault, and a plan of another host than the context names exits 1. Both are
+the same options and the same answer. A file that is not one whole plan, or was
+[changed after it was written](#a-saved-plan-is-used-as-written), exits 2 and names the field at fault, and a plan of another host than the context names exits 1. Both are
 refused before any host is asked.
+
+### A saved plan is used as written
+
+A plan reply records the SHA-256 of each of its parts under `digests`. `op decide`, `op get` and
+`op inspect` compare every part of the file with that record before they do anything else. If a
+value was changed, added or removed, the command exits 2, names the part and asks for a new plan.
+This includes the parts that the command does not otherwise use, such as a permission offer or its
+review text. To change what an App is granted, change the App and plan again: an edit to the plan
+file cannot do it. Whitespace and the order of members do not matter. A plan file without `digests`
+is refused too.
+
+This catches a mistaken edit. It is not a signature and does not show who wrote the file.
 
 ### Inspecting a plan or a request
 
@@ -1044,7 +1056,7 @@ Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE
 Every plan reports `result.topology`. It has `policy_digest`, `snapshot_revision`, `sample_age_seconds`, `reasons` and `failure_scenarios`, plus one entry per root in `roots`. Each root entry lists `required_capabilities`, eligible `regions`, the evaluated `target`, `profile`, `carrier`, `dependencies`, `headroom`, the state of each fact in `facts` and the facts not yet `Verified` in `missing_evidence`. A fact is `Verified`, `Declared` or `Unknown`. A declaration or a supplied digest whose object is not local is `Declared`, never `Verified`. An offline plan reads no snapshot and measures nothing. It reports `catalog`, `contact`, `store` and `headroom` as `Unknown`, and leaves `policy_digest`, `snapshot_revision` and `sample_age_seconds` null. The text output adds one `blocker` line: the first actionable local blocker, or `no local blocker` followed by how to plan against the Catalog. An offline plan opens no socket, starts no process and saves no operation receipt.
 An app release plan with `--offline --request-id D` also reads the parent operation this machine recorded for `D` and writes nothing. If no parent was recorded, `operation.recorded` is `false`. Otherwise `operation` carries the recorded `review_digest` and `children`, and `dispatch` is `none` before the first child could have been sent or `possible` after. When `dispatch` is `possible`, the `blocker` line is `OutcomeUnknown`, and a new plan never replaces the recorded children. If a child could have been sent but the recovery record is missing, the plan refuses with `OutcomeUnknown` and recreates nothing. A standalone package has no parent operation, so `--offline --request-id` refuses it.
 A refusal whose message starts with a typed reason gets the same `blocker REASON: next action (BOUNDARY)` line in the text output. When known, BOUNDARY names each `catalog/AUTHORITY` the operation touches (or the target authority) and the `--request-id` to resume with. The typed reasons are `NoContact`, `NoPermittedPath`, `ProfileTooLarge`, `TransitExhausted`, `OperatorRequired`, `CatalogChanged`, `AdmissionHeld`, `StoreUnreachable`, `NoIndependentWitness`, `NoEligibleTarget`, `OriginUnapproved`, `StalePlan` and `OutcomeUnknown`. The exit status and refusal code stay those of the owning command. A release deploy also prints `review DIGEST` and one `child ROLE GROUP catalog/AUTHORITY request ID (OPERATION)` line for each entry in `operation.children`.
-Pass `--plan-out FILE` to write the rendered JSON envelope to `FILE`. `hirsel op decide` settles [a held retirement](#deciding-a-held-retirement) or [a held deployment](#deciding-a-held-deployment).
+Pass `--plan-out FILE` to write the rendered JSON envelope to `FILE`. The file is [used as written](#a-saved-plan-is-used-as-written): to change a plan, make a new one. `hirsel op decide` settles [a held retirement](#deciding-a-held-retirement) or [a held deployment](#deciding-a-held-deployment).
 The command uses the selected host context. A source deployment publishes that package. Supply `--source ROOT` to resolve the manifest and source packages relative to a larger tree.
 For an attested recipe, `--code-store DIR` selects its local object store. Without it, deploy looks in the user's compiler store for loose or packed recipes. An offline plan with `--code-store` reports `recipe_resolved: true` when it reads and checks every bound recipe locally, with the objects it reaches; a damaged recipe or one built from other sources refuses the plan. If the default stores lack the recipe, the plan reports `recipe_resolved: false` and gives the hash and store paths in `recipe_unresolved`, and a release plan lists that slot in `unresolved`: a supplied digest whose object is not local is never reported as verified. The offline result lists roots whose templates, grants and sizing remain unchecked in `result.unchecked`. The list is empty when every root was checked. The outcome phase names any unchecked roots. The offline result also carries each root's sealed `secrets` by name and policy. Each HTTP front lists its `routes` in match order with prefix, exposure, methods and limits, header names only; each name reports `wildcard`; a TURN front reports `ttl_seconds`. The Program declares its grants.
 The operator admits an attested publisher with `--set deploy.trusted=true` or `--set deploy.trusted.MEMBER=true`; a member setting overrides the global one. The default author class admits source only.

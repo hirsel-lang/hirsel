@@ -16,6 +16,110 @@ fn fault(name: String, message: String) -> Result[Plan, Fault] {
     Error(Fault(field: clone(name), message: clone(message)))
 }
 
+// The objects whose members have a digest each. Any other member has one for its whole value.
+fn split(path: String) -> bool {
+    list.contains(
+        ["outcome", "operation", "result", "result.installation", "result.rollback"],
+        path,
+    )
+}
+
+// The digest does not depend on whitespace or member order. An object that gives a member twice
+// has none.
+fn digest(x: std.json.Json) -> String {
+    let mut text = ""
+    match std.json.push_canonical(mut text, x) {
+        Ok(_) => std.sha256.hex_of(std.sha256.hash(string.as_bytes(text))),
+        Error(DuplicateKey | InvalidCanonicalNumber) => "",
+    }
+}
+
+fn digests(mut out: List[(String, String)], prefix: String, x: std.json.Json) {
+    let Obj(fields) = x else {
+        return
+    }
+    let index = std.json.index(fields)
+    for i in 0u64 .. seq.len(fields) {
+        let Some((key, v)) = std.json.shown(index, i) else {
+            continue
+        }
+        let path = "\(prefix)\(key)"
+        if path == "digests" {
+            continue
+        }
+        if let Obj(inner) = v {
+            if split(path) && !std.json.has_duplicates(std.json.index(inner)) {
+                digests(mut out, "\(path).", v)
+                continue
+            }
+        }
+        list.push(mut out, (take path, digest(v)))
+    }
+}
+
+/// Adds the member `digests` to a plan reply, so that its readers notice a mistaken edit of the
+/// saved file. Anyone can compute the digests, so they do not show who wrote the file.
+pub fn record(reply: String) -> String {
+    let open = option.unwrap(string.strip_suffix(reply, "}\n"))
+    let mut parts: List[(String, String)] = []
+    region r {
+        digests(mut parts, "", result.unwrap(std.json.parse(r, clone(reply))))
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    for (path, value) in parts {
+        std.json.builder_field_str(mut b, path, value)
+    }
+    std.json.end_object(mut b)
+    "\(open),\"digests\":\(std.json.finish_builder(take b))}\n"
+}
+
+/// Refuses a reply in which any part differs from what `record` saw.
+pub fn unchanged(reply: std.json.Json) -> Result[(), Fault] {
+    let again =
+        "Make a new plan and use its file. To change what an App is granted, change the App, not the plan file"
+    let edited = fn(path: String, why: String) -> Fault {
+        Fault(field: clone(path), message: "\(why). \(again)")
+    }
+    if let Obj(fields) = reply {
+        if std.json.has_duplicates(std.json.index(fields)) {
+            return Error(edited("plan", "a member is given twice"))
+        }
+    }
+    let Some(Obj(recorded)) = std.json.field(reply, "digests") else {
+        return Error(edited("digests", "the file does not record what was planned"))
+    }
+    let mut parts: List[(String, String)] = []
+    digests(mut parts, "", reply)
+    let mut now: Map[String, String] = map.new()
+    for (path, value) in parts {
+        if string.is_empty(value) {
+            return Error(edited(path, "it gives a member twice or a number out of range"))
+        }
+        map.insert(mut now, clone(path), clone(value))
+    }
+    let index = std.json.index(recorded)
+    for i in 0u64 .. seq.len(recorded) {
+        let Some((path, value)) = std.json.shown(index, i) else {
+            continue
+        }
+        let Some(found) = map.remove(mut now, path) else {
+            return Error(edited(path, "this part was removed after the plan was written"))
+        }
+        let same = match std.json.as_text(value) {
+            Some(text) => text == found,
+            None => false,
+        }
+        if !same {
+            return Error(edited(path, "this part was changed after the plan was written"))
+        }
+    }
+    for (path, _) in now {
+        return Error(edited(path, "this part was added after the plan was written"))
+    }
+    Ok(())
+}
+
 fn number(x: std.json.Json, key: String) -> Option[u64] {
     std.json.as_u64(std.json.field(x, key)?)
 }
@@ -148,6 +252,7 @@ pub fn read(reply: std.json.Json, version: u64) -> Result[Plan, Fault] {
     if number(reply, "v") != Some(version) {
         return fault("", "expected a v\(version) plan reply")
     }
+    unchanged(reply)?
     if number(reply, "exit") != Some(0) {
         return fault("exit", "the plan must have succeeded")
     }
