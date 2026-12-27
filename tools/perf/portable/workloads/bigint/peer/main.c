@@ -1,0 +1,9 @@
+#include "tommath.h"
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+static void operand(mp_int *a, uint64_t n, uint64_t salt){ uint32_t *l=malloc(n*4); uint64_t s=salt; for(uint64_t i=0;i<n;i++){s=(s*1664525+1013904223)%4294967296ULL; uint32_t w=(uint32_t)((s>>7)|((s&127)<<25)); if(i+1==n)w|=0x80000000u; l[i]=w;} mp_import(a,n,-1,4,-1,0,l); free(l); }
+static uint32_t residue(const mp_int *a){ mp_int p,r; mp_init_set(&p,4294967291u); mp_init(&r); mp_mod(a,&p,&r); uint32_t d=(uint32_t)mp_get_mag_u64(&r); mp_clear(&p); mp_clear(&r); return d; }
+static uint64_t text_sum(const char *s,size_t n){uint64_t h=0;for(size_t i=0;i<n;i++)h=(h*257+(unsigned char)s[i])%4294967291ULL;return h;}
+int main(int argc,char**argv){if(argc<4)return 2; const char*op=argv[1]; uint64_t n=strtoull(argv[2],0,10), reps=strtoull(argv[3],0,10), bits=0,last=0; mp_int a,b,r,q; mp_init(&a);mp_init(&b);mp_init(&r);mp_init(&q); if(!strcmp(op,"mul")){operand(&a,n,1);operand(&b,n,2);for(uint64_t i=0;i<reps;i++){mp_add_d(&a,1,&a);mp_mul(&a,&b,&r);bits+=mp_count_bits(&r);if(i+1==reps)last=residue(&r);}} else if(!strcmp(op,"div")){operand(&a,2*n,1);operand(&b,n,2);for(uint64_t i=0;i<reps;i++){mp_add_d(&a,1,&a);mp_div(&a,&b,&q,&r);bits+=mp_count_bits(&q);if(i+1==reps)last=(uint64_t)residue(&q)+residue(&r);}} else if(!strcmp(op,"print")){operand(&a,n,1);char *s=malloc(n*12+32);for(uint64_t i=0;i<reps;i++){mp_add_d(&a,1,&a);size_t z=n*12+32;mp_to_radix(&a,s,z,&z,10);bits+=strlen(s);if(i+1==reps)last=text_sum(s,strlen(s));}} else {operand(&a,n,1);size_t z=n*12+32;char *s=malloc(z);mp_to_radix(&a,s,z,&z,10);for(uint64_t i=0;i<reps;i++){mp_read_radix(&r,s,10);bits+=mp_count_bits(&r);if(i+1==reps)last=residue(&r);}} printf("%llu %llu\n",(unsigned long long)bits,(unsigned long long)last);mp_clear(&a);mp_clear(&b);mp_clear(&r);mp_clear(&q); }
