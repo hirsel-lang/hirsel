@@ -241,7 +241,8 @@ fn dev_control_dir_error(cmd: table.Command, json: bool, message: String) -> ren
 }
 
 /// The process that `/proc/ID/stat` describes: its ID and when it started, which together name one
-/// process even after its ID is used again.
+/// process even after its ID is used again. A process that ended is none, although `/proc` lists it
+/// until its parent collects its status.
 fn process(id: String) -> Option[(u64, u64)] waits {
     let (dir, _, _) = result.ok(prepared_run.readonly_dir("/proc/\(id)"))?
     let mut text = ""
@@ -249,6 +250,9 @@ fn process(id: String) -> Option[(u64, u64)] waits {
     let (pid, _) = string.split_once(text, " ")?
     // The command name before the last parenthesis may hold spaces and parentheses.
     let (_, rest) = string.rsplit_once(text, ") ")?
+    if string.starts_with(rest, "Z") {
+        return None
+    }
     let mut at = 0u64
     for _ in 0u64 .. 19 {
         let (_, next) = string.next_split(rest, at, " ")?
@@ -288,13 +292,9 @@ fn live_session(workspace: Dir) -> Result[String, String] waits {
     Ok((take found) ?=> "no live dev session")
 }
 
-fn files_digest(workspace: Dir, files: List[String]) -> String waits {
-    let snap = watch_cli.build_snapshot(workspace, files, watch_dirs(files), map.new())
-    std.hex.encode(bytebuf.view_inline(watch_cli.snapshot_digest(snap), 0, 32))
-}
-
-/// Waits until the session has settled the contents the watched files have now.
-fn settled_edit(target: String) -> Result[watch_cli.DevEdit, String] waits {
+/// The live session of the workspace at `target`: that directory, opened to read, and the session's
+/// App state directory beneath it.
+fn session_at(target: String) -> Result[(Dir, String), String] waits {
     let at = if target == "" {
         "."
     } else {
@@ -302,6 +302,17 @@ fn settled_edit(target: String) -> Result[watch_cli.DevEdit, String] waits {
     }
     let (workspace, _, _) = prepared_run.readonly_dir(at) ?=> |_| "no live dev session"
     let path = live_session(workspace)?
+    Ok((workspace, take path))
+}
+
+fn files_digest(workspace: Dir, files: List[String]) -> String waits {
+    let snap = watch_cli.build_snapshot(workspace, files, watch_dirs(files), map.new())
+    std.hex.encode(bytebuf.view_inline(watch_cli.snapshot_digest(snap), 0, 32))
+}
+
+/// Waits until the session has settled the contents the watched files have now.
+fn settled_edit(target: String) -> Result[watch_cli.DevEdit, String] waits {
+    let (workspace, path) = session_at(target)?
     let mut chosen: Option[(List[String], String)] = None
     loop {
         let Some(take now) = live_edit(workspace, path) else {
@@ -353,7 +364,47 @@ fn launch_dev_wait(command: table.Command, target: String, json: bool) -> render
     }
 }
 
+/// Asks the live session in `target` to stop, and returns once its process is gone.
+fn stop_session(d: Dir, target: String) -> Result[(), String] waits {
+    let (workspace, path) = session_at(target)?
+    let Some(edit) = live_edit(workspace, path) else {
+        return Ok(())
+    }
+    let (pid, started) = edit.session
+    let state = app_cli.app_join_rel(target, path)
+    let Some((base, below)) = prepared_run.writable_place(d, state)? else {
+        return Error("cannot write in \(state); run hirsel dev stop in the session's directory")
+    }
+    let root = std.dir.narrow(base, below) ?=> |_| "cannot open \(state)"
+    std.file.replace(root, DEV_STOP, string.as_bytes(stop_request(edit.session)))
+        ?=> |_| "cannot write \(state)/\(DEV_STOP)"
+    while process("\(pid)") == Some((pid, started)) {
+        prepared_run.pause_ms(POLL_MS)
+    }
+    Ok(())
+}
+
+fn launch_dev_stop(
+    d: Dir,
+    command: table.Command,
+    target: String,
+    json: bool,
+) -> render.Output waits {
+    let mode = render.mode(command)
+    if let Error(why) = stop_session(d, target) {
+        let mut r = render.reason(Class(Blocked()), "unavailable", why)
+        r.field = Some("directory")
+        return render.reason_output(json, command.name, mode, r)
+    }
+    if json {
+        render.finished(command.name, mode, "Stopped", "none", "null", [], "[]")
+    } else {
+        render.Output(status: 0, out: "", err: "")
+    }
+}
+
 pub fn launch_dev_control(
+    d: Dir,
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
@@ -398,6 +449,9 @@ pub fn launch_dev_control(
     }
     if cmd == "dev wait" {
         return launch_dev_wait(command, target_dir, json)
+    }
+    if cmd == "dev stop" {
+        return launch_dev_stop(d, command, target_dir, json)
     }
     if cmd == "dev trace" || cmd == "dev calls" || cmd == "dev replay" {
         if cmd == "dev trace" && parse.has_option(commands, request, "--follow") {
@@ -457,6 +511,8 @@ const DEV_RECORD: String = "dev-release"
 
 const DEV_EDIT: String = "dev-edit"
 
+const DEV_STOP: String = "dev-stop"
+
 const RESTART_NEEDED: String = "restart_needed: restart hirsel dev to run the new program"
 
 type Session {
@@ -477,6 +533,21 @@ type Session {
     commands: List[table.Command],
     foreground: bool,
     packages: compiler_flags_core.PackageSource,
+}
+
+/// What `hirsel dev stop` writes to `DEV_STOP` for the session of this process. A request that an
+/// earlier session left behind names another process.
+fn stop_request(session: (u64, u64)) -> String {
+    "\(session.0) \(session.1)\n"
+}
+
+fn stop_asked(session: Session) -> bool waits {
+    let Ok((state, _, _)) = prepared_run.readonly_dir(session.state) else {
+        return false
+    }
+    let mut text = ""
+    result.is_ok(std.file.read_string_bounded(state, mut text, DEV_STOP, 64))
+        && text == stop_request(option.unwrap_or(process("self"), (0, 0)))
 }
 
 // A session ends with its program's status, without one when its host stops, or on a failure.
@@ -635,7 +706,9 @@ fn remove_addresses(d: Dir, session: Session, places: List[app_cli.DevPlace]) wa
     for place in places {
         let _ = std.file.remove(d, "\(address_path(session, place.key))/addresses.json")
     }
-    let _ = std.file.remove(d, "\(session.root)/\(DEV_EDIT)")
+    for name in [DEV_EDIT, DEV_STOP] {
+        let _ = std.file.remove(d, "\(session.root)/\(name)")
+    }
 }
 
 fn dev_history(d: Dir, root: String) -> (Map[String, u64], List[String]) waits {
@@ -792,11 +865,7 @@ fn publish(
         let (_, held) = dev_history(d, session.root)
         let release = release_input.encode(app, held, members, [], None)?
         release_input.check_size(list.len(release))?
-        let (
-            status,
-            out,
-            err,
-        ) = publish_release(session.launcher, session.state, "-", "approve", release)?
+        let (status, out, err) = publish_release(session, "-", "approve", release)?
         if status != 0 {
             last = helper_reason(status, err)
             if status != 75 {
@@ -823,11 +892,7 @@ fn publish(
         let mut answer: Bytes = []
         let mut why: Bytes = []
         loop {
-            let (
-                status,
-                take said,
-                take problem,
-            ) = publish_release(session.launcher, session.state, digest, mode, release)?
+            let (status, take said, take problem) = publish_release(session, digest, mode, release)?
             code = status
             answer = take said
             why = take problem
@@ -1091,6 +1156,11 @@ fn tick(
     mut program: List[Proc],
     ms: i64,
 ) -> Result[Step, Exit] waits {
+    if stop_asked(session) {
+        stop(mut program)
+        stop(mut child)
+        return Ok(Ended(Ok(None)))
+    }
     if list.is_empty(program) {
         if list.is_empty(child) {
             prepared_run.pause_ms(ms)
@@ -1417,18 +1487,23 @@ fn start_dev_host(
     Ok(take child)
 }
 
-/// `fleet_ask publish WANTED MODE` in `state` with one release as its input.
+/// `fleet_ask publish WANTED MODE` for the session's host with one release as its input. It takes as
+/// long as the build, so a request to stop the session ends it.
 fn publish_release(
-    launcher: prepared_run.Launcher,
-    state: String,
+    session: Session,
     wanted: String,
     mode: String,
     release: Bytes,
 ) -> Result[(u8, Bytes, Bytes), String] waits {
+    let state = view session.state
     let (_, dev, ino) = prepared_run.readonly_dir(state) ?=> |_| "cannot open \(state)"
     let words: List[String] = ["fleet_ask", "publish", clone(wanted), clone(mode)]
-    let started = prepared_run.spawn_bound(
-        launcher,
+    let (
+        take child,
+        take output,
+        take errors,
+    ) = prepared_run.spawn_bound(
+        session.launcher,
         "fleet_ask",
         state,
         words,
@@ -1436,7 +1511,16 @@ fn publish_release(
         release,
         15,
     )?
-    Ok(prepared_run.helper_answer(take started, 16777216))
+    let mut asked: List[Proc] = [take child]
+    while !prepared_run.ended_within(asked, POLL_MS) {
+        if stop_asked(session) {
+            let _ = exec.signal(mut asked[0], SigKill)
+            let _ = exec.wait(mut asked[0], Never)
+            return Error("hirsel dev was asked to stop")
+        }
+    }
+    let ended = option.unwrap(list.pop(mut asked))
+    Ok(prepared_run.helper_answer((take ended, take output, take errors), 16777216))
 }
 
 /// The TCP ports that /proc/self/net/tcp lists as listening. Another program may still take a
