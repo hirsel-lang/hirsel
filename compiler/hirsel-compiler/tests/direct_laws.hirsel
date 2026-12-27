@@ -582,6 +582,481 @@ fn reference_order_survives_sparse_symbols_and_forward_calls() -> Result[(), ()]
     Ok(())
 }
 
+fn scalar_code(p: machine.Plan) -> Bytes {
+    let m = encoded(p, 0, 0)
+    let code = code_of(m)
+    let insns = decoded(code)
+    assert(list.len(insns) == list.len(m.exec.insns))
+    for j in 0u64 .. list.len(insns) {
+        assert(insns[j].at == m.exec.insns[j])
+    }
+    code
+}
+
+fn scalar_exit(mut p: machine.Plan, n: u64) {
+    list.push(
+        mut p.blocks,
+        machine.MBlock(
+            kind: machine.Exit,
+            ops: [
+                machine.Imm(dst: machine.RAX, bits: n),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        ),
+    )
+}
+
+fn scalar_guard(mut ops: List[machine.Op], r: u8, signed: bool, target: u64) {
+    list.push(mut ops, machine.Extend(dst: machine.R10, src: r, width: 4, signed: signed))
+    list.push(mut ops, machine.Cmp(left: machine.R10, right: r))
+    list.push(mut ops, machine.Branch(cond: machine.NonZero, to: target))
+}
+
+@test
+fn x86_checked_chains_keep_the_first_trap_and_extend_each_wide_use() {
+    for signed in [true, false] {
+        for wide in [false, true] {
+            let mut ops: List[
+                machine.Op,
+            ] = [machine.Arith(op: machine.Add, dst: machine.RDI, src: machine.RSI)]
+            scalar_guard(mut ops, machine.RDI, signed, 2)
+            if wide {
+                list.push(mut ops, br_move(machine.R9, machine.RDI))
+            }
+            list.push(mut ops, machine.Origin(inst: 1))
+            list.push(mut ops, machine.Imm(dst: machine.RAX, bits: 1))
+            list.push(mut ops, machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.RDI))
+            scalar_guard(mut ops, machine.RAX, signed, 3)
+            if wide {
+                list.push(
+                    mut ops,
+                    machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.R9),
+                )
+            }
+            let mut p = word_sequence(take ops)
+            scalar_exit(mut p, 0x100000000)
+            scalar_exit(mut p, 0x100000001)
+            let code = scalar_code(p)
+            let mut extensions = 0u64
+            let mut guards = 0u64
+            for insn in result.unwrap(x86_model.decode(code)) {
+                if let x86_model.Extend(signed: true, from: 32, ..) = insn.op {
+                    extensions += 1
+                }
+                if let x86_model.Jump(cond: Some(c), ..) = insn.op {
+                    assert(
+                        c
+                            == if signed {
+                                0u8
+                            } else {
+                                2u8
+                            },
+                    )
+                    guards += 1
+                }
+            }
+            assert(guards == 2)
+            assert(
+                extensions
+                    == if !signed {
+                        0u64
+                    } else if wide {
+                        2
+                    } else {
+                        1
+                    },
+            )
+            let hi = if signed {
+                0x7fffffffu64
+            } else {
+                0xffffffffu64
+            }
+            assert(word_result(code, hi, 1) == 0x100000000)
+            assert(word_result(code, hi, 0) == 0x100000001)
+            assert(
+                word_result(code, hi - 1, 0)
+                    == if wide {
+                        hi ^ (hi - 1)
+                    } else {
+                        hi
+                    },
+            )
+            if signed {
+                let lo: u64 = int.truncate(-2147483648i64)
+                assert(word_result(code, lo, int.U64_MAX) == 0x100000000)
+                assert(
+                    word_result(code, lo, 0)
+                        == if wide {
+                            1u64
+                        } else {
+                            lo + 1
+                        },
+                )
+                assert(
+                    word_result(code, int.U64_MAX, 0)
+                        == if wide {
+                            int.U64_MAX
+                        } else {
+                            0
+                        },
+                )
+            }
+        }
+    }
+}
+
+@test
+fn x86_one_bit_masks_require_dead_results_and_keep_count_guards() {
+    for width in [32u64, 64u64] {
+        for live in [0u8, 1u8, 2u8] {
+            for reverse in [false, true] {
+                let d = if reverse {
+                    machine.RDI
+                } else {
+                    machine.R8
+                }
+                let s = if reverse {
+                    machine.R8
+                } else {
+                    machine.RDI
+                }
+                let mut p = predicate_arms(
+                    [
+                        machine.CmpImm(left: machine.RSI, imm: int.narrow(width)),
+                        machine.Branch(cond: machine.AboveEq, to: 3),
+                        machine.Imm(dst: machine.R8, bits: 1),
+                        br_move(machine.RCX, machine.RSI),
+                        machine.Shift(op: machine.ShiftLeft, dst: machine.R8),
+                        machine.Arith(op: machine.And, dst: d, src: s),
+                        machine.Test(d),
+                    ],
+                    d,
+                    live,
+                )
+                scalar_exit(mut p, 17)
+                x86_64.tighten(mut p)
+                let code = scalar_code(p)
+                assert(has_bytes(code, b"\x48\x0f\xa3\xf7") == (live == 0))
+                for n in [0u64, 31u64, 32u64, 63u64, 64u64, int.U64_MAX] {
+                    for x in [0u64, 0x8000000180000001u64] {
+                        let masked = x & (1u64 << (n & 63))
+                        let want = if n >= width {
+                            17u64
+                        } else if masked == 0 {
+                            if live == 1 {
+                                0u64
+                            } else {
+                                11
+                            }
+                        } else if live == 2 {
+                            masked
+                        } else {
+                            13
+                        }
+                        assert(word_result(code, x, n) == want)
+                    }
+                }
+            }
+        }
+    }
+    for mask in [1u64, 3u64] {
+        let mut p = predicate_arms(
+            [
+                machine.Imm(dst: machine.R8, bits: mask),
+                br_move(machine.RCX, machine.RSI),
+                machine.ArithImm(op: machine.And, dst: machine.RCX, imm: 31),
+                machine.Shift(op: machine.ShiftLeft, dst: machine.R8),
+                machine.Arith(op: machine.And, dst: machine.R8, src: machine.RDI),
+                machine.Test(machine.R8),
+            ],
+            machine.R8,
+            0,
+        )
+        x86_64.tighten(mut p)
+        let code = scalar_code(p)
+        assert(has_bytes(code, b"\x0f\xa3") == (mask == 1))
+        assert(word_result(code, 1, 32) == 13)
+        assert(
+            word_result(code, 2, 64)
+                == if mask == 1 {
+                    11u64
+                } else {
+                    13
+                },
+        )
+    }
+}
+
+@test
+fn x86_low_products_use_signed_immediates_only_at_the_result_width() {
+    for (
+        bits,
+        short,
+    ) in [
+        (127u64, true),
+        (128u64, false),
+        (0x7fffffffu64, false),
+        (0x80000000u64, false),
+        (0x9e3779b1u64, false),
+        (0xffffff7fu64, false),
+        (0xffffff80u64, true),
+        (0xffffffffu64, true),
+        (int.U64_MAX - 127, true),
+    ] {
+        for low in [false, true] {
+            let mut ops: List[
+                machine.Op,
+            ] = [
+                machine.Imm(dst: machine.RAX, bits: bits),
+                machine.Arith(op: machine.Mul, dst: machine.RAX, src: machine.RDI),
+            ]
+            if low {
+                list.push(
+                    mut ops,
+                    machine.Extend(dst: machine.RAX, src: machine.RAX, width: 4, signed: false),
+                )
+            }
+            list.push(mut ops, machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RDI))
+            let code = scalar_code(word_sequence(take ops))
+            let mut immediate = false
+            for insn in result.unwrap(x86_model.decode(code)) {
+                if let x86_model.Multiply(
+                    width: w,
+                    left: l,
+                    right: x86_model.Immediate(_),
+                    ..,
+                ) = insn.op {
+                    assert(
+                        l == machine.RDI
+                            && w
+                                == if low {
+                                    32u64
+                                } else {
+                                    64
+                                },
+                    )
+                    assert(
+                        code[
+                            insn.at
+                                + if low {
+                                    0u64
+                                } else {
+                                    1
+                                }
+                        ]
+                            == if short {
+                                0x6bu8
+                            } else {
+                                0x69
+                            },
+                    )
+                    immediate = true
+                }
+            }
+            assert(immediate == (low || bits <= 0x7fffffff || bits > 0xffffffff))
+            for x in [1u64, 0x200000003u64, int.U64_MAX] {
+                let product = int.wrapping_mul(bits, x)
+                let kept = if low {
+                    product & 0xffffffff
+                } else {
+                    product
+                }
+                assert(word_result(code, x, 0) == kept ^ x)
+            }
+        }
+    }
+    for factor in [-128i32, 127i32, 128i32, 2147483647i32] {
+        let mut ops: List[
+            machine.Op,
+        ] = [machine.ArithImm(op: machine.Mul, dst: machine.RDI, imm: factor)]
+        scalar_guard(mut ops, machine.RDI, true, 2)
+        list.push(mut ops, br_move(machine.RAX, machine.RDI))
+        let mut p = word_sequence(take ops)
+        scalar_exit(mut p, 0x100000000)
+        let code = scalar_code(p)
+        for x in [int.I32_MIN, -1i32, 0i32, 1i32, int.I32_MAX] {
+            let want: u64 = match int.checked_mul(x, factor) {
+                Some(y) => int.truncate(int.widen::[i32, i64](y)),
+                None => 0x100000000,
+            }
+            assert(word_result(code, int.truncate(int.widen::[i32, i64](x)), 0) == want)
+        }
+    }
+}
+
+@test
+fn x86_comparisons_fit_the_proven_word_and_all_flag_readers() {
+    for bits in [
+        127u64,
+        128u64,
+        0x7fffffffu64,
+        0x80000000u64,
+        0xffffff7fu64,
+        0xffffff80u64,
+        0xffffffffu64,
+    ] {
+        for signed in [false, true] {
+            let word = if signed {
+                sign_of(bits, 32)
+            } else {
+                bits
+            }
+            let cond = if signed {
+                machine.Less
+            } else {
+                machine.Below
+            }
+            let mut p = predicate_arms(
+                [
+                    machine.Extend(dst: machine.RDI, src: machine.RDI, width: 4, signed: signed),
+                    machine.Imm(dst: machine.R10, bits: word),
+                    machine.Cmp(left: machine.RDI, right: machine.R10),
+                ],
+                machine.RDI,
+                0,
+            )
+            p.blocks[1].ops[3] = machine.Branch(cond: cond, to: 2)
+            x86_64.tighten(mut p)
+            let code = scalar_code(p)
+            let mut found = false
+            for insn in result.unwrap(x86_model.decode(code)) {
+                if let x86_model.Alu(op: 7, width: 32, src: x86_model.Immediate(n), ..) = insn.op {
+                    assert(int.truncate::[i64, u64](n) & 0xffffffff == bits)
+                    assert(
+                        insn.len
+                            == if bits == 127 || bits >= 0xffffff80 {
+                                3u64
+                            } else {
+                                6
+                            },
+                    )
+                    found = true
+                }
+            }
+            assert(found)
+            for x in [0u64, bits - 1, bits, bits + 1, int.U64_MAX] {
+                let v = x & 0xffffffff
+                let lt = if signed {
+                    int.truncate::[u64, i32](v) < int.truncate::[u64, i32](bits)
+                } else {
+                    v < bits
+                }
+                assert(
+                    word_result(code, x, 0)
+                        == if lt {
+                            13u64
+                        } else {
+                            11
+                        },
+                )
+            }
+        }
+        let wide = predicate_arms(
+            [
+                machine.Imm(dst: machine.R10, bits: bits),
+                machine.Cmp(left: machine.RDI, right: machine.R10),
+            ],
+            machine.RDI,
+            0,
+        )
+        let code = scalar_code(wide)
+        assert(word_result(code, bits, 0) == 11)
+        assert(word_result(code, bits + 0x100000000, 0) == 13)
+    }
+    let signed_read = word_sequence([
+        machine.Extend(dst: machine.RAX, src: machine.RDI, width: 4, signed: false),
+        machine.CmpImm(left: machine.RAX, imm: 1),
+        machine.Select(cond: machine.Less, dst: machine.RAX, src: machine.RSI),
+    ])
+    assert(word_result(scalar_code(signed_read), 0xffffffff, 7) == 0xffffffff)
+}
+
+@test
+fn x86_accumulators_only_reverse_commutative_dead_low_words() {
+    for op in [machine.Add, machine.Sub, machine.Or, machine.Xor, machine.And, machine.Mul] {
+        for live in [false, true] {
+            let mut ops: List[
+                machine.Op,
+            ] = [
+                machine.Arith(op: op, dst: machine.RDI, src: machine.RSI),
+                machine.Extend(dst: machine.RSI, src: machine.RDI, width: 4, signed: false),
+                br_move(machine.RAX, machine.RSI),
+            ]
+            if live {
+                list.push(
+                    mut ops,
+                    machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RDI),
+                )
+            }
+            let code = scalar_code(word_sequence(take ops))
+            assert(has_bytes(code, b"\x89\xfe") == (live || op == machine.Sub))
+            for (x, y) in [(0xffffffffu64, 2u64), (0x100000005u64, int.U64_MAX)] {
+                let full = match op {
+                    machine.Add => int.wrapping_add(x, y),
+                    machine.Sub => int.wrapping_sub(x, y),
+                    machine.Or => x | y,
+                    machine.Xor => x ^ y,
+                    machine.And => x & y,
+                    machine.Mul => int.wrapping_mul(x, y),
+                }
+                let low = full & 0xffffffff
+                assert(
+                    word_result(code, x, y)
+                        == if live {
+                            full ^ low
+                        } else {
+                            low
+                        },
+                )
+            }
+        }
+    }
+    let p = predicate_arms(
+        [
+            machine.Arith(op: machine.Add, dst: machine.RDI, src: machine.RSI),
+            machine.Extend(dst: machine.RSI, src: machine.RDI, width: 4, signed: false),
+        ],
+        machine.RSI,
+        0,
+    )
+    assert(word_result(scalar_code(p), 0xffffffff, 1) == 13)
+}
+
+@test
+fn x86_indexed_multiply_keeps_live_loads_and_the_access_width() {
+    let x = machine.Sum(base: machine.R13, index: machine.R9, shift: 2, offset: -16)
+    for width in [2u8, 4u8, 8u8] {
+        for low in [false, true] {
+            for live in [false, true] {
+                let mut ops: List[
+                    machine.Op,
+                ] = [
+                    machine.LoadAt(dst: machine.R8, at: x, width: width, signed: false),
+                    machine.Origin(inst: 1),
+                    machine.Arith(op: machine.Mul, dst: machine.RDI, src: machine.R8),
+                ]
+                if low {
+                    list.push(
+                        mut ops,
+                        machine.Extend(dst: machine.RDI, src: machine.RDI, width: 4, signed: false),
+                    )
+                }
+                if live {
+                    list.push(
+                        mut ops,
+                        machine.Arith(op: machine.Xor, dst: machine.RDI, src: machine.R8),
+                    )
+                }
+                list.push(mut ops, br_move(machine.RAX, machine.RDI))
+                let code = scalar_code(word_sequence(take ops))
+                assert(has_bytes(code, b"\x43\x0f\xaf\x7c\x8d\xf0") == (!live && width == 4 && low))
+                assert(has_bytes(code, b"\x4b\x0f\xaf\x7c\x8d\xf0") == (!live && width == 8))
+            }
+        }
+    }
+}
+
 @test
 fn decoded_targets_and_reference_fields_follow_bytes_across_boundaries() -> Result[(), ()] {
     for start in [15u64, 16u64, 31u64, 32u64] {

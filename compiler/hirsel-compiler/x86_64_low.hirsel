@@ -1367,6 +1367,66 @@ fn fuse_select_flags(mut p: machine.Plan, mut ins: List[u64], kinds: List[u64]) 
     }
 }
 
+fn mask_test(
+    mut p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    test: u64,
+    result: u8,
+) -> bool {
+    let ops = view p.blocks[i].ops
+    let Some(and_at) = preceding_op(ops, test) else {
+        return false
+    }
+    let machine.Arith(op: machine.And, dst: d, src: s) = ops[and_at] else {
+        return false
+    }
+    let Some(shift) = preceding_op(ops, and_at) else {
+        return false
+    }
+    let machine.Shift(op: machine.ShiftLeft, dst: mask) = ops[shift] else {
+        return false
+    }
+    if result != d || d == s || mask == machine.RCX || (d != mask && s != mask) {
+        return false
+    }
+    let bits = if d == mask {
+        s
+    } else {
+        d
+    }
+    let Some((one, r)) = word_source(p, ops, shift, mask) else {
+        return false
+    }
+    let machine.Imm(dst: init, bits: 1) = ops[one] else {
+        return false
+    }
+    if r != init {
+        return false
+    }
+    let mut count = machine.RCX
+    if let Some(before) = preceding_op(ops, shift) {
+        if let machine.Move(
+            dst: machine.Reg(dst),
+            src: machine.Reg(src),
+        ) = ops[before] && dst == machine.RCX && src < 16 {
+            count = src
+        }
+    }
+    if list.is_empty(ins) {
+        solve_live(p, mut ins, mut scratch, true)
+    }
+    if live_at(p, ins, mut scratch.tail, i, test + 1) & (reg_bit(d) | reg_bit(mask)) != 0
+        || !rewrite_bool_flags(mut p.blocks[i].ops, test, machine.Below) {
+        return false
+    }
+    p.blocks[i].ops[shift] = machine.Term
+    p.blocks[i].ops[and_at] = machine.TestBit(bits: bits, at: count)
+    p.blocks[i].ops[test] = machine.Term
+    true
+}
+
 fn bit_test(
     mut p: machine.Plan,
     mut ins: List[u64],
@@ -1490,6 +1550,12 @@ fn elide_tests(
                     | machine.Expect(..)
                     | machine.Define(..) => continue,
                 machine.Test(r) | machine.CmpImm(left: r, imm: 0) => {
+                    if tested & reg_bit(r) != 0 && mask_test(mut p, mut ins, mut scratch, i, j, r) {
+                        tested = 0
+                        saved = None
+                        dropped = true
+                        continue
+                    }
                     if tested & reg_bit(r) != 0 && read_result_flags(mut p.blocks[i].ops, j) {
                         p.blocks[i].ops[j] = machine.Term
                         dropped = true
@@ -2173,6 +2239,190 @@ fn adjust32(mut a: Asm, r: u8, group: u8, n: i32) -> Result[(), EncodeFault] {
     immediate(mut a, n)
 }
 
+fn compare32(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    j: u64,
+    left: u8,
+    bits: u64,
+    reversed: bool,
+) -> bool {
+    let Some((k, r)) = word_source(p, ops, j, left) else {
+        return false
+    }
+    let mut signed = false
+    if let machine.LoadNarrow(dst: d, width: w, signed: s)
+        | machine.LoadAt(dst: d, width: w, signed: s, ..)
+        | machine.Extend(dst: d, width: w, signed: s, ..) = ops[k] {
+        if d != r || w == 0 || w > 4 {
+            return false
+        }
+        signed = s
+    } else if !clear_source(ops[k], r, 0xffffffff00000000) {
+        return false
+    }
+    let imm: i32 = int.truncate(bits)
+    if signed {
+        let word: i64 = int.widen(imm)
+        if int.truncate::[i64, u64](word) != bits {
+            return false
+        }
+    } else if bits > 0xffffffff {
+        return false
+    }
+    for next in j + 1 .. list.len(ops) {
+        if sets_flags(ops[next]) {
+            return !live_past_shift(ops, next)
+        }
+        let Some(cond) = flags_read(ops[next]) else {
+            continue
+        }
+        match cond {
+            machine.Equal | machine.NonZero => {}
+            machine.Above | machine.AboveEq | machine.Below | machine.BelowEq => {
+                if reversed {
+                    return false
+                }
+            }
+            machine.Less | machine.LessEq | machine.Greater | machine.GreaterEq => {
+                if reversed || !signed {
+                    return false
+                }
+            }
+            machine.Negative | machine.NotNegative | machine.Overflow => return false,
+        }
+    }
+    true
+}
+
+fn dead_word(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    at: u64,
+    r: u8,
+) -> bool {
+    if list.is_empty(ins) {
+        find_live_ins(p, mut ins, mut scratch)
+    }
+    live_at(p, ins, mut scratch.tail, i, at) & reg_bit(r) == 0
+}
+
+fn scalar_operand(
+    mut a: Asm,
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    limit: u64,
+) -> Result[Option[u64], EncodeFault] {
+    let ops = view p.blocks[i].ops
+    let mut at = j + 1
+    let Some(k) = next_op(ops, mut at) else {
+        return Ok(None)
+    }
+    if k >= limit {
+        return Ok(None)
+    }
+    if let machine.LoadAt(dst: r, at: x, width: width, ..) = ops[j] {
+        let machine.Arith(op: machine.Mul, dst: d, src: s) = ops[k] else {
+            return Ok(None)
+        }
+        if s != r || d == r || d >= 16 || r >= 16 {
+            return Ok(None)
+        }
+        if width == 4 {
+            let Some((end, _)) = low_result(ops, k) else {
+                return Ok(None)
+            }
+            at = end
+        } else if width != 8 || option.is_some(checked32(ops, k)) {
+            return Ok(None)
+        }
+        if at <= limit && dead_word(p, mut ins, mut scratch, i, at, r) {
+            sum_op(mut a, (false, width == 8, [0x0F, 0xAF]), d, x)?
+            return Ok(Some(at))
+        }
+        return Ok(None)
+    }
+    let machine.Imm(dst: r, bits: bits) = ops[j] else {
+        return Ok(None)
+    }
+    if r >= 16 {
+        return Ok(None)
+    }
+    let imm: i32 = int.truncate(bits)
+    if let machine.Arith(op: machine.Mul, dst: d, src: s) = ops[k] && d != s && (r == d || r == s) {
+        let mut wide = true
+        if let Some((end, _)) = low_result(ops, k) {
+            at = end
+            wide = false
+        } else {
+            let word: i64 = int.widen(imm)
+            if int.truncate::[i64, u64](word) != bits {
+                return Ok(None)
+            }
+        }
+        if at <= limit && (r == d || dead_word(p, mut ins, mut scratch, i, at, r)) {
+            imul(
+                mut a,
+                d,
+                if r == d {
+                    s
+                } else {
+                    d
+                },
+                imm,
+                wide,
+            )?
+            return Ok(Some(at))
+        }
+    }
+    if let machine.Cmp(left: l, right: h) = ops[k] && l != h && (r == l || r == h) {
+        let other = if r == l {
+            h
+        } else {
+            l
+        }
+        if compare32(p, ops, k, other, bits, r == l)
+            && dead_word(p, mut ins, mut scratch, i, at, r) {
+            adjust32(mut a, other, 7, imm)?
+            return Ok(Some(at))
+        }
+    }
+    Ok(None)
+}
+
+fn low_accumulator(
+    p: machine.Plan,
+    mut ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+) -> Option[(u64, machine.Op)] {
+    let ops = view p.blocks[i].ops
+    let machine.Arith(op: kind, dst: d, src: s) = ops[j] else {
+        return None
+    }
+    if d == s || kind == machine.Sub {
+        return None
+    }
+    let mut at = j + 1
+    let k = next_op(ops, mut at)?
+    let machine.Extend(dst: to, src: from, width: 4, signed: false) = ops[k] else {
+        return None
+    }
+    if from != d
+        || to != s
+        || !flags_dead(ops, k)
+        || !dead_word(p, mut ins, mut scratch, i, at, d) {
+        return None
+    }
+    Some((at, machine.Arith(op: kind, dst: s, src: d)))
+}
+
 type Checked32Form =
     Op32
     | MulImm32(src: u8, imm: i32)
@@ -2334,9 +2584,30 @@ fn elide_sext32(
     d: u8,
 ) -> bool {
     let ops = view p.blocks[i].ops
+    let bit = reg_bit(d)
     let mut at = end
-    let Some(mut k) = next_op(ops, mut at) else {
-        return false
+    let mut k = end
+    loop {
+        let Some(next) = next_op(ops, mut at) else {
+            return false
+        }
+        k = next
+        let machine.LoadAt(..)
+            | machine.LoadNarrow(..)
+            | machine.Load(..)
+            | machine.Field(..)
+            | machine.Move(..)
+            | machine.Extend(..)
+            | machine.Imm(..)
+            | machine.Lea(..) = ops[k] else {
+            break
+        }
+        if reg_effect(p, ops, k).0 & bit != 0 {
+            break
+        }
+        if writes_of(p, ops, k) & bit != 0 {
+            return true
+        }
     }
     if let Some(
         nc,
@@ -2344,11 +2615,29 @@ fn elide_sext32(
         if list.is_empty(ins) {
             find_live_ins(p, mut ins, mut scratch)
         }
-        let bit = reg_bit(d)
         if ins[nc.to] & bit != 0 {
             return false
         }
         return nc.dst == d || live_at(p, ins, mut scratch.tail, i, nc.end) & bit == 0
+    }
+    if let machine.Arith(dst: dst, ..)
+        | machine.ArithImm(dst: dst, ..)
+        | machine.ArithSlot(dst: dst, ..)
+        | machine.Address(dst: dst, ..) = ops[k] {
+        let Some(ext) = next_op(ops, mut at) else {
+            return false
+        }
+        let machine.Extend(dst: to, src: from, width: width, ..) = ops[ext] else {
+            return false
+        }
+        if from != dst || width > 4 || !flags_dead(ops, ext) {
+            return false
+        }
+        if list.is_empty(ins) {
+            find_live_ins(p, mut ins, mut scratch)
+        }
+        let changed = (bit | reg_bit(dst)) & ~reg_bit(to)
+        return live_at(p, ins, mut scratch.tail, i, at) & changed == 0
     }
     if let machine.Field(base: r, ..) = ops[k] {
         if r == d {
