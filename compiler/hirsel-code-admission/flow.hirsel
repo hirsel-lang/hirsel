@@ -7,7 +7,7 @@
 type Flow {
     access: Bytes,
     loans: List[u32],
-    rows: LoanRows,
+    rows: HeldRows,
     // The columns of `at`, one after another.
     marks: Bytes,
     at: Columns,
@@ -132,6 +132,8 @@ type Worklist {
     page_room: u64,
     // How many more states may be kept whole at once.
     whole: u64,
+    // What a state sent on by its last edge leaves behind, for the next one.
+    empty: Option[Flow],
 }
 
 // A stored input: its `access`, `consumed`, `anchors` and `loans`, in that
@@ -298,8 +300,8 @@ fn join_pages(
             let both = if k < base.loans_at || old == new {
                 old | new
             } else {
-                let low = or_rows(mut state.rows, int.truncate(old), int.truncate(new))
-                let high = or_rows(mut state.rows, int.truncate(old >> 32), int.truncate(new >> 32))
+                let low = or_held(mut state.rows, int.truncate(old), int.truncate(new))
+                let high = or_held(mut state.rows, int.truncate(old >> 32), int.truncate(new >> 32))
                 let wide: u64 = int.widen(high)
                 int.widen(low) | (wide << 32)
             }
@@ -309,11 +311,11 @@ fn join_pages(
             }
         }
         if grew {
-            settle_rows(mut state.rows, mut d)?
+            settle_held(mut state.rows, mut d)?
             settle_rows(mut pages, mut d)?
             held[k] = intern(mut pages)
             settle_rows(mut pages, mut d)?
-            settle_rows(mut state.rows, mut d)?
+            settle_held(mut state.rows, mut d)?
             changed = true
         }
     }
@@ -401,7 +403,7 @@ fn no_flow() -> Flow {
         unrelated: list.new(),
         access: list.new(),
         loans: list.new(),
-        rows: no_rows(),
+        rows: None,
         marks: list.new(),
         at: Columns(
             derived: 0,
@@ -427,7 +429,7 @@ fn copy_flow(state: Flow) -> Flow {
         unrelated: clone(state.unrelated),
         access: clone(state.access),
         loans: clone(state.loans),
-        rows: no_rows(),
+        rows: None,
         marks: clone(state.marks),
         at: state.at,
         consumed: clone(state.consumed),
@@ -446,7 +448,7 @@ fn copy_rest(state: Flow) -> Flow {
         unrelated: clone(state.unrelated),
         access: list.new(),
         loans: list.new(),
-        rows: no_rows(),
+        rows: None,
         marks: clone(state.marks),
         at: state.at,
         consumed: list.new(),
@@ -462,7 +464,7 @@ fn copy_rest(state: Flow) -> Flow {
 // A copy that borrows the row table until it is handed back.
 fn fork(mut now: Flow) -> Flow {
     let mut next = copy_flow(now)
-    next.rows = replace(mut now.rows, no_rows())
+    next.rows = replace(mut now.rows, None)
     take next
 }
 
@@ -504,7 +506,7 @@ fn join_flow(
             "f\(work.function): b\(target) is reached again after it settled",
         ))
     }
-    settle_rows(mut state.rows, mut d)?
+    settle_held(mut state.rows, mut d)?
     let mut changed = false
     settle_rows(mut work.pages, mut d)?
     split_whole(mut work, target, mut d)?
@@ -538,11 +540,11 @@ fn join_flow(
             work.queued[target] = 1
             return Ok(Some(FirstInput(whole: true, pages: list.new())))
         }
-        settle_rows(mut state.rows, mut d)?
+        settle_held(mut state.rows, mut d)?
         settle_rows(mut work.pages, mut d)?
         let pages = hold_pages(work.base, mut work.pages, state)
         settle_rows(mut work.pages, mut d)?
-        settle_rows(mut state.rows, mut d)?
+        settle_held(mut state.rows, mut d)?
         work.queued[target] = 1
         return Ok(Some(FirstInput(whole: false, pages: take pages)))
     }
@@ -575,13 +577,13 @@ fn send_flow(
 fn send_last(
     mut work: Worklist,
     target: u64,
-    mut rows: LoanRows,
+    mut rows: HeldRows,
     take state: Flow,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
     let mut last = take state
     let sent = join_flow(mut work, target, mut last, mut d)
-    rows = replace(mut last.rows, no_rows())
+    rows = replace(mut last.rows, None)
     if let Some(FirstInput(whole: whole, pages: take pages)) = sent? {
         if !whole {
             drop_paged(mut last)
@@ -1131,7 +1133,9 @@ fn check_slots(
     bi: u64,
 ) -> Result[(), AdmissionError] {
     let mut scan = slot_cursor()
-    if let Some(s) = ended_slot(list.slice(now.marks, 0, now.at.derived), o, local_id(b, r), mut scan) {
+    if let Some(
+        s,
+    ) = ended_slot(list.slice(now.marks, 0, now.at.derived), o, local_id(b, r), mut scan) {
         return Error(invalid_block(f, bi, "s\(s) is used after its storage ends"))
     }
     Ok(())
@@ -1194,7 +1198,8 @@ fn retag_place(
     let mut fresh: List[u64] = list.new()
     let mut unset: List[u64] = list.new()
     for q in ids_at(dg.names.below, node) {
-        if drop_parent(w, dg.names.tracked[q]) == Some(node) && (now.marks[now.at.derived + q] & EMPTIED) != 0 {
+        if drop_parent(w, dg.names.tracked[q]) == Some(node)
+            && (now.marks[now.at.derived + q] & EMPTIED) != 0 {
             list.push(mut unset, dg.names.tracked[q])
         }
     }
@@ -1602,7 +1607,7 @@ fn step_flow(
                     f,
                     bi,
                 ) {
-                    now.rows = replace(mut failed.rows, no_rows())
+                    now.rows = replace(mut failed.rows, None)
                     return Error(take why)
                 }
                 let gave = call_owners(
@@ -1978,7 +1983,11 @@ fn terminate_flow(
                 && term.opcode != 1
                 && (term.opcode != 2 || list.is_empty(now.given)) {
                 if final_edge {
-                    let last = replace(mut now, no_flow())
+                    let empty = match replace(mut work.empty, None) {
+                        Some(take old) => take old,
+                        None => no_flow(),
+                    }
+                    let last = replace(mut now, take empty)
                     send_last(mut work, target, mut now.rows, take last, mut d)?
                 } else {
                     send_flow(mut work, target, mut now, mut d)?
@@ -1988,7 +1997,9 @@ fn terminate_flow(
             let mut flag: Option[u32] = None
             if term.opcode == 1 {
                 if let Some(ri) = dg.read_idx[int.widen(term.row.refs[0].id)] {
-                    if let FlagRead(slot) = dg.reads[ri] && now.marks[now.at.stale_reads + ri] == 0 {
+                    if let FlagRead(
+                        slot,
+                    ) = dg.reads[ri] && now.marks[now.at.stale_reads + ri] == 0 {
                         flag = Some(slot)
                     }
                 }
@@ -2037,7 +2048,7 @@ fn terminate_flow(
                 owner_edge(modes, mut next, e, params, f, bi)
             }
             if let Error(take why) = given {
-                now.rows = replace(mut next.rows, no_rows())
+                now.rows = replace(mut next.rows, None)
                 return Error(take why)
             }
             loan_edge(p, modes, now, mut next, e, params)
@@ -2214,11 +2225,13 @@ fn ordered_flow(
     list.fill(mut access, access_gap, 0u8)
     let mut components = block_components(b, by_index, mut d)?
     let o = local_origins(b, sig, components, n, mut d)?
-    let mut rows = if p.loan_count == 0 {
-        no_rows()
-    } else {
-        new_rows(p.cols + 1, mut d)?
-    }
+    let mut rows = Some(
+        if p.loan_count == 0 {
+            no_rows()
+        } else {
+            new_rows(p.cols + 1, mut d)?
+        },
+    )
     let mut handles: List[u32] = list.with_capacity(loan_pages * PAGE_LOANS)
     list.fill(mut handles, loan_pages * PAGE_LOANS, 0u32)
     let guards = n + list.len(dg.names.tracked) + list.len(dg.borrows)
@@ -2239,7 +2252,7 @@ fn ordered_flow(
         unrelated: filled(origins, 1),
         access: take access,
         loans: take handles,
-        rows: no_rows(),
+        rows: None,
         consumed: filled(value_pages * PAGE_BYTES, 0),
         marks: take marks,
         at: at,
@@ -2262,11 +2275,11 @@ fn ordered_flow(
         }
     }
     if p.carries {
-        initial.rows = replace(mut rows, no_rows())
-        settle_rows(mut initial.rows, mut d)?
+        initial.rows = replace(mut rows, None)
+        settle_held(mut initial.rows, mut d)?
         seed_region_inputs(p, b, mut initial)
-        settle_rows(mut initial.rows, mut d)?
-        rows = replace(mut initial.rows, no_rows())
+        settle_held(mut initial.rows, mut d)?
+        rows = replace(mut initial.rows, None)
     }
     let mut work = Worklist(
         function: f,
@@ -2295,6 +2308,7 @@ fn ordered_flow(
         } else {
             0
         },
+        empty: None,
     )
     for _ in 0u64 .. count {
         list.push(mut work.incoming, None)
@@ -2346,8 +2360,8 @@ fn ordered_flow(
                     now.consumed = clone(work.base.consumed)
                     now.anchors = base_anchors(work.base)
                 }
-                now.rows = replace(mut rows, no_rows())
-                settle_rows(mut now.rows, mut d)?
+                now.rows = replace(mut rows, None)
+                settle_held(mut now.rows, mut d)?
                 let block = view b.blocks[bi]
                 for i in block.insts.start .. block.insts.end {
                     if let Error(
@@ -2375,8 +2389,11 @@ fn ordered_flow(
                 ) {
                     return Error(rows_refusal(now.rows, d, take why))
                 }
-                settle_rows(mut now.rows, mut d)?
-                rows = replace(mut now.rows, no_rows())
+                settle_held(mut now.rows, mut d)?
+                rows = replace(mut now.rows, None)
+                if now.at.derived == 0 && list.is_empty(now.access) && list.is_empty(now.loans) {
+                    work.empty = Some(take now)
+                }
             }
         }
         for bi in group {
