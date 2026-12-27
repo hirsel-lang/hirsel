@@ -183,8 +183,8 @@ gives the reason.
 - `every receiver` names the storage routines that any receiver may use. The bytes of a
   protected value are overwritten before its storage is freed or reused, and the line says
   what overwrites them.
-- `every mover` names the routines that pass a designation on, count or release its holders
-  or narrow its uses. They read none of its bytes.
+- `every mover` names the routines that pass a designation on, count or release its holders,
+  narrow its uses or charge for a move. They read none of its bytes.
 - `every holder` names the operations that take a value of any type, or a designation of any
   payload. They may use only the routines of the `every receiver` and `every mover` lines, and
   they may take only handles.
