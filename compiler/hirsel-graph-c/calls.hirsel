@@ -1,0 +1,288 @@
+fn fp(op: c.machine.FloatOp, wide: bool, args: List[String]) -> String {
+    let n = if wide {
+        "64"
+    } else {
+        "32"
+    }
+    let a = "hg_float\(n)(\(args[0]))"
+    let b = if list.len(args) == 2 {
+        "hg_float\(n)(\(args[1]))"
+    } else {
+        ""
+    }
+    let expr = match op {
+        FAdd => "\(a) + \(b)",
+        FSub => "\(a) - \(b)",
+        FMul => "\(a) * \(b)",
+        FDiv => "\(a) / \(b)",
+        FSqrt => if wide {
+            "sqrt(\(a))"
+        } else {
+            "sqrtf(\(a))"
+        },
+        FEq => return "\(a) == \(b)",
+        FLt => return "\(a) < \(b)",
+        FLe => return "\(a) <= \(b)",
+        FCanonical => a,
+        FFromI64 => "(int64_t)\(args[0])",
+        FFromU64 => string.from(args[0]),
+        FWiden => return "hg_b64((double)\(a))",
+        FNarrow => return "hg_b32((float)\(a))",
+    }
+    "hg_b\(n)(\(expr))"
+}
+
+fn rounding(name: String, args: List[String], dst: List[String]) -> Option[String] {
+    if list.len(args) != 1 || list.len(dst) != 1 {
+        return None
+    }
+    let (n, suffix) = if std.string.starts_with(name, "f32_") {
+        ("32", "f")
+    } else if std.string.starts_with(name, "f64_") {
+        ("64", "")
+    } else {
+        return None
+    }
+    let op = string.slice(name, 4, string.byte_len(name))
+    let libm = match op {
+        "round_even" => "nearbyint",
+        "floor" | "ceil" | "trunc" | "round" => string.from(op),
+        _ => return None,
+    }
+    let value = "hg_float\(n)(\(args[0]))"
+    Some("hg_b\(n)(\(libm)\(suffix)(\(value)))")
+}
+
+fn runtime(
+    mut out: String,
+    b: c.ir.Body,
+    k: u64,
+    row: c.ir.CallRow,
+    name: String,
+    args: List[String],
+    dst: List[String],
+) -> Result[bool, String] {
+    if c.direct.takes_failure(b, k) {
+        string.push(mut out, "    \(dst[0]) = status; status = 0;\n")
+        return Ok(true)
+    }
+    if let Some(op) = c.machine.pack_call(b, k) {
+        vector(mut out, b, k, row, op, args, dst)?
+        return Ok(true)
+    }
+    if c.machine.inline_prefetch(b, k) {
+        string.push(mut out, "    __builtin_prefetch((const void *)(uintptr_t)\(args[0]));\n")
+        return Ok(true)
+    }
+    if c.machine.inline_mul_wide(b, k) {
+        string.push(mut out, "    { __uint128_t z = (__uint128_t)\(args[0]) * \(args[1]);\n")
+        string.push(mut out, "      \(dst[0]) = z >> 64; \(dst[1]) = (hg_word)z; }\n")
+        return Ok(true)
+    }
+    if c.machine.inline_div_wide(b, k) {
+        string.push(
+            mut out, "    { __uint128_t z = ((__uint128_t)\(args[0]) << 64) | \(args[1]);\n",
+        )
+        string.push(
+            mut out, "      hg_word d = \(args[2]); if (d <= \(args[0])) __builtin_trap();\n",
+        )
+        string.push(mut out, "      \(dst[0]) = z / d; \(dst[1]) = z % d; }\n")
+        return Ok(true)
+    }
+    if (name == "f32_to_int" || name == "f64_to_int") && list.len(args) == 3 && list.len(dst) == 2 {
+        let n = if name == "f32_to_int" {
+            "32"
+        } else {
+            "64"
+        }
+        string.push(mut out, "    { double x = trunc(hg_float\(n)(\(args[0])));\n")
+        string.push(
+            mut out, "      int ok = x >= hg_float64(\(args[1])) && x < hg_float64(\(args[2])) && x >= -0x1p63 && x < 0x1p64;\n",
+        )
+        string.push(
+            mut out, "      \(dst[0]) = ok ? (x < 0 ? (hg_word)(int64_t)x : (hg_word)x) : (hg_word)!isnan(x);\n",
+        )
+        string.push(mut out, "      \(dst[1]) = !ok; }\n")
+        return Ok(true)
+    }
+    let value = if let Some((op, wide)) = c.machine.inline_float(b, k) {
+        fp(op, wide, args)
+    } else if let Some(take expr) = rounding(name, args, dst) {
+        take expr
+    } else if (name == "f32_mul_add" || name == "f64_mul_add")
+        && list.len(args) == 3
+        && list.len(dst) == 1 {
+        let (n, fused) = if name == "f32_mul_add" {
+            ("32", "fmaf")
+        } else {
+            ("64", "fma")
+        }
+        "hg_b\(n)(\(fused)(hg_float\(n)(\(args[0])), hg_float\(n)(\(args[1])), hg_float\(n)(\(args[2]))))"
+    } else if let Some(op) = c.machine.inline_bit_count(b, k) {
+        let a = args[0]
+        match op {
+            Clz | ClzNonZero => "\(a) ? __builtin_clzll(\(a)) : 64",
+            Ctz | CtzNonZero => "\(a) ? __builtin_ctzll(\(a)) : 64",
+            Popcnt => "__builtin_popcountll(\(a))",
+            SwapBytes => "__builtin_bswap64(\(a))",
+        }
+    } else if c.machine.inline_select(b, k) {
+        "\(args[0]) ? \(args[1]) : \(args[2])"
+    } else if c.machine.inline_stack_pointer(b, k) {
+        "ctx->stack"
+    } else if c.machine.inline_narrow(b, k) {
+        guard(mut out, "\(args[0]) > \(args[1])", c.direct.OVERFLOW, row.fail)
+        string.from(args[0])
+    } else {
+        return Ok(false)
+    }
+    string.push(mut out, "    \(dst[0]) = \(value);\n")
+    Ok(true)
+}
+
+fn joined_args(args: List[String], types: bool) -> String {
+    let mut out = string.new()
+    for arg in args {
+        string.push(
+            mut out,
+            if types {
+                ", hg_word"
+            } else {
+                ", \(arg)"
+            },
+        )
+    }
+    take out
+}
+
+fn import_call(
+    mut out: String,
+    id: u32,
+    context: bool,
+    indirect: bool,
+    args: List[String],
+    dst: List[String],
+) -> Result[(), String] {
+    let n = list.len(dst)
+    if n > 2 && !indirect {
+        return Error("import \(id) needs an indirect return")
+    }
+    let mut types = string.new()
+    let mut actual = string.new()
+    if indirect {
+        string.push(mut out, "    { hg_word result[\(if n == 0 { 1u64 } else { n })];\n")
+        string.push(mut types, ", hg_word *")
+        string.push(mut actual, ", result")
+    } else {
+        string.push(mut out, "    {\n")
+    }
+    if context {
+        string.push(mut types, ", hg_word")
+        string.push(mut actual, ", ctx->context")
+    }
+    string.push(mut types, joined_args(args, true))
+    string.push(mut actual, joined_args(args, false))
+    let t = if indirect || n == 0 {
+        "void"
+    } else if n == 2 {
+        "hg_import_pair"
+    } else {
+        "hg_word"
+    }
+    let sig = if types == "" {
+        "void"
+    } else {
+        string.from(string.slice(types, 2, string.byte_len(types)))
+    }
+    let values = string.slice(
+        actual,
+        if actual == "" {
+            0u64
+        } else {
+            2u64
+        },
+        string.byte_len(actual),
+    )
+    string.push(mut out, "      extern \(t) hg_import_\(id)(\(sig));\n      ")
+    if !indirect && n != 0 {
+        string.push(mut out, "\(t) result = ")
+    }
+    string.push(mut out, "hg_import_\(id)(\(values));\n")
+    for j in 0u64 .. n {
+        let field = if indirect {
+            "[\(j)]"
+        } else if n == 2 {
+            ".v[\(j)]"
+        } else {
+            ""
+        }
+        string.push(mut out, "      \(dst[j]) = result\(field);\n")
+    }
+    string.push(mut out, "    }\n")
+    Ok(())
+}
+
+fn call(mut out: String, b: c.ir.Body, k: u64, row: c.ir.CallRow) -> Result[(), String] {
+    let mut args: List[String] = []
+    for i in int.widen(row.args.start) .. c.ir.end(row.args) {
+        list.push(
+            mut args,
+            match b.args[i] {
+                ByValue(v) => "v\(v.id)",
+                ByAddress(a) => "a\(a.id)",
+            },
+        )
+    }
+    let mut dst: List[String] = []
+    for i in int.widen(row.results.start) .. c.ir.end(row.results) {
+        list.push(mut dst, "v\(b.pool[i].id)")
+    }
+    let target = match row.callee {
+        Direct(f) => "hg_f\(f)",
+        TaskEntry(f) => {
+            if row.args.len != 0 || row.results.len != 1 || row.fail != None {
+                return Error("invalid task entry call")
+            }
+            string.push(mut out, "    \(dst[0]) = ctx->functions[\(f)];\n")
+            return Ok(())
+        }
+        Indirect(_) => "",
+        Closure(a) => {
+            list.push(mut args, "a\(a.id)")
+            "hg_closure_\(row.args.len)_\(row.results.len)"
+        }
+        Runtime(r) => {
+            let name = string.slice(b.spelling, int.widen(r.start), c.ir.end(r))
+            if runtime(mut out, b, k, row, name, args, dst)? {
+                return Ok(())
+            }
+            "hg_rt_\(name)"
+        }
+        Import(row: id, context: context, indirect: indirect) => {
+            return import_call(mut out, id, context, indirect, args, dst)
+        }
+    }
+    let t = result_type(row.results.len)?
+    let sig = "hg_context *\(joined_args(args, true))"
+    string.push(mut out, "    {\n")
+    let callee = if let Indirect(v) = row.callee {
+        "((\(t) (*)(\(sig)))(uintptr_t)v\(v.id))"
+    } else {
+        string.push(mut out, "      extern \(t) \(target)(\(sig));\n")
+        target
+    }
+    string.push(mut out, "      \(t) result = \(callee)(ctx\(joined_args(args, false)));\n")
+    let keep = if k < list.len(b.origins) && c.ir.cleaning(b.origins[k]) {
+        "if (!status) "
+    } else {
+        ""
+    }
+    string.push(
+        mut out, "      if (result.status) { \(keep)status = result.status; \(failure(row.fail)) }\n",
+    )
+    for i in 0u64 .. list.len(dst) {
+        string.push(mut out, "      \(dst[i]) = result.v[\(i)];\n")
+    }
+    string.push(mut out, "    }\n")
+    Ok(())
+}

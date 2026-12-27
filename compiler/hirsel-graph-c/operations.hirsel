@@ -1,0 +1,178 @@
+fn integer(width: u64, signed: bool) -> String {
+    if signed {
+        "int\(width)_t"
+    } else {
+        "uint\(width)_t"
+    }
+}
+
+fn compare(op: c.ir.CompareOp) -> String {
+    match op {
+        Eq => "==",
+        Ne => "!=",
+        Lt => "<",
+        Le => "<=",
+        Gt => ">",
+        Ge => ">=",
+    }
+}
+
+fn guard(mut out: String, test: String, code: u32, f: Option[c.ir.BlockId]) {
+    string.push(mut out, "    if (\(test)) { status = \(code); \(failure(f)) }\n")
+}
+
+fn binary(
+    mut out: String,
+    op: c.ir.BinaryOp,
+    ty: c.ir.Int,
+    r: u32,
+    x: u32,
+    y: u32,
+    f: Option[c.ir.BlockId],
+) {
+    let width = c.direct.width_of(ty)
+    let signed = c.direct.signed(ty)
+    let t = integer(width, signed)
+    let a = "(\(t))v\(x)"
+    let b = "(\(t))v\(y)"
+    let value = match op {
+        Add | Sub | Mul => {
+            let (symbol, builtin) = if op == Add {
+                ("+", "add")
+            } else if op == Sub {
+                ("-", "sub")
+            } else {
+                ("*", "mul")
+            }
+            if f != None {
+                string.push(mut out, "    { \(t) z;\n")
+                guard(
+                    mut out, "__builtin_\(builtin)_overflow(\(a), \(b), &z)",
+                    c.direct.OVERFLOW,
+                    f,
+                )
+                string.push(mut out, "      v\(r) = (hg_word)z; }\n")
+                return
+            }
+            "v\(x) \(symbol) v\(y)"
+        }
+        Div | Rem => {
+            guard(mut out, "\(b) == 0", c.direct.DIVISION, f)
+            if signed && op == Div {
+                guard(mut out, "\(a) == INT\(width)_MIN && \(b) == -1", c.direct.OVERFLOW, f)
+            }
+            if op == Div {
+                "\(a) / \(b)"
+            } else if signed {
+                "\(b) == -1 ? 0 : \(a) % \(b)"
+            } else {
+                "\(a) % \(b)"
+            }
+        }
+        Shl | Shr => {
+            if f != None {
+                guard(mut out, "v\(y) >= \(width)", c.direct.OVERFLOW, f)
+            }
+            if op == Shl {
+                "v\(x) << (v\(y) & 63)"
+            } else if signed {
+                "(int64_t)\(a) >> (v\(y) & 63)"
+            } else {
+                "(hg_word)\(a) >> (v\(y) & 63)"
+            }
+        }
+        BitAnd => "v\(x) & v\(y)",
+        BitOr => "v\(x) | v\(y)",
+        BitXor => "v\(x) ^ v\(y)",
+        Min => "\(a) < \(b) ? v\(x) : v\(y)",
+        Max => "\(a) > \(b) ? v\(x) : v\(y)",
+    }
+    string.push(mut out, "    v\(r) = (hg_word)(\(t))(\(value));\n")
+}
+
+fn place(mut out: String, b: c.ir.Body, a: c.ir.AddressId) -> Result[(), String] {
+    let row = b.addresses[int.widen(a.id)]
+    let dst = "a\(a.id)"
+    let base = match row.base {
+        SlotBase(s) => "(uintptr_t)slot\(s.id)",
+        ValueBase(v) => "v\(v.id)",
+        BaseAddress(x) => "a\(x.id)",
+        FunctionBase(f) => "ctx->functions[\(f)]",
+        DataBase(d) => "ctx->data[\(d)]",
+        ContextBase => "ctx->context",
+        StackBase => "ctx->stack",
+    }
+    string.push(mut out, "    \(dst) = \(base);\n")
+    for j in int.widen(row.steps.start) .. c.ir.end(row.steps) {
+        let step = match b.steps[j] {
+            Field(n) => "+= UINT64_C(\(n)) * 8",
+            Byte(v) => "+= v\(v.id)",
+            Lane(offset: n, ..) => "+= UINT64_C(\(n))",
+            Deref => "= hg_load(\(dst), 8)",
+            Index(_)
+                | Element(
+                    _,
+                ) => return Error("a\(a.id) requires an element layout before native selection"),
+        }
+        string.push(mut out, "    \(dst) \(step);\n")
+    }
+    Ok(())
+}
+
+fn instruction(mut out: String, b: c.ir.Body, k: u64) -> Result[(), String] {
+    match b.insts[k] {
+        Const(result: r, bits: bits) => string.push(mut out, "    v\(r.id) = UINT64_C(\(bits));\n"),
+        Literal(
+            result: r,
+            placed: p,
+            ..,
+        ) => string.push(mut out, "    v\(r.id) = UINT64_C(\(p));\n"),
+        Binary(op: op, ty: ty, result: r, left: x, right: y, fail: f) => {
+            binary(mut out, op, ty, r.id, x.id, y.id, f)
+        }
+        Compare(op: op, ty: ty, result: r, left: x, right: y) => {
+            let t = integer(c.direct.width_of(ty), c.direct.signed(ty))
+            string.push(mut out, "    v\(r.id) = (\(t))v\(x.id) \(compare(op)) (\(t))v\(y.id);\n")
+        }
+        Place(address: a, fail: f) => {
+            if f != None {
+                return Error("address failure requires a bounds predicate in the native graph")
+            }
+            place(mut out, b, a)?
+        }
+        Locate(result: r, address: a) => string.push(mut out, "    v\(r.id) = a\(a.id);\n"),
+        Read(result: r, address: a) => {
+            if c.machine.is_wide(b, r) {
+                string.push(
+                    mut out, "    memcpy(&v\(r.id), (const void *)(uintptr_t)a\(a.id), 16);\n",
+                )
+            } else {
+                let (n, signed) = c.direct.access(b, a)
+                let t = integer(int.widen(n) * 8, signed)
+                string.push(mut out, "    v\(r.id) = (hg_word)(\(t))hg_load(a\(a.id), \(n));\n")
+            }
+        }
+        Store(address: a, value: v) => {
+            if c.machine.is_wide(b, v) {
+                string.push(mut out, "    memcpy((void *)(uintptr_t)a\(a.id), &v\(v.id), 16);\n")
+            } else {
+                let (n, _) = c.direct.access(b, a)
+                string.push(mut out, "    hg_store(a\(a.id), v\(v.id), \(n));\n")
+            }
+        }
+        Drop(address: a, fail: f) => {
+            string.push(mut out, "    { extern hg_word hg_drop(hg_context *, hg_word);\n")
+            string.push(mut out, "      hg_word err = hg_drop(ctx, a\(a.id));\n")
+            string.push(mut out, "      if (err) { if (!status) status = err; \(failure(f)) } }\n")
+        }
+        Tick(stack: stack, fail: f) => match stack {
+            None => guard(mut out, "ctx->steps-- == 0", c.direct.STEPS, f),
+            Some(slot) => {
+                string.push(mut out, "    extern hg_word hg_stack_check(hg_context *, hg_word);\n")
+                guard(mut out, "hg_stack_check(ctx, \(slot))", c.direct.RECORDED, f)
+            }
+        },
+        Call(call: id) => call(mut out, b, k, b.calls[int.widen(id.id)])?,
+    }
+    Ok(())
+}

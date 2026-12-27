@@ -1,0 +1,255 @@
+const HEADER: String =
+    #|#include <stdint.h>
+    #|#include <string.h>
+    #|#include <math.h>
+    #|#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__ || defined(__FAST_MATH__)
+    #|#error "graph v1 requires little endian and strict floating point"
+    #|#endif
+    #|_Static_assert(sizeof(uintptr_t) == 8 && sizeof(float) == 4 && sizeof(double) == 8, "graph ABI");
+    #|typedef uint64_t hg_word;
+    #|typedef struct { hg_word status, v[1]; } hg_result;
+    #|typedef struct { hg_word status, v[2]; } hg_pair;
+    #|typedef struct { hg_word v[2]; } hg_import_pair;
+    #|typedef struct {
+    #|    hg_word steps, stack, context;
+    #|    const hg_word *functions, *data;
+    #|} hg_context;
+    #|#define HG_LOCAL __attribute__((unused))
+    #|#define HG_INLINE static inline HG_LOCAL
+    #|HG_INLINE float hg_float32(uint32_t v) { float x; memcpy(&x,&v,4); return x; }
+    #|HG_INLINE double hg_float64(uint64_t v) { double x; memcpy(&x,&v,8); return x; }
+    #|HG_INLINE hg_word hg_b32(float x) {
+    #|    uint32_t v; memcpy(&v,&x,4);
+    #|    return (v & 0x7fffffffu) > 0x7f800000u ? 0x7fc00000u : v;
+    #|}
+    #|HG_INLINE hg_word hg_b64(double x) {
+    #|    hg_word v; memcpy(&v,&x,8);
+    #|    return (v & INT64_MAX) > 0x7ff0000000000000ULL ? 0x7ff8000000000000ULL : v;
+    #|}
+    #|HG_INLINE hg_word hg_load(hg_word addr, unsigned n) {
+    #|    hg_word v = 0; memcpy(&v,(const void *)(uintptr_t)addr,n); return v;
+    #|}
+    #|HG_INLINE void hg_store(hg_word addr, hg_word v, unsigned n) {
+    #|    memcpy((void *)(uintptr_t)addr,&v,n);
+    #|}
+    #|
+
+fn result_type(n: u32) -> Result[String, String] {
+    if n > 2 {
+        return Error("the native ABI returns at most two words")
+    }
+    Ok(
+        if n == 2 {
+            "hg_pair"
+        } else {
+            "hg_result"
+        },
+    )
+}
+
+fn returns(b: c.ir.Body) -> Result[String, String] {
+    let mut count: Option[u32] = None
+    for i in 0u64 .. list.len(b.blocks) {
+        if let Return(r) = b.blocks[i].term {
+            if let Some(n) = count && n != r.len {
+                return Error("b\(i) has a different return arity")
+            }
+            count = Some(r.len)
+        }
+    }
+    result_type(option.unwrap_or(count, 0))
+}
+
+fn edge(mut out: String, b: c.ir.Body, id: c.ir.EdgeId) {
+    let e = b.edges[int.widen(id.id)]
+    let target: u64 = int.widen(e.target.id)
+    string.push(mut out, "    {\n")
+    for j in 0u64 .. int.widen::[u32, u64](e.args.len) {
+        let v = b.pool[int.widen(e.args.start) + j]
+        let ty = word_type(b, v)
+        string.push(mut out, "        \(ty) t\(j) = v\(v.id);\n")
+    }
+    for j in 0u64 .. int.widen::[u32, u64](e.args.len) {
+        let p = c.ir.param(b, target, j)
+        string.push(mut out, "        v\(p.id) = t\(j);\n")
+    }
+    string.push(mut out, "        goto b\(target);\n    }\n")
+}
+
+fn terminate(mut out: String, b: c.ir.Body, term: c.ir.Terminator, ty: String) {
+    match term {
+        Jump(e) => edge(mut out, b, e),
+        Branch(condition: v, yes: y, no: n) => {
+            string.push(mut out, "    if (v\(v.id))\n")
+            edge(mut out, b, y)
+            edge(mut out, b, n)
+        }
+        Switch(value: v, arms: arms, otherwise: other) => {
+            for j in int.widen(arms.start) .. c.ir.end(arms) {
+                let arm = b.arms[j]
+                string.push(mut out, "    if (v\(v.id) == UINT64_C(\(arm.key)))\n")
+                edge(mut out, b, arm.edge)
+            }
+            edge(mut out, b, other)
+        }
+        Return(r) => {
+            string.push(mut out, "    return (\(ty)){0, {")
+            if r.len == 0 {
+                string.push(mut out, "0")
+            }
+            for i in int.widen(r.start) .. c.ir.end(r) {
+                if i > int.widen(r.start) {
+                    string.push(mut out, ", ")
+                }
+                string.push(mut out, "v\(b.pool[i].id)")
+            }
+            string.push(mut out, "}};\n")
+        }
+        Raise(cause: cause, cleanup: f) => {
+            let code = c.direct.cause_code(cause)
+            string.push(mut out, "    status = \(code); \(failure(f))\n")
+        }
+        Propagate => string.push(mut out, "    goto failed;\n"),
+        Unreachable => string.push(mut out, "    __builtin_trap();\n"),
+    }
+}
+
+fn failure(f: Option[c.ir.BlockId]) -> String {
+    match f {
+        None => "goto failed;",
+        Some(t) => "goto b\(t.id);",
+    }
+}
+
+fn word_type(b: c.ir.Body, v: c.ir.ValueId) -> String {
+    if c.machine.is_wide(b, v) {
+        "hg_vec"
+    } else {
+        "hg_word"
+    }
+}
+
+fn entry_values(b: c.ir.Body) -> Result[List[bool], String] {
+    if list.is_empty(b.origins) && list.is_empty(b.raises) {
+        let mut located: c.ir.Body = clone(b)
+        list.fill(mut located.origins, list.len(b.insts), c.ir.origin(0, false, 0))
+        list.fill(mut located.raises, list.len(b.blocks), 0)
+        c.ir.validate(located, Before) ?=> |e| c.ir.diagnostic(take e)
+    } else {
+        c.ir.validate(b, Before) ?=> |e| c.ir.diagnostic(take e)
+    }
+    let mut wanted: List[bool] = []
+    list.fill(mut wanted, list.len(b.insts), false)
+    let live = c.liveness.live_after(b, wanted) ?=> |_| "cannot establish entry operands"
+    let mut params: List[bool] = []
+    list.fill(mut params, live.names, false)
+    let entry = b.blocks[0].params
+    for i in int.widen(entry.start) .. c.ir.end(entry) {
+        let v = b.pool[i]
+        if params[c.ir.value_name(v)] || c.machine.is_wide(b, v) {
+            return Error("duplicate or packed entry parameter v\(v.id)")
+        }
+        params[c.ir.value_name(v)] = true
+    }
+    for i in 0u64 .. live.names {
+        if c.liveness.has(live.entry, 0, i) && !params[i] {
+            return Error("undefined entry operand \(i)")
+        }
+    }
+    Ok(take params)
+}
+
+fn function(mut out: String, b: c.ir.Body, id: u32) -> Result[(), String] {
+    if c.ir.names(b) > c.direct.MAX_NAMES || c.ir.end(b.packed) > int.widen(b.values) {
+        return Error("invalid value or packed vector range")
+    }
+    let params = entry_values(b)?
+    let ty = returns(b)?
+    string.push(mut out, "\n\(ty) hg_f\(id)(hg_context *ctx HG_LOCAL")
+    let entry = b.blocks[0].params
+    for i in int.widen(entry.start) .. c.ir.end(entry) {
+        let v = b.pool[i]
+        string.push(mut out, ", hg_word v\(v.id) HG_LOCAL")
+    }
+    string.push(mut out, ") {\n    hg_word status = 0;\n")
+    for i in 0u32 .. b.values {
+        if !params[int.widen(i)] {
+            let word = word_type(b, c.ir.ValueId(id: i))
+            string.push(mut out, "    \(word) v\(i) HG_LOCAL;\n")
+        }
+    }
+    let mut slots: std.set.Set[u32] = std.set.new()
+    for i in 0u64 .. list.len(b.addresses) {
+        string.push(mut out, "    hg_word a\(i) HG_LOCAL;\n")
+        if let SlotBase(s) = b.addresses[i].base {
+            if !std.set.insert(mut slots, s.id) {
+                continue
+            }
+            let n = if int.widen(s.id) < list.len(b.slot_words) {
+                b.slot_words[int.widen(s.id)]
+            } else {
+                1u32
+            }
+            string.push(mut out, "    hg_word slot\(s.id)[\(n)] HG_LOCAL;\n")
+        }
+    }
+    string.push(mut out, "    goto b0;\n")
+    for i in 0u64 .. list.len(b.blocks) {
+        let block = b.blocks[i]
+        string.push(mut out, "b\(i): __attribute__((unused));\n")
+        for k in int.widen(block.insts.start) .. c.ir.end(block.insts) {
+            instruction(mut out, b, k) ?=> |why| "i\(k): \(why)"
+        }
+        terminate(mut out, b, block.term, ty)
+    }
+    string.push(mut out, "failed: __attribute__((unused));\n    return (\(ty)){status, {0}};\n}\n")
+    Ok(())
+}
+
+fn header() -> String {
+    let mut out = string.from(HEADER)
+    string.push(mut out, VECTORS)
+    take out
+}
+
+pub fn emit(b: c.ir.Body, id: u32) -> Result[String, String] {
+    let mut out = header()
+    function(mut out, b, id)?
+    Ok(take out)
+}
+
+fn parse(text: String) -> Result[c.ir.Body, String] {
+    Ok(
+        c.graph.parse(text)
+            ?=> |e| "raw graph refused at line \(e.line): \(c.graph.fault_name(e.fault))",
+    )
+}
+
+pub fn translate(text: String) -> Result[String, String] {
+    if !std.string.starts_with(text, "f") {
+        return emit(parse(text)?, 0)
+    }
+    let mut out = header()
+    let mut start = 0u64
+    let mut ids: std.set.Set[u32] = std.set.new()
+    while start < string.byte_len(text) {
+        let Some(at) = std.string.find(text, start, "\n") else {
+            return Error("missing graph after function name")
+        }
+        let number = string.slice(text, start + 1, at)
+        let Ok(id) = int.parse::[u32](number) else {
+            return Error("expected f<number> before graph")
+        }
+        if number != "\(id)" || !std.set.insert(mut ids, id) {
+            return Error("noncanonical or duplicate function f\(number)")
+        }
+        let end = match std.string.find(text, at, "\nf") {
+            Some(next) => next + 1,
+            None => string.byte_len(text),
+        }
+        let b = parse(string.slice(text, at + 1, end)) ?=> |why| "f\(id): \(why)"
+        function(mut out, b, id) ?=> |why| "f\(id): \(why)"
+        start = end
+    }
+    Ok(take out)
+}
