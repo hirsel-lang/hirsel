@@ -831,7 +831,7 @@ fn csim_turn_batch_seed(tasks: Tasks, seed: u64) -> Result[(), String] waits {
         if answer != types.key_word(next_p) || main_commit_version(db) != version {
             return Error("tb crash sim: duplicate changed history")
         }
-        flush_turn_batch(mut db) ?=> |_| "tb crash sim: flush_turn_batch"
+        end_turn_batch(mut db) ?=> |_| "tb crash sim: end_turn_batch"
         // Held pre-turn snapshot must stay isolated.
         let held_after = match get(reader(db) ?=> |_| "tb crash sim: rd2", held, rows, 1u64)
             ?=> |_| "tb crash sim: held get2" {
@@ -1417,6 +1417,7 @@ fn rebuild_turn_windows(
 }
 
 fn check_window_flush(mut db: Db) -> Result[(), Error] waits {
+    settle_streams(mut db)?
     let BatchActive(active) = view db.turn_batch else {
         return flush_turn_batch(mut db)
     }
@@ -1427,6 +1428,68 @@ fn check_window_flush(mut db: Db) -> Result[(), Error] waits {
         rebuilt,
         pages.holder_heads(db.holders)[0].roots.streams.root,
     ))
+    Ok(())
+}
+
+// A capture reads exactly the model through its owed edits, and its written form
+// holds the same rows.
+fn check_captured_windows(
+    roots: pages.Roots,
+    streams: List[Bytes],
+    windows: List[ModelWindow],
+) -> Result[(), Error] {
+    let written = pages.readable_streams(roots)?
+    for q in 0 .. list.len(streams) {
+        let stream = view streams[q]
+        let w = windows[q]
+        let raw_header = option.unwrap(pages.stream_row(roots, stream))
+        assert(option.unwrap(pages.get_page_row(written, stream)) == raw_header)
+        let header = format.read_queue_window(raw_header)?
+        assert(header.cursor == model_predecessor(w.first))
+        assert(txn.latest_position(header) == model_predecessor(w.next))
+        for p in 0 .. w.next + 1 {
+            let key = format.stream_entry_key(stream, p, 0)
+            let found = pages.stream_row(roots, key)
+            let folded = pages.get_page_row(written, key)
+            if p < w.first || p >= w.next {
+                assert(option.is_none(found) && option.is_none(folded))
+                continue
+            }
+            let raw = option.unwrap(found)
+            assert(option.unwrap(folded) == raw)
+            assert(list.slice(raw, list.len(raw) - 8, list.len(raw)) == types.key_word(8 * p + q))
+        }
+    }
+    Ok(())
+}
+
+fn owed_runs(db: Db) -> u64 {
+    match view pages.holder_heads(db.holders)[0].roots.owed {
+        Some(owed) => list.len(owed.runs),
+        None => 0,
+    }
+}
+
+// Ending a turn must not rewrite the streams tree. It only adds one owed run.
+fn check_window_end(mut db: Db) -> Result[(), Error] waits {
+    let written = pages.tree_stamp(pages.holder_heads(db.holders)[0].roots.streams)
+    let runs = owed_runs(db)
+    let staged = if let BatchActive(active) = view db.turn_batch {
+        !list.is_empty(active.streams.stream_edits)
+    } else {
+        false
+    }
+    end_turn_batch(mut db)?
+    assert(pages.tree_stamp(pages.holder_heads(db.holders)[0].roots.streams) == written)
+    assert(
+        owed_runs(db)
+            == runs
+                + if staged {
+                    1u64
+                } else {
+                    0u64
+                },
+    )
     Ok(())
 }
 
@@ -1484,9 +1547,12 @@ fn run_turn_windows(
         }
         list.push(mut owners, take owner)
     }
+    let served = main_branch(db)
+    let followed = follow(mut db, served)?
     let plan = Plan(n_e: 131072, s_e: 1u64 << 24, reply_max: 64, trace: None)
     let mut state = seed
-    for _ in 0u64 .. 10 {
+    for round in 0u64 .. 13 {
+        let held = snapshot(db)
         let durable_base = clone(windows)
         let mut base = clone(windows)
         let _ = begin_turn_batch(mut db)?
@@ -1559,9 +1625,15 @@ fn run_turn_windows(
                 }
             }
         }
-        check_window_flush(mut db)?
+        if round % 4 == 3 {
+            check_window_flush(mut db)?
+            assert(owed_runs(db) == 0)
+        } else {
+            check_window_end(mut db)?
+        }
         assert(!turn_batch_active(db))
         check_turn_windows(db, streams, windows, windows)?
+        check_captured_windows(held.roots, streams, durable_base)?
         if disk {
             let _ = submit_journal_group(mut db, true)?
             let end = current_journal(db)
@@ -1573,7 +1645,25 @@ fn run_turn_windows(
                 }
             }
         }
+        check_captured_windows(latest.read(followed).roots, streams, windows)?
+        if round % 4 == 1 {
+            assert(owed_runs(db) != 0)
+            let name = "model-\(epoch)-\(round)"
+            let owing = snapshot(db)
+            let _ = pin(mut db, name, owing)?
+            check_captured_windows(option.unwrap(pinned(db, name)).roots, streams, windows)?
+            check_captured_windows(owing.roots, streams, windows)?
+            check_turn_windows(db, streams, windows, windows)?
+        }
+        if disk && round % 4 == 2 {
+            assert(owed_runs(db) != 0)
+            let _ = checkpoint(mut db)?
+            assert(owed_runs(db) == 0)
+            check_turn_windows(db, streams, windows, windows)?
+        }
     }
+    // Leave one run owed, so closing and reopening must recover it.
+    assert(owed_runs(db) != 0)
     Ok(())
 }
 

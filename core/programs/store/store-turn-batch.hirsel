@@ -5,12 +5,6 @@ type OrderedScratch {
     prepared: txn.PreparedPool
 }
 
-type TurnStreamEdit {
-    key: Bytes,
-    value: Option[page_layout.BatchValue],
-    created_entry: bool
-}
-
 type ResidentTurn {
     root: u64,
     catalog: u64,
@@ -46,13 +40,13 @@ fn empty_writer_scratch() -> WriterScratch {
 }
 
 type TurnStreamPool {
-    edits: List[TurnStreamEdit],
+    edits: List[pages.StreamEdit],
     order: List[u64],
 }
 
 type TurnStreamIndex {
     // One edit per key. Pending reads and the page reducer use the same key order.
-    stream_edits: List[TurnStreamEdit],
+    stream_edits: List[pages.StreamEdit],
     stream_order: List[u64],
     // A sliding window advances two ordered runs, settlements and new replies.
     // Both positions are hints. Check the neighboring keys before each insertion.
@@ -209,7 +203,7 @@ fn begin_seal_wait(db: Db) noalloc {
 
 pub fn begin_turn_batch(mut db: Db) -> Result[u64, Error] waits {
     assert(!turn_batch_active(db))
-    journal_poll(mut db)?
+    let _ = journal_poll_groups(mut db)?
     healthy(db)?
     collect_released_streams(mut db)
     let wall_ms = host.wall_ms(db.clock)
@@ -283,14 +277,198 @@ pub fn begin_turn_batch(mut db: Db) -> Result[u64, Error] waits {
     Ok(wall_ms)
 }
 
+fn written_streams(
+    streams: pages.PageTree,
+    owed: Arc[pages.OwedStreams],
+    issued: u64,
+) -> Result[(pages.PageTree, u64), Error] {
+    manifest.disk_allocation(
+        scoped fn() -> Result[(pages.PageTree, u64), Error] {
+            let mut written = pages.share_page_tree(streams)
+            let last = pages.fold_streams(mut written, owed, issued)?
+            Ok((take written, last))
+        },
+    )
+}
+
+/// Write main's owed streams edits into its tree. A refusal leaves them owed.
+fn settle_streams(mut db: Db) -> Result[(), Error] {
+    let (take streams, last) = {
+        let main = pages.holder_heads(db.holders)[0u64].roots
+        let Some(owed) = view main.owed else {
+            return Ok(())
+        }
+        written_streams(main.streams, owed, pages.holder_next_node(db.holders))?
+    }
+    pages.install_folded_streams(mut db.holders, take streams, last)
+    Ok(())
+}
+
+/// Write a Snapshot's owed streams edits. While main still holds the tree it wrote for
+/// the same edits, the Snapshot shares that tree and so keeps main's stamp.
+fn settle_roots(mut db: Db, mut roots: pages.Roots) -> Result[(), Error] {
+    let Some(take owed) = replace(mut roots.owed, None) else {
+        return Ok(())
+    }
+    settle_streams(mut db)?
+    if let Some(take written) = pages.folded_streams(db.holders, owed.mark) {
+        roots.streams = take written
+        return Ok(())
+    }
+    let (
+        take written,
+        last,
+    ) = written_streams(roots.streams, owed, pages.holder_next_node(db.holders))?
+    roots.streams = take written
+    pages.set_next_node(mut db.holders, last)
+    Ok(())
+}
+
+fn main_streams(db: Db) -> View[pages.PageTree] in db {
+    pages.main_streams(db.holders)
+}
+
+/// Commit the turn and write its streams edits into main's tree.
 pub fn flush_turn_batch(mut db: Db) -> Result[(), Error] waits {
     flush_turn_batch_inner(mut db, 0u64, true)
+}
+
+/// Commit the turn, and leave its streams edits owed while they fit their bound.
+/// Every reader sees them; the next checkpoint cut or operation on the tree writes them.
+pub fn end_turn_batch(mut db: Db) -> Result[(), Error] waits {
+    if turn_edits_fit(db) {
+        close_turn_batch(mut db, 0u64, true, true)
+    } else {
+        flush_turn_batch_inner(mut db, 0u64, true)
+    }
 }
 
 fn flush_turn_batch_inner(
     mut db: Db,
     keep_draft: u64,
     run_relief: bool,
+) -> Result[(), Error] waits {
+    settle_streams(mut db)?
+    close_turn_batch(mut db, keep_draft, run_relief, false)
+}
+
+fn turn_edits_fit(db: Db) -> bool {
+    let BatchActive(active) = view db.turn_batch else {
+        return true
+    }
+    let edits = view active.streams.stream_edits
+    if list.is_empty(edits) {
+        return true
+    }
+    let roots = pages.holder_heads(db.holders)[0u64].roots
+    let (runs, held_rows, held_bytes) = match view roots.owed {
+        Some(owed) => (list.len(owed.runs), owed.rows, owed.bytes),
+        None => (0u64, 0u64, 0u64),
+    }
+    let rows = held_rows + list.len(edits)
+    let held = held_bytes + pages.stream_run_bytes(edits, active.streams.stream_order)
+    if runs >= pages.OWED_RUNS_MAX || rows > pages.OWED_ROWS_MAX || held > pages.OWED_BYTES_MAX {
+        return false
+    }
+    let need = pages.owed_fold_bytes(roots.streams, rows, held)
+    result.is_ok(
+        bound bytes need {
+            ()
+        },
+    )
+}
+
+type TurnStreams = TurnWritten(pages.PageTree, u64) | TurnOwed(OwedTurn)
+
+// Everything a deferred turn allocates. Installing it cannot be refused.
+type OwedTurn {
+    owed: Arc[pages.OwedStreams],
+    run: Arc[pages.StreamRun],
+    spare: TurnStreamPool
+}
+
+fn prepare_owed_turn(
+    tb: TurnStreamIndex,
+    main: pages.Roots,
+    stamp: u64,
+) -> Result[OwedTurn, Error] {
+    let count = list.len(tb.stream_edits)
+    let prior = view main.owed
+    let (runs, rows, held) = match prior {
+        Some(owed) => (list.len(owed.runs), owed.rows, owed.bytes),
+        None => (0u64, 0u64, 0u64),
+    }
+    let mut shared: List[Arc[pages.StreamRun]] = list.with_capacity(runs + 1u64)
+    if let Some(owed) = prior {
+        for run in owed.runs {
+            list.push(mut shared, arc.share(run))
+        }
+    }
+    Ok(OwedTurn(
+        owed: arc
+            .new(pages.OwedStreams(
+            runs: take shared,
+            rows: rows + count,
+            bytes: held + pages.stream_run_bytes(tb.stream_edits, tb.stream_order),
+            mark: catalog.stamp_after(stamp)?,
+        )),
+        run: arc.new(pages.StreamRun(edits: list.new(), order: list.new())),
+        spare: TurnStreamPool(edits: list.with_capacity(count), order: list.with_capacity(count)),
+    ))
+}
+
+fn install_owed_turn(mut db: Db, take turn: OwedTurn) {
+    let OwedTurn(owed: take fresh, run: take empty, spare: take spare) = take turn
+    let TurnStreamPool(edits: take spare_edits, order: take spare_order) = take spare
+    let mut filled = match db.turn_batch {
+        BatchActive(
+            mut active,
+        ) => Some(pages.StreamRun(
+            edits: replace(mut active.streams.stream_edits, take spare_edits),
+            order: replace(mut active.streams.stream_order, take spare_order),
+        )),
+        BatchIdle(_) => fail("store: active batch lost during flush"),
+    }
+    let mut run = take empty
+    option.unwrap(arc.with_unique(
+        mut run,
+        scoped fn(mut held: pages.StreamRun) {
+            held = option.unwrap(replace(mut filled, None))
+        },
+    ))
+    let mut sealed = Some(take run)
+    let mut owed = take fresh
+    option.unwrap(arc.with_unique(
+        mut owed,
+        scoped fn(mut held: pages.OwedStreams) {
+            list.push(mut held.runs, option.unwrap(replace(mut sealed, None)))
+        },
+    ))
+    pages.owe_streams(mut db.holders, take owed)
+}
+
+fn publish_owed(mut publication: CommitPublication, roots: pages.Roots) {
+    match publication {
+        NoSnapshot => (),
+        NewSnapshot(_, mut root) => {
+            option.unwrap(arc.with_unique(
+                mut root,
+                scoped fn(mut captured: Snapshot) {
+                    captured.roots.owed = pages.share_owed(roots.owed)
+                },
+            ))
+        },
+        UpdateUnsealed(_, mut captured) => {
+            captured.roots.owed = pages.share_owed(roots.owed)
+        },
+    }
+}
+
+fn close_turn_batch(
+    mut db: Db,
+    keep_draft: u64,
+    run_relief: bool,
+    owe: bool,
 ) -> Result[(), Error] waits {
     let BatchActive(active) = view db.turn_batch else {
         return Ok(())
@@ -301,17 +479,23 @@ fn flush_turn_batch_inner(
     } else {
         Some(
             manifest.disk_allocation(
-                scoped fn() -> Result[(pages.PageTree, u64, CommitPublication), Error] {
-                    let mut streams = pages.share_page_tree(
-                        pages.holder_heads(db.holders)[0u64].roots.streams,
-                    )
-                    let stamp = prepare_turn_streams(
-                        active.streams,
-                        mut streams,
-                        pages.holder_next_node(db.holders),
-                    )?
+                scoped fn() -> Result[(TurnStreams, CommitPublication), Error] {
+                    let main = pages.holder_heads(db.holders)[0u64].roots
+                    let issued = pages.holder_next_node(db.holders)
+                    if owe && !list.is_empty(active.streams.stream_edits) {
+                        let turn = prepare_owed_turn(active.streams, main, issued)?
+                        let publication = prepare_turn_follower(
+                            db,
+                            active.followers,
+                            main.streams,
+                            turn.owed.mark,
+                        )
+                        return Ok((TurnOwed(take turn), take publication))
+                    }
+                    let mut streams = pages.share_page_tree(main.streams)
+                    let stamp = prepare_turn_streams(active.streams, mut streams, issued)?
                     let publication = prepare_turn_follower(db, active.followers, streams, stamp)
-                    Ok((take streams, stamp, take publication))
+                    Ok((TurnWritten(take streams, stamp), take publication))
                 },
             )?,
         )
@@ -362,15 +546,24 @@ fn flush_turn_batch_inner(
     } else {
         (0u32, 0u64)
     }
-    if let Some((take streams, stamp, take publication)) = take prepared {
-        pages.edit_head_streams(
-            mut db.holders,
-            0u64,
-            scoped fn(mut tree: pages.PageTree) {
-                tree.root = arc.share(streams.root)
+    if let Some((take streams, take captured)) = take prepared {
+        let mut publication = take captured
+        match take streams {
+            TurnWritten(take written, stamp) => {
+                pages.edit_head_streams(
+                    mut db.holders,
+                    0u64,
+                    scoped fn(mut tree: pages.PageTree) {
+                        tree.root = arc.share(written.root)
+                    },
+                )
+                pages.set_next_node(mut db.holders, stamp)
             },
-        )
-        pages.set_next_node(mut db.holders, stamp)
+            TurnOwed(take turn) => {
+                install_owed_turn(mut db, take turn)
+                publish_owed(mut publication, pages.holder_heads(db.holders)[0u64].roots)
+            },
+        }
         record_commit_follower(mut db, take publication)
     }
     let BatchActive(
@@ -402,13 +595,7 @@ fn visit_turn_edit(
     i: u64,
     visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
 ) -> Result[(), page_layout.Error] {
-    let op = view tb.stream_edits[tb.stream_order[i]]
-    let value: Option[(View[Bytes], Option[View[Arc[Bytes]]])] = match view op.value {
-        Some(BatchBytes(raw)) => Some((raw, None)),
-        Some(BatchShared(raw)) => Some((view raw, Some(raw))),
-        None => None,
-    }
-    visit(page_layout.SourceEdit(key: view op.key, value, prior: None))
+    pages.visit_stream_edit(tb.stream_edits[tb.stream_order[i]], visit)
 }
 
 // The reducer borrows the turn's final edits. A refused flush leaves the turn in place.
@@ -596,7 +783,7 @@ fn coalesce_turn_stream_edit(mut tb: TurnStreamIndex, take row: format.DataOp) {
             }
             list.push(
                 mut tb.stream_edits,
-                TurnStreamEdit(key: take key, value: take value, created_entry),
+                pages.StreamEdit(key: take key, value: take value, created_entry),
             )
         },
     }
@@ -644,7 +831,7 @@ fn insert_turn_run(mut tb: TurnStreamIndex, mut replies: pages.DataRows, count: 
         tb.stream_order[at + i] = next + i
         list.push(
             mut tb.stream_edits,
-            TurnStreamEdit(key: take key, value: turn_stream_value(take staged), created_entry),
+            pages.StreamEdit(key: take key, value: turn_stream_value(take staged), created_entry),
         )
     }
     tb.append_place = at + width
@@ -680,7 +867,7 @@ fn resolve_deferred_streams(mut db: Db, mut ran: RanDraft) -> Result[(), Error] 
     let first = catalog.stamp_after(pages.holder_next_node(db.holders))?
     let mut next_stamp = first
     let mut planned = txn.plan_stream_pages(
-        pages.holder_heads(db.holders)[0u64].roots.streams,
+        main_streams(db),
         ran.draft.stream_ops,
         stream_order,
         mut next_stamp,
@@ -690,9 +877,7 @@ fn resolve_deferred_streams(mut db: Db, mut ran: RanDraft) -> Result[(), Error] 
             plan.streams = take planned
         },
         MaterializedRan(mut held) => {
-            let mut streams_tree = pages.share_page_tree(
-                pages.holder_heads(db.holders)[0u64].roots.streams,
-            )
+            let mut streams_tree = pages.share_page_tree(main_streams(db))
             let mut stream_reserve = page_layout.empty_inline_reserve()
             (
                 types
@@ -709,6 +894,7 @@ fn resolve_deferred_streams(mut db: Db, mut ran: RanDraft) -> Result[(), Error] 
                 ran.draft.stream_ops,
             )
             held.roots.streams = take streams_tree
+            held.roots.owed = None
             held.streams = StreamsReady
         },
         NoRanPages => (),

@@ -1,0 +1,222 @@
+pkg const OWED_RUNS_MAX: u64 = 64
+
+pkg const OWED_ROWS_MAX: u64 = 1024
+
+pkg const OWED_BYTES_MAX: u64 = 262144
+
+const RUN_SHIFT: u64 = 32
+
+const SLOT_MASK: u64 = 0xFFFFFFFF
+
+pkg type StreamEdit: shareable + send {
+    key: Bytes,
+    value: Option[page_layout.BatchValue],
+    created_entry: bool
+}
+
+/// One turn batch's final streams edits, one per key. `order` lists their slots by key.
+pkg type StreamRun: shareable + send {
+    edits: List[StreamEdit],
+    order: List[u64]
+}
+
+/// Streams edits committed after `PageRoots.streams` was last written, oldest run
+/// first. A later run's edit of a key replaces an earlier one. `mark` is a node stamp,
+/// so it names the logical streams tree as a root stamp names a written one.
+pkg type OwedStreams: shareable + send {
+    runs: List[Arc[StreamRun]],
+    rows: u64,
+    bytes: u64,
+    mark: u64
+}
+
+type OwedOrder {
+    owed: Arc[OwedStreams],
+    refs: List[u64]
+}
+
+pkg fn stream_edit_bytes(value: Option[page_layout.BatchValue]) -> Option[View[Bytes]] in value {
+    let Some(held) = value else {
+        return None
+    }
+    match held {
+        BatchBytes(raw) => Some(raw),
+        BatchShared(raw) => Some(view raw),
+    }
+}
+
+pkg fn stream_run_bytes(edits: List[StreamEdit], order: List[u64]) -> u64 {
+    let mut total = list.capacity(edits) * bytes[StreamEdit] + list.capacity(order) * bytes[u64]
+    for edit in edits {
+        total += list.len(edit.key)
+        if let Some(raw) = stream_edit_bytes(edit.value) {
+            total += list.len(raw)
+        }
+    }
+    total
+}
+
+/// The stamp that names a holder's logical streams tree.
+pkg fn streams_stamp(roots: PageRoots) -> u64 {
+    match roots.owed {
+        Some(owed) => owed.mark,
+        None => tree_stamp(roots.streams),
+    }
+}
+
+/// The current value of one streams row, owed or written.
+pkg fn stream_row(roots: PageRoots, key: Bytes) -> Option[View[Bytes]] in roots {
+    if let Some(owed) = roots.owed {
+        let mut left = list.len(owed.runs)
+        while left != 0 forever {
+            left -= 1
+            let run = view owed.runs[left]
+            let found = list.binary_search_by(
+                run.order,
+                scoped fn(slot: u64) -> Order {
+                    list.compare_bytes(run.edits[slot].key, key)
+                },
+            )
+            if let Ok(at) = found {
+                return stream_edit_bytes(run.edits[run.order[at]].value)
+            }
+        }
+    }
+    get_page_row(roots.streams, key)
+}
+
+fn owed_edit(owed: OwedStreams, at: u64) -> View[StreamEdit] in owed {
+    view owed.runs[at >> RUN_SHIFT].edits[at & SLOT_MASK]
+}
+
+fn merge_owed(owed: OwedStreams, older: List[u64], newer: List[u64]) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(list.len(older) + list.len(newer))
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(older) && j < list.len(newer) forever {
+        match list.compare_bytes(owed_edit(owed, older[i]).key, owed_edit(owed, newer[j]).key) {
+            Less => {
+                list.push(mut out, older[i])
+                i += 1
+            },
+            Greater => {
+                list.push(mut out, newer[j])
+                j += 1
+            },
+            Equal => {
+                list.push(mut out, newer[j])
+                i += 1
+                j += 1
+            },
+        }
+    }
+    list.append(mut out, list.slice(older, i, list.len(older)))
+    list.append(mut out, list.slice(newer, j, list.len(newer)))
+    take out
+}
+
+fn owed_order(owed: OwedStreams) -> List[u64] {
+    let mut level: List[List[u64]] = list.with_capacity(list.len(owed.runs))
+    for index in 0 .. list.len(owed.runs) {
+        let run = view owed.runs[index]
+        let mut refs: List[u64] = list.with_capacity(list.len(run.order))
+        for slot in run.order {
+            list.push(mut refs, (index << RUN_SHIFT) | slot)
+        }
+        list.push(mut level, take refs)
+    }
+    while list.len(level) > 1 forever {
+        let count = list.len(level)
+        let mut merged: List[List[u64]] = list.with_capacity((count + 1) / 2)
+        let mut at = 0u64
+        while at + 1 < count forever {
+            list.push(mut merged, merge_owed(owed, level[at], level[at + 1]))
+            at += 2
+        }
+        if at < count {
+            list.push(mut merged, option.unwrap(list.pop(mut level)))
+        }
+        level = take merged
+    }
+    option.unwrap_or(list.pop(mut level), list.new())
+}
+
+fn visit_owed_edit(
+    source: OwedOrder,
+    i: u64,
+    visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
+) -> Result[(), page_layout.Error] {
+    let edit = view owed_edit(source.owed, source.refs[i])
+    visit_stream_edit(edit, visit)
+}
+
+pkg fn visit_stream_edit(
+    edit: StreamEdit,
+    visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
+) -> Result[(), page_layout.Error] {
+    let value: Option[(View[Bytes], Option[View[Arc[Bytes]]])] = match view edit.value {
+        Some(BatchBytes(raw)) => Some((raw, None)),
+        Some(BatchShared(raw)) => Some((view raw, Some(raw))),
+        None => None,
+    }
+    visit(page_layout.SourceEdit(key: view edit.key, value, prior: None))
+}
+
+/// Write the owed edits into `streams`, drawing stamps after `last`. Returns the last
+/// stamp drawn. A refusal leaves `owed` as it was.
+pkg fn fold_streams(
+    mut streams: PageTree,
+    owed: Arc[OwedStreams],
+    last: u64,
+) -> Result[u64, store.Error] {
+    let source = OwedOrder(owed: arc.share(owed), refs: owed_order(owed))
+    let count = list.len(source.refs)
+    if count == 0 {
+        return Ok(last)
+    }
+    let Some(first) = int.checked_add(last, 1) else {
+        return Error(Limit(Ids))
+    }
+    let mut next = first
+    page_result(page_layout.apply_sorted_source(
+        mut streams.root,
+        source,
+        visit_owed_edit,
+        0,
+        count,
+        streams.inline,
+        mut next,
+    ))?
+    canonical_tree(mut streams)?
+    Ok(next - 1)
+}
+
+/// The written form of a holder's logical streams tree. Its new pages carry stamps no
+/// checkpoint may keep, so the caller only reads it.
+pkg fn readable_streams(roots: PageRoots) -> Result[PageTree, store.Error] {
+    let mut streams = share_page_tree(roots.streams)
+    if let Some(owed) = roots.owed {
+        let _ = fold_streams(mut streams, owed, owed.mark)?
+    }
+    Ok(take streams)
+}
+
+/// Bytes a later fold may need at once: a copy of every page the owed rows can touch.
+pkg fn owed_fold_bytes(streams: PageTree, rows: u64, held: u64) -> u64 {
+    let level: u64 = int.widen(page_layout.level(page_layout.image_of(streams.root)))
+    let levels = level + 2
+    let touched = int.saturating_mul(int.saturating_mul(rows, levels), 4096)
+    let (_, charge) = page_layout.totals(streams.root)
+    let whole = int.saturating_add(
+        int.saturating_mul(int.saturating_add(charge, held), 4),
+        levels * 8192,
+    )
+    int.saturating_add(order.min(touched, whole), rows * 16)
+}
+
+pkg fn share_owed(owed: Option[Arc[OwedStreams]]) -> Option[Arc[OwedStreams]] {
+    match owed {
+        Some(held) => Some(arc.share(held)),
+        None => None,
+    }
+}
