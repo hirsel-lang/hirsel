@@ -174,6 +174,10 @@ fn prepare_release(
     }
     let wakes = option.is_none(control) && option.is_none(serving) && deploy_wakes(h, name, g)?
     let now_s = h.clock_s
+    let approved = class_row(h, rollout, g)?
+    // Store control and a restart never run the two releases beside each other.
+    let alone = option.is_some(control) || process_changes(g, approved)
+    let owed = owed_wake(h, name)
     let made = {
         let t = view h.t
         store.run(
@@ -192,13 +196,13 @@ fn prepare_release(
                 store.copy_env(serving),
                 store.copy_env(t),
                 h.policy.cutover_pause_ms,
-                (option.is_some(control), wakes, now_s),
+                (option.is_some(control), wakes, now_s, approved.memory, alone, owed),
                 store.copy_env(assets),
                 store.copy_env(stream_plan),
                 (store.copy_env(target_recipe), store.copy_env(called), store.copy_env(repair)),
             ),
             fn(mut tx, call_env) -> Result[(launcher.Attempt, bool, u64, bool), Refused] {
-                let (controlled, waking, at_s) = call_env.12
+                let (controlled, waking, at_s, memory, alone, owed) = call_env.12
                 let w = st(store.fetch(tx, call_env.10.wake, call_env.5))? ?=> |_| Unknown
                 let (old_gen, mode, woke): (u64, DeployMode, bool) = match w.wake {
                     Dirty(gen) if !controlled && call_env.9 == Some(gen) => (gen, Warm, false),
@@ -206,6 +210,11 @@ fn prepare_release(
                         let (_, gen, _) = mark_dirty(mut tx, call_env.10, call_env.5)?
                         note_start_stream_need(mut tx, call_env.10, clone(call_env.14), call_env.5)?
                         (gen, Control(due), false)
+                    },
+                    Dirty(_) if controlled && option.is_none(call_env.9) => {
+                        let (_, gen) = remark(mut tx, call_env.10, call_env.5)?
+                        note_start_stream_need(mut tx, call_env.10, clone(call_env.14), call_env.5)?
+                        (gen, Control(owed), false)
                     },
                     Clean(_) if waking => {
                         let (marked, gen, _) = mark_dirty(mut tx, call_env.10, call_env.5)?
@@ -218,10 +227,11 @@ fn prepare_release(
                     match prior.outcome {
                         Installed(_) | ColdInstalled(..) => (),
                         Failed(_, _) => (),
+                        // No launcher ever ran such an install.
+                        ColdInstalling(..) => (),
                         platform.Preparing(..)
                             | platform.Pending(..)
-                            | platform.Undecided(..)
-                            | platform.ColdInstalling(..) => return Error(Busy(old_gen)),
+                            | platform.Undecided(..) => return Error(Busy(old_gen)),
                     }
                 }
                 let (
@@ -234,12 +244,13 @@ fn prepare_release(
                 let mut outcome: DeployOutcome = Preparing(attempt)
                 let mut starts = true
                 if let Some(revision) = call_env.2 {
-                    if let Some(limit) = call_env.8.memory {
-                        if revision.root_limit > limit
-                            || group_root_limit(call_env.8) > limit - revision.root_limit {
-                            if controlled {
-                                return Error(Denied("Refused(Memory)"))
-                            }
+                    if let Some(limit) = memory {
+                        let beside = if alone {
+                            0u64
+                        } else {
+                            group_root_limit(call_env.8)
+                        }
+                        if revision.root_limit > limit || beside > limit - revision.root_limit {
                             outcome = Failed("Refused(Memory)", AttemptOnly(attempt))
                             starts = false
                         }
@@ -311,6 +322,9 @@ fn prepare_release(
         let mut state = vol_read(h, name)
         state.control = Some(old)
         state.deposed = None
+        state.clean_pending = None
+        state.retry_at = None
+        state.failing = false
         vol_put(mut h, name, take state)
         dequeue(mut h, name)
         None
@@ -353,6 +367,7 @@ fn prepare_release(
         called: clone(called),
         held: take held,
         rows: None,
+        lost: false,
     )
     set_prep(mut h, name, Some(take p))
     if woke {
@@ -694,6 +709,7 @@ fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
                 store.copy_env(shown),
                 store.copy_env(holding),
                 store.copy_env(catalog),
+                p.lost,
             ),
             fn(mut tx, call_env) -> Result[(), Refused] {
                 let Some(found_d) = st(store.fetch(tx, call_env.4.deploys, call_env.0))? else {
@@ -710,6 +726,10 @@ fn prep_finish(mut h: Host, name: String, take p: Prep) waits {
                 }
                 d.outcome = Failed(string.from(call_env.2), AttemptOnly(call_env.3))
                 d.preview = clone(call_env.5)
+                if call_env.8 {
+                    // The class tries the same release again.
+                    d.class_rollout = None
+                }
                 if call_env.6 {
                     if let Some(request) = d.request {
                         hold_prepared(mut tx, call_env.4, request, d.preview)?
@@ -764,8 +784,7 @@ fn prep_description(
     match old_entries(said) {
         Ok((take entries, take exported, take old_binding)) => {
             if p.control {
-                if !control_target_held(h, name, p.assembly)
-                    && !repair_control(h, name, p.assembly) {
+                if !control_target_held(h, name, p.assembly) && !rollout_held(h, name, p.assembly) {
                     prep_fail_as(
                         mut h,
                         name,
@@ -777,7 +796,7 @@ fn prep_description(
                     )
                     return
                 }
-                let matches = if repair_control(h, name, p.assembly) {
+                let matches = if rollout_held(h, name, p.assembly) {
                     if let Some(PlaceGroup(code: PinnedPlace(binding, n, ..), ..)) = view g.place {
                         old_binding.identity == binding && old_binding.n_place == n
                     } else {
@@ -1105,11 +1124,10 @@ fn preparing_row(h: Host, name: String) -> Result[Option[GroupRow], Refused] wai
     let Some(g) = group_row(h, name)? else {
         return Ok(None)
     }
-    let request = match class_deploy_row(h, name)? {
-        Some(d) => clone(d.request),
-        None => None,
+    let Some(d) = class_deploy_row(h, name)? else {
+        return Ok(Some(take g))
     }
-    Ok(Some(release_row(h, request, g)?))
+    Ok(Some(next_row(h, d, g)?))
 }
 
 fn prep_placed(
@@ -1242,7 +1260,7 @@ fn prep_placed(
                 }
                 if q.control
                     && !control_target_held(h, name, q.assembly)
-                    && !repair_control(h, name, q.assembly) {
+                    && !rollout_held(h, name, q.assembly) {
                     prep_fail_as(
                         mut h,
                         name,
@@ -1729,6 +1747,19 @@ fn prep_pending(
             prep_fail(mut h, name, take p, "the class approved another template", true, mut out)
             return
         }
+        let Ok(Some(installed)) = group_row(h, name) else {
+            prep_fail(mut h, name, take p, "missing group", true, mut out)
+            return
+        }
+        let approved = match class_row(h, deploying.class_rollout, installed) {
+            Ok(take row) => take row,
+            Error(e) => {
+                prep_fail_as(mut h, name, take p, refused_text(e), class_of(e), true, mut out)
+                return
+            },
+        }
+        restarts = process_changes(installed, approved)
+        cold = restarts
         if repair_needs_decision(h, name, deploying.repair, p.preview) {
             prep_hold(mut h, name, take p, "migration requires an operator decision", true, mut out)
             return
@@ -1985,7 +2016,9 @@ type Prep {
     old_binding: Option[Binding],
     called: List[launcher.Binding],
     held: places.Fates,
-    rows: Option[RowHistory]
+    rows: Option[RowHistory],
+    // OLD or the host ended first, which says nothing about NEW.
+    lost: bool,
 }
 
 fn deploy_owner(name: String, incarnation: u64, gen: u64, control: bool) -> launcher.Child {

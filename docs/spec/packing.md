@@ -1832,8 +1832,11 @@ conditional PREPARED write.
 
 ### Cold class Install
 
-When a cold class child has a Store and its approved template changes, the
-launcher runs a one-shot helper of its own pack-host binary. The helper loads
+On a host, a cold class child whose approved template changes moves through
+Store control ([launch.md](launch.md), "Child modes"), which prepares and
+previews NEW, carries the child's rows over and cuts over like any deploy.
+`hirsel dev` on a Fleet seat instead installs the class of a stopped child
+directly: the launcher runs a one-shot helper of its own pack-host binary. The helper loads
 the selected assembly's `.hirsel-mod` and enters its private class Install
 root. The next serving wake enters the factory in those same bytes. Genesis
 and a resident head's staged switch have their own launch paths.
@@ -1873,28 +1876,24 @@ The recipe root limit, Place registration allowance, Store reservation and
 helper resource limits apply through completion. The launcher releases the
 slot after the helper's Units and grants retire and it reaps the helper.
 
-The catalog persists the pending class install and retains OLD and NEW before
-launch. Runner opens the Store under its writer lock and checks the StoreId,
+Runner opens the Store under its writer lock and checks the StoreId,
 claim and selected predecessor. From that predecessor it opens the candidate
 schema and commits the bound activation and release record in one Store
 transaction. The normal migration and held-run refusals apply. After the
 durability barrier and close, Runner returns `PlaceInstalled(v, false)`.
-The catalog accepts a typed reply only for the pending child incarnation,
-generation and candidate. It publishes the new assembly, binding and actual
-activation version in one catalog transaction. Until then the Front route
-stays unavailable. The serving wake opens that activation under its usual
-Store acceptance and routing checks.
+The host accepts a typed reply only for the pending child incarnation,
+generation and candidate. Until then the Front route stays unavailable. The
+serving start opens that activation under its usual Store acceptance and
+routing checks.
 
-A crash during configure, commit or close, or loss of the reply, leaves the
-catalog intent pending. Recovery takes the Store slot and checks the recovered
-Store under lock. If OLD is still current, the same approved operation can
+After a crash during configure, commit or close, or loss of the reply, the next
+install checks the recovered Store under lock. If OLD is still current, the operation can
 run again. If OLD's immediate activation successor is current and matches
 NEW's binding and module digest, recovery acknowledges its stored version
 without committing another activation. Versions can advance between
 activations. A different Store or predecessor, or a different successor,
-cannot publish NEW. An inconclusive read leaves the choice pending. A
-definite install refusal preserves the old selection and the cold route stays
-unavailable. The once-only guarantee covers the activation commit.
+cannot publish NEW. A definite install refusal preserves the old selection.
+The once-only guarantee covers the activation commit.
 
 Describe and Preview evaluate the admitted Serve entry with inert grants in
 their bounded admission child. They use the Packed launch identity above and

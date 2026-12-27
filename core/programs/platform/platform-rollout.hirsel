@@ -24,8 +24,8 @@ fn check_fixed_cutovers(tx: store.Tx, t: Tables, class: PlacesId) -> Result[(), 
         }
         match deploy.outcome {
             Pending(p) | Undecided(_, p) => return Error(Busy(p.candidate)),
-            ColdInstalling(..) => return Error(Busy(deploy.old)),
             platform.Preparing(..)
+                | platform.ColdInstalling(..)
                 | platform.Installed(..)
                 | platform.Failed(..)
                 | platform.ColdInstalled(..) => (),
@@ -117,7 +117,16 @@ fn class_wake_failed(h: Host, name: String) -> bool waits {
     let Ok(Some(g)) = group_row(h, name) else {
         return false
     }
-    if let Ok(Some(_)) = template_failure(h, store.snapshot(h.db), name, g) {
+    let Some(id) = group_config(g) else {
+        return false
+    }
+    let Ok(Some(c)) = places_config_row(h, id) else {
+        return false
+    }
+    if option.is_some(c.pending) {
+        return false
+    }
+    if let Ok(Some(_)) = stopped_failure(h, name, g, c) {
         true
     } else {
         false
@@ -395,21 +404,11 @@ fn class_deploy_row(h: Host, name: String) -> Result[Option[DeployRow], Refused]
     st(store.get(reader, store.snapshot(h.db), h.t.deploys, name))
 }
 
-fn is_cold_class_install(h: Host, name: String, gen: u64) -> bool waits {
-    match class_deploy_row(h, name) {
-        Ok(Some(d)) if d.old == gen => if let ColdInstalling(..) = d.outcome {
-            true
-        } else {
-            false
-        },
-        Ok(None | Some(..)) | Error(..) => false,
-    }
-}
-
-fn start_cold_class_install(
+/// Moves a stopped child to the release its class approved, through Store control, before
+/// anything serves it. True when the child waits for that move.
+fn start_stopped_rollout(
     mut h: Host,
     name: String,
-    dirty: bool,
     mut out: List[launcher.Request],
 ) -> Result[bool, Refused] waits {
     let g = group_row(h, name)? ?=> |_| Unknown
@@ -421,24 +420,6 @@ fn start_cold_class_install(
     }
     if option.is_some(g.retiring) {
         return Error(Retiring)
-    }
-    let v = vol_read(h, name)
-    if option.is_some(v.class_install) {
-        return Ok(true)
-    }
-    let previous = class_deploy_row(h, name)?
-    if let Some(d) = view previous {
-        // A dirty recovery must probe the saved pair and witness. Replacing
-        // Undecided with a fresh install would discard that evidence.
-        if let Undecided(..) = d.outcome {
-            if dirty {
-                return Ok(false)
-            }
-            return Error(Busy(d.old))
-        }
-        if let ColdInstalling(..) = d.outcome {
-            return send_class_install(mut h, name, g, d, mut out)
-        }
     }
     let c = places_config_row(h, class)? ?=> |_| Retiring
     if !c.open {
@@ -453,314 +434,95 @@ fn start_cold_class_install(
     if option.is_some(c.pending) {
         return Error(Busy(0u64))
     }
-    if option.is_some(class_failure(h, name, built.selection.revision)?) {
-        if !dirty && repair_allowed(h, name) {
-            start_repair(mut h, name, mut out)?
-            return Ok(true)
-        }
-        return Error(Denied("the approved Place template failed to install"))
-    }
-    if let Some(d) = view previous {
-        match d.outcome {
-            Installed(_) | ColdInstalled(..) => (),
-            Failed(_, _) => (),
-            platform.Preparing(..)
-                | platform.Pending(..)
-                | platform.Undecided(..)
-                | platform.ColdInstalling(..) => return Error(Busy(d.old)),
+    if let Some(d) = class_deploy_row(h, name)? {
+        // The probe reads the saved pair and witness. A fresh move would discard them.
+        if let Undecided(..) = d.outcome {
+            return Ok(false)
         }
     }
-    let stream_plan = active_stream_plan(h)
-    let made = {
-        let t = view h.t
-        store.run(
-            mut h.db,
-            None,
-            (
-                store.copy_env(t),
-                store.copy_env(name),
-                store.copy_env(built),
-                dirty,
-                store.copy_env(stream_plan),
-            ),
-            fn(mut tx, env) -> Result[DeployRow, Refused] {
-                let w = st(store.fetch(tx, env.0.wake, env.1))? ?=> |_| Unknown
-                let due = match w.wake {
-                    Clean(at) => at,
-                    Dirty(_) => None,
-                }
-                let (selected, gen) = if env.3 {
-                    remark(mut tx, env.0, env.1)?
-                } else {
-                    let (marked, next, _) = mark_dirty(mut tx, env.0, env.1)?
-                    (marked, next)
-                }
-                let id = selected.store_id ?=> |_| Missing("class install StoreId")
-                let predecessor = if let Some(
-                    PlaceGroup(code: PinnedPlace(binding, ..), ..),
-                ) = view selected.place {
-                    clone(binding)
-                } else {
-                    list.new()
-                }
-                if selected.activation == 0u64 || list.len(predecessor) != 32u64 {
-                    return Error(Denied(
-                        "the previous Place template has no verified Store predecessor",
-                    ))
-                }
-                note_start_stream_need(mut tx, env.0, env.4, env.1)?
-                let cold = ColdInstall(
-                    due: due,
-                    store_id: id,
-                    activation: selected.activation,
-                    predecessor: take predecessor,
-                    claim: start_claim(selected),
-                )
-                let d = DeployRow(
-                    request: None,
-                    class_rollout: Some(clone(env.2.selection)),
-                    repair: None,
-                    assembly: clone(env.2.assembly),
-                    recipe: None,
-                    image: clone(env.2.digest),
-                    old_assembly: clone(selected.assembly),
-                    assets: None,
-                    old_assets: clone(selected.assets),
-                    old_claim: claim_for_generation(selected, gen),
-                    mode: Warm,
-                    called: list.new(),
-                    new_retained: retains(selected, env.2.assembly),
-                    old: gen,
-                    outcome: ColdInstalling(fresh_attempt(mut tx, env.0)?, take cold),
-                    cutover_pause_ms: 0u64,
-                    retry_of: None,
-                    fetch_ns: None,
-                    assemble_ns: None,
-                    work: None,
-                    preview: operator.no_preview(),
-                )
-                put_deploy(mut tx, env.0, env.1, d, StoreClass)?
-                Ok(d)
-            },
-        )
+    if let Some(why) = stopped_failure(h, name, g, c)? {
+        if !repair_allowed(h, name) {
+            rest_failed(mut h, name)?
+            return Error(Denied("the approved Place template failed to install: \(why)"))
+        }
     }
-    let d = decided(mut h, take made)?
-    send_class_install(mut h, name, g, d, mut out)
-}
-
-fn send_class_install(
-    mut h: Host,
-    name: String,
-    g: GroupRow,
-    row: DeployRow,
-    mut out: List[launcher.Request],
-) -> Result[bool, Refused] waits {
-    let ColdInstalling(_, cold) = row.outcome else {
-        return Error(Missing("class install intent"))
-    }
-    let Some(candidate) = view row.class_rollout else {
-        return Error(Missing("approved Place binding"))
-    }
-    if !matches_cold_predecessor(g, row, cold) {
-        return Error(Denied("the class install predecessor changed"))
-    }
-    let seat = launch_seat(h, name, g.incarnation)?
-    let (hi, lo) = cold.store_id
-    let mode: launcher.Mode = InstallMode(
-        row.old,
-        ClassInstall(
-            cold.activation,
-            hi,
-            lo,
-            clone(cold.predecessor),
-            clone(candidate.binding),
-            clone(seat.horizon),
-            None,
-        ),
-        clone(cold.claim),
-    )
-    list.push(mut out, helper_launch(name, g, row.assembly, row.assets, take mode, take seat))
-    let mut v = vol_read(h, name)
-    v.class_install = Some(row.old)
-    v.retry_at = None
-    vol_put(mut h, name, take v)
-    dequeue(mut h, name)
+    start_repair(mut h, name, mut out)?
     Ok(true)
 }
 
-fn matches_cold_predecessor(g: GroupRow, row: DeployRow, cold: ColdInstall) -> bool {
-    let binding = if let Some(PlaceGroup(code: PinnedPlace(binding, ..), ..)) = view g.place {
-        binding
-    } else {
-        return false
+/// Leaves a child whose move failed asleep and due, so that a changed class wakes it.
+fn rest_failed(mut h: Host, name: String) -> Result[(), Refused] waits {
+    let w = wake_row(h, name)? ?=> |_| Unknown
+    let Dirty(gen) = w.wake else {
+        return Ok(())
     }
-    g.assembly == row.old_assembly
-        && g.store_id == Some(cold.store_id)
-        && g.activation == cold.activation
-        && binding == cold.predecessor
-        && start_claim(g) == cold.claim
-}
-
-fn cold_class_reply(
-    mut h: Host,
-    g: launcher.Group,
-    gen: u64,
-    reply: runner.HostReply,
-    now: Now,
-    mut out: List[launcher.Request],
-) waits {
-    let inspect = if let PlaceInstallRefused(InstallMigration)
-        | PlaceInstallRefused(InstallUnsettled) = reply {
-        true
-    } else {
-        false
-    }
-    let id = store.identity(h.db)
-    let catalog = operator.CatalogStore(hi: id.hi, lo: id.lo)
-    let (version, failure): (Option[u64], String) = match reply {
-        PlaceInstalled(at, false) => (Some(at), string.new()),
-        PlaceInstallRefused(why) => (None, class_install_refusal(why)),
-        runner.PlaceOpened(..)
-            | runner.PlaceCurrent(..)
-            | runner.PlaceRefused(..)
-            | runner.PlaceExported(..)
-            | runner.PlaceImported(..)
-            | runner.PlaceInstalled(..)
-            | runner.PlaceDrift
-            | runner.PlaceAborted
-            | runner.PlaceUncertain
-            | runner.PlaceWriteAck(..)
-            | runner.PlaceStoreMismatch(..)
-            | runner.PlaceBackedUp(..)
-            | runner.PlaceDeposed(..)
-            | runner.WakeReport(..)
-            | runner.PlaceSnapshot(..)
-            | runner.PlaceDesk(..)
-            | runner.PlaceStaged(..)
-            | runner.PlaceRows(..)
-            | runner.PlaceFlight(..)
-            | runner.PlaceCutover(..)
-            | runner.PlaceDrained
-            | runner.PlacePublished
-            | runner.PlaceHeld(..)
-            | runner.PlaceOwed(..)
-            | runner.PlaceAwake(..)
-            | runner.PlaceHorizonTimeAsk(..)
-            | runner.PlaceForkSettled(..)
-            | runner.PlaceCallAnswer(..)
-            | runner.PlaceMailboxDepth(..)
-            | runner.PlaceForkCaptured(..)
-            | runner.PlaceForkRefused(..)
-            | runner.PlaceForkFenced(..)
-            | runner.PlaceEventMeta(..)
-            | runner.PlaceHistory(..)
-            | runner.PlaceStageDeclined(..)
-            | runner.PlaceExecutionAsk(..)
-            | runner.PlaceCalled(..)
-            | runner.PlacePermissionFrame(..)
-            | runner.PlaceEnded(..) => return,
-    }
+    let due = owed_wake(h, name)
     let made = {
         let t = view h.t
         store.run(
             mut h.db,
             None,
-            (
-                store.copy_env(t),
-                store.copy_env(g),
-                gen,
-                version,
-                store.copy_env(failure),
-                inspect,
-                store.copy_env(catalog),
-            ),
+            (store.copy_env(t), store.copy_env(name), gen, due),
             fn(mut tx, env) -> Result[bool, Refused] {
-                let name = view env.1.name
-                let Some(group) = st(store.fetch(tx, env.0.groups, name))? else {
-                    return Ok(false)
-                }
-                if group.incarnation != env.1.incarnation || option.is_some(group.retiring) {
-                    return Ok(false)
-                }
-                let Some(found) = st(store.fetch(tx, env.0.deploys, name))? else {
-                    return Ok(false)
-                }
-                let mut d = found
-                let due: Option[u64] = {
-                    let ColdInstalling(_, cold) = view d.outcome else {
-                        return Ok(false)
-                    }
-                    if d.old != env.2 || !matches_cold_predecessor(group, d, cold) {
-                        return Ok(false)
-                    }
-                    cold.due
-                }
-                if !mark_clean(mut tx, env.0, name, env.2, due)? {
-                    return Ok(false)
-                }
-                if let Some(at) = env.3 {
-                    if at <= group.activation {
-                        return Error(Denied("class install activation did not advance"))
-                    }
-                    d.outcome = ColdInstalled(outcome_attempt(d.outcome), at)
-                    let _ = install_new(mut tx, env.0, name, take group, take d)?
-                } else {
-                    if env.5 {
-                        note_repair(mut tx, env.0, env.6, name, d, None)?
-                    }
-                    d.outcome = Failed(string.from(env.4), AttemptOnly(outcome_attempt(d.outcome)))
-                    put_deploy(mut tx, env.0, name, d, InvalidClass)?
-                }
-                Ok(true)
+                mark_clean(mut tx, env.0, env.1, env.2, env.3)
             },
         )
     }
-    if let Ok(true) = decided(mut h, take made) {
-        let mut v = vol_read(h, g.name)
-        v.class_install = None
-        v.retry_at = None
-        v.failing = false
-        v.count = 0u64
-        vol_put(mut h, g.name, take v)
-        if option.is_some(version) {
-            let _ = wake_cause(mut h, g.name, Arrival, now, mut out)
-        }
-        retry_queue(mut h, now, mut out)
-    }
-}
-
-fn cold_class_ended(mut h: Host, name: String, gen: u64, now: Now) waits {
-    if !is_cold_class_install(h, name, gen) {
-        return
-    }
+    let _ = decided(mut h, take made)?
     let mut v = vol_read(h, name)
-    if v.class_install != Some(gen) {
-        return
-    }
-    v.class_install = None
-    v.count += 1u64
-    v
-        .retry_at = Some(int.saturating_add(
-        now.mono_ns,
-        order.max(1u64, backoff_ns(h.policy, v.count)),
-    ))
+    v.clean_pending = None
+    v.retry_at = None
+    v.failing = false
     vol_put(mut h, name, take v)
+    Ok(())
 }
 
-fn class_install_refusal(why: runner.InstallRefusal) -> String {
-    match why {
-        InstallHeld => "the previous Store is held",
-        InstallStore => "the Store refused the install",
-        InstallPlace => "the template failed to register",
-        InstallMigration => "migration requires an operator decision",
-        InstallCurrent => "the Store no longer has the selected predecessor",
-        InstallIdentity => "the template has no release identity",
-        InstallCapacity => "the install ran out of capacity",
-        InstallConfig => "the template's configuration refused the install",
-        InstallWrongVersion(at) => "the Store refused the reported activation \(at:d)",
-        InstallPredecessor(_) => "the Store has a different predecessor",
-        InstallUnsettled => "held runs require an operator decision",
+/// When a child that did not finish its work is due again.
+fn owed_wake(h: Host, name: String) -> Option[u64] {
+    match vol_read(h, name).clean_pending {
+        Some(ended) => ended.next_due,
+        None => Some(h.observed_ms),
     }
+}
+
+/// The row a class release runs under: its class can change the memory of a child.
+fn class_row(
+    h: Host,
+    rollout: Option[ClassSelection],
+    g: GroupRow,
+) -> Result[GroupRow, Refused] waits {
+    let mut next = clone(g)
+    if let (Some(_), Some(id)) = (view rollout, group_config(g)) {
+        let c = places_config_row(h, id)? ?=> |_| Retiring
+        next.memory = c.line.memory
+    }
+    Ok(take next)
+}
+
+/// Why the approved release cannot start a stopped child. A release that did not fit beside the
+/// running one can still replace it once it stopped.
+fn stopped_failure(
+    h: Host,
+    name: String,
+    g: GroupRow,
+    c: PlacesRow,
+) -> Result[Option[String], Refused] waits {
+    let Some(built) = view c.image else {
+        return Ok(None)
+    }
+    let Some(why) = class_failure(h, name, built.selection.revision)? else {
+        return Ok(None)
+    }
+    if let (Some(d), Some(limit)) = (class_deploy_row(h, name)?, c.line.memory) {
+        let next = built.selection.root_limit
+        if !deploy_is_control(d.mode)
+            && next <= limit
+            && g.memory == c.line.memory
+            && group_root_limit(g) > limit - next {
+            return Ok(None)
+        }
+    }
+    Ok(Some(take why))
 }
 
 type ChildRepair: codec + send {
@@ -935,7 +697,7 @@ fn repair_allowed(h: Host, name: String) -> bool waits {
     }
 }
 
-fn repair_control(h: Host, name: String, assembly: Bytes) -> bool waits {
+fn rollout_held(h: Host, name: String, assembly: Bytes) -> bool waits {
     let Ok(Some(d)) = class_deploy_row(h, name) else {
         return false
     }
@@ -944,10 +706,9 @@ fn repair_control(h: Host, name: String, assembly: Bytes) -> bool waits {
         || !class_targets(h, name, clone(d.class_rollout)) {
         return false
     }
-    if let Ok(Some(repair)) = current_repair(h, name) {
-        repair.target.assembly == assembly
-    } else {
-        false
+    match current_repair_target(h, name) {
+        Ok(target) => target.assembly == assembly,
+        Error(_) => false,
     }
 }
 

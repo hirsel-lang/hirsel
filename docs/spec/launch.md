@@ -33,7 +33,7 @@ Cranelift or LLVM, at another optimisation level, or as a recording build has on
 different digests. The **release identity** is `revision`, `n_place`, the exported list, the HTTP route
 bindings and the per-export slot schemas (RUNNER-SPEC §6 "One identity"), and it, not the digest, binds a store, matches a host record and
 stamps a granted trigger. Welcome, `Status`, refusals and the release rows report
-`digest` and `target`. When recovering a cold class Install, the host also
+`digest` and `target`. When repeating a cold class Install, Runner also
 checks the successor's image digest to identify the exact pending assembly's
 image ([PACK-17](packing.md#cold-class-install)). An assembly record's name is the host's
 and is not launch metadata: v2.51's `assembly` field and its launch option are deleted.
@@ -4631,6 +4631,15 @@ candidate to start. Uncertainty waits for that exit before probing. Restart
 reconstructs this choice from the group and its seat. Drift and refusal have no
 speculative candidate to stop. The configured overlap checks still apply before
 preparing a rollout.
+
+A fixed-template rollout of a stopped child runs through the Store-control owner,
+and so does one of a child that stopped without a clean end. OLD never starts for it,
+so NEW needs only to fit the class line's memory by itself. A rollout that fails
+leaves the Store and the selected template at OLD, and the child's `template_failure`
+in the operator's workload report gives the reason. The host does not retry it on a
+timer. It tries again after an approved change to the class's release. A host restart or
+the end of OLD during the rollout is no failure of NEW, and the host starts that rollout
+again.
 
 A Store-control cutover on any backing, seated or not, follows the same order.
 The Store-control owner is a separate process that holds the Store, so its
