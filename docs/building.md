@@ -85,7 +85,8 @@ and release selection.
 compiler identity and registered runtime archive identities by target.
 `hirsel env` reports the compiler, installed root, package cache, target and runtime a
 request would use; `--json` prints the same as JSON and `--target` selects another
-target's runtime.
+target's runtime. Its `writer` names the compiler and command-line program together: two
+installations with the same `writer` build the same source to the same code.
 
 ### Windows 11 with Ubuntu on WSL2
 

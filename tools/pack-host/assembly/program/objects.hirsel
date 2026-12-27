@@ -437,19 +437,28 @@ fn admit_job(
         }
         rows = approved_pins(submitted)?
     }
+    let mut compiled: Option[Reuse] = None
     let release = match view input {
         Compile(tree) | Template(tree, ..) => {
             if option.is_some(tree.gate) {
                 gate_authority(tree.tree)?
             }
+            let words = grant_words(tree.tree)?
             let end = child_deadline(ctx, until, publish)
-            let built = publish_source(ctx, scratch, tree.tree, end)
-            child_time(ctx, end, until, publish, BuildChild)?
-            let pin = (take built)?
-            let code = host.open_dir(ctx.root, "\(scratch)/code")
-                ?=> |_| Invalid("missing publication")
-            check_time(ctx, until, "verification")?
-            let release = admit_compiled(code, pin, mut seen)?
+            write_source(ctx, scratch, tree.tree, end)?
+            let key = source_key(ctx, end, tree.tree, words)
+            let release = if let Some(take release) = kept_release(ctx, key, mut seen) {
+                take release
+            } else {
+                let built = publish_source(ctx, scratch, tree.tree, words, end)
+                child_time(ctx, end, until, publish, BuildChild)?
+                let pin = (take built)?
+                let code = host.open_dir(ctx.root, "\(scratch)/code")
+                    ?=> |_| Invalid("missing publication")
+                check_time(ctx, until, "verification")?
+                compiled = key
+                admit_compiled(code, pin, mut seen)?
+            }
             if option.is_some(tree.gate) {
                 law_gate(ctx, scratch, tree.tree, until, publish)?
             }
@@ -472,7 +481,7 @@ fn admit_job(
             | Recover(..)
             | Capture(..) => return Error(Invalid("unsupported publication input")),
     }
-    accept(
+    let event = accept(
         ctx,
         mut s,
         mut a,
@@ -486,7 +495,11 @@ fn admit_job(
         scratch,
         take publish,
         take rows,
-    )
+    )?
+    if let Some(key) = compiled {
+        remember(ctx, key, release.root, [])
+    }
+    Ok(take event)
 }
 
 fn accept(
@@ -645,69 +658,34 @@ fn publish_assembly(
     Ok(())
 }
 
-fn assemble(
+type Built {
+    key: Hash,
+    digest: Hash,
+    image: Bytes,
+    record: Bytes,
+    // The image the compiler wrote to scratch.
+    staged: Option[String],
+}
+
+fn built_packed(
     ctx: Context,
-    mut s: Session,
-    mut seen: admission.publication.CheckedBodies,
+    id: WorkerId,
+    r: Ready,
+    mut w: Window,
+) -> Result[Built, Failure] waits {
+    let made = packed_image(ctx, id.attempt, r, mut w)
+    step_ended(ctx, id.attempt, mut w, r.publish, BuildChild)?
+    let (key, digest, record, image) = (take made) ?=> |why| Unassembled(take why)
+    Ok(Built(key, digest, image: take image, record: take record, staged: None))
+}
+
+fn built_dedicated(
+    ctx: Context,
     id: WorkerId,
     r: Ready,
     scratch: String,
-    describe: bool,
-    stall_ms: u64,
-) -> Result[Event, Failure] waits {
-    let start = host.mono_ns(ctx.clock)
-    let mut w = assembly_window(ctx, stall_ms, r.publish)
-    if r.packed {
-        let built = packed_image(ctx, id.attempt, r, mut w)
-        step_ended(ctx, id.attempt, mut w, r.publish, BuildChild)?
-        let (key, digest, record, image) = (take built) ?=> |why| Unassembled(take why)
-        let description = inspect_image(ctx, mut seen, r, digest, image, describe, id.attempt, mut w)?
-        reserve_objects(mut s, id.attempt, [key, digest])
-        publish_assembly(
-            ctx.root,
-            None,
-            digest,
-            image,
-            key,
-            record,
-            scoped fn() -> Result[(), Failure] {
-                check_time(ctx, w.end, "assembly")
-            },
-        )?
-        let work = platform.launcher.Work(
-            app_partitions_lowered: 0,
-            installed_object_reads: 0,
-            std_lowered: 0,
-        )
-        if let Some(take raw) = take description {
-            if option.is_some(r.publish) {
-                return Ok(PublishAssembled(
-                    id.attempt,
-                    raw_hash(key),
-                    list.len(image),
-                    r.size,
-                    take raw,
-                ))
-            }
-            return Ok(DescribedAssembly(
-                id.attempt,
-                raw_hash(key),
-                raw_hash(digest),
-                0,
-                host.mono_ns(ctx.clock) - start,
-                take work,
-                take raw,
-            ))
-        }
-        return Ok(Assembled(
-            id.attempt,
-            raw_hash(key),
-            raw_hash(digest),
-            0,
-            host.mono_ns(ctx.clock) - start,
-            take work,
-        ))
-    }
+    mut w: Window,
+) -> Result[Built, Failure] waits {
     let path = "\(scratch)/image"
     let linked = ctx.compiler(
         w.end,
@@ -742,7 +720,6 @@ fn assemble(
             "dedicated image or link plan differs from the installed compiler",
         ))
     }
-    let description = inspect_image(ctx, mut seen, r, digest, data, false, id.attempt, mut w)?
     let mut record = raw_hash(r.root)
     for pin in [fingerprint, digest, link] {
         list.append(mut record, inline.as_list(pin))
@@ -752,33 +729,85 @@ fn assemble(
     list.push(mut record, 0u8)
     list.put_word_le(mut record, r.width)
     let key = std.digest.domain_hash(b"hirsel.assembly-record.v7", record)
-    reserve_objects(mut s, id.attempt, [key, digest])
-    publish_assembly(
-        ctx.root,
-        Some(path),
+    Ok(Built(key, digest, image: take data, record: take record, staged: Some(take path)))
+}
+
+fn assemble(
+    ctx: Context,
+    mut s: Session,
+    mut seen: admission.publication.CheckedBodies,
+    id: WorkerId,
+    r: Ready,
+    scratch: String,
+    describe: bool,
+    stall_ms: u64,
+) -> Result[Event, Failure] waits {
+    let start = host.mono_ns(ctx.clock)
+    let mut w = assembly_window(ctx, stall_ms, r.publish)
+    let reuse = assembly_key(ctx, w.end, r)
+    let old = kept_assembly(ctx, reuse, r)
+    let fresh = option.is_none(old)
+    let built = if let Some(take found) = take old {
+        take found
+    } else if r.packed {
+        built_packed(ctx, id, r, mut w)?
+    } else {
+        built_dedicated(ctx, id, r, scratch, mut w)?
+    }
+    let Built(key, digest, image: take image, record: take record, staged: take staged) = take built
+    let description = inspect_image(
+        ctx,
+        mut seen,
+        r,
         digest,
-        data,
-        key,
-        record,
-        scoped fn() -> Result[(), Failure] {
-            check_time(ctx, w.end, "assembly")
-        },
+        image,
+        describe && r.packed,
+        id.attempt,
+        mut w,
     )?
-    if let Some(take raw) = take description {
-        return Ok(PublishAssembled(id.attempt, raw_hash(key), list.len(data), r.size, take raw))
+    reserve_objects(mut s, id.attempt, [key, digest])
+    if fresh {
+        publish_assembly(
+            ctx.root,
+            staged,
+            digest,
+            image,
+            key,
+            record,
+            scoped fn() -> Result[(), Failure] {
+                check_time(ctx, w.end, "assembly")
+            },
+        )?
+        if let Some(name) = reuse {
+            remember(ctx, name, r.root, inline.as_list(key))
+        }
     }
     let work = platform.launcher.Work(
         app_partitions_lowered: 0,
         installed_object_reads: 0,
         std_lowered: 0,
     )
-    Ok(Assembled(
+    let Some(take raw) = take description else {
+        return Ok(Assembled(
+            id.attempt,
+            raw_hash(key),
+            raw_hash(digest),
+            0,
+            host.mono_ns(ctx.clock) - start,
+            take work,
+        ))
+    }
+    if option.is_some(r.publish) {
+        return Ok(PublishAssembled(id.attempt, raw_hash(key), list.len(image), r.size, take raw))
+    }
+    Ok(DescribedAssembly(
         id.attempt,
         raw_hash(key),
         raw_hash(digest),
         0,
         host.mono_ns(ctx.clock) - start,
         take work,
+        take raw,
     ))
 }
 
