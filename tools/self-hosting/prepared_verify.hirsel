@@ -7,6 +7,7 @@ fn recheck(
     explain: bool,
     dir: String,
     image_path: String,
+    mut proof: proof_outcome.Check,
 ) -> Result[(), Failure] waits {
     let evidence = load(d, "\(dir)/evidence.json", MAX_EVIDENCE_BYTES, "evidence")?
     let suffix = load(d, "\(dir)/proof.zst", MAX_FRAME_BYTES, "proof")?
@@ -32,7 +33,7 @@ fn recheck(
         list.push(mut detail.checks, Str("image sha256: \(hex(standalone.sha256_bytes(image)))"))
     }
     detail.verdict = CheckerRefused
-    run_checker(launcher, checker, export)
+    timed_checker(launcher, checker, export, mut proof)
 }
 
 /// Has the pinned Doppio check all of `export`, which it reads from its input, so a stopped check
@@ -43,7 +44,21 @@ pub fn run_checker(
     checker: Bytes,
     export: Bytes,
 ) -> Result[(), Failure] waits {
+    let mut proof: proof_outcome.Check = NotRun
+    timed_checker(launcher, checker, export, mut proof)
+}
+
+fn timed_checker(
+    launcher: prepared_run.Launcher,
+    checker: Bytes,
+    export: Bytes,
+    mut proof: proof_outcome.Check,
+) -> Result[(), Failure] waits {
+    let began = native.clock_ns()
     let ran = prepared_run.run_proof_checker(launcher, checker, export)
+    if let Ok(_) = ran {
+        proof = Fresh((native.clock_ns() - began) / 1000000)
+    }
     let why = match ran {
         Ok(0u8) => return Ok(()),
         Ok(1u8) => return Error(failed("Doppio rejected the proof")),
@@ -79,6 +94,74 @@ pub fn installed_registry() -> Result[verification.Registry, String] {
     verification.registry(packages, verification.strict_doc(contract_pins())?)
 }
 
+fn refused(claim: String, status: u8, reason: String) -> render.Output {
+    refusal(true, true, claim, status, reason)
+}
+
+// Every verify command makes one explain report. This adds what was proved, what nothing checked
+// and how long the check took, then renders the form that the command asked for. The compact JSON
+// stays `hirsel.verify.recheck.v1`, whose fields the landing gate fixes.
+// `rechecked` says that status 1 is a judgement on the proof itself.
+fn report(
+    made: render.Output,
+    proof: proof_outcome.Check,
+    rechecked: bool,
+    json: bool,
+    explain: bool,
+) -> render.Output {
+    let mut doc = result.unwrap(verification.parse_json(made.out))
+    let claim = verification.text(doc, "claim")
+    let rejected = rechecked && made.status == 1
+    let mut roots: List[proof_outcome.Root] = []
+    for row in verification.items(doc, "obligations") {
+        list.push(
+            mut roots,
+            proof_outcome.Root(
+                name: verification.text(row, "obligation"),
+                outcome: proof_outcome.of_verdict(
+                    verification.text(row, "verdict"),
+                    rejected,
+                    proof,
+                ),
+            ),
+        )
+    }
+    if list.is_empty(roots) {
+        list.push(
+            mut roots,
+            proof_outcome.Root(
+                name: clone(claim),
+                outcome: proof_outcome.of_verdict(
+                    verification.text(doc, "verdict"),
+                    rejected,
+                    proof,
+                ),
+            ),
+        )
+    }
+    let status = proof_outcome.exit_status(made.status, roots)
+    if status != made.status {
+        doc = verification.set_field(doc, "verdict", Str("inconclusive"))
+        let why = "the theorem was checked, but it does not cover every obligation of this claim"
+        doc = verification.set_field(doc, "reason", Str(why))
+    }
+    if explain {
+        let summary = result.unwrap(verification.parse_json(proof_outcome.json(roots, proof)))
+        let full = verification.set_field(doc, "proof", summary)
+        return render.Output(status: status, out: "\(verification.render(full))\n", err: "")
+    }
+    let mut out = verdict(json, claim, status, verification.text(doc, "reason"))
+    if !json {
+        let line = proof_outcome.line(roots, proof)
+        if status == 0 {
+            string.push(mut out.out, line)
+        } else {
+            string.push(mut out.err, line)
+        }
+    }
+    take out
+}
+
 fn installed_verify(
     d: Dir,
     launcher: prepared_run.Launcher,
@@ -89,12 +172,27 @@ fn installed_verify(
     explain: bool,
     replay: bool,
 ) -> render.Output waits {
+    let mut proof: proof_outcome.Check = NotRun
+    let made = installed_report(d, launcher, only, path, image, explain, replay, mut proof)
+    report(made, proof, !replay, json, explain)
+}
+
+fn installed_report(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    only: String,
+    path: String,
+    image: String,
+    explain: bool,
+    replay: bool,
+    mut proof: proof_outcome.Check,
+) -> render.Output waits {
     let registry = match installed_registry() {
-        Error(e) => return refusal(json, explain, only, 3, e),
+        Error(e) => return refused(only, 3, e),
         Ok(take r) => take r,
     }
     let c = match verification.select_claim(registry, only) {
-        Error(e) => return refusal(json, explain, only, 2, e),
+        Error(e) => return refused(only, 2, e),
         Ok(take c) => take c,
     }
     let mut assessment = verification.assessment(InputRefused, "")
@@ -125,7 +223,17 @@ fn installed_verify(
             base_sha256: result.unwrap(std.hex.decode_string(registry.digest)),
         )
         let checker = result.unwrap(std.hex.decode_string(registry.checker))
-        match recheck(d, launcher, claim, checker, mut assessment, explain, path, image) {
+        match recheck(
+            d,
+            launcher,
+            claim,
+            checker,
+            mut assessment,
+            explain,
+            path,
+            image,
+            mut proof,
+        ) {
             Ok(()) => {
                 assessment.verdict = Proved
                 assessment.reason = "\(c.theorem) checked by Doppio"
@@ -143,11 +251,8 @@ fn installed_verify(
             },
         }
     }
-    if explain {
-        let doc = verification.explain(c, registry, assessment)
-        return render.Output(status: status, out: "\(verification.render(doc))\n", err: "")
-    }
-    verdict(json, c.id, status, assessment.reason)
+    let doc = verification.explain(c, registry, assessment)
+    render.Output(status: status, out: "\(verification.render(doc))\n", err: "")
 }
 
 fn required_nat(j: verification.J, key: String) -> Result[u64, String] {
@@ -1222,6 +1327,7 @@ fn property_recheck_core(
     dir: String,
     rule_path: String,
     image_path: String,
+    mut proof: proof_outcome.Check,
 ) -> Result[(String, String, String, String), Failure] waits {
     let evidence = load(d, "\(dir)/evidence.json", MAX_EVIDENCE_BYTES, "evidence")?
     let suffix = load(d, "\(dir)/proof.zst", MAX_FRAME_BYTES, "proof")?
@@ -1256,7 +1362,7 @@ fn property_recheck_core(
         rule_sha,
     ) = check_property_export(export, p, registry, evidence, rule_bytes, image)?
     let checker = result.unwrap(std.hex.decode_string(registry.checker))
-    run_checker(launcher, checker, export)?
+    timed_checker(launcher, checker, export, mut proof)?
     Ok((take img_sha, take sub_sha, take rule_sha, "CheckedIR.propertyProof checked by Doppio"))
 }
 
@@ -1268,71 +1374,67 @@ fn property_recheck(
     dir: String,
     rule_path: String,
     image_path: String,
-    json: bool,
-    explain: bool,
+    mut proof: proof_outcome.Check,
 ) -> render.Output waits {
-    match property_recheck_core(d, launcher, p, registry, dir, rule_path, image_path) {
+    match property_recheck_core(d, launcher, p, registry, dir, rule_path, image_path, mut proof) {
         Ok((img_sha, sub_sha, rule_sha, reason)) => {
-            if explain {
-                let mut proved_by = "recheck_existing"
-                if let Ok(mbytes) = load(d, "\(dir)/maintenance.json", 65536, "maintenance") {
-                    if let Ok(mtext) = string.from_utf8(take mbytes) {
-                        if let Ok(mdoc) = verification.strict_doc(mtext) {
-                            if verification.text(mdoc, "mode") == "suggestion_validate" {
-                                proved_by = "external_suggestion"
-                            }
+            let mut proved_by = "recheck_existing"
+            if let Ok(mbytes) = load(d, "\(dir)/maintenance.json", 65536, "maintenance") {
+                if let Ok(mtext) = string.from_utf8(take mbytes) {
+                    if let Ok(mdoc) = verification.strict_doc(mtext) {
+                        if verification.text(mdoc, "mode") == "suggestion_validate" {
+                            proved_by = "external_suggestion"
                         }
                     }
                 }
-                let ctx = verification.MaintenanceContext(
-                    claim_id: clone(p.claim_id),
-                    package: clone(p.package),
-                    subject_selector: clone(p.subject_selector),
-                    rule_selector: clone(p.rule_selector),
-                    image_sha256: clone(img_sha),
-                    subject_body_sha256: clone(sub_sha),
-                    rule_body_sha256: clone(rule_sha),
-                    theorem: "CheckedIR.propertyProof",
-                    allowed_axioms: clone(registry.axioms),
-                )
-                let m = verification.MaintenanceReport(
-                    mode: "recheck_first",
-                    proved_by: Some(clone(proved_by)),
-                    budget: verification.default_maintenance_budget(),
-                    strategies_run: 1,
-                    steps_used: 0,
-                    elapsed_ms: 0,
-                    peak_memory_bytes: 0,
-                    context: take ctx,
-                    attempts: [
-                        verification.StrategyAttempt(
-                            strategy: clone(proved_by),
-                            kind: "kernel_recheck",
-                            outcome: "proved",
-                            steps_used: 0,
-                            elapsed_ms: 0,
-                            memory_bytes: 0,
-                            detail: clone(reason),
-                        ),
-                    ],
-                )
-                return render_property_explain(
-                    p,
-                    registry,
-                    "proved",
-                    reason,
-                    img_sha,
-                    sub_sha,
-                    rule_sha,
-                    Null,
-                    Some(take m),
-                    None,
-                    0,
-                )
             }
-            verdict(json, p.claim_id, 0, reason)
+            let ctx = verification.MaintenanceContext(
+                claim_id: clone(p.claim_id),
+                package: clone(p.package),
+                subject_selector: clone(p.subject_selector),
+                rule_selector: clone(p.rule_selector),
+                image_sha256: clone(img_sha),
+                subject_body_sha256: clone(sub_sha),
+                rule_body_sha256: clone(rule_sha),
+                theorem: "CheckedIR.propertyProof",
+                allowed_axioms: clone(registry.axioms),
+            )
+            let m = verification.MaintenanceReport(
+                mode: "recheck_first",
+                proved_by: Some(clone(proved_by)),
+                budget: verification.default_maintenance_budget(),
+                strategies_run: 1,
+                steps_used: 0,
+                elapsed_ms: 0,
+                peak_memory_bytes: 0,
+                context: take ctx,
+                attempts: [
+                    verification.StrategyAttempt(
+                        strategy: clone(proved_by),
+                        kind: "kernel_recheck",
+                        outcome: "proved",
+                        steps_used: 0,
+                        elapsed_ms: 0,
+                        memory_bytes: 0,
+                        detail: clone(reason),
+                    ),
+                ],
+            )
+            return render_property_explain(
+                p,
+                registry,
+                "proved",
+                reason,
+                img_sha,
+                sub_sha,
+                rule_sha,
+                Null,
+                Some(take m),
+                None,
+                0,
+            )
         },
-        Error(f) => refusal(json, explain, p.claim_id, f.status, f.reason),
+        Error(f) => refused(p.claim_id, f.status, f.reason),
     }
 }
 
@@ -1348,30 +1450,56 @@ fn property_verify(
     explain: bool,
     replay: bool,
 ) -> render.Output waits {
+    let mut proof: proof_outcome.Check = NotRun
+    let made = property_report(
+        d,
+        launcher,
+        only,
+        path,
+        prop_path,
+        rule_path,
+        image,
+        replay,
+        mut proof,
+    )
+    report(made, proof, !replay, json, explain)
+}
+
+fn property_report(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    only: String,
+    path: String,
+    prop_path: String,
+    rule_path: String,
+    image: String,
+    replay: bool,
+    mut proof: proof_outcome.Check,
+) -> render.Output waits {
     let registry = match installed_registry() {
-        Error(e) => return refusal(json, explain, only, 3, e),
+        Error(e) => return refused(only, 3, e),
         Ok(take r) => take r,
     }
     let raw_bytes = match load(d, prop_path, MAX_PACKAGE_SOURCE_BYTES, "property binding") {
         Ok(take b) => take b,
-        Error(f) => return refusal(json, explain, only, f.status, f.reason),
+        Error(f) => return refused(only, f.status, f.reason),
     }
     let raw = match string.from_utf8(take raw_bytes) {
         Ok(take s) => take s,
-        Error(_) => return refusal(json, explain, only, 2, "invalid UTF-8 in property binding"),
+        Error(_) => return refused(only, 2, "invalid UTF-8 in property binding"),
     }
     let props = match verification.parse_properties_doc(raw) {
         Ok(take ps) => take ps,
-        Error(why) => return refusal(json, explain, only, 2, why),
+        Error(why) => return refused(only, 2, why),
     }
     let prop = match verification.select_property(props, only) {
         Ok(take p) => take p,
-        Error(why) => return refusal(json, explain, only, 2, why),
+        Error(why) => return refused(only, 2, why),
     }
     if replay {
         return property_replay(d, prop, path, rule_path, image, registry)
     }
-    property_recheck(d, launcher, prop, registry, path, rule_path, image, json, explain)
+    property_recheck(d, launcher, prop, registry, path, rule_path, image, mut proof)
 }
 
 fn property_maintain(
@@ -1389,30 +1517,62 @@ fn property_maintain(
     json: bool,
     explain: bool,
 ) -> render.Output waits {
+    let mut proof: proof_outcome.Check = NotRun
+    let made = maintenance_report(
+        d,
+        launcher,
+        only,
+        dir,
+        prop_path,
+        rule_path,
+        image,
+        out_dir,
+        suggestion_path,
+        strategy,
+        budget,
+        mut proof,
+    )
+    report(made, proof, false, json, explain)
+}
+
+fn maintenance_report(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    only: String,
+    dir: String,
+    prop_path: String,
+    rule_path: String,
+    image: String,
+    out_dir: Option[String],
+    suggestion_path: Option[String],
+    strategy: String,
+    budget: verification.MaintenanceBudget,
+    mut proof: proof_outcome.Check,
+) -> render.Output waits {
     let registry = match installed_registry() {
-        Error(e) => return refusal(json, explain, only, 3, e),
+        Error(e) => return refused(only, 3, e),
         Ok(take r) => take r,
     }
     let raw_bytes = match load(d, prop_path, MAX_PACKAGE_SOURCE_BYTES, "property binding") {
         Ok(take b) => take b,
-        Error(f) => return refusal(json, explain, only, f.status, f.reason),
+        Error(f) => return refused(only, f.status, f.reason),
     }
     let raw = match string.from_utf8(take raw_bytes) {
         Ok(take s) => take s,
-        Error(_) => return refusal(json, explain, only, 2, "invalid UTF-8 in property binding"),
+        Error(_) => return refused(only, 2, "invalid UTF-8 in property binding"),
     }
     let props = match verification.parse_properties_doc(raw) {
         Ok(take ps) => take ps,
-        Error(why) => return refusal(json, explain, only, 2, why),
+        Error(why) => return refused(only, 2, why),
     }
     let prop = match verification.select_property(props, only) {
         Ok(take p) => take p,
-        Error(why) => return refusal(json, explain, only, 2, why),
+        Error(why) => return refused(only, 2, why),
     }
     let mut attempts: List[verification.StrategyAttempt] = []
     // Step 1: Recheck first when no explicit replacement suggestion was requested.
     if suggestion_path == None {
-        match property_recheck_core(d, launcher, prop, registry, dir, rule_path, image) {
+        match property_recheck_core(d, launcher, prop, registry, dir, rule_path, image, mut proof) {
             Ok((img_sha, sub_sha, rule_sha, reason)) => {
                 list.push(
                     mut attempts,
@@ -1448,22 +1608,19 @@ fn property_maintain(
                     context: take ctx,
                     attempts: take attempts,
                 )
-                if explain {
-                    return render_property_explain(
-                        prop,
-                        registry,
-                        "proved",
-                        reason,
-                        img_sha,
-                        sub_sha,
-                        rule_sha,
-                        Null,
-                        Some(take m),
-                        None,
-                        0,
-                    )
-                }
-                return verdict(json, prop.claim_id, 0, reason)
+                return render_property_explain(
+                    prop,
+                    registry,
+                    "proved",
+                    reason,
+                    img_sha,
+                    sub_sha,
+                    rule_sha,
+                    Null,
+                    Some(take m),
+                    None,
+                    0,
+                )
             },
             Error(f) => {
                 list.push(
@@ -1489,7 +1646,7 @@ fn property_maintain(
         image,
     ) {
         Ok(take b) => take b,
-        Error(f) => return refusal(json, explain, prop.claim_id, f.status, f.reason),
+        Error(f) => return refused(prop.claim_id, f.status, f.reason),
     }
     let ctx = verification.MaintenanceContext(
         claim_id: clone(prop.claim_id),
@@ -1521,22 +1678,19 @@ fn property_maintain(
                 context: take ctx,
                 attempts: take attempts,
             )
-            if explain {
-                return render_property_explain(
-                    prop,
-                    registry,
-                    "unsupported",
-                    why,
-                    bound.image_sha,
-                    bound.sub_sha,
-                    bound.rule_sha,
-                    Null,
-                    Some(take m),
-                    None,
-                    3,
-                )
-            }
-            return verdict(json, prop.claim_id, 3, why)
+            return render_property_explain(
+                prop,
+                registry,
+                "unsupported",
+                why,
+                bound.image_sha,
+                bound.sub_sha,
+                bound.rule_sha,
+                Null,
+                Some(take m),
+                None,
+                3,
+            )
         },
     }
     let rule_body = match verification.validate_prop_def(
@@ -1558,22 +1712,19 @@ fn property_maintain(
                 context: take ctx,
                 attempts: take attempts,
             )
-            if explain {
-                return render_property_explain(
-                    prop,
-                    registry,
-                    "unsupported",
-                    why,
-                    bound.image_sha,
-                    bound.sub_sha,
-                    bound.rule_sha,
-                    Null,
-                    Some(take m),
-                    None,
-                    3,
-                )
-            }
-            return verdict(json, prop.claim_id, 3, why)
+            return render_property_explain(
+                prop,
+                registry,
+                "unsupported",
+                why,
+                bound.image_sha,
+                bound.sub_sha,
+                bound.rule_sha,
+                Null,
+                Some(take m),
+                None,
+                3,
+            )
         },
     }
     // Step 3: Fast bounded counterexample replay — never mask broken implementations.
@@ -1608,22 +1759,19 @@ fn property_maintain(
             context: take ctx,
             attempts: take attempts,
         )
-        if explain {
-            return render_property_explain(
-                prop,
-                registry,
-                rep.verdict,
-                rep.reason,
-                bound.image_sha,
-                bound.sub_sha,
-                bound.rule_sha,
-                clone(rep.witness),
-                Some(take m),
-                None,
-                rep.status,
-            )
-        }
-        return verdict(json, prop.claim_id, rep.status, rep.reason)
+        return render_property_explain(
+            prop,
+            registry,
+            rep.verdict,
+            rep.reason,
+            bound.image_sha,
+            bound.sub_sha,
+            bound.rule_sha,
+            clone(rep.witness),
+            Some(take m),
+            None,
+            rep.status,
+        )
     }
     // Step 4: Untrusted proof-only suggestion OR deterministic bounded strategy plan.
     let mut parsed_suggestion: Option[verification.ProofSuggestion] = None
@@ -1633,23 +1781,15 @@ fn property_maintain(
         mode_name = "suggestion_validate"
         let sbytes = match load(d, sp, 32768, "proof suggestion") {
             Ok(take b) => take b,
-            Error(f) => return refusal(json, explain, prop.claim_id, f.status, f.reason),
+            Error(f) => return refused(prop.claim_id, f.status, f.reason),
         }
         let sraw = match string.from_utf8(take sbytes) {
             Ok(take s) => take s,
-            Error(
-                _,
-            ) => return refusal(
-                json,
-                explain,
-                prop.claim_id,
-                2,
-                "invalid UTF-8 in proof suggestion",
-            ),
+            Error(_) => return refused(prop.claim_id, 2, "invalid UTF-8 in proof suggestion"),
         }
         let sug = match verification.parse_proof_suggestion(sraw) {
             Ok(take s) => take s,
-            Error(why) => return refusal(json, explain, prop.claim_id, 2, why),
+            Error(why) => return refused(prop.claim_id, 2, why),
         }
         if let Error(
             why,
@@ -1660,7 +1800,7 @@ fn property_maintain(
             bound.sub_sha,
             bound.rule_sha,
         ) {
-            return refusal(json, explain, prop.claim_id, 2, why)
+            return refused(prop.claim_id, 2, why)
         }
         list.push(
             mut attempts,
@@ -1681,7 +1821,7 @@ fn property_maintain(
         let feats = verification.classify_property_ir(prop, sub_body, rule_body)
         let plan = match verification.plan_maintenance_strategies(prop, feats, strategy, budget) {
             Ok(take xs) => take xs,
-            Error(why) => return refusal(json, explain, prop.claim_id, 2, why),
+            Error(why) => return refused(prop.claim_id, 2, why),
         }
         for st in plan {
             list.push(
@@ -1713,19 +1853,11 @@ fn property_maintain(
     )
     if let Some(dest) = out_dir {
         if let Error(_) = std.dir.create_dir(d, dest) {
-            return refusal(
-                json,
-                explain,
-                prop.claim_id,
-                2,
-                "maintenance output must be a new directory",
-            )
+            return refused(prop.claim_id, 2, "maintenance output must be a new directory")
         }
         let output = match host.open_dir(d, dest) {
             Ok(take o) => take o,
-            Error(
-                _,
-            ) => return refusal(json, explain, prop.claim_id, 2, "cannot open maintenance output"),
+            Error(_) => return refused(prop.claim_id, 2, "cannot open maintenance output"),
         }
         let prop_json = verification.render_property_json(prop, bound.rule_sha)
         let contract = generate_contract_lean(
@@ -1749,23 +1881,20 @@ fn property_maintain(
             ))
             || result
                 .is_err(std.file.write(output, "maintenance.json", string.as_bytes(maint_json))) {
-            return refusal(json, explain, prop.claim_id, 1, "cannot write maintenance artifacts")
+            return refused(prop.claim_id, 1, "cannot write maintenance artifacts")
         }
     }
-    if explain {
-        return render_property_explain(
-            prop,
-            registry,
-            "inconclusive",
-            reason_text,
-            bound.image_sha,
-            bound.sub_sha,
-            bound.rule_sha,
-            Null,
-            Some(take m),
-            None,
-            3,
-        )
-    }
-    verdict(json, prop.claim_id, 3, reason_text)
+    return render_property_explain(
+        prop,
+        registry,
+        "inconclusive",
+        reason_text,
+        bound.image_sha,
+        bound.sub_sha,
+        bound.rule_sha,
+        Null,
+        Some(take m),
+        None,
+        3,
+    )
 }

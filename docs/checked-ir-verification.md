@@ -33,8 +33,10 @@ Useful options:
   nothing, and an existing `<new-dir>` is refused. Without `--out` the bundle
   lives in temporary storage.
 
-Exit codes: `0` proved, `1` disproved/unsupported/failed, `2` usage or contract
-refusal, `3` inconclusive (e.g. timeout).
+`verify_cli.py` exits `0` proved, `1` disproved/unsupported/failed, `2` usage or
+contract refusal, `3` inconclusive (e.g. timeout). `hirsel verify` has its own
+[exit codes](#offline-recheck-hirsel-verify---recheck): there an unsupported goal
+exits `3`, because nothing was judged.
 
 ## Comparing two source files
 
@@ -140,10 +142,12 @@ installation:
    confined libexec helper, so the launcher itself gains no grant. Only Doppio's
    exit 0 accepts.
 
-Exit codes: `0` proved, `1` rejected, `2` invalid usage or unreadable input,
-`3` refused, where nothing was judged: the installed base or checker is missing or
-does not match its pin, or Doppio declined the proof, ran out of room, gave no
-answer or was stopped. The `reason` says which. `verify_cli.py`
+Exit codes: `0` proved, `1` rejected or a replayed counterexample, `2` invalid
+usage or unreadable input, `3` refused, where nothing was judged: the installed
+base or checker is missing or does not match its pin, the goal is unsupported, or
+Doppio declined the proof, ran out of room, gave no answer or was stopped. A
+checked theorem that leaves an obligation of the claim uncovered is also `3`. The
+`reason` says which. `verify_cli.py`
 accepts a claim only when this recheck proves it, and installs the base (cut
 from the pinned export prefix) and the pinned checker beside the staged
 development launcher first.
@@ -166,6 +170,19 @@ hirsel self-host stage --proof-checker target/doppio target/base.export --out ta
 ```
 
 A kit staged without the option holds neither, and `--recheck` exits `3`.
+
+### Proof outcome
+
+`--explain` adds a `proof` field to `hirsel.verify.explain.v1`, and the plain text
+ends with the same facts on one line. The compact `hirsel.verify.recheck.v1` of
+`--json` has neither.
+
+- `outcome`: `proved`, `partial`, `conditional`, `unknown`, `failed` or
+  `not checked`. It is `proved` only when every root is, and only `proved` exits `0`.
+- `roots`: the `name` and `outcome` of each obligation.
+- `unchecked_roots`: the names of the roots that are `not checked`.
+- `check`: `cache` is `not_run` or `fresh`, and `elapsed_ms` is the time that Doppio
+  took. No result is cached, so `hit` and `cached_elapsed_ms` are reserved.
 
 ## Executable Properties, Proof Maintenance, and Untrusted Suggestions
 
