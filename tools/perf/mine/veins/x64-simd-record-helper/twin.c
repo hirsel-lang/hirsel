@@ -6,7 +6,7 @@
 typedef float Lane __attribute__((vector_size(16)));
 
 static void output(Lane v) {
-    float x = v[0] + v[1] + v[2] + v[3];
+    float x = (v[0] + v[1]) + (v[2] + v[3]);
     uint32_t bits;
     memcpy(&bits, &x, sizeof bits);
     printf("%u\n", bits);

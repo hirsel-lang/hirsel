@@ -17,7 +17,7 @@ int main(int argc, char **argv) {
         v = x * y + z * (b - x);
         v = v / (a + magnitude(v));
     }
-    float sum = v[0] + v[1] + v[2] + v[3];
+    float sum = (v[0] + v[1]) + (v[2] + v[3]);
     uint32_t bits;
     memcpy(&bits, &sum, sizeof bits);
     printf("%u\n", bits);
