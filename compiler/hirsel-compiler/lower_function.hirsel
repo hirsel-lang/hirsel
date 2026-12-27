@@ -1816,11 +1816,7 @@ pub fn plan_program(
     for i in 0u64 .. n {
         let mut count = 0u64
         if i >= list.len(m.functions) || m.functions[i].generics.len == 0 {
-            let t = c.signatures[i].result
-            let borrowed = view_result(m, c, i, mut p)
-            if borrowed || borrows_temp(m, c.tys, t) {
-                count = list.len(headers_for(m, c, t, borrowed))
-            }
+            count = list.len(sent_headers(m, c, i, mut p))
         }
         ir.push(mut p.header_counts, count)
     }
@@ -1913,6 +1909,13 @@ fn plan_results(
         )
     }
     plan_inline_loans(m, c, current.bodies, mut p)
+    for i in 0u64 .. list.len(p.inline_loans) {
+        // The loan plan sizes a room by the result alone.
+        if !list.is_empty(p.inline_loans[i]) {
+            let headers = sent_headers(m, c, i, mut p)
+            p.header_counts[i] = header_units(headers, p.inline_loans[i])
+        }
+    }
     current.reads = body_reads(m, c, lidx, current.bodies, previous.reads, mut p.needed_bodies)
     p.read = demanded(m, c, p, width, current.reads)
     let mut open: List[bool] = ir.empty_list()
@@ -2905,6 +2908,97 @@ fn share_exit(mut b: ir.Body) {
     ir.push(mut b.raises, 0)
 }
 
+// The headers function `i` puts in its caller's room: its result's, then those of every `mut`
+// parameter. A write to such a parameter leaves the header of a view made here in the caller's
+// value. The words of the parameters follow the result's.
+fn sent_headers(
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    mut p: Program,
+) -> List[ViewHeader] {
+    let borrowed = view_result(m, c, i, mut p)
+    let sig = view c.signatures[i]
+    let mut out = result_headers(m, c, sig.result, borrowed)
+    let mut at = words(m, c, sig.result)
+    for k in 0u64 .. list.len(sig.params) {
+        if sig.modes[k] == source.syntax.MUT && borrows_temp(m, c.tys, sig.params[k]) {
+            header_words(m, c, sig.params[k], at, false, mut out)
+            at += words(m, c, sig.params[k])
+        }
+    }
+    out
+}
+
+fn result_headers(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    borrowed: bool,
+) -> List[ViewHeader] {
+    if borrowed || borrows_temp(m, c.tys, t) {
+        headers_for(m, c, t, borrowed)
+    } else {
+        ir.empty_list()
+    }
+}
+
+// The address and type of each `mut` parameter that can hold a view, in order.
+fn lent_views(m: source.syntax.Module, c: check.Checked, l: Lower) -> List[(ir.ValueId, u32)] {
+    let mut out: List[(ir.ValueId, u32)] = ir.empty_list()
+    for row in l.locals {
+        if let LocalPtr(ptr: at, shared: false) = row.home {
+            let t = c.local_ty[row.id]
+            if row.rooted && row.held == NO_MARK && borrows_temp(m, c.tys, t) {
+                ir.push(mut out, (at, t))
+            }
+        }
+    }
+    out
+}
+
+// Move every header the caller can still read into its room.
+fn send_headers(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    mut values: List[ir.ValueId],
+) {
+    let dest = ir.ValueId(id: l.view_out)
+    let mut headers = result_headers(m, c, l.result, l.returns == ANCHORED)
+    let own = list.len(headers)
+    let first = list.len(values)
+    let lent = lent_views(m, c, l)
+    for (at, t) in lent {
+        header_words(m, c, t, list.len(values), false, mut headers)
+        for j in 0u64 .. words(m, c, t) {
+            let v = read_word(mut l, at, ir.narrow(j))
+            ir.push(mut values, v)
+        }
+    }
+    // The room can already hold a header that a parameter names, so nothing is written there
+    // before all of them are read.
+    if list.len(headers) > own && list.len(headers) > 1 {
+        let held = scratch_words(mut l, 3 * header_units(headers, l.inline_loans))
+        copy_headers(mut l, headers, held, mut values)
+    }
+    copy_headers(mut l, headers, dest, mut values)
+    let mut base = first
+    let mut k = own
+    for (at, t) in lent {
+        let end = base + words(m, c, t)
+        while k < list.len(headers) && headers[k].word < end {
+            let word = headers[k].word
+            store_word(mut l, at, ir.narrow(word - base), values[word])
+            k += 1
+        }
+        base = end
+    }
+    while list.len(values) > first {
+        let _ = ir.pop(mut values)
+    }
+}
+
 // Drop the frame's owners and return `r`, through the caller's destination when it has one.
 fn ret(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.ValueId]) {
     if l.cur == None {
@@ -2919,9 +3013,7 @@ fn ret(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.Value
     let mut values = ir.dup(r)
     drop_leaving(m, c, mut l, 0, result, r, None)
     if l.view_out != check.NONE {
-        let headers = headers_for(m, c, l.result, l.returns == ANCHORED)
-        let dest = ir.ValueId(id: l.view_out)
-        copy_headers(mut l, headers, dest, mut values)
+        send_headers(m, c, mut l, mut values)
     }
     if l.out != check.NONE {
         let p = ir.ValueId(id: l.out)
