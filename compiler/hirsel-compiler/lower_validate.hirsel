@@ -354,8 +354,10 @@ type FrameNames {
     slot: List[u64],
     // For each address, the place after the slots of the word of the caller's memory it names.
     cell: List[u64],
-    // The slots, words of the caller and values that can hold a frame address, numbered from
-    // one. Zero is none of them.
+    // What each slot, word of the caller and value can hold on some path: `HOLDS_FRAME` and
+    // `HOLDS_HEADER`.
+    held: List[u32],
+    // Those a flow follows, numbered from one. Zero is none of them.
     row: List[u32],
     rows: u64,
     // The value each value tests against zero, and whether it is true where that one is zero.
@@ -388,6 +390,12 @@ const HEADER_BATCH: u64 = 63
 
 const OWN_FRAME: u64 = 9223372036854775808
 
+// `OWN_FRAME` in some state.
+const HOLDS_FRAME: u32 = 1
+
+// The bit of some header in some state.
+const HOLDS_HEADER: u32 = 2
+
 /// Refuse a body that lets the address of its own frame reach a caller, or that uses the address
 /// of a view's header after the header has been written again. `groups` are the slots allocated
 /// together, `rooms` says what each call does with a header room, and `paired` that the body
@@ -399,10 +407,27 @@ pkg fn validate_headers(
     rooms: List[HeaderRoom],
     paired: bool,
 ) -> Result[(), ir.Invalid] {
-    let Some(take names) = frame_names(b, rooms, paired) else {
+    if !locates_slot(b) {
         return Ok(())
     }
+    let mut names = frame_slots(b)
     let uses = header_uses(b, names, groups, rooms)
+    frame_names(b, uses, rooms, mut names)
+    // Nothing is stale where no state holds a header, and nothing leaks where no word a caller
+    // reads can hold a frame address. What a state holds is always among `names.held`.
+    let leaks = frame_leaks(b, uses, names)
+    if !leaks && uses.count == 0 {
+        return Ok(())
+    }
+    let mut follow = HOLDS_HEADER
+    if leaks {
+        follow = HOLDS_FRAME | HOLDS_HEADER
+    }
+    if !number_rows(mut names, follow) {
+        return Ok(())
+    }
+    names.zero = zero_tests(b)
+    names.bare = bare_marks(b, paired)
     let any = TagNames(
         row: ir.empty_list(),
         rows: 1,
@@ -417,6 +442,7 @@ pkg fn validate_headers(
     loop {
         if let Error(_) = header_batch(b, names, uses, rooms, any, first) {
             if let None = tags {
+                let _ = number_rows(mut names, HOLDS_FRAME | HOLDS_HEADER)
                 tags = Some(tag_names(b, names, paired))
             }
             if let Some(known) = view tags {
@@ -428,6 +454,17 @@ pkg fn validate_headers(
             return Ok(())
         }
     }
+}
+
+fn locates_slot(b: ir.Body) -> bool {
+    for inst in view b.insts {
+        if let ir.Locate(address: a, ..) = inst {
+            if let ir.SlotBase(_) = b.addresses[int.widen(a.id)].base {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn header_slot(b: ir.Body, names: FrameNames, a: ir.AddressId) -> Option[u64] {
@@ -536,25 +573,22 @@ fn room_slot(b: ir.Body, names: FrameNames, rooms: List[HeaderRoom], id: u64) ->
     }
 }
 
-fn frame_names(b: ir.Body, rooms: List[HeaderRoom], paired: bool) -> Option[FrameNames] {
-    let n: u64 = int.widen(b.values)
-    let slots = slot_bound(b)
+fn frame_slots(b: ir.Body) -> FrameNames {
     let mut names = FrameNames(
         slot: ir.empty_list(),
         cell: ir.empty_list(),
+        held: ir.empty_list(),
         row: ir.empty_list(),
         rows: 1,
-        zero: zero_tests(b),
-        bare: bare_marks(b, paired),
+        zero: ir.empty_list(),
+        bare: ir.empty_list(),
     )
-    ir.fill(mut names.slot, n, PR_NONE)
-    let mut any = false
+    ir.fill(mut names.slot, int.widen(b.values), PR_NONE)
     for inst in view b.insts {
         if let ir.Locate(result: r, address: a) = inst {
             let v = ir.value_name(r)
             let row = b.addresses[int.widen(a.id)]
             if let ir.SlotBase(s) = row.base {
-                any = true
                 names.slot[v] = if row.steps.len == 0 && names.slot[v] == PR_NONE {
                     int.widen(s.id)
                 } else {
@@ -563,65 +597,80 @@ fn frame_names(b: ir.Body, rooms: List[HeaderRoom], paired: bool) -> Option[Fram
             }
         }
     }
-    if !any {
-        return None
-    }
-    let base = caller_cells(b, slots, mut names.cell)
-    ir.fill(mut names.row, base + n, 0)
+    names
+}
+
+// Find what each place and value can hold, as `header_inst`, `header_call` and `header_edge` move
+// it but without the order of the instructions.
+fn frame_names(b: ir.Body, uses: HeaderUse, rooms: List[HeaderRoom], mut names: FrameNames) {
+    let base = caller_cells(b, list.len(uses.of), mut names.cell)
+    ir.fill(mut names.held, base + int.widen(b.values), 0)
     let mut changed = true
     for id in 0u64 .. list.len(b.calls) {
-        if let None = room_slot(b, names, rooms, id) {
+        let Some(top) = room_slot(b, names, rooms, id) else {
             continue
         }
-        let results = b.calls[id].results
-        for i in int.widen(results.start) .. ir.end(results) {
-            name_row(mut names, base + ir.value_name(b.pool[i]), mut changed)
+        if uses.of[top] == PR_NONE {
+            continue
+        }
+        let row = b.calls[id]
+        if let ir.ByValue(v) = b.args[ir.end(row.args) - 1] {
+            hold_word(mut names, base + ir.value_name(v), HOLDS_HEADER, mut changed)
+        }
+        let given = match rooms[id] {
+            NoRoom | ParamRoom => 0u32,
+            PairRoom | TaggedRoom(_) => HOLDS_HEADER,
+            AddressRoom => HOLDS_FRAME | HOLDS_HEADER,
+        }
+        for i in int.widen(row.results.start) .. ir.end(row.results) {
+            hold_word(mut names, base + ir.value_name(b.pool[i]), given, mut changed)
         }
     }
     while changed {
         changed = false
         for inst in view b.insts {
-            let to = match inst {
+            let (to, given) = match inst {
                 ir.Locate(result: r, address: a) => {
-                    let held = match b.addresses[int.widen(a.id)].base {
-                        ir.SlotBase(_) => true,
-                        ir.ValueBase(v) => names.row[base + ir.value_name(v)] != 0,
+                    let given = match b.addresses[int.widen(a.id)].base {
+                        ir.SlotBase(_) => {
+                            let mut own = HOLDS_FRAME
+                            if let Some(at) = header_slot(b, names, a) && top_header(uses, at) {
+                                own = HOLDS_FRAME | HOLDS_HEADER
+                            }
+                            own
+                        }
+                        ir.ValueBase(v) => names.held[base + ir.value_name(v)] & HOLDS_FRAME,
                         ir.BaseAddress(..)
                             | ir.FunctionBase(..)
                             | ir.DataBase(..)
                             | ir.StackBase
-                            | ir.ContextBase => false,
+                            | ir.ContextBase => continue,
                     }
-                    if held {
-                        base + ir.value_name(r)
-                    } else {
-                        continue
-                    }
+                    (base + ir.value_name(r), given)
                 }
-                ir.Binary(op: ir.Add | ir.Sub, result: r, left: x, right: y, ..) => {
-                    if names.row[base + ir.value_name(x)] == 0
-                        && names.row[base + ir.value_name(y)] == 0 {
-                        continue
-                    }
-                    base + ir.value_name(r)
+                ir.Binary(op: ir.Add, result: r, left: x, right: y, ..) => {
+                    let left = names.held[base + ir.value_name(x)]
+                    let right = names.held[base + ir.value_name(y)]
+                    (base + ir.value_name(r), (left | right) & HOLDS_FRAME)
+                }
+                ir.Binary(op: ir.Sub, result: r, left: x, ..) => {
+                    (base + ir.value_name(r), names.held[base + ir.value_name(x)] & HOLDS_FRAME)
                 }
                 ir.Read(result: r, address: a) => {
                     let Some(from) = header_place(b, names, a) else {
                         continue
                     }
-                    if names.row[from] == 0 {
-                        continue
-                    }
-                    base + ir.value_name(r)
+                    (base + ir.value_name(r), names.held[from])
                 }
                 ir.Store(address: a, value: v) => {
+                    let given = names.held[base + ir.value_name(v)]
+                    if given == 0 {
+                        continue
+                    }
                     let Some(at) = header_place(b, names, a) else {
                         continue
                     }
-                    if names.row[base + ir.value_name(v)] == 0 {
-                        continue
-                    }
-                    at
+                    (at, given)
                 }
                 ir.Const(..)
                     | ir.Literal(..)
@@ -632,19 +681,88 @@ fn frame_names(b: ir.Body, rooms: List[HeaderRoom], paired: bool) -> Option[Fram
                     | ir.Call(..)
                     | ir.Tick(..) => continue,
             }
-            name_row(mut names, to, mut changed)
+            hold_word(mut names, to, given, mut changed)
         }
         for e in view b.edges {
+            if e.args.len == 0 {
+                continue
+            }
             let params = b.blocks[int.widen(e.target.id)].params
             for i in 0u64 .. int.widen(e.args.len) {
-                if names.row[base + ir.value_name(b.pool[int.widen(e.args.start) + i])] != 0 {
+                let given = names.held[base + ir.value_name(b.pool[int.widen(e.args.start) + i])]
+                if given != 0 {
                     let to = base + ir.value_name(b.pool[int.widen(params.start) + i])
-                    name_row(mut names, to, mut changed)
+                    hold_word(mut names, to, given, mut changed)
                 }
             }
         }
     }
-    Some(take names)
+}
+
+fn hold_word(mut names: FrameNames, at: u64, given: u32, mut changed: bool) {
+    let all = names.held[at] | given
+    if all != names.held[at] {
+        names.held[at] = all
+        changed = true
+    }
+}
+
+// Whether a frame address can be in a word `header_inst` or `header_exit` refuses one in.
+fn frame_leaks(b: ir.Body, uses: HeaderUse, names: FrameNames) -> bool {
+    let base = list.len(names.held) - int.widen(b.values)
+    for i in list.len(uses.of) .. base {
+        if names.held[i] & HOLDS_FRAME != 0 {
+            return true
+        }
+    }
+    for blk in view b.blocks {
+        if let ir.Return(r) = blk.term {
+            for i in int.widen(r.start) .. ir.end(r) {
+                if names.held[base + ir.value_name(b.pool[i])] & HOLDS_FRAME != 0 {
+                    return true
+                }
+            }
+        }
+    }
+    // A caller's word that has no place of its own.
+    for inst in view b.insts {
+        if let ir.Store(address: a, value: v) = inst {
+            if names.held[base + ir.value_name(v)] & HOLDS_FRAME == 0 {
+                continue
+            }
+            if let None = header_place(b, names, a) {
+                if let Some(x) = header_base(b, a) && is_entry_param(b, x) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_entry_param(b: ir.Body, v: u64) -> bool {
+    let params = b.blocks[0].params
+    for i in int.widen(params.start) .. ir.end(params) {
+        if ir.value_name(b.pool[i]) == v {
+            return true
+        }
+    }
+    false
+}
+
+// Number what can hold any of `follow`, and say whether anything can.
+fn number_rows(mut names: FrameNames, follow: u32) -> bool {
+    ir.clear(mut names.row)
+    names.rows = 1
+    for i in 0u64 .. list.len(names.held) {
+        let mut row = 0u32
+        if names.held[i] & follow != 0 {
+            row = ir.narrow(names.rows)
+            names.rows += 1
+        }
+        ir.push(mut names.row, row)
+    }
+    names.rows > 1
 }
 
 fn bare_marks(b: ir.Body, paired: bool) -> List[bool] {
@@ -711,31 +829,13 @@ fn zero_tests(b: ir.Body) -> List[Option[(ir.ValueId, bool)]] {
     out
 }
 
-// `s` on the side of a branch where `condition` is `holds`: a value that is not a header there is
-// no address.
-fn header_side(
-    b: ir.Body,
-    names: FrameNames,
-    condition: ir.ValueId,
-    holds: bool,
-    s: HeaderState,
-) -> HeaderState {
-    let mut out = same_state(s)
-    if let Some((v, equal)) = names.zero[ir.value_name(condition)] {
-        let row = value_row(b, names, v)
-        if equal == holds && row != 0 {
-            out.now[row] = 0
-            out.old[row] = 0
-        }
-    }
-    out
-}
-
-fn name_row(mut names: FrameNames, at: u64, mut changed: bool) {
-    if names.row[at] == 0 {
-        names.row[at] = ir.narrow(names.rows)
-        names.rows += 1
-        changed = true
+// The row of the value that is no header on the side of a branch where `condition` is `holds`, or
+// zero.
+fn header_side(b: ir.Body, names: FrameNames, condition: ir.ValueId, holds: bool) -> u64 {
+    if let Some((v, equal)) = names.zero[ir.value_name(condition)] && equal == holds {
+        value_row(b, names, v)
+    } else {
+        0
     }
 }
 
@@ -926,16 +1026,28 @@ fn header_exit(
     match b.blocks[t].term {
         ir.Jump(e) => header_edge(b, names, tags, e, s, mut flow),
         ir.Branch(condition: condition, yes: x, no: y) => {
-            let mut yes = header_side(b, names, condition, true, s)
-            if learn_condition(b, names, tags, condition, true, mut yes) {
-                header_edge(b, names, tags, x, yes, mut flow)
-            }
-            let mut no = header_side(b, names, condition, false, s)
-            if learn_condition(b, names, tags, condition, false, mut no) {
-                header_edge(b, names, tags, y, no, mut flow)
+            for (holds, e) in [(true, x), (false, y)] {
+                let row = header_side(b, names, condition, holds)
+                if row == 0 && list.is_empty(tags.row) {
+                    header_edge(b, names, tags, e, s, mut flow)
+                    continue
+                }
+                let mut side = same_state(s)
+                side.now[row] = 0
+                side.old[row] = 0
+                if learn_condition(b, names, tags, condition, holds, mut side) {
+                    header_edge(b, names, tags, e, side, mut flow)
+                }
             }
         }
         ir.Switch(value: v, arms: arms, otherwise: other) => {
+            if list.is_empty(tags.row) {
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    header_edge(b, names, tags, b.arms[i].edge, s, mut flow)
+                }
+                header_edge(b, names, tags, other, s, mut flow)
+                return Ok(())
+            }
             let mut rest = same_state(s)
             let mut left = true
             for i in int.widen(arms.start) .. ir.end(arms) {
@@ -1487,13 +1599,21 @@ fn rewrite_header(uses: HeaderUse, first: u64, at: u64, mut s: HeaderState) {
     }
 }
 
-fn header_bit(uses: HeaderUse, first: u64, at: u64) -> u64 {
+// Whether `at` is the highest slot of a header, which is the one its address names.
+fn top_header(uses: HeaderUse, at: u64) -> bool {
     if at >= list.len(uses.of) {
+        return false
+    }
+    let h = uses.of[at]
+    h != PR_NONE && (at + 1 == list.len(uses.of) || uses.of[at + 1] != h)
+}
+
+fn header_bit(uses: HeaderUse, first: u64, at: u64) -> u64 {
+    if !top_header(uses, at) {
         return 0
     }
     let h = uses.of[at]
-    let top = h != PR_NONE && (at + 1 == list.len(uses.of) || uses.of[at + 1] != h)
-    if !top || h < first || h >= first + HEADER_BATCH {
+    if h < first || h >= first + HEADER_BATCH {
         0
     } else {
         1 << (h - first)
@@ -1686,6 +1806,16 @@ fn header_edge(
 ) {
     let e = b.edges[int.widen(id.id)]
     let params = b.blocks[int.widen(e.target.id)].params
+    let mut moves = false
+    for i in int.widen(params.start) .. ir.end(params) {
+        moves = moves
+            || value_row(b, names, b.pool[i]) != 0
+            || tag_row(b, names, tags, b.pool[i]) != 0
+    }
+    if !moves {
+        enter_headers(tags, int.widen(e.target.id), s, mut flow)
+        return
+    }
     let mut out = same_state(s)
     for i in 0u64 .. int.widen(e.args.len) {
         let param = b.pool[int.widen(params.start) + i]
@@ -1701,18 +1831,15 @@ fn header_edge(
     enter_headers(tags, int.widen(e.target.id), out, mut flow)
 }
 
+// Whether `row` is read before it is written from the start of block `t`.
+fn live_row(tags: TagNames, t: u64, row: u64) -> bool {
+    list.is_empty(tags.row) || tags.live[t * tags.words + row / 64] & (1 << (row % 64)) != 0
+}
+
+// Join `s`, without what is known of dead rows, to the state of block `t` that has the same facts.
 fn enter_headers(tags: TagNames, t: u64, s: HeaderState, mut flow: HeaderFlow) {
-    let mut held = same_state(s)
-    if !list.is_empty(tags.row) {
-        for i in 1u64 .. tags.rows {
-            if tags.live[t * tags.words + i / 64] & (1 << (i % 64)) == 0 {
-                held.known[i] = Unknown
-                held.same[i] = 0
-            }
-        }
-    }
     let mut at = 0u64
-    while at < list.len(flow.entering[t]) && !same_facts(flow.entering[t][at], held) {
+    while at < list.len(flow.entering[t]) && !same_facts(tags, t, flow.entering[t][at], s) {
         at += 1
     }
     if at == list.len(flow.entering[t]) {
@@ -1720,24 +1847,32 @@ fn enter_headers(tags: TagNames, t: u64, s: HeaderState, mut flow: HeaderFlow) {
             flow.full = true
             return
         }
+        let mut held = same_state(s)
+        for i in 1u64 .. list.len(held.known) {
+            if !live_row(tags, t, i) {
+                held.known[i] = Unknown
+                held.same[i] = 0
+            }
+        }
         held.waiting = true
         ir.push(mut flow.entering[t], take held)
         ir.push(mut flow.pending, (t, at))
         return
     }
     let mut changed = false
-    for i in 0u64 .. list.len(held.now) {
-        let now = flow.entering[t][at].now[i] | held.now[i]
-        let old = flow.entering[t][at].old[i] | held.old[i]
+    for i in 1u64 .. list.len(s.now) {
+        let now = flow.entering[t][at].now[i] | s.now[i]
+        let old = flow.entering[t][at].old[i] | s.old[i]
         if now != flow.entering[t][at].now[i] || old != flow.entering[t][at].old[i] {
             flow.entering[t][at].now[i] = now
             flow.entering[t][at].old[i] = old
             changed = true
         }
     }
-    for i in 0u64 .. list.len(held.same) {
+    // The state holds zero for a dead row.
+    for i in 1u64 .. list.len(s.same) {
         let same = flow.entering[t][at].same[i]
-        if same != 0 && same != held.same[i] {
+        if same != 0 && same != s.same[i] {
             flow.entering[t][at].same[i] = 0
             changed = true
         }
@@ -1748,9 +1883,10 @@ fn enter_headers(tags: TagNames, t: u64, s: HeaderState, mut flow: HeaderFlow) {
     }
 }
 
-fn same_facts(x: HeaderState, y: HeaderState) -> bool {
-    for i in 0u64 .. list.len(x.known) {
-        if x.known[i] != y.known[i] {
+// Whether `x`, a state of block `t`, knows what `s` does of the rows live there.
+fn same_facts(tags: TagNames, t: u64, x: HeaderState, s: HeaderState) -> bool {
+    for i in 1u64 .. list.len(x.known) {
+        if x.known[i] != s.known[i] && live_row(tags, t, i) {
             return false
         }
     }
