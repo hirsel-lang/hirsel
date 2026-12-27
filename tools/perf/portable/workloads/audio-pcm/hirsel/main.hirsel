@@ -1,0 +1,206 @@
+fn perf_toggle(
+    d: Dir,
+    ctl_path: String,
+    ack_path: String,
+    command: String,
+) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| string.from("cannot open perf.ctl")
+    if let Error(_) = std.file.write_all(mut ctl, string.as_bytes(command)) {
+        return Error(string.from("cannot write perf.ctl"))
+    }
+    if let Error(_) = std.file.close(take ctl) {
+        return Error(string.from("cannot close perf.ctl"))
+    }
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    if let Error(_) = std.file.close(take ack) {
+        return Error(string.from("cannot close perf.ack"))
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+fn perf_fifo_ready(d: Dir, fifo: Option[(String, String)]) -> Option[(String, String)] waits {
+    let Some((ctl, ack)) = fifo else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, clone(ctl))) && result.is_ok(std.dir.stat(d, clone(ack))) {
+        Some((clone(ctl), clone(ack)))
+    } else {
+        None
+    }
+}
+
+fn digest(seed: u64, octets: Bytes) -> u64 {
+    let mut h = seed
+    for b in octets {
+        h = int.wrapping_mul(h ^ int.widen(b), 1099511628211)
+    }
+    h
+}
+
+fn toggle(d: Dir, fifo: Option[(String, String)], command: String) -> Result[(), String] waits {
+    if let Some((ctl, ack)) = fifo {
+        perf_toggle(d, clone(ctl), clone(ack), command)?
+    }
+    Ok(())
+}
+
+type Kernel = Fir | Biquad | Encode | Decode
+
+fn run_channel(row: Kernel, x: List[f64], hz: u64) -> Result[List[f64], audio_pcm.pcm.Error] {
+    if let Fir = row {
+        let target = if hz == 44100 {
+            48000u64
+        } else {
+            16000u64
+        }
+        return audio_pcm.pcm.resample(x, target, hz, Standard, target)
+    }
+    let mut state = audio_pcm.pcm.biquad(0.03125, 0.0625, 0.03125, -1.375, 0.5)?
+    audio_pcm.pcm.filtered_biquad(mut state, x)
+}
+
+fn samples(raw: Bytes, first: u64, n: u64) -> List[f64] {
+    let mut x: List[f64] = list.with_capacity(n)
+    for i in first .. first + n {
+        let code: i16 = list.word_le(raw, 2 * i)
+        list.push(mut x, float.from_int(code) * (1.0f64 / 32768.0))
+    }
+    take x
+}
+
+fn benchmark(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(name) = args.get(argv, 0) else {
+        return Error("missing kernel")
+    }
+    let Some(path) = args.get(argv, 1) else {
+        return Error("missing input")
+    }
+    let Some(count) = args.get(argv, 2) else {
+        return Error("missing count")
+    }
+    let Some(oracle) = args.get(argv, 3) else {
+        return Error("missing oracle")
+    }
+    let reps: u64 = int.parse(count) ?=> |_| string.from("invalid count")
+    if reps == 0 {
+        return Error("zero repetitions")
+    }
+    let (row, hz, channels): (Kernel, u64, u64) = match name {
+        "fir-44-1" => (Fir, 44100u64, 1u64),
+        "fir-44-2" => (Fir, 44100u64, 2u64),
+        "fir-48-1" => (Fir, 48000u64, 1u64),
+        "fir-48-2" => (Fir, 48000u64, 2u64),
+        "biquad-44-1" => (Biquad, 44100u64, 1u64),
+        "biquad-44-2" => (Biquad, 44100u64, 2u64),
+        "biquad-48-1" => (Biquad, 48000u64, 1u64),
+        "biquad-48-2" => (Biquad, 48000u64, 2u64),
+        "encode-44-1" => (Encode, 44100u64, 1u64),
+        "encode-44-2" => (Encode, 44100u64, 2u64),
+        "encode-48-1" => (Encode, 48000u64, 1u64),
+        "encode-48-2" => (Encode, 48000u64, 2u64),
+        "decode-44-1" => (Decode, 44100u64, 1u64),
+        "decode-44-2" => (Decode, 44100u64, 2u64),
+        "decode-48-1" => (Decode, 48000u64, 1u64),
+        "decode-48-2" => (Decode, 48000u64, 2u64),
+        _ => return Error("unknown row"),
+    }
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, clone(path), 192000) ?=> |_| string.from("corpus read")
+    if list.len(raw) != 2 * hz * channels {
+        return Error("invalid corpus length")
+    }
+    let input = samples(raw, 0, hz * channels)
+    let left = samples(raw, 0, hz)
+    let right = samples(raw, hz, hz * (channels - 1))
+    let mut a: List[f64] = list.new()
+    let mut b: List[f64] = list.new()
+    let mut got: Bytes = list.new()
+    let mut save = false
+    let mut fifo: Option[(String, String)] = None
+    if let Some(flag) = args.get(argv, 4) {
+        if flag == "--save" {
+            save = true
+        } else {
+            let Some(ctl) = args.get(argv, 5) else {
+                return Error("missing ctl")
+            }
+            let Some(ack) = args.get(argv, 6) else {
+                return Error("missing ack")
+            }
+            if flag != "--perf-fifo" {
+                return Error("invalid option")
+            }
+            fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+        }
+    }
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. reps {
+        match row {
+            Encode => {
+                got = audio_pcm.pcm.pcm16_le(input, 1.125) ?=> |_| string.from("encode")
+            },
+            Decode => {
+                a = audio_pcm.pcm.decode_pcm16_le(raw) ?=> |_| string.from("decode")
+            },
+            _ => {
+                a = run_channel(row, left, hz) ?=> |_| string.from("channel one")
+                if channels == 2 {
+                    b = run_channel(row, right, hz) ?=> |_| string.from("channel two")
+                }
+            },
+        }
+    }
+    let ns = host.mono_ns(c) - start
+    toggle(d, fifo, "disable\n")?
+    for x in a {
+        list.put_word_le(mut got, float.to_bits64(x))
+    }
+    for x in b {
+        list.put_word_le(mut got, float.to_bits64(x))
+    }
+    if save {
+        std.file.write(d, clone(oracle), got) ?=> |_| string.from("oracle write")
+        return Ok(())
+    }
+    let mut gold: Bytes = list.new()
+    std.file.read_bounded(d, mut gold, clone(oracle), 768000) ?=> |_| string.from("oracle read")
+    let size = list.len(got)
+    if size != list.len(gold) {
+        return Error("\(name) got \(size) bytes, expected \(list.len(gold))")
+    }
+    for i in 0u64 .. size {
+        if got[i] != gold[i] {
+            return Error("\(name) disagrees at byte \(i), got \(got[i]), expected \(gold[i])")
+        }
+    }
+    let seed = 14695981039346656037u64
+    let input = digest(seed, raw)
+    let hash = digest(seed, got)
+    let units = hz * channels * reps
+    stdout.write(
+        out, "{\"units\":\(units),\"bytes\":\(size),\"input\":\"\(input:016x)\",\"oracle\":\"\(hash:016x)\",\"actual\":\"\(hash:016x)\",\"max_error\":0,\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = benchmark(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
