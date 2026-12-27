@@ -109,6 +109,16 @@ const CA_BYTES: String =
     #|    }
     #|    n
     #|}
+    #|fn saved(mut picks: List[Pick], i: u64) -> u64 {
+    #|    let p = picks[i]
+    #|    if i < 9 {
+    #|        picks[i].id = i
+    #|        match p.kind {
+    #|            One(x) => x,
+    #|            Many(xs) => xs[i],
+    #|        }
+    #|    } else { 0 }
+    #|}
     #|fn looped(mut rows: List[Row], i: u64) -> u64 {
     #|    let r = rows[i]
     #|    let mut t = 0u64
@@ -186,7 +196,7 @@ const CA_BYTES: String =
     #|        },
     #|    )
     #|    let mut picks: List[Pick] = [Pick(kind: One(1), id: 2)]
-    #|    assert(nested(mut rows, 0, 0) + tagged(mut picks, 0) + looped(mut rows, 0) > 0)
+    #|    assert(nested(mut rows, 0, 0) + tagged(mut picks, 0) + saved(mut picks, 0) + looped(mut rows, 0) > 0)
     #|    assert(lent(rows, 0) + part(mut rows, 0) + changed(mut rows, 0) + walk(mut rows, 0) + field(mut rows, 0) + p + w.id + drain(mut rows) > 0)
     #|    Ok(())
     #|}
@@ -249,11 +259,17 @@ fn ca_same(found: String, expected: List[String]) {
 
 // A row is 408 bytes and its array 400. A read of one element needs 8 of them. A read at an
 // index that a loop changes leaves the bytes needed open, but not whether a borrow would do.
-// `tagged` reads a tag, the word of `One` and one element, each 8 bytes, of its 576 byte row.
+// `saved` writes before its indexed read. `tagged` writes afterwards and needs no copy.
+// `saved` reads a tag, the word of `One` and one element, each 8 bytes, of its 576 byte row.
 // `part` and `changed` need one word, read before the row changes, so they copy nothing. `drain`
 // reads the row where `step` returned it, and `passed` hands on the row where it lies.
 @test
 fn copies_report_the_bytes_moved_and_the_bytes_used() {
+    let (m, _, bodies) = wf_lower(CA_BYTES)
+    let tagged = view bodies[wf_fn_index(m, "tagged")]
+    let saved = view bodies[wf_fn_index(m, "saved")]
+    assert(!wf_has_runtime(tagged, "move_bytes") && rn_slots(tagged) < 72, graph.print(tagged))
+    assert(wf_runtime_count(saved, "move_bytes") == 1, graph.print(saved))
     let found = ca_rows(
         ca_document(CA_BYTES),
         "direct_copy",
@@ -271,6 +287,7 @@ fn copies_report_the_bytes_moved_and_the_bytes_used() {
             "looped",
             "drain",
             "tagged",
+            "saved",
         ],
         [
             "/8/cost/copied_bytes",
@@ -285,7 +302,7 @@ fn copies_report_the_bytes_moved_and_the_bytes_used() {
             "field: r.data: oversized copy_changed_while_used 400 8 copy_less d[0]",
             "looped: rows[i]: unknown indexed_in_a_loop 400 unknown absent r.data[k]",
             "put: rows[0]: required stored_outside_frame 408 unknown absent absent",
-            "tagged: picks[i]: avoidable source_unchanged_while_used 576 24 borrow absent",
+            "saved: picks[i]: oversized source_changed_while_used 576 24 copy_less picks[i].id",
             "walk: rows[i]: avoidable source_unchanged_while_used 400 unknown borrow absent",
             "whole: rows[i]: required written_for_caller 408 unknown absent absent",
         ],
@@ -1091,4 +1108,211 @@ fn x86_v3_remarks_describe_the_selected_product_and_zero_counts() {
         assert(string.contains(text, "\"selected\":\"lzcnt_tzcnt\"") == v3)
         assert(string.contains(text, "select.mul_wide_fixed_regs") != v3)
     }
+}
+
+fn ca_inline_miss(
+    source: String,
+    caller: String,
+    mode: String,
+    reason: String,
+    id: String,
+    detail: String,
+) {
+    let mut m = read_single(source)
+    let mut c = match check.check(mut m) {
+        Ok(take checked) => checked,
+        Error(r) => fail("\(reason) did not check: \(r.message)"),
+    }
+    c.observe_laws = mode == "observe"
+    let mut p = lower.program(m, c)
+    p.forward.trace = true
+    p.tasks = mode == "tasks"
+    if p.tasks {
+        p.verifier_units = check.verifier_units(m)
+    }
+    let index = wf_fn_index(m, caller)
+    let body = match lower.lower_selected(m, c, index, true, [], mut p, mode != "disabled") {
+        Ok(take b) => b,
+        Error(why) => fail("\(reason) did not lower: \(why)"),
+    }
+    assert(direct_call_count(body) > 0, reason)
+    let mut found = string.new()
+    for d in p.decisions {
+        if d.kind == "direct_inlining" {
+            string.push(mut found, "\(d.reason) \(d.decision_id) \(d.evidence_json)\n")
+            if d.reason == reason && d.decision_id == id {
+                assert(d.outcome == "missed" && d.pass == "inline" && d.calls == 1, reason)
+                if !string.is_empty(detail) {
+                    assert(string.contains(d.evidence_json, detail), found)
+                }
+                return
+            }
+        }
+    }
+    fail("expected \(reason) \(id), got \(found)")
+}
+
+@test
+fn direct_calls_attribute_the_deciding_guard_and_expression() {
+    let source =
+        #|fn leaf(x: u64) -> u64 { x + 1 }
+        #|fn call(x: u64) -> u64 { leaf(x) }
+        #|fn rec(x: u64) -> u64 { if x == 0 { 0 } else { rec(x - 1) + 1 } }
+        #|fn call_rec(x: u64) -> u64 { rec(x) }
+        #|fn keep(x: u64) -> u64 { return x }
+        #|fn call_keep(x: u64) -> u64 { keep(x) }
+        #|fn looped(x: u64) -> u64 { for i in [x, x] { if i == 0 { return i } }; x }
+        #|fn call_loop(x: u64) -> u64 { looped(x) }
+        #|fn unsupported(x: u64) -> u64 { let _ = [x, x]; x }
+        #|fn call_array(x: u64) -> u64 { unsupported(x) }
+        #|fn sink(take x: String) -> u64 { list.len(string.as_bytes(x)) }
+        #|fn call_sink(take x: String) -> u64 { sink(take x) }
+        #|fn text(x: u64) -> String { "hello" }
+        #|fn call_text(x: u64) -> String { text(x) }
+        #|fn grow(mut xs: List[u64], n: u64) { list.reserve(mut xs, n) }
+        #|fn call_grow(mut xs: List[u64], n: u64) { grow(mut xs, n) }
+        #|fn pause(x: u64) -> u64 waits { x + 1 }
+        #|fn call_pause(x: u64) -> u64 waits { pause(x) }
+        #|fn steps(n: u64) -> u64 { let mut s = 0u64; for i in 0u64 .. n { s += i }; s }
+        #|fn call_steps(n: u64) -> u64 { steps(n) }
+        #|
+    for (
+        name,
+        mode,
+        reason,
+        id,
+        detail,
+    ) in [
+        ("call", "disabled", "caller_embed_disabled", "inline.caller_embed_disabled", ""),
+        ("call", "observe", "caller_observes_laws", "inline.caller_observes_laws", ""),
+        ("rec", "", "direct_self_recursion", "inline.direct_recursion", ""),
+        ("call_rec", "", "recursive_callee", "inline.recursive_callee", "Call"),
+        ("call_keep", "", "callee_ends_in_return", "inline.callee_ends_in_return", ""),
+        ("call_loop", "", "unsupported_expression_loop", "inline.body_has_loop", "For"),
+        ("call_array", "", "unsupported_expression", "inline.unsupported_expr", "Elements"),
+        ("call_sink", "", "callee_takes_ownership", "inline.callee_takes_ownership", ""),
+        ("call_text", "", "result_type", "inline.result_type", ""),
+        ("call_grow", "", "unsupported_expression_call", "inline.body_has_call", "Call"),
+        ("call_pause", "", "callee_waits", "inline.callee_waits", ""),
+        ("call_steps", "tasks", "callee_takes_step", "inline.callee_takes_step", ""),
+    ] {
+        ca_inline_miss(source, name, mode, reason, id, detail)
+    }
+}
+
+@test
+fn inline_body_and_expanded_tree_have_separate_size_remarks() {
+    for (
+        count,
+        reason,
+        id,
+    ) in [
+        (120u64, "callee_too_large", "inline.callee_too_large"),
+        (48u64, "callee_too_large_with_its_calls", "inline.callee_tree_too_large"),
+    ] {
+        let mut source =
+            "fn next(x: u64) -> u64 { x + 1 }\nfn work(x: u64) -> u64 {\n    let mut y = x\n"
+        for _ in 0u64 .. count {
+            string.push(mut source, "    y = next(y)\n")
+        }
+        string.push(mut source, "    y\n}\nfn run(x: u64) -> u64 { work(x) }\n")
+        ca_inline_miss(source, "run", "", reason, id, "")
+    }
+}
+
+@test
+fn inline_remarks_distinguish_vector_signature_operand_and_growth_limits() {
+    let mut deep = "x"
+    for _ in 0u64 .. 25 {
+        deep = "simd.neg(\(deep))"
+    }
+    let mut many = ""
+    for _ in 0u64 .. 86 {
+        string.push(mut many, "    a = step(a)\n")
+    }
+    let source =
+        #|type F = Simd[f32, 4]
+        #|type Big { a: F, b: F, c: F, d: F, e: F }
+        #|type Mixed { a: F, b: String }
+        #|fn wide(x: Big) -> F { x.a }
+        #|fn call_wide(x: Big) -> F { wide(x) }
+        #|fn mixed(x: Mixed) -> F { x.a }
+        #|fn call_mixed(x: Mixed) -> F { mixed(x) }
+        #|fn text(x: F) -> String { "text" }
+        #|fn call_text(x: F) -> String { text(x) }
+        #|fn scalar(x: F) -> f32 { simd.sum(x) + simd.extract(x, 0) }
+        #|fn call_scalar(x: F) -> f32 { scalar(x) }
+        #|fn step(x: F) -> F { simd.neg(x) }
+        #|fn call_step(x: F) -> F { step(x) }
+        #|
+    let code = "\(source)fn deep(x: F) -> F { \(deep) }\nfn call_deep(x: F) -> F { deep(x) }\nfn grow(x: F) -> F {\n    let mut a = x\n\(many)    a\n}\n"
+    for (
+        name,
+        mode,
+        reason,
+        detail,
+    ) in [
+        ("call_wide", "", "vec_record_fields", ""),
+        ("call_mixed", "", "vec_record_field", ""),
+        ("call_text", "", "vec_helper_result", ""),
+        ("call_scalar", "", "vec_op_non_simd", "Binary"),
+        ("call_step", "tasks", "vec_helper_tasks", ""),
+        ("call_deep", "", "vec_op_budget", "neg"),
+        ("grow", "", "non_leaf_growth_cap", "estimated_instructions"),
+    ] {
+        ca_inline_miss(code, name, mode, reason, "inline.\(reason)", detail)
+    }
+}
+
+@test
+fn inline_refusal_notes_preserve_distinct_checker_and_pricing_reasons() {
+    let mut rows: List[lower.DecisionNote] = []
+    for (
+        why,
+        id,
+    ) in [
+        ("callee_too_large", "inline.callee_too_large"),
+        ("callee_too_large_with_its_calls", "inline.callee_tree_too_large"),
+        ("deferred_body", "inline.deferred_body"),
+        ("closure_body", "inline.closure_body"),
+        ("callee_waits", "inline.callee_waits"),
+        ("reserved_callee", "inline.reserved_callee"),
+        ("foreign_function", "inline.foreign_function"),
+        ("callee_runs_check", "inline.callee_runs_check"),
+        ("parameters_too_wide", "inline.parameters_too_wide"),
+        ("parameter_type", "inline.parameter_type"),
+        ("capture_type", "inline.capture_type"),
+        ("result_too_wide", "inline.result_too_wide"),
+        ("callee_takes_step", "inline.callee_takes_step"),
+        ("mutual_recursion_cycle", "inline.mutual_recursion"),
+        ("callee_not_local", "inline.callee_not_local"),
+        ("callee_view_ptr_helper", "inline.callee_view_ptr"),
+        ("trial_inputs_cap", "inline.trial_inputs_cap"),
+        ("trial_lower_failed", "inline.trial_lower_failed"),
+        ("trial_invalid_before", "inline.trial_invalid_before"),
+        ("trial_invalid_promoted", "inline.trial_invalid_promoted"),
+        ("trial_simplify_failed", "inline.trial_simplify_failed"),
+        ("trial_invalid_reused", "inline.trial_invalid_reused"),
+        ("vector_leaf_unpriced", "inline.vector_leaf_unpriced"),
+        ("bound_builder_unpriced", "inline.bound_builder_unpriced"),
+        ("non_leaf_not_callback_consumer", "inline.non_leaf_refused"),
+        ("callback_cost_unpriced", "inline.callback_unpriced"),
+        ("record_argument_not_indirect", "inline.record_argument_not_indirect"),
+    ] {
+        let i = list.len(rows)
+        lower.note_inline_refusal(mut rows, 17, why, "")
+        let d = view rows[i]
+        assert(d.reason == why && d.decision_id == id && d.place == 17, why)
+        assert(d.kind == "direct_inlining" && d.outcome == "missed" && d.pass == "inline")
+        assert(d.evidence_json == lower.evidence_kv_str("reason", why), why)
+        for j in 0u64 .. i {
+            assert(rows[j].decision_id != d.decision_id, why)
+        }
+    }
+    let at = list.len(rows)
+    lower.note_inline_refusal(mut rows, 18, "unsupported_expression", "Call")
+    assert(
+        rows[at].reason == "unsupported_expression_call"
+            && rows[at].decision_id == "inline.body_has_call",
+    )
 }

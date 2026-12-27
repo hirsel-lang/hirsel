@@ -641,6 +641,14 @@ fn inline_cost_counts_only_live_ir_after_argument_specialization() {
     let bodies = cost_bodies(src)
     assert(direct_call_count(bodies[1]) == 0)
     assert(direct_call_count(bodies[2]) == 1)
+    ca_inline_miss(
+        src,
+        "unknown",
+        "",
+        "inline_growth",
+        "inline.growth_cap",
+        "estimated_instructions",
+    )
     assert(rn_gave(src, 42, ""))
 }
 
@@ -2460,7 +2468,9 @@ fn typed_caller_loop_depth_governs_vector_and_leaf_inlining() {
     let (sm, sc, sbodies) = wf_lower(straight)
     assert_typed_function(sm, sc, "run")
     let cold = calls_of(sbodies[wf_fn_index(sm, "run")], wf_fn_index(sm, "mix"))
-    assert(list.len(cold) == 28)
+    assert(list.is_empty(calls_of(sbodies[wf_fn_index(sm, "run")], wf_fn_index(sm, "input"))))
+    // Six splats cost three each before the nine-unit straight-line mixes.
+    assert(list.len(cold) == 56 - (256 - 6 * 3) / 9)
 
     let leaf_program =
         #|fn heavy(x: u64, k: u64) -> u64 {
@@ -2730,4 +2740,104 @@ fn inline_wide_record_reader_uses_its_borrowed_address() {
     assert(ran.result == Some([42u64]) && ran.leaked == 0)
     let bad = rn_run(swap(source, "sum(r, 2)", "sum(r, 3)"))
     assert(bad.result == None && bad.leaked == 0)
+}
+
+@test
+fn checked_packet_helpers_inline_across_lane_and_result_shapes() {
+    let mut source =
+        #|type F = Simd[f32, 4]
+        #|type D = Simd[f64, 4]
+        #|type H = Simd[f64, 2]
+        #|type U = Simd[u32, 4]
+        #|type W = Simd[u64, 4]
+        #|type B = Simd[u8, 16]
+        #|type I = Simd[i16, 8]
+        #|type S = Simd[i32, 4]
+        #|type Inner { v: F, n: u64 }
+        #|type Outer { part: Inner, valid: bool }
+        #|
+    let cases: List[
+        (String, String, String),
+    ] = [
+        ("F", "F", "simd.select(simd.is_nan(x), simd.splat(-1.0), x)"),
+        ("D", "D", "simd.select(simd.is_finite(x), x, simd.splat(0.0))"),
+        ("F", "U", "simd.is_finite(x)"),
+        ("D", "W", "simd.is_nan(x)"),
+        ("F", "F", "simd.from_bits(simd.to_bits(x))"),
+        ("D", "D", "simd.from_bits(simd.to_bits(x))"),
+        ("F", "F", "simd.mul_add(x, x, x)"),
+        ("D", "D", "simd.mul_add(x, x, x)"),
+        ("F", "F", "simd.shuffle(x, x, [0u8, 5, 2, 7])"),
+        ("H", "H", "simd.shuffle(x, x, [1u8, 2])"),
+        ("B", "B", "simd.swizzle(x, x)"),
+        ("f32", "F", "simd.splat(-x)"),
+        ("u32", "U", "simd.from([x, 1, 2, 3])"),
+        ("u32", "U", "simd.from([x; 4])"),
+        ("Inline[f32, 4]", "F", "simd.from(x)"),
+        ("U", "B", "simd.cast(x)"),
+        ("F", "D", "simd.widen(x)"),
+        ("D", "F", "simd.narrow(x)"),
+        ("F", "F", "simd.narrow_pair(simd.widen_low(x), simd.widen_high(x))"),
+        ("S", "F", "simd.from_int(x)"),
+        ("Inline[i32, 4]", "F", "simd.from_int(x)"),
+        ("F", "Result[Inline[i32, 4], FloatError]", "simd.to_int(x)"),
+        ("I", "B", "simd.pack_saturating(x, x)"),
+        ("I", "S", "simd.madd_i16(x, x)"),
+        ("I", "I", "simd.mulhi_i16(x, x)"),
+        ("B", "I", "simd.madd_saturating_u8_i8(x, simd.cast(x))"),
+        ("B", "Simd[u64, 2]", "simd.sad_u8(x, x)"),
+        ("F", "f32", "simd.dot(x, x)"),
+        ("D", "f64", "simd.sum(x)"),
+        ("H", "f64", "simd.reduce_min(x)"),
+        ("F", "f32", "simd.reduce_max(x)"),
+        ("U", "u64", "simd.bitmask(x)"),
+        ("B", "bool", "simd.any(x)"),
+        ("B", "u8", "simd.extract(x, 15)"),
+        ("F", "f32", "simd.extract(x, 2)"),
+        ("f32", "f32", "simd.sum((simd.splat(x) : F))"),
+        ("Outer", "f32", "simd.sum(x.part.v)"),
+        ("F", "Outer", "Outer(part: Inner(v: x, n: 1), valid: simd.any(simd.is_finite(x)))"),
+    ]
+    for i in 0u64 .. list.len(cases) {
+        let (input, output, expr) = cases[i]
+        string.push(mut source, "fn packet\(i)(x: \(input)) -> \(output) { \(expr) }\n")
+        string.push(mut source, "fn caller\(i)(x: \(input)) -> \(output) { packet\(i)(x) }\n")
+    }
+    let (m, c, bodies) = wf_lower(source)
+    for i in 0u64 .. list.len(cases) {
+        let helper = wf_fn_index(m, "packet\(i)")
+        let caller = view bodies[wf_fn_index(m, "caller\(i)")]
+        if cases[i].0 == "f32" && cases[i].1 == "f32" {
+            assert(check.inlined(m, c, helper) == Some(false), cases[i].2)
+        } else {
+            assert(check.inlined(m, c, helper) == None, cases[i].2)
+        }
+        assert(list.is_empty(calls_of(caller, helper)), cases[i].2)
+        assert(ir.validate(caller, ir.Before) == Ok(()), cases[i].2)
+    }
+}
+
+@test
+fn packet_masks_shuffles_and_reductions_keep_their_values_when_embedded() {
+    for lane in ["f32", "f64"] {
+        let source = "type V = Simd[\(lane), 4]\nfn score(x: V, y: V) -> \(lane) {\n"
+        let body =
+            #|    let a = simd.from_bits(simd.to_bits(x))
+            #|    let b = simd.select(simd.lt(a, y), y, a)
+            #|    let c = simd.add(simd.mul(b, y), simd.splat(1.0))
+            #|    simd.dot(simd.shuffle(c, y, [0u8, 5, 2, 7]), y)
+            #|}
+            #|fn main() -> u64 {
+            #|    let x: V = simd.from([1.0, 3.0, 4.0, 5.0])
+            #|    let y: V = simd.splat(2.0)
+            #|    let answer: V = simd.splat(score(x, y))
+            #|    simd.bitmask(simd.eq(answer, simd.splat(36.0)))
+            #|}
+            #|
+        let (m, c, bodies) = wf_lower("\(source)\(body)")
+        let main = view bodies[wf_fn_index(m, "main")]
+        assert(list.is_empty(calls_of(main, wf_fn_index(m, "score"))), lane)
+        let ran = rn_start(c, bodies)
+        assert(ran.result == Some([15u64]) && ran.leaked == 0, lane)
+    }
 }
