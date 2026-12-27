@@ -1001,6 +1001,8 @@ never out of the root.
   send-to on macOS also needs write access to the parent directory and a file system that
   hard-links a socket. A parent it cannot write gives `Denied`. A run that is killed between
   the link and its removal leaves the private directory behind.
+- Darwin reports no readiness for the queue of a datagram's receiver, so a send that finds that
+  queue full gives `Exhausted` at once, where Linux waits until the deadline.
 
 A pathname names a slot, not a peer. A later operation resolves the slot anew, so if a
 legitimate rebind replaces the node, a later connect reaches the new listener.

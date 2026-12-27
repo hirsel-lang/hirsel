@@ -1,0 +1,203 @@
+// Unix socket names (net.md, "The macOS provider"). A socket file cannot be opened here and
+// every call follows a link at its last component, so a pin holds the parent directory, and a
+// call names only an entry that nobody else can change.
+extern fn pthread_fchdir_np(fd: i32) -> i32 noalloc
+extern fn fstatat(dir: i32, name: u64, out: u64, flags: i32) -> i32 noalloc
+extern fn linkat(dir: i32, name: u64, dst: i32, link: u64, flags: i32) -> i32 noalloc
+
+// Where the last component of a path starts.
+@private_kernel
+fn leaf_start(path: u64, n: u64) -> u64 noalloc {
+    let mut at = n
+    while at != 0 && rt.load8(path + at - 1) != 47 { at = at - 1 }
+    at
+}
+
+@private_kernel
+pub fn hirsel_core_host_unix_pin(dir: u64, path: u64) -> u64 noalloc {
+    let mut n = 0
+    while rt.load8(path + n) != 0 { n = n + 1 }
+    let at = leaf_start(path, n)
+    if at == 0 {
+        hirsel_core_host_fcntl(dir, 67, 3) // F_DUPFD_CLOEXEC
+    } else {
+        rt.store8(path + at - 1, 0)
+        let fd = hirsel_core_host_beneath(dir, path, 0x40100000, 0, 0, 0) // O_SEARCH
+        rt.store8(path + at - 1, 47)
+        fd
+    }
+}
+
+// ".hirsel-", a tag, then 32 random hexadecimal digits.
+@private_kernel
+fn private_name(out: u64, tag: u64, n: u64) noalloc {
+    let random = rt.stack_alloc(16, 8)
+    let filled = hirsel_core_host_getrandom(random, 16, 0)
+    rt.store64(out, 0x2d6c65737269682e)
+    rt.store64(out + 8, tag)
+    let mut i = 0
+    while i < 32 {
+        let four = (rt.load8(random + (i >> 1)) >> (4 * (i & 1))) & 15
+        rt.store8(out + 8 + n + i, if four < 10 { 48 + four } else { 87 + four })
+        i = i + 1
+    }
+    rt.store8(out + 40 + n, 0)
+}
+
+@private_kernel
+fn local_address(addr: u64, name: u64) -> u64 noalloc {
+    let mut n = 0
+    while rt.load8(name + n) != 0 { n = n + 1 }
+    rt.store8(addr, n + 3)
+    rt.store8(addr + 1, 1)
+    rt.copy(addr + 2, name, n + 1)
+    n + 3
+}
+
+// Give this thread its own working directory, or take it away again.
+@private_kernel
+fn enter(dir: u64) -> u64 noalloc { status(c.pthread_fchdir_np(rt.i32(dir))) }
+
+// Bind a name where no link can wait, then move the node into its slot unless the slot is taken.
+@private_kernel
+pub fn hirsel_core_host_unix_bind(fd: u64, dir: u64, leaf: u64, n: u64) -> u64 noalloc {
+    let private = rt.stack_alloc(64, 8)
+    let addr = rt.stack_alloc(112, 8)
+    let slot = rt.stack_alloc(256, 8)
+    if n == 0 || n > 255 {
+        0 - 63
+    } else {
+        rt.copy(slot, leaf, n)
+        rt.store8(slot + n, 0)
+        private_name(private, 0x2d646e6962, 5) // "bind-"
+        let size = local_address(addr, private)
+        let mut rc = enter(dir)
+        if rc == 0 {
+            rc = hirsel_core_host_bind(fd, addr, size)
+            let left = enter(0 - 1)
+            if rc == 0 {
+                rc = status(c.renameatx_np(rt.i32(dir), private, rt.i32(dir), slot, 4u32)) // RENAME_EXCL
+                if rc != 0 {
+                    let removed = hirsel_core_host_unlinkat(dir, private, 0)
+                }
+                if rc == 0 - 17 { rc = 0 - 48 }
+            }
+        }
+        rc
+    }
+}
+
+// The device and inode of a socket, not following a link. Any other node is EACCES.
+@private_kernel
+fn socket_identity(dir: u64, name: u64, out: u64) -> u64 noalloc {
+    let stat = rt.stack_alloc(256, 8)
+    let rc = status(c.fstatat(rt.i32(dir), name, stat, 32i32))
+    if rc != 0 { rc } else if (rt.load16(stat + 4) & 0xf000) != 0xc000 { 0 - 13 } else {
+        rt.store64(out, rt.load32(stat))
+        rt.store64(out + 8, rt.load64(stat + 8))
+        0
+    }
+}
+
+// Link the socket into a directory that only this user can enter and nobody can change, then
+// check that the link is the socket the slot held. `held` keeps what the release needs.
+@private_kernel
+fn freeze(dir: u64, path: u64, n: u64, held: u64) -> u64 noalloc {
+    let at = leaf_start(path, n)
+    let leaf = rt.stack_alloc(256, 8)
+    let found = rt.stack_alloc(32, 8)
+    rt.store64(held, 0 - 1)
+    if n == at || n - at > 255 {
+        0 - 63
+    } else {
+        rt.copy(leaf, path + at, n - at)
+        rt.store8(leaf + n - at, 0)
+        let mut rc = socket_identity(dir, leaf, found)
+        if rc == 0 {
+            private_name(held + 8, 0x2d7463656e6e6f63, 8) // "connect-"
+            rc = hirsel_core_host_mkdirat(dir, held + 8, 448)
+        }
+        if rc == 0 {
+            // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            let own = status(c.openat(rt.i32(dir), held + 8, 0x1100100i32, 0u32))
+            if rt.sys_errno(own) != 0 {
+                let removed = hirsel_core_host_unlinkat(dir, held + 8, 128)
+                rc = own
+            } else {
+                rt.store64(held, own)
+                rc = status(c.linkat(rt.i32(dir), leaf, rt.i32(own), frozen_name(), 0i32))
+                if rc == 0 && hirsel_core_host_fchmod(own, 64) != 0 { rc = 0 - 13 }
+                if rc == 0 { rc = socket_identity(own, frozen_name(), found + 16) }
+                if rc == 0
+                    && (rt.load64(found) != rt.load64(found + 16)
+                        || rt.load64(found + 8) != rt.load64(found + 24)) {
+                    rc = 0 - 13
+                }
+            }
+        }
+        rc
+    }
+}
+
+const frozen_leaf: u64 = 0x73
+
+@private_kernel
+fn frozen_name() -> u64 noalloc { rt.global(frozen_leaf) }
+
+@private_kernel
+fn thaw(dir: u64, held: u64) noalloc {
+    let own = rt.load64(held)
+    if own != 0 - 1 {
+        let opened = hirsel_core_host_fchmod(own, 448)
+        let unlinked = hirsel_core_host_unlinkat(own, frozen_name(), 0)
+        let removed = hirsel_core_host_unlinkat(dir, held + 8, 128)
+        let closed = hirsel_core_host_close(own)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_host_unix_connect(fd: u64, pin: u64, path: u64, n: u64) -> u64 noalloc {
+    let held = rt.stack_alloc(72, 8)
+    let addr = rt.stack_alloc(112, 8)
+    let size = local_address(addr, frozen_name())
+    let mut rc = freeze(pin, path, n, held)
+    if rc == 0 { rc = enter(rt.load64(held)) }
+    if rc == 0 {
+        rc = hirsel_core_host_sys_connect(fd, addr, size)
+        let left = enter(0 - 1)
+    }
+    thaw(pin, held)
+    rc
+}
+
+@private_kernel
+pub fn hirsel_core_host_unix_send(fd: u64, pin: u64, path: u64, n: u64, data: u64, len: u64) -> u64 noalloc {
+    let held = rt.stack_alloc(72, 8)
+    let addr = rt.stack_alloc(112, 8)
+    let size = local_address(addr, frozen_name())
+    let mut rc = freeze(pin, path, n, held)
+    if rc == 0 { rc = enter(rt.load64(held)) }
+    if rc == 0 {
+        rc = hirsel_core_host_sendto(fd, data, len, 0x80, addr, size) // MSG_DONTWAIT
+        let left = enter(0 - 1)
+    }
+    thaw(pin, held)
+    rc
+}
+
+// Take one packet and return its whole length, which can exceed the room. No receive reports
+// the length of a cut packet, so look at the packet first and ask SO_NREAD for its size.
+@private_kernel
+pub fn hirsel_core_host_unix_receive(fd: u64, data: u64, room: u64) -> u64 noalloc {
+    let size = rt.stack_alloc(8, 8)
+    let mut rc = hirsel_core_host_recv(fd, data, room, 0x82) // MSG_PEEK | MSG_DONTWAIT
+    if rt.sys_errno(rc) == 0 {
+        rt.store64(size, 4)
+        rc = hirsel_core_host_getsockopt(fd, 0xffff, 0x1020, size + 4, size)
+        if rc == 0 {
+            rc = hirsel_core_host_recv(fd, data, room, 0x80)
+            if rt.sys_errno(rc) == 0 { rc = rt.load32(size + 4) }
+        }
+    }
+    rc
+}
