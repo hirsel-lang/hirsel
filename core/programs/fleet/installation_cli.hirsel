@@ -940,6 +940,37 @@ fn root_names(plan: platform.operator.DeploymentPlan) -> Option[List[String]] {
     Some(take names)
 }
 
+fn front_reach(member: String, fronts: List[platform.operator.Front]) -> List[SiteReach] {
+    let mut rows: List[SiteReach] = []
+    for front in fronts {
+        for host in front.names {
+            let mut put = scoped fn(path: String, reach: String) {
+                list.push(
+                    mut rows,
+                    SiteReach(
+                        member: clone(member),
+                        name: clone(host.name),
+                        path: clone(path),
+                        reach: clone(reach),
+                    ),
+                )
+            }
+            match view front.forward {
+                Http(policies) => for policy in policies {
+                    let path = option.unwrap_or(clone(policy.prefix), "/")
+                    match policy.exposure {
+                        Public => put(path, "public"),
+                        Private => put(path, "private"),
+                    }
+                },
+                Stream => put("", "stream"),
+                Turn(_) => put("", "turn"),
+            }
+        }
+    }
+    take rows
+}
+
 fn site_reach(plan: platform.operator.DeploymentPlan) -> Option[List[SiteReach]] {
     let keys = match view plan.installation {
         Some(install) => clone(install.members),
@@ -950,32 +981,8 @@ fn site_reach(plan: platform.operator.DeploymentPlan) -> Option[List[SiteReach]]
         if i >= list.len(plan.roots) {
             return None
         }
-        let fronts = member_registration(plan.roots[i])?.fronts
-        for front in fronts {
-            for host in front.names {
-                let mut put = scoped fn(path: String, reach: String) {
-                    list.push(
-                        mut rows,
-                        SiteReach(
-                            member: clone(keys[i]),
-                            name: clone(host.name),
-                            path: clone(path),
-                            reach: clone(reach),
-                        ),
-                    )
-                }
-                match view front.forward {
-                    Http(policies) => for policy in policies {
-                        let path = option.unwrap_or(clone(policy.prefix), "/")
-                        match policy.exposure {
-                            Public => put(path, "public"),
-                            Private => put(path, "private"),
-                        }
-                    },
-                    Stream => put("", "stream"),
-                    Turn(_) => put("", "turn"),
-                }
-            }
+        for row in front_reach(keys[i], member_registration(plan.roots[i])?.fronts) {
+            list.push(mut rows, clone(row))
         }
     }
     Some(take rows)
@@ -1228,26 +1235,250 @@ fn children_landed(
     }
 }
 
-/// The host never changes `trusted` on an installed member. `changed` has each member's installed
-/// value.
-fn trust_refusal(changed: List[(String, bool)], members: u64, rollback: bool) -> String {
-    let mut out = "a deploy cannot change trusted on an installed member"
-    let mut settings = ""
-    let mut everywhere = list.len(changed) == members
-    for (key, was) in changed {
+/// What the host uses for `fronts`: a name without a challenge gets the default one.
+fn resolved_sites(fronts: List[platform.operator.Front]) -> List[platform.operator.Front] {
+    let mut out = clone(fronts)
+    for i in 0 .. list.len(out) {
+        for j in 0 .. list.len(out[i].names) {
+            out[i].names[j].challenge = Some(platform.operator.front_challenge(out[i].names[j]))
+        }
+    }
+    take out
+}
+
+fn site_bytes(fronts: List[platform.operator.Front]) -> Bytes {
+    let codec: std.codec.Codec[List[platform.operator.Front]] = std.codec.of()
+    let mut raw: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut raw, fronts))
+    take raw
+}
+
+fn site_text(fronts: List[platform.operator.Front]) -> String {
+    let mut out = ""
+    for row in front_reach("", fronts) {
+        if out != "" {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, "\(row.reach) site \(row.name)\(row.path)")
+    }
+    if out == "" {
+        "no site"
+    } else {
+        take out
+    }
+}
+
+/// The operator's `--set` strings of an installation, as KEY and VALUE.
+fn plan_settings(bindings: Bytes) -> Option[List[(String, String)]] {
+    let mut c = std.cursor.new(bindings)
+    let mut out: List[(String, String)] = []
+    for _ in 0 .. result.ok(std.cursor.uleb(mut c))? {
+        let size = result.ok(std.cursor.uleb(mut c))?
+        let Ok(piece) = std.cursor.take_bytes(mut c, size) else {
+            return None
+        }
+        let raw = string.view_utf8(piece)?
+        let (key, value) = string.split_once(raw, "=")?
+        list.push(mut out, (clone(key), clone(value)))
+    }
+    Some(take out)
+}
+
+fn serves(fronts: List[platform.operator.Front], host: String) -> bool {
+    for front in fronts {
+        for named in front.names {
+            if named.name == host {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Each name, challenge and path of `fronts` on its own, so that two sites on one host compare
+/// equal to one site with both paths.
+fn site_parts(fronts: List[platform.operator.Front]) -> List[Bytes] {
+    let codec: std.codec.Codec[
+        (platform.operator.FrontName, platform.operator.Forward),
+    ] = std.codec.of()
+    let mut out: List[Bytes] = []
+    for front in fronts {
+        for named in front.names {
+            if let Http(policies) = view front.forward {
+                for policy in policies {
+                    let mut raw: Bytes = []
+                    result
+                        .unwrap(std.codec.encode(
+                        codec,
+                        mut raw,
+                        (clone(named), Http([clone(policy)])),
+                    ))
+                    list.push(mut out, take raw)
+                }
+            } else {
+                let mut raw: Bytes = []
+                result
+                    .unwrap(std.codec.encode(codec, mut raw, (clone(named), clone(front.forward))))
+                list.push(mut out, take raw)
+            }
+        }
+    }
+    take out
+}
+
+/// The settings that make the sites a plan has, `after`, the installed ones, `before`. None when
+/// no setting does, because the release itself declares other sites.
+fn site_settings(
+    before: List[platform.operator.Front],
+    after: List[platform.operator.Front],
+    installed: List[(String, String)],
+    planned: List[(String, String)],
+) -> Option[List[(String, String)]] {
+    let mut gone: List[String] = []
+    for front in before {
+        for named in front.names {
+            if !serves(after, named.name) {
+                list.push(mut gone, clone(named.name))
+            }
+        }
+    }
+    let mut out: List[(String, String)] = []
+    let mut names: Map[String, String] = map.new()
+    for (key, value) in planned {
+        if !string.starts_with(key, "deploy.origin.")
+            && !string.starts_with(key, "deploy.suffix.") {
+            continue
+        }
+        let mut host = ""
+        string.push_lower(mut host, value)
+        if !serves(after, host) {
+            continue
+        }
+        let mut was: Option[String] = None
+        for (old, kept) in installed {
+            if old == key {
+                let mut name = ""
+                string.push_lower(mut name, kept)
+                was = Some(take name)
+            }
+        }
+        if option.is_none(was) && !serves(before, host) && list.len(gone) == 1 {
+            was = Some(clone(gone[0]))
+        }
+        if let Some(name) = was {
+            if name != host && serves(before, name) {
+                map.insert(mut names, take host, clone(name))
+                list.push(mut out, (clone(key), clone(name)))
+            }
+        }
+    }
+    let mut kept = clone(after)
+    for i in 0 .. list.len(kept) {
+        for j in 0 .. list.len(kept[i].names) {
+            if let Some(name) = map.get(names, kept[i].names[j].name) {
+                kept[i].names[j].name = clone(name)
+            }
+            for front in before {
+                for named in front.names {
+                    let now = view kept[i].names[j]
+                    if named.name != now.name || named.challenge == now.challenge {
+                        continue
+                    }
+                    let method = match platform.operator.front_challenge(named) {
+                        Http01 => "http-01",
+                        TlsAlpn01 => "tls-alpn-01",
+                        Dns01 => "dns-01",
+                    }
+                    list.push(mut out, ("deploy.challenge.\(named.name)", clone(method)))
+                    kept[i].names[j].challenge = named.challenge
+                }
+            }
+        }
+    }
+    let want = site_parts(before)
+    let have = site_parts(kept)
+    if list.is_empty(out) || list.len(want) != list.len(have) {
+        return None
+    }
+    for part in want {
+        if !list.contains(have, part) {
+            return None
+        }
+    }
+    Some(take out)
+}
+
+/// Why the host will refuse this plan: it never changes `trusted` or the sites of an installed
+/// member. `members` has the installed and the planned registration of each one.
+fn fixed_refusal(
+    members: List[(String, platform.operator.Registration, platform.operator.Registration)],
+    old: platform.operator.InstallPlan,
+    next: platform.operator.InstallPlan,
+) -> Option[String] {
+    let mut why = ""
+    let mut trust: List[String] = []
+    let mut everywhere = true
+    let mut settings: List[(String, String)] = []
+    let mut released: List[String] = []
+    for (key, was, now) in members {
+        let name = std.json.quote(key)
+        if was.trusted != now.trusted {
+            string.push(
+                mut why, "; member \(name) is installed with trusted \(was.trusted) and this plan has \(now.trusted)",
+            )
+            list.push(mut trust, clone(key))
+            everywhere = everywhere && was.trusted
+        }
+        let before = resolved_sites(was.fronts)
+        let after = resolved_sites(now.fronts)
+        if site_bytes(before) == site_bytes(after) {
+            continue
+        }
         string.push(
-            mut out, "; member \(std.json.quote(key)) is installed with \(was) and this plan has \(!was)",
+            mut why, "; member \(name) is installed with \(site_text(before)) and this plan has \(site_text(after))",
         )
-        string.push(mut settings, " --set deploy.trusted.\(key)=\(was)")
-        everywhere = everywhere && was
+        let installed = option.unwrap_or(plan_settings(old.bindings), [])
+        let planned = option.unwrap_or(plan_settings(next.bindings), [])
+        match site_settings(before, after, installed, planned) {
+            Some(rows) => for row in rows {
+                if !list.contains(settings, row) {
+                    list.push(mut settings, clone(row))
+                }
+            },
+            None => list.push(mut released, take name),
+        }
     }
-    if rollback {
-        return take out
+    if why == "" {
+        return None
     }
-    if everywhere {
-        settings = " --set deploy.trusted=true"
+    let mut out = "a deploy cannot change trusted or the sites of an installed member\(why)"
+    if option.is_some(next.rollback) {
+        return Some(take out)
     }
-    "\(out). To keep what is installed, plan again with\(settings)"
+    if !list.is_empty(released) {
+        string.push(mut out, ". The new release itself changes the sites of ")
+        string.join(mut out, released, ", ")
+        string.push(mut out, ", so no setting avoids this")
+        return Some(take out)
+    }
+    if everywhere && list.len(trust) == list.len(next.members) {
+        list.insert(mut settings, 0, ("deploy.trusted", "true"))
+    } else {
+        for (key, was, _) in members {
+            if list.contains(trust, key) {
+                list.push(mut settings, ("deploy.trusted.\(key)", "\(was.trusted)"))
+            }
+        }
+    }
+    string.push(mut out, ". To keep what is installed, plan again with")
+    for (key, value) in settings {
+        if string.contains(value, "*") {
+            string.push(mut out, " --set '\(key)=\(value)'")
+        } else {
+            string.push(mut out, " --set \(key)=\(value)")
+        }
+    }
+    Some(take out)
 }
 
 fn install_review(
@@ -1291,7 +1522,9 @@ fn install_review(
         let Some(target) = view desired.installation else {
             return Error(invalid)
         }
-        let mut trust: List[(String, bool)] = []
+        let mut kept: List[
+            (String, platform.operator.Registration, platform.operator.Registration),
+        ] = []
         for key in next.members {
             let at = scoped fn(name: String) -> bool {
                 name == key
@@ -1309,19 +1542,20 @@ fn install_review(
             if was != now {
                 list.push(mut edits.changed, clone(key))
             }
-            let trust_was = (member_registration(prior.roots[i]) ?=> |_| invalid).trusted
-            let trust_now = (member_registration(desired.roots[j]) ?=> |_| invalid).trusted
             // A rollback keeps a finished job as it is.
-            let kept = desired.roots[j].job && option.is_some(next.rollback)
-            if trust_was != trust_now && !kept {
-                list.push(mut trust, (clone(key), trust_was))
+            if !desired.roots[j].job || option.is_none(next.rollback) {
+                list.push(
+                    mut kept,
+                    (
+                        clone(key),
+                        member_registration(prior.roots[i]) ?=> |_| invalid,
+                        member_registration(desired.roots[j]) ?=> |_| invalid,
+                    ),
+                )
             }
         }
-        if !list.is_empty(trust) {
-            return Error((
-                65,
-                trust_refusal(trust, list.len(next.members), option.is_some(next.rollback)),
-            ))
+        if let Some(why) = fixed_refusal(kept, old, next) {
+            return Error((65, why))
         }
     } else {
         edits.added = clone(next.members)
