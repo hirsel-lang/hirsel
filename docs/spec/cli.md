@@ -2337,8 +2337,8 @@ and no `object_write` or `history_write`. `bytes` is the size before compression
 | --- | --- | --- |
 | `parse_write` | Saving newly parsed files and their index. | Files written, with the index |
 | `generation_wire` | Measuring what the compile made for the background process that saves it. | 1 |
-| `generation_transfer` | Writing that to the file the process reads. | Pieces written |
-| `generation_handoff` | Starting or reaching the process and telling it. | 1 |
+| `generation_handoff` | Starting or reaching the process, telling it, and waiting until it can take a large one. | 1 |
+| `generation_transfer` | Sending that to the process, which writes nothing until it has all of it. | Pieces sent |
 | `history_encode` | Encoding and hashing what the compile made. | Objects |
 | `history_lock` | Waiting for another command that is writing the same saved history. | 0 |
 | `history_open(save)` | Opening that history to add to it. | Files opened, or 0 when the command still had the file open |

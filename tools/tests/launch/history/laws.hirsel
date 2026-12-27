@@ -589,44 +589,111 @@ fn prepared_beside(
     Ok(take ready)
 }
 
-fn publish_ready(
+// Sends `wire` as a build does whose publisher listens, and gives what went over the socket: the
+// ticket and then the pieces of the generation. The transport breaks before its piece `breaks`.
+fn streamed(
     store: self_host.BuildCache,
-    name: String,
-    stamp: u64,
-    take ready: PreparedRevision,
-) -> Result[(), String] waits {
+    take slot: PublicationSlot,
+    take wire: GenerationWire,
+    alone: bool,
+    breaks: u64,
+) -> (SaveState, List[Bytes]) waits {
     let mut timed = compile_stats.sections(false)
-    let Some(
-        take mut slot,
-    ) = reserve_publication(store, stamp, identity(name), Some(key(name)))? else {
-        return Error("no free slot")
-    }
-    let ticket = stage_publication(store, slot, (None, take ready), mut timed)?
-    write_publication_record(mut slot)?
-    drop(take slot)
-    let Some(take claimed) = claim_publication(store, ticket) else {
-        // Another producer looked at the slot at this moment. A publisher asks again.
-        return Ok(())
-    }
-    let Some((take check, take build)) = open_publication(store, ticket) else {
-        return Error("the stream of \(name) was lost")
-    }
-    let mut pending: List[Generation] = []
-    list.push(
-        mut pending,
-        Generation(slot: take claimed, check: take check, build: take build, flight: None),
+    let mut notice: Bytes = []
+    let mut pieces: List[Bytes] = []
+    let state = hand_off(
+        store,
+        take slot,
+        take wire,
+        alone,
+        mut timed,
+        scoped fn(ticket: Bytes) -> SaveState waits {
+            notice = clone(ticket)
+            SaveQueued
+        },
+        scoped fn() -> bool waits {
+            true
+        },
+        scoped fn(piece: Bytes) -> bool waits {
+            if list.len(pieces) == breaks {
+                return false
+            }
+            list.push(mut pieces, clone(piece))
+            true
+        },
     )
+    list.insert(mut pieces, 0, take notice)
+    (take state, take pieces)
+}
+
+const UNBROKEN: u64 = 1000000
+
+// What a publisher makes of `stream` when its build is gone after the last of it.
+fn taken(store: self_host.BuildCache, stream: List[Bytes]) -> Option[Generation] waits {
+    let mut at = 0u64
+    take_generation(
+        store,
+        scoped fn(limit: u64) -> Option[Bytes] waits {
+            if at >= list.len(stream) || list.len(stream[at]) > limit {
+                return None
+            }
+            at += 1
+            Some(clone(stream[at - 1]))
+        },
+        scoped fn() -> bool waits {
+            true
+        },
+        scoped fn(_: Bytes, _: Bytes) -> Option[HostFile] waits {
+            None
+        },
+    )
+}
+
+fn ticket_of(stream: List[Bytes]) -> PublicationTicket {
+    let codec: std.codec.Codec[PublicationTicket] = std.codec.of()
+    result.unwrap(std.codec.decode(codec, stream[0]))
+}
+
+fn commit_taken(
+    store: self_host.BuildCache,
+    take ready: List[Generation],
+) -> Result[(), String] waits {
+    let mut pending = take ready
     let mut outcome: Result[(), String] = Error("nothing was committed")
     drain_generations(
         store,
         scoped fn() -> Option[Generation] waits {
-            list.pop(mut pending)
+            if list.is_empty(pending) {
+                return None
+            }
+            Some(list.remove(mut pending, 0))
         },
         scoped fn(saved: Result[(), String]) waits {
             outcome = clone(saved)
         },
     )
     take outcome
+}
+
+fn publish_ready(
+    store: self_host.BuildCache,
+    name: String,
+    stamp: u64,
+    take ready: PreparedRevision,
+) -> Result[(), String] waits {
+    let Some(take slot) = reserve_publication(store, stamp, identity(name), Some(key(name)))? else {
+        return Error("no free slot")
+    }
+    let (sent, stream) = streamed(store, take slot, (None, take ready), false, UNBROKEN)
+    if sent != SaveQueued {
+        return Error("the generation of \(name) was not sent")
+    }
+    let Some(take one) = taken(store, stream) else {
+        return Error("the stream of \(name) was lost")
+    }
+    let mut pending: List[Generation] = []
+    list.push(mut pending, take one)
+    commit_taken(store, take pending)
 }
 
 fn builds(take job: Build) -> Result[(), String] waits {
@@ -1018,7 +1085,7 @@ fn an_older_build_that_ends_last_keeps_the_newer_proofs(tasks: Tasks) -> Result[
                     one = false
                     if !restarted {
                         for number in 0u64 .. PUBLICATION_SLOTS {
-                            let _ = std.file.remove(disk, "\(slot_path(store, number)).lock")
+                            let _ = std.file.remove(disk, slot_path(store, number))
                         }
                     }
                     Some(list.remove(mut pending, 0))
@@ -1944,8 +2011,10 @@ fn an_accepted_check_needs_only_its_exact_manifest_and_request(
         checks: [("program", 3, None), ("tests", 4, None)],
     )
     assert(exact_check(store, "source", key("entry"), mut timed) == None)
+    let mut kept: Option[Hbin] = None
     save_checked(
         store,
+        mut kept,
         identity("a1"),
         "source",
         UncheckedRevision,
@@ -2873,14 +2942,18 @@ fn publisher_pages_round_trip_around_every_boundary_and_reject_damage(
         let mut expected: Bytes = []
         result.unwrap(std.codec.encode(codec, mut expected, wire))
         let mut frames: List[Bytes] = []
-        send_generation(
+        let (back, sent) = send_generation(
             take wire,
             scoped fn(page: Bytes) -> bool waits {
                 assert(!list.is_empty(page) && list.len(page) <= GENERATION_CHUNK)
                 list.push(mut frames, clone(page))
                 true
             },
-        )?
+        )
+        sent?
+        let mut whole: Bytes = []
+        result.unwrap(std.codec.encode(codec, mut whole, back))
+        assert(whole == expected)
         let received = option.unwrap(replay_generation(frames, store.capacity))
         let mut actual: Bytes = []
         result.unwrap(std.codec.encode(codec, mut actual, received))
@@ -3128,6 +3201,7 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
     let store = opened(disk, 7)?
     let mut timed = compile_stats.sections(false)
     let mut tickets: List[PublicationTicket] = []
+    let mut streams: List[List[Bytes]] = []
     let mut notes = ""
     let mut tiers: List[build_report.Tier] = []
     for i in 0u64 .. PUBLICATION_SLOTS {
@@ -3136,10 +3210,11 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
         let mut wire = generation_fixture(data)?
         wire.1.row.identity = key(name)
         give_output(store, mut wire.1, key(name), data)?
-        let mut slot = option.unwrap(reserve_publication(store, i, key(name), Some(key(name)))?)
-        let ticket = stage_publication(store, slot, take wire, mut timed)?
-        write_publication_record(mut slot)?
-        list.push(mut tickets, ticket)
+        let slot = option.unwrap(reserve_publication(store, i, key(name), Some(key(name)))?)
+        let (sent, take mut stream) = streamed(store, take slot, take wire, false, UNBROKEN)
+        assert(sent == SaveQueued && list.len(stream) > 2)
+        list.push(mut tickets, ticket_of(stream))
+        list.push(mut streams, take stream)
     }
     assert(option.is_none(reserve_publication(store, 10, key("overflow"), None)?))
     let first = key("target-0")
@@ -3148,29 +3223,13 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
     assert(list.is_empty(revisions(store, first, 0, mut timed)))
     let mut pending: List[Generation] = []
     for i in 0u64 .. 2 {
-        let ticket = tickets[i]
-        let slot = option.unwrap(claim_publication(store, ticket))
-        assert(option.is_none(claim_publication(store, ticket)))
-        let Some((take check, take build)) = open_publication(store, ticket) else {
+        let Some(take one) = taken(store, streams[i]) else {
             return Error("missing stream")
         }
-        list.push(
-            mut pending,
-            Generation(slot: take slot, check: take check, build: take build, flight: None),
-        )
+        assert(option.is_none(claim_publication(store, tickets[i])))
+        list.push(mut pending, take one)
     }
-    drain_generations(
-        store,
-        scoped fn() -> Option[Generation] waits {
-            if list.is_empty(pending) {
-                return None
-            }
-            Some(list.remove(mut pending, 0))
-        },
-        scoped fn(saved: Result[(), String]) waits {
-            assert(result.is_ok(saved))
-        },
-    )
+    commit_taken(store, take pending)?
     let mut grown = 0u64
     for i in 0u64 .. 2 {
         grown += option.unwrap(slot_record(store, i)).4.grown
@@ -3183,19 +3242,14 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
         let mut rows = revisions(store, target, 0, mut timed)
         let saved = option.unwrap(read_artifact(store, mut rows, target, mut timed))
         assert(saved.5 == mixed(i + 1, GENERATION_CHUNK + 1))
-        assert(result.is_err(host.stat(disk, slot_path(store, i))))
         assert(option.is_none(claim_publication(store, tickets[i])))
     }
-    let damaged = tickets[2]
-    let slot = option.unwrap(claim_publication(store, damaged))
-    let mut file = result.unwrap(host.open(disk, slot_path(store, 2), ReadWrite))
-    hbin_write(mut file, damaged.2.1 - 1, [mixed(3, GENERATION_CHUNK + 1)[GENERATION_CHUNK] ^ 1])?
-    result.unwrap(host.close(take file))
-    assert(option.is_none(open_publication(store, damaged)))
-    finish_publication(store, take slot, SaveFailed("invalid stream"))
+    let last = list.len(streams[2]) - 1
+    streams[2][last][0] ^= 1
+    assert(option.is_none(taken(store, streams[2])))
     let third = key("target-2")
     previous_publication(store, third, Some(clone(third)), 13, mut notes, mut tiers, mut timed)
-    assert(string.contains(notes, "generation 2.2 failed: invalid stream"))
+    assert(string.contains(notes, "generation 2.2 failed: incomplete"))
     assert(list.is_empty(revisions(store, key("target-2"), 0, mut timed)))
     previous_publication(
         store,
@@ -3208,7 +3262,6 @@ fn slow_publication_has_bounded_slots_truthful_receipts_and_no_partial_hits(
     )
     assert(string.contains(notes, "generation 3.3 dropped"))
     for i in 3u64 .. PUBLICATION_SLOTS {
-        assert(result.is_err(host.stat(disk, slot_path(store, i))))
         assert(option.is_none(claim_publication(store, tickets[i])))
     }
     let mut next = option.unwrap(reserve_publication(store, QUEUE_NS + 8, key("next"), None)?)
@@ -3235,7 +3288,10 @@ fn a_failed_publication_explains_the_optional_miss_in_notes_and_metrics() -> Res
     report_save(Ok(("", SaveCommitted)), mut notes, mut tiers)
     assert(notes == "" && tiers[0].reason == Some("committed"))
     let mut sent = 0u64
-    let failure = send_generation(
+    let (
+        _,
+        take failure,
+    ) = send_generation(
         generation_fixture(b"member")?,
         scoped fn(_: Bytes) -> bool waits {
             sent += 1
@@ -3776,7 +3832,7 @@ fn a_power_cut_after_a_compaction_leaves_its_root(tasks: Tasks) -> Result[(), St
     stopped_steps(tasks, Compact, 40)
 }
 
-type Stager: send {
+type Sending: send {
     disk: Dir,
     seed: u64,
     send: Sender[PublicationTicket],
@@ -3790,9 +3846,9 @@ type Claimer: send {
 
 const SLOT_ROUNDS: u64 = 12
 
-// A build that stages a stream in each round and sends its ticket. Some die while they stage. Each
+// A build that takes a slot in each round and sends its ticket. Some die before their receipt. Each
 // round is a queue's lifetime after the last, so tickets still on their way have run out.
-fn stages_in_turn(take job: Stager) -> Result[u64, String] waits {
+fn sends_in_turn(take job: Sending) -> Result[u64, String] waits {
     let store = opened(job.disk, job.seed)?
     let mut sent = 0u64
     for round in 0u64 .. SLOT_ROUNDS {
@@ -3800,18 +3856,12 @@ fn stages_in_turn(take job: Stager) -> Result[u64, String] waits {
         let Some(mut slot) = reserve_publication(store, now, key("\(job.seed)"), None)? else {
             continue
         }
-        let data = mixed(job.seed * 100 + round, 900)
-        let mut file = host.open(store.workspace, slot_path(store, slot.number), CreateNew)
-            ?=> |_| "slot \(slot.number) was not empty"
-        std.file.write_all(mut file, list.slice(data, 0, 400)) ?=> |_| "cannot stage"
+        prepared_run.pause(job.disk, 1)
         if (round + job.seed) % 4 == 0 {
             continue
         }
-        prepared_run.pause(job.disk, 1)
-        std.file.write_all(mut file, list.slice(data, 400, 900)) ?=> |_| "cannot stage"
-        host.close(take file) ?=> |_| "cannot close a stream"
         write_publication_record(mut slot)?
-        let ticket: PublicationTicket = (slot.number, slot.record.0, (std.sha256.hash(data), 900))
+        let ticket: PublicationTicket = (slot.number, slot.record.0, 900)
         drop(take slot)
         if result.is_err(channel.send(job.send, ticket)) {
             break
@@ -3821,13 +3871,7 @@ fn stages_in_turn(take job: Stager) -> Result[u64, String] waits {
     Ok(sent)
 }
 
-fn staged_bytes(store: self_host.BuildCache, number: u64) -> Option[Bytes] waits {
-    result.ok(self_host.read_regular_bounded(store.workspace, slot_path(store, number), 4096))
-}
-
-// A publisher whose slots must not change while it holds them. A build that took an expired slot and
-// died before its receipt leaves the old ticket a stream that its digest refuses. Some publishers
-// die with the slot in hand.
+// A publisher whose slots must not change while it holds them. Some die with the slot in hand.
 fn claims_in_turn(take job: Claimer) -> Result[u64, String] waits {
     let store = opened(job.disk, job.seed)?
     let mut claimed = 0u64
@@ -3836,18 +3880,11 @@ fn claims_in_turn(take job: Claimer) -> Result[u64, String] waits {
         let Some(take slot) = claim_publication(store, ticket) else {
             continue
         }
-        let first = staged_bytes(store, slot.number)
         for _ in 0u64 .. 3 {
             prepared_run.pause(job.disk, 1)
-            if staged_bytes(store, slot.number) != first {
-                return Error("the stream of slot \(slot.number) changed while it was held")
+            if option.is_none(queued_record(store, ticket)) {
+                return Error("slot \(slot.number) changed while it was held")
             }
-        }
-        let Some(data) = first else {
-            continue
-        }
-        if (std.sha256.hash(data), list.len(data)) != ticket.2 {
-            continue
         }
         claimed += 1
         if claimed % 3 != 0 {
@@ -3869,23 +3906,44 @@ fn commit_alone(
     saved
 }
 
-fn claims_one(take job: Claimer) -> Result[u64, String] waits {
+type Listening: send {
+    disk: Dir,
+    seed: u64,
+    receive: Receiver[Bytes],
+    answer: Sender[bool],
+}
+
+// A publisher at the other end of a socket that holds one piece.
+fn listens(take job: Listening) -> Result[u64, String] waits {
     let store = opened(job.disk, job.seed)?
-    let ticket = channel.receive(job.receive) ?=> |_| "no ticket"
-    let Some(take slot) = take_ticket(store, ticket) else {
-        return Error("the publisher never got its slot")
+    let Some(take one) = take_generation(
+        store,
+        scoped fn(limit: u64) -> Option[Bytes] waits {
+            let piece = result.ok(channel.receive(job.receive))?
+            if list.len(piece) > limit {
+                return None
+            }
+            Some(take piece)
+        },
+        scoped fn() -> bool waits {
+            result.is_ok(channel.send(job.answer, true))
+        },
+        scoped fn(_: Bytes, _: Bytes) -> Option[HostFile] waits {
+            None
+        },
+    ) else {
+        return Error("the publisher never got its generation")
     }
-    if option.is_none(open_publication(store, ticket)) {
-        return Error("the stream was gone")
-    }
-    finish_publication(store, take slot, SaveCommitted)
+    let mut pending: List[Generation] = []
+    list.push(mut pending, take one)
+    commit_taken(store, take pending)?
     Ok(1)
 }
 
-// A publisher can take longer to start than a ticket stays good, and one that runs already can have
-// the ticket before the build lets go of the slot.
+// A publisher can take longer to start than a ticket stays good, and it can have the ticket before
+// the build lets go of the slot.
 @test
-fn a_generation_keeps_its_slot_until_its_publisher_has_the_ticket(
+fn a_generation_keeps_its_slot_until_its_publisher_has_all_of_it(
     tasks: Tasks,
 ) -> Result[(), String] waits {
     let (time, take hand) = provide.clock(0, 0)
@@ -3895,42 +3953,161 @@ fn a_generation_keeps_its_slot_until_its_publisher_has_the_ticket(
     ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
     let store = opened(disk, 9)?
     let mut timed = compile_stats.sections(false)
-    let (send, receive): (Sender[PublicationTicket], Receiver[PublicationTicket]) = channel.new(1)
-    let job = Claimer(disk, seed: 3, receive: take receive)
-    let publisher = task.spawn(tasks, bytes 16777216, take job, claims_one)
-    let slot = option.unwrap(reserve_publication(store, 0, key("mine"), None)?)
-    let ticket = stage_publication(store, slot, generation_fixture(b"member")?, mut timed)?
-    let sent = hand_off(
-        store,
-        take slot,
-        ticket,
-        true,
-        scoped fn(_: Bytes) -> SaveState waits {
-            let later = result.unwrap(reserve_publication(store, QUEUE_NS * 2, key("other"), None))
-            assert(option.unwrap(later).number != ticket.0)
-            result.unwrap(channel.send(send, ticket))
-            assert(option.is_none(claim_publication(store, ticket)))
-            SaveQueued
-        },
-    )
-    assert(sent == SaveQueued)
-    let claimed = task.join(take publisher) ?=> |_| "the publisher crashed"
-    let _ = claimed?
-    let unsent = option.unwrap(reserve_publication(store, 8, key("mine"), None)?)
-    let ticket = stage_publication(store, unsent, generation_fixture(b"member")?, mut timed)?
-    let refused = SaveDropped("no publisher")
-    let sent = hand_off(
-        store,
-        take unsent,
-        ticket,
-        false,
-        scoped fn(_: Bytes) -> SaveState waits {
-            clone(refused)
-        },
-    )
-    assert(sent == refused && option.unwrap(slot_record(store, ticket.0)).3 == refused)
-    assert(result.is_err(host.stat(disk, slot_path(store, ticket.0))))
-    assert(option.is_none(take_ticket(store, ticket)))
+    for n in [1000u64, STREAM_WINDOW + 1] {
+        let (send, receive): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+        let (answer, answers): (Sender[bool], Receiver[bool]) = channel.new(1)
+        let job = Listening(disk, seed: 3, receive: take receive, answer: take answer)
+        let publisher = task.spawn(tasks, bytes 16777216, take job, listens)
+        let slot = option.unwrap(reserve_publication(store, n, key("mine"), None)?)
+        let number = slot.number
+        let data = mixed(23, n)
+        let mut waited = false
+        let sent = hand_off(
+            store,
+            take slot,
+            generation_fixture(data)?,
+            false,
+            mut timed,
+            scoped fn(notice: Bytes) -> SaveState waits {
+                let codec: std.codec.Codec[PublicationTicket] = std.codec.of()
+                let ticket = result.unwrap(std.codec.decode(codec, notice))
+                let other = reserve_publication(store, n + QUEUE_NS * 2, key("other"), None)
+                assert(option.unwrap(result.unwrap(take other)).number != number)
+                assert(option.is_none(claim_publication(store, ticket)))
+                result.unwrap(channel.send(send, clone(notice)))
+                SaveQueued
+            },
+            scoped fn() -> bool waits {
+                waited = true
+                result.unwrap(channel.receive(answers))
+            },
+            scoped fn(piece: Bytes) -> bool waits {
+                result.is_ok(channel.send(send, clone(piece)))
+            },
+        )
+        assert(sent == SaveQueued && waited == (n > STREAM_WINDOW))
+        let ended = task.join(take publisher) ?=> |_| "the publisher crashed"
+        assert(ended? == 1 && option.unwrap(slot_record(store, number)).3 == SaveCommitted)
+        let rows = revisions(store, identity("a1"), 0, mut timed)
+        assert(read_pages(store, rows[0].members) == Some(take data))
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+fn stored(store: self_host.BuildCache) -> Result[Map[String, u64], String] waits {
+    let mut sizes: Map[String, u64] = map.new()
+    for entry in some_entries(store.workspace, Some(history_rel(store)), 1000) {
+        let path = "\(history_rel(store))/\(entry.name)"
+        let Ok(stat) = host.stat(store.workspace, path) else {
+            return Error("cannot stat \(path)")
+        }
+        map.insert(mut sizes, clone(entry.name), stat.size)
+    }
+    Ok(take sizes)
+}
+
+// What a build sends is in no file until its publisher has all of it, and then in the history once.
+@test
+fn a_generation_on_its_way_is_in_no_file_and_is_saved_once(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 67108864)
+    let store = opened(disk, 9)?
+    for name in NAMES {
+        save(store, name)?
+    }
+    for i in 0u64 .. 12 {
+        let before = stored(store)?
+        let n = 65536 * (i % 3 + 1)
+        let slot = option.unwrap(reserve_publication(store, i, key("mine"), None)?)
+        let (_, mut build) = generation_fixture(mixed(40 + i, n))?
+        build.row.identity = key("own-\(i)")
+        let (sent, stream) = streamed(store, take slot, (None, take build), false, UNBROKEN)
+        assert(sent == SaveQueued)
+        let mut total = 0u64
+        for piece in stream {
+            total += list.len(piece)
+        }
+        assert(total > n)
+        for (name, size) in stored(store)? {
+            if string.starts_with(name, SLOT_NAME) {
+                assert(size <= 256, "\(name) holds \(size) bytes")
+            } else {
+                assert(map.get(before, name) == Some(view size), "\(name) changed")
+            }
+        }
+        let mut pending: List[Generation] = []
+        list.push(mut pending, option.unwrap(taken(store, stream)))
+        commit_taken(store, take pending)?
+        let mut grown = 0u64
+        for (name, size) in stored(store)? {
+            grown += if string.starts_with(name, SLOT_NAME) {
+                size
+            } else {
+                size - option.unwrap_or(option.copied(map.get(before, name)), 0)
+            }
+        }
+        assert(grown > n && grown * 4 <= total * 5, "\(grown) bytes for \(total)")
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
+
+// A build or its publisher can die, or the socket break, before each piece of a generation.
+@test
+fn a_generation_that_breaks_off_changes_nothing_and_frees_its_slot(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 1048576, bytes 33554432)
+    let store = opened(disk, 9)?
+    save(store, "c1")?
+    let history = "\(history_rel(store))/\(HBIN)"
+    let before = result.unwrap(self_host.read_regular_bounded(disk, history, 8388608))
+    let data = mixed(29, 2 * GENERATION_CHUNK + 1)
+    let mut timed = compile_stats.sections(false)
+    let mut stamp = 0u64
+    let mut count = 2u64
+    let mut cut = 1u64
+    while cut <= count {
+        stamp += PUBLICATION_SLOTS
+        let slot = option.unwrap(reserve_publication(store, stamp, key("mine"), None)?)
+        assert(slot.number == 0)
+        let (sent, stream) = streamed(store, take slot, generation_fixture(data)?, false, UNBROKEN)
+        assert(sent == SaveQueued)
+        count = list.len(stream)
+        let mut heard: List[Bytes] = clone(list.slice(stream, 0, cut))
+        if cut == count {
+            list.push(mut heard[cut - 1], 0)
+        }
+        assert(option.is_none(taken(store, heard)))
+        cut += 1
+    }
+    assert(count > 3)
+    for breaks in 0u64 .. count - 1 {
+        stamp += PUBLICATION_SLOTS
+        let slot = option.unwrap(reserve_publication(store, stamp, key("mine"), None)?)
+        assert(slot.number == 0)
+        let (sent, _) = streamed(store, take slot, generation_fixture(data)?, false, breaks)
+        assert(sent == SaveDropped("cannot send build generation page"))
+    }
+    assert(result.unwrap(self_host.read_regular_bounded(disk, history, 8388608)) == before)
+    assert(answered(store, "c1")?)
+    let slot = option.unwrap(reserve_publication(store, stamp + 8, key("mine"), None)?)
+    let (sent, _) = streamed(store, take slot, generation_fixture(data)?, true, 1)
+    assert(sent == SaveCommitted)
+    let rows = revisions(store, identity("a1"), 0, mut timed)
+    assert(read_pages(store, rows[0].members) == Some(take data) && answered(store, "c1")?)
     drop(take hand)
     let _ = server
     Ok(())
@@ -3953,8 +4130,8 @@ fn a_slot_in_use_is_never_taken_and_a_dead_owner_frees_it(
             send,
             receive,
         ): (Sender[PublicationTicket], Receiver[PublicationTicket]) = channel.new(2)
-        let build = Stager(disk, seed: i + 1, send: take send)
-        list.push(mut builds, task.spawn(tasks, bytes 4194304, take build, stages_in_turn))
+        let build = Sending(disk, seed: i + 1, send: take send)
+        list.push(mut builds, task.spawn(tasks, bytes 4194304, take build, sends_in_turn))
         let publisher = Claimer(disk, seed: i + 20, receive: take receive)
         list.push(mut publishers, task.spawn(tasks, bytes 4194304, take publisher, claims_in_turn))
     }
@@ -3975,7 +4152,6 @@ fn a_slot_in_use_is_never_taken_and_a_dead_owner_frees_it(
         let Some(take slot) = reserve_publication(store, late, key("last"), None)? else {
             return Error("\(PUBLICATION_SLOTS - i) slots never came free")
         }
-        assert(result.is_err(host.stat(store.workspace, slot_path(store, slot.number))))
         list.push(mut held, take slot)
     }
     drop(take held)
