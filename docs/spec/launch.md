@@ -6048,6 +6048,12 @@ difference, so a lost or repeated record needs no repair beyond the next one. A 
 encoding is at most 262,144 bytes; a `front` write that would pass that is refused
 `TableFull`.
 
+A deploy can take a name from its group. While the host retains the release that had the
+name, the table still declares it for that group, as a private path that answers 404. So its
+certificate stays, and a rollback serves the name at once. A route of any group for that name,
+or for a wildcard that covers it, takes its place, and so do the routes in use when the table
+is full.
+
 Ordinary connections keep their accepted route. The next ClientHello for a removed
 name is declined. For a supervised birth, the ingress also checks the current class
 and suffix when a TLS handshake completes. Installing a table that withdraws that

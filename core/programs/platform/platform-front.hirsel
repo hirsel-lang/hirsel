@@ -518,7 +518,146 @@ fn append_birth_routes_in(
     Ok(())
 }
 
+type KeptSites: send {
+    group: String,
+    incarnation: u64,
+    activation: u64,
+    assembly: Bytes,
+    begin: Option[(u64, Bytes)]
+}
+
+/// The sites of the release each group retains, which a rollback would serve again.
+fn retained_sites(h: Host) -> Result[List[KeptSites], Refused] waits {
+    let snap = store.snapshot(h.db)
+    let reader = st(store.reader(h.db))?
+    let mut kept: List[KeptSites] = list.new()
+    let mut groups = st(store.scan(reader, snap, h.t.groups, Unbounded, Unbounded))?
+    while let Some((take name, g)) = st(store.next(reader, mut groups))? {
+        if option.is_some(g.retiring) || group_is_place(g) {
+            continue
+        }
+        if let Some(RetainedRelease(assembly, activation: Some(activation), ..)) = view g.retained {
+            list.push(
+                mut kept,
+                KeptSites(
+                    group: take name,
+                    incarnation: g.incarnation,
+                    activation,
+                    assembly: clone(assembly),
+                    begin: None,
+                ),
+            )
+        }
+    }
+    if list.is_empty(kept) {
+        return Ok(take kept)
+    }
+    let mut requests = st(store.scan(reader, snap, h.t.requests, Unbounded, Unbounded))?
+    while let Some((_, row)) = st(store.next(reader, mut requests))? {
+        for i in 0 .. list.len(kept) {
+            let (incarnation, activation) = (kept[i].incarnation, kept[i].activation)
+            let assembly = clone(kept[i].assembly)
+            note_installed(mut kept[i].begin, row, incarnation, activation, assembly)
+        }
+    }
+    Ok(take kept)
+}
+
+/// The edge table with the names of each retained release that no route has. Such a name serves
+/// nothing, and stays declared so that its certificate lasts as long as the release.
+fn table_with_kept_names(
+    mut h: Host,
+    table: runner.EdgeRoutesTable,
+) -> Result[Bytes, Refused] waits {
+    let mut all = clone(table)
+    let mut used: Map[String, ()] = map.new()
+    for row in table.rows {
+        for named in row.names {
+            map.insert(mut used, clone(named.name), ())
+        }
+    }
+    h.routes_kept = list.new()
+    for sites in retained_sites(h)? {
+        let Some((_, begin)) = view sites.begin else {
+            continue
+        }
+        let Some(asked) = request_sites(begin) else {
+            continue
+        }
+        let mut names: List[operator.FrontName] = list.new()
+        for front in asked.fronts {
+            for named in front.names {
+                let name = lower_front_name(named.name)
+                let covered = match string.split_once(name, ".") {
+                    Some((_, parent)) => map.contains(used, "*.\(parent)"),
+                    None => false,
+                }
+                if !covered && !map.contains(used, name) {
+                    map.insert(mut used, take name, ())
+                    list.push(mut names, clone(named))
+                }
+            }
+        }
+        if list.is_empty(names) {
+            continue
+        }
+        list.push(mut h.routes_kept, (clone(sites.group), sites.incarnation, sites.activation))
+        let closed = runner.EdgePolicy(
+            prefix: None,
+            exposure: Private,
+            methods: list.new(),
+            allow_query: true,
+            trusted_peer: None,
+            rate: None,
+            concurrent_max: None,
+            body_max: None,
+            body_timeout_ms: None,
+            headers: list.new(),
+            strip_cookie: false,
+        )
+        let front = operator.Front(names: take names, forward: Http([take closed]))
+        list.push(
+            mut all.rows,
+            edge_feed_row(sites.group, sites.incarnation, "", front, h.policy.idle_ms),
+        )
+    }
+    if let Some(take raw) = runner.encode_edge_routes(all) {
+        return Ok(take raw)
+    }
+    // The routes in use come first when the table has no room for the others.
+    let Some(take raw) = runner.encode_edge_routes(table) else {
+        return Error(FrontConfig(TableFull))
+    }
+    Ok(take raw)
+}
+
+fn kept_names_ended(h: Host) -> bool waits {
+    for (name, incarnation, activation) in h.routes_kept {
+        let Ok(found) = group_row(h, name) else {
+            continue
+        }
+        let retained = match view found {
+            Some(
+                g,
+            ) if g.incarnation == incarnation
+                && option.is_none(g.retiring) => match view g.retained {
+                Some(release) => release.activation,
+                None => None,
+            },
+            None | Some(_) => None,
+        }
+        if retained != Some(activation) {
+            return true
+        }
+    }
+    false
+}
+
 fn edge_routes_bytes(h: Host) -> Option[Bytes] waits {
+    runner.encode_edge_routes(edge_table(h)?)
+}
+
+fn edge_table(h: Host) -> Option[runner.EdgeRoutesTable] waits {
     let snap = store.snapshot(h.db)
     let Ok(reader) = store.reader(h.db) else {
         return None
@@ -548,8 +687,7 @@ fn edge_routes_bytes(h: Host) -> Option[Bytes] waits {
     if let Error(_) = append_birth_routes_in(h, reader, snap, mut rows) {
         return None
     }
-    runner
-        .encode_edge_routes(runner.EdgeRoutesTable(
+    Some(runner.EdgeRoutesTable(
         catalog: store.snapshot_identity(snap),
         position: store.version(snap),
         rows: take rows,
@@ -595,7 +733,11 @@ fn sync_edge_routes(mut h: Host, force: bool, mut out: List[launcher.Request]) w
     if (!force && !h.binds_sent) || map.len(h.binding) != 0u64 || h.store_retries.binds {
         return
     }
-    let Some(take table) = edge_routes_bytes(h) else {
+    let Some(routes) = edge_table(h) else {
+        h.routes_dirty = true
+        return
+    }
+    let Some(take table) = runner.encode_edge_routes(routes) else {
         h.routes_dirty = true
         return
     }
@@ -609,9 +751,13 @@ fn sync_edge_routes(mut h: Host, force: bool, mut out: List[launcher.Request]) w
             || list.slice(prev, 24u64, list.len(prev)) != list.slice(table, 24u64, list.len(table)),
         None => true,
     }
-    if force || changed {
-        h.routes_sent = Some(clone(table))
-        list.push(mut out, EdgeRoutes(take table))
+    if force || changed || kept_names_ended(h) {
+        let Ok(take full) = table_with_kept_names(mut h, routes) else {
+            h.routes_dirty = true
+            return
+        }
+        h.routes_sent = Some(take table)
+        list.push(mut out, EdgeRoutes(take full))
     }
 }
 

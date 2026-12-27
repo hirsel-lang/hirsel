@@ -67,7 +67,9 @@ pub fn carrier(take line: Line, tasks: Tasks, take ca: Receiver[Exchange], take 
   applied catalog position. Replaying a position or delivering an older one changes
   nothing. An unchanged name keeps its order and alarms. A change of owner or
   challenge retires work for the old declaration. When a name leaves, the holder
-  deletes its `names`, `certs`, `orders` and `challenges` rows together.
+  deletes its `names`, `certs`, `orders` and `challenges` rows together. A name that an
+  update took from a group leaves only when the host stops retaining the
+  [earlier release](launch.md#the-edge-feed) that had it.
   A late completion of a deleted order cannot recreate any of them.
   In a Fleet the source is the authenticated host. Its table replaces only its own
   declarations. Identical declarations share one certificate until the last is
