@@ -1,0 +1,222 @@
+type Window {
+    rounds: u64,
+    fifo: Option[(String, String)],
+}
+
+fn start(d: Dir, clock: Clock, w: Window) -> Result[u64, String] waits {
+    toggle(d, w.fifo, "enable\n")?
+    Ok(host.mono_ns(clock))
+}
+
+fn stop(d: Dir, clock: Clock, w: Window, begin: u64) -> Result[u64, String] waits {
+    let elapsed = host.mono_ns(clock) - begin
+    toggle(d, w.fifo, "disable\n")?
+    Ok(elapsed)
+}
+
+fn run_spmv(
+    a: Matrix,
+    w: Window,
+    d: Dir,
+    clock: Clock,
+    mut result: Observation,
+) -> Result[u64, String] waits {
+    let n = list.len(a.row) - 1
+    let mut x: List[u32] = list.with_capacity(n)
+    for u in 0 .. n {
+        list.push(mut x, int.narrow(1 + u % 251))
+    }
+    let mut y = list.filled(n, 0u32)
+    let begin = start(d, clock, w)?
+    for _ in 0 .. w.rounds {
+        spmv(a, x, mut y)
+    }
+    let ns = stop(d, clock, w, begin)?
+    record_words(mut result, y)
+    Ok(ns)
+}
+
+fn run_pagerank(
+    a: Matrix,
+    w: Window,
+    d: Dir,
+    clock: Clock,
+    mut result: Observation,
+) -> Result[u64, String] waits {
+    let n = list.len(a.row) - 1
+    let mut degrees: List[f64] = list.with_capacity(n)
+    for u in 0 .. n {
+        let degree = order.max(1u32, a.row[u + 1] - a.row[u])
+        list.push(mut degrees, float.from_int(degree))
+    }
+    let mut rank = list.filled(n, 0.0f64)
+    let mut outgoing = list.filled(n, 0.0f64)
+    let begin = start(d, clock, w)?
+    for _ in 0 .. w.rounds {
+        pagerank(a, degrees, mut rank, mut outgoing)
+    }
+    let ns = stop(d, clock, w, begin)?
+    for score in rank {
+        record_wide(mut result, float.to_bits64(score))
+    }
+    Ok(ns)
+}
+
+fn run_bfs(
+    a: Matrix,
+    root: u32,
+    w: Window,
+    d: Dir,
+    clock: Clock,
+    mut result: Observation,
+) -> Result[u64, String] waits {
+    let mut s = search_space(list.len(a.row) - 1)
+    let begin = start(d, clock, w)?
+    for _ in 0 .. w.rounds {
+        bfs(a, root, mut s)
+    }
+    let ns = stop(d, clock, w, begin)?
+    record_words(mut result, s.depth)
+    Ok(ns)
+}
+
+fn run_triangles(
+    a: Matrix,
+    w: Window,
+    d: Dir,
+    clock: Clock,
+    mut result: Observation,
+) -> Result[u64, String] waits {
+    let mut count = 0u64
+    let begin = start(d, clock, w)?
+    for _ in 0 .. w.rounds {
+        count += triangles(a)
+    }
+    let ns = stop(d, clock, w, begin)?
+    record_wide(mut result, count)
+    Ok(ns)
+}
+
+fn run_build(
+    a: Matrix,
+    w: Window,
+    d: Dir,
+    clock: Clock,
+    mut result: Observation,
+) -> Result[u64, String] waits {
+    let edges = edge_list(a)
+    let mut row = list.filled(list.len(a.row), 0u32)
+    let mut cursor = list.filled(list.len(a.row) - 1, 0u32)
+    let mut column = list.filled(list.len(a.column), 0u32)
+    let begin = start(d, clock, w)?
+    for _ in 0 .. w.rounds {
+        scatter(edges, mut row, mut cursor, mut column)
+    }
+    let ns = stop(d, clock, w, begin)?
+    if row != a.row || column != a.column {
+        return Error("scatter changed symmetric graph")
+    }
+    record_words(mut result, row)
+    record_words(mut result, column)
+    Ok(ns)
+}
+
+fn run_product(
+    a: Matrix,
+    b: Matrix,
+    hashed: bool,
+    w: Window,
+    d: Dir,
+    clock: Clock,
+    mut result: Observation,
+) -> Result[u64, String] waits {
+    let mut c = empty()
+    let begin = start(d, clock, w)?
+    for _ in 0 .. w.rounds {
+        c = if hashed {
+            hash_product(a, b)
+        } else {
+            dense_product(a, b)
+        }
+    }
+    let ns = stop(d, clock, w, begin)?
+    record_product(mut result, c)?
+    Ok(ns)
+}
+
+fn benchmark(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    let Some(path) = args.get(argv, 1) else {
+        return Error("missing graph")
+    }
+    let Some(text) = args.get(argv, 2) else {
+        return Error("missing rounds")
+    }
+    let rounds: u64 = int.parse(text) ?=> |_| string.from("invalid rounds")
+    if rounds == 0 || rounds > 1000000 {
+        return Error("invalid rounds")
+    }
+    let mut fifo: Option[(String, String)] = None
+    let mut dump: Option[String] = None
+    if let Some(option) = args.get(argv, 3) {
+        if option == "--perf-fifo" {
+            let Some(ctl) = args.get(argv, 4) else {
+                return Error("missing perf control")
+            }
+            let Some(ack) = args.get(argv, 5) else {
+                return Error("missing perf ack")
+            }
+            fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+        } else {
+            dump = Some(clone(option))
+        }
+    }
+    let w = Window(rounds: rounds, fifo: take fifo)
+    let mut result = observe(option.is_some(dump))
+    let product = mode == "dense" || mode == "hash"
+    let (a, root) = read_matrix(d, clone(path), product || mode == "spmv")?
+    let mut units = list.len(a.column)
+    let ns = match string.from(mode) {
+        "spmv" => run_spmv(a, w, d, clock, mut result)?,
+        "pagerank" => {
+            units *= STEPS
+            run_pagerank(a, w, d, clock, mut result)?
+        },
+        "bfs" => run_bfs(a, root, w, d, clock, mut result)?,
+        "triangles" => run_triangles(a, w, d, clock, mut result)?,
+        "build" => run_build(a, w, d, clock, mut result)?,
+        "dense" | "hash" => {
+            let (b, _) = read_matrix(d, "\(path).b", true)?
+            if list.len(a.row) != list.len(b.row) {
+                return Error("incompatible matrices")
+            }
+            units = 0
+            for col in a.column {
+                let k = index(col)
+                units += index(b.row[k + 1] - b.row[k])
+            }
+            run_product(a, b, mode == "hash", w, d, clock, mut result)?
+        },
+        _ => return Error("unknown operation"),
+    }
+    if let Some(output) = dump {
+        std.file.write(d, output, result.bytes) ?=> |_| string.from("cannot write result")
+    }
+    let digest = result.digest
+    let work = units * rounds
+    stdout.write(
+        out, "{\"rounds\":\(rounds),\"units\":\(work),\"digest\":\"\(digest:016x)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = benchmark(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
