@@ -5523,8 +5523,9 @@ host start. Every default is policy.
 | serving | the place | the group's store | declared Stream or Turn listener (19) only, none for HTTP/SSE | its private lifecycle endpoint (4) and Front stream (7) |
 | Store control | the installed Runner helper | the group's existing Store, Directory or seated | none | its lifecycle stream (0 and 1), Store (8) and scratch (9); on a streamed seat its journal data (10), control (11) and object link (14) |
 
-A Store-control start names the StoreId, activation, release binding, allowance and,
-on a seat, the group's start claim. The helper opens a Directory Store under LOCK, or
+A Store-control start names the StoreId, activation, release binding and, on a seat,
+the group's start claim. The helper's own memory limit is the Store's share: a member
+that is not a Place records none. The helper opens a Directory Store under LOCK, or
 a seated Store under that claim as a serving start of the group would, and reads the
 active Describe from it after recovery. A seated Store-control or install start works
 in its Place directory, receives the seat rights, and on a host that runs the journal

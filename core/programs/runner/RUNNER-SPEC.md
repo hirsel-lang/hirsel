@@ -1613,7 +1613,7 @@ one open Store control, its probe and a serving start of the group share: a Dire
 Store under LOCK, or, on a Fleet seat, `objects@1` on the seat under the group's start
 claim (`StoreControl.claim`: the pending `Permit`, or the same-host `Continue` over the
 recorded pair under the row's claim attempt). Either open uses the recorded StoreId and
-the child's allowance and never creates. On a seat the selected activation and release
+the helper's own memory limit as its share, and never creates. On a seat the selected activation and release
 binding are compared inside `store.open`, before the claim replaces the head, and a
 seated open without a claim is refused. The owner checks the selected activation and
 release binding against the Store's active release record and reports that record's
