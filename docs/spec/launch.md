@@ -5501,9 +5501,10 @@ executable these services:
 `hirsel run`, `hirsel dev`, `hirsel test`, `hirsel launcher run` and the serving launcher
 supply each service the executable's grants need. Install and prepare children resolve
 no names, so they are given no resolver: their `Net` grant has no rules, and an STS
-endpoint named by DNS is `Denied` there.
-They get no places service either: they start with their `Places`, `places.Seed` and
-`places.Ref[A, R]` grants, and every call through one fails.
+endpoint named by DNS is `Denied` there. A describe or preview child with such a `Cred`
+starts without a resolver too.
+Install and prepare children get no places service either: they start with their
+`Places`, `places.Seed` and `places.Ref[A, R]` grants, and every call through one fails.
 Only an installing or serving start is handed its asset tree; describe, preview and
 prepare children take none, and none of them keeps a generation from a collection.
 

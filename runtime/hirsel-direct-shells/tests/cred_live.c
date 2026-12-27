@@ -133,11 +133,28 @@ static uint8_t unreachable(Word ctx, Word cfg, Word out) {
     abort();
 }
 
+static const char **words;
+
 static uint8_t run(const char *source, const char *policy, Entry entry) {
     Word params[][2] = {{2, 0}, {14, 0}};
     Word names[] = {(Word)"clock", 5, (Word)"aws", 3};
     Word row[] = {(Word)"aws", 3, (Word)source, strlen(source), (Word)policy, strlen(policy)};
-    Word input[40] = {1048576, [5]=4, [7]=(Word)params, [8]=2, [25]=(Word)row, [26]=1};
+    static const uint8_t revision[32];
+    Word dir[] = {(Word)"/granted", 8}, views[12], count = 0;
+    for (; words && words[count]; ++count) {
+        views[2 * count] = (Word)words[count];
+        views[2 * count + 1] = strlen(words[count]);
+    }
+    Word input[40] = {1048576, [1]=(Word)views, [2]=count, [5]=4, [7]=(Word)params, [8]=2,
+        [25]=(Word)row, [26]=1};
+    if (words) {
+        input[3] = (Word)dir;
+        input[4] = 1;
+        input[11] = (Word)"linux";
+        input[12] = 5;
+        input[27] = (Word)revision;
+        input[28] = 1;
+    }
     mac = strstr(policy, "mac") != NULL;
     off_t start = entry == unreachable ? lseek(2, 0, SEEK_CUR) : 0;
     uint8_t status = hirsel_core_os_run(input, (Word)names, entry);
@@ -473,6 +490,22 @@ static void identity(void) {
     assert(!unsetenv(INSTANCE));
     assert(run(source, "kdf", unreachable) == 103);
     quiet();
+    // A Place's host starts these without a resolver. They run, and the source stays unreachable.
+#define ID "0123456789abcdef0000000000000001"
+#define DIGEST "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    const char *children[][6] = {
+        {"--hirsel-prepare", "/granted", ID, DIGEST, "ff00"},
+        {"--hirsel-store-id=" ID, "--hirsel-install-predecessor=" DIGEST, "--hirsel-install-child=42"},
+        {"--hirsel-n-place=1048576", "--hirsel-describe"},
+        {"--hirsel-n-place=1048576", "--hirsel-preview"},
+    };
+    want = (Outcome){.error = 2, .written = 1};
+    for (unsigned i = 0; i < sizeof children / sizeof *children; ++i) {
+        words = children[i];
+        assert(!run(source, "kdf", once));
+        quiet();
+    }
+    words = 0;
 
     // The certificate names localhost only.
     struct { const char *host, *roots; Word failure; } peers[] = {
