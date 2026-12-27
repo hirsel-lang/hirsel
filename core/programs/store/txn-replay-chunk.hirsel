@@ -17,6 +17,7 @@ type RawCommit {
     version: u64,
     wall: u64,
     count: u64,
+    section: u8,
     start: u64
 }
 
@@ -79,7 +80,7 @@ fn next_raw_commit(
             ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
             ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
         }
-        if list.len(raw) < 26 || raw[20u64] != 1u8 || raw[21u64] != 0u8 {
+        if list.len(raw) < 26 || raw[20u64] != 1u8 || (raw[21u64] != 0u8 && raw[21u64] != 1u8) {
             return Error(NeedFallback)
         }
         let br: u32 = list.word_le(raw, 0)
@@ -95,7 +96,13 @@ fn next_raw_commit(
             return Error(ChunkFault(format.disk_fault(file, 0, Malformed)))
         }
         let mut op_at = 22u64
-        let count = match format.disk_count(file, raw, mut op_at, 9) {
+        let section = raw[21u64]
+        let count_limit = if section == 0u8 {
+            9u64
+        } else {
+            5u64
+        }
+        let count = match format.disk_count(file, raw, mut op_at, count_limit) {
             Ok(n) => n,
             Error(take problem) => return Error(ChunkFault(take problem)),
         }
@@ -108,6 +115,7 @@ fn next_raw_commit(
             version: commit_version,
             wall,
             count,
+            section,
             start: if p.op_cursor == 0 {
                 op_at
             } else {
@@ -333,12 +341,164 @@ fn apply_raw_table_run(
     Ok(())
 }
 
-/// Applies all complete single-section data-only COMMIT frames resident in
-/// `chunk` inside a single `disk_allocation` isolate, keeping `owned_roots`
-/// unique across commits with zero per-commit `waits`, `isolate`, or `Bytes`
-/// allocations. Stops on chunk end (`ChunkDone`), non-fast-path frame
-/// (`NeedFallback`, preserving `op_cursor` if partially applied), or error/miss
-/// (`ChunkFault`).
+/// Applies consecutive single-section stream-row COMMIT frames directly to
+/// the resolved streams tree while retaining the existing window checks.
+fn apply_raw_stream_run(
+    file: String,
+    context: format.DiskContext,
+    chunk: Bytes,
+    chunk_base: u64,
+    file_size: u64,
+    durable_end: u64,
+    stop: u64,
+    verify_checksum: bool,
+    mut binding: Bytes,
+    mut zstd: manifest.JournalZstdScratch,
+    first: RawCommit,
+    active_br: u32,
+    txn_limit: u64,
+    mut next_stamp: u64,
+    mut streams_tree: pages.PageTree,
+    mut p: RawChunkProgress,
+    mut stop_kind: RawChunkStop,
+    load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
+) -> Result[(), store.Error] {
+    let mut frame = first
+    while p.at < stop limit stop {
+        let raw = match frame.payload {
+            ChunkSlice(lo, hi) => list.slice(chunk, lo, hi),
+            ChunkZstd => list.slice(zstd.out, 0, list.len(zstd.out)),
+        }
+        let op_count = frame.count
+        let mut cur_at = frame.start
+        let mut cur_op = p.op_cursor
+        let before = pages.share_page_tree(streams_tree)
+        let mut edits: List[format.JournalStream] = list.new()
+        while cur_op < op_count limit op_count {
+            let op_at = cur_at
+            let kind = match format.disk_number(file, raw, mut cur_at, 1) {
+                Ok(v) => v,
+                Error(take problem) => {
+                    stop_kind = ChunkFault(take problem)
+                    break
+                },
+            }
+            if kind != 1 && kind != 2 {
+                stop_kind = ChunkFault(format.disk_fault(file, op_at, Malformed))
+                break
+            }
+            let (key_lo, key_hi) = match format.skip_disk_blob(file, raw, mut cur_at, 4096) {
+                Ok(pair) => pair,
+                Error(take problem) => {
+                    stop_kind = ChunkFault(take problem)
+                    break
+                },
+            }
+            if key_hi == key_lo {
+                stop_kind = ChunkFault(format.disk_fault(file, op_at, Malformed))
+                break
+            }
+            let value: Option[Bytes] = if kind == 1 {
+                let (val_lo, val_hi) = match format.skip_disk_blob(file, raw, mut cur_at, 1048576) {
+                    Ok(pair) => pair,
+                    Error(take problem) => {
+                        stop_kind = ChunkFault(take problem)
+                        break
+                    },
+                }
+                let stored = list.slice(raw, val_lo, val_hi)
+                if !format.valid_journal_stream_value(list.slice(raw, key_lo, key_hi), stored) {
+                    stop_kind = ChunkFault(format.disk_fault(file, op_at, Malformed))
+                    break
+                }
+                Some(clone(stored))
+            } else {
+                None
+            }
+            let key = clone(list.slice(raw, key_lo, key_hi))
+            let edit: format.JournalValue = match view value {
+                Some(stored) => JournalPut(clone(stored)),
+                None => JournalDelete,
+            }
+            list.push(mut edits, format.JournalStream(key: clone(key), edit: clone(edit)))
+            let applied = match view edit {
+                JournalPut(
+                    stored,
+                ) => pages.put_page_row_resolved(
+                    mut streams_tree,
+                    list.slice(raw, key_lo, key_hi),
+                    stored,
+                    0,
+                    mut next_stamp,
+                    load,
+                ),
+                JournalDelete => {
+                    let _ = pages.remove_page_row_resolved(
+                        mut streams_tree,
+                        list.slice(raw, key_lo, key_hi),
+                        0,
+                        mut next_stamp,
+                        load,
+                    )?
+                    Ok(())
+                },
+            }
+            if let Error(take problem) = take applied {
+                cur_at = op_at
+                stop_kind = ChunkFault(problem)
+                break
+            }
+            cur_op += 1
+            p.next_node = next_stamp - 1
+        }
+        p.op_cursor = cur_op
+        p.byte_cursor = cur_at
+        match view stop_kind {
+            ChunkDone => (),
+            NeedFallback | ChunkFault(_) => break,
+        }
+        if cur_at != list.len(raw) {
+            stop_kind = ChunkFault(format.disk_fault(file, cur_at, Malformed))
+            break
+        }
+        if let Error(take problem) = check_window_edits(before, streams_tree, edits) {
+            stop_kind = ChunkFault(take problem)
+            break
+        }
+        accept_raw_commit(mut p, frame)
+        frame = match next_raw_commit(
+            file,
+            context,
+            chunk,
+            chunk_base,
+            file_size,
+            durable_end,
+            stop,
+            verify_checksum,
+            mut binding,
+            mut zstd,
+            active_br,
+            txn_limit,
+            mut p,
+        ) {
+            Ok(next) => next,
+            Error(take reason) => {
+                stop_kind = take reason
+                break
+            },
+        }
+        if frame.section != 1u8 {
+            stop_kind = NeedFallback
+            break
+        }
+    }
+    Ok(())
+}
+
+/// Applies complete single-section data or stream COMMIT frames resident in
+/// `chunk` inside one `disk_allocation` isolate. A stream run retains the
+/// decoded window edits only for the existing transition check, then leaves
+/// the same lazy roots and progress cursors for fallback frames.
 pkg fn journal_apply_raw_chunk_in_place(
     file: String,
     context: format.DiskContext,
@@ -508,6 +668,49 @@ pkg fn journal_apply_raw_chunk_in_place(
                                 stop_kind = ChunkFault(pages.page_error(problem))
                                 break
                             }
+                        },
+                    }
+                }
+                if frame.section == 1u8 {
+                    let mut stream_stop = ChunkDone
+                    let mut stream_stamp = match catalog.stamp_after(p.next_node) {
+                        Ok(s) => s,
+                        Error(take problem) => {
+                            stop_kind = ChunkFault(take problem)
+                            break
+                        },
+                    }
+                    let edited = apply_raw_stream_run(
+                        file,
+                        context,
+                        chunk,
+                        chunk_base,
+                        file_size,
+                        durable_end,
+                        stop,
+                        verify_checksum,
+                        mut binding,
+                        mut zstd,
+                        frame,
+                        active_br,
+                        txn_limit,
+                        mut stream_stamp,
+                        mut owned_roots.streams,
+                        mut p,
+                        mut stream_stop,
+                        load,
+                    )
+                    match edited {
+                        Ok(()) => {
+                            stop_kind = stream_stop
+                            if let ChunkDone = view stop_kind {
+                                continue
+                            }
+                            break
+                        },
+                        Error(take problem) => {
+                            stop_kind = ChunkFault(take problem)
+                            break
                         },
                     }
                 }
