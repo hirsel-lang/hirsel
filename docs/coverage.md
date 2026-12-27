@@ -87,8 +87,13 @@ A **site** is a place that a test can reach. There are two kinds:
 | `?` on a `Result` | it is `Error`, so the function returns | it is `Ok` |
 | `?` on an `Option` | it is `None`, so the function returns | it is `Some` |
 
-Nothing else is a site. `match` arms, guards, `if let` and `while let` patterns, `?=>`, and the two
-sides of `&&` and `||` are not counted. The arms inside a closure count for the function that holds it.
+Each refutable pattern in a match, including each alternative and the patterns in `if let` and
+`while let`, has a pair of arms. `yes` means the pattern matched. A guard has its own pair, as
+does each operand of `&&` and `||`. For these expressions `yes` means true and `no` means false.
+A skipped operand, guard or alternative reaches neither arm. For `?=>`, `yes` means the error
+mapping ran and `no` means the value passed through.
+
+The arms inside a closure count for the function that holds it.
 
 The totals cover the package under test:
 
@@ -122,7 +127,8 @@ hirsel test core --all --coverage --filter /prop/ \
 
 A function's key is `PATH#e`. An arm's key is `PATH@START-END.N:yes` or `:no`. `START` and `END`
 are the byte offsets of the decision from the function's name, so an edit elsewhere in the file
-doesn't change the key. `N` is 0, except for the second decision of an inclusive range.
+doesn't change the key. `N` is 0 for an ordinary decision, 1 for the second decision of an inclusive
+range, and 1 and 2 for the left and right operands of a short-circuit expression.
 
 **Test totals** come last, over all runs of each test. `3 only` is the number of sites that no other
 test in the report reached. It includes the test function itself.
@@ -207,7 +213,7 @@ A profile is one JSON document. `--coverage-out` and `hirsel coverage merge -o` 
 
 | Field | Holds |
 |---|---|
-| `hirsel_coverage` | the format version, 4. Other versions are refused, so save an older profile again |
+| `hirsel_coverage` | the format version, 5. Other versions are refused, so save an older profile again |
 | `builds`, `scope` | the target and whether it was a release build; the packages that count |
 | `selection` | the number of tests and runs, and a digest of their names and seeds |
 | `runs`, `failed_runs`, `unobserved_runs` | how many runs were counted, how many of those failed, and how many were lost |
