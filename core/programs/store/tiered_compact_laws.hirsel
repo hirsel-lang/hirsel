@@ -1506,8 +1506,7 @@ fn repair_admission_honors_the_byte_boundary_and_the_current_cohort() -> Result[
     assert(map.len(running) == 1 && map.contains(running, 3))
     let normal = pager.select_compaction(inventory, map.new(), 500, damaged, 0)?
     assert(map.len(normal) == 2 && map.contains(normal, 4) && map.contains(normal, 5))
-    // A zero account must not admit a damaged pack merely because the damage
-    // map is non-empty. This distinguishes the conjunction from a disjunction.
+    // A zero account admits no damaged pack.
     let mut only_damaged: Map[u64, ()] = map.new()
     map.insert(mut only_damaged, 3, ())
     let zero = pager.select_compaction(inventory, map.new(), 0, only_damaged, 0)?
@@ -1744,6 +1743,219 @@ fn queued_branch_moves(d: Dir, tasks: Tasks, damaged: bool) -> Result[(), Error]
         }
     }
     assert(retiring == [1u64])
+    drop(take source)
+    let _ = result.unwrap(task.join(take worker))
+    Ok(())
+}
+
+// The probed frame has two owners in the queue: its own page, whose place the
+// queue index knows, and a parent in a damaged pack, which the index cannot
+// resolve. Both must stop reading the retiring pack, in either queue order.
+fn mixed_queue_roots_move(d: Dir, tasks: Tasks, resolved_first: bool) -> Result[(), Error] waits {
+    let owner = StoreId(hi: 3, lo: 4)
+    let (pack, leaf) = l88_probe_pack(d, owner, 1, 10, 1)?
+    let (parent, right) = l79_fold_parent(d, owner, leaf)?
+    let mut ids = 0u64
+    let mut packs: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
+    for ptr in [leaf, parent, right] {
+        let width: u64 = int.widen(ptr.len)
+        let inventory = if ptr.pack == 1 {
+            pack
+        } else {
+            pages.PagePack(
+                class: 3,
+                frames: 1,
+                live: width,
+                payload_bytes: 116 + width,
+                index: 88 + width,
+            )
+        }
+        let (
+            take updated,
+            _,
+        ) = std.omap.insert(
+            mut ids,
+            packs,
+            ptr.pack,
+            pages.TieredPagerPack(inventory, object: None),
+        )
+        packs = take updated
+    }
+    let (take requests, take worker) = queue_law_pager(d, tasks, owner)?
+    let source = pager.TieredPageSource(
+        pager: Some(take requests),
+        direct: None,
+        packs: take packs,
+        next_stamp: 100,
+        deadline: 0,
+    )
+    let mut reads = pager.no_repair_reads()
+    map.insert(mut reads.damaged, parent.pack, ())
+    let mut work = pager.TieredCompactWork(
+        separator: None,
+        roots: list.new(),
+        next_stamp: 100,
+        moved: list.new(),
+        moved_stamps: map.new(),
+        queue: map.new(),
+        reads: take reads,
+    )
+    let mut probes: Map[u64, pager.TieredProbeCursor] = map.new()
+    map.insert(mut probes, 1, pager.start_tiered_probe(pack))
+    let mut retiring: List[u64] = list.new()
+    let mut unrepaired: Map[u64, u64] = map.new()
+    let resolved = manifest.DeferredFree(branch_id: 3, target: TieredPage(leaf))
+    let unresolved = manifest.DeferredFree(branch_id: 4, target: TieredPage(parent))
+    pager.compact_probes(
+        source,
+        if resolved_first {
+            [resolved, unresolved]
+        } else {
+            [unresolved, resolved]
+        },
+        manifest.empty_paged_lists().deferred,
+        0,
+        mut work,
+        mut probes,
+        mut retiring,
+        mut unrepaired,
+        1,
+    )?
+    assert(retiring == [1u64])
+    let (leaf_at, parent_at) = if resolved_first {
+        (0u64, 1u64)
+    } else {
+        (1u64, 0u64)
+    }
+    let Some(moved_leaf) = map.get(work.queue, leaf_at) else {
+        fail("the resolved queue root still reads the retiring pack")
+    }
+    let MovedQueuePage(HotPage(page)) = view moved_leaf.value else {
+        fail("the resolved queue root was not copied")
+    }
+    assert(page_layout.stamp(page_layout.image_of(page)) == leaf.stamp)
+    let Some(moved_parent) = map.get(work.queue, parent_at) else {
+        fail("the unresolved queue root still reads the retiring pack")
+    }
+    let MovedQueuePage(HotPage(above)) = view moved_parent.value else {
+        fail("the unresolved queue root was not copied")
+    }
+    let Some(HotPage(child)) = page_layout.child_slot(above, 0) else {
+        fail("the unresolved queue root still points into the retiring pack")
+    }
+    assert(page_layout.stamp(page_layout.image_of(child)) == leaf.stamp)
+    drop(take source)
+    let _ = result.unwrap(task.join(take worker))
+    Ok(())
+}
+
+// Two laws, so that each runs in its own process.
+@test
+fn a_resolved_queue_root_does_not_hide_a_later_unresolved_one(
+    d: Dir,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    mixed_queue_roots_move(d, tasks, true)
+}
+
+@test
+fn an_unresolved_queue_root_does_not_hide_a_later_resolved_one(
+    d: Dir,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    mixed_queue_roots_move(d, tasks, false)
+}
+
+// §11.17 and §13.6: a round whose read account is empty stops before the
+// damaged frame. A round that has asked every copy passes the frame, and an
+// earlier round's stall does not carry into it.
+@test
+fn a_stalled_repair_round_leaves_no_stall_behind(
+    d: Dir,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let owner = StoreId(hi: 3, lo: 4)
+    let (pack, ptr) = l88_probe_pack(d, owner, 1, 10, 1)?
+    let _ = repair_damage_first_frame(d, 1)?
+    let mut ids = 0u64
+    let (
+        take packs,
+        _,
+    ) = std.omap.insert(
+        mut ids,
+        std.omap.new(),
+        1u64,
+        pages.TieredPagerPack(inventory: pack, object: None),
+    )
+    let (take requests, take worker) = queue_law_pager(d, tasks, owner)?
+    let source = pager.TieredPageSource(
+        pager: Some(take requests),
+        direct: None,
+        packs: take packs,
+        next_stamp: 100,
+        deadline: 0,
+    )
+    let (opener, _) = l89s_make_opener(11)
+    let grant = l89s_make_open(
+        b6_rfc8032_test1(),
+        opener,
+        backup.BackupPointer(sequence: 1, manifest: [0u8; 48]),
+        d,
+        r,
+    )
+    for (ops_left, stale) in [(0u64, false), (1u64, false), (1u64, true)] {
+        let mut damaged: Map[u64, ()] = map.new()
+        map.insert(mut damaged, 1, ())
+        let absent = fn(
+            _image: Dir,
+            _grant: manifest.BackupOpen,
+            _path: String,
+            _at: u64,
+            _len: u64,
+        ) -> Result[Option[Bytes], manifest.BackupOpError] waits {
+            Ok(None)
+        }
+        let copies: List[
+            pager.RepairCopy,
+        ] = [ImageCopy(d, manifest.share_backup_open(grant), absent)]
+        let mut reads = pager.repair_reads(take damaged, take copies, owner, ops_left)
+        reads.stalled = stale
+        let mut work = pager.TieredCompactWork(
+            separator: None,
+            roots: list.new(),
+            next_stamp: 100,
+            moved: list.new(),
+            moved_stamps: map.new(),
+            queue: map.new(),
+            reads: take reads,
+        )
+        let mut probes: Map[u64, pager.TieredProbeCursor] = map.new()
+        map.insert(mut probes, 1, pager.start_tiered_probe(pack))
+        let mut retiring: List[u64] = list.new()
+        let mut unrepaired: Map[u64, u64] = map.new()
+        pager.compact_probes(
+            source,
+            [manifest.DeferredFree(branch_id: 3, target: TieredPage(ptr))],
+            manifest.empty_paged_lists().deferred,
+            0,
+            mut work,
+            mut probes,
+            mut retiring,
+            mut unrepaired,
+            1,
+        )?
+        assert(list.len(retiring) == 0 && map.len(work.queue) == 0)
+        assert(work.reads.spent_ops == ops_left && !work.reads.stalled)
+        if ops_left == 0 {
+            let Some(cursor) = map.get(probes, 1) else {
+                fail("a stalled round dropped its cursor")
+            }
+            assert(cursor.rows == 0 && map.len(unrepaired) == 0)
+        } else {
+            assert(map.len(probes) == 0 && map.get_or(unrepaired, 1, 0u64) == 1)
+        }
+    }
     drop(take source)
     let _ = result.unwrap(task.join(take worker))
     Ok(())
