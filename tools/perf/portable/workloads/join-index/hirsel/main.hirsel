@@ -1,0 +1,1584 @@
+const USAGE: u8 = 2u8
+
+const FAILED: u8 = 1u8
+
+const NONE_IDX: u32 = 0xffffffffu32
+
+const CTRL_EMPTY: u8 = 0x80u8
+
+const CTRL_DELETED: u8 = 0xfeu8
+
+const FENCE_STRIDE: u64 = 64u64
+
+pub type Mode: key + send = HashJoinStd | HashJoinSwar | OrderedIndexL3 | LsmBtreeL3
+
+pub type Scale: key + send = Full | Smoke
+
+pub type Payload4: key + shareable + send {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64
+}
+
+pub type Payload6: key + shareable + send {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64
+}
+
+pub type LsmVal: key + shareable + send = Live(Payload6) | Tombstone
+
+pub type Summary: key + send {
+    mode: String,
+    ops: u64,
+    matched: u64,
+    inserted: u64,
+    updated: u64,
+    deleted: u64,
+    scanned: u64,
+    compactions: u64,
+    live_keys: u64,
+    acc_xor: u64,
+    acc_sum: u64,
+    rolling: u64,
+    kernel_ns: u64
+}
+
+pub fn mix64(x: u64) -> u64 noalloc {
+    let mut z = int.wrapping_add(x, 0x9e3779b97f4a7c15u64)
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+fn sat_add(a: u64, b: u64) -> u64 noalloc {
+    let rem = 0xffffffffffffffffu64 - a
+    if b > rem {
+        0xffffffffffffffffu64
+    } else {
+        a + b
+    }
+}
+
+fn make_payload4(key: u64, salt: u64) -> Payload4 noalloc {
+    let a = mix64(key ^ salt)
+    let b = mix64(a ^ 0x11u64)
+    let c = mix64(b ^ 0x22u64)
+    let d = mix64(c ^ 0x33u64)
+    Payload4(a: a, b: b, c: c, d: d)
+}
+
+fn make_payload4_reins(key: u64, salt: u64) -> Payload4 noalloc {
+    let a = mix64(key ^ salt)
+    let b = mix64(a ^ 0x44u64)
+    let c = mix64(b ^ 0x55u64)
+    let d = mix64(c ^ 0x66u64)
+    Payload4(a: a, b: b, c: c, d: d)
+}
+
+fn make_payload6(key: u64, salt: u64) -> Payload6 noalloc {
+    let a = mix64(key ^ salt)
+    let b = mix64(a ^ 0x101u64)
+    let c = mix64(b ^ 0x202u64)
+    let d = mix64(c ^ 0x303u64)
+    let e = mix64(d ^ 0x404u64)
+    let f = mix64(e ^ 0x505u64)
+    Payload6(a: a, b: b, c: c, d: d, e: e, f: f)
+}
+
+fn ordered_key_of(id: u64) -> u64 noalloc {
+    mix64(id ^ 0x7777123456789abcu64)
+}
+
+fn push_u64_le(mut out: Bytes, v: u64) {
+    let lo: u32 = int.truncate(v)
+    let hi: u32 = int.truncate(v >> 32u64)
+    list.put_word_le(mut out, lo)
+    list.put_word_le(mut out, hi)
+}
+
+pub fn summary_sha256(s: Summary) -> String {
+    let mut buf: Bytes = list.with_capacity(88u64)
+    push_u64_le(mut buf, s.ops)
+    push_u64_le(mut buf, s.matched)
+    push_u64_le(mut buf, s.inserted)
+    push_u64_le(mut buf, s.updated)
+    push_u64_le(mut buf, s.deleted)
+    push_u64_le(mut buf, s.scanned)
+    push_u64_le(mut buf, s.compactions)
+    push_u64_le(mut buf, s.live_keys)
+    push_u64_le(mut buf, s.acc_xor)
+    push_u64_le(mut buf, s.acc_sum)
+    push_u64_le(mut buf, s.rolling)
+    std.sha256.hex(buf)
+}
+
+fn perf_toggle(
+    d: Dir,
+    ctl_path: String,
+    ack_path: String,
+    command: String,
+) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| string.from("cannot open perf.ctl")
+    match std.file.write_all(mut ctl, string.as_bytes(command)) {
+        Ok(()) => (),
+        Error(_) => return Error(string.from("cannot write perf.ctl")),
+    }
+    match std.file.close(take ctl) {
+        Ok(()) => (),
+        Error(_) => return Error(string.from("cannot close perf.ctl")),
+    }
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0u64) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    match std.file.close(take ack) {
+        Ok(()) => (),
+        Error(_) => return Error(string.from("cannot close perf.ack")),
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+fn perf_fifo_ready(d: Dir, fifo: Option[(String, String)]) -> Option[(String, String)] waits {
+    let Some((ctl, ack)) = fifo else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, clone(ctl))) && result.is_ok(std.dir.stat(d, clone(ack))) {
+        Some((clone(ctl), clone(ack)))
+    } else {
+        None
+    }
+}
+
+type HashJoinInputs {
+    build_keys: List[u64],
+    build_rows: List[Payload4],
+    delete_keys: List[u64],
+    reinsert_keys: List[u64],
+    reinsert_rows: List[Payload4],
+    probe_keys: List[u64],
+    probe_weights: List[u64]
+}
+
+fn gen_hash_join_inputs(scale: Scale) -> HashJoinInputs {
+    let (build_n, key_domain, delete_n, reinsert_n, probe_n) = match scale {
+        Full => (2097152u64, 1572864u64, 262144u64, 262144u64, 2097152u64),
+        Smoke => (32768u64, 24576u64, 4096u64, 4096u64, 32768u64),
+    }
+    let mut build_keys: List[u64] = list.with_capacity(build_n)
+    let mut build_rows: List[Payload4] = list.with_capacity(build_n)
+    for i in 0u64 .. build_n {
+        let bucket = mix64(0x10000001u64 ^ i) % key_domain
+        let k = mix64(bucket ^ 0x517cc1b727220a95u64)
+        list.push(mut build_keys, k)
+        list.push(mut build_rows, make_payload4(k, i))
+    }
+    let mut delete_keys: List[u64] = list.with_capacity(delete_n)
+    for i in 0u64 .. delete_n {
+        let bucket = mix64(0x20000002u64 ^ i) % key_domain
+        let k = mix64(bucket ^ 0x517cc1b727220a95u64)
+        list.push(mut delete_keys, k)
+    }
+    let mut reinsert_keys: List[u64] = list.with_capacity(reinsert_n)
+    let mut reinsert_rows: List[Payload4] = list.with_capacity(reinsert_n)
+    for i in 0u64 .. reinsert_n {
+        let bucket = if (i & 1u64) == 0u64 {
+            mix64(0x20000002u64 ^ (i >> 1u64)) % key_domain
+        } else {
+            key_domain + (i >> 1u64)
+        }
+        let k = mix64(bucket ^ 0x517cc1b727220a95u64)
+        list.push(mut reinsert_keys, k)
+        list.push(mut reinsert_rows, make_payload4_reins(k, i + build_n))
+    }
+    let mut probe_keys: List[u64] = list.with_capacity(probe_n)
+    let mut probe_weights: List[u64] = list.with_capacity(probe_n)
+    let half_reins = reinsert_n >> 1u64
+    for i in 0u64 .. probe_n {
+        let r = mix64(0x30000003u64 ^ i)
+        let tag = r & 3u64
+        let bucket = if tag == 0u64 || tag == 1u64 {
+            (r >> 2u64) % key_domain
+        } else if tag == 2u64 {
+            key_domain + ((r >> 2u64) % half_reins)
+        } else {
+            key_domain + reinsert_n + (r >> 2u64)
+        }
+        let k = mix64(bucket ^ 0x517cc1b727220a95u64)
+        list.push(mut probe_keys, k)
+        list.push(mut probe_weights, mix64(r ^ 0x99u64))
+    }
+    HashJoinInputs(
+        build_keys: build_keys,
+        build_rows: build_rows,
+        delete_keys: delete_keys,
+        reinsert_keys: reinsert_keys,
+        reinsert_rows: reinsert_rows,
+        probe_keys: probe_keys,
+        probe_weights: probe_weights,
+    )
+}
+
+fn run_hash_join_std_kernel(inp: HashJoinInputs) -> Summary {
+    let build_n = list.len(inp.build_keys)
+    let delete_n = list.len(inp.delete_keys)
+    let reinsert_n = list.len(inp.reinsert_keys)
+    let probe_n = list.len(inp.probe_keys)
+    let total_rows = build_n + reinsert_n
+
+    let mut ht: Map[u64, u32] = map.new()
+    let mut stored_rows: List[Payload4] = list.with_capacity(total_rows)
+    let mut next_row: List[u32] = list.with_capacity(total_rows)
+
+    let mut inserted = 0u64
+    let mut updated = 0u64
+    let mut deleted = 0u64
+    let mut matched = 0u64
+    let mut acc_xor = 0u64
+    let mut acc_sum = 0u64
+    let mut rolling = 0xcbf29ce484222325u64
+
+    for i in 0u64 .. build_n {
+        let row_idx: u32 = int.truncate(i)
+        let k = inp.build_keys[i]
+        list.push(mut stored_rows, inp.build_rows[i])
+        let prev = map.update_or_insert(
+            mut ht,
+            k,
+            NONE_IDX,
+            scoped fn(mut slot: u32) -> u32 {
+                let old = slot
+                slot = row_idx
+                old
+            },
+        )
+        list.push(mut next_row, prev)
+        if prev == NONE_IDX {
+            inserted += 1u64
+        } else {
+            updated += 1u64
+        }
+    }
+
+    for i in 0u64 .. delete_n {
+        let k = inp.delete_keys[i]
+        match map.remove(mut ht, k) {
+            Some(old_head) => {
+                deleted += 1u64
+                acc_xor ^= mix64(k ^ int.widen(old_head))
+            },
+            None => (),
+        }
+    }
+
+    for i in 0u64 .. reinsert_n {
+        let row_idx: u32 = int.truncate(build_n + i)
+        let k = inp.reinsert_keys[i]
+        list.push(mut stored_rows, inp.reinsert_rows[i])
+        let prev = map.update_or_insert(
+            mut ht,
+            k,
+            NONE_IDX,
+            scoped fn(mut slot: u32) -> u32 {
+                let old = slot
+                slot = row_idx
+                old
+            },
+        )
+        list.push(mut next_row, prev)
+        if prev == NONE_IDX {
+            inserted += 1u64
+        } else {
+            updated += 1u64
+        }
+    }
+
+    for i in 0u64 .. probe_n {
+        let k = inp.probe_keys[i]
+        let w = inp.probe_weights[i]
+        match map.get(ht, k) {
+            Some(head) => {
+                let mut cur: u32 = head
+                while cur != NONE_IDX {
+                    let idx: u64 = int.widen(cur)
+                    let r = stored_rows[idx]
+                    let h = mix64(k ^ r.a ^ int.wrapping_mul(r.b, 3u64) ^ r.c ^ r.d ^ w)
+                    acc_xor ^= h
+                    acc_sum = int.wrapping_add(acc_sum, h)
+                    rolling = mix64(rolling ^ h ^ matched)
+                    matched += 1u64
+                    cur = next_row[idx]
+                }
+            },
+            None => (),
+        }
+    }
+
+    let live_keys = map.len(ht)
+    let ops = build_n + delete_n + reinsert_n + probe_n
+    Summary(
+        mode: string.from("hash-join-std"),
+        ops: ops,
+        matched: matched,
+        inserted: inserted,
+        updated: updated,
+        deleted: deleted,
+        scanned: matched,
+        compactions: 0u64,
+        live_keys: live_keys,
+        acc_xor: acc_xor,
+        acc_sum: acc_sum,
+        rolling: rolling,
+        kernel_ns: 0u64,
+    )
+}
+
+type SwissTable {
+    cap: u64,
+    mask: u64,
+    len: u64,
+    growth_left: u64,
+    ctrl: Bytes,
+    keys: List[u64],
+    vals: List[u32]
+}
+
+fn swiss_new(cap: u64) -> SwissTable {
+    let mut ctrl: Bytes = list.with_capacity(cap + 16u64)
+    for _ in 0u64 .. cap + 16u64 {
+        list.push(mut ctrl, CTRL_EMPTY)
+    }
+    let mut keys: List[u64] = list.with_capacity(cap)
+    let mut vals: List[u32] = list.with_capacity(cap)
+    for _ in 0u64 .. cap {
+        list.push(mut keys, 0u64)
+        list.push(mut vals, NONE_IDX)
+    }
+    let growth_left = (cap * 7u64) >> 3u64
+    SwissTable(
+        cap: cap,
+        mask: cap - 1u64,
+        len: 0u64,
+        growth_left: growth_left,
+        ctrl: ctrl,
+        keys: keys,
+        vals: vals,
+    )
+}
+
+fn swiss_set_ctrl(mut t: SwissTable, idx: u64, tag: u8) noalloc {
+    t.ctrl[idx] = tag
+    if idx < 16u64 {
+        t.ctrl[t.cap + idx] = tag
+    }
+}
+
+fn swiss_hash(k: u64) -> u64 noalloc {
+    let h = int.wrapping_mul(k, 0x9e3779b97f4a7c15u64)
+    h ^ (h >> 32u64)
+}
+
+fn swiss_insert_no_grow(mut t: SwissTable, k: u64, v: u32) -> u32 noalloc {
+    let h = swiss_hash(k)
+    let tag: u8 = int.truncate(h & 0x7fu64)
+    let wanted: Simd[u8, 16] = simd.splat(tag)
+    let empty_v: Simd[u8, 16] = simd.splat(CTRL_EMPTY)
+    let del_v: Simd[u8, 16] = simd.splat(CTRL_DELETED)
+    let mut pos = (h >> 7u64) & t.mask
+    let mut first_del = 0xffffffffffffffffu64
+    let mut step = 0u64
+    loop {
+        let group: Simd[u8, 16] = list.lanes(t.ctrl, pos)
+        let mut eq_mask = simd.bitmask(simd.eq(group, wanted))
+        while eq_mask != 0u64 {
+            let lane: u64 = int.widen(int.trailing_zeros(eq_mask))
+            let idx = (pos + lane) & t.mask
+            if t.keys[idx] == k {
+                let old = t.vals[idx]
+                t.vals[idx] = v
+                return old
+            }
+            eq_mask &= int.wrapping_sub(eq_mask, 1u64)
+        }
+        if first_del == 0xffffffffffffffffu64 {
+            let dm = simd.bitmask(simd.eq(group, del_v))
+            if dm != 0u64 {
+                let lane: u64 = int.widen(int.trailing_zeros(dm))
+                first_del = (pos + lane) & t.mask
+            }
+        }
+        let em = simd.bitmask(simd.eq(group, empty_v))
+        if em != 0u64 {
+            let target = if first_del != 0xffffffffffffffffu64 {
+                first_del
+            } else {
+                let lane: u64 = int.widen(int.trailing_zeros(em))
+                t.growth_left -= 1u64
+                (pos + lane) & t.mask
+            }
+            swiss_set_ctrl(mut t, target, tag)
+            t.keys[target] = k
+            t.vals[target] = v
+            t.len += 1u64
+            return NONE_IDX
+        }
+        step += 16u64
+        pos = (pos + step) & t.mask
+    }
+}
+
+fn swiss_rehash(mut t: SwissTable, new_cap: u64) {
+    let mut fresh = swiss_new(new_cap)
+    for i in 0u64 .. t.cap {
+        let c = t.ctrl[i]
+        if (c & 0x80u8) == 0u8 {
+            let _ = swiss_insert_no_grow(mut fresh, t.keys[i], t.vals[i])
+        }
+    }
+    t = take fresh
+}
+
+fn swiss_upsert(mut t: SwissTable, k: u64, v: u32) -> u32 {
+    if t.growth_left == 0u64 {
+        let next_cap = if t.len * 2u64 < t.cap {
+            t.cap
+        } else {
+            t.cap * 2u64
+        }
+        swiss_rehash(mut t, next_cap)
+    }
+    swiss_insert_no_grow(mut t, k, v)
+}
+
+fn swiss_get(t: SwissTable, k: u64) -> u32 noalloc {
+    let h = swiss_hash(k)
+    let tag: u8 = int.truncate(h & 0x7fu64)
+    let wanted: Simd[u8, 16] = simd.splat(tag)
+    let empty_v: Simd[u8, 16] = simd.splat(CTRL_EMPTY)
+    let mut pos = (h >> 7u64) & t.mask
+    let mut step = 0u64
+    loop {
+        let group: Simd[u8, 16] = list.lanes(t.ctrl, pos)
+        let mut eq_mask = simd.bitmask(simd.eq(group, wanted))
+        while eq_mask != 0u64 {
+            let lane: u64 = int.widen(int.trailing_zeros(eq_mask))
+            let idx = (pos + lane) & t.mask
+            if t.keys[idx] == k {
+                return t.vals[idx]
+            }
+            eq_mask &= int.wrapping_sub(eq_mask, 1u64)
+        }
+        if simd.bitmask(simd.eq(group, empty_v)) != 0u64 {
+            return NONE_IDX
+        }
+        step += 16u64
+        pos = (pos + step) & t.mask
+    }
+}
+
+fn swiss_remove(mut t: SwissTable, k: u64) -> u32 noalloc {
+    let h = swiss_hash(k)
+    let tag: u8 = int.truncate(h & 0x7fu64)
+    let wanted: Simd[u8, 16] = simd.splat(tag)
+    let empty_v: Simd[u8, 16] = simd.splat(CTRL_EMPTY)
+    let mut pos = (h >> 7u64) & t.mask
+    let mut step = 0u64
+    loop {
+        let group: Simd[u8, 16] = list.lanes(t.ctrl, pos)
+        let mut eq_mask = simd.bitmask(simd.eq(group, wanted))
+        while eq_mask != 0u64 {
+            let lane: u64 = int.widen(int.trailing_zeros(eq_mask))
+            let idx = (pos + lane) & t.mask
+            if t.keys[idx] == k {
+                let old = t.vals[idx]
+                swiss_set_ctrl(mut t, idx, CTRL_DELETED)
+                t.len -= 1u64
+                return old
+            }
+            eq_mask &= int.wrapping_sub(eq_mask, 1u64)
+        }
+        if simd.bitmask(simd.eq(group, empty_v)) != 0u64 {
+            return NONE_IDX
+        }
+        step += 16u64
+        pos = (pos + step) & t.mask
+    }
+}
+
+fn run_hash_join_swar_kernel(inp: HashJoinInputs) -> Summary {
+    let build_n = list.len(inp.build_keys)
+    let delete_n = list.len(inp.delete_keys)
+    let reinsert_n = list.len(inp.reinsert_keys)
+    let probe_n = list.len(inp.probe_keys)
+    let total_rows = build_n + reinsert_n
+
+    let mut ht = swiss_new(64u64)
+    let mut stored_rows: List[Payload4] = list.with_capacity(total_rows)
+    let mut next_row: List[u32] = list.with_capacity(total_rows)
+
+    let mut inserted = 0u64
+    let mut updated = 0u64
+    let mut deleted = 0u64
+    let mut matched = 0u64
+    let mut acc_xor = 0u64
+    let mut acc_sum = 0u64
+    let mut rolling = 0xcbf29ce484222325u64
+
+    for i in 0u64 .. build_n {
+        let row_idx: u32 = int.truncate(i)
+        let k = inp.build_keys[i]
+        list.push(mut stored_rows, inp.build_rows[i])
+        let prev = swiss_upsert(mut ht, k, row_idx)
+        list.push(mut next_row, prev)
+        if prev == NONE_IDX {
+            inserted += 1u64
+        } else {
+            updated += 1u64
+        }
+    }
+
+    for i in 0u64 .. delete_n {
+        let k = inp.delete_keys[i]
+        let old_head = swiss_remove(mut ht, k)
+        if old_head != NONE_IDX {
+            deleted += 1u64
+            acc_xor ^= mix64(k ^ int.widen(old_head))
+        }
+    }
+
+    for i in 0u64 .. reinsert_n {
+        let row_idx: u32 = int.truncate(build_n + i)
+        let k = inp.reinsert_keys[i]
+        list.push(mut stored_rows, inp.reinsert_rows[i])
+        let prev = swiss_upsert(mut ht, k, row_idx)
+        list.push(mut next_row, prev)
+        if prev == NONE_IDX {
+            inserted += 1u64
+        } else {
+            updated += 1u64
+        }
+    }
+
+    for i in 0u64 .. probe_n {
+        let k = inp.probe_keys[i]
+        let w = inp.probe_weights[i]
+        let head = swiss_get(ht, k)
+        let mut cur = head
+        while cur != NONE_IDX {
+            let idx: u64 = int.widen(cur)
+            let r = stored_rows[idx]
+            let h = mix64(k ^ r.a ^ int.wrapping_mul(r.b, 3u64) ^ r.c ^ r.d ^ w)
+            acc_xor ^= h
+            acc_sum = int.wrapping_add(acc_sum, h)
+            rolling = mix64(rolling ^ h ^ matched)
+            matched += 1u64
+            cur = next_row[idx]
+        }
+    }
+
+    let live_keys = ht.len
+    let ops = build_n + delete_n + reinsert_n + probe_n
+    Summary(
+        mode: string.from("hash-join-swar"),
+        ops: ops,
+        matched: matched,
+        inserted: inserted,
+        updated: updated,
+        deleted: deleted,
+        scanned: matched,
+        compactions: 0u64,
+        live_keys: live_keys,
+        acc_xor: acc_xor,
+        acc_sum: acc_sum,
+        rolling: rolling,
+        kernel_ns: 0u64,
+    )
+}
+
+type OrderedIndexInputs {
+    init_keys: List[u64],
+    init_vals: List[Payload6],
+    get_keys: List[u64],
+    upd_keys: List[u64],
+    upd_vals: List[Payload6],
+    del_keys: List[u64],
+    reins_keys: List[u64],
+    reins_vals: List[Payload6],
+    range_los: List[u64],
+    range_his: List[u64]
+}
+
+fn gen_ordered_index_inputs(scale: Scale) -> OrderedIndexInputs {
+    let (init_n, get_n, upd_n, del_n, reins_n, range_n, range_width) = match scale {
+        Full => (
+            1048576u64,
+            524288u64,
+            262144u64,
+            262144u64,
+            131072u64,
+            16384u64,
+            0x0002db0000000000u64,
+        ),
+        Smoke => (16384u64, 8192u64, 4096u64, 4096u64, 2048u64, 256u64, 0x00b6c00000000000u64),
+    }
+    let mut init_keys: List[u64] = list.with_capacity(init_n)
+    let mut init_vals: List[Payload6] = list.with_capacity(init_n)
+    for i in 0u64 .. init_n {
+        let k = ordered_key_of(i)
+        list.push(mut init_keys, k)
+        list.push(mut init_vals, make_payload6(k, i))
+    }
+    let mut get_keys: List[u64] = list.with_capacity(get_n)
+    for i in 0u64 .. get_n {
+        let id = if (i & 3u64) != 3u64 {
+            mix64(0x4000u64 ^ i) % init_n
+        } else {
+            init_n + reins_n + i
+        }
+        list.push(mut get_keys, ordered_key_of(id))
+    }
+    let mut upd_keys: List[u64] = list.with_capacity(upd_n)
+    let mut upd_vals: List[Payload6] = list.with_capacity(upd_n)
+    for i in 0u64 .. upd_n {
+        let id = mix64(0x5000u64 ^ i) % init_n
+        let k = ordered_key_of(id)
+        list.push(mut upd_keys, k)
+        list.push(mut upd_vals, make_payload6(k, i + 0x90000000u64))
+    }
+    let mut del_keys: List[u64] = list.with_capacity(del_n)
+    for i in 0u64 .. del_n {
+        let id = i * 4u64 + (mix64(0x6000u64 ^ i) & 3u64)
+        list.push(mut del_keys, ordered_key_of(id))
+    }
+    let mut reins_keys: List[u64] = list.with_capacity(reins_n)
+    let mut reins_vals: List[Payload6] = list.with_capacity(reins_n)
+    for i in 0u64 .. reins_n {
+        let id = init_n + i
+        let k = ordered_key_of(id)
+        list.push(mut reins_keys, k)
+        list.push(mut reins_vals, make_payload6(k, i + 0xa0000000u64))
+    }
+    let mut range_los: List[u64] = list.with_capacity(range_n)
+    let mut range_his: List[u64] = list.with_capacity(range_n)
+    for i in 0u64 .. range_n {
+        let lo = mix64(0x7000u64 ^ i)
+        let hi = sat_add(lo, range_width)
+        list.push(mut range_los, lo)
+        list.push(mut range_his, hi)
+    }
+    OrderedIndexInputs(
+        init_keys: init_keys,
+        init_vals: init_vals,
+        get_keys: get_keys,
+        upd_keys: upd_keys,
+        upd_vals: upd_vals,
+        del_keys: del_keys,
+        reins_keys: reins_keys,
+        reins_vals: reins_vals,
+        range_los: range_los,
+        range_his: range_his,
+    )
+}
+
+fn run_ordered_index_kernel(inp: OrderedIndexInputs) -> Summary {
+    let init_n = list.len(inp.init_keys)
+    let get_n = list.len(inp.get_keys)
+    let upd_n = list.len(inp.upd_keys)
+    let del_n = list.len(inp.del_keys)
+    let reins_n = list.len(inp.reins_keys)
+    let range_n = list.len(inp.range_los)
+
+    let mut ids = 0u64
+    let mut tree: std.omap.OMap[u64, Payload6] = std.omap.new()
+
+    let mut inserted = 0u64
+    let mut updated = 0u64
+    let mut deleted = 0u64
+    let mut matched = 0u64
+    let mut scanned = 0u64
+    let mut acc_xor = 0u64
+    let mut acc_sum = 0u64
+    let mut rolling = 0xcbf29ce484222325u64
+
+    for i in 0u64 .. init_n {
+        let (
+            next_tree,
+            replaced,
+        ) = std.omap.insert_owned(mut ids, take tree, inp.init_keys[i], inp.init_vals[i])
+        tree = take next_tree
+        match replaced {
+            Some(_) => {
+                updated += 1u64
+            },
+            None => {
+                inserted += 1u64
+            },
+        }
+    }
+
+    for i in 0u64 .. get_n {
+        let k = inp.get_keys[i]
+        match std.omap.get(tree, k) {
+            Some(v) => {
+                let h = mix64(k ^ v.a ^ v.b ^ v.c ^ v.d ^ v.e ^ v.f)
+                acc_xor ^= h
+                acc_sum = int.wrapping_add(acc_sum, h)
+                rolling = mix64(rolling ^ h ^ matched)
+                matched += 1u64
+            },
+            None => (),
+        }
+    }
+
+    for i in 0u64 .. upd_n {
+        let k = inp.upd_keys[i]
+        let (next_tree, replaced) = std.omap.insert_owned(mut ids, take tree, k, inp.upd_vals[i])
+        tree = take next_tree
+        match replaced {
+            Some(old) => {
+                let ov = std.omap.replaced_value(old)
+                let h = mix64(k ^ ov.a ^ ov.b ^ ov.c ^ ov.d ^ ov.e ^ ov.f)
+                acc_xor ^= h
+                acc_sum = int.wrapping_add(acc_sum, h)
+                rolling = mix64(rolling ^ h ^ updated)
+                updated += 1u64
+            },
+            None => {
+                inserted += 1u64
+            },
+        }
+    }
+
+    for i in 0u64 .. del_n {
+        let k = inp.del_keys[i]
+        let before = std.omap.len(tree)
+        tree = std.omap.remove(mut ids, tree, k)
+        if std.omap.len(tree) < before {
+            deleted += 1u64
+        }
+    }
+
+    for i in 0u64 .. reins_n {
+        let (
+            next_tree,
+            replaced,
+        ) = std.omap.insert_owned(mut ids, take tree, inp.reins_keys[i], inp.reins_vals[i])
+        tree = take next_tree
+        match replaced {
+            Some(_) => {
+                updated += 1u64
+            },
+            None => {
+                inserted += 1u64
+            },
+        }
+    }
+
+    for i in 0u64 .. range_n {
+        let lo = inp.range_los[i]
+        let hi = inp.range_his[i]
+        let mut cur = std.omap.range(tree, Included(lo), Included(hi))
+        let mut prev_set = false
+        let mut prev_k = 0u64
+        while let Some((k, v)) = std.omap.next(mut cur) {
+            if prev_set && k <= prev_k {
+                acc_xor ^= 0xdeadbeefdeadbeefu64
+            }
+            prev_k = k
+            prev_set = true
+            let h = mix64(k ^ v.a ^ v.b ^ v.c ^ v.d ^ v.e ^ v.f)
+            acc_xor ^= h
+            acc_sum = int.wrapping_add(acc_sum, h)
+            rolling = mix64(rolling ^ h ^ scanned)
+            scanned += 1u64
+        }
+    }
+
+    let live_keys = std.omap.len(tree)
+    let ops = init_n + get_n + upd_n + del_n + reins_n + range_n
+    Summary(
+        mode: string.from("ordered-index-l3"),
+        ops: ops,
+        matched: matched,
+        inserted: inserted,
+        updated: updated,
+        deleted: deleted,
+        scanned: scanned,
+        compactions: 0u64,
+        live_keys: live_keys,
+        acc_xor: acc_xor,
+        acc_sum: acc_sum,
+        rolling: rolling,
+        kernel_ns: 0u64,
+    )
+}
+
+type SortedRun {
+    keys: List[u64],
+    vals: List[LsmVal],
+    fence_keys: List[u64],
+    min_key: u64,
+    max_key: u64
+}
+
+fn build_run(take keys: List[u64], take vals: List[LsmVal]) -> SortedRun {
+    let n = list.len(keys)
+    let mut fence_keys: List[u64] = list.with_capacity((n + FENCE_STRIDE - 1u64) / FENCE_STRIDE)
+    let mut i = 0u64
+    while i < n {
+        list.push(mut fence_keys, keys[i])
+        i += FENCE_STRIDE
+    }
+    let min_key = if n > 0u64 {
+        keys[0u64]
+    } else {
+        0u64
+    }
+    let max_key = if n > 0u64 {
+        keys[n - 1u64]
+    } else {
+        0u64
+    }
+    SortedRun(
+        keys: take keys,
+        vals: take vals,
+        fence_keys: take fence_keys,
+        min_key: min_key,
+        max_key: max_key,
+    )
+}
+
+fn run_lower_bound(r: SortedRun, target: u64) -> u64 noalloc {
+    let n = list.len(r.keys)
+    if n == 0u64 || target <= r.min_key {
+        return 0u64
+    }
+    if target > r.max_key {
+        return n
+    }
+    let fn_len = list.len(r.fence_keys)
+    let mut flo = 0u64
+    let mut fhi = fn_len
+    while flo < fhi {
+        let mid = flo + ((fhi - flo) >> 1u64)
+        if r.fence_keys[mid] < target {
+            flo = mid + 1u64
+        } else {
+            fhi = mid
+        }
+    }
+    let mut lo = if flo > 0u64 {
+        (flo - 1u64) * FENCE_STRIDE
+    } else {
+        0u64
+    }
+    let mut hi = lo + FENCE_STRIDE
+    if hi > n {
+        hi = n
+    }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        if r.keys[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn run_get(r: SortedRun, k: u64) -> Option[LsmVal] noalloc {
+    let n = list.len(r.keys)
+    if n == 0u64 || k < r.min_key || k > r.max_key {
+        return None
+    }
+    let idx = run_lower_bound(r, k)
+    if idx < n && r.keys[idx] == k {
+        Some(r.vals[idx])
+    } else {
+        None
+    }
+}
+
+fn merge_runs(runs: List[SortedRun], drop_tombstones: bool) -> SortedRun {
+    let k_runs = list.len(runs)
+    let mut total_est = 0u64
+    let mut pos: List[u64] = list.with_capacity(k_runs)
+    for r in runs {
+        total_est += list.len(r.keys)
+        list.push(mut pos, 0u64)
+    }
+    let mut out_keys: List[u64] = list.with_capacity(total_est)
+    let mut out_vals: List[LsmVal] = list.with_capacity(total_est)
+
+    loop {
+        let mut found = false
+        let mut min_k = 0u64
+        let mut best_run = 0u64
+        for ri in 0u64 .. k_runs {
+            let p = pos[ri]
+            if p < list.len(runs[ri].keys) {
+                let rk = runs[ri].keys[p]
+                if !found || rk < min_k {
+                    found = true
+                    min_k = rk
+                    best_run = ri
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        let chosen_val = runs[best_run].vals[pos[best_run]]
+        for ri in 0u64 .. k_runs {
+            let p = pos[ri]
+            if p < list.len(runs[ri].keys) && runs[ri].keys[p] == min_k {
+                pos[ri] = p + 1u64
+            }
+        }
+        match chosen_val {
+            Live(payload) => {
+                list.push(mut out_keys, min_k)
+                list.push(mut out_vals, Live(payload))
+            },
+            Tombstone => {
+                if !drop_tombstones {
+                    list.push(mut out_keys, min_k)
+                    list.push(mut out_vals, Tombstone)
+                }
+            },
+        }
+    }
+    build_run(take out_keys, take out_vals)
+}
+
+type LsmState {
+    ids: u64,
+    mem: std.omap.OMap[u64, LsmVal],
+    l0: List[SortedRun],
+    l1: List[SortedRun],
+    l2: Option[SortedRun],
+    l0_compact_at: u64,
+    l1_compact_at: u64,
+    compactions: u64
+}
+
+fn lsm_flush(mut s: LsmState) {
+    let n = std.omap.len(s.mem)
+    if n == 0u64 {
+        return
+    }
+    let mut keys: List[u64] = list.with_capacity(n)
+    let mut vals: List[LsmVal] = list.with_capacity(n)
+    let mut cur = std.omap.range(s.mem, Unbounded, Unbounded)
+    while let Some((k, v)) = std.omap.next(mut cur) {
+        list.push(mut keys, k)
+        list.push(mut vals, v)
+    }
+    s.mem = std.omap.new()
+    list.push(mut s.l0, build_run(take keys, take vals))
+
+    if list.len(s.l0) >= s.l0_compact_at {
+        let mut ordered: List[SortedRun] = list.with_capacity(list.len(s.l0))
+        while let Some(take r) = list.pop(mut s.l0) {
+            list.push(mut ordered, take r)
+        }
+        let merged = merge_runs(ordered, false)
+        list.push(mut s.l1, take merged)
+        s.compactions += 1u64
+    }
+
+    if list.len(s.l1) >= s.l1_compact_at {
+        let mut ordered: List[SortedRun] = list.with_capacity(list.len(s.l1) + 1u64)
+        while let Some(take r) = list.pop(mut s.l1) {
+            list.push(mut ordered, take r)
+        }
+        match replace(mut s.l2, None) {
+            Some(take r) => list.push(mut ordered, take r),
+            None => (),
+        }
+        let merged = merge_runs(ordered, true)
+        s.l2 = Some(take merged)
+        s.compactions += 1u64
+    }
+}
+
+fn lsm_compact_all(mut s: LsmState) {
+    if std.omap.len(s.mem) > 0u64 {
+        let n = std.omap.len(s.mem)
+        let mut keys: List[u64] = list.with_capacity(n)
+        let mut vals: List[LsmVal] = list.with_capacity(n)
+        let mut cur = std.omap.range(s.mem, Unbounded, Unbounded)
+        while let Some((k, v)) = std.omap.next(mut cur) {
+            list.push(mut keys, k)
+            list.push(mut vals, v)
+        }
+        s.mem = std.omap.new()
+        list.push(mut s.l0, build_run(take keys, take vals))
+    }
+    if list.is_empty(s.l0) && list.is_empty(s.l1) {
+        return
+    }
+    let mut ordered: List[SortedRun] = list.with_capacity(list.len(s.l0) + list.len(s.l1) + 1u64)
+    while let Some(take r) = list.pop(mut s.l0) {
+        list.push(mut ordered, take r)
+    }
+    while let Some(take r) = list.pop(mut s.l1) {
+        list.push(mut ordered, take r)
+    }
+    match replace(mut s.l2, None) {
+        Some(take r) => list.push(mut ordered, take r),
+        None => (),
+    }
+    let merged = merge_runs(ordered, true)
+    s.l2 = Some(take merged)
+    s.compactions += 1u64
+}
+
+fn lsm_get(s: LsmState, k: u64) -> Option[Payload6] {
+    match std.omap.get(s.mem, k) {
+        Some(v) => match v {
+            Live(p) => return Some(p),
+            Tombstone => return None,
+        },
+        None => (),
+    }
+    let mut i0 = list.len(s.l0)
+    while i0 > 0u64 {
+        i0 -= 1u64
+        match run_get(s.l0[i0], k) {
+            Some(v) => match v {
+                Live(p) => return Some(p),
+                Tombstone => return None,
+            },
+            None => (),
+        }
+    }
+    let mut i1 = list.len(s.l1)
+    while i1 > 0u64 {
+        i1 -= 1u64
+        match run_get(s.l1[i1], k) {
+            Some(v) => match v {
+                Live(p) => return Some(p),
+                Tombstone => return None,
+            },
+            None => (),
+        }
+    }
+    match s.l2 {
+        Some(r) => match run_get(r, k) {
+            Some(v) => match v {
+                Live(p) => Some(p),
+                Tombstone => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+type StreamSlice {
+    keys: List[u64],
+    vals: List[LsmVal],
+    pos: u64
+}
+
+fn push_run_slice(mut streams: List[StreamSlice], r: SortedRun, lo: u64, hi: u64) {
+    let n = list.len(r.keys)
+    if n == 0u64 || hi < r.min_key || lo > r.max_key {
+        return
+    }
+    let start = run_lower_bound(r, lo)
+    let mut keys: List[u64] = list.new()
+    let mut vals: List[LsmVal] = list.new()
+    let mut idx = start
+    while idx < n && r.keys[idx] <= hi {
+        list.push(mut keys, r.keys[idx])
+        list.push(mut vals, r.vals[idx])
+        idx += 1u64
+    }
+    if !list.is_empty(keys) {
+        list.push(mut streams, StreamSlice(keys: take keys, vals: take vals, pos: 0u64))
+    }
+}
+
+fn lsm_scan(
+    s: LsmState,
+    lo: u64,
+    hi: u64,
+    mut acc_xor: u64,
+    mut acc_sum: u64,
+    mut rolling: u64,
+    mut scanned: u64,
+) {
+    let mut streams: List[StreamSlice] = list.with_capacity(10u64)
+    if std.omap.len(s.mem) > 0u64 {
+        let mut mkeys: List[u64] = list.new()
+        let mut mvals: List[LsmVal] = list.new()
+        let mut cur = std.omap.range(s.mem, Included(lo), Included(hi))
+        while let Some((k, v)) = std.omap.next(mut cur) {
+            list.push(mut mkeys, k)
+            list.push(mut mvals, v)
+        }
+        if !list.is_empty(mkeys) {
+            list.push(mut streams, StreamSlice(keys: take mkeys, vals: take mvals, pos: 0u64))
+        }
+    }
+    let mut i0 = list.len(s.l0)
+    while i0 > 0u64 {
+        i0 -= 1u64
+        push_run_slice(mut streams, s.l0[i0], lo, hi)
+    }
+    let mut i1 = list.len(s.l1)
+    while i1 > 0u64 {
+        i1 -= 1u64
+        push_run_slice(mut streams, s.l1[i1], lo, hi)
+    }
+    match s.l2 {
+        Some(r) => push_run_slice(mut streams, r, lo, hi),
+        None => (),
+    }
+    let n_streams = list.len(streams)
+    if n_streams == 0u64 {
+        return
+    }
+    loop {
+        let mut found = false
+        let mut min_k = 0u64
+        let mut best_si = 0u64
+        for si in 0u64 .. n_streams {
+            let p = streams[si].pos
+            if p < list.len(streams[si].keys) {
+                let sk = streams[si].keys[p]
+                if !found || sk < min_k {
+                    found = true
+                    min_k = sk
+                    best_si = si
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        let chosen = streams[best_si].vals[streams[best_si].pos]
+        for si in 0u64 .. n_streams {
+            let p = streams[si].pos
+            if p < list.len(streams[si].keys) && streams[si].keys[p] == min_k {
+                streams[si].pos = p + 1u64
+            }
+        }
+        match chosen {
+            Live(v) => {
+                let h = mix64(min_k ^ v.a ^ v.b ^ v.c ^ v.d ^ v.e ^ v.f)
+                acc_xor ^= h
+                acc_sum = int.wrapping_add(acc_sum, h)
+                rolling = mix64(rolling ^ h ^ scanned)
+                scanned += 1u64
+            },
+            Tombstone => (),
+        }
+    }
+}
+
+type LsmInputs {
+    epochs: u64,
+    writes_per_epoch: u64,
+    mem_limit: u64,
+    l0_compact_at: u64,
+    l1_compact_at: u64,
+    lookups_per_epoch: u64,
+    scans_per_epoch: u64,
+    write_keys: List[u64],
+    write_is_del: List[u8],
+    write_vals: List[Payload6],
+    lookup_keys: List[u64],
+    scan_los: List[u64],
+    scan_his: List[u64]
+}
+
+fn gen_lsm_inputs(scale: Scale) -> LsmInputs {
+    let (
+        epochs,
+        writes_per_epoch,
+        mem_limit,
+        l0_compact_at,
+        l1_compact_at,
+        lookups_per_epoch,
+        scans_per_epoch,
+        key_space,
+        range_width,
+    ) = match scale {
+        Full => (
+            48u64,
+            32768u64,
+            32768u64,
+            4u64,
+            4u64,
+            8192u64,
+            256u64,
+            1310720u64,
+            0x0002800000000000u64,
+        ),
+        Smoke => (
+            12u64,
+            1024u64,
+            1024u64,
+            4u64,
+            3u64,
+            256u64,
+            32u64,
+            8192u64,
+            0x0180000000000000u64,
+        ),
+    }
+    let total_writes = epochs * writes_per_epoch
+    let total_lookups = epochs * lookups_per_epoch
+    let total_scans = epochs * scans_per_epoch
+
+    let mut write_keys: List[u64] = list.with_capacity(total_writes)
+    let mut write_is_del: List[u8] = list.with_capacity(total_writes)
+    let mut write_vals: List[Payload6] = list.with_capacity(total_writes)
+    for i in 0u64 .. total_writes {
+        let r = mix64(0x80000001u64 ^ i)
+        let is_del: u8 = if (i & 3u64) == 3u64 {
+            1u8
+        } else {
+            0u8
+        }
+        let id = r % key_space
+        let k = ordered_key_of(id)
+        list.push(mut write_keys, k)
+        list.push(mut write_is_del, is_del)
+        list.push(mut write_vals, make_payload6(k, i + 0x55550000u64))
+    }
+
+    let mut lookup_keys: List[u64] = list.with_capacity(total_lookups)
+    for i in 0u64 .. total_lookups {
+        let r = mix64(0x90000002u64 ^ i)
+        let id = if (i & 3u64) != 3u64 {
+            r % key_space
+        } else {
+            key_space + i
+        }
+        list.push(mut lookup_keys, ordered_key_of(id))
+    }
+
+    let mut scan_los: List[u64] = list.with_capacity(total_scans)
+    let mut scan_his: List[u64] = list.with_capacity(total_scans)
+    for i in 0u64 .. total_scans {
+        let lo = mix64(0xa0000003u64 ^ i)
+        let hi = sat_add(lo, range_width)
+        list.push(mut scan_los, lo)
+        list.push(mut scan_his, hi)
+    }
+
+    LsmInputs(
+        epochs: epochs,
+        writes_per_epoch: writes_per_epoch,
+        mem_limit: mem_limit,
+        l0_compact_at: l0_compact_at,
+        l1_compact_at: l1_compact_at,
+        lookups_per_epoch: lookups_per_epoch,
+        scans_per_epoch: scans_per_epoch,
+        write_keys: write_keys,
+        write_is_del: write_is_del,
+        write_vals: write_vals,
+        lookup_keys: lookup_keys,
+        scan_los: scan_los,
+        scan_his: scan_his,
+    )
+}
+
+fn run_lsm_btree_kernel(inp: LsmInputs) -> Summary {
+    let mut state = LsmState(
+        ids: 0u64,
+        mem: std.omap.new(),
+        l0: list.new(),
+        l1: list.new(),
+        l2: None,
+        l0_compact_at: inp.l0_compact_at,
+        l1_compact_at: inp.l1_compact_at,
+        compactions: 0u64,
+    )
+
+    let mut inserted = 0u64
+    let mut updated = 0u64
+    let mut deleted = 0u64
+    let mut matched = 0u64
+    let mut scanned = 0u64
+    let mut acc_xor = 0u64
+    let mut acc_sum = 0u64
+    let mut rolling = 0xcbf29ce484222325u64
+
+    let mut w_off = 0u64
+    let mut l_off = 0u64
+    let mut s_off = 0u64
+
+    for _ in 0u64 .. inp.epochs {
+        for _ in 0u64 .. inp.writes_per_epoch {
+            let k = inp.write_keys[w_off]
+            if inp.write_is_del[w_off] != 0u8 {
+                let cur_mem = replace(mut state.mem, std.omap.new())
+                let (next_mem, _) = std.omap.insert_owned(mut state.ids, take cur_mem, k, Tombstone)
+                state.mem = take next_mem
+                deleted += 1u64
+            } else {
+                let cur_mem = replace(mut state.mem, std.omap.new())
+                let (
+                    next_mem,
+                    replaced,
+                ) = std.omap.insert_owned(
+                    mut state.ids,
+                    take cur_mem,
+                    k,
+                    Live(inp.write_vals[w_off]),
+                )
+                state.mem = take next_mem
+                match replaced {
+                    Some(_) => {
+                        updated += 1u64
+                    },
+                    None => {
+                        inserted += 1u64
+                    },
+                }
+            }
+            w_off += 1u64
+            if std.omap.len(state.mem) >= inp.mem_limit {
+                lsm_flush(mut state)
+            }
+        }
+        lsm_flush(mut state)
+
+        for _ in 0u64 .. inp.lookups_per_epoch {
+            let k = inp.lookup_keys[l_off]
+            l_off += 1u64
+            match lsm_get(state, k) {
+                Some(v) => {
+                    let h = mix64(k ^ v.a ^ v.b ^ v.c ^ v.d ^ v.e ^ v.f)
+                    acc_xor ^= h
+                    acc_sum = int.wrapping_add(acc_sum, h)
+                    rolling = mix64(rolling ^ h ^ matched)
+                    matched += 1u64
+                },
+                None => (),
+            }
+        }
+
+        for _ in 0u64 .. inp.scans_per_epoch {
+            let lo = inp.scan_los[s_off]
+            let hi = inp.scan_his[s_off]
+            s_off += 1u64
+            lsm_scan(state, lo, hi, mut acc_xor, mut acc_sum, mut rolling, mut scanned)
+        }
+    }
+
+    lsm_compact_all(mut state)
+    let live_keys = match state.l2 {
+        Some(r) => list.len(r.keys),
+        None => 0u64,
+    }
+    let ops = w_off + l_off + s_off
+    Summary(
+        mode: string.from("lsm-btree-l3"),
+        ops: ops,
+        matched: matched,
+        inserted: inserted,
+        updated: updated,
+        deleted: deleted,
+        scanned: scanned,
+        compactions: state.compactions,
+        live_keys: live_keys,
+        acc_xor: acc_xor,
+        acc_sum: acc_sum,
+        rolling: rolling,
+        kernel_ns: 0u64,
+    )
+}
+
+pub fn run_mode(mode: Mode, scale: Scale) -> Summary {
+    match mode {
+        HashJoinStd => run_hash_join_std_kernel(gen_hash_join_inputs(scale)),
+        HashJoinSwar => run_hash_join_swar_kernel(gen_hash_join_inputs(scale)),
+        OrderedIndexL3 => run_ordered_index_kernel(gen_ordered_index_inputs(scale)),
+        LsmBtreeL3 => run_lsm_btree_kernel(gen_lsm_inputs(scale)),
+    }
+}
+
+pub fn parse_mode(s: String) -> Option[Mode] {
+    match s {
+        "hash-join-std" => Some(HashJoinStd),
+        "hash-join-swar" => Some(HashJoinSwar),
+        "ordered-index-l3" => Some(OrderedIndexL3),
+        "lsm-btree-l3" => Some(LsmBtreeL3),
+        _ => None,
+    }
+}
+
+pub fn parse_scale(s: String) -> Option[Scale] {
+    match s {
+        "full" => Some(Full),
+        "smoke" => Some(Smoke),
+        _ => None,
+    }
+}
+
+pub fn split_args(raw: List[String]) -> Result[(List[String], Option[(String, String)]), String] {
+    let mut pos: List[String] = list.new()
+    let mut fifo: Option[(String, String)] = None
+    let mut i = 0u64
+    let n = list.len(raw)
+    while i < n {
+        if raw[i] == "--perf-fifo" {
+            if i + 2u64 >= n {
+                return Error("--perf-fifo requires <ctl> <ack>")
+            }
+            fifo = Some((clone(raw[i + 1u64]), clone(raw[i + 2u64])))
+            i += 3u64
+        } else {
+            list.push(mut pos, clone(raw[i]))
+            i += 1u64
+        }
+    }
+    Ok((pos, fifo))
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let mut raw: List[String] = list.new()
+    let mut idx = 0u64
+    while let Some(w) = args.get(argv, idx) {
+        list.push(mut raw, clone(w))
+        idx += 1u64
+    }
+    let Ok((pos, perf_fifo)) = split_args(raw) else {
+        return Error(Exit(status: USAGE))
+    }
+    if list.is_empty(pos) {
+        return Error(Exit(status: USAGE))
+    }
+    let Some(mode) = parse_mode(clone(pos[0u64])) else {
+        return Error(Exit(status: USAGE))
+    }
+    let scale = if list.len(pos) >= 2u64 {
+        let Some(sc) = parse_scale(clone(pos[1u64])) else {
+            return Error(Exit(status: USAGE))
+        }
+        sc
+    } else {
+        Full
+    }
+
+    let active_fifo = perf_fifo_ready(d, perf_fifo)
+
+    let mut summary = match mode {
+        HashJoinStd => {
+            let inp = gen_hash_join_inputs(scale)
+            match active_fifo {
+                Some((ctl, ack)) => {
+                    perf_toggle(d, clone(ctl), clone(ack), string.from("enable\n"))
+                        ?=> |_| Exit(status: FAILED)
+                },
+                None => (),
+            }
+            let start = host.mono_ns(c)
+            let mut s = run_hash_join_std_kernel(inp)
+            let ns = host.mono_ns(c) - start
+            match active_fifo {
+                Some((ctl, ack)) => {
+                    perf_toggle(d, clone(ctl), clone(ack), string.from("disable\n"))
+                        ?=> |_| Exit(status: FAILED)
+                },
+                None => (),
+            }
+            s.kernel_ns = ns
+            s
+        },
+        HashJoinSwar => {
+            let inp = gen_hash_join_inputs(scale)
+            match active_fifo {
+                Some((ctl, ack)) => {
+                    perf_toggle(d, clone(ctl), clone(ack), string.from("enable\n"))
+                        ?=> |_| Exit(status: FAILED)
+                },
+                None => (),
+            }
+            let start = host.mono_ns(c)
+            let mut s = run_hash_join_swar_kernel(inp)
+            let ns = host.mono_ns(c) - start
+            match active_fifo {
+                Some((ctl, ack)) => {
+                    perf_toggle(d, clone(ctl), clone(ack), string.from("disable\n"))
+                        ?=> |_| Exit(status: FAILED)
+                },
+                None => (),
+            }
+            s.kernel_ns = ns
+            s
+        },
+        OrderedIndexL3 => {
+            let inp = gen_ordered_index_inputs(scale)
+            match active_fifo {
+                Some((ctl, ack)) => {
+                    perf_toggle(d, clone(ctl), clone(ack), string.from("enable\n"))
+                        ?=> |_| Exit(status: FAILED)
+                },
+                None => (),
+            }
+            let start = host.mono_ns(c)
+            let mut s = run_ordered_index_kernel(inp)
+            let ns = host.mono_ns(c) - start
+            match active_fifo {
+                Some((ctl, ack)) => {
+                    perf_toggle(d, clone(ctl), clone(ack), string.from("disable\n"))
+                        ?=> |_| Exit(status: FAILED)
+                },
+                None => (),
+            }
+            s.kernel_ns = ns
+            s
+        },
+        LsmBtreeL3 => {
+            let inp = gen_lsm_inputs(scale)
+            match active_fifo {
+                Some((ctl, ack)) => {
+                    perf_toggle(d, clone(ctl), clone(ack), string.from("enable\n"))
+                        ?=> |_| Exit(status: FAILED)
+                },
+                None => (),
+            }
+            let start = host.mono_ns(c)
+            let mut s = run_lsm_btree_kernel(inp)
+            let ns = host.mono_ns(c) - start
+            match active_fifo {
+                Some((ctl, ack)) => {
+                    perf_toggle(d, clone(ctl), clone(ack), string.from("disable\n"))
+                        ?=> |_| Exit(status: FAILED)
+                },
+                None => (),
+            }
+            s.kernel_ns = ns
+            s
+        },
+    }
+
+    let sha = summary_sha256(summary)
+    let rolling = summary.rolling
+    stdout.write(
+        out, "{\"mode\":\"\(summary.mode)\",\"ops\":\(summary.ops),\"matched\":\(summary.matched),\"inserted\":\(summary.inserted),\"updated\":\(summary.updated),\"deleted\":\(summary.deleted),\"scanned\":\(summary.scanned),\"compactions\":\(summary.compactions),\"live_keys\":\(summary.live_keys),\"digest\":\"\(rolling:016x)\",\"sha256\":\"\(sha)\",\"kernel_ns\":\(summary.kernel_ns)}\n",
+    )
+        ?=> |_| Exit(status: FAILED)
+    Ok(())
+}
