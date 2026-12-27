@@ -752,3 +752,119 @@ fn automatic_streamed_place_starts_with_default_workspace(
     let _ = s3.bucket.finish(take bucket)
     take outcome
 }
+
+fn kept_journal_echo(take socket: Socket) waits {
+    let (take input, take output) = net.split(take socket)
+    let mut r = take input
+    let mut w = take output
+    while let Some(take frame) = read_frame(mut r, 64u64, Never) {
+        if !send_frame(mut w, frame, 64u64, Never) {
+            return
+        }
+    }
+}
+
+fn kept_journal_done(_seed: u64) {}
+
+// A seat whose Store is the directory in `cache` and whose journal relay answers
+// each frame on the control socket.
+fn kept_journal_open(
+    take tuning: SeatTuning,
+    take journal: SeatJournal,
+    _options: store.Opening,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    _managed_auth: bool,
+) -> OpenedSeat waits {
+    let SeatTuning(cache: Some((dir, _, _)), ..) = take tuning else {
+        return Error(Start(NoSeat))
+    }
+    let SeatJournal(control: Some(take control), ..) = take journal else {
+        return Error(Start(NoSeat))
+    }
+    let db = store.open(tasks, dir, clock, random, triggers.law_options()) ?=> backing_store_error
+    let relay = JournalSlotRelay(
+        frames: task.spawn(tasks, bytes 16384u64, take control, kept_journal_echo),
+        reports: task.spawn(tasks, bytes 4096u64, 0u64, kept_journal_done),
+        acks: task.spawn(tasks, bytes 4096u64, 0u64, kept_journal_done),
+        signs: task.spawn(tasks, bytes 4096u64, 0u64, kept_journal_done),
+    )
+    Ok((take db, Some(take relay)))
+}
+
+@test
+fn store_control_keeps_its_journal_while_the_store_is_open(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    network: Net,
+) -> Result[(), String] waits {
+    let dir = triggers.law_directory(d)
+    let n_place = 1048576u64
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, triggers.law_options()))
+    let _ = result
+        .unwrap(head_prepare(
+        mut db,
+        Install(fate.none()),
+        true,
+        fate_law_r1,
+        trigger_law_schema,
+        n_place,
+        tasks,
+    ))
+    let activation = result.unwrap(activation_version(db))
+    let record = option.unwrap(result.unwrap(release_record(db, activation)))
+    let claim = store.ClaimAuth(
+        attempt: store.AttemptId(lo: 2, hi: 3),
+        mode: Permit(store.Claim(epoch: 1, holder: store.HolderId(hi: 3, lo: 8)), None),
+    )
+    let selected = StoreControl(
+        activation,
+        store_id: store.identity_words(db),
+        binding: clone(record.binding),
+        n_place,
+        witness: None,
+        claim: sim_release_bytes(std.codec.of(), claim),
+        horizon: list.new(),
+        recipe: None,
+        opening_recipe: None,
+        opening_generation: [0; 32],
+    )
+    result.unwrap(store.close(take db))
+    let (take child, take host_side) = slot_law_pair(network, clock)
+    let mut tuning = group_seat_tuning()
+    tuning.cache = Some((dir, 0u64, 0u64))
+    let journal = SeatJournal(frames: None, control: Some(take child), object: None)
+    let backing = Backing(
+        source: Seat(
+            take tuning,
+            Inherited(kept_journal_open, take journal, select_streamed_seat, None),
+        ),
+        share: None,
+        settle_for_fork: None,
+    )
+    let (
+        control,
+        to,
+        from,
+    ) = control_law_start(tasks, 50331648u64, take backing, d, clock, random, selected, false)
+    let opened = result.unwrap(channel.receive(from))
+    if let PlaceRefused(take why) = opened {
+        return Error("Store control refused the seated Store: \(why)")
+    }
+    let PlaceOpened(_) = opened else {
+        return Error("Store control did not open the seated Store")
+    }
+    let (take input, take output) = net.split(take host_side)
+    let mut r = take input
+    let mut w = take output
+    let due = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    if !send_frame(mut w, b"open", 64u64, due) || read_frame(mut r, 64u64, due) != Some(b"open") {
+        return Error("the journal ended while Store control held the Store open")
+    }
+    drop(take to)
+    result.unwrap(result.unwrap(task.join(take control)))
+    Ok(())
+}
