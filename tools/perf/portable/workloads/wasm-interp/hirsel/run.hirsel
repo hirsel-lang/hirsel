@@ -1,5 +1,37 @@
 fn slot(base: u64, index: u64) -> u64 {
-    int.wrapping_add(base, index)
+    int.wrapping_add(base, index) & 8191
+}
+
+fn x(base: u64, w: u64) -> u64 {
+    slot(base, w >> 8)
+}
+
+fn y(base: u64, w: u64) -> u64 {
+    slot(base, w >> 22)
+}
+
+fn z(base: u64, w: u64) -> u64 {
+    slot(base, w >> 36)
+}
+
+fn imm(w: u64) -> i64 {
+    signed64(w) >> 36
+}
+
+fn wide(w: u64) -> u64 {
+    int.truncate(imm(w))
+}
+
+fn small(w: u64) -> u32 {
+    int.truncate(imm(w))
+}
+
+fn near(w: u64) -> u64 {
+    (w >> 22) & 16383
+}
+
+fn signed_near(w: u64) -> i64 {
+    signed64(w << 28) >> 50
 }
 
 type Caller: plain {
@@ -7,14 +39,20 @@ type Caller: plain {
     base: u64,
 }
 
+type Machine: plain {
+    pc: u64,
+    base: u64,
+    depth: u64,
+    count: u64,
+    result: u64,
+}
+
 fn execute(
-    code: List[Op],
+    code: List[u64],
     funcs: List[Function],
     init: List[u64],
-    types: List[Signature],
     table: List[u64],
-    labels: List[Target],
-    cases: List[u64],
+    pool: List[u64],
     mut globals: List[u64],
     mut memory: Bytes,
     mut s: Inline[u64, 8192],
@@ -22,837 +60,1065 @@ fn execute(
     entry: u64,
     arg: u64,
 ) -> Result[(u64, u64), String] {
-    let mut pc = funcs[entry].pc
-    let mut base = 0u64
-    let mut count = 0u64
-    let mut depth = 0u64
-    s[0] = arg
     let first = funcs[entry]
+    let mut m = Machine(pc: first.pc, base: 0, depth: 0, count: 0, result: 0)
+    s[0] = arg
     for i in first.start .. first.end {
-        s[1 + (i - first.start)] = init[i]
+        s[first.params + (i - first.start)] = init[i]
     }
     loop {
-        let o = code[pc]
-        let d = slot(base, o.slot)
-        let v = match o.tag {
-            0 => return Error("unreachable"),
+        match interpret(
+            code,
+            funcs,
+            init,
+            table,
+            pool,
+            mut globals,
+            mut memory,
+            mut s,
+            mut callers,
+            mut m,
+        ) {
+            0 => return Ok((m.result, m.count)),
+            1 => {
+                let w = code[m.pc]
+                s[x(m.base, w)] = convert(w & 255, s[y(m.base, w)])?
+                m.pc += 1
+            },
+            2 => return Error("unreachable"),
+            3 => return Error("memory bounds"),
+            4 => return Error("division by zero"),
+            5 => return Error("division overflow"),
+            6 => return Error("stack exhaustion"),
+            7 => return Error("unbound table entry"),
+            8 => return Error("indirect signature"),
+            _ => return Error("invalid internal operation"),
+        }
+    }
+}
+
+fn convert(tag: u64, a: u64) -> Result[u64, String] {
+    Ok(
+        match tag {
+            141 => int.widen(float.to_bits32(float.ceil(as_float(a)))),
+            142 => int.widen(float.to_bits32(float.floor(as_float(a)))),
+            143 => int.widen(float.to_bits32(float.trunc(as_float(a)))),
+            144 => int.widen(float.to_bits32(float.round_even(as_float(a)))),
+            145 => int.widen(float.to_bits32(float.sqrt(as_float(a)))),
+            155 => float.to_bits64(float.ceil(float.from_bits64(a))),
+            156 => float.to_bits64(float.floor(float.from_bits64(a))),
+            157 => float.to_bits64(float.trunc(float.from_bits64(a))),
+            158 => float.to_bits64(float.round_even(float.from_bits64(a))),
+            159 => float.to_bits64(float.sqrt(float.from_bits64(a))),
+            168 => trunc_float(0, a)?,
+            169 => trunc_float(1, a)?,
+            170 => trunc_float(2, a)?,
+            171 => trunc_float(3, a)?,
+            174 => trunc_float(4, a)?,
+            175 => trunc_float(5, a)?,
+            176 => trunc_float(6, a)?,
+            177 => trunc_float(7, a)?,
+            _ => return Error("invalid internal operation"),
+        },
+    )
+}
+
+/// Runs until the program ends (0), an operation needs `convert` (1) or it traps. Nothing here calls
+/// a function that comes back, so the loop's state stays in registers.
+fn interpret(
+    code: List[u64],
+    funcs: List[Function],
+    init: List[u64],
+    table: List[u64],
+    pool: List[u64],
+    mut globals: List[u64],
+    mut memory: Bytes,
+    mut s: Inline[u64, 8192],
+    mut callers: Inline[Caller, 1024],
+    mut m: Machine,
+) -> u64 {
+    let limit = list.len(memory)
+    let ops = list.slice(code, 0, list.len(code))
+    let mut pc = m.pc
+    let mut base = m.base
+    let mut depth = m.depth
+    let mut count = m.count
+    loop {
+        let w = ops[pc]
+        let v = match w & 255 {
+            0 => return 2,
+            1 => {
+                count += 1
+                pc += 1
+                continue
+            },
+            3 | 14 => {
+                let cases = w >> 36
+                let bound = pool[cases]
+                let i = s[x(base, w)]
+                let entry = pool[
+                    cases
+                        + 1
+                        + if i < bound {
+                            i
+                        } else {
+                            bound
+                        }
+                ]
+                if w & 255 == 3 {
+                    s[slot(base, entry >> 32)] = s[y(base, w)]
+                }
+                pc = entry & 0xffffffff
+                continue
+            },
             4 => {
-                if s[d] == 0 {
-                    pc = o.a
+                if s[x(base, w)] == 0 {
+                    pc = w >> 36
                     continue
                 }
                 pc += 1
                 continue
             },
             5 => {
-                pc = o.a
+                pc = w >> 36
                 continue
             },
-            12 | 13 | 14 => {
-                if o.tag == 13 && s[d] == 0 {
-                    pc += 1
+            13 => {
+                if s[x(base, w)] != 0 {
+                    pc = w >> 36
                     continue
                 }
-                let mut label = o.a
-                if o.tag == 14 {
-                    let bound: u64 = o.b
-                    label = cases[
-                        o.a
-                            + if s[d] < bound {
-                                s[d]
-                            } else {
-                                bound
-                            }
-                    ]
-                }
-                let target = labels[label]
-                if target.result != 64 {
-                    s[base + target.slot] = s[d - 1]
-                }
-                pc = target.pc
+                pc += 1
                 continue
             },
-            15 => {
-                if o.a != 0 {
-                    s[base] = s[d]
-                }
+            15 | 18 => {
+                let v = s[x(base, w)]
                 if depth == 0 {
-                    return Ok((s[0], count))
+                    m.result = v
+                    m.count = count
+                    return 0
                 }
                 depth -= 1
                 let frame = callers[depth]
                 base = frame.base
                 pc = frame.pc
+                if w & 255 == 15 {
+                    s[x(base, ops[pc])] = v
+                }
+                pc += 1
                 continue
             },
             16 | 17 => {
-                let mut f = o.a
-                let args: u64 = o.b
-                if o.tag == 17 {
-                    let i = s[d + args]
+                let mut f = w >> 36
+                if w & 255 == 17 {
+                    let i = s[slot(base, w >> 50)]
                     if i >= list.len(table) || table[i] == 0 {
-                        return Error("unbound table entry")
+                        return 7
                     }
+                    let kind = f & 16383
                     f = table[i] - 1
-                    let t = funcs[f].signature
-                    if t != o.a && types[t] != types[o.a] {
-                        return Error("indirect signature")
+                    if funcs[f].signature != kind {
+                        return 8
                     }
                 }
-                let fnc = funcs[f]
-                if d + fnc.frame > 8192 || depth >= 1024 {
-                    return Error("stack exhaustion")
+                let callee = funcs[f]
+                let d = base + (w >> 22 & 16383)
+                if d + callee.frame > 8192 || depth >= 1024 {
+                    return 6
                 }
-                callers[depth] = Caller(pc: pc + 1, base: base)
+                callers[depth] = Caller(pc: pc, base: base)
                 depth += 1
                 base = d
-                pc = fnc.pc
-                if fnc.end > fnc.start {
-                    for i in fnc.start .. fnc.end {
-                        s[base + args + (i - fnc.start)] = init[i]
-                    }
+                pc = callee.pc
+                for i in callee.start .. callee.end {
+                    s[slot(base, callee.params + (i - callee.start))] = init[i]
                 }
                 continue
             },
             27 => {
-                if s[d + 2] == 0 {
-                    s[d] = s[d + 1]
+                if s[slot(base, w >> 50)] != 0 {
+                    s[y(base, w)]
+                } else {
+                    s[z(base, w)]
                 }
-                pc += 1
-                continue
             },
             32 => {
-                s[slot(base, o.a)]
-            },
-            33 | 34 => {
-                s[slot(base, o.a)] = s[d]
-                pc += 1
-                continue
+                s[y(base, w)]
             },
             35 => {
-                globals[o.a]
+                globals[w >> 36]
             },
             36 => {
-                globals[o.a] = s[d]
+                globals[w >> 36] = s[y(base, w)]
                 pc += 1
                 continue
             },
             40 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 4 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[y(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 4 > limit {
+                    return 3
                 }
                 int.widen(list.word_le::[u32](memory, at))
             },
             41 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 8 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                list.word_le::[u64](memory, at)
-            },
-            42 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 4 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                int.widen(list.word_le::[u32](memory, at))
-            },
-            43 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 8 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[y(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 8 > limit {
+                    return 3
                 }
                 list.word_le::[u64](memory, at)
             },
             44 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 1 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[y(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 1 > limit {
+                    return 3
                 }
-                extend(int.widen(memory[at]), 8, 32)
+                sign8(memory[at]) & 0xffffffff
             },
             45 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 1 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[y(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 1 > limit {
+                    return 3
                 }
                 int.widen(memory[at])
             },
             46 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 2 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[y(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 2 > limit {
+                    return 3
                 }
-                extend(int.widen(list.word_le::[u16](memory, at)), 16, 32)
+                sign16(list.word_le::[u16](memory, at)) & 0xffffffff
             },
             47 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 2 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[y(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 2 > limit {
+                    return 3
                 }
                 int.widen(list.word_le::[u16](memory, at))
             },
             48 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 1 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[y(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 1 > limit {
+                    return 3
                 }
-                extend(int.widen(memory[at]), 8, 64)
-            },
-            49 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 1 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                int.widen(memory[at])
+                sign8(memory[at])
             },
             50 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 2 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[y(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 2 > limit {
+                    return 3
                 }
-                extend(int.widen(list.word_le::[u16](memory, at)), 16, 64)
-            },
-            51 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 2 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                int.widen(list.word_le::[u16](memory, at))
+                sign16(list.word_le::[u16](memory, at))
             },
             52 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 4 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[y(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 4 > limit {
+                    return 3
                 }
-                extend(int.widen(list.word_le::[u32](memory, at)), 32, 64)
-            },
-            53 => {
-                let at = s[slot(base, o.b)] + o.a
-                if at + 4 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                int.widen(list.word_le::[u32](memory, at))
+                sign32(list.word_le::[u32](memory, at))
             },
             54 => {
-                let at = s[d] + o.a
-                if at + 4 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[x(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 4 > limit {
+                    return 3
                 }
-                list.set_word_le::[u32](mut memory, at, int.truncate(s[slot(base, o.b)]))
+                list.set_word_le::[u32](mut memory, at, int.truncate(s[y(base, w)]))
                 pc += 1
                 continue
             },
             55 => {
-                let at = s[d] + o.a
-                if at + 8 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[x(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 8 > limit {
+                    return 3
                 }
-                list.set_word_le::[u64](mut memory, at, s[slot(base, o.b)])
-                pc += 1
-                continue
-            },
-            56 => {
-                let at = s[d] + o.a
-                if at + 4 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                list.set_word_le::[u32](mut memory, at, int.truncate(s[slot(base, o.b)]))
-                pc += 1
-                continue
-            },
-            57 => {
-                let at = s[d] + o.a
-                if at + 8 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                list.set_word_le::[u64](mut memory, at, s[slot(base, o.b)])
+                list.set_word_le::[u64](mut memory, at, s[y(base, w)])
                 pc += 1
                 continue
             },
             58 => {
-                let at = s[d] + o.a
-                if at + 1 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[x(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 1 > limit {
+                    return 3
                 }
-                memory[at] = int.truncate(s[slot(base, o.b)])
+                memory[at] = int.truncate(s[y(base, w)])
                 pc += 1
                 continue
             },
             59 => {
-                let at = s[d] + o.a
-                if at + 2 > list.len(memory) {
-                    return Error("memory bounds")
+                let at = (s[x(base, w)] & 0xffffffff) + (w >> 36)
+                if at + 2 > limit {
+                    return 3
                 }
-                list.set_word_le::[u16](mut memory, at, int.truncate(s[slot(base, o.b)]))
+                list.set_word_le::[u16](mut memory, at, int.truncate(s[y(base, w)]))
                 pc += 1
                 continue
             },
-            60 => {
-                let at = s[d] + o.a
-                if at + 1 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                memory[at] = int.truncate(s[slot(base, o.b)])
-                pc += 1
-                continue
-            },
-            61 => {
-                let at = s[d] + o.a
-                if at + 2 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                list.set_word_le::[u16](mut memory, at, int.truncate(s[slot(base, o.b)]))
-                pc += 1
-                continue
-            },
-            62 => {
-                let at = s[d] + o.a
-                if at + 4 > list.len(memory) {
-                    return Error("memory bounds")
-                }
-                list.set_word_le::[u32](mut memory, at, int.truncate(s[slot(base, o.b)]))
-                pc += 1
-                continue
-            },
-
             63 => {
                 list.len(memory) / 65536
             },
-            65 | 66 | 67 | 68 => {
-                o.a
+            65 => {
+                int.truncate(imm(w))
             },
-            69 => {
-                flag(s[slot(base, o.a)] == 0)
+            67 => {
+                pool[w >> 36]
             },
             70 => {
-                flag(s[slot(base, o.a)] == s[slot(base, o.b)])
+                flag(s[y(base, w)] == s[z(base, w)])
             },
             71 => {
-                flag(s[slot(base, o.a)] != s[slot(base, o.b)])
+                flag(s[y(base, w)] != s[z(base, w)])
             },
             72 => {
-                flag(signed32(s[slot(base, o.a)]) < signed32(s[slot(base, o.b)]))
+                flag(signed32(s[y(base, w)]) < signed32(s[z(base, w)]))
             },
             73 => {
-                flag(s[slot(base, o.a)] < s[slot(base, o.b)])
-            },
-            74 => {
-                flag(signed32(s[slot(base, o.a)]) > signed32(s[slot(base, o.b)]))
-            },
-            75 => {
-                flag(s[slot(base, o.a)] > s[slot(base, o.b)])
+                flag(s[y(base, w)] < s[z(base, w)])
             },
             76 => {
-                flag(signed32(s[slot(base, o.a)]) <= signed32(s[slot(base, o.b)]))
+                flag(signed32(s[y(base, w)]) <= signed32(s[z(base, w)]))
             },
             77 => {
-                flag(s[slot(base, o.a)] <= s[slot(base, o.b)])
-            },
-            78 => {
-                flag(signed32(s[slot(base, o.a)]) >= signed32(s[slot(base, o.b)]))
-            },
-            79 => {
-                flag(s[slot(base, o.a)] >= s[slot(base, o.b)])
-            },
-            80 => {
-                flag(s[slot(base, o.a)] == 0)
-            },
-            81 => {
-                flag(s[slot(base, o.a)] == s[slot(base, o.b)])
-            },
-            82 => {
-                flag(s[slot(base, o.a)] != s[slot(base, o.b)])
+                flag(s[y(base, w)] <= s[z(base, w)])
             },
             83 => {
-                flag(signed64(s[slot(base, o.a)]) < signed64(s[slot(base, o.b)]))
-            },
-            84 => {
-                flag(s[slot(base, o.a)] < s[slot(base, o.b)])
-            },
-            85 => {
-                flag(signed64(s[slot(base, o.a)]) > signed64(s[slot(base, o.b)]))
-            },
-            86 => {
-                flag(s[slot(base, o.a)] > s[slot(base, o.b)])
+                flag(signed64(s[y(base, w)]) < signed64(s[z(base, w)]))
             },
             87 => {
-                flag(signed64(s[slot(base, o.a)]) <= signed64(s[slot(base, o.b)]))
-            },
-            88 => {
-                flag(s[slot(base, o.a)] <= s[slot(base, o.b)])
-            },
-            89 => {
-                flag(signed64(s[slot(base, o.a)]) >= signed64(s[slot(base, o.b)]))
-            },
-            90 => {
-                flag(s[slot(base, o.a)] >= s[slot(base, o.b)])
+                flag(signed64(s[y(base, w)]) <= signed64(s[z(base, w)]))
             },
             91 => {
-                flag(float.eq(as_float(s[slot(base, o.a)]), as_float(s[slot(base, o.b)])))
+                flag(float.eq(as_float(s[y(base, w)]), as_float(s[z(base, w)])))
             },
             92 => {
-                flag(!float.eq(as_float(s[slot(base, o.a)]), as_float(s[slot(base, o.b)])))
+                flag(!float.eq(as_float(s[y(base, w)]), as_float(s[z(base, w)])))
             },
             93 => {
-                flag(float.lt(as_float(s[slot(base, o.a)]), as_float(s[slot(base, o.b)])))
-            },
-            94 => {
-                flag(float.gt(as_float(s[slot(base, o.a)]), as_float(s[slot(base, o.b)])))
+                flag(float.lt(as_float(s[y(base, w)]), as_float(s[z(base, w)])))
             },
             95 => {
-                flag(float.le(as_float(s[slot(base, o.a)]), as_float(s[slot(base, o.b)])))
-            },
-            96 => {
-                flag(float.ge(as_float(s[slot(base, o.a)]), as_float(s[slot(base, o.b)])))
+                flag(float.le(as_float(s[y(base, w)]), as_float(s[z(base, w)])))
             },
             97 => {
-                flag(float.eq(
-                    float.from_bits64(s[slot(base, o.a)]),
-                    float.from_bits64(s[slot(base, o.b)]),
-                ))
+                flag(float.eq(float.from_bits64(s[y(base, w)]), float.from_bits64(s[z(base, w)])))
             },
             98 => {
-                flag(
-                    !float.eq(
-                        float.from_bits64(s[slot(base, o.a)]),
-                        float.from_bits64(s[slot(base, o.b)]),
-                    ),
-                )
+                flag(!float.eq(float.from_bits64(s[y(base, w)]), float.from_bits64(s[z(base, w)])))
             },
             99 => {
-                flag(float.lt(
-                    float.from_bits64(s[slot(base, o.a)]),
-                    float.from_bits64(s[slot(base, o.b)]),
-                ))
-            },
-            100 => {
-                flag(float.gt(
-                    float.from_bits64(s[slot(base, o.a)]),
-                    float.from_bits64(s[slot(base, o.b)]),
-                ))
+                flag(float.lt(float.from_bits64(s[y(base, w)]), float.from_bits64(s[z(base, w)])))
             },
             101 => {
-                flag(float.le(
-                    float.from_bits64(s[slot(base, o.a)]),
-                    float.from_bits64(s[slot(base, o.b)]),
-                ))
-            },
-            102 => {
-                flag(float.ge(
-                    float.from_bits64(s[slot(base, o.a)]),
-                    float.from_bits64(s[slot(base, o.b)]),
-                ))
+                flag(float.le(float.from_bits64(s[y(base, w)]), float.from_bits64(s[z(base, w)])))
             },
             103 => {
-                int.widen(int.leading_zeros(lo(s[slot(base, o.a)])))
+                int.widen(int.leading_zeros(lo(s[y(base, w)])))
             },
             104 => {
-                int.widen(int.trailing_zeros(lo(s[slot(base, o.a)])))
+                int.widen(int.trailing_zeros(lo(s[y(base, w)])))
             },
             105 => {
-                int.widen(int.count_ones(lo(s[slot(base, o.a)])))
+                int.widen(int.count_ones(lo(s[y(base, w)])))
             },
             106 => {
-                int.widen(int.wrapping_add(lo(s[slot(base, o.a)]), lo(s[slot(base, o.b)])))
+                int.widen(int.wrapping_add(lo(s[y(base, w)]), lo(s[z(base, w)])))
             },
             107 => {
-                int.widen(int.wrapping_sub(lo(s[slot(base, o.a)]), lo(s[slot(base, o.b)])))
+                int.widen(int.wrapping_sub(lo(s[y(base, w)]), lo(s[z(base, w)])))
             },
             108 => {
-                int.widen(int.wrapping_mul(lo(s[slot(base, o.a)]), lo(s[slot(base, o.b)])))
+                int.widen(int.wrapping_mul(lo(s[y(base, w)]), lo(s[z(base, w)])))
             },
             109 => {
-                divide(s[slot(base, o.a)], s[slot(base, o.b)], 32, true, false)?
+                let a = s[y(base, w)]
+                let b = s[z(base, w)]
+                if b == 0 {
+                    return 4
+                }
+                let d = signed64(sign32(lo(b)))
+                if d == -1 {
+                    if a == 0x80000000 {
+                        return 5
+                    }
+                    unsigned(int.wrapping_neg(signed64(a)), 32)
+                } else {
+                    unsigned(signed64(sign32(lo(a))) / d, 32)
+                }
             },
             110 => {
-                divide(s[slot(base, o.a)], s[slot(base, o.b)], 32, false, false)?
+                let a = s[y(base, w)]
+                let b = s[z(base, w)]
+                if b == 0 {
+                    return 4
+                }
+                a / b
             },
             111 => {
-                divide(s[slot(base, o.a)], s[slot(base, o.b)], 32, true, true)?
+                let a = s[y(base, w)]
+                let b = s[z(base, w)]
+                if b == 0 {
+                    return 4
+                }
+                let d = signed64(sign32(lo(b)))
+                if d == -1 {
+                    0
+                } else {
+                    unsigned(signed64(sign32(lo(a))) % d, 32)
+                }
             },
             112 => {
-                divide(s[slot(base, o.a)], s[slot(base, o.b)], 32, false, true)?
+                let a = s[y(base, w)]
+                let b = s[z(base, w)]
+                if b == 0 {
+                    return 4
+                }
+                a % b
             },
             113 => {
-                s[slot(base, o.a)] & s[slot(base, o.b)]
+                s[y(base, w)] & s[z(base, w)]
             },
             114 => {
-                s[slot(base, o.a)] | s[slot(base, o.b)]
+                s[y(base, w)] | s[z(base, w)]
             },
             115 => {
-                s[slot(base, o.a)] ^ s[slot(base, o.b)]
+                s[y(base, w)] ^ s[z(base, w)]
             },
             116 => {
-                int.widen(int.wrapping_shl(lo(s[slot(base, o.a)]), lo(s[slot(base, o.b)]) & 31))
+                int.widen(int.wrapping_shl(lo(s[y(base, w)]), lo(s[z(base, w)]) & 31))
             },
             117 => {
-                shift_signed(s[slot(base, o.a)], s[slot(base, o.b)], 32)
+                shift_signed(s[y(base, w)], s[z(base, w)], 32)
             },
             118 => {
-                int.widen(int.wrapping_shr(lo(s[slot(base, o.a)]), lo(s[slot(base, o.b)]) & 31))
+                int.widen(int.wrapping_shr(lo(s[y(base, w)]), lo(s[z(base, w)]) & 31))
             },
             119 => {
-                int.widen(int.rotate_left(lo(s[slot(base, o.a)]), lo(s[slot(base, o.b)]) & 31))
+                int.widen(int.rotate_left(lo(s[y(base, w)]), lo(s[z(base, w)]) & 31))
             },
             120 => {
-                int.widen(int.rotate_right(lo(s[slot(base, o.a)]), lo(s[slot(base, o.b)]) & 31))
+                int.widen(int.rotate_right(lo(s[y(base, w)]), lo(s[z(base, w)]) & 31))
             },
             121 => {
-                int.widen(int.leading_zeros(s[slot(base, o.a)]))
+                int.widen(int.leading_zeros(s[y(base, w)]))
             },
             122 => {
-                int.widen(int.trailing_zeros(s[slot(base, o.a)]))
+                int.widen(int.trailing_zeros(s[y(base, w)]))
             },
             123 => {
-                int.widen(int.count_ones(s[slot(base, o.a)]))
+                int.widen(int.count_ones(s[y(base, w)]))
             },
             124 => {
-                int.wrapping_add(s[slot(base, o.a)], s[slot(base, o.b)])
+                int.wrapping_add(s[y(base, w)], s[z(base, w)])
             },
             125 => {
-                int.wrapping_sub(s[slot(base, o.a)], s[slot(base, o.b)])
+                int.wrapping_sub(s[y(base, w)], s[z(base, w)])
             },
             126 => {
-                int.wrapping_mul(s[slot(base, o.a)], s[slot(base, o.b)])
+                int.wrapping_mul(s[y(base, w)], s[z(base, w)])
             },
             127 => {
-                divide(s[slot(base, o.a)], s[slot(base, o.b)], 64, true, false)?
+                let a = s[y(base, w)]
+                let b = s[z(base, w)]
+                if b == 0 {
+                    return 4
+                }
+                let d = signed64(b)
+                if d == -1 {
+                    if a == 0x8000000000000000 {
+                        return 5
+                    }
+                    unsigned(int.wrapping_neg(signed64(a)), 64)
+                } else {
+                    unsigned(signed64(a) / d, 64)
+                }
             },
             128 => {
-                divide(s[slot(base, o.a)], s[slot(base, o.b)], 64, false, false)?
+                let a = s[y(base, w)]
+                let b = s[z(base, w)]
+                if b == 0 {
+                    return 4
+                }
+                a / b
             },
             129 => {
-                divide(s[slot(base, o.a)], s[slot(base, o.b)], 64, true, true)?
+                let a = s[y(base, w)]
+                let b = s[z(base, w)]
+                if b == 0 {
+                    return 4
+                }
+                let d = signed64(b)
+                if d == -1 {
+                    0
+                } else {
+                    unsigned(signed64(a) % d, 64)
+                }
             },
             130 => {
-                divide(s[slot(base, o.a)], s[slot(base, o.b)], 64, false, true)?
-            },
-            131 => {
-                s[slot(base, o.a)] & s[slot(base, o.b)]
-            },
-            132 => {
-                s[slot(base, o.a)] | s[slot(base, o.b)]
-            },
-            133 => {
-                s[slot(base, o.a)] ^ s[slot(base, o.b)]
+                let a = s[y(base, w)]
+                let b = s[z(base, w)]
+                if b == 0 {
+                    return 4
+                }
+                a % b
             },
             134 => {
-                int.wrapping_shl(s[slot(base, o.a)], lo(s[slot(base, o.b)]) & 63)
+                int.wrapping_shl(s[y(base, w)], lo(s[z(base, w)]) & 63)
             },
             135 => {
-                shift_signed(s[slot(base, o.a)], s[slot(base, o.b)], 64)
+                shift_signed(s[y(base, w)], s[z(base, w)], 64)
             },
             136 => {
-                int.wrapping_shr(s[slot(base, o.a)], lo(s[slot(base, o.b)]) & 63)
+                int.wrapping_shr(s[y(base, w)], lo(s[z(base, w)]) & 63)
             },
             137 => {
-                int.rotate_left(s[slot(base, o.a)], lo(s[slot(base, o.b)]) & 63)
+                int.rotate_left(s[y(base, w)], lo(s[z(base, w)]) & 63)
             },
             138 => {
-                int.rotate_right(s[slot(base, o.a)], lo(s[slot(base, o.b)]) & 63)
+                int.rotate_right(s[y(base, w)], lo(s[z(base, w)]) & 63)
             },
             139 => {
-                s[slot(base, o.a)] & (0x80000000u64 - 1)
+                s[y(base, w)] & (0x80000000u64 - 1)
             },
             140 => {
-                s[slot(base, o.a)] ^ 0x80000000
-            },
-            141 => {
-                int.widen(float.to_bits32(float.ceil(as_float(s[slot(base, o.a)]))))
-            },
-            142 => {
-                int.widen(float.to_bits32(float.floor(as_float(s[slot(base, o.a)]))))
-            },
-            143 => {
-                int.widen(float.to_bits32(float.trunc(as_float(s[slot(base, o.a)]))))
-            },
-            144 => {
-                int.widen(float.to_bits32(float.round_even(as_float(s[slot(base, o.a)]))))
-            },
-            145 => {
-                int.widen(float.to_bits32(float.sqrt(as_float(s[slot(base, o.a)]))))
+                s[y(base, w)] ^ 0x80000000
             },
             146 => {
-                int
-                    .widen(float.to_bits32(
-                    as_float(s[slot(base, o.a)]) + as_float(s[slot(base, o.b)]),
-                ))
+                int.widen(float.to_bits32(as_float(s[y(base, w)]) + as_float(s[z(base, w)])))
             },
             147 => {
-                int
-                    .widen(float.to_bits32(
-                    as_float(s[slot(base, o.a)]) - as_float(s[slot(base, o.b)]),
-                ))
+                int.widen(float.to_bits32(as_float(s[y(base, w)]) - as_float(s[z(base, w)])))
             },
             148 => {
-                int
-                    .widen(float.to_bits32(
-                    as_float(s[slot(base, o.a)]) * as_float(s[slot(base, o.b)]),
-                ))
+                int.widen(float.to_bits32(as_float(s[y(base, w)]) * as_float(s[z(base, w)])))
             },
             149 => {
-                int
-                    .widen(float.to_bits32(
-                    as_float(s[slot(base, o.a)]) / as_float(s[slot(base, o.b)]),
-                ))
+                int.widen(float.to_bits32(as_float(s[y(base, w)]) / as_float(s[z(base, w)])))
             },
             150 => {
                 minmax(
-                    as_float(s[slot(base, o.a)]),
-                    as_float(s[slot(base, o.b)]),
-                    s[slot(base, o.a)],
-                    s[slot(base, o.b)],
+                    as_float(s[y(base, w)]),
+                    as_float(s[z(base, w)]),
+                    s[y(base, w)],
+                    s[z(base, w)],
                     true,
                     0x7fc00000,
                 )
             },
             151 => {
                 minmax(
-                    as_float(s[slot(base, o.a)]),
-                    as_float(s[slot(base, o.b)]),
-                    s[slot(base, o.a)],
-                    s[slot(base, o.b)],
+                    as_float(s[y(base, w)]),
+                    as_float(s[z(base, w)]),
+                    s[y(base, w)],
+                    s[z(base, w)],
                     false,
                     0x7fc00000,
                 )
             },
             152 => {
-                (s[slot(base, o.a)] & (0x80000000u64 - 1)) | (s[slot(base, o.b)] & 0x80000000)
+                (s[y(base, w)] & (0x80000000u64 - 1)) | (s[z(base, w)] & 0x80000000)
             },
             153 => {
-                s[slot(base, o.a)] & (0x8000000000000000u64 - 1)
+                s[y(base, w)] & (0x8000000000000000u64 - 1)
             },
             154 => {
-                s[slot(base, o.a)] ^ 0x8000000000000000
-            },
-            155 => {
-                float.to_bits64(float.ceil(float.from_bits64(s[slot(base, o.a)])))
-            },
-            156 => {
-                float.to_bits64(float.floor(float.from_bits64(s[slot(base, o.a)])))
-            },
-            157 => {
-                float.to_bits64(float.trunc(float.from_bits64(s[slot(base, o.a)])))
-            },
-            158 => {
-                float.to_bits64(float.round_even(float.from_bits64(s[slot(base, o.a)])))
-            },
-            159 => {
-                float.to_bits64(float.sqrt(float.from_bits64(s[slot(base, o.a)])))
+                s[y(base, w)] ^ 0x8000000000000000
             },
             160 => {
-                float.to_bits64(
-                    float.from_bits64(s[slot(base, o.a)]) + float.from_bits64(s[slot(base, o.b)]),
-                )
+                float.to_bits64(float.from_bits64(s[y(base, w)]) + float.from_bits64(s[z(base, w)]))
             },
             161 => {
-                float.to_bits64(
-                    float.from_bits64(s[slot(base, o.a)]) - float.from_bits64(s[slot(base, o.b)]),
-                )
+                float.to_bits64(float.from_bits64(s[y(base, w)]) - float.from_bits64(s[z(base, w)]))
             },
             162 => {
-                float.to_bits64(
-                    float.from_bits64(s[slot(base, o.a)]) * float.from_bits64(s[slot(base, o.b)]),
-                )
+                float.to_bits64(float.from_bits64(s[y(base, w)]) * float.from_bits64(s[z(base, w)]))
             },
             163 => {
-                float.to_bits64(
-                    float.from_bits64(s[slot(base, o.a)]) / float.from_bits64(s[slot(base, o.b)]),
-                )
+                float.to_bits64(float.from_bits64(s[y(base, w)]) / float.from_bits64(s[z(base, w)]))
             },
             164 => {
                 minmax(
-                    float.from_bits64(s[slot(base, o.a)]),
-                    float.from_bits64(s[slot(base, o.b)]),
-                    s[slot(base, o.a)],
-                    s[slot(base, o.b)],
+                    float.from_bits64(s[y(base, w)]),
+                    float.from_bits64(s[z(base, w)]),
+                    s[y(base, w)],
+                    s[z(base, w)],
                     true,
                     0x7ff8000000000000,
                 )
             },
             165 => {
                 minmax(
-                    float.from_bits64(s[slot(base, o.a)]),
-                    float.from_bits64(s[slot(base, o.b)]),
-                    s[slot(base, o.a)],
-                    s[slot(base, o.b)],
+                    float.from_bits64(s[y(base, w)]),
+                    float.from_bits64(s[z(base, w)]),
+                    s[y(base, w)],
+                    s[z(base, w)],
                     false,
                     0x7ff8000000000000,
                 )
             },
             166 => {
-                (s[slot(base, o.a)] & (0x8000000000000000u64 - 1))
-                    | (s[slot(base, o.b)] & 0x8000000000000000)
+                (s[y(base, w)] & (0x8000000000000000u64 - 1)) | (s[z(base, w)] & 0x8000000000000000)
             },
             167 => {
-                s[slot(base, o.a)] & 0xffffffff
-            },
-            168 => {
-                trunc_float(0, s[slot(base, o.a)])?
-            },
-            169 => {
-                trunc_float(1, s[slot(base, o.a)])?
-            },
-            170 => {
-                trunc_float(2, s[slot(base, o.a)])?
-            },
-            171 => {
-                trunc_float(3, s[slot(base, o.a)])?
+                s[y(base, w)] & 0xffffffff
             },
             172 => {
-                extend(s[slot(base, o.a)], 32, 64)
-            },
-            174 => {
-                trunc_float(4, s[slot(base, o.a)])?
-            },
-            175 => {
-                trunc_float(5, s[slot(base, o.a)])?
-            },
-            176 => {
-                trunc_float(6, s[slot(base, o.a)])?
-            },
-            177 => {
-                trunc_float(7, s[slot(base, o.a)])?
+                sign32(lo(s[y(base, w)]))
             },
             178 => {
-                wasm_from_int(0, s[slot(base, o.a)], false)
+                wasm_from_int(0, s[y(base, w)], false)
             },
             179 => {
-                wasm_from_int(1, s[slot(base, o.a)], false)
+                wasm_from_int(1, s[y(base, w)], false)
             },
             180 => {
-                wasm_from_int(2, s[slot(base, o.a)], false)
+                wasm_from_int(2, s[y(base, w)], false)
             },
             181 => {
-                wasm_from_int(3, s[slot(base, o.a)], false)
+                wasm_from_int(3, s[y(base, w)], false)
             },
             182 => {
-                int.widen(float.to_bits32(float.narrow(float.from_bits64(s[slot(base, o.a)]))))
+                int.widen(float.to_bits32(float.narrow(float.from_bits64(s[y(base, w)]))))
             },
             183 => {
-                wasm_from_int(0, s[slot(base, o.a)], true)
+                wasm_from_int(0, s[y(base, w)], true)
             },
             184 => {
-                wasm_from_int(1, s[slot(base, o.a)], true)
+                wasm_from_int(1, s[y(base, w)], true)
             },
             185 => {
-                wasm_from_int(2, s[slot(base, o.a)], true)
+                wasm_from_int(2, s[y(base, w)], true)
             },
             186 => {
-                wasm_from_int(3, s[slot(base, o.a)], true)
+                wasm_from_int(3, s[y(base, w)], true)
             },
             187 => {
-                float.to_bits64(float.widen(as_float(s[slot(base, o.a)])))
+                float.to_bits64(float.widen(as_float(s[y(base, w)])))
             },
             192 => {
-                if s[slot(base, o.a)] == 0 {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                int.widen(int.wrapping_add(lo(s[y(base, w)]), small(w)))
             },
             193 => {
-                if s[slot(base, o.a)] == s[slot(base, o.b)] {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                int.widen(int.wrapping_mul(lo(s[y(base, w)]), small(w)))
             },
             194 => {
-                if s[slot(base, o.a)] != s[slot(base, o.b)] {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                s[y(base, w)] & wide(w)
             },
             195 => {
-                if signed32(s[slot(base, o.a)]) < signed32(s[slot(base, o.b)]) {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                s[y(base, w)] | wide(w)
             },
             196 => {
-                if s[slot(base, o.a)] < s[slot(base, o.b)] {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                int.widen(lo(s[y(base, w)]) ^ small(w))
             },
             197 => {
-                if signed32(s[slot(base, o.a)]) > signed32(s[slot(base, o.b)]) {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                int.widen(int.wrapping_shl(lo(s[y(base, w)]), lo(w >> 36) & 31))
             },
             198 => {
-                if s[slot(base, o.a)] > s[slot(base, o.b)] {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                shift_signed(s[y(base, w)], w >> 36, 32)
             },
             199 => {
-                if signed32(s[slot(base, o.a)]) <= signed32(s[slot(base, o.b)]) {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                int.widen(int.rotate_left(lo(s[y(base, w)]), lo(w >> 36) & 31))
             },
             200 => {
-                if s[slot(base, o.a)] <= s[slot(base, o.b)] {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                int.wrapping_add(s[y(base, w)], wide(w))
             },
             201 => {
-                if signed32(s[slot(base, o.a)]) >= signed32(s[slot(base, o.b)]) {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                int.wrapping_mul(s[y(base, w)], wide(w))
             },
             202 => {
-                if s[slot(base, o.a)] >= s[slot(base, o.b)] {
-                    pc = o.slot
-                    continue
-                }
-                pc += 1
-                continue
+                int.rotate_left(s[y(base, w)], lo(w >> 36) & 63)
             },
             203 => {
-                if s[d] != 0 {
-                    pc = o.a
+                s[y(base, w)] ^ wide(w)
+            },
+            204 => {
+                int.wrapping_shl(s[y(base, w)], lo(w >> 36) & 63)
+            },
+            205 => {
+                shift_signed(s[y(base, w)], w >> 36, 64)
+            },
+            206 => {
+                int.wrapping_shr(s[y(base, w)], lo(w >> 36) & 63)
+            },
+            207 => {
+                flag(s[y(base, w)] == w >> 36)
+            },
+            208 => {
+                flag(s[y(base, w)] != w >> 36)
+            },
+            209 => {
+                flag(s[y(base, w)] < w >> 36)
+            },
+            210 => {
+                flag(s[y(base, w)] > w >> 36)
+            },
+            211 => {
+                flag(signed32(s[y(base, w)]) < int.truncate(imm(w)))
+            },
+            212 => {
+                flag(signed32(s[y(base, w)]) > int.truncate(imm(w)))
+            },
+            213 => {
+                flag(signed64(s[y(base, w)]) < imm(w))
+            },
+            214 => {
+                flag(signed64(s[y(base, w)]) > imm(w))
+            },
+            216 => {
+                if s[x(base, w)] == s[y(base, w)] {
+                    pc = w >> 36
                     continue
                 }
                 pc += 1
                 continue
             },
-            173 | 188 | 189 | 190 | 191 => {
-                s[slot(base, o.a)]
-            },
-            255 => {
-                count += 1
+            217 => {
+                if s[x(base, w)] != s[y(base, w)] {
+                    pc = w >> 36
+                    continue
+                }
                 pc += 1
                 continue
             },
-            _ => return Error("invalid internal operation"),
+            218 => {
+                if s[x(base, w)] < s[y(base, w)] {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            219 => {
+                if s[x(base, w)] <= s[y(base, w)] {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            220 => {
+                if signed32(s[x(base, w)]) < signed32(s[y(base, w)]) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            221 => {
+                if signed32(s[x(base, w)]) <= signed32(s[y(base, w)]) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            222 => {
+                if signed64(s[x(base, w)]) < signed64(s[y(base, w)]) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            223 => {
+                if signed64(s[x(base, w)]) <= signed64(s[y(base, w)]) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            224 => {
+                if s[x(base, w)] == near(w) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            225 => {
+                if s[x(base, w)] != near(w) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            226 => {
+                if s[x(base, w)] < near(w) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            227 => {
+                if s[x(base, w)] > near(w) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            228 => {
+                if signed32(s[x(base, w)]) < int.truncate(signed_near(w)) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            229 => {
+                if signed32(s[x(base, w)]) > int.truncate(signed_near(w)) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            230 => {
+                if signed64(s[x(base, w)]) < signed_near(w) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            231 => {
+                if signed64(s[x(base, w)]) > signed_near(w) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            232 => {
+                if float.eq(float.from_bits64(s[x(base, w)]), float.from_bits64(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            233 => {
+                if !float.eq(float.from_bits64(s[x(base, w)]), float.from_bits64(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            234 => {
+                if float.lt(float.from_bits64(s[x(base, w)]), float.from_bits64(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            235 => {
+                if float.le(float.from_bits64(s[x(base, w)]), float.from_bits64(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            236 => {
+                if !float.lt(float.from_bits64(s[x(base, w)]), float.from_bits64(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            237 => {
+                if !float.le(float.from_bits64(s[x(base, w)]), float.from_bits64(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            238 => {
+                if float.eq(as_float(s[x(base, w)]), as_float(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            239 => {
+                if !float.eq(as_float(s[x(base, w)]), as_float(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            240 => {
+                if float.lt(as_float(s[x(base, w)]), as_float(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            241 => {
+                if float.le(as_float(s[x(base, w)]), as_float(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            242 => {
+                if !float.lt(as_float(s[x(base, w)]), as_float(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            243 => {
+                if !float.le(as_float(s[x(base, w)]), as_float(s[y(base, w)])) {
+                    pc = w >> 36
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            141
+                | 142
+                | 143
+                | 144
+                | 145
+                | 155
+                | 156
+                | 157
+                | 158
+                | 159
+                | 168
+                | 169
+                | 170
+                | 171
+                | 174
+                | 175
+                | 176
+                | 177 => {
+                m.pc = pc
+                m.base = base
+                m.depth = depth
+                m.count = count
+                return 1
+            },
+            2 => {
+                float.to_bits64(
+                    float.from_bits64(s[y(base, w)]) * float.from_bits64(s[z(base, w)]) -
+                        float.from_bits64(s[slot(base, w >> 50)]),
+                )
+            },
+            215 => {
+                int
+                    .widen(int.wrapping_add(
+                    int.wrapping_add(lo(s[y(base, w)]), lo(s[z(base, w)])),
+                    lo(s[slot(base, w >> 50)]),
+                ))
+            },
+            244 => {
+                let v = x(base, w)
+                s[v] = int.widen(int.wrapping_add(lo(s[v]), int.truncate(signed64(w) >> 56)))
+                if s[v] != s[y(base, w)] {
+                    pc = w >> 36 & 0xfffff
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            245 => {
+                let v = x(base, w)
+                s[v] = int.widen(int.wrapping_add(lo(s[v]), int.truncate(signed64(w) >> 56)))
+                if s[v] != near(w) {
+                    pc = w >> 36 & 0xfffff
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            246 => {
+                let v = x(base, w)
+                s[v] = int.widen(int.wrapping_add(lo(s[v]), int.truncate(signed64(w) >> 56)))
+                if s[v] < s[y(base, w)] {
+                    pc = w >> 36 & 0xfffff
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            247 => {
+                let v = x(base, w)
+                s[v] = int.widen(int.wrapping_add(lo(s[v]), int.truncate(signed64(w) >> 56)))
+                if s[v] < near(w) {
+                    pc = w >> 36 & 0xfffff
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            248 => {
+                let v = x(base, w)
+                s[v] = int.widen(int.wrapping_add(lo(s[v]), int.truncate(signed64(w) >> 56)))
+                if signed32(s[v]) < signed32(s[y(base, w)]) {
+                    pc = w >> 36 & 0xfffff
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            249 => {
+                let v = x(base, w)
+                s[v] = int.widen(int.wrapping_add(lo(s[v]), int.truncate(signed64(w) >> 56)))
+                if signed32(s[v]) < int.truncate(signed_near(w)) {
+                    pc = w >> 36 & 0xfffff
+                    continue
+                }
+                pc += 1
+                continue
+            },
+            250 => {
+                int
+                    .widen(int.wrapping_add(
+                    lo(s[y(base, w)]),
+                    int.wrapping_shl(lo(s[z(base, w)]), lo(w >> 50) & 31),
+                ))
+            },
+            251 => {
+                let at = (s[y(base, w)] << 2 & 0xffffffff) + (w >> 36)
+                if at + 4 > limit {
+                    return 3
+                }
+                int.widen(list.word_le::[u32](memory, at))
+            },
+            252 => {
+                let at = (s[y(base, w)] << 3 & 0xffffffff) + (w >> 36)
+                if at + 8 > limit {
+                    return 3
+                }
+                list.word_le::[u64](memory, at)
+            },
+            253 => {
+                float.to_bits64(
+                    float.from_bits64(s[y(base, w)]) * float.from_bits64(s[z(base, w)])
+                        + float.from_bits64(s[slot(base, w >> 50)]),
+                )
+            },
+            254 => {
+                float.to_bits64(
+                    float.from_bits64(s[slot(base, w >> 50)]) -
+                        float.from_bits64(s[y(base, w)]) * float.from_bits64(s[z(base, w)]),
+                )
+            },
+            255 => return 9,
+            _ => return 9,
         }
-        s[d] = v
+        s[x(base, w)] = v
         pc += 1
     }
 }

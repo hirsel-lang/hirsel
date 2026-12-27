@@ -50,30 +50,13 @@ fn wasm_math(op: u8) -> Result[(u8, u8, bool), String] {
     Ok((from, to, false))
 }
 
-type Op: plain {
-    tag: u8,
-    slot: u64,
-    b: u64,
-    a: u64,
-}
-
-type Target: plain {
-    pc: u64,
-    slot: u64,
-    result: u8,
-}
-
 type Block: plain {
     label: u64,
+    skip: u64,
     base: u64,
     result: u8,
     kind: u8,
-    patch: u64,
     dead: bool,
-}
-
-fn emit(mut p: Program, tag: u8, slot: u64, a: u64, b: u64) {
-    list.push(mut p.code, Op(tag: tag, slot: slot, a: a, b: b))
 }
 
 fn pop_type(mut stack: Bytes, block: Block, expected: u8) -> Result[u8, String] {
@@ -90,25 +73,27 @@ fn pop_type(mut stack: Bytes, block: Block, expected: u8) -> Result[u8, String] 
     Ok(actual)
 }
 
-fn begin(
-    mut p: Program,
-    mut blocks: List[Block],
-    kind: u8,
-    base: u64,
-    result: u8,
-    patch: u64,
-    locals: u64,
-) {
-    let label = list.len(p.labels)
+fn pop(mut c: Assembler, stack: Bytes) -> u64 {
+    if list.len(c.operands) > list.len(stack) {
+        return option.unwrap(list.pop(mut c.operands))
+    }
+    STACK + list.len(stack)
+}
+
+fn begin(mut c: Assembler, mut blocks: List[Block], kind: u8, base: u64, result: u8, skip: u64) {
+    let label = list.len(c.labels)
     let carried = if kind == 3 {
         64u8
     } else {
         result
     }
-    list.push(mut p.labels, Target(pc: list.len(p.code), slot: locals + base, result: carried))
+    list.push(mut c.labels, Label(pc: PENDING, base: base, result: carried))
+    if kind == 3 {
+        place(mut c, label)
+    }
     list.push(
         mut blocks,
-        Block(label: label, base: base, result: result, kind: kind, patch: patch, dead: false),
+        Block(label: label, skip: skip, base: base, result: result, kind: kind, dead: false),
     )
 }
 
@@ -135,9 +120,24 @@ fn memory_type(tag: u8) -> (u8, u64) {
     (ty, align)
 }
 
-fn body(mut p: Program, f: u64, raw: Bytes, counted: bool) -> Result[(), String] {
+fn access(op: u8) -> u8 {
+    match op {
+        42 | 53 => 40,
+        43 => 41,
+        49 => 45,
+        51 => 47,
+        56 | 62 => 54,
+        57 => 55,
+        60 => 58,
+        61 => 59,
+        _ => op,
+    }
+}
+
+fn body(mut p: Program, mut c: Assembler, f: u64, raw: Bytes, counted: bool) -> Result[(), String] {
     let sig = p.funcs[f].signature
     let result = p.types[sig].result
+    let params = list.len(p.types[sig].params)
     let mut locals = clone(p.types[sig].params)
     let mut at = 0u64
     let groups = wasm_uint(raw, mut at)?
@@ -153,37 +153,48 @@ fn body(mut p: Program, f: u64, raw: Bytes, counted: bool) -> Result[(), String]
     let mut high = base
     let mut stack: Bytes = list.new()
     let mut blocks: List[Block] = list.new()
+    list.clear(mut c.ops)
+    list.clear(mut c.operands)
+    list.clear(mut c.literals)
+    list.clear(mut c.labels)
+    c.floor = 0
     p.funcs[f].pc = list.len(p.code)
-    let first = list.len(p.labels)
+    p.funcs[f].params = params
     p.funcs[f].start = list.len(p.init)
-    list.fill(mut p.init, base - list.len(p.types[sig].params), 0)
-    let literals = list.len(p.init)
-    begin(mut p, mut blocks, 11, 0, result, 0, base)
+    list.fill(mut p.init, base - params, 0)
+    c.fixed = list.len(p.init)
+    begin(mut c, mut blocks, 11, 0, result, 0)
     while !list.is_empty(blocks) {
         let top = list.len(blocks) - 1
         let block = blocks[top]
-        let mut op = byte(raw, mut at)?
+        let op = byte(raw, mut at)?
         if counted && op != 5 && op != 11 {
-            emit(mut p, 255, 0, 0, 0)
+            emit(mut c, 1, 0, 0, 0)
         }
-        let pc = list.len(p.code)
         let mut push = 64u8
-        let mut a = 0u64
-        let mut b = 0u64
         if op == 0 || op == 1 {
             if op == 1 {
                 continue
             }
+            emit(mut c, 0, 0, 0, 0)
         } else if op >= 2 && op <= 4 {
+            let mut cond = 0u64
+            let mut skip = 0u64
             if op == 4 {
                 let _ = pop_type(mut stack, block, 127)?
-                emit(mut p, op, base + list.len(stack), 0, 0)
+                cond = pop(mut c, stack)
             }
             let r = byte(raw, mut at)?
             if r != 64 && (r < 124 || r > 127) {
                 return Error("unsupported block type")
             }
-            begin(mut p, mut blocks, op, list.len(stack), r, pc, base)
+            settle(mut p, mut c, 0)
+            if op == 4 {
+                skip = list.len(c.labels)
+                list.push(mut c.labels, Label(pc: PENDING, base: 0, result: 64))
+                jump_if(mut p, mut c, cond, list.len(stack), false, skip)
+            }
+            begin(mut c, mut blocks, op, list.len(stack), r, skip)
             continue
         } else if op == 5 || op == 11 {
             if block.result != 64 {
@@ -192,106 +203,190 @@ fn body(mut p: Program, f: u64, raw: Bytes, counted: bool) -> Result[(), String]
             if list.len(stack) != block.base {
                 return Error("incorrect block height")
             }
+            if op == 11 && top == 0 {
+                if result != 64 {
+                    if list.len(c.operands) > 0 {
+                        let v = c.operands[0]
+                        let x = in_slot(mut p, mut c, v, 0)
+                        emit(mut c, 15, x, 0, 0)
+                    }
+                    place(mut c, block.label)
+                    emit(mut c, 15, STACK, 0, 0)
+                } else {
+                    place(mut c, block.label)
+                    emit(mut c, 18, 0, 0, 0)
+                }
+                let _ = list.pop(mut blocks)
+                continue
+            }
+            settle(mut p, mut c, block.base)
+            list.truncate(mut c.operands, block.base)
             if op == 5 {
                 if block.kind != 4 {
                     return Error("unexpected else")
                 }
-                emit(mut p, 5, 0, 0, 0)
-                p.code[block.patch].a = pc + 1
+                emit(mut c, 5, 0, 0, block.label)
+                place(mut c, block.skip)
                 blocks[top].kind = 5
-                blocks[top].patch = pc
                 blocks[top].dead = false
                 continue
             }
-            if block.kind == 4 && block.result != 64 {
-                return Error("missing else")
-            }
-            if block.kind == 4 || block.kind == 5 {
-                p.code[block.patch].a = pc
+            if block.kind == 4 {
+                if block.result != 64 {
+                    return Error("missing else")
+                }
+                place(mut c, block.skip)
             }
             if block.kind != 3 {
-                p.labels[block.label].pc = pc
+                place(mut c, block.label)
             }
             let _ = list.pop(mut blocks)
-            if top == 0 {
-                emit(mut p, 15, base, flag(result != 64), 0)
-            } else if block.result != 64 {
+            if block.result != 64 {
                 list.push(mut stack, block.result)
+                list.push(mut c.operands, STACK + block.base)
             }
             continue
         } else if op >= 12 && op <= 14 {
+            let mut cond = 0u64
             if op != 12 {
                 let _ = pop_type(mut stack, block, 127)?
+                cond = pop(mut c, stack)
             }
             let mut ty = 64u8
+            let mut label = 0u64
+            let cases = list.len(p.pool)
             if op == 14 {
-                a = list.len(p.cases)
-                b = wasm_uint(raw, mut at)?
-                for i in 0u64 .. b + 1 {
-                    let label = branch(blocks, wasm_uint(raw, mut at)?)?
-                    if i != 0 && p.labels[label].result != ty {
+                let n = wasm_uint(raw, mut at)?
+                list.push(mut p.pool, n)
+                for i in 0u64 .. n + 1 {
+                    label = branch(blocks, wasm_uint(raw, mut at)?)?
+                    if i != 0 && c.labels[label].result != ty {
                         return Error("inconsistent branch table")
                     }
-                    ty = p.labels[label].result
-                    list.push(mut p.cases, label)
+                    ty = c.labels[label].result
+                    list.push(mut p.pool, label)
                 }
             } else {
-                a = branch(blocks, wasm_uint(raw, mut at)?)?
-                ty = p.labels[a].result
+                label = branch(blocks, wasm_uint(raw, mut at)?)?
+                ty = c.labels[label].result
             }
+            let mut v = 0u64
             if ty != 64 {
                 let _ = pop_type(mut stack, block, ty)?
+                v = pop(mut c, stack)
+            }
+            let h = list.len(stack)
+            let to = STACK + c.labels[label].base
+            if op == 14 {
+                if ty == 64 {
+                    let x = in_slot(mut p, mut c, cond, h)
+                    emit(mut c, 14, x, 0, cases)
+                } else {
+                    let x = in_slot(mut p, mut c, cond, h + 1)
+                    let y = in_slot(mut p, mut c, v, h)
+                    emit(mut c, 3, x, y, cases)
+                }
+            } else if op == 12 {
+                if ty != 64 {
+                    move_to(mut p, mut c, to, v)
+                }
+                emit(mut c, 5, 0, 0, label)
+            } else if ty == 64 || v == to {
+                jump_if(mut p, mut c, cond, list.len(stack) + flag(ty != 64), true, label)
+            } else {
+                let skip = list.len(c.labels)
+                list.push(mut c.labels, Label(pc: PENDING, base: 0, result: 64))
+                jump_if(mut p, mut c, cond, h + 1, false, skip)
+                move_to(mut p, mut c, to, v)
+                emit(mut c, 5, 0, 0, label)
+                place(mut c, skip)
+            }
+            if ty != 64 {
                 list.push(mut stack, ty)
+                list.push(mut c.operands, v)
             }
         } else if op == 15 {
-            a = flag(result != 64)
             if result != 64 {
                 let _ = pop_type(mut stack, block, result)?
+                let v = pop(mut c, stack)
+                let x = in_slot(mut p, mut c, v, list.len(stack))
+                emit(mut c, 15, x, 0, 0)
+            } else {
+                emit(mut c, 18, 0, 0, 0)
             }
         } else if op == 16 || op == 17 {
-            a = wasm_uint(raw, mut at)?
+            let a = wasm_uint(raw, mut at)?
             let mut t = a
+            let mut index = 0u64
             if op == 17 {
                 if !p.has_table || byte(raw, mut at)? != 0 || a >= list.len(p.types) {
                     return Error("invalid indirect call")
                 }
                 let _ = pop_type(mut stack, block, 127)?
+                index = pop(mut c, stack)
             } else {
                 if a >= list.len(p.funcs) {
                     return Error("invalid direct call")
                 }
                 t = p.funcs[a].signature
             }
-            b = list.len(p.types[t].params)
-            for i in 0u64 .. b {
-                let _ = pop_type(mut stack, block, p.types[t].params[b - 1 - i])?
+            let n = list.len(p.types[t].params)
+            for i in 0u64 .. n {
+                let _ = pop_type(mut stack, block, p.types[t].params[n - 1 - i])?
             }
+            let h = list.len(stack)
+            if op == 17 {
+                index = in_slot(mut p, mut c, index, h + n)
+            }
+            settle(mut p, mut c, h)
+            list.truncate(mut c.operands, h)
             push = p.types[t].result
+            if op == 17 {
+                emit(mut c, 17, STACK + h, STACK + h, both(p.canonical[a], index))
+            } else {
+                emit(mut c, 16, STACK + h, STACK + h, a)
+            }
         } else if op == 26 {
             let _ = pop_type(mut stack, block, 0)?
+            let _ = pop(mut c, stack)
             continue
         } else if op == 27 {
             let _ = pop_type(mut stack, block, 127)?
+            let cond = pop(mut c, stack)
             let ty = pop_type(mut stack, block, 0)?
+            let b = pop(mut c, stack)
             let other = pop_type(mut stack, block, ty)?
+            let a = pop(mut c, stack)
             push = if ty == 0 {
                 other
             } else {
                 ty
             }
+            let h = list.len(stack)
+            let y = in_slot(mut p, mut c, a, h)
+            let z = in_slot(mut p, mut c, b, h + 1)
+            let w = in_slot(mut p, mut c, cond, h + 2)
+            emit(mut c, 27, STACK + h, y, both(z, w))
         } else if op >= 32 && op <= 34 {
-            a = wasm_uint(raw, mut at)?
+            let a = wasm_uint(raw, mut at)?
             if a >= base {
                 return Error("invalid local")
             }
+            let mut v = LOCAL + a
             if op != 32 {
                 let _ = pop_type(mut stack, block, locals[a])?
+                v = pop(mut c, stack)
+                write_local(mut p, mut c, LOCAL + a, v)
+                if v < LITERAL {
+                    v = LOCAL + a
+                }
             }
             if op != 33 {
                 push = locals[a]
+                list.push(mut c.operands, v)
             }
         } else if op == 35 || op == 36 {
-            a = wasm_uint(raw, mut at)?
+            let a = wasm_uint(raw, mut at)?
             if a >= list.len(p.globals) {
                 return Error("invalid global")
             }
@@ -300,49 +395,73 @@ fn body(mut p: Program, f: u64, raw: Bytes, counted: bool) -> Result[(), String]
                     return Error("immutable global")
                 }
                 let _ = pop_type(mut stack, block, p.global_types[a])?
+                let v = pop(mut c, stack)
+                let y = in_slot(mut p, mut c, v, list.len(stack))
+                emit(mut c, 36, 0, y, a)
             } else {
                 push = p.global_types[a]
+                emit(mut c, 35, STACK + list.len(stack), 0, a)
             }
         } else if op >= 40 && op <= 62 {
             let (ty, align) = memory_type(op)
             if list.is_empty(p.memory) || wasm_uint(raw, mut at)? > align {
                 return Error("invalid memory access")
             }
-            a = wasm_uint(raw, mut at)?
+            let mut offset = wasm_uint(raw, mut at)?
+            if offset >= 0x10000000 {
+                offset = 0xfffffff
+            }
+            let mut v = 0u64
             if op >= 54 {
                 let _ = pop_type(mut stack, block, ty)?
+                v = pop(mut c, stack)
             } else {
                 push = ty
             }
             let _ = pop_type(mut stack, block, 127)?
+            let a = pop(mut c, stack)
+            let h = list.len(stack)
+            let x = in_slot(mut p, mut c, a, h)
+            if op >= 54 {
+                let y = in_slot(mut p, mut c, v, h + 1)
+                emit(mut c, access(op), x, y, offset)
+            } else {
+                load(mut c, access(op), STACK + h, x, offset)
+            }
         } else if op == 63 {
             if list.is_empty(p.memory) || byte(raw, mut at)? != 0 {
                 return Error("invalid memory")
             }
             push = 127
+            emit(mut c, 63, STACK + list.len(stack), 0, 0)
         } else if op >= 65 && op <= 68 {
-            a = literal(raw, mut at, op)?
+            push_literal(mut c, literal(raw, mut at, op)?)
             push = 192 - op
-            if list.len(p.init) - literals < 64 {
-                list.push(mut p.init, a)
-                op = 32
-                a = base + list.len(p.init) - literals - 1
-            }
         } else {
             let (input, output, binary) = wasm_math(op)?
             let _ = pop_type(mut stack, block, input)?
+            let v = pop(mut c, stack)
+            push = output
             if binary {
                 let _ = pop_type(mut stack, block, input)?
+                let a = pop(mut c, stack)
+                math(mut p, mut c, op, list.len(stack), a, v)
+            } else if op == 173 || op >= 188 {
+                list.push(mut c.operands, v)
+            } else {
+                unary(mut p, mut c, op, list.len(stack), v)
             }
-            push = output
         }
-        emit(mut p, op, base + list.len(stack), a, b)
         if op == 0 || op == 12 || op == 14 || op == 15 {
             blocks[top].dead = true
             list.truncate(mut stack, block.base)
+            list.truncate(mut c.operands, block.base)
         }
         if push != 64 {
             list.push(mut stack, push)
+            if list.len(c.operands) < list.len(stack) {
+                list.push(mut c.operands, STACK + list.len(stack) - 1)
+            }
             if base + list.len(stack) > high {
                 high = base + list.len(stack)
                 if high > 8192 {
@@ -354,12 +473,16 @@ fn body(mut p: Program, f: u64, raw: Bytes, counted: bool) -> Result[(), String]
     if at != list.len(raw) {
         return Error("trailing code")
     }
-    let extra = list.len(p.init) - literals
-    if high + extra > 8192 {
+    let reserved = std.order.max(
+        std.order.min(list.len(c.literals), 64),
+        list.len(p.init) - c.fixed,
+    )
+    let frame = high + reserved
+    if frame > 8192 {
         return Error("frame exceeds stack")
     }
-    p.funcs[f].frame = high + extra
+    p.funcs[f].frame = frame
     p.funcs[f].end = list.len(p.init)
-    resolve(mut p.code, mut p.labels, first, p.funcs[f].pc, high, extra)
+    encode(mut p, c, base, base + reserved)
     Ok(())
 }

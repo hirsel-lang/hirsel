@@ -44,14 +44,30 @@ flow, stack heights, initializers and segments. It accepts a closed subset
 of MVP with one nonempty memory, literal initializers, active segments,
 scalar signatures and a single `run(i32) -> i32` entry. It refuses imports,
 custom sections, start functions, memory growth and unsupported instructions
-even in unreachable code. The bytecode uses frame-relative slots, resolved
-branch destinations and a separate call stack. A pass over each function
-assigns frame slots to constants and forwards local reads within straight-line
-code. It stops at writes and control-flow joins. As in wasm3's
-`d_m3FoldSetLocal` and `d_m3FuseBranch`, a producer can write a local directly
-and an integer comparison can branch without storing its boolean.
-Both engines check memory
-bounds, indirect calls and arithmetic traps. Hirsel also checks host list
+even in unreachable code.
+
+Each operation is one 64-bit word: an eight-bit tag, two 14-bit frame slots
+and 28 bits that hold a third slot, an immediate, a memory offset or an
+absolute branch target. Translation keeps local reads and constants pending
+until something consumes them. It settles them at block entries, calls and
+joins, and before a write to the local. A producer can write a local
+directly, an integer operation or comparison can take a constant as an
+immediate, and every comparison can branch without storing its boolean.
+Slots are masked to the 8192-slot stack. The mask never changes one, because
+a call is refused unless the callee's whole frame fits. A frame reserves one
+slot for each constant, up to 64, whether or not it became an immediate.
+
+Four fused forms cover sequences that Clang emits for ordinary loops and
+arrays: a loop counter step with its compare and branch, an index shifted by
+the element size and loaded, a 32-bit sum of three terms or of a base and a
+shifted index, and a double-precision product added to or subtracted from a
+third value with both roundings kept.
+
+`interpret` calls nothing that returns to its loop, so the program counter,
+frame base and code pointer stay in registers. Float to integer truncation
+and rounding leave it for `convert` and re-enter.
+
+Both engines check memory bounds, indirect calls and arithmetic traps. Hirsel also checks host list
 indices and caps call depth at 1024. Both have 64 KiB of value stack with
 different frame layouts. Neither meters the guest.
 
