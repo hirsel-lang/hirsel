@@ -164,11 +164,16 @@ fn store_operand(
         put_immediate(mut code, width, v)
         return
     }
-    let mut reg = 6u8
-    if let Slot(slot) = from && op == 0x88 {
-        reg = held_in(mut code, mut frame, slot, 6)
+    // Only an instrumented access has its address in rcx, and its call left rsi free.
+    let mut reg = if base == 1 {
+        6u8
     } else {
-        fetch(mut code, mut frame, from, 6)
+        1
+    }
+    if let Slot(slot) = from && op == 0x88 {
+        reg = held_in(mut code, mut frame, slot, reg)
+    } else {
+        fetch(mut code, mut frame, from, reg)
     }
     store_at(mut code, width, op, reg, base, off)
 }
@@ -339,6 +344,118 @@ fn runtime_constant(
     value
 }
 
+// A binding that `rt.borrow`, `rt.borrow_mut` or `rt.ptr` only gives another kind.
+fn renamed(
+    m: source.syntax.Module,
+    callee: source.syntax.ExprId,
+    a: source.syntax.Range,
+    frame: Frame,
+    mut image: Image,
+) -> Option[(Operand, Kind, bool)] {
+    let source.syntax.Field(base: b, name: n) = source.syntax.expr(m, callee) else {
+        return None
+    }
+    let source.syntax.Name(token: t) = source.syntax.expr(m, b) else {
+        return None
+    }
+    if spelling(m, t) != "rt" {
+        return None
+    }
+    let name = spelling(m, n)
+    let start: u64 = int.widen(a.start)
+    let count: u64 = int.widen(a.len)
+    let borrows = (name == "borrow" || name == "borrow_mut") && count == 2
+    if !borrows && !(name == "ptr" && count == 1) {
+        return None
+    }
+    for i in start .. start + count {
+        if m.args[i].label != source.syntax.NO_TOKEN || m.args[i].mode != source.syntax.PLAIN {
+            return None
+        }
+    }
+    let (
+        Slot(slot),
+        from,
+        stable,
+    ) = operand(m, m.args[start + count - 1].value, frame, mut image)? else {
+        return None
+    }
+    if !borrows {
+        let Pointer(_, _) = from else {
+            return None
+        }
+        return Some((Slot(slot), Word, stable))
+    }
+    let Ok(layout) = name_arg(m, start) else {
+        return None
+    }
+    let id = named_value(image.types.named, layout)?
+    if from != Word {
+        return None
+    }
+    Some((Slot(slot), Pointer(id, name == "borrow_mut"), stable))
+}
+
+// Whether `e` assigns no binding of the code around it.
+fn steady(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        source.syntax.Literal(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Name(..)
+            | Unit(..) => true,
+        source.syntax.Unary(operand: v, ..) => steady(m, v),
+        source.syntax.Binary(left: l, right: r, ..) => steady(m, l) && steady(m, r),
+        source.syntax.Field(base: b, ..) => steady(m, b),
+        source.syntax.Index(base: b, index: i, ..) => steady(m, b) && steady(m, i),
+        source.syntax.Block(stmts: s, tail: Some(t), ..) => s.len == 0 && steady(m, t),
+        source.syntax.If(
+            condition: c,
+            yes: yes,
+            no: Some(no),
+            ..,
+        ) => steady(m, c) && steady(m, yes) && steady(m, no),
+        source.syntax.Call(args: a, ..) => {
+            let start: u64 = int.widen(a.start)
+            steady_arguments(m, start, start + int.widen(a.len))
+        },
+        source.syntax.If(no: None, ..)
+            | source.syntax.Block(tail: None, ..)
+            | source.syntax.Return(..)
+            | source.syntax.Loop(..)
+            | source.syntax.While(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Match(..)
+            | source.syntax.Elements(..)
+            | source.syntax.Repeat(..)
+            | source.syntax.Format(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Ascribe(..)
+            | source.syntax.Moved(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..) => false,
+    }
+}
+
+fn steady_arguments(m: source.syntax.Module, start: u64, end: u64) -> bool {
+    for i in start .. end {
+        if !steady(m, m.args[i].value) {
+            return false
+        }
+    }
+    true
+}
+
 // The operand `e` stands for, its kind and whether no later code can change it.
 fn operand(
     m: source.syntax.Module,
@@ -365,8 +482,10 @@ fn operand(
             Some((Fixed(size_of_kind(image.types, k)), Word, true))
         },
         source.syntax.Call(callee: callee, args: a, ..) => {
-            let v = runtime_constant(m, callee, a, image.types)?
-            Some((Fixed(v), Word, true))
+            if let Some(v) = runtime_constant(m, callee, a, image.types) {
+                return Some((Fixed(v), Word, true))
+            }
+            renamed(m, callee, a, frame, mut image)
         },
         source.syntax.Name(token: n) => local_operand(frame, spelling(m, n)),
         Unit(..)
@@ -419,7 +538,7 @@ fn operands(
         }
         return Ok((k, Some(right)))
     }
-    if let Some((left, k, true)) = operand(m, l, frame, mut image) {
+    if let Some((left, k, stable)) = operand(m, l, frame, mut image) && (stable || steady(m, r)) {
         if expression(m, r, mut frame, mut image)? != k {
             return Error("operand type mismatch")
         }
@@ -489,6 +608,7 @@ fn divide(mut code: Bytes, mut frame: Frame, d: u64) -> Result[(), String] {
         move_to(mut code, mut frame, 1)
         set_register(mut code, 0, by.factor)
         list.append(mut code, b"\x48\xf7\xe1") // mul rcx
+        occupy(mut frame.seating, NOW, register_bit(2))
         if by.wide {
             // sub rcx, rdx; shr rcx, 1; add rdx, rcx
             list.append(mut code, b"\x48\x29\xd1\x48\xd1\xe9\x48\x01\xca")
@@ -528,7 +648,23 @@ fn condition_code(op: u8, k: Kind) -> Result[u8, String] {
     Ok(codes[int.widen::[u8, u64](op - source.syntax.EQ)])
 }
 
+// The operator that holds for exchanged sides.
+fn mirrored(op: u8) -> u8 {
+    if op == source.syntax.LT {
+        source.syntax.GT
+    } else if op == source.syntax.LE {
+        source.syntax.GE
+    } else if op == source.syntax.GT {
+        source.syntax.LT
+    } else if op == source.syntax.GE {
+        source.syntax.LE
+    } else {
+        op
+    }
+}
+
 // Sets the flags for a comparison, or for a floating one leaves its sides in rax and rcx.
+// Returns the operator the flags answer.
 fn compare(
     m: source.syntax.Module,
     op: u8,
@@ -536,14 +672,25 @@ fn compare(
     r: source.syntax.ExprId,
     mut frame: Frame,
     mut image: Image,
-) -> Result[Kind, String] {
-    if let Some((Slot(slot), k, _)) = operand(m, l, frame, mut image) && !floating(k) {
+) -> Result[(Kind, u8), String] {
+    if let Some((left, k, stable)) = operand(m, l, frame, mut image) && !floating(k) {
         if let Some((right, other, _)) = operand(m, r, frame, mut image) {
-            if other != k {
+            if let Slot(slot) = left {
+                if other != k {
+                    return Error("operand type mismatch")
+                }
+                compare_slot(mut image.code, mut frame, slot, right)
+                return Ok((k, op))
+            }
+        } else if stable || steady(m, r) {
+            if expression(m, r, mut frame, mut image)? != k {
                 return Error("operand type mismatch")
             }
-            compare_slot(mut image.code, mut frame, slot, right)
-            return Ok(k)
+            match left {
+                Fixed(v) => compare_word(mut image.code, mut frame, k, v),
+                Slot(slot) => compare_held(mut image.code, mut frame, slot),
+            }
+            return Ok((k, mirrored(op)))
         }
     }
     let (k, right) = operands(m, op, l, r, mut frame, mut image)?
@@ -551,14 +698,14 @@ fn compare(
         if let Some(with) = right {
             fetch(mut image.code, mut frame, with, 1)
         }
-        return Ok(k)
+        return Ok((k, op))
     }
     match right {
         Some(Fixed(v)) => compare_word(mut image.code, mut frame, k, v),
         Some(Slot(slot)) => compare_held(mut image.code, mut frame, slot),
         None => list.append(mut image.code, b"\x48\x39\xc8"),
     }
-    Ok(k)
+    Ok((k, op))
 }
 
 fn compare_slot(mut code: Bytes, mut frame: Frame, slot: u64, right: Operand) {
@@ -627,11 +774,11 @@ fn arithmetic(
     mut image: Image,
 ) -> Result[Kind, String] {
     if comparison(op) {
-        let k = compare(m, op, l, r, mut frame, mut image)?
+        let (k, answered) = compare(m, op, l, r, mut frame, mut image)?
         if floating(k) {
             return fp_binary(mut image.code, op, k)
         }
-        let cc = condition_code(op, k)?
+        let cc = condition_code(answered, k)?
         list.push(mut image.code, 0x0f)
         list.push(mut image.code, 0x90 + cc)
         list.append(mut image.code, b"\xc0\x0f\xb6\xc0")
@@ -721,9 +868,10 @@ fn jump_on(
                 return Ok(())
             }
             if comparison(op) {
-                let k = compare(m, op, l, r, mut frame, mut image)?
+                let (k, answered) = compare(m, op, l, r, mut frame, mut image)?
                 if !floating(k) {
-                    list.push(mut out, flag_jump(mut image.code, condition_code(op, k)?, want))
+                    let cc = condition_code(answered, k)?
+                    list.push(mut out, flag_jump(mut image.code, cc, want))
                     return Ok(())
                 }
                 let _ = fp_binary(mut image.code, op, k)?
@@ -853,7 +1001,10 @@ fn enter_leaf(
             return Error("expected plain positional arguments")
         }
         let param = spelling(m, m.params[int.widen::[u32, u64](f.params.start) + i].name)
-        let local = settle(m, arg.value, param, false, mut frame, mut image)?
+        // The body names no binding of the caller, so only a later argument could change one.
+        let first: u64 = int.widen(a.start)
+        let shared = steady_arguments(m, first + i + 1, first + count)
+        let local = settle(m, arg.value, param, false, shared, mut frame, mut image)?
         if local.kind != sig.params[i] {
             return Error("argument \(i) type mismatch for \(name)")
         }
@@ -864,16 +1015,20 @@ fn enter_leaf(
     Ok(outer)
 }
 
-// A binding of `e`. An immutable one shares the operand `e` already is.
+// A binding of `e`. An immutable one shares the operand `e` already is, which must keep its
+// value unless `shared` says that nothing assigns it while the binding lasts.
 fn settle(
     m: source.syntax.Module,
     e: source.syntax.ExprId,
     name: String,
     mutable: bool,
+    shared: bool,
     mut frame: Frame,
     mut image: Image,
 ) -> Result[Local, String] {
-    if let Some((from, k, true)) = operand(m, e, frame, mut image) && !mutable {
+    if let Some(
+        (from, k, stable),
+    ) = operand(m, e, frame, mut image) && !mutable && (stable || shared) {
         return Ok(
             match from {
                 Fixed(
@@ -1150,7 +1305,10 @@ fn memory_access(
         return Ok(Some(Void))
     }
     let base = frame.slots
-    let (slot, off) = if let Some(known) = fixed_address(m, to, true, frame, mut image) {
+    let (
+        slot,
+        off,
+    ) = if let Some(known) = fixed_address(m, to, !steady(m, value), frame, mut image) {
         known
     } else {
         let spill = reserve(mut frame, 1)?
@@ -1164,7 +1322,7 @@ fn memory_access(
     }
     let held = held_in(mut image.code, mut frame, slot, 1)
     let (at, by) = observe(mut image, mut frame, true, width / 8, held, off)?
-    store_at(mut image.code, width, op, 0, at, by)
+    store_accumulator(mut image.code, mut frame, width, op, at, by)
     frame.slots = base
     Ok(Some(Void))
 }
@@ -1196,7 +1354,10 @@ fn arguments(
     for i in 0u64 .. count {
         let e = m.args[start + i].value
         if let Some((from, k, stable)) = operand(m, e, frame, mut image) {
-            if stable || last == count || i > last {
+            if stable
+                || last == count
+                || i > last
+                || steady_arguments(m, start + i + 1, start + count) {
                 list.push(mut out.from, from)
                 list.push(mut out.kinds, k)
                 continue
@@ -1300,11 +1461,12 @@ fn primitive(
     }
     if !spares_registers(name) {
         occupy(mut frame.seating, NOW, LOST_BITS)
+    } else if string.starts_with(name, "atomic_fetch") {
+        occupy(mut frame.seating, NOW, register_bit(2))
     }
     if let Some(size) = extent {
         if clears {
-            list.append(mut image.code, b"\x31\xc0")
-            fill_fixed(mut image.code, size)
+            fill_fixed(mut image.code, size, true)
         } else {
             copy_fixed(mut image.code, size)
         }
@@ -1351,7 +1513,8 @@ fn mapping(
     Ok(Word)
 }
 
-// Whether a primitive leaves r8 to r11 alone once its arguments are placed.
+// Whether a primitive writes no register of a slot but those of its arguments, and rdx in an
+// `atomic_fetch`.
 fn spares_registers(name: String) -> bool {
     string.starts_with(name, "atomic_")
         || name == "fence"
@@ -1460,7 +1623,9 @@ fn deposit(mut image: Image, mut frame: Frame, kind: Kind, dest: u64) -> Result[
         let size = size_of_kind(image.types, kind)
         let _ = observe(mut image, mut frame, false, size, 0, 0)?
         from_rax(mut image.code, 6)
+        occupy(mut frame.seating, NOW, register_bit(6))
         restore(mut image.code, mut frame, dest, 7)
+        occupy(mut frame.seating, NOW, register_bit(7))
         copy_fixed(mut image.code, size)
     }
     Ok(())
@@ -1720,8 +1885,8 @@ fn assemble(
             }
         } else {
             home_address(mut image.code, mut frame, home, 0, 7)
-            list.append(mut image.code, b"\x31\xc0")
-            fill_fixed(mut image.code, size)
+            occupy(mut frame.seating, NOW, register_bit(7))
+            fill_fixed(mut image.code, size, true)
             if let Some(t) = tag {
                 home_store(mut image.code, mut frame, home, 0, 4, Some(t), false)
             }
@@ -1739,7 +1904,9 @@ fn assemble(
             if let Data(_) = p.field.kind {
                 let _ = observe(mut image, mut frame, false, n, 0, 0)?
                 from_rax(mut image.code, 6)
+                occupy(mut frame.seating, NOW, register_bit(6))
                 home_address(mut image.code, mut frame, home, p.field.offset, 7)
+                occupy(mut frame.seating, NOW, register_bit(7))
                 copy_fixed(mut image.code, n)
             } else {
                 home_store(mut image.code, mut frame, home, p.field.offset, n, None, at_hand)

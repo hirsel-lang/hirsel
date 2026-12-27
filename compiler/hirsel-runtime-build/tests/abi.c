@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
+#include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/mman.h>
 #if defined(__APPLE__) && defined(ABI_MATRIX_ONLY)
 #define assert(expr) ((expr) ? (void)0 : __builtin_trap())
@@ -304,6 +306,87 @@ static void once(void) {
     assert(hirsel_core_once(again, 8, change) == (2 | 4 | 32) + 11 * 256 + 1000 * 65536);
 }
 
+extern void hirsel_core_alias(word *, word, word);
+extern word hirsel_core_clobbers(word *, word, word, word, word (*)(word *));
+extern word hirsel_core_fetch(word *, word, word);
+extern word hirsel_core_swap(word *, word, word);
+extern word hirsel_core_update(word *, word);
+
+static word blend(word a, word b) { return a * 3 + b; }
+static word drift(word a, word b) { return (a + b) ^ a ^ (b << 1); }
+
+static void alias(word x, word y) {
+    word got[12] = {0}, want[12] = {0};
+    bool moves = y > 9;
+    word a = x;
+    want[0] = x * 3 + (moves ? x + 5 : y);
+    a = moves ? x + 5 : x;
+    want[1] = a;
+    word right = moves ? y + 1 : y;
+    bool less = a < right;
+    if (moves) a = y;
+    want[2] = less ? a + 1 : a;
+    a = blend(a, a);
+    a = drift(a, y);
+    a = drift(y, a);
+    for (word i = 0; i < 5; i++) a = blend(a, i);
+    want[3] = a;
+    want[4] = moves ? a : y;
+    want[moves ? 7 : 6] = x;
+    want[9] = moves ? a : y;
+    want[moves ? 10 : 8] = blend(y, a);
+    hirsel_core_alias(got, x, y);
+    for (word i = 0; i < 12; i++) assert(got[i] == want[i]);
+}
+
+static void clobbers(word x, word y, word n) {
+    word at[16], was[16];
+    for (word i = 0; i < 16; i++) at[i] = was[i] = i * BEFORE;
+    if (n & 1) at[0] = was[0] = x;
+    word a = x + 1, b = y ^ x, shifted = (a << (n & 63)) + (b >> (n & 31));
+    word whole = shifted / 1000 + b / 7, wide = whole * a + b * y;
+    word seen = was[0], added = was[1], kept = was[2];
+    if (seen == x) was[0] = y;
+    was[1] += b;
+    was[2] |= a;
+    memcpy(was + 5, was, 24);
+    memcpy(was + 8, was + 5, n & 15);
+    memset(was + 10, 0, n & 7);
+    word after = (((((a * 3 + b) * 3 + shifted) * 3 + whole) * 3 + wide) * 3 + seen) * 3 + added;
+    after = after * 3 + kept + a + b + (x ^ y) + n;
+    word called = was[3] += 1000;
+    word want = after * 3 + called + a * 5 + b * 7 + shifted + whole + wide + seen + added + kept + x + y + n;
+    assert(hirsel_core_clobbers(at, x, y, n, change) == want);
+    assert(!memcmp(at, was, sizeof at));
+}
+
+static void atomics(word x, word y) {
+    word at[2] = {AFTER, x};
+    assert(hirsel_core_fetch(at, x, y) == AFTER * 3 + y && at[0] == (AFTER | x));
+    assert(hirsel_core_swap(at + 1, x, y) == x * 3 + y && at[1] == x + 1);
+    assert(hirsel_core_swap(at + 1, x, y) == (x + 1) * 3 + y && at[1] == x + 1);
+}
+
+static void update(word x) {
+    word at[14], want[14];
+    for (word i = 0; i < 14; i++) at[i] = want[i] = (i + 1) * BEFORE;
+    want[0] += x;
+    want[1] -= 0x7f;
+    want[2] &= ~(word)0x7f;
+    want[3] ^= x;
+    want[4] |= 0x80;
+    want[5] += UINT64_C(1) << 32;
+    want[6] = want[5] - x;
+    want[7] *= x;
+    want[8] = x - want[8];
+    want[9] = (want[9] & ~(word)UINT32_MAX) | (uint32_t)(want[9] + x);
+    want[10] = (uint32_t)want[10] + x;
+    want[11] += x - 3;
+    want[12] += x;
+    assert(hirsel_core_update(at, x) == want[12]);
+    assert(!memcmp(at, want, sizeof at));
+}
+
 static void operands(void) {
     once();
     for (word i = 0; i < COUNT; i++) {
@@ -311,7 +394,11 @@ static void operands(void) {
         for (word j = 0; j < COUNT; j++) {
             rank(EDGES[i], EDGES[j]);
             fold(EDGES[i], EDGES[j]);
+            alias(EDGES[i], EDGES[j]);
+            clobbers(EDGES[i], EDGES[j], i * 7 + j);
+            atomics(EDGES[i], EDGES[j]);
         }
+        update(EDGES[i]);
     }
 }
 
@@ -403,10 +490,8 @@ int main(void) {
 #include <math.h>
 #include <netinet/in.h>
 #include <pthread.h>
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 

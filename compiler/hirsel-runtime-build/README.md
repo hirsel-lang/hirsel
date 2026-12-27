@@ -109,9 +109,10 @@ and [Linux C consumer](tests/abi.c) for runnable examples.
   memory and use a hidden result pointer. Homogeneous floating records up
   to 16 bytes use one XMM register per eightbyte. Pass small records that
   mix floating and other field types by pointer.
-* On x86-64 the most used words of a frame live in registers. R8 to R11 hold
-  a word only while no call or intrinsic runs. RBX and R12 to R15 outlast
-  both, so an intrinsic must preserve them.
+* On x86-64 the most used words of a frame live in registers. RDX, RSI, RDI
+  and R8 to R11 hold a word only while no call or intrinsic writes them. RBX
+  and R12 to R15 outlast both, so an intrinsic must preserve them. RAX and RCX
+  hold nothing between expressions.
 * Use `u8`, `u16`, `u32`, `u64`, their signed `i` counterparts, and `bool`.
   Unsuffixed positive integers default to u64, negative integers to i64,
   and floats to f64. Use literal suffixes for other widths. Integer casts
