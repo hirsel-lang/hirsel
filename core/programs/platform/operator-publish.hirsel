@@ -2,6 +2,16 @@ const UPLOAD_CHUNK: u64 = 262144
 
 const TURN_RETRY_NS: u64 = 250000000
 
+// How long a host gets to say what it does with a request.
+const PHASE_MS: u64 = 10000
+
+/// How long a publication waits for its host. The host ends its own work on a request, and gives
+/// each root its own time, so a client that ends before it only loses the answer.
+pub type Patience =
+    Once(Until)
+    // Waits this many milliseconds at a time, for as long as the host still works on the root.
+    | WhileWorking(Clock, u64)
+
 pub type MemberOutcome =
     MemberInstalled(u64, Bytes)
     | MemberUnchanged(Bytes, Bytes)
@@ -595,12 +605,12 @@ fn publish_root(
     root: RootAsk,
     object: scoped fn(launcher.Wanted) -> Option[Bytes] waits,
     approve: scoped fn(Shown) -> bool waits,
-    until: Until,
+    patience: Patience,
 ) -> Result[MemberOutcome, PublishError] waits {
+    let mut until = wait_end(patience)
+    let mut told: Option[OpenStep] = None
     loop {
-        let mut link = connect(client.route, until) ?=> |e| Client(Exchange(e))
-        let outcome = follow(mut link, client, root, false, object, approve, until)
-        hang_up(take link)
+        let outcome = join_root(client, root, object, approve, until)
         // Busy means the root's turn is not free yet, such as while a dependency becomes ready.
         if let Error(Client(Refusal(BusyClass, _))) = outcome {
             if let At(clock, deadline) = until {
@@ -611,8 +621,97 @@ fn publish_root(
                 }
             }
         }
+        if let WhileWorking(..) = patience && ran_out(outcome, until) {
+            if let Some(step) = root_step(client, root, patience) {
+                // A step the host does not end by itself is waited out once.
+                if step == Timed || told != Some(step) {
+                    told = Some(step)
+                    until = wait_end(patience)
+                    continue
+                }
+            }
+        }
         return take outcome
     }
+}
+
+fn join_root(
+    client: OperatorClient,
+    root: RootAsk,
+    object: scoped fn(launcher.Wanted) -> Option[Bytes] waits,
+    approve: scoped fn(Shown) -> bool waits,
+    until: Until,
+) -> Result[MemberOutcome, PublishError] waits {
+    let mut link = connect(client.route, until) ?=> |e| Client(Exchange(e))
+    let outcome = follow(mut link, client, root, false, object, approve, until)
+    hang_up(take link)
+    take outcome
+}
+
+/// The end of one wait that starts now.
+pub fn wait_end(patience: Patience) -> Until {
+    match patience {
+        Once(until) => until,
+        WhileWorking(clock, ms) => {
+            At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), ms))
+        },
+    }
+}
+
+// Whether the wait ended before the host said how the root ended.
+fn ran_out(outcome: Result[MemberOutcome, PublishError], until: Until) -> bool {
+    let At(clock, deadline) = until else {
+        return false
+    }
+    if let Error(
+        Client(UnknownOutcome(_, Unavailable) | Exchange(Unavailable) | Refusal(BusyClass, _)),
+    ) = view outcome {
+        // A busy root returns when no retry fits.
+        return int.saturating_add(host.mono_ns(clock), TURN_RETRY_NS) >= deadline
+    }
+    false
+}
+
+// How far the host has a root.
+type OpenStep: key =
+    Unbegun
+    // Ends at the host's own admission deadline.
+    | Timed
+    | Starting
+    | Undecided
+    | StoreWait
+    | Retiring
+    // The host has the outcome, which joining the root again returns.
+    | Ended
+
+// None when the host does not answer.
+fn root_step(client: OperatorClient, root: RootAsk, patience: Patience) -> Option[OpenStep] waits {
+    let WhileWorking(clock, _) = patience else {
+        return None
+    }
+    let until: Until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), PHASE_MS))
+    let status = match operation_status(client, root.id, until) {
+        Ok(take status) => take status,
+        Error(NotRecorded) => return Some(Unbegun),
+        Error(Exchange(..) | Refusal(..) | Conflict(..) | UnknownOutcome(..)) => return None,
+    }
+    Some(
+        match view status.phase {
+            operator.AwaitInput(_)
+                | operator.AdmittingPhase(_)
+                | operator.AwaitConfirm(_)
+                | operator.AssemblingPhase(_)
+                | operator.PreparingPhase(_) => Timed,
+            operator.PendingPhase(..) => Starting,
+            operator.UndecidedPhase(..) => Undecided,
+            operator.AwaitStorePhase(_) => StoreWait,
+            operator.RetiringPhase => Retiring,
+            operator.InstalledPhase(..)
+                | operator.FailedPhase(..)
+                | operator.AwaitDecision(_)
+                | operator.RetiredPhase => Ended,
+        },
+    )
 }
 
 /// Save the revision, then deploy its roots one at a time in dependency order.
@@ -624,18 +723,18 @@ pub fn publish_revision(
     record: scoped fn(Operation) -> bool waits,
     object: scoped fn(launcher.Wanted) -> Option[Bytes] waits,
     approve: scoped fn(Shown) -> bool waits,
-    until: Until,
+    patience: Patience,
 ) -> Result[PublishedRevision, ClientError] waits {
     let Some(order) = publish_order(plan) else {
         return Error(Exchange(Malformed))
     }
-    let saved = save_revision(client, plan, record, until)?
+    let saved = save_revision(client, plan, record, wait_end(patience))?
     let mut members: List[PublishedMember] = list.new()
     let Revision(_) = view saved else {
         return Ok(PublishedRevision(saved: take saved, members: take members))
     }
     for root in order {
-        let outcome = publish_root(client, root, object, approve, until)
+        let outcome = publish_root(client, root, object, approve, patience)
         let done = match view outcome {
             Ok(MemberInstalled(..)) | Ok(MemberUnchanged(..)) | Ok(MemberRetired) => true,
             Ok(
