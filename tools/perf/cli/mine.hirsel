@@ -169,6 +169,7 @@ pub fn evaluate_interleaved_ab(
     let mut cycle_ratios: List[f64] = list.new()
     let mut insn_ratios: List[f64] = list.new()
     let mut bracket_rows: List[(u64, u64, u64)] = list.new()
+    let mut digests_matched = false
     for s in samples {
         let a_dig = string.from(string.trim(s.a_digest))
         let b_dig = string.from(string.trim(s.b_digest))
@@ -200,7 +201,7 @@ pub fn evaluate_interleaved_ab(
                 median_insn_ratio: 0.0,
                 insns_admitted: false,
                 cycles_qualification: ZeroBaseline,
-                digests_matched: true,
+                digests_matched: digests_matched,
                 reason: "round \(s.round) reported zero baseline cycles or instructions",
             )
         }
@@ -214,6 +215,7 @@ pub fn evaluate_interleaved_ab(
         list.push(mut cycle_ratios, cr)
         list.push(mut insn_ratios, ir)
     }
+    digests_matched = true
     let bracket_reading = runners.bracket.paired(bracket_rows, false, 1u64)
     let Some(med_insn) = median_f64(insn_ratios) else {
         return InterleavedSummary(
@@ -227,7 +229,7 @@ pub fn evaluate_interleaved_ab(
             median_insn_ratio: 0.0,
             insns_admitted: false,
             cycles_qualification: ZeroBaseline,
-            digests_matched: true,
+            digests_matched: digests_matched,
             reason: "failed to compute instruction median ratio",
         )
     }
@@ -243,7 +245,7 @@ pub fn evaluate_interleaved_ab(
             median_insn_ratio: med_insn,
             insns_admitted: true,
             cycles_qualification: ZeroBaseline,
-            digests_matched: true,
+            digests_matched: digests_matched,
             reason: "zero median cycle ratio; instructions:u still admitted",
         )
     }
@@ -259,7 +261,7 @@ pub fn evaluate_interleaved_ab(
             median_insn_ratio: med_insn,
             insns_admitted: true,
             cycles_qualification: TooFewRounds,
-            digests_matched: true,
+            digests_matched: digests_matched,
             reason: "collected \(n) rounds (< \(MIN_INTERLEAVED_ROUNDS)); instructions:u admitted, cycles need more rounds",
         )
     }
@@ -276,7 +278,7 @@ pub fn evaluate_interleaved_ab(
             median_insn_ratio: med_insn,
             insns_admitted: true,
             cycles_qualification: Qualified,
-            digests_matched: true,
+            digests_matched: digests_matched,
             reason: "qualified on pinned P-core \(pcore_cpu) across \(n) interleaved pairs (MAD <= threshold, load1 metadata only)",
         )
     } else {
@@ -291,7 +293,7 @@ pub fn evaluate_interleaved_ab(
             median_insn_ratio: med_insn,
             insns_admitted: true,
             cycles_qualification: NoisyMadExceeded,
-            digests_matched: true,
+            digests_matched: digests_matched,
             reason: "paired-ratio MAD exceeded threshold; cycles rejected as noisy while instructions:u remains admitted",
         )
     }
@@ -480,14 +482,21 @@ fn publish_mine(
     d: Dir,
     rows: List[MineReceipt],
 ) -> Result[Report, Fail] waits {
-    let (md, json, n) = mine_markdown(rows)
+    let (md, json, n) = mine_markdown(clone(rows))
+    let (runtime_json, runtime_md) = runtime_board(clone(env), d, clone(rows))
+    let (compile_json, compile_md) = compile_board(d)
     put(d, "veins.json", json)?
+    put(d, "whole_stack.json", runtime_json)?
+    put(d, "whole_stack.md", clone(runtime_md))?
+    put(d, "compile_speed.json", compile_json)?
+    put(d, "compile_speed.md", clone(compile_md))?
     let old_md = match need_text(d, "VEINS.md", 67108864u64) {
         Ok(text) => text,
         Error(_) => "",
     }
     let md_good = n > 0u64 || !snapshot_is_populated(old_md, "veins")
-    put(d, "VEINS.md", preserve_snapshot(old_md, md, "veins"))?
+    let combined = "\(md)\n\(runtime_md)\n\(compile_md)"
+    put(d, "VEINS.md", preserve_snapshot(old_md, combined, "veins"))?
     let mut inputs: List[model.coverage.Workload] = []
     let mut findings: List[model.mine.JoinedFinding] = []
     let mut kit = ""
@@ -534,7 +543,7 @@ fn publish_mine(
             Error(_) => "",
         }
         if md_good || !snapshot_is_populated(old_parent_md, "veins") {
-            put(parent, "VEINS.md", preserve_snapshot(old_parent_md, md, "veins"))?
+            put(parent, "VEINS.md", preserve_snapshot(old_parent_md, combined, "veins"))?
         }
         if kit != "" && !list.is_empty(inputs) {
             let matrix = model.coverage.derive_matrix(kit, "\(env.now)", inputs, findings)
@@ -587,6 +596,213 @@ pub fn preserve_snapshot(previous: String, next: String, kind: String) -> String
     clone(previous)
 }
 
+fn optional_board_text(d: Dir, names: List[String]) -> String waits {
+    for name in names {
+        match need_text(d, name, EVIDENCE_OUTPUT_MAX) {
+            Ok(text) => return text,
+            Error(_) => (),
+        }
+    }
+    ""
+}
+
+fn sidecar_rows(d: Dir) -> List[model.whole_stack.SidecarRow] waits {
+    let mut entries: List[std.dir.Entry] = []
+    let _ = std.dir.list(d, mut entries, None)
+    let mut out: List[model.whole_stack.SidecarRow] = list.new()
+    for entry in entries {
+        if !string.starts_with(entry.name, "whole_stack") && entry.name != "evidence.json" {
+            continue
+        }
+        let Ok(raw) = need_text(d, entry.name, EVIDENCE_OUTPUT_MAX) else {
+            continue
+        }
+        if let Ok(rows) = model.whole_stack.parse(raw) {
+            for row in rows {
+                list.push(mut out, clone(row))
+            }
+        }
+    }
+    list.sort_stable(
+        mut out,
+        scoped fn(a: model.whole_stack.SidecarRow, b: model.whole_stack.SidecarRow) -> Order {
+            order.compare(model.whole_stack.digest_key(a), model.whole_stack.digest_key(b))
+        },
+    )
+    out
+}
+
+fn compile_reports(d: Dir) -> List[model.compile_speed.CompileReport] waits {
+    let raw = optional_board_text(
+        d,
+        ["compile_stats.report_json", "compile_speed.json", "report-phases.json"],
+    )
+    if raw == "" {
+        return []
+    }
+    match model.compile_speed.parse_report(raw) {
+        Ok(report) => [report],
+        Error(_) => [],
+    }
+}
+
+fn receipt_digest_matches(rows: List[MineReceipt], workload: String) -> bool {
+    for row in rows {
+        if row.id != workload {
+            continue
+        }
+        let (Some(candidate), Some(reference)) = (row.candidate, row.reference) else {
+            return false
+        }
+        return model.mine.pair_gate(candidate, reference) == model.mine.DigestMatched
+    }
+    false
+}
+
+fn runtime_site_share(rows: List[MineReceipt], workload: String, function: String) -> (f64, u64) {
+    let mut share: f64 = 0.0
+    let mut samples = 0u64
+    for row in rows {
+        if row.id != workload {
+            continue
+        }
+        samples = order.max(samples, row.profile_samples)
+        for finding in row.findings {
+            if finding.function == function {
+                let candidate_share = option.unwrap_or(finding.cycle_share, 0.0)
+                if candidate_share > share {
+                    share = candidate_share
+                }
+                samples = order.max(samples, finding.samples)
+            }
+        }
+    }
+    (share, samples)
+}
+
+fn baseline_ratios(env: Env) -> List[model.whole_stack.BaselineRatio] waits {
+    let Ok(root) = std.dir.narrow(env.data, "tools/perf/mine/veins") else {
+        return []
+    }
+    let Ok(ids) = mine.veins.discover(root) else {
+        return []
+    }
+    let mut out: List[model.whole_stack.BaselineRatio] = list.new()
+    for id in ids {
+        let Ok(repro) = mine.veins.load(root, id) else {
+            continue
+        }
+        let b = view repro.baseline
+        if list.is_empty(b.origins) || b.cycle_ratio_ppm == 0u64 {
+            continue
+        }
+        let origin = view b.origins[0]
+        list.push(
+            mut out,
+            model.whole_stack.BaselineRatio(
+                vein: clone(b.id),
+                workload: clone(origin.workload_id),
+                ratio_low_ci: float.from_int(b.cycle_ratio_ppm) / 1000000.0,
+                digests_matched: false,
+                executable: true,
+            ),
+        )
+    }
+    out
+}
+
+fn runtime_board(env: Env, d: Dir, rows: List[MineReceipt]) -> (String, String) waits {
+    let sidecars = sidecar_rows(d)
+    let baselines = baseline_ratios(env)
+    let mut sites: List[model.whole_stack.RuntimeSite] = list.new()
+    for sidecar in sidecars {
+        for baseline in baselines {
+            let (share, samples) = runtime_site_share(rows, baseline.workload, sidecar.function)
+            let mut joined = model.whole_stack.join_baseline_ratio(
+                clone(baseline),
+                baseline.workload, "\(sidecar.function)#\(sidecar.body_digest)",
+                share,
+                samples,
+                sidecar.code_bytes,
+            )
+            joined.digests_matched = receipt_digest_matches(rows, baseline.workload)
+            if share > 0.0 {
+                list.push(mut sites, take joined)
+            }
+        }
+    }
+    // `driver.bracketed` may publish directly measured ablation rows. Keep
+    // their floor and digest gates explicit, and never turn a malformed row
+    // into a ranked candidate.
+    let ablation = optional_board_text(d, ["driver.bracketed.json", "ablation.json"])
+    if ablation != "" {
+        region g {
+            let Ok(doc) = std.json.parse(g, ablation) else {
+                return (model.whole_stack.render_json([]), model.whole_stack.render_markdown([]))
+            }
+            let Ok(values) = std.json.array_field(doc, "rows") else {
+                return (model.whole_stack.render_json([]), model.whole_stack.render_markdown([]))
+            }
+            let n = option.unwrap_or(std.json.array_len(values), 0u64)
+            for i in 0u64 .. n {
+                let Some(value) = std.json.array_get(values, i) else {
+                    continue
+                }
+                let Ok(vein) = std.json.text_field(value, "vein") else {
+                    continue
+                }
+                let Ok(workload) = std.json.text_field(value, "workload") else {
+                    continue
+                }
+                let Ok(site) = std.json.text_field(value, "site") else {
+                    continue
+                }
+                let Ok(ratio) = std.json.f64_field(value, "ratio_low_ci") else {
+                    continue
+                }
+                let samples = match std.json.opt_u64_field(value, "samples") {
+                    Ok(Some(value)) => value,
+                    Ok(None) | Error(..) => 0u64,
+                }
+                let code_size = match std.json.opt_u64_field(value, "code_bytes") {
+                    Ok(Some(value)) => value,
+                    Ok(None) | Error(..) => 0u64,
+                }
+                let digest = match std.json.opt_bool_field(value, "digests_matched") {
+                    Ok(Some(value)) => value,
+                    Ok(None) | Error(..) => false,
+                }
+                let base = model.whole_stack.BaselineRatio(
+                    vein: clone(vein),
+                    workload: clone(workload),
+                    ratio_low_ci: ratio,
+                    digests_matched: digest,
+                    executable: true,
+                )
+                list.push(
+                    mut sites,
+                    model.whole_stack.join_baseline_ratio(
+                        base,
+                        workload,
+                        site,
+                        1.0,
+                        samples,
+                        code_size,
+                    ),
+                )
+            }
+        }
+    }
+    let ranked = model.whole_stack.runtime_rank(sites)
+    (model.whole_stack.render_json(clone(ranked)), model.whole_stack.render_markdown(ranked))
+}
+
+fn compile_board(d: Dir) -> (String, String) waits {
+    let reports = compile_reports(d)
+    let ranked = model.compile_speed.rank(reports)
+    (model.compile_speed.render_json(clone(ranked)), model.compile_speed.render_markdown(ranked))
+}
+
 fn coverage_observations(row: MineReceipt) -> List[model.coverage.Observation] {
     let mut observed = clone(row.observations)
     if let Some(census) = row.census {
@@ -616,6 +832,18 @@ fn kit_word(path: String) -> String {
     std.string.push_replaced(mut s, path, "'", "'\\''")
     string.push(mut s, "'")
     take s
+}
+
+// %h is expanded on the miner host before SSH. Remote boxes have a different
+// login name, so preserve the cache suffix and resolve /home/* via remote HOME.
+fn remote_home_path(path: String) -> String {
+    if !string.starts_with(path, "/home/") {
+        return clone(path)
+    }
+    let Some(slash) = string.find(path, 6u64, "/") else {
+        return "$HOME"
+    }
+    "$HOME\(string.slice(path, slash, string.byte_len(path)))"
 }
 
 fn ssh_args(box: String, cmd: String) -> List[String] {
@@ -756,7 +984,7 @@ fn portable_run(env: Env, j: MineJob, archive: String) -> Result[String, String]
         ?=> |e| "cannot open portable archive: \(host.durable.io_text(e))"
     let root = "$HOME/.cache/hirsel-scratch/\(j.scratch)"
     let row_id = portable_row_id(j.id)
-    let cmd = "set -eu; exec 2>&1; mkdir -p \"$HOME/.cache/hirsel-scratch\"; exec 9>\"$HOME/.cache/hirsel-scratch/portable-run.lock\"; flock 9; d=\(root); rm -rf -- \"$d\"; mkdir -p \"$d/toolchain\"; tar -xzf - -C \"$d\"; ln -sf \"$HOME/.cache/hirsel/self-host/hirsel\" \"$d/toolchain/hirsel\"; ln -sfn \"$HOME/.cache/hirsel/self-host/toolchain\" \"$d/toolchain/toolchain\"; cd \"$d\"; h=\"$HOME/.cache/hirsel/self-host/hirsel\"; printf 'KIT_SHA %s\\n' \"$(basename \"$(dirname \"$(readlink -f \"$h\")\")\")\"; \"$h\" lock runner/portable --package-store runner/vendor; \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase prepare --rows \(row_id); \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase measure --rows \(row_id); f=$(find \"$d/results\" -type f -name result.json | sort | tail -1); test -n \"$f\"; printf 'PORTABLE_RESULT_JSON_BEGIN\\n'; cat \"$f\"; printf '\\nPORTABLE_RESULT_JSON_END\\n';"
+    let cmd = "set -eu; export PATH=\"$HOME/.cargo/bin:$PATH\"; exec 2>&1; mkdir -p \"$HOME/.cache/hirsel-scratch\"; exec 9>\"$HOME/.cache/hirsel-scratch/portable-run.lock\"; flock 9; d=\(root); rm -rf -- \"$d\"; mkdir -p \"$d/toolchain\"; tar -xzf - -C \"$d\"; ln -sf \"$HOME/.cache/hirsel/self-host/hirsel\" \"$d/toolchain/hirsel\"; ln -sfn \"$HOME/.cache/hirsel/self-host/toolchain\" \"$d/toolchain/toolchain\"; cd \"$d\"; h=\"$HOME/.cache/hirsel/self-host/hirsel\"; printf 'KIT_SHA %s\\n' \"$(basename \"$(dirname \"$(readlink -f \"$h\")\")\")\"; \"$h\" lock runner/portable --package-store runner/vendor; \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase prepare --rows \(row_id); \"$h\" run runner/portable --frozen --release --package-store runner/vendor --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$d\" \"$PATH\" \"$HOME\" --phase measure --rows \(row_id); f=$(find \"$d/results\" -type f -name result.json | sort | tail -1); test -n \"$f\"; printf 'PORTABLE_RESULT_JSON_BEGIN\\n'; cat \"$f\"; printf '\\nPORTABLE_RESULT_JSON_END\\n';"
     let deadline = core.host.mono_ns(env.c) + 3600u64 * 1000000000u64
     let reply = transport.stream(
         env.e,
@@ -1018,7 +1246,7 @@ fn job_prefix(j: MineJob, f: Fixture) -> String {
         #|set -eu
         #|export LC_ALL=C HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=4
         #|p="$HOME/.cache/hirsel-bench-peers"
-    "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\nsrc=\(root)\nh=\(kit_word(j.kit))\na=\(kit_word(j.base))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n"
+    "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\nsrc=\(root)\nh=\(kit_word(remote_home_path(j.kit)))\na=\(kit_word(remote_home_path(j.base)))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n"
 }
 
 fn measure_cmd(j: MineJob, f: Fixture) -> String {
@@ -1471,7 +1699,8 @@ type PortableMetric {
     instructions: u64,
     cycles: u64,
     branch_misses: Option[u64],
-    cache_misses: Option[u64]
+    cache_misses: Option[u64],
+    samples: u64
 }
 
 fn portable_metric_value[in r](row: std.json.Json in r, prefix: String) -> Option[f64] {
@@ -1504,6 +1733,24 @@ fn portable_counter[in r](row: std.json.Json in r, field: String, prefix: String
         return None
     }
     result.ok(float.to_int(float.round(value)))
+}
+
+fn portable_metric_samples[in r](row: std.json.Json in r) -> u64 {
+    let Ok(metrics) = std.json.array_field(row, "metrics") else {
+        return 0u64
+    }
+    let mut peak = 0u64
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(metrics), 0u64) {
+        let Some(metric) = std.json.array_get(metrics, i) else {
+            continue
+        }
+        if let Ok(values) = std.json.array_field(metric, "samples") {
+            peak = order.max(peak, option.unwrap_or(std.json.array_len(values), 0u64))
+        } else if let Ok(count) = std.json.u64_field(metric, "sample_count") {
+            peak = order.max(peak, count)
+        }
+    }
+    peak
 }
 
 fn mine_portable_kit(raw: String) -> Option[String] {
@@ -1565,22 +1812,12 @@ fn mine_portable_metrics(
             let engine = std.json.text_field(row, "engine") ?=> |_| "portable row has no engine"
             let digest = std.json.text_field(row, "workload_sha256")
                 ?=> |_| "portable row has no source digest"
-            // Some hosts publish the checked counter-derived metrics while
-            // omitting optional top-level raw fields. Pair those same values.
-            let instructions = match portable_counter(
-                row,
-                "raw_instructions",
-                "instructions_per_",
-            ) {
-                Some(value) => value,
-                None => portable_counter(row, "raw_cycles", "ns_per_")
-                    ?=> |_| "portable row has no instructions counter or metric",
-            }
-            let cycles = match portable_counter(row, "raw_cycles", "cycles_per_") {
-                Some(value) => value,
-                None => portable_counter(row, "raw_instructions", "ns_per_")
-                    ?=> |_| "portable row has no cycles counter or metric",
-            }
+            // Counter events are optional. Missing instructions and cycles stay
+            // missing instead of being inferred from wall time or another PMU.
+            let instructions = portable_counter(row, "raw_instructions", "instructions_per_")
+                ?=> |_| "portable row is missing instructions:u"
+            let cycles = portable_counter(row, "raw_cycles", "cycles_per_")
+                ?=> |_| "portable row is missing cycles:u"
             if instructions == 0u64 || cycles == 0u64 {
                 continue
             }
@@ -1594,6 +1831,7 @@ fn mine_portable_metrics(
                     cycles: cycles,
                     branch_misses: portable_counter(row, "raw_branch_misses", "branch_misses_per_"),
                     cache_misses: portable_counter(row, "raw_cache_misses", "cache_misses_per_"),
+                    samples: portable_metric_samples(row),
                 ),
             )
         }
@@ -1638,9 +1876,15 @@ fn mine_portable_receipt(
     let mut c_cache: List[u64] = list.new()
     let mut rounds: List[PairSample] = list.new()
     let mut source = ""
+    let mut peak_samples = 0u64
+    let mut digests_matched = false
     for i in 0u64 .. list.len(candidates) {
         let c = view candidates[i]
         let p = view references[i]
+        if c.digest == "" || p.digest == "" || c.digest != p.digest {
+            return Error("portable output/state digest mismatch or missing")
+        }
+        peak_samples = order.max(peak_samples, order.max(c.samples, p.samples))
         list.push(mut c_insns, c.instructions)
         list.push(mut c_cycles, c.cycles)
         list.push(mut p_insns, p.instructions)
@@ -1667,6 +1911,7 @@ fn mine_portable_receipt(
             ),
         )
     }
+    digests_matched = true
     let (ci, cim) = median_mad(c_insns)
     let (cc, ccm) = median_mad(c_cycles)
     let (pi, pim) = median_mad(p_insns)
@@ -1700,7 +1945,11 @@ fn mine_portable_receipt(
         source_sha: clone(source),
         cpu_model: clone(j.cpu_model),
         pinned_core: j.cpu,
-        digest_status: model.mine.DigestMatched,
+        digest_status: if digests_matched {
+            model.mine.DigestMatched
+        } else {
+            model.mine.MissingDigest
+        },
         output_digest: Some(clone(source)),
         state_digest: None,
         peer_name: clone(w.peer_label),
@@ -1720,7 +1969,11 @@ fn mine_portable_receipt(
         source_sha: clone(source),
         cpu_model: clone(j.cpu_model),
         pinned_core: j.cpu,
-        digest_status: model.mine.DigestMatched,
+        digest_status: if digests_matched {
+            model.mine.DigestMatched
+        } else {
+            model.mine.MissingDigest
+        },
         output_digest: Some(clone(source)),
         state_digest: None,
         peer_name: clone(p.engine),
@@ -1736,6 +1989,7 @@ fn mine_portable_receipt(
     let mut r = empty_receipt(j.id, j.box, now)
     r.case_name = "portable"
     r.status = "measured"
+    r.profile_samples = peak_samples
     r.candidate = Some(take candidate_receipt)
     r.reference = Some(take reference_receipt)
     let mut cycle_ratios: List[f64] = list.new()
@@ -1773,7 +2027,7 @@ fn mine_portable_receipt(
         } else {
             TooFewRounds
         },
-        digests_matched: true,
+        digests_matched: digests_matched,
         reason: "portable runner paired live Hirsel and peer rows",
     ))
     if let Some(v) = cp.branch_misses {
@@ -1954,6 +2208,11 @@ fn analyze_mine(
     let debug = image_bytes(env, j, "debug")?
     let costs = image_bytes(env, j, "costs.json")?
     let top = image_bytes(env, j, "top.json")?
+    if let Ok(sidecar) = image_bytes(env, j, "evidence.json") {
+        if let Ok(text) = string.from_utf8(sidecar) {
+            let _ = put(d, "whole_stack_\(j.id).json", text)
+        }
+    }
     let equal = runners.mine_census.marker_images_equal(plain, marked)?
     if !equal {
         list.push(
