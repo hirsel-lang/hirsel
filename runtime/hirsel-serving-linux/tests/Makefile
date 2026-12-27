@@ -117,11 +117,21 @@ packed: serving-layout-guard
 	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) runtime/hirsel-rt-host/tests/filter.hirsel $(HERE)/laws.hirsel > $(OUT)/laws.o
 	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_serving_tests $(OUT)/laws.o > $(OUT)/laws
 	chmod 500 $(OUT)/laws
+	cat runtime/hirsel-direct-shells/context_prefix.inc $(HERE)/keys.hirsel > $(OUT)/keys.hirsel
+	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(OUT)/keys.hirsel > $(OUT)/keys.o
+	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_map_keys $(OUT)/keys.o > $(OUT)/map-keys
+	chmod 500 $(OUT)/map-keys
 	cc -O1 -Wall -Wextra -Werror -DROWS=$$(sed -n 's/^pub const COUNT: u64 = //p' compiler/hirsel-packed-place/rows.hirsel) tools/pack-host/worker/tests/plan.c -o $(OUT)/plan
 	(
 	    cd $(OUT)
 	    ./laws
 	    ./plan ./pack-worker
+	    # Only an ancestor of the worker may open its memory, so this shell opens it.
+	    place_keys() {
+	        exec {memory}<"/proc/$$1/mem"
+	        ./map-keys < "/proc/$$1/maps" 3<&"$$memory" | od -An -v -tx8 -w32 | sort > "$$2.keys"
+	        exec {memory}<&-
+	    }
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
 	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 21782 2>&1; }
 	    parent=$$TEST_PID
@@ -135,7 +145,11 @@ packed: serving-layout-guard
 	            test "$$(ps -o comm= -p "$$pid")" = pack-worker
 	            test "$$(readlink /proc/$$pid/exe)" = "$$PWD/pack-worker"
 	            test "$$(ps -o ppid= -p "$$pid" | tr -d ' ')" = "$$parent"
+	            place_keys "$$pid" after
 	            kill -KILL "$$pid" ;;
+	        K[0-9]*)
+	            place_keys "$${line:1}" before
+	            touch state/keys-read ;;
 	        P5)
 	            passed=1
 	            test "$$(ps -o comm= -p "$$parent")" = host-run
@@ -146,11 +160,13 @@ packed: serving-layout-guard
 	    done
 	    wait "$$parent"
 	    test "$$passed" = 1
+	    # Two Places ran at each point. One ran at both, and the other's slot had other tenants between.
+	    test "$$(cat before.keys after.keys | wc -l) $$(sort -u before.keys after.keys | wc -l) $$(comm -12 before.keys after.keys | wc -l)" = '4 3 1'
 	    grep -Fxq 'pack-check: Exec requires a dedicated process (ExecSpawn, ExecWait, ExecRelease, ExecSignal)' messages
 	    for grant in Stdin DirView Env Resolve UdpBind UnixRoot; do
 	        grep -Fxq "pack-check: $$grant requires a dedicated process" messages
 	    done
-	    for message in 'tcp options' 'shared sockets' 'network 16' 'provider replies' 'staged packets' 'one sealed key' 'redaction' 'finished samples'; do
+	    for message in 'tcp options' 'shared sockets' 'network 16' 'provider replies' 'staged packets' 'one sealed key' 'redaction' '100 100 100 250 250 250' 'finished samples'; do
 	        test "$$(grep -Fxc "packed[000000000000004b] stdout: $$message" messages)" = 2
 	    done
 	    for id in 4c 4e; do
