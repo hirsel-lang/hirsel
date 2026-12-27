@@ -1148,6 +1148,226 @@ fn an_edit_rebuilds_only_the_program_it_changed(tasks: Tasks) waits {
     drop(take hand)
 }
 
+type Updated {
+    root: Hash,
+    assembly: Bytes,
+    image: Bytes,
+}
+
+// The work a step asked of the packed compiler, with its answer.
+fn worked_on[T](root: Dir, step: scoped fn() -> T waits) -> (T, String) waits {
+    result.unwrap(std.file.write(root, "asked", []))
+    let answer = step()
+    let asked = result.unwrap(get(root, "asked", 4096))
+    (take answer, result.unwrap(string.from_utf8(asked)))
+}
+
+fn packs(ctx: Context, mut k: Desk, serial: u64, root: Hash, describe: bool) -> Updated waits {
+    result.unwrap(std.file.write(ctx.root, "evaluated", raw_hash(root)))
+    let id = platform.launcher.Attempt(hi: 97, lo: serial)
+    let mut none = approval()
+    none.old = None
+    let until = DECIDED.wall_ms + 60000
+    let group = platform.launcher.Group(name: "a", incarnation: 1)
+    let admit: platform.launcher.Request = Admit(
+        take group,
+        id,
+        Publication(raw_hash(root)),
+        take none,
+        until,
+    )
+    let _ = result.unwrap(worker_answers(ctx, mut k, take admit))
+    let build: platform.launcher.Request = if describe {
+        AssembleDescribe(id, None, until)
+    } else {
+        Assemble(id, None, until)
+    }
+    for event in result.unwrap(worker_answers(ctx, mut k, take build)) {
+        if let Assembled(_, assembly, image, ..)
+            | DescribedAssembly(_, assembly, image, ..) = view event {
+            return Updated(root, assembly: clone(assembly), image: clone(image))
+        }
+    }
+    fail("the release was not assembled")
+}
+
+fn helper_said(
+    ctx: Context,
+    mut k: Desk,
+    of: Updated,
+    preview: Option[Bytes],
+) -> (Bytes, String) waits {
+    result.unwrap(std.file.write(ctx.root, "evaluated", raw_hash(of.root)))
+    let a = platform.launcher.Attempt(hi: 96, lo: 1)
+    let mode: platform.launcher.Mode = match view preview {
+        Some(input) => PreviewMode(a, clone(input)),
+        None => DescribeMode(a),
+    }
+    let launch = platform.launcher.Launch(
+        group: platform.launcher.Group(name: "a", incarnation: 1),
+        assembly: clone(of.assembly),
+        args: [],
+        mode: take mode,
+        recording: None,
+        generation: [0; 32],
+        place: None,
+        seat: None,
+        memory: None,
+        net_allowances: None,
+        core_allowances: None,
+        places: None,
+    )
+    let (event, asked) = worked_on(
+        ctx.root,
+        scoped fn() -> Event waits {
+            evaluate(ctx, mut k.seen, launch)
+        },
+    )
+    let Answered(_, raw) = view event else {
+        fail("the release was not evaluated")
+    }
+    let Some(desc) = description_in(raw, option.is_some(preview)) else {
+        fail("the answer holds no description")
+    }
+    assert(desc.digest == of.image && desc.revision == raw_hash(of.root))
+    if let Some(input) = view preview {
+        assert(result.unwrap(runner.decode_preview(raw)).release == input)
+    }
+    (clone(raw), take asked)
+}
+
+fn reuse_files(root: Dir) -> List[(String, Bytes)] waits {
+    let mut entries: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(root, mut entries, Some("reuse")))
+    let mut files: List[(String, Bytes)] = []
+    for entry in entries {
+        let path = "reuse/\(entry.name)"
+        let raw = result.unwrap(get(root, path, 1048576))
+        list.push(mut files, (take path, take raw))
+    }
+    take files
+}
+
+// An update describes the release it replaces and previews the one it installs. A rollback is an
+// update whose two releases both ran here before.
+@test
+fn an_update_evaluates_no_release_whose_answer_it_already_has(tasks: Tasks) waits {
+    let first = compiled_from(place_case(false))
+    let second = compiled_from(place_case_with(
+        false,
+        3,
+        fn(mut _: List[List[hcompiler.closed.Normalized]]) {},
+    ))
+    assert(first.root != second.root)
+    let (clock, hand) = provide.clock(0, 1000)
+    let (root, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    let mut ctx = Context(
+        root,
+        clock,
+        tasks,
+        compiler: scoped fn(_: u64, _: String, _: List[String]) -> Result[String, Failure] waits {
+            Error(Unassembled("a published packed release needs no compiler"))
+        },
+        progress: scoped fn(_: Attempt) waits {},
+        packed: scoped fn(
+            mut _: Window,
+            _: Option[Attempt],
+            command: packed.packed_wire.Command,
+            take data: Bytes,
+        ) -> Result[Bytes, String] waits {
+            let work = if let packed.packed_wire.AssemblePacked(..) = command {
+                "pack"
+            } else if let packed.packed_wire.DescribePacked(preview: true) = command {
+                "preview"
+            } else {
+                "describe"
+            }
+            asked_for(root, work)
+            let of = result.unwrap(hash_of(result.unwrap(get(root, "evaluated", 32))))
+            packed_answer(of, command, data)
+        },
+        toolchain: [0; 32],
+        packed_compiler: [0; 32],
+        log: scoped fn(_: String) waits {},
+        observe: scoped fn(
+            _: AdmissionPoint,
+            _: Attempt,
+            _: Reservations,
+            _: Transfers,
+            _: List[ObjectKey],
+        ) waits {},
+    )
+    let mut k = desk()
+    result.unwrap(stock(root, first))
+    result.unwrap(stock(root, second))
+
+    let one = packs(ctx, mut k, 1, first.root, true)
+    let two = packs(ctx, mut k, 2, second.root, false)
+    let (_, asked) = helper_said(ctx, mut k, one, None)
+    assert(asked == "")
+    let (_, asked) = helper_said(ctx, mut k, two, Some(b"one served"))
+    assert(asked == "preview ")
+
+    let (_, asked) = worked_on(
+        root,
+        scoped fn() -> Updated waits {
+            packs(ctx, mut k, 3, first.root, false)
+        },
+    )
+    assert(asked == "")
+    let (described, asked) = helper_said(ctx, mut k, two, None)
+    assert(asked == "")
+    for (
+        input,
+        work,
+    ) in [(b"two served", "preview "), (b"two served", ""), (b"two served more rows", "preview ")] {
+        let (_, asked) = helper_said(ctx, mut k, one, Some(clone(input)))
+        assert(asked == work)
+    }
+
+    let mut names: List[String] = []
+    let mut whole: Bytes = []
+    let files = reuse_files(root)
+    for (path, raw) in files {
+        let at = int.saturating_sub(list.len(raw), list.len(described))
+        if list.slice(raw, at, list.len(raw)) == described {
+            list.push(mut names, clone(path))
+            whole = clone(raw)
+        }
+    }
+    assert(list.len(names) == 1)
+    for at in 0u64 .. list.len(whole) {
+        let mut bad = clone(whole)
+        bad[at] ^= 1
+        result.unwrap(std.file.write(root, names[0], bad))
+        assert(helper_said(ctx, mut k, two, None) == (clone(described), "describe "))
+    }
+    for (path, raw) in files {
+        if path != names[0] {
+            result.unwrap(std.file.write(root, names[0], raw))
+            assert(helper_said(ctx, mut k, two, None) == (clone(described), "describe "))
+        }
+    }
+    result.unwrap(host.remove(root, names[0]))
+    assert(helper_said(ctx, mut k, two, None) == (clone(described), "describe "))
+    assert(helper_said(ctx, mut k, two, None) == (clone(described), ""))
+
+    ctx.packed_compiler = [1; 32]
+    assert(helper_said(ctx, mut k, two, None) == (clone(described), "describe "))
+    ctx.toolchain = [1; 32]
+    assert(helper_said(ctx, mut k, two, None) == (clone(described), "describe "))
+
+    result.unwrap(swept(root, [clone(one.assembly)]))
+    let left = reuse_files(root)
+    assert(!list.is_empty(left))
+    for (_, raw) in left {
+        assert(list.slice(raw, 0, 32) == inline.as_list(first.root))
+    }
+    drop(ctx.root)
+    let _ = task.join(take disk)
+    drop(take hand)
+}
+
 @test
 fn a_restated_tree_lists_each_parameter_the_build_shows() {
     let built: List[String] = ["Secret tls", "Secret token", "Places hub", "Ref vendor", "Clock"]
