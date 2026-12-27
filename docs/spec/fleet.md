@@ -516,6 +516,39 @@ and `core/programs/fleet/move_network_laws.hirsel`:
   from the simulated bucket and requires a move of a bound Place to refuse `NoHead` with no
   open permit, then succeed once restored.
 
+### Preparing a host for an App
+
+Before an App moves to a host, that host makes the App's release ready to start and says so.
+The previous holder serves throughout, and nothing of the App runs on the new host until its
+move.
+
+- **The order.** `PrepareOrder` names the Place, the target node and its incarnation, the
+  digest of the release's admission record and an attempt. Attempts of a Place only grow.
+  The order carries nothing else of the release: the host reads the record from the Fleet
+  bucket and checks it against that digest. The Fleet key signs the order ("The signed order
+  names the Place", FLT-10).
+- **`PrepareAsk(order, signature)`** starts the attempt and answers at once with
+  `PrepareAnswer(Some(report))`. The report names the order it speaks for and its state:
+  `PrepareRunning(step, count)`, `PrepareReady` or `PrepareRefused(why)`. The steps are
+  fetching code, copying site files, building and checking. The count grows with every object
+  stored and every step done, so a long step shows progress. `PrepareReady` promises that this
+  incarnation can start the release from what it holds.
+- **Repeats.** The host answers a repeated order with that attempt's present state. An order
+  with a higher attempt replaces the one before it. An order whose attempt is below the highest
+  one this incarnation has seen for the Place, in a `PrepareAsk` or a `DropPreparedAsk`, changes
+  nothing, and neither does a Prepare whose attempt was dropped. The answer then names the
+  attempt the host has, or is `PrepareAnswer(None)`.
+- **`PrepareStatusAsk(place)`** changes nothing and answers the same report, or
+  `PrepareAnswer(None)` when the host has prepared nothing for the Place.
+- **`DropPreparedAsk(order, signature)`** ends every attempt of the Place up to the order's
+  and deletes the stopped group and its local copy. It never touches a group that holds or has
+  held the Place under a move of this incarnation, and never deletes a bucket object.
+  `PrepareAnswer(None)` says that nothing of those attempts is left. A repeat answers the same.
+- **Refused orders.** A wrong signature, another node and an incarnation that is not the
+  host's own are answered with `ErrorAnswer(DeniedClass, words)`. The host changes nothing.
+- **Words.** Each text in a `PrepareWhy` is at most 512 bytes. It names what is missing and
+  holds no secret value.
+
 ### The three stale-open races
 
 Together, `ClaimAuth`, `ORIGIN` and `Deposed` close all three stale-open races and the lost-`H`
@@ -1746,6 +1779,10 @@ the Fleet's Place number, a `u64` above 0.
   message's, so a signature over the layout without `place` never verifies as one with
   it. `reservation_message` is unchanged: a reservation holds slots for a group and names
   no Store.
+- **Prepare orders.** `prepare_message(o)` is the ASCII context `"hirsel fleet prepare v1"`,
+  one zero byte, then `place`, `node` and `incarnation` as u64 little-endian, the 32-byte
+  digest of the release's admission record, and `attempt` as u64 little-endian.
+  `drop_prepared_message(o)` is the same fields under `"hirsel fleet drop prepared v1"`.
 - **The host records it.** `AssignAsk` and `MoveAsk` carry `place` and `scope` beside the group. The
   catalog transaction that accepts the order writes both on the group's
   `platform.assignments` row. The Place number a link datagram carries outside the signed
