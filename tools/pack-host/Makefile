@@ -10,7 +10,7 @@ CHECK := $(OUT)/check
 .PHONY: helpers
 helpers:
 	mkdir -p $(CHECK)
-	cp -R $(PACK)/check/. $(PACK)/mod compiler/{hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(CHECK)/
+	cp -R $(PACK)/check/. $(PACK)/mod compiler/{hirsel-body-edits,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(CHECK)/
 	cp compiler/hirsel-packed-place/admit_serving.hirsel $(CHECK)/program/
 	cp compiler/hirsel-packed-place/{hirsel_mod,hirsel_mod_binding,rows}.hirsel $(CHECK)/mod/
 	$(HIRSEL) build $(CHECK)/program --frozen --target $(TRIPLE) --runtime $(SHELL_IMAGE) \
@@ -29,7 +29,7 @@ KIT_HIRSEL ?= $(HIRSEL)
 helpers: assembly
 assembly-sources:
 	mkdir -p $(ASSEMBLY)
-	cp -R $(PACK)/assembly/. compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-packed-place,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(ASSEMBLY)/
+	cp -R $(PACK)/assembly/. compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-packed-place,hirsel-body-edits,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(ASSEMBLY)/
 	cp $(PACK)/host/{admission_wire,admission,commands,session,publication,durable}.hirsel $(ASSEMBLY)/program/
 	cp $(PACK)/host/tests/admission.hirsel $(ASSEMBLY)/program/admission_laws.hirsel
 assembly: assembly-sources

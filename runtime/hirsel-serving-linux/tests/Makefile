@@ -26,7 +26,7 @@ packed-tree:
 	mkdir -m700 $(OUT)/state
 	mkdir -p $(OUT)/state/objects/{bodies,annexes,groups,recipes,archives,values,images,assemblies} $(OUT)/project
 	cp -R tools/pack-host/{check/.,mod} $(HERE)/fixture \
-	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(OUT)/project/
+	    compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-body-edits,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(OUT)/project/
 	cp tools/pack-host/check/program/pool_rows.hirsel $(OUT)/project/fixture/
 	cp compiler/hirsel-packed-place/admit_serving.hirsel $(OUT)/project/program/
 	cp compiler/hirsel-packed-place/{hirsel_mod,hirsel_mod_binding,rows}.hirsel $(OUT)/project/mod/

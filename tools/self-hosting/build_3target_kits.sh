@@ -59,7 +59,7 @@ for target in "${targets[@]}"; do
         tar --null -T "$inputs/compiler.list" -cf - | tar -xf - -C "$t"
         (
             cd "$t/compiler"
-            echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-code-admission", "hirsel-read-source", "hirsel-native-archive", "hirsel-compiler"])' >hirsel.hdata
+            echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-body-edits", "hirsel-code-admission", "hirsel-read-source", "hirsel-native-archive", "hirsel-compiler"])' >hirsel.hdata
             "$work/hirsel" lock .
         )
         if [[ $target == linux-x86_64 && -n $extra ]]; then

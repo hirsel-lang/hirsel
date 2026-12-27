@@ -159,13 +159,13 @@ build() {
         "$native/process.hirsel" >"$stage/work/ci/process.hirsel"
     sed -i "s|Program(module: Some(\"main\"))|Program(module: Some(\"main\"), grants: Some([Stdin, Stdout, Stderr, $grants]))|" "$stage/work/ci/hirsel.hdata"
     mkdir "$stage/compiler"
-    cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-compiler} "$stage/compiler/"
+    cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-body-edits,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-compiler} "$stage/compiler/"
     cat "$native/emit.hirsel" tools/ci/projection/{exec,native}_policy.hirsel >"$stage/compiler/hirsel-compiler/main.hirsel"
     cat "$native/image.hirsel" >>"$stage/compiler/hirsel-compiler/native_object.hirsel"
     cat "$native/member.hirsel" >>"$stage/compiler/hirsel-compiler/check_package.hirsel"
     (
         cd "$stage/compiler"
-        echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-code-admission", "hirsel-read-source", "hirsel-native-archive", "hirsel-compiler"])' >hirsel.hdata
+        echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-body-edits", "hirsel-code-admission", "hirsel-read-source", "hirsel-native-archive", "hirsel-compiler"])' >hirsel.hdata
         "$HIRSEL" lock . --offline
         "$HIRSEL" build hirsel-compiler --frozen -o emit
     )
