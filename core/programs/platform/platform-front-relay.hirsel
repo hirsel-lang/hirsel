@@ -23,6 +23,11 @@ type FrontRelay {
     resume: Option[(u64, runner.Frame)],
 }
 
+type FrontRelayPublication: key {
+    group: launcher.Group,
+    publication: u64
+}
+
 type FrontStep =
     ReservedFront
     | ConsultedFront(launcher.Child, runner.HubTicket, Bytes)
@@ -129,7 +134,13 @@ fn relay_open(
         front_open_wire(mut h, peer, head, now.wall_ms, deadline)?
     }
     let counts_opening = option.is_none(browser)
+    let is_browser = option.is_some(browser)
     let (scope, owner) = front_owner(open)
+    let deadline_key = front_expiry(open)
+    let publication_key = FrontRelayPublication(
+        group: launcher.Group(name: clone(scope.birth), incarnation: scope.incarnation),
+        publication: scope.publication,
+    )
     let (_, admission, challenge) = wire_challenge(open)
     if admission == ChildManaged {
         let _ = front_released(mut h, take open)
@@ -163,6 +174,16 @@ fn relay_open(
     )
     if counts_opening {
         map.insert(mut h.front_openings, id, ())
+    }
+    heap.push(mut h.front_due, (deadline_key, id))
+    let mut ids = match map.remove(mut h.front_publications, publication_key) {
+        Some(take held) => take held,
+        None => map.new(),
+    }
+    map.insert(mut ids, id, ())
+    map.insert(mut h.front_publications, take publication_key, take ids)
+    if is_browser {
+        map.insert(mut h.front_browsers, id, ())
     }
     Ok(())
 }
@@ -509,6 +530,37 @@ fn front_opening_changed(mut h: Host, id: u64, before: bool, after: bool) {
     }
 }
 
+fn front_publication(open: FrontOpen) -> FrontRelayPublication {
+    FrontRelayPublication(
+        group: launcher.Group(name: clone(open.scope.birth), incarnation: open.scope.incarnation),
+        publication: open.scope.publication,
+    )
+}
+
+fn front_due_live(h: Host, id: u64, at: u64) -> bool {
+    let Some(flight) = map.get(h.front_relays, id) else {
+        return false
+    }
+    if let ClosingFront = view flight.stage {
+        return false
+    }
+    front_expiry(flight.open) == at
+}
+
+fn front_untrack(mut h: Host, id: u64, open: FrontOpen, browser: bool) {
+    let key = front_publication(clone(open))
+    if let Some(take held) = map.remove(mut h.front_publications, key) {
+        let mut ids = take held
+        let _ = map.remove(mut ids, id)
+        if map.len(ids) != 0u64 {
+            map.insert(mut h.front_publications, take key, take ids)
+        }
+    }
+    if browser {
+        let _ = map.remove(mut h.front_browsers, id)
+    }
+}
+
 // Tells a Place when its first relayed session begins to run and when its last one ends.
 // `before` and `after` are what one connection kept awake around a single step.
 fn front_kept_changed(
@@ -551,13 +603,16 @@ fn cancel_front_owners(
     let Ok(Pending(_, owners)) = std.codec.decode(codec, status) else {
         return
     }
+    let key = FrontRelayPublication(group: clone(group), publication)
     let mut ids: List[u64] = list.new()
-    for (id, flight) in h.front_relays {
-        let scope = view flight.open.scope
-        if scope.birth == group.name
-            && scope.incarnation == group.incarnation
-            && scope.publication == publication
-            && list.contains(owners, flight.open.owner) {
+    let Some(index) = map.get(h.front_publications, key) else {
+        return
+    }
+    for (id, _) in index {
+        let Some(flight) = map.get(h.front_relays, id) else {
+            continue
+        }
+        if list.contains(owners, flight.open.owner) {
             list.push(mut ids, id)
         }
     }
@@ -574,6 +629,7 @@ fn cancel_front_owners(
         flight.stage = ClosingFront
         flight.credential = None
         flight.resume = None
+        front_untrack(mut h, id, clone(flight.open), option.is_some(flight.browser))
         map.insert(mut h.front_relays, id, take flight)
         front_opening_changed(mut h, id, was_opening, false)
         front_kept_changed(mut h, take before, None, mut out)
@@ -628,6 +684,9 @@ fn relay_step(
     }
     let after = front_keeps(flight)
     front_opening_changed(mut h, id, was_opening, front_is_opening(flight))
+    if let ClosingFront = view flight.stage {
+        front_untrack(mut h, id, clone(flight.open), option.is_some(flight.browser))
+    }
     map.insert(mut h.front_relays, id, take flight)
     front_kept_changed(mut h, take before, take after, mut out)
 }
@@ -666,47 +725,50 @@ fn front_expiry(open: FrontOpen) -> u64 {
 
 // When the next opening or session ends by itself.
 fn front_timer(h: Host) -> Option[u64] {
-    let mut next: Option[u64] = None
-    for (_, flight) in h.front_relays {
-        if let ClosingFront = view flight.stage {
-            continue
-        }
-        next = min_mono(next, Some(front_expiry(flight.open)))
+    match heap.peek(h.front_due) {
+        Some((at, _)) => Some(at),
+        None => None,
     }
-    next
 }
 
 fn drive_front_wakes(mut h: Host, mut out: List[launcher.Request]) waits {
     let mut due: List[(u64, bool)] = list.new()
-    let mut check_browser: List[(u64, BrowserAccess)] = list.new()
-    for (id, flight) in h.front_relays {
-        if let ClosingFront = view flight.stage {
-            continue
+    while let Some((at, id)) = heap.peek(h.front_due) {
+        if at > h.observed_ms {
+            break
         }
-        if let Some(read) = view flight.browser {
-            list.push(mut check_browser, (id, clone(read.access)))
-            continue
-        }
-        if front_expiry(flight.open) <= h.observed_ms {
+        let _ = heap.pop(mut h.front_due)
+        if front_due_live(h, id, at) {
             list.push(mut due, (id, false))
-        } else if let WakingFront = view flight.stage {
-            if option.is_some(serving_ready(h, flight.open.scope.birth)) {
+        }
+    }
+    for (id, _) in h.front_openings {
+        let Some(flight) = map.get(h.front_relays, id) else {
+            continue
+        }
+        if let WakingFront = view flight.stage {
+            if front_expiry(flight.open) > h.observed_ms
+                && option.is_some(serving_ready(h, flight.open.scope.birth)) {
                 list.push(mut due, (id, true))
             }
         }
     }
-    for take (id, take access) in take check_browser {
-        if !browser_current_cached(mut h, access) {
-            list.push(mut due, (id, false))
+    let mut browser_ids: List[u64] = list.new()
+    for (id, _) in h.front_browsers {
+        list.push(mut browser_ids, id)
+    }
+    for id in browser_ids {
+        let Some(flight) = map.get(h.front_relays, id) else {
             continue
         }
-        if let Some(flight) = map.get(h.front_relays, id) {
-            if front_expiry(flight.open) <= h.observed_ms {
-                list.push(mut due, (id, false))
-            } else if let WakingFront = view flight.stage {
-                if option.is_some(serving_ready(h, flight.open.scope.birth)) {
-                    list.push(mut due, (id, true))
-                }
+        let Some(read) = view flight.browser else {
+            continue
+        }
+        if !browser_current_cached(mut h, read.access) {
+            list.push(mut due, (id, false))
+        } else if let WakingFront = view flight.stage {
+            if option.is_some(serving_ready(h, flight.open.scope.birth)) {
+                list.push(mut due, (id, true))
             }
         }
     }
@@ -777,6 +839,9 @@ fn relay_event(
                 }
                 let after = front_keeps(flight)
                 front_opening_changed(mut h, id, was_opening, front_is_opening(flight))
+                if let ClosingFront = view flight.stage {
+                    front_untrack(mut h, id, clone(flight.open), option.is_some(flight.browser))
+                }
                 map.insert(mut h.front_relays, id, take flight)
                 front_kept_changed(mut h, take before, take after, mut out)
             }
@@ -793,6 +858,7 @@ fn relay_event(
                 }
                 front_kept_changed(mut h, front_keeps(flight), None, mut out)
                 cancel_front_wait(mut h, flight, mut out)
+                front_untrack(mut h, id, clone(flight.open), option.is_some(flight.browser))
                 let FrontRelay(open: take open, ..) = take flight
                 let _ = front_released(mut h, take open)
                 front_opening_changed(mut h, id, was_opening, false)
