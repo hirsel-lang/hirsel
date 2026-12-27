@@ -8,7 +8,9 @@ SHELL := /bin/bash
 HIRSEL ?= $(HOME)/.cache/hirsel/self-host/hirsel
 HERE := runtime/hirsel-serving-linux/tests
 ifneq ($(MAKECMDGOALS),serving-layout-guard)
+ifneq ($(origin OUT),command line)
 OUT := $(shell mkdir -p target && mktemp -d target/custody-XXXXXXXX)
+endif
 endif
 R := $(OUT)/rt/rt-build
 KIT := $(dir $(HIRSEL))
@@ -338,6 +340,10 @@ catalog-run:
 .PHONY: publish
 publish:
 	@test -n "$(OUT)"
+ifeq ($(origin OUT),file)
+	scratch="$$PWD/$(OUT)"
+	trap 'rm -rf -- "$${scratch:?}"' EXIT
+endif
 	cp -R $(HERE)/publish $(OUT)/probe
 	entry=local/publish_probe@0
 	"$(HIRSEL)" build $(OUT)/probe --frozen --entry $$entry/host/main --dir . --grant Clock --grant Random \
