@@ -414,28 +414,26 @@ fn select_serving(mut a: Actor, take child: launcher.Child, cut: u64) {
     let Some(i) = kid_index(a, child) else {
         return
     }
-    match replace(mut a.kids[i].phase, KidQueued(stopping: false)) {
-        KidReady(
+    if let KidReady(..) = view a.kids[i].phase {
+        let KidReady(
             shard: shard,
             charge: charge,
             stop: take stop,
             dialer: take dialer,
             store_accepted: store_accepted,
             ..,
-        ) => {
-            a.kids[i]
-                .phase = KidReady(
-                shard: shard,
-                charge: charge,
-                stop: take stop,
-                dialer: take dialer,
-                store_accepted: store_accepted,
-                serving: true,
-            )
-        },
-        take other => {
-            a.kids[i].phase = take other
-        },
+        ) = replace(mut a.kids[i].phase, KidQueued(stopping: false)) else {
+            return
+        }
+        a.kids[i]
+            .phase = KidReady(
+            shard: shard,
+            charge: charge,
+            stop: take stop,
+            dialer: take dialer,
+            store_accepted: store_accepted,
+            serving: true,
+        )
     }
 }
 
@@ -489,32 +487,34 @@ fn stop_kid(mut k: Kid) {
 }
 
 fn forget_workdir(mut a: Actor, name: String) {
-    match replace(mut a.storage, DiskStorage(workdirs: map.new())) {
-        DiskStorage(workdirs: mut workdirs) => {
-            let _ = map.remove(mut workdirs, name)
-            a.storage = DiskStorage(workdirs: take workdirs)
-        },
-        take other => {
-            a.storage = take other
-        },
+    let DiskStorage(..) = view a.storage else {
+        return
     }
+    let DiskStorage(
+        workdirs: mut workdirs,
+    ) = replace(mut a.storage, DiskStorage(workdirs: map.new())) else {
+        return
+    }
+    let _ = map.remove(mut workdirs, name)
+    a.storage = DiskStorage(workdirs: take workdirs)
 }
 
 fn open_journal_slot(
     mut a: Actor,
     prefix: String,
 ) -> Option[Result[store.JournalSlot, store.Error]] waits {
-    match replace(mut a.storage, DiskStorage(workdirs: map.new())) {
-        BucketStorage(bucket: take b, journal: Some(mut svc)) => {
-            let opened = store.journal_slot(mut svc, prefix)
-            a.storage = BucketStorage(bucket: take b, journal: Some(take svc))
-            Some(take opened)
-        },
-        take other => {
-            a.storage = take other
-            None
-        },
+    let BucketStorage(journal: Some(..), ..) = view a.storage else {
+        return None
     }
+    let BucketStorage(
+        bucket: take b,
+        journal: Some(mut svc),
+    ) = replace(mut a.storage, DiskStorage(workdirs: map.new())) else {
+        return None
+    }
+    let opened = store.journal_slot(mut svc, prefix)
+    a.storage = BucketStorage(bucket: take b, journal: Some(take svc))
+    Some(take opened)
 }
 
 fn start(mut a: Actor, take l: launcher.Launch, mut events: List[launcher.Event]) waits {
@@ -589,8 +589,11 @@ fn start(mut a: Actor, take l: launcher.Launch, mut events: List[launcher.Event]
             Some(
                 Ok(take slot),
             ) => Ok(LaunchStreamedBucket(take slot, session.op_ms, share_checkpoint(session))),
-            Some(Error(Full(_))) => Error(LocalCapacity),
-            Some(Error(take e)) => Error(Failed(store_text("host stream slot: ", e))),
+            Some(Error(take e)) => if let Full(_) = e {
+                Error(LocalCapacity)
+            } else {
+                Error(Failed(store_text("host stream slot: ", e)))
+            },
             None => Ok(LaunchBucket(cross_bucket(take session))),
         },
     }
@@ -669,17 +672,14 @@ fn workdir_of(mut a: Actor, name: String) -> Option[Dir] waits {
     let Ok(d) = std.dir.narrow(a.env.root, leaf) else {
         return None
     }
-    match replace(mut a.storage, DiskStorage(workdirs: map.new())) {
-        DiskStorage(workdirs: mut workdirs) => {
-            map.insert(mut workdirs, string.from(name), d)
-            a.storage = DiskStorage(workdirs: take workdirs)
-            Some(d)
-        },
-        take other => {
-            a.storage = take other
-            None
-        },
+    let DiskStorage(
+        workdirs: mut workdirs,
+    ) = replace(mut a.storage, DiskStorage(workdirs: map.new())) else {
+        return None
     }
+    map.insert(mut workdirs, string.from(name), d)
+    a.storage = DiskStorage(workdirs: take workdirs)
+    Some(d)
 }
 
 fn dispatch_start(mut a: Actor) waits {
@@ -764,7 +764,20 @@ fn refuse_start(
 ) {
     let refusal: launcher.Refusal = match why {
         LocalCapacity => PackCapacity(list.len(a.pool.shards)),
-        _ => Spawn(refused_text(why)),
+        Unknown
+            | Exists
+            | CatalogFull
+            | QuotaFull
+            | Busy
+            | Retiring
+            | Denied
+            | NotCurrent
+            | Failed(..)
+            | Stopping
+            | OutcomeUnknown
+            | Configuration
+            | PinAbsent(..)
+            | PinMismatch(..) => Spawn(refused_text(why)),
     }
     list.push(mut a.replies.refused, (string.from(child.group.name), take why))
     list.push(mut events, Refused(take child, take refusal))
@@ -819,7 +832,7 @@ fn delete_store(mut a: Actor, take name: String, mut events: List[launcher.Event
                 Some(leaf) => match std.dir.remove_all(a.env.root, leaf) {
                     Ok(_) => true,
                     Error(NotFound) => true,
-                    Error(_) => false,
+                    Error(Denied | Exists | Closed | Other(..) | NoSpace) => false,
                 },
             }
         },
@@ -839,30 +852,30 @@ pub fn drop_place_dir(root: Dir, place: u64, incarnation: u64) -> bool waits {
     let places_dir = match std.dir.narrow(root, "places") {
         Ok(d) => d,
         Error(NotFound) => return true,
-        Error(_) => return false,
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => return false,
     }
     let mut place_name = string.new()
     string.push(mut place_name, "\(place)")
     let place_dir = match std.dir.narrow(places_dir, place_name) {
         Ok(d) => d,
         Error(NotFound) => return true,
-        Error(_) => return false,
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => return false,
     }
     let mut inc_name = string.new()
     string.push(mut inc_name, "\(incarnation)")
     let gone = match std.dir.stat(place_dir, inc_name) {
         Error(NotFound) => true,
-        Error(_) => false,
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => false,
         Ok(st) => match st.kind {
             Directory => match std.dir.remove_all(place_dir, inc_name) {
                 Ok(_) => true,
                 Error(NotFound) => true,
-                Error(_) => false,
+                Error(Denied | Exists | Closed | Other(..) | NoSpace) => false,
             },
-            _ => match host.remove(place_dir, inc_name) {
+            File | Symlink | Other => match host.remove(place_dir, inc_name) {
                 Ok(_) => true,
                 Error(NotFound) => true,
-                Error(_) => false,
+                Error(Denied | Exists | Closed | Other(..) | NoSpace) => false,
             },
         },
     }
@@ -891,28 +904,26 @@ fn drop_place(mut a: Actor, place: u64, incarnation: u64, mut events: List[launc
 fn closed(mut a: Actor, take g: launcher.Group) {
     for i in 0 .. list.len(a.kids) {
         if launcher.same_group(a.kids[i].child.group, g) {
-            match replace(mut a.kids[i].phase, KidQueued(stopping: false)) {
-                KidReady(
+            if let KidReady(..) = view a.kids[i].phase {
+                let KidReady(
                     shard: shard,
                     charge: charge,
                     stop: take stop,
                     dialer: take dialer,
                     store_accepted: store_accepted,
                     ..,
-                ) => {
-                    a.kids[i]
-                        .phase = KidReady(
-                        shard: shard,
-                        charge: charge,
-                        stop: take stop,
-                        dialer: take dialer,
-                        store_accepted: store_accepted,
-                        serving: false,
-                    )
-                },
-                take other => {
-                    a.kids[i].phase = take other
-                },
+                ) = replace(mut a.kids[i].phase, KidQueued(stopping: false)) else {
+                    continue
+                }
+                a.kids[i]
+                    .phase = KidReady(
+                    shard: shard,
+                    charge: charge,
+                    stop: take stop,
+                    dialer: take dialer,
+                    store_accepted: store_accepted,
+                    serving: false,
+                )
             }
         }
     }
@@ -983,31 +994,60 @@ fn carry_out(mut a: Actor, take r: launcher.Request, mut events: List[launcher.E
         },
         Acknowledge(_) => (),
         Command(take c, HostStoreAccepted) => if let Some(i) = kid_index(a, c) {
-            match replace(mut a.kids[i].phase, KidQueued(stopping: false)) {
-                KidReady(
+            if let KidReady(..) = view a.kids[i].phase {
+                let KidReady(
                     shard: shard,
                     charge: charge,
                     stop: take stop,
                     dialer: take dialer,
                     serving: serving,
                     ..,
-                ) => {
-                    a.kids[i]
-                        .phase = KidReady(
-                        shard: shard,
-                        charge: charge,
-                        stop: take stop,
-                        dialer: take dialer,
-                        store_accepted: true,
-                        serving: serving,
-                    )
-                },
-                take other => {
-                    a.kids[i].phase = take other
-                },
+                ) = replace(mut a.kids[i].phase, KidQueued(stopping: false)) else {
+                    return
+                }
+                a.kids[i]
+                    .phase = KidReady(
+                    shard: shard,
+                    charge: charge,
+                    stop: take stop,
+                    dialer: take dialer,
+                    store_accepted: true,
+                    serving: serving,
+                )
             }
         },
-        Command(_, _) => (),
+        Command(
+            _,
+            HostExport(..)
+                | runner.HostImport(..)
+                | runner.HostCutover(..)
+                | runner.HostAbort(..)
+                | runner.HostBackup(..)
+                | runner.HostStage(..)
+                | runner.HostPublished
+                | runner.HostSnapshot
+                | runner.HostDesk(..)
+                | runner.HostHistory(..)
+                | runner.HostDeskAt(..)
+                | runner.HostDrain
+                | runner.HostStoreAcceptedFront
+                | runner.HostRows(..)
+                | runner.HostHold(..)
+                | runner.HostHorizonTime(..)
+                | runner.HostSettleForFork(..)
+                | runner.HostCaptureForkDirectory(..)
+                | runner.HostCallCancel(..)
+                | runner.HostFenceForkCapture(..)
+                | runner.HostEventMeta(..)
+                | runner.HostExecutionReceipt(..)
+                | runner.HostExecutionPin(..)
+                | runner.HostFrontCall(..)
+                | runner.HostFrontDelivery(..)
+                | runner.HostFrontPolicy(..)
+                | runner.HostAppDelivery(..)
+                | runner.HostPlaceCall(..)
+                | runner.HostPlaceCancel(..),
+        ) => (),
         Retire(take g) => retire(mut a, take g, mut events),
         Release(_) | HoldAdmission(_) => (),
         CollectBegin => list.push(mut events, Fenced),
@@ -1173,7 +1213,7 @@ fn apply(mut a: Actor, take reqs: List[launcher.Request]) waits {
 fn lease_of(k: Kid) -> Lease {
     let dialing = match view k.phase {
         KidReady(dialer, ..) => Some(std.wsock.copy_dialer(dialer)),
-        _ => None,
+        KidQueued(..) | KidAdmitting(..) | KidStarting(..) => None,
     }
     Lease(status: latest.handle(k.status), dialer: take dialing)
 }
@@ -1184,7 +1224,7 @@ fn serves(k: Kid) -> bool {
     }
     match latest.read(k.status).phase {
         Draining => false,
-        _ => true,
+        runner.Starting(..) | runner.Ready | runner.Paused => true,
     }
 }
 
@@ -1202,7 +1242,7 @@ fn answer_routes(mut a: Actor) waits {
             },
             None => match platform.wake_row(a.h, name) {
                 Ok(None) => Some(Error(Unknown)),
-                _ => None,
+                Ok(None | Some(..)) | Error(..) => None,
             },
         }
         match take answer {
@@ -1324,7 +1364,10 @@ fn end_of(
             oom_kills: None,
             ordered_stop: ordered_stop,
         ),
-        _ => launcher.End(
+        Ok(runner.Stopped(..) | runner.Unstarted | runner.Forced(..) | runner.Deposed(..))
+            | Error(
+                ..,
+            ) => launcher.End(
             status: Code(1i32),
             report: None,
             readable: false,
@@ -1337,7 +1380,31 @@ fn end_of(
 fn start_refused(e: runner.StartError) -> Refused {
     match e {
         Open(NotCurrent(_)) => NotCurrent,
-        Open(_) => Failed(runner.start_text(e)),
+        Open(
+            runner.Store(..)
+                | runner.Place(..)
+                | runner.Migrate(..)
+                | runner.IdentityUnknown
+                | runner.StoreMismatch(..)
+                | runner.PublisherStopped
+                | runner.MailboxModeMismatch
+                | runner.InstallVersion(..)
+                | runner.PredecessorChanged(..)
+                | runner.InstallUncertain(..)
+                | runner.KeyedOpDropped(..)
+                | runner.KeyedOpQuotaChanged(..)
+                | runner.KeyedOpChanged(..)
+                | runner.KeyedNoGrant(..)
+                | runner.ReplyBoundOwed(..)
+                | runner.BindNoGrant
+                | runner.TriggerNoGrant(..)
+                | runner.SessionCleanup(..)
+                | runner.CallNotGranted(..)
+                | runner.Unsettled(..)
+                | runner.Operator(..)
+                | runner.Refused(..)
+                | runner.NewStore(..),
+        ) => Failed(runner.start_text(e)),
         Listen(_) => Failed(string.from("listen")),
         DuplicateSetting(_) => Failed(runner.start_text(e)),
         InapplicableSetting(_) => Failed(runner.start_text(e)),
@@ -1399,11 +1466,102 @@ fn on_down(mut a: Actor, i: u64, take ended: Result[runner.Ended, runner.StartEr
                     }
                     list.push(mut events, Placed(clone(k.child), PlaceDeposed(claim, origin)))
                 },
-                _ => (),
+                runner.Open(
+                    runner.Store(
+                        store.Held
+                            | store.NotFound
+                            | store.Corrupt(..)
+                            | store.Unsupported(..)
+                            | store.Io(..)
+                            | store.Poisoned(..)
+                            | store.JournalStopped(..)
+                            | store.Full(..)
+                            | store.Limit(..)
+                            | store.Schema(..)
+                            | store.Stale(..)
+                            | store.Decode(..)
+                            | store.Exists(..)
+                            | store.Missing(..)
+                            | store.Changed(..)
+                            | store.Conflict(..)
+                            | store.Undeclared(..)
+                            | store.NoLevel(..)
+                            | store.Behind(..)
+                            | store.Gone(..)
+                            | store.Unseen(..)
+                            | store.Diverged(..)
+                            | store.Foreign
+                            | store.MigrationFault
+                            | store.BelowFloor
+                            | store.ExportDirectory
+                            | store.Fenced(..)
+                            | store.Lost
+                            | store.Superseded(..)
+                            | store.Undecided
+                            | store.Declared(..)
+                            | store.NotCurrent(..)
+                            | store.Endpoint(..)
+                            | store.HistoryMissing(..)
+                            | store.Reclaimed(..)
+                            | store.Retired
+                            | store.PlaceRemoved
+                            | store.Remote(..)
+                            | store.Missed
+                            | store.Tiered(..)
+                            | store.NotReady(..)
+                            | store.Drift(..)
+                            | store.LimitsDiffer(..)
+                            | store.Attached(..)
+                            | store.Stream(..)
+                            | store.Latched(..)
+                            | store.UnsupportedDescribeVersion(..)
+                            | store.PlanMismatch(..)
+                            | store.ValidationFailed(..)
+                            | store.NewStore(..)
+                            | store.WindowsBacked(..)
+                            | store.WindowOpen(..)
+                            | store.IndexRevision(..),
+                    )
+                        | runner.Place(..)
+                        | runner.Migrate(..)
+                        | runner.NotCurrent(runner.Empty | runner.Active(..))
+                        | runner.IdentityUnknown
+                        | runner.StoreMismatch(..)
+                        | runner.PublisherStopped
+                        | runner.MailboxModeMismatch
+                        | runner.InstallVersion(..)
+                        | runner.PredecessorChanged(..)
+                        | runner.InstallUncertain(..)
+                        | runner.KeyedOpDropped(..)
+                        | runner.KeyedOpQuotaChanged(..)
+                        | runner.KeyedOpChanged(..)
+                        | runner.KeyedNoGrant(..)
+                        | runner.ReplyBoundOwed(..)
+                        | runner.BindNoGrant
+                        | runner.TriggerNoGrant(..)
+                        | runner.SessionCleanup(..)
+                        | runner.CallNotGranted(..)
+                        | runner.Unsettled(..)
+                        | runner.Operator(..)
+                        | runner.Refused(..)
+                        | runner.NewStore(..),
+                )
+                    | runner.Listen(..)
+                    | runner.Missing(..)
+                    | runner.DuplicateSetting(..)
+                    | runner.InapplicableSetting(..)
+                    | runner.Exceeds(..)
+                    | runner.ServerReserve(..)
+                    | runner.Full(..)
+                    | Route(..)
+                    | runner.StopLost
+                    | runner.Seated
+                    | runner.NoSeat => (),
             }
             failed = Some(start_refused(e))
         },
-        _ => (),
+        Ok(runner.Stopped(..) | runner.Unstarted | runner.Forced(..) | runner.Deposed(..))
+            | Error(..) => (),
     }
     let readable = !a.halting && routed(a, name)
     list.push(mut events, Ended(clone(k.child), end_of(ended, readable, was_stopping)))
@@ -1487,7 +1645,7 @@ fn shards_ended(mut a: Actor) waits {
                         shard,
                         ..,
                     ) if shard == index => on_down(mut a, i, Error(Missing(string.from(why)))),
-                _ => {
+                KidQueued(..) | KidAdmitting(..) | KidStarting(..) | KidReady(..) => {
                     i += 1u64
                 },
             }
@@ -1606,7 +1764,7 @@ fn open_host(
             let _ = std.dir.create_dir(root, "host")
             std.dir.narrow(root, "host") ?=> |_| Failed("host dir")
         },
-        Error(_) => return Error(Failed("host dir")),
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => return Error(Failed("host dir")),
     }
     let Some(catalog) = catalog_options(options, platform.catalog_capacity(first)) else {
         return Error(LocalCapacity)
@@ -1614,7 +1772,60 @@ fn open_host(
     let mut db = match store.open(tasks, dir, clock, random, catalog) {
         Ok(take v) => take v,
         Error(WindowsBacked(text)) => return Error(Failed(string.from(text))),
-        Error(_) => return Error(Failed(string.from("host store")))
+        Error(
+            store.Held
+                | store.NotFound
+                | store.Corrupt(..)
+                | store.Unsupported(..)
+                | store.Io(..)
+                | store.Poisoned(..)
+                | store.JournalStopped(..)
+                | store.Full(..)
+                | store.Limit(..)
+                | store.Schema(..)
+                | store.Stale(..)
+                | store.Decode(..)
+                | store.Exists(..)
+                | store.Missing(..)
+                | store.Changed(..)
+                | store.Conflict(..)
+                | store.Undeclared(..)
+                | store.NoLevel(..)
+                | store.Behind(..)
+                | store.Gone(..)
+                | store.Unseen(..)
+                | store.Diverged(..)
+                | store.Foreign
+                | store.MigrationFault
+                | store.BelowFloor
+                | store.ExportDirectory
+                | store.Fenced(..)
+                | store.Lost
+                | store.Superseded(..)
+                | store.Undecided
+                | store.Declared(..)
+                | store.NotCurrent(..)
+                | store.Endpoint(..)
+                | store.HistoryMissing(..)
+                | store.Reclaimed(..)
+                | store.Retired
+                | store.PlaceRemoved
+                | store.Remote(..)
+                | store.Missed
+                | store.Tiered(..)
+                | store.NotReady(..)
+                | store.Drift(..)
+                | store.LimitsDiffer(..)
+                | store.Attached(..)
+                | store.Stream(..)
+                | store.Latched(..)
+                | store.UnsupportedDescribeVersion(..)
+                | store.PlanMismatch(..)
+                | store.ValidationFailed(..)
+                | store.NewStore(..)
+                | store.WindowOpen(..)
+                | store.IndexRevision(..),
+        ) => return Error(Failed(string.from("host store")))
     }
     let (sessions, tables) = match open_sessions(mut db, platform.catalog_capacity(first)) {
         Ok(Some(take v)) => take v,
@@ -1628,7 +1839,19 @@ fn open_host(
                 match take why {
                     Invalid(take text) => Failed("host catalog: \(text)"),
                     Store(e) => Failed(store_text("host catalog: ", e)),
-                    _ => Failed(string.from("host catalog")),
+                    platform.Full(..)
+                        | platform.Busy(..)
+                        | platform.QuotaBusy(..)
+                        | platform.Unknown
+                        | platform.Exists
+                        | platform.Retiring
+                        | platform.Missing(..)
+                        | platform.Denied(..)
+                        | platform.FrontConfig(..)
+                        | platform.WrongIncarnation(..)
+                        | platform.Stale(..)
+                        | platform.Place(..)
+                        | platform.NoCredentials => Failed(string.from("host catalog")),
                 },
             )
         }
@@ -1686,7 +1909,7 @@ fn run_local[T: cross](take begin: Begin[T]) -> () waits {
     let sizing = place_sizing(storage, options)
     let janitor_ms: Option[u64] = match view storage {
         Bucket(_, Some(plan)) => plan.stream.idle_poll_ms,
-        _ => None,
+        Disk | Bucket(_, None | Some(..)) => None,
     }
     let actor_storage: ActorStorage = match take storage {
         Disk => DiskStorage(workdirs: map.new()),
