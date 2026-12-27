@@ -685,6 +685,134 @@ fn a_watch_keeps_its_proofs_past_a_refused_save(root: Dir, x: Exec, c: Clock) wa
     }
 }
 
+/// Reads whole answers until one says whether the watch accepted what it now reads.
+fn answers(mut pipe: ReadHalf, c: Clock, step: String, accepted: bool) waits {
+    let by = std.clock.deadline_after_ms(host.mono_ns(c), 60000)
+    let want = "\"accepted\":\(accepted)"
+    let mut all: Bytes = []
+    loop {
+        let text = result.unwrap_or(string.from_utf8(clone(all)), "")
+        if string.ends_with(text, "\n") && string.contains(text, want) {
+            return
+        }
+        let mut chunk: Bytes = list.with_capacity(4096)
+        match host.recv_bounded(mut pipe, mut chunk, 4096, At(c, by)) {
+            Ok(n) if n > 0 => list.append(mut all, chunk),
+            Ok(_) | Error(_) => fail("\(step): no `\(want)` in \(text)"),
+        }
+    }
+}
+
+/// An answer takes a watch some milliseconds, so none in a second means it did not run again.
+fn silent(mut pipe: ReadHalf, c: Clock, step: String) waits {
+    let by = std.clock.deadline_after_ms(host.mono_ns(c), 1000)
+    let mut chunk: Bytes = list.with_capacity(4096)
+    if let Ok(_) = host.recv_bounded(mut pipe, mut chunk, 4096, At(c, by)) {
+        fail("\(step): the watch ran again: \(result.unwrap_or(string.from_utf8(chunk), ""))")
+    }
+}
+
+/// Moves `from` over `to` in one step, so the watch never reads a half-written file.
+fn over(s: cli.Site, from: String, to: String) waits {
+    let Ok(_) = host.rename(s.home, from, to) else {
+        fail("cannot move \(from) to \(to)")
+    }
+}
+
+/// A watch runs again for what its command reads, which a file no manifest lists never is. The
+/// directories it reads through may be renamed or linked elsewhere.
+@test
+fn a_watch_follows_its_directories_and_ignores_files_no_manifest_lists(
+    root: Dir,
+    x: Exec,
+    c: Clock,
+) waits {
+    let s = cli.site(root, x, "watched-directories")
+    let good = "fn holds() -> u64 {\n    1\n}\n"
+    let bad = "fn holds() -> u64 {\n    true\n}\n"
+    let manifest = package_files.manifest("local/top", "1.0.0", "top", "")
+    let wider = cli.replace_all(
+        manifest,
+        "], dependencies",
+        ", (\"extra.hirsel\", \"extra\")], dependencies",
+    )
+    assert(wider != manifest)
+    for (at, operand) in [("/ws", "top"), ("/ws/top", "."), ("", "ws/top"), ("", "link")] {
+        for old in ["ws", "spare", "link"] {
+            assert(shell(s, "rm -rf \(old)").status == 0)
+        }
+        cli.put(s, "ws/hirsel.hdata", "pkg_v1.Workspace(members: [\"top\"])\n")
+        cli.put(s, "ws/top/hirsel.hdata", manifest)
+        cli.put(s, "ws/top/top.hirsel", good)
+        let _ = cli.pass(s, "lock ws")
+        assert(shell(s, "cp -R ws spare && ln -s ws/top link").status == 0)
+        let from = cli.Site(x: x, home: s.home, name: "watched-directories\(at)")
+        let line = "\(at) check \(operand) --watch --json"
+        let Spawned(
+            take child,
+            _,
+            Some(take stdout),
+            Some(_errors),
+        ) = cli.start(from, "hirsel", "check \(operand) --watch --json") else {
+            fail("missing pipes")
+        }
+        let mut p = take child
+        let mut out = take stdout
+        answers(mut out, c, line, true)
+        for path in ["ws/top/extra.hirsel", "ws/beside.hirsel", "beside.hirsel"] {
+            cli.put(s, path, good)
+            silent(mut out, c, "\(line): \(path) appeared")
+        }
+        cli.put(s, "ws/top/extra.hirsel", bad)
+        silent(mut out, c, "\(line): an unlisted file changed")
+        cli.put(s, "next", wider)
+        over(s, "next", "ws/top/hirsel.hdata")
+        answers(mut out, c, "\(line): the manifest lists a refused file", false)
+        cli.put(s, "next", good)
+        over(s, "next", "ws/top/extra.hirsel")
+        answers(mut out, c, "\(line): the listed file is repaired", true)
+        cli.put(s, "next", bad)
+        over(s, "next", "ws/top/top.hirsel")
+        answers(mut out, c, "\(line): a refused edit", false)
+        if operand == "link" {
+            assert(shell(s, "ln -sfn spare/top link").status == 0)
+            answers(mut out, c, "\(line): the link names another directory", true)
+        } else if operand != "." {
+            assert(shell(s, "mv ws/top ws/old && mv spare/top ws/top").status == 0)
+            answers(mut out, c, "\(line): another directory took the name", true)
+        }
+        let _ = exec.signal(mut p, SigInt)
+        if let Ok(Exited(130)) = exec.wait(mut p, Never) {} else {
+            fail("\(line) did not end its watch with 130")
+        }
+    }
+}
+
+/// A package without a manifest reads every source beneath it, so a new one runs its watch again.
+@test
+fn a_watch_of_a_package_without_a_manifest_reads_a_new_source(root: Dir, x: Exec, c: Clock) waits {
+    let s = cli.site(root, x, "watched-bare")
+    cli.put(s, "bare/main.hirsel", "fn holds() -> u64 {\n    1\n}\n")
+    let Spawned(
+        take child,
+        _,
+        Some(take stdout),
+        Some(_errors),
+    ) = cli.start(s, "hirsel", "check bare --watch --json") else {
+        fail("missing pipes")
+    }
+    let mut p = take child
+    let mut out = take stdout
+    answers(mut out, c, "check bare", true)
+    cli.put(s, "next", "fn more() -> u64 {\n    true\n}\n")
+    over(s, "next", "bare/more.hirsel")
+    answers(mut out, c, "check bare: a new source", false)
+    let _ = exec.signal(mut p, SigInt)
+    let Ok(Exited(130)) = exec.wait(mut p, Never) else {
+        fail("check bare did not end its watch with 130")
+    }
+}
+
 fn shell(s: cli.Site, script: String) -> cli.Ran waits {
     let words: List[Bytes] = [clone(b"-c"), clone(string.as_bytes(script))]
     cli.finish(script, cli.start_words(s, "shell", take words))

@@ -20,11 +20,22 @@ type Inputs {
     seen: Map[String, Bytes],
     // A plan failed, so `seen` lacks what it read.
     unplanned: bool,
+    // Which entries the directories hold decides what the command reads: a package without a
+    // manifest compiles every source beneath it, and an App names directories.
+    lists: bool,
     selected: Option[Selection],
 }
 
 fn no_inputs(root: Dir) -> Inputs {
-    Inputs(root: root, files: [], dirs: [], seen: map.new(), unplanned: false, selected: None)
+    Inputs(
+        root: root,
+        files: [],
+        dirs: [],
+        seen: map.new(),
+        unplanned: false,
+        lists: false,
+        selected: None,
+    )
 }
 
 fn record_paths(mut inputs: Inputs, files: List[String]) {
@@ -81,6 +92,7 @@ fn record_request_inputs(
         let mut source: Bytes = []
         if let Ok(_) = std.file.read(root, mut source, app) {
             map.insert(mut inputs.seen, clone(app), take source)
+            inputs.lists = true
         }
         watch_cli.add_unique(mut inputs.files, app)
     }
@@ -89,6 +101,9 @@ fn record_request_inputs(
     }
     let mut manifest: Bytes = []
     let has_manifest = result.is_ok(std.file.read(root, mut manifest, "hirsel.hdata"))
+    if !has_manifest {
+        inputs.lists = true
+    }
     let mut members: List[String] = [clone(member)]
     if member == "." || is_test && whole {
         if let Ok(Some(take names)) = driver_call.test_workspace_members(manifest) {
@@ -145,8 +160,9 @@ fn record_request_inputs(
         }
     }
     if !has_manifest {
-        // The capture holds a generated manifest that the directory does not.
+        // The capture holds a generated manifest and lock that the directory does not.
         let _ = map.remove(mut inputs.seen, "hirsel.hdata")
+        let _ = map.remove(mut inputs.seen, "hirsel.lock")
     }
 }
 
@@ -175,23 +191,22 @@ fn same_dir(a: Dir, b: Dir) -> bool waits {
     }
 }
 
-// `here` is the working directory's own manifest and entries. A manifest created there can change
-// what the operand names, so it is watched beside inputs that live elsewhere.
+// `here` is the working directory's own manifest. One created there can change what the operand
+// names, so it is watched beside inputs that live elsewhere. `named` is the directory the operand
+// names, which a rename or another link target replaces while `inputs` holds the old one open.
 type Watched {
     here: watch_cli.Snapshot,
+    operand: String,
+    named: Option[(u64, u64)],
     inputs: watch_cli.Snapshot,
 }
 
-fn snapshot(d: Dir, inputs: Inputs, seen: Map[String, Bytes]) -> Watched waits {
-    let (files, dirs): (List[String], List[String]) = if same_dir(d, inputs.root) {
-        ([], [])
-    } else {
-        (["hirsel.hdata"], [""])
-    }
-    Watched(
-        here: watch_cli.build_snapshot(d, files, dirs, map.new()),
-        inputs: watch_cli.build_snapshot(inputs.root, inputs.files, inputs.dirs, seen),
-    )
+fn named_dir(d: Dir, operand: String) -> Option[(u64, u64)] waits {
+    result.ok(driver_call.stat_dir(d, operand))
+}
+
+fn moved_here(d: Dir, mut watched: Watched, now: u64) -> bool waits {
+    named_dir(d, watched.operand) != watched.named || snapshot_changed(d, mut watched.here, now)
 }
 
 type Selection {
@@ -307,11 +322,11 @@ fn index_files(mut cycle: Cycle) -> bool waits {
     let root = cycle.inputs.root
     let mut paths: Map[String, u64] = map.new()
     let mut dirs: Map[String, Dir] = map.new()
-    for dir in view cycle.watched.inputs.dirs {
-        let handle = if string.is_empty(dir.path) {
+    for path in view cycle.inputs.dirs {
+        let handle = if string.is_empty(path) {
             root
         } else {
-            let Ok(handle) = host.open_dir(root, clone(dir.path)) else {
+            let Ok(handle) = host.open_dir(root, clone(path)) else {
                 return false
             }
             handle
@@ -319,7 +334,7 @@ fn index_files(mut cycle: Cycle) -> bool waits {
         let Ok(id) = driver_call.stat_dir(handle, ".") else {
             return false
         }
-        map.insert(mut dirs, clone(dir.path), handle)
+        map.insert(mut dirs, clone(path), handle)
         list.push(mut cycle.directories, (id, handle))
     }
     for f in view cycle.watched.inputs.files {
@@ -439,14 +454,16 @@ fn refresh_file(root: Dir, mut held: FileStamp, mut stamp: SourceStamp, now: u64
 
 fn refresh(d: Dir, mut cycle: Cycle, now: u64) -> bool waits {
     let root = cycle.inputs.root
-    if snapshot_changed(d, mut cycle.watched.here, now) || !generated_match(cycle) {
+    if moved_here(d, mut cycle.watched, now) || !generated_match(cycle) {
         return false
     }
     for i in 0u64 .. list.len(cycle.directories) {
-        let dir = view cycle.watched.inputs.dirs[i]
-        if result.ok(driver_call.stat_dir(root, directory_name(dir.path)))
-            != Some(cycle.directories[i].0)
-            || !std.digest.digest_eq(dir.digest, stamp_dir(root, dir.path).digest) {
+        if named_dir(root, directory_name(cycle.inputs.dirs[i])) != Some(cycle.directories[i].0) {
+            return false
+        }
+    }
+    for dir in view cycle.watched.inputs.dirs {
+        if !std.digest.digest_eq(dir.digest, stamp_dir(root, dir.path).digest) {
             return false
         }
     }
@@ -467,7 +484,7 @@ fn refresh(d: Dir, mut cycle: Cycle, now: u64) -> bool waits {
 fn changed(d: Dir, mut cycle: Cycle, now: u64) -> bool waits {
     if cycle.replan {
         return snapshot_changed(cycle.inputs.root, mut cycle.watched.inputs, now)
-            || snapshot_changed(d, mut cycle.watched.here, now)
+            || moved_here(d, mut cycle.watched, now)
     }
     if !refresh(d, mut cycle, now) {
         cycle.replan = true
@@ -592,9 +609,27 @@ fn next_cycle(
     } else {
         Ok("")
     }
+    let operand = driver.requested_package(commands, inner)
+    let named = named_dir(d, operand)
     let mut inputs = no_inputs(d)
     record_request_inputs(d, launcher, commands, inner, mut inputs)
-    let watched = snapshot(d, inputs, inputs.seen)
+    // A refused lock or plan names less than it needed, so any new entry may repair it.
+    let listed = if inputs.lists || inputs.unplanned || result.is_err(view committed) {
+        clone(inputs.dirs)
+    } else {
+        []
+    }
+    let beside: List[String] = if same_dir(d, inputs.root) {
+        []
+    } else {
+        ["hirsel.hdata"]
+    }
+    let watched = Watched(
+        here: watch_cli.build_snapshot(d, beside, [], map.new()),
+        operand: take operand,
+        named: named,
+        inputs: watch_cli.build_snapshot(inputs.root, inputs.files, listed, inputs.seen),
+    )
     inputs.seen = map.new()
     let mut cycle = Cycle(
         inputs: take inputs,
