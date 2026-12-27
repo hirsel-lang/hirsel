@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -410,6 +411,101 @@ static uint8_t backpressure_cancel_sender(Word ctx, Word *out, Word *input) {
         *out = 0;
     }
     hirsel_core_client_drop(ctx, client);
+    return 0;
+}
+
+static Word plain_row[] = {8, 0, 0};
+
+static uint8_t plain_sender(Word ctx, Word *out, Word *input) {
+    Word sent = 0;
+    __atomic_fetch_add(&cancel_started, 1, __ATOMIC_RELEASE);
+    for (; sent < input[2]; ++sent) {
+        Word value = input[1] << 32 | sent;
+        Transfer t = hirsel_core_conn_send(ctx, input[0], &value, 0, true);
+        if (t.status) hirsel_core_causes_drop(hirsel_core_causes_take(ctx));
+        if (t.status || t.kind) break;
+    }
+    hirsel_core_client_drop(ctx, input[0]);
+    *out = sent;
+    return 0;
+}
+
+static UnitSpawn plain_send(Word ctx, Channel c, Word id, Word rounds) {
+    static Word row[] = {0, 1, 0, 0};
+    static Unit u = {
+        .bridge = plain_sender,
+        .layout = {{24, 8, 24, 0}, {8, 8, 8, 0}},
+        .input = {24, (Word)row, 1},
+        .output = {8},
+    };
+    Word input[] = {hirsel_core_conn_client(c.sender), id, rounds};
+    UnitSpawn s = hirsel_core_spawn_unit(ctx, 10, 4096, input, &u, 0);
+    assert(s.task && !s.status);
+    return s;
+}
+
+// Items without content can be taken from a blocked sender's own frame. A
+// send reports success exactly when its item arrives, each sender's items
+// arrive in order, and a waiting send cancelled before the slot frees is not
+// accepted.
+static uint8_t plain_backpressure(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    enum { SENDERS = 6, ROUNDS = 3000, CANCELS = 48 };
+    Word initial = available(ctx), expected[SENDERS] = {0}, value, done;
+    Channel c = hirsel_core_conn_new(ctx, 2, 4096, plain_row, 8, 0);
+    assert(c.sender && !c.status);
+    UnitSpawn spawned[SENDERS];
+    for (Word s = 0; s < SENDERS; ++s) spawned[s] = plain_send(ctx, c, s, ROUNDS);
+    for (Word got = 0; got < SENDERS * ROUNDS; ++got) {
+        Pair r = hirsel_core_conn_receive(ctx, c.receiver, &value, 0, true);
+        assert(!r.first && value >> 32 < SENDERS);
+        assert((uint32_t)value == expected[value >> 32]++);
+    }
+    for (Word s = 0; s < SENDERS; ++s) {
+        join_value(ctx, spawned[s], &done);
+        assert(done == ROUNDS);
+    }
+    close_pair(ctx, c);
+
+    Word late = 0;
+    for (Word round = 0; round < CANCELS; ++round) {
+        c = hirsel_core_conn_new(ctx, 1, 4096, plain_row, 8, 0);
+        assert(c.sender && !c.status);
+        value = 7;
+        post(ctx, c, &value);
+        __atomic_store_n(&cancel_started, 0, __ATOMIC_RELAXED);
+        UnitSpawn u[2] = {plain_send(ctx, c, 0, 1), plain_send(ctx, c, 1, 1)};
+        Word arrived[2] = {0, 0};
+        while (__atomic_load_n(&cancel_started, __ATOMIC_ACQUIRE) < 2) sched_yield();
+        struct timespec settle = {0, 1000000};
+        nanosleep(&settle, NULL);
+        if (round % 3 == 0) hirsel_core_cancel(ctx, u[0].task);
+        if (round % 3 != 2) {
+            receive(ctx, c, &value);
+            assert(value == 7);
+            if (round % 3 == 1) hirsel_core_cancel(ctx, u[0].task);
+            hirsel_core_client_drop(ctx, c.sender);
+            while (!hirsel_core_conn_receive(ctx, c.receiver, &value, 0, true).first) {
+                assert(value == 0 || value == 1UL << 32);
+                ++arrived[value >> 32];
+            }
+            assert(arrived[1] == 1);
+            if (round % 3 == 0) late += arrived[0];
+            assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+        } else {
+            assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+            hirsel_core_client_drop(ctx, c.sender);
+        }
+        for (Word s = 0; s < 2; ++s) {
+            join_value(ctx, u[s], &done);
+            assert(done == arrived[s]);
+        }
+    }
+    // A sender slower than the settling time may still pass its check first.
+    assert(late < CANCELS / 6);
+    hirsel_core_refunds_drain(ctx);
+    assert(available(ctx) == initial);
     return 0;
 }
 
@@ -1141,6 +1237,7 @@ int main(void) {
     assert(!hirsel_core_os_run(input, 0, exclusions));
     input[35] = 4;
     assert(!hirsel_core_os_run(input, 0, backpressure_stress));
+    assert(!hirsel_core_os_run(input, 0, plain_backpressure));
     assert(!hirsel_core_os_run(input, 0, channel_wake_and_release_laws));
     assert(!hirsel_core_os_run(input, 0, nonempty_rows_unit_controls));
     Word observed_input[64] = {

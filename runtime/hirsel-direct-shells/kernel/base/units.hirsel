@@ -562,8 +562,15 @@ fn returning_worker(unit: u64) -> u64 noalloc {
 
 // Keep a burst of parked wakes in order on the dispatcher that made them
 // ready. Sending the first to a peer on the second wake lets later replies
-// run ahead of it repeatedly. The existing handoff limit bounds both the
-// FIFO and the number of turns before checking competing work.
+// run ahead of it repeatedly. A receiver that empties a full connection can
+// wake every blocked sender in one turn. Spreading such a burst would only
+// make the senders contend for the connection's lock.
+@private_kernel
+fn handoff_capacity() -> u32 noalloc {
+    256u32
+}
+
+// Bounds the turns taken from the FIFO before checking competing work.
 @private_kernel
 fn handoff_limit() -> u32 noalloc {
     32u32
@@ -615,7 +622,9 @@ fn needs_handoff_check(pool: u64) -> bool noalloc {
 // the same grace as a singleton steal. Once the owner takes the head,
 // it sets handoff_check to 1 (progress) instead of reading the clock.
 // A sleeper checks again after a search interval. If the owner has
-// stopped taking handoffs, expose the whole FIFO to thieves.
+// stopped taking handoffs, expose the whole FIFO to thieves. While more
+// than handoff_limit units wait, only every eighth turn is progress, so
+// a long burst of units that compute doesn't run on one worker.
 @private_kernel
 fn check_handoffs(pool: u64, watch: u64) noalloc {
     let now = host_nanos(1)
@@ -711,14 +720,14 @@ fn notify_claim(pool: u64, task: u64, returning: u64) -> u64 noalloc {
             if !retry {
                 let shared = rt.load64(pool + rt.offset_of(Pool, count)) > 1
                 // With no thief the owner can still append privately.
-                let locked = shared || r.handoff_depth + 1u32 == handoff_limit()
+                let locked = shared || r.handoff_depth + 1u32 == handoff_capacity()
                 if locked {
                     spin_lock(returning)
                 }
                 link_unit(returning + rt.offset_of(Worker, handoffs), task)
                 r.handoff_depth = r.handoff_depth + 1u32
                 let check = returning + rt.offset_of(Worker, handoff_check)
-                if r.handoff_depth == handoff_limit() || (shared && r.queued != 0) {
+                if r.handoff_depth == handoff_capacity() || (shared && r.queued != 0) {
                     let published = publish_handoffs(returning)
                     owed = pool
                 } else if shared
@@ -1115,7 +1124,8 @@ fn pop_handoff(w: u64, pool: u64, timers: u64) -> u64 noalloc {
             slot = unlink_head(w + rt.offset_of(Worker, handoffs))
             a.handoff_depth = a.handoff_depth - 1u32
             let check = w + rt.offset_of(Worker, handoff_check)
-            if rt.atomic_load64(check, Relaxed) > 1 {
+            if (a.handoff_depth < handoff_limit() || a.handoff_budget & 7u32 == 0u32)
+                && rt.atomic_load64(check, Relaxed) > 1 {
                 rt.atomic_store64(check, 1, Release)
             }
             let claim_slot = slot + bytes[Task] + rt.offset_of(PooledUnitTail, claim)

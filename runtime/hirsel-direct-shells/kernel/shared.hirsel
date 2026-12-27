@@ -25,6 +25,7 @@ type StackRoomTicket {
     node: RoomWaitNode,
     ctx: u64,
     word: Inline[u64, 3],
+    data: u64,
 }
 
 type SharedRoomWait {
@@ -41,6 +42,11 @@ fn inbox_watch_kind() -> u8 noalloc {
 @private_kernel
 fn stack_room_kind() -> u8 noalloc {
     2u8
+}
+
+@private_kernel
+fn accepted_room() -> u8 noalloc {
+    4u8
 }
 
 @private_kernel
@@ -64,10 +70,11 @@ fn room_layout_ok() -> bool noalloc {
         && rt.offset_of(RoomWaitNode, state) == 1
         && rt.offset_of(RoomWaitNode, room) == 8
         && rt.offset_of(RoomWaitNode, links) == 16
-        && bytes[StackRoomTicket] == 64
+        && bytes[StackRoomTicket] == 72
         && rt.offset_of(StackRoomTicket, node) == 0
         && rt.offset_of(StackRoomTicket, ctx) == 32
         && rt.offset_of(StackRoomTicket, word) == 40
+        && rt.offset_of(StackRoomTicket, data) == 64
         && bytes[SharedRoomWait] == 48
         && rt.offset_of(SharedRoomWait, node) == 0
         && rt.offset_of(SharedRoomWait, channel) == 32
@@ -162,6 +169,49 @@ fn wake_watch(p: u64) -> u64 noalloc {
     }
 }
 
+// The front send may be accepted from its own frame when its item is plain
+// bytes. A send that was signalled or cancelled, or that has refunds to take
+// first, decides for itself.
+@private_kernel
+fn accept_room(p: u64, at: u64) -> bool noalloc {
+    let conn = rt.borrow_mut(ConnChannel, p)
+    let ticket = rt.borrow_mut(StackRoomTicket, at)
+    let ctx = ticket.ctx
+    let ready = conn.copy_only != 0
+        && hirsel_core_cancel_visible(ctx) == 0u8
+        && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
+    if ready {
+        let n = conn.common.depth
+        let item = connection_slot(p, n)
+        rt.store64(item, 0)
+        copy_item(item + 8, ticket.data, conn.common.stride - 8)
+        unlink_room(p, at)
+        ticket.node.state = accepted_room()
+        rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
+        progress(ctx)
+    }
+    ready
+}
+
+// After a park, tell whether the send was accepted. The waker uses this frame
+// until it releases the ring lock. A wait that ended without a signal takes
+// the ticket back, so that a cancelled send can't be accepted afterwards.
+@private_kernel
+fn room_accepted(p: u64, at: u64) -> bool noalloc {
+    let ticket = rt.borrow_mut(StackRoomTicket, at)
+    let word = at + rt.offset_of(StackRoomTicket, word)
+    let signalled = rt.atomic_load64(word, Acquire) != 0
+    if !signalled
+        || (
+            ticket.node.state == accepted_room() && rt.atomic_load64(channel_lock(p), Acquire) != 0
+        ) {
+        spin_lock(channel_lock(p))
+        rt.atomic_store64(word, 1, Release)
+        spin_unlock(channel_lock(p))
+    }
+    ticket.node.state == accepted_room()
+}
+
 // A shared reservation must block even a smaller send behind it.
 @private_kernel
 fn wake_room(p: u64) -> u64 noalloc {
@@ -171,6 +221,11 @@ fn wake_room(p: u64) -> u64 noalloc {
     let mut at = room_front(p)
     while at != 0 {
         let w = rt.borrow_mut(RoomWaitNode, at)
+        let mut next = if closed && w.links.next != 0 {
+            w.links.next - rt.offset_of(RoomWaitNode, links)
+        } else {
+            0
+        }
         if closed || (hirsel_core_channel_depth(p) < conn.common.capacity && w.room <= conn.room) {
             let returning = if closed {
                 0
@@ -181,6 +236,15 @@ fn wake_room(p: u64) -> u64 noalloc {
                 let word = at + rt.offset_of(StackRoomTicket, word)
                 if rt.atomic_load64(word, Acquire) == 0 {
                     let ctx = rt.borrow(StackRoomTicket, at).ctx
+                    if !closed && accept_room(p, at) {
+                        next = room_front(p)
+                        if conn.ring.receivers != 0 {
+                            owed = owed | channel_wake(p, false, false, bound_unit())
+                        }
+                        if conn.watch != 0 {
+                            owed = owed | wake_watch(p)
+                        }
+                    }
                     owed = owed | signal_predicate_deferred(ctx, word, returning)
                 }
             } else if w.kind == shared_room_kind() && w.state == 1u8 {
@@ -189,11 +253,7 @@ fn wake_room(p: u64) -> u64 noalloc {
                 owed = owed | signal_shared_wait_deferred(unit, returning)
             }
         }
-        at = if closed && w.links.next != 0 {
-            w.links.next - rt.offset_of(RoomWaitNode, links)
-        } else {
-            0
-        }
+        at = next
     }
     owed
 }
