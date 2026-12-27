@@ -1,0 +1,628 @@
+// A result may not point into storage that ends with the body.
+//
+// A call's result may be lent from its argument, and so may point into the place the argument
+// stands in, or only at what that place names. The signature does not say which, but the types
+// do: a view copies the words of what it shows, so only a run of elements can point into a
+// place, at an array there, or a raw pointer. This follows such loans through a whole body,
+// whatever the order its blocks run in, and finds each slot the result may point into.
+//
+// A node is a slot, what a slot owns, what a parameter lends, the result, or a block that the
+// body allocates. A value or node lists the nodes that what it holds may point at.
+
+const LENDS_COPIES: u8 = 0
+
+const LENDS_RUNS: u8 = 1
+
+const LENDS_RAW: u8 = 2
+
+type LentOut {
+    slots: u64,
+    values: u64,
+    names: List[List[u32]],
+    arrays: Bytes,
+    holds: Bytes,
+    // For each type, one more than how it lends, and one more than whether it keeps an array.
+    lends: Bytes,
+    keeps: Bytes,
+    grew: bool,
+    spent: u64,
+}
+
+// How a value of the field type at `start` may point into a place that is not its own.
+fn lends_into(
+    raw: Bytes,
+    m: Module,
+    start: u64,
+    mut seen: Bytes,
+    mut d: Debit,
+) -> Result[u8, AdmissionError] {
+    let held = d.decoded
+    let mut todo: List[(u64, bool)] = [(start, false)]
+    let mut out = LENDS_COPIES
+    while let Some((here, viewed)) = list.pop(mut todo) {
+        charge(mut d, 16)?
+        let mut at = here + 1
+        match raw[here] {
+            0 | 8 | 9 | 20 | 23 | 26 | 28 | 29 | 33 | 34 => {},
+            12 if raw[at] != 4 => {},
+            7 => list.push(mut todo, (at, viewed)),
+            11 | 30 => list.push(mut todo, (at, true)),
+            3 | 13 | 22 => if viewed {
+                out = LENDS_RUNS
+            } else {
+                list.push(mut todo, (at, false))
+                if raw[here] == 13 {
+                    list.push(mut todo, (field_end(raw, at)?, false))
+                }
+            },
+            14 | 15 | 16 | 17 => {
+                out = LENDS_RUNS
+            },
+            1 | 2 | 4 | 5 | 21 | 35 => {
+                // A view of a block shares the block, and copies no word of what is in it.
+                let viewed = viewed && raw[here] == 1
+                let t: u64 = int.widen(index(raw, mut at)?)
+                let bit = if viewed {
+                    2u8
+                } else {
+                    1u8
+                }
+                if (seen[t] & bit) == 0 {
+                    seen[t] = seen[t] | bit
+                    for field in fields_of(m.tables, m.tables.types[t]) {
+                        list.push(mut todo, (field.start, viewed))
+                    }
+                }
+            },
+            _ => {
+                d.decoded = held
+                return Ok(LENDS_RAW)
+            },
+        }
+    }
+    d.decoded = held
+    Ok(out)
+}
+
+// The same of a whole place, whose type is at `at`.
+fn place_lends_into(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    at: u64,
+    mut d: Debit,
+) -> Result[u8, AdmissionError] {
+    if raw[at] == 0 {
+        return Ok(
+            if raw[at + 1] == 1 {
+                LENDS_RAW
+            } else {
+                LENDS_COPIES
+            },
+        )
+    }
+    let mut id = at + 1
+    let t: u64 = int.widen(index(raw, mut id)?)
+    if w.lends[t] == 0 {
+        spend(mut w.spent, list.len(m.tables.types))?
+        let mut seen = filled(list.len(m.tables.types), 0)
+        // A place that is not a lane is written as a field of its shape is.
+        w.lends[t] = 1 + lends_into(raw, m, at, mut seen, mut d)?
+    }
+    Ok(w.lends[t] - 1)
+}
+
+// Whether a place that holds the field type at `start` keeps an array in itself.
+fn keeps_array(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    start: u64,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    let mut at = start
+    while raw[at] == 11 || raw[at] == 30 {
+        at += 1
+    }
+    if raw[at] != 1 {
+        return Ok(raw[at] == 7)
+    }
+    at += 1
+    let root: u64 = int.widen(index(raw, mut at)?)
+    if w.keeps[root] != 0 {
+        return Ok(w.keeps[root] == 2)
+    }
+    spend(mut w.spent, list.len(m.tables.types))?
+    let held = d.decoded
+    let mut seen = filled(list.len(m.tables.types), 0)
+    let mut rows: List[u64] = [root]
+    w.keeps[root] = 1
+    while let Some(t) = list.pop(mut rows) {
+        charge(mut d, 8)?
+        let row = view m.tables.types[t]
+        let repr = row_repr(raw, row)?
+        if seen[t] != 0 || repr == 1 || repr == 2 {
+            continue
+        }
+        seen[t] = 1
+        for field in fields_of(m.tables, row) {
+            let mut here = field.start
+            while raw[here] == 11 || raw[here] == 30 {
+                here += 1
+            }
+            if raw[here] == 7 {
+                w.keeps[root] = 2
+            } else if raw[here] == 1 {
+                here += 1
+                list.push(mut rows, int.widen(index(raw, mut here)?))
+            }
+        }
+    }
+    d.decoded = held
+    Ok(w.keeps[root] == 2)
+}
+
+// A new name costs what bounds the names kept to a few megabytes.
+fn add_names(mut w: LentOut, to: u64, names: List[u32]) -> Result[(), AdmissionError] {
+    for name in names {
+        spend(mut w.spent, 1 + list.len(w.names[to]))?
+        if !list.contains(w.names[to], name) {
+            spend(mut w.spent, 32)?
+            list.push(mut w.names[to], name)
+            w.grew = true
+        }
+    }
+    Ok(())
+}
+
+fn also(mut all: List[u32], more: List[u32]) {
+    for x in more {
+        if !list.contains(all, x) {
+            list.push(mut all, x)
+        }
+    }
+}
+
+// What the places `nodes` hold may point at. What a slot owns is a node of its own, and any
+// other node stands for what it owns too.
+fn held_names(mut w: LentOut, nodes: List[u32]) -> Result[List[u32], AdmissionError] {
+    let mut out: List[u32] = list.new()
+    for n in nodes {
+        let at: u64 = int.widen(n)
+        spend(mut w.spent, 1 + list.len(w.names[at]))?
+        also(mut out, w.names[at])
+        let owned: u32 = if at < w.slots {
+            int.narrow(at + w.slots)
+        } else {
+            n
+        }
+        also(mut out, [owned])
+    }
+    Ok(out)
+}
+
+// Every node that can be reached from `nodes`, these included.
+fn reached_names(mut w: LentOut, take nodes: List[u32]) -> Result[List[u32], AdmissionError] {
+    let mut out = take nodes
+    let mut i = 0u64
+    while i < list.len(out) {
+        let next = held_names(mut w, [out[i]])?
+        spend(mut w.spent, list.len(next) * list.len(out))?
+        also(mut out, next)
+        i += 1
+    }
+    Ok(out)
+}
+
+fn value_names(w: LentOut, v: u32) -> List[u32] {
+    clone(w.names[w.values + int.widen(v)])
+}
+
+// The places the root of an address names, and whether the address leaves them.
+fn rooted(w: LentOut, b: LocalBody, p: Places, a: u32) -> (List[u32], bool) {
+    let walked = view p.addresses[int.widen(a)].walked
+    let through = walked.indirect || walked.element
+    if let Some(v) = walked.base {
+        return (value_names(w, v), through)
+    }
+    let mut at: u64 = int.widen(a)
+    while b.addresses[at].refs[0].kind == AddressRef {
+        at = int.widen(b.addresses[at].refs[0].id)
+    }
+    ([b.addresses[at].refs[0].id], through)
+}
+
+// The nodes an address or a pointer value stands for.
+fn named_places(
+    mut w: LentOut,
+    b: LocalBody,
+    p: Places,
+    r: Reference,
+) -> Result[List[u32], AdmissionError] {
+    if r.kind == ValueRef {
+        return Ok(value_names(w, r.id))
+    }
+    if r.kind != AddressRef {
+        return Ok(list.new())
+    }
+    let (roots, through) = rooted(w, b, p, r.id)
+    if !through {
+        return Ok(roots)
+    }
+    let inside = held_names(mut w, roots)?
+    reached_names(mut w, take inside)
+}
+
+// What the value, or what is in the place, that `r` names may point at.
+fn given_names(
+    mut w: LentOut,
+    b: LocalBody,
+    p: Places,
+    r: Reference,
+) -> Result[List[u32], AdmissionError] {
+    if r.kind == ValueRef {
+        return Ok(value_names(w, r.id))
+    }
+    if r.kind == AddressRef && w.holds[int.widen(r.id)] == 0 {
+        return Ok(list.new())
+    }
+    let places = named_places(mut w, b, p, r)?
+    held_names(mut w, places)
+}
+
+fn write_names(
+    mut w: LentOut,
+    b: LocalBody,
+    p: Places,
+    to: Reference,
+    names: List[u32],
+    inside: bool,
+) -> Result[(), AdmissionError] {
+    if list.is_empty(names) {
+        return Ok(())
+    }
+    let mut places = named_places(mut w, b, p, to)?
+    if inside {
+        let more = held_names(mut w, places)?
+        also(mut places, more)
+    }
+    for n in places {
+        add_names(mut w, int.widen(n), names)?
+    }
+    Ok(())
+}
+
+// The type of what the fields `path` lead to in a place whose type is at `at`.
+fn path_type(
+    raw: Bytes,
+    m: Module,
+    at: u64,
+    path: List[u32],
+    mut d: Debit,
+) -> Result[Option[u64], AdmissionError] {
+    let mut here = at
+    for k in path {
+        charge(mut d, 1)?
+        while raw[here] == 11 || raw[here] == 30 {
+            here += 1
+        }
+        if raw[here] != 1 {
+            return Ok(None)
+        }
+        here += 1
+        let t: u64 = int.widen(index(raw, mut here)?)
+        let row = view m.tables.types[t]
+        let repr = row_repr(raw, row)?
+        if repr == 1
+            || repr == 2
+            || row.is_variant
+            || int.widen(k) >= list.len(fields_of(m.tables, row)) {
+            return Ok(None)
+        }
+        here = fields_of(m.tables, row)[int.widen(k)].start
+    }
+    Ok(Some(here))
+}
+
+// What a loan that anchor `a` takes from argument `r` may point at, where `into` says how it
+// may point into a place.
+fn lent_names(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    a: Anchor,
+    r: Reference,
+    into: u8,
+    mut d: Debit,
+) -> Result[List[u32], AdmissionError] {
+    let places = named_places(mut w, b, p, r)?
+    let inside = held_names(mut w, places)?
+    let mut out: List[u32] = list.new()
+    for n in reached_names(mut w, take inside)? {
+        let at: u64 = int.widen(n)
+        if at >= w.slots || into == LENDS_RAW || into == LENDS_RUNS && w.arrays[at] != 0 {
+            list.push(mut out, n)
+        }
+    }
+    if a.source == CARRIED_SOURCE || into == LENDS_COPIES {
+        return Ok(out)
+    }
+    let mut own = into == LENDS_RAW
+    if !own && r.kind == AddressRef {
+        let at = b.addresses[int.widen(r.id)].place_at
+        own = match path_type(raw, m, at, a.path, mut d)? {
+            Some(at) => keeps_array(mut w, raw, m, at, mut d)?,
+            None => true,
+        }
+    }
+    if own {
+        also(mut out, places)
+    }
+    Ok(out)
+}
+
+fn call_names(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    c: Call,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let sig = call_sig(m, c)
+    let r = view c.row.refs
+    let dest = if option.is_some(sig_dest(sig)) {
+        1u64
+    } else {
+        0u64
+    }
+    // A closure is the first parameter of its own signature, and is no argument.
+    let skip = if raw[c.row.start] == 4 {
+        1u64
+    } else {
+        0u64
+    }
+    for a in sig.anchors {
+        // What a region lends is a block, and no local.
+        if a.held == 2 || a.source == 1 || a.source == 2 {
+            continue
+        }
+        let param: u64 = int.widen(a.param)
+        let from = if param < skip {
+            0
+        } else {
+            c.args + dest + param - skip
+        }
+        let to = if a.held == 0 {
+            c.args
+        } else if int.widen(a.target) < skip {
+            continue
+        } else {
+            c.args + dest + int.widen(a.target) - skip
+        }
+        let mut into = LENDS_RAW
+        if r[to].kind == AddressRef {
+            into = place_lends_into(
+                mut w,
+                raw,
+                m,
+                b.addresses[int.widen(r[to].id)].place_at,
+                mut d,
+            )?
+        }
+        let names = lent_names(mut w, raw, m, b, p, a, r[from], into, mut d)?
+        write_names(mut w, b, p, r[to], names, false)?
+    }
+    Ok(())
+}
+
+fn step_names(
+    mut w: LentOut,
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    i: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let inst = view b.instructions[i]
+    let r = view inst.operands.refs
+    match inst.opcode {
+        11 | 14 | 15 | 20 | 24 | 25 | 27 | 28 | 31 | 33 => {},
+        13 => {
+            let names = given_names(mut w, b, p, r[1])?
+            write_names(mut w, b, p, r[0], names, false)?
+        },
+        17 => call_names(mut w, raw, m, b, p, b.calls[int.widen(r[0].id)], mut d)?,
+        18 => {
+            let (roots, through) = rooted(w, b, p, r[1].id)
+            let at = w.values + int.widen(r[0].id)
+            if through {
+                let inside = held_names(mut w, roots)?
+                let names = reached_names(mut w, take inside)?
+                add_names(mut w, at, names)?
+            } else {
+                add_names(mut w, at, roots)?
+            }
+        },
+        22 | 44 => {
+            let names = given_names(mut w, b, p, r[1])?
+            write_names(mut w, b, p, r[0], names, false)?
+        },
+        54 => {
+            let names = given_names(mut w, b, p, r[2])?
+            write_names(mut w, b, p, r[0], names, false)?
+        },
+        55 => {
+            for j in 1u64 .. list.len(r) {
+                let from = view r[j]
+                let mut names = given_names(mut w, b, p, from)?
+                if from.kind == AddressRef {
+                    let at = b.addresses[int.widen(from.id)].place_at
+                    if raw[r[0].end] == 8 || keeps_array(mut w, raw, m, at, mut d)? {
+                        let places = named_places(mut w, b, p, from)?
+                        also(mut names, places)
+                    }
+                }
+                write_names(mut w, b, p, r[0], names, false)?
+            }
+        },
+        56 => {
+            let names = given_names(mut w, b, p, r[1])?
+            write_names(mut w, b, p, r[0], names, true)?
+        },
+        57 => {
+            let places = named_places(mut w, b, p, r[0])?
+            let inside = held_names(mut w, places)?
+            let names = held_names(mut w, inside)?
+            if w.holds[int.widen(r[1].id)] != 0 {
+                write_names(mut w, b, p, r[1], names, false)?
+            }
+        },
+        59 => {
+            let one = given_names(mut w, b, p, r[0])?
+            let other = given_names(mut w, b, p, r[1])?
+            write_names(mut w, b, p, r[0], other, false)?
+            write_names(mut w, b, p, r[1], one, false)?
+        },
+        t => {
+            for k in 0u64 .. inst.results {
+                let v: u64 = int.widen(r[k].id)
+                if b.lanes[v] != 12 {
+                    continue
+                }
+                if t == 19 || t == 26 {
+                    // The block this makes, which may be in a region it is given.
+                    let block: u32 = int.narrow(w.values + list.len(b.values) + v)
+                    add_names(mut w, w.values + v, [block])?
+                    for j in inst.results .. list.len(r) {
+                        let names = given_names(mut w, b, p, r[j])?
+                        add_names(mut w, int.widen(block), names)?
+                    }
+                    continue
+                }
+                for j in inst.results .. list.len(r) {
+                    let names = given_names(mut w, b, p, r[j])?
+                    add_names(mut w, w.values + v, names)?
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn lent_out(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    p: Places,
+    sig: SignatureRow,
+    f: u64,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let slots = list.len(b.slots)
+    let Some(result) = sig_dest(sig) else {
+        return Ok(())
+    }
+    if slots == 0 || !has_result_anchors(sig, UNNAMED_SOURCE) {
+        return Ok(())
+    }
+    let held = d.decoded
+    let types = list.len(m.tables.types)
+    charge(mut d, types * 4)?
+    let mut into = LENDS_COPIES
+    let mut seen = filled(types, 0)
+    for field in fields_of(m.tables, m.tables.types[int.widen(result)]) {
+        into = order.max(into, lends_into(raw, m, field.start, mut seen, mut d)?)
+    }
+    if into == LENDS_COPIES {
+        d.decoded = held
+        return Ok(())
+    }
+    charge(mut d, slots)?
+    let params = list.len(b.blocks[0].params.refs)
+    let values = slots * 2 + params
+    let mut w = LentOut(
+        slots: slots,
+        values: values,
+        names: [],
+        arrays: filled(slots, 0),
+        holds: [],
+        lends: filled(types, 0),
+        keeps: filled(types, 0),
+        grew: true,
+        spent: 0,
+    )
+    let mut any = into == LENDS_RAW
+    for s in 0u64 .. slots {
+        if keeps_array(mut w, raw, m, b.slots[s].place_at, mut d)? {
+            w.arrays[s] = 1
+            any = true
+        }
+    }
+    if !any {
+        d.decoded = held
+        return Ok(())
+    }
+    let total = values + list.len(b.values) * 2
+    charge(mut d, list.len(b.addresses) + total * 32)?
+    w.names = list.with_capacity(total)
+    w.holds = filled(list.len(b.addresses), 0)
+    for _ in 0u64 .. total {
+        list.push(mut w.names, list.new())
+    }
+    let mut owned = filled(list.len(m.tables.types), 0)
+    for a in 0u64 .. list.len(b.addresses) {
+        let at = b.addresses[a].place_at
+        let points = raw[at] == 0 && raw[at + 1] == 1
+        if points || raw[at] == 1 && borrows(raw, m, at, mut owned, mut d)? {
+            w.holds[a] = 1
+        }
+    }
+    for k in 0u64 .. params {
+        let v = b.blocks[0].params.refs[k].id
+        if b.lanes[int.widen(v)] == 12 {
+            add_names(mut w, values + int.widen(v), [int.narrow(slots * 2 + k)])?
+        }
+    }
+    while w.grew {
+        w.grew = false
+        for i in 0u64 .. list.len(b.instructions) {
+            spend(mut w.spent, 1)?
+            step_names(mut w, raw, m, b, p, i, mut d)?
+        }
+        for block in b.blocks {
+            for r in block.term.row.refs {
+                if r.kind != EdgeRef {
+                    continue
+                }
+                let e = view b.edges[int.widen(r.id)].refs
+                let to = view b.blocks[int.widen(e[0].id)].params.refs
+                spend(mut w.spent, list.len(e))?
+                for k in 1u64 .. order.min(list.len(e), list.len(to) + 1) {
+                    if e[k].kind == ValueRef && b.lanes[int.widen(e[k].id)] == 12 {
+                        let names = value_names(w, e[k].id)
+                        add_names(mut w, values + int.widen(to[k - 1].id), names)?
+                    }
+                }
+            }
+        }
+    }
+    // The place for the result is the first parameter.
+    let shown = held_names(mut w, [int.narrow(slots * 2)])?
+    for n in reached_names(mut w, take shown)? {
+        if int.widen(n) >= slots {
+            continue
+        }
+        for bi in 0u64 .. list.len(b.blocks) {
+            if b.blocks[bi].term.opcode == 3 {
+                return Error(invalid_block(f, bi, "returns a view into local slot s\(n)"))
+            }
+        }
+    }
+    d.decoded = held
+    Ok(())
+}
