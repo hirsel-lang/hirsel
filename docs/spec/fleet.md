@@ -1177,7 +1177,8 @@ can request local founder placement, which also verifies its Catalog attestation
   App at the host that holds the App. The file is a `host_v1.FleetDnsSteering` with
   `address_zone`, `provider` and `edges`. The provider is `Cloudflare(zone_id, token)` or
   `Route53(hosted_zone, access_key_id, secret_key)`, as in `host.certs.dns`, and its credential
-  is a sealed value, `sealed:NAME`. The launcher checks the file and hands the credential over as
+  is a value in the host vault, `Sealed("NAME")`, that `hirsel secret set NAME --state DIR`
+  stores. The launcher checks the file and hands the credential over as
   a secret right: a Cloudflare token in set 2, a Route 53 key pair, key id included, in set 6.
   Each edge has a roster `node` and a list of public `addresses`. An IPv4 address produces an A
   record and an IPv6 address produces an AAAA record. Each address belongs to one node.
