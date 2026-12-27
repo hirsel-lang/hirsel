@@ -215,6 +215,13 @@ parks the assignment and starts no restart. Even if the end report is lost, a re
 names the old `expect`, is refused again with the same pair and `ORIGIN`, and reaches the same
 decision.
 
+A Place on a Fleet journal is refused earlier, before its Store is opened. When the head that the
+janitor observed is another pair than the start's claim names and its `ORIGIN` is not the host's
+own, the Catalog refuses the bind and parks the group with the same `Deposed` cause. A refused
+bind on the host's own head is retried. A parked group with nothing running accepts the next
+`Permit` and starts under it; a group that is still running or starting answers it `Busy`. Law
+`moved_away_group_parks_until_a_permit_returns_it`.
+
 ### Own-claim recovery (the claim window)
 
 A start claims the head before the host records its `PlaceOpened`. If
