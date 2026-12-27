@@ -2189,16 +2189,33 @@ fn ymm_table(mut a: Asm) -> Result[(), EncodeFault] {
 type YmmMend {
     field: u64,
     op: machine.PackOp,
-    pair: u8,
+    pairs: List[u8],
+}
+
+// Whether pair `i` can be tested with the next pair cleared the same way: nothing before that
+// test reads it.
+fn ymm_later(y: YmmPlan, op: machine.PackOp, i: u64) -> bool {
+    for k in i + 1 .. list.len(y.steps) {
+        let step = view y.steps[k]
+        if step.left == i || step.right == i {
+            return false
+        }
+        if let ComputePair(other, _) = step.op && wide_nan(other) {
+            return other == op
+        }
+    }
+    false
 }
 
 // `test` says that nothing reads the flags here, so a branch may look for NaN lanes. Clearing
 // them in line would delay every value that depends on the result.
 fn ymm_body(mut a: Asm, at: At, y: YmmPlan, test: bool) -> Result[List[YmmMend], EncodeFault] {
     let mut mends: List[YmmMend] = []
+    let mut waits: Option[u8] = None
     let mut masks: Inline[u64, 4] = [NO_YMM; 4]
     let mut table = false
-    for step in view y.steps {
+    for i in 0u64 .. list.len(y.steps) {
+        let step = view y.steps[i]
         if !step.emit {
             continue
         }
@@ -2236,7 +2253,17 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan, test: bool) -> Result[List[YmmMend],
                 ymm_memory(mut a, 1, opcode, d, 5 | ((~l & 15) << 3), x)?
             }
             ComputePair(op, _) if test && wide_nan(op) => {
-                ir.push(mut mends, YmmMend(field: ymm_nan(mut a, op, d, l)?, op: op, pair: d))
+                ymm_copy(mut a, d, l)?
+                if let Some(x) = waits {
+                    let field = ymm_nan(mut a, op, x, d)?
+                    ir.push(mut mends, YmmMend(field: field, op: op, pairs: [x, d]))
+                    waits = None
+                } else if ymm_later(y, op, i) {
+                    waits = Some(d)
+                } else {
+                    let field = ymm_nan(mut a, op, d, d)?
+                    ir.push(mut mends, YmmMend(field: field, op: op, pairs: [d]))
+                }
             }
             ComputePair(op, n) => pack_insns_v3(mut a, at, op, n, d + 16, l + 16, r + 16, 4)?,
             RotateBytes(n) => {
@@ -2283,7 +2310,9 @@ fn ymm_body(mut a: Asm, at: At, y: YmmPlan, test: bool) -> Result[List[YmmMend],
 fn ymm_mends(mut a: Asm, at: At, mends: List[YmmMend]) -> Result[(), EncodeFault] {
     for m in mends {
         patch_stub(mut a, at, m.field, 0)?
-        pack_insns_v3(mut a, at, m.op, None, m.pair + 16, m.pair + 16, m.pair + 16, 4)?
+        for r in m.pairs {
+            pack_insns_v3(mut a, at, m.op, None, r + 16, r + 16, r + 16, 4)?
+        }
         jump_back(mut a, m.field + 4)?
     }
     Ok(())
@@ -3135,8 +3164,12 @@ fn ymm_schedule(
                 } else {
                     regs[int.widen(r)]
                 }
-                regs[int.widen(d)] = list.len(y.halves)
                 written = written | reg_bit(d)
+                if op == machine.PackOr && left == right {
+                    regs[int.widen(d)] = left
+                    continue
+                }
+                regs[int.widen(d)] = list.len(y.halves)
                 let n = if op == machine.PackCanonicalF32 || op == machine.PackCanonicalF64 {
                     None
                 } else {
