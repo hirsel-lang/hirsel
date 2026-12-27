@@ -1,6 +1,6 @@
 # Deploy a Place
 
-On the host itself, the command line in this version signs in and reads operations, groups and the node ledger. It refuses the commands below that change a host through a saved context, and it cannot connect from another machine yet.
+In this version, run the commands below on the host itself. The command line cannot connect from another machine yet.
 
 Start with the `notes` project you ran locally in [Places](PLACES.md). You need a target host with enough memory to assemble and run the Place, an HTTPS hostname routed to it, a pinned operator context, and matching toolchain and host launch contracts.
 
@@ -17,7 +17,7 @@ hirsel test --all --grant Clock --grant Random --grant Telemetry --grant Tasks -
 hirsel sdk ts . -o web/dist/sdk/main
 ```
 
-Edit the generated `app.hirsel` file in the `notes` directory (created by `hirsel new notes --place`). Substitute the HTTPS hostname you configured for `notes.example.com`. The host admits `https://notes.example.com` as the browser Origin and stages `web/dist` under the Place's read-only `web` grant. See [App composition](spec/app.md).
+Edit the generated `app.hirsel` file in the `notes` directory (created by `hirsel new notes --place`). Substitute the HTTPS hostname you configured for `notes.example.com`. The host admits `https://notes.example.com` as the browser Origin and stages the `web` directory under the Place's read-only `web` grant. See [App composition](spec/app.md).
 
 ```text
 pub fn compose() -> app.App {
@@ -26,7 +26,7 @@ pub fn compose() -> app.App {
     app.new("notes", [
         app.host(notes, app.Process),
         app.memory(notes, 3221225472),
-        app.place_assets(notes, "web", "web/dist"),
+        app.place_assets(notes, "web", "web"),
         http.publish(web),
     ])
 }
@@ -49,23 +49,68 @@ This version can't connect as an operator from another machine yet. Signing in w
 
 ## Review and apply the plan
 
-Set `HIRSEL_CONTEXT` to the name of the saved host context. Inspect the App plan and run the offline check before submitting the plan. Then read the saved plan and verify the destination, release and grants before approving it.
+Set `HIRSEL_CONTEXT` to the name of the saved host context. Inspect the App, run the offline check, then ask the host for its plan. None of these commands changes the host:
 
 ```sh
 hirsel inspect app.hirsel --json
 hirsel deploy . --plan --offline
-hirsel deploy . --context "$HIRSEL_CONTEXT" --plan --json > deploy-plan.json
-hirsel op inspect @deploy-plan.json
-hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
+hirsel deploy . --context "$HIRSEL_CONTEXT" --plan
 ```
 
-This version has no `--wait` for `hirsel op decide`, so leave it out of the last command. It approves the first or a later release of a group. It cannot approve a change of Place classes, only [refuse](spec/cli.md#deciding-a-held-deployment) it.
+A deployment from source has no plan file to approve: `hirsel op decide @FILE` does not accept its plan. You approve each step while the host holds it. Start the deployment:
 
-If the host holds another stage, inspect the current operation with `hirsel op get host/CATALOG/REQUEST --context "$HIRSEL_CONTEXT" --json`, using the operation ID that `hirsel op inspect @deploy-plan.json` shows. See the [operator CLI](spec/cli.md#operator-reads).
+```sh
+hirsel deploy . --context "$HIRSEL_CONTEXT"
+```
+
+When a step needs your approval, the command exits 75 and changes nothing further. It prints two `next` commands with the operation ID, the plan digest and the revision filled in. Run the first and check the group, the stage and the grants. Then run the second to approve exactly that plan. Both exit 0:
+
+```sh
+hirsel op inspect "$OPERATION" --context "$HIRSEL_CONTEXT"
+hirsel op decide "$OPERATION" --context "$HIRSEL_CONTEXT" --approve "$PLAN_DIGEST" --revision "$REVISION"
+```
+
+The host saves the approval. Run the same `hirsel deploy` again to continue to the next step. The first release of a Place stops at three stages:
+
+| `stage` | What you approve |
+|---|---|
+| `creation` | the new group's name; its grants are not known yet |
+| `admission` | the assembled release, with its `grants added` |
+| `registration` | the release on the node that you choose for it |
+
+At `registration`, choose the node before you approve. `hirsel fleet review` prints a `request_id`; pass it to `hirsel fleet place`. Use a place number that the node does not serve yet. Approve this stage without `--revision`, as the printed command does:
+
+```sh
+hirsel fleet review --group notes --registration "$OPERATION" --place 1 --node 1 --context "$HIRSEL_CONTEXT"
+hirsel op decide "$OPERATION" --context "$HIRSEL_CONTEXT" --approve "$PLAN_DIGEST"
+hirsel fleet place --request-id "$REQUEST_ID" --context "$HIRSEL_CONTEXT"
+```
+
+Read the operation back until it ends, then check that the group serves:
+
+```sh
+hirsel op get "$OPERATION" --context "$HIRSEL_CONTEXT" --wait
+hirsel status --group notes --context "$HIRSEL_CONTEXT" --ready
+```
+
+The first command exits 0 when the release is installed. The second exits 0 when the group serves, and 1 while it is still starting; run it again then.
+
+To refuse a step, run `hirsel op decide "$OPERATION"` at a terminal without `--approve`. See [Deciding a held deployment](spec/cli.md#deciding-a-held-deployment) and the [operator CLI](spec/cli.md#operator-reads).
 
 ## Check the live release
 
-Open your HTTPS hostname in a browser. For this test deployment, run `hirsel dev token` in the original `notes` directory and paste the short-lived token into the sign-in form. Save a note and verify it appears in a second signed-in tab. For each later release, regenerate the bindings and review a new plan. See the [launch specification](spec/launch.md) for admission, Store preparation and cutovers.
+Open your HTTPS hostname in a browser. For this test deployment, run `hirsel dev token` in the original `notes` directory and paste the short-lived token into the sign-in form. Save a note and verify it appears in a second signed-in tab.
+
+For each later release, remove `web/dist/sdk/main` and generate the bindings again. Name the deployment revision that you replace, which `hirsel status --group notes` shows as `revision`, in every `hirsel deploy` command of that release:
+
+```sh
+hirsel deploy . --context "$HIRSEL_CONTEXT" --set "deploy.previous_revision=$PREVIOUS" --plan
+hirsel deploy . --context "$HIRSEL_CONTEXT" --set "deploy.previous_revision=$PREVIOUS"
+```
+
+The host holds a later release only when it needs a decision, for example for a new grant. Otherwise the second command installs it and exits 0.
+
+See the [launch specification](spec/launch.md) for admission, Store preparation and cutovers.
 
 ## Upgrade and connection-continuity guarantees
 

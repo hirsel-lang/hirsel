@@ -104,16 +104,22 @@ Open the loopback sign-in link that `hirsel dev` prints and add a note. `hirsel 
 
 Deploying requires a running Hirsel host and a saved host context name in `HIRSEL_CONTEXT` (context file paths are not supported by `op decide` yet). Follow [Deploy a Place](DEPLOY.md) to pair a host, package the web assets, and set the HTTPS route.
 
-On `main` (upcoming `v0.6.0-pre`), `app.hirsel` declares the App release and its members. Plan the deployment, inspect the saved plan, and approve it:
+On `main` (upcoming `v0.6.0-pre`), `app.hirsel` declares the App release and its members. Check the App, look at the host's plan, and start the deployment:
 
 ```sh
 hirsel inspect app.hirsel --json
-hirsel deploy . --context "$HIRSEL_CONTEXT" --plan --json > deploy-plan.json
-hirsel op inspect @deploy-plan.json
-hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT"
+hirsel deploy . --context "$HIRSEL_CONTEXT" --plan
+hirsel deploy . --context "$HIRSEL_CONTEXT"
 ```
 
-Review the plan before approving it, and review each later held stage before deciding it. After `op decide` submits your approval, watch the operation with `hirsel op get <ID> --context "$HIRSEL_CONTEXT" --wait`, using the operation ID from `op inspect`. `op decide` approves a first or later release of a group; it cannot approve a change of Place classes, only [refuse](spec/cli.md#deciding-a-held-deployment) it.
+The last command exits 75 when the host holds a step for your approval. It prints these two commands with the values filled in. Run the first, check what it shows, and run the second to approve exactly that plan:
+
+```sh
+hirsel op inspect "$OPERATION" --context "$HIRSEL_CONTEXT"
+hirsel op decide "$OPERATION" --context "$HIRSEL_CONTEXT" --approve "$PLAN_DIGEST" --revision "$REVISION"
+```
+
+Run the same `hirsel deploy` again after each approval. A first release stops three times, and at the last stop you also [choose its node](DEPLOY.md#review-and-apply-the-plan). Then read the operation back with `hirsel op get "$OPERATION" --context "$HIRSEL_CONTEXT" --wait`, which exits 0 when the release is installed.
 
 ## Publish a library
 
