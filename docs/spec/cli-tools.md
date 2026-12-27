@@ -16,7 +16,8 @@ latest reported count of messages queued for the selected Place's Head and the U
 `last_exit` identifies its generation and leader status. On managed Linux hosts,
 `last_exit.oom_kills` counts processes killed by the kernel OOM killer in that workload's
 cgroup from launch through leader exit.
-Zero is a measured count. A missing counter or shared process yields null.
+Zero is a measured count. When the process of a pool ends, each Place that ran in it gets that
+process's count. A missing counter, or the end of one Place while its pool runs on, yields null.
 Any other fact the host cannot know is null with `--json` and `unknown` in text.
 `health` is `Serving`, `Starting`, `Cold`, `Failed` or `Unknown`. An observation older
 than 5 s no longer shows what the group does now, so its health is `Unknown`.

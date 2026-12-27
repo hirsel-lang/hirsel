@@ -4670,7 +4670,9 @@ stops before NEW starts, NEW opens the same Store, and no live handover is used.
 Preview and Prepare helpers run under NEW's memory. A packed Place's worker process holds
 the limit. A packed group whose release states a memory limit has a pool of its own, so its
 worker runs no other group and holds exactly that limit. OLD leaves the worker idle, and
-it is ended when NEW asks for another limit. The groups of a tenant that state no limit share
+it is ended when NEW asks for another limit. A process that reaches its limit is ended by the
+kernel, and every Place in it ends with it. The cause in `Status` and one line on the host's log
+then name the limit and `app.memory`. The groups of a tenant that state no limit share
 the tenant's pool. Created Places run in the pool their class line selects. Its worker keeps the limit
 it was started with while any Place runs in it, so a class whose Places each need their own limit
 selects `Process`. A deploy that does not install keeps
