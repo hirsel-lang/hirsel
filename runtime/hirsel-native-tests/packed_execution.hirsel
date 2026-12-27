@@ -1,20 +1,120 @@
+// Use the launcher's socket on descriptor 32 as the Places peer. Lengths,
+// request numbers and reply words use the Places wire format (CAP-7).
+fn reference_frame(h: Host) -> Bytes waits {
+    let header = receipt(h, 8)
+    if list.is_empty(header) {
+        fail("missing Places request: \(text(h, "\(h.work)/err"))")
+    }
+    let n: u64 = list.word_le(header, 0)
+    assert(n > 0 && n < 4096)
+    receipt(h, n)
+}
+
+fn reference_answer(h: Host, request: Bytes, payload: Bytes) waits {
+    let mut reply: Bytes = []
+    list.put_word_le(mut reply, 10 + list.len(payload))
+    list.push(mut reply, 128u8)
+    list.append(mut reply, list.slice(request, 1, 9))
+    list.push(mut reply, 0u8)
+    list.append(mut reply, payload)
+    socket_op(h, 1, list.len(reply), reply)
+}
+
+fn reference_word(n: u64) -> Bytes {
+    let mut word: Bytes = []
+    list.put_word_le(mut word, n)
+    take word
+}
+
+fn reference_call(h: Host, start: u8, arg: u64) waits {
+    let frame = reference_frame(h)
+    assert(frame[0] == 23 && frame[86] == start && list.word_le(frame, 87) == 8u64)
+    assert(list.word_le(frame, 95) == arg)
+    reference_answer(h, frame, reference_word(arg + 2))
+}
+
+fn reference_execution(h: Host, command: List[String]) -> Ran waits {
+    let birth = b"cabcdefghijklmnopqrstuvwxyz234567abcdefgh"
+    let mut inspect: Bytes = [0]
+    list.put_word_le(mut inspect, list.len(birth))
+    list.append(mut inspect, birth)
+    list.put_word_le(mut inspect, 1u64)
+    list.push(mut inspect, 0u8)
+    let mut first = reference_word(list.len(inspect))
+    list.append(mut first, inspect)
+    put(h, "\(h.work)/in", b"")
+    fixture_start(h, h.work, command, first)
+    assert(reference_frame(h)[0] == 15)
+
+    // Confirm the claimed generation, birth and entry. Allow calls, wake and
+    // delegation on the root, with room for two outstanding requests.
+    let claim = reference_frame(h)
+    let mut binding = reference_word(7)
+    list.append(mut binding, birth)
+    assert(claim[0] == 22 && list.slice(claim, 29, 78) == binding)
+    assert(list.word_le(claim, 78) == 8u64 && list.slice(claim, 86, 94) == b"app.read")
+    list.put_word_le(mut binding, 91u64)
+    list.put_word_le(mut binding, 1u64)
+    list.put_word_le(mut binding, 7u32)
+    list.put_word_le(mut binding, 60000u32)
+    list.put_word_le(mut binding, 2u32)
+    reference_answer(h, claim, binding)
+    reference_call(h, 0, 77)
+    let grant = reference_frame(h)
+    assert(grant[0] == 24 && list.word_le(grant, 86) == 7u64)
+    assert(list.slice(grant, 94, 135) == birth && list.word_le(grant, 135) == 1u32)
+    assert(list.word_le(grant, 139) == 1000u32 && list.word_le(grant, 143) == 2u32)
+    assert(list.slice(grant, 147, 163) == [9u8; 16])
+    reference_answer(h, grant, reference_word(93))
+
+    // Hold the inspection until the child's call is on the wire, regardless
+    // of scheduling. Cancellation must retain its credit until the late reply.
+    let a = reference_frame(h)
+    let b = reference_frame(h)
+    let pending = if a[0] == 15 {
+        view b
+    } else {
+        view a
+    }
+    assert((a[0] == 15 || b[0] == 15) && pending[0] == 23 && list.word_le(pending, 95) == 88u64)
+    socket_op(h, 1, list.len(first), first)
+    let cancel = reference_frame(h)
+    assert(cancel[0] == 11 && list.slice(cancel, 1, 9) == list.slice(pending, 1, 9))
+    let withdraw = reference_frame(h)
+    assert(withdraw[0] == 25 && list.word_le(withdraw, 86) == 93u64)
+    reference_answer(h, pending, reference_word(90))
+    reference_answer(h, withdraw, b"")
+    reference_call(h, 0, 99)
+    reference_call(h, 1, 42)
+    finish_fixture(h, 0)
+    Ran(status: 0, out: text(h, "\(h.work)/out"), err: text(h, "\(h.work)/err"))
+}
+
 // SEM-8 fixes steps, charges and site words within an image. Between builds
 // compare the ordered causes and values, with independently derived answers.
 // The runtime shell records even the storage released during unwinding.
 fn observe_execution(
     h: Host,
     exe: String,
-    host: bool,
+    name: String,
     args: List[String],
 ) -> Result[(String, List[(u64, u64)]), String] waits {
     let report = "\(exe).mem"
     // The shell appends to existing reports, including between seeds.
     put(h, "\(h.work)/\(report)", b"")
-    let mut command: List[
-        String,
-    ] = ["timeout", "15s", "env", "HIRSEL_MEMORY_REPORT=\(report)", "./\(exe)"]
+    let host = string.starts_with(name, "host/")
+    let references = name == "host/place references"
+    let mut command: List[String] = ["timeout", "15s", "env", "HIRSEL_MEMORY_REPORT=\(report)"]
+    if references {
+        list.push(mut command, "HIRSEL_PLACES=32:7")
+    }
+    list.push(mut command, "./\(exe)")
     append_args(mut command, args)
-    let got = step(h, h.work, command)
+    let got = if references {
+        reference_execution(h, command)
+    } else {
+        step(h, h.work, command)
+    }
     if got.status != 0 || got.err != "" {
         return Error("\(exe) exited \(got.status)\n\(got.out)\(got.err)")
     }
@@ -76,8 +176,8 @@ fn check_execution(
     } else {
         []
     }
-    let first = observe_execution(h, exe, host, bindings)?
-    let second = observe_execution(h, exe, host, bindings)?
+    let first = observe_execution(h, exe, name, bindings)?
+    let second = observe_execution(h, exe, name, bindings)?
     if first.1 != second.1 {
         return Error("\(exe) unstable memory charges")
     }
@@ -150,26 +250,29 @@ fn packed_differential(h: Host, extra: bool) waits {
 
 fn packed_test_entry(h: Host, entry: String) waits {
     put(h, "\(h.work)/shell", load(h, "\(h.tools)/sim.shell"))
-    run(
-        h,
-        [
-            clone(h.cli),
-            "test",
-            "compiler/hirsel-packed-place",
-            "--entry", "local/hirsel_packed_place@0/assemble_dedicated/\(entry)",
-            "--frozen",
-            "--no-debug-bundle",
-            "--package-store",
-            "core/vendor",
-            "--dir",
-            clone(h.work),
-            "--grant",
-            "Tasks",
-            "--set",
-            "build.root_limit=536870912",
-            "-o", "\(h.work)/images",
-        ],
-    )
+    let mut command: List[
+        String,
+    ] = [
+        clone(h.cli),
+        "test",
+        "compiler/hirsel-packed-place",
+        "--entry", "local/hirsel_packed_place@0/assemble_dedicated/\(entry)",
+        "--frozen",
+        "--no-debug-bundle",
+        "--package-store",
+        "core/vendor",
+        "--dir",
+        clone(h.work),
+        "--grant",
+        "Tasks",
+        "--set",
+        "build.root_limit=536870912",
+        "-o", "\(h.work)/images",
+    ]
+    if entry == "packed_execution_images" {
+        append_args(mut command, ["--dir", "core/std"])
+    }
+    run(h, command)
 }
 
 fn packed_mutual_tls(h: Host) waits {
@@ -289,7 +392,7 @@ fn packed_mutual_tls(h: Host) waits {
             } else {
                 []
             }
-            match observe_execution(h, exe, true, bindings) {
+            match observe_execution(h, exe, "host/mutual TLS", bindings) {
                 Ok((got, _)) => assert(got == expected, "\(exe) with \(ca) returned \(got)"),
                 Error(take why) => fail(take why),
             }
