@@ -34,7 +34,7 @@ matches the empty string. All alternatives have leftmost-first semantics.
 | pcre-partitions | A failing nested repetition enumerates partitions before the other branch succeeds |
 | compile-branches | Compile the twelve alternatives repeatedly and search with the final program |
 
-Hirsel uses the public API of [regex](https://github.com/hirsel-lang/regex/tree/d0f1c5a26696eff87d9869c8118fc7c2d251acac).
+Hirsel uses the public API of [regex](https://github.com/hirsel-lang/regex/tree/a7a41d3add59b98d25c571cccb6c5e2e398d5eaa).
 The store root in `hirsel/hirsel.hdata` pins the library packed from this
 commit, including its Unicode dependency. To check selection, a separate
 diagnostic build counted entries to `dfa_search` in both directions, cache
@@ -49,8 +49,9 @@ lead literal, final literal, literal-only path or follow sieve.
   128 KiB per direction, no prefilter and the same two searches. The churn
   input cleared both implementations' forward caches repeatedly.
 - Pike uses `captures` with the default cache. Every successful search reached
-  the general Pike VM. Hirsel also pays for locating the match and trying
-  one-pass extraction. Rust runs PikeVM directly with no prefilter.
+  the general Pike VM. Hirsel also pays for locating the match, and for trying
+  one-pass extraction until that fails several times in a row. Rust runs
+  PikeVM directly with no prefilter.
 - Public search uses `find` with the default cache and Rust's meta engine
   with its ordinary strategy selection and prefilters enabled. The compile
   row uses these same APIs.
