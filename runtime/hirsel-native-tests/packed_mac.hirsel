@@ -1,0 +1,180 @@
+// Runs its parts side by side in a directory of its own, and removes that directory.
+const MAC_RUN: String =
+    #|set -eu
+    #|mkdir -p "$HOME/.cache/hirsel-scratch"
+    #|d=$(mktemp -d "$HOME/.cache/hirsel-scratch/packed.XXXXXX")
+    #|trap 'rm -rf "$d"' EXIT
+    #|trap 'exit 1' HUP INT TERM
+    #|cd "$d"
+    #|tar -xzf -
+    #|xargs -P 4 -L 1 sh -c '
+    #|    log="$(echo "$*" | tr " " -).log"
+    #|    mode=$1
+    #|    shift
+    #|    status=0
+    #|    timeout 900 ./tools/launch tools/driver tools "$mode" aarch64-apple-darwin "$@" >"$log" 2>&1 || status=1
+    #|    cat "$log"
+    #|    exit $status
+    #|' sh <parts
+
+// A program whose entry is the test function that builds packed images. The CLI builds a test
+// entry only for the machine it runs on.
+fn images_package(h: Host) -> String waits {
+    // A path dependency must stay beside its package.
+    run(
+        h,
+        [
+            "sh",
+            "-c",
+            "tar --exclude=target --exclude=hirsel.lock -cf - compiler | tar -xf - -C \"$1\"",
+            "sh",
+            clone(h.work),
+        ],
+    )
+    let root = "\(h.work)/compiler/hirsel-packed-place"
+    let manifest = text(h, "\(root)/hirsel.hdata")
+    let cut = fn(s: String, at: String) -> (String, String) {
+        let (before, after) = option.unwrap(string.split_once(s, at))
+        (clone(before), clone(after))
+    }
+    let (package, tests) = cut(manifest, "    tests: Some(Tests(\n")
+    let (head, dependencies) = cut(package, "    ],\n    dependencies: [\n")
+    let (_, rest) = cut(tests, "        sources: [\n")
+    let (sources, rest) = cut(rest, "        ],\n        dependencies: Some([\n")
+    let (extra, _) = cut(rest, "        ]),\n")
+    put(
+        h, "\(root)/hirsel.hdata",
+        string.as_bytes(
+            "\(head)\(sources)        (\"images.hirsel\", \"images\"),\n    ],\n    dependencies: [\n\(extra)\(dependencies)    program: Some(Program(module: Some(\"images\"), grants: Some([Args, Dir(\".\"), Stdout, Clock, Tasks]))),\n    build: Some(Build(root_limit: Some(536870912))),\n)\n",
+        ),
+    )
+    // A macOS program can hold a `Dir` and `Tasks` only if it also uses a clock.
+    put(
+        h, "\(root)/images.hirsel",
+        b"pub fn main(argv: Args, root: Dir, out: Stdout, now: Clock, t: Tasks) -> Result[(), Exit] waits {\n    let _ = host.mono_ns(now)\n    assemble_dedicated.packed_images(argv, root, out, t)\n}\n",
+    )
+    take root
+}
+
+fn mac_launcher(h: Host, builder: String, out: String) waits {
+    let source = "\(h.work)/launcher.hirsel"
+    expect(
+        h,
+        "",
+        [(1, ">\(source)")],
+        [
+            "cat",
+            "runtime/hirsel-native-tests/launcher.hirsel",
+            "runtime/tests/native/posix.hirsel",
+            "runtime/tests/native/darwin.hirsel",
+        ],
+        0,
+    )
+    expect(
+        h,
+        "",
+        [(1, ">\(h.work)/launcher.o")],
+        [clone(builder), "--runtime-build", "--target=darwin-arm64", "--emit=obj", take source],
+        0,
+    )
+    // The builder reads only paths beneath its working directory.
+    run(h, ["cp", clone(h.cli), "\(h.work)/libSystem.tbd"])
+    expect(
+        h,
+        h.work,
+        [(1, ">\(out)")],
+        [
+            clone(builder),
+            "--runtime-link",
+            "--target=darwin-arm64",
+            "--emit=program",
+            "_hirsel_core_native_tests",
+            "libSystem.tbd",
+            "launcher.o",
+        ],
+        0,
+    )
+}
+
+// Links the checkout's macOS shells, builds the driver and the image builder for macOS, and
+// compares packed programs with native ones on the Mac that the given command reaches.
+// Arguments: libSystem.tbd, rt-build, the CLI, the command, then seeds of generated programs.
+fn packed_mac(h: Host) waits {
+    darwin_shells(h)
+    let (installed, _) = option.unwrap(string.rsplit_once(build_arg(h, 4), "/"))
+    let kit = "\(h.work)/kit"
+    run(h, ["cp", "-a", "\(installed)/.", clone(kit)])
+    run(h, ["rm", "-rf", "\(kit)/toolchain/targets/\(MAC_TARGET)/libSystem.tbd"])
+    stage_darwin(h, kit, h.tools, h.cli, None)
+    let ship = "\(h.work)/ship"
+    let tools = "\(ship)/tools"
+    let vectors = "core/vector-tests/core_cases/vectors"
+    for dir in ["tools", "core/core/tests", "\(vectors)/hse1", "\(vectors)/mlkem"] {
+        run(h, ["mkdir", "-p", "\(ship)/\(dir)"])
+    }
+    mac_launcher(h, build_arg(h, 3), "\(tools)/launch")
+    let package = images_package(h)
+    run(h, ["\(kit)/hirsel", "lock", clone(package), "--offline", "--package-store", "core/vendor"])
+    for name in ["driver", "images"] {
+        let root = if name == "driver" {
+            "runtime/hirsel-native-tests"
+        } else {
+            clone(package)
+        }
+        run(
+            h,
+            [
+                "\(kit)/hirsel",
+                "build",
+                take root,
+                "--frozen",
+                "--no-debug-bundle",
+                "--package-store",
+                "core/vendor",
+                "--target",
+                clone(MAC_TARGET),
+                "-o", "\(tools)/\(name)",
+            ],
+        )
+    }
+    run(h, ["chmod", "755", "\(tools)/launch"])
+    for file in ["sim.shell", "libhirsel_direct_sim_v1.a"] {
+        run(h, ["cp", "\(h.tools)/\(file)", "\(tools)/\(file)"])
+    }
+    run(h, ["cp", clone(h.cli), "\(tools)/libSystem.tbd"])
+    run(h, ["cp", "-R", "core/std", "\(ship)/core/std"])
+    for file in [
+        "core/core/tests/mldsa65.hirsel", "\(vectors)/hse1/hse1-chunks.txt", "\(vectors)/hse1/hse1-chunks.bin", "\(vectors)/mlkem/encapsulationKeyCheck.json",
+    ] {
+        run(h, ["cp", clone(file), "\(ship)/\(file)"])
+    }
+    let mut parts = "packed-differential 1\npacked-mutual-tls\n"
+    let count = args.len(h.args_in)
+    let end = if count > 6 {
+        count
+    } else {
+        8
+    }
+    for i in 6u64 .. end {
+        let seed = if count > 6 {
+            build_arg(h, i)
+        } else {
+            "\(i - 5)"
+        }
+        let _ = result.unwrap(int.parse::[u64](seed))
+        string.push(mut parts, "packed-generated \(seed)\n")
+    }
+    put(h, "\(ship)/parts", string.as_bytes(parts))
+    run(
+        h,
+        [
+            "sh",
+            "-c",
+            "tar -C \"$1\" -czf - . | \"$2\" \"$3\"",
+            "sh",
+            take ship,
+            build_arg(h, 5),
+            clone(MAC_RUN),
+        ],
+    )
+}

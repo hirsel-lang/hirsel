@@ -1,3 +1,35 @@
+// Images run on the target of their shell.
+fn image_options(shell: Bytes) -> hcompiler.release.Options {
+    let mut options = recipe_options()
+    options.target = hcompiler.standalone.shell_triple(shell)
+    take options
+}
+
+// Writes an image that can be started. A macOS image is an object until it is linked with the
+// shell's archive.
+pkg fn write_image(work: Dir, name: String, take image: Bytes) waits {
+    let mut whole = take image
+    if hcompiler.standalone.shell_target(whole) == hcompiler.member.Aarch64Darwin {
+        let mut archive: Bytes = []
+        result.unwrap(std.file.read(work, mut archive, "shell.a"))
+        let mut system: Bytes = []
+        result.unwrap(std.file.read(work, mut system, "libSystem.tbd"))
+        let object = macho.input.Member(name: "program.o", object: take whole)
+        let stub = result.unwrap(macho.input.stub(system))
+        whole = match macho.input.link(
+            [take object],
+            [take archive],
+            [take stub],
+            macho.input.Executable("_main", []),
+            "program",
+        ) {
+            Ok(take linked) => take linked,
+            Error(why) => fail("\(name): \(why)"),
+        }
+    }
+    result.unwrap(std.file.write(work, name, whole))
+}
+
 // Feed both paths the same source capture, target and shell. Streams are
 // implicit for compile_for_launch and come from the manifest for assemble_recipe.
 fn ordinary_image(
@@ -7,8 +39,17 @@ fn ordinary_image(
     shell: Bytes,
     grants: List[hcompiler.native.Grant],
 ) -> Result[Bytes, String] {
-    let plan = hcompiler.release.prepare_native(capture, member, standard, recipe_options())?
-    let target = hcompiler.member.X86_64Linux
+    let mut plan = hcompiler.release.prepare_native(
+        capture,
+        member,
+        standard,
+        image_options(shell),
+    )?
+    let target = hcompiler.standalone.shell_target(shell)
+    if target == hcompiler.member.Aarch64Darwin {
+        // A macOS image has nowhere to state the allowance of its Place.
+        plan.c.n_place = None
+    }
     let read = hcompiler.standalone.read_shell(target, shell)
         ?=> |e| hcompiler.standalone.fault_text(e)
     let pin = hcompiler.standalone.Pin(
@@ -66,7 +107,7 @@ fn packed_image(
     standard: Bytes,
     runtime: Bytes,
 ) -> Result[Bytes, String] waits {
-    let plan = hcompiler.release.prepare(capture, member, standard, recipe_options())?
+    let plan = hcompiler.release.prepare(capture, member, standard, image_options(runtime))?
     packed_program(plan, runtime)
 }
 
@@ -604,7 +645,8 @@ pkg fn publication_image(
                 shell,
                 mut picks,
             )?
-            assert(image.linked && option.is_some(image.shell_digest))
+            let linked = image.target != "aarch64-apple-darwin"
+            assert(image.linked == linked && option.is_some(image.shell_digest) == linked)
             return Ok(clone(image.image))
         }
     }
@@ -3478,7 +3520,7 @@ const MUTUAL_TLS_PROGRAM: String =
     #|}
     #|
 
-pub fn packed_mutual_tls_images(work: Dir, standard: Dir, _: Tasks) -> Result[(), Exit] waits {
+fn mutual_tls_images(work: Dir, standard: Dir) waits {
     let mut shell: Bytes = []
     result.unwrap(std.file.read(work, mut shell, "shell"))
     let mut ca: Bytes = []
@@ -3504,8 +3546,8 @@ pub fn packed_mutual_tls_images(work: Dir, standard: Dir, _: Tasks) -> Result[()
         Ok(take pair) => take pair,
         Error(take why) => fail(take why),
     }
-    result.unwrap(std.file.write(work, "ordinary", ordinary))
-    result.unwrap(std.file.write(work, "packed", packed))
+    write_image(work, "ordinary", take ordinary)
+    write_image(work, "packed", take packed)
     let https = "grants: Some([Stdout, Stderr, Net(Listen(cidr: \"127.0.0.1/32\", first_port: 0, last_port: 65535)), Net(Connect(cidr: \"127.0.0.1/32\", first_port: 1, last_port: 65535)), Net(Tls(\"server.test 1-65535 Roots=sha256:\(pin)\")), Net(Tls(\"other.test 1-65535 Roots=sha256:\(pin)\")), ReadOnlyDir(\"public\"), Secret(parameter: \"server\", source: File(\"server.key\"), policy: \"tls_serve\"), Clock, Random, Tasks])"
     let https_bindings: List[
         hcompiler.native.Grant,
@@ -3527,12 +3569,11 @@ pub fn packed_mutual_tls_images(work: Dir, standard: Dir, _: Tasks) -> Result[()
         https_bindings,
     ) {
         Ok((ordinary, packed)) => {
-            result.unwrap(std.file.write(work, "https.ordinary", ordinary))
-            result.unwrap(std.file.write(work, "https.packed", packed))
+            write_image(work, "https.ordinary", take ordinary)
+            write_image(work, "https.packed", take packed)
         },
         Error(take why) => fail(take why),
     }
-    Ok(())
 }
 
 const CORES_SPAWN_PROGRAM: String =
@@ -4237,7 +4278,7 @@ fn projected_image(
     shell: Bytes,
 ) -> Result[Bytes, String] waits {
     let capture = recipe_capture("grants: Some([Stdout])", probe)
-    let mut plan = hcompiler.release.prepare(capture, ".", b"", recipe_options())?
+    let mut plan = hcompiler.release.prepare(capture, ".", b"", image_options(shell))?
     let mut own: Bytes = []
     for u in plan.m.units {
         if u.name == unit {
@@ -5077,6 +5118,7 @@ const CLOCK_PROGRAM: String =
     #|}
 
 const STREAM_PROGRAM: String =
+    #|const LINUX: bool = true
     #|fn why(e: NetError) -> u64 {
     #|    match e {
     #|        Denied => 1, Refused => 2, Unreachable => 3, InUse => 4, Reset => 5, TimedOut => 6, Aborted => 7,
@@ -5097,7 +5139,7 @@ const STREAM_PROGRAM: String =
     #|    match host.accept(mut l, Never) { Error(Aborted) => true, Ok(..) | Error(Denied) | Error(Refused) | Error(Unreachable) | Error(InUse) | Error(Reset) | Error(TimedOut) | Error(Other(..)) | Error(Tls(..)) | Error(BoundNotListening(..)) | Error(Oversize(..)) | Error(Exhausted) | Error(NoSpace) => false }
     #|}
     #|fn streams(n: Net, d: Dir, c: Clock, tasks: Tasks) waits {
-    #|    let served = TcpOptions(nodelay: false, quick_ack: true, keepalive: Some(TcpKeepalive(idle_s: 31, interval_s: 7, count: 4)), user_timeout_ms: 9001, notsent_lowat: 16384, recv_bytes: 40000, send_bytes: 70000, busy_poll_us: 0, stamps: None)
+    #|    let served = TcpOptions(nodelay: false, quick_ack: LINUX, keepalive: Some(TcpKeepalive(idle_s: 31, interval_s: 7, count: 4)), user_timeout_ms: if LINUX { 9001 } else { 0 }, notsent_lowat: 16384, recv_bytes: 40000, send_bytes: 70000, busy_poll_us: 0, stamps: None)
     #|    let (take opened, at) = result.unwrap(host.listen_with(n, home(0), 5, served))
     #|    let mut l = take opened
     #|    assert(at.port != 0 && at.ip == V4(127, 0, 0, 1))
@@ -6254,6 +6296,29 @@ fn adapter_examples() -> List[HostExample] {
     ]
 }
 
+// Why macOS cannot start a corpus program. The driver prints each one.
+fn unsupported_on_macos(name: String) -> Option[String] {
+    match name {
+        "release snapshot" => Some("a release snapshot needs Linux"),
+        "compiler calls"
+            | "compiler libraries" => Some(
+            "macOS has no compiler supervisor, and its kernel can end a stream while it is being passed to one",
+        ),
+        "unix sockets" => Some("Unix socket roots need Linux"),
+        "shared sockets" => Some("macOS has no TCP timestamps"),
+        _ => None,
+    }
+}
+
+// Why only the packed build of a program runs on macOS. The driver prints each one.
+fn packed_only_on_macos(name: String) -> Option[String] {
+    match name {
+        "credential with no policy" => Some("native macOS programs refuse every credential"),
+        "served processes" => Some("native macOS programs cannot serve a grant and hold Tasks"),
+        _ => None,
+    }
+}
+
 fn write_pair(
     work: Dir,
     standard: Dir,
@@ -6263,8 +6328,24 @@ fn write_pair(
     metered: bool,
     mut names: String,
     mut refusals: String,
+    mut omitted: String,
 ) waits {
-    result.unwrap(std.file.write(work, "\(index).hirsel", string.as_bytes(e.source)))
+    let mut source = clone(e.source)
+    let mut alone = false
+    if hcompiler.standalone.shell_target(shell) == hcompiler.member.Aarch64Darwin {
+        if let Some(why) = unsupported_on_macos(e.name) {
+            string.push(mut omitted, "cannot run here: \(e.name): \(why)\n")
+            return
+        }
+        if let Some(why) = packed_only_on_macos(e.name) {
+            string.push(mut omitted, "runs only packed here: \(e.name): \(why)\n")
+            alone = true
+        }
+        if let Some(rest) = string.strip_prefix(e.source, "const LINUX: bool = true\n") {
+            source = "const LINUX: bool = false\n\(rest)"
+        }
+    }
+    result.unwrap(std.file.write(work, "\(index).hirsel", string.as_bytes(source)))
     let program = "grants: Some([\(e.grants)])"
     let member = if e.name == "release snapshot" {
         "app"
@@ -6272,25 +6353,34 @@ fn write_pair(
         "."
     }
     let (capture, library) = if e.name == "place references" {
-        (codec_capture(program, e.source), std_library(standard))
+        (codec_capture(program, source), std_library(standard))
     } else if e.name == "http exchanges" {
-        (std_capture(program, e.source), std_library(standard))
+        (std_capture(program, source), std_library(standard))
     } else if e.name == "release snapshot" {
         (
             runner_project(
                 release_runner(),
-                e
-                    .source, "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"runner\", Toolchain(package: \"runner\", major: 1, authority: []))], program: Some(Program(\(program))))\n",
+                source, "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"runner\", Toolchain(package: \"runner\", major: 1, authority: []))], program: Some(Program(\(program))))\n",
             ),
             b"",
         )
     } else {
-        (recipe_capture(program, e.source), b"")
+        (recipe_capture(program, source), b"")
     }
-    match execution_pair(capture, member, library, shell, e.bindings) {
-        Ok((ordinary, packed)) => {
-            result.unwrap(std.file.write(work, "\(index).ordinary", ordinary))
-            result.unwrap(std.file.write(work, "\(index).packed", packed))
+    let built = if alone {
+        packed_image(capture, member, library, shell)
+    } else {
+        match execution_pair(capture, member, library, shell, e.bindings) {
+            Ok((ordinary, take packed)) => {
+                write_image(work, "\(index).ordinary", take ordinary)
+                Ok(take packed)
+            },
+            Error(take why) => Error(take why),
+        }
+    }
+    match built {
+        Ok(take packed) => {
+            write_image(work, "\(index).packed", take packed)
             result.unwrap(std.file.write(work, "\(index).want", string.as_bytes(e.want)))
             let prefix = if metered {
                 ""
@@ -6303,8 +6393,8 @@ fn write_pair(
     }
 }
 
-pub fn packed_execution_images(work: Dir, standard: Dir, _: Tasks) -> Result[(), Exit] waits {
-    cli.dedicated_guest_image(work)?
+fn execution_images(work: Dir, standard: Dir) waits {
+    cli.dedicated_guest_image(work)
     let mut shell: Bytes = []
     result.unwrap(std.file.read(work, mut shell, "shell"))
     let mut raw: Bytes = []
@@ -6329,21 +6419,22 @@ pub fn packed_execution_images(work: Dir, standard: Dir, _: Tasks) -> Result[(),
     assert(
         rows == [(3, "Env", "PLACE_LAW_ENV_A,PLACE_LAW_ENV_M,PLACE_LAW_ENV_Z"), (3, "Stdout", "")],
     )
-    result.unwrap(std.file.write(work, "environment.packed", env_image))
+    write_image(work, "environment.packed", take env_image)
     let samples = match observation_image(shell) {
         Ok(take image) => take image,
         Error(why) => fail("log samples: \(why)"),
     }
-    result.unwrap(std.file.write(work, "samples.packed", samples))
+    write_image(work, "samples.packed", take samples)
     let slots = match slot_image(shell) {
         Ok(take image) => take image,
         Error(why) => fail("code slots: \(why)"),
     }
-    result.unwrap(std.file.write(work, "slots.packed", slots))
+    write_image(work, "slots.packed", take slots)
     let mut cases = execution_examples()
     list.push(mut cases, mldsa65_example(work))
     let mut names = ""
     let mut refusals = ""
+    let mut omitted = ""
     for i in 0u64 .. list.len(cases) {
         let e = view cases[i]
         let (source, want) = execution_source(e, seed, i)
@@ -6354,7 +6445,7 @@ pub fn packed_execution_images(work: Dir, standard: Dir, _: Tasks) -> Result[(),
             bindings: [],
             want: take want,
         )
-        write_pair(work, standard, shell, i, item, true, mut names, mut refusals)
+        write_pair(work, standard, shell, i, item, true, mut names, mut refusals, mut omitted)
     }
     let mut hosts = host_examples(work)
     for entry in adapter_examples() {
@@ -6370,18 +6461,19 @@ pub fn packed_execution_images(work: Dir, standard: Dir, _: Tasks) -> Result[(),
             false,
             mut names,
             mut refusals,
+            mut omitted,
         )
     }
+    result.unwrap(std.file.write(work, "omitted", string.as_bytes(omitted)))
     result.unwrap(std.file.write(work, "refused", string.as_bytes(refusals)))
     result.unwrap(std.file.write(work, "programs", string.as_bytes(names)))
-    Ok(())
 }
 
 // Builds `NAME.hirsel` with both translators for each name, and prints what became of it.
-pub fn packed_pair_images(argv: Args, work: Dir, out: Stdout, _: Tasks) -> Result[(), Exit] waits {
+fn pair_images(argv: Args, work: Dir, out: Stdout) waits {
     let mut shell: Bytes = []
     result.unwrap(std.file.read(work, mut shell, "shell"))
-    for i in 0u64 .. args.len(argv) {
+    for i in 2u64 .. args.len(argv) {
         let name = option.unwrap(args.get(argv, i))
         let mut raw: Bytes = []
         result.unwrap(std.file.read(work, mut raw, "\(name).hirsel"))
@@ -6390,14 +6482,25 @@ pub fn packed_pair_images(argv: Args, work: Dir, out: Stdout, _: Tasks) -> Resul
         let capture = recipe_capture("grants: Some([Stdout])", code)
         match execution_pair(capture, ".", b"", shell, []) {
             Ok((ordinary, packed)) => {
-                result.unwrap(std.file.write(work, "\(name).ordinary", ordinary))
-                result.unwrap(std.file.write(work, "\(name).packed", packed))
+                write_image(work, "\(name).ordinary", take ordinary)
+                write_image(work, "\(name).packed", take packed)
                 say(out, "\(name) built")
             },
             Error(why) => {
                 say(out, "\(name) refused \(why)")
             },
         }
+    }
+}
+
+// The driver runs `images KIND WORK [NAME...]` in the checkout.
+pub fn packed_images(argv: Args, root: Dir, out: Stdout, _: Tasks) -> Result[(), Exit] waits {
+    let work = result.unwrap(std.dir.narrow(root, option.unwrap(args.get(argv, 1))))
+    match option.unwrap(args.get(argv, 0)) {
+        "pairs" => pair_images(argv, work, out),
+        "corpus" => execution_images(work, result.unwrap(std.dir.narrow(root, "core/std"))),
+        "mutual-tls" => mutual_tls_images(work, result.unwrap(std.dir.narrow(root, "core/std"))),
+        other => fail("no images called \(other)"),
     }
     Ok(())
 }
