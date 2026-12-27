@@ -16,6 +16,7 @@ pub fn serve_dev(
     input: Stdin,
     out: Stdout,
     err: Stderr,
+    step: Option[String],
 ) -> render.Output waits {
     let mut parsed = match dev_launch_core.validate_dev_request(commands, request) {
         Ok(take p) => take p,
@@ -148,7 +149,7 @@ pub fn serve_dev(
     if !is_app {
         return dev_launch_core.dev_supervisor_unavailable(parsed)
     }
-    if let Some(pid) = running(d, target_arg) {
+    if let (None, Some(pid)) = (view step, running(d, target_arg)) {
         return dev_launch_core.dev_invalid(
             parsed
                 .json, "hirsel dev is already running for \(target_arg) (pid \(pid)); stop it with hirsel dev stop \(target_arg)",
@@ -164,6 +165,18 @@ pub fn serve_dev(
     let app = match app_cli.dev_projection(d, t, launcher, ask, parsed) {
         Ok(take app) => take app,
         Error(diag) => return app_refused(parsed.json, diag),
+    }
+    if let Some(name) = step {
+        let done = compile_step(clock, d, t, launcher, commands, parsed, take app, name, out, err)
+        return render.Output(
+            status: if done {
+                0
+            } else {
+                1
+            },
+            out: "",
+            err: "",
+        )
     }
     let shown = if parsed.json {
         "{\"v\":2,\"kind\":\"plan\",\"subject\":{\"kind\":\"dev\"},\"payload\":\(app.text)}\n"
@@ -579,6 +592,116 @@ const APPS: String = ".hirsel-dev/apps"
 
 const RESTART_NEEDED: String = "restart_needed: restart hirsel dev to run the new program"
 
+/// The word that starts this CLI again for one step of a session's build: `STEP_SDK` or
+/// `STEP_ENTRY`, then the words of `hirsel dev`.
+pub const STEP_WORD: String = "dev-step"
+
+const STEP_SDK: String = "sdk"
+
+const STEP_ENTRY: String = "entry"
+
+fn step_words(ask: app_cli.ApprovalAsk) -> List[String] {
+    let command = view ask.commands[ask.request.command]
+    let mut words: List[String] = ["dev"]
+    if let Some(target) = view ask.request.positional {
+        list.push(mut words, clone(target))
+    }
+    for given in ask.request.options {
+        for word in app_approval.option_words(command, given) {
+            list.push(mut words, clone(word))
+        }
+    }
+    take words
+}
+
+/// Does `step` of the build that `apart` started this process for.
+fn compile_step(
+    clock: Clock,
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    parsed: dev_launch_core.DevParsed,
+    take planned: app_cli.DevApp,
+    step: String,
+    out: Stdout,
+    err: Stderr,
+) -> bool waits {
+    let mut app = take planned
+    let session = Session(
+        clock,
+        launcher: clone(launcher),
+        json: parsed.json,
+        out,
+        err,
+        root: "",
+        state: "",
+        address: "",
+        addresses: map.new(),
+        arguments: [],
+        commands: clone(commands),
+        foreground: app.entry != None,
+        packages: dev_launch_core.dev_package_source(parsed),
+        again: [],
+    )
+    if step == STEP_SDK {
+        let starters = starter_places(d, app)
+        return result.is_ok(refresh_sdks(d, t, session, mut app, starters))
+    }
+    let Some(entry) = view app.entry else {
+        return false
+    }
+    match build_entry(d, t, session, app, entry) {
+        Ok(take p) => {
+            prepared_run.unstage(take p)
+            true
+        },
+        Error(_) => false,
+    }
+}
+
+/// Runs `step` in a process of its own, which a stop ends at once, and fills the build cache. The
+/// session then repeats the step from the cache and reports what it finds.
+fn apart(
+    d: Dir,
+    session: Session,
+    step: String,
+    host_child: List[Proc],
+) -> Result[(), String] waits {
+    // Without a cache the session could not use what the process builds.
+    let Ok(Some(_)) = generation_platform.cache_root() else {
+        return Ok(())
+    }
+    let path = generation_platform.image() ?=> |_| "cannot find the running hirsel"
+    let own = string.from_utf8(take path) ?=> |_| "cannot find the running hirsel"
+    let (take parent, take leaf) = source_review_files.target(own)?
+    let (dir, _, _) = prepared_run.readonly_dir(parent) ?=> |_| "cannot open \(parent)"
+    let image = generation_platform.open(dir, leaf) ?=> |_| "cannot open \(own)"
+    let mut words: List[String] = ["hirsel", STEP_WORD, clone(step)]
+    for word in session.again {
+        list.push(mut words, clone(word))
+    }
+    let started = prepared_run.spawn_self(d, image, words, b"")
+    let _ = host.close(take image)
+    let (take child, take output, take errors) = (take started) ?=> |_| "cannot start the build"
+    let _ = host.close(take output)
+    let _ = host.close(take errors)
+    let mut asked: List[Proc] = [take child]
+    let mut stopped = false
+    while !stopped && !prepared_run.ended_within(asked, POLL_MS) {
+        stopped = stop_asked(session)
+            || !list.is_empty(host_child) && prepared_run.ended_within(host_child, 0)
+    }
+    if stopped {
+        let _ = exec.signal(mut asked[0], SigKill)
+    }
+    let _ = exec.wait(mut asked[0], Never)
+    if stopped {
+        return Error("hirsel dev was asked to stop")
+    }
+    Ok(())
+}
+
 type Session {
     clock: Clock,
     launcher: prepared_run.Launcher,
@@ -597,6 +720,8 @@ type Session {
     commands: List[table.Command],
     foreground: bool,
     packages: compiler_flags_core.PackageSource,
+    // The words that name this session's App and options, for `apart`.
+    again: List[String],
 }
 
 /// What `hirsel dev stop` writes to `DEV_STOP` for the session of this process. A request that an
@@ -1623,6 +1748,18 @@ fn build_entry(
     }
 }
 
+fn built_entry(
+    d: Dir,
+    t: Dir,
+    session: Session,
+    app: app_cli.DevApp,
+    entry: app_cli.DevEntry,
+    host_child: List[Proc],
+) -> Result[prepared_run.Prepared, String] waits {
+    apart(d, session, STEP_ENTRY, host_child) ?=> |why| "hirsel: \(why)\n"
+    build_entry(d, t, session, app, entry)
+}
+
 fn start_entry(
     session: Session,
     key: String,
@@ -1907,6 +2044,7 @@ fn serve_app(
         commands: clone(ask.commands),
         foreground: app.entry != None,
         packages: dev_launch_core.dev_package_source(parsed),
+        again: step_words(ask),
     )
     let places = clone(app.places)
     // From here on `hirsel dev stop` and a second `hirsel dev` find this session.
@@ -2063,7 +2201,15 @@ fn follow_app(
         } else if list.is_empty(child) {
             Some(Error("the development host has stopped; restart hirsel dev"))
         } else {
-            let current = refresh_sdks(d, t, session, mut app, starters)
+            let apart_ok = if list.is_empty(starters) {
+                Ok(())
+            } else {
+                apart(d, session, STEP_SDK, child)
+            }
+            let current = match take apart_ok {
+                Ok(()) => refresh_sdks(d, t, session, mut app, starters),
+                Error(take why) => Error(take why),
+            }
             let members = session_members(d, session, app, mut seen, mut publish_stale)
             Some(
                 match (take current, take members) {
@@ -2096,7 +2242,7 @@ fn follow_app(
                             entry_stale = true
                             Error("hirsel: \(path) changed while dev read it\n")
                         },
-                        None => match build_entry(d, t, session, app, entry) {
+                        None => match built_entry(d, t, session, app, entry, child) {
                             Ok(take p) => {
                                 if let Some(take older) = replace(mut ready, Some(take p)) {
                                     prepared_run.unstage(take older)

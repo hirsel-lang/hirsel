@@ -95,12 +95,16 @@ the workspace or the given directory as cwd, stdin of at most 512 MiB, and captu
 stderr. The input is a sealed file in memory, so a program that takes a path can read it as
 `/dev/stdin`, and nothing stays on disk when either process stops.
 
-## Review writer
+## The CLI started again
 
 Slot 16 (`issue_piped`) mode 13 starts the running CLI again with the given
 directory as cwd, piped stdin of at most 64 MiB, and captured stdout and stderr.
-Pass the CLI's own file, argv `hirsel source-review-write WORDS...` and the
-identity words `[0, 0, 0, 13]`. The slot refuses any other image or word.
+Pass the CLI's own file, argv `hirsel source-review-write WORDS...` or
+`hirsel dev-step WORDS...`, and the identity words `[0, 0, 0, 13]`. The slot
+refuses any other image or word. `hirsel dev` compiles in such a child so that a
+stop can end the compile. That child's environment holds `HIRSEL_CACHE_DIR`, the
+launcher's own cache directory, and the launcher's `HIRSEL_JOBS`, `HIRSEL_OFFLINE`,
+`TMPDIR`, `HOME` and `XDG_CONFIG_HOME`. The review writer gets none of them.
 
 ## Linux resolver
 

@@ -5521,7 +5521,9 @@ points it at its private scratch, and without it they fall back to `/tmp`. The c
 inherits `HOME`, `PATH`,
 `TMPDIR`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR` and the
 `HIRSEL_CACHE_DIR`, `HIRSEL_HOME`, `HIRSEL_OFFLINE` and `HIRSEL_JOBS` settings
-([cli](cli.md)). A child that binds the program's grants (install, prepare, serving) also
+([cli](cli.md)). The CLI that `hirsel dev` starts again to compile gets only
+`HIRSEL_CACHE_DIR`, set to the launcher's own cache directory, and the launcher's `HIRSEL_JOBS`,
+`HIRSEL_OFFLINE`, `TMPDIR`, `HOME` and `XDG_CONFIG_HOME`. A child that binds the program's grants (install, prepare, serving) also
 inherits each name its `Env` grant covers, and is given its own XDG bases: the launcher
 sets `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` and `XDG_STATE_HOME` to
 `config`, `cache`, `data` and `state` under `.xdg`. A Place with a local Store uses `.xdg`
