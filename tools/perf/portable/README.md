@@ -135,6 +135,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | Name | Measures |
 |---|---|
 | `runtime` | Moving buffers, starting up to 16,384 outstanding tasks, replies alone and under contention, step bounds, ordered fan-out, async stress kernels (chained spawn, bounded fan-in + cancel, `TaskSet` slot churn, timer ties, fork-join tree, mixed rings), and one child's output read by `exchange` and by `output` |
+| `fanin-contention` | Matched Hirsel, Tokio 1.53.2 and Go 1.27.5 bounded fan-out/fan-in, cancellation storm, equal-deadline timer ties and four-hop reply chains at 1, 4, 16 and 64 producers |
 | `store` | Inserts, scans, point reads, and reads while other units read, with the reader local or in its own unit |
 | `network` | Wire requests over loopback |
 | `app` | Place requests to a running server |

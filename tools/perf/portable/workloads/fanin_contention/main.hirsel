@@ -1,0 +1,368 @@
+const BUDGET: u64 = 65536
+
+const CAP: u64 = 4
+
+type Message: cross {
+    id: u64,
+    sent: u64
+}
+
+type Run {
+    latency: List[u64],
+    sum: u64,
+    completed: u64,
+    cancelled: u64,
+    dropped: u64,
+}
+
+fn empty(samples: u64) -> Run {
+    Run(latency: list.with_capacity(samples), sum: 0, completed: 0, cancelled: 0, dropped: 0)
+}
+
+fn digest(r: Run) -> u64 {
+    r.sum + 1000003 * r.completed + 1000033 * r.cancelled + 1000037 * r.dropped
+}
+
+fn produce(c: Clock, take tx: Client[Message], base: u64, n: u64, take ready: Client[u64]) waits {
+    result.unwrap(conn.send(ready, base))
+    for seq in 1u64 .. n + 1 {
+        result.unwrap(conn.send(tx, Message(id: base + seq, sent: host.mono_ns(c))))
+    }
+}
+
+fn fanout(t: Tasks, c: Clock, p: u64, n: u64) -> Run waits {
+    let mut r = empty(p * n)
+    let (tx, rx) = result.unwrap(conn.new::[Message](CAP, bytes 0))
+    let (ready, started) = result.unwrap(conn.new::[u64](p, bytes 0))
+    let mut jobs: List[Task[()]] = list.with_capacity(p)
+    let mut seen: List[u64] = []
+    list.fill(mut seen, p, 0u64)
+    for x in 0u64 .. p {
+        list.push(
+            mut jobs,
+            task.spawn_unit(
+                t,
+                bytes BUDGET,
+                c,
+                conn.client(tx),
+                x * n,
+                n,
+                conn.client(ready),
+                produce,
+            ),
+        )
+    }
+    for _ in 0u64 .. p {
+        let _ = result.unwrap(conn.receive(started))
+    }
+    for _ in 0u64 .. p * n {
+        let m = result.unwrap(conn.receive(rx))
+        list.push(mut r.latency, host.mono_ns(c) - m.sent)
+        let x = (m.id - 1) / n
+        seen[x] += 1
+        if seen[x] > n || x * n + seen[x] != m.id {
+            fail("producer out of sequence")
+        }
+        r.sum += m.id
+    }
+    while let Some(take job) = list.pop(mut jobs) {
+        result.unwrap(task.join(take job))
+        r.completed += 1
+    }
+    take r
+}
+
+// Each producer announces its fifth offer with four accepted sends in its inbox.
+// No inbox can drain before cancellation and join.
+fn blocked_send(c: Clock, take tx: Client[Message], base: u64, take ready: Client[u64]) waits {
+    for seq in 1u64 .. CAP + 1 {
+        result.unwrap(conn.send(tx, Message(id: base + seq, sent: host.mono_ns(c))))
+    }
+    let pending = Message(id: base + CAP + 1, sent: host.mono_ns(c))
+    result.unwrap(conn.send(ready, pending.id))
+    result.unwrap(conn.send(tx, take pending))
+    fail("send completed on full queue")
+}
+
+fn blocked_receive(take ready: Client[u64]) waits {
+    let (keep, rx) = result.unwrap(conn.new::[Message](CAP, bytes 0))
+    result.unwrap(conn.send(ready, 0u64))
+    let _ = conn.receive(rx)
+    drop(take keep)
+    fail("receive completed on empty queue")
+}
+
+fn wait_timer(c: Clock, deadline: u64, id: u64, take ready: Client[u64]) -> (u64, u64) waits {
+    result.unwrap(conn.send(ready, 0u64))
+    match host.wait_until(c, deadline) {
+        Ok(()) => (id, host.mono_ns(c) - deadline),
+        Error(Aborted) => {
+            task.check_cancel()
+            fail("timer aborted without cancellation")
+        },
+    }
+}
+
+fn blocked_timer(c: Clock, take ready: Client[u64]) waits {
+    let _ = wait_timer(c, host.mono_ns(c) + 60000000000, 0, take ready)
+    fail("long timer fired")
+}
+
+fn cancel(t: Tasks, c: Clock, p: u64, n: u64) -> Run waits {
+    let mut r = empty(CAP * p * n)
+    for wave in 0u64 .. n {
+        let (ready, started) = result.unwrap(conn.new::[u64](3 * p, bytes 0))
+        let mut jobs: List[Task[()]] = list.with_capacity(3 * p)
+        let mut queues: List[Inbox[Message]] = list.with_capacity(p)
+        for x in 0u64 .. p {
+            let (tx, rx) = result.unwrap(conn.new::[Message](CAP, bytes 0))
+            list.push(mut queues, take rx)
+            let base = (wave * p + x) * (CAP + 1)
+            list.push(
+                mut jobs,
+                task.spawn_unit(
+                    t,
+                    bytes BUDGET,
+                    c,
+                    take tx,
+                    base,
+                    conn.client(ready),
+                    blocked_send,
+                ),
+            )
+            list.push(
+                mut jobs,
+                task.spawn_unit(t, bytes BUDGET, conn.client(ready), blocked_receive),
+            )
+            list.push(
+                mut jobs,
+                task.spawn_unit(t, bytes BUDGET, c, conn.client(ready), blocked_timer),
+            )
+        }
+        let mut offers = 0u64
+        for _ in 0u64 .. 3 * p {
+            if result.unwrap(conn.receive(started)) != 0 {
+                offers += CAP + 1
+            }
+        }
+        for i in 0u64 .. list.len(jobs) {
+            task.cancel(mut jobs[i])
+        }
+        while let Some(take job) = list.pop(mut jobs) {
+            let Error(Cancelled(_)) = task.join(take job) else {
+                fail("missed cancellation")
+            }
+            r.cancelled += 1
+        }
+        let before = list.len(r.latency)
+        while let Some(take rx) = list.pop(mut queues) {
+            let base = (wave * p + list.len(queues)) * (CAP + 1)
+            for seq in 1u64 .. CAP + 1 {
+                let m = result.unwrap(conn.receive(rx))
+                list.push(mut r.latency, host.mono_ns(c) - m.sent)
+                if m.id != base + seq {
+                    fail("wrong drain sequence")
+                }
+                r.sum += m.id
+            }
+            let Error(Closed) = conn.receive(rx) else {
+                fail("queue not drained")
+            }
+        }
+        r.dropped += offers - (list.len(r.latency) - before)
+    }
+    take r
+}
+
+fn timers(t: Tasks, c: Clock, p: u64, n: u64) -> Run waits {
+    let count = 8 * p
+    let mut r = empty(count * n / 2)
+    for wave in 0u64 .. n {
+        let (ready, started) = result.unwrap(conn.new::[u64](count, bytes 0))
+        let mut jobs: List[Task[(u64, u64)]] = list.with_capacity(count)
+        let deadline = host.mono_ns(c) + 10000000
+        for i in 0u64 .. count {
+            let id = wave * count + i + 1
+            list.push(
+                mut jobs,
+                task.spawn_unit(t, bytes BUDGET, c, deadline, id, conn.client(ready), wait_timer),
+            )
+        }
+        for _ in 0u64 .. count {
+            let _ = result.unwrap(conn.receive(started))
+        }
+        for i in 0u64 .. count / 2 {
+            task.cancel(mut jobs[2 * i])
+        }
+        while let Some(take job) = list.pop(mut jobs) {
+            let index = list.len(jobs)
+            if index % 2 == 0 {
+                let Error(Cancelled(_)) = task.join(take job) else {
+                    fail("missed timer cancellation")
+                }
+                r.cancelled += 1
+            } else {
+                let (id, late) = result.unwrap(task.join(take job))
+                if id != wave * count + index + 1 {
+                    fail("wrong timer")
+                }
+                list.push(mut r.latency, late)
+                r.sum += id
+                r.completed += 1
+            }
+        }
+    }
+    take r
+}
+
+// As in runtime/schedule, keep one reply endpoint per caller and one request in flight.
+type Request: cross {
+    value: u64,
+    reply: Client[u64]
+}
+
+fn relay(
+    take ready: Client[Client[Request]],
+    take next: Option[Client[Request]],
+    count: u64,
+) waits {
+    let (to, inbox) = result.unwrap(conn.new::[Request](CAP, bytes 0))
+    result.unwrap(conn.send(ready, take to))
+    for _ in 0u64 .. count {
+        let mut req = result.unwrap(conn.receive(inbox))
+        req.value += 1
+        match next {
+            Some(tx) => result.unwrap(conn.send(tx, take req)),
+            None => result.unwrap(conn.send(req.reply, req.value)),
+        }
+    }
+}
+
+fn caller(c: Clock, take tx: Client[Request], base: u64, n: u64) -> (u64, List[u64]) waits {
+    let (reply, answers) = result.unwrap(conn.new::[u64](1, bytes 0))
+    let mut samples: List[u64] = list.with_capacity(n)
+    let mut sum = 0u64
+    for seq in 1u64 .. n + 1 {
+        let id = base + seq
+        let start = host.mono_ns(c)
+        result.unwrap(conn.send(tx, Request(value: id, reply: conn.client(reply))))
+        let answer = result.unwrap(conn.receive(answers))
+        list.push(mut samples, host.mono_ns(c) - start)
+        if answer != id + 3 {
+            fail("wrong reply")
+        }
+        sum += answer
+    }
+    (sum, take samples)
+}
+
+fn reply(t: Tasks, c: Clock, p: u64, n: u64) -> Run waits {
+    let mut r = empty(p * n)
+    let mut hops: List[Task[()]] = list.with_capacity(3)
+    let mut next: Option[Client[Request]] = None
+    for _ in 0u64 .. 3 {
+        let (ready, started) = result.unwrap(conn.new::[Client[Request]](1, bytes 0))
+        list.push(mut hops, task.spawn_unit(t, bytes BUDGET, take ready, take next, p * n, relay))
+        next = Some(result.unwrap(conn.receive(started)))
+    }
+    let first = option.unwrap(take next)
+    let mut clients: List[Task[(u64, List[u64])]] = list.with_capacity(p)
+    for x in 0u64 .. p {
+        list.push(
+            mut clients,
+            task.spawn_unit(t, bytes (BUDGET + 8 * n), c, conn.client(first), x * n, n, caller),
+        )
+    }
+    while let Some(take job) = list.pop(mut clients) {
+        let (sum, samples) = result.unwrap(task.join(take job))
+        list.extend(mut r.latency, samples)
+        r.sum += sum
+        r.completed += 1
+    }
+    while let Some(take job) = list.pop(mut hops) {
+        result.unwrap(task.join(take job))
+        r.completed += 1
+    }
+    take r
+}
+
+fn run(t: Tasks, c: Clock, mode: String, p: u64, n: u64) -> Run waits {
+    if mode == "fanout" {
+        fanout(t, c, p, n)
+    } else if mode == "cancel" {
+        cancel(t, c, p, n)
+    } else if mode == "timers" {
+        timers(t, c, p, n)
+    } else if mode == "reply" {
+        reply(t, c, p, n)
+    } else {
+        fail("unknown family")
+    }
+}
+
+fn number(argv: Args, i: u64) -> u64 {
+    let b = string.as_bytes(option.unwrap(args.get(argv, i)))
+    result.unwrap(std.int.parse_decimal_span(b, 0, list.len(b), int.U64_MAX))
+}
+
+fn perf(d: Dir, cmd: String) waits {
+    let mut ctl = result.unwrap(std.file.open(d, "perf.ctl", Write))
+    result.unwrap(std.file.write_all(mut ctl, string.as_bytes(cmd)))
+    result.unwrap(std.file.close(take ctl))
+    let mut ack = result.unwrap(std.file.open(d, "perf.ack", Read))
+    let mut buf: Bytes = list.with_capacity(5)
+    let _ = result.unwrap(std.file.read_into(mut ack, mut buf))
+    result.unwrap(std.file.close(take ack))
+    if buf != b"ack\n\x00" {
+        fail("missing perf acknowledgement")
+    }
+}
+
+pub fn main(argv: Args, t: Tasks, c: Clock, d: Dir, out: Stdout) -> Result[(), Exit] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error(Exit(status: 2u8))
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    if mode == "smoke" {
+        for family in ["fanout", "cancel", "timers", "reply"] {
+            for p in [1u64, 4u64, 16u64, 64u64] {
+                let n = if family == "timers" || family == "cancel" {
+                    1u64
+                } else {
+                    16u64
+                }
+                let r = run(t, c, family, p, n)
+                std.json.builder_field_u64(mut b, "\(family)-p\(p)", digest(r))
+            }
+        }
+    } else {
+        let p = number(argv, 1)
+        let n = number(argv, 2)
+        let window = args.get(argv, 3) == Some("--perf")
+        if window {
+            perf(d, "enable\n")
+        }
+        let start = host.mono_ns(c)
+        let r = run(t, c, mode, p, n)
+        let elapsed = host.mono_ns(c) - start
+        if window {
+            perf(d, "disable\n")
+        }
+        std.json.builder_field_u64(mut b, "messages", list.len(r.latency))
+        std.json.builder_field_u64(mut b, "digest", digest(r))
+        std.json.builder_field_u64(mut b, "total_ns", elapsed)
+        std.json.builder_field_u64(mut b, "completed", r.completed)
+        std.json.builder_field_u64(mut b, "cancelled", r.cancelled)
+        std.json.builder_field_u64(mut b, "dropped", r.dropped)
+        std.json.builder_key(mut b, "latency_ns")
+        std.json.begin_array(mut b)
+        for x in r.latency {
+            std.json.builder_u64(mut b, x)
+        }
+        std.json.end_array(mut b)
+    }
+    std.json.end_object(mut b)
+    stdout.write(out, "\(std.json.finish_builder(take b))\n") ?=> |_| Exit(status: 74u8)
+    Ok(())
+}
