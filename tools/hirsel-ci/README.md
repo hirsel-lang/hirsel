@@ -11,9 +11,9 @@ The CI package has no generated build graph or separate result cache.
 
 ## Build and run
 
-Build on Linux x86-64 with Bash, GNU tools, Perl, GCC and the
+Build on Linux x86-64 with Bash, GNU tools, Python 3, Perl, GCC and the
 AArch64 GNU cross compiler. Pass the staged Linux x86-64 kit directory
-(containing `hirsel` and `toolchain/std@1.capture`), its matching `rt-build`
+(containing `hirsel` and its toolchain), its matching `rt-build`
 and, for Darwin, the Zig SDK's `libSystem.tbd`. Use `all` to compile the
 emitter once for all three targets. A single target name also works.
 Runners can supply `HIRSEL` (the executable), `RT_BUILD` and `LIBSYSTEM_TBD`
@@ -27,8 +27,10 @@ directories for the Exec policy.
 Use trusted, protected executable images and paths containing only letters,
 digits, slash, dot, underscore, plus or hyphen. The build stages an offline
 workspace with the checkout's `compiler/hirsel-source` and the locked `hirsel.ai/git` entry in `core/vendor`. It builds a native
-emitter from a temporary copy of the compiler sources and links the checked
-program to the ordinary runtime. The native entry uses one private operation
+emitter from a temporary copy of the frozen compiler workspace. The emitter
+checks the standard library and core verifiers captured from the same checkout
+so their digests match its pins even when the seed is older. The build links
+the checked program to the ordinary runtime. The native entry uses one private operation
 to launch each approved program via the runtime Exec helper, drain both
 pipes and reap the child. The package entry uses `std.exec.output`.
 The generated policy names Git,

@@ -158,17 +158,16 @@ build() {
     sed "${drop[@]}" -e "s|@KIT@|$kit|g; s|@GIT_DIR@|${HIRSEL_CI_GIT_DIR:-}|g; s|@CHECKOUT@|$(pwd -P)|" \
         "$native/process.hirsel" >"$stage/work/ci/process.hirsel"
     sed -i "s|Program(module: Some(\"main\"))|Program(module: Some(\"main\"), grants: Some([Stdin, Stdout, Stderr, $grants]))|" "$stage/work/ci/hirsel.hdata"
-    mkdir "$stage/compiler"
-    cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-body-edits,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-compiler} "$stage/compiler/"
+    cp -R compiler "$stage/"
     cat "$native/emit.hirsel" tools/ci/projection/{exec,native}_policy.hirsel >"$stage/compiler/hirsel-compiler/main.hirsel"
     cat "$native/image.hirsel" >>"$stage/compiler/hirsel-compiler/native_object.hirsel"
     cat "$native/member.hirsel" >>"$stage/compiler/hirsel-compiler/check_package.hirsel"
-    (
-        cd "$stage/compiler"
-        echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-body-edits", "hirsel-code-admission", "hirsel-read-source", "hirsel-native-archive", "hirsel-compiler"])' >hirsel.hdata
-        "$HIRSEL" lock . --offline
-        "$HIRSEL" build hirsel-compiler --frozen -o emit
-    )
+    "$HIRSEL" build "$stage/compiler/hirsel-compiler" --frozen --package-store core/vendor -o "$stage/compiler/emit"
+    PYTHONPATH=tools/self-hosting python3 -B -c '
+from package_capture import ROOT, std_kit
+import sys
+sys.stdout.buffer.write(std_kit(ROOT))
+' >"$stage/std@1.capture"
     (
         store=$PWD/core/vendor
         cd "$stage/work"
@@ -184,7 +183,7 @@ build() {
                 print pack("V/a*V/a*", "\@store/$shard$key", contents("$store/$shard/$key"));
             }
             for my $p (sort @ARGV) { next if $p =~ m{(?:^ci/laws|_laws?)\.hirsel$}; print pack("V/a*V/a*", $p, contents($p)) }
-        ' "$(dirname "$HIRSEL")/toolchain/std@1.capture" "$store" hirsel.hdata hirsel.lock {ci,source}/{hirsel.hdata,*.hirsel} >../package
+        ' "../std@1.capture" "$store" hirsel.hdata hirsel.lock {ci,source}/{hirsel.hdata,*.hirsel} >../package
     )
     # Exec opens each profile image without following links, so name real paths.
     local images=() image
