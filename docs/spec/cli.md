@@ -776,6 +776,10 @@ is refused too.
 
 This catches a mistaken edit. It is not a signature and does not show who wrote the file.
 
+A source deployment has no plan file to approve. Given the file that its `--plan-out` wrote, all three
+commands exit 2 and say so. Run `hirsel deploy`, and approve a step that the host holds with
+`hirsel op decide OPERATION`, using the operation ID that `hirsel deploy` prints.
+
 ### Inspecting a plan or a request
 
 `hirsel op inspect @PLAN.json [--json]` shows a saved plan. It works offline, needs no
