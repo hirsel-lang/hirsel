@@ -1,0 +1,448 @@
+fn release_digest(text: String) -> Inline[u8, 32] {
+    std.sha256.hash(string.as_bytes(text))
+}
+
+fn record_release(mut cl: MoveCluster, place: u64, text: String) waits {
+    result.unwrap(live.release_record(mut cl.control, mut cl.db, place, release_digest(text), None))
+}
+
+fn ask_prepare(mut cl: MoveCluster, place: u64, target: u64) -> u64 waits {
+    result.unwrap(live.prepare_start(mut cl.control, mut cl.db, cl.root.hub, place, target))
+}
+
+/// The order that node `controller + 1` last received, with a signature of the Fleet key.
+fn wait_prepare(mut cl: MoveCluster, attempt: u64) -> platform.operator.PrepareOrder waits {
+    let start = host.mono_ns(cl.clock)
+    let key = result.unwrap(std.hex.decode_string(FLEET_PUBLIC))
+    loop {
+        for wire in cl.wires1 {
+            if let Prepare(order, sig) = wire {
+                if order.attempt == attempt {
+                    let message = platform.operator.prepare_message(order)
+                    if !ed25519.verify(key, message, sig) {
+                        fail("the Prepare order is not signed by the Fleet key")
+                    }
+                    return clone(order)
+                }
+            }
+        }
+        move_step(mut cl, cl.clock, cl.random)
+        check_time(cl.clock, start, "the target got no Prepare for the attempt")
+    }
+    fail("unreachable")
+}
+
+fn drops_received(cl: MoveCluster) -> List[platform.operator.PrepareOrder] {
+    let mut out: List[platform.operator.PrepareOrder] = list.new()
+    for wire in cl.wires1 {
+        if let DropPrepared(order, _) = wire {
+            list.push(mut out, clone(order))
+        }
+    }
+    out
+}
+
+fn wait_drop(mut cl: MoveCluster) -> platform.operator.PrepareOrder waits {
+    cl.wires1 = list.new()
+    let start = host.mono_ns(cl.clock)
+    while list.len(drops_received(cl)) == 0 {
+        move_step(mut cl, cl.clock, cl.random)
+        check_time(cl.clock, start, "the host was not told to drop its copy")
+    }
+    clone(drops_received(cl)[0])
+}
+
+fn say_prepared(
+    mut cl: MoveCluster,
+    order: platform.operator.PrepareOrder,
+    state: platform.operator.PrepareState,
+) {
+    live.send(
+        mut cl.b.hub,
+        cl.controller,
+        0,
+        PrepareReported(platform.operator.PrepareReport(order: clone(order), state: clone(state))),
+    )
+}
+
+/// Takes a report straight to the controller, so an answer it must ignore cannot be lost instead.
+fn tell(
+    mut cl: MoveCluster,
+    from: u64,
+    incarnation: u64,
+    order: platform.operator.PrepareOrder,
+    state: platform.operator.PrepareState,
+) waits {
+    result
+        .unwrap(live.prepare_answered(
+        mut cl.control,
+        mut cl.db,
+        cl.root.hub,
+        from,
+        incarnation,
+        platform.operator.PrepareReport(order: clone(order), state: clone(state)),
+    ))
+}
+
+fn order_of(
+    order: platform.operator.PrepareOrder,
+    record: Inline[u8, 32],
+    incarnation: u64,
+    attempt: u64,
+) -> platform.operator.PrepareOrder {
+    platform.operator.PrepareOrder(
+        place: order.place,
+        node: order.node,
+        incarnation,
+        record,
+        attempt,
+    )
+}
+
+/// Another controller process on the same Store.
+fn another_controller(mut cl: MoveCluster) waits {
+    start_cluster_controller(mut cl)
+    result.unwrap(live.places_open(mut cl.control, cl.deliveries, cl.db))
+    let start = host.mono_ns(cl.clock)
+    while !map.contains(cl.control.witness, cl.controller + 1)
+        || !map.contains(cl.control.witness, cl.controller + 2) {
+        move_step(mut cl, cl.clock, cl.random)
+        check_time(cl.clock, start, "workers did not report to the new controller")
+    }
+}
+
+fn expect_unprepared(mut cl: MoveCluster, place: u64, target: u64, why: String) waits {
+    let Error(NotPrepared) = ask_move(mut cl, place, target) else {
+        fail("a Permit was written: \(why)")
+    }
+}
+
+@test
+fn fleet_permit_waits_for_the_prepared_release(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    let mut epochs: List[u64] = list.new()
+    let mut acked: List[(u64, u64)] = list.new()
+    list.push(mut acked, (42, claim_key(mut cl, clock, random, 1, 42, 0, mut epochs)))
+    record_release(mut cl, 1, "first")
+    record_release(mut cl, 1, "second")
+    let DrainAccepted(_, _) = operator_ask(mut cl, DrainNode(2)) else {
+        fail("drain was not accepted")
+    }
+    idle_until(mut cl, clock, random, 100000000)
+    expect_unprepared(mut cl, 1, 1, "no Prepare was asked for")
+    assert(ask_prepare(mut cl, 1, 1) == 1)
+    let order = wait_prepare(mut cl, 1)
+    assert(
+        order
+            == platform.operator.PrepareOrder(
+                place: 1,
+                node: 1,
+                incarnation: 6,
+                record: release_digest("second"),
+                attempt: 1,
+            ),
+    )
+    assert(ask_prepare(mut cl, 1, 1) == 1)
+    tell(mut cl, 1, 6, order_of(order, release_digest("first"), 6, 1), PrepareReady)
+    expect_unprepared(mut cl, 1, 1, "another release is ready")
+    tell(mut cl, 1, 6, order_of(order, order.record, 6, 0), PrepareReady)
+    expect_unprepared(mut cl, 1, 1, "an earlier attempt is ready")
+    tell(mut cl, 1, 5, order_of(order, order.record, 5, 1), PrepareReady)
+    expect_unprepared(mut cl, 1, 1, "an earlier incarnation is ready")
+    tell(mut cl, 2, 7, order, PrepareReady)
+    expect_unprepared(mut cl, 1, 1, "another host spoke for the target")
+    say_prepared(mut cl, order, PrepareRunning(FetchingCode, 3))
+    let start = host.mono_ns(clock)
+    while drain_of(cl, 2).places[0].preparing
+        != Some(live.PlacePreparing(
+            node: 1,
+            incarnation: 6,
+            state: Some(PrepareRunning(FetchingCode, 3)),
+        )) {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "the status does not show the step")
+    }
+    expect_unprepared(mut cl, 1, 1, "the host is still preparing")
+    list.push(mut acked, (43, claim_key(mut cl, clock, random, 1, 43, 0, mut epochs)))
+    idle_until(mut cl, clock, random, 100000000)
+    let waiting = drain_of(cl, 2)
+    assert(!waiting.blocked && waiting.held == 1 && drain_of(cl, 1).incoming_permits == 0)
+    assert(routed(cl, 1) == (2, 1))
+    say_prepared(mut cl, order, PrepareReady)
+    let ready = host.mono_ns(clock)
+    while !drain_of(cl, 2).completed
+        || !live.settled(cl.control, cl.db, 1)
+        || !map.is_empty(cl.control.prepares) {
+        move_step(mut cl, clock, random)
+        check_time(clock, ready, "the prepared release did not move")
+    }
+    assert(routed(cl, 1) == (1, 2))
+    if !map.is_empty(cl.control.drops) {
+        fail("the new holder was told to drop the release it serves")
+    }
+    check_acked(mut cl, clock, random, 1, acked)
+    move_done(take cl)
+}
+
+@test
+fn fleet_prepare_outlives_controller_and_target_restarts(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    let mut epochs: List[u64] = list.new()
+    let _ = claim_key(mut cl, clock, random, 1, 42, 0, mut epochs)
+    record_release(mut cl, 1, "first")
+    assert(ask_prepare(mut cl, 1, 1) == 1)
+    let first = wait_prepare(mut cl, 1)
+    another_controller(mut cl)
+    cl.wires1 = list.new()
+    assert(wait_prepare(mut cl, 1) == first)
+    expect_unprepared(mut cl, 1, 1, "the new controller has no answer yet")
+    tell(mut cl, 1, 6, first, PrepareReady)
+    tell(mut cl, 1, 6, first, PrepareRunning(Checking, 90))
+    let _ = result.unwrap(ask_move(mut cl, 1, 1))
+    cl.deaf1 = true
+    restart_node1(mut cl, clock, random, 9)
+    cl.wires1 = list.new()
+    cl.deaf1 = false
+    let second = wait_prepare(mut cl, 2)
+    assert(second == order_of(first, first.record, 9, 2))
+    tell(mut cl, 1, 9, first, PrepareReady)
+    idle_until(mut cl, clock, random, 200000000)
+    if drain_of(cl, 1).incoming_permits != 1 {
+        fail("the restarted target got a Permit before it was prepared again")
+    }
+    tell(mut cl, 1, 9, second, PrepareReady)
+    expect_recovery(mut cl, clock, random, 1)
+    move_done(take cl)
+}
+
+@test
+fn fleet_prepare_ends_only_without_progress(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    record_release(mut cl, 1, "first")
+    cl.control.admission_ms = 1000
+    let _ = ask_prepare(mut cl, 1, 1)
+    let order = platform.operator.PrepareOrder(
+        place: 1,
+        node: 1,
+        incarnation: 6,
+        record: release_digest("first"),
+        attempt: 1,
+    )
+    let t = 1000000000000000000u64
+    let s = 1000000000u64
+    pump_at(mut cl, t)
+    pump_at(mut cl, t + s - 1)
+    tell(mut cl, 1, 6, order, PrepareRunning(CopyingSiteFiles, 5))
+    pump_at(mut cl, t + s)
+    tell(mut cl, 1, 6, order, PrepareRunning(CopyingSiteFiles, 5))
+    pump_at(mut cl, t + 2 * s - 1)
+    if !map.contains(cl.control.prepares, 1) {
+        fail("the Prepare ended although the host made progress")
+    }
+    pump_at(mut cl, t + 2 * s)
+    if map.contains(cl.control.prepares, 1) {
+        fail("a repeated step counted as progress")
+    }
+    let Some(Hot(held)) = map.get(cl.control.places, 1) else {
+        fail("fixture: the controller holds no row for the Place")
+    }
+    assert(
+        held.row.refused
+            == Some([
+                live.MoveRefusal(
+                    node: 1,
+                    incarnation: 6,
+                    why: "it made no progress on preparing for 1000 ms",
+                ),
+            ]),
+    )
+    assert(map.contains(cl.control.drops, (1, 1)))
+    assert(ask_prepare(mut cl, 1, 1) == 2)
+    pump_at(mut cl, t + 3 * s)
+    tell(mut cl, 1, 6, order_of(order, order.record, 6, 2), PrepareReady)
+    pump_at(mut cl, t + 9 * s)
+    if !map.contains(cl.control.prepares, 1) {
+        fail("a prepared release ran out of time")
+    }
+    move_done(take cl)
+}
+
+fn pump_at(mut cl: MoveCluster, now: u64) waits {
+    result
+        .unwrap(live.prepare_pump(
+        mut cl.control,
+        cl.deliveries,
+        mut cl.db,
+        mut cl.root.hub,
+        cl.clock,
+        now,
+    ))
+}
+
+@test
+fn fleet_prepare_moves_on_to_the_controllers_own_host(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = own_cluster(network, clock, random, tasks)
+    let mut own = own_host(mut cl, "a")
+    assert(cl.control.admission_ms == FIXTURE_ADMISSION_MS)
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 3)
+    record_release(mut cl, 1, "first")
+    assert(ask_prepare(mut cl, 1, 2) == 1)
+    let left = wait_prepare(mut cl, 1)
+    cl.deaf1 = true
+    assert(ask_prepare(mut cl, 1, 1) == 2)
+    expect_unprepared(mut cl, 1, 1, "the own Catalog was not asked")
+    own_rest(mut cl, mut own)
+    let _ = result.unwrap(ask_move(mut cl, 1, 1))
+    own_wait(mut cl, mut own, 1, (1, 2), "the own host did not take the prepared Place")
+    cl.deaf1 = false
+    assert(wait_drop(mut cl) == left)
+    result
+        .unwrap(live.prepare_dropped(
+        mut cl.control,
+        mut cl.db,
+        2,
+        6,
+        order_of(left, left.record, 6, 0),
+    ))
+    assert(wait_drop(mut cl) == left)
+    live.send(mut cl.b.hub, cl.controller, 0, PreparedDropped(clone(left)))
+    let start = host.mono_ns(clock)
+    while !map.is_empty(cl.control.drops) {
+        own_step(mut cl, mut own, true)
+        check_time(clock, start, "the acknowledged drop stayed")
+    }
+    assert(live.holding(own.worker, 1) != None)
+    own_done(take cl, take own)
+}
+
+@test
+fn fleet_retired_place_drops_its_prepared_copy(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let _ = seed_group_on(mut cl, clock, random, 1, "a", 2)
+    record_release(mut cl, 1, "first")
+    let _ = ask_prepare(mut cl, 1, 1)
+    let order = wait_prepare(mut cl, 1)
+    let RemovalRecorded(..) = operator_ask(mut cl, RemovePlace(1)) else {
+        fail("fixture: the Place was not removed")
+    }
+    assert(map.is_empty(cl.control.prepares))
+    let Error(
+        UnknownPlace,
+    ) = live.release_record(mut cl.control, mut cl.db, 1, release_digest("second"), None) else {
+        fail("a removed Place got a release")
+    }
+    another_controller(mut cl)
+    assert(wait_drop(mut cl) == order)
+    move_done(take cl)
+}
+
+@test
+fn fleet_co_move_waits_for_every_prepared_place(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let room = test_scoped_room("proj-co")
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(1, 1, Some(1), "a", false, clone(room), None)),
+    ) else {
+        fail("fixture: anchor 1 did not deploy")
+    }
+    let Deployed(
+        1,
+        6,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(affinity_placement(
+            2,
+            2,
+            None,
+            "b",
+            false,
+            clone(room),
+            Some(platform.operator.PlaceAffinity(kind: RequireSamePackHost, anchor: 1)),
+        )),
+    ) else {
+        fail("fixture: mate 2 did not deploy")
+    }
+    for place in [1u64, 2u64] {
+        genesis_on(mut cl, clock, random, place, 1)
+        wait_bound(mut cl, clock, random, place, 1)
+        record_release(mut cl, place, "first")
+        assert(ask_prepare(mut cl, place, 2) == 1)
+    }
+    for place in [2u64, 1u64] {
+        let DeployRefused(NotPrepared) = operator_ask(mut cl, MoveUnit([1u64, 2u64], 2)) else {
+            fail("the unit moved before place \(place) was prepared")
+        }
+        let order = platform.operator.PrepareOrder(
+            place,
+            node: 2,
+            incarnation: 7,
+            record: release_digest("first"),
+            attempt: 1,
+        )
+        tell(mut cl, 2, 7, order, PrepareReady)
+    }
+    let _ = operator_ask(mut cl, MoveUnit([1u64, 2u64], 2))
+    wait_settled_on(mut cl, clock, random, 1, 2)
+    wait_settled_on(mut cl, clock, random, 2, 2)
+    move_done(take cl)
+}
+
+@test
+fn a_denied_or_busy_order_is_not_a_refusal_to_prepare() -> Result[(), ()] {
+    let order = platform.operator.PrepareOrder(
+        place: 1,
+        node: 2,
+        incarnation: 3,
+        record: release_digest("first"),
+        attempt: 4,
+    )
+    assert(
+        live.prepare_report(order, Some(ErrorAnswer(DeniedClass, "another incarnation"))) == None,
+    )
+    assert(live.prepare_report(order, Some(ErrorAnswer(BusyClass, "busy"))) == None)
+    assert(
+        live.prepare_report(order, Some(ErrorAnswer(InvalidClass, "no bucket")))
+            == Some(platform.operator.PrepareReport(
+                order: clone(order),
+                state: PrepareRefused(HostRefused("no bucket")),
+            )),
+    )
+    Ok(())
+}

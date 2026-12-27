@@ -56,7 +56,8 @@ pub type PlaceDrain: codec + key + send {
     place: u64,
     disposition: Disposition,
     refusals: List[MoveRefusal],
-    waiting: Option[String]
+    waiting: Option[String],
+    preparing: Option[PlacePreparing]
 }
 
 pub type DrainStatus: codec + send {
@@ -225,6 +226,9 @@ pub type Control {
     me: u64,
     tables: ControlTables,
     places: Map[u64, ActivePlace],
+    prepares: Map[u64, LivePrepare],
+    drops: Map[(u64, u64), LiveDrop],
+    admission_ms: u64,
     erases: Map[u64, u64],
     erases_sent_ns: u64,
     erase_backoff: Map[u64, EraseBackoff],
@@ -721,7 +725,7 @@ pub fn control_open(
         }
     }
     let (results_tx, results_rx): (Sender[HeadResult], Receiver[HeadResult]) = channel.new(256u64)
-    Ok(Control(
+    let mut c = Control(
         charge_trace: None,
         placement_input: None,
         placement_decision: None,
@@ -737,6 +741,9 @@ pub fn control_open(
         me,
         tables: take tables,
         places: map.new(),
+        prepares: map.new(),
+        drops: map.new(),
+        admission_ms: PREPARE_IDLE_MS,
         erases: take erases,
         erases_sent_ns: 0,
         erase_backoff: map.new(),
@@ -834,7 +841,9 @@ pub fn control_open(
         inspector: None,
         execution: execution_state(),
         failures: platform.bucket_log("hirsel fleet control"),
-    ))
+    )
+    prepares_open(mut c, db)?
+    Ok(take c)
 }
 
 pub fn places_open(mut c: Control, d: Deliveries, db: store.Db) -> Result[(), MoveError] waits {
@@ -1337,6 +1346,9 @@ fn prepare_move(
     )) {
         return Error(TargetFull)
     }
+    if !prepare_admits(c, db, place, target, seen2.incarnation)? {
+        return Error(NotPrepared)
+    }
     let attempt = authorize_move(c.policy, mut row, authority, target, seen2.incarnation)?
     Ok((take row, attempt))
 }
@@ -1389,7 +1401,7 @@ fn recovery_target(
     row: PlaceRow,
 ) -> Result[Option[u64], MoveError] waits {
     let primary = row.kernel.open_permits[0]
-    if !refused_by(refusals_of(row), primary.target_node, primary.target_incarnation) {
+    if !permit_refused(c, hub, row, primary) {
         return affinity_recovery_target(c, hub, db, row)
     }
     let source = row.kernel.incumbent_node
@@ -1427,6 +1439,25 @@ fn refused_by(refusals: List[MoveRefusal], node: u64, incarnation: u64) -> bool 
     false
 }
 
+/// Whether the target refused the permit, or its present incarnation refused to prepare the App.
+fn permit_refused(
+    c: Control,
+    hub: host_links.HostLinks,
+    row: PlaceRow,
+    permit: fleet_kernel.move_kernel.PermitRow,
+) -> bool {
+    let refusals = refusals_of(row)
+    if refused_by(refusals, permit.target_node, permit.target_incarnation) {
+        return true
+    }
+    if let Some(m) = host_links.member(hub, permit.target_node) {
+        if let Some(now) = host_incarnation(c, m) {
+            return refused_by(refusals, permit.target_node, now)
+        }
+    }
+    false
+}
+
 fn holder_answers(c: Control, hub: host_links.HostLinks, node: u64) -> bool {
     let Some(m) = host_links.member(hub, node) else {
         return false
@@ -1443,7 +1474,7 @@ fn holder_answers(c: Control, hub: host_links.HostLinks, node: u64) -> bool {
 fn move_spent(c: Control, hub: host_links.HostLinks, row: PlaceRow) -> bool {
     let mut refused = false
     for permit in row.kernel.open_permits {
-        if refused_by(refusals_of(row), permit.target_node, permit.target_incarnation) {
+        if permit_refused(c, hub, row, permit) {
             refused = true
             continue
         }
@@ -1467,7 +1498,7 @@ pub fn move_refused(
     generation: u64,
     take why: String,
 ) -> Result[(), MoveError] waits {
-    let Some(mut row) = hot_row(c, place) else {
+    let Some(row) = hot_row(c, place) else {
         return Ok(())
     }
     let mut asked = false
@@ -1482,6 +1513,20 @@ pub fn move_refused(
         return Ok(())
     }
     string.truncate_fit(mut why, REFUSAL_BYTES)
+    keep_refusal(mut c, mut db, hub, place, take row, from, incarnation, take why)
+}
+
+fn keep_refusal(
+    mut c: Control,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    place: u64,
+    take row: PlaceRow,
+    from: u64,
+    incarnation: u64,
+    take why: String,
+) -> Result[(), MoveError] waits {
+    string.truncate_fit(mut why, platform.operator.PREPARE_WORDS_BYTES)
     list.push(
         mut c
             .move_log, "hirsel fleet control: place \(place) stays with node \(row.kernel.incumbent_node): \(why)\n",
@@ -1666,6 +1711,7 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
                         disposition: MovingOut(transfer(c, hub, r.kernel.open_permits[0])),
                         refusals: refusals_of(r),
                         waiting: None,
+                        preparing: place_preparing(c, place),
                     ),
                 )
             }
@@ -1685,6 +1731,7 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
                     disposition: MovingIn(t),
                     refusals: refusals_of(r),
                     waiting: None,
+                    preparing: place_preparing(c, place),
                 ),
             )
         }
@@ -1704,7 +1751,12 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
                 place,
                 disposition: OnNode,
                 refusals: take refusals,
-                waiting: drain_wait(c, place),
+                waiting: if map.contains(c.prepares, place) {
+                    None
+                } else {
+                    drain_wait(c, place)
+                },
+                preparing: place_preparing(c, place),
             ),
         )
     }
@@ -1748,6 +1800,9 @@ pub fn drain_status(c: Control, hub: host_links.HostLinks, node: u64) -> Option[
 fn no_place_can_leave(c: Control, hub: host_links.HostLinks, node: u64, places: List[u64]) -> bool {
     let mut refused = false
     for place in places {
+        if map.contains(c.prepares, place) {
+            return false
+        }
         let Some(Hot(entry)) = map.get(c.places, place) else {
             continue
         }
@@ -2230,6 +2285,7 @@ pub fn control_pump_at(
         }
     }
     let stamp_now = std.order.max(now, 1u64)
+    prepare_pump(mut c, d, mut db, mut hub, clock, now)?
     for place in ordered_hot_places(c, c.read_from) {
         let (
             row0,
@@ -2284,6 +2340,24 @@ pub fn control_pump_at(
                     continue
                 }
                 let Some(incarnation) = host_incarnation(c, m) else {
+                    continue
+                }
+                if target != row.kernel.incumbent_node
+                    && !prepare_admits(c, db, place, target, incarnation)? {
+                    if let Error(why) = prepare_start(mut c, mut db, hub, place, target) {
+                        if why == Storage {
+                            return Error(Storage)
+                        }
+                        keep_refusal(
+                            mut c,
+                            mut db,
+                            hub,
+                            place,
+                            clone(row),
+                            target,
+                            incarnation, "host \(target) takes no Places",
+                        )?
+                    }
                     continue
                 }
                 match fleet_kernel.move_kernel.request_permit(
@@ -2409,6 +2483,10 @@ pub fn control_message(
                 move_refused(mut c, mut db, hub, place, from, incarnation, generation, take why)?
             }
         },
+        PrepareReported(report) => {
+            prepare_answered(mut c, mut db, hub, from, incarnation, report)?
+        },
+        PreparedDropped(order) => prepare_dropped(mut c, mut db, from, incarnation, order)?,
         RouteSettled(peer, place, route_epoch, revoked) => {
             if route_member(hub, from, incarnation) {
                 route_settled(mut c, from, peer, place, route_epoch, revoked)
@@ -2423,6 +2501,8 @@ pub fn control_message(
             | live.Assign(..)
             | live.Assigned(..)
             | live.Move(..)
+            | live.Prepare(..)
+            | live.DropPrepared(..)
             | live.RegistrationAck(..)
             | live.FenceGenesis(..)
             | live.ErasedPlace(..)

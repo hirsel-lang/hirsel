@@ -1,0 +1,672 @@
+const PREPARE_RESEND_NS: u64 = 1000000000
+
+pub const PREPARE_IDLE_MS: u64 = 600000
+
+pub type Release: codec + key + send {
+    record: Inline[u8, 32],
+    activation: Option[u64]
+}
+
+/// What a Place runs. `attempt` is the highest Prepare attempt ever made for the Place, and the
+/// record of an open Prepare is always the current one.
+pub type ReleaseRow: codec + key + send {
+    current: Release,
+    previous: Option[Release],
+    attempt: u64,
+    preparing: Option[platform.operator.PrepareOrder]
+}
+
+/// A copy that a host may still hold and that no move will use.
+pub type PreparedDrop: codec + key + send {
+    record: Inline[u8, 32],
+    attempt: u64
+}
+
+/// Never stored: a restarted controller asks again and gives the host a full wait.
+type LivePrepare {
+    order: platform.operator.PrepareOrder,
+    state: Option[platform.operator.PrepareState],
+    advanced: bool,
+    progress_ns: u64,
+    sent_ns: u64
+}
+
+type LiveDrop {
+    drop: PreparedDrop,
+    sent_ns: u64
+}
+
+pub type PlacePreparing: codec + key + send {
+    node: u64,
+    incarnation: u64,
+    state: Option[platform.operator.PrepareState]
+}
+
+fn live_prepare(order: platform.operator.PrepareOrder) -> LivePrepare {
+    LivePrepare(order: clone(order), state: None, advanced: true, progress_ns: 0, sent_ns: 0)
+}
+
+fn prepares_open(mut c: Control, db: store.Db) -> Result[(), MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let mut rows = store.scan(reader, snap, c.tables.releases, Unbounded, Unbounded) ?=> |_| Storage
+    while let Some((place, row)) = store.next(reader, mut rows) ?=> |_| Storage {
+        if let Some(order) = view row.preparing {
+            map.insert(mut c.prepares, place, live_prepare(order))
+        }
+    }
+    let mut drops = store.scan(reader, snap, c.tables.prepared_drops, Unbounded, Unbounded)
+        ?=> |_| Storage
+    while let Some((at, drop)) = store.next(reader, mut drops) ?=> |_| Storage {
+        map.insert(mut c.drops, at, LiveDrop(drop: clone(drop), sent_ns: 0))
+    }
+    Ok(())
+}
+
+pub fn release_row(
+    c: Control,
+    db: store.Db,
+    place: u64,
+) -> Result[Option[ReleaseRow], MoveError] waits {
+    let reader = store.reader(db) ?=> |_| Storage
+    Ok(store.get(reader, store.snapshot(db), c.tables.releases, place) ?=> |_| Storage)
+}
+
+/// Commits the row, the drop of an earlier target and the end of the new target's own drop.
+fn commit_release(
+    mut c: Control,
+    mut db: store.Db,
+    place: u64,
+    row: ReleaseRow,
+    dropped: Option[(u64, PreparedDrop)],
+) -> Result[(), MoveError] waits {
+    let kept: Option[u64] = match view row.preparing {
+        Some(order) => Some(order.node),
+        None => None,
+    }
+    let env = (
+        store.copy_env(c.tables.removals),
+        store.copy_env(c.tables.releases),
+        store.copy_env(c.tables.prepared_drops),
+        place,
+        (clone(row), clone(dropped), kept),
+    )
+    let ran = store.run(
+        mut db,
+        None,
+        env,
+        fn(mut tx, e) -> Result[bool, store.Error] {
+            if option.is_some(store.fetch(tx, e.0, e.3)?) {
+                return Ok(false)
+            }
+            store.put(mut tx, e.1, e.3, clone(e.4.0))?
+            if let Some(node) = e.4.2 {
+                let _ = store.delete(mut tx, e.2, (e.3, node))?
+            }
+            if let Some((node, drop)) = e.4.1 {
+                store.put(mut tx, e.2, (e.3, node), clone(drop))?
+            }
+            Ok(true)
+        },
+    )
+        ?=> |_| Storage
+    let Committed(done) = ran else {
+        return Error(Storage)
+    }
+    if !done.value {
+        return Error(UnknownPlace)
+    }
+    let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
+    if let Some(node) = kept {
+        let _ = map.remove(mut c.drops, (place, node))
+    }
+    if let Some((node, drop)) = dropped {
+        map.insert(mut c.drops, (place, node), LiveDrop(drop: clone(drop), sent_ns: 0))
+    }
+    match view row.preparing {
+        Some(order) => {
+            let same = match map.get(c.prepares, place) {
+                Some(live) => live.order == order,
+                None => false,
+            }
+            if !same {
+                map.insert(mut c.prepares, place, live_prepare(order))
+            }
+        },
+        None => {
+            let _ = map.remove(mut c.prepares, place)
+        },
+    }
+    Ok(())
+}
+
+/// Makes `record` the Place's current release. An open Prepare starts again for it.
+pub fn release_record(
+    mut c: Control,
+    mut db: store.Db,
+    place: u64,
+    record: Inline[u8, 32],
+    activation: Option[u64],
+) -> Result[(), MoveError] waits {
+    let next = Release(record, activation)
+    let row = match release_row(c, db, place)? {
+        None => ReleaseRow(current: take next, previous: None, attempt: 0, preparing: None),
+        Some(
+            old,
+        ) if old.current.record
+            == record => ReleaseRow(
+            current: take next,
+            previous: clone(old.previous),
+            attempt: old.attempt,
+            preparing: clone(old.preparing),
+        ),
+        Some(old) => match view old.preparing {
+            None => ReleaseRow(
+                current: take next,
+                previous: Some(clone(old.current)),
+                attempt: old.attempt,
+                preparing: None,
+            ),
+            Some(
+                order,
+            ) => ReleaseRow(
+                current: take next,
+                previous: Some(clone(old.current)),
+                attempt: old.attempt + 1,
+                preparing: Some(platform.operator.PrepareOrder(
+                    place,
+                    node: order.node,
+                    incarnation: order.incarnation,
+                    record,
+                    attempt: old.attempt + 1,
+                )),
+            ),
+        },
+    }
+    commit_release(mut c, mut db, place, row, None)
+}
+
+/// Asks `target` to prepare the Place's current release and returns the attempt. An open Prepare
+/// for the same host goes on; one for another host is dropped.
+pub fn prepare_start(
+    mut c: Control,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    place: u64,
+    target: u64,
+) -> Result[u64, MoveError] waits {
+    let Some(m) = host_links.member(hub, target) else {
+        return Error(TargetNotServing)
+    }
+    if m.status != Serving {
+        return Error(TargetNotServing)
+    }
+    let Some(incarnation) = host_incarnation(c, m) else {
+        return Error(TargetUnhealthy)
+    }
+    if let Some(open) = map.get(c.prepares, place) {
+        if open.order.node == target && open.order.incarnation == incarnation {
+            return Ok(open.order.attempt)
+        }
+    }
+    let Some(row) = release_row(c, db, place)? else {
+        return Error(InvalidRequest)
+    }
+    if let Some(mut held) = live_place_row(c, db, place)? {
+        if held.kernel.incumbent_node == target {
+            return Error(Busy)
+        }
+        let refusals = refusals_of(held)
+        let mut kept: List[MoveRefusal] = list.new()
+        for r in refusals {
+            if r.node != target {
+                list.push(mut kept, clone(r))
+            }
+        }
+        if list.len(kept) != list.len(refusals) {
+            held.refused = Some(take kept)
+            save(mut c, mut db, place, take held, None)?
+        }
+    }
+    let attempt = row.attempt + 1
+    let dropped: Option[(u64, PreparedDrop)] = match view row.preparing {
+        Some(old) if old.node != target => Some((old.node, dropped_copy(old))),
+        None | Some(..) => None,
+    }
+    let next = ReleaseRow(
+        current: clone(row.current),
+        previous: clone(row.previous),
+        attempt,
+        preparing: Some(platform.operator.PrepareOrder(
+            place,
+            node: target,
+            incarnation,
+            record: row.current.record,
+            attempt,
+        )),
+    )
+    commit_release(mut c, mut db, place, next, dropped)?
+    Ok(attempt)
+}
+
+fn dropped_copy(order: platform.operator.PrepareOrder) -> PreparedDrop {
+    PreparedDrop(record: order.record, attempt: order.attempt)
+}
+
+/// Whether a Permit may name this host. A Place without a release row needs no Prepare.
+fn prepare_admits(
+    c: Control,
+    db: store.Db,
+    place: u64,
+    node: u64,
+    incarnation: u64,
+) -> Result[bool, MoveError] waits {
+    if let Some(open) = map.get(c.prepares, place) {
+        return Ok(
+            open.order.node == node
+                && open.order.incarnation == incarnation
+                && open.state == Some(PrepareReady),
+        )
+    }
+    Ok(option.is_none(release_row(c, db, place)?))
+}
+
+/// Ends the open Prepare. The host keeps its copy only when it now holds the Place.
+fn prepare_end(
+    mut c: Control,
+    mut db: store.Db,
+    place: u64,
+    drop: bool,
+) -> Result[(), MoveError] waits {
+    let Some(row) = release_row(c, db, place)? else {
+        let _ = map.remove(mut c.prepares, place)
+        return Ok(())
+    }
+    let dropped: Option[(u64, PreparedDrop)] = match view row.preparing {
+        Some(order) if drop => Some((order.node, dropped_copy(order))),
+        None | Some(..) => None,
+    }
+    let next = ReleaseRow(
+        current: clone(row.current),
+        previous: clone(row.previous),
+        attempt: row.attempt,
+        preparing: None,
+    )
+    commit_release(mut c, mut db, place, next, dropped)
+}
+
+fn prepare_done(mut c: Control, mut db: store.Db, place: u64) -> Result[(), MoveError] waits {
+    prepare_end(mut c, mut db, place, false)
+}
+
+/// Ends the open Prepare without a move and has the host remove its copy.
+pub fn prepare_drop(mut c: Control, mut db: store.Db, place: u64) -> Result[(), MoveError] waits {
+    prepare_end(mut c, mut db, place, true)
+}
+
+/// The refusal is stored before the Prepare ends: a controller that dies between the two finds
+/// the refused Prepare and ends it.
+fn prepare_refused(
+    mut c: Control,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    order: platform.operator.PrepareOrder,
+    take why: String,
+) -> Result[(), MoveError] waits {
+    if let Some(row) = live_place_row(c, db, order.place)? {
+        keep_refusal(
+            mut c,
+            mut db,
+            hub,
+            order.place,
+            clone(row),
+            order.node,
+            order.incarnation,
+            take why,
+        )?
+    } else {
+        list.push(
+            mut c
+                .move_log, "hirsel fleet control: node \(order.node) did not prepare place \(order.place): \(why)\n",
+        )
+    }
+    prepare_drop(mut c, mut db, order.place)
+}
+
+/// What a host's answer to a `PrepareAsk` says about the order. A busy host says nothing, and a
+/// host that denies the order has another incarnation or does not know the Fleet key yet.
+pub fn prepare_report(
+    order: platform.operator.PrepareOrder,
+    answer: Option[platform.operator.Answer],
+) -> Option[platform.operator.PrepareReport] {
+    if let Some(PrepareAnswer(Some(report))) = view answer {
+        return Some(clone(report))
+    }
+    if let Some(ErrorAnswer(class, words)) = view answer {
+        if let DeniedClass = class {
+            return None
+        }
+        if platform.operator.order_refusal_final(class) {
+            let mut said = clone(words)
+            string.truncate_fit(mut said, platform.operator.PREPARE_WORDS_BYTES)
+            return Some(platform.operator.PrepareReport(
+                order: clone(order),
+                state: PrepareRefused(HostRefused(take said)),
+            ))
+        }
+    }
+    None
+}
+
+pub fn prepare_answered(
+    mut c: Control,
+    mut db: store.Db,
+    hub: host_links.HostLinks,
+    from: u64,
+    incarnation: u64,
+    report: platform.operator.PrepareReport,
+) -> Result[(), MoveError] waits {
+    let place = report.order.place
+    let Some(open) = map.get(c.prepares, place) else {
+        return Ok(())
+    }
+    if open.order != report.order
+        || report.order.node != from
+        || report.order.incarnation != incarnation
+        || open.state == Some(PrepareReady) {
+        return Ok(())
+    }
+    let mut next = clone(open)
+    match view report.state {
+        PrepareRunning(_, count) => {
+            if let Some(PrepareRunning(_, seen)) = open.state {
+                if count <= seen {
+                    return Ok(())
+                }
+            }
+        },
+        PrepareReady => (),
+        PrepareRefused(why) => {
+            return prepare_refused(
+                mut c,
+                mut db,
+                hub,
+                clone(report.order),
+                platform.operator.prepare_why_words(why),
+            )
+        },
+    }
+    next.state = Some(clone(report.state))
+    next.advanced = true
+    map.insert(mut c.prepares, place, take next)
+    Ok(())
+}
+
+pub fn prepare_dropped(
+    mut c: Control,
+    mut db: store.Db,
+    from: u64,
+    incarnation: u64,
+    order: platform.operator.PrepareOrder,
+) -> Result[(), MoveError] waits {
+    let Some(held) = map.get(c.drops, (order.place, from)) else {
+        return Ok(())
+    }
+    if order.node != from
+        || order.incarnation != incarnation
+        || order.attempt != held.drop.attempt
+        || order.record != held.drop.record {
+        return Ok(())
+    }
+    forget_drop(mut c, mut db, (order.place, from))
+}
+
+fn forget_drop(mut c: Control, mut db: store.Db, at: (u64, u64)) -> Result[(), MoveError] waits {
+    let ran = store.run(
+        mut db,
+        None,
+        (store.copy_env(c.tables.prepared_drops), at),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            let _ = store.delete(mut tx, e.0, e.1)?
+            Ok(())
+        },
+    )
+        ?=> |_| Storage
+    let Committed(done) = ran else {
+        return Error(Storage)
+    }
+    let _ = store.durable(mut db, done.ticket) ?=> |_| Storage
+    let _ = map.remove(mut c.drops, at)
+    Ok(())
+}
+
+fn prepare_due(sent_ns: u64, now: u64) -> bool noalloc {
+    sent_ns == 0 || now < sent_ns || now - sent_ns >= PREPARE_RESEND_NS
+}
+
+/// Whether an open Permit of the Place names this host.
+fn permitted_to(row: PlaceRow, node: u64) -> bool {
+    for permit in row.kernel.open_permits {
+        if permit.target_node == node {
+            return true
+        }
+    }
+    false
+}
+
+pub fn prepare_pump(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    clock: Clock,
+    now: u64,
+) -> Result[(), MoveError] waits {
+    let mut places: List[u64] = list.new()
+    for (place, _) in c.prepares {
+        list.push(mut places, place)
+    }
+    std.list.sort_ordered(mut places)
+    for place in places {
+        prepare_step(mut c, d, mut db, mut hub, clock, now, place)?
+    }
+    let mut drops: List[(u64, u64)] = list.new()
+    for (at, _) in c.drops {
+        list.push(mut drops, at)
+    }
+    std.list.sort_ordered(mut drops)
+    for at in drops {
+        drop_step(mut c, d, mut db, mut hub, clock, now, at)?
+    }
+    Ok(())
+}
+
+fn prepare_step(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    clock: Clock,
+    now: u64,
+    place: u64,
+) -> Result[(), MoveError] waits {
+    let Some(found) = map.get(c.prepares, place) else {
+        return Ok(())
+    }
+    let mut open = clone(found)
+    let order = clone(open.order)
+    if open.advanced {
+        open.advanced = false
+        open.progress_ns = now
+        map.insert(mut c.prepares, place, clone(open))
+    }
+    let ready = open.state == Some(PrepareReady)
+    let limit = int.saturating_mul(c.admission_ms, 1000000)
+    if !ready && int.saturating_sub(now, open.progress_ns) >= limit {
+        let why = "it made no progress on preparing for \(c.admission_ms) ms"
+        return prepare_refused(mut c, mut db, hub, order, take why)
+    }
+    if !prepare_due(open.sent_ns, now) {
+        return Ok(())
+    }
+    open.sent_ns = std.order.max(now, 1u64)
+    map.insert(mut c.prepares, place, clone(open))
+    if let Some(row) = live_place_row(c, db, place)? {
+        if row.kernel.incumbent_node == order.node {
+            return prepare_done(mut c, mut db, place)
+        }
+        if !permitted_to(row, order.node)
+            && refused_by(refusals_of(row), order.node, order.incarnation) {
+            return prepare_drop(mut c, mut db, place)
+        }
+    }
+    let serving = match host_links.member(hub, order.node) {
+        Some(m) if m.status == Serving => Some(clone(m)),
+        None | Some(..) => None,
+    }
+    let Some(m) = serving else {
+        list.push(
+            mut c
+                .move_log, "hirsel fleet control: place \(place) is not prepared on node \(order.node): the host takes no Places\n",
+        )
+        return prepare_drop(mut c, mut db, place)
+    }
+    let Some(incarnation) = host_incarnation(c, m) else {
+        return Ok(())
+    }
+    if incarnation != order.incarnation {
+        let _ = prepare_start(mut c, mut db, hub, place, order.node)?
+        return Ok(())
+    }
+    if ready {
+        return Ok(())
+    }
+    let Some(take sig) = sign_bytes(d.signer, platform.operator.prepare_message(order)) else {
+        return Error(Storage)
+    }
+    if order.node == c.me {
+        let answer = ask_own_catalog(mut c, d, clock, PrepareAsk(clone(order), take sig))
+        if let Some(report) = prepare_report(order, answer) {
+            prepare_answered(mut c, mut db, hub, order.node, order.incarnation, report)?
+        }
+    } else if host_links.connected(hub, order.node) {
+        send(mut hub, order.node, 0, Prepare(take order, take sig))
+    }
+    Ok(())
+}
+
+fn drop_step(
+    mut c: Control,
+    d: Deliveries,
+    mut db: store.Db,
+    mut hub: host_links.HostLinks,
+    clock: Clock,
+    now: u64,
+    at: (u64, u64),
+) -> Result[(), MoveError] waits {
+    let Some(found) = map.get(c.drops, at) else {
+        return Ok(())
+    }
+    if !prepare_due(found.sent_ns, now) {
+        return Ok(())
+    }
+    let drop = clone(found.drop)
+    map.insert(mut c.drops, at, LiveDrop(drop: clone(drop), sent_ns: std.order.max(now, 1u64)))
+    let (place, node) = at
+    if let Some(row) = live_place_row(c, db, place)? {
+        if row.kernel.incumbent_node == node {
+            return forget_drop(mut c, mut db, at)
+        }
+        if permitted_to(row, node) {
+            return Ok(())
+        }
+    }
+    let present = match host_links.member(hub, node) {
+        Some(m) if m.status != Revoked => Some(clone(m)),
+        None | Some(..) => None,
+    }
+    let Some(m) = present else {
+        return forget_drop(mut c, mut db, at)
+    }
+    let Some(incarnation) = host_incarnation(c, m) else {
+        return Ok(())
+    }
+    let order = platform.operator.PrepareOrder(
+        place,
+        node,
+        incarnation,
+        record: drop.record,
+        attempt: drop.attempt,
+    )
+    let Some(take sig) = sign_bytes(d.signer, platform.operator.drop_prepared_message(order)) else {
+        return Error(Storage)
+    }
+    if node == c.me {
+        if let Some(
+            PrepareAnswer(None),
+        ) = ask_own_catalog(mut c, d, clock, DropPreparedAsk(clone(order), take sig)) {
+            prepare_dropped(mut c, mut db, node, incarnation, order)?
+        }
+    } else if host_links.connected(hub, node) {
+        send(mut hub, node, 0, DropPrepared(take order, take sig))
+    }
+    Ok(())
+}
+
+/// Part of the transaction that removes the Place.
+fn end_release(mut tx: store.Tx, tables: ControlTables, place: u64) -> Result[(), store.Error] {
+    if let Some(row) = store.fetch(tx, tables.releases, place)? {
+        if let Some(order) = view row.preparing {
+            store.put(mut tx, tables.prepared_drops, (place, order.node), dropped_copy(order))?
+        }
+        let _ = store.delete(mut tx, tables.releases, place)?
+    }
+    Ok(())
+}
+
+fn release_ended(mut c: Control, place: u64) {
+    if let Some(open) = map.remove(mut c.prepares, place) {
+        map.insert(
+            mut c.drops,
+            (place, open.order.node),
+            LiveDrop(drop: dropped_copy(open.order), sent_ns: 0),
+        )
+    }
+}
+
+fn prepares_due_ns(c: Control, now: u64) -> u64 {
+    let mut due = 18446744073709551615u64
+    for (_, open) in c.prepares {
+        due = std.order.min(due, prepare_wake_ns(open.sent_ns, now))
+    }
+    for (_, held) in c.drops {
+        due = std.order.min(due, prepare_wake_ns(held.sent_ns, now))
+    }
+    due
+}
+
+fn prepare_wake_ns(sent_ns: u64, now: u64) -> u64 noalloc {
+    if sent_ns == 0 {
+        now
+    } else {
+        int.saturating_add(sent_ns, PREPARE_RESEND_NS)
+    }
+}
+
+fn place_preparing(c: Control, place: u64) -> Option[PlacePreparing] {
+    let open = map.get(c.prepares, place)?
+    Some(PlacePreparing(
+        node: open.order.node,
+        incarnation: open.order.incarnation,
+        state: clone(open.state),
+    ))
+}
+
+pub fn preparing_words(p: PlacePreparing) -> String {
+    match view p.state {
+        None => "asked",
+        Some(PrepareRunning(step, _)) => platform.operator.prepare_step_words(step),
+        Some(PrepareReady) => "prepared",
+        Some(PrepareRefused(why)) => platform.operator.prepare_why_words(why),
+    }
+}

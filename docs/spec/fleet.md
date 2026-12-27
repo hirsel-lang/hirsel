@@ -548,6 +548,40 @@ move.
   host's own are answered with `ErrorAnswer(DeniedClass, words)`. The host changes nothing.
 - **Words.** Each text in a `PrepareWhy` is at most 512 bytes. It names what is missing and
   holds no secret value.
+- **The release row.** The controller keeps one row per Place in its Store: the current and
+  the previous release (record digest and activation), the highest attempt and the open
+  Prepare. The open Prepare always names the current release: recording a new release starts
+  a new attempt on the same host. The row goes in the transaction that removes the Place.
+- **No Permit before `PrepareReady`.** For a Place with a release row, a move, a co-move of a
+  unit and a recovery Permit to a host other than the holder need an open Prepare of the
+  current release that this incarnation of the target answered with `PrepareReady`. Without
+  it the move is refused as `NotPrepared` and nothing is written. A recovery starts the
+  Prepare itself and writes its Permit once the host is ready.
+- **Asking.** The controller commits the attempt before it sends the order, and sends it again
+  every second until the host is ready or refuses. It asks its own host's Catalog the same way.
+  The host's step and `PrepareReady` are not stored: a restarted controller sends the same
+  attempt again and the host answers its present state. A new incarnation of the target gets a
+  new attempt. An answer counts only when it names the open order and comes from that node and
+  incarnation.
+- **Giving up.** `host.operator.admission_ms` of the controller's own host bounds the time
+  without progress, never the whole Prepare. Only a higher count is progress. A controller
+  restart gives the host the whole time again. When the time is up, or the host refuses, the
+  Prepare ends and the reason is one of the Place's refusals ("Destination reservation and
+  phased drain"); the Place stays with its holder.
+- **Dropping.** Another target, a refusal, the time limit, a target that is no longer
+  `Serving` and the removal of the Place end a Prepare without a move. The same transaction
+  writes a drop row for `(Place, node)`. The controller sends `DropPrepared` for it every
+  second, signed for the host's current incarnation, until the host answers that nothing is
+  left, so a lost message or a controller restart leaves no copy behind. The row goes without
+  that answer only when the node is revoked, holds the Place, or gets a new Prepare of the
+  Place. While a Permit to the node is open the drop waits.
+
+Laws `fleet_permit_waits_for_the_prepared_release`,
+`fleet_prepare_outlives_controller_and_target_restarts`,
+`fleet_prepare_ends_only_without_progress`,
+`fleet_prepare_moves_on_to_the_controllers_own_host`,
+`fleet_retired_place_drops_its_prepared_copy` and
+`fleet_co_move_waits_for_every_prepared_place`.
 
 ### The three stale-open races
 
@@ -713,7 +747,8 @@ can request local founder placement, which also verifies its Catalog attestation
   with no destination stays on the draining node and the drain stays incomplete.
   A drain does not choose a host whose current incarnation has refused the Place. The refusal
   counts until the Place changes holder, that host restarts, or the operator drains the node
-  again or ends its drain. A Place keeps its last 8 refusals, each reason cut to 120 bytes.
+  again or ends its drain. A Place keeps its last 8 refusals. The reason of a refused move
+  is cut to 120 bytes and the reason of a refused Prepare to 512.
 - **New durable placement.** Intersect mandatory sites and approved targets with the
   existing admission, hard affinity, slot, dedicated core, network and Store requirements.
   A volatile observation can exclude an option but cannot grant a right. Keep explicit
@@ -885,6 +920,8 @@ can request local founder placement, which also verifies its Catalog attestation
     `fleet drain --wait` then exits 1 with the reasons.
   - Per Place, the refusals `(node, incarnation, reason)` and, when no move has started, why
     the controller could not start one.
+  - Per Place, the open Prepare: its node, incarnation and step. While one is open the Place
+    has a host to go to, so the drain is not `blocked`.
   - The controller `(node, incarnation)` that answered.
 - **Ending a drain.** The operator can end a drain. The controller commits the member back
   to `Serving`, so it is a destination again, and drops the drain's refusals and waits. A
