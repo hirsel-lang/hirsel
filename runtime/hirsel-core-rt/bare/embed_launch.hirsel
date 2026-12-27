@@ -252,3 +252,162 @@ fn prepare_embed(state: u64, cfg: u64, image: u64, transport: u64) -> i32 noallo
     release(scratch, a.count * 32)
     if t.fault == 7 { 7i32 } else if t.fault == 11 { 11i32 } else { status }
 }
+
+struct Guest {
+    root: u64, stack: u64, stopped: u64, pages: u64, mutex: u64, call: u64
+}
+struct GuestCall {
+    operation: u64, id: u64, data: u64, len: u64, result: u64, sequence: u64, status: i32
+}
+const guest: Inline[u64,6] = [0,0,0,0,0,0]
+
+@private_kernel
+fn embed_root() -> u64 noalloc {
+    let root = rt.atomic_load64(rt.global(guest), Acquire)
+    let ctx = rt.tls_get()
+    if root != 0 && ctx != 0 && (ctx & 1) == 0 && rt.borrow(Context, ctx).root == root { root } else { 0 }
+}
+
+@private_kernel
+fn track_payload(p: u64) noalloc {
+    let head = rt.global(guest) + rt.offset_of(Guest, pages)
+    let mutex = rt.global(guest) + rt.offset_of(Guest, mutex)
+    lock(mutex)
+    let next = rt.load64(head)
+    rt.store64(p, next)
+    rt.store64(p + 8, head)
+    rt.store64(p + 24, 1)
+    if next != 0 { rt.store64(next + 8, p) }
+    rt.store64(head, p)
+    unlock(mutex)
+}
+
+@private_kernel
+fn untrack_payload(p: u64) noalloc {
+    let mutex = rt.global(guest) + rt.offset_of(Guest, mutex)
+    lock(mutex)
+    let next = rt.load64(p)
+    let link = rt.load64(p + 8)
+    rt.store64(link, next)
+    if next != 0 { rt.store64(next + 8, link) }
+    unlock(mutex)
+}
+
+@private_kernel
+fn embed_stack(size: u64, guard: u64) -> u64 noalloc {
+    let stack = core_map(size)
+    if rt.sys_errno(stack) != 0 { 0 }
+    else if protect(stack, guard) != 0 {
+        unmap(stack, size)
+        0
+    } else { stack }
+}
+
+@private_kernel
+fn guest_stop() -> u64 noalloc {
+    rt.atomic_load64(rt.global(guest) + rt.offset_of(Guest, stopped), Acquire)
+}
+
+@private_kernel
+fn mark_stopped(reason: u64) -> u64 noalloc {
+    rt.atomic_cas64(rt.global(guest) + rt.offset_of(Guest, stopped), 0, reason, AcqRel)
+}
+
+@private_kernel
+fn abandon_guest(root: u64, reason: u64) noalloc {
+    let first = mark_stopped(reason)
+    let ctx = rt.tls_get()
+    let t = rt.borrow(Context, ctx).task
+    let abandoned = rt.stack_alloc(8, 8)
+    if t == 0 {
+        rt.switch_stack(abandoned, rt.borrow(Context, root).root_sp)
+    } else {
+        let task = rt.borrow_mut(Task, t)
+        task.state = 1
+        task.status = 1
+        rt.switch_stack(abandoned, rt.borrow(TaskQueue, queue(ctx)).return_sp)
+    }
+    stop(102)
+}
+
+@private_kernel
+fn enter_guest() noalloc {
+    let ctx = rt.tls_get()
+    let cx = rt.borrow(Context, ctx)
+    let g = rt.borrow(Guest, rt.global(guest))
+    let call = rt.borrow_mut(GuestCall, g.call)
+    let t = rt.borrow(Transport, rt.global(registry) + rt.offset_of(Registry, transport))
+    if call.operation == 0 {
+        let entry = rt.borrow(Body, ctx + rt.offset_of(Context, root_entry))
+        let out = rt.stack_alloc(24, 8)
+        rt.zero(out, 24)
+        let code = entry.run(ctx, cx.config, out)
+        if code == 0u8 && cx.causes == 0 && rt.load8(out) == 0 { call.status = 0i32 }
+    } else if call.operation == 1 {
+        call.status = t.dial(t.state, call.id, call.data, call.len)
+    } else if call.operation == 2 {
+        call.status = t.send(t.state, call.id, call.data, call.len, call.result, call.sequence)
+    } else if call.operation == 3 {
+        t.close(t.state, call.id)
+    } else {
+        t.stop(t.state)
+    }
+    rt.switch_stack(ctx + rt.offset_of(Context, root_out), cx.root_sp)
+    stop(102)
+}
+
+@private_kernel
+fn call_guest(op: u64, id: u64, data: u64, len: u64, result: u64, sequence: u64) -> i32 noalloc {
+    let g = rt.borrow_mut(Guest, rt.global(guest))
+    let ctx = g.root
+    let cx = rt.borrow(Context, ctx)
+    let call = GuestCall(operation: op, id: id, data: data, len: len, result: result, sequence: sequence, status: 2i32)
+    g.call = rt.ptr(call)
+    let sp = stack_frame(ctx, g.stack, cx.stack_reserve + 65536, enter_guest)
+    let old = rt.tls_get()
+    rt.tls_set(ctx)
+    rt.switch_stack(ctx + rt.offset_of(Context, root_sp), sp)
+    rt.tls_set(old)
+    g.call = 0
+    if guest_stop() != 0 { 8i32 } else { call.status }
+}
+
+@private_kernel
+fn start_guest(config: u64, entry: fn(u64,u64,u64) -> u8) -> u8 noalloc {
+    let g = rt.borrow_mut(Guest, rt.global(guest))
+    let ctx = hirsel_core_context_new(rt.load64(config))
+    let cx = rt.borrow_mut(Context, ctx)
+    cx.config = config
+    let body = rt.borrow_mut(Body, ctx + rt.offset_of(Context, root_entry))
+    body.run = entry
+    let started = hirsel_core_task_start(ctx)
+    let record = worker_report()
+    rt.atomic_store64(rt.global(guest), ctx, Release)
+    track_payload(cx.root_payer - 32)
+    let size = cx.stack_reserve + 65536
+    g.stack = embed_stack(size, 65536)
+    let mut code = 1u8
+    if g.stack == 0 { g.stopped = 1 }
+    else if started.ptr != 0 {
+        if call_guest(0, 0, 0, 0, 0, 0) == 0i32 { code = 0u8 }
+    }
+    code
+}
+
+@private_kernel
+fn drop_guest() noalloc {
+    let g = rt.borrow_mut(Guest, rt.global(guest))
+    if g.root != 0 {
+        let ctx = g.root
+        if g.stack != 0 { unmap(g.stack, rt.borrow(Context, ctx).stack_reserve + 65536) }
+        hirsel_core_context_free(ctx)
+        rt.atomic_store64(rt.global(guest), 0, Release)
+        while g.pages != 0 {
+            let p = g.pages
+            g.pages = rt.load64(p)
+            unmap(p, rt.load64(p + 16))
+        }
+        g.stopped = 0
+        g.stack = 0
+    }
+}

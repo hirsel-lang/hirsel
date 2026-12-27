@@ -7,7 +7,7 @@ enum image { ECHO, ARGS, DIRECTORIES };
 void install_image(enum image image, uint8_t fingerprint[32]);
 extern unsigned launches, stops, opens, closes, send_attempts;
 extern int refuse_launch, allocate_send;
-extern uint64_t last_sequence;
+extern uint64_t last_sequence, guest_bytes;
 void hold_send(void);
 void await_send(void);
 void release_send(void);

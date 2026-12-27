@@ -158,7 +158,29 @@ static void directories(void) {
     assert(!close(root) && !rmdir(scratch));
 }
 
+static void guest_memory(void) {
+    install_image(ECHO, fp);
+    cfg.inputs = NULL;
+    struct rlimit original;
+    assert(!getrlimit(RLIMIT_AS, &original));
+    const size_t sizes[] = {224, 225, 4096, 16384};
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        guest_bytes = sizes[i];
+        hirsel_runtime rt = {99};
+        assert(hirsel_embed_v4_start(&cfg, &rt, &report) == HIRSEL_REFUSED);
+        assert(!setrlimit(RLIMIT_AS, &original));
+        assert(!rt.generation && report.len == 10 && !memcmp(reason, "HostMemory", 10));
+        assert_idle();
+        guest_bytes = 0;
+        assert(!hirsel_embed_v4_start(&cfg, &rt, &report));
+        assert(!hirsel_embed_v4_stop(rt, &report));
+        assert_idle();
+    }
+    cfg.inputs = &inputs;
+}
+
 int main(void) {
+    guest_memory();
     memory();
     directories();
     puts("embed allocation refusal, retry and directory isolation passed");

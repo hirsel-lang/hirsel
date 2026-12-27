@@ -6,10 +6,21 @@
 #include <pthread.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 
 unsigned launches, stops, opens, closes, send_attempts;
 int refuse_launch, allocate_send;
-uint64_t last_sequence;
+uint64_t last_sequence, guest_bytes;
+static HirselCoreContext *root;
+
+static void allocate_guest(void) {
+    struct rlimit denied;
+    assert(!getrlimit(RLIMIT_AS, &denied));
+    denied.rlim_cur = 0;
+    assert(!setrlimit(RLIMIT_AS, &denied));
+    (void)hirsel_core_alloc(root, NULL, guest_bytes, 8, guest_bytes, false, 0);
+    assert(!"refused guest allocation returned");
+}
 static enum image current;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
@@ -122,6 +133,8 @@ static uint8_t enter(HirselCoreContext *ctx, const HirselCoreProcessConfig *cfg,
         assert(arg && arg->len == 4097 && arg->data[0] == 'x' && arg->data[4096] == 'x');
     }
     *(HirselEmbedTransport *)cfg->state = (HirselEmbedTransport){FRAME, &current, dial, respond, hangup, stop};
+    root = ctx;
+    if (guest_bytes) allocate_guest();
     if (refuse_launch) {
         out->kind = 2;
         out->exit = 1;
