@@ -2,7 +2,8 @@
 // union. Block arguments are assigned in parallel. The last place stands
 // for the caller-provided destination, never a local.
 // Loans hold one interned row handle per borrower. Only the state being
-// stepped carries the function's row table; stored inputs leave it empty.
+// stepped carries the function's row table; stored inputs leave it empty and
+// keep the lists with an entry per value or borrower as pages.
 type Flow {
     access: Bytes,
     loans: List[u32],
@@ -109,11 +110,196 @@ fn has_result_anchors(sig: SignatureRow, also: u8) -> bool {
 // incoming state is released and only the live frontier stays charged.
 type Worklist {
     function: u64,
-    incoming: List[Option[Flow]],
+    incoming: List[Option[Held]],
+    base: Base,
+    pages: LoanRows,
     queued: Bytes,
     settled: Bytes,
     cost: u64,
     link_work: u64,
+}
+
+// A stored input: its `access`, `consumed`, `anchors` and `loans`, in that
+// order, as handles of interned pages, and everything else as it was.
+type Held {
+    pages: List[u32],
+    rest: Flow,
+}
+
+// The input being stepped. Most pages of a state it sends are still equal to
+// these, so only the others are read. The pages of each part begin where the
+// ones before it end.
+type Base {
+    pages: List[u32],
+    access: Bytes,
+    consumed: Bytes,
+    anchors: List[u64],
+    loans: List[u32],
+    consumed_at: u64,
+    anchors_at: u64,
+    loans_at: u64,
+}
+
+const PAGE_BYTES: u64 = 256
+
+const PAGE_WORDS: u64 = 32
+
+const PAGE_LOANS: u64 = 64
+
+fn page_count(n: u64, page: u64) -> u64 {
+    (n + page - 1) / page
+}
+
+fn page_same(base: Base, state: Flow, k: u64) -> bool {
+    if k < base.consumed_at {
+        let at = k * PAGE_BYTES
+        return list.compare_bytes(
+            list.slice(base.access, at, at + PAGE_BYTES),
+            list.slice(state.access, at, at + PAGE_BYTES),
+        )
+            == Equal
+    }
+    if k < base.anchors_at {
+        let at = (k - base.consumed_at) * PAGE_BYTES
+        return list.compare_bytes(
+            list.slice(base.consumed, at, at + PAGE_BYTES),
+            list.slice(state.consumed, at, at + PAGE_BYTES),
+        )
+            == Equal
+    }
+    if k < base.loans_at {
+        if list.is_empty(state.anchors) {
+            return base.pages[k] == 0
+        }
+        let at = (k - base.anchors_at) * PAGE_WORDS
+        for i in at .. at + PAGE_WORDS {
+            if base.anchors[i] != state.anchors[i] {
+                return false
+            }
+        }
+        return true
+    }
+    let at = (k - base.loans_at) * PAGE_LOANS
+    for i in at .. at + PAGE_LOANS {
+        if base.loans[i] != state.loans[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn page_word(base: Base, state: Flow, k: u64, i: u64) -> u64 {
+    if k < base.consumed_at {
+        return list.word_le(state.access, k * PAGE_BYTES + i * 8)
+    }
+    if k < base.anchors_at {
+        return list.word_le(state.consumed, (k - base.consumed_at) * PAGE_BYTES + i * 8)
+    }
+    if k < base.loans_at {
+        return if list.is_empty(state.anchors) {
+            0
+        } else {
+            state.anchors[(k - base.anchors_at) * PAGE_WORDS + i]
+        }
+    }
+    let at = (k - base.loans_at) * PAGE_LOANS + i * 2
+    let low: u64 = int.widen(state.loans[at])
+    let high: u64 = int.widen(state.loans[at + 1])
+    low | (high << 32)
+}
+
+// The pages of a state no block holds yet.
+fn hold_pages(base: Base, mut pages: LoanRows, state: Flow) -> List[u32] {
+    let mut held = clone(base.pages)
+    for k in 0u64 .. list.len(held) {
+        if page_same(base, state, k) {
+            continue
+        }
+        for i in 0u64 .. PAGE_WORDS {
+            pages.scratch[i] = page_word(base, state, k, i)
+        }
+        held[k] = intern(mut pages)
+    }
+    take held
+}
+
+// Joins the pages of a state into the ones a block holds.
+fn join_pages(
+    base: Base,
+    mut pages: LoanRows,
+    mut held: List[u32],
+    mut state: Flow,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    let mut changed = false
+    for k in 0u64 .. list.len(held) {
+        if held[k] == base.pages[k] && page_same(base, state, k) {
+            continue
+        }
+        let at: u64 = int.widen(held[k]) * PAGE_WORDS
+        let mut grew = false
+        for i in 0u64 .. PAGE_WORDS {
+            let old = pages.words[at + i]
+            let new = page_word(base, state, k, i)
+            let both = if k < base.loans_at || old == new {
+                old | new
+            } else {
+                let low = or_rows(mut state.rows, int.truncate(old), int.truncate(new))
+                let high = or_rows(mut state.rows, int.truncate(old >> 32), int.truncate(new >> 32))
+                let wide: u64 = int.widen(high)
+                int.widen(low) | (wide << 32)
+            }
+            pages.scratch[i] = both
+            if both != old {
+                grew = true
+            }
+        }
+        if grew {
+            settle_rows(mut state.rows, mut d)?
+            settle_rows(mut pages, mut d)?
+            held[k] = intern(mut pages)
+            settle_rows(mut pages, mut d)?
+            settle_rows(mut state.rows, mut d)?
+            changed = true
+        }
+    }
+    Ok(changed)
+}
+
+// Makes a stored input the one being stepped.
+fn load_pages(mut base: Base, pages: LoanRows, held: List[u32]) {
+    for k in 0u64 .. list.len(held) {
+        if held[k] == base.pages[k] {
+            continue
+        }
+        base.pages[k] = held[k]
+        let from: u64 = int.widen(held[k]) * PAGE_WORDS
+        for i in 0u64 .. PAGE_WORDS {
+            let word = pages.words[from + i]
+            if k < base.consumed_at {
+                list.set_word_le(mut base.access, k * PAGE_BYTES + i * 8, word)
+            } else if k < base.anchors_at {
+                let at = (k - base.consumed_at) * PAGE_BYTES
+                list.set_word_le(mut base.consumed, at + i * 8, word)
+            } else if k < base.loans_at {
+                base.anchors[(k - base.anchors_at) * PAGE_WORDS + i] = word
+            } else {
+                let at = (k - base.loans_at) * PAGE_LOANS + i * 2
+                base.loans[at] = int.truncate(word)
+                base.loans[at + 1] = int.truncate(word >> 32)
+            }
+        }
+    }
+}
+
+// The anchors of the input being stepped: none until a slot has one.
+fn base_anchors(base: Base) -> List[u64] {
+    for k in base.anchors_at .. base.loans_at {
+        if base.pages[k] != 0 {
+            return clone(base.anchors)
+        }
+    }
+    list.new()
 }
 
 fn filled(n: u64, x: u8) -> Bytes {
@@ -181,16 +367,26 @@ fn no_flow() -> Flow {
 
 // A copy of a state without the row table.
 fn copy_flow(state: Flow) -> Flow {
+    let mut next = copy_rest(state)
+    next.access = clone(state.access)
+    next.loans = clone(state.loans)
+    next.consumed = clone(state.consumed)
+    next.anchors = clone(state.anchors)
+    take next
+}
+
+// A copy of what a stored input does not keep as pages.
+fn copy_rest(state: Flow) -> Flow {
     Flow(
         unrelated: clone(state.unrelated),
-        access: clone(state.access),
-        loans: clone(state.loans),
+        access: list.new(),
+        loans: list.new(),
         rows: no_rows(),
         slots: clone(state.slots),
         derived: clone(state.derived),
         active: clone(state.active),
-        consumed: clone(state.consumed),
-        anchors: clone(state.anchors),
+        consumed: list.new(),
+        anchors: list.new(),
         guards: clone(state.guards),
         bindings: clone(state.bindings),
         stale_reads: clone(state.stale_reads),
@@ -230,13 +426,14 @@ fn last_arm(mut now: Flow, places: bool, guarded: bool, params: bool) -> Flow {
 }
 
 // Joins a state into what `target` already holds. A first input is only
-// charged here: the caller stores it, by copy or by move.
+// charged here: the caller stores the pages returned for it with the rest,
+// by copy or by move.
 fn join_flow(
     mut work: Worklist,
     target: u64,
     mut state: Flow,
     mut d: Debit,
-) -> Result[bool, AdmissionError] {
+) -> Result[Option[List[u32]], AdmissionError] {
     if work.settled[target] != 0 {
         return Error(noncanonical(
             "f\(work.function): b\(target) is reached again after it settled",
@@ -244,73 +441,63 @@ fn join_flow(
     }
     settle_rows(mut state.rows, mut d)?
     let mut changed = false
-    if let Some(mut acc) = work.incoming[target] {
-        if union_bits(mut acc.slots, state.slots) {
+    settle_rows(mut work.pages, mut d)?
+    if let Some(mut held) = work.incoming[target] {
+        if join_pages(work.base, mut work.pages, mut held.pages, mut state, mut d)? {
             changed = true
         }
-        if union_anchors(mut acc.anchors, state.anchors) {
+        if union_bits(mut held.rest.slots, state.slots) {
             changed = true
         }
-        if union_bits(mut acc.derived, state.derived) {
+        if union_bits(mut held.rest.derived, state.derived) {
             changed = true
         }
-        if union_bits(mut acc.active, state.active) {
+        if union_bits(mut held.rest.active, state.active) {
             changed = true
         }
-        if union_bits(mut acc.consumed, state.consumed) {
+        if union_bits(mut held.rest.guards, state.guards) {
             changed = true
         }
-        if acc.loans != state.loans {
-            for i in 0u64 .. list.len(acc.loans) {
-                let id = or_rows(mut state.rows, acc.loans[i], state.loans[i])
-                if id != acc.loans[i] {
-                    acc.loans[i] = id
-                    changed = true
-                }
-            }
-        }
-        if union_bits(mut acc.access, state.access) {
+        if union_bits(mut held.rest.bindings, state.bindings) {
             changed = true
         }
-        if union_bits(mut acc.guards, state.guards) {
+        if union_bits(mut held.rest.stale_reads, state.stale_reads) {
             changed = true
         }
-        if union_bits(mut acc.bindings, state.bindings) {
+        if union_bits(mut held.rest.stale_pointers, state.stale_pointers) {
             changed = true
         }
-        if union_bits(mut acc.stale_reads, state.stale_reads) {
+        if union_bits(mut held.rest.unrelated, state.unrelated) {
             changed = true
         }
-        if union_bits(mut acc.stale_pointers, state.stale_pointers) {
+        let shares = held.rest.link_count + list.len(held.rest.lent)
+        if union_value_links(mut held.rest, state) {
             changed = true
         }
-        if union_bits(mut acc.unrelated, state.unrelated) {
+        if meet_lent(mut held.rest.lent, state.lent) {
             changed = true
         }
-        let shares = acc.link_count + list.len(acc.lent)
-        if union_value_links(mut acc, state) {
-            changed = true
-        }
-        if meet_lent(mut acc.lent, state.lent) {
-            changed = true
-        }
-        charge(mut d, (acc.link_count + list.len(acc.lent) - shares) * 8)?
-        if acc.link_count > MAX_LINKS || list.len(acc.lent) > MAX_LINKS {
+        charge(mut d, (held.rest.link_count + list.len(held.rest.lent) - shares) * 8)?
+        if held.rest.link_count > MAX_LINKS || list.len(held.rest.lent) > MAX_LINKS {
             return Error(too_shared())
         }
-        if union_given(mut acc.given, state.given) {
+        if union_given(mut held.rest.given, state.given) {
             changed = true
         }
     } else {
         charge(mut d, work.cost + (state.link_count + list.len(state.lent)) * 8)?
         settle_rows(mut state.rows, mut d)?
+        settle_rows(mut work.pages, mut d)?
+        let pages = hold_pages(work.base, mut work.pages, state)
+        settle_rows(mut work.pages, mut d)?
+        settle_rows(mut state.rows, mut d)?
         work.queued[target] = 1
-        return Ok(false)
+        return Ok(Some(take pages))
     }
     if changed {
         work.queued[target] = 1
     }
-    Ok(true)
+    Ok(None)
 }
 
 fn send_flow(
@@ -319,8 +506,8 @@ fn send_flow(
     mut state: Flow,
     mut d: Debit,
 ) -> Result[(), AdmissionError] {
-    if !join_flow(mut work, target, mut state, mut d)? {
-        work.incoming[target] = Some(copy_flow(state))
+    if let Some(take pages) = join_flow(mut work, target, mut state, mut d)? {
+        work.incoming[target] = Some(Held(pages: take pages, rest: copy_rest(state)))
     }
     Ok(())
 }
@@ -336,8 +523,12 @@ fn send_last(
     let mut last = take state
     let sent = join_flow(mut work, target, mut last, mut d)
     rows = replace(mut last.rows, no_rows())
-    if !sent? {
-        work.incoming[target] = Some(take last)
+    if let Some(take pages) = sent? {
+        last.access = list.new()
+        last.loans = list.new()
+        last.consumed = list.new()
+        last.anchors = list.new()
+        work.incoming[target] = Some(Held(pages: take pages, rest: take last))
     }
     Ok(())
 }
@@ -345,10 +536,12 @@ fn send_last(
 // The flow successors of each block: every block a step or terminator
 // can send to. Components come out entry first, each marked when it can
 // send to itself. Members run in control-flow order, so a loop settles in
-// few rounds, or by index.
+// few rounds, or by index. Every way around a loop crosses a joined block,
+// one that more than one block sends to.
 type Components {
     groups: List[List[u64]],
     loops: Bytes,
+    joined: Bytes,
 }
 
 fn push_target(mut out: List[u64], target: u64, mut d: Debit) -> Result[(), AdmissionError] {
@@ -364,7 +557,7 @@ fn block_components(
 ) -> Result[Components, AdmissionError] {
     let count = list.len(b.blocks)
     let held = d.decoded
-    charge(mut d, int.saturating_mul(count + 1, 41))?
+    charge(mut d, int.saturating_mul(count + 1, 50))?
     let mut first: List[u64] = list.with_capacity(count + 1)
     let mut next: List[u64] = list.new()
     for block in b.blocks {
@@ -394,6 +587,23 @@ fn block_components(
     // Iterative Tarjan from the entry, walking successors last first so
     // fail targets settle early. Unreached blocks never hold a state.
     let unset = 0xffffffffffffffffu64
+    let mut joined = filled(count, 0)
+    let mut sender: List[u64] = list.with_capacity(count)
+    list.fill(mut sender, count, unset)
+    if count > 0 {
+        // The caller sends to the entry.
+        sender[0] = count
+    }
+    for u in 0u64 .. count {
+        for k in first[u] .. first[u + 1] {
+            let v = next[k]
+            if sender[v] == unset {
+                sender[v] = u
+            } else if sender[v] != u {
+                joined[v] = 1
+            }
+        }
+    }
     let mut index: List[u64] = list.with_capacity(count)
     list.fill(mut index, count, unset)
     let mut low = zeros(count)
@@ -401,7 +611,7 @@ fn block_components(
     let mut stack: List[u64] = list.with_capacity(count)
     let mut at: List[u64] = list.with_capacity(count)
     let mut cursor: List[u64] = list.with_capacity(count)
-    let mut found = Components(groups: list.new(), loops: list.new())
+    let mut found = Components(groups: list.new(), loops: list.new(), joined: take joined)
     let mut members = 0u64
     let mut left = count
     if count > 0 {
@@ -486,7 +696,7 @@ fn block_components(
     charge(
         mut d,
         int.saturating_add(
-            int.saturating_mul(members, 8),
+            int.saturating_add(count, int.saturating_mul(members, 8)),
             int.saturating_mul(list.len(found.groups), 25),
         ),
     )?
@@ -579,8 +789,15 @@ fn defined_uses(b: LocalBody, f: u64, by_index: bool, mut d: Debit) -> Result[()
                     continue
                 }
                 u.queued[bi] = 0
-                again = components.loops[g] != 0
-                let Some(mut state) = clone(u.words[bi]) else {
+                let repeats = components.loops[g] != 0
+                again = repeats
+                let input = if repeats && components.joined[bi] != 0 {
+                    clone(u.words[bi])
+                } else {
+                    d.decoded -= cost
+                    replace(mut u.words[bi], None)
+                }
+                let Some(mut state) = take input else {
                     continue
                 }
                 defined_block(b, f, bi, mut state, mut u, mut d)?
@@ -730,22 +947,10 @@ fn clear_slots(mut bits: List[u64], base: u64, width: u64) {
     }
 }
 
-// The state charge always includes the full matrix. Until the first
-// direct anchor, an empty vector represents all zero words.
-fn union_anchors(mut dest: List[u64], src: List[u64]) -> bool {
-    if list.is_empty(src) {
-        return false
-    }
-    if !list.is_empty(dest) {
-        return union_words(mut dest, src)
-    }
-    for word in src {
-        if word != 0 {
-            dest = clone(src)
-            return true
-        }
-    }
-    false
+// The words of the anchors of a state, in whole pages. Until the first direct
+// anchor, an empty vector represents all zero words.
+fn anchor_space(n: u64) -> u64 {
+    int.saturating_mul(page_count(slot_words(n, n), PAGE_WORDS), PAGE_WORDS)
 }
 
 fn join_origins(mut o: List[u64], n: u64, to: u64, from: u64) -> bool {
@@ -1061,7 +1266,7 @@ fn keep_from(
         while let Some(s) = next_slot(o, from, n, mut sources) {
             if !carried {
                 if list.is_empty(now.anchors) {
-                    now.anchors = zeros(slot_words(n, n))
+                    now.anchors = zeros(anchor_space(n))
                 }
                 insert_slot(mut now.anchors, k * width, s)
             }
@@ -1898,7 +2103,7 @@ fn ordered_flow(
             break
         }
     }
-    let access = initial_access(raw, m, b, p, sig, mut d)?
+    let mut access = initial_access(raw, m, b, p, sig, mut d)?
     let handle_bytes = int.saturating_mul(p.loan_count, 4)
     let guard_bytes = list.len(dg.guard_slots)
         + list.len(dg.binding_slots)
@@ -1906,7 +2111,7 @@ fn ordered_flow(
         + dg.loaded.count
     // Status per slot and the anchor words.
     // Loan rows are charged per cell once, when the row table stores them.
-    let anchor_words = slot_words(n, n)
+    let anchor_words = anchor_space(n)
     let link_words = (list.len(dg.names.tracked) + 63) / 64
     let state_bytes = int.saturating_add(
         int.saturating_add(n, int.saturating_mul(anchor_words + link_words, 8)),
@@ -1924,10 +2129,23 @@ fn ordered_flow(
         + list.len(dg.names.tracked)
         + list.len(b.values)
     let cost = int.saturating_add(int.saturating_add(state_bytes, fixed), list.len(access))
-    // The entry state, the active state and an edge copy. Each further
-    // incoming state is charged when it is created and refunded once
-    // its component settles. initial_access charged one permission vector.
-    charge(mut d, int.saturating_mul(cost, 3) - list.len(access))?
+    // The entry state, its base, the active state and an edge copy. Each
+    // further incoming state is charged when it is created and refunded once
+    // its component settles, except its pages, which stay until the end.
+    // initial_access charged one permission vector.
+    let access_pages = page_count(list.len(access), PAGE_BYTES)
+    let value_pages = page_count(list.len(b.values), PAGE_BYTES)
+    let loan_pages = page_count(p.loan_count, PAGE_LOANS)
+    let anchor_pages = anchor_words / PAGE_WORDS
+    let page_total = access_pages + value_pages + anchor_pages + loan_pages
+    charge(
+        mut d,
+        int.saturating_add(int.saturating_mul(cost, 4), 4 * 4 * PAGE_BYTES) - list.len(access),
+    )?
+    let paged = list.len(access) + list.len(b.values) + handle_bytes + anchor_words * 8
+    let held_cost = cost - paged + page_total * 4
+    let access_gap = access_pages * PAGE_BYTES - list.len(access)
+    list.fill(mut access, access_gap, 0u8)
     let components = block_components(b, by_index, mut d)?
     let o = local_origins(b, sig, components, n, mut d)?
     let mut rows = if p.loan_count == 0 {
@@ -1935,14 +2153,14 @@ fn ordered_flow(
     } else {
         new_rows(p.cols + 1, mut d)?
     }
-    let mut handles: List[u32] = list.with_capacity(p.loan_count)
-    list.fill(mut handles, p.loan_count, 0u32)
+    let mut handles: List[u32] = list.with_capacity(loan_pages * PAGE_LOANS)
+    list.fill(mut handles, loan_pages * PAGE_LOANS, 0u32)
     let mut initial = Flow(
         unrelated: filled(origins, 1),
         access: take access,
         loans: take handles,
         rows: no_rows(),
-        consumed: filled(list.len(b.values), 0),
+        consumed: filled(value_pages * PAGE_BYTES, 0),
         slots: filled(n, 0),
         derived: filled(list.len(dg.names.tracked), 0),
         active: filled(list.len(dg.borrows), 0),
@@ -1978,15 +2196,35 @@ fn ordered_flow(
     let mut work = Worklist(
         function: f,
         incoming: list.with_capacity(count),
+        base: Base(
+            pages: list.with_capacity(page_total),
+            access: filled(access_pages * PAGE_BYTES, 0),
+            consumed: filled(value_pages * PAGE_BYTES, 0),
+            anchors: zeros(anchor_words),
+            loans: list.with_capacity(loan_pages * PAGE_LOANS),
+            consumed_at: access_pages,
+            anchors_at: access_pages + value_pages,
+            loans_at: page_total - loan_pages,
+        ),
+        pages: new_rows(PAGE_WORDS * 10, mut d)?,
         queued: filled(count, 0),
         settled: filled(count, 0),
-        cost: cost,
+        cost: held_cost,
         link_work: 0,
     )
     for _ in 0u64 .. count {
         list.push(mut work.incoming, None)
     }
-    work.incoming[0] = Some(take initial)
+    // Page zero is the empty one.
+    list.fill(mut work.base.pages, page_total, 0u32)
+    list.fill(mut work.base.loans, loan_pages * PAGE_LOANS, 0u32)
+    settle_rows(mut work.pages, mut d)?
+    let entry = hold_pages(work.base, mut work.pages, initial)
+    settle_rows(mut work.pages, mut d)?
+    initial.access = list.new()
+    initial.loans = list.new()
+    initial.consumed = list.new()
+    work.incoming[0] = Some(Held(pages: take entry, rest: take initial))
     work.queued[0] = 1
     for g in 0u64 .. list.len(components.groups) {
         let group = view components.groups[g]
@@ -2000,19 +2238,26 @@ fn ordered_flow(
                 }
                 work.queued[bi] = 0
                 again = repeats
-                // Only a block that can feed itself needs its input again.
-                let input = if repeats {
+                // Only a joined block in a loop needs its input again. Any other
+                // gets a new one whenever the block before it runs again.
+                let keeps = repeats && components.joined[bi] != 0
+                let input = if keeps {
                     clone(work.incoming[bi])
                 } else {
                     replace(mut work.incoming[bi], None)
                 }
-                let Some(take start) = take input else {
+                let Some(Held(pages: take pages, rest: take start)) = take input else {
                     return Error(noncanonical_in(m, f, "b\(bi) has no incoming state"))
                 }
-                if !repeats {
-                    d.decoded -= cost + (start.link_count + list.len(start.lent)) * 8
+                if !keeps {
+                    d.decoded -= held_cost + (start.link_count + list.len(start.lent)) * 8
                 }
+                load_pages(mut work.base, work.pages, pages)
                 let mut now = take start
+                now.access = clone(work.base.access)
+                now.loans = clone(work.base.loans)
+                now.consumed = clone(work.base.consumed)
+                now.anchors = base_anchors(work.base)
                 now.rows = replace(mut rows, no_rows())
                 settle_rows(mut now.rows, mut d)?
                 let block = view b.blocks[bi]
@@ -2049,7 +2294,7 @@ fn ordered_flow(
         for bi in group {
             work.settled[bi] = 1
             if let Some(take old) = replace(mut work.incoming[bi], None) {
-                d.decoded -= cost + (old.link_count + list.len(old.lent)) * 8
+                d.decoded -= held_cost + (old.rest.link_count + list.len(old.rest.lent)) * 8
             }
         }
     }
