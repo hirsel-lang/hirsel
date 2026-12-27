@@ -111,9 +111,12 @@ def find_hirsel_seed(root: Path = ROOT) -> Path:
 
 
 def _runtime_driver(root: Path, cli: Path, work: Path) -> list[str]:
-    tools = work.relative_to(root) / "runtime-tools"
+    # Runtime package builds must be outside the checkout workspace. Hirsel rejects
+    # temporary packages inside root/hirsel.hdata when they are not workspace members.
+    work = work.resolve()
+    tools = work / "runtime-tools"
     build = subprocess.run(["make", "-sf", "runtime/tests/Makefile", f"OUT={tools}"], cwd=root,
-                           env=dict(os.environ, HIRSEL=str(cli)), capture_output=True, text=True)
+                           env=dict(os.environ, HIRSEL=str(cli), TMPDIR=str(work)), capture_output=True, text=True)
     if build.returncode:
         raise Refused(f"runtime driver build failed: {build.stderr.strip()}")
     return [str(tools / "host"), str(tools / "driver")]
@@ -195,13 +198,16 @@ def _staged_exec_runtime(kit: Path) -> tuple[bytes, bytes] | None:
 
 def build_tasks_shell(cli: Path, root: Path = ROOT) -> bytes:
     """Link the Linux x86-64 Sim shell for this checkout's Tasks ABI with `cli`."""
-    with tempfile.TemporaryDirectory(dir=root, prefix=".tasks-shell-") as work:
-        runtime = _runtime_driver(root, cli, Path(work))
-        proc = subprocess.run([*runtime, "direct", "runtime", str(Path(work) / "runtime-tools/rt-build"),
-                               work, str(cli)], cwd=root, capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(dir=root.resolve().parent, prefix=".tasks-shell-") as work:
+        work_path = Path(work).resolve()
+        runtime = _runtime_driver(root, cli, work_path)
+        proc = subprocess.run([*runtime, "direct", "runtime", str(work_path / "runtime-tools/rt-build"),
+                               str(work_path), str(cli)], cwd=root,
+                              env=dict(os.environ, HIRSEL=str(cli), TMPDIR=str(work_path)),
+                              capture_output=True, text=True)
         if proc.returncode:
             raise Refused(f"Tasks shell build failed: {proc.stderr.strip()}")
-        return _read_regular_nofollow(Path(work) / "sim.shell", max_bytes=64 << 20)
+        return _read_regular_nofollow(work_path / "sim.shell", max_bytes=64 << 20)
 
 
 def build_direct_shells(cli: Path, root: Path = ROOT) -> tuple[bytes, tuple[bytes, bytes]]:
@@ -209,9 +215,9 @@ def build_direct_shells(cli: Path, root: Path = ROOT) -> tuple[bytes, tuple[byte
 
     The helper links against this checkout's Linux x86-64 runtime archive, as the kit builder installs it."""
     (root / "target").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root / "target", prefix=".direct-shells-") as work:
-        out = Path(work)
-        env = dict(os.environ, HIRSEL=str(cli))
+    with tempfile.TemporaryDirectory(dir=root.resolve().parent, prefix=".direct-shells-") as work:
+        out = Path(work).resolve()
+        env = dict(os.environ, HIRSEL=str(cli), TMPDIR=str(out))
 
         def step(what: str, argv: list[str], *, cwd: Path = root, stdout=subprocess.PIPE) -> bytes:
             proc = subprocess.run(argv, cwd=cwd, env=env, stdout=stdout, stderr=subprocess.PIPE)
@@ -221,15 +227,15 @@ def build_direct_shells(cli: Path, root: Path = ROOT) -> tuple[bytes, tuple[byte
 
         runtime = _runtime_driver(root, cli, out)
         step("Tasks shell build", [*runtime, "direct", "runtime", str(out / "runtime-tools/rt-build"),
-                                   work, str(cli)])
+                                   str(out), str(cli)])
         tasks = _read_regular_nofollow(out / "sim.shell", max_bytes=64 << 20)
         exec_shell = _read_regular_nofollow(out / "exec.shell", max_bytes=64 << 20)
         listed = step("runtime input listing", [*runtime, "inputs", "runtime", "linux-x86_64", "ordinary"])
         with open(out / "libhirsel_rt_linux_x86_64.a", "wb") as archive:
-            step("runtime archive build", [str(out / "rt-build"), "--runtime-build", "--target=linux-x86_64",
+            step("runtime archive build", [str(out / "runtime-tools/rt-build"), "--runtime-build", "--target=linux-x86_64",
                                            "--emit=archive", *listed.decode().splitlines()],
-                 cwd=root / "runtime", stdout=archive)
-        step("Exec helper build", [*runtime, "exec-helper", "runtime", str(out / "rt-build"), work,
+                     cwd=root / "runtime", stdout=archive)
+        step("Exec helper build", [*runtime, "exec-helper", "runtime", str(out / "runtime-tools/rt-build"), str(out),
                                    str(out / "helpers"), ""])
         helper = _read_regular_nofollow(out / "helpers/linux-x86_64/hirsel-exec-helper", max_bytes=64 << 20)
         return tasks, (exec_shell, helper)
@@ -245,14 +251,16 @@ def _compiler_digest(cli: Path) -> str:
 
 def build_variant_shell(cli: Path, root: Path, variant: str) -> bytes:
     (root / "target").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root / "target", prefix=f".{variant}-shell-") as work:
-        runtime = _runtime_driver(root, cli, Path(work))
-        proc = subprocess.run([*runtime, "direct", "runtime", str(Path(work) / "runtime-tools/rt-build"),
-                               work, str(cli), "x86_64", f"--{variant}"], cwd=root,
-                              env=dict(os.environ, HIRSEL=str(cli)), capture_output=True, text=True)
+    with tempfile.TemporaryDirectory(dir=root.resolve().parent, prefix=f".{variant}-shell-") as work:
+        work_path = Path(work).resolve()
+        runtime = _runtime_driver(root, cli, work_path)
+        proc = subprocess.run([*runtime, "direct", "runtime", str(work_path / "runtime-tools/rt-build"),
+                               str(work_path), str(cli), "x86_64", f"--{variant}"], cwd=root,
+                              env=dict(os.environ, HIRSEL=str(cli), TMPDIR=str(work_path)),
+                              capture_output=True, text=True)
         if proc.returncode:
             raise Refused(f"{variant} shell build failed: {proc.stderr.strip()}")
-        return _read_regular_nofollow(Path(work) / "sim.shell", max_bytes=64 << 20)
+        return _read_regular_nofollow(work_path / "sim.shell", max_bytes=64 << 20)
 
 
 def _variant_shell(kit: Path, variant: str) -> bytes:
@@ -266,14 +274,16 @@ def _variant_shell(kit: Path, variant: str) -> bytes:
 def build_launcher_shell(cli: Path, root: Path = ROOT) -> bytes:
     """Link the Linux x86-64 launcher shell from this checkout's runtime with `cli`."""
     (root / "target").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=root / "target", prefix=".launcher-shell-") as work:
-        runtime = _runtime_driver(root, cli, Path(work))
-        proc = subprocess.run([*runtime, "launcher", "runtime", str(Path(work) / "runtime-tools/rt-build"),
-                               "linux-x86_64", work], cwd=root, env=dict(os.environ, HIRSEL=str(cli)),
+    with tempfile.TemporaryDirectory(dir=root.resolve().parent, prefix=".launcher-shell-") as work:
+        work_path = Path(work).resolve()
+        runtime = _runtime_driver(root, cli, work_path)
+        proc = subprocess.run([*runtime, "launcher", "runtime", str(work_path / "runtime-tools/rt-build"),
+                               "linux-x86_64", str(work_path)], cwd=root,
+                              env=dict(os.environ, HIRSEL=str(cli), TMPDIR=str(work_path)),
                               capture_output=True, text=True)
         if proc.returncode:
             raise Refused(f"launcher shell build failed: {proc.stderr.strip()}")
-        return _read_regular_nofollow(Path(work) / "linux-x86_64", max_bytes=64 << 20)
+        return _read_regular_nofollow(work_path / "linux-x86_64", max_bytes=64 << 20)
 
 
 def _tree_files(root: Path, trees: tuple[str, ...]) -> Iterator[tuple[bytes, bytes]]:
