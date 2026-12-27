@@ -1,0 +1,538 @@
+// "HIRSEL_HANDOVER="
+const handover_key: Inline[u64, 3] = [0x485f4c4553524948, 0x3d5245564f444e41, 0x0]
+
+// ":18:0" and ":18:1"
+const handover_serving: Inline[u64, 1] = [0x303a38313a]
+
+const handover_claimant: Inline[u64, 1] = [0x313a38313a]
+
+// ".hirsel_launch"
+const handover_section: Inline[u64, 2] = [0x5f6c65737269682e, 0x68636e75616c]
+
+// "{\"handover\":["
+const handover_field: Inline[u64, 2] = [0x766f646e6168227b, 0x5b3a227265]
+
+// A workload's private handover stream and the frames in progress on it.
+//
+// host-run relays whole frames and holds the descriptors that come with them.
+// The launcher reads the frames, decides every transfer and names a held
+// descriptor by its number here.
+type HandoverChannel {
+    socket: u64,
+    received: u64,
+    right: u64,
+    size: u64,
+    sent: u64,
+    passed: u64,
+    input: Inline[u8, 131076],
+    output: Inline[u8, 131076],
+}
+
+@private_kernel
+fn handover_frame() -> u64 noalloc {
+    131076
+}
+
+// Held descriptors, one byte for each number.
+@private_kernel
+fn shelf_size() -> u64 noalloc {
+    1048576
+}
+
+@private_kernel
+fn shelf_open(s: u64) -> bool noalloc {
+    let session = rt.borrow_mut(ServingSession, s)
+    if session.shelf == 0 {
+        let shelf = mapped(shelf_size())
+        if !bad(shelf) {
+            session.shelf = shelf
+        }
+    }
+    session.shelf != 0
+}
+
+@private_kernel
+fn shelf_holds(s: u64, fd: u64) -> bool noalloc {
+    let shelf = rt.borrow(ServingSession, s).shelf
+    shelf != 0 && fd != 0 && fd < shelf_size() && rt.load8(shelf + fd) != 0
+}
+
+@private_kernel
+fn shelf_drop(s: u64, fd: u64) -> bool noalloc {
+    if shelf_holds(s, fd) {
+        rt.store8(rt.borrow(ServingSession, s).shelf + fd, 0)
+        close_fd(fd)
+        true
+    } else {
+        false
+    }
+}
+
+@private_kernel
+fn shelf_close(s: u64) noalloc {
+    let session = rt.borrow_mut(ServingSession, s)
+    if session.shelf != 0 {
+        let mut fd = 1
+        while fd < shelf_size() {
+            let dropped = shelf_drop(s, fd)
+            fd = fd + 1
+        }
+        let freed = rt.syscall(11, session.shelf, shelf_size())
+        session.shelf = 0
+    }
+}
+
+// How many more descriptors this process may open.
+@private_kernel
+fn descriptor_room() -> u64 noalloc {
+    let limit = rt.stack_alloc(bytes[ServingLimits], 8)
+    let data = rt.stack_alloc(4096, 8)
+    // The process link is not a path `directory` may follow.
+    let only = if rt.linux_arm64() == 1 {
+        0x4000
+    } else {
+        0x10000
+    }
+    let fd = rt.syscall(257, 0 - 100, rt.global(own_descriptors), 0x80000 | only, 0)
+    if bad(fd) {
+        0
+    } else {
+        let mut open = 0
+        let mut ok = rt.syscall(302, 0, 7, 0, limit) == 0
+        let mut more = ok
+        while more {
+            let n = rt.syscall(217, fd, data, 4096)
+            more = n != 0 && !bad(n)
+            ok = !bad(n)
+            let mut at = 0
+            while more && at < n {
+                open = open + 1
+                at = at + rt.load16(data + at + rt.offset_of(ServingDirent, length))
+            }
+        }
+        close_fd(fd)
+        let soft = rt.borrow(ServingLimits, limit).soft
+        let cap = if soft < shelf_size() {
+            soft
+        } else {
+            shelf_size()
+        }
+        if ok && open < cap {
+            cap - open
+        } else {
+            0
+        }
+    }
+}
+
+// "/proc/self/fd"
+const own_descriptors: Inline[u64, 2] = [0x65732f636f72702f, 0x64662f666c]
+
+// The wire and layout versions a dedicated image was built with, or 0.
+// The services record follows the section's 8-byte allowance.
+@private_kernel
+fn launch_versions(at: u64, n: u64) -> u64 noalloc {
+    if n < 24 || !equal(at + 8, rt.global(handover_field), 13) {
+        0
+    } else {
+        let end = at + n
+        let first = at + 21
+        let mut comma = first
+        while comma < end && rt.load8(comma) != 44 {
+            comma = comma + 1
+        }
+        let second = comma + 1
+        let mut last = second
+        while last < end && rt.load8(last) != 44 {
+            last = last + 1
+        }
+        if last >= end {
+            0
+        } else {
+            number(first, comma, 0xffff) | (number(second, last, 0xffff) << 16)
+        }
+    }
+}
+
+@private_kernel
+fn image_handover(session_dir: u64, record: u64) -> u64 noalloc {
+    let name = rt.stack_alloc(72, 8)
+    let stat = rt.stack_alloc(bytes[ServingStat], 8)
+    hex_text(name, record + rt.offset_of(AssemblyRecord, image), 32)
+    let fd = object_fd(session_dir, rt.global(image_dir), name)
+    let mut versions = 0
+    if !bad(fd) {
+        let known = rt.syscall(332, fd, rt.global(one) + 1, 4096, 0x7ff, stat) == 0
+        let n = rt.borrow(ServingStat, stat).size
+        let image = if known && n >= 64 {
+            rt.syscall(9, 0, n, 1, 2, fd, 0)
+        } else {
+            0 - 1
+        }
+        close_fd(fd)
+        if !bad(image) {
+            let elf = rt.borrow(ServingElf, image)
+            let off = elf.sections
+            let count = rt.u64(elf.section_count)
+            let names = rt.u64(elf.names)
+            if rt.load32(image) == 0x464c457f
+                && rt.u64(elf.section_size) == bytes[ServingSection]
+                && names < count
+                && image_range(n, off, count * bytes[ServingSection]) {
+                let table = image + off
+                let strings = rt.borrow(ServingSection, table + names * bytes[ServingSection])
+                let start = strings.offset
+                let size = strings.size
+                let mut i = 0
+                while versions == 0 && image_range(n, start, size) && i < count {
+                    let section = rt.borrow(ServingSection, table + i * bytes[ServingSection])
+                    let label = rt.u64(section.name)
+                    if section.kind == 1u32
+                        && image_range(n, section.offset, section.size)
+                        && image_range(size, label, 15)
+                        && equal(image + start + label, rt.global(handover_section), 15) {
+                        versions = launch_versions(image + section.offset, section.size)
+                    }
+                    i = i + 1
+                }
+            }
+            let freed = rt.syscall(11, image, n)
+        }
+    }
+    versions
+}
+
+// Give a starting workload its end of a new stream on descriptor 18.
+@private_kernel
+fn offer_channel(
+    s: u64,
+    pair: u64,
+    table: u64,
+    env: u64,
+    text: u64,
+    claimant: bool,
+) -> u64 noalloc {
+    let area = mapped(bytes[HandoverChannel])
+    if bad(area) {
+        0
+    } else if !shelf_open(s) || rt.syscall(53, 1, 0x80001, 0, pair) != 0 {
+        let freed = rt.syscall(11, area, bytes[HandoverChannel])
+        0
+    } else {
+        let mode = if claimant {
+            rt.global(handover_claimant)
+        } else {
+            rt.global(handover_serving)
+        }
+        designation(text, rt.global(handover_key), mode)
+        append_word(env, text)
+        rt.store32(
+            table + rt.offset_of(ServingDescriptors, fd18),
+            rt.u64(rt.borrow(ServingPair, pair).second),
+        )
+        let channel = rt.borrow_mut(HandoverChannel, area)
+        channel.socket = rt.u64(rt.borrow(ServingPair, pair).first)
+        area
+    }
+}
+
+@private_kernel
+fn channel_open(area: u64) -> bool noalloc {
+    area != 0 && rt.borrow(HandoverChannel, area).socket != 0
+}
+
+@private_kernel
+fn channel_close(area: u64) noalloc {
+    let channel = rt.borrow_mut(HandoverChannel, area)
+    if channel.socket != 0 {
+        close_fd(channel.socket)
+        channel.socket = 0
+    }
+    if channel.right != 0 {
+        close_fd(channel.right)
+        channel.right = 0
+    }
+    channel.received = 0
+    channel.size = 0
+}
+
+@private_kernel
+fn channel_free(area: u64) noalloc {
+    if area != 0 {
+        channel_close(area)
+        let freed = rt.syscall(11, area, bytes[HandoverChannel])
+    }
+}
+
+@private_kernel
+fn node_channel(node: u64) -> u64 noalloc {
+    rt.borrow(CustodyNode, node).handover
+}
+
+@private_kernel
+fn channel_of(s: u64, op: u64) -> u64 noalloc {
+    let count = rt.borrow(ServingSession, s).count
+    let mut i = 0
+    let mut area = 0
+    while area == 0 && i < count {
+        let node = node_at(s, i)
+        if node_channel(node) != 0 && node_has_op(node, op) {
+            area = node_channel(node)
+        }
+        i = i + 1
+    }
+    area
+}
+
+// Keep the one descriptor a frame's first byte may bring. Anything else is a violation.
+@private_kernel
+fn take_right(area: u64, message: u64, first: bool) -> bool noalloc {
+    let channel = rt.borrow_mut(HandoverChannel, area)
+    let got = rt.borrow(ServingMessage, message)
+    let count = got.count
+    let rights = message + rt.offset_of(ServingMessage, descriptors)
+    if count == 0 {
+        (rt.u64(got.flags) & 8) == 0
+    } else if first
+        && count == 1
+        && (rt.u64(got.flags) & 8) == 0
+        && rt.load32(rights) < shelf_size() {
+        channel.right = rt.load32(rights)
+        true
+    } else {
+        let mut i = 0
+        while i < count {
+            close_fd(rt.load32(rights + i * bytes[u32]))
+            i = i + 1
+        }
+        false
+    }
+}
+
+type ChannelStep = ChannelIdle | ChannelFrame(u64) | ChannelGone
+
+// Read until one whole frame is held, the stream has no more, or it breaks the framing.
+@private_kernel
+fn channel_read(area: u64) -> ChannelStep noalloc {
+    let message = rt.stack_alloc(bytes[ServingMessage], 8)
+    let channel = rt.borrow_mut(HandoverChannel, area)
+    let input = area + rt.offset_of(HandoverChannel, input)
+    let mut step = ChannelIdle
+    let mut more = true
+    while more {
+        let got = channel.received
+        let whole = if got < 4 {
+            4
+        } else {
+            4 + rt.load32(input)
+        }
+        if whole > handover_frame() || (got >= 4 && whole < 7) {
+            step = ChannelGone
+            more = false
+        } else if got >= 4 && got == whole {
+            step = ChannelFrame(whole)
+            more = false
+        } else {
+            let n = hirsel_core_host_receive(channel.socket, input + got, whole - got, message)
+            if n == 0 - 11 {
+                more = false
+            } else if n != 0 - 4 {
+                if n == 0 || bad(n) || !take_right(area, message, got == 0) {
+                    step = ChannelGone
+                    more = false
+                } else {
+                    channel.received = got + n
+                }
+            }
+        }
+    }
+    step
+}
+
+// Report one frame. Its descriptor goes on the shelf first, so the launcher owns it.
+@private_kernel
+fn channel_report(s: u64, area: u64, op: u64, n: u64) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let channel = rt.borrow_mut(HandoverChannel, area)
+    let head = rt.stack_alloc(bytes[CustodyFrame], 8)
+    let right = channel.right
+    let room = if right == 0 {
+        descriptor_room()
+    } else {
+        rt.store8(session.shelf + right, 1)
+        0
+    }
+    channel.right = 0
+    channel.received = 0
+    rt.store32(head + rt.offset_of(CustodyFrame, kind), 10)
+    rt.store32(head + rt.offset_of(CustodyFrame, length), n)
+    rt.store64(head + rt.offset_of(CustodyFrame, op), op)
+    rt.store64(head + rt.offset_of(CustodyFrame, a), right)
+    rt.store64(head + rt.offset_of(CustodyFrame, b), room)
+    send_all(session.stream, head, bytes[CustodyFrame])
+        && send_all(session.stream, area + rt.offset_of(HandoverChannel, input), n)
+}
+
+@private_kernel
+fn stream_writable(fd: u64) -> bool noalloc {
+    fd != 0 && wait_event(fd, 4, 0)
+}
+
+// Relay what the workload has sent. A live one waits while the launcher's stream is
+// full, so its frames never block custody. An ended one is read to the end.
+@private_kernel
+fn channel_drain(s: u64, area: u64, op: u64, ended: bool) -> bool noalloc {
+    let stream = rt.borrow(ServingSession, s).stream
+    let mut ok = true
+    let mut more = channel_open(area)
+    while ok && more && (ended || stream_writable(stream)) {
+        match channel_read(area) {
+            ChannelIdle => {
+                more = false
+            },
+            ChannelFrame(n) => {
+                ok = channel_report(s, area, op, n)
+            },
+            ChannelGone => {
+                channel_close(area)
+                more = false
+                ok = ended || custody_reply(s, 12, op, 0, 0)
+            },
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn channel_write(s: u64, area: u64, op: u64) -> bool noalloc {
+    let message = rt.stack_alloc(bytes[ServingMessage], 8)
+    let right = rt.stack_alloc(8, 8)
+    let channel = rt.borrow_mut(HandoverChannel, area)
+    let output = area + rt.offset_of(HandoverChannel, output)
+    let mut ok = true
+    let mut more = channel.size != 0
+    rt.store64(right, channel.passed)
+    while more {
+        let at = channel.sent
+        let count = if at == 0 && channel.passed != 0 {
+            1
+        } else {
+            0
+        }
+        let n = hirsel_core_host_send(
+            channel.socket,
+            output + at,
+            channel.size - at,
+            right,
+            count,
+            message,
+        )
+        if n == 0 - 11 {
+            more = false
+        } else if n != 0 - 4 {
+            if n == 0 || bad(n) {
+                channel_close(area)
+                more = false
+                ok = custody_reply(s, 12, op, 0, 0)
+            } else {
+                channel.sent = at + n
+                if at + n == channel.size {
+                    channel.size = 0
+                    more = false
+                    ok = custody_reply(s, 11, op, 0, 0)
+                }
+            }
+        }
+    }
+    ok
+}
+
+// One frame at a time for each workload. A closed stream has already been reported.
+@private_kernel
+fn channel_send(s: u64, op: u64, fd: u64, body: u64, n: u64) -> bool noalloc {
+    let area = channel_of(s, op)
+    if fd != 0 && !shelf_holds(s, fd) {
+        false
+    } else if !channel_open(area) {
+        true
+    } else {
+        let channel = rt.borrow_mut(HandoverChannel, area)
+        if channel.size != 0 {
+            false
+        } else {
+            rt.copy(area + rt.offset_of(HandoverChannel, output), body, n)
+            channel.size = n
+            channel.sent = 0
+            channel.passed = fd
+            channel_write(s, area, op)
+        }
+    }
+}
+
+@private_kernel
+fn channel_end(s: u64, op: u64) noalloc {
+    let area = channel_of(s, op)
+    if area != 0 {
+        channel_close(area)
+    }
+}
+
+@private_kernel
+fn watch_channels(s: u64, poll: u64, count: u64, readable: bool) noalloc {
+    let mut i = 0
+    while i < count {
+        let area = node_channel(node_at(s, i))
+        if channel_open(area) {
+            let channel = rt.borrow(HandoverChannel, area)
+            let input = if readable {
+                1
+            } else {
+                0
+            }
+            let output = if channel.size != 0 {
+                4
+            } else {
+                0
+            }
+            serving_watch(poll, i, channel.socket, input | output)
+        } else {
+            serving_watch(poll, i, 0xffffffff, 0)
+        }
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn any_channel(s: u64, count: u64) -> bool noalloc {
+    let mut i = 0
+    let mut found = false
+    while !found && i < count {
+        found = channel_open(node_channel(node_at(s, i)))
+        i = i + 1
+    }
+    found
+}
+
+@private_kernel
+fn relay_channels(s: u64, poll: u64, count: u64) -> bool noalloc {
+    let mut i = 0
+    let mut ok = true
+    while ok && i < count {
+        let node = node_at(s, i)
+        let area = node_channel(node)
+        let events = serving_events(poll, i)
+        if events != 0 && channel_open(area) {
+            ok = match rt.borrow(CustodyNode, node).role {
+                Dedicated(op) => {
+                    ((events & 4) == 0 || channel_write(s, area, op))
+                        && ((events & 0xfffb) == 0 || channel_drain(s, area, op, false))
+                },
+                Assembly(_) => false,
+                Janitor(_) => false,
+                PackedWorker(_) => false,
+            }
+        }
+        i = i + 1
+    }
+    ok
+}
