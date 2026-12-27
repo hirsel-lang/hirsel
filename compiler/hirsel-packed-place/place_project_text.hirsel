@@ -181,24 +181,165 @@ fn retain_code(
 
 type Text {
     bytes: Bytes,
+    // Where each reached member starts. Members that share code start at the same place.
+    starts: List[u32],
+    // One for each stored member.
     spans: List[hirsel_mod.NamedSpan],
     imports: List[u32],
     relocs: DedicatedTextRelocs,
+}
+
+type Referent: plain = CallOf(u32) | AddressOf(u32) | SlotAt(u32) | DataAt(u32)
+
+type Reference: plain {
+    field: u32,
+    to: Referent,
+}
+
+// What each member refers to: `rows[ends[i - 1] .. ends[i]]` for member `i`.
+type References {
+    rows: List[Reference],
+    ends: List[u64],
+}
+
+fn first_reference(refs: References, i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else {
+        refs.ends[i - 1]
+    }
+}
+
+fn references(
+    pages: List[Page],
+    reached: List[Reached],
+    ids: Map[Hash, u32],
+    mut pool: Constants,
+) -> Result[References, String] {
+    let mut out = References(rows: [], ends: list.with_capacity(list.len(reached)))
+    for r in reached {
+        let mut offsets: Map[u32, u32] = map.new()
+        for (key, item) in r.data {
+            let offset = data_offset(ids, reached, r, item, mut pool)?
+            map.insert(mut offsets, key, offset)
+        }
+        for j in r.code.first .. r.code.end {
+            let p = view pages[r.code.page].patches[j]
+            let to = match p.target {
+                Local(k) => CallOf(k),
+                Direct(key) => CallOf(index_of(ids, r.name, key)?),
+                Address(key) => AddressOf(external_index(ids, pool.native, r.name, key)?),
+                Slot(row) => SlotAt(row),
+                Pool(k) => {
+                    let Some(offset) = map.get(offsets, k) else {
+                        return Error("missing data reference")
+                    }
+                    DataAt(offset)
+                },
+            }
+            if let CallOf(k) | AddressOf(k) = to {
+                if int.widen(k) >= list.len(reached) {
+                    return Error("missing packed member")
+                }
+            }
+            list.push(mut out.rows, Reference(field: p.field, to: to))
+        }
+        list.push(mut out.ends, list.len(out.rows))
+    }
+    Ok(take out)
+}
+
+// For each member, the first one with the same code. Members begin together when their bytes and
+// constants are the same, and part while the members they refer to are apart, so members that
+// call each other in a cycle can share too. A member in `kept` shares with none.
+fn shared_code(
+    pages: List[Page],
+    reached: List[Reached],
+    refs: References,
+    kept: Map[u32, bool],
+) -> List[u32] {
+    let mut first: List[u32] = list.with_capacity(list.len(reached))
+    let mut known: Map[Hash, u32] = map.new()
+    for i in 0u64 .. list.len(reached) {
+        let own: u32 = int.narrow(i)
+        if option.is_some(map.get(kept, own)) {
+            list.push(mut first, own)
+            continue
+        }
+        let code = view reached[i].code
+        let mut constants: Bytes = []
+        for j in first_reference(refs, i) .. refs.ends[i] {
+            let row = refs.rows[j]
+            let (kind, value): (u32, u32) = match row.to {
+                CallOf(_) => (0, 0),
+                AddressOf(_) => (1, 0),
+                SlotAt(k) => (2, k),
+                DataAt(k) => (3, k),
+            }
+            for word in [row.field, kind, value] {
+                list.put_word_le(mut constants, word)
+            }
+        }
+        let mut state = hirsel_mod.framed(b"hirsel.direct.shared-code.v1")
+        add_part(mut state, list.slice(pages[code.page].text, code.start, code.start + code.length))
+        add_part(mut state, constants)
+        let key = std.sha256.finish(state)
+        if let Some(same) = map.get(known, key) {
+            list.push(mut first, same)
+        } else {
+            map.insert(mut known, key, own)
+            list.push(mut first, own)
+        }
+    }
+    loop {
+        let mut next: List[u32] = list.with_capacity(list.len(first))
+        let mut groups: Map[Bytes, u32] = map.new()
+        let mut parted = false
+        for i in 0u64 .. list.len(first) {
+            let mut key: Bytes = []
+            list.put_word_le(mut key, first[i])
+            for j in first_reference(refs, i) .. refs.ends[i] {
+                if let CallOf(k) | AddressOf(k) = refs.rows[j].to {
+                    list.put_word_le(mut key, first[int.widen(k)])
+                }
+            }
+            if let Some(same) = map.get(groups, key) {
+                list.push(mut next, same)
+            } else {
+                parted = parted || first[i] != int.narrow(i)
+                map.insert(mut groups, take key, int.narrow(i))
+                list.push(mut next, int.narrow(i))
+            }
+        }
+        first = take next
+        if !parted {
+            return take first
+        }
+    }
 }
 
 fn packed_text(
     pages: List[Page],
     reached: List[Reached],
     ids: Map[Hash, u32],
+    kept: Map[u32, bool],
     mut pool: Constants,
     packed: bool,
     arm: bool,
 ) -> Result[Text, String] {
-    let mut spans: List[hirsel_mod.NamedSpan] = list.with_capacity(list.len(reached))
+    let refs = references(pages, reached, ids, mut pool)?
+    let first = shared_code(pages, reached, refs, kept)
+    let mut starts: List[u32] = list.with_capacity(list.len(reached))
+    let mut spans: List[hirsel_mod.NamedSpan] = []
     let mut size = 0u64
     let cell: u64 = int.widen(ALIGN)
-    for r in reached {
-        let n = r.code.length
+    for i in 0u64 .. list.len(reached) {
+        if first[i] != int.narrow(i) {
+            let start = starts[int.widen(first[i])]
+            list.push(mut starts, start)
+            continue
+        }
+        let n = reached[i].code.length
         let start = size
         size += (n + cell - 1) & ~(cell - 1)
         if size > hcompiler.layout.LIMIT {
@@ -209,12 +350,13 @@ fn packed_text(
                 hcompiler.layout.Full,
             ))
         }
+        list.push(mut starts, int.narrow(start))
         list.push(
             mut spans,
             hirsel_mod.NamedSpan(
                 start: int.narrow(start),
                 length: int.narrow(n),
-                name: clone(string.as_bytes(r.name)),
+                name: clone(string.as_bytes(reached[i].name)),
             ),
         )
     }
@@ -224,27 +366,26 @@ fn packed_text(
     let mut arm_relocs: List[ArmTextReloc] = []
     let mut seen: Map[u32, bool] = map.new()
     for i in 0u64 .. list.len(reached) {
-        let r = view reached[i]
-        let c = view r.code
-        let page = view pages[c.page]
-        let start: u64 = int.widen(spans[i].start)
-        list.copy_from_slice(mut text, start, list.slice(page.text, c.start, c.start + c.length))
-        let mut offsets: Map[u32, u32] = map.new()
-        for (key, item) in r.data {
-            let offset = data_offset(ids, reached, r, item, mut pool)?
-            map.insert(mut offsets, key, offset)
+        if first[i] != int.narrow(i) {
+            continue
         }
-        for j in c.first .. c.end {
-            let p = view page.patches[j]
-            let site = start + int.widen(p.field)
-            let target = match p.target {
-                Local(k) => k,
-                Direct(key) => index_of(ids, r.name, key)?,
-                Address(key) => external_index(ids, pool.native, r.name, key)?,
-                Slot(row) => {
-                    if option.is_none(map.get(seen, row)) {
-                        map.insert(mut seen, row, true)
-                        list.push(mut sites, hcompiler.layout.SlotSite(field: site, row: row))
+        let c = view reached[i].code
+        let start: u64 = int.widen(starts[i])
+        list.copy_from_slice(
+            mut text,
+            start,
+            list.slice(pages[c.page].text, c.start, c.start + c.length),
+        )
+        for j in first_reference(refs, i) .. refs.ends[i] {
+            let row = refs.rows[j]
+            let site = start + int.widen(row.field)
+            let (target, address) = match row.to {
+                CallOf(k) => (k, false),
+                AddressOf(k) => (k, true),
+                SlotAt(k) => {
+                    if option.is_none(map.get(seen, k)) {
+                        map.insert(mut seen, k, true)
+                        list.push(mut sites, hcompiler.layout.SlotSite(field: site, row: k))
                     }
                     data_field(
                         mut text,
@@ -252,14 +393,11 @@ fn packed_text(
                         mut arm_relocs,
                         arm,
                         site,
-                        8 * int.widen(row),
+                        8 * int.widen(k),
                     )
                     continue
                 },
-                Pool(k) => {
-                    let Some(offset) = map.get(offsets, k) else {
-                        return Error("missing data reference")
-                    }
+                DataAt(offset) => {
                     data_field(
                         mut text,
                         mut x86_relocs,
@@ -271,12 +409,9 @@ fn packed_text(
                     continue
                 },
             }
-            if int.widen(target) >= list.len(spans) {
-                return Error("missing packed member")
-            }
-            let dest: i64 = int.widen(spans[int.widen(target)].start)
+            let dest: i64 = int.widen(starts[int.widen(target)])
             if arm {
-                if let Address(_) = p.target {
+                if address {
                     list.push(
                         mut arm_relocs,
                         ArmTextReloc(site: int.narrow(site), target: ArmTextPair(int.narrow(dest))),
@@ -311,7 +446,13 @@ fn packed_text(
         )
         X86TextRelocs(take x86_relocs)
     }
-    Ok(Text(bytes: take text, spans: take spans, imports: take imported, relocs: take relocs))
+    Ok(Text(
+        bytes: take text,
+        starts: take starts,
+        spans: take spans,
+        imports: take imported,
+        relocs: take relocs,
+    ))
 }
 
 fn data_field(
