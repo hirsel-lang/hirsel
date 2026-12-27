@@ -28,9 +28,19 @@ type WrittenPath {
     qualifier: String,
     name: String,
     called: bool,
-    arity: u32,
-    modes: List[u8]
+    args: List[PassedArg]
 }
+
+/// How a parameter or an argument is passed, and the class of its type: a core type's name,
+/// with every number, and every list of a representation, in one class. An unknown type has
+/// the empty class.
+pub type PassedArg {
+    mode: u8,
+    class: String
+}
+
+// Whether a call agrees with a declaration elsewhere of the name it writes.
+type Agreement: plain + key = Agrees | Unproven | Disagrees
 
 // A declaration of a unit of the program's module table, or of a file of the standard library.
 type SourceDecl: plain = Declared(u64, LibraryDecl) | Standard(u64, u64)
@@ -73,7 +83,7 @@ pub type StandardFile {
 /// A public declaration, with a function's parameters and its interface text.
 pub type StandardDecl {
     name: String,
-    params: Option[List[source.syntax.Param]],
+    params: Option[List[PassedArg]],
     signature: String
 }
 
@@ -261,8 +271,7 @@ fn standard_file(row: u64, take data: Bytes, module: String) -> Result[StandardF
     let mut decls: List[StandardDecl] = ir.empty_list()
     for (d, item, t) in placed {
         let params = if d.kind == LIBRARY_FUNCTION {
-            let r = m.functions[d.row].params
-            Some(ir.dup(ir.slice_list(m.params, low(r), high(r))))
+            Some(param_shapes(m, d.row))
         } else {
             None
         }
@@ -286,9 +295,10 @@ pub fn name_help(
     library: Option[List[StandardFile]],
 ) -> NameHelp {
     let mut help = NameHelp(fixes: ir.empty_list(), members: ir.empty_list())
-    let Some(take w) = written_path(m, r) else {
+    let Some(take mut w) = written_path(m, r) else {
         return take help
     }
+    w.args = argument_shapes(m, w)
     let mut found: List[NameCandidate] = ir.empty_list()
     let mut members: List[SourceDecl] = ir.empty_list()
     let mut complete = true
@@ -297,6 +307,9 @@ pub fn name_help(
         alias_package(m, w.from, w.first)
     } else {
         None
+    }
+    if own == None && holder_read(core_path(w.qualifier), w.name) != None {
+        return take help
     }
     let toolchain_only = bound == Some(STD_PACKAGE) || bound == Some(CORE_PACKAGE)
     if bound == None || toolchain_only {
@@ -309,7 +322,11 @@ pub fn name_help(
                 if same {
                     complete = false
                 }
-                consider(mut found, w, same, path, name, None)
+                let agreement = match core_shapes(path, name) {
+                    Some(params) => agrees(w, params),
+                    None => Agrees,
+                }
+                consider(mut found, w, same, path, name, agreement, None)
             }
         }
     }
@@ -338,16 +355,16 @@ pub fn name_help(
             }
             let path = module_spelling(m, u, alias)
             for d in library_declared(m, u, Some(w.from)) {
-                let mut fits = true
-                if d.kind == LIBRARY_FUNCTION {
-                    let params = m.functions[d.row].params
-                    fits = call_fits(w, ir.slice_list(m.params, low(params), high(params)))
+                let params = if d.kind == LIBRARY_FUNCTION {
+                    Some(param_shapes(m, d.row))
+                } else {
+                    None
                 }
                 offer(
                     mut found,
                     mut members,
                     w,
-                    fits,
+                    params,
                     path == w.qualifier,
                     path,
                     token_text(m, d.name),
@@ -366,11 +383,7 @@ pub fn name_help(
                         && !string.is_empty(core_names(string.as_bytes(file.path)))
                 for k in 0u64 .. list.len(file.decls) {
                     let d = view file.decls[k]
-                    let fits = match view d.params {
-                        Some(params) => call_fits(w, params),
-                        None => true,
-                    }
-                    offer(mut found, mut members, w, fits, same, path, d.name, Standard(u, k))
+                    offer(mut found, mut members, w, d.params, same, path, d.name, Standard(u, k))
                 }
             }
         }
@@ -399,6 +412,13 @@ pub fn name_help(
         } else {
             None
         }
+        let mut c = ir.dup(c)
+        if !c.member && option.is_some(binding(m, module_head(c.text), w.first)) {
+            if option.is_some(c.from) {
+                continue
+            }
+            c.text = ir.cat2("core.", c.text)
+        }
         let repair = correction(m, w, c)
         let mut repeated = false
         for f in help.fixes {
@@ -410,14 +430,36 @@ pub fn name_help(
             ir.push(mut help.fixes, NameFix(repair: take repair, signature: take signature))
         }
     }
-    if list.is_empty(help.fixes) && complete && list.len(members) <= SMALL_MODULE {
+    if list.is_empty(help.fixes) {
+        let whole = complete && list.len(members) <= SMALL_MODULE
         for d in members {
+            let name = declared_name(m, library, d)
+            if list.len(help.members) == SMALL_MODULE || !whole && !extends(name, w.name) {
+                continue
+            }
             if let Some(take text) = declaration_text(m, library, d) {
-                ir.push(mut help.members, (declared_name(m, library, d), take text))
+                ir.push(mut help.members, (take name, take text))
             }
         }
     }
     take help
+}
+
+// Whether a word of `name` starts with all of `written`, as `push_replaced` does with `replace`.
+fn extends(name: String, written: String) -> bool {
+    let a = string.as_bytes(name)
+    let b = string.as_bytes(written)
+    if list.len(b) < SMALL_MODULE {
+        return false
+    }
+    for i in 0u64 .. list.len(a) {
+        if (i == 0 || a[i - 1] == b'_')
+            && i + list.len(b) <= list.len(a)
+            && ir.slice_list(a, i, i + list.len(b)) == b {
+            return true
+        }
+    }
+    false
 }
 
 fn words(table: String) -> List[String] {
@@ -499,11 +541,11 @@ fn written_path(m: source.syntax.Module, r: Refusal) -> Option[WrittenPath] {
     }
     let start: u64 = int.widen(f.at.start)
     let name: u32 = ir.narrow(n)
-    let args = call_arguments(m, name)
-    let mut modes: List[u8] = ir.empty_list()
-    if let Some(a) = args {
+    let call = call_of(m, name)
+    let mut args: List[PassedArg] = ir.empty_list()
+    if let Some((_, a)) = call {
         for i in low(a) .. high(a) {
-            ir.push(mut modes, m.args[i].mode)
+            ir.push(mut args, PassedArg(mode: m.args[i].mode, class: ir.empty_text()))
         }
     }
     Some(WrittenPath(
@@ -513,9 +555,8 @@ fn written_path(m: source.syntax.Module, r: Refusal) -> Option[WrittenPath] {
         last: ir.narrow(n - 2),
         qualifier: source_text(m, start, source.lex.end(source.lex.span_of(m.tokens[n - 2]))),
         name: token_text(m, name),
-        called: args != None,
-        arity: ir.narrow(list.len(modes)),
-        modes: take modes,
+        called: call != None,
+        args: take args,
     ))
 }
 
@@ -529,14 +570,11 @@ fn token_at(m: source.syntax.Module, start: u32) -> Option[u64] {
     None
 }
 
-// The arguments of the call whose callee ends in the field name token `n`.
-fn call_arguments(m: source.syntax.Module, n: u32) -> Option[source.syntax.Range] {
+// The call whose callee ends in the field name token `n`, and its arguments.
+fn call_of(m: source.syntax.Module, n: u32) -> Option[(source.syntax.ExprId, source.syntax.Range)] {
     for i in 0u64 .. source.syntax.expr_count(m) {
-        let Call(
-            callee: g,
-            args: a,
-            ..,
-        ) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(i))) else {
+        let id = source.syntax.ExprId(index: ir.narrow(i))
+        let Call(callee: g, args: a, ..) = source.syntax.expr(m, id) else {
             continue
         }
         let callee = if let Explicit(callee: h, ..) = source.syntax.expr(m, g) {
@@ -546,7 +584,7 @@ fn call_arguments(m: source.syntax.Module, n: u32) -> Option[source.syntax.Range
         }
         if let Field(name: k, ..) = source.syntax.expr(m, callee) {
             if k == n {
-                return Some(a)
+                return Some((id, a))
             }
         }
     }
@@ -562,7 +600,7 @@ fn offer(
     mut found: List[NameCandidate],
     mut members: List[SourceDecl],
     w: WrittenPath,
-    fits: bool,
+    params: Option[List[PassedArg]],
     same: bool,
     path: String,
     name: String,
@@ -575,28 +613,313 @@ fn offer(
     if upper_first(w.name) == upper_first(name) && same {
         ir.push(mut members, d)
     }
-    if !fits {
-        return
+    let mut agreement = Agrees
+    if let Some(shapes) = view params {
+        if !call_fits(w, shapes) {
+            return
+        }
+        agreement = agrees(w, shapes)
     }
-    consider(mut found, w, same, path, name, Some(d))
+    consider(mut found, w, same, path, name, agreement, Some(d))
 }
 
 // Whether the written call agrees with a function's parameters in its count of arguments and
 // their `mut` and `take` marks. A path that is not called fits any function.
-fn call_fits(w: WrittenPath, params: List[source.syntax.Param]) -> bool {
-    if list.len(params) != int.widen(w.arity) {
+fn call_fits(w: WrittenPath, params: List[PassedArg]) -> bool {
+    if list.len(params) != list.len(w.args) {
         return !w.called
     }
-    for i in 0u64 .. list.len(w.modes) {
+    for i in 0u64 .. list.len(w.args) {
         let mode = params[i].mode
-        if (mode == source.syntax.MUT) != (w.modes[i] == source.syntax.MUT) {
+        let written = w.args[i].mode
+        if (mode == source.syntax.MUT) != (written == source.syntax.MUT) {
             return false
         }
-        if w.modes[i] == source.syntax.TAKE && mode != source.syntax.TAKE {
+        if written == source.syntax.TAKE && mode != source.syntax.TAKE {
             return false
         }
     }
     true
+}
+
+// What a parameter of these types lets a function reach outside the program's own values.
+const AUTHORITIES: String =
+    " Dir Net Exec Env Clock Random Stdin Stdout Stderr ControllingTerminal HostFile HostDir Secret Cred Socket Listener Handover Compiler Telemetry "
+
+// Whether the written call could be one of a function of another module with parameters
+// `params`. Only an argument known to be an authority proves that a function which needs one
+// is meant.
+fn agrees(w: WrittenPath, params: List[PassedArg]) -> Agreement {
+    if !call_fits(w, params) {
+        return Disagrees
+    }
+    let mut agreement = Agrees
+    for i in 0u64 .. list.len(params) {
+        let wanted = view params[i].class
+        let given = if i < list.len(w.args) {
+            ir.dup(w.args[i].class)
+        } else {
+            ir.empty_text()
+        }
+        if string.is_empty(given) || is_holder(given) && !is_holder(wanted) {
+            if listed(AUTHORITIES, wanted) {
+                agreement = Unproven
+            }
+        } else if !string.is_empty(wanted) && given != wanted {
+            return Disagrees
+        }
+    }
+    agreement
+}
+
+// Whether a value of this class reads as the value it holds.
+fn is_holder(class: String) -> bool {
+    listed(" Arc Box Rc Shared ", class)
+}
+
+fn type_class(name: String) -> String {
+    if listed(" bool char Simd ", name) {
+        ir.dup(name)
+    } else if listed(SCALAR_TYPES, name) {
+        "number"
+    } else if listed(" List Bytes FrozenBytes Inline ", name) {
+        "List"
+    } else if name != "Text" && upper_first(name) && core_name("core", name) {
+        ir.dup(name)
+    } else {
+        ""
+    }
+}
+
+fn written_class(m: source.syntax.Module, id: source.syntax.TypeId) -> String {
+    match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: a) => {
+            if source.lex.kind_of(source.syntax.token(m, n)) != source.lex.IDENT
+                || m.hides_prelude && own_type(m, n) {
+                return ""
+            }
+            if spelled(m, n, "View") && a.len == 1 {
+                return written_class(m, m.type_args[low(a)])
+            }
+            type_class(token_text(m, n))
+        }
+        FnType(..) => "fn",
+        Qualified(..) | UnitType(..) | Inferred(..) | TupleType(..) | BoundTerms(..) => "",
+    }
+}
+
+fn param_shapes(m: source.syntax.Module, row: u64) -> List[PassedArg] {
+    let r = m.functions[row].params
+    let mut out: List[PassedArg] = ir.empty_list()
+    for i in low(r) .. high(r) {
+        let p = m.params[i]
+        ir.push(mut out, PassedArg(mode: p.mode, class: written_class(m, p.ty)))
+    }
+    take out
+}
+
+// The written call's arguments with the class each shows in the source.
+fn argument_shapes(m: source.syntax.Module, w: WrittenPath) -> List[PassedArg] {
+    let mut out: List[PassedArg] = ir.empty_list()
+    if let Some((_, a)) = call_of(m, w.last + 2) {
+        for i in low(a) .. high(a) {
+            let arg = m.args[i]
+            ir.push(
+                mut out,
+                PassedArg(mode: arg.mode, class: value_class(m, w.from, arg.value, w.first, 0)),
+            )
+        }
+    }
+    take out
+}
+
+const MOST_STEPS: u64 = 8
+
+// The class of the value `e` at token `at` of unit `from`, as far as its form shows it.
+fn value_class(
+    m: source.syntax.Module,
+    from: u32,
+    e: source.syntax.ExprId,
+    at: u32,
+    steps: u64,
+) -> String {
+    if steps == MOST_STEPS {
+        return ""
+    }
+    let form = source.syntax.expr(m, e)
+    if let Literal(token: t) = form {
+        return literal_class(source.lex.kind_of(source.syntax.token(m, t)))
+    }
+    if let Moved(operand: x, ..) = form {
+        return value_class(m, from, x, at, steps + 1)
+    }
+    if let Ascribe(ty: ty, ..) = form {
+        return written_class(m, ty)
+    }
+    if let Format(..) = form {
+        return "String"
+    }
+    if let Elements(..) | Repeat(..) = form {
+        return "List"
+    }
+    if let Closure(..) = form {
+        return "fn"
+    }
+    if let Name(token: t) = form {
+        if let Some(b) = binding(m, token_text(m, t), at) {
+            if let Some(ty) = b.ty {
+                return written_class(m, ty)
+            }
+            return match b.value {
+                Some(v) => value_class(m, from, v, b.name, steps + 1),
+                None => "",
+            }
+        }
+        return match constant_in(m, from, t) {
+            Some(k) => written_class(m, m.constants[int.widen(k)].ty),
+            None => "",
+        }
+    }
+    let Call(callee: g, ..) = form else {
+        return ""
+    }
+    if let Name(token: t) = source.syntax.expr(m, g) {
+        if option.is_some(binding(m, token_text(m, t), at)) {
+            return ""
+        }
+        let Some(f) = function_in(m, from, t) else {
+            return ""
+        }
+        return match m.functions[int.widen(f)].result {
+            Some(ty) => written_class(m, ty),
+            None => "",
+        }
+    }
+    let Field(base: b, name: n) = source.syntax.expr(m, g) else {
+        return ""
+    }
+    let Name(token: q) = source.syntax.expr(m, b) else {
+        return ""
+    }
+    if !spelled(m, n, "new") || own_module(m, from, q) != None {
+        return ""
+    }
+    let module = token_text(m, q)
+    match module {
+        "string" => "String",
+        "list" => "List",
+        _ => holder(module),
+    }
+}
+
+fn literal_class(kind: u8) -> String {
+    if kind == source.lex.STRING || kind == source.lex.RAW_LINE {
+        "String"
+    } else if kind == source.lex.BYTES {
+        "List"
+    } else if kind == source.lex.CHAR {
+        "char"
+    } else if kind == source.lex.BOOL {
+        "bool"
+    } else if kind == source.lex.INTEGER || kind == source.lex.FLOAT || kind == source.lex.BYTE {
+        "number"
+    } else {
+        ""
+    }
+}
+
+type Binding: plain {
+    name: u32,
+    ty: Option[source.syntax.TypeId],
+    value: Option[source.syntax.ExprId]
+}
+
+// The last name `word` a function binds before token `at`: a parameter, a `let` whose block
+// is still open, or a name in a pattern, whose scope is not sought.
+fn binding(m: source.syntax.Module, word: String, at: u32) -> Option[Binding] {
+    let here: u64 = int.widen(source.lex.span_of(source.syntax.token(m, at)).start)
+    let mut row: Option[u64] = None
+    for i in 0u64 .. list.len(m.functions) {
+        let body = m.functions[i].body
+        if body.index != source.syntax.NO_BODY && encloses(m, body, here) {
+            row = Some(i)
+            break
+        }
+    }
+    let f = m.functions[row?]
+    let mut last: Option[Binding] = None
+    bind_params(m, word, f.params, mut last)
+    for i in 0u64 .. source.syntax.expr_count(m) {
+        let id = source.syntax.ExprId(index: ir.narrow(i))
+        let form = source.syntax.expr(m, id)
+        if let Block(stmts: r, ..) = form {
+            if !encloses(m, id, here) {
+                continue
+            }
+            for k in low(r) .. high(r) {
+                let Let(name: n, ty: ty, value: v, ..) = m.stmts[k] else {
+                    continue
+                }
+                if n < at && !encloses(m, v, here) && spelled(m, n, word) {
+                    later(mut last, Binding(name: n, ty: ty, value: Some(v)))
+                }
+            }
+        } else if let Closure(params: r, ..) = form {
+            if encloses(m, id, here) {
+                bind_params(m, word, r, mut last)
+            }
+        } else if let TryMap(param: n, ..) = form {
+            if encloses(m, id, here) && spelled(m, n, word) {
+                later(mut last, Binding(name: n, ty: None, value: None))
+            }
+        }
+    }
+    let first = source.syntax.expr_span(m, f.body).start
+    for p in m.patterns {
+        let Bind(name: n, ..) = p else {
+            continue
+        }
+        if n < at
+            && source.lex.span_of(source.syntax.token(m, n)).start >= first
+            && spelled(m, n, word) {
+            later(mut last, Binding(name: n, ty: None, value: None))
+        }
+    }
+    last
+}
+
+fn encloses(m: source.syntax.Module, e: source.syntax.ExprId, at: u64) -> bool {
+    let span = source.syntax.expr_span(m, e)
+    int.widen(span.start) <= at && at < source.lex.end(span)
+}
+
+fn bind_params(
+    m: source.syntax.Module,
+    word: String,
+    r: source.syntax.Range,
+    mut last: Option[Binding],
+) {
+    for i in low(r) .. high(r) {
+        let p = m.params[i]
+        if spelled(m, p.name, word) {
+            later(mut last, Binding(name: p.name, ty: Some(p.ty), value: None))
+        }
+    }
+}
+
+fn later(mut last: Option[Binding], b: Binding) {
+    if let Some(held) = last {
+        if held.name > b.name {
+            return
+        }
+    }
+    last = Some(b)
+}
+
+fn module_head(path: String) -> String {
+    let b = string.as_bytes(path)
+    let end = option.unwrap_or(list.find_byte(b, 0, list.len(b), b'.'), list.len(b))
+    ir.dup(ir.slice_text(path, 0, end))
 }
 
 fn consider(
@@ -605,6 +928,7 @@ fn consider(
     same: bool,
     path: String,
     name: String,
+    agreement: Agreement,
     from: Option[SourceDecl],
 ) {
     if same {
@@ -617,7 +941,7 @@ fn consider(
         ir.push(mut found, NameCandidate(rank: rank, member: true, text: ir.dup(name), from: from))
         return
     }
-    if name != w.name {
+    if name != w.name || agreement == Disagrees {
         return
     }
     let tail = last_word(path)
@@ -629,6 +953,9 @@ fn consider(
             away = d
         }
         near = near || d <= spelling_limit(w.qualifier)
+    }
+    if agreement == Unproven && !near {
+        return
     }
     ir.push(
         mut found,
@@ -644,6 +971,177 @@ fn consider(
             from: from,
         ),
     )
+}
+
+// The parameters of a core function whose name several core modules declare, or None for any
+// other name. `+` marks a `mut` parameter, `-` a `take` one, and `_` a type of no class.
+fn core_shapes(module: String, name: String) -> Option[List[PassedArg]] {
+    for row in words(shared_names(name)) {
+        let b = string.as_bytes(row)
+        let n = string.byte_len(module)
+        if list.len(b) <= n || b[n] != b':' || ir.slice_text(row, 0, n) != module {
+            continue
+        }
+        let mut out: List[PassedArg] = ir.empty_list()
+        let mut at = n + 1
+        while at < list.len(b) {
+            let mode = if b[at] == b'+' {
+                source.syntax.MUT
+            } else if b[at] == b'-' {
+                source.syntax.TAKE
+            } else {
+                0
+            }
+            let start = if mode == 0 {
+                at
+            } else {
+                at + 1
+            }
+            let end = option.unwrap_or(list.find_byte(b, start, list.len(b), b','), list.len(b))
+            let class = ir.slice_text(row, start, end)
+            ir.push(
+                mut out,
+                PassedArg(
+                    mode: mode,
+                    class: if class == "_" {
+                        ir.empty_text()
+                    } else {
+                        ir.dup(class)
+                    },
+                ),
+            )
+            at = end + 1
+        }
+        return Some(take out)
+    }
+    None
+}
+
+fn shared_names(name: String) -> String {
+    match name {
+        "abs" => " float:_ int:_ simd:Simd ",
+        "accept" => " host:+Listener,Until places:_,number tls:-_,List,Secret,List,Until ",
+        "add" =>
+            " hashbank:+_,number simd:Simd,Simd task:+TaskSet,-Task telemetry:Telemetry,_,number ",
+        "append" => " bytebuf:_,List list:+List,List log:Log,-_ writer:+Writer,fn ",
+        "append_within" => " bytebuf:+List,List list:+List,List ",
+        "as_bytes" => " bytebuf:List string:String ",
+        "block" => " charge:number,number sha1:+List,List sha256:+List,List sha512:+List,List ",
+        "blocks" =>
+            " sha1:+List,List sha256:+List,List,number,number sha512:+List,List,number,number ",
+        "capacity" => " columns:Columns deque:Deque hashbank:number list:List ",
+        "capture_fields" =>
+            " exec:+ReadHalf,String,List,String,Until stdin:Stdin,String,List,String,Until ",
+        "capture_line" => " exec:+ReadHalf,String,Until stdin:Stdin,String,Until ",
+        "clear" => " columns:+Columns list:+List ",
+        "close" => " host:-HostFile telemetry:Telemetry,_,_,_ writer:-Writer ",
+        "combine" =>
+            " crc32c:number,number,number crc64nvme:number,number,number protected:fn,_,Secret,List,List,+List ",
+        "connect" => " host:Net,Addr,Until tls:Net,-Socket,String,Trust,List,Until ",
+        "copy_from_slice" => " inline:+_,number,_,number list:+List,number,List ",
+        "copy_within" => " inline:+_,number,number,number list:+List,number,number,number ",
+        "emit" => " core:-Writer,_ telemetry:Telemetry,_,_ ",
+        "end" => " flow:+Flow,Port places:_,List,number ",
+        "eq" => " float:_,_ simd:Simd,Simd ",
+        "fill" => " columns:+Columns,number,_ list:+List,number,_ provide:+Served,+Call,List ",
+        "fill_within" => " list:+List,number,_ string:+String,char,number ",
+        "finish" => " core:-Builder flow:-Flow log:-Log span:-SpanBuilder ",
+        "from" => " simd:List string:String ",
+        "from_bytes" => " ct:List inline:List ",
+        "from_int" => " float:_ simd:Simd ",
+        "ge" => " float:_,_ simd:Simd,Simd ",
+        "get" =>
+            " args:Args,number cell:Cell columns:Columns,number deque:Deque,number env:Env,String indexed:IndexedSpan,number list:List,number map:Map,_ raw_args:RawArgs,number seq:SeqIndex,number span:FixedSpan,number ",
+        "gt" => " float:_,_ simd:Simd,Simd ",
+        "inspect" => " places:_,number,List,Option schedule:_,_ ",
+        "is_empty" => " deque:Deque list:List map:Map string:String ",
+        "is_terminal" => " stderr:Stderr stdin:Stdin stdout:Stdout ",
+        "join" => " net:-ReadHalf,-WriteHalf task:-Task ",
+        "lanes" => " columns:Columns,number inline:_,number list:List,number ",
+        "le" => " float:_,_ simd:Simd,Simd ",
+        "len" =>
+            " args:Args columns:Columns deque:Deque env:Env hashbank:_ heap:Heap list:List map:Map raw_args:RawArgs seq:SeqSpan span:FixedSpan task:TaskSet text:_ ",
+        "lt" => " float:_,_ simd:Simd,Simd ",
+        "mul_add" => " float:_,_,_ simd:Simd,Simd,Simd ",
+        "narrow" =>
+            " env:Env,String exec:Exec,ExecRule float:number int:_ net:Net,List secret:Secret,String simd:Simd ",
+        "new" =>
+            " arc:-_ box:-_ cell:-_ channel:number columns: conn:number,number deque: flow: heap: latest:-Arc list: log: map: posted:-Shared rc:-_ shared:-_ string: unique: ",
+        "next" => " flow:+Flow,Sink provide:+Served task:+TaskSet,Until ",
+        "open" =>
+            " host:Dir,String,OpenMode hse1:Secret,_,number,_,List packet:_,number,number,+List,number,number,List telemetry:Telemetry,_ ",
+        "pop" => " columns:+Columns heap:+Heap list:+List ",
+        "port" => " charge:number,number flow:+Flow,Into,number ",
+        "prefetch" => " inline:_,number list:List,number ",
+        "publish" => " latest:Latest,-Arc places:_,_,_,_ posted:Publisher,-Shared ",
+        "push" =>
+            " bytebuf:_,number columns:+Columns,-_ flow:+Flow,Port,number,_ heap:+Heap,-_ list:+List,-_ span:+SpanBuilder,_ string:+String,String writer:+Writer,String ",
+        "push_within" => " list:+List,_ string:+String,String ",
+        "put" => " bytebuf:_,String dest:+Dest,_ places:_,_,List,number,List ",
+        "random" => " host:Random,+List provide:number ",
+        "read" => " host:+HostFile,+List latest:Latest posted:Reader stdin:Stdin,+List,Until ",
+        "read_secret" => " stdin:Stdin,String,Until tty:ControllingTerminal,String,String,Until ",
+        "receive" => " channel:Receiver conn:Inbox ",
+        "receive_until" => " channel:Receiver,Until conn:Inbox,Until ",
+        "release" => " exec:-Proc hashbank:-_ ",
+        "remove" =>
+            " deque:+Deque,number host:Dir,String map:+Map,_ places:_,List,_,_ task:+TaskSet,number ",
+        "replace" => " cell:Cell,-_ code:+_,-Code core:+_,-_ ",
+        "reserve" =>
+            " columns:+Columns,number deque:+Deque,number list:+List,number map:+Map,number string:+String,number ",
+        "restrict" => " host:Dir,List places:_,List ",
+        "round" => " charge:number float:_ ",
+        "saturating_add" => " int:_,_ simd:Simd,Simd ",
+        "saturating_sub" => " int:_,_ simd:Simd,Simd ",
+        "seal" =>
+            " hashbank:-_ hse1:_,number,List,number,Random,+List packet:+_,number,+List,number,number,List protected:fn,_,Secret,List,List,number,String secret:-List,String ",
+        "send" => " channel:Sender,-_ conn:Client,-_ places:_,List ",
+        "send_secret" =>
+            " exec:+WriteHalf,_,Until stdout:Stdout,_,Until tls:+WriteHalf,List,List,List,Until ",
+        "set" =>
+            " cell:Cell,-_ columns:+Columns,number,-_ deque:+Deque,number,-_ list:+List,number,-_ task:number ",
+        "set_lanes" =>
+            " columns:+Columns,number,Simd inline:+_,number,Simd list:+List,number,Simd ",
+        "set_word_be" => " inline:+_,number,_ list:+List,number,_ ",
+        "set_word_le" => " inline:+_,number,_ list:+List,number,_ ",
+        "share" => " arc:Arc code:Code rc:Rc secret:Secret shared:Shared ",
+        "size" => " stderr:Stderr stdout:Stdout ",
+        "slice" => " list:List,number,number string:String,number,number ",
+        "spawn" => " exec:Exec,Launch task:Tasks,number,-_,fn ",
+        "split" => " cores:Cores,number net:-Socket places:-_ ",
+        "sqrt" => " float:_ simd:Simd ",
+        "sum" => " list:List simd:Simd ",
+        "swap" => " inline:+_,number,number list:+List,number,number ",
+        "to_int" => " float:_ simd:Simd ",
+        "truncate" => " columns:+Columns,number int:_ list:+List,number string:+String,number ",
+        "try_receive" => " channel:Receiver conn:Inbox ",
+        "try_reserve" => " columns:+Columns,number list:+List,number map:+Map,number ",
+        "try_send" => " channel:Sender,-_ conn:Client,-_ ",
+        "try_unwrap" => " arc:-Arc rc:-Rc ",
+        "unwrap" => " option:-Option result:-Result secret:Secret,List,String ",
+        "update" =>
+            " crc32c:number,List crc64nvme:number,List map:+Map,_,fn protected:fn,_,+Secret,List,List,+List ",
+        "valid_point" => " p256:List p384:List ",
+        "verify" =>
+            " ed25519:List,List,List mldsa65:List,List,List p256:List,List,List p384:List,List,List ",
+        "verify_der" => " p256:List,List,List p384:List,List,List ",
+        "verify_der_sha512" => " p256:List,List,List p384:List,List,List ",
+        "widen" => " float:number int:_ simd:Simd task:+Task,number ",
+        "with_capacity" =>
+            " columns:number deque:number list:number span:Region,number string:number ",
+        "with_unique" => " arc:+Arc,fn rc:+Rc,fn ",
+        "within" => " bytebuf:+List,number,fn places:_,List ",
+        "word_be" => " inline:_,number list:List,number ",
+        "word_le" => " inline:_,number list:List,number ",
+        "wrapping_add" => " int:_,_ simd:Simd,Simd ",
+        "wrapping_mul" => " int:_,_ simd:Simd,Simd ",
+        "wrapping_sub" => " int:_,_ simd:Simd,Simd ",
+        "write" =>
+            " bytebuf:+List,String host:+HostFile,List stderr:Stderr,String stdout:Stdout,String ",
+        "write_bytes" => " stderr:Stderr,List stdout:Stdout,List ",
+        "write_line" => " stderr:Stderr,String stdout:Stdout,String ",
+        _ => "",
+    }
 }
 
 fn last_word(path: String) -> String {
@@ -797,9 +1295,71 @@ fn declared_name(
     }
 }
 
+// The type a core module of counted or boxed holders makes.
+fn holder(module: String) -> String {
+    match module {
+        "arc" => "Arc",
+        "box" => "Box",
+        "rc" => "Rc",
+        "shared" => "Shared",
+        _ => "",
+    }
+}
+
+// The holder whose value a call of `module.name`, which core does not declare, means to read.
+fn holder_read(module: String, name: String) -> Option[String] {
+    let held = holder(module)
+    if string.is_empty(held) || !listed(" get deref borrow as_ref value ", name) {
+        None
+    } else {
+        Some(take held)
+    }
+}
+
+// How to read what a holder written `value` holds.
+fn direct_read(held: String, value: String) -> String {
+    ir.cat3(
+        ir.cat3("`", held, "` needs no call to read its value: write `"),
+        ir.cat3(value, ".field`, or `", value),
+        "` where the value's type is expected",
+    )
+}
+
+// The name token in scope that hides core module `module`.
+fn hiding(m: source.syntax.Module, c: Ctx, module: String) -> Option[u32] {
+    let names = view c.body.scope.names
+    let n = list.len(names)
+    for k in 0u64 .. n {
+        if spelled(m, names[n - 1 - k], module) {
+            return Some(names[n - 1 - k])
+        }
+    }
+    None
+}
+
+// That the local or parameter named by token `t` hides the core module of its name, whose
+// member `name` a call means.
+fn hidden_module(m: source.syntax.Module, t: u32, name: String) -> String {
+    let module = token_text(m, t)
+    let mut kind = "local"
+    for p in m.params {
+        if p.name == t {
+            kind = "parameter"
+            break
+        }
+    }
+    let start = ir.cat6(kind, " `", module, "` hides module `", module, "` here: rename the ")
+    if core_name(module, name) {
+        ir.cat6(start, kind, ", or call `core.", module, ".", ir.cat2(name, "`"))
+    } else {
+        ir.cat2(start, kind)
+    }
+}
+
 /// The refusal of field `n` of a value of type `t`. A call written as a method of a core
 /// value confirms PROG-2, and each member of the value's module with that name, or a name
-/// that qualifies it, may replace the call.
+/// that qualifies it, may replace the call. A receiver that hides the module the call means
+/// is named, and the repair reaches the module through `core`.
 fn missing_field(
     m: source.syntax.Module,
     c: Ctx,
@@ -814,76 +1374,165 @@ fn missing_field(
         "LANG-9",
         ir.cat2("field access needs a record, found ", text(m, c, t)),
     )
-    let mut stop = 0u64
-    while stop < string.byte_len(shown) && string.as_bytes(shown)[stop] != b'[' {
-        stop += 1
-    }
-    let head = ir.dup(ir.slice_text(shown, 0, stop))
-    if !listed(
-        " String List Bytes Map Box Rc Arc Args RawArgs Env Dir Clock Random Stdin Stdout Stderr ",
-        head,
-    ) || !option.is_some(call_arguments(m, n)) {
+    let Some((_, args)) = call_of(m, n) else {
         return take r
     }
+    let written = token_text(m, n)
+    let span = source.syntax.expr_span(m, e)
+    let start: u64 = int.widen(span.start)
+    let mut receiver: Option[u32] = None
+    if let Field(base: b, ..) = source.syntax.expr(m, e) {
+        if let Name(token: q) = source.syntax.expr(m, b) {
+            if core_module(m, q) {
+                receiver = Some(q)
+            }
+        }
+        let held = types.type_text(m, c.tys, c.item.types[int.widen(b.index)])
+        let holding = type_head(held)
+        if args.len == 0
+            && is_holder(holding)
+            && holder_read(string_lower(holding), written) != None {
+            let base = source.syntax.expr_span(m, b)
+            let value = source_text(m, int.widen(base.start), source.lex.end(base))
+            r.detail.rows[0].finding.message = direct_read(holding, value)
+            let mut end = source.lex.end(span)
+            let open: u64 = int.widen(n) + 1
+            if source.lex.kind_of(m.tokens[open + 1]) == source.lex.RPAREN {
+                end = source.lex.end(source.lex.span_of(m.tokens[open + 1]))
+            }
+            r.detail.rows[0]
+                .edits = [Repair(kind: SuggestedEdit, start: start, end: end, text: take value)]
+            return take r
+        }
+    }
+    let core_hidden = hiding(m, c, "core") != None
+    let head = type_head(shown)
+    let mut sealed = listed(
+        " String List Bytes Map Box Rc Arc Args RawArgs Env Dir Clock Random Stdin Stdout Stderr ",
+        head,
+    )
     if let types.SumOf(_) = c.tys[int.widen(t)] {
+        sealed = false
+    }
+    if !sealed {
+        if let Some(q) = receiver {
+            let hides = hiding(m, c, token_text(m, q))
+            if let Some(b) = hides {
+                r.detail.rows[0].finding.message = hidden_module(m, b, written)
+                r.detail.rows[0]
+                    .finding
+                    .related = [(DefinitionSite, source.lex.span_of(source.syntax.token(m, b)))]
+                if core_name(token_text(m, q), written) && !core_hidden {
+                    r.detail.rows[0].edits = [insert_at(start, "core.", SuggestedEdit)]
+                }
+            }
+        }
         return take r
     }
     let module = if head == "Bytes" {
         "list"
     } else {
-        match ir.from_utf8(lowered(head)) {
-            Ok(take name) => take name,
-            Error(_) => return take r,
+        string_lower(head)
+    }
+    let hides = hiding(m, c, module)
+    let mut related: List[(SiteRole, source.lex.Span)] = ir.empty_list()
+    let mut message = ir.cat3("`", head, "` is opaque outside its module")
+    let mut itself = false
+    if let Some(q) = receiver {
+        if let Some(b) = hides {
+            if spelled(m, q, module) {
+                itself = true
+                message = ir.cat3(message, ", and ", hidden_module(m, b, written))
+                related = [(DefinitionSite, source.lex.span_of(source.syntax.token(m, b)))]
+            }
         }
     }
-    let span = source.syntax.expr_span(m, e)
     r
         .detail = detail(Finding(
         rule: "PROG-2",
         at: span,
-        message: ir.cat3("`", head, "` is opaque outside its module"),
+        message: take message,
         declared: None,
         required: None,
-        related: ir.empty_list(),
+        related: take related,
         shape: None,
     ))
     let open: u64 = int.widen(n) + 1
-    if open >= list.len(m.tokens) || source.lex.kind_of(m.tokens[open]) != source.lex.LPAREN {
+    if open >= list.len(m.tokens)
+        || source.lex.kind_of(m.tokens[open]) != source.lex.LPAREN
+        || hides != None && core_hidden {
         return take r
     }
-    let start: u64 = int.widen(span.start)
     let value = source_text(m, start, int.widen(source.lex.span_of(m.tokens[open - 2]).start))
     let end = source.lex.end(source.lex.span_of(m.tokens[open]))
-    let comma = if source.lex.kind_of(m.tokens[open + 1]) == source.lex.RPAREN {
+    let comma = if args.len == 0 {
         ""
     } else {
         ", "
     }
-    let written = token_text(m, n)
+    // The first argument of a call that names the hidden module is already its value.
+    let mut whole = false
+    let mut maybe_whole = false
+    if itself && args.len > 0 {
+        let first = m.args[low(args)].value
+        if let Name(token: a) = source.syntax.expr(m, first) {
+            whole = spelled(m, a, module)
+        }
+        maybe_whole = value_class(m, c.session.unit, first, n, 0) == type_class(head)
+    }
+    let prefix = if hides == None {
+        ""
+    } else {
+        "core."
+    }
     let mut edits: List[Repair] = ir.empty_list()
     for name in words(core_names(string.as_bytes(module))) {
-        if name == "|" || list.len(edits) == MOST_FIXES {
+        if name == "|" || list.len(edits) >= MOST_FIXES {
             break
         }
         if name != written && spelling_rank(written, name) != Some(QUALIFIES) {
             continue
         }
-        ir.push(
-            mut edits,
-            Repair(
-                kind: SuggestedEdit,
-                start: start,
-                end: end,
-                text: ir.cat6(module, ".", name, "(", value, comma),
-            ),
-        )
+        let callee = ir.cat5(prefix, module, ".", name, "(")
+        if whole || maybe_whole {
+            ir.push(
+                mut edits,
+                Repair(kind: SuggestedEdit, start: start, end: end, text: ir.dup(callee)),
+            )
+        }
+        if !whole {
+            ir.push(
+                mut edits,
+                Repair(
+                    kind: SuggestedEdit,
+                    start: start,
+                    end: end,
+                    text: ir.cat3(callee, value, comma),
+                ),
+            )
+        }
     }
     r.detail.rows[0].edits = take edits
     take r
 }
 
+// The name a type's text starts with, before its arguments.
+fn type_head(shown: String) -> String {
+    let b = string.as_bytes(shown)
+    let end = option.unwrap_or(list.find_byte(b, 0, list.len(b), b'['), list.len(b))
+    ir.dup(ir.slice_text(shown, 0, end))
+}
+
+fn string_lower(s: String) -> String {
+    match ir.from_utf8(lowered(s)) {
+        Ok(take t) => take t,
+        Error(_) => ir.dup(s),
+    }
+}
+
 /// The refusal of the member `n` names in a module that has none. A head that names no
-/// module confirms LANG-7 for itself, any other path for the whole of it.
+/// module confirms LANG-7 for itself, any other path for the whole of it. A call that means
+/// to read a counted or boxed value says that the value reads directly.
 pub fn unknown_member(m: source.syntax.Module, from: u32, n: u32) -> Refusal {
     let q = n - 2
     let prefixed = q >= 2
@@ -897,7 +1546,7 @@ pub fn unknown_member(m: source.syntax.Module, from: u32, n: u32) -> Refusal {
             return take r
         }
     }
-    refuse_member(
+    let mut r = refuse_member(
         m,
         from,
         (
@@ -911,6 +1560,32 @@ pub fn unknown_member(m: source.syntax.Module, from: u32, n: u32) -> Refusal {
         n,
         "unknown function",
     )
+    let Some(take held) = holder_read(token_text(m, q), token_text(m, n)) else {
+        return take r
+    }
+    if !prefixed && own_module(m, from, q) != None {
+        return take r
+    }
+    let mut value = "value"
+    if let Some((call, args)) = call_of(m, n) {
+        if args.len == 1 {
+            let at = source.syntax.expr_span(m, m.args[low(args)].value)
+            value = source_text(m, int.widen(at.start), source.lex.end(at))
+            let whole = source.syntax.expr_span(m, call)
+            r.detail.rows[0]
+                .edits = [
+                Repair(
+                    kind: SuggestedEdit,
+                    start: int.widen(whole.start),
+                    end: source.lex.end(whole),
+                    text: ir.dup(value),
+                ),
+            ]
+        }
+    }
+    let missing = ir.dup(r.detail.rows[0].finding.message)
+    r.detail.rows[0].finding.message = ir.cat3(missing, ". ", direct_read(held, value))
+    take r
 }
 
 /// Which argument of which call `Finding` compares. `declared` is the name of the resolved
