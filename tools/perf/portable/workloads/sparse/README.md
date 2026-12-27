@@ -44,7 +44,9 @@ Setup compares entire vectors (including floating-point bits), depths
 product offsets and every sorted column-value pair. The two products also have
 to agree with each other. Every sample checks the work count and a digest over
 every output word in discovery order. Triangle counts accumulate across
-rounds. Hirsel checks indexing and arithmetic. C++ assumes the valid inputs
+rounds. Hirsel checks indexing and uses unsigned modular arithmetic for the semiring.
+The generated inputs bound each SpMV sum by 2097152 × 7 × 251 and each
+product entry by 2097152 × 49, so both fit in 32 bits. C++ assumes the valid inputs
 and representable results of this generator. Both use the same summation order.
 
 ## Native sources
