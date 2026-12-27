@@ -154,6 +154,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`joint-palette`](workloads/joint-palette/README.md) | Model matrices from skeleton local poses, for one rig, crowds and a large hierarchy, against ozz-animation |
 | `regex` | Lazy DFA, capture, backtracking and public regex searches against regex-automata and PCRE2 |
 | `sat` | A CDCL SAT solver that takes the same search steps as MiniSat 2.2, on random, pigeonhole, multiplier, colouring and planning formulas |
+| [`graph`](workloads/graph/README.md) | Graph construction, paths, components and topological order from `hirsel.ai/graph` on tiny, uniform and Kronecker graphs |
 | [`sparse`](workloads/sparse/README.md) | CSR matrix products, PageRank, direction-switching BFS, sorted intersections and graph construction on uniform and Kronecker graphs |
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |
 | [Audio PCM](workloads/audio-pcm/) | Resampling, biquads and PCM16 conversion with the `audio_pcm` package against SciPy's loops in C, built for AVX2 and for SSE2 |
