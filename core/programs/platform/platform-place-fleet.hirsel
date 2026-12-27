@@ -31,10 +31,12 @@ type FleetAsk: send {
     deadline: u64
 }
 
-/// The request last sent under a number. `generation` is this Catalog's name
-/// for its namespace.
+/// The request last sent under a number, by its digest. `under` is `None` for
+/// one that asked which namespace the caller holds. `generation` is this
+/// Catalog's name for that namespace.
 type SentAsk: send {
-    ask: operator.PlacesAsk,
+    asked: Inline[u8, 32],
+    under: Option[FleetNamespace],
     generation: u64,
     next: u64,
     wait: u64
@@ -88,7 +90,7 @@ fn ask_from_cursor(cursor: u64) -> Option[AskSeq] noalloc {
 /// A namespace holds one key space in Fleet, so each key carries its parameter.
 fn fleet_place_key(param: String, key: Bytes) -> Result[Bytes, PlaceStop] {
     let size = string.byte_len(param)
-    if size > 255u64 {
+    if size > operator.PLACE_PARAM_BYTES {
         return Error(PlaceDenied)
     }
     let mut out: Bytes = list.with_capacity(1u64 + size + list.len(key))
@@ -166,27 +168,6 @@ fn asked_room(packed: bool) -> operator.PlaceRoom {
     }
 }
 
-/// The controller stores the launch inputs needed to rebuild this Place. Keep
-/// this envelope free of secret values and of the seed, which is carried in its
-/// own field and checked against the digest.
-fn place_create_settings(ask: EnsureAsk) -> Bytes {
-    let codec: std.codec.Codec[(PlacesId, Bytes, bool, Option[Bytes])] = std.codec.of()
-    let mut raw: Bytes = list.new()
-    result.unwrap(std.codec.encode(
-        codec,
-        mut raw,
-        (clone(ask.id), clone(ask.key), ask.packed, clone(ask.template)),
-    ))
-    take raw
-}
-
-fn fork_create_settings(ask: AskedFork) -> Bytes {
-    let codec: std.codec.Codec[(PlacesId, Bytes)] = std.codec.of()
-    let mut raw: Bytes = list.new()
-    result.unwrap(std.codec.encode(codec, mut raw, (clone(ask.id), clone(ask.key))))
-    take raw
-}
-
 fn ask_for_place(
     mut h: Host,
     ask: EnsureAsk,
@@ -197,10 +178,31 @@ fn ask_for_place(
         key: fleet_place_key(ask.id.param, ask.key)?,
         room: asked_room(ask.packed),
         seed: clone(ask.seed),
-        settings: place_create_settings(ask),
-        birth_receipt: None,
+        settings: operator.PlaceSettings(
+            creator: ask.holder,
+            template: clone(ask.template),
+            origin: PlaceCreated,
+        ),
     ))
     ask_fleet(mut h, ask.id, ask.operation, take action, MakePlace(clone(ask)), c, n)
+}
+
+/// The template a fork accepted now would run.
+fn fork_template(
+    h: Host,
+    ask: AskedFork,
+    row: PlacesRow,
+) -> Result[Option[Bytes], PlaceStop] waits {
+    let origin = place_look(
+        h,
+        scoped fn(tx: store.Tx, t: Tables) -> Result[Option[ForkOriginFound], PlaceStop] {
+            fork_origin_found(tx, t, ask.id, ask.holder, ask.from, row)
+        },
+    )?
+    match take origin {
+        Some(ForkOriginFound(template: take template, ..)) => Ok(take template),
+        None => Ok(None),
+    }
 }
 
 fn ask_for_fork(
@@ -216,8 +218,11 @@ fn ask_for_fork(
         key: fleet_place_key(ask.id.param, ask.key)?,
         room: asked_room(pooled(room)),
         seed: clone(ask.seed),
-        settings: fork_create_settings(ask),
-        birth_receipt: None,
+        settings: operator.PlaceSettings(
+            creator: ask.holder,
+            template: fork_template(h, ask, row)?,
+            origin: PlaceForked,
+        ),
     ))
     ask_fleet(mut h, ask.id, ask.from.operation, take action, MakeFork(clone(ask)), c, n)
 }
@@ -455,7 +460,16 @@ fn places_need(mut h: Host, after: u64, now: Now) -> Result[operator.Answer, Ref
             mut h.fleet_places.sent,
             next.sequence,
             SentAsk(
-                ask: clone(ask),
+                asked: operator.places_ask_digest(ask),
+                under: if ask.action == HeldPlaces {
+                    None
+                } else {
+                    Some(FleetNamespace(
+                        generation: ask.namespace_generation,
+                        grant: ask.grant,
+                        fence: ask.fence,
+                    ))
+                },
                 generation: next.generation,
                 next: int.saturating_add(now.mono_ns, wait),
                 wait,
@@ -521,21 +535,21 @@ fn held_fence(h: Host, generation: u64) -> Result[u64, Refused] waits {
 
 fn places_answered(
     mut h: Host,
-    ask: operator.PlacesAsk,
+    asked: Inline[u8, 32],
     answer: operator.PlacesResult,
     signature: Bytes,
     mut out: List[launcher.Request],
 ) -> Result[operator.Answer, Refused] waits {
-    if !fleet_signed(h, operator.places_answer_message(ask, answer), signature) {
+    if !fleet_signed(h, operator.places_answer_message(asked, answer), signature) {
         return Error(Denied("Places answer signature"))
     }
-    let mut found: Option[(AskSeq, u64)] = None
+    let mut found: Option[(AskSeq, SentAsk)] = None
     for (sequence, sent) in h.fleet_places.sent {
-        if sent.ask == ask {
-            found = Some((sequence, sent.generation))
+        if sent.asked == asked {
+            found = Some((sequence, clone(sent)))
         }
     }
-    let Some((sequence, generation)) = found else {
+    let Some((sequence, SentAsk(under: under, generation: generation, ..))) = found else {
         return node_view(mut h)
     }
     match answer {
@@ -545,10 +559,16 @@ fn places_answered(
             send_again(mut h, sequence)
         },
         PlacesRefused(PlacesStale(fence)) => {
-            let held = FleetNamespace(generation: ask.namespace_generation, grant: ask.grant, fence)
-            let _ = hold_fleet_namespace(mut h, generation, held)?
-            if held_fence(h, generation)? > ask.fence {
-                send_again(mut h, sequence)
+            if let Some(asked_under) = view under {
+                let held = FleetNamespace(
+                    generation: asked_under.generation,
+                    grant: asked_under.grant,
+                    fence,
+                )
+                let _ = hold_fleet_namespace(mut h, generation, held)?
+                if held_fence(h, generation)? > asked_under.fence {
+                    send_again(mut h, sequence)
+                }
             }
         },
         PlacesPending => (),
@@ -567,7 +587,6 @@ fn places_answered(
                     | operator.PlacesMalformed
                     | operator.PlacesClosed
                     | operator.PlacesRoomRefused
-                    | operator.PlacesBirthDataFull(..)
                     | operator.PlacesConflict
                     | operator.PlacesOperationReused
                     | operator.PlacesOperationsFull(..)
@@ -577,7 +596,7 @@ fn places_answered(
                     | operator.PlacesUnknown,
             ) => match sequence {
             Durable(seq) => retirement_answered(mut h, seq, answer, mut out)?,
-            Volatile(seq) => fleet_ask_answered(mut h, seq, ask, answer, mut out),
+            Volatile(seq) => fleet_ask_answered(mut h, seq, option.is_some(under), answer, mut out),
         },
     }
     node_view(mut h)
@@ -644,7 +663,7 @@ fn retirement_settled(mut tx: store.Tx, t: Tables, sequence: u64) -> Result[(), 
 fn fleet_ask_answered(
     mut h: Host,
     sequence: u64,
-    ask: operator.PlacesAsk,
+    approved: bool,
     answer: operator.PlacesResult,
     mut out: List[launcher.Request],
 ) waits {
@@ -652,7 +671,7 @@ fn fleet_ask_answered(
     let Some(held) = map.remove(mut h.fleet_places.asks, sequence) else {
         return
     }
-    let body = match fleet_decided(mut h, held, ask, answer, mut out) {
+    let body = match fleet_decided(mut h, held, approved, answer, mut out) {
         Ok(FleetReply(take reply)) => take reply,
         Ok(FleetPage(after, lines)) => {
             let ReadPage(prefix, most, _) = view held.work else {
@@ -685,7 +704,6 @@ fn fleet_stop(why: operator.PlacesRefusal) -> PlaceStop {
         PlacesConflict | PlacesOperationReused => PlaceConflict,
         PlacesUnknown => PlaceGone,
         PlacesOperationsFull(bound) => PlaceFull(kind: 12u8, bound),
-        PlacesBirthDataFull(bound) => PlaceFull(kind: 15u8, bound),
         PlacesNamespaceFull(bound) | PlacesGrantFull(bound) => PlaceFull(kind: 0u8, bound),
         PlacesTenantFull(bound) => PlaceFull(kind: 1u8, bound),
         PlacesDenied
@@ -741,14 +759,14 @@ fn birth_state(
 fn fleet_decided(
     mut h: Host,
     held: FleetAsk,
-    ask: operator.PlacesAsk,
+    approved: bool,
     answer: operator.PlacesResult,
     mut out: List[launcher.Request],
 ) -> Result[FleetOutcome, PlaceStop] waits {
     let id = view held.id
     if let PlacesRefused(why) = answer {
         // No namespace is approved for this root.
-        if ask.action == HeldPlaces {
+        if !approved {
             return Error(PlaceDenied)
         }
         return Error(fleet_stop(why))

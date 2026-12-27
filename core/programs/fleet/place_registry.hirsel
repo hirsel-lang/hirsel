@@ -1,5 +1,7 @@
 /// A host sends its parameter name inside the key, ahead of the application's own.
-pub const PLACE_KEY_BYTES: u64 = 1280
+pub const PLACE_KEY_BYTES: u64 = 1
+    + platform.operator.PLACE_PARAM_BYTES
+    + platform.operator.PLACE_KEY_BYTES
 
 const PLACES_PARTY_BYTES: u64 = 255
 
@@ -18,10 +20,6 @@ pub const GRANT_RIGHT: u64 = 128
 pub const END_RIGHT: u64 = 256
 
 const PLACES_RIGHTS: u64 = 391
-
-/// A create payload fits both the Fleet request frame and one Place's existing
-/// metadata reservation. The metadata reservation is the smaller bound.
-pub const PLACE_BIRTH_DATA_BYTES: u64 = fleet_resources.vector.PLACE_METADATA_BYTES
 
 /// The wire form is `platform.operator.PlaceIdentity`. Records keep their own.
 pub type PlaceIdentity: codec + key + send {
@@ -73,9 +71,6 @@ pub type PlaceState: codec + key + send = PlaceLive | PlaceRetired
 pub type PlaceRecord: codec + key + send {
     key: Bytes,
     seed_digest: Inline[u8, 32],
-    seed: Option[Bytes],
-    settings: Option[Bytes],
-    birth_receipt: Option[Bytes],
     room: PlaceRoom,
     grant: u64,
     operation: Inline[u8, 16],
@@ -83,42 +78,17 @@ pub type PlaceRecord: codec + key + send {
     place: Option[u64]
 }
 
-type FormerPlaceRecord: codec + send {
-    key: Bytes,
-    seed_digest: Inline[u8, 32],
-    room: PlaceRoom,
-    grant: u64,
-    operation: Inline[u8, 16],
-    state: PlaceState,
-    place: Option[u64]
-}
-
-fn restore_place_record(
-    mut _lookup: store.Lookup,
-    _env: (),
-    take row: FormerPlaceRecord,
-) -> Result[PlaceRecord, ()] {
-    let FormerPlaceRecord(
-        key: take key,
-        seed_digest: seed_digest,
-        room: take room,
-        grant: grant,
-        operation: operation,
-        state: state,
-        place: place,
-    ) = take row
-    Ok(PlaceRecord(
-        key: take key,
-        seed_digest,
-        seed: None,
-        settings: None,
-        birth_receipt: None,
-        room: take room,
-        grant,
-        operation,
-        state,
-        place,
-    ))
+/// What a host needs to start a live birth, beyond its record, the App's
+/// configuration and its publications. Only a start reads it, so listing and
+/// seating never load a seed. A birth has one row at most, removed when it
+/// retires, so the limits that count live births bound these bytes too.
+/// `forked` marks a birth whose data comes from another Place. Without that
+/// data it has nothing to start from.
+pub type PlaceStart: codec + key + send {
+    seed: Bytes,
+    creator: Option[Inline[u8, 41]],
+    template: Option[Bytes],
+    forked: bool
 }
 
 pub type PlacesOutcome: codec + key + send = BirthAssigned(Inline[u8, 41]) | GrantAssigned(u64)
@@ -156,6 +126,7 @@ pub type PlaceTables {
     tenants: store.Table[Bytes, PlaceTenant],
     grants: store.Table[(u64, u64), PlacesGrant],
     records: store.Table[PlaceIdentity, PlaceRecord],
+    starts: store.Table[PlaceIdentity, PlaceStart],
     keys: store.Table[(u64, Bytes), Inline[u8, 41]],
     receipts: store.Table[(u64, Inline[u8, 16]), PlacesReceipt]
 }
@@ -252,7 +223,6 @@ fn by_approval_holder(_request: Bytes, row: (PlacesApproval, u64)) -> Result[u64
 fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
     store.evolve(mut d, "fleet.place_namespaces", store.read_list(0, []), (), restore_namespace)?
     store.evolve(mut d, "fleet.place_approvals", store.read_list(0, []), (), restore_approval)?
-    store.evolve(mut d, "fleet.place_records", store.read_list(0, []), (), restore_place_record)?
     let namespaces: store.TableDecl[
         u64,
         PlaceNamespace,
@@ -281,6 +251,10 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
         PlaceIdentity,
         PlaceRecord,
     ] = store.declare_table(mut d, "fleet.place_records")?
+    let starts: store.TableDecl[
+        PlaceIdentity,
+        PlaceStart,
+    ] = store.declare_table(mut d, "fleet.place_starts")?
     let keys: store.TableDecl[
         (u64, Bytes),
         Inline[u8, 41],
@@ -296,6 +270,7 @@ fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
         tenants: store.finish(mut d, take tenants)?,
         grants: store.finish(mut d, take grants)?,
         records: store.finish(mut d, take records)?,
+        starts: store.finish(mut d, take starts)?,
         keys: store.finish(mut d, take keys)?,
         receipts: store.finish(mut d, take receipts)?,
     ))
@@ -555,15 +530,26 @@ fn action_right(action: platform.operator.PlacesAction) -> u64 {
     }
 }
 
+/// An ensure by what its key promises: the room and the seed's digest.
+type EnsureRequest: codec + send =
+    EnsureRequested(Bytes, platform.operator.PlaceRoom, Inline[u8, 32])
+
 fn request_digest(ask: platform.operator.PlacesAsk) -> Inline[u8, 32] {
-    let codec: std.codec.Codec[(u64, u64, u64, platform.operator.PlacesAction)] = std.codec.of()
     let mut raw = b"hirsel fleet Places operation v1\x00"
-    result
-        .unwrap(std.codec.encode(
-        codec,
-        mut raw,
-        (ask.namespace_generation, ask.grant, ask.place, clone(ask.action)),
-    ))
+    let from: std.codec.Codec[(u64, u64, u64)] = std.codec.of()
+    result.unwrap(std.codec.encode(from, mut raw, (ask.namespace_generation, ask.grant, ask.place)))
+    if let EnsurePlace(create) = view ask.action {
+        let ensure: std.codec.Codec[EnsureRequest] = std.codec.of()
+        let asked: EnsureRequest = EnsureRequested(
+            clone(create.key),
+            clone(create.room),
+            std.sha256.hash(create.seed),
+        )
+        result.unwrap(std.codec.encode(ensure, mut raw, asked))
+    } else {
+        let action: std.codec.Codec[platform.operator.PlacesAction] = std.codec.of()
+        result.unwrap(std.codec.encode(action, mut raw, ask.action))
+    }
     std.sha256.hash(raw)
 }
 
@@ -609,6 +595,33 @@ fn replay_receipt(
     }
 }
 
+/// Keeps what `birth` starts from. A caller may repeat an ensure with another
+/// template until a host seats the birth, and that host then creates the last
+/// one named. A seated birth keeps what it has.
+fn keep_start(
+    mut tx: store.Tx,
+    t: PlaceTables,
+    at: PlaceIdentity,
+    create: platform.operator.PlaceCreate,
+    seated: bool,
+) -> Result[(), store.Error] {
+    let start = PlaceStart(
+        seed: clone(create.seed),
+        creator: create.settings.creator,
+        template: clone(create.settings.template),
+        forked: match create.settings.origin {
+            PlaceCreated => false,
+            PlaceForked => true,
+        },
+    )
+    if let Some(kept) = store.fetch(tx, t.starts, at)? {
+        if seated || kept == start {
+            return Ok(())
+        }
+    }
+    store.put(mut tx, t.starts, at, start)
+}
+
 fn ensure_in(
     mut tx: store.Tx,
     e: (PlaceTables, platform.operator.PlacesAsk, Inline[u8, 41], u64),
@@ -617,21 +630,9 @@ fn ensure_in(
     let EnsurePlace(create) = view ask.action else {
         return Ok(PlacesRefused(PlacesMalformed))
     }
-    let seed_digest = std.sha256.hash(create.seed)
-    let receipt_bytes = match view create.birth_receipt {
-        Some(receipt) => list.len(receipt),
-        None => 0u64,
-    }
-    let payload_bytes = int.saturating_add(
-        list.len(create.seed),
-        int.saturating_add(list.len(create.settings), receipt_bytes),
-    )
-    if payload_bytes > PLACE_BIRTH_DATA_BYTES {
-        return Ok(PlacesRefused(PlacesBirthDataFull(PLACE_BIRTH_DATA_BYTES)))
-    }
     let key = view create.key
     let room = view create.room
-    let seed = seed_digest
+    let seed = std.sha256.hash(create.seed)
     let generation = ask.namespace_generation
     let (take held, take chain) = match authorized(tx, t, ask, ENSURE_RIGHT, tenure)? {
         LineageHeld(take space, take chain) => (take space, take chain),
@@ -639,6 +640,10 @@ fn ensure_in(
     }
     let request = request_digest(ask)
     if let Some(take answer) = replay_receipt(tx, t, ask, request)? {
+        if let PlaceEnsured(live, place) = answer {
+            let at = PlaceIdentity(namespace_generation: generation, birth: live)
+            keep_start(mut tx, t, at, create, option.is_some(place))?
+        }
         return Ok(take answer)
     }
     let mut space = take held
@@ -655,41 +660,15 @@ fn ensure_in(
     let kept = recorded_room(room)
     let mut seated: Option[u64] = None
     let known = store.fetch(tx, t.keys, (generation, clone(key)))?
-    // Rows written before S8a have only the digest. The next ensure carries the
-    // missing values and upgrades that row in this same transaction.
     if let Some(live) = known {
         let at = PlaceIdentity(namespace_generation: generation, birth: live)
-        let Some(mut record) = store.fetch(tx, t.records, at)? else {
+        let Some(record) = store.fetch(tx, t.records, at)? else {
             return Error(Conflict("Place key"))
         }
         if record.seed_digest != seed || record.room != kept {
             return Ok(PlacesRefused(PlacesConflict))
         }
-        if let Some(old) = view record.seed {
-            if old != create.seed {
-                return Ok(PlacesRefused(PlacesConflict))
-            }
-        } else {
-            record.seed = Some(clone(create.seed))
-        }
-        if let Some(old) = view record.settings {
-            if old != create.settings {
-                return Ok(PlacesRefused(PlacesConflict))
-            }
-        } else {
-            record.settings = Some(clone(create.settings))
-        }
-        if let Some(receipt) = view create.birth_receipt {
-            if let Some(old) = view record.birth_receipt {
-                if old != receipt {
-                    return Ok(PlacesRefused(PlacesConflict))
-                }
-            } else {
-                record.birth_receipt = Some(clone(receipt))
-            }
-        }
         seated = record.place
-        store.put(mut tx, t.records, at, record)?
     }
     if space.operations >= space.operation_limit {
         return Ok(PlacesRefused(PlacesOperationsFull(space.operation_limit)))
@@ -711,9 +690,6 @@ fn ensure_in(
                 PlaceRecord(
                     key: clone(key),
                     seed_digest: seed,
-                    seed: Some(clone(create.seed)),
-                    settings: Some(clone(create.settings)),
-                    birth_receipt: clone(create.birth_receipt),
                     room: kept,
                     grant: ask.grant,
                     operation: ask.operation,
@@ -726,6 +702,13 @@ fn ensure_in(
             birth
         },
     }
+    keep_start(
+        mut tx,
+        t,
+        PlaceIdentity(namespace_generation: generation, birth: assigned),
+        create,
+        option.is_some(seated),
+    )?
     space.operations += 1
     store.put(mut tx, t.namespaces, generation, space)?
     store.put(
@@ -758,9 +741,7 @@ fn retire_record(mut tx: store.Tx, t: PlaceTables, at: PlaceIdentity) -> Result[
     space.revision += 1
     store.put(mut tx, t.namespaces, generation, space)?
     let _ = store.delete(mut tx, t.keys, (generation, clone(record.key)))?
-    record.seed = None
-    record.settings = None
-    record.birth_receipt = None
+    let _ = store.delete(mut tx, t.starts, at)?
     record.state = PlaceRetired
     store.put(mut tx, t.records, at, record)
 }
@@ -1262,7 +1243,15 @@ fn places_ask_shaped(ask: platform.operator.PlacesAsk) -> bool {
         return false
     }
     match view ask.action {
-        EnsurePlace(create) => list.len(create.key) != 0 && list.len(create.key) <= PLACE_KEY_BYTES,
+        EnsurePlace(
+            create,
+        ) => list.len(create.key) != 0
+            && list.len(create.key) <= PLACE_KEY_BYTES
+            && list.len(create.seed) <= platform.operator.PLACE_SEED_BYTES
+            && match view create.settings.template {
+                Some(selector) => list.len(selector) == platform.operator.TEMPLATE_SELECTOR_BYTES,
+                None => true,
+            },
         ListPlaces(prefix, _, limit) => limit != 0 && list.len(prefix) <= PLACE_KEY_BYTES,
         DelegatePlaces(holder, ..) => holder != 0,
         platform.operator.RetirePlace(..)
@@ -1472,9 +1461,10 @@ fn answer_places(
         return Ok(None)
     }
     let answer = decide_places(mut c, mut d, mut db, ask, host_links.local_incarnation(hub))?
-    let proof = sign_bytes(d.signer, platform.operator.places_answer_message(ask, answer))
+    let asked = platform.operator.places_ask_digest(ask)
+    let proof = sign_bytes(d.signer, platform.operator.places_answer_message(asked, answer))
         ?=> |_| Storage
-    Ok(Some(PlacesAnswerFrame(clone(ask), take answer, take proof)))
+    Ok(Some(PlacesAnswerFrame(asked, take answer, take proof)))
 }
 
 /// Answers the Places requests of the Catalog that shares the controller's host.
@@ -1511,8 +1501,8 @@ pub fn founder_places_pump(
         }
         after = seq
         let answered = answer_places(mut c, mut d, mut db, hub, me, incarnation, ask, sig)?
-        if let Some(PlacesAnswerFrame(take of, take answer, take proof)) = take answered {
-            let _ = local_catalog(clock, net, PlacesAnsweredAsk(take of, take answer, take proof))
+        if let Some(PlacesAnswerFrame(asked, take answer, take proof)) = take answered {
+            let _ = local_catalog(clock, net, PlacesAnsweredAsk(asked, take answer, take proof))
         }
     }
     if after == 0u64 {

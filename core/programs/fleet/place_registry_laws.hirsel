@@ -77,7 +77,7 @@ fn law_send_places(
         platform.operator.places_ask_message(ask),
         mut sig,
     ))
-    live.send_stream(mut cl.b.hub, 0, PlacesAskFrame(clone(ask), take sig))
+    live.send_places_ask(mut cl.places1, mut cl.b.hub, 0, ask, sig, host.mono_ns(cl.clock))
 }
 
 fn law_places(
@@ -89,15 +89,26 @@ fn law_places(
 ) -> platform.operator.PlacesResult waits {
     list.clear(mut cl.wires1)
     law_send_places(mut cl, random, key, ask)
+    law_answer(mut cl, clock, random, ask)
+}
+
+/// Waits for the answer to a request sent once.
+fn law_answer(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    ask: platform.operator.PlacesAsk,
+) -> platform.operator.PlacesResult waits {
+    let asked = platform.operator.places_ask_digest(ask)
     let start = host.mono_ns(clock)
     loop {
         move_step(mut cl, clock, random)
         for wire in cl.wires1 {
             if let PlacesAnswerFrame(echo, answer, signature) = wire {
-                if echo == ask
+                if echo == asked
                     && ed25519.verify(
                         result.unwrap(std.hex.decode_string(FLEET_PUBLIC)),
-                        platform.operator.places_answer_message(ask, answer),
+                        platform.operator.places_answer_message(asked, answer),
                         signature,
                     ) {
                     return clone(answer)
@@ -119,15 +130,23 @@ fn law_charges(cl: MoveCluster, generation: u64) -> (u64, u64, u64) waits {
     (space.held, tenant.held, root.held)
 }
 
-fn law_record(
+/// What a start of this birth would read, `None` once nothing may start it.
+fn law_start(
     cl: MoveCluster,
     generation: u64,
     birth: Inline[u8, 41],
-) -> live.PlaceRecord waits {
+) -> Option[live.PlaceStart] waits {
     let reader = result.unwrap(store.reader(cl.db))
-    let snap = store.snapshot(cl.db)
     let at = live.PlaceIdentity(namespace_generation: generation, birth)
-    option.unwrap(result.unwrap(store.get(reader, snap, cl.control.tables.identities.records, at)))
+    result.unwrap(store.get(reader, store.snapshot(cl.db), cl.control.tables.identities.starts, at))
+}
+
+fn law_settings(template: Option[Bytes]) -> platform.operator.PlaceSettings {
+    platform.operator.PlaceSettings(
+        creator: Some([3u8; 41]),
+        template: clone(template),
+        origin: PlaceCreated,
+    )
 }
 
 fn law_ensure(key: String, seed: u8) -> platform.operator.PlacesAction {
@@ -135,20 +154,39 @@ fn law_ensure(key: String, seed: u8) -> platform.operator.PlacesAction {
         key: clone(string.as_bytes(key)),
         room: PackedRoom,
         seed: [seed; 32],
-        settings: b"law-settings",
-        birth_receipt: None,
+        settings: law_settings(None),
     ))
 }
 
-fn law_oversized_ensure(key: String) -> platform.operator.PlacesAction {
+fn law_ensure_template(key: String, seed: u8, template: u8) -> platform.operator.PlacesAction {
+    let mut made = law_ensure(key, seed)
+    if let EnsurePlace(mut create) = made {
+        create.settings.template = Some([template; 32])
+    }
+    take made
+}
+
+/// The longest key a host sends: its parameter's name and the caller's key.
+fn law_longest_key() -> Bytes {
+    let mut key: Bytes = [255u8]
+    list.fill(mut key, 255 + 1024, 1u8)
+    take key
+}
+
+/// A seed that a Store's journal cannot make small.
+fn law_seed(count: u64) -> Bytes {
     let mut seed: Bytes = list.new()
-    list.fill(mut seed, live.PLACE_BIRTH_DATA_BYTES, 7u8)
+    list.fill(mut seed, count, 0u8)
+    host.random(provide.random(7), mut seed)
+    take seed
+}
+
+fn law_large_ensure(seed_bytes: u64, template: u8) -> platform.operator.PlacesAction {
     EnsurePlace(platform.operator.PlaceCreate(
-        key: clone(string.as_bytes(key)),
+        key: law_longest_key(),
         room: PackedRoom,
-        seed: take seed,
-        settings: b"x",
-        birth_receipt: None,
+        seed: law_seed(seed_bytes),
+        settings: law_settings(Some([template; 32])),
     ))
 }
 
@@ -200,12 +238,17 @@ fn law_seat(mut cl: MoveCluster, place: u64, node: u64, incarnation: u64) waits 
 
 @test
 fn fleet_ensures_one_birth_across_a_lost_reply(
+    parent: Dir,
     network: Net,
     clock: Clock,
     random: Random,
     tasks: Tasks,
 ) -> Result[(), ()] waits {
-    let mut cl = move_cluster(network, clock, random, tasks)
+    // On a disk, so its journal shows what a repeated ensure writes.
+    let mut opening = store.writer_opening(Directory, 268435456u64, store.default_settings())
+    opening.settings.create = Some(true)
+    let db = result.unwrap(store.open(tasks, fork_law_dir(parent), clock, random, opening))
+    let mut cl = move_cluster_on(network, clock, random, tasks, PLACES, take db)
     let key = want_key(mut cl, random)
     law_caller(mut cl, 21, 21)
     law_caller(mut cl, 22, 22)
@@ -244,29 +287,53 @@ fn fleet_ensures_one_birth_across_a_lost_reply(
     assert(law_places(mut cl, clock, random, key, again) == PlaceEnsured(birth, None))
     let conflicting = law_request(generation, 21, 1, 5, 3, law_ensure("a", 2))
     assert(law_places(mut cl, clock, random, key, conflicting) == PlacesRefused(PlacesConflict))
-    let saved = law_record(cl, generation, birth)
-    assert(saved.seed == Some([1u8; 32]))
-    assert(saved.settings == Some(b"law-settings"))
-    assert(saved.birth_receipt == None)
     let reused = law_request(generation, 21, 1, 5, 1, law_ensure("b", 1))
     assert(law_places(mut cl, clock, random, key, reused) == PlacesRefused(PlacesOperationReused))
     assert(law_charges(cl, generation) == (1u64, 8u64, 1u64))
 
-    let second = law_request(generation, 21, 1, 5, 4, law_ensure("b", 1))
-    let PlaceEnsured(sibling, None) = law_places(mut cl, clock, random, key, second) else {
+    // The largest create a host admits, and one byte more.
+    let past = law_request(generation, 21, 1, 5, 8, law_large_ensure(65537, 4))
+    assert(law_places(mut cl, clock, random, key, past) == PlacesRefused(PlacesMalformed))
+    let second = law_request(generation, 21, 1, 5, 4, law_large_ensure(65536, 4))
+    // The host misses confirmations, then the controller loses the parts it had.
+    law_send_places(mut cl, random, key, second)
+    let begun = host.mono_ns(clock)
+    while cl.places1.queued[0].next == 0 {
+        move_step(mut cl, clock, random)
+        check_time(clock, begun, "no part of the large request arrived")
+    }
+    cl.deaf1 = true
+    idle_until(mut cl, clock, random, 300000000)
+    reopen_controller(mut cl, random)
+    cl.deaf1 = false
+    let PlaceEnsured(sibling, None) = law_answer(mut cl, clock, random, second) else {
         fail("the tenant's last slot was refused")
     }
     assert(sibling != birth)
+    let mut start = live.PlaceStart(
+        seed: law_seed(65536),
+        creator: Some([3u8; 41]),
+        template: Some([4u8; 32]),
+        forked: false,
+    )
+    assert(law_start(cl, generation, sibling) == Some(clone(start)))
+
+    // Only another template changes what an unseated birth starts from.
+    let journaled = store.accounts(cl.db).journal
+    assert(law_places(mut cl, clock, random, key, second) == PlaceEnsured(sibling, None))
+    let same = law_request(generation, 21, 1, 5, 9, law_large_ensure(65536, 4))
+    assert(law_places(mut cl, clock, random, key, same) == PlaceEnsured(sibling, None))
+    let written = store.accounts(cl.db).journal - journaled
+    assert(written > 0 && written < 65536)
+    for (op, template) in [(10u8, 5u8), (10u8, 6u8)] {
+        let newer = law_request(generation, 21, 1, 5, op, law_large_ensure(65536, template))
+        assert(law_places(mut cl, clock, random, key, newer) == PlaceEnsured(sibling, None))
+        start.template = Some([template; 32])
+        assert(law_start(cl, generation, sibling) == Some(clone(start)))
+    }
     let third = law_request(generation, 21, 1, 5, 5, law_ensure("c", 1))
     assert(law_places(mut cl, clock, random, key, third) == PlacesRefused(PlacesTenantFull(9)))
     assert(law_charges(cl, generation) == (2u64, 9u64, 2u64))
-    let before_oversized = law_charges(cl, generation)
-    let oversized = law_request(generation, 21, 1, 5, 8, law_oversized_ensure("oversized"))
-    assert(
-        law_places(mut cl, clock, random, key, oversized)
-            == PlacesRefused(PlacesBirthDataFull(live.PLACE_BIRTH_DATA_BYTES)),
-    )
-    assert(law_charges(cl, generation) == before_oversized)
 
     // The next controller tenure answers the operation again, under its own fence only.
     let late = live.decide_places(mut cl.control, mut cl.deliveries, mut cl.db, first, 6)
@@ -295,15 +362,8 @@ fn fleet_ensures_one_birth_across_a_lost_reply(
 
     // Host 1 runs as incarnation 6. It restarted since it took a seat recorded at 5.
     let held = law_request(0, 21, 0, 0, 0, HeldPlaces)
-    let page = law_request(generation, 21, 1, 5, 6, ListPlaces(b"b", None, 1))
-    let retire = law_request(
-        generation,
-        21,
-        1,
-        5,
-        7,
-        RetirePlace(clone(string.as_bytes("b")), sibling),
-    )
+    let page = law_request(generation, 21, 1, 5, 6, ListPlaces(law_longest_key(), None, 1))
+    let retire = law_request(generation, 21, 1, 5, 7, RetirePlace(law_longest_key(), sibling))
     for (node, taken_at) in [(1u64, 7u64), (2u64, 6u64)] {
         law_seat(mut cl, 21, node, taken_at)
         for ask in [clone(held), clone(page), clone(retire)] {
@@ -325,10 +385,11 @@ fn fleet_ensures_one_birth_across_a_lost_reply(
     idle_until(mut cl, clock, random, TEN_RESENDS_NS)
     for wire in cl.wires1 {
         if let PlacesAnswerFrame(echo, ..) = wire {
-            assert(echo != earlier)
+            assert(echo != platform.operator.places_ask_digest(earlier))
         }
     }
     assert(law_places(mut cl, clock, random, key, retire) == PlaceEnded(sibling, EraseNothing))
+    assert(law_start(cl, generation, sibling) == None)
     move_done(take cl)
 }
 
@@ -351,6 +412,12 @@ fn fleet_retires_a_birth_once(
     send_want(mut cl, want)
     await_grants(mut cl, clock, random, want.place, 1)
 
+    // A seated birth keeps the template its host created it with.
+    let seated = law_start(cl, generation, birth)
+    let later = law_request(generation, 21, 1, 5, 5, law_ensure_template("a", 1, 8))
+    assert(law_places(mut cl, clock, random, key, later) == PlaceEnsured(birth, Some(want.place)))
+    assert(option.is_some(seated) && law_start(cl, generation, birth) == seated)
+
     let removal = law_request(
         generation,
         21,
@@ -366,6 +433,7 @@ fn fleet_retires_a_birth_once(
         check_time(clock, start, "the retirement was not recorded")
     }
     reopen_controller(mut cl, random)
+    assert(law_start(cl, generation, birth) == None)
     let PlaceEnded(
         ended,
         EraseOwed(place, _),
@@ -527,8 +595,6 @@ fn fleet_places_outlive_the_grant_that_paid_for_them(
         RetirePlace(clone(string.as_bytes("a")), birth),
     )
     assert(law_places(mut cl, clock, random, key, removal) == PlaceEnded(birth, EraseNothing))
-    let cleared = law_record(cl, generation, birth)
-    assert(cleared.seed == None && cleared.settings == None && cleared.birth_receipt == None)
     assert(law_charges(cl, generation) == (1u64, 8u64, 1u64))
     move_done(take cl)
 }
@@ -700,5 +766,103 @@ fn fleet_delegation_is_confined_to_live_places_in_its_namespace(
         ))
             == PlacesDelegated(4, 5),
     )
+    move_done(take cl)
+}
+
+/// Whether `raw` has `secret` as it is, in hex or in base64.
+fn law_shows(raw: Bytes, secret: Bytes) -> bool {
+    let mut text = string.new()
+    std.base64.encode(mut text, secret)
+    let mut url = string.new()
+    std.base64.encode_url(mut url, secret, false)
+    for form in [
+        clone(secret),
+        clone(string.as_bytes("\(secret:x)")),
+        clone(string.as_bytes(text)),
+        clone(string.as_bytes(url)),
+    ] {
+        for at in 0u64 .. list.len(raw) {
+            if list.starts_with_at(raw, at, form) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@test
+fn fleet_shows_no_seed_or_settings_of_a_birth(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let key = want_key(mut cl, random)
+    law_caller(mut cl, 21, 21)
+    let generation = law_approve(mut cl, 21, 3, 8)
+    // A multiple of three bytes, so its base64 is the same inside a longer value.
+    let seed = b"a seed no output may ever show"
+    let template = b"the template no output may show!"
+    let mut create = platform.operator.PlaceCreate(
+        key: b"a",
+        room: PackedRoom,
+        seed: clone(seed),
+        settings: law_settings(Some(clone(template))),
+    )
+    let creator = b"the creator whose birth no output shows..."
+    let mut made_by: Inline[u8, 41] = [0; 41]
+    for i in 0u64 .. 41 {
+        made_by[i] = creator[i]
+    }
+    create.settings.creator = Some(made_by)
+    let inspect: platform.operator.PlacesAction = InspectPlace(b"a", None)
+
+    list.clear(mut cl.wires1)
+    let mut ask = law_request(generation, 21, 1, 5, 1, EnsurePlace(clone(create)))
+    law_send_places(mut cl, random, key, ask)
+    let PlaceEnsured(birth, None) = law_answer(mut cl, clock, random, ask) else {
+        fail("the birth was not ensured")
+    }
+    let mut other = clone(create)
+    list.push(mut other.seed, 1u8)
+    let mut full = clone(create)
+    full.key = b"b"
+    let mut past = clone(create)
+    past.settings.template = Some(clone(seed))
+    let mut op = 2u8
+    let steps: List[
+        (platform.operator.PlacesAction, Option[platform.operator.PlacesRefusal]),
+    ] = [
+        (EnsurePlace(take other), Some(PlacesConflict)),
+        (EnsurePlace(take full), Some(PlacesTenantFull(8))),
+        (EnsurePlace(take past), Some(PlacesMalformed)),
+        (ListPlaces(b"", None, 8), None),
+        (take inspect, None),
+        (RetirePlace(b"a", birth), None),
+    ]
+    for (action, refusal) in steps {
+        ask = law_request(generation, 21, 1, 5, op, action)
+        law_send_places(mut cl, random, key, ask)
+        let answer = law_answer(mut cl, clock, random, ask)
+        if let Some(why) = refusal {
+            assert(answer == PlacesRefused(clone(why)))
+        } else if let PlacesRefused(_) = answer {
+            fail("an allowed request was refused")
+        }
+        op += 1
+    }
+
+    let mut shown: Bytes = list.new()
+    let wire: std.codec.Codec[live.Wire] = std.codec.of()
+    for sent in cl.wires1 {
+        result.unwrap(std.codec.encode(wire, mut shown, sent))
+    }
+    let status: std.codec.Codec[Option[live.DrainStatus]] = std.codec.of()
+    let drained = live.drain_status(cl.control, cl.root.hub, 1)
+    result.unwrap(std.codec.encode(status, mut shown, drained))
+    assert(!law_shows(shown, seed))
+    assert(!law_shows(shown, template))
+    assert(!law_shows(shown, list.slice(creator, 0, 39)))
     move_done(take cl)
 }

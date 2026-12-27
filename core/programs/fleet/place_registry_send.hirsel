@@ -1,0 +1,173 @@
+/// Parts of one ask on the link at a time. The first window of a new
+/// connection carries them, so none waits long enough to expire.
+const PLACES_WINDOW: u64 = 8
+
+const PLACES_PART_RESEND_NS: u64 = 250000000
+
+/// The Catalog's caller has its answer by then, or has given up.
+const PLACES_SEND_NS: u64 = 10000000000
+
+const PLACES_QUEUED: u64 = 256
+
+/// `next` is the offset the controller holds, and `sent` the one the link took.
+type QueuedAsk {
+    asked: Inline[u8, 32],
+    digest: Inline[u8, 32],
+    raw: Bytes,
+    next: u64,
+    sent: u64,
+    due_ns: u64,
+    moved_ns: u64
+}
+
+/// The Places requests of a host that need more than one datagram. They leave
+/// one at a time, each resumed from the last part the controller confirmed.
+pub type PlacesSends {
+    queued: List[QueuedAsk]
+}
+
+pub fn places_sends() -> PlacesSends {
+    PlacesSends(queued: list.new())
+}
+
+/// Sends a request, or queues it when it needs parts. A Catalog repeats an
+/// unanswered request with a new signature. The queued one goes on as it is.
+pub fn send_places_ask(
+    mut sends: PlacesSends,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    ask: platform.operator.PlacesAsk,
+    signature: Bytes,
+    now: u64,
+) {
+    let co: std.codec.Codec[Wire] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result.unwrap(std.codec.encode(co, mut raw, PlacesAskFrame(clone(ask), clone(signature))))
+    if list.len(raw) <= host_links.RPC_BODY_MAX {
+        let _ = host_links.rpc(mut hub, controller, 0, take raw)
+        return
+    }
+    let asked = platform.operator.places_ask_digest(ask)
+    for held in sends.queued {
+        if held.asked == asked {
+            return
+        }
+    }
+    if list.len(sends.queued) >= PLACES_QUEUED {
+        return
+    }
+    let digest = std.sha256.hash(raw)
+    list.push(
+        mut sends.queued,
+        QueuedAsk(asked, digest, raw: take raw, next: 0, sent: 0, due_ns: 0, moved_ns: now),
+    )
+    pump_places_sends(mut sends, mut hub, controller, now)
+}
+
+fn drop_first_ask(mut sends: PlacesSends, now: u64) {
+    let _ = list.remove(mut sends.queued, 0)
+    if list.len(sends.queued) > 0 {
+        sends.queued[0].moved_ns = now
+    }
+}
+
+/// Sends what the window still admits, and again whatever stayed unconfirmed.
+pub fn pump_places_sends(
+    mut sends: PlacesSends,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    now: u64,
+) {
+    while list.len(sends.queued) > 0
+        && now >= int.saturating_add(sends.queued[0].moved_ns, PLACES_SEND_NS) {
+        drop_first_ask(mut sends, now)
+    }
+    if list.len(sends.queued) == 0 || !host_links.connected(hub, controller) {
+        return
+    }
+    let raw = replace(mut sends.queued[0].raw, list.new())
+    let digest = sends.queued[0].digest
+    let size = list.len(raw)
+    let next = sends.queued[0].next
+    let mut sent = sends.queued[0].sent
+    if now >= sends.queued[0].due_ns {
+        sent = next
+    }
+    let end = order.min(size, next + PLACES_WINDOW * REGISTRATION_PART)
+    while sent < end {
+        let stop = order.min(sent + REGISTRATION_PART, size)
+        send(
+            mut hub,
+            controller,
+            0,
+            PlacesAskPart(digest, sent, size, clone(list.slice(raw, sent, stop))),
+        )
+        sent = stop
+        sends.queued[0].due_ns = int.saturating_add(now, PLACES_PART_RESEND_NS)
+    }
+    sends.queued[0].sent = sent
+    sends.queued[0].raw = take raw
+}
+
+/// When the first queued request has to be sent again.
+pub fn places_sends_due(sends: PlacesSends) -> Option[u64] {
+    if list.len(sends.queued) == 0 {
+        return None
+    }
+    Some(sends.queued[0].due_ns)
+}
+
+/// The controller holds the request up to `next`. Zero after more was
+/// confirmed means it lost what it held, so the request starts over.
+pub fn places_part_held(
+    mut sends: PlacesSends,
+    mut hub: host_links.HostLinks,
+    controller: u64,
+    digest: Inline[u8, 32],
+    next: u64,
+    now: u64,
+) {
+    if list.len(sends.queued) == 0 || sends.queued[0].digest != digest {
+        return
+    }
+    if next >= list.len(sends.queued[0].raw) {
+        drop_first_ask(mut sends, now)
+    } else if next > sends.queued[0].next {
+        sends.queued[0].next = next
+        sends.queued[0].sent = order.max(sends.queued[0].sent, next)
+        sends.queued[0].due_ns = int.saturating_add(now, PLACES_PART_RESEND_NS)
+        sends.queued[0].moved_ns = now
+    } else if next == 0 && sends.queued[0].next != 0 {
+        sends.queued[0].next = 0
+        sends.queued[0].sent = 0
+    } else {
+        return
+    }
+    pump_places_sends(mut sends, mut hub, controller, now)
+}
+
+/// Joins the parts of a host's request and confirms what this controller holds.
+fn receive_places_part(
+    mut frames: StreamFrames,
+    mut hub: host_links.HostLinks,
+    node: u64,
+    incarnation: u64,
+    digest: Inline[u8, 32],
+    at: u64,
+    size: u64,
+    part: Bytes,
+) -> Option[(platform.operator.PlacesAsk, Bytes)] {
+    match receive_part(mut frames.places, node, incarnation, digest, at, size, part) {
+        More(next) => {
+            send(mut hub, node, 0, PlacesAskPartAck(digest, next))
+            None
+        },
+        Complete(raw) => {
+            send(mut hub, node, 0, PlacesAskPartAck(digest, size))
+            let Some(PlacesAskFrame(take ask, take signature)) = decode(raw) else {
+                return None
+            }
+            Some((take ask, take signature))
+        },
+    }
+}
