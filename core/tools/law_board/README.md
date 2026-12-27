@@ -71,8 +71,10 @@ ledger `core/front/cases.txt`. This is the manual command; Linux CI runs it as `
 ```bash
 "$HIRSEL_BIN" run core/tools/law_board --offline --grant Stdout --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/scratch" -- \
-  --root "$PWD" --scratch "$scratch" --logs "$work/logs" --scope corpus
+  --root "$PWD" --scratch "$scratch" --logs "$work/logs" --scope corpus --width 8
 ```
+
+`--width N` limits concurrent corpus launches and defaults to 8.
 
 Any difference is red as `law:local/front_cases@1:inventory` and is printed with its case. The run
 writes the ledger it saw to `cases.txt` in the log directory.
