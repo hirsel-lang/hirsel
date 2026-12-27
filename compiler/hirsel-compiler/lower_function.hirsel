@@ -1368,24 +1368,25 @@ fn initial_probes(
     c: check.Checked,
     p: Program,
     lidx: check.LoweringIndex,
+    keyed: bool,
     queue: List[u64],
+    workers: u64,
 ) -> List[Option[ObservedProbe]] {
     let count = list.len(queue)
-    let workers = native.worker_count(count)
-    if workers < 2 {
-        return []
-    }
     let mut costs: List[u64] = list.with_capacity(count)
     for i in queue {
         ir.push(mut costs, native.lowering_cost(m, c, i))
     }
     let owner = native.balance(costs, workers)
     let order = native.visits(count, m.visits)
-    let Some(take streams) = native.par_map(
+    let Some(
+        take streams,
+    ) = native.seeded_map(
         workers,
-        scoped fn(w: u64) -> Bytes {
-            let mut wp = native.worker_lower_program(p, true)
-            let mut wlidx = check.worker_lowering_index(lidx, c, true, count)
+        m.visits,
+        scoped fn(w: u64, shared: bool) -> Bytes {
+            let mut wp = native.worker_lower_program(p, shared)
+            let mut wlidx = check.worker_lowering_index(lidx, c, shared, count)
             let mut buf: Bytes = []
             for k in 0u64 .. count {
                 let q = native.visit(order, k)
@@ -1393,19 +1394,32 @@ fn initial_probes(
                     continue
                 }
                 let i = queue[q]
-                let key = check.lowering_body_key(
-                    m,
-                    c,
-                    mut wlidx,
-                    i,
-                    wp.header_counts,
-                    wp.view_ptrs,
-                    wp.inline_loans,
-                    wp.recursive,
-                    wp.verifier_units,
-                )
-                let row = observe(m, c, i, mut wp, key)
-                let Some(digest) = row.body else {
+                let digest = if keyed {
+                    let Some(
+                        key,
+                    ) = check.lowering_body_key(
+                        m,
+                        c,
+                        mut wlidx,
+                        i,
+                        wp.header_counts,
+                        wp.view_ptrs,
+                        wp.inline_loans,
+                        wp.recursive,
+                        wp.verifier_units,
+                    ) else {
+                        continue
+                    }
+                    key
+                } else {
+                    [0u32; 8]
+                }
+                let row = observe(m, c, i, mut wp, Some(digest))
+                if has_needed_bodies(wp.needed_bodies) {
+                    wp.needed_bodies = ir.empty_list()
+                    continue
+                }
+                if row.body == None {
                     continue
                 }
                 ir.put_word_le(mut buf, q)
@@ -1467,7 +1481,11 @@ fn initial_probes(
             let i = queue[q]
             let words = left_out(same, p.read[i], words(m, c, c.signatures[i].result))
             let row = ObservedProbe(
-                body: Some(key),
+                body: if keyed {
+                    Some(key)
+                } else {
+                    None
+                },
                 same: take same,
                 words: take words,
                 callees: take callees,
@@ -1805,10 +1823,7 @@ fn plan_results(
     let mut queue: List[u64] = ir.empty_list()
     current = probes()
     let testing = c.test_entry || !list.is_empty(c.test_dispatch)
-    let has_rows = base != None || testing || c.entry != None && !p.tasks
-    if has_rows {
-        current.bodies = check.body_rows(m, c, mut lidx, previous.bodies)
-    }
+    current.bodies = check.body_rows(m, c, mut lidx, previous.bodies)
     check.missing_row_bodies(m, c, lidx, current.bodies, mut p.needed_bodies)
     if p.tasks {
         unread_protected_bodies(m, c, mut p.needed_bodies)
@@ -1823,7 +1838,6 @@ fn plan_results(
         shared_values,
         lidx,
         current.bodies,
-        has_rows,
         previous.around_all,
         previous.view_ptrs,
     )
@@ -1885,16 +1899,18 @@ fn plan_results(
         current.base = base
     }
     let same = limit > 0 && previous.base == base && mostly_saved(previous, lidx, queue)
-    if base != None && !same && !p.tasks && c.entry != None && native.worker_count(n) > 1 {
+    if !same && !p.tasks && c.entry != None && native.worker_count(n) > 1 {
         for u in m.units {
             if u.len > 0 {
                 let _ = check.source_position(m, mut p.lines, ir.narrow(u.start))
             }
         }
     }
-    let mut prepared: List[Option[ObservedProbe]] = if base != None && !same && limit > 0 {
+    let waiting = list.len(queue)
+    let workers = native.seeded_width(native.worker_count(waiting), waiting, m.visits)
+    let mut prepared: List[Option[ObservedProbe]] = if !same && workers > 1 {
         prepare_all_locals(m, c, mut p)
-        initial_probes(m, c, p, lidx, queue)
+        initial_probes(m, c, p, lidx, base != None, queue, workers)
     } else {
         []
     }

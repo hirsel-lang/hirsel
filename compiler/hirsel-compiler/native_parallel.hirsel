@@ -276,7 +276,6 @@ fn record_wave(
     started: u64,
     joined: u64,
     deferred_jobs: u64,
-    deferred_bytes: u64,
 ) {
     let end = clock_ns()
     let mut low = int.U64_MAX
@@ -313,212 +312,9 @@ fn record_wave(
             skew_ns: high - low,
             merge_ns: end - joined,
             deferred_jobs: deferred_jobs,
-            deferred_bytes: deferred_bytes,
         ),
     )
 }
-
-type MemberJobs {
-    ready: List[member.Member],
-    bodies: List[(u32, ir.Body)],
-    positions: List[u64],
-}
-
-fn compile_batch_parallel(
-    m: source.syntax.Module,
-    c: check.Checked,
-    jobs: List[(u32, ir.Body)],
-    workers: u64,
-    target: member.Target,
-    profile: Codegen,
-    launcher: bool,
-    lower_err: Option[String],
-    mut spans: Spans,
-) -> Result[List[Option[member.Member]], String] {
-    let count = list.len(jobs)
-    let mut costs: List[u64] = list.with_capacity(count)
-    for (_, body) in jobs {
-        ir.push(mut costs, list.len(body.insts) + 1)
-    }
-    let plan = schedule(costs, workers, m.visits, BySize)
-    let observing = !list.is_empty(spans.passes.detail)
-    let started = if observing {
-        clock_ns()
-    } else {
-        0u64
-    }
-    let Some(take bufs) = par_map(
-        workers,
-        scoped fn(w: u64) -> Bytes {
-            let mut buf: Bytes = list.with_capacity(262144)
-            ir.put_byte(mut buf, 0u8)
-            let mut timed = no_spans()
-            if observing {
-                lower.observe_passes(mut timed.passes)
-            }
-            let mut scratch = backend_scratch()
-            let mut at = clock_ns()
-            let mut first_error = count
-            for q in view plan.queues[w] {
-                if q >= first_error {
-                    continue
-                }
-                let (id, body) = view jobs[q]
-                begin_work(m, c, int.widen(id))
-                match compile_body_job(
-                    m,
-                    c,
-                    body,
-                    id,
-                    target,
-                    profile,
-                    launcher,
-                    mut timed.passes,
-                    mut scratch,
-                ) {
-                    Ok(take item) => {
-                        if first_error == count {
-                            encode_member(mut buf, item)
-                        }
-                    }
-                    Error(why) => {
-                        buf = [1u8]
-                        wr32(mut buf, q)
-                        let raw = string.as_bytes(why)
-                        wr32(mut buf, list.len(raw))
-                        ir.extend(mut buf, raw)
-                        first_error = q
-                    }
-                }
-            }
-            worklog.end()
-            lap(mut at, mut timed.compile)
-            put_spans(mut buf, timed)
-            take buf
-        },
-    ) else {
-        return Ok([])
-    }
-    let joined = if observing {
-        clock_ns()
-    } else {
-        0u64
-    }
-    let mut err_q = count
-    let mut err_msg = ""
-    for w in 0u64 .. workers {
-        let buf = view bufs[w]
-        if list.is_empty(buf) {
-            return Ok([])
-        }
-        let tag = buf[0]
-        if tag == 1 {
-            let mut pos = 1u64
-            let mut ok = true
-            let q = rd32(buf, mut pos, mut ok)
-            let elen = rd32(buf, mut pos, mut ok)
-            if !ok || pos + elen > list.len(buf) {
-                return Ok([])
-            }
-            let Ok(take why) = ir.from_utf8(ir.dup(ir.slice_list(buf, pos, pos + elen))) else {
-                return Ok([])
-            }
-            if q < err_q {
-                err_q = q
-                err_msg = take why
-            }
-        } else if tag != 0 {
-            return Ok([])
-        }
-    }
-    if err_q < count {
-        return Error(take err_msg)
-    }
-    if let Some(why) = view lower_err {
-        return Error(ir.dup(why))
-    }
-    for buf in bufs {
-        let _ = take_spans(buf, mut spans)
-    }
-    let mut results: List[Option[member.Member]] = list.with_capacity(count)
-    for _ in jobs {
-        ir.push(mut results, None)
-    }
-    let mut ok = true
-    for w in 0u64 .. workers {
-        let mut pos = 1u64
-        for q in view plan.queues[w] {
-            let item = decode_member(bufs[w], mut pos, jobs[q].0, target, mut ok)
-            if !ok {
-                return Ok([])
-            }
-            results[q] = Some(take item)
-        }
-    }
-    if observing {
-        record_wave(mut spans, "encode", count, bufs, started, joined, 0, 0)
-    }
-    Ok(take results)
-}
-
-// The first members were ready, the rest were compiled in the gaps.
-fn restore_link_order(mut items: List[member.Member], positions: List[u64]) {
-    let n = list.len(items)
-    if list.is_empty(positions) || positions[0] == n - list.len(positions) {
-        return
-    }
-    if list.len(positions) < PARALLEL_MIN_JOBS {
-        // Every nontrivial cycle includes a compiled member. A ready member
-        // moves right by the number of gaps up to its destination.
-        let ready = n - list.len(positions)
-        let mut done: Inline[bool, PARALLEL_MIN_JOBS] = [false; 16]
-        for q in 0u64 .. list.len(positions) {
-            if done[q] {
-                continue
-            }
-            let start = ready + q
-            let mut i = start
-            let mut gaps = 0u64
-            loop {
-                if i >= ready {
-                    let row = i - ready
-                    done[row] = true
-                    i = positions[row]
-                    gaps = row + 1
-                } else {
-                    while gaps < list.len(positions) && positions[gaps] <= i + gaps {
-                        gaps += 1
-                    }
-                    i += gaps
-                }
-                if i == start {
-                    break
-                }
-                list.swap(mut items, start, i)
-            }
-        }
-        return
-    }
-    let mut to: List[u64] = list.with_capacity(n)
-    let mut q = 0u64
-    for i in 0u64 .. n {
-        if q < list.len(positions) && positions[q] == i {
-            q += 1
-        } else {
-            ir.push(mut to, i)
-        }
-    }
-    ir.extend(mut to, positions)
-    for i in 0u64 .. n {
-        while to[i] != i {
-            let j = to[i]
-            list.swap(mut to, i, j)
-            list.swap(mut items, i, j)
-        }
-    }
-}
-
-const PAR_WAVE_MIN_JOBS: u64 = 32
 
 // Units workers borrow the caller's immutable rows; the Linux hook hands back
 // the caller's own list. A program dropped on the calling thread must own
@@ -632,264 +428,6 @@ pkg fn worker_lower_program(p: lower.Program, shared: bool) -> lower.Program {
     )
 }
 
-fn helper_slot(helpers: List[(u8, u32)], kind: u8, ty: u32) -> Option[u64] {
-    for i in 0u64 .. list.len(helpers) {
-        let (hk, ht) = helpers[i]
-        if hk == kind && ht == ty {
-            return Some(i)
-        }
-    }
-    None
-}
-
-fn intern_wave_helper(mut p: lower.Program, kind: u8, ty: u32) -> u64 {
-    if let Some(i) = helper_slot(p.helpers, kind, ty) {
-        return i
-    }
-    let k = list.len(p.helpers)
-    ir.push(mut p.helpers, (kind, ty))
-    k
-}
-
-fn remap_wave_fn(f: u32, h_base: u64, remap: List[u32]) -> u32 {
-    let fi: u64 = int.widen(f)
-    if fi >= h_base {
-        let off = fi - h_base
-        if off < list.len(remap) {
-            return remap[off]
-        }
-    }
-    f
-}
-
-fn compile_wave_fused(
-    s: Session,
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut p: lower.Program,
-    mut seen: List[bool],
-    mut pending: List[u32],
-    wave_start: u64,
-    wave_end: u64,
-    target: member.Target,
-    allow_hooks: bool,
-    launcher: bool,
-    mut members: List[member.Member],
-    mut batch: Batch,
-    track_batch: bool,
-) -> Result[bool, String] {
-    let n = list.len(c.signatures)
-    let nf = list.len(m.functions)
-    let wave_len = wave_end - wave_start
-    let profile = codegen(batch)
-    let mut hooks: Map[u32, member.Member] = map.new()
-    let mut par_ids: List[u32] = list.with_capacity(wave_len)
-    for k in wave_start .. wave_end {
-        let id = pending[k]
-        let i: u64 = int.widen(id)
-        if allow_hooks {
-            if let Some(take hook) = parallel_hook_name(m, c, i) {
-                let item = parallel_hook_member(m, id, hook)?
-                ir.map_insert(mut hooks, id, take item)
-                continue
-            }
-        }
-        ir.push(mut par_ids, id)
-    }
-    let njobs = list.len(par_ids)
-    let workers = worker_count(njobs)
-    if njobs < PAR_WAVE_MIN_JOBS || workers <= 1 {
-        return Ok(false)
-    }
-    lower.prepare_all_locals(m, c, mut p)
-    let mut costs: List[u64] = list.with_capacity(njobs)
-    for id in par_ids {
-        ir.push(mut costs, lowering_cost(m, c, int.widen(id)))
-    }
-    let plan = schedule(costs, workers, m.visits, BySource)
-    let h_base = n + list.len(p.helpers)
-    let observing = !list.is_empty(batch.spans.passes.detail)
-    let started = if observing {
-        clock_ns()
-    } else {
-        0u64
-    }
-    let Some(take bufs) = par_map(
-        workers,
-        scoped fn(w: u64) -> Bytes {
-            let mut wp = worker_lower_program(p, true)
-            let mut buf: Bytes = list.with_capacity(131072)
-            ir.put_byte(mut buf, 0u8)
-            let mut timed = no_spans()
-            if observing {
-                lower.observe_passes(mut timed.passes)
-            }
-            let mut scratch = backend_scratch()
-            let mut at = clock_ns()
-            for q in view plan.queues[w] {
-                let id = par_ids[q]
-                let i: u64 = int.widen(id)
-                begin_work(m, c, i)
-                worklog.pass("lower")
-                let lowered = lower.core(m, c, id, mut wp)
-                lap(mut at, mut timed.lower)
-                let core = match take lowered {
-                    Ok(take made) => made,
-                    Error(take why) => {
-                        buf = [1u8]
-                        wr32(mut buf, q)
-                        let said = lowering_error(m, c, i, take why, launcher)
-                        let raw = string.as_bytes(said)
-                        wr32(mut buf, list.len(raw))
-                        ir.extend(mut buf, raw)
-                        break
-                    }
-                }
-                match compile_body_job(
-                    m,
-                    c,
-                    core.body,
-                    id,
-                    target,
-                    profile,
-                    launcher,
-                    mut timed.passes,
-                    mut scratch,
-                ) {
-                    Ok(take item) => {
-                        wr32(mut buf, list.len(core.helpers))
-                        for (kind, ty) in core.helpers {
-                            ir.put_byte(mut buf, kind)
-                            wr32(mut buf, int.widen(ty))
-                        }
-                        wr32(mut buf, list.len(core.functions))
-                        for f in core.functions {
-                            wr32(mut buf, int.widen(f))
-                        }
-                        encode_member(mut buf, item)
-                        lap(mut at, mut timed.compile)
-                    }
-                    Error(why) => {
-                        buf = [1u8]
-                        wr32(mut buf, q)
-                        let raw = string.as_bytes(why)
-                        wr32(mut buf, list.len(raw))
-                        ir.extend(mut buf, raw)
-                        break
-                    }
-                }
-            }
-            worklog.end()
-            if observing {
-                lower.inline_time(mut timed.passes, wp.inline_ns)
-            }
-            put_spans(mut buf, timed)
-            take buf
-        },
-    ) else {
-        return Ok(false)
-    }
-    let mut cursors: List[u64] = list.with_capacity(workers)
-    let mut remaps: List[List[u32]] = list.with_capacity(workers)
-    let joined = if observing {
-        clock_ns()
-    } else {
-        0u64
-    }
-    let mut err_q = njobs
-    let mut err_msg = ir.empty_text()
-    for w in 0u64 .. workers {
-        if list.is_empty(bufs[w]) {
-            return Ok(false)
-        }
-        let tag = bufs[w][0]
-        if tag == 1 {
-            let mut pos = 1u64
-            let mut ok = true
-            let q = rd32(bufs[w], mut pos, mut ok)
-            let len = rd32(bufs[w], mut pos, mut ok)
-            if !ok || pos + len > list.len(bufs[w]) {
-                return Ok(false)
-            }
-            let raw = ir.dup(ir.slice_list(bufs[w], pos, pos + len))
-            let msg = match ir.from_utf8(take raw) {
-                Ok(take s) => s,
-                Error(_) => return Ok(false),
-            }
-            if q < err_q {
-                err_q = q
-                err_msg = take msg
-            }
-        } else if tag != 0 {
-            return Ok(false)
-        }
-        ir.push(mut cursors, 1u64)
-        ir.push(mut remaps, ir.empty_list())
-    }
-    if err_q < njobs {
-        return Error(take err_msg)
-    }
-    for buf in bufs {
-        let _ = take_spans(buf, mut batch.spans)
-    }
-    let mut pq = 0u64
-    let mut ok = true
-    for k in 0u64 .. wave_len {
-        let id = pending[wave_start + k]
-        let i: u64 = int.widen(id)
-        if let Some(take item) = ir.map_remove(mut hooks, id) {
-            for r in item.refs {
-                if let member.Function(f) = r.target {
-                    enqueue(mut seen, mut pending, f)?
-                }
-            }
-            if track_batch {
-                push_bare(mut batch, m, n, p, id)
-            }
-            ir.push(mut members, take item)
-            continue
-        }
-        let w = plan.owner[pq]
-        pq += 1
-        let mut pos = cursors[w]
-        let nh = rd32(bufs[w], mut pos, mut ok)
-        for _ in 0u64 .. nh {
-            let kind = rd8(bufs[w], mut pos, mut ok)
-            let ty: u32 = ir.narrow(rd32(bufs[w], mut pos, mut ok))
-            let idx = intern_wave_helper(mut p, kind, ty)
-            ir.push(mut remaps[w], ir.narrow(n + idx))
-        }
-        while list.len(seen) < n + list.len(p.helpers) {
-            ir.push(mut seen, false)
-        }
-        let edges = read_edges(bufs[w], mut pos, mut ok)
-        let mut item = decode_member(bufs[w], mut pos, id, target, mut ok)
-        cursors[w] = pos
-        if !ok {
-            return Error("parallel wave decode")
-        }
-        for f in edges {
-            enqueue(mut seen, mut pending, remap_wave_fn(f, h_base, remaps[w]))?
-        }
-        for rj in 0u64 .. list.len(item.refs) {
-            if let member.Function(f) = item.refs[rj].target {
-                item.refs[rj].target = member.Function(remap_wave_fn(f, h_base, remaps[w]))
-            }
-        }
-        if track_batch {
-            batch.next.lowered += 1
-            push_bare(mut batch, m, n, p, id)
-            record_recomputed(mut batch, m, n, p, id, store_miss_reason(s))
-        }
-        ir.push(mut members, take item)
-    }
-    let _ = nf
-    if observing {
-        record_wave(mut batch.spans, "fused", njobs, bufs, started, joined, 0, 0)
-    }
-    Ok(true)
-}
-
 // Import slots are already marked seen. The projected core.cell declarations
 // have no source body either, but lowering builds their native bodies itself.
 pkg fn unbound_launcher_import(m: source.syntax.Module, i: u64) -> bool {
@@ -897,312 +435,6 @@ pkg fn unbound_launcher_import(m: source.syntax.Module, i: u64) -> bool {
         return false
     }
     !check.bound_cell(m, int.widen(m.functions[i].unit))
-}
-
-fn compile_waves(
-    s: Session,
-    base: Option[Digest],
-    mut lidx: check.LoweringIndex,
-    mut marks: check.TypeMarks,
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut p: lower.Program,
-    mut seen: List[bool],
-    mut pending: List[u32],
-    target: member.Target,
-    allow_hooks: bool,
-    launcher: bool,
-    mut members: List[member.Member],
-    mut batch: Batch,
-    mut cache: FactCache,
-    track_batch: bool,
-) -> Result[(), String] {
-    let n = list.len(c.signatures)
-    let nf = list.len(m.functions)
-    // Even an empty checkpoint needs fingerprints in final helper-ID order.
-    // Fused waves assign worker-local IDs and remap them after encoding.
-    // They give no bodies, which a selection is judged by.
-    let cpus = parallel_cpus()
-    let fused = cpus >= 2
-        && option.is_none(view batch.next.prior)
-        && option.is_none(view s.assembly)
-    if batch.marks.timed {
-        lower.observe_passes(mut batch.spans.passes)
-        batch.spans.schedule = if fused {
-            "fused"
-        } else if cpus <= 1 {
-            "serial"
-        } else {
-            "incremental"
-        }
-    }
-    if fused || cpus <= 1 {
-        let mut scratch = backend_scratch()
-        let own = selected_functions(s, m)
-        let mut next = 0u64
-        while next < list.len(pending) {
-            let wave_avail = list.len(pending)
-            let mut wave_end = next
-            while fused && wave_end < wave_avail {
-                let id = pending[wave_end]
-                let i: u64 = int.widen(id)
-                if (i >= nf && i < n) || (launcher && unbound_launcher_import(m, i)) {
-                    break
-                }
-                wave_end += 1
-            }
-            if wave_end - next >= PAR_WAVE_MIN_JOBS
-                && compile_wave_fused(
-                    s,
-                    m,
-                    c,
-                    mut p,
-                    mut seen,
-                    mut pending,
-                    next,
-                    wave_end,
-                    target,
-                    allow_hooks,
-                    launcher,
-                    mut members,
-                    mut batch,
-                    track_batch,
-                )? {
-                next = wave_end
-                continue
-            }
-            let mut at = clock_ns()
-            let id = pending[next]
-            let i: u64 = int.widen(id)
-            next += 1
-            if launcher && unbound_launcher_import(m, i) {
-                return Error("unbound launcher import")
-            }
-            if allow_hooks {
-                if let Some(take hook) = parallel_hook_name(m, c, i) {
-                    let item = parallel_hook_member(m, id, hook)?
-                    for r in item.refs {
-                        if let member.Function(f) = r.target {
-                            enqueue(mut seen, mut pending, f)?
-                        }
-                    }
-                    if track_batch {
-                        push_bare(mut batch, m, n, p, id)
-                    }
-                    ir.push(mut members, take item)
-                    continue
-                }
-            }
-            let selected = map.contains(own, id)
-            let mut miss_reason: ReuseReason = if selected {
-                ReadChanged("assembly_request")
-            } else {
-                store_miss_reason(s)
-            }
-            if !selected {
-                match replay_member_discovery(
-                    s,
-                    mut batch,
-                    mut cache,
-                    m,
-                    c,
-                    id,
-                    mut p,
-                    base,
-                    mut lidx,
-                    mut marks,
-                ) {
-                    Ok((take hit, take edges)) => {
-                        while list.len(seen) < n + list.len(p.helpers) {
-                            ir.push(mut seen, false)
-                        }
-                        for f in edges {
-                            enqueue(mut seen, mut pending, f)?
-                        }
-                        ir.push(mut members, take hit)
-                        lap(mut at, mut batch.spans.discover)
-                        continue
-                    },
-                    Error(take why) => {
-                        miss_reason = take why
-                    },
-                }
-            }
-            lap(mut at, mut batch.spans.discover)
-            if check.any_unread(c) && i < nf {
-                collect_needed_for_lower(m, c, lower.planned_calls(batch.next.probes), mut p, i)
-                if lower.has_needed_bodies(p.needed_bodies) {
-                    return Error("unsettled body in the lowering queue")
-                }
-            }
-            begin_work(m, c, i)
-            worklog.pass("lower")
-            let core = match lower.core(m, c, id, mut p) {
-                Ok(take made) => made,
-                Error(take why) => return Error(lowering_error(m, c, i, take why, launcher)),
-            }
-            lap(mut at, mut batch.spans.lower)
-            while list.len(seen) < n + list.len(p.helpers) {
-                ir.push(mut seen, false)
-            }
-            if track_batch {
-                batch.next.lowered += 1
-                if selected {
-                    push_selected(mut batch, m, n, p, id, core)
-                } else {
-                    push_bare(mut batch, m, n, p, id)
-                }
-            }
-            let cached = if selected {
-                None
-            } else {
-                cached_member(mut batch, m, c, id, core.body, core.queries)
-            }
-            lap(mut at, mut batch.spans.facts)
-            let item = match take cached {
-                Some(take hit) => {
-                    if track_batch {
-                        let last_row = list.len(batch.next.rows) - 1
-                        batch.next.rows[last_row].reused = true
-                        record_reused_sample(mut batch, m, n, p, id)
-                    }
-                    hit
-                },
-                // Serial encoding grows each buffer geometrically. Keep only the
-                // used rows across the walk, as the worker wire already does.
-                None => {
-                    if track_batch {
-                        record_recomputed(mut batch, m, n, p, id, miss_reason)
-                    }
-                    ir.dup(
-                        compile_body_job(
-                            m,
-                            c,
-                            core.body,
-                            id,
-                            target,
-                            codegen(batch),
-                            launcher,
-                            mut batch.spans.passes,
-                            mut scratch,
-                        )?,
-                    )
-                },
-            }
-            worklog.end()
-            lap(mut at, mut batch.spans.compile)
-            for f in core.functions {
-                enqueue(mut seen, mut pending, f)?
-            }
-            if !selected {
-                save_member_discovery(
-                    mut batch,
-                    mut cache,
-                    m,
-                    c,
-                    id,
-                    mut p,
-                    base,
-                    !list.is_empty(core.body.sites),
-                    core.indexed,
-                    core.functions,
-                    core.queries,
-                    core.outside,
-                    core.outside_flags,
-                    mut lidx,
-                    mut marks,
-                )
-            }
-            lap(mut at, mut batch.spans.facts)
-            ir.push(mut members, take item)
-        }
-        if batch.marks.timed {
-            lower.inline_time(mut batch.spans.passes, p.inline_ns)
-        }
-        mark_encoded(mut batch.marks)
-        batch.marks.attributed = true
-        worklog.phase("link")
-        return Ok(())
-    }
-    let (
-        take slots,
-        lower_err,
-    ) = lower_slots(
-        s,
-        base,
-        mut lidx,
-        mut marks,
-        m,
-        c,
-        mut p,
-        mut seen,
-        mut pending,
-        allow_hooks,
-        launcher,
-        mut batch,
-        mut cache,
-        track_batch,
-        replace(mut members, []),
-    )?
-    if lower.has_needed_bodies(p.needed_bodies) {
-        return Error("unsettled body in the lowering queue")
-    }
-    if batch.marks.timed {
-        lower.inline_time(mut batch.spans.passes, p.inline_ns)
-    }
-    mark_lowered(mut batch.marks)
-    let MemberJobs(ready: take mut items, bodies: take jobs, positions: take positions) = take slots
-    let workers = worker_count(list.len(jobs))
-    let compiled = if workers > 1 {
-        compile_batch_parallel(
-            m,
-            c,
-            jobs,
-            workers,
-            target,
-            codegen(batch),
-            launcher,
-            lower_err,
-            mut batch.spans,
-        )?
-    } else {
-        []
-    }
-    let mut at = clock_ns()
-    list.reserve(mut items, list.len(jobs))
-    if !list.is_empty(jobs) && list.is_empty(compiled) {
-        let mut scratch = backend_scratch()
-        for take (id, take body) in take jobs {
-            begin_work(m, c, int.widen(id))
-            let item = compile_body_job(
-                m,
-                c,
-                body,
-                id,
-                target,
-                codegen(batch),
-                launcher,
-                mut batch.spans.passes,
-                mut scratch,
-            )?
-            worklog.end()
-            ir.push(mut items, take item)
-        }
-    } else {
-        for take item in take compiled {
-            ir.push(mut items, option.unwrap(take item))
-        }
-    }
-    restore_link_order(mut items, positions)
-    members = take items
-    if let Some(take why) = take lower_err {
-        return Error(take why)
-    }
-    lap(mut at, mut batch.spans.compile)
-    mark_encoded(mut batch.marks)
-    batch.marks.attributed = true
-    worklog.phase("link")
-    Ok(())
 }
 
 // A launcher's refusal of a function starts with the place the function was written.
@@ -1218,656 +450,6 @@ fn lowering_error(
     } else {
         why
     }
-}
-
-type ColdMember {
-    item: Option[member.Member],
-    digest: Digest,
-    callees: List[u32],
-    edges: List[u32],
-    queries: List[u32],
-    outside: List[lower.FactSlot],
-    outside_flags: u8,
-    has_sites: bool,
-    indexed: bool,
-    additions: List[(u8, u32)],
-}
-
-type DeferredBody {
-    data: Bytes,
-    base: u64,
-    weight: u64,
-    additions: List[(u8, u32)],
-    edges: List[u32],
-    queries: List[u32],
-    outside: List[lower.FactSlot],
-    outside_flags: u8,
-    indexed: bool,
-}
-
-type Discoveries = Map[u32, DeferredBody]
-
-fn restore_helpers(mut body: ir.Body, base: u64, remap: List[u32]) {
-    for k in 0u64 .. list.len(body.calls) {
-        match body.calls[k].callee {
-            ir.Direct(f) => {
-                body.calls[k].callee = ir.Direct(remap_wave_fn(f, base, remap))
-            }
-            ir.TaskEntry(f) => {
-                body.calls[k].callee = ir.TaskEntry(remap_wave_fn(f, base, remap))
-            }
-            ir.Indirect(..) | ir.Closure(..) | ir.Runtime(..) | ir.Import(..) => {}
-        }
-    }
-    for k in 0u64 .. list.len(body.addresses) {
-        if let ir.FunctionBase(f) = body.addresses[k].base {
-            body.addresses[k].base = ir.FunctionBase(remap_wave_fn(f, base, remap))
-        }
-    }
-}
-
-// Keep the cost of one eager compile small relative to a worker's queue.
-// Short frontiers still move outliers to the shared final wave.
-const COLD_DEFER_COST: u64 = 3072
-
-fn deferred_cost(b: ir.Body) -> u64 {
-    let blocks = list.len(b.blocks)
-    let words = (ir.names(b) + 63) / 64
-    list.len(b.insts) + 1 + 3 * blocks + blocks * words / 8
-}
-
-fn cold_body(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut wp: lower.Program,
-    id: u32,
-    target: member.Target,
-    omit_frames: bool,
-    fingerprint: MemberKey,
-    prior_index: Map[Digest, MemberRef],
-    mut buf: Bytes,
-    mut spans: Spans,
-    mut scratch: BackendScratch,
-    discover: bool,
-    defer_at: u64,
-    saved: Option[View[DeferredBody]],
-    remaps: List[List[u32]],
-    q: u64,
-) {
-    let i: u64 = int.widen(id)
-    let n = list.len(c.signatures)
-    let start = list.len(wp.helpers)
-    let mut at = clock_ns()
-    begin_work(m, c, i)
-    worklog.pass("lower")
-    let core = if let Some(row) = saved && !list.is_empty(row.data) {
-        let ByEncoding(_, decode) = fingerprint else {
-            return
-        }
-        let remap = view remaps[q]
-        let Some(take decoded) = (code.callable(decode))(row.data) else {
-            return
-        }
-        let mut restored = take decoded
-        if !list.is_empty(remap) {
-            restore_helpers(mut restored, row.base, remap)
-        }
-        let mut functions = ir.dup(row.edges)
-        if !list.is_empty(remap) {
-            for j in 0u64 .. list.len(functions) {
-                functions[j] = remap_wave_fn(functions[j], row.base, remap)
-            }
-        }
-        let mut core = lower.bodiless(wp.addressing, take functions)
-        core.body = take restored
-        core.indexed = row.indexed
-        core.queries = ir.dup(row.queries)
-        core.outside = ir.dup(row.outside)
-        core.outside_flags = row.outside_flags
-        take core
-    } else {
-        let Ok(take value) = lower.core(m, c, id, mut wp) else {
-            ir.truncate(mut wp.helpers, start)
-            return
-        }
-        take value
-    }
-    lap(mut at, mut spans.lower)
-    ir.truncate(mut wp.helpers, start)
-    if discover && deferred_cost(core.body) >= defer_at {
-        wr32(mut buf, i)
-        ir.put_word_le(mut buf, deferred_cost(core.body))
-        wr32(mut buf, list.len(core.helpers))
-        for (kind, ty) in core.helpers {
-            ir.put_byte(mut buf, kind)
-            ir.put_word_le(mut buf, ty)
-        }
-        wr32(mut buf, list.len(core.functions))
-        for f in core.functions {
-            ir.put_word_le(mut buf, f)
-        }
-        ir.put_byte(
-            mut buf,
-            if core.indexed {
-                1u8
-            } else {
-                0u8
-            },
-        )
-        wr32(mut buf, list.len(core.queries))
-        for q in core.queries {
-            ir.put_word_le(mut buf, q)
-        }
-        ir.put_byte(mut buf, core.outside_flags)
-        wr32(mut buf, list.len(core.outside))
-        for fact in core.outside {
-            ir.push(mut buf, fact.kind)
-            ir.put_word_le(mut buf, fact.slot)
-        }
-        let encoded = match fingerprint {
-            ByEncoding(encode, _) => (code.callable(encode))(core.body, target_tag(target)),
-            ByDigest(_) => None,
-        }
-        if let Some(data) = view encoded {
-            ir.put_word_le(mut buf, list.len(data))
-            ir.extend(mut buf, data)
-        } else {
-            ir.put_word_le(mut buf, 0u64)
-        }
-        lap(mut at, mut spans.facts)
-        return
-    }
-    let Some(
-        (digest, take callees),
-    ) = canonical_digest(m, c, fingerprint, core.body, core.queries, id, target_tag(target)) else {
-        return
-    }
-    let hit = option.is_some(saved_key(prior_index, digest, omit_frames))
-    lap(mut at, mut spans.facts)
-    let compiled = if hit {
-        None
-    } else {
-        let Ok(
-            take item,
-        ) = compile_with_scratch(
-            core.body,
-            id,
-            target,
-            false,
-            portable(omit_frames),
-            mut spans.passes,
-            mut scratch,
-        ) else {
-            return
-        }
-        Some(take item)
-    }
-    lap(mut at, mut spans.compile)
-    wr32(mut buf, i)
-    ir.put_word_le(mut buf, 0u64)
-    if discover {
-        wr32(mut buf, list.len(core.helpers))
-        for (kind, ty) in core.helpers {
-            ir.put_byte(mut buf, kind)
-            ir.put_word_le(mut buf, ty)
-        }
-    }
-    ir.put_byte(
-        mut buf,
-        if hit {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    append_digest(mut buf, digest)
-    ir.put_byte(
-        mut buf,
-        if list.is_empty(core.body.sites) {
-            0u8
-        } else {
-            1u8
-        },
-    )
-    ir.put_byte(
-        mut buf,
-        if core.indexed {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    wr32(mut buf, list.len(core.functions))
-    for f in core.functions {
-        wr32(mut buf, int.widen(f))
-    }
-    wr32(mut buf, list.len(callees))
-    for f in callees {
-        wr32(mut buf, int.widen(f))
-    }
-    wr32(mut buf, list.len(core.queries))
-    for q in core.queries {
-        ir.put_word_le(mut buf, q)
-    }
-    ir.put_byte(mut buf, core.outside_flags)
-    wr32(mut buf, list.len(core.outside))
-    for fact in core.outside {
-        ir.push(mut buf, fact.kind)
-        ir.put_word_le(mut buf, fact.slot)
-    }
-    if let Some(take item) = take compiled {
-        encode_member(mut buf, item)
-    }
-    lap(mut at, mut spans.facts)
-}
-
-// Removing each member from an ordered map shifts the tail and rebuilds
-// its index. Keep the index fixed and move each payload out exactly once.
-type ColdRows {
-    index: Map[u32, u64],
-    rows: List[Option[ColdMember]],
-    helpers: List[(u8, u32)],
-    consumed: u64,
-    spans: Spans,
-}
-
-fn empty_cold_rows() -> ColdRows {
-    ColdRows(index: map.new(), rows: [], helpers: [], consumed: 0, spans: no_spans())
-}
-
-fn renumber(f: u32, n: u64, from: List[(u8, u32)], to: List[(u8, u32)]) -> Option[u32] {
-    let id: u64 = int.widen(f)
-    if id < n {
-        return Some(f)
-    }
-    if id - n >= list.len(from) {
-        return None
-    }
-    if id - n < list.len(to) && to[id - n] == from[id - n] {
-        return Some(f)
-    }
-    let (kind, ty) = from[id - n]
-    let slot = helper_slot(to, kind, ty)?
-    Some(ir.narrow(n + slot))
-}
-
-fn needs_renumbering(ids: List[u32], n: u64, from: List[(u8, u32)], to: List[(u8, u32)]) -> bool {
-    for f in ids {
-        let id: u64 = int.widen(f)
-        if f < LITERAL_SLOT && id >= n {
-            let i = id - n
-            if i >= list.len(from) || i >= list.len(to) || from[i] != to[i] {
-                return true
-            }
-        }
-    }
-    false
-}
-
-fn renumbered(
-    ids: List[u32],
-    n: u64,
-    from: List[(u8, u32)],
-    to: List[(u8, u32)],
-) -> Option[List[u32]] {
-    let mut out: List[u32] = list.with_capacity(list.len(ids))
-    for f in ids {
-        list.push(
-            mut out,
-            if f < LITERAL_SLOT {
-                renumber(f, n, from, to)?
-            } else {
-                f
-            },
-        )
-    }
-    Some(take out)
-}
-
-// A batch skips replayable bodies, so its helper numbers can differ from the
-// ordered walk. Translate them by helper, or let the walk lower the body again.
-fn take_cold(
-    mut ready: ColdRows,
-    id: u32,
-    n: u64,
-    mut p: lower.Program,
-    mut batch: Batch,
-) -> Option[ColdMember] {
-    let own = renumber(id, n, p.helpers, ready.helpers)?
-    let slot = ir.map_get(ready.index, own)?
-    let mut row = replace(mut ready.rows[slot], None)?
-    ready.consumed += 1
-    let start = list.len(p.helpers)
-    for pair in row.additions {
-        let _ = intern_batch_helper(mut p, mut batch, pair.0, pair.1)
-    }
-    let placed = place_cold(
-        mut row,
-        own,
-        id,
-        n,
-        ready.helpers,
-        p.helpers,
-        p.placed_literals,
-        p.ranks,
-        batch.target,
-    )
-    if option.is_none(placed) {
-        forget_helpers(mut p, mut batch, start)
-        return None
-    }
-    Some(take row)
-}
-
-fn place_cold(
-    mut row: ColdMember,
-    own: u32,
-    id: u32,
-    n: u64,
-    from: List[(u8, u32)],
-    to: List[(u8, u32)],
-    literals: List[u32],
-    ranks: List[u32],
-    target: member.Target,
-) -> Option[()] {
-    if own == id
-        && !needs_renumbering(row.edges, n, from, to)
-        && !needs_renumbering(row.callees, n, from, to) {
-        return Some(())
-    }
-    let edges = renumbered(row.edges, n, from, to)?
-    let callees = renumbered(row.callees, n, from, to)?
-    if own != id || callees != row.callees {
-        let mut ok = true
-        let moved = match view row.item {
-            Some(item) => {
-                let mut buf: Bytes = ir.empty_list()
-                if !encode_canonical_member(mut buf, item, own, row.callees) {
-                    return None
-                }
-                let end = list.len(buf)
-                Some(decode_canonical_member(
-                    buf,
-                    0,
-                    end,
-                    id,
-                    callees,
-                    literals,
-                    ranks,
-                    target,
-                    mut ok,
-                ))
-            }
-            None => None,
-        }
-        if !ok {
-            return None
-        }
-        row.item = take moved
-    }
-    row.edges = take edges
-    row.callees = take callees
-    Some(())
-}
-
-fn cold_workers(
-    observing: bool,
-    m: source.syntax.Module,
-    c: check.Checked,
-    p: lower.Program,
-    jobs: List[u32],
-    target: member.Target,
-    omit_frames: bool,
-    allow_hooks: bool,
-    fingerprint: MemberKey,
-    prior_index: Map[Digest, MemberRef],
-    discovered: Discoveries,
-    weights: List[u64],
-    remaps: List[List[u32]],
-) -> Option[List[Bytes]] {
-    let count = list.len(jobs)
-    let discover = list.is_empty(weights)
-    let workers = if discover {
-        worker_count(count)
-    } else {
-        par_width(count, None)
-    }
-    let mut defer_at = int.U64_MAX
-    let plan = if discover {
-        let mut costs: List[u64] = list.with_capacity(count)
-        let mut total = 0u64
-        for id in jobs {
-            let cost = lowering_cost(m, c, int.widen(id))
-            list.push(mut costs, cost)
-            total += cost
-        }
-        if let ByEncoding(..) = fingerprint {
-            defer_at = total / (4 * workers)
-            if defer_at < COLD_DEFER_COST {
-                defer_at = COLD_DEFER_COST
-            }
-        }
-        schedule(costs, workers, m.visits, BySize)
-    } else {
-        schedule(weights, workers, m.visits, BySize)
-    }
-    par_map(
-        workers,
-        scoped fn(w: u64) -> Bytes {
-            let mut wp = worker_lower_program(p, true)
-            let mut buf: Bytes = list.with_capacity(65536)
-            let mut timed = no_spans()
-            if observing {
-                lower.observe_passes(mut timed.passes)
-            }
-            let mut scratch = backend_scratch()
-            for q in view plan.queues[w] {
-                let id = jobs[q]
-                if allow_hooks && parallel_hook_name(m, c, int.widen(id)) != None {
-                    continue
-                }
-                cold_body(
-                    m,
-                    c,
-                    mut wp,
-                    id,
-                    target,
-                    omit_frames,
-                    fingerprint,
-                    prior_index,
-                    mut buf,
-                    mut timed,
-                    mut scratch,
-                    discover,
-                    defer_at,
-                    if discover {
-                        None
-                    } else {
-                        map.get(discovered, id)
-                    },
-                    remaps,
-                    q,
-                )
-            }
-            worklog.end()
-            if observing {
-                lower.inline_time(mut timed.passes, wp.inline_ns)
-            }
-            put_spans(mut buf, timed)
-            take buf
-        },
-    )
-}
-
-fn cold_dispatch(
-    m: source.syntax.Module,
-    c: check.Checked,
-    p: lower.Program,
-    jobs: List[u32],
-    target: member.Target,
-    omit_frames: bool,
-    allow_hooks: bool,
-    fingerprint: MemberKey,
-    prior_index: Map[Digest, MemberRef],
-    mut discovered: Discoveries,
-    weights: List[u64],
-    remaps: List[List[u32]],
-    mut ready: ColdRows,
-) -> bool {
-    let discover = list.is_empty(weights)
-    let observing = !list.is_empty(ready.spans.passes.detail)
-    let started = if observing {
-        clock_ns()
-    } else {
-        0u64
-    }
-    let Some(
-        take bufs,
-    ) = cold_workers(
-        observing,
-        m,
-        c,
-        p,
-        jobs,
-        target,
-        omit_frames,
-        allow_hooks,
-        fingerprint,
-        prior_index,
-        discovered,
-        weights,
-        remaps,
-    ) else {
-        return false
-    }
-    let joined = if observing {
-        clock_ns()
-    } else {
-        0u64
-    }
-    let mut deferred_jobs = 0u64
-    let mut deferred_bytes = 0u64
-    for buf in view bufs {
-        let Some(end) = take_spans(buf, mut ready.spans) else {
-            return false
-        }
-        let mut pos = 0u64
-        let mut ok = true
-        while pos < end {
-            let id: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
-            let weight = rd64(buf, mut pos, mut ok)
-            if !ok {
-                return false
-            }
-            let mut helpers: List[(u8, u32)] = []
-            if discover {
-                let added = rd32(buf, mut pos, mut ok)
-                if !ok || added > (list.len(buf) - pos) / 5 {
-                    return false
-                }
-                list.reserve(mut helpers, added)
-                for _ in 0u64 .. added {
-                    let kind = rd8(buf, mut pos, mut ok)
-                    let ty: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
-                    list.push(mut helpers, (kind, ty))
-                }
-            }
-            if weight > 0 {
-                let edges = read_edges(buf, mut pos, mut ok)
-                let indexed = rd8(buf, mut pos, mut ok) != 0
-                let queries = read_edges(buf, mut pos, mut ok)
-                let outside_flags = rd8(buf, mut pos, mut ok)
-                let outside = read_fact_slots(buf, mut pos, mut ok)
-                let size = rd64(buf, mut pos, mut ok)
-                if !ok || size > list.len(buf) - pos {
-                    return false
-                }
-                ir.map_insert(
-                    mut discovered,
-                    id,
-                    DeferredBody(
-                        data: ir.dup(ir.slice_list(buf, pos, pos + size)),
-                        base: list.len(c.signatures) + list.len(p.helpers),
-                        weight: weight,
-                        additions: take helpers,
-                        edges: take edges,
-                        queries: take queries,
-                        outside: take outside,
-                        outside_flags: outside_flags,
-                        indexed: indexed,
-                    ),
-                )
-                if observing {
-                    deferred_jobs += 1
-                    deferred_bytes += size
-                }
-                pos += size
-                continue
-            }
-            let hit = rd8(buf, mut pos, mut ok)
-            let digest = read_digest(buf, mut pos, mut ok)
-            let sites = rd8(buf, mut pos, mut ok)
-            let indexed = rd8(buf, mut pos, mut ok)
-            let edges = read_edges(buf, mut pos, mut ok)
-            let callees = read_edges(buf, mut pos, mut ok)
-            let queries = read_edges(buf, mut pos, mut ok)
-            let outside_flags = rd8(buf, mut pos, mut ok)
-            let outside = read_fact_slots(buf, mut pos, mut ok)
-            if !ok || sites > 1 || indexed > 1 || hit > 1 {
-                return false
-            }
-            let item = if hit == 1 {
-                None
-            } else {
-                let decoded = decode_member(buf, mut pos, id, target, mut ok)
-                if !ok {
-                    return false
-                }
-                Some(take decoded)
-            }
-            let additions = if !discover {
-                let Some(row) = map.get(discovered, id) else {
-                    return false
-                }
-                ir.dup(row.additions)
-            } else {
-                take helpers
-            }
-            ir.map_insert(mut ready.index, id, list.len(ready.rows))
-            list.push(
-                mut ready.rows,
-                Some(ColdMember(
-                    item: take item,
-                    digest,
-                    callees: take callees,
-                    edges: take edges,
-                    queries: take queries,
-                    outside: take outside,
-                    outside_flags: outside_flags,
-                    has_sites: sites != 0,
-                    indexed: indexed != 0,
-                    additions: take additions,
-                )),
-            )
-        }
-    }
-    if observing {
-        record_wave(
-            mut ready.spans,
-            if discover {
-                "discover"
-            } else {
-                "deferred"
-            },
-            list.len(jobs),
-            bufs,
-            started,
-            joined,
-            deferred_jobs,
-            deferred_bytes,
-        )
-    }
-    true
 }
 
 fn read_fact_slots(buf: Bytes, mut pos: u64, mut ok: bool) -> List[lower.FactSlot] {
@@ -1906,208 +488,6 @@ fn read_digest(buf: Bytes, mut pos: u64, mut ok: bool) -> Digest {
     digest
 }
 
-// Keep large encodes off the discovery path. A wave needs only outgoing
-// edges and the helper numbers assigned by preceding bodies. Fingerprint
-// delayed bodies together once those numbers are final across waves.
-// Each discovering worker starts this body at the wave's helper base.
-// Its digest uses canonical callee slots. Resolve the worker-local IDs
-// in queue order before following edges or publishing the compiled member.
-fn place_discovery(mut row: ColdMember, mut p: lower.Program, mut batch: Batch, n: u64, base: u64) {
-    let mut remap: List[u32] = list.with_capacity(list.len(row.additions))
-    for (kind, ty) in row.additions {
-        let k = intern_batch_helper(mut p, mut batch, kind, ty)
-        list.push(mut remap, ir.narrow(n + k))
-    }
-    for j in 0u64 .. list.len(row.edges) {
-        row.edges[j] = remap_wave_fn(row.edges[j], base, remap)
-    }
-    for j in 0u64 .. list.len(row.callees) {
-        row.callees[j] = remap_wave_fn(row.callees[j], base, remap)
-    }
-    if let Some(mut item) = row.item {
-        for j in 0u64 .. list.len(item.refs) {
-            if let member.Function(f) = item.refs[j].target {
-                item.refs[j].target = member.Function(remap_wave_fn(f, base, remap))
-            }
-        }
-    }
-}
-
-fn cold_members(
-    s: Session,
-    mut batch: Batch,
-    mut cache: FactCache,
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut p: lower.Program,
-    jobs: List[u32],
-    mut reached: List[bool],
-    target: member.Target,
-    omit_frames: bool,
-    allow_hooks: bool,
-    fingerprint: MemberKey,
-    base: Option[Digest],
-    mut lidx: check.LoweringIndex,
-) -> ColdRows {
-    lower.prepare_all_locals(m, c, mut p)
-    let n = list.len(c.signatures)
-    let mut queue = ir.dup(jobs)
-    let mut ready = empty_cold_rows()
-    if batch.marks.timed {
-        lower.observe_passes(mut ready.spans.passes)
-    }
-    let mut discovered: Discoveries = map.new()
-    let mut deferred: List[u32] = []
-    let mut weights: List[u64] = []
-    let mut remaps: List[List[u32]] = []
-    let mut next = 0u64
-    let empty_idx: Map[Digest, MemberRef] = map.new()
-    while list.len(queue) - next >= PARALLEL_MIN_JOBS {
-        let end = list.len(queue)
-        let h_base = n + list.len(p.helpers)
-        let p_index = match view batch.next.prior {
-            Some((_, prior)) => prior.index,
-            None => view empty_idx,
-        }
-        if !cold_dispatch(
-            m,
-            c,
-            p,
-            ir.slice_list(queue, next, end),
-            target,
-            omit_frames,
-            allow_hooks,
-            fingerprint,
-            p_index,
-            mut discovered,
-            [],
-            [],
-            mut ready,
-        ) {
-            return empty_cold_rows()
-        }
-        let merge_at = if batch.marks.timed {
-            clock_ns()
-        } else {
-            0u64
-        }
-        while next < end {
-            let id = queue[next]
-            next += 1
-            if let Some(slot) = ir.map_get(ready.index, id) {
-                if let Some(mut item) = ready.rows[slot] {
-                    if !list.is_empty(item.additions) {
-                        place_discovery(mut item, mut p, mut batch, n, h_base)
-                        while list.len(reached) < n + list.len(p.helpers) {
-                            list.push(mut reached, false)
-                        }
-                    }
-                }
-                let Some(item) = view ready.rows[slot] else {
-                    return empty_cold_rows()
-                }
-                for edge in item.edges {
-                    if fn_replay_checks_out(
-                        s,
-                        mut batch,
-                        mut cache,
-                        m,
-                        c,
-                        mut p,
-                        mut lidx,
-                        edge,
-                        base,
-                    ) {
-                        continue
-                    }
-                    if let Error(_) = enqueue(mut reached, mut queue, edge) {
-                        return empty_cold_rows()
-                    }
-                }
-            } else if let Some(row) = map.get(discovered, id) {
-                let mut remap: List[u32] = []
-                for pair in row.additions {
-                    let k = intern_batch_helper(mut p, mut batch, pair.0, pair.1)
-                    list.push(mut remap, ir.narrow(n + k))
-                }
-                while list.len(reached) < n + list.len(p.helpers) {
-                    list.push(mut reached, false)
-                }
-                for own in row.edges {
-                    let edge = remap_wave_fn(own, h_base, remap)
-                    if fn_replay_checks_out(
-                        s,
-                        mut batch,
-                        mut cache,
-                        m,
-                        c,
-                        mut p,
-                        mut lidx,
-                        edge,
-                        base,
-                    ) {
-                        continue
-                    }
-                    if let Error(_) = enqueue(mut reached, mut queue, edge) {
-                        return empty_cold_rows()
-                    }
-                }
-                list.push(mut deferred, id)
-                list.push(mut weights, row.weight)
-                list.push(mut remaps, take remap)
-            } else if allow_hooks {
-                let Some(take hook) = parallel_hook_name(m, c, int.widen(id)) else {
-                    return empty_cold_rows()
-                }
-                let Ok(item) = parallel_hook_member(m, id, hook) else {
-                    return empty_cold_rows()
-                }
-                for r in item.refs {
-                    if let member.Function(f) = r.target {
-                        if let Error(_) = enqueue(mut reached, mut queue, f) {
-                            return empty_cold_rows()
-                        }
-                    }
-                }
-            } else {
-                // Diagnose a failed worker job in the original ordered walk.
-                return empty_cold_rows()
-            }
-        }
-        if batch.marks.timed && !list.is_empty(ready.spans.waves) {
-            let last = list.len(ready.spans.waves) - 1
-            ready.spans.waves[last].merge_ns += int.saturating_sub(clock_ns(), merge_at)
-        }
-    }
-    ready.helpers = ir.dup(p.helpers)
-    // The ordered walk lowers any outstanding rows in the caller's program.
-    if list.len(deferred) < 2 {
-        return take ready
-    }
-    let p_index2 = match view batch.next.prior {
-        Some((_, prior)) => prior.index,
-        None => view empty_idx,
-    }
-    if !cold_dispatch(
-        m,
-        c,
-        p,
-        deferred,
-        target,
-        omit_frames,
-        false,
-        fingerprint,
-        p_index2,
-        mut discovered,
-        weights,
-        remaps,
-        mut ready,
-    ) {
-        return empty_cold_rows()
-    }
-    take ready
-}
-
 fn collect_needed_for_lower(
     m: source.syntax.Module,
     c: check.Checked,
@@ -2132,7 +512,935 @@ fn collect_needed_for_lower(
     }
 }
 
-fn lower_slots(
+// A body is prepared under a name of its own, since the walk numbers helpers later: the number
+// of a checked function, or this bit with the kind and type of a helper.
+const HELPER_JOB: u64 = 9223372036854775808
+
+// Work, as `job_work` counts it, below which a body never waits for cheaper ones.
+const HEAVY_WORK: u64 = 768
+
+// The least work worth another worker.
+const WORKER_WORK: u64 = 192
+
+// Past this source cost the time a body takes to compile grows with the square of its cost.
+const SQUARE_COST: u64 = 1024
+
+// About what one unit of source cost holds while its body compiles and until the walk takes it.
+const COST_BYTES: u64 = 1024
+
+// Bytes of prepared and running bodies the walk may be behind by.
+const BACKLOG_BYTES: u64 = 268435456
+
+// Saved rows read ahead of the first body that has to compile. Each later one doubles it.
+const FIRST_LOOK: u64 = 4
+
+// A body lowered and compiled apart from the walk. Its functions keep their numbers. Helper `k`
+// of `helpers`, in the order the body first asks for them, is the `k`th number after them. The
+// first helper of a helper's own body is itself.
+type Prepared {
+    helpers: List[(u8, u32)],
+    // None when the saved members hold the body.
+    item: Option[member.Member],
+    digest: Option[Digest],
+    callees: List[u32],
+    edges: List[u32],
+    queries: List[u32],
+    outside: List[lower.FactSlot],
+    outside_flags: u8,
+    has_sites: bool,
+    indexed: bool,
+}
+
+// `Unread` lists bodies the checker has to settle first. The walk reports a `Refused` body when
+// it reaches it, so the diagnostic is the one a build with one worker gives.
+type Attempt = Made(Prepared) | Unread(List[u32]) | Refused(String)
+
+type JobRules {
+    target: member.Target,
+    profile: Codegen,
+    launcher: bool,
+    key: Option[MemberKey],
+}
+
+// The bodies the walk will reach, by name, and what is known of each.
+type Frontier {
+    // True for a body that was queued, false for one the walk takes from a saved proof or a hook.
+    asked: Map[u64, bool],
+    queue: List[(u64, u64)],
+    // Queued bodies whose checked callees were not asked for yet.
+    unopened: List[u64],
+    // Prepared bodies as `put_attempt` writes them, until the walk takes each.
+    made: Map[u64, Bytes],
+    scanned: u64,
+    look: u64,
+    backlog: u64,
+    // The most bytes `backlog` may reach before only the body the walk waits for is prepared.
+    budget: u64,
+    width: u64,
+}
+
+// An order seed also picks whether the budget is always spent, which may not show in the output.
+fn frontier(seed: Option[u64]) -> Frontier {
+    let mut budget = BACKLOG_BYTES
+    if let Some(n) = seed && n / 16 % 4 == 3 {
+        budget = 0
+    }
+    Frontier(
+        asked: map.new(),
+        queue: [],
+        unopened: [],
+        made: map.new(),
+        scanned: 0,
+        look: FIRST_LOOK,
+        backlog: 0,
+        budget: budget,
+        width: seeded_width(par_width(PARALLEL_MAX_WORKERS, None), PARALLEL_MAX_WORKERS, seed),
+    )
+}
+
+fn helper_job(kind: u8, ty: u32) -> u64 {
+    HELPER_JOB | int.widen::[u8, u64](kind) << 32 | int.widen::[u32, u64](ty)
+}
+
+// The name of function `f`, whose number counts `helpers` after the `n` checked functions.
+fn job_name(f: u32, n: u64, helpers: List[(u8, u32)]) -> Option[u64] {
+    let id: u64 = int.widen(f)
+    if id < n {
+        return Some(id)
+    }
+    if id - n >= list.len(helpers) {
+        return None
+    }
+    let (kind, ty) = helpers[id - n]
+    Some(helper_job(kind, ty))
+}
+
+fn prepare_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    name: u64,
+    rules: JobRules,
+    saved: Map[Digest, MemberRef],
+    mut spans: Spans,
+    mut scratch: BackendScratch,
+) -> Attempt {
+    let mut id: u32 = ir.narrow(list.len(c.signatures))
+    let mut own: List[(u8, u32)] = []
+    if name < HELPER_JOB {
+        id = ir.narrow(name)
+    } else {
+        list.push(mut own, (ir.narrow(name >> 32 & 255), ir.narrow(name & 4294967295)))
+    }
+    let i: u64 = int.widen(id)
+    let mut at = clock_ns()
+    begin_work(m, c, i)
+    worklog.pass("lower")
+    let numbered = lower.swap_helpers(mut p, take own)
+    let lowered = lower.core(m, c, id, mut p)
+    let helpers = lower.swap_helpers(mut p, take numbered)
+    lap(mut at, mut spans.lower)
+    if lower.has_needed_bodies(p.needed_bodies) {
+        let mut wanted: List[u32] = []
+        let needed = replace(mut p.needed_bodies, [])
+        for f in 0u64 .. list.len(needed) {
+            if needed[f] {
+                list.push(mut wanted, ir.narrow(f))
+            }
+        }
+        return Unread(take wanted)
+    }
+    let core = match take lowered {
+        Ok(take made) => made,
+        Error(take why) => return Refused(lowering_error(m, c, i, take why, rules.launcher)),
+    }
+    let mut digest: Option[Digest] = None
+    let mut callees: List[u32] = []
+    let mut hit = false
+    if let Some(key) = view rules.key {
+        if let Some(
+            (found, take slots),
+        ) = canonical_digest(m, c, key, core.body, core.queries, id, target_tag(rules.target)) {
+            hit = option.is_some(saved_key(saved, found, rules.profile.omit_frames))
+            digest = Some(found)
+            callees = take slots
+        }
+    }
+    lap(mut at, mut spans.facts)
+    let mut item: Option[member.Member] = None
+    if !hit {
+        match compile_body_job(
+            m,
+            c,
+            core.body,
+            id,
+            rules.target,
+            rules.profile,
+            rules.launcher,
+            mut spans.passes,
+            mut scratch,
+        ) {
+            Ok(take made) => {
+                item = Some(ir.dup(made))
+            }
+            Error(take why) => return Refused(take why),
+        }
+    }
+    lap(mut at, mut spans.compile)
+    let has_sites = !list.is_empty(core.body.sites)
+    let lower.Core(
+        functions: take edges,
+        queries: take queries,
+        outside: take outside,
+        outside_flags: outside_flags,
+        indexed: indexed,
+        ..,
+    ) = take core
+    Made(Prepared(
+        helpers: take helpers,
+        item: take item,
+        digest: digest,
+        callees: take callees,
+        edges: take edges,
+        queries: take queries,
+        outside: take outside,
+        outside_flags: outside_flags,
+        has_sites: has_sites,
+        indexed: indexed,
+    ))
+}
+
+fn put_numbers(mut buf: Bytes, ids: List[u32]) {
+    wr32(mut buf, list.len(ids))
+    for f in ids {
+        ir.put_word_le(mut buf, f)
+    }
+}
+
+fn put_flag(mut buf: Bytes, on: bool) {
+    ir.put_byte(
+        mut buf,
+        if on {
+            1u8
+        } else {
+            0u8
+        },
+    )
+}
+
+fn put_attempt(mut buf: Bytes, attempt: Attempt) {
+    match view attempt {
+        Unread(wanted) => {
+            ir.put_byte(mut buf, 1u8)
+            put_numbers(mut buf, wanted)
+        }
+        Refused(why) => {
+            ir.put_byte(mut buf, 2u8)
+            let raw = string.as_bytes(why)
+            wr32(mut buf, list.len(raw))
+            ir.extend(mut buf, raw)
+        }
+        Made(row) => {
+            ir.put_byte(mut buf, 0u8)
+            wr32(mut buf, list.len(row.helpers))
+            for (kind, ty) in row.helpers {
+                ir.put_byte(mut buf, kind)
+                ir.put_word_le(mut buf, ty)
+            }
+            put_numbers(mut buf, row.edges)
+            put_flag(mut buf, row.has_sites)
+            put_flag(mut buf, row.indexed)
+            put_numbers(mut buf, row.callees)
+            put_numbers(mut buf, row.queries)
+            ir.put_byte(mut buf, row.outside_flags)
+            wr32(mut buf, list.len(row.outside))
+            for fact in row.outside {
+                ir.put_byte(mut buf, fact.kind)
+                ir.put_word_le(mut buf, fact.slot)
+            }
+            put_flag(mut buf, row.digest != None)
+            if let Some(digest) = row.digest {
+                append_digest(mut buf, digest)
+            }
+            put_flag(mut buf, option.is_some(view row.item))
+            if let Some(item) = view row.item {
+                encode_member(mut buf, item)
+            }
+        }
+    }
+}
+
+fn read_helpers(buf: Bytes, mut pos: u64, mut ok: bool) -> List[(u8, u32)] {
+    let count = rd32(buf, mut pos, mut ok)
+    if !ok || count > (list.len(buf) - pos) / 5 {
+        ok = false
+        return []
+    }
+    let mut helpers: List[(u8, u32)] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let action = rd8(buf, mut pos, mut ok)
+        let ty: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
+        list.push(mut helpers, (action, ty))
+    }
+    take helpers
+}
+
+// What a body asked for, read ahead of the rest of it.
+type Wants {
+    unread: List[u32],
+    helpers: List[(u8, u32)],
+    edges: List[u32],
+}
+
+fn attempt_wants(attempt: Attempt) -> Wants {
+    match view attempt {
+        Unread(wanted) => Wants(unread: ir.dup(wanted), helpers: [], edges: []),
+        Refused(_) => Wants(unread: [], helpers: [], edges: []),
+        Made(row) => Wants(unread: [], helpers: ir.dup(row.helpers), edges: ir.dup(row.edges)),
+    }
+}
+
+fn read_wants(buf: Bytes) -> Option[Wants] {
+    let mut pos = 0u64
+    let mut ok = true
+    let mut wants = Wants(unread: [], helpers: [], edges: [])
+    let kind = rd8(buf, mut pos, mut ok)
+    if kind == 1 {
+        wants.unread = read_edges(buf, mut pos, mut ok)
+    } else if kind == 0 {
+        wants.helpers = read_helpers(buf, mut pos, mut ok)
+        wants.edges = read_edges(buf, mut pos, mut ok)
+    }
+    if ok {
+        Some(take wants)
+    } else {
+        None
+    }
+}
+
+fn read_attempt(buf: Bytes, id: u32, target: member.Target) -> Option[Attempt] {
+    let mut pos = 0u64
+    let mut ok = true
+    let kind = rd8(buf, mut pos, mut ok)
+    if kind == 1 {
+        return Some(Unread(read_edges(buf, mut pos, mut ok)))
+    }
+    if kind == 2 {
+        let size = rd32(buf, mut pos, mut ok)
+        if !ok || size != list.len(buf) - pos {
+            return None
+        }
+        return match ir.from_utf8(ir.dup(ir.slice_list(buf, pos, pos + size))) {
+            Ok(take why) => Some(Refused(take why)),
+            Error(_) => None,
+        }
+    }
+    if kind != 0 {
+        return None
+    }
+    let helpers = read_helpers(buf, mut pos, mut ok)
+    let edges = read_edges(buf, mut pos, mut ok)
+    let has_sites = rd8(buf, mut pos, mut ok) != 0
+    let indexed = rd8(buf, mut pos, mut ok) != 0
+    let callees = read_edges(buf, mut pos, mut ok)
+    let queries = read_edges(buf, mut pos, mut ok)
+    let outside_flags = rd8(buf, mut pos, mut ok)
+    let outside = read_fact_slots(buf, mut pos, mut ok)
+    let mut digest: Option[Digest] = None
+    if rd8(buf, mut pos, mut ok) != 0 {
+        digest = Some(read_digest(buf, mut pos, mut ok))
+    }
+    let mut item: Option[member.Member] = None
+    if rd8(buf, mut pos, mut ok) != 0 && ok {
+        item = Some(decode_member(buf, mut pos, id, target, mut ok))
+    }
+    if !ok || pos != list.len(buf) {
+        return None
+    }
+    Some(Made(Prepared(
+        helpers: take helpers,
+        item: take item,
+        digest: digest,
+        callees: take callees,
+        edges: take edges,
+        queries: take queries,
+        outside: take outside,
+        outside_flags: outside_flags,
+        has_sites: has_sites,
+        indexed: indexed,
+    )))
+}
+
+fn add_work(mut to: Spans, from: Spans) {
+    to.lower += from.lower
+    to.compile += from.compile
+    to.facts += from.facts
+    lower.add_passes(mut to.passes, from.passes)
+    to.dropped_waves += from.dropped_waves
+    for wave in from.waves {
+        ir.push(mut to.waves, ir.dup(wave))
+    }
+}
+
+// The bodies of `names` in order, as `put_attempt` writes them. None when no worker could run.
+fn prepare_shared(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    names: List[u64],
+    workers: u64,
+    rules: JobRules,
+    saved: Map[Digest, MemberRef],
+    put_off: u64,
+    mut spans: Spans,
+) -> Result[Option[List[Bytes]], String] {
+    let mut costs: List[u64] = list.with_capacity(list.len(names))
+    for name in names {
+        list.push(mut costs, job_work(job_cost(m, c, name)))
+    }
+    let plan = schedule(costs, workers, m.visits, BySize)
+    let observing = !list.is_empty(spans.passes.detail)
+    let started = clock_ns()
+    let Some(
+        take replies,
+    ) = seeded_map(
+        workers,
+        m.visits,
+        scoped fn(w: u64, shared: bool) -> Bytes {
+            let mut own = worker_lower_program(p, shared)
+            let _ = lower.swap_helpers(mut own, [])
+            let mut buf: Bytes = list.with_capacity(65536)
+            let mut timed = no_spans()
+            if observing {
+                lower.observe_passes(mut timed.passes)
+            }
+            let mut scratch = backend_scratch()
+            for q in view plan.queues[w] {
+                let attempt = prepare_body(
+                    m,
+                    c,
+                    mut own,
+                    names[q],
+                    rules,
+                    saved,
+                    mut timed,
+                    mut scratch,
+                )
+                if costs[q] >= HEAVY_WORK {
+                    scratch = backend_scratch()
+                }
+                let mut at = clock_ns()
+                let from = list.len(buf)
+                wr32(mut buf, 0)
+                put_attempt(mut buf, attempt)
+                let size: u32 = ir.narrow(list.len(buf) - from - 4)
+                ir.set_word_le(mut buf, from, size)
+                lap(mut at, mut timed.facts)
+            }
+            worklog.end()
+            if observing {
+                lower.inline_time(mut timed.passes, own.inline_ns)
+            }
+            put_spans(mut buf, timed)
+            take buf
+        },
+    ) else {
+        return Ok(None)
+    }
+    let joined = clock_ns()
+    let bufs = take replies
+    let mut out: List[Bytes] = list.with_capacity(list.len(names))
+    for _ in names {
+        list.push(mut out, [])
+    }
+    for w in 0u64 .. workers {
+        let buf = view bufs[w]
+        let Some(end) = take_spans(buf, mut spans) else {
+            return Error("a native worker returned no reply")
+        }
+        let mut pos = 0u64
+        let mut ok = true
+        for q in view plan.queues[w] {
+            let size = rd32(buf, mut pos, mut ok)
+            if !ok || size > end - pos {
+                return Error("a native worker returned a damaged reply")
+            }
+            out[q] = ir.dup(ir.slice_list(buf, pos, pos + size))
+            pos += size
+        }
+        if pos != end {
+            return Error("a native worker returned a damaged reply")
+        }
+    }
+    if observing {
+        record_wave(mut spans, "prepare", list.len(names), bufs, started, joined, put_off)
+    }
+    Ok(Some(take out))
+}
+
+fn job_cost(m: source.syntax.Module, c: check.Checked, name: u64) -> u64 {
+    if name >= HELPER_JOB {
+        lowering_cost(m, c, list.len(c.signatures))
+    } else {
+        lowering_cost(m, c, name)
+    }
+}
+
+// About how long a body of source cost `cost` compiles.
+fn job_work(cost: u64) -> u64 {
+    cost + cost * cost / SQUARE_COST
+}
+
+// Whether the walk will take `name` from a saved proof rather than compile it.
+fn saved_answers(
+    s: Session,
+    mut batch: Batch,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    base: Option[Digest],
+    name: u64,
+) -> bool {
+    if base == None {
+        return false
+    }
+    if name < HELPER_JOB {
+        return fn_replay_checks_out(
+            s,
+            mut batch,
+            mut cache,
+            m,
+            c,
+            mut p,
+            mut lidx,
+            ir.narrow(name),
+            base,
+        )
+    }
+    let first = list.len(p.helpers)
+    let slot = intern_batch_helper(
+        mut p,
+        mut batch,
+        ir.narrow(name >> 32 & 255),
+        ir.narrow(name & 4294967295),
+    )
+    let holds = fn_replay_checks_out(
+        s,
+        mut batch,
+        mut cache,
+        m,
+        c,
+        mut p,
+        mut lidx,
+        ir.narrow(list.len(c.signatures) + slot),
+        base,
+    )
+    forget_helpers(mut p, mut batch, first)
+    holds
+}
+
+fn queue_job(
+    m: source.syntax.Module,
+    c: check.Checked,
+    probes: lower.Probes,
+    mut p: lower.Program,
+    mut work: Frontier,
+    name: u64,
+) {
+    ir.map_insert(mut work.asked, name, true)
+    list.push(mut work.queue, (name, job_cost(m, c, name)))
+    if work.width > 1 {
+        list.push(mut work.unopened, name)
+    }
+    if name < list.len(m.functions) && check.any_unread(c) {
+        collect_needed_for_lower(m, c, lower.planned_calls(probes), mut p, name)
+    }
+}
+
+// Queues a body the walk will reach, unless something other than a compile answers it.
+fn ask(
+    s: Session,
+    mut batch: Batch,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    base: Option[Digest],
+    selected: Map[u32, bool],
+    hooks: bool,
+    launcher: bool,
+    mut work: Frontier,
+    name: u64,
+) {
+    if ir.map_contains(work.asked, name) {
+        return
+    }
+    if name < HELPER_JOB {
+        if launcher && unbound_launcher_import(m, name)
+            || map.contains(selected, ir.narrow::[u64, u32](name)) {
+            ir.map_insert(mut work.asked, name, false)
+            return
+        }
+        if hooks {
+            if let Some(take hook) = parallel_hook_name(m, c, name) {
+                ir.map_insert(mut work.asked, name, false)
+                if let Ok(item) = parallel_hook_member(m, ir.narrow(name), hook) {
+                    for r in item.refs {
+                        if let member.Function(f) = r.target {
+                            ask(
+                                s,
+                                mut batch,
+                                mut cache,
+                                m,
+                                c,
+                                mut p,
+                                mut lidx,
+                                base,
+                                selected,
+                                hooks,
+                                launcher,
+                                mut work,
+                                int.widen(f),
+                            )
+                        }
+                    }
+                }
+                return
+            }
+        }
+    }
+    if saved_answers(s, mut batch, mut cache, m, c, mut p, mut lidx, base, name) {
+        ir.map_insert(mut work.asked, name, false)
+        return
+    }
+    queue_job(m, c, batch.next.probes, mut p, mut work, name)
+}
+
+// Takes the next bodies to prepare from the queue, with the workers to prepare them on. Heavy
+// bodies wait while lighter ones can still ask for more, so that they run together. `first` is
+// the body the walk waits for. It always fits.
+fn next_jobs(mut work: Frontier, first: u64, mut load: Load) -> (List[u64], u64) {
+    let mut total = 0u64
+    let mut least = int.U64_MAX
+    for (_, cost) in work.queue {
+        total += cost
+        if job_work(cost) < least {
+            least = job_work(cost)
+        }
+    }
+    let heavy = if least < HEAVY_WORK {
+        HEAVY_WORK
+    } else {
+        int.U64_MAX
+    }
+    let serial = work.width < 2
+    let mut room = 0u64
+    if work.backlog < work.budget {
+        room = work.budget - work.backlog
+    }
+    let tight = !serial && total > room / COST_BYTES
+    let mut names: List[u64] = []
+    let mut rest: List[(u64, u64)] = []
+    let mut cost = 0u64
+    let mut effort = 0u64
+    if tight || serial {
+        list.push(mut names, first)
+        for (name, size) in work.queue {
+            if name == first {
+                cost = size
+                effort = job_work(size)
+            }
+        }
+    }
+    for (name, size) in work.queue {
+        if (tight || serial) && name == first {
+            continue
+        }
+        if serial || job_work(size) >= heavy {
+            list.push(mut rest, (name, size))
+            continue
+        }
+        if tight && cost + size > room / COST_BYTES {
+            load.refused += 1
+            list.push(mut rest, (name, size))
+            continue
+        }
+        cost += size
+        effort += job_work(size)
+        list.push(mut names, name)
+    }
+    work.queue = take rest
+    load.prepared += list.len(names)
+    let mut workers = effort / WORKER_WORK
+    if workers > list.len(names) {
+        workers = list.len(names)
+    }
+    if workers > work.width {
+        workers = work.width
+    }
+    (take names, workers)
+}
+
+// Prepares bodies until the one the walk waits for is ready, following what each asks for, and
+// returns that one.
+fn prepare_through(
+    s: Session,
+    mut batch: Batch,
+    mut cache: FactCache,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    base: Option[Digest],
+    selected: Map[u32, bool],
+    hooks: bool,
+    rules: JobRules,
+    pending: List[u32],
+    next: u64,
+    name: u64,
+    mut work: Frontier,
+    mut scratch: BackendScratch,
+) -> Result[Attempt, String] {
+    let n = list.len(c.signatures)
+    let nf = list.len(m.functions)
+    if ir.map_get(work.asked, name) != Some(true) {
+        queue_job(m, c, batch.next.probes, mut p, mut work, name)
+    }
+    while work.scanned <= next {
+        if let Some(done) = job_name(pending[work.scanned], n, p.helpers) {
+            if !ir.map_contains(work.asked, done) {
+                ir.map_insert(mut work.asked, done, false)
+            }
+        }
+        work.scanned += 1
+    }
+    let mut left = work.look
+    if work.width > 1 && work.look < 1048576 {
+        work.look *= 2
+    }
+    while work.width > 1 && work.scanned < list.len(pending) && left > 0 {
+        let Some(later) = job_name(pending[work.scanned], n, p.helpers) else {
+            return Error("the walk holds an unknown helper")
+        }
+        work.scanned += 1
+        ask(
+            s,
+            mut batch,
+            mut cache,
+            m,
+            c,
+            mut p,
+            mut lidx,
+            base,
+            selected,
+            hooks,
+            rules.launcher,
+            mut work,
+            later,
+        )
+        if ir.map_get(work.asked, later) == Some(false) {
+            left -= 1
+        }
+    }
+    let none: Map[Digest, MemberRef] = map.new()
+    let mut found: Option[Attempt] = None
+    while option.is_none(view found) {
+        // The calls a body was checked with come before those it asks for once compiled, so the
+        // light bodies past a heavy one need not wait for it. The walk may take none of them.
+        while let Some(caller) = list.pop(mut work.unopened) {
+            if !check.has_row(lower.planned_calls(batch.next.probes), caller) {
+                continue
+            }
+            let (take named, _) = check.named_calls(lower.planned_calls(batch.next.probes), caller)
+            for callee in named {
+                if check.left_unread(m, c, callee) {
+                    continue
+                }
+                ask(
+                    s,
+                    mut batch,
+                    mut cache,
+                    m,
+                    c,
+                    mut p,
+                    mut lidx,
+                    base,
+                    selected,
+                    hooks,
+                    rules.launcher,
+                    mut work,
+                    callee,
+                )
+            }
+        }
+        if lower.has_needed_bodies(p.needed_bodies) {
+            return Error("unsettled body in the lowering queue")
+        }
+        let refused = batch.spans.load.refused
+        let (names, workers) = next_jobs(mut work, name, mut batch.spans.load)
+        let put_off = batch.spans.load.refused - refused
+        let mut spans = no_spans()
+        if batch.marks.timed {
+            lower.observe_passes(mut spans.passes)
+        }
+        let mut packed: Option[List[Bytes]] = None
+        let mut wants: List[Wants] = list.with_capacity(list.len(names))
+        let saved = match view batch.next.prior {
+            Some((_, prior)) => prior.index,
+            None => view none,
+        }
+        if workers > 1 {
+            lower.prepare_all_locals(m, c, mut p)
+            packed = prepare_shared(m, c, p, names, workers, rules, saved, put_off, mut spans)?
+            if option.is_none(view packed) {
+                work.width = 1
+            }
+        }
+        match take packed {
+            Some(take rows) => {
+                let mut q = 0u64
+                for take row in take rows {
+                    let Some(take asked) = read_wants(row) else {
+                        return Error("a native worker returned a damaged reply")
+                    }
+                    list.push(mut wants, take asked)
+                    work.backlog += list.len(row)
+                    ir.map_insert(mut work.made, names[q], take row)
+                    q += 1
+                }
+                found = take_prepared(mut work, name, n, rules.target)?
+            }
+            None => {
+                for one in names {
+                    let attempt = prepare_body(
+                        m,
+                        c,
+                        mut p,
+                        one,
+                        rules,
+                        saved,
+                        mut spans,
+                        mut scratch,
+                    )
+                    list.push(mut wants, attempt_wants(attempt))
+                    if one == name {
+                        found = Some(take attempt)
+                        continue
+                    }
+                    let mut row: Bytes = []
+                    put_attempt(mut row, attempt)
+                    work.backlog += list.len(row)
+                    ir.map_insert(mut work.made, one, take row)
+                }
+                worklog.end()
+            }
+        }
+        if work.backlog > batch.spans.load.held {
+            batch.spans.load.held = work.backlog
+        }
+        add_work(mut batch.spans, spans)
+        for asked in wants {
+            for f in asked.unread {
+                lower.need_body(mut p.needed_bodies, nf, int.widen(f))
+            }
+            if work.width < 2 {
+                continue
+            }
+            for f in asked.edges {
+                let Some(callee) = job_name(f, n, asked.helpers) else {
+                    return Error("a body names a helper it did not ask for")
+                }
+                ask(
+                    s,
+                    mut batch,
+                    mut cache,
+                    m,
+                    c,
+                    mut p,
+                    mut lidx,
+                    base,
+                    selected,
+                    hooks,
+                    rules.launcher,
+                    mut work,
+                    callee,
+                )
+            }
+        }
+    }
+    if lower.has_needed_bodies(p.needed_bodies) {
+        return Error("unsettled body in the lowering queue")
+    }
+    Ok(option.unwrap(take found))
+}
+
+fn take_prepared(
+    mut work: Frontier,
+    name: u64,
+    n: u64,
+    target: member.Target,
+) -> Result[Option[Attempt], String] {
+    let Some(take row) = ir.map_remove(mut work.made, name) else {
+        return Ok(None)
+    }
+    work.backlog -= list.len(row)
+    let id: u32 = if name < HELPER_JOB {
+        ir.narrow(name)
+    } else {
+        ir.narrow(n)
+    }
+    let Some(take attempt) = read_attempt(row, id, target) else {
+        return Error("a prepared body is damaged")
+    }
+    Ok(Some(take attempt))
+}
+
+// Gives `f` the number the walk gave the helper it stands for.
+fn placed_number(f: u32, n: u64, helpers: List[u32]) -> Result[u32, String] {
+    let id: u64 = int.widen(f)
+    if id < n || f >= LITERAL_SLOT {
+        return Ok(f)
+    }
+    if id - n >= list.len(helpers) {
+        return Error("a body names a helper it did not ask for")
+    }
+    Ok(helpers[id - n])
+}
+
+fn place_member(
+    mut item: member.Member,
+    id: u32,
+    n: u64,
+    helpers: List[u32],
+) -> Result[(), String] {
+    if list.is_empty(helpers) {
+        return Ok(())
+    }
+    item.header.origin = member.Function(id)
+    item.defs[0].symbol = member.Function(id)
+    if list.len(item.defs) > 1 {
+        item.defs[1].symbol = member.Pool(id)
+    }
+    for k in 0u64 .. list.len(item.refs) {
+        match item.refs[k].target {
+            member.Function(f) => {
+                item.refs[k].target = member.Function(placed_number(f, n, helpers)?)
+            }
+            member.Pool(_) => {
+                item.refs[k].target = member.Pool(id)
+            }
+            member.Runtime(_) | member.Slot(_) => {}
+        }
+    }
+    Ok(())
+}
+
+// Numbers what a prepared body asked for and adds its member to the walk. False when its saved
+// member cannot be read, so that the body has to compile after all.
+fn place_prepared(
     s: Session,
     base: Option[Digest],
     mut lidx: check.LoweringIndex,
@@ -2142,22 +1450,191 @@ fn lower_slots(
     mut p: lower.Program,
     mut seen: List[bool],
     mut pending: List[u32],
-    allow_hooks: bool,
-    launcher: bool,
+    mut members: List[member.Member],
     mut batch: Batch,
     mut cache: FactCache,
     track_batch: bool,
-    take prefix: List[member.Member],
-) -> Result[(MemberJobs, Option[String]), String] {
+    id: u32,
+    take row: Prepared,
+    take miss: Option[ReuseReason],
+) -> Result[bool, String] {
     let n = list.len(c.signatures)
-    let mut slots = MemberJobs(ready: take prefix, bodies: [], positions: [])
-    let mut lower_err: Option[String] = None
-    let mut cold = match view batch.next.prior {
-        Some((fingerprint, _)) => Some(fingerprint),
-        None => None,
+    let mut helpers: List[u32] = list.with_capacity(list.len(row.helpers))
+    for (kind, ty) in row.helpers {
+        list.push(mut helpers, ir.narrow(n + intern_batch_helper(mut p, mut batch, kind, ty)))
     }
-    let mut ready = empty_cold_rows()
-    let own = selected_functions(s, m)
+    while list.len(seen) < n + list.len(p.helpers) {
+        ir.push(mut seen, false)
+    }
+    let mut callees = replace(mut row.callees, [])
+    for k in 0u64 .. list.len(callees) {
+        callees[k] = placed_number(callees[k], n, helpers)?
+    }
+    let compiled = option.is_some(view row.item)
+    let item = match replace(mut row.item, None) {
+        Some(take made) => {
+            let mut placed = take made
+            place_member(mut placed, id, n, helpers)?
+            placed
+        }
+        None => {
+            let Some(digest) = row.digest else {
+                return Error("a prepared body has no member")
+            }
+            let Some(take held) = stored_member(mut batch, id, digest, callees) else {
+                return Ok(false)
+            }
+            held
+        }
+    }
+    if track_batch {
+        batch.next.lowered += 1
+        push_bare(mut batch, m, n, p, id)
+        if compiled {
+            let why = match take miss {
+                Some(take known) => known,
+                None => classify_miss(
+                    s,
+                    mut batch,
+                    mut cache,
+                    m,
+                    c,
+                    id,
+                    mut p,
+                    base,
+                    mut lidx,
+                    mut marks,
+                ),
+            }
+            record_recomputed(mut batch, m, n, p, id, why)
+        } else {
+            let last = list.len(batch.next.rows) - 1
+            batch.next.rows[last].reused = true
+            record_reused_sample(mut batch, m, n, p, id)
+        }
+    }
+    if let Some(digest) = row.digest {
+        ir.map_insert(mut batch.next.slots, id, (digest, take callees))
+    }
+    for k in 0u64 .. list.len(row.edges) {
+        row.edges[k] = placed_number(row.edges[k], n, helpers)?
+        enqueue(mut seen, mut pending, row.edges[k])?
+    }
+    save_member_discovery(
+        mut batch,
+        mut cache,
+        m,
+        c,
+        id,
+        mut p,
+        base,
+        row.has_sites,
+        row.indexed,
+        row.edges,
+        row.queries,
+        row.outside,
+        row.outside_flags,
+        mut lidx,
+        mut marks,
+    )
+    ir.push(mut members, take item)
+    Ok(true)
+}
+
+// Compiles a body a selection rewrites, and keeps it for the selection to be judged by. It is
+// lowered under the walk's own numbers.
+fn compile_selected_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut seen: List[bool],
+    mut pending: List[u32],
+    mut members: List[member.Member],
+    mut batch: Batch,
+    mut scratch: BackendScratch,
+    launcher: bool,
+    id: u32,
+) -> Result[(), String] {
+    let i: u64 = int.widen(id)
+    let n = list.len(c.signatures)
+    let mut at = clock_ns()
+    if check.any_unread(c) {
+        collect_needed_for_lower(m, c, lower.planned_calls(batch.next.probes), mut p, i)
+        if lower.has_needed_bodies(p.needed_bodies) {
+            return Error("unsettled body in the lowering queue")
+        }
+    }
+    begin_work(m, c, i)
+    worklog.pass("lower")
+    let core = match lower.core(m, c, id, mut p) {
+        Ok(take made) => made,
+        Error(take why) => return Error(lowering_error(m, c, i, take why, launcher)),
+    }
+    lap(mut at, mut batch.spans.lower)
+    while list.len(seen) < n + list.len(p.helpers) {
+        ir.push(mut seen, false)
+    }
+    batch.next.lowered += 1
+    push_selected(mut batch, m, n, p, id, core)
+    record_recomputed(mut batch, m, n, p, id, ReadChanged("assembly_request"))
+    let item = compile_body_job(
+        m,
+        c,
+        core.body,
+        id,
+        batch.target,
+        codegen(batch),
+        launcher,
+        mut batch.spans.passes,
+        mut scratch,
+    )?
+    worklog.end()
+    lap(mut at, mut batch.spans.compile)
+    for f in core.functions {
+        enqueue(mut seen, mut pending, f)?
+    }
+    ir.push(mut members, ir.dup(item))
+    Ok(())
+}
+
+// Follows every reference from `pending` in order, adding one member for each body. The order
+// alone numbers helpers and picks the diagnostic. Bodies it has not reached are prepared ahead
+// of it, on as many workers as they are worth, whatever the session has saved or may save.
+fn compile_waves(
+    s: Session,
+    base: Option[Digest],
+    mut lidx: check.LoweringIndex,
+    mut marks: check.TypeMarks,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut seen: List[bool],
+    mut pending: List[u32],
+    target: member.Target,
+    allow_hooks: bool,
+    launcher: bool,
+    mut members: List[member.Member],
+    mut batch: Batch,
+    mut cache: FactCache,
+    track_batch: bool,
+) -> Result[(), String] {
+    let n = list.len(c.signatures)
+    let selected = selected_functions(s, m)
+    let rules = JobRules(
+        target: target,
+        profile: codegen(batch),
+        launcher: launcher,
+        key: match view batch.next.prior {
+            Some((key, _)) => Some(key),
+            None => None,
+        },
+    )
+    if batch.marks.timed {
+        lower.observe_passes(mut batch.spans.passes)
+        batch.spans.schedule = "walk"
+    }
+    let mut work = frontier(m.visits)
+    let mut scratch = backend_scratch()
     let mut next = 0u64
     while next < list.len(pending) {
         let mut at = clock_ns()
@@ -2165,8 +1642,7 @@ fn lower_slots(
         let i: u64 = int.widen(id)
         next += 1
         if launcher && unbound_launcher_import(m, i) {
-            lower_err = Some("unbound launcher import")
-            break
+            return Error("unbound launcher import")
         }
         if allow_hooks {
             if let Some(take hook) = parallel_hook_name(m, c, i) {
@@ -2179,22 +1655,31 @@ fn lower_slots(
                 if track_batch {
                     push_bare(mut batch, m, n, p, id)
                 }
-                ir.push(mut slots.ready, take item)
+                ir.push(mut members, take item)
                 continue
             }
         }
-        let selected = map.contains(own, id)
-        let mut miss_reason: ReuseReason = if selected {
-            ReadChanged("assembly_request")
-        } else {
-            store_miss_reason(s)
+        if map.contains(selected, id) {
+            compile_selected_row(
+                m,
+                c,
+                mut p,
+                mut seen,
+                mut pending,
+                mut members,
+                mut batch,
+                mut scratch,
+                launcher,
+                id,
+            )?
+            continue
         }
-        let mut prepared = if selected {
-            None
-        } else {
-            take_cold(mut ready, id, n, mut p, mut batch)
+        let Some(name) = job_name(id, n, p.helpers) else {
+            return Error("the walk holds an unknown helper")
         }
-        if option.is_none(view prepared) && !selected {
+        let mut miss: Option[ReuseReason] = None
+        let mut attempt = take_prepared(mut work, name, n, target)?
+        if option.is_none(view attempt) {
             match replay_member_discovery(
                 s,
                 mut batch,
@@ -2214,249 +1699,88 @@ fn lower_slots(
                     for f in edges {
                         enqueue(mut seen, mut pending, f)?
                     }
-                    ir.push(mut slots.ready, take hit)
+                    ir.push(mut members, take hit)
+                    let from = at
                     lap(mut at, mut batch.spans.discover)
+                    if batch.marks.timed {
+                        batch.spans.replay_ns += int.saturating_sub(at, from)
+                    }
                     continue
-                },
+                }
                 Error(take why) => {
-                    miss_reason = take why
-                },
+                    miss = Some(take why)
+                }
             }
             lap(mut at, mut batch.spans.discover)
-            if let Some(
-                fp,
-            ) = cold && ready.consumed == list.len(ready.rows)
-                && list.len(pending) - (next - 1) >= PAR_WAVE_MIN_JOBS {
-                let mut unproven = unproven_rows(
+            attempt = Some(
+                prepare_through(
                     s,
-                    cache,
-                    m,
-                    c,
-                    p,
-                    mut lidx,
-                    pending,
-                    next - 1,
-                    base,
-                    own,
-                )
-                if check.any_unread(c) {
-                    let planned = lower.planned_calls(batch.next.probes)
-                    for u in unproven {
-                        collect_needed_for_lower(m, c, planned, mut p, int.widen(u))
-                    }
-                    if lower.has_needed_bodies(p.needed_bodies) {
-                        lower_err = Some("unsettled body in the lowering queue")
-                        break
-                    }
-                }
-                if list.len(unproven) >= PAR_WAVE_MIN_JOBS {
-                    let p_start = list.len(p.helpers)
-                    let mut reached = ir.dup(seen)
-                    for (f, _) in own {
-                        reached[int.widen(f)] = true
-                    }
-                    let target = batch.target
-                    let omit_frames = batch.omit_frames
-                    // Discovery and ordered replay can assign different helper IDs.
-                    let saved_slots = replace(mut batch.helper_slots, map.new())
-                    let saved_count = replace(mut batch.helper_synced, 0)
-                    ready = cold_members(
-                        s,
-                        mut batch,
-                        mut cache,
-                        m,
-                        c,
-                        mut p,
-                        unproven,
-                        mut reached,
-                        target,
-                        omit_frames,
-                        allow_hooks,
-                        fp,
-                        base,
-                        mut lidx,
-                    )
-                    ir.truncate(mut p.helpers, p_start)
-                    batch.helper_slots = take saved_slots
-                    batch.helper_synced = saved_count
-                    batch.spans.lower += ready.spans.lower
-                    batch.spans.compile += ready.spans.compile
-                    batch.spans.facts += ready.spans.facts
-                    lower.add_passes(mut batch.spans.passes, ready.spans.passes)
-                    if batch.marks.timed {
-                        if list.is_empty(ready.spans.passes.detail) {
-                            batch.spans.dropped_waves += 1
-                        }
-                        batch.spans.dropped_waves += ready.spans.dropped_waves
-                        for wave in ready.spans.waves {
-                            ir.push(mut batch.spans.waves, ir.dup(wave))
-                        }
-                    }
-                    at = clock_ns()
-                    if ready.consumed == list.len(ready.rows) {
-                        cold = None
-                    } else {
-                        prepared = take_cold(mut ready, id, n, mut p, mut batch)
-                    }
-                }
-            }
-        }
-        if let Some(
-            ColdMember(
-                item: take opt_item,
-                digest: digest,
-                callees: take callees,
-                edges: take edges,
-                queries: take queries,
-                outside: take outside,
-                outside_flags: outside_flags,
-                has_sites: sites,
-                indexed: indexed,
-                ..,
-            ),
-        ) = take prepared {
-            let compiled_here = option.is_some(view opt_item)
-            let resolved = match take opt_item {
-                Some(take item) => Some(take item),
-                None => stored_member(mut batch, id, digest, callees),
-            }
-            if let Some(take item) = take resolved {
-                while list.len(seen) < n + list.len(p.helpers) {
-                    ir.push(mut seen, false)
-                }
-                for f in edges {
-                    enqueue(mut seen, mut pending, f)?
-                }
-                if track_batch {
-                    batch.next.lowered += 1
-                    push_bare(mut batch, m, n, p, id)
-                    if compiled_here {
-                        let why = classify_miss(
-                            s,
-                            mut batch,
-                            mut cache,
-                            m,
-                            c,
-                            id,
-                            mut p,
-                            base,
-                            mut lidx,
-                            mut marks,
-                        )
-                        record_recomputed(mut batch, m, n, p, id, why)
-                    } else {
-                        let last_row = list.len(batch.next.rows) - 1
-                        batch.next.rows[last_row].reused = true
-                        record_reused_sample(mut batch, m, n, p, id)
-                    }
-                }
-                ir.map_insert(mut batch.next.slots, id, (digest, take callees))
-                save_member_discovery(
                     mut batch,
                     mut cache,
                     m,
                     c,
-                    id,
                     mut p,
-                    base,
-                    sites,
-                    indexed,
-                    edges,
-                    queries,
-                    outside,
-                    outside_flags,
                     mut lidx,
-                    mut marks,
-                )
-                let from = at
-                lap(mut at, mut batch.spans.facts)
-                if batch.marks.timed {
-                    batch.spans.replay_ns += int.saturating_sub(at, from)
-                }
-                ir.push(mut slots.ready, take item)
-                continue
+                    base,
+                    selected,
+                    allow_hooks,
+                    rules,
+                    pending,
+                    next - 1,
+                    name,
+                    mut work,
+                    mut scratch,
+                )?,
+            )
+            at = clock_ns()
+        }
+        loop {
+            let row = match take attempt {
+                Some(Made(take ready)) => ready,
+                Some(Refused(take why)) => return Error(take why),
+                Some(Unread(_)) => return Error("unsettled body in the lowering queue"),
+                None => return Error("the walk reached a body that was not prepared"),
             }
-        }
-        if check.any_unread(c) && i < list.len(m.functions) {
-            collect_needed_for_lower(m, c, lower.planned_calls(batch.next.probes), mut p, i)
-            if lower.has_needed_bodies(p.needed_bodies) {
-                lower_err = Some("unsettled body in the lowering queue")
-                break
-            }
-        }
-        begin_work(m, c, i)
-        worklog.pass("lower")
-        let core = match lower.core(m, c, id, mut p) {
-            Ok(take made) => made,
-            Error(take why) => {
-                lower_err = Some(lowering_error(m, c, i, take why, launcher))
-                break
-            }
-        }
-        worklog.end()
-        lap(mut at, mut batch.spans.lower)
-        while list.len(seen) < n + list.len(p.helpers) {
-            ir.push(mut seen, false)
-        }
-        if track_batch {
-            batch.next.lowered += 1
-            if selected {
-                push_selected(mut batch, m, n, p, id, core)
-            } else {
-                push_bare(mut batch, m, n, p, id)
-            }
-        }
-        for f in core.functions {
-            if let Error(why) = enqueue(mut seen, mut pending, f) {
-                lower_err = Some(why)
-                break
-            }
-        }
-        let cached = if selected {
-            None
-        } else {
-            cached_member(mut batch, m, c, id, core.body, core.queries)
-        }
-        if !selected {
-            save_member_discovery(
-                mut batch,
-                mut cache,
-                m,
-                c,
-                id,
-                mut p,
+            if place_prepared(
+                s,
                 base,
-                !list.is_empty(core.body.sites),
-                core.indexed,
-                core.functions,
-                core.queries,
-                core.outside,
-                core.outside_flags,
                 mut lidx,
                 mut marks,
-            )
+                m,
+                c,
+                mut p,
+                mut seen,
+                mut pending,
+                mut members,
+                mut batch,
+                mut cache,
+                track_batch,
+                id,
+                take row,
+                replace(mut miss, None),
+            )? {
+                break
+            }
+            attempt = Some(prepare_body(
+                m,
+                c,
+                mut p,
+                name,
+                rules,
+                map.new(),
+                mut batch.spans,
+                mut scratch,
+            ))
         }
         lap(mut at, mut batch.spans.facts)
-        if let Some(take item) = take cached {
-            if track_batch {
-                let last_row = list.len(batch.next.rows) - 1
-                batch.next.rows[last_row].reused = true
-                record_reused_sample(mut batch, m, n, p, id)
-            }
-            ir.push(mut slots.ready, take item)
-        } else {
-            if track_batch {
-                record_recomputed(mut batch, m, n, p, id, miss_reason)
-            }
-            let lower.Core(body: take body, ..) = take core
-            ir.push(mut slots.positions, list.len(slots.ready) + list.len(slots.bodies))
-            ir.push(mut slots.bodies, (id, take body))
-        }
-        if lower_err != None {
-            break
-        }
     }
-    Ok((take slots, take lower_err))
+    if batch.marks.timed {
+        lower.inline_time(mut batch.spans.passes, p.inline_ns)
+    }
+    mark_encoded(mut batch.marks)
+    batch.marks.attributed = true
+    worklog.phase("link")
+    Ok(())
 }
 
 pub opaque type ReleasePlan {
@@ -2481,7 +1805,6 @@ pub fn release_request(
         return Error("missing release entry")
     }
     check_layouts(m, c, true)?
-    let s = one_shot()
     let mut batch = Batch(
         target: member.X86_64Linux,
         omit_frames: true,
@@ -2499,18 +1822,11 @@ pub fn release_request(
         helper_synced: 0,
     )
     let mut marks = check.type_marks(c)
-    let start = lower.plan_program(
-        m,
-        c,
-        None,
-        addressing(batch.target),
-        lower.has_probes(s.inputs.probes),
-        false,
-    )
+    let start = lower.plan_program(m, c, None, addressing(batch.target), false, false)
     let (
         mut p,
         mut lidx,
-    ) = lower.plan_bodies(m, c, take start, s.inputs.probes, mut batch.next.probes)
+    ) = lower.plan_bodies(m, c, take start, lower.probes(), mut batch.next.probes)
     if let Error(why) = view p.admission {
         return Error(ir.dup(why))
     }
@@ -2520,37 +1836,46 @@ pub fn release_request(
     enqueue(mut seen, mut pending, entry)?
     lower.prepare_bounds(m, c, mut p)?
     let hooks = !p.tasks && has_compiler_units(m)
-    let mut cache = empty_fact_cache()
-    let (
-        slots,
-        fault,
-    ) = lower_slots(
-        s,
-        None,
-        mut lidx,
-        mut marks,
-        m,
-        c,
-        mut p,
-        mut seen,
-        mut pending,
-        hooks,
-        false,
-        mut batch,
-        mut cache,
-        true,
-        [],
-    )?
-    if let Some(take why) = take fault {
-        return Error(take why)
-    }
+    let n = list.len(c.signatures)
+    let mut bodies: List[(u32, ir.Body)] = []
     let mut local: Map[u32, member.Member] = map.new()
-    let MemberJobs(ready: take ready, bodies: take bodies, ..) = take slots
-    for take item in take ready {
-        let member.Function(id) = item.header.origin else {
-            return Error("invalid release hook")
+    let mut next = 0u64
+    while next < list.len(pending) {
+        let id = pending[next]
+        let i: u64 = int.widen(id)
+        next += 1
+        if hooks {
+            if let Some(take hook) = parallel_hook_name(m, c, i) {
+                let item = parallel_hook_member(m, id, hook)?
+                for r in item.refs {
+                    if let member.Function(f) = r.target {
+                        enqueue(mut seen, mut pending, f)?
+                    }
+                }
+                push_bare(mut batch, m, n, p, id)
+                ir.map_insert(mut local, id, take item)
+                continue
+            }
         }
-        ir.map_insert(mut local, id, take item)
+        if check.any_unread(c) {
+            collect_needed_for_lower(m, c, lower.planned_calls(batch.next.probes), mut p, i)
+        }
+        if lower.has_needed_bodies(p.needed_bodies) {
+            return Error("unsettled body in the lowering queue")
+        }
+        let core = match lower.core(m, c, id, mut p) {
+            Ok(take made) => made,
+            Error(take why) => return Error(lowering_error(m, c, i, take why, false)),
+        }
+        while list.len(seen) < n + list.len(p.helpers) {
+            ir.push(mut seen, false)
+        }
+        push_bare(mut batch, m, n, p, id)
+        for f in core.functions {
+            enqueue(mut seen, mut pending, f)?
+        }
+        let lower.Core(body: take body, ..) = take core
+        ir.push(mut bodies, (id, take body))
     }
     let Batch(next: Inputs(rows: take rows, ..), ..) = take batch
     Ok((take bodies, ReleasePlan(order: take pending, rows: take rows, hooks: take local)))

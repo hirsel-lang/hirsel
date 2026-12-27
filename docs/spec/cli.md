@@ -2325,7 +2325,7 @@ A native build reports the following in metrics and the trace's `otherData`.
   Save overlap is unknown when publication can continue after that interval.
 * Each dispatch in `waves` gives its width, worker count, wall time, total worker time,
   difference between longest and shortest worker and serial merge time. Ordered replay,
-  discovery, deferred jobs and bytes are in `accounting`. The pass rows separate inline
+  discovery and deferred jobs are in `accounting`. The pass rows separate inline
   work during lowering, loop rewrites, unrolling, loop tests, reuse, selection, plan
   verification and encoding. `invalidation.rounds` counts attempts and distinct bodies
   in each checker round. The same body can occur in several rounds.

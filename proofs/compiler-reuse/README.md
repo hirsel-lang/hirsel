@@ -110,7 +110,7 @@ them yet, so those actions are the contract for that writer. The rest names code
 | Snapshot `Read`, `Refuse` | reading and capturing the sources, `capture_workspace_package` |
 | Snapshot `Again` with `compared` | the second capture `prepared_verify.hirsel` compares after it exports evidence |
 | Snapshot `Record` | `sources_sha256` in the evidence |
-| Reuse `Reuse` | `proof_holds`, `unproven_rows`, `replays` and `outdated_proofs` in `native_session.hirsel`: every recorded input, or a listed row no change reaches |
+| Reuse `Reuse` | `proof_holds`, `replays` and `outdated_proofs` in `native_session.hirsel`: every recorded input, or a listed row no change reaches |
 | Reuse `Compute`, `Settle` | a new row with the reads just made; `save_discovery` for the lowering walk |
 | Reuse `WritePage`, `Written` | `checkpoint_pages` and `atomic_write_rel`; each page is staged once |
 | Reuse `Lock`, `Repair`, `Root` | `acquire_lock`, a second look at the pages, and the root's rename. The root is replaced only if its digest is still the pinned one, or if there is none to read |
