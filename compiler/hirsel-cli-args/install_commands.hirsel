@@ -1,22 +1,24 @@
-// `deploy FILE.hpkg --as NAME` plans an App archive as a new installation, and `op decide @FILE`
-// submits that plan. The host takes the submission only as the exact revision that was planned.
-
 pub type InstallIds {
     installation: Bytes,
     operation: Bytes,
+    previous: Option[String],
 }
+
+pub type InstallSource = Archive | OfflineArchive | Retained
 
 pub type AppInstall {
     alias: String,
     root: Option[Inline[u8, 32]],
     deploy: Deployment,
+    source: InstallSource,
 }
 
-/// What the plan of an installation reports beyond an ordinary deployment. `wanted` names the
-/// Catalog and the revision that a saved plan submits.
 pub type InstallReport {
-    facts: String,
+    inputs: String,
+    previous: Option[String],
     wanted: Option[(u64, u64, String)],
+    rollback: Option[(String, String, String)],
+    wait: Option[u64],
 }
 
 pub type SavedInstall {
@@ -26,18 +28,51 @@ pub type SavedInstall {
     hi: u64,
     lo: u64,
     revision: String,
+    wait: Option[u64],
 }
 
-/// The identities of a new installation. `--request-id` names its operation.
 pub fn new_install_ids(install: AppInstall, fresh: scoped fn() -> Bytes waits) -> InstallIds waits {
     let operation = match view install.deploy.request {
         Some(id) => result.unwrap(std.hex.decode_string(id)),
         None => fresh(),
     }
-    InstallIds(installation: fresh(), operation: take operation)
+    InstallIds(installation: fresh(), operation: take operation, previous: None)
 }
 
-/// The tenant that every member of an installation shares.
+pub fn installation_base(
+    plan: Plan,
+    install: AppInstall,
+    tenant: String,
+    ids: InstallIds,
+    resolve: scoped fn(Option[String]) -> Result[LocalCatalog, String] waits,
+    issue: scoped fn(String, List[String]) -> Result[(u8, Bytes, Bytes), String] waits,
+) -> Result[InstallIds, render.Output] waits {
+    let local = saved_host(plan, install.deploy.context, resolve)?
+    let argv: List[
+        String,
+    ] = ["installation", "json", "\(local.hi)", "\(local.lo)", clone(tenant), clone(install.alias)]
+    let (status, out, err) = issue(local.state, argv) ?=> |why| blocked(plan, why)
+    if status != 0 {
+        return Error(read_refusal(plan, status, err, "failed", "hirsel deploy: "))
+    }
+    let reply = string.lossy_utf8(out)
+    if reply == "-" {
+        return Ok(clone(ids))
+    }
+    if let Some((id, base)) = string.split_once(reply, " ") {
+        if let Ok(raw) = std.hex.decode_string(id) {
+            if list.len(raw) == 16 && result.is_ok(std.hex.decode_fixed32(base)) {
+                return Ok(InstallIds(
+                    installation: take raw,
+                    operation: clone(ids.operation),
+                    previous: Some(clone(base)),
+                ))
+            }
+        }
+    }
+    Error(blocked(plan, "the host did not report an installation identity and revision"))
+}
+
 pub fn installation_tenant(review: ReleaseReview) -> Result[String, String] {
     let mut shared: Option[String] = None
     for i in 0u64 .. list.len(review.members) {
@@ -50,83 +85,64 @@ pub fn installation_tenant(review: ReleaseReview) -> Result[String, String] {
     Ok(option.unwrap_or(shared, "default"))
 }
 
-/// The host group of `member` in an installation.
 pub fn installed_group(installation: Bytes, member: String) -> String {
     "app-\(std.hex.encode(installation))-\(member)"
 }
 
-/// The `installation` object of a plan. It holds what the host will install and every input that
-/// `op decide @FILE` needs to submit exactly that.
-pub fn installation_facts(
+pub fn installation_report(
     install: AppInstall,
     ids: InstallIds,
-    payload: release_input.Installation,
-) -> String {
+    saved: Option[SavedInstall],
+    evidence: Option[Inline[u8, 32]],
+    compiler: Bytes,
+) -> InstallReport {
     let deploy = view install.deploy
     let mut b = std.json.builder()
     std.json.begin_object(mut b)
-    std.json.builder_field_str(mut b, "tenant", payload.tenant)
-    std.json.builder_field_str(mut b, "alias", install.alias)
-    std.json.builder_field_str(mut b, "install_id", std.hex.encode(ids.installation))
-    std.json.builder_field_str(mut b, "operation", std.hex.encode(ids.operation))
-    std.json.builder_field_str(mut b, "root", pkg_archive_core.root_display(payload.root))
-    std.json.builder_field_str(
-        mut b,
-        "declarations",
-        pkg_archive_core.root_display(payload.declarations),
-    )
-    std.json.builder_field_object(mut b, "members")
-    for member in payload.members {
-        std.json.builder_field_str(mut b, member, installed_group(ids.installation, member))
-    }
-    std.json.end_object(mut b)
-    std.json.builder_field_object(mut b, "inputs")
-    std.json.builder_field_str(mut b, "archive", deploy.target)
-    std.json.builder_field_str(
-        mut b,
-        "archive_digest",
-        pkg_archive_core.root_display(payload.evidence),
-    )
-    std.json.builder_field_array(mut b, "settings")
-    for setting in deploy.settings {
-        std.json.builder_string(mut b, setting)
-    }
-    std.json.end_array(mut b)
-    std.json.builder_field_object(mut b, "recipes")
-    for (member, digest) in deploy.recipes {
-        std.json.builder_field_str(mut b, member, digest)
-    }
-    std.json.end_object(mut b)
-    std.json.builder_field_opt_str(mut b, "code_store", deploy.code_store)
-    std.json.builder_field_opt_str(mut b, "package_store", deploy.package_store)
     std.json.builder_field_opt_str(mut b, "context", deploy.context)
-    std.json.end_object(mut b)
-    match view payload.release {
-        None => std.json.builder_field_null(mut b, "release"),
-        Some(release) => {
-            std.json.builder_field_object(mut b, "release")
-            std.json.builder_field_str(mut b, "name", release.scoped_name)
-            std.json.builder_field_str(mut b, "version", release.version)
+    let rollback = match evidence {
+        Some(digest) => {
+            std.json.builder_field_str(mut b, "archive", deploy.target)
+            std.json.builder_field_str(
+                mut b,
+                "archive_digest",
+                pkg_archive_core.root_display(digest),
+            )
+            std.json.builder_field_array(mut b, "settings")
+            for setting in deploy.settings {
+                std.json.builder_string(mut b, setting)
+            }
+            std.json.end_array(mut b)
+            std.json.builder_field_object(mut b, "recipes")
+            for (member, digest) in deploy.recipes {
+                std.json.builder_field_str(mut b, member, digest)
+            }
             std.json.end_object(mut b)
+            std.json.builder_field_opt_str(mut b, "code_store", deploy.code_store)
+            std.json.builder_field_opt_str(mut b, "package_store", deploy.package_store)
+            None
+        },
+        None => {
+            std.json.builder_field_str(mut b, "rollback", deploy.target)
+            Some((clone(deploy.target), std.hex.encode(ids.operation), std.hex.encode(compiler)))
         },
     }
-    let mut offers = "["
-    for i in 0u64 .. list.len(payload.permissions) {
-        if i > 0 {
-            string.push(mut offers, ",")
-        }
-        string.push(
-            mut offers,
-            app_review_core.encode_permission_offer_json(payload.permissions[i]),
-        )
-    }
-    string.push(mut offers, "]")
-    result.unwrap(std.json.builder_field_raw(mut b, "permissions", offers))
     std.json.end_object(mut b)
-    std.json.finish_builder(take b)
+    InstallReport(
+        inputs: std.json.finish_builder(take b),
+        previous: clone(ids.previous),
+        wanted: match saved {
+            Some(from) => Some((from.hi, from.lo, clone(from.revision))),
+            None => None,
+        },
+        rollback: take rollback,
+        wait: match saved {
+            Some(from) => from.wait,
+            None => None,
+        },
+    )
 }
 
-/// The step that submits the plan in `path`.
 fn submit_next(path: String, context: Option[String]) -> (String, String) {
     let mut argv: List[String] = ["hirsel", "op", "decide", "@\(path)"]
     if let Some(name) = view context {
@@ -170,7 +186,7 @@ fn saved_optional(x: std.json.Json, key: String) -> Option[Option[String]] {
 fn read_saved_install(
     result_json: std.json.Json,
     facts: std.json.Json,
-    context: Option[String],
+    saved: SavedRead,
 ) -> Option[SavedInstall] {
     let text = scoped fn(x: std.json.Json, key: String) -> Option[String] {
         match std.json.text_field(x, key) {
@@ -187,48 +203,75 @@ fn read_saved_install(
         }
     }
     let inputs = std.json.field(facts, "inputs")?
-    let mut recipes: Map[String, String] = map.new()
-    let Obj(bound) = std.json.field(inputs, "recipes")? else {
-        return None
-    }
-    let index = std.json.index(bound)
-    for i in 0u64 .. seq.len(bound) {
-        let (member, digest) = std.json.shown(index, i)?
-        map.insert(mut recipes, clone(member), clone(std.json.as_text(digest)?))
-    }
     let (hi, lo) = catalog_words(text(result_json, "catalog")?)?
     let named = saved_optional(inputs, "context")?
     let operation = id("operation")?
     let revision = text(result_json, "revision")?
-    if string.byte_len(revision) != 64 {
+    let previous = saved_optional(facts, "previous")?
+    if result.is_err(std.hex.decode_fixed32(revision)) {
         return None
+    }
+    if let Some(base) = view previous {
+        if result.is_err(std.hex.decode_fixed32(base)) {
+            return None
+        }
+    }
+    let mut deploy = Deployment(
+        target: "",
+        recipes: map.new(),
+        settings: [],
+        code_store: None,
+        package_store: None,
+        request: Some(std.hex.encode(operation)),
+        plan_out: None,
+        context: if option.is_some(saved.context) {
+            clone(saved.context)
+        } else {
+            take named
+        },
+        plan: false,
+        wait: None,
+    )
+    let mut evidence = ""
+    let source: InstallSource = if let Some(target) = text(inputs, "rollback") {
+        if option.is_none(previous) || result.is_err(std.hex.decode_fixed32(target)) {
+            return None
+        }
+        deploy.target = take target
+        Retained
+    } else {
+        let Obj(bound) = std.json.field(inputs, "recipes")? else {
+            return None
+        }
+        let index = std.json.index(bound)
+        for i in 0u64 .. seq.len(bound) {
+            let (member, digest) = std.json.shown(index, i)?
+            map.insert(mut deploy.recipes, clone(member), clone(std.json.as_text(digest)?))
+        }
+        evidence = text(inputs, "archive_digest")?
+        deploy.target = text(inputs, "archive")?
+        deploy.settings = saved_texts(inputs, "settings")?
+        deploy.code_store = saved_optional(inputs, "code_store")?
+        deploy.package_store = saved_optional(inputs, "package_store")?
+        Archive
     }
     Some(SavedInstall(
         install: AppInstall(
             alias: text(facts, "alias")?,
             root: Some(pkg_archive_core.parse_root_str(text(facts, "root")?)?),
-            deploy: Deployment(
-                target: text(inputs, "archive")?,
-                recipes: take recipes,
-                settings: saved_texts(inputs, "settings")?,
-                code_store: saved_optional(inputs, "code_store")?,
-                package_store: saved_optional(inputs, "package_store")?,
-                request: Some(std.hex.encode(operation)),
-                plan_out: None,
-                context: if option.is_some(context) {
-                    clone(context)
-                } else {
-                    take named
-                },
-                plan: false,
-                wait: None,
-            ),
+            deploy: take deploy,
+            source: take source,
         ),
-        ids: InstallIds(installation: id("install_id")?, operation: take operation),
-        evidence: text(inputs, "archive_digest")?,
+        ids: InstallIds(
+            installation: id("install_id")?,
+            operation: take operation,
+            previous: take previous,
+        ),
+        evidence: take evidence,
         hi,
         lo,
         revision: take revision,
+        wait: saved.wait,
     ))
 }
 
@@ -249,7 +292,7 @@ pub fn saved_installation(
         if !unique_object(doc) || !unique_object(found) || !unique_object(facts) {
             return Some(Error(damaged_plan(plan, "result", "a member is given twice")))
         }
-        let Some(take install) = read_saved_install(found, facts, saved.context) else {
+        let Some(take install) = read_saved_install(found, facts, saved) else {
             return Some(Error(damaged_plan(
                 plan,
                 "result.installation",

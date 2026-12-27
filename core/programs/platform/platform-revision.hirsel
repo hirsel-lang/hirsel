@@ -154,10 +154,20 @@ fn deployment_roots(
             if at == 0u64 && !installed {
                 settled = false
             }
+            if installed
+                && option.is_some(revision.installation)
+                && (at < DEPLOYMENT_WINDOW || !settled) {
+                if let Some(selected) = view member.candidate.selection {
+                    list.push(mut roots, clone(selected.assembly))
+                    push_generation(mut roots, member.candidate.generation)
+                }
+            }
             let Some(g) = st(store.get(reader, snap, t.groups, member.name))? else {
                 continue
             }
-            if installed && (at < DEPLOYMENT_WINDOW || !settled) {
+            if installed
+                && option.is_none(revision.installation)
+                && (at < DEPLOYMENT_WINDOW || !settled) {
                 push_target(mut roots, g, deployment_target(member, false))
             }
             if at == 0u64 || (at == 1u64 && !settled) {
@@ -798,6 +808,7 @@ fn deployment_new_member(
                 if option
                     .is_some(group_already_at(h, subject.name, g, input, foreign, exec, spec)) {
                     already_at = true
+                    candidate.recipe = clone(predecessor.recipe)
                     candidate.selection = clone(predecessor.selection)
                     candidate.generation = clone(predecessor.generation)
                 }
@@ -1080,17 +1091,27 @@ fn deployment_save(
                 store.copy_env(revision),
                 store.copy_env(roots),
             ),
-            fn(mut tx, e) -> Result[(), Refused] {
-                install_record(mut tx, e.0, e.2, e.1)?
+            fn(mut tx, e) -> Result[List[(String, GroupRow, bool)], Refused] {
+                let removed = install_record(mut tx, e.0, e.2, e.1)?
                 for i in 0 .. list.len(e.3) {
                     st(store.put(mut tx, e.0.deployment_members, e.2.requests[i], clone(e.3[i])))?
                 }
                 st(store.put(mut tx, e.0.deployment_revisions, e.1, clone(e.2)))?
-                st(store.put(mut tx, e.0.deployment_heads, e.2.name, clone(e.1)))
+                st(store.put(mut tx, e.0.deployment_heads, e.2.name, clone(e.1)))?
+                Ok(take removed)
             },
         )
     }
-    decided(mut h, take made) ?=> |e| DeploymentStore(take e)
+    let removed = decided(mut h, take made) ?=> |e| DeploymentStore(take e)
+    for (name, group, gone) in removed {
+        let actions = removed_requests(mut h, name, group, gone)
+        for action in actions {
+            list.push(mut out, clone(action))
+        }
+    }
+    if !list.is_empty(removed) {
+        sync_edge_routes(mut h, false, mut out)
+    }
     if let Some(install) = view plan.installation {
         let change = InstallChanged(
             id: clone(install.install_id),
@@ -1710,6 +1731,11 @@ fn deployment_installed_receipt(
         return Ok(())
     }
     let mut member = found
+    if list.is_empty(member.candidate.recipe) {
+        member.candidate.recipe = installed_recipe_of(row)
+    } else if option.is_some(member.candidate.selection) {
+        return Ok(())
+    }
     if option.is_none(member.candidate.selection) {
         if let Some(RegisterAsk(_, _, _, _, _, _, _)) = decode_deploy(row.begin) {
             st(store.put(mut tx, t.deployment_genesis, row.group.incarnation, clone(id)))?
@@ -1727,9 +1753,8 @@ fn deployment_installed_receipt(
             generation: generation,
         ))
         member.candidate.generation = clone(row.assets)
-        st(store.put(mut tx, t.deployment_members, id, member))?
     }
-    Ok(())
+    st(store.put(mut tx, t.deployment_members, id, member))
 }
 
 fn deployment_genesis_receipt(
@@ -1903,6 +1928,9 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
         return Error(DeploymentInvalid("deployment revision digest must be 32 bytes"))
     }
     let (revision, is_current) = deployment_open(h, digest)?
+    if is_current && option.is_some(revision.installation) {
+        return Error(DeploymentConflict("name an earlier installed revision for rollback"))
+    }
     let current_head = deployment_get(h, h.t.deployment_heads, revision.name)?
         ?=> |_| DeploymentUnknown
     let head_revision = deployment_current(h, current_head)?
@@ -1937,6 +1965,14 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
         let id = view revision.requests[i]
         let member = deployment_member(h, id)?
         if member.job {
+            if option.is_some(revision.installation) {
+                let Some(proof) = view member.job_result else {
+                    return Error(DeploymentConflict("the retained job has no durable result"))
+                }
+                if !proof.succeeded {
+                    return Error(DeploymentConflict("the retained job did not succeed"))
+                }
+            }
             list.push(
                 mut roots,
                 operator.DeploymentRollbackMember(
@@ -1950,10 +1986,32 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
         let target = deployment_target(member, is_current)
         let restorable = is_current
             || deployment_installed(reader, snap, h.t, member) ?=> |e| DeploymentStore(take e)
+        let saved_spec = if let Some(state) = view revision.installation {
+            if !restorable || list.len(target.recipe) != 32 {
+                return Error(DeploymentConflict("no installed recipe for \(member.name)"))
+            }
+            let (_, _, spec, _) = deployment_intent(state.roots[i])?
+            Some(take spec)
+        } else {
+            None
+        }
         let action: operator.DeploymentRollbackAction = match group_row(h, member.name)
             ?=> |e| DeploymentStore(take e) {
             None => match view target.selection {
                 None => RollbackUnchanged("group is already absent"),
+                Some(sel) if option.is_some(saved_spec) => {
+                    let subject = subject_of(h, member.name) ?=> |e| DeploymentStore(take e)
+                    if subject.generation != sel.incarnation {
+                        return Error(DeploymentConflict("the removed group changed incarnation"))
+                    }
+                    RollbackRelease(
+                        take subject,
+                        option.unwrap(clone(saved_spec)),
+                        sel.activation,
+                        clone(sel.assembly),
+                        clone(target.recipe),
+                    )
+                },
                 Some(
                     _,
                 ) => return Error(DeploymentConflict(
@@ -1999,7 +2057,10 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
                                 ))
                             }
                             let subject = subject_of(h, member.name) ?=> |e| DeploymentStore(take e)
-                            let mut reg = group_registration(h, member.name, g)?
+                            let mut reg = match view saved_spec {
+                                Some(spec) => clone(spec),
+                                None => group_registration(h, member.name, g)?,
+                            }
                             reg.assets = clone(target.assets)
                             RollbackRelease(
                                 take subject,
@@ -2023,38 +2084,19 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
         )
     }
     let mut installation: Option[operator.InstallPlan] = None
-    if option.is_some(revision.installation) {
-        let target = if is_current {
-            let previous = clone(revision.previous)
-                ?=> |_| DeploymentConflict("genesis requires reviewed retirement")
-            let (prior, _) = deployment_open(h, previous)?
-            take prior
-        } else {
-            clone(revision)
-        }
-        let Some(saved) = view target.installation else {
-            return Error(DeploymentConflict("missing retained installation"))
-        }
+    if let Some(saved) = view revision.installation {
         let mut plan = clone(saved.plan)
-        plan.members = list.new()
+        plan.members = []
         plan.transfer = None
         plan.rollback = Some(clone(digest))
-        plan.operation = list.new()
-        plan.decision = list.new()
+        plan.operation = []
+        plan.decision = []
         for step in roots {
-            match step.action {
-                RollbackRelease(..) => {
-                    let prefix = string.byte_len(revision.name) + 1u64
-                    list.push(
-                        mut plan.members,
-                        string.from(string.slice(step.name, prefix, string.byte_len(step.name))),
-                    )
-                },
-                RollbackRetire(
-                    _,
-                ) => return Error(DeploymentConflict("rollback requires reviewed retirement")),
-                RollbackUnchanged(_) => (),
-            }
+            let prefix = string.byte_len(revision.name) + 1u64
+            list.push(
+                mut plan.members,
+                string.from(string.slice(step.name, prefix, string.byte_len(step.name))),
+            )
         }
         installation = Some(take plan)
     }

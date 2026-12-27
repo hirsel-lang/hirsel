@@ -134,8 +134,8 @@ fn ask_installation(
         Some(lo),
         Some(tenant),
         Some(alias),
-        Some(member),
-        7,
+        requested,
+        count,
         "json",
     ) = (
         zeroable_count_arg(argv, 2, int.U64_MAX),
@@ -150,6 +150,14 @@ fn ask_installation(
             err,
             "installation",
             "expected a pinned catalog, a tenant, an installation and a member",
+            64,
+        ))
+    }
+    if count != 6 && count != 7 {
+        return Error(refuse(
+            err,
+            "installation",
+            "expected a tenant, alias and optional member",
             64,
         ))
     }
@@ -180,6 +188,17 @@ fn ask_installation(
     }
     let read = scoped fn() -> Result[String, (u8, String)] waits {
         let other = "the host's reply does not describe this installation"
+        let Some(member) = requested else {
+            let InstallationAnswer(
+                saved,
+            ) = ask(InstallationAsk(clone(tenant), clone(alias)))? else {
+                return Error((65, other))
+            }
+            return match saved {
+                Some(receipt) => Ok("\(receipt.plan.install_id:x) \(receipt.revision:x)"),
+                None => Ok("-"),
+            }
+        }
         let AppPermissionsAnswer(
             take live,
         ) = ask(AppPermissionsAsk(clone(tenant), clone(alias), clone(member)))? else {
@@ -199,5 +218,532 @@ fn ask_installation(
             Ok(())
         },
         Error((status, why)) => Error(cli_support.refuse(err, command, why, status)),
+    }
+}
+
+fn member_definition(root: platform.operator.DeploymentMember) -> Option[Bytes] {
+    let ask = platform.operator.decode_ask(root.begin)?
+    let mut definition: Bytes = []
+    let put = scoped fn(
+        input: platform.operator.Input,
+        registration: platform.operator.Registration,
+        foreign: List[String],
+        exec: List[String],
+    ) {
+        let mut policy = clone(registration)
+        policy.desired = []
+        result
+            .unwrap(std.codec.encode(
+            std.codec.of(),
+            mut definition,
+            (
+                clone(input),
+                take policy,
+                clone(foreign),
+                clone(exec),
+                root.job,
+                clone(root.dependencies),
+            ),
+        ))
+    }
+    if let RegisterAsk(_, spec, input, foreign, exec, ..) = view ask {
+        put(input, spec, foreign, exec)
+    } else if let BeginAsk(_, _, begin, foreign, exec, spec, _) = view ask {
+        let (input, _) = platform.operator.begin_parts(begin)
+        put(input, spec, foreign, exec)
+    } else {
+        return None
+    }
+    Some(take definition)
+}
+
+fn offered(offers: List[runner.PermissionOffer], offer: runner.PermissionOffer) -> Option[u64] {
+    list.position(
+        offers,
+        scoped fn(other: runner.PermissionOffer) -> bool {
+            other.member == offer.member
+                && other.key == offer.key
+                && other.interface == offer.interface
+                && other.identity == offer.identity
+        },
+    )
+}
+
+fn release_label(plan: platform.operator.InstallPlan) -> String {
+    if let Some(release) = view plan.release {
+        return "\(release.scoped_name)@\(release.version) sha256:\(plan.root:x)"
+    }
+    "sha256:\(plan.root:x)"
+}
+
+type MemberChanges: codec {
+    added: List[String],
+    removed: List[String],
+    changed: List[String],
+}
+
+type ChangedOffer: codec {
+    before: runner.PermissionOffer,
+    after: runner.PermissionOffer,
+}
+
+type OfferChanges: codec {
+    added: List[runner.PermissionOffer],
+    removed: List[runner.PermissionOffer],
+    changed: List[ChangedOffer],
+}
+
+fn offer_changes(
+    before: List[runner.PermissionOffer],
+    after: List[runner.PermissionOffer],
+) -> OfferChanges {
+    let mut edits = OfferChanges(added: [], removed: [], changed: [])
+    for offer in after {
+        if let Some(i) = offered(before, offer) {
+            if offer != before[i] {
+                list.push(
+                    mut edits.changed,
+                    ChangedOffer(before: clone(before[i]), after: clone(offer)),
+                )
+            }
+        } else {
+            list.push(mut edits.added, clone(offer))
+        }
+    }
+    for offer in before {
+        if option.is_none(offered(after, offer)) {
+            list.push(mut edits.removed, clone(offer))
+        }
+    }
+    take edits
+}
+
+fn show_offer(offer: runner.PermissionOffer) -> String {
+    let recovery = match offer.recovery {
+        None => "",
+        Some(Recovered) => " recovered",
+        Some(Unrecovered) => " unrecovered",
+        Some(Participating) => " participating",
+    }
+    "\(offer.member).\(offer.key) \(offer_kind(offer.kind))\(recovery) \(offer.interface) \(offer.identity:x) args \(offer.args_max) (\(offer.args_fp)) reply \(offer.reply_max) (\(offer.result_fp)) \(std.json.quote(offer.review))"
+}
+
+fn install_review(
+    revision: String,
+    base: Option[platform.operator.DeploymentPlan],
+    plan: platform.operator.DeploymentPlan,
+    desired: platform.operator.DeploymentPlan,
+) -> Result[String, PublishRefusal] {
+    let invalid = (65u8, "the host did not return a complete installation plan")
+    let Some(next) = view plan.installation else {
+        return Error(invalid)
+    }
+    let mut edits = MemberChanges(added: [], removed: [], changed: [])
+    let mut previous: List[runner.PermissionOffer] = []
+    let mut before = "null"
+    let mut summary = ""
+    if let Some(prior) = view base {
+        let Some(old) = view prior.installation else {
+            return Error(invalid)
+        }
+        before = "{\"root\":\"sha256:\(old.root:x)\""
+        installed_release(mut before, old.release)
+        string.push(mut before, "}")
+        string.push(mut summary, "from \(std.json.quote(release_label(old)))\n")
+        previous = clone(old.permissions)
+        for key in old.members {
+            if !list.contains(next.members, key) {
+                list.push(mut edits.removed, clone(key))
+            }
+        }
+        let Some(target) = view desired.installation else {
+            return Error(invalid)
+        }
+        for key in next.members {
+            let at = scoped fn(name: String) -> bool {
+                name == key
+            }
+            let Some(i) = list.position(old.members, at) else {
+                list.push(mut edits.added, clone(key))
+                continue
+            }
+            let j = list.position(target.members, at) ?=> |_| invalid
+            if i >= list.len(prior.roots) || j >= list.len(desired.roots) {
+                return Error(invalid)
+            }
+            let was = member_definition(prior.roots[i]) ?=> |_| invalid
+            let now = member_definition(desired.roots[j]) ?=> |_| invalid
+            if was != now {
+                list.push(mut edits.changed, clone(key))
+            }
+        }
+    } else {
+        edits.added = clone(next.members)
+    }
+    let offers = offer_changes(previous, next.permissions)
+    string.push(mut summary, "to \(std.json.quote(release_label(next)))\n")
+    for key in edits.added {
+        string.push(mut summary, "  add member \(std.json.quote(key))\n")
+    }
+    for key in edits.removed {
+        string.push(mut summary, "  remove member \(std.json.quote(key)), keep its Store\n")
+    }
+    for key in edits.changed {
+        string.push(mut summary, "  change member \(std.json.quote(key))\n")
+    }
+    for offer in offers.added {
+        string.push(mut summary, "  add permission \(show_offer(offer))\n")
+    }
+    for offer in offers.removed {
+        string.push(mut summary, "  remove permission \(show_offer(offer))\n")
+    }
+    for pair in offers.changed {
+        string.push(
+            mut summary, "  change permission \(show_offer(pair.before))\n    to \(show_offer(pair.after))\n",
+        )
+    }
+    if option.is_some(next.rollback) {
+        string.push(mut summary, "Rollback changes the release. Store data is not rewound.\n")
+    }
+    let mut out = "{\"revision\":\"\(revision)\",\"summary\":\(std.json.quote(summary)),\"installation\":{\"tenant\":\(std.json.quote(next.tenant))"
+    field(mut out, "alias", next.alias)
+    field(mut out, "install_id", std.hex.encode(next.install_id))
+    field(mut out, "operation", std.hex.encode(next.operation))
+    field(mut out, "root", "sha256:\(next.root:x)")
+    field(mut out, "declarations", "sha256:\(next.declarations:x)")
+    installed_release(mut out, next.release)
+    match view plan.previous {
+        Some(head) => field(mut out, "previous", std.hex.encode(head)),
+        None => string.push(mut out, ",\"previous\":null"),
+    }
+    string.push(mut out, ",\"members\":{")
+    for i in 0 .. list.len(next.members) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        let key = view next.members[i]
+        std.json.push_quoted(mut out, key)
+        string.push(mut out, ":")
+        std.json.push_quoted(mut out, "\(plan.name)-\(key)")
+    }
+    let members = std.json.text(edits) ?=> |_| invalid
+    let permissions = std.json.text(offers) ?=> |_| invalid
+    let all = std.json.text(next.permissions) ?=> |_| invalid
+    let mut after = "{\"root\":\"sha256:\(next.root:x)\""
+    installed_release(mut after, next.release)
+    string.push(mut after, "}")
+    string.push(
+        mut out, "},\"permissions\":\(all),\"changes\":{\"old\":\(before),\"new\":\(after),\"members\":\(members),\"permissions\":\(permissions),\"rewinds_store\":false}}}\n",
+    )
+    Ok(take out)
+}
+
+fn reviewed_installation(
+    catalog: platform.operator.CatalogStore,
+    take plan: platform.operator.DeploymentPlan,
+    install: platform.operator.InstallPlan,
+    compiler: Bytes,
+    target: String,
+) -> platform.operator.DeploymentPlan {
+    let mut revision = take plan
+    revision.installation = Some(clone(install))
+    let mut checked = clone(install)
+    checked.decision = platform.operator.installation_decision(catalog, revision, compiler, target)
+    revision.installation = Some(take checked)
+    take revision
+}
+
+fn check_install_update(
+    old: platform.operator.InstallationReceipt,
+    next: platform.operator.InstallPlan,
+) -> Result[(), PublishRefusal] {
+    if old.plan.install_id != next.install_id {
+        return Error((75, "the installation identity changed"))
+    }
+    let Some(floor) = view old.floor else {
+        if option.is_some(next.release) || next.root == old.plan.root {
+            return Error((65, "a pinned installation requires a different pinned root"))
+        }
+        return Ok(())
+    }
+    let Some(release) = view next.release else {
+        return Error((65, "a raw pin cannot replace an authenticated release"))
+    }
+    if release.lineage != floor.lineage || release.scoped_name != floor.scoped_name {
+        return Error((65, "publisher lineage or scoped name changed"))
+    }
+    let before = platform.operator.install_precedence(floor.version)
+        ?=> |_| (65u8, "invalid version floor")
+    let after = platform.operator.install_precedence(release.version)
+        ?=> |_| (65u8, "invalid release version")
+    match list.compare_bytes(after, before) {
+        Greater => Ok(()),
+        Equal if option.is_some(old.plan.rollback) && release.mapping == floor.mapping => Ok(()),
+        Less | Equal => Error((65, "update must exceed the installation floor \(floor.version)")),
+    }
+}
+
+fn planned_installation(
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    restore: Option[(Bytes, Bytes, Bytes)],
+    previous: Option[Bytes],
+    wanted: String,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[(String, platform.operator.DeploymentPlan, bool), PublishRefusal] waits {
+    let stale = (75u8, "the host changed since this installation was planned")
+    let bad = (65u8, "the host did not report an installation")
+    let ask = scoped fn(
+        body: platform.operator.Ask,
+    ) -> Result[platform.operator.Answer, PublishRefusal] waits {
+        let reply = send(body) ?=> |_| (75u8, "the host did not answer")
+        if let ErrorAnswer(class, why) = view reply {
+            if let ConflictClass = class {
+                return Error((75, clone(why)))
+            }
+            if let BusyClass = class {
+                return Error((75, clone(why)))
+            }
+            return Error((65, clone(why)))
+        }
+        Ok(take reply)
+    }
+    let intent = scoped fn(
+        digest: Bytes,
+    ) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
+        let InstallationIntentAnswer(take plan) = ask(InstallationIntentAsk(clone(digest)))? else {
+            return Error(clone(bad))
+        }
+        if platform.operator.revision_digest(catalog, plan) != digest {
+            return Error(clone(stale))
+        }
+        Ok(take plan)
+    }
+    let BoundsAnswer(bounds) = ask(BoundsAsk)? else {
+        return Error(clone(bad))
+    }
+    let retained = match view restore {
+        Some((digest, _, _)) => Some(intent(digest)?),
+        None => None,
+    }
+    let (install, compiler) = if let Some((_, operation, compiler)) = view restore {
+        let Some(old) = view retained else {
+            return Error(clone(bad))
+        }
+        let mut target = clone(old.installation)
+            ?=> |_| (65u8, "the revision is not an installed App")
+        target.operation = clone(operation)
+        (take target, clone(compiler))
+    } else {
+        let Some(app) = view release.installation else {
+            return Error(clone(bad))
+        }
+        (clone(app.plan), clone(app.compiler))
+    }
+    let InstallationAnswer(
+        current,
+    ) = ask(InstallationAsk(clone(install.tenant), clone(install.alias)))? else {
+        return Error(clone(bad))
+    }
+    let head = match view current {
+        None => None,
+        Some(receipt) => Some(clone(receipt.revision)),
+    }
+    let rejoin = if let Some(id) = view head {
+        wanted == std.hex.encode(id)
+    } else {
+        false
+    }
+    if !rejoin && head != previous && !(wanted == "-" && option.is_some(restore)) {
+        return Error(clone(stale))
+    }
+    let build = scoped fn(
+        prior: Option[Bytes],
+        subjects: List[platform.operator.Precondition],
+    ) -> Result[platform.operator.DeploymentPlan, PublishRefusal] {
+        let plan = release_plan(release, prior, subjects)?
+        Ok(reviewed_installation(catalog, take plan, install, compiler, bounds.target))
+    }
+    let plan = if let Some((digest, operation, _)) = view restore {
+        if rejoin {
+            let saved = intent(option.unwrap(clone(head)))?
+            let Some(accepted) = view saved.installation else {
+                return Error(clone(stale))
+            }
+            if accepted.rollback != Some(clone(digest))
+                || accepted.operation != operation
+                || saved.previous != previous {
+                return Error(clone(stale))
+            }
+            take saved
+        } else {
+            let DeploymentRollbackAnswer(steps) = ask(DeploymentRollbackAsk(clone(digest)))? else {
+                return Error(clone(bad))
+            }
+            if Some(clone(steps.current_head)) != head || steps.revision != digest {
+                return Error(clone(stale))
+            }
+            let Some(original) = view retained else {
+                return Error(clone(bad))
+            }
+            let revision = platform.operator.restored_installation(steps, original, operation)
+                ?=> |why| (65u8, clone(why))
+            let restored = clone(revision.installation) ?=> |_| bad
+            reviewed_installation(catalog, take revision, restored, compiler, bounds.target)
+        }
+    } else if rejoin {
+        let plan = saved_plan(catalog, release, option.unwrap(clone(head)), send, build)?
+            ?=> |_| stale
+        if plan.previous != previous {
+            return Error(clone(stale))
+        }
+        take plan
+    } else {
+        if let Some(old) = view current {
+            check_install_update(old, install)?
+        }
+        build(head, observed_subjects(release, send)?)?
+    }
+    let revision = std.hex.encode(platform.operator.revision_digest(catalog, plan))
+    if wanted != "-" && revision != wanted {
+        return Error(clone(stale))
+    }
+    let base = match view plan.previous {
+        None => None,
+        Some(digest) => Some(intent(digest)?),
+    }
+    let header = match view retained {
+        Some(original) => install_review(revision, base, plan, original)?,
+        None => install_review(revision, base, plan, plan)?,
+    }
+    Ok((take header, take plan, rejoin))
+}
+
+fn install_change(
+    client: platform.operator.OperatorClient,
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    restore: Option[(Bytes, Bytes, Bytes)],
+    previous: Option[Bytes],
+    wanted: String,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    until: Until,
+) -> Result[(String, u8), PublishRefusal] waits {
+    let (
+        header,
+        plan,
+        rejoin,
+    ) = planned_installation(catalog, release, restore, previous, wanted, send)?
+    if wanted == "-" {
+        return Ok(("\(header)\(planned_output(catalog, plan))", 0))
+    }
+    let (
+        lines,
+        status,
+    ) = match deploy_release(client, catalog, release, plan, Review, send, until) {
+        Ok(take result) => take result,
+        Error((code, why)) => {
+            if code == 1 && !rejoin {
+                let install = option.unwrap(clone(plan.installation))
+                let latest = send(InstallationAsk(clone(install.tenant), clone(install.alias)))
+                if let Some(InstallationAnswer(receipt)) = view latest {
+                    let actual = match view receipt {
+                        Some(found) => Some(clone(found.revision)),
+                        None => None,
+                    }
+                    if actual != previous {
+                        return Error((75, "the host changed since this installation was planned"))
+                    }
+                }
+                if string.contains(why, "stale group precondition")
+                    || string.contains(why, "changed") {
+                    return Error((75, clone(why)))
+                }
+            }
+            return Error((code, clone(why)))
+        },
+    }
+    Ok(("\(header)\(lines)", status))
+}
+
+fn ask_install_change(
+    take route: OperatorRoute,
+    c: Clock,
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let bad = scoped fn() -> Exit waits {
+        refuse(err, "install", "expected a pinned installation plan or revision", 64)
+    }
+    let (
+        Some(hi),
+        Some(lo),
+        Some(wanted),
+        Some(base),
+        Some(wait),
+    ) = (
+        zeroable_count_arg(argv, 2, int.U64_MAX),
+        zeroable_count_arg(argv, 3, int.U64_MAX),
+        args.get(argv, 4),
+        args.get(argv, 5),
+        args.get(argv, 6),
+    ) else {
+        return Error(bad())
+    }
+    let until = match wait {
+        "-" => within(c, PUBLISH_MS),
+        "0" => Never,
+        _ => within(c, zeroable_count_arg(argv, 6, int.U64_MAX) ?=> |_| bad()),
+    }
+    let previous = if base == "-" {
+        None
+    } else {
+        Some(std.hex.decode_string(base) ?=> |_| bad())
+    }
+    let (release, restore): (Release, Option[(Bytes, Bytes, Bytes)]) = match args.len(argv) {
+        7 => (read_stdin_release(input, err)?, None),
+        10 => {
+            let target = hex_arg(argv, 7) ?=> |_| bad()
+            let operation = hex_arg(argv, 8) ?=> |_| bad()
+            let compiler = hex_arg(argv, 9) ?=> |_| bad()
+            if list.len(target) != 32 || list.len(operation) != 16 || list.len(compiler) != 32 {
+                return Error(bad())
+            }
+            let objects = Release(
+                name: "",
+                previous: [],
+                members: [],
+                blobs: map.new(),
+                asset_blobs: map.new(),
+                code_objects: map.new(),
+                digests: [],
+                asset_digests: [],
+                installation: None,
+            )
+            (take objects, Some((take target, take operation, take compiler)))
+        },
+        _ => return Error(bad()),
+    }
+    let catalog = platform.operator.CatalogStore(hi, lo)
+    let client = operator_for(take route, catalog, err)?
+    let send = scoped fn(body: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+        platform.operator.exchange_client(
+            client,
+            PinnedAsk(hi, lo, platform.operator.ask_bytes(body)),
+            until,
+        )
+    }
+    match install_change(client, catalog, release, restore, previous, wanted, send, until) {
+        Ok((text, status)) => {
+            stdout.write(out, text) ?=> |_| Exit(status: 74)
+            if status == 0 {
+                Ok(())
+            } else {
+                Error(Exit(status))
+            }
+        },
+        Error((code, why)) => Error(refuse(err, "install", why, code)),
     }
 }

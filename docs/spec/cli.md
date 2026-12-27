@@ -975,7 +975,13 @@ authority, completion, receipt and output properties. Both work offline.
 ### Submitting a release
 
 `hirsel deploy [DIR|FILE|REF --as NAME [--root sha256:HEX]] [--package-store DIR] [--code-store DIR] [--source ROOT | --recipe HASH | --recipe MEMBER=HASH...] [--set KEY=VALUE]... [--context NAME|/FILE] [--group NAME] [--plan [--offline]] [--plan-out FILE] [--wait[=DURATION]] [--request-id D] [--json]`
-deploys the `app.hirsel` release in `DIR` (the current directory by default), a direct `app.hirsel` file, or an installed App archive/reference (`REF --as NAME [--root sha256:HEX]`). A `DIR` without `app.hirsel`, a direct `*.hdata` manifest file or `--source ROOT` deploys one standalone package (`--group NAME` selects a group for standalone deploys and is refused for `app.hirsel` compositions). Installed-App (`.hpkg` or registry `REF --as NAME`) deployment always plans and refuses `--wait`; review the saved plan and submit it with `hirsel op decide @PLAN.json [--wait]` ([APP-9](app.md#portable-app-archives)).
+deploys the `app.hirsel` release in `DIR` (the current directory by default), a direct `app.hirsel` file, or an installed App archive/reference (`REF --as NAME [--root sha256:HEX]`). A `DIR` without `app.hirsel`, a direct `*.hdata` manifest file or `--source ROOT` deploys one standalone package (`--group NAME` selects a group for standalone deploys and is refused for `app.hirsel` compositions). An archive with `--as NAME` always plans. Use `--plan --offline` for a local review without a host revision.
+
+`hirsel deploy FILE.hpkg --as NAME --plan-out PLAN.json` plans a first install or an update for that tenant and name. The [installation review](app.md#installing-an-app-archive) gives the saved revision, old and new releases, changes to members and permission offers, and the proposed revision. Check both versions of every changed offer. Removing a member keeps its Store.
+
+`hirsel rollback --revision REV --plan-out PLAN.json` plans a return to the named earlier installation revision on this host. Use the 64 hexadecimal digits from `result.revision`. The host keeps the current revision and seven earlier ones. Rollback does not rewind Store data.
+
+Submit either live plan with `hirsel op decide @PLAN.json [--wait[=DURATION]]`. Waiting applies to submission. A hold still needs its own decision. After a lost reply, repeat the same submission. If a different revision has replaced the one you reviewed, the command exits 75 and submits nothing.
 
 For an `app.hirsel` composition, `--package-store DIR` selects the operator's verified
 library store for discovery, package-backed assets and revalidation. A missing or
