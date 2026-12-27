@@ -155,6 +155,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`masked-occlusion`](workloads/masked-occlusion/README.md) | Occluder triangles drawn into a masked depth buffer and rectangles tested against it, against Intel's Masked Occlusion Culling |
 | `regex` | Lazy DFA, capture, backtracking and public regex searches against regex-automata and PCRE2 |
 | `sat` | A CDCL SAT solver that takes the same search steps as MiniSat 2.2, on random, pigeonhole, multiplier, colouring and planning formulas |
+| [`tantivy-bm25`](workloads/tantivy-bm25/README.md) | Building and querying the in-memory full-text index of `hirsel.ai/search` against Tantivy, on site pages and a larger corpus made from them |
 | [`graph`](workloads/graph/README.md) | Graph construction, paths, components and topological order from `hirsel.ai/graph` on tiny, uniform and Kronecker graphs |
 | [`sparse`](workloads/sparse/README.md) | CSR matrix products, PageRank, direction-switching BFS, sorted intersections and graph construction on uniform and Kronecker graphs |
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |

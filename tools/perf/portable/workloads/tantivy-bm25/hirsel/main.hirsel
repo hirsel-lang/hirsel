@@ -1,157 +1,523 @@
-const WRITE: u8 = 74u8
+const FIELDS: u64 = 3
 
-const REPEATS: u64 = 10u64
-const QUERY_REPEATS: u64 = 1000u64
+const HITS: u64 = 20
 
-type Query {
+const TERM_BYTES: u64 = 39
+
+type Doc {
+    path: String,
+    texts: List[String]
+}
+
+type Ask {
     kind: String,
     text: String
 }
 
-type Corpus {
-    paths: List[String],
-    texts: List[String],
-    queries: List[Query]
+fn input(d: Dir, path: String) -> Result[String, String] waits {
+    let mut text = string.new()
+    if let Error(_) = std.file.read_string(d, mut text, path) {
+        return Error("cannot read \(path)")
+    }
+    Ok(take text)
 }
 
-fn read_lines(d: Dir, path: String) -> Result[String, String] waits {
-    let mut raw = string.new()
-    match std.file.read_string(d, mut raw, path) {
-        Ok(()) => Ok(take raw),
-        Error(_) => Error("cannot read \(path)"),
+fn output(d: Dir, path: String, text: String) -> Result[(), String] waits {
+    if let Error(_) = std.file.write(d, path, string.as_bytes(text)) {
+        return Error("cannot write \(path)")
     }
-}
-
-fn load(d: Dir, large: bool) -> Corpus waits {
-    let docs = result.unwrap(read_lines(d, "docs.tsv"))
-    let queries = result.unwrap(read_lines(d, "queries.tsv"))
-    let mut paths: List[String] = list.new()
-    let mut texts: List[String] = list.new()
-    let doc_lines = string.split_lines(docs)
-    for i in 0u64 .. string.piece_count(doc_lines) {
-        let Some(line) = string.piece(doc_lines, i) else { continue }
-        let Some((path, text)) = string.split_once(line, "\t") else { continue }
-        if large {
-            for replica in 0u64 .. 10u64 {
-                list.push(mut paths, "\(path)#\(replica)")
-                list.push(mut texts, "\(text) corpus copy replica")
-            }
-        } else {
-            list.push(mut paths, clone(path))
-            list.push(mut texts, clone(text))
-        }
-    }
-    let mut out: List[Query] = list.new()
-    let query_lines = string.split_lines(queries)
-    for i in 0u64 .. string.piece_count(query_lines) {
-        let Some(line) = string.piece(query_lines, i) else { continue }
-        let Some((kind, text)) = string.split_once(line, "\t") else { continue }
-        list.push(mut out, Query(kind: clone(kind), text: clone(text)))
-    }
-    Corpus(paths: take paths, texts: take texts, queries: take out)
-}
-
-fn clauses(q: Query) -> List[search.Clause] {
-    let mut out: List[search.Clause] = list.new()
-    let words = string.split(q.text, " ")
-    for i in 0u64 .. string.piece_count(words) {
-        let Some(word) = string.piece(words, i) else {
-            continue
-        }
-        match q.kind {
-            "AND" => list.push(mut out, search.Must(clone(word))),
-            "OR" => list.push(mut out, search.Should(clone(word))),
-            _ => list.push(mut out, search.Should(clone(word))),
-        }
-    }
-    take out
-}
-
-fn debug_hits(hits: List[search.Hit[u64]]) -> String {
-    let mut out = string.new()
-    for hit in hits {
-        string.push_uint(mut out, hit.key, 10u32, 1u64, '0')
-        string.push(mut out, ":")
-        string.push_uint(mut out, int.widen(float.to_bits32(float.narrow(hit.score))), 16u32, 8u64, '0')
-        string.push(mut out, ",")
-    }
-    take out
-}
-
-fn append_u64(mut out: Bytes, value: u64) {
-    let lo: u32 = int.truncate(value)
-    let hi: u32 = int.truncate(value >> 32u64)
-    list.put_word_le(mut out, lo)
-    list.put_word_le(mut out, hi)
-}
-
-fn result_bytes(q: Query, hits: List[search.Hit[u64]], mut out: Bytes) {
-    list.append(mut out, string.as_bytes(q.kind))
-    list.push(mut out, 0u8)
-    list.append(mut out, string.as_bytes(q.text))
-    list.push(mut out, 0u8)
-    for hit in hits {
-        append_u64(mut out, hit.key)
-        append_u64(mut out, hit.passage)
-        list.put_word_le(mut out, float.to_bits32(float.narrow(hit.score)))
-    }
-    list.push(mut out, 255u8)
-}
-
-fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
-    let large = args.get(argv, 0) == Some("large")
-    let mode = args.get(argv, 1)
-    let corpus = load(d, large)
-    let analyzer = search.tokenizer(list.new())
-    let began = host.mono_ns(c)
-    let index = search.memory_index(analyzer, corpus.texts)
-    let build_ns = host.mono_ns(c) - began
-    let query_began = host.mono_ns(c)
-    let mut sink = 0u64
-    let repeats = if mode == Some("query") { QUERY_REPEATS } else { REPEATS }
-    for _ in 0u64 .. repeats {
-        for q in corpus.queries {
-            let hits = if q.kind == "text" {
-                search.memory_query(index, q.text, 20u64, search.defaults())
-            } else {
-                search.memory_query_boolean(index, clauses(q), 20u64, search.defaults())
-            }
-            sink += list.len(hits)
-        }
-    }
-    let query_ns = host.mono_ns(c) - query_began
-    let mut stream: Bytes = list.new()
-    for path in corpus.paths {
-        list.append(mut stream, string.as_bytes(path))
-        list.push(mut stream, 0u8)
-    }
-    let mut qdigests: List[String] = list.new()
-    let mut first_debug = string.new()
-    let mut qindex = 0u64
-    for q in corpus.queries {
-        let at = list.len(stream)
-        let hits = if q.kind == "text" {
-            search.memory_query(index, q.text, int.U64_MAX, search.defaults())
-        } else {
-            search.memory_query_boolean(index, clauses(q), int.U64_MAX, search.defaults())
-        }
-        if qindex == 89u64 {
-            first_debug = debug_hits(hits)
-        }
-        qindex += 1u64
-        result_bytes(q, hits, mut stream)
-        list.push(mut qdigests, std.digest.sha256_hex(list.slice(stream, at, list.len(stream))))
-    }
-    let digest = std.digest.sha256_hex(stream)
-    let mut query_digests = string.new()
-    string.join(mut query_digests, qdigests, ",")
-    stdout.write(
-        out, "{\"docs\":\(list.len(corpus.texts)),\"queries\":\(list.len(corpus.queries)),\"build_ns\":\(build_ns),\"query_ns\":\(query_ns),\"sink\":\(sink),\"digest\":\"\(digest)\",\"qdigests\":\"\(query_digests)\",\"first\":\"\(first_debug)\"}\n",
-    )
-        ?=> |_| Exit(status: WRITE)
     Ok(())
 }
 
-pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, _: Random, _: Tasks) -> Result[(), Exit] waits {
-    run(argv, d, c, out)
+fn pieces(line: String, mark: String) -> List[String] {
+    let parts = std.string.split(line, mark)
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. std.string.piece_count(parts) {
+        if let Some(part) = std.string.piece(parts, i) {
+            list.push(mut out, string.from(part))
+        }
+    }
+    take out
+}
+
+fn rows(text: String) -> List[List[String]] {
+    let mut out: List[List[String]] = list.new()
+    std.string.each_line(
+        text,
+        scoped fn(line: String) {
+            list.push(mut out, pieces(line, "\t"))
+        },
+    )
+    take out
+}
+
+fn load_docs(d: Dir, path: String) -> Result[List[Doc], String] waits {
+    let mut out: List[Doc] = list.new()
+    for row in rows(input(d, path)?) {
+        if list.len(row) != 1 + FIELDS {
+            return Error("a document needs a path and three fields")
+        }
+        list.push(
+            mut out,
+            Doc(path: clone(row[0]), texts: [clone(row[1]), clone(row[2]), clone(row[3])]),
+        )
+    }
+    Ok(take out)
+}
+
+fn load_asks(d: Dir, path: String) -> Result[List[Ask], String] waits {
+    let mut out: List[Ask] = list.new()
+    for row in rows(input(d, path)?) {
+        if list.len(row) != 2 {
+            return Error("a query needs a kind and a text")
+        }
+        list.push(mut out, Ask(kind: clone(row[0]), text: clone(row[1])))
+    }
+    Ok(take out)
+}
+
+fn alphanumeric(c: u8) -> bool noalloc {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+// The words of `text`: its runs of ASCII letters and digits, in lower case.
+fn plain_words(text: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let b = string.as_bytes(text)
+    let mut at = 0u64
+    while at < list.len(b) {
+        let start = at
+        while at < list.len(b) && alphanumeric(b[at]) {
+            at += 1
+        }
+        if at > start {
+            let mut word = string.new()
+            std.string.push_lower(mut word, string.slice(text, start, at))
+            list.push(mut out, take word)
+        } else {
+            at += 1
+        }
+    }
+    take out
+}
+
+// Appends `text` so that both engines' word breaks fall in the same places:
+// anything outside ASCII, and a mark that would join the letters or digits
+// around it in only one of them, becomes a space.
+fn push_plain(mut out: String, text: String) {
+    let b = string.as_bytes(text)
+    for i in 0u64 .. list.len(b) {
+        let c = b[i]
+        let joins = c == 39u8 || c == 44u8 || c == 46u8 || c == 58u8 || c == 59u8
+        let inner = i != 0
+            && i + 1 < list.len(b)
+            && alphanumeric(b[i - 1])
+            && alphanumeric(b[i + 1])
+        if c < 32u8 || c > 126u8 || c == 95u8 || (joins && inner) {
+            string.push(mut out, " ")
+        } else {
+            string.push(mut out, string.slice(text, i, i + 1))
+        }
+    }
+}
+
+fn append_line(mut out: String, line: String) {
+    if string.byte_len(out) != 0 {
+        string.push(mut out, " ")
+    }
+    push_plain(mut out, std.string.trim_ascii(line))
+}
+
+fn front_title(line: String) -> Option[String] {
+    if !std.string.starts_with(line, "title") {
+        return None
+    }
+    let b = string.as_bytes(line)
+    let mut start = 5u64
+    let mut end = list.len(b)
+    while start < end && !alphanumeric(b[start]) {
+        start += 1
+    }
+    while end > start && !alphanumeric(b[end - 1]) {
+        end -= 1
+    }
+    Some(string.from(string.slice(line, start, end)))
+}
+
+fn markdown(path: String, text: String) -> Doc {
+    let mut title = string.new()
+    let mut headings = string.new()
+    let mut body = string.new()
+    let mut first = true
+    let mut front: Option[String] = None
+    let mut fenced = false
+    std.string.each_line(
+        text,
+        scoped fn(line: String) {
+            let was_first = first
+            first = false
+            if was_first && (line == "+++" || line == "---") {
+                front = Some(string.from(line))
+                return
+            }
+            if let Some(mark) = view front {
+                if line == mark {
+                    front = None
+                } else if let Some(found) = front_title(line) {
+                    append_line(mut title, found)
+                }
+                return
+            }
+            if std.string.starts_with(std.string.trim_ascii(line), "```") {
+                fenced = !fenced
+            }
+            if !fenced && std.string.starts_with(line, "#") {
+                if string.byte_len(title) == 0 && std.string.starts_with(line, "# ") {
+                    append_line(mut title, string.slice(line, 2, string.byte_len(line)))
+                } else {
+                    append_line(mut headings, line)
+                }
+            } else {
+                append_line(mut body, line)
+            }
+        },
+    )
+    Doc(path: string.from(path), texts: [take title, take headings, take body])
+}
+
+fn push_doc(mut out: String, doc: Doc) {
+    string.push(mut out, doc.path)
+    for text in doc.texts {
+        string.push(mut out, "\t")
+        string.push(mut out, text)
+    }
+    string.push(mut out, "\n")
+}
+
+fn prepare(d: Dir, root: String, names: String, to: String) -> Result[(), String] waits {
+    let mut out = string.new()
+    for row in rows(input(d, names)?) {
+        let text = input(d, "\(root)/\(row[0])")?
+        push_doc(mut out, markdown(row[0], text))
+    }
+    output(d, to, out)
+}
+
+fn draw(mut state: u64, below: u64) -> u64 noalloc {
+    state = int.wrapping_add(
+        int.wrapping_mul(state, 6364136223846793005u64),
+        1442695040888963407u64,
+    )
+    (state >> 33) % below
+}
+
+// `count` documents whose fields are runs of consecutive words from the same
+// field of `docs`, read end to end.
+fn make(docs: List[Doc], count: u64) -> String {
+    let least = [3u64, 4u64, 20u64]
+    let most = [6u64, 12u64, 140u64]
+    let mut pools: List[List[String]] = list.new()
+    for field in 0u64 .. FIELDS {
+        let mut pool: List[String] = list.new()
+        for doc in docs {
+            for take word in plain_words(doc.texts[field]) {
+                list.push(mut pool, take word)
+            }
+        }
+        list.push(mut pools, take pool)
+    }
+    let mut state = 1u64
+    let mut out = string.new()
+    for i in 0u64 .. count {
+        string.push(mut out, "made/\(i).md")
+        for field in 0u64 .. FIELDS {
+            let words = least[field] + draw(mut state, most[field] - least[field] + 1)
+            let start = draw(mut state, list.len(pools[field]) - words)
+            string.push(mut out, "\t")
+            for at in start .. start + words {
+                if at != start {
+                    string.push(mut out, " ")
+                }
+                string.push(mut out, pools[field][at])
+            }
+        }
+        string.push(mut out, "\n")
+    }
+    take out
+}
+
+// `count` different consecutive words from one document's headings or body.
+fn phrase(docs: List[Doc], mut state: u64, count: u64) -> List[String] {
+    loop {
+        let words = plain_words(docs[draw(mut state, list.len(docs))].texts[1 + draw(mut state, 2)])
+        if list.len(words) < 8 {
+            continue
+        }
+        let mut out: List[String] = list.new()
+        for at in draw(mut state, list.len(words) - 7) .. list.len(words) {
+            let mut fresh = string.byte_len(words[at]) <= TERM_BYTES
+            for word in out {
+                fresh = fresh && word != words[at]
+            }
+            if fresh {
+                list.push(mut out, clone(words[at]))
+            }
+            if list.len(out) == count {
+                return take out
+            }
+        }
+    }
+}
+
+// 128 texts of one to three words, 16 queries that need all of two or three
+// words, 16 that need any, and 32 of mixed clauses.
+fn make_queries(docs: List[Doc]) -> String {
+    let mut state = 1u64
+    let mut out = string.new()
+    for i in 0u64 .. 192 {
+        let kind = if i < 128 {
+            "text"
+        } else if i < 144 {
+            "all"
+        } else if i < 160 {
+            "any"
+        } else {
+            "mixed"
+        }
+        let count = if i < 128 {
+            1 + i % 3
+        } else if i < 160 {
+            2 + i % 2
+        } else {
+            3
+        }
+        let words = phrase(docs, mut state, count)
+        let line = if i < 160 {
+            let mut joined = string.new()
+            std.string.join(mut joined, words, " ")
+            take joined
+        } else {
+            match i % 4 {
+                0 => "+\(words[0]) \(words[1]) -\(words[2])",
+                1 => "+\(words[0]) +\(words[1]) \(words[2])",
+                2 => "\(words[0]) \(words[1]) -\(words[2])",
+                _ => "+\(words[0]) \(words[1]) \(words[2])",
+            }
+        }
+        string.push(mut out, "\(kind)\t\(line)\n")
+    }
+    take out
+}
+
+fn build(docs: List[Doc], mut paths: List[String]) -> search.MemoryIndex {
+    let mut builder = option
+        .unwrap(search.memory_builder(
+        search.max_term_bytes(search.tokenizer(list.new()), TERM_BYTES),
+        search.defaults(),
+        [4.0f32, 2.0f32, 1.0f32],
+    ))
+    for doc in docs {
+        search.memory_add(mut builder, doc.texts)
+        list.push(mut paths, clone(doc.path))
+    }
+    search.memory_index(take builder)
+}
+
+fn clauses(ask: Ask) -> List[search.MemoryClause] {
+    let mut out: List[search.MemoryClause] = list.new()
+    if ask.kind == "all" {
+        list.push(mut out, search.Required(clone(ask.text)))
+    } else if ask.kind == "mixed" {
+        for word in pieces(ask.text, " ") {
+            if std.string.starts_with(word, "+") {
+                list.push(mut out, search.Required(string.from(word)))
+            } else if std.string.starts_with(word, "-") {
+                list.push(mut out, search.Excluded(string.from(word)))
+            } else {
+                list.push(mut out, search.Optional(string.from(word)))
+            }
+        }
+    } else {
+        list.push(mut out, search.Optional(clone(ask.text)))
+    }
+    take out
+}
+
+fn fold(mut sum: u64, x: u64) noalloc {
+    sum = int.wrapping_mul(sum ^ x, 1099511628211u64)
+}
+
+fn digest(hits: List[search.MemoryHit]) -> u64 noalloc {
+    let mut sum = 14695981039346656037u64
+    for hit in hits {
+        fold(mut sum, hit.document)
+        fold(mut sum, int.widen(float.to_bits32(hit.score)))
+    }
+    sum
+}
+
+// Every query's best hits in full and all its matches by digest, then every
+// word of the corpus as a query of its own.
+fn report(docs: List[Doc], asks: List[Ask]) -> String {
+    let mut paths: List[String] = list.new()
+    let index = build(docs, mut paths)
+    let mut out = string.new()
+    for ask in asks {
+        let all = search.memory_query_clauses(index, clauses(ask), list.len(docs))
+        string.push(mut out, "\(ask.kind)\t\(ask.text)\t\(list.len(all))\t\(digest(all))\n")
+        for hit in search.memory_query_clauses(index, clauses(ask), HITS) {
+            string.push(
+                mut out, "\t\(hit.document)\t\(float.to_bits32(hit.score))\t\(paths[hit.document])\n",
+            )
+        }
+    }
+    let mut words: List[String] = list.new()
+    for doc in docs {
+        for text in doc.texts {
+            for take word in plain_words(text) {
+                if string.byte_len(word) <= TERM_BYTES {
+                    list.push(mut words, take word)
+                }
+            }
+        }
+    }
+    std.list.sort_strings(mut words)
+    std.list.dedup(mut words)
+    for word in words {
+        let all = search.memory_query(index, word, list.len(docs))
+        let best = search.memory_query(index, word, HITS)
+        string.push(mut out, "\(word)\t\(list.len(all))\t\(digest(all))\t\(digest(best))\n")
+    }
+    take out
+}
+
+fn perf_toggle(d: Dir, sample: Option[String], command: String) -> Result[(), String] waits {
+    let Some(dir) = sample else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| string.from("perf.ctl")
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| string.from("perf.ctl")
+    std.file.close(take ctl) ?=> |_| string.from("perf.ctl")
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| string.from("perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error("perf.ack closed"),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error("perf.ack"),
+        }
+    }
+    std.file.close(take ack) ?=> |_| string.from("perf.ack")
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let Some(text) = args.get(argv, at) else {
+        return Error("a number is missing")
+    }
+    let n: u64 = int.parse(text) ?=> |_| string.from("not a number")
+    Ok(n)
+}
+
+fn word(argv: Args, at: u64) -> Result[String, String] {
+    let Some(text) = args.get(argv, at) else {
+        return Error("an argument is missing")
+    }
+    Ok(string.from(text))
+}
+
+fn timed(argv: Args, d: Dir, c: Clock, out: Stdout, building: bool) -> Result[(), String] waits {
+    let docs = load_docs(d, word(argv, 1)?)?
+    let mut asks: List[Ask] = list.new()
+    for take ask in load_asks(d, word(argv, 2)?)? {
+        if ask.kind != "mixed" {
+            list.push(mut asks, take ask)
+        }
+    }
+    let passes = number(argv, 3)?
+    let mut sample: Option[String] = None
+    if let Some(dir) = args.get(argv, 4) {
+        if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+            sample = Some(string.from(dir))
+        }
+    }
+    let mut paths: List[String] = list.new()
+    let mut index = build(docs, mut paths)
+    let mut asked: List[List[search.MemoryClause]] = list.new()
+    for ask in asks {
+        list.push(mut asked, clauses(ask))
+    }
+    let mut ns = 0u64
+    let mut sum = 0u64
+    if building {
+        for _ in 0u64 .. passes {
+            let mut names: List[String] = list.new()
+            perf_toggle(d, sample, "enable\n")?
+            let start = host.mono_ns(c)
+            let next = build(docs, mut names)
+            ns += host.mono_ns(c) - start
+            perf_toggle(d, sample, "disable\n")?
+            index = take next
+        }
+        for each in asked {
+            fold(mut sum, digest(search.memory_query_clauses(index, each, HITS)))
+        }
+    } else {
+        for each in asked {
+            fold(mut sum, digest(search.memory_query_clauses(index, each, HITS)))
+        }
+        sum = 0
+        perf_toggle(d, sample, "enable\n")?
+        let start = host.mono_ns(c)
+        for _ in 0u64 .. passes {
+            for each in asked {
+                fold(mut sum, digest(search.memory_query_clauses(index, each, HITS)))
+            }
+        }
+        ns = host.mono_ns(c) - start
+        perf_toggle(d, sample, "disable\n")?
+    }
+    let units = if building {
+        list.len(docs) * passes
+    } else {
+        list.len(asks) * passes
+    }
+    stdout.write(
+        out, "{\"docs\":\(list.len(docs)),\"queries\":\(list.len(asks)),\"units\":\(units),\"kernel_ns\":\(ns),\"digest\":\"\(sum)\"}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word(argv, 0)?
+    if mode == "prepare" {
+        return prepare(d, word(argv, 1)?, word(argv, 2)?, word(argv, 3)?)
+    }
+    if mode == "make" {
+        return output(d, word(argv, 3)?, make(load_docs(d, word(argv, 1)?)?, number(argv, 2)?))
+    }
+    if mode == "queries" {
+        return output(d, word(argv, 2)?, make_queries(load_docs(d, word(argv, 1)?)?))
+    }
+    if mode == "check" {
+        let docs = load_docs(d, word(argv, 1)?)?
+        return output(d, word(argv, 3)?, report(docs, load_asks(d, word(argv, 2)?)?))
+    }
+    if mode != "build" && mode != "query" {
+        return Error("prepare, make, queries, check, build or query")
+    }
+    timed(argv, d, c, out, mode == "build")
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout, _: Tasks) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
 }
