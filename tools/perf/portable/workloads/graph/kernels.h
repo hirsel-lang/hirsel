@@ -94,11 +94,13 @@ static Graph build(size_t n, const std::vector<Edge> &edges, bool both) {
 
 // One end of a two-ended search, with its vertices in the order found.
 struct Side {
+    std::vector<uint8_t> seen;
     std::vector<Word> marks, queue;
     size_t start = 0;
-    Side(Word n, Word root, Word mark) : marks(n) {
+    Side(Word n, Word root, Word mark) : seen(n), marks(n) {
         queue.reserve(n);
         queue.push_back(root);
+        seen[root] = 1;
         marks[root] = mark;
     }
     size_t level() const { return queue.size() - start; }
@@ -118,10 +120,11 @@ static bool expand(const Graph &g, bool both, Side &near, const Side &far, Word 
         const Word v = near.queue[head], mark = depth ? depth : v + 1;
         for (size_t i = g.offsets[v], end = g.offsets[v + 1]; i < end; ++i) {
             const Word w = g.to[i];
-            if (near.marks[w]) continue;
+            if (near.seen[w]) continue;
+            near.seen[w] = 1;
             near.marks[w] = mark;
             near.queue.push_back(w);
-            if (w == goal || (both && far.marks[w])) {
+            if (w == goal || (both && far.seen[w])) {
                 if (!depth) return true;
                 met = true;
             }
@@ -143,7 +146,7 @@ static std::optional<std::vector<Wide>> route(const Graph &g, bool both, Word so
         }
     }
     size_t at = front.start;
-    while (!back.marks[front.queue[at]]) ++at;
+    while (!back.seen[front.queue[at]]) ++at;
     Word v = front.queue[at];
     std::vector<Wide> out{v};
     while (v != source) out.push_back(v = front.marks[v] - 1);
