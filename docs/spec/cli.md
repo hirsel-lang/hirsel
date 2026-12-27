@@ -366,7 +366,8 @@ Listing opens no session. If the selected member is `Cold`, listing asks the
 host to wake it, with the members it depends on. The host answers when the
 state changes, so a member that cannot start is reported at once and stays
 stopped. A member that is still starting after 30 seconds exits 75. `hirsel status`
-wakes nothing. Select the complete `selection` string for one reviewed offer. A
+wakes nothing. The text form prints each entry as ENTRY takes it, with its permission
+key and selection below. Select the complete `selection` string for one reviewed offer. A
 permission key alone can name multiple operations.
 
 ```sh

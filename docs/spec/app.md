@@ -660,6 +660,9 @@ another installation B on the same host that the same operator owns.
 under A can use one approved entry in B without gaining access to B's other
 offers. A paired caller remains limited to its paired installation.
 
+`hirsel call` does not implement `--hosted-caller` yet. It refuses the flag and approves
+nothing. This is the command it is reserved for.
+
 With operator context and host socket services, the five-minute hosted
 consent command takes the caller's Place and birth and one target selection.
 
