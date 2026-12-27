@@ -1221,7 +1221,7 @@ The functions, by module:
 - `bytebuf`: `within`;
 - `cell`: `new`, `into_inner`;
 - `clock`: `advance_common`;
-- `code`: `identity`, `callable`, `bind`, `hold`;
+- `code`: `identity`, `callable`, `share`, `hold`, `prepare`;
 - `columns`: `new`, `with_capacity`;
 - `compiler`: `export_abi`;
 - `core_decimal`: `add_digit`, `shift_right`, `shift_left`, `push_fixed64`, `push_zeros`;
