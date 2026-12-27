@@ -126,6 +126,7 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
         0
     }
     let mut words = INLINE_WORDS
+    let mut packed = false
     for k in skip .. list.len(sig.params) {
         let t = sig.params[k]
         let ok = if sig.modes[k] == source.syntax.MUT {
@@ -134,7 +135,11 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
             sig.modes[k] == source.syntax.PLAIN && inline_viewed(m, c, t, mut words)
         }
         if !ok {
-            return false
+            let lent = sig.modes[k] == source.syntax.PLAIN || sig.modes[k] == source.syntax.MUT
+            if !budget.steps || lifted || !lent || vector_value(m, c, t, 0) != Ok(()) {
+                return false
+            }
+            packed = true
         }
     }
     if lifted {
@@ -155,14 +160,75 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
     }
     let mut result = INLINE_WORDS
     if sig.result != types.UNIT && !inline_result(m, c, sig.result, mut result) {
-        return false
+        if !budget.steps || lifted || vector_value(m, c, sig.result, 0) != Ok(()) {
+            return false
+        }
+        packed = true
     }
     let body = inline_body_expr(m, c, id)
     let outer = budget.current
+    let fails = budget.fails
     budget.current = id
+    budget.fails = false
     let ok = inline_expr(m, c, body, mut budget)
     budget.current = outer
-    ok
+    // `inline_plan` holds no function that takes or gives a packet, so a failure in one would
+    // have no source to name in its caller.
+    let named = !packed || !budget.fails
+    budget.fails = budget.fails || fails
+    ok && named
+}
+
+pkg fn vector_scalar(t: u32) -> bool {
+    types.is_integer(t) || types.is_float(t) || t == types.BOOL
+}
+
+/// Whether `t` is a packet, or a small record of packets and scalars, and why not.
+pkg fn vector_value(m: source.syntax.Module, c: Checked, t: u32, depth: u64) -> Result[(), String] {
+    if types.simd_parts(c.tys, t) != None {
+        return Ok(())
+    }
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return Error("vec_record_shape")
+    }
+    let row = view m.records[int.widen(r)]
+    if row.is_resource {
+        return Error("vec_record_resource")
+    }
+    if row.is_scoped {
+        return Error("vec_record_scoped")
+    }
+    if row.finalizer != None {
+        return Error("vec_record_finalizer")
+    }
+    if row.fields.len == 0 {
+        return Error("vec_record_empty")
+    }
+    if row.fields.len > 4 {
+        return Error("vec_record_fields")
+    }
+    if depth == 4 {
+        return Error("vec_record_depth")
+    }
+    let mut packet = false
+    for i in low(row.fields) .. high(row.fields) {
+        let field = c.field_ty[i]
+        if vector_scalar(field) {
+            continue
+        }
+        if types.simd_parts(c.tys, field) == None {
+            if let types.RecordOf(_) = c.tys[int.widen(field)] {
+                vector_value(m, c, field, depth + 1)?
+            } else {
+                return Error("vec_record_field")
+            }
+        }
+        packet = true
+    }
+    if !packet {
+        return Error("vec_record_no_packet")
+    }
+    Ok(())
 }
 
 /// Why calls to `id` stay calls, and the expression in its body that decides it when one
@@ -270,9 +336,12 @@ pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, 
     }
 }
 
-// Whether the body may be needed for source expansion or for a lowered loop.
+// Whether the body may be needed for source expansion, for a lowered loop, or to tell
+// whether a call takes a step.
 fn inline_own(m: source.syntax.Module, c: Checked, id: u64) -> bool {
-    inline_candidate(m, c, id, false) || tail_candidate(m, c, id)
+    inline_candidate(m, c, id, false)
+        || tail_candidate(m, c, id)
+        || inline_candidate(m, c, id, true)
 }
 
 // The lowered loop, never a recursive expression, can be a source of code and failures.
@@ -1022,8 +1091,9 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
             !spelled(m, n, "_")
                 && (
                     inline_value(m, c, c.local_ty[int.widen(c.binds[s])], mut words)
-                        || !budget.steps
-                            && types.simd_parts(c.tys, c.types[int.widen(x.index)]) != None
+                        || types.simd_parts(c.tys, c.types[int.widen(x.index)]) != None
+                        || budget.steps
+                            && vector_value(m, c, c.types[int.widen(x.index)], 0) == Ok(())
                         || inline_borrowed_list(m, c, s, mutable, x, budget.current)
                 )
                 && inline_expr(m, c, x, mut budget)
@@ -1033,7 +1103,8 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
             budget.at = x.index
             let mut words = INLINE_WORDS
             budget.fails = budget.fails || op != source.syntax.SET
-            inline_value(m, c, c.types[int.widen(x.index)], mut words)
+            let t = c.types[int.widen(x.index)]
+            (inline_value(m, c, t, mut words) || budget.steps && vector_value(m, c, t, 0) == Ok(()))
                 && inline_path(m, c, x, true, mut budget)
                 && inline_expr(m, c, y, mut budget)
         }
@@ -1125,8 +1196,9 @@ fn inline_call(
 ) -> bool {
     let kind = c.kind[at]
     // Scalar signatures can still compute through packets. Keep this in the
-    // normal leaf judgement so callers need no extra body read to discover it.
-    if kind == SIMD_CALL && !budget.steps {
+    // normal leaf judgement so callers need no extra body read to discover it. Lane work
+    // neither fails nor takes a step.
+    if kind == SIMD_CALL {
         for i in low(args) .. high(args) {
             let v = m.args[i].value
             if let Elements(items: items, ..) = source.syntax.expr(m, v) {
@@ -1150,6 +1222,11 @@ fn inline_call(
         || kind == WRAPPING
         || kind == WRAPPING_NEG
         || kind == SATURATING
+        || kind == UNSIGNED_ABS
+        || kind == ROTATE
+        || kind == MUL_WIDE
+        || kind == ADD_CARRY
+        || kind == SUB_BORROW
         || !budget.steps
             && (
                 kind == CHECKED
@@ -1157,15 +1234,10 @@ fn inline_call(
                     || kind == COMPARE_ORDER
                     || kind == LIST_CAPACITY
                     || kind == LIST_GET
-                    || kind == UNSIGNED_ABS
-                    || kind == ROTATE
-                    || kind == MUL_WIDE
                     || kind == TRY_NARROW
                     || kind == IS_ASCII_DIGIT
                     || kind == TAG_IS
                     || kind == UNWRAP_OR
-                    || kind == ADD_CARRY
-                    || kind == SUB_BORROW
                     || kind == PREFETCH
             )
         || kind == SAME_WORDS
@@ -1228,6 +1300,7 @@ fn inline_call(
         }
     } else {
         inline_result(m, c, c.types[at], mut words)
+            || budget.steps && vector_value(m, c, c.types[at], 0) == Ok(())
     }
     if !result_ok {
         return false

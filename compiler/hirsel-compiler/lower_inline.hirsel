@@ -939,7 +939,7 @@ fn profitable_inline(
     }
     let facts = leaf_facts(m, c, mut l.program, target)
     let record = record_helper_signature(m, c, target)
-    let vector = facts & LEAF_EMBEDS == 0 && vector_helper(m, c, l, target) == Ok(())
+    let vector = facts & LEAF_EMBEDS == 0 && vector_helper(m, c, mut l, target) == Ok(())
     if facts & LEAF_EMBEDS == 0 && (vector || !record) {
         let cost = if vector {
             let body = embedded_body(m, mut l.program, target)
@@ -1125,7 +1125,7 @@ fn profitable_inline(
         tier * 3 - call_cost
     } else if cap == 0 {
         1u64
-    } else if l.program.tasks {
+    } else if l.program.tasks && takes_no_step(m, c, mut l.program, target) {
         32u64
     } else {
         // Account for passing the arguments and storing and reading the result pair.
@@ -1189,10 +1189,6 @@ fn ordinary_helper(m: source.syntax.Module, f: u64) -> bool {
         && !check.native_unit(m, def.unit)
 }
 
-fn vector_scalar(t: u32) -> bool {
-    types.is_integer(t) || types.is_float(t) || t == types.BOOL
-}
-
 fn vector_array(c: check.Checked, t: u32) -> bool {
     let Some((el, n)) = types.inline_parts(c.tys, t) else {
         return false
@@ -1214,55 +1210,6 @@ fn vector_mode(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
     let row = view m.sums[int.widen(r)]
     m.units[int.widen(row.unit)].name == "core.simd"
         && (check.spelled(m, row.name, "ProductLane") || check.spelled(m, row.name, "AesRound"))
-}
-
-fn vector_record(
-    m: source.syntax.Module,
-    c: check.Checked,
-    t: u32,
-    depth: u64,
-) -> Result[(), String] {
-    let types.RecordOf(r) = c.tys[int.widen(t)] else {
-        return Error("vec_record_shape")
-    }
-    let row = view m.records[int.widen(r)]
-    if row.is_resource {
-        return Error("vec_record_resource")
-    }
-    if row.is_scoped {
-        return Error("vec_record_scoped")
-    }
-    if row.finalizer != None {
-        return Error("vec_record_finalizer")
-    }
-    if row.fields.len == 0 {
-        return Error("vec_record_empty")
-    }
-    if row.fields.len > 4 {
-        return Error("vec_record_fields")
-    }
-    if depth == 4 {
-        return Error("vec_record_depth")
-    }
-    let mut packet = false
-    for i in check.low(row.fields) .. check.high(row.fields) {
-        let field = c.field_ty[i]
-        if vector_scalar(field) {
-            continue
-        }
-        if types.simd_parts(c.tys, field) == None {
-            if let types.RecordOf(_) = c.tys[int.widen(field)] {
-                vector_record(m, c, field, depth + 1)?
-            } else {
-                return Error("vec_record_field")
-            }
-        }
-        packet = true
-    }
-    if !packet {
-        return Error("vec_record_no_packet")
-    }
-    Ok(())
 }
 
 fn has_packet(m: source.syntax.Module, c: check.Checked, t: u32, depth: u64) -> bool {
@@ -1299,14 +1246,11 @@ fn vector_candidate(m: source.syntax.Module, c: check.Checked, f: u64) -> bool {
 fn vector_helper(
     m: source.syntax.Module,
     c: check.Checked,
-    l: Lower,
+    mut l: Lower,
     f: u64,
 ) -> Result[(), String] {
     if f >= list.len(m.functions) {
         return Error("vec_helper_not_local")
-    }
-    if l.program.tasks {
-        return Error("vec_helper_tasks")
     }
     if l.program.component_headers != None {
         return Error("vec_helper_component")
@@ -1324,10 +1268,10 @@ fn vector_helper(
     let mut packet = types.simd_parts(c.tys, sig.result) != None
     if !packet
         && sig.result != types.UNIT
-        && !vector_scalar(sig.result)
+        && !check.vector_scalar(sig.result)
         && !vector_conversion(c, sig.result) {
         if let types.RecordOf(_) = c.tys[int.widen(sig.result)] {
-            vector_record(m, c, sig.result, 0)?
+            check.vector_value(m, c, sig.result, 0)?
             packet = true
         } else {
             return Error("vec_helper_result")
@@ -1341,9 +1285,9 @@ fn vector_helper(
         if types.simd_parts(c.tys, t) != None {
             packet = true
         } else if let types.RecordOf(_) = c.tys[int.widen(t)] {
-            vector_record(m, c, t, 0)?
+            check.vector_value(m, c, t, 0)?
             packet = true
-        } else if !vector_scalar(t) && !vector_array(c, t) && !vector_mode(m, c, t) {
+        } else if !check.vector_scalar(t) && !vector_array(c, t) && !vector_mode(m, c, t) {
             return Error("vec_helper_param_type")
         }
     }
@@ -1361,6 +1305,10 @@ fn vector_helper(
     }
     if !ordinary_helper(m, f) {
         return Error("vec_helper_reserved")
+    }
+    // The count of steps cannot depend on whether the body stands here.
+    if l.program.tasks && !takes_no_step(m, c, mut l.program, f) {
+        return Error("vec_helper_tasks")
     }
     Ok(())
 }
@@ -1454,7 +1402,7 @@ fn vector_operand(
             if c.kind[k] != check.FIELD {
                 return Error("vec_op_field")
             }
-            vector_record(m, c, c.types[int.widen(b.index)], 0)?
+            check.vector_value(m, c, c.types[int.widen(b.index)], 0)?
             vector_operand(m, c, b, mut budget)
         }
         Binary(op: op, left: a, right: b, ..) => {
@@ -1486,12 +1434,12 @@ fn vector_operand(
                 // need not have the same lane type (or even be a packet).
                 let t = c.types[k]
                 if types.simd_parts(c.tys, t) == None
-                    && !vector_scalar(t)
+                    && !check.vector_scalar(t)
                     && !vector_conversion(c, t) {
                     return Error("vec_op_uncovered")
                 }
             } else if c.kind[k] == check.RECORD {
-                vector_record(m, c, c.types[k], 0)?
+                check.vector_value(m, c, c.types[k], 0)?
             } else {
                 return Error("vec_op_call")
             }
@@ -2325,7 +2273,7 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         return refuse_inline(mut l, "callee_view_ptr_helper")
     }
     let Some(fails) = embeddable(m, c, mut l.program, target) else {
-        let vector = vector_helper(m, c, l, target)
+        let vector = vector_helper(m, c, mut l, target)
         if vector == Ok(())
             || bound_builder(m, c, mut l, target)
             || compact_record_helper(m, c, mut l, target)
@@ -2350,10 +2298,14 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         }
         return false
     }
-    if l.program.tasks && !lifted && !takes_no_step(m, c, mut l.program, target) {
+    if !l.program.tasks {
+        return true
+    }
+    let charged = lifted || !takes_no_step(m, c, mut l.program, target)
+    if charged && !lifted && !step_in_place(m, c, mut l.program, target) {
         return refuse_inline(mut l, "callee_takes_step")
     }
-    if (!fails && !lifted) || !l.program.tasks {
+    if !fails && !charged {
         return true
     }
     if !numbered(m, c, mut l, target) {
@@ -2399,6 +2351,20 @@ fn embeds(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u64) 
         return false
     }
     true
+}
+
+// Whether the step a call of `f` takes can be taken where its body stands instead. Beside the
+// turns of a loop the call costs little, so a body with one stays out of line.
+fn step_in_place(m: source.syntax.Module, c: check.Checked, mut p: Program, f: u64) -> bool {
+    let Some((_, _, false)) = check.inline_shape(m, c, f, false) else {
+        return false
+    }
+    let steps = declared_steps(m, mut p, f)
+    p.component_headers == None
+        && ordinary_helper(m, f)
+        && steps.entry
+        && steps.turns
+        && !steps.probe
 }
 
 // Whether places in this body and in `target` fit beside an inlined row.
@@ -2607,7 +2573,7 @@ fn embed_body(
     }
     let sig = signature_of(c, mut l.program, target)
     let base = embedded_base(m, c, mut l.program, target)
-    let vector = vector_helper(m, c, l, target) == Ok(())
+    let vector = vector_helper(m, c, mut l, target) == Ok(())
     let nf = list.len(m.functions)
     let lifted = target >= nf && target - nf < list.len(c.lifted)
     let skip: u64 = if lifted {
@@ -2753,7 +2719,7 @@ fn embed_body(
     let prev_probe = l.probe
     let prev_cb_base = replace(mut l.callback_base, check.NONE)
     let prev_cb_args = replace(mut l.callback_args, ir.empty_list())
-    if lifted && l.program.tasks {
+    if l.program.tasks && (lifted || !takes_no_step(m, c, mut l.program, target)) {
         l.core_body = false
         l.verifier_work = false
         l.probe = false
