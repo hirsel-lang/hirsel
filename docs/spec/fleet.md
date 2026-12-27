@@ -911,8 +911,9 @@ can request local founder placement, which also verifies its Catalog attestation
   ledger answers `Taken`. A host that is busy or whose Store failed gets no answer sent,
   so the controller's next resend asks again. Every other refusal travels back in the
   host's words. The endpoint repeats its last answer to a resent order without asking the
-  host. It passes each move and its signature to the host as `MoveAsk` the same way and
-  sends no answer back. The controller settles a move from the Place's head.
+  host. It passes each move and its signature to the host as `MoveAsk` the same way. It
+  answers a move only when the host refuses it for good (FLT-2 "A refused permit"), and
+  writes that refusal to the host's log. The controller settles a move from the Place's head.
   The controller and host can use separate state directories. A deploy must start
   a registered group that idled out without an operator command beside the host.
   The native law `fleet_deploy_delivers_signed_order` checks delivery and replay.
