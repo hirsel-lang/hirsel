@@ -1,0 +1,399 @@
+pub const MAX_RESERVED_BOXES: u64 = 2u64
+
+pub const MAX_RESERVATION_TTL_S: u64 = 1800u64
+
+pub const DEFAULT_RESERVATION_TTL_S: u64 = 900u64
+
+pub const DEFAULT_WALL_BUDGET_S: u64 = 90u64
+
+pub const RESERVED_FILE_PATH: String = "/workspace/code/hirsel-briefs/tools/pick-box.reserved"
+
+pub fn default_pool_hosts() -> List[String] {
+    ["bazelbox-02", "bazelbox-03", "bazelbox-04", "bazelbox-05"]
+}
+
+pub type Reservation: codec + key {
+    host: String,
+    expiry_epoch: u64,
+    reason: String,
+}
+
+pub type FanoutRequest: codec + key {
+    kit_path: String,
+    base_kit: String,
+    workloads: List[manifest.Workload],
+    hosts_override: Option[List[String]],
+    max_concurrency: u64,
+    target_wall_budget_s: u64,
+    dry_run: bool,
+    plan_only: bool,
+}
+
+pub type HostAssignment: codec + key {
+    workload_id: String,
+    host: String,
+    needs_idle_box: bool,
+    reserve_ttl_s: u64,
+    estimated_wall_s: u64,
+    ssh_argv: List[String],
+    remote_cmd: String,
+}
+
+pub type FanoutPlan: codec + key {
+    kit_path: String,
+    base_kit: String,
+    candidate_hosts: List[String],
+    excluded_reserved_hosts: List[String],
+    available_hosts: List[String],
+    active_reservations: u64,
+    planned_reservations: u64,
+    bounded_concurrency: u64,
+    assignments: List[HostAssignment],
+    estimated_wall_s: u64,
+    target_wall_budget_s: u64,
+    within_budget: bool,
+    dry_run: bool,
+    plan_only: bool,
+}
+
+pub type DispatchResult: codec + key {
+    workload_id: String,
+    host: String,
+    ok: bool,
+    output: String,
+}
+
+fn trim_str(s: String) -> String {
+    string.from(string.trim(s))
+}
+
+fn split_fields(line: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let bs = string.as_bytes(line)
+    let n = list.len(bs)
+    let mut i = 0u64
+    while i < n {
+        while i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && bs[i] != b' ' && bs[i] != b'\t' {
+            i += 1u64
+        }
+        list.push(mut out, clone(string.slice(line, start, i)))
+    }
+    out
+}
+
+pub fn parse_reservations(text: String, now_epoch: u64) -> List[Reservation] {
+    let mut out: List[Reservation] = list.new()
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(text, at) {
+        at = next
+        let line = trim_str(string.from(raw))
+        if string.byte_len(line) == 0 || string.starts_with(line, "#") {
+            continue
+        }
+        let parts = split_fields(line)
+        if list.len(parts) < 2u64 {
+            continue
+        }
+        let Ok(exp) = int.parse_uint(parts[1], 10) else {
+            continue
+        }
+        if exp <= now_epoch {
+            continue
+        }
+        let reason = if list.len(parts) >= 3u64 {
+            clone(parts[2])
+        } else {
+            string.from("reserved")
+        }
+        list.push(mut out, Reservation(host: clone(parts[0]), expiry_epoch: exp, reason: reason))
+    }
+    out
+}
+
+pub fn active_reserved_hosts(reservations: List[Reservation]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for r in reservations {
+        if !list.contains(out, r.host) {
+            list.push(mut out, clone(r.host))
+        }
+    }
+    out
+}
+
+pub fn build_ssh_argv(host: String, remote_cmd: String) -> List[String] {
+    ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", clone(host), clone(remote_cmd)]
+}
+
+fn remote_mine_command(kit_path: String, base_kit: String, w: manifest.Workload) -> String {
+    let idle_flag = if w.needs_idle_box {
+        " --idle-box"
+    } else {
+        ""
+    }
+    "HIRSEL_CACHE_DIR=$HOME/.cache/hirsel hirsel-perf mine run --workload \(w.id) --kit \(kit_path) --base \(base_kit) --min-samples \(w.min_samples)\(idle_flag)"
+}
+
+fn preferred_host_bonus(host: String, w: manifest.Workload) -> u64 {
+    if w.peer_is_simd && (host == "bazelbox-03" || host == "bazelbox-05") {
+        return 0u64
+    }
+    if !w.peer_is_simd && host == "bazelbox-02" {
+        return 0u64
+    }
+    1u64
+}
+
+fn sort_workloads_lpt(workloads: List[manifest.Workload]) -> List[manifest.Workload] {
+    let mut out = clone(workloads)
+    list.sort(
+        mut out,
+        fn(a: manifest.Workload, b: manifest.Workload) -> Order {
+            if a.estimated_wall_s > b.estimated_wall_s {
+                Less
+            } else if a.estimated_wall_s < b.estimated_wall_s {
+                Greater
+            } else if a.id < b.id {
+                Less
+            } else if a.id > b.id {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    out
+}
+
+pub fn plan_fanout(
+    req: FanoutRequest,
+    reserved_text: String,
+    now_epoch: u64,
+) -> Result[FanoutPlan, String] {
+    if string.byte_len(trim_str(req.kit_path)) == 0 {
+        return Error("fanout requires a non-empty --kit path")
+    }
+    if string.byte_len(trim_str(req.base_kit)) == 0 {
+        return Error("fanout requires a non-empty --base kit")
+    }
+    if list.is_empty(req.workloads) {
+        return Error("fanout requires at least one workload")
+    }
+    let candidates: List[String] = match req.hosts_override {
+        Some(hs) => {
+            if list.is_empty(hs) {
+                return Error("--hosts override must not be empty")
+            }
+            let mut uniq: List[String] = list.new()
+            for h in hs {
+                let t = trim_str(h)
+                if string.byte_len(t) == 0 {
+                    return Error("--hosts contains an empty host name")
+                }
+                if !list.contains(uniq, t) {
+                    list.push(mut uniq, take t)
+                }
+            }
+            uniq
+        },
+        None => default_pool_hosts(),
+    }
+    let active = parse_reservations(reserved_text, now_epoch)
+    let reserved_hosts = active_reserved_hosts(active)
+    let mut pool_reserved_count = 0u64
+    for ph in default_pool_hosts() {
+        if list.contains(reserved_hosts, ph) {
+            pool_reserved_count += 1u64
+        }
+    }
+    let mut available: List[String] = list.new()
+    let mut excluded: List[String] = list.new()
+    for h in candidates {
+        if list.contains(reserved_hosts, h) {
+            list.push(mut excluded, clone(h))
+        } else {
+            list.push(mut available, clone(h))
+        }
+    }
+    if list.is_empty(available) {
+        return Error(
+            "no unreserved pool hosts available (all candidates reserved in pick-box.reserved; route to a reusable large Boat VM)",
+        )
+    }
+    let eff_concurrency = if req.max_concurrency == 0u64 {
+        list.len(available)
+    } else {
+        order.min(req.max_concurrency, list.len(available))
+    }
+    let mut active_hosts: List[String] = list.new()
+    for i in 0u64 .. eff_concurrency {
+        list.push(mut active_hosts, clone(available[i]))
+    }
+    let mut host_load: List[u64] = list.new()
+    for _ in 0u64 .. list.len(active_hosts) {
+        list.push(mut host_load, 0u64)
+    }
+    let ordered = sort_workloads_lpt(req.workloads)
+    let mut assignments: List[HostAssignment] = list.new()
+    let mut planned_idle_hosts: List[String] = list.new()
+    let remaining_res_slots = if pool_reserved_count >= MAX_RESERVED_BOXES {
+        0u64
+    } else {
+        MAX_RESERVED_BOXES - pool_reserved_count
+    }
+    for w in ordered {
+        let mut best_idx = 0u64
+        let mut best_score = 0u64
+        let mut found_best = false
+        for i in 0u64 .. list.len(active_hosts) {
+            let h = active_hosts[i]
+            let eligible = if w.needs_idle_box {
+                list.contains(planned_idle_hosts, h)
+                    || list.len(planned_idle_hosts) < remaining_res_slots
+            } else {
+                true
+            }
+            if !eligible {
+                continue
+            }
+            let s = host_load[i] * 10u64 + preferred_host_bonus(h, w)
+            if !found_best || s < best_score {
+                best_idx = i
+                best_score = s
+                found_best = true
+            }
+        }
+        if !found_best {
+            return Error(
+                "workload \(w.id) requires an idle box reservation, but 2-box pool cap is already reached (active=\(pool_reserved_count), planned=\(list.len(planned_idle_hosts))); route to a reusable large Boat VM",
+            )
+        }
+        let chosen_host = clone(active_hosts[best_idx])
+        let mut ttl = 0u64
+        if w.needs_idle_box {
+            if list.contains(planned_idle_hosts, chosen_host) {
+                ttl = DEFAULT_RESERVATION_TTL_S
+            } else if list.len(planned_idle_hosts) < remaining_res_slots {
+                list.push(mut planned_idle_hosts, clone(chosen_host))
+                ttl = DEFAULT_RESERVATION_TTL_S
+            } else {
+                return Error(
+                    "workload \(w.id) requires an idle box reservation, but 2-box pool cap is already reached (active=\(pool_reserved_count), planned=\(list.len(planned_idle_hosts))); route to a reusable large Boat VM",
+                )
+            }
+        }
+        host_load[best_idx] = host_load[best_idx] + w.estimated_wall_s
+        let rcmd = remote_mine_command(req.kit_path, req.base_kit, w)
+        let ssh_argv = build_ssh_argv(clone(chosen_host), clone(rcmd))
+        list.push(
+            mut assignments,
+            HostAssignment(
+                workload_id: clone(w.id),
+                host: chosen_host,
+                needs_idle_box: w.needs_idle_box,
+                reserve_ttl_s: ttl,
+                estimated_wall_s: w.estimated_wall_s,
+                ssh_argv: ssh_argv,
+                remote_cmd: rcmd,
+            ),
+        )
+    }
+    let mut makespan = 0u64
+    for load in host_load {
+        if load > makespan {
+            makespan = load
+        }
+    }
+    let budget = if req.target_wall_budget_s == 0u64 {
+        DEFAULT_WALL_BUDGET_S
+    } else {
+        req.target_wall_budget_s
+    }
+    Ok(FanoutPlan(
+        kit_path: clone(req.kit_path),
+        base_kit: clone(req.base_kit),
+        candidate_hosts: candidates,
+        excluded_reserved_hosts: excluded,
+        available_hosts: active_hosts,
+        active_reservations: pool_reserved_count,
+        planned_reservations: list.len(planned_idle_hosts),
+        bounded_concurrency: eff_concurrency,
+        assignments: assignments,
+        estimated_wall_s: makespan,
+        target_wall_budget_s: budget,
+        within_budget: makespan <= budget,
+        dry_run: req.dry_run,
+        plan_only: req.plan_only,
+    ))
+}
+
+pub fn dispatch_fanout[C](
+    ctx: C,
+    plan: FanoutPlan,
+    exec_remote: fn(C, HostAssignment) -> Result[String, String],
+) -> List[DispatchResult] {
+    let mut results: List[DispatchResult] = list.new()
+    for a in plan.assignments {
+        if plan.dry_run || plan.plan_only {
+            list.push(
+                mut results,
+                DispatchResult(
+                    workload_id: clone(a.workload_id),
+                    host: clone(a.host),
+                    ok: true,
+                    output: "DRY-RUN: \(a.remote_cmd)",
+                ),
+            )
+            continue
+        }
+        match exec_remote(ctx, clone(a)) {
+            Ok(
+                out,
+            ) => list.push(
+                mut results,
+                DispatchResult(
+                    workload_id: clone(a.workload_id),
+                    host: clone(a.host),
+                    ok: true,
+                    output: out,
+                ),
+            ),
+            Error(
+                err,
+            ) => list.push(
+                mut results,
+                DispatchResult(
+                    workload_id: clone(a.workload_id),
+                    host: clone(a.host),
+                    ok: false,
+                    output: err,
+                ),
+            ),
+        }
+    }
+    results
+}
+
+pub fn render_plan_summary(plan: FanoutPlan) -> String {
+    let mut out = string.new()
+    string.push(
+        mut out, "fanout kit=\(plan.kit_path) base=\(plan.base_kit) hosts=\(list.len(plan.available_hosts)) concurrency=\(plan.bounded_concurrency) est_wall_s=\(plan.estimated_wall_s)/\(plan.target_wall_budget_s)\n",
+    )
+    for a in plan.assignments {
+        let mode = if a.needs_idle_box {
+            "idle-box(ttl=\(a.reserve_ttl_s)s)"
+        } else {
+            "pcore-interleaved"
+        }
+        string.push(
+            mut out, "  \(a.workload_id) -> \(a.host) [\(mode), est=\(a.estimated_wall_s)s]\n",
+        )
+    }
+    out
+}

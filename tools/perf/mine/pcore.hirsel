@@ -1,0 +1,414 @@
+pub const MAX_MAD_PPM_DEFAULT: u64 = 20000u64
+
+pub const MIN_SAMPLE_FLOOR: u64 = 2000u64
+
+pub const MAX_AUTO_REPEATS: u64 = 100000u64
+
+pub type CpuKind: codec + key = HybridIntel | HomogeneousAmd | HomogeneousGeneric
+
+pub type SysfsCpuFile: codec + key {
+    cpu_id: u64,
+    core_id_text: String,
+    package_id_text: String,
+    capacity_text: Option[String],
+    thread_siblings_list: String,
+}
+
+pub type SysfsCpuSnapshot: codec + key {
+    host: String,
+    cpuinfo_model: String,
+    cpu_core_cpus_text: Option[String],
+    cpu_atom_cpus_text: Option[String],
+    allowed_cpus_text: String,
+    per_cpu: List[SysfsCpuFile],
+}
+
+pub type CoreEntry: codec + key {
+    cpu_id: u64,
+    core_id: u64,
+    package_id: u64,
+    capacity: u64,
+    is_pcore: bool,
+    thread_siblings: List[u64],
+}
+
+pub type Topology: codec + key {
+    host: String,
+    kind: CpuKind,
+    older_amd_check: bool,
+    cores: List[CoreEntry],
+    pcore_cpus: List[u64],
+    ecore_cpus: List[u64],
+}
+
+pub type CoreSelection: codec + key {
+    cpu_id: u64,
+    core_id: u64,
+    package_id: u64,
+    is_pcore: bool,
+    avoided_busy_siblings: bool,
+    skipped_busy: List[u64],
+    reason: String,
+}
+
+pub type SignalKind: codec + key =
+    InstructionsRetired
+    | CompilerRemarks
+    | DisassemblyCensus
+    | InterleavedCycles
+
+pub type MiningSignalAdmission: codec + key {
+    admitted: bool,
+    signal: SignalKind,
+    load1_milli: u64,
+    needs_idle_box: bool,
+    require_pcore_pin: bool,
+    max_mad_ppm: u64,
+    reason: String,
+}
+
+pub type SampleDepthPlan: codec + key {
+    observed_samples: u64,
+    min_samples: u64,
+    current_repeats: u64,
+    planned_repeats: u64,
+    projected_samples: u64,
+    sufficient: bool,
+}
+
+fn push_unique_u64(mut xs: List[u64], v: u64) {
+    if !list.contains(xs, v) {
+        list.push(mut xs, v)
+    }
+}
+
+pub fn parse_cpu_list(text: String) -> Result[List[u64], String] {
+    let trimmed = string.from(string.trim(text))
+    if string.byte_len(trimmed) == 0 {
+        return Ok(list.new())
+    }
+    let mut out: List[u64] = list.new()
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(trimmed, at, ",") {
+        at = next
+        let tok = string.from(string.trim(part))
+        if string.byte_len(tok) == 0 {
+            return Error("empty range segment in cpu list: \(trimmed)")
+        }
+        match string.split_once(tok, "-") {
+            Some((lo_s, hi_s)) => {
+                let lo = match int.parse_uint(string.from(string.trim(lo_s)), 10) {
+                    Ok(v) => v,
+                    Error(_) => return Error("invalid cpu range start in: \(tok)"),
+                }
+                let hi = match int.parse_uint(string.from(string.trim(hi_s)), 10) {
+                    Ok(v) => v,
+                    Error(_) => return Error("invalid cpu range end in: \(tok)"),
+                }
+                if hi < lo || hi - lo > 4096u64 {
+                    return Error("invalid cpu range bounds in: \(tok)")
+                }
+                let mut cur = lo
+                while cur <= hi {
+                    push_unique_u64(mut out, cur)
+                    cur += 1u64
+                }
+            },
+            None => {
+                let v = match int.parse_uint(tok, 10) {
+                    Ok(x) => x,
+                    Error(_) => return Error("invalid cpu id in: \(tok)"),
+                }
+                push_unique_u64(mut out, v)
+            },
+        }
+    }
+    list.sort_ordered(mut out)
+    Ok(out)
+}
+
+fn parse_u64_field(label: String, text: String) -> Result[u64, String] {
+    let trimmed = string.from(string.trim(text))
+    match int.parse_uint(trimmed, 10) {
+        Ok(v) => Ok(v),
+        Error(_) => Error("invalid \(label): \(trimmed)"),
+    }
+}
+
+fn is_amd_host(host: String, model: String) -> bool {
+    host == "bazelbox-02"
+        || string.contains(model, "AMD")
+        || string.contains(model, "EPYC")
+        || string.contains(model, "Ryzen")
+}
+
+pub fn parse_topology(snap: SysfsCpuSnapshot) -> Result[Topology, String] {
+    let allowed = parse_cpu_list(snap.allowed_cpus_text)?
+    if list.is_empty(allowed) {
+        return Error("host \(snap.host): allowed cpu list is empty")
+    }
+    let explicit_pcores: List[u64] = match snap.cpu_core_cpus_text {
+        Some(text) => parse_cpu_list(text)?,
+        None => list.new(),
+    }
+    let explicit_ecores: List[u64] = match snap.cpu_atom_cpus_text {
+        Some(text) => parse_cpu_list(text)?,
+        None => list.new(),
+    }
+    let mut parsed: List[(u64, u64, u64, u64, List[u64])] = list.new()
+    let mut min_cap = 18446744073709551615u64
+    let mut max_cap = 0u64
+    let mut saw_cap = false
+    for f in snap.per_cpu {
+        if !list.contains(allowed, f.cpu_id) {
+            continue
+        }
+        let core_id = parse_u64_field("core_id", f.core_id_text)?
+        let pkg_id = parse_u64_field("package_id", f.package_id_text)?
+        let cap = match f.capacity_text {
+            Some(ct) => {
+                let c = parse_u64_field("cpu_capacity", ct)?
+                saw_cap = true
+                if c < min_cap {
+                    min_cap = c
+                }
+                if c > max_cap {
+                    max_cap = c
+                }
+                c
+            },
+            None => 1024u64,
+        }
+        let mut sibs = parse_cpu_list(f.thread_siblings_list)?
+        if list.is_empty(sibs) {
+            list.push(mut sibs, f.cpu_id)
+        }
+        list.push(mut parsed, (f.cpu_id, core_id, pkg_id, cap, take sibs))
+    }
+    if list.is_empty(parsed) {
+        return Error("host \(snap.host): no allowed CPUs found in sysfs snapshot")
+    }
+    let has_explicit_hybrid = !list.is_empty(explicit_pcores) || !list.is_empty(explicit_ecores)
+    let has_capacity_hybrid = saw_cap && max_cap > min_cap
+    let amd = is_amd_host(snap.host, snap.cpuinfo_model)
+    let kind: CpuKind = if has_explicit_hybrid || has_capacity_hybrid {
+        HybridIntel
+    } else if amd {
+        HomogeneousAmd
+    } else {
+        HomogeneousGeneric
+    }
+    let mut cores: List[CoreEntry] = list.new()
+    let mut pcores: List[u64] = list.new()
+    let mut ecores: List[u64] = list.new()
+    for (cpu_id, core_id, pkg_id, cap, sibs) in parsed {
+        let is_p = if !list.is_empty(explicit_pcores) {
+            list.contains(explicit_pcores, cpu_id)
+        } else if !list.is_empty(explicit_ecores) {
+            !list.contains(explicit_ecores, cpu_id)
+        } else if has_capacity_hybrid {
+            cap == max_cap
+        } else {
+            true
+        }
+        if is_p {
+            push_unique_u64(mut pcores, cpu_id)
+        } else {
+            push_unique_u64(mut ecores, cpu_id)
+        }
+        list.push(
+            mut cores,
+            CoreEntry(
+                cpu_id: cpu_id,
+                core_id: core_id,
+                package_id: pkg_id,
+                capacity: cap,
+                is_pcore: is_p,
+                thread_siblings: clone(sibs),
+            ),
+        )
+    }
+    list.sort_ordered(mut pcores)
+    list.sort_ordered(mut ecores)
+    Ok(Topology(
+        host: clone(snap.host),
+        kind: kind,
+        older_amd_check: amd,
+        cores: cores,
+        pcore_cpus: pcores,
+        ecore_cpus: ecores,
+    ))
+}
+
+fn busy_sibling_count(entry: CoreEntry, busy_cpus: List[u64]) -> u64 {
+    let mut n = 0u64
+    for s in entry.thread_siblings {
+        if list.contains(busy_cpus, s) {
+            n += 1u64
+        }
+    }
+    if n == 0 && list.contains(busy_cpus, entry.cpu_id) {
+        return 1u64
+    }
+    n
+}
+
+pub fn select_pcore(topo: Topology, busy_cpus: List[u64]) -> Result[CoreSelection, String] {
+    let mut p_entries: List[CoreEntry] = list.new()
+    for c in topo.cores {
+        if c.is_pcore {
+            list.push(mut p_entries, clone(c))
+        }
+    }
+    if list.is_empty(p_entries) {
+        return Error("host \(topo.host): no physical P-core available in allowed set")
+    }
+    list.sort(
+        mut p_entries,
+        fn(a: CoreEntry, b: CoreEntry) -> Order {
+            if a.cpu_id < b.cpu_id {
+                Less
+            } else if a.cpu_id > b.cpu_id {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    let mut seen_phys: List[(u64, u64)] = list.new()
+    let mut skipped: List[u64] = list.new()
+    for c in p_entries {
+        let phys = (c.package_id, c.core_id)
+        if list.contains(seen_phys, phys) {
+            continue
+        }
+        list.push(mut seen_phys, phys)
+        if busy_sibling_count(c, busy_cpus) == 0u64 {
+            return Ok(CoreSelection(
+                cpu_id: c.cpu_id,
+                core_id: c.core_id,
+                package_id: c.package_id,
+                is_pcore: true,
+                avoided_busy_siblings: true,
+                skipped_busy: skipped,
+                reason: "selected uncontended physical P-core \(c.cpu_id) (core \(c.core_id)) on \(topo.host)",
+            ))
+        }
+        list.push(mut skipped, c.cpu_id)
+    }
+    let mut best = clone(p_entries[0])
+    let mut best_busy = busy_sibling_count(best, busy_cpus)
+    let mut best_self_busy = list.contains(busy_cpus, best.cpu_id)
+    for i in 1u64 .. list.len(p_entries) {
+        let cand = p_entries[i]
+        let cb = busy_sibling_count(cand, busy_cpus)
+        let cs = list.contains(busy_cpus, cand.cpu_id)
+        if (!cs && best_self_busy) || (cs == best_self_busy && cb < best_busy) {
+            best = clone(cand)
+            best_busy = cb
+            best_self_busy = cs
+        }
+    }
+    Ok(CoreSelection(
+        cpu_id: best.cpu_id,
+        core_id: best.core_id,
+        package_id: best.package_id,
+        is_pcore: true,
+        avoided_busy_siblings: false,
+        skipped_busy: skipped,
+        reason: "all P-cores had busy siblings on \(topo.host); selected least-contended P-core \(best.cpu_id) (never E-core)",
+    ))
+}
+
+pub fn admit_mining_signal(
+    signal: SignalKind,
+    load1_milli: u64,
+    needs_idle_box: bool,
+) -> MiningSignalAdmission {
+    match signal {
+        InstructionsRetired => MiningSignalAdmission(
+            admitted: true,
+            signal: InstructionsRetired,
+            load1_milli: load1_milli,
+            needs_idle_box: false,
+            require_pcore_pin: false,
+            max_mad_ppm: 0u64,
+            reason: "instructions:u admitted unconditionally at any host load (load1 recorded as metadata only)",
+        ),
+        CompilerRemarks => MiningSignalAdmission(
+            admitted: true,
+            signal: CompilerRemarks,
+            load1_milli: load1_milli,
+            needs_idle_box: false,
+            require_pcore_pin: false,
+            max_mad_ppm: 0u64,
+            reason: "compiler remarks admitted unconditionally at any host load",
+        ),
+        DisassemblyCensus => MiningSignalAdmission(
+            admitted: true,
+            signal: DisassemblyCensus,
+            load1_milli: load1_milli,
+            needs_idle_box: false,
+            require_pcore_pin: false,
+            max_mad_ppm: 0u64,
+            reason: "disassembly census admitted unconditionally at any host load",
+        ),
+        InterleavedCycles => MiningSignalAdmission(
+            admitted: true,
+            signal: InterleavedCycles,
+            load1_milli: load1_milli,
+            needs_idle_box: needs_idle_box,
+            require_pcore_pin: true,
+            max_mad_ppm: MAX_MAD_PPM_DEFAULT,
+            reason: "interleaved A/B cycles admitted on pinned P-core; qualified by paired-ratio MAD <= 2% (no load1 gate)",
+        ),
+    }
+}
+
+pub fn sample_depth_plan(
+    observed_samples: u64,
+    current_repeats: u64,
+    min_samples: u64,
+) -> Result[SampleDepthPlan, String] {
+    if current_repeats == 0u64 {
+        return Error("current_repeats must be at least 1")
+    }
+    let floor = order.max(min_samples, MIN_SAMPLE_FLOOR)
+    if observed_samples >= floor {
+        return Ok(SampleDepthPlan(
+            observed_samples: observed_samples,
+            min_samples: floor,
+            current_repeats: current_repeats,
+            planned_repeats: current_repeats,
+            projected_samples: observed_samples,
+            sufficient: true,
+        ))
+    }
+    if observed_samples == 0u64 {
+        let escalated = order.min(int.saturating_mul(current_repeats, 100u64), MAX_AUTO_REPEATS)
+        return Ok(SampleDepthPlan(
+            observed_samples: 0u64,
+            min_samples: floor,
+            current_repeats: current_repeats,
+            planned_repeats: order.max(escalated, current_repeats + 1u64),
+            projected_samples: 0u64,
+            sufficient: false,
+        ))
+    }
+    let target = int.saturating_add(floor, floor / 10u64)
+    let numerator = int.saturating_add(
+        int.saturating_mul(current_repeats, target),
+        observed_samples - 1u64,
+    )
+    let raw_planned = numerator / observed_samples
+    let planned = order.min(order.max(raw_planned, current_repeats + 1u64), MAX_AUTO_REPEATS)
+    let projected = int.saturating_mul(observed_samples, planned) / current_repeats
+    Ok(SampleDepthPlan(
+        observed_samples: observed_samples,
+        min_samples: floor,
+        current_repeats: current_repeats,
+        planned_repeats: planned,
+        projected_samples: projected,
+        sufficient: false,
+    ))
+}

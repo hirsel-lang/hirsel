@@ -1,0 +1,334 @@
+fn obs(id: String, dig: Option[String], cyc_ratio: f64) -> digest_guard.WorkloadObservation {
+    digest_guard.WorkloadObservation(
+        workload_id: clone(id),
+        digest: clone(dig),
+        cycles_ratio: cyc_ratio,
+        insn_ratio: cyc_ratio,
+    )
+}
+
+@test
+fn slowdown_with_matching_digest_never_triggers_bisect_or_revert() {
+    let base: List[
+        digest_guard.WorkloadObservation,
+    ] = [obs("physics", Some("dig:111"), 1.0), obs("codecs", Some("dig:222"), 1.0)]
+    let slow_50pct: List[
+        digest_guard.WorkloadObservation,
+    ] = [obs("physics", Some("dig:111"), 1.50), obs("codecs", Some("dig:222"), 1.02)]
+    let action = digest_guard.evaluate_and_guard(
+        (),
+        "c000",
+        "c005",
+        ["c000", "c001", "c002", "c003", "c004", "c005"],
+        base,
+        slow_50pct,
+        false,
+        fn(_: (), _: String, _: String) -> digest_guard.BisectProbeOutcome {
+            fail("slowdown with matching digest must never probe bisect")
+        },
+        fn(_: (), _: String, _: List[String]) -> Result[String, String] {
+            fail("slowdown with matching digest must never execute revert")
+        },
+    )
+    match action {
+        NoActionSlowdownAllowed(max_cycles_ratio_bps: bps) => assert(bps == 15000u64),
+        _ => fail("expected NoActionSlowdownAllowed"),
+    }
+
+    let clean_cand: List[
+        digest_guard.WorkloadObservation,
+    ] = [obs("physics", Some("dig:111"), 0.85), obs("codecs", Some("dig:222"), 0.92)]
+    let clean = digest_guard.evaluate_and_guard(
+        (),
+        "c000",
+        "c001",
+        ["c000", "c001"],
+        base,
+        clean_cand,
+        false,
+        fn(_: (), _: String, _: String) -> digest_guard.BisectProbeOutcome {
+            fail("clean roll must never probe")
+        },
+        fn(_: (), _: String, _: List[String]) -> Result[String, String] {
+            fail("clean roll must never revert")
+        },
+    )
+    assert(clean == digest_guard.NoActionClean)
+}
+
+@test
+fn missing_digest_fails_closed_without_reverting() {
+    let base: List[
+        digest_guard.WorkloadObservation,
+    ] = [obs("physics", Some("dig:111"), 1.0), obs("codecs", Some("dig:222"), 1.0)]
+    let missing_cand: List[
+        digest_guard.WorkloadObservation,
+    ] = [obs("physics", Some("dig:111"), 1.0), obs("codecs", None, 1.0)]
+    let a1 = digest_guard.evaluate_and_guard(
+        (),
+        "c0",
+        "c2",
+        ["c0", "c1", "c2"],
+        base,
+        missing_cand,
+        false,
+        fn(_: (), _: String, _: String) -> digest_guard.BisectProbeOutcome {
+            fail("missing digest must fail closed without bisecting")
+        },
+        fn(_: (), _: String, _: List[String]) -> Result[String, String] {
+            fail("missing digest must fail closed without reverting")
+        },
+    )
+    assert(a1 == digest_guard.FailClosedMissingDigest(workload_id: "codecs", side: "candidate"))
+
+    let blank_cand: List[
+        digest_guard.WorkloadObservation,
+    ] = [obs("physics", Some("   "), 1.0), obs("codecs", Some("dig:222"), 1.0)]
+    let a2 = digest_guard.compare_digests(base, blank_cand)
+    assert(a2 == digest_guard.MissingDigestFailure(workload_id: "physics", side: "candidate"))
+
+    let missing_row: List[digest_guard.WorkloadObservation] = [obs("physics", Some("dig:111"), 1.0)]
+    let a3 = digest_guard.compare_digests(base, missing_row)
+    assert(a3 == digest_guard.MissingDigestFailure(workload_id: "codecs", side: "candidate"))
+}
+
+@test
+fn digest_mismatch_bisects_exact_culprit_and_reverts_cleanly() {
+    let commits: List[
+        String,
+    ] = ["c00", "c01", "c02", "c03", "c04", "c05", "c06", "c07", "c08", "c09"]
+    let base: List[
+        digest_guard.WorkloadObservation,
+    ] = [obs("physics", Some("dig:good"), 1.0), obs("json", Some("dig:json"), 1.0)]
+    let cand: List[
+        digest_guard.WorkloadObservation,
+    ] = [obs("physics", Some("dig:bad"), 0.80), obs("json", Some("dig:json"), 1.0)]
+
+    let probe = fn(_: (), sha: String, wid: String) -> digest_guard.BisectProbeOutcome {
+        assert(wid == "physics")
+        if sha == "c00"
+            || sha == "c01"
+            || sha == "c02"
+            || sha == "c03"
+            || sha == "c04"
+            || sha == "c05" {
+            digest_guard.ProbeMatchesBaseline(digest: "dig:good")
+        } else {
+            digest_guard.ProbeMismatchesBaseline(digest: "dig:bad")
+        }
+    }
+
+    let planned = driver.guard_kit_roll(
+        (),
+        "c00",
+        "c09",
+        commits,
+        base,
+        cand,
+        true,
+        probe,
+        fn(_: (), _: String, _: List[String]) -> Result[String, String] {
+            fail("dry-run must not execute git revert")
+        },
+    )
+    match planned {
+        RevertPlanned(alert) => {
+            assert(alert.culprit_sha == "c06")
+            assert(alert.parent_sha == "c05")
+            assert(alert.workload_id == "physics")
+            assert(alert.expected_digest == "dig:good")
+            assert(alert.actual_digest == "dig:bad")
+            assert(alert.revert_sha == "")
+            assert(alert.recipients == ["Compiler Core", "Lead"])
+            assert(alert.git_revert_argv == ["git", "revert", "--no-edit", "c06"])
+        },
+        _ => fail("expected RevertPlanned"),
+    }
+
+    let executed = driver.guard_kit_roll(
+        (),
+        "c00",
+        "c09",
+        commits,
+        base,
+        cand,
+        false,
+        probe,
+        fn(_: (), culprit: String, argv: List[String]) -> Result[String, String] {
+            assert(culprit == "c06")
+            assert(argv == ["git", "revert", "--no-edit", "c06"])
+            for a in argv {
+                assert(!string.contains(a, "--author"))
+                assert(!string.contains(a, "Co-Authored-By"))
+            }
+            Ok("rev_abc123")
+        },
+    )
+    match executed {
+        RevertExecuted(alert) => {
+            assert(alert.culprit_sha == "c06")
+            assert(alert.revert_sha == "rev_abc123")
+            assert(alert.recipients == ["Compiler Core", "Lead"])
+        },
+        _ => fail("expected RevertExecuted"),
+    }
+}
+
+@test
+fn unreproducible_culprit_refuses_blind_revert() {
+    let commits: List[String] = ["c0", "c1", "c2", "c3"]
+    let base: List[digest_guard.WorkloadObservation] = [obs("codecs", Some("dig:good"), 1.0)]
+    let cand: List[digest_guard.WorkloadObservation] = [obs("codecs", Some("dig:bad"), 1.0)]
+    let action = digest_guard.evaluate_and_guard(
+        (),
+        "c0",
+        "c3",
+        commits,
+        base,
+        cand,
+        false,
+        fn(_: (), _: String, _: String) -> digest_guard.BisectProbeOutcome {
+            digest_guard.ProbeMatchesBaseline(digest: "dig:good")
+        },
+        fn(_: (), _: String, _: List[String]) -> Result[String, String] {
+            fail("unreproducible mismatch must not revert")
+        },
+    )
+    match action {
+        BisectInconclusive(workload_id: wid, reason: _) => assert(wid == "codecs"),
+        _ => fail("expected BisectInconclusive"),
+    }
+}
+
+@test
+fn bisect_property_finds_exact_culprit_for_any_range_and_index() {
+    let g = std.prop.make(
+        fn(mut s: std.prop.Source) -> (u64, u64) {
+            let len = std.prop.below(mut s, 60u64) + 2u64
+            let culprit = std.prop.below(mut s, len - 1u64) + 1u64
+            (len, culprit)
+        },
+        fn(v: (u64, u64), mut out: String) {
+            string.push(mut out, "(len=\(v.0),culprit=\(v.1))")
+        },
+    )
+    let res = std.prop.search(
+        std.prop.config(),
+        g,
+        fn(pair: (u64, u64)) -> Result[(), String] {
+            let len = pair.0
+            let culprit_idx = pair.1
+            let mut commits: List[String] = list.new()
+            for i in 0u64 .. len {
+                list.push(mut commits, "sha-\(i)")
+            }
+            let base: List[
+                digest_guard.WorkloadObservation,
+            ] = [obs("public_crypto", Some("dig:ok"), 1.0)]
+            let cand: List[
+                digest_guard.WorkloadObservation,
+            ] = [obs("public_crypto", Some("dig:broken"), 1.0)]
+            let want_culprit = "sha-\(culprit_idx)"
+            let want_parent = "sha-\(culprit_idx - 1u64)"
+            let out = digest_guard.evaluate_and_guard(
+                culprit_idx,
+                clone(commits[0]),
+                clone(commits[len - 1u64]),
+                commits,
+                base,
+                cand,
+                true,
+                fn(c_idx: u64, sha: String, wid: String) -> digest_guard.BisectProbeOutcome {
+                    if wid != "public_crypto" {
+                        return digest_guard.ProbeError("probed wrong workload")
+                    }
+                    let Some(num_s) = string.strip_prefix(sha, "sha-") else {
+                        return digest_guard.ProbeError("bad sha")
+                    }
+                    let Ok(idx) = int.parse_uint(num_s, 10) else {
+                        return digest_guard.ProbeError("bad idx")
+                    }
+                    if idx < c_idx {
+                        digest_guard.ProbeMatchesBaseline(digest: "dig:ok")
+                    } else {
+                        digest_guard.ProbeMismatchesBaseline(digest: "dig:broken")
+                    }
+                },
+                fn(_: u64, _: String, _: List[String]) -> Result[String, String] {
+                    Error("dry-run should not revert")
+                },
+            )
+            match out {
+                RevertPlanned(alert) => {
+                    if alert.culprit_sha != want_culprit || alert.parent_sha != want_parent {
+                        return Error(
+                            "expected \(want_parent)->\(want_culprit), got \(alert.parent_sha)->\(alert.culprit_sha)",
+                        )
+                    }
+                    if list.len(alert.steps) > 10u64 {
+                        return Error("bisect exceeded logarithmic step budget")
+                    }
+                    Ok(())
+                },
+                _ => Error("expected RevertPlanned"),
+            }
+        },
+    )
+    match res {
+        Passed(_) => (),
+        _ => fail("bisect property failed"),
+    }
+}
+
+@test
+fn slowdown_property_never_reverts_for_any_regression_with_matching_digests() {
+    let g = std.prop.make(
+        fn(mut s: std.prop.Source) -> u64 {
+            std.prop.below(mut s, 99000u64) + 1001u64
+        },
+        fn(v: u64, mut out: String) {
+            string.push(mut out, "milli=\(v)")
+        },
+    )
+    let res = std.prop.search(
+        std.prop.config(),
+        g,
+        fn(milli_ratio: u64) -> Result[(), String] {
+            let ratio: f64 = float.from_int(milli_ratio) / 1000.0
+            let base: List[
+                digest_guard.WorkloadObservation,
+            ] = [obs("physics", Some("dig:exact"), 1.0)]
+            let cand: List[
+                digest_guard.WorkloadObservation,
+            ] = [obs("physics", Some("dig:exact"), ratio)]
+            let act = digest_guard.evaluate_and_guard(
+                (),
+                "old",
+                "new",
+                ["old", "mid", "new"],
+                base,
+                cand,
+                false,
+                fn(_: (), _: String, _: String) -> digest_guard.BisectProbeOutcome {
+                    digest_guard.ProbeError("must never bisect slowdown")
+                },
+                fn(_: (), _: String, _: List[String]) -> Result[String, String] {
+                    Error("must never revert slowdown")
+                },
+            )
+            match act {
+                NoActionSlowdownAllowed(max_cycles_ratio_bps: bps) => {
+                    if bps <= 10000u64 {
+                        return Error("expected slowdown bps > 10000")
+                    }
+                    Ok(())
+                },
+                _ => Error("slowdown with matching digest must return NoActionSlowdownAllowed"),
+            }
+        },
+    )
+    match res {
+        Passed(_) => (),
+        _ => fail("slowdown property failed"),
+    }
+}
