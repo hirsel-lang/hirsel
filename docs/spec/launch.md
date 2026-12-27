@@ -2978,11 +2978,8 @@ pairing and operator exchanges over QUIC. The listener is off by default.
 
 The client uses the active login context or the one named by `--context`.
 The remote client reads the host's limits with pinned `BoundsAsk` (tag 36).
-`BoundsAnswer` (tag 27) gives the recipe, closure, object, decode, member, edge,
-source, manifest and reply limits, followed by the host state directory and native target.
-The launcher passes these values to its catalog process at startup. The client uses
-the state directory to lower default deployment bindings and checks an attested recipe's
-target against the host. It generates D unless `--request-id HEX`
+`BoundsAnswer` (tag 27) gives the host's recipe byte limit and native target.
+The client checks an attested recipe's target against the host. It generates D unless `--request-id HEX`
 names it, saves the request locally and prints its ID before submission. A
 client can reconnect with the same D and read the recorded outcome. A terminal outcome prints
 one JSON object on stdout: the request, group, incarnation, phase and, when installed, the
