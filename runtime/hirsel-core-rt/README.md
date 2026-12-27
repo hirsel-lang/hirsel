@@ -65,7 +65,8 @@ against the same runtime archive as the provider tests. To run just the
 `"$runner/host" "$runner/driver" record-output "$rt_build" "$out"`.
 They check output and exit with capture off and on, private tape permissions,
 no live writes during replay, and loss diagnostics for a missing directory
-or a collision with an existing tape.
+or a collision with an existing tape. The last check records and replays a program
+with tasks, using the recording shell in the kit of `HIRSEL`.
 
 [Grants](bare/grants.hirsel) checks the ordered requirement rows, indices,
 duplicate kinds, directory count, network rule and grant mask. [Operations](bare/operations.hirsel)
