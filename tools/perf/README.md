@@ -45,7 +45,15 @@ stages portable workloads, dispatches measurements to the unreserved boxes in
 `tools/pick-box.reserved`, and writes the live report to
 `/path/to/hirsel-perf-snapshots/VEINS.md`. The machine-readable report is
 `/path/to/hirsel-perf-snapshots/mine/coverage.json` with schema
-`hirsel.perf.coverage/1`.
+`hirsel.perf.coverage/1`. An axis is `unmeasured` when the sweep ran a workload for it
+and got no samples; `unmeasured` on the axis lists each such workload and why. An axis
+is `cold` when no workload lit it and none was lost.
+
+`VEINS.md` ranks named veins. The functions below each app's hottest, and samples no
+function claims, follow under "Everything else" with their split by code and their top
+functions. `mine/whole_stack.md` keeps a row or a reason for every vein baseline. When a
+sweep loses a workload's evidence, its rows keep their last figures, flagged with the kit
+those came from.
 
 Useful forms are as follows.
 

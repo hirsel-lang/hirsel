@@ -625,10 +625,13 @@ pub fn undersampled(f: JoinedFinding) -> bool {
     f.samples > 0 && f.samples < SAMPLE_TARGET
 }
 
+/// `rest` marks a vein that collects what has no cause of its own: the functions below every app's
+/// hottest, and samples no function claims.
 pub type VeinKey: codec + key {
     kind: VeinKind,
     pass: String,
-    reason: String
+    reason: String,
+    rest: bool
 }
 
 /// How many functions of one app's cycles profile get a vein by name.
@@ -676,23 +679,30 @@ fn vein_key(f: JoinedFinding, hot: Map[String, bool]) -> VeinKey {
         Diagnosed
     }
     if let Some(r) = f.remark {
-        return VeinKey(kind: kind, pass: clone(r.key.pass), reason: clone(r.key.reason))
+        return VeinKey(
+            kind: kind,
+            pass: clone(r.key.pass),
+            reason: clone(r.key.reason),
+            rest: false,
+        )
     }
     if f.site_id == "" {
-        return VeinKey(kind: kind, pass: "unattributed", reason: clone(f.function))
+        return VeinKey(kind: kind, pass: "unattributed", reason: clone(f.function), rest: true)
     }
+    let named = map.contains(hot, f.function)
     VeinKey(
         kind: kind,
         pass: "function",
-        reason: if map.contains(hot, f.function) {
+        reason: if named {
             clone(f.function)
         } else {
             "all others"
         },
+        rest: !named,
     )
 }
 
-pub type Owner: codec + key = Compiler | Stdlib | Runtime | App
+pub type Owner: codec + key = Compiler | Stdlib | Runtime | App | Mixed
 
 fn owner_of(f: JoinedFinding) -> Owner {
     let Some(r) = f.remark else {
@@ -726,7 +736,73 @@ pub fn owner_name(o: Owner) -> String {
         Stdlib => "Stdlib",
         Runtime => "Runtime",
         App => "App",
+        Mixed => "Mixed",
     }
+}
+
+/// Whose code a function without a remark is, by its name.
+pub type Code: codec + key = HirselCode | RuntimeCode | KernelCode | LibcCode | UnsymbolizedCode
+
+pub fn code_name(c: Code) -> String {
+    match c {
+        HirselCode => "Hirsel",
+        RuntimeCode => "Hirsel runtime",
+        KernelCode => "kernel",
+        LibcCode => "libc",
+        UnsymbolizedCode => "unsymbolized",
+    }
+}
+
+// The libc functions a Hirsel image or its loader calls.
+fn is_libc(name: String) -> bool {
+    if string.starts_with(name, "__") {
+        return true
+    }
+    match name {
+        "memchr" | "memcmp" | "memcpy" | "memmove" | "memset" => true,
+        "strcmp" | "strcpy" | "strlen" => true,
+        "malloc" | "calloc" | "realloc" | "free" => true,
+        _ => false,
+    }
+}
+
+pub fn code_of(f: JoinedFinding) -> Code {
+    let name = view f.function
+    if string.starts_with(name, "[kernel") || string.ends_with(name, "_[k]") {
+        return KernelCode
+    }
+    if f.site_id == ""
+        || name == ""
+        || string.starts_with(name, "[")
+        || string.starts_with(name, "0x") {
+        return UnsymbolizedCode
+    }
+    // A program's or package's function has its module path. Glue the compiler makes is in braces.
+    if string.contains(name, "/") || string.starts_with(name, "{") {
+        return HirselCode
+    }
+    if is_libc(name) {
+        return LibcCode
+    }
+    RuntimeCode
+}
+
+/// Part of a vein. Its shares have the vein's own denominator, so the parts add up to the vein.
+pub type Part {
+    name: String,
+    code: Code,
+    apps: List[String],
+    functions: u64,
+    sample_count: u64,
+    cycle_share: Option[f64],
+    insn_share: Option[f64],
+    leverage_score: Option[f64]
+}
+
+/// What a `rest` vein is made of: whose code it is, and every function, both by rank.
+pub type Breakdown {
+    codes: List[Part],
+    functions: List[Part]
 }
 
 pub type Vein {
@@ -737,7 +813,8 @@ pub type Vein {
     cycle_share: Option[f64],
     insn_share: Option[f64],
     leverage_score: Option[f64],
-    owner: Owner
+    owner: Owner,
+    breakdown: Option[Breakdown]
 }
 
 fn valid(f: JoinedFinding) -> bool {
@@ -857,9 +934,11 @@ fn sites(findings: List[JoinedFinding]) -> List[(VeinKey, JoinedFinding)] {
     out
 }
 
+/// A named vein ranks above every `rest` vein, whatever the shares.
 fn rank_order(a: Vein, b: Vein) -> Order {
     order.compare(
         (
+            a.key.rest,
             score_key(b.leverage_score),
             score_key(b.cycle_share),
             score_key(b.insn_share),
@@ -867,6 +946,7 @@ fn rank_order(a: Vein, b: Vein) -> Order {
             b.sample_count,
         ),
         (
+            b.key.rest,
             score_key(a.leverage_score),
             score_key(a.cycle_share),
             score_key(a.insn_share),
@@ -902,6 +982,77 @@ fn part(share: Option[f64], apps: u64) -> Option[f64] {
     Some(x / float.from_int(apps))
 }
 
+fn part_order(a: Part, b: Part) -> Order {
+    std.order.then(
+        order.compare(
+            (score_key(b.leverage_score), score_key(b.cycle_share), score_key(b.insn_share)),
+            (score_key(a.leverage_score), score_key(a.cycle_share), score_key(a.insn_share)),
+        ),
+        order.compare((b.sample_count, clone(a.name)), (a.sample_count, clone(b.name))),
+    )
+}
+
+/// The parts of `findings` by function, or by whose code they are.
+fn parts(
+    findings: List[JoinedFinding],
+    by_function: bool,
+    cycle_apps: u64,
+    insn_apps: u64,
+) -> List[Part] {
+    // As in `sample_count`, one event's samples count.
+    let mut cycles = false
+    for f in findings {
+        cycles = cycles || option.is_none(f.insn_share) && f.samples > 0
+    }
+    let mut at: Map[String, u64] = map.new()
+    let mut seen: Map[(u64, String), bool] = map.new()
+    let mut out: List[Part] = []
+    for f in findings {
+        let code = code_of(f)
+        let name = if by_function {
+            clone(f.function)
+        } else {
+            code_name(code)
+        }
+        let i = match map.get(at, name) {
+            Some(i) => i,
+            None => {
+                let i = list.len(out)
+                map.put(mut at, clone(name), i)
+                list.push(
+                    mut out,
+                    Part(
+                        name: clone(name),
+                        code: code,
+                        apps: [],
+                        functions: 0,
+                        sample_count: 0,
+                        cycle_share: None,
+                        insn_share: None,
+                        leverage_score: None,
+                    ),
+                )
+                i
+            },
+        }
+        if !list.contains(out[i].apps, f.workload_id) {
+            list.push(mut out[i].apps, clone(f.workload_id))
+        }
+        if !map.contains(seen, (i, clone(f.function))) {
+            map.put(mut seen, (i, clone(f.function)), true)
+            out[i].functions += 1
+        }
+        if option.is_none(f.insn_share) == cycles {
+            out[i].sample_count = int.saturating_add(out[i].sample_count, f.samples)
+        }
+        out[i].cycle_share = add_share(out[i].cycle_share, part(f.cycle_share, cycle_apps))
+        out[i].insn_share = add_share(out[i].insn_share, part(f.insn_share, insn_apps))
+        out[i].leverage_score = add_share(out[i].leverage_score, part(contribution(f), cycle_apps))
+    }
+    list.sort_stable(mut out, part_order)
+    out
+}
+
 /// Groups findings by cause. A vein's shares are of all profiled apps together, each app weighing
 /// the same, so no share passes 1 however many apps the vein touches.
 pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
@@ -927,7 +1078,12 @@ pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
                     leverage_score: None,
                     cycle_share: None,
                     insn_share: None,
-                    owner: owner_of(f),
+                    owner: if key.rest {
+                        Mixed
+                    } else {
+                        owner_of(f)
+                    },
+                    breakdown: None,
                 ),
             )
         }
@@ -946,6 +1102,14 @@ pub fn cluster(findings: List[JoinedFinding]) -> List[Vein] {
         out[i].cycle_share = part(out[i].cycle_share, map.len(cycle_apps))
         out[i].insn_share = part(out[i].insn_share, map.len(insn_apps))
         out[i].leverage_score = part(out[i].leverage_score, map.len(cycle_apps))
+        if out[i].key.rest {
+            let found = view out[i].findings
+            let made = Breakdown(
+                codes: parts(found, false, map.len(cycle_apps), map.len(insn_apps)),
+                functions: parts(found, true, map.len(cycle_apps), map.len(insn_apps)),
+            )
+            out[i].breakdown = Some(made)
+        }
     }
     list.sort_stable(mut out, rank_order)
     out
@@ -992,6 +1156,31 @@ pub fn json_site(mut b: std.json.Builder, f: JoinedFinding) {
     std.json.end_object(mut b)
 }
 
+/// How many functions of a `rest` vein the reports name.
+const TOP_PARTS: u64 = 10u64
+
+fn json_parts(mut b: std.json.Builder, name: String, parts: List[Part], most: u64) {
+    std.json.builder_field_array(mut b, name)
+    for i in 0u64 .. order.min(list.len(parts), most) {
+        let p = view parts[i]
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", p.name)
+        std.json.builder_field_str(mut b, "code", code_name(p.code))
+        std.json.builder_field_u64(mut b, "functions", p.functions)
+        std.json.builder_field_u64(mut b, "sample_count", p.sample_count)
+        optional_share(mut b, "cycle_share", p.cycle_share)
+        optional_share(mut b, "insn_share", p.insn_share)
+        optional_share(mut b, "leverage_score", p.leverage_score)
+        std.json.builder_field_array(mut b, "apps")
+        for app in p.apps {
+            std.json.builder_string(mut b, app)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
 pub fn render_veins_json(veins: List[Vein]) -> String {
     let mut b = std.json.builder()
     std.json.begin_array(mut b)
@@ -1014,6 +1203,14 @@ pub fn render_veins_json(veins: List[Vein]) -> String {
             }
         }
         std.json.end_array(mut b)
+        if let Some(made) = v.breakdown {
+            std.json.builder_field_object(mut b, "breakdown")
+            json_parts(mut b, "codes", made.codes, list.len(made.codes))
+            json_parts(mut b, "top_functions", made.functions, TOP_PARTS)
+            std.json.end_object(mut b)
+        } else {
+            std.json.builder_field_null(mut b, "breakdown")
+        }
         std.json.builder_field_array(mut b, "findings")
         for f in v.findings {
             json_site(mut b, f)
@@ -1062,6 +1259,56 @@ pub fn markdown_site(mut out: String, f: JoinedFinding) {
     string.push(mut out, "\n")
 }
 
+const VEIN_HEADER: String =
+    "| Kind | Pass | Reason | Owner | Apps | Samples | Cycle share | Instruction share | Paired leverage |\n|---|---|---|---|---:|---:|---:|---:|---:|\n"
+
+fn push_shares(mut out: String, shares: List[Option[f64]]) {
+    for value in shares {
+        match value {
+            Some(x) => std.float.push_fixed64(mut out, x, 5u64),
+            None => string.push(mut out, "—"),
+        }
+        string.push(mut out, " | ")
+    }
+    string.push(mut out, "\n")
+}
+
+fn vein_row(mut out: String, v: Vein) {
+    let k = view v.key
+    string.push(
+        mut out, "| \(kind_name(k.kind)) | \(cell(k.pass)) | \(cell(k.reason)) | \(owner_name(v.owner)) | \(v.distinct_apps) | \(v.sample_count) | ",
+    )
+    push_shares(mut out, [v.cycle_share, v.insn_share, v.leverage_score])
+}
+
+fn breakdown_tables(mut out: String, v: Vein, made: Breakdown) {
+    string.push(
+        mut out, "\n### \(kind_name(v.key.kind)) · \(cell(v.key.pass)) \(cell(v.key.reason)), by code\n\n| Code | Functions | Apps | Samples | Cycle share | Instruction share | Paired leverage |\n|---|---:|---:|---:|---:|---:|---:|\n",
+    )
+    for p in made.codes {
+        string.push(
+            mut out, "| \(cell(p.name)) | \(p.functions) | \(list.len(p.apps)) | \(p.sample_count) | ",
+        )
+        push_shares(mut out, [p.cycle_share, p.insn_share, p.leverage_score])
+    }
+    let shown = order.min(list.len(made.functions), TOP_PARTS)
+    string.push(
+        mut out, "\nTop \(shown) of \(list.len(made.functions)) functions:\n\n| Function | Code | Apps | Samples | Cycle share | Instruction share | Paired leverage |\n|---|---|---|---:|---:|---:|---:|\n",
+    )
+    for i in 0u64 .. shown {
+        let p = view made.functions[i]
+        string.push(mut out, "| \(cell(p.name)) | \(code_name(p.code)) | ")
+        for n in 0u64 .. list.len(p.apps) {
+            if n > 0u64 {
+                string.push(mut out, ", ")
+            }
+            string.push(mut out, cell(p.apps[n]))
+        }
+        string.push(mut out, " | \(p.sample_count) | ")
+        push_shares(mut out, [p.cycle_share, p.insn_share, p.leverage_score])
+    }
+}
+
 fn report(veins: List[Vein], details: bool) -> String {
     let mut out = if details {
         "# Optimization veins\n\n"
@@ -1072,23 +1319,29 @@ fn report(veins: List[Vein], details: bool) -> String {
         mut out,
         "Shares are of all profiled apps together, each app weighing the same. Paired leverage is the part of those cycles spent above the peer.\n\n",
     )
-    string.push(
-        mut out,
-        "| Kind | Pass | Reason | Owner | Apps | Samples | Cycle share | Instruction share | Paired leverage |\n|---|---|---|---|---:|---:|---:|---:|---:|\n",
-    )
+    string.push(mut out, VEIN_HEADER)
+    let mut rest = false
     for v in veins {
-        let k = view v.key
-        string.push(
-            mut out, "| \(kind_name(k.kind)) | \(cell(k.pass)) | \(cell(k.reason)) | \(owner_name(v.owner)) | \(v.distinct_apps) | \(v.sample_count) | ",
-        )
-        for value in [v.cycle_share, v.insn_share, v.leverage_score] {
-            match value {
-                Some(x) => std.float.push_fixed64(mut out, x, 5u64),
-                None => string.push(mut out, "—"),
-            }
-            string.push(mut out, " | ")
+        if v.key.rest {
+            rest = true
+        } else {
+            vein_row(mut out, v)
         }
-        string.push(mut out, "\n")
+    }
+    if rest {
+        string.push(
+            mut out, "\n## Everything else\n\nFunctions below each app's \(HOT_FUNCTIONS) hottest, and samples no function claims. These rows have no single cause.\n\n\(VEIN_HEADER)",
+        )
+        for v in veins {
+            if v.key.rest {
+                vein_row(mut out, v)
+            }
+        }
+        for v in veins {
+            if let Some(made) = v.breakdown {
+                breakdown_tables(mut out, v, made)
+            }
+        }
     }
     if details {
         let mut last_heading = ""
