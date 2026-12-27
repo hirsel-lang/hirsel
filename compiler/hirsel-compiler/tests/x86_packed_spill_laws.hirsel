@@ -1034,9 +1034,16 @@ fn spilled_kernel() -> String {
 // The innermost loops of `m` that hold a 256-bit instruction. None may clear the upper halves, test the
 // processor, or run a legacy SSE instruction on registers whose upper halves are in use.
 fn wide_rounds(m: member.Member) -> u64 {
+    let (rounds, _) = wide_nests(m)
+    rounds
+}
+
+// The innermost loops on whole registers, and the loops around others that clear them each turn.
+fn wide_nests(m: member.Member) -> (u64, u64) {
     let code = code_of(m)
     let insns = decoded(code)
     let mut found = 0u64
+    let mut cleared = 0u64
     let mut before = 0u64
     for back in insns {
         let after = before
@@ -1093,6 +1100,9 @@ fn wide_rounds(m: member.Member) -> u64 {
                 || i.opcode == 0x0FFE
                 || i.opcode == 0x0FEF
         }
+        if outer && live && wide && clears {
+            cleared += 1
+        }
         if outer || !live {
             continue
         }
@@ -1104,7 +1114,7 @@ fn wide_rounds(m: member.Member) -> u64 {
             found += 1
         }
     }
-    found
+    (found, cleared)
 }
 
 // Two vectors of products added to a buffer of bytes each turn.
@@ -1772,6 +1782,364 @@ fn x86_wide_loops_test_the_processor_once_and_clear_only_on_exit() {
     }
 }
 
+fn nest_four(mut rows: List[Inline[Simd[u32, 8], 5]], k: Simd[u32, 8]) {
+    for i in 0u64 .. list.len(rows) {
+        let mut sum = rows[i][4]
+        for j in 0u64 .. 4 {
+            let x = simd.wrapping_add(rows[i][j], sum) ^ k
+            rows[i][j] = x
+            sum = simd.wrapping_add(sum, x << 3) ^ (sum >> 5)
+        }
+        rows[i][4] = simd.wrapping_add(sum, k) ^ (sum << 7)
+    }
+}
+
+fn nest_some(mut rows: List[Inline[Simd[u32, 8], 5]], k: Simd[u32, 8], n: u64) {
+    for i in 0u64 .. list.len(rows) {
+        let mut sum = rows[i][4]
+        for j in 0u64 .. n {
+            let x = simd.wrapping_add(rows[i][j], sum) ^ k
+            rows[i][j] = x
+            sum = simd.wrapping_add(sum, x << 3) ^ (sum >> 5)
+        }
+        rows[i][4] = simd.wrapping_add(sum, k) ^ (sum << 7)
+    }
+}
+
+fn nest_until(mut rows: List[Inline[Simd[u32, 8], 5]], k: Simd[u32, 8], stop: Simd[u32, 8]) -> u64 {
+    for i in 0u64 .. list.len(rows) {
+        let mut sum = rows[i][4]
+        for j in 0u64 .. 4 {
+            let x = simd.wrapping_add(rows[i][j], sum) ^ k
+            rows[i][j] = x
+            if simd.any(simd.eq(x, stop)) {
+                return i * 4 + j
+            }
+            sum = simd.wrapping_add(sum, x << 3) ^ (sum >> 5)
+        }
+        rows[i][4] = simd.wrapping_add(sum, k) ^ (sum << 7)
+    }
+    list.len(rows) * 4
+}
+
+fn nest_four_kernel() -> String {
+    #|fn f(mut rows: List[Inline[Simd[u32, 8], 5]], k: Simd[u32, 8]) {
+    #|    for i in 0u64 .. list.len(rows) {
+    #|        let mut sum = rows[i][4]
+    #|        for j in 0u64 .. 4 {
+    #|            let x = simd.wrapping_add(rows[i][j], sum) ^ k
+    #|            rows[i][j] = x
+    #|            sum = simd.wrapping_add(sum, x << 3) ^ (sum >> 5)
+    #|        }
+    #|        rows[i][4] = simd.wrapping_add(sum, k) ^ (sum << 7)
+    #|    }
+    #|}
+    #|
+}
+
+fn nest_until_kernel() -> String {
+    #|fn f(mut rows: List[Inline[Simd[u32, 8], 5]], k: Simd[u32, 8], stop: Simd[u32, 8]) -> u64 {
+    #|    for i in 0u64 .. list.len(rows) {
+    #|        let mut sum = rows[i][4]
+    #|        for j in 0u64 .. 4 {
+    #|            let x = simd.wrapping_add(rows[i][j], sum) ^ k
+    #|            rows[i][j] = x
+    #|            if simd.any(simd.eq(x, stop)) {
+    #|                return i * 4 + j
+    #|            }
+    #|            sum = simd.wrapping_add(sum, x << 3) ^ (sum >> 5)
+    #|        }
+    #|        rows[i][4] = simd.wrapping_add(sum, k) ^ (sum << 7)
+    #|    }
+    #|    list.len(rows) * 4
+    #|}
+    #|
+}
+
+// An inner loop of known length joins its outer loop's wide body. One that can leave the nest keeps
+// a wide body of its own, entered and cleared for each row.
+@test
+fn x86_wide_nests_clear_once_when_the_inner_count_is_known() {
+    for (
+        name,
+        src,
+        whole,
+    ) in [("four", nest_four_kernel(), true), ("until", nest_until_kernel(), false)] {
+        let b = compiled_packed_body(src)
+        let (m, closed) = encoded_body(b)
+        for code in [m, encoded_v3(b)] {
+            let (rounds, cleared) = wide_nests(code)
+            assert(rounds == 1, "\(name): \(rounds)")
+            assert((cleared == 0) == whole, "\(name): \(cleared) clear")
+        }
+        assert(list.is_empty(ymm_opcodes(closed)), name)
+    }
+}
+
+// One row of the nest by scalar lanes, up to the step whose result meets `stop`.
+fn nest_row(mut row: Inline[u32, 40], k: u32, n: u64, stop: Option[u32]) -> Option[u64] {
+    let mut sum: Inline[u32, 8] = [0; 8]
+    for l in 0u64 .. 8 {
+        sum[l] = row[32 + l]
+    }
+    for j in 0u64 .. n {
+        let mut met = false
+        for l in 0u64 .. 8 {
+            row[j * 8 + l] = int.wrapping_add(row[j * 8 + l], sum[l]) ^ k
+            met = met || Some(row[j * 8 + l]) == stop
+        }
+        if met {
+            return Some(j)
+        }
+        for l in 0u64 .. 8 {
+            sum[l] = int.wrapping_add(sum[l], row[j * 8 + l] << 3) ^ (sum[l] >> 5)
+        }
+    }
+    for l in 0u64 .. 8 {
+        row[32 + l] = int.wrapping_add(sum[l], k) ^ (sum[l] << 7)
+    }
+    None
+}
+
+fn nest_lanes(row: Inline[u32, 40]) -> Inline[Simd[u32, 8], 5] {
+    [
+        inline.lanes(row, 0),
+        inline.lanes(row, 8),
+        inline.lanes(row, 16),
+        inline.lanes(row, 24),
+        inline.lanes(row, 32),
+    ]
+}
+
+fn nest_words(rows: List[Inline[Simd[u32, 8], 5]]) -> List[Inline[u32, 40]] {
+    let mut out: List[Inline[u32, 40]] = []
+    for row in rows {
+        let mut words: Inline[u32, 40] = [0; 40]
+        for v in 0u64 .. 5 {
+            inline.set_lanes(mut words, v * 8, row[v])
+        }
+        list.push(mut out, words)
+    }
+    out
+}
+
+@test
+fn x86_wide_nests_match_scalar_lanes() {
+    let k = 0xA5C3_1E77u32
+    for count in 0u64 .. 7 {
+        let mut start: List[Inline[u32, 40]] = []
+        for i in 0u64 .. count {
+            let mut row: Inline[u32, 40] = [0; 40]
+            for l in 0u64 .. 40 {
+                row[l] = int.truncate(int.wrapping_mul(i * 40 + l + 1, 0x9E37_79B9_7F4A_7C15) >> 19)
+            }
+            list.push(mut start, row)
+        }
+        let mut lanes: List[Inline[Simd[u32, 8], 5]] = []
+        for row in start {
+            list.push(mut lanes, nest_lanes(row))
+        }
+        for n in 0u64 .. 5 {
+            let mut want: List[Inline[u32, 40]] = []
+            for row in start {
+                let mut after = row
+                let _ = nest_row(mut after, k, n, None)
+                list.push(mut want, after)
+            }
+            let mut got = clone(lanes)
+            nest_some(mut got, simd.splat(k), n)
+            assert(nest_words(got) == want, "\(count) rows of \(n)")
+            if n == 4 {
+                got = clone(lanes)
+                nest_four(mut got, simd.splat(k))
+                assert(nest_words(got) == want, "\(count) rows")
+            }
+        }
+        // Every step stops the nest once, in the lane its number picks.
+        for at in 0u64 .. count * 4 {
+            let mut full = start[at / 4]
+            let _ = nest_row(mut full, k, 4, None)
+            let stop = full[at % 4 * 8 + at % 8]
+            let mut want = clone(start)
+            let mut left = count * 4
+            for i in 0u64 .. count {
+                let mut after = start[i]
+                let met = nest_row(mut after, k, 4, Some(stop))
+                want[i] = after
+                if let Some(j) = met {
+                    left = i * 4 + j
+                    break
+                }
+            }
+            let mut got = clone(lanes)
+            assert(nest_until(mut got, simd.splat(k), simd.splat(stop)) == left, "leaves at \(at)")
+            assert(nest_words(got) == want, "left at \(at)")
+        }
+    }
+}
+
+fn turn_row(mut s: Inline[u32, 32], again: bool) noalloc {
+    if again {
+        turn_row(mut s, false)
+    }
+    let c: Simd[u32, 8] = simd.splat(0x9E37_79B9u32)
+    let d: Simd[u32, 8] = simd.splat(0x85EB_CA6Bu32)
+    let p: Simd[u32, 8] = inline.lanes(s, 0)
+    let q: Simd[u32, 8] = inline.lanes(s, 8)
+    let r: Simd[u32, 8] = inline.lanes(s, 16)
+    let t: Simd[u32, 8] = inline.lanes(s, 24)
+    inline.set_lanes(mut s, 0, simd.wrapping_add(p ^ c, r ^ d))
+    inline.set_lanes(mut s, 8, simd.wrapping_add(q ^ c, t ^ d))
+    inline.set_lanes(mut s, 16, simd.wrapping_sub(r ^ c, p ^ d))
+    inline.set_lanes(mut s, 24, simd.wrapping_sub(t ^ c, q ^ d))
+}
+
+fn turn_row_kernel() -> String {
+    #|fn f(mut s: Inline[u32, 32], again: bool) noalloc {
+    #|    if again {
+    #|        f(mut s, false)
+    #|    }
+    #|    let c: Simd[u32, 8] = simd.splat(0x9E37_79B9u32)
+    #|    let d: Simd[u32, 8] = simd.splat(0x85EB_CA6Bu32)
+    #|    let p: Simd[u32, 8] = inline.lanes(s, 0)
+    #|    let q: Simd[u32, 8] = inline.lanes(s, 8)
+    #|    let r: Simd[u32, 8] = inline.lanes(s, 16)
+    #|    let t: Simd[u32, 8] = inline.lanes(s, 24)
+    #|    inline.set_lanes(mut s, 0, simd.wrapping_add(p ^ c, r ^ d))
+    #|    inline.set_lanes(mut s, 8, simd.wrapping_add(q ^ c, t ^ d))
+    #|    inline.set_lanes(mut s, 16, simd.wrapping_sub(r ^ c, p ^ d))
+    #|    inline.set_lanes(mut s, 24, simd.wrapping_sub(t ^ c, q ^ d))
+    #|}
+    #|
+}
+
+// The wide copy makes its constants in the order its stores need them. The word register still
+// leaves with the constant written to it last.
+@test
+fn x86_wide_regions_leave_the_last_constant_in_its_register() {
+    let consts = [0x1111_2222_3333_4444u64, 0x5555_6666_7777_0888u64]
+    let mut ops: List[machine.Op] = []
+    for v in 0u64 .. 2 {
+        for h in 0u8 .. 2 {
+            let splat = 18 + 4 * int.narrow::[u64, u8](v) + h
+            let row = splat + 2
+            list.push(mut ops, machine.Imm(dst: machine.RAX, bits: consts[v]))
+            list.push(mut ops, machine.Move(dst: machine.Reg(splat), src: machine.Reg(machine.RAX)))
+            list.push(
+                mut ops,
+                machine.Pack(
+                    op: machine.PackSplatI64,
+                    count: None,
+                    dst: splat,
+                    left: splat,
+                    right: splat,
+                ),
+            )
+            let at = ymm_slot(
+                -256 + 32 * int.truncate::[u64, i32](v) + 16 * int.widen::[u8, i32](h),
+            )
+            list.push(mut ops, machine.LoadAt(dst: row, at: at, width: 16, signed: false))
+            for op in [machine.PackAddI64, machine.PackXor, machine.PackAddI64, machine.PackXor] {
+                list.push(
+                    mut ops,
+                    machine.Pack(op: op, count: None, dst: row, left: row, right: splat),
+                )
+            }
+        }
+    }
+    for v in [1u8, 0u8] {
+        for h in 0u8 .. 2 {
+            let at = ymm_slot(-256 + 32 * int.widen::[u8, i32](v) + 16 * int.widen::[u8, i32](h))
+            list.push(mut ops, machine.StoreAt(src: 20 + 4 * v + h, at: at, width: 16))
+        }
+    }
+    list.push(mut ops, machine.StoreAt(src: machine.RAX, at: ymm_slot(-128), width: 8))
+    let code = code_of(guarded_pairs(take ops))
+    let mut made: List[u64] = []
+    let mut held = false
+    for i in decoded(code) {
+        let k = i.at
+        if code[k] == 0xC5 && code[k + 1] == 0xF8 && code[k + 2] == 0x77 {
+            assert(held)
+            break
+        }
+        if code[k] == 0xC5 && code[k + 1] & 4 != 0 || code[k] == 0xC4 && code[k + 2] & 4 != 0 {
+            held = true
+        }
+        // movabs rax
+        if code[k] == 0x48 && code[k + 1] == 0xB8 {
+            let mut bits = 0u64
+            for b in 0u64 .. 8 {
+                bits = bits | int.widen::[u8, u64](code[k + 2 + b]) << (8 * b)
+            }
+            list.push(mut made, bits)
+        }
+    }
+    assert(held)
+    assert(list.contains(made, consts[0]) && made[list.len(made) - 1] == consts[1])
+}
+
+// Whole registers hold nothing when straight code calls or returns.
+fn assert_clear_at_calls(m: member.Member) {
+    let code = code_of(m)
+    let mut held = false
+    for i in decoded(code) {
+        let k = i.at
+        if code[k] == 0xC5 && code[k + 1] == 0xF8 && code[k + 2] == 0x77 {
+            held = false
+        } else if code[k] == 0xC5 && code[k + 1] & 4 != 0
+            || code[k] == 0xC4 && code[k + 2] & 4 != 0 {
+            held = true
+        }
+        assert(!held || i.opcode != 0xE8 && i.opcode != 0xC3, "held at \(k)")
+    }
+}
+
+@test
+fn x86_wide_straight_code_makes_its_constants_and_clears_before_calls() {
+    let (m, closed) = encoded_kernel(turn_row_kernel())
+    // Four stores of whole rows, through one test of the processor.
+    let mut stores = 0u64
+    for op in ymm_opcodes(m) {
+        stores += if op == 256 + 0x7F {
+            1
+        } else {
+            0
+        }
+    }
+    assert(stores == 4, "\(stores) stores")
+    assert_clear_at_calls(m)
+    assert(list.is_empty(ymm_opcodes(closed)))
+    // One sum does not repay the test, with its constant or without.
+    for other in ["simd.splat(0x9E37_79B9u32)", "inline.lanes(s, 8)"] {
+        let (
+            m,
+            _,
+        ) = encoded_kernel(
+            "fn f(mut s: Inline[u32, 16]) noalloc {\n    let k: Simd[u32, 8] = \(other)\n    inline.set_lanes(mut s, 0, simd.wrapping_add((inline.lanes(s, 0) : Simd[u32, 8]), k))\n}\n",
+        )
+        assert(list.is_empty(ymm_opcodes(m)), other)
+    }
+    let mut start: Inline[u32, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        start[i] = int.truncate(int.wrapping_mul(i + 1, 0x9E37_79B9_7F4A_7C15) >> 23)
+    }
+    let mut want = start
+    for again in [false, true] {
+        let before = want
+        for l in 0u64 .. 8 {
+            for (a, b) in [(l, l + 16), (l + 8, l + 24)] {
+                let (x, y) = (before[a], before[b])
+                want[a] = int.wrapping_add(x ^ 0x9E37_79B9, y ^ 0x85EB_CA6B)
+                want[b] = int.wrapping_sub(y ^ 0x9E37_79B9, x ^ 0x85EB_CA6B)
+            }
+        }
+        let mut got = start
+        turn_row(mut got, again)
+        assert(got == want, "again: \(again)")
+    }
+}
+
 // A search that leaves on a test of its mask.
 fn leaving_kernel(item: String, lanes: u64, test: String) -> String {
     "fn f(a: List[\(item)], k: Simd[\(item), \(lanes)]) -> u64 noalloc {\n    let mut at = 0u64\n    while at + \(lanes) <= list.len(a) {\n        let v: Simd[\(item), \(lanes)] = list.lanes(a, at)\n        if \(test) {\n            return at\n        }\n        at += \(lanes)\n    }\n    at\n}\n"
@@ -1793,6 +2161,11 @@ fn x86_wide_loops_leave_on_the_flags_of_their_mask() {
             let rounds = wide_rounds(encoded_v3(b))
             assert(rounds == 1, "\(item) \(test) on v3: \(rounds)")
             assert(list.is_empty(ymm_opcodes(closed)), test)
+            // vptest alone tells whether any bit is set, with no mask in a word register.
+            if test == "simd.any(simd.eq(v, k))" {
+                let wide = ymm_opcodes(m)
+                assert(list.contains(wide, 0x217) && !list.contains(wide, 256 + 0xD7), item)
+            }
         }
     }
 }
