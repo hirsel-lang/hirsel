@@ -490,7 +490,11 @@ other than `ByHub` with the surface's name. That name is a `runner.place_entry`
 of the manager. It receives each connection's `runner.FrontConsult` and
 answers with a `runner.WireDecision`. Its `instance` and `rights` must match a
 `places.grant` on the open publication, or the host closes the connection. A
-new publication needs a new grant. Use
+new publication needs a new grant. The host asks again after it has started a
+sleeping Place, with the same credential, and again while the connection stays
+open, with `credential: None`. Recognise the later requests by
+`challenge.peer.connection` and `challenge.owner`. Refusing one closes the
+connection. Use
 `places.endpoint(p, generation, birth)` on the owning manager to check the current
 binding. `Private` means there is no open service. `Unavailable` means
 the binding could not be verified. Only
