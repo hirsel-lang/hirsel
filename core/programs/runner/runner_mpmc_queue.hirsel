@@ -1,0 +1,195 @@
+// A bounded queue from many producers to many consumers, for units that share no memory.
+//
+// Each consumer owns one bounded connection. A producer token gathers `batch` items and
+// sends batch k to consumer (start + k) modulo the number of consumers. Which consumer
+// receives an item therefore depends only on the producer's own sequence, never on
+// scheduling. A consumer sees each producer's items in the order they were enqueued.
+//
+// Capacity is reserved in whole batches, so at most `capacity` items wait for a consumer
+// and an early flush spends a whole batch of it. A producer holds back fewer than `batch`
+// items, and none when `batch` is 1.
+type Batch[T: plain + cross]: cross = One(T) | Many(List[T])
+
+pub opaque type Address[T: plain + cross]: cross {
+    to: core.Client[Batch[T]],
+    batch: u64
+}
+
+pub opaque type Producer[T: plain + cross]: send {
+    consumers: List[core.Client[Batch[T]]],
+    at: u64,
+    batch: u64,
+    pending: List[T]
+}
+
+pub opaque type Consumer[T: plain + cross]: send {
+    from: Inbox[Batch[T]],
+    ready: List[T],
+    at: u64
+}
+
+/// Opens one consumer in the calling unit. Its address may cross to other units.
+pub fn open[T: plain + cross](
+    capacity: u64,
+    batch: u64,
+) -> Result[(Address[T], Consumer[T]), Capacity] {
+    assert(batch != 0 && capacity >= batch)
+    let slots = capacity / batch
+    let room = if batch == 1 {
+        0u64
+    } else {
+        let contents = int.saturating_mul(int.saturating_mul(batch, bytes[T]), slots)
+        int.saturating_add(contents, int.saturating_mul(slots, 7))
+    }
+    let (to, from) = conn.new::[Batch[T]](slots, bytes room)?
+    Ok((Address(to: take to, batch), Consumer(from: take from, ready: list.new(), at: 0)))
+}
+
+pub fn share[T: plain + cross](a: Address[T]) -> Address[T] noalloc {
+    Address(to: conn.client(a.to), batch: a.batch)
+}
+
+/// Every consumer must have been opened with the same batch. Give producers different
+/// starts so that their first batches go to different consumers.
+pub fn producer[T: plain + cross](take consumers: List[Address[T]], start: u64) -> Producer[T] {
+    let n = list.len(consumers)
+    assert(n != 0)
+    let batch = consumers[0].batch
+    let mut clients: List[core.Client[Batch[T]]] = list.with_capacity(n)
+    for a in consumers {
+        assert(a.batch == batch)
+        list.push(mut clients, conn.client(a.to))
+    }
+    Producer(consumers: take clients, at: start % n, batch, pending: list.with_capacity(batch))
+}
+
+fn advance[T: plain + cross](mut p: Producer[T]) noalloc {
+    p.at += 1
+    if p.at == list.len(p.consumers) {
+        p.at = 0
+    }
+}
+
+/// Waits while the next consumer is full. `Closed` returns the item once that consumer is gone.
+pub fn enqueue[T: plain + cross](mut p: Producer[T], x: T) -> Result[(), Closed[T]] waits {
+    if p.batch == 1 {
+        return match conn.send(p.consumers[p.at], One(x)) {
+            Ok(()) => {
+                advance(mut p)
+                Ok(())
+            },
+            Error(Closed(_)) => Error(Closed(x)),
+        }
+    }
+    list.push(mut p.pending, x)
+    if list.len(p.pending) == p.batch {
+        if let Error(_) = flush(mut p) {
+            let _ = list.pop(mut p.pending)
+            return Error(Closed(x))
+        }
+    }
+    Ok(())
+}
+
+/// Refuses exactly when the item would complete a batch that the next consumer has no room for.
+pub fn try_enqueue[T: plain + cross](mut p: Producer[T], x: T) -> Result[(), SendError[T]] {
+    if p.batch == 1 {
+        return match conn.try_send(p.consumers[p.at], One(x)) {
+            Ok(()) => {
+                advance(mut p)
+                Ok(())
+            },
+            Error(Full(_)) => Error(Full(x)),
+            Error(Closed(_)) => Error(Closed(x)),
+        }
+    }
+    list.push(mut p.pending, x)
+    if list.len(p.pending) == p.batch {
+        if let Error(take why) = try_flush(mut p) {
+            let _ = list.pop(mut p.pending)
+            return match why {
+                Full(_) => Error(Full(x)),
+                Closed(_) => Error(Closed(x)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore[T: plain + cross](mut p: Producer[T], take back: Batch[T]) {
+    if let Many(take items) = take back {
+        p.pending = take items
+    }
+}
+
+/// Sends the items held back. Call it before the producer waits for anything else or ends.
+pub fn flush[T: plain + cross](mut p: Producer[T]) -> Result[(), Closed[()]] waits {
+    if list.is_empty(p.pending) {
+        return Ok(())
+    }
+    let work = Many(replace(mut p.pending, list.new()))
+    match conn.send(p.consumers[p.at], take work) {
+        Ok(()) => {
+            p.pending = list.with_capacity(p.batch)
+            advance(mut p)
+            Ok(())
+        },
+        Error(Closed(take back)) => {
+            restore(mut p, take back)
+            Error(Closed(()))
+        },
+    }
+}
+
+pub fn try_flush[T: plain + cross](mut p: Producer[T]) -> Result[(), SendError[()]] {
+    if list.is_empty(p.pending) {
+        return Ok(())
+    }
+    let work = Many(replace(mut p.pending, list.new()))
+    match conn.try_send(p.consumers[p.at], take work) {
+        Ok(()) => {
+            p.pending = list.with_capacity(p.batch)
+            advance(mut p)
+            Ok(())
+        },
+        Error(Full(take back)) => {
+            restore(mut p, take back)
+            Error(Full(()))
+        },
+        Error(Closed(take back)) => {
+            restore(mut p, take back)
+            Error(Closed(()))
+        },
+    }
+}
+
+/// Waits for an item. `Closed` means every producer and address has gone and nothing is left.
+pub fn dequeue[T: plain + cross](mut c: Consumer[T]) -> Result[T, InboxError] waits {
+    if c.at == list.len(c.ready) {
+        match conn.receive(c.from)? {
+            One(x) => return Ok(x),
+            Many(take items) => {
+                c.ready = take items
+                c.at = 0
+            },
+        }
+    }
+    let x = c.ready[c.at]
+    c.at += 1
+    Ok(x)
+}
+
+pub fn try_dequeue[T: plain + cross](mut c: Consumer[T]) -> Result[T, InboxPoll] {
+    if c.at == list.len(c.ready) {
+        match conn.try_receive(c.from)? {
+            One(x) => return Ok(x),
+            Many(take items) => {
+                c.ready = take items
+                c.at = 0
+            },
+        }
+    }
+    let x = c.ready[c.at]
+    c.at += 1
+    Ok(x)
+}
