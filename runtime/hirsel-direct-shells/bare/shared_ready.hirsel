@@ -433,12 +433,53 @@ fn shared_rearm(ctx: u64, at: u64) -> u64 noalloc {
     rc
 }
 
+// Whether the last read emptied the member's socket. Only its next edge makes it ready.
 @private_kernel
-fn shared_piece(ctx: u64, at: u64, buf: u64, used: u64, spare: u64, stamp: u64) -> Outcome noalloc {
+fn shared_drained(ctx: u64, at: u64) -> bool noalloc {
+    let m = rt.borrow(Member, at)
+    let row = if m.port != 0 || m.tls != 0 {
+        0
+    } else {
+        c.hirsel_core_socket_waits(ctx, m.half)
+    }
+    row != 0 && (rt.atomic_load32(row + rt.offset_of(SocketRow, pad_12), Acquire) & 2) != 0
+}
+
+// `settled` says that this take has not asked the kernel. A member that may still have
+// bytes can be ready again at once, so ask before it returns to the queue. The sockets
+// that became ready in the meantime then come first.
+@private_kernel
+fn shared_piece(
+    ctx: u64,
+    p: u64,
+    at: u64,
+    buf: u64,
+    used: u64,
+    spare: u64,
+    stamp: u64,
+    settled: bool,
+) -> Outcome noalloc {
     let answer = shared_consume(ctx, at, buf, used, spare, stamp)
+    if settled && !shared_drained(ctx, at) {
+        let observed = shared_refresh(ctx, p, false)
+    }
     // Preserve the committed read. Report a failed rearm on the next take.
     let rc = shared_rearm(ctx, at)
     answer
+}
+
+// Whether a take can use the queue without asking the kernel for more. Everything in it was
+// ready before the sockets that the kernel has yet to report, and a member returns only
+// after a question. So the queue runs out within one round and the next take asks. Served
+// and local members change without the kernel, and simulated and recorded runs always ask.
+@private_kernel
+fn shared_settled(ctx: u64, p: u64) -> bool noalloc {
+    let s = rt.borrow(ReceiveSet, p)
+    s.readers.first != 0
+        && s.outstanding == 0
+        && s.locals == 0
+        && rt.borrow(Context, ctx).test_run == 0
+        && !recording(ctx)
 }
 
 @private_kernel
@@ -457,7 +498,8 @@ fn shared_read(ctx: u64, p: u64, mode: u64, args: u64) -> Outcome noalloc {
     } else if (mode == 7 || mode == 8) && !selectable(p) {
         unsupported_member()
     } else {
-        let observed = shared_refresh(ctx, p, false)
+        let settled = mode != 7 && mode != 8 && shared_settled(ctx, p)
+        let mut observed = settled || shared_refresh(ctx, p, false)
         if mode == 7 {
             shared_hints(p, buf, used, cap - used)
         } else if mode == 8 {
@@ -467,7 +509,7 @@ fn shared_read(ctx: u64, p: u64, mode: u64, args: u64) -> Outcome noalloc {
             } else if rt.load64(at + rt.offset_of(Member, ready)) == 0 {
                 result(0, 6, 0)
             } else {
-                shared_piece(ctx, at, buf, used, cap - used, 0)
+                shared_piece(ctx, p, at, buf, used, cap - used, 0, false)
             }
         } else {
             let stamp = if mode == 9 {
@@ -478,7 +520,10 @@ fn shared_read(ctx: u64, p: u64, mode: u64, args: u64) -> Outcome noalloc {
             let mut r = result(0, 6, 0)
             let mut at = rt.borrow(ReceiveSet, p).readers.first
             while at != 0 && r.error == 6 {
-                r = shared_piece(ctx, at, buf, used, cap - used, stamp)
+                r = shared_piece(ctx, p, at, buf, used, cap - used, stamp, settled)
+                if settled && r.error == 6 && rt.borrow(ReceiveSet, p).readers.first == 0 {
+                    observed = shared_refresh(ctx, p, false)
+                }
                 at = rt.borrow(ReceiveSet, p).readers.first
             }
             if r.error == 6 {
