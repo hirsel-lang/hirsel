@@ -1522,10 +1522,13 @@ writer. A dedicated Place uses ordinary install and reopen ("Place activation").
 persists across dev sessions.
 
 A Place package with the regular files `.dev-issuer.jwk` and `web/dist/index.html`, as
-`hirsel new --place` writes them, is a starter Place. Before dev publishes an edit it describes
-each starter Place and brings `web/dist/sdk/main` and `web/dist/sdk/client` up to date, so the
-Place serves the SDK of its own interface. It writes only files whose content differs, and none
-when the edit leaves the exported interface alone. A Place that does not build or describe
+`hirsel new --place` writes them, is a starter Place. Dev keeps `web/dist/sdk/main` and
+`web/dist/sdk/client` up to date, so the Place serves the SDK of its own interface. An SDK follows
+the manifest its Place serves at `/hirsel/manifest.json`: when an edit that now serves changed the
+exported interface, dev writes the new SDK and publishes once more before it reports the edit. A
+Place that has no SDK yet, or that declares typed HTTP routes, which the manifest leaves out, is
+built and described before the publish instead. Dev writes only files whose content differs, and
+none when the edit leaves the exported interface alone. A Place that does not build or describe
 itself fails the edit, and the SDK and the serving version stay. When a starter Place first
 serves, dev prints a loopback sign-in link after its address line, on stderr beside a
 foreground program and not at all with `--json`.

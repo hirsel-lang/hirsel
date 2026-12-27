@@ -666,7 +666,10 @@ fn compile_step(
     )
     if step == STEP_SDK {
         let starters = starter_places(d, app)
-        return result.is_ok(refresh_sdks(d, t, session, mut app, starters))
+        let Ok(keys) = unfollowing(d, session, app, starters) else {
+            return false
+        }
+        return result.is_ok(build_sdks(d, t, session, mut app, keys))
     }
     let Some(entry) = view app.entry else {
         return false
@@ -1106,6 +1109,45 @@ fn publish(
     Error(take last)
 }
 
+/// Publishes `app`, and once more when it serves an interface that its web SDK does not describe
+/// yet.
+fn publish_app(
+    d: Dir,
+    t: Dir,
+    session: Session,
+    mut app: app_cli.DevApp,
+    starters: List[String],
+    mut seen: Map[String, Bytes],
+    mut stale: bool,
+    child: List[Proc],
+) -> Result[List[release_input.Outcome], String] waits {
+    let current = current_sdks(d, t, session, mut app, starters, child)
+    let members = session_members(d, session, app, mut seen, mut stale)
+    let built = (take current)?
+    let rows = publish(d, session, app.secrets.key, (take members)?)?
+    if !all_serving(app.places, rows) || !follow_sdks(d, session, mut app, starters, built)? {
+        return Ok(take rows)
+    }
+    publish(d, session, app.secrets.key, session_members(d, session, app, mut seen, mut stale)?)
+}
+
+/// Builds the web SDKs that a build must write. The answer names their Places.
+fn current_sdks(
+    d: Dir,
+    t: Dir,
+    session: Session,
+    mut app: app_cli.DevApp,
+    starters: List[String],
+    child: List[Proc],
+) -> Result[List[String], String] waits {
+    let keys = unfollowing(d, session, app, starters)?
+    if !list.is_empty(keys) {
+        apart(d, session, STEP_SDK, child)?
+        build_sdks(d, t, session, mut app, keys)?
+    }
+    Ok(take keys)
+}
+
 /// How `hirsel dev` classifies one Place after reading the host's outcome rows.
 type DevReportLine: key = DevServing | DevFailed(outcome: String, message: String)
 
@@ -1503,55 +1545,210 @@ fn starter_places(d: Dir, app: app_cli.DevApp) -> List[String] waits {
     take keys
 }
 
-/// Brings the web SDK of each Place in `starters` up to date with its sources, and stages it with
-/// the assets that hold it.
-fn refresh_sdks(
+type PlaceSdk {
+    home: Dir,
+    launcher: prepared_run.Launcher,
+    request: parse.Request,
+}
+
+fn place_sdk(
+    d: Dir,
+    session: Session,
+    workspace: String,
+    place: app_cli.DevPlace,
+) -> Result[PlaceSdk, String] waits {
+    let root = if place.selector == "." {
+        STARTER_SDK
+    } else {
+        "\(place.selector)/\(STARTER_SDK)"
+    }
+    let request = dev_launch_core.dev_sdk_request(
+        session.commands,
+        session.packages,
+        place.selector,
+        place.entry, "\(root)/main",
+    )
+    if workspace == "." {
+        return Ok(PlaceSdk(home: d, launcher: clone(session.launcher), request: take request))
+    }
+    Ok(PlaceSdk(
+        home: std.dir.narrow(d, workspace) ?=> |_| "cannot open workspace \(workspace)",
+        launcher: prepared_run.beneath(session.launcher, workspace),
+        request: take request,
+    ))
+}
+
+// Whether a source of `place` declares typed HTTP routes. Its SDK holds them, and the manifest that
+// a serving Place publishes does not.
+fn names_http(d: Dir, app: app_cli.DevApp, place: app_cli.DevPlace) -> bool waits {
+    let Ok(files) = app_cli.dev_files(d, app.secrets.workspace, place) else {
+        return false
+    }
+    let typed = fn(body: Bytes) -> bool {
+        option.is_some(std.list.find_bytes(body, 0, b"HttpBinding"))
+    }
+    for (_, body) in files {
+        if typed(body) {
+            return true
+        }
+    }
+    for (_, body) in place.made {
+        if typed(body) {
+            return true
+        }
+    }
+    for (_, body) in app.assembly.contents {
+        if typed(body) {
+            return true
+        }
+    }
+    false
+}
+
+/// The Places in `starters` whose web SDK a build must write: those that have none yet, and those
+/// that declare typed HTTP routes. The others follow the manifest they serve.
+fn unfollowing(
+    d: Dir,
+    session: Session,
+    app: app_cli.DevApp,
+    starters: List[String],
+) -> Result[List[String], String] waits {
+    let mut keys: List[String] = []
+    for place in app.places {
+        if list.contains(starters, place.key) {
+            let sdk = place_sdk(d, session, app.secrets.workspace, place)?
+            if !sdk_web.follows(sdk.home, session.commands, sdk.request)
+                || names_http(d, app, place) {
+                list.push(mut keys, clone(place.key))
+            }
+        }
+    }
+    Ok(take keys)
+}
+
+/// Builds the web SDK of each Place in `keys`, and stages it with the assets that hold it.
+fn build_sdks(
     d: Dir,
     t: Dir,
     session: Session,
     mut app: app_cli.DevApp,
-    starters: List[String],
+    keys: List[String],
 ) -> Result[(), String] waits {
-    let workspace = clone(app.secrets.workspace)
     for i in 0u64 .. list.len(app.places) {
-        if !list.contains(starters, app.places[i].key) {
-            continue
+        if list.contains(keys, app.places[i].key) {
+            let sdk = place_sdk(d, session, app.secrets.workspace, app.places[i])?
+            let files = sdk_web.refresh(sdk.home, t, sdk.launcher, session.commands, sdk.request)?
+            stage_sdk(mut app.places[i], files)
         }
-        let mut home = d
-        let mut named = clone(session.launcher)
-        if workspace != "." {
-            home = std.dir.narrow(d, workspace) ?=> |_| "cannot open workspace \(workspace)"
-            named = prepared_run.beneath(session.launcher, workspace)
-        }
-        let root = if app.places[i].selector == "." {
-            STARTER_SDK
-        } else {
-            "\(app.places[i].selector)/\(STARTER_SDK)"
-        }
-        let request = dev_launch_core.dev_sdk_request(
-            session.commands,
-            session.packages,
-            app.places[i].selector,
-            app.places[i].entry, "\(root)/main",
-        )
-        let files = sdk_web.refresh(home, t, named, session.commands, request)?
-        let mut assets: List[(String, Bytes)] = []
-        for (path, body) in app.places[i].assets {
-            if !generated_asset(app.places[i], path) {
-                list.push(mut assets, (clone(path), clone(body)))
-            }
-        }
-        for (path, body) in files {
-            for (slot, directory) in app.places[i].asset_dirs {
-                if let Some(rel) = string.strip_prefix(path, "\(directory)/") {
-                    list.push(mut assets, ("\(slot)/\(rel)", clone(body)))
-                }
-            }
-        }
-        list.sort_ordered(mut assets)
-        app.places[i].assets = take assets
     }
     Ok(())
+}
+
+/// Brings the web SDK of each Place in `starters` but not in `built` up to date with the interface
+/// it now serves. The answer is whether that changed an asset, which takes another publish to serve.
+fn follow_sdks(
+    d: Dir,
+    session: Session,
+    mut app: app_cli.DevApp,
+    starters: List[String],
+    built: List[String],
+) -> Result[bool, String] waits {
+    let mut changed = false
+    for i in 0u64 .. list.len(app.places) {
+        if !list.contains(starters, app.places[i].key) || list.contains(built, app.places[i].key) {
+            continue
+        }
+        let sdk = place_sdk(d, session, app.secrets.workspace, app.places[i])?
+        let served = served_manifest(session, app.places[i].key)?
+        let files = sdk_web.follow(sdk.home, session.commands, sdk.request, take served)?
+        let before = clone(app.places[i].assets)
+        stage_sdk(mut app.places[i], files)
+        changed = changed || app.places[i].assets != before
+    }
+    Ok(changed)
+}
+
+fn served_manifest(session: Session, key: String) -> Result[String, String] waits {
+    let address = place_address(session, key)
+    let unread = "cannot read the interface that \(key) serves"
+    let Some(network) = prepared_run.network(session.launcher) else {
+        return Error(take unread)
+    }
+    let Some((name, digits)) = std.string.split_once(address, ":") else {
+        return Error(take unread)
+    }
+    let port = int.parse::[u64](digits) ?=> |_| clone(unread)
+    let until = int.saturating_add(host.mono_ns(session.clock), 10000000000)
+    let mut body: Bytes = []
+    let mut status = 0u16
+    while let Error(why) = ask_manifest(network, name, port, until, mut status, mut body) {
+        // The public proxy closes a connection made before it has the new version's proof.
+        if status != 0 || host.mono_ns(session.clock) >= until {
+            return Error("\(unread): \(why)")
+        }
+        prepared_run.pause_ms(20)
+    }
+    if status != 200 {
+        return Error("\(unread): HTTP status \(status)")
+    }
+    Ok(string.from_utf8(take body) ?=> |_| take unread)
+}
+
+fn ask_manifest(
+    network: prepared_run.Network,
+    name: String,
+    port: u64,
+    until: u64,
+    mut status: u16,
+    mut body: Bytes,
+) -> Result[(), String] waits {
+    let mut line = prepared_run.open_line(
+        network,
+        false,
+        name,
+        port,
+        5000000000,
+        5000000000,
+        until,
+    )?
+    let read = prepared_run.converse(
+        mut line,
+        "GET", "\(name):\(port)",
+        "/hirsel/manifest.json",
+        b"Connection: close\r\n",
+        b"",
+        evaluator.mcp_schema.MANIFEST_LIMIT_BYTES,
+        scoped fn(head: std.http1.Head, opening: bool, data: Bytes) -> Result[bool, String] {
+            if opening {
+                status = head.status
+            } else {
+                list.append(mut body, data)
+            }
+            Ok(true)
+        },
+    )
+    prepared_run.close_line(take line)
+    let _ = (take read)?
+    Ok(())
+}
+
+// Stages `files`, the whole web SDK of `place`, in the asset slots that hold it.
+fn stage_sdk(mut place: app_cli.DevPlace, files: List[(String, Bytes)]) {
+    let mut assets: List[(String, Bytes)] = []
+    for (path, body) in place.assets {
+        if !generated_asset(place, path) {
+            list.push(mut assets, (clone(path), clone(body)))
+        }
+    }
+    for (path, body) in files {
+        for (slot, directory) in place.asset_dirs {
+            if let Some(rel) = string.strip_prefix(path, "\(directory)/") {
+                list.push(mut assets, ("\(slot)/\(rel)", clone(body)))
+            }
+        }
+    }
+    list.sort_ordered(mut assets)
+    place.assets = take assets
 }
 
 // Whether the staged file `path`, at SLOT/PATH, belongs to the SDK that the session writes.
@@ -2227,22 +2424,7 @@ fn follow_app(
         } else if list.is_empty(child) {
             Some(Error("the development host has stopped; restart hirsel dev"))
         } else {
-            let apart_ok = if list.is_empty(starters) {
-                Ok(())
-            } else {
-                apart(d, session, STEP_SDK, child)
-            }
-            let current = match take apart_ok {
-                Ok(()) => refresh_sdks(d, t, session, mut app, starters),
-                Error(take why) => Error(take why),
-            }
-            let members = session_members(d, session, app, mut seen, mut publish_stale)
-            Some(
-                match (take current, take members) {
-                    (Ok(()), Ok(members)) => publish(d, session, app.secrets.key, members),
-                    (Error(why), _) | (_, Error(why)) => Error(why),
-                },
-            )
+            Some(publish_app(d, t, session, mut app, starters, mut seen, mut publish_stale, child))
         }
         let mut prepared: Option[Result[(), String]] = None
         let mut entry_stale = false
