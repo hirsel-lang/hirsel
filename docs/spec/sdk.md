@@ -166,8 +166,9 @@ granted and transact entries appear under `call`; queries and events appear
 under `subscribe` and `subscribeDecoded`; rooms appear under `room`.
 
 For a same-origin browser connection, `openPlace(path, options)` in `place.js`
-returns every namespace from `bind` together with `http`, `observe`,
-`observeState`, `lastCloseCode`, `whenReady` and `close`. Under the
+returns every namespace from `bind` together with `http`, `state`, `observe`,
+`observeState`, `observeIntents`, `decodeIntent`, `reconnect`, `lastCloseCode`,
+`whenReady` and `close`. Under the
 [offline queue](#offline-queue) it also returns `whenOpen`, `pending` and
 `acknowledge`. `observeState` is the client's own: a page hears every
 connection state, such as `BindingRevoked` after Close 4402, with its code.

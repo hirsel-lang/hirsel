@@ -30,15 +30,16 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 - Command-line arguments and environment: `guide/cookbook#1-cli-configuration-with-args-and-env`
 - Files and directories (`std.file`, `std.dir`): `guide/cookbook#2-files-confined-directories-and-bounded-reads`
-- HTTP server, router and JSON (`std.http`, `std.router`, `std.json`); client `std.http_client`: `guide/cookbook#3-http-server-parameterized-router-and-json-responses`
-- Live browser refresh: `std.sse` streams Store changes and `std.websocket` handles bidirectional sessions. Poll Store snapshots so writes from another session or process are visible: `guide/cookbook#live-updates-from-store`
+- Web UIs (default): use a **Place** (`/hirsel` WebSocket) serving plain HTML, CSS, and browser ESM via `hirsel.ai/assets` (`sdk: true`) with `hirsel sdk ts . -o web/dist/sdk/main --browser-only` (auto-refreshed by `hirsel dev`) — no npm/Vite/React/Svelte/Datastar or REST polling. `guide/places`, `guide/cookbook#live-updates-from-store`
+- Raw HTTP server, router and JSON (`std.http`, `std.router`, `std.json`); client `std.http_client`: `guide/cookbook#3-http-server-parameterized-router-and-json-responses`
+- Raw non-Place live refresh: `std.sse` / `std.websocket` with a `store.snapshot` cursor: `guide/cookbook#live-updates-from-store`
 - Refuse cross-origin state changes with `std.http.origin_matches` or `std.http_origin` before POST, PUT, PATCH and DELETE: `guide/cookbook#refuse-cross-origin-state-changes`
 - Tasks, channels and isolated units (`task`, `channel`): `guide/cookbook#5-task-fan-out-over-channels-and-isolated-units`, `spec/tasks`
 
 ## Store, Places and Runner
 
-- Store is the embedded transactional database (`store.run`, tables, indexes). A Place is a durable service that owns one Store and serves entries and live queries through the Runner (`runner`). `guide/places`, `guide/place-store`, `guide/cookbook#4-store-typed-table-secondary-index-and-transactions`
-- Store-backed live refresh compares `store.snapshot` cursors with `store.changes`, including commits from another process: `guide/cookbook#live-updates-from-store`
+- Store is the embedded transactional database (`store.run`, tables, indexes). A Place is Hirsel's default web backend: it owns one Store, pushes live queries/feeds/rooms over `/hirsel` WebSocket, and serves plain HTML/CSS/ESM + generated browser SDK (`hirsel sdk ts --browser-only`). `guide/places`, `guide/place-store`, `guide/cookbook#4-store-typed-table-secondary-index-and-transactions`
+- Standalone non-Place Store refresh compares `store.snapshot` cursors with `store.changes`, including commits from another process: `guide/cookbook#live-updates-from-store`
 - Serve and edit a Place: `hirsel dev`; call it with `hirsel call`. `guide/places#follow-a-write-into-the-live-view`
 - Specifications: `guide/store-spec`, `guide/runner-spec`, `spec/app`
 

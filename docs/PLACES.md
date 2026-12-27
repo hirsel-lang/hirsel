@@ -1,6 +1,6 @@
 # Places in ten minutes
 
-A Place runs application code beside a Store. Store owns the durable rows and indexes. Runner handles authenticated calls and pushes updates to subscribers. Start with the notes Place, whose manifest declares `min_hirsel: "0.6.0"`. [Install a toolchain](FAQ.md#which-release-do-i-install).
+A Place is Hirsel's default stack for web applications: one binary runs application code beside a durable `store`, serves live `/hirsel` WebSocket queries, typed calls, feeds, and rooms through `runner`, and serves plain `index.html`, `app.css`, and `app.js` alongside the generated browser ESM + `.d.ts` contract (`hirsel.ai/assets` with `sdk: true`). No npm, Vite/bundler, React/Svelte, Datastar, or ad-hoc REST polling is required. Start with the notes Place, whose manifest declares `min_hirsel: "0.6.0"`. [Install a toolchain](FAQ.md#which-release-do-i-install).
 
 ```sh
 hirsel new notes --place
@@ -9,7 +9,7 @@ hirsel test --all --grant Clock --grant Random --grant Telemetry --grant Tasks -
 hirsel dev
 ```
 
-Open the sign-in link printed in your terminal and save a note. Open the link in a second tab. Edit the same numbered note in the first tab and watch it update in the second. `hirsel dev` generates browser bindings in `web/dist/sdk/main/`.
+Open the sign-in link printed in your terminal and save a note. Open the link in a second tab. Edit the same numbered note in the first tab and watch it update live in the second over `/hirsel` WebSocket without polling or reload. `hirsel dev` keeps the browser-only ESM + `.d.ts` bindings current in `web/dist/sdk/main/` and `web/dist/sdk/client/`; for standalone builds or releases, generate the same tree with `hirsel sdk ts . -o web/dist/sdk/main --browser-only`.
 
 Each `--grant` approves one capability kind that `tests.grants` lists. `hirsel new` prints the same command. It runs the two tests in `tests.hirsel`:
 
@@ -38,7 +38,12 @@ fn schema(mut declaration: store.Declare) -> Result[Tables, store.Error] {
 }
 ```
 
-Read `main.hirsel` in the generated project. `write_note` checks the caller through `put_note`, writes the row and emits an edit event in the same transaction. The `notes` query exposes the table through a named slot. The browser subscribes with `api.subscribeDecoded.modules.main.entries.notes(undefined)`. Runner sends initial rows and then diffs when committed writes change the view. The edit feed is a separate subscription for events. See [Store](../core/programs/store/README.md) and [Runner](../core/programs/runner/README.md).
+Read `main.hirsel` and `web/dist/` in the generated project:
+
+- `respond_site` uses `assets.Site(dir, path: "dist", find: asset, sdk: true)` to serve `index.html`, `app.css`, `app.js`, `session.js`, and every module listed in `web/dist/sdk/<package>/modules.json` under `/sdk/<package>/<module>` with proper MIME types.
+- `write_note` checks the caller through `put_note`, writes the row, and emits an edit event in the same transaction. The `notes` query exposes the table through a named slot.
+- `web/dist/session.js` opens `/hirsel` with `openPlace` from `./sdk/main/place.js`, passing the credential callback (or `'anonymous'` for public Places) and `{profile: 'dev'}` on loopback HTTP.
+- `web/dist/app.js` subscribes with `place.subscribeDecoded.modules.main.entries.notes(undefined, onChange)` and mutates with `await place.call.modules.main.entries.write_note({id, text})`. Runner sends initial rows and pushes diffs to every subscribed tab whenever committed writes change the view; `place.observeState` tracks live connection state and automatic reconnect, and `place.reconnect()` retries on demand. The `note_edits` feed is a separate event subscription under `place.subscribeDecoded`, and presence rooms live under `place.room`. See [Store](../core/programs/store/README.md), [Runner](../core/programs/runner/README.md), and [SDK spec](spec/sdk.md).
 
 ## Change a table or query
 

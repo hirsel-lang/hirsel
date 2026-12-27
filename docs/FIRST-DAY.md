@@ -90,7 +90,7 @@ hirsel test --all --grant Stdout --grant Fs
 
 ## Develop a Place
 
-Create a second project beside `hello`. A Place keeps durable state and serves an interface over HTTP.
+Create a second project beside `hello`. A Place is Hirsel's default web UI stack: one binary owns durable `store` state, serves live `/hirsel` WebSocket subscriptions and typed calls, and serves plain `index.html`, `app.css`, and `app.js` importing the generated browser ESM + `.d.ts` contract — no npm, Vite, React/Svelte, Datastar, or REST polling needed.
 
 ```sh
 cd ..
@@ -98,7 +98,7 @@ hirsel new notes --place && cd notes
 hirsel dev
 ```
 
-Open the loopback sign-in link that `hirsel dev` prints and add a note. `hirsel dev` generates the web SDK, rebuilds as you save edits, and keeps the last working build serving if an edit fails. If `hirsel dev` refuses a schema edit or a query stops returning results, see [Change a table or query](PLACES.md#change-a-table-or-query). Press Ctrl-C in the `hirsel dev` terminal to stop it. To extend the starter, [add a recovered transaction](place-store.md#add-a-recovered-transaction).
+Open the loopback sign-in link that `hirsel dev` prints and add a note (open a second tab to see live updates push automatically). `hirsel dev` refreshes the browser-only ESM + `.d.ts` SDK in `web/dist/sdk/` (the same tree `hirsel sdk ts . -o web/dist/sdk/main --browser-only` emits), rebuilds as you save edits, and keeps the last working build serving if an edit fails. If `hirsel dev` refuses a schema edit or a query stops returning results, see [Change a table or query](PLACES.md#change-a-table-or-query). Press Ctrl-C in the `hirsel dev` terminal to stop it. To extend the starter, [add a recovered transaction](place-store.md#add-a-recovered-transaction).
 
 ## Deploy a Place
 

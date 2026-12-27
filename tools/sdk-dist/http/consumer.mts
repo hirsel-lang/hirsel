@@ -2,6 +2,7 @@ import {httpBindings, bindDirectHttp} from './api/http.js'
 import {Args0, type Result0, type HttpArgs0} from './api/codec.js'
 import {openPlace} from './api/place.js'
 import {local, replace} from './client/local.js'
+import {signals} from './client/signals.js'
 import {StepEffect, StepInput} from './client/protocol/step.js'
 
 const input: HttpArgs0 = {count: 1n, note: {tag:'None'}, pair:[1n, 'a'], data:[{tag:'None'}, new Uint8Array()]}
@@ -17,6 +18,12 @@ const incomplete: Result0 = {pair:[-5n, {tag:'None'}]}
 
 // The declarations below are only compiled, never run.
 const place = await openPlace('/hirsel', {profile: 'dev'})
+const anonDev = await openPlace('/hirsel', {profile: 'dev', credential: 'anonymous'})
+const state: string = place.state
+place.reconnect()
+signals(place).close()
+void anonDev
+void state
 // @ts-expect-error openPlace has no state callback
 await openPlace('/hirsel', {profile: 'dev', onState: () => {}})
 const saved: Uint8Array | undefined = place.pending('arguments')[0]?.arguments

@@ -14,7 +14,7 @@ From the `notes` directory, check the project and generate bindings for this rel
 
 ```sh
 hirsel test --all --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Net
-hirsel sdk ts . -o web/dist/sdk/main
+hirsel sdk ts . -o web/dist/sdk/main --browser-only
 ```
 
 Edit the generated `app.hirsel` file in the `notes` directory (created by `hirsel new notes --place`). Substitute the HTTPS hostname you configured for `notes.example.com`. The host admits `https://notes.example.com` as the browser Origin and stages the `web` directory under the Place's read-only `web` grant. See [App composition](spec/app.md).

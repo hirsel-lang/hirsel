@@ -331,10 +331,94 @@ hirsel run --grant Clock --grant Tasks --grant Stderr --grant 'Net=Listen 127.0.
 
 ### Live updates from Store
 
-Use an SSE stream for one-way browser refreshes. Keep a `store.Snapshot` cursor per
-connection and compare it with a fresh `store.snapshot(db)` before each event. This
-sees commits made by another browser session or by another process that writes the
-same Store. Do not rely on an in-process broadcast as the source of truth.
+For web applications, Hirsel's canonical default is a **Place** (`/hirsel` WebSocket) serving
+plain `index.html`, `app.css`, and `app.js` alongside the generated browser ESM + `.d.ts`
+contract (`hirsel.ai/assets` with `sdk: true`). Do **not** reach for ad-hoc REST polling,
+React/Svelte/npm/Vite bundlers, or Datastar: one Place binary serves both the live protocol
+and the static UI with zero npm and zero build step.
+
+Generate the browser-only ESM + `.d.ts` tree (or let `hirsel dev` keep `web/dist/sdk/` current):
+
+```sh
+hirsel sdk ts . -o web/dist/sdk/main --browser-only
+```
+
+Serve plain HTML, CSS, JS, and the generated SDK modules from the Place's `http_fallback`:
+
+```hirsel
+fn respond_site(
+    req: std.http.Request,
+    dir: Dir,
+    path: String,
+    report: Stderr,
+) -> Result[std.http.Response, std.http.HandlerError] waits {
+    assets.respond_site(
+        std.http.method(req),
+        std.http.target(req),
+        assets.Site(dir, path: string.from(path), find: asset, sdk: true),
+        Some(report),
+    )
+}
+
+fn asset(path: Bytes) -> Option[assets.SiteAsset] {
+    if path == b"/" {
+        return Some(assets.SiteAsset(name: "index.html", content_type: "text/html; charset=utf-8"))
+    }
+    if path == b"/app.css" {
+        return Some(assets.SiteAsset(name: "app.css", content_type: "text/css; charset=utf-8"))
+    }
+    if path == b"/app.js" {
+        return Some(assets.SiteAsset(name: "app.js", content_type: "text/javascript; charset=utf-8"))
+    }
+    None
+}
+```
+
+In `web/dist/app.js` (loaded via `<script type="module" src="/app.js"></script>`), connect over
+`/hirsel` WebSocket using the generated `openPlace` helper. Subscriptions deliver the initial
+snapshot and push incremental diffs to every connected tab automatically, including after
+reconnects:
+
+```js
+import {openPlace} from './sdk/main/place.js';
+
+const place = await openPlace('/hirsel', {
+  profile: 'dev', // omit in production over HTTPS
+  credential: async () => new TextEncoder().encode(token), // or 'anonymous'
+});
+await place.whenReady();
+
+const list = document.getElementById('notes');
+const render = () => {
+  const view = notes.rows('notes');
+  if (view.tag !== 'Ready') return;
+  list.replaceChildren(...view.value.flatMap(row => {
+    if (row.value.tag !== 'Some') return [];
+    const li = document.createElement('li');
+    li.textContent = `${row.key}. ${row.value.value.text}`;
+    return [li];
+  }));
+};
+
+const notes = place.subscribeDecoded.modules.main.entries.notes(undefined, render);
+place.observeState(state => { if (state === 'Ready') render(); });
+render();
+
+// Typed transactional call; every subscribed tab receives the pushed diff:
+await place.call.modules.main.entries.write_note({id: 1, text: 'hello'});
+```
+
+Event feeds subscribe through `place.subscribeDecoded`, presence and ephemeral rooms use
+`place.room`, `place.state` exposes the live connection state, and `place.reconnect()` triggers
+an immediate reconnect attempt.
+
+#### Fallback: raw `std.http` + `std.sse` without a Place
+
+Only when you are serving a standalone `std.http` server without a Place (for example,
+reading a shared or external Store), use an SSE stream for one-way browser refreshes. Keep a
+`store.Snapshot` cursor per connection and compare it with a fresh `store.snapshot(db)` before
+each event. This sees commits made by another browser session or by another process that writes
+the same Store. Do not rely on an in-process broadcast as the source of truth.
 
 ```hirsel
 type StoreCursor { before: store.Snapshot }

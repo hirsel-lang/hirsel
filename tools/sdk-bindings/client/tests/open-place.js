@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {setImmediate} from 'node:timers/promises';
 import {MemoryStorage} from './client/memory.js';
 import {Frame} from './client/protocol/frame.js';
+import {signals} from './client/signals.js';
 import {identity, want} from './generated/entries.js';
 import {openPlace, passkeyChallenge} from './generated/place.js';
 
@@ -45,7 +46,11 @@ try {
   sockets[0].onclose({code: 4402});
   for (let turn = 0; turn < 8 && !states.length; turn++) await setImmediate();
   assert.deepEqual(states, [['BindingRevoked', 4402]]);
+  assert.equal(place.state, 'BindingRevoked');
   assert.equal(place.lastCloseCode, 4402);
+  assert.equal(typeof place.reconnect, 'function');
+  const adapter = signals(place);
+  adapter.close();
 } finally {
   await place.close();
 }

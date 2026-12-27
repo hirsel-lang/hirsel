@@ -13,6 +13,7 @@ const publish = unit => { for (const listener of listeners) listener(unit); };
 let nextHandle = 4;
 let unsubscribed = 0;
 const connection = {
+  state: 'Ready',
   room(entry, bytes) {
     assert.equal(entry, want[2]);
     assert.deepEqual(bytes, Uint8Array.of(17, 0, 0, 0, 0, 0, 0, 0));
@@ -32,6 +33,17 @@ const connection = {
     return () => listeners.delete(listener);
   },
   observeState() {},
+  observeIntents(listener) {
+    calls.push(['observeIntents', typeof listener]);
+    return () => {};
+  },
+  decodeIntent(intent) {
+    calls.push(['decodeIntent', intent]);
+    return undefined;
+  },
+  reconnect() {
+    calls.push(['reconnect']);
+  },
   whenOpen() {
     calls.push(['whenOpen']);
     return Promise.resolve();
@@ -79,11 +91,18 @@ await assert.rejects(http.fetch('https://place.test/hirsel'), {code: 'InvalidPla
 await assert.rejects(http.fetch('https://place.test/place/selected-other/hirsel'), {code: 'InvalidPlaceOrigin'});
 
 assert.equal(place.room.modules.berths.entries.admit(17n), membership);
+assert.equal(place.state, 'Ready');
+place.reconnect();
+place.decodeIntent(undefined);
+place.observeIntents(() => {})();
 await place.whenOpen();
 assert.deepEqual(place.pending(), []);
 assert.deepEqual(place.pending('arguments'), []);
 await place.acknowledge(7n);
 assert.deepEqual(calls, [
+  ['reconnect'],
+  ['decodeIntent', undefined],
+  ['observeIntents', 'function'],
   ['whenOpen'],
   ['pending', undefined],
   ['pending', 'arguments'],

@@ -310,12 +310,13 @@ immutable values between units:
 | Whole plain TCP `Socket` / `Listener` and whole `UdpSocket` | Movable across units |
 | `ReadHalf` / `WriteHalf`, TLS, or virtual `Net` (`provide.net`) sockets/listeners | Refused with `UnitSocket` ([FAIL-15](spec/failure.md#fail-15-run-stops)) |
 
-### HTTP and live web updates
+### Web UIs and live updates
 
-Use `std.sse` for one-way browser refreshes and `std.websocket` for bidirectional
-sessions. State-changing routes should require `std.http.origin_matches` or a policy
-from `std.http_origin`; `SameSite=Lax` cookies do not replace an Origin check. See the
-[live-update and origin recipes](COOKBOOK.md#live-updates-from-store).
+Default web UI: a **Place** (`/hirsel` WS) serving plain HTML/CSS/ESM via
+`hirsel.ai/assets` (`sdk: true`) and `hirsel sdk ts . -o web/dist/sdk/main --browser-only`
+(`hirsel dev` refreshes it live) — no npm/Vite, React/Svelte, Datastar, or REST polling.
+For non-Place HTTP only: `std.sse` / `std.websocket`, plus `std.http.origin_matches` or
+`std.http_origin` (`SameSite=Lax` is not enough). [Live recipes](COOKBOOK.md#live-updates-from-store).
 
 ```hirsel
 fn unit_len(take xs: List[u64]) -> u64 { list.len(xs) }
@@ -387,8 +388,7 @@ for registry packages. [Capability map](../core/std/CAPABILITIES.md).
 
 ### Places
 
-A Place pairs durable state (`store`) with named entries. `hirsel new notes --place`
-scaffolds one and `hirsel dev` serves it locally. Declare multi-member composition and
-deployment policy in `app.hirsel` (authority ceilings stay in `hirsel.hdata`). Fork and
-manage places through `Places`.
-[Place guide](PLACES.md) · [First day](FIRST-DAY.md) · [Cookbook](COOKBOOK.md)
+Default web backend: durable `store` state, typed entries, and live `/hirsel` WS queries,
+feeds, and rooms with plain HTML/CSS/ESM. `hirsel new notes --place` scaffolds one;
+`hirsel dev` serves it and refreshes `web/dist/sdk/`. Declare deployment in `app.hirsel`.
+[Places](PLACES.md) · [First day](FIRST-DAY.md) · [Cookbook](COOKBOOK.md)

@@ -1,20 +1,22 @@
-import {Client} from './sdk/client/live.js';
 import {MemoryStorage} from './sdk/client/memory.js';
-import {bind, identity, kind, want} from './sdk/main/entries.js';
+import {openPlace} from './sdk/main/place.js';
+
+const isLoopback = url =>
+  url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]';
 
 export async function connect(origin, token) {
   const url = new URL('/hirsel', origin);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  const client = await Client.open({
-    url: url.href, identity, kinds: kind, wants: want,
+  const place = await openPlace(url, {
+    ...(url.protocol === 'http:' && isLoopback(url) ? {profile: 'dev'} : {}),
     storage: new MemoryStorage(),
+    crashDurable: false,
     credential: async () => new TextEncoder().encode(token),
   });
   try {
-    await client.whenReady();
-    return {client, api: bind(client)};
+    await place.whenReady();
+    return place;
   } catch (error) {
-    await client.close();
+    await place.close();
     throw error;
   }
 }

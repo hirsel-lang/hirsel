@@ -1,5 +1,4 @@
 import {connect, ok, returned} from './session.js';
-import {signals} from './sdk/client/signals.js';
 
 const byId = id => document.getElementById(id);
 const status = byId('status');
@@ -13,7 +12,9 @@ let active;
 let saving = false;
 
 const DEV_TOKEN_KEY = 'hirsel:dev-token';
-const isLoopbackDev = location.protocol === 'http:' && location.hostname === '127.0.0.1';
+const isLoopbackDev = location.protocol === 'http:' && (
+  location.hostname === '127.0.0.1' || location.hostname === 'localhost' || location.hostname === '[::1]'
+);
 
 function readSavedDevToken() {
   if (!isLoopbackDev) return null;
@@ -46,7 +47,7 @@ const signInAgain = {
 };
 
 function updateSave() {
-  save.disabled = saving || active?.client.state !== 'Ready';
+  save.disabled = saving || active?.state !== 'Ready';
 }
 
 function renderNotes(sub) {
@@ -68,17 +69,15 @@ function renderNotes(sub) {
 }
 
 async function signIn(token) {
-  const session = await connect(location.origin, token);
-  const {client, api} = session;
-  active = session;
+  const place = await connect(location.origin, token);
+  active = place;
   byId('token').value = '';
   login.hidden = true;
   workspace.hidden = false;
   status.textContent = 'Signed in.';
 
-  const adapter = signals(client);
-  const notes = adapter.track(api.subscribeDecoded.modules.main.entries.notes(undefined), sub => {
-    if (active === session && client.state === 'Ready') renderNotes(sub);
+  const notes = place.subscribeDecoded.modules.main.entries.notes(undefined, () => {
+    if (active === place && place.state === 'Ready') renderNotes(notes);
   });
   const connectionChanged = state => {
     if (state === 'Ready') {
@@ -98,8 +97,7 @@ async function signIn(token) {
       saving = false;
       stop();
       notes.unsubscribe();
-      adapter.close();
-      void client.close().catch(console.error);
+      void place.close().catch(console.error);
       byId('note').value = '';
       workspace.hidden = true;
       login.hidden = false;
@@ -107,8 +105,8 @@ async function signIn(token) {
     }
     updateSave();
   };
-  const stop = client.observeState(connectionChanged);
-  connectionChanged(client.state);
+  const stop = place.observeState(connectionChanged);
+  connectionChanged(place.state);
 }
 
 const loginButton = login.querySelector('button');
@@ -143,19 +141,19 @@ if (isLoopbackDev) {
 
 edit.addEventListener('submit', async event => {
   event.preventDefault();
-  if (save.disabled || active?.client.state !== 'Ready') return;
-  const session = active;
+  if (save.disabled || active?.state !== 'Ready') return;
+  const place = active;
   const id = byId('number').valueAsNumber;
   saving = true;
   updateSave();
   status.textContent = `Saving note ${id}...`;
   try {
-    ok(returned(await session.api.call.modules.main.entries.write_note({id, text: byId('note').value})));
-    if (active === session) status.textContent = `Saved note ${id}.`;
+    ok(returned(await place.call.modules.main.entries.write_note({id, text: byId('note').value})));
+    if (active === place) status.textContent = `Saved note ${id}.`;
   } catch (error) {
-    if (active === session) status.textContent = error.message;
+    if (active === place) status.textContent = error.message;
   } finally {
-    if (active === session) {
+    if (active === place) {
       saving = false;
       updateSave();
     }
